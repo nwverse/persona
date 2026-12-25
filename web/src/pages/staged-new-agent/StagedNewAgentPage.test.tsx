@@ -105,7 +105,9 @@ function makeBucket(region: string, entries: [string, UIPlacementVisibility][], 
 
 let host: HTMLDivElement;
 let root: Root;
+/** What was created: asking which computer suits this start is a POST too, and creates nothing. */
 let posts: string[];
+const creates = (url: string, init?: RequestInit) => init?.method === "POST" && !url.includes("/assistant/placement/recommend");
 let launchers: { name: string; agent: string; prompt_optional?: boolean }[];
 const flush = () => act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
 const q = <T extends HTMLElement = HTMLElement>(sel: string) => document.body.querySelector<T>(sel);
@@ -133,7 +135,7 @@ beforeEach(() => {
   }));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    if (init?.method === "POST") posts.push(url);
+    if (creates(url, init)) posts.push(url);
     if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
     if (url.includes("/launchers/") && url.includes("/models")) return json({ agent: launchers[0]?.agent ?? "claude", models: [] });
     if (url.includes("/launchers")) return json({ launchers });
@@ -438,7 +440,7 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     // Launcher exposes effort options via the model catalog, and machine has a remembered non-default host.
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (init?.method === "POST") posts.push(url);
+      if (creates(url, init)) posts.push(url);
       if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
       if (url.includes("/launchers/") && url.includes("/models")) {
         return json({ agent: "claude", models: [{ id: "claude-sonnet", efforts: ["low", "high"] }] });
@@ -497,7 +499,7 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     try {
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (init?.method === "POST") posts.push(url);
+        if (creates(url, init)) posts.push(url);
         if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
         if (url.includes("/launchers/") && url.includes("/models")) {
           return json({ agent: "claude", models: [{ id: "claude-sonnet", efforts: ["low", "high"] }] });
@@ -553,8 +555,8 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     let dispatchMode: "healthy" | "fallback" | "none" | "error" = "healthy";
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (init?.method === "POST") posts.push(url);
-      if (url.includes("/assistant/machine-resources?for_dispatch=1")) {
+      if (creates(url, init)) posts.push(url);
+      if (url.includes("/assistant/placement/recommend")) {
         if (dispatchMode === "healthy") {
           return json({
             complete: true,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { plainMarkdown } from "./plain-markdown";
+import { plainMarkdown, plainMarkdownLines } from "./plain-markdown";
 
 describe("plainMarkdown (#1508)", () => {
   it("drops headings, emphasis and list markers", () => {
@@ -51,5 +51,17 @@ describe("plainMarkdown (#1508)", () => {
   it("is empty for nothing", () => {
     expect(plainMarkdown(undefined)).toBe("");
     expect(plainMarkdown("  \n")).toBe("");
+  });
+});
+
+describe("plainMarkdownLines (#41717)", () => {
+  it("keeps the lines, an item's number or bullet and code as written, and drops the marks", () => {
+    const md = "> **Two** deadlines\n\n## Friday\n1. the `table`\n* a [link](https://example.com)\n- [x] done\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n```sh\n# not a **heading**\n```";
+    expect(plainMarkdownLines(md, 1200)).toBe("Two deadlines\nFriday\n1. the table\n• a link\n• done\na · b\n1 · 2\n# not a **heading**");
+  });
+
+  it("reads no more than it was asked for", () => {
+    expect(plainMarkdownLines("**ab**\n".repeat(50_000), 5)).toBe("ab\nab");
+    expect(plainMarkdownLines(undefined, 5)).toBe("");
   });
 });

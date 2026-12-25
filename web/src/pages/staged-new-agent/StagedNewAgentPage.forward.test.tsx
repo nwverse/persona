@@ -1,0 +1,291 @@
+// @vitest-environment jsdom
+// A forward to a new Agent and the computer Auto picks (#41717): the hub is asked for the engine this start runs, no model
+// panel opens with nothing to pick, a launcher a computer lacks keeps its own mark, a forward alone is a first message,
+// an old draft stays out of it and stays kept, and the forwarded message is shown while there is no computer.
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../../i18n";
+import { clearExecutionCatalogCache } from "../../lib/execution";
+import { forwardRef } from "../../lib/forward-block";
+import type { NewAgentPreset } from "../../lib/new-agent";
+import { recentSetupsKey } from "../../lib/recent-setups";
+import { resetModelListsForTests } from "../../lib/session-models";
+import type { Machine } from "../../lib/types";
+
+const state = vi.hoisted(() => ({ loaded: true, features: [] as string[], machines: [] as Machine[] }));
+
+vi.mock("../../lib/current-assistant", async () => {
+  const store = (await import("../../lib/store")) as unknown as { useStore: <T>(select: (s: { machines: unknown[] }) => T) => T };
+  return { useScopedMachines: () => store.useStore((s) => s.machines) };
+});
+vi.mock("../../lib/store", () => ({
+  getState: () => state,
+  useStore: (selector: (value: typeof state) => unknown) => selector(state),
+  hubHas: (features: string[], feature: string, unknown = false) => (features.length ? features.includes(feature) : unknown),
+  onUIPlacementMessage: () => () => {},
+  onHubEvent: () => () => {},
+  onAppSocket: () => () => {},
+}));
+const launched = vi.hoisted(() => [] as Record<string, unknown>[]);
+vi.mock("../../lib/new-agent", async (original) => ({
+  ...(await original<typeof import("../../lib/new-agent")>()),
+  launchAgent: (input: Record<string, unknown>) => {
+    launched.push(input);
+    return "local-1";
+  },
+}));
+
+import { StagedNewAgentPage } from "./StagedNewAgentPage";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const DRAFT = "draft:new-agent";
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const MODELS: Record<string, unknown> = {
+  agy: { agent: "agy", models: [{ id: "example-pro", name: "Example Pro", default: true }] },
+  claude: { agent: "claude", models: [{ id: "opus", name: "Opus", default: true }] },
+  codex: { agent: "codex", models: [{ id: "gpt-example", name: "GPT Example", default: true }] },
+};
+/** The computers from the least busy to the busiest, and what each can start. */
+const ORDER = ["tower", "mini", "studio"];
+let offers: Record<string, string[]>;
+/** Model settings › New agent, and the default each computer's list names when it is another. */
+let follows: string;
+let ownDefault: Record<string, string>;
+let recommended: (string | undefined)[];
+/** The least busy computer for a launcher, where it is not the first of ORDER that has it. */
+let bestFor: Record<string, string>;
+
+/** As the hub: the least busy computer that has the launcher; without one, by the background tasks' own (Claude Code). */
+function recommend(launcher: string | undefined) {
+  recommended.push(launcher);
+  const able = (id: string) => (offers[id] ?? []).includes(launcher || "claude");
+  return {
+    complete: true, machines: [], hub_fallback: false, auto_machine_id: bestFor[launcher ?? ""] ?? ORDER.find(able) ?? "",
+    recommendations: ORDER.map((id) => ({ machine_id: id, name: state.machines.find((m) => m.id === id)?.name ?? id, eligible: able(id), summary: able(id) ? "free" : "launcher missing" })),
+  };
+}
+
+let host: HTMLDivElement;
+let root: Root;
+const flush = async () => {
+  for (let i = 0; i < 4; i++) {
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  }
+};
+const q = <T extends HTMLElement = HTMLElement>(sel: string) => document.body.querySelector<T>(sel);
+const box = () => q<HTMLTextAreaElement>("textarea[data-composer-input]")!;
+const send = () => q<HTMLButtonElement>('[data-testid="new-agent-start"]')!;
+const computer = () => q('[data-testid="new-agent-machine-trigger"]')?.textContent ?? "";
+const engine = () => q('[data-testid="new-agent-model"] [data-pill-engine]')?.dataset.pillEngine;
+const panel = () => q("[data-model-panel]");
+const type = (text: string) => act(() => {
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box(), text);
+  box().dispatchEvent(new Event("input", { bubbles: true }));
+});
+const chooseComputer = async (id: string) => {
+  act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
+  act(() => q<HTMLButtonElement>(`[data-machine-chip="${id}"]`)!.click());
+  await flush();
+};
+let opened = 0;
+/** Opens the page as the app does: a page of its own for every "New agent". */
+const open = async (preset: NewAgentPreset | null = null) => {
+  opened++;
+  await act(async () => root.render(<StagedNewAgentPage key={opened} open preset={preset} presetRev={opened} onClose={() => {}} />));
+  await flush();
+};
+const forward = (text = "Retries live in **RetryPolicy**") => forwardRef(text, { mid: "tower", sid: "s1", item: "i1", role: "agent", author: "Claude", chat: "Network tests" });
+
+beforeEach(() => {
+  resetModelListsForTests();
+  clearExecutionCatalogCache();
+  state.machines = ORDER.map((id) => ({ id, name: id[0].toUpperCase() + id.slice(1), online: true, home: "/home/me" }) as Machine);
+  offers = { tower: ["claude"], mini: ["claude", "agy"], studio: ["claude", "agy"] };
+  follows = "agy";
+  ownDefault = {};
+  recommended = [];
+  bestFor = {};
+  launched.length = 0;
+  localStorage.clear();
+  localStorage.setItem("new.machine", "tower");
+  for (const id of ORDER) localStorage.setItem(`new.cwd.${id}`, "/home/me/app");
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/assistant/machine-resources")) return json(recommend(undefined));
+    if (url.includes("/assistant/placement/recommend")) return json(recommend(JSON.parse(String(init?.body)).launcher));
+    if (url.includes("/model-config/purposes/")) return json({ purpose: { id: "agent.new", effective: { provider: `launcher.${follows}` } }, providers: [] });
+    if (url.includes("/execution/catalog")) return json(null);
+    if (url.includes("/execution/validate")) return json({ spec: JSON.parse(String(init?.body)).spec, level: "allowed", recommended: true });
+    const list = /\/machines\/([^/]+)\/launchers\/([^/?]+)\/models/.exec(url);
+    if (list) {
+      const name = decodeURIComponent(list[2]);
+      return offers[list[1]].includes(name) ? json(MODELS[name.split("@")[0]]) : json({ error: "not installed" }, 502);
+    }
+    const on = /\/machines\/([^/]+)\/launchers/.exec(url)?.[1];
+    if (on) return json({ launchers: offers[on].map((name) => ({ name, agent: name.split("@")[0], prompt_optional: name !== "codex" })), default: { provider: ownDefault[on] ?? follows } });
+    if (url.includes("/dirs?")) return json({ path: "/home/me/app", parent: "/", entries: [] });
+    return json({});
+  }));
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+});
+
+describe("the computer Auto picks", () => {
+  it("is one that has the engine this start runs, and its model panel stays closed", async () => {
+    await open();
+    expect(computer()).toContain("Mini");
+    expect(new Set(recommended)).toEqual(new Set(["agy"]));
+    expect(panel()).toBeNull();
+    expect(send().getAttribute("aria-describedby")).toBeNull(); // nothing asks for an account
+  });
+
+  it("is none when no computer has it, and the page says so", async () => {
+    offers = { tower: ["claude"], mini: ["claude"], studio: ["claude"] };
+    await open();
+    expect(computer()).toBe("Tower");
+    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toContain(t("newagent.machine_rec_no_match"));
+  });
+
+  it("does not go back and forth between computers whose own defaults differ", async () => {
+    follows = "claude";
+    ownDefault = { tower: "agy", mini: "claude" };
+    offers.tower = ["claude", "agy"];
+    await open();
+    expect(computer()).toContain("Tower");
+    expect(recommended.every((l) => l === "claude")).toBe(true);
+    expect(recommended.length).toBeLessThanOrEqual(2);
+  });
+
+  // Studio is the less busy one for Codex: only what was picked on Tower keeps the start there
+  const codexAlsoOnStudio = () => {
+    follows = "claude";
+    offers = { tower: ["claude", "codex"], mini: ["claude"], studio: ["claude", "codex"] };
+    bestFor = { codex: "studio" };
+  };
+
+  it("stays the one whose model was picked by hand while that can run it", async () => {
+    codexAlsoOnStudio();
+    await open();
+    expect(computer()).toContain("Tower");
+    act(() => q<HTMLButtonElement>("[data-testid=new-agent-model] [data-model-pill]")!.click());
+    await flush();
+    act(() => q<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click());
+    await flush();
+    for (const group of document.body.querySelectorAll<HTMLButtonElement>('[data-panel-launcher][aria-expanded="false"]')) act(() => group.click());
+    act(() => [...document.body.querySelectorAll<HTMLElement>("[data-panel-row]")].find((r) => r.dataset.panelRow === "model:codex\ngpt-example")!.click());
+    await flush();
+    expect(recommended.at(-1)).toBe("codex");
+    expect(computer()).toContain("Tower");
+    expect(engine()).toBe("codex");
+    // back to Auto from a computer picked by hand: the best one for it
+    await chooseComputer("tower");
+    expect(computer()).toBe("Tower");
+    await chooseComputer("auto");
+    expect(computer()).toContain("Studio");
+    expect(engine()).toBe("codex");
+  });
+
+  it("is left for the one a recent setup names, on this computer too", async () => {
+    codexAlsoOnStudio();
+    localStorage.setItem(recentSetupsKey(), JSON.stringify([{ machine: "tower", cwd: "/home/me/app", launcher: "codex", model: "", agent_type: "codex", mode: "", effort: "", at: "2026-01-01T00:00:00Z" }]));
+    await open();
+    expect(computer()).toContain("Tower");
+    await act(async () => q<HTMLButtonElement>("[data-recent-setup]")!.click());
+    await flush();
+    expect(recommended.at(-1)).toBe("codex");
+    expect(computer()).toBe("Tower");
+    expect(engine()).toBe("codex");
+  });
+});
+
+describe("changing the computer after Antigravity", () => {
+  it("opens no panel on a computer without an account, whose engine keeps its mark", async () => {
+    await open({ machineId: "mini" });
+    expect(engine()).toBe("agy");
+    await chooseComputer("tower");
+    expect(computer()).toBe("Tower");
+    expect(panel()).toBeNull();
+    expect(q('[data-blocker-code="account_required"]')).toBeNull();
+    expect(engine()).toBe("agy");
+  });
+
+  it("still asks which account on a computer that has one", async () => {
+    await open({ machineId: "mini" });
+    await chooseComputer("studio");
+    expect(q('[data-blocker-code="account_required"]')).not.toBeNull();
+    expect(panel()).not.toBeNull();
+  });
+
+  it("says its own default is used where that is another engine", async () => {
+    ownDefault = { tower: "claude" };
+    await open({ machineId: "mini" });
+    await chooseComputer("tower");
+    expect(engine()).toBe("claude");
+    expect(q('[data-testid="new-agent-dropped"]')?.textContent).toBe(t("newagent.carry_dropped", { name: "Antigravity CLI", computer: "Tower" }));
+    expect(panel()).toBeNull();
+  });
+});
+
+describe("a forward", () => {
+  it("is a first message of its own for Codex, which asks for one", async () => {
+    follows = "codex";
+    offers = { tower: ["codex"], mini: ["codex"], studio: ["codex"] };
+    await open();
+    expect(q('[data-blocker-code="prompt_required"]')).not.toBeNull();
+    await open({ forwards: [forward()] });
+    expect(send().disabled).toBe(false);
+    act(() => send().click());
+    expect(String(launched[0]?.text)).toContain("RetryPolicy");
+  });
+
+  it("starts with an empty box; the draft from before stays for the next New agent", async () => {
+    localStorage.setItem(DRAFT, "Old draft");
+    await open({ forwards: [forward()] });
+    expect(box().value).toBe("");
+    type("Start from this");
+    act(() => send().click());
+    expect(launched).toHaveLength(1);
+    expect(String(launched[0].text)).toContain("Start from this");
+    expect(String(launched[0].text)).not.toContain("Old draft");
+    expect(localStorage.getItem(DRAFT)).toBe("Old draft");
+    await open();
+    expect(box().value).toBe("Old draft");
+  });
+
+  it("left unsent loses neither its words nor the draft", async () => {
+    localStorage.setItem(DRAFT, "Old draft");
+    await open({ forwards: [forward()] });
+    type("Start from this");
+    await open({ forwards: [forward("Another")] });
+    expect(box().value).toBe("");
+    await open();
+    expect(box().value).toBe("Old draft\n\nStart from this");
+  });
+
+  it("keeps the words it comes with, without the draft", async () => {
+    localStorage.setItem(DRAFT, "Old draft");
+    await open({ forwards: [forward()], prompt: "Look into this" });
+    expect(box().value.trim()).toBe("Look into this");
+  });
+
+  it("reads as text over the box, and stays in view while there is no computer", async () => {
+    const quote = () => q("[data-new-agent-forward]")?.textContent;
+    await open({ forwards: [forward("> **Two** deadlines\n## Friday\n1. the `table`")] });
+    expect(quote()).toContain("Two deadlines\nFriday\n1. the table");
+    state.machines = [];
+    await open({ forwards: [forward("> **Two** deadlines")] });
+    expect(q('[data-testid="new-agent-no-computer"]')).not.toBeNull();
+    expect(quote()).toContain("Two deadlines");
+  });
+});

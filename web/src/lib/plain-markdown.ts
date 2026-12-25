@@ -42,21 +42,44 @@ function plainLine(line: string): string {
     .replace(HELD, (_, n: string) => held[+n]);
 }
 
-/** md as one line of plain text. */
-export function plainMarkdown(md: string | undefined): string {
+/** md's lines as plain text, blank ones, rules and a table's delimiter row dropped. `lists` keeps what the lines say by
+ *  themselves: an item's number or a bullet, and fenced code as written. Stops once it has `limit` characters. */
+function plainLines(md: string | undefined, lists: boolean, limit = Infinity): string[] {
   const lines: string[] = [];
+  let fenced = false;
+  let length = 0;
+  const add = (line: string) => {
+    if (!line) return;
+    lines.push(line);
+    length += line.length + 1;
+  };
   for (let line of (md ?? "").split("\n")) {
-    if (/^\s*(?:`{3,}|~{3,})/.test(line)) continue; // a fence: its code stays
+    if (length >= limit) break;
+    if (/^\s*(?:`{3,}|~{3,})/.test(line)) { // a fence: its code stays
+      fenced = !fenced;
+      continue;
+    }
+    if (lists && fenced) {
+      add(line.trim());
+      continue;
+    }
     if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) continue; // a rule
     if (/^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/.test(line) && line.includes("-") && line.includes("|")) continue; // a table's delimiter row
     line = line
       .replace(/^(?:\s*>)+\s?/, "")
       .replace(/^\s*#{1,6}\s+/, "")
-      .replace(/\s+#+\s*$/, "")
-      .replace(/^\s*(?:[-*+]|\d{1,9}[.)])\s+(?:\[[ xX]\]\s+)?/, "");
+      .replace(/\s+#+\s*$/, "");
+    const item = /^\s*([-*+]|\d{1,9}[.)])\s+(?:\[[ xX]\]\s+)?/.exec(line);
+    if (item) line = line.slice(item[0].length);
     if (/^\s*\|/.test(line)) line = line.replace(/^\s*\|/, "").replace(/\|\s*$/, "").replace(/\s*\|\s*/g, " · ");
     line = plainLine(line).replace(/\s+/g, " ").trim();
-    if (line) lines.push(line);
+    add(lists && item && line ? `${/\d/.test(item[1]) ? item[1] : "•"} ${line}` : line);
   }
-  return lines.join(" ");
+  return lines;
 }
+
+/** md as one line of plain text. */
+export const plainMarkdown = (md: string | undefined): string => plainLines(md, false).join(" ");
+
+/** md as plain text on its own lines (a quote's few lines), at most `limit` characters. */
+export const plainMarkdownLines = (md: string | undefined, limit: number): string => plainLines(md, true, limit).join("\n").slice(0, limit);
