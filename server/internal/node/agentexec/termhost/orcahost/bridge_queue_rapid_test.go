@@ -461,11 +461,18 @@ func (m *queueMachine) read(t *rapid.T) {
 	if row := m.app.of(m.id); row != nil {
 		was = row.Queued
 	}
-	if q := m.b.queues[m.orca]; q != nil && m.unseen { // the next read of it is orcaQueueRest later
-		q.readAt = q.readAt.Add(-orcaQueueRest)
+	if m.unseen {
+		m.later()
 	}
 	m.b.refresh(m.Context())
 	m.shows(t, was)
+}
+
+// later is orcaQueueRest later, when the queue of a chat at rest is read again.
+func (m *queueMachine) later() {
+	if q := m.b.queues[m.orca]; q != nil {
+		q.readAt = q.readAt.Add(-orcaQueueRest)
+	}
 }
 
 // glance is what the bridge does between two refreshes: at once after a change made in Persona, and now and then while a
@@ -492,6 +499,7 @@ func (m *queueMachine) glance(t *rapid.T) {
 // readUnderWay has the bridge read the chat while something is done with it in Persona: the read's answer, from before,
 // comes in after. The row then says what is so all the same.
 func (m *queueMachine) readUnderWay(t *rapid.T) {
+	m.later()
 	ready, release := m.fake.Hold("agentSession.history")
 	done := make(chan struct{})
 	go func() {
