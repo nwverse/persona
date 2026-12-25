@@ -1073,21 +1073,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		return nativeArchiveResult{Native: nativeArchiveDone, Via: "runtime"}, nil, true
 	case "session.seen":
-		// Only a runtime with an unread mark of its own is told (caps.seen); for any other there is nothing to clear.
-		if !caps.Seen || strings.Contains(p.SessionID, subagentSep) {
-			return okResult(nil), nil, true
+		if caps.Seen && !strings.Contains(p.SessionID, subagentSep) {
+			err = runtimeextras.SendSeen(proto.NewRuntimeSeen(p.SessionID, p.RuntimeReadTurn), h.row, call)
 		}
-		args := map[string]any{"session_id": p.SessionID}
-		if p.RuntimeReadTurn != "" {
-			h.mu.Lock()
-			current, listed := h.rowLocked(p.SessionID)
-			h.mu.Unlock()
-			if !listed || current.RuntimeReadTurn() != p.RuntimeReadTurn {
-				return okResult(nil), nil, true
-			}
-			args["runtime_read_turn"] = p.RuntimeReadTurn
-		}
-		_, err := call("session.seen", args)
 		return okResult(err), err, true
 	case "session.rename":
 		if p.Title == nil {
