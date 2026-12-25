@@ -4548,6 +4548,9 @@ struct ChatView: View {
                 .flippedBack()
                 .id("rewound-tail-disclosure")
             }
+            if !editBranches.viewingHistory, viewing == nil, pending.isEmpty {
+                RewindStuckTurn(key: key, menu: menu)
+            }
             // A voice call's captions, the thread's last rows while it is bound here (docs/assistant/voice.md 6.2): they read the
             // call themselves; the page only asks whether one is bound.
             if viewing == nil, !editBranches.viewingHistory, let voice = model.voice, voice.isBound(to: key) {
@@ -5045,6 +5048,7 @@ struct ChatView: View {
             }
         }
         .rewindDialogs(menu: menu)
+        .sheet(item: $menu.rewindPoint) { start in RewindPointSheet(key: key, start: start.id, menu: menu) }
         // Stage the onChange/task modifier tail as its own expression. Written as a dot-continuation of
         // `return presented` it was one ~18-level generic chain that Xcode 26.0 could not type-check in
         // reasonable time (ChatView.swift:3757 error, #21353; the same split as #2971). Runtime unchanged.
@@ -7293,6 +7297,12 @@ struct ChatView: View {
             return eligibility.canRewind ? "" : (eligibility.blockReason?.localizedLabel ?? Rewind.block(model.session(key)))
         }
         menu.rewindOffer = { [model, key] in Rewind.offer(model.session(key)) }
+        menu.rewindsToPoint = { [model, key] itemID, item in
+            guard let session = model.session(key), session.capabilities?.rewindAnyPoint == true else { return nil }
+            guard itemID.contains("#"), !itemID.hasPrefix("line"), !model.rewinding.contains(key),
+                  let item = item ?? model.chat(key).items.first(where: { $0.id == itemID }) else { return false }
+            return RewindPoint.evaluate(session: session, item: item, entry: [item]).canRewind
+        }
         menu.session = { [model, key] in model.session(key) }
         menu.source = { [model, key] in
             let s = model.session(key)

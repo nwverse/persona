@@ -712,6 +712,12 @@ Chat page:
     node checks screen then /rewind; success notice and restores message into App input if Claude input cleared, failures explain (old hub, full-permission credential required, node refusal).
     Rewound turns refetch on `history` change. Six buttons divide chat width when needed. Mock `MOCK_REWIND=1`,
     review session, `-showRewind bar|ask|run` (bar / picker / directly rewind chat only).
+  - Rewind to any point (#41719, web #40310, `RewindPoints.swift`, `RewindPointSheet.swift`): in a Persona conversation with
+    `capabilities.rewind_any_point`, Rewind is in the menu of every message and reply, whoever started the turn (a relayed or supervision
+    message opens its menu on a long press only there). It asks for a preview first and shows what goes; when the chat moves on meanwhile it
+    asks again before Rewind can be tapped. "Choose another turn" opens the list of turns, newest first; a turn that is out of reach says why
+    and offers a branch. A refused, failed or interrupted last turn has "Rewind to before this turn" under it. Only the owner's own words go
+    back into the composer. Without the capability the rule above stays. Tests: `RewindPointTests` (replays `rewind_points.json`).
   - Why Select text opens a page: MarkdownUI messages are groups of SwiftUI Text blocks (paragraphs/lists/tables); on iOS Text supports
     whole-block copying, not draggable partial or cross-block selection. Inline selection would require UITextView relayout and lose table/code styles. Technical limitation: keep the separate text page.
   - Share (`ShareCard.swift`): render a card (gradient background + white/dark card: Claude or Me, source "app › leader", time, body,

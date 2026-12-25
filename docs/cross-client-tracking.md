@@ -21,7 +21,7 @@
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | [orca-bot-rows](#orca-bot-rows) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [reply-visualizations](#reply-visualizations) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
-| [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [rewind-any-point](#rewind-any-point) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 | [selective-background-unread](#selective-background-unread) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [extension-page-uploads](#extension-page-uploads) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [extension-side-panel](#extension-side-panel) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
@@ -151,13 +151,13 @@
 4. **Client status**:
    - **Server** (`shipped`): Claude Code conversations. Codex and Antigravity do not advertise the capability yet.
    - **Web** (`shipped`): List, confirmation, message menus and the refusal's action. The list's menu entry and the button on messages nobody typed start hidden (Interface Layout).
-   - **iOS** (`gap`): Keeps the eligibility.json rule.
+   - **iOS** (`shipped`): Message menus on any turn and reply, the confirmation with the list behind it, and the way back under a refused, failed or interrupted turn.
    - **Android** (`gap`): Keeps the eligibility.json rule.
    - **Harmony** (`gap`): Keeps the eligibility.json rule.
 5. **Exit bar**: Every client replays rewind_points.json.
 6. **Evidence**:
-   - Issues: [#40310](https://github.com/nwverse/persona/issues/40310)
-   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind.go`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
+   - Issues: [#40310](https://github.com/nwverse/persona/issues/40310), [#41719](https://github.com/nwverse/persona/issues/41719)
+   - Paths: `server/internal/transcript/rewind_point.go`, `server/internal/node/assistant_rewind.go`, `apple/Shared/RewindPoints.swift`, `apple/Persona/Views/Chat/RewindPointSheet.swift`, `web/src/lib/rewind-points.ts`, `web/src/pages/rewind/RewindPicker.tsx`, `spec/fixtures/rewind-edit/rewind_points.json`
 
 ### selective-background-unread
 

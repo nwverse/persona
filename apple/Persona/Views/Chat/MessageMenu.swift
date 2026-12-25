@@ -65,6 +65,11 @@ final class MessageMenu {
     @ObservationIgnored var rewindItemBlock: ((String) -> String?)?
     /// What the chat's session offers once it is tapped (#6294, #18238, `Rewind.offer`): its own lines, the files too.
     @ObservationIgnored var rewindOffer: () -> Rewind.Offer = { .init() }
+    /// Rewind to any point (`rewind_any_point`), whoever wrote the message: whether this one can be, or nil where the
+    /// conversation does not offer it and only the rules above apply. The item is looked up by its id when it is not given.
+    @ObservationIgnored var rewindsToPoint: (String, Item?) -> Bool? = { _, _ in nil }
+    /// The point whose Rewind was tapped: the chat shows the confirmation (`RewindPointSheet`).
+    var rewindPoint: RewindStart?
     /// The message of yours whose Rewind was tapped: the chat asks what to restore (a dialog of the page, like `more`).
     var rewinding: RewindAsk?
     /// The reply whose ⋯ was tapped: the chat shows its menu (a dialog of the page, not of the bar, which the list's
@@ -208,6 +213,11 @@ struct RewindAsk: Identifiable, Equatable {
     var id: String
     var text: String
     var restore: Rewind.Restore? = nil
+}
+
+/// Where a rewind to any point starts: the item its confirmation is about.
+struct RewindStart: Identifiable, Equatable {
+    var id: String
 }
 
 struct SelectableText: Identifiable {
@@ -659,7 +669,9 @@ struct MessageActionBar: View {
     /// Your own message offers Rewind when the session supports it (including assistant conversations with
     /// `capabilities.rewind == true`, #18238) and the message is eligible (or only transiently blocked so the dialog explains why).
     static func rewinds(id: String, isUser: Bool, menu: MessageMenu) -> Bool {
-        guard isUser, menu.rewind != nil, !menu.viewingHistory() else { return false }
+        guard !menu.viewingHistory() else { return false }
+        if let point = menu.rewindsToPoint(id, nil) { return point }
+        guard isUser, menu.rewind != nil else { return false }
         return rewinds(id: id, menu: menu, eligibility: menu.editEligibility(id))
     }
 
@@ -780,7 +792,14 @@ struct MessageActionBar: View {
         }
         let allowsEdit = isUser && !pending && !menu.viewingHistory()
         let showsEdit = allowsEdit && shows(.edit)
-        let showsRewind = allowsEdit && menu.rewind != nil && (shows(.rewindConversation) || shows(.rewindCode))
+        // Any turn or reply where the conversation takes it, whoever wrote it; its confirmation says what goes.
+        let point = pending || menu.viewingHistory() || !shows(.rewindConversation) ? nil : menu.rewindsToPoint(id, bar.starItem)
+        if point == true {
+            all.append(Action(placement: .rewindConversation, title: String(localized: "Rewind"), symbol: Theme.Icon.rewindChat) {
+                menu.rewindPoint = RewindStart(id: id)
+            })
+        }
+        let showsRewind = point == nil && allowsEdit && menu.rewind != nil && (shows(.rewindConversation) || shows(.rewindCode))
         // The lift resolves one message on demand. The shortcut reads just that transcript entry.
         let eligibility: RewindEditEligibility? = if showsEdit || showsRewind {
             if pinned { bar.starItem.flatMap { menu.shortcutEligibility?($0) } }

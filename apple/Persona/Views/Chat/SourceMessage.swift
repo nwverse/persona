@@ -19,6 +19,7 @@ struct SourceMessage: View, Equatable {
     @Environment(\.loadFullText) private var loadFullText
     @Environment(\.rowMemoScope) private var memoScope
     @Environment(\.chatPin) private var pin
+    @Environment(MessageMenu.self) private var menu: MessageMenu?
 
     nonisolated static func == (a: Self, b: Self) -> Bool {
         a.item == b.item && a.source == b.source && a.showsSource == b.showsSource && a.hidesPrompt == b.hidesPrompt &&
@@ -44,6 +45,8 @@ struct SourceMessage: View, Equatable {
 
     var body: some View {
         content
+            // Its menu holds Rewind, so it opens only where the conversation goes back to any turn.
+            .messageLongPress(id: item.id, opens: { menu?.rewindsToPoint(item.id, item) == nil }) { content }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, Theme.Space.xxl)
             .chatPinned(pinKey)
