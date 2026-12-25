@@ -330,13 +330,13 @@ class ReservedIdTests(unittest.TestCase):
         return ''.join('/%s @maintainer\n' % d for d in dirs)
 
     def test_office_is_reserved_with_the_handed_off_built_ins(self):
-        self.assertEqual(set(manifest.RESERVED_IDS), {'imessage', 'office', 'voice', 'volc', 'github', 'mail'})
+        self.assertEqual(set(manifest.RESERVED_IDS), {'imessage', 'office', 'voice', 'volc', 'github', 'mail', 'recording'})
         self.assertIn('extensions/office/', manifest.CODEOWNED)
 
     def test_imessage_is_reserved_before_any_package_is_merged(self):
         # nwverse/persona#16271 E0: the first-party Messages id is reserved with the same protection as office,
         # voice and volc, before any package of that id can be merged and signed.
-        self.assertEqual(manifest.RESERVED_IDS, ('imessage', 'office', 'voice', 'volc', 'github', 'mail'))
+        self.assertEqual(manifest.RESERVED_IDS, ('imessage', 'office', 'voice', 'volc', 'github', 'mail', 'recording'))
         self.assertIn('extensions/imessage/', manifest.CODEOWNED)
         self.assertEqual(
             manifest.check_reserved('squat', {'id': 'squat', 'replaces': 'imessage'}),
@@ -345,10 +345,10 @@ class ReservedIdTests(unittest.TestCase):
         )
 
     def test_github_and_mail_are_reserved_before_their_sensitive_handoffs(self):
-        # nwverse/persona#38964: a third-party package cannot take either sensitive connector's name through
+        # nwverse/persona#38964, #36339: a third-party package cannot take a sensitive first-party id through
         # "replaces", and adding the top-level directory itself needs the same code-owner review as the other
         # first-party ids.
-        for reserved in ('github', 'mail'):
+        for reserved in ('github', 'mail', 'recording'):
             with self.subTest(reserved=reserved):
                 directory = 'extensions/%s/' % reserved
                 self.assertIn(reserved, manifest.RESERVED_IDS)
@@ -404,10 +404,10 @@ class ReservedIdTests(unittest.TestCase):
         self.assertIn("replaces the reserved first-party id 'imessage'", stderr.getvalue())
 
     def test_replacing_github_or_mail_fails_the_check(self):
-        # The full check, not only the helper, refuses a spoofed predecessor for either sensitive id.
+        # The full check, not only the helper, refuses a spoofed predecessor for any sensitive id.
         old = manifest.ROOT
         self.addCleanup(setattr, manifest, 'ROOT', old)
-        for reserved in ('github', 'mail'):
+        for reserved in ('github', 'mail', 'recording'):
             with self.subTest(reserved=reserved):
                 d = pathlib.Path(tempfile.mkdtemp())
                 self.addCleanup(shutil.rmtree, d)
@@ -423,7 +423,8 @@ class ReservedIdTests(unittest.TestCase):
     def test_a_missing_reserved_rule_is_named(self):
         self.codeowners('# owners\n\n' + self.rules('.github/', 'scripts/', 'extensions/imessage/',
                                                       'extensions/voice/', 'extensions/volc/',
-                                                      'extensions/github/', 'extensions/mail/'))
+                                                      'extensions/github/', 'extensions/mail/',
+                                                      'extensions/recording/'))
         bad = manifest.check_codeowners()
         self.assertEqual(len(bad), 1, bad)
         self.assertIn('no rule owns /extensions/office/', bad[0])
@@ -435,7 +436,8 @@ class ReservedIdTests(unittest.TestCase):
         # The CODEOWNERS check must require the imessage rule exactly as it requires the office rule.
         self.codeowners('# owners\n\n' + self.rules('.github/', 'scripts/', 'extensions/office/',
                                                       'extensions/voice/', 'extensions/volc/',
-                                                      'extensions/github/', 'extensions/mail/'))
+                                                      'extensions/github/', 'extensions/mail/',
+                                                      'extensions/recording/'))
         bad = manifest.check_codeowners()
         self.assertEqual(len(bad), 1, bad)
         self.assertIn('no rule owns /extensions/imessage/', bad[0])
@@ -444,7 +446,7 @@ class ReservedIdTests(unittest.TestCase):
         self.assertIn('no rule owns /extensions/imessage/', stderr.getvalue())
 
     def test_a_missing_github_or_mail_rule_is_named(self):
-        for missing in ('github', 'mail'):
+        for missing in ('github', 'mail', 'recording'):
             with self.subTest(missing=missing):
                 owned = [i for i in manifest.RESERVED_IDS if i != missing]
                 self.codeowners(self.rules('.github/', 'scripts/', *('extensions/%s/' % i for i in owned)))
@@ -464,7 +466,7 @@ class ReservedIdTests(unittest.TestCase):
 
     def test_patterns_and_owners_it_cannot_evaluate_are_refused(self):
         rules = self.rules('.github/', 'scripts/', 'extensions/voice/', 'extensions/volc/',
-                           'extensions/github/', 'extensions/mail/')
+                           'extensions/github/', 'extensions/mail/', 'extensions/recording/')
         location = 'CODEOWNERS:%d:' % (len(rules.splitlines()) + 1)
         for line, rule_error, missing in (
                 ('* @maintainer', True, ('office', 'imessage')),

@@ -482,7 +482,7 @@ extension Theme {
         static let allMachines = "square.grid.2x2"
         /// Morning Overview (#23301): the 2x2 morning summary grid in the sidebar.
         static let overview = allMachines
-        /// Personal Agents: the Lark gateway's personal agents page (the Agents list's toolbar).
+        /// The Bots page: the Lark gateway's personal agents and the computers' bots (the Agents list's toolbar).
         static let personalAgents = "person.crop.circle.badge.checkmark"
         /// A computer whose kind is not known.
         static let machine = "desktopcomputer"

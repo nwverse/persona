@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,12 +26,12 @@ func TestAgyStartupErrorsPreemptReadiness(t *testing.T) {
 	const pane = "w1:p2"
 	const diagnostic = `error: invalid model selection (--model "" --effort "max"): model has no "max" effort`
 	f.setScreen(pane, diagnostic+"\n"+agyIdleScreen)
-	if err := n.agyTrustFolder(t.Context(), pane, nil, &agyWelcomeWatch{}); err == nil || err.Error() != diagnostic {
+	if err := n.agyTrustFolder(t.Context(), pane, nil, &panebind.WelcomeWatch{}); err == nil || err.Error() != diagnostic {
 		t.Fatalf("readiness accepted an invalid selection: %v", err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if _, _, err := n.waitWorkAgent(ctx, pane, agyAgent, nil, &agyWelcomeWatch{}); err == nil || err.Error() != diagnostic {
+	if _, _, err := n.waitWorkAgent(ctx, pane, agyAgent, nil, &panebind.WelcomeWatch{}); err == nil || err.Error() != diagnostic {
 		t.Fatalf("process discovery missed an exit before agy was detected: %v", err)
 	}
 }
@@ -122,14 +123,6 @@ func TestAgyStartTrustDialogThatStaysIsBounded(t *testing.T) {
 // loads its keyring sign-in, then draws its input box by itself (#19638).
 const agyWelcomeScreen = " Welcome to Antigravity CLI\n\n Choose your color scheme\n > Dark\n   Light\n\n ↑/↓ Navigate · enter Confirm\n"
 
-// withAgyWelcomeGrace sets how long agy's welcome screen may stay up before a start fails on it.
-func withAgyWelcomeGrace(t *testing.T, grace time.Duration) {
-	t.Helper()
-	old := agyWelcomeGrace
-	agyWelcomeGrace = grace
-	t.Cleanup(func() { agyWelcomeGrace = old })
-}
-
 // A welcome screen that gives way to the input box is not first-run setup: the start goes on and types its first
 // message (#19638).
 func TestAgyStartWelcomeScreenThatClearsIsNotFirstRunSetup(t *testing.T) {
@@ -164,7 +157,7 @@ func TestAgyWelcomeScreenThatClearsPassesEachStartWait(t *testing.T) {
 	const pane = "w1:p2"
 	f.reply("agent.get", agentWithStatus(agyAgent, proto.StatusIdle)(0, home))
 	f.screenSteps(pane, func(c herdrCall) bool { return c.Method == "pane.read" }, agyWelcomeScreen, agyIdleScreen)
-	if err := n.agyTrustFolder(t.Context(), pane, nil, &agyWelcomeWatch{}); err != nil {
+	if err := n.agyTrustFolder(t.Context(), pane, nil, &panebind.WelcomeWatch{}); err != nil {
 		t.Fatalf("the trust wait failed on a welcome screen that cleared: %v", err)
 	}
 
@@ -178,7 +171,7 @@ func TestAgyWelcomeScreenThatClearsPassesEachStartWait(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	if _, _, err := n.waitWorkAgent(ctx, pane, agyAgent, nil, &agyWelcomeWatch{}); err != nil {
+	if _, _, err := n.waitWorkAgent(ctx, pane, agyAgent, nil, &panebind.WelcomeWatch{}); err != nil {
 		t.Fatalf("process discovery failed on a welcome screen that cleared: %v", err)
 	}
 }
@@ -186,28 +179,27 @@ func TestAgyWelcomeScreenThatClearsPassesEachStartWait(t *testing.T) {
 // A welcome screen that stays is first-run setup: once the grace is over, each wait fails the start and says so.
 func TestAgyWelcomeScreenThatStaysIsFirstRunSetup(t *testing.T) {
 	withAgyTrustWait(t, 5*time.Second)
-	withAgyWelcomeGrace(t, 200*time.Millisecond)
+	const grace = 200 * time.Millisecond
 	n, f, _ := herdrNode(t)
 	const pane = "w1:p2"
 	f.setScreen(pane, agyWelcomeScreen)
 	began := time.Now()
-	err := n.agyTrustFolder(t.Context(), pane, nil, &agyWelcomeWatch{})
+	err := n.agyTrustFolder(t.Context(), pane, nil, panebind.NewWelcomeWatchWithGrace(grace))
 	if err == nil || !strings.Contains(err.Error(), "first-run setup") {
 		t.Fatalf("the trust wait accepted a welcome screen that stayed: %v", err)
 	}
-	if took := time.Since(began); took < agyWelcomeGrace || took > 3*time.Second {
-		t.Errorf("failed after %s, want after the %s grace and well before the trust wait's bound", took, agyWelcomeGrace)
+	if took := time.Since(began); took < grace || took > 3*time.Second {
+		t.Errorf("failed after %s, want after the %s grace and well before the trust wait's bound", took, grace)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	if _, _, err := n.waitWorkAgent(ctx, pane, agyAgent, nil, &agyWelcomeWatch{}); err == nil || !strings.Contains(err.Error(), "first-run setup") {
+	if _, _, err := n.waitWorkAgent(ctx, pane, agyAgent, nil, panebind.NewWelcomeWatchWithGrace(grace)); err == nil || !strings.Contains(err.Error(), "first-run setup") {
 		t.Fatalf("process discovery accepted a welcome screen that stayed: %v", err)
 	}
 }
 
 func TestAgyStartAcceptsOnlyTheHighlightedColorBeforeDelivering(t *testing.T) {
-	withAgyTrustWait(t, 3*time.Second)
-	withAgyWelcomeGrace(t, 30*time.Millisecond)
+	withAgyTrustWait(t, 300*time.Millisecond)
 	x := newWorkFirstFixture(t, agyAgent, func(submissions int, home string) any {
 		status := proto.StatusIdle
 		if submissions > 0 {
@@ -420,7 +412,7 @@ func TestAgyEligibilityStopsFirstMessage(t *testing.T) {
 	const refusal = "⚠ Eligibility Check\n  ⎿  Eligibility check failed: private detail\n" + agyStatusLineScreen
 	x := newWorkFirstFixture(t, agyAgent, agentWithStatus(agyAgent, proto.StatusIdle))
 	x.f.setScreen(pane, refusal)
-	if err := x.n.agyTrustFolder(t.Context(), pane, nil, &agyWelcomeWatch{}); rpcCode(err) != notDelivered || strings.Contains(err.Error(), "private detail") {
+	if err := x.n.agyTrustFolder(t.Context(), pane, nil, &panebind.WelcomeWatch{}); rpcCode(err) != notDelivered || strings.Contains(err.Error(), "private detail") {
 		t.Fatalf("want a safe refusal, got %v", err)
 	}
 	if err := x.n.workAgentFirst(i18n.With(t.Context(), i18n.En), pane, "example", agyAgent, agyFirstMessage); err != nil || x.submissions.Load() != 0 {
