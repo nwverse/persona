@@ -332,7 +332,12 @@ export function StagedNewAgentPage({
     if (next === AUTO_MACHINE) {
       autoMachineRef.current = true;
       setAutoMachine(true);
-      if (bestMachineId) setRawMid(bestMachineId);
+      if (bestMachineId) {
+        // the one the choice named: leaving an Antigravity account behind clears the launcher, and the best for the next
+        // question could be a third computer
+        setAutoStaysOn(bestMachineId);
+        setRawMid(bestMachineId);
+      }
       return;
     }
     autoMachineRef.current = false;

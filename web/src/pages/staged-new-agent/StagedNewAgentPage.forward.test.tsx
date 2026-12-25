@@ -261,6 +261,31 @@ describe("the computer Auto picks", () => {
     expect(launched).toMatchObject([{ machineId: "tower", permissionMode: "plan" }]);
   });
 
+  it("is the computer the link names, with the account asked there, though another is the best for the default", async () => {
+    follows = "claude";
+    offers = { tower: ["claude", "agy"], mini: ["claude"], studio: ["claude", "agy"] };
+    await open();
+    expect(computer()).toContain("Tower");
+    full = ["tower"];
+    await pickModel("model:agy\nexample-pro");
+    const link = q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!;
+    expect(link.textContent).toContain("Studio");
+    await act(async () => link.click());
+    await flush();
+    expect(computer()).toContain("Studio");
+    expect(q('[data-blocker-code="account_required"]')).not.toBeNull();
+  });
+
+  it("gives no reason from an earlier answer once another engine was picked", async () => {
+    const line = () => q('[data-testid="new-agent-machine-recommendation"]');
+    await open({ machineId: "tower" });
+    expect(line()?.textContent).toContain("launcher missing");
+    answer = new Promise(() => {});
+    await pickModel("model:claude\nopus");
+    expect(recommended).toEqual(["agy"]);
+    expect(line()).toBeNull();
+  });
+
   it("says so when the computer something was picked on can't run the start, and offers the one that can", async () => {
     let release!: () => void;
     answer = new Promise((r) => { release = r; });

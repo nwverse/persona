@@ -6,8 +6,9 @@ import type { PlacementRecommendation, PlacementRecommendResponse } from "../../
 import { usePlacementRecommend, type PlacementLoadState } from "../../lib/placement-recommend";
 
 export interface AutoComputer {
-  /** The answer to show: the last one while the next is read, so nothing on the page comes and goes. */
+  /** The question being asked now: an earlier answer says nothing about why a computer can't run this start. */
   state: PlacementLoadState<PlacementRecommendResponse>;
+  /** The last answer's while the next is read, so Auto and its name don't come and go. */
   recommendations: PlacementRecommendation[] | undefined;
   /** The hub's best computer, "" for none. */
   best: string;
@@ -32,10 +33,9 @@ export function useAutoComputer({ enabled, launcher, headers, scope, online, sta
   const last = useRef<{ scope: string; data: PlacementRecommendResponse } | null>(null);
   if (read.data) last.current = { scope, data: read.data };
   else if (!enabled || read.status !== "loading" || last.current?.scope !== scope) last.current = null;
-  const held = last.current?.data;
-  const state = read.data || !held ? read : { ...read, status: "ready" as const, data: held };
-  const recommendations = state.data?.recommendations;
+  const data = last.current?.data;
+  const recommendations = data?.recommendations;
   const known = (id: string | undefined) => (id && online.some((m) => m.id === id) ? id : "");
-  const best = known(state.data?.auto_machine_id);
-  return { state, recommendations, best, target: known(stayOn) || best };
+  const best = known(data?.auto_machine_id);
+  return { state: read, recommendations, best, target: known(stayOn) || best };
 }

@@ -50,7 +50,8 @@ function plainLine(line: string, tags = TAG): string {
  *  `limit` characters, and reads no more than that of one line (cleaning a long one costs its length squared). */
 function plainLines(md: string | undefined, whole: boolean, limit = Infinity): string[] {
   const lines: string[] = [];
-  let fenced: false | "own" | "quoted" = false;
+  let fenced = false;
+  let ownFence = false; // not one inside a quote: a `>` in it is code
   let length = 0;
   const add = (line: string) => {
     if (!line) return;
@@ -59,14 +60,15 @@ function plainLines(md: string | undefined, whole: boolean, limit = Infinity): s
   };
   for (let line of (md ?? "").split("\n")) {
     if (length >= limit) break;
-    const quoted = whole && fenced !== "own" && /^\s*>/.test(line); // in a block of its own a `>` is code
+    const quoted: boolean = whole && !(fenced && ownFence) && /^\s*>/.test(line);
     if (quoted) line = line.replace(/^(?:\s*>)+\s?/, "");
     if (line.length > limit) {
       line = line.slice(0, limit).replace(/[*_~`]+$/, ""); // half a mark is none
       length = limit; // what follows the cut is not shown as if it came next
     }
     if (/^\s*(?:`{3,}|~{3,})/.test(line)) { // a fence: its code stays
-      fenced = !fenced && (quoted ? "quoted" : "own");
+      fenced = !fenced;
+      ownFence = !quoted;
       continue;
     }
     if (whole && fenced) {
