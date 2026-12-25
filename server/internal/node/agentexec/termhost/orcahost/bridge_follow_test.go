@@ -25,8 +25,9 @@ type watchLocal struct {
 	gone atomic.Bool
 }
 
-func (l *watchLocal) Watched(string) bool { return !l.gone.Load() }
-func (*watchLocal) StartPrefix() string   { return "persona-" }
+func (l *watchLocal) Watched(string) bool                  { return !l.gone.Load() }
+func (*watchLocal) StartPrefix() string                    { return "persona-" }
+func (*watchLocal) Images([]proto.Image) ([]string, error) { return nil, nil }
 
 // toNode is the bridge's connection as far as its pushes go.
 type toNode struct {
@@ -328,6 +329,99 @@ func TestWhatOrcaForgotComesWhole(t *testing.T) {
 		t.Fatalf("%v are neither there nor in a fold after %+v", lost, idsOf(pushes...))
 	}
 	c.showsAsOpenedNow("the app that was there")
+}
+
+// A page of a chat that others have open, too, is read after they were told what it holds. Else the step that ended last
+// would be pushed to the app that opened with it in a fold, and take the place of the fold.
+func TestAnAppThatOpensAFollowedChatKeepsItsFold(t *testing.T) {
+	c := watchedChat(t)
+	c.j.Write("u1", said("user", "Hello"))
+	c.opens(orcaWatchParams{})
+	for i := range 3 {
+		c.j.Write(fmt.Sprintf("tool:c%d", i), called(fmt.Sprintf("c%d", i), "shell", `{"command":"make"}`, "running"))
+	}
+	c.look()
+	for i := range 3 {
+		c.j.Write(fmt.Sprintf("tool:c%d", i), called(fmt.Sprintf("c%d", i), "shell", `{"command":"make"}`, "completed", ended("ok", 0)))
+	}
+	got, err := c.b.request(t.Context(), "session.items", json.RawMessage(`{"session_id":"persona_open","turns":2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var other openApp
+	other.open(*got.(*itemsPage))
+	if told := idsOf(c.node.take()...); !slices.Equal(told, []string{"2#1", "3#1", "4#1"}) {
+		t.Fatalf("before the page the others were told of %v", told)
+	}
+	c.from = 7
+	c.j.Write("a1", said("assistant", "Done."))
+	pushes, _ := c.look()
+	for _, p := range pushes {
+		other.catchUp(p.itemsPage)
+	}
+	if shown := other.shows(); len(shown) != 3 || shown[1].Fold == nil || shown[1].Fold.Items != 6 || shown[2].Text != "Done." {
+		t.Fatalf("the app that opened it shows %+v", shown)
+	}
+}
+
+// When everybody has left a chat and somebody opens it again, the app reads it. What happened in between is not pushed to
+// it as well, though the hub names the place it was told of last.
+func TestAChatOpenedAgainIsReadByTheApp(t *testing.T) {
+	c := watchedChat(t)
+	c.j.Write("u1", said("user", "Hello"))
+	c.opens(orcaWatchParams{})
+	c.j.Write("a1", said("assistant", "Hello."))
+	c.look()
+	c.b.unwatch(openedID)
+	for i := range 5 {
+		c.j.Write(fmt.Sprintf("b%d", i), said("assistant", "Something else"))
+	}
+	c.opens(orcaWatchParams{SinceSeq: 2, History: "orca:ep-1"})
+	if pushes, _ := c.look(); len(pushes) != 0 {
+		t.Fatalf("what the app reads itself is pushed: %+v", pushes)
+	}
+	c.j.Write("a2", said("assistant", "And this."))
+	if pushes, _ := c.look(); !slices.Equal(idsOf(pushes...), []string{"8#0"}) {
+		t.Fatalf("what follows: %+v", pushes)
+	}
+	c.showsAsOpenedNow("opened again")
+}
+
+// What an app has the bridge write to a chat has the chat looked at now; what it only reads or marks as seen does not.
+func TestWritingToAChatHasItLookedAt(t *testing.T) {
+	c := watchedChat(t)
+	c.j.Write("u1", said("user", "Hello"))
+	c.opens(orcaWatchParams{})
+	for _, method := range []string{"agentSession.send", "agentSession.cancel", "agentSession.close"} {
+		c.fake.Handle(method, func(orcarttest.Params) any { return orcarttest.Params{"ok": true, "value": orcarttest.Params{}} })
+	}
+	for _, tc := range []struct {
+		method, params string
+		looks          bool
+	}{
+		{"session.items", `"turns":2`, false}, {"session.items", `"after_seq":0`, false}, {"session.item", `"item_id":"1#0"`, false}, {"session.seen", `"x":1`, false},
+		{"session.send", `"text":"Go on","client_msg_id":"m-1"`, true}, {"session.interrupt", `"x":1`, true}, {"session.close", `"x":1`, true},
+	} {
+		if _, err := c.b.request(t.Context(), tc.method, json.RawMessage(`{"session_id":"persona_open",`+tc.params+`}`)); err != nil {
+			t.Fatalf("%s: %v", tc.method, err)
+		}
+		looks := false
+		select {
+		case <-c.o.nudged:
+			looks = c.o.wrote.Swap(false)
+		default:
+		}
+		if looks != tc.looks {
+			t.Errorf("%s {%s} has it looked at: %v, want %v", tc.method, tc.params, looks, tc.looks)
+		}
+	}
+	c.b.starts = map[string]orcaStarted{}
+	c.b.wroteTo("codex_other")
+	select {
+	case <-c.o.nudged:
+		t.Error("a write to another chat has this one looked at")
+	default:
+	}
 }
 
 // A chat Persona has just started is known before Orca lists it.

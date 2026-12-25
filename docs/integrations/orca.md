@@ -314,7 +314,7 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   `payloadFingerprint` is SHA-256 of canonical JSON `{method, sessionId, fields}` (sorted keys, no spaces, escaping as JavaScript `JSON.stringify`).
   Approvals and questions use `agentSession.respondTo:approval` / `respondTo:question`. `expectedRuntimeFence` comes from `page.fence` in `history`
   (no longer compared since 1.4.246, but must be a positive integer). `refusal` with `ok:false` means nothing was done; `agent_session_operation_unknown` means completion is unknown.
-- **Socket has request/response methods only**: `agentSession.subscribe*` are streaming methods available only on paired WebSocket, so this uses polling.
+- **Socket has request/response methods only**: `agentSession.subscribe*` are streaming methods available only on paired WebSocket, so this uses polling ("An open chat" below).
 - **Live checks** (2026-11-05, Orca 1.4.246, newly created test sessions closed afterward): `setOption`, `send` (same operation ID resend does not send twice),
   Bash approval card content and deny (file not created), answering an already answered approval, `cancel` (working → stopped), and `close` all matched the behavior above.
 
@@ -324,7 +324,7 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
 `server/internal/node/agentexec/termhost/orcahost`. The shapes were read from live chats of 1.4.322 and are the same in the bundles since 1.4.277. A field whose shape is new reads as empty.
 
 - **Pages** (`bridge_items.go`). A row's `sequence` is the journal event that first wrote it. Writing the row again (a call that ends, a reply that grows) is a later event and does not
-  move it. So an item is `<seq>#<index>` in its row's place, a call `n` and its result `n+1`, and `history` is the journal's epoch (`orca:<epoch>`), which a rewind or a cleared context changes.
+  move it; only the row of a message somebody sends moves, once ("An open chat" below). So an item is `<seq>#<index>` in its row's place, a call `n` and its result `n+1`, and `history` is the journal's epoch (`orca:<epoch>`), which a rewind or a cleared context changes.
   - Back: `turns` goes back to whole questions, at most 2,000 rows; `limit` counts items. A page never starts inside a row, nor between a change and the call that made it,
     however long ago that began.
     The newest page may end on a thought Orca has only begun to write. It stays out of the fold (`transcript.FoldWorkLatest`): it comes again as it grows, and an app takes a fold away
@@ -361,6 +361,37 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
 - A row with `agentId` is a subagent's own and is left out. Pictures (`image-ref`) are not shown yet.
 - The fake runtime answers from `orcarttest.Journal`, which keeps these rules. Tool calls as blocks of a message, an older form, are still read; Codex's `request_user_input_async` is one, and is left out because
   the text beside it says the question.
+
+### An open chat (#41424)
+
+While somebody has a chat open whose content is the journal, the hub watches it (`session.watch`) and the bridge pushes what happens in it (`session.items`, `bridge_follow.go`). A chat whose content the node reads from a
+Claude transcript is the node's to follow (`transcript: true`). The local socket has no pushes, so the bridge looks at the journal's end: one `agentSession.history` call (`tail`, one row). Only when that moved does it read
+what is new, with the same `after_seq` page an app gets that asks. So an open chat shows what opening it again shows.
+
+- **How often** (one call each time; 4 to 10 ms on a live Orca with 29 chats and journals of up to 32,000 events):
+
+  | The chat | Looked at | Calls to Orca in a minute |
+  | --- | --- | --- |
+  | something happened in the last 10 seconds, or Persona just wrote to it | every 0.4 s | 150, and one or two for each thing that is new |
+  | works and says nothing (a long command) | every second | 60 |
+  | at rest, or waiting for a person's answer | every 5 s | 12 |
+  | closed, not listed, or open nowhere | not at all | 0 |
+
+  It is also looked at once right after Persona wrote to it (a message, a stop, an answer to a card), and when its row in `worktree.ps` changed (a turn began at the computer), which the bridge reads every 1.5 s anyway.
+- **How fast.** On an isolated Orca with a stand-in agent, a hub and a browser, a turn with several steps was on the page 0.24 s after the agent wrote it (median; 0.41 s at worst). Before, it came with the apps' own
+  safety net: 6.1 s (9.8 s at worst), and the page said that it was not live.
+- **Every push goes on from the one before** (`from_seq` is the last `to_seq`). One without items says that the apps have the chat up to there: a turn's bookkeeping, or rows Orca wrote again without a change. Those are
+  not sent twice. What was missed comes in at most eight pages; the apps ask for the rest.
+- **Where a watch begins.** At the journal's end as it is before the watch is answered, since an app asks for what is before that right after. When the hub or the node was away, the watch goes on from the place the hub
+  names, with the exchanges around that place whole: an app that has some of their steps in a fold gives up the fold for the steps. When everybody had left the chat, whoever opens it now reads it, and nothing is
+  repeated. A place in another history (rewound, cleared) gets one empty push with the new `history`: the apps read the chat anew.
+- **An app that opens a chat others have open** reads its newest page after the others were told what it holds. Else the step that ended last would be pushed after the page, into a fold.
+- **A message somebody sends moves.** Orca writes its row at the event of the send, and gives it a new `sequence` when the agent gets it: about 15 ms later while the agent runs, seconds later when it has to start. An
+  end without that (stopped first, the agent failed to start, Orca restarted) gives it its place as well. An item is known by its place, so a page leaves the row out until then (`orcart/held.go`, from the page's
+  `submissions`). Until then the app that sent the message shows its own copy.
+- **A read can fail for a moment** while a chat goes on (`agent_session_journal_unreadable`). The client makes a read once more after 0.1 s, a write never.
+- **What stays as it is.** The words of a reply while the model writes them: the journal has its first piece, then nothing until it is finished. A row Orca takes out of a journal again (`removedItemIds`; seen for a
+  stop's own note and in Claude chats) stays in an open chat until that is read again, because an item cannot be taken back.
 
 ## Inline visuals (#41194)
 
