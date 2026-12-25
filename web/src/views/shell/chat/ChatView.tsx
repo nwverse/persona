@@ -236,7 +236,6 @@ import {
 import type { QueueCandidate, QueueSnapshot } from "../../chat/queue-entries";
 import type { KeptWork } from "../../chat/UndeliveredBubbles";
 import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving } from "../../chat/queue-handoff";
-import { deliveredQueuedMessages } from "../../chat/queue-dedupe";
 import type { LoadOutcome } from "../../chat/ChatSearch";
 import { forgetReveals, undoReveals, useRevealTarget } from "../../chat/search-reveal";
 import type { VirtualRowSizeChange } from "../../chat/virtual/VirtualTranscriptRows";
@@ -1073,7 +1072,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     setPending((ps) => removeWithdrawnQueuedIds(ps, ids));
   }, [mid, sid, recoveryScope]);
-  const ownQueued = useMemo(() => ownQueuedSlice(session), [session]);
+  const { queued, queued_relayed } = session ?? {};
+  const ownQueued = useMemo(() => ownQueuedSlice({ queued, queued_relayed }), [queued, queued_relayed]);
   const withdrawnQueuedIds = session?.withdrawn_queued_ids;
   const { optimisticQueue, shownPending, inQueueIds: inQueue, expiringPending } = useMemo(
     () => partitionPendingForRender(pending, ownQueued, state, withdrawnQueuedIds),
@@ -3459,9 +3459,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     detachBackground, pushGrading, adoptedPolicy, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown,
     compactingTail, activePending, askedModel, replyModelAgent, activeModelFallback]);
   lastLines.current = allLines;
-  // The transcript bubble already says the interjection was delivered while Session.queued can
-  // still list it; the queue strip hides that one row, one-for-one (#interject-double-label).
-  const deliveredQueued = useMemo(() => deliveredQueuedMessages(allLines), [allLines]);
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
   const oldestLoadedTime = useMemo(() => loadedFrom(displayItems), [displayItems]);
   const historyFrom = tr.hasMore ? oldestLoadedTime : undefined;
@@ -4308,8 +4305,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(chromePlacements.showRunningStatusBar && session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
-    () => ({ watchSegment, tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
-    [watchSegment, tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
+    () => ({ ownQueued, watchSegment, tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
+    [ownQueued, watchSegment, tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
   );
   // ── "Search in chat" (ChatSearch.tsx, Android ChatSearchState): where the reader was when it opened, going to a hit (the
   // rows that hold it open, search-reveal.ts), lit for HIT_MS, and "Back to where you were" ──
@@ -4971,7 +4968,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         persona={assistant ? persona.name : undefined}
         pending={queueCandidates}
         optimistic={optimisticQueue}
-        deliveredMessages={deliveredQueued}
         memory={queueMemory}
         onAccepted={queuedAccepted}
         onQueueRemoving={queuedRemoving}
@@ -4985,7 +4981,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onOpenBackgroundTask={embedded ? undefined : openBackgroundTask}
       />
     ) : null),
-    [chromePlacements.showQueueStrip, session, hasQueue, showAmbientWait, draftKey, canCompose, short, assistant, persona.name, queueCandidates, optimisticQueue, deliveredQueued, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queueView, offlineLine, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask],
+    [chromePlacements.showQueueStrip, session, hasQueue, showAmbientWait, draftKey, canCompose, short, assistant, persona.name, queueCandidates, optimisticQueue, queuedAccepted, queuedRemoving, queuedRemoved, cancelQueued, queueView, offlineLine, queuedWaitTasks, canStopForeground, interrupt, stopping, embedded, openBackgroundTask],
   );
   // with the plan's pill showing and no status bar, "Jump to bottom" goes beside it (over the chat, they hid each other);
   // beside the bar it floats, so the bar keeps its place and width (#24239). The plan's pill keeps one wrapper either

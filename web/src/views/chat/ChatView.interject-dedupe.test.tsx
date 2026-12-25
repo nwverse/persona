@@ -1,7 +1,4 @@
 // @vitest-environment jsdom
-// A mid-turn interjection exists in two projections: its transcript bubble (with the delivered
-// note) and Session.queued (the composer queue row). The page must show it in exactly one place
-// while both arrive independently.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -87,7 +84,7 @@ async function settle(ms = 0) {
   }
 }
 
-function makeCase(queued: string[]): SyncCase {
+function makeCase(queued: string[], delivered: boolean): SyncCase {
   return {
     name: "interject_dedupe",
     description: "",
@@ -96,8 +93,8 @@ function makeCase(queued: string[]): SyncCase {
     start: {
       hub: {
         history: "h1",
-        lines: [question, thinking, interject],
-        to_seq: 12,
+        lines: delivered ? [question, thinking, interject] : [question, thinking],
+        to_seq: delivered ? 12 : 11,
         interactions: [],
         session: { state: "working", queued },
         event_stream: "e1",
@@ -109,8 +106,8 @@ function makeCase(queued: string[]): SyncCase {
   };
 }
 
-async function mount(queued: string[]) {
-  hub = new SyncHub(makeCase(queued), "a");
+async function mount(queued: string[], delivered = true) {
+  hub = new SyncHub(makeCase(queued, delivered), "a");
   FakeSocket.hub = hub;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => hub.fetch(input, undefined));
   store.connect();
@@ -132,85 +129,46 @@ async function pushQueue(queued: string[]) {
   await settle(50);
 }
 
-describe("interjection shown once across transcript and queue projections", () => {
-  it("hides the queue row while the delivered bubble is visible, and keeps the bubble", async () => {
+const note = () => t("chat-segmentview.queued");
+
+describe("interjection delivery note", () => {
+  it("keeps the queue actionable and restores the note when the matching row clears", async () => {
     await mount([QUEUE_TEXT]);
-    // The transcript bubble and its delivered note are present.
-    expect(host.textContent).toContain(QUEUE_TEXT);
-    expect(host.textContent).toContain(t("chat-segmentview.queued"));
-    // The same message must not also render as a composer queue row.
-    expect(queueRows()).toHaveLength(0);
-    // The queue header is gone too: the strip has no own rows to show.
-    expect(host.querySelector("[data-queue-header]")).toBeNull();
-  });
-
-  it("keeps the newer identical queue row when only one of two sends is absorbed", async () => {
-    await mount([QUEUE_TEXT, QUEUE_TEXT]);
+    expect(host.textContent!.split(QUEUE_TEXT)).toHaveLength(3);
+    expect(host.textContent).toContain(t("chat-queuepanel.status"));
+    expect(host.textContent).not.toContain(note());
+    for (const action of ["queue-edit", "queue-delete", "send-now"]) {
+      expect(queueRows()[0].querySelector(`[data-${action}]:enabled`)).not.toBeNull();
+    }
+    await pushQueue(["Another message"]);
     expect(queueRows()).toHaveLength(1);
-    expect(queueRows()[0].textContent).toContain(QUEUE_TEXT);
-    // The delivered note belongs to the one absorbed bubble; the visible row keeps edit/delete/send-now.
-    expect(queueRows()[0].querySelector("[data-queue-edit]")).not.toBeNull();
-    expect(queueRows()[0].querySelector("[data-queue-delete]")).not.toBeNull();
-    expect(queueRows()[0].querySelector("[data-send-now]")).not.toBeNull();
+    expect(host.textContent).toContain(note());
+    await pushQueue([]);
+    expect(queueRows()).toHaveLength(0);
+    expect(host.textContent).toContain(note());
   });
 
-  it("shows both once the transcript has both identical bubbles", async () => {
-    // Two queued transcript items arrive; the store starts with both queue entries.
-    const second: Item = { ...interject, id: "q2#0", seq: 13 };
-    hub.truth.lines.push(second);
-    hub.truth.toSeq = 13;
-    await mount([QUEUE_TEXT, QUEUE_TEXT]);
+  it("keeps both identical rows when the bubble arrives first", async () => {
+    await mount([]);
+    expect(host.textContent).toContain(note());
+    await pushQueue([QUEUE_TEXT, QUEUE_TEXT]);
+    expect(queueRows()).toHaveLength(2);
+    expect(host.textContent).not.toContain(note());
+    await pushQueue([QUEUE_TEXT]);
+    expect(queueRows()).toHaveLength(1);
+    expect(host.textContent).not.toContain(note());
+  });
+
+  it.each([0, 1, 2])("keeps all %i remaining rows when the echo arrives late", async (count) => {
+    await mount([QUEUE_TEXT, QUEUE_TEXT], false);
+    expect(queueRows()).toHaveLength(2);
+    await pushQueue(Array(count).fill(QUEUE_TEXT));
     await act(async () => {
-      hub.push({ type: "items", machine_id: MID, session_id: SID, items: [second], history: "h1", from_seq: 12, to_seq: 13 });
+      hub.push({ type: "items", machine_id: MID, session_id: SID, items: [interject], history: "h1", from_seq: 11, to_seq: 12 });
     });
     await settle(150);
-    expect(queueRows()).toHaveLength(0);
-    expect(host.textContent!.split(QUEUE_TEXT)).toHaveLength(3); // two bubbles + no queue row
-  });
-
-  it("restores the queue row when the transcript bubble loses its delivered state", async () => {
-    await mount([QUEUE_TEXT]);
-    expect(queueRows()).toHaveLength(0);
-    // The turn ends: the bubble no longer shows the mid-turn note, so the queue projection owns the row again.
-    await pushQueue([QUEUE_TEXT]);
-    const current = currentSession();
-    await act(async () => {
-      hub.push({ type: "sessions", machine_id: MID, sessions: [{ ...current, state: "idle", status: "idle" }] });
-    });
-    await settle(50);
-    expect(queueRows()).toHaveLength(1);
-  });
-
-  it("does not claim a row when the queue clears before the bubble arrives", async () => {
-    // Bubble-first ordering: at mount the queue is already empty; nothing to hide.
-    await mount([]);
-    expect(queueRows()).toHaveLength(0);
-    expect(host.textContent).toContain(QUEUE_TEXT);
-  });
-
-  it("keeps unrelated queued rows visible next to the absorbed one", async () => {
-    await mount([QUEUE_TEXT, "下一条任务"]);
-    expect(queueRows()).toHaveLength(1);
-    expect(queueRows()[0].textContent).toContain("下一条任务");
-  });
-
-  it("does not hide the second identical send after the first row leaves the queue", async () => {
-    // First row and its transcript bubble arrive with ordering evidence.
-    await mount([QUEUE_TEXT]);
-    expect(queueRows()).toHaveLength(0);
-    // The second identical send is enqueued while the first is still listed: it is visible.
-    await pushQueue([QUEUE_TEXT, QUEUE_TEXT]);
-    expect(queueRows()).toHaveLength(1);
-    // The hub takes the first (its bubble still carries the delivered note for the whole step);
-    // only the genuinely waiting second row remains. The old bubble must not claim it.
-    await pushQueue([QUEUE_TEXT]);
-    expect(queueRows()).toHaveLength(1);
-    expect(queueRows()[0].textContent).toContain(QUEUE_TEXT);
-    expect(queueRows()[0].querySelector("[data-queue-edit]")).not.toBeNull();
-    expect(queueRows()[0].querySelector("[data-queue-delete]")).not.toBeNull();
-    expect(queueRows()[0].querySelector("[data-send-now]")).not.toBeNull();
-    // A later session push repeats the same state and must not hide it either.
-    await pushQueue([QUEUE_TEXT]);
-    expect(queueRows()).toHaveLength(1);
+    expect(queueRows()).toHaveLength(count);
+    expect(host.textContent!.split(QUEUE_TEXT)).toHaveLength(count + 2);
+    expect(host.textContent!.includes(note())).toBe(count === 0);
   });
 });
