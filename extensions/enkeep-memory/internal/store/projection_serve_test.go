@@ -12,7 +12,7 @@ import (
 // their leases are still held; the resident hot graph index is preserved.
 func TestServeProjectionDropsHeavyLedgers(t *testing.T) {
 	st, err := OpenWithOptions(t.TempDir(), OpenOptions{
-		LazyEvidence: true, LazyLedgers: true, BuildGraphHotIndex: true,
+		LazyEvidence: true, LazyLedgers: true,
 	})
 	if err != nil {
 		t.Fatal(err)

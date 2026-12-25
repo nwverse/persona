@@ -24,6 +24,7 @@ func TestDailyS5CommitOrderAndSlimPublish(t *testing.T) {
 	dir := t.TempDir()
 	mdl := newCkptStepModel(ckptClock())
 	c := openCkptCurator(t, dir, mdl, ckptClock(), true)
+	c.Live = &Live{}
 
 	var events []string
 	var releaseDetail string

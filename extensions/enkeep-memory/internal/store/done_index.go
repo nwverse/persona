@@ -169,14 +169,6 @@ func (s *Store) invalidateDoneIndex() {
 	s.doneMu.Unlock()
 }
 
-// InvalidateDoneIndex releases the in-memory Done offset index after a daily
-// commit's Done overlay has been flushed. The on-disk index format is
-// unchanged and the next point query or scan rebuilds the index lazily.
-// Call with the store lock held.
-func (s *Store) InvalidateDoneIndex() {
-	s.invalidateDoneIndex()
-}
-
 // ensureDoneIndex returns the cached offset index, rebuilding it when the hot file
 // changed or is missing. The returned index's maps are only safe to read while holding
 // s.doneMu.RLock (append flushes mutate the hot span map in place under the write lock).

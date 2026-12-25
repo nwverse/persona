@@ -118,7 +118,7 @@ func TestEvidenceLookupWindowStaysWithinOneBlock(t *testing.T) {
 func TestReadThroughCacheSingleReadPerID(t *testing.T) {
 	dir, ents := buildEvidenceHeavySplitStore(t, 40)
 	st := openLazyServe(t, dir)
-	state := &st.S
+	state := st.S
 
 	first := make([][]entry.Evidence, len(ents))
 	for i, e := range ents {
@@ -160,10 +160,10 @@ func TestAcquireServeTransientNeverStreamsWholeFiles(t *testing.T) {
 		e := st.S.Entries[id]
 		_ = st.S.EntryEvidence(e)
 	}
-	if got := st.S.hotSidecar.streamAllCalls; got != 0 {
+	if got := st.S.hotSidecar.streamAllCalls.Load(); got != 0 {
 		t.Fatalf("hot streamAll calls = %d, want 0", got)
 	}
-	if got := st.S.msSidecar.streamAllCalls; got != 0 {
+	if got := st.S.msSidecar.streamAllCalls.Load(); got != 0 {
 		t.Fatalf("member-summary streamAll calls = %d, want 0", got)
 	}
 	release()

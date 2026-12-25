@@ -247,15 +247,15 @@ func (s *State) PrefetchEvidenceTransient(ids []string) {
 	}
 	tc.mu.RLock()
 	active := tc.refs > 0 || tc.evRefs > 0
-	if !active || len(tc.ev) >= serveTransientEvCap {
-		tc.mu.RUnlock()
+	tc.mu.RUnlock()
+	if !active {
 		return
 	}
-	room := serveTransientEvCap - len(tc.ev)
+	gen := s.evSidecar.currentGen()
 	var missing []string
-	seen := make(map[string]struct{}, min(len(ids), room))
+	seen := make(map[string]struct{}, min(len(ids), serveTransientEvCap))
 	for _, id := range ids {
-		if len(missing) >= room {
+		if len(missing) >= serveTransientEvCap {
 			break
 		}
 		if id == "" {
@@ -268,15 +268,13 @@ func (s *State) PrefetchEvidenceTransient(ids []string) {
 		if meta, lazy := entryIsLazy(e, s.evLazy); !lazy || meta.count <= len(e.Evidence) {
 			continue
 		}
-		if tc.ev != nil {
-			if _, ok := tc.ev[id]; ok {
-				continue
-			}
+		if cached, ok := s.readCacheGet(ReadCacheEvidence, gen, id); ok {
+			_ = cached
+			continue
 		}
 		seen[id] = struct{}{}
 		missing = append(missing, id)
 	}
-	tc.mu.RUnlock()
 	if len(missing) == 0 {
 		return
 	}
@@ -287,7 +285,6 @@ func (s *State) PrefetchEvidenceTransient(ids []string) {
 	if len(batch) == 0 {
 		return
 	}
-	gen := s.evSidecar.currentGen()
 	for id, ev := range batch {
 		s.readCachePut(ReadCacheEvidence, gen, id, ev[:len(ev):len(ev)])
 	}

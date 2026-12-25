@@ -204,10 +204,10 @@ func (s *Store) encodeKBProjectsUpdateLocked(cache *KBProjectsCache) ([]byte, in
 		return nil, 0, err
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if len(lastCanonical) > 0 && bytes.Equal(bytes.TrimSpace(lastCanonical), b) {
+	if len(lastCanonical) > 0 && bytes.Equal(bytes.TrimSpace(lastCanonical), bytes.TrimSpace(b)) {
 		return nil, len(f.Projects), nil
 	}
-	if len(lastCanonical) == 0 && bytes.Equal(trimmed, b) {
+	if len(lastCanonical) == 0 && bytes.Equal(trimmed, bytes.TrimSpace(b)) {
 		s.kbMu.Lock()
 		s.kbLastCanonical = append([]byte(nil), b...)
 		s.kbMu.Unlock()

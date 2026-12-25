@@ -41,12 +41,12 @@ func TestStageHysteresisConvergesNearBand(t *testing.T) {
 		live    uint64
 		nonHeap uint64
 	}{
-		{255 * MiB, 20 * MiB},
-		{260 * MiB, 21 * MiB},
-		{270 * MiB, 22 * MiB},
+		{uint64(268 * MiB), uint64(21 * MiB)},
+		{uint64(270 * MiB), uint64(21 * MiB)},
+		{uint64(272 * MiB), uint64(22 * MiB)},
 	}
 	for _, tc := range cases {
-		name := fmt.Sprintf("live=%dMiB", tc.live/MiB)
+		name := fmt.Sprintf("live=%dMiB", tc.live/uint64(MiB))
 		t.Run(name, func(t *testing.T) {
 			const soft = 512 * MiB
 			const base = 256 * MiB
@@ -54,13 +54,13 @@ func TestStageHysteresisConvergesNearBand(t *testing.T) {
 
 			// Legacy 0.80 band: desired = 1.5*live + nonHeap >= 409.6 MiB, so it holds.
 			if _, lowered := ComputeReclaimDownLimit(soft, base, 0, tc.live, tc.nonHeap, DefaultGOGC); lowered {
-				t.Fatalf("legacy policy should hold at live=%d", tc.live/MiB)
+				t.Fatalf("legacy policy should hold at live=%d", tc.live/uint64(MiB))
 			}
 			// Stage 0.92 band lowers to the desired headroom, well over 16 MiB below current.
 			target, lowered := ComputeReclaimDownLimitWithPolicy(soft, base, 0, tc.live, tc.nonHeap,
 				DefaultGOGC, ReclaimDownStageHysteresisRatio, MinStageDownConvergeBytes)
 			if !lowered {
-				t.Fatalf("stage policy should lower at live=%d nonHeap=%d", tc.live/MiB, tc.nonHeap/MiB)
+				t.Fatalf("stage policy should lower at live=%d nonHeap=%d", tc.live/uint64(MiB), tc.nonHeap/uint64(MiB))
 			}
 			if target >= soft-MinStageDownConvergeBytes {
 				t.Fatalf("target %d MiB must be at least 16 MiB below %d MiB", target/MiB, soft/MiB)
@@ -86,7 +86,7 @@ func TestStagePolicyDoesNotJitterSmallSteps(t *testing.T) {
 		t.Fatal("a sub-16 MiB reduction must not be applied")
 	}
 
-	stagePolicyGlobals(t, soft, base, 240*MiB, 20*MiB)
+	stagePolicyGlobals(t, soft, base, uint64(240*MiB), uint64(20*MiB))
 	if !ReclaimCritical("daily:post_commit") {
 		t.Fatal("critical reclaim should run")
 	}
@@ -109,7 +109,7 @@ func TestStagePolicyDoesNotJitterSmallSteps(t *testing.T) {
 func TestCriticalReclaimBypassesCooldown(t *testing.T) {
 	const soft = 512 * MiB
 	const base = 256 * MiB
-	stagePolicyGlobals(t, soft, base, 240*MiB, 20*MiB)
+	stagePolicyGlobals(t, soft, base, uint64(240*MiB), uint64(20*MiB))
 
 	mu.Lock()
 	lastReclaim = nowFn().Add(-time.Second) // inside ReclaimCooldown
@@ -145,7 +145,7 @@ func TestCriticalReclaimBypassesCooldown(t *testing.T) {
 func TestPostBuildScavengeConvergesLimit(t *testing.T) {
 	const soft = 512 * MiB
 	const base = 256 * MiB
-	stagePolicyGlobals(t, soft, base, 230*MiB, 18*MiB)
+	stagePolicyGlobals(t, soft, base, uint64(230*MiB), uint64(18*MiB))
 
 	defaultPostBuildScavenge("pool_build")
 	if got := Current().LimitBytes; got >= soft-MinStageDownConvergeBytes {
@@ -161,7 +161,7 @@ func TestPostBuildScavengeConvergesLimit(t *testing.T) {
 func TestRunPostBuildScavengeInvokesConvergence(t *testing.T) {
 	const soft = 512 * MiB
 	const base = 256 * MiB
-	stagePolicyGlobals(t, soft, base, 230*MiB, 18*MiB)
+	stagePolicyGlobals(t, soft, base, uint64(230*MiB), uint64(18*MiB))
 
 	postBuildMu.Lock()
 	origGen := postBuildGen

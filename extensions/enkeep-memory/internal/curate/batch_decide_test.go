@@ -278,13 +278,18 @@ func TestDecideBatchAfterPublish(t *testing.T) {
 			c.St.Lock()
 			c.Publish()
 			c.St.Unlock()
-			old := c.Live.Snapshot().State
+			// Published projections no longer carry the proposals ledger; capture
+			// the pre-decision status from the authoritative store instead.
+			beforeStatus := make(map[string]string, len(specs))
+			for _, id := range []string{"K-first", "K-second"} {
+				beforeStatus[id] = c.St.S.Proposal(id).Status
+			}
 			results := c.DecideBatch(t.Context(), action, specs)
 			if len(results) != len(specs) {
 				t.Fatal(results)
 			}
 			for _, r := range results {
-				if r.Outcome != BatchApplied || c.St.S.Proposal(r.ID).Status != action+"ed" || old.Proposal(r.ID).Status != "pending" {
+				if r.Outcome != BatchApplied || c.St.S.Proposal(r.ID).Status != action+"ed" || beforeStatus[r.ID] != "pending" {
 					t.Errorf("wrong outcome after Publish: %+v", r)
 				}
 			}
