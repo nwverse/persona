@@ -519,6 +519,9 @@ type Rounds struct {
 	lark                time.Time // the Lark minutes and documents import (kb_lark.go)
 	tagMore             bool      // item tagging stopped at its cap with untagged items left
 	scan                kbScans   // compression, project rewrites and finished projects (kbScanEvery)
+	maintenanceAt       time.Time // when non-urgent archive maintenance last ran (kb_archive_maintenance.go)
+	maintenanceMode     string    // last logged PERSONA_KB_ARCHIVE_MAINTENANCE mode
+	maintenanceInvalid  string    // last logged invalid PERSONA_KB_ARCHIVE_MAINTENANCE value
 }
 
 // kbScans is when a lane's steps that look at every chat or project last ran, and whether they stopped at a cap with
@@ -636,8 +639,19 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 		return // read a moment ago (kbPrepare); the next round tries again
 	}
 	s.guarded(ctx, func() { s.kbRezone(e.Store, loc) })
-	s.kbStartupPasses(ctx, e)
+	runMaintenance := s.kbArchiveMaintenanceAllowed(r, time.Now())
+	if runMaintenance {
+		s.kbStartupPasses(ctx, e)
+	}
 	s.guarded(ctx, func() { s.Connectors(ctx, e) }) // mail, GitHub, the plugins'…, each when it is due
+	if !runMaintenance {
+		s.guarded(ctx, func() {
+			s.host.MeetingRoomsSweep(ctx, e) // the rooms of transcripts cut, and of recordings gone (meeting_room.go)
+			s.host.HubSweep(e)               // the audio sockets and jobs of transcripts cut (meeting_transcribe.go)
+		})
+		s.guarded(ctx, func() { s.PostsUpkeep(e, false) })
+		return
+	}
 	// The steps that look at every chat or project: at most every kbScanEvery, sooner while one stopped at its cap.
 	if now, session, ok := s.dueHeavyDisk(ctx, e, kbHeavyScan, r.scan.due); ok {
 		defer session.End() // a panic past the guards still gives the share back; End below releases it on time
