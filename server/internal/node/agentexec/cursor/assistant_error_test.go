@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -24,5 +25,16 @@ func TestAssistantErrorClaimsNonDeliveryOnlyForTheRefusal(t *testing.T) {
 		if got := sessionexec.Uncertain(AssistantError(t.Context(), err)); !sessionexec.MaybeDelivered(got) {
 			t.Fatalf("%v became %#v, want it still in doubt", err, got)
 		}
+	}
+}
+
+// The language is for Cursor's notice alone: the context's own language, which other launchers' texts use, stays.
+func TestNoticeLangIsNotTheContextsLanguage(t *testing.T) {
+	ctx := WithNoticeLang(t.Context(), i18n.Ja)
+	if got := i18n.From(ctx); got != "" {
+		t.Fatalf("context language = %q, want none", got)
+	}
+	if got := BuildAssistantSendParams(ctx, "s", "hi", "", nil, false, "", "", "").lang; got != i18n.Ja {
+		t.Fatalf("bridge send language = %q", got)
 	}
 }

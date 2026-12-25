@@ -5,6 +5,7 @@ package cursoracptest_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -264,6 +265,66 @@ func TestCursorAssistantSignedOutAfterTheWorkerEnded(t *testing.T) {
 	c.waitReply("signed in again")
 	if c.replies("still there?") != 0 {
 		t.Fatal("the refused message was sent later")
+	}
+}
+
+// A sign-in that expires while the worker runs is met by the turn, not by the send: the turn says the same words as the
+// refusal, in the language the send named. A send that names none, or one the node does not know, keeps the English
+// text it always had. The language never reaches Cursor.
+func TestCursorAssistantSignedOutTurnSpeaksTheReadersLanguage(t *testing.T) {
+	home := shortTempDir(t, "ca-lang-")
+	c := startAssistantChat(t, home, "a7a7a7a7-1111-4222-8333-444444444444", nil)
+	c.say(map[string]any{"launcher": "cursor", "text": "signed in"})
+	c.waitReply("signed in")
+	const english = "Cursor CLI is not signed in. Run `cursor-agent login` on this machine and try again."
+	words := func(l i18n.Lang) string { return i18n.T(l, "rpc-errors.assistant_cursor_signed_out") }
+	flag := filepath.Join(home, ".cursor", "signed-out")
+	for i, tc := range []struct {
+		name string
+		lang any
+		want string
+	}{
+		{"English", "en", words(i18n.En)},
+		{"Chinese", "zh-Hans", words(i18n.ZhHans)},
+		{"Japanese", "ja", words(i18n.Ja)},
+		{"none, from an older manager", nil, english},
+		{"unknown", "tlh", english},
+	} {
+		if err := os.WriteFile(flag, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := len(c.sessionItems(c.sid))
+		send := map[string]any{"session_id": c.sid, "text": "still there?", "client_msg_id": fmt.Sprintf("warm-%d", i)}
+		if tc.lang != nil {
+			send["lang"] = tc.lang
+		}
+		c.mustCall("session.send", send, nil)
+		var got string
+		waitUntil(t, 8*time.Second, tc.name+" notice", func() bool {
+			for _, it := range c.sessionItems(c.sid)[before:] {
+				if it.Role == "assistant" && it.IsError {
+					got = it.Text
+				}
+			}
+			return got != ""
+		})
+		if got != tc.want {
+			t.Fatalf("%s: turn says %q, want %q", tc.name, got, tc.want)
+		}
+		if err := os.Remove(flag); err != nil {
+			t.Fatal(err)
+		}
+		again := fmt.Sprintf("signed in again %d", i)
+		c.mustCall("session.send", map[string]any{"session_id": c.sid, "text": again, "client_msg_id": again, "lang": "ja"}, nil)
+		c.waitReply(again)
+	}
+	if spawns := len(findTrace(t, c.trace, "spawn")); spawns != 1 {
+		t.Fatalf("cursor-agent was started %d times, want the one worker throughout", spawns)
+	}
+	for _, ev := range findTrace(t, c.trace, "session/prompt") {
+		if text, _ := ev["text"].(string); strings.Contains(text, `"lang"`) || strings.Contains(text, words(i18n.Ja)) {
+			t.Fatalf("Cursor was sent the language: %q", text)
+		}
 	}
 }
 

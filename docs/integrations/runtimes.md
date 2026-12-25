@@ -725,7 +725,10 @@ to use terminal panes, hooks, and the disk history reader below.
   `launchers.list` puts `assistant: true` on the shell's `cursor` launcher (`cursor.WithAssistantCap`), and the node
   sends `launchers.changed` when the bridge connects, leaves or is switched: the hub keeps the last list it read. A
   computer that does not advertise it is refused with a reason that names what to check there. A signed-out
-  `cursor-agent` refuses the message with `cursor_acp_auth_required`; it is never sent to another launcher.
+  `cursor-agent` refuses the message with `cursor_acp_auth_required` and `delivered: "none"`; it is never sent to
+  another launcher, tried again by itself or kept as one that may have gone in, and a message that was already waiting
+  stops there too. A sign-in that expires while the worker runs is met by the turn instead, which says the same words in
+  the language `session.send` named (`lang`; without it, the English text of an older manager's sends).
 - **Process isolation and recovery.** Each active session runs its own `cursor-agent [--model <id>] acp`
   subprocess with `cmd.Dir = cwd` and strips terminal pane variables (`HERDR_PANE_ID`, `HC_TERMINAL_ID`,
   `TMUX_PANE`) so user hooks in `~/.cursor/hooks.json` never mis-associate ACP turns with a pane.

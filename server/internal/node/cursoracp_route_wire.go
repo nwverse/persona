@@ -426,7 +426,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		OK     bool `json:"ok"`
 		Queued bool `json:"queued"`
 	}
-	err = h.peer.Call(cctx, "session.send", cursor.BuildAssistantSendParams(id, text, live, images, callerModeExplicit, mode, resolvedModel, eff), &res)
+	err = h.peer.Call(cctx, "session.send", cursor.BuildAssistantSendParams(ctx, id, text, live, images, callerModeExplicit, mode, resolvedModel, eff), &res)
 	cancel()
 	if err != nil {
 		return "", cursor.AssistantError(ctx, err)
