@@ -23,7 +23,8 @@ type OrcaBotRoster struct {
 // HomeSessionID is the Orca session of its open Home Chat, empty while it has none; every read and send of the bot
 // resolves it again, so a bot that started a new Home Chat is followed there (bots.chats). Folder is the bot's home
 // folder on the computer (where its Home Chat runs), empty while that chat is not listed. NeedsYou and Open count its
-// items waiting on the owner and still open. An older node leaves out what follows Open.
+// items waiting on the owner (one they answered in Persona does not once the bot has the answer) and still open. An older
+// node leaves out what follows Open.
 type OrcaBot struct {
 	BotID         OrcaRef `json:"bot_id"`
 	Name          string  `json:"name"`

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,6 +20,7 @@ type rosterFake struct {
 	chats map[string][]any // workspace → its chats' rows in worktree.ps
 	items map[string]map[string]any
 	needs map[string]any
+	kept  []orcawire.BotQuestion // what the bridge keeps of the bots' questions
 }
 
 func newRosterFake(t *testing.T) *rosterFake {
@@ -88,7 +90,7 @@ func (f *rosterFake) tree() {
 func (f *rosterFake) read(t *testing.T, r *BotRoster, sessions map[string]string) (map[string]proto.OrcaBot, []string) {
 	t.Helper()
 	f.Reset()
-	roster, err := r.Read(t.Context(), &orcart.Client{MetaPath: f.MetaPath}, sessions)
+	roster, err := r.Read(t.Context(), &orcart.Client{MetaPath: f.MetaPath}, sessions, f.kept)
 	if err != nil || !roster.Running {
 		t.Fatalf("roster %+v %v", roster, err)
 	}
@@ -157,7 +159,7 @@ func TestBotRosterOfACurrentOrca(t *testing.T) {
 
 	// Orca answers but not for its workspaces: a failure, so what the manager knows of the bots stands.
 	f.Handle("worktree.ps", func(orcarttest.Params) any { return orcarttest.Fail{Code: "runtime_busy"} })
-	if roster, err := r.Read(t.Context(), &orcart.Client{MetaPath: f.MetaPath}, nil); err == nil {
+	if roster, err := r.Read(t.Context(), &orcart.Client{MetaPath: f.MetaPath}, nil, nil); err == nil {
 		t.Errorf("a roster without the workspaces: %+v", roster)
 	}
 	if bad := f.Invalid(); len(bad) > 0 {
@@ -222,6 +224,25 @@ func TestBotRosterCountsWhatWaitsItself(t *testing.T) {
 	bots, items := f.read(t, &r, nil)
 	if len(items) != 3 || bots["asks"].NeedsYou != 1 || bots["asks"].Ask != "Merge it today?" || bots["runs"].NeedsYou != 0 {
 		t.Fatalf("items of %v, %+v", items, bots)
+	}
+}
+
+// A question whose answer the bot has waits on the owner no more, although Orca goes on counting it, and so while the
+// bot's items cannot be read. One that was handed back waits as before.
+func TestBotRosterLeavesOutAnsweredQuestions(t *testing.T) {
+	f := newRosterFake(t)
+	var r BotRoster
+	f.kept = []orcawire.BotQuestion{{Key: "fix/e4", Bot: "asks", Done: true}}
+	if bots, _ := f.read(t, &r, nil); bots["asks"].NeedsYou != 1 || bots["asks"].Ask != "Merge it today?" {
+		t.Errorf("handed back: %+v", bots["asks"])
+	}
+	f.kept[0].Reached = true
+	if bots, _ := f.read(t, &r, nil); bots["asks"].NeedsYou != 0 || bots["asks"].Ask != "" || bots["asks"].Open != 3 {
+		t.Errorf("answered: %+v", bots["asks"])
+	}
+	f.Handle("bots.items.list", func(orcarttest.Params) any { return orcarttest.Fail{Code: "runtime_busy"} })
+	if bots, _ := f.read(t, &r, nil); bots["asks"].NeedsYou != 0 || bots["asks"].Open != 3 {
+		t.Errorf("answered, and its items cannot be read: %+v", bots["asks"])
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agents"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -34,8 +35,8 @@ type BotRoster struct {
 	words map[proto.OrcaRef]botWordsRead
 }
 
-// botItemsRead is what a bot's items said when they were last read: how many waited on the owner and were open. home and
-// changed are its Home Chat then, and the newest change among its chats.
+// botItemsRead is what a bot's items said when they were last read: how many waited on the owner, as Orca counts them,
+// and were open. home and changed are its Home Chat then, and the newest change among its chats.
 type botItemsRead struct {
 	at            time.Time
 	waiting, open int
@@ -60,11 +61,13 @@ const botWordsPage = 40
 // botTextMax bounds the words the roster carries of a bot's reply or question, in characters.
 const botTextMax = 400
 
-// Read is the roster. sessions are the Orca chats this computer lists, Orca session → Persona session (nil: none).
+// Read is the roster. sessions are the Orca chats this computer lists, Orca session → Persona session (nil: none), and
+// kept is what the bridge keeps of the bots' questions: one whose answer the bot has waits on its owner no more, though
+// Orca lists it until the bot has recorded the answer on its item.
 // Orca not running is no bots, not a failure, and so is one that has no bots (an older one, or Bots switched off). A
 // failed read of the workspaces is a failure, so what the manager knows of the bots stands; a bot whose own chats or
 // items cannot be read is listed without them.
-func (r *BotRoster) Read(ctx context.Context, c *orcart.Client, sessions map[string]string) (*proto.OrcaBotRoster, error) {
+func (r *BotRoster) Read(ctx context.Context, c *orcart.Client, sessions map[string]string, kept []orcawire.BotQuestion) (*proto.OrcaBotRoster, error) {
 	bots, err := c.Bots(ctx)
 	switch {
 	case errors.Is(err, orcart.ErrNotRunning):
@@ -95,7 +98,7 @@ func (r *BotRoster) Read(ctx context.Context, c *orcart.Client, sessions map[str
 		if home, ok := chats.bySession[string(b.HomeSessionID)]; ok && agents.SilentReply(b.LastSaid) {
 			b.LastSaid = r.lastWords(ctx, c, b.BotID, home)
 		}
-		r.countItems(ctx, c, b, at >= 0 && counted, changed)
+		r.countItems(ctx, c, b, kept, at >= 0 && counted, changed)
 	}
 	r.forget(bots)
 	slices.SortStableFunc(bots, func(a, b proto.OrcaBot) int { return strings.Compare(a.Name, b.Name) })
@@ -103,8 +106,8 @@ func (r *BotRoster) Read(ctx context.Context, c *orcart.Client, sessions map[str
 }
 
 // countItems fills in how many of b's items wait on the owner (unless counted: Orca said so for all bots) and are open,
-// and the newest question that waits. changed is the newest change among the bot's chats.
-func (r *BotRoster) countItems(ctx context.Context, c *orcart.Client, b *proto.OrcaBot, counted bool, changed int64) {
+// and the newest question that waits. kept is Read's, and changed the newest change among the bot's chats.
+func (r *BotRoster) countItems(ctx context.Context, c *orcart.Client, b *proto.OrcaBot, kept []orcawire.BotQuestion, counted bool, changed int64) {
 	r.mu.Lock()
 	last, known := r.items[b.BotID]
 	r.mu.Unlock()
@@ -112,26 +115,34 @@ func (r *BotRoster) countItems(ctx context.Context, c *orcart.Client, b *proto.O
 		b.Open = last.open
 		return
 	}
+	answered := map[string]bool{} // the bot's questions that Orca may still list and count, and that wait no more
+	for _, q := range kept {
+		if q.Reached && q.Bot == string(b.BotID) {
+			answered[q.Key] = true
+		}
+	}
 	items, err := c.BotItems(ctx, b.BotID)
 	if err != nil {
 		b.Open = max(last.open, b.NeedsYou)
+		b.NeedsYou = max(0, b.NeedsYou-len(answered))
 		return
 	}
 	now := time.Now()
-	waiting, ask := waitingItems(items.Items, now)
+	waiting, settled, ask := waitingItems(items.Items, answered, now)
 	if !counted {
-		b.NeedsYou = waiting
+		b.NeedsYou = waiting + settled
 	}
+	read := botItemsRead{at: now, waiting: b.NeedsYou, open: items.Open, home: b.HomeSessionID, changed: changed}
+	b.NeedsYou, b.Open = max(0, b.NeedsYou-settled), items.Open
 	if b.NeedsYou > 0 {
 		b.Ask = textfmt.Cut(ask, botTextMax)
 	}
-	b.Open = items.Open
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.items == nil {
 		r.items = map[proto.OrcaRef]botItemsRead{}
 	}
-	r.items[b.BotID] = botItemsRead{at: now, waiting: b.NeedsYou, open: b.Open, home: b.HomeSessionID, changed: changed}
+	r.items[b.BotID] = read
 }
 
 // lastWords are bot's newest words when the row of home, its Home Chat, has none: a reply that only says there is
@@ -187,10 +198,15 @@ func (r *BotRoster) forget(bots []proto.OrcaBot) {
 }
 
 // waitingItems is how many of items wait on the owner now, and the newest question among them: what it asks to decide,
-// else its gist or its words. Items come newest activity first; one put off until later does not wait yet.
-func waitingItems(items []proto.OrcaBotItem, now time.Time) (n int, ask string) {
+// else its gist or its words. settled are those Orca counts too, whose question is among answered. Items come newest
+// activity first; one put off until later does not wait yet.
+func waitingItems(items []proto.OrcaBotItem, answered map[string]bool, now time.Time) (n, settled int, ask string) {
 	for _, it := range items {
 		if it.Status != proto.OrcaItemNeedsYou || it.SnoozedUntilMs > now.UnixMilli() {
+			continue
+		}
+		if it.Question != nil && answered[orcaItemKey(it)] {
+			settled++
 			continue
 		}
 		n++
@@ -201,7 +217,7 @@ func waitingItems(items []proto.OrcaBotItem, now time.Time) (n int, ask string) 
 			ask = firstOf(strings.TrimSpace(ask), strings.TrimSpace(q.Gist), strings.TrimSpace(q.Text))
 		}
 	}
-	return n, ask
+	return n, settled, ask
 }
 
 // botChats are Orca's chats on this computer, by their Orca session and by the workspace they run in. The bridge looks

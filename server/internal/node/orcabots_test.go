@@ -2,6 +2,7 @@ package node
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -55,8 +56,8 @@ func TestOrcaBotItemQuestionIsOneCardTakenDownWhenAnswered(t *testing.T) {
 	}
 	ix := asked[0]
 	if ix.Kind != proto.IxQuestion || ix.SessionID != orcaisotest.BotHomeUUID || !strings.HasPrefix(ix.ID, "orcaitem_") || ix.Format != "markdown" ||
-		len(ix.Questions) != 1 || !ix.Questions[0].MultiSelect || ix.Questions[0].Recommend != "Front end" ||
-		len(ix.Questions[0].Options) != 2 || ix.Questions[0].Options[0].Description != "items 1, 2 and 4" {
+		len(ix.Questions) != 1 || !ix.Questions[0].MultiSelect || ix.Questions[0].Recommend != "" || len(ix.Questions[0].Options) != 2 ||
+		ix.Questions[0].Options[0] != (proto.QuestionOption{Label: "Front end (Recommended)", Description: "items 1, 2 and 4"}) {
 		t.Fatalf("card %+v", ix)
 	}
 	if q := ix.Questions[0].Question; !strings.HasPrefix(q, "**Find latency wins**\n\n**Conclusion:** room left.") ||
@@ -74,11 +75,11 @@ func TestOrcaBotItemQuestionIsOneCardTakenDownWhenAnswered(t *testing.T) {
 	}
 }
 
-// The owner's answer goes to the item in Orca's format, naming the question, with the card's id as the request id;
-// it is posted once.
+// The owner's answer goes to the item in Orca's format, the bot's own labels in it, naming the question, with the card's
+// id as the request id; it is posted once.
 func TestOrcaBotItemAnswerGoesBackToOrca(t *testing.T) {
 	_, hub, o := orcaBotsBridge(t, func(ix proto.Interaction) proto.Resolution {
-		return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Front end, Not now"}}
+		return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Front end (Recommended), Not now"}}
 	})
 	waitFor(t, "the answer in Orca", func() bool { return o.Fake.Count("bots.items.owner.comment") > 0 })
 	reads := o.Fake.Count("bots.items.list")
@@ -120,14 +121,22 @@ func TestOrcaBotItemAnswerOrcaRefusedIsAskedAgain(t *testing.T) {
 }
 
 // Orca takes no owner's comment from the local socket: the answer goes into the chat that asked, once, and the question
-// is not asked again (#41191; the other cases are in orcahost). It used to be dropped, which this test pinned (#19487).
+// is not asked again, nor by the bot's row (#41191, #41425; the other cases are in orcahost). It used to be dropped, which
+// this test pinned (#19487).
 func TestOrcaBotItemAnswerGoesIntoTheChatWhenOrcaTakesNoComment(t *testing.T) {
-	_, hub, o := orcaBotsBridge(t, func(ix proto.Interaction) proto.Resolution {
+	book, saved := filepath.Join(t.TempDir(), "chats.json"), orcaBookPath
+	orcaBookPath = func() string { return book }
+	t.Cleanup(func() { orcaBookPath = saved })
+	n, hub, o := orcaBotsBridge(t, func(ix proto.Interaction) proto.Resolution {
 		return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Front end"}}
 	}, func(o *orcaisotest.Bots) { o.OwnerOnly = true })
 	waitFor(t, "the answer in the chat", func() bool { return len(o.Took()) > 0 })
 	reads := o.Fake.Count("bots.items.list")
 	waitFor(t, "two more reads of the items", func() bool { return o.Fake.Count("bots.items.list") >= reads+2 })
+	var roster proto.OrcaBotRoster
+	if raw, err := nodeCall(t, n, "agentbot.roster", map[string]any{}); err != nil || json.Unmarshal(raw, &roster) != nil || len(roster.Bots) != 1 || roster.Bots[0].NeedsYou != 0 {
+		t.Fatalf("the bot's row still asks: %s %v", raw, err)
+	}
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	if got := o.Took(); len(hub.asked) != 1 || o.Fake.Count("bots.items.owner.comment") != 1 || len(got) != 1 || got[0].Chat != orcaisotest.BotHome {
