@@ -1,18 +1,16 @@
 import SwiftUI
 
 /// Health's home as a place of the shell (#24916, `ShellRoute.health`), so its card opens inside More and keeps the
-/// tab bar, as every other card does. Before this it was the one card that stepped out of More: Health had no route,
-/// only the Assistant page's `navigationDestination`, so the card had to leave More and push the page over the
-/// conversation instead (#24480, batch 1).
+/// tab bar, as every other card does.
 ///
-/// The page itself is the `health` module's (`ModuleSlot.shellPlaces`, #14278); this draws nothing of its own. What it
-/// gives the module is the context a new conversation needs:
-///
-/// - **the picks** from this window's `AssistantStarterPicks`, the set the Assistant page's composer writes too, so a
-///   launcher picked here is the launcher the conversation starts on;
-/// - **the start handed to the Assistant page** (`ShellState.startInSpace`), which owns it: it draws the message
-///   coming, holds the one start under way, and keeps a first message that did not start (`AssistantView.start`).
-///   This place is left as the message goes, the way Health's page was popped before.
+/// Entry routing (#41753, part of #38391):
+/// - Takes over with the official `health/home` extension page when the default Manager advertises it on a supported
+///   declarative UI protocol version, while keeping companion switching to the legacy Health workspace and permanent
+///   read-only history on iOS.
+/// - Automatically falls back to the legacy `health` module view (`HealthView`) for older or unmigrated Managers,
+///   Demo mode, or when `health/home` reports unsupported at runtime.
+/// - Shows permanent host-owned read-only Health history, checkup reports, past conversations, health memory, and
+///   NDJSON export when Health is disabled or uninstalled with data retained.
 struct HealthPlacePage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.shell) private var shell
@@ -20,6 +18,8 @@ struct HealthPlacePage: View {
     /// A page built outside `RootView` (a test, a preview) keeps picks of its own rather than finding none.
     @State private var ownPicks = AssistantStarterPicks()
     @State private var failedStart = FailedStart.shared
+    @State private var extensionProbe = HealthExtensionHomeProbe()
+    @State private var selectedTab: HealthPlaceRouteTab = .extensionHome
     /// Permission mode for new conversations ("" = the launcher's own), as the Assistant page remembers it.
     @StoredValue("assistant.newMode") private var starterMode = ""
 
@@ -27,21 +27,137 @@ struct HealthPlacePage: View {
     private var page: ModuleShellPlace? { Modules.registry.shellPage(id: SidebarRoute.healthPage) }
     private var failed: FailedStart.Message? { failedStart.own(space: Session.healthSpace) }
 
+    private var probeScope: HealthExtensionHomeProbe.ScopeKey {
+        HealthExtensionHomeProbe.ScopeKey(
+            hubGroup: model.hubGroup,
+            hubHellos: model.hubHellos,
+            isDemo: model.isDemo,
+            connected: model.hub != nil && !model.hubFeatures.isEmpty,
+            slotsSupported: HealthPlaceRouteResolver.supportsExtensionUISlots(model.hubFeatures),
+            assistantManagerID: model.assistantManagerID
+        )
+    }
+
+    private var routeMode: HealthPlaceRouteMode {
+        HealthPlaceRouteResolver.resolve(HealthPlaceRouteInput(
+            isDemo: model.isDemo,
+            connected: model.hub != nil && !model.hubFeatures.isEmpty,
+            features: model.hubFeatures,
+            hasLegacyModulePage: page != nil,
+            hasExtensionHomeSlot: extensionProbe.hasExtensionHome,
+            extensionSlotsReady: extensionProbe.ready,
+            extensionHomeUnsupported: extensionProbe.extensionHomeUnsupported
+        ))
+    }
+
     var body: some View {
-        if let page {
-            let multi = model.managerRoster?.isMulti == true
-            page.page(PersonaHostApp.ShellContext(
-                disabled: shell?.starting == true || failed != nil,
-                launcher: picks.healthLauncherBinding(multi: multi),
-                launcherModel: picks.healthModelBinding(multi: multi),
-                mode: $starterMode,
-                effort: picks.effortBinding(in: Session.healthSpace),
-                send: { text, images in hand(SpaceStartAsk(text: text, images: images, space: Session.healthSpace)) },
-                failed: failed,
-                resend: { if let m = failed { hand(SpaceStartAsk(text: m.text, images: m.images, space: Session.healthSpace, resending: m)) } },
-                delete: { deleteFailedStart(failed, in: model) }))
-        } else {
-            HealthConversationHistory()
+        content
+            .tabActiveTask(id: probeScope) {
+                await extensionProbe.probe(scope: probeScope)
+            }
+            .onChange(of: ExtensionSlots.shared.pages) { _, _ in
+                extensionProbe.syncFromSharedSlots(scope: probeScope)
+            }
+            .onChange(of: routeMode) { _, mode in
+                if !HealthPlaceRouteResolver.isTabAvailable(selectedTab, in: mode, hasLegacyModulePage: page != nil) {
+                    selectedTab = HealthPlaceRouteResolver.defaultTab(for: mode)
+                }
+            }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch routeMode {
+        case .extensionHome:
+            extensionHomeView
+        case .legacy:
+            if let page {
+                legacyPageView(page)
+            } else {
+                HealthReadOnlyHistoryView(showsDisabledBanner: true, showsCompanionSections: true)
+            }
+        case .readOnlyHistory:
+            HealthReadOnlyHistoryView(showsDisabledBanner: true, showsCompanionSections: true)
+        }
+    }
+
+    @ViewBuilder private var extensionHomeView: some View {
+        #if os(iOS)
+        let tabs = HealthPlaceRouteResolver.availableTabs(for: .extensionHome, hasLegacyModulePage: page != nil)
+        let activeTab = tabs.contains(selectedTab) ? selectedTab : .extensionHome
+        VStack(spacing: 0) {
+            CapsuleFilterBar(
+                items: tabs.map { tab in
+                    CapsuleFilterItemData(id: tab.rawValue, title: tabTitle(tab))
+                },
+                selection: activeTab.rawValue,
+                choose: { raw in
+                    guard let next = HealthPlaceRouteTab(rawValue: raw) else { return }
+                    selectedTab = next
+                },
+                scrollID: "health.route.tabs",
+                itemIDPrefix: "health.route.tab.",
+                showsTrailing: false
+            ) {
+                EmptyView()
+            }
+            .padding(.horizontal, Theme.Space.page)
+            .padding(.vertical, Theme.Space.xs)
+            .background(Theme.groupedPage)
+
+            switch activeTab {
+            case .extensionHome:
+                extensionHomePage
+            case .workspace:
+                if let page {
+                    legacyPageView(page)
+                } else {
+                    extensionHomePage
+                }
+            case .history:
+                HealthReadOnlyHistoryView(
+                    showsDisabledBanner: false,
+                    showsCompanionSections: false,
+                    embedsNavigationTitle: false
+                )
+            }
+        }
+        .background(Theme.groupedPage)
+        .pageTitle(String(localized: "Health"))
+        #else
+        extensionHomePage
+        #endif
+    }
+
+    private var extensionHomePage: some View {
+        ExtensionPageView(
+            plugin: HealthExtensionRoute.extensionID,
+            ui: HealthExtensionRoute.homeUIID,
+            title: String(localized: "Health"),
+            group: model.hubGroup,
+            manager: nil,
+            onUnsupported: { extensionProbe.markExtensionHomeUnsupported() }
+        )
+    }
+
+    private func legacyPageView(_ page: ModuleShellPlace) -> some View {
+        let multi = model.managerRoster?.isMulti == true
+        return page.page(PersonaHostApp.ShellContext(
+            disabled: shell?.starting == true || failed != nil,
+            launcher: picks.healthLauncherBinding(multi: multi),
+            launcherModel: picks.healthModelBinding(multi: multi),
+            mode: $starterMode,
+            effort: picks.effortBinding(in: Session.healthSpace),
+            send: { text, images in hand(SpaceStartAsk(text: text, images: images, space: Session.healthSpace)) },
+            failed: failed,
+            resend: { if let m = failed { hand(SpaceStartAsk(text: m.text, images: m.images, space: Session.healthSpace, resending: m)) } },
+            delete: { deleteFailedStart(failed, in: model) }))
+    }
+
+    private func tabTitle(_ tab: HealthPlaceRouteTab) -> String {
+        switch tab {
+        case .extensionHome: String(localized: "Health")
+        case .workspace: String(localized: "Workspace")
+        case .history: String(localized: "History")
         }
     }
 
@@ -55,24 +171,10 @@ struct HealthPlacePage: View {
     }
 }
 
-/// No fetch, composer or editing actions. Use only the current group's visible, non-archived sessions.
+/// Read-only Health history surface shown when Health is switched off or uninstalled with data retained.
 struct HealthConversationHistory: View {
-    @Environment(AppModel.self) private var model
-
     var body: some View {
-        List {
-            Section {
-                ForEach(model.healthConversations) { session in
-                    ConversationHistoryRow(session: session) { model.openAssistantConversation($0) }
-                        .themedRow()
-                        .accessibilityIdentifier("health-conversation")
-                }
-            } header: {
-                Text("Health is switched off.")
-            }
-        }
-        .themedPage()
-        .navigationTitle("Health")
+        HealthReadOnlyHistoryView(showsDisabledBanner: true, showsCompanionSections: true)
     }
 }
 

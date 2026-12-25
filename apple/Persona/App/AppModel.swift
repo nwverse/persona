@@ -2313,9 +2313,13 @@ final class AppModel {
     /// The health space's open conversations the hub has pushed, newest first (Health; `HealthModel` adds the hub's list).
     var healthConversations: [Session] { assistantLists(for: hub?.group ?? "").health }
 
-    /// Reuse the same destination for history. Existing conversations never grant access to the composer.
+    /// Reuse the same destination for extension home or history. Existing conversations never grant access to the composer.
     var showsHealthDestination: Bool {
-        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil || !healthConversations.isEmpty
+        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil
+            || !healthConversations.isEmpty
+            || (ExtensionSlots.shared.scope?.group == hubGroup
+                && ExtensionSlots.shared.scope?.manager == nil
+                && HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: ExtensionSlots.shared.pages))
     }
 
     /// The domain spaces' open conversations the hub has pushed, newest first (`SpaceHomeModel` adds each space's list).
