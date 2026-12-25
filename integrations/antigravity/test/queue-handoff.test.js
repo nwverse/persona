@@ -4484,13 +4484,13 @@ const OWN_MODEL = { model: 'test-model', effort: 'medium' }
 const OTHER_MODEL = { model: 'other-model', temporary_model: true }
 
 // A turn whose foreground is done while a command it started runs on, so that its native request stays open.
-async function heldByWork(t, { opening = {}, options = {}, runtime = {}, whileBusy } = {}) {
-  const fx = await startFixture(t, {}, { promptInactivityMs: 0, quietSettleMs: 70, exportPollMs: 20, interruptSettleMs: 120, ...runtime })
+async function heldByWork(t, { opening = {}, options = {}, runtime = {}, control = {}, whileBusy } = {}) {
+  const fx = await startFixture(t, control, { promptInactivityMs: 0, quietSettleMs: 70, exportPollMs: 20, interruptSettleMs: 120, ...runtime })
   const history = heldPromptExport(fx)
   const send = (text, id, more) => fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text, client_msg_id: id, ...options, ...more })
   const inEffect = opening.model || 'test-model'
   const answered = async (text, id, reply, model = inEffect) => {
-    history.input(text, id)
+    history.input(history.prompts().at(-1), id) // the transcript has the text as it was written
     history.reply(reply, model)
     await until('the reply is seen', () => fx.row()?.status === 'done' && !fx.row().queued, SLOW)
   }
@@ -4503,7 +4503,7 @@ async function heldByWork(t, { opening = {}, options = {}, runtime = {}, whileBu
   const started = send(start, 'start', opening)
   await until('the turn that leaves work behind is written', () => history.prompts().length === 2, SLOW)
   await started
-  await whileBusy?.(send)
+  await whileBusy?.(send, fx)
   history.input(start, 'start')
   history.backgroundTask(1, 'Long check')
   history.reply('It runs in the background.', inEffect)
@@ -4549,13 +4549,12 @@ test("work a supervision turn left on a borrowed model holds the owner's words b
   })
   assert.equal(models().at(-1), 'other-model', 'the turn runs on the borrowed model')
   await assert.rejects(send('How is it going?', 'own'), BACKGROUND_BUSY)
-  await assert.rejects(send(RELAY + 'Another message.', 'relay'), BACKGROUND_BUSY)
   assert.equal(history.prompts().length, 2)
   await new Promise(done => setTimeout(done, 900))
   await Promise.all([send('How is it going?', 'own'), written(3)])
   await answered('How is it going?', 'own', 'Well.')
-  await Promise.all([send(RELAY + 'Another message.', 'relay'), written(4)]) // it does not wait all over again
-  await answered(RELAY + 'Another message.', 'relay', 'Noted.')
+  await Promise.all([send('And the other one?', 'new'), written(4)]) // one that was never refused does not wait all over again
+  await answered('And the other one?', 'new', 'Well too.')
   // What never yields, however long the request is held.
   for (const change of [
     { mode: 'plan' }, { effort: undefined, orchestrator: { planner: 'other-model', executor: 'other-model' } }, { env: { PERSONA_EXAMPLE: 'other' } },
@@ -4566,26 +4565,53 @@ test("work a supervision turn left on a borrowed model holds the owner's words b
   workGoesOn()
 })
 
-for (const restarted of [false, true]) {
-  test(`a borrowed model a message joined does not become the conversation's own${restarted ? ', after a restart either' : ''}`, async t => {
-    const { fx, history, send, answered, written, models } = await heldByWork(t, { opening: OTHER_MODEL, runtime: { modelYieldMs: 0 } })
-    await Promise.all([send('How is it going?', 'own'), written(3)])
-    await answered('How is it going?', 'own', 'Well.')
-    history.respond(1)
-    history.respond(2)
-    await until('the request closes', () => fx.runtime.idle(), SLOW)
-    if (restarted) await fx.restart()
-    for (const [n, text] of [[4, 'And now?'], [5, 'And later?']]) {
-      await Promise.all([send(text, `next${n}`), written(n)])
-      assert.equal(models().at(-1), 'test-model', text)
-      history.respond(n - 1)
-      await answered(text, `next${n}`, 'Fine.', 'test-model')
-      await until('the turn ends', () => fx.runtime.idle(), SLOW)
-      assert.equal(fx.row().model, 'test-model')
-    }
-    assert.equal(JSON.parse(readFileSync(join(fx.agyDir, 'brain', SESSION, '.persona-session.json'), 'utf8')).borrowed_model, undefined)
-  })
+// The conversation names no model of its own, so the runtime reads it from the transcript.
+for (const [what, between] of [
+  ['the next turn', async () => {}],
+  ['a restart', async ({ fx }) => fx.restart()],
+  ['a turn that was stopped before it replied, and a restart', async ({ fx, history, send, written }) => {
+    await Promise.all([send('Never mind.', 'stopped'), written(4)])
+    history.respond(3, { code: -32000, message: 'Stopped before a reply' })
+    await until('it has ended', () => fx.runtime.idle(), SLOW)
+    await fx.restart()
+  }],
+]) {
+  for (const control of [{}, { omitOptions: ['thought_level'] }]) {
+    test(`a borrowed model that a message joined stays borrowed after ${what}${control.omitOptions ? ', no effort reported' : ''}`, async t => {
+      const held = await heldByWork(t, { opening: OTHER_MODEL, runtime: { modelYieldMs: 0 }, control })
+      const { fx, history, send, answered, written, models } = held
+      await Promise.all([send('How is it going?', 'own'), written(3)])
+      await answered('How is it going?', 'own', 'Well.')
+      const items = (await fx.n.peer.call('session.items', { session_id: fx.pid, limit: 50 })).items
+      assert.deepEqual(items.filter(item => item.client_msg_id === 'own').map(item => item.text), ['How is it going?'], 'the mark is not shown')
+      history.respond(1)
+      history.respond(2)
+      await until('the request closes', () => fx.runtime.idle(), SLOW)
+      await between(held)
+      for (const text of ['And now?', 'And later?']) {
+        const n = history.prompts().length + 1
+        await Promise.all([send(text, `next${n}`), written(n)])
+        assert.equal(history.prompts().at(-1), text, 'a turn of its own carries no mark')
+        assert.equal(models().at(-1), 'test-model', text)
+        await answered(text, `next${n}`, 'Fine.', 'test-model')
+        history.respond(n - 1)
+        await until('the turn ends', () => fx.runtime.idle(), SLOW)
+        assert.equal(fx.row().model, 'test-model')
+      }
+    })
+  }
 }
+
+test('a permission change while the turn runs does not end the borrowing of an effort', async t => {
+  const { fx, history, send } = await heldByWork(t, {
+    options: OWN_MODEL, opening: { ...OWN_MODEL, effort: 'high', temporary_model: true },
+    whileBusy: (_, fx) => fx.n.peer.call('session.modes', { session_id: fx.pid, permission_mode: 'plan' }),
+  })
+  const efforts = fx.calls().filter(call => call.params?.configId === 'thought_level').map(call => call.params.value)
+  assert.equal(efforts.at(-1), 'high', 'the borrowed effort is still in effect')
+  await assert.rejects(send('How is it going?', 'own', { mode: 'plan' }), BACKGROUND_BUSY)
+  assert.equal(history.prompts().length, 2)
+})
 
 test('a permission change that puts the own model back ends the borrowing', async t => {
   const { fx, send, answered, written, models, workGoesOn } = await heldByWork(t, { options: OWN_MODEL, opening: { ...OTHER_MODEL, effort: undefined } })
