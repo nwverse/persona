@@ -5419,9 +5419,13 @@ let base=exportedTranscriptOf(rawId,baseRaw);
 const wakeAt=turn.userText===void 0?wakeStart(rawId,base):base.steps.length,early=wakeAt<base.steps.length;
 if(early){
   base={...base,steps:base.steps.slice(0,wakeAt)};
-  // A client that watches got those steps as history already. They come again as the wake's own rows, under other ids.
+  // A client can have those steps as history already, pushed or read. They come again as the wake's own rows, under
+  // other ids. The new token is on disk before they do, for a runtime that stops in the middle of the wake.
   const p=projections.get(rawId);
-  if(p&&(lastPushedSeq.get(toPersonaId(rawId))??0)>stepsMaxSeq(base.steps))p.token=p.next??newToken(),p.next=void 0,p.rotateReason="wake-steps-shown",p.rotateDetail="",projectionHandoffs.delete(rawId);
+  if(p&&p.lastFull!==void 0){
+    p.token=p.next??newToken(),p.next=void 0,p.rotateReason="wake-steps-shown",p.rotateDetail="",projectionHandoffs.delete(rawId);
+    writePrivate(brainDirOf(rawId),HISTORY_EPOCH,p.token)&&(p.file=p.token);
+  }
 }
 const curMax=maxStepIndex(base.steps),previous=promptFailures.get(rawId);turn.previousDeadline=previous?.deadlineIndex!==void 0&&previous.input===inputKey(rawId,base)&&!completedReply(lastRelevantStep(base.steps,previous.deadlineIndex-1)??{});let pending=unexportedTurns.get(rawId);pending&&pendingReplaced(rawId,pending,base,curMax)&&(unexportedTurns.delete(rawId),pending=void 0);const priorPending=pending?.steps??[],rawCursor=!early&&!nativeCuts.has(rawId)&&!promptRetriesFor(rawId)&&!promptNoticesFor(rawId)&&!forkSeeds.has(rawId)?captureTranscriptCursor(baseRaw,0,0):null;turn._carriedTail=captureCarriedRollingTail(rawId,turn,baseRaw,base,priorPending,rawCursor);const baseMax=maxStepIndex([...base.steps,...priorPending]);turn.base=priorPending.length?pending.base:base,Object.assign(turn,captureTurnInputCursor(base,curMax,pending?.inputCount)),turn.priorPending=priorPending;
   const bg = backgroundTasks(rawId, base.steps);

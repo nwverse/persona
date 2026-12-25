@@ -944,6 +944,35 @@ test('a client that watches shows the steps of a wake once when it had them befo
   assert.deepEqual([...new Set([...ids('tool_use'), ...ids('tool_result')])], [1])
 })
 
+test('a client that read the first steps of a wake as history reads the page again, also after a restart', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{ ...wakePromptPlan[0], wakeReply: 'The build passed.', wakeExport: true, wakeStepsFirst: 2, wakeNotice: NOTICE, wakeNoticedOnFile: 'noticed' }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Go' })
+  await until('foreground finished before wake', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+  writeFileSync(join(fx.home, 'trigger-wake'), '')
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 8)
+  const page = () => fx.node.peer.call('session.items', { session_id: SESSION, limit: 50 })
+  const command = ({ items }) => items.filter((item) => item.kind === 'tool_use' && item.seq > 7).map((item) => item.id)
+  let read
+  await until('the command is on the page', async () => command(read = await page()).length === 1, SLOW)
+  writeFileSync(join(fx.home, 'noticed'), '')
+  await until('wake working', () => !fx.runtime.idle() && fx.row()?.status === 'working', SLOW)
+  const during = await page()
+  assert.notEqual(during.history, read.history, 'the rows have other ids now, so the history is another one')
+  assert.equal(command(during).length, 1)
+  assert.equal(readFileSync(join(fx.brainDir, '.persona-history-epoch'), 'utf8').trim() === read.history.split(':').at(-1), false, 'the old mark is off the disk')
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 10)
+  await until('the wake ended', () => fx.runtime.idle() && fx.row()?.status === 'done', 5_000)
+  await fx.restart()
+  const after = await page()
+  assert.notEqual(after.history, read.history)
+  assert.equal(command(after).length, 1)
+})
+
 test('a checkpoint written with the notice before a wake stays in the history while the wake runs', async (t) => {
   const fx = await setupSession(t, {
     triggerStale: 'none',
