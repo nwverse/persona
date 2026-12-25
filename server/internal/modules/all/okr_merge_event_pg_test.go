@@ -82,6 +82,44 @@ func (e *pgOkrEnv) collectionCount(collection string) int {
 	return len(page.Records)
 }
 
+// evidenceKeys lists the okr_evidence keys. Attribution evidence is under "e/"; since #41398 an ingested artifact
+// also keeps its fact snapshot there ("f/", one per artifact) and one fact index per reading ("fi/").
+func (e *pgOkrEnv) evidenceKeys() map[string]bool {
+	e.t.Helper()
+	page, err := e.host.records.Scan(context.Background(), modapi.RecordScanQuery{
+		Collection: modapi.RecordCollection("okr_evidence"),
+		Order:      modapi.RecordScanSortDesc,
+		Limit:      modapi.RecordScanLimit,
+	})
+	if err != nil {
+		e.t.Fatalf("scan okr_evidence: %v", err)
+	}
+	keys := make(map[string]bool, len(page.Records))
+	for _, record := range page.Records {
+		keys[string(record.Key)] = true
+	}
+	return keys
+}
+
+// addedEvidence counts the keys in after and not in before by prefix: attribution evidence, fact snapshots and
+// fact indexes.
+func addedEvidence(before, after map[string]bool) (attribution, facts, indexes int) {
+	for key := range after {
+		if before[key] {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(key, "e/"):
+			attribution++
+		case strings.HasPrefix(key, "fi/"):
+			indexes++
+		case strings.HasPrefix(key, "f/"):
+			facts++
+		}
+	}
+	return attribution, facts, indexes
+}
+
 // sendMergeEventWith delivers a raw delivery payload so tests can craft
 // ambiguous or mismatched lineage without touching the manager adapter.
 func (e *pgOkrEnv) sendMergeEventWith(proof modapi.WorkspaceMergeProof, lineages ...modapi.WorkspaceMergeLineage) error {
@@ -118,7 +156,7 @@ func TestPostgresOkrMergeEventCommitDedupAndNoAttributionEvidence(t *testing.T) 
 
 	proof := env.mergeProof(mergeEventAt(22))
 	beforeObservations := env.observationCount()
-	beforeEvidence := env.collectionCount("okr_evidence")
+	beforeEvidence := env.evidenceKeys()
 
 	if err := env.sendMergeEvent(proof); err != nil {
 		t.Fatalf("merge event: %v", err)
@@ -126,11 +164,15 @@ func TestPostgresOkrMergeEventCommitDedupAndNoAttributionEvidence(t *testing.T) 
 	if got := env.eventCallCount(); got != 1 {
 		t.Fatalf("event dispatch calls = %d, want 1", got)
 	}
-	if got := env.observationCount() - beforeObservations; got != 1 {
-		t.Fatalf("observations delta = %d, want 1", got)
+	readings := env.observationCount() - beforeObservations
+	if readings != 1 {
+		t.Fatalf("observations delta = %d, want 1", readings)
 	}
-	if got := env.collectionCount("okr_evidence") - beforeEvidence; got != 0 {
-		t.Fatalf("merge alone created %d evidence records; attribution needs separate evidence", got)
+	// A merge never proves a contribution: no attribution evidence. The collection's artifact keeps one fact
+	// snapshot and one fact index per reading, as every ingested artifact does since #41398.
+	afterMerge := env.evidenceKeys()
+	if attribution, facts, indexes := addedEvidence(beforeEvidence, afterMerge); attribution != 0 || facts != 1 || indexes != readings {
+		t.Fatalf("merge wrote %d attribution evidence, %d fact snapshots and %d fact indexes; want 0, 1 and %d", attribution, facts, indexes, readings)
 	}
 	admissions := env.mergeAdmissions()
 	if len(admissions) != 1 || admissions[0].State != modapi.ManualStateCommitted || admissions[0].RunID == "" {
@@ -149,6 +191,49 @@ func TestPostgresOkrMergeEventCommitDedupAndNoAttributionEvidence(t *testing.T) 
 	}
 	if got := len(env.mergeAdmissions()); got != 1 {
 		t.Fatalf("duplicate created %d admissions", got)
+	}
+	if attribution, facts, indexes := addedEvidence(afterMerge, env.evidenceKeys()); attribution+facts+indexes != 0 {
+		t.Fatalf("duplicate wrote %d attribution evidence, %d fact snapshots and %d fact indexes", attribution, facts, indexes)
+	}
+}
+
+// A collection run interrupted after its admission entered execution and before its artifact was booked (what a
+// manager exit leaves) is resumed by the next copy of the same delivery under the same run id, and booked once; a
+// copy after that runs nothing (#41476).
+func TestPostgresOkrMergeEventResumesAnInterruptedRunOnce(t *testing.T) {
+	env := newPgOkrEnv(t, "merge-resume")
+	env.setupCycleAndArm()
+	env.enableEventGrant(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	proof := env.mergeProof(mergeEventAt(22))
+	before := env.observationCount()
+
+	env.schedules.payload = nil // the run returns without an artifact: the admission stays in execution
+	_ = env.sendMergeEvent(proof)
+	interrupted := env.mergeAdmissions()
+	if len(interrupted) != 1 || interrupted[0].State != modapi.ManualStateExecution || interrupted[0].RunID == "" {
+		t.Fatalf("interrupted run left admissions %+v, want one in execution", interrupted)
+	}
+	if got := env.observationCount() - before; got != 0 {
+		t.Fatalf("interrupted run booked %d observations", got)
+	}
+
+	env.schedules.payload = env.benchmarkPayload()
+	if err := env.sendMergeEvent(proof); err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	resumed := env.mergeAdmissions()
+	if len(resumed) != 1 || resumed[0].State != modapi.ManualStateCommitted || resumed[0].RunID != interrupted[0].RunID {
+		t.Fatalf("resume left admissions %+v, want one committed under run %s", resumed, interrupted[0].RunID)
+	}
+	if got := env.observationCount() - before; got != 1 {
+		t.Fatalf("resume booked %d observations, want 1", got)
+	}
+	runs := env.eventCallCount()
+	if err := env.sendMergeEvent(proof); err != nil {
+		t.Fatalf("copy after the resume: %v", err)
+	}
+	if env.eventCallCount() != runs || env.observationCount()-before != 1 {
+		t.Fatalf("a copy after the resume ran again or booked again")
 	}
 }
 
