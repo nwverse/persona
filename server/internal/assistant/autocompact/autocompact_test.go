@@ -560,7 +560,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		f := newFixture(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		f.c.NoteTurnEnded(ctx, box, "main")
-		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
+		wantCalls(t, "the turn end", f.h.took(), nil) // NoteTurnEnded reads nothing
 		row := overThreshold("main")
 		f.c.ObserveSessions(ctx, box, []string{"side", "main"}, []proto.Session{row})
 		wantCalls(t, "a row that grew", f.h.took(), []string{"SettleDelay", "Settings"})
@@ -585,7 +585,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 		f := newFixture(t)
 		ctx := context.Background()
 		f.c.NoteTurnEnded(ctx, box, "main")
-		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
+		wantCalls(t, "the turn end", f.h.took(), nil) // NoteTurnEnded reads nothing
 		under := overThreshold("main")
 		under.ContextTokens = 20_000
 		f.c.ObserveSessions(ctx, box, []string{"main"}, []proto.Session{under})
@@ -613,7 +613,7 @@ func TestObserveSessionsSchedulesSupervisionAndTheDelayedCheck(t *testing.T) {
 	t.Run("a conversation the list lacks", func(t *testing.T) {
 		f := newFixture(t)
 		f.c.NoteTurnEnded(context.Background(), box, "main")
-		wantCalls(t, "the turn end", f.h.took(), []string{"Settings", "Role box main"})
+		wantCalls(t, "the turn end", f.h.took(), nil) // NoteTurnEnded reads nothing
 		f.c.ObserveSessions(context.Background(), box, []string{"main"}, []proto.Session{overThreshold("side")})
 		wantCalls(t, "a list without the conversation", f.h.took(), nil)
 		if len(f.pending) != 0 {
