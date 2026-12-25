@@ -68,7 +68,7 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 	if time.Since(offlineCache.at) > offlineRefreshTTL(offlineCache.scanDur) || offlineCache.home != n.offlineCacheKey() {
 		started := time.Now()
 		offlineCache.list = n.scanOffline()
-		desktop := readClaudeDesktopIndex(n.home) // its files were just read: unchanged ones are not parsed again
+		desktop := claudedesktop.ReadIndex(n.home) // its files were just read: unchanged ones are not parsed again
 		offlineCache.parents, offlineCache.origins = desktop.Parents, desktop.Origins
 		offlineCache.folds = desktopFolds{earlier: desktop.Earlier, before: desktop.Before}
 		archived := map[string]bool{}
@@ -232,7 +232,7 @@ func (n *Node) scanOffline() []proto.Session {
 	n.mu.Unlock()
 	unlisted := n.runtimes.unlistedTranscripts() // sessions of a runtime's own that it no longer lists (runtimeunlisted.go)
 	// The desktop app's sessions as its sidebar lists them (claudedesktop.go).
-	desktop := readClaudeDesktopIndex(n.home)
+	desktop := claudedesktop.ReadIndex(n.home)
 	desktopProjects := map[string]string{}
 	ownedOnly := n.personaStartedSessionsOnly.Load()
 	elig := n.newEligCtx(keep, forked, unlisted, desktop)

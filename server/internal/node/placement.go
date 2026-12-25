@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -737,12 +738,12 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			}
 			if j, ok := parked[id]; ok {
 				// its claude sent the session to the background: the pane shows Claude's agents view, or the job
-				if bg := j.shownIn(a); bg != "" {
+				if bg := j.ShownIn(a.Title, validID); bg != "" {
 					if !liveTaken(m, bg) {
 						m[bg] = a
 					}
 				} else if !liveTaken(m, id) {
-					m[id], onList[id] = onAgentsList(a), true
+					m[id], onList[id] = claude.OnAgentsList(a), true
 				}
 				continue
 			}
@@ -819,12 +820,12 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			id = remembered
 		}
 		if j, ok := parked[id]; ok { // the same, as the pane's own claude tells it
-			if bg := j.shownIn(a); bg != "" {
+			if bg := j.ShownIn(a.Title, validID); bg != "" {
 				if !liveTaken(m, bg) {
 					m[bg] = a
 				}
 			} else if !liveTaken(m, id) {
-				m[id], onList[id] = onAgentsList(a), true
+				m[id], onList[id] = claude.OnAgentsList(a), true
 			}
 			continue
 		}
