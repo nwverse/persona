@@ -137,7 +137,8 @@ and the same Agents rows, quick filters, groupings, list options and New Session
 The Pages and Persona Chats headings remember their folds on this device. The lists share the current assistant and hub scope. Android offers its existing Inbox, supported To-dos, Scheduled Tasks when assistant management is
 available, Knowledge and Computers when their services are available, and the hub's available extension pages.
 Health uses Android's existing Health conversation flow, gated to paired assistants. Android has no native standalone
-Health page, Personal Agents destination or sidebar Recordings page.
+Health page or sidebar Recordings page, and no page of personal Agents: of those it lists the computers' bots alone, on
+top of the Agents list (see "Bots (#41195)").
 
 The foot has one **New chat** control and a shared **Search** and **Settings** capsule. Search opens over the whole window
 with Chats and Agents scopes, initially matching the page in front. Chats use the existing local and manager search.
@@ -475,6 +476,44 @@ and `SideSessionsShotsTest` (the control, the ⋯ row and the sheet in Glass, Br
 - **What this computer can do**: after the computer card and the engine, the machine page reads the node self-check (`GET /machines/{id}/doctor`) and shows each feature as **Ready** / **Partly working** / **Broken** / **Off**, with **Check again**; when files Persona generated are stale or missing there is **Fix** (after confirming, `POST …/doctor/fix`); "See all checks" expands every item. Node too old, hub too old, offline and insufficient device permission each get one sentence; when the node is too old and can be redeployed there is **Redeploy**. The logic is in `NodeHealth.kt`, with the same rules as the web's `lib/node-health.ts`.
 - **Browser (ego lite)**: when the hub's ego plugin is on (the machine has `browser`), a Mac's machine page has the **Let the assistant use this browser** toggle, install / uninstall, the first-time setup steps (open ego lite, import data from other browsers, finish setup, check again) and, once ready, its status (imports, usage stats), same as iOS `BrowserSection`. While a task is running or first-time setup is in progress it reads every 2 seconds. The phone has no live view of that Mac (the iOS "VNC" button); first-time setup is done on the Mac.
 - **Not done yet**: "Control computer" (Cua) and "Browser sign-in" (importing cookies) on the machine page, and herdr's "New worktree…" (Orca's worktrees are created, renamed and deleted from the Agents list: "Orca worktrees: create, rename and delete (#17054)").
+
+## Bots (#41195)
+
+Who it serves: people who talk to the bots on their computers every day (an Orca bot: a name, a chat that stays, work it
+does on its own), so that one is a tap away and says what it needs. The same section as the web sidebar's and the
+iPhone's Bots page draw, from the same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
+
+- **Where**: on top of the Agents list, under Needs you and above Pinned and the computers, on the phone's page, in the
+  separate list and in the merged sidebar. It ships hidden, as every new entry (`docs/architecture/core-ui-governance.md`):
+  **Settings › Appearance › Interface layout › Other pages › Agents › Agents list › Bots › Show**, once for phones and once
+  for wide windows, stored on the hub (`core/agents.directory-bots`, `SecondaryAction.DirectoryBots`, Android only; Show
+  or Hide, since it has a place of its own). A hub that does not know the entry yet keeps it hidden.
+- **Rows** (`AgentsBots.kt`, drawn by `AgentBotRow`): the bot's letter on its own hue with its agent's mark, its name, and
+  one line of what matters now: the question it asks (else Needs you), Working, Paused, Offline when its computer is out of
+  reach, or its newest words (else what it is for). At the end how many of its items need the user, else when it was last
+  active. The state, words and counts are the hub's, the app works out none (`AgentBot.line` in `core:domain`); a state it
+  does not know reads as idle, a row it cannot read is left out alone. TalkBack reads a row as one sentence: the name, the
+  state, the count, the words. A row is as high in every language and state, so an answer never moves the list under it.
+- **A tap** opens the computer's ordinary Agent chat (`ChatRoute` of `machineId` and `sessionId`), also when the list's own
+  settings leave that session out; while no list has the bot's chat, a notice says that it is not open on that computer.
+  Beside an open chat one row is lit, the one it was opened from: the bot's, or the chat's own further down.
+- **Order and filters**: the hub's order. The computer filter, the hub group and the current assistant apply; the search
+  matches a bot's name and reads its conditions (`state:`, `machine:`, `since:`) as for a session; Needs you keeps the bots
+  that wait for the user, and any other quick filter leaves the section out, as History and the Agent console's Running do.
+  The heading (`AgentTreeHeader`) counts the bots and those that need the user or work, and folds them; the fold is kept on
+  this phone for every grouping (`agents-bots-folded`), Collapse All and Expand All take it along, and a search opens it as
+  it opens every fold.
+- **Data** (`AgentBotsRepository`): `GET /api/v1/agents/sessions`, only rows with `bot`, so no other personal Agent shows up
+  here. The last answer is kept with the pairing and drawn before any reply. It is read only while the section is on a
+  visible list: when the list appears, on the hub's `agents` event (`AgentsChangedEvent`, at most once a second), after a
+  reconnect and on pull to refresh. A failure keeps the rows; a hub without the route or without bots has no section. The
+  section joins the page after it is built (`AgentBotsState.joinTo`), so a bot's change builds no list and the list never
+  waits for it; while the list is scrolled it holds still with it, except for what starts or stops needing the user
+  (`landCritical`). Several paired hubs list their bots hub after hub (`mergedAgentBots`), the computers' ids carrying the
+  group's suffix and the bot's own id, which its hue goes by, left as it is.
+- Tests: `AgentBotsContractTest`, `HttpAgentBotsTest`, `AgentBotsRepositoryTest`, `AgentBotsTest` (`core:domain`),
+  `AgentsBotsTest`, `AgentsBotsUiTest`, `GroupAgentBotsTest`; screenshots `AgentsBotsShotsTest` (every style, light and dark,
+  phone and wide window, folded, one bot and twelve, zh-Hans and ja, large text, in `build/bots-shots/`).
 
 ## Orca worktrees: create, rename and delete (#17054)
 
