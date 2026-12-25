@@ -25,6 +25,9 @@ import (
 // event touched since, each once and as it is now, rows from before that place among them; the apps put an item in the
 // place of the one with its id. history is the journal's epoch, which a rewind changes.
 
+// orcaHistory starts the history of a chat whose content is Orca's journal; the journal's epoch follows.
+const orcaHistory = "orca:"
+
 const (
 	journalRows = 200   // the most rows Orca gives in one read (its subagents' come on top)
 	journalNear = 20    // rows read first before a catch-up's own: what was written again, or a change's call, is mostly near
@@ -133,7 +136,7 @@ func (j *chatJournal) page(ctx context.Context, p orcaItemsParams) (*itemsPage, 
 }
 
 func (j *chatJournal) answer(items []proto.Item, to int64) *itemsPage {
-	return &itemsPage{Items: items, History: "orca:" + j.epoch, ToSeq: int(to)}
+	return &itemsPage{Items: items, History: orcaHistory + j.epoch, ToSeq: int(to)}
 }
 
 // ---- back from a place ----

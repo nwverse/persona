@@ -160,8 +160,20 @@ func TestUnifiedPermissionTierHTTPAndRollingUpgradeCompat(t *testing.T) {
 		t.Fatalf("state changed after refused legacy default_permission_mode escalation: %+v", got)
 	}
 
-	// 7. Legacy mode values written to permission_tier normalize deterministically to default without escalating.
-	for _, legacy := range []string{"acceptEdits", "plan", "guided", "model_led"} {
+	// 7. acceptEdits is a canonical tier preserving guided orchestration and no auto-approvals.
+	w = assistantHTTPRequest(t, reloaded, http.MethodPut, "/api/v1/assistant", "assistant", "full", `{"permission_tier":"acceptEdits"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT acceptEdits = %d %s", w.Code, w.Body.String())
+	}
+	editsView := readView(reloaded)
+	if editsView.PermissionTier != "acceptEdits" || editsView.DefaultPermissionMode != "acceptEdits" ||
+		editsView.OrchestrationPolicy != settings.OrchestrationGuided ||
+		editsView.AutoApproveReversibleSettings || editsView.ParkWatchAutoApprove {
+		t.Fatalf("acceptEdits view = %+v", editsView)
+	}
+
+	// 8. Legacy mode values written to permission_tier normalize deterministically to default without escalating.
+	for _, legacy := range []string{"plan", "guided", "model_led"} {
 		w = assistantHTTPRequest(t, reloaded, http.MethodPut, "/api/v1/assistant", "assistant", "full",
 			`{"permission_tier":"`+legacy+`"}`)
 		if w.Code != http.StatusOK {
@@ -255,5 +267,21 @@ func TestPermissionTierSyncsOrchestrationToolAndCursorOnLegacyAndBatchWrites(t *
 	}
 	if after.PermissionTier != proto.ModeDefault || after.DefaultPermissionMode != proto.ModeDefault || after.OrchestrationPolicy != settings.OrchestrationGuided {
 		t.Fatalf("after orchestration_policy=guided tool write: %+v, want all downgraded to default/guided", after)
+	}
+
+	// 4. Setting acceptEdits via persona_settings pushes Cursor mode=acceptEdits.
+	callApprove(`{"action":"set","key":"assistant.permission_tier","value":"acceptEdits"}`)
+	waitCursorMode(t, devs.modes, "acceptEdits")
+
+	// 5. A batch naming both assistant.permission_tier and assistant.orchestration_policy is refused as conflicting
+	// rather than being order-dependent.
+	conflictRes := s.Tool(ctx, assistant.ToolCall{
+		Name:      "persona_settings",
+		MachineID: "server",
+		SessionID: "main-1",
+		Arguments: json.RawMessage(`{"action":"batch","changes":[{"action":"set","key":"assistant.permission_tier","value":"auto"},{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}]}`),
+	})
+	if !conflictRes.IsError {
+		t.Fatalf("expected conflicting batch with permission_tier + orchestration_policy to fail, got %q", toolText(conflictRes))
 	}
 }

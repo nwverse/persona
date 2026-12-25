@@ -191,7 +191,7 @@ func orcaClosedRow(e orcaBookEntry) *orcawire.SessionRow { return orca.ClosedRow
 
 func (n *Node) handleAgentBot(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	if rh := n.runtimeHost; rh != nil && method == "agentbot.roster" {
-		return rh.orca().roster.Read(ctx, orcaClient(), n.orcaChatSessions())
+		return rh.orca().roster.Read(ctx, orcaClient(), n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()))
 	}
 	return orcahost.HandleAgentBot(ctx, method, raw, orcaClient)
 }

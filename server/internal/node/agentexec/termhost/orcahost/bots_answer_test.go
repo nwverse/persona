@@ -25,6 +25,7 @@ type listLocal struct {
 	mu   sync.Mutex
 	seen []string
 	kept []orcawire.BotQuestion
+	told int // how often the manager was to read the bots again
 }
 
 func personaOf(orca string) string { return "persona-of-" + orca }
@@ -66,6 +67,12 @@ func (l *listLocal) BotQuestions() []orcawire.BotQuestion {
 func (l *listLocal) KeepBotQuestions(kept []orcawire.BotQuestion) {
 	l.mu.Lock()
 	l.kept = kept
+	l.mu.Unlock()
+}
+
+func (l *listLocal) BotsChanged() {
+	l.mu.Lock()
+	l.told++
 	l.mu.Unlock()
 }
 
