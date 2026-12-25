@@ -94,10 +94,9 @@ fun interface AgentBotsApi {
     suspend fun read(): List<AgentBot>
 }
 
-/** The bots of the paired hubs, kept on this phone so that a page draws them before any answer. */
+/** The bots of the paired hubs. */
 interface AgentBots {
-    /** As last listed; what [bots] starts with. */
-    val latest: List<AgentBot>
+    /** As last listed, kept on this phone, so a page draws them before any answer. */
     val bots: Flow<List<AgentBot>>
 
     /**

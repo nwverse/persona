@@ -909,6 +909,7 @@ internal fun AgentsWiringState.inGroup(names: GroupNames, scope: CoroutineScope)
         },
         creation = creation?.inGroup(names),
         archives = archives?.inGroup(names),
+        bots = bots?.inGroup(names),
         agentShares = agentShares?.inGroup(names),
         drafts = drafts?.let { source -> AgentsDraftSource { key -> source.observe(names.raw(key)) } },
         mainSender = mainSender?.inGroup(names, scope),

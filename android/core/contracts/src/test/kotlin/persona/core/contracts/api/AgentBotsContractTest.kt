@@ -65,7 +65,7 @@ class AgentBotsContractTest {
         assertEquals(AgentBotStatus.Idle, AgentBotStatus.fromWire(null))
     }
 
-    /** The phone keeps the list as it is ([AgentBots.latest]). */
+    /** The phone keeps the list as it is, for the next start ([AgentBots.bots]). */
     @Test fun theListSurvivesBeingKept() {
         val list = AgentBot.decodeList("""{"sessions":[$full]}""")
         assertEquals(list, JsonCodec.decodeFromString<List<AgentBot>>(JsonCodec.encodeToString(list)))

@@ -31,7 +31,6 @@ class AgentBotsRepository(
     private val gapMillis: Long = READ_GAP_MILLIS,
 ) : AgentBots {
     private val state = MutableStateFlow<List<AgentBot>>(emptyList())
-    override val latest: List<AgentBot> get() = state.value
     override val bots: Flow<List<AgentBot>> = state.asStateFlow()
 
     private val restored = scope.async {

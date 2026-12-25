@@ -981,7 +981,7 @@ private fun PlacementSettingsSection(
             onDismiss = { editing = null },
             multilineActions = true,
             actions = buildList {
-                val choices = picked.choices ?: if (picked.id == SecondaryAction.ConversationDirectionMark.id) {
+                val choices = picked.choices ?: if (picked.id in inlineOnlyPlacements) {
                     listOf(UIPlacementVisibility.Pinned, UIPlacementVisibility.Hidden)
                 } else UIPlacementVisibility.ALL
                 val choiceLabels = picked.choiceLabels ?: labels

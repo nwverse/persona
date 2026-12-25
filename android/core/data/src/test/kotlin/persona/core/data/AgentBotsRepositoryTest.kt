@@ -70,7 +70,6 @@ class AgentBotsRepositoryTest {
         val api = Api { awaitCancellation() }
         val next = AgentBotsRepository(api, Connection(), scope, disk, gapMillis = 0)
         next.awaitBots(listOf(asking))
-        assertEquals(listOf(asking), next.latest)
         assertEquals("nothing is asked before a page follows", 0, api.reads.get())
     }
 
@@ -107,7 +106,7 @@ class AgentBotsRepositoryTest {
         connection.events.emit(AgentsChangedEvent)
         api.awaitReads(2)
         delay(50)
-        assertEquals(listOf(idle), repository.latest)
+        assertEquals(listOf(idle), repository.bots.first())
         api.answer = { listOf(asking) }
         connection.events.emit(Hello(resumed = true))
         repository.awaitBots(listOf(asking))
