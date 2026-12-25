@@ -22,12 +22,12 @@ vi.hoisted(() => {
   } as unknown as typeof IntersectionObserver;
 });
 
-const apiState = vi.hoisted(() => ({ html: "<!doctype html><p>hi</p>", fail: false, calls: 0 }));
+const apiState = vi.hoisted(() => ({ html: "<!doctype html><p>hi</p>", fail: false as boolean | Error, calls: 0 }));
 vi.mock("../../lib/api", async (orig) => ({
   ...(await orig<typeof import("../../lib/api")>()),
   visualizationHTML: vi.fn(async () => {
     apiState.calls += 1;
-    if (apiState.fail) throw new Error("hub unreachable");
+    if (apiState.fail) throw apiState.fail === true ? new Error("hub unreachable") : apiState.fail;
     return apiState.html;
   }),
 }));
@@ -56,7 +56,7 @@ vi.mock("../../lib/html-runtime/host", async (orig) => ({
   }),
 }));
 
-import { visualizationHTML } from "../../lib/api";
+import { ApiError, visualizationHTML } from "../../lib/api";
 import { FRAME_SANDBOX } from "../../lib/html-runtime/sanitize";
 import type { Item } from "../../lib/types";
 import VisualizationCard from "./VisualizationCard";
@@ -164,6 +164,24 @@ describe("VisualizationCard", () => {
     expect(card().dataset.visualizationState).toBe("failed");
     expect(el.textContent).toContain("Latency by region");
     expect(el.textContent).toContain("latency-by-region.html");
+  });
+
+  it("says that Orca isn't running, when that is why the page can't be read", async () => {
+    const words = "Orca isn’t running on that computer. Open Orca there to see this page.";
+    apiState.fail = new ApiError(503, words, { code: "runtime_away", reason: "orca_away_page", error: words });
+    await renderCard(item({ path: "latency-by-region.html", title: "Latency by region" }));
+    await show();
+    await flush();
+    expect(el.textContent).toContain("Latency by region");
+    expect(el.textContent).toContain(words);
+    expect(el.textContent).not.toContain("couldn't be loaded");
+
+    // Orca is open again: Retry reads the page
+    apiState.fail = false;
+    await act(async () => el.querySelector<HTMLButtonElement>("button")!.click());
+    await flush();
+    expect(host.options).toHaveLength(1);
+    expect(el.textContent).not.toContain(words);
   });
 
   it("marks a wide fragment and falls back to the generic frame label", async () => {

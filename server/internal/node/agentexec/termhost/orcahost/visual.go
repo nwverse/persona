@@ -77,7 +77,7 @@ func ReadVisual(ctx context.Context, c *Runtime, chat, file string, smaller func
 	case orcart.IsCode(err, "method_not_found") || orcart.IsCode(err, "method_not_supported"):
 		return "", orcaUnsupported("agentSession.readVisual")
 	case errors.Is(err, orcart.ErrNotRunning):
-		return "", orcaWriteErr(err)
+		return "", visualErr(err)
 	case errors.As(err, &refused):
 		return "", visualGone("Orca has no page " + strconv.Quote(file) + " in the chat: " + refused.Code)
 	case err != nil:
@@ -91,6 +91,14 @@ func ReadVisual(ctx context.Context, c *Runtime, chat, file string, smaller func
 }
 
 func visualGone(why string) error { return &rpc.Error{Code: "not_found", Message: why} }
+
+// visualErr is a failed read in the user's words. Orca not running is its own reason: nothing was meant to be sent.
+func visualErr(err error) error {
+	if errors.Is(err, orcart.ErrNotRunning) {
+		return orcaChatErr("runtime_away", "orca_away_page", nil, "")
+	}
+	return orcaWriteErr(err)
+}
 
 // visualPictures fills the pictures of one page in.
 type visualPictures struct {
@@ -163,11 +171,11 @@ func (b *Bridge) visualization(ctx context.Context, orca, itemID string) (string
 	}
 	head, err := b.c.Journal(ctx, orca, "tail", nil, 1)
 	if err != nil {
-		return "", orcaWriteErr(err)
+		return "", visualErr(err)
 	}
 	page, err := b.c.Journal(ctx, orca, "before", &orcart.HistoryCursor{Epoch: head.Epoch, Sequence: n + 1}, visualRows)
 	if err != nil {
-		return "", orcaWriteErr(err)
+		return "", visualErr(err)
 	}
 	for _, it := range orcaItems(page.Items) {
 		if it.ID != itemID || it.Visualization == nil {

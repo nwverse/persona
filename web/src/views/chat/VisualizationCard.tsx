@@ -6,7 +6,7 @@
 // the app's theme values, chart colors too; when they change it starts again, as its script may have drawn with them.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { currentLanguage, t } from "../../i18n";
-import { visualizationHTML } from "../../lib/api";
+import { ApiError, visualizationHTML } from "../../lib/api";
 import { baseName } from "../../lib/format";
 import { claimSlot, releaseSlot, runCard, type RunningCard } from "../../lib/html-runtime/host";
 import { FRAME_MIN, frameHeight, HEIGHT_MAX } from "../../lib/html-runtime/height";
@@ -33,6 +33,8 @@ export default function VisualizationCard({ item, mid, sid }: { item: Item; mid:
   const [visible, setVisible] = useState(false);
   const [html, setHtml] = useState<string | null>(null);
   const [fetchFailed, setFetchFailed] = useState(false);
+  // what the reader can do about a page that can't be read, in the hub's words: Orca isn't running on that computer
+  const [remedy, setRemedy] = useState("");
   const [phase, setPhase] = useState<Phase>("idle");
   // how tall what the running fragment draws is, null until it says
   const [content, setContent] = useState<number | null>(null);
@@ -98,9 +100,10 @@ export default function VisualizationCard({ item, mid, sid }: { item: Item; mid:
         fetching.current = true;
         try {
           text = await visualizationHTML(mid, sid, item.id);
-        } catch {
+        } catch (e) {
           fetching.current = false;
           if (!alive.current) return;
+          setRemedy(e instanceof ApiError && e.body.reason === "orca_away_page" ? e.message : "");
           releaseSlot(slot.current);
           slot.current = null;
           setFetchFailed(true);
@@ -160,8 +163,8 @@ export default function VisualizationCard({ item, mid, sid }: { item: Item; mid:
       {failed ? (
         <div className="flex flex-col items-start gap-2 px-4 py-3">
           <p className="text-meta leading-relaxed break-words text-ink-2 select-text">
-            {t("chat-visualization.failed")}
-            {viz?.path ? <span className="text-ink-3"> {baseName(viz.path)}</span> : null}
+            {fetchFailed && remedy ? remedy : t("chat-visualization.failed")}
+            {viz?.path && !(fetchFailed && remedy) ? <span className="text-ink-3"> {baseName(viz.path)}</span> : null}
           </p>
           <Button tone="quiet" icon="retry" onClick={() => { setFetchFailed(false); halt(); }}>
             <span className="truncate">{t("chat-visualization.retry")}</span>

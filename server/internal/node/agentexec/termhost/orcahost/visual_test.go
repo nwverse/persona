@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
-	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -203,9 +202,15 @@ func TestReadVisualSaysWhyThereIsNone(t *testing.T) {
 		t.Errorf("an Orca without the method: %s", got)
 	}
 	fake.Stop()
-	if got := code(orcaisotest.ChatID, "a.html"); got != "runtime_away" {
-		t.Errorf("Orca not running: %s", got)
+	if _, err := readVisual(t, fake, orcaisotest.ChatID, "a.html"); !orcaAwayPage(err) {
+		t.Errorf("Orca not running: %v", err)
 	}
+}
+
+// orcaAwayPage: the reader is told that Orca is not running where the page is (rpc-errors.orca_away_page).
+func orcaAwayPage(err error) bool {
+	var re *rpc.Error
+	return errors.As(err, &re) && re.Code == "runtime_away" && string(re.Data) == `{"reason":"orca_away_page"}`
 }
 
 // A chat read from Orca's journal: the bridge finds the page the item names, in a chat closed in Orca too.
@@ -250,9 +255,8 @@ func TestOrcaBridgeServesAJournalVisual(t *testing.T) {
 	if bad := o.Fake.Invalid(); len(bad) > 0 {
 		t.Fatalf("Orca's schema refused %v", bad)
 	}
-	var orcaErr *orcart.Error
 	o.Fake.Stop()
-	if _, err := call("session.visualization", map[string]any{"item_id": visual.ID}); refusalCode(err) != "runtime_away" || errors.As(err, &orcaErr) {
+	if _, err := call("session.visualization", map[string]any{"item_id": visual.ID}); !orcaAwayPage(err) {
 		t.Errorf("Orca not running: %v", err)
 	}
 }
