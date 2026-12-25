@@ -20,7 +20,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     private var sidebarButton: SidebarButton?
     private var sidebarHiddenObservation: NSKeyValueObservation?
     private var chrome: WindowChrome?
-    private var fullScreen = false
+    private var fullScreen = false // from the start of the way in to the start of the way out
+    private var enteredFullScreen = false
     private var current: HostedScreen?
     private var compatibilityGuideView: CompatibilityGuideView?
     private var activeCompatibilityGuide: HubCompatibilityGuide?
@@ -422,8 +423,13 @@ final class MainWindow: NSObject, NSWindowDelegate {
         guard next != chrome else { return }
         chrome = next
         pageTop.setInset(CGFloat(next.pageInset), animated: animated, pageMoved: pageMoved)
-        if let sidebarButton { pageTop.place(sidebarButton, for: next, in: window) }
+        placeSidebarButton()
         sidebar?.set("chromeInset", .int(next.sidebarInset))
+    }
+
+    private func placeSidebarButton() {
+        guard let sidebarButton, let chrome else { return }
+        pageTop.place(sidebarButton, for: chrome, entered: enteredFullScreen, in: window)
     }
 
     /// Whether the page has a control at a point of the window: one Loom draws, or a native field it holds.
@@ -435,12 +441,15 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) { setFullScreen(true) }
+    func windowDidEnterFullScreen(_ notification: Notification) { setFullScreen(true, entered: true) }
     func windowDidFailToEnterFullScreen(_ window: NSWindow) { setFullScreen(false) }
     func windowWillExitFullScreen(_ notification: Notification) { setFullScreen(false) }
-    func windowDidFailToExitFullScreen(_ window: NSWindow) { setFullScreen(true) }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { setFullScreen(true, entered: true) }
 
-    private func setFullScreen(_ on: Bool) {
+    private func setFullScreen(_ on: Bool, entered: Bool = false) {
         fullScreen = on
+        enteredFullScreen = entered
         updateChrome()
+        placeSidebarButton() // `entered` alone changes nothing else
     }
 }

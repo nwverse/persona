@@ -16,12 +16,7 @@ final class PageTop {
     private let backdrop = PageTopFill()
     private weak var page: NSView?
     private var target: CGFloat = 0
-    private lazy var fullScreenBar: NSTitlebarAccessoryViewController = {
-        let bar = NSTitlebarAccessoryViewController()
-        bar.view = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: WindowChrome.titleBarHeight))
-        bar.layoutAttribute = .leading
-        return bar
-    }()
+    private var fullScreenBar: NSTitlebarAccessoryViewController?
 
     /// Whether a control of the page is under a point of the window.
     var isControl: (NSPoint) -> Bool {
@@ -52,17 +47,22 @@ final class PageTop {
 
     /// The button lies in the strip, beside the traffic lights, and not in the title bar: an accessory there, even a hidden
     /// one, keeps the window from getting narrower than the sidebar, which then never hides by itself. Only in full screen,
-    /// where the title bar slides in over the page, does the button have to come with it.
-    func place(_ button: SidebarButton, for chrome: WindowChrome, in window: NSWindow) {
-        button.isHidden = !chrome.showsSidebarButton
-        let inBar = window.titlebarAccessoryViewControllers.contains { $0 === fullScreenBar }
-        if chrome.fullScreen && chrome.showsSidebarButton {
-            guard !inBar else { return }
+    /// where the title bar slides in over the page, does the button have to come with it. It joins once the window has
+    /// `entered`: added while it is still entering, an accessory ends up where the traffic lights are.
+    func place(_ button: SidebarButton, for chrome: WindowChrome, entered: Bool, in window: NSWindow) {
+        button.isHidden = !chrome.showsSidebarButton || (chrome.fullScreen && !entered)
+        if chrome.fullScreen && !button.isHidden {
+            guard fullScreenBar == nil else { return }
+            let bar = NSTitlebarAccessoryViewController()
+            bar.view = NSView(frame: NSRect(x: 0, y: 0, width: 44, height: WindowChrome.titleBarHeight))
+            bar.layoutAttribute = .leading
             button.setFrameOrigin(NSPoint(x: 8, y: 3))
-            fullScreenBar.view.addSubview(button)
-            window.addTitlebarAccessoryViewController(fullScreenBar)
+            bar.view.addSubview(button)
+            window.addTitlebarAccessoryViewController(bar)
+            fullScreenBar = bar
         } else {
-            if inBar { fullScreenBar.removeFromParent() }
+            fullScreenBar?.removeFromParent()
+            fullScreenBar = nil
             button.setFrameOrigin(NSPoint(x: 75, y: 3))
             if button.superview !== strip { strip.addSubview(button) }
         }
