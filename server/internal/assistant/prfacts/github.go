@@ -805,8 +805,9 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			conclusion: failedItems[0].conclusion,
 			url:        failedItems[0].url,
 			summary:    failedItems[0].summary,
-			count:      len(failedItems),
-			digest:     digestStr,
+			// Distinct identities, matching digest: a legacy status plus the same-named check run is one check.
+			count:  len(digest),
+			digest: digestStr,
 		}
 	}
 	return checks, failing, nil
@@ -821,6 +822,40 @@ func NormalizedFailingCheckIdentity(name string, id int64) string {
 		return "id:" + strconv.FormatInt(id, 10)
 	}
 	return ""
+}
+
+// FailureEpisodeAt returns the stable start of the current CI failure episode for the routed event identity.
+// A failure after a non-failure pass starts at checkedAt; a continuing failure keeps the previous episode; a
+// non-failure pass or a first observed failure (empty previousChecks) has no episode, so its key stays historical.
+func FailureEpisodeAt(currentChecks, previousChecks string, previousEpisodeAt, checkedAt time.Time) time.Time {
+	if currentChecks != "failure" || previousChecks == "" {
+		return time.Time{}
+	}
+	if previousChecks != "failure" {
+		return checkedAt
+	}
+	return previousEpisodeAt
+}
+
+// CIFailureEventID is the stable routed identity for a CI failure event. The distinct normalized digest is the
+// primary key; check-run id/name are fallbacks. episodeAt is the persisted start of the current failure episode
+// (zero for the first observed failure or an upgrade-persisted legacy episode): when set, the key is suffixed with
+// it so a failure after a non-failure pass (superseded cancellation -> pending/running -> failed re-run, or green
+// -> a newly failing commit) is a new, durable identity, while repeated polls of the same episode keep the key.
+func CIFailureEventID(digest string, id int64, name string, episodeAt time.Time) string {
+	base := "checks:failure"
+	switch {
+	case digest != "":
+		base = "checks:" + digest
+	case id > 0:
+		base = fmt.Sprintf("check:%d", id)
+	case name != "":
+		base = "check:" + name
+	}
+	if !episodeAt.IsZero() {
+		base += "#" + episodeAt.UTC().Format(time.RFC3339Nano)
+	}
+	return base
 }
 
 // CheckState collapses GitHub status/conclusion strings to success, failure, or pending.
