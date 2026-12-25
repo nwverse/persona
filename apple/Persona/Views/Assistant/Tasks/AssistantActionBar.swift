@@ -313,12 +313,23 @@ nonisolated enum AssistantEntries {
     /// still waits for Send (the app adds the inbox's word and Later); `decisionHidden`: a decision put off with Later or
     /// taken out with Don't handle (the web's `deferred` and `dismissal_id`); `restored`: tasks brought back from shelved;
     /// `going`: the agents going on (`AppModel.goingAgents`), else read from `sessions`, which then must be every session.
-    static func split(conversation: String, main: String?, group: String = "", todos: [TodoItem], sessions: [Session],
+    /// `entries` with the agents going on worked out from `sessions` when none are given (`DockAgent.going`, main actor).
+    @MainActor static func split(conversation: String, main: String?, group: String = "", todos: [TodoItem], sessions: [Session],
                                  interactions: [Interaction], plans: [String: TaskPlan], feed: [FeedItem], now: Date = .now,
                                  restored: [String: Date] = [:], going: [DockAgent]? = nil,
                                  views: [String: TodoSummary] = [:], superseded: Set<String>? = nil,
                                  messageWaits: (FeedItem) -> Bool = AssistantEntries.messageWaits,
                                  decisionHidden: (TodoItem) -> Bool = { _ in false }, directUserOnly: Bool = false) -> Result {
+        entries(conversation: conversation, main: main, group: group, todos: todos, sessions: sessions, interactions: interactions,
+                plans: plans, feed: feed, now: now, restored: restored, going: going ?? DockAgent.going(sessions), views: views,
+                superseded: superseded, messageWaits: messageWaits, decisionHidden: decisionHidden, directUserOnly: directUserOnly)
+    }
+
+    /// The bar's rows from values alone, off the main actor too (`AssistantActionBar.work`, #40471).
+    static func entries(conversation: String, main: String?, group: String, todos: [TodoItem], sessions: [Session],
+                        interactions: [Interaction], plans: [String: TaskPlan], feed: [FeedItem], now: Date,
+                        restored: [String: Date], going: [DockAgent], views: [String: TodoSummary], superseded: Set<String>?,
+                        messageWaits: (FeedItem) -> Bool, decisionHidden: (TodoItem) -> Bool, directUserOnly: Bool) -> Result {
         let lookup = TodosLogic.makeSessionLookup(sessions)
         let isMain = !(main ?? "").isEmpty && main == conversation
         let directAttention = directUserOnly && isMain
@@ -459,7 +470,7 @@ nonisolated enum AssistantEntries {
             t.activeAgents.map { SessionKey(group: group, machineID: $0.machineID, sessionID: $0.sessionID) }
         })
         let manual = Set(todos.filter { ($0.origin ?? "").isEmpty }.map(\.id))
-        let dock = DockAgent.shown(going ?? DockAgent.going(sessions), conversation: conversation, main: main, group: group,
+        let dock = DockAgent.shown(going, conversation: conversation, main: main, group: group,
                                    taskAgents: taskAgents, manualTodos: manual)
         var running: [Row] = []
         for agent in dock where !folded.contains(pair(agent.key.machineID, agent.key.sessionID)) {
@@ -1014,7 +1025,7 @@ struct AssistantActionBar: View {
     /// The bar's lists and counts from `inputs`: no store, no main actor.
     nonisolated static func work(_ inputs: ActionBarInputs) -> ActionTrayContent {
         let todos = inputs.todos.values.sorted { ($0.createdAt ?? .distantPast, $0.id) > ($1.createdAt ?? .distantPast, $1.id) }
-        let entries = AssistantEntries.split(
+        let entries = AssistantEntries.entries(
             conversation: inputs.conversation, main: inputs.main, group: inputs.group, todos: todos,
             sessions: todos.flatMap { inputs.sessions[$0.id] ?? [] },
             interactions: inputs.interactions, plans: inputs.plans, feed: inputs.feed, now: inputs.now, restored: inputs.restored,

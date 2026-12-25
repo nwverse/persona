@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaWire
 
 /// Everything the action bar's lists and counts are worked out from (`AssistantActionBar.inputs`), as values, so the work
 /// can run off the main thread (#40471).
@@ -16,7 +17,8 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     var feed: [FeedItem]
     var now: Date
     var restored: [String: Date]
-    var going: [DockAgent]?
+    /// The agents going on (`AppModel.goingAgents`).
+    var going: [DockAgent]
     var views: [String: TodoSummary]
     var superseded: Set<String>?
     /// The feed's messages still waiting for an answer (`TasksStore.messageState`, not put off till later).
@@ -146,9 +148,10 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
         } else {
             watching = true
             inputs = withObservationTracking { gather() } onChange: { [weak self] in
-                Task { @MainActor in
-                    self?.watching = false
-                    self?.changed()
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.watching = false
+                    self.changed()
                 }
             }
         }

@@ -42,7 +42,7 @@ struct ActionBarModelTests {
     private func inputs(_ conversation: String, _ source: Source) -> ActionBarInputs {
         ActionBarInputs(conversation: conversation, main: "main", group: "", isMain: conversation == "main",
                         todos: Dictionary(uniqueKeysWithValues: source.todos.map { ($0.id, $0) }), sessions: [:], interactions: [],
-                        plans: [:], feed: [], now: now, restored: [:], going: nil, views: [:], superseded: nil, waitingMessages: [],
+                        plans: [:], feed: [], now: now, restored: [:], going: [], views: [:], superseded: nil, waitingMessages: [],
                         hiddenDecisions: [], asks: [], groupsNeedsYou: false, titles: ["push": "\(source.push)"], summary: nil)
     }
 
