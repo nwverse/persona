@@ -59,7 +59,7 @@ type Host interface {
 	AccessibleConversationOnMachine(ctx context.Context, machine string, self string, id string) (proto.Session, error)
 	// ConversationSwitch is unavailable when the store does not support logical conversations.
 	ConversationSwitch() ConversationSwitch
-	// ConfirmOutbound asks the owner to confirm the batch on their phone.
+	// ConfirmOutbound can allow a handoff without a phone prompt. Only OutcomeDeclined means the owner refused.
 	ConfirmOutbound(ctx context.Context, machine string, self string, tool string, text string, summary string, input json.RawMessage) (bool, string, error)
 	// ConversationSwitchBlocked reports whether work other than the active turn
 	// prevents a switch. needsYou separately identifies a pending question, approval or interaction so a fresh
@@ -77,7 +77,7 @@ type Host interface {
 	LimitRestoreNodeOffline(ctx context.Context, machine string) bool
 	// LinkDown indicates an offline node or closed link. Retry automatic return on a later pass.
 	LinkDown(err error) bool
-	// LogicalChanged triggers a fresh read of the logical conversation index.
+	// LogicalChanged invalidates the conversation index and clears cached search refusals.
 	LogicalChanged()
 	// MachineID is the assistant's own machine (its settings' MachineID), where a switch looks for a conversation no
 	// machine was named for.

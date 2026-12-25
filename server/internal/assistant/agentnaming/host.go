@@ -26,9 +26,9 @@ type Host interface {
 	platform.Routes
 	platform.SessionLookup
 
-	// ArchivedRow looks up the archived session on machine.
+	// ArchivedRow can return a cached session alongside a lock error.
 	ArchivedRow(ctx context.Context, machine string, sid string) (proto.Session, bool, error)
-	// Ask waits for the card's answer.
+	// Ask waits for the naming card's answer unless the request ends first.
 	Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error)
 	FindAgent(ctx context.Context, machine string, id string) (assistantwire.Device, proto.Session, error)
 	// FleetMachine resolves merged machine IDs and identifies this manager's assistant sessions.

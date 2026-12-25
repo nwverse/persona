@@ -25,7 +25,7 @@ type Host interface {
 	platform.Routes
 	platform.SessionLookup
 
-	// AssistantConversation checks whether the node lists the session in the assistant directory
+	// AssistantConversation checks listed sessions by assistant directory or recorded start origin
 	// (Service.assistantCwdConversation).
 	AssistantConversation(machine string, session string) bool
 	// CloseRound ends the round and retains it as the latest, including who started it and when
@@ -48,7 +48,8 @@ type Host interface {
 	RenameRound(machine string, session string, from string, to string) bool
 	// StartRound is Service.availRoundStarts.
 	StartRound(machine string, session string, source string, at time.Time)
-	// TaskAsks lists task cards answered since the given time (Service.availAsks).
+	// TaskAsks returns resolved cards asked at or after since, including superseded cards
+	// (Service.availAsks).
 	TaskAsks(ctx context.Context, since time.Time) []TaskAsk
 	WorkEvent(machine string, session string, kind string, detail map[string]any)
 	// WorkEvents returns events since the given time and false if there is no database (Service.availWorkEvents).

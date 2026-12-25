@@ -25,7 +25,7 @@ type Host interface {
 
 	// InboxConfigFresh reads the current settings because they authorize access. The display cache can be stale.
 	InboxConfigFresh(ctx context.Context) (assistantwire.InboxConfig, error)
-	// IsInboxModelCall checks whether the Inbox started the calling conversation.
+	// IsInboxModelCall returns true for Inbox origins and when the origin book cannot be read.
 	IsInboxModelCall(ctx context.Context, machine string, session string, originHint string) bool
 	// ToolPreflight says whether the provider of tool name declares the boundary's own group-type preflight (the
 	// extension manager's InboxVisibilityPreflight); false when the manager cannot say.

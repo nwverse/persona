@@ -34,10 +34,10 @@ type Host interface {
 	// SessionTodo is the id of the to-do machine's session works on (Service.todoOfSession), which a notify_user
 	// call's record names.
 	SessionTodo(ctx context.Context, machine string, session string) (string, bool)
-	// StartEventWrite runs a write in the background. The Service waits for it before stopping.
+	// StartEventWrite tracks background writes for teardown and skips new writes after cancellation.
 	StartEventWrite(write func())
 	WorkEvent(machine string, session string, kind string, detail map[string]any)
-	// WorkEventNow records the event before returning.
+	// WorkEventNow attempts the write synchronously and logs store errors.
 	WorkEventNow(ctx context.Context, machine string, session string, kind string, detail map[string]any)
 }
 

@@ -28,7 +28,7 @@ type Host interface {
 	platform.Base
 	platform.Request
 
-	// AuditFleetAutonomy records a change made without a card and how to reverse it.
+	// AuditFleetAutonomy records a cardless change and its undo details before attempting the save.
 	AuditFleetAutonomy(ctx context.Context, machine string, session string, toolName string, op string, setting string, summary string, before json.RawMessage, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, class proto.DecisionClass, save func(context.Context) error) error
 	// CardWait returns the approval card's lifetime.
 	CardWait() time.Duration

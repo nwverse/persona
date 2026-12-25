@@ -24,11 +24,11 @@ import (
 type Host interface {
 	platform.Base
 
-	// NodeCall decodes the computer's reply into out.
+	// NodeCall decodes a nonempty reply when out is provided.
 	NodeCall(ctx context.Context, machine string, method string, params any, out any) error
-	// Running reports whether Service.Run has started. Views must wait until then.
+	// Running reports whether Service.Run has started. By default, view pushes wait for startup.
 	Running() bool
-	// StoreInstalled is false when the Service has no settings store.
+	// StoreInstalled checks for a store accessor. A bare Service has none.
 	StoreInstalled() bool
 	// SavedRulebooks is the setting assistant.rulebooks as saved, unchecked (Service.settings).
 	SavedRulebooks(ctx context.Context) []assistantwire.RulebookConfig

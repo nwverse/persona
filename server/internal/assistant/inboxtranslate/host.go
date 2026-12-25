@@ -26,8 +26,7 @@ type Host interface {
 
 	// MailBody reads the full message through Service.inboxMailBody.
 	MailBody(ctx context.Context, ref assistantwire.InboxMailRef) (assistantwire.InboxMailMessage, error)
-	// MailGeneration changes when the server renumbers a folder's messages. A reused UID must
-	// never pick up another message's translation.
+	// MailGeneration tracks known UIDVALIDITY changes so a reused UID cannot inherit another translation.
 	MailGeneration(folder string) uint32
 	// ModelJSON decodes the selected model's JSON reply into out (Service.inboxModelJSON).
 	ModelJSON(ctx context.Context, purpose string, system string, input string, maxTokens int, out any) error
