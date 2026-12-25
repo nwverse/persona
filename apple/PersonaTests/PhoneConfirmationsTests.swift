@@ -5,6 +5,16 @@ import Testing
 /// The phone's writes ask one at a time and each answer counts once, for the one it names (#4456).
 @MainActor
 struct PhoneConfirmationsTests {
+    #if os(iOS)
+    /// The call screen covers the app's window, so the call's own window asks then; otherwise the app's does.
+    @Test func theCallScreensWindowAsksWhileItCoversTheApp() {
+        #expect(PhoneConfirmationHost.make(.screen) == .call)
+        for mode in [CallWindowMode.none, .bar, .refusal] {
+            #expect(PhoneConfirmationHost.make(mode) == .app, "\(mode)")
+        }
+    }
+    #endif
+
     /// Starts `ask` and waits until it is on screen or queued.
     private func asking(_ q: PhoneConfirmations, _ summary: String, answers: AnswerBox) {
         Task { @MainActor in answers.got[summary] = await q.ask(summary) }

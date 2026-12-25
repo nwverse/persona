@@ -114,8 +114,7 @@ enum CalendarTool {
 
         let store = EKEventStore()
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: nil)
-        var events = store.events(matching: predicate).filter { !$0.isDetached }
-        events.sort { $0.startDate < $1.startDate }
+        let events = listed(store.events(matching: predicate))
 
         let (picked, truncated) = Self.firstMatches(events, limit: limit) { event in
             query.map { Self.matches(event, query: $0) } ?? true
@@ -129,6 +128,13 @@ enum CalendarTool {
             "truncated": .bool(truncated),
             "events": .array(rows),
         ]))
+    }
+
+    /// What EventKit found in the window, earliest first, all of it. An occurrence changed on its own (`isDetached`)
+    /// stands in for the one it replaced: EventKit gives the series without that one, so keeping it repeats nothing and
+    /// leaving it out drops a real event. Its id is its own and names it without `occurrence_start`.
+    static func listed(_ found: [EKEvent]) -> [EKEvent] {
+        found.sorted { $0.startDate < $1.startDate }
     }
 
     /// The first `limit` items that pass `include`. `truncated` is true only when
@@ -256,7 +262,7 @@ enum CalendarTool {
     }
 
     static func create(_ args: JSONValue) async throws -> [ToolContent] {
-        try CalendarAccess.requireEvents()
+        try CalendarAccess.requireEvents(to: .add)
         guard let title = ToolArgs.string(args, "title") else {
             throw ToolFailure(.invalidArgument, "title is required")
         }

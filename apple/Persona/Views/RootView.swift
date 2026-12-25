@@ -312,17 +312,7 @@ struct RootView: View {
         .botmuxSample()
         .modifier(ModuleDebugSamples())
         #endif
-        .alert("Claude Wants to Act on Your iPhone", isPresented: Binding(
-            get: { model.pendingConfirmation != nil },
-            // Gone without an answer: Deny for the one this alert showed. Its own button may have answered it already,
-            // and the next one may be on screen by the time this comes: that one is not touched (#4456).
-            set: { [shown = model.pendingConfirmation?.id] in if !$0, let shown { model.phoneConfirmations.answer(shown, false) } }
-        ), presenting: model.pendingConfirmation) { c in
-            Button("Allow [Notification Actions ce7ef2]") { model.phoneConfirmations.answer(c.id, true) }
-            Button("Deny", role: .cancel) { model.phoneConfirmations.answer(c.id, false) }
-        } message: { c in
-            Text(c.summary)
-        }
+        .phoneConfirmationAlert(model.phoneConfirmations, in: .app)
         .sendRefusalAlert(model)
         // Add Computer / Confirm Computer from anywhere (the readiness card's add_computer / confirm_computer, the Agents list).
         .addComputerPresentation()
@@ -330,6 +320,57 @@ struct RootView: View {
         .onChange(of: MessagesPreference.shared.shows) { _, enabled in
             if !enabled, model.selectedTab == .messages { model.selectedTab = .assistant }
         }
+    }
+}
+
+/// Which window asks the user about a phone write (`PhoneConfirmations`). The call screen covers the app in a window of
+/// its own (`CallWindow`), so an alert of the app's window is under it: unseen, and the write waits until the hub gives
+/// up. While the call screen is up, that window asks instead; exactly one of the two asks at any time.
+nonisolated enum PhoneConfirmationHost: Equatable, Sendable {
+    /// The app's own window (`RootView`).
+    case app
+    /// The call's window (`CallWindowRoot`), over the call screen.
+    case call
+
+    #if os(iOS)
+    /// Only the full call screen covers the app: the bar leaves the app's window in view, and a refusal's alert goes
+    /// away by itself and leaves the app's alert behind it.
+    static func make(_ mode: CallWindowMode) -> PhoneConfirmationHost { mode == .screen ? .call : .app }
+
+    @MainActor static var current: PhoneConfirmationHost { make(CallWindow.shared.state.mode) }
+    #else
+    @MainActor static var current: PhoneConfirmationHost { .app }
+    #endif
+}
+
+/// The Allow / Deny alert of a phone write, in the window it is put on while that window is the one that asks.
+private struct PhoneConfirmationAlert: ViewModifier {
+    let confirmations: PhoneConfirmations
+    let host: PhoneConfirmationHost
+
+    func body(content: Content) -> some View {
+        let shown = PhoneConfirmationHost.current == host ? confirmations.current : nil
+        content.alert("Claude Wants to Act on Your iPhone", isPresented: Binding(
+            get: { shown != nil },
+            // Gone without an answer: Deny for the one this alert showed. Its own button may have answered it already,
+            // and the next one may be on screen by the time this comes: that one is not touched (#4456). Nor is one
+            // that only moved to the other window, as the call screen came up or went.
+            set: { [id = shown?.id] in
+                if !$0, let id, PhoneConfirmationHost.current == host { confirmations.answer(id, false) }
+            }
+        ), presenting: shown) { c in
+            Button("Allow [Notification Actions ce7ef2]") { confirmations.answer(c.id, true) }
+            Button("Deny", role: .cancel) { confirmations.answer(c.id, false) }
+        } message: { c in
+            Text(c.summary)
+        }
+    }
+}
+
+extension View {
+    /// Asks the user about the phone writes in `confirmations` here, while `host` is the window in view.
+    func phoneConfirmationAlert(_ confirmations: PhoneConfirmations, in host: PhoneConfirmationHost) -> some View {
+        modifier(PhoneConfirmationAlert(confirmations: confirmations, host: host))
     }
 }
 

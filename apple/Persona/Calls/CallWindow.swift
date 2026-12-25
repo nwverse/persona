@@ -370,6 +370,8 @@ struct CallWindowRoot: View {
         .animation(reduceMotion ? Theme.Motion.state : Theme.Motion.callScreen, value: mode)
         .voiceUnavailableAlert(Binding(get: { mode == .refusal ? calls.refusal : nil }, set: { if $0 == nil { calls.refusal = nil } }),
                                model: model)
+        // A phone write asked for during the call (docs/apple/phone-tools.md "Confirmation flow").
+        .phoneConfirmationAlert(model.phoneConfirmations, in: .call)
         .modifier(CoverLook(model: model))
         .environment(model)
     }
