@@ -97,7 +97,7 @@ func (s *Submitter) Loop(ctx context.Context, replay [][]byte, inputs <-chan []b
 	n := 0
 	for i, line := range replay {
 		n++
-		if !s.answer(ctx, s.submit(ctx, line, n, true, inputs, &queued), replay[i:], &queued, inputs) {
+		if !s.answerQueued(ctx, s.submit(ctx, line, n, true, inputs, &queued), replay[i:], &queued, inputs) {
 			break
 		}
 	}
@@ -125,13 +125,17 @@ func (s *Submitter) Loop(ctx context.Context, replay [][]byte, inputs <-chan []b
 			}
 		}
 		n++
-		s.answer(ctx, s.submit(ctx, line, n, false, inputs, &queued), [][]byte{line}, &queued, inputs)
+		s.answerQueued(ctx, s.submit(ctx, line, n, false, inputs, &queued), [][]byte{line}, &queued, inputs)
 	}
 }
 
 // answer tells the owner about a message that did not go in, lines[0], and settles it with what waited behind it: the
-// rest of lines, any locally buffered inputs, and inputs still in the channel. False when the rest of lines must not follow.
-func (s *Submitter) answer(ctx context.Context, err error, lines [][]byte, queued *[][]byte, inputs <-chan []byte) bool {
+// rest of lines and inputs. False when the rest of lines must not follow.
+func (s *Submitter) answer(ctx context.Context, err error, lines [][]byte, inputs <-chan []byte) bool {
+	return s.answerQueued(ctx, err, lines, nil, inputs)
+}
+
+func (s *Submitter) answerQueued(ctx context.Context, err error, lines [][]byte, queued *[][]byte, inputs <-chan []byte) bool {
 	switch {
 	case err == nil:
 		return true
