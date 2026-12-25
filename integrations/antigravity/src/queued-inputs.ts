@@ -430,8 +430,8 @@ function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: Na
 function ownPlace(input: QueuedInput, step: NativeStep, state: State, steps: readonly NativeStep[]): boolean {
   const created = Date.parse(step.created_at!), { at, others = [] } = input.dispatch!, near = sendsNear(input, state);
   const later = others.filter(other => other.at > at && !near.some(send => send.at === other.at));
-  if (near.length === 1 && !later.some(other => atOrAfter(created, other.at))) return true;
   if (others.length >= MAX_OTHERS) return false;
+  if (near.length === 1 && !later.some(other => atOrAfter(created, other.at))) return true;
   const sends = [...near, ...later], text = seenText(input.text);
   const found = steps.filter(other => explicitInput(other) && atOrAfter(Date.parse(other.created_at!), near[0]!.at) && seenText(other.content) === text &&
     (!!text || mediaImages(other).length === input.images.length));
@@ -598,9 +598,10 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     if (input?.dispatch) {
       const same: OtherSend[] = lately.filter(sent => sent.rawId === rawId && sent.words === words)
         .map(sent => ({ at: sent.at, images: sent.images, ...(recent(sent) ? {} : { open: true as const }) }));
+      const noted = same.map(sent => sent.at);
       for (const { onceId } of state!.receipts) {
-        const sent = onceId?.split(mark)[1]?.split(" ").map(Number) as [number, number] | undefined;
-        if (sent && !same.some(({ at }) => at === sent[0])) same.push({ at: sent[0], images: sent[1] });
+        const sent = onceId?.startsWith(mark) && JSON.parse(onceId.slice(mark.length)) as OtherSend;
+        if (sent && recent(sent) && !noted.includes(sent.at)) same.push(sent);
       }
       add(input, same);
     }
@@ -609,7 +610,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     try {
       if (markers.size) journal.remark(rawId, markers);
       // The same words still wait to go out, maybe after a restart that forgets this send: a receipt keeps it.
-      if (waits) journal.replace(rawId, [{ text: "", images: [], onceId: `${mark}${at} ${images.length}` }], []);
+      if (waits) journal.replace(rawId, [{ text: "", images: [], onceId: mark + JSON.stringify({ at, images: images.length }) }], []);
     } catch {}
   }
   const verifiedMedia = new WeakMap<NativeStep, VerifiedMediaEntry>();

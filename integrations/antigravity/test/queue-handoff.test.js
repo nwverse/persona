@@ -815,6 +815,37 @@ test('a lost message is not confirmed by the same words that went out before a r
   }
 })
 
+test('the same words queued all day hold no later message back and confirm no lost one', async t => {
+  const { q, recorded, pass } = lostMessage(t)
+  const inputs = Array.from({ length: 40 }, (_, i) => ({ text: 'Go on', images: [], clientMsgId: `m${i}` }))
+  q.replace(SESSION, [], inputs)
+  const steps = [recorded(9, 'Earlier')]
+  for (const [i, input] of inputs.entries()) {
+    pass(10 * 60_000)
+    q.dispatch(SESSION, input, i + 1, 10 + i) // its record stands one place later
+    if (i === 39) break // the last one is lost
+    steps.push(recorded(11 + i))
+    await q.reconcile(SESSION, [...steps], () => false)
+    assert.equal(q.lookup(SESSION, input.clientMsgId), 'confirmed', input.clientMsgId)
+  }
+  pass(5_000)
+  q.sentDirectly(SESSION, 'Go on', [])
+  await q.reconcile(SESSION, [...steps, recorded(60)], () => false)
+  assert.equal(q.lookup(SESSION, 'm39'), 'uncertain')
+})
+
+test('two sends in one millisecond before a restart still count as two', async t => {
+  const { q, restarted, recorded, pass } = lostMessage(t)
+  q.replace(SESSION, [], [{ text: 'Go on', images: [], clientMsgId: 'waiting' }])
+  q.sentDirectly(SESSION, 'Go on', [])
+  q.sentDirectly(SESSION, 'Go on', [])
+  pass(200)
+  const next = restarted()
+  next.dispatch(SESSION, next.restore(SESSION)[0], 3, 10)
+  assert.equal(await next.reconcile(SESSION, [recorded(11), recorded(12)], () => false), undefined)
+  assert.equal(next.lookup(SESSION, 'waiting'), 'uncertain')
+})
+
 test('a step that confirmed one message confirms no later one with the same words, whatever its place', async t => {
   for (const [what, id, shift] of [['a relay', { onceId: 'relay' }, 0], ['a message at another place now', { clientMsgId: 'first' }, 1]]) {
     const { q, restarted, recorded } = lostMessage(t)
