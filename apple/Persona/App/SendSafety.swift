@@ -502,6 +502,7 @@ extension AppModel {
     private(set) var hasMentionTrigger: Bool
     private(set) var isLoopDraft: Bool
     private(set) var isMainClearDraft: Bool
+    @ObservationIgnored private(set) var editGeneration: UInt64 = 0
 
     init(_ initial: String = "") {
         self.text = initial
@@ -517,6 +518,7 @@ extension AppModel {
     func sync(_ updated: String) {
         guard updated != text else { return }
         text = updated
+        editGeneration &+= 1
         let nextEmpty = updated.isEmpty
         if isEmpty != nextEmpty { isEmpty = nextEmpty }
         let nextHasText = Self.hasSendableText(updated)
