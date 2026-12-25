@@ -542,6 +542,7 @@ func runtimeModesUnsupported(ctx context.Context) error {
 }
 
 type runtimeCallParams struct {
+	RuntimeReadTurn   string                    `json:"runtime_read_turn"`
 	MessageSource     *proto.MessageSource      `json:"message_source"`
 	A2AWakeOnSend     bool                      `json:"a2a_wake_on_send"`
 	Force             bool                      `json:"force"`
@@ -1072,11 +1073,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		return nativeArchiveResult{Native: nativeArchiveDone, Via: "runtime"}, nil, true
 	case "session.seen":
-		// Only a runtime with an unread mark of its own is told (caps.seen); for any other there is nothing to clear.
-		if !caps.Seen || strings.Contains(p.SessionID, subagentSep) {
-			return okResult(nil), nil, true
+		if caps.Seen && !strings.Contains(p.SessionID, subagentSep) {
+			err = runtimeextras.SendSeen(proto.NewRuntimeSeen(p.SessionID, p.RuntimeReadTurn), h.row, call)
 		}
-		_, err := call("session.seen", map[string]any{"session_id": p.SessionID})
 		return okResult(err), err, true
 	case "session.rename":
 		if p.Title == nil {

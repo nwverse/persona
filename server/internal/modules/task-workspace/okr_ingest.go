@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
@@ -20,6 +21,9 @@ const (
 	okrArtifactIDMaxLength     = 160
 	okrArtifactSourceMaxLength = 1024
 	okrArtifactScopeMaxLength  = 512
+	// okrFactMaxRows bounds one structured table so a single batch stays inside the record value limit and
+	// the page capacity the read projection serves (16 rows/page for labeled matrix grids).
+	okrFactMaxRows = 256
 )
 
 type okrArtifactReading struct {
@@ -201,13 +205,128 @@ func isFiniteNumber(value float64) bool {
 	return !math.IsNaN(value) && !math.IsInf(value, 0)
 }
 
+// resolveFactContract obtains the versioned FactSpec for a structured_report schema from an optional
+// manager-provided contract provider. When no provider is wired the report is rejected rather than reduced
+// under an unknown contract.
+func (s *okrStore) resolveFactContract(ctx context.Context, direction, schemaVersion string) (okrwire.FactSpec, error) {
+	provider, ok := s.directions.(okrFactContractProvider)
+	if !ok {
+		return okrwire.FactSpec{}, okrInvalidf("structured report schema %q has no registered fact contract", schemaVersion)
+	}
+	spec, found, err := provider.FactContract(ctx, direction, schemaVersion)
+	if err != nil {
+		return okrwire.FactSpec{}, err
+	}
+	if !found {
+		return okrwire.FactSpec{}, okrInvalidf("unknown structured report schema %q for direction %q", schemaVersion, direction)
+	}
+	if err := okr.ValidateFactSpec(spec); err != nil {
+		return okrwire.FactSpec{}, okrInvalidf("%v", err)
+	}
+	return spec, nil
+}
+
+// okrStructuredSeries selects the authoritative series for a reduced metric: its primary series when present,
+// otherwise the first series bound to that metric.
+func okrStructuredSeries(snapshot okrwire.CycleSnapshot, metricID okrwire.MetricID) (okrwire.MetricSeries, okrwire.MetricSpec, error) {
+	metric, err := okrMetric(snapshot, okrwire.MetricSeries{MetricID: metricID})
+	if err != nil {
+		return okrwire.MetricSeries{}, okrwire.MetricSpec{}, okrInvalidf("fact reduction %q does not match a cycle metric", metricID)
+	}
+	var fallback okrwire.MetricSeries
+	found := false
+	for _, series := range snapshot.Series {
+		if series.MetricID != metricID {
+			continue
+		}
+		if series.Role == okr.SeriesPrimary {
+			return series, metric, nil
+		}
+		if !found {
+			fallback = series
+			found = true
+		}
+	}
+	if !found {
+		return okrwire.MetricSeries{}, okrwire.MetricSpec{}, okrInvalidf("fact reduction %q has no series in cycle %q", metricID, snapshot.Cycle.ID)
+	}
+	return fallback, metric, nil
+}
+
+// prepareStructuredReadings validates the typed fact table under its registered contract, reduces it
+// deterministically, and turns every present scalar reduction into one verified/provisional observation. Missing
+// reductions are absent values (never zero) and produce no observation.
+func (s *okrStore) prepareStructuredReadings(ctx context.Context, snapshot okrwire.CycleSnapshot, in okrwire.ArtifactIngestRequest) ([]okrArtifactReading, *okr.StructuredFactSet, error) {
+	if in.Structured == nil {
+		return nil, nil, okrInvalidf("structured_report requires a structured payload")
+	}
+	if len(in.Structured.Rows) > okrFactMaxRows {
+		return nil, nil, okrInvalidf("structured report contains %d rows; the limit is %d", len(in.Structured.Rows), okrFactMaxRows)
+	}
+	spec, err := s.resolveFactContract(ctx, string(in.DirectionID), in.Structured.SchemaVersion)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := okr.ValidateStructuredReport(spec, *in.Structured); err != nil {
+		return nil, nil, okrInvalidf("%v", err)
+	}
+	// The contract fingerprint is scoped by population/environment; per-metric measurement scope is carried
+	// on each derived observation, so a multi-metric table keeps each metric's scope comparable separately.
+	factSet, err := okr.EvaluateStructuredReport(spec, *in.Structured, "", "")
+	if err != nil {
+		return nil, nil, okrInvalidf("%v", err)
+	}
+	readings := make([]okrArtifactReading, 0, len(factSet.Reductions))
+	for _, reduction := range factSet.Reductions {
+		if reduction.Value == nil {
+			continue
+		}
+		series, metric, err := okrStructuredSeries(snapshot, reduction.ID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if in.DefinitionVersion != "" && metric.DefinitionVersion != in.DefinitionVersion {
+			return nil, nil, okrInvalidf("series %q definition version does not match the artifact", series.ID)
+		}
+		observation := okrwire.Observation{
+			ID:                okrwire.ObservationID("artifact-" + okrIDHash(string(in.ArtifactID)+"\x00"+string(series.ID))),
+			SeriesID:          series.ID,
+			Value:             *reduction.Value,
+			MeasuredAt:        in.MeasuredAt.UTC(),
+			MainCommit:        in.MainCommit,
+			BaseCommit:        in.BaseCommit,
+			MainlineOrder:     in.MainlineOrder,
+			IdempotencyKey:    "artifact:" + string(in.ArtifactID) + ":" + string(series.ID),
+			Quality:           reduction.Quality,
+			Ratio:             reduction.Ratio,
+			DefinitionVersion: metric.DefinitionVersion,
+			ArtifactRef:       in.SourceRef,
+			ArtifactKind:      okrwire.ArtifactStructuredReport,
+			EnvFingerprint:    series.EnvFingerprint,
+			MeasurementScope:  metric.MeasurementScope,
+		}
+		if err := observation.Validate(); err != nil {
+			return nil, nil, okrInvalidf("%v", err)
+		}
+		readings = append(readings, okrArtifactReading{seriesID: series.ID, value: *reduction.Value, observation: observation})
+	}
+	sort.Slice(readings, func(i, j int) bool { return readings[i].seriesID < readings[j].seriesID })
+	if len(readings) == 0 {
+		return nil, nil, okrInvalidf("structured report contains no present reductions")
+	}
+	if len(readings) > okrArtifactMaxMeasurements {
+		return nil, nil, okrInvalidf("structured report derives %d observations; the limit is %d", len(readings), okrArtifactMaxMeasurements)
+	}
+	return readings, &factSet, nil
+}
+
 // ingestArtifact atomically persists all observations from one report, its durable idempotency receipt and the
 // recomputed rollups. A retry after a restart therefore cannot settle the same artifact twice.
 func (s *okrStore) ingestArtifact(ctx context.Context, in okrwire.ArtifactIngestRequest) (okrwire.ArtifactIngestResult, error) {
 	return s.ingestArtifactWithAdmission(ctx, in, nil, nil)
 }
 
-func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.ArtifactIngestRequest, ticket *collectionAdmission, manual *boundRequestCommit) (okrwire.ArtifactIngestResult, error) {
+func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.ArtifactIngestRequest, ticket *collectionAdmission, admission *boundAdmissionCommit) (okrwire.ArtifactIngestResult, error) {
 	if err := s.ready(); err != nil {
 		return okrwire.ArtifactIngestResult{}, err
 	}
@@ -294,9 +413,20 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 		if snapshot.Cycle.Status == okrwire.CycleStatusCompleted || snapshot.Cycle.Status == okrwire.CycleStatusArchived {
 			return okrwire.ArtifactIngestResult{}, okrConflictf("cycle %q is closed for new observations", cycleID)
 		}
-		readings, err := okrPrepareArtifactReadings(snapshot, in)
-		if err != nil {
-			return okrwire.ArtifactIngestResult{}, err
+		var factSet *okr.StructuredFactSet
+		var readings []okrArtifactReading
+		if in.Kind == okrwire.ArtifactStructuredReport {
+			prepared, evaluated, err := s.prepareStructuredReadings(ctx, snapshot, in)
+			if err != nil {
+				return okrwire.ArtifactIngestResult{}, err
+			}
+			readings = prepared
+			factSet = evaluated
+		} else {
+			readings, err = okrPrepareArtifactReadings(snapshot, in)
+			if err != nil {
+				return okrwire.ArtifactIngestResult{}, err
+			}
 		}
 		// Take the write preconditions before the reads that determine each rollup.
 		revisions, err := s.rollupRevisions(ctx, direction, tenure, cycleID)
@@ -362,8 +492,48 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 		if err != nil {
 			return okrwire.ArtifactIngestResult{}, err
 		}
-		ops := make([]modapi.RecordOperation, 0, len(readings)+len(states)+5)
+		// The canonical FactSnapshot and its observation batch index share this commit with the receipt,
+		// observations and rollups. Nothing from this batch becomes visible until the whole request commits.
+		factDigest := fingerprint
+		if factSet != nil && factSet.Digest != "" {
+			factDigest = factSet.Digest
+		}
+		factReadings := make([]okrFactReading, 0, len(readings))
+		factObservationIDs := make([]okrwire.ObservationID, 0, len(readings))
+		for _, reading := range readings {
+			factReadings = append(factReadings, okrFactReading{
+				SeriesID: string(reading.seriesID), Value: reading.value, Statistic: reading.statistic,
+			})
+			factObservationIDs = append(factObservationIDs, reading.observation.ID)
+		}
+		factRecord := okrFactSnapshot{
+			DirectionID:    direction,
+			TenureID:       tenure,
+			CycleID:        cycleID,
+			ArtifactID:     string(in.ArtifactID),
+			IdempotencyKey: idempotencyKey,
+			Kind:           in.Kind,
+			SourceRef:      in.SourceRef,
+			MeasuredAt:     in.MeasuredAt,
+			Digest:         factDigest,
+			Readings:       factReadings,
+			Report:         in.Structured,
+			FactSet:        factSet,
+			ObservationIDs: factObservationIDs,
+			CreatedAt:      now,
+		}
+		factKey := okrFactKey(direction, tenure, cycleID, string(in.ArtifactID))
+		factOp, err := okrPut(okrEvidenceCollection, factKey, 0,
+			okrFactSortKey(direction, tenure, cycleID, in.MeasuredAt, string(in.ArtifactID)), factRecord)
+		if err != nil {
+			return okrwire.ArtifactIngestResult{}, err
+		}
+		ops := make([]modapi.RecordOperation, 0, len(readings)*3+len(states)+8)
 		ops = append(ops, okrStateCheck(okrControlsKey(direction, tenure), controlsRev), okrStateCheck(okrCycleKey(direction, tenure, cycleID), revisionOf(cycleRecord)))
+		if ticket == nil {
+			// Expected-absent protection guard inside the CAS batch (see recordObservation).
+			ops = append(ops, okrStateCheck(okrProtectionKey(direction, tenure), 0))
+		}
 		receiptOp := modapi.RecordOperation{
 			Op:         modapi.RecordOpPut,
 			Collection: modapi.RecordCollection(okrStateCollection),
@@ -372,8 +542,27 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 			SortKey:    receiptSort,
 			Data:       receiptData,
 		}
-		ops = append(ops, receiptOp)
+		ops = append(ops, receiptOp, factOp)
 		for _, reading := range readings {
+			index := okrFactIndex{
+				FactKey:       factKey,
+				ArtifactID:    string(in.ArtifactID),
+				ObservationID: reading.observation.ID,
+				BatchDigest:   factDigest,
+			}
+			indexData, encodeErr := okrEncode(index)
+			if encodeErr != nil {
+				return okrwire.ArtifactIngestResult{}, encodeErr
+			}
+			indexOp := modapi.RecordOperation{
+				Op:         modapi.RecordOpPut,
+				Collection: modapi.RecordCollection(okrEvidenceCollection),
+				Key:        okrKey(okrFactIndexKey(direction, tenure, cycleID, string(reading.observation.ID))),
+				Expected:   0,
+				SortKey:    []byte(okrFactIndexKey(direction, tenure, cycleID, string(reading.observation.ID))),
+				Data:       indexData,
+			}
+			ops = append(ops, indexOp)
 			op, err := okrPut(okrObservationCollection,
 				okrObservationKey(direction, tenure, cycleID, string(reading.observation.ID)), 0,
 				okrObservationSortKey(direction, tenure, cycleID, reading.observation), reading.observation)
@@ -398,22 +587,14 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 				return okrwire.ArtifactIngestResult{}, errOKRForbidden
 			}
 			ops = append(ops, okrStateCheck(okrActiveKey(direction, tenure), ticket.pointerRev), okrStateCheck(collectionKey(direction, tenure), ticket.bindingRev))
-			if manual != nil {
-				committed := manual.request
-				committed.State = modapi.ManualStateCommitted
-				committed.Reason = ""
-				committed.UpdatedAt = now
-				requestData, encodeErr := okrEncode(committed)
-				if encodeErr != nil {
-					return okrwire.ArtifactIngestResult{}, encodeErr
-				}
+			if admission != nil {
 				ops = append(ops, modapi.RecordOperation{
 					Op:         modapi.RecordOpPut,
 					Collection: modapi.RecordCollection(okrStateCollection),
-					Key:        okrKey(manual.key),
-					Expected:   manual.rev,
-					SortKey:    okrManualSortKey(ticket.binding.Direction, ticket.binding.Tenure, manual.request.RequestID, committed.UpdatedAt),
-					Data:       requestData,
+					Key:        okrKey(admission.key),
+					Expected:   admission.rev,
+					SortKey:    admission.sortKey,
+					Data:       admission.data,
 				})
 			}
 			protectionOp, enableProtection, err := s.protectionEnableOp(ctx, direction, tenure, cycleID)
@@ -436,6 +617,11 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 		}
 		if err := s.commitRequest(ctx, req); err != nil {
 			if errors.Is(err, errOKRConflict) {
+				if ticket == nil {
+					if state, _, protectionErr := s.protection(ctx, direction, tenure); protectionErr == nil && state != nil {
+						return okrwire.ArtifactIngestResult{}, errOKRProtected
+					}
+				}
 				continue
 			}
 			return okrwire.ArtifactIngestResult{}, err
