@@ -125,12 +125,14 @@ func candidateIndex(items []proto.Item) int {
 func ownerBeforeCandidate(items []proto.Item, last int) (proto.Item, bool) {
 	for i := last - 1; i >= 0; i-- {
 		it := items[i]
-		if it.Role != "user" || it.ToolUseID != "" || it.Withdrawn || it.Wake || it.Queued ||
+		if it.Role != "user" || it.ToolUseID != "" || it.Withdrawn ||
 			(it.Kind != proto.KindText && it.Kind != proto.KindImage) || it.ID == "" {
-			if it.Queued {
-				return proto.Item{}, false
-			}
 			continue
+		}
+		if it.Wake || it.Queued {
+			// A wake starts Persona's own background exchange; the manager does not run missing-reply recovery for it.
+			// A queued row makes the opening exchange ambiguous. Do not fall through to an older owner's notice.
+			return proto.Item{}, false
 		}
 		if transcript.IsAutoResumeContinuationID(it.ClientMsgID) {
 			continue

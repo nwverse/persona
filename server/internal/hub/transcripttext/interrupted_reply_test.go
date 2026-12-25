@@ -159,6 +159,31 @@ func TestMarkSettledFailsOpen(t *testing.T) {
 	}
 }
 
+func TestMarkSettledDoesNotAttributeWakeTurnToOlderOwner(t *testing.T) {
+	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText}
+	oldPlaceholder := proto.Item{
+		ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "answer",
+	}
+	wake := proto.Item{ID: "w1#0", Seq: 3, Role: "user", Kind: proto.KindText, Wake: true}
+	wakePlaceholder := proto.Item{
+		ID: "a2#0", Seq: 4, Role: "assistant", Kind: proto.KindText,
+		Text: "No response requested.", RuntimePlaceholder: true,
+	}
+	oldNoticeID := replyNoticeID("box", "chat", owner.ID)
+	call := func(_ context.Context, _ assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
+		body, _ := json.Marshal(map[string]any{"items": []assistantwire.FeedItem{{
+			ID: oldNoticeID, Conversation: "chat", Kind: assistantwire.FeedNotice,
+		}}})
+		return assistantwire.HTTPResponse{Status: 200, Body: body}, nil
+	}
+
+	got := MarkSettled(t.Context(), "box", "chat",
+		[]proto.Item{owner, oldPlaceholder, wake, wakePlaceholder}, call)
+	if got[3].Kind != proto.KindText {
+		t.Fatalf("wake placeholder = %+v, want fail-open text rather than older owner notice", got[3])
+	}
+}
+
 func TestMarkSettledIgnoresUnrelatedNoticeWithSameRef(t *testing.T) {
 	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText}
 	placeholder := proto.Item{
