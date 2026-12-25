@@ -18,6 +18,15 @@
   comes before the first difference, and join only at a message that is the same in id, line number, time and words.
 - Test a join against what the new history says, row by row, over random histories
   (`transcript-reconcile.tail.test.ts`): a line twice or a line lost hides easily in hand-written cases.
+- Reading the new history back to the reader belongs inside the read of its newest page, before the page is handed on:
+  what the socket brings meanwhile is still collected, and another change of the history drops the whole read.
+- Names of opened rows are built from ids and line numbers (`work-turn-seg:<id>:work`, `work-<line>.<block>`). A key made
+  of a line number that found no place has to go, or it opens whatever has that number now.
+- A scroll that did not move sends no event, so an anchor that is refreshed by scroll events keeps the old names when
+  the new history is as long as the old one. Take it anew where the rows are put back.
+- React takes old rows out before it puts new ones in, and Safari's engine lays the page out in between: the scroll is
+  cut to 0 and stays there. Read it in a layout effect's cleanup, which runs before the rows go, and write it back in
+  the layout effect of what replaces them (`views/chat/virtual/row-swap.ts`).
 
 ## Saving a chat copies what is new (#39469)
 
