@@ -31,9 +31,11 @@ import { ChatPicture, type PictureSource } from "../../chat/ChatPicture";
 import { t } from "../../../i18n";
 import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector, ResolveOffline } from "../../chat/QueueBackgroundWait";
 import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "../../chat/queue-entries";
+import { claimDeliveredQueueRows } from "../../chat/queue-dedupe";
 import { restoreQueued, type QueuedImage } from "../../chat/queue-restore";
 import { sendQueuedNow } from "../../chat/queue-send-now";
 import { previewExcerpt, QuotePreview } from "../../chat/QuotePreview";
+import type { UserMessage } from "../../../lib/turns";
 import "./QueuePanel.css";
 
 export interface QueueEditResult {
@@ -55,6 +57,9 @@ export interface QueuePanelProps {
   persona?: string;
   pending?: QueueCandidate[];
   optimistic?: LocalEntry[];
+  /** Transcript bubbles already drawing the delivered note for this session's current turn:
+   *  their matching queue rows are hidden here until the hub clears the projection (#interject-double-label). */
+  deliveredMessages?: readonly UserMessage[];
   memory?: RefObject<QueueSnapshot | undefined>;
   onAccepted?: (ids: string[]) => void;
   onQueueRemoving?: (id: string, active: boolean) => void;
@@ -161,6 +166,7 @@ function QueuePanelBody({
   persona,
   pending = [],
   optimistic: local = [],
+  deliveredMessages = [],
   memory,
   onAccepted,
   onQueueRemoving,
@@ -249,6 +255,13 @@ function QueuePanelBody({
   const order = drag ? (movedTo(own, drag.from, drag.to) ?? identity) : (holdOrder ?? identity);
   // Only the owner's own rows reorder and fold; the relayed ones live behind their own collapsed line (#6394).
   const ownRows = rows.filter((r) => r.own);
+  // The transcript already draws the delivered note for an absorbed interjection while the hub's
+  // queue projection lags; hide the matching row one-for-one (#interject-double-label). Indices stay
+  // the hub's own-queue positions, so edit/delete/reorder keep addressing the real queue.
+  const claimedIndices = useMemo(
+    () => claimDeliveredQueueRows(deliveredMessages, queued.slice(0, own)),
+    [deliveredMessages, queued, own],
+  );
   const relayedRows = useMemo(() => rows.slice(own).map((row) => ({ row, source: relayedFrom(row.raw) })), [rows, own]);
   const quietCount = relayedRows.filter(({ source }) => source?.noWake).length;
   const deferredCount = relayedRows.filter(({ source }) => source?.deferred).length;
@@ -258,7 +271,10 @@ function QueuePanelBody({
   const allDeferred = relayKinds.size === 1 && relayKinds.has("deferred");
   const mixedRelays = relayKinds.size > 1;
   const visibleOptimistic = withdraw?.del ? optimistic.filter((p) => p.id !== withdraw.id) : optimistic;
-  const shown = [...order.map((i) => ownRows[i]), ...visibleOptimistic.map((p): Row => ({ ...p, i: -1, own: true }))];
+  const shown = [
+    ...order.map((i) => ownRows[i]),
+    ...visibleOptimistic.map((p): Row => ({ ...p, i: -1, own: true })),
+  ].filter((r) => !(r.i >= 0 && claimedIndices.has(r.i)));
   // Codex supports steering even during POST (#21867). Headless Claude can acknowledge the write
   // before command_lifecycle reports its queue. Send now checks for waiting messages itself (#4342).
   const canSend = (row: Row) => !row.unconfirmed && !sentNow.has(row.id) && (
