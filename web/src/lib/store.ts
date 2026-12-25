@@ -2519,6 +2519,7 @@ interface TodosRead {
 
 /** The legacy merged `/todos` backbone read, unchanged for N-1 hubs and as the single strict fallback. */
 async function readTodosLegacy(dedupe: boolean, kept: { etag: string } | null, owner: string): Promise<TodosRead> {
+  lastClosedWindows = null; // this hub does not answer by domains
   let etag = "", revision = "", writeSeq = 0, notModified = false;
   const answer = await api<TodosListAnswer>("/todos", {
     query: { closed_limit: TODO_LIST_CLOSED_LIMIT, fields: "list" },
@@ -2542,6 +2543,7 @@ interface DomainTasksPage {
   tasks?: Parameters<typeof taskSummaryToTodo>[0][];
   cards?: WaitingCard[];
   next_cursor?: string;
+  counts?: { open: number; closed: number };
 }
 interface DomainPersonalPage {
   items?: Parameters<typeof personalItemToTodo>[0][];
@@ -2634,6 +2636,53 @@ async function enrichDomainWaitingRows(
   return details;
 }
 
+interface ClosedWindow {
+  manager: string;
+  tasks: Todo[];
+  cursor: TodoClosedCursor;
+  counts: DomainTasksPage["counts"];
+}
+
+// The managers whose closed windows fitted the open list in the last read, and the roster at the time. While that roster
+// stands, the next read asks for them together with the open list instead of after it. null: they did not, or there was
+// no read yet.
+let lastClosedWindows: { owner: string; roster: string; managers: string[] } | null = null;
+const rosterManagers = () => currentRoster() ? strictClosedManagerIds(currentRoster(), [], defaultManager()).join() : "";
+
+/**
+ * The closed window of each manager. It mirrors legacy `closed_limit=20`. The merged `/tasks` cursor is a cross-manager
+ * keyset that a manager-stamped `loadOlderClosed(manager)` replay cannot use, so each owner's closed window is read
+ * directly and its own cursor seeded into `closed_cursors` (the same per-manager shape the merged `/todos` answer
+ * carries). A manager whose read failed is left out: it must not lose the open backbone or the other managers'
+ * history, and a cursor already held in state survives the answer merge.
+ */
+async function readClosedWindows(managers: readonly string[], dedupe: boolean): Promise<Map<string, ClosedWindow>> {
+  const windows = new Map<string, ClosedWindow>();
+  await Promise.all(managers.map(async (manager) => {
+    try {
+      let closeGuard = false;
+      const page = await api<DomainTasksPage>("/tasks", {
+        // include=owner_rows keeps the closed owner-only rows and mints a cursor bound to that projection; the
+        // matching loadOlderClosed replay sends the same include (the server rejects a cursor across projections).
+        query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT, include: TASK_INCLUDE_OWNER_ROWS },
+        dedupe,
+        headers: stampedHeaders(manager),
+        onResponse: (headers) => {
+          closeGuard = headers?.get(TASK_CLOSE_GUARD_HEADER) === "1";
+        },
+      });
+      const tasks = (Array.isArray(page.tasks) ? page.tasks : []).map((summary) => {
+        const row = taskSummaryToTodo(summary);
+        return closeGuard ? { ...row, close_guard_known: true } : row;
+      });
+      windows.set(manager, { manager, tasks, cursor: { next_cursor: page.next_cursor ?? "", has_more: !!page.next_cursor }, counts: page.counts });
+    } catch {
+      // Left out, as above.
+    }
+  }));
+  return windows;
+}
+
 /**
  * Strict domain backbone (#34745 / #34278, PR-W1): read the Core task domain, the Personal To-dos module and the
  * Task Workspace board separately and fold them into the same whole-list answer `applyTodos` consumes.
@@ -2652,6 +2701,9 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
 
   const activeTasks: NonNullable<DomainTasksPage["tasks"]> = [];
   const cards: WaitingCard[] = [];
+  let counts: DomainTasksPage["counts"];
+  const early = lastClosedWindows?.owner === owner && lastClosedWindows.roster && lastClosedWindows.roster === rosterManagers()
+    ? readClosedWindows(lastClosedWindows.managers, dedupe) : undefined;
   let cursor: string | undefined;
   // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
   // page at 200). A safety bound keeps a pathological cursor from looping; the closed window stays bounded below.
@@ -2685,6 +2737,7 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
     if (!pageHonored) return readTodosLegacy(dedupe, null, owner);
     if (Array.isArray(pageBody.tasks)) activeTasks.push(...pageBody.tasks);
     if (Array.isArray(pageBody.cards)) cards.push(...pageBody.cards);
+    if (page === 0) counts = pageBody.counts;
     cursor = pageBody.next_cursor;
     if (!cursor) break;
   }
@@ -2697,45 +2750,19 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   // first paint behind up to 30 detail requests.
   const detailsPromise = enrichDomainWaitingRows(activeTasks, cards, owner);
 
-  // The bounded closed window mirrors legacy `closed_limit=20`. The merged `/tasks` cursor is a cross-manager keyset
-  // that a manager-stamped `loadOlderClosed(manager)` replay cannot use, so each owner's closed window is read directly
-  // and its own cursor seeded into `closed_cursors` (the same per-manager shape the merged `/todos` answer carries).
   // Wait for the roster when a cold read started before it landed; row managers and the local default cover gaps.
-  const closedWindowPromise = (async (): Promise<{ closedTasks: Todo[]; closedCursors: Record<string, TodoClosedCursor> }> => {
+  const closedWindowPromise = (async () => {
     if (!currentRoster()) await initialRosterRead()?.catch(() => undefined);
-    const closedCursors: Record<string, TodoClosedCursor> = {};
-    const closedTasks: Todo[] = [];
-    const managerIds = strictClosedManagerIds(
-      currentRoster(),
-      activeTasks.map((task) => task?.manager),
-      defaultManager(),
-    );
-    await Promise.all(managerIds.map(async (manager) => {
-      try {
-        let closedCloseGuard = false;
-        const closedPage = await api<DomainTasksPage>("/tasks", {
-          // include=owner_rows keeps the closed owner-only rows and mints a cursor bound to that projection; the
-          // matching loadOlderClosed replay sends the same include (the server rejects a cursor across projections).
-          query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT, include: TASK_INCLUDE_OWNER_ROWS },
-          dedupe,
-          headers: stampedHeaders(manager),
-          onResponse: (headers) => {
-            closedCloseGuard = headers?.get(TASK_CLOSE_GUARD_HEADER) === "1";
-          },
-        });
-        for (const summary of Array.isArray(closedPage.tasks) ? closedPage.tasks : []) {
-          const row = taskSummaryToTodo(summary);
-          closedTasks.push(closedCloseGuard ? { ...row, close_guard_known: true } : row);
-        }
-        closedCursors[manager] = closedPage.next_cursor
-          ? { next_cursor: closedPage.next_cursor, has_more: true }
-          : { next_cursor: "", has_more: false };
-      } catch {
-        // One manager's closed window must not lose the open backbone or the other managers' history. No cursor is
-        // seeded; a cursor already held in state survives the answer merge.
-      }
-    }));
-    return { closedTasks, closedCursors };
+    const managers = strictClosedManagerIds(currentRoster(), activeTasks.map((task) => task?.manager), defaultManager());
+    // Closed windows fit the open list when they are of its managers and count the same tasks. Those that were read
+    // along with it and do not are read again, after it: a task that closed in between could be in neither answer.
+    const fit = (read: Map<string, ClosedWindow>) => (["open", "closed"] as const).every((of) =>
+      managers.reduce((sum, id) => sum + (read.get(id)?.counts?.[of] ?? NaN), 0) === counts?.[of]);
+    let windows = await early;
+    if (!windows || !fit(windows)) windows = await readClosedWindows(managers, dedupe);
+    lastClosedWindows = fit(windows) ? { owner, roster: rosterManagers(), managers } : null;
+    const read = managers.flatMap((id) => windows.get(id) ?? []);
+    return { closedTasks: read.flatMap((w) => w.tasks), closedCursors: Object.fromEntries(read.map((w) => [w.manager, w.cursor])) };
   })();
 
   // Personal domain: only when the module is advertised. An absent module degrades to no personal rows.
@@ -3813,7 +3840,7 @@ export function reset() {
   endedHere.clear();
   // a /todos or /assistant answer still on its way belongs to the old login
   todosAsked.forget();
-  keptTodos = null; // and its list's validators
+  keptTodos = lastClosedWindows = null; // and its list's validators
   resetDomainDetailCache(); // and the waiting-row detail cache of the old login
   clearTodoEnsureTimers();
   todoReadsChanged("reset");
