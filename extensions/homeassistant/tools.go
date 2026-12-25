@@ -84,7 +84,7 @@ var newTools = []tool{
 
 var newActions = []tool{
 	{Name: runAction,
-		Description: "运行 Home Assistant 的自动化、脚本和场景：手动触发自动化（op trigger，默认不检查条件）、启用 / 停用自动化（enable / disable）、运行 / 停下脚本（run / stop，可带 variables）、执行场景（run）。用户在手机上确认后才执行。",
+		Description: "运行 Home Assistant 的自动化、脚本和场景：手动触发自动化（op trigger，默认不检查条件）、启用 / 停用自动化（enable / disable）、运行 / 停下脚本（run / stop，可带 variables）、执行场景（run）。每次都要用户自己在手机上确认。",
 		InputSchema: map[string]any{"type": "object", "additionalProperties": false, "required": []string{"entity_id"}, "properties": map[string]any{
 			"entity_id":      str("automation.xxx、script.xxx 或 scene.xxx"),
 			"op":             map[string]any{"type": "string", "enum": []string{"trigger", "enable", "disable", "run", "stop"}, "description": "自动化：trigger / enable / disable；脚本：run（默认）/ stop；场景：run"},

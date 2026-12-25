@@ -2006,6 +2006,13 @@ data class ExtensionConnectorItem(
     val unlisted: List<String>? = null,
     @SerialName("confirm_always") val confirmAlways: List<String>? = null,
     /**
+     * Write-action name patterns (path.Match) whose card only the owner answers, in every orchestration tier: the
+     * autonomous tier never runs one on the hub's own decision, whatever the action is called or its arguments say.
+     * Each is treated as a confirm_always action too. For writes the connector never wants taken off the phone, such
+     * as opening a lock or turning an alarm off.
+     */
+    @SerialName("confirm_owner") val confirmOwner: List<String>? = null,
+    /**
      * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
      * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
      * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that

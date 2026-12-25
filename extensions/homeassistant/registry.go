@@ -201,7 +201,8 @@ type skipped struct {
 }
 
 // batch is the targets of a call on every entity of domain in an area: the devices, with their settings and
-// diagnostics (entity_category), hidden ones, those offline and those of hidden areas left out and listed.
+// diagnostics (entity_category), hidden ones, those offline, those of hidden areas and the covers only the owner confirms
+// (entrance) left out and listed.
 func batch(hm *home, reg *Registry, ar *Area, domain string) (targets []State, left []skipped) {
 	for _, e := range ar.Entities {
 		s, ok := hm.ByID[e]
@@ -211,6 +212,9 @@ func batch(hm *home, reg *Registry, ar *Area, domain string) (targets []State, l
 		why := reg.skip(e, hm.ByID)
 		if why == "" && s.Unavailable() {
 			why = "离线"
+		}
+		if why == "" && entrance(s) {
+			why = "车库门、大门要用 " + secureAction + " 单独操作"
 		}
 		if why != "" {
 			left = append(left, skipped{e, s.Name(), why})

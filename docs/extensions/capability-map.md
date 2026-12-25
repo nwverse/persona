@@ -165,7 +165,8 @@ vocabulary is in the `Permissions` schema and
 - **Storage and secrets grants:** `storage: {keys, patterns, queues, blobs}` and
   `secrets: {keys:[…]}` are separate, default-deny grants; `hub_api` does not cover them.
 - **Approval gates:** write connector operations can set `confirm_always` globs (always
-  confirm on the phone); `mcp_tools` carry `access` and `sensitivity`; install preview
+  confirm on the phone) and `confirm_owner` globs (only the owner answers, in every
+  orchestration tier); `mcp_tools` carry `access` and `sensitivity`; install preview
   discloses schedules, notifications, skills and UI placements.
 
 ## State and storage

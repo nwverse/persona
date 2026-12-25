@@ -80,6 +80,10 @@ func isPhysicalSecretOrForm(ix proto.Interaction) bool {
 // phone_home_control locks. toolName is the card's tool name as it came (ix.ToolName); it is canonicalized here with
 // its case kept (credentialToolName), so callers cannot hand it a lowercased name that hides camelCase words.
 // The lock and alarm check also recognizes unlock and disarm in camelCase names.
+//
+// It reads the name only, so it is a backstop: a write whose lock or alarm is named in its arguments passes it. The
+// connector's manifest keeps such an action for the owner itself (confirm_owner, connectorwire.Manifest.ConfirmOwner),
+// which reaches EvaluatePreparedCard as approval.Operation.OwnerOnly (#39136).
 func credentialOrLockWrite(toolName string) bool {
 	inner := credentialToolName(toolName)
 	if connectorwire.SensitiveWriteName(inner) {
@@ -145,6 +149,8 @@ func isLowRiskInternalInteraction(ix proto.Interaction) bool {
 //   - secret_run, secret_handoff, secret_store, command_input, personal_unlock, auth_relay, ask_user, ui_confirm
 //   - Login/OAuth/SSO authorization links
 //   - Extension writes whose action name touches credentials or opens a physical lock (credentialOrLockWrite)
+//   - A prepared operation its owner marked OwnerOnly: an outward extension write, or a connector write its manifest
+//     keeps for the owner in every tier (confirm_owner), whatever the action is called
 //   - Privacy-space cross-boundary confirmations (privacySpaceOutbound)
 //   - Sensitive settings keys, orchestration_policy self-escalation to autonomous, and forbidden routine run_if commands
 //

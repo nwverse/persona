@@ -1338,6 +1338,11 @@ type ConnectorItem struct {
 	AgentTools    []string `json:"agent_tools,omitempty"`
 	Unlisted      []string `json:"unlisted,omitempty"`
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// Write-action name patterns (path.Match) whose card only the owner answers, in every orchestration tier: the
+	// autonomous tier never runs one on the hub's own decision, whatever the action is called or its arguments say. Each
+	// is treated as a confirm_always action too. For writes the connector never wants taken off the phone, such as
+	// opening a lock or turning an alarm off.
+	ConfirmOwner []string `json:"confirm_owner,omitempty"`
 	// Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
 	// once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
 	// same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
@@ -6804,6 +6809,11 @@ type ConnectorManifest struct {
 	AgentTools    []string `json:"agent_tools,omitempty"`
 	Unlisted      []string `json:"unlisted,omitempty"`
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
+	// Write-action name patterns (path.Match) whose card only the owner answers, in every orchestration tier: the
+	// autonomous tier never runs one on the hub's own decision, whatever the action is called or its arguments say. Each
+	// is treated as a confirm_always action too. For writes the connector never wants taken off the phone, such as
+	// opening a lock or turning an alarm off.
+	ConfirmOwner []string `json:"confirm_owner,omitempty"`
 	// Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
 	// once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
 	// same resource in one conversation for a short while; resource_arg: the top-level string argument naming that

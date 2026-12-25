@@ -689,6 +689,10 @@ func (p *PreparedAction) Apply(ctx context.Context, cardID string) (proto.ToolRe
 		res := proto.TextResult("unknown tool "+p.action, true)
 		return res, fmt.Errorf("%w: unknown tool %s", ErrPrecheckFailed, p.action)
 	}
+	if err := ownerAnswerMissing(ctx, c.Manifest(), p.action); err != nil {
+		p.Discard()
+		return proto.ErrorResult(proto.ToolErrorUnanswered, err.Error(), 0), err
+	}
 	sentInput := slices.Clone(p.input)
 	if d, rule, _ := decide(p.r.gateRules(), c.Manifest(), c.ID(), p.action, sentInput, false, gateCall{}); d == Deny {
 		p.Discard()
@@ -764,6 +768,9 @@ func (r *Registry) applyApproved(ctx context.Context, connectorID, action string
 	if !ok || !has(a.Actions(), action) {
 		res := proto.TextResult("unknown tool "+action, true)
 		return res, fmt.Errorf("%w: unknown tool %s", ErrPrecheckFailed, action)
+	}
+	if err := ownerAnswerMissing(ctx, c.Manifest(), action); err != nil {
+		return proto.ErrorResult(proto.ToolErrorUnanswered, err.Error(), 0), err
 	}
 	if d, rule, _ := decide(r.gateRules(), c.Manifest(), c.ID(), action, frozenArgs, false, gateCall{}); d == Deny {
 		text := "The hub's rules (connector_gate) do not allow " + action + "."

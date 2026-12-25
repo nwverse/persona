@@ -21,10 +21,13 @@ import (
 )
 
 type extConnectorDurableMeta struct {
-	ConnectorID         string `json:"connector_id"`
-	ConfirmEach         bool   `json:"confirm_each,omitempty"`
-	PrivacyReview       bool   `json:"privacy_review,omitempty"`
-	CanFollow           bool   `json:"can_follow,omitempty"`
+	ConnectorID   string `json:"connector_id"`
+	ConfirmEach   bool   `json:"confirm_each,omitempty"`
+	PrivacyReview bool   `json:"privacy_review,omitempty"`
+	CanFollow     bool   `json:"can_follow,omitempty"`
+	// OwnerConfirm: the connector's manifest kept the action for the owner in every tier when the card was made
+	// (connector.Manifest.ConfirmOwner); a replay takes the owner's own answer only.
+	OwnerConfirm        bool   `json:"owner_confirm,omitempty"`
 	ThroughSummary      string `json:"through_summary,omitempty"`
 	ExpectedMoveSummary string `json:"expected_move_summary,omitempty"`
 	CardSummary         string `json:"card_summary,omitempty"`
@@ -78,7 +81,7 @@ func buildConnectorDurable(
 	prep *connector.PreparedAction,
 	origin connectorCallOrigin,
 	class proto.DecisionClass,
-	confirmEach, privacyReview, canFollow bool,
+	confirmEach, privacyReview, canFollow, ownerConfirm bool,
 	cardSummary, moveSummary string,
 	ix proto.Interaction,
 	denied, unanswered string,
@@ -95,6 +98,7 @@ func buildConnectorDurable(
 		ConfirmEach:             confirmEach,
 		PrivacyReview:           privacyReview,
 		CanFollow:               canFollow,
+		OwnerConfirm:            ownerConfirm,
 		ThroughSummary:          prep.ThroughSummary(),
 		ExpectedMoveSummary:     moveSummary,
 		CardSummary:             cardSummary,
@@ -226,6 +230,12 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 	if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!meta.PrivacyReview && !meta.ConfirmEach && !d.Private() && !inPrivacySpace && proto.AutonomousAllowed(ix, r, time.Now())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 	}
+	// An action its connector keeps for the owner in every tier takes the owner's own fresh answer only: neither the
+	// hub's own answers nor a remembered one. The manifest as it is now counts too, so an upgrade that starts keeping
+	// the action covers a card made before it.
+	if (meta.OwnerConfirm || h.connectorOwnerConfirms(meta.ConnectorID, d.ToolName())) && (!r.UserAllowed() || r.Remembered) {
+		return "", fmt.Errorf("%w: only the owner's own answer runs %s", approval.ErrNotApplied, d.ToolName())
+	}
 	if (meta.PrivacyReview || d.Private()) && r.Remembered {
 		return "", fmt.Errorf("%w: outbound privacy review requires a fresh owner decision", approval.ErrNotApplied)
 	}
@@ -236,6 +246,9 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 	// Run as the original call (its CallContext and owner mark), not as the replaying request. A descriptor from
 	// before these fields decodes to no CallContext and no owner mark: nothing is invented.
 	applyCtx = meta.origin().restore(applyCtx)
+	if !r.UserAllowed() || r.Remembered {
+		applyCtx = connector.WithoutOwnerAnswer(applyCtx) // checked again on the connector that runs the write
+	}
 	if meta.ConfirmEach || inSpace(h.askerCwd(by)) {
 		applyCtx = connector.ConfirmEach(applyCtx)
 	}

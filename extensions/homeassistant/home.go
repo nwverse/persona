@@ -914,11 +914,7 @@ func dimmable(s State) bool {
 // positionable: a cover that can be set to a position, and not one that lets people in (a garage door, a gate, a
 // door): a slider moves at a touch, those open on their own page.
 func positionable(s State) bool {
-	switch s.attr("device_class") {
-	case "garage", "gate", "door":
-		return false
-	}
-	return s.Domain() == "cover" && features(s)&coverSetPosition != 0
+	return s.Domain() == "cover" && !entrance(s) && features(s)&coverSetPosition != 0
 }
 
 // switchable: a climate or a player that declares it can be turned on and off (others only change mode or play).
