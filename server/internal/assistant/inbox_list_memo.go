@@ -13,18 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// Under inboxBook.mu, publishItem covers membership and replacement. Mutations forget
-// the item at touched, at saveInboxPrepared (before waiting, on capture and after rollback),
-// and before intervening calls (chainAdd, putEvent, startInboxAgents). All invalidate both
-// the row bytes and the ordered list, including a list still encoding outside the lock.
-func (b *inboxBook) publishItem(id string, it *InboxItem) {
-	if prev := b.items[id]; prev != nil && prev != it {
-		b.closing.Finish(prev, false, nil)
-	}
-	b.items[id] = it
-	b.listMemo.forget(id)
-}
-
 func (m *inboxListMemo) forget(id string) {
 	delete(m.kept, id)
 	m.current.Invalidate(id)

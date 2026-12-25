@@ -577,10 +577,7 @@ func (s *Service) actOnHandedSuggestion(ctx context.Context, it *InboxItem, g *I
 		if note != nil {
 			s.tellHandoff(ctx, it.ID, title, to, *note)
 		}
-		b.mu.Lock()
-		out := it.listed()
-		b.mu.Unlock()
-		return out, nil
+		return b.snapshotListedOf(it), nil
 	}
 	if g.Kind == SuggestAgent {
 		return s.confirmHandedAgent(ctx, it, g, text, edited, in.StartNew, in.Readonly, to, title)
