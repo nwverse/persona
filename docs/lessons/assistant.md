@@ -1471,6 +1471,17 @@ fake store raised its own counter and left the number inside the record alone.
 layer means what that layer meant. Pass a typed code across the boundary, and let anything without one mean "could not
 be reached", which never counts against the thing being worked on.
 
+Look at every kind of result when you make one safe against a failure (#41012). Minutes that could not be saved were
+kept; the recap of an all-day recording, up to 60 model calls, went the old way and would have been made anew every two
+minutes on a full disk. List what is paid for and thrown away, not only the case that was reported.
+
+A second writer of the same thing needs a test that runs both (#41012). The recording extension took over the functions
+of the all-day recap from the module before it, with their unit tests, and not the rules for when to call them: it read
+the whole day again at every upload. Read side by side the two looked alike. The same random day given to both, with the
+questions to the model, the files and the notices compared after every step, found the rest in an afternoon: a list
+decoded into the wrong field, a notice before its recap, text the owner had erased and the recap kept. To find what was
+moved and never wired, list the functions no production code calls.
+
 A client's default time limit is part of the same boundary: 15 seconds suit a settings read, and cut off every model
 call for a long meeting. Give a call that has its own limit a client without one (`sessionport.Client.AssignedModel`).
 

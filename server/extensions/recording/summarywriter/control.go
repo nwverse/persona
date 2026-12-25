@@ -48,6 +48,13 @@ func (s *Service) armDayRecap(ctx context.Context, id string, silent bool) error
 		return err
 	}
 	now := s.clock()
+	if m, _, exists, err := s.loadMeta(ctx, did); err != nil {
+		return err
+	} else if exists && m.Kind == KindDay && !m.Trimmed() && m.Chars > 0 {
+		if err := s.retryDayNotes(ctx, did, m.Base); err != nil { // before the request is taken: it fails whole or not at all
+			return err
+		}
+	}
 	_, err = s.commit(ctx, "", func(attempt int) (kbdoc.Commit, error) {
 		cur, curRev, exists, rerr := s.loadMeta(ctx, did)
 		if rerr != nil {
@@ -65,14 +72,10 @@ func (s *Service) armDayRecap(ctx context.Context, id string, silent bool) error
 		if cur.Chars == 0 {
 			return kbdoc.Commit{}, ErrRecordingIncomplete
 		}
-		targetSilent := silent && (cur.RecapDue == nil || cur.RecapDue.Silent)
+		silent := silent && (cur.RecapDue == nil || cur.RecapDue.Silent) // one that is to be told stays so
 		cur.RecapAsks++
-		cur.RecapTargets++
-		cur.RecapDue = &RecapTarget{
-			N: cur.RecapTargets, Reason: "asked", Base: cur.Base, Revision: cur.Revision,
-			To: coverageTo(cur), At: now, Silent: targetSilent,
-		}
-		planRecap(cur)
+		armRecap(cur, dueAsked, now)
+		cur.RecapDue.Silent = silent
 		rawMeta, err := encodeMeta(cur)
 		if err != nil {
 			return kbdoc.Commit{}, err
@@ -83,7 +86,12 @@ func (s *Service) armDayRecap(ctx context.Context, id string, silent bool) error
 			Docs:         []kbdoc.DocPart{{Kind: kbdoc.DocMeta, Content: rawMeta}},
 		}, nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	s.later.drop(did)
+	s.parts.drop(did) // the owner wants another answer, not the one kept
+	return nil
 }
 
 // ArmRegeneration persists a manual regeneration request and returns without waiting for the model. The durable
