@@ -23,9 +23,10 @@ type ManagerCall func(ctx context.Context, req assistantwire.HTTPRequest) (assis
 type NodeCall func(ctx context.Context, method string, params any, out any) error
 
 // MarkSettled replaces the last synthetic placeholder on a latest-turn page when the conversation's recovery notice
-// already exists. It fails open: a missing or unavailable manager leaves the node projection untouched. The caller
-// supplies the page's owner input; a page that does not contain one is not eligible.
-func MarkSettled(ctx context.Context, machineID, sessionID string, items []proto.Item, pageComplete bool, call ManagerCall) []proto.Item {
+// already exists. It fails open: a missing or unavailable manager leaves the node projection untouched. The owner is
+// the nearest user input before that placeholder, so a two-turn page cannot attribute the current turn to the first
+// prompt on it. A page without that input is not eligible.
+func MarkSettled(ctx context.Context, machineID, sessionID string, items []proto.Item, call ManagerCall) []proto.Item {
 	if call == nil || machineID == "" || sessionID == "" || len(items) == 0 {
 		return items
 	}
@@ -33,11 +34,8 @@ func MarkSettled(ctx context.Context, machineID, sessionID string, items []proto
 	if last < 0 {
 		return items
 	}
-	owner, ok := firstOwnerItem(items)
+	owner, ok := ownerBeforeCandidate(items, last)
 	if !ok {
-		return items
-	}
-	if owner.ClientMsgID == "" && !pageComplete {
 		return items
 	}
 	settled, err := hasRecoveryNotice(ctx, machineID, sessionID, owner, call)
@@ -57,16 +55,14 @@ func MarkItem(ctx context.Context, machineID, sessionID string, item proto.Item,
 		return item
 	}
 	var page struct {
-		Items   []proto.Item `json:"items"`
-		HasMore *bool        `json:"has_more"`
+		Items []proto.Item `json:"items"`
 	}
 	if err := nodeCall(ctx, "session.items", map[string]any{
 		"session_id": sessionID, "turns": 1, "lazy_images": true,
 	}, &page); err != nil || len(page.Items) == 0 {
 		return item
 	}
-	complete := page.HasMore != nil && !*page.HasMore
-	marked := MarkSettled(ctx, machineID, sessionID, page.Items, complete, call)
+	marked := MarkSettled(ctx, machineID, sessionID, page.Items, call)
 	for i := range marked {
 		if marked[i].ID == item.ID {
 			return marked[i]
@@ -83,14 +79,12 @@ func RefreshPage(ctx context.Context, machineID, sessionID string, raw []byte, c
 		return nil, false
 	}
 	var page struct {
-		Items   []proto.Item `json:"items"`
-		HasMore *bool        `json:"has_more"`
+		Items []proto.Item `json:"items"`
 	}
 	if json.Unmarshal(raw, &page) != nil || len(page.Items) == 0 {
 		return nil, false
 	}
-	complete := page.HasMore != nil && !*page.HasMore
-	items := MarkSettled(ctx, machineID, sessionID, page.Items, complete, call)
+	items := MarkSettled(ctx, machineID, sessionID, page.Items, call)
 	if len(items) == 0 {
 		return nil, false
 	}
@@ -122,18 +116,33 @@ func candidateIndex(items []proto.Item) int {
 	return last
 }
 
-func firstOwnerItem(items []proto.Item) (proto.Item, bool) {
-	for i := range items {
+// ownerBeforeCandidate returns the opening input of the exchange that ends at placeholder index last. The page can
+// contain an earlier exchange (clients request two turns), so scanning from the page start would hash the wrong owner.
+// The predicate follows the manager's missing-reply exchange: an answer-again row or automatic resume is the recovery
+// follow-up, while a queued input makes attribution ambiguous. Channel relayed items can carry the owner item ID even
+// without an app ClientMsgID, so their From/Source provenance is not rejected here.
+func ownerBeforeCandidate(items []proto.Item, last int) (proto.Item, bool) {
+	for i := last - 1; i >= 0; i-- {
 		it := items[i]
-		if it.Role != "user" || it.ToolUseID != "" || it.Wake ||
+		if it.Role != "user" || it.ToolUseID != "" || it.Withdrawn || it.Wake || it.Queued ||
 			(it.Kind != proto.KindText && it.Kind != proto.KindImage) || it.ID == "" {
+			if it.Queued {
+				return proto.Item{}, false
+			}
 			continue
 		}
-		if it.Injected != nil || it.From != "" || it.Source != nil || it.Queued {
+		if transcript.IsAutoResumeContinuationID(it.ClientMsgID) {
 			continue
 		}
-		if in := prompts.ParseInjected(it.Text); in != nil {
-			continue
+		in := it.Injected
+		if in == nil {
+			in = prompts.ParseInjected(it.Text)
+		}
+		if in != nil {
+			if in.State == "answer_again" {
+				continue
+			}
+			return proto.Item{}, false
 		}
 		return it, true
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -62,7 +63,7 @@ func TestMarkSettledReplyPlaceholdersUsesFeed(t *testing.T) {
 		return assistantwire.HTTPResponse{Status: http.StatusOK, Body: body}
 	})
 
-	got := h.markSettledReplyPlaceholders(t.Context(), m, "s1", []proto.Item{owner, placeholder}, true)
+	got := h.markSettledReplyPlaceholders(t.Context(), m, "s1", []proto.Item{owner, placeholder})
 	if got[1].Kind != proto.KindNotice || got[1].Text != "已中断" {
 		t.Fatalf("item=%+v, want interrupted notice", got[1])
 	}
@@ -95,7 +96,7 @@ func TestMarkSettledReplyPlaceholdersFailsOpen(t *testing.T) {
 				{ID: "u1#0", Role: "user", Kind: proto.KindText},
 				{ID: "a1#0", Role: "assistant", Kind: proto.KindText, Text: "No response requested.", RuntimePlaceholder: true},
 			}
-			got := h.markSettledReplyPlaceholders(t.Context(), m, "s1", items, true)
+			got := h.markSettledReplyPlaceholders(t.Context(), m, "s1", items)
 			if got[1].Kind != proto.KindText {
 				t.Fatalf("kind=%q, want text fail-open", got[1].Kind)
 			}
@@ -150,6 +151,63 @@ func TestRefreshSettledReplyProjectionRepushesToSubscriber(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("subscriber did not receive projection")
+	}
+}
+
+func TestSessionItemFullLocalizesSettledInterruptedNotice(t *testing.T) {
+	h := newTestHub(t)
+	m := newMachine(h, MachineConfig{ID: "box", Name: "Box"})
+	m.info.Home = "/home/u"
+	registerMachine(h, m)
+	editSessions(m, func([]proto.Session) []proto.Session {
+		return []proto.Session{interruptedPlaceholderSession()}
+	})
+	h.devices.assign = map[string]string{"box": assistantwire.AssistantID}
+
+	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "hello"}
+	placeholder := proto.Item{
+		ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText,
+		Text: "No response requested.", RuntimePlaceholder: true,
+	}
+	pipeNodeRPC(t, h, "box", func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		if method == "session.item" {
+			return placeholder, nil
+		}
+		var params map[string]any
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+		if params["turns"] != float64(1) {
+			return nil, nil
+		}
+		return map[string]any{"items": []proto.Item{owner, placeholder}, "has_more": false}, nil
+	})
+	connectReplyStatusManager(t, h, func(req assistantwire.HTTPRequest) assistantwire.HTTPResponse {
+		body, _ := json.Marshal(map[string]any{"items": []assistantwire.FeedItem{{
+			ID:           replyNoticeIDForTest("box", "s1", owner.ID),
+			Conversation: "s1", Kind: assistantwire.FeedNotice,
+		}}})
+		return assistantwire.HTTPResponse{Status: http.StatusOK, Body: body}
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/box/s1/items/a1%230/full", nil)
+	req.Header.Set("Accept-Language", "en")
+	req.SetPathValue("sid", "s1")
+	req.SetPathValue("iid", "a1#0")
+	w := httptest.NewRecorder()
+	h.sessionItemFull(w, req, m)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var got struct {
+		Kind string `json:"kind"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Kind != proto.KindNotice || got.Text != "Interrupted" {
+		t.Fatalf("full item = %+v, want localized Interrupted notice", got)
 	}
 }
 

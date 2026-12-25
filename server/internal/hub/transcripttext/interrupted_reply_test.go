@@ -28,7 +28,7 @@ func TestMarkSettledAfterRecoveryNotice(t *testing.T) {
 		return assistantwire.HTTPResponse{Status: 200, Body: raw}, nil
 	}
 
-	got := MarkSettled(t.Context(), "box", "chat", []proto.Item{owner, placeholder}, true, call)
+	got := MarkSettled(t.Context(), "box", "chat", []proto.Item{owner, placeholder}, call)
 	if got[1].Kind != proto.KindNotice || got[1].Text != "已中断" {
 		t.Fatalf("placeholder = %+v, want interrupted notice", got[1])
 	}
@@ -40,6 +40,82 @@ func TestMarkSettledAfterRecoveryNotice(t *testing.T) {
 	}
 }
 
+func TestMarkSettledUsesOwnerBeforeLastPlaceholderInMultiTurnPage(t *testing.T) {
+	first := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "first"}
+	firstReply := proto.Item{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "answer"}
+	owner := proto.Item{ID: "u2#0", Seq: 3, Role: "user", Kind: proto.KindText, Text: "second"}
+	placeholder := proto.Item{
+		ID: "a2#0", Seq: 4, Role: "assistant", Kind: proto.KindText,
+		Text: "No response requested.", RuntimePlaceholder: true,
+	}
+	noticeID := replyNoticeID("box", "chat", owner.ID)
+	var requestedOwner string
+	call := func(_ context.Context, req assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
+		requestedOwner = req.Path
+		body, _ := json.Marshal(map[string]any{"items": []assistantwire.FeedItem{{
+			ID: noticeID, Conversation: "chat", Kind: assistantwire.FeedNotice,
+		}}})
+		return assistantwire.HTTPResponse{Status: 200, Body: body}, nil
+	}
+
+	got := MarkSettled(t.Context(), "box", "chat",
+		[]proto.Item{first, firstReply, owner, placeholder}, call)
+	if got[3].Kind != proto.KindNotice || got[3].Text != "已中断" {
+		t.Fatalf("placeholder = %+v, want notice for the latest turn", got[3])
+	}
+	if requestedOwner == "" {
+		t.Fatal("manager feed was not queried")
+	}
+}
+
+func TestMarkSettledAcceptsChannelOwnerBeforePlaceholder(t *testing.T) {
+	owner := proto.Item{
+		ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText,
+		Text: "channel message", From: "other-chat",
+		Source: &proto.MessageSource{Kind: proto.SourceConversation},
+	}
+	placeholder := proto.Item{
+		ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText,
+		Text: "No response requested.", RuntimePlaceholder: true,
+	}
+	noticeID := replyNoticeID("box", "chat", owner.ID)
+	call := func(_ context.Context, _ assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
+		body, _ := json.Marshal(map[string]any{"items": []assistantwire.FeedItem{{
+			ID: noticeID, Conversation: "chat", Kind: assistantwire.FeedNotice,
+		}}})
+		return assistantwire.HTTPResponse{Status: 200, Body: body}, nil
+	}
+
+	got := MarkSettled(t.Context(), "box", "chat", []proto.Item{owner, placeholder}, call)
+	if got[1].Kind != proto.KindNotice {
+		t.Fatalf("channel owner placeholder = %+v, want interrupted notice", got[1])
+	}
+}
+
+func TestMarkSettledSkipsAnswerAgainFollowUpWhenChoosingOwner(t *testing.T) {
+	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "hello"}
+	followUp := proto.Item{
+		ID: "u2#0", Seq: 2, Role: "user", Kind: proto.KindText,
+		Injected: &proto.Injected{State: "answer_again"},
+	}
+	placeholder := proto.Item{
+		ID: "a1#0", Seq: 3, Role: "assistant", Kind: proto.KindText,
+		Text: "No response requested.", RuntimePlaceholder: true,
+	}
+	noticeID := replyNoticeID("box", "chat", owner.ID)
+	call := func(_ context.Context, _ assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
+		body, _ := json.Marshal(map[string]any{"items": []assistantwire.FeedItem{{
+			ID: noticeID, Conversation: "chat", Kind: assistantwire.FeedNotice,
+		}}})
+		return assistantwire.HTTPResponse{Status: 200, Body: body}, nil
+	}
+
+	got := MarkSettled(t.Context(), "box", "chat", []proto.Item{owner, followUp, placeholder}, call)
+	if got[2].Kind != proto.KindNotice {
+		t.Fatalf("placeholder = %+v, want notice bound to the original owner", got[2])
+	}
+}
+
 func TestMarkSettledWithoutNoticeKeepsPlaceholder(t *testing.T) {
 	items := []proto.Item{
 		{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText},
@@ -48,7 +124,7 @@ func TestMarkSettledWithoutNoticeKeepsPlaceholder(t *testing.T) {
 	call := func(context.Context, assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
 		return assistantwire.HTTPResponse{Status: 200, Body: []byte(`{"items":[]}`)}, nil
 	}
-	got := MarkSettled(t.Context(), "box", "chat", items, true, call)
+	got := MarkSettled(t.Context(), "box", "chat", items, call)
 	if got[1].Kind != proto.KindText {
 		t.Fatalf("kind = %q, want text while recovery is unsettled", got[1].Kind)
 	}
@@ -75,7 +151,7 @@ func TestMarkSettledFailsOpen(t *testing.T) {
 				}
 				return assistantwire.HTTPResponse{Status: tc.status}, tc.err
 			}
-			got := MarkSettled(t.Context(), "box", "chat", items, true, call)
+			got := MarkSettled(t.Context(), "box", "chat", items, call)
 			if got[1].Kind != proto.KindText {
 				t.Fatalf("kind = %q, want fail-open text", got[1].Kind)
 			}
@@ -93,14 +169,14 @@ func TestMarkSettledSkipsRealModelTextAndMissingOwner(t *testing.T) {
 		called = true
 		return assistantwire.HTTPResponse{Status: 200}, nil
 	}
-	got := MarkSettled(t.Context(), "box", "chat", items, true, call)
+	got := MarkSettled(t.Context(), "box", "chat", items, call)
 	if called || got[1].Kind != proto.KindText {
 		t.Fatalf("called=%v item=%+v", called, got[1])
 	}
 
 	items[1].RuntimePlaceholder = true
 	items = items[1:]
-	got = MarkSettled(t.Context(), "box", "chat", items, true, call)
+	got = MarkSettled(t.Context(), "box", "chat", items, call)
 	if called || got[0].Kind != proto.KindText {
 		t.Fatalf("missing owner called=%v item=%+v", called, got[0])
 	}
