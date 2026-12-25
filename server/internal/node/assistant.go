@@ -2438,9 +2438,9 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					ID    string `json:"id"`
 					Model string `json:"model"`
 					Usage struct {
-						Input       int `json:"input_tokens"`
-						CacheRead   int `json:"cache_read_input_tokens"`
-						CacheCreate int `json:"cache_creation_input_tokens"`
+						Input       int  `json:"input_tokens"`
+						CacheRead   *int `json:"cache_read_input_tokens"`
+						CacheCreate *int `json:"cache_creation_input_tokens"`
 					} `json:"usage"`
 				} `json:"message"`
 			} `json:"event"`
@@ -2617,8 +2617,8 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				p.turns.Began() // a message taken in now joins this turn, whoever started it
 				p.finalMessage = false
 				p.lastActive = time.Now()
-				first := false
-				if tokens := u.Input + u.CacheRead + u.CacheCreate; ev.ParentToolUseID == nil && (tokens == 0 || transcript.PlausibleContext(tokens, 0)) {
+				first, plausible, background := false, false, p.round || p.model.SupervisionRole == assistantwire.SupervisionRoleBackground
+				if tokens := runtimeextras.CacheTotal(u.Input, u.CacheRead, u.CacheCreate); ev.ParentToolUseID == nil && (tokens == 0 || transcript.PlausibleContext(tokens, 0)) {
 					// a subagent's requests are its own context (they do not get here; the check stays for an empty
 					// parent id); a gateway's impossible number is none (assistant_usage.go), and the zeros it reports on
 					// the other replies of a turn say nothing either: the last real one stands
@@ -2628,13 +2628,16 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					if m := ev.Event.Message.Model; m != "" {
 						p.replyModel, p.repliedAt = m, time.Now()
 					}
-					first, p.requested = !p.requested, true
+					plausible, first, p.requested = true, !p.requested, true
 				}
 				p.mu.Unlock()
 				n.clearAssistantExitError(p.id)
-				if first { // what a start costs: the history read from the prompt cache, or written again
-					n.logger.Printf("assistant %s: first request since start: %d tokens in context, %d read from the cache, %d written",
-						p.id[:8], u.Input+u.CacheRead+u.CacheCreate, u.CacheRead, u.CacheCreate)
+				if plausible {
+					var st sessionState
+					if n.state != nil {
+						st, _ = n.state.get(p.id)
+					}
+					n.logf("assistant %s: request attribution %s", p.id[:8], runtimeextras.RequestAttributionFields(p.id, first, p.runner != nil, st.IsMain, st.IsLeader, identity.InSpace(p.cwd), background, p.agent, cmp.Or(p.pidStart, "unknown"), runtimeextras.CacheTotal(u.Input, u.CacheRead, u.CacheCreate), u.CacheRead, u.CacheCreate))
 				}
 				if resumed {
 					n.notifySessionsSoon()
@@ -2644,7 +2647,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				}
 			case "content_block_delta":
 				if ev.Event.Delta.Text != "" || ev.Event.Delta.Thinking != "" || ev.Event.Delta.PartialJSON != "" {
-					n.ttft.firstToken(p.id, time.Now(), "")
+					runtimeextras.LogFirstToken(n.ttft.firstToken, n.logger, p.id, p.agent, cmp.Or(p.pidStart, "unknown"))
 				}
 				if ev.Event.Delta.Type != "text_delta" {
 					continue

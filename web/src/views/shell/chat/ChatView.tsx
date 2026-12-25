@@ -65,7 +65,7 @@ import { splitSkillDraft } from "../../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../../lib/todos";
 import { recoverUnsentDraft, sendDraft, type CommentImagePicker } from "../../../lib/drafts";
 import { isComposerDraftRecovery, markEdgeAuthRejected } from "../../../lib/composer-outgoing";
-import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
+import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, exhaustedEmptyOwnerIds, freshWords, isUserInput, openRecap, parseUserText, retryEmptyAllowed, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
 import { foregroundToolPending, foregroundTurnOf } from "../../../lib/turns";
@@ -4632,6 +4632,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [deliver, mid, sid]);
   const emptyExplained = lastLine?.kind === "segment" && Boolean(lastLine.seg.emptyResponse) && hasRestartNotice(feed, lastLine.seg.user);
   const emptyAction = canDirectSend && !working && !waitingOnUser && !stateUnknown && !gate.blocked ? retryEmpty : undefined;
+  // After the hub's bounded auto-nudges are spent, the original owner segment keeps emptyResponse but is no longer
+  // the last line (the injected nudge segments are). The exhaustion feed notice re-anchors Retry to that owner row.
+  const exhaustedEmptyOwners = useMemo(() => exhaustedEmptyOwnerIds(taskFeed), [taskFeed]);
+  const emptyRetryFor = useCallback((line: ChatLine) => (
+    !detached && !viewingHistory && retryEmptyAllowed(line, lastLine?.id, exhaustedEmptyOwners) ? emptyAction : undefined
+  ), [detached, viewingHistory, emptyAction, lastLine?.id, exhaustedEmptyOwners]);
   // the failure notice "Retry" was pressed on: kept here, not in the note, so it stays gone while the session goes through
   // needs-you and back before the hub clears it (iOS ChatView @State retried)
   const [retriedOn, setRetried] = useState<{ chat: string; reason?: string }>();
@@ -5827,7 +5833,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           bare
                           latestReplyId={!viewingHistory && d.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
                           busy={!viewingHistory && d.line.id === busySegment || undefined}
-                          retryEmpty={!detached && !viewingHistory && d.line.kind === "segment" && d.line.seg.emptyResponse && d.line.id === lastLine?.id ? emptyAction : undefined}
+                          retryEmpty={emptyRetryFor(d.line)}
                           dockTurnClock={!viewingHistory && ("live" in d.line && d.line.live && dockTurnClock) || undefined}
                           liveLabel={!viewingHistory && ("live" in d.line && d.line.live && liveLabel) || undefined}
                           plan={!viewingHistory && d.line.id === planLine ? headPlan : undefined}
@@ -5862,7 +5868,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                             bare
                             latestReplyId={!viewingHistory && row.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
                             busy={!viewingHistory && row.line.id === busySegment || undefined}
-                            retryEmpty={!detached && !viewingHistory && row.line.kind === "segment" && row.line.seg.emptyResponse && row.line.id === lastLine?.id ? emptyAction : undefined}
+                            retryEmpty={emptyRetryFor(row.line)}
                             dockTurnClock={!viewingHistory && ("live" in row.line && row.line.live && dockTurnClock) || undefined}
                             liveLabel={!viewingHistory && ("live" in row.line && row.line.live && liveLabel) || undefined}
                             plan={!viewingHistory && row.line.id === planLine ? headPlan : undefined}

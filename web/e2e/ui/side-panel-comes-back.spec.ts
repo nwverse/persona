@@ -17,7 +17,7 @@ const open = (openApp: OpenAppFn, workspace: boolean, theme: "light" | "dark" = 
     if (path === "/sessions") return { body: { sessions: [MAIN_SESSION, FIRST, SECOND] } };
     if (path === "/assistant") return { body: { machine_id: MACHINE.id, main: MAIN_ID, conversations: [MAIN_SESSION, FIRST, SECOND], tasks: [], memory: [] } };
     if (path === `/sessions/${MACHINE.id}/${FIRST.session_id}/items`) return { body: reply("first", `The plan: [map.md](${FOLDER}/map.md)\n\nThe document: [Plan document](https://example.feishu.cn/docx/AbC)`) };
-    if (path === `/sessions/${MACHINE.id}/${SECOND.session_id}/items`) return { body: reply("second", `The notes: [other.md](${FOLDER}/other.md)`) };
+    if (path === `/sessions/${MACHINE.id}/${SECOND.session_id}/items`) return { body: reply("second", `The notes: [other.md](${FOLDER}/other.md)\n\nThe same plan: [map.md](${FOLDER}/map.md)`) };
     const at = new URLSearchParams(search).get("path") ?? "";
     if (path === `/machines/${MACHINE.id}/fs`) {
       return { body: { path: at, entries: at === FOLDER ? Object.entries(FILES).map(([name, text]) => ({ name, dir: false, size: text.length })) : [], truncated: false } };
@@ -57,6 +57,25 @@ for (const workspace of [false, true]) {
       await heading(page, "The chosen page");
       await goTo(page, "Second chat");
       await heading(page, "Notes of the second chat");
+    });
+
+    test("shows each chat its own file when both opened the same one", async ({ openApp }) => {
+      const page = await open(openApp, workspace);
+      await goTo(page, "Second chat");
+      await inMessage(page, "map.md");
+      await heading(page, "Map of the plan");
+
+      await goTo(page, "First chat");
+      await inMessage(page, "map.md");
+      await heading(page, "Map of the plan");
+      await panel(page).getByRole("button", { name: "Show file tree", exact: true }).click();
+      await panel(page).getByTestId("file-workbench-tree").getByRole("button", { name: /^page\.md/ }).first().click();
+      await heading(page, "The chosen page");
+
+      await goTo(page, "Second chat");
+      await heading(page, "Map of the plan");
+      await goTo(page, "First chat");
+      await heading(page, "The chosen page");
     });
 
     test("brings back a link after the next chat opened its own panel", async ({ openApp }) => {
