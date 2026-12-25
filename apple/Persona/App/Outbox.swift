@@ -86,6 +86,29 @@ extension AppModel {
         return wait.outcome
     }
 
+    /// The words of a waiting message came into the chat after a request with it had left and no answer came
+    /// (`PendingMessage.wordsSeen`). The hub's receipt says whether that was it. It has it: the bubble goes. It never saw it, or
+    /// says how it failed: it goes as any other, under the same id. No answer, or still running: it waits, neither gone nor sent.
+    /// Returns whether the outbox can go on.
+    private func askAboutSeen(_ key: SessionKey, _ id: UUID) async -> Bool {
+        let store = chat(key)
+        let state: String?
+        do { state = try await api(key.group)?.opRecord(id) } catch { state = nil }
+        guard let i = store.pending.firstIndex(where: { $0.id == id }) else { return true } // its own copy came meanwhile
+        switch state {
+        case nil, "pending":
+            settleSend(key, id, .waiting)
+            return false
+        case "done":
+            if let message = store.settleSeen(id) { _ = completeInboxHandOff(key, message) }
+            return true
+        default:
+            store.pending[i].wordsSeen = nil
+            saveOutbox()
+            return true
+        }
+    }
+
     /// How the send of a message ended whose bubble a line with its words had taken (`ChatStore.echoed`). It went: that line,
     /// or its copy when it comes, is the message. It surely did not: the bubble is back, with the reason and its Retry. Nobody
     /// knows: the hub is asked, and nothing goes again by itself.
@@ -254,6 +277,10 @@ extension AppModel {
                             rebindSwitchIntentForRotatedID(&store.pending[i])
                             #endif
                             saveOutbox()
+                        }
+                        if store.pending[i].wordsSeen == true {
+                            guard await askAboutSeen(key, store.pending[i].id) else { break }
+                            continue
                         }
                         store.pending[i].state = .sending
                         let msg = store.pending[i]

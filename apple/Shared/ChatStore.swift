@@ -734,6 +734,18 @@ final class ChatStore {
     /// is written when the agent takes it in, minutes later; its clock may differ) (#6023). This run's only.
     @ObservationIgnored private(set) var writtenAt: [String: Date] = [:]
     func forgetWritten(_ id: UUID) { writtenAt[id.uuidString] = nil }
+    /// Whether the chat's hub can say what became of a message (`client_ops`); set by the app.
+    @ObservationIgnored var hubKeepsReceipts: (() -> Bool)?
+
+    /// The hub has it: the line with its words was its copy (`PendingMessage.wordsSeen`).
+    @discardableResult func settleSeen(_ id: UUID) -> PendingMessage? {
+        guard let i = pending.firstIndex(where: { $0.id == id }) else { return nil }
+        let p = pending.remove(at: i)
+        if let at = p.createdAt { writtenAt[id.uuidString] = at }
+        onArrived?()
+        onArrivedMessages?([p])
+        return p
+    }
     /// See `ChatStore+Echoed.swift`. Not drawn; kept in the outbox until the send's end is known.
     @ObservationIgnored var echoed: [PendingMessage] = []
     /// A pending message's real copy arrived and its bubble went (the app saves its outbox).
@@ -1583,7 +1595,7 @@ final class ChatStore {
         }
         if !pending.isEmpty { // the real message arrived: drop the local copy, one per message
             let before = pending.count
-            var arrived: [PendingMessage] = []
+            var arrived: [PendingMessage] = [], saysSeen = false
             let priorUserTextsBySlot: [PriorUserSlot: [String]] = replacedByID.isEmpty ? [:] :
                 Dictionary(grouping: replacedByID.values.filter {
                     $0.role == "user" && $0.kind == .text && Injected.of($0) == nil && MessageSource.of($0) == nil
@@ -1600,7 +1612,15 @@ final class ChatStore {
                    priorTexts.contains(where: { Self.matchesPriorUserText($0, it) }) {
                     continue
                 }
-                if let i = pending.firstIndex(where: { PendingMessage.arrived($0, as: it) }) {
+                // One whose words were seen already takes no second line, but its own.
+                if let i = pending.firstIndex(where: {
+                    ($0.wordsSeen != true || PendingMessage.tied(it, to: $0.id) == true) && PendingMessage.arrived($0, as: it)
+                }) {
+                    if it.clientMsgID == nil, pending[i].state == .waiting, pending[i].dispatched == true, hubKeepsReceipts?() == true {
+                        pending[i].wordsSeen = true
+                        saysSeen = true
+                        continue
+                    }
                     let p = pending.remove(at: i)
                     arrived.append(p)
                     if p.state == .sending, it.clientMsgID == nil { echoed.append(p) }
@@ -1621,10 +1641,8 @@ final class ChatStore {
                 }
                 pending.removeAll { p in arrived.contains { $0.id == p.id } }
             }
-            if pending.count != before {
-                onArrived?()
-                onArrivedMessages?(arrived)
-            }
+            if pending.count != before || saysSeen { onArrived?() }
+            if pending.count != before { onArrivedMessages?(arrived) }
         }
         if !echoed.isEmpty { echoed.removeAll { p in added.contains { PendingMessage.tied($0, to: p.id) == true } } } // its own copy after all
         let echoedClientIDs = added.compactMap(\.clientMsgID)
@@ -3160,11 +3178,14 @@ nonisolated struct PendingMessage: Identifiable, Hashable, Codable, Sendable {
     /// true, on disk too, before the first request leaves, and stays so for a message sent again after an unknown outcome:
     /// the first try's copy may still come in. nil where it is not known (an outbox saved before this was kept).
     var dispatched: Bool?
+    /// A line of the chat with its words and no id came in while nobody knew whether it had gone (it left, no answer came):
+    /// the hub is asked before it goes again or its bubble does (`AppModel.askAboutSeen`).
+    var wordsSeen: Bool?
 
     private enum CodingKeys: String, CodingKey {
         case id, text, images, state, failure, failureCode, inboxHandOff, createdAt, mayHaveArrived, refused, via, queuedMode, steer, delivery, requiredEffort
         case editGroupID, reuseImagesFromItemID, editClearDraft
-        case switchIntent, waitsForSwitch, switchDispatched, dispatched
+        case switchIntent, waitsForSwitch, switchDispatched, dispatched, wordsSeen
     }
 
     /// The hub refused it with nothing typed, and answers its id with that refusal from then on: it goes again as a message

@@ -16,6 +16,8 @@ struct EchoedSendFailureTests {
     private final class Gate {
         var error: Error?
         var open = false
+        /// The chat's lines so far, as the hub serves them.
+        var lines: [JSONValue] = []
     }
 
     private static let unknown = APIError(status: 502, message: "The connection broke while typing", fields: ["code": "rpc_error", "delivered": "unknown"])
@@ -25,7 +27,13 @@ struct EchoedSendFailureTests {
     /// The app connected to `hub`, with the chat in its list; a send waits for `gate`. `folder`: another run's disk.
     private func connected(_ hub: FakeHub, _ gate: Gate, features: [String] = SyncHub.features,
                            folder: URL? = nil) async throws -> (AppModel, SyncSocket) {
-        hub.on("GET", "/api/v1/sessions/m/echoed/items", json: #"{"items":[],"to_seq":0,"has_more":false,"history":"h1"}"#)
+        hub.on("GET", "/api/v1/sessions/m/echoed/items") { request in
+            let after = request.query["after_seq"].flatMap(Int.init)
+            var page: [String: JSONValue] = ["items": .array(gate.lines.filter { ($0["seq"]?.int ?? 0) > after ?? 0 }), "history": .string("h1"),
+                                             "to_seq": .number(Double(gate.lines.count)), "has_more": .bool(false), "more_after": .bool(false)]
+            if let after { page["from_seq"] = .number(Double(after)) }
+            return SyncHub.json(page)
+        }
         hub.onAsync("POST", messages) { _ in
             while !gate.open { try await Task.sleep(for: .milliseconds(5)) }
             if let error = gate.error { throw error }
@@ -53,10 +61,11 @@ struct EchoedSendFailureTests {
     }
 
     /// A line 「继续」 of the chat, written a minute ago, comes in; tied to a message only when `id` is given.
-    private func line(_ seq: Int, _ model: AppModel, _ socket: SyncSocket, id: UUID? = nil) async throws {
+    private func line(_ seq: Int, _ model: AppModel, _ socket: SyncSocket, _ gate: Gate, id: UUID? = nil) async throws {
         var item: [String: JSONValue] = ["id": .string("l\(seq)#0"), "seq": .number(Double(seq)), "role": .string("user"), "kind": .string("text"),
                                          "text": .string("继续"), "ts": .string(ISO8601DateFormatter().string(from: Date.now.addingTimeInterval(-60)))]
         if let id { item["client_msg_id"] = .string(id.uuidString) }
+        gate.lines.append(.object(item))
         socket.send(.object(["type": .string("items"), "machine_id": .string(key.machineID), "session_id": .string(key.sessionID),
                              "history": .string("h1"), "from_seq": .number(Double(seq - 1)), "to_seq": .number(Double(seq)), "items": .array([.object(item)])]))
         try await until { model.chat(key).items.count == seq }
@@ -64,12 +73,12 @@ struct EchoedSendFailureTests {
     }
 
     /// Taps Send, then lets the chat's older 「继续」 come in while the request is out.
-    private func sendBehind(_ model: AppModel, _ socket: SyncSocket, _ hub: FakeHub) async throws -> PendingMessage {
+    private func sendBehind(_ model: AppModel, _ socket: SyncSocket, _ hub: FakeHub, _ gate: Gate) async throws -> PendingMessage {
         #expect(model.sendNow(key, text: "继续"))
         let sent = try #require(model.chat(key).pending.first)
         try await until { !hub.sent("POST", messages).isEmpty }
         try #require(hub.sent("POST", messages).count == 1)
-        try await line(1, model, socket)
+        try await line(1, model, socket, gate)
         return sent
     }
 
@@ -82,7 +91,7 @@ struct EchoedSendFailureTests {
         let hub = FakeHub(), gate = Gate()
         let (model, socket) = try await connected(hub, gate)
         defer { finish(model) }
-        let sent = try await sendBehind(model, socket, hub)
+        let sent = try await sendBehind(model, socket, hub, gate)
 
         gate.error = APIError(status: 409, message: "Finish the draft on the computer first", fields: ["code": "input_draft", "delivered": "none"])
         gate.open = true
@@ -103,7 +112,7 @@ struct EchoedSendFailureTests {
         let hub = FakeHub(), gate = Gate()
         let (model, socket) = try await connected(hub, gate)
         defer { finish(model) }
-        let sent = try await sendBehind(model, socket, hub)
+        let sent = try await sendBehind(model, socket, hub, gate)
         if let receipt { hub.on("GET", op(sent.id), json: #"{"state":"\#(receipt)"}"#) }
         gate.error = Self.unknown
         gate.open = true
@@ -119,7 +128,7 @@ struct EchoedSendFailureTests {
         let hub = FakeHub(), gate = Gate()
         let (model, socket) = try await connected(hub, gate, features: SyncHub.features.filter { $0 != "client_ops" })
         defer { finish(model) }
-        let sent = try await sendBehind(model, socket, hub)
+        let sent = try await sendBehind(model, socket, hub, gate)
         gate.error = Self.unknown
         gate.open = true
         try await until { model.chat(key).echoed.isEmpty }
@@ -131,7 +140,7 @@ struct EchoedSendFailureTests {
     @Test func itIsStillCheckedAfterTheAppWasKilled() async throws {
         let hub = FakeHub(), gate = Gate()
         let (model, socket) = try await connected(hub, gate)
-        let sent = try await sendBehind(model, socket, hub)
+        let sent = try await sendBehind(model, socket, hub, gate)
         hub.on("GET", op(sent.id)) { _ in throw URLError(.notConnectedToInternet) }
         gate.error = Self.unknown
         gate.open = true
@@ -155,7 +164,7 @@ struct EchoedSendFailureTests {
         let hub = FakeHub(), gate = Gate()
         let (model, socket) = try await connected(hub, gate)
         defer { finish(model) }
-        let sent = try await sendBehind(model, socket, hub)
+        let sent = try await sendBehind(model, socket, hub, gate)
         hub.on("GET", op(sent.id), json: #"{"state":"unknown"}"#)
         gate.error = Self.unknown
         gate.open = true
@@ -169,12 +178,44 @@ struct EchoedSendFailureTests {
         }
         model.retry(key, failed)
         try await until { hub.sent("GET", op(sent.id)).count > before }
-        try await line(2, model, socket)
+        try await line(2, model, socket, gate)
         #expect(model.chat(key).pending.isEmpty)
         asked.open = true
         try await until { model.chat(key).pending.first?.state == .failed }
         #expect(model.chat(key).pending.map(\.id) == [sent.id])
         #expect(hub.sent("POST", messages).count == 1, "typed a second time")
+    }
+
+    /// The network was gone and the socket had not noticed: the request left, no answer came, and the message waits. The same
+    /// words then come into the chat. The hub is asked first: it never saw the message, which goes as any other; it has it,
+    /// and that line was the copy; it cannot be asked, and the message stays, unsent, until it can.
+    @Test(arguments: ["none", "done", "out of reach"]) func aMessageThatMayHaveGoneIsAskedAboutBeforeItsWordsTakeIt(hubSays: String) async throws {
+        let hub = FakeHub(), gate = Gate()
+        gate.open = true
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        var waiting = PendingMessage(text: "继续", images: [])
+        waiting.dispatched = true
+        waiting.state = .waiting
+        model.chat(key).pending = [waiting]
+        if hubSays == "done" { hub.on("GET", op(waiting.id), json: #"{"state":"done"}"#) }
+        if hubSays == "out of reach" { hub.on("GET", op(waiting.id)) { _ in throw URLError(.notConnectedToInternet) } }
+
+        try await line(1, model, socket, gate)
+        #expect(model.chat(key).pending.map(\.id) == [waiting.id], "gone before anybody was asked")
+        model.flushOutbox()
+        try await until { !hub.sent("GET", op(waiting.id)).isEmpty }
+        #expect(!hub.sent("GET", op(waiting.id)).isEmpty, "nobody asked the hub")
+        if hubSays == "out of reach" {
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(model.chat(key).pending.map(\.state) == [.waiting] && hub.sent("POST", messages).isEmpty)
+            hub.on("GET", op(waiting.id), json: #"{"state":"done"}"#) // it can be asked again: it had gone
+            model.flushOutbox()
+        }
+        try await until { hubSays == "none" ? model.chat(key).pending.first?.state == .sent : model.chat(key).pending.isEmpty }
+        let posts = hub.sent("POST", messages).compactMap { $0.headers[OpRetry.header]?.lowercased() }
+        #expect(posts == (hubSays == "none" ? [waiting.id.uuidString.lowercased()] : []))
+        #expect(model.chat(key).pending.map(\.state) == (hubSays == "none" ? [.sent] : []))
     }
 
     /// The hand-off sheet: the message's own copy came while the hub still said "unknown". Reported as failed, the person
@@ -188,7 +229,7 @@ struct EchoedSendFailureTests {
         defer { sending.cancel() }
         try await until { !hub.sent("POST", messages).isEmpty }
         let sent = try #require(model.chat(key).pending.first)
-        try await line(1, model, socket, id: sent.id)
+        try await line(1, model, socket, gate, id: sent.id)
         gate.error = Self.unknown
         gate.open = true
         try await until { result != nil }

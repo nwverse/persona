@@ -3336,6 +3336,7 @@ final class AppModel {
         ChatTrace.shared.note(key, "store made items=\(c.items.count) covered=\(c.covered)")
         #endif
         c.onArrived = { [weak self] in self?.saveOutbox() }
+        c.hubKeepsReceipts = { [weak self] in self?.features(key.group).contains("client_ops") == true }
         c.onArrivedMessages = { [weak self] messages in
             for message in messages { self?.agentSwitch.noteSendEchoed(key, id: message.id) }
             self?.recordOwnSends(messages)
