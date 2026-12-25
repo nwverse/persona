@@ -650,8 +650,8 @@ func (c *Component) HealthyMachine(ctx context.Context, launcher, except string,
 	return best, rank < 3
 }
 
-// LauncherOn: machine has launcher, hidden from the pickers or not, as a start takes it (#4659, #41754); managed launchers
-// need to be in scope; a failed list says no.
+// LauncherOn: machine has launcher, hidden from the pickers or not, as a start of the configured default takes it (#4659,
+// #41754); managed launchers need to be in scope; a failed list says no.
 func (c *Component) LauncherOn(ctx context.Context, machine, launcher string) bool {
 	if proto.IsExternalLauncher(launcher) {
 		return false // external targets are never automatic relocation candidates
