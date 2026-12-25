@@ -1,6 +1,8 @@
 package persona.feature.settings
 
 import android.annotation.SuppressLint
+import android.content.Context
+import android.view.View
 import android.webkit.WebView
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.node.Ref
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -77,31 +80,65 @@ private fun RunningPage(html: String, fills: Boolean = false, paused: Boolean = 
     var run by remember(html) { mutableIntStateOf(0) }
     var stopped by remember(html, run) { mutableStateOf(false) }
     val runs = rememberRunningPlace(wanted = !stopped && !paused)
+    RowView(
+        PageRun(html, run, theme).takeIf { runs == true },
+        make = { context, page ->
+            WebView(context).also { view ->
+                view.setBackgroundColor(surface.toArgb()) // not white until the page has drawn
+                AssistantHtmlSandbox.configure(view, blocked = {}, gone = { stopped = true })
+                val policy = HtmlBridgePolicy()
+                WebViewCompat.addWebMessageListener(view, AssistantHtmlSandbox.BridgeObject, setOf("*")) { _, message, _, isMainFrame, _ ->
+                    policy.readResize(message.data, isMainFrame, instance = 0, current = 0)?.let(onHeight)
+                }
+                AssistantHtmlSandbox.load(view, page.html, bridge = true, theme = page.theme)
+            }
+        },
+        release = { view ->
+            val _ = runCatching { WebViewCompat.removeWebMessageListener(view, AssistantHtmlSandbox.BridgeObject) }
+            view.stopLoading()
+            view.loadUrl("about:blank")
+            view.destroy()
+        },
+        modifier = Modifier.fillMaxSize(),
+    )
     when {
-        runs == true -> key(html, run, theme) {
+        stopped -> PageNote(stringResource(R.string.settings_card_html_stopped)) { run++ }
+        runs == false -> PageNote(stringResource(R.string.settings_card_html_too_many))
+    }
+}
+
+/** One run of a page, in a view of its own. */
+private data class PageRun(val html: String, val run: Int, val theme: HtmlThemeTokens)
+
+/**
+ * The Android view [make] makes for [of] in a row of a lazy list; none while [of] is null.
+ *
+ * A view that is to go gives up the focus first, which a tap in it gave it, and goes a step later. Android looks for the next
+ * view to focus the moment one that has it is taken out: the list measures itself for that search while the row is still
+ * losing the view, and the next frame fails on the view that is gone (Compose 1.12, "LayoutNode should be attached to an
+ * owner"). Where it does not fail, the composer gets the focus and the keyboard opens.
+ */
+@Composable
+internal fun <T : Any, V : View> RowView(of: T?, make: (Context, T) -> V, release: (V) -> Unit, modifier: Modifier = Modifier) {
+    var shown by remember { mutableStateOf(of) }
+    val held = remember { Ref<V>() }
+    LaunchedEffect(of) {
+        if (shown != of) {
+            held.value?.isFocusable = false
+            shown = of
+        }
+    }
+    shown?.let { now ->
+        key(now) {
             AndroidView(
-                factory = { context ->
-                    WebView(context).also { view ->
-                        view.setBackgroundColor(surface.toArgb()) // not white until the page has drawn
-                        AssistantHtmlSandbox.configure(view, blocked = {}, gone = { stopped = true })
-                        val policy = HtmlBridgePolicy()
-                        WebViewCompat.addWebMessageListener(view, AssistantHtmlSandbox.BridgeObject, setOf("*")) { _, message, _, isMainFrame, _ ->
-                            policy.readResize(message.data, isMainFrame, instance = 0, current = 0)?.let(onHeight)
-                        }
-                        AssistantHtmlSandbox.load(view, html, bridge = true, theme = theme)
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
+                factory = { context -> make(context, now).also { held.value = it } },
+                modifier = modifier,
                 onRelease = { view ->
-                    val _ = runCatching { WebViewCompat.removeWebMessageListener(view, AssistantHtmlSandbox.BridgeObject) }
-                    view.stopLoading()
-                    view.loadUrl("about:blank")
-                    view.destroy()
+                    if (held.value === view) held.value = null
+                    release(view)
                 },
             )
         }
-        stopped -> PageNote(stringResource(R.string.settings_card_html_stopped)) { run++ }
-        runs == false -> PageNote(stringResource(R.string.settings_card_html_too_many))
     }
 }
 
