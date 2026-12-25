@@ -42,9 +42,11 @@ type assistantInput struct {
 	// supervision: the message came from the manager as a supervision message (its structured message source, not its
 	// words), so the manager can take it back while it has not started (assistantCancelSupervision).
 	supervision bool
+	skillOwner  string // whose skills text picks from (withSkillOwner), "" when it picks none
 	beforeWrite func() error
 	// urgent: inserted through the opt-in urgent A2A channel so subsequent normal inputs stay behind it.
 	urgent    bool
+	back      bool                    // taken back before it started (stopForRewind)
 	turn      runtimeextras.TurnInput // the message it carries, for the report of the turn that runs it (turnStarted)
 	recoverID string                  // the app's original delivery ID for an ordinary TUI input
 }
