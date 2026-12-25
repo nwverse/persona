@@ -30,7 +30,7 @@ var authorManifest []byte
 var manifest = pluginkit.PackagedManifest(authorManifest)
 
 const extensionID = "hindsight-memory"
-const version = "0.1.15"
+const version = "0.1.16"
 
 func protocolManifest(raw []byte) []byte {
 	var fields map[string]json.RawMessage
@@ -200,8 +200,8 @@ func (e *engine) handleMemory(ctx context.Context, method string, raw json.RawMe
 		return nil, ext.UnknownMethod("memory." + method)
 	}
 	methods := ext.Methods{
-		"forget": safeMethod(e.forget), "retain": safeMethod(e.retain), "recall": safeMethod(e.recall), "reflect": safeMethod(e.reflect),
-		"inspect": safeMethod(e.inspect), "mutate": safeMethod(e.mutate), "purge": safeMethod(e.purge), "receipt": safeMethod(e.operationReceipt),
+		"forget": safeMethod(e.forget), "retain": e.retainRPC, "recall": safeMethod(e.recall),
+		"purge": safeMethod(e.purge), "receipt": safeMethod(e.operationReceipt),
 	}
 	return methods.For("memory")(ctx, method, raw)
 }

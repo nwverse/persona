@@ -54,6 +54,7 @@ func (m providerMemory) parents() []string {
 }
 
 type candidate struct {
+	topic      string
 	ID         string      `json:"id"`
 	Text       string      `json:"text"`
 	Kind       string      `json:"kind"`
@@ -79,7 +80,7 @@ func (b *bank) readMemory(ctx context.Context, id string) (providerMemory, error
 
 func (b *bank) factDocument(a access, m providerMemory) (documentRecord, bool) {
 	d, ok := b.state.Documents[m.DocumentID]
-	return d, ok && d.committed() && a.permits(d.Scope, d.Visibility) && (m.kind() == "world" || m.kind() == "experience") && (m.State == "" || m.State == "valid") && d.matchesMetadata(m.Metadata) && hasTags(m.Tags, d.tags())
+	return d, ok && d.committed() && (a.topic == "" || d.knowledgeTopic() == a.topic) && a.permits(d.Scope, d.Visibility) && (m.kind() == "world" || m.kind() == "experience") && (m.State == "" || m.State == "valid") && d.matchesMetadata(m.Metadata) && hasTags(m.Tags, d.tags())
 }
 
 func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMemory) (candidate, bool) {
@@ -103,7 +104,10 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 				return c, false
 			}
 			if i == 0 {
-				c.Scope, c.Visibility = d.Scope, d.Visibility
+				c.topic, c.Scope, c.Visibility = d.knowledgeTopic(), d.Scope, d.Visibility
+			}
+			if c.topic != d.knowledgeTopic() {
+				c.topic = ""
 			}
 			if c.Scope != d.Scope || c.Visibility != d.Visibility {
 				return c, false
@@ -126,6 +130,7 @@ func (b *bank) candidate(a access, m providerMemory, facts map[string]providerMe
 		if m.kind() == "experience" {
 			c.Kind = "experience"
 		}
+		c.topic = d.knowledgeTopic()
 		c.Scope, c.Visibility, c.Categories, c.Sources = d.Scope, d.Visibility, d.Categories, []sourceRef{d.Source}
 	}
 	c.Revision = b.memoryRevision(m, c.Sources)
@@ -240,6 +245,22 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 	if p.MaxTokens == 0 {
 		p.MaxTokens = 4096
 	}
+	groups := []any{map[string]any{"tags": []string{managedTag}, "match": "all_strict"}}
+	if !p.allTopics {
+		groups = append(groups, map[string]any{"tags": scopeTags, "match": "any_strict"})
+	}
+	groups = append(groups, map[string]any{"tags": visibilityTags, "match": "any_strict"})
+	if p.topic != "" {
+		// Older documents have only their source or project coordinate. Match
+		// their document tags before ranking, then verify each returned parent.
+		tags := []string{topicTag(p.topic)}
+		for id, d := range b.state.Documents {
+			if d.Topic == "" && d.committed() && p.permits(d.Scope, d.Visibility) && d.knowledgeTopic() == p.topic {
+				tags = append(tags, documentTag(id))
+			}
+		}
+		groups = append(groups, map[string]any{"tags": tags, "match": "any_strict"})
+	}
 	var res recallResponse
 	query := map[string]any{
 		"query": p.Query, "budget": "mid", "max_tokens": p.MaxTokens,
@@ -247,7 +268,7 @@ func (e *engine) recall(ctx context.Context, p recallRequest) (recallResult, err
 		// The adapter folds only authorized parents and keeps their full text.
 		"prefer_observations": false,
 		// Hindsight rejects a flat tags filter alongside compound groups.
-		"tag_groups": []any{map[string]any{"tags": []string{managedTag}, "match": "all_strict"}, map[string]any{"tags": scopeTags, "match": "any_strict"}, map[string]any{"tags": visibilityTags, "match": "any_strict"}},
+		"tag_groups": groups,
 		"include":    map[string]any{"source_facts": map[string]int{"max_tokens": p.MaxTokens}},
 	}
 	if err := b.client.request(ctx, http.MethodPost, b.path+"/memories/recall", query, &res); err != nil || res.Results == nil {
@@ -468,6 +489,9 @@ const entriesInteractiveTimeout = 1500 * time.Millisecond
 // opt-in v2 contract fields. They ride the same RPC and stay private to the
 // trusted host experiment; older hosts never send them.
 type entriesEnvelope struct {
+	Scope   audience `json:"scope,omitempty"`
+	Topic   string   `json:"topic,omitempty"`
+	SpaceID string   `json:"space_id,omitempty"`
 	wire.MemoryEntriesParams
 	ContractVersion      int    `json:"contract_version,omitempty"`
 	DatasetID            string `json:"dataset_id,omitempty"`
@@ -526,6 +550,25 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		}
 	}
 	spaceID := p.Space
+	if env.SpaceID != "" {
+		if spaceID != "" && spaceID != env.SpaceID {
+			return out, errDenied
+		}
+		spaceID = env.SpaceID
+	}
+	if env.Topic != "" && !validCoordinate(env.Topic) {
+		return out, errDenied
+	}
+	if env.Scope != "" {
+		if !v2 {
+			return out, errDenied
+		}
+		var err error
+		spaceID, err = scopeSpace(string(env.Scope), spaceID)
+		if err != nil {
+			return out, err
+		}
+	}
 	if spaceID == "" {
 		spaceID = "main"
 	}
@@ -539,13 +582,6 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	if query == "" {
 		return out, nil
 	}
-	// The host builds every scene from the authenticated conversation space
-	// and only narrows it. A query addressed to the main space (empty or
-	// "main") is an authorized main-space read in either contract shape: the
-	// private v2 envelope or the published v1 scene frame that carries the
-	// host's bound main-space grant. Other privacy spaces stay on the explicit
-	// project boundary and never reach global/main: they open a different bank
-	// partition and the candidate scope check denies the global coordinate.
 	mainSpaceGranted := spaceID == "main"
 	// The adapter projects facts only; an explicit non-fact layer cannot be
 	// answered from these records.
@@ -553,10 +589,20 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		return out, nil
 	}
 	a := access{partition: e.configuredPartition(spaceID), Visibility: []string{"shared_with_workers"}}
-	if v2 && mainSpaceGranted && env.IncludeAssistantOnly {
+	a.topic = env.Topic
+	if env.Scope != "" {
+		a.allTopics = len(p.Projects) == 0 && env.Topic == ""
+		if env.Topic != "" {
+			if len(p.Projects) > 0 && !slices.Contains(p.Projects, env.Topic) {
+				return out, errDenied
+			}
+			a.Scopes = append(a.Scopes, scope{"project", env.Topic}, scope{"direction", env.Topic})
+		}
+	}
+	if env.Scope == "owner" || (env.Scope == "" && v2 && mainSpaceGranted && env.IncludeAssistantOnly) {
 		a.Visibility = []string{"shared_with_workers", "assistant_only"}
 	}
-	if mainSpaceGranted {
+	if mainSpaceGranted || env.Scope != "" {
 		a.Scopes = append(a.Scopes, scope{Kind: "global", ID: "main"})
 	}
 	seenProjects := map[string]bool{}
@@ -565,7 +611,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		if !s.valid() {
 			return out, invalid("Invalid project coordinate.")
 		}
-		if seenProjects[project] {
+		if seenProjects[project] || env.Scope != "" && env.Topic != "" {
 			continue
 		}
 		seenProjects[project] = true
@@ -591,12 +637,12 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		if (observation && !v2) || len(c.Sources) == 0 || utf8.RuneCountInString(c.Text) > 4096 || len(c.Categories) > 8 {
 			continue
 		}
-		isMainGlobal := c.Scope.Kind == "global" && c.Scope.ID == "main"
+
 		origin := spaceID
 		if origin == "main" {
 			origin = ""
 		}
-		entry := wire.MemoryEntry{ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", Rank: 1000 - i, SourceRef: c.Sources[0].ID}
+		entry := wire.MemoryEntry{Topic: c.topic, ID: "hs-" + digest([]any{a.partition, c.ID}), Text: c.Text, Status: "active", OriginSpace: origin, Categories: c.Categories, Layer: "fact", Domain: "work", Rank: 1000 - i, SourceRef: c.Sources[0].ID}
 		if observation {
 			entry.Observation = true
 			for _, source := range c.Sources {
@@ -605,7 +651,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 				}
 			}
 		}
-		if !isMainGlobal {
+		if c.Scope.Kind == "project" {
 			// Project facts keep their explicit applicability line and subject.
 			entry.Where = &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: wire.MemoryPlaceID(c.Scope.ID)}}}
 			if utf8.RuneCountInString(c.Scope.ID) <= 80 {
@@ -615,7 +661,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 		entries = append(entries, entry)
 	}
 	start := 0
-	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, p.Space, a.Scopes, p.Query, p.Domain, p.Layers, entries})
+	fingerprint := digest([]any{env.ContractVersion, env.DatasetID, env.Scope, env.Topic, spaceID, a.Visibility, a.Scopes, p.Query, p.Domain, p.Layers, entries})
 	if p.After != "" {
 		version, offset, ok := strings.Cut(p.After, ":")
 		n, err := strconv.Atoi(offset)

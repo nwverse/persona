@@ -1601,7 +1601,7 @@ func TestHindsightNoRuleMirrorOrModelRoutes(t *testing.T) {
 	if len(manifest.Permissions.Hub) != 0 || len(manifest.Contributes.Connectors) != 0 || handlers["connector"] != nil {
 		t.Fatal("unexpected ledger access or connector")
 	}
-	for _, method := range []string{"models.read", "models.refresh"} {
+	for _, method := range []string{"models.read", "models.refresh", "reflect", "inspect", "mutate"} {
 		_, err := handlers["memory"](t.Context(), method, json.RawMessage(`{"contribution":"memory","contract_version":2}`))
 		if rpcErr, ok := err.(*ext.Error); !ok || rpcErr.Code != wire.ErrorCodeUnknownMethod {
 			t.Fatal("unexpected model method", method, err)
