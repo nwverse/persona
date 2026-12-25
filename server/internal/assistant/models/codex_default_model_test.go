@@ -160,7 +160,7 @@ func TestFinishModelManagedCodexDefaultFallback(t *testing.T) {
 						Models: []proto.ChannelModel{
 							{
 								Canonical: "vendor/claude-only",
-								Edges:     []proto.ChannelEdge{{Protocol: proto.ProtocolAnthropicMessages}},
+								Edges:     []proto.ChannelEdge{{Protocol: proto.ProtocolAnthropicMessages, Tier: proto.EdgeNative}},
 							},
 						},
 					}, nil); err != nil {
