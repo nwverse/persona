@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -44,7 +45,7 @@ func (n *Node) restoreUsageWindows(now time.Time) {
 		st.dirty = len(res.Accounts) != res.Count || res.Sanitized
 		if len(res.Accounts) != 0 {
 			st.accounts, st.at, st.scanRestored = res.Accounts, res.At, true
-			st.builtinAgyInferred = res.BuiltinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(st.accounts)
+			st.builtinAgyInferred = res.BuiltinAgyInferred && usagequota.HasBuiltinAgyNamedOrKeyedEntry(st.accounts)
 		}
 		st.mu.Unlock()
 	})

@@ -242,7 +242,8 @@ import type { VirtualRowSizeChange } from "../../chat/virtual/VirtualTranscriptR
 import type { VirtualTranscriptController, VirtualTranscriptRow } from "../../chat/virtual/types";
 import { useWidthBucket } from "../../chat/virtual/useWidthBucket";
 import { useFlowRowHeights } from "../../chat/virtual/use-flow-row-heights";
-import { chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "../../chat/virtual/anchors";
+import { useRowSwap, type RowSwap } from "../../chat/virtual/row-swap";
+import { anchorContentTop, chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "../../chat/virtual/anchors";
 import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../../lib/forward";
 import { pickParts } from "../../chat/picking-parts";
 import type { MessagePick } from "../../../lib/message-pick";
@@ -379,12 +380,14 @@ const READER_SCROLL_MS = 1_000;
 
 /** Transcript rows in normal flex flow: short conversations, and the fallback shown for the frame the virtualizer chunk
  *  is loading. */
-function TranscriptRowsFlow({ rows, scrollEl, preview, virtualRef }: {
+function TranscriptRowsFlow({ rows, scrollEl, preview, virtualRef, swap }: {
   rows: readonly VirtualTranscriptRow[];
   scrollEl: HTMLElement | null;
   preview: { heights: Map<string, number> };
   virtualRef: RefObject<VirtualTranscriptController | null>;
+  swap: RowSwap;
 }) {
+  useRowSwap(scrollEl, swap);
   // Suspense can replace the preview without rendering ActiveChatView again.
   useFlowRowHeights(scrollEl, preview.heights, virtualRef);
   return (
@@ -1747,6 +1750,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, []);
   const virtualRef = useRef<VirtualTranscriptController | null>(null);
   const widthBucket = useWidthBucket(scrollEl);
+  const rowSwap = useRef<RowSwap>({});
   const semanticAnchor = useRef<SemanticAnchor | null>(null);
   const decisionScroll = useRef<DecisionScroll>(null);
   const scrollWriter = useRef(createScrollWriterState(0));
@@ -3990,10 +3994,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         pinEnd();
       } else if (!historyRewritten && (prepended || (rowsChanged && savedAnchor && virtualRef.current))) {
         const anchorNow = semanticAnchor.current;
-        const restored = anchorNow?.sessionKey === sessionKey && restoreSemanticAnchor(el, anchorNow, {
-          offsetOfLine: (id) => virtualRef.current?.offsetOfLine(id),
-        }, (top) => setScrollTop(el, top));
-        if (!restored && prepended && prevHistory) setScrollTop(el, el.scrollTop + height - prevHistory.height);
+        const rows = { offsetOfLine: (id: string) => virtualRef.current?.offsetOfLine(id) };
+        // Known and not moved is where it belongs. The difference in height is for a row nobody can place.
+        const known = anchorNow?.sessionKey === sessionKey && anchorContentTop(el, anchorNow, rows) !== undefined;
+        if (known) restoreSemanticAnchor(el, anchorNow, rows, (top) => setScrollTop(el, top));
+        else if (prepended && prevHistory) setScrollTop(el, el.scrollTop + height - prevHistory.height);
       } else if (historyRewritten) {
         stopGlide();
         follow(true);
@@ -4917,6 +4922,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const sc = scroller.current;
     if (sc) setScrollTop(sc, top);
   }, [setScrollTop]);
+  // The window put the reading line back at its offset: that scroll is nobody's movement.
+  const keepAnchorsHere = useCallback(() => {
+    const top = scroller.current?.scrollTop ?? 0, reading = readingAnchor.current;
+    if (semanticAnchor.current) semanticAnchor.current.scrollTop = top;
+    if (reading) reading.contentTop = reading.offset + top;
+  }, []);
   // Hand only the last bounded preview to the window. Its module owns the persistent fold-aware cache.
   const preview = useMemo(() => ({ sessionKey, widthBucket, heights: new Map<string, number>() }), [sessionKey, widthBucket]);
   // as cindy's: gone once every step is done or a later message of the user's started another turn
@@ -5888,18 +5899,20 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                   manualBoundaryRowIndexRef.current = manualBoundaryRowKey
                     ? transcriptRows.findIndex((row) => row.key === manualBoundaryRowKey)
                     : -1;
-                  const flow = { scrollEl, preview, virtualRef };
+                  const flow = { scrollEl, preview, virtualRef, swap: rowSwap.current };
                   return transcriptRows.length >= VIRTUAL_TRANSCRIPT_MIN_ROWS ? (
                     <Suspense fallback={<ChatContext.Provider value={{ ...linesCtx, preparingWindow: true }}><TranscriptRowsFlow {...flow} rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
                       <VirtualTranscriptRows
                         rows={transcriptRows}
                         scroller={scrollEl}
+                        swap={rowSwap.current}
                         controllerRef={virtualRef}
                         revealLineId={revealLineId}
                         getReading={() => readingAnchor.current?.session === sessionKey && !atEnd.current && !touchScrolling.current
                           ? readingAnchor.current : null}
                         onRowSizeChange={onVirtualRowSize}
                         scrollToOffset={scrollVirtualTo}
+                        onReadingPlaced={keepAnchorsHere}
                         measurements={preview}
                         onRowsCommitted={captureVirtualAnchor}
                       />

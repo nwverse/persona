@@ -6,6 +6,40 @@ import { toast } from "../ui/atoms";
 
 export type LocateAvailability = "pending" | "present" | "hidden-by-filter" | "missing";
 
+export interface AgentsLocateMissInput {
+  /** Known target metadata from the store or displayed list, if any. */
+  target?: { hidden_by_directory?: boolean; hidden_in_agents?: boolean; archived?: boolean };
+  /** Target is a BotMux session excluded by the active BotMux-hide preference. */
+  botmuxExcluded: boolean;
+  /** Target's machine is excluded by an active machine dimension filter (and is not an in-flight launch). */
+  machineExcluded: boolean;
+  /** Any list filter is active (BotMux hide, dimension filter, quick filter, machine tab, local-only). */
+  anyFilter: boolean;
+  /** Target appears in the currently held session roster (`all` or `every`), meaning a filter or grouping hid it. */
+  inRoster: boolean;
+  /** Fresh list data has arrived (`useFullAgentSessions().loaded`). */
+  loaded: boolean;
+  /** Currently displaying a kept display snapshot rather than the fresh list. */
+  fromSnapshot: boolean;
+  /** Fresh list or required grouping module failed to load (`hubUnreachable`, `listError`, `agentRepos.error`). */
+  listFailed: boolean;
+  /** List is still showing a non-error loading note (e.g. pending to-dos, repo module, chat-list chunk). */
+  listPending: boolean;
+}
+
+/** Resolves what an Agents list should report for an explicit locate target that is not currently visible (#41657).
+ *  Returns `null` while waiting for fresh data or grouping inputs, `"hidden-by-filter"` when an active filter or
+ *  list rule excludes it, or `"missing"` when the fresh list has no row or failed to load. */
+export function resolveAgentsLocateMiss(input: AgentsLocateMissInput): "hidden-by-filter" | "missing" | null {
+  if (input.botmuxExcluded || input.machineExcluded) return "hidden-by-filter";
+  if (input.target && (input.target.hidden_by_directory || input.target.hidden_in_agents || input.target.archived)) {
+    return input.anyFilter ? "hidden-by-filter" : "missing";
+  }
+  if (input.listFailed) return input.inRoster ? "hidden-by-filter" : "missing";
+  if (!input.loaded || input.fromSnapshot || input.listPending) return null;
+  return input.anyFilter || input.inRoster ? "hidden-by-filter" : "missing";
+}
+
 export interface SidebarLocateContextValue {
   /** Active explicit locate request being tracked by this sidebar instance (null when idle). */
   request: SidebarLocateRequest | null;

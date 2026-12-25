@@ -25,7 +25,9 @@ import (
 type ChatAgent struct{ dir string }
 
 // chatAgentDir names, to the process that plays a stand-in, the folder it shares with the test: the messages it got (got,
-// a JSON string a line), how many prompts it was given (a file prompt-<n> each) and which ended (end-<n>).
+// a JSON string a line), how many prompts it was given (a file prompt-<n> each), incremental chunks (say-<n>-<k>),
+// which ended (end-<n>, holding what it says before that, an update of the protocol a line) and the environment Orca
+// started it with (env).
 const chatAgentDir = "PERSONA_ORCA_ISO_CHAT_AGENT"
 
 func init() {
@@ -70,6 +72,82 @@ func (a *ChatAgent) End(t *testing.T) {
 	a.touch(t, "end-"+strconv.Itoa(chatPrompts(a.dir)))
 }
 
+// Tool is a command the stand-in says it ran.
+type Tool struct{ Command, Output string }
+
+type chatContent struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type chatUpdate struct {
+	Kind    string         `json:"sessionUpdate"`
+	Tool    string         `json:"toolCallId,omitempty"`
+	Title   string         `json:"title,omitempty"`
+	Does    string         `json:"kind,omitempty"`
+	Status  string         `json:"status,omitempty"`
+	Input   *chatToolInput `json:"rawInput,omitempty"`
+	Content any            `json:"content,omitempty"`
+}
+
+type chatToolInput struct {
+	Command string `json:"command"`
+}
+
+type chatToolOutput struct {
+	Type    string      `json:"type"`
+	Content chatContent `json:"content"`
+}
+
+// Say sends one text chunk for the newest prompt's running turn without ending it.
+func (a *ChatAgent) Say(t *testing.T, text string) {
+	t.Helper()
+	n := strconv.Itoa(chatPrompts(a.dir))
+	existing, _ := filepath.Glob(filepath.Join(a.dir, "say-"+n+"-*"))
+	k := strconv.Itoa(len(existing) + 1)
+	line, err := json.Marshal(chatUpdate{Kind: "agent_message_chunk", Content: chatContent{Type: "text", Text: text}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(a.dir, "saytmp-"+n+"-"+k)
+	if err := os.WriteFile(tmp, append(line, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(a.dir, "say-"+n+"-"+k)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Reply ends the newest prompt's turn after the agent said that it ran tools and then text.
+func (a *ChatAgent) Reply(t *testing.T, text string, tools ...Tool) {
+	t.Helper()
+	n := strconv.Itoa(chatPrompts(a.dir))
+	var says []chatUpdate
+	for i, tool := range tools {
+		id := "call-" + n + "-" + strconv.Itoa(i)
+		says = append(says, chatUpdate{Kind: "tool_call", Tool: id, Title: tool.Command, Does: "execute", Status: "in_progress", Input: &chatToolInput{Command: tool.Command}},
+			chatUpdate{Kind: "tool_call_update", Tool: id, Status: "completed", Content: []chatToolOutput{{Type: "content", Content: chatContent{Type: "text", Text: tool.Output}}}})
+	}
+	if text != "" {
+		says = append(says, chatUpdate{Kind: "agent_message_chunk", Content: chatContent{Type: "text", Text: text}})
+	}
+	var lines strings.Builder
+	for _, u := range says {
+		line, err := json.Marshal(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines.Write(append(line, '\n'))
+	}
+	written := filepath.Join(a.dir, "saying-"+n)
+	if err := os.WriteFile(written, []byte(lines.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(written, filepath.Join(a.dir, "end-"+n)); err != nil { // whole, or not there yet
+		t.Fatal(err)
+	}
+}
+
 // Got are the messages the agent got, in order, a picture as "<image>".
 func (a *ChatAgent) Got() []string {
 	b, _ := os.ReadFile(filepath.Join(a.dir, "got"))
@@ -94,13 +172,16 @@ func playChatAgent(dir string) {
 		fmt.Println("omp/99.0.0")
 		return
 	}
+	_ = os.WriteFile(filepath.Join(dir, "env"), []byte(strings.Join(os.Environ(), "\x00")), 0o600)
 	var mu sync.Mutex
-	say := func(id json.RawMessage, key string, value any) {
-		line, _ := json.Marshal(orcarttest.Params{"jsonrpc": "2.0", "id": id, key: value})
+	put := func(message orcarttest.Params) {
+		message["jsonrpc"] = "2.0"
+		line, _ := json.Marshal(message)
 		mu.Lock()
 		defer mu.Unlock()
 		_, _ = os.Stdout.Write(append(line, '\n'))
 	}
+	say := func(id json.RawMessage, key string, value any) { put(orcarttest.Params{"id": id, key: value}) }
 	_, err := os.Stat(filepath.Join(dir, "steers"))
 	steering := orcarttest.Params{"steering": orcarttest.Params{"supported": err == nil}}
 	stop := func() {}
@@ -113,7 +194,8 @@ func playChatAgent(dir string) {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
 			Params struct {
-				Prompt []struct{ Type, Text string } `json:"prompt"`
+				SessionID string                        `json:"sessionId"`
+				Prompt    []struct{ Type, Text string } `json:"prompt"`
 			} `json:"params"`
 		}
 		if json.Unmarshal(line, &m) != nil || m.Method == "" {
@@ -149,14 +231,39 @@ func playChatAgent(dir string) {
 			ctx, cancel := context.WithCancel(context.Background())
 			stop = cancel
 			go func() {
+				emit := func(raw []byte) {
+					for line := range strings.Lines(string(raw)) {
+						line = strings.TrimSpace(line)
+						if line == "" {
+							continue
+						}
+						put(orcarttest.Params{"method": "session/update", "params": orcarttest.Params{"sessionId": m.Params.SessionID, "update": json.RawMessage(line)}})
+					}
+				}
+				sent := 0
+				flushChunks := func() {
+					for {
+						chunk, err := os.ReadFile(filepath.Join(dir, "say-"+strconv.Itoa(n)+"-"+strconv.Itoa(sent+1)))
+						if err != nil {
+							return
+						}
+						sent++
+						emit(chunk)
+					}
+				}
 				reason := "end_turn"
 				for ended := false; !ended; {
 					select {
 					case <-ctx.Done():
 						reason, ended = "cancelled", true
 					case <-time.After(20 * time.Millisecond):
-						_, err := os.Stat(filepath.Join(dir, "end-"+strconv.Itoa(n)))
-						ended = err == nil
+						flushChunks()
+						says, err := os.ReadFile(filepath.Join(dir, "end-"+strconv.Itoa(n)))
+						if err == nil {
+							flushChunks()
+							emit(says)
+							ended = true
+						}
 					}
 				}
 				say(m.ID, "result", orcarttest.Params{"stopReason": reason})

@@ -575,7 +575,7 @@ func (n *Node) discoverCodex() {
 		if n.codexDirBlocked(home) || n.codexTemporaryHome(home) || !n.codexHomeReadable(home, deadline) {
 			continue
 		}
-		if codexDaemonSocketGone(home) != nil {
+		if codexdaemon.SocketGone(home, nil) != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			err := n.healCodexDaemonSocket(ctx, home)
 			cancel()
@@ -584,8 +584,8 @@ func (n *Node) discoverCodex() {
 			}
 		}
 		socket := filepath.Join(home, "app-server-control", "app-server-control.sock")
-		// 0.163's socket is an alias to one in a shared private directory (codexSocketPath).
-		if p, err := codexSocketPath(socket); err != nil {
+		// 0.163's socket is an alias to one in a shared private directory (codexdaemon.SocketPath).
+		if p, err := codexdaemon.SocketPath(socket); err != nil {
 			continue
 		} else if st, err := os.Lstat(p); err == nil && st.Mode()&os.ModeSocket != 0 {
 			endpoint := "unix://" + socket
@@ -780,7 +780,7 @@ func heldTurnStalled(m quickMeta, path string, pass *codexListPass) bool {
 
 // codexSharedReadOnlyReason explains why a rollout held by a shared --listen app-server could not be joined live.
 func (n *Node) codexSharedReadOnlyReason(home, endpoint string) string {
-	if endpoint == codexhome.ControlEndpoint(home) && codexDaemonSocketGone(home) != nil {
+	if endpoint == codexhome.ControlEndpoint(home) && codexdaemon.SocketGone(home, nil) != nil {
 		return i18n.T(i18n.Default, "codex-history.shared_socket_gone")
 	}
 	diag := codexDiagNone

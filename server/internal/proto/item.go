@@ -416,6 +416,10 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// RuntimePlaceholder marks an assistant item Claude Code itself wrote without a model (message.model
+	// "<synthetic>"), such as the whole-reply "No response requested." sentinel. It is provenance, not a display
+	// instruction; older nodes omit it and older clients ignore it.
+	RuntimePlaceholder bool `json:"runtime_placeholder,omitempty"`
 	// TurnModel is the request for this reply alone, when it overrides the conversation choice.
 	TurnModel string `json:"turn_model,omitempty"`
 	// ModelSwitch is the model a switch of the model went to, on the notice Claude Code writes when it confirms one

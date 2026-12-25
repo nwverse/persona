@@ -133,7 +133,7 @@ func TestRapidModesValidationSessionRouting(t *testing.T) {
 	codexEfforts := append([]string{}, proto.CodexEffortLevels...)
 	rapid.Check(t, func(rt *rapid.T) {
 		effort := rapid.SampledFrom(append(append([]string{""}, proto.EffortLevels...), codexEfforts...)).Draw(rt, "effort")
-		procAgent := rapid.SampledFrom([]string{"", "claude", "codex", TraexAgent}).Draw(rt, "procAgent")
+		procAgent := rapid.SampledFrom([]string{"", "claude", "codex", traexAgent}).Draw(rt, "procAgent")
 		alive := rapid.Bool().Draw(rt, "alive")
 		found := rapid.Bool().Draw(rt, "found")
 		f := &fakeValidation{procAgent: procAgent, procAlive: alive, procFound: found}
@@ -147,7 +147,7 @@ func TestRapidModesValidationSessionRouting(t *testing.T) {
 			if err != nil {
 				rt.Fatalf("claude level %q rejected: %v", effort, err)
 			}
-		case codexFamily && found && alive && (procAgent == "codex" || procAgent == TraexAgent):
+		case codexFamily && found && alive && (procAgent == "codex" || procAgent == traexAgent):
 			if err != nil {
 				rt.Fatalf("live %s process should accept codex effort %q: %v", procAgent, effort, err)
 			}

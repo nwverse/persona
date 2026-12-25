@@ -813,11 +813,17 @@ func (c *Component) runHealthRecheckKey(ctx context.Context, machine, launcher, 
 		close(rc.done)
 		c.health.Mu.Unlock()
 	}()
+	started := time.Now()
 	if probeModel != "" {
 		rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher, probeModel)
 	} else {
 		rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher)
 	}
+	result := "bad"
+	if rc.got && rc.res.Ok {
+		result = "ok"
+	}
+	c.host.Logf("launcher recheck: %s on %s: %d ms, %s", launcher, machine, time.Since(started).Milliseconds(), result)
 	if rc.got && observed != nil {
 		rc.res.Observed = observed
 	}

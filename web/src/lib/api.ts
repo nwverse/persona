@@ -749,12 +749,12 @@ async function runSharedGet(key: string, entry: InFlightGet, path: string, init:
         const notModified = res.status === 304 && (allowNotModified || headers.has("If-None-Match"));
         // Some test hubs (and a few proxies) omit Content-Type. Read that body once: a JSON Hub refusal still counts,
         // while an empty or plain body is an edge interception rather than a credential rejection.
-        if (!notModified && !allowHtmlResponse && intercepted(res) && !edgeAuthStatus(res.status)) {
+        if (!notModified && !allowHtmlResponse && !edgeAuthStatus(res.status) && intercepted(res)) {
           throwIntercepted(method, path, res, owner, init.token);
         }
         const { text, readFailed } = await bodyText(res);
         const { data, isJson } = parseResponseBody(text);
-        if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
+        if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && intercepted(res, isJson)) {
           throwIntercepted(method, path, res, owner, init.token);
         }
         noteHubResponseRecovered(res, {
@@ -807,7 +807,7 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
   const notModified = res.status === 304 && (allowNotModified || headers.has("If-None-Match"));
   // The session visualization route is the one /api route whose own answer is a text/html fragment (#10321): its
   // callers opt out of the sign-in-page guard, which otherwise assumes the hub only ever answers /api with JSON.
-  if (!notModified && !allowHtmlResponse && intercepted(res) && !edgeAuthStatus(res.status)) {
+  if (!notModified && !allowHtmlResponse && !edgeAuthStatus(res.status) && intercepted(res)) {
     throwIntercepted(method, path, res, owner, init.token, isAuthContextCurrent);
   }
   if (binary && res.ok) {
@@ -817,7 +817,7 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
   }
   const { text, readFailed } = await bodyText(res);
   const { data, isJson } = parseResponseBody(text);
-  if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && !isJson && intercepted(res)) {
+  if (!notModified && !allowHtmlResponse && !readFailed && edgeAuthStatus(res.status) && intercepted(res, isJson)) {
     throwIntercepted(method, path, res, owner, init.token, isAuthContextCurrent);
   }
   noteHubResponseRecovered(res, { notModified, isJson, readFailed, allowHtmlResponse, owner, token: init.token, isAuthContextCurrent });
