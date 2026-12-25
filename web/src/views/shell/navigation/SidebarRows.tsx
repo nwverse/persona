@@ -1,7 +1,7 @@
 import { useRpgRoleIcons } from "../../../ui/RpgRoleIcon";
 // The sidebar's rows: Persona's main conversation, the pinned heading, a page's row, an agent's row and the personal
 // agents. Imports only SidebarParts among the sidebar's files.
-import { lazy, Suspense, createContext, memo, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode } from "react";
+import { lazy, Suspense, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode } from "react";
 import { formatList, t } from "../../../i18n";
 import { agentRoute, agentRowOpen, takeDraftAlong } from "../../../lib/agent-bot";
 import { awaitsReply, justFinished, sessionSource, sourceName } from "../../../lib/agent-groups";
@@ -61,7 +61,8 @@ import { AgentAvatar } from "../../agents/AgentAvatar";
 import { BotRow } from "../../agents/BotRow";
 import { useFolded } from "../../../lib/use-folded";
 import { ariaKeyshortcuts, formatChord } from "../../../lib/shortcuts";
-import { botRowKey, holdSidebarScroll } from "../../../lib/sidebar-api";
+import { botChatKey, botRowKey, holdSidebarScroll } from "../../../lib/sidebar-api";
+import { useSidebarLocateContext } from "../../../lib/sidebar-locate";
 import { PagedSessionList, usePagedListChunk } from "../../agents/paged-list";
 import { useAccountGroups } from "../../agents/account-groups";
 import { runtimeIdentity } from "../../../lib/runtime-list";
@@ -1387,22 +1388,33 @@ export const PersonalAgents = memo(function PersonalAgents(props: { reg: RegFn; 
 });
 
 function BoundedPersonalAgents({ reg, hover, activeKey, go }: { reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
+  const locateCtx = useSidebarLocateContext();
   const prefs = useAgentPrefs();
   const [rowMenu, setRowMenu] = useState<{ s: AgentSession; el: HTMLElement } | null>(null);
   const onMenu = useCallback((s: AgentSession, el: HTMLElement) => setRowMenu({ s, el }), []);
-  const [folded, toggle] = useFolded("personal-agents", false, { holds: activeKey.startsWith("a:") });
   const page = useSyncExternalStore(personalSessions.subscribe, personalSessions.getSnapshot, personalSessions.getSnapshot);
   const going = useGoingIds();
+  const visibleRows = useMemo(() => (page.loaded ? page.rows.filter((s) => !going.has(s.id)) : []), [page.loaded, page.rows, going]);
+  const hasRow = useCallback((key: string) => visibleRows.some((s) => agentRowOpen(s, key)), [visibleRows]);
+  const hasRowRef = useRef(hasRow);
+  hasRowRef.current = hasRow;
+  const registerFallback = locateCtx.registerFallback;
+  useEffect(() => registerFallback?.((key) => hasRowRef.current(key)), [registerFallback]);
+  const locateBotKey = locateCtx.request ? botChatKey(locateCtx.request.key) : null;
+  const locatingBot = Boolean(locateBotKey && hasRow(locateBotKey));
+  const [folded, toggle] = useFolded("personal-agents", false, { holds: activeKey.startsWith("a:") || locatingBot });
   const accounts = useAccountGroups();
-  if (!page.loaded || !page.rows.some((s) => !going.has(s.id))) return null;
+  if (!page.loaded || !visibleRows.length) return null;
+  const isOpen = (s: AgentSession) => agentRowOpen(s, locateBotKey ?? activeKey);
   return <Section top title={t("sidebar.personal_agents")} folded={folded} onToggle={toggle} right={<GroupCount n={page.total} label={t("sidebar.agent_count", { count: page.total })} />}>
-    {!folded && <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark}
+    {!folded && <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark} isOpen={isOpen} locating={locatingBot}
       renderRow={(s) => (going.has(s.id) ? null : <AgentRow s={s} reg={reg} hover={hover} active={agentRowOpen(s, activeKey)} go={go} pinned={prefs.pins.includes(s.id)} onMenu={onMenu} />)} />}
     {rowMenu && <Suspense fallback={null}><PersonalAgentMenu anchor={rowMenu.el} onClose={() => setRowMenu(null)} prefs={prefs} session={rowMenu.s} /></Suspense>}
   </Section>;
 }
 
 const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, activeKey, go }: { reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn }) {
+  const locateCtx = useSidebarLocateContext();
   const { sessions: listed, loaded, error } = useAgentList();
   // a row removed here leaves at once, before the hub's re-pull
   const going = useGoingIds();
@@ -1418,16 +1430,23 @@ const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, ac
     }
   };
   const prefs = useAgentPrefs();
-  const [folded, toggle] = useFolded("personal-agents", false, { holds: activeKey.startsWith("a:") });
   const [q, setQ] = useState("");
   const [searching, setSearching] = useState(false);
   const [all, setAll] = useState<Record<string, boolean>>({});
+  const groups = useMemo(() => (loaded && sessions.length ? arrangeSessions(sessions, prefs, q) : []), [loaded, sessions, prefs, q]);
+  const hasRow = useCallback((key: string) => groups.some((g) => g.sessions.some((s) => agentRowOpen(s, key))), [groups]);
+  const hasRowRef = useRef(hasRow);
+  hasRowRef.current = hasRow;
+  const registerFallback = locateCtx.registerFallback;
+  useEffect(() => registerFallback?.((key) => hasRowRef.current(key)), [registerFallback]);
+  const locateBotKey = locateCtx.request ? botChatKey(locateCtx.request.key) : null;
+  const locatingBot = Boolean(locateBotKey && hasRow(locateBotKey));
+  const [folded, toggle] = useFolded("personal-agents", false, { holds: activeKey.startsWith("a:") || locatingBot });
   const menu = useMenu();
   const [rowMenu, setRowMenu] = useState<{ s: AgentSession; el: HTMLElement } | null>(null);
   // the same function on every render, so the memoized rows skip a re-render
   const onRowMenu = useCallback((s: AgentSession, el: HTMLElement) => setRowMenu({ s, el }), []);
   if (!loaded || !sessions.length) return null;
-  const groups = arrangeSessions(sessions, prefs, q);
   const unread = totalUnread(sessions);
   const providers = [...new Set(sessions.map((s) => s.provider))];
   const filtered = !isDefaultView(prefs) || !!q;
@@ -1482,7 +1501,7 @@ const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, ac
       {loaded && !error && !groups.length && <p className={NOTE}>{t("sidebar.no_match")}</p>}
       {groups.map((g) => {
         const more = !q && !all[g.key] && g.key !== "pinned" && g.sessions.length > 5;
-        const isOpen = (s: AgentSession) => agentRowOpen(s, activeKey);
+        const isOpen = (s: AgentSession) => agentRowOpen(s, locateBotKey ?? activeKey);
         const rows = more ? firstAndCurrent(g.sessions, 5, isOpen) : g.sessions;
         const sec = sectionOf(g.key);
         return (
