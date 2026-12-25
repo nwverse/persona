@@ -322,7 +322,8 @@ const (
 	orcaCarriedHead = "[Conversation context carried over from an earlier agent in this chat."
 	orcaCarriedEnd  = "[End of prior conversation context."
 	orcaBriefHead   = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker." // orcahost.DispatchOf reads it on
-	orcaRoomHead    = "You are responding in the shared group "
+	orcaRoomHead    = `You are responding in the shared group "`
+	orcaRoomAs      = `" as "` // on the same line, between the room's name and the bot's
 	orcaRoomOwner   = "Original human instruction"
 )
 
@@ -341,11 +342,11 @@ var orcaPrompts = []struct {
 	{"Look around: find what is waiting on your owner", orcaScheduled},
 	{"Tidy-up: tidy your memory", orcaScheduled},
 	{"Orca: you were just created.", orcaNotice},
-	{"Orca restarted, so your previous reply was cut off ", orcaNotice},
+	{"Orca restarted, so your previous reply was cut off partway through. Before continuing, ", orcaNotice},
 	{"Orca restarted. Resume the original unfinished user task ", orcaNotice},
 	{"Continue where you left off. Retry with the same models ", orcaNotice}, // before 1.4.290 only the first sentence, which people type too
 	{"Your last turn ended without a written answer. Write the answer now ", orcaNotice},
-	{"Write one short acknowledgement for the person who messaged you in Slack. ", orcaNotice},
+	{"Write one short acknowledgement for the person who messaged you in Slack. Say what ", orcaNotice},
 }
 
 // orcaMailRule closes a mail.
@@ -745,7 +746,7 @@ func orcaOpenEnd(s string, at int) int {
 var orcaMarkRe = lazyre.New(`^(?:\[Orca: (?:your (?:MEMORY\.md|other chats|live work|items|topic files|owner just handed)|no other chats|you have no live work|you are in your first run|Items? \d|if you asked your owner|this (?:chat|message|conversation)|Worker status|\d+ messages, oldest first)` +
 	`|\[Orca rules update: |\[Your (?:SOUL\.md was updated; |MEMORY\.md changed outside|memory/ topic files changed outside)|\[The skills from your linked projects,|\[You have no skills from linked projects now;` +
 	`|\[Since your last message: \d|Idle (?:or stale )?items and their owning chats \(|<orca_context>|<orca-first-run>|The saved chat history below provides context for the new user message` +
-	`|──── From: .+\nSubject: |You are responding in the shared group "|Look around: find what is waiting on your owner|Tidy-up: tidy your memory|Orca: you were just created\.)`)
+	`|──── From: .+\nSubject: |You are responding in the shared group ".*" as "|Look around: find what is waiting on your owner|Tidy-up: tidy your memory|Orca: you were just created\.)`)
 
 // orcaMarks: s starts with something Orca marks.
 func orcaMarks(s string) bool {
@@ -777,11 +778,8 @@ func orcaMessages(s string) (orcaLine, bool) {
 	if strings.HasPrefix(head, orcaBriefHead) {
 		return orcaSays(OrcaInput{Text: s, From: FromSession}), true // its coordinator's task, with Orca's rules for workers
 	}
-	if strings.HasPrefix(head, orcaRoomHead) {
-		if line, ok := orcaRoom(after); ok {
-			return line, true
-		}
-		return orcaSays(OrcaInput{Text: s, Source: orcaNotice()}), true
+	if strings.HasPrefix(head, orcaRoomHead) && strings.Contains(head, orcaRoomAs) {
+		return orcaRoom(after) // one that does not read to its end is still marked (orcaMarks), so nobody's
 	}
 	if orcaCheckRe.MatchString(s) {
 		return orcaSays(OrcaInput{Text: s, Source: orcaNotice()}), true

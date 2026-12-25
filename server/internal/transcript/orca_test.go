@@ -141,11 +141,11 @@ func TestReadOrcaInput(t *testing.T) {
 		"older Orca, a prompt like its own": {text: "You have to review it.\n\n" + orcaRepoEvent + "\n" + orcaData("Where: example/notes"), want: "You have to review it.\n\nGitHub · pr opened\nWhere: example/notes", source: run},
 
 		// What makes an agent go on, in Orca's words.
-		"after a restart":  {text: orcaChats + "\n\nOrca restarted, so your previous reply was cut off in the middle. Go on.", want: "Orca restarted, so your previous reply was cut off in the middle. Go on.", source: note},
+		"after a restart":  {text: orcaChats + "\n\nOrca restarted, so your previous reply was cut off partway through. Before continuing, look around.", want: "Orca restarted, so your previous reply was cut off partway through. Before continuing, look around.", source: note},
 		"unfinished work":  {text: "Orca restarted. Resume the original unfinished user task and see what is done.", want: "Orca restarted. Resume the original unfinished user task and see what is done.", source: note},
 		"after a limit":    {text: "Continue where you left off. Retry with the same models as before.", want: "Continue where you left off. Retry with the same models as before.", source: note},
 		"no answer yet":    {text: "Your last turn ended without a written answer. Write the answer now or say that there is none.", want: "Your last turn ended without a written answer. Write the answer now or say that there is none.", source: note},
-		"an answer is due": {text: "Write one short acknowledgement for the person who messaged you in Slack. Use no tools.", want: "Write one short acknowledgement for the person who messaged you in Slack. Use no tools.", source: note},
+		"an answer is due": {text: "Write one short acknowledgement for the person who messaged you in Slack. Say what is pending.", want: "Write one short acknowledgement for the person who messaged you in Slack. Say what is pending.", source: note},
 
 		// Mail: the sender's name when there is one, the subject, the words; the command line's lines stay out.
 		"mail":         {text: orcaMailOf(orcaPeerAddr, "status", "Re: The notes", "They are ready.\n\nLine two.", orcaReply) + "\n\n" + orcaMailNote, want: "Re: The notes\n\nThey are ready.\n\nLine two.", from: FromSession},
@@ -262,9 +262,10 @@ func TestReadOrcaInputAsTyped(t *testing.T) {
 		"ends in a bracket":   "Use [this one]",
 		"mentions the marker": "Answer NO_REPLY when there is nothing.",
 		"many messages":       "You have 3 messages from me, read them.",
-		"after a restart":     "Orca restarted, so your previous reply is gone. Say it again?",
+		"after a restart":     "Orca restarted, so your previous reply was cut off halfway. Go on.",
 		"to go on":            "Continue where you left off.",
 		"about a room":        "You are responding in the shared group too often.",
+		"about a named room":  `You are responding in the shared group "Release room" too often.`,
 		"about a room's run":  "Why?\n\n" + orcaRoomRunOf("Write the brief.", "Green.") + "\n\nIt came twice.",
 	} {
 		if in, ok := ReadOrcaInput(text); ok || in.Text != text || in.From != "" || in.Source != nil {

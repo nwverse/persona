@@ -319,10 +319,12 @@ another agent's mail were the owner's words (they could even answer a pending de
 | In the text | What it becomes |
 | --- | --- |
 | Context in front: the bot's other chats, its open items, a changed memory file, results that came in meanwhile, the history of a chat another agent takes over | Taken off. A line that held nothing else is no item |
-| Context with no end mark: new rules, `SOUL.md` | Kept as written in front of the words, as a `<persona-context>` block the apps fold beside the bubble. When nothing says where it ends, the whole line is a notice of Orca's |
+| Context with no end mark: new rules, `SOUL.md` | Kept as written in front of the words, as a `<persona-context>` block the apps fold beside the bubble. When nothing says where it ends, the whole line is a notice of Orca's. So is one with the conversation of an earlier agent (since 1.4.290) that holds its end mark twice: its words are not set apart, and anyone could have written the other one |
 | A run Orca started: a schedule, an event, a wait that is over | `source.kind: "scheduled_task"`, the instructions as its text, with the event's data under them |
 | Mail from another agent | Its subject and words, `from` its sender (the word for another session when only an address is given), without the reply commands. Several mails in one line are several items |
-| An update of the bot's items, Orca's own prompts | `source.kind: "notice"`, titled Orca |
+| A worker's first message | As written, `from` another session: its coordinator's task behind Orca's rules for workers. The node knows a worker by it ("Mapping" above) |
+| An update of the bot's items, Orca's own prompts (a new bot's setup, going on after a restart or a usage limit) | `source.kind: "notice"`, titled Orca |
+| A message in a group room | The message without what was said there before: the owner's as theirs, an automation's as a run's, and `from` the bot that asked this one to take a turn, whoever wrote the words first |
 | A chat app's message (Slack, Telegram, Lark…) | The words between its markers: the owner's own as typed by them, anyone else's `from` that person |
 
 Two rules decide every doubt. Nothing the owner typed is hidden: an envelope that does not read to its end stays as written. And nothing anyone else wrote is the owner's: a line is theirs only when all of
