@@ -180,14 +180,18 @@ func newModelOrca(t testing.TB) *modelOrca {
 // change draws one thing that happens to the bots at now. What a bot does to its items moves one of its chats, as in
 // Orca; what the owner does with one that waited on them moves none.
 func (m *modelOrca) change(t *rapid.T, now int) {
-	if len(m.bots) == 0 || len(m.bots) < 4 && rapid.IntRange(0, 7).Draw(t, "another bot") == 0 {
+	if len(m.bots) == 0 || len(m.bots) < 3 && rapid.IntRange(0, 11).Draw(t, "another bot") == 0 {
 		b := &modelBot{id: fmt.Sprintf("b%d", now), agent: rapid.SampledFrom([]string{"claude", "codex", "antigravity"}).Draw(t, "agent")}
 		m.bots = append(m.bots, b)
 		return
 	}
 	at := rapid.IntRange(0, len(m.bots)-1).Draw(t, "bot")
 	b := m.bots[at]
-	switch what := rapid.SampledFrom([]string{"open its chat", "reply", "reply", "state", "state", "run", "item", "item", "pause", "gone"}).Draw(t, "what"); what {
+	what := []string{"reply", "reply", "reply", "reply", "item", "item", "item", "state", "state", "open its chat", "run", "pause", "gone"}
+	if b.home == nil {
+		what = append(what, "open its chat", "open its chat", "open its chat", "open its chat") // little happens before
+	}
+	switch rapid.SampledFrom(what).Draw(t, "what") {
 	case "gone":
 		m.bots = slices.Delete(m.bots, at, at+1)
 	case "pause":
@@ -202,7 +206,7 @@ func (m *modelOrca) change(t *rapid.T, now int) {
 	case "reply":
 		if b.home != nil {
 			b.home.listed, b.home.moved = true, now
-			b.home.said = append(b.home.said, rapid.SampledFrom([]string{"NO_REPLY", "NO_REPLY", "Done.", "Looking."}).Draw(t, "words"))
+			b.home.said = append(b.home.said, rapid.SampledFrom([]string{"NO_REPLY", "NO_REPLY", "Done.", "Looking.", "All green."}).Draw(t, "words"))
 		}
 	case "state":
 		if chats := b.folder(); len(chats) > 0 {
@@ -214,10 +218,10 @@ func (m *modelOrca) change(t *rapid.T, now int) {
 		if len(chats) == 0 {
 			return
 		}
-		status := rapid.SampledFrom([]string{"planned", "working", "waiting", "needs_you", "needs_you", "done", "canceled"}).Draw(t, "status")
+		status := rapid.SampledFrom([]string{"planned", "working", "waiting", "needs_you", "needs_you", "needs_you", "done", "done", "canceled"}).Draw(t, "status")
 		later := status == "needs_you" && rapid.IntRange(0, 3).Draw(t, "put off") == 0
 		question := rapid.SampledFrom([]string{"", fmt.Sprintf("Question %d?", now)}).Draw(t, "question")
-		if len(b.items) < 3 {
+		if len(b.items) == 0 || len(b.items) < 3 && rapid.Bool().Draw(t, "another item") {
 			b.items = slices.Insert(b.items, 0, modelItem{uid: fmt.Sprintf("i%d", now), status: status, question: question, later: later})
 		} else {
 			i := rapid.IntRange(0, len(b.items)-1).Draw(t, "which")
@@ -330,8 +334,8 @@ func TestRapidBotRosterAgreesWithItsOrca(t *testing.T) {
 		}
 		var kept BotRoster // the node's own, which remembers
 		now := 100
-		for range rapid.IntRange(1, 6).Draw(t, "looks") {
-			for range rapid.IntRange(0, 4).Draw(t, "changes") {
+		for range rapid.IntRange(1, 15).Draw(t, "looks") {
+			for range rapid.IntRange(0, 3).Draw(t, "changes") {
 				now++
 				m.change(t, now)
 			}
