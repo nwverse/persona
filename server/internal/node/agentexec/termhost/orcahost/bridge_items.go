@@ -133,8 +133,11 @@ func (j *chatJournal) page(ctx context.Context, p orcaItemsParams) (*itemsPage, 
 }
 
 func (j *chatJournal) answer(items []proto.Item, to int64) *itemsPage {
-	return &itemsPage{Items: items, History: "orca:" + j.epoch, ToSeq: int(to)}
+	return &itemsPage{Items: items, History: j.history(), ToSeq: int(to)}
 }
+
+// history is the journal's epoch as pages name it.
+func (j *chatJournal) history() string { return "orca:" + j.epoch + itemsVersion }
 
 // ---- back from a place ----
 
