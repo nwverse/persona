@@ -66,6 +66,14 @@ type sessionDigest struct {
 	attentionReason string
 }
 
+// RunInputsDigestOf adapts a reader returning a caller-defined struct into a RunDigest re-check closure.
+func RunInputsDigestOf[R any](read func(context.Context) R, parts func(R) (map[[2]string]proto.Session, map[string]bool, map[[2]string][]proto.Interaction)) func(context.Context) RunDigest {
+	return func(ctx context.Context) RunDigest {
+		sessions, failed, cards := parts(read(ctx))
+		return RunInputsDigest(ctx, sessions, failed, cards)
+	}
+}
+
 // RunInputsDigest extracts only the session fields that affect list projection output.
 // For Core task list reads (WithTaskListDigest), high-frequency working fields such as
 // LastText, Activity, UpdatedAt (while actively running), transcript Rev, and token counts
