@@ -11,7 +11,7 @@ export interface AutoComputer {
   recommendations: PlacementRecommendation[] | undefined;
   /** The hub's best computer, "" for none. */
   best: string;
-  /** The one Auto runs on: `stayOn` while it can run the engine, else the best. */
+  /** The one Auto runs on: `stayOn` while it is online, else the best. */
   target: string;
 }
 
@@ -23,7 +23,8 @@ export function useAutoComputer({ enabled, launcher, headers, scope, online, sta
   /** Whose computers these are (the account and the manager): an answer for another scope is never shown. */
   scope: string;
   online: readonly { id: string }[];
-  /** The computer whose model was picked by hand: a less busy one elsewhere is no reason to leave it. */
+  /** The computer a model or folder was picked on by hand, or that a start was sent to. Leaving it would clear that, so
+   *  Auto does not, however late the hub answers and whatever it says of that computer since. */
   stayOn: string;
 }): AutoComputer {
   const request = useMemo(() => (launcher === undefined ? null : { launcher }), [launcher]);
@@ -36,6 +37,5 @@ export function useAutoComputer({ enabled, launcher, headers, scope, online, sta
   const recommendations = state.data?.recommendations;
   const known = (id: string | undefined) => (id && online.some((m) => m.id === id) ? id : "");
   const best = known(state.data?.auto_machine_id);
-  const stays = Boolean(stayOn && recommendations?.some((r) => r.machine_id === stayOn && r.eligible));
-  return { state, recommendations, best, target: (stays && known(stayOn)) || best };
+  return { state, recommendations, best, target: known(stayOn) || best };
 }

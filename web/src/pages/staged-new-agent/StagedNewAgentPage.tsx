@@ -245,6 +245,7 @@ export function StagedNewAgentPage({
   useEffect(() => () => clearTimeout(typing.current), []);
 
   const typeCwd = (text: string) => {
+    holdAuto();
     pickCwd(text);
     setFolderView("browse");
     clearTimeout(typing.current);
@@ -262,6 +263,7 @@ export function StagedNewAgentPage({
   const navigateFolder = (dir: string) => {
     clearTimeout(typing.current);
     const next = windowsMachine ? normalizeWindowsFolder(dir) : dir;
+    holdAuto();
     pickCwd(next);
     setBrowse(next);
     setDrivesView(false);
@@ -314,12 +316,17 @@ export function StagedNewAgentPage({
     askedLauncher.current = (explicitRoute ? agySpecAccount(executionRoute) : unified && launcher) || newAgentLauncher;
   }
   const [autoStaysOn, setAutoStaysOn] = useState("");
+  /** The computer was changed by the person, not by Auto (choosing Auto, or the link to its computer, is the person's). */
+  const changedByHand = useRef(false);
+  /** Something was chosen for this computer: Auto, whose answer can take seconds, no longer leaves it. */
+  const holdAuto = () => { if (autoMachine) setAutoStaysOn(mid); };
   const { state: dispatchState, recommendations: dispatchRecs, best: bestMachineId, target: autoTargetId } = useAutoComputer({
     enabled: active && !none, launcher: askedLauncher.current, headers: dispatchHeaders, scope: `${credential}|${purposeManager ?? ""}`,
     online, stayOn: autoMachine && autoStaysOn === mid ? mid : "",
   });
 
   const setMid = (next: string) => {
+    changedByHand.current = true;
     if (next === AUTO_MACHINE) {
       autoMachineRef.current = true;
       setAutoMachine(true);
@@ -588,6 +595,8 @@ export function StagedNewAgentPage({
 
   useLayoutEffect(() => {
     if (active && autoMachine && autoTargetId && !workspace && !preset?.workspace && !preset?.machineId && !presetCwd.current && autoTargetId !== mid) {
+      changedByHand.current = false;
+      if (autoStaysOn === mid) setAutoStaysOn(autoTargetId); // the pick went along: no further move takes it away
       setRawMid(autoTargetId);
     }
   }, [active, autoMachine, autoTargetId, mid, workspace, preset]);
@@ -632,7 +641,7 @@ export function StagedNewAgentPage({
     const prior = hostCarry.current ?? choiceNow.current;
     const effectivePrior = prior.launcher || prior.channel ? prior : { ...prior, launcher: previousLauncher.current };
     // Auto leaving a computer before anything was picked opens the next one as it opens by itself: no account to ask about
-    const agyLeft = usesAgyAccount(effectivePrior) && (usesAgyAccount(prior) || !autoMachineRef.current);
+    const agyLeft = usesAgyAccount(effectivePrior) && (usesAgyAccount(prior) || changedByHand.current);
     const carry = before && before !== mid ? (carrying.current ?? (agyLeft ? effectivePrior : touched.current ? prior : null)) : null;
     if (carry && usesAgyAccount(carry)) {
       setAccountIntent({ intent: "switch-account", launcher: "agy", model: carry.model });
@@ -847,7 +856,7 @@ export function StagedNewAgentPage({
 
   const pickModel = (c: ModelChoice, tierPreset: PickerTier | null = null) => {
     touched.current = true;
-    if (autoMachine) setAutoStaysOn(mid);
+    holdAuto();
     carrying.current = null;
     hostCarry.current = null;
     setHelpFor("");
@@ -1321,6 +1330,7 @@ export function StagedNewAgentPage({
     if (workspace && (workspace.owner !== credentialOwner()
       || workspace.manager !== (getState().machines.find((m) => m.id === mid)?.manager || defaultManager()))) return;
     submitted.current = true;
+    holdAuto();
     const controller = new AbortController();
     preparation.current = controller;
     const owner = credentialOwner();

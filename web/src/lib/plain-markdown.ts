@@ -8,8 +8,11 @@ const HELD = /(\d+)/g;
 // emphasis. Held before any markup cleanup so names such as ~/a~~b~~c or __init__.py survive untouched.
 const LITERAL_TOKEN = /[A-Za-z0-9_.~-]+(?:\/[A-Za-z0-9_.~-]+)+|[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,8}/g;
 const WORD_CHAR = /[\w]/;
+const TAG = /<\/?[a-zA-Z][^<>]*>/g;
+/** HTML's own tags alone: `List<String>` and `<me@example.com>` are words. */
+const HTML_TAG = /<\/?(?:a|b|blockquote|br|code|details|div|em|h[1-6]|hr|i|img|kbd|li|mark|ol|p|pre|s|small|span|strong|sub|summary|sup|table|tbody|td|th|thead|tr|u|ul)(?:[\s/][^<>]*)?>/g;
 
-function plainLine(line: string): string {
+function plainLine(line: string, tags = TAG): string {
   const held: string[] = [];
   const hold = (s: string) => `${held.push(s) - 1}`;
   return line
@@ -37,14 +40,15 @@ function plainLine(line: string): string {
       const after = str[offset + run.length] ?? "";
       return WORD_CHAR.test(before) && WORD_CHAR.test(after) ? run : "";
     })
-    .replace(/<\/?[a-zA-Z][^<>]*>/g, "")
+    .replace(tags, "")
     .replace(/\\([!-/:-@[-`{-~])/g, "$1")
     .replace(HELD, (_, n: string) => held[+n]);
 }
 
-/** md's lines as plain text, blank ones, rules and a table's delimiter row dropped. `lists` keeps what the lines say by
- *  themselves: an item's number or a bullet, and fenced code as written. Stops once it has `limit` characters. */
-function plainLines(md: string | undefined, lists: boolean, limit = Infinity): string[] {
+/** md's lines as plain text, blank ones, rules and a table's delimiter row dropped. `whole` keeps what the lines say by
+ *  themselves: an item's number, bullet or box, fenced code as written, and words in angle brackets. Stops once it has
+ *  `limit` characters, and reads no more than that of one line (cleaning a long one costs its length squared). */
+function plainLines(md: string | undefined, whole: boolean, limit = Infinity): string[] {
   const lines: string[] = [];
   let fenced = false;
   let length = 0;
@@ -55,11 +59,16 @@ function plainLines(md: string | undefined, lists: boolean, limit = Infinity): s
   };
   for (let line of (md ?? "").split("\n")) {
     if (length >= limit) break;
+    if (whole) line = line.replace(/^(?:\s*>)+\s?/, "");
+    if (line.length > limit) {
+      line = line.slice(0, limit).replace(/[*_~`]+$/, ""); // half a mark is none
+      length = limit; // what follows the cut is not shown as if it came next
+    }
     if (/^\s*(?:`{3,}|~{3,})/.test(line)) { // a fence: its code stays
       fenced = !fenced;
       continue;
     }
-    if (lists && fenced) {
+    if (whole && fenced) {
       add(line.trim());
       continue;
     }
@@ -69,11 +78,11 @@ function plainLines(md: string | undefined, lists: boolean, limit = Infinity): s
       .replace(/^(?:\s*>)+\s?/, "")
       .replace(/^\s*#{1,6}\s+/, "")
       .replace(/\s+#+\s*$/, "");
-    const item = /^\s*([-*+]|\d{1,9}[.)])\s+(?:\[[ xX]\]\s+)?/.exec(line);
+    const item = /^\s*([-*+]|\d{1,9}[.)])\s+(?:\[([ xX])\]\s+)?/.exec(line);
     if (item) line = line.slice(item[0].length);
     if (/^\s*\|/.test(line)) line = line.replace(/^\s*\|/, "").replace(/\|\s*$/, "").replace(/\s*\|\s*/g, " · ");
-    line = plainLine(line).replace(/\s+/g, " ").trim();
-    add(lists && item && line ? `${/\d/.test(item[1]) ? item[1] : "•"} ${line}` : line);
+    line = plainLine(line, whole ? HTML_TAG : TAG).replace(/\s+/g, " ").trim();
+    add(whole && item && line ? `${item[2] ? (item[2] === " " ? "☐" : "☑") : /\d/.test(item[1]) ? item[1] : "•"} ${line}` : line);
   }
   return lines;
 }

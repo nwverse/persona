@@ -551,6 +551,32 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     }
   });
 
+  it("keeps the computer of a start on its way when the hub's answer about Auto comes late (#41717)", async () => {
+    state.placements = makeSnapshot([makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+      [AGENTS_LAUNCH_MACHINE, "pinned"], [AGENTS_LAUNCH_WORKSPACE, "pinned"], [AGENTS_LAUNCH_WORKTREE, "pinned"],
+    ])]);
+    const reply = globalThis.fetch;
+    let answer!: (r: Response) => void, added!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/assistant/placement/recommend")) return new Promise<Response>((r) => { answer = r; });
+      if (url.endsWith("/worktree/add")) return new Promise<Response>((r) => { added = r; });
+      return reply(input, init);
+    }));
+    localStorage.setItem("draft:new-agent", "Start here");
+    await act(async () => root.render(<StagedNewAgentPage open onClose={() => {}} />));
+    await act(async () => { await new Promise((r) => setTimeout(r, 450)); }); // the folder's repository is looked up
+    await flush();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-worktree-pill"]')!.click());
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-start"]')!.click());
+    answer(json({ auto_machine_id: "server", recommendations: [{ machine_id: "server", name: "Build Server", eligible: true, summary: "" }] }));
+    await flush();
+    expect(q('[data-testid="new-agent-machine-trigger"]')?.textContent).toContain("MacBook");
+    added(json({ path: "/Users/me/code/wt" }));
+    await flush();
+    expect(launched).toMatchObject([{ machineId: "mac", cwd: "/Users/me/code/wt", text: "Start here" }]);
+  });
+
   it("silences healthy machine recommendations, moves headroom into trigger tooltip, and shows frameless notices only for actionable/error states", async () => {
     let dispatchMode: "healthy" | "fallback" | "none" | "error" = "healthy";
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

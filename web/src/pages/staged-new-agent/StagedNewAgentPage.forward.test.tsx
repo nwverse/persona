@@ -56,11 +56,15 @@ let ownDefault: Record<string, string>;
 let recommended: (string | undefined)[];
 /** The least busy computer for a launcher, where it is not the first of ORDER that has it. */
 let bestFor: Record<string, string>;
+/** Computers the hub rules out whatever they start: no memory left. */
+let full: string[];
+/** Holds the hub's answers about Auto back until it is called. */
+let answer: Promise<void> | undefined;
 
 /** As the hub: the least busy computer that has the launcher; without one, by the background tasks' own (Claude Code). */
 function recommend(launcher: string | undefined) {
   recommended.push(launcher);
-  const able = (id: string) => (offers[id] ?? []).includes(launcher || "claude");
+  const able = (id: string) => !full.includes(id) && (offers[id] ?? []).includes(launcher || "claude");
   return {
     complete: true, machines: [], hub_fallback: false, auto_machine_id: bestFor[launcher ?? ""] ?? ORDER.find(able) ?? "",
     recommendations: ORDER.map((id) => ({ machine_id: id, name: state.machines.find((m) => m.id === id)?.name ?? id, eligible: able(id), summary: able(id) ? "free" : "launcher missing" })),
@@ -91,6 +95,16 @@ const chooseComputer = async (id: string) => {
   await flush();
 };
 let opened = 0;
+/** Picks a model in the pill's panel by its row's key. */
+const pickModel = async (row: string) => {
+  act(() => q<HTMLButtonElement>("[data-testid=new-agent-model] [data-model-pill]")!.click());
+  await flush();
+  act(() => q<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click());
+  await flush();
+  for (const group of document.body.querySelectorAll<HTMLButtonElement>('[data-panel-launcher][aria-expanded="false"]')) act(() => group.click());
+  act(() => [...document.body.querySelectorAll<HTMLElement>("[data-panel-row]")].find((r) => r.dataset.panelRow === row)!.click());
+  await flush();
+};
 /** Opens the page as the app does: a page of its own for every "New agent". */
 const open = async (preset: NewAgentPreset | null = null) => {
   opened++;
@@ -108,6 +122,8 @@ beforeEach(() => {
   ownDefault = {};
   recommended = [];
   bestFor = {};
+  full = [];
+  answer = undefined;
   launched.length = 0;
   localStorage.clear();
   localStorage.setItem("new.machine", "tower");
@@ -116,7 +132,10 @@ beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     if (url.includes("/assistant/machine-resources")) return json(recommend(undefined));
-    if (url.includes("/assistant/placement/recommend")) return json(recommend(JSON.parse(String(init?.body)).launcher));
+    if (url.includes("/assistant/placement/recommend")) {
+      await answer;
+      return json(recommend(JSON.parse(String(init?.body)).launcher));
+    }
     if (url.includes("/model-config/purposes/")) return json({ purpose: { id: "agent.new", effective: { provider: `launcher.${follows}` } }, providers: [] });
     if (url.includes("/execution/catalog")) return json(null);
     if (url.includes("/execution/validate")) return json({ spec: JSON.parse(String(init?.body)).spec, level: "allowed", recommended: true });
@@ -174,17 +193,11 @@ describe("the computer Auto picks", () => {
     bestFor = { codex: "studio" };
   };
 
-  it("stays the one whose model was picked by hand while that can run it", async () => {
+  it("stays the one whose model was picked by hand", async () => {
     codexAlsoOnStudio();
     await open();
     expect(computer()).toContain("Tower");
-    act(() => q<HTMLButtonElement>("[data-testid=new-agent-model] [data-model-pill]")!.click());
-    await flush();
-    act(() => q<HTMLButtonElement>('[data-panel-view="models"] [data-panel-view-toggle]')?.click());
-    await flush();
-    for (const group of document.body.querySelectorAll<HTMLButtonElement>('[data-panel-launcher][aria-expanded="false"]')) act(() => group.click());
-    act(() => [...document.body.querySelectorAll<HTMLElement>("[data-panel-row]")].find((r) => r.dataset.panelRow === "model:codex\ngpt-example")!.click());
-    await flush();
+    await pickModel("model:codex\ngpt-example");
     expect(recommended.at(-1)).toBe("codex");
     expect(computer()).toContain("Tower");
     expect(engine()).toBe("codex");
@@ -194,6 +207,37 @@ describe("the computer Auto picks", () => {
     await chooseComputer("auto");
     expect(computer()).toContain("Studio");
     expect(engine()).toBe("codex");
+  });
+
+  it("keeps a pick whatever the hub says of its computer since", async () => {
+    follows = "claude";
+    offers = { tower: ["claude", "agy"], mini: ["claude"], studio: ["claude", "agy"] };
+    await open();
+    expect(computer()).toContain("Tower");
+    full = ["tower"];
+    await pickModel("model:agy\nexample-pro");
+    expect(recommended.at(-1)).toBe("agy");
+    expect(computer()).toContain("Tower");
+    expect(engine()).toBe("agy");
+    expect(q('[data-blocker-code="account_required"]')).toBeNull();
+  });
+
+  it("does not move under a folder chosen before the hub answered", async () => {
+    let release!: () => void;
+    answer = new Promise((r) => { release = r; });
+    await open();
+    expect(computer()).toBe("Tower");
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-folder-trigger"]')!.click());
+    const folder = q<HTMLInputElement>('[data-testid="new-agent-folder-popover"] input')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(folder, "/home/me/other");
+      folder.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    release();
+    await flush();
+    expect(recommended).toEqual(["agy"]);
+    expect(computer()).toContain("Tower");
+    expect(q('[data-testid="new-agent-folder-trigger"]')?.textContent).toContain("other");
   });
 
   it("is left for the one a recent setup names, on this computer too", async () => {
@@ -225,6 +269,20 @@ describe("changing the computer after Antigravity", () => {
     await chooseComputer("studio");
     expect(q('[data-blocker-code="account_required"]')).not.toBeNull();
     expect(panel()).not.toBeNull();
+  });
+
+  it("asks too when the link to Auto's computer is what changed it", async () => {
+    offers.mini = ["claude"];
+    offers.tower = ["claude", "agy"];
+    full = ["tower"];
+    await open();
+    expect(computer()).toContain("Studio");
+    expect(q('[data-blocker-code="account_required"]')).toBeNull(); // Auto's own move
+    await open({ machineId: "tower" });
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
+    await flush();
+    expect(computer()).toContain("Studio");
+    expect(q('[data-blocker-code="account_required"]')).not.toBeNull();
   });
 
   it("says its own default is used where that is another engine", async () => {
@@ -277,6 +335,19 @@ describe("a forward", () => {
     localStorage.setItem(DRAFT, "Old draft");
     await open({ forwards: [forward()], prompt: "Look into this" });
     expect(box().value.trim()).toBe("Look into this");
+    // nobody typed those words: left or sent, they are in no later message
+    expect(localStorage.getItem(DRAFT)).toBe("Old draft");
+    await open({ forwards: [forward()], prompt: "Look into this" });
+    act(() => send().click());
+    await open();
+    expect(box().value).toBe("Old draft");
+  });
+
+  it("keeps the words it comes with once they were changed", async () => {
+    await open({ forwards: [forward()], prompt: "Look into this" });
+    type("Look into this today");
+    await open();
+    expect(box().value).toBe("Look into this today");
   });
 
   it("reads as text over the box, and stays in view while there is no computer", async () => {
