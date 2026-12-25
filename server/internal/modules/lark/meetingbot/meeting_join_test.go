@@ -707,6 +707,28 @@ func TestWaitingJoinRefusedLaterTellsTheOwner(t *testing.T) {
 	}
 }
 
+// A meeting that starts with AI Summary off ends the wait with that reason, and the owner reads it in the bot's chat.
+func TestWaitingJoinTellsTheOwnerAISummaryIsOff(t *testing.T) {
+	feishu := newJoinFeishu(t)
+	feishu.joinErrFn = func(call int) int {
+		if call == 1 {
+			return 121014
+		}
+		return 121027
+	}
+	host := newJoinHost(t, feishu.fakeFeishuServer, newFakeCapturePort(true), t.Context())
+	svc := joinService(t, host)
+	out, _ := svc.JoinByNumber(t.Context(), larkmeetingwire.LarkMeetingJoinRequest{MeetingNo: "123456789"})
+	waitUntil(t, "the owner told", func() bool { return len(feishu.ownerTexts()) == 1 })
+	st, _ := svc.JoinStatus(t.Context(), out.RecordingID)
+	if st.State != larkmeetingwire.LarkMeetingJoinStateFailed || st.Reason != larkmeetingwire.LarkMeetingJoinReasonAiSummaryOff || !st.Retryable {
+		t.Fatalf("status = %+v, want failed ai_summary_off, retryable", st)
+	}
+	if text := feishu.ownerTexts()[0]; !strings.Contains(text, "turn on AI Summary") {
+		t.Fatalf("the owner's message = %s, want what to ask the host for", text)
+	}
+}
+
 func TestWaitingJoinGivesUpWhenTheEventEnds(t *testing.T) {
 	feishu := newJoinFeishu(t)
 	feishu.joinErrCode, feishu.joinErrMsg = 121014, "meeting not started"

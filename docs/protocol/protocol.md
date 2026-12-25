@@ -9077,7 +9077,8 @@ two devices) share one wait. While the bot is in that meeting, the answer is its
 
 **Waiting.** A meeting that has not started is tried again every minute. Each time Feishu asks to slow down the wait
 doubles, up to 16 minutes. It goes on until the event ends, or for 2 hours for a typed number. It ends `failed` on any
-refusal Feishu names for good, on Feishu's internal error or invalid parameters (121001, 121002), or after 10 tries in a
+other refusal the table above names (also one the host can lift during the meeting, such as 121016 or 121027: the owner
+is told what to ask for and sends the join again), on Feishu's internal error or invalid parameters (121001, 121002), or after 10 tries in a
 row that fail for no named reason. The wait is kept in the manager's settings (`bots.feishu.meeting_joins`, its
 password sealed with the manager's key, which a key rotation re-seals), with the owner who asked, and goes on after a
 restart. It is dropped without a word to anyone:
