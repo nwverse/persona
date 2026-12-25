@@ -422,14 +422,22 @@ func TestPresentationReadStatuses(t *testing.T) {
 		spec := widePresentationSpec(presTestVersion)
 		s, _ := presentationTestStore(t, spec)
 		at := time.Date(2026, 12, 22, 11, 0, 0, 0, time.UTC)
-		rows := widePresentationRows(20)
+		rows := widePresentationRows(40)
+		// The wire table accepts at most eight columns. Keep the fact snapshot
+		// below its 96 KiB record cap while long-cell rows exceed the 32 KiB
+		// ContextView cap for the eight-column projection.
+		for i := range rows {
+			for j := 9; j <= 15; j++ {
+				delete(rows[i].Values, okrwire.FactColumnID("col-"+itoaTest(j)))
+			}
+		}
 		req := presentationIngestRequest(0, "artifact-wide", at)
 		req.Structured.Rows = rows
 		if _, err := s.ingestArtifact(ctx, req); err != nil {
 			t.Fatal(err)
 		}
 		in := okrwire.PresentationSpec{SchemaVersion: presTestVersion, Kind: okrwire.PresentationTable}
-		for _, column := range spec.Columns {
+		for _, column := range spec.Columns[:8] {
 			in.Columns = append(in.Columns, okrwire.PresentationColumnRef{ID: column.ID})
 		}
 		if _, err := s.writePresentation(ctx, okrPresentationWrite{

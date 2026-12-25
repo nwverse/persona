@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/agents"
@@ -14,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/orcart/journalwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // acceptedResult is agentbot.send's {"accepted":true} receipt (agents.BotSendReceipt).
@@ -28,7 +28,7 @@ type acceptedResult struct {
 func HandleAgentBot(ctx context.Context, method string, raw json.RawMessage, orcaClient func() *Runtime) (any, error) {
 	switch method {
 	case "agentbot.roster":
-		return agentBotRoster(ctx, orcaClient())
+		return new(BotRoster).Read(ctx, orcaClient(), nil) // the node's own answer remembers and names sessions (roster.go)
 	case "agentbot.items":
 		var req struct {
 			BotID    string                 `json:"bot_id"`
@@ -117,55 +117,6 @@ func agentBotHome(ctx context.Context, c *orcart.Client, botID string) (string, 
 		return "", agentBotRPCError("not_found", "bot has no open Home Chat")
 	}
 	return string(home), nil
-}
-
-// agentBotRoster lists the computer's bots (bots.roster) with each one's open Home Chat (bots.chats), home folder (the
-// worktree its Home Chat runs in, worktree.ps) and open items (bots.items.list). Orca not running is no bots, not a
-// failure; an Orca that has no bots (an older one) lists none. A bot whose chats or items cannot be read is listed
-// without them.
-func agentBotRoster(ctx context.Context, c *orcart.Client) (*proto.OrcaBotRoster, error) {
-	bots, err := c.Bots(ctx)
-	switch {
-	case errors.Is(err, orcart.ErrNotRunning):
-		return &proto.OrcaBotRoster{Running: false, Bots: []proto.OrcaBot{}}, nil
-	case orcart.IsCode(err, "method_not_found") || orcart.IsCode(err, "method_not_supported"):
-		return &proto.OrcaBotRoster{Running: true, Bots: []proto.OrcaBot{}}, nil
-	case err != nil:
-		return nil, agentBotRosterError(err)
-	}
-	folders := map[string]string{} // Orca session → the local worktree its row is in
-	if trees, _, _, err := c.Worktrees(ctx, ""); err == nil {
-		for _, w := range trees {
-			if w.HostID != "" && w.HostID != "local" {
-				continue
-			}
-			for _, a := range w.Agents {
-				if id, ok := orcart.SessionOf(a.PaneKey); ok {
-					folders[id] = w.Path
-				}
-			}
-		}
-	}
-	for i := range bots {
-		b := &bots[i]
-		if home, title, active, err := c.BotHome(ctx, b.BotID); err == nil {
-			b.HomeSessionID, b.HomeTitle, b.LastActiveMs = home, title, active
-			b.Folder = folders[string(home)]
-		}
-		if items, err := c.BotItems(ctx, b.BotID); err == nil {
-			for _, it := range items.Items {
-				if it.Status == proto.OrcaItemDone || it.Status == proto.OrcaItemCanceled {
-					continue
-				}
-				b.Open++
-				if it.Status == proto.OrcaItemNeedsYou {
-					b.NeedsYou++
-				}
-			}
-		}
-	}
-	slices.SortStableFunc(bots, func(a, b proto.OrcaBot) int { return strings.Compare(a.Name, b.Name) })
-	return &proto.OrcaBotRoster{Running: true, Bots: bots}, nil
 }
 
 func agentBotRosterError(err error) error {
@@ -298,7 +249,11 @@ func botWords(body orcart.JournalBody) (role string, blocks []agents.Block) {
 	for _, b := range body.Blocks {
 		switch {
 		case b.Type == journalwire.BlockText && strings.TrimSpace(b.Text) != "":
-			blocks = append(blocks, agents.Block{Type: b.Type, Text: b.Text})
+			text := b.Text
+			if body.Role == journalwire.RoleAssistant {
+				text = transcript.OrcaVisualsNamed(text) // the bot's full chat shows the pages
+			}
+			blocks = append(blocks, agents.Block{Type: b.Type, Text: text})
 		case b.Type == journalwire.BlockImage:
 			blocks = append(blocks, agents.Block{Type: "attachment", Name: path.Base(firstOf(b.Path, b.URL))})
 		}

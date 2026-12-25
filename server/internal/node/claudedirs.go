@@ -299,17 +299,11 @@ func (n *Node) discoverClaudeDirState(resolve func(string) (string, error)) clau
 // scan that could not be completed all keep it. Only a completed scan with no live claude using it proves it expired.
 func (n *Node) expiredTemporaryClaudeDir(dir, real string, sources map[string]bool, explicit []string,
 	explicitKnown bool, live *claudeLiveIndex, scanComplete bool) bool {
-	if !scanComplete || len(sources) == 0 {
-		return false
-	}
-	if !claude.AutomaticOnlySources(sources, explicitKnown) {
-		return false // another source makes this root ambiguous, or an older hub's mixed known list
-	}
-	if n.claudeDirExplicit(dir, real, explicit) || !n.claudeDirTemporary(dir, real) ||
-		live.Live(dir, real) {
-		return false
-	}
-	return true
+	return claude.ExpiredTemporaryDir(
+		dir, real, sources, explicit, explicitKnown,
+		n.claudeDirTemporary(dir, real), live.Live(dir, real), scanComplete,
+		n.expandClaudeDir,
+	)
 }
 
 func (n *Node) claudeDirExplicit(dir, real string, explicit []string) bool {
@@ -656,25 +650,13 @@ func (n *Node) claudeSessionSearchDirsUncached() []string {
 		}
 		if i == 0 {
 			defaultReal = real
-		} else {
-			if n.blockedBy(c.dir, real, snapshot.candidates[0].dir, defaultReal, snapshot.blocked) {
-				continue
-			}
-			if !c.sources["profile"] && (otherPersonaProfile(c.dir, own) || otherPersonaProfile(real, own)) {
-				continue // another Persona's private profile, as discovery excludes it (#22961)
-			}
 		}
-		// Expired temporary roots are excluded with the latest completed
-		// scan's byPID liveness evidence, exactly as discovery's filter does.
-		// We do not run discovery's force-refresh loop here: that fresh /proc
-		// scan is the per-miss cost #27065 removes. A scan still in progress
-		// leaves scanComplete=false, so expiredTemporaryClaudeDir keeps every
-		// root (the scan's own recursive lookups run in that window); the
-		// worst case on a stale-but-complete snapshot is one missed bind,
-		// corrected by the next 30s scan, whereas hiding a root never
-		// misattributes a pid to an expired config.
-		if n.expiredTemporaryClaudeDir(c.dir, real, c.sources, snapshot.explicit,
-			snapshot.explicitKnown, live, snapshot.scanComplete) {
+		if !claude.FanoutDirEligible(
+			i == 0, c.dir, real, snapshot.candidates[0].dir, defaultReal, n.home, realHome(n.home),
+			snapshot.blocked, snapshot.explicit, c.sources, snapshot.explicitKnown,
+			n.claudeDirTemporary(c.dir, real), live.Live(c.dir, real), snapshot.scanComplete,
+			func(p string) bool { return otherPersonaProfile(p, own) }, n.expandClaudeDir,
+		) {
 			continue
 		}
 		seen[real] = true

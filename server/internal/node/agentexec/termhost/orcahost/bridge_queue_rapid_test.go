@@ -161,6 +161,7 @@ func (queueLocal) Preview(s string) string        { return s }
 func (queueLocal) LauncherModelLimit() int        { return 10 }
 func (queueLocal) PublishChats(map[string]string) {}
 func (queueLocal) PublishBotHomes(*BotHomes)      {}
+func (queueLocal) BotsChanged()                   {}
 func (queueLocal) BotQuestions() []orcawire.BotQuestion {
 	return nil
 }

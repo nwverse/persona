@@ -103,11 +103,15 @@ type BridgeLocal interface {
 	KeepBotQuestions([]orcawire.BotQuestion)
 	PublishChats(map[string]string)
 	PublishBotHomes(*BotHomes)
+	// BotsChanged tells the manager that what BotRoster answers changed.
+	BotsChanged()
 	Preview(string) string
 	Images([]proto.Image) ([]string, error)
 	Pictures(paths []string) []proto.Image
 	ToolSummary(string, json.RawMessage) string
 	ReadonlyStartUnsupported() error
+	// PicturePreview is a picture drawn again with its long side at most size (session.image's previews).
+	PicturePreview(img *proto.Image, size int) (*proto.Image, error)
 	RealPath(string) string
 	LauncherModelLimit() int
 	StartPrefix() string
@@ -172,6 +176,7 @@ type Bridge struct {
 	openRevs map[string]map[string]int64
 
 	bots orcaBotsState
+	told botsTold // what the manager was told of the bots (roster.go)
 }
 
 // orcaHead is what the bridge knows of one Orca session beyond its worktree.ps row.
@@ -398,6 +403,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 		}
 	}
 	b.prompts(ctx, waiting)
+	b.tellBots(chats, orcaOf)
 	b.botsTick(ctx, chats, orcaOf, closed)
 }
 
@@ -593,9 +599,16 @@ func AgentFields(row *orcawire.SessionRow, agent, provider string) {
 		if provider != "" {
 			row.CodexThread = provider
 		}
-	default:
-		row.AgentLabel = firstOf(orcaAgentNames[agent], agent)
 	}
+	row.AgentLabel = agentLabel(agent)
+}
+
+// agentLabel is a provider's name for one the apps do not know by its id; "" for Claude Code and Codex.
+func agentLabel(agent string) string {
+	if agent == "claude" || agent == "codex" {
+		return ""
+	}
+	return firstOf(orcaAgentNames[agent], agent)
 }
 
 // orcaRow is the runtime.sessions row of a chat open in Orca (docs/integrations/runtimes.md), e its entry in the book.
@@ -1028,6 +1041,8 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		return b.items(ctx, orca, p.orcaItemsParams)
 	case "session.item": // an item of one, whose text its page cut
 		return b.item(ctx, orca, p.ItemID)
+	case "session.visualization": // the page an item of one names; a transcript's is the node's to find (ReadVisual)
+		return b.visualization(ctx, orca, p.ItemID)
 	case "session.send":
 		if closed { // closed in Orca: opened there again first, so the message goes to the chat and not to a terminal
 			if err = b.reopen(ctx, orca); err != nil {

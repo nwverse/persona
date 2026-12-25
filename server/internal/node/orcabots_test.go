@@ -40,20 +40,6 @@ func orcaBotsBridge(t *testing.T, resolve func(proto.Interaction) proto.Resoluti
 	return n, hub, o
 }
 
-// The bot's own run in its home folder folds under its Home Chat as a side session, and its Home Chat stays a row of
-// its own.
-func TestOrcaBotRunsFoldUnderTheHomeChat(t *testing.T) {
-	n, _, _ := orcaBotsBridge(t, nil)
-	waitFor(t, "the run folded", func() bool {
-		run := listed(t, n)[orcaisotest.BotRunUUID]
-		return run.ParentAgentID() == orcaisotest.BotHomeUUID
-	})
-	rows := listed(t, n)
-	if home := rows[orcaisotest.BotHomeUUID]; home.ParentAgentID() != "" {
-		t.Fatalf("the Home Chat folds under %q", home.ParentAgentID())
-	}
-}
-
 // A question of an item waiting on the owner is one card on the Home Chat with the bot's decisions and quick replies;
 // it leaves the phone when the item no longer waits on that question.
 func TestOrcaBotItemQuestionIsOneCardTakenDownWhenAnswered(t *testing.T) {
@@ -168,14 +154,18 @@ func TestOrcaBotItemRaisedInAClosedChatIsAskedOnTheHomeChat(t *testing.T) {
 	}
 }
 
-// A Home Chat a reset has just opened has no turn yet, so only Orca's tabs list it: the bot's own run and its earlier
-// Home Chat fold under it at once, not after its first turn.
-func TestOrcaBotRunsFoldUnderAHomeChatOnlyTheTabsList(t *testing.T) {
+// The bot's own run in its home folder folds under its Home Chat as a side session, and its Home Chat stays a row of its
+// own. One a reset has just opened has no turn yet, so only Orca's tabs list it: the run and the earlier Home Chat fold
+// under it at once, not after its first turn.
+func TestOrcaBotRunsFoldUnderTheHomeChat(t *testing.T) {
 	n, _, o := orcaBotsBridge(t, nil)
 	waitFor(t, "the run folded", func() bool {
 		run := listed(t, n)[orcaisotest.BotRunUUID]
 		return run.ParentAgentID() == orcaisotest.BotHomeUUID
 	})
+	if home := listed(t, n)[orcaisotest.BotHomeUUID]; home.ParentAgentID() != "" {
+		t.Fatalf("the Home Chat folds under %q", home.ParentAgentID())
+	}
 	o.Set(func(o *orcaisotest.Bots) {
 		o.Home = orcaisotest.BotTabHome
 		o.Tabs = []any{map[string]any{"type": "agent-session", "sessionId": orcaisotest.BotTabHome, "agent": "claude", "title": "Helper"}}
@@ -229,11 +219,27 @@ func TestOrcaWorkerTranscriptListsAsSubagent(t *testing.T) {
 	}
 }
 
-// The bridge publishes the Orca chats it lists, Orca session id → Persona session id, for the workers they dispatch,
-// and takes them back when it stops.
+// The bridge publishes the Orca chats it lists, Orca session id → Persona session id, for the workers they dispatch and
+// for agentbot.roster, which names the session each bot's open Home Chat is listed under: after a reset the new one's,
+// and none once the bridge has stopped and taken its chats back. The node says each time that the roster changed.
 func TestOrcaBridgePublishesItsChats(t *testing.T) {
-	n, _, _ := orcaBotsBridge(t, nil)
-	waitFor(t, "the chats published", func() bool { return n.orcaChatSessions()[orcaisotest.BotHome] == orcaisotest.BotHomeUUID })
+	n, hub, o := orcaBotsBridge(t, nil)
+	told := 0
+	settles := func(session string) {
+		t.Helper()
+		before := told
+		waitFor(t, "a roster with the Home Chat as "+session, func() bool {
+			hub.mu.Lock()
+			told = strings.Count(strings.Join(hub.events, "\n"), proto.EventOrcaBotsChanged)
+			hub.mu.Unlock()
+			var roster proto.OrcaBotRoster
+			raw, err := nodeCall(t, n, "agentbot.roster", map[string]any{})
+			return err == nil && json.Unmarshal(raw, &roster) == nil && len(roster.Bots) == 1 && string(roster.Bots[0].SessionID) == session && told > before
+		})
+	}
+	settles(orcaisotest.BotHomeUUID)
+	o.Set(func(o *orcaisotest.Bots) { o.Home, o.Closed = orcaisotest.BotNewHome, true })
+	settles(orcaisotest.BotNewHomeUUID)
 	n.runtimeHost.setOrcaBridge(false)
-	waitFor(t, "the chats taken back", func() bool { return n.orcaChatSessions() == nil })
+	settles("")
 }

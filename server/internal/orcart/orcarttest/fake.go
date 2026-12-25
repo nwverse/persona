@@ -316,6 +316,8 @@ func (f *Fake) answerLocked(method string, p map[string]any) any {
 		return f.status
 	case "agentSession.agents":
 		return Fail{"method_not_found"} // an Orca before 1.4.277 (Handle answers as a newer one)
+	case "bots.list":
+		return Fail{"method_not_found"} // an Orca whose bots are read one by one (Handle answers as a current one)
 	case "agentSession.history", "agentSession.item":
 		session, _ := p["sessionId"].(string)
 		j := f.journals[session]

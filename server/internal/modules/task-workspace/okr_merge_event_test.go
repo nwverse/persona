@@ -893,38 +893,81 @@ func TestMergeEventRolledCycleSettlesBlockerAndAdmitsLaterDelivery(t *testing.T)
 	}
 }
 
-// TestMergeEventLegacyAdmissionWithoutCycleIsNotResumed covers records written
-// before cycle binding: an unverifiable admission is settled conservatively
-// instead of being dispatched into the active cycle.
-func TestMergeEventLegacyAdmissionWithoutCycleIsNotResumed(t *testing.T) {
-	ctx := t.Context()
-	s, port, _, b, proof := mergeEventFixture(t)
-	key := mergeEventKeyFor(t, s, b, proof)
-	legacy := mergeEventAdmission{
-		DirectionID: b.Direction,
-		TenureID:    b.Tenure,
-		TodoID:      "todo-1",
-		EventKey:    key,
-		Proof:       proof,
-		State:       modapi.ManualStateAccepted,
-		UpdatedAt:   s.now().UTC(),
-	}
-	if err := s.putMergeEvent(ctx, legacy, 0); err != nil {
-		t.Fatalf("seed legacy admission: %v", err)
-	}
+// TestMergeEventLegacyAdmissionCycleRecovery verifies records written before
+// cycle binding are recovered against the active cycle when their proof time is
+// still in its window, and conservatively closed when it is not.
+func TestMergeEventLegacyAdmissionCycleRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		proof      func(modapi.WorkspaceMergeProof) modapi.WorkspaceMergeProof
+		wantRun    bool
+		wantState  string
+		wantReason string
+	}{
+		{
+			name:      "proof fits active cycle",
+			proof:     func(proof modapi.WorkspaceMergeProof) modapi.WorkspaceMergeProof { return proof },
+			wantRun:   true,
+			wantState: modapi.ManualStateCommitted,
+		},
+		{
+			name: "proof outside active window",
+			proof: func(proof modapi.WorkspaceMergeProof) modapi.WorkspaceMergeProof {
+				proof.MergedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				return proof
+			},
+			wantState:  modapi.ManualStateFailed,
+			wantReason: mergeEventCycleClosedReason,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, port, _, b, proof := mergeEventFixture(t)
+			port.runPayload = manualPayload(t, s)
+			admissionProof := tc.proof(proof)
+			key := mergeEventKeyFor(t, s, b, proof)
+			legacy := mergeEventAdmission{
+				DirectionID: b.Direction,
+				TenureID:    b.Tenure,
+				TodoID:      "todo-1",
+				EventKey:    key,
+				Proof:       admissionProof,
+				State:       modapi.ManualStateAccepted,
+				UpdatedAt:   s.now().UTC(),
+			}
+			if err := s.putMergeEvent(ctx, legacy, 0); err != nil {
+				t.Fatalf("seed legacy admission: %v", err)
+			}
 
-	if err := s.HandleEvent(ctx, mergeEvent(t, proof)); err != nil {
-		t.Fatalf("legacy event: %v", err)
-	}
-	if len(port.eventCalls) != 0 {
-		t.Fatalf("legacy admission was run: %+v", port.eventCalls)
-	}
-	got := loadMergeAdmission(t, s, b, key)
-	if got == nil || got.State != modapi.ManualStateFailed || got.Reason != mergeEventCycleClosedReason {
-		t.Fatalf("legacy admission=%+v, want failed/%s", got, mergeEventCycleClosedReason)
-	}
-	if n := committedObservations(t, s, b); n != 0 {
-		t.Fatalf("observations=%d, want 0", n)
+			if err := s.HandleEvent(ctx, mergeEvent(t, proof)); err != nil {
+				t.Fatalf("legacy event: %v", err)
+			}
+			if tc.wantRun {
+				if len(port.eventCalls) != 1 {
+					t.Fatalf("event calls = %+v, want one recovery run", port.eventCalls)
+				}
+			} else if len(port.eventCalls) != 0 {
+				t.Fatalf("legacy admission was run: %+v", port.eventCalls)
+			}
+
+			got := loadMergeAdmission(t, s, b, key)
+			if got == nil || got.State != tc.wantState || got.Reason != tc.wantReason {
+				t.Fatalf("legacy admission=%+v, want state=%q reason=%q", got, tc.wantState, tc.wantReason)
+			}
+			if tc.wantRun && got.CycleID != "cycle" {
+				t.Fatalf("legacy admission cycle=%q, want cycle", got.CycleID)
+			}
+			if !tc.wantRun {
+				if n := committedObservations(t, s, b); n != 0 {
+					t.Fatalf("observations=%d, want 0", n)
+				}
+			} else {
+				rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+				if err != nil || len(rows) != 1 {
+					t.Fatalf("observations=%d err=%v, want 1", len(rows), err)
+				}
+			}
+		})
 	}
 }
 

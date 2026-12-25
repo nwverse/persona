@@ -42,7 +42,7 @@ func ApplyPowerShellSettingsPolicy(settings map[string]json.RawMessage, pwsh str
 		return err
 	}
 	env[PowerShellToolEnv] = toolEnv
-	pathValue, err := json.Marshal(ResolvePowerShellPath(settingsPath, os.Getenv("PATH"), pwsh, hasSettingsPath))
+	pathValue, err := json.Marshal(resolvePowerShellPath(settingsPath, os.Getenv("PATH"), pwsh, hasSettingsPath))
 	if err != nil {
 		return err
 	}
@@ -58,4 +58,12 @@ func ApplyPowerShellSettingsPolicy(settings map[string]json.RawMessage, pwsh str
 	}
 	settings["defaultShell"] = shellRaw
 	return nil
+}
+
+// ApplyPowerShellStartSettingsForLauncher reports whether a start with launcher
+// should overlay Persona's PowerShell settings file. An opaque unmanaged or
+// local wrapper owns its settings/auth and receives PowerShell preference only
+// via process environment, never a replaced settings file.
+func ApplyPowerShellStartSettingsForLauncher(launcher string, managed, local bool) bool {
+	return !((!managed || local) && launcher != "" && launcher != "claude")
 }
