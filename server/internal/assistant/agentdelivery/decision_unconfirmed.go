@@ -191,8 +191,35 @@ func (r *decisionAnswerReceipt) Arrived(ctx context.Context, call func(context.C
 	}
 	r.Delivery, r.HandbackReason, r.LastError, r.NeedsReconcile = "sent", "", "", false
 	r.ProbePhase, r.ConfirmedAt = proto.SessionDeliveryDelivered, time.Now().UTC()
-	r.TemporaryLinkedAt = time.Time{}
+	r.TemporaryLinkedAt, r.UpdatedAt = time.Time{}, time.Now().UTC()
 	return true
+}
+
+// Over is r once its task has finished or is gone, with hand as Follow returned it: the supervisor does not get it any
+// more. An answer known not to have reached its Agent is told as refused. Where one that may have reached it ended,
+// nobody can say: nothing stays of it, and the hub's record of the app's write stays unconfirmed.
+func (r decisionAnswerReceipt) Over(hand error) DecisionAnswerReceipt {
+	_, unconfirmed := errors.AsType[unconfirmedAnswer](hand)
+	switch {
+	case hand == nil && r.HandedUnconfirmed():
+		r.HandbackReason = "" // whether it turns up after all makes no difference now
+	case unconfirmed, hand == nil && r.Unsettled() && r.Wait.Since.IsZero(): // or from before answers had a limit
+		return decisionAnswerReceipt{DecisionAskedAt: r.DecisionAskedAt}
+	case hand != nil:
+		r.Delivery = "blocked"
+	}
+	return r
+}
+
+// open reports that something may still come of r, the answer of an ended round: it is on its way, or it is settled
+// and a hub that was away has not heard so (bus.go tells the last day's again when it connects).
+func (r *decisionAnswerReceipt) open() bool {
+	return r.Unsettled() || r != nil && r.Delivery != "" && time.Since(r.UpdatedAt) < confirmLate
+}
+
+// Follows reports that a sweep has something to do for r, the answer of an ended round: to look for it, or to forget it.
+func (r *decisionAnswerReceipt) Follows() bool {
+	return r.Unsettled() || r.HandedUnconfirmed() || !r.open()
 }
 
 // Replaced keeps the answers of rounds that ended before their Agent was seen to have them: a newer round took their
@@ -216,14 +243,14 @@ func (b *Replaced) Loaded(task string, left []DecisionAnswerReceipt) {
 }
 
 // Saving takes task's round as it is about to be saved, and returns the answers to save with it: those of the rounds
-// before it that are still on their way.
+// before it that something may still come of.
 func (b *Replaced) Saving(task string, asked, accepted time.Time, answer *DecisionAnswerReceipt) []DecisionAnswerReceipt {
 	b.init()
 	if was, ok := b.current[task]; ok && !was.DecisionAskedAt.Equal(asked) {
 		b.leave(task, was)
 	}
 	delete(b.current, task)
-	if !answer.Ended(accepted) && (answer.Unsettled() || answer.HandedUnconfirmed() || answer != nil && answer.Delivery == "blocked") {
+	if !answer.Ended(accepted) && (answer.open() || answer != nil && answer.Delivery == "blocked") {
 		was := *answer
 		was.DecisionAskedAt = asked
 		b.current[task] = was
@@ -273,7 +300,7 @@ func (b *Replaced) Left() map[string][]DecisionAnswerReceipt {
 // Set stores r, the answer of an ended round of task, or forgets it once nothing is left to look for. It reports
 // whether that changed anything.
 func (b *Replaced) Set(task string, r DecisionAnswerReceipt) bool {
-	wanted := r.Unsettled() || r.HandedUnconfirmed()
+	wanted := r.open()
 	if wanted && slices.Contains(b.left[task], r) {
 		return false
 	}
@@ -298,7 +325,7 @@ func (r *decisionAnswerReceipt) Follow(ctx context.Context, call func(context.Co
 		if !lost {
 			var confirmed bool
 			if confirmed, lost = r.Observation(ctx, call); confirmed {
-				r.Delivery = "sent"
+				r.Delivery, r.UpdatedAt = "sent", now
 				return nil, false
 			}
 		}
@@ -311,7 +338,8 @@ func (r *decisionAnswerReceipt) Follow(ctx context.Context, call func(context.Co
 		}
 	}
 	if hand = r.HandbackCause(lang); hand != nil {
-		r.Delivery, r.NeedsReconcile, r.Wait.Since = "none", false, cmp.Or(r.Wait.Since, now)
+		r.Delivery, r.NeedsReconcile, r.UpdatedAt = "none", false, now
+		r.Wait.Since = cmp.Or(r.Wait.Since, now)
 	}
 	return hand, false
 }

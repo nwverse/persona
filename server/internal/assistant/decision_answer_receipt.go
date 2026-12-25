@@ -350,22 +350,34 @@ func (s *Service) deliverRecordedDecision(ctx context.Context, id string, askedA
 	return err
 }
 
-// followReplacedAnswer looks at r, the answer of a round of task id that a newer round replaced (agentdelivery.Follow).
+// followReplacedAnswer looks at r, the answer of a round of task id that a newer round replaced (agentdelivery.Follow),
+// and tells the hub how it ended: the app that gave it still waits to hear.
 func (s *Service) followReplacedAnswer(ctx context.Context, id string, r decisionAnswerReceipt) {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return // a task that cannot be read is not one that is gone
 	}
+	was := r
+	hand, late := r.Follow(ctx, s.call, s.decisionRecipientSessions(ctx, r.ProbeMachine), time.Now(), s.botLang(ctx))
 	if t, ok := s.todoNow(id); !ok || t.DoneAt != nil {
-		r.Delivery, r.HandbackReason = decisionAnswerNone, "" // nobody needs it any more
-	} else if hand, late := r.Follow(ctx, s.call, s.decisionRecipientSessions(ctx, r.ProbeMachine), time.Now(), s.botLang(ctx)); late {
+		r, hand = r.Over(hand), nil
+	}
+	if late {
 		s.withdrawDecisionHandoff(ctx, id, r.DecisionAskedAt, r.Choice)
 	} else if hand != nil && !s.handUndeliveredDecision(ctx, id, r.DecisionAskedAt, r.Choice, hand) {
 		return // the next sweep tries again
 	}
 	s.accept.mu.Lock()
-	defer s.accept.mu.Unlock()
-	if s.accept.replaced.Set(id, r) {
-		s.saveAcceptLocked(ctx)
+	changed := s.accept.replaced.Set(id, r)
+	if changed {
+		if err := s.saveAcceptErrLocked(ctx); err != nil {
+			s.logf("task %s: save a replaced round's answer: %v", id, err)
+			s.accept.replaced.Set(id, was)
+			changed = false
+		}
+	}
+	s.accept.mu.Unlock()
+	if changed {
+		s.tellAnswerDelivery(id, r.DecisionAskedAt, r.Delivery)
 	}
 }
 func (s *Service) cleanupTemporaryDecisionLink(ctx context.Context, id string, a acceptAsk) {
@@ -473,12 +485,22 @@ func (s *Service) replayPendingDecisionAnswers(ctx context.Context, retell time.
 			}
 		}
 	}
-	for id, list := range b.replaced.Left() {
+	replaced := b.replaced.Left()
+	for id, list := range replaced { // under the lock: a look under way has saved what it saw, or still has the key
 		for _, r := range list {
-			s.decisionSends.Schedule(decisionAnswerSendKey(id, r.DecisionAskedAt), time.Minute, func(ctx context.Context) { s.followReplacedAnswer(ctx, id, r) })
+			if r.Follows() {
+				s.decisionSends.Schedule(decisionAnswerSendKey(id, r.DecisionAskedAt), time.Minute, func(ctx context.Context) { s.followReplacedAnswer(ctx, id, r) })
+			}
 		}
 	}
 	b.mu.Unlock()
+	for id, list := range replaced {
+		for _, r := range list {
+			if time.Since(r.UpdatedAt) < retell {
+				s.tellAnswerDelivery(id, r.DecisionAskedAt, r.Delivery)
+			}
+		}
+	}
 	for id, ask := range eligible {
 		if time.Since(ask.Answer.UpdatedAt) < retell {
 			s.tellAnswerDelivery(id, ask.AskedAt, ask.Answer.Delivery)

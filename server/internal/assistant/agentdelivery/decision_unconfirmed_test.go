@@ -137,13 +137,24 @@ func TestReplacedKeepsEveryAnswerOnItsWay(t *testing.T) {
 			case "drop":
 				save(ok, round{})
 			case "sent":
-				if cur.answer != nil && save(ok, round{cur.asked, start, &decisionAnswerReceipt{Delivery: "sent"}}) {
-					delete(onWay, cur.asked)
+				if cur.answer == nil || cur.answer.Ended(cur.accepted) {
+					continue
+				}
+				r := &decisionAnswerReceipt{Delivery: "sent"}
+				if rapid.Bool().Draw(t, "a while ago") {
+					r.UpdatedAt = start.Add(-confirmLate)
+				} else {
+					r.UpdatedAt = time.Now() // a hub that is away has yet to hear of it
+				}
+				if save(ok, round{cur.asked, start, r}) {
+					if onWay[cur.asked] = r.open(); !onWay[cur.asked] {
+						delete(onWay, cur.asked)
+					}
 				}
 			case "settle":
 				if left := book.Left()[task]; len(left) > 0 && !left[0].DecisionAskedAt.Equal(cur.asked) {
 					r := left[0]
-					r.Delivery = "sent"
+					r.Delivery, r.UpdatedAt = "sent", time.Time{}
 					book.Set(task, r)
 					delete(onWay, r.DecisionAskedAt)
 				}
@@ -158,16 +169,16 @@ func TestReplacedKeepsEveryAnswerOnItsWay(t *testing.T) {
 			save(true, cur)
 			got := map[time.Time]bool{}
 			for _, r := range book.Left()[task] {
-				if got[r.DecisionAskedAt] || !r.Unsettled() {
-					t.Fatalf("round %s is kept twice, or settled: %+v", r.DecisionAskedAt, r)
+				if got[r.DecisionAskedAt] || !r.open() {
+					t.Fatalf("round %s is kept twice, or for nothing: %+v", r.DecisionAskedAt, r)
 				}
 				got[r.DecisionAskedAt] = true
 			}
-			if a := cur.answer; a != nil && a.Delivery != "sent" && !a.Ended(cur.accepted) {
+			if a := cur.answer; a != nil && (a.open() || a.Delivery == "blocked") && !a.Ended(cur.accepted) {
 				got[cur.asked] = true
 			}
 			if len(got) != len(onWay) {
-				t.Fatalf("kept %v, on their way %v", got, onWay)
+				t.Fatalf("kept %v, still open %v", got, onWay)
 			}
 			for at := range onWay {
 				if !got[at] {
@@ -178,6 +189,24 @@ func TestReplacedKeepsEveryAnswerOnItsWay(t *testing.T) {
 	})
 }
 
+// An answer that waited for a day before answers had a limit is left alone while its task goes on, and does not outlive it.
+func TestAnswerFromBeforeTheLimit(t *testing.T) {
+	now := time.Now().UTC()
+	old := decisionAnswerReceipt{Delivery: "pending", ProbeMachine: "box", ProbeSession: "s1", ProbeID: "msg-1", NeedsReconcile: true,
+		ProbePhase: proto.SessionDeliveryUnknown, UpdatedAt: now.Add(-confirmLate), DecisionAskedAt: now.Add(-2 * confirmLate)}
+	r := old
+	hand, late := r.Follow(context.Background(), func(_ context.Context, _, _ string, _, out any) error {
+		out.(*proto.SessionEchoStatus).State = proto.EchoUnknown
+		return nil
+	}, nil, now, i18n.En)
+	if hand != nil || late || r != old {
+		t.Fatalf("handed over %v (late %v): %+v", hand, late, r)
+	}
+	if over := r.Over(nil); over.open() || !over.DecisionAskedAt.Equal(old.DecisionAskedAt) {
+		t.Fatalf("kept after its task: %+v", over)
+	}
+}
+
 // The answer of an ended round is never sent again, and only one its Agent was seen to have ends without a word.
 func TestFollowEndsNoAnswerInSilence(t *testing.T) {
 	now := time.Now().UTC()
@@ -185,7 +214,7 @@ func TestFollowEndsNoAnswerInSilence(t *testing.T) {
 		r.ProbeMachine, r.ProbeSession, r.ProbeID, r.NeedsReconcile = "box", "s1", "msg-1", true
 		return r
 	}
-	pending := decisionAnswerReceipt{Delivery: "pending", RelayText: "take the train", UpdatedAt: now, Wait: decisionWait{Since: now}}
+	pending := decisionAnswerReceipt{Delivery: "pending", RelayText: "take the train", UpdatedAt: now.Add(-time.Minute), Wait: decisionWait{Since: now}}
 	phase := func(p proto.SessionDeliveryState) decisionAnswerReceipt {
 		r := probe(pending)
 		r.ProbePhase = p
@@ -219,6 +248,12 @@ func TestFollowEndsNoAnswerInSilence(t *testing.T) {
 				out.(*proto.SessionEchoStatus).State = tc.echo
 				return nil
 			}, busy, now, i18n.En)
+			if over := r.Over(hand); (over.Delivery == "blocked") != (tc.text != "") || tc.text == "" && over != r {
+				t.Fatalf("once its task finished: %+v", over) // each of these is known not to have arrived, or goes on
+			}
+			if settled := tc.left != "pending"; r.UpdatedAt.Equal(now) != settled { // the hub hears of it from then on
+				t.Fatalf("settled %v, at %s", settled, r.UpdatedAt)
+			}
 			if late || r.Delivery != tc.left || (hand != nil) != (tc.text != "") || hand != nil && HandoffText(hand) != "assistant-reports."+tc.text {
 				t.Fatalf("handed over %v (late %v), now %+v", hand, late, r)
 			}

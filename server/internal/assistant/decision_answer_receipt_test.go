@@ -100,9 +100,7 @@ func TestRecordedDecisionUnknownKeepsReceiptAndRetryIsIdempotent(t *testing.T) {
 		Sends:    func() int { return len(sentToAgent(f)) },
 		Retry: func() {
 			f.answerNode(proto.MethodSessionEchoStatus, deliverytest.DecisionUnseen)
-			f.mu.Lock()
-			f.hello.TodoAnswerDelivery = true
-			f.mu.Unlock()
+			f.setHello(func(h *Hello) { h.TodoAnswerDelivery = true })
 			s.scheduleDecisionAnswer(todo.ID, a.AskedAt)
 		},
 		Told: func() []assistantwire.TodoAnswerDelivery { return answerDeliveriesTold(f) },
@@ -334,12 +332,17 @@ func recordedHandback(t *testing.T, database *db.DB, st Store, stop proto.StopCa
 	askRyokanDecision(t, s, f, todo.ID)
 	a, link := askOf(s, todo.ID), todo.Agents[0]
 	s.stopSuperviseTimers()
+	f.setHello(func(h *Hello) { h.TodoAnswerDelivery = true })
 	if stop != "" {
 		worker := stoppedBoxAgent(link.SessionID)
 		worker.Capabilities.StopCause = stop
 		f.setSessions(link.MachineID, worker)
 	} else {
 		agentAtWork(f, todo)
+	}
+	replay := func(retell time.Duration) {
+		s.replayPendingDecisionAnswers(t.Context(), retell)
+		deliverytest.Swept(t, waitFor, &s.decisionSends, decisionAnswerSendKey(todo.ID, a.AskedAt))
 	}
 	return deliverytest.Handback{Task: todo.ID, Machine: link.MachineID, Session: link.SessionID, AskedAt: a.AskedAt, Choice: a.Recommend,
 		OnNode: func(method string, reply deliverytest.NodeReply) { f.answerNode(method, reply) },
@@ -362,13 +365,12 @@ func recordedHandback(t *testing.T, database *db.DB, st Store, stop proto.StopCa
 			_, err := s.acceptAskLocked(todo.ID)
 			mustDo(t, err)
 		},
-		Replay: func() {
-			s.replayPendingDecisionAnswers(t.Context(), 0)
-			deliverytest.Swept(t, waitFor, &s.decisionSends, decisionAnswerSendKey(todo.ID, a.AskedAt))
-		},
-		Wake:    func() { wakeRound(s) },
-		Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
-		Sent:    func() []map[string]any { return assistantSendsTo(f, "conv1") },
+		Replay:    func() { replay(0) },
+		Reconnect: func() { replay(24 * time.Hour) },
+		Told:      func() []assistantwire.TodoAnswerDelivery { return answerDeliveriesTold(f) },
+		Wake:      func() { wakeRound(s) },
+		Receipt:   func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
+		Sent:      func() []map[string]any { return assistantSendsTo(f, "conv1") },
 	}
 }
 func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {

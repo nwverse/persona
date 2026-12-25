@@ -90,6 +90,8 @@ type Handback struct {
 	Pending                        func() bool
 	Restart                        func()
 	Replay                         func()
+	Reconnect                      func() // the sweep of a hub that has just connected
+	Told                           func() []assistantwire.TodoAnswerDelivery
 	Wake                           func()
 	Receipt                        func() *agentdelivery.DecisionAnswerReceipt
 	Sent                           func() []map[string]any

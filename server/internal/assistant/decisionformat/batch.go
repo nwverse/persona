@@ -215,3 +215,26 @@ func CheckReply(option, reply string, most int) error {
 	}
 	return nil
 }
+
+// EndsTask reports whether the owner's words end the task instead of answering it. Only explicit task-ending choices
+// can use the cancellation transition.
+func EndsTask(text string) bool {
+	switch strings.TrimRight(strings.ToLower(strings.TrimSpace(text)), ".!。！") { // i18n-ignore: punctuation matched in the owner's reply
+	case "cancel task", "cancel this task", "terminate", "terminate the task",
+		"终止", "终止任务", "终止，不再跟进", "不再跟进": // i18n-ignore: the owner's own words, matched as written
+		return true
+	}
+	return false
+}
+
+// Line is a decision as a line quotes it: the question and what was chosen.
+func Line(question, choice string) string {
+	q, c := textfmt.Clip(textfmt.OneLine(question), 40), textfmt.Clip(textfmt.OneLine(choice), 60)
+	switch {
+	case q == "":
+		return c
+	case c == "":
+		return q
+	}
+	return q + " → " + c
+}

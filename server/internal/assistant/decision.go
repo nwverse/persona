@@ -1077,17 +1077,3 @@ func (s *Service) undecidableSignal(ctx context.Context, t Todo, now time.Time) 
 	return superviseSignal{Todo: t.ID, Kind: sigUndecidable, Key: "undecidable@" + r.At.UTC().Format(time.RFC3339Nano),
 		Minutes: int(now.Sub(r.At).Minutes()), Detail: clip(oneLine(cmp.Or(r.Reason, r.Note)), 300)}, true
 }
-
-// ---- counting ----
-
-// decisionLine is a decision as a line quotes it: the question and what was chosen.
-func decisionLine(d db.TodoDecisionRow) string {
-	q, c := clip(oneLine(d.Question), 40), clip(oneLine(d.Choice), 60)
-	switch {
-	case q == "":
-		return c
-	case c == "":
-		return q
-	}
-	return q + " → " + c
-}

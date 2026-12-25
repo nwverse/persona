@@ -3,7 +3,9 @@ package deliverytest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -30,6 +33,20 @@ type unconfirmed struct {
 	key      atomic.Value // the answer's client message id
 	text     atomic.Value // the answer as it was sent
 	seen     atomic.Bool
+	book     *failingBook // until the manager starts again
+}
+
+// failingBook is the store of the rounds; fail makes every save of them fail.
+type failingBook struct {
+	database *db.DB
+	fail     atomic.Bool
+}
+
+func (b *failingBook) PutAcceptanceSettings(ctx context.Context, asks, outside any) error {
+	if b.fail.Load() {
+		return errors.New("the rounds cannot be saved")
+	}
+	return b.database.PutAcceptanceSettings(ctx, asks, outside)
 }
 
 func (u *unconfirmed) row(status string, queued bool) proto.Session {
@@ -122,6 +139,45 @@ func (u *unconfirmed) handedAs(text, reason string) {
 	}
 }
 
+// How the hub hears that an answer ended.
+var (
+	arrived = assistantwire.TodoAnswerDelivery{Delivered: "yes"}
+	passed  = assistantwire.TodoAnswerDelivery{Delivered: "none", Handed: true} // the supervisor has it
+	refused = assistantwire.TodoAnswerDelivery{Delivered: "none"}
+)
+
+// hubHeard fails unless the hub was told, since the from-th message, that the answer ended as want and nothing else.
+func (u *unconfirmed) hubHeard(from int, want assistantwire.TodoAnswerDelivery) {
+	u.t.Helper()
+	want.Ref = agentdelivery.SendKey(u.Task, u.AskedAt)
+	told := u.Told()[from:]
+	if len(told) == 0 || slices.ContainsFunc(told, func(d assistantwire.TodoAnswerDelivery) bool { return d != want }) {
+		u.t.Fatalf("the hub heard %+v, want %+v", told, want)
+	}
+}
+
+// finish ends the task and starts the manager again.
+func (u *unconfirmed) finish() {
+	u.t.Helper()
+	done := true
+	if _, err := u.database.UpdateTodo(u.t.Context(), u.Task, nil, nil, &done, time.Now().UTC()); err != nil {
+		u.t.Fatal(err)
+	}
+	u.Restart()
+}
+
+// left is how many answers of ended rounds are kept.
+func (u *unconfirmed) left() int {
+	u.t.Helper()
+	var asks map[string]struct {
+		Left []json.RawMessage `json:"unsettled_answers"`
+	}
+	if ok, err := u.database.Setting(u.t.Context(), acceptanceKey, &asks); !ok || err != nil {
+		u.t.Fatalf("read the asks: %v", err)
+	}
+	return len(asks[u.Task].Left)
+}
+
 // told is how often the supervisor's messages so far say text.
 func (u *unconfirmed) told(text string) int {
 	n := 0
@@ -143,7 +199,8 @@ func prepare(t *testing.T, open func(testing.TB) *db.DB, setup func(*testing.T, 
 	t.Helper()
 	t.Setenv("PERSONA_RELAY_ROW_WRITES", "0")
 	database := open(t)
-	u := &unconfirmed{Handback: setup(t, database, database, ""), t: t, database: database}
+	book := &failingBook{database: database}
+	u := &unconfirmed{Handback: setup(t, database, platformtest.OverrideDB(database, book), ""), t: t, database: database, book: book}
 	for _, method := range []string{assistantwire.DeviceSessionSend, proto.MethodSessionSendUnseen} {
 		u.OnNode(method, func(_ string, raw json.RawMessage) (any, error) {
 			var p struct {
@@ -283,7 +340,11 @@ func CheckUnconfirmed(t *testing.T, open func(testing.TB) *db.DB,
 			if g, ok := u.handoff(""); ok {
 				t.Fatalf("handed over while the Agent has it queued: %+v", g)
 			}
+			if n := len(u.Told()); n != 0 {
+				t.Fatalf("the hub was told of an answer still on its way: %+v", u.Told())
+			}
 			u.seen.Store(arrives)
+			ends := arrived
 			if arrives {
 				u.sweep(u.busy())
 				u.seen.Store(false)
@@ -291,8 +352,19 @@ func CheckUnconfirmed(t *testing.T, open func(testing.TB) *db.DB,
 				u.later(3 * time.Hour)
 				u.sweep(u.busy())
 				u.handed("answer_not_seen")
+				ends = passed
+			}
+			u.hubHeard(0, ends)
+			u.Restart() // a hub that was away then hears it when it is back
+			before := len(u.Told())
+			u.List(u.busy())
+			u.Reconnect()
+			u.hubHeard(before, ends)
+			if !arrives {
 				u.seen.Store(true)
+				before = len(u.Told())
 				u.sweep(u.busy())
+				u.hubHeard(before, arrived)
 			}
 			u.Restart()
 			u.sweep(u.atRest())
@@ -302,20 +374,108 @@ func CheckUnconfirmed(t *testing.T, open func(testing.TB) *db.DB,
 		})
 	}
 
-	t.Run("never_sent_and_replaced", func(t *testing.T) {
-		u := prepare(t, open, setup, nil)
-		u.OnNode(assistantwire.DeviceSessionSend, func(string, json.RawMessage) (any, error) {
-			return nil, &rpc.Error{Code: "dialog_open", Message: "a dialog is open"}
-		})
-		if out := u.Accept(); out.Code != http.StatusLocked || u.Receipt() == nil || u.Receipt().Delivery != "blocked" {
-			t.Fatalf("a refused answer: HTTP %d %s %+v", out.Code, out.Body, u.Receipt())
+	t.Run("settled_and_replaced", func(t *testing.T) {
+		u := start(t, nil)
+		u.seen.Store(true)
+		u.sweep(u.busy())
+		u.hubHeard(0, arrived)
+		if u.AskAgain(); u.Receipt() != nil {
+			t.Fatalf("the round was not replaced: %+v", u.Receipt())
 		}
+		u.Restart() // the hub was away when the answer settled
+		before := len(u.Told())
+		u.List(u.busy())
+		u.Reconnect()
+		u.hubHeard(before, arrived)
+	})
+
+	t.Run("replaced_and_not_saved", func(t *testing.T) {
+		u := start(t, nil)
+		u.sweep(u.busy())
 		u.AskAgain()
-		u.sweep(u.atRest())
-		if g, ok := u.handoff(""); !ok || !strings.Contains(g.Detail, u.Choice) {
-			t.Fatalf("a refused answer ended with its round: %+v", g)
+		u.seen.Store(true)
+		u.book.fail.Store(true)
+		u.sweep(u.busy())
+		if n := len(u.Told()); n != 0 {
+			t.Fatalf("the hub heard of an end that was not saved: %+v", u.Told())
+		}
+		u.book.fail.Store(false)
+		u.sweep(u.busy())
+		u.hubHeard(0, arrived)
+	})
+
+	// Nobody needs the answer of a finished task any more. What is known of it is still told; where one that may have
+	// been sent ended, nobody knows, and neither the supervisor nor the hub is told something that may be false.
+	t.Run("task_finished", func(t *testing.T) {
+		t.Run("handed_over_before", func(t *testing.T) {
+			u := start(t, nil)
+			u.AskAgain()
+			u.later(3 * time.Hour)
+			u.sweep(u.atRest())
+			u.handed("answer_not_seen")
+			u.finish()
+			u.sweep(u.atRest())
+			u.seen.Store(true) // whether it turns up makes no difference now: nobody looks
+			before := len(u.Told())
+			u.sweep(u.atRest())
+			if told := u.Told()[before:]; len(told) != 0 {
+				t.Fatalf("still looked for: %+v", told)
+			}
+		})
+		for _, seen := range []bool{false, true} {
+			t.Run(map[bool]string{false: "unknown", true: "seen"}[seen], func(t *testing.T) {
+				u := start(t, nil)
+				u.sweep(u.busy())
+				u.AskAgain()
+				u.finish()
+				u.sweep(u.busy())
+				if n := len(u.Told()); n != 0 || u.left() != 1 {
+					t.Fatalf("settled while the Agent has it queued: %+v (%d kept)", u.Told(), u.left())
+				}
+				u.seen.Store(seen)
+				if seen {
+					u.sweep(u.busy())
+					u.hubHeard(0, arrived)
+				} else {
+					u.later(3 * time.Hour)
+					u.sweep(u.atRest())
+					if len(u.Told()) != 0 || u.left() != 0 {
+						t.Fatalf("an answer nobody can tell of: %+v (%d kept)", u.Told(), u.left())
+					}
+				}
+				if g, ok := u.handoff(""); ok {
+					t.Fatalf("a finished task's answer was handed over: %+v", g)
+				}
+			})
 		}
 	})
+
+	for _, finished := range []bool{false, true} {
+		t.Run(map[bool]string{false: "never_sent_and_replaced", true: "never_sent_and_task_finished"}[finished], func(t *testing.T) {
+			u := prepare(t, open, setup, nil)
+			u.OnNode(assistantwire.DeviceSessionSend, func(string, json.RawMessage) (any, error) {
+				return nil, &rpc.Error{Code: "dialog_open", Message: "a dialog is open"}
+			})
+			if out := u.Accept(); out.Code != http.StatusLocked || u.Receipt() == nil || u.Receipt().Delivery != "blocked" {
+				t.Fatalf("a refused answer: HTTP %d %s %+v", out.Code, out.Body, u.Receipt())
+			}
+			u.AskAgain()
+			if finished {
+				u.finish()
+			}
+			before := len(u.Told())
+			u.sweep(u.atRest())
+			g, ok := u.handoff("")
+			if ok == finished || ok && !strings.Contains(g.Detail, u.Choice) {
+				t.Fatalf("a refused answer ended with its round, or went to nobody: %+v", g)
+			}
+			if finished {
+				u.hubHeard(before, refused)
+			} else {
+				u.hubHeard(before, passed)
+			}
+		})
+	}
 
 	t.Run("ended_by_the_supervisor", func(t *testing.T) {
 		u := prepare(t, open, setup, nil)
