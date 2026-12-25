@@ -3,9 +3,10 @@ package orcarttest
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // fakeVisual is one file of a chat's own folder: a page (mime "") or a picture.
@@ -37,8 +38,8 @@ func (f *Fake) setVisual(chat, name string, v fakeVisual) {
 }
 
 var (
-	visualFile  = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]*\.html$`)
-	visualImage = regexp.MustCompile(`(?i)^(?:file://|[a-z]:[\\/]|/[^/]|(?:\./)?[^\s./\\:#?]).*\.(?:png|jpe?g|gif|webp|avif|bmp|svg)$`)
+	visualFile  = lazyre.New(`^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]*\.html$`)
+	visualImage = lazyre.New(`(?i)^(?:file://|[a-z]:[\\/]|/[^/]|(?:\./)?[^\s./\\:#?]).*\.(?:png|jpe?g|gif|webp|avif|bmp|svg)$`)
 )
 
 // visualInvalid checks agentSession.readVisual's and .readVisualImage's params as Orca 1.4.322's strict schemas do (""
