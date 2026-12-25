@@ -1,6 +1,7 @@
 package clientop
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -226,14 +228,37 @@ func ResumesWithoutLauncher(s proto.Session) bool {
 }
 
 // KeepableMessage is the app's message as it came, for keepUndelivered: what a later send runs SendParams on again.
-func KeepableMessage(p map[string]any) map[string]any {
+func KeepableMessage(ctx context.Context, p map[string]any, human bool) map[string]any {
 	out := map[string]any{}
 	for _, k := range []string{"text", "images", "launcher", "model", "effort", "client_msg_id"} {
 		if v, ok := p[k]; ok {
 			out[k] = v
 		}
 	}
+	// Keep the original hub receipt across automatic redelivery.
+	if timing := hubttft.TimingOf(ctx); human && timing != nil {
+		out["hub_input_at"] = timing.Start().UTC()
+	}
 	return out
+}
+
+// RecoverOwnerInput attaches the same identity and time to immediate delivery.
+func RecoverOwnerInput(p, asSent map[string]any) {
+	p["recover_owner_input"] = true
+	if at, ok := asSent["hub_input_at"]; ok {
+		p["hub_input_at"] = at
+	}
+}
+
+// InterruptParams replaces caller metadata with the hub's own receipt.
+func InterruptParams(p map[string]any, sid string, received time.Time) {
+	p["session_id"], p["interactive"] = sid, true
+	for k := range p {
+		if strings.EqualFold(k, "hub_input_at") {
+			delete(p, k)
+		}
+	}
+	p["hub_input_at"] = received
 }
 
 // LaterBody is the answer to a message its manager keeps to send later; kept is nil for a retry answered from the

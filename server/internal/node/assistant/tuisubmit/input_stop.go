@@ -65,9 +65,9 @@ func StopInputsAtHub(path string, local, hub time.Time) error {
 	return raiseInputMark(path+".stop", mark.Local)
 }
 
-// SkipStopped checks a tracked input before a fallback would bypass StageLine.
+// skipStopped checks a tracked input before a fallback would bypass StageLine.
 // Without a journal the accepted file remains for recovery.
-func (s *Submitter) SkipStopped(line []byte) bool {
+func (s *Submitter) skipStopped(line []byte) bool {
 	in, ok := ownedInput(line)
 	if !ok || in.HubAt.IsZero() || s.path() == "" || !inputStopped(s.path(), in) {
 		return false

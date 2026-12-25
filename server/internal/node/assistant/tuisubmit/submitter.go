@@ -222,7 +222,7 @@ func (s *Submitter) submit(ctx context.Context, line []byte, index int, replay b
 		return err
 	}
 	if s.journal == nil {
-		if s.SkipStopped(line) {
+		if s.skipStopped(line) {
 			return nil
 		}
 		ReleaseInput(s.file, line) // nothing tracks it from here
@@ -251,4 +251,39 @@ func (s *Submitter) typePrompt(ctx context.Context, text, marker string) error {
 		s.tr.pending.CompareAndSwap(pending, nil)
 	}
 	return err
+}
+
+// ForwardFallback hands the print process pending messages first, except those stopped before they reached it.
+func (s *Submitter) ForwardFallback(ctx context.Context, w io.WriteCloser, pending [][]byte, lines <-chan []byte) {
+	write := func(l []byte) error {
+		if s.skipStopped(l) {
+			return nil
+		}
+		ReleaseInput(s.file, l) // it tracks none
+		_, err := w.Write(l)
+		if err != nil {
+			_ = AcceptInput(s.file, l)
+		}
+		return err
+	}
+
+	defer w.Close()
+	for _, l := range pending {
+		if write(l) != nil {
+			return
+		}
+	}
+	for {
+		select {
+		case l, ok := <-lines:
+			if !ok {
+				return
+			}
+			if write(l) != nil {
+				return
+			}
+		case <-ctx.Done():
+			return // the node stops us: the group's signal reaches claude -p too
+		}
+	}
 }

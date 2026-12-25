@@ -1,6 +1,6 @@
-//go:build unix && (!node_shard || node_assistant)
+//go:build unix
 
-package node
+package tuisubmit_test
 
 import (
 	"bytes"
@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"strings"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -16,21 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 )
 
-func stopOrderNode(t *testing.T) (*Node, string) {
+func interruptAtHub(t *testing.T, path string, at time.Time) {
 	t.Helper()
-	n := codexTestNode(t)
-	n.state.put(sidA, sessionState{Launcher: "claude", Cwd: t.TempDir(), RuntimeAssistant: true})
-	return n, n.tuiInputPath(sidA)
-}
-
-func interruptAtHub(t *testing.T, n *Node, at time.Time) {
-	t.Helper()
-	p := map[string]any{"session_id": sidA, "interactive": true}
-	if !at.IsZero() {
-		p["hub_input_at"] = at
-	}
-	raw, _ := json.Marshal(p)
-	if _, err := n.handleMethod(t.Context(), "session.interrupt", raw); err != nil {
+	if err := tuisubmit.StopInputsAtHub(path, time.Now(), at); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -58,63 +46,14 @@ func orderJournal(t *testing.T, path string) *tuisubmit.InputJournal {
 	return j
 }
 
-func TestTUIStopBeforeNodeWrite(t *testing.T) {
-	fakeClaudeHome(t, fakeClaudeSignedIn+"read line\necho '{\"type\":\"system\",\"subtype\":\"init\"}'\nread line\n")
-	resetTUICooldown(t)
-	n := codexTestNode(t)
-	withFakeHub(t, n)
-	fakeTUIBridge(t, n)
-	id, err := n.assistantSend(t.Context(), "", t.TempDir(), "claude", "hello", nil, "", "", modelExecution{Interactive: true, OriginKnown: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer n.stopAssistant(id)
-	path := n.tuiInputPath(id)
-	j := orderJournal(t, path)
-	hub := time.Now().Add(5 * time.Second)
-	raw, _ := json.Marshal(map[string]any{"session_id": id, "interactive": true, "hub_input_at": hub})
-	if _, err = n.handleMethod(t.Context(), "session.interrupt", raw); err != nil {
-		t.Fatal(err)
-	}
-	resetTUICooldown(t)
-	n.state.update(id, func(st *sessionState) bool { st.RuntimeAssistant = true; return true })
-	raw, _ = json.Marshal(map[string]any{"session_id": id, "text": "queued", "client_msg_id": "delayed", "recover_owner_input": true, "claude_interactive": true, "hub_input_at": hub.Add(-time.Second)})
-	if _, err = n.handleMethod(t.Context(), "session.send", raw); err != nil {
-		t.Fatal(err)
-	}
-	p := n.localSessionProc(id)
-	p.mu.Lock()
-	in := p.written[len(p.written)-1]
-	p.mu.Unlock()
-	if in.recoverID != "delayed" {
-		t.Fatal("owner input was not tracked")
-	}
-	var buf bytes.Buffer
-	sink := &assistantProc{inputJournal: path, stdin: orderWriter{&buf}}
-	if err := sink.writeInput(in); err != nil {
-		t.Fatal(err)
-	}
-	if _, send, err := j.StageLine(buf.Bytes(), "", tuisubmit.InputPane{}, false); send || !errors.Is(err, tuisubmit.ErrInputStopped) {
-		t.Fatalf("late write sent=%v err=%v", send, err)
-	}
-	_, out, err := j.Recover(t.Context())
-	if err != nil || len(out) != 1 || out[0].State != devicewire.ModelInputCancelled {
-		t.Fatalf("missing cancellation: %v %v", out, err)
-	}
-}
-
-type orderWriter struct{ *bytes.Buffer }
-
-func (orderWriter) Close() error { return nil }
-
 func TestTUIStopOrderRecovery(t *testing.T) {
 	for _, skew := range []time.Duration{-5 * time.Second, 5 * time.Second} {
 		t.Run(skew.String(), func(t *testing.T) {
-			n, path := stopOrderNode(t)
+			path := filepath.Join(t.TempDir(), "inputs.json")
 			local := time.Now()
 			hub := local.Add(skew)
-			interruptAtHub(t, n, hub)
-			interruptAtHub(t, n, hub.Add(-time.Second))
+			interruptAtHub(t, path, hub)
+			interruptAtHub(t, path, hub.Add(-time.Second))
 			orderedLine(t, path, "before", "a", time.Now(), hub)
 			after := orderedLine(t, path, "after", "b", local.Add(-time.Second), hub.Add(time.Nanosecond))
 			for range 2 {
@@ -130,10 +69,10 @@ func TestTUIStopOrderRecovery(t *testing.T) {
 }
 
 func TestTUIStopOrderResend(t *testing.T) {
-	n, path := stopOrderNode(t)
+	path := filepath.Join(t.TempDir(), "inputs.json")
 	j := orderJournal(t, path)
 	hub := time.Now().Add(-5 * time.Second)
-	interruptAtHub(t, n, hub)
+	interruptAtHub(t, path, hub)
 	line := orderedLine(t, path, "same", "first", time.Now(), hub.Add(-time.Second))
 	if _, send, err := j.StageLine(line, "", tuisubmit.InputPane{}, false); send || !errors.Is(err, tuisubmit.ErrInputStopped) {
 		t.Fatalf("original sent=%v err=%v", send, err)
@@ -152,10 +91,10 @@ func TestTUIStopOrderResend(t *testing.T) {
 }
 
 func TestTUIStopOrderCompatibility(t *testing.T) {
-	n, path := stopOrderNode(t)
+	path := filepath.Join(t.TempDir(), "inputs.json")
 	j := orderJournal(t, path)
 	hub := time.Now().Add(time.Hour)
-	interruptAtHub(t, n, hub)
+	interruptAtHub(t, path, hub)
 	for _, tc := range []struct {
 		id        string
 		local, at time.Time
@@ -168,7 +107,7 @@ func TestTUIStopOrderCompatibility(t *testing.T) {
 	} {
 		line := orderedLine(t, path, tc.id, tc.id, tc.local, tc.at)
 		if tc.id == "legacy-stop" {
-			interruptAtHub(t, n, time.Time{})
+			interruptAtHub(t, path, time.Time{})
 		}
 		if _, send, err := j.StageLine(line, "", tuisubmit.InputPane{}, false); send != tc.want || !tc.want && !errors.Is(err, tuisubmit.ErrInputStopped) {
 			t.Errorf("%s sent=%v err=%v", tc.id, send, err)
@@ -177,18 +116,25 @@ func TestTUIStopOrderCompatibility(t *testing.T) {
 }
 
 func TestTUIStopOrderFallback(t *testing.T) {
-	n, path := stopOrderNode(t)
+	path := filepath.Join(t.TempDir(), "inputs.json")
 	j := orderJournal(t, path)
 	hub := time.Now().Add(-time.Minute)
-	interruptAtHub(t, n, hub)
+	interruptAtHub(t, path, hub)
 	old := orderedLine(t, path, "old", "a", time.Now(), hub.Add(-time.Second))
 	fresh := orderedLine(t, path, "new", "b", time.Now(), hub.Add(time.Second))
-	var typed, notice bytes.Buffer
-	b := &tuiBridge{spec: tuiSpec{Session: sidA, InputJournal: path, Print: []string{"/bin/cat"}}, inputJournal: j, tr: tuisubmit.NewTranslator(), out: &tuiOut{w: &notice}, stderr: io.Discard}
+	var typed bytes.Buffer
+	var notice error
+	var reports []devicewire.ModelInputReport
+	submitter := tuisubmit.NewSubmitter(j, path, tuisubmit.InputPane{}).Telling(io.Discard, func(r []devicewire.ModelInputReport) { reports = append(reports, r...) }, func(err error, _ int) { notice = err })
 	lines := make(chan []byte, 1)
 	lines <- fresh
 	close(lines)
-	if code := b.fallback(t.Context(), "test", [][]byte{old}, lines, &typed); code != 0 || !bytes.Equal(typed.Bytes(), fresh) || !strings.Contains(notice.String(), tuisubmit.ErrInputStopped.Error()) {
-		t.Fatalf("exit=%d typed=%s notice=%s", code, typed.String(), notice.String())
+	submitter.ForwardFallback(t.Context(), orderWriter{&typed}, [][]byte{old}, lines)
+	if !bytes.Equal(typed.Bytes(), fresh) || !errors.Is(notice, tuisubmit.ErrInputStopped) || len(reports) != 1 || reports[0].State != devicewire.ModelInputCancelled {
+		t.Fatalf("typed=%s notice=%v reports=%v", typed.String(), notice, reports)
 	}
 }
+
+type orderWriter struct{ *bytes.Buffer }
+
+func (orderWriter) Close() error { return nil }
