@@ -95,11 +95,6 @@ async function readTokenFileState(
   }
 }
 
-export async function tokenFileStamp(agyDir: string): Promise<string | null> {
-  const state = await readTokenFileState(agyDir);
-  return state ? state.stamp : null;
-}
-
 // agy 1.6.4+ stores macOS Keychain credentials under account "antigravity-unified" alongside
 // ~/.gemini/antigravity-unified-session, while older releases use "antigravity". When both exist,
 // the marker chooses the active item; when only one exists, falling back on exit 44 avoids false sign-outs.

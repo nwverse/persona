@@ -360,8 +360,6 @@ const seenText = (text: unknown) => queuedText(text).replace(ZERO_WIDTH_RE, "");
 
 // Antigravity dates an input to when it took it, also when it writes it down much later.
 const CLAIM_WINDOW_MS = 60_000;
-/** Whether a step dated created can record a message sent at. */
-const records = ({ at }: { at: number }, created: number) => atOrAfter(created, at) && created <= at + CLAIM_WINDOW_MS;
 
 // How many other sends of the same words an input remembers. More than that leave it in doubt.
 const MAX_OTHERS = 32;
@@ -395,8 +393,11 @@ function sendsNear(input: QueuedInput, state: State): Sent[] {
 
 /** The steps that record written inputs, by content and time. A place in the transcript can shift, and Antigravity can
  *  use a step number again, so neither keeps an input unconfirmed. Sends of the same words within a minute take one step
- *  each, in order. When there are more or fewer steps than sends, nobody can say which is which: no claim. */
-function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: NativeStep) => boolean, whole: ReadonlyMap<NativeStep, NativeStep>) {
+ *  each, in order. When there are more or fewer steps than sends, nobody can say which is which: no claim. The short
+ *  export leaves out the middle of a long input: full reads it from the other one. */
+async function claimSteps(
+  state: State, steps: readonly NativeStep[], owned: (step: NativeStep) => boolean, full: (step: NativeStep) => Promise<NativeStep | undefined>,
+) {
   const claims = new Map<NativeStep, QueuedInput>(), contested = new Set<NativeStep>();
   const open = state.inputs.flatMap(input => {
     if (!input.dispatch || !seenText(input.text) && !input.images.length || (input.dispatch.others?.length ?? 0) >= MAX_OTHERS) return [];
@@ -404,17 +405,19 @@ function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: Na
   });
   if (!open.length) return claims;
   const from = Math.min(...open.map(({ sends }) => sends[0]!.at)), until = Math.max(...open.map(({ sends }) => sends.at(-1)!.at)) + CLAIM_WINDOW_MS;
-  const dated: { step: NativeStep; created: number }[] = [];
+  const dated: { step: NativeStep; created: number; text: string }[] = [];
   for (const step of steps) {
     if (!explicitInput(step)) continue;
     const created = Date.parse(step.created_at!);
-    if (atOrAfter(created, from) && created <= until) dated.push({ step, created });
+    if (!atOrAfter(created, from) || created > until) continue;
+    const whole = isTruncatedStep(step) ? await full(step) : step;
+    if (whole) dated.push({ step, created, text: seenText(whole.content) });
   }
+  const records = (send: Sent, created: number) => atOrAfter(created, send.at) && created <= send.at + CLAIM_WINDOW_MS;
   for (const { input, sends } of open) {
     const text = seenText(input.text), images = input.images.length;
-    const found = dated.filter(({ step, created }) => sends.some(send => records(send, created)) && !step.client_msg_id &&
-      step.status === "DONE" && Number.isSafeInteger(step.step_index) && (whole.has(step) || !isTruncatedStep(step)) &&
-      seenText((whole.get(step) ?? step).content) === text &&
+    const found = dated.filter(({ step, created, text: words }) => sends.some(send => records(send, created)) && !step.client_msg_id &&
+      step.status === "DONE" && Number.isSafeInteger(step.step_index) && words === text &&
       (!images || mediaImages(step).length === images));
     if (found.length !== sends.length || !found.every(({ created }, i) => records(sends[i]!, created))) continue;
     const { step } = found[sends.findIndex(send => send.input)]!;
@@ -564,7 +567,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     validMarker: d => Number.isSafeInteger(d?.ordinal) && d.ordinal > 0 &&
       Number.isSafeInteger(d.after) && Number.isSafeInteger(d.at) && d.at > 0 &&
       (d.others === undefined || Array.isArray(d.others) && d.others.length <= MAX_OTHERS &&
-        d.others.every(other => Number.isSafeInteger(other?.at) && other.at > 0 && Number.isSafeInteger(other.images) && other.images >= 0)),
+        d.others.every(other => other?.at > 0 && other.images >= 0)),
     validEcho: echo => Number.isSafeInteger(echo?.ordinal) && echo.ordinal > 0 &&
       typeof echo.digest === "string" && ECHO_DIGEST_RE.test(echo.digest) &&
       (echo.digests === undefined || Array.isArray(echo.digests) && echo.digests.length <= MAX_EXTRA_DIGESTS &&
@@ -585,8 +588,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     if (by && lately.some(sent => sent.by === by)) return; // written once more after a refusal that delivered nothing
     const markers = new Map<QueuedInput, Dispatch>();
     const add = (to: QueuedInput, others: OtherSend[]) => {
-      const known = to.dispatch!.others ?? [];
-      if (others.length && known.length < MAX_OTHERS) markers.set(to, { ...to.dispatch!, others: [...known, ...others].slice(0, MAX_OTHERS) });
+      if (others.length) markers.set(to, { ...to.dispatch!, others: [...to.dispatch!.others ?? [], ...others].slice(0, MAX_OTHERS) });
     };
     const state = journal.state(rawId), mark = `sent ${digest(words)} `;
     let waits = false;
@@ -1353,17 +1355,11 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       const echo = echoDigest(step.native_step_index ?? step.step_index, cleanUserText(step.content), step.created_at);
       return state.receipts.some(receipt => hasEchoDigest(receipt.echo, echo));
     };
-    // The short export leaves out the middle of a long input. Its words are then those of the full record.
-    const whole = new Map<NativeStep, NativeStep>();
-    for (const step of steps) {
-      const created = Date.parse(step.created_at!);
-      if (!explicitInput(step) || !isTruncatedStep(step) || !state.inputs.some(({ dispatch: d }) =>
-        d && [d, ...d.others ?? []].some(send => records(send, created)))) continue;
+    const claims = await claimSteps(state, steps, owned, async step => {
       const found = await findValidatedFull(step, undefined, stepNativeSeq(step));
-      if (found) whole.set(step, found.step);
-      else pendingFull = true;
-    }
-    const claims = claimSteps(state, steps, owned, whole), claimed = new Set(claims.values());
+      if (!found) pendingFull = true;
+      return found?.step;
+    }), claimed = new Set(claims.values());
     for (const step of steps) {
       if (!explicitInput(step)) continue;
       ordinal++;
