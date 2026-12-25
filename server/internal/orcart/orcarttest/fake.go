@@ -808,6 +808,37 @@ func validate(method string, p map[string]any) string {
 		return first(str("sessionId", true), str("name", true))
 	case "agentSession.rewind":
 		return first(envelopeOf(p), str("itemId", true), str("expectedEpoch", true))
+	case "agentActivity.marks":
+		if epoch, ok := p["epoch"]; ok {
+			if s, ok := epoch.(string); !ok || len(s) > 64 {
+				return "invalid epoch"
+			}
+		}
+		if v, ok := p["sinceRevision"]; ok {
+			if n, ok := v.(float64); !ok || n < 0 || n != float64(int64(n)) {
+				return "invalid sinceRevision"
+			}
+		}
+		return ""
+	case "agentActivity.setRead":
+		keys, _ := p["paneKeys"].([]any)
+		if len(keys) < 1 || len(keys) > 500 {
+			return "invalid paneKeys"
+		}
+		for _, k := range keys {
+			if s, ok := k.(string); !ok || s == "" || len(s) > 512 {
+				return "invalid pane key"
+			}
+		}
+		if _, ok := p["read"].(bool); !ok {
+			return "missing read flag"
+		}
+		if v, ok := p["upToTimestamp"]; ok {
+			if n, ok := v.(float64); !ok || n <= 0 {
+				return "invalid upToTimestamp"
+			}
+		}
+		return ""
 	case "agentSession.acknowledgeAttention":
 		cursor, isObject := p["observedCursor"].(map[string]any)
 		epoch, _ := cursor["epoch"].(string)
