@@ -38,7 +38,6 @@ type request struct {
 
 	seen           schemaViews
 	compactSurface bool // shape of the last tools/list reply sent to this caller
-	promoted       []string
 }
 
 type response struct {
@@ -152,9 +151,6 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 		mu.Lock()
 		req.seen = seen
 		req.compactSurface = advertised.SOTA != nil
-		if len(advertised.Promoted) > 0 {
-			req.promoted = directory.advertisedPromotions(advertised)
-		}
 		inflight[key] = append(inflight[key], call)
 		mu.Unlock()
 		wg.Add(1)
@@ -170,8 +166,6 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 			rctx = context.WithValue(rctx, toolsListedKey{}, func(snapshot toolSnapshot) {
 				listed = &snapshot
 			})
-			var promotion *sotaPromotion
-			rctx = context.WithValue(rctx, sotaPromotionKey{}, func(staged sotaPromotion) { promotion = &staged })
 			staged := schemaViews{}
 			rctx = context.WithValue(rctx, stagedSchemasKey{}, staged)
 			res, rerr := handle(rctx, version, req)
@@ -208,10 +202,6 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 				return ok
 			}
 			switch {
-			case promotion != nil:
-				if directory.finishPromotion(*promotion, reply) {
-					updateTools()
-				}
 			case listed != nil:
 				latest := directory.current()
 				listed = &latest
@@ -504,7 +494,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			if route.rpcErr != nil {
 				return nil, route.rpcErr
 			}
-			if route.answer != nil || route.deferredAnswer {
+			if route.answer != nil {
 				return route.answer, nil
 			}
 			// Validated persona_tool_call / persona_call dispatch: unpack to the original tool name and continue
@@ -519,8 +509,6 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			if result := searchWorkTools(ctx, p.Arguments); result != nil {
 				return result, nil
 			}
-		} else if slices.Contains(req.promoted, p.Name) {
-			via = assistantwire.MCPCallViaDiscovered
 		}
 		if compactSurface {
 			if err := toolfold.ValidateCompactCall(p.Name, p.Arguments); err != nil {
