@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -32,6 +33,8 @@ type testDeps struct {
 	live    map[string]string // the running sessions and their folders
 	busy    bool              // a session is in a turn, so an idle stop leaves it
 	alias   map[string]string // earlier ids
+	started map[string]string // the folders sessions were started in
+	runs    map[string]string // where their programs are, when it is not where the terminal was opened
 	stuck   bool              // no session stops
 	runtime bool              // starts go to another program than a terminal Agent
 }
@@ -56,7 +59,8 @@ func (d *testDeps) Expand(path string) string {
 	}
 	return path
 }
-func (d *testDeps) SessionFolder(id string) string { return d.live[id] }
+func (d *testDeps) SessionFolder(id string) string { return cmp.Or(d.started[id], d.live[id]) }
+func (d *testDeps) RunsIn(id string) string        { return cmp.Or(d.runs[id], d.live[id]) }
 func (d *testDeps) Live() map[string]string        { return maps.Clone(d.live) }
 func (d *testDeps) Terminal(_ context.Context, _, _, agentType string) bool {
 	return !d.runtime && agentType != "cursor"
@@ -1251,4 +1255,285 @@ func TestAMessageDoesNotWakeASecondSession(t *testing.T) {
 	must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
 	_, _, err := r.admit("session.source_send", map[string]any{"session_id": "s1"})
 	wantCode(t, err, wire.CodeHandoffClosed)
+}
+
+// letThrough are the calls about a session a closed copy still takes: they read it, end it or name it.
+var letThrough = strings.Fields(`session.items session.items_window session.item session.image session.visualization session.input_previews
+	session.info session.get session.list session.search session.transcript session.snapshot session.execution session.skills
+	session.branches session.branch_subtree session.swarm session.context_detail session.share_projection
+	session.echoes session.echo_status session.screen session.screen.before session.watch session.unwatch
+	session.seen session.focus session.follow session.unfollow session.start.options session.route_fence
+	session.interrupt session.owner_interrupt session.stop session.stop_if_idle session.close session.close_task_terminal
+	session.retire session.retire_guarded session.archive session.archive_guarded session.unarchive
+	session.rename_tab_if_current start.status checkpoint.list checkpoint.discard
+	terminal.unwatch terminal.pace terminal.resize terminal.keepalive terminal.output.grant terminal.output.lease panes.close`)
+
+// sessionMethods are the names in the node's source and the wire packages that a call about a session can have.
+func sessionMethods(t *testing.T) []string {
+	t.Helper()
+	name := regexp.MustCompile(`"((?:session|assistant|codex|claude|terminal|checkpoint|start|agent)\.[a-z_]+(?:\.[a-z_]+)*)"`)
+	found := map[string]bool{}
+	for _, dir := range []string{"../..", "../../agentexec/termhost", "../../../proto", "../../../nodeproto", "../../../devicewire", "../../../assistantwire"} {
+		files := must[[]string](t)(filepath.Glob(filepath.Join(dir, "*.go")))
+		for _, f := range files {
+			if strings.HasSuffix(f, "_test.go") {
+				continue
+			}
+			for _, m := range name.FindAllStringSubmatch(string(must[[]byte](t)(os.ReadFile(f))), -1) {
+				found[m[1]] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(found))
+}
+
+// Every method of the node about a session is refused at once when its copy expired or was revoked, unless it only
+// reads or ends the session. The names come from the source, so one that is added later is in this test.
+func TestEverySessionCallEndsWithTheHandoff(t *testing.T) {
+	methods := sessionMethods(t)
+	for _, m := range []string{"codex.answer", "codex.owner_answer", "session.queue.send_now", "session.queue.edit", "session.rewind", "session.send",
+		"session.send_unseen", "session.send_once", "session.source_send", "session.a2a.send", "session.a2a.wake", "session.keys", "session.modes",
+		"session.switch", "session.clear", "session.attach", "session.rename", "session.codex.takeover.prepare", "session.codex.takeover.commit",
+		"session.claude.takeover.prepare", "session.claude.takeover.commit", "start.continue", "agent.goal_sync", "checkpoint.restore", "checkpoint.fork",
+		"terminal.input", "terminal.click", "terminal.scroll", "terminal.mouse"} {
+		if !Held(m) {
+			t.Errorf("%s is not held", m)
+		}
+		if !slices.Contains(methods, m) && !strings.HasPrefix(m, "session.a2a.") {
+			t.Errorf("%s was not found in the source: the search is broken", m)
+		}
+	}
+	for name, end := range map[string]struct {
+		code string
+		do   func(r *rig)
+	}{
+		"expired": {wire.CodeHandoffExpired, func(r *rig) { r.clock = r.grant.ExpiresAt }},
+		"revoked": {wire.CodeHandoffClosed, func(r *rig) {
+			must[*wire.CodeHandoffState](r.t)(r.work.Shut(r.t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newRig(t, sample())
+			tree, _ := r.send("app")
+			_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+			done("s1", false)
+			r.workDeps.live["s1"], r.workDeps.stuck = tree, true // it does not stop, and the sweep has not come by
+			end.do(r)
+			for _, m := range methods {
+				params := map[string]any{"session_id": "s1", "control": map[string]any{"cols": 80}}
+				raw, _ := json.Marshal(params)
+				_, _, err := r.admit(m, params)
+				looked := r.work.AdmitEvent(t.Context(), m, raw)
+				if slices.Contains(letThrough, m) {
+					if err != nil || looked != nil {
+						t.Errorf("%s is refused: %v, %v", m, err, looked)
+					}
+				} else if refusalCode(err) != end.code || refusalCode(looked) != end.code {
+					t.Errorf("%s got %v and %v, want %s", m, err, looked, end.code)
+				}
+			}
+			for _, folder := range []string{"", tree} {
+				if err := r.work.CheckSession(map[bool]string{true: "s1"}[folder == ""], folder); err == nil {
+					t.Errorf("a late answer goes on (folder %q)", folder)
+				}
+			}
+			if err := r.work.CheckSession("other", t.TempDir()); err != nil {
+				t.Errorf("a session elsewhere is held: %v", err)
+			}
+		})
+	}
+}
+
+// A caller cannot pick the handoff it is judged by, and an earlier id gets what the session it leads to gets.
+func TestTheSessionDecidesNotTheCaller(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("waiting", false)
+	r.workDeps.alias = map[string]string{"waiting": "thread", "older": "thread", "stranger": "elsewhere"}
+	r.workDeps.live = map[string]string{"thread": tree, "elsewhere": t.TempDir()}
+	for _, id := range []string{"waiting", "older", "thread"} {
+		if _, _, err := r.admit("session.send", map[string]any{"session_id": id}); err != nil {
+			t.Errorf("%s cannot be written to: %v", id, err)
+		}
+	}
+	r.workDeps.live["second"] = tree
+	r.workDeps.alias["waiting"] = "gone" // an earlier id of a session that does not run wakes no second one
+	_, _, err := r.admit("session.send", map[string]any{"session_id": "waiting"})
+	wantCode(t, err, wire.CodeHandoffDenied)
+	r.workDeps.alias["waiting"], r.workDeps.stuck = "thread", true
+
+	r.clock = r.grant.ExpiresAt
+	for _, id := range []string{"waiting", "older", "thread"} {
+		_, _, err := r.admit("session.send", map[string]any{"session_id": id, "cwd": t.TempDir()})
+		wantCode(t, err, wire.CodeHandoffExpired)
+	}
+	if _, _, err := r.admit("session.send", map[string]any{"session_id": "stranger"}); err != nil {
+		t.Errorf("a session outside is held: %v", err)
+	}
+}
+
+func TestASessionOfOneHandoffDoesNotGoOnInAnother(t *testing.T) {
+	r := newRig(t, sample())
+	first, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": first})
+	done("s1", false)
+	r.grant.ID = "ho_89abcdef0123456789abcdef"
+	second, _ := r.send("app")
+	_, _, err := r.admit("session.start", map[string]any{"cwd": second, "resume_session_id": "s1"})
+	wantCode(t, err, wire.CodeHandoffDenied)
+	must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
+	_, _, err = r.admit("codex.answer", map[string]any{"session_id": "s1", "cwd": second}) // the open one does not cover it
+	wantCode(t, err, wire.CodeHandoffClosed)
+}
+
+func TestATerminalInACopyIsItsAgents(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("s1", false)
+	r.workDeps.live["s1"], r.workDeps.alias = tree, map[string]string{"pane:p1": "s1"}
+	drive := map[string]any{"cols": 80}
+	for _, id := range []string{"s1", "pane:p1"} {
+		if _, _, err := r.admit("terminal.watch", map[string]any{"session_id": id, "control": drive}); err != nil {
+			t.Errorf("the Agent's own terminal %s: %v", id, err)
+		}
+	}
+	delete(r.workDeps.live, "s1") // it quit, and its shell is left
+	r.workDeps.live["pane:p2"] = tree
+	for _, id := range []string{"s1", "pane:p2"} {
+		if _, _, err := r.admit("terminal.watch", map[string]any{"session_id": id}); err != nil {
+			t.Errorf("looking at %s: %v", id, err)
+		}
+	}
+	delete(r.workDeps.live, "pane:p2")
+	_, _, err := r.admit("terminal.watch", map[string]any{"session_id": "s1", "control": drive})
+	wantCode(t, err, wire.CodeHandoffDenied)
+	r.workDeps.live["pane:p2"] = tree
+	for _, m := range []string{"panes.split", "panes.git"} {
+		_, _, err = r.admit(m, map[string]any{"pane": "p2"})
+		wantCode(t, err, wire.CodeHandoffDenied)
+	}
+	for _, m := range []string{"checkpoint.fork", "checkpoint.restore"} {
+		_, _, err = r.admit(m, map[string]any{"session_id": "s1"})
+		wantCode(t, err, wire.CodeHandoffDenied)
+	}
+	r.clock, r.workDeps.stuck = r.grant.ExpiresAt, true
+	for _, m := range []string{"start.keys", "start.answer"} {
+		_, _, err = r.admit(m, map[string]any{"pane": "p2"})
+		wantCode(t, err, wire.CodeHandoffExpired)
+	}
+}
+
+func TestACallThatHalfReadsIsStillHeld(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("s1", false)
+	r.workDeps.live["s1"] = tree
+	raw := json.RawMessage(`{"pane":1,"session_id":"s1","text":"x"}`)
+	_, _, _, err := r.work.Admit(t.Context(), "session.codex.takeover.commit", raw)
+	wantCode(t, err, wire.CodeHandoffDenied)
+	wantCode(t, r.work.AdmitEvent(t.Context(), "terminal.input", raw), wire.CodeHandoffDenied)
+	if err := r.work.AdmitEvent(t.Context(), "terminal.input", json.RawMessage(`{"pane":1,"session_id":"s2"}`)); err != nil {
+		t.Errorf("a session elsewhere is held: %v", err)
+	}
+}
+
+func TestASessionThatComesUpAfterTheEndIsStopped(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	r.clock, r.workDeps.live["s1"] = r.grant.ExpiresAt, tree
+	done("s1", false)
+	if !slices.Equal(r.workDeps.stopped, []string{"s1"}) {
+		t.Errorf("stopped %v", r.workDeps.stopped)
+	}
+}
+
+// An Agent that was still coming up when its copy closed is ended when it is seen, also after the copy is gone.
+func TestAnAgentThatCameUpLateIsEnded(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
+	for i, id := range []string{"late", "later"} {
+		r.workDeps.live = map[string]string{id: tree, "elsewhere": t.TempDir()}
+		r.work.Sweep(t.Context())
+		if len(r.workDeps.stopped) != i+1 || r.workDeps.stopped[i] != id {
+			t.Errorf("stopped %v, want %s last", r.workDeps.stopped, id)
+		}
+		must[*wire.CodeHandoffPurged](t)(r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeUnchanged}))
+	}
+}
+
+// The tab a copy left behind is the user's: an Agent started there for other work is neither stopped nor held.
+func TestAnAgentOfTheUsersInALeftTabIsLeftAlone(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
+	r.workDeps.live["own"], r.workDeps.runs = tree, map[string]string{"own": t.TempDir()}
+	r.work.Sweep(t.Context())
+	must[*wire.CodeHandoffPurged](t)(r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeUnchanged}))
+	r.work.Sweep(t.Context())
+	if len(r.workDeps.stopped) != 0 {
+		t.Errorf("stopped %v", r.workDeps.stopped)
+	}
+	if _, _, err := r.admit("session.send", map[string]any{"session_id": "own"}); err != nil {
+		t.Errorf("it is held: %v", err)
+	}
+}
+
+func TestAReturnUnderWayEndsWithItsTime(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("s1", false)
+	must[*wire.CodeHandoffPackage](t)(r.collect())
+	if r.work.Ended("s1") || r.work.NextEnd() == nil {
+		t.Error("a return under way counts as ended, or its end is not waited for")
+	}
+	r.clock = r.grant.ExpiresAt
+	if !r.work.Ended("s1") {
+		t.Error("a return whose time ran out does not count as ended")
+	}
+}
+
+// Some Agents are named by their pane, and the pane's id can come again after the copy is gone.
+func TestAnIDThatComesAgainElsewhereIsAnother(t *testing.T) {
+	r := newRig(t, sample())
+	tree, _ := r.send("app")
+	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
+	done("agy-w1-p1", false)
+	r.workDeps.started = map[string]string{"agy-w1-p1": tree}
+	r.workDeps.live["agy-w1-p1"] = t.TempDir()
+	must[*wire.CodeHandoffState](t)(r.work.Shut(t.Context(), wire.CodeHandoffSealRequest{ID: testID}))
+	r.workDeps.live["agy-w1-p1"] = t.TempDir()
+	_, _, err := r.admit("session.send", map[string]any{"session_id": "agy-w1-p1"})
+	wantCode(t, err, wire.CodeHandoffClosed) // the copy is still there
+	must[*wire.CodeHandoffPurged](t)(r.work.Purge(t.Context(), wire.CodeHandoffPurgeRequest{ID: testID, Proof: wire.CodeHandoffPurgeUnchanged}))
+	if _, _, err := r.admit("session.send", map[string]any{"session_id": "agy-w1-p1"}); err != nil {
+		t.Errorf("another session is held: %v", err)
+	}
+	delete(r.workDeps.live, "agy-w1-p1")
+	_, _, err = r.admit("session.start", map[string]any{"cwd": t.TempDir(), "resume_session_id": "agy-w1-p1"})
+	wantCode(t, err, wire.CodeHandoffClosed)
+}
+
+func TestTheEndIsNotWaitedOutByTheMinute(t *testing.T) {
+	r := newRig(t, sample())
+	if r.work.NextEnd() != nil {
+		t.Error("an end with no copy")
+	}
+	r.send("app")
+	r.clock = r.grant.ExpiresAt.Add(-20 * time.Millisecond)
+	select {
+	case <-r.work.NextEnd():
+	case <-time.After(5 * time.Second):
+		t.Error("the end of the copy did not come")
+	}
+	r.clock = r.grant.ExpiresAt
+	r.work.Sweep(t.Context())
+	if r.work.NextEnd() != nil {
+		t.Error("a closed copy still has an end")
+	}
 }

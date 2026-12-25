@@ -57,6 +57,8 @@ type Deps interface {
 	SessionFolder(session string) string
 	// Live are the running sessions with their folders.
 	Live() map[string]string
+	// RunsIn is the folder a running session's own program is in: its terminal may have been opened in another.
+	RunsIn(session string) string
 	// Terminal reports whether a start goes to a terminal Agent, whose mode and environment this node sets itself.
 	Terminal(ctx context.Context, kind, launcher, agentType string) bool
 	// CurrentID is the id a session goes by now, when the given one is an earlier id of it.
@@ -355,9 +357,27 @@ func (k *Keeper) Sweep(ctx context.Context) {
 	}
 }
 
+// underWay are the phases in which a copy still has an end to come to.
+var underWay = []wire.CodeHandoffPhase{wire.CodeHandoffActive, wire.CodeHandoffFrozen}
+
+// NextEnd ticks when the next open copy's time is over, so that its session is stopped then and not at the next look
+// around. It is nil when none is open.
+func (k *Keeper) NextEnd() <-chan time.Time {
+	var next time.Duration
+	for _, r := range k.records(sideWork) {
+		if left := r.Grant.ExpiresAt.Sub(k.now()); slices.Contains(underWay, r.Phase) && r.Reason == "" && left > 0 && (next == 0 || left < next) {
+			next = left
+		}
+	}
+	if next == 0 {
+		return nil
+	}
+	return time.After(next)
+}
+
 func (k *Keeper) sweepOne(ctx context.Context, r *record) error {
 	id, now := r.Grant.ID, k.now()
-	if len(r.ToStop) > 0 {
+	if len(r.ToStop) > 0 || len(k.strays(r)) > 0 {
 		if err := k.stopLeft(ctx, id); err != nil {
 			return err
 		}

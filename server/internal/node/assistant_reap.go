@@ -458,6 +458,9 @@ func (n *Node) reapAssistants(ctx context.Context) {
 	defer t.Stop()
 	for {
 		select {
+		case <-n.codeHandoffs().NextEnd():
+			n.sweepCodeHandoffs(ctx)
+			continue
 		case <-ctx.Done():
 			n.mu.Lock()
 			ids := make([]string, 0, n.processes.Count())
@@ -485,8 +488,21 @@ func (n *Node) reapAssistants(ctx context.Context) {
 		n.sweepAssistants()
 		n.sweepAgyIdleCompactions(ctx, n.agyNow())
 		n.sweepCacheWarm(ctx, time.Now())
-		n.codeHandoffs().Sweep(ctx)
+		n.sweepCodeHandoffs(ctx)
 	}
+}
+
+// sweepCodeHandoffs looks after the lent copies beside the loop, one look at a time: ending a session can take a while.
+func (n *Node) sweepCodeHandoffs(ctx context.Context) {
+	if n.handoffSweeps.Add(1) > 1 {
+		return // the one that runs looks again when it is through
+	}
+	go func() {
+		for asked := int32(0); !n.handoffSweeps.CompareAndSwap(asked, 0); {
+			asked = n.handoffSweeps.Load()
+			n.codeHandoffs().Sweep(ctx)
+		}
+	}()
 }
 
 // sweepAssistants is one look of reapAssistants: it compacts the idle processes worth compacting before they go

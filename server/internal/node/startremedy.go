@@ -91,19 +91,15 @@ func (n *Node) startKeys(ctx context.Context, pane, text string, keys []string) 
 	if _, ok := n.keptStartTab(pane); !ok {
 		return errStartTabGone
 	}
-	h, ref, err := n.paneHost(pane)
-	if err != nil {
-		return err
-	}
 	ctx = withStartTyping(ctx, pane)
 	n.markKeptTyped(pane) // before the keys: a start that claims the tab meanwhile waits too
 	if text != "" {
-		if err := h.SendText(ctx, ref, text); err != nil {
+		if err := n.sendText(ctx, pane, text); err != nil {
 			return err
 		}
 	}
 	if len(keys) > 0 {
-		return h.SendKeys(ctx, ref, keys...)
+		return n.sendKeys(ctx, pane, keys...)
 	}
 	return nil
 }

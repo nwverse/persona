@@ -560,6 +560,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if err := n.resident.HandoverHold().CallAfterConnHold(ctx, &n.mgrEpoch, func() error { return n.peer.Call(ctx, "mcp.call", params, &res) }); err != nil {
 				res = proto.TextResult("Persona hub error: "+err.Error(), true)
 			}
+			res = n.lateResult(viewSession, req.Name, res)
 			if res.IsError && res.ErrorKind == toolschema.Outdated {
 				localext.EvictSession(&n.toolVisibility, mcpSID)
 			}

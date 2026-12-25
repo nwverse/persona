@@ -34,7 +34,7 @@ purge the packages            ◀── only then "deleted"
 | `failed` | It was refused on the way, never opened, and what had arrived is deleted. |
 
 The manager repeats an unfinished step every minute, and after a restart. Each node also closes an expired copy and
-finishes an interrupted deletion by itself, without a manager.
+finishes an interrupted deletion by itself, while it is connected or within a minute of connecting again.
 
 ## Who decides what
 
@@ -45,9 +45,15 @@ Rules are enforced by programs, not by prompts:
 | The sender may read the repository | The source node: an Agent can send only the repository it works in, the read guard applies, and the repository's remote must answer `git ls-remote` with the sign-in that account already has. Git asks from outside the repository, so nothing the repository's own configuration names is run. |
 | Both computers are confirmed; a read-only Agent cannot allow changes | The manager, before the card and again after it |
 | The owner agrees | A card names the repository and its remote, the folders and what is left out, both computers, the permission and the time. It is asked for the first handoff of a repository to a computer, after 30 days, when the folder or the remote is another one, and whenever more folders, a higher permission, a longer time or a larger size is asked. For an Agent's repository without a remote it is asked every time, since nothing shows who may read it. Revoking any handoff withdraws the consent for that repository and computer, also after the handoff ended. |
-| `read` takes nothing back; `edit` may never push | The receiving node starts sessions only in a terminal, where it can hold and stop them. `read` allows `plan` mode alone, enforced as read-only; `edit` allows `default`, `acceptEdits` and `plan`. Every start method is checked, and a terminal start once more where its final folder is known. Panes and plain shells are not opened in a copy. The source refuses a return of a `read` handoff. Terminals started in a copy get `GIT_ALLOW_PROTOCOL=none`. |
+| `read` takes nothing back; `edit` may never push | The receiving node starts sessions only in a terminal, where it can hold and stop them. `read` allows `plan` mode alone, enforced as read-only; `edit` allows `default`, `acceptEdits` and `plan`. Every start method is checked, and a terminal start once more where its final folder is known. Panes, plain shells and preview servers are not opened in a copy, and an approved plan goes on in a mode the grant allows. The source refuses a return of a `read` handoff. Terminals started in a copy get `GIT_ALLOW_PROTOCOL=none`. |
 | No passing on | One session per handoff unless `delegate` is true (then more on the same computer). `file_transfer`, web publishing and the dispatch tools refuse a session that works in the copy. |
-| Expiry and revocation | Both sides keep the time. Closing refuses new messages, renames the copy, removes its folder permissions and stops its sessions; one that does not stop is reported and tried again. |
+| Expiry and revocation | Both sides keep the time. Closing renames the copy, removes its folder permissions and stops its sessions; one that does not stop is reported and tried again. |
+| Nothing goes to a session after that | The node compares the time and the state at each call, so it does not wait for the sessions to stop. Every call about a session is held (messages, answers, the queue, modes, rewind, takeover, start questions, keys and driven terminals) except a list of those that read or end it (`harmless` in `codehandoff/admit.go`), so a new method is held until it is listed. What the node itself typed later (a message, plan, model or name that waited, a repeat) is looked at again where it enters the terminal or the Codex connection; so are an answer to a card and a tool's late result. |
+| Which session a call is about | The node's own records and folders decide, not the folder a caller names. An earlier id of a session counts as the session it leads to now. |
+
+The node stops the sessions when the time is over, not at its next look around, and that can take some seconds. Until
+then the node cannot hold back what does not pass through it: keys typed in the owner's full herdr view or at the
+computer, and messages the Agent already had in its own queue.
 
 Defaults: 7 days (30 at most), 200 MB (1 GB at most), 20,000 files at most.
 

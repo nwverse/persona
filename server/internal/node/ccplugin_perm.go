@@ -18,7 +18,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
-	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -315,7 +314,7 @@ func (n *Node) askCCPluginPermission(ctx context.Context, claude claudeProc, in 
 			}
 			return map[string]any{"behavior": "deny", "message": msg}, false
 		}
-		mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(sid))
+		mode := n.planAfter(ix, res, sid)
 		if desktopEntrypoint(claude.Entrypoint) {
 			mode = desktopStartMode(mode) // Desktop drops bypassPermissions, including a saved plan_then choice.
 		}

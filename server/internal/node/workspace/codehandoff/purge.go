@@ -171,7 +171,7 @@ func (k *Keeper) finishPurge(r *record) (*wire.CodeHandoffPurged, error) {
 		return nil, err
 	}
 	if r.Phase != wire.CodeHandoffPurging {
-		if r.ToStop == nil && r.Side == sideWork { // the Agent that returned it ends once its turn is over
+		if r.Phase == wire.CodeHandoffFrozen && r.ToStop == nil { // the Agent that returned it ends once its turn is over; a closed copy stopped its own
 			r.ToStop = k.sessionsOf(r)
 		}
 		r.Phase, r.Purged = wire.CodeHandoffPurging, &wire.CodeHandoffPurged{}
@@ -241,7 +241,23 @@ func (k *Keeper) stopLeft(ctx context.Context, id wire.CodeHandoffID) error {
 	if err != nil {
 		return err
 	}
+	r.ToStop = append(r.ToStop, k.strays(r)...)
 	return k.stop(ctx, r, r.Reason == "")
+}
+
+// strays are sessions that run in a copy after it was closed or deleted and were not seen then, as an Agent that was
+// still coming up. They are told by the
+// folder their program is in: a tab the copy left behind may hold an Agent of the user's own by now.
+func (k *Keeper) strays(r *record) (ids []string) {
+	if r.Side != sideWork || !slices.Contains([]wire.CodeHandoffPhase{wire.CodeHandoffSealed, wire.CodeHandoffPurging, wire.CodeHandoffPurgedNow}, r.Phase) {
+		return nil
+	}
+	for id := range k.deps.Live() {
+		if _, in := k.inWork(k.deps.RunsIn(id), r.Grant.ID); in && !slices.Contains(r.ToStop, id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // writable takes the write permission of everything under dir away, or gives it back. It follows no link.

@@ -527,6 +527,9 @@ func deliveryRefusal(err error) error {
 	if errors.Is(err, errShellOnly) {
 		return shellOnlyRefusal()
 	}
+	if own := (*rpc.Error)(nil); errors.As(err, &own) && strings.HasPrefix(own.Code, "code_handoff_") {
+		return own // it says why itself
+	}
 	if errors.Is(err, errTerminalFinished) {
 		return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_finished"), map[string]any{"reason": "terminal_finished"})
 	}

@@ -252,7 +252,15 @@ func (n *Node) canTypeText(pane string) bool {
 	return !ok || t.CanTypeText()
 }
 
+// paneTakes refuses typing into a lent copy that is closed; nothing was typed then, and the sender is told so.
+func (n *Node) paneTakes(pane string) error {
+	return host.Mark(n.codeHandoffs().CheckSession(panePrefix+pane, ""), host.ErrNotDelivered)
+}
+
 func (n *Node) sendText(ctx context.Context, pane, text string) error {
+	if err := n.paneTakes(pane); err != nil {
+		return err
+	}
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
 		return err
@@ -260,7 +268,15 @@ func (n *Node) sendText(ctx context.Context, pane, text string) error {
 	return h.SendText(ctx, ref, text)
 }
 
+// endingKeys are the keys that only stop, leave or empty something: a lent copy that is closed still takes them.
+var endingKeys = []string{"esc", "escape", "ctrl+c", "ctrl+d", "ctrl+u", "backspace"}
+
 func (n *Node) sendKeys(ctx context.Context, pane string, keys ...string) error {
+	if slices.ContainsFunc(keys, func(key string) bool { return !slices.Contains(endingKeys, key) }) {
+		if err := n.paneTakes(pane); err != nil {
+			return err
+		}
+	}
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
 		return err
@@ -269,8 +285,12 @@ func (n *Node) sendKeys(ctx context.Context, pane string, keys ...string) error 
 }
 
 // hostPrompt is the host's own prompt (no fallback; prompt types when the host knows no agent there). Hosts paste the
-// text, where a control character could end the paste and press keys: every caller's text goes in inert.
+// text, where a control character could end the paste and press keys: every caller's text goes in inert. Whatever was
+// queued, held or repeated ends here, in sendText or in sendKeys, so these three ask whether a lent copy is still open.
 func (n *Node) hostPrompt(ctx context.Context, pane, text string) error {
+	if err := n.paneTakes(pane); err != nil {
+		return err
+	}
 	h, ref, err := n.paneHost(pane)
 	if err != nil {
 		return err

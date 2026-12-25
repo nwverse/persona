@@ -83,7 +83,7 @@ func (d handoffDeps) Expand(path string) string {
 }
 func (d handoffDeps) Logf(format string, args ...any) { d.n.logf(format, args...) }
 func (d handoffDeps) StopSession(ctx context.Context, id string, onlyIdle bool) error {
-	_, err := d.n.stopWithGuard(ctx, d.n.resolveAlias(id), false, proto.StopUser, onlyIdle)
+	_, err := d.n.stopWithGuard(ctx, d.n.resolveAlias(cmp.Or(d.n.codexAttachedThread(id), id)), false, proto.StopUser, onlyIdle)
 	return err
 }
 
@@ -94,12 +94,60 @@ func (d handoffDeps) Terminal(ctx context.Context, kind, launcher, agentType str
 	return !engine && runtime == nil && d.n.startAgentType(launcher, agentType) != cursorAgent && launcherAgentType(launcher) != cursorAgent && !isDesktopLauncher(launcher) && !isCodexAppLauncher(launcher) && !proto.IsExternalLauncher(launcher)
 }
 
-func (d handoffDeps) CurrentID(id string) string { return d.n.resolveAlias(id) }
+// CurrentID follows an earlier id as a message to it is: a Codex row that waited to its thread, a cleared session to
+// the one after it, a pane's address to the Agent in it.
+func (d handoffDeps) CurrentID(id string) string {
+	if pane, ok := strings.CutPrefix(id, panePrefix); ok {
+		d.n.mu.Lock()
+		defer d.n.mu.Unlock()
+		for session, a := range d.n.agents {
+			if a.PaneID == pane {
+				return session
+			}
+		}
+		return id
+	}
+	return d.n.resolveSessionAlias("session.send", cmp.Or(d.n.codexAttachedThread(id), id))
+}
 
-// SessionFolder is the folder a session was started in, also one that has another id since.
+// SessionFolder is the folder a session was started in, also one that has another id since, or the one a pane is in.
 func (d handoffDeps) SessionFolder(id string) string {
-	st, _ := d.n.state.get(d.n.resolveAlias(id))
+	if pane, ok := strings.CutPrefix(id, panePrefix); ok {
+		return d.n.paneFolder(pane)
+	}
+	st, _ := d.n.state.get(d.CurrentID(id))
 	return st.Cwd
+}
+
+// RunsIn is the folder of a session's own program: some hosts keep naming the folder its terminal was opened in.
+func (d handoffDeps) RunsIn(id string) string {
+	if a, ok := d.n.agent(id); ok {
+		return cmp.Or(a.ForegroundCwd, a.Cwd)
+	}
+	return d.Live()[id]
+}
+
+// lateResult keeps a tool's result from an Agent whose handoff ended while the tool ran. After a return the Agent may
+// finish its turn, and what it asked of its own handoff is always answered.
+func (n *Node) lateResult(session, tool string, res proto.ToolResult) proto.ToolResult {
+	if tool == "code_handoff" || !n.codeHandoffs().Ended(session) {
+		return res
+	}
+	return proto.TextResult("The tool ran, but the code handoff ended before its answer came, so the answer is withheld. Stop here.", true)
+}
+
+// paneFolder is the folder of a pane in the layouts at hand: it asks no host, as it is called for each key typed.
+func (n *Node) paneFolder(pane string) string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, l := range n.layouts {
+		for _, p := range l.panes {
+			if p.PaneID == pane {
+				return paneDir(p)
+			}
+		}
+	}
+	return ""
 }
 
 // Live are the running sessions with their folders.

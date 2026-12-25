@@ -628,6 +628,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 				if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
 				}
+				res = n.lateResult(auth.sessionID, req.Name, res)
 				n.stripToolViewsForOwner(tvOwner, req.Name, &res)
 				return res
 			}
@@ -703,6 +704,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 				return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
 			}
+			res = n.lateResult(session, req.Name, res)
 			n.stripToolViewsForOwner(tvOwner, req.Name, &res)
 			return res
 		}
@@ -759,6 +761,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 	if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
 		return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
 	}
+	res = n.lateResult(session, req.Name, res)
 	n.stripToolViewsForOwner(tvOwner, req.Name, &res)
 	return res
 }

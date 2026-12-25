@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	repository "github.com/nwverse/persona/server/internal/repositorywire"
 )
 
 // The preview.* methods (Node.handle, #8089); see handle_file.go. None reads the shared request fields: each RPC decodes
@@ -19,6 +20,9 @@ const (
 
 // previewTerminal selects a host and opens the terminal for a validated launch entry.
 func (n *Node) previewTerminal(ctx context.Context, kind, workspace, cwd, name string) (host.Launcher, *host.Created, error) {
+	if n.codeHandoffs().Contains(cwd) {
+		return nil, nil, refusal(repository.CodeHandoffDenied, "only an Agent session can be opened in a handed-off copy", nil)
+	}
 	if n.isRuntimeWorkspace(workspace) {
 		// A runtime's workspace (a Paseo session's workspace_id) has no terminal: the server runs in the terminal
 		// engine's workspace that holds its folder, else in a new workspace there; never in one that only happens to be

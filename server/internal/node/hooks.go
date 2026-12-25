@@ -370,7 +370,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return permissionDecision(map[string]any{"behavior": "deny", "message": msg}), nil
 		}
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
-		mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(sid))
+		mode := n.planAfter(ix, res, sid)
 		if n.peer != nil && res.ModeActor != nil {
 			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: sid, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
 		}
@@ -711,10 +711,35 @@ func (n *Node) watchAgent(ctx context.Context, req sockRequest) (_ context.Conte
 // It fails with errNodeGone when the hub connection ends first: a resumable hook then asks the next node.
 func (n *Node) ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 	hooks.AfterEvent(ctx)
+	ask := n.askOnce
 	if c, ok := ctx.Value(codexApprovalOwner{}).(*codexConn); ok {
-		return c.askResumable(ctx, ix)
+		ask = c.askResumable
 	}
-	return n.askOnce(ctx, ix)
+	res, ok, err := ask(ctx, ix)
+	if ok && !n.answerReaches(ix) {
+		return proto.Resolution{}, false, nil
+	}
+	return res, ok, err
+}
+
+// planAfter is the mode a session goes on in after its plan was approved; in a lent copy it stays within the grant.
+func (n *Node) planAfter(ix proto.Interaction, res proto.Resolution, session string) string {
+	readonly := n.isDispatchReadonly(session)
+	mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, readonly)
+	if readonly {
+		return mode // held read-only by the hooks, also in a copy
+	}
+	return n.codeHandoffs().ModeWithin(session, ix.Cwd, mode)
+}
+
+// answerReaches reports whether an answer to ix still goes to its session: a yes that comes after a lent copy closed
+// allows nothing there.
+func (n *Node) answerReaches(ix proto.Interaction) bool {
+	err := n.codeHandoffs().CheckSession(ix.SessionID, ix.Cwd)
+	if err != nil {
+		n.logf("session %s: an answer was dropped: %v", short(ix.SessionID), err)
+	}
+	return err == nil
 }
 
 func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
