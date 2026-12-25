@@ -71,3 +71,15 @@ func TestReplyPlaceholderStateWithoutCandidateMakesNoCall(t *testing.T) {
 		t.Fatalf("called=%v got=%+v, want no manager call and unchanged row", called, got)
 	}
 }
+
+func TestReplyPlaceholderStateDoesNotAppendSupersededCandidate(t *testing.T) {
+	state := NewReplyPlaceholderState()
+	state.Record("box", "s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
+	call := pendingCall()
+	rows := []proto.Item{{ID: "u2#0", Seq: 3, Role: "user", Kind: proto.KindText, Text: "next"},
+		{ID: "a2#0", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "answer"}}
+	got := MarkIncremental(t.Context(), state, "box", "s1", rows, "a1#0", call, nil)
+	if len(got) != len(rows) || got[0].ID != "u2#0" || got[1].ID != "a2#0" {
+		t.Fatalf("got=%+v, want only the newer delta", got)
+	}
+}

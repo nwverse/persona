@@ -125,8 +125,7 @@ func MarkIncremental(
 
 	changed := false
 	sawPlaceholder := false
-	missingID := ""
-	unsettled := map[string]bool{}
+	ownerResolved := false
 	out := append([]proto.Item(nil), rows...)
 	for i := range out {
 		it := out[i]
@@ -135,33 +134,33 @@ func MarkIncremental(
 		}
 		sawPlaceholder = true
 		owner, ok := state.Owner(machineID, sessionID, it.ID)
-		if !ok {
-			if missingID == "" {
-				missingID = it.ID
+		if !ok && !ownerResolved && readLatest != nil {
+			ownerResolved = true
+			if resolved, found := readLatest(ctx, sessionID, it.ID); found {
+				owner, ok = resolved, true
 			}
+		}
+		if !ok {
 			continue
 		}
 		marked, settled := MarkItemWithOwner(ctx, machineID, sessionID, it, owner, call)
 		if !settled {
-			unsettled[it.ID] = true
 			continue
 		}
 		out[i] = marked
 		changed = true
 		state.Remove(machineID, sessionID, it.ID)
 	}
-	if changed {
+	if changed || sawPlaceholder {
+		// A row already present in this batch is updated in place. An unresolved or unknown owner must not be
+		// appended as a second item with the same ID.
 		return out
 	}
 
 	candidateID := pendingID
-	if candidateID == "" {
-		candidateID = missingID
-	}
 	var owner proto.Item
 	ok := false
-	switch {
-	case candidateID != "":
+	if candidateID != "" {
 		if candidateID == pendingID && declaredOK {
 			owner, ok = declaredOwner, true
 		} else {
@@ -170,17 +169,15 @@ func MarkIncremental(
 				owner, ok = readLatest(ctx, sessionID, candidateID)
 			}
 		}
-	case !sawPlaceholder:
+	} else {
 		var candidate replyPlaceholder
 		candidate, ok = state.Latest(machineID, sessionID)
 		if ok {
 			owner = candidate.owner
 			candidateID = candidate.itemID
 		}
-	default:
-		return rows
 	}
-	if !ok || unsettled[candidateID] {
+	if !ok || candidateSuperseded(state, machineID, sessionID, candidateID, rows) {
 		return rows
 	}
 	marked, settled := MarkItemWithOwner(ctx, machineID, sessionID, placeholderItem(candidateID), owner, call)
@@ -189,6 +186,22 @@ func MarkIncremental(
 	}
 	state.Remove(machineID, sessionID, candidateID)
 	return append(out, marked)
+}
+
+func candidateSuperseded(state *ReplyPlaceholderState, machineID, sessionID, itemID string, rows []proto.Item) bool {
+	if state == nil || itemID == "" || len(rows) == 0 {
+		return false
+	}
+	candidate, ok := state.Latest(machineID, sessionID)
+	if !ok || candidate.itemID != itemID {
+		return false
+	}
+	for _, it := range rows {
+		if it.Seq > candidate.seq && it.ID != itemID {
+			return true
+		}
+	}
+	return false
 }
 
 func placeholderItem(id string) proto.Item {

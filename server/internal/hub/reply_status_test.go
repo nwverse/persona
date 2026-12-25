@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,31 +40,8 @@ func connectReplyStatusManager(t *testing.T, h *Hub, handle func(assistantwire.H
 	h.bus.current[assistantwire.AssistantID] = c
 	h.bus.mu.Unlock()
 }
-
 func TestMarkSettledReplyPlaceholdersUsesFeed(t *testing.T) {
-	h := newTestHub(t)
-	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
-	m.info.Home = "/home/u"
-	registerMachine(h, m)
-	editSessions(m, func([]proto.Session) []proto.Session {
-		return []proto.Session{interruptedPlaceholderSession()}
-	})
-	h.devices.assign = map[string]string{"box": assistantwire.AssistantID}
-
-	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "hello"}
-	placeholder := proto.Item{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText,
-		Text: "No response requested.", RuntimePlaceholder: true}
-	noticeID := replyNoticeIDForTest("box", "s1", owner.ID)
-	var request assistantwire.HTTPRequest
-	connectReplyStatusManager(t, h, func(req assistantwire.HTTPRequest) assistantwire.HTTPResponse {
-		request = req
-		body, _ := json.Marshal(map[string]any{"items": []assistantwire.FeedItem{{
-			ID: noticeID, Conversation: "s1", Kind: assistantwire.FeedNotice,
-		}}})
-		return assistantwire.HTTPResponse{Status: http.StatusOK, Body: body}
-	})
-
-	got := m.replyPending.MarkLatest(t.Context(), m.session, "s1", []proto.Item{owner, placeholder})
+	_, _, _, got, request := newReplyStatusFixture(t)
 	if got[1].Kind != proto.KindNotice || got[1].Text != "已中断" {
 		t.Fatalf("item=%+v, want interrupted notice", got[1])
 	}
@@ -83,52 +61,50 @@ func TestMarkSettledReplyPlaceholdersFailsOpen(t *testing.T) {
 		{name: "bad body", status: http.StatusOK, body: "{"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := newTestHub(t)
-			m := newMachine(h, MachineConfig{ID: "box", Name: "Box"})
-			m.info.Home = "/home/u"
-			registerMachine(h, m)
-			editSessions(m, func([]proto.Session) []proto.Session { return []proto.Session{interruptedPlaceholderSession()} })
-			h.devices.assign = map[string]string{"box": assistantwire.AssistantID}
-			connectReplyStatusManager(t, h, func(assistantwire.HTTPRequest) assistantwire.HTTPResponse {
+			_, _, _, got, _ := newReplyStatusFixture(t, func() assistantwire.HTTPResponse {
 				return assistantwire.HTTPResponse{Status: tc.status, Body: []byte(tc.body)}
 			})
-			items := []proto.Item{
-				{ID: "u1#0", Role: "user", Kind: proto.KindText},
-				{ID: "a1#0", Role: "assistant", Kind: proto.KindText, Text: "No response requested.", RuntimePlaceholder: true},
-			}
-			got := m.replyPending.MarkLatest(t.Context(), m.session, "s1", items)
 			if got[1].Kind != proto.KindText {
 				t.Fatalf("kind=%q, want text fail-open", got[1].Kind)
 			}
 		})
 	}
 }
-
-func TestRefreshSettledReplyProjectionRepushesToSubscriber(t *testing.T) {
+func newReplyStatusFixture(t *testing.T, response ...func() assistantwire.HTTPResponse) (*Hub, *Machine, []proto.Item, []proto.Item, assistantwire.HTTPRequest) {
+	t.Helper()
 	h := newTestHub(t)
-	m := newMachine(h, MachineConfig{ID: "box", Name: "Box"})
+	m := newMachine(h, MachineConfig{ID: "box", Name: "Box", Kind: "local"})
 	m.info.Home = "/home/u"
 	registerMachine(h, m)
 	editSessions(m, func([]proto.Session) []proto.Session { return []proto.Session{interruptedPlaceholderSession()} })
 	h.devices.assign = map[string]string{"box": assistantwire.AssistantID}
+	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "hello"}
+	placeholder := proto.Item{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText,
+		Text: "No response requested.", RuntimePlaceholder: true}
+	var request assistantwire.HTTPRequest
+	connectReplyStatusManager(t, h, func(req assistantwire.HTTPRequest) assistantwire.HTTPResponse {
+		request = req
+		if len(response) > 0 && response[0] != nil {
+			return response[0]()
+		}
+		body, _ := json.Marshal(map[string]any{"items": []assistantwire.FeedItem{{
+			ID: replyNoticeIDForTest("box", "s1", owner.ID), Conversation: "s1", Kind: assistantwire.FeedNotice,
+		}}})
+		return assistantwire.HTTPResponse{Status: http.StatusOK, Body: body}
+	})
+	items := []proto.Item{owner, placeholder}
+	got := m.replyPending.MarkLatest(t.Context(), m.session, "s1", items)
+	return h, m, items, got, request
+}
+func TestRefreshSettledReplyProjectionRepushesToSubscriber(t *testing.T) {
+	h, m, items, _, _ := newReplyStatusFixture(t)
 	key := [2]string{"box", "s1"}
 	c := &client{out: make(chan []byte, 4), subs: map[[2]string]bool{key: true}}
 	h.clients[c] = struct{}{}
 	h.mu.Lock()
 	h.audienceLocked().subscribe(c, key)
 	h.mu.Unlock()
-
-	m.replyPending.Record(m.session, "s1", []proto.Item{
-		{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText},
-		{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "No response requested.", RuntimePlaceholder: true},
-	})
-	connectReplyStatusManager(t, h, func(req assistantwire.HTTPRequest) assistantwire.HTTPResponse {
-		body, _ := json.Marshal(map[string]any{"items": []assistantwire.FeedItem{{
-			ID: replyNoticeIDForTest("box", "s1", "u1#0"), Conversation: "s1", Kind: assistantwire.FeedNotice,
-		}}})
-		return assistantwire.HTTPResponse{Status: http.StatusOK, Body: body}
-	})
-
+	m.replyPending.Record(m.session, "s1", items)
 	h.refreshSettledReplyProjection("s1", "u1#0")
 	select {
 	case frame := <-c.out:
@@ -200,6 +176,38 @@ func TestSessionItemFullLocalizesSettledInterruptedNotice(t *testing.T) {
 	}
 	if got.Kind != proto.KindNotice || got.Text != "Interrupted" {
 		t.Fatalf("full item = %+v, want localized Interrupted notice", got)
+	}
+}
+
+func TestIncrementalPendingReplyAfterEmptyDelta(t *testing.T) {
+	h, m, _, _, _ := newReplyStatusFixture(t)
+	pipeNodeRPC(t, h, "box", func(_ context.Context, _ string, raw json.RawMessage) (any, error) {
+		var p struct {
+			AfterSeq *int `json:"after_seq"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		if p.AfterSeq != nil {
+			return map[string]any{"items": []proto.Item{}}, nil
+		}
+		return map[string]any{"items": []proto.Item{{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText}, {ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "No response requested.", RuntimePlaceholder: true}}}, nil
+	})
+	want := `"items":[{"id":"a1#0"`
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/box/s1/items?after_seq=2&pending_reply=a1%230", nil)
+	req.SetPathValue("sid", "s1")
+	w := httptest.NewRecorder()
+	h.sessionItems(w, req, m)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), want) {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	c := &client{out: make(chan []byte, 4), subs: map[[2]string]bool{[2]string{"box", "s1"}: true}}
+	h.sendBacklog(t.Context(), c, m, "s1", 2, "a1#0")
+	select {
+	case raw := <-c.out:
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("frame=%s", raw)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no backlog frame")
 	}
 }
 
