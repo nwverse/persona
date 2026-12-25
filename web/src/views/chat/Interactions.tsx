@@ -1395,8 +1395,17 @@ function DelegateContext({ lines, className = "mb-2" }: { lines: ReturnType<type
 }
 
 /** A card a task's supervisor holds (lib/supervisor-held.ts): what it asks, read-only, and that the supervisor decides
- *  it and passes it to the user when it needs them. No answer, no hand back: it is not the user's card yet. */
+ *  it and passes it to the user when it needs them. No answer, no hand back: it is not the user's card yet. A card
+ *  only another app takes the answer to (cardToRead, #41220) shares this read-only slot and renders via PermissionCard's
+ *  lazy chunk. */
 function SupervisorHeldCard({ ix }: { ix: Interaction }) {
+  if (!supervisorHeld(ix) && cardToRead(ix)) {
+    return (
+      <PermissionCardFrame ix={ix} loading={<Card kicker={t("chat-interactions.question")} title={cardLine(ix)} footer={null}><Loading /></Card>}>
+        <PermissionCard ix={ix} />
+      </PermissionCardFrame>
+    );
+  }
   const about = useContext(CardAbout);
   const title = ix.kind === "screen" ? ix.dialog?.question || t("chat-interactions.screen_title")
     : ix.kind === "plan" ? t("chat-interactions.plan_title")
@@ -1711,8 +1720,6 @@ export function AnsweredSummary({ answered }: { answered: Answered[] }) {
 /** Under a card this page can't answer (#7497): why, and Live link where there is one. Its own chunk, loaded with the
  *  first blocked card, since most cards are answerable; until it is in, the card stays as it is. */
 const CardBlockedLine = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardBlockedLine));
-/** A card only another app takes the answer to (#41220), to read. Its own chunk, loaded with the first such card. */
-const CardToRead = lazyPage(() => import("./CardToRead").then((m) => m.CardToRead));
 
 function QueuedAnswerAction({ ix }: { ix: Interaction }) {
   const [sending, setSending] = useState(false);
@@ -1734,12 +1741,14 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const managerWork = ix.kind === "question" && (ix.tool_name === "persona_triage" || isSessionReview(ix));
   // an answer still on its way (the hub away, apiOp retrying) holds the card, also after leaving the chat and coming back
   const { pending, line } = usePendingLine(ix);
-  // a card a task's supervisor holds is not the user's yet: what it asks, read-only, never its answers
-  const held = supervisorHeld(ix);
-  const toRead = !held && cardToRead(ix) !== undefined;
+  // a card a task's supervisor holds is not the user's yet: what it asks, read-only, never its answers; a card only
+  // another app takes the answer to (cardToRead, #41220) is read-only too, though still the owner's
+  const supHeld = supervisorHeld(ix);
+  const toRead = !supHeld && cardToRead(ix) !== undefined;
+  const held = supHeld || toRead;
   // Pending answers, manager work, supervisor-held cards and cards to read have their own status and controls.
-  const blockedReason = pending || managerWork || held || toRead ? null : block;
-  useOwnerCardSeen(ix, !held);
+  const blockedReason = pending || managerWork || held ? null : block;
+  useOwnerCardSeen(ix, !supHeld);
   const renderer = useCardRenderer(ix.kind);
   const screenClose = !held && !renderer && !["question", "plan", "permission", "elicitation"].includes(ix.kind) && !ix.dialog?.held && !ix.dialog?.multi;
   const closeBelow = blockedReason !== null && screenClose;
@@ -1755,7 +1764,6 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
       </p>
     </div>
   ) : held ? <SupervisorHeldCard key={ix.id} ix={ix} />
-    : toRead ? <PermissionCardFrame key={ix.id} ix={ix} loading={<Card kicker={t("chat-interactions.question")} title={cardLine(ix)} footer={null}><Loading /></Card>}><CardToRead ix={ix} /></PermissionCardFrame>
     : isSessionReview(ix) ? <SessionReviewCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "persona_tool_loop" ? <ToolLoopCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "web_publish" ? (
@@ -1809,8 +1817,8 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, viewSource: undefined, position: undefined, onCollapse: undefined } : decision}>
               <fieldset disabled={disabled} className={canApprove || toRead ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
-            {!held && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1" />}
-            {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
+            {!supHeld && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1" />}
+            {!supHeld && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
             {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
             {blockedReason && <Suspense fallback={null}><CardBlockedLine ix={ix} block={blockedReason} /></Suspense>}
             {/* Closing the agent is separate from answering the card, so it stays outside the disabled fieldset. */}

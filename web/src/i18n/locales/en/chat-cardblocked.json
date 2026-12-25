@@ -4,5 +4,6 @@
   "hooks_review": "Review the hooks in the original Codex terminal.",
   "source_unavailable": "Waiting for the original question to reconnect.",
   "orca": "This version of Orca takes the answer only in Orca itself, on the computer or in its phone app.",
+  "questions_title": "The agent has several questions",
   "stop": "Stop"
 }

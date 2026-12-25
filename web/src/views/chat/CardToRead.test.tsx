@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // A request only another app takes the answer to (#41220) is a card to read: every choice, the plan and the command are
-// text, nothing answers it, one line says where to, and Stop still stops the turn. A card of an app this page does not
-// know stays locked with the line for the computer.
+// text, nothing answers it, one line says where to, Stop still stops the turn, and Inbox lists it while waiting. A card
+// of an app this page does not know stays locked with the line for the computer.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -10,6 +10,7 @@ vi.hoisted(() => {
 });
 import { InteractionCard } from "./Interactions";
 import { setToken } from "../../lib/api";
+import { waitingAgents } from "../../lib/inbox";
 import { getState, reset, upsertSession } from "../../lib/store";
 import { t } from "../../i18n";
 import type { Interaction, Session } from "../../lib/types";
@@ -18,6 +19,7 @@ import type { Interaction, Session } from "../../lib/types";
 
 const base = { id: "orca_1", machine_id: "m", session_id: "s", terminal_only: true, answer_in: "orca", card: { card_class: "answer" } };
 const question = { ...base, kind: "question", questions: [{ question: "Which database?", options: [{ label: "Postgres", description: "the one we run" }, { label: "SQLite" }] }] } as Interaction;
+const multiQuestion = { ...base, id: "orca_multi", kind: "question", questions: [{ question: "1. Which tests?\n• Unit\n• E2E — the slow ones\n\n2. Where?\n• staging", options: [] }] } as Interaction;
 const permission = { ...base, kind: "permission", tool_name: "Bash", tool_input: { command: "rm -rf build" }, summary: "rm -rf build" } as unknown as Interaction;
 const plan = { ...base, kind: "plan", plan: "1. Read the parser\n2. Fix it" } as Interaction;
 const session = (interrupt = true) => ({ machine_id: "m", session_id: "s", title: "Demo", state: "needs_you", status: "blocked", source_kind: "runtime",
@@ -39,7 +41,7 @@ const show = async (ix: Interaction, row = session()) => {
 };
 
 beforeAll(async () => {
-  await import("./CardToRead");
+  await import("./PermissionCard");
   await import("./CardBlockedLine");
 });
 beforeEach(() => {
@@ -67,6 +69,15 @@ it("shows every choice of a question as text and says where to answer", async ()
   expect(host.querySelector("fieldset[disabled]")).toBeNull();
 });
 
+it("lays out several questions as distinct structured blocks with their choices", async () => {
+  await show(multiQuestion);
+  expect(card().textContent).toContain(t("chat-cardblocked.questions_title"));
+  expect(card().textContent).toContain("1. Which tests?");
+  expect(card().textContent).toContain("2. Where?");
+  expect([...card().querySelectorAll("li")].map((li) => li.textContent)).toEqual(["Unit", "E2E — the slow ones", "staging"]);
+  expect(line()?.textContent).toBe(t("chat-cardblocked.orca"));
+});
+
 it("shows the command of a permission and the plan of an approval, with no way to answer them", async () => {
   await show(permission);
   expect(card().textContent).toContain("rm -rf build");
@@ -84,10 +95,19 @@ it("stops the turn, where the chat can be stopped", async () => {
     return Response.json({ ok: true, settled: true });
   }));
   await show(question);
-  await act(async () => buttons()[0].click());
+  await act(async () => {
+    buttons()[0].click();
+    await new Promise((r) => setTimeout(r, 0));
+  });
   await vi.waitFor(() => expect(posts).toEqual(["/api/v1/sessions/m/s/interrupt"]));
   await show({ ...question, id: "orca_3" }, session(false));
   expect(buttons()).toHaveLength(0);
+});
+
+it("stays in Inbox waitingAgents while pending and clears once answered in Orca", () => {
+  const mutes = { sessions: [], spaces: [], allowed: [] };
+  expect(waitingAgents([question], { m: [session()] }, mutes, {}).map((ix) => ix.id)).toEqual([question.id]);
+  expect(waitingAgents([], { m: [session()] }, mutes, {})).toEqual([]);
 });
 
 it("keeps a card of an app it does not know locked, with the line for the computer", async () => {
