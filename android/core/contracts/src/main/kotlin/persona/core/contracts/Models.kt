@@ -736,6 +736,11 @@ data class Session(
     @SerialName("requested_model") val requestedModel: String? = null,
     @SerialName("permission_mode") val permissionMode: String? = null,
     /**
+     * Queued permission mode change waiting for a safe boundary (docs/protocol/protocol.md "Session mode changes"):
+     * carried separately from [permissionMode] (the effective mode). Never implies a grant; omitted once resolved.
+     */
+    @SerialName("pending_permission_mode") val pendingPermissionMode: String? = null,
+    /**
      * The agent's process can take Allow Everything while it runs (its start flags put the mode in its cycle, read off the
      * process by the node; #1379, #3957). False while unknown and from older hubs: then Allow Everything is a start's choice.
      */

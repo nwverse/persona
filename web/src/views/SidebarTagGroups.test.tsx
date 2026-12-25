@@ -1310,6 +1310,53 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       expectGreyed(say("conversation-groups.hold_pinned"));
       expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
     });
+
+    // The structural pinned reason must not replace a hold that applies to every row (#41146 review P2, #39427).
+    it("9. a pinned chat in a restored snapshot keeps the loading hold ahead of the pinned guidance", async () => {
+      assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
+      setPairedToken("fixture"); // a signed-out browser keeps no copy
+      reset();
+      writeAssistantSnapshot("", "assistant", assistantBody);
+      const release = hold(reads);
+      const load = refreshAssistant();
+      await showSidebar(undefined, true);
+
+      // The snapshot is display-only: no live profile, so the menu explains the not-loaded groups rather than
+      // telling the user to unpin when no Unpin action is available offline.
+      await openMenu("c-plan");
+      expectGreyed(say("conversation-groups.hold_loading"));
+      expect(document.body.textContent).not.toContain(say("conversation-groups.hold_pinned"));
+
+      // Once the real profile loads, the same pinned chat returns to the pinned guidance.
+      await release();
+      await act(async () => { await load; });
+      await flush();
+      await openMenu("c-plan");
+      expectGreyed(say("conversation-groups.hold_pinned"));
+    });
+
+    it("10. a pinned chat keeps the stale-scope hold after the login scope moves on", async () => {
+      assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
+      await renderSidebar(undefined, true);
+      await openMenu("c-plan");
+      expectGreyed(say("conversation-groups.hold_pinned"));
+
+      // The open menu was bound to the old credential scope; re-pairing retires that scope while the menu stays open.
+      act(() => setPairedToken(getToken()));
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+      expectGreyed(say("conversation-groups.hold_changed"));
+      expect(document.body.textContent).not.toContain(say("conversation-groups.hold_pinned"));
+    });
+
+    it("11. a pinned chat on a live, current profile shows the pinned hold", async () => {
+      assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
+      await renderSidebar(undefined, true);
+      await openMenu("c-plan");
+      expectGreyed(say("conversation-groups.hold_pinned"));
+      expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
+      expect(writes).toEqual([]);
+    });
   });
 
   describe("a chat dragged into, between and out of groups (#39557)", () => {

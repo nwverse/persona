@@ -2555,6 +2555,15 @@ describe("a queued message restored after reload", () => {
       expect(failure()).toBeNull();
     });
 
+    it("goes with an untagged copy already on screen once the receipt says it was delivered", async () => {
+      ops = op("done");
+      transcript.items = [...transcript.items, { id: "other", seq: 2, role: "user", kind: "text", text, ts: iso(sentAt + 500) }];
+      await show();
+      expect(bubble()).not.toBeNull();
+      await checkReceipt();
+      expect(bubble()).toBeNull();
+    });
+
     it("says it is checking, then fails with a Retry under the same id when the hub never got it", async () => {
       ops = missing;
       await show();
