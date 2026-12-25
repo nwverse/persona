@@ -202,18 +202,9 @@ func folderWorkspaceOf(ws []folderWorkspace, def string) (folderWorkspace, bool)
 			cmp.Compare(a.space.Number, b.space.Number), strings.Compare(a.space.ID, b.space.ID))
 	})
 	for _, w := range ws {
-		if namedAfterFolder(w.space, filepath.Base(w.space.Cwd)) {
+		if orcahost.StandsForFolder(w.space, filepath.Base(w.space.Cwd)) {
 			return w, true
 		}
 	}
 	return folderWorkspace{}, false
-}
-
-// namedAfterFolder: s is the workspace kept for a folder called base: it has that name, or it is one of Orca's folder
-// workspaces on such a folder, which stands for the folder under whatever name it has in Orca.
-func namedAfterFolder(s host.Space, base string) bool {
-	if orcahost.FolderKind(s.WorkspaceKind) {
-		return filepath.Base(s.Cwd) == base
-	}
-	return s.Label == base
 }

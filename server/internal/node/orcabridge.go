@@ -164,7 +164,7 @@ func (local orcaBridgeLocal) PublishBotHomes(homes *orcahost.BotHomes) {
 	local.runtime.setOrcaBotHomes(homes)
 }
 func (orcaBridgeLocal) Preview(text string) string                    { return bridgePreview(text) }
-func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orcaImages(images) }
+func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orca.Images(images) }
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
 	return toolSummary(name, input)
 }
@@ -181,12 +181,6 @@ func (orcaBridgeLocal) StartID(requested string) string {
 
 // orcaClosedRow is the row of a chat closed in Orca, from the book; the typed builder lives in the orca package.
 func orcaClosedRow(e orcaBookEntry) *orcawire.SessionRow { return orca.ClosedRow(e) }
-
-// orcaImageKeep is how long an image written for Orca stays.
-const orcaImageKeep = orca.ImageKeep
-
-// orcaImages writes the phone's images out as files for Orca; the implementation lives in the orca package.
-func orcaImages(images []proto.Image) ([]string, error) { return orca.Images(images) }
 
 func (n *Node) handleAgentBot(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	return orcahost.HandleAgentBot(ctx, method, raw, orcaClient)

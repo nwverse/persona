@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -966,7 +967,7 @@ func (n *Node) workspaceFor(ctx context.Context, launch host.Launcher, cwd strin
 	}
 	base := filepath.Base(cwd)
 	for _, w := range wss {
-		if namedAfterFolder(w, base) {
+		if orcahost.StandsForFolder(w, base) {
 			return w.ID, nil
 		}
 	}

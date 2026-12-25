@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 )
 
@@ -21,6 +22,15 @@ func SpaceName(w Worktree) string {
 		return name
 	}
 	return SpaceLabel(w.Branch, w.Path)
+}
+
+// StandsForFolder: s is the workspace of a folder called base, which a start in that folder joins: one of that name or,
+// whatever it is called, a folder workspace on such a folder.
+func StandsForFolder(s host.Space, base string) bool {
+	if FolderKind(s.WorkspaceKind) {
+		return filepath.Base(s.Cwd) == base
+	}
+	return s.Label == base
 }
 
 // ChatTitle is what a chat of the book is listed as. A title somebody gave it always stands. Otherwise a bot's open Home

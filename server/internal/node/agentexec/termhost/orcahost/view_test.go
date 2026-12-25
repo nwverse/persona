@@ -156,6 +156,25 @@ func TestOrcaSpaceNames(t *testing.T) {
 	}
 }
 
+// A folder workspace is its own folder's, whatever it is called, and no other's, though it has that folder's name; any
+// other workspace is the folder's it is named after.
+func TestStandsForFolder(t *testing.T) {
+	for _, c := range []struct {
+		kind, label, cwd, base string
+		want                   bool
+	}{
+		{"folder-workspace", "Week notes", "/home/example/notes", "notes", true},
+		{"folder-workspace", "app", "/home/example/.orca/bots/bot", "app", false},
+		{"git", "app", "/w/app", "app", true},
+		{"git", "feature-x", "/w/app", "app", false},
+		{"", "app", "/w/other", "app", true}, // another engine's: by its name alone
+	} {
+		if got := StandsForFolder(host.Space{WorkspaceKind: c.kind, Label: c.label, Cwd: c.cwd}, c.base); got != c.want {
+			t.Errorf("%+v: %v", c, got)
+		}
+	}
+}
+
 // A worktree on one of Orca's SSH targets is that computer's: it is neither a space of this one's layout nor in its
 // workspace catalog, so nothing offers a local action on it.
 func TestOrcaLeavesSSHTargetWorktreesOut(t *testing.T) {
