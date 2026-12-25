@@ -21,7 +21,7 @@ import {
   turnCompletionEvidence,
 } from "./turn-lifecycle.js";
 import { decideSendNowEscape, isReleased, markForegroundActivity, steerSent } from "./turn-machine.js";
-import { turnEndLine, workOf, workWithoutReply } from "./turn-end.js";
+import { noteTurnEnd } from "./turn-end.js";
 import { assistantNativeWrite, buildAssistantWriteArgs, buildReadonlyAgyArgs, isReadonlyDeniedTool } from "./inbox-policy.js";
 import { BORROWED_MODEL_CONTEXT, conflictsWithNativeMode } from "./map.js";
 import { createOAuthAccount } from "./oauth-account.js";
@@ -134,7 +134,7 @@ const work = createWorkProgress(agyDir, nativeWorking, {
   grace: bgWaitGraceMs, quiet: quietSettleMs, probe: options.promptInactivityMs ?? promptProbeMs(),
   limit: options.foregroundLimitMs ?? FOREGROUND_LIMIT_MS, epoch: workEpoch,
 }, log, conversationDir);
-const { promptRetries, promptSteps, withoutRetriedInputs, retryPrompt } = createPromptRetries({
+const { promptRetries, withoutRetriedInputs, retryPrompt } = createPromptRetries({
   exported: (rawId, turn) => {
     const exported = exportedTranscriptOf(rawId);
     reconcileTurnInput(rawId, turn, exported);
@@ -6259,7 +6259,11 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
     log(acpErrorLog("session/prompt", error, acp.loadedSessions.get(rawId)?.acpModel ?? rejectedOptions.nativeModel, false));
     throw error;
   }
-  noteTurnWithoutReply(rawId, turn, result?.stopReason, acp.loadedSessions.get(rawId)?.acpModel);
+  const channel = personaSessions.get(rawId)?.channel?.id; // "native" is this launcher's own sign-in
+  noteTurnEnd(turn, {
+    id: rawId, brainDir: brainDirOf(rawId), launcher: channel && channel !== "native" ? channel : launcherName,
+    asked: acp.loadedSessions.get(rawId)?.acpModel, stop: result?.stopReason, startedAt: turn.startedAt, endedAt: Date.now(),
+  }, exportSettleTimeoutMs, log, () => stopped);
   return result?.stopReason==="cancelled"&&(!turn.cancelled&&!cancelling.has(rawId)&&turn.gateRuleDenials?.length?turn.gateStopped=!0:turn.cancelled=!0),result}catch(err){const unreadableStates=err?.invalidSession&&!prepared&&!cancelled()?readConversationStatesChecked():null,unreadableFailed=summaryReadFailure.count>0;let fallbackMs=0;if(unreadableStates&&!resumed&&!createdAt.has(rawId)){const logs=join(brainDirOf(rawId),".system_generated","logs");fallbackMs=Math.max(fileMtimeMs(join(logs,"transcript_full.jsonl")),fileMtimeMs(join(logs,"transcript.jsonl")))||fileMtimeMs(brainDirOf(rawId))}const localMissing=!!unreadableStates&&!resumed&&localDbAbsent(rawId,unreadableStates,unreadableFailed,!1,!0,void 0,void 0,fallbackMs);const promptRejected = !!rejectedOptions;
     if (pin || !err?.sessionRetry || attempt > 0 || localMissing || retried || steered || continuation ||
         (rejectedOptions && (!rejectedOptions.model || acp.proc !== rejectedOptions.proc)) || recoveryBlocked()) {
@@ -6459,22 +6463,6 @@ async function sendNow(params) {
   }
   if (runner?.turn) await cancelPrompt(rawId, runner.turn);
   rt.sessionsChanged(0);
-}
-// noteTurnWithoutReply logs a turn that did work and ended with no reply (#41315). It reads Antigravity's own record a
-// moment later, once the end of the turn is in it: a reply there that never came here is this side's to find.
-function noteTurnWithoutReply(rawId, turn, stop, asked) {
-  const work = workWithoutReply(turn, stop), elapsedMs = Date.now() - turn.startedAt;
-  const channel = personaSessions.get(rawId)?.channel?.id; // "native" is this launcher's own sign-in
-  if (!work) return;
-  setTimeout(() => {
-    if (stopped) return;
-    let recorded = 0, reported;
-    try { recorded = workOf(promptSteps(rawId, turn)).reply; } catch { /* The line says 0: no reply was found. */ }
-    try { reported = summaryDb(rawId).contextMeta(rawId)?.model; } catch { /* The line leaves the model out. */ }
-    log(`conversation ${rawId.slice(0, 8)}: ` + turnEndLine(work, {
-      launcher: channel && channel !== "native" ? channel : launcherName, asked, reported, stop, recorded, background: !!turn.hadBackground, elapsedMs,
-    }));
-  }, promptRetryDelayMs).unref?.();
 }
 async function cancelPrompt(rawId,running){selfCancels.set(rawId,Date.now()),running&&(cancelling.add(rawId),running.cancelled=!0,running.cancelDeadline??=workClock()+interruptSettleMs,running.retry?.abort()),withdrawPermissionAsks(rawId,"interrupted"),await acpOf(rawId)?.cancel(rawId,"cancel_turn")}async function cancelTurn(rawId) {
   const pid = toPersonaId(rawId), runner = activeTurns.get(pid);

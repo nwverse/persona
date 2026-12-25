@@ -7,6 +7,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -60,7 +62,7 @@ func (w *Work) Message(line []byte, now time.Time) {
 		case kind == "tool_use":
 			w.tools++
 			w.called(transcript.PersonaToolCall(proto.Item{ToolName: b.Name, ToolInput: b.Input}))
-		case kind == "text" && strings.TrimSpace(b.Text) != "":
+		case kind == "text" && !blank(b.Text):
 			w.replied = true
 		}
 		w.last = kind
@@ -88,17 +90,34 @@ func (w *Work) called(name string, input json.RawMessage) {
 // a message starts, so that one cut off before it said so reads "none", not the reason of the message before it.
 func (w *Work) Stopped(reason string) { w.stop = reason }
 
-// End ends the turn, with result as the reply its process reports, and is the log line for one that did work and has no
-// reply to show; "" for any other turn, and for one that did not end well (it failed, or the user stopped it).
-// runtime_text_chars tells whose doing it is: above 0, the process had a reply and its messages did not carry it here;
-// 0, the model wrote none. background: it left background work running, which wakes it for another turn.
+// blank reports words that are no reply: none, or what Claude Code writes in place of one.
+func blank(text string) bool {
+	return strings.TrimSpace(text) == "" || transcript.ReplyPlaceholder(text)
+}
+
+// End ends the turn with its "result" line, and is the log line for one that did work and has no reply to show; "" for any
+// other turn. told: its end is accounted for without one (it failed with an error the page shows, it goes on in another
+// request, it was a compaction). runtime_text_chars tells whose doing it is: above 0, the process had a reply and its
+// messages did not carry it here; 0, the model wrote none. background: it left background work running, which wakes it
+// for another turn.
 //
 // The values are bare words. What is in quotes is taken out of a log line before it is sent to a log service
 // (errreport.Scrubber.Message), and the launcher and the models are what such turns are counted by.
-func (w *Work) End(well, background bool, launcher, asked, reported, result string, now time.Time) string {
+func (w *Work) End(result []byte, told, background bool, launcher, asked, reported string, now time.Time) string {
 	t := *w
 	*w = Work{}
-	if !well || t.last == "" || t.replied || t.silent {
+	var r struct {
+		Subtype     string `json:"subtype"`
+		Result      string `json:"result"`
+		InterruptAt string `json:"interrupt_at"`
+		Terminal    string `json:"terminal_reason"`
+	}
+	_ = json.Unmarshal(result, &r)
+	// A turn that was stopped, or that a message sent at once took the place of, ends with an aborted_* reason. A Claude
+	// Code that gives none says it with its words or its subtype, which another failure without words shares.
+	stopped := strings.HasPrefix(r.Terminal, "aborted") || r.InterruptAt != "" || steerrest.InterruptedResult(r.Result) ||
+		r.Terminal == "" && r.Subtype != "success"
+	if told || stopped || t.last == "" || t.replied || t.silent {
 		return ""
 	}
 	stop := t.stop
@@ -108,14 +127,25 @@ func (w *Work) End(well, background bool, launcher, asked, reported, result stri
 	case !stopReasons[stop]:
 		stop = "other"
 	}
+	chars := 0
+	if !blank(r.Result) {
+		chars = utf8.RuneCountInString(strings.TrimSpace(r.Result))
+	}
 	return fmt.Sprintf("turn_end_without_text runtime=claude launcher=%s asked_model=%s reported_model=%s stop=%s tools=%d "+
-		"last_step=%s runtime_text_chars=%d background=%t elapsed_ms=%d", word(launcher), word(asked), word(reported), stop, t.tools, t.last,
-		utf8.RuneCountInString(strings.TrimSpace(result)), background, now.Sub(t.began).Milliseconds())
+		"last_step=%s runtime_text_chars=%d background=%t elapsed_ms=%d", word(launcher), word(asked), word(reported), stop, t.tools,
+		t.last, chars, background, now.Sub(t.began).Milliseconds())
 }
 
+// pathLike is a name that is a path or a URL: a local model can be named by its path, and a remote one by a URL with a
+// password in it, which is nobody's business.
+var pathLike = lazyre.New(`^[/~.]|^[A-Za-z]:/|\\|://`)
+
 // word is a name as one word of the line: "-" for none, with anything a name of a launcher or a model does not have
-// as "_".
+// as "_". Of a path only the end stays.
 func word(s string) string {
+	if pathLike.MatchString(s) {
+		s = s[strings.LastIndexAny(s, `/\@`)+1:]
+	}
 	if s == "" {
 		return "-"
 	}

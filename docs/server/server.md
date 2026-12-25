@@ -265,15 +265,24 @@ work, the node (Claude Code) or the Antigravity companion writes one line about 
 
 `turn_end_without_text runtime=claude launcher=… asked_model=… reported_model=… stop=end_turn tools=4 last_step=tool_use runtime_text_chars=0 background=false elapsed_ms=64000`
 
-- `runtime_text_chars`: the length of the reply the runtime itself reports. Above 0, Persona lost it. 0, the model wrote none.
+- `runtime_text_chars`: the length of the reply Claude Code itself reports for the turn. Above 0, Persona lost it. 0, the model
+  wrote none. Always 0 for Antigravity: the page shows Antigravity's own record, so a turn whose reply is in it leaves no line.
+- `asked_model`, `reported_model`: the model the conversation was set to, and the one that answered. `-`: not known.
 - `stop`: the model's stop reason. `none`: the last message was cut off before it gave one; `other`: one Persona does not know.
-- `background=true`: the turn left background work running, which wakes it for another turn.
+- `background=true`: the turn left background work running, which wakes it for another turn (for Antigravity as far as its
+  record tells).
 
 In front of it is the short id of the conversation. `launcher` is the channel the conversation runs on: a managed channel's
-own name, or the launcher's when it runs on its own sign-in.
+own name, or the launcher's when it runs on its own sign-in. Antigravity's line comes 15 seconds after the turn, once its
+record has had time to come.
 
-There is no line for a turn that was stopped, failed with an error or did nothing, for a compaction, or for a round that has
-nothing to say by design (a silent finish, a quiet scheduled run). Agents in a terminal pane have no such line.
+There is no line for a turn that was stopped or replaced by a message sent at once, that failed with an error the page shows
+or did nothing, for a compaction, or for a round that has nothing to say by design (a silent finish, a quiet scheduled run).
+Agents in a terminal pane have no such line, nor has Claude Code run interactively (`claude_interactive`). A Claude Code too
+old to give a `terminal_reason` leaves none for a turn that failed without a word: it cannot be told from a stopped one.
+
+The code that writes the line only watches. It must not touch the turn, its receipts or its queue
+(`integrations/antigravity/test/turn-end-readonly.test.js`).
 
 ## Connecting to herdr
 

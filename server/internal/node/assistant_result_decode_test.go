@@ -44,7 +44,7 @@ func TestATurnThatEndsWithoutAReplyIsLogged(t *testing.T) {
 		call   = `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"synthetic words"}}]}}`
 		reply  = `{"type":"assistant","message":{"content":[{"type":"text","text":"synthetic words"}]}}`
 		finish = `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"mcp__persona__supervision_finish","input":{"visibility":"silent"}}]}}`
-		done   = `{"type":"result","subtype":"success","is_error":false,"result":""}`
+		done   = `{"type":"result","subtype":"success","is_error":false,"result":"","terminal_reason":"completed"}`
 	)
 	stop := func(reason string) string {
 		return `{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"` + reason + `"}}}`
@@ -56,6 +56,8 @@ func TestATurnThatEndsWithoutAReplyIsLogged(t *testing.T) {
 		{"ended after its work", "stop=end_turn tools=1 last_step=tool_use runtime_text_chars=0 background=false", []string{start, call, stop("tool_use"), start, stop("end_turn"), done}},
 		{"reached the output limit", "stop=max_tokens tools=1 last_step=tool_use runtime_text_chars=0", []string{start, call, start, stop("max_tokens"), done}},
 		{"stopped by the user", "", []string{start, call, stop("tool_use"), `{"type":"result","subtype":"success","is_error":false,"result":"[Request interrupted by user]"}`}},
+		{"a message sent at once took its place", "", []string{start, call, stop("tool_use"), strings.Replace(done, "completed", "aborted_tools", 1)}},
+		{"failed with an error", "", []string{start, call, `{"type":"result","subtype":"success","is_error":true,"result":"API Error: 500 synthetic words"}`}},
 		{"replied", "", []string{start, call, start, reply, stop("end_turn"), done}},
 		{"supervision's silent finish", "", []string{start, call, start, finish, start, stop("end_turn"), done}},
 	} {
