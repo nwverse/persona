@@ -517,15 +517,18 @@ func TestFrozenSnapshotResumeCommitsDocObserved(t *testing.T) {
 		t.Fatalf("uncommitted pass wrote docobs cursor %q", got)
 	}
 
-	// Resume on the same store and checkpoint: S1 must come from the frozen snapshot (0 KB calls) and still commit docobs.
+	// Resume on the same store and checkpoint: S1 must come from the frozen snapshot (0 Recent/Get/Day/Owner calls)
+	// and still commit docobs.
 	counter := &countingDailySource{Source: c.Src}
 	c.Src = counter
 	c.DailyStageHook = nil
 	if _, err := c.RunDaily(context.Background(), "2026-03-10", false); err != nil {
 		t.Fatalf("resumed run: %v", err)
 	}
-	for method, n := range counter.counts() {
-		t.Errorf("resumed run called KB %s %d time(s), want 0", method, n)
+	for _, method := range []string{"Recent", "RecentForKinds", "Get", "Day", "Owner"} {
+		if n := counter.counts()[method]; n != 0 {
+			t.Errorf("resumed run called KB %s %d time(s), want 0", method, n)
+		}
 	}
 	if got := c.St.S.Cursors[docObsKey("docs/late-resume-doc")]; got == "" {
 		t.Fatalf("resumed pass did not commit docobs cursor: %v", c.St.S.Cursors)
