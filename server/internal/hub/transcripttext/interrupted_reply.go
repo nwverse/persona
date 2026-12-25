@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -171,7 +172,8 @@ func hasRecoveryNotice(ctx context.Context, machineID, sessionID string, owner p
 		noticeIDs = append(noticeIDs, replyNoticeID(machineID, sessionID, "restart:"+owner.ClientMsgID))
 	}
 	for _, item := range page.Items {
-		if item.Conversation != sessionID || item.Kind != assistantwire.FeedNotice {
+		if item.Conversation != sessionID || item.Kind != assistantwire.FeedNotice ||
+			!strings.HasPrefix(item.ID, "assistant-reply-") {
 			continue
 		}
 		if slices.Contains(noticeIDs, item.ID) || item.Ref == owner.ID {

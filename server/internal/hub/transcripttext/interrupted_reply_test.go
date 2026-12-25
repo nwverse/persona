@@ -159,6 +159,25 @@ func TestMarkSettledFailsOpen(t *testing.T) {
 	}
 }
 
+func TestMarkSettledIgnoresUnrelatedNoticeWithSameRef(t *testing.T) {
+	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText}
+	placeholder := proto.Item{
+		ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText,
+		Text: "No response requested.", RuntimePlaceholder: true,
+	}
+	call := func(_ context.Context, _ assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
+		body, _ := json.Marshal(map[string]any{"items": []assistantwire.FeedItem{{
+			ID: "some-other-notice", Conversation: "chat", Kind: assistantwire.FeedNotice, Ref: owner.ID,
+		}}})
+		return assistantwire.HTTPResponse{Status: 200, Body: body}, nil
+	}
+
+	got := MarkSettled(t.Context(), "box", "chat", []proto.Item{owner, placeholder}, call)
+	if got[1].Kind != proto.KindText {
+		t.Fatalf("unrelated notice matched: %+v", got[1])
+	}
+}
+
 func TestMarkSettledSkipsRealModelTextAndMissingOwner(t *testing.T) {
 	items := []proto.Item{
 		{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText},
