@@ -63,7 +63,12 @@ type Service struct {
 	starts visitorStarts // the visitors' starts (visitor_starts.go)
 	review func(context.Context, string, string) (reviewDecision, error)
 	newID  func() string
+	// unrestricted reports the owner's explicit default-off escape for full DM sessions.
+	unrestricted func(context.Context) bool
 }
+
+// SetUnrestrictedPolicy installs the owner-config policy used by tests and root wiring.
+func (s *Service) SetUnrestrictedPolicy(policy func(context.Context) bool) { s.unrestricted = policy }
 
 // Bind installs the ambient assistant host. Repeated calls are harmless.
 func (s *Service) Bind(h Host) {
