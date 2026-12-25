@@ -138,6 +138,11 @@ func TestListedReturnsDeepIndependentClone(t *testing.T) {
 		Connector: &assistant.InboxConnector{
 			Thread: "t-1",
 			Tags:   []connector.Tag{{Key: connector.TagRepo, Name: "repo", Value: "nwverse/persona"}},
+			OwnerPromise: &connectorwire.OwnerPromise{
+				ChatID:    "oc_example_group",
+				TopicID:   "omt_example_topic",
+				RequestID: "om_example_request",
+			},
 		},
 		Agent: &assistant.InboxAgent{
 			State:   assistant.AgentDrafted,
@@ -167,6 +172,14 @@ func TestListedReturnsDeepIndependentClone(t *testing.T) {
 	}
 
 	got := src.Listed()
+
+	if got.Connector == nil || got.Connector.OwnerPromise != nil {
+		t.Fatalf("Listed() exposed Connector.OwnerPromise: %+v", got.Connector)
+	}
+	if src.Connector.OwnerPromise == nil || src.Connector.OwnerPromise.ChatID != "oc_example_group" ||
+		src.Connector.OwnerPromise.TopicID != "omt_example_topic" || src.Connector.OwnerPromise.RequestID != "om_example_request" {
+		t.Fatalf("Listed() mutated source Connector.OwnerPromise: %+v", src.Connector.OwnerPromise)
+	}
 
 	*got.DoneAt = doneAt.Add(time.Hour)
 	got.Lark.FeedID = "MUTATED"

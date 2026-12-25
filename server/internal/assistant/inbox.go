@@ -418,6 +418,7 @@ func (it *InboxItem) listed() InboxItem {
 	}
 	if it.Connector != nil {
 		k := *it.Connector
+		k.OwnerPromise = nil // scoped source receipt for server actions, not a client target
 		// The apps get the picture's hub path, never the source's value (docs/protocol/protocol.md "Avatars").
 		k.AvatarURL, k.Avatar = extwire.AvatarURL(it.Source, k.Avatar), ""
 		c.Connector = &k
