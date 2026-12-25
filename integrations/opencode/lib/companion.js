@@ -954,6 +954,7 @@ export function createOpencodeCompanion(options = {}) {
         if (!merged) {
           merged = { ...data, items, segments: [{ native, offset, toSeq: data.toSeq }], messages: data.messages ? [...data.messages] : undefined }
         } else {
+          if (!(data.meta.time_updated < merged.meta.time_updated)) merged.meta = data.meta // the newest, as it is listed (named)
           merged.items.push(...items)
           merged.segments.push({ native, offset, toSeq: data.toSeq })
           if (merged.messages && data.messages) merged.messages.push(...data.messages)
@@ -1236,7 +1237,7 @@ export function createOpencodeCompanion(options = {}) {
         rt.sessionsChanged()
         break
       case 'session_info_update': {
-        if (typeof upd.title === 'string' && upd.title.trim()) {
+        if (typeof upd.title === 'string' && upd.title.trim() && !s.renamed) {
           s.title = upd.title.trim()
           rt.sessionsChanged()
         }
@@ -1495,12 +1496,12 @@ export function createOpencodeCompanion(options = {}) {
         isPidAlive,
         probePtyPipes,
         includeRunning: (nativeId) => {
-          const id = ownerOf(nativeId)
-          return live.has(id) && !closedSessions.has(id)
+          const s = live.get(ownerOf(nativeId))
+          return s?.native === nativeId && !closedSessions.has(s.id)
         },
         sessionProcess: (nativeId) => {
           const s = live.get(ownerOf(nativeId))
-          if (!s || closedSessions.has(s.id)) return { alive: false, startedAt: 0 }
+          if (s?.native !== nativeId || closedSessions.has(s.id)) return { alive: false, startedAt: 0 }
           const acp = s.assistant ? s.worker?.acp : sharedAcp
           return { alive: Boolean(acp?.pid), startedAt: Number(acp?.startedAt) || 0 }
         },
@@ -3095,6 +3096,7 @@ export function createOpencodeCompanion(options = {}) {
     if (!title) throw new RpcError('名字是空的', 'bad_request')
     const s = await resolveSession(params.session_id)
     s.title = title
+    s.renamed = true // OpenCode's own title for its next native session does not take its place
     s.updatedAt = now()
     rt.sessionsChanged(0)
   }
