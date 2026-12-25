@@ -95,6 +95,36 @@ func TestReadingMixed(t *testing.T) {
 	}
 }
 
+// A read that stops at the page limit has not seen what opened the turn: it is no proof that nobody else is in it.
+func TestOpenerBeyondThePageLimitIsMixed(t *testing.T) {
+	work := slices.Repeat([]proto.Item{toolUse, toolResult}, readPagesMost)
+	for _, tc := range []struct {
+		name  string
+		page  int
+		items []proto.Item
+		mixed bool
+	}{
+		// The part that was read ends in a finished turn; the app's message comes after it, unread.
+		{"a finished turn in the part read", 1, slices.Concat(work[:readPagesMost-2], []proto.Item{agentSays("done"), turnEnd, userSays("app-7", "x")}, work[:20]), true},
+		{"nothing in the part read", 1, slices.Concat(work[:readPagesMost], []proto.Item{userSays("app-7", "x")}, work[:20]), true},
+		{"the last page allowed reaches it", 1, slices.Concat([]proto.Item{userSays("a-0", "q"), agentSays("done"), turnEnd}, work[:readPagesMost-3]), false},
+		{"larger pages reach it", 50, slices.Concat(work[:readPagesMost-2], []proto.Item{agentSays("done"), turnEnd}, work[:20]), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := numberedAll(append(slices.Clone(tc.items), absorbedSays("a-1", "q"), agentSays("both answers")))
+			src := &pagedSource{page: tc.page, items: items}
+			r := &Run{MsgIDs: []string{"a-1"}, Base: len(tc.items), Started: t0}
+			rd, err := ReadTurn(t.Context(), src, r)
+			if err != nil || !rd.Found || rd.Mixed {
+				t.Fatalf("%+v, %v", rd, err)
+			}
+			if err := OpenedElsewhere(t.Context(), src, r, &rd); err != nil || rd.Mixed != tc.mixed {
+				t.Fatalf("mixed = %v, want %v (%v)", rd.Mixed, tc.mixed, err)
+			}
+		})
+	}
+}
+
 func numberedAll(items []proto.Item) []proto.Item {
 	for i := range items {
 		items[i].Seq, items[i].ID = i+1, "n"+strconv.Itoa(i+1)

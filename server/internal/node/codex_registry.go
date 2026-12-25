@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/localext"
@@ -287,7 +288,7 @@ func (n *Node) registerCodex(home, thread, path string) string {
 func (n *Node) registerCodexAssistant(home, thread, path string) string {
 	home = stripWinExtendedPath(home)
 	path = stripWinExtendedPath(path)
-	if !rolloutUUID(thread) || path != "" && !codexAssistantRolloutIn(home, path) {
+	if !rolloutUUID(thread) || path != "" && !codexhome.AssistantRolloutIn(home, path) {
 		return ""
 	}
 	id := n.registerCanonicalCodex(home, thread, path)
@@ -865,7 +866,7 @@ type codexListPass struct {
 	// looks is the missLook by Codex home that rolloutPathIn checks each thread with no rollout against.
 	looks map[string]*missLook
 	// titles pins the published title snapshot for each Codex home used by this pass.
-	titles map[string]*threadTitleSnapshot
+	titles map[string]*codexhistory.TitleSnapshot
 	// checkedRolloutPaths records the homes checked before following an already known rollout path.
 	checkedRolloutPaths map[string]bool
 	// agentKinds maps a session id listed in this pass to its row's agent kind. Transcript lookup uses it to skip a TRAE
@@ -1000,9 +1001,6 @@ func (p *codexListPass) useRolloutRefresh(home string, refresh *rolloutRefresh) 
 	if p == nil || refresh == nil {
 		return codexHomeFailure{reason: codexHomeCacheBusy}
 	}
-	if refresh.previous == nil {
-		return codexHomeFailure{reason: codexHomeNoRolloutSnapshot, refresh: refresh}
-	}
 	if failure := p.index.rolloutSnapshotFailure(home, refresh); failure.reason != "" {
 		return failure
 	}
@@ -1010,7 +1008,7 @@ func (p *codexListPass) useRolloutRefresh(home string, refresh *rolloutRefresh) 
 	return codexHomeFailure{}
 }
 
-func (p *codexListPass) pinRolloutSnapshot(home string, snapshot *rolloutSnapshot, titles *threadTitleSnapshot) {
+func (p *codexListPass) pinRolloutSnapshot(home string, snapshot *rolloutSnapshot, titles *codexhistory.TitleSnapshot) {
 	if p.rolloutSnapshots == nil {
 		p.rolloutSnapshots = make(map[string]*rolloutSnapshot)
 	}
@@ -1018,7 +1016,7 @@ func (p *codexListPass) pinRolloutSnapshot(home string, snapshot *rolloutSnapsho
 	p.markRefreshingRollouts(home, titles)
 }
 
-func (p *codexListPass) markRefreshingRollouts(home string, titles *threadTitleSnapshot) {
+func (p *codexListPass) markRefreshingRollouts(home string, titles *codexhistory.TitleSnapshot) {
 	if p.refreshingHomes == nil {
 		p.refreshingHomes = make(map[string]bool)
 	}
@@ -1077,7 +1075,7 @@ type listPathLinks struct {
 func newCodexListPass() *codexListPass {
 	return &codexListPass{real: map[string]string{}, stats: map[string]codexStat{}, evalPath: filepath.EvalSymlinks, statPath: os.Stat, desktop: map[string]bool{},
 		desktopRun: map[string]bool{}, paginated: map[string]map[string]codexAppThread{}, apps: map[string]*codexAppState{},
-		looks: map[string]*missLook{}, desktopQueue: map[string]string{}, titles: map[string]*threadTitleSnapshot{}}
+		looks: map[string]*missLook{}, desktopQueue: map[string]string{}, titles: map[string]*codexhistory.TitleSnapshot{}}
 }
 
 func (p *codexListPass) realPath(path string) string {

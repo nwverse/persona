@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -89,7 +90,7 @@ func (n *Node) readScreen(ctx context.Context, id string, lines int, source stri
 func (n *Node) readOutsideScreen(ctx context.Context, id, pane, source string, lines int, ansi, card bool) (string, string, error) {
 	status := proto.StatusUnknown
 	if c, ok := n.outsideClaude(id); ok {
-		if s, ok := claudeBgStatus[c.Status]; ok {
+		if s := claude.MapBgStatus(c.Status); s != "" {
 			status = s
 		}
 	}

@@ -1,6 +1,7 @@
 package taskworkspace
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -422,15 +423,15 @@ func TestManualBoardHidesExecutionUntilAuthorized(t *testing.T) {
 	}
 }
 
-// evidenceOnlyCommitFailure fails exactly the follow-up evidence commit while
-// letting the atomic receipt/admission batch succeed, simulating a transient
-// storage error after the manual request is already committed.
-type evidenceOnlyCommitFailure struct {
+// evidenceBatchCommitFailure fails a ledger batch that contains source
+// evidence. Because evidence is now part of the artifact batch, the failure
+// rolls back the receipt, observations, rollups and terminal admission together.
+type evidenceBatchCommitFailure struct {
 	modapi.RecordsPort
 	fail bool
 }
 
-func (f *evidenceOnlyCommitFailure) Commit(ctx context.Context, req modapi.RecordCommitRequest) (modapi.RecordCommitResult, error) {
+func (f *evidenceBatchCommitFailure) Commit(ctx context.Context, req modapi.RecordCommitRequest) (modapi.RecordCommitResult, error) {
 	if f.fail {
 		for _, op := range req.Ops {
 			if strings.HasPrefix(string(op.Key), "se/") {
@@ -441,71 +442,91 @@ func (f *evidenceOnlyCommitFailure) Commit(ctx context.Context, req modapi.Recor
 	return f.RecordsPort.Commit(ctx, req)
 }
 
-// TestManualEvidenceBackfillsAfterAtomicCommitFailure proves that a failure of
-// the separate source-evidence write does not strand the committed admission:
-// the same run redelivery idempotently backfills evidence without re-booking the
-// receipt or observations, and a foreign run identity stays rejected.
-func TestManualEvidenceBackfillsAfterAtomicCommitFailure(t *testing.T) {
+// TestManualEvidenceCommitsAtomicallyWithReceiptAndAdmission proves a storage
+// failure cannot leave a committed run without its evidence. The failed batch
+// changes nothing; retrying the same execution admission commits every record
+// in one batch, and a terminal admission is not reopened for backfill.
+func TestManualEvidenceCommitsAtomicallyWithReceiptAndAdmission(t *testing.T) {
 	ctx := t.Context()
-	s, port, b := manualFixture(t)
-	port.runPayload = manualPayload(t, s)
-	failing := &evidenceOnlyCommitFailure{RecordsPort: s.records, fail: true}
-	s.records = failing
+	s, _, b := manualFixture(t)
+	stored := bindingFromStore(t, s, b)
+	requestID := "req-atomic"
+	runID := "run-" + requestID
+	request := manualCollectionRequest{
+		DirectionID: b.Direction,
+		TenureID:    b.Tenure,
+		RequestID:   requestID,
+		State:       modapi.ManualStateAccepted,
+		UpdatedAt:   s.now().UTC(),
+	}
+	if err := s.putManualRequest(ctx, request, 0); err != nil {
+		t.Fatal(err)
+	}
+	occurrence := modapi.ScheduleOccurrence{
+		OwnerKey:  collectionKey(b.Direction, b.Tenure),
+		TaskID:    modapi.OwnedScheduleID(stored.Task),
+		RunID:     modapi.ScheduleRunID(runID),
+		RequestID: modapi.ManualRequestID(requestID),
+	}
+	if err := s.DispatchSchedule(ctx, occurrence); err != nil {
+		t.Fatal(err)
+	}
 
-	// The artifact consumer commits receipt + request atomically; only the
-	// subsequent evidence index commit is injected to fail.
-	if _, err := s.runCollection(ctx, b.Direction, b.Tenure, "req-recover"); err != nil {
-		t.Fatalf("run should surface the terminal result, not a transport error: %v", err)
+	rollupKey := okrRollupKey(b.Direction, b.Tenure, "cycle", "primary")
+	beforeRollup, err := s.get(ctx, okrRollupCollection, rollupKey)
+	if err != nil || beforeRollup == nil {
+		t.Fatalf("baseline rollup missing: %v", err)
 	}
-	request, err := s.loadManualRequest(ctx, b.Direction, b.Tenure, "req-recover")
-	if err != nil || request == nil {
-		t.Fatalf("committed request missing after evidence failure: %v", err)
+
+	failing := &evidenceBatchCommitFailure{RecordsPort: s.records, fail: true}
+	s.records = failing
+	payload := manualPayload(t, s)
+	if err := s.DispatchArtifact(ctx, occurrence, payload); !errors.Is(err, errOKRUnavailable) {
+		t.Fatalf("injected batch failure: %v", err)
 	}
-	if request.State != modapi.ManualStateCommitted || request.RunID == "" {
-		t.Fatalf("admission should already be committed: %+v", request)
+
+	current, err := s.loadManualRequest(ctx, b.Direction, b.Tenure, requestID)
+	if err != nil || current == nil || current.State != modapi.ManualStateExecution {
+		t.Fatalf("admission should remain execution after batch rollback: %+v err=%v", current, err)
 	}
-	observations, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
-	if err != nil || len(observations) != 1 {
-		t.Fatalf("receipt batch should have committed once: %d obs err=%v", len(observations), err)
+	if rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle"); err != nil || len(rows) != 0 {
+		t.Fatalf("rollback left observations: %d err=%v", len(rows), err)
 	}
 	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 0 {
-		t.Fatalf("evidence should be absent after injected failure: %d", len(evidence))
+		t.Fatalf("rollback left evidence: %d", len(evidence))
+	}
+	receipts, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc,
+		[]byte("r/"), okrPrefixEnd([]byte("r/")))
+	if err != nil || len(receipts) != 0 {
+		t.Fatalf("rollback left receipts: %d err=%v", len(receipts), err)
+	}
+	rollup, err := s.get(ctx, okrRollupCollection, rollupKey)
+	if err != nil || rollup == nil || rollup.Revision != beforeRollup.Revision ||
+		!bytes.Equal(rollup.Data, beforeRollup.Data) {
+		t.Fatalf("rollup changed after failed batch: before=%+v after=%+v err=%v", beforeRollup, rollup, err)
 	}
 
 	failing.fail = false
-	occurrence := modapi.ScheduleOccurrence{
-		OwnerKey:  collectionKey(b.Direction, b.Tenure),
-		TaskID:    modapi.OwnedScheduleID(b.Task),
-		RunID:     modapi.ScheduleRunID(request.RunID),
-		RequestID: modapi.ManualRequestID("req-recover"),
-	}
-	payload := manualPayload(t, s)
 	if err := s.DispatchArtifact(ctx, occurrence, payload); err != nil {
-		t.Fatalf("committed-run evidence backfill failed: %v", err)
+		t.Fatalf("retry after rolled-back batch failed: %v", err)
+	}
+	current, err = s.loadManualRequest(ctx, b.Direction, b.Tenure, requestID)
+	if err != nil || current == nil || current.State != modapi.ManualStateCommitted || current.RunID != runID {
+		t.Fatalf("admission not committed atomically: %+v err=%v", current, err)
+	}
+	if rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle"); err != nil || len(rows) != 1 {
+		t.Fatalf("observations after retry: %d err=%v", len(rows), err)
 	}
 	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 1 {
-		t.Fatalf("evidence after backfill = %d, want 1", len(evidence))
-	}
-	observations, err = s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
-	if err != nil || len(observations) != 1 {
-		t.Fatalf("backfill must not book observations twice: %d err=%v", len(observations), err)
+		t.Fatalf("evidence after retry = %d, want 1", len(evidence))
 	}
 
-	// A further redelivery stays idempotent and does not duplicate evidence.
-	if err := s.DispatchArtifact(ctx, occurrence, payload); err != nil {
-		t.Fatalf("idempotent replay failed: %v", err)
+	// A committed manual admission is terminal; the receipt's own replay path
+	// is used by admission-less scheduler delivery, not to bypass this guard.
+	if err := s.DispatchArtifact(ctx, occurrence, payload); !errors.Is(err, modapi.ErrScheduleNotEligible) {
+		t.Fatalf("committed admission accepted again: %v", err)
 	}
 	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 1 {
-		t.Fatalf("evidence after replay = %d, want 1", len(evidence))
-	}
-
-	// The committed request must not accept an artifact under another run id.
-	foreign := occurrence
-	foreign.RunID = modapi.ScheduleRunID("run-other")
-	if err := s.DispatchArtifact(ctx, foreign, payload); !errors.Is(err, modapi.ErrScheduleNotEligible) {
-		t.Fatalf("foreign run on committed request = %v, want NotEligible", err)
-	}
-	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 1 {
-		t.Fatalf("foreign run changed evidence: %d", len(evidence))
+		t.Fatalf("guard retry changed evidence: %d", len(evidence))
 	}
 }

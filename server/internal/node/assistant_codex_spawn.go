@@ -157,7 +157,7 @@ func (n *Node) spawnAssistantAppServer(agent, id, cwd, launcher string, resume, 
 	}
 	cmd.SysProcAttr = osproc.SessionGroupAttr()
 	msysCmdLine(cmd)
-	instructions := instructionsDigest(cwd)
+	instructions := nodeassistant.InstructionsDigest(cwd)
 	var stdin io.WriteCloser
 	var stdout, stderr io.ReadCloser
 	wait := runner.wait

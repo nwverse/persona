@@ -43,20 +43,35 @@ func (l *bookBridgeLocal) ChatAgent(orcaID string) string {
 	return e.Agent
 }
 
+func (l *bookBridgeLocal) BotQuestions() []orcawire.BotQuestion { return l.book.BotQuestions() }
+func (l *bookBridgeLocal) KeepBotQuestions(kept []orcawire.BotQuestion) {
+	l.book.KeepBotQuestions(kept)
+}
+
 func (l *bookBridgeLocal) Flush()                                 { l.book.Flush(time.Now(), true) }
 func (l *bookBridgeLocal) ForgetChat(orcaID string)               { l.book.Forget(orcaID) }
 func (l *bookBridgeLocal) PublishChats(map[string]string)         {}
 func (l *bookBridgeLocal) PublishBotHomes(*orcahost.BotHomes)     {}
+func (l *bookBridgeLocal) BotsChanged()                           {}
 func (l *bookBridgeLocal) Preview(s string) string                { return s }
 func (l *bookBridgeLocal) Images([]proto.Image) ([]string, error) { return nil, nil }
+func (l *bookBridgeLocal) Pictures(paths []string) (out []proto.Image) {
+	for _, p := range paths {
+		out = append(out, proto.Image{Mime: "image/png", Data: p})
+	}
+	return out
+}
 func (l *bookBridgeLocal) ToolSummary(string, json.RawMessage) string {
 	return ""
 }
 func (l *bookBridgeLocal) ReadonlyStartUnsupported() error { return nil }
-func (l *bookBridgeLocal) RealPath(p string) string        { return p }
-func (l *bookBridgeLocal) LauncherModelLimit() int         { return 200 }
-func (l *bookBridgeLocal) StartPrefix() string             { return orca.StartPrefix }
-func (l *bookBridgeLocal) StartID(id string) string        { return id }
+func (l *bookBridgeLocal) PicturePreview(img *proto.Image, _ int) (*proto.Image, error) {
+	return img, nil
+}
+func (l *bookBridgeLocal) RealPath(p string) string { return p }
+func (l *bookBridgeLocal) LauncherModelLimit() int  { return 200 }
+func (l *bookBridgeLocal) StartPrefix() string      { return orca.StartPrefix }
+func (l *bookBridgeLocal) StartID(id string) string { return id }
 
 func waitUntil(t *testing.T, desc string, cond func() bool) {
 	t.Helper()

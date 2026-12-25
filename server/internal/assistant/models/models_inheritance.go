@@ -49,6 +49,7 @@ type inheritanceCatalog struct {
 	Purposes              []ModelPurpose  `json:"purposes"`
 	Providers             []ModelProvider `json:"providers"`
 	DefaultPermissionMode string          `json:"default_permission_mode"`
+	PermissionTier        string          `json:"permission_tier,omitempty"`
 }
 
 func (c *Component) serveInheritanceCatalog(ctx context.Context, w http.ResponseWriter) {
@@ -140,7 +141,12 @@ func (c *Component) inheritanceInputs(ctx context.Context) (inheritanceInputs, e
 // projectInheritance serves the catalog and derives revisions and counts for a projected command before it writes.
 func (c *Component) projectInheritance(e modelEvaluator, inputs inheritanceInputs, details bool) (inheritanceCatalog, error) {
 	ctx, providers := e.ctx, inputs.providers
-	catalog := inheritanceCatalog{Providers: providers, DefaultPermissionMode: c.host.Settings(ctx).defaultPermissionMode}
+	sv := c.host.Settings(ctx)
+	catalog := inheritanceCatalog{
+		Providers:             providers,
+		DefaultPermissionMode: sv.defaultPermissionMode,
+		PermissionTier:        sv.WirePermissionTier(),
+	}
 	catalog.LayoutVersion = 1
 	catalog.Counts.ByRoot = make(map[string]int, len(assistantwire.ModelInheritanceRoots))
 	for _, root := range assistantwire.ModelInheritanceRoots {

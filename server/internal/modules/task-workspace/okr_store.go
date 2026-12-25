@@ -415,17 +415,18 @@ func (s *okrStore) commitRequest(ctx context.Context, req modapi.RecordCommitReq
 }
 
 // managerTenure returns the authoritative manager-scoped tenure for a direction. The manager is the source of
-// truth for a live lead seat; a missing port or a lookup failure leaves the module's record-based discovery
-// in charge so legacy and record-only deployments keep working.
-func (s *okrStore) managerTenure(ctx context.Context, direction string) string {
+// truth for a live lead seat. A missing port is a record-only deployment (the module stays on record discovery);
+// a lookup failure is returned to the caller so a transient Direction error can never be mistaken for "no manager
+// tenure" and let an explicit manager UUID bypass the tenure convergence checks.
+func (s *okrStore) managerTenure(ctx context.Context, direction string) (string, error) {
 	if s.directions == nil {
-		return ""
+		return "", nil
 	}
 	view, err := s.directions.Direction(ctx, modapi.WorkspaceDirectionID(direction))
-	if err != nil || view.TenureID == "" {
-		return ""
+	if err != nil {
+		return "", err
 	}
-	return string(view.TenureID)
+	return string(view.TenureID), nil
 }
 
 // tenureInUse reports whether the manager tenure already owns authoritative state (an active pointer,
@@ -459,20 +460,23 @@ func (s *okrStore) tenureInUse(ctx context.Context, direction, tenure string) (b
 // resolveTenure is the single authority every read, HTTP route, scheduler-facing call and MCP write goes
 // through. The manager tenure is canonical once it owns state; before that the module stays on the legacy
 // discovered scope (the historical "current" fallback) so unbound data remains readable and both HTTP/UI and
-// MCP converge on one record. An explicit tenure that is not the live manager tenure names a historical term
-// and is honored for reads and term-scoped writes.
+// MCP converge on one record. Only an omitted request means "the live tenure". An explicit "current" is the
+// literal legacy tenure ID and stays addressable as a historical scope even after the manager tenure owns
+// state; any other explicit tenure that is not the live manager tenure names a historical term and is honored
+// for reads and term-scoped writes. A manager lookup failure fails closed instead of downgrading the manager
+// tenure to a historical scope.
 func (s *okrStore) resolveTenure(ctx context.Context, direction, requested string) (string, error) {
 	requested = strings.TrimSpace(requested)
-	if requested == okrInitialTenure {
-		// "current" is the legacy sentinel, never a manager tenure: treat it as an omitted tenure.
-		requested = ""
+	manager, err := s.managerTenure(ctx, direction)
+	if err != nil {
+		return "", err
 	}
-	manager := s.managerTenure(ctx, direction)
 
 	if requested != "" {
 		if manager == "" || requested != manager {
 			// A client- or term-supplied scope different from the live manager tenure is an explicit
-			// historical/other-term scope; never rewrite it.
+			// historical/other-term scope. "current" is the legacy stored ID itself and is never rewritten
+			// into the omitted path, so Web board/history can still select it after migration.
 			return requested, nil
 		}
 		// The request names the live manager tenure. Still converge to an unbound legacy scope until the

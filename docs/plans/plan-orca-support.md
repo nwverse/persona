@@ -91,9 +91,11 @@ requests to each (#19325).
   handler are 1.4.277's. A create with `launchAgent`, `launchToken`, `launchConfig` and `ORCA_AGENT_LAUNCH_TOKEN` in `env` is
   echoed back, and its launch command is written nowhere in the profile (measured on both versions), so Orca's restore still
   runs its own resume (`docs/integrations/orca.md`, Mapping, "After a reboot").
-- **d. Code rewind for Orca chats: still blocked.** `agentSession.rewind` still takes only `{envelope, itemId,
-  expectedEpoch}` and refuses anything else (`restoreFiles`: `Unrecognized key`). Claude Code's file rewind is in Orca's
-  bundle, but no method reaches it.
+- **d. Code rewind for Orca chats: built in #41193.** On 1.4.284 `agentSession.rewind` took only `{envelope, itemId,
+  expectedEpoch}` and refused anything else (`restoreFiles`: `Unrecognized key`). Orca 1.4.292 announces
+  `agent-session.rewind-files.v1`: `rewind` takes `restoreFiles`, and `agentSession.rewindCheckpoint` says whether there is
+  a checkpoint to go back to (`docs/integrations/orca.md`, "Structured sessions"). An older Orca still rewinds the
+  conversation only.
 - **e. MCP servers, hooks or environment for an Orca chat Persona starts: still blocked.** `agent.launch` is unchanged: a
   chat ignores per-launch `agentArgs` (Orca says it used the saved arguments), `accountEnv` takes only account variables,
   and `chatOptions` are option values. New in 1.4.284, a host MCP server registry (`mcpServers.add {config, workspaces:

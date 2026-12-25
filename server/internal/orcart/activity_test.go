@@ -29,6 +29,9 @@ func TestActivityMarksFollowDeltas(t *testing.T) {
 	refresh(orcarttest.Params{"epoch": "one", "revision": 1, "marks": orcarttest.Params{
 		"acknowledgedAgentsByPaneKey":  orcarttest.Params{row.PaneKey: nil},
 		"manuallyUnreadTurnsByPaneKey": orcarttest.Params{row.PaneKey: 100}}}, false, true, false)
+	if at := marks.ReadThrough(next); at.UnixMilli() != 100 || !marks.ReadThrough(orcart.AgentRow{PaneKey: "another"}).IsZero() {
+		t.Fatalf("a reminder took back that the chat was read: %v", at)
+	}
 	refresh(orcarttest.Params{"epoch": "two", "revision": 0, "reset": true, "marks": orcarttest.Params{}}, false, false, false)
 	calls := f.Params("agentActivity.marks")
 	if len(calls) != 5 || len(calls[0]) != 0 || calls[1]["sinceRevision"] != float64(0) || calls[4]["epoch"] != "one" || calls[4]["sinceRevision"] != float64(1) {

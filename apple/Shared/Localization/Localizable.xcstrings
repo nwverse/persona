@@ -36972,19 +36972,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Default permissions"
+            "value": "Ask per request"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "デフォルト権限"
+            "value": "リクエストごとに確認"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认权限"
+            "value": "逐项确认"
           }
         }
       },
@@ -37429,19 +37429,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Default permissions"
+            "value": "Ask per request"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "デフォルト権限"
+            "value": "リクエストごとに確認"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认权限"
+            "value": "逐项确认"
           }
         }
       },
@@ -62469,19 +62469,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Default permissions"
+            "value": "Ask per request"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "デフォルト権限"
+            "value": "リクエストごとに確認"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "默认权限"
+            "value": "逐项确认"
           }
         }
       },
@@ -166154,25 +166154,25 @@
         }
       }
     },
-    "Only applies to the background supervisor, the conversation that follows up tasks for the main chat. Empty fields follow Main Chat. Changing the provider clears the previous model and thinking effort. Choose Follow Main Chat and save to clear the independent settings.": {
+    "Only applies to the standalone background supervisor. Main chat, direction leads and other conversations keep their own model settings when they handle supervision tasks. Empty fields follow Main Chat. Changing the provider clears the previous model and thinking effort. Choose Follow Main Chat and save to clear the independent settings.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Only applies to the background supervisor, the conversation that follows up tasks for the main chat. Empty fields follow Main Chat. Changing the provider clears the previous model and thinking effort. Choose Follow Main Chat and save to clear the independent settings."
+            "value": "Only applies to the standalone background supervisor. Main chat, direction leads and other conversations keep their own model settings when they handle supervision tasks. Empty fields follow Main Chat. Changing the provider clears the previous model and thinking effort. Choose Follow Main Chat and save to clear the independent settings."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "仅用于后台督办，即替主对话跟进任务的对话。留空的字段跟随主对话。更换供应商会清除原来的模型和思考强度。选择「跟随主对话」并保存，即可清除独立设置。"
+            "value": "仅适用于独立的后台督办。主对话、方向主管及其他对话处理督办任务时，沿用自身的模型设置。留空的字段跟随主对话。更换供应商会清除原来的模型和思考强度。选择「跟随主对话」并保存，即可清除独立设置。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "バックグラウンド監督（メインチャットに代わってタスクをフォローする会話）のみに適用されます。空欄はメインチャットの設定に従います。プロバイダーを変更すると、以前のモデルと思考量がクリアされます。「メインチャットに従う」を選んで保存すると、個別設定を解除できます。"
+            "value": "独立したバックグラウンド監督専用です。メインチャット、方向リーダー、その他の会話は、監督タスクを処理するときも会話ごとのモデル設定を使用します。空欄はメインチャットに従います。プロバイダーを変更すると、以前のモデルと思考量がクリアされます。「メインチャットに従う」を選んで保存すると、個別設定を解除できます。"
           }
         }
       }

@@ -624,12 +624,11 @@ on-demand model panel, not the everyday Assistant home (#6887).
   (`MenuItem.tip`), except a disabled row's reason and a row asking again, which stay under the name.
 - A menu row that cannot be chosen fades its mark and its name to 40 % (#39579). The line under the name, often the reason,
   keeps the ordinary `ink-3` in every web menu, so it can be read and is never stronger than another row's.
-- Permission mode names on every client (#10363) come from `spec/fixtures/permission-modes/names.json`: Default
-  permissions, Auto accept edits, Plan mode, Auto-review and Full access in en, zh-Hans and ja. Pickers, settings,
-  planned tasks, answered-plan labels and confirmations use those names; approval-action phrases, launcher-default
-  choices and unset/default-behavior labels stay distinct. A planned task set to the default mode reads "Ask per
-  request", the permission settings' name (#35900, #36434); only its unset fallback says Default permissions. The
-  fixture README names each client's drift check.
+- Permission mode names on every client (#10363, #41534) come from `spec/fixtures/permission-modes/names.json`: Ask
+  per request, Auto accept edits, Plan mode, Auto-review and Full access in en, zh-Hans and ja. Pickers,
+  settings, planned tasks, answered-plan labels and confirmations use those names; approval-action phrases,
+  launcher-default choices and unset/default-behavior labels stay distinct. The fixture README names each client's
+  drift check.
 - Web under the box (#5324): the source and folder line at the left (12 px `ink-3`, a folder mark, truncating, full
   values on hover; an ⓘ menu at phone width), the context meter at the right.
 - Web `/` palette (#5325, `web/src/views/chat/SlashPalette.tsx`; cindy's slash command palette, followed at the owner's
