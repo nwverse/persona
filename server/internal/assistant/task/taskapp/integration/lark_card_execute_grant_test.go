@@ -158,6 +158,12 @@ func (s *larkGrantStore) EditTodo(_ context.Context, id string, e db.TodoEdit, u
 		due := *e.DueAt
 		row.DueAt = &due
 	}
+	if e.Done != nil {
+		row.DoneAt = nil
+		if *e.Done {
+			row.DoneAt = &updatedAt
+		}
+	}
 	row.UpdatedAt = updatedAt
 	s.todos[id] = row
 	cp := row
@@ -443,6 +449,7 @@ type larkGrantHub struct {
 	starts   []larkGrantStart
 	nextCard int
 	nextSess int
+	posting  func() // runs while a card is being sent
 }
 
 func newLarkGrantHub() *larkGrantHub {
@@ -584,6 +591,9 @@ func (h *larkGrantHub) AppCall(_ context.Context, call w.AppCall) (json.RawMessa
 			mid := fmt.Sprintf("om_card_%d", h.nextCard)
 			h.posts = append(h.posts, mid)
 			h.mu.Unlock()
+			if h.posting != nil {
+				h.posting()
+			}
 			return json.Marshal(map[string]any{"message_id": mid})
 		case w.FeishuUpdateCard, w.FeishuText:
 			return json.RawMessage(`{"ok":true}`), nil
@@ -632,7 +642,8 @@ type decisionSeed struct {
 	reversible bool
 	deadline   string
 	options    []map[string]any
-	reviews    string // the to-do's reviews before the decision, for one that already waits for the owner
+	reviews    string                                // the to-do's reviews before the decision, for one that already waits for the owner
+	posting    func(svc http.Handler, todoID string) // runs while the decision's card is being sent
 }
 
 func newLarkGrantEnv(t *testing.T, seed decisionSeed) (*larkGrantEnv, string, string) {
@@ -679,6 +690,9 @@ func newLarkGrantEnv(t *testing.T, seed decisionSeed) (*larkGrantEnv, string, st
 		Logf:  safeTestLogf(t),
 	})
 	t.Cleanup(svc.Close)
+	if seed.posting != nil {
+		hub.posting = func() { seed.posting(svc, todoID) }
+	}
 	env := &larkGrantEnv{t: t, svc: svc, store: store, hub: hub, todoID: todoID}
 	cardID, askedAt := env.raiseDecision(seed)
 	return env, cardID, askedAt
