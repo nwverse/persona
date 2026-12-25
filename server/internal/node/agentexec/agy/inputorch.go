@@ -46,31 +46,8 @@ type inputorchDeps struct {
 	ValidConversation func(conversation string) bool
 	// RootFor resolves the agy data root holding a conversation.
 	RootFor func(conversation string) string
-	// Messages reads the conversation's message notes through the node cache.
-	Messages func(conversation, dir string, now time.Time) InputOrchConv
-
-	// QuietFor reports whether a task log has looked the same for the quiet span.
-	QuietFor func(path string, info os.FileInfo, now time.Time) bool
-	// IsOver reports whether the log is known to belong to a task waiting for nothing.
-	IsOver func(path string, info os.FileInfo, now time.Time) bool
-	// MarkOver remembers that a task waits for nothing while its log looks as it does.
-	MarkOver func(path string, info os.FileInfo, now time.Time)
-
-	// Card returns a card already made for id.
-	Card func(id string, now time.Time) (proto.Interaction, bool)
-	// KeepCard stores the first card made for id.
-	KeepCard func(id string, ix proto.Interaction, now time.Time)
-	// CardTask returns the task a card was made for.
-	CardTask func(id string) string
-	// Prune drops cache entries no reading looked at for a minute.
-	Prune func(now time.Time)
-
-	// CachedScan returns a kept process reading still inside its keep window.
-	CachedScan func(pane string, now time.Time) (agyinput.PaneScan, bool)
-	// SetScan stores a process reading for pane.
-	SetScan func(pane string, scan agyinput.PaneScan)
-	// ScanKept returns the pane's process reading from the card-list cache.
-	ScanKept func(ctx context.Context, pane string, now time.Time) agyinput.PaneScan
+	// Store holds the per-node command-input reading cache.
+	Store *InputStore
 
 	// PaneProcesses lists the processes the pane itself runs.
 	PaneProcesses func(ctx context.Context, pane string) ([]int, error)
@@ -80,10 +57,6 @@ type inputorchDeps struct {
 	ProcEnv func(pid int) map[string]string
 	// ProcessStartTime is the start time of one process.
 	ProcessStartTime func(pid int) (time.Time, bool)
-	// Started returns a cached pane agy start time.
-	Started func(pane string, now time.Time) (time.Time, bool)
-	// SetStarted stores a pane agy start time.
-	SetStarted func(pane string, start, now time.Time)
 	// Tasks returns the transcript's reconciled background-task state for a reading.
 	Tasks func(root, conversation string, now time.Time) BackgroundTasks
 	// PaneTitle fills a session's title from its runtime row or native title.
@@ -113,15 +86,9 @@ type inputorchAgent struct {
 	Status string
 }
 
-// InputOrchPane is an agy pane whose conversation is known.
-type InputOrchPane = inputorchPane
-
 type inputorchPane struct {
 	ID, Pane, Cwd, Conversation string
 }
-
-// InputOrchWaitingTask is a task stopped at a prompt.
-type InputOrchWaitingTask = inputorchWaitingTask
 
 type inputorchWaitingTask struct {
 	Conversation, Task string
@@ -131,24 +98,18 @@ type inputorchWaitingTask struct {
 	Secret             bool
 }
 
-// InputOrchConv is what a conversation's messages say of its tasks.
-type InputOrchConv = inputorchConv
-
 type inputorchConv struct {
 	Ended   map[string]bool
 	Restart time.Time
 }
-
-// InputOrchMessageNote is what one message file says of the conversation's tasks.
-type InputOrchMessageNote = inputorchMessageNote
 
 type inputorchMessageNote struct {
 	Task    string
 	Restart time.Time
 }
 
-// InputOrchPanes returns the live agy panes whose conversation is known, in id order.
-func InputOrchPanes(d InputOrchDeps) []InputOrchPane {
+// inputorchPanes returns the live agy panes whose conversation is known, in id order.
+func inputorchPanes(d InputOrchDeps) []inputorchPane {
 	var rows []inputorchPane
 	for _, a := range d.AgentRows() {
 		if a.Agent == d.AgentName && a.Pane != "" && a.Status != proto.StatusOffline && a.Status != proto.StatusInterrupted {
@@ -165,11 +126,11 @@ func InputOrchPanes(d InputOrchDeps) []InputOrchPane {
 	return out
 }
 
-// InputOrchWaiting returns the tasks of p's conversation stopped at a prompt. With
+// inputorchWaiting returns the tasks of p's conversation stopped at a prompt. With
 // quiet the prompt must have been unchanged for the quiet span and the pane's
 // process reading must still show an agy command; without quiet the prompt only
 // has to be there and the caller reads the processes itself.
-func InputOrchWaiting(d InputOrchDeps, ctx context.Context, p InputOrchPane, now time.Time, quiet bool) []InputOrchWaitingTask {
+func inputorchWaiting(d InputOrchDeps, ctx context.Context, p inputorchPane, now time.Time, quiet bool) []inputorchWaitingTask {
 	logs := inputorchTaskLogs(d, p, now)
 	if len(logs) == 0 {
 		return nil
@@ -177,7 +138,7 @@ func InputOrchWaiting(d InputOrchDeps, ctx context.Context, p InputOrchPane, now
 	words := inputorchWordsOf(d, p.Conversation, now)
 	var out []inputorchWaitingTask
 	for _, c := range logs {
-		if quiet && !d.QuietFor(c.path, c.info, now) {
+		if quiet && !d.Store.quietFor(c.path, c.info, now) {
 			continue
 		}
 		prompt, output, secret, ok := agyinput.LogPrompt(c.path, c.info.Size())
@@ -185,13 +146,13 @@ func InputOrchWaiting(d InputOrchDeps, ctx context.Context, p InputOrchPane, now
 			continue
 		}
 		if words.over(ctx, d, p, c.task, c.info) {
-			d.MarkOver(c.path, c.info, now)
+			d.Store.markOver(c.path, c.info, now)
 			continue
 		}
 		if quiet {
 			// A prompt nobody can answer any more: the command that printed it no longer runs.
-			if scan := d.ScanKept(ctx, p.Pane, now); scan.None() && c.info.ModTime().Before(scan.At()) {
-				d.MarkOver(c.path, c.info, now)
+			if scan := inputorchPaneScanKept(d, ctx, p.Pane, now); scan.None() && c.info.ModTime().Before(scan.At()) {
+				d.Store.markOver(c.path, c.info, now)
 				continue
 			}
 		}
@@ -208,7 +169,7 @@ type inputorchTaskFile struct {
 }
 
 // inputorchTaskLogs returns the task logs of p's conversation written in the last day, but those known to be over.
-func inputorchTaskLogs(d InputOrchDeps, p InputOrchPane, now time.Time) []inputorchTaskFile {
+func inputorchTaskLogs(d InputOrchDeps, p inputorchPane, now time.Time) []inputorchTaskFile {
 	dir := filepath.Join(d.RootFor(p.Conversation), "brain", p.Conversation, ".system_generated", "tasks")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -225,7 +186,7 @@ func inputorchTaskLogs(d InputOrchDeps, p InputOrchPane, now time.Time) []inputo
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		if d.IsOver(path, info, now) {
+		if d.Store.isOver(path, info, now) {
 			continue
 		}
 		found = append(found, inputorchTaskFile{task, path, info})
@@ -237,7 +198,7 @@ func inputorchTaskLogs(d InputOrchDeps, p InputOrchPane, now time.Time) []inputo
 type inputorchWords struct {
 	conversation, root string
 	now                time.Time
-	conv               InputOrchConv
+	conv               inputorchConv
 	tasks              *BackgroundTasks
 	started            *time.Time
 }
@@ -245,11 +206,11 @@ type inputorchWords struct {
 func inputorchWordsOf(d InputOrchDeps, conversation string, now time.Time) *inputorchWords {
 	root := d.RootFor(conversation)
 	dir := filepath.Join(root, "brain", conversation, ".system_generated", "messages")
-	return &inputorchWords{conversation: conversation, root: root, now: now, conv: d.Messages(conversation, dir, now)}
+	return &inputorchWords{conversation: conversation, root: root, now: now, conv: d.Store.messages(conversation, dir, now)}
 }
 
 // over says whether task, its log looking as info, waits for nothing any more.
-func (w *inputorchWords) over(ctx context.Context, d InputOrchDeps, p InputOrchPane, task string, info os.FileInfo) bool {
+func (w *inputorchWords) over(ctx context.Context, d InputOrchDeps, p inputorchPane, task string, info os.FileInfo) bool {
 	if w.conv.Ended[task] || (!w.conv.Restart.IsZero() && !info.ModTime().After(w.conv.Restart)) {
 		return true
 	}
@@ -261,16 +222,16 @@ func (w *inputorchWords) over(ctx context.Context, d InputOrchDeps, p InputOrchP
 		return true
 	}
 	if w.started == nil {
-		started := InputOrchPaneStart(d, ctx, p.Pane, w.now)
+		started := inputorchPaneStart(d, ctx, p.Pane, w.now)
 		w.started = &started
 	}
 	return !w.started.IsZero() && info.ModTime().Before(*w.started)
 }
 
-// InputOrchPaneStart returns when the agy running pane started, zero when that
-// cannot be told (cached by the node for agyinput.StartKeep).
-func InputOrchPaneStart(d InputOrchDeps, ctx context.Context, pane string, now time.Time) time.Time {
-	if s, ok := d.Started(pane, now); ok {
+// inputorchPaneStart returns when the agy running pane started, zero when that
+// cannot be told (cached by the store for agyinput.StartKeep).
+func inputorchPaneStart(d InputOrchDeps, ctx context.Context, pane string, now time.Time) time.Time {
+	if s, ok := d.Store.started(pane, now); ok {
 		return s
 	}
 	var start time.Time
@@ -281,7 +242,7 @@ func InputOrchPaneStart(d InputOrchDeps, ctx context.Context, pane string, now t
 			}
 		}
 	}
-	d.SetStarted(pane, start, now)
+	d.Store.setStarted(pane, start, now)
 	return start
 }
 
@@ -293,19 +254,19 @@ func InputOrchCards(d InputOrchDeps, ctx context.Context) []proto.Interaction {
 	}
 	now := time.Now()
 	var cards []proto.Interaction
-	for _, p := range InputOrchPanes(d) {
-		for _, w := range InputOrchWaiting(d, ctx, p, now, true) {
+	for _, p := range inputorchPanes(d) {
+		for _, w := range inputorchWaiting(d, ctx, p, now, true) {
 			cards = append(cards, inputorchCard(d, p, w, now))
 		}
 	}
-	d.Prune(now)
+	d.Store.prune(now)
 	return cards
 }
 
 // inputorchCard is w's card, made once per id: the same CreatedAt and title on every list.
-func inputorchCard(d InputOrchDeps, p InputOrchPane, w InputOrchWaitingTask, now time.Time) proto.Interaction {
+func inputorchCard(d InputOrchDeps, p inputorchPane, w inputorchWaitingTask, now time.Time) proto.Interaction {
 	id := agyinput.CommandID(w.Conversation, w.Task, w.Size)
-	if ix, ok := d.Card(id, now); ok {
+	if ix, ok := d.Store.card(id, now); ok {
 		return ix
 	}
 	title := proto.Session{Cwd: p.Cwd}
@@ -316,7 +277,7 @@ func inputorchCard(d InputOrchDeps, p InputOrchPane, w InputOrchWaitingTask, now
 	ix := InputOrchNewCard(id, p.ID, title.Title, p.Cwd, d.AgentName, inputorchLabel, now, proto.CommandInput{
 		Command: inputorchTaskCommand(d, w.Conversation, w.Task), Task: w.Task, Prompt: w.Prompt, Output: w.Output, Masked: w.Secret,
 	})
-	d.KeepCard(id, ix, now)
+	d.Store.keepCard(id, ix, now)
 	return ix
 }
 
@@ -375,7 +336,7 @@ func InputOrchAnswer(d InputOrchDeps, ctx context.Context, session, id string, r
 	if err == nil && scan.None() {
 		d.Logf("command input %s: no command of agy's runs under the pane any more", id)
 		if info, statErr := os.Stat(w.Path); statErr == nil && info.Size() == w.Size {
-			d.MarkOver(w.Path, info, now)
+			d.Store.markOver(w.Path, info, now)
 		}
 		return inputorchGone(d, session, id)
 	}
@@ -410,31 +371,31 @@ func inputorchGone(d InputOrchDeps, session, id string) error {
 // inputorchCardFor returns the pane and task of card id of session while the task still waits on the prompt the card
 // was made from. Otherwise it is the refusal to answer: prompt_changed when the output went on past the prompt (or the
 // card is not known here), command_input_gone when the task waits for nothing any more.
-func inputorchCardFor(d InputOrchDeps, ctx context.Context, session, id string, now time.Time) (InputOrchPane, InputOrchWaitingTask, error) {
+func inputorchCardFor(d InputOrchDeps, ctx context.Context, session, id string, now time.Time) (inputorchPane, inputorchWaitingTask, error) {
 	moved := d.Refusal(screen.PromptChanged, i18n.T(i18n.Default, "command-input.prompt_changed"), nil)
-	for _, p := range InputOrchPanes(d) {
+	for _, p := range inputorchPanes(d) {
 		if p.ID != session {
 			continue
 		}
-		for _, w := range InputOrchWaiting(d, ctx, p, now, false) {
+		for _, w := range inputorchWaiting(d, ctx, p, now, false) {
 			if agyinput.CommandID(w.Conversation, w.Task, w.Size) == id {
 				return p, w, nil
 			}
 		}
 		// Not waiting on that prompt: over, when the card's task is (its log as it looks now), else moved on.
-		task := d.CardTask(id)
+		task := d.Store.cardTask(id)
 		if task == "" {
-			return p, InputOrchWaitingTask{}, moved
+			return p, inputorchWaitingTask{}, moved
 		}
 		path := filepath.Join(d.RootFor(p.Conversation), "brain", p.Conversation, ".system_generated", "tasks", task+".log")
 		info, err := os.Stat(path)
-		if err != nil || d.IsOver(path, info, now) || inputorchWordsOf(d, p.Conversation, now).over(ctx, d, p, task, info) {
+		if err != nil || d.Store.isOver(path, info, now) || inputorchWordsOf(d, p.Conversation, now).over(ctx, d, p, task, info) {
 			d.Logf("command input %s: the task waits for nothing any more", id)
-			return p, InputOrchWaitingTask{}, inputorchGone(d, session, id)
+			return p, inputorchWaitingTask{}, inputorchGone(d, session, id)
 		}
-		return p, InputOrchWaitingTask{}, moved
+		return p, inputorchWaitingTask{}, moved
 	}
-	return InputOrchPane{}, InputOrchWaitingTask{}, moved
+	return inputorchPane{}, inputorchWaitingTask{}, moved
 }
 
 // inputorchScan reads the processes under pane, breadth first from what the pane runs, up to the first of agy's
@@ -454,10 +415,10 @@ func inputorchScan(d InputOrchDeps, ctx context.Context, pane string, now time.T
 	return agyinput.ScanProcessTreeAt(ctx, roots, children, d.ProcEnv, now)
 }
 
-// InputOrchPaneScanKept returns a reading of pane's processes for the card list, at most agyinput.ScanKeep old. A
+// inputorchPaneScanKept returns a reading of pane's processes for the card list, at most agyinput.ScanKeep old. A
 // reading that failed counts as one that could not tell. The language server is not kept.
-func InputOrchPaneScanKept(d InputOrchDeps, ctx context.Context, pane string, now time.Time) agyinput.PaneScan {
-	if s, ok := d.CachedScan(pane, now); ok {
+func inputorchPaneScanKept(d InputOrchDeps, ctx context.Context, pane string, now time.Time) agyinput.PaneScan {
+	if s, ok := d.Store.scan(pane, now); ok {
 		return s
 	}
 	s, err := inputorchScan(d, ctx, pane, now)
@@ -466,7 +427,7 @@ func InputOrchPaneScanKept(d InputOrchDeps, ctx context.Context, pane string, no
 		s.SetUnread(true)
 	}
 	s.ClearLS()
-	d.SetScan(pane, s)
+	d.Store.setScan(pane, s)
 	return s
 }
 
@@ -483,20 +444,20 @@ func InputOrchReadProcEnv(readEnv func(pid int) (string, error), pid int) map[st
 	return agyinput.ReadProcEnvBlob(env)
 }
 
-// InputOrchReadMessages reads the given message files and parses what each says of the conversation's tasks.
-func InputOrchReadMessages(dir, conversation string, names []string) map[string]InputOrchMessageNote {
-	notes := map[string]InputOrchMessageNote{}
+// inputorchReadMessages reads the given message files and parses what each says of the conversation's tasks.
+func inputorchReadMessages(dir, conversation string, names []string) map[string]inputorchMessageNote {
+	notes := map[string]inputorchMessageNote{}
 	for _, name := range names {
 		if task, restart, ok := ReadTaskMessage(filepath.Join(dir, name), conversation); ok {
-			notes[name] = InputOrchMessageNote{Task: task, Restart: restart}
+			notes[name] = inputorchMessageNote{Task: task, Restart: restart}
 		}
 	}
 	return notes
 }
 
-// InputOrchTerminalDirect sends a language-server call to the conversation of the agy pane id, after the same
+// inputorchTerminalDirect sends a language-server call to the conversation of the agy pane id, after the same
 // session, conversation and companion checks as the node's historical terminal direct send.
-func InputOrchTerminalDirect(d InputOrchDeps, ctx context.Context, id string, call func(agyinput.LS, context.Context, string) error) error {
+func inputorchTerminalDirect(d InputOrchDeps, ctx context.Context, id string, call func(agyinput.LS, context.Context, string) error) error {
 	a, ok := d.Agent(id)
 	if !ok || a.Agent != d.AgentName || a.Pane == "" || a.Status == proto.StatusOffline || a.Status == proto.StatusInterrupted {
 		return d.Refusal(d.NotDeliveredCode, i18n.T(i18n.Default, "rpc-errors.not_delivered"), nil)
