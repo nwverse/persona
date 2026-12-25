@@ -242,7 +242,7 @@ describe("useTranscript prefix-preserving tail reconciliation", () => {
   describe("a history whose end changed", () => {
     const timed = (id: string, seq: number, role: Item["role"] = "assistant", over: Partial<Item> = {}): Item =>
       ({ ...item(id, seq, `words of ${id}`, role), ts: new Date(Date.UTC(2026, 10, 28, 8, 0, seq)).toISOString(), ...over });
-    const page = (history: string, items: Item[], over: Partial<ItemsPage> = {}): ItemsPage => ({ history, items, has_more: true, to_seq: items.at(-1)!.seq, ...over });
+    const page = (history: string, items: Item[], over: Partial<ItemsPage> = {}): ItemsPage => ({ history, items, has_more: true, to_seq: items.at(-1)?.seq ?? 0, ...over });
     const early = [timed("u1#0", 1, "user"), timed("a1#0", 2)], middle = [timed("u2#0", 3, "user"), timed("a2#0", 4)];
     const newest = [timed("u3#0", 5, "user"), timed("a3#0", 6), timed("u4#0", 7, "user"), timed("a4#0", 8)];
     const told = (history: string, seq: number) => act(() => listeners.get("m/s")!.items!({ machine_id: "m", session_id: "s", history, from_seq: 0, to_seq: seq, items: [] }));
@@ -256,15 +256,15 @@ describe("useTranscript prefix-preserving tail reconciliation", () => {
       expect(ids()).toEqual([...middle, ...newest].map((i) => i.id));
     }
 
-    it("keeps the loaded rows, and the saved copy has no hole when older ones load after it", async () => {
+    it.each([["two more", early], ["none", []]])("keeps the loaded rows, and the saved copy has no hole when older ones are read after it (%s)", async (_, older) => {
       await open();
       told("h2", 8);
       await answer(["turns=2"], page("h2", [...newest.slice(0, 3), timed("a4-2#0", 8)]));
       expect(shown.replaceEpoch).toBe(0);
       expect(ids()).toEqual(["u2#0", "a2#0", "u3#0", "a3#0", "u4#0", "a4-2#0"]);
       act(() => void shown.loadEarlier());
-      await answer(["before_seq=3"], page("h2", early, { has_more: false }));
-      expect(ids()).toEqual(["u1#0", "a1#0", "u2#0", "a2#0", "u3#0", "a3#0", "u4#0", "a4-2#0"]);
+      await answer(["before_seq=3"], page("h2", older, { has_more: false, to_seq: 2 }));
+      expect(ids()).toEqual([...older.map((i) => i.id), "u2#0", "a2#0", "u3#0", "a3#0", "u4#0", "a4-2#0"]);
       // left and opened again: the saved copy goes on without a gap and still knows that older lines are to be read
       render("other");
       await act(async () => { await vi.dynamicImportSettled(); });
@@ -272,7 +272,7 @@ describe("useTranscript prefix-preserving tail reconciliation", () => {
       const seqs = shown.items.map((i) => i.seq);
       expect(seqs).toEqual(seqs.map((_, i) => seqs[0]! + i));
       expect(seqs.at(-1)).toBe(8);
-      expect(seqs[0] === 1 || shown.hasMore).toBe(true);
+      expect(seqs[0] === (older[0]?.seq ?? 3) || shown.hasMore).toBe(true);
     });
 
     it("takes back only what a rewind took back", async () => {

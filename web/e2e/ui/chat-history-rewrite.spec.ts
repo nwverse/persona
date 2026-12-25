@@ -146,6 +146,22 @@ for (const turns of [14, 40]) { // drawn whole, and as a window of rows
     await expect.poll(() => toEnd(page)).toBeLessThanOrEqual(2);
   });
 
+  test(`${turns} turns: someone who stopped just above the end is not taken along by what comes next`, async ({ openApp }) => {
+    const { page, hub, rewrite, say } = await openChat(openApp, turns);
+    await page.evaluate(() => {
+      const view = document.querySelector("[data-chat-scroll]")!;
+      view.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
+      view.scrollTop -= 40;
+    });
+    await page.waitForTimeout(200);
+    const before = await place(page, turns);
+    await rewrite(again(hub.all, turns)); // the last answer comes back shorter: the end is in view now
+    say(`The next words. ${"They go on for a while. ".repeat(60)}`);
+    await page.waitForTimeout(500);
+    expect(Math.abs((await place(page, turns)).top! - before.top!)).toBeLessThanOrEqual(2);
+    await expect(page.locator("[data-jump-pill]")).toBeVisible();
+  });
+
   test(`${turns} turns: at the end, the chat goes on following its newest words`, async ({ openApp }) => {
     const { page, hub, rewrite } = await openChat(openApp, turns);
     await rewrite(again(hub.all, turns));

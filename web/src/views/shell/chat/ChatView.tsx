@@ -3978,13 +3978,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const anchorRow = savedAnchor && chatLineRow(el, savedAnchor.line);
       if (held && (held.row instanceof Range ? held.row.startContainer : held.row).isConnected) {
         if (alignRow(held.row, held.at)) holdLanding(1200);
-      } else if (tailReconciled && height - el.clientHeight - el.scrollTop <= REPIN_AT_BOTTOM) {
-        // What the reader had below them, or their own row, went with the changed end: at the chat's end it follows again.
-        follow(true);
-        pinEnd();
       } else if (savedAnchor && anchorRow) {
         if (!historyRewritten && (assistant || savedAnchor.block)) keepReadingRow(el, anchorRow, savedAnchor, el.getBoundingClientRect().top);
         else if (alignRow(anchorRow, savedAnchor.offset) || historyRewritten) land(anchorRow, savedAnchor.offset);
+      } else if (tailReconciled && savedAnchor && virtualRef.current?.offsetOfLine(savedAnchor.line) === undefined && height - el.clientHeight - el.scrollTop <= REPIN_AT_BOTTOM) {
+        // The reader's own row went with the changed end, and the last one left is in view: follow from there.
+        follow(true);
+        pinEnd();
       } else if (!historyRewritten && (prepended || (rowsChanged && savedAnchor && virtualRef.current))) {
         const anchorNow = semanticAnchor.current;
         const restored = anchorNow?.sessionKey === sessionKey && restoreSemanticAnchor(el, anchorNow, {

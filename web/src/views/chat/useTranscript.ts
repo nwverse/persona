@@ -1115,9 +1115,10 @@ export function useTranscript(mid: string, sid: string, opts: {
     mergeEarlierIntoCache.current = (older, nextHasMore) => {
       if (!ready || replacing.current || partialPage) return;
       const prevOldest = latest[0]?.seq;
-      // After a changed history joined, the loaded rows start before the newest page: older ones would leave a hole here.
-      const olderEnd = older.at(-1)?.seq;
-      if (prevOldest !== undefined && olderEnd !== undefined && itemsRef.current.some((row) => row.seq > olderEnd && row.seq < prevOldest)) return;
+      // After a changed history joined, the loaded rows start before the newest page: older ones would leave a hole here,
+      // and a page with none would say that nothing comes before it.
+      const olderEnd = older.at(-1)?.seq ?? -1;
+      if (prevOldest !== undefined && itemsRef.current.some((row) => row.seq > olderEnd && row.seq < prevOldest)) return;
       if (trimmedSequence.current !== undefined && older.some((row) => row.seq === trimmedSequence.current)) {
         trimmedSequence.current = undefined;
       }
