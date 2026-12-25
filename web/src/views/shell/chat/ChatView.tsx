@@ -2139,7 +2139,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     land(item ?? row, at);
     const off = (item ?? row).getBoundingClientRect().top - el.getBoundingClientRect().top - at;
     if (Math.abs(off) >= 0.5) setScrollTop(el, el.scrollTop + off);
-  }, [land, setScrollTop]);
+    captureReadingAnchor(el); // as many turns as before leave the scroll where it was: no event tells of the new names
+  }, [land, setScrollTop, captureReadingAnchor]);
   const settledHistory = useRef<{
     el: HTMLDivElement; session: string; scope: string; history: string; replaceEpoch: number; reconcileEpoch: number;
     front: ReturnType<typeof visibleHistoryFront>; items: Item[]; assistantLines: readonly DisplayLine[]; height: number;

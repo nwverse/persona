@@ -317,3 +317,26 @@ test("a page of older messages that turns the list into a window of rows leaves 
   await page.waitForTimeout(700);
   expect(Math.abs((await place(page, 40)).top! - before.top! - 60)).toBeLessThanOrEqual(2);
 });
+
+test("the search loading an older page right after leaves the reader where they are, though nothing scrolled", async ({ openApp }) => {
+  // Turns 39 to 60 are loaded before and after, so the new history comes up without a scroll event.
+  const { page, hub, rewrite } = await openChat(openApp, 60);
+  await readAt(page, 45);
+  const loaded = () => page.evaluate(() => document.querySelectorAll("[data-chat-scroll] [data-user-bubble]").length);
+  const scrolled = () => page.evaluate(() => document.querySelector("[data-chat-scroll]")!.scrollTop);
+  const was = await scrolled();
+  await rewrite(renamed(hub.all));
+  await page.waitForTimeout(1500); // the hold on the row has ended
+  expect([await loaded(), await scrolled()]).toEqual([22, was]);
+  const before = await place(page, 45);
+  await page.locator("header").getByRole("button", { name: /more/i }).last().click();
+  await page.getByRole("menuitem", { name: "Search in chat" }).click();
+  await page.locator("[data-chat-search] input").fill("no such words");
+  await page.getByRole("button", { name: "Load earlier and keep searching" }).click();
+  await expect(page.locator("[data-virtual-transcript]")).toHaveCount(1);
+  await page.waitForTimeout(1000);
+  await page.keyboard.press("Escape");
+  await expect(page.locator("[data-chat-search] input")).toHaveCount(0);
+  await page.waitForTimeout(400);
+  expect(Math.abs((await place(page, 45)).top! - before.top!)).toBeLessThanOrEqual(2);
+});
