@@ -83,9 +83,9 @@ final class MainWindow: NSObject, NSWindowDelegate {
         let button = SidebarButton(label: controller.l10n("Sidebar.Show")) { [weak self] in self?.toggleSidebar() }
         window.addTitlebarAccessoryViewController(button)
         sidebarButton = button
-        // The user can also drag the sidebar shut.
+        // Hidden or shown by none of the calls below, which tell the chrome first: the user dragged the divider, or the window.
         sidebarHiddenObservation = sidebarItem.observe(\.isCollapsed) { [weak self] _, _ in
-            Task { @MainActor in self?.updateChrome() }
+            MainActor.assumeIsolated { self?.updateChrome(animated: true, pageMoved: true) }
         }
         updateChrome()
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
@@ -133,6 +133,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     func showSetup(link: String = "") {
+        updateChrome(sidebarHidden: true)
         sidebarItem.isCollapsed = true
         activeCompatibilityGuide = nil
         compatibilityGuideView = nil
@@ -148,6 +149,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         if !force && (currentRoute.name == "setup" || currentRoute.name == "settings") {
             return
         }
+        updateChrome(sidebarHidden: false)
         sidebarItem.isCollapsed = false
         updateSidebarVisibility()
         controller.unwatchSession()
@@ -194,6 +196,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     func show(route: AppRoute) {
+        updateChrome(sidebarHidden: false)
         sidebarItem.isCollapsed = false
         if let issue = controller.incompatibility, route.name != "settings" {
             currentRoute = route
@@ -378,8 +381,8 @@ final class MainWindow: NSObject, NSWindowDelegate {
     func toggleSidebar() {
         let collapsed = !sidebarItem.isCollapsed
         NSAnimationContext.runAnimationGroup { _ in
-            sidebarItem.animator().isCollapsed = collapsed
             updateChrome(sidebarHidden: collapsed, animated: true)
+            sidebarItem.animator().isCollapsed = collapsed
         }
         setSidebarVisible(window.occlusionState.contains(.visible) && !collapsed)
     }
@@ -402,12 +405,12 @@ final class MainWindow: NSObject, NSWindowDelegate {
         return true
     }
 
-    private func updateChrome(sidebarHidden: Bool? = nil, animated: Bool = false) {
+    private func updateChrome(sidebarHidden: Bool? = nil, animated: Bool = false, pageMoved: Bool = false) {
         let next = WindowChrome(sidebarHidden: sidebarHidden ?? sidebarItem.isCollapsed, fullScreen: fullScreen,
                                 pairing: currentRoute.name == "setup")
         guard next != chrome else { return }
         chrome = next
-        pageTop.setInset(CGFloat(next.pageInset), animated: animated)
+        pageTop.setInset(CGFloat(next.pageInset), animated: animated, pageMoved: pageMoved)
         sidebarButton?.isHidden = !next.showsSidebarButton
         sidebar?.set("chromeInset", .int(next.sidebarInset))
     }
