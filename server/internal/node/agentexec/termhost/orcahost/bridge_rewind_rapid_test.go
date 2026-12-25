@@ -22,7 +22,9 @@ import (
 //  1. The answer is what happened. A success that names the files: the chat is back and so are they. One that does not:
 //     the chat is back, and the files were not asked for. A refusal: nothing changed. An error after the chat went back
 //     says that, and whether the files are as they were or partly put back. Only an answer Orca never gave leaves it open.
-//  2. The chat goes back to before the very message the app named, or not at all.
+//  2. The chat goes back to before the very message the app shows, or not at all, also when another with the same words has
+//     taken its place. An older app says only the words and the place: then to before the message in that place, if those
+//     are its words.
 //  3. The files are not touched unless asked for, and go back to what they were at that message or stay, but for the part
 //     Orca says it could not undo.
 //  4. Orca is not asked for the files without its word that it has them, and an Orca that cannot is never asked.
@@ -40,7 +42,7 @@ func TestRapidOrcaRewind(t *testing.T) {
 			"another chat in the folder": func(*rapid.T) { m.busy = !m.busy },
 			"the chat works or stops":    func(*rapid.T) { m.works = !m.works },
 			"a checkpoint goes":          m.forget,
-			"the app reads the chat":     func(*rapid.T) { m.app = slices.Clone(m.said) },
+			"the app reads the chat":     func(*rapid.T) { m.app, m.appEpoch = slices.Clone(m.said), m.epoch },
 			"rewind":                     m.rewind,
 			"rewind (2)":                 m.rewind,
 		})
@@ -67,16 +69,16 @@ type rewindMachine struct {
 	b    *Bridge
 	can  bool // Orca can put files back
 
-	n           int
-	said, app   []saidOnce
-	epoch       int
-	files       int // each state of the folder has its number
-	works, busy bool
-	restores    string // how putting the files back goes: all, none, some
-	answers     map[string]any
-	between     func() // happens once, right before Orca does the rewind
-	early       bool   // …or before it says whether it has the files
-	loses       int    // so many answers to the rewind get lost
+	n               int
+	said, app       []saidOnce
+	epoch, appEpoch int // the journal starts anew with a rewind, its sequence numbers too
+	files           int // each state of the folder has its number
+	works, busy     bool
+	restores        string // how putting the files back goes: all, none, some
+	answers         map[string]any
+	between         func() // happens once, right before Orca does the rewind
+	early           bool   // …or before it says whether it has the files
+	loses           int    // so many answers to the rewind get lost
 }
 
 func newRewindMachine(rt *rapid.T, t *testing.T, fake *orcarttest.Fake) *rewindMachine {
@@ -234,12 +236,19 @@ func (m *rewindMachine) rewind(t *rapid.T) {
 		}
 	}
 	calm, lost := m.between == nil && m.loses == 0, m.loses
-	fresh := slices.EqualFunc(m.app, m.said, func(a, b saidOnce) bool { return a.id == b.id })
-	there := m.at(named.id)
+	ask := map[string]any{"session_id": orcaStartHubID, "prompt": named.text, "occurrence": same, "prompts_after": len(m.app) - 1 - i, "restore": restore}
+	fresh := m.appEpoch == m.epoch && slices.EqualFunc(m.app, m.said, func(a, b saidOnce) bool { return a.id == b.id })
+	there := -1 // the message it is about, in the chat as it is
+	if rapid.Bool().Draw(t, "says which it shows") {
+		ask["target_item_id"], ask["expected_history"] = fmt.Sprintf("%d#0", 2*i+1), fmt.Sprintf("%sepoch-%d", orcaHistory, m.appEpoch)
+		there = m.at(named.id)
+	} else if place := len(m.said) - len(m.app) + i; place >= 0 && m.said[place].text == named.text {
+		there = place
+	}
 	possible := there >= 0 && !m.works && (!files || m.can && !m.busy && m.said[there].missing == "")
 	before, was, rewinds := slices.Clone(m.said), m.files, m.fake.Count("agentSession.rewind")
 
-	raw, _ := json.Marshal(map[string]any{"session_id": orcaStartHubID, "prompt": named.text, "occurrence": same, "prompts_after": len(m.app) - 1 - i, "restore": restore})
+	raw, _ := json.Marshal(ask)
 	out, err := m.b.request(t.Context(), "session.rewind", raw)
 	m.between, m.loses = nil, 0
 

@@ -25,6 +25,39 @@ func listingBridge(t *testing.T, fake *orcarttest.Fake) *Bridge {
 	return b
 }
 
+// An app that shows an older chat means its own message, not a newer one with the same words in its place (found by
+// TestRapidOrcaRewind): when it says which it shows, nothing changes. An app that does not goes by words and place.
+func TestOrcaRewindHitsNoLookAlike(t *testing.T) {
+	o := orcaisotest.NewChats(t)
+	said := func(id string, seq int, text string) any {
+		return map[string]any{"itemId": id, "revision": 1, "sequence": seq, "observedAt": 1793850000000 + seq,
+			"body": map[string]any{"kind": "message", "role": "user", "blocks": []any{map[string]any{"type": "text", "text": text}}}}
+	}
+	o.With(func(o *orcaisotest.Chats) {
+		o.Claude, o.Journal = false, []any{said("u-1", 2, "go on"), said("u-2", 7, "go on")}
+	})
+	o.Fake.SetStatus(map[string]any{"capabilities": orcaisotest.ControlsCaps})
+	o.Fake.Handle("agentSession.rewind", func(map[string]any) any { return map[string]any{"ok": true, "value": map[string]any{}} })
+	b := listingBridge(t, o.Fake)
+	for _, tc := range []struct{ item, history, hits string }{
+		{"", "", "u-2"}, {"7#0", "orca:ep-1", "u-2"}, {"2#0", "orca:ep-1", ""}, {"7#0", "orca:ep-0", ""},
+		{"5e0f7c1a-0000-4000-8000-000000000001#0", "a transcript's", "u-2"}, // a Claude chat's own
+	} {
+		o.Fake.Reset()
+		params, _ := json.Marshal(map[string]any{"session_id": orcaStartHubID, "prompt": "go on", "occurrence": 1, "prompts_after": 0,
+			"target_item_id": tc.item, "expected_history": tc.history})
+		_, err := b.request(t.Context(), "session.rewind", params)
+		hit := ""
+		if done := o.Fake.Params("agentSession.rewind"); len(done) > 0 {
+			hit, _ = done[0]["itemId"].(string)
+		}
+		var re *rpc.Error
+		if hit != tc.hits || (err == nil) != (hit != "") || err != nil && (!errors.As(err, &re) || re.Code != rewindMismatch) {
+			t.Errorf("%q of %q goes back to before %q, %v, want %q", tc.item, tc.history, hit, err, tc.hits)
+		}
+	}
+}
+
 // A rewind that restores the files too (#41193, Orca 1.4.292): Orca is asked for its checkpoint of the files first, and
 // without one nothing changes. The answer says that the files came back; when Orca put back the conversation and not the
 // files, it is an error that says so, and when Orca does not say what it did, one that leaves it open. An older Orca's

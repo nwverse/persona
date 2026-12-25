@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -210,11 +211,13 @@ const orcaRewindPages = 10
 
 // rewind is session.rewind: the user's message prompt is found in Orca's journal by its text, its occurrence counting
 // from the end and how many of the user's messages came after it (when given), and the chat goes back to before it
-// (agentSession.rewind, by its item and the journal's epoch). A message not where the app saw it, or a journal that
-// moved on meanwhile, is refused (rewind_mismatch) with nothing changed, and so are files (restore) Orca kept no
+// (agentSession.rewind, by its item and the journal's epoch). A message not where the app saw it, another one with its
+// words there (item, history: what the app shows, when it says so), or a journal that moved on meanwhile, is refused
+// (rewind_mismatch) with nothing changed, and so are files (restore) Orca kept no
 // checkpoint of. Orca puts the files back after the conversation: when they do not follow, the error says so. When its
 // answer gets lost it is asked once more, as the same operation, which Orca does once.
-func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int, after *int, restore string) (any, error) {
+func (b *Bridge) rewind(ctx context.Context, orca string, p orcaControlParams) (any, error) {
+	prompt, occurrence, after, restore := p.Prompt, p.Occurrence, p.PromptsAfter, p.Restore
 	st, files := b.status(ctx), restore == restoreCodeAndConversation
 	if !st.Has(orcart.CapChatRewind) {
 		return nil, rewindError(rewindUnsupported, "This Orca cannot rewind chats.")
@@ -223,7 +226,10 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		return nil, rewindError(rewindUnsupported, "This Orca rewinds the conversation only.")
 	}
 	want := orcaSquash(prompt)
-	type message struct{ id, text string }
+	type message struct {
+		id, text string
+		seq      int64
+	}
 	var users []message // the user's messages, newest first
 	epoch := ""
 	var cursor *orcart.HistoryCursor
@@ -245,7 +251,7 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		slices.SortFunc(items, func(a, b orcart.JournalItem) int { return cmp.Compare(b.Sequence, a.Sequence) })
 		for _, it := range items {
 			if it.Body.Kind == "message" && it.Body.Role == "user" {
-				users = append(users, message{it.ItemID, orcaSquash(orcaUserText(it.Body))})
+				users = append(users, message{it.ItemID, orcaSquash(orcaUserText(it.Body)), it.Sequence})
 			}
 		}
 		if !page.HasOlder || len(items) == 0 {
@@ -261,7 +267,7 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		if seen++; seen < occurrence {
 			continue
 		}
-		if after != nil && *after != i {
+		if after != nil && *after != i || !orcaShows(p.TargetItemID, p.ExpectedHistory, m.seq, epoch) {
 			break
 		}
 		if files {
@@ -313,6 +319,18 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 	return nil, rewindError(rewindMismatch, "The message is not where the app saw it. Reload the chat and try again. Nothing was changed.")
 }
 
+// orcaShows reports whether what the app says it shows can be the message of journal sequence seq: its item id, and the
+// history it saw it in, each when it is one of the journal's (bridge_items.go). A Claude chat's are its transcript's, and
+// an older app names none.
+func orcaShows(item, history string, seq int64, epoch string) bool {
+	if in, ok := strings.CutPrefix(history, orcaHistory); ok && in != epoch {
+		return false
+	}
+	id, _, _ := strings.Cut(item, "#")
+	shown, err := strconv.ParseInt(id, 10, 64)
+	return err != nil || shown == seq
+}
+
 // answerLost reports whether err leaves open what Orca did: the call got through, and no answer came back that says.
 func answerLost(err error) bool {
 	return err != nil && !orcart.Refused(err) && !errors.Is(err, orcart.ErrNotRunning)
@@ -352,12 +370,14 @@ func orcaSquash(text string) string {
 
 // orcaControlParams are the params of the calls about a chat's controls.
 type orcaControlParams struct {
-	Title        string `json:"title"`
-	Model        string `json:"model"`
-	Prompt       string `json:"prompt"`
-	Occurrence   int    `json:"occurrence"`
-	PromptsAfter *int   `json:"prompts_after"`
-	Restore      string `json:"restore"`
+	Title           string `json:"title"`
+	Model           string `json:"model"`
+	Prompt          string `json:"prompt"`
+	Occurrence      int    `json:"occurrence"`
+	PromptsAfter    *int   `json:"prompts_after"`
+	Restore         string `json:"restore"`
+	TargetItemID    string `json:"target_item_id"`
+	ExpectedHistory string `json:"expected_history"`
 }
 
 const (

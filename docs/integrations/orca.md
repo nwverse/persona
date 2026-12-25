@@ -248,7 +248,8 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - Rewind is `agentSession.rewind {envelope, itemId, expectedEpoch}` (`agent-session.rewind.v1`; a row says `capabilities.rewind` only while Orca has it and
     `agentSession.options` says the chat supports it). The bridge finds the user's message in Orca's journal (the newest 2,000 rows) by its text (white space
     aside), its occurrence counting from the end and how many of the user's messages came after it, and refuses (`rewind_mismatch`) a message not where the app
-    saw it and a journal whose epoch moved on (Orca's `stale-epoch`); Orca's `busy` is `rewind_busy`. The app puts the message back in its own input box
+    saw it, another with the same words in its place (the app's `target_item_id` and `expected_history`, when they are the journal's), and a journal whose epoch
+    moved on (Orca's `stale-epoch`); Orca's `busy` is `rewind_busy`. The app puts the message back in its own input box
     (`input_cleared: true`). A Claude chat that Orca rewinds goes on in a fork of its Claude session: the bridge reads the chat's provider session again at
     once (and at most every 10 seconds while its row changes), so the row names the new transcript and keeps its id.
   - Rewinding with the files (#41193, `restore: "code_and_conversation"`) takes `agent-session.rewind-files.v1` (since Orca 1.4.292; the row says

@@ -18,6 +18,9 @@ import (
 // (docs/integrations/runtimes.md "Content"). An item's seq is its journal sequence, a message's blocks its items
 // "<seq>#<index>"; history is the journal's epoch, which a rewind changes.
 
+// orcaHistory starts the history of a chat whose content is Orca's journal; the journal's epoch follows.
+const orcaHistory = "orca:"
+
 // orcaItemsMax is the most journal rows one page reads (Orca's own limit).
 const orcaItemsMax = 200
 
@@ -69,7 +72,7 @@ func (b *Bridge) items(ctx context.Context, orca string, p orcaItemsParams) (any
 	if err != nil {
 		return nil, orcaWriteErr(err)
 	}
-	out := itemsPage{Items: orcaItems(page.Items), ToSeq: int(page.Live), History: "orca:" + page.Epoch}
+	out := itemsPage{Items: orcaItems(page.Items), ToSeq: int(page.Live), History: orcaHistory + page.Epoch}
 	if p.AfterSeq == nil {
 		hasMore := page.HasOlder
 		out.HasMore = &hasMore
