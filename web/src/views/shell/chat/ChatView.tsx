@@ -3403,10 +3403,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         }
       }
       // Type-anywhere auto-focus into composer (inspired by Moshi-Web)
-      if (view !== "term" && !offlineLine && canCompose && isComposerTypingKey(e)) {
+      const box = composerBox.current;
+      if (view !== "term" && !offlineLine && canCompose && isComposerTypingKey(e, box)) {
         const target = e.target instanceof HTMLElement ? e.target : null;
         if (target && (target.closest(`input, textarea, select, [contenteditable='true'], ${COMPOSER_INPUT}`) || target.isContentEditable)) return;
-        const box = composerBox.current;
         if (!box || !keyTargetsThisPane(box, target)) return;
         const field = box.querySelector<HTMLElement>(COMPOSER_INPUT);
         if (field && !field.matches(":disabled,[aria-disabled=true]") && !field.closest("[hidden],[inert],[aria-hidden=true]")) {

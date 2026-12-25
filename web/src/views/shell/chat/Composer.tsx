@@ -32,6 +32,7 @@ import { lazyPage } from "../../../lib/lazy-page";
 import { onDemand } from "../../../lib/on-demand";
 import { enterSends, hasFinePointer, PHONE, useMedia } from "../../../lib/viewport";
 import { focusTaken } from "../../../lib/dock-focus";
+import { overlayAbove } from "../../../lib/overlay-open";
 import { useComposition } from "../../../lib/ime";
 import { COMPACT_COMPOSER, COMPOSER_LINES, lineCount, offersExpand } from "../../chat/composer-grow";
 import type { FollowUpDeliveryMode, FollowUpOverride } from "../../chat/follow-up-delivery";
@@ -1075,7 +1076,7 @@ function ComposerBody({
     offered: Boolean(onEditLastMessage),
     busy: Boolean(working || needsYou || disabled || blocked || loadingDraft),
     holds: Boolean(draft || pastedBlocks.length || hasAttachments || contexts.length || quotes.length),
-    menu: Boolean(slashOpen || mOpen || history.searching || imageExpanded || document.querySelector("[role=dialog],[role=menu]")),
+    menu: Boolean(slashOpen || mOpen || history.searching || imageExpanded || overlayAbove(box.current)),
   });
 
   const replaceAtCaret = (insert: InlineDocument, at: MentionToken | null, space = false) => {
@@ -1844,14 +1845,14 @@ function ComposerBody({
                 return;
               }
             }
-            if (e.key === "Escape" && imageExpanded && !innerOverlay && !document.querySelector("[role=dialog],[role=menu]")) {
+            if (e.key === "Escape" && imageExpanded && !innerOverlay && !overlayAbove(box.current)) {
               if (!stageHandle.current) {
                 stop();
                 closeImagePreview();
               }
               return;
             }
-            if (e.key === "Escape" && !innerOverlay && !dictating && !document.querySelector("[role=dialog],[role=menu]") && history.dismissOnEscape(e)) return;
+            if (e.key === "Escape" && !innerOverlay && !dictating && !overlayAbove(box.current) && history.dismissOnEscape(e)) return;
             if (e.key === "Escape" && onEditLastMessage && escapeCountsForEdit(e, editBox())) {
               stop();
               const now = performance.now();
