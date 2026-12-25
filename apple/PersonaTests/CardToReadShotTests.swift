@@ -3,6 +3,7 @@ import SwiftUI
 import Testing
 import UIKit
 @testable import Persona
+import PersonaWire
 
 /// Cards only another app takes the answer to (`terminal_only: true`, `answer_in: "orca"`, #41220): verifies readable
 /// layout, enabled reading disclosures, Orca guidance line, and absence of answer buttons in light & dark appearance.
