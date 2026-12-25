@@ -454,7 +454,8 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if isAgy && proto.IsOrchestratorModelID(pickedModel) {
 		pickedEffort = ""
 	}
-	recordedEffort := pickedEffort
+	supervisionTurn := !startedNew && ctx.Value(supervisionDeliveryKey{}) == true
+	recordedEffort := runtimeextras.RuntimeSupervisionEffort(supervisionTurn, pickedEffort)
 	if isAgy && pickedModel != "" && pickedEffort != "" {
 		pickedModel, pickedEffort = n.agyRuntimeModelEffort(launcher, pickedModel, pickedEffort)
 	}
@@ -504,12 +505,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		// Omitting the channel keeps a warm worker on its previous account.
 		turn["native_channel"] = true
 	}
-	if pickedModel != "" {
-		turn["model"] = pickedModel
-	}
-	if pickedEffort != "" {
-		turn["effort"] = pickedEffort
-	}
+	runtimeextras.ApplyRuntimeTurnModel(turn, pickedModel, pickedEffort, supervisionTurn)
 	if orch != nil {
 		turn["orchestrator"] = orch
 	}
@@ -699,13 +695,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	originStateChanged := !deferOriginPersist && (st.Origin != origin || st.OriginKnown != originKnown)
-	persistedSource := sourceSession(rtSource, id)
+	saveLauncher, persistedSource := runtimeextras.RuntimePersistedState(supervisionTurn, known, st.Launcher, launcher, st.ModelSource, sourceSession(rtSource, id))
 	sourceChanged := persistedSource.Role != "" && st.ModelSource != persistedSource
-	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != launcher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || sourceChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) || (visitor && !st.Visitor) {
+	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != saveLauncher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || sourceChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) || (visitor && !st.Visitor) {
 		if st.StartedAt.IsZero() {
 			st.StartedAt = time.Now().UTC()
 		}
-		st.Launcher, st.Cwd = launcher, cwd
+		st.Launcher, st.Cwd = saveLauncher, cwd
 		if persistedSource.Role != "" {
 			st.ModelSource = persistedSource
 		}
@@ -812,7 +808,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			if err != nil {
 				return "", err
 			}
-			live = joinInstructionRemainderAndPolicy(remainder, live)
+			live = joinInstructionRemainderAndPolicy(prompts.RenderRuntimeInstructionRemainder(remainder), live)
 		}
 		if !noOwnerData && st.AwaitingFirstMessage {
 			memoryTools := h.remoteAgent() && origin != originInbox && n.guestOf(id) == nil && !visitor && cwd != "" && identity.IsAssistantDir(filepath.Clean(cwd))
@@ -951,7 +947,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		sendAutoDegraded = true
 		if !deferOriginPersist {
 			n.noteModes(id, mode, recordedEffort)
-			n.persistModes(id, mode, pickedEffort, modeExplicit)
+			n.persistModes(id, mode, recordedEffort, modeExplicit)
 			n.setAutoDegraded(id, true)
 		}
 		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
@@ -983,7 +979,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			sendAutoDegraded = true
 			if !deferOriginPersist {
 				n.noteModes(id, mode, recordedEffort)
-				n.persistModes(id, mode, pickedEffort, modeExplicit)
+				n.persistModes(id, mode, recordedEffort, modeExplicit)
 				n.setAutoDegraded(id, true)
 			}
 		}

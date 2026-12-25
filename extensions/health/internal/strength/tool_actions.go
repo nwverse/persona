@@ -206,6 +206,7 @@ func (s *Strength) toolSaveExercise(ctx context.Context, req ToolRequest) (ToolO
 	if req.WeightRule != nil && (*req.WeightRule == "" || !allowedWeightRules[*req.WeightRule]) {
 		return ToolOutcome{}, errors.New("weight_rule must use a declared value")
 	}
+
 	input := ExerciseInput{
 		Name: "", Aliases: req.Aliases, PrimaryMuscles: req.Primary,
 		SecondaryMuscles: req.Secondary,
@@ -229,16 +230,59 @@ func (s *Strength) toolSaveExercise(ctx context.Context, req ToolRequest) (ToolO
 		if !validRecordID(req.ID, 128) {
 			return ToolOutcome{}, ErrToolInvalidID
 		}
-		exercise, err = s.store.UpdateExercise(ctx, ExerciseID(strings.ToLower(req.ID)), input, s.clock.Now())
+		id := ExerciseID(strings.ToLower(req.ID))
+		current, getErr := s.store.Exercise(ctx, id)
+		if getErr != nil {
+			return ToolOutcome{}, getErr
+		}
+		if current == nil || current.DeletedAt != nil {
+			return ToolOutcome{}, ErrNotFound
+		}
+		// Merge only fields explicitly supplied. A missing pointer/slice keeps the
+		// stored value; an explicit empty string/list clears it, matching the
+		// legacy tool contract.
+		input = ExerciseInput{
+			Name: current.Name, Aliases: current.Aliases,
+			PrimaryMuscles: current.PrimaryMuscles, SecondaryMuscles: current.SecondaryMuscles,
+			Equipment: current.Equipment, WeightRule: current.WeightRule, Setting: current.Setting,
+		}
+		if req.Name != nil {
+			input.Name = *req.Name
+		}
+		if req.Aliases != nil {
+			input.Aliases = req.Aliases
+		}
+		if req.Primary != nil {
+			input.PrimaryMuscles = req.Primary
+		}
+		if req.Secondary != nil {
+			input.SecondaryMuscles = req.Secondary
+		}
+		if req.Equipment != nil {
+			input.Equipment = *req.Equipment
+		}
+		if req.WeightRule != nil {
+			input.WeightRule = *req.WeightRule
+		}
+		if req.Setting != nil {
+			input.Setting = *req.Setting
+		}
+		exercise, err = s.UpdateExercise(ctx, id, input)
 		if err != nil {
 			if errors.Is(err, ErrExerciseNameExists) {
 				return ToolOutcome{}, fmt.Errorf("exercise already exists: %s", req.ID)
 			}
+			if errors.Is(err, ErrInvalidExercise) {
+				return ToolOutcome{}, errors.New("invalid strength exercise")
+			}
 			return ToolOutcome{}, err
 		}
 	} else {
-		exercise, err = s.store.CreateExercise(ctx, input, s.clock.Now())
+		exercise, err = s.CreateExercise(ctx, input)
 		if err != nil {
+			if errors.Is(err, ErrInvalidExercise) {
+				return ToolOutcome{}, errors.New("invalid strength exercise")
+			}
 			if errors.Is(err, ErrExerciseNameExists) {
 				return ToolOutcome{}, err
 			}
