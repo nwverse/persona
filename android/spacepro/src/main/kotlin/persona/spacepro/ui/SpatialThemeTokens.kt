@@ -994,6 +994,7 @@ fun localizedPairingError(rawCode: String): String {
         lower == "invalid_https_address" -> stringResource(R.string.spacepro_pair_error_https_required)
         lower == "invalid_hub_endpoint" -> stringResource(R.string.spacepro_pair_error_invalid_endpoint)
         lower == "secure_storage_unavailable" -> stringResource(R.string.spacepro_pair_error_storage_unavailable)
+        lower == "too_many_routes" -> stringResource(R.string.spacepro_pair_error_too_many_routes)
         lower == "password_login_in_progress" -> stringResource(R.string.spacepro_pair_error_password_in_progress)
         lower == "password_login_unavailable" -> stringResource(R.string.spacepro_pair_error_password_unavailable)
         lower == "password_login_disabled" -> stringResource(R.string.spacepro_pair_error_password_disabled)
