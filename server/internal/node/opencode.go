@@ -78,8 +78,8 @@ func (n *Node) terminalOnly(id string) (reader terminalReader, ok bool) {
 		return terminalReader{}, false
 	}
 	switch {
-	case piFamily(a.Agent):
-		return terminalReader{kind: a.Agent, notice: piFamilyNoExtension(a.Agent), code: piFamilyCode(a.Agent)}, true
+	case light.IsPiFamily(a.Agent):
+		return terminalReader{kind: a.Agent, notice: light.NoExtensionNotice(a.Agent), code: light.NoExtensionCode(a.Agent)}, true
 	case a.Agent == opencodeAgent:
 		return terminalReader{kind: opencodeAgent, notice: opencodeNoPlugin, code: "opencode_no_extension"}, true
 	case otherAgent(a):
