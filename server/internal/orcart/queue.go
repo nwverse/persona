@@ -39,9 +39,16 @@ type queuePage struct {
 		} `json:"body"`
 	} `json:"queuedMessages"`
 	Submissions []struct {
-		QueuedMessageID string `json:"queuedMessageId"`
-		DispatchState   string `json:"dispatchState"`
+		QueuedMessageID string  `json:"queuedMessageId"`
+		DispatchState   string  `json:"dispatchState"`
+		SubmittedAt     float64 `json:"submittedAt"` // when Orca took it out
 	} `json:"submissions"`
+	LatestTurn *struct {
+		Turn struct {
+			State     string  `json:"state"`
+			StartedAt float64 `json:"startedAt"`
+		} `json:"turn"`
+	} `json:"latestTurn"`
 }
 
 // waiting are the messages people typed that wait, in the order Orca sends them.
@@ -55,12 +62,13 @@ func (p queuePage) waiting() []JournalItem {
 	return out
 }
 
-// taken are the messages Orca took out of the queue that the agent does not have yet.
-func (p queuePage) taken() []string {
-	var out []string
+// taken are the messages Orca took out of the queue that the agent has not read yet, by id: true for one given to the
+// turn that runs, false for one that starts the next.
+func (p queuePage) taken() map[string]bool {
+	out := map[string]bool{}
 	for _, s := range p.Submissions {
 		if s.QueuedMessageID != "" && s.DispatchState == "pending" {
-			out = append(out, s.QueuedMessageID)
+			out[s.QueuedMessageID] = p.LatestTurn != nil && p.LatestTurn.Turn.State == "running" && p.LatestTurn.Turn.StartedAt < s.SubmittedAt
 		}
 	}
 	return out

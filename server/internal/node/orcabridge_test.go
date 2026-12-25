@@ -29,8 +29,14 @@ func orcaBridgeNode(t *testing.T) (*Node, *runtimeHub, *orcaisotest.Chats) {
 // orcaBridgeNodeOn is a node whose bridge runs against o, with its book in book ("": in memory).
 func orcaBridgeNodeOn(t *testing.T, o *orcaisotest.Chats) (*Node, *runtimeHub) {
 	t.Helper()
+	return orcaBridgeNodeAt(t, &orcart.Client{MetaPath: o.Fake.MetaPath})
+}
+
+// orcaBridgeNodeAt is a node whose bridge drives the Orca behind client.
+func orcaBridgeNodeAt(t *testing.T, client *orcart.Client) (*Node, *runtimeHub) {
+	t.Helper()
 	saved, savedPoll, savedTabs := orcaClient, orcaBridgePoll, orcaTabsPoll
-	orcaClient = func() *orcart.Client { return &orcart.Client{MetaPath: o.Fake.MetaPath} }
+	orcaClient = func() *orcart.Client { return client }
 	orcaBridgePoll, orcaTabsPoll = 50*time.Millisecond, 50*time.Millisecond
 	n, hub := runtimeNode(t)
 	if n.runtimeHost == nil {

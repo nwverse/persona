@@ -2,6 +2,7 @@ package orcart_test
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"testing"
 	"time"
@@ -114,10 +115,19 @@ func TestQueuedMessagesAreChanged(t *testing.T) {
 	if err := c.SendQueued(ctx, queueWrite(""), "a"); err != nil {
 		t.Fatal(err)
 	}
-	hd, err := c.Head(ctx, chat)
-	if ids, _ := waiting(t, c); err != nil || !slices.Equal(ids, []string{"c", "d"}) || !slices.Equal(hd.Taken, []string{"a"}) {
-		t.Fatalf("after sending one: waiting %v, on their way %v, %v", ids, hd.Taken, err)
+	if ids, _ := waiting(t, c); !slices.Equal(ids, []string{"c", "d"}) {
+		t.Fatalf("after sending one: waiting %v", ids)
 	}
+	taken := func(want map[string]bool) {
+		t.Helper()
+		if hd, err := c.Head(ctx, chat); err != nil || !maps.Equal(hd.Taken, want) {
+			t.Fatalf("on their way %v, %v, want %v", hd, err, want)
+		}
+	}
+	taken(map[string]bool{"a": true}) // given to the turn that runs
+	q.Slow()
+	q.End()
+	taken(map[string]bool{"a": false}) // which ended before the agent read it: it starts the next
 	if left, err := c.DropQueued(ctx, queueWrite(""), "a"); err != nil || left {
 		t.Fatalf("take out one on its way: %v %v", left, err)
 	}

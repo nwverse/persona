@@ -144,20 +144,34 @@ func TestOrcaChatListsWhatWaits(t *testing.T) {
 	}
 }
 
-// A Claude chat's content is Claude's transcript, which has a message as soon as Orca hands it over: it leaves the list
-// then, so that it is not shown twice.
-func TestOrcaClaudeChatDropsWhatWasHandedOver(t *testing.T) {
+// A Claude chat's content is Claude's transcript. It has a message that starts a turn as soon as Orca hands it over, so
+// that one leaves the list then; one given to the running turn is there only when Claude gets to it, and stays listed until
+// then, too late to be taken back.
+func TestOrcaClaudeChatListsWhatClaudeHasNotRead(t *testing.T) {
+	const id = orcaisotest.ChatUUID
 	o := orcaisotest.NewChats(t)
 	q := o.Queue(orcaisotest.ChatID, orcart.SteerInject)
 	q.Slow()
 	q.Run()
-	q.Type("a", "next")
+	q.Type("a", "one")
+	q.Type("b", "two")
 	r := runBridge(t, o, 20*time.Millisecond)
-	r.shows(t, orcaisotest.ChatUUID, "next")
-	q.End()
-	r.shows(t, orcaisotest.ChatUUID)
-	if waits := q.Got(); len(waits) != 0 {
-		t.Fatalf("the agent has it already: %v", waits)
+	r.shows(t, id, "one", "two")
+	if answer, refused := r.ask(t, "session.queue.send_now", map[string]any{"session_id": id}); answer != `{"sent":true}` {
+		t.Fatalf("answers %s %q", answer, refused)
+	}
+	polls := o.Fake.Count("agentSession.history")
+	waitUntil(t, "a few more reads", func() bool { return o.Fake.Count("agentSession.history") >= polls+4 })
+	r.shows(t, id, "one", "two")
+	if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": id, "keep": []int{1}}); refused != "queue_taken/orca_queue_taken" {
+		t.Fatalf("taking it back answers %q", refused)
+	}
+	q.Arrive()
+	r.shows(t, id, "two")
+	q.End() // the other starts a turn
+	r.shows(t, id)
+	if got := q.Got(); !slices.Equal(got, []string{"one"}) {
+		t.Fatalf("the agent has read %v", got)
 	}
 }
 

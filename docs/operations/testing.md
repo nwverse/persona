@@ -2979,6 +2979,11 @@ profile and loopback port, and drives Persona's own Orca host and client against
   as agy (`exec -a agy cat`, holding the same lock) gets one in a second terminal: it shows on the screen, and the
   send is confirmed once the conversation records it. Skipped without `agy` (`PERSONA_ORCA_ISO_AGY`, else `PATH`) or
   `flock`.
+- **A chat's waiting messages** (#41192, `server/internal/node/hostorca_iso_chat_test.go`): a chat whose agent is a
+  stand-in the test binary plays (`orcaisotest.ChatAgent`: no model, no account, no network), once as an agent that takes
+  a message into its running turn and once as one that does not. Through the node's own Orca bridge, messages sent while
+  it works wait and are listed; one is taken back with its picture, two change places, the next is sent now, one is sent
+  for the running turn, and a queue held by a stop goes on. Each message reaches the agent once and shows once.
 - **Refusal**: metadata of another profile, a socket outside the temporary root, no local socket, or a process with
   another HOME is refused before anything is written (needs no server).
 - **Claude's box probe** (#17042, `server/internal/node/hostorca_iso_claude_test.go`), only with

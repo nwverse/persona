@@ -81,8 +81,9 @@ func (b *Bridge) queueDue(c orcaChat, st *orcart.Status) bool {
 func (q *orcaQueue) readable() bool { return time.Since(q.failedAt) >= orcaHeadRetry }
 
 // noteQueue keeps what a chat's head (nil: it could not be read) says waits in it, and reports whether the list changed.
-// A message Orca took out for the agent stays on it, as taken, until the agent has it and Orca's journal shows it in the
-// chat. A Claude chat's content is Claude's transcript, which has the message at once.
+// A message Orca took out for the agent stays on it, as taken, until the chat shows it: Orca's journal does once the
+// agent has read it; Claude's transcript, a Claude chat's content, at once when it starts a turn, and once Claude has read
+// it when it went into the running one.
 func (b *Bridge) noteQueue(orca string, hd *orcart.Head) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -96,7 +97,7 @@ func (b *Bridge) noteQueue(orca string, hd *orcart.Head) bool {
 	}
 	var rows []orcaQueued
 	for _, r := range q.rows {
-		if q.journal && slices.Contains(hd.Taken, r.id) {
+		if joins, taken := hd.Taken[r.id]; taken && (joins || q.journal) {
 			r.taken = true
 			rows = append(rows, r)
 		}
@@ -213,16 +214,16 @@ func (b *Bridge) send(ctx context.Context, orca, key, text string, images []stri
 }
 
 // intoTurn readies a chat for a message that should not wait for the running turn: true when the agent takes one into
-// the turn; else it stops the turn, unless that waits on the user, whose answer comes first.
+// the turn; else it stops the turn, unless that waits on the user, whose answer comes first. A chat that cannot be read
+// is left to Orca (true), which puts a message for the turn there or in the queue.
 func (b *Bridge) intoTurn(ctx context.Context, orca string) (bool, error) {
 	hd, err := b.c.Head(ctx, orca)
 	if err != nil || !hd.Working || len(hd.Prompts) > 0 {
-		return false, err
+		return err != nil, nil
 	}
 	// Read now: a chat may learn what its agent takes only once that runs. An Orca before 1.4.290 does not say.
-	o, err := b.c.Options(ctx, orca)
-	if err != nil || o.Steering == orcart.SteerInject {
-		return err == nil, err
+	if o, err := b.c.Options(ctx, orca); err != nil || o.Steering == orcart.SteerInject {
+		return true, nil
 	}
 	return false, b.c.CancelSession(ctx, b.write(orca, ""))
 }

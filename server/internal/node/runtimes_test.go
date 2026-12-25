@@ -1086,7 +1086,8 @@ func TestRuntimeAskAlwaysKeysOnlyWhenAsked(t *testing.T) {
 }
 
 // A row takes the queue's actions away from its own session (#41192: an Orca without the methods); one that says nothing
-// keeps what the runtime declared. A working Claude session lists its transcript's queue only where the runtime keeps none.
+// keeps what the runtime declared. What waits in the runtime is what a working Claude session lists; its transcript's queue,
+// what the runtime handed over, shows when nothing does.
 func TestRuntimeRowNarrowsItsQueue(t *testing.T) {
 	n, _ := runtimeNode(t)
 	path := sdkTranscript(t, n, sdkSession, "Working on it.")
@@ -1095,20 +1096,18 @@ func TestRuntimeRowNarrowsItsQueue(t *testing.T) {
 	hello["caps"].(map[string]any)["queue_edit"] = true
 	hello["caps"].(map[string]any)["queue_send_now"] = true
 	h := dialRuntime(t, n, hello)
-	row := func(caps map[string]any) map[string]any {
-		return map[string]any{"session_id": "paseo-a1", "transcript": sdkSession, "agent": "claude", "status": "working", "cwd": "/w/app",
-			"queued": []string{"waits in the runtime"}, "capabilities": caps}
-	}
 	for _, tc := range []struct {
 		caps          map[string]any
+		waits         []string
 		edit, sendNow bool
 		queued        string
 	}{
-		{nil, true, true, "waits in the runtime"},
-		{map[string]any{"queue_edit": false}, false, true, "waits in the runtime"},
-		{map[string]any{"queue_edit": false, "queue_send_now": false}, false, false, "typed into Claude Code"},
+		{nil, []string{"waits in the runtime"}, true, true, "waits in the runtime"},
+		{map[string]any{"queue_edit": false}, nil, false, true, "typed into Claude Code"},
+		{map[string]any{"queue_edit": false, "queue_send_now": false}, nil, false, false, "typed into Claude Code"},
 	} {
-		_ = h.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row(tc.caps)}})
+		_ = h.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "paseo-a1", "transcript": sdkSession,
+			"agent": "claude", "status": "working", "cwd": "/w/app", "queued": tc.waits, "capabilities": tc.caps}}})
 		var s proto.Session
 		waitFor(t, fmt.Sprintf("the row with %v", tc.caps), func() bool {
 			freshOffline()

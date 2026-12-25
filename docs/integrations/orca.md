@@ -219,8 +219,30 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   While Orca is not running every chat of the book is listed this way. So no chat's Claude transcript is left to the node as an ordinary session not running, which a Resume
   would open in an Orca terminal: the bridge sends `unlisted_transcripts: []` (it lists its closed chats itself and names none).
 - **State**: poll `worktree.ps` every 1.5 seconds, using row `mainAgent.state` (working / blocked / done); a tab without a turn is idle. Push to hub only when the list changes.
-- **Actions**: send text/images (messages sent while working queue after this turn, `delivery: queue-if-active`), interrupt (`agentSession.cancel`),
+- **Actions**: send text/images (a message sent while the chat works waits, below), interrupt (`agentSession.cancel`),
   close (`agentSession.close`, like Orca's close button; records remain). No terminal, screen reads, keys, or live terminal.
+- **Waiting messages** (#41192, `orcahost/bridge_queue.go`, client `orcart/queue.go`; the bridge declares `caps.queue_edit`, `queue_send_now` and `steer`): a message sent
+  while the agent works waits in the chat's queue in Orca (`agentSession.send` with `delivery: queue-if-active`), which starts the waiting ones in order, one turn each. The
+  send answers `queued: true`, and the row lists in `queued` what people typed that waits, in Orca's own window too, and what came back because the agent could not start. What
+  nobody typed there (another agent's mail, a scheduled run, a message Orca wrote: `unattended`, or a body with an `origin`) is left out, and goes in at its turn.
+  - Orca does not say on the local socket that a queue changed. The newest page of `agentSession.history` carries it (`queuedMessages`, `submissions`), so the bridge reads that
+    page of every working chat at each refresh, at once after a change made here, every 400 ms while a working chat holds messages, and every 5 seconds while one at rest does
+    (a queue Orca paused). A chat at rest with nothing waiting is not read for it. On Orca 1.4.322 a read takes 2.7 ms (95th percentile 8 ms) and a refresh with eight working
+    chats 15 ms.
+  - A message Orca took out for the agent stays listed until the chat shows it, so it is never shown twice or nowhere. Where the content is Orca's journal, that is when the agent
+    has it (its submission is no longer `pending`). Claude's transcript has a message that starts a turn at once, and one given to the running turn when Claude gets to it. Taking
+    such a message back is refused (`queue_taken`).
+  - Editing (`session.queue.edit`) is `agentSession.queuedMessageDelete` for the messages that leave and `queuedMessageMove`, as few as it takes, for those that change places. It
+    answers the queue as it was, with its pictures read back from their files, so an app can put a message back in its box. Nothing changes when the queue is no longer the one the
+    row listed, or the one the app says it shows (`expected_queue`): `queue_changed`.
+  - Send now is `agentSession.queuedMessageSend` of the first waiting message, as the apps say of it; the rest follow in order, also a queue Orca paused after a stop or while the
+    chat was closed. Orca's `queuedMessagesSendAll` is not used: it makes one message of the queue in words of its own, in which an app cannot find the ones it sent.
+  - A message sent with `steer` goes into the running turn where the agent takes one there (`steering: inject` in `agentSession.options`; it is sent with no `delivery`). Elsewhere,
+    and on an Orca that does not say, the bridge stops the turn and the message starts the next. Send now does the same where Orca says the agent takes none (`steering: queue`):
+    Orca would hold the message until the turn ends. While a turn waits on the user's answer nothing is stopped: a steered message waits, and Orca refuses a Send now in its words.
+  - The queue's methods are there with `agent-session.queued-messages.v2`, moving one with `agent-session.queued-message-reorder.v1`; `steering` is named since 1.4.290. On an Orca
+    without them messages wait as before, unlisted, and the rows take the actions away (`capabilities.queue_edit`, `queue_send_now`: false). So does a closed chat's row; its
+    waiting messages are listed again once a message opens the chat.
 - **Controls** (#17046, `orcabridge_controls.go`; the bridge declares `caps.modes`, `model`, `rename`, `rewind` and `seen`):
   - Permission mode, effort and model are `agentSession.setOption`, in that order: model, then the effort chosen with it, then the mode. Persona's `default` /
     `acceptEdits` / `auto` / `bypassPermissions` are Orca's `ask` / `accept-edits` / `auto` / `full-access`. **Plan** is not a permission mode in Orca but its

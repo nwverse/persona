@@ -174,6 +174,12 @@ func capsFmt(c *proto.SessionCapabilities) string {
 	if c.RewindCode != nil {
 		key += fmt.Sprintf(" rewind_code=%v", *c.RewindCode)
 	}
+	if c.QueueEdit != nil {
+		key += fmt.Sprintf(" queue_edit=%v", *c.QueueEdit)
+	}
+	if c.QueueSendNow != nil {
+		key += fmt.Sprintf(" queue_send_now=%v", *c.QueueSendNow)
+	}
 	if c.EditInPlace {
 		key += " edit_in_place=true"
 	}
@@ -268,57 +274,61 @@ func listKeyVariants() (proto.Session, map[string]proto.Session) {
 		"started_at":        func(s *proto.Session) { s.SetStartedAt(at.Add(-time.Hour)) },
 		"aliases":           func(s *proto.Session) { s.SetAliases([]string{"agy-w1-p1"}) }, // #14395
 
-		"session_id":              func(s *proto.Session) { s.SessionID = "s2" },
-		"status":                  func(s *proto.Session) { s.Status = proto.StatusDone },
-		"title":                   func(s *proto.Session) { s.Title = "t2" },
-		"pane_id":                 func(s *proto.Session) { s.PaneID = "%2" },
-		"space":                   func(s *proto.Session) { s.SpaceName = "sp2" },
-		"parent_space":            func(s *proto.Session) { s.ParentSpaceID = "" },
-		"slot_name":               func(s *proto.Session) { s.SlotName = "web" },
-		"last_text":               func(s *proto.Session) { s.LastText = "跑测试" },
-		"updated_10s":             func(s *proto.Session) { s.UpdatedAt = at.Add(11 * time.Second) },
-		"updated_churn":           func(s *proto.Session) { s.UpdatedAt = at.Add(4 * time.Second) },
-		"queued":                  func(s *proto.Session) { s.Queued = append(s.Queued, "x") },
-		"queued_none":             func(s *proto.Session) { s.Queued = nil },
-		"queued_empty":            func(s *proto.Session) { s.Queued = []string{""} },
-		"suggestion":              func(s *proto.Session) { s.Suggestion = "" },
-		"spawn_from":              func(s *proto.Session) { s.SpawnFrom = "todo_2@mac/parent" },
-		"activity":                func(s *proto.Session) { s.Activity = "在跑测试" },
-		"activity_none":           func(s *proto.Session) { s.Activity = "" },
-		"activity_at":             func(s *proto.Session) { later := act.Add(3 * time.Second); s.ActivityAt = &later },
-		"activity_nil":            func(s *proto.Session) { s.ActivityAt = nil },
-		"activity_words":          func(s *proto.Session) { s.SetActivityParts("", "Send the group message") },
-		"attention":               func(s *proto.Session) { s.AttentionReason = "等你\"确认\"" },
-		"failure":                 func(s *proto.Session) { s.FailureReason = "" },
-		"external_url":            func(s *proto.Session) { s.ExternalURL = "https://example.com/u" },
-		"chat":                    func(s *proto.Session) { s.Chat = "oc_2" },
-		"topic":                   func(s *proto.Session) { s.Topic = "om_9" },
-		"dispatched":              func(s *proto.Session) { s.Dispatched = []string{"om_2", "om_3"} },
-		"botmux_none":             func(s *proto.Session) { s.Chat, s.Dispatched = "", nil },
-		"slot_id":                 func(s *proto.Session) { s.SlotID = "w1:t2" },
-		"slot_index":              func(s *proto.Session) { s.SlotIndex = 0 },
-		"pane_index":              func(s *proto.Session) { zero := 0; s.PaneIndex = &zero },
-		"pane_none":               func(s *proto.Session) { s.PaneIndex = nil },
-		"pane_same":               func(s *proto.Session) { one := 1; s.PaneIndex = &one },
-		"compaction":              func(s *proto.Session) { s.Compaction = &proto.Compaction{State: "done", StartedAt: at} },
-		"compact_at":              func(s *proto.Session) { s.Compaction = &proto.Compaction{State: "running", StartedAt: act} },
-		"compact_none":            func(s *proto.Session) { s.Compaction = nil },
-		"effort":                  func(s *proto.Session) { s.Effort = "low" },
-		"model":                   func(s *proto.Session) { s.Model = "claude-opus-5" },        // #6334
-		"permission_mode":         func(s *proto.Session) { s.PermissionMode = "plan" },        // #6334
-		"off_launcher":            func(s *proto.Session) { s.OffLauncher = true },             // #11792
-		"effort_alone":            func(s *proto.Session) { s.Efforts, s.Effort = nil, "max" }, // #6334
-		"efforts":                 func(s *proto.Session) { s.Efforts = []string{"low", "medium", "high"} },
-		"efforts_none":            func(s *proto.Session) { s.Efforts = nil },
-		"source_kind":             func(s *proto.Session) { s.SourceKind = "claude" },
-		"source_thread":           func(s *proto.Session) { s.SourceThreadID = "th2" },
-		"source_inst":             func(s *proto.Session) { s.SourceInstanceID = "in2" },
-		"read_only":               func(s *proto.Session) { s.ReadOnlyReason = "" },
-		"caps":                    func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Send: true} },
-		"caps_nil":                func(s *proto.Session) { s.Capabilities = nil },
-		"caps_modes":              func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Modes: proto.CanModes(false)} },
-		"caps_rewind":             func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Rewind: proto.CanModes(true)} },
-		"caps_rewind_code":        func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{RewindCode: proto.CanModes(true)} },
+		"session_id":       func(s *proto.Session) { s.SessionID = "s2" },
+		"status":           func(s *proto.Session) { s.Status = proto.StatusDone },
+		"title":            func(s *proto.Session) { s.Title = "t2" },
+		"pane_id":          func(s *proto.Session) { s.PaneID = "%2" },
+		"space":            func(s *proto.Session) { s.SpaceName = "sp2" },
+		"parent_space":     func(s *proto.Session) { s.ParentSpaceID = "" },
+		"slot_name":        func(s *proto.Session) { s.SlotName = "web" },
+		"last_text":        func(s *proto.Session) { s.LastText = "跑测试" },
+		"updated_10s":      func(s *proto.Session) { s.UpdatedAt = at.Add(11 * time.Second) },
+		"updated_churn":    func(s *proto.Session) { s.UpdatedAt = at.Add(4 * time.Second) },
+		"queued":           func(s *proto.Session) { s.Queued = append(s.Queued, "x") },
+		"queued_none":      func(s *proto.Session) { s.Queued = nil },
+		"queued_empty":     func(s *proto.Session) { s.Queued = []string{""} },
+		"suggestion":       func(s *proto.Session) { s.Suggestion = "" },
+		"spawn_from":       func(s *proto.Session) { s.SpawnFrom = "todo_2@mac/parent" },
+		"activity":         func(s *proto.Session) { s.Activity = "在跑测试" },
+		"activity_none":    func(s *proto.Session) { s.Activity = "" },
+		"activity_at":      func(s *proto.Session) { later := act.Add(3 * time.Second); s.ActivityAt = &later },
+		"activity_nil":     func(s *proto.Session) { s.ActivityAt = nil },
+		"activity_words":   func(s *proto.Session) { s.SetActivityParts("", "Send the group message") },
+		"attention":        func(s *proto.Session) { s.AttentionReason = "等你\"确认\"" },
+		"failure":          func(s *proto.Session) { s.FailureReason = "" },
+		"external_url":     func(s *proto.Session) { s.ExternalURL = "https://example.com/u" },
+		"chat":             func(s *proto.Session) { s.Chat = "oc_2" },
+		"topic":            func(s *proto.Session) { s.Topic = "om_9" },
+		"dispatched":       func(s *proto.Session) { s.Dispatched = []string{"om_2", "om_3"} },
+		"botmux_none":      func(s *proto.Session) { s.Chat, s.Dispatched = "", nil },
+		"slot_id":          func(s *proto.Session) { s.SlotID = "w1:t2" },
+		"slot_index":       func(s *proto.Session) { s.SlotIndex = 0 },
+		"pane_index":       func(s *proto.Session) { zero := 0; s.PaneIndex = &zero },
+		"pane_none":        func(s *proto.Session) { s.PaneIndex = nil },
+		"pane_same":        func(s *proto.Session) { one := 1; s.PaneIndex = &one },
+		"compaction":       func(s *proto.Session) { s.Compaction = &proto.Compaction{State: "done", StartedAt: at} },
+		"compact_at":       func(s *proto.Session) { s.Compaction = &proto.Compaction{State: "running", StartedAt: act} },
+		"compact_none":     func(s *proto.Session) { s.Compaction = nil },
+		"effort":           func(s *proto.Session) { s.Effort = "low" },
+		"model":            func(s *proto.Session) { s.Model = "claude-opus-5" },        // #6334
+		"permission_mode":  func(s *proto.Session) { s.PermissionMode = "plan" },        // #6334
+		"off_launcher":     func(s *proto.Session) { s.OffLauncher = true },             // #11792
+		"effort_alone":     func(s *proto.Session) { s.Efforts, s.Effort = nil, "max" }, // #6334
+		"efforts":          func(s *proto.Session) { s.Efforts = []string{"low", "medium", "high"} },
+		"efforts_none":     func(s *proto.Session) { s.Efforts = nil },
+		"source_kind":      func(s *proto.Session) { s.SourceKind = "claude" },
+		"source_thread":    func(s *proto.Session) { s.SourceThreadID = "th2" },
+		"source_inst":      func(s *proto.Session) { s.SourceInstanceID = "in2" },
+		"read_only":        func(s *proto.Session) { s.ReadOnlyReason = "" },
+		"caps":             func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Send: true} },
+		"caps_nil":         func(s *proto.Session) { s.Capabilities = nil },
+		"caps_modes":       func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Modes: proto.CanModes(false)} },
+		"caps_rewind":      func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Rewind: proto.CanModes(true)} },
+		"caps_rewind_code": func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{RewindCode: proto.CanModes(true)} },
+		"caps_queue_edit":  func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{QueueEdit: proto.CanModes(false)} },
+		"caps_queue_send_now": func(s *proto.Session) {
+			s.Capabilities = &proto.SessionCapabilities{QueueSendNow: proto.CanModes(false)}
+		},
 		"caps_edit_in_place":      func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{EditInPlace: true} },
 		"caps_model":              func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Model: proto.CanModes(false)} },
 		"caps_close":              func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{Close: proto.CanModes(true)} },

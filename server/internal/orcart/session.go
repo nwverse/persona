@@ -228,9 +228,10 @@ type Head struct {
 	// Epoch is the journal's incarnation (a rewind starts a new one); history cursors name it.
 	Epoch string
 	// Queue are the messages people typed that wait in the chat (ItemID names one, Body holds it), in the order Orca
-	// sends them; Taken the ids of those it took out for the agent, which does not have them yet (queue.go).
+	// sends them. Taken are those it took out that the agent has not read yet, by id: true for one given to the turn that
+	// runs, false for one that starts the next (queue.go).
 	Queue []JournalItem
-	Taken []string
+	Taken map[string]bool
 }
 
 // Head reads the newest page of a session's history (the smallest one Orca gives).
