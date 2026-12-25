@@ -18,6 +18,7 @@ export const CONVERSATION_TOPICS_BAR = "core/conversation.topics-bar" satisfies 
 export const CONVERSATION_PINNED_ANCHOR_BAR = "core/conversation.pinned-anchor-bar" satisfies Banner["id"];
 export const CONVERSATION_GOAL_BAR = "core/conversation.goal-bar" satisfies Banner["id"];
 export const CONVERSATION_RUNNING_STATUS_BAR = "core/conversation.running-status-bar" satisfies Banner["id"];
+export const CONVERSATION_PROMPT_CACHE_NOTICE = "core/conversation.prompt-cache-notice" satisfies Banner["id"];
 export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];
 
 export const conversationChromePlacementBinding = {
@@ -29,6 +30,7 @@ export const conversationChromePlacementBinding = {
     [CONVERSATION_PINNED_ANCHOR_BAR]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [CONVERSATION_GOAL_BAR]: { defaultVisibility: "pinned" as UIPlacementVisibility },
     [CONVERSATION_RUNNING_STATUS_BAR]: { defaultVisibility: "pinned" as UIPlacementVisibility },
+    [CONVERSATION_PROMPT_CACHE_NOTICE]: { defaultVisibility: "hidden" as UIPlacementVisibility },
     [CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },
   },
 } as const;
@@ -42,6 +44,7 @@ export interface ProjectedConversationChrome {
   showPinnedAnchorBar: boolean;
   showGoalBar: boolean;
   showRunningStatusBar: boolean;
+  showPromptCacheNotice: boolean;
   showQueueStrip: boolean;
 }
 
@@ -52,6 +55,7 @@ export const DEFAULT_CONVERSATION_CHROME: ProjectedConversationChrome = {
   showPinnedAnchorBar: true,
   showGoalBar: true,
   showRunningStatusBar: true,
+  showPromptCacheNotice: false,
   showQueueStrip: true,
 };
 
@@ -85,6 +89,7 @@ export function projectConversationChrome(
     showPinnedAnchorBar: shown(CONVERSATION_PINNED_ANCHOR_BAR),
     showGoalBar: shown(CONVERSATION_GOAL_BAR),
     showRunningStatusBar: shown(CONVERSATION_RUNNING_STATUS_BAR),
+    showPromptCacheNotice: shown(CONVERSATION_PROMPT_CACHE_NOTICE),
     showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),
   };
 }

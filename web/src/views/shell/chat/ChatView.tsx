@@ -1208,7 +1208,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [live.items]);
   const working = !withdrawnTail && (state === "working" || streaming || outgoing > 0 || awaiting);
   // An Agent idle past its prompt cache's lifetime with a large context (#18249): the line over the composer.
-  const promptCache = !assistant && !working ? session?.prompt_cache : undefined;
+  const promptCache = chromePlacements.showPromptCacheNotice && !assistant && !working ? session?.prompt_cache : undefined;
   const promptCacheCold = usePromptCacheExpired(promptCache);
   // The user's time stays in its row until the finished reply can show its own. An item that lands
   // while the turn is still running otherwise removes a line above the live work and moves it up.

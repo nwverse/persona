@@ -1083,6 +1083,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/conversation.goal-bar", titleKey: "settings-ui-layout.item_chrome_goal_bar", descKey: "settings-ui-layout.item_chrome_goal_bar_desc", icon: "target", defaultVisibility: "pinned" },
       { id: "core/conversation.running-status-bar", titleKey: "settings-ui-layout.item_chrome_running_status", descKey: "settings-ui-layout.item_chrome_running_status_desc", icon: "sparkles", defaultVisibility: "pinned" },
       { id: "core/conversation.queue-strip", titleKey: "settings-ui-layout.item_chrome_queue_strip", descKey: "settings-ui-layout.item_chrome_queue_strip_desc", icon: "clock", defaultVisibility: "pinned" },
+      { id: "core/conversation.prompt-cache-notice", titleKey: "settings-ui-layout.item_chrome_prompt_cache_notice", descKey: "settings-ui-layout.item_chrome_prompt_cache_notice_desc", icon: "clock", defaultVisibility: "hidden" },
     ],
   },
   {

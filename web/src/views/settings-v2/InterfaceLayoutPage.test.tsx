@@ -2443,7 +2443,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // Fourteen opt-in Task Story evidence/history controls add fourteen more.
     // The rewind list and Rewind to here on messages nobody typed (#40310) each add one.
     // The two opt-in roundtable actions and the result links in Messages (#18605) add three.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("43");
+    // The opt-in prompt-cache expiry notice in core/conversation.chrome (#41033) adds one.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("44");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, and Select are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
@@ -3493,6 +3494,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
               webEntry("core/conversation.goal-bar", "pinned"),
               webEntry("core/conversation.running-status-bar", "pinned"),
               webEntry("core/conversation.queue-strip", "pinned"),
+              webEntry("core/conversation.prompt-cache-notice", "hidden"),
             ],
           },
           {
@@ -3565,6 +3567,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // 1. Verify 1:1 Chat canvas renders nav rail, top chrome, process blocks, task tray, permission picker, and status bar.
     expect(host.querySelector('[data-testid="uil-preview-nav-rail"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="uil-preview-chat-chrome-top"]')).not.toBeNull();
+    // prompt-cache-notice defaults to hidden so it is absent from the default Chat preview until pinned.
+    expect(host.querySelector('[data-ui-placement="core/conversation.prompt-cache-notice"]')).toBeNull();
     expect(host.querySelector('[data-testid="uil-preview-process-blocks"]')?.getAttribute("data-process-block-order")).toBe(
       "core/message.thinking-block,core/message.work-steps,core/message.answer-body,core/message.turn-sources,core/message.turn-changes",
     );
@@ -4847,6 +4851,109 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
     const selectedBar = deck.querySelector<HTMLElement>('[data-testid="uil-inspector-selected-item"]')!;
     expect(selectedBar.textContent).toContain(t("settings-ui-layout.item_header_tasks_desc"));
+  });
+
+  it("governs core/conversation.prompt-cache-notice under core/conversation.chrome as hidden by default with binary pinned/hidden toggle (#41033)", async () => {
+    const chromeRegion = uIPlacementRegionID("core/conversation.chrome");
+    const noticeId = uIPlacementID("core/conversation.prompt-cache-notice");
+    const webEntry = (id: string, visibility: "pinned" | "more" | "hidden") => ({
+      id: uIPlacementID(id),
+      visibility,
+      binding: { hosts: ["web" as const] },
+    });
+    const snap: PublicPlacements = {
+      layout: {
+        owner: OWNER,
+        revision: uIPlacementRevision("rev-pcn-1"),
+        baseline: [
+          {
+            region_id: chromeRegion,
+            scope: uIPlacementScope("global"),
+            entries: [
+              webEntry("core/conversation.nav-rail", "pinned"),
+              webEntry("core/conversation.relation-bar", "pinned"),
+              webEntry("core/conversation.topics-bar", "pinned"),
+              webEntry("core/conversation.pinned-anchor-bar", "pinned"),
+              webEntry("core/conversation.goal-bar", "pinned"),
+              webEntry("core/conversation.running-status-bar", "pinned"),
+              webEntry("core/conversation.queue-strip", "pinned"),
+              webEntry("core/conversation.prompt-cache-notice", "hidden"),
+            ],
+          },
+        ],
+        overrides: [],
+      },
+      recommendation: {
+        digest: "digest-pcn-1",
+        baseline: [
+          {
+            region_id: chromeRegion,
+            scope: uIPlacementScope("global"),
+            entries: [
+              webEntry("core/conversation.nav-rail", "pinned"),
+              webEntry("core/conversation.relation-bar", "pinned"),
+              webEntry("core/conversation.topics-bar", "pinned"),
+              webEntry("core/conversation.pinned-anchor-bar", "pinned"),
+              webEntry("core/conversation.goal-bar", "pinned"),
+              webEntry("core/conversation.running-status-bar", "pinned"),
+              webEntry("core/conversation.queue-strip", "pinned"),
+              webEntry("core/conversation.prompt-cache-notice", "hidden"),
+            ],
+          },
+        ],
+      },
+    };
+
+    const patches: UIPlacementPatch[] = [];
+    await seedLivePlacements(snap, (patch) => {
+      patches.push(patch);
+      snap.layout = {
+        ...snap.layout,
+        revision: uIPlacementRevision(`rev-pcn-${patches.length + 1}`),
+        overrides: [
+          {
+            scope: uIPlacementScope("web:regular"),
+            region_id: chromeRegion,
+            entries: [{ id: noticeId, visibility: "pinned" }],
+          },
+        ],
+      };
+      return Response.json(snap);
+    });
+
+    await act(async () => {
+      root.render(<InterfaceLayoutPage />);
+    });
+    await flush(12);
+
+    // Hidden by default in the Chat preview.
+    expect(host.querySelector('[data-ui-placement="core/conversation.prompt-cache-notice"]')).toBeNull();
+
+    // Open the core/conversation.chrome quick-edit popover via the dock chrome zone.
+    const chromeZone = host.querySelector<HTMLElement>('[data-testid="uil-preview-chat-chrome-dock"]')!.closest<HTMLElement>('[data-uil-slot="core/conversation.chrome"]')!;
+    await act(async () => chromeZone.click());
+    await flush();
+
+    const pop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
+    expect(pop.dataset.popoverRegion).toBe("core/conversation.chrome");
+    const row = pop.querySelector<HTMLElement>('[data-rpop-row="core/conversation.prompt-cache-notice"]')!;
+    expect(row).not.toBeNull();
+    // Binary pinned/hidden controls only (no "more").
+    expect(row.querySelector('[data-rpop-vis="core/conversation.prompt-cache-notice:pinned"]')).not.toBeNull();
+    expect(row.querySelector('[data-rpop-vis="core/conversation.prompt-cache-notice:hidden"]')).not.toBeNull();
+    expect(row.querySelector('[data-rpop-vis="core/conversation.prompt-cache-notice:more"]')).toBeNull();
+
+    // Pinning dispatches set_visibility=pinned and reveals the preview strip in the Chat canvas.
+    await act(async () => {
+      row.querySelector<HTMLButtonElement>('[data-rpop-vis="core/conversation.prompt-cache-notice:pinned"]')!.click();
+    });
+    await flush(8);
+    expect(patches).toHaveLength(1);
+    expect(patches[0].operations).toMatchObject([
+      { op: "set_visibility", target: { region_id: "core/conversation.chrome", id: "core/conversation.prompt-cache-notice" }, visibility: "pinned" },
+    ]);
+    for (const op of patches[0].operations) assertValidWireOp(op);
+    expect(host.querySelector('[data-ui-placement="core/conversation.prompt-cache-notice"]')).not.toBeNull();
   });
 
 });

@@ -164,6 +164,31 @@ export function backgroundActivityFoldPatch(
     BACKGROUND_ACTIVITY_PLACEMENT_ID, folded ? 'hidden' : 'pinned');
 }
 
+export const CONVERSATION_CHROME_REGION = 'core/conversation.chrome';
+export const PROMPT_CACHE_NOTICE_PLACEMENT_ID: UIPlacementID = 'core/conversation.prompt-cache-notice';
+
+const conversationChromeOptions: readonly UIPlacementOption[] = [
+  { id: PROMPT_CACHE_NOTICE_PLACEMENT_ID, label: 'conversation_layout_prompt_cache_notice', defaultVisibility: 'hidden' },
+];
+
+const conversationChromeRegion: UIPlacementRegion = {
+  id: CONVERSATION_CHROME_REGION,
+  entries: [PROMPT_CACHE_NOTICE_PLACEMENT_ID],
+  variants: [],
+};
+
+/**
+ * Whether `core/conversation.prompt-cache-notice` is shown in `core/conversation.chrome` for `formFactor`.
+ * Defaults to hidden when unadopted, absent or non-pinned; returns true only when projected `pinned` for HarmonyOS.
+ */
+export function showPromptCacheNotice(
+  read: UIPlacementRead | undefined,
+  formFactor: UIPlacementFormFactor,
+): boolean {
+  return nativePlacementActions(read, conversationChromeRegion, formFactor, conversationChromeOptions, false)
+    .visibility.get(PROMPT_CACHE_NOTICE_PLACEMENT_ID) === 'pinned';
+}
+
 export const modelID = 'core/composer.model';
 const composerActions: readonly UIPlacementOption[] = [
   { id: 'core/composer.open-attachments', label: 'attach', defaultVisibility: 'pinned' },

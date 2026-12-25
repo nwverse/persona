@@ -18,6 +18,7 @@ import {
   CONVERSATION_GOAL_BAR,
   CONVERSATION_NAV_RAIL,
   CONVERSATION_PINNED_ANCHOR_BAR,
+  CONVERSATION_PROMPT_CACHE_NOTICE,
   CONVERSATION_QUEUE_STRIP,
   CONVERSATION_RELATION_BAR,
   CONVERSATION_RUNNING_STATUS_BAR,
@@ -42,6 +43,7 @@ function makeChromeSnapshot(overrides: UIPlacementEntry[] = []): PublicPlacement
     webEntry(CONVERSATION_PINNED_ANCHOR_BAR, "pinned"),
     webEntry(CONVERSATION_GOAL_BAR, "pinned"),
     webEntry(CONVERSATION_RUNNING_STATUS_BAR, "pinned"),
+    webEntry(CONVERSATION_PROMPT_CACHE_NOTICE, "hidden"),
     webEntry(CONVERSATION_QUEUE_STRIP, "pinned"),
   ];
   const region_id = uIPlacementRegionID(CONVERSATION_CHROME_REGION);
@@ -76,7 +78,7 @@ describe("core/conversation.chrome placements (#28869 Phase 8-2)", () => {
     host.remove();
   });
 
-  it("defaults the 7 chrome slots to shown across cold start, new install, upgrade, and old hub", () => {
+  it("defaults the 7 chrome slots to shown and prompt-cache-notice to hidden across cold start, new install, upgrade, and old hub", () => {
     expect(DEFAULT_CONVERSATION_CHROME).toEqual({
       showNavRail: true,
       showRelationBar: true,
@@ -84,6 +86,7 @@ describe("core/conversation.chrome placements (#28869 Phase 8-2)", () => {
       showPinnedAnchorBar: true,
       showGoalBar: true,
       showRunningStatusBar: true,
+      showPromptCacheNotice: false,
       showQueueStrip: true,
     });
     // Cold start / placements not fetched yet
@@ -135,9 +138,33 @@ describe("core/conversation.chrome placements (#28869 Phase 8-2)", () => {
       showPinnedAnchorBar: false,
       showGoalBar: false,
       showRunningStatusBar: false,
+      showPromptCacheNotice: false,
       showQueueStrip: false,
     });
     expect(projectConversationChrome(snap, "compact")).toEqual(DEFAULT_CONVERSATION_CHROME);
+  });
+
+  it("shows prompt-cache-notice only when explicitly projected pinned for web in the active form factor", () => {
+    const pinnedRegular = makeChromeSnapshot([{ id: uIPlacementID(CONVERSATION_PROMPT_CACHE_NOTICE), visibility: "pinned" }]);
+    expect(projectConversationChrome(pinnedRegular, "regular").showPromptCacheNotice).toBe(true);
+    expect(projectConversationChrome(pinnedRegular, "compact").showPromptCacheNotice).toBe(false);
+
+    // A non-web host binding (e.g. harmony-only) never exposes the banner on web.
+    const region_id = uIPlacementRegionID(CONVERSATION_CHROME_REGION);
+    const harmonyOnly: PublicPlacements = {
+      layout: {
+        owner,
+        revision: uIPlacementRevision("rev-harmony-only"),
+        baseline: [{
+          scope: uIPlacementScope("global"),
+          region_id,
+          entries: [{ id: uIPlacementID(CONVERSATION_PROMPT_CACHE_NOTICE), visibility: "pinned", binding: { hosts: ["harmony"] } }],
+        }],
+        overrides: [],
+      },
+      recommendation: { digest: "digest-harmony", baseline: [] },
+    };
+    expect(projectConversationChrome(harmonyOnly, "regular").showPromptCacheNotice).toBe(false);
   });
 
   it("keeps Composer's own Stop button rendered and clickable when RunningStatusBar is hidden", async () => {

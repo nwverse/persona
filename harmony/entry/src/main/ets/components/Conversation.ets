@@ -3149,7 +3149,7 @@ export struct Conversation {
         })
         if (!this.model.demo) ConversationCompactionPill({ model: this.model, active: this.active && this.mounted })
         if (!this.model.demo) BackgroundTasksBlockerBanner({ model: this.model, active: this.active && this.mounted })
-        if (!this.model.demo) PromptCacheExpiryBanner({ model: this.model, sessionData: this.currentSessionData as Object as Record<string, Object> | undefined, catalogPrices: this.messages.replyCostPrices, pricesRevision: this.messages.replyCostPricesRevision, canCompact: this.sendCurrent() && this.model.canSend(), active: this.active && this.mounted, onCompact: async (): Promise<boolean> => await this.model.send((): boolean => this.sendCurrent(), '/compact') })
+        if (!this.model.demo && this.shellPlacements.showPromptCacheNotice) PromptCacheExpiryBanner({ model: this.model, sessionData: this.currentSessionData as Object as Record<string, Object> | undefined, catalogPrices: this.messages.replyCostPrices, pricesRevision: this.messages.replyCostPricesRevision, canCompact: this.sendCurrent() && this.model.canSend(), active: this.active && this.mounted, onCompact: async (): Promise<boolean> => await this.model.send((): boolean => this.sendCurrent(), '/compact') })
         this.composer()
       } else if (!this.model.canSend() && !this.model.decision) {
         if (this.model.takeoverOffered()) Row({space:Tokens.gap}) {

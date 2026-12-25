@@ -489,8 +489,9 @@ export function ChatScene({
   const chromeGoalBar = entryOf(chatChromeRegion, "core/conversation.goal-bar");
   const chromeRunningBar = entryOf(chatChromeRegion, "core/conversation.running-status-bar");
   const chromeQueueStrip = entryOf(chatChromeRegion, "core/conversation.queue-strip");
+  const chromePromptCacheNotice = entryOf(chatChromeRegion, "core/conversation.prompt-cache-notice");
   const topChromeShown = shown(chromeRelationBar) || shown(chromeTopicsBar) || shown(chromePinnedAnchor);
-  const dockChromeShown = shown(chromeGoalBar) || shown(chromeRunningBar) || shown(chromeQueueStrip);
+  const dockChromeShown = shown(chromeGoalBar) || shown(chromeRunningBar) || shown(chromeQueueStrip) || shown(chromePromptCacheNotice);
 
   const taskTrayBarEntry = entryOf(chatTaskTrayRegion, "core/conversation.task-tray-bar");
   const taskTrayExpanded = activeRegionId === "core/conversation.task-tray" || showHidden;
@@ -1148,6 +1149,20 @@ export function ChatScene({
                   <Icon name="grip" size={12} className="shrink-0 text-ink-3" />
                   <Icon name="clock" size={12} className="shrink-0 text-ink-3" />
                   <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_queue_strip")}</span>
+                </button>
+              )}
+              {shown(chromePromptCacheNotice) && (
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-2 rounded-control bg-orange-tint px-2.5 py-1.5 text-left text-xs text-ink transition-colors hover:brightness-95"
+                  data-prompt-cache-notice=""
+                  data-ui-placement="core/conversation.prompt-cache-notice"
+                  data-ui-focused={focusedItemId === "core/conversation.prompt-cache-notice" ? "true" : undefined}
+                  data-ui-ghost={showHidden && chromePromptCacheNotice?.visibility === "hidden" ? "true" : undefined}
+                  onClick={pickItem("core/conversation.chrome", "core/conversation.prompt-cache-notice")}
+                >
+                  <Icon name="clock" size={12} className="shrink-0 text-ink-2" />
+                  <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_prompt_cache_notice")}</span>
                 </button>
               )}
             </div>

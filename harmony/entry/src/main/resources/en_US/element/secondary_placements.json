@@ -2,6 +2,8 @@
   "string": [
     {"name": "conversation_layout_conversation_list", "value": "Conversation list"},
     {"name": "conversation_layout_direction_badge", "value": "Direction icon"},
+    {"name": "conversation_layout_chat_chrome", "value": "Conversation bars"},
+    {"name": "conversation_layout_prompt_cache_notice", "value": "Prompt cache expiry notice"},
     {"name": "conversation_layout_tasks", "value": "Tasks"},
     {"name": "conversation_layout_inbox_list", "value": "Inbox list"},
     {"name": "conversation_layout_inbox_detail", "value": "Inbox item"},
