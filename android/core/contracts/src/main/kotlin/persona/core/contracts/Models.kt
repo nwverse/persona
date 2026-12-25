@@ -1378,6 +1378,9 @@ data class Item(
     val visualization: Visualization? = null,
 )
 
+/** The `client_hello` / `X-Persona-Features` feature that says this app draws a reply's HTML pages ([Visualization]). */
+const val VisualizationsFeature = "visualizations"
+
 /**
  * An HTML page a reply shows (`proto.Visualization`, docs/android/android.md "Pages in a reply (#41216)"): the page's
  * file on the session's computer. The page itself is read when it is drawn (`ChatRepository.loadVisualization`).
