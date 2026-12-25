@@ -9,7 +9,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -18,20 +17,44 @@ import (
 )
 
 // successorRecheckRig is a box whose claude launcher just failed to start: launchers.check answers the first free
-// checks at once and the others once release is closed, ok or with failure, and probes counts the checks.
+// checks at once and the others once the gate is opened, ok or with failure, and probes counts the checks. Time moves
+// on only while every goroutine in the bubble waits, as when a message waits out SuccessorRecheckWait on a held check.
 type successorRecheckRig struct {
 	c       *Component
 	probes  atomic.Int32
 	free    int32
-	release chan struct{}
-	delay   time.Duration // instead of release, when set: each check takes this long
+	mu      sync.Mutex
+	gate    chan struct{}
+	opened  bool
 	failure string
+}
+
+// open lets the held checks and every later one answer; hold makes later checks wait for the next open.
+func (r *successorRecheckRig) open() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.opened {
+		close(r.gate)
+		r.opened = true
+	}
+}
+
+func (r *successorRecheckRig) hold() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gate, r.opened = make(chan struct{}), false
+}
+
+func (r *successorRecheckRig) held() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.gate
 }
 
 func newSuccessorRecheckRig(t *testing.T, failure string) *successorRecheckRig {
 	t.Helper()
 	c, h := newRoleLaunchComponent(t)
-	r := &successorRecheckRig{c: c, release: make(chan struct{}), failure: failure}
+	r := &successorRecheckRig{c: c, gate: make(chan struct{}), failure: failure}
 	hello := assistantwire.Hello{Locale: string(i18n.En)}
 	hello.Agents.LauncherHealth.Enabled = new(true)
 	h.SetHello(hello)
@@ -41,10 +64,8 @@ func newSuccessorRecheckRig(t *testing.T, failure string) *successorRecheckRig {
 		case assistantwire.DeviceLaunchersList:
 			return map[string]any{"launchers": launchers}, nil
 		case assistantwire.DeviceLaunchersCheck:
-			if n := r.probes.Add(1); r.delay > 0 {
-				time.Sleep(r.delay)
-			} else if n > r.free {
-				<-r.release
+			if n := r.probes.Add(1); n > r.free {
+				<-r.held()
 			}
 			if r.failure != "" {
 				return proto.LauncherCheck{Agent: "claude", Error: r.failure}, nil
@@ -79,7 +100,7 @@ func TestSuccessorAfterFailedStartJoinsTheRecheck(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- r.successor(t.Context()) }()
 		synctest.Wait()
-		close(r.release)
+		r.open()
 		if err := <-done; err != nil {
 			t.Fatalf("the message after a failed start that rechecked well: %v", err)
 		}
@@ -97,7 +118,7 @@ func TestSuccessorAfterFailedStartRefusesWhenTheRecheckFails(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- r.successor(t.Context()) }()
 		synctest.Wait()
-		close(r.release)
+		r.open()
 		err := <-done
 		refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err)
 		if !ok || refusal.Code != assistantwire.LaunchFailChannelUnavailable || !strings.Contains(refusal.Message, "currently unavailable") {
@@ -110,14 +131,18 @@ func TestSuccessorAfterFailedStartRefusesWhenTheRecheckFails(t *testing.T) {
 }
 
 // A second failed start inside the recheck throttle starts no recheck of its own; the three messages after it share one
-// new recheck and all follow its result.
+// new recheck and all follow its result. The first failure's recheck is held until a message has waited out
+// SuccessorRecheckWait, so the second failure comes that long after the first.
 func TestSuccessorMessagesShareOneRecheckAfterASecondFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := newSuccessorRecheckRig(t, "")
-		r.free = 1 // the first failure's recheck passes at once
 		r.startFailed(t.Context())
+		if err := r.successor(t.Context()); err == nil || !strings.Contains(err.Error(), "is being rechecked") {
+			t.Fatalf("the message while the first recheck is held = %v", err)
+		}
+		r.open()
 		synctest.Wait()
-		time.Sleep(5 * time.Second)
+		r.hold()
 		r.startFailed(t.Context()) // within HealthRecheckThrottle of the first: no recheck of its own
 		synctest.Wait()
 		if n := r.probes.Load(); n != 1 {
@@ -129,7 +154,7 @@ func TestSuccessorMessagesShareOneRecheckAfterASecondFailure(t *testing.T) {
 			wg.Go(func() { errs[i] = r.successor(t.Context()) })
 		}
 		synctest.Wait()
-		close(r.release)
+		r.open()
 		wg.Wait()
 		for i, err := range errs {
 			if err != nil {
@@ -153,7 +178,7 @@ func TestSuccessorRecheckPastTheWaitRefusesThenTheNextMessageStarts(t *testing.T
 		if !ok || !strings.Contains(refusal.Message, "is being rechecked") {
 			t.Fatalf("refusal while the recheck runs past the wait = %v", err)
 		}
-		close(r.release)
+		r.open()
 		synctest.Wait()
 		if err := r.successor(t.Context()); err != nil {
 			t.Fatalf("the next message after the recheck passed: %v", err)
@@ -186,18 +211,18 @@ func successorRecheckCase(t *testing.T, messages int, fail, late bool) string {
 	if fail {
 		r.failure = "API Error: 400 Bare Claude model name cannot be routed"
 	}
-	r.delay = SuccessorRecheckWait / 2
-	if late {
-		r.delay = SuccessorRecheckWait * 2
-	}
-	defer func() { time.Sleep(r.delay); synctest.Wait() }() // a recheck still running ends inside the bubble
+	defer func() { r.open(); synctest.Wait() }() // a recheck still held ends inside the bubble
 	r.startFailed(t.Context())
 	errs := make([]error, messages)
 	var wg sync.WaitGroup
 	for i := range errs {
 		wg.Go(func() { errs[i] = r.successor(t.Context()) })
 	}
-	wg.Wait()
+	if !late {
+		synctest.Wait() // every message waits on the held recheck, which answers before SuccessorRecheckWait
+		r.open()
+	}
+	wg.Wait() // a late recheck is still held when the messages' wait runs out
 	if n := r.probes.Load(); n != 1 {
 		return fmt.Sprintf("probes while %d messages waited = %d, want 1", messages, n)
 	}
@@ -219,7 +244,7 @@ func successorRecheckCase(t *testing.T, messages int, fail, late bool) string {
 	if !late {
 		return ""
 	}
-	time.Sleep(r.delay) // the recheck finishes for the next message
+	r.open() // the recheck finishes for the next message
 	synctest.Wait()
 	err := r.successor(t.Context())
 	refusal, refused := errors.AsType[*assistantwire.LaunchRefusalError](err)
