@@ -206,10 +206,14 @@ nonisolated enum AnswerBlock: Equatable, Sendable {
 
     var message: String {
         switch self {
-        case .attach: String(localized: "Attach live to answer it here, or answer it on the computer.")
-        case .computer: String(localized: "This session can't be answered from here. Answer it on the computer.")
-        case .codexTerminal: String(localized: "Review the hooks in the original Codex terminal.")
-        case .sourceUnavailable: String(localized: "Waiting for the original Codex question to become available again.")
+        case .attach:
+            return String(localized: "Attach live to answer it here, or answer it on the computer.")
+        case .computer:
+            return String(localized: "This session can't be answered from here. Answer it on the computer.")
+        case .codexTerminal:
+            return String(localized: "Review the hooks in the original Codex terminal.")
+        case .sourceUnavailable:
+            return String(localized: "Waiting for the original Codex question to become available again.")
         case .answerInApp(let app):
             let name = MachineEngine.displayName(app.rawValue)
             return String(localized: "This version of \(name) takes the answer only in \(name) itself, on the computer or in its phone app.")
