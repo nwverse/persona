@@ -76,6 +76,7 @@ func TestSpaceBookKnowsARenamedWorkspace(t *testing.T) {
 		{"a session moved to another host with that id", []list{{in("s1", "w1", "a")}, {with(in("s1", "w1", "b"), herdr)}}, nil},
 		{"another workspace still has the old name", []list{{in("s1", "w1", "main"), in("s2", "w2", "main")}, {in("s1", "w1", "fix"), in("s2", "w2", "main")}}, nil},
 		{"and it stays that way when that one goes", []list{{in("s1", "w1", "main"), in("s2", "w2", "main")}, {in("s1", "w1", "fix"), in("s2", "w2", "main")}, {in("s1", "w1", "fix")}}, nil},
+		{"two that share a name get new ones: the first takes along what is kept by it", []list{{in("s1", "w1", "a"), in("s2", "w2", "a")}, {in("s2", "w2", "c"), in("s1", "w1", "b")}}, []string{"", "a→c a→b"}},
 		{"the home space has the old name", []list{{in("s1", "w1", "a")}, {in("s1", "w1", "b"), with(in("s2", "w0", "a"), home)}}, nil},
 		// The next seven are from TestRapidSpaceBookKeepsWhatPeopleChose and TestRapidSpaceBookKindsDoNotMatter: each was a fault.
 		{"one comes back as another that had its name since is renamed", []list{{in("s1", "w1", "a"), in("s2", "w2", "a")}, {in("s2", "w2", "a")}, {in("s1", "w1", "b"), in("s2", "w2", "c")}}, []string{"", "", "a→c"}},

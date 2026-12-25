@@ -3531,7 +3531,8 @@ other change (the `pins`, `mutes` and `todos` events):
   the `space_id` it had then, and the same `space_kind`, and no other workspace of the computer has the old name or had it since. The id alone proves nothing, since a host may give it to another workspace.
 - **Nothing follows** when another workspace of the computer has the new name as well, when two workspaces swap names, for the home space, and for a workspace without sessions, whose name no list says. Names are the key: a
   mute carried over to a name that two workspaces share would mute one nobody chose, and Git worktrees, which go by their branch, often share one. What people see then: the workspace is no longer pinned or muted and its
-  to-do takes no new Agents, as its pin, mute and link stay under the old name. They have to be made again, and hold again if the workspace gets its old name back.
+  to-do takes no new Agents, as its pin, mute and link stay under the old name. They have to be made again, and hold again if the workspace gets its old name back. When two workspaces
+  that share a name both get new ones in one list, the first of them takes along what was kept by it.
 - A list that leaves a workspace out changes nothing: a computer may be away, or a terminal host may not have answered since the node started. While a list has nothing of a host, what was there still has its name, for
   30 days: another workspace that gets one of those names shares it. The names also go to the next hub process
   ([hub-restart.md](../operations/hub-restart.md) ("Machines and sessions")), so an update of the hub and its computers together loses nothing.
