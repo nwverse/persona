@@ -16,6 +16,7 @@ struct LineStartSpacesTests {
         ("1. one\n\n   more\n   `make` runs", "1. one\n\n   more  \n   `make` runs"),
         ("- one\n\n    - two\n      **Check** landscape", "- one\n\n    - two  \n      **Check** landscape"),
         ("1. **Step**\n\n    more\n    **Check** landscape", "1. **Step**\n\n    more  \n    **Check** landscape"),
+        ("> - one\n>\n>     more\n>     **Check** landscape", "> - one\n>\n>     more  \n>     **Check** landscape"),
         ("> one\n> **Check** landscape\n**and** more", "> one  \n> **Check** landscape  \n**and** more"),
         // A tag's break, a table cell's only one.
         ("| a | b |\n|-|-|\n| one<br>**Check** landscape | `x`<br/>`y` z |", "| a | b |\n|-|-|\n| one<br> **Check** landscape | `x`<br/> `y` z |"),
@@ -36,7 +37,7 @@ struct LineStartSpacesTests {
         "one\ntwo\n\n**three** four", "one  \n**two** three", "one\\\n**two** three", "**one** two",
         // Code stays as it is written: a block, one in a list or a quote, four spaces in, a span over two lines.
         "```\none\n*two = 3;\n```", "- one\n  ```c\n  a\n  *b = 1;\n  ```", "> ```\n> a\n> [b]\n> ```", "    a\n    *b = 1;", "\ta\n\t[b]",
-        "- one\n\n        a\n        *b = 1;", ">     a\n>     *b = 1;", "see `a\n*b* c`", "``one<br>**two**``", "-     a\n      [b]<br>`c`",
+        "- one\n\n        a\n        *b = 1;", ">     a\n>     *b = 1;", "> one\n>\n>     a\n>     *b = 1;", "> # one\n>     a<br>**b**", ">> one\n>>\n>>     a\n>>     [b]", "1. one\n>\n>     a\n>     [b]", "> one\n>>     a\n>>     [b]", "see `a\n*b* c`", "``one<br>**two**``", "-     a\n      [b]<br>`c`",
         // Marks that end what they opened before the tag, and a tag that is none.
         "**one<br>** two", "**one<br>**, two", "one\\<br>**two** three",
         // Pictures alone, side by side; formulas and tags in blocks.
