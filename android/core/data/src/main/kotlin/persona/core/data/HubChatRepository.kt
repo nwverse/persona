@@ -922,6 +922,12 @@ class HubChatRepository(
         val canonical = entry?.lock?.withLock { entry.realtime.canonicalId(itemId) } ?: itemId
         return images.get("${session.path}:$canonical") { transport.image(session, canonical) }
     }
+    override suspend fun loadVisualization(session: SessionKey, itemId: String): String {
+        val entry = existing(session)
+        val canonical = entry?.lock?.withLock { entry.realtime.canonicalId(itemId) } ?: itemId
+        return images.get("${session.path}:$canonical/visualization") { transport.visualization(session, canonical).encodeToByteArray() }
+            .decodeToString()
+    }
     override suspend fun fullText(session: SessionKey, itemId: String): String {
         val entry = existing(session)
         val canonical = entry?.lock?.withLock { entry.realtime.canonicalId(itemId) } ?: itemId

@@ -27,4 +27,16 @@ class ToolViewCapabilityTest {
         assertEquals("Backup route", transport.fullItem(key, "result").toolViews.single().title)
         assertEquals(listOf("tool_views", "tool_views"), capabilities)
     }
+
+    @Test fun aReplysPageIsReadByItsItem() = runTest {
+        val paths = mutableListOf<String>()
+        val transport = HubChatTransport(send = { path, _, _, _ ->
+            paths += path
+            Response.Builder().request(Request.Builder().url("https://example.com$path").build())
+                .protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body("<h1>Latency</h1>".toResponseBody("text/html; charset=utf-8".toMediaType())).build()
+        })
+        assertEquals("<h1>Latency</h1>", transport.visualization(SessionKey("demo", "session"), "a1#1"))
+        assertEquals(listOf("/api/v1/sessions/demo/session/items/a1%231/visualization"), paths)
+    }
 }

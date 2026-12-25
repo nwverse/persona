@@ -1804,6 +1804,7 @@ private fun ChatPageBottomBar(
                             repository = inputs.repository,
                             resources = resources,
                             personaName = personaName,
+                            timeline = ctx.viewSnapshot.items,
                         )
                         val text = ExportText.copy(messages, resources)
                         if (copyExportTextToClipboard(context, text)) {

@@ -320,6 +320,10 @@ class HubChatTransport internal constructor(
         request(api("sessions", session.machineId, session.sessionId, "items", itemId, "image"), "GET", null)
             .use { it.body!!.bytes() }
 
+    override suspend fun visualization(session: SessionKey, itemId: String): String =
+        send(api("sessions", session.machineId, session.sessionId, "items", itemId, "visualization"), "GET", null, emptyMap())
+            .use { it.body!!.string() }
+
     override suspend fun fullItem(session: SessionKey, itemId: String): Item =
         get(api("sessions", session.machineId, session.sessionId, "items", itemId, "full"), ToolViewsHeader)
 
