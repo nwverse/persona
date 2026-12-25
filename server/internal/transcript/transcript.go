@@ -977,9 +977,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				text = strings.Join(parts, "\n")
 			}
 		}
-		if strings.Contains(text, "<task-notification>") {
+		if strings.Contains(text, "<task-notification>") && !meta.orcaWrapped(text) {
 			meta.taskFinished(text, e.Timestamp)
-			return meta.userItems(mk, 0, text, false) // a "background task finished" notice
+			return userText(mk, text, meta) // a "background task finished" notice
 		}
 		if notification {
 			return nil // other harness notifications are not user input

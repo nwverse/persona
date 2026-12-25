@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -59,12 +60,10 @@ func (m *Meta) inOrca() bool {
 }
 
 // OrcaRollout reads from the first line of a transcript whether it is the rollout of a Codex chat Orca runs: what a
-// reader that starts further on puts into its Meta.
+// reader that starts further on puts into its Meta. That line is about 20 KB, most of it instructions.
 func OrcaRollout(r io.ReaderAt) bool {
-	line := make([]byte, 64<<10) // about 20 KB in practice
-	n, _ := r.ReadAt(line, 0)
-	line, _, whole := bytes.Cut(line[:n], []byte("\n"))
-	return whole && orcaRolloutLine(line)
+	line, err := bufio.NewReaderSize(io.NewSectionReader(r, 0, 1<<20), 32<<10).ReadBytes('\n')
+	return err == nil && orcaRolloutLine(line)
 }
 
 func orcaRolloutLine(first []byte) bool {
@@ -80,6 +79,15 @@ func orcaRolloutLine(first []byte) bool {
 // are behind Orca's context, which says who wrote them. A tool's result is none.
 func OrcaPrompt(line []byte) bool {
 	return bytes.Contains(line, []byte(`"entrypoint":"`+orcaEntrypoint+`"`)) && !bytes.Contains(line, []byte(`"tool_result"`))
+}
+
+// orcaWrapped: text is a message of a chat Orca runs with Orca's words around it, whatever the message itself quotes.
+func (m *Meta) orcaWrapped(text string) bool {
+	if !m.inOrca() {
+		return false
+	}
+	_, ok := readOrcaLine(text)
+	return ok
 }
 
 // ---- its items ----

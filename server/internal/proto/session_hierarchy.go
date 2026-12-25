@@ -40,6 +40,13 @@ type SessionHierarchy struct {
 	QuotaScope string `json:"quota_scope,omitempty"` // opaque account instance of a usage-limited turn
 	// HiddenByDirectory is manager-owned visibility, not collection or archive state.
 	HiddenByDirectory bool `json:"hidden_by_directory,omitempty"`
+	// RuntimeReadTurn is an opaque receipt target for the finished turn. The manager echoes it only to the
+	// runtime that supplied it. RuntimeMarkedUnread is an explicit user choice for that same turn.
+	RuntimeReadTurn     string `json:"runtime_read_turn,omitempty"`
+	RuntimeMarkedUnread bool   `json:"runtime_marked_unread,omitempty"`
+	// RuntimeReadAt goes with a finished turn the user has not read in the runtime's own app: how far they had read the
+	// session there. An earlier answer may be read though this turn is not, and it is all a quiet end shows (QuietEnd).
+	RuntimeReadAt time.Time `json:"runtime_read_at,omitzero"`
 	// CompletedTodo is display-only task ownership. Keep this sparse reference out of every Session's hot row.
 	CompletedTodo *TodoRef `json:"completed_todo,omitempty"`
 	// ParentAgentID is the session on the same machine a side session was started from (docs/protocol/protocol.md
@@ -355,7 +362,8 @@ type SessionChildren struct {
 }
 
 func (h *SessionHierarchy) empty() bool {
-	return h.QuotaScope == "" && !h.HiddenByDirectory && h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
+	return h.QuotaScope == "" && !h.HiddenByDirectory && h.RuntimeReadTurn == "" && !h.RuntimeMarkedUnread && h.RuntimeReadAt.IsZero() &&
+		h.ParentAgentID == "" && h.StartedAt.IsZero() && h.CreationID == "" && h.AskingParentSessionID == "" &&
 		h.FoldedUnder == "" && h.FoldedUnderMachineID == "" && h.FoldedAs == "" && h.FoldedSide == "" &&
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
@@ -406,6 +414,27 @@ func (s *Session) SetBotmuxExternalTrigger(reason BotmuxExternalTriggerReason) {
 	h := s.hierarchy()
 	h.BotmuxExternalTrigger, h.BotmuxExternalTriggerReason = reason != "", reason
 	s.setHierarchy(h)
+}
+
+// RuntimeReadTurn identifies the result that a read receipt can acknowledge. Empty keeps the legacy protocol.
+func (s *Session) RuntimeReadTurn() string {
+	if s.Hierarchy == nil || s.SourceKind != SourceRuntime || s.Status != StatusDone {
+		return ""
+	}
+	return s.Hierarchy.RuntimeReadTurn
+}
+
+// RuntimeMarkedUnread distinguishes a deliberate reminder from a runtime that simply reports done.
+func (s *Session) RuntimeMarkedUnread() bool {
+	return s.RuntimeReadTurn() != "" && s.Hierarchy.RuntimeMarkedUnread
+}
+
+// RuntimeReadAt is how far the user has read the session in the runtime's own app; zero when that is not known.
+func (s *Session) RuntimeReadAt() time.Time {
+	if s.Hierarchy == nil {
+		return time.Time{}
+	}
+	return s.Hierarchy.RuntimeReadAt
 }
 
 // QuietEnd reports that the agent's latest turn ended with nothing to say.
