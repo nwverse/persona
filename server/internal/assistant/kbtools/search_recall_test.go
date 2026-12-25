@@ -136,7 +136,9 @@ func TestKBSearchPreservesSemanticOrderWithinEncodedBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	matches := semanticResults(t, out)
-	if len(matches) != 2 || !strings.HasSuffix(string(matches[0].ID), "/decision") || !strings.HasSuffix(string(matches[1].ID), "/sign-off") {
+	if len(matches) != 4 || !strings.HasSuffix(string(matches[0].ID), "/decision") ||
+		!strings.HasSuffix(string(matches[1].ID), "/escaped") || !strings.HasSuffix(string(matches[2].ID), "/sign-off") ||
+		!strings.HasSuffix(string(matches[3].ID), "/old-rule") || !strings.HasSuffix(matches[3].Text, "…") {
 		t.Fatalf("semantic order or deduplication changed: %+v", matches)
 	}
 }
@@ -744,5 +746,30 @@ func TestRecallExactIdentifiersAndDirectEvidence(t *testing.T) {
 		if len(hits) != want || len(facts) != want || hits[0].Text != tc.right || facts[0].Assistant("").Text != tc.right || !strings.Contains(hits[want-1].Text, "Inference from") || !strings.Contains(facts[want-1].Assistant("").Text, "Inference from") {
 			t.Fatalf("query %q: hits=%v facts=%v", tc.q, hits, facts)
 		}
+	}
+}
+
+func TestSemanticDiversityAndClippingKeepRank(t *testing.T) {
+	h := newHost(t)
+	for _, id := range []string{"one", "two", "three"} {
+		if err := h.e.Store.PutItem(&kb.Item{ID: id, Kind: kb.KindDoc, Source: "example"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	long := strings.Repeat("界<&", 1000)
+	reader := semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		var entries []wire.MemoryEntry
+		for i, v := range []struct{ src, text string }{{"one", "first"}, {"one", "second"}, {"one", "third"}, {"two", long}, {"three", "short"}} {
+			entries = append(entries, wire.MemoryEntry{ID: fmt.Sprint(i), Text: v.text, Rank: 1000 - i, SourceRef: "docs/" + v.src + ".json", Status: "active"})
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: entries}}
+	})
+	out, err := NewWithSync(h, reader).Tool(t.Context(), "kb_search", []byte(`{"query":"release procedure"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := semanticResults(t, out)
+	if len(got) != 3 || got[0].Text != "first" || got[1].Text != "second" || !strings.HasSuffix(got[2].Text, "…") || !strings.HasPrefix(long, strings.TrimSuffix(got[2].Text, "…")) {
+		t.Fatalf("rank inversion or broken UTF-8: %+v", got)
 	}
 }

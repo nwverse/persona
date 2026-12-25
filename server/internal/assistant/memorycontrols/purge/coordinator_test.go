@@ -293,3 +293,38 @@ func TestPurgeExposedWritersAndOwnerRelease(t *testing.T) {
 		t.Fatal("manual cleanup bypassed next purge")
 	}
 }
+
+func TestPurgeWaitsOnlyForAdmittedTarget(t *testing.T) {
+	ctx := t.Context()
+	st := &ledgerStore{}
+	a := assistantwire.PurgeTarget{Installation: "busy", Dataset: "notes"}
+	b := assistantwire.PurgeTarget{Installation: "free", Dataset: "notes"}
+	first, second := BeginDispatch(a), BeginDispatch(a)
+	defer first()
+	defer second()
+	i, err := Accept(ctx, st, "deleting", assistantwire.PurgeSelector{Source: "connector"}, []assistantwire.PurgeTarget{a, b})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i, err = ArchiveDone(ctx, st, i.Tombstone, assistantwire.KBForgotten{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ConfirmClean(ctx, st, i.Tombstone.ID, a); !errors.Is(err, ErrConflict) {
+		t.Fatalf("manual release overtook dispatch: %v", err)
+	}
+	busy, free := &testEngine{}, &testEngine{}
+	resolve := func(t assistantwire.PurgeTarget) Engine {
+		if t == a {
+			return busy
+		}
+		return free
+	}
+	for n, finish := range []func(){first, second, func() {}} {
+		i, err = ResumeEngines(ctx, st, i, resolve)
+		if err != nil || free.calls != 1 || busy.calls != n/2 {
+			t.Fatalf("step %d: %v free=%d busy=%d", n, err, free.calls, busy.calls)
+		}
+		finish()
+	}
+}

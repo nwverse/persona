@@ -94,6 +94,7 @@ func (s *Store) readSummarySource(source string) (kbwire.RetainMaterial, error) 
 		// match a chat archive identity, even if a chat has this ID.
 		ref.ChatID = kbwire.ArchiveChatID("kb-summary-" + sourceDigest([]byte(source)))
 		ref.SourceEpoch = kbwire.SourceEpoch(p.Created.UTC().Format(time.RFC3339Nano))
+		material.Context = kbwire.RetainContext("Project summary", p.Name)
 		material.Categories = p.SensitiveCategories
 	case KindChat:
 		chat, ok, err := s.ChatStrict(id)
@@ -105,6 +106,7 @@ func (s *Store) readSummarySource(source string) (kbwire.RetainMaterial, error) 
 			ref.SourceEpoch = chat.SourceEpoch
 		}
 		material.Connector, material.ArchiveSource = chat.Connector, chat.Source
+		material.Context = kbwire.RetainContext("Conversation summary", chat.Name)
 		material.Categories = chat.SensitiveCategories
 	}
 	path := s.path(kind, id, "summary.md")

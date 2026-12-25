@@ -153,7 +153,7 @@ func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material k
 		OperationID: "retain-" + retainIdentity(string(grant.consumer), string(event.StreamID), string(event.EventID), ref.Day),
 		SourceRef:   retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position),
 		Scope:       memoryRetainScope{Kind: "global", ID: "main"}, Visibility: visibility,
-		Categories: material.Categories, Content: material.Content, Timestamp: ref.ObservedAt.UTC().Format(time.RFC3339Nano),
+		Categories: material.Categories, Context: material.Context, Content: material.Content, Timestamp: ref.ObservedAt.UTC().Format(time.RFC3339Nano),
 	}
 }
 
@@ -216,6 +216,7 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 	}
 	params := retainParams(grant, event, material)
 	var raw json.RawMessage
+	var release, finish func()
 	err = memorypurge.CommitWork(ctx, func() error {
 		if !current() {
 			return errMemorySourceChanged
@@ -227,25 +228,37 @@ func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventC
 		if !allowed {
 			return errMemoryReadNotGranted
 		}
-		release, err := reserve()
+		release, err = reserve()
 		if err != nil {
 			return err
 		}
-		defer release()
+
 		if material.Ref.ChatID != "" && !slices.Contains(ledger.Installations, grant.target) {
 			if err := memorypurge.RegisterDispatch(ctx, grant.target); err != nil {
+				release()
 				return err
 			}
 		}
-		callCtx := rpc.WithAfterDispatched(ctx, release)
-		err = fencedMemoryCaller{caller, current}.Call(callCtx, methodMemoryRetain, params, &raw)
-		var remote *rpc.Error
-		if len(params.Categories) > 0 && errors.As(err, &remote) && remote.Code == "conflict" && current() && ctx.Err() == nil {
-			return kbwire.ErrRetainClassifiedConflict
-		}
-		return err
+		finish = memorypurge.BeginDispatch(grant.target)
+		return nil
 	})
 	if err != nil {
+		return err
+	}
+	defer finish()
+	defer release()
+	// Keep the classification reservation only until the frame is written.
+	// Neither a stalled transport nor a slow reply holds the policy lock.
+	if err := memorypurge.CheckWork(ctx); err != nil {
+		return err
+	}
+	callCtx := rpc.WithAfterDispatched(ctx, release)
+	err = fencedMemoryCaller{caller, current}.Call(callCtx, methodMemoryRetain, params, &raw)
+	if err != nil {
+		var remote *rpc.Error
+		if len(params.Categories) > 0 && errors.As(err, &remote) && remote.Code == "conflict" && current() && ctx.Err() == nil && memorypurge.CheckWork(ctx) == nil {
+			return kbwire.ErrRetainClassifiedConflict
+		}
 		return err
 	}
 	if !current() {

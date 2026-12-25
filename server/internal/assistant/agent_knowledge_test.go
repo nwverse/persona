@@ -74,6 +74,19 @@ func TestDispatchedAgentKnowledge(t *testing.T) {
 		}
 	}
 
+	t.Run("disabled memory preserves tool discovery and arguments", func(t *testing.T) {
+		if slices.ContainsFunc(s.Tools(ctx), func(tool proto.Tool) bool { return tool.Name == "memory_remember" }) {
+			t.Fatal("disabled writer listed")
+		}
+		tools := s.sessionMCPTools(ctx, "mac", "worker", false, false)
+		i := slices.IndexFunc(tools, func(tool proto.Tool) bool { return tool.Name == assistantwire.KBAgentSearch })
+		base := localizedMCPTools(toolsNamed([]string{assistantwire.KBAgentSearch}), s.toolLanguage(ctx))[0]
+		if i < 0 || tools[i].Description != base.Description || string(tools[i].InputSchema) != string(base.InputSchema) || strings.Contains(string(tools[i].InputSchema), `"memory"`) {
+			t.Fatal("default worker search changed")
+		}
+		platformtest.AssertToolText(t, find(t, map[string]string{"query": query, "extra": "ignored"}), `{"paths":[],"truncated":false}`)
+	})
+
 	t.Run("publish, search, read and revoke", func(t *testing.T) {
 		write(t, project, "# Project synthesis\n- Timeline: shipped a bounded rollout.")
 		write(t, topic, "# Topic synthesis\n- Use a dry run before a rollout.")

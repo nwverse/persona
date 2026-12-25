@@ -61,6 +61,7 @@ type MemoryRetainParams struct {
 	Scope           MemoryRetainScope     `json:"scope"`
 	Visibility      string                `json:"visibility"`
 	Categories      []string              `json:"categories"`
+	Context         string                `json:"context,omitempty"`
 	Content         string                `json:"content"`
 	Timestamp       string                `json:"timestamp"`
 }

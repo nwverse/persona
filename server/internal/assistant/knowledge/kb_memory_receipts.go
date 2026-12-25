@@ -18,6 +18,8 @@ type submittedSegment struct {
 	Stream   kbwire.EventStreamID
 	Position kbwire.EventPosition
 	Index    int
+	// Part of the original request fingerprint. Older submissions had no context.
+	Context string `json:"context,omitempty"`
 }
 type receiptQueue map[string]submittedSegment
 
@@ -41,9 +43,9 @@ func (c *Component) editSubmissions(ctx context.Context, consumer kbwire.EventCo
 		return err
 	})
 }
-func (c *Component) trackSubmission(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, index int, r kbwire.RetainSubmitted) error {
+func (c *Component) trackSubmission(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, index int, sourceContext string, r kbwire.RetainSubmitted) error {
 	return c.editSubmissions(ctx, consumer, func(q receiptQueue) {
-		q[r.Operation] = submittedSegment{r, event.StreamID, event.Position, index}
+		q[r.Operation] = submittedSegment{RetainSubmitted: r, Stream: event.StreamID, Position: event.Position, Index: index, Context: sourceContext}
 	})
 }
 
@@ -109,10 +111,11 @@ func (c *Component) retrySubmission(ctx context.Context, e *kb.Engine, consumer 
 	if err != nil || material == nil {
 		return err
 	}
+	material.Context = s.Context
 	err = c.memoryRetainer.RetainMemorySource(ctx, consumer, event, *material, func() (func(), error) { return e.Store.ReserveRetainDispatch(*material) })
 	var next *kbwire.RetainSubmitted
 	if errors.As(err, &next) {
-		return c.trackSubmission(ctx, consumer, event, s.Index, *next)
+		return c.trackSubmission(ctx, consumer, event, s.Index, s.Context, *next)
 	}
 	return err
 }

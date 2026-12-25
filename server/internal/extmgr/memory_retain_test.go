@@ -297,3 +297,69 @@ func TestLocalMemoryProviderRequiresLoopback(t *testing.T) {
 		}
 	}
 }
+
+func TestRetainInFlightDoesNotBlockPolicy(t *testing.T) {
+	h, store, binding := retainTestManager(t)
+	binding.TimeoutMS = 5000
+	h.extensions.memory.replaceEngines(retainConfig(binding))
+	consumer := h.MemoryRetainConsumer()
+	started, release := make(chan struct{}, 2), make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	h.extensions.memory.caller = func(string) memoryCaller {
+		return memoryEngineCaller(func(ctx context.Context, _ string, params, out any) error {
+			p := params.(memoryRetainParams)
+			if p.Context != "Conversation: Planning" {
+				return errors.New("missing context")
+			}
+			started <- struct{}{}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-release:
+			}
+			*out.(*json.RawMessage) = json.RawMessage(fmt.Sprintf(`{"operation_id":%q,"status":"complete","revision":%d,"document_id":"ok"}`, p.OperationID, p.SourceRef.Revision))
+			return nil
+		})
+	}
+	result := make(chan error, 2)
+	for i := 1; i <= 2; i++ {
+		event, m := retainEvent(kbwire.EventPosition(i), fmt.Sprint(i), "note")
+		m.Context = "Conversation: Planning"
+		go func() { result <- h.RetainMemorySource(t.Context(), consumer, event, m, reserveTestRetain) }()
+		select {
+		case <-started:
+		case err := <-result:
+			t.Fatal(err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("concurrent retain blocked")
+		}
+	}
+	accepted := make(chan error, 1)
+	go func() {
+		intent, err := memorypurge.Accept(t.Context(), memorypurge.StoreOf(store), "delete", assistantwire.PurgeSelector{Source: "example"}, nil)
+		if err == nil && len(intent.Receipts) != 1 {
+			err = errors.New("in-flight installation missing")
+		}
+		accepted <- err
+	}()
+	select {
+	case err := <-accepted:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("policy lock held across RPC")
+	}
+	close(release)
+	for range 2 {
+		if err := <-result; !errors.Is(err, memorypurge.ErrRevoked) {
+			t.Fatalf("late receipt accepted: %v", err)
+		}
+	}
+}

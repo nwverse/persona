@@ -341,7 +341,9 @@ func TestMemoryRetainDisabledHasNoLaneOrCheckpoint(t *testing.T) {
 		return nil
 	}}
 	c.BindExtensions(p)
-	if slices.ContainsFunc(c.LaneSet(&Rounds{}).lanes, func(l *Lane) bool { return l.name == "memory-retain" }) {
+	if slices.ContainsFunc(c.LaneSet(&Rounds{}).lanes, func(l *Lane) bool {
+		return l.name == "memory-retain" || l.name == "source-events" || l.name == "memory-receipts"
+	}) {
 		t.Fatal("disabled retain scheduled a lane")
 	}
 	retainTestIngest(t, e, "thread", "one", "first synthetic message", time.Now().UTC())
@@ -514,6 +516,9 @@ func TestRetainSubmittedCheckpointsBeforePolling(t *testing.T) {
 	sent := 0
 	p := &submittedProvider{retainTestProvider: &retainTestProvider{configured: true, consumer: "writer", write: func(event kbwire.DurableEvent, m kbwire.RetainMaterial) error {
 		sent++
+		if event.Position == 1 && m.Context != "Document: Project" || event.Position == 2 && m.Context != "Document" {
+			t.Fatalf("unexpected context for visibility: %q", m.Context)
+		}
 		if m.SharedWithWorkers != (event.Position == 2) {
 			t.Fatalf("wrong visibility for position %d", event.Position)
 		}
@@ -540,6 +545,11 @@ func TestRetainSubmittedCheckpointsBeforePolling(t *testing.T) {
 	var q receiptQueue
 	if _, err = store.Setting(t.Context(), receiptsKey(p.consumer), &q); err != nil || len(q) != 2 {
 		t.Fatalf("queue=%v %v", q, err)
+	}
+	for _, s := range q {
+		if s.Context == "" {
+			t.Fatal("missing retry context")
+		}
 	}
 	c.memoryReceiptsLane().run(t.Context(), e)
 	q = nil

@@ -76,6 +76,7 @@ type fakeHindsight struct {
 	failedRetain, missingOperation404         bool
 	createHTTPError, retainHTTPError          int
 	operationHTTPError                        int
+	retainContext                             string
 	submissions                               int
 	retainStarted                             chan struct{}
 }
@@ -137,6 +138,7 @@ func (f *fakeHindsight) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			Async       bool   `json:"async"`
 			Items       []struct {
 				DocumentID string            `json:"document_id"`
+				Context    string            `json:"context"`
 				Content    string            `json:"content"`
 				Tags       []string          `json:"tags"`
 				Metadata   map[string]string `json:"metadata"`
@@ -156,6 +158,7 @@ func (f *fakeHindsight) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			item := p.Items[0]
+			f.retainContext = item.Context
 			for id, unit := range b.units {
 				if unit.DocumentID == item.DocumentID {
 					delete(b.units, id)
@@ -489,6 +492,20 @@ func TestHindsightRecallCollapsesConsolidatedFacts(t *testing.T) {
 	}
 	if string(body["types"]) != `["world","experience","observation"]` || string(body["prefer_observations"]) != "false" || !strings.Contains(string(body["include"]), "source_facts") {
 		t.Fatal("mixed recall must fetch both types with their lineage", body)
+	}
+}
+
+func TestRetainContextReachesProvider(t *testing.T) {
+	f, e := newFake(t)
+	p := fixtureRetain("alpha", "source", "atlas", "VIOLET-731", 1)
+	p.Context = "Project summary: Planning"
+	if _, err := e.retain(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.retainContext != p.Context {
+		t.Fatal(f.retainContext)
 	}
 }
 

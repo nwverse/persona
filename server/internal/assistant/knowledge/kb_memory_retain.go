@@ -143,7 +143,7 @@ func (c *Component) settleMemoryRetainEvent(ctx context.Context, e *kb.Engine, s
 			var submitted *kbwire.RetainSubmitted
 			switch {
 			case errors.As(err, &submitted):
-				if err := c.trackSubmission(ctx, consumer, event, progress.NextRef, *submitted); err != nil {
+				if err := c.trackSubmission(ctx, consumer, event, progress.NextRef, material.Context, *submitted); err != nil {
 					return err
 				}
 			case errors.Is(err, kbwire.ErrRetainClassificationChanged):
@@ -235,7 +235,7 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 	if strings.TrimSpace(string(raw)) == "" {
 		return nil, nil
 	}
-	return &kbwire.RetainMaterial{Ref: ref, ArchiveSource: chat.Source, Connector: chat.Connector, Categories: cats, Content: string(raw)}, nil
+	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Conversation", chat.Name), ArchiveSource: chat.Source, Connector: chat.Connector, Categories: cats, Content: string(raw)}, nil
 }
 
 func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
@@ -290,7 +290,11 @@ func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, co
 	if len(raw) > kbwire.RetainContentMost || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 || strings.TrimSpace(string(raw)) == "" {
 		return nil, nil
 	}
-	return &kbwire.RetainMaterial{Ref: ref, SharedWithWorkers: kb.SharedRemember(item), ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
+	title := ""
+	if item != nil && !kb.SharedRemember(item) {
+		title = item.Title
+	}
+	return &kbwire.RetainMaterial{Ref: ref, Context: kbwire.RetainContext("Document", title), SharedWithWorkers: kb.SharedRemember(item), ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
 }
 
 func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
@@ -323,6 +327,7 @@ func (c *Component) retainSummaryMaterial(ctx context.Context, e *kb.Engine, con
 	}
 	if pending != nil {
 		pending.Connector = material.Connector
+		material.Context = pending.Context
 	}
 	material.Categories = cats
 	return &material, nil

@@ -16,7 +16,7 @@ import (
 )
 
 const semanticSearchTimeout = 1500 * time.Millisecond
-const semanticSearchMaxBytes = 3072
+const semanticSearchMaxBytes = 6144
 
 type memoryPersonalKey struct{}
 
@@ -70,6 +70,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	merged := memoryapp.MergeSearchSources(sources)
 	remaining := semanticSearchMaxBytes - 1 // brackets, with one separator charged per match below
 	seen := make(map[string]bool)
+	perSource := make(map[string]int)
 	var chatSources map[kbwire.SourceID]string
 	var out []assistantwire.KBSemanticMatch
 	for _, entry := range merged.RankedRecall(query) {
@@ -85,21 +86,50 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		}
 		match := assistantwire.KBSemanticMatch{Engine: picked.MemoryExtension, ID: picked.ID, Text: picked.Text}
 		key := normalizeSearchText(match.Text)
-		if seen[key] {
+		if seen[key] || perSource[ref] >= 2 {
 			continue
 		}
-		encoded, err := json.Marshal(match)
-		if err != nil || len(encoded)+1 > remaining {
-			continue
+		size, clipped := fitSemanticMatch(&match, remaining-1)
+		if size == 0 {
+			break
 		}
-		remaining -= len(encoded) + 1
+		remaining -= size + 1
+		perSource[ref]++
 		seen[key] = true
 		out = append(out, match)
-		if len(out) >= limit {
+		if clipped || len(out) >= limit {
 			break
 		}
 	}
 	return out
+}
+
+// Measure the wire representation, including JSON escapes. A partial
+// result closes the page so a shorter, lower-ranked fact cannot jump ahead.
+func fitSemanticMatch(match *assistantwire.KBSemanticMatch, budget int) (int, bool) {
+	encoded, err := json.Marshal(match)
+	if err != nil {
+		return 0, true
+	}
+	if len(encoded) <= budget {
+		return len(encoded), false
+	}
+	text := []rune(match.Text)
+	lo, hi := 0, len(text)
+	size := 0
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		match.Text = string(text[:mid]) + "…"
+		b, err := json.Marshal(match)
+		if err != nil || len(b) > budget {
+			hi = mid - 1
+		} else {
+			lo = mid
+			size = len(b)
+		}
+	}
+	match.Text = string(text[:lo]) + "…"
+	return size, true
 }
 
 func searchSourceMatches(ref, kind, space string, messages bool) bool {

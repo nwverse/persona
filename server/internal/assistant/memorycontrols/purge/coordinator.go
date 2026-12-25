@@ -433,6 +433,34 @@ func CommitWork(ctx context.Context, write func() error) error {
 	return write()
 }
 
+var dispatches = struct {
+	sync.Mutex
+	active map[assistantwire.PurgeTarget]int
+}{active: make(map[assistantwire.PurgeTarget]int)}
+
+// BeginDispatch reserves a target inside CommitWork. Accept can advance the
+// epoch immediately, but engine cleanup must not overtake an admitted write.
+// The durable installation and pending operation cover lost replies/restarts.
+func BeginDispatch(target assistantwire.PurgeTarget) func() {
+	dispatches.Lock()
+	dispatches.active[target]++
+	dispatches.Unlock()
+	return sync.OnceFunc(func() {
+		dispatches.Lock()
+		defer dispatches.Unlock()
+		dispatches.active[target]--
+		if dispatches.active[target] == 0 {
+			delete(dispatches.active, target)
+		}
+	})
+}
+
+func dispatchPending(target assistantwire.PurgeTarget) bool {
+	dispatches.Lock()
+	defer dispatches.Unlock()
+	return dispatches.active[target] > 0
+}
+
 // ResumeEngines retries only obligations without a verified receipt. A nil
 // resolver result represents an unavailable, disabled or legacy installation.
 func ResumeEngines(ctx context.Context, st Store, intent assistantwire.PurgeIntent, resolve func(assistantwire.PurgeTarget) Engine) (assistantwire.PurgeIntent, error) {
@@ -454,7 +482,7 @@ func ResumeEngines(ctx context.Context, st Store, intent assistantwire.PurgeInte
 		}
 	}
 	for _, old := range intent.Receipts {
-		if old.Verified || old.ReleasedByOwner {
+		if old.Verified || old.ReleasedByOwner || dispatchPending(old.Target) {
 			continue
 		}
 		engine := resolve(old.Target)
@@ -509,7 +537,7 @@ func validReceipt(t assistantwire.PurgeTombstone, target assistantwire.PurgeTarg
 func ConfirmClean(ctx context.Context, st Store, id assistantwire.PurgeID, target assistantwire.PurgeTarget) error {
 	_, err := update(ctx, st, func(l *assistantwire.PurgeLedger) (bool, error) {
 		i, ok := l.Intents[id]
-		if !ok || !i.LocalSettled() || !i.Blocks(target) || target.Installation == "" || target.Dataset == "" {
+		if !ok || !i.LocalSettled() || !i.Blocks(target) || dispatchPending(target) || target.Installation == "" || target.Dataset == "" {
 			return false, ErrConflict
 		}
 		for n, r := range i.Receipts {

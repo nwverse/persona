@@ -39,7 +39,7 @@ func TestMemoryRetainDeliversOnlyCurrentProjectSummary(t *testing.T) {
 		t.Fatalf("settle original and updated revision: %d, %v", n, err)
 	}
 	if !slices.Equal(positions, []kbwire.EventPosition{1, 2}) || len(delivered) != 2 ||
-		delivered[1].Content != "Field testing has started.\n" || delivered[1].Categories == nil || len(delivered[1].Categories) != 0 ||
+		delivered[1].Context != "Project summary: bridge" || delivered[1].Content != "Field testing has started.\n" || delivered[1].Categories == nil || len(delivered[1].Categories) != 0 ||
 		delivered[1].Ref.SourceID != delivered[0].Ref.SourceID || delivered[1].Ref.SourceEpoch != delivered[0].Ref.SourceEpoch {
 		t.Fatalf("original summary replayed or updated document changed identity: positions=%v materials=%+v", positions, delivered)
 	}
@@ -99,7 +99,7 @@ func TestMemoryRetainChatSummaryKeepsConnectorOwnership(t *testing.T) {
 	if n, err := consumeRetainTest(t, c, e, store, p.consumer, time.Now()); n != 1 || err != nil {
 		t.Fatalf("consume chat summary: %d, %v", n, err)
 	}
-	if got.Ref.SourceID != kbwire.SourceID("chat:"+id) || got.Ref.ChatID != kbwire.ArchiveChatID(id) ||
+	if got.Context != "Conversation summary: Example" || got.Ref.SourceID != kbwire.SourceID("chat:"+id) || got.Ref.ChatID != kbwire.ArchiveChatID(id) ||
 		got.Connector != "example-connector" || got.ArchiveSource != "example" || got.Content != "An owner-written summary.\n" {
 		t.Fatalf("unexpected chat summary material: %+v", got)
 	}

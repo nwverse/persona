@@ -2,6 +2,7 @@ package kbwire
 
 import (
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -29,7 +30,20 @@ type RetainMaterial struct {
 	Connector         string           `json:"connector,omitempty"`
 	ArchiveSource     string           `json:"archive_source"`
 	Categories        []string         `json:"categories"`
+	Context           string           `json:"context,omitempty"`
 	Content           string           `json:"-"`
+}
+
+// RetainContext describes only the source itself. Never include linked
+// projects or participants whose access rules may differ. Freeze this bounded
+// metadata with the staged revision so retries keep the same fingerprint.
+func RetainContext(kind, name string) string {
+	name = strings.Join(strings.Fields(strings.ReplaceAll(name, "\x00", " ")), " ")
+	if name == "" {
+		return kind
+	}
+	r := []rune(name)
+	return kind + ": " + string(r[:min(len(r), 256)])
 }
 
 // RetainPending identifies the exact attempted revision. The ordered line
