@@ -116,11 +116,15 @@ func ApplyTurnProvenance(own memrecall.SpaceOwnership, query string) (memrecall.
 		}
 		return own, ""
 	}
-	if prompts.AutomatedDeliverySource(query) != nil {
+	userAuthored := prompts.UserAuthoredContext(query)
+	if !userAuthored && (prompts.AutomatedDeliverySource(query) != nil || prompts.ParseInjected(query) != nil || prompts.IsSideConversation(query)) {
 		return own.WithAutomated(true), ""
 	}
 	if blocks, end := compat.FindLeadingContextBlocks(query); len(blocks) > 0 {
 		query = strings.TrimSpace(query[end:])
+		if !userAuthored && (prompts.AutomatedDeliverySource(query) != nil || prompts.ParseInjected(query) != nil || prompts.IsSideConversation(query)) {
+			return own.WithAutomated(true), ""
+		}
 	}
 	return own, query
 }

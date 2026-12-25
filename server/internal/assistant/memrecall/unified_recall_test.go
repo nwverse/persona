@@ -565,6 +565,11 @@ func TestUnifiedRecallDedupsStandingAndFiltersNonPrivateItems(t *testing.T) {
 					{ID: "standing-1", Text: "Always check status.", Status: wire.MemoryRecallItemStatusActive, Standing: true, Kind: wire.MemoryRecallKindRuleScoped},
 					{ID: "dup-1", Text: "Already injected standing rule.", Status: wire.MemoryRecallItemStatusActive, Kind: wire.MemoryRecallKindRuleScoped},
 					{ID: "life-1", Text: "Personal family note.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainLife, Kind: wire.MemoryRecallKindPersonProfile},
+					{ID: "life-origin-1", Text: "Personal origin note.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainGeneral, OriginSpace: "life", Kind: wire.MemoryRecallKindEntityFact},
+					{ID: "personal-dom-1", Text: "Personal domain note.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomain("personal"), Kind: wire.MemoryRecallKindPersonProfile},
+					{ID: "personal-dom-ws", Text: "Personal uppercase domain note.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomain(" Personal "), Kind: wire.MemoryRecallKindPersonProfile},
+					{ID: "personal-origin-1", Text: "Personal space origin note.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainGeneral, OriginSpace: "personal", Kind: wire.MemoryRecallKindEntityFact},
+					{ID: "personal-origin-ws", Text: "Personal uppercase space origin.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainGeneral, OriginSpace: " PERSONAL ", Kind: wire.MemoryRecallKindEntityFact},
 					{ID: "health-1", Text: "Medical note.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainHealth, Kind: wire.MemoryRecallKindEntityFact},
 					{ID: "work-1", Text: "Run targeted tests on remote CI.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork, Kind: wire.MemoryRecallKindWorkflowCard},
 					{ID: "oversize-1", Text: strings.Repeat("x", 300), Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork, Kind: wire.MemoryRecallKindWorkflowCard},
@@ -581,5 +586,84 @@ func TestUnifiedRecallDedupsStandingAndFiltersNonPrivateItems(t *testing.T) {
 	out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), dedup, in, nil, nil)
 	if len(out.Lines()) != 1 || out.Lines()[0] != "Run targeted tests on remote CI." {
 		t.Fatalf("unexpected filtered lines: %+v", out.Lines())
+	}
+
+	t.Run("verified owner private space allows personal items while still blocking health", func(t *testing.T) {
+		privCaller := &fakeRecallCaller{
+			handle: func(_ context.Context, _ string, p wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				if !p.IsOwnerPrivateSpace {
+					t.Fatalf("expected is_owner_private_space=true")
+				}
+				return wire.MemoryRecallResult{
+					Items: []wire.MemoryRecallItem{
+						{ID: "personal-ok", Text: "Preferred flight window is morning.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomain("personal"), OriginSpace: "personal", Kind: wire.MemoryRecallKindPersonProfile},
+						{ID: "health-block", Text: "Medical record.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainHealth, Kind: wire.MemoryRecallKindEntityFact},
+					},
+					TotalBytes: 96,
+				}, nil
+			},
+		}
+		privOwn := memrecall.NewSpaceOwnership("hobby-room", "personal").WithOwnerPersonal(true).WithSpaceKnown(true)
+		privIn := memrecall.NewUnifiedRecallInput(true, "sess-priv-ok", "Plan weekend travel schedule", privOwn)
+		privOut := memrecall.ExecuteUnifiedRecall(t.Context(), privCaller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), privIn, nil, nil)
+		if len(privOut.Lines()) != 1 || privOut.Lines()[0] != "Preferred flight window is morning." {
+			t.Fatalf("unexpected private lines: %+v", privOut.Lines())
+		}
+	})
+}
+
+func TestUnverifiedOrIsolatedLifeSpaceWithoutProjectsFailsClosed(t *testing.T) {
+	spaces := []struct {
+		name   string
+		space  string
+		domain string
+	}{
+		{name: "life/life", space: "life", domain: "life"},
+		{name: "life/empty", space: "life", domain: ""},
+		{name: "personal/empty", space: "personal", domain: ""},
+		{name: "named/personal", space: "hobby-room", domain: "personal"},
+	}
+	modifiers := []struct {
+		name string
+		wrap func(memrecall.SpaceOwnership) memrecall.SpaceOwnership
+	}{
+		{name: "visitor", wrap: func(o memrecall.SpaceOwnership) memrecall.SpaceOwnership {
+			return o.WithOwnerPersonal(true).WithSpaceKnown(true).WithVisitor(true)
+		}},
+		{name: "guest", wrap: func(o memrecall.SpaceOwnership) memrecall.SpaceOwnership {
+			return o.WithOwnerPersonal(true).WithSpaceKnown(true).WithGuest(true)
+		}},
+		{name: "outward", wrap: func(o memrecall.SpaceOwnership) memrecall.SpaceOwnership {
+			return o.WithOwnerPersonal(true).WithSpaceKnown(true).WithOutward(true)
+		}},
+		{name: "crossSpace", wrap: func(o memrecall.SpaceOwnership) memrecall.SpaceOwnership {
+			return o.WithOwnerPersonal(true).WithSpaceKnown(true).WithCrossSpace(true)
+		}},
+		{name: "unknownSpace", wrap: func(o memrecall.SpaceOwnership) memrecall.SpaceOwnership {
+			return o.WithOwnerPersonal(true).WithSpaceKnown(false)
+		}},
+		{name: "nonOwner", wrap: func(o memrecall.SpaceOwnership) memrecall.SpaceOwnership {
+			return o.WithOwnerPersonal(false).WithSpaceKnown(true)
+		}},
+		{name: "visitorLeader", wrap: func(o memrecall.SpaceOwnership) memrecall.SpaceOwnership {
+			return o.WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("leader").WithVisitor(true)
+		}},
+	}
+	for _, sp := range spaces {
+		for _, mod := range modifiers {
+			name := sp.name + "/" + mod.name
+			t.Run(name, func(t *testing.T) {
+				own := mod.wrap(memrecall.NewSpaceOwnership(sp.space, sp.domain))
+				if dom, ok := memrecall.ResolveRecallDomainFor(own); ok || dom != "" {
+					t.Fatalf("ResolveRecallDomainFor(%s) = (%q, %v), want (\"\", false)", name, dom, ok)
+				}
+				caller := &fakeRecallCaller{}
+				in := memrecall.NewUnifiedRecallInput(true, wire.MemoryBriefSessionID("sess-block-"+name), "Check family itinerary", own)
+				out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+				if out.Called() || len(caller.snapshot()) != 0 {
+					t.Fatalf("%s must fail closed with zero recall calls: out=%+v calls=%d", name, out, len(caller.snapshot()))
+				}
+			})
+		}
 	}
 }

@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"os"
 	"strings"
 	"time"
 
@@ -80,10 +81,11 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	}
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleRecall)
 	f.Scene = f.Scene.WithQuery(query)
-	limit := memoryMainEntityMax
+	limit, legacyOpen := memoryMainEntityMax, f.Scene.InSpace() || memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session))
 	if f.Scene.InSpace() {
 		limit = 2560
-	} else if !memrecall.EntityRecallOpen(s.memoryEntityNonMainOn(ctx), s.isMain(ctx, session)) {
+	}
+	if !legacyOpen && !memrecall.MemoryRecallEnabled(os.Getenv) {
 		return ""
 	}
 	b := s.cachedExtensionMemoryBatch(ctx)
@@ -94,13 +96,22 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 		b = s.sceneBatch(ctx, f.Scene, true, b)
 	}
 	recallLines := s.unifiedRecallForTurn(ctx, machine, session, query, f, dedup)
-	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)
+	if !legacyOpen && len(recallLines) == 0 {
+		return ""
+	}
+	var visible []memoryExtensionEntry
+	if legacyOpen {
+		visible = s.nonSensitiveExtensionEntries(ctx, session, b, f)
+	}
 	section, delivered := f.Scene.DynamicWithRecall(recallLines, visible, f.MemoryLang, limit, dedup, normalizeMemoryLine, func(e memoryExtensionEntry) string {
 		if !f.MemoryCheck {
 			return ""
 		}
 		return e.Provenance(f.MemoryPlace, f.MemoryMain, f.MemoryLang)
 	}, func() []string {
+		if !legacyOpen {
+			return nil
+		}
 		return s.mainKBEntityStyleLines(ctx, machine, session, strings.ToLower(query), f.MemoryLang)
 	})
 	s.journalMemory(ctx, session, "", "entity", delivered)

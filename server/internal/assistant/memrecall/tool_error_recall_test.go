@@ -126,6 +126,55 @@ func TestExecuteToolErrorRecallCapsDedupAndFailOpen(t *testing.T) {
 		}
 	})
 
+	t.Run("non-private tool_error filters personal and life items", func(t *testing.T) {
+		caller := &fakeRecallCaller{
+			handle: func(_ context.Context, _ string, p wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+				if p.IsOwnerPrivateSpace {
+					t.Fatalf("work space tool_error must keep is_owner_private_space=false")
+				}
+				return wire.MemoryRecallResult{
+					Items: []wire.MemoryRecallItem{
+						{ID: "pers-dom", DoInstead: "Personal secret hint.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomain("personal"), Kind: wire.MemoryRecallKindToolPitfall},
+						{ID: "pers-origin", DoInstead: "Personal space hint.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainGeneral, OriginSpace: " Personal ", Kind: wire.MemoryRecallKindToolPitfall},
+						{ID: "life-origin", DoInstead: "Life space hint.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainGeneral, OriginSpace: "life", Kind: wire.MemoryRecallKindToolPitfall},
+						{ID: "work-ok", DoInstead: "Pass --repo to target the module.", Status: wire.MemoryRecallItemStatusActive, Domain: wire.MemoryBriefDomainWork, Kind: wire.MemoryRecallKindToolPitfall},
+					},
+					TotalBytes: 128,
+				}, nil
+			},
+		}
+		in := memrecall.NewToolErrorInput(true, "sess-err-filter", "cli:git", "fatal_not_a_git_repository", workOwn)
+		reply := memrecall.ExecuteToolErrorRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), in)
+		if reply.ItemID != "work-ok" || reply.Antidote != "Pass --repo to target the module." {
+			t.Fatalf("tool_error leaked personal/life item or missed work fallback: %+v", reply)
+		}
+	})
+
+	t.Run("unverified or isolated life/personal spaces without projects fail closed", func(t *testing.T) {
+		blocked := []struct {
+			name string
+			own  memrecall.SpaceOwnership
+		}{
+			{name: "visitor in life", own: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true).WithVisitor(true)},
+			{name: "guest in life empty domain", own: memrecall.NewSpaceOwnership("life", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithGuest(true)},
+			{name: "outward in personal", own: memrecall.NewSpaceOwnership("personal", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithOutward(true)},
+			{name: "crossSpace in named personal", own: memrecall.NewSpaceOwnership("hobby", "personal").WithOwnerPersonal(true).WithSpaceKnown(true).WithCrossSpace(true)},
+			{name: "unknown space in life", own: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(false)},
+			{name: "non-owner in personal", own: memrecall.NewSpaceOwnership("hobby", "personal").WithOwnerPersonal(false).WithSpaceKnown(true)},
+			{name: "background in life", own: memrecall.NewSpaceOwnership("life", "life").WithOwnerPersonal(true).WithSpaceKnown(true).WithBackground(true)},
+		}
+		for _, tc := range blocked {
+			t.Run(tc.name, func(t *testing.T) {
+				caller := &fakeRecallCaller{}
+				in := memrecall.NewToolErrorInput(true, wire.MemoryBriefSessionID("sess-err-block-"+tc.name), "cli:git", "fatal_not_a_git_repository", tc.own)
+				reply := memrecall.ExecuteToolErrorRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), in)
+				if reply.Antidote != "" || len(caller.snapshot()) != 0 {
+					t.Fatalf("%s must fail closed with zero calls: reply=%+v calls=%d", tc.name, reply, len(caller.snapshot()))
+				}
+			})
+		}
+	})
+
 	t.Run("timeout fails open with empty reply", func(t *testing.T) {
 		caller := &fakeRecallCaller{
 			handle: func(ctx context.Context, _ string, _ wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {

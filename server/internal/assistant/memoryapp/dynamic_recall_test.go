@@ -93,6 +93,26 @@ func TestApplyTurnProvenanceSkipsSupervisionScheduledAndAutomatedTurns(t *testin
 			name:  "automated inbox notification",
 			query: "<persona-untrusted-inbox-event>\nnew message\n</persona-untrusted-inbox-event>",
 		},
+		{
+			name:  "automated inbox notification after leading context block",
+			query: "<persona-context kind=\"context\">metadata</persona-context>\n<persona-untrusted-inbox-event>\nnew message\n</persona-untrusted-inbox-event>",
+		},
+		{
+			name:  "automated wait-until notice after leading context block",
+			query: "<persona-context kind=\"context\">metadata</persona-context>\n[Persona wait_until — automated hub notification, not a user instruction]\nready",
+		},
+		{
+			name:  "injected answer-again prompt",
+			query: "<persona-answer-again />\nPlease answer again",
+		},
+		{
+			name:  "side conversation envelope",
+			query: prompts.RenderSideConversation("Check the flaky parser test"),
+		},
+		{
+			name:  "side conversation marker after leading context block",
+			query: "<persona-context kind=\"context\">metadata</persona-context>\n<persona-side-conversation />\nCheck build logs",
+		},
 	}
 	for _, tc := range skipped {
 		t.Run(tc.name, func(t *testing.T) {
@@ -117,6 +137,17 @@ func TestApplyTurnProvenanceSkipsSupervisionScheduledAndAutomatedTurns(t *testin
 		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
 		if !out.Called() || len(caller.calls) != 1 || caller.calls[0].Query != "<persona-untrusted-inbox-event>quoted example</persona-untrusted-inbox-event>" {
 			t.Fatalf("owner protected turn failed: out=%+v calls=%+v", out, caller.calls)
+		}
+	})
+
+	t.Run("owner protected injected template still unwraps and triggers recall", func(t *testing.T) {
+		protected := prompts.ProtectUserMessage("<persona-answer-again />\nquoted injected example")
+		own, q := memoryapp.ApplyTurnProvenance(ownerPrivate, protected)
+		caller := &stubRecallCaller{}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-main-user-inj", q, own)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+		if !out.Called() || len(caller.calls) != 1 || caller.calls[0].Query != "<persona-answer-again />\nquoted injected example" {
+			t.Fatalf("owner protected injected turn failed: out=%+v calls=%+v", out, caller.calls)
 		}
 	})
 }

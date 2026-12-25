@@ -101,14 +101,18 @@ func (o SpaceOwnership) WithCrossSpace(v bool) SpaceOwnership    { o.crossSpace 
 func (o SpaceOwnership) WithWorkScope(v bool) SpaceOwnership     { o.workScoped = v; return o }
 func (o SpaceOwnership) WithRole(v string) SpaceOwnership        { o.role = v; return o }
 
+func isLifeOrPersonalTag(v string) bool {
+	return v == "life" || v == "personal"
+}
+
 func isExplicitLifeSpace(space, domain string) bool {
 	if space == "health" || domain == "health" || domain == "work" || domain == "workspace" {
 		return false
 	}
-	if domain == "life" || domain == "personal" {
+	if isLifeOrPersonalTag(domain) {
 		return true
 	}
-	return (space == "life" || space == "personal") && domain == ""
+	return isLifeOrPersonalTag(space) && domain == ""
 }
 
 func (o SpaceOwnership) isVerifiedOwnerLifeSpace() bool {
@@ -194,13 +198,19 @@ func ResolveRecallDomainFor(in SpaceOwnership) (wire.MemoryBriefDomain, bool) {
 	if domain == "work" || domain == "workspace" {
 		return wire.MemoryBriefDomainWork, true
 	}
-	if isExplicitLifeSpace(space, domain) && role != "worker" && role != "background" && !in.workScoped {
-		return wire.MemoryBriefDomainLife, true
+	if isExplicitLifeSpace(space, domain) {
+		if in.isVerifiedOwnerLifeSpace() && !in.workScoped {
+			return wire.MemoryBriefDomainLife, true
+		}
+		if role == "worker" || in.workScoped {
+			return wire.MemoryBriefDomainWork, true
+		}
+		return "", false
 	}
 	if role == "leader" || role == "worker" || in.workScoped {
 		return wire.MemoryBriefDomainWork, true
 	}
-	if space != "" && !isExplicitLifeSpace(space, domain) {
+	if space != "" {
 		return wire.MemoryBriefDomainWork, true
 	}
 	if domain == "" || domain == "general" {
@@ -415,7 +425,7 @@ func recallItemAllowed(it wire.MemoryRecallItem, isOwnerPrivate bool) bool {
 		return false
 	}
 	if !isOwnerPrivate {
-		if dom == "life" || origin == "life" {
+		if isLifeOrPersonalTag(dom) || isLifeOrPersonalTag(origin) {
 			return false
 		}
 		if strings.Contains(strings.ToLower(string(it.SubKind)), "private") {
