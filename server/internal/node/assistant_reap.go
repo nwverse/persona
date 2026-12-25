@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -456,10 +457,11 @@ func (n *Node) reapAssistants(ctx context.Context) {
 	defer prune.Stop()
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
+	var sweeps atomic.Int32 // looks after the lent copies asked for since the running one began
 	for {
 		select {
 		case <-n.codeHandoffs().NextEnd():
-			n.sweepCodeHandoffs(ctx)
+			n.sweepCodeHandoffs(ctx, &sweeps)
 			continue
 		case <-ctx.Done():
 			n.mu.Lock()
@@ -488,18 +490,18 @@ func (n *Node) reapAssistants(ctx context.Context) {
 		n.sweepAssistants()
 		n.sweepAgyIdleCompactions(ctx, n.agyNow())
 		n.sweepCacheWarm(ctx, time.Now())
-		n.sweepCodeHandoffs(ctx)
+		n.sweepCodeHandoffs(ctx, &sweeps)
 	}
 }
 
 // sweepCodeHandoffs looks after the lent copies beside the loop, one look at a time: ending a session can take a while.
-func (n *Node) sweepCodeHandoffs(ctx context.Context) {
-	if n.handoffSweeps.Add(1) > 1 {
+func (n *Node) sweepCodeHandoffs(ctx context.Context, sweeps *atomic.Int32) {
+	if sweeps.Add(1) > 1 {
 		return // the one that runs looks again when it is through
 	}
 	go func() {
-		for asked := int32(0); !n.handoffSweeps.CompareAndSwap(asked, 0); {
-			asked = n.handoffSweeps.Load()
+		for asked := int32(0); !sweeps.CompareAndSwap(asked, 0); {
+			asked = sweeps.Load()
 			n.codeHandoffs().Sweep(ctx)
 		}
 	}()
