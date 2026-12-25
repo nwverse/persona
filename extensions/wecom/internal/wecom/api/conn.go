@@ -257,6 +257,10 @@ func (c *Client) open(ctx context.Context) (*Session, error) {
 	}
 	hc := *c.opt.HTTP
 	hc.Transport = wsCasing{base}
+	// Never follow a redirect on the handshake: the first frame (aibot_subscribe) sends the
+	// BotID and Secret to whatever host the handshake lands on. A 3xx response is returned to
+	// the dialer as-is and fails the handshake. The copy keeps the caller's client untouched.
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	conn, resp, err := websocket.Dial(dctx, c.opt.URL, &websocket.DialOptions{HTTPClient: &hc})
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
