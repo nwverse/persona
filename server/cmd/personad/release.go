@@ -170,6 +170,9 @@ func runRelease(args []string) error {
 			if err := upgrade.VerifyReleaseNotes(intent, m.Notes); err != nil {
 				return err
 			}
+			if err := m.SupersedesMatchesPlan(intent.Supersedes); err != nil {
+				return err
+			}
 		}
 		if err := update.VerifyRelease(context.Background(), *dir, m); err != nil {
 			return err
