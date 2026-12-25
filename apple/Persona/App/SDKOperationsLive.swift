@@ -390,7 +390,8 @@ extension SDKOperations {
         }
 
         /// The main thread is about to wait: after the commit of what the landings and keys changed. The commit (and the
-        /// SwiftUI update before it) is the last landing's of the pass: the earlier ones' work is their own.
+        /// SwiftUI update before it) is written on the last landing of the pass, whole: while the main thread stays busy
+        /// for a few seconds, every landing meanwhile is in that pass, and only their own work (`mainMS`) is theirs.
         private func idle() {
             let now = CACurrentMediaTime()
             if let op = typing, let k = op.pendingKey { op.keys.append((now - k) * 1000); op.pendingKey = nil }

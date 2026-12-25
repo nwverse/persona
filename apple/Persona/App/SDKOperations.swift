@@ -148,7 +148,10 @@ nonisolated enum SDKOperations {
         var start: Date
         /// Its own synchronous work on the main thread, in milliseconds.
         var mainMS: Double
-        /// From its end to the next frame committed, in milliseconds.
+        /// From its end to the main thread's next wait, in milliseconds, for the last landing of a pass only (0 for the
+        /// others). While the main thread stays busy, several landings fall in one pass: this then covers the SwiftUI
+        /// update and the commit for all of them, and whatever else ran before the wait. It is the pass's, not the cost
+        /// of this one landing.
         var renderMS: Double
         var page = "other"
         var bar = false
