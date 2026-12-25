@@ -1289,9 +1289,8 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		clear(a.dailyBackoff)
 		// A manual pause can stop an older unfinished day after midnight. Its
 		// process-local attempt marker must not survive the resume.
-		a.mu.Lock()
+		// a.mu is already held here until the model-route update below.
 		a.tried = slices.DeleteFunc(a.tried, isDailyTriedKey)
-		a.mu.Unlock()
 	}
 	// Model route hot-apply: rebuild an immutable *model.Route sharing persistent routeStats and
 	// swap it atomically via routeRef so in-flight calls finish on their snapshotted route while
