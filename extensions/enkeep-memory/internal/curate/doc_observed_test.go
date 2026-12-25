@@ -544,3 +544,61 @@ func TestFrozenSnapshotResumeCommitsDocObserved(t *testing.T) {
 		t.Errorf("day two read the resumed pickup again (funnel %v)", c.St.S.Funnel["2026-03-11"].Chats)
 	}
 }
+
+// On the pickup path (a document written before the day and stored on the day), a document whose only signal is
+// "mentions" (merely linked in chat) is skipped and logged, while authored, viewed, comment_mentions, mixed signals
+// and signal-free sources are kept; a same-day document with only "mentions" stays on the normal path.
+func TestPickupSkipsMentionsOnlyDocsAndKeepsOthers(t *testing.T) {
+	kb := docKB(
+		docSpec{id: "old-mentions-only", updated: obsOld, seen: obsDay1.Add(time.Hour), signals: []string{"mentions"}, content: "Old doc only linked in chat."},
+		docSpec{id: "old-viewed", updated: obsOld, seen: obsDay1.Add(time.Hour), signals: []string{"viewed"}, content: "Old doc the user viewed."},
+		docSpec{id: "old-authored", updated: obsOld, seen: obsDay1.Add(time.Hour), signals: []string{"authored"}, content: "Old doc the user wrote."},
+		docSpec{id: "old-comment-mention", updated: obsOld, seen: obsDay1.Add(time.Hour), signals: []string{"comment_mentions"}, content: "Old doc with a comment mention."},
+		docSpec{id: "old-mentions-and-viewed", updated: obsOld, seen: obsDay1.Add(time.Hour), signals: []string{"mentions", "viewed"}, content: "Old doc linked and viewed."},
+		docSpec{id: "old-no-signals", updated: obsOld, seen: obsDay1.Add(time.Hour), signals: nil, content: "Old doc from a source without signals."},
+		docSpec{id: "today-mentions-only", updated: obsDay1.Add(2 * time.Hour), signals: []string{"mentions"}, content: "Document updated today and linked in chat."},
+	)
+	var logs []string
+	c := obsCurator(t, kb)
+	c.Log = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	us, err := c.units(context.Background(), "2026-03-10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := unitRefs(us)
+	if _, ok := got["docs/old-mentions-only"]; ok {
+		t.Errorf("mentions-only old pickup was not skipped")
+	}
+	for _, want := range []string{
+		"docs/old-viewed",
+		"docs/old-authored",
+		"docs/old-comment-mention",
+		"docs/old-mentions-and-viewed",
+		"docs/old-no-signals",
+		"docs/today-mentions-only",
+	} {
+		if _, ok := got[want]; !ok {
+			t.Errorf("expected %s to be kept, got %v", want, got)
+		}
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "mentions_only=1") {
+		t.Errorf("skip log missing mentions_only=1: %v", logs)
+	}
+}
+
+// When no model is available and nothing is digested, the daily pass does not commit docobs records so a later run
+// with a model still reads the pickup.
+func TestDailyWithoutModelDoesNotCommitDocObserved(t *testing.T) {
+	ctx := context.Background()
+	spec := docSpec{id: "late-nomodel-doc", updated: obsOld, seen: obsDay1.Add(9 * time.Hour), revision: 1,
+		content: "Notes on the greenhouse vents and the cold frame schedule."}
+	c := obsCurator(t, docKB(spec))
+	c.Model = nil
+	c.Cfg.Mode = "shadow"
+	if _, err := c.RunDaily(ctx, "2026-03-10", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.St.S.Cursors[docObsKey("docs/late-nomodel-doc")]; got != "" {
+		t.Fatalf("no-model pass committed docobs cursor %q", got)
+	}
+}

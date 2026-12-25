@@ -846,7 +846,7 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	var out []Unit
 	refusedSkipped := 0
 	seenRecs := map[string]bool{}
-	pickups, pickupReads, pickupsCapped, pickupsUnchanged := 0, 0, 0, 0
+	pickups, pickupReads, pickupsCapped, pickupsUnchanged, pickupsMentionsOnly := 0, 0, 0, 0, 0
 	for _, e := range entries {
 		kind := e.Kind
 		byDay := kind == "chats" || srcs.DayKind(kind) // read with Day: listed whenever active since the day began
@@ -902,6 +902,10 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			}
 			return nil, refusedSkipped, err
 		}
+		if ok && pickup && kind == "docs" && isMentionsOnlyDoc(u.Meta.Signals) {
+			pickupsMentionsOnly++
+			continue
+		}
 		if ok && fp != "" && u.ObsHash != "" {
 			u.ObsFP = fp
 			if pickup {
@@ -918,8 +922,8 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			out = append(out, u)
 		}
 	}
-	if pickupsUnchanged > 0 || pickupsCapped > 0 {
-		c.logf("read %s: document pickups skipped: unchanged=%d over_cap=%d", day, pickupsUnchanged, pickupsCapped)
+	if pickupsUnchanged > 0 || pickupsCapped > 0 || pickupsMentionsOnly > 0 {
+		c.logf("read %s: document pickups skipped: unchanged=%d over_cap=%d mentions_only=%d", day, pickupsUnchanged, pickupsCapped, pickupsMentionsOnly)
 	}
 	if keep == nil || keep("recordings", "") {
 		extraRecs, err := c.scanRecordingUnitsWithResolutions(ctx, day, keep, seenRecs, resolutions)

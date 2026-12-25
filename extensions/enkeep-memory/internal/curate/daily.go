@@ -1165,7 +1165,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		// Commit source cursors and ActiveDays only after the whole day completed. In particular, the model-down return
 		// above leaves them untouched so a retry rereads everything the model could not summarize.
 		c.collectEnd(day, nUnits)
-		c.commitDocObserved(day, docObserved)
+		if m != nil && !modelDown && dayRead(metered, run) {
+			c.commitDocObserved(day, docObserved)
+		}
 	}
 	if metered != nil {
 		run.Counts["model_calls"] = metered.Calls

@@ -50,6 +50,24 @@ func isDocPickup(kind string, e wire.KBEntry, start time.Time) bool {
 	return slices.Contains(kbsrc.ObservedKinds, kind) && !e.Updated.IsZero() && e.Updated.Before(start)
 }
 
+// isMentionsOnlyDoc says whether a document's signals carry only "mentions" (a link seen in a synced chat message,
+// without authored, viewed, comment_mentions or any other signal). Sources without signals (empty slice) return false
+// so their existing behavior is unchanged.
+func isMentionsOnlyDoc(signals []string) bool {
+	seenMentions := false
+	for _, s := range signals {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "":
+			continue
+		case "mentions":
+			seenMentions = true
+		default:
+			return false
+		}
+	}
+	return seenMentions
+}
+
 // entryFingerprint is what tells that an entry changed since it was last read: its own time and revision, whether and
 // how much body it has. It leaves out when the hub fetched the body, which moves without the document moving.
 func entryFingerprint(e wire.KBEntry) string {
