@@ -134,9 +134,10 @@ type OverviewPriorityItem struct {
 	DeepLink *OverviewDeepLink `json:"deep_link,omitempty"`
 }
 
-// OverviewRecheckAfter is how long an owner decision or verification may wait before the digest marks it Recheck.
-// It matches the web Overview's Needs you revalidation age (web/src/lib/home-needs-you.ts DECISION_REVALIDATE_AGE_MS).
-const OverviewRecheckAfter = 14 * 24 * time.Hour
+// OverviewRecheckAfter is how long an owner decision or verification may wait before the digest and the
+// server freshness projection mark it Recheck. It matches the web Overview's fallback revalidation age
+// (web/src/lib/home-needs-you.ts DECISION_REVALIDATE_AGE_MS).
+const OverviewRecheckAfter = 7 * 24 * time.Hour
 
 // OverviewReason is one stable scoring signal. Code values are a contract: clients map them to localized labels
 // and must ignore codes they do not know. Params is the typed detail set for the code; nil when the signal carries
