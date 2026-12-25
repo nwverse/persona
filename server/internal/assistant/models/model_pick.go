@@ -1626,6 +1626,7 @@ func (c *Component) ModelPickRoutes() {
 		}
 		apierr.WriteJSON(w, map[string]any{"ok": true})
 	})
+	c.compactWindowRoutes()
 }
 
 // ResetConversationPick uses logicalUpdatePick for active segments and releases any pin on the old pick.

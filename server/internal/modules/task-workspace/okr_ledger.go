@@ -514,6 +514,7 @@ func (s *okrStore) board(ctx context.Context, query okrwire.DirectionQuery) (okr
 		return board, nil
 	}
 	board.Cycle = &snapshot
+	board.CollectionBinding = s.boardCollection(ctx, board, pointer)
 	now := s.now().UTC()
 	observations, err := s.loadObservations(ctx, direction, tenure, string(snapshot.Cycle.ID))
 	if err != nil {

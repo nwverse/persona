@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -349,6 +350,13 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		t.Brief = nil // the hub's (planBriefs below), never the tool call's
 		t.Goal, t.OutOfBounds = clip(oneLine(t.Goal), 300), cleanDoneWhen(t.OutOfBounds)
+		var parentBC *proto.BoundaryConstraints
+		if scope != nil {
+			parentBC = s.sessionBoundaryConstraints(ctx, scope.agent.MachineID, scope.agent.SessionID)
+		}
+		if t.BoundaryConstraints, err = gates.ValidatePlanBoundary(t.BoundaryConstraints, parentBC); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 		t.StartedWhy = clip(oneLine(t.StartedWhy), 300)
 		t.EstimateSource, t.EstimateEvidence = "", nil
 		t.EstimateCalibration = true // hub-owned provenance of this tool's dispatch
@@ -429,6 +437,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		fitMachine, fitOK := s.machineByName(ctx, t.Machine)
 		if fitOK && assistantWorkspace(fitMachine, t.Cwd) {
 			return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
+		}
+		if err := s.requireNodeBoundary(fitMachine, t.BoundaryConstraints); fitOK && err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		if err := s.preflightPlacementMachineVerdict(ctx, t, t.Machine, true); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
@@ -1066,6 +1077,7 @@ func samePendingWork(pending, release PlanTask) bool {
 		pending.Launcher == release.Launcher && pending.Model == release.Model && pending.Tier == release.Tier &&
 		pending.Effort == release.Effort && pending.Speed == release.Speed && reflect.DeepEqual(pending.Ultracode, release.Ultracode) &&
 		reflect.DeepEqual(pending.DelegatedReadScopes, release.DelegatedReadScopes) && reflect.DeepEqual(pending.AgyMode, release.AgyMode) &&
+		pending.BoundaryConstraints.Equal(release.BoundaryConstraints) &&
 		slices.Equal(pending.After, release.After) && reflect.DeepEqual(pending.BlockedByPR, release.BlockedByPR) &&
 		reflect.DeepEqual(pending.Workspace, release.Workspace)
 }

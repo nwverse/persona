@@ -1,0 +1,28 @@
+{
+  "description": "Shrink-only baseline of unprotected outbound HTTP client usages in extensions/ non-test Go code. Counts may stay the same or decrease, never increase; files not listed allow 0.",
+  "files": {
+    "extensions/amap/client.go": 1,
+    "extensions/chatgpt-apps/app.go": 1,
+    "extensions/enkeep-memory/internal/hubapi/http.go": 1,
+    "extensions/github/internal/connector/egress.go": 1,
+    "extensions/hackernews/site.go": 1,
+    "extensions/homeassistant/hub.go": 1,
+    "extensions/linuxdo/site.go": 1,
+    "extensions/macro-radar/fetcher.go": 1,
+    "extensions/markets/tencent.go": 1,
+    "extensions/persona-alipan/official.go": 1,
+    "extensions/quickpick/proposer.go": 1,
+    "extensions/relingo/translate.go": 1,
+    "extensions/v2ex/site.go": 1,
+    "extensions/voice/internal/voice/dial.go": 1,
+    "extensions/voice/internal/voice/hub.go": 1,
+    "extensions/voice/internal/voice/tts_pcm.go": 1,
+    "extensions/volc-video/internal/volcvideo/plugin.go": 1,
+    "extensions/weather/client.go": 1,
+    "extensions/wechat/internal/wechat/ilink/client.go": 1,
+    "extensions/wecom/internal/wecom/api/conn.go": 1,
+    "extensions/whatsapp/internal/wa/proxy.go": 1,
+    "extensions/x/internal/connector/egress.go": 1,
+    "extensions/x/internal/x/x.go": 1
+  }
+}

@@ -805,7 +805,7 @@ export class DemoRepository extends HubRepository {
     reviewAgent['context_window'] = 200000;
     reviewAgent['state_since'] = new Date(Date.now() - 12 * 60000).toISOString();
     reviewAgent['deadline'] = new Date(Date.now() + 42 * 60000).toISOString();
-    reviewAgent['prompt_cache'] = demoRecord(['cache_read', 'cache_write', 'in', 'hit_rate', 'expires_at'], [54000, 3200, 6800, 0.89, new Date(Date.now() + 240000).toISOString()]);
+    reviewAgent['usage'] = demoRecord(['cache_read', 'cache_write', 'in'], [54000, 3200, 6800]);
     this.demoSegmentsEnabled = true;
     this.demoConversationEpochs = new Map();
     this.demoSwitchOperations = new Map();
@@ -6196,7 +6196,7 @@ export class DemoRepository extends HubRepository {
     );
     if (Wire.has(record, 'context_tokens')) info['context_tokens'] = record['context_tokens'];
     if (Wire.has(record, 'context_window')) info['context_window'] = record['context_window'];
-    if (Wire.has(record, 'prompt_cache')) info['prompt_cache'] = cloneRecord(Wire.object(record, 'prompt_cache'));
+    if (Wire.has(record, 'usage')) info['usage'] = cloneRecord(Wire.object(record, 'usage'));
     if (Wire.has(record, 'swarm')) info['swarm'] = cloneRecord(Wire.object(record, 'swarm'));
     return info;
   }

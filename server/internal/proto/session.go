@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -712,9 +713,15 @@ const (
 	CodeAgyMCPUnavailable = "agy_mcp_unavailable"
 	// CodeAgyChannelRequired: an Antigravity conversation made on an account or sign-in this computer no longer uses
 	// (native Antigravity switched between OAuth and an API key, #36259) refused the message. Nothing ran, and every
-	// later message is refused the same way. Data says delivered "none", retryable false and a reason
-	// ("sign_in_changed" or "channel_missing") (#36759).
+	// later message is refused the same way until the owner explicitly migrates the conversation or continues in a new
+	// one. Data says delivered "none", retryable false and a reason ("sign_in_changed" or "channel_missing") (#36759).
 	CodeAgyChannelRequired = "channel_required"
+	// CodeAgyChannelMismatch: an Antigravity request supplied a channel, profile, or native sign-in migration target
+	// that does not match the conversation's owner or the computer's current native sign-in (#36259). Nothing ran.
+	CodeAgyChannelMismatch = "channel_mismatch"
+	// Native Antigravity authentication modes reported by the companion and confirmed on explicit sign-in migration (#36259).
+	AgyAuthModeOAuth        = "oauth"
+	AgyAuthModeGeminiAPIKey = "gemini-api-key"
 	// CodeWorkspaceStartInFlight: another exclusive task start is already running for the same workspace directory
 	// on this computer (#21106). Nothing ran.
 	CodeWorkspaceStartInFlight = "workspace_start_in_flight"
@@ -722,6 +729,19 @@ const (
 	// this computer (#21106). Nothing ran.
 	CodeWorkspaceSessionActive = "workspace_session_active"
 )
+
+// CanonicalAgyNativeAuthMode validates and canonicalizes a native Antigravity sign-in mode
+// (`oauth` or `gemini-api-key`) for explicit sign-in migration controls (#36259).
+func CanonicalAgyNativeAuthMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case AgyAuthModeOAuth:
+		return AgyAuthModeOAuth, true
+	case AgyAuthModeGeminiAPIKey:
+		return AgyAuthModeGeminiAPIKey, true
+	default:
+		return "", false
+	}
+}
 
 // Codes session.modes refuses with (node/modes.go), the text in the request's language (apierr.Call). 409.
 const (

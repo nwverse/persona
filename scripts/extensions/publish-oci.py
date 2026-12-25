@@ -178,6 +178,33 @@ def archive_manifest(data, extension_id):
     return scan_archive(data, extension_id)[0]
 
 
+def normalized_runtime(manifest):
+    """Runtime comparison view that omits the rebuilt Deno bundle digest.
+
+    An automatic version override inlines the new version into the source bundle, so its digest is a
+    build output rather than the tracked reference-bundle digest. check_archive still verifies the
+    shipped bytes against the archive manifest's own digest; only equality with the catalog manifest
+    relaxes this one derived field.
+    """
+    runtime = manifest.get("runtime") if isinstance(manifest, dict) else None
+    if not isinstance(runtime, dict):
+        return runtime
+    source = runtime.get("source")
+    if not isinstance(source, dict) or "sha256" not in source:
+        return runtime
+    normalized = dict(runtime)
+    normalized["source"] = {key: value for key, value in source.items() if key != "sha256"}
+    return normalized
+
+
+def normalized_manifest(manifest):
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("runtime"), dict):
+        return manifest
+    result = dict(manifest)
+    result["runtime"] = normalized_runtime(manifest)
+    return result
+
+
 def check_archive(data, expected, strict=False, platform="any"):
     actual, files, saved = scan_archive(data, expected["id"])
     gates = {a["gate"] for m in (actual, expected) for a in m.get("contributes", {}).get("assistant", []) if a.get("gate")}
@@ -187,14 +214,14 @@ def check_archive(data, expected, strict=False, platform="any"):
         _, _, saved = scan_archive(data, expected["id"], capture=gates)
     if actual.get("id") != expected["id"] or actual.get("version") != expected["version"]:
         raise ValueError("archive extension identity differs from catalog")
-    if strict and actual != expected:
+    if strict and normalized_manifest(actual) != normalized_manifest(expected):
         raise ValueError("new-version archive manifest differs from source")
     commands = expected.get("runtime", {}).get("command", {})
     if not isinstance(commands, (dict, str)):
         raise ValueError("archive runtime command is not a string or platform map")
     if actual.get("runtime", {}).get("command", {}) != commands:
         raise ValueError("archive runtime platform mapping differs from catalog")
-    if actual.get("runtime", {}) != expected.get("runtime", {}):
+    if normalized_runtime(actual) != normalized_runtime(expected):
         raise ValueError("archive source runtime differs from catalog")
     oci.version_tag(expected["version"], platform)
     if isinstance(commands, dict) and commands and platform != "any" and platform not in commands:
@@ -254,7 +281,10 @@ def check_archive(data, expected, strict=False, platform="any"):
             if len(matching) != 1:
                 raise ValueError("archive gate script is not in a unique declared skill")
             required(posixpath.dirname(matching[0]) + "/" + script)
-    return sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
+    actual_normalized = normalized_manifest(actual)
+    expected_normalized = normalized_manifest(expected)
+    return sorted(k for k in actual_normalized.keys() | expected_normalized.keys()
+                  if actual_normalized.get(k) != expected_normalized.get(k))
 
 
 def check_entry_archive(data, entry, strict=False, platform="any"):
@@ -345,12 +375,14 @@ def source_inventory():
 
 
 def change_ids_for(body, head_sha):
-    """Publishable extension ids changed since the signed catalog's source commit, or None without history."""
-    generation = body.get("generation")
-    previous_source = generation.get("source_commit", "") if isinstance(generation, dict) else ""
-    if not head_sha or not re.fullmatch(r"[0-9a-f]{40}", previous_source):
+    """Publishable ids changed since the signed catalog, honoring each extension's deferred baseline.
+
+    Returns None when git history is unavailable or the head is not a trusted full SHA.
+    """
+    generation = body.get("generation") if isinstance(body.get("generation"), dict) else {}
+    if not head_sha or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
         return None
-    return index.publishable_changed_ids(previous_source, head_sha)
+    return index.effective_changed_ids(generation, head_sha)
 
 
 def resolve_plan(body, mode, head_sha=None):
@@ -648,6 +680,7 @@ def generate_payload(plan, catalog_path, head_sha, registry_factory=oci.Registry
     inventory = source_inventory()
     present = {e["manifest"]["id"] for e in inventory}
     prior = {e["manifest"]["id"]: e for e in body["extensions"]}
+    prior_generation = body.get("generation") if isinstance(body.get("generation"), dict) else {}
     merged = {extension_id: entry for extension_id, entry in prior.items()
               if plan["mode"] == "bootstrap" or extension_id in present}
     updated_ids = set()
@@ -657,6 +690,11 @@ def generate_payload(plan, catalog_path, head_sha, registry_factory=oci.Registry
         merged[extension_id] = (published_entry(entry, prior.get(extension_id)) if plan["mode"] == "versions"
                                 else copy.deepcopy(entry))
     body["extensions"] = [merged[k] for k in sorted(merged)]
+    # Record only the extensions that failed this run, inheriting their earliest baseline so advancing
+    # source_commit cannot drop the retry window. Healthy releases omit the field entirely.
+    failed_ids = {item["id"] for item in plan.get("failed_extensions", [])}
+    deferred = (catalog.build_deferred_extensions(failed_ids, prior, prior_generation)
+                if plan["mode"] == "versions" else {})
     # Icons are tied to the trusted source SHA, never a mutable branch or tag.
     for entry in body["extensions"]:
         if "icon" in entry:
@@ -671,9 +709,12 @@ def generate_payload(plan, catalog_path, head_sha, registry_factory=oci.Registry
         if any("downloads" not in entry for entry in body["extensions"]):
             raise ValueError("new package requires a fresh downloads snapshot")
         body["extensions"].sort(key=lambda e: (-e["downloads"], e["manifest"]["id"]))
-    body["generation"] = {"repository": SOURCE_REPOSITORY, "repository_id": SOURCE_REPOSITORY_ID,
-                          "base_catalog_hash": oci.digest(original), "source_commit": head_sha,
-                          "source_inventory_hash": catalog.inventory_hash(inventory), "mode": plan["mode"]}
+    generation = {"repository": SOURCE_REPOSITORY, "repository_id": SOURCE_REPOSITORY_ID,
+                 "base_catalog_hash": oci.digest(original), "source_commit": head_sha,
+                 "source_inventory_hash": catalog.inventory_hash(inventory), "mode": plan["mode"]}
+    if deferred:
+        generation[catalog.DEFERRED_EXTENSIONS_FIELD] = deferred
+    body["generation"] = generation
     # Source-owned marketplace translations (catalog-l10n.json) embed into the current release slot;
     # the signed baseline compatibility release above is preserved verbatim by published_entry.
     if l10n_registry is not None:

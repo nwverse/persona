@@ -8,7 +8,6 @@ import PersonaWire
 public struct AppleShellPlacements: Equatable, Sendable {
     public let scope: AppleUIPlacementScope
     public let header: UIPlacementProjection?
-    public let chrome: UIPlacementProjection?
     public let messages: UIPlacementProjection?
     public let composer: UIPlacementProjection?
     public let sidebar: UIPlacementProjection?
@@ -18,7 +17,6 @@ public struct AppleShellPlacements: Equatable, Sendable {
     public init(
         scope: AppleUIPlacementScope,
         header: UIPlacementProjection? = nil,
-        chrome: UIPlacementProjection? = nil,
         messages: UIPlacementProjection? = nil,
         composer: UIPlacementProjection? = nil,
         sidebar: UIPlacementProjection? = nil,
@@ -27,7 +25,6 @@ public struct AppleShellPlacements: Equatable, Sendable {
     ) {
         self.scope = scope
         self.header = header
-        self.chrome = chrome
         self.messages = messages
         self.composer = composer
         self.sidebar = sidebar
@@ -41,7 +38,7 @@ public struct AppleShellPlacements: Equatable, Sendable {
         UIPlacementReader(
             scope: scope,
             region: ConversationHeaderPlacement.region,
-            additionalRegions: [MessageProcessBlock.registration(on: scope), ConversationChromePlacement.region]
+            additionalRegions: [MessageProcessBlock.registration(on: scope)]
                 + (scope == .mac ? [] : [MessageFooterPlacement.region, ComposerActionPlacement.region, AgyAccountsPlacement.region])
                 + (scope == .iPhone ? [PhoneTabPlacement.region] : [])
                 + SecondaryPlacementRegion.registrations(on: scope)
@@ -114,13 +111,6 @@ public struct AppleShellPlacements: Equatable, Sendable {
                 case .overview, .newChat, .share, .knowledge: false
                 }
             }
-    }
-
-    // MARK: - Conversation Chrome
-
-    /// Whether the idle prompt-cache expiry banner may render above an Agent's composer.
-    public var showsPromptCacheNotice: Bool {
-        ConversationChromePlacement.promptCacheNotice.shows(in: chrome)
     }
 
     // MARK: - Sidebar & Phone Navigation

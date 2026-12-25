@@ -281,6 +281,9 @@ final class FileAttachments {
 
     /// The files on the machine, in the order picked: what the message carries.
     var ready: [AttachedFile] { items.compactMap(\.file) }
+    var readyItems: [(id: UUID, file: AttachedFile)] {
+        items.compactMap { item in item.file.map { (item.id, $0) } }
+    }
     /// One still on its way: the message waits for it.
     var busy: Bool { items.contains { $0.step == .waiting || $0.step == .uploading } }
 
@@ -344,6 +347,13 @@ final class FileAttachments {
     func sent() {
         for item in items where item.file != nil { drop(item.id) }
         items.removeAll { $0.file != nil }
+    }
+
+    /// Removes only the ready files captured in a completed send snapshot; failed or newly added items stay.
+    func sent(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        for item in items where ids.contains(item.id) && item.file != nil { drop(item.id) }
+        items.removeAll { ids.contains($0.id) && $0.file != nil }
     }
 
     /// Files already on the machine, ready cards again (a queued message taken back to edit, #3022), as many as fit;

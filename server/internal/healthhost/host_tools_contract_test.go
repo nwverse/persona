@@ -9,10 +9,13 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 )
 
-// TestDeviceToolNamesMatchManifestAndOwnerData pins the three static copies of the host-managed tool set together:
-// the Go offer the assistant wires into extmgr HostTools, the names the extension manifest declares for older managers,
-// and the Python hub-tools ownership data the extension CI checks against the hub's reserved families.
-func TestDeviceToolNamesMatchManifestAndOwnerData(t *testing.T) {
+// TestDeviceToolNamesMatchOwnerData pins the host-owned tool set between the Go
+// offer the assistant wires into extmgr HostTools and the Python hub-tools
+// ownership data the extension CI checks against the hub's reserved families.
+// The extension manifest deliberately does not declare the names: a
+// declaration conflicts on hubs without the owner exemption and exposes
+// per-tool switches the host offer does not own.
+func TestDeviceToolNamesMatchOwnerData(t *testing.T) {
 	want := slices.Clone(DeviceToolNames())
 	slices.Sort(want)
 
@@ -25,9 +28,8 @@ func TestDeviceToolNamesMatchManifestAndOwnerData(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifestTools := manifest.Items("mcp_tools")
-	slices.Sort(manifestTools)
-	if !slices.Equal(manifestTools, want) {
-		t.Fatalf("manifest mcp_tools = %v, want the host offer %v", manifestTools, want)
+	if len(manifestTools) != 0 {
+		t.Fatalf("manifest mcp_tools = %v, want no host-managed declarations; they are served by HostTools", manifestTools)
 	}
 
 	ownerRaw, err := os.ReadFile("../../../scripts/extensions/hub-host-tools.json")

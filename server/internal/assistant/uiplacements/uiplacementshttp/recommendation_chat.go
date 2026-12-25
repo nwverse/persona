@@ -140,7 +140,9 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.goal-bar", pinned),
 				web("core/conversation.running-status-bar", pinned),
 				web("core/conversation.queue-strip", pinned),
-				hostedPlacement("core/conversation.prompt-cache-notice", hidden, "web", "harmony", "ios", "macos"),
+				// The question outline pinned above the main and direction conversations (#38708): opt-in, and drawn
+				// only while the browser's Labs switch is on too, so an upgrade shows nothing new.
+				web("core/conversation.question-outline", hidden),
 			},
 		},
 		{
@@ -160,6 +162,14 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			Scope: "global", RegionID: "core/conversation.rewind",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/conversation.rewind-turn", hidden),
+			},
+		},
+		{
+			// Per-conversation auto-compact window controls inside SessionInsightsPopover (#41052).
+			Scope: "global", RegionID: "core/conversation.compact-window",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.compact-window-override", hidden),
+				web("core/conversation.compact-window-apply-global", hidden),
 			},
 		},
 		{

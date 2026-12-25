@@ -281,6 +281,9 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	if err != nil {
 		return proto.UndeliveredMessage{}, err
 	}
+	if !p.Human {
+		delete(params, "migrate_auth_mode")
+	}
 	lang := c.host.AppLang(ctx, p.Lang)
 	now := time.Now().UTC()
 	b := &c.undelivered
@@ -410,6 +413,7 @@ func (c *Component) KeepRefused(ctx context.Context, machine string, params json
 			return err
 		}
 	}
+	delete(kept, "migrate_auth_mode")
 	from := string(m.ClientMsgID)
 	owners := !m.Supervision && m.OnceID == "" && from != "" && !cardpolicy.IsHubDispatchedClientMsgID(from) && !strings.HasPrefix(from, proto.SegmentOnceIDPrefix)
 	lang := c.host.AppLang(ctx, "")
@@ -1185,8 +1189,22 @@ func (c *Component) deliverKept(ctx context.Context, k KeptMessage) (doubt bool,
 	if err != nil {
 		return false, "", errors.Join(errKeptCredentialCheck, err)
 	}
+	keptParams := maps.Clone(k.Params)
+	if !k.Human {
+		delete(keptParams, "migrate_auth_mode")
+	} else if rawMode, exists := keptParams["migrate_auth_mode"]; exists {
+		if s, ok := rawMode.(string); ok {
+			if mode, valid := proto.CanonicalAgyNativeAuthMode(s); valid {
+				keptParams["migrate_auth_mode"] = mode
+			} else {
+				delete(keptParams, "migrate_auth_mode")
+			}
+		} else {
+			delete(keptParams, "migrate_auth_mode")
+		}
+	}
 	params, err := c.host.MessageParams(withLauncherNoteDiscarded(sctx), assistantwire.SendParams{MachineID: k.Machine, SessionID: k.Session,
-		Params: maps.Clone(k.Params), Lang: k.Lang, Human: k.Human, OriginDeviceID: k.OriginDeviceID}, true)
+		Params: keptParams, Lang: k.Lang, Human: k.Human, OriginDeviceID: k.OriginDeviceID}, true)
 	if err != nil {
 		return false, "", err // nothing was sent
 	}

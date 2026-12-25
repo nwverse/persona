@@ -180,15 +180,21 @@ class PublishPolicyTests(unittest.TestCase):
 
     def test_packages_job_fetches_prior_commit_and_reports_skipped_extensions(self):
         packages = job(self.text, "packages")
-        self.assertIn("Fetch last published source commit for change detection", packages)
-        self.assertIn('git fetch --no-tags --filter=blob:none origin "$prev_sha"', packages)
+        self.assertIn(
+            "Fetch last published source commit and deferred baselines for change detection",
+            packages)
+        self.assertIn('generation.get("deferred_extensions", {})', packages)
+        self.assertIn('git fetch --no-tags --filter=blob:none origin "$sha"', packages)
         self.assertIn("publish-oci.py report", packages)
         # The packages summary is warn-only: a partial failure must still allow the catalog phase.
         self.assertNotIn("--fail", packages.split("publish-oci.py report", 1)[1].split("\n", 2)[0])
 
     def test_anonymous_job_recomputes_plan_and_fails_only_after_catalog_sync(self):
         anonymous = job(self.text, "anonymous")
-        self.assertIn("Fetch last published source commit for plan recomputation", anonymous)
+        self.assertIn(
+            "Fetch last published source commit and deferred baselines for plan recomputation",
+            anonymous)
+        self.assertIn('generation.get("deferred_extensions", {})', anonymous)
         mirror = anonymous.split("Mirror signed catalog", 1)[1]
         final_report = mirror.split("Fail after catalog sync if any extension was skipped", 1)[1]
         self.assertIn("publish-oci.py report --plan \"$PLAN_PATH\" --fail", final_report)

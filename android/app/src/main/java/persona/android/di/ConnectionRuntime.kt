@@ -526,9 +526,17 @@ class ConnectionRuntime @Inject constructor(application: Application) : HubConne
                 current.value = null
                 app.showHub(null)
             }
-            // Reject late recovery writes from the removed groups before their runtimes close.
+            // Retire the closing runtimes' recovery ownership before they close. A group can reopen with the same
+            // persistent storage scope (its home hub changed); that scope must stay eligible for the new runtime, so
+            // only a scope absent from the new document (and not waiting in a group move) is permanently erased.
+            val retainedStoragePaths = (document.groups.map { it.storage.path } +
+                document.moves.map { it.storage.path }).toSet()
             leaving.map { it.data?.scope }.filterNotNull().distinct().forEach { scope ->
-                PhoneControlAccessibilityRecovery.onPairingClosed(app, scope)
+                PhoneControlAccessibilityRecovery.onPairingClosed(
+                    app,
+                    scope,
+                    storageRetained = scope.path in retainedStoragePaths,
+                )
             }
             leaving.forEach { beforeClose(it) }
             leaving.forEach { closeLocked(it) }

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
+	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/models/fallback"
 	"github.com/nwverse/persona/server/internal/assistant/models/staleread"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -216,6 +217,10 @@ type SettingsView struct {
 	limitFallbacks []string
 
 	collaborationRoles bool
+	// mainCompactWindow is the resolved global assistant.main_compact_window when supplied by the host.
+	mainCompactWindow *int
+	// compactTracked reports whether (machine, sid) inherits the global assistant.main_compact_window.
+	compactTracked func(machine, sid string) bool
 }
 
 // NewSettingsView is the settings the models read: the assistant's own computer, the main conversation and the
@@ -223,6 +228,32 @@ type SettingsView struct {
 func NewSettingsView(machineID, main, mainRouteMachine, launcher, defaultPermissionMode string, limitFallbacks []string, collaborationRoles bool) SettingsView {
 	return SettingsView{machineID: machineID, main: main, mainRouteMachine: mainRouteMachine, launcher: launcher,
 		defaultPermissionMode: defaultPermissionMode, limitFallbacks: limitFallbacks, collaborationRoles: collaborationRoles}
+}
+
+// WithMainCompactWindow returns a copy of v carrying the global assistant.main_compact_window value.
+func (v SettingsView) WithMainCompactWindow(w int) SettingsView {
+	v.mainCompactWindow = &w
+	return v
+}
+
+// MainCompactWindow returns the global assistant.main_compact_window in effect (defaulting to maincompact.DefaultWindow).
+func (v SettingsView) MainCompactWindow() int {
+	return maincompact.GlobalWindow(v.mainCompactWindow)
+}
+
+// WithCompactTracked returns a copy of v carrying a predicate reporting whether (machine, sid)
+// inherits the global assistant.main_compact_window setting (main, leader, pinned, or public space).
+func (v SettingsView) WithCompactTracked(tracked func(machine, sid string) bool) SettingsView {
+	v.compactTracked = tracked
+	return v
+}
+
+// CompactTracked reports whether (machine, sid) inherits the global assistant.main_compact_window.
+func (v SettingsView) CompactTracked(machine, sid string) bool {
+	if v.compactTracked != nil {
+		return v.compactTracked(machine, sid)
+	}
+	return sid != "" && v.main != "" && v.main == sid && (machine == "" || v.mainRouteMachine == "" || v.mainRouteMachine == machine)
 }
 
 // The purposes the rest of the assistant runs its models under, declared with the list that names them.

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -243,5 +244,141 @@ func TestHostDedupeDispatchGateRejectsUnauthorizedScope(t *testing.T) {
 	res, handled = h.CallTool(agentCtx, "server", "conv-agent", healthhost.TellListTool, nil, false)
 	if handled && !res.IsError {
 		t.Fatalf("coding agent must not reach the host tool: handled=%v %+v", handled, res)
+	}
+}
+
+// A contribution switched off in the extension details must remove the
+// host-managed offer as well: the HostTools walk reads the live record, not the
+// effective manifest, so it has to honor DisabledContributions explicitly.
+func TestHostToolsHonorDisabledContributionSwitch(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	hostDecls := func(extensionID string) []HostToolDecl {
+		if extensionID != healthhost.ProviderID {
+			return nil
+		}
+		out := make([]HostToolDecl, 0, len(healthhost.DeviceToolNames()))
+		for _, name := range healthhost.DeviceToolNames() {
+			access := wire.MCPToolAccessRead
+			if healthhost.DeviceWriteTool(name) {
+				access = wire.MCPToolAccessWrite
+			}
+			out = append(out, HostToolDecl{ID: hostmodule.HostToolID(name), Access: access})
+		}
+		return out
+	}
+	h.opts.HostTools = hostDecls
+	h.opts.HostSpaceBound = func(extensionID, toolID string) bool {
+		return extensionID == healthhost.ProviderID &&
+			slices.Contains(healthhost.DeviceToolNames(), toolID)
+	}
+	h.opts.HostSpaceAdmit = func(context.Context, string, string, exttools.SpaceCall, exttools.SpaceBinding) bool {
+		return true
+	}
+
+	dir := declarativePackage(t, healthManifestWithTools(runtime.GOOS+"-"+runtime.GOARCH))
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := fmt.Sprintf("#!/bin/sh\nPERSONA_TEST_PLUGIN=mcptools exec %q \"$@\"\n", self)
+	if err := os.WriteFile(filepath.Join(dir, "mcptest"), []byte(launcher), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installForTest(t, h, dir)
+	waitLong(t, "health extension registered", func() bool {
+		hp := h.extensions.get(healthhost.ProviderID)
+		return hp != nil && hp.proc != nil
+	})
+
+	if known, _ := h.ToolAccess(healthhost.TellListTool); !known {
+		t.Fatal("host tool must be offered before the contribution switch is turned off")
+	}
+
+	mux := h.routes()
+	token := h.cfg.Token
+	path := "/api/v1/extensions/" + healthhost.ProviderID +
+		"/-/contributions/mcp_tools/" + healthhost.TellListTool
+	if code, out := call(t, mux, "PUT", path, token, `{"enabled":false}`); code != 200 {
+		t.Fatalf("disable contribution: code=%d out=%v", code, out)
+	}
+
+	if known, _ := h.ToolAccess(healthhost.TellListTool); known {
+		t.Fatal("disabled host contribution must not be offered")
+	}
+	if _, ok := h.ToolOffers()[healthhost.TellListTool]; ok {
+		t.Fatal("ToolOffers still contains the disabled host tool")
+	}
+	for _, tool := range h.offeredTools(t.Context()) {
+		if string(tool.item.ID) == healthhost.TellListTool {
+			t.Fatalf("offeredTools still emits %s: %+v", healthhost.TellListTool, tool)
+		}
+	}
+	if known, _ := h.ToolAccess(healthhost.DeviceQueryTool); !known {
+		t.Fatal("the other device tools must stay offered")
+	}
+
+	provider := h.extensions.reg.SnapshotExact(healthhost.ProviderID)
+	scope := db.ExtensionInstallationScope(provider.Record.StorageKey(), provider.Record.InstalledAt)
+	binding := exttools.NewSpaceBinding(identity.SpaceHealth, identity.SpaceHealth, provider.Record.ID, scope)
+	healthCtx := connector.WithSpaceToolCallScope(
+		t.Context(), true, identity.SpaceHealth, true, false, "conv-health", binding)
+	if res, handled := h.CallTool(healthCtx, "server", "conv-health", healthhost.TellListTool, nil, true); handled {
+		t.Fatalf("disabled host tool must not resolve or execute: result=%+v", res)
+	}
+
+	if code, out := call(t, mux, "PUT", path, token, `{"enabled":true}`); code != 200 {
+		t.Fatalf("enable contribution: code=%d out=%v", code, out)
+	}
+	if known, _ := h.ToolAccess(healthhost.TellListTool); !known {
+		t.Fatal("re-enabled host contribution must be offered again")
+	}
+}
+
+// TestHostContributionEnabledOnlyHonorsDeclaredItems covers the 0.1.0 -> 0.1.1 upgrade regression: a stored
+// mcp_tools/<name> disable key suppresses the host offer only while the installed full manifest still declares that
+// item. Once the upgraded manifest drops the item, the stale key has no effect (docs/extensions/extensions.md,
+// "Turning contributions on and off").
+func TestHostContributionEnabledOnlyHonorsDeclaredItems(t *testing.T) {
+	name := healthhost.DeviceToolNames()[0]
+	key := extension.ContributionKey(mcpToolsPoint, name)
+
+	declared, err := extension.Parse([]byte(healthManifestWithTools(runtime.GOOS + "-" + runtime.GOARCH)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(declared.Items(mcpToolsPoint), name) {
+		t.Fatalf("test manifest must declare %s", name)
+	}
+
+	disabled := &extension.Extension{
+		Record: extension.Record{DisabledContributions: []string{key}},
+		Full:   declared,
+	}
+	if hostContributionEnabled(disabled, name) {
+		t.Fatal("a declared mcp_tools item carrying a stored disable key must be suppressed")
+	}
+
+	enabled := &extension.Extension{Full: declared}
+	if !hostContributionEnabled(enabled, name) {
+		t.Fatal("a declared mcp_tools item without a disable key must stay offered")
+	}
+
+	raw, err := os.ReadFile("../../../extensions/health/persona-extension.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := extension.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(upgraded.Items(mcpToolsPoint), name) {
+		t.Fatalf("the published Health manifest must no longer declare %s", name)
+	}
+	staleKey := &extension.Extension{
+		Record: extension.Record{DisabledContributions: []string{key}},
+		Full:   upgraded,
+	}
+	if !hostContributionEnabled(staleKey, name) {
+		t.Fatal("a disable key for an mcp_tools item removed by the upgrade must have no effect")
 	}
 }

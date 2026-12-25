@@ -39,6 +39,7 @@ vi.mock("./edge-auth", async (actual) => ({ ...(await actual<typeof import("./ed
 vi.mock("../ui/atoms", async (actual) => ({ ...(await actual<typeof import("../ui/atoms")>()), toast: vi.fn() }));
 
 import { acceptOutgoing, arrived, canRecoverEdgeAuthToDraft, checkOutbox, conversationSwitching, degradePendingToUnconfirmed, entryReason, FAILED_RETENTION_MS, failureText, forgetOutgoing, askPersona, discardOutbox, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, notePendingHandoff, noteSent, noteWritten, outboxMessage, outboxWhileLoading, placeFailed, pruneOutboxBefore, queueToSession, registerOutboxRecheck, resetOutboxClaimsForTests, resetRestoredForTests, restoreOutbox, retryCompactionWaiters, retryOutbox, retryOutboxEntry, sendToSession, waitsForCompaction, settle, settleOutbox, SENT_GRACE_MS, startOutboxRechecks, type OutboxEntry } from "./outbox";
+import { normalizeWords } from "./echo";
 import { resendOutbox } from "./outbox-receipts";
 import { askPersona as askPersonaLoaded, askPersonaOfWithContext } from "./ask-persona";
 import { beginMessageSend, messageFeedback, resetMessageFeedback } from "./message-send";
@@ -788,7 +789,7 @@ describe("automatic delivery checks", () => {
 
   // The terminal runner types a picture as "[Image attached: <path>]" before the words, so the transcript has no image item.
   const typedPicture = (id: string, ts: string) =>
-    ({ id, text: "[Image attached: /tmp/example/image-1-1.png]\n\nIs the example report ready", images: [], ts });
+    ({ id, text: "[Image attached: /tmp/persona-tui-1/image-1-1.png]\n\nIs the example report ready", images: [], ts });
 
   it("recognises a sent picture the terminal typed as a path", () => {
     const at = Date.now();
@@ -796,6 +797,23 @@ describe("automatic delivery checks", () => {
     expect(arrived(sent, [typedPicture("line-1", new Date(at + 1000).toISOString())])).toBe(true);
     // two pictures sent, one typed: not its copy
     expect(arrived({ ...sent, images: [...sent.images, ...sent.images] }, [typedPicture("line-1", new Date(at + 1000).toISOString())])).toBe(false);
+  });
+
+  it.each(["png", "jpg", "jpeg", "gif", "webp"])("takes the terminal's own %s marker for a picture and not for words", (ext) => {
+    const text = `[Image attached: /tmp/persona-tui-42/image-3-0.${ext}]`;
+    const at = Date.now();
+    expect(normalizeWords(`${text}\n\nReady`)).toBe("Ready");
+    expect(arrived({ id: "pic", text: "", images: [{ mime: "image/png", data: "AAAA" }], at }, [{ id: "line-1", text, images: [], ts: new Date(at + 1000).toISOString() }])).toBe(true);
+  });
+
+  it("keeps the words of a picture note a person typed", () => {
+    const at = Date.now(), ts = new Date(at + 1000).toISOString();
+    const note = "[Image attached: the sales chart]";
+    expect(arrived({ id: "note", text: note, images: [], at }, [{ id: "line-1", text: note, images: [], ts }])).toBe(true);
+    // nor is it the picture of another message
+    const picture = { id: "pic", text: "Is the example report ready", images: [{ mime: "image/png", data: "AAAA" }], at };
+    expect(arrived(picture, [{ id: "line-1", text: `${note}\n\n${picture.text}`, images: [], ts }])).toBe(false);
+    expect(arrived({ ...picture, text: "" }, [{ id: "line-1", text: note, images: [], ts }])).toBe(false);
   });
 
   // The hub stamps every receipt with one clock (client_ops.created_at), whatever the computers' clocks say.
@@ -859,7 +877,62 @@ describe("automatic delivery checks", () => {
     expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.cancelled"));
     hubHello();
     await vi.advanceTimersByTimeAsync(250);
-    expect(fetcher).toHaveBeenCalledOnce(); // that answer is final
+    expect(outbox()["m/a"]).toHaveLength(1);
+    expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.cancelled"));
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetcher).toHaveBeenCalledTimes(2); // once more on the signal, and no polling
+  });
+
+  it.each([["a reconnect", () => hubHello()], ["focus", () => { browser.dispatchEvent(new Event("focus")); }], ["the end of the turn", () => {
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = { m: [{ session_id: "a", state: "idle", status: "idle" }] };
+    storeEvents.changes.forEach((listener) => listener());
+  }]])("lets go of a cancelled message at %s once it turned out read", async (_name, wake) => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = { m: [{ session_id: "a", state: "working", status: "working" }] };
+    const all = { [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "cancelled" }) };
+    receipts(all);
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"][0]).toMatchObject({ cancelled: true });
+    storeEvents.changes.forEach((listener) => listener());
+    all[first] = stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "read" });
+    wake();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"]).toBeUndefined();
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = {};
+  });
+
+  it("asks about a cancelled message once more after its late read can no longer come, and then stops", async () => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    const all = { [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "cancelled" }) };
+    const fetcher = receipts(all);
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(at + 26 * 60 * 60_000);
+    fetcher.mockResolvedValueOnce(response(null, 502)); // no answer settles nothing
+    for (const calls of [2, 3, 3, 3]) {
+      hubHello();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fetcher).toHaveBeenCalledTimes(calls);
+    }
+    expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.cancelled"));
+  });
+
+  it("finds a read that came while nothing asked, after the time for late reads", async () => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    const all = { [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "cancelled" }) };
+    receipts(all);
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.setSystemTime(at + 30 * 60 * 60_000);
+    all[first] = stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "read" });
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"]).toBeUndefined();
   });
 
   it.each([["focus", () => { browser.dispatchEvent(new Event("focus")); }], ["the end of the turn", () => {

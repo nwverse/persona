@@ -3,6 +3,7 @@ import json
 import os
 from collections import Counter
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -965,23 +966,31 @@ function projectTurnDisplay(opts) {
         chrome_p, web_p = guard.CHROME, guard.parity.WEB
         chrome = (ROOT / chrome_p).read_text(encoding="utf-8")
         web = (ROOT / web_p).read_text(encoding="utf-8")
-        chrome = chrome.replace(
+
+        def insert(text, anchor, replacement):
+            # Every anchor must still match the real file, so the fixture never silently stops adding the banner.
+            self.assertEqual(text.count(anchor), 1, anchor)
+            return text.replace(anchor, replacement)
+
+        chrome = insert(chrome,
             'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];',
             'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];\n'
             'export const CONVERSATION_DEMO_BANNER = "core/conversation.demo-banner" satisfies Banner["id"];')
-        chrome = chrome.replace(
+        chrome = insert(chrome,
             '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },',
             '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },\n'
             '    [CONVERSATION_DEMO_BANNER]: { defaultVisibility: "hidden" as UIPlacementVisibility },')
-        chrome = chrome.replace("  showQueueStrip: boolean;",
-                                "  showQueueStrip: boolean;\n  showDemoBanner: boolean;")
-        chrome = chrome.replace("  showQueueStrip: true,\n}",
-                              "  showQueueStrip: true,\n  showDemoBanner: false,\n}")
-        chrome = chrome.replace("    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
-                                "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
-                                "    showDemoBanner: shown(CONVERSATION_DEMO_BANNER),")
-        web = web.replace('      "core/conversation.queue-strip",\n    ),',
-                          '      "core/conversation.queue-strip",\n      "core/conversation.demo-banner",\n    ),')
+        chrome = insert(chrome, "  showQueueStrip: boolean;",
+                        "  showQueueStrip: boolean;\n  showDemoBanner: boolean;")
+        chrome = insert(chrome, "  showQueueStrip: true,\n}",
+                        "  showQueueStrip: true,\n  showDemoBanner: false,\n}")
+        chrome = insert(chrome, "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
+                        "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
+                        "    showDemoBanner: shown(CONVERSATION_DEMO_BANNER),")
+        # The chrome region's entry list, at whatever indentation its declaration has.
+        queue = re.search(r'\n( +)"core/conversation\.queue-strip",\n', web)
+        self.assertIsNotNone(queue)
+        web = insert(web, queue.group(0), queue.group(0) + queue.group(1) + '"core/conversation.demo-banner",\n')
         return {chrome_p: chrome, web_p: web}
 
     def test_banner_registration_needs_the_registry_and_both_hidden_defaults(self):
@@ -2063,6 +2072,65 @@ function Progress({ tasks }) {
         )
         # Plain objects without a stable row identity/label are not row descriptors.
         self.assertEqual(1, len(item_entries))
+
+    def test_row_descriptor_push_does_not_double_count_action_objects(self):
+        # Follow-up to #41074 (Refs #39480): descriptors already credited by the
+        # object-literal branch (carrying action fields such as onSelect, onClick,
+        # href, or role) must only be counted once, while plain stable row
+        # descriptors (`{ key, title, state }`) still trace to builders/items.
+        for label, field_expr in (
+            ("onSelect", "onSelect: () => openDialog()"),
+            ("onClick", "onClick: () => runAction()"),
+            ("href", 'href: "/tasks"'),
+            ("role", 'role: "menuitem"'),
+        ):
+            with self.subTest(action_field=label):
+                path = "web/src/views/inbox/InboxList.tsx"
+                source = f"""
+function rowMenu() {{
+  const items = [
+    {{ key: "initial", label: "Initial", {field_expr} }},
+  ];
+  items.push({{ key: "pushed", label: "Pushed", {field_expr} }});
+  return items;
+}}
+"""
+                parsed = self.parse(path, source)
+                item_entries = [entry for entry in parsed["entries"] if entry["kind"] == "item items"]
+                self.assertEqual(2, len(item_entries), item_entries)
+                self.assertEqual(["key=initial", "key=pushed"], [entry["id"] for entry in item_entries])
+                self.assertEqual(["items", "rowMenu"], [entry["owner"] for entry in item_entries])
+
+        # Mixed builder: an action descriptor is counted once by the object-literal
+        # branch, and a plain `{ key, title, state }` row descriptor is counted once
+        # and attributed to web/row-actions/react/builders/items.
+        path = "web/src/views/SidebarRowHoverCard.tsx"
+        source = """
+function Progress({ tasks }) {
+  const items = [];
+  items.push({ key: "act", label: "Open", onSelect: () => openTask() });
+  for (const task of tasks) {
+    items.push({ key: task.id, title: task.title, state: "working" });
+  }
+  return <ul>{items.map((item) => <li key={item.key}>{item.title}</li>)}</ul>;
+}
+"""
+        parsed = self.parse(path, source)
+        raw_items = [entry for entry in parsed["entries"] if entry["kind"] == "item items"]
+        self.assertEqual(2, len(raw_items), raw_items)
+        self.assertEqual(
+            [("key=act", "Progress"), ("key=task.id", "items")],
+            [(entry["id"], entry["owner"]) for entry in raw_items],
+        )
+        catalog = slots.local()
+        owners = guard.discovery.Ownership(
+            (ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        entries, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        item_entries = [entry for entry in entries if entry.identity.startswith("item items")]
+        self.assertEqual(2, len(item_entries), item_entries)
+        plain_entries = [entry for entry in item_entries if "key=task.id" in entry.identity]
+        self.assertEqual(1, len(plain_entries))
+        self.assertEqual("web/row-actions/react/builders/items", plain_entries[0].surface)
 
     def test_message_marks_cannot_borrow_a_placement_or_disguise_a_badge_as_prose(self):
         for path in ("web/src/ui/MessageBody.tsx", "web/src/views/shell/chat/MessageStream.tsx"):

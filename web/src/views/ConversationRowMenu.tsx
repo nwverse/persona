@@ -860,7 +860,14 @@ export function conversationGroupMenuItems(source: NonNullable<ConversationRowMe
 
 function sidebarGroupMenu(source: NonNullable<ConversationRowMenuProps["groupSource"]>, anchor: HTMLElement): ConversationRowMenuBodyProps["groupMenu"] {
   const { chat, onChoose, edit } = source;
-  if (!source.action) return { groups: source.groups, group: groupOf(chat.tags, source.groups), blocked: groupHoldText(source.hold), choose: () => {} };
+  if (!source.action) {
+    // The structural role decides group membership independently of the hold text shown above: a pinned or scheduled
+    // task row has no group, so Remove from group stays hidden even when a loading/changed hold is displayed.
+    const structural = source.structuralHold === "pinned" || source.structuralHold === "task"
+      || source.hold === "pinned" || source.hold === "task";
+    const group = structural ? "" : groupOf(chat.tags, source.groups);
+    return { groups: source.groups, group, blocked: groupHoldText(source.hold), choose: () => {} };
+  }
   const { action } = source;
   return {
     groups: action.expected,

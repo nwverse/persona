@@ -288,30 +288,32 @@ type leaderScope struct {
 // leaderTaskIn is a worker task as a task leader may plan it: nothing else (no todo_id, attachments, project,
 // user_requested…) is read, an unknown field is refused. Every new worker declares role "worker".
 type leaderTaskIn struct {
-	Runtime          string             `json:"runtime"`
-	Channel          string             `json:"channel"`
-	ReadScopes       json.RawMessage    `json:"read_scopes"`
-	Title            string             `json:"title"`
-	Prompt           string             `json:"prompt"`
-	AgentNotes       []string           `json:"agent_notes,omitempty"`
-	Role             string             `json:"role"`
-	Machine          string             `json:"machine"`
-	MachinePolicy    string             `json:"machine_policy"`
-	Cwd              string             `json:"cwd"`
-	Launcher         string             `json:"launcher"`
-	Host             string             `json:"host"`
-	Model            string             `json:"model"`
-	Tier             string             `json:"tier"`
-	Effort           string             `json:"effort"`
-	Speed            string             `json:"speed"`
-	Permission       string             `json:"permission"`
-	Readonly         bool               `json:"readonly"`
-	MultiIssueReport bool               `json:"multi_issue_report"`
-	DoneWhen         []string           `json:"done_when"`
-	Goal             string             `json:"goal"`
-	ExpectMinutes    int                `json:"expect_minutes"`
-	Why              string             `json:"why"`
-	DistinctFrom     []TaskDistinctFrom `json:"distinct_from"`
+	Runtime             string                     `json:"runtime"`
+	Channel             string                     `json:"channel"`
+	ReadScopes          json.RawMessage            `json:"read_scopes"`
+	Title               string                     `json:"title"`
+	Prompt              string                     `json:"prompt"`
+	AgentNotes          []string                   `json:"agent_notes,omitempty"`
+	Role                string                     `json:"role"`
+	Machine             string                     `json:"machine"`
+	MachinePolicy       string                     `json:"machine_policy"`
+	Cwd                 string                     `json:"cwd"`
+	Launcher            string                     `json:"launcher"`
+	Host                string                     `json:"host"`
+	Model               string                     `json:"model"`
+	Tier                string                     `json:"tier"`
+	Effort              string                     `json:"effort"`
+	Speed               string                     `json:"speed"`
+	Permission          string                     `json:"permission"`
+	Readonly            bool                       `json:"readonly"`
+	MultiIssueReport    bool                       `json:"multi_issue_report"`
+	DoneWhen            []string                   `json:"done_when"`
+	Goal                string                     `json:"goal"`
+	OutOfBounds         []string                   `json:"out_of_bounds,omitempty"`
+	BoundaryConstraints *proto.BoundaryConstraints `json:"boundary_constraints,omitempty"`
+	ExpectMinutes       int                        `json:"expect_minutes"`
+	Why                 string                     `json:"why"`
+	DistinctFrom        []TaskDistinctFrom         `json:"distinct_from"`
 }
 
 // workerTasks reads a leader's task_plan arguments as worker tasks beneath its task.
@@ -327,7 +329,7 @@ func (l *leaderScope) workerTasks(args json.RawMessage) ([]PlanTask, error) {
 	for _, t := range in.Tasks {
 		pt := PlanTask{Runtime: t.Runtime, Channel: t.Channel, Title: t.Title, Prompt: t.Prompt, Role: t.Role, Machine: t.Machine, MachinePolicy: t.MachinePolicy, Cwd: t.Cwd,
 			Launcher: t.Launcher, Host: strings.TrimSpace(t.Host), Model: t.Model, Tier: t.Tier, Effort: t.Effort, Speed: t.Speed, Permission: t.Permission, Readonly: t.Readonly, MultiIssueReport: t.MultiIssueReport,
-			DoneWhen: t.DoneWhen, Goal: t.Goal, ExpectMinutes: t.ExpectMinutes, Why: t.Why, Parent: l.task.ID, Project: l.task.Project,
+			DoneWhen: t.DoneWhen, Goal: t.Goal, OutOfBounds: t.OutOfBounds, BoundaryConstraints: t.BoundaryConstraints, ExpectMinutes: t.ExpectMinutes, Why: t.Why, Parent: l.task.ID, Project: l.task.Project,
 			DistinctFrom: t.DistinctFrom, AgentNotes: t.AgentNotes, readSelector: toolscope.Select(in.ReadScopes, t.ReadScopes)}
 		if strings.TrimSpace(pt.Machine) == "" {
 			pt.Machine = l.agent.MachineID

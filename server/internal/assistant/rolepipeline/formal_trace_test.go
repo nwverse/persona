@@ -690,6 +690,14 @@ func (d *formalTraceDriver) reconcileWait() {
 	if p.Delivery == nil {
 		d.t.Fatal("ReconcileWait without a claim")
 	}
+	// PR 1C: a claim whose start RPC has not been attempted is not timed out; model the submitted start attempt the
+	// five-minute claim timeout applies to.
+	if p.Delivery.StartAttemptedAt.IsZero() {
+		if err := claimStartStep(context.Background(), d.host, p, false, d.now); err != nil {
+			d.t.Fatalf("ReconcileWait claim start: %v", err)
+		}
+		p = d.doc()
+	}
 	d.host.callFn = func(string, any, any) error { return errors.New("device offline") }
 	err := ReconcileDelivery(context.Background(), d.host, p, d.now.Add(6*time.Minute))
 	if err == nil {

@@ -140,16 +140,16 @@ func (n *branchTestNode) dispatch(method string, params json.RawMessage) (json.R
 		if cut < 0 {
 			return nil, &rpc.Error{Code: "rewind_mismatch", Message: "target not found"}
 		}
-		targetPrompt := cur[cut].Text
+		target := cur[cut] // the whole line it is in goes
+		cut = slices.IndexFunc(cur, func(it proto.Item) bool { return strings.Split(it.ID, "#")[0] == strings.Split(target.ID, "#")[0] })
 		n.items[sid] = slices.Clone(cur[:cut])
 		n.history[sid] = n.history[sid] + ".r1"
 		return json.Marshal(map[string]any{
-			"prompt":        targetPrompt,
-			"restore":       "conversation",
+			"prompt": target.Text, "restore": "conversation",
 			"code_restored": false,
 			"input_cleared": true,
 			"history":       n.history[sid],
-			"first_message": cut == 0, "target_item_id": cur[cut].ID, "moved": moved, "cut": assistantwire.RewindReport{Items: cur[cut:], After: proto.ItemID(append([]proto.Item{{}}, cur...)[cut].ID)},
+			"first_message": cut == 0, "target_item_id": target.ID, "moved": moved, "cut": assistantwire.RewindReport{Items: cur[cut:], After: proto.ItemID(append([]proto.Item{{}}, cur...)[cut].ID)},
 		})
 
 	case assistantwire.DeviceSessionRewindPreview:

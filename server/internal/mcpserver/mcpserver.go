@@ -1008,9 +1008,12 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 	}
 	codeMode := codeLevel.AllowsRead()
 	primary := codeLevel == codemode.LevelPrimary
-	var codeWriteTargets []string
+	var codeWriteTargets, codePlanTargets []string
 	if res.CodeModeWriteTools != nil {
 		codeWriteTargets = *res.CodeModeWriteTools
+	}
+	if res.CodeModePlanTools != nil {
+		codePlanTargets = *res.CodeModePlanTools
 	}
 	folding := res.Folding || primary
 	compact := res.Folding && res.SOTASurface && !aliasMode && !primary
@@ -1113,7 +1116,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			foldEntries = append(foldEntries, codeExecEntry())
 		}
 		return toolSnapshot{Tools: aliasTools,
-			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets,
+			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets, CodePlanTargets: codePlanTargets,
 			Fold: newFoldState(foldEntries, map[string]bool{}, res.ReadHints...)}, nil
 	}
 	// The advertised prefix has the same order after a reconnect. Folding adds its meta-tools after the sorted core.
@@ -1128,7 +1131,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 				state.setBudgets(res.SOTABudgets)
 			}
 			return sotaCatalog(ctx, toolSnapshot{Revision: res.Revision, Session: res.Session.String(),
-				OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets}, scene, tools, res.SOTALoading), nil
+				OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets, CodePlanTargets: codePlanTargets}, scene, tools, res.SOTALoading), nil
 		}
 		sortTools()
 		if routine {
@@ -1143,7 +1146,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			foldEntries = append(foldEntries, codeExecEntry())
 		}
 		return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets, Fold: newFoldState(foldEntries, foldCore, res.ReadHints...)}, nil
+			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets, CodePlanTargets: codePlanTargets, Fold: newFoldState(foldEntries, foldCore, res.ReadHints...)}, nil
 	}
 	if len(work) > 0 {
 		cwd, err := os.Getwd()
@@ -1159,7 +1162,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 	}
 	sortTools()
 	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets}, nil
+		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets, CodePlanTargets: codePlanTargets}, nil
 }
 
 // The assistant's processes start this server with PERSONA_ASSISTANT / PERSONA_SESSION_ID (node/assistant.go): it

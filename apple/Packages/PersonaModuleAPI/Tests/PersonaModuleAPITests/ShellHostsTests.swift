@@ -42,7 +42,6 @@ struct ShellHostsTests {
             let reader = AppleShellPlacements.makeReader(for: scope)
             await reader.hello(hello) { data }?.value
             #expect(reader.projection != nil)
-            #expect(reader.projection(in: ConversationChromePlacement.region.id) != nil)
             #expect(reader.projection(in: MessageProcessBlock.regionID) != nil)
             #expect(reader.projection(in: SidebarConversationPlacement.region.id) != nil)
             #expect(reader.projection(in: SecondaryPlacementRegion.inboxList.id) != nil)
@@ -66,7 +65,6 @@ struct ShellHostsTests {
             #expect(!placements.showsOverviewInMore)
             #expect(placements.showsOverviewInMenu)
             #expect(placements.showsAgyManageAccounts)
-            #expect(!placements.showsPromptCacheNotice)
             #expect(!placements.showsDirectionBadge)
             #expect(placements.phoneMessagesPlacement == nil)
             #expect(!placements.allowsMacTerminalMoreMenu)
@@ -98,21 +96,6 @@ struct ShellHostsTests {
         #expect(AppleShellPlacements(scope: .iPhone).showsAgyManageAccounts)
         #expect(!AppleShellPlacements(scope: .iPhone, agyAccounts: hidden).showsAgyManageAccounts)
         #expect(AppleShellPlacements(scope: .iPhone, agyAccounts: pinned).showsAgyManageAccounts)
-    }
-
-    @Test(arguments: AppleUIPlacementScope.allCases)
-    func promptCacheNoticeDefaultsHiddenAndFollowsChromeProjection(_ scope: AppleUIPlacementScope) {
-        let hidden = projection(ConversationChromePlacement.region, scope: scope,
-                                entries: [(ConversationChromePlacement.promptCacheNotice.id, .hidden)])
-        let pinned = projection(ConversationChromePlacement.region, scope: scope,
-                                entries: [(ConversationChromePlacement.promptCacheNotice.id, .pinned)])
-        let more = projection(ConversationChromePlacement.region, scope: scope,
-                              entries: [(ConversationChromePlacement.promptCacheNotice.id, .more)])
-
-        #expect(!AppleShellPlacements(scope: scope).showsPromptCacheNotice)
-        #expect(!AppleShellPlacements(scope: scope, chrome: hidden).showsPromptCacheNotice)
-        #expect(!AppleShellPlacements(scope: scope, chrome: more).showsPromptCacheNotice)
-        #expect(AppleShellPlacements(scope: scope, chrome: pinned).showsPromptCacheNotice)
     }
 
     @Test func macTerminalMoreMenuOnlyOpensWhenTerminalIsInMore() {

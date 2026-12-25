@@ -22,9 +22,11 @@ def git(*args):
 
 
 # Test-only paths do not change the shipped extension: Python/Go/JS unit tests and test fixtures are
-# excluded so a test-only commit cannot trigger an automatic patch release.
+# excluded so a test-only commit cannot trigger an automatic patch release. A directory named `spec` is
+# deliberately NOT excluded: production packages live under it (e.g. internal/wa/spec/spec.go); only the
+# file suffix patterns below catch *.spec.ts/js/... test modules.
 TEST_PATH = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|test|spec)(?:/|$)"
+    r"(?:^|/)(?:tests?|__tests__)(?:/|$)"
     r"|(?:^|/)test_[^/]+(?:\.py)$"
     r"|(?:^|/)[^/]+_test\.go$"
     r"|(?:^|/)[^/]+\.(?:test|spec)\.(?:ts|js|mjs|cjs)$"
@@ -34,11 +36,13 @@ TEST_PATH = re.compile(
 SOURCE_MANIFESTS = ("persona-extension.json", "persona-plugin.json")
 
 
-def publishable_changed_ids(source_commit, head_sha):
+def publishable_changed_ids(source_commit, head_sha, only_id=None):
     """Extension ids with non-test shipped files changed between two trusted commits.
 
-    Returns None when git history is unavailable (a shallow clone, missing commit or git failure);
-    callers then degrade to manifest comparison instead of failing the publication.
+    `only_id` restricts the diff to one extension directory (used to replay a deferred extension's
+    own baseline window without re-marking extensions that published in between). Returns None when
+    git history is unavailable (a shallow clone, missing commit or git failure); callers then degrade
+    to manifest comparison instead of failing the publication.
     """
     full_sha(source_commit)
     full_sha(head_sha)
@@ -60,10 +64,52 @@ def publishable_changed_ids(source_commit, head_sha):
         parts = path.split("/")
         if len(parts) < 3 or parts[0] != "extensions" or parts[2] in SOURCE_MANIFESTS:
             continue
+        extension_id = parts[1]
+        if only_id is not None and extension_id != only_id:
+            continue
         if TEST_PATH.search(path):
             continue
-        changed.add(parts[1])
+        changed.add(extension_id)
     return changed
+
+
+def effective_changed_ids(prior_generation, source_commit):
+    """Publishable ids changed since the signed predecessor, including each deferred baseline.
+
+    The global predecessor-to-source window misses changes that belonged to an earlier failed run:
+    its source_commit has since advanced. Previously deferred extensions therefore diff from their
+    own recorded baseline. Returns None when git history is unavailable so callers degrade to
+    manifest comparison.
+    """
+    previous_source = (prior_generation.get("source_commit", "")
+                        if isinstance(prior_generation, dict) else "")
+    if not isinstance(previous_source, str) or not re.fullmatch(r"[0-9a-f]{40}", previous_source):
+        return None
+    changed = publishable_changed_ids(previous_source, source_commit)
+    if changed is None:
+        return None
+    for extension_id, baseline in catalog.deferred_extensions(prior_generation).items():
+        if baseline == "":
+            # Never published: resolution treats a missing prior entry as a first release.
+            continue
+        if not re.fullmatch(r"[0-9a-f]{40}", baseline):
+            continue
+        # Scope the baseline window to this id so extensions that already published in between are
+        # not re-resolved (which would force another automatic patch).
+        extra = publishable_changed_ids(baseline, source_commit, only_id=extension_id)
+        if extra is None:
+            # The baseline commit is unavailable; conservatively retry the extension.
+            changed.add(extension_id)
+        else:
+            changed.update(extra)
+    return changed
+
+
+def package_descriptors(entry):
+    """Immutable archive descriptors across the current release and retained compatibility releases."""
+    descriptors = [entry.get("packages", [])]
+    descriptors.extend(release.get("packages", []) for release in entry.get("releases", ()))
+    return descriptors
 
 
 def full_sha(value):
@@ -143,10 +189,41 @@ def check_source(generation, base_ref, body, *, base_catalog=None, prior_payload
     # tracked manifest version, so the catalog inventory is the resolved target, not the raw tree.
     prior_generation = catalog.loads(prior_payload).get("generation") or {}
     previous_source = prior_generation.get("source_commit", "")
-    changed_ids = (publishable_changed_ids(previous_source, source)
-                   if isinstance(previous_source, str) and re.fullmatch(r"[0-9a-f]{40}", previous_source)
-                   else None)
+    prior_deferred = catalog.deferred_extensions(prior_generation)
+    changed_ids = effective_changed_ids(prior_generation, source)
     expected = catalog.expected_catalog_inventory(source_inventory, prior, changed_ids)
+    current_by_id = {entry["manifest"]["id"]: entry for entry in entries}
+    source_ids = {owned["manifest"]["id"] for owned in source_inventory}
+    # Failed extensions keep their prior catalog entry (or stay absent for a first publish). Their
+    # deferred map is signed provenance; the healthy inventory below stays strictly resolved.
+    expected_by_id = {item["manifest"]["id"]: item for item in expected}
+    for extension_id, baseline in catalog.deferred_extensions(generation).items():
+        if extension_id not in source_ids:
+            raise ValueError(f"{extension_id}: deferred extension is absent from the trusted source inventory")
+        previous = prior.get(extension_id)
+        current_entry = current_by_id.get(extension_id)
+        if previous is None:
+            if current_entry is not None:
+                raise ValueError(f"{extension_id}: a deferred first release must remain absent from the catalog")
+            expected_by_id.pop(extension_id, None)
+        else:
+            if current_entry is None:
+                raise ValueError(f"{extension_id}: deferred extension must retain its signed catalog entry")
+            if catalog.canonical_json(catalog.entry_inventory(current_entry)) != \
+                    catalog.canonical_json(catalog.entry_inventory(previous)):
+                raise ValueError(f"{extension_id}: deferred entry must remain unchanged from the signed catalog")
+            if package_descriptors(current_entry) != package_descriptors(previous):
+                raise ValueError(f"{extension_id}: deferred extension must keep its published package descriptors")
+            expected_by_id[extension_id] = catalog.entry_inventory(previous)
+        # Baselines only move backward to the earliest observed failure, never forward to the current tip.
+        if extension_id in prior_deferred:
+            if baseline != prior_deferred[extension_id]:
+                raise ValueError(f"{extension_id}: deferred baseline must preserve its earliest commit")
+        else:
+            expected_baseline = previous_source if previous is not None else catalog.DEFERRED_INITIAL_BASELINE
+            if baseline != expected_baseline:
+                raise ValueError(f"{extension_id}: deferred baseline must anchor at the predecessor source commit")
+    expected = sorted(expected_by_id.values(), key=lambda item: item["manifest"]["id"])
     current = sorted((catalog.entry_inventory(entry) for entry in entries), key=lambda e: e["manifest"]["id"])
     if catalog.canonical_json(current) != catalog.canonical_json(expected):
         raise ValueError("generated catalog does not match deterministically resolved source inventory")

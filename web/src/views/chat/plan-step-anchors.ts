@@ -9,6 +9,7 @@ import { headOf, workHeadCover } from "./work-head";
 
 const SCROLLER = "[data-chat-scroll]";
 const HIGHLIGHT_MS = 1800;
+const SESSION_PLAN_ID = "session-plan";
 const activeHighlights = new WeakMap<Element, { cancel: () => void }>();
 
 const normStatus = (s?: string): Todo["status"] => (s === "completed" || s === "in_progress" ? s : "pending");
@@ -39,6 +40,11 @@ function segmentOwnsPlan(seg: Segment, planId: string): boolean {
 export function planStepAnchors(segs: readonly Segment[], plan: PlanList & { id?: string }): ReadonlyArray<PlanStepAnchor | undefined> {
   if (!plan.todos.length) return [];
   if (!segs.length) return plan.todos.map((todo) => todo.anchor);
+  // The session plan is a synthetic fallback with no transcript step owning its id. Do not scan loaded history for it:
+  // keep the O(plan size) plan-id fallback, which the chip's own visibility gate can disable when work steps are hidden.
+  if (plan.id === SESSION_PLAN_ID) {
+    return plan.todos.map((todo) => todo.anchor ?? (todo.status === "pending" ? undefined : { planId: SESSION_PLAN_ID }));
+  }
 
   let endIdx = -1;
   if (plan.id) {
@@ -187,6 +193,43 @@ export function findPlanScroller(origin: HTMLElement | null): HTMLElement | null
   return sibling ?? document.querySelector<HTMLElement>(SCROLLER);
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"]), [contenteditable="true"], [contenteditable=""]';
+
+/** The landed transcript row/chip for an anchor, within the same chat scroller as the opening trigger. */
+export function planLandingTarget(anchor: PlanStepAnchor, origin: HTMLElement | null): HTMLElement | null {
+  const scroller = findPlanScroller(origin);
+  if (!scroller) return null;
+  if (anchor.call) {
+    return scroller.querySelector<HTMLElement>(`[data-tool-use="${escapeAttr(anchor.call)}"]`);
+  }
+  if (anchor.planId) {
+    return scroller.querySelector<HTMLElement>(`[data-plan-id="${escapeAttr(anchor.planId)}"]`);
+  }
+  return null;
+}
+
+/** Focuses a focusable landing target once the jump has rendered it; otherwise leaves focus on the trigger. */
+export function restorePlanFocus(anchor: PlanStepAnchor, origin: HTMLElement | null): void {
+  // One clock for the whole deadline: mixing performance.now() (time origin) with Date.now() (epoch) makes the
+  // deadline look long expired in real browsers. Date.now is also the clock Vitest's fake timers advance.
+  const started = Date.now();
+  let attempts = 0;
+  const tick = () => {
+    const target = planLandingTarget(anchor, origin);
+    if (target) {
+      if (target.matches(FOCUSABLE_SELECTOR) && document.activeElement === origin) target.focus();
+      return;
+    }
+    if (attempts++ < 100 && Date.now() - started < 4000) {
+      setTimeout(tick, 50);
+    } else if (origin && document.activeElement === document.body) {
+      origin.focus();
+    }
+  };
+  setTimeout(tick, 0);
+}
+
 /** Escapes an attribute value safely even in test environments without `CSS.escape`. */
 export function escapeAttr(value: string): string {
   return typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(value) : value.replace(/["\\]/g, "\\$&");
@@ -206,7 +249,7 @@ export function highlightLanded(scroller: Element | null, target: HTMLElement): 
   const tint = "var(--accent-tint)";
   const computed = typeof getComputedStyle === "function" ? getComputedStyle(target) : null;
   const resting = computed?.backgroundColor || "transparent";
-  const rounded = computed && (!computed.borderRadius || computed.borderRadius === "0px") ? { borderRadius: "8px" } : {};
+  const rounded = computed && (!computed.borderRadius || computed.borderRadius === "0px") ? { borderRadius: "var(--radius-control)" } : {};
   const anim = target.animate?.(
     [
       { backgroundColor: tint, ...rounded, offset: 0 },

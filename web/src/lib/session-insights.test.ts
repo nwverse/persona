@@ -4,6 +4,7 @@ import {
   aggregateSessionTokens,
   buildSessionInsights,
   compactActionSupport,
+  dominantContextConsumer,
   formatHitRate,
   formatLatencyMs,
   latestTtftMs,
@@ -500,6 +501,62 @@ describe("unattributedContextTokens", () => {
   });
 });
 
+describe("dominantContextConsumer", () => {
+  it("compares unattributed gap against attributed categories before picking a dominant consumer", () => {
+    const full = normalizeContextBreakdown(
+      {
+        source: "exact",
+        system_and_rules: 5_000,
+        tools_and_mcp: 5_000,
+        conversation: 15_000,
+        tool_outputs: 10_000,
+      },
+      200_000,
+      120_000,
+    )!;
+    // unattributed (85K) > max attributed (15K) => unattributed dominates at 85/120
+    expect(dominantContextConsumer(full, 85_000)).toEqual({
+      kind: "unattributed",
+      tokens: 85_000,
+      usedShare: (85_000 / 120_000) * 100,
+    });
+    // Tie (15K vs 15K) conservatively picks unattributed rather than claiming history dominates
+    expect(dominantContextConsumer(full, 15_000)).toEqual({
+      kind: "unattributed",
+      tokens: 15_000,
+      usedShare: (15_000 / 50_000) * 100,
+    });
+    // Smaller positive gap (10K < 15K) keeps attributed top with denominator including gap
+    expect(dominantContextConsumer(full, 10_000)).toEqual({
+      kind: "category",
+      key: "conversation",
+      tokens: 15_000,
+      usedShare: (15_000 / 45_000) * 100,
+    });
+    // Zero gap preserves original attributed top consumer and usedShare
+    expect(dominantContextConsumer(full, 0)).toEqual({
+      kind: "category",
+      key: "conversation",
+      tokens: 15_000,
+      usedShare: full.topConsumer!.usedShare,
+    });
+    // Partial breakdown never claims a dominant consumer even with large unattributed gap
+    const partial = normalizeContextBreakdown({ source: "estimated", conversation: 15_000 }, 200_000, 120_000)!;
+    expect(dominantContextConsumer(partial, 105_000)).toBeNull();
+    // All-zero attributed categories with positive gap attributes 100% to unattributed
+    const zeroAttributed = normalizeContextBreakdown(
+      { source: "exact", system_and_rules: 0, tools_and_mcp: 0, conversation: 0, tool_outputs: 0 },
+      200_000,
+      40_000,
+    )!;
+    expect(dominantContextConsumer(zeroAttributed, 40_000)).toEqual({
+      kind: "unattributed",
+      tokens: 40_000,
+      usedShare: 100,
+    });
+  });
+});
+
 describe("compactActionSupport", () => {
   it("supports assistant chats only when hub exposes assistant_compact and reports disabled reasons cleanly", () => {
     const asst: Session = { ...baseSession, assistant: true };
@@ -614,6 +671,38 @@ describe("compactActionSupport", () => {
       running: false,
       disabled: true,
       disabledReason: "routed",
+    });
+    // Caller-known local busy state (e.g. outgoing/streaming/awaiting before hub advances session.state) gates compaction as busy
+    expect(compactActionSupport(baseSession, { hasSendCompact: true, busy: true })).toEqual({
+      supported: true,
+      mode: "agent",
+      running: false,
+      disabled: true,
+      disabledReason: "busy",
+    });
+    expect(compactActionSupport(baseSession, { hasSendCompact: true, busy: true, blocked: true })).toEqual({
+      supported: true,
+      mode: "agent",
+      running: false,
+      disabled: true,
+      disabledReason: "busy",
+    });
+    expect(compactActionSupport(baseSession, { hasSendCompact: true, busy: true, routed: true })).toEqual({
+      supported: true,
+      mode: "agent",
+      running: false,
+      disabled: true,
+      disabledReason: "routed",
+    });
+    expect(compactActionSupport(
+      { ...baseSession, assistant: true },
+      { assistant: true, hubSupportsAssistantCompact: true, busy: true },
+    )).toEqual({
+      supported: true,
+      mode: "assistant",
+      running: false,
+      disabled: true,
+      disabledReason: "busy",
     });
   });
 });

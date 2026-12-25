@@ -9,7 +9,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { credentialOwner } from "../../lib/api";
 import { COMPACT_FEATURE } from "../../lib/compaction";
 import { setRoute } from "../../lib/feed";
-import type { Session } from "../../lib/types";
+import { t } from "../../i18n";
+import type { Item, Session } from "../../lib/types";
 import { ChatView } from "../shell/chat/ChatView";
 
 const mocks = vi.hoisted(() => ({
@@ -23,6 +24,14 @@ const mocks = vi.hoisted(() => ({
     context_tokens: 80_000,
     context_window: 200_000,
   } as Session,
+  transcript: {
+    items: [] as Item[],
+    loading: false,
+    error: "",
+    hasMore: false,
+    streaming: "",
+    loadEarlier: vi.fn().mockResolvedValue(undefined),
+  },
   features: [] as string[],
   blocked: undefined as { label: string; onClick?: () => void } | undefined,
   api: vi.fn(),
@@ -35,7 +44,7 @@ vi.mock("../shell/chat/Composer", async (importOriginal) => ({
   Composer: () => <div data-testid="composer" />,
 }));
 vi.mock("./useTranscript", () => ({
-  useTranscript: () => ({ items: [], loading: false, error: "", hasMore: false, streaming: "" }),
+  useTranscript: () => mocks.transcript,
 }));
 vi.mock("../../lib/store", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../lib/store")>();
@@ -106,6 +115,14 @@ beforeEach(() => {
   root = createRoot(host);
   mocks.blocked = undefined;
   mocks.features = [];
+  mocks.transcript = {
+    items: [],
+    loading: false,
+    error: "",
+    hasMore: false,
+    streaming: "",
+    loadEarlier: vi.fn().mockResolvedValue(undefined),
+  };
   mocks.session = {
     machine_id: "hub",
     session_id: "c1",
@@ -131,7 +148,7 @@ afterEach(async () => {
 });
 
 async function waitForSelector<T extends Element>(selector: string, container: ParentNode = document): Promise<T> {
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 300; i++) {
     const el = container.querySelector<T>(selector);
     if (el) return el;
     await act(async () => {
@@ -268,5 +285,90 @@ describe("ChatView one-click /compact preconditions", () => {
       method: "POST",
       json: { machine_id: "hub" },
     });
+  });
+
+  it("gates /compact with the busy wait reason during ChatView's local streaming/awaiting handoff window while hub state is still idle", async () => {
+    // 1. Streaming preview active while hub session.status is still idle
+    mocks.transcript = {
+      ...mocks.transcript,
+      items: [],
+      hasMore: false,
+      streaming: "Drafting reply…",
+    };
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" />);
+    });
+    const meter = await waitForSelector<HTMLButtonElement>('[data-composer-usage] button[aria-haspopup="dialog"]', host);
+    await act(async () => {
+      meter.click();
+    });
+    const dialog = await waitForSelector<HTMLElement>("[data-session-insights]");
+    const streamingBtn = dialog.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(streamingBtn).not.toBeNull();
+    expect(streamingBtn.disabled).toBe(true);
+    expect(streamingBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("busy");
+    expect(dialog.querySelector("[data-insights-compact-reason]")?.textContent).toBe(
+      t("chat-sessioninsights.compact_disabled_busy"),
+    );
+    await act(async () => {
+      streamingBtn.click();
+    });
+    expect(mocks.apiOp).not.toHaveBeenCalled();
+
+    // 2. Just-sent user message awaiting reply while hub session.status is still idle
+    mocks.transcript = {
+      ...mocks.transcript,
+      items: [
+        {
+          id: "u-fresh",
+          seq: 1,
+          role: "user",
+          kind: "text",
+          ts: new Date().toISOString(),
+          text: "Summarize the diff",
+        },
+      ],
+      hasMore: false,
+      streaming: "",
+    };
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" />);
+    });
+    const awaitingBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(awaitingBtn).not.toBeNull();
+    expect(awaitingBtn.disabled).toBe(true);
+    expect(awaitingBtn.getAttribute("data-insights-compact-disabled-reason")).toBe("busy");
+    expect(document.querySelector("[data-insights-compact-reason]")?.textContent).toBe(
+      t("chat-sessioninsights.compact_disabled_busy"),
+    );
+
+    // 3. Once a reply arrives and streaming ends, /compact becomes enabled again
+    mocks.transcript = {
+      ...mocks.transcript,
+      items: [
+        ...mocks.transcript.items,
+        {
+          id: "a-done",
+          seq: 2,
+          role: "assistant",
+          kind: "text",
+          ts: new Date().toISOString(),
+          text: "Here is the summary.",
+          usage: [{ model: "claude-sonnet-4-5", in: 1200, out: 300 }],
+        },
+      ],
+      hasMore: true,
+      streaming: "",
+    };
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" />);
+    });
+    const readyBtn = document.querySelector<HTMLButtonElement>("[data-insights-compact]")!;
+    expect(readyBtn.disabled).toBe(false);
+    expect(readyBtn.getAttribute("data-insights-compact-disabled-reason")).toBeNull();
+    // With hasMore=true, cumulative usage scope explicitly qualifies that earlier history is excluded
+    expect(document.querySelector("[data-insights-tokens-scope]")?.textContent).toBe(
+      t("chat-sessioninsights.tokens_scope_hint_partial"),
+    );
   });
 });

@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState } from "react";
 import { findContextBlocks } from "../../lib/compatibility";
 import { contextBody } from "../../lib/context-body";
-import { checkOutbox, discardOutbox, entryReason, heldOnComputer, outboxMessage, retryOutbox, waitsForCompaction, type OutboxEntry } from "../../lib/outbox";
+import { checkOutbox, discardOutbox, entryReason, heldOnComputer, outboxMessage, retryOutbox, rowTimeAtSend, waitsForCompaction, type OutboxEntry } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
 import { parseUserText, tagAttrs } from "../../lib/turns";
 import { copyText, toast } from "../../ui/atoms";
@@ -78,7 +78,10 @@ export function OutboxBubbles({ mid, sid, entries, queued, canRetry = true, sett
     });
   };
   const visible = dedupeQueuedOutbox(entries, queued);
-  const waits = (e: OutboxEntry) => Boolean(e.unconfirmedEcho && !e.cancelled && settledAt < (Date.parse(e.takenAt ?? "") || e.at));
+  // settledAt is the computer's clock and takenAt the hub's, so a fast computer can make the turn before look later: it
+  // must also have moved, by its own clock, since the message went. Behind the hub, it waits rather than risk a repeat.
+  const waits = (e: OutboxEntry) => Boolean(e.unconfirmedEcho && !e.cancelled
+    && (settledAt < (Date.parse(e.takenAt ?? "") || e.at) || settledAt <= rowTimeAtSend(e)));
   // The turn is over, and the last receipt was read while it ran: what it said may no longer hold.
   const outdated = (e: OutboxEntry) => Boolean(e.unconfirmedEcho && !e.cancelled && !e.wordsOnly && !waits(e) && (e.asked?.at ?? 0) < settledSeen);
   useEffect(() => {

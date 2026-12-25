@@ -33,6 +33,7 @@ export interface CollabPolicy {
   mode: "linear" | "roundtable" | "review_panel" | "debate" | "pipeline";
   chair_id?: string;
   participant_order?: string[];
+  max_no_evidence_rounds?: number;
 }
 
 export interface CollabGroup {
@@ -153,7 +154,7 @@ export interface CollabSetting {
   writable: boolean;
 }
 
-const groupPath = (id: string) => `/collab/groups/${enc(id)}`;
+export const groupPath = (id: string) => `/collab/groups/${enc(id)}`;
 
 export const collabSetting = () => api<CollabSetting>("/settings/collab", { dedupe: false });
 

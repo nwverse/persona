@@ -606,3 +606,35 @@ describe("a total above the chats the page holds reads them again (#31841)", () 
     expect(assistantReads).toBe(1);
   });
 });
+
+describe("updates paused after a refusal", () => {
+  // The hub leaves both fields out of a row once nothing is paused, so a row without them takes the pause away.
+  const paused = () => row("leader", { assistant: true, status: "done", updates_paused: true, updates_paused_count: 3 });
+  const held = () => [kept("leader"), conversation("leader")].map((c) => [c?.updates_paused, c?.updates_paused_count]);
+
+  it("end with the next row of the conversation, in the open chat and in the conversation list", async () => {
+    conversations = [working("main"), paused()];
+    connect();
+    await settle();
+    upsertSession(paused());
+    expect(held()).toEqual([[true, 3], [true, 3]]);
+
+    upsertSession(row("leader", { assistant: true, status: "done" }));
+    expect(held()).toEqual([[undefined, undefined], [undefined, undefined]]);
+  });
+
+  it("stay through a local change and a summary of the row, and lose only a count that is gone", async () => {
+    conversations = [working("main"), paused()];
+    connect();
+    await settle();
+    upsertSession(paused());
+    upsertSession({ ...getSession("hub", "leader")!, title: "Renamed" });
+    expect(held()).toEqual([[true, 3], [true, 3]]);
+
+    upsertSession(row("leader", { assistant: true, status: "done", waiting: false }));
+    expect(held()).toEqual([[true, 3], [true, 3]]);
+
+    upsertSession({ ...paused(), updates_paused_count: undefined });
+    expect(held()).toEqual([[true, undefined], [true, undefined]]);
+  });
+});

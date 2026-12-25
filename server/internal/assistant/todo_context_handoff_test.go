@@ -177,7 +177,7 @@ func TestTodoContextHandoffRerunsOriginalTaskWithSelectedRole(t *testing.T) {
 	}
 	got := starts[0]
 	prompt, _ := got["prompt"].(string)
-	if strings.Count(prompt, original) != 1 || !strings.Contains(prompt, "Run the focused tests before the full suite.") ||
+	if strings.Count(prompt, original) != 1 || strings.Count(prompt, "- Do not change wire schema\n") != 1 || !strings.Contains(prompt, "Run the focused tests before the full suite.") ||
 		strings.Contains(prompt, "Identified the race in refreshLocked") || strings.Contains(prompt, `kind="engine-switch"`) ||
 		got["compact_handoff_id"] != nil || got["op_id"] != string(saved.ID) || got["cwd"] != "/code/app" || got["permission_mode"] != "default" {
 		t.Fatalf("rerun received the wrong prompt or launch settings: %+v", got)
@@ -812,8 +812,8 @@ func TestTodoContextHandoffPlanContinuationOrderingGuards(t *testing.T) {
 				}
 				sentPrompt, _ := starts[0]["prompt"].(string)
 				roConstraint := prompts.RenderReadonlyTaskConstraint(answerLanguage(e.s.hello(ctx).Locale))
-				if !strings.Contains(sentPrompt, roConstraint) {
-					t.Fatalf("startTaskAgent skipped read-only prompt constraint:\n%s", sentPrompt)
+				if !strings.Contains(sentPrompt, roConstraint) || strings.Count(sentPrompt, "- Do not change wire schema\n") != 1 {
+					t.Fatalf("startTaskAgent skipped the read-only constraint or did not list out_of_bounds once:\n%s", sentPrompt)
 				}
 				if tc.expectNoModeKey {
 					if _, hasMode := starts[0]["permission_mode"]; hasMode {

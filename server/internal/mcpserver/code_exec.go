@@ -160,6 +160,9 @@ func handleCodeExecCall(ctx context.Context, rawArgs json.RawMessage, conversati
 		if snap.CodeWriteTargets != nil {
 			opts = append(opts, codemode.WithWriteTargets(snap.CodeWriteTargets...))
 		}
+		if snap.CodePlanTargets != nil {
+			opts = append(opts, codemode.WithPlanTargets(snap.CodePlanTargets...))
+		}
 	}
 	exec := codemode.NewExecutor(caller, snap.CodeCatalog, opts...)
 	outcome, err := exec.Execute(ctx, req)

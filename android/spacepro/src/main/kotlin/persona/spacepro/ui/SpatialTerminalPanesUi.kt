@@ -93,6 +93,7 @@ fun SpatialMachineTerminalPanesSection(
     onToggleExpanded: () -> Unit,
     state: SpatialUiState,
     callbacks: TerminalPaneCallbacks,
+    actionsEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalSpatialPalette.current
@@ -105,8 +106,8 @@ fun SpatialMachineTerminalPanesSection(
     val response = tp.responseFor(mid)
     val loading = tp.isLoading(mid)
     val errorRaw = tp.errorFor(mid)
-    LaunchedEffect(mid, canBrowsePanes) {
-        if (canBrowsePanes && response == null && !loading && errorRaw == null) {
+    LaunchedEffect(mid, canBrowsePanes, actionsEnabled) {
+        if (actionsEnabled && canBrowsePanes && response == null && !loading && errorRaw == null) {
             callbacks.onRefreshPanes(mid)
         }
     }
@@ -130,7 +131,7 @@ fun SpatialMachineTerminalPanesSection(
                 val openHome: () -> Unit = { callbacks.onOpenHomeShell(mid) }
                 Button(
                     onClick = openHome,
-                    enabled = !tp.isBusy(mid),
+                    enabled = actionsEnabled && !tp.isBusy(mid),
                     size = ButtonDefaults.Regular,
                     modifier = Modifier.spatialCompactHitTarget(),
                     colors = secondaryColors,
@@ -140,6 +141,7 @@ fun SpatialMachineTerminalPanesSection(
             }
             TerminalDrawerToggleButton(
                 expanded = expanded,
+                actionsEnabled = actionsEnabled,
                 onToggle = onToggleExpanded,
             )
         }
@@ -147,6 +149,7 @@ fun SpatialMachineTerminalPanesSection(
         if (!expanded && !errorRaw.isNullOrBlank()) {
             TerminalScopedErrorBanner(
                 errorRaw = errorRaw,
+                actionsEnabled = actionsEnabled,
                 onDismiss = { callbacks.onDismissError(mid) },
             )
         }
@@ -155,6 +158,7 @@ fun SpatialMachineTerminalPanesSection(
             expanded = expanded,
             state = state,
             callbacks = callbacks,
+            actionsEnabled = actionsEnabled,
         )
     }
 }
@@ -163,6 +167,7 @@ fun SpatialMachineTerminalPanesSection(
 private fun TerminalScopedErrorBanner(
     errorRaw: String,
     onDismiss: () -> Unit,
+    actionsEnabled: Boolean = true,
 ) {
     val palette = LocalSpatialPalette.current
     Row(
@@ -184,6 +189,7 @@ private fun TerminalScopedErrorBanner(
         val dismissErr: () -> Unit = onDismiss
         Button(
             onClick = dismissErr,
+            enabled = actionsEnabled,
             size = ButtonDefaults.Regular,
             modifier = Modifier.spatialCompactHitTarget(),
             colors = ButtonDefaults.buttonColors(
@@ -207,6 +213,7 @@ internal fun SpatialMachineTerminalPanesDrawer(
     expanded: Boolean,
     state: SpatialUiState,
     callbacks: TerminalPaneCallbacks,
+    actionsEnabled: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalSpatialPalette.current
@@ -228,8 +235,8 @@ internal fun SpatialMachineTerminalPanesDrawer(
     val feedbackSeq = feedback?.seq ?: 0L
     var lastFeedbackSeq by remember(mid) { mutableLongStateOf(feedbackSeq) }
 
-    LaunchedEffect(expanded, mid) {
-        if (expanded && response == null && !loading && errorRaw == null) {
+    LaunchedEffect(expanded, mid, actionsEnabled) {
+        if (expanded && actionsEnabled && response == null && !loading && errorRaw == null) {
             callbacks.onRefreshPanes(mid)
         } else if (!expanded) {
             renamingTabId = null
@@ -304,7 +311,7 @@ internal fun SpatialMachineTerminalPanesDrawer(
                 val doRefresh: () -> Unit = { callbacks.onRefreshPanes(mid) }
                 Button(
                     onClick = doRefresh,
-                    enabled = !loading && !busy,
+                    enabled = actionsEnabled && !loading && !busy,
                     size = ButtonDefaults.Regular,
                     modifier = Modifier.spatialCompactHitTarget(),
                     colors = secondaryColors,
@@ -321,7 +328,7 @@ internal fun SpatialMachineTerminalPanesDrawer(
                     val doPreviewFinished: () -> Unit = { callbacks.onPreviewCloseFinished(mid) }
                     Button(
                         onClick = doPreviewFinished,
-                        enabled = !loading && !busy,
+                        enabled = actionsEnabled && !loading && !busy,
                         size = ButtonDefaults.Regular,
                         modifier = Modifier.spatialCompactHitTarget(),
                         colors = secondaryColors,
@@ -339,7 +346,10 @@ internal fun SpatialMachineTerminalPanesDrawer(
             if (!errorRaw.isNullOrBlank()) {
                 TerminalScopedErrorBanner(
                     errorRaw = errorRaw,
-                    onDismiss = { callbacks.onDismissError(mid) },
+                    actionsEnabled = actionsEnabled && !busy,
+                    onDismiss = {
+                        if (actionsEnabled && !busy) callbacks.onDismissError(mid)
+                    },
                 )
             }
 
@@ -372,7 +382,7 @@ internal fun SpatialMachineTerminalPanesDrawer(
                         }
                         Button(
                             onClick = confirmCloseAll,
-                            enabled = !busy,
+                            enabled = actionsEnabled && !busy,
                             size = ButtonDefaults.Regular,
                             modifier = Modifier.spatialCompactHitTarget(),
                             colors = ButtonDefaults.buttonColors(
@@ -389,7 +399,7 @@ internal fun SpatialMachineTerminalPanesDrawer(
                         val cancelPreview: () -> Unit = { callbacks.onDismissFinishedPreview(mid) }
                         Button(
                             onClick = cancelPreview,
-                            enabled = !busy,
+                            enabled = actionsEnabled && !busy,
                             size = ButtonDefaults.Regular,
                             modifier = Modifier.spatialCompactHitTarget(),
                             colors = ButtonDefaults.buttonColors(
@@ -456,7 +466,7 @@ internal fun SpatialMachineTerminalPanesDrawer(
                         }
                         Button(
                             onClick = confirmDestructive,
-                            enabled = !busy,
+                            enabled = actionsEnabled && !busy,
                             size = ButtonDefaults.Regular,
                             modifier = Modifier.spatialCompactHitTarget(),
                             colors = ButtonDefaults.buttonColors(
@@ -478,7 +488,7 @@ internal fun SpatialMachineTerminalPanesDrawer(
                         val cancelDestructive: () -> Unit = { pendingDestructive = null }
                         Button(
                             onClick = cancelDestructive,
-                            enabled = !busy,
+                            enabled = actionsEnabled && !busy,
                             size = ButtonDefaults.Regular,
                             modifier = Modifier.spatialCompactHitTarget(),
                             colors = ButtonDefaults.buttonColors(
@@ -526,24 +536,33 @@ internal fun SpatialMachineTerminalPanesDrawer(
                             renamingTabId = renamingTabId,
                             renameDraft = renameDraft,
                             onStartRenameTab = { tab ->
-                                pendingDestructive = null
-                                renamingTabId = tab.id
-                                renameDraft = tab.label
+                                if (actionsEnabled) {
+                                    pendingDestructive = null
+                                    renamingTabId = tab.id
+                                    renameDraft = tab.label
+                                }
                             },
                             onRenameDraftChange = { renameDraft = it },
                             onSubmitRenameTab = { tab ->
-                                callbacks.onRenameTab(mid, tab.id, renameDraft, host.kind)
+                                if (actionsEnabled) {
+                                    callbacks.onRenameTab(mid, tab.id, renameDraft, host.kind)
+                                }
                             },
-                            onCancelRenameTab = { renamingTabId = null },
+                            onCancelRenameTab = { if (actionsEnabled) renamingTabId = null },
                             onRequestClosePane = { pane ->
-                                renamingTabId = null
-                                pendingDestructive = PendingDestructiveTarget.ClosePane(pane, host.kind)
+                                if (actionsEnabled) {
+                                    renamingTabId = null
+                                    pendingDestructive = PendingDestructiveTarget.ClosePane(pane, host.kind)
+                                }
                             },
                             onRequestCloseTab = { tab, paneTerminals ->
-                                renamingTabId = null
-                                pendingDestructive = PendingDestructiveTarget.CloseTab(tab, host.kind, paneTerminals)
+                                if (actionsEnabled) {
+                                    renamingTabId = null
+                                    pendingDestructive = PendingDestructiveTarget.CloseTab(tab, host.kind, paneTerminals)
+                                }
                             },
                             callbacks = callbacks,
+                            actionsEnabled = actionsEnabled,
                         )
                     }
                 }
@@ -569,6 +588,7 @@ private fun TerminalHostSection(
     onRequestClosePane: (PaneItem) -> Unit,
     onRequestCloseTab: (PaneTab, List<String>) -> Unit,
     callbacks: TerminalPaneCallbacks,
+    actionsEnabled: Boolean = true,
 ) {
     val palette = LocalSpatialPalette.current
     val abilities = remember(host) { SpatialTerminalPanesModel.abilitiesForHost(host) }
@@ -649,7 +669,7 @@ private fun TerminalHostSection(
                         val openTab: () -> Unit = { callbacks.onOpenNewTab(machineId, space.id, host.kind) }
                         Button(
                             onClick = openTab,
-                            enabled = !busy,
+                            enabled = actionsEnabled && !busy,
                             size = ButtonDefaults.Regular,
                             modifier = Modifier.spatialCompactHitTarget(),
                             colors = ButtonDefaults.buttonColors(
@@ -705,7 +725,7 @@ private fun TerminalHostSection(
                                     }
                                     TerminalCompactChip(
                                         label = stringResource(R.string.spacepro_agent_rename),
-                                        enabled = !busy,
+                                        enabled = actionsEnabled && !busy,
                                         danger = false,
                                         onTrigger = toggleRename,
                                     )
@@ -715,7 +735,7 @@ private fun TerminalHostSection(
                                     val askCloseTab: () -> Unit = { onRequestCloseTab(tab, tabTerminals) }
                                     TerminalCompactChip(
                                         label = stringResource(R.string.spacepro_terminals_close_tab),
-                                        enabled = !busy,
+                                        enabled = actionsEnabled && !busy,
                                         danger = true,
                                         onTrigger = askCloseTab,
                                     )
@@ -748,18 +768,25 @@ private fun TerminalHostSection(
                                         BasicTextField(
                                             value = renameDraft,
                                             onValueChange = onRenameDraftChange,
+                                            enabled = actionsEnabled && !busy,
                                             singleLine = true,
                                             textStyle = spatialMetaStyle().copy(color = palette.primaryInk),
                                             cursorBrush = SolidColor(palette.strongAccentInk),
                                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                                            keyboardActions = KeyboardActions(onDone = { onSubmitRenameTab(tab) }),
+                                            keyboardActions = KeyboardActions(
+                                                onDone = {
+                                                    if (actionsEnabled && !busy && SpatialTerminalPanesModel.isValidTabLabel(renameDraft)) {
+                                                        onSubmitRenameTab(tab)
+                                                    }
+                                                },
+                                            ),
                                             modifier = Modifier.fillMaxWidth(),
                                         )
                                     }
                                     val saveRename: () -> Unit = { onSubmitRenameTab(tab) }
                                     Button(
                                         onClick = saveRename,
-                                        enabled = !busy && SpatialTerminalPanesModel.isValidTabLabel(renameDraft),
+                                        enabled = actionsEnabled && !busy && SpatialTerminalPanesModel.isValidTabLabel(renameDraft),
                                         size = ButtonDefaults.Regular,
                                         modifier = Modifier.spatialCompactHitTarget(),
                                         colors = ButtonDefaults.buttonColors(
@@ -779,6 +806,7 @@ private fun TerminalHostSection(
                                 abilities = abilities,
                                 canWrite = canWrite,
                                 busy = busy,
+                                actionsEnabled = actionsEnabled,
                                 onOpen = { callbacks.onOpenPane(machineId, pane, host.kind) },
                                 onSplit = { dir -> callbacks.onSplitPane(machineId, pane.pane, dir, host.kind) },
                                 onRequestClose = { onRequestClosePane(pane) },
@@ -798,6 +826,7 @@ private fun TerminalPaneRow(
     abilities: HostAbilities,
     canWrite: Boolean,
     busy: Boolean,
+    actionsEnabled: Boolean = true,
     onOpen: () -> Unit,
     onSplit: (PaneSplitDirection) -> Unit,
     onRequestClose: () -> Unit,
@@ -816,7 +845,7 @@ private fun TerminalPaneRow(
             .background(palette.selectedSurface)
             .border(1.dp, palette.subtleBorder, shape)
             .then(if (palette.isDark) Modifier else Modifier.spatialHoverEffect())
-            .clickable(enabled = !busy, role = Role.Button, onClick = openTrigger)
+            .clickable(enabled = actionsEnabled && !busy, role = Role.Button, onClick = openTrigger)
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -867,13 +896,13 @@ private fun TerminalPaneRow(
                     val splitDown: () -> Unit = { onSplit(PaneSplitDirection.Down) }
                     TerminalCompactChip(
                         label = stringResource(R.string.spacepro_terminals_split_right),
-                        enabled = !busy,
+                        enabled = actionsEnabled && !busy,
                         danger = false,
                         onTrigger = splitRight,
                     )
                     TerminalCompactChip(
                         label = stringResource(R.string.spacepro_terminals_split_down),
-                        enabled = !busy,
+                        enabled = actionsEnabled && !busy,
                         danger = false,
                         onTrigger = splitDown,
                     )
@@ -885,7 +914,7 @@ private fun TerminalPaneRow(
                     val askClose: () -> Unit = onRequestClose
                     TerminalCompactChip(
                         label = stringResource(R.string.spacepro_terminals_close_pane),
-                        enabled = !busy,
+                        enabled = actionsEnabled && !busy,
                         danger = true,
                         onTrigger = askClose,
                     )
@@ -1095,6 +1124,7 @@ private fun TerminalCompactChip(
 internal fun TerminalDrawerToggleButton(
     expanded: Boolean,
     onToggle: () -> Unit,
+    actionsEnabled: Boolean = true,
 ) {
     val palette = LocalSpatialPalette.current
     val expandedDesc = stringResource(R.string.spacepro_state_expanded)
@@ -1102,6 +1132,7 @@ internal fun TerminalDrawerToggleButton(
     val toggle: () -> Unit = onToggle
     Button(
         onClick = toggle,
+        enabled = actionsEnabled,
         size = ButtonDefaults.Regular,
         modifier = Modifier
             .spatialCompactHitTarget()

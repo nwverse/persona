@@ -88,6 +88,7 @@ func TestAccessForRejectsMixedOrUnprovenBuiltinTools(t *testing.T) {
 func TestAccessForKeepsReadOnlyReads(t *testing.T) {
 	for _, name := range []string{
 		"kb_search", "todo_list", "task_get", "conversation_read", "agent_read",
+		"expand_event",
 		"direction_get", "inbox_get", "mail_read", "meeting_bookings", "github_read",
 		"subscription_dry_run", "rulebook_read", "cloud_hosts", "phone_write_queue_list",
 		"model_profile_get", "view_get", "owner_messages", "bgjob_status", "dispatch_read",
@@ -128,13 +129,14 @@ func TestCodeModeAllowedProjection(t *testing.T) {
 
 func TestDiscoveryToolsProjectsAccessAndFlag(t *testing.T) {
 	out := map[string]any{}
-	raw := []proto.Tool{{Name: "kb_search"}, {Name: "todo_create"}}
+	raw := []proto.Tool{{Name: "kb_search"}, {Name: "todo_create"}, {Name: "expand_event"}}
 	p := &fakeAccessProvider{known: map[string]bool{}, readOnly: map[string]bool{}}
 	tools, ok, guest := DiscoveryTools(out, raw, p, true, true, false, "")
 	if !ok || guest {
 		t.Fatalf("ok=%v guest=%v", ok, guest)
 	}
-	if len(tools) != 2 || tools[0].Access != proto.ToolAccessRead || tools[1].Access != proto.ToolAccessWrite {
+	if len(tools) != 3 || tools[0].Access != proto.ToolAccessRead || tools[1].Access != proto.ToolAccessWrite ||
+		tools[2].Name != "expand_event" || tools[2].Access != proto.ToolAccessRead {
 		t.Fatalf("access projection wrong: %+v", tools)
 	}
 	if out[CodeModeWireKey] != true {
@@ -196,6 +198,11 @@ func TestCodeWriteTargetNamesProjectsOnlyOfferableWrites(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("CodeWriteTargetNames = %v, want %v", got, want)
 	}
+	// A plan cannot prepare a message, so the plan list leaves it out.
+	want = []string{"connector_write", "persona_settings", "task_update", "todo_update"}
+	if got := CodePlanTargetNames(p, tools); !slices.Equal(got, want) {
+		t.Fatalf("CodePlanTargetNames = %v, want %v", got, want)
+	}
 
 	// A nil provider still projects the built-in offers and never panics.
 	if got := CodeWriteTargetNames(nil, []proto.Tool{{Name: "task_update", Access: proto.ToolAccessWrite}}); !slices.Equal(got, []string{"task_update"}) {
@@ -208,8 +215,8 @@ func TestCodeWriteTargetsForReplyOnlyOnWriteLevels(t *testing.T) {
 	for _, level := range []codemode.Level{codemode.LevelOff, codemode.LevelRead} {
 		out := map[string]any{CodeModeLevelWireKey: level}
 		CodeWriteTargetsForReply(out, nil, tools)
-		if _, ok := out[CodeModeWriteToolsWireKey]; ok {
-			t.Fatalf("level %q must omit write targets", level)
+		if len(out) != 1 {
+			t.Fatalf("level %q must omit write and plan targets: %v", level, out)
 		}
 	}
 
@@ -225,5 +232,8 @@ func TestCodeWriteTargetsForReplyOnlyOnWriteLevels(t *testing.T) {
 	CodeWriteTargetsForReply(out, nil, nil)
 	if _, ok := out[CodeModeWriteToolsWireKey].([]string); !ok {
 		t.Fatalf("empty targets must be a non-nil slice: %#v", out)
+	}
+	if got, ok := out[CodeModePlanToolsWireKey].([]string); !ok || got == nil {
+		t.Fatalf("empty plan targets must be a non-nil slice: %#v", out)
 	}
 }

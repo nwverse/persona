@@ -4,6 +4,7 @@
 // an inert/aria-hidden layer and focus not restored after Escape.
 import { expect, test } from "@playwright/test";
 import {
+  activeFocus,
   collectGeometryViolations,
   expectActiveFocusValid,
   expectEscapeRestoresFocus,
@@ -11,6 +12,7 @@ import {
   expectFocusStepsValid,
   expectLayoutInvariants,
   expectFocusSnapshotValid,
+  expectTabCycle,
   expectTabReaches,
   focusSnapshotFailures,
   walkTabFocus,
@@ -265,4 +267,179 @@ test("Escape restoration helper accepts a clean restore and rejects focus lost t
   await expect(page.locator("#overlay")).toBeVisible();
   const hidden = await rejection(() => expectEscapeRestoresFocus(page, { overlay: page.locator("#overlay"), trigger: page.locator("#open") }));
   expect(hidden).toContain("focus returns to the overlay trigger after Escape");
+});
+
+test("Tab cycle helper accepts a complete trapped cycle with focus rings and rejects escape or missing rings", async ({ page }) => {
+  const ringed = "<style>button:focus-visible{outline:2px solid rgb(0,95,204);outline-offset:1px}</style>";
+  const trapScript = `<script>
+    (() => {
+      const dialog = document.querySelector("#dialog");
+      const buttons = [...dialog.querySelectorAll("button")];
+      dialog.addEventListener("keydown", (event) => {
+        if (event.key !== "Tab") return;
+        event.preventDefault();
+        const index = buttons.indexOf(document.activeElement);
+        const next = event.shiftKey ? (index <= 0 ? buttons.length - 1 : index - 1) : (index < 0 || index === buttons.length - 1 ? 0 : index + 1);
+        buttons[next].focus();
+      });
+    })();
+  </script>`;
+  await page.setContent(`${ringed}<div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">Dialog one</button><button id="d2">Dialog two</button>
+  </div><button id="behind">Behind the dialog</button>${trapScript}`);
+  const cycle = await expectTabCycle(page, { scope: "#dialog", minControls: 2 });
+  expect(cycle.count).toBe(2);
+  expect(cycle.labels).toEqual(['button "Dialog one"', 'button "Dialog two"']);
+  expect(cycle.steps.map((entry) => entry.snapshot.id)).toEqual(["d2", "d1", "d2", "d1"]);
+
+  // A control with its outline and ring removed is rejected by the focus-ring requirement.
+  await page.setContent(`${ringed}<style>#d1:focus-visible{outline:none;box-shadow:none}</style>
+    <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">Dialog one</button><button id="d2">Dialog two</button>
+  </div>${trapScript}`);
+  const ringless = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2, requireFocusRing: true }));
+  expect(ringless).toContain("shows no focus ring");
+
+  // A transparent outline is not a visible focus ring.
+  await page.setContent(`${ringed}<style>#d1:focus-visible{outline:2px solid transparent;box-shadow:none}</style>
+    <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">Dialog one</button><button id="d2">Dialog two</button>
+  </div>${trapScript}`);
+  const transparentOutline = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2, requireFocusRing: true }));
+  expect(transparentOutline).toContain("shows no focus ring");
+
+  // Modern slash-alpha colors with zero alpha are not a visible focus ring either.
+  await page.setContent(`${ringed}<style>#d1:focus-visible{outline:2px solid rgb(0 0 0 / 0);box-shadow:none}</style>
+    <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">Dialog one</button><button id="d2">Dialog two</button>
+  </div>${trapScript}`);
+  const zeroAlphaOutline = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2, requireFocusRing: true }));
+  expect(zeroAlphaOutline).toContain("shows no focus ring");
+
+  // A zero-size box-shadow is not a visible focus ring either.
+  await page.setContent(`${ringed}<style>#d1:focus-visible{outline:none;box-shadow:0 0 0 0 rgb(0,0,0)}</style>
+    <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">Dialog one</button><button id="d2">Dialog two</button>
+  </div>${trapScript}`);
+  const zeroShadow = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2, requireFocusRing: true }));
+  expect(zeroShadow).toContain("shows no focus ring");
+
+  // A shadow with size but a transparent color is not a visible focus ring.
+  await page.setContent(`${ringed}<style>#d1:focus-visible{outline:none;box-shadow:0 0 0 2px rgba(0,0,0,0)}</style>
+    <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">Dialog one</button><button id="d2">Dialog two</button>
+  </div>${trapScript}`);
+  const transparentShadow = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2, requireFocusRing: true }));
+  expect(transparentShadow).toContain("shows no focus ring");
+
+  // A real box-shadow ring with a nonzero spread is accepted.
+  await page.setContent(`<style>button:focus-visible{outline:none;box-shadow:0 0 0 2px rgb(0,95,204)}</style>
+    <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">Dialog one</button><button id="d2">Dialog two</button>
+  </div>${trapScript}`);
+  const shadowCycle = await expectTabCycle(page, { scope: "#dialog", minControls: 2, requireFocusRing: true });
+  expect(shadowCycle.count).toBe(2);
+
+  // Without a trap, the cycle leaves the dialog for the page behind it and fails closed.
+  await page.setContent(`${ringed}<div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">Dialog one</button><button id="d2">Dialog two</button>
+  </div><button id="behind">Behind the dialog</button>`);
+  const escaped = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2 }));
+  expect(escaped).toContain("focus stays inside #dialog");
+});
+
+test("Tab cycle helper rejects a backward trap that skips a middle control", async ({ page }) => {
+  await page.setContent(`<style>button:focus-visible{outline:2px solid rgb(0,95,204)}</style>
+    <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">Dialog one</button><button id="d2">Dialog two</button><button id="d3">Dialog three</button>
+  </div><script>
+    (() => {
+      const dialog = document.querySelector("#dialog");
+      const buttons = [...dialog.querySelectorAll("button")];
+      dialog.addEventListener("keydown", (event) => {
+        if (event.key !== "Tab") return;
+        event.preventDefault();
+        const index = buttons.indexOf(document.activeElement);
+        if (!event.shiftKey) {
+          buttons[(index + 1 + buttons.length) % buttons.length].focus();
+          return;
+        }
+        // Forward is complete, but backward jumps from the first to the last and back, skipping d2.
+        buttons[index <= 0 ? buttons.length - 1 : index === 2 ? 0 : 0].focus();
+      });
+    })();
+  </script>`);
+  const error = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 3 }));
+  expect(error).toMatch(/focus order index|visits every focusable control/);
+});
+
+test("focus ring helper treats CSS Color 4 / none alpha as invisible for outlines and shadows", async ({ page }) => {
+  const trapScript = `<script>
+    (() => {
+      const dialog = document.querySelector("#dialog");
+      const buttons = [...dialog.querySelectorAll("button")];
+      dialog.addEventListener("keydown", (event) => {
+        if (event.key !== "Tab") return;
+        event.preventDefault();
+        const index = buttons.indexOf(document.activeElement);
+        const next = event.shiftKey ? (index <= 0 ? buttons.length - 1 : index - 1) : (index < 0 || index === buttons.length - 1 ? 0 : index + 1);
+        buttons[next].focus();
+      });
+    })();
+  </script>`;
+  const markup = (extraStyle: string) => `<style>button:focus-visible{outline:2px solid rgb(0,95,204)}${extraStyle}</style>
+    <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">Dialog one</button><button id="d2">Dialog two</button>
+  </div>${trapScript}`;
+  for (const color of ["oklch(0.5 0.2 120 / none)", "color(srgb 0 0 0 / none)", "hsl(0 0% 0% / none)"]) {
+    await page.setContent(markup(`#d1:focus-visible{outline:2px solid ${color};box-shadow:none}`));
+    const outlineError = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2, requireFocusRing: true }));
+    expect(outlineError, `${color} outline`).toContain("shows no focus ring");
+  }
+  await page.setContent(markup("#d1:focus-visible{outline:none;box-shadow:0 0 0 2px color(srgb 0 0 0 / none)}"));
+  const shadowError = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2, requireFocusRing: true }));
+  expect(shadowError).toContain("shows no focus ring");
+});
+
+test("focus ring requirement exempts only text-entry controls", async ({ page }) => {
+  await page.setContent(`
+    <input id="text" type="text"><input id="default" /><input id="search" type="search"><input id="email" type="email">
+    <input id="url" type="url"><input id="tel" type="tel"><input id="password" type="password"><input id="number" type="number">
+    <textarea id="textarea"></textarea><div id="editable" contenteditable="true">edit</div>
+    <input id="checkbox" type="checkbox"><input id="radio" type="radio"><input id="range" type="range">
+    <input id="button" type="button" value="Button"><input id="submit" type="submit"><input id="reset" type="reset">
+    <select id="select"><option>One</option></select>
+  `);
+  const expectations: [string, boolean][] = [
+    ["text", false], ["default", false], ["search", false], ["email", false], ["url", false], ["tel", false],
+    ["password", false], ["number", false], ["textarea", false], ["editable", false],
+    ["checkbox", true], ["radio", true], ["range", true], ["button", true], ["submit", true], ["reset", true], ["select", true],
+  ];
+  for (const [id, applicable] of expectations) {
+    await page.locator(`#${id}`).focus();
+    const snapshot = await activeFocus(page);
+    expect(snapshot.present, `${id} focused`).toBe(true);
+    expect(snapshot.focusRingApplicable, `${id} focus ring applicability`).toBe(applicable);
+  }
+
+  // A ringless checkbox is rejected even when the text input in the same trap is exempt.
+  const trapScript = `<script>
+    (() => {
+      const dialog = document.querySelector("#dialog");
+      const items = [...dialog.querySelectorAll("input, button")];
+      dialog.addEventListener("keydown", (event) => {
+        if (event.key !== "Tab") return;
+        event.preventDefault();
+        const index = items.indexOf(document.activeElement);
+        const next = event.shiftKey ? (index <= 0 ? items.length - 1 : index - 1) : (index < 0 || index === items.length - 1 ? 0 : index + 1);
+        items[next].focus();
+      });
+    })();
+  </script>`;
+  await page.setContent(`<style>button:focus-visible{outline:2px solid rgb(0,95,204)} #box:focus-visible{outline:none;box-shadow:none}</style>
+    <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <input id="text" type="text"><input id="box" type="checkbox"><button id="ok">OK</button>
+  </div>${trapScript}`);
+  const error = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2, requireFocusRing: true }));
+  expect(error).toContain("shows no focus ring");
 });
