@@ -1070,10 +1070,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 		a.Kind, a.Text = upReportBlocked, supervisequeue.ReadonlyStopText(s.lang(ctx), a.ReadonlyStopDetails)
 	}
-	switch a.Kind {
-	case upReportProgress, upReportQuestion, upReportBlocked, upReportDone:
-	default:
-		return "", fmt.Errorf("kind must be progress, question, blocked or done")
+	if err := supervisequeue.ValidateReportKind(a.Kind); err != nil {
+		return "", err
 	}
 	quietNow := now // receipt time, before ReportID replay moves `now` to reported_at
 
@@ -1112,11 +1110,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		return "", err
 	}
 	a.PR = strings.TrimSpace(a.PR)
-	fullReport := strings.TrimSpace(a.Text)
-	text := clip(fullReport, 2000)
-	if text == "" {
-		return "", fmt.Errorf("text is empty")
+	fullReport, err := supervisequeue.ValidateReportText(a.Text)
+	if err != nil {
+		return "", err
 	}
+	text := clip(fullReport, 2000)
 	if session == "" {
 		return "Nobody receives this: the call came from outside an agent session.", errNoSupervisor
 	}
