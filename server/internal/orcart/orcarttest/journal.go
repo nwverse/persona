@@ -14,6 +14,7 @@ import (
 //
 //   - a tail or before page goes by the rows' sequences, and its limit counts the rows of the chat's own agent; those
 //     its subagents wrote come on top, up to as many again;
+//   - a page has fewer rows than asked for when they are long (Short);
 //   - an after page reads events: each row they touched once, as it is now, in the order of the rows' sequences, the
 //     ones first written before the cursor among them;
 //   - a cursor of another epoch or past the last event is refused in either direction, and an after page also from an
@@ -28,6 +29,7 @@ type Journal struct {
 	events []*journalRow // by number, less one; nil: an event that wrote no row a page has
 	rows   []*journalRow // in the order they were first written
 	forgot int           // the events up to this number are gone (Forget)
+	most   int           // the most rows of a page, whatever its limit (Short); 0: its limit
 }
 
 type journalRow struct {
@@ -72,6 +74,13 @@ func (j *Journal) Pass(n int) {
 	j.events = append(j.events, make([]*journalRow, n)...)
 }
 
+// Short makes every page from now on have at most n rows, as Orca's have when the rows are long.
+func (j *Journal) Short(n int) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.most = n
+}
+
 // Forget drops the events so far, as Orca does after a day or 4,096 newer ones: the rows stay, and an after page from
 // before now cannot be read any more.
 func (j *Journal) Forget() {
@@ -96,6 +105,9 @@ func (j *Journal) History(params Params) Params {
 	limit := 200
 	if n, ok := params["limit"].(float64); ok {
 		limit = int(n)
+	}
+	if j.most > 0 {
+		limit = min(limit, j.most)
 	}
 	cursor, _ := params["cursor"].(Params)
 	sequence, _ := cursor["sequence"].(float64)

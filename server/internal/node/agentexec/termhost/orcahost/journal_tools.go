@@ -2,6 +2,7 @@ package orcahost
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"maps"
 	"path"
@@ -97,7 +98,7 @@ func chatCall(name string, input journalwire.CallInput, mcp *journalwire.Journal
 			return tool, out
 		}
 	}
-	return firstOf(name, "tool"), in
+	return cmp.Or(name, "tool"), in
 }
 
 // inputOf is a call's input by key, without the empty ones; an input that is no object goes under "input".

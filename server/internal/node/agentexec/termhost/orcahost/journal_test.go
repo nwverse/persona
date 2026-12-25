@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/journalwire"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -278,6 +279,13 @@ func TestChatChangesShowOnce(t *testing.T) {
 		}
 		if want := []string{"update main.go +1 -1 false", "add new.go +1 -0 true", "delete old.go +0 -1 false"}; !reflect.DeepEqual(got, want) {
 			t.Errorf("changes %q, want %q", got, want)
+		}
+		// Cut by Orca in the middle of the next file's mark: the mark's start is no line of the file before.
+		whole := b["patch"].(string)
+		head := whole[:strings.Index(whole, "\ndiff --git a/new.go")+len("\ndiff --g")]
+		cut := changesOf(orcart.JournalBody{Kind: "diff", Paths: []string{"main.go", "new.go", "old.go"}, Patch: &journalwire.JournalText{Head: head, ByteLength: len(whole), Truncated: true}})
+		if len(cut) != 3 || cut[0].diff != hunk || !cut[0].cut || cut[1].diff != "" || cut[2].path != "old.go" {
+			t.Errorf("cut in a mark %+v", cut)
 		}
 	})
 	t.Run("Codex's edit under way, then refused", func(t *testing.T) {

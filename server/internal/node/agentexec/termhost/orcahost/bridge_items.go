@@ -27,15 +27,16 @@ import (
 
 const (
 	journalRows = 200   // the most rows Orca gives in one read (its subagents' come on top)
-	journalNear = 100   // rows read beside a page's own: a change may lie outside the page its call is on, or the call
-	journalEdge = 64    // the same around a stretch, in sequence numbers
+	journalNear = 20    // rows read first before a catch-up's own: what was written again, or a change's call, is mostly near
+	journalEdge = 64    // rows read around a stretch for the change of a call in it, in sequence numbers
 	backRows    = 2_000 // how far a page of whole exchanges goes back at most, in rows
 	backItems   = 2_000 // and in items
 	afterItems  = 500   // the most new items of one catch-up
 	rangeItems  = 1_000 // the most items of one stretch
 
 	// What every app showing a chat has of it at the least: the exchanges its newest page began with, and of a chat it
-	// keeps in the background the newest items.
+	// keeps in the background the newest items. (A browser that follows a chat keeps fewer, and leaves out itself what a
+	// catch-up brings from before them, #41364.)
 	appTurns = 2
 	appItems = 500
 )
@@ -148,7 +149,7 @@ func (j *chatJournal) back(ctx context.Context, before int64, turns, limit int) 
 		size = min(max(limit, 20), journalRows)
 	}
 	past, err := j.before(ctx, before, size, func(p *past) bool {
-		return (turns > 0 && p.prompts >= turns || turns <= 0 && p.items >= limit) && !lacksCall(p.rows)
+		return (turns > 0 && p.prompts >= turns || turns <= 0 && p.items >= limit) && !lacksCallOf(p.rows, nil)
 	})
 	if err != nil {
 		return nil, err
@@ -173,7 +174,8 @@ type past struct {
 	older          bool
 }
 
-// before reads back from a place (0: the journal's end), size rows at a time, until that is enough or 2,000 rows.
+// before reads back from a place (0: the journal's end) until that is enough or 2,000 rows are there: size rows first, and
+// more with every read, up to what Orca gives.
 func (j *chatJournal) before(ctx context.Context, place int64, size int, enough func(*past) bool) (*past, error) {
 	p, direction := &past{}, "tail"
 	if place > 0 {
@@ -191,10 +193,10 @@ func (j *chatJournal) before(ctx context.Context, place int64, size int, enough 
 				p.prompts++
 			}
 		}
-		if !p.older || p.first == 0 || place > 0 && p.first >= place || enough(p) || len(p.rows) >= backRows && !lacksCall(p.rows) {
+		if !p.older || p.first == 0 || place > 0 && p.first >= place || len(p.rows) >= backRows || enough(p) {
 			return p, nil
 		}
-		direction, place = "before", p.first
+		direction, place, size = "before", p.first, min(2*size, journalRows)
 	}
 }
 
@@ -209,15 +211,9 @@ func firstPlace(page *orcart.HistoryPage) int64 {
 // pageStart is the first of items a page of the last turns exchanges, or else of the last limit items, has. A page does
 // not start inside a row, nor between a change and the call that made it.
 func pageStart(rows []orcart.JournalItem, items []proto.Item, turns, limit int) int {
-	i := len(items)
+	i := max(len(items)-limit, 0)
 	if turns > 0 {
-		for n := 0; i > 0 && n < turns && len(items)-i < backItems; {
-			if i--; transcript.IsPagePrompt(items[i]) {
-				n++
-			}
-		}
-	} else {
-		i = max(i-limit, 0)
+		i = exchangesStart(items, turns)
 	}
 	if i == 0 || i == len(items) {
 		return i
@@ -234,6 +230,17 @@ func pageStart(rows []orcart.JournalItem, items []proto.Item, turns, limit int) 
 	return slices.IndexFunc(items, func(it proto.Item) bool { return int64(it.Seq) >= from })
 }
 
+// exchangesStart is the first of items the last turns exchanges have: the question of the first of them.
+func exchangesStart(items []proto.Item, turns int) int {
+	i := len(items)
+	for n := 0; i > 0 && n < turns && len(items)-i < backItems; {
+		if i--; transcript.IsPagePrompt(items[i]) {
+			n++
+		}
+	}
+	return i
+}
+
 // callsWithChanges is, by the place of each call that made changes, the place of the last of them.
 func callsWithChanges(rows []orcart.JournalItem) map[int64]int64 {
 	of, _ := callChanges(rows)
@@ -244,16 +251,15 @@ func callsWithChanges(rows []orcart.JournalItem) map[int64]int64 {
 	return last
 }
 
-// lacksCall: one of the first of rows is a change whose call is not among them, and so on the page before.
-func lacksCall(rows []orcart.JournalItem) bool {
-	return slices.ContainsFunc(rows[:min(len(rows), 20)], func(row orcart.JournalItem) bool { return changeWithoutCall(rows, row) })
-}
-
-func changeWithoutCall(rows []orcart.JournalItem, row orcart.JournalItem) bool {
-	call := changeCall(row)
-	return call != "" && !slices.ContainsFunc(rows, func(r orcart.JournalItem) bool {
-		return r.Body.Kind == journalwire.KindToolCall && r.Body.CallID == call
-	})
+// lacksCallOf: one of rows is a change whose call is neither among them nor in others, and so further back.
+func lacksCallOf(rows, others []orcart.JournalItem) bool {
+	calls := map[journalwire.CallID]bool{"": true} // a change that names no call lacks none
+	for _, row := range slices.Concat(rows, others) {
+		if row.Body.Kind == journalwire.KindToolCall {
+			calls[row.Body.CallID] = true
+		}
+	}
+	return slices.ContainsFunc(rows, func(row orcart.JournalItem) bool { return !calls[changeCall(row)] })
 }
 
 // ---- on from a place ----
@@ -266,18 +272,19 @@ func (j *chatJournal) since(ctx context.Context, after int64) (*itemsPage, error
 	items, to := []proto.Item{}, j.live
 	if after < j.live {
 		rows, through, err := j.touched(ctx, after)
-		shown := func(orcart.JournalItem) bool { return true }
-		switch {
-		case lostPlace(err):
-			rows, through, err = j.writtenSince(ctx, after)
-		case err == nil:
-			rows, shown, err = j.inWhatAppsHave(ctx, after, rows)
+		forgot := lostPlace(err)
+		if forgot { // what was written again before the event cannot be told any more: withPast has it all
+			rows, through, err = j.forward(ctx, after, j.live, afterItems)
 		}
 		if err != nil {
 			return nil, err
 		}
+		rows, opts, err := j.withPast(ctx, after, rows, forgot)
+		if err != nil {
+			return nil, err
+		}
 		var end int64
-		if items, end = firstNew(chatItems(rows, itemOptions{shown: shown}), after, afterItems); end > 0 {
+		if items, end = firstNew(chatItems(rows, opts), after, afterItems); end > 0 {
 			through = end
 		}
 		to = through
@@ -320,62 +327,52 @@ func lostPlace(err error) bool {
 	return errors.As(err, &reset) && reset != journalwire.ResetEpochChanged
 }
 
-// writtenSince is touched for an event Orca has forgotten: the rows first written after it, and all of the exchange it
-// is in. One of those may have been written again since, and which one nothing tells; all of them, as a fold an app shows
-// of that exchange gives way to its steps.
-func (j *chatJournal) writtenSince(ctx context.Context, after int64) ([]orcart.JournalItem, int64, error) {
-	var rows []orcart.JournalItem
-	if after > 0 {
-		near, err := j.before(ctx, after+1, journalNear, func(p *past) bool { return p.prompts > 0 })
-		if err != nil {
-			return nil, 0, err
-		}
-		if items := chatItems(near.rows, itemOptions{}); len(items) > 0 {
-			start := int64(items[pageStart(near.rows, items, 1, 0)].Seq)
-			rows = slices.DeleteFunc(near.rows, func(row orcart.JournalItem) bool { return row.Sequence < start })
-		}
-	}
-	more, to, err := j.forward(ctx, after, j.live, afterItems)
-	return append(rows, more...), to, err
-}
-
-// inWhatAppsHave says which of the rows touched since an event a catch-up shows, and adds the ones they are paired with.
-// A row from before the event is shown where every app has the chat already. An app told of one before that would take
-// it for the start of what it has and ask for older pages from there, and never get what lies between; it gets that row
-// with the older page.
-func (j *chatJournal) inWhatAppsHave(ctx context.Context, after int64, touched []orcart.JournalItem) (rows []orcart.JournalItem, shown func(orcart.JournalItem) bool, err error) {
-	oldest, again := after, false
-	ids := make(map[string]bool, len(touched))
-	for _, row := range touched {
+// withPast adds the rows from before an event that the ones since are paired with (a change's call, a call's change), and
+// says which of all of them a catch-up shows: those written since, or, when Orca forgot which were written again, every
+// row (a fold an app shows of an exchange gives way to all of its steps). None from before the place every app has the
+// chat from: an app would take it for the start of what it has, ask for older pages from there, and never get what lies
+// between. It gets that row with the older page.
+func (j *chatJournal) withPast(ctx context.Context, after int64, since []orcart.JournalItem, forgot bool) ([]orcart.JournalItem, itemOptions, error) {
+	oldest, needed := after+1, forgot || halfPaired(since)
+	ids := make(map[string]bool, len(since))
+	for _, row := range since {
 		ids[row.ItemID] = true
 		if row.Sequence <= after && len(chatItems([]orcart.JournalItem{row}, itemOptions{})) > 0 {
-			oldest, again = min(oldest, row.Sequence), true
+			oldest, needed = min(oldest, row.Sequence), true
 		}
 	}
-	if after == 0 || !again && !halfPaired(touched) {
-		return touched, func(orcart.JournalItem) bool { return true }, nil
+	if after == 0 || !needed {
+		return since, itemOptions{}, nil
 	}
-	near, err := j.before(ctx, after+1, journalNear, func(p *past) bool {
-		return p.first <= oldest || p.prompts >= appTurns || p.items >= appItems
+	most := appItems
+	if forgot {
+		most = backItems // all of it is told, so what an app has goes on from it
+	}
+	past, err := j.before(ctx, after+1, journalNear, func(p *past) bool {
+		return (!forgot && p.first <= oldest || p.prompts >= appTurns || p.items >= most) && !lacksCallOf(since, p.rows) &&
+			!(forgot && lacksCallOf(p.rows, nil))
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, itemOptions{}, err
 	}
-	from := int64(0)
-	if near.older {
-		from = near.first
+	opts := itemOptions{}
+	if past.older {
+		opts.from = past.first
 	}
-	items := chatItems(near.rows, itemOptions{})
-	if start := max(pageStart(near.rows, items, appTurns, 0), len(items)-appItems); start > 0 && start < len(items) {
-		from = int64(items[start].Seq)
+	items := chatItems(past.rows, itemOptions{})
+	if start := max(exchangesStart(items, appTurns), len(items)-most); start > 0 && start < len(items) {
+		opts.from = int64(items[start].Seq)
 	}
-	rows = touched
-	for _, row := range near.rows {
+	if !forgot {
+		opts.shown = func(row orcart.JournalItem) bool { return ids[row.ItemID] }
+	}
+	rows := slices.Clone(since)
+	for _, row := range past.rows {
 		if !ids[row.ItemID] {
 			rows = append(rows, row)
 		}
 	}
-	return rows, func(row orcart.JournalItem) bool { return ids[row.ItemID] && row.Sequence >= from }, nil
+	return rows, opts, nil
 }
 
 // halfPaired: rows may have a change without its call, or an edit without its change, the other half being older and
@@ -388,11 +385,8 @@ func halfPaired(rows []orcart.JournalItem) bool {
 				return true
 			}
 		}
-		if changeWithoutCall(rows, row) {
-			return true
-		}
 	}
-	return false
+	return lacksCallOf(rows, nil)
 }
 
 // firstNew is items up to the most new ones (placed after after) a page has, whole rows; end is the place of the last
@@ -448,11 +442,8 @@ func (j *chatJournal) stretch(ctx context.Context, from, through int64) (*itemsP
 	if err != nil {
 		return nil, err
 	}
-	items := chatItems(rows, itemOptions{shown: func(row orcart.JournalItem) bool {
-		return row.Sequence >= from && row.Sequence <= through
-	}})
 	// A change just past the stretch is on its call here; the call of one just before it is the stretch before's.
-	items = slices.DeleteFunc(items, func(it proto.Item) bool { return int64(it.Seq) < from })
+	items := chatItems(rows, itemOptions{from: from, shown: func(row orcart.JournalItem) bool { return row.Sequence <= through }})
 	items, end := firstNew(items, from-1, rangeItems)
 	if to = min(to, through); end > 0 {
 		to = end
@@ -474,18 +465,14 @@ func (b *Bridge) item(ctx context.Context, orca, id string) (any, error) {
 		return nil, gone
 	}
 	j := &chatJournal{c: b.c, orca: orca}
-	var rows []orcart.JournalItem
-	at := -1
-	for _, edge := range []int64{journalEdge, 0} { // with the change an edit made after it, or alone when long rows follow
-		page, err := j.read(ctx, "before", seq+1+edge, journalNear)
-		if err != nil {
-			return nil, orcaWriteErr(err)
-		}
-		rows = ownRows(page.Items)
-		if at = slices.IndexFunc(rows, func(row orcart.JournalItem) bool { return row.Sequence == seq }); at >= 0 {
-			break
-		}
+	if _, err := j.read(ctx, "tail", 0, 1); err != nil {
+		return nil, orcaWriteErr(err)
 	}
+	rows, _, err := j.forward(ctx, seq-1, min(seq+journalEdge, j.live), rangeItems) // with the change an edit made after it
+	if err != nil {
+		return nil, orcaWriteErr(err)
+	}
+	at := slices.IndexFunc(rows, func(row orcart.JournalItem) bool { return row.Sequence == seq })
 	if at < 0 {
 		return nil, gone
 	}

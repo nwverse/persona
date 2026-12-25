@@ -66,7 +66,11 @@ func changesOf(body orcart.JournalBody) []fileChange {
 	}
 	var parts []string
 	if body.Patch != nil {
-		parts = strings.Split("\n"+body.Patch.Head, "\n"+fileMark)[1:] // before the first mark: nothing
+		head := body.Patch.Head
+		if i := strings.LastIndex(head, "\n"); i >= 0 && body.Patch.Truncated && strings.HasPrefix(fileMark, head[i+1:]) {
+			head = head[:i] // cut in the middle of the next file's mark
+		}
+		parts = strings.Split("\n"+head, "\n"+fileMark)[1:] // before the first mark: nothing
 	}
 	if len(parts) > len(body.Paths) {
 		parts = nil

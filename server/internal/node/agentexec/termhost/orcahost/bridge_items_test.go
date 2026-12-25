@@ -349,6 +349,55 @@ func TestCatchUpKeepsAChangeOnItsCall(t *testing.T) {
 	}
 }
 
+// An edit may end long after the questions that followed it, and its change is written then. The two stay one card: a page
+// goes back to the call, however far; and an app that has the chat from later on is told of neither, also when Orca forgot
+// what happened meanwhile. (Found by TestRapidChatShowsWhatWasWritten.)
+func TestAChangeStaysWithACallFromLongAgo(t *testing.T) {
+	const file = "/w/app/main.go"
+	edit := func(state string) body {
+		return called("c1", "edit_file", `{"file_path":"/w/app/main.go","old_string":"80","new_string":"8080"}`, state)
+	}
+	c := newPagedChat(t)
+	c.j.Short(5)
+	c.j.Write("u1", said("user", "Change the port"))
+	c.j.Write("tool:c1", edit("running"))
+	for i := range 30 {
+		c.j.Write(fmt.Sprintf("u-%d", i), said("user", fmt.Sprintf("Question %d", i)))
+	}
+	var app, forgetful openApp
+	app.open(c.page(`{"turns":2}`))
+	forgetful.open(c.page(`{"turns":2}`))
+	c.j.Write("tool:c1", edit("completed"))
+	c.j.Write(changeID("c1", file), changed(file, acpDiff))
+	c.j.Write("a1", said("assistant", "Changed."))
+	app.catchUp(c.page(`{"after_seq":%d}`, app.to))
+	c.j.Forget()
+	c.j.Write("a2", said("assistant", "All of it."))
+	app.catchUp(c.page(`{"after_seq":%d}`, app.to))
+	forgetful.catchUp(c.page(`{"after_seq":%d}`, forgetful.to))
+	for name, a := range map[string]*openApp{"kept up": &app, "away while Orca forgot": &forgetful} {
+		if got := a.shows(); len(got) != 4 || got[0].Text != "Question 28" || got[2].Text != "Changed." || got[3].Text != "All of it." {
+			t.Errorf("%s: it shows %+v", name, got)
+		}
+	}
+	page := c.page(`{"turns":2}`)
+	if page.Items[0].Text != "Change the port" && page.Items[0].ToolUseID != "c1" {
+		t.Fatalf("the newest page starts with %+v, not with the call", page.Items[0])
+	}
+	edits := 0
+	for _, it := range page.Items {
+		if it.Kind == proto.KindToolUse {
+			edits++
+		}
+		if it.ToolUseID == "c1" && it.Kind == proto.KindToolResult && it.Outcome.Patch != hunk {
+			t.Errorf("the call's result %+v", it.Outcome)
+		}
+	}
+	if edits != 1 {
+		t.Errorf("the change shows %d times", edits)
+	}
+}
+
 // longChat writes n exchanges of every kind of row a chat has: words, commands, edits with their changes, a subagent's
 // rows, Orca's own.
 func longChat(j *orcarttest.Journal, n int) {
@@ -603,6 +652,10 @@ func TestItemWhole(t *testing.T) {
 			t.Errorf("item %q: %v, %v", id, got, err)
 		}
 	}
+	c.j.Short(1) // long rows: an edit and its change come in different pages
+	if got := item("3#1"); got.Outcome == nil || len(got.Outcome.Files) != 1 || got.Outcome.Files[0].Adds != 2000 {
+		t.Errorf("the change, read row by row %+v", got.Outcome)
+	}
 	c.fake.Lack("agentSession.item") // an Orca before 1.4.272
 	if got := item("1#1"); got.Text != long[:16<<10]+transcript.ClipNote(len(long)) {
 		t.Errorf("without agentSession.item: %d bytes, ending %q", len(got.Text), got.Text[len(got.Text)-60:])
@@ -630,7 +683,9 @@ func TestBotMessagesAreWordsAndSteps(t *testing.T) {
 	c.j.Write("pic", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "text", "text": "Like this"}, body{"type": "image-ref", "path": "/home/example/shot.png"}}})
 	c.j.Write("a1", body{"kind": "message", "role": "assistant", "blocks": []any{body{"type": "text", "text": "Done."}, body{"type": "chart", "spec": body{}},
 		body{"type": "tool-call", "name": "execute", "input": body{"command": "npm test"}}, body{"type": "tool-result", "output": "ok"}}})
-	c.j.Write("tool:c3", called("c3", "execute", `{"command":"npm run build"}`, "running"))
+	c.j.Write("tool:c3", called("c3", "execute", `{"command":"npm run format"}`, "completed", ended("", 0)))
+	c.j.Write(changeID("c3", "/w/app/main.go"), changed("/w/app/main.go", acpDiff)) // a command's change is an edit beside it, as in the chat
+	c.j.Write("tool:c4", called("c4", "execute", `{"command":"npm run build"}`, "running"))
 	show := func(messages []agents.Message) (got []string) {
 		for _, m := range messages {
 			for _, b := range m.Blocks {
@@ -643,7 +698,7 @@ func TestBotMessagesAreWordsAndSteps(t *testing.T) {
 	want := []string{"u1|user|text||||Change the port|",
 		`steps:u1|assistant|tool-call|Bash, Edit ×2|completed|new.go||["Bash: npm test","Edit: /w/app/main.go","Edit: new.go"]`,
 		"pic|user|text||||Like this|", "pic|user|attachment|shot.png||||", "a1|assistant|text||||Done.|",
-		`a1|assistant|tool-call|Bash ×2|running|npm run build||["Bash: npm test","Bash: npm run build"]`}
+		`a1|assistant|tool-call|Bash ×3, Edit|running|npm run build||["Bash: npm test","Bash: npm run format","Edit: /w/app/main.go","Bash: npm run build"]`}
 	if got := show(botMessages(rows, false)); !reflect.DeepEqual(got, want) {
 		t.Fatalf("messages\n %s\nwant\n %s", strings.Join(got, "\n "), strings.Join(want, "\n "))
 	}

@@ -30,6 +30,8 @@ type itemOptions struct {
 	// shown: the rows asked for (nil: all). The others are only there for a change to find its call, and a call its
 	// change; a call goes out again with a change that is shown, since the change is on it.
 	shown func(orcart.JournalItem) bool
+	// from: the first place asked for. A row before it makes no item in any case, and neither does its change after it.
+	from int64
 	// whole: long texts are not cut as a page cuts them.
 	whole bool
 }
@@ -42,7 +44,7 @@ func chatItems(rows []orcart.JournalItem, opts itemOptions) []proto.Item {
 	shown := func(i int) bool { return opts.shown == nil || opts.shown(rows[i]) }
 	for i, row := range rows {
 		w.row, w.n = row, 0
-		w.muted = !shown(i) && !slices.ContainsFunc(of[i], shown)
+		w.muted = row.Sequence < opts.from || !shown(i) && !slices.ContainsFunc(of[i], shown)
 		switch row.Body.Kind {
 		case journalwire.KindMessage:
 			w.message(row.Body)

@@ -217,8 +217,8 @@ func agentBotRead(ctx context.Context, c *orcart.Client, sessionID, cursor strin
 		return nil, err
 	}
 	rows, older, next := ownRows(history.Items), history.HasOlder, history.NextCursor
-	// The bot's steps are told with the words before them, so a page goes back to some.
-	for reads := 1; limit > 1 && reads < agentBotReads && older && !startsWithWords(rows); reads++ {
+	// The bot's steps are told with the words before them, and a change with its call, so a page goes back to those.
+	for reads := 1; limit > 1 && reads < agentBotReads && older && (!startsWithWords(rows) || lacksCallOf(rows, nil)); reads++ {
 		more, err := c.History(ctx, sessionID, next, limit)
 		if err != nil {
 			return nil, err
@@ -244,7 +244,7 @@ func startsWithWords(rows []orcart.JournalItem) bool {
 		if _, words := botWords(row.Body); len(words) > 0 {
 			return true
 		}
-		if len(botSteps(row)) > 0 {
+		if len(botSteps(row, false)) > 0 {
 			return false
 		}
 	}
@@ -274,12 +274,14 @@ func botMessages(rows []orcart.JournalItem, older bool) []agents.Message {
 		}
 		steps = nil
 	}
-	for _, row := range ownRows(rows) {
+	rows = ownRows(rows)
+	_, taken := callChanges(rows)
+	for i, row := range rows {
 		if role, words := botWords(row.Body); len(words) > 0 && row.ItemID != "" {
 			line()
 			out = append(out, agents.Message{ExternalID: row.ItemID, Role: role, CreateTimeMs: row.ObservedAt, Position: row.Sequence, Blocks: words})
 		}
-		steps = append(steps, botSteps(row)...)
+		steps = append(steps, botSteps(row, taken[i])...)
 	}
 	line()
 	return out
@@ -311,8 +313,8 @@ type botStep struct {
 	place, at   int64
 }
 
-// botSteps are the tool calls a row holds, or the changes no call of its own made.
-func botSteps(row orcart.JournalItem) (steps []botStep) {
+// botSteps are the tool calls a row holds, or the changes it does (taken: the call that made them tells of them).
+func botSteps(row orcart.JournalItem, taken bool) (steps []botStep) {
 	add := func(tool, about string, state journalwire.CallState) {
 		steps = append(steps, botStep{tool: tool, about: firstLine(about), state: state, place: row.Sequence, at: row.ObservedAt})
 	}
@@ -324,7 +326,7 @@ func botSteps(row orcart.JournalItem) (steps []botStep) {
 	case journalwire.KindToolCall:
 		call(body.Name, body.Input, body.MCP, body.State)
 	case journalwire.KindDiff:
-		if changeCall(row) == "" { // else the call that made it tells of it
+		if !taken {
 			for _, c := range changesOf(body) {
 				add(toolEdit, c.path, journalwire.CallCompleted)
 			}
