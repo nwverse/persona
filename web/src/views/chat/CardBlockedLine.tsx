@@ -8,6 +8,7 @@ import { t } from "../../i18n";
 import { cardToRead } from "../../lib/answer-target";
 import { errorText } from "../../lib/api";
 import { attachLive } from "../../lib/attach-live";
+import { engineName } from "../../lib/engine-names";
 import { sessionCan } from "../../lib/format";
 import { lazyPage } from "../../lib/lazy-page";
 import { getSession, useStore } from "../../lib/store";
@@ -132,11 +133,12 @@ export function CardToReadFooter({ ix }: { ix: Interaction }) {
       .catch((e) => { toast(t("chat-chatview.interrupt_failed", { error: errorText(e) }), "error"); })
       .finally(() => { setStopping(false); });
   };
+  const readApp = cardToRead(ix);
   return (
     <>
-      <p data-card-to-read={cardToRead(ix)} role="status" className="flex min-w-0 flex-1 basis-56 items-start gap-1.5 text-label leading-snug text-ink-2">
+      <p data-card-to-read={readApp} role="status" className="flex min-w-0 flex-1 basis-56 items-start gap-1.5 text-label leading-snug text-ink-2">
         <Icon name="monitor" size={13} stroke={2.2} className="mt-0.5 shrink-0 text-ink-3" />
-        <span className="min-w-0 [overflow-wrap:anywhere]">{t("chat-cardblocked.orca")}</span>
+        <span className="min-w-0 [overflow-wrap:anywhere]">{t("chat-cardblocked.answer_in_app", { app: engineName(readApp ?? "") })}</span>
       </p>
       {canStop && (
         <Button size="sm" className="touch-hit shrink-0" busy={stopping} disabled={stopping} onClick={stop}>

@@ -3,7 +3,7 @@
   "computer": "This session can't be answered from here. Answer it on the computer.",
   "hooks_review": "Review the hooks in the original Codex terminal.",
   "source_unavailable": "Waiting for the original question to reconnect.",
-  "orca": "This version of Orca takes the answer only in Orca itself, on the computer or in its phone app.",
+  "answer_in_app": "This version of {app} takes the answer only in {app} itself, on the computer or in its phone app.",
   "questions_title": "The agent has several questions",
   "stop": "Stop"
 }

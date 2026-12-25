@@ -10,6 +10,7 @@ vi.hoisted(() => {
 });
 import { InteractionCard } from "./Interactions";
 import { setToken } from "../../lib/api";
+import { engineName } from "../../lib/engine-names";
 import { waitingAgents } from "../../lib/inbox";
 import { getState, reset, upsertSession } from "../../lib/store";
 import { t } from "../../i18n";
@@ -60,11 +61,13 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+const orcaLine = () => t("chat-cardblocked.answer_in_app", { app: engineName("orca") });
+
 it("shows every choice of a question as text and says where to answer", async () => {
   await show(question);
   expect(card().textContent).toContain("Which database?");
   expect([...card().querySelectorAll("li")].map((li) => li.textContent)).toEqual(["Postgres — the one we run", "SQLite"]);
-  expect(line()?.textContent).toBe(t("chat-cardblocked.orca"));
+  expect(line()?.textContent).toBe(orcaLine());
   expect(host.querySelector("[data-card-blocked]")).toBeNull();
   // Stop alone: no option, no box to write in, no hand back, and nothing greyed out
   expect(buttons().map((b) => b.textContent)).toEqual([t("chat-cardblocked.stop")]);
@@ -78,7 +81,7 @@ it("lays out several questions as distinct structured blocks with their choices"
   expect(card().textContent).toContain("1. Which tests?");
   expect(card().textContent).toContain("2. Where?");
   expect([...card().querySelectorAll("li")].map((li) => li.textContent)).toEqual(["Unit", "E2E — the slow ones", "staging"]);
-  expect(line()?.textContent).toBe(t("chat-cardblocked.orca"));
+  expect(line()?.textContent).toBe(orcaLine());
 });
 
 it("shows the command of a permission and the plan of an approval, with no way to answer them", async () => {
@@ -88,7 +91,7 @@ it("shows the command of a permission and the plan of an approval, with no way t
   await show({ ...plan, id: "orca_2" });
   expect(card().textContent).toContain("Read the parser");
   expect(host.querySelector("[data-plan-mode]")).toBeNull();
-  expect(line()?.textContent).toBe(t("chat-cardblocked.orca"));
+  expect(line()?.textContent).toBe(orcaLine());
 });
 
 it("stops the turn, where the chat can be stopped", async () => {
