@@ -382,6 +382,7 @@ type codeStatus struct {
 		} `json:"alerts"`
 	} `json:"requested"`
 	InUse struct {
+		ID            string  `json:"cloudSpaceInstanceId"`
 		Phase         string  `json:"phase"`
 		Compute       compute `json:"computeConfig"`
 		Free          bool    `json:"free"`
@@ -558,7 +559,8 @@ func (a *adapter) toInstance(loc, account, project string, s *studio, m *members
 	if in.DisplayName == "" {
 		in.DisplayName = s.ID
 	}
-	if name := s.machine(); name != "" {
+	// off, the saved machine is only a guess at the next one: machineNote says so, a spec line would not
+	if name := s.machine(); name != "" && !core.Offers(in.Actions, wire.CloudActionKindStart) {
 		in.Spec = &wire.CloudSpec{Size: name}
 	}
 
@@ -579,10 +581,13 @@ func (a *adapter) toInstance(loc, account, project string, s *studio, m *members
 			"Persona Link does not come back by itself after a restart: start it in ~/.lightning_studio/on_start.sh",
 			"重启后 Persona Link 不会自己回来：把它写进 ~/.lightning_studio/on_start.sh"))
 	case wire.CloudInstanceStateUnknown:
+		if a := s.CodeStatus.alert(); a != "" {
+			notes = append(notes, alertNote(loc, a))
+		}
 		notes = append(notes, core.T(loc, "Lightning reports ", "Lightning 报告状态：")+
 			core.OneLine(strings.TrimPrefix(use.Phase, phasePrefix), 60), clip(use.StatusMessage))
 	default:
-		if a := s.CodeStatus.alert(); a != "" && state == wire.CloudInstanceStateStarting {
+		if a := s.CodeStatus.alert(); a != "" && state != wire.CloudInstanceStateTerminated {
 			notes = append(notes, alertNote(loc, a))
 		}
 		notes = append(notes, clip(use.StatusMessage))
@@ -850,28 +855,29 @@ func (a *adapter) start(ctx context.Context, act core.Action, acct *account, pro
 	if err := a.call(ctx, acct, http.MethodGet, "/v1/projects/"+url.PathEscape(project), nil, nil, &teamspace); err != nil {
 		return wire.CloudActionResult{}, notAsked(err)
 	}
+	var started struct {
+		ID string `json:"cloudSpaceInstanceId"`
+	}
 	body := map[string]any{"compute_config": map[string]any{"spot": teamspace.Settings.Spot}}
-	if err := a.call(ctx, acct, http.MethodPost, studiosPath(project)+"/"+url.PathEscape(s.ID)+"/start", nil, body, nil); err != nil {
+	if err := a.call(ctx, acct, http.MethodPost, studiosPath(project)+"/"+url.PathEscape(s.ID)+"/start", nil, body, &started); err != nil {
 		return wire.CloudActionResult{}, err
 	}
-	if alert := a.watchStart(ctx, acct, project, s.ID); alert != "" {
-		msg := vendor + ": " + alert
-		if e := byWords(msg); e != nil {
-			return wire.CloudActionResult{}, e
-		}
-		return wire.CloudActionResult{}, core.Refused("%s", msg)
+	if failed := a.watchStart(ctx, acct, project, s.ID, started.ID); failed != nil {
+		return wire.CloudActionResult{}, failed
 	}
 	return wire.CloudActionResult{Status: wire.CloudActionStatusAccepted, Message: core.T(act.Locale,
 		"Asked Lightning AI to start the Studio. ", "已请 Lightning AI 启动 Studio。") + machineNote(act.Locale, s, state)}, nil
 }
 
-// watchStart is what Lightning says went wrong right after it accepted a start, "" when nothing did while it was
-// watched or the machine runs. A look that fails says nothing about the start.
-func (a *adapter) watchStart(ctx context.Context, acct *account, project, id string) string {
+// watchStart is what went wrong right after Lightning accepted a start, nil when nothing did while it was watched or the
+// machine runs. It takes for a failure what Lightning's own client does (cli/src/commands/studio_lifecycle.rs): an alert
+// about the requested machine, or a machine that failed or is stopping, stopped or deleted. machine is the one this
+// start made, "" when Lightning did not say: another one's phase says nothing about it. A look that fails says nothing.
+func (a *adapter) watchStart(ctx context.Context, acct *account, project, id, machine string) *core.Error {
 	for range int(startWatch / startLook) {
 		select {
 		case <-ctx.Done():
-			return ""
+			return nil
 		case <-time.After(a.look):
 		}
 		var now codeStatus
@@ -879,13 +885,30 @@ func (a *adapter) watchStart(ctx context.Context, acct *account, project, id str
 			continue
 		}
 		if alert := now.alert(); alert != "" {
-			return alert
+			msg := vendor + ": " + alert
+			if e := byWords(msg); e != nil {
+				return e
+			}
+			return core.Refused("%s", msg)
 		}
-		if strings.TrimPrefix(now.InUse.Phase, phasePrefix) == "RUNNING" {
-			return ""
+		if machine != "" && now.InUse.ID != "" && now.InUse.ID != machine {
+			continue
+		}
+		switch phase := strings.TrimPrefix(now.InUse.Phase, phasePrefix); phase {
+		case "RUNNING":
+			return nil
+		case "FAILED", "STOPPING", "STOPPED", "DELETED":
+			msg := vendor + ": " + core.T(core.Locale(ctx), "the start ended as ", "启动后变成 ") + phase
+			if why := clip(now.InUse.StatusMessage); why != "" {
+				msg += " · " + why
+			}
+			if e := byWords(msg); e != nil {
+				return e
+			}
+			return core.Failed("%s", msg)
 		}
 	}
-	return ""
+	return nil
 }
 
 func (a *adapter) stop(ctx context.Context, act core.Action, acct *account, project string, s *studio) (wire.CloudActionResult, error) {

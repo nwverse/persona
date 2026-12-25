@@ -208,7 +208,7 @@ func TestDetail(t *testing.T) {
 		"next free credits 2027-01-01 · storage used 6.2 GB (10.0 GB free)"; in.StateDetail != want {
 		t.Errorf("stopped:\n got %q\nwant %q", in.StateDetail, want)
 	}
-	if in.DisplayName != "Dev box" || in.Spec == nil || in.Spec.Size != "cpu-4" || in.ConsoleURL != consoleURL {
+	if in.DisplayName != "Dev box" || in.Spec != nil || in.ConsoleURL != consoleURL {
 		t.Errorf("%+v", in)
 	}
 	if zh := read(t, p, "zh-Hans").StateDetail; zh != "闲置后自动休眠 · 没把 Persona Link 写进 ~/.lightning_studio/on_start.sh 时，开机可能花了额度却仍然离线 · "+
@@ -540,6 +540,40 @@ func TestStartFailsAfterItWasAccepted(t *testing.T) {
 		}
 	}
 
+	// a phase that Lightning's own client takes for a failed start is one, with or without words for it
+	for _, c := range []struct {
+		body string
+		code wire.CloudErrorCode
+		says string
+	}{
+		{`{"inUse":{"phase":"CLOUD_SPACE_INSTANCE_STATE_FAILED"}}`, wire.CloudErrorCodeFailed, "FAILED"},
+		{`{"inUse":{"phase":"CLOUD_SPACE_INSTANCE_STATE_FAILED","statusMessage":"The image is broken"}}`, wire.CloudErrorCodeFailed, "The image is broken"},
+		{`{"inUse":{"phase":"CLOUD_SPACE_INSTANCE_STATE_FAILED"},"requested":{"alerts":[{"message":"No machines of this type are free"}]}}`, wire.CloudErrorCodeCapacity, "No machines of this type are free"},
+		{`{"inUse":{"phase":"CLOUD_SPACE_INSTANCE_STATE_STOPPING"}}`, wire.CloudErrorCodeFailed, "STOPPING"},
+		{`{"inUse":{"phase":"CLOUD_SPACE_INSTANCE_STATE_STOPPED"}}`, wire.CloudErrorCodeFailed, "STOPPED"},
+		{`{"inUse":{"phase":"CLOUD_SPACE_INSTANCE_STATE_DELETED"}}`, wire.CloudErrorCodeFailed, "DELETED"},
+	} {
+		f := newFake(t)
+		f.answer[status] = c.body
+		if _, err := act(f.provider(testKey), wire.CloudActionKindStart, "r1"); coretest.Code(err) != c.code || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: %v", c.body, err)
+		}
+	}
+
+	// what the machine before this start left behind says nothing about it
+	old := newFake(t)
+	old.answer[status] = `{"inUse":{"phase":"CLOUD_SPACE_INSTANCE_STATE_STOPPED","cloudSpaceInstanceId":"before"}}`
+	old.hook = func(w http.ResponseWriter, r *http.Request) bool {
+		if !strings.HasSuffix(r.URL.Path, "/start") {
+			return false
+		}
+		fmt.Fprint(w, `{"cloudSpaceInstanceId":"this"}`)
+		return true
+	}
+	if res, err := act(old.provider(testKey), wire.CloudActionKindStart, "r1"); err != nil || res.Status != wire.CloudActionStatusAccepted {
+		t.Errorf("an old machine's phase: %+v %v", res, err)
+	}
+
 	// a start that nothing is said about, or that runs, is accepted
 	f := newFake(t)
 	f.answer[status] = `{"inUse":{"phase":"CLOUD_SPACE_INSTANCE_STATE_RUNNING"}}`
@@ -547,7 +581,8 @@ func TestStartFailsAfterItWasAccepted(t *testing.T) {
 		t.Errorf("%+v %v after %d looks", res, err, f.count("GET "+status))
 	}
 
-	for phase, state := range map[string]wire.CloudInstanceState{"": wire.CloudInstanceStateStopped, "PENDING": wire.CloudInstanceStateStarting} {
+	for phase, state := range map[string]wire.CloudInstanceState{"": wire.CloudInstanceStateStopped, "PENDING": wire.CloudInstanceStateStarting,
+		phasePrefix + "FAILED": wire.CloudInstanceStateUnknown, phasePrefix + "STOPPING": wire.CloudInstanceStateStopping} {
 		f.set(func() {
 			f.answer["/v1/projects/ts1/cloudspaces/st-1"] = `{"id":"st-1","codeStatus":{"inUse":{"phase":"` + phase + `"},"requested":{"alerts":[{"message":"No machines of this type are free"}]}}}`
 		})
