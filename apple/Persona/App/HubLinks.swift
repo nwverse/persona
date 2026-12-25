@@ -188,6 +188,7 @@ final class HubLink: Identifiable {
 
     /// A new socket must supply its own grants, even when it reuses the same credential.
     private var awaitingHello = true
+    var isAwaitingHello: Bool { awaitingHello }
     var currentFeatures: Set<String> { !awaitingHello && surfaceCapabilitiesConfig == config ? features : [] }
 
     func awaitModuleHello() -> Bool {
