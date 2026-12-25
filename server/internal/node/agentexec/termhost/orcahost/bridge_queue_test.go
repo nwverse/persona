@@ -111,8 +111,9 @@ func TestOrcaChatListsWhatWaits(t *testing.T) {
 	o := orcaisotest.NewChats(t)
 	q := o.Queue(codexChat, orcart.SteerInject)
 	r := runBridge(t, o, 20*time.Millisecond)
-	if answer, _ := r.ask(t, "session.send", map[string]any{"session_id": codexChat, "text": "first", "client_msg_id": "m-1"}); answer != `{"ok":true}` {
-		t.Fatalf("a message at rest answers %s", answer)
+	r.shows(t, codexChat)
+	if answer, refused := r.ask(t, "session.send", map[string]any{"session_id": codexChat, "text": "first", "client_msg_id": "m-1"}); answer != `{"ok":true}` {
+		t.Fatalf("a message at rest answers %s %q", answer, refused)
 	}
 	waitUntil(t, "the chat works", func() bool { return r.row(codexChat).Status == proto.StatusWorking })
 	if answer, _ := r.ask(t, "session.send", map[string]any{"session_id": codexChat, "text": "second", "client_msg_id": "m-2"}); answer != `{"ok":true,"queued":true}` {
