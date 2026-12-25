@@ -69,7 +69,7 @@ import { isComposerDraftRecovery, markEdgeAuthRejected } from "../../../lib/comp
 import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
-import { foregroundTurnOf } from "../../../lib/turns";
+import { foregroundToolPending, foregroundTurnOf } from "../../../lib/turns";
 import type { ActivePendingSignals } from "../../../lib/main-chat-fold";
 import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../../lib/types";
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../../lib/types";
@@ -1130,12 +1130,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // An existing background command can keep the row working before the next foreground turn picks up the echo.
   // background_working alone is not proof the foreground is idle; pickupStateForWait only demotes it while this turn
   // has no foreground activity yet, so a live turn keeps the real working state (review P1).
-  const foregroundToolPending = activeForeground?.steps.some((step) => step.kind === "tool" && !step.result);
+  // A follow-up that joined the running turn opens its own segment, so its tools can sit in an earlier one.
+  const toolPending = useMemo(() => foregroundToolPending(segs), [segs]);
   const foregroundThinking = activeForeground?.steps.some((step) => step.kind === "thinking");
-  const foregroundActive = Boolean(replyPreview || activeForeground?.answer || foregroundThinking || foregroundToolPending);
+  const foregroundActive = Boolean(replyPreview || activeForeground?.answer || foregroundThinking || toolPending);
   // A new tool call or unanswered thought after a turn boundary is foreground work even while the session row
   // still reports background work. Older unresolved tools and thoughts stay outside this check.
-  const foregroundWorkPending = Boolean(foregroundToolPending ||
+  const foregroundWorkPending = Boolean(toolPending ||
     (lastSeg?.foregroundBoundary && foregroundThinking && !activeForeground?.answer));
   const pickupState = pickupStateForWait(state, session?.background_working, foregroundActive);
   const waitInput = activeForeground?.input;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { foregroundTurnOf, segments } from "./turns";
+import { foregroundToolPending, foregroundTurnOf, segments } from "./turns";
 import type { Item } from "./types";
 
 // Mirrors server/internal/transcript/settled_turns.go (TestSettledTurnMaskAndActiveTurnStartSeq):
@@ -159,5 +159,60 @@ describe("settled input parity", () => {
     const compact = wake(5, { wake: false, compact: { trigger: "auto" } });
     expect(hasPendingTool([owner, live, compact])).toBe(false);
     expect(hasPendingTool([owner, live, compact, tool(6, "later")])).toBe(true);
+  });
+});
+
+describe("tools of the open turn across its segments", () => {
+  const owner = u(1, "owner");
+  const live = tool(2, "live");
+  const steer = u(3, "steer", { queued: true });
+  const again = u(4, "again", { queued: true });
+  const pending = (...items: Item[]) => foregroundToolPending(segments(items));
+
+  it.each([
+    { joined: "one queued follow-up", items: [steer] },
+    { joined: "several queued follow-ups", items: [steer, again] },
+    { joined: "a task notice", items: [u(3, "task", { task: { kind: "shell", status: "completed" } })] },
+    { joined: "a queued follow-up and a late duration of an earlier turn", items: [steer, duration(5, "u0#0")] },
+    { joined: "a queued follow-up that was withdrawn", items: [{ ...steer, withdrawn: true }] },
+    { joined: "one kept and one withdrawn follow-up", items: [steer, { ...again, withdrawn: true }] },
+  ])("keeps a running tool after $joined", ({ items }) => {
+    expect(pending(owner, live, ...items)).toBe(true);
+  });
+
+  it("keeps it on a page without the turn's opener", () => {
+    expect(pending(live, steer)).toBe(true);
+  });
+
+  it.each([
+    { end: "the tool's result", items: [{ id: "r5#0", seq: 5, role: "user", kind: "tool_result", tool_use_id: "live" } as Item] },
+    { end: "the opener's duration", items: [duration(5, owner.id)] },
+    { end: "the follow-up's duration", items: [duration(5, steer.id)] },
+    { end: "an unbound duration", items: [duration(5)] },
+    { end: "an interruption", items: [interrupted(5)] },
+    { end: "compaction", items: [wake(5, { wake: false, compact: { trigger: "auto" } })] },
+    { end: "a wake", items: [wake(5)] },
+    { end: "a new input", items: [u(5, "next")] },
+    { end: "a new input with its own follow-up", items: [u(5, "next"), u(6, "more", { queued: true })] },
+    { end: "an interruption before another follow-up", items: [interrupted(5), u(6, "more", { queued: true })] },
+  ])("drops an old tool after a queued follow-up and $end", ({ items }) => {
+    expect(pending(owner, live, steer, ...items)).toBe(false);
+  });
+
+  it("drops the old tool once the follow-up starts its own turn, and follows that turn's tool", () => {
+    const started = { ...steer, queued: undefined };
+    expect(pending(owner, live, started)).toBe(false);
+    expect(pending(owner, live, started, tool(5, "own"))).toBe(true);
+  });
+
+  it("counts only tools after a wake when a follow-up joins the woken turn", () => {
+    expect(pending(owner, live, steer, wake(5), u(6, "more", { queued: true }))).toBe(false);
+    expect(pending(owner, live, steer, wake(5), tool(6, "woken"), u(7, "more", { queued: true }))).toBe(true);
+  });
+
+  it("leaves the input and steps of the latest segment as they were", () => {
+    const turn = foregroundTurnOf(last([owner, live, steer]));
+    expect(turn?.input?.id).toBe(steer.id);
+    expect(turn?.steps).toHaveLength(0);
   });
 });

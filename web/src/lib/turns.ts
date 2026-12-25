@@ -156,6 +156,8 @@ export interface Segment {
   cut?: boolean;
   /** The latest explicit close or idle wake within this segment. Foreground work starts after this record. */
   foregroundBoundary?: Item;
+  /** Its message did not start a turn (a queued follow-up, a task notice): the segment before it is in the same turn. */
+  joinsTurn?: true;
   /** The turn is still running and a later segment owns its live activity. */
   turnContinues?: true;
   /** The turn is still running and no later segment has work or a reply yet. */
@@ -949,6 +951,8 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
     }
   }
 
+  for (let i = groupStart + 1; i < out.length; i++) out[i].joinsTurn = true;
+
   // the answer: the last thing the agent said in the segment
   let previous: string | undefined;
   const clampTs = (ts: string | undefined, limit: string | undefined): string | undefined => {
@@ -1008,6 +1012,15 @@ export function foregroundTurnOf(seg: Segment | undefined): ForegroundTurn | und
   const answered = answer && blockOrder(answer, boundary) > 0 &&
     !steps.some((step) => step.kind === "thinking" && step.item.text?.trim() && blockOrder(step.item, answer) > 0);
   return { input, steps, answer: answered ? answer : undefined };
+}
+
+/** Whether the open turn still waits for a tool, in any of its segments. A boundary settles everything before it. */
+export function foregroundToolPending(segs: readonly Segment[]): boolean {
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (foregroundTurnOf(segs[i])!.steps.some((step) => step.kind === "tool" && !step.result)) return true;
+    if (segs[i].foregroundBoundary || !segs[i].joinsTurn) return false;
+  }
+  return false;
 }
 
 /** Keep consecutive provenance labels quiet without hiding any individual message. */

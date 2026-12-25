@@ -1077,6 +1077,26 @@ describe("foreground work after a background task wakes the Assistant", () => {
     expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
   });
 
+  it.each([1, 2])("keeps Stop and Esc for a running tool after %i queued follow-ups", async (count) => {
+    const followUps = [8, 9].slice(0, count).map((seq): Item =>
+      ({ id: `q${seq}#0`, seq, role: "user", kind: "text", text: "Also check the logs", queued: true }));
+    await draw(newTool, ...followUps);
+
+    expect.soft(visible(stopBtn())).toBe(true);
+    pressEscape();
+    await flush();
+    expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
+  });
+
+  it("hides Stop when the turn a follow-up joined was interrupted with its tool unresolved", async () => {
+    await draw({ ...oldTool }, { ...interrupted, id: "q4#0", role: "user", kind: "text", text: "Also", queued: true },
+      { ...interrupted, seq: 5 });
+    expect(stopBtn()).toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts).not.toHaveBeenCalled();
+  });
+
   it("uses the wake time to wait for a lagging session status", async () => {
     vi.spyOn(Date, "now").mockReturnValue(Date.parse(wakeAt) + 1_000);
     transcript.streamEnded = true;
