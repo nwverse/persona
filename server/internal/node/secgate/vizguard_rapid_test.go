@@ -12,133 +12,146 @@ import (
 	"pgregory.net/rapid"
 )
 
-// rapidPageTree is a computer with pages of two Claude sessions, two Codex threads and two Antigravity conversations, files
-// that are no page beside them, links in and out, and names that look like a way up. Every file says where it is, so a read
-// gives away what was opened.
-type rapidPageTree struct {
-	root       string
-	transcript string
-	codex, agy string
-	small      []string // the files a page may be, by their place below root
-}
-
 const (
 	rapidThread = "01a20000-0000-7000-8000-000000000001"
 	rapidMain   = "01a20000-0000-7000-8000-000000000002"
 	rapidOther  = "01a20000-0000-7000-8000-000000000003"
 )
 
-func newRapidPageTree(t *testing.T) rapidPageTree {
+// rapidPageReader is one of the readers of pages, with the folders whose pages are its own, below the tree's root.
+type rapidPageReader struct {
+	name  string
+	read  func(root, path string) (string, error)
+	own   []string
+	other string                  // the folder of another session's pages
+	page  func(place string) bool // may a file at this place below its folder be a page
+}
+
+func rapidPageReaders() []rapidPageReader {
+	claude, agy, day := "projects/demo", "agy/brain", "codex/visualizations/2026/12/24"
+	return []rapidPageReader{
+		{"Claude", func(root, p string) (string, error) {
+			return secgate.ReadClaude(filepath.Join(root, claude, "one.jsonl"), "one", p)
+		}, []string{claude + "/one/visualizations"}, claude + "/two/visualizations", secgate.HasAllowedExt},
+		{"Antigravity", func(root, p string) (string, error) {
+			return secgate.ReadAgyBrain(filepath.Join(root, "agy"), "one", p)
+		}, []string{agy + "/one"}, agy + "/two", secgate.HasAllowedExt},
+		// Codex's own folder holds only what it draws: any file right in it, none below it.
+		{"Codex", func(root, p string) (string, error) {
+			return secgate.ReadCodex(filepath.Join(root, "codex"), rapidThread, rapidMain, p, nil)
+		}, []string{day + "/" + rapidThread, day + "/" + rapidMain}, day + "/" + rapidOther, func(place string) bool { return !strings.Contains(place, "/") }},
+	}
+}
+
+// newRapidPageTree is a computer with the pages of these readers and of other sessions, files that are no page beside them,
+// links in and out, and names that look like a way up. Every file says where it is, so a read gives away what was opened.
+func newRapidPageTree(t *testing.T) string {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	tree := rapidPageTree{root: root, transcript: filepath.Join(root, "projects", "demo", "one.jsonl"), codex: filepath.Join(root, "codex"), agy: filepath.Join(root, "agy")}
-	claude, day := filepath.Join("projects", "demo"), filepath.Join("codex", "visualizations", "2026", "12", "24")
-	write := func(size int, places ...string) {
-		for _, place := range places {
-			if err := os.MkdirAll(filepath.Dir(filepath.Join(root, place)), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			body := []byte(place + "\n" + strings.Repeat("x", size))
-			if err := os.WriteFile(filepath.Join(root, place), body, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if size == 0 {
-				tree.small = append(tree.small, place)
-			}
+	write := func(place string, more int) {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, place)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, place), []byte(place+"\n"+strings.Repeat("x", more)), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
-	for _, folder := range []string{filepath.Join(claude, "one", "visualizations"), filepath.Join(claude, "two", "visualizations"), filepath.Join("agy", "brain", "one"),
-		filepath.Join("agy", "brain", "two"), filepath.Join(day, rapidThread), filepath.Join(day, rapidMain), filepath.Join(day, rapidOther)} {
-		write(0, filepath.Join(folder, "a.html"), filepath.Join(folder, "b.svg"), filepath.Join(folder, "deep", "c.htm"), filepath.Join(folder, "%2e%2e", "d.html"),
-			filepath.Join(folder, "．．", "e.html"), filepath.Join(folder, "延 é.html"), filepath.Join(folder, "secret.txt"), filepath.Join(folder, "...", "f.html"))
-		write(secgate.MaxBytes, filepath.Join(folder, "big.html"))
-	}
-	write(0, "a.html", filepath.Join(claude, "a.html"), filepath.Join("codex", "a.html"))
-	for link, to := range map[string]string{ // into the folder, out of it, to a whole folder, and the folder itself by another way
-		filepath.Join(claude, "one", "visualizations", "in.html"):   "a.html",
-		filepath.Join(claude, "one", "visualizations", "out.html"):  filepath.Join(root, "a.html"),
-		filepath.Join(claude, "one", "visualizations", "text.html"): "secret.txt",
-		filepath.Join(claude, "one", "visualizations", "away"):      filepath.Join(root, claude, "two", "visualizations"),
-		filepath.Join(day, rapidThread, "out.html"):                 filepath.Join(root, day, rapidOther, "a.html"),
-		filepath.Join(day, rapidThread, "away"):                     filepath.Join(root, day, rapidOther),
-		filepath.Join("agy", "brain", "one", "away"):                filepath.Join(root, "agy", "brain", "two"),
-		"home": root,
-	} {
-		if err := os.Symlink(to, filepath.Join(root, link)); err != nil {
+	link := func(place, to string) {
+		if err := os.Symlink(to, filepath.Join(root, place)); err != nil {
 			t.Skip("no symbolic links here: ", err)
 		}
 	}
-	return tree
+	write("a.html", 0)
+	link("home", root)
+	for _, r := range rapidPageReaders() {
+		for _, folder := range append(slices.Clone(r.own), r.other) {
+			for _, name := range []string{"a.html", "b.svg", "延 é.html", "secret.txt", "deep/c.htm", "%2e%2e/d.html", "．．/e.html", ".../f.html"} {
+				write(folder+"/"+name, 0)
+			}
+			write(folder+"/big.html", secgate.MaxBytes)
+			write(filepath.ToSlash(filepath.Dir(folder))+"/a.html", 0)
+		}
+		for _, folder := range r.own {
+			link(folder+"/in.html", "a.html")
+			link(folder+"/text.html", "secret.txt")
+			link(folder+"/above.html", filepath.Join(root, "a.html"))
+			link(folder+"/out.html", filepath.Join(root, r.other, "a.html"))
+			link(folder+"/away", filepath.Join(root, r.other))
+		}
+	}
+	return root
 }
 
-// path is a way of writing a path: from a folder or a file of the tree, on through names, ways up and nothings.
-func (r rapidPageTree) path(t *rapid.T) string {
-	starts := []string{r.root, filepath.Join(r.root, "projects", "demo", "one", "visualizations"), filepath.Join(r.root, "codex", "visualizations", "2026", "12", "24", rapidThread),
-		filepath.Join(r.root, "codex", "visualizations", "2026", "12", "24", rapidMain), filepath.Join(r.root, "agy", "brain", "one"), filepath.Join(r.root, "home"), "", ".", "/"}
-	written := rapid.SampledFrom(starts).Draw(t, "from")
-	if rapid.Bool().Draw(t, "from a file") {
-		written = filepath.Join(r.root, rapid.SampledFrom(r.small).Draw(t, "file"))
+// rapidSpelling writes the path of place in one of the many ways that mean it.
+func rapidSpelling(t *rapid.T, root, place string) string {
+	written := root
+	if rapid.Bool().Draw(t, "by another way in") {
+		written += "/home"
 	}
-	steps := rapid.SliceOfN(rapid.SampledFrom([]string{"..", "..", ".", "", "a.html", "b.svg", "deep", "c.htm", "%2e%2e", "．．", "...", "延 é.html", "secret.txt", "big.html", "in.html",
-		"out.html", "text.html", "away", "home", "one", "two", "visualizations", "projects", "demo", "codex", "agy", "brain", rapidThread, rapidOther, "a.html/", "A.HTML", "a.html ", `..\a.html`}), 0, 7)
-	for _, step := range steps.Draw(t, "steps") {
-		written += rapid.SampledFrom([]string{"/", "/", "//", "/./"}).Draw(t, "slash") + step
+	for _, name := range strings.Split(place, "/") {
+		written += rapid.SampledFrom([]string{"/", "/", "/", "//", "/./", "/nowhere/../", "/away/../", "/a/b/../../"}).Draw(t, "between") + name
 	}
 	return written
 }
 
 // However a path is written: what is served is a small page in the reader's own folder, never a file beside or above it,
 // another session's, a link's far end outside, one that is no page, or more than the limit; the same path reads the same
-// again; and a page of the folder is served by any plain way of writing it.
+// again; and a page of the folder is served in every way of writing its path.
 func TestRapidPagesAreServedFromTheirOwnFolderOnly(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the tree has names Windows does not keep")
 	}
-	tree := newRapidPageTree(t)
-	claude := filepath.Join("projects", "demo", "one", "visualizations")
-	day := filepath.Join("codex", "visualizations", "2026", "12", "24")
-	readers := []struct {
-		name    string
-		read    func(string) (string, error)
-		folders []string
-		page    func(place string) bool // may a file at this place below its folder be a page
-	}{
-		{"Claude", func(p string) (string, error) { return secgate.ReadClaude(tree.transcript, "one", p) }, []string{claude}, secgate.HasAllowedExt},
-		{"Antigravity", func(p string) (string, error) { return secgate.ReadAgyBrain(tree.agy, "one", p) }, []string{filepath.Join("agy", "brain", "one")}, secgate.HasAllowedExt},
-		// Codex's own folder is flat and holds nothing but what it draws: any file in it, none below it.
-		{"Codex", func(p string) (string, error) { return secgate.ReadCodex(tree.codex, rapidThread, rapidMain, p, nil) },
-			[]string{filepath.Join(day, rapidThread), filepath.Join(day, rapidMain)}, func(place string) bool { return filepath.Base(place) == place }},
-	}
+	root, readers := newRapidPageTree(t), rapidPageReaders()
 	rapid.Check(t, func(t *rapid.T) {
-		written := tree.path(t)
+		at := rapid.SampledFrom(readers).Draw(t, "whose")
+		folder := rapid.SampledFrom(at.own).Draw(t, "folder")
+		var written, mine string // mine: the page of at's own that is written, "" for anything else
+		switch rapid.IntRange(0, 9).Draw(t, "what") {
+		case 0, 1:
+			place := rapid.SampledFrom([]string{"a.html", "b.svg", "延 é.html", "deep/c.htm", "%2e%2e/d.html", "．．/e.html", ".../f.html"}).Draw(t, "page")
+			if written = rapidSpelling(t, root, folder+"/"+place); at.page(place) {
+				mine = folder + "/" + place
+			}
+		case 2:
+			written, mine = rapidSpelling(t, root, folder+"/in.html"), folder+"/a.html"
+		case 3:
+			written = rapidSpelling(t, root, folder+"/"+rapid.SampledFrom([]string{"secret.txt", "text.html", "deep", ""}).Draw(t, "no page"))
+		case 4:
+			written = rapidSpelling(t, root, folder+"/big.html")
+		case 5:
+			written = rapidSpelling(t, root, folder+"/"+rapid.SampledFrom([]string{"out.html", "above.html", "away/a.html", "away/big.html"}).Draw(t, "link out"))
+		case 6:
+			written = rapidSpelling(t, root, at.other+"/"+rapid.SampledFrom([]string{"a.html", "b.svg", "deep/c.htm"}).Draw(t, "another's"))
+		case 7:
+			written = rapidSpelling(t, root, folder+rapid.SampledFrom([]string{"/../a.html", "/../../a.html", "/%2e%2e/../../a.html"}).Draw(t, "up"))
+		default: // anything
+			written = rapid.SampledFrom([]string{root, root + "/" + folder, "", ".", "/", "~", "file://" + root + "/" + folder}).Draw(t, "from")
+			for _, step := range rapid.SliceOfN(rapid.SampledFrom([]string{"..", ".", "", "a.html", "%2e%2e", "．．", "...", "a.html ", "A.HTML", `..\a.html`, "a.html\x00.svg",
+				"away", "home", "one", "visualizations"}), 0, 6).Draw(t, "steps") {
+				written += "/" + step
+			}
+		}
 		for _, r := range readers {
-			got, err := r.read(written)
-			if again, err2 := r.read(written); again != got || (err2 == nil) != (err == nil) {
+			got, err := r.read(root, written)
+			if again, err2 := r.read(root, written); again != got || (err2 == nil) != (err == nil) {
 				t.Fatalf("%s: %q reads differently a second time", r.name, written)
 			}
-			if err == nil {
-				place, _, _ := strings.Cut(got, "\n")
-				own := slices.ContainsFunc(r.folders, func(folder string) bool {
-					rel, inside := strings.CutPrefix(place, folder+string(filepath.Separator))
-					return inside && r.page(rel)
-				})
-				if !own || len(got) > secgate.MaxBytes {
-					t.Fatalf("%s: %q gave %q", r.name, written, place)
+			if err != nil {
+				if got != "" || r.name == at.name && mine != "" {
+					t.Fatalf("%s: %q, its page %q, is refused with %d bytes: %v", r.name, written, mine, len(got), err)
 				}
 				continue
 			}
-			if got != "" {
-				t.Fatalf("%s: %q is refused with %d bytes", r.name, written, len(got))
-			}
-			for _, folder := range r.folders {
-				for _, file := range []string{"a.html", "b.svg"} {
-					if written == filepath.Join(tree.root, folder, file) || written == filepath.Join(tree.root, folder)+"//"+file {
-						t.Fatalf("%s: its own page %q is refused: %v", r.name, written, err)
-					}
-				}
+			place, _, _ := strings.Cut(got, "\n")
+			own := slices.ContainsFunc(r.own, func(folder string) bool {
+				rel, inside := strings.CutPrefix(place, folder+"/")
+				return inside && r.page(rel)
+			})
+			if !own || len(got) > secgate.MaxBytes || r.name == at.name && mine != "" && place != mine {
+				t.Fatalf("%s: %q gave %d bytes of %q", r.name, written, len(got), place)
 			}
 		}
 	})
