@@ -10,7 +10,8 @@ import (
 	"runtime"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
 )
 
 func main() {
@@ -76,7 +77,7 @@ func main() {
 	if err := os.WriteFile(file, data, 0o600); err != nil {
 		panic(err)
 	}
-	err = node.CodexStart([]string{file})
+	err = runClaimedStartFile(file)
 	_, statErr := os.Stat(file)
 	// A successful exec never returns. Limit failures must happen before the
 	// receiver starts, with no truncation or terminal-input fallback.
@@ -85,4 +86,16 @@ func main() {
 		"batch_refused":  err != nil && strings.Contains(err.Error(), "batch file"),
 		"source_removed": os.IsNotExist(statErr),
 	})
+}
+
+func runClaimedStartFile(path string) error {
+	b, err := codexstart.ClaimStartFile(path, codexstart.NewClaimPorts(nil, codextakeover.ClaimBusy, 0))
+	if err != nil {
+		return err
+	}
+	f, err := codexstart.DecodeStartFile(b)
+	if err != nil {
+		return err
+	}
+	return codexstart.RunStartFile(f, true, codexstart.RunnerPorts{})
 }

@@ -726,7 +726,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if agent == "codex" {
 		// The provider wrapper is another native process boundary. Resolve npm's
 		// shim too; never let cmd.exe parse the first message on this final hop.
-		exe, env, err = codexStartProgram(exe, true, env)
+		exe, env, err = codexstart.StartProgram(exe, true, env)
 		if err != nil {
 			return fmt.Errorf("%s %w", codexStartError, err)
 		}
@@ -753,7 +753,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		return fmt.Errorf("personad launch %s: %w", name, err)
 	}
 	if agent == "codex" {
-		if err := codexStartCommandLine(argv); err != nil {
+		if err := codexstart.CheckCommandLine(argv); err != nil {
 			return fmt.Errorf("%s %w", codexStartError, err)
 		}
 	}

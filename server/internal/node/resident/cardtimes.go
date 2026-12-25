@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
@@ -48,11 +50,14 @@ func newCardTimes(dataDir string, now func() time.Time) *CardTimes {
 // first asked for if it still waits, else now. A card without a lasting id (not
 // Resumable) is a new one each time. ctx is the runtime's request; the one
 // returned carries the card to where the hub is asked (hooks.Authorize). gone is
-// closed when the runtime's connection ends.
-func (c *CardTimes) Ask(ctx context.Context, runtime string, ix *proto.Interaction, now time.Time, gone <-chan struct{}) context.Context {
+// closed when the runtime's connection ends. The caller defers the returned
+// function so every end of the request drops its kept time, except a cut-off
+// ask (hooks.ErrDisconnected) or an outcome whose reply did not reach the
+// runtime.
+func (c *CardTimes) Ask(ctx context.Context, runtime string, ix *proto.Interaction, now time.Time, gone <-chan struct{}) (context.Context, func()) {
 	ix.CreatedAt = now
 	if !ix.Resumable {
-		return ctx
+		return ctx, func() {}
 	}
 	key := cardKey(runtime, *ix)
 	at, waits := c.first.recall(key)
@@ -60,9 +65,35 @@ func (c *CardTimes) Ask(ctx context.Context, runtime string, ix *proto.Interacti
 		at = now
 	}
 	ix.CreatedAt = at
-	return hooks.WithWaiting(ctx, func() { c.first.remember(key, at) }, func(answered bool) {
+	var (
+		mu       sync.Mutex
+		asked    bool
+		cutOff   bool
+		answered bool
+		ended    bool
+	)
+	ctx = hooks.WithWaiting(ctx, func() { c.first.remember(key, at) }, func(ans bool, err error) {
+		mu.Lock()
+		asked = true
+		cutOff = errors.Is(err, hooks.ErrDisconnected)
+		answered = ans
+		mu.Unlock()
+	})
+	return ctx, func() {
+		mu.Lock()
+		if ended {
+			mu.Unlock()
+			return
+		}
+		ended = true
+		keepCutOff := cutOff
+		keepOnReplyFail := !asked || answered
+		mu.Unlock()
+		if keepCutOff {
+			return
+		}
 		forget := func(writeErr error) {
-			if answered {
+			if keepOnReplyFail {
 				if writeErr != nil {
 					return // the answer did not get to the runtime: it asks again, and the hub has it
 				}
@@ -77,12 +108,13 @@ func (c *CardTimes) Ask(ctx context.Context, runtime string, ix *proto.Interacti
 		if !rpc.AfterReplyErr(ctx, forget) {
 			forget(nil)
 		}
-	})
+	}
 }
 
 // cardKey names one request of a runtime: the card's id, and what it asks, so
 // that another request under an old id is not taken for it. A tool call without
-// its input is known by its summary.
+// its input is known by its summary. Input fields contribute their schema only
+// (never values).
 func cardKey(runtime string, ix proto.Interaction) string {
 	input := strings.TrimSpace(string(ix.ToolInput))
 	if input == "" || input == "null" {
@@ -90,6 +122,20 @@ func cardKey(runtime string, ix proto.Interaction) string {
 	}
 	questions, _ := json.Marshal(ix.Questions)
 	form, _ := json.Marshal(ix.Elicitation)
-	sum := sha256.Sum256(fmt.Appendf(nil, "%q", []string{runtime, ix.SessionID, ix.ID, ix.Kind, ix.ToolName, input, ix.Plan, string(questions), string(form)}))
+	var fields []byte
+	if len(ix.Fields) > 0 {
+		schema := make([]struct {
+			Key         string `json:"k"`
+			Label       string `json:"l"`
+			Placeholder string `json:"p,omitempty"`
+			Secret      bool   `json:"s,omitempty"`
+			Optional    bool   `json:"o,omitempty"`
+		}, len(ix.Fields))
+		for i, f := range ix.Fields {
+			schema[i].Key, schema[i].Label, schema[i].Placeholder, schema[i].Secret, schema[i].Optional = f.Key, f.Label, f.Placeholder, f.Secret, f.Optional
+		}
+		fields, _ = json.Marshal(schema)
+	}
+	sum := sha256.Sum256(fmt.Appendf(nil, "%q", []string{runtime, ix.SessionID, ix.ID, ix.Kind, ix.ToolName, input, ix.Plan, string(questions), string(form), string(fields)}))
 	return hex.EncodeToString(sum[:])
 }

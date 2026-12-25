@@ -447,11 +447,15 @@ func (s *Service) UnrestrictedSession(ctx context.Context, session string) bool 
 		return false
 	}
 	for _, rec := range b.records {
-		if rec != nil && rec.FullSession && rec.Unrestricted && rec.SessionID == session {
+		if rec.unrestricted(session) {
 			return true
 		}
 	}
 	return false
+}
+
+func (r *record) unrestricted(id string) bool {
+	return r.fullSession(id) && r.Unrestricted
 }
 
 func (s *Service) unrestrictedEnabled(ctx context.Context) bool {

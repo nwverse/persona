@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -72,7 +73,7 @@ var claudeStartDialogs = []startDialog{
 // codex_waiting.go).
 var codexStartDialogs = []startDialog{
 	{Name: "codex_folder_trust", Keys: codexTrustKeys, ChangesUserSettings: true, Started: true},
-	{Name: "codex_skip_update", Keys: codexSkipUpdateKeys},
+	{Name: "codex_skip_update", Keys: codexask.SkipUpdateKeys},
 }
 
 // matchStartDialog returns the first dialog the startup policy can answer and the keys to send.
