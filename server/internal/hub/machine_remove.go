@@ -96,7 +96,7 @@ func (p revokePort) Primary(id wireids.HubID) bool {
 	return !p.isCenter() && string(id) == p.centerID()
 }
 func (p revokePort) CallMesh(ctx context.Context, hubID wireids.HubID, method string, params, out any) error {
-	return p.meshCall(ctx, string(hubID), method, params, out)
+	return p.peerComponent().MeshCall(ctx, string(hubID), method, params, out)
 }
 func (p revokePort) PersistRevoke(ctx context.Context, id wireids.MachineID, u devicewire.NodeUID, reason, actor string) (machineremove.RevocationRecord, []wireids.DeviceID, bool, bool, error) {
 	if rs := p.revokeStore(); rs != nil {
@@ -142,19 +142,19 @@ func (p revokePort) MemberTargets(id wireids.MachineID) []machineremove.MemberRe
 	}
 	byHub := map[wireids.HubID]machineremove.MemberRevokeTarget{}
 	self := p.hubID()
-	v := p.meshView()
+	v := p.topologyView()
 	if m := p.localMachine(string(id)); m != nil {
 		for _, pi := range p.pathInfos(m) {
 			if pi.Via == "hub" && pi.HubID != "" && pi.HubID != self {
 				hid := wireids.HubID(pi.HubID)
-				byHub[hid] = machineremove.MemberRevokeTarget{HubID: hid, MachineID: wireids.MachineID(pi.ID), Online: v != nil && v.reachable(pi.HubID)}
+				byHub[hid] = machineremove.MemberRevokeTarget{HubID: hid, MachineID: wireids.MachineID(pi.ID), Online: v.Reachable(pi.HubID)}
 			}
 		}
 	}
 	for _, hid := range p.peerComponent().MemberAndPeerHubIDs(self) {
 		whid := wireids.HubID(hid)
 		if _, ok := byHub[whid]; !ok {
-			byHub[whid] = machineremove.MemberRevokeTarget{HubID: whid, Online: v != nil && v.reachable(hid)}
+			byHub[whid] = machineremove.MemberRevokeTarget{HubID: whid, Online: v.Reachable(hid)}
 		}
 	}
 	out := make([]machineremove.MemberRevokeTarget, 0, len(byHub))
@@ -201,7 +201,7 @@ func (p removePort) MemberPaths(id string) (string, []pathInfo) {
 	return "", nil
 }
 func (p removePort) Call(ctx context.Context, hubID, method string, params, out any) error {
-	return p.meshCall(ctx, hubID, method, params, out)
+	return p.peerComponent().MeshCall(ctx, hubID, method, params, out)
 }
 func (p removePort) Unreachable() error          { return errHubUnreachable }
 func (p removePort) HubName(hubID string) string { return cmp.Or(p.hubNameOf(hubID), shortID(hubID)) }

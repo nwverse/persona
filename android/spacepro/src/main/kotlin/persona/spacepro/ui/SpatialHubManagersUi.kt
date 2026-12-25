@@ -88,7 +88,9 @@ fun SpatialHubManagersSection(
     }
     LaunchedEffect(state.activeInstallCode?.issuedSeq) {
         codeRevealed = false
-        if (state.activeInstallCode != null && createDraft.isNotBlank()) {
+    }
+    LaunchedEffect(state.lastCreatedSeq) {
+        if (state.lastCreatedSeq > 0L) {
             createDraft = ""
         }
     }
@@ -206,7 +208,7 @@ fun SpatialHubManagersSection(
                         else -> stringResource(
                             R.string.spacepro_managers_error_failed,
                             state.errorDetail ?: "",
-                        ).trimEnd(':', ' ')
+                        ).trimEnd(':', '：', ' ')
                     }
                     Row(
                         modifier = Modifier

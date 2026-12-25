@@ -1,10 +1,28 @@
 package persona.feature.assistant.health
 
+import java.io.OutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import persona.core.contracts.api.HubCodedFailure
+
+/**
+ * Recognizes an older Manager that does not mount the six `/api/v1/assistant/health/history` routes
+ * (`docs/protocol/protocol.md`: an older Manager answers 404; a supporting Manager with no database store
+ * answers 503 and an empty history answers 200).
+ */
+internal fun isUnsupportedHealthHistoryFailure(error: Throwable): Boolean {
+    val causes = generateSequence(error) { it.cause }.take(8)
+    return causes.any { cause ->
+        val coded = cause as? HubCodedFailure
+        coded?.status == 404 ||
+            coded?.status == 501 ||
+            coded?.code in setOf("not_found", "unsupported") ||
+            cause is UnsupportedOperationException
+    }
+}
 
 /**
  * Immutable snapshot for the permanent host-owned Health read-only history & export panel (#41744).
@@ -13,6 +31,8 @@ import kotlinx.coroutines.flow.update
  * - [rows] contains unique [HealthHistoryRow.stableKey] entries in server sequence order.
  * - Switching [scopeKey] (hub/manager) or [dataset] clears stale rows, errors, and export banners and advances the
  *   internal generation fence so any in-flight response from an earlier scope/dataset is discarded.
+ * - Once [unsupported] is true for the current [scopeKey], errors are cleared and further loads/exports are suppressed
+ *   until [bindScope] switches to a different hub or Manager.
  */
 data class HealthReadOnlyHistoryState(
     val dataset: HealthHistoryDataset = HealthHistoryDataset.Intake,
@@ -24,6 +44,7 @@ data class HealthReadOnlyHistoryState(
     val loadingMore: Boolean = false,
     val exporting: Boolean = false,
     val loaded: Boolean = false,
+    val unsupported: Boolean = false,
     val error: String? = null,
     val exportError: String? = null,
     val lastExport: HealthHistoryExportResult? = null,
@@ -36,6 +57,7 @@ data class HealthReadOnlyHistoryState(
 internal class HealthReadOnlyHistoryController(
     private val api: HealthReadOnlyHistoryApi,
     private val pageLimit: Int = DEFAULT_HEALTH_HISTORY_LIMIT,
+    private val unsupportedScopes: MutableSet<String> = mutableSetOf(),
     private val formatError: (Throwable) -> String = { it.message?.takeIf(String::isNotBlank) ?: it.javaClass.simpleName },
 ) {
     private val mutable = MutableStateFlow(HealthReadOnlyHistoryState())
@@ -60,9 +82,11 @@ internal class HealthReadOnlyHistoryController(
         activeDefaultManager = defaultManager
         readGeneration += 1L
         exportGeneration += 1L
+        val knownUnsupported = nextKey in unsupportedScopes
         mutable.update { current ->
             HealthReadOnlyHistoryState(
                 dataset = current.dataset,
+                unsupported = knownUnsupported,
                 scopeKey = nextKey,
             )
         }
@@ -71,13 +95,14 @@ internal class HealthReadOnlyHistoryController(
 
     /** Switches the active dataset (`intake`, `strength`, `samples`) and invalidates in-flight reads/exports. */
     fun selectDataset(dataset: HealthHistoryDataset): Boolean {
-        if (mutable.value.dataset == dataset) return false
+        val current = mutable.value
+        if (current.unsupported || current.dataset == dataset) return false
         readGeneration += 1L
         exportGeneration += 1L
-        mutable.update { current ->
+        mutable.update { state ->
             HealthReadOnlyHistoryState(
                 dataset = dataset,
-                scopeKey = current.scopeKey,
+                scopeKey = state.scopeKey,
             )
         }
         return true
@@ -86,11 +111,12 @@ internal class HealthReadOnlyHistoryController(
     /** Loads the first page for the current dataset and scope, discarding stale responses if fenced out. */
     suspend fun loadInitial() {
         val snapshot = mutable.value
+        if (snapshot.unsupported) return
         val dataset = snapshot.dataset
         val scopeKey = snapshot.scopeKey
         val gen = ++readGeneration
         mutable.update { current ->
-            if (current.scopeKey != scopeKey || current.dataset != dataset) current
+            if (current.scopeKey != scopeKey || current.dataset != dataset || current.unsupported) current
             else current.copy(
                 loading = true,
                 loadingMore = false,
@@ -127,6 +153,10 @@ internal class HealthReadOnlyHistoryController(
             throw cancelled
         } catch (error: Exception) {
             if (gen != readGeneration) return
+            if (isUnsupportedHealthHistoryFailure(error)) {
+                markUnsupported(scopeKey)
+                return
+            }
             mutable.update { current ->
                 if (gen != readGeneration || current.scopeKey != scopeKey || current.dataset != dataset) current
                 else current.copy(
@@ -141,13 +171,13 @@ internal class HealthReadOnlyHistoryController(
     /** Loads the next page using the current `nextCursor` and merges deduplicated rows. */
     suspend fun loadMore() {
         val snapshot = mutable.value
-        if (snapshot.loading || snapshot.loadingMore || !snapshot.hasMore) return
+        if (snapshot.unsupported || snapshot.loading || snapshot.loadingMore || !snapshot.hasMore) return
         val dataset = snapshot.dataset
         val scopeKey = snapshot.scopeKey
         val cursor = snapshot.nextCursor
         val gen = ++readGeneration
         mutable.update { current ->
-            if (current.scopeKey != scopeKey || current.dataset != dataset) current
+            if (current.scopeKey != scopeKey || current.dataset != dataset || current.unsupported) current
             else current.copy(loadingMore = true, error = null)
         }
         try {
@@ -180,6 +210,10 @@ internal class HealthReadOnlyHistoryController(
             throw cancelled
         } catch (error: Exception) {
             if (gen != readGeneration) return
+            if (isUnsupportedHealthHistoryFailure(error)) {
+                markUnsupported(scopeKey)
+                return
+            }
             mutable.update { current ->
                 if (gen != readGeneration || current.scopeKey != scopeKey || current.dataset != dataset) current
                 else current.copy(
@@ -190,25 +224,33 @@ internal class HealthReadOnlyHistoryController(
         }
     }
 
-    /** Exports the current dataset as NDJSON, fenced against mid-flight scope or dataset switches. */
-    suspend fun exportCurrent(): HealthHistoryExportResult? {
+    /**
+     * Streams the current dataset as NDJSON into a destination opened by [withDestination] on `Dispatchers.IO`,
+     * fenced against mid-flight scope or dataset switches. Only bounded summary metadata is kept in state.
+     */
+    suspend fun exportCurrent(
+        withDestination: suspend (writeTo: suspend (OutputStream) -> HealthHistoryExportResult) -> HealthHistoryExportResult,
+    ): HealthHistoryExportResult? {
         val snapshot = mutable.value
-        if (snapshot.exporting) return null
+        if (snapshot.unsupported || snapshot.exporting) return null
         val dataset = snapshot.dataset
         val scopeKey = snapshot.scopeKey
         val gen = ++exportGeneration
         mutable.update { current ->
-            if (current.scopeKey != scopeKey || current.dataset != dataset) current
+            if (current.scopeKey != scopeKey || current.dataset != dataset || current.unsupported) current
             else current.copy(exporting = true, exportError = null)
         }
         return try {
-            val result = api.exportNdjson(
-                dataset = dataset,
-                query = HealthHistoryQuery(
-                    manager = activeManager,
-                    defaultManager = activeDefaultManager,
-                ),
-            )
+            val result = withDestination { destination ->
+                api.exportNdjson(
+                    dataset = dataset,
+                    query = HealthHistoryQuery(
+                        manager = activeManager,
+                        defaultManager = activeDefaultManager,
+                    ),
+                    destination = destination,
+                )
+            }
             if (gen != exportGeneration) return null
             mutable.update { current ->
                 if (gen != exportGeneration || current.scopeKey != scopeKey || current.dataset != dataset) current
@@ -226,6 +268,10 @@ internal class HealthReadOnlyHistoryController(
             throw cancelled
         } catch (error: Exception) {
             if (gen != exportGeneration) return null
+            if (isUnsupportedHealthHistoryFailure(error)) {
+                markUnsupported(scopeKey)
+                return null
+            }
             mutable.update { current ->
                 if (gen != exportGeneration || current.scopeKey != scopeKey || current.dataset != dataset) current
                 else current.copy(
@@ -234,6 +280,20 @@ internal class HealthReadOnlyHistoryController(
                 )
             }
             null
+        }
+    }
+
+    private fun markUnsupported(scopeKey: String) {
+        unsupportedScopes += scopeKey
+        readGeneration += 1L
+        exportGeneration += 1L
+        mutable.update { current ->
+            if (current.scopeKey != scopeKey) current
+            else HealthReadOnlyHistoryState(
+                dataset = current.dataset,
+                unsupported = true,
+                scopeKey = scopeKey,
+            )
         }
     }
 }

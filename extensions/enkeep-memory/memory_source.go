@@ -309,6 +309,7 @@ func (a *app) invalidateLocalMemoryCaches() {
 	a.memCache.aliases = nil
 	a.memCache.aliasFP = ""
 	a.memCacheMu.Unlock()
+	a.recallDerived.Store(nil)
 	if a.c != nil && a.c.St != nil {
 		a.c.St.LiveDelta().ClearOverlayCache()
 	}

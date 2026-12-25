@@ -505,12 +505,8 @@ func (w *webPusher) noted(s webSub, status int, err error) {
 // push posts plaintext to s, tried again after each of retryWaits while the failure may pass. It returns the push
 // service's status (0: none came) and, when it did not take it, why. A subscription that is gone is dropped.
 func (w *webPusher) push(ctx context.Context, s webSub, plaintext []byte, m webpush.Message) (int, error) {
-	status, _, err := w.deliver(ctx, s, plaintext, m, nil)
+	status, _, err := w.deliverAt(ctx, s, 0, false, plaintext, m, nil)
 	return status, err
-}
-
-func (w *webPusher) deliver(ctx context.Context, s webSub, plaintext []byte, m webpush.Message, onPaused func()) (int, bool, error) {
-	return w.deliverAt(ctx, s, 0, false, plaintext, m, onPaused)
 }
 
 func (w *webPusher) deliverAt(ctx context.Context, s webSub, gen uint64, checkGen bool, plaintext []byte, m webpush.Message, onPaused func()) (int, bool, error) {
@@ -563,10 +559,6 @@ retry:
 
 var errWebPushRetired = errors.New("web push subscription is no longer current")
 
-func (w *webPusher) postOnce(ctx context.Context, s webSub, keys webpush.Keys, plaintext []byte, m webpush.Message) (int, error) {
-	return w.postOnceAt(ctx, s, 0, false, keys, plaintext, m)
-}
-
 func (w *webPusher) postOnceAt(ctx context.Context, s webSub, gen uint64, checkGen bool, keys webpush.Keys, plaintext []byte, m webpush.Message) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -618,11 +610,12 @@ func (w *webPusher) dispatchLocked(s webSub, plaintext []byte, m webpush.Message
 }
 
 func (w *webPusher) runQueued(key webPushSubscription, previous, queued *webPushQueued) {
-	deferred := false
+	enqueued := false
 	defer func() {
-		if deferred {
-			// Keep queued.done open and queued in w.tails[key] until
-			// resumeWrites replays it, preserving FIFO order for later dispatches.
+		if enqueued {
+			// Keep queued.done open and queued in w.tails[key] only when queued
+			// is actually enqueued for resumeWrites replay; a stale/revoked
+			// dispatch dropped in onPaused must close done and clear tails.
 			return
 		}
 		close(queued.done)
@@ -639,13 +632,17 @@ func (w *webPusher) runQueued(key webPushSubscription, previous, queued *webPush
 	// still close done above, allowing the next dispatch to proceed.
 	ctx, cancel := context.WithTimeout(context.Background(), webPushTimeout*time.Duration(len(w.retryWaits)+1)+10*time.Second)
 	defer cancel()
-	_, deferred, _ = w.deliverAt(ctx, queued.sub, queued.gen, true, queued.plaintext, queued.message, func() {
+	_, deferred, _ := w.deliverAt(ctx, queued.sub, queued.gen, true, queued.plaintext, queued.message, func() {
 		w.mu.Lock()
 		if w.currentLocked(queued.sub) && w.regEpochs.Matches(queued.sub.Device, queued.gen) {
 			w.pendingPushes = append(w.pendingPushes, queued)
+			enqueued = true
 		}
 		w.mu.Unlock()
 	})
+	if deferred && !enqueued {
+		w.noted(queued.sub, -1, errWebPushRetired)
+	}
 }
 
 func webSubHasFeatures(features, required []string) bool {

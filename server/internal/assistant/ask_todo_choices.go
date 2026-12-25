@@ -66,7 +66,7 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]boo
 		}
 		questions := s.askTodoQuestions(ctx, a)
 		ask := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: strings.Join(a.Questions, " / "),
-			Question: a.Questions[0], AskedAt: a.AskedAt}, Questions: questions,
+			Question: a.Questions[0], AskedAt: a.AskedAt, WhyOwner: whyOwnerFromCardSource(a.CardSource)}, Questions: questions,
 			AskConversation: string(a.SessionID)} // homes it in the asking conversation's Needs-you tray (#1617)
 		ask.Deadline, ask.Default = askround.ExpiredQuestionDeadline(a)
 		// Legacy rows mark their first option as recommended. Only use that contract for a real recommendation;

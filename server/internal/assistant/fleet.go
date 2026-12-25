@@ -64,6 +64,7 @@ type fleetBook struct {
 	admissions       map[string]*interactionAdmission
 	cardBurst        *cardburst.Tracker
 	seen             map[[2]string]time.Time            // (machine, session) -> when the user last looked at it
+	seenRev          atomic.Uint64                      // bumped whenever seen is updated
 	seenLoaded       bool                               // seen holds the table's times (loadSeen succeeded once)
 	engagement       map[[2]string]db.SessionEngagement // (machine, session) -> user opens & messages (#18806)
 	engagementLoaded bool                               // engagement holds the table's rows (loadEngagement succeeded once)
@@ -125,6 +126,7 @@ type fleetBook struct {
 	// the lists reach the hub in order.
 	sentMu  sync.Mutex
 	sent    sessionspatch.History
+	dirty   fleetinventory.DirtyBook
 	told    fleetinventory.ToldBook // the to-dos extensions may be told of by name (toldHost)
 	sidebar sidebar.Publisher
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
@@ -197,6 +199,7 @@ type fleetBook struct {
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
 type fleetReport struct {
 	mu           sync.RWMutex
+	rev          atomic.Uint64 // bumped on every fleetKeepSnapshot mutation
 	got          bool
 	stalePartial bool
 	seedComplete bool

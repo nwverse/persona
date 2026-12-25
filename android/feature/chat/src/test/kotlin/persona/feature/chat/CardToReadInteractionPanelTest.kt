@@ -180,7 +180,7 @@ class CardToReadInteractionPanelTest {
                         onOverlay = {},
                         blockedReason = blockedReason,
                         onDiscardLocal = {},
-                        onStop = onStop,
+                        stopFor = onStop?.let { stop -> { req -> { stop(req) } } },
                     )
                 }
             }
@@ -376,6 +376,45 @@ class CardToReadInteractionPanelTest {
         rule.onAllNodesWithTag("interaction-card-to-read").assertCountEquals(0)
         rule.onNodeWithText("Allow").performClick()
         assertEquals(listOf(Resolution(allow = true)), sent)
+    }
+
+    @Test fun singleThreeParagraphQuestionOnOrcaCardKeepsAllParagraphsWithoutMultiQuestionTitle() {
+        val threeParagraphs = "First paragraph sets the context.\n\nSecond paragraph explains the trade-off.\n\nThird paragraph asks what you prefer?"
+        val card = orcaQuestion.copy(
+            id = "ix_orca_3p",
+            questions = listOf(Question(question = threeParagraphs, options = emptyList())),
+        )
+        show(card)
+        rule.onAllNodesWithText("The agent has several questions").assertCountEquals(0)
+        rule.onAllNodesWithText(threeParagraphs).assertCountEquals(2)
+    }
+
+    @Test fun terminalOnlySessionReviewCardShowsReadOnlyGuidanceAndStop() {
+        val reviewCard = Interaction(
+            id = "ix_orca_review",
+            machineId = "box",
+            sessionId = "s1",
+            kind = "question",
+            toolName = persona.core.contracts.SESSION_REVIEW_TOOL,
+            reviewReport = "Found one blocking issue.",
+            reviewCount = 1,
+            blockingCount = 1,
+            questions = listOf(
+                Question(
+                    question = "Send findings?",
+                    options = listOf(QuestionOption("Send"), QuestionOption("Dismiss")),
+                ),
+            ),
+            terminalOnly = true,
+            answerIn = "orca",
+        )
+        var stopped = 0
+        val sent = show(reviewCard, onStop = { stopped++ })
+        rule.onNodeWithTag("interaction-card-to-read").assertExists()
+        rule.onAllNodesWithTag("session-review-actions").assertCountEquals(0)
+        rule.onNodeWithTag("interaction-card-stop").performClick()
+        assertEquals(1, stopped)
+        assertTrue(sent.isEmpty())
     }
 
     private val orcaQuestion = Interaction(

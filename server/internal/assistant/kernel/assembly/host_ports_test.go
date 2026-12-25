@@ -9,7 +9,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
@@ -94,33 +98,90 @@ func TestModelsHostOptionalPorts(t *testing.T) {
 	}
 }
 
-// The page tool and the dashboard pause/resume action reach these through optional assertions rather than the
-// required views.Host interface. Drive the real assembly adapter through both so a future port deletion cannot
-// silently disable them.
-func TestViewsHostOptionalPorts(t *testing.T) {
+type stubViewsPageRoutines struct {
+	views.PageRoutines
+	accessChanged func(context.Context)
+}
+
+func (s stubViewsPageRoutines) AccessChanged(ctx context.Context) { s.accessChanged(ctx) }
+
+type stubPageRoutinePages struct{ pageroutine.Pages }
+
+// StartingPageScope and PageRoutines().AccessChanged are explicit compile-time requirements on views.Host (no
+// optional type assertions). Drive the real assembly adapter through views.Host directly and verify NewViews and
+// NewPageRoutine fail fast when required ports are omitted.
+func TestViewsAndPageRoutineExplicitPorts(t *testing.T) {
 	ctx := t.Context()
 	var scopeMachine, scopeSession string
 	var accessChanged bool
-	h := viewsHost{viewsPorts: viewsPorts{
+	routines := stubViewsPageRoutines{accessChanged: func(context.Context) { accessChanged = true }}
+	var h views.Host = viewsHost{viewsPorts: viewsPorts{
 		StartingPageScope: func(_ context.Context, machine, session string) (outward, routine, starting bool) {
 			scopeMachine, scopeSession = machine, session
 			return true, true, true
 		},
-		PageRoutineAccessChanged: func(context.Context) { accessChanged = true },
+		PageRoutines: func() views.PageRoutines { return routines },
 	}}
 
-	scope := any(h).(interface {
-		StartingPageScope(context.Context, string, string) (bool, bool, bool)
-	})
-	outward, routine, starting := scope.StartingPageScope(ctx, "machine-1", "session-1")
+	outward, routine, starting := h.StartingPageScope(ctx, "machine-1", "session-1")
 	if !outward || !routine || !starting || scopeMachine != "machine-1" || scopeSession != "session-1" {
 		t.Fatalf("StartingPageScope did not delegate: %v/%v/%v, %q/%q", outward, routine, starting, scopeMachine, scopeSession)
 	}
-	any(h).(interface {
-		PageRoutineAccessChanged(context.Context)
-	}).PageRoutineAccessChanged(ctx)
+	h.PageRoutines().AccessChanged(ctx)
 	if !accessChanged {
-		t.Fatal("PageRoutineAccessChanged did not delegate")
+		t.Fatal("PageRoutines().AccessChanged did not delegate")
+	}
+
+	pages := stubPageRoutinePages{}
+	var prHost pageroutine.Host = pageRoutineHost{pageRoutinePorts: pageRoutinePorts{
+		Pages: func() pageroutine.Pages { return pages },
+	}}
+	if prHost.Pages() != pages {
+		t.Fatal("pageRoutineHost.Pages did not delegate")
+	}
+
+	expectPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+			if msg, ok := r.(string); !ok || !strings.Contains(msg, "missing required port") {
+				t.Fatalf("%s: unexpected panic: %v", name, r)
+			}
+		}()
+		fn()
+	}
+
+	expectPanic("NewViews missing ports", func() {
+		NewViews(platform.Base(nil), platform.Routes(nil), platform.SessionLookup(nil), ViewsPorts{})
+	})
+	expectPanic("NewPageRoutine missing ports", func() {
+		NewPageRoutine(platform.Base(nil), platform.SessionLookup(nil), PageRoutinePorts{})
+	})
+
+	// Verify NewPageRoutine succeeds when all required ports are supplied (no *views.Component needed).
+	fullPRPorts := PageRoutinePorts{
+		CanonicalMachine:     func(m string) string { return m },
+		GuestOf:              func(context.Context, string, string) ([]string, bool, error) { return nil, false, nil },
+		BackgroundSupervisor: func(context.Context, string) bool { return false },
+		OutwardReader:        func(context.Context, string, string) bool { return false },
+		Starts:               func() *sessionauth.PageRoutineStartBook { return &sessionauth.PageRoutineStartBook{} },
+		StartingCount:        func(string) int { return 0 },
+		AccessChanged:        func(context.Context) {},
+		DiscoveryChanged:     func() {},
+		SameMachine:          func(a, b string) bool { return a == b },
+		Schedule:             func() *schedule.Component { return nil },
+		SessionOrigin: func(context.Context, string, string) (string, string, string, bool, error) {
+			return "", "", "", false, nil
+		},
+		Pages: func() pageroutine.Pages { return pages },
+	}
+	var nonNilBase platform.Base = struct{ platform.Base }{}
+	var nonNilSessions platform.SessionLookup = struct{ platform.SessionLookup }{}
+	if NewPageRoutine(nonNilBase, nonNilSessions, fullPRPorts) == nil {
+		t.Fatal("NewPageRoutine returned nil")
 	}
 }
 

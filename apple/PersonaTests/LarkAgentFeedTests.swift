@@ -109,6 +109,149 @@ import PersonaWire
         #expect(model.sessions.map(\.id) == ["a"])
     }
 
+    private func sessionJSON(_ id: String, title: String? = nil, rank: Int64 = 1_800_000_000_000, unread: Int = 0) -> String {
+        #"{"id":"\#(id)","source":"example","sessionKey":"\#(id)","provider":"grok_bot","title":"\#(title ?? id)","canSend":true,"unreadCount":\#(unread),"rankTimeMs":\#(rank)}"#
+    }
+
+    @Test func feedModelUsesPagedCompleteLoadAndIncrementalSinceDeltasOnNamedEvents() async throws {
+        let hub = FakeHub()
+        let sync = PersonalAgentSync()
+        let model = LarkAgentFeedModel(sync: sync)
+
+        var deltaMode = 0
+        hub.on("GET", "/api/v1/agents/sessions") { req in
+            if req.query["since"] == nil {
+                if req.query["cursor"] == nil {
+                    #expect(req.query["summary"] == "1")
+                    #expect(req.query["limit"] == String(SessionListQuery.completePageSize))
+                    return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: "A1"))],"remove":[],"has_more":true,"next_cursor":"p2","revision":"r1","total":2}"#.utf8)
+                }
+                #expect(req.query["cursor"] == "p2")
+                return Data(#"{"sessions":[\#(self.sessionJSON("example:b", title: "B1"))],"remove":[],"has_more":false,"revision":"r1","total":2}"#.utf8)
+            }
+            deltaMode += 1
+            switch deltaMode {
+            case 1:
+                #expect(req.query["since"] == "r1")
+                return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: "A2", unread: 3))],"remove":[],"has_more":false,"revision":"r2","total":2}"#.utf8)
+            case 2:
+                #expect(req.query["since"] == "r2")
+                return Data(#"{"sessions":[\#(self.sessionJSON("example:c", title: "C1"))],"remove":["example:b"],"has_more":false,"revision":"r3","total":2}"#.utf8)
+            default:
+                return Data(#"{"sessions":[],"remove":[],"has_more":false,"revision":"r3","total":2}"#.utf8)
+            }
+        }
+
+        let watch = Task { await model.watch(hub.client) }
+        defer { watch.cancel() }
+        try await wait { model.sessions.map(\.id) == ["example:a", "example:b"] }
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").count == 2)
+
+        // Named event 1: updates existing row in place via `since=r1` (1 request, 1 changed row).
+        sync.received(["example:a"])
+        try await wait { model.sessions.first(where: { $0.id == "example:a" })?.title == "A2" }
+        #expect(model.sessions.first(where: { $0.id == "example:a" })?.unreadCount == 3)
+        #expect(model.sessions.map(\.id) == ["example:a", "example:b"])
+
+        // Named event 2: appends new session and removes deleted session via `since=r2`.
+        sync.received(["example:c"])
+        try await wait { model.sessions.map(\.id) == ["example:a", "example:c"] }
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").count == 4)
+        #expect(hub.sent("GET", "/api/v1/agents").isEmpty)
+    }
+
+    @Test func feedModelEmptyEventRecoversFullListAnd409FallsBackAndFailuresPreserveState() async throws {
+        let hub = FakeHub()
+        let sync = PersonalAgentSync()
+        let model = LarkAgentFeedModel(sync: sync)
+
+        var baseTitle = "A1"
+        var baseRev = "r1"
+        var deltaError: Int? = nil
+        hub.on("GET", "/api/v1/agents/sessions") { req in
+            if req.query["since"] != nil {
+                if let status = deltaError {
+                    deltaError = nil
+                    throw APIError(status: status, message: "delta failed")
+                }
+                return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: "A-delta"))],"remove":[],"has_more":false,"revision":"r2","total":1}"#.utf8)
+            }
+            return Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: baseTitle))],"remove":[],"has_more":false,"revision":"\#(baseRev)","total":1}"#.utf8)
+        }
+
+        let watch = Task { await model.watch(hub.client) }
+        defer { watch.cancel() }
+        try await wait { model.sessions.first?.title == "A1" }
+
+        // Transient 502 delta failure keeps existing rows and existing revision `r1`.
+        deltaError = 502
+        sync.received(["example:a"])
+        try await wait { hub.sent("GET", "/api/v1/agents/sessions").count == 2 }
+        #expect(model.sessions.first?.title == "A1")
+
+        // Next named event retries from `r1` and lands `A-delta` at `r2`.
+        sync.received(["example:a"])
+        try await wait { model.sessions.first?.title == "A-delta" }
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").last?.query["since"] == "r1")
+
+        // 409 revision_expired on `since=r2` falls back to full load cleanly.
+        deltaError = 409
+        baseTitle = "A-rebaselined"
+        baseRev = "r9"
+        sync.received(["example:a"])
+        try await wait { model.sessions.first?.title == "A-rebaselined" }
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").last?.query["since"] == nil)
+
+        // Empty session_ids event (reconnect / list-level change) always does a full read (`since == nil`).
+        baseTitle = "A-full"
+        baseRev = "r10"
+        sync.received([])
+        try await wait { model.sessions.first?.title == "A-full" }
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").last?.query["since"] == nil)
+    }
+
+    @Test func feedModelSupportsLegacyUnpagedHub() async throws {
+        let hub = FakeHub()
+        let sync = PersonalAgentSync()
+        let model = LarkAgentFeedModel(sync: sync)
+
+        var title = "Legacy 1"
+        hub.on("GET", "/api/v1/agents/sessions") { _ in
+            Data(#"{"sessions":[\#(self.sessionJSON("example:a", title: title))]}"#.utf8)
+        }
+
+        let watch = Task { await model.watch(hub.client) }
+        defer { watch.cancel() }
+        try await wait { model.sessions.first?.title == "Legacy 1" }
+
+        title = "Legacy 2"
+        sync.received(["example:a"])
+        try await wait { model.sessions.first?.title == "Legacy 2" }
+        #expect(hub.sent("GET", "/api/v1/agents/sessions").allSatisfy { $0.query["since"] == nil })
+    }
+
+    @Test func feedModelSwitchingHubClearsPreviousHubSessionsEvenWhenNewHubFails() async {
+        let hubA = FakeHub(url: "https://hub-a.invalid")
+        let hubB = FakeHub(url: "https://hub-b.invalid")
+        hubA.on("GET", "/api/v1/agents/sessions",
+                json: #"{"sessions":[\#(sessionJSON("example:a", title: "Hub A"))],"remove":[],"has_more":false,"revision":"r1","total":1}"#)
+        hubB.on("GET", "/api/v1/agents/sessions") { _ in throw APIError(status: 502, message: "hub B down") }
+
+        let model = LarkAgentFeedModel()
+        await model.refresh(hubA.client)
+        #expect(model.sessions.map(\.title) == ["Hub A"])
+
+        // Switching to a failing hub must clear Hub A's sessions rather than leaking them across hubs.
+        await model.refresh(hubB.client)
+        #expect(model.sessions.isEmpty)
+    }
+
+    private func wait(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(condition())
+    }
+
     private func coding(_ id: String, _ h: Double?, state: String = "idle", pending: Int = 0, host: String = "orca",
                         title: String? = nil, lastText: String? = nil, archived: Bool = false,
                         assistant: Bool = false, subagent: Bool = false, foldedUnder: String? = nil,

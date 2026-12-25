@@ -2313,9 +2313,32 @@ final class AppModel {
     /// The health space's open conversations the hub has pushed, newest first (Health; `HealthModel` adds the hub's list).
     var healthConversations: [Session] { assistantLists(for: hub?.group ?? "").health }
 
-    /// Reuse the same destination for history. Existing conversations never grant access to the composer.
+    /// Reuse the same destination for extension home or history. Existing conversations never grant access to the composer.
     var showsHealthDestination: Bool {
-        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil || !healthConversations.isEmpty
+        showsHealthDestination(probe: .shared, slots: .shared)
+    }
+
+    func showsHealthDestination(probe: HealthExtensionHomeProbe, slots: ExtensionSlots) -> Bool {
+        Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil
+            || !healthConversations.isEmpty
+            || hasDefaultHealthExtensionHome(probe: probe, slots: slots)
+    }
+
+    /// Whether the Hub's default Manager currently advertises `health/home`, independent of whichever secondary Manager
+    /// is selected in the sidebar.
+    func hasDefaultHealthExtensionHome(probe: HealthExtensionHomeProbe = .shared, slots: ExtensionSlots = .shared) -> Bool {
+        let scope = HealthExtensionHomeProbe.scope(for: self)
+        guard !scope.isDemo, scope.connected, scope.slotsSupported else { return false }
+        if probe.matches(scope) {
+            return probe.hasExtensionHome
+        }
+        if probe.hasPendingDefaultManagerSwitch(for: scope) {
+            return false
+        }
+        return (scope.hubURL.isEmpty || slots.scope?.hub == scope.hubURL)
+            && slots.scope?.group == scope.hubGroup
+            && slots.scope?.manager == nil
+            && HealthPlaceRouteResolver.hasHealthExtensionHomeSlot(in: slots.pages)
     }
 
     /// The domain spaces' open conversations the hub has pushed, newest first (`SpaceHomeModel` adds each space's list).

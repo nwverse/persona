@@ -23,7 +23,7 @@ func BenchmarkMeshViewRoutes(b *testing.B) {
 				records[id] = record
 			}
 			for b.Loop() {
-				if !computeView(records["0"], records).reachable("4") {
+				if !computeView(records["0"], records).Reachable("4") {
 					b.Fatal("lost a reachable hub")
 				}
 			}
@@ -97,20 +97,20 @@ func TestMeshRoutesAgainstSimplePaths(t *testing.T) {
 		}
 		walk("0", path{})
 		view := computeView(records["0"], records)
-		for id, got := range view.hubs {
+		for id, got := range view.AllHubs {
 			w, ok := want[id]
 			rtt := w.sum
 			if w.missing {
 				rtt = -1
 			}
-			if got.reachable != ok || ok && (got.hops != w.hops || got.next != w.next || got.rtt != rtt) {
+			if got.Reachable != ok || ok && (got.Hops != w.hops || got.Next != w.next || got.RTT != rtt) {
 				t.Fatalf("trial %d hub %s: %+v, want %+v reachable %v", trial, id, got, w, ok)
 			}
 		}
 	}
 	records := map[string]*hubRecord{"a": {HubID: "a", Neighbors: []recNeighbor{{HubID: "b", RTTMS: math.MaxInt}}}, "b": {HubID: "b", Neighbors: []recNeighbor{{HubID: "a", RTTMS: math.MaxInt}, {HubID: "c", RTTMS: math.MaxInt}}}, "c": {HubID: "c", Neighbors: []recNeighbor{{HubID: "b", RTTMS: math.MaxInt}}}}
 	v := computeView(records["a"], records)
-	if v.rttTo("b") != math.MaxInt || v.rttTo("c") != math.MaxInt {
+	if v.RTTTo("b") != math.MaxInt || v.RTTTo("c") != math.MaxInt {
 		t.Fatal("overflowed a measured RTT")
 	}
 }

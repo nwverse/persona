@@ -332,11 +332,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 				(d.Credential != "" && (existing.Credential == d.Credential || existing.CredentialID == d.Credential)) ||
 				(d.CredentialID != "" && (existing.Credential == d.CredentialID || existing.CredentialID == d.CredentialID))
 			if owned {
-				delete(p.devices, d.DeviceID)
-				delete(p.failed, d.DeviceID)
-				delete(p.replaced, d.DeviceID)
-				delete(p.acceptedDirty, d.DeviceID)
-				p.regEpochs.Advance(d.DeviceID)
+				p.dropDeviceLocked(d.DeviceID)
 				p.pendingForgets.Prune(func(x Device) bool { return x.DeviceID == d.DeviceID })
 				removed = true
 			}
@@ -357,11 +353,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 	}
 	for id, old := range p.devices {
 		if id != d.DeviceID && db.SamePushInstallation(old, d) {
-			delete(p.devices, id)
-			delete(p.failed, id)
-			delete(p.replaced, id)
-			delete(p.acceptedDirty, id)
-			p.regEpochs.Advance(id)
+			p.dropDeviceLocked(id)
 			p.pendingForgets.Prune(func(x Device) bool { return x.DeviceID == id })
 		}
 	}
@@ -461,6 +453,60 @@ func (p *Pusher) device(id string) (Device, bool) {
 	return d, ok
 }
 
+// deviceRegSnapshot atomically reads id's registration snapshot and revocation
+// state under p.mu (calling only leaf p.isRevoked inside p.mu).
+func (p *Pusher) deviceRegSnapshot(id string) (pushapp.RegSnapshot, bool) {
+	if p == nil {
+		return pushapp.RegSnapshot{}, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.devices[id]
+	if !ok {
+		return pushapp.RegSnapshot{}, false
+	}
+	return pushapp.NewRegSnapshot(d.Credential, d.CredentialID, p.regEpochs.Current(id)),
+		p.isRevoked(d.Credential) || p.isRevoked(d.CredentialID)
+}
+
+// registrationStale atomically checks under p.mu whether snap has been revoked
+// or superseded by a different registration for device.
+func (p *Pusher) registrationStale(device string, snap pushapp.RegSnapshot) bool {
+	if p == nil || !snap.Present() {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.devices[device]
+	return snap.Stale(p.isRevoked, ok, d.Credential, d.CredentialID, p.regEpochs.Current(device))
+}
+
+// devicesForCredential snapshots devices owned by credential (with their
+// registration snapshots) plus all active device IDs under a single p.mu lock.
+func (p *Pusher) devicesForCredential(credential string) (map[string]Device, map[string]pushapp.RegSnapshot, map[string]struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	owned := map[string]Device{}
+	snaps := map[string]pushapp.RegSnapshot{}
+	active := make(map[string]struct{}, len(p.devices))
+	for id, d := range p.devices {
+		active[id] = struct{}{}
+		if d.Credential == credential || d.CredentialID == credential {
+			owned[id] = d
+			snaps[id] = pushapp.NewRegSnapshot(d.Credential, d.CredentialID, p.regEpochs.Current(id))
+		}
+	}
+	return owned, snaps, active
+}
+
+func (p *Pusher) dropDeviceLocked(id string) {
+	delete(p.devices, id)
+	delete(p.failed, id)
+	delete(p.replaced, id)
+	delete(p.acceptedDirty, id)
+	p.regEpochs.Advance(id)
+}
+
 // signedOut forgets the devices a revoked credential registered (signing out that Mac, Settings › Devices): an app signed out gets
 // no more pushes, its Live Activity included. Its notification settings go with it; pairing again starts from the
 // defaults. Serialized under saveMu with registerContext and setPrefsBy so an in-flight write cannot resurrect a
@@ -475,11 +521,7 @@ func (p *Pusher) signedOut(credential string) {
 	for id, d := range p.devices {
 		if d.Credential == credential || d.CredentialID == credential {
 			gone = append(gone, d)
-			delete(p.devices, id)
-			delete(p.failed, id)
-			delete(p.replaced, id)
-			delete(p.acceptedDirty, id)
-			p.regEpochs.Advance(id)
+			p.dropDeviceLocked(id)
 		}
 	}
 	p.pendingForgets.Prune(func(x Device) bool { return x.Credential == credential || x.CredentialID == credential })
@@ -509,11 +551,7 @@ func (p *Pusher) forget(d Device) {
 	p.saveMu.Lock()
 	defer p.saveMu.Unlock()
 	p.mu.Lock()
-	delete(p.devices, d.DeviceID)
-	delete(p.failed, d.DeviceID)
-	delete(p.replaced, d.DeviceID)
-	delete(p.acceptedDirty, d.DeviceID)
-	p.regEpochs.Advance(d.DeviceID)
+	p.dropDeviceLocked(d.DeviceID)
 	p.pendingForgets.Prune(func(x Device) bool { return x.DeviceID == d.DeviceID })
 	p.mu.Unlock()
 	p.changed()
@@ -600,11 +638,7 @@ func (p *Pusher) forgetIfCurrentAt(f pushapp.DeferredForget[Device]) {
 		cancel()
 	}
 	p.mu.Lock()
-	delete(p.devices, d.DeviceID)
-	delete(p.failed, d.DeviceID)
-	delete(p.replaced, d.DeviceID)
-	delete(p.acceptedDirty, d.DeviceID)
-	p.regEpochs.Advance(d.DeviceID)
+	p.dropDeviceLocked(d.DeviceID)
 	p.mu.Unlock()
 	p.changed()
 }

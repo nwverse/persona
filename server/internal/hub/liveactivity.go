@@ -7,8 +7,6 @@ import (
 	"maps"
 	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/push"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
-	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // The "Fleet" Live Activity (docs/apple/live-activity.md): one activity per phone, on the lock screen and in the Dynamic
@@ -36,8 +33,8 @@ const (
 	// often, so a device's activity is at most fleetMinGap + fleetCoalesce behind the hub (TestFleetPacingBound).
 	// On the user's hub (2026-11-02) the fleet changed ~180 times an hour, each one a push.
 	fleetMinGap  = 30 * time.Second
-	fleetStaleIn = 15 * time.Minute // stale-date: buttons disappear if the hub goes quiet this long
-	fleetRefresh = 10 * time.Minute // resend unchanged content to a device this long after its last push
+	fleetStaleIn = pushapp.FleetStaleIn // stale-date: buttons disappear if the hub goes quiet this long
+	fleetRefresh = 10 * time.Minute     // resend unchanged content to a device this long after its last push
 	// fleetOpenFresh: how long after the last fleet event an app that went to the background is sure its activity is
 	// not stale. An open app only updates its activity when what it shows changes or it is within 5 minutes of its
 	// stale-date (LiveActivityController.worthUpdating), so 5 minutes is all it is sure of; a minute less for the
@@ -45,8 +42,7 @@ const (
 	fleetOpenFresh  = 4 * time.Minute
 	fleetEndAfter   = time.Minute     // empty this long: end the activity
 	fleetDoneLinger = 5 * time.Minute // only finished agents left: keep showing them this long
-	fleetMaxItems   = 3
-	fleetMaxAge     = 8 * time.Hour // the system ends an activity after about this long; past it, start a new one
+	fleetMaxAge     = 8 * time.Hour   // the system ends an activity after about this long; past it, start a new one
 	// fleetRetireBefore: an activity this close to fleetMaxAge is ended by the hub, while its token still reaches it, so the
 	// one that replaces it never sits beside a card iOS ended but left on the Lock Screen (#12982).
 	fleetRetireBefore = 20 * time.Minute
@@ -85,7 +81,7 @@ func forDevice(s FleetState, p NotifyPrefs, stats FleetStats) FleetState {
 		ds.Requests = stats.Requests
 	}
 	if shows(SlotLoad) {
-		ds.Loads = pickLoad(stats.Loads, p.Island.Machine)
+		ds.Loads = pushapp.PickLoad(stats.Loads, p.Island.Machine)
 	}
 	if ds.TPM != 0 || ds.Tokens != 0 || ds.Requests != 0 || ds.Loads != nil {
 		d.Stats = &ds
@@ -93,23 +89,6 @@ func forDevice(s FleetState, p NotifyPrefs, stats FleetStats) FleetState {
 		d.Stats = nil
 	}
 	return d
-}
-
-// pickLoad: the chosen machine, or else the busiest.
-func pickLoad(loads []FleetLoad, machine string) []FleetLoad {
-	var best *FleetLoad
-	for i := range loads {
-		if string(loads[i].ID) == machine {
-			return []FleetLoad{loads[i]}
-		}
-		if best == nil || loads[i].Percent > best.Percent {
-			best = &loads[i]
-		}
-	}
-	if best == nil {
-		return nil
-	}
-	return []FleetLoad{*best}
 }
 
 func fleetEmpty(s FleetState) bool { return s.Phase == "" }
@@ -125,64 +104,6 @@ func showsAssistant(p NotifyPrefs) bool {
 	return p.LiveActivity && (left == SlotAssistant || right == SlotAssistant)
 }
 
-// needsYouIDs: the items waiting for the user, to tell a new one (push now) from anything else (merge). Since (the
-// card's creation) tells two cards of one agent apart when neither names its interaction (a card with fields).
-func needsYouIDs(s FleetState) map[string]bool {
-	out := map[string]bool{}
-	for _, it := range s.Items {
-		if it.Kind != "working" && it.Kind != "unread" {
-			out[string(it.ID)+"#"+it.Interaction+"#"+strconv.FormatFloat(it.Since, 'f', -1, 64)] = true
-		}
-	}
-	return out
-}
-
-func fleetRelevance(s FleetState) float64 {
-	switch s.Phase {
-	case "needsYou":
-		return 1
-	case "working":
-		return 0.5
-	}
-	return 0.2
-}
-
-// coalescer decides when a new fleet state goes out: a change in what needs the user (a request arriving, or answered
-// or gone) at once, anything else after fleetCoalesce (more changes in the meantime ride along).
-type coalescer struct {
-	sent     []byte          // last state pushed
-	needs    map[string]bool // its needs-you items
-	needsYou int             // its NeedsYou: past fleetMaxItems the items stay the same three while the count moves
-	pending  bool
-}
-
-// offer returns whether to push now, or else whether a delayed flush should be scheduled.
-func (c *coalescer) offer(st FleetState) (now, schedule bool) {
-	b, _ := json.Marshal(st)
-	if bytes.Equal(b, c.sent) {
-		c.pending = false
-		return false, false
-	}
-	if needs := needsYouIDs(st); !maps.Equal(needs, c.needs) && (len(needs) > 0 || len(c.needs) > 0) {
-		return true, false
-	}
-	if st.NeedsYou != c.needsYou { // a request beyond the items arrived or was answered (#4604)
-		return true, false
-	}
-	if c.pending {
-		return false, false
-	}
-	c.pending = true
-	return false, true
-}
-
-func (c *coalescer) sentState(st FleetState) {
-	c.sent, _ = json.Marshal(st)
-	c.needs = needsYouIDs(st)
-	c.needsYou = st.NeedsYou
-	c.pending = false
-}
-
 // ---- the manager ----
 
 type liveActivities struct {
@@ -190,8 +111,9 @@ type liveActivities struct {
 	signal chan struct{}
 
 	mu        sync.Mutex
-	rows      map[string]db.LiveActivity // device -> its activity
-	coal      coalescer
+	rows      map[string]db.LiveActivity     // device -> its activity
+	rowRegs   map[string]pushapp.RegSnapshot // device -> registration snapshot owning rows[device]
+	coal      pushapp.FleetCoalescer
 	shown     []byte          // last state broadcast to the open apps
 	resend    map[string]bool // only devices whose activity settings changed
 	last      FleetState
@@ -228,9 +150,14 @@ type liveActivities struct {
 	answers   []phoneAnswer
 	answering bool
 	// holds and saves own Live Activity pause/resume ordering and per-device
-	// serialized persistence with revocation invalidation (push/app).
+	// serialized persistence with registration-fenced revocation invalidation.
 	holds pushapp.DeferredHolds
-	saves pushapp.DeviceSaves[db.LiveActivity]
+	saves pushapp.DeviceSaves[liveActivitySave]
+}
+
+type liveActivitySave struct {
+	row db.LiveActivity
+	reg pushapp.RegSnapshot
 }
 
 func (la *liveActivities) writeGate() pushapp.WriteGate {
@@ -240,21 +167,17 @@ func (la *liveActivities) writeGate() pushapp.WriteGate {
 	return la.h.quiesce.writeGate()
 }
 
-func (la *liveActivities) isDeviceRevoked(device string) bool {
+func (la *liveActivities) isSaveStale(s liveActivitySave) bool {
 	if la == nil || la.h == nil || la.h.push == nil {
 		return false
 	}
-	d, ok := la.h.push.device(device)
-	if !ok {
-		return false
-	}
-	return la.h.push.isRevoked(d.Credential) || la.h.push.isRevoked(d.CredentialID)
+	return la.h.push.registrationStale(s.row.DeviceID, s.reg)
 }
 
-func (la *liveActivities) persistRow(ctx context.Context, v db.LiveActivity) error {
+func (la *liveActivities) persistRow(ctx context.Context, s liveActivitySave) error {
 	sctx, cancel := context.WithTimeout(ctx, la.storeTimeout)
 	defer cancel()
-	err := la.h.store.SaveLiveActivity(sctx, v)
+	err := la.h.store.SaveLiveActivity(sctx, s.row)
 	if err != nil {
 		la.h.logf("save live activity: %v", err)
 	}
@@ -273,7 +196,7 @@ type phoneAnswer struct {
 }
 
 func newLiveActivities(h *Hub) *liveActivities {
-	return &liveActivities{h: h, signal: make(chan struct{}, 1), widgetChanges: make(chan struct{}, 1), rows: map[string]db.LiveActivity{}, started: map[string]int{},
+	return &liveActivities{h: h, signal: make(chan struct{}, 1), widgetChanges: make(chan struct{}, 1), rows: map[string]db.LiveActivity{}, rowRegs: map[string]pushapp.RegSnapshot{}, started: map[string]int{},
 		deferred: map[string]time.Time{}, startAttempts: map[string]liveStartAttempt{}, sent: map[string][]byte{}, sentAt: map[string]time.Time{},
 		now: time.Now, minGap: fleetMinGap, storeTimeout: deviceStoreTimeout}
 }
@@ -378,7 +301,7 @@ func (la *liveActivities) run(ctx context.Context) {
 				la.broadcast(st)
 			}
 			la.wakeWidgets(st)
-			now, schedule := la.coal.offer(st)
+			now, schedule := la.coal.Offer(st)
 			switch {
 			case now:
 				la.wakeAt(timer, la.flush(st, true, false))
@@ -439,13 +362,13 @@ func (la *liveActivities) tick() {
 	la.mu.Unlock()
 	switch {
 	case (over || doneLong) && !answering:
-		la.endAll()
+		la.end(nil)
 		return
 	case over || doneLong:
 		la.end(showsAssistant) // the others have nothing left to show
 	}
 	if !fleetEmpty(last) || last.Assistant {
-		if !la.coal.pending { // a change is being merged: its flush refreshes too, next tick otherwise
+		if !la.coal.Pending() { // a change is being merged: its flush refreshes too, next tick otherwise
 			la.refresh(last, now)
 		}
 		la.metrics(last, now)
@@ -480,7 +403,7 @@ func (la *liveActivities) refresh(last FleetState, now time.Time) {
 			continue // only the assistant answering, not on this island: the activity ends with the fleet
 		}
 		la.markSent(r.DeviceID, dst, now, true)
-		la.send(d, r, liveActivityPayload("update", dst, now), false)
+		la.send(d, r, pushapp.LiveActivityPayload("update", dst, now), false)
 	}
 }
 
@@ -512,7 +435,7 @@ func (la *liveActivities) metrics(last FleetState, now time.Time) {
 			continue
 		}
 		if la.markSent(r.DeviceID, dst, now, false) {
-			la.send(d, r, liveActivityPayload("update", dst, now), false)
+			la.send(d, r, pushapp.LiveActivityPayload("update", dst, now), false)
 		}
 	}
 }
@@ -595,7 +518,7 @@ func (la *liveActivities) flush(st FleetState, urgent, force bool, settingsDevic
 	if la.h.isMember() || la.h.drQuarantined() { // the center pushes the group's Live Activity; a member's devices are the center's now
 		return time.Time{}
 	}
-	la.coal.sentState(st)
+	la.coal.SentState(st)
 	now := la.now()
 	la.mu.Lock()
 	wasOver := fleetEmpty(la.last) || la.last.Phase == "done"
@@ -672,7 +595,7 @@ func (la *liveActivities) flush(st FleetState, urgent, force bool, settingsDevic
 				continue
 			}
 			if la.markSent(r.DeviceID, dst, now, force) {
-				la.send(d, r, liveActivityPayload("update", dst, now), urgent)
+				la.send(d, r, pushapp.LiveActivityPayload("update", dst, now), urgent)
 			}
 		// Only the assistant answering starts none: whether it should is a product decision not made yet (#4398).
 		case r.PushToStartToken != "" && !fleetEmpty(st) && st.Phase != "done":
@@ -732,7 +655,7 @@ func (la *liveActivities) flush(st FleetState, urgent, force bool, settingsDevic
 			// without its alert (desktops.go).
 			quiet := prefs.MuteWhileDesktop && la.h.push.desktopOnline != nil && la.h.push.desktopOnline() ||
 				la.h.push.inQuiet(prefs) || prefs.mutes(from)
-			la.sendStart(d, r, now, startPayloadIn(la.h.userLang(), dst, now, quiet))
+			la.sendStart(d, r, now, pushapp.StartPayloadIn(la.h.userLang(), dst, now, quiet))
 		}
 	}
 	return next
@@ -949,47 +872,65 @@ func (la *liveActivities) liftHold(ctx context.Context, device string, asOf time
 	la.holdStart(ctx, device, asOf, fleetRefresh)
 }
 
-func (la *liveActivities) endAll() { la.end(nil) }
-
-// endCredential withdraws only this credential's activities before signedOut forgets their push routes.
-// It also invalidates deferred holds/saves, bumps per-device row generations, and drains any in-flight
-// per-device SaveLiveActivity so a paused/resumed save cannot resurrect a revoked row.
+// endCredential withdraws only this credential's activities before signedOut forgets their push routes,
+// invalidating deferred holds/saves owned by this credential without touching active transferred devices.
 func (la *liveActivities) endCredential(credential string) {
 	if la == nil || la.h.push == nil || credential == "" {
 		return
 	}
-	var pending []<-chan struct{}
-	var devMus []*sync.Mutex
-	for _, d := range la.h.push.list() {
-		if d.Credential != credential && d.CredentialID != credential {
-			continue
-		}
-		la.mu.Lock()
-		r := la.rows[d.DeviceID]
-		// Stop future fleet flushes while the end is in flight. Revocation already removes persisted rows.
-		delete(la.rows, d.DeviceID)
-		delete(la.sent, d.DeviceID)
-		delete(la.sentAt, d.DeviceID)
-		delete(la.started, d.DeviceID)
-		delete(la.deferred, d.DeviceID)
-		delete(la.startAttempts, d.DeviceID)
-		delete(la.resend, d.DeviceID)
-		if m := la.saves.Invalidate(d.DeviceID); m != nil {
-			devMus = append(devMus, m)
-		}
-		la.mu.Unlock()
-		la.holds.Invalidate(d.DeviceID)
-		if r.PushToken != "" {
-			// No agent details in the final state, even if dismissal is delayed by the phone.
-			pending = append(pending, la.h.push.sendLiveActivity(d, r.PushToken,
-				liveActivityPayload("end", FleetState{}, time.Now()), "10", func() {}))
+	byDevice, ownedSnaps, active := la.h.push.devicesForCredential(credential)
+	type endPush struct {
+		device Device
+		token  string
+	}
+	var (
+		ends        []endPush
+		devMus      []*sync.Mutex
+		invalidated []string
+	)
+	la.mu.Lock()
+	targets := slices.Collect(maps.Keys(byDevice))
+	for id, reg := range la.rowRegs {
+		if _, isActive := active[id]; !isActive && reg.MatchesCredential(credential) {
+			targets = append(targets, id)
 		}
 	}
-	// Dispatch every device concurrently, but keep registrations until the transports finish checking them.
+	for _, id := range targets {
+		if reg, ok := la.rowRegs[id]; ok && reg.Present() && !reg.MatchesCredential(credential) {
+			if owned, isOwned := ownedSnaps[id]; !isOwned || !reg.OlderThan(owned) {
+				continue
+			}
+		}
+		r := la.rows[id]
+		delete(la.rows, id)
+		delete(la.rowRegs, id)
+		delete(la.sent, id)
+		delete(la.sentAt, id)
+		delete(la.started, id)
+		delete(la.deferred, id)
+		delete(la.startAttempts, id)
+		delete(la.resend, id)
+		if m := la.saves.Invalidate(id); m != nil {
+			devMus = append(devMus, m)
+		}
+		invalidated = append(invalidated, id)
+		if d, ok := byDevice[id]; ok && r.PushToken != "" {
+			ends = append(ends, endPush{device: d, token: r.PushToken})
+		}
+	}
+	la.mu.Unlock()
+	for _, id := range invalidated {
+		la.holds.Invalidate(id)
+	}
+	pending := make([]<-chan struct{}, 0, len(ends))
+	for _, e := range ends {
+		// No agent details in the final state, even if dismissal is delayed by the phone.
+		pending = append(pending, la.h.push.sendLiveActivity(e.device, e.token,
+			pushapp.LiveActivityPayload("end", FleetState{}, time.Now()), "10", func() {}))
+	}
 	for _, done := range pending {
 		<-done
 	}
-	// Wait for any in-flight per-device SaveLiveActivity started before revocation to finish.
 	for _, m := range devMus {
 		m.Lock()
 		m.Unlock()
@@ -1020,68 +961,14 @@ func (la *liveActivities) end(keep func(NotifyPrefs) bool) {
 			continue
 		}
 		if ok {
-			la.send(d, r, liveActivityPayload("end", last, now), false)
+			la.send(d, r, pushapp.LiveActivityPayload("end", last, now), false)
 		}
 		la.mu.Lock()
 		delete(la.sent, r.DeviceID)
 		delete(la.sentAt, r.DeviceID)
 		la.mu.Unlock()
-		la.updateIfPresent(r.DeviceID, func(v *db.LiveActivity) bool {
-			if v.PushToken != r.PushToken {
-				return false
-			}
-			v.PushToken, v.ActivityID = "", ""
-			return true
-		})
+		la.clearToken(r.DeviceID, r.PushToken)
 	}
-}
-
-// liveActivityPayload is the APNs body for one event. No `category`, no sound: the interaction push already rang.
-func liveActivityPayload(event string, st FleetState, now time.Time) map[string]any {
-	return liveActivityPayloadIn(i18n.Default, event, st, now)
-}
-
-// liveActivityPayloadIn is liveActivityPayload with a start's alert in l.
-func liveActivityPayloadIn(l i18n.Lang, event string, st FleetState, now time.Time) map[string]any {
-	aps := map[string]any{"timestamp": now.Unix(), "event": event, "content-state": st}
-	switch event {
-	case "end":
-		aps["dismissal-date"] = now.Unix()
-	default:
-		aps["stale-date"] = now.Add(fleetStaleIn).Unix()
-		aps["relevance-score"] = fleetRelevance(st)
-	}
-	if event == "start" {
-		aps["attributes-type"] = "PersonaActivityAttributes"
-		aps["attributes"] = map[string]any{"kind": "fleet"}
-		aps["alert"] = map[string]any{"title": "Persona", "body": fleetSentence(l, st)}
-	}
-	return map[string]any{"aps": aps}
-}
-
-// startPayloadIn is a push-to-start written in l; quiet drops its alert (the phone is muted while a desktop is online,
-// or in its quiet hours).
-func startPayloadIn(l i18n.Lang, st FleetState, now time.Time, quiet bool) map[string]any {
-	p := liveActivityPayloadIn(l, "start", st, now)
-	if quiet {
-		delete(p["aps"].(map[string]any), "alert")
-	}
-	return p
-}
-
-// fleetSentence: "2 need you · 3 working" (in Chinese), the alert of a push-started activity.
-func fleetSentence(l i18n.Lang, st FleetState) string {
-	var parts []string
-	if st.NeedsYou > 0 {
-		parts = append(parts, i18n.T(l, "hub-liveactivity.needs_you", i18n.Args{"count": st.NeedsYou}))
-	}
-	if st.Working > 0 {
-		parts = append(parts, i18n.T(l, "hub-liveactivity.working", i18n.Args{"count": st.Working}))
-	}
-	if st.Unread > 0 {
-		parts = append(parts, i18n.T(l, "hub-liveactivity.unread", i18n.Args{"count": st.Unread}))
-	}
-	return strings.Join(parts, " · ")
 }
 
 // retire ends each activity about to reach fleetMaxAge while its token still reaches it, and forgets that it was
@@ -1106,14 +993,18 @@ func (la *liveActivities) retire(now time.Time) {
 		delete(la.sentAt, r.DeviceID)
 		delete(la.started, r.DeviceID)
 		la.mu.Unlock()
-		la.updateIfPresent(r.DeviceID, func(v *db.LiveActivity) bool {
-			if v.PushToken != r.PushToken {
-				return false
-			}
-			v.PushToken, v.ActivityID = "", ""
-			return true
-		})
+		la.clearToken(r.DeviceID, r.PushToken)
 	}
+}
+
+func (la *liveActivities) clearToken(device, token string) {
+	la.updateIfPresent(device, func(v *db.LiveActivity) bool {
+		if v.PushToken != token {
+			return false
+		}
+		v.PushToken, v.ActivityID = "", ""
+		return true
+	})
 }
 
 // endToken ends (and takes off the Lock Screen at once) the activity behind token on device: one being retired, or one
@@ -1131,7 +1022,7 @@ func (la *liveActivities) endToken(device, token string, now time.Time) {
 	last := la.last
 	la.mu.Unlock()
 	la.h.logf("live activity: ending a replaced or retiring activity on %s", d.Name)
-	la.h.push.sendLiveActivity(d, token, liveActivityPayload("end", last, now), "10", func() {})
+	la.h.push.sendLiveActivity(d, token, pushapp.LiveActivityPayload("end", last, now), "10", func() {})
 }
 
 func (la *liveActivities) send(d Device, r db.LiveActivity, payload map[string]any, urgent bool) {
@@ -1139,15 +1030,7 @@ func (la *liveActivities) send(d Device, r db.LiveActivity, payload map[string]a
 	if urgent {
 		prio = "10"
 	}
-	la.h.push.sendLiveActivity(d, r.PushToken, payload, prio, func() {
-		la.updateIfPresent(r.DeviceID, func(v *db.LiveActivity) bool {
-			if v.PushToken != r.PushToken {
-				return false
-			}
-			v.PushToken, v.ActivityID = "", ""
-			return true
-		})
-	})
+	la.h.push.sendLiveActivity(d, r.PushToken, payload, prio, func() { la.clearToken(r.DeviceID, r.PushToken) })
 }
 
 // sendStart sends the start claimed at claimed and handles its outcome.
@@ -1171,56 +1054,62 @@ func (la *liveActivities) update(device string, fn func(*db.LiveActivity)) {
 	_ = la.updateContext(context.Background(), device, fn)
 }
 
-// updateIfPresent mutates device's row only when it is still present and fn
-// reports a change, so late APNs 410 Gone callbacks or endings cannot resurrect
-// a revoked or replaced row.
-func (la *liveActivities) updateIfPresent(device string, fn func(*db.LiveActivity) bool) {
+func (la *liveActivities) updateRow(ctx context.Context, device string, requirePresent bool, fn func(*db.LiveActivity) bool) error {
+	if ctx != nil && la.h.push.isRevoked(principalOf(ctx).ID) {
+		return nil
+	}
+	snap, revoked := la.h.push.deviceRegSnapshot(device)
+	if revoked {
+		return nil
+	}
 	la.mu.Lock()
 	v, ok := la.rows[device]
-	if !ok {
+	if requirePresent && !ok {
 		la.mu.Unlock()
-		return
+		return nil
 	}
+	if curReg, hasReg := la.rowRegs[device]; hasReg && snap.OlderThan(curReg) {
+		la.mu.Unlock()
+		return nil
+	}
+	was := v.PushToken
 	v.DeviceID = device
 	if !fn(&v) {
 		la.mu.Unlock()
-		return
+		return nil
 	}
 	la.rows[device] = v
+	if la.rowRegs == nil {
+		la.rowRegs = map[string]pushapp.RegSnapshot{}
+	}
+	la.rowRegs[device] = snap
 	var ticket pushapp.SaveTicket
 	hasStore := la.h.store != nil
 	if hasStore {
-		ticket = la.saves.Enqueue(device, v)
+		ticket = la.saves.Enqueue(device, liveActivitySave{row: v, reg: snap})
 	}
 	la.mu.Unlock()
 	defer la.changed()
-	if hasStore {
-		_ = la.saves.Flush(context.Background(), la.writeGate(), ticket, la.isDeviceRevoked, la.persistRow)
+	if !requirePresent && v.PushToken != "" && v.PushToken != was {
+		la.phoneAnswered(ctx, device)
 	}
+	if hasStore {
+		return la.saves.Flush(ctx, la.writeGate(), ticket, la.isSaveStale, la.persistRow)
+	}
+	return nil
+}
+
+// updateIfPresent mutates device's row only when it is still present and fn reports a change.
+func (la *liveActivities) updateIfPresent(device string, fn func(*db.LiveActivity) bool) {
+	_ = la.updateRow(context.Background(), device, true, fn)
 }
 
 // updateContext changes one device's row and bounds persistence by the caller's context and the store timeout.
 func (la *liveActivities) updateContext(ctx context.Context, device string, fn func(*db.LiveActivity)) error {
-	la.mu.Lock()
-	v := la.rows[device]
-	was := v.PushToken
-	v.DeviceID = device
-	fn(&v)
-	la.rows[device] = v
-	var ticket pushapp.SaveTicket
-	hasStore := la.h.store != nil
-	if hasStore {
-		ticket = la.saves.Enqueue(device, v)
-	}
-	la.mu.Unlock()
-	defer la.changed() // a new token gets the current state even if persistence needs a retry
-	if v.PushToken != "" && v.PushToken != was {
-		la.phoneAnswered(ctx, device) // only the phone reports an update token
-	}
-	if hasStore {
-		return la.saves.Flush(ctx, la.writeGate(), ticket, la.isDeviceRevoked, la.persistRow)
-	}
-	return nil
+	return la.updateRow(ctx, device, false, func(v *db.LiveActivity) bool {
+		fn(v)
+		return true
+	})
 }
 
 // resumeWrites flushes Live Activity holds, saves and start claims deferred
@@ -1259,7 +1148,7 @@ func (la *liveActivities) resumeWrites() {
 		}
 		gate := la.writeGate()
 		for _, ticket := range saves {
-			_ = la.saves.Flush(nil, gate, ticket, la.isDeviceRevoked, la.persistRow)
+			_ = la.saves.Flush(nil, gate, ticket, la.isSaveStale, la.persistRow)
 		}
 	}()
 }

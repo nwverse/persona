@@ -116,7 +116,7 @@ internal fun Interaction.cardTitle(res: Resources): String {
 
 /** Preserve the full supplied summary; use type-specific content when older hubs omit it. */
 internal fun Interaction.cardSummary(res: Resources): String = summary?.takeIf { it.isNotBlank() } ?: when (kind) {
-    "question" -> parseReadOnlyQuestions(questions).joinToString("\n\n") { it.question }
+    "question" -> parseReadOnlyQuestions(this).joinToString("\n\n") { it.question }
     "permission" -> permissionSummary().let { listOfNotNull(it.text.resolve(res).takeIf(String::isNotBlank), it.description).joinToString("\n") }
     "plan" -> plan.orEmpty()
     "screen" -> listOfNotNull(dialog?.question?.takeIf { it.isNotBlank() }, dialog?.detail?.takeIf { it.isNotBlank() })

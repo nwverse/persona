@@ -67,16 +67,19 @@ const (
 
 	// Additive score weights. Every weight is a hard-signal contribution; the total is deterministic and the
 	// reasons explain every point. The ordering tests pin these values.
-	weightP0Card                = 300
-	weightP1Card                = 150
-	weightOwnerWaitingBase      = 100
-	weightWaitingHour           = 1 // one point per waiting hour
-	weightWaitingHourCap        = 168
-	weightRecipientInvalid      = 120
-	weightLifecycleExpired      = 90
-	weightOverdueDue            = 70
-	weightOverdueRemind         = 30
-	weightLifecycleNeedsRecheck = 45
+	weightP0Card           = 300
+	weightP1Card           = 150
+	weightOwnerWaitingBase = 100
+	weightWaitingHour      = 1 // one point per waiting hour
+	weightWaitingHourCap   = 168
+	weightRecipientInvalid = 120
+	weightLifecycleExpired = 90
+	weightOverdueDue       = 70
+	weightOverdueRemind    = 30
+	// needs_recheck is a routine lifecycle observation, not an urgency boost: an unanswered question
+	// gets it after the first review. Keeping the reason chip while scoring 0 stops stale asks from
+	// outranking fresh P1 decisions.
+	weightLifecycleNeedsRecheck = 0
 	weightIrreversible          = 55
 	weightBlocksChild           = 12
 	weightBlocksChildCap        = 10
@@ -301,19 +304,16 @@ func compareRecheck(a, b bool) int {
 	}
 }
 
-// itemNeedsRecheck is the digest's side of the Overview's decision freshness rule: an explicit terminal lifecycle
-// verdict (expired, recipient_invalid), a passed expires_at, or an owner wait of OverviewRecheckAfter or longer.
-// needs_recheck is deliberately not included: the lifecycle sweep sets it on every unanswered ask after its first
-// review, so it marks a live ask, not a stale one.
+// itemNeedsRecheck is the digest's side of the shared server decision freshness rule: an explicit terminal
+// lifecycle verdict (expired, recipient_invalid), a passed expires_at, a needs_recheck question after its 48h
+// revalidation window, or an owner wait of OverviewRecheckAfter or longer. It never closes the row.
 func itemNeedsRecheck(it assistantwire.OverviewDigestItem, now time.Time, waiting bool, waitingSec int64) bool {
-	switch it.LifecycleState {
-	case assistantwire.OverviewLifecycleExpired, assistantwire.OverviewLifecycleRecipientInvalid:
-		return true
+	since := it.WaitingSince
+	if since.IsZero() {
+		since = it.CreatedAt
 	}
-	if !it.ExpiresAt.IsZero() && !it.ExpiresAt.After(now) {
-		return true
-	}
-	return waiting && waitingSec >= int64(assistantwire.OverviewRecheckAfter/time.Second)
+	group, _ := assistantwire.DecisionFreshness(it.LifecycleState, it.ExpiresAt, since, waiting, now)
+	return group == assistantwire.TodoFreshnessRecheck
 }
 
 // scoreItem scores one open to-do/ask/decision and returns the ranked item (without cluster/deep-link fields)

@@ -12,6 +12,62 @@ type saveWaiter struct {
 	err     error
 }
 
+// RegSnapshot captures a device's push registration identity and monotonic
+// generation atomically so deferred saves and revocations fence against the
+// exact registration that produced them. All fields are unexported.
+type RegSnapshot struct {
+	credential   string
+	credentialID string
+	epoch        uint64
+	present      bool
+}
+
+// NewRegSnapshot constructs a snapshot for an active push device registration.
+func NewRegSnapshot(credential, credentialID string, epoch uint64) RegSnapshot {
+	return RegSnapshot{
+		credential:   credential,
+		credentialID: credentialID,
+		epoch:        epoch,
+		present:      true,
+	}
+}
+
+// Present reports whether s captured an active push registration.
+func (s RegSnapshot) Present() bool { return s.present }
+
+// MatchesCredential reports whether s belongs to credential.
+func (s RegSnapshot) MatchesCredential(credential string) bool {
+	return s.present && credential != "" && (s.credential == credential || s.credentialID == credential)
+}
+
+// OlderThan reports whether s came from a strictly earlier registration epoch than other.
+func (s RegSnapshot) OlderThan(other RegSnapshot) bool {
+	return s.present && other.present && s.epoch < other.epoch
+}
+
+// Stale reports whether s has been revoked or superseded by the device's
+// current registration state, evaluated against an atomic snapshot read by the caller.
+func (s RegSnapshot) Stale(
+	isRevoked func(string) bool,
+	currentPresent bool,
+	currentCred, currentCredID string,
+	currentEpoch uint64,
+) bool {
+	if !s.present {
+		return false
+	}
+	if isRevoked != nil && (isRevoked(s.credential) || isRevoked(s.credentialID)) {
+		return true
+	}
+	if !currentPresent {
+		return true
+	}
+	if currentCred != s.credential || currentCredID != s.credentialID {
+		return true
+	}
+	return s.credential == "" && s.credentialID == "" && currentEpoch != s.epoch
+}
+
 // SaveTicket identifies one enqueued per-device save handed back to the caller
 // for flushing outside the subsystem's state mutex.
 type SaveTicket struct {
@@ -156,12 +212,14 @@ func waiterResult(w *saveWaiter) error {
 
 // Flush drains all pending generations for ticket.device under its per-device
 // mutex, respecting gate pause/resume and skipping stale or revoked snapshots.
-// isRevoked is optional and runs outside s.mu.
+// isStale is optional and runs outside s.mu against the exact snapshot value
+// about to be persisted; if a newer generation arrives concurrently, Flush
+// continues draining it instead of dropping the newer write.
 func (s *DeviceSaves[T]) Flush(
 	ctx context.Context,
 	gate WriteGate,
 	ticket SaveTicket,
-	isRevoked func(device string) bool,
+	isStale func(value T) bool,
 	persist func(ctx context.Context, value T) error,
 ) error {
 	if ticket.waiter != nil {
@@ -208,20 +266,44 @@ func (s *DeviceSaves[T]) Flush(
 			return err
 		}
 		// Re-check staleness and revocation after acquiring the write gate so a
-		// revoked or superseded snapshot never lands in storage.
+		// revoked or superseded snapshot never lands in storage, while allowing
+		// any newer generation (e.g. from a re-paired credential) to continue.
 		s.mu.Lock()
 		_, stillPresent := s.latest[ticket.device]
 		genCurrent := stillPresent && s.gen[ticket.device] == gen
 		s.mu.Unlock()
-		revoked := isRevoked != nil && isRevoked(ticket.device)
-		if !genCurrent || revoked {
+		if !genCurrent {
 			release()
-			if !stillPresent || revoked {
+			if !stillPresent {
 				s.mu.Lock()
 				err := waiterResult(ticket.waiter)
 				s.mu.Unlock()
 				return err
 			}
+			continue
+		}
+		if isStale != nil && isStale(v) {
+			release()
+			s.mu.Lock()
+			for _, w := range s.waiters[ticket.device] {
+				if !w.done && gen >= w.wantGen {
+					w.done = true
+					w.err = nil
+				}
+			}
+			if s.gen[ticket.device] == gen {
+				delete(s.latest, ticket.device)
+				err := waiterResult(ticket.waiter)
+				s.mu.Unlock()
+				return err
+			}
+			_, stillPresent = s.latest[ticket.device]
+			if !stillPresent {
+				err := waiterResult(ticket.waiter)
+				s.mu.Unlock()
+				return err
+			}
+			s.mu.Unlock()
 			continue
 		}
 		baseCtx := context.Background()

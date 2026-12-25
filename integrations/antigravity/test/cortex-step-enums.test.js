@@ -5,9 +5,11 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { createDesktopRuntime } from '../lib/desktop.js'
-import { completedReply, readTranscript, rememberObservedWake, stepsToItems, transcriptStatus } from '../lib/map.js'
+import { completedReply, readTranscript, rememberObservedWake, stepsToItems, transcriptState } from '../lib/map.js'
 import { completionDue, createTurnCompletions, scanLiveWakes, turnCompletionEvidence } from '../lib/turn-lifecycle.js'
 import { createWorkProgress } from '../lib/work-progress.js'
+
+const transcriptStatus = (steps, summary) => transcriptState(steps, summary).status
 
 const AT0 = '2026-11-24T08:00:00Z'
 const AT1 = '2026-11-24T08:00:01Z'

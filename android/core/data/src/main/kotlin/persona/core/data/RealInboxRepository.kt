@@ -65,7 +65,7 @@ internal fun inboxInteractionAskLine(interaction: Interaction): String? {
         )
         "screen" -> literal(interaction.dialog?.question?.takeIf(String::isNotBlank) ?: interaction.summary)
         "plan" -> prose((interaction.plan ?: interaction.summary)?.lineSequence()?.firstOrNull(String::isNotBlank))
-        "question" -> prose(firstQuestionPrompt(interaction.questions) ?: interaction.summary)
+        "question" -> prose(interaction.firstQuestionPrompt() ?: interaction.summary)
         "elicitation" -> prose(interaction.elicitation?.message?.takeIf(String::isNotBlank) ?: interaction.summary)
         else -> prose(interaction.summary)
     }
