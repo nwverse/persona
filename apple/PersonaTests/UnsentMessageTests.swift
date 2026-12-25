@@ -214,6 +214,7 @@ struct UnsentMessageTests {
         defer { try? FileManager.default.removeItem(at: copyOfDisk) }
         #expect(first.sendNow(key, text: "继续"))
         try await until { first.chat(key).pending.first?.state == .waiting }
+        await save(first)
         hub.on("POST", messages) { _ in
             try FileManager.default.copyItem(at: folder, to: copyOfDisk)
             throw URLError(.timedOut)
