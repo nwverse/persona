@@ -17,7 +17,7 @@ func TestFleetSessionsVersionBumpsOnLifecycleMutations(t *testing.T) {
 	// 1. startMachines adding a machine bumps FleetSessionsVersion.
 	v0 := d.FleetSessionsVersion()
 	cfg := base
-	cfg.Machines = []json.RawMessage{json.RawMessage(`{"id":"box-a","name":"Box A","host":"box-a-1.example.test"}`)}
+	cfg.Machines = []json.RawMessage{json.RawMessage(`{"id":"box-a","name":"Box A","kind":"link","ssh_host":"box-a-1.example.test"}`)}
 	d.Configure(cfg)
 	v1 := d.FleetSessionsVersion()
 	if v1 <= v0 {
@@ -25,7 +25,7 @@ func TestFleetSessionsVersionBumpsOnLifecycleMutations(t *testing.T) {
 	}
 
 	// 2. startMachines replacing a machine (config changed, same ID) bumps FleetSessionsVersion.
-	cfg.Machines = []json.RawMessage{json.RawMessage(`{"id":"box-a","name":"Box A","host":"box-a-2.example.test"}`)}
+	cfg.Machines = []json.RawMessage{json.RawMessage(`{"id":"box-a","name":"Box A","kind":"link","ssh_host":"box-a-2.example.test"}`)}
 	d.Configure(cfg)
 	v2 := d.FleetSessionsVersion()
 	if v2 <= v1 {
