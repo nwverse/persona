@@ -406,13 +406,14 @@ test('a long refresh-token expiry stderr preserves sign-in detection across tail
   })
 })
 
-function acpFallbackFixture(t, { modelsMode = 'eligibility', acpModels = [{ modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' }, { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' }], ...options } = {}) {
+function acpFallbackFixture(t, { modelsMode = 'eligibility', uniqueSessionIds = false, acpModels = [{ modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' }, { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' }], ...options } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-acp-fallback-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const control = join(dir, 'mode')
   writeFileSync(control, modelsMode)
   const fake = join(dir, 'agy.mjs')
   writeFileSync(fake, `
+    import { randomUUID } from 'node:crypto'
     import { readFileSync } from 'node:fs'
     import { createInterface } from 'node:readline'
     const args = process.argv.slice(2)
@@ -457,7 +458,7 @@ function acpFallbackFixture(t, { modelsMode = 'eligibility', acpModels = [{ mode
         if (req.method === 'initialize') {
           send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'agy', version: '1.6.1' }, authMethods: [{ id: 'oauth-personal' }] } })
         } else if (req.method === 'session/new') {
-          send({ jsonrpc: '2.0', id: req.id, result: { sessionId: '11111111-2222-3333-4444-555555555555', models: { currentModelId: 'gemini-4-neon-xhigh', availableModels: ${JSON.stringify(acpModels)} } } })
+          send({ jsonrpc: '2.0', id: req.id, result: { sessionId: ${uniqueSessionIds ? 'randomUUID()' : JSON.stringify('11111111-2222-3333-4444-555555555555')}, models: { currentModelId: 'gemini-4-neon-xhigh', availableModels: ${JSON.stringify(acpModels)} } } })
         } else if (req.method === 'session/list') {
           send({ jsonrpc: '2.0', id: req.id, result: { sessions: [] } })
         } else {
@@ -930,4 +931,41 @@ test('crashed assistant worker later reaped on idle timeout does not qualify for
 
   // Explicit refresh must still reject: crashing before idle retirement must never gain idle provenance.
   await assert.rejects(f.list({ refresh: true }), /Eligibility check failed/)
+})
+
+
+test('assistant worker retired on idle capacity limit preserves same-stamp ACP catalog on eligibility refresh', { timeout: 5000 }, async (t) => {
+  const stamp = 'account:alpha'
+  const f = acpFallbackFixture(t, {
+    modelsMode: 'eligibility',
+    uniqueSessionIds: true,
+    assistantAcpMaxIdle: 1,
+    assistantAcpIdleMs: 60_000,
+    credentialCheckMs: 20,
+    readCredentialStamp: async () => stamp,
+  })
+  await f.hello
+  const first = await f.peer.call('session.start', { cwd: f.dir, assistant: true })
+  const firstId = first.session.session_id.replace(/^agy-/, '')
+  const asst1 = f.runtime._debugAcp(firstId)
+  assert.ok(asst1 && asst1.isAsst && asst1.proc, 'expected first live assistant ACP worker')
+
+  // Start a second assistant session (higher sequence -> owns defaultCatalog).
+  const second = await f.peer.call('session.start', { cwd: f.dir, assistant: true })
+  const secondId = second.session.session_id.replace(/^agy-/, '')
+  const asst2 = f.runtime._debugAcp(secondId)
+  assert.ok(asst2 && asst2.isAsst && asst2.proc, 'expected second live assistant ACP worker')
+
+  // Mark asst2 older than asst1 so reapAssistants retires asst2 (the catalog owner) on idleCount > assistantAcpMaxIdle ("capacity").
+  asst1.lastUsed = Date.now()
+  asst2.lastUsed = Date.now() - 10_000
+  await until('catalog-owning assistant worker retired on capacity', () => asst2.closed && asst2.proc === null)
+  assert.equal(asst2.idleRetiredSeq, asst2.sequence, 'capacity retirement of live assistant worker must stamp idleRetiredSeq')
+
+  // Kill asst1 unexpectedly so no live ACP worker remains; refresh must rely on capacity-retired asst2.
+  asst1.proc.kill('SIGKILL')
+  await until('first assistant worker exited', () => asst1.proc === null)
+
+  const refreshed = await f.list({ refresh: true })
+  assert.ok(refreshed.models.length > 0, 'explicit refresh should preserve ACP catalog after capacity retirement')
 })

@@ -511,7 +511,7 @@ export class OverviewModel {
               allDay: false
             });
           }
-          loaded = true;
+          loaded = calendarRead.ok;
         }
       } catch (err) {
         const unsupported = isOverviewEndpointUnsupportedStatus(this.extractHttpStatus(err as Object));
