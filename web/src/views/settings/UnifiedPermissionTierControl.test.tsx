@@ -39,7 +39,13 @@ describe("Unified three-tier permission configuration (SafetyApprovalsSettings)"
     writes = [];
     Object.assign(getState(), {
       features: ["model_roles"],
-      assistant: { manager: "assistant", collaboration_roles: true, permission_tier: currentTier },
+      assistant: {
+        manager: "assistant",
+        collaboration_roles: true,
+        permission_tier: currentTier,
+        permission_tier_explicit: true,
+        permission_tiers: ["default", "acceptEdits", "auto", "bypassPermissions"],
+      },
     });
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const path = String(input).split("?")[0];
@@ -85,9 +91,11 @@ describe("Unified three-tier permission configuration (SafetyApprovalsSettings)"
         return json({
           manager: "assistant",
           permission_tier: currentTier,
+          permission_tier_explicit: true,
+          permission_tiers: ["default", "acceptEdits", "auto", "bypassPermissions"],
           default_permission_mode: currentTier,
           orchestration_policy: currentTier === "bypassPermissions" ? "autonomous" : "guided",
-          auto_approve_reversible_settings: currentTier !== "default",
+          auto_approve_reversible_settings: currentTier === "auto" || currentTier === "bypassPermissions",
           approval_plain_explain: false,
         });
       }
@@ -215,5 +223,41 @@ describe("Unified three-tier permission configuration (SafetyApprovalsSettings)"
     await flush();
     expect(writes).toEqual([{ manager: "assistant", body: { permission_tier: "default" } }]);
     expect(host.querySelector('[data-testid="unified-permission-tier-unpersisted"]')).toBeNull();
+  });
+
+  it("hides acceptEdits when talking to an older three-tier manager that omits permission_tiers", async () => {
+    Object.assign(getState(), {
+      features: ["model_roles"],
+      assistant: { manager: "assistant", collaboration_roles: true, permission_tier: "auto" },
+    });
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = String(input).split("?")[0];
+      if (path === "/api/v1/model-config") {
+        return json({
+          permission_tier: "auto",
+          default_permission_mode: "auto",
+          providers: [{ id: "launcher.claude", name: "Claude", kind: "launcher", agent: "claude" }],
+          purposes: [],
+        });
+      }
+      if (path === "/api/v1/assistant") {
+        return json({
+          manager: "assistant",
+          permission_tier: "auto",
+          default_permission_mode: "auto",
+          orchestration_policy: "guided",
+          approval_plain_explain: false,
+        });
+      }
+      throw new Error(`Unexpected request: ${path}`);
+    }));
+
+    await act(async () => root.render(<SafetyApprovalsSettings manager="assistant" />));
+    await flush();
+
+    expect(host.querySelector('[data-testid="unified-permission-tier-default"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="unified-permission-tier-acceptEdits"]')).toBeNull();
+    expect(host.querySelector('[data-testid="unified-permission-tier-auto"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="unified-permission-tier-bypassPermissions"]')).not.toBeNull();
   });
 });

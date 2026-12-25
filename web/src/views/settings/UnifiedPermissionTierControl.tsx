@@ -5,7 +5,15 @@ import { BYPASS_MODE, bypassWarning } from "../../lib/session-actions";
 import { Button, cx, Dialog } from "../../ui/atoms";
 
 export const UNIFIED_PERMISSION_TIERS = ["default", "acceptEdits", "auto", BYPASS_MODE] as const;
+export const LEGACY_THREE_TIERS: readonly UnifiedPermissionTier[] = ["default", "auto", BYPASS_MODE];
 export type UnifiedPermissionTier = (typeof UNIFIED_PERMISSION_TIERS)[number];
+
+/** Filter the selectable tiers to those the manager advertises; older 3-tier managers omit permission_tiers. */
+export function selectablePermissionTiers(advertised?: readonly string[]): readonly UnifiedPermissionTier[] {
+  if (!advertised || advertised.length === 0) return LEGACY_THREE_TIERS;
+  const filtered = UNIFIED_PERMISSION_TIERS.filter((tier) => advertised.includes(tier));
+  return filtered.length > 0 ? filtered : LEGACY_THREE_TIERS;
+}
 
 const DETAIL_KEYS: Record<UnifiedPermissionTier, string> = {
   default: "settings-agent-permissions.unified_ask_detail",
@@ -33,6 +41,8 @@ export function normalizePermissionTier(raw?: string): UnifiedPermissionTier {
 
 interface UnifiedPermissionTierControlProps {
   tier: UnifiedPermissionTier;
+  /** Selectable tiers supported by the answering manager (defaults to all four canonical tiers). */
+  tiers?: readonly UnifiedPermissionTier[];
   /** Whether the tier is explicitly persisted on the server; when false, even the pre-highlighted tier can be saved explicitly. */
   explicit?: boolean;
   busy: boolean;
@@ -40,11 +50,11 @@ interface UnifiedPermissionTierControlProps {
 }
 
 /**
- * Single authoritative four-tier global permission selector for Persona
- * (Ask per request / Auto accept edits / Auto / Full access).
+ * Single authoritative global permission selector for Persona
+ * (Ask per request / Auto accept edits / Auto / Full access; 3 tiers on older 3-tier managers).
  * Escalating to Full access (bypassPermissions) requires an explicit second-step owner confirmation dialog.
  */
-export function UnifiedPermissionTierControl({ tier, explicit = true, busy, onSave }: UnifiedPermissionTierControlProps) {
+export function UnifiedPermissionTierControl({ tier, tiers = UNIFIED_PERMISSION_TIERS, explicit = true, busy, onSave }: UnifiedPermissionTierControlProps) {
   const [confirmOpen, setConfirmOpen] = useState(false);
 
   const choose = (next: UnifiedPermissionTier) => {
@@ -79,7 +89,7 @@ export function UnifiedPermissionTierControl({ tier, explicit = true, busy, onSa
       )}
       <fieldset className="min-w-0 space-y-2" disabled={busy}>
         <legend className="sr-only">{t("settings-agent-permissions.unified_title")}</legend>
-        {UNIFIED_PERMISSION_TIERS.map((option) => (
+        {tiers.map((option) => (
           <label
             key={option}
             data-testid={`unified-permission-tier-${option}`}

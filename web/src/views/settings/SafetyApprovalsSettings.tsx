@@ -14,7 +14,7 @@ import { RolePermissionSettings } from "./RolePermissionSettings";
 import { MODEL_ROLES_FEATURE } from "../../lib/model-profiles";
 import { Group, Row } from "./SettingsParts";
 import { DisclosureSection } from "../../ui/DisclosureSection";
-import { normalizePermissionTier, UnifiedPermissionTierControl, type UnifiedPermissionTier } from "./UnifiedPermissionTierControl";
+import { normalizePermissionTier, selectablePermissionTiers, UnifiedPermissionTierControl, type UnifiedPermissionTier } from "./UnifiedPermissionTierControl";
 
 let managerGeneration = 0;
 const twinNotice = onDemand(() => import("../inbox/InboxTwinNotice"));
@@ -65,8 +65,10 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
     && assistant?.collaboration_roles === true && sameManager(assistant.manager, manager));
   const assistantPermissionTier = useStore(({ assistant }) => (sameManager(assistant?.manager, manager) ? assistant?.permission_tier : undefined));
   const assistantPermissionTierExplicit = useStore(({ assistant }) => (sameManager(assistant?.manager, manager) ? assistant?.permission_tier_explicit : undefined));
+  const assistantPermissionTiers = useStore(({ assistant }) => (sameManager(assistant?.manager, manager) ? assistant?.permission_tiers : undefined));
   const [assistantTierLoaded, setAssistantTierLoaded] = useState<string | undefined>(undefined);
   const [assistantTierExplicitLoaded, setAssistantTierExplicitLoaded] = useState<boolean | undefined>(undefined);
+  const [assistantTiersLoaded, setAssistantTiersLoaded] = useState<string[] | undefined>(undefined);
   const loads = useRef(0);
   const current = () => credentialOwner() === owner && profileContext() === context;
   const load = async (fresh = false) => {
@@ -77,7 +79,7 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
       const [next, profile] = await Promise.all([
         modelInheritanceConfiguration(manager),
         manager
-          ? api<{ manager?: string; permission_tier?: string; permission_tier_explicit?: boolean }>("/assistant", {
+          ? api<{ manager?: string; permission_tier?: string; permission_tier_explicit?: boolean; permission_tiers?: string[] }>("/assistant", {
               headers: { [MANAGER_HEADER]: manager },
             }).catch(() => null)
           : Promise.resolve(null),
@@ -87,9 +89,11 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
       if (profile && profile.manager === manager && typeof profile.permission_tier === "string" && profile.permission_tier !== "") {
         setAssistantTierLoaded(profile.permission_tier);
         setAssistantTierExplicitLoaded(profile.permission_tier_explicit === true || (typeof next.permission_tier === "string" && next.permission_tier !== ""));
+        setAssistantTiersLoaded(Array.isArray(profile.permission_tiers) && profile.permission_tiers.length > 0 ? profile.permission_tiers : undefined);
       } else {
         setAssistantTierLoaded(undefined);
         setAssistantTierExplicitLoaded(undefined);
+        setAssistantTiersLoaded(undefined);
       }
       setError("");
       return true;
@@ -202,6 +206,7 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
   const unifiedTierSupported = Boolean(rawPermissionTier);
   const unifiedTierExplicit = modelConfigHasTier || assistantTierExplicitLoaded === true || assistantPermissionTierExplicit === true;
   const unifiedTier = normalizePermissionTier(rawPermissionTier);
+  const unifiedTiers = selectablePermissionTiers(assistantTiersLoaded ?? assistantPermissionTiers);
   const saveCodingDefault = async (purpose: ModelPurpose, mode: string) => {
     if (codingBusy || !manager || !current()) return;
     setCodingBusy(true);
@@ -244,6 +249,7 @@ function SafetyApprovalsForContext({ manager, owner, context, approvalRouting }:
             )}
             <UnifiedPermissionTierControl
               tier={unifiedTier}
+              tiers={unifiedTiers}
               explicit={unifiedTierExplicit}
               busy={tierBusy || !manager}
               onSave={(nextTier, confirmFullAccess) => void saveUnifiedTier(nextTier, confirmFullAccess)}
