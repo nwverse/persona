@@ -3,12 +3,10 @@ package node
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
@@ -105,13 +103,9 @@ func (n *Node) codexAppHistoryFile(src codexSource) string {
 // withoutGoneRollout clears a source's rollout when the file is gone: the registry keeps a path once known (the App
 // deletes a rollout after moving its history into the database), as listedCodexSource does for the list.
 func withoutGoneRollout(src codexSource, pass *codexListPass) codexSource {
-	if src.path != "" {
-		if resolved, err := resolveCodexRolloutPath(src.path, pass); err == nil {
-			src.path = resolved
-		} else if errors.Is(err, os.ErrNotExist) {
-			src.path = ""
-		}
-	}
+	src.path = codexhistory.KeepExistingRollout(src.path, func(path string) (string, error) {
+		return resolveCodexRolloutPath(path, pass)
+	})
 	return src
 }
 
@@ -179,14 +173,7 @@ func (n *Node) refreshCodexAppHistory(id string) error {
 // lockCodexAppHistory takes the lock at path, waiting up to codexAppHistoryLockWait for another writer (of this process
 // or another) to finish; any other error (the file cannot be made, the file system has no locks) is returned at once.
 func lockCodexAppHistory(path string) (func(), error) {
-	deadline := time.Now().Add(codexAppHistoryLockWait)
-	for {
-		release, err := link.LockFile(path, false)
-		if err == nil || !errors.Is(err, link.ErrLocked) || time.Now().After(deadline) {
-			return release, err
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	return codexhistory.LockFileWithWait(path, codexAppHistoryLockWait)
 }
 
 // readCodexHistoryMark is p's mark and p's size now (-1 when there is no file).

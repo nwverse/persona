@@ -3146,5 +3146,5 @@ func (s *Service) healthTools(ctx context.Context, machine, session string) []pr
 	} else if !s.healthClaimed(ctx) || !s.healthTell().AuthorizeTool(ctx, machine, session) {
 		return nil
 	}
-	return localizedMCPTools(toolsNamed(healthToolNames), s.toolLanguage(ctx))
+	return localizedMCPTools(toolsNamed(healthhost.AdvertisedToolNames(s.legacyHealthOn())), s.toolLanguage(ctx))
 }

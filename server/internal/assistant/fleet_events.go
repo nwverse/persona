@@ -310,6 +310,8 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		ctx = context.WithValue(ctx, readonlyStopReportKey{}, true)
 		return s.agentTool(ctx, s.canonical(machine), p.SessionID(), "report_to_supervisor", p.Args()), true, nil
+	case assistantwire.NodeHeldRefused:
+		return struct{}{}, true, s.keptMessages().KeepRefused(ctx, machine, params)
 	case assistantwire.NodeTerminalReclaim:
 		var q assistantwire.TerminalReclaimQuery
 		if err := json.Unmarshal(params, &q); err != nil {
@@ -318,9 +320,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return nil, true, err
 		}
-		return assistantwire.TerminalReclaimReply{
-			Allowed: s.terminalReclaimAllowed(ctx, machine, q, time.Now()), IdleChecked: q.IdleSeconds != nil,
-		}, true, nil
+		return assistantwire.TerminalReclaimReply{Allowed: s.terminalReclaimAllowed(ctx, machine, q, time.Now()), IdleChecked: q.IdleSeconds != nil}, true, nil
 	case assistantwire.MethodOwnerLines: // its Agents' lines, for the owner's words (#25219)
 		out, err := s.ownerWords().NodeLines(ctx, machine, s.settings(ctx).MachineID, params, s.lineJudged)
 		return out, true, err

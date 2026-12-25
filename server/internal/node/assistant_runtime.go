@@ -456,7 +456,8 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if isAgy && proto.IsOrchestratorModelID(pickedModel) {
 		pickedEffort = ""
 	}
-	recordedEffort := pickedEffort
+	supervisionTurn := !startedNew && ctx.Value(supervisionDeliveryKey{}) == true
+	recordedEffort := runtimeextras.RuntimeSupervisionEffort(supervisionTurn, pickedEffort)
 	if isAgy && pickedModel != "" && pickedEffort != "" {
 		pickedModel, pickedEffort = n.agyRuntimeModelEffort(launcher, pickedModel, pickedEffort)
 	}
@@ -506,12 +507,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		// Omitting the channel keeps a warm worker on its previous account.
 		turn["native_channel"] = true
 	}
-	if pickedModel != "" {
-		turn["model"] = pickedModel
-	}
-	if pickedEffort != "" {
-		turn["effort"] = pickedEffort
-	}
+	runtimeextras.ApplyRuntimeTurnModel(turn, pickedModel, pickedEffort, supervisionTurn)
 	if orch != nil {
 		turn["orchestrator"] = orch
 	}
@@ -524,6 +520,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if startedNew {
 		startParams := map[string]any{"cwd": cwd, "assistant": true}
 		nodekit.ApplyRuntimeRouterParams(startParams, router)
+		if nodekit.VisitorRuntime(ctx) != "" {
+			startParams["session_id"] = newIDFrom(ctx)
+		}
 		runtimeextras.CopyStartMemory(startParams, turn)
 		if main && isAgy {
 			writeboundary.ApplyRuntimeProfile(startParams, writeProfile, h.supportsWriteProfiles())
@@ -698,13 +697,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	originStateChanged := !deferOriginPersist && (st.Origin != origin || st.OriginKnown != originKnown)
-	persistedSource := sourceSession(rtSource, id)
+	saveLauncher, persistedSource := runtimeextras.RuntimePersistedState(supervisionTurn, known, st.Launcher, launcher, st.ModelSource, sourceSession(rtSource, id))
 	sourceChanged := persistedSource.Role != "" && st.ModelSource != persistedSource
-	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != launcher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || sourceChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) || (visitor && !st.Visitor) {
+	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != saveLauncher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || sourceChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) || (visitor && !st.Visitor) {
 		if st.StartedAt.IsZero() {
 			st.StartedAt = time.Now().UTC()
 		}
-		st.Launcher, st.Cwd = launcher, cwd
+		st.Launcher, st.Cwd = saveLauncher, cwd
 		if persistedSource.Role != "" {
 			st.ModelSource = persistedSource
 		}
@@ -811,7 +810,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			if err != nil {
 				return "", err
 			}
-			live = joinInstructionRemainderAndPolicy(remainder, live)
+			live = joinInstructionRemainderAndPolicy(prompts.RenderRuntimeInstructionRemainder(remainder), live)
 		}
 		if !noOwnerData && st.AwaitingFirstMessage {
 			memoryTools := h.remoteAgent() && origin != originInbox && n.guestOf(id) == nil && !visitor && cwd != "" && identity.IsAssistantDir(filepath.Clean(cwd))
@@ -950,7 +949,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		sendAutoDegraded = true
 		if !deferOriginPersist {
 			n.noteModes(id, mode, recordedEffort)
-			n.persistModes(id, mode, pickedEffort, modeExplicit)
+			n.persistModes(id, mode, recordedEffort, modeExplicit)
 			n.setAutoDegraded(id, true)
 		}
 		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
@@ -982,7 +981,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			sendAutoDegraded = true
 			if !deferOriginPersist {
 				n.noteModes(id, mode, recordedEffort)
-				n.persistModes(id, mode, pickedEffort, modeExplicit)
+				n.persistModes(id, mode, recordedEffort, modeExplicit)
 				n.setAutoDegraded(id, true)
 			}
 		}
@@ -1055,7 +1054,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	bindCache(id)
-	n.state.clearStopAfterAssistantInput(id, previousStopAt)
+	n.inputAccepted(ctx, id, previousStopAt, false)
 	if h.agent() == agyAgent {
 		n.clearAgyStopped(id, sentAt)
 	}
@@ -1185,9 +1184,9 @@ func (n *Node) interruptRuntimeTurn(ctx context.Context, h *runtimeConn, id stri
 
 // closeUnattestedRuntimeSession immediately terminates a runtime session that failed origin attestation or
 // self-escalated permissions, clearing any bound worker PID so no turn or MCP call can use it.
-func (n *Node) closeUnattestedRuntimeSession(ctx context.Context, h *runtimeConn, id string) {
+func (n *Node) closeUnattestedRuntimeSession(ctx context.Context, h *runtimeConn, id string) (err error) {
 	if id == "" {
-		return
+		return nil
 	}
 	if n.runtimes != nil {
 		n.runtimes.revokeOriginStartsForSession(h, id)
@@ -1196,11 +1195,12 @@ func (n *Node) closeUnattestedRuntimeSession(ctx context.Context, h *runtimeConn
 	if h != nil && h.peer != nil {
 		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_ = h.peer.Call(cctx, "session.close", map[string]any{"session_id": id}, nil)
+		err = h.peer.Call(cctx, "session.close", map[string]any{"session_id": id}, nil)
 	}
 	if n.runtimes != nil {
 		n.runtimes.clearAttestedWorker(h, id)
 	}
+	return err
 }
 
 // runtimeStartWith starts a session on h with params (cwd and the rest) and lists it right away (runtimeStart).
@@ -1220,16 +1220,23 @@ func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeConn, params m
 		callParams["timeout_ms"] = ms
 	}
 	startGen := h.currentProfileGen()
-	var raw json.RawMessage
-	if err := h.peer.Call(cctx, "session.start", callParams, &raw); err != nil {
-		return nil, false, err
-	}
-	sess, isolated, err := nodekit.DecodeRuntimeStartReply(raw)
+	given, _ := callParams["session_id"].(string)
+	cwd, _ := callParams["cwd"].(string)
+	defer n.runtimes.underWay.Begin(h.id(), given)()
+	answered, err := n.startVisitorAs(ctx, h, visitorBefore, given, cwd, "")
 	if err != nil {
 		return nil, false, err
 	}
+	var raw json.RawMessage
+	if err := h.peer.Call(cctx, "session.start", callParams, &raw); err != nil {
+		return nil, false, answered("", err)
+	}
+	sess, isolated, err := nodekit.DecodeRuntimeStartReply(raw)
+	if err = cmp.Or(err, answered(sess.SessionID, nil)); err != nil {
+		return nil, false, err
+	}
 	if visitorBefore != nil && h.agent() == piAgent {
-		if err := n.claimPiVisitor(visitorBefore, sess.SessionID); err != nil {
+		if err := n.claimVisitor(visitorBefore, sess.SessionID, sessionState{}); err != nil {
 			return nil, false, err
 		}
 	}

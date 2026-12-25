@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"iter"
 	"net/http"
 	"slices"
 	"strings"
@@ -586,6 +587,20 @@ func (p *Pusher) recordSent(policy pushPolicy, level string, now time.Time) stri
 	p.gradingMu.Lock()
 	defer p.gradingMu.Unlock()
 	return p.addSentLocked(pushSent{At: now.UTC(), Level: level, RelatedKey: strings.TrimSpace(policy.relatedKey), Manager: policy.manager})
+}
+
+// sentKeys are the related keys of the pushes remembered, with their times, oldest first.
+func (p *Pusher) sentKeys() iter.Seq2[string, time.Time] {
+	p.gradingMu.Lock()
+	sent := slices.Clone(p.sent)
+	p.gradingMu.Unlock()
+	return func(yield func(string, time.Time) bool) {
+		for _, e := range sent {
+			if !yield(e.RelatedKey, e.At) {
+				return
+			}
+		}
+	}
 }
 
 // recordPushOutcome records the aggregated asynchronous APNs/relay delivery result for out.PushID in memory and queues

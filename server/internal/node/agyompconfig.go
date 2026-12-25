@@ -7,9 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agentutil"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	usagemeterlocal "github.com/nwverse/persona/server/internal/usagemeter/local"
 )
@@ -202,88 +202,12 @@ func (n *Node) setOmpSetting(key string, value any) error {
 	return writeConfigFile(path, []byte(text), 0o600)
 }
 
-// yamlStripComment removes a trailing `# ...` comment from a YAML value while preserving `#` inside single- or
-// double-quoted scalars.
-func yamlStripComment(s string) string {
-	s = strings.Trim(s, " \t\r")
-	if s == "" || s[0] == '#' {
-		return ""
-	}
-	switch s[0] {
-	case '"':
-		for i := 1; i < len(s); i++ {
-			if s[i] == '\\' && i+1 < len(s) {
-				i++
-				continue
-			}
-			if s[i] == '"' {
-				rest := strings.TrimLeft(s[i+1:], " \t")
-				if rest == "" || rest[0] == '#' {
-					return s[:i+1]
-				}
-				return s
-			}
-		}
-		return s
-	case '\'':
-		for i := 1; i < len(s); i++ {
-			if s[i] == '\'' {
-				if i+1 < len(s) && s[i+1] == '\'' {
-					i++
-					continue
-				}
-				rest := strings.TrimLeft(s[i+1:], " \t")
-				if rest == "" || rest[0] == '#' {
-					return s[:i+1]
-				}
-				return s
-			}
-		}
-		return s
-	default:
-		for i := 1; i < len(s); i++ {
-			if s[i] == '#' && (s[i-1] == ' ' || s[i-1] == '\t') {
-				return strings.TrimRight(s[:i], " \t")
-			}
-		}
-		return s
-	}
-}
-
-// yamlLine splits a `key: value` line into its indent, key and value, with a trailing comment removed from the value
-// (`computer: # desktop` is a section header). ok is false for blank lines, comments, tab-indented lines, and lines
-// without a mapping key.
-func yamlLine(line string) (indent int, k, v string, ok bool) {
-	line = strings.TrimSuffix(line, "\r")
-	indent = len(line) - len(strings.TrimLeft(line, " "))
-	rest := line[indent:]
-	if strings.HasPrefix(rest, "\t") {
-		return 0, "", "", false
-	}
-	trimmed := strings.TrimSpace(rest)
-	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-		return 0, "", "", false
-	}
-	k, v, ok = strings.Cut(trimmed, ":")
-	if !ok {
-		return 0, "", "", false
-	}
-	if v != "" && v[0] != ' ' && v[0] != '\t' {
-		return 0, "", "", false
-	}
-	k = strings.TrimSpace(k)
-	if k == "" {
-		return 0, "", "", false
-	}
-	return indent, k, yamlStripComment(v), true
-}
-
 func yamlSimpleParse(text string) map[string]any {
 	out := map[string]any{}
 	var section string
 	childIndent := 0 // the indent of the current section's keys: its first key's (2, 4, …)
 	for _, line := range strings.Split(text, "\n") {
-		indent, k, v, ok := yamlLine(line)
+		indent, k, v, ok := agentutil.YAMLLine(line)
 		if !ok {
 			continue
 		}
@@ -296,7 +220,7 @@ func yamlSimpleParse(text string) map[string]any {
 			if v == "{}" {
 				continue
 			}
-			if parsed, ok := yamlScalar(v); ok {
+			if parsed, ok := agentutil.YAMLScalar(v); ok {
 				out[k] = parsed
 			}
 			continue
@@ -308,113 +232,12 @@ func yamlSimpleParse(text string) map[string]any {
 			childIndent = indent
 		}
 		if indent == childIndent && v != "" {
-			if parsed, ok := yamlScalar(v); ok {
+			if parsed, ok := agentutil.YAMLScalar(v); ok {
 				out[section+"."+k] = parsed
 			}
 		}
 	}
 	return out
-}
-
-func yamlUnquoteDouble(raw string) (string, bool) {
-	inner := raw[1 : len(raw)-1]
-	var b strings.Builder
-	b.Grow(len(inner))
-	for i := 0; i < len(inner); i++ {
-		if inner[i] != '\\' || i+1 >= len(inner) {
-			b.WriteByte(inner[i])
-			continue
-		}
-		i++
-		switch inner[i] {
-		case '\\':
-			b.WriteByte('\\')
-		case '"':
-			b.WriteByte('"')
-		case '/':
-			b.WriteByte('/')
-		case 'n':
-			b.WriteByte('\n')
-		case 'r':
-			b.WriteByte('\r')
-		case 't':
-			b.WriteByte('\t')
-		case 'b':
-			b.WriteByte('\b')
-		case 'f':
-			b.WriteByte('\f')
-		case 'a':
-			b.WriteByte('\a')
-		case 'v':
-			b.WriteByte('\v')
-		case '0':
-			b.WriteByte(0)
-		case 'e':
-			b.WriteByte(0x1b)
-		case ' ':
-			b.WriteByte(' ')
-		case 'x', 'u', 'U':
-			n := 2
-			if inner[i] == 'u' {
-				n = 4
-			} else if inner[i] == 'U' {
-				n = 8
-			}
-			if i+n < len(inner) {
-				if cp, err := strconv.ParseUint(inner[i+1:i+1+n], 16, 32); err == nil {
-					if inner[i] == 'x' {
-						b.WriteByte(byte(cp))
-					} else {
-						b.WriteRune(rune(cp))
-					}
-					i += n
-					continue
-				}
-			}
-			b.WriteByte('\\')
-			b.WriteByte(inner[i])
-		default:
-			b.WriteByte('\\')
-			b.WriteByte(inner[i])
-		}
-	}
-	return b.String(), true
-}
-
-func yamlScalar(raw string) (any, bool) {
-	raw = yamlStripComment(raw)
-	switch raw {
-	case "true":
-		return true, true
-	case "false":
-		return false, true
-	}
-	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-		return yamlUnquoteDouble(raw)
-	}
-	if len(raw) >= 2 && raw[0] == '\'' && raw[len(raw)-1] == '\'' {
-		return strings.ReplaceAll(raw[1:len(raw)-1], "''", "'"), true
-	}
-	return raw, raw != ""
-}
-
-func yamlFormatScalar(v any) string {
-	switch x := v.(type) {
-	case bool:
-		if x {
-			return "true"
-		}
-		return "false"
-	case string:
-		lower := strings.ToLower(x)
-		if x == "" || lower == "true" || lower == "false" || lower == "null" || x == "~" ||
-			strings.ContainsAny(x, ":#{}[]&*!|>'\"%@`\\\n\r\t") || strings.TrimSpace(x) != x {
-			return fmt.Sprintf("%q", x)
-		}
-		return x
-	default:
-		return fmt.Sprint(v)
-	}
 }
 
 func yamlSimpleSet(text, key string, value any) string {
@@ -433,17 +256,17 @@ func yamlSimpleSet(text, key string, value any) string {
 	parent, child, nested := strings.Cut(key, ".")
 	if !nested {
 		for i, line := range lines {
-			if indent, k, _, ok := yamlLine(line); ok && indent == 0 && k == key {
+			if indent, k, _, ok := agentutil.YAMLLine(line); ok && indent == 0 && k == key {
 				if remove {
 					lines = append(lines[:i], lines[i+1:]...)
 				} else {
-					lines[i] = key + ": " + yamlFormatScalar(value)
+					lines[i] = key + ": " + agentutil.YAMLFormatScalar(value)
 				}
 				return joinLines(lines)
 			}
 		}
 		if !remove {
-			lines = append(lines, key+": "+yamlFormatScalar(value))
+			lines = append(lines, key+": "+agentutil.YAMLFormatScalar(value))
 		}
 		return joinLines(lines)
 	}
@@ -451,7 +274,7 @@ func yamlSimpleSet(text, key string, value any) string {
 	secIdx := -1
 	secFlowEmpty := false
 	for i, line := range lines {
-		if indent, k, v, ok := yamlLine(line); ok && indent == 0 && k == parent && (v == "" || v == "{}") {
+		if indent, k, v, ok := agentutil.YAMLLine(line); ok && indent == 0 && k == parent && (v == "" || v == "{}") {
 			secIdx = i
 			secFlowEmpty = v == "{}"
 			break
@@ -464,14 +287,14 @@ func yamlSimpleSet(text, key string, value any) string {
 			}
 			lines[secIdx] = parent + ":"
 			next := append([]string{}, lines[:secIdx+1]...)
-			next = append(next, "  "+child+": "+yamlFormatScalar(value))
+			next = append(next, "  "+child+": "+agentutil.YAMLFormatScalar(value))
 			next = append(next, lines[secIdx+1:]...)
 			return joinLines(next)
 		}
 		endIdx := len(lines)
 		childIndent := 0 // the section's own indent, so a 4-space block stays 4-space
 		for j := secIdx + 1; j < len(lines); j++ {
-			indent, k, _, ok := yamlLine(lines[j])
+			indent, k, _, ok := agentutil.YAMLLine(lines[j])
 			if !ok {
 				continue
 			}
@@ -486,7 +309,7 @@ func yamlSimpleSet(text, key string, value any) string {
 				if remove {
 					lines = append(lines[:j], lines[j+1:]...)
 				} else {
-					lines[j] = strings.Repeat(" ", indent) + child + ": " + yamlFormatScalar(value)
+					lines[j] = strings.Repeat(" ", indent) + child + ": " + agentutil.YAMLFormatScalar(value)
 				}
 				return joinLines(lines)
 			}
@@ -496,14 +319,14 @@ func yamlSimpleSet(text, key string, value any) string {
 		}
 		if !remove {
 			next := append([]string{}, lines[:endIdx]...)
-			next = append(next, strings.Repeat(" ", childIndent)+child+": "+yamlFormatScalar(value))
+			next = append(next, strings.Repeat(" ", childIndent)+child+": "+agentutil.YAMLFormatScalar(value))
 			next = append(next, lines[endIdx:]...)
 			lines = next
 		}
 		return joinLines(lines)
 	}
 	if !remove {
-		lines = append(lines, parent+":", "  "+child+": "+yamlFormatScalar(value))
+		lines = append(lines, parent+":", "  "+child+": "+agentutil.YAMLFormatScalar(value))
 	}
 	return joinLines(lines)
 }

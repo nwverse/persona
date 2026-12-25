@@ -30,22 +30,5 @@
     "reminder_snooze": {
       "title": "Remind me later"
     }
-  },
-  "mcp_tools": {
-    "health_devices_query": {
-      "description": "Read one explicitly selected Health phone's availability, summaries, records, changes or workouts."
-    },
-    "health_tell_list": {
-      "description": "List received, delivered and executed Health told entries."
-    },
-    "health_tell_receive": {
-      "description": "Receive the owner's Health sentence into the inbox; delivery still follows the normal conversation approval path."
-    },
-    "health_workout_receipt": {
-      "description": "Look up one workout receipt or list retained receipts."
-    },
-    "health_workout_report": {
-      "description": "Submit an aggregate workout report with deterministic idempotent receipt handling."
-    }
   }
 }

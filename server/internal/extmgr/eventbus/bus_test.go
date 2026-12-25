@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -387,4 +388,783 @@ func TestDeliveryOffsetsBelongToEachSubscriber(t *testing.T) {
 	if first.id == second.id {
 		t.Fatal("two subscriptions share one state")
 	}
+}
+
+// delayedSaveStore holds the first Save until the test releases it, so a stale
+// snapshot can be overtaken by a newer one when persistence is not serialized.
+type delayedSaveStore struct {
+	mu            sync.Mutex
+	states        map[string]Subscription
+	calls         int
+	active        int
+	maxActive     int
+	firstEntered  chan struct{}
+	releaseFirst  chan struct{}
+	secondWritten chan struct{}
+}
+
+func newDelayedSaveStore() *delayedSaveStore {
+	return &delayedSaveStore{
+		states:        map[string]Subscription{},
+		firstEntered:  make(chan struct{}),
+		releaseFirst:  make(chan struct{}),
+		secondWritten: make(chan struct{}),
+	}
+}
+
+func (s *delayedSaveStore) Load(context.Context) ([]Subscription, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Subscription, 0, len(s.states))
+	for _, st := range s.states {
+		out = append(out, cloneSubscription(st))
+	}
+	return out, nil
+}
+
+func (s *delayedSaveStore) Save(_ context.Context, sub Subscription) error {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	s.active++
+	if s.active > s.maxActive {
+		s.maxActive = s.active
+	}
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.active--
+		s.mu.Unlock()
+	}()
+	if call == 1 {
+		close(s.firstEntered)
+		<-s.releaseFirst
+	}
+	s.mu.Lock()
+	s.states[sub.id] = cloneSubscription(sub)
+	s.mu.Unlock()
+	if call == 2 {
+		close(s.secondWritten)
+	}
+	return nil
+}
+
+func (s *delayedSaveStore) Delete(context.Context, string) error { return nil }
+
+func (s *delayedSaveStore) state(id string) (Subscription, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.states[id]
+	return cloneSubscription(st), ok
+}
+
+// A delayed earlier Save must never overwrite a newer mutation: snapshot
+// capture and Store.Save are serialized.
+func TestConcurrentSavesNeverOverwriteNewerState(t *testing.T) {
+	topic := HostTopics()[0]
+	store := newDelayedSaveStore()
+	bus := New(store)
+	defer bus.Close()
+
+	cfg := NewSubscriber("example/kb", "example", []string{topic},
+		func(context.Context, string, map[string]any) error { return nil }).WithDurable().WithQueue(8)
+	s := &subscription{cfg: cfg, capacity: 8, nextSeq: 2, wake: make(chan struct{}, 1)}
+	s.pending = []Record{{seq: 1, topic: topic, payload: json.RawMessage(`{"n":1}`), at: time.Unix(1, 0).UTC()}}
+
+	doneFirst := make(chan error, 1)
+	go func() { doneFirst <- bus.save(s) }()
+	select {
+	case <-store.firstEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first save did not start")
+	}
+
+	// A newer mutation lands while the first save is still in progress.
+	s.mu.Lock()
+	s.pending = append(s.pending, Record{seq: 2, topic: topic, payload: json.RawMessage(`{"n":2}`), at: time.Unix(2, 0).UTC()})
+	s.nextSeq = 3
+	s.mu.Unlock()
+
+	doneSecond := make(chan error, 1)
+	go func() { doneSecond <- bus.save(s) }()
+	select {
+	case <-store.secondWritten:
+		// Unserialized persistence let the second save finish first; the
+		// delayed first save is stale.
+	case <-time.After(200 * time.Millisecond):
+		// Serialized persistence holds the second save behind the first.
+	}
+	close(store.releaseFirst)
+	if err := <-doneFirst; err != nil {
+		t.Fatalf("first save error = %v", err)
+	}
+	if err := <-doneSecond; err != nil {
+		t.Fatalf("second save error = %v", err)
+	}
+
+	store.mu.Lock()
+	maxActive := store.maxActive
+	store.mu.Unlock()
+	if maxActive != 1 {
+		t.Fatalf("Store.Save concurrency = %d, want max active 1", maxActive)
+	}
+	st, ok := store.state("example/kb")
+	if !ok {
+		t.Fatal("persisted state missing")
+	}
+	if st.nextSeq != 3 || len(st.pending) != 2 || st.pending[1].seq != 2 {
+		t.Fatalf("last persisted state = nextSeq=%d pending=%+v, want the newer state nextSeq=3 pending=[1 2]", st.nextSeq, st.pending)
+	}
+
+	// Reloading from the store after a restart must replay the newer event too.
+	restarted := New(store)
+	defer restarted.Close()
+	rec := &recorder{}
+	if err := restarted.Subscribe(t.Context(), durableSubscriber("example/kb", "example", []string{topic}, rec)); err != nil {
+		t.Fatalf("restart Subscribe() error = %v", err)
+	}
+	waitFor(t, "restarted replay", func() bool { return rec.count() == 2 })
+	events := rec.snapshot()
+	if int(events[0].params["n"].(float64)) != 1 || int(events[1].params["n"].(float64)) != 2 {
+		t.Fatalf("replayed events = %+v, want n=1 then n=2", events)
+	}
+	waitFor(t, "restarted offset", func() bool {
+		st, ok := store.state("example/kb")
+		return ok && st.delivered == 2 && st.nextSeq == 3 && len(st.pending) == 0
+	})
+}
+
+// Overflow while an event is in flight drops only waiting events. Acknowledging
+// the in-flight event before and after further publishes and overflows keeps
+// exact ack semantics, bounded queue memory and no false gap for delivered
+// sequences.
+func TestOverflowDuringInFlightDeliveryPreservesAckAndGap(t *testing.T) {
+	topic := HostTopics()[0]
+	store := NewMemoryStore()
+	rec := &recorder{}
+	gates := map[string]chan struct{}{
+		"e1": make(chan struct{}),
+		"e5": make(chan struct{}),
+	}
+	started := make(chan string, 2)
+	notify := func(ctx context.Context, event string, params map[string]any) error {
+		if event == "event."+topic {
+			if tag, _ := params["tag"].(string); tag != "" {
+				if gate, ok := gates[tag]; ok {
+					started <- tag
+					select {
+					case <-gate:
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+			}
+		}
+		return rec.record(ctx, event, params)
+	}
+	bus := New(store)
+	defer bus.Close()
+	sub := NewSubscriber("example/kb", "example", []string{topic}, notify).WithDurable().WithQueue(2)
+	if err := bus.Subscribe(t.Context(), sub); err != nil {
+		t.Fatal(err)
+	}
+	waitStarted := func(want string) {
+		t.Helper()
+		select {
+		case got := <-started:
+			if got != want {
+				t.Fatalf("started delivery = %q, want %q", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("delivery %s did not start", want)
+		}
+	}
+	type subSnapshot struct {
+		delivered uint64
+		waiting   int
+		inflight  uint64
+		nextSeq   uint64
+		gap       *GapError
+	}
+	snapshot := func() subSnapshot {
+		bus.mu.Lock()
+		s := bus.subs["example/kb"]
+		bus.mu.Unlock()
+		if s == nil {
+			t.Fatal("subscription missing")
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		var inflight uint64
+		if s.inflight != nil {
+			inflight = s.inflight.seq
+		}
+		return subSnapshot{delivered: s.delivered, waiting: len(s.pending), inflight: inflight, nextSeq: s.nextSeq, gap: s.gap.clone()}
+	}
+
+	// Phase 1: e1 is in flight; e2 fills the queue; e3,e4 overflow it.
+	bus.Publish(topic, map[string]any{"tag": "e1"})
+	waitStarted("e1")
+	for i := 2; i <= 4; i++ {
+		bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+	}
+	snap := snapshot()
+	if snap.delivered != 0 || snap.waiting != 1 || snap.inflight != 1 || snap.nextSeq != 5 {
+		t.Fatalf("phase 1 state = %+v, want delivered 0, waiting 1, in-flight 1, nextSeq 5", snap)
+	}
+	if snap.gap == nil || snap.gap.From() != 2 || snap.gap.To() != 3 {
+		t.Fatalf("phase 1 gap = %+v, want 2..3", snap.gap)
+	}
+	st, ok := store.state("example/kb")
+	if !ok || st.nextSeq != 5 || st.delivered != 0 || st.floor != 3 || len(st.pending) != 2 {
+		t.Fatalf("phase 1 persisted state = %+v ok=%v, want nextSeq 5 delivered 0 floor 3 pending 2", st, ok)
+	}
+	if st.pending[0].seq != 1 || st.pending[1].seq != 4 {
+		t.Fatalf("phase 1 persisted pending = %+v, want sequences [1 4] with in-flight head retained", st.pending)
+	}
+	close(gates["e1"])
+	waitFor(t, "phase 1 acknowledgement and gap", func() bool {
+		snap := snapshot()
+		return snap.delivered == 4 && snap.waiting == 0 && snap.inflight == 0 && snap.nextSeq == 5
+	})
+	waitFor(t, "phase 1 recorded events", func() bool { return rec.count() == 3 })
+
+	// Phase 2: e5 is in flight after the earlier ack; e6 fills the queue; e7,e8 overflow it.
+	bus.Publish(topic, map[string]any{"tag": "e5"})
+	waitStarted("e5")
+	for i := 6; i <= 8; i++ {
+		bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+	}
+	snap = snapshot()
+	if snap.delivered != 4 || snap.waiting != 1 || snap.inflight != 5 || snap.nextSeq != 9 {
+		t.Fatalf("phase 2 state = %+v, want delivered 4, waiting 1, in-flight 5, nextSeq 9", snap)
+	}
+	if snap.gap == nil || snap.gap.From() != 6 || snap.gap.To() != 7 {
+		t.Fatalf("phase 2 gap = %+v, want 6..7", snap.gap)
+	}
+	st, ok = store.state("example/kb")
+	if !ok || st.nextSeq != 9 || st.delivered != 4 || st.floor != 7 || len(st.pending) != 2 {
+		t.Fatalf("phase 2 persisted state = %+v ok=%v, want nextSeq 9 delivered 4 floor 7 pending 2", st, ok)
+	}
+	if st.pending[0].seq != 5 || st.pending[1].seq != 8 {
+		t.Fatalf("phase 2 persisted pending = %+v, want sequences [5 8] with in-flight head retained", st.pending)
+	}
+	close(gates["e5"])
+	waitFor(t, "phase 2 acknowledgement and gap", func() bool {
+		snap := snapshot()
+		return snap.delivered == 8 && snap.waiting == 0 && snap.inflight == 0 && snap.nextSeq == 9
+	})
+	waitFor(t, "phase 2 recorded events", func() bool { return rec.count() == 6 })
+
+	type wantEvent struct {
+		event    string
+		tag      string
+		from, to int
+	}
+	wants := []wantEvent{
+		{event: "event." + topic, tag: "e1"},
+		{event: "event.gap", from: 2, to: 3},
+		{event: "event." + topic, tag: "e4"},
+		{event: "event." + topic, tag: "e5"},
+		{event: "event.gap", from: 6, to: 7},
+		{event: "event." + topic, tag: "e8"},
+	}
+	events := rec.snapshot()
+	if len(events) != len(wants) {
+		t.Fatalf("recorded events = %d, want %d: %+v", len(events), len(wants), events)
+	}
+	for i, want := range wants {
+		got := events[i]
+		if got.event != want.event {
+			t.Fatalf("event %d = %q, want %q", i, got.event, want.event)
+		}
+		if want.event == "event.gap" {
+			if got.params["from"] != want.from || got.params["to"] != want.to {
+				t.Fatalf("gap event %d = %v, want %d..%d", i, got.params, want.from, want.to)
+			}
+			if (want.from <= 1 && 1 <= want.to) || (want.from <= 5 && 5 <= want.to) {
+				t.Fatalf("gap %d..%d falsely covers an in-flight delivered sequence", want.from, want.to)
+			}
+		} else if got.params["tag"] != want.tag {
+			t.Fatalf("event %d tag = %v, want %s", i, got.params["tag"], want.tag)
+		}
+	}
+	st, _ = store.state("example/kb")
+	if st.delivered != 8 || st.nextSeq != 9 || st.floor != 7 || len(st.pending) != 0 {
+		t.Fatalf("final persisted state = delivered=%d nextSeq=%d floor=%d pending=%d, want 8 9 7 0",
+			st.delivered, st.nextSeq, st.floor, len(st.pending))
+	}
+}
+
+// Overflow while an event is in flight survives a restart without turning the
+// in-flight sequence into a false gap: the persisted head is delivered before
+// the gap that follows it.
+func TestInFlightOverflowSurvivesRestartWithoutFalseGap(t *testing.T) {
+	topic := HostTopics()[0]
+	store := NewMemoryStore()
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+	notify := func(ctx context.Context, event string, params map[string]any) error {
+		if event == "event."+topic && params["tag"] == "e1" {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	bus := New(store)
+	if err := bus.Subscribe(t.Context(), NewSubscriber("example/kb", "example", []string{topic}, notify).WithDurable().WithQueue(2)); err != nil {
+		t.Fatal(err)
+	}
+	bus.Publish(topic, map[string]any{"tag": "e1"})
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the in-flight delivery did not start")
+	}
+	for i := 2; i <= 4; i++ {
+		bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+	}
+	bus.Close()
+
+	st, ok := store.state("example/kb")
+	if !ok || st.delivered != 0 || st.floor != 3 || st.nextSeq != 5 || len(st.pending) != 2 {
+		t.Fatalf("persisted state after close = %+v ok=%v, want delivered 0 floor 3 nextSeq 5 pending 2", st, ok)
+	}
+	if st.pending[0].seq != 1 || st.pending[1].seq != 4 {
+		t.Fatalf("persisted pending = %+v, want sequences [1 4]", st.pending)
+	}
+
+	rec := &recorder{}
+	restarted := New(store)
+	defer restarted.Close()
+	err := restarted.Subscribe(t.Context(), NewSubscriber("example/kb", "example", []string{topic}, rec.record).WithDurable().WithQueue(2))
+	if !errors.Is(err, ErrGap) {
+		t.Fatalf("restart Subscribe() error = %v, want ErrGap", err)
+	}
+	var gap *GapError
+	if !errors.As(err, &gap) || gap.From() != 2 || gap.To() != 3 {
+		t.Fatalf("restart gap = %+v, want 2..3 with in-flight sequence 1 retained", gap)
+	}
+	waitFor(t, "restart replay", func() bool { return rec.count() == 3 })
+	events := rec.snapshot()
+	if events[0].event != "event."+topic || events[0].params["tag"] != "e1" {
+		t.Fatalf("first replayed event = %+v, want e1", events[0])
+	}
+	if events[1].event != "event.gap" || events[1].params["from"] != 2 || events[1].params["to"] != 3 {
+		t.Fatalf("second replayed event = %+v, want gap 2..3", events[1])
+	}
+	if events[2].params["tag"] != "e4" {
+		t.Fatalf("retained replayed event = %+v, want e4", events[2])
+	}
+	waitFor(t, "restart final offset", func() bool {
+		st, ok := store.state("example/kb")
+		return ok && st.delivered == 4 && st.nextSeq == 5 && st.floor == 3 && len(st.pending) == 0
+	})
+}
+
+// assertCoverage checks that every sequence in from..to is accounted for
+// exactly once by event.gap ranges and delivered event tags eN.
+func assertCoverage(t *testing.T, events []captured, topic string, from, to int) {
+	t.Helper()
+	covered := map[int]int{}
+	for _, ev := range events {
+		switch ev.event {
+		case "event.gap":
+			gapFrom, _ := ev.params["from"].(int)
+			gapTo, _ := ev.params["to"].(int)
+			for seq := gapFrom; seq <= gapTo; seq++ {
+				covered[seq]++
+			}
+		case "event." + topic:
+			tag, _ := ev.params["tag"].(string)
+			var seq int
+			if _, err := fmt.Sscanf(tag, "e%d", &seq); err != nil {
+				t.Fatalf("unexpected event tag %q", tag)
+			}
+			covered[seq]++
+		default:
+			t.Fatalf("unexpected event %q", ev.event)
+		}
+	}
+	for seq := from; seq <= to; seq++ {
+		if covered[seq] != 1 {
+			t.Fatalf("sequence %d covered %d times in range %d..%d, want exactly once: %+v",
+				seq, covered[seq], from, to, events)
+		}
+	}
+}
+
+func cloneMemoryStore(src *MemoryStore) *MemoryStore {
+	src.mu.Lock()
+	defer src.mu.Unlock()
+	dst := NewMemoryStore()
+	for id, st := range src.states {
+		dst.states[id] = cloneSubscription(st)
+	}
+	return dst
+}
+
+// gatedSaveStore blocks a chosen Save call until released, so a later save can
+// wait on the bus save lock while Close cancels the worker.
+type gatedSaveStore struct {
+	mu           sync.Mutex
+	states       map[string]Subscription
+	calls        int
+	blockCall    int
+	blockEntered chan struct{}
+	releaseBlock chan struct{}
+}
+
+func newGatedSaveStore(blockCall int) *gatedSaveStore {
+	return &gatedSaveStore{
+		states:       map[string]Subscription{},
+		blockCall:    blockCall,
+		blockEntered: make(chan struct{}),
+		releaseBlock: make(chan struct{}),
+	}
+}
+
+func (s *gatedSaveStore) Load(context.Context) ([]Subscription, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Subscription, 0, len(s.states))
+	for _, st := range s.states {
+		out = append(out, cloneSubscription(st))
+	}
+	return out, nil
+}
+
+func (s *gatedSaveStore) Save(_ context.Context, sub Subscription) error {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	s.mu.Unlock()
+	if call == s.blockCall {
+		close(s.blockEntered)
+		<-s.releaseBlock
+	}
+	s.mu.Lock()
+	s.states[sub.id] = cloneSubscription(sub)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *gatedSaveStore) Delete(context.Context, string) error { return nil }
+
+func (s *gatedSaveStore) state(id string) (Subscription, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st, ok := s.states[id]
+	return cloneSubscription(st), ok
+}
+
+// A Publish that already passed the closed checks waits on the slow Save lock
+// while Close cancels the worker. The unacknowledged in-flight head must stay
+// in the persisted queue, with and without earlier overflow drops.
+func TestCloseDuringBlockedPublishSaveKeepsInflightHead(t *testing.T) {
+	topic := HostTopics()[0]
+	cases := []struct {
+		name       string
+		capacity   int
+		wantFloor  uint64
+		wantGap    bool
+		wantGapTo  uint64
+		wantEvents int
+	}{
+		{name: "no-drop", capacity: 4, wantFloor: 0, wantEvents: 4},
+		{name: "with-drop", capacity: 3, wantFloor: 2, wantGap: true, wantGapTo: 2, wantEvents: 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newGatedSaveStore(4)
+			notifyStarted := make(chan struct{}, 1)
+			notify := func(ctx context.Context, event string, params map[string]any) error {
+				if event == "event."+topic && params["tag"] == "e1" {
+					select {
+					case notifyStarted <- struct{}{}:
+					default:
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				return nil
+			}
+			bus := New(store)
+			if err := bus.Subscribe(t.Context(), NewSubscriber("example/kb", "example", []string{topic}, notify).WithDurable().WithQueue(tc.capacity)); err != nil {
+				t.Fatal(err)
+			}
+			bus.Publish(topic, map[string]any{"tag": "e1"})
+			select {
+			case <-notifyStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("e1 did not enter notify")
+			}
+			bus.Publish(topic, map[string]any{"tag": "e2"})
+			e3Done := make(chan struct{})
+			go func() {
+				bus.Publish(topic, map[string]any{"tag": "e3"})
+				close(e3Done)
+			}()
+			select {
+			case <-store.blockEntered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("blocked Save did not start")
+			}
+			e4Done := make(chan struct{})
+			go func() {
+				bus.Publish(topic, map[string]any{"tag": "e4"})
+				close(e4Done)
+			}()
+			waitFor(t, "e4 enqueued behind the blocked save", func() bool {
+				bus.mu.Lock()
+				s := bus.subs["example/kb"]
+				bus.mu.Unlock()
+				if s == nil {
+					return false
+				}
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				return s.nextSeq == 5
+			})
+			bus.Close()
+			close(store.releaseBlock)
+			select {
+			case <-e3Done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("e3 publish did not finish")
+			}
+			select {
+			case <-e4Done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("e4 publish did not finish")
+			}
+
+			st, ok := store.state("example/kb")
+			if !ok {
+				t.Fatal("persisted state missing")
+			}
+			if st.delivered != 0 || st.floor != tc.wantFloor || st.nextSeq != 5 {
+				t.Fatalf("persisted state = delivered %d floor %d nextSeq %d, want 0 %d 5",
+					st.delivered, st.floor, st.nextSeq, tc.wantFloor)
+			}
+			foundHead := false
+			for _, rec := range st.pending {
+				if rec.seq == 1 {
+					foundHead = true
+				}
+			}
+			if !foundHead {
+				t.Fatalf("persisted pending = %+v, missing unacknowledged in-flight seq 1", st.pending)
+			}
+
+			rec := &recorder{}
+			restarted := New(store)
+			defer restarted.Close()
+			err := restarted.Subscribe(t.Context(), NewSubscriber("example/kb", "example", []string{topic}, rec.record).WithDurable().WithQueue(tc.capacity))
+			if tc.wantGap {
+				if !errors.Is(err, ErrGap) {
+					t.Fatalf("restart Subscribe() error = %v, want ErrGap", err)
+				}
+				var gap *GapError
+				if !errors.As(err, &gap) || gap.From() != 2 || gap.To() != tc.wantGapTo {
+					t.Fatalf("restart gap = %+v, want 2..%d", gap, tc.wantGapTo)
+				}
+			} else if err != nil {
+				t.Fatalf("restart Subscribe() error = %v", err)
+			}
+			waitFor(t, "restart replay", func() bool { return rec.count() == tc.wantEvents })
+			events := rec.snapshot()
+			if events[0].event != "event."+topic || events[0].params["tag"] != "e1" {
+				t.Fatalf("first replayed event = %+v, want e1 payload", events[0])
+			}
+			assertCoverage(t, events, topic, 1, 4)
+			waitFor(t, "restart final offset", func() bool {
+				st, ok := store.state("example/kb")
+				return ok && st.delivered == 4 && st.nextSeq == 5 && len(st.pending) == 0
+			})
+		})
+	}
+}
+
+// Overflow during a blocked gap delivery widens the gap past the range being
+// delivered. The partial acknowledgement keeps the widened remainder, and a
+// restart before and after the partial acknowledgement resumes without
+// duplicating or dropping a sequence.
+func TestPartialAckGapKeepsWidenedRemainderAcrossRestart(t *testing.T) {
+	topic := HostTopics()[0]
+	store := NewMemoryStore()
+	rec := &recorder{}
+	e1Started := make(chan struct{}, 1)
+	releaseE1 := make(chan struct{})
+	firstGapStarted := make(chan struct{}, 1)
+	releaseFirstGap := make(chan struct{})
+	secondGapStarted := make(chan struct{}, 1)
+	releaseSecondGap := make(chan struct{})
+	notify := func(ctx context.Context, event string, params map[string]any) error {
+		switch event {
+		case "event." + topic:
+			if params["tag"] == "e1" {
+				e1Started <- struct{}{}
+				select {
+				case <-releaseE1:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		case "event.gap":
+			from, _ := params["from"].(int)
+			to, _ := params["to"].(int)
+			switch {
+			case from == 2 && to == 4:
+				firstGapStarted <- struct{}{}
+				select {
+				case <-releaseFirstGap:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			case from == 5 && to == 6:
+				secondGapStarted <- struct{}{}
+				select {
+				case <-releaseSecondGap:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+		return rec.record(ctx, event, params)
+	}
+	bus := New(store)
+	defer bus.Close()
+	if err := bus.Subscribe(t.Context(), NewSubscriber("example/kb", "example", []string{topic}, notify).WithDurable().WithQueue(4)); err != nil {
+		t.Fatal(err)
+	}
+	bus.Publish(topic, map[string]any{"tag": "e1"})
+	select {
+	case <-e1Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("e1 did not start")
+	}
+	for i := 2; i <= 7; i++ {
+		bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+	}
+	close(releaseE1)
+	select {
+	case <-firstGapStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first gap 2..4 did not start")
+	}
+	// The first gap 2..4 is blocked; overflow drops 5 and 6 and widens it to 2..6.
+	for i := 8; i <= 10; i++ {
+		bus.Publish(topic, map[string]any{"tag": fmt.Sprintf("e%d", i)})
+	}
+	bus.mu.Lock()
+	s := bus.subs["example/kb"]
+	bus.mu.Unlock()
+	if s == nil {
+		t.Fatal("subscription missing")
+	}
+	s.mu.Lock()
+	gap := s.gap.clone()
+	delivered, waiting, nextSeq := s.delivered, len(s.pending), s.nextSeq
+	s.mu.Unlock()
+	if gap == nil || gap.From() != 2 || gap.To() != 6 {
+		t.Fatalf("widened gap = %+v, want 2..6", gap)
+	}
+	if delivered != 1 || waiting != 4 || nextSeq != 11 {
+		t.Fatalf("in-memory state = delivered %d waiting %d nextSeq %d, want 1 4 11", delivered, waiting, nextSeq)
+	}
+	st, ok := store.state("example/kb")
+	if !ok || st.delivered != 1 || st.floor != 6 || st.nextSeq != 11 || len(st.pending) != 4 {
+		t.Fatalf("persisted state before partial ackGap = %+v ok=%v, want delivered 1 floor 6 nextSeq 11 pending 4", st, ok)
+	}
+
+	// Restart before the partial ackGap: replay the full widened gap 2..6, then e7..e10.
+	recBefore := &recorder{}
+	restartedBefore := New(cloneMemoryStore(store))
+	err := restartedBefore.Subscribe(t.Context(), NewSubscriber("example/kb", "example", []string{topic}, recBefore.record).WithDurable().WithQueue(4))
+	if !errors.Is(err, ErrGap) {
+		t.Fatalf("restart before partial ackGap Subscribe() error = %v, want ErrGap", err)
+	}
+	var gapErr *GapError
+	if !errors.As(err, &gapErr) || gapErr.From() != 2 || gapErr.To() != 6 {
+		t.Fatalf("restart before partial ackGap gap = %+v, want 2..6", gapErr)
+	}
+	waitFor(t, "restart before partial ackGap replay", func() bool { return recBefore.count() == 5 })
+	restartedBefore.Close()
+	eventsBefore := recBefore.snapshot()
+	if eventsBefore[0].event != "event.gap" || eventsBefore[0].params["from"] != 2 || eventsBefore[0].params["to"] != 6 {
+		t.Fatalf("first event before partial ackGap restart = %+v, want gap 2..6", eventsBefore[0])
+	}
+	assertCoverage(t, eventsBefore, topic, 2, 10)
+
+	// Release the blocked 2..4 gap; ackGap(4) must keep the widened remainder 5..6.
+	close(releaseFirstGap)
+	select {
+	case <-secondGapStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second gap 5..6 did not start")
+	}
+	st, ok = store.state("example/kb")
+	if !ok || st.delivered != 4 || st.floor != 6 || st.nextSeq != 11 || len(st.pending) != 4 {
+		t.Fatalf("persisted state after partial ackGap = %+v ok=%v, want delivered 4 floor 6 nextSeq 11 pending 4", st, ok)
+	}
+
+	// Restart after the partial ackGap: replay only the remainder 5..6, then e7..e10.
+	recAfter := &recorder{}
+	restartedAfter := New(cloneMemoryStore(store))
+	err = restartedAfter.Subscribe(t.Context(), NewSubscriber("example/kb", "example", []string{topic}, recAfter.record).WithDurable().WithQueue(4))
+	if !errors.Is(err, ErrGap) {
+		t.Fatalf("restart after partial ackGap Subscribe() error = %v, want ErrGap", err)
+	}
+	gapErr = nil
+	if !errors.As(err, &gapErr) || gapErr.From() != 5 || gapErr.To() != 6 {
+		t.Fatalf("restart after partial ackGap gap = %+v, want 5..6", gapErr)
+	}
+	waitFor(t, "restart after partial ackGap replay", func() bool { return recAfter.count() == 5 })
+	restartedAfter.Close()
+	eventsAfter := recAfter.snapshot()
+	if eventsAfter[0].event != "event.gap" || eventsAfter[0].params["from"] != 5 || eventsAfter[0].params["to"] != 6 {
+		t.Fatalf("first event after partial ackGap restart = %+v, want gap 5..6", eventsAfter[0])
+	}
+	assertCoverage(t, eventsAfter, topic, 5, 10)
+
+	close(releaseSecondGap)
+	waitFor(t, "original final offset", func() bool {
+		st, ok := store.state("example/kb")
+		return ok && st.delivered == 10 && st.nextSeq == 11 && st.floor == 6 && len(st.pending) == 0
+	})
+	waitFor(t, "original recorded events", func() bool { return rec.count() == 7 })
+	events := rec.snapshot()
+	type gapRange struct{ from, to int }
+	var gaps []gapRange
+	var tags []int
+	for _, ev := range events {
+		if ev.event == "event.gap" {
+			from, _ := ev.params["from"].(int)
+			to, _ := ev.params["to"].(int)
+			gaps = append(gaps, gapRange{from, to})
+			continue
+		}
+		tag, _ := ev.params["tag"].(string)
+		var seq int
+		if _, err := fmt.Sscanf(tag, "e%d", &seq); err != nil {
+			t.Fatalf("unexpected event tag %q", tag)
+		}
+		tags = append(tags, seq)
+	}
+	if len(gaps) != 2 || gaps[0] != (gapRange{2, 4}) || gaps[1] != (gapRange{5, 6}) {
+		t.Fatalf("delivered gaps = %+v, want [2..4 5..6]", gaps)
+	}
+	wantTags := []int{1, 7, 8, 9, 10}
+	if !reflect.DeepEqual(tags, wantTags) {
+		t.Fatalf("delivered tags = %v, want %v", tags, wantTags)
+	}
+	assertCoverage(t, events, topic, 1, 10)
 }
