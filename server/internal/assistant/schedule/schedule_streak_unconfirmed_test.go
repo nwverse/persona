@@ -44,6 +44,11 @@ func TestCountedUnconfirmedAndInProgressBoundaries(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "unconfirmed skipped is not counted",
+			run:  ScheduleRun{Status: RunSkipped, Phase: assistantwire.ScheduleUnconfirmed},
+			want: false,
+		},
+		{
 			name: "accepted in-progress ok is not counted",
 			run:  ScheduleRun{Status: RunOK, Phase: assistantwire.ScheduleAccepted},
 			want: false,
@@ -226,40 +231,222 @@ func TestRunStreakNotBrokenByInFlightOrUnknownRuns(t *testing.T) {
 }
 
 func TestUnconfirmedOKSettlingToFailedReconnectsStreak(t *testing.T) {
-	ctx := t.Context()
-	c, _, _ := newTransientHarness(t, "job-4", ctx)
 	base := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
-	c.sched.Tasks = []Task{{ID: "job-4", Title: "Reconciled check", Repeat: RepeatDaily, Enabled: true}}
-	unconfirmedOK := ScheduleRun{
-		ID:        "r3",
-		RefID:     "job-4",
-		At:        base.Add(48 * time.Hour),
-		Of:        base.Add(48 * time.Hour),
-		MachineID: "node-1",
-		SessionID: "sess-1",
-		Status:    RunOK,
-		Phase:     assistantwire.ScheduleUnconfirmed,
-	}
-	c.sched.Runs = []ScheduleRun{
-		{ID: "r1", RefID: "job-4", At: base, Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 1"},
-		{ID: "r2", RefID: "job-4", At: base.Add(24 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 2"},
-		unconfirmedOK,
-		{ID: "r4", RefID: "job-4", At: base.Add(72 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 4"},
-	}
 
-	// Before r3 settles to failed, it breaks the streak so r4 has n=1.
-	if n, _, _, _ := RunStreak(c.sched.Runs, "job-4", "r4"); n != 1 {
-		t.Fatalf("before settlement RunStreak n=%d, want 1", n)
-	}
+	t.Run("suppressed settlement defers alert for next failure once", func(t *testing.T) {
+		ctx := t.Context()
+		c, _, _ := newTransientHarness(t, "job-4", ctx)
+		c.sched.Tasks = []Task{{ID: "job-4", Title: "Reconciled check", Repeat: RepeatDaily, Enabled: true}}
+		unconfirmedOK := ScheduleRun{
+			ID:        "r3",
+			RefID:     "job-4",
+			At:        base.Add(48 * time.Hour),
+			Of:        base.Add(48 * time.Hour),
+			MachineID: "node-1",
+			SessionID: "sess-1",
+			Status:    RunOK,
+			Phase:     assistantwire.ScheduleUnconfirmed,
+		}
+		c.sched.Runs = []ScheduleRun{
+			{ID: "r1", RefID: "job-4", At: base, Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 1"},
+			{ID: "r2", RefID: "job-4", At: base.Add(24 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 2"},
+			unconfirmedOK,
+			{ID: "r4", RefID: "job-4", At: base.Add(72 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 4"},
+		}
 
-	// Late settlement turns r3 from unconfirmed ok into confirmed failed with suppressed push.
-	settled := unconfirmedOK
-	settled.Phase = assistantwire.ScheduleFailed
-	if _, err := c.UpdateRunResult(settled, RunFailed, "late error", true); err != nil {
-		t.Fatalf("UpdateRunResult: %v", err)
-	}
-	if !c.sched.Runs[2].StreakDeferred {
-		t.Fatalf("settling unconfirmed ok to failed lost the reconnected streak alert: %+v", c.sched.Runs[2])
+		// Before r3 settles to failed, it breaks the streak so r4 has n=1.
+		if n, _, _, _ := RunStreak(c.sched.Runs, "job-4", "r4"); n != 1 {
+			t.Fatalf("before settlement RunStreak n=%d, want 1", n)
+		}
+
+		// Late settlement turns r3 from unconfirmed ok into confirmed failed with suppressed push.
+		settled := unconfirmedOK
+		settled.Phase = assistantwire.ScheduleFailed
+		if _, err := c.UpdateRunResult(settled, RunFailed, "late error", true); err != nil {
+			t.Fatalf("UpdateRunResult: %v", err)
+		}
+		if !c.sched.Runs[2].StreakDeferred || c.sched.Runs[2].StreakTold {
+			t.Fatalf("settling unconfirmed ok to failed lost the reconnected streak alert: %+v", c.sched.Runs[2])
+		}
+
+		// Fifth failure consumes StreakDeferred and tells once.
+		c.sched.Runs = append(c.sched.Runs, ScheduleRun{
+			ID: "r5", RefID: "job-4", At: base.Add(96 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 5",
+		})
+		if _, gotN, tell := StreakToldLocked(&c.sched, len(c.sched.Runs)-1, false); !tell || gotN != 5 || !c.sched.Runs[4].StreakTold {
+			t.Fatalf("fifth failure StreakToldLocked = (n=%d, tell=%v, marked=%v), want (5, true, true)", gotN, tell, c.sched.Runs[4].StreakTold)
+		}
+
+		// Sixth failure does not repeat the alert.
+		c.sched.Runs = append(c.sched.Runs, ScheduleRun{
+			ID: "r6", RefID: "job-4", At: base.Add(120 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 6",
+		})
+		if _, _, tell := StreakToldLocked(&c.sched, len(c.sched.Runs)-1, false); tell {
+			t.Fatal("sixth failure triggered a duplicate streak notice")
+		}
+	})
+
+	t.Run("unsuppressed settlement tells directly and does not repeat when already told", func(t *testing.T) {
+		ctx := t.Context()
+		c, h, _ := newTransientHarness(t, "job-4b", ctx)
+		c.sched.Tasks = []Task{{ID: "job-4b", Title: "Direct check", Repeat: RepeatDaily, Enabled: true}}
+		unconfirmedOK := ScheduleRun{
+			ID:        "r3",
+			RefID:     "job-4b",
+			At:        base.Add(48 * time.Hour),
+			Of:        base.Add(48 * time.Hour),
+			MachineID: "node-1",
+			SessionID: "sess-1",
+			Status:    RunOK,
+			Phase:     assistantwire.ScheduleUnconfirmed,
+		}
+		c.sched.Runs = []ScheduleRun{
+			{ID: "r1", RefID: "job-4b", At: base, Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 1"},
+			{ID: "r2", RefID: "job-4b", At: base.Add(24 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 2"},
+			unconfirmedOK,
+			{ID: "r4", RefID: "job-4b", At: base.Add(72 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 4"},
+		}
+
+		settled := unconfirmedOK
+		settled.Phase = assistantwire.ScheduleFailed
+		told, err := c.UpdateRunResult(settled, RunFailed, "late error", false)
+		if err != nil {
+			t.Fatalf("UpdateRunResult: %v", err)
+		}
+		if !told || !c.sched.Runs[2].StreakTold || len(h.pushList()) != 1 {
+			t.Fatalf("unsuppressed settlement told=%v marked=%v pushes=%d, want true/true/1", told, c.sched.Runs[2].StreakTold, len(h.pushList()))
+		}
+
+		// A prior StreakTold on the streak suppresses any duplicate notice on settlement.
+		c2, h2, _ := newTransientHarness(t, "job-4c", ctx)
+		c2.sched.Tasks = []Task{{ID: "job-4c", Title: "Already told check", Repeat: RepeatDaily, Enabled: true}}
+		unconfirmedOK2 := unconfirmedOK
+		unconfirmedOK2.RefID = "job-4c"
+		c2.sched.Runs = []ScheduleRun{
+			{ID: "r1", RefID: "job-4c", At: base, Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 1", StreakTold: true},
+			{ID: "r2", RefID: "job-4c", At: base.Add(24 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 2"},
+			unconfirmedOK2,
+			{ID: "r4", RefID: "job-4c", At: base.Add(72 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 4"},
+		}
+		settled2 := unconfirmedOK2
+		settled2.Phase = assistantwire.ScheduleFailed
+		told2, err := c2.UpdateRunResult(settled2, RunFailed, "late error", false)
+		if err != nil {
+			t.Fatalf("UpdateRunResult: %v", err)
+		}
+		if told2 || len(h2.pushList()) != 0 {
+			t.Fatalf("already-told streak re-alerted: told=%v pushes=%d", told2, len(h2.pushList()))
+		}
+	})
+}
+
+func TestManualAndRetriedUnconfirmedOKSettlingToFailedReconnectsStreak(t *testing.T) {
+	base := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name    string
+		manual  bool
+		retried bool
+	}{
+		{name: "manual", manual: true},
+		{name: "retried", retried: true},
+	} {
+		t.Run(tc.name+"_suppressed_then_next_failure", func(t *testing.T) {
+			ctx := t.Context()
+			taskID := "job-" + tc.name + "-sup"
+			c, _, _ := newTransientHarness(t, taskID, ctx)
+			c.sched.Tasks = []Task{{ID: taskID, Title: "Patrol", Repeat: RepeatDaily, Enabled: true}}
+			mid := ScheduleRun{
+				ID:        "r3",
+				RefID:     taskID,
+				At:        base.Add(48 * time.Hour),
+				Of:        base.Add(48 * time.Hour),
+				MachineID: "node-1",
+				SessionID: "sess-1",
+				Status:    RunOK,
+				Phase:     assistantwire.ScheduleUnconfirmed,
+				Manual:    tc.manual,
+				Retried:   tc.retried,
+			}
+			c.sched.Runs = []ScheduleRun{
+				{ID: "r1", RefID: taskID, At: base, Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 1"},
+				{ID: "r2", RefID: taskID, At: base.Add(24 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 2"},
+				mid,
+				{ID: "r4", RefID: taskID, At: base.Add(72 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 4"},
+			}
+
+			if n, _, _, _ := RunStreak(c.sched.Runs, taskID, "r4"); n != 1 {
+				t.Fatalf("before settlement RunStreak n=%d, want 1", n)
+			}
+
+			settled := mid
+			settled.Phase = assistantwire.ScheduleFailed
+			if _, err := c.UpdateRunResult(settled, RunFailed, "late error", true); err != nil {
+				t.Fatalf("UpdateRunResult: %v", err)
+			}
+			if c.sched.Runs[2].StreakDeferred || !c.sched.Runs[3].StreakDeferred {
+				t.Fatalf("expected StreakDeferred on counted later run r4, got r3=%v r4=%v", c.sched.Runs[2].StreakDeferred, c.sched.Runs[3].StreakDeferred)
+			}
+
+			// Subsequent failure triggers a single streak alert across r1, r2, r4, r5 (skipping uncounted r3).
+			c.sched.Runs = append(c.sched.Runs, ScheduleRun{
+				ID: "r5", RefID: taskID, At: base.Add(96 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 5",
+			})
+			if _, gotN, tell := StreakToldLocked(&c.sched, len(c.sched.Runs)-1, false); !tell || gotN != 4 || !c.sched.Runs[4].StreakTold {
+				t.Fatalf("r5 StreakToldLocked = (n=%d, tell=%v, marked=%v), want (4, true, true)", gotN, tell, c.sched.Runs[4].StreakTold)
+			}
+
+			// Next failure does not duplicate the alert.
+			c.sched.Runs = append(c.sched.Runs, ScheduleRun{
+				ID: "r6", RefID: taskID, At: base.Add(120 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 6",
+			})
+			if _, _, tell := StreakToldLocked(&c.sched, len(c.sched.Runs)-1, false); tell {
+				t.Fatal("r6 triggered a duplicate streak notice")
+			}
+		})
+
+		t.Run(tc.name+"_unsuppressed_direct_and_dedup", func(t *testing.T) {
+			ctx := t.Context()
+			taskID := "job-" + tc.name + "-dir"
+			c, h, _ := newTransientHarness(t, taskID, ctx)
+			c.sched.Tasks = []Task{{ID: taskID, Title: "Patrol", Repeat: RepeatDaily, Enabled: true}}
+			mid := ScheduleRun{
+				ID:        "r3",
+				RefID:     taskID,
+				At:        base.Add(48 * time.Hour),
+				Of:        base.Add(48 * time.Hour),
+				MachineID: "node-1",
+				SessionID: "sess-1",
+				Status:    RunOK,
+				Phase:     assistantwire.ScheduleUnconfirmed,
+				Manual:    tc.manual,
+				Retried:   tc.retried,
+			}
+			c.sched.Runs = []ScheduleRun{
+				{ID: "r1", RefID: taskID, At: base, Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 1"},
+				{ID: "r2", RefID: taskID, At: base.Add(24 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 2"},
+				mid,
+				{ID: "r4", RefID: taskID, At: base.Add(72 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 4"},
+			}
+
+			settled := mid
+			settled.Phase = assistantwire.ScheduleFailed
+			told, err := c.UpdateRunResult(settled, RunFailed, "late error", false)
+			if err != nil {
+				t.Fatalf("UpdateRunResult: %v", err)
+			}
+			if !told || c.sched.Runs[2].StreakTold || !c.sched.Runs[3].StreakTold || len(h.pushList()) != 1 {
+				t.Fatalf("unsuppressed settlement told=%v r3.told=%v r4.told=%v pushes=%d, want true/false/true/1",
+					told, c.sched.Runs[2].StreakTold, c.sched.Runs[3].StreakTold, len(h.pushList()))
+			}
+
+			c.sched.Runs = append(c.sched.Runs, ScheduleRun{
+				ID: "r5", RefID: taskID, At: base.Add(96 * time.Hour), Status: RunFailed, Phase: assistantwire.ScheduleFailed, Error: "err 5",
+			})
+			if _, _, tell := StreakToldLocked(&c.sched, len(c.sched.Runs)-1, false); tell {
+				t.Fatal("r5 triggered a duplicate streak notice after direct alert")
+			}
+		})
 	}
 }
 

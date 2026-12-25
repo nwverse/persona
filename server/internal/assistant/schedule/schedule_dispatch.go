@@ -476,7 +476,7 @@ func (s *Component) recordRecoveredDispatchRun(ctx context.Context, r ScheduleRu
 		sc.Runs = trimRuns(sc.Runs, sc.Tasks)
 		i = len(sc.Runs) - 1
 	} else {
-		wasOK = sc.Runs[i].Status == RunOK
+		wasOK = sc.Runs[i].Status == RunOK && Counted(sc.Runs[i])
 		sc.Runs[i].Status, sc.Runs[i].Error = r.Status, r.Error
 		sc.Runs[i].Phase = r.Phase
 		sc.Runs[i].OriginMachineID, sc.Runs[i].OriginSessionID = r.OriginMachineID, r.OriginSessionID
