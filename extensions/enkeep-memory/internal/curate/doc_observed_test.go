@@ -632,7 +632,7 @@ func TestPickupSkipsMentionsOnlyDocsAndKeepsOthers(t *testing.T) {
 	)
 	var logs []string
 	c := obsCurator(t, kb)
-	c.Log = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	c.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
 	us, err := c.units(context.Background(), "2026-03-10")
 	if err != nil {
 		t.Fatal(err)
