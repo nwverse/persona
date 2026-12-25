@@ -18,13 +18,13 @@ import (
 )
 
 // Orca bots found on the computers (docs/integrations/orca.md "Bots found on a computer", #16891). Every
-// orcaBotsEvery, when a computer connects and when its node says its bots changed (proto.EventOrcaBotsChanged), the
-// manager asks each connected computer whose node announces nodeproto.OrcaBots for its bots (agentbot.roster: the node
-// reads its local Orca socket; nothing goes through Orca Cloud) and keeps one Agents → Bots source per bot, bound to the
-// bot and not to a session, so a new Home Chat is followed. A bot an endpoint in manager.json already registers (its bot,
-// or its Home Chat's session) is left to that endpoint. A computer that does not answer keeps its bots as they were; one
-// whose Orca is not running has none. manager.json's bots.discovery "off" finds none. The assistant's orca_bot_* tools
-// read and send through the same node calls.
+// orcaBotsEvery the manager asks each connected computer whose node announces nodeproto.OrcaBots for its bots
+// (agentbot.roster: the node reads its local Orca socket; nothing goes through Orca Cloud), and a single one when it
+// connects or its node says its bots changed (proto.EventOrcaBotsChanged). It keeps one Agents → Bots source per bot,
+// bound to the bot and not to a session, so a new Home Chat is followed. A bot an endpoint in manager.json already
+// registers (its bot, or its Home Chat's session) is left to that endpoint. A computer that does not answer keeps its
+// bots as they were; one whose Orca is not running has none. manager.json's bots.discovery "off" finds none. The
+// assistant's orca_bot_* tools read and send through the same node calls.
 //
 // The sources make their rows from what was read last (orcabots_rows.go).
 
