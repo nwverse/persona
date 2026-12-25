@@ -863,9 +863,10 @@ merges such a message into the turn with `turn/steer` ("Codex" below); a Claude 
   A model alone does not keep a message out for good, because the work may never end. A supervision message goes in at
   once on the model in effect: its own model is a preference, and it only counts as another model when it differs from
   the conversation's. Any other message whose model differs is refused first, and goes in on the model in effect at its
-  first try after the request has been held for 5 minutes (`modelYieldMs`). A context block that nobody sees marks it in
-  the transcript (`BORROWED_MODEL_CONTEXT`), so that the model it ran on never counts as the conversation's own, whatever
-  is restarted, rewound or branched later. Permission mode, guest and inbox scope, account, environment, rules and
+  first try after the request has been held for 5 minutes (`modelYieldMs`). If that one was
+  borrowed by a supervision turn, a context resource beside the message (`BORROWED_MODEL_CONTEXT`) says so in the
+  transcript, so that it never counts as the conversation's own, whatever is restarted, rewound or branched later. The
+  message's own text does not change. Permission mode, guest and inbox scope, account, environment, rules and
   orchestrator never yield.
 - **A round the owner did not start is always preempted** (#4926, `assistant/owner_preempt.go`). The default in one sentence:
   Persona answers you first when you write into a round you did not start. On a round of the background supervisor

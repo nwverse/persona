@@ -5731,9 +5731,9 @@ async function runQueue(rawId, pid, runner, entry) {
   }
 }
 async function runTurn(rawId,pid,runner,entry){const{params,images,cwd,isAsst,hasPolicy,prevPolicy,resolve:readyResolve,reject:readyReject,continuation}=entry;markEntry(entry,"turn");let{nextPolicy}=entry;
-// It joins a request on a model borrowed for supervision. The mark stays in the transcript with the message, so that
-// what the model writes next never counts as the conversation's own model (isSupervisionUserText).
-const blocks = buildPromptBlocks(continuation && runner.activeTemporaryModel && !entry.temporaryModel ? { ...params, text: BORROWED_MODEL_CONTEXT + (params.text || "") } : params, images);
+// It joins a request on a model borrowed for supervision. The mark stays in the transcript, so that what the model
+// writes next never counts as the conversation's own model (isSupervisionUserText).
+const blocks = buildPromptBlocks(continuation && runner.activeTemporaryModel && !entry.temporaryModel ? { ...params, mark: BORROWED_MODEL_CONTEXT } : params, images);
 const userText=cleanUserText(params.text||"");
 const compaction = isCompactCommand(userText) ? { state: "running", started_at: new Date().toISOString() } : undefined;
 const { pin } = entry;

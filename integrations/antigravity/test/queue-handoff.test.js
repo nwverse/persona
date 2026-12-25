@@ -303,6 +303,9 @@ function heldPromptExport(fx) {
     },
     checkpoint: () => step('CHECKPOINT', 'SYSTEM', '# Resuming from compaction'),
     prompts: () => promptRequests().map(call => call.params.prompt[0].text),
+    // The last prompt as Antigravity records it: its blocks run together, a context resource under a label.
+    recorded: () => promptRequests().at(-1).params.prompt.map(block => block.type === 'text' ? block.text
+      : block.resource.uri.startsWith('persona-context:') ? `Content of ${block.resource.uri}:\n${block.resource.text}` : '').join(''),
     respond: (index, error) => {
       const { id, worker_pid } = promptRequests()[index]
       fx.pushUpdate({ replyTo: id, worker_pid, error })
@@ -4490,7 +4493,7 @@ async function heldByWork(t, { opening = {}, options = {}, runtime = {}, control
   const send = (text, id, more) => fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text, client_msg_id: id, ...options, ...more })
   const inEffect = opening.model || 'test-model'
   const answered = async (text, id, reply, model = inEffect) => {
-    history.input(history.prompts().at(-1), id) // the transcript has the text as it was written
+    history.input(history.recorded(), id)
     history.reply(reply, model)
     await until('the reply is seen', () => fx.row()?.status === 'done' && !fx.row().queued, SLOW)
   }
@@ -4514,7 +4517,8 @@ async function heldByWork(t, { opening = {}, options = {}, runtime = {}, control
     assert.equal(fx.calls().some(call => call.method === 'session/cancel'), false)
     assert.equal(fx.row().background?.length, 1)
   }
-  return { fx, history, send, answered, written, models, workGoesOn }
+  const call = (method, params) => fx.n.peer.call(method, { session_id: fx.pid, ...params })
+  return { fx, history, call, send, answered, written, models, workGoesOn }
 }
 
 for (const [held, opening] of [["the owner's turn", {}], ['a supervision turn', { temporary_model: true }]]) {
@@ -4582,8 +4586,6 @@ for (const [what, between] of [
       const { fx, history, send, answered, written, models } = held
       await Promise.all([send('How is it going?', 'own'), written(3)])
       await answered('How is it going?', 'own', 'Well.')
-      const items = (await fx.n.peer.call('session.items', { session_id: fx.pid, limit: 50 })).items
-      assert.deepEqual(items.filter(item => item.client_msg_id === 'own').map(item => item.text), ['How is it going?'], 'the mark is not shown')
       history.respond(1)
       history.respond(2)
       await until('the request closes', () => fx.runtime.idle(), SLOW)
@@ -4591,7 +4593,7 @@ for (const [what, between] of [
       for (const text of ['And now?', 'And later?']) {
         const n = history.prompts().length + 1
         await Promise.all([send(text, `next${n}`), written(n)])
-        assert.equal(history.prompts().at(-1), text, 'a turn of its own carries no mark')
+        assert.equal(history.recorded(), text, 'a turn of its own carries no mark')
         assert.equal(models().at(-1), 'test-model', text)
         await answered(text, `next${n}`, 'Fine.', 'test-model')
         history.respond(n - 1)
@@ -4601,6 +4603,33 @@ for (const [what, between] of [
     })
   }
 }
+
+test('a message that joined a borrowed model keeps its text, its id and its receipt', async t => {
+  const waiting = 'Tell me when it is done.', command = '/plan the next trip'
+  const { fx, history, call, answered, send, written } = await heldByWork(t, {
+    opening: OTHER_MODEL, runtime: { modelYieldMs: 400 },
+    whileBusy: async send => assert.equal((await send(waiting, 'waiting')).queued, true),
+  })
+  await written(3)
+  assert.match(history.recorded(), /title="Borrowed model"/)
+  await answered(waiting, 'waiting', 'I will.')
+  await Promise.all([send(command, 'command'), written(4)])
+  const blocks = fx.calls().filter(call => call.method === 'session/prompt').at(-1).params.prompt
+  assert.deepEqual(blocks.filter(block => block.type === 'text').map(block => block.text), [command], 'a command starts its own block')
+  await answered(command, 'command', 'Planned.')
+  const own = async () => (await call('session.items', { limit: 50 })).items.filter(item => item.role === 'user' && item.client_msg_id).map(item => [item.client_msg_id, item.text])
+  const shown = [['open', 'Opening turn'], ['start', 'Start the long check.'], ['waiting', waiting], ['command', command]]
+  assert.deepEqual((await own()).map(([id, text]) => [id, text.replace(SUPERVISION, '')]), shown, 'while the request is open')
+  for (const n of [1, 2, 3]) history.respond(n)
+  await until('the request closes', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual((await own()).map(([id, text]) => [id, text.replace(SUPERVISION, '')]), shown, 'from the transcript')
+  await fx.restart()
+  assert.deepEqual((await own()).map(([id, text]) => [id, text.replace(SUPERVISION, '')]), shown, 'after a restart')
+  assert.equal(fx.row().queued, undefined, 'an answered message is not queued any more')
+  await send(waiting, 'waiting')
+  await new Promise(done => setTimeout(done, 300))
+  assert.equal(history.prompts().length, 4, 'the same message sent again is known')
+})
 
 test('a permission change while the turn runs does not end the borrowing of an effort', async t => {
   const { fx, history, send } = await heldByWork(t, {
