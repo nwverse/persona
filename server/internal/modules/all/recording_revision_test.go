@@ -37,7 +37,7 @@ func (m *countingModel) CompleteJSON(context.Context, string, string, string, in
 }
 
 // recordingWriters are the recording extension's writers over e's real store, reached the way the extension reaches it.
-func recordingWriters(tb testing.TB, e *kb.Engine, model summarywriter.ModelCompleter, clock func() time.Time) (*docwriter.Service, func() *summarywriter.Service) {
+func recordingWriters(tb testing.TB, e *kb.Engine, model summarywriter.ModelCompleter, clock func() time.Time) (*docwriter.Service, func(...summarywriter.Option) *summarywriter.Service) {
 	tb.Helper()
 	adapter := kbdocadapt.New(e)
 	ln, err := net.Listen("unix", filepath.Join(tb.TempDir(), "kb.sock"))
@@ -53,8 +53,8 @@ func recordingWriters(tb testing.TB, e *kb.Engine, model summarywriter.ModelComp
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = client.Close(); _ = srv.Close() })
-	return docwriter.New(client, docwriter.WithClock(clock)), func() *summarywriter.Service {
-		return summarywriter.New(client, model, summarywriter.WithClock(clock))
+	return docwriter.New(client, docwriter.WithClock(clock)), func(opts ...summarywriter.Option) *summarywriter.Service {
+		return summarywriter.New(client, model, append(opts, summarywriter.WithClock(clock))...)
 	}
 }
 

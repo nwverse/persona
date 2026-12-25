@@ -85,6 +85,28 @@ func TestMaterialChangedMakesFinishedMinutesAgain(t *testing.T) {
 	}
 }
 
+// A photo after new text does not silence the minutes of that text (found by TestRecordingMinutesSettleProperty with the
+// rule taken out). An upload leaves the state as it is, so finished minutes behind their recording are waited for.
+func TestAPhotoAfterNewTextKeepsTheNotice(t *testing.T) {
+	for name, tc := range map[string]struct{ revision, told int }{"new text": {2, 1}, "nothing new": {1, 0}} {
+		st, model, note := newFakeStore(), newFakeModel(), &fakeNotifier{}
+		model.defaultForPurpose[sw.PurposeMeetingMinutes] = validMinutesAnswer
+		svc := newTestService(t, st, model, note)
+		seedMeeting(t, st, testRecID, func(m map[string]any) {
+			m["revision"], m["minutes_state"], m["minutes_rev"], m["minutes_version"] = tc.revision, "ready", 1, 1
+		})
+		if err := svc.MaterialChanged(t.Context(), testRecID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.WriteMinutes(t.Context(), 2); err != nil {
+			t.Fatal(err)
+		}
+		if len(model.Calls()) != 1 || len(note.minutesWritten) != tc.told {
+			t.Errorf("%s: %d calls, told %d times, want 1 and %d", name, len(model.Calls()), len(note.minutesWritten), tc.told)
+		}
+	}
+}
+
 // Minutes that fail again after another request are told again, though the recording's revision is the same.
 func TestFailingAgainAfterARequestIsAnotherEvent(t *testing.T) {
 	st, model, note := newFakeStore(), newFakeModel(), &fakeNotifier{}
