@@ -125,7 +125,9 @@ describe("which bubbles stay", () => {
       newId: false,
     });
     const copies = ["u1", "u2", "u3"].map((id) => ({ id, text: "你好", images: [] }));
-    expect(settle(list, copies, 1000).map((e) => e.id)).toEqual(["b", "d"]);
+    const left = settle(list, copies, 1000);
+    expect(left.map((e) => e.id)).toEqual(["b", "c", "d"]);
+    expect(left.map((e) => e.inChat)).toEqual([undefined, "u2", undefined]); // still on its way: its words stand in for it
     // Once the transcript finally echoes the degraded message, it settles cleanly.
     expect(settle(kept, [{ id: "u4", text: "ordinary message", images: [] }], 1000).map((e) => e.id)).toEqual(["a", "b", "c"]);
   });
@@ -144,11 +146,14 @@ describe("which bubbles stay", () => {
     expect(settle(list, [{ id: "u1", text: "你好", images: [] }], 1000).map((e) => e.id)).toEqual(["a", "b", "w"]); // words alone: not it
   });
 
-  it("a send that ended in doubt goes once its words reach the transcript; a refusal does not", () => {
-    const doubt = entry({ id: "d", state: "failed", inDoubt: true, at: 1_000_000 });
+  it("one the hub took goes once its words reach the transcript; one in doubt, or refused, does not", () => {
+    const doubt = entry({ id: "d", state: "failed", inDoubt: true, delivered: true, at: 1_000_000 });
+    const unsure = entry({ id: "n", state: "failed", inDoubt: true, at: 1_000_000 });
     const refused = entry({ id: "r", state: "failed", at: 1_000_000 });
     const copy = { id: "u1", text: "你好", images: [], ts: new Date(1_030_000).toISOString() };
     expect(settle([doubt], [copy], 1_040_000).map((e) => e.id)).toEqual([]);
+    expect(settle([unsure], [copy], 1_040_000).map((e) => e.id)).toEqual(["n"]); // the same words can be another message's
+    expect(settle([unsure], [{ ...copy, client_msg_id: "n" }], 1_040_000).map((e) => e.id)).toEqual([]);
     expect(settle([refused], [copy], 1_040_000).map((e) => e.id)).toEqual(["r"]);
     // an older message with the same words is not its copy, also within the clocks' usual slack
     const older = { id: "u0", text: "你好", images: [], ts: new Date(1_000_000 - 600_000).toISOString() };
@@ -2129,8 +2134,11 @@ describe("messages kept across a reload", () => {
     // The hub answered 502 delivered "unknown" after its 90 s (the node wrote the message after it stopped waiting).
     keepFailed("m", "s", { id: "a7", text: "前端页面上也有多次显示发送失败", images: [], at: Date.now() }, new ApiError(502, "x", { delivered: "unknown" }));
     expect(outbox()["m/s"]).toMatchObject([{ id: "a7", state: "failed", inDoubt: true }]);
-    // Its line reaches the transcript a little later, with no tie from the hub.
-    settleOutbox("m", "s", [{ id: "line-9", text: "前端页面上也有多次显示发送失败", images: [], ts: new Date(Date.now() + 30_000).toISOString() }]);
+    // Its line reaches the transcript a little later. Words alone could be typed at the computer: the hub's tie says whose.
+    const line = { id: "line-9", text: "前端页面上也有多次显示发送失败", images: [], ts: new Date(Date.now() + 30_000).toISOString() };
+    settleOutbox("m", "s", [line]);
+    expect(outbox()["m/s"]).toMatchObject([{ id: "a7", state: "failed", inDoubt: true }]);
+    settleOutbox("m", "s", [{ ...line, client_msg_id: "a7" }]);
     expect(outbox()["m/s"]).toBeUndefined();
   });
 

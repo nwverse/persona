@@ -627,7 +627,7 @@ describe("the working chat's outgoing queue", () => {
     expect(host.querySelector("[data-user-bubble]")).toBeNull();
   });
 
-  it("pulls a local follow-up back to the draft before its POST starts", async () => {
+  it.each(["edit", "delete"])("takes a local follow-up out before its POST starts, for good (%s)", async (how) => {
     await open();
     const { onDraftEvent } = await import("../../lib/drafts");
     const restore = vi.fn();
@@ -636,9 +636,9 @@ describe("the working chat's outgoing queue", () => {
     const second = sendFromBox({ text: "Pull this back", images: [photos[0]] });
     try {
       await flush();
-      act(() => rows()[1].querySelector<HTMLButtonElement>("[data-queue-edit]")!.click()); await flush();
+      act(() => rows()[1].querySelector<HTMLButtonElement>(`[data-queue-${how}]`)!.click()); await flush();
       expect(rows()).toHaveLength(1);
-      expect(restore.mock.calls.map(([event]) => event)).toEqual([
+      expect(restore.mock.calls.map(([event]) => event)).toEqual(how === "delete" ? [] : [
         { type: "append", text: "Pull this back" },
         { type: "image", image: { name: "photo-1.png", ...photos[0] } },
       ]);
@@ -646,6 +646,8 @@ describe("the working chat's outgoing queue", () => {
       await act(async () => { await second; });
       expect(bodies.map((b) => b.text)).toEqual(["First"]);
       expect(editQueue).not.toHaveBeenCalled();
+      await flush();
+      expect(host.querySelector("[data-outbox]")).toBeNull();
     } finally {
       off();
     }
@@ -996,7 +998,7 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     expect(bodies).toHaveLength(1);
   });
 
-  it("shows as sent once its line reaches the transcript, without the hub tying it, so nothing asks to send it again", async () => {
+  it("shows as sent once the hub ties its line to it, so nothing asks to send it again; the same words alone leave it", async () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     let sending!: Promise<boolean>;
@@ -1007,7 +1009,12 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     await flush();
     expect(failed()?.textContent).toContain("前端页面上也有多次显示发送失败"); // in doubt, until the transcript says
 
-    transcript.items = [{ id: "line-1", seq: 1, role: "user", kind: "text", text: bodies[0].text, ts: new Date().toISOString() }];
+    const line = { id: "line-1", seq: 1, role: "user", kind: "text", text: bodies[0].text, ts: new Date().toISOString() };
+    transcript.items = [line]; // it may as well have been typed at the computer
+    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    expect(failed()).not.toBeNull();
+    transcript.items = [{ ...line, client_msg_id: bodies[0].client_msg_id }];
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     expect(failed()).toBeNull();
@@ -1017,7 +1024,7 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     expect(bodies).toHaveLength(1);
   });
 
-  it("shows as sent when its line arrived before the answer did", async () => {
+  it("shows as sent when its line arrived before the answer did, once the receipt says it went in", async () => {
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
     let sending!: Promise<boolean>;
@@ -1029,6 +1036,11 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
 
     answer(inDoubt());
     await act(async () => void (await sending));
+    await flush();
+    expect(failed()).not.toBeNull();
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => Promise.resolve(String(input).includes("/ops/")
+      ? json({ id: bodies[0].client_msg_id, kind: "message", target: { path: "/api/v1/sessions/hub/c1/messages" }, state: "done" }) : json({}))));
+    await returnToTab();
     await flush();
     expect(failed()).toBeNull();
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
@@ -1064,10 +1076,25 @@ describe("a send whose answer came back in doubt (the hub stopped waiting, the m
     expect(toast).toHaveBeenCalledWith(t("lib-outbox.still_held"), "info");
     expect(bodies).toHaveLength(1);
 
-    // approved there: its line reaches the transcript and the bubble goes, nothing sent again
-    transcript.items = [{ id: "line-held", seq: 1, role: "user", kind: "text", text: bodies[0].text, ts: new Date().toISOString() }];
+    // the same words typed at the computer are not it: still waiting, and nowhere else says so
+    const typed = { id: "line-typed", seq: 1, role: "user", kind: "text", text: bodies[0].text, ts: new Date().toISOString() };
+    transcript.items = [typed];
     act(() => root.render(<ChatView mid="hub" sid="c1" />));
     await flush();
+    await act(async () => action(t("chat-outboxbubbles.check"))!.click());
+    await flush();
+    expect(toast).toHaveBeenLastCalledWith(t("lib-outbox.still_held"), "info");
+    expect(failed()).not.toBeNull();
+
+    // approved there, too late for the hub to tie the line (two hours): it is signed as Persona's. Check says it is
+    // delivered and the bubble goes, nothing sent again
+    transcript.items = [typed, { ...typed, id: "line-held", seq: 2, from: "Persona", ts: new Date(Date.now() + 3 * 3_600_000).toISOString() }];
+    act(() => root.render(<ChatView mid="hub" sid="c1" />));
+    await flush();
+    expect(failed()).not.toBeNull();
+    await act(async () => action(t("chat-outboxbubbles.check"))!.click());
+    await flush();
+    expect(toast).toHaveBeenLastCalledWith(t("lib-answered.held_delivered"), "ok");
     expect(failed()).toBeNull();
     expect(bodies).toHaveLength(1);
   });
