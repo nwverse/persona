@@ -146,3 +146,20 @@ func Stale(ctx context.Context, discover func(context.Context, assistantwire.MCP
 	}
 	return differs(idleSend) && (!idleSend || differs(false))
 }
+
+// PreserveUnpersistedTraex preserves a live traex assistant process whose rollout
+// file has not yet been written on disk (traex only persists its rollout on turn 1, so
+// stopping it before turn 1 causes thread/resume to fail with -32600). When the guard
+// applies, it refreshes the startup catalog digest in place via refresh/setDigest and
+// returns true so the caller keeps the live process instead of forcing a restart.
+func PreserveUnpersistedTraex(agent string, alive, hasRollout bool, refresh func() string, setDigest func(string)) bool {
+	if agent != "traex" || !alive || hasRollout {
+		return false
+	}
+	if refresh != nil {
+		if digest := refresh(); digest != "" && setDigest != nil {
+			setDigest(digest)
+		}
+	}
+	return true
+}

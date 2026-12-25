@@ -18,3 +18,13 @@ func KiroBridgeArgs(dir, socket, kiroBin, instance, personadBin string) []string
 	}
 	return args
 }
+
+// OpencodeBridgeArgs builds the argv for the embedded OpenCode companion runtime.
+func OpencodeBridgeArgs(dir, socket, opencodeBin, instance, personadBin string) []string {
+	args := []string{filepath.Join(dir, "opencode", "companion.mjs"),
+		"--socket", socket, "--bin", opencodeBin, "--personad-bin", personadBin, "--no-update", "--parent-stdin"}
+	if instance != "" {
+		args = append(args, "--instance", instance)
+	}
+	return args
+}
