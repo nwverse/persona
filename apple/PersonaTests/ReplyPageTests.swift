@@ -96,6 +96,13 @@ import PersonaWire
         #expect(kinds(lines(shown)) == ["user", "work 1", "answer", "page 4#1", "changes"])
     }
 
+    @Test func aPageAloneEndsTheWaitForAReply() throws {
+        var feedback = ChatSendFeedback(id: UUID(), startedAt: .now, afterSequence: 1)
+        feedback.echo(sequence: 2)
+        let reply = try page(3)
+        #expect(feedback.answered(by: reply))
+    }
+
     // MARK: Reading it
 
     private final class Reads: Sendable { let count = Mutex(0) }
@@ -124,16 +131,28 @@ import PersonaWire
         await #expect(throws: APIError.self) { _ = try await hub.client.replyPage(ref: "studio") }
     }
 
-    @Test func theIPhoneAppSaysItDrawsThem() async throws {
+    @Test func theIPhoneAppSaysItDrawsThem() {
         #expect(LiveConnection.helloFeatures(RequestClientMetadata(platform: .iOS, surface: .app, version: "1")).contains("visualizations"))
         for other in [RequestClientMetadata(platform: .macOS, surface: .app, version: "1"), RequestClientMetadata(platform: .visionOS, surface: .app, version: "1"),
                       RequestClientMetadata(platform: .watchOS, surface: .app, version: "1"), RequestClientMetadata(platform: .iOS, surface: .systemExtension, version: "1")] {
             #expect(!LiveConnection.helloFeatures(other).contains("visualizations"), "\(other.value)")
         }
-        let hub = FakeHub()
-        hub.on("GET", "/api/v1/sessions/studio/s1/items", json: #"{"items":[],"has_more":false}"#)
-        _ = try await hub.client.items(SessionKey(machineID: "studio", sessionID: "s1"), beforeSeq: nil)
-        #expect(hub.sent("GET", "/api/v1/sessions/studio/s1/items").first?.headers["X-Persona-Features"] == "tool_views, visualizations")
+    }
+
+    /// Every read of items says so too: one may reach the hub before the socket's hello, and what it brings is kept.
+    @Test func everyReadOfItemsSaysIt() async throws {
+        let hub = FakeHub(), key = SessionKey(machineID: "studio", sessionID: "s1")
+        let items = "/api/v1/sessions/studio/s1/items", whole = items + "/2%231/full"
+        hub.on("GET", items, json: #"{"items":[],"has_more":false}"#)
+        hub.on("GET", whole, json: #"{"id":"2#1","seq":2,"role":"assistant","kind":"visualization","visualization":{"path":"chart.html"}}"#)
+        _ = try await hub.client.items(key, beforeSeq: nil)
+        _ = try await hub.client.items(key, afterSeq: 1)
+        _ = try await hub.client.itemRange(key, from: 1, through: 2)
+        let linked = try await hub.client.fullItem(key, id: "2#1")
+        #expect(linked.kind == .visualization)
+        let reads = hub.sent("GET", items) + hub.sent("GET", whole)
+        #expect(reads.count == 4)
+        for read in reads { #expect(read.headers["X-Persona-Features"] == "tool_views, visualizations", "\(read.path) \(read.query)") }
     }
 
     // MARK: Without a page

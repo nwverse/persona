@@ -1708,9 +1708,9 @@ nonisolated struct APIClient: Sendable {
         return index
     }
 
-    /// Tells the hub's REST item endpoints what the iOS app draws in chats by itself: out-of-band `tool_views` and the HTML
-    /// pages a reply shows.
-    private var toolViewsHeaders: [String: String] {
+    /// Tells the hub, on every read of items, what the iOS app draws in chats by itself: out-of-band `tool_views` and the
+    /// HTML pages a reply shows. The socket's hello says it too, but a read may get there first, and what it brings is kept.
+    private var itemHeaders: [String: String] {
         let iOSApp = RequestClientMetadata.Platform.iOS.rawValue + "-" + RequestClientMetadata.Surface.app.rawValue
         guard clientMetadata.platform == iOSApp else { return [:] }
         return ["X-Persona-Features": LiveConnection.toolViewsFeature + ", " + LiveConnection.replyPagesFeature]
@@ -1727,7 +1727,7 @@ nonisolated struct APIClient: Sendable {
         if foldBackground { query["fold_background"] = "1" }
         if let beforeSeq { query["before_seq"] = String(beforeSeq) }
         if includeBeforeClear { query["include_before_clear"] = "1" }
-        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: toolViewsHeaders)
+        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: itemHeaders)
         // Images come without their bytes (`image(ref:)` fetches one when it is shown); a page is still worth
         // decoding off the main thread, which called us.
         return try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(ItemsResponse.self, from: data) }.value
@@ -1749,7 +1749,7 @@ nonisolated struct APIClient: Sendable {
         }
         var query = ["from_seq": String(from), "through_seq": String(through), "fold_work": "1", "lazy_images": "1"]
         if includeBeforeClear { query["include_before_clear"] = "1" }
-        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: toolViewsHeaders)
+        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: itemHeaders)
         let page = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(Range.self, from: data) }.value
         let batch = page.items ?? []
         let expanded = batch.filter { fold.folds($0) && !($0.kind == .fold && $0.fold?.isBackground == true) }
@@ -1765,7 +1765,7 @@ nonisolated struct APIClient: Sendable {
     func linkedItems(_ k: SessionKey, itemID: String, history: String) async throws -> [Item] {
         let item = try await fullItem(k, id: itemID)
         let query = ["around_seq": String(item.seq), "history": history, "lazy_images": "1"]
-        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: toolViewsHeaders)
+        let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: itemHeaders)
         struct Window: Decodable, Sendable { let items: [Item] }
         let window = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(Window.self, from: data) }.value
         guard window.items.contains(where: { $0.id == itemID }) else { return [item] }
@@ -1778,7 +1778,7 @@ nonisolated struct APIClient: Sendable {
         struct Range: Decodable, Sendable { var items: [Item] }
         let data = try await request("GET", sp(k) + "/items",
                                      query: ["from_seq": String(from), "through_seq": String(through), "lazy_images": "1"],
-                                     extraHeaders: toolViewsHeaders)
+                                     extraHeaders: itemHeaders)
         let page = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(Range.self, from: data) }.value
         return page.items
     }
@@ -1792,7 +1792,7 @@ nonisolated struct APIClient: Sendable {
         for _ in 0..<100 {
             var query = ["from_seq": String(from), "through_seq": String(through), "lazy_images": "1"]
             if includeBeforeClear { query["include_before_clear"] = "1" }
-            let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: toolViewsHeaders)
+            let data = try await request("GET", sp(k) + "/items", query: query, extraHeaders: itemHeaders)
             let page = try await Task.detached(priority: .userInitiated) { try JSON.decoder.decode(Range.self, from: data) }.value
             out += page.items
             guard page.more == true, let last = page.items.last else { break }
@@ -1842,12 +1842,13 @@ nonisolated struct APIClient: Sendable {
         }
         if config.isDemo || transport != nil {
             let segment = id.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "-._~"))) ?? id
-            return try JSON.decoder.decode(Item.self, from: try await request("GET", sp(k) + "/items/\(segment)/full"))
+            return try JSON.decoder.decode(Item.self, from: try await request("GET", sp(k) + "/items/\(segment)/full", extraHeaders: itemHeaders))
         }
         var req = URLRequest(url: itemURL(machine: k.machineID, session: k.sessionID, item: id, "full"), timeoutInterval: 60)
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         clientMetadata.apply(to: &req)
+        for (name, value) in itemHeaders { req.setValue(value, forHTTPHeaderField: name) }
         let (data, resp) = try await config.session(for: req, otherwise: Self.uncachedSession).data(for: req, delegate: redirects)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
@@ -1890,7 +1891,7 @@ nonisolated struct APIClient: Sendable {
     /// Everything after `afterSeq` (background sync of a session the app has not opened).
     func items(_ k: SessionKey, afterSeq: Int) async throws -> NewerResponse {
         let data = try await request("GET", sp(k) + "/items", query: ["after_seq": String(afterSeq), "lazy_images": "1"],
-                                     extraHeaders: toolViewsHeaders)
+                                     extraHeaders: itemHeaders)
         return try await Task.detached(priority: .utility) { try JSON.decoder.decode(NewerResponse.self, from: data) }.value
     }
 
