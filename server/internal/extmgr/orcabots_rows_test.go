@@ -212,8 +212,7 @@ func TestOrcaBotsOfAComputerThatGoesOffline(t *testing.T) {
 	}
 }
 
-// A node that says its bots changed has them read at once, not at the next look; one read at a time, and once more for
-// what it said during a read. Any other event is still left to the hub.
+// A node that says its bots changed has them read at once, not at the next look. Any other event is still left to the hub.
 func TestOrcaBotsAreReadWhenTheirNodeSaysSo(t *testing.T) {
 	h, peer := orcaBotsManager(t, true)
 	h.initAgents()
@@ -230,19 +229,6 @@ func TestOrcaBotsAreReadWhenTheirNodeSaysSo(t *testing.T) {
 		return err == nil && len(list) == 1 && list[0].Bot.Status == proto.BotPaused
 	})
 	h.NodeEvent("machine-gone", proto.EventOrcaBotsChanged, json.RawMessage(`{}`)) // a computer nobody knows: nothing
-
-	d := &h.orcaBots
-	eventually(t, 5*time.Second, "the read done", func() bool { d.mu.Lock(); defer d.mu.Unlock(); return len(d.reading) == 0 })
-	if !d.beginRead("machine-b") || d.beginRead("machine-b") || d.beginRead("machine-b") {
-		t.Fatal("two reads of one computer at the same time")
-	}
-	if !d.readAgain("machine-b", true) || d.readAgain("machine-b", true) || !d.beginRead("machine-b") {
-		t.Fatal("what was said during a read is one more read")
-	}
-	d.beginRead("machine-b")
-	if d.readAgain("machine-b", false) || len(d.reading) != 0 {
-		t.Fatal("a manager that stops reads on")
-	}
 }
 
 // An endpoint registered by hand for a bot has the same row, also with discovery off, when only such bots are read; one

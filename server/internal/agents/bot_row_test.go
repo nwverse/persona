@@ -25,11 +25,11 @@ func lastRead(t *testing.T, bot proto.OrcaBot, machineName string, reachable boo
 	t.Helper()
 	caller := &fakeBotCaller{}
 	registry := NewBotRegistry(nil, caller)
-	registry.UseLookup(func(machineID, botID string) (proto.OrcaBot, string, bool, bool) {
+	registry.UseLookup(func(machineID, botID string) (BotRow, bool) {
 		if machineID != "studio" || botID != string(bot.BotID) {
-			return proto.OrcaBot{}, "", false, false
+			return BotRow{}, false
 		}
-		return bot, machineName, reachable, true
+		return RowOfBot("studio", machineName, bot, reachable), true
 	})
 	src, err := registry.Source(DiscoveredBot("studio", string(bot.BotID), bot.Name))
 	if err != nil {
@@ -149,10 +149,9 @@ func TestBotRowWords(t *testing.T) {
 
 // The session of a messages page is the same row, which says whether the computer takes a message right now.
 func TestBotMessagesPageCarriesTheRow(t *testing.T) {
-	bot := helperBot()
 	caller := &homeBotCaller{home: "chat-home"}
 	registry := NewBotRegistry(nil, caller)
-	registry.UseLookup(func(string, string) (proto.OrcaBot, string, bool, bool) { return bot, "Studio", true, true })
+	registry.UseLookup(func(string, string) (BotRow, bool) { return RowOfBot("machine-b", "Studio", helperBot(), true), true })
 	src, err := registry.Source(DiscoveredBot("machine-b", "bot-1", "Helper"))
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +171,7 @@ func TestBotMessagesPageCarriesTheRow(t *testing.T) {
 func TestBotFieldIsOnlyForBotsThatWereRead(t *testing.T) {
 	caller := &fakeBotCaller{pages: map[string]BotPage{testBotRegistration.SessionID: testBotPage(), "": testBotPage()}}
 	registry := NewBotRegistry(nil, caller)
-	registry.UseLookup(func(string, string) (proto.OrcaBot, string, bool, bool) { return proto.OrcaBot{}, "", false, false })
+	registry.UseLookup(func(string, string) (BotRow, bool) { return BotRow{}, false })
 	for _, reg := range []BotRegistration{testBotRegistration, {ID: "unread", Provider: "orca", Title: "Unread bot", MachineID: "machine-b", BotID: "bot-9"}} {
 		src, err := registry.Source(reg)
 		if err != nil {
@@ -200,7 +199,7 @@ func TestBotChangeIsToldOnce(t *testing.T) {
 	registry := NewBotRegistry(nil, BotCallFunc(func(context.Context, string, string, any, any) error {
 		return &rpc.Error{Code: "unavailable", Message: "asked"}
 	}))
-	registry.UseLookup(func(string, string) (proto.OrcaBot, string, bool, bool) { return bot, "Studio", true, true })
+	registry.UseLookup(func(string, string) (BotRow, bool) { return RowOfBot("studio", "Studio", bot, true), true })
 	src, err := registry.Source(DiscoveredBot("studio", "bot-1", "Helper"))
 	if err != nil {
 		t.Fatal(err)

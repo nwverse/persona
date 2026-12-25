@@ -7,13 +7,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// The rows of Agents → Bots (#41188). The manager keeps each bot as its computer's roster last had it, for the bots it
-// found and those an endpoint in manager.json registers by hand, and their sources make their rows from that alone
-// (heldOrcaBot): a list asks no computer, and a row says nothing else until the apps are told of it, which they are for
-// every change and only for the bots that changed. A computer is read every orcaBotsEvery, and at once when it connects
-// or its node says its bots changed.
+// The rows of Agents → Bots (#41188). The manager keeps what each bot's row says as its computer's roster last had it,
+// for the bots it found and those an endpoint in manager.json registers by hand, and their sources answer with that alone
+// (heldOrcaBot). So a list asks no computer, and the apps hear of a row when it changes and only then. A computer is read
+// every orcaBotsEvery, and at once when it connects or its node says its bots changed.
 
 // orcaBotRef is one bot on one computer.
 type orcaBotRef struct {
@@ -21,11 +21,12 @@ type orcaBotRef struct {
 	bot     proto.OrcaRef
 }
 
-// orcaBotHeld is a bot as last read. away: at the last look its computer was offline, its Orca did not run, or Orca no
-// longer had it.
+// orcaBotHeld is a bot as last read and what its row says of it. away: at the last look its computer was offline, its
+// Orca did not run, or Orca no longer had it.
 type orcaBotHeld struct {
 	bot  proto.OrcaBot
 	away bool
+	row  agents.BotRow
 }
 
 // boundOrcaBots are the bots endpoints in manager.json register by hand, by their source's name.
@@ -115,6 +116,10 @@ func (d *orcaBotDiscovery) readAgain(machine string, running bool) bool {
 // holdOrcaBots keeps bots as machine's last read and tells the apps of those whose rows changed; only bots that have a
 // source are kept. complete: they are all that can be reached there now, so any other kept of it is away.
 func (h *Manager) holdOrcaBots(machine string, bots []proto.OrcaBot, complete bool) {
+	machineName := ""
+	if m := h.localMachine(machine); m != nil {
+		machineName = m.name()
+	}
 	d := &h.orcaBots
 	d.mu.Lock()
 	sources := map[orcaBotRef][]string{} // machine's bots that have one, by hand or found
@@ -143,7 +148,8 @@ func (h *Manager) holdOrcaBots(machine string, bots []proto.OrcaBot, complete bo
 		} else if complete {
 			now.away = true
 		}
-		if d.held[ref] = now; !known || now != old {
+		now.row = agents.RowOfBot(wireids.MachineID(machine), machineName, now.bot, !now.away)
+		if d.held[ref] = now; !known || now.row != old.row {
 			changed = append(changed, names...) // one found just now has no source yet: adding it tells the apps
 		}
 	}
@@ -155,18 +161,11 @@ func (h *Manager) holdOrcaBots(machine string, bots []proto.OrcaBot, complete bo
 	}
 }
 
-// heldOrcaBot is the bot as last read, for its source's row (agents.BotLookup).
-func (h *Manager) heldOrcaBot(machineID, botID string) (bot proto.OrcaBot, machineName string, reachable, ok bool) {
+// heldOrcaBot is the row of a bot as last read (agents.BotLookup).
+func (h *Manager) heldOrcaBot(machineID, botID string) (row agents.BotRow, ok bool) {
 	d := &h.orcaBots
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	held, ok := d.held[orcaBotRef{machineID, proto.OrcaRef(botID)}]
-	d.mu.Unlock()
-	if !ok {
-		return proto.OrcaBot{}, "", false, false
-	}
-	m := h.localMachine(machineID)
-	if m == nil {
-		return held.bot, "", false, true
-	}
-	return held.bot, m.name(), !held.away, true
+	return held.row, ok
 }

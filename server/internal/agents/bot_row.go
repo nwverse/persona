@@ -9,13 +9,34 @@ import (
 )
 
 // The row of an Orca bot (docs/integrations/orca.md "Bots found on a computer", #41188). The manager reads every
-// computer's bots in one roster (extmgr/orcabots.go), and a source bound to a bot makes its row from what was read last:
-// a list asks no computer, and what is decided about a bot (its status, its words as one line) is decided here for every
-// client.
+// computer's bots in one roster (extmgr/orcabots.go) and keeps what each one's row says (RowOfBot); a source bound to a
+// bot answers with that, so a list asks no computer. What is decided about a bot (its status, its words as one line) is
+// decided here for every client.
 
-// BotLookup is what the manager last read of a bot on a computer. ok is false for one it has not read yet; reachable is
-// false while the bot's computer is away or its Orca does not run. machineName is "" when unknown.
-type BotLookup func(machineID, botID string) (bot proto.OrcaBot, machineName string, reachable, ok bool)
+// BotRow is what a bot's row says, its title aside. It is comparable: a read that leaves it as it was is no news.
+type BotRow struct {
+	bot        proto.SessionBot
+	said       string
+	lastActive int64
+	canSend    bool
+}
+
+// RowOfBot is the row of b, a bot on machine as its roster has it. machineName is "" when unknown; reachable is false
+// while the computer is away or its Orca does not run.
+func RowOfBot(machine wireids.MachineID, machineName string, b proto.OrcaBot, reachable bool) BotRow {
+	row := BotRow{said: botLine(b.LastSaid), lastActive: b.LastActiveMs,
+		// Its Home Chat runs in a workspace the computer lists: what agentbot.send asks for.
+		canSend: reachable && b.Folder != "",
+		bot: proto.SessionBot{MachineID: machine, MachineName: machineName, SessionID: b.SessionID, Agent: b.Agent, AgentLabel: b.AgentLabel,
+			Purpose: botLine(b.Specialty), Status: botStatus(b, reachable), NeedsYou: b.NeedsYou, OpenItems: b.Open}}
+	if b.NeedsYou > 0 {
+		row.bot.Ask = botLine(b.Ask)
+	}
+	return row
+}
+
+// BotLookup is the row of a bot on a computer as the manager keeps it; ok is false for one it has not read yet.
+type BotLookup func(machineID, botID string) (row BotRow, ok bool)
 
 // UseLookup has the sources made from now on take their rows from what was read last.
 func (r *BotRegistry) UseLookup(last BotLookup) { r.last = last }
@@ -26,19 +47,13 @@ func (s *BotSource) row() (row Session, ok bool) {
 	if s.reg.BotID == "" || s.last == nil {
 		return Session{}, false
 	}
-	b, machineName, reachable, ok := s.last(s.reg.MachineID, s.reg.BotID)
+	held, ok := s.last(s.reg.MachineID, s.reg.BotID)
 	if !ok {
 		return Session{}, false
 	}
 	row = Wrap(s.Name(), AgentSession{SessionKey: BotSessionKey, AccountID: s.reg.ID, Provider: "bot", Title: s.reg.Title,
-		Kind: "bot", RankTimeMs: b.LastActiveMs, PreviewText: botLine(b.LastSaid),
-		// Its Home Chat runs in a workspace the computer lists: what agentbot.send asks for.
-		CanSend: reachable && b.Folder != ""}, "")
-	row.Bot = &proto.SessionBot{MachineID: wireids.MachineID(s.reg.MachineID), MachineName: machineName, SessionID: b.SessionID, Agent: b.Agent,
-		AgentLabel: b.AgentLabel, Purpose: botLine(b.Specialty), Status: botStatus(b, reachable), NeedsYou: b.NeedsYou, OpenItems: b.Open}
-	if b.NeedsYou > 0 {
-		row.Bot.Ask = botLine(b.Ask)
-	}
+		Kind: "bot", CanSend: held.canSend, RankTimeMs: held.lastActive, PreviewText: held.said}, "")
+	row.Bot = &held.bot
 	return row, true
 }
 
