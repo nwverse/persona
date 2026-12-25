@@ -145,6 +145,8 @@ Anything else answers `not_found`, so a marker cannot name an arbitrary file on 
 
 The web client renders the item with `views/chat/VisualizationCard.tsx`: it fetches the fragment once when scrolled on screen and runs it in the same offline QuickJS sandbox as assistant HTML cards (`web/src/lib/html-runtime`, an `allow-scripts`-only iframe, no same-origin access), with every `persona.*` bridge call refused. The frame follows the fragment's height up to 640 px and is torn down off screen; a wide card may take 1024 px, another 736 px. Fetch and runtime failures show the file name and Retry. A Markdown export writes a `_[Visualization: <title or file name>]_` placeholder because the interactive frame has no Markdown form.
 
+The Android app draws the item as a card with the page in its own HTML sandbox ([android.md](../android/android.md), "Pages in a reply (#41216)").
+
 ## Sessions on the daemon (app-server route)
 
 Rewind metadata preserves native terminal sessions' read, send, interrupt, approval and terminal capabilities.

@@ -1376,9 +1376,8 @@ data class Item(
 )
 
 /**
- * An HTML page a reply shows (`proto.Visualization`, docs/protocol/protocol.md "Pages in a reply"): its file on the
- * session's computer, or the bare file name of an Orca chat's. The page itself is read when it is drawn
- * (`ChatRepository.loadVisualization`).
+ * An HTML page a reply shows (`proto.Visualization`, docs/android/android.md "Pages in a reply (#41216)"): the page's
+ * file on the session's computer. The page itself is read when it is drawn (`ChatRepository.loadVisualization`).
  */
 @Serializable
 data class Visualization(val path: String = "", val mode: String? = null, val title: String? = null) {

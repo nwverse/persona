@@ -43,7 +43,7 @@ private const val PlaceRetryMillis = 1_000L
 private const val FirstHeightDp = 160
 
 /**
- * An HTML page a reply shows (`ViewBlocks.page`; docs/protocol/protocol.md "Pages in a reply"), in the sandbox of an
+ * An HTML page a reply shows (`ViewBlocks.page`; docs/android/android.md "Pages in a reply (#41216)"), in the sandbox of an
  * assistant's HTML card ([AssistantHtmlSandbox]) while it is on screen. Nothing in it answers: of all it may ask for,
  * only the height it reports is taken. A page taller than a card may be is cut there, and says that there is more.
  */
