@@ -60,26 +60,23 @@ func (c *CardTimes) Ask(ctx context.Context, runtime string, ix *proto.Interacti
 		at = now
 	}
 	ix.CreatedAt = at
-	return hooks.WithWaiting(ctx, hooks.Waiting{
-		Up: func() { c.first.remember(key, at) },
-		Over: func(answered bool) {
-			forget := func(writeErr error) {
-				if answered {
-					if writeErr != nil {
-						return // the answer did not get to the runtime: it asks again, and the hub has it
-					}
-					select {
-					case <-gone:
-						return
-					default:
-					}
+	return hooks.WithWaiting(ctx, func() { c.first.remember(key, at) }, func(answered bool) {
+		forget := func(writeErr error) {
+			if answered {
+				if writeErr != nil {
+					return // the answer did not get to the runtime: it asks again, and the hub has it
 				}
-				c.first.forget(key)
+				select {
+				case <-gone:
+					return
+				default:
+				}
 			}
-			if !rpc.AfterReplyErr(ctx, forget) {
-				forget(nil)
-			}
-		},
+			c.first.forget(key)
+		}
+		if !rpc.AfterReplyErr(ctx, forget) {
+			forget(nil)
+		}
 	})
 }
 

@@ -77,19 +77,19 @@ func Withdraw(peer *rpc.Peer, ix proto.Interaction) {
 	_ = peer.Notify("interaction.cancel", occurrence{ix.ID, ix.CreatedAt})
 }
 
-// Waiting is a card whose ask can go on under the next hub connection or the next node (resident.CardTimes). Up is
-// called before the hub hears of it, Over once its ask has an outcome, answered or not; an ask that ends in
+// waiting is a card whose ask can go on under the next hub connection or the next node (resident.CardTimes). up is
+// called before the hub hears of it, over once its ask has an outcome, answered or not; an ask that ends in
 // ErrDisconnected has none.
-type Waiting struct {
-	Up   func()
-	Over func(answered bool)
+type waiting struct {
+	up   func()
+	over func(answered bool)
 }
 
 type waitingKey struct{}
 
-// WithWaiting gives the ask under ctx its card.
-func WithWaiting(ctx context.Context, card Waiting) context.Context {
-	return context.WithValue(ctx, waitingKey{}, card)
+// WithWaiting gives the ask under ctx callbacks for when the card goes up and when its ask has an outcome.
+func WithWaiting(ctx context.Context, up func(), over func(answered bool)) context.Context {
+	return context.WithValue(ctx, waitingKey{}, waiting{up: up, over: over})
 }
 
 type nodeLifeKey struct{}
@@ -108,13 +108,13 @@ func nodeLifeOver(ctx context.Context) bool {
 // Authorize waits only on a live peer. A retry preserves the interaction occurrence.
 // A local decision withdraws it even if the RPC has already started.
 func (a *Authorizer) Authorize(ctx context.Context, peer *rpc.Peer, ix proto.Interaction, origin string) (proto.Resolution, bool, error) {
-	card, waits := ctx.Value(waitingKey{}).(Waiting)
-	if waits && peer != nil {
-		card.Up()
+	card, waits := ctx.Value(waitingKey{}).(waiting)
+	if waits && peer != nil && card.up != nil {
+		card.up()
 	}
 	res, answered, err := a.authorize(ctx, peer, ix, origin)
-	if waits && !errors.Is(err, ErrDisconnected) {
-		card.Over(answered)
+	if waits && !errors.Is(err, ErrDisconnected) && card.over != nil {
+		card.over(answered)
 	}
 	return res, answered, err
 }
