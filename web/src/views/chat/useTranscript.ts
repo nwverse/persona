@@ -9,7 +9,7 @@ import { holdReload } from "../../lib/reload-holds";
 import { sessionLoadError } from "../../lib/session-link";
 import { getState, listenSession, markConversationDeleted, send, type ItemsEvent } from "../../lib/store";
 import { afterPull, afterPush, FRESH_TALLY, newestItemAt, notLive as tallyNotLive, RevWatch, shouldPull, type StaleTally } from "../../lib/stale-page";
-import { foldsNeedingBoundaryRecovery, insideFold, isAnswerText as isAssistantAnswer, isUserInput, mergeItems, replyTailItem as tailItem, savedReply, segments, viewFeedbackOnly, withoutFolded, withoutOldest } from "../../lib/turns";
+import { foldsNeedingBoundaryRecovery, fromLoaded, insideFold, isAnswerText as isAssistantAnswer, isUserInput, mergeItems, replyTailItem as tailItem, savedReply, segments, viewFeedbackOnly, withoutFolded, withoutOldest } from "../../lib/turns";
 import { sameValue } from "../../lib/stable-lines";
 import { buildTaskIndex, terminalCalls } from "../../lib/tasks";
 import { isEcho, type Sent } from "../../lib/echo";
@@ -1115,6 +1115,10 @@ export function useTranscript(mid: string, sid: string, opts: {
     mergeEarlierIntoCache.current = (older, nextHasMore) => {
       if (!ready || replacing.current || partialPage) return;
       const prevOldest = latest[0]?.seq;
+      // After a changed history joined, the loaded rows start before the newest page: older ones would leave a hole here,
+      // and a page with none would say that nothing comes before it.
+      const olderEnd = older.at(-1)?.seq ?? -1;
+      if (prevOldest !== undefined && itemsRef.current.some((row) => row.seq > olderEnd && row.seq < prevOldest)) return;
       if (trimmedSequence.current !== undefined && older.some((row) => row.seq === trimmedSequence.current)) {
         trimmedSequence.current = undefined;
       }
@@ -1414,10 +1418,11 @@ export function useTranscript(mid: string, sid: string, opts: {
         // Not what the stream brought while this was on its way or already delivered past a gap: not a miss.
         const knownIds = new Set(latest.map((i) => i.id));
         fresh += got.filter((i) => i.seq > covered.current && !knownIds.has(i.id)).length;
-        remember(got, Boolean(p.more_after) || isFallback);
-        if (got.length) {
+        remember(fromLoaded(latest, latestMore, got), Boolean(p.more_after) || isFallback);
+        const shown = fromLoaded(itemsRef.current, hasMoreRef.current, got);
+        if (shown.length) {
           itemCoalescer.flush();
-          apply(got, matchLiveItems(got) ? publishLive : undefined);
+          apply(shown, matchLiveItems(shown) ? publishLive : undefined);
           setLiveUpdatedAfterPage(true);
         }
         if (p.to_seq) covered.current = Math.max(covered.current, p.to_seq);
@@ -1996,6 +2001,14 @@ export function useTranscript(mid: string, sid: string, opts: {
           itemCoalescer.cancel();
           for (const [foldId, fold] of [...expanded.current.entries()]) {
             if (!fold || fold.through_seq > reconciled.overlapEnd) expanded.current.delete(foldId);
+          }
+          // Only the end was taken over: steps and older rows asked for before are not this history's.
+          if (reconciled.overlapEnd < reconciled.pageFirstSeq) disownReads(false);
+          const rounds = new Map(reconciled.items.map((item) => [item.id, item.fold?.through_seq]));
+          const kept = [...backgroundFoldCacheRef.current].filter(([id]) => (rounds.get(id) ?? Infinity) <= reconciled.overlapEnd);
+          if (kept.length < backgroundFoldCacheRef.current.size) {
+            backgroundFoldCacheRef.current = new Map(kept);
+            setBackgroundFoldCache(new Map(kept));
           }
           setItems(() => reconciled.items);
           if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);

@@ -62,6 +62,9 @@ func (c *Component) AuthorizeOwnedScript(ctx context.Context, moduleID, ownerKey
 	if strings.TrimSpace(ownerKey) == "" || spec.Program.Source == "" {
 		return Task{}, errScriptApprovalRequired
 	}
+	if spec.EventSource != "" && !proto.ValidScriptEventSource(spec.EventSource) {
+		return Task{}, errScriptApprovalRequired
+	}
 	program := spec.Program
 	program.Args = slices.Clone(program.Args)
 	if program.Output == "" {
@@ -113,6 +116,7 @@ func (c *Component) AuthorizeOwnedScript(ctx context.Context, moduleID, ownerKey
 		Owner:       ownerKey,
 		Consumer:    ownedConsumerName(moduleID, prev.Owner.Slot),
 		AllowManual: spec.AllowManual,
+		EventSource: spec.EventSource,
 		Generation:  prev.Owner.Generation,
 	}
 	if err := checkScriptTask(&draft); err != nil {
@@ -176,6 +180,17 @@ func (c *Component) AuthorizeOwnedScript(ctx context.Context, moduleID, ownerKey
 		CardID:     wireids.InteractionID(cardID),
 		ApprovedAt: decisionAt,
 	}
+	// Bind the event trigger to the authorization window. Tasks enabled before
+	// this source existed keep a zero EventsFrom, and an unchanged enabled
+	// state never runs SetOwnedTaskEnabled to arm it. Seed the boundary at the
+	// decision instant so the reapproval is effective immediately while older
+	// merges stay excluded. A boundary already present (normal enable period)
+	// is preserved. Copy the owner pointer to leave the prior snapshot intact.
+	if draft.Enabled && draft.Script.EventSource != "" && draft.Owner != nil && draft.Owner.EventsFrom.IsZero() {
+		owner := *draft.Owner
+		owner.EventsFrom = decisionAt
+		draft.Owner = &owner
+	}
 
 	sc, err = c.LockedSchedule(ctx)
 	if err != nil {
@@ -209,6 +224,20 @@ func validManualRequestID(id string) bool {
 		return false
 	}
 	for _, r := range id {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// validEventKey bounds the module-derived event admission identity. It is an
+// opaque idempotency key, never a task, script, event name or destination.
+func validEventKey(key string) bool {
+	if key == "" || len(key) > 256 {
+		return false
+	}
+	for _, r := range key {
 		if r < 0x20 || r == 0x7f {
 			return false
 		}
@@ -275,6 +304,65 @@ func (c *Component) RunOwnedManual(ctx context.Context, moduleID, ownerKey, requ
 	return out, nil
 }
 
+// RunOwnedEvent starts one event-triggered owned occurrence without advancing
+// the schedule cursor. Authority comes solely from the independently approved
+// event source and the current enabled period; AllowManual and slot
+// registration never authorize it. The slot consumer owns admission and the
+// ledger commit; the scheduler owns mutual exclusion and run history.
+func (c *Component) RunOwnedEvent(ctx context.Context, moduleID, ownerKey, eventKey, eventName string, mergedAt time.Time) (modapi.OwnedEventRun, error) {
+	if !validEventKey(eventKey) || eventName == "" || mergedAt.IsZero() {
+		return modapi.OwnedEventRun{}, errScriptApprovalRequired
+	}
+	sc, err := c.LockedSchedule(ctx)
+	if err != nil {
+		return modapi.OwnedEventRun{}, err
+	}
+	i := sc.indexOwnedLocked(moduleID, ownerKey)
+	if i < 0 {
+		sc.Mu.Unlock()
+		return modapi.OwnedEventRun{}, ErrOwnedTask
+	}
+	t := sc.Tasks[i]
+	// Recheck the immutable event grant under the task lock. A manual approval,
+	// a generic script approval or a live slot registration cannot satisfy it.
+	if granted := c.grantedOwnedEvent(t); granted != eventName {
+		sc.Mu.Unlock()
+		return modapi.OwnedEventRun{}, errScriptApprovalRequired
+	}
+	if t.Owner.EventsFrom.IsZero() || mergedAt.Before(t.Owner.EventsFrom) {
+		// The delivery predates the current enabled period; disabled windows are
+		// never replayed.
+		sc.Mu.Unlock()
+		return modapi.OwnedEventRun{}, errScriptApprovalRequired
+	}
+	now := c.scheduleNow().UTC()
+	tasks := slices.Clone(sc.Tasks)
+	tasks[i].startManual(now)
+	if err := c.SaveLocked(sc, tasks); err != nil {
+		sc.Mu.Unlock()
+		return modapi.OwnedEventRun{}, wrapScheduleSaveErr(err)
+	}
+	sc.Mu.Unlock()
+
+	runID := ownedRunID(moduleID, ownerKey, eventKey)
+	tracker := &scheduledDispatchTracker{
+		ctx:        c.host.RunCtx(),
+		occurrence: now,
+		eventKey:   eventKey,
+		eventName:  eventName,
+		runID:      runID,
+	}
+	res := c.runOwnedSlotOnce(tasks[i], now, now, false, false, tracker)
+	out := modapi.OwnedEventRun{RunID: modapi.ScheduleRunID(runID), Unknown: res.unknown}
+	if errors.Is(res.err, ErrTaskBusy) {
+		return out, modapi.ErrOwnedRunBusy
+	}
+	if res.err != nil {
+		return out, res.err
+	}
+	return out, nil
+}
+
 // runOwnedScriptSlot executes the approved collector on the pinned node, then
 // hands its artifact to the module consumer. The module's pre-execution
 // DispatchSchedule admission runs first so a revoked or stale tenure never
@@ -296,10 +384,20 @@ func (c *Component) runOwnedScriptSlot(cur Task, run ScheduleRun, manual bool, d
 	if err := checkScriptTask(&cur); err != nil {
 		return settle(err, false)
 	}
+	event := occurrence.EventKey != ""
+	eventName := ""
+	if event && dispatch != nil {
+		eventName = dispatch.eventName
+	}
 	machine := cur.ExecutionMachineID
 	run.MachineID = machine
 	if manual && !cur.Script.AllowManual {
 		return settle(errScriptManualDenied, false)
+	}
+	if event && (eventName == "" || c.grantedOwnedEvent(cur) != eventName) {
+		// The grant is independently rechecked at execution time; a manual
+		// approval or slot registration can never authorize an event run.
+		return settle(errScriptApprovalRequired, false)
 	}
 	if cur.Script.Approval == nil {
 		return settle(errScriptApprovalRequired, false)
@@ -329,11 +427,11 @@ func (c *Component) runOwnedScriptSlot(cur Task, run ScheduleRun, manual bool, d
 
 	// Module admission and the accepted->execution transition happen before
 	// any node RPC. A stale authority settles as a quiet skip for scheduled
-	// ticks; a manual request must surface the rejection so its durable
-	// request record can be closed instead of appearing committed.
+	// ticks; a manual or event request must surface the rejection so its durable
+	// admission record can be closed instead of appearing committed.
 	admitErr := consumer.DispatchSchedule(baseCtx, occurrence)
 	if errors.Is(admitErr, modapi.ErrScheduleNotEligible) {
-		if manual {
+		if manual || event {
 			return settle(admitErr, false)
 		}
 		return c.settleOwnedSlot(cur, run, admitErr, true)

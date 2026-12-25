@@ -52,7 +52,7 @@ func confirmOwnerWrite[A any](ctx context.Context, confirmer modapi.WorkspaceWri
 }
 
 func okrTools(store *okrStore, prompts modapi.PromptPort) []modapi.MCPTool {
-	return []modapi.MCPTool{
+	tools := []modapi.MCPTool{
 		workspaceTool(prompts, "workspace_okr_get", func(ctx context.Context, _ modapi.ToolCall, _ string, in okrwire.DirectionQuery) (modapi.ToolResult, error) {
 			return toolWorkspaceResult(store.board(ctx, in))
 		}),
@@ -114,6 +114,8 @@ func okrTools(store *okrStore, prompts modapi.PromptPort) []modapi.MCPTool {
 			return toolWorkspaceResult(store.rollover(ctx, in))
 		}),
 	}
+	tools = append(tools, okrPresentationTools(store)...)
+	return tools
 }
 
 // okrCycleSaveDirection reads the direction from the flat or nested request shape before auth.

@@ -46,6 +46,7 @@
   "tm_plan_rejected": "プラン差し戻し",
   "tm_labeled": "{label}：{text}",
   "open_new_chat": "新しいチャットを開く",
+  "visualization_elsewhere": "「{title}」は、このアプリではまだ表示できないページです。Web版でこのチャットを開くと表示できます。",
   "loaded_tool": "ツール{name}を読み込みました",
   "runtime_error": "エラーが発生しました",
   "runtime_error_cause": "エラー：{error}",

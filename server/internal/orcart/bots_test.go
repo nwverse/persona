@@ -90,6 +90,22 @@ func TestBotsReadsRosterChatsAndItems(t *testing.T) {
 	}
 }
 
+// A bot shared with somebody has a Home Chat for them too, which may have been used last: the owner's is the bot's.
+func TestBotHomeIsItsOwners(t *testing.T) {
+	f := orcarttest.New(t)
+	f.Handle("bots.chats", func(map[string]any) any {
+		return map[string]any{"bot": "Helper", "chats": []any{
+			map[string]any{"id": "chat-shared", "title": "Alex's Home", "lastActivityAt": 300, "home": true,
+				"homeOf": map[string]any{"accountId": "account-1"}, "closed": false},
+			map[string]any{"id": "chat-home", "title": "Home", "lastActivityAt": 200, "home": true, "homeOf": "owner", "closed": false},
+		}}
+	})
+	home, title, _, err := (&orcart.Client{MetaPath: f.MetaPath}).BotHome(t.Context(), "bot-1")
+	if err != nil || home != "chat-home" || title != "Home" {
+		t.Fatalf("home chat %q %q %v", home, title, err)
+	}
+}
+
 // An answer goes to the item as its owner, naming the question it answers, with a request id that makes a retry land
 // once; nothing is sent for an empty answer.
 func TestAnswerBotItemPostsTheOwnersComment(t *testing.T) {

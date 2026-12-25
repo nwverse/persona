@@ -179,6 +179,27 @@ type WorkspaceDirection struct {
 	SessionID WorkspaceSessionID   `json:"session_id,omitempty"`
 }
 
+// WorkspaceMergeProof is a persisted delivery observation. It never grants
+// permission to run a task or to assign credit.
+type WorkspaceMergeProof = repositorywire.WorkspaceMergeProof
+
+// WorkspaceMergeLineage is one authoritative direction/tenure candidate for a
+// confirmed delivery. The manager resolves it from authenticated work lineage;
+// the module requires exactly one candidate before touching the scheduler.
+type WorkspaceMergeLineage struct {
+	Direction WorkspaceDirectionID
+	Tenure    WorkspaceTenureID
+}
+
+// WorkspaceMergeDelivery is the manager-confirmed terminal merge fact with the
+// direction lineage it belongs to. It is typed evidence only: it grants no
+// execution permission and no personal contribution.
+type WorkspaceMergeDelivery struct {
+	TodoID  WorkspaceTaskID
+	Proof   WorkspaceMergeProof
+	Lineage []WorkspaceMergeLineage
+}
+
 type WorkspaceRules = repositorywire.WorkspaceRules
 type WorkspacePreference string
 
