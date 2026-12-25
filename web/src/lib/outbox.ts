@@ -84,7 +84,8 @@ export interface OutboxEntry {
   /** Its answer told nothing, and the chat shows its words, by a line the hub did not tie: this message, or another that
    *  says the same. So only the receipt can end it, and until it is read there is nothing to show (asksQuietly). */
   copied?: true;
-  /** When that line was written, by the clock that wrote the chat's other lines: the bubble stands right below it. */
+  /** When that line was written, by the clock that wrote the chat's other lines: while the send is in doubt, its bubble
+   *  stands right below. Not for a line from before the send (Sent.inDoubt: five seconds for the clocks). */
   copyAt?: string;
   /** Why the computer sent the owner's message through a Claude session's message inbox (relay_reason): an uncertain
    *  one whose session runs an older Persona plugin says what fixes it. */
@@ -246,7 +247,7 @@ export function placeFailed(lines: ChatLine[], list: OutboxEntry[], historyFrom?
   });
   const rest: OutboxEntry[] = [];
   for (const e of ordered) {
-    const next = e.state === "failed" ? after.find((l) => l.at > e.at || l.ts > Date.parse(e.copyAt ?? "") || (l.client !== undefined && e.before?.includes(l.client))) : undefined;
+    const next = e.state === "failed" ? after.find((l) => l.at > e.at || (e.inDoubt && l.ts > Date.parse(e.copyAt ?? "")) || (l.client !== undefined && e.before?.includes(l.client))) : undefined;
     if (next) before.set(next.id, [...(before.get(next.id) ?? []), e]);
     else rest.push(e);
   }
@@ -368,7 +369,7 @@ export function settleOutbox(mid: string, sid: string, users: Seen[]) {
     const byWords = (e: OutboxEntry) => !users.some((u) => u.client_msg_id === e.id);
     for (const e of gone) {
       settleMessageEcho(mid, sid, e.id, false, byWords(e));
-      if (e.state === "sending") copyTimes.set(e.id, users.findLast((u) => isEcho(outboxSent(e), u))?.ts);
+      if (e.state === "sending") copyTimes.set(e.id, users.findLast((u) => isEcho({ ...outboxSent(e), inDoubt: true }, u))?.ts);
     }
     write(key, after);
   }
@@ -482,7 +483,8 @@ export function keepFailed(mid: string, sid: string, sent: OwnSent, err: unknown
 
 /** Its words are in the chat and its receipt is being asked: a bubble beside them would say the message twice. It shows
  *  when the message turns out not sent, or when the hub cannot be asked (Check, or the link is down). */
-export const asksQuietly = (e: OutboxEntry): boolean => Boolean(e.copied && e.inDoubt && !e.checkFailed && !e.cancelled);
+export const asksQuietly = (e: OutboxEntry): boolean => Boolean(e.copied && e.inDoubt && !e.checkFailed && !e.cancelled)
+  && navigator.onLine !== false && !isWriteBlockedByCompat(); // outbox-receipts.ts asks nothing then
 
 /** A send that failed after a copy with only the same words came: that copy may be another message. An answer that says it
  *  did not go in brings the failure and Retry (keepFailed). One that tells nothing (a dropped link, a timeout, the

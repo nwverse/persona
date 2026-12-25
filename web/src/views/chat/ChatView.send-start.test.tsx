@@ -17,7 +17,7 @@ vi.hoisted(() => {
 vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/panel")>(), usePanel: () => null }));
 
 const store = await import("../../lib/store");
-const { setToken } = await import("../../lib/api");
+const { noteClientCompatRefusal, resetClientCompatRefusal, setToken } = await import("../../lib/api");
 const outbox = await import("../../lib/outbox");
 const { t } = await import("../../i18n");
 const { ChatView } = await import("../shell/chat/ChatView");
@@ -631,6 +631,50 @@ describe("a message shown as unsure", () => {
     await reload();
     await settled(40_000);
     expect(order().slice(-placed.length)).toEqual(placed);
+  });
+
+  it.each(["here, the lines missed", "on another page"])("stands at the end when it failed, not up at older words that look like it (sent %s)", async (from) => {
+    const missed = [line(12, "user", WORDS, 100), line(13, "user", "Run the tests", 40)];
+    if (from === "on another page") {
+      await open([...chat.slice(0, 2), ...missed]);
+      hub.expectSend("send", WORDS);
+      await act(async () => { void outbox.sendToSession(MID, SID, { text: WORDS }); });
+      await settled();
+      await answer(400, refused);
+    } else {
+      await open(chat.slice(0, 2));
+      await act(async () => hub.drop());
+      await settle(5_000);
+      await send();
+      await act(async () => hub.open(hub.waiting[0], false));
+      await write(...missed);
+      await noAnswer();
+      await settled(500);
+    }
+    expect(buttons(host.querySelector('[data-outbox] [role="alert"]'))).toContain(t("chat-outboxbubbles.retry"));
+    expect(order().slice(-3)).toEqual(["line-12#0", "line-13#0", "unsure"]);
+  });
+
+  it("is not hidden while the browser says it is offline, though the link works", async () => {
+    await open();
+    const says = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+    await send();
+    await write(copy());
+    await unanswered();
+    const shown = own().length;
+    says.mockRestore();
+    expect(shown).toBe(1);
+  });
+
+  it("is not hidden once the hub says this page is too old, which asks nothing any more", async () => {
+    await open();
+    await send();
+    await write(copy());
+    noteClientCompatRefusal("app_too_old");
+    await unanswered();
+    const shown = own().length;
+    resetClientCompatRefusal();
+    expect(shown).toBe(1);
   });
 
   it("is not hidden while the link is down and nothing can be asked", async () => {

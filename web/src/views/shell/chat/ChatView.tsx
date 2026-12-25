@@ -3058,8 +3058,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // Are its words in the chat, whether or not they took its bubble? Not when the page had not caught up at the time
     // (behind); and the send feedback (`heard`), which knows them in a view left and opened again, stops looking once the
     // Agent works. Then the hub's receipt says what became of it.
-    const line = echoesNow.current().findLast((user) => isEcho({ ...pendingSent(p), idOnly: false }, user));
-    if (copied.current.delete(p.id) || heard || line) keepOutcome(mid, sid, { ...ownSent(out, p, meta), copyAt: line?.ts }, e);
+    const line = (inDoubt: boolean) => echoesNow.current().findLast((user) => isEcho({ ...pendingSent(p), idOnly: false, inDoubt }, user));
+    if (copied.current.delete(p.id) || heard || line(false)) keepOutcome(mid, sid, { ...ownSent(out, p, meta), copyAt: line(true)?.ts }, e);
     else keepFailed(mid, sid, ownSent(out, p, meta), e);
     if (e instanceof ApiError && e.code === "input_draft") {
       setDraftRefusal({ id: p.id, draft: String(e.body.draft ?? ""), clearable: typeof e.body.clearable === "string" ? e.body.clearable : undefined });
