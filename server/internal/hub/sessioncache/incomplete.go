@@ -136,25 +136,92 @@ func MergeIncompleteMachineLists(
 	return merged, nil, archived, archivedAt
 }
 
+type retainedSpaceRow struct {
+	sessionID string
+	group     string
+}
+
+type retainedSpaceState struct {
+	incoming   []assistantwire.FleetSpace
+	candidates []assistantwire.FleetSpace
+	rows       []retainedSpaceRow
+}
+
+// RetainedSpaces tracks per-machine incomplete-merge space state so pin updates
+// can immediately exclude or restore spaces carried for retained omitted rows
+// without waiting for a complete snapshot. The zero value is ready to use.
+type RetainedSpaces struct {
+	byMachine map[string]retainedSpaceState
+}
+
+// ReconcilePins re-evaluates carried spaces for every machine currently holding
+// retained rows from an incomplete snapshot and reports whether any machine's
+// effective space order changed.
+func (r *RetainedSpaces) ReconcilePins(spacesByMachine map[string][]assistantwire.FleetSpace, pinnedSessions []string) bool {
+	if r == nil || len(r.byMachine) == 0 {
+		return false
+	}
+	changed := false
+	for machine, state := range r.byMachine {
+		if _, ok := spacesByMachine[machine]; !ok {
+			delete(r.byMachine, machine)
+			continue
+		}
+		next := evaluateRetainedSpaces(machine, state, pinnedSessions)
+		if !slices.Equal(spacesByMachine[machine], next) {
+			spacesByMachine[machine] = next
+			changed = true
+		}
+	}
+	return changed
+}
+
 // MergeIncompleteMetadata carries forward muted session IDs and space-order
 // entries belonging to rows retained across an incomplete fleet.sessions merge,
 // while applying incoming metadata for every row present in incoming.
+// pinnedSessions holds the hub's pinned session keys ("<machine>/<session id>");
+// matching assistant/spaceorder, pinned agents count for no space (though they
+// still retain muted push suppression).
 func MergeIncompleteMetadata(
+	machine string,
 	incoming, kept []proto.Session,
 	incomingMuted, prevMuted []string,
 	incomingSpaces, prevSpaces []assistantwire.FleetSpace,
+	pinnedSessions []string,
 ) ([]string, []assistantwire.FleetSpace) {
 	if len(prevMuted) == 0 && len(prevSpaces) == 0 {
 		return incomingMuted, incomingSpaces
 	}
+	retainedIDs, rows := collectRetainedRows(machine, incoming, kept)
+	muted := mergeIncompleteMuted(incomingMuted, prevMuted, retainedIDs)
+	if len(prevSpaces) == 0 || len(rows) == 0 {
+		return muted, incomingSpaces
+	}
+	state := retainedSpaceState{incoming: incomingSpaces, candidates: prevSpaces, rows: rows}
+	return muted, evaluateRetainedSpaces(machine, state, pinnedSessions)
+}
+
+func collectRetainedRows(machine string, incoming, kept []proto.Session) (map[string]struct{}, []retainedSpaceRow) {
 	incomingIDs := make(map[string]struct{}, len(incoming))
 	for i := range incoming {
 		if id := incoming[i].SessionID; id != "" {
 			incomingIDs[id] = struct{}{}
 		}
 	}
+	var running map[string]bool
+	for i := range kept {
+		if kept[i].FoldedUnder() != "" {
+			running = make(map[string]bool, len(kept))
+			for j := range kept {
+				if kept[j].State != proto.StateOffline {
+					running[kept[j].SessionID] = true
+				}
+			}
+			break
+		}
+	}
 	var retainedIDs map[string]struct{}
-	var retainedGroups map[string]struct{}
+	var rows []retainedSpaceRow
 	for i := range kept {
 		row := &kept[i]
 		id := row.SessionID
@@ -168,15 +235,85 @@ func MergeIncompleteMetadata(
 			retainedIDs = make(map[string]struct{})
 		}
 		retainedIDs[id] = struct{}{}
-		if !row.Assistant && !row.Archived && !row.HiddenByDirectory() && row.State != proto.StateOffline {
-			if retainedGroups == nil {
-				retainedGroups = make(map[string]struct{})
-			}
-			retainedGroups[cmp.Or(row.SpaceID, row.WorkspaceID)] = struct{}{}
+		if countsForRetainedSpace(machine, row, running) {
+			rows = append(rows, retainedSpaceRow{sessionID: id, group: cmp.Or(row.SpaceID, row.WorkspaceID)})
 		}
 	}
-	return mergeIncompleteMuted(incomingMuted, prevMuted, retainedIDs),
-		mergeIncompleteSpaces(incomingSpaces, prevSpaces, retainedGroups)
+	return retainedIDs, rows
+}
+
+// countsForRetainedSpace mirrors assistant/spaceorder/spaceorderadapt's listing
+// and presence rules (excluding pins, which are applied dynamically).
+func countsForRetainedSpace(machine string, row *proto.Session, running map[string]bool) bool {
+	if row.Assistant || row.Archived || row.HiddenByDirectory() || row.State == proto.StateOffline {
+		return false
+	}
+	if under := row.FoldedUnder(); under != "" && (row.FoldedUnderMachineID() == "" || row.FoldedUnderMachineID() == machine) && row.FoldedAs() != proto.FoldedAsWorker && running[under] {
+		return false
+	}
+	return true
+}
+
+func pinnedSessionIDs(machine string, pinnedSessions []string) map[string]struct{} {
+	if len(pinnedSessions) == 0 || machine == "" {
+		return nil
+	}
+	prefix := machine + "/"
+	var pinned map[string]struct{}
+	for _, key := range pinnedSessions {
+		if id, ok := strings.CutPrefix(key, prefix); ok && id != "" {
+			if pinned == nil {
+				pinned = make(map[string]struct{})
+			}
+			pinned[id] = struct{}{}
+		}
+	}
+	return pinned
+}
+
+func evaluateRetainedSpaces(machine string, state retainedSpaceState, pinnedSessions []string) []assistantwire.FleetSpace {
+	if len(state.candidates) == 0 || len(state.rows) == 0 {
+		return state.incoming
+	}
+	pinned := pinnedSessionIDs(machine, pinnedSessions)
+	var retainedGroups map[string]struct{}
+	for _, row := range state.rows {
+		if _, isPinned := pinned[row.sessionID]; isPinned {
+			continue
+		}
+		if retainedGroups == nil {
+			retainedGroups = make(map[string]struct{})
+		}
+		retainedGroups[row.group] = struct{}{}
+	}
+	return mergeIncompleteSpaces(state.incoming, state.candidates, retainedGroups)
+}
+
+func mergeCandidateSpaces(prevSpaces, priorCandidates []assistantwire.FleetSpace, rows []retainedSpaceRow) []assistantwire.FleetSpace {
+	if len(rows) == 0 || (len(prevSpaces) == 0 && len(priorCandidates) == 0) {
+		return nil
+	}
+	needed := make(map[string]struct{}, len(rows))
+	for _, row := range rows {
+		needed[row.group] = struct{}{}
+	}
+	seen := make(map[string]struct{}, len(needed))
+	var out []assistantwire.FleetSpace
+	add := func(list []assistantwire.FleetSpace) {
+		for _, sp := range list {
+			if _, want := needed[sp.Group]; !want {
+				continue
+			}
+			if _, dup := seen[sp.Group]; dup {
+				continue
+			}
+			seen[sp.Group] = struct{}{}
+			out = append(out, sp)
+		}
+	}
+	add(prevSpaces)
+	add(priorCandidates)
+	return out
 }
 
 func mergeIncompleteMuted(incomingMuted, prevMuted []string, retainedIDs map[string]struct{}) []string {
@@ -238,19 +375,44 @@ func mergeIncompleteSpaces(incomingSpaces, prevSpaces []assistantwire.FleetSpace
 }
 
 // KeepFleetMetadata updates a machine's reported muted sessions and space order,
-// carrying forward metadata for rows retained across an incomplete merge, and
-// reports whether the machine's space order changed.
+// carrying forward metadata for rows retained across an incomplete merge while
+// respecting current session pins, and reports whether the machine's space
+// order changed.
 func KeepFleetMetadata(
+	retained *RetainedSpaces,
 	mutedByMachine map[string][]string,
 	spacesByMachine map[string][]assistantwire.FleetSpace,
 	machine string,
 	incoming, kept []proto.Session,
 	muted []string,
 	spaces []assistantwire.FleetSpace,
+	pinnedSessions []string,
 	incomplete bool,
 ) (map[string][]string, map[string][]assistantwire.FleetSpace, bool) {
 	if incomplete {
-		muted, spaces = MergeIncompleteMetadata(incoming, kept, muted, mutedByMachine[machine], spaces, spacesByMachine[machine])
+		if retained != nil {
+			retainedIDs, rows := collectRetainedRows(machine, incoming, kept)
+			muted = mergeIncompleteMuted(muted, mutedByMachine[machine], retainedIDs)
+			var priorCandidates []assistantwire.FleetSpace
+			if prev, ok := retained.byMachine[machine]; ok {
+				priorCandidates = prev.candidates
+			}
+			candidates := mergeCandidateSpaces(spacesByMachine[machine], priorCandidates, rows)
+			if len(candidates) > 0 {
+				if retained.byMachine == nil {
+					retained.byMachine = make(map[string]retainedSpaceState)
+				}
+				state := retainedSpaceState{incoming: slices.Clone(spaces), candidates: candidates, rows: rows}
+				retained.byMachine[machine] = state
+				spaces = evaluateRetainedSpaces(machine, state, pinnedSessions)
+			} else {
+				delete(retained.byMachine, machine)
+			}
+		} else {
+			muted, spaces = MergeIncompleteMetadata(machine, incoming, kept, muted, mutedByMachine[machine], spaces, spacesByMachine[machine], pinnedSessions)
+		}
+	} else if retained != nil {
+		delete(retained.byMachine, machine)
 	}
 	changed := !slices.Equal(spacesByMachine[machine], spaces)
 	if mutedByMachine == nil {

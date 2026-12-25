@@ -45,6 +45,7 @@ type guestPolicy struct {
 }
 
 type config struct {
+	rules            guestRules
 	policy           guestPolicy
 	enabled          bool
 	mode             string

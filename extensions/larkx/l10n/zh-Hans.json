@@ -47,6 +47,57 @@
         }
       }
     },
+    "guest_sender_rules": {
+      "title": "按人设置访客规则",
+      "description": "每位白名单访客一条。inherit 沿用默认，true 开启，false 关闭。群范围可关闭（off）、仅限指定群（allowlist）或除排除群外的所有群（all_except）。群 ID 用英文逗号分隔。个人模式覆盖默认，但全局 off 始终关闭。准入话题留空继承，禁止话题累加。",
+      "properties": {
+        "sender_id": {
+          "title": "发送者 ID"
+        },
+        "dm_plain": {
+          "title": "私聊免前缀"
+        },
+        "group_scope": {
+          "title": "群聊提及范围"
+        },
+        "groups": {
+          "title": "指定群 ID"
+        },
+        "excluded_groups": {
+          "title": "排除群 ID"
+        },
+        "topic_allow": {
+          "title": "准入话题"
+        },
+        "topic_deny": {
+          "title": "禁止话题"
+        },
+        "mode": {
+          "title": "回复模式"
+        }
+      }
+    },
+    "guest_group_rules": {
+      "title": "按群设置访客规则",
+      "description": "每群一条。用英文逗号分隔发送者 ID，留空不额外限制。仅限白名单且个人范围允许的群，排除优先。群准入话题优先，禁止话题始终有效。inherit 沿用原模式，群只能收紧（从严到宽为 off、shadow 仅草稿、all_confirm 逐条确认、auto 自动回复）。群回复全群可见。",
+      "properties": {
+        "chat_id": {
+          "title": "群 ID"
+        },
+        "allowed_senders": {
+          "title": "允许的发送者 ID"
+        },
+        "topic_allow": {
+          "title": "准入话题"
+        },
+        "topic_deny": {
+          "title": "禁止话题"
+        },
+        "mode": {
+          "title": "回复模式"
+        }
+      }
+    },
     "guest_dm_reply_suffix": {
       "title": "访客私聊回复末尾",
       "description": "给私聊访客的回复单独使用这句 AI 代答标识，最多 100 个字符。留空或去掉首尾空白后不足 4 个字符时，沿用「/agent 回复末尾」。以这句结尾的消息不会再次触发助手或命令钩子。"
