@@ -176,7 +176,7 @@ describe("ChatView Phase 2A top overlay Flex stack, fold_background routing, and
     expect(host.querySelector('[data-testid="chat-cache-updating"]')?.textContent).toBe("Showing the copy saved 3 hours ago");
   });
 
-  it("does not mount the removed conversation outline for a direction or the main chat", async () => {
+  it("does not mount the conversation outline for a direction or the main chat while its Labs switch is off (the default)", async () => {
     await open(SID);
     expect(host.querySelector("[data-pinned-outline]")).toBeNull();
     expect(host.querySelector("[data-direction-outline]")).toBeNull();

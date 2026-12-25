@@ -16,6 +16,7 @@ package jobrunner
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -83,6 +84,8 @@ type jrTraceState struct {
 	J2Slot        bool   `json:"j2Slot"`
 	J1End         string `json:"j1End"`
 	J2End         string `json:"j2End"`
+	J1Retried     bool   `json:"j1Retried"`
+	J2Retried     bool   `json:"j2Retried"`
 }
 
 type jrTraceCheckpoint struct {
@@ -203,6 +206,14 @@ func jrSetEnd(m *jrTraceState, j int, v string) {
 		m.J1End = v
 	} else {
 		m.J2End = v
+	}
+}
+
+func jrSetRetried(m *jrTraceState, j int, v bool) {
+	if j == 0 {
+		m.J1Retried = v
+	} else {
+		m.J2Retried = v
 	}
 }
 
@@ -331,14 +342,21 @@ func jrModelNext(m jrTraceState, action string) []jrTraceState {
 				!m.RunnerEnabled || !m.GenActive || jrGetClaimGen(m, j) != m.Gen {
 				continue
 			}
-			next := m
-			jrSetState(&next, j, "pending_future")
-			jrSetLease(&next, j, 0)
-			jrSetRun(&next, j, "none")
-			jrSetClaimGen(&next, j, 0)
-			jrSetDoneGen(&next, j, 0)
-			jrSetSlot(&next, j, false)
-			add(next)
+			for _, due := range []bool{true, false} {
+				next := m
+				if due {
+					jrSetState(&next, j, "pending_due")
+				} else {
+					jrSetState(&next, j, "pending_future")
+				}
+				jrSetRetried(&next, j, true)
+				jrSetLease(&next, j, 0)
+				jrSetRun(&next, j, "none")
+				jrSetClaimGen(&next, j, 0)
+				jrSetDoneGen(&next, j, 0)
+				jrSetSlot(&next, j, false)
+				add(next)
+			}
 		}
 	case "DeadLetter":
 		for j := 0; j < 2; j++ {
@@ -651,6 +669,7 @@ type jrJobMeta struct {
 	doneGen  int
 	end      string
 	slot     bool
+	retried  bool
 	claimed  *ClaimedJob
 }
 
@@ -737,6 +756,7 @@ func (d *jrDriver) state() jrTraceState {
 			jrSetState(&st, idx, "none")
 			jrSetRun(&st, idx, "none")
 			jrSetEnd(&st, idx, meta.end)
+			jrSetRetried(&st, idx, meta.retried)
 			continue
 		}
 		raw, ok := d.store.StoredJobState(jrFormalExt, jrFormalQueue, meta.realID)
@@ -786,6 +806,7 @@ func (d *jrDriver) state() jrTraceState {
 			jrSetDoneGen(&st, idx, 0)
 		}
 		jrSetEnd(&st, idx, meta.end)
+		jrSetRetried(&st, idx, meta.retried)
 	}
 	return st
 }
@@ -889,15 +910,20 @@ func (d *jrDriver) declareQueue() {
 
 func (d *jrDriver) enqueue(abs string, due bool) {
 	d.tb.Helper()
+	notBefore := d.clock.Now().UnixMilli()
+	if !due {
+		notBefore = d.clock.Now().Add(10 * time.Second).UnixMilli()
+	}
+	d.enqueueAt(abs, notBefore)
+}
+
+func (d *jrDriver) enqueueAt(abs string, notBefore int64) {
+	d.tb.Helper()
 	meta := d.meta[abs]
 	if meta.realID != "" {
 		d.tb.Fatalf("enqueue %s twice", abs)
 	}
 	now := d.clock.Now()
-	notBefore := now.UnixMilli()
-	if !due {
-		notBefore = now.Add(10 * time.Second).UnixMilli()
-	}
 	id, err := d.store.Enqueue(context.Background(), jrFormalExt, jrFormalQueue, "jr-"+abs, []byte("payload-"+abs), notBefore, now)
 	if err != nil {
 		d.tb.Fatalf("Enqueue(%s): %v", abs, err)
@@ -1172,6 +1198,7 @@ func (s *jrHookStore) Settle(ctx context.Context, claimed ClaimedJob, outcome Ou
 		if meta.end != "none" {
 			d.tb.Fatalf("Settle pending job %s with prior end %q", abs, meta.end)
 		}
+		meta.retried = true
 		meta.lease = 0
 		meta.run = "none"
 		meta.claimGen = 0
@@ -1263,6 +1290,17 @@ func jrScriptRetry(d *jrDriver) jrScript {
 	}
 }
 
+func jrScriptRetryDueOnce(d *jrDriver) jrScript {
+	calls := 0
+	return func(context.Context, ClaimedJob) (Outcome, error) {
+		calls++
+		if calls == 1 {
+			return RetryOutcome(d.clock.Now().UnixMilli()), nil
+		}
+		return AckOutcome(), nil
+	}
+}
+
 func jrScriptDeadLetter() jrScript {
 	return func(context.Context, ClaimedJob) (Outcome, error) {
 		return UnknownOutcome(), nil
@@ -1306,6 +1344,29 @@ func jrScenarioRetryDueAndAck(t *testing.T, d *jrDriver) {
 	d.setScript("j1", jrScriptAck())
 	if n, err := d.runOnce(); err != nil || n != 1 {
 		t.Fatalf("due retry RunOnce = (%d, %v), want (1, nil)", n, err)
+	}
+}
+
+func jrScenarioRetryImmediateDueAndAck(t *testing.T, d *jrDriver) {
+	d.enableRunner()
+	d.enableExtension()
+	d.declareQueue()
+	d.enqueue("j1", true)
+	tick := d.clock.Now()
+	d.setScript("j1", jrScriptRetryDueOnce(d))
+	if n, err := d.runOnce(); err != nil || n != 2 {
+		t.Fatalf("immediate retry RunOnce = (%d, %v), want (2, nil)", n, err)
+	}
+	if !d.clock.Now().Equal(tick) {
+		t.Fatalf("immediate retry advanced clock to %v, want same tick %v", d.clock.Now(), tick)
+	}
+	meta := d.meta["j1"]
+	view, ok := d.store.InspectJob(jrFormalExt, jrFormalQueue, meta.realID, d.clock.Now())
+	if !ok {
+		t.Fatalf("immediate retry job %s missing", meta.realID)
+	}
+	if view.State != "completed" || view.Attempts != 2 {
+		t.Fatalf("immediate retry job = state=%s attempts=%d, want completed attempts=2", view.State, view.Attempts)
 	}
 }
 
@@ -1430,11 +1491,13 @@ func jrScenarioConcurrencyBoundAndRefusal(t *testing.T, d *jrDriver) {
 	d.enableExtension()
 	d.declareQueue()
 	d.enqueue("j1", true)
-	d.enqueue("j2", true)
+	// Give j2 an earlier due deadline than j1 so the tied pending_due
+	// projection has a deterministic claim order independent of random job IDs.
+	d.enqueueAt("j2", d.clock.Now().Add(-time.Millisecond).UnixMilli())
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	d.setScript("j1", func(context.Context, ClaimedJob) (Outcome, error) {
+	d.setScript("j2", func(context.Context, ClaimedJob) (Outcome, error) {
 		once.Do(func() { close(started) })
 		<-release
 		return AckOutcome(), nil
@@ -1474,6 +1537,7 @@ func TestFormalTraceExport(t *testing.T) {
 	}{
 		{"ack_and_stale_outcome", jrScenarioAckAndStale},
 		{"retry_due_and_ack", jrScenarioRetryDueAndAck},
+		{"retry_immediate_due_and_ack", jrScenarioRetryImmediateDueAndAck},
 		{"dead_letter_and_stale_outcome", jrScenarioDeadLetterAndStale},
 		{"lease_expiry_no_replay", jrScenarioLeaseExpiry},
 		{"disable_fences_unstarted", jrScenarioDisableFencesUnstarted},
@@ -1552,6 +1616,9 @@ func jrRapidOps(d *jrDriver) []string {
 		if st.Gen < 2 {
 			ops = append(ops, "claimEnableReplacement")
 		}
+		if st.LeaseSeq+dueCount+1 <= 4 {
+			ops = append(ops, "claimRetryDue")
+		}
 		if st.Owner != "m3" && dueCount == 1 {
 			ops = append(ops, "restartInflight")
 		}
@@ -1620,6 +1687,11 @@ func jrRunRapidOp(tb jrTB, d *jrDriver, op string) {
 		d.setAllScripts(jrScriptRetry(d))
 		if n, err := d.runOnce(); err != nil || n < 1 {
 			tb.Fatalf("claimRetry RunOnce = (%d, %v), want (>=1, nil)", n, err)
+		}
+	case op == "claimRetryDue":
+		d.setAllScripts(jrScriptRetryDueOnce(d))
+		if n, err := d.runOnce(); err != nil || n < 2 {
+			tb.Fatalf("claimRetryDue RunOnce = (%d, %v), want (>=2, nil)", n, err)
 		}
 	case op == "claimDeadLetter":
 		d.setAllScripts(jrScriptDeadLetter())
@@ -1728,12 +1800,41 @@ func jrRunRapidOp(tb jrTB, d *jrDriver, op string) {
 	}
 }
 
+func jrRunRetryBoundary(tb jrTB, d *jrDriver, job string, dueNow bool) {
+	tb.Helper()
+	if dueNow {
+		tick := d.clock.Now()
+		d.setScript(job, jrScriptRetryDueOnce(d))
+		n, err := d.runOnce()
+		if err != nil || n != 2 {
+			tb.Fatalf("retry due-boundary RunOnce = (%d, %v), want (2, nil)", n, err)
+		}
+		if !d.clock.Now().Equal(tick) {
+			tb.Fatalf("retry due-boundary advanced clock to %v, want same tick %v", d.clock.Now(), tick)
+		}
+		return
+	}
+	d.setScript(job, jrScriptRetry(d))
+	if n, err := d.runOnce(); err != nil || n != 1 {
+		tb.Fatalf("retry future-boundary RunOnce = (%d, %v), want (1, nil)", n, err)
+	}
+	d.clock.Advance(10 * time.Second)
+	d.emit(nil, d.state())
+	d.setScript(job, jrScriptAck())
+	if n, err := d.runOnce(); err != nil || n != 1 {
+		tb.Fatalf("retry future-boundary ack RunOnce = (%d, %v), want (1, nil)", n, err)
+	}
+}
+
 // TestRapidJobRunnerTraceRefinement drives bounded rapid randomized
 // interleavings through the real Runner and StateStore, checking every
 // checkpoint against the exact model transition relation and safety
-// invariants. When JOBRUNNER_RAPID_TRACE_DIR is set, a bounded sample of
-// successful example traces is written there for independent validation by
-// spec/formal/harness/trace_validator.py; ordinary go test writes nothing.
+// invariants. A second bounded rapid phase exercises the retry deadline
+// equality boundary (notBefore == now, immediate pending_due and same-tick
+// reclaim) alongside future retries. When JOBRUNNER_RAPID_TRACE_DIR is set, a
+// bounded sample of successful example traces is written there for independent
+// validation by spec/formal/harness/trace_validator.py; ordinary go test
+// writes nothing.
 func TestRapidJobRunnerTraceRefinement(t *testing.T) {
 	outDir := strings.TrimSpace(os.Getenv("JOBRUNNER_RAPID_TRACE_DIR"))
 	example := 0
@@ -1760,4 +1861,176 @@ func TestRapidJobRunnerTraceRefinement(t *testing.T) {
 			}
 		}
 	})
+
+	retryExample := 0
+	retryExported := 0
+	retryDueNowHits := 0
+	retryFutureHits := 0
+	rapid.Check(t, func(rt *rapid.T) {
+		retryExample++
+		for _, dueNow := range []bool{false, true} {
+			label := "future"
+			if dueNow {
+				label = "due"
+			}
+			job := rapid.SampledFrom([]string{"j1", "j2"}).Draw(rt, fmt.Sprintf("job_%s", label))
+			initialDue := rapid.SampledFrom([]bool{true, false}).Draw(rt, fmt.Sprintf("initialDue_%s", label))
+			scenario := fmt.Sprintf("rapid_retry_%s_%03d", label, retryExample)
+			d := newJRDriver(rt, scenario)
+			d.enableRunner()
+			d.enableExtension()
+			d.declareQueue()
+			d.enqueue(job, initialDue)
+			if !initialDue {
+				d.clock.Advance(10 * time.Second)
+				d.emit(nil, d.state())
+			}
+			jrRunRetryBoundary(rt, d, job, dueNow)
+			if dueNow {
+				retryDueNowHits++
+			} else {
+				retryFutureHits++
+			}
+			if outDir != "" && retryExported < 2 && len(d.rec.rows) >= 6 {
+				retryExported++
+				if err := d.rec.writeFile(outDir, scenario); err != nil {
+					rt.Fatalf("write rapid retry trace: %v", err)
+				}
+			}
+		}
+	})
+	if retryDueNowHits == 0 || retryFutureHits == 0 {
+		t.Fatalf("rapid retry boundary coverage: future=%d due=%d, want both > 0",
+			retryFutureHits, retryDueNowHits)
+	}
+}
+
+// TestRetryMalformedDeadlinesFreezeLease pins the production boundary for
+// malformed retry deadlines that the bounded TLA+ model keeps out of scope:
+// storage.RetryDispatched rejects a notBefore before now or beyond the
+// 24-hour bound with ErrInvalid while accepting both equality boundaries, and
+// StateStore.Settle freezes an already-dispatched lease as unknown when a
+// handler returns a malformed RetryOutcome so it is never left leased or
+// replayed.
+func TestRetryMalformedDeadlinesFreezeLease(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	const key = "queue/trace-retry-malformed"
+	const id = "job-1"
+	const run = "run-1"
+	const lease = "lease-1"
+
+	leasedState := func() storage.State {
+		state := storage.NewState()
+		state.Queues[key] = map[string]*storage.Job{
+			id: {
+				ID: id, Dedup: "dedup-1",
+				Data:       base64.StdEncoding.EncodeToString([]byte("payload")),
+				State:      "leased",
+				NotBefore:  now.UnixMilli(),
+				Attempts:   1,
+				Lease:      lease,
+				LeaseUntil: now.Add(30 * time.Second).UnixMilli(),
+				Run:        run,
+			},
+		}
+		return state
+	}
+	malformed := []struct {
+		name      string
+		notBefore int64
+	}{
+		{"before_now", now.UnixMilli() - 1},
+		{"beyond_24h", now.Add(24*time.Hour).UnixMilli() + 1},
+	}
+	boundaries := []struct {
+		name      string
+		notBefore int64
+	}{
+		{"equal_now", now.UnixMilli()},
+		{"equal_24h", now.Add(24 * time.Hour).UnixMilli()},
+	}
+
+	for _, tc := range malformed {
+		t.Run("RetryDispatched/"+tc.name, func(t *testing.T) {
+			state := leasedState()
+			changed, err := storage.RetryDispatched(&state, key, id, lease, run, tc.notBefore, now)
+			if changed || !errors.Is(err, storage.ErrInvalid) {
+				t.Fatalf("RetryDispatched(notBefore=%d) = (%v, %v), want (false, ErrInvalid)", tc.notBefore, changed, err)
+			}
+			job := state.Queues[key][id]
+			if job == nil || job.State != "leased" || job.Lease != lease || job.Run != run {
+				t.Fatalf("malformed RetryDispatched mutated job to %+v, want unchanged live lease", job)
+			}
+		})
+	}
+	for _, tc := range boundaries {
+		t.Run("RetryDispatched/"+tc.name, func(t *testing.T) {
+			state := leasedState()
+			changed, err := storage.RetryDispatched(&state, key, id, lease, run, tc.notBefore, now)
+			if !changed || err != nil {
+				t.Fatalf("RetryDispatched(notBefore=%d) = (%v, %v), want (true, nil)", tc.notBefore, changed, err)
+			}
+			job := state.Queues[key][id]
+			if job == nil || job.State != "pending" || job.NotBefore != tc.notBefore || job.Lease != "" || job.Run != "" || job.LeaseUntil != 0 {
+				t.Fatalf("boundary RetryDispatched job = %+v, want pending at %d with cleared lease", job, tc.notBefore)
+			}
+		})
+	}
+
+	for _, tc := range malformed {
+		t.Run("Settle/"+tc.name, func(t *testing.T) {
+			ext := contract.ModuleExtensionID("trace-retry-malformed")
+			store := NewStateStore()
+			jobID, err := store.Enqueue(ctx, ext, key, "dedup-"+tc.name, []byte("payload"), now.UnixMilli(), now)
+			if err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			claimed, ok, err := store.ClaimDue(ctx, ext, key, run, jrFormalLeaseSeconds, now)
+			if err != nil || !ok || claimed.Job().ID != jobID {
+				t.Fatalf("ClaimDue = (id=%q, %v, %v), want id=%q claimed", claimed.Job().ID, ok, err, jobID)
+			}
+			err = store.Settle(ctx, claimed, RetryOutcome(tc.notBefore), now)
+			if !errors.Is(err, storage.ErrInvalid) {
+				t.Fatalf("Settle malformed retry = %v, want ErrInvalid", err)
+			}
+			raw, ok := store.StoredJobState(ext, key, jobID)
+			if !ok || raw != "unknown" {
+				t.Fatalf("stored state after malformed retry = (%q, %v), want (unknown, true)", raw, ok)
+			}
+			view, ok := store.InspectJob(ext, key, jobID, now)
+			if !ok || view.State != "unknown" || view.Attempts != 1 {
+				t.Fatalf("InspectJob after malformed retry = (%+v, %v), want unknown with 1 attempt", view, ok)
+			}
+			if _, ok, err := store.NextPendingDue(ctx, ext, key); err != nil || ok {
+				t.Fatalf("NextPendingDue after malformed retry = (%v, %v), want (false, nil)", ok, err)
+			}
+		})
+	}
+
+	for _, tc := range boundaries {
+		t.Run("Settle/"+tc.name, func(t *testing.T) {
+			ext := contract.ModuleExtensionID("trace-retry-malformed")
+			store := NewStateStore()
+			jobID, err := store.Enqueue(ctx, ext, key, "dedup-"+tc.name, []byte("payload"), now.UnixMilli(), now)
+			if err != nil {
+				t.Fatalf("Enqueue: %v", err)
+			}
+			claimed, ok, err := store.ClaimDue(ctx, ext, key, run, jrFormalLeaseSeconds, now)
+			if err != nil || !ok || claimed.Job().ID != jobID {
+				t.Fatalf("ClaimDue = (id=%q, %v, %v), want id=%q claimed", claimed.Job().ID, ok, err, jobID)
+			}
+			if err := store.Settle(ctx, claimed, RetryOutcome(tc.notBefore), now); err != nil {
+				t.Fatalf("Settle boundary retry = %v, want nil", err)
+			}
+			raw, ok := store.StoredJobState(ext, key, jobID)
+			if !ok || raw != "pending" {
+				t.Fatalf("stored state after boundary retry = (%q, %v), want (pending, true)", raw, ok)
+			}
+			view, ok := store.InspectJob(ext, key, jobID, now)
+			if !ok || view.State != "pending" || view.NotBefore != tc.notBefore || view.Attempts != 1 {
+				t.Fatalf("InspectJob after boundary retry = (%+v, %v), want pending at %d with 1 attempt", view, ok, tc.notBefore)
+			}
+		})
+	}
 }
