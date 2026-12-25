@@ -113,7 +113,7 @@ printf '  bash: %s\n' "${BASH_VERSION:-unknown}"
 printf '  work dir: %s\n' "$BUILD"
 require_java
 
-# Resolve the SHA-256-pinned tla2tools v1.8.0 jar. TLA2TOOLS_JAR has explicit
+# Resolve the SHA-256-pinned tla2tools v1.7.4 jar. TLA2TOOLS_JAR has explicit
 # precedence; an invalid explicit path fails closed and never falls back.
 resolve_jar() {
   explicit_tla="${TLA2TOOLS_JAR:-}"

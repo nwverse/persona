@@ -14,9 +14,10 @@ if [ "${HARNESS_COMMON_LOADED:-0}" != "1" ]; then
   HARNESS_COMMON_LOADED=1
 fi
 
-HARNESS_TLA2TOOLS_VERSION="1.8.0"
+# Not v1.8.0: upstream publishes that release again with other contents under the same tag.
+HARNESS_TLA2TOOLS_VERSION="1.7.4"
 HARNESS_TLA2TOOLS_URL="https://github.com/tlaplus/tlaplus/releases/download/v${HARNESS_TLA2TOOLS_VERSION}/tla2tools.jar"
-HARNESS_TLA2TOOLS_SHA256="146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89"
+HARNESS_TLA2TOOLS_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 
 # Print the SHA-256 hex digest of a file, using whichever tool the host provides.
 sha256_of() {
