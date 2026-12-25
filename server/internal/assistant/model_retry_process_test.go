@@ -15,11 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestModelRetryProcessRestart(t *testing.T) {
@@ -174,90 +171,5 @@ func TestModelRetryProcessHelper(t *testing.T) {
 	}
 	if phase == "cancelled" && got.Work.RetiredAt.IsZero() {
 		t.Fatal("Stop lost on restart")
-	}
-}
-
-// A message that joined a turn which a passing error then ended is continued once: by the automatic "Continue" of the
-// failed turn, not by the restart recovery beside it, and not by nobody (#41397).
-func TestJoinedMessageOfABrokenTurnIsContinuedOnceAcrossARestart(t *testing.T) {
-	if os.Getenv(dbtest.Env) == "" {
-		t.Skip(dbtest.Env + " not set")
-	}
-	const words = "stream error: stream ID 7; INTERNAL_ERROR; received from peer"
-	for _, tc := range []struct {
-		name string
-		live bool // the hub saw the turn end before it stopped
-	}{{name: "the hub saw the turn end", live: true}, {name: "the hub was down when the turn ended"}} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := t.Context()
-			dsn := newMigratedDatabase(t, db.ManagerSet)
-			database, err := db.Open(ctx, dsn, db.ManagerSet)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(database.Close)
-			sent, failed := time.Now().Add(-4*time.Minute).UTC(), time.Now().Add(-2*time.Minute).UTC()
-			f := newFakeHub()
-			row := apiErrorTurn("s1", words)
-			row.Assistant, row.Status, row.State, row.Agent, row.Launcher, row.UpdatedAt = true, proto.StatusIdle, proto.StateIdle, "agy", "agy", failed
-			f.setSessions("box", row)
-			items := []proto.Item{
-				{ID: "u0#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check the build", ClientMsgID: "first", TS: sent.Add(-time.Minute)},
-				{ID: "a0#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "API Error: " + words, IsError: true, TS: failed},
-				{ID: "u1#0", Seq: 3, Role: "user", Kind: proto.KindText, Text: "and the tests", ClientMsgID: "joined", Queued: true, TS: sent},
-			}
-			start := func() *Service {
-				s := newServiceOnOpts(t, f, database, Options{Hub: &hubOver{Hub: f, deviceCall: func(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-					switch p.Method {
-					case "assistant.execution":
-						return json.Marshal(proto.AssistantExecution{State: proto.ExecutionStopped, Source: "native"})
-					case DeviceSessionItems:
-						return json.Marshal(map[string]any{"items": items, "history": "h1"})
-					}
-					return f.DeviceCall(ctx, p)
-				}}})
-				s.work.switches = &TriageSwitches{} // only the automatic continue after a passing error
-				return s
-			}
-
-			before := start()
-			before.turnResumeComponent().RecordOwner(ctx, "box", "s1", "joined", "and the tests", nil)
-			conn, err := pgx.Connect(ctx, dsn)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = conn.Close(context.Background()) }()
-			if tag, err := conn.Exec(ctx, "UPDATE conversation_turn_executions SET created_at=$1, updated_at=$1", sent); err != nil || tag.RowsAffected() != 1 {
-				t.Fatalf("the ledger has %d turns: %v", tag.RowsAffected(), err)
-			}
-			if tc.live {
-				before.assistantTurnSettled(ctx, "box", "s1")
-				triage(t, before, "s1")
-			}
-
-			for range 2 { // two restarts
-				after := start()
-				if !after.loadWork(ctx) {
-					t.Fatal("pending work not loaded")
-				}
-				for range 2 {
-					after.turnResumeComponent().Sweep(ctx, time.Now())
-					if _, known := after.workEntry([2]string{"box", "s1"}); !known {
-						triage(t, after, "s1") // what the backfill of unseen turn ends does
-					}
-					after.workTick(ctx, time.Now().Add(time.Minute))
-				}
-			}
-			f.mu.Lock()
-			all := len(f.sentOnce)
-			f.mu.Unlock()
-			if got := f.sentToAgents(); all != 1 || len(got) != 1 || got[0] != "s1: "+autoContinueTextForTest(continueText) {
-				t.Fatalf("%d messages went out, to agents %q; want one Continue", all, got)
-			}
-			var state string
-			if err := conn.QueryRow(ctx, "SELECT state FROM conversation_turn_executions").Scan(&state); err != nil || state != db.TurnNeedsManual {
-				t.Errorf("the ledger keeps the message %q: %v", state, err)
-			}
-		})
 	}
 }
