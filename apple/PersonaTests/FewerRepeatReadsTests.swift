@@ -185,6 +185,23 @@ struct FewerRepeatReadsTests {
         #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == 1)
     }
 
+    /// A list with an extension still starting (the hub just restarted) is not kept: the next asker reads again.
+    @Test func aListWithAnExtensionStartingIsNotKept() async throws {
+        let hub = FakeHub()
+        var status = "starting"
+        hub.on("GET", "/api/v1/extensions") { _ in
+            Data(#"{"extensions":[{"id":"voice","name":"Voice","kind":"voice","status":"\#(status)"}]}"#.utf8)
+        }
+        var api = hub.client
+        api.extensionsAPI = true
+        let cache = ExtensionListCache(revision: { 0 })
+        #expect(try await cache.plugins(api).first?.status == "starting")
+        status = "running"
+        #expect(try await cache.plugins(api).first?.status == "running")
+        _ = try await cache.plugins(api)
+        #expect(hub.sent("GET", "/api/v1/extensions").count == 2, "the running list is kept")
+    }
+
     /// Voice told to ask again (a setting changed) does not get the shared list's old copy.
     @Test func voiceToldToAskAgainReadsTheListAgain() async {
         let hub = FakeHub()

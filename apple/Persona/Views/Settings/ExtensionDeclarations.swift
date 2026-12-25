@@ -68,7 +68,9 @@ import Foundation
         reads[key] = read
         defer { if reads[key] == read { reads[key] = nil } }
         let list = try await read.value
-        if started == forgets { copies[key] = (stamp, list) }
+        // A list with an extension still starting (just after the hub restarted, or one this phone just changed) is not
+        // kept: in a few seconds it says something else, and voice takes only a running one.
+        if started == forgets, !list.contains(where: { $0.status == "starting" }) { copies[key] = (stamp, list) }
         return list
     }
 

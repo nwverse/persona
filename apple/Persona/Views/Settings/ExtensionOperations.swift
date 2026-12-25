@@ -173,6 +173,13 @@ extension APIClient {
         guard stepped, let api = deps.api()?.manager(requestedManager), let list = try? await api.extensionOperations() else { return }
         // Its list is the truth for its operations; this app's own (an older hub's) and other managers' stay. Only
         // storage is canonicalized: the request above keeps an explicitly named default assistant's route.
+        // An operation that ended while the connection was down sent no push (missed events are not sent again): what
+        // the extensions declare and list may have changed meanwhile (#41159).
+        let mine = operations.values.filter { !$0.isLocal && $0.manager == stored }
+        let known = Set(mine.map(\.id)), wasActive = Set(mine.filter(\.isActive).map(\.id))
+        if list.contains(where: { !$0.isActive && (wasActive.contains($0.id) || !known.contains($0.id)) }) {
+            ExtensionDeclarations.changed()
+        }
         operations = operations.filter { $0.value.isLocal || $0.value.manager != stored }
         for var op in list {
             op.manager = stored
