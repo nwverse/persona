@@ -66,13 +66,14 @@ for (const { width, bare } of [{ width: 560, bare: [PERMISSION] }, { width: 400,
   });
 }
 
-// A 375 px phone's composer is 343 px wide. Fingers get wider gaps than a mouse, and no voice button.
+// A 375 px phone's composer is 343 px wide. Fingers get wider gaps than a mouse, and no voice button. At 440 the meter's
+// number and the follow-up's word are back.
 for (const touch of [false, true]) {
   test.describe(touch ? "with a finger" : "with a mouse", () => {
     test.use({ hasTouch: touch, isMobile: touch });
-    for (const width of [340, 350, 360]) {
+    for (const width of [340, 350, 360, 440]) {
       test(`every composer button stays inside it, Stop and Send whole, when it is ${width} px wide`, async ({ openApp }) => {
-        const toolbar = await crowded(openApp, width, touch ? { width: 390, height: 720 } : undefined);
+        const toolbar = await crowded(openApp, width, touch ? { width: 480, height: 720 } : undefined);
         await expect.poll(() => toolbar.evaluate((row) => {
           const edge = row.getBoundingClientRect().right;
           return [...row.children].filter((c) => c.getBoundingClientRect().right > edge + 0.5).map((c) => c.getAttribute("data-testid") ?? c.getAttribute("data-ui-placement"));

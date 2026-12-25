@@ -1503,20 +1503,26 @@ a.path-link { text-decoration-color: transparent; }
   }
 }
 /* The composer's row of buttons (Composer.tsx) never wraps. From eight buttons on, its gaps give way before the row runs
-   out of the card: what is left after 30px a button, and 18px more for the model's, shared out. The file input and the
-   stretching space are children too, so eight buttons are ten children. A finger's area then ends in the middle of the
-   gap, so Stop and Send keep their whole width. */
+   out of the card: what is left after 30px a button, 18px more for the model's, and the words the meter and the follow-up
+   button have from 420px on, shared out. The file input and the stretching space are children too, so eight buttons are
+   ten children. A finger's area then ends in the middle of the gap, so Stop and Send keep their whole width. Dictation
+   hides the other buttons and has the row to itself. */
 [data-composer-toolbar] {
-  --tool-gap: clamp(1px, (100cqw - 18px) / var(--tools, 1) - 30px, var(--tool-gap-max));
+  --tool-gap: clamp(1px, (100cqw - 18px - var(--tool-words)) / var(--tools, 1) - 30px, var(--tool-gap-max));
   --tool-gap-max: 4px;
+  --tool-words: 0px;
   gap: var(--tool-gap);
   @media (pointer: coarse) { --tool-gap-max: 8px; }
-  &:has(> :nth-child(10)) { --tools: 8; }
-  &:has(> :nth-child(11)) { --tools: 9; }
-  &:has(> :nth-child(12)) { --tools: 10; }
-  &:has(> :nth-child(13)) { --tools: 11; }
-  &:has(> :nth-child(14)) { --tools: 12; }
-  &:has(> :nth-child(10)) .touch-hit::before { inset-inline: calc(var(--tool-gap) / -2); }
+  @container composer (width >= 420px) { --tool-words: 56px; }
+  &:not([data-dictating]):has(> :nth-child(10)) {
+    --tools: 8;
+    .touch-hit::before { inset-inline: calc(var(--tool-gap) / -2); }
+    [data-ui-placement="core/composer.model"] { min-width: 0; }
+  }
+  &:not([data-dictating]):has(> :nth-child(11)) { --tools: 9; }
+  &:not([data-dictating]):has(> :nth-child(12)) { --tools: 10; }
+  &:not([data-dictating]):has(> :nth-child(13)) { --tools: 11; }
+  &:not([data-dictating]):has(> :nth-child(14)) { --tools: 12; }
 }
 /* The same for a ✕ in a tile's top-right corner (an attachment's remove): the area grows out of the corner instead, up
    through the 6 px gap above a row of tiles (no further) and right as far as touch-hit reaches, and only --hit-in-x /
