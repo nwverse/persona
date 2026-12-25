@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -126,11 +125,11 @@ func TestOldForcedBackoffDoesNotBlockYesterdayOrWeekly(t *testing.T) {
 		writeAppCheckpointMeta(t, a.c.St.Dir, oldDay, curate.DailyStageS2)
 		seedDailyBackoff(a, oldDay, 1, now.Add(time.Hour))
 		a.tick(context.Background())
-		lastWeek := curate.ISOWeek("2026-12-06")
-		if !a.attempted("weekly@" + lastWeek) {
-			t.Fatalf("weekly run did not start behind the blocked old day; tried=%v", a.tried)
-		}
 		waitUntilIdle(t, a, 15*time.Second)
+		lastWeek := curate.ISOWeek("2026-12-06")
+		if !a.ran("weekly", lastWeek) {
+			t.Fatalf("weekly run did not complete behind the blocked old day; tried=%v", a.tried)
+		}
 	})
 }
 
@@ -235,11 +234,9 @@ func TestS6YieldWaitsFirstTierWithoutFailureCount(t *testing.T) {
 	}
 	a.c.Cfg.StanceLayer = curate.StanceLayerShadow
 	a.c.Cfg.ModelPrimary = []string{"synthetic-route"}
-	a.c.Logf = func(format string, args ...any) {
-		if strings.Contains(format, "resumes after its commit") {
-			a.SetPauseBackground(true)
-		}
-	}
+	a.c.Logf = t.Logf
+	// A tiny deterministic stance memory threshold yields before the first model call.
+	t.Setenv("ENKEEP_STANCE_MEMORY_YIELD_MIB", "1")
 
 	a.tick(context.Background())
 	waitUntilIdle(t, a, 15*time.Second)
