@@ -98,10 +98,17 @@ func (d *stopLossA2ADeps) CheckHop(context.Context, Ref, Ref, time.Time, bool, i
 func (d *stopLossA2ADeps) ConsumeHopAnswer(context.Context, string)                  {}
 func (d *stopLossA2ADeps) DismissAgentSendReplyTarget(string, SessionRef, time.Time) {}
 func (d *stopLossA2ADeps) Settings(context.Context) SettingsView                     { return SettingsView{} }
+func (d *stopLossA2ADeps) AdmitA2ALaunchBudget(context.Context, Ref, string) error {
+	return nil
+}
 func (d *stopLossA2ADeps) AdmitA2AStopLoss(_ context.Context, from, to Ref, launcher, model string) error {
 	d.seenFrom, d.seenTo, d.seenL, d.seenM = from, to, launcher, model
 	return d.ctrl.CheckNewStart(stoploss.NewTarget().WithMachine(to.Machine).WithLauncher(launcher).WithModel(model))
 }
+func (d *stopLossA2ADeps) PropagateA2ATaint(context.Context, Ref, *proto.ContentTaint, string, bool) *proto.ContentTaint {
+	return nil
+}
+func (d *stopLossA2ADeps) RecordSessionContentTaint(string, string, *proto.ContentTaint) {}
 
 func TestA2AStartNilLaunchAllowedAndStopLossBlocked(t *testing.T) {
 	ctrl := stoploss.NewController(nil)

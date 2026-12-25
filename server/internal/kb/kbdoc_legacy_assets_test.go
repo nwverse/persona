@@ -169,6 +169,56 @@ func TestKBDocLegacyMediaBridge(t *testing.T) {
 	}
 }
 
+func TestKBDocLegacyMediaBridgeFallsBackToKBDocAsset(t *testing.T) {
+	e := kbdocTestEngine(t)
+	k := e.KBDoc()
+	ctx := context.Background()
+	at := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	kbdocSeed(t, e, recID, at, "meeting kbdoc asset fallback")
+	st := e.Store
+
+	photoBytes := []byte("\xff\xd8kbdoc-photo-bytes\xff\xd9")
+	artifactBytes := []byte("\x89PNG\r\n\x1a\nkbdoc-artifact-bytes")
+	photoID := recordingwire.PhotoID("22222222-2222-4222-8222-222222222222")
+	artifactID := recordingwire.ArtifactID("chat_img:om2:img2")
+
+	if _, err := k.PutAsset(ctx, kbdoc.DomainID(recID), kbdoc.AssetPut{
+		ID: kbdoc.AssetID("dw-photo-" + string(photoID)), Kind: kbdoc.AssetImage, MIME: PhotoJPEG, Data: photoBytes,
+	}); err != nil {
+		t.Fatalf("PutAsset photo: %v", err)
+	}
+	if _, err := k.PutAsset(ctx, kbdoc.DomainID(recID), kbdoc.AssetPut{
+		ID: kbdoc.AssetID(artifactKBDocAssetID(string(artifactID))), Kind: kbdoc.AssetImage, MIME: PhotoPNG, Data: artifactBytes,
+	}); err != nil {
+		t.Fatalf("PutAsset artifact: %v", err)
+	}
+
+	st.recFilesMu.Lock()
+	if err := st.putPhotosLocked(recID, &photoBook{Next: 2, Rev: 1, Photos: []storedPhoto{{
+		N: 1, ID: photoID, Mime: PhotoJPEG, Width: 2, Height: 2, AddedAt: at,
+	}}}, at, st.Zone()); err != nil {
+		st.recFilesMu.Unlock()
+		t.Fatalf("put photo book: %v", err)
+	}
+	if err := st.putArtifactsLocked(recID, &artifactBook{Next: 2, Rev: 1, Artifacts: []storedArtifact{{
+		N: 1, ID: artifactID, Kind: recordingwire.ArtifactImage, Source: recordingwire.ArtifactSourceChat,
+		HasImage: true, Mime: PhotoPNG, Width: 3, Height: 3, AddedAt: at,
+	}}}, at, st.Zone()); err != nil {
+		st.recFilesMu.Unlock()
+		t.Fatalf("put artifact book: %v", err)
+	}
+	st.recFilesMu.Unlock()
+
+	mime, data, err := e.PhotoImage(recID, 1)
+	if err != nil || mime != PhotoJPEG || !bytes.Equal(data, photoBytes) {
+		t.Fatalf("PhotoImage fallback = %q %q err=%v", mime, data, err)
+	}
+	amime, adata, err := e.ArtifactImage(recID, 1)
+	if err != nil || amime != PhotoPNG || !bytes.Equal(adata, artifactBytes) {
+		t.Fatalf("ArtifactImage fallback = %q %q err=%v", amime, adata, err)
+	}
+}
+
 func TestKBDocParseLegacyAssetID(t *testing.T) {
 	cases := []struct {
 		id   kbdoc.AssetID

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -170,6 +171,7 @@ type Write struct {
 	SessionID   string
 	Fence       int64
 	OperationID string
+	timeout     time.Duration // how long Orca may take to answer (0: WriteTimeout)
 }
 
 // mutate sends a write: fields (hashed under hashMethod, Orca's name for it) next to the envelope. A refusal in the
@@ -201,7 +203,7 @@ func (c *Client) write(ctx context.Context, method, hashMethod string, w Write, 
 			Message string `json:"message"`
 		} `json:"refusal"`
 	}
-	if err := c.Call(ctx, WriteTimeout, method, params, &res); err != nil {
+	if err := c.Call(ctx, cmp.Or(w.timeout, WriteTimeout), method, params, &res); err != nil {
 		return err
 	}
 	if !res.OK {
@@ -226,13 +228,16 @@ type Head struct {
 	// Working: a turn is running; Prompts are the ids of the approvals and questions waiting for an answer.
 	Working bool
 	Prompts []string
-	// Epoch is the journal's incarnation (a rewind starts a new one); history cursors name it.
+	// Epoch is the journal's incarnation (a rewind starts a new one); history cursors name it. Live is its last event.
 	Epoch string
+	Live  int64
 	// Queue are the messages people typed that wait in the chat (ItemID names one, Body holds it), in the order Orca
 	// sends them. Taken are those on their way to the agent, which has not answered to them yet, by id: true while only
-	// Orca's journal can have one, false once the agent starts a turn with it (queue.go).
+	// Orca's journal can have one, false once the agent starts a turn with it (queue.go). Held are those of them Orca
+	// still holds, which no page of the journal shows either (held.go).
 	Queue []JournalItem
 	Taken map[string]bool
+	Held  map[string]bool
 }
 
 // Head reads the newest page of a session's history (the smallest one Orca gives).
@@ -244,10 +249,11 @@ func (c *Client) Head(ctx context.Context, sessionID string) (*Head, error) {
 		OK      bool            `json:"ok"`
 		Refusal *historyRefusal `json:"refusal"`
 		Page    struct {
-			Epoch               string   `json:"epoch"`
-			Fence               int64    `json:"fence"`
-			Working             bool     `json:"working"`
-			ActionablePromptIDs []string `json:"actionablePromptIds"`
+			Epoch               string        `json:"epoch"`
+			Fence               int64         `json:"fence"`
+			Working             bool          `json:"working"`
+			ActionablePromptIDs []string      `json:"actionablePromptIds"`
+			LiveCursor          HistoryCursor `json:"liveCursor"`
 			queuePage
 		} `json:"page"`
 		ProviderSession *struct {
@@ -263,7 +269,8 @@ func (c *Client) Head(ctx context.Context, sessionID string) (*Head, error) {
 		return nil, historyErr(res.Refusal)
 	}
 	h := &Head{Fence: res.Page.Fence, Working: res.Page.Working, Prompts: res.Page.ActionablePromptIDs, Epoch: res.Page.Epoch,
-		Queue: res.Page.waiting(), Taken: res.Page.taken()}
+		Live: res.Page.LiveCursor.Sequence, Queue: res.Page.waiting()}
+	h.Taken, h.Held = res.Page.taken()
 	if res.ProviderSession != nil {
 		h.Provider = res.ProviderSession.ID
 	}
@@ -481,6 +488,36 @@ func (c *Client) CancelSession(ctx context.Context, w Write) error {
 func (c *Client) Approve(ctx context.Context, w Write, p Prompt, optionID string) error {
 	fields := map[string]any{"itemId": p.ItemID, "expectedRevision": p.Revision, "optionId": optionID}
 	return c.mutate(ctx, "agentSession.respondToApproval", "agentSession.respondTo:approval", w, fields, nil)
+}
+
+// personOnly starts the refusal Orca gives a caller that is not one of its own apps for what it lets only a person do
+// there (since 1.4.321: answer a chat's requests, change its permission mode). The local socket is such a caller. The
+// words are matched because the code, invalid_argument, is also that of malformed parameters.
+const personOnly = "Only a person using Orca"
+
+// PersonOnly reports whether err is Orca saying that only a person in one of its own apps may do this.
+func PersonOnly(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == "invalid_argument" && strings.HasPrefix(e.Message, personOnly)
+}
+
+// NoSession is the session TakesAnswers names: no runtime has one of that id.
+const NoSession = "persona-asks-who-may-answer"
+
+// TakesAnswers asks the runtime whether it takes an answer to a chat's request from this client, by answering a request
+// that does not exist in a chat that does not exist: Orca looks at who calls before it looks for either, so the reply
+// tells, and nothing can come of it. An error leaves it open.
+func (c *Client) TakesAnswers(ctx context.Context) (bool, error) {
+	err := c.Approve(ctx, Write{SessionID: NoSession, OperationID: OperationID(time.Now(), "")}, Prompt{ItemID: "none", Revision: 1}, "deny")
+	var oe *Error
+	switch {
+	case PersonOnly(err):
+		return false, nil
+	case err == nil || Refused(err),
+		errors.As(err, &oe) && (oe.Code == "structured_agent_session_unsupported" || oe.Code == "runtime_error" && oe.Message == "structured_agent_session_unsupported"):
+		return true, nil
+	}
+	return false, err
 }
 
 // Answer is one question's answer: the options picked and any text written instead.

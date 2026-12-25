@@ -3,6 +3,7 @@
 import { lazy, Suspense, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type KeyboardEventHandler, type ReactNode, type Ref } from "react";
 import { closePanel, directoryPanelKey, openPanel, panelOpener, popPanel, SidePanelHeaderContext, usePanel, usePanelCanGoBack, type Panel } from "../../../lib/panel";
 import { panelReturns } from "../../../lib/panel-memory-session";
+import { focusPageFallback, isTextField, pageOpener } from "../../../lib/page-focus";
 import { SidesPanel } from "./side-panel-chunks";
 import { ComposerSurfaceContext } from "../../../lib/composer-collapse";
 import { activeComposer } from "../../../lib/link-more";
@@ -293,18 +294,9 @@ function DefaultNarrowBridge({ render }: { render: (narrow: boolean) => ReactNod
   return <>{render(useMedia(NARROW))}</>;
 }
 
-const NON_TEXT_INPUT = new Set(["checkbox", "radio", "button", "submit", "reset", "range", "file", "image", "color"]);
-
-function isTextField(target: EventTarget | null): boolean {
-  if (!(target instanceof Element)) return false;
-  if (target instanceof HTMLInputElement) return !NON_TEXT_INPUT.has(target.type);
-  if (target.closest("textarea, select")) return true;
-  const ce = target.closest("[contenteditable]");
-  return ce ? ce.getAttribute("contenteditable") !== "false" : Boolean((target as HTMLElement).isContentEditable);
-}
-
 /** The controls Tab can reach in `root`, in document order: shown (not display:none or visibility:hidden), not inert and
- *  not taken out of the tab order. Used by the narrow overlay's modal focus trap and the close fallback. */
+ *  not taken out of the tab order. Used by the narrow overlay's modal focus trap. (lib/page-focus.ts mirrors this for
+ *  the shared close fallback; the workbench visibility-filter inventory tracks this copy in SidePanel.) */
 function visibleFocusables(root: HTMLElement): HTMLElement[] {
   return focusables(root).filter((el) => {
     if (el.tabIndex < 0) return false;
@@ -320,26 +312,6 @@ function visibleFocusables(root: HTMLElement): HTMLElement[] {
  *  (a portal opened from it). An earlier dialog such as the narrow sidebar drawer does not block the panel's Escape. */
 function overlaysPanel(el: Element, aside: HTMLElement): boolean {
   return aside.contains(el) || Boolean(aside.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
-}
-
-/** A phone-safe focus target when the panel's opener is gone: the first visible page control that does not bring up
- *  the keyboard and actually takes focus, else the page itself, so closing the modal never leaves focus lost. */
-function focusPageFallback(): void {
-  const main = document.querySelector<HTMLElement>("[data-app-shell] > main");
-  if (!main) return;
-  for (const candidate of visibleFocusables(main)) {
-    if (isTextField(candidate)) continue;
-    candidate.focus({ preventScroll: true });
-    if (document.activeElement === candidate) return;
-  }
-  const hadTabIndex = main.hasAttribute("tabindex");
-  if (!hadTabIndex) main.setAttribute("tabindex", "-1");
-  main.focus({ preventScroll: true });
-  if (document.activeElement !== main) {
-    if (!hadTabIndex) main.removeAttribute("tabindex");
-  } else if (!hadTabIndex) {
-    main.addEventListener("blur", () => main.removeAttribute("tabindex"), { once: true });
-  }
 }
 
 function dismissOnEscape(e: KeyboardEvent | ReactKeyboardEvent<HTMLElement>, aside: HTMLElement, dismiss: () => void) {
@@ -773,11 +745,20 @@ function SidePanelBody({
         : mediaMatches(PHONE);
       const fallback = cur?.focusFallback !== undefined
         ? (cur.focusFallback ?? undefined)
-        : phone
+        : phone || narrowRef.current
           ? focusPageFallback
           : () => activeComposer()?.focus();
+      const doc = el.ownerDocument;
+      const before = doc.activeElement;
+      const ours = !before || before === doc.body || before === doc.documentElement || el.contains(before);
       if (cur?.restoreFocus) cur.restoreFocus(el, opener, fallback);
       else returnFocus(el, opener, fallback);
+      if (narrowRef.current && ours) {
+        const back = pageOpener(opener);
+        // A connected opener that became disabled, hidden or inert (or no opener at all) must not leave the
+        // keyboard on the page body: when focus did not land on a usable opener, fall back to a visible page control.
+        if (!back || doc.activeElement !== back) focusPageFallback(doc);
+      }
       if (narrowRef.current && convTarget?.scroll?.element.isConnected) {
         convTarget.scroll.element.scrollTop = convTarget.scroll.top;
       }

@@ -125,7 +125,7 @@ type Settings struct {
 	Launcher       string                `json:"launcher"`
 	// DefaultPermissionMode applies to new non-guest conversations and stopped Claude Code resumes without an explicit mode.
 	DefaultPermissionMode string `json:"default_permission_mode,omitempty"`
-	// PermissionTier is Persona's unified three-tier global permission setting: default, auto, or bypassPermissions.
+	// PermissionTier is Persona's unified four-tier global permission setting: default, acceptEdits, auto, or bypassPermissions.
 	PermissionTier string `json:"permission_tier,omitempty"`
 	// Timezone is the phone's (IANA name): routines and the snapshot read times in it, and the hub its own.
 	Timezone string `json:"timezone,omitempty"`
@@ -203,6 +203,9 @@ type Settings struct {
 	HerdrTerminalReclaim      *bool  `json:"herdr_terminal_reclaim,omitempty"`
 	HerdrTerminalGraceMinutes *int   `json:"herdr_terminal_grace_minutes,omitempty"`
 	TaskWorkspacePreference   string `json:"task_workspace_preference,omitempty"`
+	// AgentReplyWakeDefault is the supervisor reply-wake policy used when an agent_send omits reply_wake on a
+	// supervised task: immediate (default), deferred or none. Empty reads as immediate.
+	AgentReplyWakeDefault string `json:"agent_reply_wake_default,omitempty"`
 	// ReadonlyMode leaves runtime protection unchanged unless the owner opts into prompt-only task constraints.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
 	// ExtensionInstructionsMode controls how extension instructions are injected ("inline" default, "indexed" opt-in).
@@ -1410,21 +1413,24 @@ type assistantView struct {
 
 	AutoFreshSegment *assistantwire.AutoFreshSegmentSettings `json:"auto_fresh_segment,omitempty"`
 	// StartRequestedTasks is in effect, like MainTasksQuiet.
-	StartRequestedTasks             bool   `json:"start_requested_tasks"`
-	HerdrTerminalReclaim            bool   `json:"herdr_terminal_reclaim"`
-	HerdrTerminalGraceMinutes       int    `json:"herdr_terminal_grace_minutes"`
-	TaskWorkspacePreference         string `json:"task_workspace_preference"`
-	ReadonlyMode                    string `json:"readonly_mode"`
-	ExtensionInstructionsMode       string `json:"extension_instructions_mode"`
-	PermissionTier                  string `json:"permission_tier"`
-	OrchestrationPolicy             string `json:"orchestration_policy"`
-	OrchestrationPolicyNotice       string `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
-	MaxReworkRounds                 int    `json:"max_rework_rounds"`
-	AutopullIdleDirections          bool   `json:"autopull_idle_directions"`
-	AutopullReplenishIdleDirections bool   `json:"autopull_replenish_idle_directions"`
-	PrioritizeOwnerRequests         bool   `json:"prioritize_owner_requests"`
-	SwitchReferenceHandoff          bool   `json:"switch_reference_handoff"`
-	CoveredByTask                   bool   `json:"covered_by_task"`
+	StartRequestedTasks             bool     `json:"start_requested_tasks"`
+	HerdrTerminalReclaim            bool     `json:"herdr_terminal_reclaim"`
+	HerdrTerminalGraceMinutes       int      `json:"herdr_terminal_grace_minutes"`
+	TaskWorkspacePreference         string   `json:"task_workspace_preference"`
+	AgentReplyWakeDefault           string   `json:"agent_reply_wake_default"`
+	ReadonlyMode                    string   `json:"readonly_mode"`
+	ExtensionInstructionsMode       string   `json:"extension_instructions_mode"`
+	PermissionTier                  string   `json:"permission_tier"`
+	PermissionTierExplicit          bool     `json:"permission_tier_explicit,omitempty"`
+	PermissionTiers                 []string `json:"permission_tiers,omitempty"`
+	OrchestrationPolicy             string   `json:"orchestration_policy"`
+	OrchestrationPolicyNotice       string   `json:"orchestration_policy_notice,omitempty"` // model_led_retired: model_led was moved to guided
+	MaxReworkRounds                 int      `json:"max_rework_rounds"`
+	AutopullIdleDirections          bool     `json:"autopull_idle_directions"`
+	AutopullReplenishIdleDirections bool     `json:"autopull_replenish_idle_directions"`
+	PrioritizeOwnerRequests         bool     `json:"prioritize_owner_requests"`
+	SwitchReferenceHandoff          bool     `json:"switch_reference_handoff"`
+	CoveredByTask                   bool     `json:"covered_by_task"`
 	// RecordingDays, DeliveryGate and DoneNeedsDelivery are in effect, like MainTasksQuiet. RecordingDays is the old
 	// name of RecordingAudioDays, for clients from before #16412 (0: forever).
 	RecordingDays      int                            `json:"recording_days"`
@@ -1664,10 +1670,13 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MeetingCompanionView:       settings.MeetingCompanionProjection(v.MeetingCompanionSettings),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
+		AgentReplyWakeDefault:           settings.FormatAgentReplyWakeDefault(v.AgentReplyWakeDefault),
 		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
 		ReadonlyMode:                    readonlyModeOf(v),
 		ExtensionInstructionsMode:       instprep.NormalizeExtensionInstructionsMode(v.ExtensionInstructionsMode),
 		PermissionTier:                  permissionTierOf(v),
+		PermissionTierExplicit:          v.PermissionTier != "",
+		PermissionTiers:                 dispatchcap.PermissionTierStrings(),
 		OrchestrationPolicy:             orchestrationPolicyOf(v),
 		OrchestrationPolicyNotice:       s.modelLedRetiredNotice(),
 		MaxReworkRounds:                 maxReworkRoundsOf(v),

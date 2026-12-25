@@ -455,14 +455,16 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		PermissionTierKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_permission_tier"),
-			About: "Persona's single three-tier global permission setting across Agents and Assistant. default (Ask per request) " +
-				"prompts by Agent rules and confirms Assistant actions. auto (Auto) lets Agents auto-approve safe operations " +
-				"(falling back safely on engines without auto) and lets Assistant auto-approve low-risk internal reversible " +
+			About: "Persona's single four-tier global permission setting across Agents and Assistant. default (Ask per request) " +
+				"asks before editing files or running commands and confirms Assistant actions. acceptEdits (Auto accept edits) " +
+				"automatically allows file edits while still confirming commands (falling back safely to default on engines without acceptEdits) " +
+				"and keeps guided Assistant confirmations. auto (Auto) lets Agents auto-approve safe operations " +
+				"(falling back safely to default on engines without auto) and lets Assistant auto-approve low-risk internal reversible " +
 				"settings while keeping outward, irreversible, and credential confirmations. bypassPermissions (Full access) " +
 				"runs Agent file edits and commands without confirmation and enables autonomous Assistant orchestration while " +
 				"preserving all hard boundaries (passwords, login/2FA forms, physical locks, read-only tasks, guest/inbox/taint " +
 				"isolation, and anti-self-escalation). Escalating to bypassPermissions always requires explicit owner confirmation",
-			Value: "default, auto, or bypassPermissions (legacy modes acceptEdits, plan, guided, model_led normalize to default; autonomous normalizes to bypassPermissions)",
+			Value: "default, acceptEdits, auto, or bypassPermissions (legacy values plan, guided, model_led normalize to default; autonomous normalizes to bypassPermissions)",
 		},
 		"assistant.orchestration_policy": {
 			Title: "Task orchestration policy",
@@ -597,6 +599,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Title: "Task workspace preference",
 			About: "prefer-existing (default) reuses a free task directory. prefer-new isolates writable Git tasks. Read-only tasks use their original directory. Busy Git directories use a new workspace. Explicit choices take precedence. New workspaces follow naming rules on supported computers",
 			Value: "prefer-existing or prefer-new",
+		},
+		"assistant.agent_reply_wake_default": {
+			Title: "Wake Persona after Agent replies",
+			About: "What happens after Persona (the main chat or a direction lead) sends a follow-up message to an Agent working on a task Persona supervises and the send does not choose reply_wake. immediate (default) wakes Persona as soon as the ordinary reply batch settles, as before. deferred merges replies for the same task into one wake after a fixed 600-second window, reducing model runs; a reply may arrive up to that window later. none keeps the ordinary reply out of any wake and the sender can read it later in the Agent conversation. Explicit reply_wake always wins, and completion, review, failure, blocked, question, ask, decision, needs-you, interrupted and offline outcomes still wake Persona immediately. Handoff sends stay immediate. The policy is fixed when each send is made; changing this setting does not change already-queued waits.",
+			Value: `"immediate", "deferred" or "none" (default "immediate")`,
 		},
 		"assistant.recording_audio_days": {
 			Title: "Keep recording audio",
@@ -1537,6 +1544,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.autopull_replenish_idle_directions":  "title_autopull_replenish_idle_directions",
 	"assistant.prioritize_owner_requests":           "title_prioritize_owner_requests",
 	"assistant.task_workspace_preference":           "title_task_workspace_preference",
+	"assistant.agent_reply_wake_default":            "title_agent_reply_wake_default",
 	modapi.OwnerWordsTriageEnabledKey:               "owner_words_triage_title",
 	"assistant.start_requested_tasks":               "title_start_requested_tasks",
 	"assistant.launcher":                            "title_launcher",

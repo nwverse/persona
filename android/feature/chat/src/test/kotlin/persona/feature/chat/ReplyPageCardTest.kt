@@ -1,7 +1,10 @@
 package persona.feature.chat
 
+import android.app.Application
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.test.core.app.ApplicationProvider
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -28,21 +31,25 @@ import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
+import androidx.core.content.IntentCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import persona.core.contracts.Item
@@ -198,6 +205,79 @@ class ReplyPageCardTest {
         val untitled = page.copy(id = "a1#2", visualization = Visualization("errors.html"))
         assertEquals("[Latency by region]\n[errors.html]", pageNames(reply, listOf(reply, page, untitled, other)) { "[$it]" })
         assertEquals("", pageNames(reply.copy(seq = 9), listOf(page)) { "[$it]" })
+    }
+
+    /** Copy in the long-press menu and in the bar below a reply, and a forward, name the pages after the words. */
+    @Test fun copiesAndForwardsNameThePages() {
+        val target = MessageTarget(reply.id, "Europe is slow.", user = false, starItem = reply)
+        val menu = MessageMenuState()
+        val rows = ChatRowActions(SessionKey("m", "s"), fullText = { "" }, openPath = null, photos = null, pictures = { emptyList() }, openImages = { _, _ -> },
+            menu = menu, retryLineId = null, onRetry = {}, items = { listOf(reply, page) })
+        var resources: android.content.res.Resources? = null
+        rule.setContent {
+            resources = androidx.compose.ui.platform.LocalResources.current
+            PersonaTheme {
+                CompositionLocalProvider(LocalChatRowActions provides rows) {
+                    ReplyActionFooter(reply, target, streaming = false, usage = null)
+                    MessageMenuSheet(menu, writes = true, onQuote = {}, onEdit = {}, onContext = {}, onForward = null, onNotice = {})
+                }
+            }
+        }
+        val clipboard = ApplicationProvider.getApplicationContext<android.content.Context>().getSystemService(android.content.ClipboardManager::class.java)
+        val copied = { clipboard.primaryClip?.getItemAt(0)?.text?.toString() }
+        rule.onNodeWithTag("reply-action-${reply.id}-copy").performClick()
+        rule.runOnIdle { assertEquals("Europe is slow.\n\n[Page: Latency by region]", copied()); clipboard.clearPrimaryClip() }
+        rule.runOnIdle { menu.actionRows!!(target).first { it.first == MessageAction.Copy }.second.onClick() }
+        rule.runOnIdle { assertEquals("Europe is slow.\n\n[Page: Latency by region]", copied()) }
+        assertEquals("**Slow.**\n\n[Page: Latency by region]", withPageNames("**Slow.**\n", reply, listOf(reply, page), resources!!))
+        assertEquals("Plain. ", withPageNames("Plain. ", reply, listOf(reply), resources!!))
+    }
+
+    /** Only trailing space leaves the words; leading indentation stays, and a reply with no words gives the names alone. */
+    @Test fun withPageNamesKeepsLeadingSpacesAndHandlesNoWordsOrPages() {
+        val secondPage = page.copy(id = "a1#2", visualization = Visualization("errors.html"))
+        val res = ApplicationProvider.getApplicationContext<android.content.Context>().resources
+        assertEquals("    val x = 1\n\n[Page: Latency by region]", withPageNames("    val x = 1\n", reply, listOf(reply, page), res))
+        assertEquals("  - outer\n    - inner\n\n[Page: Latency by region]\n[Page: errors.html]",
+            withPageNames("  - outer\n    - inner  \n", reply, listOf(reply, page, secondPage), res))
+        assertEquals("[Page: Latency by region]\n[Page: errors.html]", withPageNames("", reply, listOf(reply, page, secondPage), res))
+        assertEquals("[Page: Latency by region]", withPageNames("   \n  ", reply, listOf(reply, page), res))
+        assertEquals("  Plain. ", withPageNames("  Plain. ", reply, listOf(reply), res))
+        assertEquals("", withPageNames("", reply, listOf(reply), res))
+    }
+
+    /** Share Text on the message picture page sends the words with the reply's pages, while the picture keeps only the words. */
+    @Test fun shareTextOnThePicturePageNamesThePagesAndLeavesThePictureAlone() {
+        val secondPage = page.copy(id = "a1#2", visualization = Visualization("errors.html"))
+        val target = MessageTarget(reply.id, "Europe is slow.", user = false, starItem = reply)
+        val source = ShareCardSource("Claude", null, "persona › release")
+        val menu = MessageMenuState()
+        val rows = ChatRowActions(SessionKey("m", "s"), fullText = { "" }, openPath = null, photos = null, pictures = { emptyList() }, openImages = { _, _ -> },
+            menu = menu, retryLineId = null, onRetry = {}, items = { listOf(reply, page, secondPage) })
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        rule.setContent {
+            PersonaTheme {
+                CompositionLocalProvider(LocalChatRowActions provides rows) {
+                    MessageMenuSheet(menu, writes = true, onQuote = {}, onEdit = {}, onContext = {}, onForward = null, onNotice = {}, share = source)
+                }
+            }
+        }
+        rule.runOnIdle { menu.actionRows!!(target).first { it.first == MessageAction.Share }.second.onClick() }
+        rule.waitUntil(5_000) { rule.onAllNodesWithTag("share-card").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("Europe is slow.").assertExists()
+        rule.onNodeWithText("Latency by region", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("errors.html", substring = true).assertDoesNotExist()
+
+        rule.onNodeWithContentDescription(app.getString(R.string.chat_share_card_share_text)).performClick()
+        rule.waitForIdle()
+        val chooser = shadowOf(app).nextStartedActivity
+        assertNotNull("Share Text must start a share chooser", chooser)
+        assertEquals(Intent.ACTION_CHOOSER, chooser.action)
+        val send = IntentCompat.getParcelableExtra(chooser, Intent.EXTRA_INTENT, Intent::class.java)
+        assertNotNull("Chooser must wrap an ACTION_SEND intent", send)
+        assertEquals(Intent.ACTION_SEND, send!!.action)
+        assertEquals("text/plain", send.type)
+        assertEquals("Europe is slow.\n\n[Page: Latency by region]\n[Page: errors.html]", send.getStringExtra(Intent.EXTRA_TEXT))
     }
 
     /**

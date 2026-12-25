@@ -476,9 +476,8 @@ func TestProxyProtocolPublicMemberForwarding(t *testing.T) {
 	}
 	member := newPublicTestHub(t)
 	centerID := center.hubID()
-	member.mesh.running = true
-	member.mesh.group = meshGroup{Center: centerID}
-	member.mesh.links = map[string]*peerLink{centerID: {Ctx: t.Context(), Proxy: linkProxy}}
+	member.peerComponent().SetRunningGroup(true, meshGroup{Center: centerID})
+	member.peerComponent().SetLink(centerID, &peerLink{Ctx: t.Context(), Proxy: linkProxy})
 	member.mesh.view.Store(&meshView{self: member.hubID(), hubs: map[string]*viewHub{centerID: {reachable: true, next: centerID}}})
 	r := httptest.NewRequest(http.MethodGet, "https://example.com/api/v1/machines", nil)
 	r.RemoteAddr = net.JoinHostPort(clientIP, "50000")

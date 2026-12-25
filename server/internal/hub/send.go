@@ -274,7 +274,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	}
 	indirect := viaMarked(p["via"]) // Siri or the share sheet: delivered, but not the owner's own input (project review, user_spoke)
 	if !terminal && !indirect && (isText && strings.TrimSpace(text) != "" || p["images"] != nil) {
-		r = h.sharing().CaptureHumanSubmission(r, text)
+		r = h.captureHumanSubmission(r, text)
 	}
 	stripReservedSendFields(p)
 	var start freshStart
@@ -367,7 +367,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		if p["steer"] == false {
 			p["interject_background"] = false
 		}
-		asSent = clientop.KeepableMessage(p)
+		asSent = clientop.KeepableMessage(r.Context(), p, personSent(r.Context()))
 		sendCtx := r.Context()
 		if !h.isMember() && !strict && !answerOnly(r) && !indirect && personSent(sendCtx) && !legacyAppOwner(sendCtx) && clientMsgID != "" {
 			if caller := devicewire.CallerOf(sendCtx); caller.Kind == devicewire.CallerKindDevice &&
@@ -431,7 +431,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		}
 		// Only what a person's own app sent: scripts and Persona's own commands hold the hub's token.
 		if !strict && !indirect && todoID == "" && personSent(r.Context()) {
-			p["recover_owner_input"] = true
+			clientop.RecoverOwnerInput(p, asSent)
 		}
 	} else if l, _ := p["launcher"].(string); l == "" && known && clientop.ResumesWithoutLauncher(s) {
 		h.applyResumeLauncher(r.Context(), expectedOwner, m, sid, p) // the manager's (agents_link.go)

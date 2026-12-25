@@ -20,6 +20,8 @@ package kb
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"strconv"
@@ -101,6 +103,30 @@ func kbdocLegacyFailure(sentinel error) error {
 	return &kbdocLegacyError{ke: ke, sentinel: sentinel}
 }
 
+func readKBDocAssetLocked(st *Store, rid, assetID string) (mime string, data []byte, ok bool, err error) {
+	manifest, err := readAssetManifestLocked(st, rid)
+	if err != nil {
+		return "", nil, false, err
+	}
+	rec, exists := manifest.Assets[assetID]
+	if !exists {
+		return "", nil, false, nil
+	}
+	raw, err := os.ReadFile(kbdocBlobPath(st, rid, rec.Blob))
+	if os.IsNotExist(err) {
+		return "", nil, false, nil
+	}
+	if err != nil {
+		return "", nil, false, err
+	}
+	return rec.MIME, raw, true, nil
+}
+
+func artifactKBDocAssetID(id string) string {
+	sum := sha256.Sum256([]byte("artifact:" + id))
+	return "dw-art-" + hex.EncodeToString(sum[:])[:40]
+}
+
 // readLegacyMediaLocked resolves one legacy media number to its mime, full bytes
 // and book revision. The caller holds st.recFilesMu for reading. It returns the
 // bare historical sentinels; callers that speak the old MeetingStore contract
@@ -119,6 +145,18 @@ func readLegacyMediaLocked(st *Store, rid, kind string, n int) (mime string, dat
 		p := b.Photos[i]
 		raw, err := os.ReadFile(st.path(KindRecording, rid, photosDir, p.FileName()))
 		if os.IsNotExist(err) {
+			if p.ID != "" {
+				amime, adata, found, aerr := readKBDocAssetLocked(st, rid, "dw-photo-"+string(p.ID))
+				if aerr != nil {
+					return "", nil, 0, aerr
+				}
+				if found {
+					if amime == "" {
+						amime = p.Mime
+					}
+					return amime, adata, b.Rev, nil
+				}
+			}
 			return "", nil, 0, ErrPhotoNotFound
 		}
 		if err != nil {
@@ -141,6 +179,18 @@ func readLegacyMediaLocked(st *Store, rid, kind string, n int) (mime string, dat
 		}
 		raw, err := os.ReadFile(st.path(KindRecording, rid, photosDir, name))
 		if os.IsNotExist(err) {
+			if a.ID != "" {
+				amime, adata, found, aerr := readKBDocAssetLocked(st, rid, artifactKBDocAssetID(string(a.ID)))
+				if aerr != nil {
+					return "", nil, 0, aerr
+				}
+				if found {
+					if amime == "" {
+						amime = a.Mime
+					}
+					return amime, adata, b.Rev, nil
+				}
+			}
 			return "", nil, 0, ErrArtifactNotFound
 		}
 		if err != nil {

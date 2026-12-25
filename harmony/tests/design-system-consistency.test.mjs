@@ -110,6 +110,10 @@ test('normalized surfaces and PhoneStyle contain zero hardcoded hex color litera
     'components/KnowledgeWorkspacePage.ets',
     'components/InboxWorkspacePage.ets',
     'components/HealthWorkspacePage.ets',
+    'components/health/HealthKitSyncCard.ets',
+    'components/health/HealthReadOnlyHistorySection.ets',
+    'components/health/HealthRoutePage.ets',
+    'components/health/HealthSyncSettingsCard.ets',
     'components/HealthToday.ets',
     'components/HealthConversationHistory.ets',
     'components/TokenUsageSheet.ets',
@@ -446,11 +450,18 @@ test('Wave 12: Widget card, HealthKit sync, Continuation, and Drag-Drop wiring f
   assert.doesNotMatch(card, /#[0-9A-Fa-f]{6,8}\b/);
   assert.doesNotMatch(card, /ClientModel|UIAbility/);
 
+  const healthSyncCard = readEts('components/health/HealthKitSyncCard.ets');
+  assert.match(healthSyncCard, /isDemoSession\(\)/);
+  assert.match(healthSyncCard, /Tokens\.controlBar/);
+  assert.match(healthSyncCard, /health\.kit\.sync\.toggle/);
+  assert.match(healthSyncCard, /health\.kit\.sync\.now/);
+  const healthShortcut = readEts('components/health/HealthSyncSettingsCard.ets');
+  assert.match(healthShortcut, /health\.kit\.sync\.settings/);
+  assert.match(readEts('components/PhoneSettingsDevicePages.ets'), /HealthKitSyncCard\(/);
+  assert.match(readEts('components/DevicePage.ets'), /HealthKitSyncCard\(/);
   const healthPage = readEts('components/HealthWorkspacePage.ets');
   assert.match(healthPage, /isDemoSession\(\)/);
-  assert.match(healthPage, /Tokens\.controlBar/);
-  assert.match(healthPage, /health\.kit\.sync\.toggle/);
-  assert.match(healthPage, /health\.kit\.sync\.now/);
+  assert.match(healthPage, /HealthSyncSettingsCard\(/);
 
   const conv = readEts('components/Conversation.ets');
   const convControllers = readEts('components/ConversationControllers.ets');

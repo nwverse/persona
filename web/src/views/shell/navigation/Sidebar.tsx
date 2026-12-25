@@ -104,7 +104,7 @@ import { useSidewaysRow } from "../../../ui/use-sideways-row";
 import { FoldScope, LocateGeneration, useFolded } from "../../../lib/use-folded";
 import { AGENTS_FOLD, chooseAgentGrouping, leaveHighlights, onGrouping, pagedAgentList, setWorkspaceTree } from "../../../lib/sidebar-api";
 import { parseSessionRowKey, sessionRowKey } from "../../../lib/child-sessions";
-import { SidebarLocateContext, useSidebarLocate, useSidebarLocateContext } from "../../../lib/sidebar-locate";
+import { resolveAgentsLocateMiss, SidebarLocateContext, useSidebarLocate, useSidebarLocateContext } from "../../../lib/sidebar-locate";
 import { CODE_PROJECTS_GROUPING, setCodeProjectsView, useCodeProjectsEnabled, useCodeProjectsView } from "../../../lib/code-projects-preferences";
 import { projectConversations } from "../../../lib/sidebar-code-projects";
 import { jumpHint, useBindings } from "../../../lib/shortcuts";
@@ -738,15 +738,21 @@ function SidebarDefault({ route, onSearch: rawOnSearch, onNewAgent, onNavigate, 
   const arrange = canArrangeRecent || dropsInGroups ? { onPointerDown: arrangeDown, onPointerEnter: preloadHoldArrange } : {};
 
   const mainChat = { active: activeKey === "persona", go, main: assistant?.main ? (conversationOf(assistant.main) ?? mainConversation) : mainConversation, chord: bindings.persona, waiting: mainWaiting.count, badge: mainCounts.needs_you, background: conversationTreeEnabled ? mainCounts : undefined, onMenu: onMainMenu, reg };
-  // If an explicit locate targets a BotMux-hidden Agent while showPending is active, report filter-hidden without leaving Pending.
+  // If an explicit locate targets a BotMux-hidden Agent while showPending is active, report filter-hidden without leaving Pending;
+  // when no Agents block is mounted to host the chat's own row, report missing so Locate can fall back to Bots (#41581).
+  const agentsBlockMounted = active && agentsPlacement.showSection && !showPending && !agentsPageInDrawer;
   useEffect(() => {
     const req = locate.request;
-    if (!showPending || !req?.session) return;
+    if (!req?.session || agentsBlockMounted) return;
     const target = getSession(req.session.machineId, req.session.sessionId);
-    if (botmuxHiddenForLocate && target && isBotmux(target)) {
+    if (showPending && botmuxHiddenForLocate && target && isBotmux(target)) {
       locate.contextValue.report(req.id, "hidden-by-filter");
+      return;
     }
-  }, [showPending, locate.request, locate.contextValue, botmuxHiddenForLocate]);
+    if (!agentsPlacement.showSection || agentsPageInDrawer || (showPending && !codeProjectsLabs)) {
+      locate.contextValue.report(req.id, "missing");
+    }
+  }, [agentsBlockMounted, showPending, codeProjectsLabs, agentsPageInDrawer, agentsPlacement.showSection, locate.request, locate.contextValue, botmuxHiddenForLocate]);
   return (
     <LocateGeneration.Provider value={locate.locateGen}>
     <SidebarLocateContext.Provider value={locate.contextValue}>
@@ -1478,10 +1484,13 @@ function HighlightsAgentsBlock({
   const botmuxHidden = useBotmuxHidden();
   const locateSession = locateReq?.session ? getSession(locateReq.session.machineId, locateReq.session.sessionId) : undefined;
   const hiddenByFilter = Boolean(locateReq?.session && botmuxHidden && locateSession && isBotmux(locateSession));
+  const hiddenByDir = Boolean(locateReq?.session && locateSession && (locateSession.hidden_by_directory || locateSession.hidden_in_agents || locateSession.archived));
   useEffect(() => {
-    if (locateReq?.session && hiddenByFilter) locateCtx.report(locateReq.id, "hidden-by-filter");
-  }, [locateReq, hiddenByFilter, locateCtx]);
-  const [blockFolded, toggleBlock] = useFolded("agents", false, { all: false, holds: dimFilters.query.trim() !== "" || (Boolean(locateReq?.session) && !hiddenByFilter) });
+    if (!locateReq?.session) return;
+    if (hiddenByFilter) locateCtx.report(locateReq.id, "hidden-by-filter");
+    else if (hiddenByDir) locateCtx.report(locateReq.id, "missing");
+  }, [locateReq, hiddenByFilter, hiddenByDir, locateCtx]);
+  const [blockFolded, toggleBlock] = useFolded("agents", false, { all: false, holds: dimFilters.query.trim() !== "" || (Boolean(locateReq?.session) && !hiddenByFilter && !hiddenByDir) });
   const folded = foldable && blockFolded;
   const ordinaryGroupings = useGroupings();
   const groupings = availableGroupings ?? ordinaryGroupings;
@@ -1791,6 +1800,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
   const quickHidden = Boolean(
     locateReq?.session && (
       (botmuxHidden && locateTarget && isBotmux(locateTarget))
+      || (locateTarget && (locateTarget.hidden_by_directory || locateTarget.hidden_in_agents || locateTarget.archived))
       || (dimFilters.machines.length > 0 && !dimFilters.machines.includes(locateReq.session.machineId))
     ),
   );
@@ -2031,15 +2041,24 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
     }
     return false;
   }, [locateReq, launches, botmuxHidden, locateSession, dimFilters.machines, filter, pagedHeldRows, mutes, effectiveHideAgentIntroduced]);
-  useEffect(() => {
-    if (locateReq?.session && pagedHiddenByFilter) {
-      locateCtx.report(locateReq.id, "hidden-by-filter");
-    }
-  }, [locateReq, pagedHiddenByFilter, locateCtx]);
   const hasAnyPagedFilter = botmuxHidden || filter !== "all" || hasActiveDimensionFilters(dimFilters);
+  const pagedAbsent = Boolean(
+    locateReq?.session
+    && locateSession
+    && !launches.some((l) => l.machineId === locateReq.session!.machineId && l.id === locateReq.session!.sessionId)
+    && (locateSession.hidden_by_directory || locateSession.hidden_in_agents || locateSession.archived),
+  );
+  useEffect(() => {
+    if (!locateReq?.session) return;
+    if (pagedHiddenByFilter) {
+      locateCtx.report(locateReq.id, "hidden-by-filter");
+    } else if (pagedAbsent) {
+      locateCtx.report(locateReq.id, hasAnyPagedFilter ? "hidden-by-filter" : "missing");
+    }
+  }, [locateReq, pagedHiddenByFilter, pagedAbsent, hasAnyPagedFilter, locateCtx]);
   const onPagedLocateMiss = useCallback(() => {
     if (!locateReq?.session) return;
-    if (hasAnyPagedFilter) locateCtx.report(locateReq.id, "hidden-by-filter");
+    locateCtx.report(locateReq.id, hasAnyPagedFilter ? "hidden-by-filter" : "missing");
   }, [locateReq, hasAnyPagedFilter, locateCtx]);
   const openPagedSession = useMemo(() => {
     if (locateReq?.session) return locateSession;
@@ -2083,7 +2102,7 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
       {/* the fallback is as tall as the list's own first frame: its count's line, still empty, and the loading line */}
       <Suspense fallback={<><div className="py-2 text-xs">{"\u00a0"}</div><ListLoading /></>}><PagedSessionList root={runtimeAgents} path={RUNTIME_AGENTS_PATH} identity={runtimeIdentity} compare={runtimeOrder} removeIdentity={runtimeRemoval} parentOf={sideFold ? undefined : runtimeParentIdentity} excludeIdentities={inFlightLaunchIds} event="sessions_list" grouping={pagedGrouping}
         activeAt={runtimeActiveAt} needsYou={rowNeedsYou} isOpen={(s) => activeKey === rowKey(s)}
-        openSession={openPagedSession} locating={Boolean(locateReq?.session) && !pagedHiddenByFilter} onLocateMiss={onPagedLocateMiss}
+        openSession={openPagedSession} locating={Boolean(locateReq?.session) && !pagedHiddenByFilter && !pagedAbsent} onLocateMiss={onPagedLocateMiss}
         catalog={catalog} justFinished={justFinished} placeOf={runtimePlace} holdCounts={holdCounts} noteRows={noteHomeRows}
         machineOrder={machineOrder} label={(dimension, id) => dimension === "machine" ? machineWithHub(id, machines) : id}
         orderMark={(rows) => <SidebarOrderMark sessions={rows} />}
@@ -2216,6 +2235,7 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
   const quickHidden = Boolean(
     locateReq?.session && (
       (botmuxHidden && locateTarget && isBotmux(locateTarget))
+      || (locateTarget && (locateTarget.hidden_by_directory || locateTarget.hidden_in_agents || locateTarget.archived))
       || (dimFilters.machines.length > 0 && !dimFilters.machines.includes(locateReq.session.machineId))
     ),
   );
@@ -2613,26 +2633,29 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     if (!locateReq?.session) return;
     const { machineId, sessionId } = locateReq.session;
     const match = (s: Session) => s.machine_id === machineId && s.session_id === sessionId;
+    const inLaunches = launches.some((l) => l.machineId === machineId && l.id === sessionId);
     const inMachineTab = shownGrouping !== "machine" || !machineTab || machineId === machineTab;
     const inVisible = inMachineTab && (
       pinnedAgents.some(match)
       || unpinned.some(match)
       || recent.some(match)
-      || launches.some((l) => l.machineId === machineId && l.id === sessionId)
+      || inLaunches
     );
     if (inVisible) return;
     const target = getSession(machineId, sessionId) ?? every.find(match);
-    if (botmuxHidden && target && isBotmux(target)) {
-      locateCtx.report(locateReq.id, "hidden-by-filter");
-      return;
-    }
-    if (!loaded && !snapshot) return;
-    if (listNote) return;
-    const anyFilter = botmuxHidden || dimActive || filter !== "all" || (shownGrouping === "machine" && Boolean(machineTab));
-    if (anyFilter || all.some(match) || every.some(match)) {
-      locateCtx.report(locateReq.id, "hidden-by-filter");
-    }
-  }, [locateReq, locateCtx, shownGrouping, machineTab, pinnedAgents, unpinned, recent, launches, every, all, botmuxHidden, loaded, snapshot, listNote, dimActive, filter, effectiveHideAgentIntroduced]);
+    const status = resolveAgentsLocateMiss({
+      target,
+      botmuxExcluded: Boolean(botmuxHidden && target && isBotmux(target)),
+      machineExcluded: dimFilters.machines.length > 0 && !dimFilters.machines.includes(machineId) && !inLaunches,
+      anyFilter: botmuxHidden || dimActive || filter !== "all" || (shownGrouping === "machine" && Boolean(machineTab)),
+      inRoster: all.some(match) || every.some(match),
+      loaded,
+      fromSnapshot: Boolean(snapshot),
+      listFailed: hubUnreachable || (!loaded && Boolean(listError)) || (shownGrouping === "repo" && !chatList && Boolean(agentRepos.error)),
+      listPending: Boolean(listNote),
+    });
+    if (status) locateCtx.report(locateReq.id, status);
+  }, [locateReq, locateCtx, shownGrouping, machineTab, pinnedAgents, unpinned, recent, launches, every, all, botmuxHidden, loaded, snapshot, listNote, listError, hubUnreachable, chatList, agentRepos.error, dimActive, dimFilters.machines, filter]);
   // the computers whose My terminals the list draws as a group of Agents (By space, By machine): their shells go there
   const drawnMachines = shownGrouping === "machine" ? (tabMachine ? [tabMachine] : machineTree) : [];
   const homeHeld = new Set(

@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -22,12 +21,12 @@ type c5dRoomFake struct {
 	lastSeq int
 	sendErr error
 	sends   int
-	origins map[string]recordinghost.Origin
+	origins map[string]recordingwire.ConversationOrigin
 }
 
 func (f *c5dRoomFake) MainSession(context.Context) (string, string) { return "m1", "main" }
 func (f *c5dRoomFake) SameMachine(a, b string) bool                 { return a == b }
-func (f *c5dRoomFake) ConversationOrigins() (map[string]recordinghost.Origin, bool) {
+func (f *c5dRoomFake) ConversationOrigins() (map[string]recordingwire.ConversationOrigin, bool) {
 	return f.origins, true
 }
 func (f *c5dRoomFake) SendParams(_ context.Context, p assistantwire.SendParams) (map[string]any, error) {
@@ -87,7 +86,7 @@ func newC5dRoomHarness(t *testing.T, items ...proto.Item) *c5dRoomHarness {
 	fake := &c5dRoomFake{
 		row:     proto.Session{UpdatedAt: time.Now().Add(time.Second)},
 		lastSeq: 10,
-		origins: map[string]recordinghost.Origin{
+		origins: map[string]recordingwire.ConversationOrigin{
 			"room-1": {Origin: c5c2OriginMeeting, Ref: "rec-1", Machine: "m1"},
 		},
 	}

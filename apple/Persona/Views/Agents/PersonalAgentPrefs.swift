@@ -90,10 +90,12 @@ nonisolated struct PersonalAgentGroup: Identifiable, Hashable, Sendable {
 }
 
 nonisolated enum PersonalAgentArrange {
-    /// A provider's product name, the same on every client (the web's `PROVIDER_LABEL`); "Other" for none.
+    /// A provider's product name, the same on every client (the web's `PROVIDER_LABEL`); "Bot" for a computer's own bots
+    /// and "Other" for none.
     static func providerLabel(_ p: String) -> String {
-        ["grok_bot": "Grok Bot", "muse": "Muse", "muse2api": "Muse", "cue": "Cue", "dots": "Dots", "claude_duet": "Claude Duet",
-         "gemini_tasks": "Gemini", "gemini_app": "Gemini for Mac", "groq": "Groq"][p] ?? (p.isEmpty ? String(localized: "Other") : p)
+        if p == "bot" { return String(localized: "Bot") }
+        return ["grok_bot": "Grok Bot", "muse": "Muse", "muse2api": "Muse", "cue": "Cue", "dots": "Dots", "claude_duet": "Claude Duet",
+                "gemini_tasks": "Gemini", "gemini_app": "Gemini for Mac", "groq": "Groq"][p] ?? (p.isEmpty ? String(localized: "Other") : p)
     }
 
     /// The mark of a provider that is its product's own agent (the web's `PROVIDER_MARK`, #31778), nil for any other:

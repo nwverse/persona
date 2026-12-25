@@ -14,6 +14,7 @@ import { sessionTitle } from "../../../lib/format";
 import { openAgent, openTask } from "../../../lib/handoff";
 import { navigate } from "../../../lib/router";
 import { interactionKicker } from "../../../lib/row-line";
+import { overlayAbove } from "../../../lib/overlay-open";
 import { moveDecisionFocus } from "../../assistant/decision-option-keys";
 import { focusOpenedPermission } from "../../chat/permission-action-keys";
 import { EDITABLE } from "../../../lib/shortcuts";
@@ -538,7 +539,8 @@ function useTrayDismiss(panel: React.RefObject<HTMLElement | null>, close: () =>
     if (!section || !root) return;
     const dock = root.closest("[data-chat-dock-above]");
     const pane = root.closest("[data-chat-pane]");
-    const overlaid = () => document.querySelector(":is([role=dialog],[role=menu],[role=alertdialog]):not(:is([data-closing],[inert],[hidden],.hidden),:is([data-closing],[inert],[hidden],.hidden) *)");
+    // A dialog/menu above this tray blocks its dismissal; the narrow side panel hosting the tray does not.
+    const overlaid = () => overlayAbove(section);
     const editing = () => section.querySelector(`[data-needs-open] :is(${EDITABLE}):focus-within, [data-needs-open] [data-pending-card] :is(:checked,[aria-pressed=true])`) ||
       Array.from(section.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("[data-needs-open] :is(textarea,input:not([type=radio],[type=checkbox],[type=button]),[contenteditable=true])"))
         .some((el) => el.value ?? el.textContent);

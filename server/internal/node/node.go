@@ -35,6 +35,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -142,7 +144,7 @@ type Node struct {
 	// closeoutBriefs: what the manager said to tell each starting session of the closeout's form (closeout_start.go).
 	closeoutBriefs closeoutBriefs
 	// desktopSeen: when someone was found attending a session in Claude's desktop app (claudedesktop_unread.go).
-	desktopSeen desktopSeenStore
+	desktopSeen desktop.SeenStore
 
 	// boot: when this node and, when known, its computer started (zero in unit tests without node.New).
 	boot struct{ node, host time.Time }
@@ -874,7 +876,7 @@ func (n *Node) prepareAgentFiles() {
 func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *localServices) error {
 	ctx, cancel := context.WithCancel(tuisubmit.WithInputReportWake(ctx))
 	defer cancel()
-	n.serveCtx = ctx
+	n.serveCtx = hooks.WithNodeLife(ctx, ctx)
 	defer n.releaseReadonlyReports() // standalone ends grants; resident shares them through carry
 	if n.keeper() != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
@@ -989,7 +991,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	if local == nil {
 		startLocalSession()
 	} else {
-		retire := local.hooks.activate(ctx, n, startLocalSession)
+		retire := local.hooks.activate(n.serveCtx, n, startLocalSession)
 		defer retire()
 	}
 	if detachRuntime != nil {
@@ -1139,6 +1141,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		OlderStarts   []string                  `json:"older_persona_starts"`
 		AgyIdleQuotas *devicewire.AgyIdleQuotas `json:"agy_idle_quotas"`
 		StopLoss      *proto.StopLossSnapshot   `json:"stop_loss"`
+		KeepsRewinds  bool                      `json:"keeps_rewinds"`
 	}
 	if err := n.peer.Call(loadCtx, "state.load", map[string]any{"agy_idle_quotas": true}, &res); err != nil {
 		n.logger.Printf("load state from hub: %v", err)
@@ -1175,6 +1178,9 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	n.mu.Unlock()
 	n.cursor.roots.SetAuthorityReady(true)
 	n.cursor.roots.Restore(n.cursorBridgeHost())
+	if n.execution().NoteKeepsRewinds(res.KeepsRewinds) {
+		n.notifySessionsSoon()
+	}
 	return true
 }
 
@@ -1572,8 +1578,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 
 		// Interactive: assistant.send, session.send and assistant.warm run Claude as interactive Claude Code
 		// (assistant_tui.go).
-		Interactive       bool `json:"claude_interactive"`
-		RecoverOwnerInput bool `json:"recover_owner_input"`
+		Interactive       bool      `json:"claude_interactive"`
+		RecoverOwnerInput bool      `json:"recover_owner_input"`
+		HubInputAt        time.Time `json:"hub_input_at"`
 		// TUISubmitConfirm is the manager's tui_submit_confirm value for the interactive bridge.
 		TUISubmitConfirm *bool `json:"tui_submit_confirm"`
 
@@ -1751,7 +1758,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	}
 	if method == "assistant.send" || sessionSend {
 		clientMsgID := p.ClientMsgID
-		if isSyntheticSegmentMsgID(clientMsgID) {
+		if nodeassistant.IsSyntheticSegmentMsgID(clientMsgID) {
 			clientMsgID = ""
 		}
 		source := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: p.Text, Source: p.MessageSource, ClientMsgID: clientMsgID})
@@ -3215,7 +3222,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return true
 			})
 		}
-		if !isSyntheticSegmentMsgID(opts.ClientMsgID) {
+		if !nodeassistant.IsSyntheticSegmentMsgID(opts.ClientMsgID) {
 			sctx = withClientMsgID(sctx, opts.ClientMsgID) // a runtime's message goes under it (assistant_runtime.go)
 		}
 		sctx = runtimeextras.WithAgyMigrateAuthMode(runtimeextras.WithOnceID(sctx, opts.OnceID), params)
@@ -3433,7 +3440,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if p.Steer != nil {
 			ctx = withRuntimeInterject(ctx, interject)
 		}
-		syntheticSegment := isSyntheticSegmentMsgID(opts.ClientMsgID)
+		syntheticSegment := nodeassistant.IsSyntheticSegmentMsgID(opts.ClientMsgID)
 		err := n.execution().Deliveries().OnceReplacing(opts.ClientMsgID, previous, func() error {
 			if retry != nil {
 				if clearTaint && n.awaitStateLoaded(ctx) == nil {
@@ -3461,6 +3468,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 						msgCtx = withClientMsgID(msgCtx, opts.ClientMsgID)
 						if p.RecoverOwnerInput && p.MessageSource == nil && opts.OnceID == "" {
 							msgCtx = context.WithValue(msgCtx, tuiOwnerInputKey{}, opts.ClientMsgID)
+							msgCtx = context.WithValue(msgCtx, tuiHubTimeKey{}, p.HubInputAt)
 						}
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into assistantSend.
@@ -3633,7 +3641,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"ok": err == nil, "restart_required": restart}, err
 	case "session.interrupt":
 		if n.isAssistantSession(p.SessionID) {
-			return ok(n.assistantInterrupt(p.SessionID))
+			return ok(n.assistantInterruptAt(p.SessionID, p.HubInputAt))
 		}
 		if _, live := n.agent(p.SessionID); !live {
 			// A claude outside Persona's panes (the desktop app's, another terminal's): through its inbox (claudebg.go).
@@ -4409,7 +4417,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		defer n.assistantState.assistantSkillsMu.Unlock()
 		if a.Space == nil {
 			if idx := a.ExtensionInstructionsIndex; idx != nil && len(idx.Guides) > 0 {
-				if err := syncExtensionGuideFiles(dir, idx.Guides); err != nil {
+				if err := nodeassistant.SyncExtensionGuideFiles(dir, idx.Guides); err != nil {
 					n.logger.Printf("assistant: extension guides fallback to inline: %v", err)
 				} else {
 					if idx.ClaudeMD != "" {
@@ -4426,7 +4434,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 						nonClaudeMD = a.NonClaude.Full
 					}
 				}
-			} else if err := syncExtensionGuideFiles(dir, nil); err != nil {
+			} else if err := nodeassistant.SyncExtensionGuideFiles(dir, nil); err != nil {
 				n.logger.Printf("assistant: cleanup extension guides: %v", err)
 			}
 		}
@@ -4496,31 +4504,31 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		// Keep the complete source beside compact instructions. A later per-send skill sync can revoke readiness;
 		// assistantRuntimeSkills restores these bytes instead of leaving a compact prompt with a personal guide.
-		mode := assistantInstructionModeFull
+		mode := nodeassistant.AssistantInstructionModeFull
 		if compactViews {
-			mode = assistantInstructionModeViews
+			mode = nodeassistant.AssistantInstructionModeViews
 		}
-		if err := writeIfChanged(filepath.Join(dir, assistantInstructionFallback), []byte(fullClaudeMD)); err != nil {
+		if err := nodeassistant.WriteIfChanged(filepath.Join(dir, nodeassistant.AssistantInstructionFallback), []byte(fullClaudeMD)); err != nil {
 			return nil, err
 		}
-		nonClaudeFallback := filepath.Join(dir, assistantNonClaudeFallback)
+		nonClaudeFallback := filepath.Join(dir, nodeassistant.AssistantNonClaudeFallback)
 		if fullNonClaudeMD != "" {
-			if err := writeIfChanged(nonClaudeFallback, []byte(fullNonClaudeMD)); err != nil {
+			if err := nodeassistant.WriteIfChanged(nonClaudeFallback, []byte(fullNonClaudeMD)); err != nil {
 				return nil, err
 			}
 		} else if err := os.Remove(nonClaudeFallback); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
-		if err := writeIfChanged(filepath.Join(dir, assistantInstructionMode), []byte(mode)); err != nil {
+		if err := nodeassistant.WriteIfChanged(filepath.Join(dir, nodeassistant.AssistantInstructionMode), []byte(mode)); err != nil {
 			return nil, err
 		}
-		if err := nodekit.WriteSupervisionReference(dir, a.PromptProfile, a.SupervisionReference, writeIfChanged); err != nil {
+		if err := nodekit.WriteSupervisionReference(dir, a.PromptProfile, a.SupervisionReference, nodeassistant.WriteIfChanged); err != nil {
 			if guidedReference == "" {
 				return nil, err
 			}
 			n.logf("assistant: guided supervision reference unavailable, keeping inline instructions: %v", err)
 		}
-		if err := writeAssistantInstructionFiles(dir, a.ClaudeMD, nonClaudeMD); err != nil {
+		if err := nodeassistant.WriteAssistantInstructionFiles(dir, a.ClaudeMD, nonClaudeMD); err != nil {
 			return nil, err
 		}
 		return map[string]any{"cwd": dir, "plugin_skills_need": need}, nil
@@ -4794,12 +4802,9 @@ func claudeProbe(ctx context.Context) (version string, missing bool) {
 		cmd := loginShell(c, localClaudeVersionCommand())
 		killGroupOnCancel(cmd) // and does not wait on for a child that keeps the output open
 		return cmd.Output()
-	}, claudeProbeResult)
+	}, claude.ProbeResult)
 }
 
-func claudeProbeResult(out []byte, err error, timedOut bool) (string, bool) {
-	return nodekit.ClaudeProbeResult(out, err, timedOut, func(lines []string, exit127 bool) string { return nodekit.MissingFrom("claude", lines, exit127) })
-}
 func parseClaudeVersion(out string) string { return nodekit.ParseClaudeVersion(out) }
 
 func (n *Node) sessionBoundaryConstraints(id string) *proto.BoundaryConstraints {

@@ -54,10 +54,6 @@ var assistantCall = map[string]bool{
 	"assistant.permissions.reset": true,
 }
 
-// gateToolTimeout bounds one run of a gated command as a runtime's tool (ol events waits at most 300 s by its own
-// flags).
-var gateToolTimeout = nodeassistant.GateToolTimeout
-
 // assistantRuntime is the runtime offering launcher as an assistant launcher (caps.assistant), nil when none does or
 // the login shell has a launcher of that name (except discovered agy account wrappers routed through isolated ACP channel
 // pools when an assistant-capable agy runtime is connected).
@@ -365,12 +361,12 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	revision := supportsPolicy && id != "" && known && roleKnown && prompts.SameRolePolicyRevision(st.SupervisionInstructions, policy, st.SupervisionRole, role)
 	revisionDeferred := false
 	if supportsPolicy && id != "" && known && st.SupervisionInstructions != policy && n.runtimeStatus(h, id) == proto.StatusWorking {
-		if !revision {
+		if !revision && !(roleKnown && policy != "" && nodeassistant.FirstRegistrationBaseline(st.SupervisionRole, st.SupervisionInstructions)) {
 			n.logf("assistant %s: refused a message: its task follow-up role changed (%q to %q) while the runtime works", short(id), st.SupervisionRole, role)
 			return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 		}
 		policy, revisionDeferred = st.SupervisionInstructions, true
-		n.logf("assistant %s: supervision policy text revised for the same role (%s) while the runtime works: the message goes in on the current text, the new text with the first message once idle", short(id), role)
+		n.logf("assistant %s: %s", short(id), nodeassistant.DeferredPolicyNotice(revision, role))
 	}
 	if !supportsPolicy {
 		style = "" // a runtime without a policy channel has nowhere to keep a card: dropped, never refused
@@ -393,11 +389,11 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if promptUnsupported {
 		return "", refusal(assistantwire.CodeSystemPromptRuntime, "this runtime does not support custom router system_prompt", nil)
 	}
-	system := joinInstructionRemainderAndPolicy(joinInstructionRemainderAndPolicy(policy, style), customPrompt)
+	system := nodeassistant.JoinInstructionRemainderAndPolicy(nodeassistant.JoinInstructionRemainderAndPolicy(policy, style), customPrompt)
 	// A runtime that rotates (caps.supervision_policy_rotates) starts a new native session for this input when the
 	// text it is sent differs from the text the conversation runs on: the runtime compares the same two strings.
 	rotates := runtimePolicyRotates(h.supervisionPolicyRotates(), supportsPolicy && !noOwnerData && id != "" && known, system,
-		joinInstructionRemainderAndPolicy(joinInstructionRemainderAndPolicy(st.SupervisionInstructions, st.StyleInstructions), st.SystemPrompt))
+		nodeassistant.JoinInstructionRemainderAndPolicy(nodeassistant.JoinInstructionRemainderAndPolicy(st.SupervisionInstructions, st.StyleInstructions), st.SystemPrompt))
 	originChanged := !noOwnerData && !startedNew && ((known && assistantOriginToolPolicy(st.Origin) != assistantOriginToolPolicy(origin)) || (!known && origin == originInbox))
 	if originChanged {
 		if status := n.runtimeStatus(h, id); status == proto.StatusWorking || status == proto.StatusBlocked {
@@ -463,7 +459,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		main = st.IsMain
 	}
 	main = main && !noOwnerData && origin != originInbox
-	system = joinInstructionRemainderAndPolicy(joinInstructionRemainderAndPolicy(runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, n.preparedPrompt(cwd).guidedReference, role, policy), style), customPrompt)
+	system = nodeassistant.JoinInstructionRemainderAndPolicy(nodeassistant.JoinInstructionRemainderAndPolicy(runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, n.preparedPrompt(cwd).guidedReference, role, policy), style), customPrompt)
 	writeProfile, boundaryErr := n.runtimeWriteBoundary(ctx, h, cwd, main)
 	if boundaryErr != nil {
 		return "", boundaryErr
@@ -801,11 +797,11 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		// Antigravity loads .agents/rules on every turn. Other generic runtimes have no verified native
 		// rule-directory contract, so carry the exact split remainder alongside their bounded AGENTS.md.
 		if h.agent() != "agy" {
-			remainder, err := assistantInstructionRemainder(cwd, h.agent() != "claude")
+			remainder, err := nodeassistant.AssistantInstructionRemainder(cwd, h.agent() != "claude")
 			if err != nil {
 				return "", err
 			}
-			live = joinInstructionRemainderAndPolicy(prompts.RenderRuntimeInstructionRemainder(remainder), live)
+			live = nodeassistant.JoinInstructionRemainderAndPolicy(prompts.RenderRuntimeInstructionRemainder(remainder), live)
 		}
 		if !noOwnerData && st.AwaitingFirstMessage {
 			memoryTools := h.remoteAgent() && origin != originInbox && n.guestOf(id) == nil && !visitor && cwd != "" && identity.IsAssistantDir(filepath.Clean(cwd))
@@ -932,7 +928,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		// The runtime still works although its row did not say so (it refuses a policy change until its turn ends, and
 		// nothing was typed): the message goes in on the policy and card it runs, as above.
 		policy, style, customPrompt, revisionDeferred = st.SupervisionInstructions, st.StyleInstructions, st.SystemPrompt, true
-		params["supervision_instructions"] = joinInstructionRemainderAndPolicy(joinInstructionRemainderAndPolicy(runtimeextras.RuntimeMainPolicy(main && isAgy, n.preparedPrompt(cwd).guidedReference, role, policy), style), customPrompt)
+		params["supervision_instructions"] = nodeassistant.JoinInstructionRemainderAndPolicy(nodeassistant.JoinInstructionRemainderAndPolicy(runtimeextras.RuntimeMainPolicy(main && isAgy, n.preparedPrompt(cwd).guidedReference, role, policy), style), customPrompt)
 		n.logf("assistant %s: the runtime refused a revised supervision policy text for the same role (%s) while it works: sent again on the current text", short(id), role)
 		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 		err = telemetry.NodeSendOf(ctx).Runtime(&said, func() error { return h.peer.Call(rctx, "session.send", params, &said) })
@@ -1283,27 +1279,6 @@ func (n *Node) assistantGateTool(ctx context.Context, g *proto.CommandGate, sess
 	return nodeassistant.AssistantGateTool(ctx, w123GateDeps{n}, g, session, raw)
 }
 
-// gateToolDenyResult maps a non-allow larkCheckOutcome to an MCP tool result, keeping detached pending cards as
-// non-error WaitingText/ClarifyingText, preserving owner deny notes, and avoiding misleading retry prompts on dismiss.
-func gateToolDenyResult(out larkCheckOutcome) proto.ToolResult {
-	return nodeassistant.GateToolDenyResult(w123LarkGateOutcome(out))
-}
-
-// gateOutputCap is how much of a gated command's output goes back to the assistant; gateOutputNotice follows it when
-// there was more.
-const gateOutputCap = nodeassistant.GateOutputCap
-
-const gateOutputNotice = nodeassistant.GateOutputNotice
-
-// runGateScript runs a gated command's skill script with bash in cwd and returns its combined output as the tool's
-// result: an error result when it exits non-zero (with its output) or cannot run. The script runs in a process group of
-// its own (killGroupOnCancel): at ctx's end the whole group is killed, and a child that still holds the output pipe
-// (sleep 300 &) no longer keeps the call waiting past WaitDelay. On Unix the group is also stopped once the script has
-// exited, so what it left running does not outlive the call. Only the first gateOutputCap bytes are kept in memory.
-func runGateScript(ctx context.Context, name, script string, args []string, cwd string, env []string) proto.ToolResult {
-	return nodeassistant.RunGateScript(ctx, w123GateScriptDeps{}, name, script, args, cwd, env)
-}
-
 // cappedBuffer keeps the first max bytes written to it and counts the rest without holding them.
 type cappedBuffer struct {
 	buf     []byte
@@ -1416,17 +1391,4 @@ func (d w123GateDeps) RandHex(n int) string { return randHex(n) }
 func w123LarkGateOutcome(out larkCheckOutcome) nodeassistant.LarkGateOutcome {
 	return nodeassistant.NewLarkGateOutcome(out.decision, out.reason, out.userNote,
 		out.editedText, out.editedFrom, out.card, out.pending, out.dismiss, out.userDenied)
-}
-
-// w123GateScriptDeps is the Node-less process preparation the root
-// runGateScript wrapper passes to the extracted script runner.
-type w123GateScriptDeps struct{}
-
-func (w123GateScriptDeps) BaseEnv() []string {
-	return withoutEnv(os.Environ(), []string{categoriesEnv})
-}
-
-func (w123GateScriptDeps) PrepareCommand(cmd *exec.Cmd) {
-	killGroupOnCancel(cmd)
-	osproc.MSYSCmdLine(cmd)
 }

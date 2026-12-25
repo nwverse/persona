@@ -223,6 +223,13 @@ func TestCodexUsageRefreshPrefersAccountBoundWindowsAndFallsBackBySource(t *test
 	if account := current(); account.ReadingSource != "" || account.AccountKey != "" || account.Plan != "team" || account.CreditsAvailable || account.Windows[0].UsedPercent != 10 {
 		t.Fatalf("workspace ID was used as a personal quota ID: %+v", account)
 	}
+
+	writeCodexUsageReply(t, n.codexHome(), `{"accountId":"workspace","rateLimitsByLimitId":{"codex":{
+		"planType":"ent26","primary":null,"secondary":null,"credits":{"hasCredits":true,"balance":"12.3400"}}}}`)
+	n.refreshUsageWindows(t.Context())
+	if account := current(); account.AccountKey != "" || account.Balance == nil || account.Balance.Amount != "12.3400" || len(account.Windows) != 0 {
+		t.Fatalf("missing workspace balance: %+v", account)
+	}
 }
 
 func TestCodexUsageRefreshWithNPMCodex(t *testing.T) {

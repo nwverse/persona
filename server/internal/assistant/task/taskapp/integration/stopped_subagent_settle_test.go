@@ -1165,22 +1165,21 @@ func TestAdversarialTransientJudgeFailureDoesNotBurstRejudgeInSingleTick(t *test
 		defer close(done)
 		s.Run(runCtx)
 	}()
-	// Wait for the initial attempt + immediateRetry and persisted JudgeFailures backoff, then confirm
-	// a subsequent sweep on a fresh Service respects the backoff without burst re-judging.
-	waitSettleUntil(t, "initial judge attempt and persisted judge failure backoff", 8*time.Second, func() bool {
-		if hub.judgeCalls.Load() < callsBefore+2 {
-			return false
-		}
-		var raw json.RawMessage
-		if ok, err := database.Setting(ctx, "assistant.task_turns", &raw); err != nil || !ok {
-			return false
-		}
+	failedPasses := func() int {
 		var doc struct {
 			Turns map[string]struct {
 				JudgeFailures int `json:"judge_failures"`
 			} `json:"turns"`
 		}
-		return json.Unmarshal(raw, &doc) == nil && doc.Turns[todoID].JudgeFailures >= 1
+		if ok, err := database.Setting(ctx, "assistant.task_turns", &doc); err != nil || !ok {
+			return 0
+		}
+		return doc.Turns[todoID].JudgeFailures
+	}
+	// The first pass asks twice, a few seconds apart; every later one asks once. The fresh service below makes such a
+	// pass in its first sweep, which may or may not get that far before it is stopped.
+	waitSettleUntil(t, "initial judge attempt and persisted judge failure backoff", 8*time.Second, func() bool {
+		return hub.judgeCalls.Load() >= callsBefore+2 && failedPasses() >= 1
 	})
 	cancel()
 	<-done
@@ -1191,10 +1190,14 @@ func TestAdversarialTransientJudgeFailureDoesNotBurstRejudgeInSingleTick(t *test
 		Logf:  safeTestLogf(t),
 	})
 	t.Cleanup(s2.Close)
-	runSupervisionSweeps(t, s2, hub, 2)
+	runSupervisionSweeps(t, s2, hub, 12)
 
-	if delta := hub.judgeCalls.Load() - callsBefore; delta > 2 {
-		t.Fatalf("transient HTTP 500 judge failure burst %d judge requests in one tick, want <= 2", delta)
+	asked, passes := int(hub.judgeCalls.Load()-callsBefore), failedPasses()
+	if asked != passes+1 {
+		t.Fatalf("%d judge requests for %d failed passes, want two for the first pass and one for each later one", asked, passes)
+	}
+	if passes > 3 {
+		t.Fatalf("%d failed passes within seconds, want at most 3: each service sweeps once as it starts, and a sweep makes one pass", passes)
 	}
 }
 

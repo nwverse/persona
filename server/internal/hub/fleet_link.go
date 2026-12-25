@@ -52,7 +52,8 @@ type fleetCache struct {
 	clients      assistantwire.Clients               // what fleet.clients said last
 	clientsSent  map[string]*busConn                 // the connections that received the current clients snapshot
 	// spaces: machine → its Agents list's spaces, as its manager ordered them (sessions_space_order.go).
-	spaces map[string][]assistantwire.FleetSpace
+	spaces         map[string][]assistantwire.FleetSpace
+	retainedSpaces sessioncache.RetainedSpaces
 	// places: the workspaces the listed sessions are in, whose pins, mutes and to-do links go by their names (pins.go);
 	// has a lock of its own. choosing: one change of the pins or the mutes at a time.
 	places   sessioncache.SpaceBook
@@ -280,25 +281,18 @@ func (h *Hub) takeFleetSessionsFrom(m *Machine, p assistantwire.FleetSessions, r
 			newlyDeleted = append(newlyDeleted, row.SessionID)
 		}
 	}
-	m.setSessionListState(list, raws, p.Incomplete)
+	kept := m.setSessionListState(list, raws, p.Incomplete)
 	h.listCache.RecentStarts().ReconcileListed(m.cfg.ID, list)
-	f := &h.reported
-	f.mu.Lock()
-	if f.muted == nil {
-		f.muted = map[string][]string{}
-	}
-	f.muted[m.cfg.ID] = p.Muted
-	f.mu.Unlock()
-	reordered := h.keepSpaces(m.cfg.ID, p.Spaces) // sessions_space_order.go
+	reordered := h.keepFleetMetadata(m.cfg.ID, list, kept, p.Muted, p.Spaces, p.Incomplete)
 	for _, id := range newlyDeleted {
 		h.conversationDeletedPush(m, id)
 	}
 	before := h.listRevision()
-	h.broadcastSessions(m, m.keptSessions())
+	h.broadcastSessions(m, kept)
 	if reordered && h.listRevision() == before {
 		h.spaceOrderHint() // the order moved with no row (a pin): a hint of the revision alone would read nothing
 	}
-	f.places.CarryOver(renamed, h.spaceRenamedThere, mutesRetryEvery, mutesRetries) // pins.go
+	h.reported.places.CarryOver(renamed, h.spaceRenamedThere, mutesRetryEvery, mutesRetries) // pins.go
 }
 
 // takeFleetInteractions is takeFleetInteractionsFrom the assistant the hub starts.
@@ -896,6 +890,7 @@ func (h *Hub) pinsChanged() {
 	if !ok {
 		return
 	}
+	h.reconcilePinnedSpaces(p.Pins.Sessions)
 	for _, peer := range h.busRoster() {
 		if peer.Role == bus.RoleManager {
 			_ = h.notifyBus(peer.ID, assistantwire.EventPins, h.pinsFor(peer.ID, p))
@@ -1085,10 +1080,10 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 			h.refuseExtensionMode(w, r, principalOf(r.Context()), mid, sid, mode, why)
 		},
 		CaptureOwnerAnswer: func(r *http.Request) *http.Request {
-			return h.sharing().CaptureOwnerAnswer(r)
+			return h.captureOwnerAnswer(r)
 		},
 		CaptureClarificationProof: func(r *http.Request, text string, question assistantwire.ClarificationProof, manager string, body []byte) (*http.Request, []byte) {
-			admitted := h.sharing().CaptureHumanSubmission(r, text)
+			admitted := h.captureHumanSubmission(r, text)
 			if _, verified := admitted.Context().Value(trustedSubmissionKey{}).(devicewire.Submission); !verified {
 				return r, body
 			}

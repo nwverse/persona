@@ -24,17 +24,8 @@ import (
 // with the orchestrator there.
 
 // claudeDesktopLauncher is the launcher a computer whose desktop app keeps Claude
-// Code sessions offers (launchers.list), and claudeDesktopSource its Source.
-const (
-	claudeDesktopLauncher = desktop.DesktopLauncherName
-	claudeDesktopSource   = desktop.DesktopLauncherSource
-)
-
-// desktopCheckMsg explains why Settings › Models' Test has no standalone command for this launcher.
-const desktopCheckMsg = desktop.DesktopCheckMsg
-
-// desktopScratchName is the folder, beside the folders of the app's sessions, that a start with no folder runs in.
-const desktopScratchName = desktop.DesktopScratchName
+// Code sessions offers (launchers.list).
+const claudeDesktopLauncher = desktop.DesktopLauncherName
 
 var (
 	// desktopSeedWait bounds the CLI writing the session; desktopImportWait the app importing it; desktopFirstSendWait
@@ -83,7 +74,7 @@ func (n *Node) withDesktopLauncher(list []proto.Launcher) (out []proto.Launcher,
 	if n.sessionScope != nil || !n.desktopKeepsSessions() || slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == claudeDesktopLauncher }) {
 		return list, false
 	}
-	if _, err := desktopClaudeExecutable(n.home); err != nil {
+	if _, err := desktop.DesktopModelsExecutable(n.home, desktopExecPort{}); err != nil {
 		return list, false
 	}
 	return desktop.DesktopNewWithLauncher(list, true, true, false)
@@ -182,9 +173,6 @@ func (n *Node) desktopStartDir(dir string) (string, error) {
 func (n *Node) desktopScratchDir() string {
 	return desktop.DesktopNewScratchDir(n.home, readClaudeDesktopIndex(n.home).About)
 }
-
-// desktopTitleMax is how many characters of the first message name a new chat in the Codex App's sidebar.
-const desktopTitleMax = desktop.TitleMax
 
 // desktopTitle names a new chat of the Codex App (codexapp_new.go).
 func desktopTitle(prompt, dir string) string { return desktop.PromptTitle(prompt, dir) }

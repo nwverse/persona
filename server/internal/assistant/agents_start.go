@@ -101,7 +101,6 @@ func (s *Service) models() *models.Component {
 		SavedEffectiveLauncher: s.savedEffectiveLauncher,
 		SavedLauncher:          s.savedLauncher,
 		SecretRefs:             func() models.LauncherSecrets { return secrets.ForModels(s.refs) },
-		SendOnPick:             s.sendOnPick,
 		Settings:               s.modelSettings,
 		SettleDelay:            s.settleDelay,
 		SpaceDispatchDefaults: func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput {

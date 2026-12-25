@@ -23,7 +23,7 @@ Handoff: receiver confirms head or artifact_ref. Node ack starts result wait.
 
 `wait_seconds`: observe ≤50s inline after dispatch: completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.
 
-Ordinary non-handoff `reply_wake`: immediate (default), deferred or none (no reply-only wake, use agent_read). Completion/review/failure/blocked/question/decision signals unchanged.{{template "shared/mcp_language" .}}
+Non-handoff `reply_wake`: immediate (default), deferred, none (agent_read only); omitted: owner default. Completion/review/failure/blocked/question/decision unchanged.{{template "shared/mcp_language" .}}
 
 ```json
 {

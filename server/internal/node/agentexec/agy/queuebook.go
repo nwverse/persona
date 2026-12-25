@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// DefaultQueuePollEvery is how often a busy agy pane's screen is read in the
+// defaultQueuePollEvery is how often a busy agy pane's screen is read in the
 // background for queued lines when no per-book interval override is set.
-const DefaultQueuePollEvery = 2 * time.Second
+const defaultQueuePollEvery = 2 * time.Second
 
 // QueueWatch reports whether a previously recorded prompt has been consumed in
 // the transcript (or lost to a transcript rewind/replacement). QueueBook
@@ -59,7 +59,7 @@ func (p *paneQueue) nonEmpty() bool {
 }
 
 func (p *paneQueue) combine() []string {
-	return CombineItems(p.tracked, p.screenQueued, func(i *queuedItem) string { return i.text })
+	return combineItems(p.tracked, p.screenQueued, func(i *queuedItem) string { return i.text })
 }
 
 // QueueBook owns the per-pane queued follow-up prompts, screen preview
@@ -75,7 +75,7 @@ type QueueBook struct {
 }
 
 // SetPollEvery overrides the background screen poll interval for this book.
-// Non-positive durations restore DefaultQueuePollEvery.
+// Non-positive durations restore defaultQueuePollEvery.
 func (q *QueueBook) SetPollEvery(d time.Duration) {
 	q.mu.Lock()
 	q.pollEvery = d
@@ -101,7 +101,7 @@ func (q *QueueBook) pollEveryLocked() time.Duration {
 	if q.pollEvery > 0 {
 		return q.pollEvery
 	}
-	return DefaultQueuePollEvery
+	return defaultQueuePollEvery
 }
 
 func (q *QueueBook) paneLocked(pane, id, conversation string) *paneQueue {
@@ -325,8 +325,8 @@ func (q *QueueBook) Forget(live map[string]bool) {
 	}
 }
 
-// IsPolling reports whether pane currently has a background screen poll in flight.
-func (q *QueueBook) IsPolling(pane string) bool {
+// isPolling reports whether pane currently has a background screen poll in flight.
+func (q *QueueBook) isPolling(pane string) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	p := q.byPane[pane]

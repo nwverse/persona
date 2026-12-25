@@ -8,6 +8,7 @@
 // the first screen. Export image's dialog loads lazily on first press via views/shell/chat/share-image.ts (openShareImage).
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../../i18n";
+import { overlayAbove } from "../../../lib/overlay-open";
 import { forwardSummary, openForward, type ForwardChat, type ForwardPick } from "../../../lib/forward";
 import { forwardDraftOf } from "../../../lib/forward-draft";
 import { FORWARD_MOST, messagePick, questionsOf, type MessagePick } from "../../../lib/message-pick";
@@ -107,6 +108,7 @@ export function PickBar({ pick, chat, onEnd }: PickBarProps) {
   const narrow = useMedia(NARROW);
   const placements = useMessageFooter();
   const [copying, setCopying] = useState(false);
+  const bar = useRef<HTMLDivElement>(null);
   const told = useRef(refusals);
   // Include questions: each picked reply's questions, read from the chat's transcript as it is at each pick
   useEffect(() => pick.setQuestions(() => pickQuestions([...chat().items])), [pick, chat]);
@@ -117,8 +119,8 @@ export function PickBar({ pick, chat, onEnd }: PickBarProps) {
   }, [refusals]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // a dialog or menu over the chat takes its own Escape
-      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector("[role=dialog], [role=menu]")) return;
+      // a dialog or menu over the chat takes its own Escape; the narrow panel hosting the chat does not
+      if (e.key !== "Escape" || e.defaultPrevented || overlayAbove(bar.current)) return;
       onEnd();
     };
     window.addEventListener("keydown", onKey);
@@ -174,7 +176,7 @@ export function PickBar({ pick, chat, onEnd }: PickBarProps) {
   );
   if (narrow) {
     return (
-      <div role="toolbar" aria-label={t("chat-forwardto.selection")} data-pick-bar className="flex shrink-0 flex-col gap-2">
+      <div ref={bar} role="toolbar" aria-label={t("chat-forwardto.selection")} data-pick-bar className="flex shrink-0 flex-col gap-2">
         <div className="flex items-center gap-2">
           <Button tone="secondary" onClick={onEnd} testId="pick-cancel">
             {t("common.cancel")}
@@ -197,7 +199,7 @@ export function PickBar({ pick, chat, onEnd }: PickBarProps) {
     );
   }
   return (
-    <div role="toolbar" aria-label={t("chat-forwardto.selection")} data-pick-bar className="flex shrink-0 items-center gap-2 rounded-[16px] bg-surface p-2 shadow-card">
+    <div ref={bar} role="toolbar" aria-label={t("chat-forwardto.selection")} data-pick-bar className="flex shrink-0 items-center gap-2 rounded-[16px] bg-surface p-2 shadow-card">
       <Button tone="quiet" onClick={onEnd} testId="pick-cancel">
         {t("common.cancel")}
       </Button>

@@ -33,6 +33,7 @@ import (
 	srcs "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -362,6 +363,11 @@ type Unit struct {
 	// StaleFetchedAt is populated when the KB completeness envelope reports a stale body
 	// (body_source_updated_at or modified_at > body_fetched_at) and propagated into Evidence.Note.
 	StaleFetchedAt string
+	// ObsFP and ObsHash are, for a document or meeting unit, its entry's fingerprint and its content's hash: what the
+	// commit of the day's daily pass records (docobserved.go) so a later day's pickup of it can be told unchanged.
+	ObsFP, ObsHash string
+	// docSuspect is the whole-document suspect category that held back self-attribution for an authored doc.
+	docSuspect string
 }
 
 func (c *Curator) recordBodyStateSkip(ref, state string) {
@@ -821,16 +827,20 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	// The next local midnight, not start+24h: a day is 23 or 25 hours long when daylight saving time changes.
 	end := start.AddDate(0, 0, 1)
 	var entries []wire.KBEntry
+	// What the hub took in is listed up to the day's end only: chats and the like are read open-ended (by day), but
+	// the documents and meetings it took in after this day belong to the days after it, and listed here they would
+	// crowd out the day's own once the per-read cap cuts the newest first.
+	rctx := kbsrc.WithObservedUntil(ctx, end)
 	if len(kinds) > 0 {
 		if kr, ok := c.Src.(interface {
 			RecentForKinds(context.Context, time.Time, time.Time, []string) ([]wire.KBEntry, error)
 		}); ok {
-			storeIOOf(ctx).do(func() { entries, err = kr.RecentForKinds(ctx, start, time.Time{}, kinds) })
+			storeIOOf(ctx).do(func() { entries, err = kr.RecentForKinds(rctx, start, time.Time{}, kinds) })
 		} else {
-			entries, err = c.src(ctx).Recent(ctx, start, time.Time{})
+			entries, err = c.src(ctx).Recent(rctx, start, time.Time{})
 		}
 	} else {
-		entries, err = c.src(ctx).Recent(ctx, start, time.Time{})
+		entries, err = c.src(ctx).Recent(rctx, start, time.Time{})
 	}
 	if err != nil {
 		return nil, 0, fmt.Errorf("kb.recent: %w", err)
@@ -838,6 +848,8 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	var out []Unit
 	refusedSkipped := 0
 	seenRecs := map[string]bool{}
+	pickups, pickupReads, pickupsCapped, pickupsUnchanged, pickupsMentionsOnly := 0, 0, 0, 0, 0
+	authoredSuspect := map[string]int{}
 	for _, e := range entries {
 		kind := e.Kind
 		byDay := kind == "chats" || srcs.DayKind(kind) // read with Day: listed whenever active since the day began
@@ -846,6 +858,34 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			(movedPastEnd && (allowPastEnd == nil || !allowPastEnd(kind, e.ID))) ||
 			(keep != nil && !keep(kind, e.ID)) {
 			continue
+		}
+		// A document or meeting the hub listed only because it took it in on or after this day, though it was written
+		// before the day began (a pickup): it belongs to the day it was taken in, is not read again while it stays as
+		// it was read, and no more than docObsPickupCap are taken of a day that have never been read. What counts
+		// against the cap is a pickup that gave a unit, not one the read found empty or refused; reads are bounded all
+		// the same (docObsPickupReads), so a hub full of such shells cannot flood the day either.
+		pickup := isDocPickup(kind, e, start)
+		var fp string
+		var rec *docObsRecord
+		if pickup {
+			if !kbsrc.ObservedAt(e).Before(end) {
+				continue // taken in on a later day: that day reads it
+			}
+			fp = entryFingerprint(e)
+			rec = c.docObsOf(kind + "/" + e.ID)
+			if rec != nil && rec.fp == fp && rec.day != day {
+				pickupsUnchanged++
+				continue
+			}
+			if rec == nil {
+				if pickups >= docObsPickupCap || pickupReads >= docObsPickupReads {
+					pickupsCapped++
+					continue
+				}
+				pickupReads++
+			}
+		} else if slices.Contains(kbsrc.ObservedKinds, kind) {
+			fp = entryFingerprint(e)
 		}
 		if err := yieldStep(ctx); err != nil {
 			return nil, 0, err
@@ -865,9 +905,34 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			}
 			return nil, refusedSkipped, err
 		}
+		if ok && pickup && kind == "docs" && isMentionsOnlyDoc(u.Meta.Signals) {
+			pickupsMentionsOnly++
+			continue
+		}
+		if ok && fp != "" && u.ObsHash != "" {
+			u.ObsFP = fp
+			if pickup {
+				if rec := c.docObsOf(u.Ref); rec != nil && rec.hash == u.ObsHash && rec.day != day {
+					pickupsUnchanged++ // the entry moved, the text did not
+					continue
+				}
+			}
+		}
 		if ok {
+			if pickup && rec == nil {
+				pickups++
+			}
+			if u.docSuspect != "" {
+				authoredSuspect[u.docSuspect]++
+			}
 			out = append(out, u)
 		}
+	}
+	if pickupsUnchanged > 0 || pickupsCapped > 0 || pickupsMentionsOnly > 0 {
+		c.logf("read %s: document pickups skipped: unchanged=%d over_cap=%d mentions_only=%d", day, pickupsUnchanged, pickupsCapped, pickupsMentionsOnly)
+	}
+	if len(authoredSuspect) > 0 {
+		c.logf("read %s: authored doc attribution held: %s", day, formatSuspectCounts(authoredSuspect))
 	}
 	if keep == nil || keep("recordings", "") {
 		extraRecs, err := c.scanRecordingUnitsWithResolutions(ctx, day, keep, seenRecs, resolutions)
@@ -954,9 +1019,20 @@ func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.K
 		// A document, meeting, or event: render its summary/recent plus structured meta.json fields
 		// (title, at, where, url, projects, signals, note, content) so single-file KB items with empty
 		// d.Summary/d.Recent are never silently dropped.
-		rendered := extractMetaEntityLines(d, c.loc())
+		authored := kind == "docs" && triage.IsAuthoredDoc(u.Meta.Signals)
+		rendered, own, suspect := renderMetaEntity(d, c.loc(), authored)
+		if authored && suspect != "" {
+			u.docSuspect = suspect
+		}
 		for i, l := range rendered {
-			u.Lines = append(u.Lines, norm.Line{N: i + 1, Body: l})
+			line := norm.Line{N: i + 1, Body: l}
+			if authored && i < len(own) && own[i] {
+				line.Speaker = norm.Me
+			}
+			u.Lines = append(u.Lines, line)
+		}
+		if slices.Contains(kbsrc.ObservedKinds, kind) {
+			u.ObsHash = docContentHash(d, u.Meta)
 		}
 		return u, len(u.Lines) > 0, nil
 	}
@@ -2092,9 +2168,23 @@ func decodeRecapPoints(raw json.RawMessage) []recapPointLine {
 	return nil
 }
 
-// extractMetaEntityLines renders docs, meetings, and events from d.Summary/d.Recent and/or d.Meta JSON fields
-// (title, at, where, url, projects, signals, note, content) with a 12,000-rune safety cap.
-func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
+// formatSuspectCounts formats content-free category counts ("chat=1 forward=2") in deterministic key order.
+func formatSuspectCounts(counts map[string]int) string {
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, counts[k]))
+	}
+	return strings.Join(parts, " ")
+}
+
+// renderMetaEntity renders docs, meetings, and events from d.Summary/d.Recent and/or d.Meta JSON fields
+// with a 12,000-rune safety cap, and when attribute is true classifies body lines via speaker.AttributeDocBody.
+func renderMetaEntity(d wire.KBDetail, loc *time.Location, attribute bool) ([]string, []bool, string) {
 	var m struct {
 		Title    string   `json:"title"`
 		Name     string   `json:"name"`
@@ -2109,6 +2199,24 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 	_ = json.Unmarshal(d.Meta, &m)
 
 	var lines []string
+	bodyAt := -1
+	finish := func() ([]string, []bool, string) {
+		rawBodyCount := 0
+		if bodyAt >= 0 {
+			rawBodyCount = len(lines) - bodyAt
+		}
+		lines = clipRenderedLines(lines, maxMetaEntityRunes)
+		if !attribute || bodyAt < 0 || bodyAt >= len(lines) {
+			return lines, nil, ""
+		}
+		bodyOwn, suspect := speaker.AttributeDocBody(m.Content)
+		if suspect != "" || len(bodyOwn) != rawBodyCount {
+			return lines, nil, suspect
+		}
+		own := make([]bool, len(lines))
+		copy(own[bodyAt:], bodyOwn)
+		return lines, own, ""
+	}
 	hasBase := strings.TrimSpace(d.Summary) != "" || strings.TrimSpace(d.Recent) != ""
 	if hasBase {
 		lines = append(lines, splitNonEmpty(d.Summary)...)
@@ -2119,11 +2227,12 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 			}
 		}
 		if content := strings.TrimSpace(m.Content); content != "" && !strings.Contains(d.Summary, content) {
+			bodyAt = len(lines)
 			for _, l := range splitNonEmpty(content) {
 				lines = append(lines, "正文："+l)
 			}
 		}
-		return clipRenderedLines(lines, maxMetaEntityRunes)
+		return finish()
 	}
 
 	if title := firstNonEmptyStr(m.Title, m.Name); title != "" {
@@ -2150,10 +2259,13 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 	for _, l := range splitNonEmpty(m.Note) {
 		lines = append(lines, "备注："+l)
 	}
-	for _, l := range splitNonEmpty(m.Content) {
-		lines = append(lines, "正文："+l)
+	if strings.TrimSpace(m.Content) != "" {
+		bodyAt = len(lines)
+		for _, l := range splitNonEmpty(m.Content) {
+			lines = append(lines, "正文："+l)
+		}
 	}
-	return clipRenderedLines(lines, maxMetaEntityRunes)
+	return finish()
 }
 
 func (c *Curator) resolveAttendeePeople(ctx context.Context, attendees, existing []string) []string {

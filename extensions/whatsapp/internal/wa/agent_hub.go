@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 const hubMaxResponseBytes = 16 << 20
@@ -35,7 +37,7 @@ func newHubAPI(base, token string) *hubAPI {
 	return &hubAPI{
 		base:  base,
 		token: token,
-		http:  &http.Client{Timeout: 2 * time.Minute},
+		http:  ext.NewSafeHTTPClient(2 * time.Minute),
 	}
 }
 
@@ -686,16 +688,16 @@ func waStopErrorText(err error) string {
 	if he := hubErrorOf(err); he != nil {
 		switch classifyHubError(he) {
 		case waErrTimeout:
-			return "已停止跟踪这个请求，但停止后台处理时超时了，请稍后重试或在助手端手动停止。"
+			return "已停止回复这个请求，但停止后台处理时超时了，请稍后重试 /stop 或在助手端手动停止。"
 		case waErrPermission:
-			return "已停止跟踪这个请求，但当前权限不足，未能停下后台处理，请检查设置或在助手端手动停止。"
+			return "已停止回复这个请求，但当前权限不足，未能停下后台处理，请检查设置或在助手端手动停止。"
 		}
 	}
 	var ne net.Error
 	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) {
-		return "已停止跟踪这个请求，但停止后台处理时超时了，请稍后重试或在助手端手动停止。"
+		return "已停止回复这个请求，但停止后台处理时超时了，请稍后重试 /stop 或在助手端手动停止。"
 	}
-	return "已停止跟踪这个请求，但暂时没能停下后台处理，请稍后重试或在助手端手动停止。"
+	return "已停止回复这个请求，但暂时没能停下后台处理，请稍后重试 /stop 或在助手端手动停止。"
 }
 
 // safeHubMessage maps any hub API / transport error to a concise, implementation-neutral

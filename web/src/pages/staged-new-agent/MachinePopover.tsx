@@ -2,14 +2,13 @@
 import { t } from "../../i18n";
 import { hubLabel } from "../../lib/mesh";
 import { AUTO_MACHINE } from "../../lib/plan-edits";
-import type { PlacementRecommendation } from "../../lib/machine-resources";
+import type { PlacementRecommendation, PlacementRecommendResponse } from "../../lib/machine-resources";
 import type { PlacementLoadState } from "../../lib/placement-recommend";
 import type { Machine } from "../../lib/types";
 import { cx } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { AnchoredPopover } from "./AnchoredPopover";
 import { AGENTS_LAUNCH_MACHINE } from "./launch-bar-layout";
-import type { DispatchMachineResources } from "./useDispatchResources";
 
 export type MachineChipOption = Machine & {
   isAutoChoice?: boolean;
@@ -167,7 +166,7 @@ export function MachineSelector({
 }
 
 export interface MachineRecommendationStripProps {
-  dispatchState: PlacementLoadState<DispatchMachineResources>;
+  dispatchState: PlacementLoadState<PlacementRecommendResponse>;
   showAutoChoice: boolean;
   autoMachine: boolean;
   autoTargetId: string;
@@ -234,7 +233,8 @@ export function MachineRecommendationStrip({
     );
   }
 
-  if (showAutoChoice && autoMachine) {
+  // Auto on a computer something was picked for says so when that one can't run the start
+  if (showAutoChoice && autoMachine && !selectedIneligible) {
     return null;
   }
 

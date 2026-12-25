@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
@@ -257,7 +258,6 @@ func (s *Service) a2aRPC(w http.ResponseWriter, r *http.Request) {
 	case "SendMessage", "SendStreamingMessage":
 		t, err := s.a2aSendRPC(ctx, st, cfg, c, to, p)
 		if err == nil {
-			s.a2aSignal()
 			if req.Method == "SendStreamingMessage" {
 				s.a2aStream(w, r, st, cfg, c, t, resp, p.Configuration.HistoryLength)
 				return
@@ -344,14 +344,10 @@ func (s *Service) a2aSendRPC(ctx context.Context, st a2aStore, cfg assistantwire
 		}
 		return s.a2aStart(ctx, st, cfg, c, to, m.ID, m.ContextID, text, false, nil, opts)
 	}
-	t, err := s.a2aHTTPTask(ctx, st, cfg, c, to, m.TaskID)
-	if err != nil {
-		return nil, err
-	}
-	if m.ContextID != "" && m.ContextID != t.Context {
-		return nil, errA2AInvalid
-	}
-	return s.a2aMutate(ctx, st, cfg, c, t.ID, func(t *a2aTask) (bool, error) { return s.a2aContinueWithPlan(ctx, t, m.ID, text) })
+	return s.a2aContinueTask(ctx, st, cfg, c, m.TaskID, m.ID, text, a2ahop.ContinueOpts{
+		ExpectedTarget:  &to,
+		ExpectedContext: m.ContextID,
+	})
 }
 
 func (s *Service) a2aListRPC(ctx context.Context, st a2aStore, c a2aCaller, to a2aRef, p a2aRPCParams) (any, error) {
