@@ -172,9 +172,12 @@ func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
 	return toolSummary(name, input)
 }
 func (orcaBridgeLocal) ReadonlyStartUnsupported() error { return readonlyStartUnsupported() }
-func (orcaBridgeLocal) RealPath(path string) string     { return realPath(path) }
-func (orcaBridgeLocal) LauncherModelLimit() int         { return maxLauncherModels }
-func (orcaBridgeLocal) StartPrefix() string             { return orcaStartPrefix }
+func (orcaBridgeLocal) PicturePreview(img *proto.Image, size int) (*proto.Image, error) {
+	return previewSessionImage(img, size)
+}
+func (orcaBridgeLocal) RealPath(path string) string { return realPath(path) }
+func (orcaBridgeLocal) LauncherModelLimit() int     { return maxLauncherModels }
+func (orcaBridgeLocal) StartPrefix() string         { return orcaStartPrefix }
 func (orcaBridgeLocal) StartID(requested string) string {
 	if !runtimeIDRe.MatchString(requested) || !orcahost.ValidChatID(orcaStartPrefix+requested) {
 		return strings.ReplaceAll(newUUID(), "-", "")

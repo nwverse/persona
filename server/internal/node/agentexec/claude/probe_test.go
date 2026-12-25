@@ -1,6 +1,6 @@
-//go:build !windows && (!node_shard || node_claude)
+//go:build !windows
 
-package node
+package claude
 
 import (
 	"errors"
@@ -30,6 +30,7 @@ func TestClaudeProbeResult(t *testing.T) {
 		missing  bool
 	}{
 		{name: "found", out: "2.1.322 (Claude Code)\n", version: "2.1.322"},
+		{name: "wait delay still parses", out: "2.1.322 (Claude Code)\n", err: exec.ErrWaitDelay, version: "2.1.322"},
 		{name: "zsh not found", err: exit(127, "zsh:1: command not found: claude\n"), missing: true},
 		{name: "bash not found", err: exit(127, "bash: line 1: claude: command not found\n"), missing: true},
 		{name: "127 alone", err: exit(127, ""), missing: true},
@@ -38,7 +39,7 @@ func TestClaudeProbeResult(t *testing.T) {
 		{name: "other failure", err: exit(2, "Error: something went wrong\n")},
 		{name: "no shell", err: exec.ErrNotFound},
 	} {
-		v, missing := claudeProbeResult([]byte(tc.out), tc.err, tc.timedOut)
+		v, missing := ProbeResult([]byte(tc.out), tc.err, tc.timedOut)
 		if v != tc.version || missing != tc.missing {
 			t.Errorf("%s: (%q, %v), want (%q, %v)", tc.name, v, missing, tc.version, tc.missing)
 		}

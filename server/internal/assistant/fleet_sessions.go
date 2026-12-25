@@ -508,7 +508,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	if !known || logicalhistory.PublicationGeneration(s.devs, machine) != generation {
 		return nil, false, false
 	}
-	delivery, ready := f.sent.DeliveryState(machine, generation, sourceListed, sourceComplete, segments)
+	delivery, ready := f.sent.DeliveryState(machine, generation, sourceListed, sourceComplete, segments, hello.IncompleteSessions)
 	if !ready {
 		return nil, false, false
 	}
