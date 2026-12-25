@@ -2886,3 +2886,25 @@ test('an idle probe reads the driver again and checks native activity even when 
   busy = false
   assert.deepEqual(await check(), { idle: true })
 })
+
+test('the processes sessions run in are told when they change, and again to a node that comes back', async (t) => {
+  const n = await startFakeNode(t)
+  const rt = createRuntime({ listSessions: () => [] }, { runtime: 'fake', socketPath: n.path, retryMs: 20, pushDelayMs: 5, refreshMs: 0 })
+  t.after(() => rt.stop())
+  rt.sessionPid('early', 5000)
+  rt.start()
+  await n.ready
+  await until('runtime ready', () => rt.ready)
+  await until('told on connecting', () => n.last('runtime.session_pids')?.pids?.early === 5000)
+  rt.sessionPid('late', 5001)
+  rt.sessionPid('early', 0)
+  await until('told as they change', () => JSON.stringify(n.last('runtime.session_pids')?.pids) === '{"late":5001}')
+  const hellos = n.hellos
+  n.peer.close(new Error('drop for reconnect'))
+  await until('told again', () => n.hellos > hellos && n.last('runtime.session_pids')?.pids?.late === 5001)
+  await rt.stop()
+  n.events.length = 0
+  rt.start()
+  await until('ready after a stop', () => rt.ready)
+  assert.equal(n.last('runtime.session_pids'), undefined, 'none run after a stop')
+})
