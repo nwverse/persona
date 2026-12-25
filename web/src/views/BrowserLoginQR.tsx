@@ -9,6 +9,8 @@ import { Button, Spinner } from "../ui/atoms";
 
 const QRCode = lazy(() => import("./settings/LoginSteps").then((m) => ({ default: m.QRCode })));
 
+export const MAX_BROWSER_LOGIN_AUTO_REBUILDS = 1;
+
 export type BrowserLoginChallenge = { id: string; secret: string; expires_at: string; qr: { rows: string[] } };
 export type BrowserLoginCredential = { state: string; token?: string; id?: string };
 
@@ -71,6 +73,19 @@ function requestState(err: unknown): string {
   if (err instanceof BrowserLoginRequestError) return err.state;
   if (err && typeof err === "object" && "state" in err && typeof err.state === "string") return err.state;
   return "";
+}
+
+function requestCode(err: unknown): string {
+  if (err instanceof BrowserLoginRequestError) return err.code;
+  if (err && typeof err === "object" && "code" in err && typeof err.code === "string") return err.code;
+  return "";
+}
+
+function isBrowserFlowInvalidated(err: unknown): boolean {
+  const status = requestStatus(err);
+  if (status === 404 || status === 410) return true;
+  const code = requestCode(err);
+  return status !== undefined && status >= 400 && status < 500 && (code === "expired" || code === "flow_expired");
 }
 
 /** Pure presentational view for the browser QR sign-in card. */
@@ -163,6 +178,7 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
     let timer: ReturnType<typeof setTimeout> | undefined;
     let done = false;
     let replacing = false;
+    let autoRebuilds = 0;
     const isStale = () => controller.signal.aborted || activeRunRef.current !== runId;
     const stopTimer = () => {
       if (timer !== undefined) {
@@ -205,6 +221,54 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
       return false;
     }
 
+    function activateChallenge(c: BrowserLoginChallenge) {
+      if (isStale() || done) return;
+      confirmRef.current = {
+        runId,
+        run: async (n) => {
+          if (isStale() || done) return;
+          try {
+            const result = await callConfirm({ id: c.id, secret: c.secret, number: n });
+            if (isStale() || done) return;
+            finish(result);
+          } catch (err) {
+            if (isStale() || done) return;
+            const status = requestStatus(err);
+            if (status === 409) finish({ state: requestState(err) || "voided" });
+            else if (status === 410) { done = true; stopTimer(); setState("expired"); }
+            // A lost reply: the poll picks up the credential if the number went through.
+            else if (!(err instanceof TypeError || (status !== undefined && status >= 500))) failed(err);
+          }
+        },
+      };
+      setChallenge(c);
+      setState("pending");
+      setError("");
+      setNumber("");
+      setSending(false);
+      void poll(c);
+    }
+
+    function rebuildChallenge(cause: unknown) {
+      if (isStale() || done) return;
+      if (autoRebuilds >= MAX_BROWSER_LOGIN_AUTO_REBUILDS) {
+        failed(cause);
+        return;
+      }
+      autoRebuilds += 1;
+      stopTimer();
+      confirmRef.current = null;
+      pendingConfirmRef.current = null;
+      confirmSeqRef.current += 1;
+      replacing = false;
+      setChallenge(undefined);
+      setState("loading");
+      setError("");
+      setNumber("");
+      setSending(false);
+      startChallenge().then(activateChallenge).catch(failed);
+    }
+
     async function poll(c: BrowserLoginChallenge) {
       if (isStale() || done) return;
       const visible = depsRef.current?.isVisible ? depsRef.current.isVisible() : document.visibilityState !== "hidden";
@@ -220,7 +284,11 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
           if (err instanceof TypeError || (status !== undefined && (status >= 500 || status === 429))) {
             setState((s) => (s === "confirm" ? s : "retrying"));
             timer = setTimeout(() => void poll(c), 3000);
-          } else failed(err);
+          } else if (isBrowserFlowInvalidated(err) && autoRebuilds < MAX_BROWSER_LOGIN_AUTO_REBUILDS) {
+            rebuildChallenge(err);
+          } else {
+            failed(err);
+          }
           return;
         }
       }
@@ -252,30 +320,7 @@ export function BrowserLoginQR({ onDone, scopeKey, deps }: BrowserLoginQRProps) 
       }
     }
 
-    startChallenge().then((c) => {
-      if (isStale()) return;
-      confirmRef.current = {
-        runId,
-        run: async (n) => {
-          if (isStale() || done) return;
-          try {
-            const result = await callConfirm({ id: c.id, secret: c.secret, number: n });
-            if (isStale() || done) return;
-            finish(result);
-          } catch (err) {
-            if (isStale() || done) return;
-            const status = requestStatus(err);
-            if (status === 409) finish({ state: requestState(err) || "voided" });
-            else if (status === 410) { done = true; stopTimer(); setState("expired"); }
-            // A lost reply: the poll picks up the credential if the number went through.
-            else if (!(err instanceof TypeError || (status !== undefined && status >= 500))) failed(err);
-          }
-        },
-      };
-      setChallenge(c);
-      setState("pending");
-      void poll(c);
-    }).catch(failed);
+    startChallenge().then(activateChallenge).catch(failed);
 
     return () => {
       controller.abort();

@@ -149,3 +149,56 @@ it("starts without replacing on a hub that does not know the field", async () =>
  expect(fake.paired).toHaveBeenCalledOnce();
  expect(localStorage.getItem("persona.unrevokedTokenId")).toBe("dev_old");
 });
+
+it.each([410, 404] as const)("auto-rebuilds once when an in-flight flow vanishes (%i) during a rolling switchover", async (lostStatus) => {
+ let firstChallengeLost = false;
+ vi.stubGlobal("fetch", vi.fn((url: string, options: RequestInit) => {
+  const body = JSON.parse(String(options.body)) as { id?: string };
+  if (url.endsWith("/start")) {
+   starts += 1;
+   return reply({ id: `switchover-${starts}`, secret: `sec-${starts}`, expires_at: new Date(Date.now() + 300000).toISOString(), qr: { rows: [String(starts)] } });
+  }
+  pollCount += 1;
+  if (body.id === "switchover-1") {
+   if (!firstChallengeLost) {
+    firstChallengeLost = true;
+    return reply({ state: "pending" });
+   }
+   return refuse(lostStatus, { code: "expired" });
+  }
+  return reply(approved);
+ }));
+ await mount();
+ expect(starts).toBe(1);
+ expect(fake.paired).not.toHaveBeenCalled();
+
+ // Next poll hits the new slot where switchover-1 is gone -> auto-rebuilds switchover-2 and completes sign-in.
+ await tick();
+ expect(starts).toBe(2);
+ expect(fake.paired).toHaveBeenCalledExactlyOnceWith("device-token", "device-id");
+ expect(onDone).toHaveBeenCalledOnce();
+});
+
+it("caps automatic flow rebuilds at one and resets the cap on manual refresh", async () => {
+ vi.stubGlobal("fetch", vi.fn((url: string) => {
+  if (url.endsWith("/start")) {
+   starts += 1;
+   return reply({ id: `capped-${starts}`, secret: `sec-${starts}`, expires_at: new Date(Date.now() + 300000).toISOString(), qr: { rows: ["1"] } });
+  }
+  pollCount += 1;
+  return refuse(410, { code: "expired" });
+ }));
+ await mount();
+ // Initial start + 1 automatic rebuild, then stops (no infinite rebuild loop).
+ expect(starts).toBe(2);
+ expect(pollCount).toBe(2);
+ expect(host.textContent).toContain(t("login.qr_expired"));
+ await tick(6000);
+ expect(starts).toBe(2);
+ expect(pollCount).toBe(2);
+
+ // Manual refresh resets the cap cleanly.
+ await act(async () => host.querySelector<HTMLButtonElement>("button")!.click());
+ expect(starts).toBe(4);
+ expect(pollCount).toBe(4);
+});

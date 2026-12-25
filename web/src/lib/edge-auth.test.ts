@@ -1,14 +1,35 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from "vitest";
-import { hubRequestId, intercepted, probeEdge, reloadForSignIn, RELOAD_GUARD_MS } from "./edge-auth";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  clearEdgeAuthReloadLock,
+  CROSS_TAB_RELOAD_LOCK_KEY,
+  EDGE_AUTH_CHANNEL_NAME,
+  hubRequestId,
+  intercepted,
+  probeEdge,
+  RELOAD_GUARD_MS,
+  RELOAD_LOCK_LEASE_MS,
+  reloadForSignIn,
+  resetEdgeAuthForTests,
+} from "./edge-auth";
 import { dropImportLink, holdImportLink } from "./import-link";
 import { dismissSignInRequired, registerSignInPreserver, signInPreservationState } from "./sign-in-preservation";
 
 const res = (status: number, type = "basic", ct = "application/json", redirected = false, extra: Record<string, string> = {}) => ({ status, type, redirected, headers: new Headers({ "Content-Type": ct, ...extra }) }) as unknown as Response;
 const store = () => {
   const m = new Map<string, string>();
-  return { getItem: (k: string) => m.get(k) ?? null, setItem: (k: string, v: string) => void m.set(k, v) };
+  return {
+    getItem: (k: string) => m.get(k) ?? null,
+    setItem: (k: string, v: string) => void m.set(k, v),
+    removeItem: (k: string) => void m.delete(k),
+  };
 };
+
+afterEach(() => {
+  resetEdgeAuthForTests();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe("what a layer in front of the hub answers with", () => {
   it("recognises redirects, status 0, refusals and sign-in HTML", () => {
@@ -133,5 +154,150 @@ describe("probing after the socket failed", () => {
     const f = vi.fn(async (_u: RequestInfo | URL, _i?: RequestInit) => res(200));
     await probeEdge(f as unknown as typeof fetch);
     expect(f.mock.calls[0][1]).toMatchObject({ redirect: "manual" });
+  });
+
+  it("coalesces concurrent non-stale probes onto one in-tab single-flight promise and releases on error", async () => {
+    let resolveFetch!: (r: Response) => void;
+    const pending = new Promise<Response>((resolve) => { resolveFetch = resolve; });
+    const fetcher = vi.fn(() => pending) as unknown as typeof fetch;
+    const answered = vi.fn(async () => {});
+
+    const p1 = probeEdge(fetcher, answered);
+    const p2 = probeEdge(fetcher, answered);
+    const abortWaiter = new AbortController();
+    const p3 = probeEdge(fetcher, answered, undefined, abortWaiter.signal);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    abortWaiter.abort();
+    expect(await p3).toBe(false);
+
+    resolveFetch(res(200));
+    expect(await Promise.all([p1, p2])).toEqual([false, false]);
+    expect(answered).toHaveBeenCalledTimes(1);
+
+    // A rejected fetch releases the single-flight slot so a subsequent probe runs immediately.
+    const failFetcher = vi.fn(async () => { throw new TypeError("offline"); }) as unknown as typeof fetch;
+    expect(await probeEdge(failFetcher)).toBe(false);
+    const nextFetcher = vi.fn(async () => res(200)) as unknown as typeof fetch;
+    expect(await probeEdge(nextFetcher)).toBe(false);
+    expect(nextFetcher).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("cross-tab and single-flight reload locking", () => {
+  it("converges same-origin sibling tabs through a localStorage timestamp lease without burning sibling guards", () => {
+    const sharedLocal = store();
+    const tabASession = store();
+    const tabBSession = store();
+    const reloadA = vi.fn();
+    const reloadB = vi.fn();
+
+    expect(reloadForSignIn(10_000, tabASession, reloadA, false, { lockStorage: sharedLocal, channel: null, ownerId: "tab-a" })).toBe(true);
+    expect(reloadA).toHaveBeenCalledOnce();
+
+    // Sibling tab is suppressed while lease is active and does not consume its own per-tab guard.
+    expect(reloadForSignIn(10_500, tabBSession, reloadB, false, { lockStorage: sharedLocal, channel: null, ownerId: "tab-b" })).toBe(false);
+    expect(reloadB).not.toHaveBeenCalled();
+    expect(tabBSession.getItem("persona.edge-reload")).toBeNull();
+
+    // After lease expires, sibling tab can recover cleanly.
+    expect(reloadForSignIn(10_000 + RELOAD_LOCK_LEASE_MS + 1, tabBSession, reloadB, false, { lockStorage: sharedLocal, channel: null, ownerId: "tab-b" })).toBe(true);
+    expect(reloadB).toHaveBeenCalledOnce();
+  });
+
+  it("suppresses the loser when a competing tab wins the localStorage write race", () => {
+    const winner = JSON.stringify({ owner: "tab-winner", nonce: "n-1", at: 20_000, expiresAt: 20_000 + RELOAD_LOCK_LEASE_MS });
+    const racingLocal = {
+      reads: 0,
+      getItem: () => {
+        racingLocal.reads += 1;
+        return racingLocal.reads === 1 ? null : winner;
+      },
+      setItem: vi.fn(),
+    };
+    const reload = vi.fn();
+    expect(reloadForSignIn(20_000, store(), reload, false, { lockStorage: racingLocal, channel: null, ownerId: "tab-loser" })).toBe(false);
+    expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("coordinates through BroadcastChannel when localStorage throws and releases on recovery", () => {
+    const channels: FakeBroadcastChannel[] = [];
+    class FakeBroadcastChannel {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(readonly name: string) {
+        channels.push(this);
+      }
+      postMessage(data: unknown) {
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name) {
+            ch.onmessage?.({ data } as MessageEvent);
+          }
+        }
+      }
+      close() {
+        const idx = channels.indexOf(this);
+        if (idx >= 0) channels.splice(idx, 1);
+      }
+    }
+    vi.stubGlobal("BroadcastChannel", FakeBroadcastChannel);
+
+    const brokenLocal = {
+      getItem: () => { throw new Error("storage disabled"); },
+      setItem: () => { throw new Error("storage disabled"); },
+    };
+    const peerChannel = new FakeBroadcastChannel(EDGE_AUTH_CHANNEL_NAME);
+    const reloadA = vi.fn();
+    const reloadB = vi.fn();
+
+    // First call initializes this tab's channel via a peer broadcast after claiming.
+    expect(reloadForSignIn(30_000, store(), reloadA, false, { lockStorage: brokenLocal })).toBe(true);
+    expect(reloadA).toHaveBeenCalledOnce();
+
+    // Same tab is still blocked in memory while lease is active even when localStorage throws.
+    expect(reloadForSignIn(31_000, store(), reloadA, false, { lockStorage: brokenLocal })).toBe(false);
+    expect(reloadA).toHaveBeenCalledOnce();
+
+    // Recovery broadcast clears both local and peer leases immediately.
+    clearEdgeAuthReloadLock({ lockStorage: brokenLocal });
+    peerChannel.postMessage({ type: "reload-claimed", owner: "peer-tab", at: 32_000, expiresAt: 32_000 + RELOAD_LOCK_LEASE_MS });
+    expect(reloadForSignIn(33_000, store(), reloadB, false, { lockStorage: brokenLocal })).toBe(false);
+
+    peerChannel.postMessage({ type: "reload-released", owner: "peer-tab" });
+    expect(reloadForSignIn(33_500, store(), reloadB, false, { lockStorage: brokenLocal })).toBe(true);
+    expect(reloadB).toHaveBeenCalledOnce();
+  });
+
+  it("ignores corrupt, future-skewed, or oversized leases and releases the lock if reload throws", () => {
+    const sharedLocal = store();
+    const reload = vi.fn();
+
+    // Oversized lease TTL cannot permanently wedge redirects.
+    sharedLocal.setItem(CROSS_TAB_RELOAD_LOCK_KEY, JSON.stringify({ owner: "tab-bad", nonce: "x", at: 40_000, expiresAt: 40_000 + 3_600_000 }));
+    expect(reloadForSignIn(41_000, store(), reload, false, { lockStorage: sharedLocal, channel: null, ownerId: "tab-a" })).toBe(true);
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Future-dated lease (clock jumped backwards) cannot wedge redirects.
+    sharedLocal.setItem(CROSS_TAB_RELOAD_LOCK_KEY, JSON.stringify({ owner: "tab-future", nonce: "y", at: 90_000, expiresAt: 90_000 + RELOAD_LOCK_LEASE_MS }));
+    expect(reloadForSignIn(50_000, store(), reload, false, { lockStorage: sharedLocal, channel: null, ownerId: "tab-b" })).toBe(true);
+    expect(reload).toHaveBeenCalledTimes(2);
+
+    // Synchronous reload failure releases the lock immediately so a retry can proceed.
+    const posted: unknown[] = [];
+    const channel = { postMessage: (msg: unknown) => { posted.push(msg); } };
+    const throwingReload = vi.fn(() => { throw new Error("navigation blocked"); });
+    expect(() => reloadForSignIn(80_000, store(), throwingReload, false, { lockStorage: sharedLocal, channel, ownerId: "tab-c" })).toThrow("navigation blocked");
+    expect(sharedLocal.getItem(CROSS_TAB_RELOAD_LOCK_KEY)).toBeNull();
+    expect(posted.some((m) => (m as { type?: string }).type === "reload-released")).toBe(true);
+
+    expect(reloadForSignIn(80_500, store(), reload, false, { lockStorage: sharedLocal, channel, ownerId: "tab-d" })).toBe(true);
+    expect(reload).toHaveBeenCalledTimes(3);
+  });
+
+  it("degrades cleanly when BroadcastChannel constructor throws", () => {
+    vi.stubGlobal("BroadcastChannel", function BrokenChannel() { throw new Error("not permitted"); });
+    const sharedLocal = store();
+    const reload = vi.fn();
+    expect(reloadForSignIn(100_000, store(), reload, false, { lockStorage: sharedLocal })).toBe(true);
+    expect(reload).toHaveBeenCalledOnce();
   });
 });
