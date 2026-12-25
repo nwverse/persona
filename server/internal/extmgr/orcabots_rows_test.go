@@ -192,6 +192,11 @@ func TestOrcaBotsOfAComputerThatGoesOffline(t *testing.T) {
 	if got := statuses(); len(got) != 2 || got["Helper"] != proto.BotUnavailable || got["Nightly"] != proto.BotUnavailable {
 		t.Fatalf("offline: %v", got)
 	}
+	for _, st := range h.agents.Statuses(t.Context()) { // an error would have the apps say that a bot cannot be listed
+		if st.Error != "" || st.Providers[0].Available {
+			t.Errorf("offline: a listed bot's source says %+v", st)
+		}
+	}
 	h.discoverOrcaBots(t.Context())
 	if ids := toldOf(h, &seen); len(ids) != 0 {
 		t.Fatalf("still offline: told of %v", ids)

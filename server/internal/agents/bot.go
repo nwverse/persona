@@ -180,26 +180,25 @@ func (s *BotSource) Status(ctx context.Context) (Status, error) {
 	st := Status{Source: s.Name(), Enabled: true,
 		Providers: []AgentProvider{{Provider: "bot", Connection: "server", Available: true}},
 		Accounts:  []AgentAccount{{AccountID: s.reg.ID, Provider: "bot", DisplayName: s.reg.Title, Status: "active", SessionCount: 1}}}
-	err := s.away(ctx)
-	if err != nil {
-		st.Error = err.Error()
+	reachable, err := s.reachable(ctx)
+	if !reachable {
 		st.Providers[0].Available = false
 		st.Accounts[0].Status = "unavailable"
-		return st, err
 	}
-	return st, nil
+	if err != nil {
+		st.Error = err.Error()
+	}
+	return st, err
 }
 
-// away is why the bot cannot be reached, nil when it can.
-func (s *BotSource) away(ctx context.Context) error {
+// reachable: the bot can be reached now. One whose row says it cannot is listed all the same, so its source has not
+// failed: the apps say of a source with an error that it lists nothing.
+func (s *BotSource) reachable(ctx context.Context) (bool, error) {
 	if row, ok := s.row(); ok {
-		if row.Bot.Status == proto.BotUnavailable {
-			return errBotAway
-		}
-		return nil
+		return row.Bot.Status != proto.BotUnavailable, nil
 	}
 	_, err := s.Sessions(ctx)
-	return err
+	return err == nil, err
 }
 
 func (s *BotSource) Sessions(ctx context.Context) ([]Session, error) {

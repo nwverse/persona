@@ -112,7 +112,8 @@ func TestBotStatus(t *testing.T) {
 		if row := list[0]; row.Bot.Status != c.want || row.CanSend != c.sends || (row.Bot.Ask != "") != c.asking {
 			t.Errorf("%s: %s, can send %v, asks %q; want %s, %v", c.name, row.Bot.Status, row.CanSend, row.Bot.Ask, c.want, c.sends)
 		}
-		if st, err := src.Status(t.Context()); (err != nil) != (c.want == proto.BotUnavailable) || (st.Error != "") != (err != nil) {
+		// Its source says whether it can be reached, and never an error: the apps take that for a source that lists nothing.
+		if st, err := src.Status(t.Context()); err != nil || st.Error != "" || st.Providers[0].Available == (c.want == proto.BotUnavailable) {
 			t.Errorf("%s: its source's status %+v %v", c.name, st, err)
 		}
 	}

@@ -1,7 +1,6 @@
 package agents
 
 import (
-	"net/http"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -49,9 +48,6 @@ func (s *BotSource) reportsChanges() bool {
 	_, ok := s.row()
 	return ok
 }
-
-// errBotAway is a bot's status while its row says unavailable.
-var errBotAway = fail(http.StatusBadGateway, "agents: bot is unavailable")
 
 // botStatus is what a bot is doing: the first of proto's bot statuses that holds. An item waiting on the owner and a
 // chat of the bot's that waits for an approval or an answer both need them.
