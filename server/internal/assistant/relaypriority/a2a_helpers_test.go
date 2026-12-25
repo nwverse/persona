@@ -2,9 +2,12 @@ package relaypriority
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -129,4 +132,63 @@ func TestA2AIdleRejectsRunningCompaction(t *testing.T) {
 	if !A2AIdle(done) {
 		t.Fatal("settled session after compaction should be A2AIdle")
 	}
+}
+
+func TestWaitingInRuntimeQueue(t *testing.T) {
+	written := func(at ...int) *proto.SessionHierarchy { return &proto.SessionHierarchy{QueuedUnconfirmed: at} }
+	for _, tc := range []struct {
+		name    string
+		queued  []string
+		relayed uint16
+		h       *proto.SessionHierarchy
+		want    int
+		idle    bool
+	}{
+		{name: "empty", idle: true},
+		{name: "waiting", queued: []string{"a", "b"}, want: 2},
+		{name: "written, not confirmed", queued: []string{"a"}, h: written(0), idle: true},
+		{name: "one written, one waiting", queued: []string{"a", "b"}, h: written(0), want: 1},
+		{name: "a relayed one still counts for A2A", queued: []string{"a", "relayed"}, relayed: 1, h: written(0)},
+		{name: "positions outside the runtime's own part", queued: []string{"a", "relayed"}, relayed: 1, h: written(0, 0, 1, 7, -1)},
+		{name: "relayed only", queued: []string{"relayed"}, relayed: 1},
+		{name: "list cut away", relayed: 3, h: written(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := proto.Session{Status: proto.StatusIdle, Queued: tc.queued, QueuedRelayed: tc.relayed, Hierarchy: tc.h}
+			if got := WaitingInRuntimeQueue(c); got != tc.want {
+				t.Errorf("WaitingInRuntimeQueue = %d, want %d", got, tc.want)
+			}
+			if got := A2AIdle(c); got != tc.idle {
+				t.Errorf("A2AIdle = %t, want %t", got, tc.idle)
+			}
+		})
+	}
+}
+
+// Whatever the row says, a message that still waits holds the queue, and one already written never does.
+func TestWaitingInRuntimeQueueProperties(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		queued := rapid.SliceOfN(rapid.StringN(0, 3, -1), 0, 6).Draw(t, "queued")
+		relayed := rapid.Uint16Range(0, 8).Draw(t, "relayed")
+		written := rapid.SliceOfN(rapid.IntRange(-2, 8), 0, 8).Draw(t, "written")
+		c := proto.Session{Status: proto.StatusIdle, Queued: queued, QueuedRelayed: relayed, Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: written}}
+
+		own := max(0, len(queued)-int(relayed))
+		want := 0
+		for i := range own {
+			if !slices.Contains(written, i) {
+				want++
+			}
+		}
+		if got := WaitingInRuntimeQueue(c); got != want {
+			t.Fatalf("WaitingInRuntimeQueue = %d, want %d of the runtime's own %d", got, want, own)
+		}
+		if got := A2AIdle(c); got != (want == 0 && relayed == 0) {
+			t.Fatalf("A2AIdle = %t with %d waiting and %d relayed", got, want, relayed)
+		}
+		c.Hierarchy = nil
+		if got := WaitingInRuntimeQueue(c); got != own {
+			t.Fatalf("with nothing unconfirmed %d wait, want all %d", got, own)
+		}
+	})
 }

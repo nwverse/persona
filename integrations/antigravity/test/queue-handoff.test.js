@@ -561,7 +561,7 @@ const jpeg = Buffer.from('ffd8ffdb0043' + '00'.repeat(65) + 'ffc0000b' + '00'.re
   'ffda000a' + '00'.repeat(8) + '12ff0034ffd9', 'hex')
 const photo = { mime: 'image/jpeg', data: jpeg.toString('base64') }
 
-test('native image receipts require the cursor, caption and every image in order, including late files', async t => {
+test('native image receipts require the time, caption and every image in order, including late files', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'queue-media-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const q = createQueuedInputs(dir, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
@@ -573,12 +573,11 @@ test('native image receipts require the cursor, caption and every image in order
   const step = { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: input.text, media,
     step_index: 11, created_at: new Date(Math.floor(input.dispatch.at / 1000) * 1000).toISOString() }
   const check = steps => q.reconcile(SESSION, steps, () => false)
-  for (const change of [{ status: 'RUNNING' }, { step_index: 10 }, { created_at: new Date(0).toISOString() },
+  for (const change of [{ status: 'RUNNING' }, { created_at: new Date(0).toISOString() },
     { source: 'MODEL' }, { content: '' }, { media: [] }, { media: media.slice(1) }, { media: media.toReversed() },
     { client_msg_id: 'other' }]) {
     assert.equal(await check([{ ...step, ...change }]), undefined)
   }
-  assert.equal(await check([{ ...step, content: 'Earlier' }, step]), undefined)
   const late = [{ ...step, media: [media[0], { mime_type: photo.mime, uri: 'late.jpg' }] }]
   assert.equal(await check(late), undefined)
   assert.equal(q.lookup(SESSION, input.clientMsgId), 'uncertain')
@@ -605,6 +604,65 @@ function nativeQueue(t, text, images = [], options) {
   mkdirSync(logs, { recursive: true })
   return { events, dir, brain, q, input, step, logs, check: steps => q.reconcile(SESSION, steps, () => false) }
 }
+
+// What a written message is recognised by is its text and its time (claimSteps). The texts here are made up; the first
+// two differences are the ones that kept a real queue paused.
+for (const [what, text, change, before = []] of [
+  ['characters nobody sees', 'Check the \u200b\u200bbuild log, then report.', { content: 'Check the build log, then report.' }],
+  ['a step number that was used before', 'Check the build log.', { step_index: 10 }],
+  ['another place among the messages', 'Check the build log.', { step_index: 13 }, [{ content: 'Earlier', step_index: 11 }]],
+]) {
+  test(`a written message is found in spite of ${what}, also after a restart`, async t => {
+    const { q, dir, step, check } = nativeQueue(t, text)
+    const steps = [...before.map(other => ({ ...step, ...other })), { ...step, ...change }]
+    const restarted = createQueuedInputs(dir, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
+    assert.equal(restarted.restore(SESSION).length, 1, 'an older version left it in the queue')
+    assert.deepEqual(await restarted.reconcile(SESSION, steps, () => false), [])
+    assert.equal(restarted.lookup(SESSION, 'relay'), 'confirmed')
+    assert.deepEqual(await check(steps), [])
+    assert.equal(q.clientMsgId(SESSION, steps.at(-1).step_index, steps.at(-1).content, steps.length, step.created_at), 'relay')
+  })
+}
+
+test('a message stays unconfirmed when its text, its time or its claim is in doubt', async t => {
+  const refuses = async (text, make, what) => {
+    const { q, step, check } = nativeQueue(t, text)
+    assert.equal(await check(make(step)), undefined, what)
+    assert.equal(q.lookup(SESSION, 'relay'), 'uncertain', what)
+  }
+  const at = (step, ms) => new Date(Date.parse(step.created_at) + ms).toISOString()
+  const shifted = { step_index: 10 }
+  await refuses('Go on, please', step => [{ ...step, ...shifted, content: 'Go on please' }], 'punctuation')
+  await refuses('Go on', step => [{ ...step, ...shifted, content: 'Goon' }], 'a space')
+  await refuses('Go\non', step => [{ ...step, ...shifted, content: 'Goon' }], 'a line break')
+  await refuses('\u200b\u200b', step => [{ ...step, content: '' }], 'nothing to see')
+  await refuses('Go on', step => [{ ...step, ...shifted, created_at: at(step, 62_000) }], 'much later')
+  await refuses('Go on', step => [{ ...step, content: 'Earlier' }, { ...step, step_index: 12 }, { ...step, step_index: 13 }], 'two that read the same')
+})
+
+test('messages that read the same take one step each, in the order they were written', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'queue-same-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'brain', SESSION), { recursive: true })
+  const q = createQueuedInputs(dir, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
+  const inputs = ['one', 'two'].map(clientMsgId => ({ text: 'Go on', images: [], clientMsgId }))
+  q.replace(SESSION, [], inputs)
+  q.dispatch(SESSION, inputs[0], 1, 10)
+  q.dispatch(SESSION, inputs[1], 2, 10)
+  const step = { type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: 'Go on',
+    created_at: new Date(Math.floor(inputs[0].dispatch.at / 1000) * 1000).toISOString() }
+  const first = { ...step, content: 'Earlier', step_index: 9 }
+  assert.equal(await q.reconcile(SESSION, [first, { ...step, step_index: 10 }], () => false), undefined, 'one step for two messages')
+  assert.deepEqual(await q.reconcile(SESSION, [first, { ...step, step_index: 10 }, { ...step, step_index: 11 }], () => false), [])
+  assert.equal(q.clientMsgId(SESSION, 10, 'Go on', 2, step.created_at), 'one')
+  assert.equal(q.clientMsgId(SESSION, 11, 'Go on', 3, step.created_at), 'two')
+
+  const later = { text: 'Go on', images: [], clientMsgId: 'three' }
+  q.replace(SESSION, [], [later])
+  q.dispatch(SESSION, later, 4, 11)
+  assert.equal(await q.reconcile(SESSION, [first, { ...step, step_index: 10 }, { ...step, step_index: 11 }], () => false), undefined, 'both steps are taken')
+  assert.equal(q.lookup(SESSION, 'three'), 'uncertain')
+})
 
 // The node tests verify the same vectors with the real encoder. Keep the companion suite Node-only.
 const jpegEchoes = JSON.parse(readFileSync(new URL('./fixtures/jpeg-echo.json', import.meta.url)))
@@ -3821,6 +3879,24 @@ test('cold queue isolates uncertain dispatch until a matching native export arri
   await fx.restart()
   assert.deepEqual(fx.row().queued, ['Do this later', 'Do this last'])
   assert.deepEqual(history.prompts(), ['Opening turn', 'Opening turn'])
+})
+
+// Antigravity left two characters nobody sees out of what it recorded, and the queue stayed paused through every restart.
+test('a queue that an older version left paused goes on by itself after the update', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  await queue('Check the \u200b\u200bbuild log.', 'stuck')
+  history.reply('Ready')
+  history.respond(0)
+  await until('it was written', () => history.prompts().length === 2, SLOW)
+  await fx.runtime.stop()
+  history.input('Check the build log.')
+  history.reply('The build passed.')
+  await fx.restart()
+  await call('session.items')
+  await until('nothing is queued any more', () => fx.row() && !fx.row().queued && !fx.row().queued_unconfirmed, SLOW)
+  await call('session.send', { assistant: true, text: 'And the tests?', client_msg_id: 'next' })
+  await until('the next one runs', () => history.prompts().length === 3, SLOW)
+  assert.deepEqual(history.prompts().slice(1), ['Check the \u200b\u200bbuild log.', 'And the tests?'], 'nothing was sent twice')
 })
 
 // A queued message that leads with a quote (`> ` lines, as the apps send "Quote") and lost its write receipt clears once

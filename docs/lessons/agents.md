@@ -3126,3 +3126,10 @@ counted as "not ready yet". The session stayed listed as blocked by a dialog no 
 screen card. A send from the phone worked, because it falls back to the plain screen. So a check that waits on
 `readPaneANSI` asks `plainScreen(pane)` first and reads the plain screen there, where any text in the box but the
 new-session tip counts as a draft.
+
+## A message was in the conversation and its queue stayed paused for days (2026-12-25)
+
+Two Antigravity queues each held one message as unconfirmed, though both had been answered. One had two zero-width spaces
+that Antigravity left out of its record, so the texts differed. The other had been recorded under the very step number
+that was saved as "the last step before the write". Supervision for both conversations waited behind them. So recognize a
+message by what it says and when, not by its place or number, and let one in doubt hold nothing else back.

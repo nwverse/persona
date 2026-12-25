@@ -348,6 +348,51 @@ function queuedText(text: unknown) {
   return comparablePromptText(text);
 }
 
+// Characters without a width that nobody sees. Antigravity leaves them out of what it records (#41339). Spaces, line
+// breaks and punctuation stay: they make another text.
+const ZERO_WIDTH_RE = /[\u200b-\u200d\u2060\ufeff]/g;
+const seenText = (text: unknown) => queuedText(text).replace(ZERO_WIDTH_RE, "");
+
+// Antigravity dates an input to when it took it, also when it writes it down much later.
+const CLAIM_WINDOW_MS = 60_000;
+
+/** Whether step is what Antigravity recorded of input, wherever it stands in the transcript. */
+function records(input: QueuedInput, step: NativeStep): boolean {
+  const { at } = input.dispatch!, created = Date.parse(step.created_at!), text = seenText(input.text);
+  return !step.client_msg_id && step.status === "DONE" && Number.isSafeInteger(step.step_index) && !isTruncatedStep(step) &&
+    atOrAfter(created, at) && created <= at + CLAIM_WINDOW_MS && !!text && seenText(step.content) === text &&
+    mediaImages(step).length === input.images.length;
+}
+
+/** The steps that record written inputs, by content and time. A place in the transcript can shift, and Antigravity can
+ *  use a step number again, so neither keeps an input unconfirmed. Inputs that read the same take one step each, in the
+ *  order they were written. When there are more or fewer steps than inputs, nobody can say which is which: no claim. */
+function claimSteps(state: State, steps: readonly NativeStep[]) {
+  const claims = new Map<NativeStep, QueuedInput>();
+  const groups = new Map<string, QueuedInput[]>();
+  for (const input of state.inputs) {
+    if (!input.dispatch) continue;
+    const key = `${input.images.length}:${seenText(input.text)}`;
+    groups.set(key, [...groups.get(key) ?? [], input]);
+  }
+  if (!groups.size) return claims;
+  let ordinal = 0;
+  const free = steps.filter(step => {
+    if (!explicitInput(step)) return false;
+    ordinal++;
+    const own = echoDigest(step.native_step_index ?? step.step_index, cleanUserText(step.content), step.created_at);
+    return !state.receipts.some(receipt => receipt.echo?.ordinal === ordinal && hasEchoDigest(receipt.echo, own));
+  });
+  for (const inputs of groups.values()) {
+    inputs.sort((a, b) => a.dispatch!.at - b.dispatch!.at);
+    const found = free.filter(step => inputs.some(input => records(input, step)));
+    if (found.length === inputs.length && found.every((step, i) => records(inputs[i]!, step))) {
+      found.forEach((step, i) => claims.set(step, inputs[i]!));
+    }
+  }
+  return claims;
+}
+
 function hasTruncatedField(step: NativeStep): boolean {
   return !!step.truncated_fields?.includes("content");
 }
@@ -371,8 +416,8 @@ function matchesCursor(input: QueuedInput, step: NativeStep): boolean {
   if (step.client_msg_id && step.client_msg_id !== input.clientMsgId) return false;
   if (step.status !== "DONE" || !Number.isSafeInteger(step.step_index) ||
       !(step.step_index! > d.after) || !atOrAfter(Date.parse(step.created_at!), d.at)) return false;
-  const text = queuedText(input.text);
-  return (!!text || !!input.images.length) && queuedText(step.content) === text &&
+  const text = seenText(input.text);
+  return (!!text || !!input.images.length) && seenText(step.content) === text &&
     (step.media == null ? !input.images.length : Array.isArray(step.media) && step.media.length === input.images.length);
 }
 
@@ -1214,6 +1259,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
 
     const confirmed = new Map<QueuedInput, Echo>();
     const amended = new Map<string, Echo>();
+    const claims = claimSteps(state, steps), claimed = new Set(claims.values());
     for (const step of steps) {
       if (!explicitInput(step)) continue;
       ordinal++;
@@ -1224,7 +1270,8 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       const markerCount = countTruncationMarkers(step.content);
       const truncated = truncatedField || markerCount > 0;
 
-      const input = step.client_msg_id ? byId.get(step.client_msg_id) : byOrdinal.get(ordinal);
+      const claim = claims.get(step), placed = byOrdinal.get(ordinal);
+      const input = step.client_msg_id ? byId.get(step.client_msg_id) : claim ?? (placed && claimed.has(placed) ? undefined : placed);
       current = undefined;
       if (input && !confirmed.has(input)) {
         current = { step, reason: truncated ? "missing" : "mismatch" };
@@ -1325,7 +1372,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
           let imagesMatched = true;
           let verifiedEntry: VerifiedMediaEntry | undefined;
           if (!step.client_msg_id) {
-            if (!matchesCursor(input, step)) continue;
+            if (!claim && !matchesCursor(input, step)) continue;
             if (input.images.length) {
               const match = await matchesImages(input, step, brain);
               if (match.kind !== "match") {

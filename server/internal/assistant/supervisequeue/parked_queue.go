@@ -3,15 +3,17 @@ package supervisequeue
 import (
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // IdleParkedRuntimeQueue reports whether c has positively reported idle or done while still holding
 // non-relayed messages parked in its own runtime queue (for example, a runtime that advertises
-// QueueSendNow and has queued inputs waiting to drain).
+// QueueSendNow and has queued inputs waiting to drain). See relaypriority.WaitingInRuntimeQueue for what
+// counts.
 func IdleParkedRuntimeQueue(c proto.Session) bool {
 	return (c.Status == proto.StatusIdle || c.Status == proto.StatusDone) && !c.Starting &&
-		len(c.Queued) > int(c.QueuedRelayed) &&
+		relaypriority.WaitingInRuntimeQueue(c) > 0 &&
 		c.Capabilities != nil && c.Capabilities.QueueSendNow != nil && *c.Capabilities.QueueSendNow
 }
 
