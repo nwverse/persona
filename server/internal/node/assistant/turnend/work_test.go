@@ -157,7 +157,12 @@ func TestTheLineHasNoWordsOfTheConversation(t *testing.T) {
 	if line := w.End(well(""), false, false, "my \"own\"\nlauncher", strings.Repeat("m", 200), "", began); !strings.Contains(line, "launcher=my__own__launcher asked_model="+strings.Repeat("m", 80)+" ") {
 		t.Fatalf("a name did not become one word: %q", line)
 	}
-	for name, want := range map[string]string{"/Users/someone/models/q.gguf": "q.gguf", `C:\Users\someone\q.gguf`: "q.gguf", "~/models/q": "q", "file:///Users/someone/q.gguf": "q.gguf", "C:/Users/someone/q.gguf": "q.gguf", "https://user:secret@example.com": "example.com", "anthropic/claude-opus-5-6": "anthropic/claude-opus-5-6"} {
+	for name, want := range map[string]string{
+		"/Users/someone/models/q.gguf": "q.gguf", "C:/Users/someone/q.gguf": "q.gguf", `C:\Users\someone\q.gguf`: "q.gguf", "~/models/q": "q",
+		"file:///Users/someone/q.gguf": "url", "https://user:secret@example.com": "url", "https://host/v1?token=correcthorse": "url",
+		"host/v1?token=correcthorse": "host/v1", "q#correcthorse": "q", "?correcthorse": "-",
+		"anthropic/claude-opus-5-6": "anthropic/claude-opus-5-6",
+	} {
 		w.Message(message(called(work, "{}")), began)
 		if line := w.End(well(""), false, false, "claude", name, "", began); !strings.Contains(line, "asked_model="+want+" ") {
 			t.Fatalf("the model %q reads %q", name, line)

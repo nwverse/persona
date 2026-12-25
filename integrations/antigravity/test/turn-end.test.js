@@ -59,7 +59,12 @@ test('the line is one line of bare words, whatever the names are', async (t) => 
   const end = { id: RAW, brainDir: inFolder(t, {}), launcher: 'my "own"\nlauncher', asked: 'claude-sonnet-5-6', stop: 'a reason of a gateway', startedAt: 1000, endedAt: 65000.4 }
   assert.equal(await lookAtTurnEnd({ tools: 2, last: 'tool_use' }, end), 'conversation 11111111: turn_end_without_text runtime=agy launcher=my__own__launcher ' +
     'asked_model=claude-sonnet-5-6 reported_model=- stop=other tools=2 last_step=tool_use runtime_text_chars=0 background=false elapsed_ms=64000')
-  for (const [name, want] of [['/Users/someone/q.gguf', 'q.gguf'], ['C:\\Users\\someone\\q.gguf', 'q.gguf'], ['file:///Users/someone/q.gguf', 'q.gguf'], ['C:/Users/someone/q.gguf', 'q.gguf'], ['https://user:secret@example.com', 'example.com'], ['anthropic/claude-opus-5-6', 'anthropic/claude-opus-5-6']]) {
+  for (const [name, want] of [
+    ['/Users/someone/q.gguf', 'q.gguf'], ['C:/Users/someone/q.gguf', 'q.gguf'], ['C:\\Users\\someone\\q.gguf', 'q.gguf'], ['~/models/q', 'q'],
+    ['file:///Users/someone/q.gguf', 'url'], ['https://user:secret@example.com', 'url'], ['https://host/v1?token=correcthorse', 'url'],
+    ['host/v1?token=correcthorse', 'host/v1'], ['q#correcthorse', 'q'], ['?correcthorse', '-'],
+    ['anthropic/claude-opus-5-6', 'anthropic/claude-opus-5-6'],
+  ]) {
     assert.match(await lookAtTurnEnd({ tools: 1, last: 'tool_use' }, { ...end, asked: name }), new RegExp(` asked_model=${want} `))
   }
 })
@@ -102,6 +107,7 @@ test('the reply is looked for in the record between this turn\'s message and the
     ['no record', [], false, 0],
     ['the page shows its error', [...before, ...own, at(14, { type: 'ERROR_MESSAGE', error: WORDS })], true, 6],
     ['the page shows its error, with a note after it', [...before, ...own, at(14, { type: 'ERROR_MESSAGE', error: WORDS }), at(14, { type: 'CHECKPOINT' })], true, 7],
+    ['the page shows the error of a reply marked done', [...before, ...own, at(14, { type: 'PLANNER_RESPONSE', status: 'DONE', content: '', error: WORDS })], true, 6],
     ['the page shows its failed reply', [...before, ...own, at(14, { type: 'PLANNER_RESPONSE', status: 'ERROR', error: WORDS })], true, 6],
   ]) {
     const got = recordOf(steps, started, ended)

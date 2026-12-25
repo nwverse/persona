@@ -136,15 +136,20 @@ func (w *Work) End(result []byte, told, background bool, launcher, asked, report
 		t.last, chars, background, now.Sub(t.began).Milliseconds())
 }
 
-// pathLike is a name that is a path or a URL: a local model can be named by its path, and a remote one by a URL with a
-// password in it, which is nobody's business.
-var pathLike = lazyre.New(`^[/~.]|^[A-Za-z]:/|\\|://`)
+// pathLike is a name that is a path: a local model can be named by its file.
+var pathLike = lazyre.New(`^[/~.]|^[A-Za-z]:/|\\`)
 
 // word is a name as one word of the line: "-" for none, with anything a name of a launcher or a model does not have
-// as "_". Of a path only the end stays.
+// as "_". Of a path only the file's name stays. Nothing of a URL does, nor what follows a "?" or "#": a key can be there.
 func word(s string) string {
+	if strings.Contains(s, "://") {
+		return "url"
+	}
 	if pathLike.MatchString(s) {
-		s = s[strings.LastIndexAny(s, `/\@`)+1:]
+		s = s[strings.LastIndexAny(s, `/\`)+1:]
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = s[:i]
 	}
 	if s == "" {
 		return "-"

@@ -8,7 +8,7 @@
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import { extractBackground } from "./background.js";
-import { mapToolCall, parseTranscriptBuffer } from "./map.js";
+import { isPlannerErrorStep, mapToolCall, parseTranscriptBuffer } from "./map.js";
 
 interface EndStep {
   step_index?: number;
@@ -104,15 +104,18 @@ export function recordOf<Step extends EndStep>(steps: readonly Step[], startedAt
   const next = steps.findIndex((step, i) => i > from && step.type === "USER_INPUT");
   const own = steps.slice(Math.max(from, 0), next < 0 ? undefined : next);
   const end = own.filter(step => !NOTES.has(step.type ?? "")).at(-1), model = own.filter(step => step.type === "PLANNER_RESPONSE").at(-1)?.model;
-  const failed = end?.type === "ERROR_MESSAGE" || end?.type === "PLANNER_RESPONSE" && /ERROR$/.test(end.status ?? "");
+  const failed = end?.type === "ERROR_MESSAGE" || isPlannerErrorStep(end);
   return { shown: failed || workOf(own).reply > 0, model: typeof model === "string" ? model : "", before };
 }
 
 // A name as one word: what is in quotes is taken out of a log line before it goes to a log service. A local model can be
-// named by its path, and a remote one by a URL with a password in it, which is nobody's business: only the end stays.
-const PATH = /^[/~.]|^[A-Za-z]:\/|\\|:\/\//;
-const word = (name?: string) =>
-  (name && PATH.test(name) ? name.split(/[/\\@]/).at(-1) : name || "-")!.replace(/[^\w.:/@-]/g, "_").slice(0, 80) || "-";
+// named by its path: only the file's name stays. Nothing of a URL does, nor what follows a "?" or "#": a key can be there.
+const PATH = /^[/~.]|^[A-Za-z]:\/|\\/;
+const word = (name = "") => {
+  if (name.includes("://")) return "url";
+  const own = PATH.test(name) ? name.split(/[/\\]/).at(-1)! : name;
+  return own.split(/[?#]/)[0]!.replace(/[^\w.:/@-]/g, "_").slice(0, 80) || "-";
+};
 
 /** The line about such a turn, or undefined when the page has its end from the record. runtime_text_chars is always 0, for
  *  the same reason. */
