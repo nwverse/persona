@@ -144,10 +144,10 @@ struct InlineFileIconsTests {
 
     /// Where the renderer leaves a space out, the words are still two, and so is their sentence.
     @Test func aSpaceThatIsNotDrawnStillPartsTheWords() throws {
-        let drawn = DrawnWords.of(MarkdownContent("alpha\n**beta** gamma\n[site](https://example.com) delta, *eta* theta."))
-        #expect(drawn.text == "alpha\nbetagamma\nsitedelta, eta theta.")
+        let drawn = DrawnWords.of(MarkdownContent("alpha\n**beta** gamma\n[site](https://example.com) delta, *zeta* kappa."))
+        #expect(drawn.text == "alpha\nbetagamma\nsitedelta, zeta kappa.")
         func at(_ word: String) -> Int { (drawn.text as NSString).range(of: word).location }
-        for word in ["alpha", "beta", "gamma", "delta", "eta", "theta"] {
+        for word in ["alpha", "beta", "gamma", "delta", "zeta", "kappa"] {
             let found = try #require(drawn.word(at: at(word) + 1))
             #expect(found.word == word && (drawn.text as NSString).substring(with: found.range) == word)
         }
