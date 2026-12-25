@@ -707,24 +707,39 @@ func CutOf(before, now []proto.Item) (out CutItems) {
 	return out
 }
 
-// Report puts c into the answer to a rewind that asked for it. Like any page it has no picture data, and it has at most MaxBranchItems
-// whole, the first and the last ones. finish adds to them what the transcript does not have (nil: nothing).
+// maxReport bounds the items of an answer, in bytes: a computer's answer that is too large (60 MiB) is not passed on at all.
+const maxReport = 32 << 20
+
+// Report puts c into the answer to a rewind that asked for it. Like any page it has no picture data. It has at most MaxBranchItems and
+// maxReport whole, the first and the last ones. finish adds to them what the transcript does not have (nil: nothing).
 func (c CutItems) Report(asked bool, finish func([]proto.Item), answer map[string]any) map[string]any {
 	if !asked || len(c.items) == 0 {
 		return answer
 	}
-	out := assistantwire.RewindReport{Items: c.items, After: proto.ItemID(c.after)}
-	if over := len(c.items) - MaxBranchItems; over > 0 {
-		const half = MaxBranchItems / 2
-		for _, it := range c.items[half : half+over] {
-			out.Omitted = append(out.Omitted, proto.ItemID(it.ID))
-		}
-		out.Items = slices.Concat(c.items[:half], c.items[half+over:])
-	}
 	if finish != nil {
-		finish(out.Items)
+		finish(c.items)
 	}
-	out.Items = proto.WithoutImageData(out.Items)
+	items := proto.WithoutImageData(c.items)
+	head, tail := 0, len(items) // one from each end in turn
+	for room := maxReport; head < tail && head+len(items)-tail < MaxBranchItems; {
+		at := head
+		if head > len(items)-tail {
+			at = tail - 1
+		}
+		raw, _ := json.Marshal(items[at])
+		if room -= len(raw); room < 0 && head > 0 {
+			break
+		}
+		if at == head {
+			head++
+		} else {
+			tail--
+		}
+	}
+	out := assistantwire.RewindReport{Items: slices.Concat(items[:head], items[tail:]), After: proto.ItemID(c.after)}
+	for _, it := range items[head:tail] {
+		out.Omitted = append(out.Omitted, proto.ItemID(it.ID))
+	}
 	answer["cut"] = out
 	return answer
 }

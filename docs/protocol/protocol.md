@@ -5926,7 +5926,7 @@ resumed at all (`No message found with message.uuid`), so it stays `rewind_befor
 
 **What is archived**: what the computer says it cut, and nothing else. The manager asks with `report_cut: true`, and the answer has `cut`:
 `{items, omitted?, after?}`, the items that went, in order and as a page of `session.items` has them without picture data, and the item the
-conversation goes on after. Of more than 2,000 items it has the first and the last 1,000 whole, and in `omitted` the ids of those between;
+conversation goes on after. Of more than 2,000 items, or 32 MiB, it has the first and the last ones whole, and in `omitted` the ids of those between;
 they count, and quotes of them are superseded. The branch, the quotes and the cards are made of that. Nothing is read back after the
 rewind, so it does not matter what goes in next. `cut` is not passed on to clients. A computer that does not know the question answers with
 `target_item_id` alone, and the branch is what was read before, from that point on. The rewinds of one conversation are done one after the

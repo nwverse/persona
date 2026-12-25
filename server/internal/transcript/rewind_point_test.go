@@ -509,6 +509,25 @@ func TestCutOfIsWhatWent(t *testing.T) {
 	}
 }
 
+// An answer that is too large does not arrive, so of very much text the middle is told by its ids alone too.
+func TestCutOfFitsAnAnswer(t *testing.T) {
+	items := []proto.Item{{ID: "kept"}}
+	for i := range 1500 {
+		items = append(items, proto.Item{ID: strconv.Itoa(i), Text: strings.Repeat("a", 47<<10)})
+	}
+	raw, err := json.Marshal(CutOf(items, items[:1]).Report(true, nil, map[string]any{}))
+	var got struct {
+		Cut assistantwire.RewindReport `json:"cut"`
+	}
+	if err != nil || json.Unmarshal(raw, &got) != nil || len(raw) > maxReport+1<<20 || len(raw) < maxReport/2 {
+		t.Fatalf("%d bytes, %v", len(raw), err)
+	}
+	n := len(got.Cut.Items)
+	if n+len(got.Cut.Omitted) != 1500 || got.Cut.Items[0].ID != "0" || got.Cut.Items[n-1].ID != "1499" || string(got.Cut.Omitted[0]) != strconv.Itoa((n+1)/2) {
+		t.Fatalf("%d items from %s to %s, %d omitted from %s", n, got.Cut.Items[0].ID, got.Cut.Items[n-1].ID, len(got.Cut.Omitted), got.Cut.Omitted[0])
+	}
+}
+
 // A rewind to the first message has a new transcript started in place of the old one. The old one is listed as a branch of the new
 // one, before its first message and after, and can be read.
 func TestATranscriptStartedAnewListsTheOldOne(t *testing.T) {
