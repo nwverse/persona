@@ -176,10 +176,10 @@ export interface HealthClaimAbortResponse {
 
 const claimBase = (id: string) => `/extensions/${enc(id)}/-/health-claim`;
 
-/** Only an installed, enabled, local, official-market `health` extension surfaces the owner takeover entry. */
+/** True for an installed, local, official-market `health` extension (enabled or disabled). */
 export function isOfficialHealthExtension(d: HubExtensionDetail | null | undefined): boolean {
   if (!d || d.id !== HEALTH_EXTENSION_ID) return false;
-  if (d.source !== "installed" || d.enabled === false || d.attached || d.read_only) return false;
+  if (d.source !== "installed" || d.attached || d.read_only) return false;
   const market = marketOf(d.origin) || d.market || "";
   return market === "official";
 }
@@ -311,26 +311,22 @@ export function abortHealthClaim(
   );
 }
 
-const CHECK_KEY_PREFIX = "settings-extensions.health_claim_check_";
-const GUIDANCE_KEY_PREFIX = "settings-extensions.health_claim_guidance_";
-const PHASE_KEY_PREFIX = "settings-extensions.health_claim_phase_";
-
 function safeCodeKey(code: string): string {
   return code.trim().toLowerCase().replace(/[^a-z0-9_]/g, "_");
 }
 
 export function healthClaimCheckLabel(code: string): string {
-  const key = `${CHECK_KEY_PREFIX}${safeCodeKey(code)}`;
+  const key = `settings-extensions.health_claim_check_${safeCodeKey(code)}`;
   return hasKey(key) ? t(key) : t("settings-extensions.health_claim_check_unknown", { code });
 }
 
 export function healthClaimGuidanceLabel(code: string): string {
-  const key = `${GUIDANCE_KEY_PREFIX}${safeCodeKey(code)}`;
+  const key = `settings-extensions.health_claim_guidance_${safeCodeKey(code)}`;
   return hasKey(key) ? t(key) : t("settings-extensions.health_claim_guidance_unknown", { code });
 }
 
 export function healthClaimPhaseLabel(phase?: string): string {
   if (!phase?.trim()) return t("settings-extensions.health_claim_phase_unknown");
-  const key = `${PHASE_KEY_PREFIX}${safeCodeKey(phase)}`;
+  const key = `settings-extensions.health_claim_phase_${safeCodeKey(phase)}`;
   return hasKey(key) ? t(key) : phase;
 }

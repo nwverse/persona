@@ -100,11 +100,11 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	}
 	if method == "assistant.segment.retire" {
 		id, _ := p["session_id"].(string)
-		return n.assistantSegmentRetire(ctx, id, segmentEpochParam(p["segment_epoch"]), segmentEpochParam(p["superseded_at_epoch"]))
+		return n.assistantSegmentRetire(ctx, id, nodeassistant.SegmentEpochParam(p["segment_epoch"]), nodeassistant.SegmentEpochParam(p["superseded_at_epoch"]))
 	}
 	if method == "assistant.segment.restore" {
 		id, _ := p["session_id"].(string)
-		return n.assistantSegmentRestore(ctx, id, segmentEpochParam(p["segment_epoch"]))
+		return n.assistantSegmentRestore(ctx, id, nodeassistant.SegmentEpochParam(p["segment_epoch"]))
 	}
 	if method == "assistant.segment.input" {
 		id, _ := p["session_id"].(string)

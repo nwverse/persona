@@ -78,7 +78,8 @@ META_ARCHIVE_AT = "archive_seen_at"
 CATCH_UP_CHATS = 30
 CATCH_UP_MESSAGES = 50
 FEED_SYNC_LIMIT = 500
-INITIAL_UNREAD_CHATS = 30
+# Gaps closed per connection, direct chats first; what is left over is closed on the next one.
+FEED_GAP_CHATS = 100
 HISTORY_PAGE_DEFAULT = 50
 HISTORY_PAGE_MOST = 200
 HISTORY_CHATS_CACHE_SECONDS = 60
@@ -750,8 +751,9 @@ class Connector:
                 self._log("catching up failed: %s" % type(e).__name__)
 
     def _sync_feed_on_connect(self):
-        """Populate known conversations from Feishu's feed and pull recent messages for unread chats so a freshly
-        signed-in account sees existing unread DMs and mentions right away without waiting for new pushes."""
+        """Populate known conversations from Feishu's feed and close the gaps it shows: chats the store has messages
+        of, muted ones included, and unread chats it has nothing of, so a freshly signed-in account sees existing unread
+        DMs and mentions right away and a reconnect also brings chats that wrote for the first time while down."""
         feed_fn = getattr(self.backend, "feed_cards", None)
         if not feed_fn or not self._signed_in:
             return
@@ -762,42 +764,43 @@ class Connector:
             return
         now = time.time()
         chats = result.get("chats") or []
-        valid_chats = []
-        unread_candidates = []
-        for item in chats:
-            if self._catch_stop.is_set():
-                return
-            if not isinstance(item, dict) or not item.get("id"):
-                continue
-            valid_chats.append(item)
-            if item.get("unread", 0) > 0 and item.get("last_position", 0) > 0 and not item.get("done"):
-                if item.get("kind") == "dm" or item.get("mute") != "muted" or item["id"] in self.inbox_triage_chats:
-                    unread_candidates.append(item)
+        valid_chats = [item for item in chats if isinstance(item, dict) and item.get("id")]
         if valid_chats:
             self.store.upsert_feed_chats(valid_chats, now)
-        for m in result.get("messages") or []:
+        behind = []
+        for item in valid_chats:
             if self._catch_stop.is_set():
                 return
-            if isinstance(m, dict) and m.get("id") and m.get("chat"):
-                self.on_message(m)
-        unread_candidates.sort(key=lambda c: (0 if c.get("kind") == "dm" else 1, -(c.get("last_at") or 0)))
-        for item in unread_candidates[:INITIAL_UNREAD_CHATS]:
-            if self._catch_stop.is_set():
-                return
-            cid = item["id"]
             last_pos = int(item.get("last_position") or 0)
-            known = self.store.newest_position(cid)
+            known = self.store.newest_position(item["id"])
             if last_pos <= known:
                 continue
-            want = min(max(int(item.get("unread") or 0), CONTEXT_LINES), CATCH_UP_MESSAGES)
-            first = max(known + 1, last_pos - want + 1)
+            unread = int(item.get("unread") or 0)
+            wanted = (item.get("kind") == "dm" or item.get("mute") != "muted" or item["id"] in self.inbox_triage_chats)
+            if known:
+                behind.append((item, known + 1, last_pos))
+            elif unread > 0 and wanted and not item.get("done"):
+                behind.append((item, last_pos - max(unread, CONTEXT_LINES) + 1, last_pos))
+        behind.sort(key=lambda gap: (0 if gap[0].get("kind") == "dm" else 1, -(gap[0].get("last_at") or 0)))
+        for item, first, last_pos in behind[:FEED_GAP_CHATS]:
+            if self._catch_stop.is_set():
+                return
+            first = max(first, last_pos - CATCH_UP_MESSAGES + 1, 1)
             try:
-                for m in self.backend.history(cid, list(range(first, last_pos + 1))):
+                for m in self.backend.history(item["id"], list(range(first, last_pos + 1))):
                     if self._catch_stop.is_set():
                         return
                     self.on_message(m)
             except Exception as e:
-                self._log("fetching initial unread failed: %s" % type(e).__name__)
+                self._log("fetching a gap failed: %s" % type(e).__name__)
+        # The feed brings the newest message of each chat. The newest position kept is what tells a gap, so these come
+        # last, and never for a chat that was behind: one whose gap is still open would look complete ever after.
+        gaps = {item["id"] for item, _, _ in behind}
+        for m in result.get("messages") or []:
+            if self._catch_stop.is_set():
+                return
+            if isinstance(m, dict) and m.get("id") and m.get("chat") and m["chat"] not in gaps:
+                self.on_message(m)
         if chats:
             self._dirty.set()
 

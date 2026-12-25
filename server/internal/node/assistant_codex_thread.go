@@ -138,7 +138,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if !c.p.visitor {
 		// AGENTS.md supplies the bounded entry. Codex has no native .agents/rules loader, so the exact remainder
 		// travels on both start and resume through its authoritative developer-instruction channel.
-		remainder, err := assistantInstructionRemainder(cwd, true)
+		remainder, err := nodeassistant.AssistantInstructionRemainder(cwd, true)
 		if err != nil {
 			return err
 		}
@@ -150,7 +150,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		if c.p.agent == "codex" && c.p.origin != originInbox {
 			system = n.localSystemLayer(cwd, c.p.model)
 		}
-		if dev := prompts.RenderCodexInstructions(memoryPrompt, joinInstructionRemainderAndPolicy(remainder, system)); dev != "" {
+		if dev := prompts.RenderCodexInstructions(memoryPrompt, nodeassistant.JoinInstructionRemainderAndPolicy(remainder, system)); dev != "" {
 			params["developerInstructions"] = dev
 		}
 	}

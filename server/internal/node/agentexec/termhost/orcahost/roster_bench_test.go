@@ -50,13 +50,13 @@ func BenchmarkBotRoster(b *testing.B) {
 				m.bots = append(m.bots, bot)
 			}
 			c, r := &orcart.Client{MetaPath: m.MetaPath}, new(BotRoster)
-			if _, err := r.Read(b.Context(), c, nil); err != nil { // the first read counts every bot's items
+			if _, err := r.Read(b.Context(), c, nil, nil); err != nil { // the first read counts every bot's items
 				b.Fatal(err)
 			}
 			m.Reset()
 			reads := 0
 			for b.Loop() {
-				if roster, err := r.Read(b.Context(), c, nil); err != nil || len(roster.Bots) != 6 {
+				if roster, err := r.Read(b.Context(), c, nil, nil); err != nil || len(roster.Bots) != 6 {
 					b.Fatal(roster, err)
 				}
 				reads++
