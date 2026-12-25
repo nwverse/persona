@@ -3,9 +3,12 @@ package okr
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
@@ -358,5 +361,193 @@ func TestPresentationOrderGroupAndNumericSort(t *testing.T) {
 	want := []string{"c", "a", "b"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("order = %v, want %v", got, want)
+	}
+}
+
+func presentationWideSpec(columnCount int) okrwire.FactSpec {
+	spec := presentationTestSpec("pres-v1")
+	for len(spec.Columns) < columnCount {
+		id := okrwire.FactColumnID(fmt.Sprintf("metric-%d", len(spec.Columns)))
+		spec.Columns = append(spec.Columns, okrwire.FactColumn{ID: id, Type: okrwire.FactColumnNumber})
+	}
+	return spec
+}
+
+func presentationColumnRefs(spec okrwire.FactSpec, count int) []okrwire.PresentationColumnRef {
+	refs := make([]okrwire.PresentationColumnRef, 0, count)
+	for i := 0; i < count; i++ {
+		refs = append(refs, okrwire.PresentationColumnRef{ID: spec.Columns[i].ID})
+	}
+	return refs
+}
+
+func TestPresentationTableColumnLimitMatchesWireSchema(t *testing.T) {
+	spec := presentationWideSpec(16)
+	rows := presentationTestRows(1)
+	for _, tc := range []struct {
+		name      string
+		kind      okrwire.PresentationKind
+		columns   int
+		wantErr   bool
+		wantCount int
+	}{
+		{name: "table eight columns accepted", kind: okrwire.PresentationTable, columns: 8, wantCount: 8},
+		{name: "table nine columns rejected", kind: okrwire.PresentationTable, columns: 9, wantErr: true},
+		{name: "table sixteen columns rejected", kind: okrwire.PresentationTable, columns: 16, wantErr: true},
+		{name: "matrix sixteen columns accepted", kind: okrwire.PresentationMatrixGrid, columns: 16, wantCount: 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := okrwire.PresentationSpec{
+				SchemaVersion: "pres-v1",
+				Kind:          tc.kind,
+				Columns:       presentationColumnRefs(spec, tc.columns),
+			}
+			raw, _, _, err := ProjectPresentation(spec, in, rows, 1)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected column limit error for %d columns", tc.columns)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("project %s: %v", tc.kind, err)
+			}
+			if _, err := modapi.ParseReadOnlyContextView(raw); err != nil {
+				t.Fatalf("projected %s failed wire validation: %v", tc.kind, err)
+			}
+			if tc.kind == okrwire.PresentationTable {
+				var view struct {
+					Sections []struct {
+						Items []struct {
+							Type    string     `json:"type"`
+							Columns []struct{} `json:"columns"`
+						} `json:"items"`
+					} `json:"sections"`
+				}
+				if err := json.Unmarshal(raw, &view); err != nil {
+					t.Fatal(err)
+				}
+				item := view.Sections[0].Items[0]
+				if len(item.Columns) != tc.wantCount {
+					t.Fatalf("table columns = %d, want %d", len(item.Columns), tc.wantCount)
+				}
+			}
+			if tc.kind == okrwire.PresentationMatrixGrid {
+				var view struct {
+					Sections []struct {
+						Items []struct {
+							Type    string `json:"type"`
+							Columns int    `json:"columns"`
+						} `json:"items"`
+					} `json:"sections"`
+				}
+				if err := json.Unmarshal(raw, &view); err != nil {
+					t.Fatal(err)
+				}
+				if item := view.Sections[0].Items[0]; item.Columns != tc.wantCount {
+					t.Fatalf("matrix columns = %d, want %d", item.Columns, tc.wantCount)
+				}
+			}
+		})
+	}
+}
+
+func TestProjectPresentationRejectsOverflowPageBeforeSlice(t *testing.T) {
+	spec := presentationTestSpec("pres-v1")
+	rows := presentationTestRows(1)
+	for _, kind := range []okrwire.PresentationKind{
+		okrwire.PresentationTable,
+		okrwire.PresentationMatrixGrid,
+		okrwire.PresentationChart,
+	} {
+		in := okrwire.PresentationSpec{SchemaVersion: "pres-v1", Kind: kind}
+		if kind == okrwire.PresentationChart {
+			in.Series = []okrwire.PresentationSeriesRef{{Column: "pct"}}
+		} else {
+			in.Columns = []okrwire.PresentationColumnRef{{ID: "target"}, {ID: "pct"}}
+		}
+		_, total, pageSize, err := ProjectPresentation(spec, in, rows, math.MaxInt)
+		if err == nil || !strings.Contains(err.Error(), "out of range") {
+			t.Fatalf("%s overflow page total=%d size=%d err=%v", kind, total, pageSize, err)
+		}
+	}
+}
+
+func TestProjectChartBoundsAndDisambiguatesLabels(t *testing.T) {
+	spec := presentationTestSpec("pres-v1")
+	longASCII1 := strings.Repeat("a", 128)
+	longASCII2 := strings.Repeat("a", 40) + "b" + strings.Repeat("c", 87)
+	longRune := strings.Repeat("界", 128)
+	rows := []okrwire.FactRow{
+		{Values: map[okrwire.FactColumnID]okrwire.FactValue{
+			"target": {Kind: okrwire.FactValueID, ID: okrwire.FactCellID(longASCII1)},
+			"pct":    {Kind: okrwire.FactValueNumber, Number: floatPtr(1)},
+			"score":  {Kind: okrwire.FactValueNumber, Number: floatPtr(2)},
+		}},
+		{Values: map[okrwire.FactColumnID]okrwire.FactValue{
+			"target": {Kind: okrwire.FactValueID, ID: okrwire.FactCellID(longASCII2)},
+			"pct":    {Kind: okrwire.FactValueNumber, Number: floatPtr(3)},
+			"score":  {Kind: okrwire.FactValueNumber, Number: floatPtr(4)},
+		}},
+		{Values: map[okrwire.FactColumnID]okrwire.FactValue{
+			"target": {Kind: okrwire.FactValueID, ID: okrwire.FactCellID(longRune)},
+			"pct":    {Kind: okrwire.FactValueNumber, Number: floatPtr(5)},
+			"score":  {Kind: okrwire.FactValueNumber, Number: floatPtr(6)},
+		}},
+	}
+	in := okrwire.PresentationSpec{
+		SchemaVersion: "pres-v1",
+		Kind:          okrwire.PresentationChart,
+		Series: []okrwire.PresentationSeriesRef{
+			{Column: "pct", Label: strings.Repeat("s", 64)},
+			{Column: "score", Label: strings.Repeat("s", 40) + "d" + strings.Repeat("x", 23)},
+		},
+	}
+	raw, _, _, err := ProjectPresentation(spec, in, rows, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := modapi.ParseReadOnlyContextView(raw); err != nil {
+		t.Fatalf("long chart labels failed wire validation: %v", err)
+	}
+
+	var view struct {
+		Sections []struct {
+			Items []struct {
+				Series []struct {
+					Name   string `json:"name"`
+					Points []struct {
+						Label string `json:"label"`
+					} `json:"points"`
+				} `json:"series"`
+			} `json:"items"`
+		} `json:"sections"`
+	}
+	if err := json.Unmarshal(raw, &view); err != nil {
+		t.Fatal(err)
+	}
+	series := view.Sections[0].Items[0].Series
+	if len(series) != 2 {
+		t.Fatalf("series = %d, want 2", len(series))
+	}
+	names := map[string]bool{}
+	for _, item := range series {
+		if n := len([]rune(item.Name)); n > presentationChartLabelMax {
+			t.Fatalf("series name %d runes: %q", n, item.Name)
+		}
+		if names[item.Name] {
+			t.Fatalf("duplicate series name after truncation: %q", item.Name)
+		}
+		names[item.Name] = true
+		labels := map[string]bool{}
+		for _, point := range item.Points {
+			if n := len([]rune(point.Label)); n > presentationChartLabelMax {
+				t.Fatalf("point label %d runes: %q", n, point.Label)
+			}
+			if labels[point.Label] {
+				t.Fatalf("duplicate point label after truncation: %q", point.Label)
+			}
+			labels[point.Label] = true
+		}
 	}
 }

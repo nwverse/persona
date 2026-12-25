@@ -199,7 +199,7 @@ func (h *Manager) callAssistantWaiting(method string, params, out any, deadline 
 }
 
 func (h *Manager) callAssistantWaitingCtx(ctx context.Context, method string, params, out any, deadline time.Time, per time.Duration) error {
-	retryInDoubt := method != assistantwire.MethodFeishuAction && method != assistantwire.MethodLarkxDMGuest
+	retryInDoubt := method != assistantwire.MethodFeishuAction && method != assistantwire.MethodLarkxDMGuest && method != assistantwire.MethodGuardedGuest
 	waitSleep := func(d time.Duration) error {
 		timer := time.NewTimer(d)
 		defer timer.Stop()

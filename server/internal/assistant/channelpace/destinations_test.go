@@ -2,8 +2,12 @@ package channelpace
 
 import (
 	"slices"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -71,4 +75,47 @@ func TestRelateRemembersFinishedRequests(t *testing.T) {
 	if l.Relate(r, nil); !slices.Equal(r.RelatedIDs, []string{"x-a5"}) {
 		t.Fatalf("old marks kept: %v", r.RelatedIDs)
 	}
+}
+
+// Whatever order runs of two conversations claim, fail, get asked and finish in, one conversation never has two asks
+// under way, and a conversation nobody is asking in can always be claimed.
+func TestOneAskAtATimeProperty(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		var l Ledger
+		var book sync.Mutex
+		var runs []*channel.Run
+		for i := range 6 {
+			r := directRun(strconv.Itoa(i), strconv.Itoa(i%3))
+			r.SessionID = "s" + strconv.Itoa(i%2)
+			runs = append(runs, r)
+		}
+		sending := map[*channel.Run]bool{}
+		busy := func(r *channel.Run) bool {
+			return slices.ContainsFunc(runs, func(o *channel.Run) bool { return o != r && o.SessionID == r.SessionID && (sending[o] || o.Asked()) })
+		}
+		for range rapid.IntRange(1, 40).Draw(t, "steps") {
+			if len(runs) == 0 {
+				return
+			}
+			r := rapid.SampledFrom(runs).Draw(t, "run")
+			switch {
+			case sending[r]: // the send ended
+				if rapid.Bool().Draw(t, "sent") {
+					r.Again = time.Unix(1, 0)
+				}
+				l.ReleaseAsk(r, &book)
+				delete(sending, r)
+			case r.Asked(): // answered
+				runs = slices.DeleteFunc(slices.Clone(runs), func(o *channel.Run) bool { return o == r })
+			default:
+				want := !busy(r)
+				if got := l.ClaimAsk(r, runs); got != want {
+					t.Fatalf("claim by %s = %v, want %v", r.ID, got, want)
+				}
+				if want {
+					sending[r] = true
+				}
+			}
+		}
+	})
 }

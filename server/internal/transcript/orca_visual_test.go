@@ -166,3 +166,26 @@ func TestOrcaVisualFile(t *testing.T) {
 		}
 	}
 }
+
+// A chat read from Orca's journal: only what is in the chat's own folder can be read from there, so the pages of other tools
+// keep their lines. Where only words are shown, a page is its name.
+func TestOrcaVisuals(t *testing.T) {
+	other := `::persona-visual{file="/home/example/a.html" title="A"}`
+	in := "Look:\n\n" + orcaVisualLine + "\n\n" + other + "\n::orca-visual{file=\"a.html\"}\n\n```\n" + orcaVisualLine + "\n```"
+	want := "Look:\n\n" + other + "\n\n```\n" + orcaVisualLine + "\n```"
+	words, pages := OrcaVisuals(in)
+	if words != want || !slices.Equal(pages, []VisualizationRef{{Path: "latency-by-region.html", Title: "Latency by region"}, {Path: "a.html"}}) {
+		t.Fatalf("words %q, pages %+v", words, pages)
+	}
+	if got := OrcaVisualsNamed(in); got != want+"\n\nLatency by region, a.html" {
+		t.Fatalf("named %q", got)
+	}
+	if got := OrcaVisualsNamed(orcaVisualLine); got != "Latency by region" {
+		t.Fatalf("a reply that is a page alone: %q", got)
+	}
+	for _, plain := range []string{"just prose\n\n", other, "`" + orcaVisualLine + "`"} {
+		if words, pages := OrcaVisuals(plain); words != plain || pages != nil || OrcaVisualsNamed(plain) != plain {
+			t.Errorf("%q became %q with %+v", plain, words, pages)
+		}
+	}
+}

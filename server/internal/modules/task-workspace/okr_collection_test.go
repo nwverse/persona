@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,15 +17,20 @@ import (
 )
 
 type collectionFixture struct {
+	mu       sync.Mutex
 	seat     modapi.WorkspaceDirection
 	schedule modapi.OwnedSchedule
 	reads    int
 }
 
 func (f *collectionFixture) Direction(context.Context, modapi.WorkspaceDirectionID) (modapi.WorkspaceDirection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.seat, nil
 }
 func (f *collectionFixture) Inspect(_ context.Context, key string) (modapi.OwnedSchedule, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.reads++
 	if key != f.schedule.OwnerKey {
 		return modapi.OwnedSchedule{}, errOKRForbidden
@@ -438,9 +444,12 @@ func TestCollectionSourceProofPinnedAtAuthorization(t *testing.T) {
 			if err != nil || len(rows) != 0 {
 				t.Fatalf("drifted proof wrote %d observations: %v", len(rows), err)
 			}
+			if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 0 {
+				t.Fatalf("drifted proof wrote %d evidence records", len(evidence))
+			}
 			view := readBindingView(t, s, b)
-			if view == nil || view.State != okrwire.BindingUnavailable {
-				t.Fatalf("board did not mark drifted proof unavailable: %+v", view)
+			if view == nil || view.State != okrwire.BindingLive || view.ManualAllowed || !view.NextRunAt.IsZero() {
+				t.Fatalf("board must keep reauthorization entry without execution timing: %+v", view)
 			}
 		})
 	}
@@ -574,6 +583,13 @@ func TestCoverageExcludesEvidenceFromPreviousProof(t *testing.T) {
 	if err := dispatchBoundArtifact(t, s, b, "run-old", payload); err != nil {
 		t.Fatal(err)
 	}
+	oldProof := bindingFromStore(t, s, b).Proof
+	oldEvidence := sourceEvidenceFor(t, s, b)
+	if len(oldEvidence) != 1 ||
+		oldEvidence[0].ContractDigest != oldProof.ContractDigest ||
+		oldEvidence[0].PopulationDigest != oldProof.PopulationDigest {
+		t.Fatalf("old evidence must retain its commit-time proof: %+v", oldEvidence)
+	}
 	coverage, err := s.collectionCoverage(ctx, bindingFromStore(t, s, b), "cycle")
 	if err != nil || coverage.Status != collectionCoverageComplete || coverage.MeasuredSeries != 1 {
 		t.Fatalf("initial coverage = %+v err=%v", coverage, err)
@@ -633,6 +649,27 @@ func TestCoverageExcludesEvidenceFromPreviousProof(t *testing.T) {
 		t.Fatalf("missing = %v, want both series; old run was under a prior manifest", coverage.MissingSeries)
 	}
 
+	// Replaying the old receipt under the current proof must return the deduped
+	// result without backfilling or re-stamping its immutable source evidence.
+	currentTicket, err := s.admitCollection(ctx, b.Direction, b.Tenure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var oldReport okrwire.ArtifactIngestRequest
+	if err := json.Unmarshal(payload, &oldReport); err != nil {
+		t.Fatal(err)
+	}
+	replayed, err := s.ingestBoundArtifact(ctx, currentTicket, "run-old", oldReport)
+	if err != nil || !replayed.Replayed {
+		t.Fatalf("old receipt replay = %+v, err=%v", replayed, err)
+	}
+	evidenceAfterReplay := sourceEvidenceFor(t, s, b)
+	if len(evidenceAfterReplay) != 1 ||
+		evidenceAfterReplay[0].ContractDigest != oldProof.ContractDigest ||
+		evidenceAfterReplay[0].PopulationDigest != oldProof.PopulationDigest {
+		t.Fatalf("replay altered old proof evidence: %+v", evidenceAfterReplay)
+	}
+
 	// A new run under the current proof measures both series; only its evidence
 	// is counted, even though the old record remains in the store.
 	second := map[okrwire.SeriesID]float64{"primary": 91, "secondary": 80}
@@ -661,7 +698,14 @@ func TestCoverageExcludesEvidenceFromPreviousProof(t *testing.T) {
 			{SeriesID: "not-in-manifest"},
 		},
 	}
-	if err := s.recordCollectionSourceEvidence(ctx, ticket, "occ-foreign", collectionBenchmark(s), foreign); err != nil {
+	foreignEvidence := newCollectionSourceEvidence(
+		ticket, "occ-foreign", collectionBenchmark(s), foreign, s.now().UTC(),
+	)
+	foreignOp, err := collectionSourceEvidenceOperation(foreignEvidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.commit(ctx, []modapi.RecordOperation{foreignOp}); err != nil {
 		t.Fatal(err)
 	}
 	coverage, err = s.collectionCoverage(ctx, bindingFromStore(t, s, b), "cycle")
@@ -767,6 +811,93 @@ func TestRapidReplayNeverBooksTwiceProperty(t *testing.T) {
 			map[okrwire.SeriesID]float64{"primary": value + 1}, "artifact://benchmark/property", s.now())
 		if err := dispatchBoundArtifact(t, s, b, runID, changed); !errors.Is(err, errOKRConflict) {
 			t.Fatalf("different payload on same occurrence: %v", err)
+		}
+	})
+}
+
+// TestRapidConcurrentEvidenceCommitProperty proves concurrent redeliveries
+// commit one receipt/observation/evidence batch and never rewrite evidence
+// after the binding proof is invalidated. Synchronization is the goroutine
+// barrier itself; no fixed sleep is involved.
+func TestRapidConcurrentEvidenceCommitProperty(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		ctx := t.Context()
+		s, f, b := collectionStoreSeries(t, okrwire.CycleStatusActive, "primary")
+		ticket := bindForTest(t, s, f, b)
+		value := rapid.Float64Range(1, 1000).Draw(rt, "value")
+		runID := "run-" + rapid.StringMatching("[a-z0-9]{12}").Draw(rt, "runID")
+		payload := boundBenchmarkPayload(t, s, b, runID,
+			map[okrwire.SeriesID]float64{"primary": value}, "artifact://benchmark/concurrent", s.now())
+		var report okrwire.ArtifactIngestRequest
+		if err := json.Unmarshal(payload, &report); err != nil {
+			t.Fatal(err)
+		}
+
+		workers := rapid.IntRange(2, 8).Draw(rt, "workers")
+		var wg sync.WaitGroup
+		errs := make(chan error, workers)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := s.ingestBoundArtifact(context.Background(), ticket, runID, report)
+				errs <- err
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent bound ingest failed: %v", err)
+			}
+		}
+
+		rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+		if err != nil || len(rows) != 1 {
+			t.Fatalf("concurrent commit booked %d observations: %v", len(rows), err)
+		}
+		evidence := sourceEvidenceFor(t, s, b)
+		if len(evidence) != 1 {
+			t.Fatalf("concurrent commit wrote %d evidence records", len(evidence))
+		}
+		proof := bindingFromStore(t, s, b).Proof
+		if evidence[0].ContractDigest != proof.ContractDigest ||
+			evidence[0].PopulationDigest != proof.PopulationDigest {
+			t.Fatalf("evidence proof = %+v, binding proof = %+v", evidence[0], proof)
+		}
+
+		replayed, err := s.ingestBoundArtifact(ctx, ticket, runID, report)
+		if err != nil || !replayed.Replayed {
+			t.Fatalf("sequential replay = %+v, err=%v", replayed, err)
+		}
+		if len(sourceEvidenceFor(t, s, b)) != 1 {
+			t.Fatal("receipt replay duplicated evidence")
+		}
+
+		mutation := rapid.IntRange(0, 3).Draw(rt, "proofMutation")
+		mutateBindingProof(t, s, b, func(p *collectionSourceProof) {
+			switch mutation {
+			case 0:
+				*p = collectionSourceProof{}
+			case 1:
+				p.ContractDigest = "drift"
+			case 2:
+				p.PopulationDigest = "drift"
+			default:
+				p.CycleID = "gone"
+			}
+		})
+		if err := dispatchBoundArtifact(t, s, b, runID, payload); !errors.Is(err, errOKRForbidden) {
+			t.Fatalf("proof mutation %d accepted artifact: %v", mutation, err)
+		}
+		if rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle"); err != nil || len(rows) != 1 {
+			t.Fatalf("proof mutation wrote observations: %d err=%v", len(rows), err)
+		}
+		evidence = sourceEvidenceFor(t, s, b)
+		if len(evidence) != 1 ||
+			evidence[0].ContractDigest != proof.ContractDigest ||
+			evidence[0].PopulationDigest != proof.PopulationDigest {
+			t.Fatalf("proof mutation changed evidence: %+v", evidence)
 		}
 	})
 }

@@ -1,6 +1,7 @@
 package orcaisotest
 
 import (
+	"maps"
 	"sync"
 	"testing"
 
@@ -20,17 +21,18 @@ const (
 // alone), their history, options and pending requests as the test sets them, and the chat tabs.
 type Chats struct {
 	Fake           *orcarttest.Fake
-	mu             sync.Mutex
+	listing, mu    sync.Mutex
 	state          string
 	Main           string // the main agent's own state when it differs from the row's ("": the row's)
 	requests       string // the pending requests' JSON
 	Claude         bool   // the Claude chat is listed in worktree.ps (it has had a turn)
 	codex          bool   // so is the Codex chat
 	Title, Preview string
-	Provider       string              // the Claude chat's Claude session ("" before its first message)
-	Tabs           []any               // chat tabs beyond the listed chats' (session.tabs.listAll)
-	Journal        []any               // the Codex chat's journal rows, raw: every page has them all
-	work           *orcarttest.Journal // the Codex chat's journal as Orca writes one (CodexWorks); Journal then is not used
+	Provider       string                       // the Claude chat's Claude session ("" before its first message)
+	Tabs           []any                        // chat tabs beyond the listed chats' (session.tabs.listAll)
+	Journal        []any                        // the Codex chat's journal rows, raw: every page has them all
+	work           *orcarttest.Journal          // the Codex chat's journal as Orca writes one (CodexWorks); Journal then is not used
+	queues         map[string]*orcarttest.Queue // the chats whose messages Queue follows, by session
 }
 
 // fakeCursor is the history page's liveCursor.
@@ -57,7 +59,7 @@ type fakeProviderSession struct {
 // fakeHistoryReply is agentSession.history's result envelope.
 type fakeHistoryReply struct {
 	OK              bool                 `json:"ok"`
-	Page            fakeHistoryPage      `json:"page"`
+	Page            any                  `json:"page"` // a fakeHistoryPage, or what a followed chat's Queue says
 	ProviderSession *fakeProviderSession `json:"providerSession,omitempty"`
 }
 
@@ -119,6 +121,13 @@ func NewChats(t *testing.T) *Chats {
 	o.Fake.Handle("agentSession.history", func(p orcarttest.Params) any {
 		o.mu.Lock()
 		defer o.mu.Unlock()
+		if id, _ := p["sessionId"].(string); o.queues[id] != nil {
+			provider := &fakeProviderSession{Key: "session_id", ID: CodexThread}
+			if id == ChatID {
+				provider.ID = o.Provider
+			}
+			return fakeHistoryReply{OK: true, Page: o.queues[id].Page(orcarttest.Params{"fence": 3, "epoch": "ep-1"}), ProviderSession: provider}
+		}
 		page := fakeHistoryPage{Fence: 3, Working: false, Epoch: "ep-1", Items: []any{},
 			LiveCursor: &fakeCursor{Epoch: "ep-1", Sequence: 0}}
 		switch p["sessionId"] {
@@ -166,6 +175,49 @@ func NewChats(t *testing.T) *Chats {
 	return o
 }
 
+// QueueCaps are the status.get capabilities of an Orca that lets a caller change and send a chat's waiting messages, and
+// tells which finished turns were read.
+var QueueCaps = append([]string{orcart.CapChatQueue, orcart.CapChatQueueOrder, orcart.CapActivityMarks}, ControlsCaps...)
+
+// ReadInOrca says whether the person reads each finished turn in Orca's own window as it comes in.
+func (o *Chats) ReadInOrca(reads bool) {
+	o.Fake.Handle("agentActivity.marks", func(orcarttest.Params) any {
+		read := orcarttest.Params{}
+		if reads {
+			read["structured-agent-session-"+ChatID+":aa"], read["structured-agent-session-"+CodexID+":bb"] = 1893456000000, 1893456000000
+		}
+		return orcarttest.Params{"epoch": "test", "revision": 1, "reset": true, "marks": orcarttest.Params{
+			"acknowledgedAgentsByPaneKey": read, "manuallyUnreadTurnsByPaneKey": orcarttest.Params{}}}
+	})
+}
+
+// Queue has the fake follow the messages of the chat session (ChatID or CodexID): what a turn makes wait, and what goes
+// in when, as Orca does (orcarttest.Queue). Its row works while a turn runs, and its options report steering.
+func (o *Chats) Queue(session, steering string) *orcarttest.Queue {
+	q := orcarttest.NewQueue(steering, o.trees)
+	o.mu.Lock()
+	if o.queues == nil {
+		o.queues = map[string]*orcarttest.Queue{}
+		o.Fake.SetStatus(orcarttest.Params{"capabilities": QueueCaps})
+	}
+	o.queues[session] = q
+	queues := maps.Clone(o.queues)
+	o.mu.Unlock()
+	o.Fake.AnswerQueues(queues)
+	o.Fake.Handle("agentSession.options", func(p orcarttest.Params) any {
+		options := orcarttest.Params{"current": orcarttest.Params{"permissionMode": "accept-edits", "effort": "high", "model": "opus"}}
+		o.mu.Lock()
+		followed := o.queues[p["sessionId"].(string)]
+		o.mu.Unlock()
+		if followed != nil {
+			return followed.Options(options)
+		}
+		return options
+	})
+	o.trees()
+	return q
+}
+
 // CodexWorks gives the Codex chat an exchange as Orca writes it, tool calls and file changes in rows of their own: a
 // command, an edit, a command that failed, and one that printed output; and how full its context is.
 func (o *Chats) CodexWorks(output string) {
@@ -194,8 +246,22 @@ func (o *Chats) CodexWorks(output string) {
 }
 
 func (o *Chats) trees() {
+	o.listing.Lock() // what is listed last is the chats as they are
+	defer o.listing.Unlock()
 	o.mu.Lock()
 	state, main, claude, codex, preview, title := o.state, o.Main, o.Claude, o.codex, o.Preview, o.Title
+	codexState, codexAt, claudeAt := "done", 1793850001000, 1793850000000
+	for session, q := range o.queues {
+		now := "done"
+		if q.RowWorks() {
+			now = "working"
+		}
+		if session == CodexID {
+			codexState, codexAt = now, codexAt+q.RowAt()*1000
+		} else {
+			state, claudeAt = now, claudeAt+q.RowAt()*1000
+		}
+	}
 	o.mu.Unlock()
 	if main == "" {
 		main = state
@@ -204,11 +270,11 @@ func (o *Chats) trees() {
 	if claude {
 		agents = append(agents, orcarttest.Params{"paneKey": "structured-agent-session-" + ChatID + ":aa", "agentType": "claude",
 			"state": state, "mainAgent": orcarttest.Params{"state": main}, "conversationName": title,
-			"lastAssistantMessage": preview, "updatedAt": 1793850000000})
+			"lastAssistantMessage": preview, "updatedAt": claudeAt, "stateStartedAt": claudeAt})
 	}
 	if codex {
 		agents = append(agents, orcarttest.Params{"paneKey": "structured-agent-session-" + CodexID + ":bb", "agentType": "codex",
-			"state": "done", "conversationName": "Fix the build", "updatedAt": 1793850001000})
+			"state": codexState, "conversationName": "Fix the build", "updatedAt": codexAt, "stateStartedAt": codexAt})
 	}
 	agents = append(agents, orcarttest.Params{"paneKey": "tab-1:leaf-1", "agentType": "claude", "state": "done"})
 	o.Fake.SetWorktrees(orcarttest.Params{"worktreeId": "repo::/w/app", "path": "/w/app", "branch": "refs/heads/feat",

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/orcart/journalwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // acceptedResult is agentbot.send's {"accepted":true} receipt (agents.BotSendReceipt).
@@ -248,7 +249,11 @@ func botWords(body orcart.JournalBody) (role string, blocks []agents.Block) {
 	for _, b := range body.Blocks {
 		switch {
 		case b.Type == journalwire.BlockText && strings.TrimSpace(b.Text) != "":
-			blocks = append(blocks, agents.Block{Type: b.Type, Text: b.Text})
+			text := b.Text
+			if body.Role == journalwire.RoleAssistant {
+				text = transcript.OrcaVisualsNamed(text) // the bot's full chat shows the pages
+			}
+			blocks = append(blocks, agents.Block{Type: b.Type, Text: text})
 		case b.Type == journalwire.BlockImage:
 			blocks = append(blocks, agents.Block{Type: "attachment", Name: path.Base(firstOf(b.Path, b.URL))})
 		}

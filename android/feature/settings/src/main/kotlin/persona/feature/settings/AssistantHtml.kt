@@ -34,7 +34,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,7 +46,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.launch
@@ -378,6 +376,9 @@ internal class HtmlBridgePolicy {
 
 private data class PendingHtmlConfirm(val request: HtmlBridgeRequest, val rpcId: JsonElement? = null)
 
+/** One run of a card's page, in a view of its own. */
+private data class CardRun(val item: ExtensionViewItem, val run: Int, val bridge: Boolean, val fullScreen: Boolean)
+
 /**
  * An `html` item of a card: its fallback until the sandbox is accepted; then the page in its own WebView, run while on
  * screen (at most [AssistantHtmlSandbox.MostRunning] at once), destroyed when it leaves, with adaptive ResizeObserver
@@ -528,74 +529,71 @@ private fun HtmlPage(
 
         Column(Modifier.fillMaxWidth().then(if (fullScreen) Modifier.fillMaxSize() else Modifier)) {
             Box(Modifier.fillMaxWidth().then(if (fullScreen) Modifier.weight(1f) else Modifier)) {
-                if (!stopped && slot) {
-                    val instance = run
-                    key(item, run, hasBridge, fullScreen) {
-                        AndroidView(
-                            factory = { context ->
-                                WebView(context).also { view ->
-                                    webViewRef = view
-                                    AssistantHtmlSandbox.configure(
-                                        view,
-                                        blocked = {},
-                                        gone = { asking = null; stopped = true },
-                                        onFinished = { v ->
-                                            val ctx = Sep1865HostContext(currentTheme, localeTag, displayModeName, currentWidth)
-                                            AssistantHtmlSandbox.syncTheme(v, currentTheme, ctx)
-                                        },
-                                    )
-                                    val componentKey = item.key
-                                    if (bridge != null && componentKey != null) {
-                                        WebViewCompat.addWebMessageListener(view, AssistantHtmlSandbox.BridgeObject, setOf("*")) { _, message, _, isMainFrame, _ ->
-                                            val data = message.data
-                                            val resized = policy.readResize(data, isMainFrame, instance, run)
-                                            if (resized != null) {
-                                                if (!fullScreen) measuredHeight = resized
-                                                return@addWebMessageListener
-                                            }
-                                            val hostCtx = Sep1865HostContext(currentTheme, localeTag, displayModeName, currentWidth)
-                                            val rpcEvent = Sep1865BridgeAdapter.handleInbound(data, isMainFrame, instance, run, policy, hostCtx)
-                                            if (rpcEvent != null) {
-                                                when (rpcEvent) {
-                                                    is Sep1865HostEvent.ReplyJsonRpc -> {
-                                                        val _ = runCatching { view.evaluateJavascript(Sep1865BridgeAdapter.deliveryScript(rpcEvent.payload), null) }
-                                                    }
-                                                    is Sep1865HostEvent.Resize -> {
-                                                        if (!fullScreen) measuredHeight = rpcEvent.heightDp
-                                                        rpcEvent.response?.let { resp ->
-                                                            val _ = runCatching { view.evaluateJavascript(Sep1865BridgeAdapter.deliveryScript(resp), null) }
-                                                        }
-                                                    }
-                                                    is Sep1865HostEvent.DisplayMode -> {
-                                                        if (rpcEvent.fullscreen && !fullScreen) onExpand()
-                                                        else if (!rpcEvent.fullscreen && fullScreen) onCollapse()
-                                                        rpcEvent.response?.let { resp ->
-                                                            val _ = runCatching { view.evaluateJavascript(Sep1865BridgeAdapter.deliveryScript(resp), null) }
-                                                        }
-                                                    }
-                                                    is Sep1865HostEvent.ConfirmAction -> {
-                                                        asking = PendingHtmlConfirm(rpcEvent.request, rpcEvent.rpcId)
-                                                    }
-                                                }
-                                                return@addWebMessageListener
-                                            }
-                                            policy.read(data, isMainFrame, instance, run)?.let { asking = PendingHtmlConfirm(it) }
-                                        }
+                RowView(
+                    CardRun(item, run, hasBridge, fullScreen).takeIf { !stopped && slot },
+                    make = { context, now ->
+                        WebView(context).also { view ->
+                            webViewRef = view
+                            AssistantHtmlSandbox.configure(
+                                view,
+                                blocked = {},
+                                gone = { asking = null; stopped = true },
+                                onFinished = { v ->
+                                    val ctx = Sep1865HostContext(currentTheme, localeTag, displayModeName, currentWidth)
+                                    AssistantHtmlSandbox.syncTheme(v, currentTheme, ctx)
+                                },
+                            )
+                            val componentKey = item.key
+                            if (bridge != null && componentKey != null) {
+                                WebViewCompat.addWebMessageListener(view, AssistantHtmlSandbox.BridgeObject, setOf("*")) { _, message, _, isMainFrame, _ ->
+                                    val data = message.data
+                                    val resized = policy.readResize(data, isMainFrame, now.run, run)
+                                    if (resized != null) {
+                                        if (!fullScreen) measuredHeight = resized
+                                        return@addWebMessageListener
                                     }
-                                    AssistantHtmlSandbox.load(view, item.html.orEmpty(), hasBridge, currentTheme, enableMorphDom = true)
+                                    val hostCtx = Sep1865HostContext(currentTheme, localeTag, displayModeName, currentWidth)
+                                    val rpcEvent = Sep1865BridgeAdapter.handleInbound(data, isMainFrame, now.run, run, policy, hostCtx)
+                                    if (rpcEvent != null) {
+                                        when (rpcEvent) {
+                                            is Sep1865HostEvent.ReplyJsonRpc -> {
+                                                val _ = runCatching { view.evaluateJavascript(Sep1865BridgeAdapter.deliveryScript(rpcEvent.payload), null) }
+                                            }
+                                            is Sep1865HostEvent.Resize -> {
+                                                if (!fullScreen) measuredHeight = rpcEvent.heightDp
+                                                rpcEvent.response?.let { resp ->
+                                                    val _ = runCatching { view.evaluateJavascript(Sep1865BridgeAdapter.deliveryScript(resp), null) }
+                                                }
+                                            }
+                                            is Sep1865HostEvent.DisplayMode -> {
+                                                if (rpcEvent.fullscreen && !fullScreen) onExpand()
+                                                else if (!rpcEvent.fullscreen && fullScreen) onCollapse()
+                                                rpcEvent.response?.let { resp ->
+                                                    val _ = runCatching { view.evaluateJavascript(Sep1865BridgeAdapter.deliveryScript(resp), null) }
+                                                }
+                                            }
+                                            is Sep1865HostEvent.ConfirmAction -> {
+                                                asking = PendingHtmlConfirm(rpcEvent.request, rpcEvent.rpcId)
+                                            }
+                                        }
+                                        return@addWebMessageListener
+                                    }
+                                    policy.read(data, isMainFrame, now.run, run)?.let { asking = PendingHtmlConfirm(it) }
                                 }
-                            },
-                            modifier = if (fullScreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(measuredHeight.dp),
-                            onRelease = { view ->
-                                if (webViewRef === view) webViewRef = null
-                                val _ = runCatching { WebViewCompat.removeWebMessageListener(view, AssistantHtmlSandbox.BridgeObject) }
-                                view.stopLoading()
-                                view.loadUrl("about:blank")
-                                view.destroy()
-                            },
-                        )
-                    }
-                } else if (!suspended) {
+                            }
+                            AssistantHtmlSandbox.load(view, item.html.orEmpty(), hasBridge, currentTheme, enableMorphDom = true)
+                        }
+                    },
+                    release = { view ->
+                        if (webViewRef === view) webViewRef = null
+                        val _ = runCatching { WebViewCompat.removeWebMessageListener(view, AssistantHtmlSandbox.BridgeObject) }
+                        view.stopLoading()
+                        view.loadUrl("about:blank")
+                        view.destroy()
+                    },
+                    modifier = if (fullScreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth().height(measuredHeight.dp),
+                )
+                if (!suspended && (stopped || !slot)) {
                     Text(
                         stringResource(if (stopped) R.string.settings_card_html_stopped else R.string.settings_card_html_too_many),
                         Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.m),

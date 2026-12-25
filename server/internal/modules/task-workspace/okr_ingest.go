@@ -342,13 +342,20 @@ func (s *okrStore) prepareStructuredReadings(ctx context.Context, snapshot okrwi
 	return readings, &factSet, nil
 }
 
-// ingestArtifact atomically persists all observations from one report, its durable idempotency receipt and the
-// recomputed rollups. A retry after a restart therefore cannot settle the same artifact twice.
+// ingestArtifact atomically persists all observations from one report, its durable idempotency receipt, the
+// source evidence for bound runs, and recomputed rollups. A retry after a restart therefore cannot settle the same
+// artifact twice.
 func (s *okrStore) ingestArtifact(ctx context.Context, in okrwire.ArtifactIngestRequest) (okrwire.ArtifactIngestResult, error) {
-	return s.ingestArtifactWithAdmission(ctx, in, nil, nil)
+	return s.ingestArtifactWithAdmission(ctx, in, nil, "", nil)
 }
 
-func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.ArtifactIngestRequest, ticket *collectionAdmission, admission *boundAdmissionCommit) (okrwire.ArtifactIngestResult, error) {
+func (s *okrStore) ingestArtifactWithAdmission(
+	ctx context.Context,
+	in okrwire.ArtifactIngestRequest,
+	ticket *collectionAdmission,
+	occurrenceID string,
+	admission *boundAdmissionCommit,
+) (okrwire.ArtifactIngestResult, error) {
 	if err := s.ready(); err != nil {
 		return okrwire.ArtifactIngestResult{}, err
 	}
@@ -505,6 +512,14 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 		}
 		result := okrwire.ArtifactIngestResult{ArtifactID: in.ArtifactID, Results: results}
 		receipt := okrObservationReceipt{Fingerprint: fingerprint, Artifact: &result}
+		var evidenceOp modapi.RecordOperation
+		if ticket != nil {
+			evidence := newCollectionSourceEvidence(*ticket, occurrenceID, in, result, now)
+			evidenceOp, err = collectionSourceEvidenceOperation(evidence)
+			if err != nil {
+				return okrwire.ArtifactIngestResult{}, err
+			}
+		}
 		receiptSort := []byte("q/" + okrIDHash(direction) + "/" + okrIDHash(tenure))
 		if ticket != nil {
 			receipt.BoundMeasuredAt = in.MeasuredAt
@@ -580,6 +595,9 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 			Data:       receiptData,
 		}
 		ops = append(ops, receiptOp, factOp)
+		if ticket != nil {
+			ops = append(ops, evidenceOp)
+		}
 		for _, reading := range readings {
 			index := okrFactIndex{
 				FactKey:       factKey,

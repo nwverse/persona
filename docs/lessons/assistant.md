@@ -2112,3 +2112,12 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   you add an execution state, decide that step for it too.
 - Two tools that refuse and name each other need one rule that both read (`startfailure.NextStep`), and a test over the
   states rather than over the messages.
+
+## A lock per run does not order what two runs do to one conversation (2026-12-25, #41499)
+
+- Every channel run is checked under its own lock, so "is another run being asked?" and "send the ask" were two steps
+  that two runs could both take. What a check decides about a shared conversation is claimed under the book's lock with
+  the decision itself, and released when the send ends, sent or not (`Ledger.ClaimAsk`).
+- A reader that stops at a page limit has to say so. The part that was read looks the same as the whole, and here it
+  said that nobody else was in the turn.
+- To reproduce it, hold the first send open in the test hub and check the other run meanwhile. Answering at once hides it.

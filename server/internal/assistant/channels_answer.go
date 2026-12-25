@@ -100,7 +100,7 @@ func (s *Service) checkChannelRun(id string) (mayMirror bool) {
 	c.mem.Relate(r, c.st.Runs)
 	snap := *r
 	snap.MsgIDs = slices.Clone(r.MsgIDs)
-	turnWait := prog.turnWait && channelpace.AskOutstanding(r, c.st.Runs)
+	turnWait := prog.turnWait && c.mem.AskOutstanding(r, c.st.Runs)
 	c.mu.Unlock()
 	// Another turn can own the session's busy or blocked state, even at
 	// the deadline. Check the original request before closing its watch.
@@ -207,22 +207,17 @@ func (s *Service) checkChannelRun(id string) (mayMirror bool) {
 		// The node can say the turn is over just before its last words are in: a wordless end is re-read for a few seconds.
 		c.mu.Lock()
 		unsure := !rd.Words || empty
-		if !unsure {
-			prog.unsettled = time.Time{}
-		} else if prog.unsettled.IsZero() {
-			prog.unsettled = look.Now
-		}
+		settling := channelpace.Settling(unsure, look.Now, &prog.unsettled)
 		if unsure {
 			prog.checked = time.Time{}
 		}
-		settling := unsure && look.Now.Sub(prog.unsettled) < channel.AnswerSettle
 		c.mu.Unlock()
 		if settling {
 			return
 		}
 		if empty && res.Stopped == "" {
 			c.mu.Lock()
-			wait := !snap.Asked() && channelpace.AskOutstanding(r, c.st.Runs)
+			wait := !snap.Asked() && !c.mem.ClaimAsk(r, c.st.Runs)
 			prog.turnWait = wait
 			c.mu.Unlock()
 			if wait || !snap.Asked() && s.askAgain(ctx, r, prog, rd) {
@@ -260,8 +255,10 @@ func (s *Service) checkChannelReceipt(ctx context.Context, r *channel.Run, prog 
 }
 
 // askAgain asks a turn that ended without an answer, or with one for several destinations (rd.Mixed), for one, once;
-// false when not sent (a coding agent's conversation).
+// false when not sent (a coding agent's conversation). The caller claimed the ask (ClaimAsk); it is released here.
 func (s *Service) askAgain(ctx context.Context, r *channel.Run, prog *chanLive, rd channel.Reading) bool {
+	c := &s.chans
+	defer c.mem.ReleaseAsk(r, &c.mu)
 	if r.TargetKind == channel.TargetAgent {
 		return false
 	}
@@ -289,13 +286,15 @@ func (s *Service) askAgain(ctx context.Context, r *channel.Run, prog *chanLive, 
 		return false
 	}
 	s.logf("channels: %s: no answer this turn; asked the conversation again", r.ID)
-	c := &s.chans
 	c.mu.Lock()
 	c.mem.NoteRequests(r, c.clock())
 	r.AskAgainIn(rd.Last, rd.History, rd.Rescanned, id, channel.Probe(body), c.clock().UTC())
 	if rd.Mixed {
 		prog.nextTurn() // the new turn is this run's own to show
+	} else if prog.shared { // so is this one, after what the run showed of its turn before it was shared
+		prog.from, prog.upTo, prog.shared = 0, 0, false
 	}
+	prog.live, prog.queued = "", false
 	prog.unsettled, prog.checked, prog.notFound = time.Time{}, time.Time{}, false
 	s.saveChannelStateLocked()
 	c.mu.Unlock()

@@ -219,8 +219,8 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		return nil, rewindError(rewindUnsupported, "Orca rewinds the conversation only.")
 	}
 	want := orcaSquash(prompt)
-	type message struct{ id, text string }
-	var users []message // the user's messages, newest first
+	type message struct{ id, text, shown string } // its words, and as a page shows them: a long one is cut there
+	var users []message                           // the user's messages, newest first
 	epoch := ""
 	var cursor *orcart.HistoryCursor
 	for range orcaRewindPages {
@@ -240,8 +240,9 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		items := page.Items
 		slices.SortFunc(items, func(a, b orcart.JournalItem) int { return cmp.Compare(b.Sequence, a.Sequence) })
 		for _, it := range items {
-			if text, ok := promptText(it); ok {
-				users = append(users, message{it.ItemID, orcaSquash(text)})
+			if text, ok := promptText(it, true); ok {
+				shown, _ := promptText(it, false)
+				users = append(users, message{it.ItemID, text, shown})
 			}
 		}
 		if !page.HasOlder || len(items) == 0 {
@@ -251,8 +252,11 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 	}
 	seen := 0
 	for i, m := range users {
-		if m.text != want {
-			continue
+		if orcaSquash(m.text) != want {
+			if orcaSquash(m.shown) != want {
+				continue
+			}
+			prompt = m.text // the app gets back what it only has in part
 		}
 		if seen++; seen < occurrence {
 			continue
@@ -280,15 +284,15 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 	return nil, rewindError(rewindMismatch, "The message is not where the app saw it. Reload the chat and try again. Nothing was changed.")
 }
 
-// promptText is the message to the agent a user row is, its texts one after another as the chat shows them. ok is false
-// for a row that is none and that the apps do not count either: a command, a compaction Orca ran on its own, a
-// subagent's row. A picture alone is a message without words.
-func promptText(row orcart.JournalItem) (text string, ok bool) {
+// promptText is the message to the agent a user row is, its texts one after another as the chat shows them: whole, or with
+// a long one cut as on a page. ok is false for a row that is none and that the apps do not count either: a command, a
+// compaction Orca ran on its own, a subagent's row. A picture alone is a message without words.
+func promptText(row orcart.JournalItem, whole bool) (text string, ok bool) {
 	if row.Body.Role != journalwire.RoleUser || row.AgentID != "" {
 		return "", false
 	}
 	var parts []string
-	for _, it := range chatItems([]orcart.JournalItem{row}, itemOptions{}) {
+	for _, it := range chatItems([]orcart.JournalItem{row}, itemOptions{whole: whole}) {
 		if it.Role == "user" && it.Kind == proto.KindText {
 			parts = append(parts, it.Text)
 		}
