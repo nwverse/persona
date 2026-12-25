@@ -3929,8 +3929,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       // its last temporary surface disappears in a later frame, such as an outbox bubble the queue then dedupes (#25188).
       const replacementHasVisibleSurface =
         timelineHasVisibleRows || shownPending.length > 0 || visibleOutbox.length > 0 || Boolean(bannerError);
-      suppressAutoEarlier.current = replacementHasVisibleSurface || !earlier.hasMore;
-      rewriteGuardArmed.current = replacementHasVisibleSurface;
+      // Nothing was shown before: this is the chat's first page, read again the way the main chat folds its rounds.
+      const guard = prevHistory.items.length > 0 && replacementHasVisibleSurface;
+      suppressAutoEarlier.current = guard || !earlier.hasMore;
+      rewriteGuardArmed.current = guard;
     }
 
     if (pendingCollapseScrollRef.current && collapsed) {

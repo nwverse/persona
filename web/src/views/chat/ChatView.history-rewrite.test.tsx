@@ -251,4 +251,31 @@ describe("ChatView history rewrite scroll preservation", () => {
 
     expect(loadEarlier).not.toHaveBeenCalled();
   });
+
+  it("fills a short first page that was read again before anything showed", async () => {
+    // The main chat learns how it folds its rounds while its first page is on the way, and reads it again: the page
+    // counts as a replacement, though nothing was there to replace.
+    size = { scrollHeight: 800, clientHeight: 800 };
+    const loadEarlier = vi.fn(() => Promise.resolve(undefined));
+    Object.assign(transcript, {
+      items: [],
+      history: "",
+      replaceEpoch: 0,
+      hasMore: false,
+      loading: true,
+      loadingEarlier: false,
+      earlierPage: undefined,
+      streaming: "",
+      loadEarlier,
+    });
+    act(() => applyCompleteSessions([row]));
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    expect(loadEarlier).not.toHaveBeenCalled();
+
+    Object.assign(transcript, { items: latestOnly, history: "agy:conv:rev1", replaceEpoch: 1, hasMore: true, loading: false });
+    act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+
+    expect(loadEarlier).toHaveBeenCalledOnce();
+  });
 });
