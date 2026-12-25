@@ -38,6 +38,11 @@ describe("the same item in a history told anew", () => {
     for (const [id, item] of found) expect([item.ts, item.text, item.tool_input], id).toEqual([old[+id.split("#")[0]! - 1]!.ts, old[+id.split("#")[0]! - 1]!.text, old[+id.split("#")[0]! - 1]!.tool_input]);
     expect(carryReader(old, cut, found, ["27#0"])).toEqual({ from: "27#0", id: "9#0", exact: true });
     expect(matchItems(old, old).size).toBe(old.length); // and an unchanged one is known whole
+    // the same words under the same number say nothing without a time, nor under a name of its own at another time
+    const ok = (over: Partial<Item>): Item => ({ id: "7#0", seq: 7, role: "user", kind: "tool_result", text: "ok", ...over });
+    expect(matchItems([ok({})], [ok({})]).size).toBe(0);
+    expect(matchItems([ok({ id: "step-3#0", ts: at(1) })], [ok({ id: "step-3#0", ts: at(2) })]).size).toBe(0);
+    expect(matchItems([ok({ id: "step-3#0", ts: at(1) })], [ok({ id: "step-3#0", ts: at(1), text: "ok, and more" })]).size).toBe(1);
   });
   it("is not guessed when two say the same in the same second, or when it has no time", () => {
     const [u, , c] = chat(1) as [Item, Item, Item];

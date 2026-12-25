@@ -137,7 +137,6 @@ export async function reachReader({ prev, page, reading, opened, older, range, s
     clearTimeout(timer);
     clearInterval(watch);
     signal?.removeEventListener("abort", end);
-    end();
   }
 }
 

@@ -165,7 +165,7 @@ describe("a history told anew while the reader is above the end", () => {
     act(() => second.render(<Drawer />));
     await answer("after_seq=16", page("h1", [], { to_seq: 16, has_more: false })); // it starts from the saved copy
     reading = ["a2#0"];
-    openExpanded(["m/s:thinking:a2#0"]);
+    openExpanded(["m/s:thinking:a2#0", "m/s:work-4.0"]);
     act(() => push({ history: "h2", to_seq: 116 }));
     await answer("turns=2", page("h2", told.slice(12))); // the chat's own
     await answer("turns=2", page("h2", told.slice(12))); // the drawer's
@@ -174,7 +174,7 @@ describe("a history told anew while the reader is above the end", () => {
     await answer("before_seq=113", page("h2", told.slice(0, 12), { has_more: false }));
     expect(ids()).toEqual(told.map((i) => i.id.replace("#0", "")));
     expect(shown.carried?.reader).toEqual({ from: "a2#0", id: "new-a2#0", exact: true });
-    expect(expandedEntries("m/s:")).toEqual([["m/s:thinking:new-a2#0", true]]);
+    expect(expandedEntries("m/s:")).toEqual([["m/s:thinking:new-a2#0", true], ["m/s:work-104.0", true]]);
     act(() => second.unmount());
   });
 
