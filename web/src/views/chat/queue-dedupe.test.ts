@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { UserMessage } from "../../lib/turns";
-import { queuedRowMatchesMessage, sameWords } from "./queue-dedupe";
+import { segments, type ChatLine, type UserMessage } from "../../lib/turns";
+import { messagesInQueue, queuedRowMatchesMessage, sameWords } from "./queue-dedupe";
 
 const msg = (text: string, extra: Partial<UserMessage> = {}): UserMessage => ({
   id: `u-${text}`,
@@ -59,5 +59,53 @@ describe("queuedRowMatchesMessage", () => {
     expect(queuedRowMatchesMessage('Review <persona-file kind="file" path="/a.pdf"/>', input)).toBe(true);
     expect(queuedRowMatchesMessage('Review <persona-file kind="file" path="/b.pdf"/>', input)).toBe(false);
     expect(queuedRowMatchesMessage("Review", input)).toBe(false);
+  });
+
+  const quote = (title: string, body: string) => `<persona-context kind="quote" title="${title}" url="">\n${body}\n</persona-context>`;
+  // The bubble the transcript makes of the same wire text.
+  const echo = (raw: string) => segments([{ id: "u", seq: 1, role: "user", kind: "text", text: raw, queued: true }])[0].user!;
+
+  it("matches a context-only send whose words are the stand-in", () => {
+    const raw = `${quote("Notes", "First passage")}\n\nSee the context above.`;
+    expect(queuedRowMatchesMessage(raw, echo(raw))).toBe(true);
+    expect(queuedRowMatchesMessage(`${quote("Notes", "Second passage")}\n\nSee the context above.`, echo(raw))).toBe(false);
+  });
+
+  it("matches a file-only send whose words are the stand-in", () => {
+    const raw = 'See the context above. <persona-file kind="file" path="/a.pdf"/>';
+    expect(queuedRowMatchesMessage(raw, echo(raw))).toBe(true);
+  });
+
+  it("tells equal words with different contexts apart", () => {
+    const raw = `${quote("Notes", "First passage")}\n\nExplain this`;
+    expect(queuedRowMatchesMessage(raw, echo(raw))).toBe(true);
+    expect(queuedRowMatchesMessage(`${quote("Notes", "Second passage")}\n\nExplain this`, echo(raw))).toBe(false);
+    expect(queuedRowMatchesMessage(`${quote("Other", "First passage")}\n\nExplain this`, echo(raw))).toBe(false);
+    expect(queuedRowMatchesMessage("Explain this", echo(raw))).toBe(false);
+  });
+
+  it("matches a context the hub cut and ignores the one naming the message's source", () => {
+    const raw = `${quote("Notes", "x".repeat(200))}\n\nExplain this`;
+    const cut = `${quote("Notes", `${"x".repeat(80)}\n…（已截断，共 200 字节）`)}\n\nExplain this`;
+    expect(queuedRowMatchesMessage(raw, echo(cut))).toBe(true);
+    const source = '<persona-context kind="message-source" title="" url="">\nx\n</persona-context>';
+    expect(queuedRowMatchesMessage(`${source}\n${raw}`, msg("Explain this", { contexts: echo(raw).contexts }))).toBe(true);
+  });
+});
+
+describe("messagesInQueue", () => {
+  const line = (id: string, text: string, seg: object = {}, live = false) =>
+    ({ kind: "segment", id, live, seg: { id, user: msg(text, { id }), steps: [], turnWaiting: true, ...seg } }) as unknown as ChatLine;
+  const two = [line("a", "Same"), line("b", "Same", { turnWaiting: undefined }, true)];
+
+  it("gives k matching rows to the newest k waiting messages", () => {
+    expect(messagesInQueue([], two)).toEqual([]);
+    expect(messagesInQueue(["Same"], two)).toEqual(["b"]);
+    expect(messagesInQueue(["Same", "Same"], two)).toEqual(["b", "a"]);
+    expect(messagesInQueue(["Same", "Other"], [...two, line("c", "Third")])).toEqual(["b"]);
+  });
+
+  it("skips messages that no longer wait", () => {
+    expect(messagesInQueue(["Same"], [two[0], line("b", "Same", { steps: [{}] }), line("c", "Same", { turnWaiting: undefined })])).toEqual(["a"]);
   });
 });
