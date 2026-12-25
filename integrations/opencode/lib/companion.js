@@ -700,7 +700,8 @@ export function createOpencodeCompanion(options = {}) {
 
   async function database(forceRetry = false) {
     if (db) return db
-    if (!forceRetry && dbFailedAt && now() - dbFailedAt < 60_000) return null
+    // One that is not there yet costs nothing to look for: OpenCode makes it with its first session.
+    if (!forceRetry && dbFailedAt && !dbMissing && now() - dbFailedAt < 60_000) return null
     try {
       const opened = await openDb()
       if (opened) {
@@ -716,9 +717,10 @@ export function createOpencodeCompanion(options = {}) {
         dbMissing = false
       }
     } catch (err) {
+      const missed = dbMissing
       dbFailedAt = now()
       dbMissing = isDbNotFoundError(err)
-      log(`persona: opencode db: ${err.message}`)
+      if (!missed || !dbMissing) log(`persona: opencode db: ${err.message}`)
     }
     return db ?? null
   }
