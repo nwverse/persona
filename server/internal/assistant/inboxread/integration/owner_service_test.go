@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -424,7 +425,7 @@ func TestInboxWriteBoundaryRollbackAndVersionConflict(t *testing.T) {
 					return
 				}
 			}
-			time.Sleep(time.Millisecond)
+			runtime.Gosched()
 		}
 	}
 	st.mu.Unlock()
