@@ -39,10 +39,10 @@ func TestPersonNoopWritePreservesMtimeAndMutationVersion(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	e.WritePersonSummary(pid)
 	if _, err := st.putProfile(pid, "ext:profile-sync", sampleProfile("Maintains deployment calendar"), baseAt); err != nil {
 		t.Fatal(err)
 	}
+	e.WritePersonSummary(pid)
 	if err := ageFiles(st.Dir, time.Hour); err != nil {
 		t.Fatal(err)
 	}
