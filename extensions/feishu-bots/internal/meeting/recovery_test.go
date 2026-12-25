@@ -287,6 +287,8 @@ func TestRecoverActiveMeetingsConvergesExpiredDisabledAndDuplicateRecords(t *tes
 	}))
 	defer fakeHub.Close()
 
+	var leaveMu sync.Mutex
+	var leftMeetingIDs []string
 	fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/open-apis/auth/v3/tenant_access_token/internal":
@@ -294,6 +296,11 @@ func TestRecoverActiveMeetingsConvergesExpiredDisabledAndDuplicateRecords(t *tes
 		case "/open-apis/vc/v1/bots/events":
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{}}})
 		case "/open-apis/vc/v1/bots/leave":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			leaveMu.Lock()
+			leftMeetingIDs = append(leftMeetingIDs, body["meeting_id"])
+			leaveMu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
 		}
 	}))
@@ -326,6 +333,17 @@ func TestRecoverActiveMeetingsConvergesExpiredDisabledAndDuplicateRecords(t *tes
 	gotExp, _ := st.FindMeeting("", "mt_expired")
 	if gotExp.Status != "ended" || gotExp.LinesCount != 1 || gotExp.Summary != "Backfilled summary for expired meeting." {
 		t.Fatalf("unexpected expired meeting convergence: %+v", gotExp)
+	}
+	leaveMu.Lock()
+	leftExpired := false
+	for _, id := range leftMeetingIDs {
+		if id == "vc_expired" {
+			leftExpired = true
+		}
+	}
+	leaveMu.Unlock()
+	if !leftExpired {
+		t.Fatalf("expected BotLeaveMeeting called for expired meeting vc_expired, got %v", leftMeetingIDs)
 	}
 	gotDis, _ := st.FindMeeting("", "mt_disabled")
 	if gotDis.Status != "ended" {
@@ -533,4 +551,104 @@ func TestIsMeetingEndedErrorCoverage(t *testing.T) {
 			t.Fatalf("expected isMeetingEndedError(%v) == false", err)
 		}
 	}
+}
+
+func TestRecoverRespectsInFlightJoinAndKeepsLinesCountMonotonicAndStripsAutoJoinCursor(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC)
+
+	// 1. Recovery must respect joiningByBot / joiningByMeeting reservations.
+	if err := st.SaveMeeting(store.MeetingRecord{
+		ID:        "mt_conflict_join",
+		BotID:     "bot_busy",
+		MeetingID: "vc_conflict",
+		MeetingNo: "555666777",
+		Status:    "active",
+		JoinedAt:  now.Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Upgraded/compacted active meeting with pre-existing LinesCount=50 and no JSONL file
+	// must advance monotonically to 51 on next activity instead of dropping to 1.
+	if err := st.SaveMeeting(store.MeetingRecord{
+		ID:            "mt_monotonic",
+		BotID:         "bot_mono",
+		MeetingID:     "vc_mono",
+		MeetingNo:     "888999000",
+		Status:        "active",
+		JoinedAt:      now.Add(-5 * time.Minute),
+		LinesCount:    50,
+		PollPageToken: "internal_cursor_secret",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+		case "/open-apis/vc/v1/bots/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{}}})
+		case "/open-apis/vc/v1/bots/leave":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		}
+	}))
+	defer fakeFeishu.Close()
+
+	mgr := NewManager(st, nil, nil)
+	mgr.now = func() time.Time { return now }
+	mgr.pollInterval = time.Hour
+
+	// Simulate an in-flight join reservation on bot_busy.
+	mgr.mu.Lock()
+	mgr.joiningByBot["bot_busy"] = "555666777"
+	mgr.joiningByMeeting["555666777"] = "bot_busy"
+	mgr.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	client := feishu.NewClient("cli_x", "sec_x", "feishu").WithBaseURL(fakeFeishu.URL)
+	bots := []store.BotConfig{
+		{ID: "bot_busy", Name: "Busy", Enabled: true, AppID: "cli_1", AppSecret: "sec_1"},
+		{ID: "bot_mono", Name: "Mono", Enabled: true, AppID: "cli_2", AppSecret: "sec_2"},
+	}
+
+	resumed := mgr.RecoverActiveMeetings(ctx, bots, func(store.BotConfig) *feishu.Client { return client })
+	if resumed != 1 {
+		t.Fatalf("expected only bot_mono resumed while bot_busy is joining, got %d", resumed)
+	}
+	if rec, _ := st.FindMeeting("bot_busy", "mt_conflict_join"); rec.Status != "ended" {
+		t.Fatalf("expected conflicting active record to converge to ended, got %+v", rec)
+	}
+
+	// Verify AutoJoinExternal already_joined strips PollPageToken.
+	autoRes := mgr.AutoJoinExternal(ctx, ExternalAutoJoinRequest{MeetingNo: "888999000"}, bots, func(store.BotConfig) *feishu.Client { return client })
+	if autoRes.Status != "already_joined" || autoRes.Meeting == nil {
+		t.Fatalf("expected already_joined with meeting snapshot, got %+v", autoRes)
+	}
+	if autoRes.Meeting.PollPageToken != "" {
+		t.Fatalf("expected PollPageToken stripped from AutoJoinExternal response, got %q", autoRes.Meeting.PollPageToken)
+	}
+
+	// Ingest one new caption on bot_mono and verify LinesCount advances monotonically to 51.
+	mgr.OnMeetingActivity("bot_mono", "", "", feishu.MeetingActivityEvent{
+		MeetingID:   "vc_mono",
+		EventID:     "ev_mono_1",
+		SpeakerName: "Alice",
+		Text:        "New line after upgrade",
+		Source:      "push",
+	})
+	monoRec, _ := st.FindMeeting("bot_mono", "mt_monotonic")
+	if monoRec.LinesCount != 51 {
+		t.Fatalf("expected monotonic LinesCount=51, got %d", monoRec.LinesCount)
+	}
+
+	cancel()
+	time.Sleep(60 * time.Millisecond)
 }

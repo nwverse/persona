@@ -155,8 +155,11 @@ func TestMCPMeetingTranscriptToolAndUIRendering(t *testing.T) {
 		t.Fatalf("unexpected latest meeting output: %+v", latestOut)
 	}
 	rawLatest, _ := json.Marshal(latestOut)
-	if strings.Contains(string(rawLatest), "super-secret") || strings.Contains(string(rawLatest), "secret_cursor") {
+	if strings.Contains(string(rawLatest), "super-secret") || strings.Contains(string(rawLatest), "secret_cursor") || strings.Contains(string(rawLatest), "sk-abcdefghijklmnopqrstuvwx") {
 		t.Fatalf("transcript output leaked secret or internal cursor: %s", string(rawLatest))
+	}
+	if errStr, _ := latestOut["error"].(string); !strings.Contains(errStr, "[REDACTED]") {
+		t.Fatalf("expected secret in meeting error to be redacted in MCP output, got %q", errStr)
 	}
 
 	// 4. Query by mt_ ID with tail=true & limit=2.
@@ -203,8 +206,8 @@ func TestMCPMeetingTranscriptToolAndUIRendering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("feishubots_list failed: %v", err)
 	}
-	if strings.Contains(listRes.(wire.MCPToolCallResult).Text, "secret_cursor") {
-		t.Fatalf("feishubots_list leaked PollPageToken: %s", listRes.(wire.MCPToolCallResult).Text)
+	if strings.Contains(listRes.(wire.MCPToolCallResult).Text, "secret_cursor") || strings.Contains(listRes.(wire.MCPToolCallResult).Text, "sk-abcdefghijklmnopqrstuvwx") {
+		t.Fatalf("feishubots_list leaked PollPageToken or secret in error: %s", listRes.(wire.MCPToolCallResult).Text)
 	}
 
 	// 8. UI rendering: verify meetings section displays status, lines count, summary indicator,
