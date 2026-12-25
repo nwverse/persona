@@ -132,13 +132,23 @@ func TestBriefDirectionsFailsClosedOnIncompleteSnapshot(t *testing.T) {
 	}
 
 	// Seed a daily routine with facts=true so POST /api/v1/assistant/routines/{id}/run drives briefDirections.
-	routineBody := `{"routines":[{"id":"brief-guard","label":"Morning Brief","prompt":"Summarize","repeat":"daily","time":"09:00","enabled":true,"facts":true,"session_id":"main-brief-chat"}]}`
-	if rec := doHTTP(http.MethodPut, "/api/v1/assistant/routines", routineBody); rec.Code != http.StatusOK {
-		t.Fatalf("PUT /api/v1/assistant/routines: %d %s", rec.Code, rec.Body.String())
+	routineBody := `{"routines":[{"title":"Morning Brief","prompt":"Summarize","time":"09:00","enabled":true,"facts":true}]}`
+	putRec := doHTTP(http.MethodPut, "/api/v1/assistant/routines", routineBody)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/assistant/routines: %d %s", putRec.Code, putRec.Body.String())
 	}
+	var putResp struct {
+		Routines []struct {
+			ID string `json:"id"`
+		} `json:"routines"`
+	}
+	if err := json.Unmarshal(putRec.Body.Bytes(), &putResp); err != nil || len(putResp.Routines) == 0 || putResp.Routines[0].ID == "" {
+		t.Fatalf("decode routines response: %s (err=%v)", putRec.Body.String(), err)
+	}
+	routineID := putResp.Routines[0].ID
 
 	// 1. Incomplete snapshot: briefDirections fails closed with 0 sessions.exists probes and no orphan/closed wait line.
-	if rec := doHTTP(http.MethodPost, "/api/v1/assistant/routines/brief-guard/run", `{}`); rec.Code != http.StatusOK {
+	if rec := doHTTP(http.MethodPost, "/api/v1/assistant/routines/"+routineID+"/run", `{}`); rec.Code != http.StatusOK {
 		t.Fatalf("POST run (incomplete): %d %s", rec.Code, rec.Body.String())
 	}
 	hub.mu.Lock()
@@ -160,7 +170,7 @@ func TestBriefDirectionsFailsClosedOnIncompleteSnapshot(t *testing.T) {
 	hub.incomplete = false
 	hub.existsReply = false
 	hub.mu.Unlock()
-	if rec := doHTTP(http.MethodPost, "/api/v1/assistant/routines/brief-guard/run", `{}`); rec.Code != http.StatusOK {
+	if rec := doHTTP(http.MethodPost, "/api/v1/assistant/routines/"+routineID+"/run", `{}`); rec.Code != http.StatusOK {
 		t.Fatalf("POST run (complete): %d %s", rec.Code, rec.Body.String())
 	}
 	hub.mu.Lock()

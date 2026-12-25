@@ -99,9 +99,9 @@ func startLocalBusTestServer(t *testing.T, devices []assistant.Device) (string, 
 			case assistantwire.MethodDevice:
 				var dc assistant.DeviceCall
 				if json.Unmarshal(params, &dc) == nil && dc.Method == assistantwire.DeviceDevicesList {
-					return json.Marshal(map[string]any{"devices": devices})
+					return map[string]any{"devices": devices}, nil
 				}
-				return json.RawMessage(`{}`), nil
+				return map[string]any{}, nil
 			default:
 				return map[string]any{}, nil
 			}
