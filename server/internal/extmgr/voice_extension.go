@@ -404,24 +404,15 @@ func (ps *extensions) voiceDefaultTranscriber(p *extension.Extension) bool {
 	return ps.isVoice(p) || ps.voiceOfficialPackage(p)
 }
 
-// voiceArchiveSet says whether p's saved settings name a computer to archive calls on (archive_machine): the official
-// package's first version writes no archive, so such a hub keeps the built-in (builtinMarketUpgrade).
-func voiceArchiveSet(config json.RawMessage) bool {
-	var f struct {
-		ArchiveMachine string `json:"archive_machine"`
-	}
-	_ = json.Unmarshal(config, &f)
-	return strings.TrimSpace(f.ArchiveMachine) != ""
-}
-
 const gatewaySecretKey = "gateway_key"
 
 // voiceSpec gives the built-in voice extension what the hub.json entry it took over had (docs/assistant/voice.md "How the
 // extension gets its configuration"): its config as PERSONA_VOICE_HUB_CONFIG (upstreams, default, owner, notes), its
 // env and its directory, plus PERSONA_VOICE_GATEWAY_CONFIG when a quota gateway extension is configured with an API key.
-// The form's settings and key come as any extension's (PERSONA_EXTENSION_CONFIG, PERSONA_EXTENSION_SECRETS).
-func (ps *extensions) voiceSpec(p *extension.Extension, s *host.Spec, standIn bool) {
-	if !ps.isVoice(p) && !standIn { // the built-in, or the built-in standing in for an outdated package (voice_standin.go)
+// The form's settings and key come as any extension's (PERSONA_EXTENSION_CONFIG, PERSONA_EXTENSION_SECRETS). An official
+// voice package runs its own program and is not given the hub.json/derived upstream env: its manifest owns its settings.
+func (ps *extensions) voiceSpec(p *extension.Extension, s *host.Spec) {
+	if !ps.isVoice(p) {
 		return
 	}
 	if c := ps.voice; c != nil {
