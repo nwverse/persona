@@ -115,7 +115,9 @@ func (h *itemHub) run() (stop func()) {
 		h.mu.Unlock()
 	}
 	peer.OnEvent = func(event string, _ json.RawMessage) { away(event == "interaction.cancel") }
-	logf := func(format string, args ...any) { away(strings.Contains(fmt.Sprintf(format, args...), orcart.ErrNotRunning.Error())) }
+	logf := func(format string, args ...any) {
+		away(strings.Contains(fmt.Sprintf(format, args...), orcart.ErrNotRunning.Error()))
+	}
 	ended := make(chan struct{})
 	go func() { _ = peer.Serve(ctx, hubEnd) }()
 	go func() {

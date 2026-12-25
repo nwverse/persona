@@ -285,7 +285,7 @@ func NewBots(t *testing.T) *Bots {
 func (o *Bots) send(p orcarttest.Params) any {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	envelope, _ := p["envelope"].(map[string]any)
+	envelope, _ := p["envelope"].(orcarttest.Params)
 	chat, _ := envelope["sessionId"].(string)
 	id, _ := envelope["clientOperationId"].(string)
 	fingerprint, _ := envelope["payloadFingerprint"].(string)
@@ -312,9 +312,9 @@ func (o *Bots) send(p orcarttest.Params) any {
 		o.SendCodes = o.SendCodes[1:]
 		return refuse(code)
 	}
-	body, _ := p["body"].(map[string]any)
+	body, _ := p["body"].(orcarttest.Params)
 	blocks, _ := body["blocks"].([]any)
-	first, _ := blocks[0].(map[string]any)
+	first, _ := blocks[0].(orcarttest.Params)
 	text, _ := first["text"].(string)
 	o.ops[id] = fingerprint
 	o.Messages = append(o.Messages, BotMessage{Chat: chat, Text: text, OperationID: id})
