@@ -1,6 +1,6 @@
 //go:build windows
 
-package node
+package codexstart
 
 import (
 	"os"
@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-// bundledCodexAppCLI finds the native CLI installed with the desktop app. Builds
+// BundledAppCLI finds the native CLI installed with the desktop app. Builds
 // live in hash-named directories; use the newest executable when old builds remain.
-func bundledCodexAppCLI() string {
+func BundledAppCLI() string {
 	local := os.Getenv("LOCALAPPDATA")
 	if !filepath.IsAbs(local) {
 		return ""

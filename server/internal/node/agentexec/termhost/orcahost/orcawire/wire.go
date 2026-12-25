@@ -31,6 +31,8 @@ type SessionRow struct {
 	BypassAvailable     bool         `json:"bypass_available,omitempty"`
 	Capabilities        *SessionCaps `json:"capabilities,omitempty"`
 	CodexThread         string       `json:"codex_thread,omitempty"`
+	ContextTokens       int32        `json:"context_tokens,omitempty"`
+	ContextWindow       int32        `json:"context_window,omitempty"`
 	Cwd                 string       `json:"cwd"`
 	Effort              string       `json:"effort,omitempty"`
 	Efforts             []string     `json:"efforts,omitempty"`
