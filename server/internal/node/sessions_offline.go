@@ -329,7 +329,7 @@ func (n *Node) scanOffline() []proto.Session {
 			Agent: "claude", AgentSurface: m.surface,
 			Subagents: subagentsInPass(id, subagentDirectory(c.path), nil, n.backgroundScan(c.path)),
 			LastText:  snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
-			Goal: m.goal,
+			Goal: m.goal, Plan: m.plan,
 		}
 		m.putActivity(&s)
 		n.setSessionContext(&s, m)
