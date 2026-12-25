@@ -3528,7 +3528,7 @@ other change (the `pins`, `mutes` and `todos` events):
 - **Renamed in Persona** (`POST /api/v1/machines/{mid}/spaces/{wid}/rename`): pins and mutes have followed when the request is answered.
 - **Renamed at the computer** (in herdr, Orca or another host, #41280; an Orca worktree goes by its branch, so a checkout there renames it): when the computer's session list shows it. The hub keeps, for each
   session, the workspace it is in and that one's name, from the last list that showed the workspace (`server/internal/hub/sessioncache/spacebook.go`). It is that workspace under another name when a session is listed with
-  the `space_id` it had then, and the same `space_kind`, and no workspace of the computer has the old name. The id alone proves nothing, since a host may give it to another workspace.
+  the `space_id` it had then, and the same `space_kind`, and no other workspace of the computer has the old name or had it since. The id alone proves nothing, since a host may give it to another workspace.
 - **Nothing follows** when another workspace of the computer has the new name as well, when two workspaces swap names, for the home space, and for a workspace without sessions, whose name no list says. Names are the key: a
   mute carried over to a name that two workspaces share would mute one nobody chose, and Git worktrees, which go by their branch, often share one. What people see then: the workspace is no longer pinned or muted and its
   to-do takes no new Agents, as its pin, mute and link stay under the old name. They have to be made again, and hold again if the workspace gets its old name back.

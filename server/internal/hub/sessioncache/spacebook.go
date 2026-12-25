@@ -53,7 +53,8 @@ func placeOf(row *proto.Session) (place, bool) {
 // A workspace was renamed when a session is in it, by its id, now as then but under another name, and no other workspace
 // goes by the old name or the new one. The id alone proves nothing, as a host may give it to another workspace. While
 // another one has the old name, that is whose people chose it is; with the new one it would get what they chose for this
-// one. A list may lack a host that has not answered since the node started: its workspaces still have their names.
+// one. A list may lack a host that has not answered since the node started: its workspaces still have their names. One
+// that its host had left out has no claim to a name that another one had in the last list.
 func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (renamed []assistantwire.TodoSpaceRenamed) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -85,6 +86,14 @@ func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (r
 	alone := func(id, name string) bool {
 		return !slices.ContainsFunc(spaces[name], func(other string) bool { return other != id })
 	}
+	taken := func(id, name string) bool { // another workspace had name in the last list
+		for _, was := range last.at {
+			if was.Name == name && was.ID != id && !was.Left {
+				return true
+			}
+		}
+		return false
+	}
 	called := map[place]string{} // what the workspace of a session that is still in it is called now, by its ID and Name then
 	for i := range list {
 		id := list[i].SessionID
@@ -96,7 +105,7 @@ func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (r
 			r := assistantwire.TodoSpaceRenamed{MachineID: machine, Old: was.Name, New: p.Name}
 			if slices.Contains(names[p.ID], was.Name) {
 				p.Name = was.Name // as it was, or a part of what the node lists is behind: not renamed until nothing in it has the old name
-			} else if alone(p.ID, r.Old) && alone(p.ID, r.New) && !slices.Contains(renamed, r) {
+			} else if alone(p.ID, r.Old) && alone(p.ID, r.New) && !(was.Left && taken(p.ID, r.Old)) && !slices.Contains(renamed, r) {
 				renamed = append(renamed, r)
 			}
 			next.at[id], called[place{ID: was.ID, Name: was.Name}] = p, p.Name
