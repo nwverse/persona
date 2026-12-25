@@ -1440,12 +1440,12 @@ func (s *Service) queueTodoRun(ctx context.Context, id string, restart bool, exp
 	return taskapp.QueueTodoRun(ctx, s.store(), id, restart, expected)
 }
 
-// runPlanTaskStart is the shared start body; its caller owns the idle reservation through every return path.
 func taskStartUnconfirmed(err error) bool {
 	var lost startLinkLost
 	return startResultUnknown(err) || errors.As(err, &lost) || nodeMayHaveTaken(err) || errCode(err) == "identity_conflict"
 }
 
+// runPlanTaskStart relies on its caller to hold the idle reservation through every return path.
 func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTask, retry bool, onDone ...func(PlanTask)) {
 	t.planID, t.planIndex = planID, i
 	t.startSince = time.Now().UTC()

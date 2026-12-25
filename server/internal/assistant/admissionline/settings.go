@@ -382,13 +382,13 @@ const (
 	defaultExternalHostAgeSeconds  = 30
 )
 
-// validateExternalSignals rejects unusable durations and thresholds before they are stored. Zero durations select
-// the reader's defaults and a zero host threshold disables the freeze.
 // AdmissionEnabled reports whether the whole gate is on; an omitted switch defaults to enabled.
 func AdmissionEnabled(cfg assistantwire.AdmissionSettings) bool {
 	return cfg.Enabled == nil || *cfg.Enabled
 }
 
+// validateExternalSignals checks thresholds and ages before storage.
+// Zero ages use the reader's defaults. A zero host threshold disables the freeze.
 func validateExternalSignals(signals map[string]assistantwire.ExternalSignalConfig) error {
 	for machine, sig := range signals {
 		if strings.TrimSpace(machine) == "" {

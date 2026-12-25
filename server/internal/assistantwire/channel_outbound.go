@@ -41,8 +41,6 @@ type FeishuAnswerDelivery struct {
 	AllRefused bool
 }
 
-// InteractionResolveReceipt is the result of handing a channel answer to its interaction.
-// A queued receipt remains pending until the runtime confirms the selected answer.
 // InteractionResolveStatus is the closed set of receipt statuses returned for a channel answer.
 type InteractionResolveStatus string
 
@@ -91,6 +89,8 @@ func (r InteractionResolveReason) Valid() bool {
 	}
 }
 
+// InteractionResolveReceipt is the result of handing a channel answer to its interaction.
+// A queued receipt remains pending until the runtime confirms the selected answer.
 type InteractionResolveReceipt struct {
 	OK     bool                     `json:"ok"`
 	Status InteractionResolveStatus `json:"status,omitempty"`

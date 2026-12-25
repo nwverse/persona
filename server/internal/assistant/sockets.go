@@ -10,8 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/transcribejob"
 )
 
-// socketRoutes are the assistant's WebSocket routes (assistantwire.SocketRoutes), served by ServeSocket: the A2A
-// sockets, and the recording module's audio socket while the module is loaded (recording.go).
+// guardAudioSocket holds the writer lease for the stream and refuses new streams during handover.
 func guardAudioSocket(next func(*Service, http.ResponseWriter, *http.Request)) func(*Service, http.ResponseWriter, *http.Request) {
 	return func(s *Service, w http.ResponseWriter, r *http.Request) {
 		release, ok := s.writerLease.EnterAudioStream()

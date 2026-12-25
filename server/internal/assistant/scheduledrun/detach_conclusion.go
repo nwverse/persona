@@ -365,7 +365,6 @@ func FallbackConclusionBody(
 	}
 }
 
-// SplitLastTurn splits items at the last non-queued user prompt.
 func sameCoalescedUserEntry(prev, cur proto.Item) bool {
 	if prev.Role != "user" || prev.Kind == proto.KindToolResult {
 		return false

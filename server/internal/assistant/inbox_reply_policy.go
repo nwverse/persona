@@ -150,8 +150,6 @@ func replyRoute(category string, input any) string {
 	return inboxsend.LegacyReplyRouteFor(category, cfg)
 }
 
-// replyPolicyContentVersion covers the exact text the classifier saw, not only the latest source version. Merges can
-// append a restricted member's context without changing Last, so Last alone is not an authorization version.
 // replyPolicyContextTruncated also recognizes rows clipped before ReplyContextTruncated existed. A still-merged row at
 // the clipping cap cannot prove that its retained prefix was complete; fail closed and persist the boundary on new writes.
 func replyPolicyContextTruncated(it *InboxItem) bool {
@@ -166,6 +164,8 @@ func replyPolicyContextTruncated(it *InboxItem) bool {
 	return it.ReplyContextTruncated || mailIncomplete || len(it.MergedFrom) > 0 && utf8.RuneCountInString(it.Context) >= mergeCtxMax
 }
 
+// replyPolicyContentVersion binds approval to the text the classifier saw.
+// Merging restricted context can change that text without changing Last.
 func replyPolicyContentVersion(it *InboxItem) string {
 	if it == nil {
 		return ""
@@ -321,9 +321,8 @@ func mirroredLegacyReply(it *InboxItem) *InboxSuggestion {
 	return g
 }
 
-// replyInstructionForSuggestion returns the latest owner rewrite instruction not consumed by a later owner decision.
-// Reported progress and other unrelated chain entries do not consume it. A published replacement carries the chain ID,
-// but that ID authorizes only the identical generated text; every changed replacement needs its own classification.
+// chainReplyInstruction finds the latest owner instruction since confirmation or rejection.
+// Progress reports do not consume it.
 func chainReplyInstruction(chain []InboxChainEntry) *InboxChainEntry {
 	for i := len(chain) - 1; i >= 0; i-- {
 		switch chain[i].Kind {
@@ -337,6 +336,8 @@ func chainReplyInstruction(chain []InboxChainEntry) *InboxChainEntry {
 	return nil
 }
 
+// replyInstructionForSuggestion requires fresh classification unless the instruction ID and generated
+// text still match and the current policy permits reuse.
 func replyInstructionForSuggestion(it *InboxItem, proposedText string, input any) (*InboxChainEntry, bool) {
 	if it == nil {
 		return nil, false
@@ -593,7 +594,6 @@ const (
 	ReplyCategoryAutomatedDigest = "automated_digest"
 	ReplyCategoryBotCommand      = "bot_command"
 
-	// No-reply category.
 	ReplyCategoryNoReply = "no_reply"
 )
 

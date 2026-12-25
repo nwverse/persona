@@ -226,7 +226,6 @@ func (s *Service) directionTreeScheduleLocked() {
 	})
 }
 
-// directionTreeSessions schedules a rebuild when machine d can affect an open task or direction session.
 // directionTreeStop stops the tree's pending timers and waits for a comparison already running.
 func (s *Service) directionTreeStop() {
 	b := &s.dtree
@@ -244,6 +243,7 @@ func (s *Service) directionTreeStop() {
 	b.runs.Wait()
 }
 
+// directionTreeSessions schedules a rebuild when machine d can affect an open task or direction session.
 func (s *Service) directionTreeSessions(d DeviceSessions) {
 	if s.todoRunsOn(d.MachineID) || s.directionSessionsOn(context.Background(), d.MachineID, d.Sessions) {
 		s.directionTreeSoon()

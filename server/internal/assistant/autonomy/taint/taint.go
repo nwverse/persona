@@ -786,10 +786,6 @@ func (e *Tracker) ownerSpokeLocked(machine, session, keep string) {
 	e.nodeTaintsLocked(machine, session, e.nowUTC(), ends)
 }
 
-// ClearExternalDataTurnForHumanSend ends the marks of the messages the owner's devices shared in session
-// (ownerSpokeLocked) when a verified owner message is accepted by SendParams, and records clientMsgID (or a text digest
-// when no client_msg_id was provided) so a delayed session.user_spoke for that same message cannot end the mark of a
-// message shared after it.
 // clearAllExternalMarksLocked clears prior session external-data turn marks when the
 // authenticated owner starts a clean new turn (preserving queued future third-party relays
 // in extDataLines that have not yet started, and preserving keep if non-empty).
@@ -821,6 +817,9 @@ func (e *Tracker) clearAllExternalMarksLocked(machine, session, keep string) {
 	e.nodeTaintsLocked(machine, session, now, ends) // the marks of the turns the node reports running (node_turns.go)
 }
 
+// ClearExternalDataTurnForHumanSend clears prior share marks when SendParams accepts a verified owner message.
+// It records the client message ID or a text digest so a delayed session.user_spoke for that message
+// cannot clear marks from later shares.
 func (e *Tracker) ClearExternalDataTurnForHumanSend(machine, session, clientMsgID, text string, now time.Time) {
 	if e == nil {
 		return

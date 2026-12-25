@@ -635,8 +635,6 @@ func (s *Component) routes() {
 	})
 }
 
-// kbSearchInterruptedZero reports whether an HTTP result list would otherwise look like a completed empty search.
-// Cancellation after the caller disconnected is handled before this; queue, scan and unknown stops are errors.
 // filterKBMeetingNo applies the optional recording meeting-number condition to already-ranked display results.
 // A conflicting linked recording is removed; when at least one matches, only matches are returned.
 func filterKBMeetingNo(e *kb.Engine, kind, rawWant string, res []kb.Result) ([]kb.Result, bool) {
@@ -663,6 +661,8 @@ func filterKBMeetingNo(e *kb.Engine, kind, rawWant string, res []kb.Result) ([]k
 	return unlinked, false
 }
 
+// kbSearchInterruptedZero distinguishes an interrupted search from a successful empty result.
+// The caller handles disconnection first.
 func kbSearchInterruptedZero(hits int, reason string) bool {
 	// Only a completed search may return a successful empty list. A partial outcome with no displayable result is
 	// still an interrupted zero, as is a result-limit anomaly or an empty/unknown reason. In particular, a meeting-
