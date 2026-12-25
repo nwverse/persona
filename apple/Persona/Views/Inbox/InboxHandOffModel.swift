@@ -600,7 +600,7 @@ final class InboxHandOffModel {
     /// hub unable to keep its receipt), the hub's pending or unknown receipt, or an answer saying so (`assistant_in_doubt`,
     /// `delivered: unknown` or `yes`, the node lost without `delivered: none`). The sheet says to look first, and the same
     /// ask again is the same hand-off.
-    static func mayHaveGone(_ error: Error) -> Bool {
+    nonisolated static func mayHaveGone(_ error: Error) -> Bool {
         if error is InDoubt { return true }
         if error.isCancellation { return false }
         if (error as? URLError)?.code == .networkConnectionLost || error.isTimeout { return true }

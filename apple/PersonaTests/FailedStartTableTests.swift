@@ -24,7 +24,7 @@ struct FailedStartTableTests {
         case relaunched
     }
 
-    private final class Hub {
+    @MainActor private final class Hub {
         let fake = FakeHub()
         var kept: [String: String] = [:]
         /// The ids that opened a conversation.
