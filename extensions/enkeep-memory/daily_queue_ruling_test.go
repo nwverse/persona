@@ -233,7 +233,7 @@ func TestS6YieldWaitsFirstTierWithoutFailureCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.c.Cfg.StanceLayer = curate.StanceLayerShadow
-	a.c.Cfg.ModelPrimary = []string{"synthetic-route"}
+	a.c.Cfg.ModelPrimary = []string{"gemini-2.5-flash"}
 	a.c.Logf = t.Logf
 	// A tiny deterministic stance memory threshold yields before the first model call.
 	t.Setenv("ENKEEP_STANCE_MEMORY_YIELD_MIB", "1")
