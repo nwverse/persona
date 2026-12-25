@@ -1,6 +1,7 @@
 package curate
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -139,9 +140,17 @@ func (c *Curator) noteType(f entry.Facet, name string) {
 // learnTypes counts the types the action entries carry too (the daily extraction proposes them), once per entry, so
 // a type the extraction keeps using joins the table.
 func (c *Curator) learnTypes(run *store.Run) {
+	_ = c.learnTypesCtx(context.Background(), false, run)
+}
+
+func (c *Curator) learnTypesCtx(ctx context.Context, checkPause bool, run *store.Run) error {
 	s := c.St.S
 	seen := map[entry.Facet]map[string]int{}
+	steps := 0
 	for _, e := range s.Entries {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+			return err
+		}
 		if e.Type == "" || e.Facet == entry.World || !e.Live() {
 			continue
 		}
@@ -152,6 +161,9 @@ func (c *Curator) learnTypes(run *store.Run) {
 	}
 	for f, byName := range seen {
 		for _, name := range sortedKeys(byName) {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			i := slices.IndexFunc(s.Types[f], func(t entry.TypeDef) bool { return norm.Q(t.Name) == norm.Q(name) })
 			if i < 0 {
 				s.Types[f] = append(s.Types[f], entry.TypeDef{Name: name, Origin: typeProposed})
@@ -165,6 +177,7 @@ func (c *Curator) learnTypes(run *store.Run) {
 			}
 		}
 	}
+	return c.dailyLoopCheckNow(ctx, checkPause)
 }
 
 // RenameType is the user renaming a type (or merging it into another, when the new name is one already): the

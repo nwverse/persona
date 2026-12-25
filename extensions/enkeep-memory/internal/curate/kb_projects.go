@@ -143,17 +143,25 @@ func (c *Curator) MarkKBProjectsDirty(id string) {
 
 // kbProjects returns the projects used by exit compilation. A failed list read falls back to the last state list.
 func (c *Curator) kbProjects(ctx context.Context) []entry.KBProject {
-	out, _ := c.fetchKBProjects(ctx, false, true, "exits")
+	out, _ := c.kbProjectsWithBudget(ctx)
+	return out
+}
+
+func (c *Curator) kbProjectsWithBudget(ctx context.Context) ([]entry.KBProject, error) {
+	out, err := c.fetchKBProjects(ctx, false, true, "exits")
+	if err != nil && (errors.Is(err, ErrDailyStage1ReadTimeout) || (ctx != nil && ctx.Err() != nil)) {
+		return nil, err
+	}
 	if out == nil {
 		if last := c.lastProjects(); len(last) > 0 {
-			return last // preserve the authoritative exit snapshot used before the cache existed
+			return last, nil // preserve the authoritative exit snapshot used before the cache existed
 		}
 		if cached := c.cachedKBProjects(); len(cached) > 0 {
-			return cached
+			return cached, nil
 		}
-		return nil
+		return nil, nil
 	}
-	return out
+	return out, nil
 }
 
 // cachedKBProjects returns the active entries already resolved in memory. It is used only when a list/read
@@ -315,20 +323,28 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 		}
 	}
 
-	es, err := src.List(ctx, "projects")
+	var es []wire.KBEntry
+	var err error
+	timedOut, callErr := c.runStage1HubCall(ctx, "kb.list:projects", func(callCtx context.Context) error {
+		es, err = src.List(callCtx, "projects")
+		return err
+	})
+	if ctx != nil && ctx.Err() != nil {
+		if !strict {
+			c.logf("%s: knowledge-base projects not read: %v", logPrefix, ctx.Err())
+			return c.lastProjects(), ctx.Err()
+		}
+		return nil, ctx.Err()
+	}
+	if timedOut {
+		return nil, callErr
+	}
 	if err != nil {
 		if !strict {
 			c.logf("%s: knowledge-base projects not read: %v", logPrefix, err)
 			return c.lastProjects(), nil
 		}
 		return nil, err
-	}
-	if cerr := ctx.Err(); cerr != nil {
-		if !strict {
-			c.logf("%s: knowledge-base projects not read: %v", logPrefix, cerr)
-			return c.lastProjects(), nil
-		}
-		return nil, cerr
 	}
 
 	// Re-snapshot cache state after List in case concurrent MarkKBProjectsDirty calls arrived.

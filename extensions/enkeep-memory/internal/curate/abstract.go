@@ -910,8 +910,16 @@ const flagUnresolved = "unresolved_end"
 // cleanRelations retires the relations that are not ones (RelationProblem): kept with the reason, never deleted; a
 // relation with an unresolved end is marked, not retired.
 func (c *Curator) cleanRelations(run *store.Run) {
+	_ = c.cleanRelationsCtx(context.Background(), false, run)
+}
+
+func (c *Curator) cleanRelationsCtx(ctx context.Context, checkPause bool, run *store.Run) error {
 	s := c.St.S
+	steps := 0
 	for _, id := range sortedKeys(s.Entries) {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+			return err
+		}
 		e := s.Entries[id]
 		if !e.Live() || e.Pinned || e.User != nil {
 			continue
@@ -935,4 +943,5 @@ func (c *Curator) cleanRelations(run *store.Run) {
 			run.Counts["relation_retired:"+why]++
 		}
 	}
+	return c.dailyLoopCheckNow(ctx, checkPause)
 }

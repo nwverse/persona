@@ -109,7 +109,12 @@ func (c *Curator) ledgerQuotes(ctx context.Context) []string {
 		return lc.quotes
 	}
 	lc.at, lc.quotes = time.Now(), nil
-	es, err := lr.Ledger(ctx, hubapi.LedgerQuery{By: "user"})
+	var es []hubapi.LedgerEntry
+	var err error
+	_, _ = c.runStage1HubCall(ctx, "hub.ledger", func(callCtx context.Context) error {
+		es, err = lr.Ledger(callCtx, hubapi.LedgerQuery{By: "user"})
+		return err
+	})
 	var denied *hubapi.LedgerDenied
 	switch {
 	case errors.As(err, &denied):

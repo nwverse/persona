@@ -685,7 +685,7 @@ func TestSettleSubsetStreamingRecordsClaimsShadowDiffWithoutPayload(t *testing.T
 	func() {
 		st2.Lock()
 		defer st2.Unlock()
-		c.settleSubsetStreaming(today, run, nil)
+		_ = c.settleSubsetStreaming(context.Background(), false, today, run, nil)
 	}()
 
 	assertClaimsShadowDiffRecorded(t, run, logs.String(), id, text, oldDec, newDec, "claims_expired")

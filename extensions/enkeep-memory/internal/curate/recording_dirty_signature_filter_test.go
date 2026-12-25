@@ -83,7 +83,7 @@ func scanSigFilter(t *testing.T, c *Curator, id string) ([]Unit, []recordingDirt
 	c.St.Unlock()
 
 	var resolutions []recordingDirtyResolution
-	units, err := c.scanRecordingUnitsWithResolutions(context.Background(), sigFilterDay, nil, map[string]bool{}, &resolutions)
+	units, err := c.scanRecordingUnitsWithResolutions(context.Background(), sigFilterDay, nil, map[string]bool{}, &resolutions, nil)
 	if err != nil {
 		t.Fatalf("scan recordings: %v", err)
 	}
@@ -365,7 +365,10 @@ func TestRunDailyClearsUnchangedDirtyRecordingWithoutRetirement(t *testing.T) {
 	c := &Curator{Src: kb, St: st, Model: m, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return sigFilterTime }}
 
 	// Control: a dirty re-digest would treat the older evidence as superseded and retire it.
-	prior := c.soleRecordingCandidates("recordings/"+id, recordingVersionInfo{SourceRev: sig, MinutesVersion: 2}, true, false)
+	prior, err := c.soleRecordingCandidates(context.Background(), nil, false, "recordings/"+id, recordingVersionInfo{SourceRev: sig, MinutesVersion: 2}, true, false)
+	if err != nil {
+		t.Fatalf("soleRecordingCandidates: %v", err)
+	}
 	if len(prior) != 1 || prior[0].ID != entryID {
 		t.Fatalf("retirement control found %d prior entries, want %s", len(prior), entryID)
 	}

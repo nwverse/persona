@@ -1,6 +1,7 @@
 package curate
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sync"
@@ -102,7 +103,7 @@ func TestStreamingRecallRoundsMatchFullCorpusAndCutScans(t *testing.T) {
 	for start := 0; start < len(actions); start += consolidateRecallRoundActions {
 		roundStarts++
 		end := min(start+consolidateRecallRoundActions, len(actions))
-		p := buildStreamingRecallPlan(reS.S, actions[start:end], recallTop)
+		p, _ := buildStreamingRecallPlan(context.Background(), reS.S, actions[start:end], recallTop)
 		for _, acc := range p.accs {
 			if len(acc.globalTop) > recallAll {
 				t.Fatalf("global top kept %d candidates, want <= %d", len(acc.globalTop), recallAll)
@@ -194,7 +195,7 @@ func TestStreamingRecallPlansConcurrentAndRaceFree(t *testing.T) {
 			defer wg.Done()
 			start := (i * len(actions)) / 4
 			end := ((i + 1) * len(actions)) / 4
-			p := buildStreamingRecallPlan(reS.S, actions[start:end], recallTop)
+			p, _ := buildStreamingRecallPlan(context.Background(), reS.S, actions[start:end], recallTop)
 			defer p.Close()
 			got := p.recalledFor(actions[start:end])
 			if len(got) != end-start {

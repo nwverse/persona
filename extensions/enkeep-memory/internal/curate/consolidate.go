@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
@@ -338,6 +339,7 @@ func (c *Curator) consolidateExec(ctx context.Context, m model.Model, day string
 	if c.St != nil && c.St.HasColdTier() && !c.St.ColdLoaded() {
 		return c.consolidateStreamingExec(ctx, m, day, run, touched, lockStore, checkPause)
 	}
+	tStart := time.Now()
 	var consTouched map[string]bool
 	if touched != nil {
 		consTouched = make(map[string]bool, len(touched))
@@ -381,6 +383,14 @@ func (c *Curator) consolidateExec(ctx context.Context, m model.Model, day string
 	}
 	if lockStore {
 		c.St.Unlock()
+	}
+	if prog := passProgressOf(ctx); prog != nil {
+		prog.EnterStage(DailyStageS3)
+		priorReplay := 0
+		if prog.cp != nil {
+			priorReplay = prog.cp.priorRepliesForStep("consolidate")
+		}
+		c.logf("daily %s stage S3 start: pending=%d facets=%d replay_prior=%d", day, run.Counts["consolidate_pending"], len(jobs), priorReplay)
 	}
 
 	j := &consJudge{c: c, m: m, day: day, run: run, lockStore: lockStore, checkPause: checkPause}
@@ -486,14 +496,52 @@ func (c *Curator) consolidateExec(ctx context.Context, m model.Model, day string
 			c.logf("event log flush: %v", err)
 		}
 	}()
-	c.cleanRelations(run)
-	c.learnTypes(run)
-	// Guard against historical rerun/backfill status ping-pong: when day < latestActiveDay, settle only touched
-	// entries (plus their parent classes/abstracts) at effectiveToday = maxDay(day, latestActiveDay).
-	if latest := latestActiveDayOf(c.St.S); latest != "" && day < latest && consTouched != nil {
-		c.settleSubset(day, run, expandTouchedWithAncestors(c.St.S, consTouched))
-	} else {
-		c.settleAll(day, run)
+	tailCtx := ctx
+	if lockStore {
+		tailCtx = withStoreIO(ctx, newStoreIO(c.St))
+	}
+	prog := passProgressOf(ctx)
+	runSub := func(name string, fn func() error) error {
+		ts := time.Now()
+		if prog != nil {
+			prog.EnterStage("S3_" + name)
+			c.logf("daily %s stage S3 sub=%s start", day, name)
+		}
+		if err := fn(); err != nil {
+			return err
+		}
+		if prog != nil {
+			c.logf("daily %s stage S3 sub=%s done: elapsed=%.2fs", day, name, time.Since(ts).Seconds())
+		}
+		return nil
+	}
+	if err := runSub("clean_relations", func() error {
+		return c.cleanRelationsCtx(tailCtx, checkPause, run)
+	}); err != nil {
+		return err
+	}
+	if err := runSub("learn_types", func() error {
+		return c.learnTypesCtx(tailCtx, checkPause, run)
+	}); err != nil {
+		return err
+	}
+	if err := runSub("settle", func() error {
+		// Guard against historical rerun/backfill status ping-pong: when day < latestActiveDay, settle only touched
+		// entries (plus their parent classes/abstracts) at effectiveToday = maxDay(day, latestActiveDay).
+		if latest := latestActiveDayOf(c.St.S); latest != "" && day < latest && consTouched != nil {
+			return c.settleSubsetCtx(tailCtx, checkPause, day, run, expandTouchedWithAncestors(c.St.S, consTouched))
+		}
+		return c.settleSubsetCtx(tailCtx, checkPause, day, run, nil)
+	}); err != nil {
+		return err
+	}
+	if prog != nil {
+		replayed, recorded, misses := 0, 0, 0
+		if prog.cp != nil {
+			replayed, recorded, misses = prog.cp.replayStats()
+		}
+		c.logf("daily %s stage S3 done: pending=%d replayed=%d recorded=%d replay_miss=%d elapsed=%.1fs",
+			day, run.Counts["consolidate_pending"], replayed, recorded, misses, time.Since(tStart).Seconds())
 	}
 	return nil
 }
@@ -1197,6 +1245,10 @@ func recordClaimsShadowDiff(run *store.Run, id, mode string, oldDec, newDec Deci
 }
 
 func (c *Curator) settleSubset(today string, run *store.Run, onlyIDs map[string]bool) {
+	_ = c.settleSubsetCtx(context.Background(), false, today, run, onlyIDs)
+}
+
+func (c *Curator) settleSubsetCtx(ctx context.Context, checkPause bool, today string, run *store.Run, onlyIDs map[string]bool) error {
 	s := c.St.S
 	effectiveToday := maxDay(today, latestActiveDayOf(s))
 	mode := c.applicabilityMergeMode()
@@ -1235,8 +1287,12 @@ func (c *Curator) settleSubset(today string, run *store.Run, onlyIDs map[string]
 		}
 		shadowCol = newCurateShadowSettleCollector(runID)
 	}
+	steps := 0
 	for _, g := range []entry.Grain{entry.Action, entry.Class, entry.Abstract} {
 		for _, id := range ids {
+			if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+				return err
+			}
 			if onlyIDs != nil && !onlyIDs[id] {
 				continue
 			}
@@ -1317,9 +1373,13 @@ func (c *Curator) settleSubset(today string, run *store.Run, onlyIDs map[string]
 			}
 		}
 	}
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return err
+	}
 	if mode == ApplicabilityMergeShadow {
 		c.flushShadowRun(run, shadowCol)
 	}
+	return nil
 }
 
 // abstractStable: an abstract entry is stable when at least two of its member classes are.

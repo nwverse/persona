@@ -34,7 +34,7 @@ func TestRecallPlanColdPromotionAndInvalidation(t *testing.T) {
 			var scans atomic.Int64
 			reS.S.ColdStreamHook = func() { scans.Add(1) }
 
-			plan := buildStreamingRecallPlan(reS.S, []*entry.Entry{a}, recallTop)
+			plan, _ := buildStreamingRecallPlan(context.Background(), reS.S, []*entry.Entry{a}, recallTop)
 			base := plan.accs[a.ID]
 			if base == nil || base.total <= recallAll || len(base.globalTop) == 0 {
 				t.Fatalf("cold accumulator = %+v, want more than %d candidates", base, recallAll)
@@ -168,7 +168,7 @@ func TestRecallPlanUnrankedColdPromotionInvalidationMatchesFullRecall(t *testing
 		reS.Unlock()
 		t.Fatalf("expected %s to be tiered cold", unrankedID)
 	}
-	checkPlan := buildStreamingRecallPlan(reS.S, []*entry.Entry{reS.S.Entries[firstAct.ID], reS.S.Entries[targetAct.ID]}, recallTop)
+	checkPlan, _ := buildStreamingRecallPlan(context.Background(), reS.S, []*entry.Entry{reS.S.Entries[firstAct.ID], reS.S.Entries[targetAct.ID]}, recallTop)
 	targetAcc := checkPlan.accs[targetAct.ID]
 	if targetAcc.total != recallAll+1 {
 		reS.Unlock()
@@ -332,7 +332,7 @@ func TestRecallPlanUnrankedColdPromotionScanCountAndBounds(t *testing.T) {
 		reS.S.ColdStreamHook = func() { scans.Add(1) }
 
 		act := reS.S.Entries[a.ID]
-		plan := buildStreamingRecallPlan(reS.S, []*entry.Entry{act}, recallTop)
+		plan, _ := buildStreamingRecallPlan(context.Background(), reS.S, []*entry.Entry{act}, recallTop)
 		defer plan.Close()
 		if scans.Load() != 1 {
 			t.Fatalf("initial cold scans = %d, want 1", scans.Load())
@@ -389,7 +389,7 @@ func TestRecallPlanUnrankedColdPromotionScanCountAndBounds(t *testing.T) {
 		var scans atomic.Int64
 		reS.S.ColdStreamHook = func() { scans.Add(1) }
 
-		plan := buildStreamingRecallPlan(reS.S, []*entry.Entry{a}, recallTop)
+		plan, _ := buildStreamingRecallPlan(context.Background(), reS.S, []*entry.Entry{a}, recallTop)
 		defer plan.Close()
 		base := plan.accs[a.ID]
 		ranked := map[string]bool{}
