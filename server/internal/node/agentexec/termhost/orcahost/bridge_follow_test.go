@@ -482,9 +482,10 @@ func TestWritingToAChatHasItLookedAt(t *testing.T) {
 		looks          bool
 	}{
 		{"session.items", `"turns":2`, false}, {"session.items", `"after_seq":0`, false}, {"session.item", `"item_id":"1#0"`, false}, {"session.seen", `"x":1`, false},
+		{"session.visualization", `"item_id":"1#1"`, false}, // there is none: refused, and read all the same
 		{"session.send", `"text":"Go on","client_msg_id":"m-1"`, true}, {"session.interrupt", `"x":1`, true}, {"session.close", `"x":1`, true},
 	} {
-		if _, err := c.b.request(t.Context(), tc.method, json.RawMessage(`{"session_id":"persona_open",`+tc.params+`}`)); err != nil {
+		if _, err := c.b.request(t.Context(), tc.method, json.RawMessage(`{"session_id":"persona_open",`+tc.params+`}`)); (err != nil) != (tc.method == "session.visualization") {
 			t.Fatalf("%s: %v", tc.method, err)
 		}
 		looks := false

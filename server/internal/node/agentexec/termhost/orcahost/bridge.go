@@ -1059,7 +1059,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		return nil, orcaChatErr("session_gone", "orca_session_gone", nil, "")
 	}
 	switch method {
-	case "session.items", "session.item", "session.seen":
+	case "session.items", "session.item", "session.seen", "session.visualization":
 	default:
 		defer b.wroteTo(orca) // it shows at once where the chat is open
 	}
