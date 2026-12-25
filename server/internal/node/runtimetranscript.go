@@ -347,7 +347,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	if err != nil {
 		return ""
 	}
-	m := n.meta(p, st)
+	m := n.metaOfRow(p, st, s)
 	if s.Title == "" || s.Title == "Claude Code" {
 		s.Title = m.title
 	}
@@ -362,6 +362,7 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	if words := snippet(m.lastText); words != "" {
 		s.LastText = words
 	}
+	m.putQuietEnd(s)
 	s.Rev = st.Size()
 	if u := lastUsed(m, st); u.After(s.UpdatedAt) {
 		s.UpdatedAt = u.UTC()

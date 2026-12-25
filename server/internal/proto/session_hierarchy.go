@@ -178,6 +178,11 @@ type SessionHierarchy struct {
 	RuntimeDispatch bool `json:"runtime_dispatch,omitempty"`
 	// RuntimeFollowup is evidence of subsequent input, even outside Persona.
 	RuntimeFollowup bool `json:"runtime_followup,omitempty"`
+	// QuietEnd: the agent's latest turn ended with nothing to say (a bot's NO_REPLY in Orca, #41190), so its end is
+	// nothing to read. SaidAt is when the agent last said something before that turn, zero when that is not known: only
+	// words from then that nobody has seen leave the session unread. Set by the node. Use Session.QuietEnd / SetQuietEnd.
+	QuietEnd bool      `json:"quiet_end,omitempty"`
+	SaidAt   time.Time `json:"said_at,omitzero"`
 	// BackgroundUnread is the manager's list projection for selective Unread (#34961).
 	BackgroundUnread OptionalBool `json:"background_unread,omitempty"`
 	// TopicSummary carries the lightweight Conversation Topics rollup on assistant conversation list rows when a
@@ -355,7 +360,7 @@ func (h *SessionHierarchy) empty() bool {
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
 		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && len(h.QueuedUnconfirmed) == 0 && len(h.WithdrawnQueuedIDs) == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
-		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.HiddenInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.HiddenInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && !h.QuietEnd && h.SaidAt.IsZero() && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
 		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
 		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == ""
 }
@@ -400,6 +405,28 @@ func (s *Session) SetBotmuxExternalTrigger(reason BotmuxExternalTriggerReason) {
 	}
 	h := s.hierarchy()
 	h.BotmuxExternalTrigger, h.BotmuxExternalTriggerReason = reason != "", reason
+	s.setHierarchy(h)
+}
+
+// QuietEnd reports that the agent's latest turn ended with nothing to say, and when it last said something before that
+// turn (zero: not known).
+func (s *Session) QuietEnd() (saidAt time.Time, quiet bool) {
+	if s.Hierarchy == nil || !s.Hierarchy.QuietEnd {
+		return time.Time{}, false
+	}
+	return s.Hierarchy.SaidAt, true
+}
+
+// SetQuietEnd records or clears a quiet end without changing other copies of the row.
+func (s *Session) SetQuietEnd(quiet bool, saidAt time.Time) {
+	if !quiet {
+		saidAt = time.Time{}
+	}
+	if at, now := s.QuietEnd(); now == quiet && at.Equal(saidAt) {
+		return
+	}
+	h := s.hierarchy()
+	h.QuietEnd, h.SaidAt = quiet, saidAt
 	s.setHierarchy(h)
 }
 

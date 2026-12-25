@@ -389,6 +389,10 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 		w.boolean(`"scheduled_run":`, h.ScheduledRun, true)
 		w.boolean(`"runtime_dispatch":`, h.RuntimeDispatch, true)
 		w.boolean(`"runtime_followup":`, h.RuntimeFollowup, true)
+		w.boolean(`"quiet_end":`, h.QuietEnd, true)
+		if !h.SaidAt.IsZero() {
+			w.time(`"said_at":`, h.SaidAt)
+		}
 		if h.BackgroundUnread != BoolUnset {
 			w.boolean(`"background_unread":`, h.BackgroundUnread == BoolTrue, false)
 		}

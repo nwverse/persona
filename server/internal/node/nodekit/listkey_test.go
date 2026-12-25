@@ -23,6 +23,20 @@ func TestListKeyRuntimeHints(t *testing.T) {
 	}
 }
 
+func TestListKeyQuietEnd(t *testing.T) {
+	row := proto.Session{SessionID: "bot", Status: proto.StatusDone, LastText: "All merged."}
+	plain := listKey([]proto.Session{row})
+	row.SetQuietEnd(true, time.Unix(100, 0))
+	quiet := listKey([]proto.Session{row})
+	if quiet == plain || quiet != listKeyFmt([]proto.Session{row}) {
+		t.Fatal("a quiet end must be told though the row's words stay")
+	}
+	row.SetQuietEnd(true, time.Unix(200, 0))
+	if listKey([]proto.Session{row}) == quiet {
+		t.Fatal("so must when the agent last said something")
+	}
+}
+
 func TestListKeyQueueDelivery(t *testing.T) {
 	row := proto.Session{Queued: []string{"same", "same"}, Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}}
 	before := listKey([]proto.Session{row})
@@ -61,6 +75,9 @@ func listKeyFmt(list []proto.Session) string {
 			fmt.Fprintf(&b, "lineage:%q/%d/", h.AskingParentSessionID, unixOf(&h.StartedAt))
 			if h.RuntimeFollowup || h.RuntimeDispatch || h.ScheduledRun {
 				fmt.Fprintf(&b, "%t/%t/%t/", h.RuntimeFollowup, h.RuntimeDispatch, h.ScheduledRun)
+			}
+			if h.QuietEnd {
+				fmt.Fprintf(&b, "quiet:%d/", unixOf(&h.SaidAt))
 			}
 			fmt.Fprintf(&b, "%t\n", h.AgentIntroduced)
 		}

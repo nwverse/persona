@@ -1,12 +1,16 @@
 package transcript
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,6 +35,154 @@ import (
 //   - Context that has no end mark (new rules, SOUL.md: any text at all) is not cut off by a guess. It is kept as
 //     written, folded (orcaLine.kept), up to the next thing Orca marks. When nothing marked follows, or that does not
 //     read to its end, the message cannot be told from the context: the whole line stays with it, as Orca's.
+
+// ---- who runs the chat ----
+
+// Every transcript says who ran it, so the reading needs no Orca at work: Claude Code writes the client that started it
+// on each line (its entrypoint), a Codex rollout its originator on the first. Orca has named itself there since 1.4.272
+// at least. The same words in any other session are as typed.
+const (
+	orcaEntrypoint = "orca"
+	orcaOriginator = "orca_desktop"
+)
+
+// RunByOrca: the latest lines read are of a chat Orca runs.
+func (m *Meta) RunByOrca() bool { return m.OrcaRollout || m.Entrypoint == orcaEntrypoint }
+
+// inOrca: the line being read is of a chat Orca runs. A subagent's is not: what it is told and what it answers is
+// between two agents.
+func (m *Meta) inOrca() bool {
+	if m.Codex {
+		return m.OrcaRollout
+	}
+	return m.Entrypoint == orcaEntrypoint && !m.Sidechain && !m.tree.sidechain
+}
+
+// OrcaRollout reads from the first line of a transcript whether it is the rollout of a Codex chat Orca runs: what a
+// reader that starts further on puts into its Meta.
+func OrcaRollout(r io.ReaderAt) bool {
+	line := make([]byte, 64<<10) // about 20 KB in practice
+	n, _ := r.ReadAt(line, 0)
+	line, _, whole := bytes.Cut(line[:n], []byte("\n"))
+	return whole && orcaRolloutLine(line)
+}
+
+func orcaRolloutLine(first []byte) bool {
+	if !bytes.Contains(first, []byte(orcaOriginator)) || !isCodexLine(first) {
+		return false
+	}
+	m := Meta{Codex: true}
+	parseCodexLine(1, first, &m)
+	return m.OrcaRollout
+}
+
+// OrcaPrompt: line is a message to the agent of a Claude chat Orca runs, to be read whole however long it is: the words
+// are behind Orca's context, which says who wrote them. A tool's result is none.
+func OrcaPrompt(line []byte) bool {
+	return bytes.Contains(line, []byte(`"entrypoint":"`+orcaEntrypoint+`"`)) && !bytes.Contains(line, []byte(`"tool_result"`))
+}
+
+// ---- its items ----
+
+// orcaItems are the items of a user text of a chat Orca runs, the first numbered part and the others past any other
+// item's of the line (paseoBatch); ok is false in any other session and for a text with nothing of Orca's. typed makes
+// the items of words typed in Orca, a prompt like any other.
+func (m *Meta) orcaItems(mk func(int, string, string) proto.Item, part int, text string, typed func(part int, words string) []proto.Item) (out []proto.Item, ok bool) {
+	if !m.inOrca() {
+		return nil, false
+	}
+	line, ok := readOrcaLine(text)
+	if !ok {
+		return nil, false
+	}
+	said, kept := line.said, line.kept
+	if len(said) == 0 && kept != "" { // the message cannot be told from the context: all of it is Orca's
+		said, kept = orcaSays(OrcaInput{Text: kept, Source: orcaNotice()}).said, ""
+	}
+	for i, one := range said {
+		n := part
+		if i > 0 {
+			n = (part+1)*paseoBatch + i
+		}
+		if one.typed {
+			out = append(out, typed(n, one.Text)...)
+			continue
+		}
+		if one.Text != "" {
+			it := mk(n, "user", proto.KindText)
+			it.From, it.Source = one.From, one.Source
+			clipUserText(&it, one.Text)
+			out = append(out, it)
+		}
+	}
+	m.noteFirst(out)
+	if kept == "" {
+		return out, true
+	}
+	if len(out) > 0 && out[0].Role == "user" && out[0].Kind == proto.KindText {
+		clipUserText(&out[0], orcaKept(kept)+out[0].Text)
+		return out, true
+	}
+	it := mk((part+1)*paseoBatch, "user", proto.KindText) // no message to put it in front of
+	it.Source = orcaNotice()
+	clipUserText(&it, kept)
+	return append(out, it), true
+}
+
+// orcaKept is context Orca put in front of a message, kept as written, as a block the apps fold beside the bubble and
+// titles, previews and navigation leave out (docs/protocol/protocol.md "Tags in messages").
+func orcaKept(context string) string {
+	return `<persona-context kind="context" title="` + orcaTitle + `">` + "\n" + prompts.ContextBody(context) + "\n</persona-context>\n\n"
+}
+
+// orcaQueued is a text waiting in Claude Code's queue as Orca's reading has it: the words, under the sender's name when
+// that is not the owner. shown is false for what no person wrote; ok for anything but Orca's as well.
+func (m *Meta) orcaQueued(text string) (words string, shown, ok bool) {
+	if !m.inOrca() {
+		return "", false, false
+	}
+	in, ok := ReadOrcaInput(text)
+	switch {
+	case !ok:
+		return "", false, false
+	case in.Text == "" || in.Source != nil:
+		return text, false, true
+	case in.From != "":
+		return queuedFrom(in.From, in.Text), true, true
+	}
+	return in.Text, true, true
+}
+
+// OrcaQuietText is what the node writes for a reply that was only Orca's marker; the hub gives it in the reader's
+// language (hub/transcripttext).
+const OrcaQuietText = "没有新情况"
+
+// OrcaQuietReply makes it the reply of an agent that had nothing to say: every client draws it as a quiet end of the
+// turn, and nothing takes it for an answer (proto.Item.CodexHeartbeatQuiet).
+func OrcaQuietReply(it proto.Item) proto.Item {
+	it.Text, it.CodexHeartbeatQuiet = OrcaQuietText, true
+	return it
+}
+
+// orcaReply is a text of the agent's in a chat Orca runs without Orca's marker (ReadOrcaReply); quiet when the marker
+// was all there was. shows: the text came with something else to look at, so its end is no silence.
+func (m *Meta) orcaReply(text string, shows bool) (words string, quiet bool) {
+	if !m.inOrca() {
+		return text, false
+	}
+	words, quiet = ReadOrcaReply(text)
+	return words, quiet && !shows
+}
+
+// quietEnd notes a reply that was only Orca's marker: it says nothing, so LastText stays (as with botmux's sentinel),
+// and what the agent said on the way is no answer of the turn's. The node shows in its place what was said before the
+// turn (node/sessionexec/transcripttail StandingWords).
+func (m *Meta) quietEnd(at time.Time) {
+	m.QuietEnd, m.turnParts, m.LastTextAt = true, nil, at
+	m.tree.saidAt, m.tree.spoke = at, true
+}
+
+// ---- a user line ----
 
 // OrcaInput is a user line of an Orca chat as people should read it.
 type OrcaInput struct {
