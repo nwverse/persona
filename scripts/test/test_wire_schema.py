@@ -295,12 +295,6 @@ def plan_starts():
             yield "PlanTaskCoveredBy", f"{where}.expected.covered_by", c["expected"]["covered_by"]
 
 
-def prompt_caches():
-    """(definition, sample) of every session's prompt cache prompt-cache replays (#18249)."""
-    for where, c in domain_cases("prompt-cache"):
-        yield "PromptCache", f"{where}.input.prompt_cache", c["input"]["prompt_cache"]
-
-
 def plan_snapshots():
     """(definition, sample) of every plan plan-snapshot expects a plan call's result to carry (#29553)."""
     for where, c in domain_cases("plan-snapshot"):
@@ -474,7 +468,7 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,
            "lark-meeting-join.schema.json": lark_meeting_join_values,
-           "machine-handoff.schema.json": machine_handoffs, "meetings.schema.json": meetings_values, "map-tiles.schema.json": map_tiles, "memory-dream.schema.json": memory_dream_statuses, "memory-dream-proposals.schema.json": memory_dream_proposals, "plan-permissions.schema.json": plan_permissions, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
+           "machine-handoff.schema.json": machine_handoffs, "meetings.schema.json": meetings_values, "map-tiles.schema.json": map_tiles, "memory-dream.schema.json": memory_dream_statuses, "memory-dream-proposals.schema.json": memory_dream_proposals, "plan-permissions.schema.json": plan_permissions, "plan-start.schema.json": plan_starts,
            "memory-quality.schema.json": memory_quality_values,
            "model-inheritance.schema.json": model_inheritance,
            "model-switch-all.schema.json": model_switch_all,

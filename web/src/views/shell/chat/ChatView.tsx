@@ -12,7 +12,6 @@ import { supervisorHeld, userCards } from "../../../lib/supervisor-held";
 import { taskInConversation } from "../../../lib/task-cards";
 import { byTime } from "../../../lib/times";
 import { decisionLaterKey } from "../../../lib/assistant-entries";
-import { usePromptCacheExpired } from "../../../lib/prompt-cache";
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { api, ApiError, errorText, isEdgeAuthError, sessionPath } from "../../../lib/api";
@@ -333,7 +332,6 @@ const SessionChangeStatus = lazy(() => import("../../chat/SessionChangeStatus").
 const QueueAcceptance = lazyPage(() => import("../../chat/queue-entries").then((m) => m.QueueAcceptance));
 const ContextRestartNotice = lazyPage(() => import("./ContextRestartNotice").then((m) => m.ContextRestartNotice));
 const AutoFreshSegmentNotice = lazyPage(() => import("../../chat/AutoFreshSegmentNotice").then((m) => m.AutoFreshSegmentNotice));
-const PromptCacheNotice = lazyPage(() => import("../../chat/PromptCacheNotice").then((m) => m.PromptCacheNotice));
 const CommandWaitingNotice = lazyPage(() => import("../../chat/CommandWaitingNotice").then((m) => m.CommandWaitingNotice));
 // a start stopped on its tab's shell question, answered from here (#10365): only then
 const ShellQuestion = lazy(() => import("../../ShellQuestionCard"));
@@ -1207,9 +1205,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     return Boolean(last?.withdrawn);
   }, [live.items]);
   const working = !withdrawnTail && (state === "working" || streaming || outgoing > 0 || awaiting);
-  // An Agent idle past its prompt cache's lifetime with a large context (#18249): the line over the composer.
-  const promptCache = !assistant && !working ? session?.prompt_cache : undefined;
-  const promptCacheCold = usePromptCacheExpired(promptCache);
   // The user's time stays in its row until the finished reply can show its own. An item that lands
   // while the turn is still running otherwise removes a line above the live work and moves it up.
   const latestReply = working ? undefined : lastSeg?.answer;
@@ -5951,13 +5946,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         )}
         {!assistant && session?.model_fallback && <Suspense fallback={null}><ModelFallbackCard session={session} headless={false} /></Suspense>}
         {session && (assistant || session.compaction) && <CompactionStrip session={session} showAssistantNotices={Boolean(assistant)} />}
-        {session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent &&
-          !session.read_only_reason && !compacting ? (
-          <Suspense fallback={null}>
-            <PromptCacheNotice key={JSON.stringify([session.manager, mid, sid])} session={session} cache={promptCache}
-              onCompact={agentCompactBlocked ? undefined : compactSession} />
-          </Suspense>
-        ) : session?.context_restart_recommended && !archivedHere && (
+        {session?.context_restart_recommended && !archivedHere && (
           <Suspense fallback={null}>
             <ContextRestartNotice key={JSON.stringify([session.manager, mid, sid])} session={session} assistant={assistant} isMain={isMain} isDirectionLeader={isDirectionLeader} />
           </Suspense>

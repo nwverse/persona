@@ -93,12 +93,10 @@ type quickMeta struct {
 	// (transcript.Meta; Session.ContextTokens / ContextWindow, #2430). Carried over from the last read when the tail
 	// holds no reply (one huge line can fill it).
 	contextTokens, contextWindow int
-	// contextAt / cacheTTL: when the native request behind contextTokens was sampled, and the Claude cache lifetime the
-	// latest reply that wrote to the cache reported (transcript.Meta.ContextAt / CacheTTL; Session.PromptCache, #18249).
-	// contextAt is carried over with contextTokens; cacheTTL on its own, when the tail's replies only read the cache.
+	// contextAt: when the native request behind contextTokens was sampled (transcript.Meta.ContextAt).
+	// Carried over with contextTokens when the tail holds no reply.
 	contextAt                 time.Time
 	codexContextTotal         int64
-	cacheTTL                  proto.PromptCacheTTL
 	contextStats              transcript.ContextStats
 	contextFullWindow         bool
 	contextRestartRecommended bool
@@ -538,7 +536,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	m.speed = tm.Speed
 	m.claudeModelSet, m.claudeModelSetAt = tm.ClaudeModelSet, tm.ClaudeModelSetAt
 	m.version, m.versionAt, m.ultracode, m.ultracodeAt = tm.Version, tm.VersionAt, tm.Ultracode, tm.UltracodeAt
-	m.contextTokens, m.contextWindow, m.contextAt, m.cacheTTL = tm.ContextTokens, tm.ContextWindow, tm.ContextAt, tm.CacheTTL
+	m.contextTokens, m.contextWindow, m.contextAt = tm.ContextTokens, tm.ContextWindow, tm.ContextAt
 	m.codexContextTotal = tm.CodexContextTotal
 	if tm.Codex && covered && !rewound && prev.codexContextTotal > 0 {
 		// A bounded tail can start at a quota replay whose original request is outside it.
@@ -555,9 +553,6 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		// No reply in the tail: the last read's stands, unless the tail compacted it away (unknown until a reply, #9207).
 		m.contextTokens, m.contextWindow, m.contextAt = prev.contextTokens, prev.contextWindow, prev.contextAt
 		m.codexContextTotal = prev.codexContextTotal
-	}
-	if m.cacheTTL == "" && prev.size > 0 && prev.size <= st.Size() {
-		m.cacheTTL = prev.cacheTTL // the tail's replies only read the cache: the lifetime of the last write stands
 	}
 	if m.contextTokens > 0 && m.contextStats.Empty() && !tm.ContextCompacted && prev.size > 0 && prev.size <= st.Size() {
 		m.contextStats, m.contextFullWindow = prev.contextStats, prev.contextFullWindow

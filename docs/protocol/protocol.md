@@ -1006,15 +1006,6 @@ allows output/step/byte fallbacks. Repeated equal-sized requests still refresh t
 a token-count event only when cumulative request usage grows; quota replays do not refresh the time, and
 compaction clears it until the next measured request.
 
-`prompt_cache` (#18249, `schema/wire/prompt-cache.schema.json`) is an optional object on a Claude Code session whose
-context is at least 100,000 tokens (`proto.PromptCacheMinTokens`): `expires_at`, when its prompt cache most likely
-expires (the latest main-thread reply plus `ttl`); `ttl`, `five_minutes`, `one_hour` or `unreported` (the reply's usage
-gives no `cache_creation` split, assumed an hour); and `rewrite_tokens`, about what the next message writes to the cache
-again (the latest reply's context). The node reads it off the same transcript tail as `context_tokens` and keeps the
-lifetime of the latest cache write when later replies only read the cache; it is absent after a compaction until the
-next reply, for Codex and for older nodes. The iOS and web Agent chats show one line over the composer once
-`expires_at` has passed (docs/integrations/claude-integration.md "Expired prompt cache").
-
 `POST /api/v1/sessions/{mid}/{sid}/continue-in-new-chat` starts a fresh side conversation or Agent for a full device.
 It reads the previous chat's latest compact summary on its computer and falls back to its bounded recent messages.
 The new Agent uses the previous Agent's machine, folder and launcher. The response is `{session}`; use the usual
@@ -5318,8 +5309,7 @@ Runtime summaries keep the existing snake_case names and decode as a `Session` w
 Titles and to-do titles are capped at 256 Unicode characters; previews, error lines, work/plan/goal text at 180 (a `start_error` with a `start_error_code` at 600: the hub's sentence, its remedy last); activity/loop reason at 120. Summaries omit `background`, `subagents`, `workflows`, `queued`, ports and chat-only configuration. Do **not** replace an open chat's complete detail state with an incomplete row summary; fetch its existing `info`/`items` routes. A new client needs a summary-aware decoder/waiting rule, not just a query change.
 
 Summaries omit `context_breakdown`, `context_sample_at`, and `output_tokens`. Complete runtime rows (`summary=0`),
-including exact session lookups, carry these fields when available. Summaries carry `prompt_cache` when available
-so list updates can refresh the cache warning for an open chat.
+including exact session lookups, carry these fields when available.
 
 Personal-agent rows are already compact: their summaries retain the existing entire row (`id`, `source`, `sessionKey`, `accountId`, `provider`, `title`, `kind`, `parentSessionKey`, `canSend`, `unreadCount`, `rankTimeMs`, avatar presence/version). Their bridge contract exposes only unread counts, not runtime execution state: unreadCount > 0 maps to `unread`, otherwise `idle`; no `working`/`needs_you` state is invented.
 

@@ -45,9 +45,6 @@ func TestCodexContextSampleSurvivesBoundedTailReplay(t *testing.T) {
 		if int(row.ContextTokens) != tokens || !row.ContextSampleTime().Equal(when) {
 			t.Fatalf("tokens=%d sample=%v, want %d/%v", row.ContextTokens, row.ContextSampleTime(), tokens, when)
 		}
-		if row.PromptCache() != nil {
-			t.Fatal("Codex request sample became a Claude prompt cache")
-		}
 	}
 	sample(100000, 90000, at)
 	check(90000, at)

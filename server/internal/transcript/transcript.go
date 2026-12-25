@@ -178,11 +178,9 @@ type Meta struct {
 	// the next one; the size before it no longer stands (#9207).
 	ContextCompacted bool
 	// ContextAt dates the native request usage behind ContextTokens: a Claude reply or a new Codex token_count.
-	// CacheTTL is the lifetime of the latest Claude prompt-cache write (#18249); Codex reports none.
 	ContextAt time.Time
 	// CodexContextTotal identifies the measured request, not repeated quota updates with identical counts.
 	CodexContextTotal int64
-	CacheTTL          proto.PromptCacheTTL
 	restartContext    contextRestart
 	restartCodex      tokenuse.CodexTotal
 	// ContextWindow is the model's context window when the transcript says it (a Codex rollout's token_count carries
@@ -697,22 +695,6 @@ func (m *Meta) endTurn(seq int, at time.Time) {
 	}
 }
 
-// cacheTTLOf is the prompt cache lifetime a Claude reply's usage reports for what its request wrote to the cache: an
-// hour when any of it was written for an hour, else five minutes (cache_creation splits the writes by lifetime), and
-// unreported when the usage has no split (some gateways). "" for a request that wrote nothing: it only read the cache,
-// which keeps the lifetime it had.
-func cacheTTLOf(u *tokenuse.ClaudeUsage) proto.PromptCacheTTL {
-	switch {
-	case u.CacheCreationInputTokens <= 0:
-		return ""
-	case u.CacheCreation == nil:
-		return proto.PromptCacheTTLUnreported
-	case u.CacheCreation.Ephemeral1h > 0:
-		return proto.PromptCacheTTLOneHour
-	}
-	return proto.PromptCacheTTLFiveMinutes
-}
-
 // lineJSON is encoding/json's way of decoding without its check of the whole input before it decodes (its legacy
 // error semantics): the decoder checks each byte as it reads it anyway, so input that is not JSON fails all the same,
 // read once instead of twice. A transcript line is mostly its message, and a message's content was read up to four
@@ -837,9 +819,6 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			}
 		} else if e.ContextBreakdown != nil {
 			meta.ContextStats.SetNative(e.ContextBreakdown)
-		}
-		if ttl := cacheTTLOf(u); ttl != "" {
-			meta.CacheTTL = ttl
 		}
 		meta.observeOutput(e.Message.ID, int(u.OutputTokens))
 	}

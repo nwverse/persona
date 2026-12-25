@@ -21,8 +21,7 @@ const NewMainDialog = lazyDialog(() => import("../../assistant/NewMainDialog").t
 
 /** Continue in a new chat (POST …/continue-in-new-chat, docs/protocol/protocol.md): a fresh side conversation or Agent
  *  that carries the chat's latest compact summary or its recent messages, opened when the page has not moved on, with a
- *  toast to archive the previous one. `started` runs once creation is confirmed. The context restart notice and the expired prompt
- *  cache notice (PromptCacheNotice) both offer it. */
+ *  toast to archive the previous one. `started` runs once creation is confirmed. */
 export function useContinueInNewChat(session: Session, assistant: boolean | undefined, started: () => void) {
   const [starting, setStarting] = useState(false);
   const operation = useRef<string | undefined>(undefined);
