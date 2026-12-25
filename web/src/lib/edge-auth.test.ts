@@ -45,6 +45,16 @@ describe("what a layer in front of the hub answers with", () => {
     expect(intercepted(res(200, "basic", "application/json", true))).toBe(true);
     expect(intercepted(res(511, "basic", "text/html"))).toBe(true);
   });
+  it("requires a matching challenge on JSON auth errors and gives Hub markers priority", () => {
+    const challenge = { "WWW-Authenticate": "Bearer" };
+    const json = "application/problem+json";
+    expect(intercepted(res(401, "basic", json, false, challenge))).toBe(true);
+    expect(intercepted(res(407, "basic", json, false, { "Proxy-Authenticate": "Basic" }))).toBe(true);
+    expect(intercepted(res(407, "basic", json, false, challenge))).toBe(false);
+    expect(intercepted(res(401, "basic", json, false, { "WWW-Authenticate": " " }))).toBe(false);
+    expect(intercepted(res(401, "basic", json, false, { ...challenge, "X-Request-Id": "request" }))).toBe(false);
+    expect(intercepted(res(401, "basic", json, false, { ...challenge, "X-Persona-Auth": "rejected" }))).toBe(false);
+  });
   it("leaves the hub's own answers alone", () => {
     expect(intercepted(res(200))).toBe(false);
     expect(intercepted(res(401))).toBe(false); // the hub's JSON 401 is the token's business

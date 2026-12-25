@@ -620,6 +620,10 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
   CLAUDE.md each process started with and resumes the conversation in a fresh process on the next idle message once it
   changed (`instructionsStale`). For "the new prompt has no effect" look first at the CLAUDE.md's modification time in
   the assistant's directory on its machine and at `wrote the CLAUDE.md` in the hub's log.
+  That check covered the assistant's own machine alone, so a direction's lead on another computer kept the old About me
+  until someone started a conversation there (#41459). A loop that keeps a file current has to cover every computer
+  where a conversation reads it: the check now includes the online computers with an unarchived conversation in the
+  assistant's directory (`refreshInstructions`, `instprep.Refresh`).
 - **What is handed out only once must not be dropped by a shortcut** (#4256). `plugins.assistant` gives a machine a
   skill's files once and counts them as sent when it answers, but the minute refresh asked for them before deciding that
   an unchanged CLAUDE.md needed no `assistant.prepare`, and dropped them: after an upgrade that changed only a skill, the
@@ -1480,6 +1484,17 @@ fake store raised its own counter and left the number inside the record alone.
 layer means what that layer meant. Pass a typed code across the boundary, and let anything without one mean "could not
 be reached", which never counts against the thing being worked on.
 
+Look at every kind of result when you make one safe against a failure (#41012). Minutes that could not be saved were
+kept; the recap of an all-day recording, up to 60 model calls, went the old way and would have been made anew every two
+minutes on a full disk. List what is paid for and thrown away, not only the case that was reported.
+
+A second writer of the same thing needs a test that runs both (#41012). The recording extension took over the functions
+of the all-day recap from the module before it, with their unit tests, and not the rules for when to call them: it read
+the whole day again at every upload. Read side by side the two looked alike. The same random day given to both, with the
+questions to the model, the files and the notices compared after every step, found the rest in an afternoon: a list
+decoded into the wrong field, a notice before its recap, text the owner had erased and the recap kept. To find what was
+moved and never wired, list the functions no production code calls.
+
 A client's default time limit is part of the same boundary: 15 seconds suit a settings read, and cut off every model
 call for a long meeting. Give a call that has its own limit a client without one (`sessionport.Client.AssignedModel`).
 
@@ -2108,3 +2123,12 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   you add an execution state, decide that step for it too.
 - Two tools that refuse and name each other need one rule that both read (`startfailure.NextStep`), and a test over the
   states rather than over the messages.
+
+## A lock per run does not order what two runs do to one conversation (2026-12-25, #41499)
+
+- Every channel run is checked under its own lock, so "is another run being asked?" and "send the ask" were two steps
+  that two runs could both take. What a check decides about a shared conversation is claimed under the book's lock with
+  the decision itself, and released when the send ends, sent or not (`Ledger.ClaimAsk`).
+- A reader that stops at a page limit has to say so. The part that was read looks the same as the whole, and here it
+  said that nobody else was in the turn.
+- To reproduce it, hold the first send open in the test hub and check the other run meanwhile. Answering at once hides it.

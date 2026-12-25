@@ -41,13 +41,14 @@ func (b *Bridge) answerItem(ctx context.Context, key string, a *orcaItemAsk, it 
 	if !b.takesNoComment() {
 		// The card's id is the request's: an answer sent again lands once in Orca.
 		err := b.c.AnswerBotItem(ctx, it.ItemID, it.Question.EventID, answer, card)
-		if ctx.Err() != nil {
+		switch {
+		case ctx.Err() != nil:
 			return // the next bridge goes on with what was kept
-		}
-		if !orcaOwnerItemWriteRefused(err) {
-			if err != nil {
-				b.logf("orca bridge: answering item %s: %v (offered again while it waits on the question)", it.ItemID, err)
-			}
+		case err == nil:
+			b.itemAnswered(key, a)
+			return
+		case !orcaOwnerItemWriteRefused(err):
+			b.logf("orca bridge: answering item %s: %v (offered again while it waits on the question)", it.ItemID, err)
 			b.settleItem(key, a, orcaItemFailure(lang, err))
 			return
 		}
@@ -83,7 +84,7 @@ func (b *Bridge) sendItemMessage(ctx context.Context, key string, a *orcaItemAsk
 	lang := i18n.Lang(m.Lang)
 	switch {
 	case err == nil:
-		b.settleItem(key, a, "")
+		b.itemAnswered(key, a)
 	case orcart.IsCode(err, "agent_session_operation_conflict"):
 		// Orca knows this card's answer in other words or in another chat: whether that one arrived is not known, and
 		// this one was not sent.
@@ -109,6 +110,7 @@ func (b *Bridge) sendItemMessage(ctx context.Context, key string, a *orcaItemAsk
 func (b *Bridge) postItemMessage(ctx context.Context, m orcawire.BotAnswer) error {
 	w := b.write(m.Chat, "")
 	w.OperationID = orcart.OperationID(time.UnixMilli(0), m.Card)
+	defer b.wroteTo(m.Chat)
 	return b.c.SendSession(ctx, w, m.Words, nil)
 }
 
@@ -147,8 +149,16 @@ func (b *Bridge) noteNoComment() {
 	b.bots.noComment = id
 }
 
-// settleItem ends the answer to a: delivered (failed ""), its question is not offered again while the item waits on it;
-// else the next read offers it as a new card that starts with failed, why the bot did not get the last answer.
+// itemAnswered settles a: the bot has the owner's answer. Orca lists the question until the bot has recorded that on its
+// item, a turn later or never; the owner has done their part, so the bot's row asks it no more (BotRoster).
+func (b *Bridge) itemAnswered(key string, a *orcaItemAsk) {
+	b.changeItem(key, a, func() { a.answer, a.done, a.reached = nil, true, true })
+	b.local.BotsChanged()
+}
+
+// settleItem ends a without an answer that reached the bot: handed back or expired (failed ""), its question is not
+// offered again while the item waits on it; else the next read offers it as a new card that starts with failed, why the
+// bot did not get the last answer.
 func (b *Bridge) settleItem(key string, a *orcaItemAsk, failed string) {
 	b.changeItem(key, a, func() {
 		a.answer = nil
@@ -188,7 +198,7 @@ func (b *Bridge) keepItems() {
 	b.bots.mu.Lock()
 	for key, a := range b.bots.asks {
 		if a.attempt > 0 || a.done || a.answer != nil {
-			kept = append(kept, orcawire.BotQuestion{Key: key, Bot: a.bot, Attempt: a.attempt, Done: a.done, Failed: a.failed, Answer: a.answer})
+			kept = append(kept, orcawire.BotQuestion{Key: key, Bot: a.bot, Attempt: a.attempt, Done: a.done, Reached: a.reached, Failed: a.failed, Answer: a.answer})
 		}
 	}
 	b.bots.mu.Unlock()
@@ -207,7 +217,7 @@ func (b *Bridge) knownItems() {
 			b.bots.asks = map[string]*orcaItemAsk{}
 		}
 		for _, q := range kept {
-			a := &orcaItemAsk{bot: q.Bot, retryAt: b.now(), attempt: q.Attempt, done: q.Done, failed: q.Failed, answer: q.Answer}
+			a := &orcaItemAsk{bot: q.Bot, retryAt: b.now(), attempt: q.Attempt, done: q.Done, reached: q.Reached, failed: q.Failed, answer: q.Answer}
 			if m := a.answer; m != nil && m.Chat == "" {
 				a.answer, a.failed, a.attempt = nil, i18n.T(i18n.Lang(m.Lang), "node-orca-items.unknown"), a.attempt+1
 			}

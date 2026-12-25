@@ -22,10 +22,11 @@ const maxPending = 512
 // normally omits tool_use_id, so retain a digest of the original invocation,
 // never its arguments. Identical calls without IDs consume one receipt each.
 type Queue struct {
-	mu      sync.Mutex
-	pending []entry
-	signals map[string]*signal
-	history map[scope]*history
+	mu         sync.Mutex
+	pending    []entry
+	signals    map[string]*signal
+	history    map[scope]*history
+	toolErrors *toolErrorCache
 }
 
 type entry struct {
@@ -74,6 +75,9 @@ func (q *Queue) Boundary(event, session, agent, source string, resume bool) {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if reset {
+		q.resetToolErrorsLocked(session)
+	}
 	q.pending = slices.DeleteFunc(q.pending, func(e entry) bool {
 		return e.session == session && (reset || e.agent == agent)
 	})

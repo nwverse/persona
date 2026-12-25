@@ -9,18 +9,26 @@ import (
 )
 
 type phase1Host struct {
-	raw    json.RawMessage
-	turns  []assistantwire.LarkxDMGuestTurn
-	auditN int
+	raw      json.RawMessage
+	turns    []assistantwire.LarkxDMGuestTurn
+	auditN   int
+	callErr  error
+	auditLog []auditCall
+}
+
+type auditCall struct {
+	action string
+	reason string
 }
 
 func (h *phase1Host) ConfigRaw() json.RawMessage { return h.raw }
-func (h *phase1Host) Audit(_, _ string, _ map[string]any) {
+func (h *phase1Host) Audit(action, reason string, _ map[string]any) {
 	h.auditN++
+	h.auditLog = append(h.auditLog, auditCall{action: action, reason: reason})
 }
 func (h *phase1Host) CallAssistant(_ context.Context, turn assistantwire.LarkxDMGuestTurn) error {
 	h.turns = append(h.turns, turn)
-	return nil
+	return h.callErr
 }
 
 func phase1Message(id, sender, chat string) json.RawMessage {

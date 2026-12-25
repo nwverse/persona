@@ -1384,9 +1384,14 @@ const val VisualizationsFeature = "visualizations"
 /**
  * An HTML page a reply shows (`proto.Visualization`, docs/android/android.md "Pages in a reply (#41216)"): the page's
  * file on the session's computer. The page itself is read when it is drawn (`ChatRepository.loadVisualization`).
+ * [mode] is the room it was made for, `regular` when the wire names none; the chat gives every page its own width.
  */
 @Serializable
-data class Visualization(val path: String = "", val mode: String? = null, val title: String? = null) {
+data class Visualization(
+    val path: String = "",
+    @WireEnum("regular", "wide", "unknown") val mode: String = "regular",
+    val title: String? = null,
+) {
     /** What the page is called: its title on one line, else its file name. */
     val name: String get() = title.orEmpty().trim().replace(blankRuns, " ").ifEmpty { path.substringAfterLast('/').substringAfterLast('\\') }
 }
@@ -1833,6 +1838,10 @@ data class Interaction(
     @SerialName("delegate") val delegate: Delegate? = null,
     /** True when the card has no interactive computer terminal or UI to hand back to; absent/false keeps "Leave to computer". */
     @SerialName("no_hand_back") val noHandBack: Boolean = false,
+    /** Card to read: only the place that asked takes its answer; hub refuses /resolve (#41220). */
+    @SerialName("terminal_only") val terminalOnly: Boolean? = null,
+    /** Optional app id with [terminalOnly] (e.g. `"orca"`), omitted when the agent's own terminal takes the answer (#41220). */
+    @SerialName("answer_in") val answerIn: String? = null,
     /** The authoritative interaction whose display-only copy this is; absent on the authoritative card. */
     @SerialName("mirror_of") val mirrorOf: String? = null,
     /** The hub sets this for terminal Codex questions whose answers can be queued. */
@@ -1887,6 +1896,10 @@ data class Interaction(
     val isDelegating: Boolean get() = kind == "question" && delegating
     /** A non-question card held by a task's supervisor (`delegating: true`): not the owner's until escalated (#17453). */
     val isSupervisorHeld: Boolean get() = delegating && kind != "question"
+    /** True when only the terminal or another app takes the answer (#41220). */
+    val isTerminalOnly: Boolean get() = terminalOnly == true
+    /** Normalized lowercase app id when [isTerminalOnly] names a specific app (e.g. `"orca"`), null otherwise (#41220). */
+    val answerInApp: String? get() = if (isTerminalOnly) answerIn?.trim()?.lowercase()?.takeIf(String::isNotEmpty) else null
     /** A supported following mode; absent, plan and unknown values keep the legacy approval choices (#3784). */
     val recordedPlanThen: String?
         get() = when (planThen) {

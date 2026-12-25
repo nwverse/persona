@@ -47,7 +47,7 @@ func joinHubs(t *testing.T, a, b *testHub) {
 
 func (h *Hub) centerReachable() bool {
 	center := h.centerID()
-	return center == h.hubID() || h.meshView().reachable(center)
+	return center == h.hubID() || h.topologyView().Reachable(center)
 }
 
 func joinAtCenter(t *testing.T, member, center *testHub, expected string) {
@@ -90,14 +90,14 @@ func (mh *testHub) waitCenterOffline(t *testing.T, within time.Duration) {
 	t.Helper()
 	eventually(t, within, "primary is offline", func() bool {
 		id := mh.h.centerID()
-		return id != mh.id() && !mh.h.meshView().reachable(id)
+		return id != mh.id() && !mh.h.topologyView().Reachable(id)
 	})
 }
 
 func (mh *testHub) waitReachable(t *testing.T, target string) {
 	t.Helper()
 	eventually(t, 20*time.Second, mh.h.cfg.Name+" sees "+shortID(target)+" reachable", func() bool {
-		return mh.h.meshView().reachable(target)
+		return mh.h.topologyView().Reachable(target)
 	})
 }
 
@@ -114,10 +114,7 @@ func TestConcurrentMeshRecordBuildKeepsCurrentNeighbors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &Hub{cfg: defaultConfig()}
 			h.public.id = hubA
-			h.mesh.running = true
-			h.mesh.records = make(map[string]*hubRecord)
-			h.mesh.seenAt = make(map[string]time.Time)
-			h.mesh.changed = make(chan struct{})
+			h.peerComponent().ResetFixture(true, meshGroup{}, nil, nil, nil)
 
 			var connected atomic.Bool
 			build := func() *hubRecord {
@@ -429,7 +426,7 @@ func TestCenterRevocationSurvivesCenterMove(t *testing.T) {
 func TestCenterRevocationReachesHubThatWasAway(t *testing.T) {
 	f := newRevocationFixture(t, true)
 	f.member.stop()
-	eventually(t, 20*time.Second, "the center sees the member gone", func() bool { return !f.center.h.meshView().reachable(hubA) })
+	eventually(t, 20*time.Second, "the center sees the member gone", func() bool { return !f.center.h.topologyView().Reachable(hubA) })
 	f.revoke(t)
 	if dt, _ := f.member.store.DeviceTokenByHash(context.Background(), hashToken(f.token)); dt == nil {
 		t.Fatal("the member heard while it was away")
@@ -862,12 +859,8 @@ func TestCenterMemberPairingViaAndTokenExchange(t *testing.T) {
 	joinAtCenter(t, member, center, hubB)
 	center.waitReachable(t, hubA)
 	eventually(t, 10*time.Second, "center receives member public endpoint", func() bool {
-		v := center.h.meshView()
-		if v == nil {
-			return false
-		}
-		vh := v.hubs[hubA]
-		return vh != nil && vh.reachable && vh.rec != nil && vh.rec.Center == hubB && slices.Contains(vh.rec.Endpoints, memberPublicURL)
+		vh := center.h.topologyView().Hub(hubA)
+		return vh != nil && vh.Reachable && vh.Rec != nil && vh.Rec.Center == hubB && slices.Contains(vh.Rec.Endpoints, memberPublicURL)
 	})
 
 	for _, from := range []source{sourcePublic, sourceLAN} {
@@ -1023,7 +1016,7 @@ func TestCenterMemberPairingViaAndTokenExchange(t *testing.T) {
 	// 6. Once the member goes offline, center stops including it in `via`.
 	member.stop()
 	eventually(t, 15*time.Second, "center sees member offline", func() bool {
-		return !center.h.meshView().reachable(hubA)
+		return !center.h.topologyView().Reachable(hubA)
 	})
 	offBody := center.request(t, http.MethodPost, "/api/v1/auth/pair-codes", center.h.cfg.Token, "", http.StatusOK)
 	if bytes.Contains(offBody, []byte(`"via"`)) {
@@ -1138,12 +1131,8 @@ func TestCenterBlockedClientPairsOnlyThroughMemberVia(t *testing.T) {
 	center.waitCenter(t, hubB)
 	center.waitReachable(t, hubA)
 	eventually(t, 10*time.Second, "center receives member public endpoint", func() bool {
-		v := center.h.meshView()
-		if v == nil {
-			return false
-		}
-		vh := v.hubs[hubA]
-		return vh != nil && vh.reachable && vh.rec != nil && vh.rec.Center == hubB && slices.Contains(vh.rec.Endpoints, memberPublicURL)
+		vh := center.h.topologyView().Hub(hubA)
+		return vh != nil && vh.Reachable && vh.Rec != nil && vh.Rec.Center == hubB && slices.Contains(vh.Rec.Endpoints, memberPublicURL)
 	})
 	tok, _ := center.deviceToken(t, roleFull)
 	eventually(t, 15*time.Second, "box online on center", func() bool {
@@ -1376,7 +1365,8 @@ func TestMeshLastUnpairDuringElectionOutage(t *testing.T) {
 		}
 		l := historyLink(h, "other", "self", "current")
 		requireNoError(t, h.registerLink(l))
-		requireNoError(t, s.SavePeer(t.Context(), h.mesh.peers["other"]))
+		otherPeer, _ := h.pairedWith("other")
+		requireNoError(t, s.SavePeer(t.Context(), otherPeer))
 		h.adoptPeerGroup(l, meshGroup{Center: "other", Term: 5}, "direct peer")
 		removed, err := h.unpairPeer(t.Context(), "other", false)
 		requireNoError(t, err)
@@ -1467,7 +1457,7 @@ func TestMeshRepairsPeerMetadataFromSnapshot(t *testing.T) {
 
 func TestMeshCenterReportsElectionStoreError(t *testing.T) {
 	h := historyHub("self", &historyGroupStore{meshStore: newMeshStore(), failSave: true})
-	h.mesh.view.Store(&meshView{hubs: map[string]*viewHub{"other": {reachable: true}}})
+	h.mesh.view.Store(newTopologyView("", map[string]*topologyViewHub{"other": {Reachable: true}}))
 	_, err := h.setCenter(t.Context(), "other", false)
 	requireErrorIs(t, err, errMeshElection)
 	meshEqual(t, "last committed center", h.centerID(), "self")

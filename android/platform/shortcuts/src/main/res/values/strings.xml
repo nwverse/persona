@@ -23,6 +23,9 @@
     <string name="shortcuts_needs_app_question">This is a question. Open Persona to answer it.</string>
     <string name="shortcuts_needs_app_screen">The terminal is waiting for your input. Open Persona.</string>
     <string name="shortcuts_needs_app">Open Persona to handle this.</string>
+    <string name="shortcuts_needs_app_in_app">This version of %1$s takes the answer only in %1$s itself, on the computer or in its phone app.</string>
+    <string name="shortcuts_needs_app_terminal_only">This session can\'t be answered from here. Answer it on the computer.</string>
+    <string name="shortcuts_needs_app_hooks">Review the hooks in the original Codex terminal.</string>
     <string name="shortcuts_error_generic">Something went wrong. Try again later.</string>
     <string name="shortcuts_error_gone">This was already handled.</string>
     <string name="shortcuts_error_prompt_changed">The terminal\'s dialog changed. Open Persona to see the new one.</string>

@@ -123,8 +123,8 @@ internal val ROUTER_STANDARD_NOT_FOUND_MESSAGES = setOf(
     "not found",
     "404 page not found",
     "The requested resource was not found.",
-    "找不到请求的内容。", // i18n-ignore: hub router zh-Hans standard status body
-    "要求された内容が見つかりません。", // i18n-ignore: hub router ja standard status body
+    "\u627e\u4e0d\u5230\u8bf7\u6c42\u7684\u5185\u5bb9\u3002", // i18n-ignore: hub router zh-Hans standard status body
+    "\u8981\u6c42\u3055\u308c\u305f\u5185\u5bb9\u304c\u898b\u3064\u304b\u308a\u307e\u305b\u3093\u3002", // i18n-ignore: hub router ja standard status body
 )
 
 /** ServeMux's raw `http.StatusText(405)` body, which the unwrapped fallback writes verbatim before any handler. */
@@ -133,8 +133,8 @@ internal const val ROUTER_PLAIN_METHOD_NOT_ALLOWED = "Method Not Allowed"
 internal val ROUTER_STANDARD_METHOD_NOT_ALLOWED_MESSAGES = setOf(
     ROUTER_PLAIN_METHOD_NOT_ALLOWED,
     "This operation is not supported.",
-    "当前操作不受支持。", // i18n-ignore: hub router zh-Hans standard 405 body
-    "この操作はサポートされていません。", // i18n-ignore: hub router ja standard 405 body
+    "\u5f53\u524d\u64cd\u4f5c\u4e0d\u53d7\u652f\u6301\u3002", // i18n-ignore: hub router zh-Hans standard 405 body
+    "\u3053\u306e\u64cd\u4f5c\u306f\u30b5\u30dd\u30fc\u30c8\u3055\u308c\u3066\u3044\u307e\u305b\u3093\u3002", // i18n-ignore: hub router ja standard 405 body
 )
 
 /** Pre-business-handler gates that refuse before the write executes, so the legacy twin may be tried once. */
@@ -267,8 +267,8 @@ class HttpTasksApi internal constructor(
      * Whether a 405 is provably from ServeMux's method mismatch before any handler ran. Two wire shapes qualify:
      * the unwrapped plain-text fallback (no JSON code and the exact standard "Method Not Allowed" body) and the
      * `jsonRouteErrors` JSON answer (generic [ROUTER_METHOD_NOT_ALLOWED_CODE] plus the exact standard status text or
-     * its `Accept-Language` translation). A handler 405 — a business code, or `method_not_allowed` with a domain
-     * sentence such as "accept verifications are disabled" — matches neither and is never replayed.
+     * its `Accept-Language` translation). A handler 405 - a business code, or `method_not_allowed` with a domain
+     * sentence such as "accept verifications are disabled" - matches neither and is never replayed.
      */
     private fun HubFailure.isRouterMethodNotAllowed(): Boolean {
         if (status != 405) return false
@@ -289,8 +289,8 @@ class HttpTasksApi internal constructor(
 
     /**
      * Whether a final failure means this Hub/Manager simply does not implement the route (feature detection for the
-     * `*UnsupportedException` mappings). A handler business miss — a domain code or a generic code with a domain
-     * message — is not route absence and propagates with its real words. 501 is the older "not implemented" answer.
+     * `*UnsupportedException` mappings). A handler business miss - a domain code or a generic code with a domain
+     * message - is not route absence and propagates with its real words. 501 is the older "not implemented" answer.
      * The replay gate [allowsLegacyTwinRetry] is stricter: a router 405 is first retried at `/todos`; this mapping
      * only sees the failure left after that attempt (or a non-replayable structured 405).
      */
@@ -1845,12 +1845,14 @@ class HttpTasksApi internal constructor(
         tasks: List<PlanTask>?,
         permissions: List<persona.core.contracts.generated.TaskPermissionPreview>,
         startReadyOnly: Boolean,
+        confirmUnverified: List<Int>,
     ): TaskPlan =
         plan(call(path("task-plans", id, "permission-start"), "POST", buildJsonObject {
             tasks?.let { put("tasks", JsonCodec.encodeToJsonElement(ListSerializer(PlanTask.serializer()), it)) }
             put("remember", remember)
             put("permissions", JsonCodec.encodeToJsonElement(ListSerializer(persona.core.contracts.generated.TaskPermissionPreview.serializer()), permissions))
             if (startReadyOnly) put("start_ready_only", true)
+            if (confirmUnverified.isNotEmpty()) put("confirm_unverified", JsonArray(confirmUnverified.map(::JsonPrimitive)))
         }))
 
     override suspend fun dismissPlan(id: String): TaskPlan = plan(call(path("task-plans", id, "dismiss"), "POST", JsonObject(emptyMap())))

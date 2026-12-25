@@ -92,11 +92,18 @@ func (s *Component) NodeEvent(machine, event string, raw json.RawMessage) bool {
 			}
 		}
 		delivered := false
+		type nodeSessionsSetter interface {
+			SetSessionsFromNode(machine string, list []proto.Session)
+		}
 		for root := range roots {
 			if list, known := sessions(root); known {
 				delivered = true
 				s.settleReplyMarks(root, list)
-				s.w.SetSessions(root, list)
+				if setter, ok := s.w.(nodeSessionsSetter); ok && len(roots) == 1 && s.w.PhysicalSameMachine(root, machine) {
+					setter.SetSessionsFromNode(root, list)
+				} else {
+					s.w.SetSessions(root, list)
+				}
 			}
 		}
 		if hasPendingLogical || !delivered {

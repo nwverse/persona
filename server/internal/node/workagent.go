@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/light"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -402,7 +403,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 		return n.finishPiStart(ctx, launch, created, cwd, launcher, model, prompt, done, before)
 	}
 	exited := &paneStartExit{file: typed.path}
-	var welcome agyWelcomeWatch
+	var welcome panebind.WelcomeWatch
 	id, agent, err := n.waitWorkAgent(ctx, pane, herdrName, exited, &welcome)
 	if err != nil {
 		done()
@@ -538,7 +539,7 @@ var workAgentRegisterWait = 90 * time.Second
 
 // waitWorkAgent waits until herdr reports an agent of herdrName in pane, and answers its session id (its own when it
 // names one, else the pane's terminal row).
-func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited *paneStartExit, welcome *agyWelcomeWatch) (string, host.Agent, error) {
+func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited *paneStartExit, welcome *panebind.WelcomeWatch) (string, host.Agent, error) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 	registerDeadline := time.NewTimer(workAgentRegisterWait)
@@ -576,7 +577,7 @@ func (n *Node) waitWorkAgent(ctx context.Context, pane, herdrName string, exited
 		}
 		if herdrName == agyAgent {
 			shown, _ := n.readPane(ctx, pane, "visible", 40)
-			if err := n.checkAgyStartup(ctx, pane, shown, exited, welcome); err != nil {
+			if err := panebind.CheckStartup(ctx, pane, shown, welcome, n.agyTrustPorts(exited)); err != nil {
 				return "", host.Agent{}, err
 			}
 		}
@@ -811,7 +812,7 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 			return nil
 		}
 		var err error
-		if a.Agent == agyAgent && opts.ClientMsgID != "" && !isSyntheticSegmentMsgID(opts.ClientMsgID) {
+		if a.Agent == agyAgent && opts.ClientMsgID != "" && !nodeassistant.IsSyntheticSegmentMsgID(opts.ClientMsgID) {
 			after := n.agyEchoBase(id, a.PaneID)
 			err = n.sendWithEcho(cmp.Or(msg.EchoSession, id), opts.ClientMsgID, rawText, imageCount, after, msg.Source, nil, sendFn)
 		} else {

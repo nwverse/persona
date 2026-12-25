@@ -126,16 +126,13 @@ func buildDissimilarWorkflowSources() []RecallSource {
 }
 
 func TestSelectRecall_WorkflowBudgetAndTensionDowngrade(t *testing.T) {
-	// Budget arbitration is independent of the first-batch focus filter, so use
-	// a non-focus projection to admit all five distinct task types.
-	opts := recentOpts()
-	opts.FocusOnly = false
-	idx := BuildRecallIndex(buildDissimilarWorkflowSources(), opts)
-	if idx.Stats().WorkflowAdmitted != 5 {
-		t.Fatalf("want 5 admitted dissimilar cards, got %d reasons=%v", idx.Stats().WorkflowAdmitted, idx.Stats().WorkflowRejected)
+	// Default broad options admit all five distinct task types.
+	idxBroad := BuildRecallIndex(buildDissimilarWorkflowSources(), recentOpts())
+	if idxBroad.Stats().WorkflowAdmitted != 5 {
+		t.Fatalf("want 5 admitted dissimilar cards across task types, got %d reasons=%v", idxBroad.Stats().WorkflowAdmitted, idxBroad.Stats().WorkflowRejected)
 	}
 	// Pairwise similarity must be below dedup threshold.
-	items := idx.Items()
+	items := idxBroad.Items()
 	for i := 0; i < len(items); i++ {
 		for j := i + 1; j < len(items); j++ {
 			if Jaccard := jaccardString(items[i].Text, items[j].Text); Jaccard >= RecallDedupJaccard {
@@ -144,7 +141,18 @@ func TestSelectRecall_WorkflowBudgetAndTensionDowngrade(t *testing.T) {
 		}
 	}
 
-	resp := SelectRecall(RecallRequest{Trigger: RecallTriggerTurnOpen, TaskType: "incident_debug", Query: "production incident", SessionID: "s"}, idx, nil, time.Now())
+	// Build five dissimilar cards eligible for the same incident_debug task so
+	// budget arbitration itself (not task-type filtering) enforces the 3-item
+	// regular ceiling and 1-item tension downgrade.
+	sameTask := buildDissimilarWorkflowSources()
+	for i := range sameTask {
+		sameTask[i].TaskType = "incident_debug"
+	}
+	idx := BuildRecallIndex(sameTask, recentOpts())
+
+	// Pure task_type recall tests the workflow budget cap (3 regular vs 1 under
+	// tension) without free-text query filtering narrowing the 5 dissimilar cards.
+	resp := SelectRecall(RecallRequest{Trigger: RecallTriggerTurnOpen, TaskType: "incident_debug", SessionID: "s"}, idx, nil, time.Now())
 	if len(resp.Items) != RecallWorkflowMaxItems {
 		t.Fatalf("regular workflow items = %d, want exactly %d: %+v", len(resp.Items), RecallWorkflowMaxItems, resp.Items)
 	}
@@ -332,7 +340,8 @@ func absFloat(x float64) float64 {
 }
 
 func TestIndexCapacityHardCapsExact(t *testing.T) {
-	// Focus defaults: exact 20 workflow / 15 tool.
+	// Opt-in FocusOnly mode enforces exact 20 workflow / 15 tool; default broad
+	// options enforce exact 60 workflow / 40 tool.
 	var wf, tl []RecallSource
 	for i := 0; i < 80; i++ {
 		wf = append(wf, RecallSource{
@@ -348,8 +357,9 @@ func TestIndexCapacityHardCapsExact(t *testing.T) {
 			Fix: "fix it", Sessions: 2, LastDay: "2026-12-20",
 		})
 	}
-	opts := recentOpts()
-	idx := BuildRecallIndex(append(wf, tl...), opts)
+	focus := recentOpts()
+	focus.FocusOnly = true
+	idx := BuildRecallIndex(append(wf, tl...), focus)
 	if idx.Stats().WorkflowAdmitted != 20 {
 		t.Fatalf("focus workflow admitted=%d want exactly 20", idx.Stats().WorkflowAdmitted)
 	}
@@ -357,14 +367,12 @@ func TestIndexCapacityHardCapsExact(t *testing.T) {
 		t.Fatalf("focus tool admitted=%d want exactly 15", idx.Stats().ToolAdmitted)
 	}
 
-	hard := recentOpts()
-	hard.FocusOnly = false
-	idxHard := BuildRecallIndex(append(wf, tl...), hard)
+	idxHard := BuildRecallIndex(append(wf, tl...), recentOpts())
 	if idxHard.Stats().WorkflowAdmitted != 60 {
-		t.Fatalf("hard workflow admitted=%d want exactly 60", idxHard.Stats().WorkflowAdmitted)
+		t.Fatalf("default broad workflow admitted=%d want exactly 60", idxHard.Stats().WorkflowAdmitted)
 	}
 	if idxHard.Stats().ToolAdmitted != 40 {
-		t.Fatalf("hard tool admitted=%d want exactly 40", idxHard.Stats().ToolAdmitted)
+		t.Fatalf("default broad tool admitted=%d want exactly 40", idxHard.Stats().ToolAdmitted)
 	}
 }
 

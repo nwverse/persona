@@ -891,6 +891,7 @@ func (m *Machine) detach(err error, planned bool) {
 					m.sessions[i].Status = proto.StatusUnknown
 				}
 			}
+			m.recordDeltaLocked(SessionDelta{full: true})
 		}
 	}
 	m.mu.Unlock()

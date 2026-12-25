@@ -1,5 +1,6 @@
 import type { KeyboardEvent } from "react";
-import { overlayOpen, typingIn } from "../../lib/inbox-keys";
+import { typingIn } from "../../lib/inbox-keys";
+import { overlayAbove } from "../../lib/overlay-open";
 import { isShortcutsHeld } from "../../lib/shortcuts";
 
 // Numbers and arrows move focus. Only the existing button activates a choice,
@@ -18,7 +19,7 @@ export function moveDecisionFocus(event: KeyboardEvent<HTMLElement>) {
   if (event.repeat || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey ||
     event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 ||
     target.closest("[inert], [hidden], [aria-hidden=true], fieldset[disabled]") ||
-    isShortcutsHeld() || overlayOpen(doc) || doc.querySelector("dialog[open], [data-shortcut-layer]")) {
+    isShortcutsHeld() || overlayAbove(root, doc)) {
     if (activate) event.preventDefault();
     return;
   }

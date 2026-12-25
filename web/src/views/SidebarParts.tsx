@@ -37,7 +37,7 @@ import { useLazyReviewsUnread } from "../sharing/review-unread-lazy";
 import { useWorkspaceBoardSetting } from "../lib/workspace-board-read";
 import type { Session } from "../lib/types";
 import { EASE, type MenuItem } from "../ui/atoms";
-import { agentsFoldAction, noteSidebarRow, openRowKey, setAgentsFolded, sidebarScrollHeld, type SidebarLocateRequest } from "../lib/sidebar-api";
+import { agentsFoldAction, botRowKey, noteSidebarRow, openRowKey, setAgentsFolded, sidebarScrollHeld, type SidebarLocateRequest } from "../lib/sidebar-api";
 import { clipsOverflow, glideBox, glideStyle, sameBox, type GlideBox, type Span } from "../lib/glide";
 import { keyedRefs } from "../lib/keyed-refs";
 import { revealSidebarRow } from "../lib/sidebar-locate";
@@ -430,6 +430,7 @@ export function useSidebarGlide(
   const onSettledRef = useRef(locate?.onSettled);
   onSettledRef.current = locate?.onSettled;
   const seenLocateId = useRef<number>(0);
+  const seenLocateKey = useRef<string | null>(null);
   const wasLocating = useRef(false);
   const sizes = useRef<ResizeObserver | null>(null);
 
@@ -460,7 +461,10 @@ export function useSidebarGlide(
     box.set((b) => (next ? (b.on && sameBox(b.at, next) ? b : { at: next, on: true, snap: !b.on }) : b.on ? { at: b.at, on: false } : b.at ? { at: null, on: false } : b));
   };
 
-  const openRow = (key: string) => rows.current.get(shownKey.current) ?? rows.current.get(key);
+  const openRow = (key: string) =>
+    rows.current.get(shownKey.current)
+    ?? rows.current.get(key)
+    ?? (!activeLocateRef.current ? rows.current.get(botRowKey(key)) : undefined);
   const tryReveal = useRef(() => {});
   tryReveal.current = () => {
     // The column clips horizontally while it opens, even if the row already has its full height.
@@ -562,8 +566,9 @@ export function useSidebarGlide(
     if (locate?.opening) clearPendingScroll();
     if (locateReq) {
       wasLocating.current = true;
-      if (seenLocateId.current !== locateReq.id) {
+      if (seenLocateId.current !== locateReq.id || seenLocateKey.current !== locateReq.key) {
         seenLocateId.current = locateReq.id;
+        seenLocateKey.current = locateReq.key;
         shownKey.current = locateReq.key;
         clearPendingScroll();
         following.current = true;
@@ -571,6 +576,7 @@ export function useSidebarGlide(
     } else {
       if (wasLocating.current) {
         wasLocating.current = false;
+        seenLocateKey.current = null;
         clearPendingScroll();
       }
       if (lastKey.current !== activeKey) {
@@ -610,7 +616,7 @@ export function useSidebarGlide(
         set(el);
         mine = el;
         if (el) sizes.current?.observe(el);
-        if (el && (k === active.current || k === shownKey.current) && following.current && !later) later = requestAnimationFrame(revealLater);
+        if (el && (k === active.current || k === shownKey.current || (!activeLocateRef.current && k === botRowKey(active.current))) && following.current && !later) later = requestAnimationFrame(revealLater);
       };
     };
   });

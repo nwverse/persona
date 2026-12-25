@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -94,16 +93,17 @@ var errAssistantOriginBusy = errors.New("conversation origin changed while the p
 type assistantProc struct {
 	fixedEffort string // immutable launcher or settings override for this Claude process
 
-	cacheProxy assistantCacheProxy
-	runner     *runnerProcess
-	id         string
-	agent      string // "claude" (stream-json) or "codex" (app-server, assistant_codex.go)
-	cx         *codexConn
-	launcher   string
-	cwd        string
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	exited     chan struct{}
+	cacheProxy    assistantCacheProxy
+	runner        *runnerProcess
+	runnerAdopted atomic.Bool // hot takeover (keeper adoption / runner restore), not a fresh spawn (#41396)
+	id            string
+	agent         string // "claude" (stream-json) or "codex" (app-server, assistant_codex.go)
+	cx            *codexConn
+	launcher      string
+	cwd           string
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	exited        chan struct{}
 	// exitDone closes once the exit-watcher goroutine finishes post-exit notifications (recordAssistantExitError,
 	// emitDelta, notifySessions), after exited has already closed.
 	exitDone chan struct{}
@@ -664,7 +664,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if err := n.awaitStateLoaded(ctx); err != nil {
 			return "", err
 		}
-		n.sendHeld(ctx, id)
 	}
 	strictRuntime := n.strictRuntimeSession(id, executionOption(options).Strict)
 	if id != "" && !validID(id) && !n.runtimeAssistant(id) && !strictRuntime {
@@ -686,7 +685,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	var previousStopAt int64
 	if id != "" {
-		release, err := n.execution().Begin(ctx, id, admissionFrom(ctx), nil)
+		release, err := n.beginInput(ctx, id)
 		if err != nil {
 			return "", err
 		}
@@ -1652,6 +1651,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// Defer just the catalog restart and keep the launch digest for the next idle send.
 			if mcpSchemaStale && st.AwaitingFirstMessage && p.agent == "codex" && p.cx != nil && p.alive() {
 				_, mcpSchemaStale = n.codexAssistantResumeSource(id, nil)
+			} else if mcpSchemaStale && n.keepUnpersistedTraexCatalog(p, id) {
+				mcpSchemaStale = false
 			}
 		}
 	}
@@ -1714,7 +1715,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		visitorChanged := p.visitor != visitor || p.model.Visitor != visitor || p.model.IsRouter() != router
 		policyChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
 		sameRoleRevision := prompts.SameRolePolicyRevision(p.model.SupervisionInstructions, execution.SupervisionInstructions, p.model.SupervisionRole, execution.SupervisionRole)
-		roleChanged := policyChanged && !sameRoleRevision
+		roleChanged := policyChanged && !sameRoleRevision && !(execution.SupervisionRole != assistantwire.SupervisionRoleNone && nodeassistant.FirstRegistrationBaseline(p.model.SupervisionRole, p.model.SupervisionInstructions))
 		styleWas := p.model.StyleInstructions
 		// A compaction is work of its own that sets neither p.busy nor a task inventory (the compaction's init is
 		// deliberately not a turn, see the system/init reader below). Count it here so a restart condition that
@@ -2179,6 +2180,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	skillOwner, _ := ctx.Value(skillOwnerKey{}).(string)
 	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwner, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
 	in.recoverID = n.tuiOwnerInput(ctx, p, text)
+	in.hubAt, _ = ctx.Value(tuiHubTimeKey{}).(time.Time)
 	startAttemptsAt := time.Now()
 	if fresh && !p.born.IsZero() {
 		startAttemptsAt = p.born
@@ -2217,6 +2219,25 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		} else if proto.IsExternalLauncher(launcher) && ctx.Err() != nil {
 			return "", externalAdapterError(ctx, ctx.Err())
+		}
+		// Stop came first. A process started for this message, or one with no bridge to check it, does not get it.
+		if tracked := p.inputJournal != ""; in.recoverID != "" && (tracked || !p.tui && p.tuiNote != "") && tuisubmit.InputStopped(n.tuiInputPath(id), in.hubAt) {
+			previousStopAt = -1 // the conversation stays stopped
+			if fresh || !tracked {
+				err := tuisubmit.CancelInput(ctx, n.tuiInputPath(id), in.recoverID, in.hubAt, tracked)
+				if fresh {
+					n.stopAssistantProcess(id)
+				}
+				if rewindBackupPath != "" { // the rewind waits for the next message
+					n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
+				}
+				if err != nil {
+					return "", refusal(notDelivered, i18n.T(i18n.From(ctx), "node-assistant-start.not_delivered"), nil)
+				}
+				n.scheduleTUIInputReports(id)
+				n.notifySessionsSoon()
+				return id, nil
+			}
 		}
 		if attempt == 1 && interject && !background && p.midTurn() {
 			issuedAt := time.Now()
@@ -2261,6 +2282,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			} else {
 				werr = p.writeInput(in) // a new id each attempt: a process that died may have written the last one down
 			}
+			_, in.turn = in.turn.MessageID("") // a held message's own id is for the first attempt only
 			if werr == nil {
 				if n.commitModelChoice(id, execution); !wasBusy {
 					n.ttft.arm(id, sentAt, "")
@@ -2376,7 +2398,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if err := finishExternalStartup(ctx); err != nil {
 		return "", err
 	}
-	_ = os.Remove(rewindBackupPath) // "" when there is none
 	n.inputAccepted(ctx, id, previousStopAt, round.rewind || forceFreshRewind)
 	commit()
 	nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
@@ -2449,14 +2470,14 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			Compact struct {
 				Post int `json:"post_tokens"`
 			} `json:"compact_metadata"`
-			ParentToolUseID *string                     `json:"parent_tool_use_id"`
-			IsError         bool                        `json:"is_error"`
-			Result          string                      `json:"result"`
-			InterruptAt     string                      `json:"interrupt_at"`
-			Errors          json.RawMessage             `json:"errors"`
-			LocalCommand    string                      `json:"local_command_source"`
-			Reason          string                      `json:"reason"` // tuiFallbackSubtype: why interactive did not start
-			ModelUsage      map[string]claudeModelUsage `json:"modelUsage"`
+			ParentToolUseID *string                         `json:"parent_tool_use_id"`
+			IsError         bool                            `json:"is_error"`
+			Result          string                          `json:"result"`
+			InterruptAt     string                          `json:"interrupt_at"`
+			Errors          json.RawMessage                 `json:"errors"`
+			LocalCommand    string                          `json:"local_command_source"`
+			Reason          string                          `json:"reason"` // tuiFallbackSubtype: why interactive did not start
+			ModelUsage      map[string]assistant.ModelUsage `json:"modelUsage"`
 		}
 		if err := json.Unmarshal(line, &ev); err != nil {
 			p.invalidateUpdateTasks()
@@ -2640,7 +2661,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					if n.state != nil {
 						st, _ = n.state.get(p.id)
 					}
-					n.logf("assistant %s: request attribution %s", p.id[:8], runtimeextras.RequestAttributionFields(p.id, first, p.runner != nil, st.IsMain, st.IsLeader, identity.InSpace(p.cwd), background, p.agent, cmp.Or(p.pidStart, "unknown"), runtimeextras.CacheTotal(u.Input, u.CacheRead, u.CacheCreate), u.CacheRead, u.CacheCreate))
+					n.logf("assistant %s: request attribution %s", p.id[:8], runtimeextras.RequestAttributionFields(p.id, first, p.runnerAdopted.Load(), st.IsMain, st.IsLeader, identity.InSpace(p.cwd), background, p.agent, cmp.Or(p.pidStart, "unknown"), runtimeextras.CacheTotal(u.Input, u.CacheRead, u.CacheCreate), u.CacheRead, u.CacheCreate))
 				}
 				if resumed {
 					n.notifySessionsSoon()
@@ -2716,7 +2737,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			p.interruptedAt = steerrest.ObserveInterrupt(p.interruptedAt, ev.Result, ev.InterruptAt, time.Now()) // transcript time beats read time (#33624 R2-Q3)
 			p.manual, p.releaseCompaction = false, false
 			p.compactLang, p.compactCanceled = "", false
-			window := reportedWindow(ev.ModelUsage, p.replyModel)
+			window := nodeassistant.ReportedWindow(ev.ModelUsage, p.replyModel)
 			changed, idleAt := p.followWindow(window), p.compactIdleAt
 			p.compacting = false
 			if !recovering {
@@ -2894,7 +2915,7 @@ func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text
 			lost[id] = st
 		}
 		if len(st.RewindHeld) > 0 {
-			go n.sendHeld(ctx, id)
+			go n.sendHeld(context.WithoutCancel(ctx), id)
 		}
 	}
 	n.state.mu.Unlock()

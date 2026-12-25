@@ -396,6 +396,9 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 			}
 			changed = true
 		case kbdoc.DocRecap:
+			if err := k.writeRecapText(rid, p.Content); err != nil {
+				return kbdoc.CommitReceipt{}, err
+			}
 			if err := k.writeDomainPart(rid, recordingwire.RecapFile, p.Content); err != nil {
 				return kbdoc.CommitReceipt{}, err
 			}
@@ -532,6 +535,19 @@ func (k *KBDoc) commitDomain(ctx context.Context, in commitInput) (receipt kbdoc
 		st.notify(KindRecording, rid, "summary")
 	}
 	return receipt, nil
+}
+
+// writeRecapText writes recap.md, the words of a recap that search finds, from recap.json's content; none for one
+// without words.
+func (k *KBDoc) writeRecapText(rid string, recap []byte) error {
+	var d struct {
+		Markdown string `json:"markdown"`
+	}
+	if err := json.Unmarshal(recap, &d); err != nil || strings.TrimSpace(d.Markdown) == "" {
+		_, err := k.deleteDomainPart(rid, recordingwire.RecapMarkdown)
+		return err
+	}
+	return k.writeDomainPart(rid, recordingwire.RecapMarkdown, []byte(strings.TrimSpace(d.Markdown)+"\n"))
 }
 
 // writeDomainPart durably writes one whole document file under the domain with

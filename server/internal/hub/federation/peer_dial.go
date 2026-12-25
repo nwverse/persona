@@ -45,15 +45,14 @@ type peerDialState struct {
 
 // Concurrent peerSaved callbacks can arrive out of order. Install only the committed pairing.
 func (h *peer) startDialer(hubID string) {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	if (*ms.SeenWake) != nil {
-		meshPut(&(*ms.PeerReadRetry), hubID, struct{}{})
-		meshWake((*ms.SeenWake))
-		ms.Mu.Unlock()
+	h.mu.Lock()
+	if h.seenWake != nil {
+		meshPut(&h.peerReadRetry, hubID, struct{}{})
+		meshWake(h.seenWake)
+		h.mu.Unlock()
 		return
 	}
-	ms.Mu.Unlock()
+	h.mu.Unlock()
 	h.confirmPeer(context.Background(), hubID)
 }
 
@@ -81,7 +80,6 @@ func (h *peer) storedPeer(ctx context.Context, id string) (db.Peer, bool, error)
 }
 
 func (h *peer) confirmPeer(parent context.Context, hubID string) {
-	ms := h.Mesh
 	observed, paired := h.pairedWith(hubID)
 	if !paired {
 		return
@@ -93,42 +91,42 @@ func (h *peer) confirmPeer(parent context.Context, hubID string) {
 		var err error
 		durable, paired, err = h.storedPeer(ctx, hubID)
 		if err != nil {
-			ms.Mu.Lock()
-			meshPut(&(*ms.PeerReadRetry), hubID, struct{}{})
-			ms.Mu.Unlock()
+			h.mu.Lock()
+			meshPut(&h.peerReadRetry, hubID, struct{}{})
+			h.mu.Unlock()
 			h.logf("mesh: read committed pairing for %s: %v", hubID, err)
 			return
 		}
 	}
-	ms.Mu.Lock()
-	if current, ok := (*ms.Peers)[hubID]; !ok || !samePairing(current, observed) {
-		ms.Mu.Unlock()
+	h.mu.Lock()
+	if current, ok := h.peers[hubID]; !ok || !samePairing(current, observed) {
+		h.mu.Unlock()
 		return // another publication will finish its own readback
 	}
 	if paired {
-		(*ms.Peers)[hubID] = durable
-		ms.reconcilePeerRecord(durable)
-		if (*ms.CommittedPeers) != nil {
-			(*ms.CommittedPeers)[hubID] = durable.CredentialID
+		h.peers[hubID] = durable
+		h.reconcilePeerRecordLocked(durable)
+		if h.committedPeers != nil {
+			h.committedPeers[hubID] = durable.CredentialID
 		}
 	} else {
-		delete((*ms.Peers), hubID)
-		delete((*ms.CommittedPeers), hubID)
-		if d := (*ms.Dialers)[hubID]; d != nil {
+		delete(h.peers, hubID)
+		delete(h.committedPeers, hubID)
+		if d := h.dialers[hubID]; d != nil {
 			d.cancel()
-			delete((*ms.Dialers), hubID)
+			delete(h.dialers, hubID)
 		}
 	}
-	old := (*ms.Links)[hubID]
+	old := h.links[hubID]
 	if old != nil && (!paired || durable.CredentialID != "" && old.Credential != durable.CredentialID) {
-		delete((*ms.Links), hubID)
+		delete(h.links, hubID)
 	} else {
 		old = nil
 	}
-	ms.Mu.Unlock()
+	h.mu.Unlock()
 	if old != nil {
 		old.close(peerCloseDuplicate, "paired again")
-		h.MeshRebuild()
+		h.meshRebuild()
 	}
 	if paired {
 		h.startPairedDialer(durable)
@@ -143,59 +141,56 @@ func samePairing(a, b db.Peer) bool {
 
 func (h *peer) startPairedDialer(p db.Peer) {
 	hubID := p.HubID
-	ms := h.Mesh
-	ms.Mu.Lock()
-	current, paired := (*ms.Peers)[hubID]
-	if !(*ms.Running) || h.Host.DRSelfFenced() || (*ms.Ctx) == nil || (*ms.Ctx).Err() != nil || !paired || !samePairing(current, p) {
-		ms.Mu.Unlock()
+	h.mu.Lock()
+	current, paired := h.peers[hubID]
+	if !h.running || h.Host.DRSelfFenced() || h.ctx == nil || h.ctx.Err() != nil || !paired || !samePairing(current, p) {
+		h.mu.Unlock()
 		return
 	}
-	if old := (*ms.Dialers)[hubID]; old != nil {
+	if old := h.dialers[hubID]; old != nil {
 		if old.credential == p.CredentialID {
-			ms.Mu.Unlock()
+			h.mu.Unlock()
 			return
 		}
 		old.cancel()
 	}
-	ctx, cancel := context.WithCancel((*ms.Ctx))
+	ctx, cancel := context.WithCancel(h.ctx)
 	d := &peerDialer{credential: p.CredentialID, cancel: cancel, Done: make(chan struct{})}
-	(*ms.Dialers)[hubID] = d
-	ms.Mu.Unlock()
+	meshPut(&h.dialers, hubID, d)
+	h.mu.Unlock()
 	go func() {
 		defer close(d.Done)
 		defer cancel()
 		h.dialLoop(ctx, hubID, d)
-		ms.Mu.Lock()
-		if (*ms.Dialers)[hubID] == d {
-			delete((*ms.Dialers), hubID)
+		h.mu.Lock()
+		if h.dialers[hubID] == d {
+			delete(h.dialers, hubID)
 		}
-		ms.Mu.Unlock()
+		h.mu.Unlock()
 	}()
 }
 
 func (h *peer) stopDialer(hubID string) {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	d := (*ms.Dialers)[hubID]
-	delete((*ms.Dialers), hubID)
-	if _, paired := (*ms.Peers)[hubID]; !paired {
-		delete((*ms.CommittedPeers), hubID)
+	h.mu.Lock()
+	d := h.dialers[hubID]
+	delete(h.dialers, hubID)
+	if _, paired := h.peers[hubID]; !paired {
+		delete(h.committedPeers, hubID)
 	}
-	ms.Mu.Unlock()
+	h.mu.Unlock()
 	if d != nil {
 		d.cancel()
 	}
 }
 
 func (h *peer) setDialState(hubID string, d *peerDialer, st peerDialState) {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	if (*ms.Dialers)[hubID] != d {
-		ms.Mu.Unlock()
+	h.mu.Lock()
+	if h.dialers[hubID] != d {
+		h.mu.Unlock()
 		return
 	}
-	meshPut(&(*ms.DialErr), hubID, st)
-	ms.Mu.Unlock()
+	meshPut(&h.dialErr, hubID, st)
+	h.mu.Unlock()
 }
 
 type peerBackoff struct{ n int }
@@ -287,14 +282,13 @@ func (h *peer) dialLoop(ctx context.Context, hubID string, d *peerDialer) {
 
 // peerEndpoints are a peer's candidates: what its newest record says, then what pairing (or the last link) saved.
 func (h *peer) peerEndpoints(hubID string) []string {
-	ms := h.Mesh
-	ms.Mu.Lock()
+	h.mu.Lock()
 	var out []string
-	if r := (*ms.Records)[hubID]; r != nil {
+	if r := h.records[hubID]; r != nil {
 		out = append(append(out, r.Endpoints...), r.PlainEndpoints...)
 	}
-	out = append(out, (*ms.Peers)[hubID].Endpoints...)
-	ms.Mu.Unlock()
+	out = append(out, h.peers[hubID].Endpoints...)
+	h.mu.Unlock()
 	return h.peerDialable(rankEndpoints(out))
 }
 
@@ -491,13 +485,12 @@ func (h *peer) servePeer(w http.ResponseWriter, r *http.Request) {
 		h.securityError(w, r, http.StatusForbidden, "tls_required", 0)
 		return
 	}
-	ms := h.Mesh
-	ms.Mu.Lock()
+	h.mu.Lock()
 	paired := h.peerCredentialLocked(p.Machine, p.ID)
-	row, known := (*ms.Peers)[p.Machine]
-	confirming := known && row.CredentialID == p.ID && !ms.confirmedPairing(p.Machine, p.ID)
-	running := (*ms.Running)
-	ms.Mu.Unlock()
+	row, known := h.peers[p.Machine]
+	confirming := known && row.CredentialID == p.ID && !h.confirmedPairingLocked(p.Machine, p.ID)
+	running := h.running
+	h.mu.Unlock()
 	if !running {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("hub stopping"))
 		return

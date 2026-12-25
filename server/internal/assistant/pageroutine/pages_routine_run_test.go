@@ -19,10 +19,10 @@ func TestMain(main *testing.M) { os.Exit(dbtest.Main(main)) }
 
 type promptHost struct {
 	*fakeHost
-	component *views.Component
+	pages Pages
 }
 
-func (host promptHost) Views() *views.Component { return host.component }
+func (host promptHost) Pages() Pages { return host.pages }
 
 type promptViewsHost struct {
 	views.Host

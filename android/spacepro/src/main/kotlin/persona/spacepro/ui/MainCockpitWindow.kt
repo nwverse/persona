@@ -685,6 +685,39 @@ private fun CockpitContent(
             onDismissError = { machineId ->
                 controller.dismissTerminalPanesError(machineId, expectedHubGen = hubGen)
             },
+            onDismissGitReceipt = { machineId ->
+                controller.dismissTerminalGitReceipt(machineId, expectedHubGen = hubGen)
+            },
+            onGitAction = { machineId, op, pane, workspaceId, hostKind, expectedBranch, expectedCwd ->
+                controller.gitTerminalPaneAction(
+                    machineId,
+                    op,
+                    pane,
+                    workspaceId,
+                    hostKind,
+                    expectedBranch = expectedBranch,
+                    expectedCwd = expectedCwd,
+                    expectedHubGen = hubGen,
+                )
+            },
+            onRunAgentInPane = { machineId, pane, launcher, hostKind ->
+                controller.runAgentInTerminalPane(machineId, pane, launcher, hostKind, expectedHubGen = hubGen)
+            },
+            onUpdateFontZoom = { key, zoom ->
+                controller.updateTerminalFontZoom(key, zoom, expectedHubGen = hubGen)
+            },
+            onToggleSearch = { key ->
+                controller.toggleTerminalSearch(key, expectedHubGen = hubGen)
+            },
+            onSearchQueryChange = { key, query ->
+                controller.updateTerminalSearchQuery(key, query, expectedHubGen = hubGen)
+            },
+            onStepSearchMatch = { key, delta ->
+                controller.stepTerminalSearchMatch(key, delta, expectedHubGen = hubGen)
+            },
+            onSendTerminalKeys = { key, keys, text ->
+                controller.sendTerminalKeys(key, keys, text, expectedHubGen = hubGen)
+            },
             onTakeOverTerminal = { key -> val _ = controller.takeOverTerminal(key, expectedHubGen = hubGen) },
         )
     }
@@ -1359,8 +1392,16 @@ private fun CockpitContent(
                                 onStartPasswordLogin = { address -> controller.startPasswordLogin(context, address) },
                                 onDisconnectHub = { controller.disconnectHub(context) },
                                 onReconnect = controller::reconnectHub,
-                                onConfirmPendingPairLink = { controller.confirmPendingPairLink(context) },
-                                onDismissPendingPairLink = controller::dismissPendingPairLink,
+                                onConfirmPendingPairLink = {
+                                    controller.confirmPendingPairLink(
+                                        context = context,
+                                        expectedPromptEpoch = state.pendingPairLinkPromptEpoch,
+                                        expectedDestructiveReset = state.pendingPairLinkResetsRoster,
+                                    )
+                                },
+                                onDismissPendingPairLink = {
+                                    controller.dismissPendingPairLink(expectedPromptEpoch = state.pendingPairLinkPromptEpoch)
+                                },
                                 onScanQr = { QrPairingScanActivity.launch(context) },
                                 onExitDemo = controller::exitDemo,
                                 onSelectLanguage = { tag -> controller.setLanguageSelection(context, tag) },

@@ -78,7 +78,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		// Reuse devices' decoded list instead of re-decoding the payload; nested slices are read-only.
 		if s.devs != nil {
 			if list, ok := s.devs.Sessions(machine); ok {
-				s.setSessions(machine, list)
+				s.setSessionsFromNode(machine, list)
 				return false
 			}
 		}
@@ -537,7 +537,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		out := s.sessionMCPToolsSince(phonetools.ForQuery(ctx, p), machine, session, p.Assistant, p.Guest, p.Revision)
 		visibility, _ := out["tool_visibility"].(assistantwire.ToolVisibilityDecision)
-		if exttools.PrepareDiscoveryReply(out, p) {
+		if (!p.CatalogOnly || p.ToolSet == assistantwire.ToolSetDesktop || p.ToolSet == assistantwire.ReadonlyReportsToolSet) && exttools.PrepareDiscoveryReply(out, p) {
 			return out, true, nil
 		}
 		cfg := s.settings(ctx)
@@ -579,6 +579,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				out["tools"] = s.withToolLoading(listCtx, listed, tools, deferring)
 			}
 		}
+		exttools.FinalizeCatalogOnly(out, p, effectiveAssistant, guest)
 		return out, true, nil
 	case assistantwire.NodeInTurn:
 		var q assistantwire.InTurnQuery
@@ -587,6 +588,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		out, err := s.pullInTurn(ctx, machine, q)
 		return out, true, err
+	case assistantwire.NodeToolErrorRecall:
+		var q assistantwire.ToolErrorRecallQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		return s.handleToolErrorRecall(ctx, machine, q), true, nil
 	case "mcp.call":
 		p, err := mcpdedup.DecodeRequest(params)
 		if err != nil {
@@ -647,6 +654,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err != nil {
 			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true), true, nil
 		}
+		if r := s.supervisionPolicyOf().CallRefusal(ctx, machine, p); r != "" {
+			return proto.TextResult(r, true), true, nil
+		} // live authz incl. folded persona_tool_call; via never participates (#41245)
 		if p.CompactScheduleOnce() && p.Name() == "schedule_followup" && scene.SupportsSOTASurface() && !p.Guest() {
 			ctx = schedule.WithSOTAOnce(ctx)
 		}

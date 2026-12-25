@@ -33,6 +33,7 @@ func init() { nodeRPC("assistant.cancel_supervision", (*Node).assistantCancelSup
 // assistantInput is one user message written to claude: its id, what the user wrote and the message's content
 // (the live snapshot, any images, the words) to write it again.
 type assistantInput struct {
+	hubAt   time.Time // Original hub receipt, unchanged across process starts and queue rewrites.
 	id      string
 	text    string
 	images  []proto.Image
@@ -52,11 +53,12 @@ type assistantInput struct {
 	recoverID string
 }
 
-// writeInput writes in as a user message with a new id and remembers it until Claude says what became of it. It is
+// writeInput writes in as a user message with a new id (a held one: its own) and remembers it until Claude says what became of it. It is
 // remembered before it is written: Claude Code says it queued it within a millisecond (measured on 2.1.322), and the
 // reader drops a lifecycle line of an id it does not know. A message whose write failed is forgotten again.
 func (p *assistantProc) writeInput(in assistantInput) error {
-	in.id, in.queued, in.at = newUUID(), false, time.Now()
+	in.queued, in.at = false, time.Now()
+	in.id, in.turn = in.turn.MessageID(newUUID())
 	if in.beforeWrite != nil {
 		if err := in.beforeWrite(); err != nil {
 			return err
@@ -67,6 +69,9 @@ func (p *assistantProc) writeInput(in assistantInput) error {
 	line, _ := json.Marshal(message)
 	if p.inputJournal != "" && in.recoverID != "" {
 		message["client_msg_id"], message["sent_at"] = in.recoverID, in.at
+		if !in.hubAt.IsZero() {
+			message["hub_input_at"] = in.hubAt
+		}
 		owned, _ := json.Marshal(message)
 		if err := tuisubmit.AcceptInput(p.inputJournal, owned); err == nil {
 			line = owned

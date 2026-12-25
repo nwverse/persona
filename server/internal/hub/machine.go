@@ -97,8 +97,9 @@ type Machine struct {
 	// session.unwatch calls per session (a 1-slot channel, so a wait for it can end with the caller's ctx), nodeWatch
 	// is what the last of them left (absent: not watched). A slot goes when no call holds or waits for it and the
 	// session is neither subscribed nor watched on the node (dropWatchSlot).
-	watchMu   map[string]*watchSlot
-	nodeWatch map[string]nodeWatchState
+	watchMu    map[string]*watchSlot
+	nodeWatch  map[string]nodeWatchState
+	watchRetry sessioncache.WatchRetry
 	// The web panels' open folders on this machine (fswatch.go): fswMu guards the fields below. One worker syncs the
 	// node at a time, with fswPending coalescing changes made while it is out; fswForce resends even an empty set on a
 	// new connection. fswSent says an empty set must still be sent (the node has a non-empty one, or a forced one
@@ -480,6 +481,7 @@ func (m *Machine) watcherLeft(id string) {
 	if m.watchers[id] <= 0 {
 		delete(m.watchers, id)
 		delete(m.liveTools, id)
+		m.watchRetry.Cancel(id)
 	}
 	m.mu.Unlock()
 }
@@ -516,7 +518,7 @@ func (m *Machine) setSessionListRaws(list []proto.Session, raws []string) {
 	m.setSessionListState(list, raws, false)
 }
 
-func (m *Machine) setSessionListState(list []proto.Session, raws []string, incomplete bool) {
+func (m *Machine) setSessionListState(list []proto.Session, raws []string, incomplete bool) []proto.Session {
 	var newDeletions []string
 	for _, row := range list {
 		if row.IsDeleted() && !m.conversationDeleted(row.SessionID) {
@@ -578,6 +580,7 @@ func (m *Machine) setSessionListState(list []proto.Session, raws []string, incom
 	for _, id := range unsettled {
 		go m.settleEnded(id)
 	}
+	return list
 }
 
 // keptList is a kept list as rawsOf names it: where its sessions are and how many. A list is never changed in place
@@ -714,32 +717,101 @@ func (m *Machine) dropWatchSlot(id string, slot *watchSlot) {
 //
 // A caller whose ctx ends while another call holds the turn gives up waiting: the holder looks at the count again
 // when its call is done and sends what changed meanwhile (syncWatchLocked), so no change is lost.
-func (m *Machine) syncWatch(ctx context.Context, id string) {
+func (m *Machine) syncWatch(ctx context.Context, id string) { _ = m.syncWatchErr(ctx, id) }
+
+func (m *Machine) syncWatchErr(ctx context.Context, id string) error {
 	unlock, ok := m.watchLock(ctx, id)
 	if !ok {
-		return
+		return ctx.Err()
 	}
 	defer unlock()
-	m.syncWatchLocked(ctx, id)
+	return m.syncWatchLocked(ctx, id)
+}
+
+func (m *Machine) syncWatchWithRetry(ctx context.Context, id string) {
+	retryable := func(err error) bool { return sessioncache.NodeUnavailable(err) && !errors.Is(err, errOffline) }
+	active := func() bool { return (m.hub == nil || !m.hub.stopping.Load()) && m.reachable() }
+	if err := m.syncWatchErr(ctx, id); !retryable(err) || !active() {
+		return
+	}
+	m.mu.Lock()
+	retry, p := m.watchers[id] > 0 && m.nodeWatch[id] == nodeWatchUnknown, m.peer
+	m.mu.Unlock()
+	if !retry {
+		return
+	}
+	var parent context.Context
+	if m.hub != nil {
+		parent = m.hub.deployCtx
+	}
+	var done <-chan struct{}
+	if p != nil {
+		done = p.Done()
+	}
+	m.watchRetry.Schedule(parent, id, done, func(rctx context.Context) bool {
+		if !active() {
+			return true
+		}
+		m.mu.Lock()
+		want := m.watchers[id] > 0 && m.nodeWatch[id] != nodeWatching
+		m.mu.Unlock()
+		if !want {
+			return true
+		}
+		rerr := m.syncWatchErr(rctx, id)
+		m.mu.Lock()
+		settled := m.watchers[id] == 0 || m.nodeWatch[id] == nodeWatching
+		m.mu.Unlock()
+		return settled || (rerr != nil && !retryable(rerr)) || !active()
+	})
+}
+
+func (m *Machine) recoverUnknownWatches() {
+	if m.hub != nil && m.hub.stopping.Load() {
+		return
+	}
+	m.mu.Lock()
+	var ids []string
+	for id, state := range m.nodeWatch {
+		if state == nodeWatchUnknown && m.watchers[id] > 0 {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range ids {
+		ctx := context.Background()
+		if m.hub != nil && m.hub.deployCtx != nil {
+			ctx = m.hub.deployCtx
+		}
+		go m.syncWatchWithRetry(ctx, id)
+	}
+}
+
+func (m *Machine) backlogTip(cache *sessioncache.Cache, key sessioncache.Key, sid string) sessioncache.BacklogTip {
+	row, _ := m.session(sid)
+	m.mu.Lock()
+	seq, hist := m.lastSeq[sid], m.lastHistory[sid]
+	m.mu.Unlock()
+	return sessioncache.BuildBacklogTip(cache, key, seq, hist, row.Status, row.State, row.Rev)
 }
 
 // syncWatchLocked is syncWatch with session id's watchLock held. It sends calls until the node was told what the
 // subscriber count wants or a call fails (the next sync sends again then).
-func (m *Machine) syncWatchLocked(ctx context.Context, id string) {
+func (m *Machine) syncWatchLocked(ctx context.Context, id string) error {
 	for first := true; ; first = false {
 		if !first {
 			// A later round is for subscribers that came or went meanwhile, not for this caller's connection.
 			ctx = context.Background()
 		}
-		if !m.syncWatchOnce(ctx, id) {
-			return
+		if more, err := m.syncWatchOnce(ctx, id); !more {
+			return err
 		}
 	}
 }
 
 // syncWatchOnce sends the one call session id's watch needs now, if any, and records what it left. It reports whether
 // a call went out and succeeded (another may be needed: the count may have changed while it was on its way).
-func (m *Machine) syncWatchOnce(ctx context.Context, id string) bool {
+func (m *Machine) syncWatchOnce(ctx context.Context, id string) (bool, error) {
 	m.mu.Lock()
 	want := m.watchers[id] > 0
 	state := m.nodeWatch[id]
@@ -757,7 +829,7 @@ func (m *Machine) syncWatchOnce(ctx context.Context, id string) bool {
 		method, params = "session.unwatch", map[string]any{"session_id": id}
 		ctx = context.Background() // not the leaving app's connection
 	default:
-		return false
+		return false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, watchCallTimeout)
 	defer cancel()
@@ -783,7 +855,7 @@ func (m *Machine) syncWatchOnce(ctx context.Context, id string) bool {
 		m.nodeWatch[id] = next
 	}
 	m.mu.Unlock()
-	return err == nil
+	return err == nil, err
 }
 
 // watchAgainFresh syncs session id's watch with a manager that is new: it watches nothing yet, whatever the old one
@@ -798,7 +870,7 @@ func (m *Machine) watchAgainFresh(ctx context.Context, id string) {
 	m.mu.Lock()
 	delete(m.nodeWatch, id)
 	m.mu.Unlock()
-	m.syncWatchLocked(ctx, id)
+	_ = m.syncWatchLocked(ctx, id)
 }
 
 func (m *Machine) onEvent(event string, params json.RawMessage) {

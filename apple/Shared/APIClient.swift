@@ -782,19 +782,19 @@ nonisolated struct APIClient: Sendable {
 
     /// `conditionalGet` returning several response headers, including a 304's. The fake transport has no headers.
     func conditionalGet(_ path: String, query: [String: String], etag: String?,
-                        headers: [String]) async throws -> (data: Data?, etag: String?, headers: [String: String]) {
+                        headers: [String], timeout: TimeInterval = 30) async throws -> (data: Data?, etag: String?, headers: [String: String]) {
         if requestRoute != nil {
             let routed = try await preparedForRequest()
-            return try await routed.conditionalGet(path, query: query, etag: etag, headers: headers)
+            return try await routed.conditionalGet(path, query: query, etag: etag, headers: headers, timeout: timeout)
         }
         try Self.refuseReplayed(path, query)
         if transport != nil || config.isDemo {
             var q = query
             if let etag { q["If-None-Match"] = etag }
             let extra = transportResponseHeaders?(path, q) ?? [:]
-            do { return (try await request("GET", path, query: q), nil, extra) } catch let e as APIError where e.status == 304 { return (nil, etag, extra) }
+            do { return (try await request("GET", path, query: q, timeout: timeout), nil, extra) } catch let e as APIError where e.status == 304 { return (nil, etag, extra) }
         }
-        var req = URLRequest(url: url(path, query: query), timeoutInterval: 30)
+        var req = URLRequest(url: url(path, query: query), timeoutInterval: timeout)
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
         clientMetadata.apply(to: &req)
@@ -846,6 +846,89 @@ nonisolated struct APIClient: Sendable {
             _ = try checked(data, resp, requestID: requestID, path: path)
         }
         return (http, bytes)
+    }
+
+    /// Streams a GET response directly to `destination` in bounded chunks off the main actor without buffering the
+    /// full body in memory, returning requested response headers, total bytes written, and an optional non-empty
+    /// NDJSON line count computed incrementally on raw UTF-8 bytes.
+    @concurrent func streamGetToFile(
+        _ path: String,
+        query: [String: String] = [:],
+        to destination: URL,
+        headers wantedHeaders: [String] = [],
+        timeout: TimeInterval = 120,
+        countNDJSONLines: Bool = false
+    ) async throws -> (headers: [String: String], byteCount: Int64, lineCount: Int) {
+        if requestRoute != nil {
+            let routed = try await preparedForRequest()
+            return try await routed.streamGetToFile(
+                path,
+                query: query,
+                to: destination,
+                headers: wantedHeaders,
+                timeout: timeout,
+                countNDJSONLines: countNDJSONLines
+            )
+        }
+        try Self.refuseReplayed(path, query)
+        if transport != nil || config.isDemo {
+            let extra = transportResponseHeaders?(path, query) ?? [:]
+            let data = try await request("GET", path, query: query, timeout: timeout)
+            try Task.checkCancellation()
+            try data.write(to: destination, options: .atomic)
+            let lineCount = countNDJSONLines ? HealthHistory.countNDJSONLines(data) : 0
+            return (extra, Int64(data.count), lineCount)
+        }
+        var req = URLRequest(url: url(path, query: query), timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        config.authorize(&req)
+        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
+        clientMetadata.apply(to: &req)
+        let requestID = String(UUID().uuidString.prefix(8)).lowercased()
+        req.setValue(requestID, forHTTPHeaderField: "X-Client-Request-Id")
+        for (name, value) in routing(path, query) { req.setValue(value, forHTTPHeaderField: name) }
+        let (bytes, resp) = try await config.session(for: req, otherwise: Self.uncachedSession).bytes(for: req, delegate: redirects)
+        guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        if !(200..<300).contains(http.statusCode) {
+            var errorBody = Data()
+            for try await byte in bytes {
+                errorBody.append(byte)
+                if errorBody.count >= 16 << 10 { break }
+            }
+            _ = try checked(errorBody, resp, requestID: requestID, path: path)
+        }
+        var extra: [String: String] = [:]
+        for name in wantedHeaders {
+            if let value = http.value(forHTTPHeaderField: name) { extra[name] = value }
+        }
+        guard FileManager.default.createFile(atPath: destination.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        let handle = try FileHandle(forWritingTo: destination)
+        var closed = false
+        defer { if !closed { try? handle.close() } }
+        var chunk: [UInt8] = []
+        chunk.reserveCapacity(64 * 1024)
+        var counter = HealthHistory.NDJSONLineCounter()
+        var byteCount: Int64 = 0
+        for try await byte in bytes {
+            chunk.append(byte)
+            if countNDJSONLines { counter.consume(byte) }
+            if chunk.count >= 64 * 1024 {
+                try Task.checkCancellation()
+                try handle.write(contentsOf: chunk)
+                byteCount += Int64(chunk.count)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+        if !chunk.isEmpty {
+            try Task.checkCancellation()
+            try handle.write(contentsOf: chunk)
+            byteCount += Int64(chunk.count)
+        }
+        try handle.close()
+        closed = true
+        return (extra, byteCount, countNDJSONLines ? counter.finish() : 0)
     }
 
     /// `PUT` with `data` as an `application/octet-stream` body (a meeting's gap audio, #3862 phase 5: `PUT …/audio?at=`),
@@ -2637,6 +2720,8 @@ nonisolated struct APIClient: Sendable {
         var startRequestedTasks: Bool?
         /// `prefer-existing` (the default) or `prefer-new`: the workspace a dispatched task prefers.
         var taskWorkspacePreference: String?
+        /// `immediate` (the default), `deferred` or `none`: when an Agent reply to a supervised task wakes the owner.
+        var agentReplyWakeDefault: String?
         /// Every Agent Persona starts gets a quiet, supervised task (#3617). Off by default.
         var agentTasks: Bool?
         /// Opt-in durable wait_until tool for supervised execution Agents. nil from an older hub hides the switch.
@@ -2742,7 +2827,7 @@ nonisolated struct APIClient: Sendable {
             case dictationTranscriptionExtension = "dictation_transcription_extension"
             case dictationTranscriptionReady = "dictation_transcription_ready"
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"
-            case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
+            case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference", agentReplyWakeDefault = "agent_reply_wake_default"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
             case waitUntil = "wait_until"
             case closeEndedTerminals = "close_ended_terminals"
@@ -3009,6 +3094,7 @@ nonisolated struct APIClient: Sendable {
         var nextSuggestions: Bool?
         var startRequestedTasks: Bool?
         var taskWorkspacePreference: String?
+        var agentReplyWakeDefault: String?
         var agentTasks: Bool?
         /// Opt-in durable wait_until tool for supervised execution Agents. nil from an older hub hides the switch.
         var waitUntil: Bool?
@@ -3076,7 +3162,7 @@ nonisolated struct APIClient: Sendable {
             case agentCardSupervision = "agent_card_supervision"
             case agentCardsToOwner = "agent_cards_to_owner"
             case nextSuggestions = "next_suggestions", kbTopics = "kb_topics"
-            case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference"
+            case startRequestedTasks = "start_requested_tasks", taskWorkspacePreference = "task_workspace_preference", agentReplyWakeDefault = "agent_reply_wake_default"
             case agentTasks = "agent_tasks", idleCloseHours = "idle_close_hours", archiveClosedDays = "archive_closed_days"
             case waitUntil = "wait_until"
             case closeEndedTerminals = "close_ended_terminals"
@@ -3822,6 +3908,9 @@ nonisolated struct APIClient: Sendable {
         _ = try await request("POST", "/api/v1/interactions/\(id)/reanswer", query: ["manager": manager ?? ""],
                               body: ["answers": answers])
     }
+
+    /// `opState`, with a word for "no such op": a check that got no answer throws, and only that.
+    func opRecord(_ id: UUID) async throws -> String { try await opState(id) ?? "none" }
 
     /// What the hub recorded for an op (`GET /api/v1/ops/{id}`): pending / done / failed / unknown; nil when it has no
     /// such op (an older hub, or one past its 30 days).

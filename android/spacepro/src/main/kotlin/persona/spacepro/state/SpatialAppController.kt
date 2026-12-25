@@ -983,12 +983,23 @@ class SpatialAppController(
         activeDemoHubLocked = { runtime.activeDemoHub },
         isCurrentHubGen = runtime::isCurrentHubGen,
         advanceNavTokenLocked = { sessionStreamCoordinator.advanceTerminalNavigationTokenLocked() },
-        onOpenAgentTerminal = { hubGen, key ->
+        onOpenAgentTerminal = { hubGen, key, expectedNavToken ->
             sessionStreamCoordinator.openAgentInSubwindow(
                 sessionKey = key,
                 tab = SubwindowTab.Terminal,
                 expectedHubGen = hubGen,
                 returnWebDestination = HubWebDestination.Machines,
+                expectedNavigationToken = expectedNavToken,
+            )
+        },
+        onOpenAgentTerminalIfValid = { hubGen, key, expectedNavToken, canProceedLocked ->
+            sessionStreamCoordinator.openAgentInSubwindow(
+                sessionKey = key,
+                tab = SubwindowTab.Terminal,
+                expectedHubGen = hubGen,
+                returnWebDestination = HubWebDestination.Machines,
+                expectedNavigationToken = expectedNavToken,
+                canProceedLocked = canProceedLocked,
             )
         },
         onOpenStandaloneTerminal = { hubGen, paneKey, title, hostKind, workspaceId, tabId, paneId, isHomeSpace, onlyIfStillOnMachinesOrTerminal, expectedNavigationToken ->
@@ -1005,8 +1016,40 @@ class SpatialAppController(
                 expectedNavigationToken = expectedNavigationToken,
             )
         },
+        onOpenStandaloneTerminalIfValid = { hubGen, paneKey, title, hostKind, workspaceId, tabId, paneId, isHomeSpace, onlyIfStillOnMachinesOrTerminal, expectedNavigationToken, canProceedLocked ->
+            sessionStreamCoordinator.openStandaloneTerminalPane(
+                paneKey = paneKey,
+                title = title,
+                hostKind = hostKind,
+                workspaceId = workspaceId,
+                tabId = tabId,
+                paneId = paneId,
+                isHomeSpace = isHomeSpace,
+                expectedHubGen = hubGen,
+                onlyIfStillOnMachinesOrTerminal = onlyIfStillOnMachinesOrTerminal,
+                expectedNavigationToken = expectedNavigationToken,
+                canProceedLocked = canProceedLocked,
+            )
+        },
         onCloseStandaloneTerminals = { hubGen, paneKeys ->
             sessionStreamCoordinator.closeStandaloneTerminalsIfInspecting(hubGen, paneKeys)
+        },
+        onEnsureLaunchersLoaded = { machineId, hubGen, forceRefresh ->
+            agentModesCoordinator.ensureLaunchersForMachine(machineId, expectedHubGen = hubGen, forceRefresh = forceRefresh)
+        },
+        onEnsureHostLaunchersLoaded = { machineId, host, hubGen, forceRefresh ->
+            agentModesCoordinator.ensureLaunchersForMachine(
+                machineId,
+                expectedHubGen = hubGen,
+                forceRefresh = forceRefresh,
+                host = host,
+            )
+        },
+        verifyLiveGitBranch = { hubGen, machineId, cwd ->
+            val conn = synchronized(runtime.hubStorageLock) {
+                if (runtime.isCurrentHubGen(hubGen)) runtime.activeLiveConnection else null
+            } ?: return@SpatialTerminalPanesCoordinator null
+            persona.core.hub.HubSessionFiles(conn).status(machineId, cwd).branch
         },
     )
 
@@ -1159,6 +1202,9 @@ class SpatialAppController(
             )
         },
         stubGenerationLocked = { key -> runtime.readOnlyStubGenerationLocked(key) },
+        onTerminalSnapshotPublished = { key, snapshot ->
+            terminalPanesCoordinator.onTerminalSnapshotPublished(key, snapshot)
+        },
     )
 
     private val sessionStreamCoordinator: SpatialSessionStreamCoordinator = SpatialSessionStreamCoordinator(
@@ -1476,8 +1522,7 @@ class SpatialAppController(
         val captures = File(app.cacheDir, PhotoCaptureActivity.CAPTURE_DIRECTORY)
         scope.launch(Dispatchers.IO) { sweepPhotoCaptures(captures) }
         sshTunnel.attach(SpaceProTunnelStore(app))
-        val restored = connectionCoordinator.restoreSavedHubIfPresent(app)
-        if (!restored) {
+        connectionCoordinator.restoreSavedHubIfPresentAsync(app, allowWhileSettingsOpen = false) {
             probeLocalMacHub()
         }
     }
@@ -1508,6 +1553,7 @@ class SpatialAppController(
         if (runtime.isCurrentHubGen(capturedHubGen)) {
             serverSettingsCoordinator.stopActiveUpdateCheck(expectedHubGen = capturedHubGen)
             swarmBoardCoordinator.reconcileVisibility()
+            connectionCoordinator.resumeDeferredStartupRestoreIfIdle()
         }
     }
 
@@ -1542,6 +1588,7 @@ class SpatialAppController(
         }
         serverSettingsCoordinator.stopActiveUpdateCheck()
         swarmBoardCoordinator.reconcileVisibility()
+        connectionCoordinator.resumeDeferredStartupRestoreIfIdle()
         if (destination != null && !forceWeb && destination in NativeSpatialWorkbenchDestinations) {
             if (destination == HubWebDestination.Knowledge) {
                 knowledgeCoordinator.refreshKnowledge()
@@ -2120,6 +2167,7 @@ class SpatialAppController(
         }
         serverSettingsCoordinator.stopActiveUpdateCheck()
         swarmBoardCoordinator.reconcileVisibility()
+        connectionCoordinator.resumeDeferredStartupRestoreIfIdle()
     }
 
     // ---- Native Agent Mode Controls (Wave 15, strictly Agents surfaces) ----
@@ -3181,11 +3229,15 @@ class SpatialAppController(
     }
 
     fun updatePairingLinkInput(value: String) {
-        _state.update { it.copy(pairingLinkInput = value, pairingStatus = PairingStatus.Idle) }
+        synchronized(runtime.hubStorageLock) {
+            _state.update { it.copy(pairingLinkInput = value, pairingStatus = PairingStatus.Idle) }
+        }
     }
 
     fun updatePairingTokenInput(value: String) {
-        _state.update { it.copy(pairingTokenInput = value, pairingStatus = PairingStatus.Idle) }
+        synchronized(runtime.hubStorageLock) {
+            _state.update { it.copy(pairingTokenInput = value, pairingStatus = PairingStatus.Idle) }
+        }
     }
 
     fun setLanguageSelection(context: Context, tag: String) {
@@ -3273,6 +3325,7 @@ class SpatialAppController(
         if (runtime.isCurrentHubGen(capturedHubGen)) {
             serverSettingsCoordinator.stopActiveUpdateCheck(expectedHubGen = capturedHubGen)
             swarmBoardCoordinator.reconcileVisibility()
+            connectionCoordinator.resumeDeferredStartupRestoreIfIdle()
         }
     }
 
@@ -3625,11 +3678,26 @@ class SpatialAppController(
         expectedCaptureToken = expectedCaptureToken,
         expectedOwner = expectedOwner,
     )
-    fun startVoiceListening(context: Context) = dictationCoordinator.startVoiceListening(context)
-    fun stopVoiceListening(autoSend: Boolean = false) = dictationCoordinator.stopVoiceListening(autoSend)
-    fun toggleVoiceListening(context: Context) = dictationCoordinator.toggleVoiceListening(context)
-    fun toggleVoiceListening() = dictationCoordinator.toggleVoiceListening()
-    fun cancelVoiceListening() = dictationCoordinator.cancelVoiceListening()
+    fun startVoiceListening(context: Context) {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.startVoiceListening(context)
+    }
+    fun stopVoiceListening(autoSend: Boolean = false) {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.stopVoiceListening(autoSend)
+    }
+    fun toggleVoiceListening(context: Context) {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.toggleVoiceListening(context)
+    }
+    fun toggleVoiceListening() {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.toggleVoiceListening()
+    }
+    fun cancelVoiceListening() {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.cancelVoiceListening()
+    }
     fun clearVoiceTranscript() = dictationCoordinator.clearVoiceTranscript()
     fun requestRecordAudioPermission(context: Context) = dictationCoordinator.requestRecordAudioPermission(context)
     fun onRecordAudioPermissionResult(
@@ -3643,9 +3711,14 @@ class SpatialAppController(
         requestId: Long? = null,
     ) = dictationCoordinator.onRecordAudioPermissionResult(context, granted, requestId)
     fun sendVoiceTranscript() = dictationCoordinator.sendVoiceTranscript()
-    fun interruptVoiceOrAssistant() = dictationCoordinator.interruptVoiceOrAssistant()
-    fun dispatchQuickVoicePrompt(context: Context, prompt: String) =
+    fun interruptVoiceOrAssistant() {
+        connectionCoordinator.cancelDeferredColdStartVoice()
+        dictationCoordinator.interruptVoiceOrAssistant()
+    }
+    fun dispatchQuickVoicePrompt(context: Context, prompt: String) {
+        connectionCoordinator.cancelDeferredColdStartVoice()
         dictationCoordinator.dispatchQuickVoicePrompt(prompt)
+    }
 
     // ---- Messaging, Quick Agent Launch & Interrupt ----
 
@@ -4166,6 +4239,55 @@ class SpatialAppController(
     fun dismissTerminalPanesError(machineId: String, expectedHubGen: Long? = null) =
         terminalPanesCoordinator.dismissMachineError(machineId, expectedHubGen)
 
+    fun dismissTerminalGitReceipt(machineId: String, expectedHubGen: Long? = null) =
+        terminalPanesCoordinator.dismissGitReceipt(machineId, expectedHubGen)
+
+    fun gitTerminalPaneAction(
+        machineId: String,
+        op: persona.core.contracts.api.PaneGitOp,
+        pane: String? = null,
+        workspaceId: String? = null,
+        hostKind: String? = null,
+        expectedBranch: String? = null,
+        expectedCwd: String? = null,
+        expectedHubGen: Long? = null,
+    ) = terminalPanesCoordinator.gitPaneAction(
+        machineId = machineId,
+        op = op,
+        pane = pane,
+        workspaceId = workspaceId,
+        hostKind = hostKind,
+        expectedBranch = expectedBranch,
+        expectedCwd = expectedCwd,
+        expectedHubGen = expectedHubGen,
+    )
+
+    fun runAgentInTerminalPane(
+        machineId: String,
+        pane: String,
+        launcher: String,
+        hostKind: String? = null,
+        expectedHubGen: Long? = null,
+    ) = terminalPanesCoordinator.runAgentInPane(
+        machineId = machineId,
+        pane = pane,
+        launcher = launcher,
+        hostKind = hostKind,
+        expectedHubGen = expectedHubGen,
+    )
+
+    fun updateTerminalFontZoom(key: SessionKey, fontZoom: Float, expectedHubGen: Long? = null) =
+        terminalPanesCoordinator.updateTerminalFontZoom(key, fontZoom, expectedHubGen)
+
+    fun toggleTerminalSearch(key: SessionKey, expectedHubGen: Long? = null) =
+        terminalPanesCoordinator.toggleTerminalSearch(key, expectedHubGen)
+
+    fun updateTerminalSearchQuery(key: SessionKey, query: String, expectedHubGen: Long? = null) =
+        terminalPanesCoordinator.updateTerminalSearchQuery(key, query, expectedHubGen)
+
+    fun stepTerminalSearchMatch(key: SessionKey, delta: Int, expectedHubGen: Long? = null) =
+        terminalPanesCoordinator.stepTerminalSearchMatch(key, delta, expectedHubGen)
+
     // ---- Connection, Pairing, Demo, SSH Tunnel & WebView Auth ----
 
     fun reconnectHub() = connectionCoordinator.reconnectHub()
@@ -4216,8 +4338,13 @@ class SpatialAppController(
         connectionCoordinator.onQrPairingScanned(context, scannedText)
     internal fun queueReplacementIfPaired(parsed: ParsedPairingInput, hasStoredHub: Boolean): Boolean =
         connectionCoordinator.queueReplacementIfPaired(parsed, hasStoredHub)
-    fun confirmPendingPairLink(context: Context) = connectionCoordinator.confirmPendingPairLink(context)
-    fun dismissPendingPairLink() = connectionCoordinator.dismissPendingPairLink()
+    fun confirmPendingPairLink(
+        context: Context,
+        expectedPromptEpoch: Long? = null,
+        expectedDestructiveReset: Boolean = false,
+    ) = connectionCoordinator.confirmPendingPairLink(context, expectedPromptEpoch, expectedDestructiveReset)
+    fun dismissPendingPairLink(expectedPromptEpoch: Long? = null) =
+        connectionCoordinator.dismissPendingPairLink(expectedPromptEpoch = expectedPromptEpoch)
     fun pairFromInputs(
         context: Context,
         rawLink: String = _state.value.pairingLinkInput,
@@ -4368,7 +4495,12 @@ class SpatialAppController(
             PicoOsHooks.ResolvedIntentCommand.StartQrPairing -> QrPairingScanActivity.launch(context)
             PicoOsHooks.ResolvedIntentCommand.StartVoiceInput -> {
                 PicoOsHooks.openVoiceOrbWindow(context)
-                startVoiceListening(context)
+                if (!connectionCoordinator.deferColdStartVoiceIfRestoring(context) { resumeCtx, canStartLocked ->
+                        dictationCoordinator.startVoiceListening(resumeCtx, canStartLocked = canStartLocked)
+                    }
+                ) {
+                    startVoiceListening(context)
+                }
             }
             PicoOsHooks.ResolvedIntentCommand.EnterDemo -> enterDemo(context)
             is PicoOsHooks.ResolvedIntentCommand.PairLink -> onQrPairingScanned(context, command.link)

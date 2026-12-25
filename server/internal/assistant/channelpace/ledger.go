@@ -51,6 +51,8 @@ type Ledger struct {
 	lastEnded map[string]EndedAsk
 	connected bool
 	requests  requestMarks
+	// asking: conversation -> the run whose ask for its answer is being sent now (ClaimAsk).
+	asking map[[2]string]string
 }
 
 // SetAnswering marks run id as sending its answer, or clears that mark.

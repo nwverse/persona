@@ -4,14 +4,17 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // TurnResumeReason says why an owner turn may or may not be resumed. It is a string alias, not a
@@ -48,6 +51,7 @@ type TurnResumeBoundary struct {
 	ownerFailure      string
 	hasFinalAnswer    bool
 	failedAfterAnswer bool
+	failedBefore      bool
 	continuationEnded bool
 	continuationSeen  bool
 	lastActivity      time.Time
@@ -66,16 +70,40 @@ func (b TurnResumeBoundary) ContinuationSeen() bool  { return b.continuationSeen
 // as the one a finished background task starts.
 func (b TurnResumeBoundary) FailedAfterAnswer() bool { return b.failedAfterAnswer }
 
+// FailedBefore reports that the owner's message joined a running turn and is recorded behind the error that ended this
+// turn, with no work after it (#41397). It failed with that turn.
+func (b TurnResumeBoundary) FailedBefore() bool { return b.failedBefore }
+
 // LastActivity is when the turn last showed work of its own: the owner's input, model
 // output, a tool call or its result. Notices, errors, placeholders and results written for
 // killed calls do not count, since a restarted runtime can add them to a long-dead turn.
 // It is zero when the transcript carries no time for any of these.
 func (b TurnResumeBoundary) LastActivity() time.Time { return b.lastActivity }
 
-// MatchesOwnerFailure ties a settled session's error to the owner's own
-// transcript segment. Runtimes can add an API Error prefix to the transcript.
+// MatchesOwnerFailure ties a settled session's error to the owner's own transcript segment. Runtimes can add an API
+// Error prefix to the transcript. Either side can be cut: a node that says the error only as the row's last words has
+// them as a preview on one line, and a page shortens a very long item. A cut text ends with an ellipsis.
 func (b TurnResumeBoundary) MatchesOwnerFailure(text string) bool {
-	return b.ownerFailure != "" && b.ownerFailure == resumeFailureText(text)
+	own, said := textfmt.OneLine(b.ownerFailure), textfmt.OneLine(resumeFailureText(text))
+	return own != "" && (own == said || cutFrom(own, said) || cutFrom(said, own))
+}
+
+// minCutFailure is how much of an error a cut text must hold to tell it from another one that starts alike.
+const minCutFailure = 100
+
+// cutFrom: short is the cut start of whole, which can be cut itself further on.
+func cutFrom(short, whole string) bool {
+	start, cut := strings.CutSuffix(short, "…")
+	return cut && utf8.RuneCountInString(start) >= minCutFailure && strings.HasPrefix(strings.TrimSuffix(whole, "…"), start)
+}
+
+// failureText is the error an item says, as MatchesOwnerFailure compares it.
+func failureText(it proto.Item) string {
+	text := resumeFailureText(Unclipped(it))
+	if it.FullSize > 0 {
+		text += "…"
+	}
+	return text
 }
 
 func resumeFailureText(text string) string {
@@ -262,6 +290,10 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	// owner input itself for a turn killed before any model output.
 	out.lastSeq, out.lastItemID = owner.Seq, owner.ID
 	out.lastActivity = owner.TS
+	if owner.Queued {
+		out.ownerFailure = failureBeforeInput(items[:ownerIndex], owner.TS)
+		out.failedBefore = out.ownerFailure != ""
+	}
 	uses := make(map[string]proto.Item)
 	results := make(map[string]proto.Item)
 	contUses := make(map[string]proto.Item)
@@ -338,16 +370,17 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 		}
 		switch phase {
 		case phaseOwner:
-			failed := (it.Role == "assistant" || it.Role == "system") &&
-				(it.Kind == proto.KindText || it.Kind == proto.KindNotice) &&
-				(it.IsError || assistantwire.CutOff(it.Text))
+			failed := isTurnFailure(it)
+			if failed || it.Role == "assistant" || it.Kind == proto.KindToolResult {
+				out.failedBefore = false
+			}
 			switch {
 			case failed:
 				// Only the end of the round proves a reply whole: Claude Code records stop_reason
 				// end_turn on most replies that broke off, too.
 				out.failedAfterAnswer = out.failedAfterAnswer || ownerAnswered && answerEnded
 				ownerAnswered = false
-				out.ownerFailure = resumeFailureText(it.Text)
+				out.ownerFailure = failureText(it)
 			case it.Kind == "turn_duration":
 				answerEnded = true
 			case it.Role == "assistant" || it.Kind == proto.KindToolResult:
@@ -436,6 +469,27 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, settl
 	out.toolCalls = len(uses)
 	out.dangling = dangling
 	return out, TurnResumeEligible
+}
+
+// isTurnFailure: it is the error a turn broke off with.
+func isTurnFailure(it proto.Item) bool {
+	return (it.Role == "assistant" || it.Role == "system") && (it.Kind == proto.KindText || it.Kind == proto.KindNotice) &&
+		(it.IsError || assistantwire.CutOff(it.Text))
+}
+
+// failureBeforeInput is the error a turn ended with before an input it had absorbed was recorded: the last thing the
+// turn did in before, and no older than the input, sent at.
+func failureBeforeInput(before []proto.Item, at time.Time) string {
+	for _, it := range slices.Backward(before) {
+		switch {
+		case it.Role == "user" && it.ToolUseID == "" && it.Queued, it.Kind == "turn_duration":
+			continue // other messages that joined the turn, and its end mark
+		case !isTurnFailure(it) || at.IsZero() || it.TS.Before(at):
+			return ""
+		}
+		return failureText(it)
+	}
+	return ""
 }
 
 // Results a runtime writes for a call it cut off, as seen in its transcripts. They say how the

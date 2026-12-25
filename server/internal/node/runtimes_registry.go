@@ -14,8 +14,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -67,6 +69,7 @@ type runtimeRegistry struct {
 	// codexClaims: runtime id -> the Codex app-server instances it serves itself, which the node does not attach to,
 	// kept for codexClaimKeep after it left (codex_instance_claims.go).
 	codexClaims map[string]codexClaimsOf
+	cards       *resident.CardTimes // when each card that waits was first asked for, over a restart of the node too
 	// logf reports what an operator should fix (a launcher two runtimes offer); nil: nowhere. warned: said once each.
 	logf   func(format string, args ...any)
 	warned map[string]bool
@@ -80,7 +83,7 @@ type runtimeRegistry struct {
 	compactions map[string]*runtimeCompaction
 	// agyWork: per-conversation Antigravity companion driving state, so the non-Linux presence fallback distinguishes
 	// the companion's own turns and settling transcript exports from an external terminal agy (#14561).
-	agyWork map[string]*agyCompanionTurn
+	agyWork map[string]*agy.WorkTurn
 	// lastInstance: runtime id -> most recent non-empty hello.Instance, used to distinguish same-instance reconnects
 	// (whose persistent Assistant workers stay alive) from restarts/preemptions by a different instance.
 	lastInstance map[string]string
@@ -182,7 +185,7 @@ func newRuntimeRegistry() *runtimeRegistry {
 		lastHistory: map[string]string{}, watchParents: map[string]context.Context{}, known: map[string]knownSession{},
 		remoteSessions: map[string]struct{}{}, unclaimed: map[string]unclaimedID{}, warned: map[string]bool{},
 		lastInstance: map[string]string{}, lastDataDir: map[string]string{}, originStarts: map[string]*pendingOriginStart{},
-		guestStarts: map[string]*pendingGuestStart{}, rejoins: runtimeextras.NewRejoins(time.Now())}
+		guestStarts: map[string]*pendingGuestStart{}, rejoins: runtimeextras.NewRejoins(time.Now()), cards: resident.NewCardTimes("")}
 }
 
 // setHostOff replaces how launcher ownership excludes engine runtimes the serving node does not enable.

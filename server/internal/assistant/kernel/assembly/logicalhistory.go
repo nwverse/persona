@@ -104,6 +104,7 @@ type logicalHistoryPorts struct {
 	PublishSoon                 func()
 	AppendFeedItem              func(ctx context.Context, id string, once bool, conversation, kind, ref string, body any, at time.Time) (assistantwire.FeedItem, bool, error)
 	SetSessions                 func(machine string, list []proto.Session)
+	SetSessionsFromNode         func(machine string, list []proto.Session)
 	InOrder                     func(fn func())
 	ForgetSearchRefusals        func()
 	PhysicalCall                func(ctx context.Context, basis logicalhistory.PhysicalBasis, epoch int64, lease *logicalhistory.HeldLease, machine, method string, params any) (json.RawMessage, error)
@@ -397,6 +398,14 @@ func (h logicalHistoryHost) AppendFeedItem(ctx context.Context, id string, once 
 }
 
 func (h logicalHistoryHost) SetSessions(machine string, list []proto.Session) {
+	h.logicalHistoryPorts.SetSessions(machine, list)
+}
+
+func (h logicalHistoryHost) SetSessionsFromNode(machine string, list []proto.Session) {
+	if h.logicalHistoryPorts.SetSessionsFromNode != nil {
+		h.logicalHistoryPorts.SetSessionsFromNode(machine, list)
+		return
+	}
 	h.logicalHistoryPorts.SetSessions(machine, list)
 }
 

@@ -25,6 +25,9 @@ import (
 // event touched since, each once and as it is now, rows from before that place among them; the apps put an item in the
 // place of the one with its id. history is the journal's epoch, which a rewind changes.
 
+// orcaHistory starts the history of a chat whose content is Orca's journal; the journal's epoch follows.
+const orcaHistory = "orca:"
+
 const (
 	journalRows = 200   // the most rows Orca gives in one read (its subagents' come on top)
 	journalNear = 20    // rows read first before a catch-up's own: what was written again, or a change's call, is mostly near
@@ -50,6 +53,11 @@ type orcaItemsParams struct {
 	FromSeq    int    `json:"from_seq"`
 	ThroughSeq int    `json:"through_seq"`
 	ItemID     string `json:"item_id"`
+}
+
+// newest: the page asked for is the chat's newest.
+func (p orcaItemsParams) newest() bool {
+	return p.ThroughSeq <= 0 && p.AfterSeq == nil && (p.BeforeSeq == nil || *p.BeforeSeq <= 0)
 }
 
 // itemsPage is the session.items answer: the items, the journal's epoch and its last event the page knows of. The
@@ -88,6 +96,9 @@ type chatJournal struct {
 	orca  string
 	epoch string
 	live  int64 // the last event read about
+	// whole: a catch-up has every row of the exchanges it goes on from, as asked, or because Orca forgot which of them
+	// were written again.
+	whole bool
 }
 
 // read is one read of the journal: "tail" (at is not used), or "before" or "after" a place of it.
@@ -133,8 +144,14 @@ func (j *chatJournal) page(ctx context.Context, p orcaItemsParams) (*itemsPage, 
 }
 
 func (j *chatJournal) answer(items []proto.Item, to int64) *itemsPage {
-	return &itemsPage{Items: items, History: "orca:" + j.epoch, ToSeq: int(to)}
+	return &itemsPage{Items: items, History: j.history(), ToSeq: int(to)}
 }
+
+// journalHistory is a journal epoch as pages name it.
+func journalHistory(epoch string) string { return orcaHistory + epoch + itemsVersion }
+
+// history is the journal's epoch as pages name it.
+func (j *chatJournal) history() string { return journalHistory(j.epoch) }
 
 // ---- back from a place ----
 
@@ -278,24 +295,27 @@ func lacksCallOf(rows, others []orcart.JournalItem) bool {
 
 // since is what happened after an event: the rows written after it, and those from before it that were written again.
 func (j *chatJournal) since(ctx context.Context, after int64) (*itemsPage, error) {
-	if _, err := j.read(ctx, "tail", 0, 1); err != nil {
-		return nil, err
+	if j.epoch == "" { // else its end was read already (bridge_follow.go)
+		if _, err := j.read(ctx, "tail", 0, 1); err != nil {
+			return nil, err
+		}
 	}
 	items, to := []proto.Item{}, j.live
 	if after < j.live {
 		rows, through, err := j.touched(ctx, after)
-		forgot := lostPlace(err)
-		if forgot { // what was written again before the event cannot be told any more: withPast has it all
+		if lostPlace(err) { // what was written again before the event cannot be told any more: withPast has it all
+			j.whole = true
 			rows, through, err = j.forward(ctx, after, j.live, afterItems)
 		}
 		if err != nil {
 			return nil, err
 		}
-		rows, opts, err := j.withPast(ctx, after, rows, forgot)
+		rows, opts, err := j.withPast(ctx, after, rows, j.whole)
 		if err != nil {
 			return nil, err
 		}
 		var end int64
+		opts.again = true
 		if items, end = firstNew(chatItems(rows, opts), after, afterItems); end > 0 {
 			through = end
 		}
@@ -539,8 +559,14 @@ func (b *Bridge) item(ctx context.Context, orca, id string) (any, error) {
 		if !row.Shortened || row.Sequence != seq && (call == "" || changeCall(row) != call) {
 			continue
 		}
-		// An Orca without agentSession.item has no more of the row than the page.
-		if whole, err := b.c.JournalRow(ctx, orca, row.ItemID); err == nil && whole != nil {
+		// What the page has of the row stands for it only when Orca has no more: one without agentSession.item, or a row
+		// that is gone since. The app is told of anything else, as it has no other way to know that a text is cut.
+		whole, err := b.c.JournalRow(ctx, orca, row.ItemID)
+		switch {
+		case orcart.IsCode(err, "method_not_found") || orcart.IsCode(err, "method_not_supported"):
+		case err != nil:
+			return nil, orcaWriteErr(err)
+		case whole != nil:
 			rows[i] = *whole
 		}
 	}

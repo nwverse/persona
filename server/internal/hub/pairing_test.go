@@ -698,17 +698,17 @@ func TestPairTokenDatabaseFlow(t *testing.T) {
 
 func setTestMeshView(h *Hub, hubs map[string]*viewHub) {
 	self := h.hubID()
-	h.mesh.mu.Lock()
-	h.mesh.running = true
-	h.mesh.group = meshGroup{Center: self, Term: 1}
-	h.mesh.mu.Unlock()
-	if hubs == nil {
-		hubs = map[string]*viewHub{}
+	h.peerComponent().SetRunningGroup(true, meshGroup{Center: self, Term: 1})
+	fhubs := make(map[string]*topologyViewHub, len(hubs)+1)
+	for id, vh := range hubs {
+		if vh != nil {
+			fhubs[id] = &topologyViewHub{Rec: vh.rec, Reachable: vh.reachable}
+		}
 	}
-	if hubs[self] == nil {
-		hubs[self] = &viewHub{rec: &hubRecord{HubID: self, Center: self}, reachable: true}
+	if fhubs[self] == nil {
+		fhubs[self] = &topologyViewHub{Rec: &hubRecord{HubID: self, Center: self}, Reachable: true}
 	}
-	h.mesh.view.Store(&meshView{self: self, hubs: hubs})
+	h.mesh.view.Store(newTopologyView(self, fhubs))
 }
 
 func TestNewPairCodeViaSelectionAndCaps(t *testing.T) {

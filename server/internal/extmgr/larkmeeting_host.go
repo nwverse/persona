@@ -71,7 +71,8 @@ func (a larkMeetingHost) MeetingsSettingsKnown() bool {
 }
 
 func (a larkMeetingHost) Capture() recordingwire.Capture {
-	return a.h.RecordingCapture()
+	c, _ := a.h.RecordingCapture().(recordingwire.Capture)
+	return c
 }
 
 func (a larkMeetingHost) HasMeetingAudio(kind string) bool {

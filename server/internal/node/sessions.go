@@ -570,7 +570,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				}
 			}
 		case otherAgent(a):
-			s.ReadOnlyReason = otherNoReader(a.Agent)
+			s.ReadOnlyReason = light.OtherNoReader(a.Agent)
 		}
 		if !s.AgentIntroduced() && a.ForegroundPID > 0 && (a.Agent == "claude" || a.Agent == "codex" || a.Agent == agyAgent) {
 			ownID := id
@@ -823,6 +823,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	// The rows kept move down over the dropped ones, in order.
 	own := func() ownPersona { return pass.ownPersona(n) } // asked only for a row in an assistant's directory (#22961)
+	var gitMemo gitops.PassMemo
 	j = 0
 	for i := range out {
 		s := &out[i]
@@ -849,8 +850,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if pass == nil || !pass.unavailable[s.SessionID] {
 			_, live := agents[s.SessionID]
 			n.enrichListedWorkspace(s, live, func() {
-				s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-				gitops.FillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
+				gitMemo.Fill(s, n.sessionWorkspaceCwd) // workspace cwd + git place memoized per pass
 				// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
 				// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
 				// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.

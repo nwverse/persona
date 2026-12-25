@@ -869,7 +869,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 }
 
 func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logicalhistory.LogicalSwitchStore, c *db.LogicalConversation, segment string, params map[string]any) (bool, error) {
-	raw, err := conversationInputHandoff(ctx, st, c, segment)
+	raw, err := convswitch.InputHandoff(ctx, st, c, segment)
 	if err != nil || len(raw) == 0 {
 		return false, err
 	}
@@ -988,45 +988,30 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 			_ = s.followHandoff(ctx, machine, session, p)
 		}
 	}
+	route := c.Route(a.ID)
 	launcher := askedLauncher
 	if launcher != "" {
 		target, err := s.logicalTarget(ctx, a.MachineID, launcher)
 		if err != nil {
 			return true, err
 		}
-		route := c.Route(a.ID)
 		if target.Engine != a.Engine || s.models().LeavesPrivateProfile(ctx, models.ModelPick{Launcher: a.Launcher, Runtime: route.Runtime, Channel: route.Channel}, models.ModelPick{Launcher: launcher}) {
 			return true, logicalRefusal(ctx, "explicit_switch_required") // another engine, or out of the segment's managed profile
 		}
-	} else {
-		launcher = a.Launcher
-		p["launcher"] = launcher
+	}
+	purpose := s.conversationModelPurpose(ctx, machine, session)
+	launcher, done, err := s.models().ApplyLogicalSegmentDefault(ctx, purpose, machine, session, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, a.Model, a.Effort, a.PermissionMode, askedLauncher, askedModel, inherited, p, func(l string) (string, error) {
+		t, err := s.logicalTarget(ctx, a.MachineID, l)
+		return t.Engine, err
+	})
+	if done {
+		return true, err
 	}
 	if launcher == "" {
 		return true, logicalRefusal(ctx, "unknown_engine")
 	}
 	if askedModel == "" {
-		if a.Model != "" {
-			p["model"] = a.Model
-		} else if !inherited && !proto.IsExternalLauncher(launcher) {
-			if effort, _ := p["effort"].(string); effort == "" && a.Effort != "" {
-				p["effort"] = a.Effort
-			}
-			if mode, _ := p["permission_mode"].(string); mode == "" && a.PermissionMode != "" {
-				p["permission_mode"] = a.PermissionMode
-			}
-			delete(p, "model")
-			purpose := s.conversationModelPurpose(ctx, machine, session)
-			if err := models.PreservePermissionMode(p, func() error { return s.models().ApplyModel(ctx, purpose, p) }); err != nil {
-				return true, err
-			}
-			if !inherited && askedLauncher != "" {
-				s.models().KeepSendPick(ctx, machine, session, askedLauncher, true, false, p)
-			}
-			return true, nil
-		} else {
-			p["model"] = a.Model
-		}
+		p["model"] = a.Model
 	} else if err := models.CheckModelID(askedModel); err != nil {
 		return true, err
 	} else {
@@ -1239,7 +1224,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 			return nil
 		},
 		BusError:                 busError,
-		ConversationInputHandoff: conversationInputHandoff,
+		ConversationInputHandoff: convswitch.InputHandoff,
 		RelayReleaseUnstartedTurn: func(id, clientMsgID string) {
 			b := &s.relays
 			b.mu.Lock()
@@ -1263,6 +1248,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		PublishSoon:                 s.publishSoon,
 		AppendFeedItem:              s.appendFeedItem,
 		SetSessions:                 s.setSessions,
+		SetSessionsFromNode:         s.setSessionsFromNode,
 		InOrder:                     s.inOrder,
 		ForgetSearchRefusals: func() {
 			if search := s.search.Load(); search != nil {

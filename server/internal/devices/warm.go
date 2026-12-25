@@ -130,6 +130,7 @@ func (m *Machine) warmExpired(ch chan struct{}) {
 			m.sessions[i].Status = proto.StatusUnknown
 		}
 	}
+	m.recordDeltaLocked(SessionDelta{full: true})
 	why := m.err
 	m.mu.Unlock()
 	m.d.bumpSessionsSeq()

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { discoverModels } from '../lib/models.js'
-import { credentialStampReader, fileSignInEnv, signInIdentity, tokenFileStamp } from '../lib/sign-in.js'
+import { credentialStampReader, fileSignInEnv, signInIdentity } from '../lib/sign-in.js'
 
 const FORCE = 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE'
 
@@ -103,23 +103,21 @@ test('agy 1.5.31 unified token pair keeps agy on file storage and drives the sig
   // Unified token without the session marker is not active in agy 1.5.31.
   writeFileSync(join(agyDir, 'antigravity-oauth-token-unified'), unifiedTok)
   assert.deepEqual(fileSignInEnv(bareEnv({ HOME: dir })), {})
-  assert.equal(await tokenFileStamp(agyDir), 'file:none')
+  const reader = credentialStampReader({ agyDir, env: bareEnv({ HOME: dir }) })
+  assert.equal(await reader(), 'none')
 
   // Adding the 0-byte session marker activates antigravity-oauth-token-unified.
   writeFileSync(join(agyDir, 'antigravity-oauth-token-unified-session'), '')
   assert.deepEqual(fileSignInEnv(bareEnv({ HOME: dir })), { [FORCE]: '1' })
   const wantUnified = signInIdentity(unifiedTok)
-  assert.equal(await tokenFileStamp(agyDir), `file:${wantUnified}`)
-  const reader = credentialStampReader({ agyDir, env: bareEnv({ HOME: dir }) })
   assert.equal(await reader(), wantUnified)
 
   // When both legacy and unified+session exist, unified takes precedence (matching agy 1.5.31).
   writeFileSync(join(agyDir, 'antigravity-oauth-token'), legacyTok)
-  assert.equal(await tokenFileStamp(agyDir), `file:${wantUnified}`)
   assert.equal(await reader(), wantUnified)
 
   // Session marker without the unified token file is treated as signed out.
   rmSync(join(agyDir, 'antigravity-oauth-token-unified'))
   assert.deepEqual(fileSignInEnv(bareEnv({ HOME: dir })), {})
-  assert.equal(await tokenFileStamp(agyDir), 'file:none')
+  assert.equal(await reader(), 'none')
 })

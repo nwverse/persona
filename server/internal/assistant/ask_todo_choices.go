@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/larkhost"
@@ -65,7 +66,7 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]boo
 		}
 		questions := s.askTodoQuestions(ctx, a)
 		ask := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{Outcome: outcomeDecide, Verdict: strings.Join(a.Questions, " / "),
-			Question: a.Questions[0], AskedAt: a.AskedAt}, Questions: questions,
+			Question: a.Questions[0], AskedAt: a.AskedAt, WhyOwner: whyOwnerFromCardSource(a.CardSource)}, Questions: questions,
 			AskConversation: string(a.SessionID)} // homes it in the asking conversation's Needs-you tray (#1617)
 		ask.Deadline, ask.Default = askround.ExpiredQuestionDeadline(a)
 		// Legacy rows mark their first option as recommended. Only use that contract for a real recommendation;
@@ -303,7 +304,7 @@ func (s *Service) commitExpiredQuestionAnswer(ctx context.Context, st todoStore,
 		s.todoDecisionEvent(row)
 		s.parkDecided(context.WithoutCancel(ctx), row)
 		if postable(row) {
-			s.postThreadEvent(ctx, row.TodoID, row.SourceMachine, row.SourceSession, larkhost.ThreadEvent{Kind: larkhost.ThreadDecision, Text: decisionLine(row)})
+			s.postThreadEvent(ctx, row.TodoID, row.SourceMachine, row.SourceSession, larkhost.ThreadEvent{Kind: larkhost.ThreadDecision, Text: decisionformat.Line(row.Question, row.Choice)})
 		}
 	}
 	s.todoRowSet(ctx, doneKeys)

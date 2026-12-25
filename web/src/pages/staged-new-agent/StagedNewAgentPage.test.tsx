@@ -105,7 +105,9 @@ function makeBucket(region: string, entries: [string, UIPlacementVisibility][], 
 
 let host: HTMLDivElement;
 let root: Root;
+/** What was created: asking which computer suits this start is a POST too, and creates nothing. */
 let posts: string[];
+const creates = (url: string, init?: RequestInit) => init?.method === "POST" && !url.includes("/assistant/placement/recommend");
 let launchers: { name: string; agent: string; prompt_optional?: boolean }[];
 const flush = () => act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
 const q = <T extends HTMLElement = HTMLElement>(sel: string) => document.body.querySelector<T>(sel);
@@ -133,7 +135,7 @@ beforeEach(() => {
   }));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    if (init?.method === "POST") posts.push(url);
+    if (creates(url, init)) posts.push(url);
     if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
     if (url.includes("/launchers/") && url.includes("/models")) return json({ agent: launchers[0]?.agent ?? "claude", models: [] });
     if (url.includes("/launchers")) return json({ launchers });
@@ -438,7 +440,7 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     // Launcher exposes effort options via the model catalog, and machine has a remembered non-default host.
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (init?.method === "POST") posts.push(url);
+      if (creates(url, init)) posts.push(url);
       if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
       if (url.includes("/launchers/") && url.includes("/models")) {
         return json({ agent: "claude", models: [{ id: "claude-sonnet", efforts: ["low", "high"] }] });
@@ -497,7 +499,7 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     try {
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (init?.method === "POST") posts.push(url);
+        if (creates(url, init)) posts.push(url);
         if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
         if (url.includes("/launchers/") && url.includes("/models")) {
           return json({ agent: "claude", models: [{ id: "claude-sonnet", efforts: ["low", "high"] }] });
@@ -549,12 +551,57 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     }
   });
 
+  it("keeps the computer of a start on its way when the hub's answer about Auto comes late (#41717)", async () => {
+    state.placements = makeSnapshot([makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+      [AGENTS_LAUNCH_MACHINE, "pinned"], [AGENTS_LAUNCH_WORKSPACE, "pinned"], [AGENTS_LAUNCH_WORKTREE, "pinned"],
+    ])]);
+    const reply = globalThis.fetch;
+    let answer!: (r: Response) => void, added!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/assistant/placement/recommend")) return new Promise<Response>((r) => { answer = r; });
+      if (url.endsWith("/worktree/add")) return new Promise<Response>((r) => { added = r; });
+      return reply(input, init);
+    }));
+    localStorage.setItem("draft:new-agent", "Start here");
+    await act(async () => root.render(<StagedNewAgentPage open onClose={() => {}} />));
+    await act(async () => { await new Promise((r) => setTimeout(r, 450)); }); // the folder's repository is looked up
+    await flush();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-worktree-pill"]')!.click());
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-start"]')!.click());
+    answer(json({ auto_machine_id: "server", recommendations: [{ machine_id: "server", name: "Build Server", eligible: true, summary: "" }] }));
+    await flush();
+    expect(q('[data-testid="new-agent-machine-trigger"]')?.textContent).toContain("MacBook");
+    added(json({ path: "/Users/me/code/wt" }));
+    await flush();
+    expect(launched).toMatchObject([{ machineId: "mac", cwd: "/Users/me/code/wt", text: "Start here" }]);
+  });
+
+  it("keeps where to open the Agent when it was chosen before the hub's answer about Auto (#41717)", async () => {
+    state.placements = makeSnapshot([makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+      [AGENTS_LAUNCH_MACHINE, "pinned"], [AGENTS_LAUNCH_WORKSPACE, "pinned"], [AGENTS_LAUNCH_ENGINE_HOST, "pinned"],
+    ])]);
+    const reply = globalThis.fetch;
+    let answer!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes("/assistant/placement/recommend") ? new Promise<Response>((r) => { answer = r; }) : reply(input, init)));
+    localStorage.setItem("draft:new-agent", "Start here");
+    await act(async () => root.render(<StagedNewAgentPage open onClose={() => {}} />));
+    await flush();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-host-pill"]')!.click());
+    act(() => [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="start-host"] button')][1].click());
+    answer(json({ auto_machine_id: "server", recommendations: [{ machine_id: "server", name: "Build Server", eligible: true, summary: "" }] }));
+    await flush();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-start"]')!.click());
+    expect(launched).toMatchObject([{ machineId: "mac", host: "orca" }]);
+  });
+
   it("silences healthy machine recommendations, moves headroom into trigger tooltip, and shows frameless notices only for actionable/error states", async () => {
     let dispatchMode: "healthy" | "fallback" | "none" | "error" = "healthy";
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (init?.method === "POST") posts.push(url);
-      if (url.includes("/assistant/machine-resources?for_dispatch=1")) {
+      if (creates(url, init)) posts.push(url);
+      if (url.includes("/assistant/placement/recommend")) {
         if (dispatchMode === "healthy") {
           return json({
             complete: true,

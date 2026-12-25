@@ -85,8 +85,3 @@ func (b *cursorACPBridge) BridgeMuForTest() *sync.Mutex             { return &b.
 func (b *cursorACPBridge) SessionsForTest() map[string]*cursorACPSession {
 	return b.sessions
 }
-
-// Bridge constructor with the fields the white-box tests set directly.
-func NewBridgeForTest(home string) *cursorACPBridge {
-	return newCursorACPBridge(home, nil, func(string, ...any) {})
-}
