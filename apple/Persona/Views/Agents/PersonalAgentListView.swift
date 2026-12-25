@@ -284,8 +284,8 @@ struct PersonalAgentListView: View {
     }
 }
 
-/// A row: an Orca bot's says what matters now under its name (`PersonalAgentBot.line`) and counts its items that need the
-/// user; any other's says when it was last active.
+/// A row says when it was last active: under its name, or beside it for an Orca bot, whose second line is what matters now
+/// (`PersonalAgentBot.line`) and whose items that need the user, once there are any, are counted at the end instead.
 private struct PersonalAgentRow: View {
     let session: PersonalAgentSession
     var pinned = false
@@ -300,23 +300,39 @@ private struct PersonalAgentRow: View {
         }
     }
 
+    private var title: some View {
+        Text(session.title.isEmpty ? session.sessionKey : session.title).lineLimit(1)
+    }
+
+    private var lastActive: some View {
+        Text(session.rankTime, format: .relative(presentation: .named))
+            .font(Theme.Font.label).foregroundStyle(.secondary)
+    }
+
     private var row: some View {
         HStack(spacing: Theme.Space.m) {
             if pinned { ThemedIcon(Theme.Icon.pinned).imageScale(.small).foregroundStyle(.orange).accessibilityLabel("Pinned [Personal Agent List View fb47db]") }
             PersonalAgentAvatar(session: session, size: 32)
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                Text(session.title.isEmpty ? session.sessionKey : session.title).lineLimit(1)
                 if let bot = session.bot {
+                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                        title.layoutPriority(1)
+                        if needsYou == 0, session.unreadCount == 0, session.rankTimeMs > 0 {
+                            Spacer(minLength: 0)
+                            lastActive.lineLimit(1)
+                        }
+                    }
                     if let line = bot.line(preview: session.previewText) {
                         Text(line).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
                     }
                 } else {
-                    Text(session.rankTime, format: .relative(presentation: .named))
-                        .font(Theme.Font.label).foregroundStyle(.secondary)
+                    title
+                    lastActive
                 }
             }
             .padding(.leading, session.parentSessionKey == nil ? 0 : Theme.Space.l)
-            Spacer(minLength: Theme.Space.s)
+            .frame(maxWidth: session.bot == nil ? nil : .infinity, alignment: .leading) // so the time stands at the row's end
+            if session.bot == nil { Spacer(minLength: Theme.Space.s) }
             if !session.canSend, needsYou == 0 {
                 ThemedIcon(Theme.Icon.locked).foregroundStyle(.secondary)
             }
