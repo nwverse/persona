@@ -95,14 +95,20 @@ func (g scriptGrant) program(scope scriptScope, machine string, capable, manual 
 		return proto.ScheduledScript{}, false
 	}
 	scope.Program.Args = slices.Clone(scope.Program.Args)
-	if !scope.valid() {
-		return proto.ScheduledScript{}, false
-	}
-	current, err := json.Marshal(scope)
-	if err != nil || sha256.Sum256(current) != g.approved {
+	if !g.matches(scope) {
 		return proto.ScheduledScript{}, false
 	}
 	return scope.Program, true
+}
+
+// matches recomputes the canonical scope digest and compares it with the
+// approved grant. It never exposes the digest to callers.
+func (g scriptGrant) matches(scope scriptScope) bool {
+	if !scope.valid() {
+		return false
+	}
+	current, err := json.Marshal(scope)
+	return err == nil && sha256.Sum256(current) == g.approved
 }
 
 var errInvalidScriptResult = errors.New("invalid scheduled script result")
