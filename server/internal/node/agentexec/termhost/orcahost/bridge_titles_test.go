@@ -55,6 +55,12 @@ func (l *bookBridgeLocal) PublishBotHomes(*orcahost.BotHomes)     {}
 func (l *bookBridgeLocal) BotsChanged()                           {}
 func (l *bookBridgeLocal) Preview(s string) string                { return s }
 func (l *bookBridgeLocal) Images([]proto.Image) ([]string, error) { return nil, nil }
+func (l *bookBridgeLocal) Pictures(paths []string) (out []proto.Image) {
+	for _, p := range paths {
+		out = append(out, proto.Image{Mime: "image/png", Data: p})
+	}
+	return out
+}
 func (l *bookBridgeLocal) ToolSummary(string, json.RawMessage) string {
 	return ""
 }

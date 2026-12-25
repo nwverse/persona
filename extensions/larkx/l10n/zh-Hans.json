@@ -8,6 +8,45 @@
       "title": "/agent 回复末尾",
       "description": "你用触发前缀（默认 /agent）或 @自己发起请求时，助手在回复末尾加上这句 AI 代答标识。推送和未单独设置末尾的访客私聊回复也使用这句。去掉首尾空白后不足 4 个字符时使用默认标识。以这句结尾的消息不会再次触发助手或命令钩子。"
     },
+    "guest_dm_plain": {
+      "title": "私聊免前缀",
+      "description": "允许白名单访客不加前缀或提及直接提问。回复前先判断话题。"
+    },
+    "guest_group_scope": {
+      "title": "群聊提及范围",
+      "description": "白名单访客真实提及你时，仅在指定群（allowlist）或排除列表以外的所有群（all_except）生效。回复全群可见。"
+    },
+    "guest_groups": {
+      "title": "指定群",
+      "description": "allowlist 模式下的群 ID，留空关闭群聊代答。"
+    },
+    "guest_excluded_groups": {
+      "title": "排除群",
+      "description": "all_except 模式下排除的群 ID，留空包含所有群。"
+    },
+    "guest_topic_allow": {
+      "title": "准入话题",
+      "description": "描述访客可以询问的话题。其他话题静默忽略。"
+    },
+    "guest_topic_deny": {
+      "title": "禁止话题",
+      "description": "描述需要忽略的话题。与准入话题冲突时优先禁止。"
+    },
+    "guest_topic_overrides": {
+      "title": "访客话题规则",
+      "description": "每个发送者 ID 填写一条，留空的字段沿用全局规则。",
+      "properties": {
+        "sender_id": {
+          "title": "发送者 ID"
+        },
+        "allow": {
+          "title": "准入话题"
+        },
+        "deny": {
+          "title": "禁止话题"
+        }
+      }
+    },
     "guest_dm_reply_suffix": {
       "title": "访客私聊回复末尾",
       "description": "给私聊访客的回复单独使用这句 AI 代答标识，最多 100 个字符。留空或去掉首尾空白后不足 4 个字符时，沿用「/agent 回复末尾」。以这句结尾的消息不会再次触发助手或命令钩子。"
