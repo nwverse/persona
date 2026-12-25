@@ -19,7 +19,7 @@ import { activityOf } from "../../../lib/format";
 import { agentLabel } from "../../../lib/mentions";
 import { useMessageFeedback, type SendFeedback } from "../../../lib/message-send";
 import { inSendOrder, outboxKey } from "../../../lib/outbox";
-import { keepAllBut, moved, movedTo, parseQueued, queuedMarks, queuedQuotes, type QueuedParts } from "../../../lib/queue";
+import { keepAllBut, parseQueued, queuedMarks, queuedQuotes, type QueuedParts } from "../../../lib/queue";
 import { relayedFrom } from "../../../lib/queue-relayed";
 import { useStore } from "../../../lib/store";
 import type { DraftQuote } from "../../../lib/drafts";
@@ -31,7 +31,7 @@ import { ChatPicture, type PictureSource } from "../../chat/ChatPicture";
 import { t } from "../../../i18n";
 import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector, ResolveOffline } from "../../chat/QueueBackgroundWait";
 import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "../../chat/queue-entries";
-import { claimDeliveredQueueRows } from "../../chat/queue-dedupe";
+import { createClaimState, keepAfterVisibleMove, reconcileQueueClaims } from "../../chat/queue-dedupe";
 import { restoreQueued, type QueuedImage } from "../../chat/queue-restore";
 import { sendQueuedNow } from "../../chat/queue-send-now";
 import { previewExcerpt, QuotePreview } from "../../chat/QuotePreview";
@@ -252,16 +252,27 @@ function QueuePanelBody({
   const locked = busy !== null || withdraw !== null || holdOrder !== null || drag !== null;
 
   const identity = Array.from({ length: own }, (_, i) => i);
-  const order = drag ? (movedTo(own, drag.from, drag.to) ?? identity) : (holdOrder ?? identity);
+  const baseOrder = holdOrder ?? identity;
   // Only the owner's own rows reorder and fold; the relayed ones live behind their own collapsed line (#6394).
   const ownRows = rows.filter((r) => r.own);
   // The transcript already draws the delivered note for an absorbed interjection while the hub's
-  // queue projection lags; hide the matching row one-for-one (#interject-double-label). Indices stay
-  // the hub's own-queue positions, so edit/delete/reorder keep addressing the real queue.
-  const claimedIndices = useMemo(
-    () => claimDeliveredQueueRows(deliveredMessages, queued.slice(0, own)),
-    [deliveredMessages, queued, own],
+  // queue projection lags; hide its row, bound to that row's stable identity. A bubble whose row
+  // was taken never claims a later identical row, and a snapshot that already contains both shows
+  // both (the page cannot tell them apart). Hub indices stay authoritative for edit/delete/reorder.
+  const claimState = useRef(createClaimState());
+  const claimBubbles = deliveredMessages.map((message) => ({ key: message.id, message }));
+  const claimedIds = useMemo(
+    () => reconcileQueueClaims(claimState.current, claimBubbles, ownRows.map((r) => ({ id: r.id, raw: r.raw }))),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- claimBubbles is rebuilt each render; its content is the dep
+    [deliveredMessages, ownRows],
   );
+  const displayOwnHubIndices = baseOrder
+    .map((i) => ownRows[i])
+    .filter((r) => !claimedIds.has(r.id))
+    .map((r) => r.i);
+  const order = drag
+    ? (keepAfterVisibleMove(baseOrder, displayOwnHubIndices, drag.from, drag.to) ?? baseOrder)
+    : baseOrder;
   const relayedRows = useMemo(() => rows.slice(own).map((row) => ({ row, source: relayedFrom(row.raw) })), [rows, own]);
   const quietCount = relayedRows.filter(({ source }) => source?.noWake).length;
   const deferredCount = relayedRows.filter(({ source }) => source?.deferred).length;
@@ -274,7 +285,9 @@ function QueuePanelBody({
   const shown = [
     ...order.map((i) => ownRows[i]),
     ...visibleOptimistic.map((p): Row => ({ ...p, i: -1, own: true })),
-  ].filter((r) => !(r.i >= 0 && claimedIndices.has(r.i)));
+  ].filter((r) => !(r.i >= 0 && claimedIds.has(r.id)));
+  // Server rows in display order (hidden claimed rows filtered), used for keyboard/drag positions.
+  const displayOwnRows = order.map((i) => ownRows[i]).filter((r) => !claimedIds.has(r.id));
   // Codex supports steering even during POST (#21867). Headless Claude can acknowledge the write
   // before command_lifecycle reports its queue. Send now checks for waiting messages itself (#4342).
   const canSend = (row: Row) => !row.unconfirmed && !sentNow.has(row.id) && (
@@ -554,11 +567,14 @@ function QueuePanelBody({
     persona !== undefined ? "chat-queuepanel.send_now_body_persona" : "chat-queuepanel.send_now_body", { agent });
 
   const keyMove = (e: React.KeyboardEvent, row: Row) => {
-    const to = e.key === "ArrowUp" ? row.i - 1 : e.key === "ArrowDown" ? row.i + 1 : e.key === "Home" ? 0 : e.key === "End" ? own - 1 : null;
-    if (to === null) return;
+    // Positions are display positions among visible own rows; hidden rows keep their hub slots.
+    const from = displayOwnRows.findIndex((r) => r.id === row.id);
+    const count = displayOwnRows.length;
+    const to = e.key === "ArrowUp" ? from - 1 : e.key === "ArrowDown" ? from + 1 : e.key === "Home" ? 0 : e.key === "End" ? count - 1 : null;
+    if (from < 0 || to === null || to < 0 || to >= count) return;
     e.preventDefault();
     if (locked || optimistic.length > 0) return;
-    const keep = e.key.startsWith("Arrow") ? moved(own, row.i, to - row.i) : movedTo(own, row.i, to);
+    const keep = keepAfterVisibleMove(baseOrder, displayOwnRows.map((r) => r.i), from, to);
     if (!keep) return;
     // a row moved past the fold stays in view, and its handle keeps the focus as the rows are drawn again
     if (folds && to >= FOLDED_ROWS) setExpanded(true);
@@ -586,7 +602,12 @@ function QueuePanelBody({
     const end = (ev: PointerEvent) => {
       const cur = dragging.current;
       stop();
-      if (cur && ev.type === "pointerup") reorder(movedTo(own, cur.drag.from, cur.drag.to), cur.drag.id);
+      if (cur && ev.type === "pointerup") {
+        // Pointer positions are among the rendered (`visible`) rows; hidden and folded rows keep slots.
+        const participating = visible.map((r) => r.i);
+        const keep = keepAfterVisibleMove(baseOrder, participating, cur.drag.from, cur.drag.to);
+        if (keep) reorder(keep, cur.drag.id);
+      }
     };
     const stop = () => {
       removeEventListener("pointermove", move);
@@ -598,7 +619,9 @@ function QueuePanelBody({
     addEventListener("pointermove", move);
     addEventListener("pointerup", end);
     addEventListener("pointercancel", end);
-    dragging.current = { drag: { id: row.id, from: row.i, to: row.i }, stop };
+    // `from`/`to` are positions among the rendered rows, not hub indices (hidden rows shift them).
+    const from = visible.findIndex((r) => r.id === row.id);
+    dragging.current = { drag: { id: row.id, from: Math.max(from, 0), to: Math.max(from, 0) }, stop };
     setDrag(dragging.current.drag);
   };
 

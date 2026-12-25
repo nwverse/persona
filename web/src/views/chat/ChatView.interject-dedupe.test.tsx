@@ -5,7 +5,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Item, Session } from "../../lib/types";
+import type { Item } from "../../lib/types";
 import { FakeSocket, SyncHub, type SyncCase } from "./sync/fake-hub";
 
 vi.hoisted(() => {
@@ -192,5 +192,25 @@ describe("interjection shown once across transcript and queue projections", () =
     await mount([QUEUE_TEXT, "下一条任务"]);
     expect(queueRows()).toHaveLength(1);
     expect(queueRows()[0].textContent).toContain("下一条任务");
+  });
+
+  it("does not hide the second identical send after the first row leaves the queue", async () => {
+    // First row and its transcript bubble arrive with ordering evidence.
+    await mount([QUEUE_TEXT]);
+    expect(queueRows()).toHaveLength(0);
+    // The second identical send is enqueued while the first is still listed: it is visible.
+    await pushQueue([QUEUE_TEXT, QUEUE_TEXT]);
+    expect(queueRows()).toHaveLength(1);
+    // The hub takes the first (its bubble still carries the delivered note for the whole step);
+    // only the genuinely waiting second row remains. The old bubble must not claim it.
+    await pushQueue([QUEUE_TEXT]);
+    expect(queueRows()).toHaveLength(1);
+    expect(queueRows()[0].textContent).toContain(QUEUE_TEXT);
+    expect(queueRows()[0].querySelector("[data-queue-edit]")).not.toBeNull();
+    expect(queueRows()[0].querySelector("[data-queue-delete]")).not.toBeNull();
+    expect(queueRows()[0].querySelector("[data-send-now]")).not.toBeNull();
+    // A later session push repeats the same state and must not hide it either.
+    await pushQueue([QUEUE_TEXT]);
+    expect(queueRows()).toHaveLength(1);
   });
 });
