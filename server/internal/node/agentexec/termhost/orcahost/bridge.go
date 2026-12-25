@@ -155,6 +155,7 @@ type Bridge struct {
 	openRevs map[string]map[string]int64
 
 	bots orcaBotsState
+	told botsTold // what the manager was told of the bots (roster.go)
 }
 
 // orcaHead is what the bridge knows of one Orca session beyond its worktree.ps row.

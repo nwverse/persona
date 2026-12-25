@@ -245,6 +245,14 @@ func (chats botChats) describe(b *proto.OrcaBot, space string, sessions map[stri
 	return changed
 }
 
+// botsTold is what the bots looked like when the manager was last told to read them: what their chats said, by Home Chat
+// (tellBots), and what their own list said (tellItems).
+type botsTold struct {
+	mu    sync.Mutex
+	chats map[string]proto.OrcaBot
+	list  string
+}
+
 // tellBots has the manager read the bots again when what their chats say of them is not what it was at the last call: a
 // bot's Home Chat, what its chats are doing and, once they rest, its last words. While a bot works its words change with
 // every line; the manager sees them at its next look or when the bot is done. A bot that has just come to rest may have
@@ -268,17 +276,18 @@ func (b *Bridge) tellBots(chats []orcaChat, orcaOf map[string]string) {
 		}
 		now[home] = bot
 	}
-	st := &b.bots
-	st.mu.Lock()
-	changed := !maps.Equal(st.rows, now)
+	b.told.mu.Lock()
+	before := b.told.chats
+	b.told.chats = now
+	b.told.mu.Unlock()
 	for home, bot := range now {
-		if st.rows[home].State == proto.StatusWorking && bot.State != proto.StatusWorking {
-			st.at = time.Time{}
+		if before[home].State == proto.StatusWorking && bot.State != proto.StatusWorking {
+			b.bots.mu.Lock()
+			b.bots.at = time.Time{}
+			b.bots.mu.Unlock()
 		}
 	}
-	st.rows = now
-	st.mu.Unlock()
-	if changed {
+	if !maps.Equal(before, now) {
 		b.local.BotsChanged()
 	}
 }
@@ -293,11 +302,10 @@ func (b *Bridge) tellItems(bots []proto.OrcaBot, waiting map[string]bool) {
 	for _, key := range slices.Sorted(maps.Keys(waiting)) {
 		fmt.Fprintf(&said, "%q\n", key)
 	}
-	st := &b.bots
-	st.mu.Lock()
-	changed := st.list != said.String()
-	st.list = said.String()
-	st.mu.Unlock()
+	b.told.mu.Lock()
+	changed := b.told.list != said.String()
+	b.told.list = said.String()
+	b.told.mu.Unlock()
 	if changed {
 		b.local.BotsChanged()
 	}

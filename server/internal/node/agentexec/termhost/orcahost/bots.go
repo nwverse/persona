@@ -145,9 +145,6 @@ type orcaBotsState struct {
 	homes   *BotHomes
 	meta    *botChatMeta
 	logged  bool // a failed read was logged (one line until a read works again)
-	// What the manager was last told to read: the bots' chats by Home Chat (tellBots) and the bots' own list (tellItems).
-	rows map[string]proto.OrcaBot
-	list string
 }
 
 func (st *orcaBotsState) botMeta() *botChatMeta {
