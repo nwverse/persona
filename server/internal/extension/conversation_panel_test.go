@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 func withConversationPanel(t *testing.T, item map[string]any, hub ...any) []byte {
@@ -22,11 +24,11 @@ func TestConversationPanelDeclaration(t *testing.T) {
 	told := mustParse(t)(withConversationPanel(t, panel, "assistant.read", "agents.read"))
 	for name, c := range map[string]struct {
 		granted []string
-		want    []string
+		want    []wire.UIConversationKind
 	}{
-		"both":      {[]string{"assistant.read", "agents.read"}, []string{"assistant", "agent"}},
-		"assistant": {[]string{"assistant.read"}, []string{"assistant"}},
-		"agents":    {[]string{"agents.read"}, []string{"agent"}},
+		"both":      {[]string{"assistant.read", "agents.read"}, []wire.UIConversationKind{"assistant", "agent"}},
+		"assistant": {[]string{"assistant.read"}, []wire.UIConversationKind{"assistant"}},
+		"agents":    {[]string{"agents.read"}, []wire.UIConversationKind{"agent"}},
 		"neither":   {[]string{"todos.read"}, nil},
 	} {
 		if got := told.UIs()[0].ConversationKinds(c.granted); !slices.Equal(got, c.want) {

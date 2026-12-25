@@ -259,14 +259,14 @@ type UIParams struct {
 }
 
 // conversationKindScopes is the grant that lets an extension know which conversation of a kind is shown.
-var conversationKindScopes = map[string]string{
+var conversationKindScopes = map[wire.UIConversationKind]string{
 	wire.UIConversationKindAssistant: ScopeAssistantRead,
 	wire.UIConversationKindAgent:     ScopeAgentsRead,
 }
 
 // ConversationKinds are the kinds of conversation u may be opened from and told about under the hub scopes granted.
-func (u UIItem) ConversationKinds(granted []string) []string {
-	var out []string
+func (u UIItem) ConversationKinds(granted []string) []wire.UIConversationKind {
+	var out []wire.UIConversationKind
 	for _, kind := range wire.UIConversationKinds {
 		if u.Conversation && SidePanel(u.Placement) && slices.Contains(granted, conversationKindScopes[kind]) {
 			out = append(out, kind)

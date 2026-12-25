@@ -2481,22 +2481,45 @@ type UIParams struct {
 }
 
 // UIConversationKind: assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).
+// A value this side does not know keeps its raw string and is not Valid.
+type UIConversationKind string
+
 const (
-	UIConversationKindAssistant = "assistant"
-	UIConversationKindAgent     = "agent"
+	UIConversationKindAssistant UIConversationKind = "assistant"
+	UIConversationKindAgent     UIConversationKind = "agent"
 )
 
 // UIConversationKinds are the values of UIConversationKind, in order.
-var UIConversationKinds = []string{"assistant", "agent"}
+var UIConversationKinds = []UIConversationKind{UIConversationKindAssistant, UIConversationKindAgent}
+
+// Valid reports whether v is one of UIConversationKinds.
+func (v UIConversationKind) Valid() bool {
+	switch v {
+	case UIConversationKindAssistant, UIConversationKindAgent:
+		return true
+	}
+	return false
+}
+
+// UIConversationID: A conversation's id (assistant.conversations), or an Agent session's.
+type UIConversationID string
+
+// String returns the ID as it is on the wire.
+func (v UIConversationID) String() string { return string(v) }
+
+// UIConversationMachineID: the computer an Agent session is on.
+type UIConversationMachineID string
+
+// String returns the ID as it is on the wire.
+func (v UIConversationMachineID) String() string { return string(v) }
 
 // UIConversation: the conversation a side panel is shown beside (docs "Opened from a conversation"): only what names
 // it, never its title or messages.
 type UIConversation struct {
-	Kind string `json:"kind"`
-	// The conversation's id (assistant.conversations), or the Agent session's id.
-	ID string `json:"id"`
-	// agent only: the computer the session is on.
-	MachineID string `json:"machine_id,omitempty"`
+	Kind UIConversationKind `json:"kind"`
+	ID   UIConversationID   `json:"id"`
+	// agent only.
+	MachineID UIConversationMachineID `json:"machine_id,omitempty"`
 }
 
 // UIFile: A file the user uploaded for an action (docs "Files from the user"): its name as the user's file was called

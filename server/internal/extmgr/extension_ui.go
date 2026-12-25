@@ -74,7 +74,7 @@ type UIPlace struct {
 	Upload *extension.UIUpload `json:"upload,omitempty"`
 	// Conversations: the kinds of conversation whose header offers this side panel (extension.UIItem.Conversation):
 	// declared, and granted the scope that reads them.
-	Conversations []string `json:"conversations,omitempty"`
+	Conversations []wire.UIConversationKind `json:"conversations,omitempty"`
 }
 
 // uiPlaces are the plugins' UI of placement (every slot's but launcher sections' when it is empty); for launcher

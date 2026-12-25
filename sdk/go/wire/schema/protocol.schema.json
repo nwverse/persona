@@ -256,15 +256,18 @@
     "UIConversationKind": {
       "description": "assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).",
       "type": "string",
+      "x-enum": "closed",
       "enum": ["assistant", "agent"]
     },
+    "UIConversationID": {"type": "string", "x-id": "UIConversationID", "minLength": 1, "maxLength": 256, "description": "A conversation's id (assistant.conversations), or an Agent session's."},
+    "UIConversationMachineID": {"type": "string", "x-id": "UIConversationMachineID", "maxLength": 256, "description": "The computer an Agent session is on."},
     "UIConversation": {
       "description": "The conversation a side panel is shown beside (docs \"Opened from a conversation\"): only what names it, never its title or messages.",
       "type": "object",
       "properties": {
         "kind": {"$ref": "#/$defs/UIConversationKind"},
-        "id": {"type": "string", "minLength": 1, "maxLength": 256, "description": "The conversation's id (assistant.conversations), or the Agent session's id."},
-        "machine_id": {"type": "string", "maxLength": 256, "description": "agent only: the computer the session is on."}
+        "id": {"$ref": "#/$defs/UIConversationID"},
+        "machine_id": {"$ref": "#/$defs/UIConversationMachineID", "description": "agent only."}
       },
       "required": ["kind", "id"]
     },

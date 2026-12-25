@@ -2248,8 +2248,41 @@ export interface UIParams {
 /**
  * assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).
  */
-export type UIConversationKind = "assistant" | "agent" | (string & {});
-export const UICONVERSATION_KINDS = ["assistant", "agent"] as const;
+export type UIConversationKind = "assistant" | "agent";
+export const UICONVERSATION_KINDS: readonly UIConversationKind[] = ["assistant", "agent"];
+
+/** A UIConversationKind this app does not know, kept as it came. */
+export interface UnknownUIConversationKind {
+  unknown: string;
+}
+
+/** A raw UIConversationKind: one this app knows, or UnknownUIConversationKind with the raw value. */
+export function parseUIConversationKind(raw: string): UIConversationKind | UnknownUIConversationKind {
+  const known = UICONVERSATION_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownUIConversationKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A conversation's id (assistant.conversations), or an Agent session's.
+ */
+export type UIConversationID = string & { readonly __brand: "UIConversationID" };
+/** A UIConversationID from its raw string. */
+export function uIConversationID(raw: string): UIConversationID {
+  return raw as UIConversationID;
+}
+
+/**
+ * The computer an Agent session is on.
+ */
+export type UIConversationMachineID = string & { readonly __brand: "UIConversationMachineID" };
+/** A UIConversationMachineID from its raw string. */
+export function uIConversationMachineID(raw: string): UIConversationMachineID {
+  return raw as UIConversationMachineID;
+}
 
 /**
  * The conversation a side panel is shown beside (docs "Opened from a conversation"): only what names it, never its
@@ -2257,10 +2290,9 @@ export const UICONVERSATION_KINDS = ["assistant", "agent"] as const;
  */
 export interface UIConversation {
   kind: UIConversationKind;
-  /** The conversation's id (assistant.conversations), or the Agent session's id. */
-  id: string;
-  /** agent only: the computer the session is on. */
-  machine_id?: string;
+  id: UIConversationID;
+  /** agent only. */
+  machine_id?: UIConversationMachineID;
 }
 
 /**

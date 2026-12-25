@@ -184,7 +184,7 @@ type legacyUIPlace struct {
 	// Upload as on the new path; an app old enough for these keys never uploads
 	Upload *extension.UIUpload `json:"-"`
 	// Conversations as on the new path; such an app has no conversation panels
-	Conversations []string `json:"-"`
+	Conversations []wire.UIConversationKind `json:"-"`
 }
 
 func legacyUIPlaces(us []UIPlace) []legacyUIPlace {

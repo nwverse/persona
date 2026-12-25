@@ -3180,12 +3180,60 @@ data class ExtensionUIParams(
 )
 
 /**
- * assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).
+ * assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read). A value this app does
+ * not know decodes to Unknown with the raw value, and encodes back as it came.
  */
-object ExtensionUIConversationKind {
-    const val ASSISTANT = "assistant"
-    const val AGENT = "agent"
-    val ALL = listOf("assistant", "agent")
+@Serializable(with = ExtensionUIConversationKindSerializer::class)
+sealed interface ExtensionUIConversationKind {
+    val raw: String
+
+    data object Assistant : ExtensionUIConversationKind { override val raw: String = "assistant" }
+    data object Agent : ExtensionUIConversationKind { override val raw: String = "agent" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionUIConversationKind
+
+    companion object {
+        val ALL: List<ExtensionUIConversationKind> = listOf(ExtensionUIConversationKind.Assistant, ExtensionUIConversationKind.Agent)
+
+        fun of(raw: String): ExtensionUIConversationKind = when (raw) {
+            "assistant" -> ExtensionUIConversationKind.Assistant
+            "agent" -> ExtensionUIConversationKind.Agent
+            else -> ExtensionUIConversationKind.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionUIConversationKindSerializer : KSerializer<ExtensionUIConversationKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionUIConversationKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionUIConversationKind {
+        val raw = decoder.decodeString()
+        val value = ExtensionUIConversationKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionUIConversationKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A conversation's id (assistant.conversations), or an Agent session's. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionUIConversationID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * The computer an Agent session is on. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionUIConversationMachineID(val raw: String) {
+    override fun toString(): String = raw
 }
 
 /**
@@ -3194,15 +3242,12 @@ object ExtensionUIConversationKind {
  */
 @Serializable
 data class ExtensionUIConversation(
-    val kind: String = "",
+    val kind: ExtensionUIConversationKind = ExtensionUIConversationKind.Unknown(""),
+    val id: ExtensionUIConversationID = ExtensionUIConversationID(""),
     /**
-     * The conversation's id (assistant.conversations), or the Agent session's id.
+     * agent only.
      */
-    val id: String = "",
-    /**
-     * agent only: the computer the session is on.
-     */
-    @SerialName("machine_id") val machineId: String? = null,
+    @SerialName("machine_id") val machineId: ExtensionUIConversationMachineID? = null,
 )
 
 /**
