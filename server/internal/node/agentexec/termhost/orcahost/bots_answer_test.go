@@ -1,15 +1,324 @@
 package orcahost
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// listLocal lists the chats it was told of, the ones Orca no longer has as closed.
+type listLocal struct {
+	startLocal
+	mu   sync.Mutex
+	seen []string
+}
+
+func personaOf(orca string) string { return "persona-of-" + orca }
+
+func (l *listLocal) NoteChat(orca, agent, provider, title string, tree Worktree, updated int64, now time.Time) (string, string, int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !slices.Contains(l.seen, orca) {
+		l.seen = append(l.seen, orca)
+	}
+	return personaOf(orca), title, updated
+}
+
+func (l *listLocal) AppendClosed(rows []*orcawire.SessionRow, open map[string]bool, taken map[string]string, closed map[string]bool, _ time.Time) []*orcawire.SessionRow {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, orca := range l.seen {
+		if !open[orca] {
+			taken[personaOf(orca)], closed[personaOf(orca)] = orca, true
+		}
+	}
+	return rows
+}
+
+func (*listLocal) Flush()                         {}
+func (*listLocal) PublishChats(map[string]string) {}
+func (*listLocal) PublishBotHomes(*BotHomes)      {}
+func (*listLocal) Preview(text string) string     { return text }
+func (*listLocal) LauncherModelLimit() int        { return 200 }
+
+// itemHub is the other end of a bridge on the fake bots: it takes the bridge's cards and answers the n-th one (from 0)
+// with answer.
+type itemHub struct {
+	t      *testing.T
+	bots   *orcaisotest.Bots
+	local  *listLocal
+	answer func(n int, ix proto.Interaction) proto.Resolution
+	mu     sync.Mutex
+	cards  []proto.Interaction
+	away   bool // the bridge found Orca stopped: it could not deliver an answer, or took a card down
+}
+
+// noticed: see away.
+func (h *itemHub) noticed() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.away
+}
+
+// frontEnd is the answer "Front end" to a card's first question.
+func frontEnd(ix proto.Interaction) proto.Resolution {
+	return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Front end"}}
+}
+
+// newItemHub is a hub with the fake bots of an Orca that takes no owner's comment from here, set up further by setup.
+func newItemHub(t *testing.T, setup ...func(o *orcaisotest.Bots)) *itemHub {
+	t.Helper()
+	h := &itemHub{t: t, bots: orcaisotest.NewBots(t), local: &listLocal{},
+		answer: func(_ int, ix proto.Interaction) proto.Resolution { return frontEnd(ix) }}
+	for _, fn := range append([]func(o *orcaisotest.Bots){func(o *orcaisotest.Bots) { o.OwnerOnly = true }}, setup...) {
+		h.bots.Set(fn)
+	}
+	return h
+}
+
+// run runs a new bridge until the returned function (or the test's end) stops it.
+func (h *itemHub) run() (stop func()) {
+	h.t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	hubEnd, bridgeEnd := net.Pipe()
+	peer := rpc.New("h", hubEnd)
+	peer.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		if method != "interaction.create" {
+			return map[string]any{}, nil
+		}
+		var p interactionParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		h.mu.Lock()
+		n := len(h.cards)
+		h.cards = append(h.cards, *p.Interaction)
+		h.mu.Unlock()
+		return h.answer(n, *p.Interaction), nil
+	}
+	away := func(is bool) {
+		h.mu.Lock()
+		h.away = h.away || is
+		h.mu.Unlock()
+	}
+	peer.OnEvent = func(event string, _ json.RawMessage) { away(event == "interaction.cancel") }
+	logf := func(format string, args ...any) { away(strings.Contains(fmt.Sprintf(format, args...), orcart.ErrNotRunning.Error())) }
+	ended := make(chan struct{})
+	go func() { _ = peer.Serve(ctx, hubEnd) }()
+	go func() {
+		defer close(ended)
+		b := NewBridge(&orcart.Client{MetaPath: h.bots.Fake.MetaPath}, bridgeEnd, h.local, logf)
+		_ = b.Run(ctx, "test", "instance", 20*time.Millisecond, 20*time.Millisecond, 30*time.Millisecond)
+	}()
+	stop = sync.OnceFunc(func() { cancel(); _ = hubEnd.Close(); <-ended })
+	h.t.Cleanup(stop)
+	return stop
+}
+
+func (h *itemHub) asked() []proto.Interaction {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.cards)
+}
+
+// eventually waits for ok.
+func (h *itemHub) eventually(what string, ok func() bool) {
+	h.t.Helper()
+	tick, late := time.NewTicker(5*time.Millisecond), time.After(10*time.Second)
+	defer tick.Stop()
+	for !ok() {
+		select {
+		case <-tick.C:
+		case <-late:
+			h.t.Fatalf("timed out waiting for %s: %d cards, messages %+v", what, len(h.asked()), h.bots.Took())
+		}
+	}
+}
+
+// settled waits until the bridge has read the items three times more, so whatever it would do next it has done.
+func (h *itemHub) settled() {
+	h.t.Helper()
+	reads := h.bots.Fake.Count("bots.items.list")
+	h.eventually("three more reads of the items", func() bool { return h.bots.Fake.Count("bots.items.list") >= reads+3 })
+}
+
+// closedChat waits until the bridge lists the chat closed.
+func (h *itemHub) closedChat(orca string) {
+	h.t.Helper()
+	h.eventually(orca+" closed", func() bool {
+		open := false
+		for _, tree := range h.trees() {
+			for _, a := range tree.Agents {
+				id, _ := orcart.SessionOf(a.PaneKey)
+				open = open || id == orca
+			}
+		}
+		return !open
+	})
+	h.settled()
+}
+
+func (h *itemHub) trees() []orcart.Worktree {
+	trees, err := (&orcart.Client{MetaPath: h.bots.Fake.MetaPath}).AllWorktrees(context.Background())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return trees
+}
+
+func (h *itemHub) delivered(n int) {
+	h.t.Helper()
+	h.eventually("the answer in a chat", func() bool { return len(h.bots.Took()) >= n })
+	h.settled()
+	if got := h.bots.Took(); len(got) != n {
+		h.t.Fatalf("messages %+v, want %d", got, n)
+	}
+}
+
+// The answer goes into the chat the item was raised in as the owner's message, once, and the question is not asked
+// again.
+func TestOrcaItemAnswerGoesIntoTheChatThatAsked(t *testing.T) {
+	for _, chat := range []string{orcaisotest.BotHome, orcaisotest.BotNewHome} { // its Home Chat, another open chat
+		h := newItemHub(t, func(o *orcaisotest.Bots) { o.Raised = chat })
+		h.run()
+		h.delivered(1)
+		got := h.bots.Took()[0]
+		if got.Chat != chat || got.Text != "Item 1 “Find latency wins”:\nWhich first? → Front end" {
+			t.Fatalf("message %+v, want it in %s", got, chat)
+		}
+		if n := len(h.asked()); n != 1 {
+			t.Fatalf("%d cards, want 1", n)
+		}
+		if bad := h.bots.Fake.Invalid(); len(bad) > 0 {
+			t.Fatalf("Orca's schema refused %v", bad)
+		}
+	}
+}
+
+// The chat that asked was closed while the card was up (a reset): the answer goes to the bot's open Home Chat.
+func TestOrcaItemAnswerFollowsTheHomeChat(t *testing.T) {
+	h, answer := newItemHub(t), make(chan struct{})
+	h.answer = func(_ int, ix proto.Interaction) proto.Resolution { <-answer; return frontEnd(ix) }
+	h.run()
+	h.eventually("the card", func() bool { return len(h.asked()) == 1 })
+	h.bots.Set(func(o *orcaisotest.Bots) { o.Home, o.Closed = orcaisotest.BotNewHome, true })
+	h.closedChat(orcaisotest.BotHome)
+	close(answer)
+	h.delivered(1)
+	if got := h.bots.Took()[0].Chat; got != orcaisotest.BotNewHome {
+		t.Fatalf("sent to %s, want the open Home Chat", got)
+	}
+}
+
+// An Orca that refused one comment is not tried again while it runs; one started again is, and gets the comment.
+func TestOrcaItemCommentIsTriedOncePerRuntime(t *testing.T) {
+	h := newItemHub(t)
+	h.run()
+	h.delivered(1)
+	h.bots.Set(func(o *orcaisotest.Bots) { o.Question = "e5" }) // the bot asks something else
+	h.delivered(2)
+	if n := h.bots.Fake.Count("bots.items.owner.comment"); n != 1 {
+		t.Fatalf("%d comments tried on one runtime, want 1", n)
+	}
+	if err := h.bots.Fake.Restart("test-token-2"); err != nil {
+		t.Fatal(err)
+	}
+	h.settled()
+	h.bots.Set(func(o *orcaisotest.Bots) { o.Question, o.OwnerOnly = "e6", false })
+	h.eventually("the comment", func() bool { return h.bots.Fake.Count("bots.items.owner.comment") == 2 })
+	h.delivered(2) // the last answer was a comment, not a message
+}
+
+// The bridge starts again before the bot dealt with the answer, and the hub hands it the same answer: the chat has it
+// once.
+func TestOrcaItemAnswerIsSentOnceAcrossARestart(t *testing.T) {
+	h := newItemHub(t)
+	stop := h.run()
+	h.delivered(1)
+	stop()
+	h.run()
+	h.eventually("the card asked again", func() bool { return len(h.asked()) == 2 })
+	h.delivered(1)
+	if cards := h.asked(); cards[0].ID != cards[1].ID {
+		t.Fatalf("card ids %q, %q, want the same", cards[0].ID, cards[1].ID)
+	}
+}
+
+// Orca took the message but its reply got lost: the same operation is sent again, and nobody is asked again.
+func TestOrcaItemAnswerWithALostReplyIsSentOnce(t *testing.T) {
+	h := newItemHub(t, func(o *orcaisotest.Bots) { o.LostSends = 1 })
+	h.run()
+	h.delivered(1)
+	if n := len(h.asked()); n != 1 {
+		t.Fatalf("%d cards, want 1", n)
+	}
+}
+
+// An answer that cannot be delivered is never dropped: the question comes back as a card of its own that says why, and
+// the answer to that one is delivered.
+func TestOrcaItemAnswerNotDeliveredComesBackSayingWhy(t *testing.T) {
+	const unknown = "agent_session_operation_unknown"
+	for _, tc := range []struct {
+		name string
+		// meanwhile happens while the first card is up, mended while the second one is.
+		meanwhile, mended func(h *itemHub)
+		why               string
+	}{
+		{"refused", func(h *itemHub) {
+			h.bots.Set(func(o *orcaisotest.Bots) { o.SendCodes = []string{"agent_session_conflict"} })
+		}, nil, "Orca turned it down: Orca's words for agent_session_conflict"},
+		{"outcome unknown", func(h *itemHub) {
+			h.bots.Set(func(o *orcaisotest.Bots) { o.SendCodes = []string{unknown, unknown, unknown} })
+		}, nil, "It’s not clear whether the bot got your last answer."},
+		{"no open chat", func(h *itemHub) {
+			h.bots.Set(func(o *orcaisotest.Bots) { o.Closed, o.NoHome = true, true })
+			h.closedChat(orcaisotest.BotHome)
+		}, func(h *itemHub) {
+			h.bots.Set(func(o *orcaisotest.Bots) { o.Home, o.NoHome = orcaisotest.BotNewHome, false })
+		}, "couldn’t find an open chat of the bot"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, first, second := newItemHub(t), make(chan struct{}), make(chan struct{})
+			h.answer = func(n int, ix proto.Interaction) proto.Resolution {
+				<-[]chan struct{}{first, second}[min(n, 1)]
+				return frontEnd(ix)
+			}
+			h.run()
+			h.eventually("the card", func() bool { return len(h.asked()) == 1 })
+			tc.meanwhile(h)
+			close(first)
+			h.eventually("the card back", func() bool { return len(h.asked()) == 2 })
+			cards := h.asked()
+			if q := cards[1].Questions[0].Question; !strings.Contains(q, tc.why) || !strings.Contains(q, "**Find latency wins**") || cards[1].ID == cards[0].ID {
+				t.Fatalf("the card back (%s, after %s) asks %q, want why: %q", cards[1].ID, cards[0].ID, q, tc.why)
+			}
+			if got := h.bots.Took(); len(got) != 0 {
+				t.Fatalf("messages %+v before the second answer", got)
+			}
+			if tc.mended != nil {
+				tc.mended(h)
+			}
+			close(second)
+			h.delivered(1)
+			if n := len(h.asked()); n != 2 {
+				t.Fatalf("%d cards, want 2", n)
+			}
+		})
+	}
+}
 
 // The message names the item and the question it answers, in the item's language, and carries the answer as given.
 func TestOrcaItemWords(t *testing.T) {
@@ -55,6 +364,30 @@ func answerBridge(t *testing.T, o *orcaisotest.Bots) (*Bridge, *orcaItemAsk, pro
 	b.bots.asks = map[string]*orcaItemAsk{"q": a}
 	return b, a, proto.OrcaBotItem{ItemID: orcaisotest.BotItemUID, Number: 1, Title: "Find latency wins",
 		Question: &proto.OrcaItemQuestion{EventID: "e4", Text: orcaisotest.BotQuestion}}
+}
+
+// Orca stops as the owner answers: once it runs again and the item still waits, the question is back as a new card (the
+// hub refuses an id it has ended), and the answer to that one is delivered.
+func TestOrcaItemAnswerWhileOrcaIsStoppedComesBack(t *testing.T) {
+	h := newItemHub(t)
+	h.answer = func(n int, ix proto.Interaction) proto.Resolution {
+		if n == 0 {
+			h.bots.Fake.Stop()
+		}
+		return frontEnd(ix)
+	}
+	h.run()
+	h.eventually("the bridge to notice", h.noticed)
+	if got := h.bots.Took(); len(got) != 0 {
+		t.Fatalf("messages %+v from a stopped Orca", got)
+	}
+	if err := h.bots.Fake.Start(); err != nil {
+		t.Fatal(err)
+	}
+	h.delivered(1)
+	if cards := h.asked(); len(cards) != 2 || cards[1].ID == cards[0].ID {
+		t.Fatalf("cards %+v, want a second one under its own id", cards)
+	}
 }
 
 // The operation id is the same all day; an answer sent just before midnight (UTC) and again just after it is one
