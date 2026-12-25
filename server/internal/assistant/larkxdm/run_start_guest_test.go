@@ -36,17 +36,17 @@ func TestRunStartGuest(t *testing.T) {
 		wantTools := ReadOnlyToolNamesWithReply()
 		book := map[string]GuestSessionEntry{
 			"uuid-placeholder-1": {
-				MachineID:      "mac",
-				Kind:           GuestKind,
-				LarkxDM:        "user_1/chat_1",
-				RuntimeSession: "agy-guest-1",
-				Tools:          wantTools,
+				machineID:      "mac",
+				kind:           GuestKind,
+				larkxDM:        "user_1/chat_1",
+				runtimeSession: "agy-guest-1",
+				tools:          wantTools,
 			},
 			"agy-guest-1": {
-				MachineID: "mac",
-				Kind:      GuestKind,
-				LarkxDM:   "user_1/chat_1",
-				Tools:     wantTools,
+				machineID: "mac",
+				kind:      GuestKind,
+				larkxDM:   "user_1/chat_1",
+				tools:     wantTools,
 			},
 		}
 		sid, err := RunStartGuest(false, wantTools,
@@ -122,30 +122,30 @@ func TestGuestRuntimeAdoptedAndKnowsGuestSession(t *testing.T) {
 	tools := ReadOnlyToolNamesWithReply()
 	book := map[string]GuestSessionEntry{
 		"uuid-ph": {
-			MachineID:      "mac",
-			Kind:           GuestKind,
-			LarkxDM:        "user_1/chat_1",
-			RuntimeSession: "agy-rt-1",
-			Tools:          tools,
+			machineID:      "mac",
+			kind:           GuestKind,
+			larkxDM:        "user_1/chat_1",
+			runtimeSession: "agy-rt-1",
+			tools:          tools,
 		},
 		"agy-rt-1": {
-			MachineID: "mac",
-			Kind:      GuestKind,
-			LarkxDM:   "user_1/chat_1",
-			Tools:     tools,
+			machineID: "mac",
+			kind:      GuestKind,
+			larkxDM:   "user_1/chat_1",
+			tools:     tools,
 		},
 		"uuid-old": {
-			MachineID:      "mac",
-			Kind:           GuestKind,
-			LarkxDM:        "user_1/chat_1",
-			RuntimeSession: "agy-old",
-			Tools:          tools,
+			machineID:      "mac",
+			kind:           GuestKind,
+			larkxDM:        "user_1/chat_1",
+			runtimeSession: "agy-old",
+			tools:          tools,
 		},
 		"agy-old": {
-			MachineID: "mac",
-			Kind:      GuestKind,
-			LarkxDM:   "user_1/chat_1",
-			Tools:     tools,
+			machineID: "mac",
+			kind:      GuestKind,
+			larkxDM:   "user_1/chat_1",
+			tools:     tools,
 		},
 	}
 	lookup := func(id string) (GuestSessionEntry, bool) {

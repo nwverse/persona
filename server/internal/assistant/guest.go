@@ -280,7 +280,7 @@ func (h larkxDMHost) MemoryContents(ctx context.Context, names []string) (map[st
 }
 func (h larkxDMHost) guestEntry(ctx context.Context, id string) (larkxdm.GuestSessionEntry, bool) {
 	rec, ok, err := h.s.meetingSession().GuestRecord(ctx, id)
-	return larkxdm.GuestSessionEntry{MachineID: string(rec.MachineID), Kind: string(rec.Kind), LarkxDM: rec.LarkxDM, RuntimeSession: rec.RuntimeSession, Tools: rec.Tools}, err == nil && ok
+	return larkxdm.NewGuestSessionEntry(string(rec.MachineID), string(rec.Kind), rec.LarkxDM, rec.RuntimeSession, rec.Tools), err == nil && ok
 }
 func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
 	s, run := h.s, func(p StartParams) (string, error) { sess, err := h.s.Start(ctx, p); return sess.SessionID, err }
