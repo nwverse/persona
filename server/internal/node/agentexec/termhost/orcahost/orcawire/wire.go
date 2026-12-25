@@ -83,6 +83,32 @@ type BookEntry struct {
 	Seen    int64 `json:"seen"`
 }
 
+// BotQuestion is what the Orca bridge keeps of a bot's open question over a restart of the node, next to its chat book:
+// how often it was put on the phone before (each time is another card, and the hub refuses the id of one that has
+// ended), whether it is settled, why the bot did not get the last answer, and an answer not known to have arrived.
+type BotQuestion struct {
+	Key     string     `json:"key"` // the item and its question's event
+	Bot     string     `json:"bot"`
+	Attempt int        `json:"attempt,omitempty"`
+	Done    bool       `json:"done,omitempty"`
+	Failed  string     `json:"failed,omitempty"`
+	Answer  *BotAnswer `json:"answer,omitempty"`
+}
+
+// BotAnswer is the owner's answer to a bot's question on its way to the bot.
+type BotAnswer struct {
+	// Card is the id of the card it answers, which the ids Orca knows it by are made from.
+	Card string `json:"card"`
+	// Lang is the item's language, for what the owner is told when it did not arrive.
+	Lang string `json:"lang,omitempty"`
+	// Chat is the Orca session Words go to as the owner's message, the same one each time; "" while no chat was chosen
+	// (Orca may have taken it as the owner's comment).
+	Chat  string `json:"chat,omitempty"`
+	Words string `json:"words,omitempty"`
+	// Tries is how often it was sent without Orca saying whether it took it.
+	Tries int `json:"tries,omitempty"`
+}
+
 // EngineMissingData is the rpc.Error.Data of an engine_missing refusal: the engine id, the machine-facing reason and
 // Orca's own detail.
 type EngineMissingData struct {

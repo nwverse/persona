@@ -13,6 +13,8 @@
               "title": "Review the draft",
               "phase": "waiting",
               "updated_at": "2026-01-12T08:00:00Z",
+              "origin": "conv-main",
+              "supervisor": "dir-growth",
               "wait": {
                 "kind": "dependency",
                 "reason": "Waiting for the draft"

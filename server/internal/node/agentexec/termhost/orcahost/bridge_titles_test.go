@@ -43,6 +43,11 @@ func (l *bookBridgeLocal) ChatAgent(orcaID string) string {
 	return e.Agent
 }
 
+func (l *bookBridgeLocal) BotQuestions() []orcawire.BotQuestion { return l.book.BotQuestions() }
+func (l *bookBridgeLocal) KeepBotQuestions(kept []orcawire.BotQuestion) {
+	l.book.KeepBotQuestions(kept)
+}
+
 func (l *bookBridgeLocal) Flush()                                 { l.book.Flush(time.Now(), true) }
 func (l *bookBridgeLocal) ForgetChat(orcaID string)               { l.book.Forget(orcaID) }
 func (l *bookBridgeLocal) PublishChats(map[string]string)         {}

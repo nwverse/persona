@@ -89,15 +89,38 @@ func (s *okrStore) runMergeCollection(ctx context.Context, delivery modapi.Works
 		return err
 	}
 	if existing != nil {
+		if mergeEventActive(existing.State) {
+			// An accepted/execution row left by a manager exit is resumed under
+			// its stable run id. The same key never creates a second admission.
+			if _, err := s.driveMergeEvent(ctx, *existing); err != nil {
+				return err
+			}
+		}
+		// Terminal records are immutable dedupe authority; an active resume
+		// that is busy in this process is owned by the live occurrence.
 		return nil
 	}
+
 	if active, err := s.latestActiveMergeEvent(ctx, direction, tenure); err != nil {
 		return err
 	} else if active != nil {
-		// A collection for another delivery of the same tenure is already
-		// running; the collector reads the current measurements, so coalesce
-		// without creating a second admission or a second node execution.
-		return nil
+		// Converge an interrupted admission blocking this tenure before
+		// admitting the new delivery. A busy result means a live occurrence
+		// owns the task in this process, so coalesce without touching its row.
+		busy, driveErr := s.driveMergeEvent(ctx, *active)
+		if driveErr != nil {
+			return driveErr
+		}
+		if busy {
+			return nil
+		}
+		if current, loadErr := s.loadMergeEvent(ctx, direction, tenure, active.EventKey); loadErr != nil {
+			return loadErr
+		} else if current != nil && mergeEventActive(current.State) {
+			// The resume could not settle the row (for example the task is
+			// held by another occurrence); keep coalescing this delivery.
+			return nil
+		}
 	}
 
 	admission := mergeEventAdmission{
@@ -118,37 +141,67 @@ func (s *okrStore) runMergeCollection(ctx context.Context, delivery modapi.Works
 		return nil
 	}
 
+	busy, err := s.driveMergeEvent(ctx, admission)
+	if err != nil {
+		return err
+	}
+	if busy {
+		// Another occurrence currently owns the task. This fresh admission has
+		// no run of its own, so close it instead of blocking later deliveries.
+		if terminalErr := s.terminalizeMergeEvent(ctx, direction, tenure, eventKey,
+			modapi.ManualStateFailed, mergeEventBusyReason); terminalErr != nil {
+			return terminalErr
+		}
+	}
+	return nil
+}
+
+// mergeEventActive reports the non-terminal admission states.
+func mergeEventActive(state string) bool {
+	return state == modapi.ManualStateAccepted || state == modapi.ManualStateExecution
+}
+
+// driveMergeEvent invokes the owned event run for one persisted admission and
+// maps the outcome onto its durable state. busy means an occurrence already
+// owns the task in this process; the admission is left untouched so the live
+// run can commit it. A nil error after the run means the artifact batch (and
+// therefore the committed state) is durable.
+func (s *okrStore) driveMergeEvent(ctx context.Context, admission mergeEventAdmission) (busy bool, err error) {
+	direction := admission.DirectionID
+	tenure := admission.TenureID
+	eventKey := admission.EventKey
 	run, runErr := s.owned.RunOwnedEvent(ctx, collectionKey(direction, tenure), eventKey,
-		mergeCollectionEvent, delivery.Proof.MergedAt)
+		mergeCollectionEvent, admission.Proof.MergedAt)
 	if runErr != nil {
 		switch {
 		case errors.Is(runErr, modapi.ErrOwnedRunBusy):
-			_ = s.terminalizeMergeEvent(ctx, direction, tenure, eventKey,
-				modapi.ManualStateFailed, mergeEventBusyReason)
+			return true, nil
 		case run.Unknown || isUnknownRunError(runErr):
 			// The node outcome was lost. The admission stays terminal-unknown
 			// and the same delivery identity is never replayed.
-			_ = s.terminalizeMergeEvent(ctx, direction, tenure, eventKey,
+			err = s.terminalizeMergeEvent(ctx, direction, tenure, eventKey,
 				modapi.ManualStateUnknown, manualFailureReason(runErr))
 		case errors.Is(runErr, modapi.ErrScheduleNotEligible) || errors.Is(runErr, errOKRForbidden):
-			_ = s.terminalizeMergeEvent(ctx, direction, tenure, eventKey,
+			err = s.terminalizeMergeEvent(ctx, direction, tenure, eventKey,
 				modapi.ManualStateFailed, "not_eligible")
 		default:
-			_ = s.terminalizeMergeEvent(ctx, direction, tenure, eventKey,
+			err = s.terminalizeMergeEvent(ctx, direction, tenure, eventKey,
 				modapi.ManualStateFailed, manualFailureReason(runErr))
 		}
-		return nil
+		return false, err
 	}
 	// The artifact consumer commits the admission as committed in the same
 	// ledger batch. A missing terminal record means the commit is uncertain;
 	// leave the admission execution so a retry under the same run id is
 	// idempotent and a fresh event key is never invented.
-	if committed, loadErr := s.loadMergeEvent(ctx, direction, tenure, eventKey); loadErr != nil {
-		return loadErr
-	} else if committed == nil {
-		return errOKRUnavailable
+	committed, loadErr := s.loadMergeEvent(ctx, direction, tenure, eventKey)
+	if loadErr != nil {
+		return false, loadErr
 	}
-	return nil
+	if committed == nil {
+		return false, errOKRUnavailable
+	}
+	return false, nil
 }
 
 func (s *okrStore) loadMergeEvent(ctx context.Context, direction, tenure, eventKey string) (*mergeEventAdmission, error) {

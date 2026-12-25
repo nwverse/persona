@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -120,8 +121,8 @@ func TestTraexPaginatedRunningTurnIsReadableAndFinishesWithoutDuplicates(t *test
 	if err != nil || !strings.Contains(historyText(items), "user:text:Inspect the export") {
 		t.Fatalf("running turn: %s, %v", historyText(items), err)
 	}
-	mark, _ := readCodexHistoryMark(f.Where())
-	if mark.Version != codexAppHistoryVersion || mark.Turn != 0 || mark.TurnID != turn.id || mark.Status != turn.status {
+	mark, _ := codexhistory.ReadMark(f.Where())
+	if mark.Version != codexhistory.Version || mark.Turn != 0 || mark.TurnID != turn.id || mark.Status != turn.status {
 		t.Fatalf("running turn mark: %+v", mark)
 	}
 	turn.status = "completed"
@@ -170,7 +171,7 @@ func TestTraexNonPaginatedRunningTurnCompletesInPlace(t *testing.T) {
 	f := transcript.NewFile(path)
 	project := func(status string) string {
 		t.Helper()
-		res, err := writeCodexAppHistory(context.Background(), db, row, path, codexHistoryMark{}, false)
+		res, err := writeCodexAppHistory(context.Background(), db, row, path, codexhistory.Mark{}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
