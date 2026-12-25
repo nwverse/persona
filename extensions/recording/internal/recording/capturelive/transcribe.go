@@ -13,6 +13,11 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/recording/internal/recording/livealgo"
 )
 
+const (
+	liveIdleDefault     = time.Minute
+	liveAwayIdleDefault = 10 * time.Second
+)
+
 // LiveTranscriber runs one duplex real-time transcription session for a
 // recording: PCM frames go to the Transcriber port, provider interim/sentence
 // frames update the live projection and are pushed to feed connections. It
@@ -33,6 +38,7 @@ type LiveTranscriber struct {
 	started     bool
 	degraded    bool
 	problem     string
+	lastAudioAt time.Time
 
 	// done is closed by the read pump when it exits, making the run drainable.
 	done     chan struct{}
@@ -66,7 +72,7 @@ func (s *Service) StartLiveTranscription(ctx context.Context, id string) (*LiveT
 		return nil, wrapWireError(502, codeUnavailable, "transcription dial failed", err)
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
-	lt := &LiveTranscriber{s: s, id: id, session: sess, cancel: cancel, done: make(chan struct{})}
+	lt := &LiveTranscriber{s: s, id: id, session: sess, cancel: cancel, done: make(chan struct{}), lastAudioAt: time.Now()}
 	start := wire.TranscriptionFrame{Type: wire.TFStart, Mode: wire.TranscriptionLive, Language: ""}
 	if err := sess.Send(ctx, start); err != nil {
 		cancel()
@@ -222,7 +228,52 @@ func (lt *LiveTranscriber) WriteAudio(ctx context.Context, pcm []byte) error {
 	if lt.closed || lt.session == nil {
 		return ErrQuiescing
 	}
+	lt.lastAudioAt = time.Now()
 	return lt.session.SendAudio(ctx, pcm)
+}
+
+// SweepIdleLiveTranscriptions closes live transcription sessions that have received
+// no audio past idleLimit (or awayIdleLimit when no phone or capture feed is attached),
+// preventing unbounded provider silence billing after disconnect or pause.
+func (s *Service) SweepIdleLiveTranscriptions(ctx context.Context, now time.Time, hasAttached func(id string) bool, idleLimit, awayIdleLimit time.Duration) int {
+	if idleLimit <= 0 {
+		idleLimit = liveIdleDefault
+	}
+	if awayIdleLimit <= 0 {
+		awayIdleLimit = liveAwayIdleDefault
+	}
+	s.liveMu.Lock()
+	var expired []string
+	for id, lt := range s.liveRuns {
+		if lt == nil {
+			continue
+		}
+		lt.mu.Lock()
+		last := lt.lastAudioAt
+		closed := lt.closed
+		lt.mu.Unlock()
+		if closed {
+			expired = append(expired, id)
+			continue
+		}
+		attached := s.hasActiveFeed(id) || (hasAttached != nil && hasAttached(id))
+		limit := awayIdleLimit
+		if attached {
+			limit = idleLimit
+		}
+		if !last.IsZero() && now.Sub(last) >= limit {
+			expired = append(expired, id)
+		}
+	}
+	s.liveMu.Unlock()
+	closedCount := 0
+	for _, id := range expired {
+		closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = s.CloseLiveTranscription(closeCtx, id)
+		cancel()
+		closedCount++
+	}
+	return closedCount
 }
 
 // Close ends the upstream session. It is idempotent.

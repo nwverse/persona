@@ -94,10 +94,9 @@ if [ "$lane" = all ] || [ "$lane" = node ]; then
     ci_run 'Builds without the mail module' 900 bash -ec 'cd server; t=persona_without_mail; go build -tags "$t" ./...; go test -tags "$t" -count=1 -timeout=6m ./internal/modules/all/... ./internal/mailwire/... ./internal/extmgr/mailhost/...; go test -tags "$t" -count=1 -timeout=6m -run "Mail|Inbox|Connector|SelfSettings|Sent|Recall|Golden|SourceMove" ./internal/extmgr/'
   fi
   # Meeting recording (docs/architecture/core-and-modules.md "Recording"): left out, the server builds and the core's
-  # tests of where it meets the module pass (the routes, capabilities and room tools are absent, the module's paths
-  # skip); its own tests do not depend on the tags and run in the shards.
-  if [ -d server/internal/modules/recording ]; then
-    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the recording module' 900 bash -c 'cd server && for t in persona_without_recording; do go test -tags "$t" -count=1 -timeout=6m ./internal/recordinghost/... && go test -tags "$t" -count=1 -timeout=8m -run "Recording|Meeting|DayRecap|Evening|Minutes|Transcription|JustMe|Attendee|Bus|StartPath" ./internal/assistant/ ./internal/assistant/exttranscribe/ || exit 1; done'
+  # tests of where it meets the extension pass (routes, capabilities and room tools absent; Core KB history reads stay).
+  if [ -d server/extensions/recording ]; then
+    GOFLAGS="$TEST_GOFLAGS" ci_run 'Builds without the recording module' 900 bash -c 'cd server && for t in persona_without_recording; do go build -tags "$t" ./... && go test -tags "$t" -count=1 -timeout=6m ./internal/modules/all/... ./internal/assistant/meetingbook/... && go test -tags "$t" -count=1 -timeout=8m -run "Recording|Meeting|DayRecap|Evening|Minutes|Transcription|JustMe|Attendee|Bus|StartPath" ./internal/assistant/ ./internal/assistant/exttranscribe/ || exit 1; done'
   fi
   # Quick capture (#35361, docs/architecture/core-and-modules.md "The switch"): with the write module left out the
   # server builds, the captureshost seam and the Core read plane (GET list, BriefLines, storage CHECK hooks) still

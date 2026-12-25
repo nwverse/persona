@@ -868,9 +868,7 @@ func (s *Engine) A2ALaunch(ctx context.Context, st a2aStore, t *a2aTask) error {
 				ParentMachine: from.Machine, ParentSession: from.Session, Origin: proto.SubagentOriginA2A, A2ATaskID: taskID,
 			})
 			if err == nil && started.SessionID != "" && taintCopy.Active() {
-				if tp, ok := s.d.(contentTaintPropagator); ok {
-					tp.RecordSessionContentTaint(cmp.Or(started.MachineID, mid), started.SessionID, taintCopy)
-				}
+				s.d.RecordSessionContentTaint(cmp.Or(started.MachineID, mid), started.SessionID, taintCopy)
 			}
 			definite = err != nil && !s.startResultUnknown(err) && !s.sendUnknown(err)
 		}
@@ -931,6 +929,41 @@ func (s *Engine) A2ALaunched(ctx context.Context, st a2aStore, t *a2aTask, sessi
 		}
 	}
 	return nil
+}
+
+// FinishDispatch settles a direct dispatch_start launch after the synchronous start attempt ends:
+// an unknown outcome transitions the reserved row to uncertain so reconciliation never starts a
+// second session, while a definite success or failure records the outcome through A2ALaunched.
+func (s *Engine) FinishDispatch(ctx context.Context, start *dispatchStart, session proto.Session, attempted bool, launchErr error) {
+	if start == nil {
+		return
+	}
+	defer s.A2ASignal()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if attempted && (s.startResultUnknown(launchErr) || s.sendUnknown(launchErr) || launchErr == nil && session.SessionID == "") {
+		if err := s.A2AReceipt(ctx, start.Store, start.Task.ID, 1, a2aUncertain); err != nil {
+			s.logf("dispatch A2A %s: %v", start.Task.ID, err)
+		}
+		return
+	}
+	why := session.StartError // a definite failure's reason, on the A2A task as the caller was told it
+	if launchErr != nil {
+		why = launchErr.Error()
+	}
+	for range 5 {
+		task, err := DecodeA2A(start.Store.A2AGet(ctx, start.Task.ID))
+		if err == nil && task != nil && task.Launch.Pending {
+			err = s.A2ALaunched(ctx, start.Store, task, session, launchErr != nil || session.StartError != "", why)
+		}
+		if errors.Is(err, errA2AConflict) {
+			continue
+		}
+		if err != nil {
+			s.logf("dispatch A2A %s: %v", start.Task.ID, err)
+		}
+		return
+	}
 }
 
 func NoDelivery(err error) bool { return callerror.A2ANoDelivery(err) }

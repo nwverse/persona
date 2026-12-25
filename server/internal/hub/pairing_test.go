@@ -698,10 +698,7 @@ func TestPairTokenDatabaseFlow(t *testing.T) {
 
 func setTestMeshView(h *Hub, hubs map[string]*viewHub) {
 	self := h.hubID()
-	h.mesh.mu.Lock()
-	h.mesh.running = true
-	h.mesh.group = meshGroup{Center: self, Term: 1}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetRunningGroup(true, meshGroup{Center: self, Term: 1})
 	if hubs == nil {
 		hubs = map[string]*viewHub{}
 	}
