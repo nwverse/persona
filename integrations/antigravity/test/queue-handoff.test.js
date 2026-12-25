@@ -672,8 +672,8 @@ function lostMessage(t) {
   mkdirSync(join(dir, 'brain', SESSION), { recursive: true })
   const open = () => createQueuedInputs(dir, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
   const q = open()
-  const queue = (clientMsgId, ordinal, after, text = 'Go on') => {
-    const input = { text, images: [], clientMsgId }
+  const queue = (clientMsgId, ordinal, after, text = 'Go on', images = []) => {
+    const input = { text, images, clientMsgId }
     q.replace(SESSION, [], [input])
     q.dispatch(SESSION, input, ordinal, after)
     return input
@@ -691,7 +691,7 @@ for (const [what, wait] of [['at once', 200], ['20 s later', 20_000], ['an hour 
       queue('lost', 1, 10)
       const steps = other.startsWith('in') ? [] : [recorded(11, 'Something else')]
       pass(wait)
-      q.sentDirectly(SESSION, 'Go\u200b on', 0)
+      q.sentDirectly(SESSION, 'Go\u200b on', [])
       steps.push(recorded(12))
       for (const each of [restarted(), q]) {
         assert.equal(await each.reconcile(SESSION, steps, () => false), undefined, other)
@@ -707,7 +707,7 @@ test('a message that did arrive is confirmed also when the same words went out a
   queue('first', 1, 10)
   const steps = [recorded(10)]
   pass(20_000)
-  q.sentDirectly(SESSION, 'Go on', 0)
+  q.sentDirectly(SESSION, 'Go on', [])
   steps.push(recorded(11))
   assert.deepEqual(await q.reconcile(SESSION, steps, () => false), [])
   assert.equal(q.clientMsgId(SESSION, 10, 'Go on', 1, steps[0].created_at), 'first')
@@ -738,6 +738,72 @@ test('a lost message is not confirmed by a later queued one, also when that one 
   assert.equal(await q.reconcile(SESSION, [...steps], () => false), undefined)
   assert.equal(q.lookup(SESSION, 'lost'), 'uncertain')
 })
+
+test('a lost message is not confirmed by the same words sent just before it', async t => {
+  for (const [gap, late] of [[0, 0], [300, 300], [1_000, 5_000]]) {
+    const { q, queue, recorded, pass } = lostMessage(t)
+    q.sentDirectly(SESSION, 'Go on', [])
+    pass(gap)
+    queue('lost', 2, 10)
+    pass(late) // when agy takes the direct one
+    assert.equal(await q.reconcile(SESSION, [recorded(11)], () => false), undefined, `${gap} ms before`)
+    assert.equal(q.lookup(SESSION, 'lost'), 'uncertain')
+    t.mock.timers.reset()
+  }
+})
+
+test('two direct messages at the same moment do not confirm a lost one with the same words', async t => {
+  const { q, queue, recorded } = lostMessage(t)
+  queue('lost', 1, 10)
+  q.sentDirectly(SESSION, 'Go on', [])
+  q.sentDirectly(SESSION, 'Go on', [])
+  assert.equal(await q.reconcile(SESSION, [recorded(11), recorded(12)], () => false), undefined)
+})
+
+test('the same words with a photo do not confirm a lost message without one, also when the record has no photo', async t => {
+  for (const media of [undefined, [{ mime_type: photo.mime, data: photo.data }]]) {
+    const { q, queue, recorded, pass } = lostMessage(t)
+    queue('lost', 1, 10)
+    pass(5_000)
+    q.sentDirectly(SESSION, 'Go on', [photo])
+    assert.equal(await q.reconcile(SESSION, [{ ...recorded(11), media }], () => false), undefined)
+    t.mock.timers.reset()
+  }
+})
+
+for (const [what, text, images] of [
+  ['the same words', 'Go on', [[], []]],
+  ['two photos without words', '', [[photo], [{ ...photo, data: Buffer.concat([jpeg, Buffer.from('two')]).toString('base64') }]]],
+  ['the same photo without words', '', [[photo], [photo]]],
+]) {
+  test(`${what} written twice are both confirmed once both are recorded, however late agy takes them`, async t => {
+    for (const late of [0, 90_000]) {
+      const { q, queue, recorded, pass } = lostMessage(t)
+      const step = (index, of) => ({ ...recorded(index, text), media: images[of].map(({ mime, data }) => ({ mime_type: mime, data })) })
+      queue('one', 1, 10, text, images[0])
+      pass(300)
+      queue('two', 2, 10, text, images[1])
+      pass(late)
+      const steps = [step(11, 0), step(12, 1)]
+      assert.deepEqual(await q.reconcile(SESSION, steps, () => false), [], `${late} ms later`)
+      t.mock.timers.reset()
+    }
+  })
+
+  test(`${what} written twice leave the lost one in doubt when only one is recorded`, async t => {
+    for (const late of [0, 90_000]) {
+      const { q, queue, recorded, pass } = lostMessage(t)
+      queue('one', 1, 10, text, images[0])
+      pass(300)
+      queue('two', 2, 10, text, images[1])
+      pass(late)
+      const second = { ...recorded(11, text), media: images[1].map(({ mime, data }) => ({ mime_type: mime, data })) }
+      await q.reconcile(SESSION, [second], () => false)
+      assert.equal(q.lookup(SESSION, 'one'), 'uncertain', `${late} ms later`)
+      t.mock.timers.reset()
+    }
+  })
+}
 
 test('a direct message with the words of a lost one leaves the lost one on the list', async t => {
   const { fx, history, call, queue } = await heldQueue(t)

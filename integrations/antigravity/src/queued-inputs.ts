@@ -8,12 +8,14 @@ import { atOrAfter, comparableInput, comparablePromptText } from "./prompt-sessi
 import { sessionFile, type SessionIdentity } from "./session-state.js";
 import { explicitInput, type TurnStep } from "./turn-lifecycle.js";
 
+interface OtherSend { at: number; images: number }
+
 interface Dispatch {
   ordinal: number;
   after: number;
   at: number;
-  /** When the same words were sent again, from the queue or not, while this input had no receipt. */
-  again?: number[];
+  /** Every other send of the same words: later ones, and earlier ones less than a minute before. images: how many. */
+  others?: OtherSend[];
 }
 
 interface Echo {
@@ -358,58 +360,48 @@ const seenText = (text: unknown) => queuedText(text).replace(ZERO_WIDTH_RE, "");
 // Antigravity dates an input to when it took it, also when it writes it down much later.
 const CLAIM_WINDOW_MS = 60_000;
 
-// How many later sends of the same words a waiting receipt remembers. More than that leave it in doubt.
-const MAX_AGAIN = 32;
+// How many other sends of the same words an input remembers. More than that leave it in doubt.
+const MAX_OTHERS = 32;
 
-/** Whether step reads like input, wherever it stands in the transcript. */
-function readsLike(input: QueuedInput, step: NativeStep): boolean {
-  const text = seenText(input.text);
-  return !step.client_msg_id && step.status === "DONE" && Number.isSafeInteger(step.step_index) && !isTruncatedStep(step) &&
-    !!text && seenText(step.content) === text && mediaImages(step).length === input.images.length;
+interface Sent extends OtherSend { input?: QueuedInput }
+
+/** What a message says: its text, or its photos when it has none. "" says nothing. */
+function wordsOf(text: unknown, images: readonly { mime: string; data: string }[]): string {
+  return seenText(text) || images.length && digest(JSON.stringify(images.map(({ mime, data }) => imageDigest(mime, data)))) || "";
 }
 
-interface Send { at: number; input?: QueuedInput }
-
-const sameWords = (input: QueuedInput) => `${input.images.length}:${seenText(input.text)}`;
-
-/** Every time the words of a written input were sent, oldest first: by it and by every later message, from the queue or
- *  not (Dispatch.again). A step that records one of these sends cannot prove another. */
-function sendsByWords(state: State): Map<string, Send[]> {
-  const groups = new Map<string, Send[]>();
-  const written = state.inputs.filter(input => input.dispatch);
-  for (const input of written) {
-    const key = sameWords(input);
-    groups.set(key, [...groups.get(key) ?? [], { at: input.dispatch!.at, input }]);
+/** input and the other sends that a step can record in its stead, less than a minute apart one by one, oldest first. A
+ *  step without a photo can also be the record of a message with one, not the other way round. */
+function sendsNear(input: QueuedInput, state: State): Sent[] {
+  const { at, others = [] } = input.dispatch!, words = wordsOf(input.text, input.images);
+  const sends: Sent[] = [{ at, images: input.images.length, input }, ...others];
+  // A queue that an older version wrote has no list.
+  for (const { dispatch, text, images } of state.inputs) {
+    if (dispatch && dispatch !== input.dispatch && !others.some(other => other.at === dispatch.at) && wordsOf(text, images) === words) {
+      sends.push({ at: dispatch.at, images: images.length });
+    }
   }
-  for (const input of written) {
-    const sends = groups.get(sameWords(input))!;
-    for (const at of input.dispatch!.again ?? []) if (!sends.some(send => send.at === at)) sends.push({ at });
-  }
-  for (const sends of groups.values()) sends.sort((a, b) => a.at - b.at);
-  return groups;
-}
-
-/** Sends less than a window apart: a step can be the record of any of them, so only their number decides. */
-function clusters(sends: readonly Send[]): Send[][] {
-  const out: Send[][] = [];
-  for (const send of sends) {
-    const last = out.at(-1), before = last?.at(-1);
-    if (last && before && !(Math.floor(send.at / 1_000) * 1_000 > before.at + CLAIM_WINDOW_MS)) last.push(send);
-    else out.push([send]);
-  }
-  return out;
+  const same = sends.filter(send => !input.images.length || send.images === input.images.length).sort((a, b) => a.at - b.at);
+  const own = same.findIndex(send => send.input);
+  let from = own, to = own + 1;
+  const apart = (a: Sent, b: Sent) => Math.floor(b.at / 1_000) * 1_000 > a.at + CLAIM_WINDOW_MS;
+  while (from > 0 && !apart(same[from - 1]!, same[from]!)) from--;
+  while (to < same.length && !apart(same[to - 1]!, same[to]!)) to++;
+  return same.slice(from, to);
 }
 
 /** The steps that record written inputs, by content and time. A place in the transcript can shift, and Antigravity can
  *  use a step number again, so neither keeps an input unconfirmed. Sends of the same words within a minute take one step
  *  each, in order. When there are more or fewer steps than sends, nobody can say which is which: no claim. */
-function claimSteps(state: State, steps: readonly NativeStep[], groups: Map<string, Send[]>, owned: (step: NativeStep, ordinal: number) => boolean) {
-  const claims = new Map<NativeStep, QueuedInput>();
-  const open = [...groups.values()].flatMap(clusters).filter(sends => sends.some(send => send.input) &&
-    sends.every(send => (send.input?.dispatch?.again?.length ?? 0) < MAX_AGAIN));
+function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: NativeStep, ordinal: number) => boolean) {
+  const claims = new Map<NativeStep, QueuedInput>(), contested = new Set<NativeStep>();
+  const open = state.inputs.flatMap(input => {
+    if (!input.dispatch || !seenText(input.text) && !input.images.length || (input.dispatch.others?.length ?? 0) >= MAX_OTHERS) return [];
+    return [{ input, sends: sendsNear(input, state) }];
+  });
   if (!open.length) return claims;
+  const from = Math.min(...open.map(({ sends }) => sends[0]!.at)), until = Math.max(...open.map(({ sends }) => sends.at(-1)!.at)) + CLAIM_WINDOW_MS;
   const dated: { step: NativeStep; ordinal: number; created: number }[] = [];
-  const from = Math.min(...open.map(sends => sends[0]!.at)), until = Math.max(...open.map(sends => sends.at(-1)!.at)) + CLAIM_WINDOW_MS;
   let ordinal = 0;
   for (const step of steps) {
     if (!explicitInput(step)) continue;
@@ -417,25 +409,35 @@ function claimSteps(state: State, steps: readonly NativeStep[], groups: Map<stri
     const created = Date.parse(step.created_at!);
     if (atOrAfter(created, from) && created <= until) dated.push({ step, ordinal, created });
   }
-  const records = (send: Send, created: number) => atOrAfter(created, send.at) && created <= send.at + CLAIM_WINDOW_MS;
-  for (const sends of open) {
-    const like = sends.find(send => send.input)!.input!;
-    const found = dated.filter(({ step, ordinal, created }) =>
-      sends.some(send => records(send, created)) && readsLike(like, step));
+  const records = (send: Sent, created: number) => atOrAfter(created, send.at) && created <= send.at + CLAIM_WINDOW_MS;
+  for (const { input, sends } of open) {
+    const text = seenText(input.text), images = input.images.length;
+    const found = dated.filter(({ step, created }) => sends.some(send => records(send, created)) && !step.client_msg_id &&
+      step.status === "DONE" && Number.isSafeInteger(step.step_index) && !isTruncatedStep(step) && seenText(step.content) === text &&
+      (!images || mediaImages(step).length === images));
     if (found.length !== sends.length || !found.every(({ created }, i) => records(sends[i]!, created))) continue;
-    found.forEach(({ step, ordinal }, i) => {
-      if (sends[i]!.input && !owned(step, ordinal)) claims.set(step, sends[i]!.input!);
-    });
+    const { step, ordinal } = found[sends.findIndex(send => send.input)]!;
+    if (mediaImages(step).length !== images || owned(step, ordinal)) continue;
+    if (claims.has(step)) contested.add(step);
+    claims.set(step, input);
   }
+  for (const step of contested) claims.delete(step);
   return claims;
 }
 
-/** Whether step may confirm input by its place: not when the same words were sent again before the step was dated, nor
- *  within a minute of input. The step can then record that other send. */
-function ownPlace(input: QueuedInput, step: NativeStep, groups: Map<string, Send[]>): boolean {
-  const sends = groups.get(sameWords(input)) ?? [], created = Date.parse(step.created_at!);
-  return clusters(sends).some(near => near.length === 1 && near[0]!.input === input) &&
-    !sends.some(send => send.at > input.dispatch!.at && atOrAfter(created, send.at));
+/** Whether step may confirm input by its place. It may when no other send of the same words can have left it: none within
+ *  a minute, and none after input and before the step was dated. It also may when there is a step for every send since,
+ *  however late Antigravity took them: then the order tells which is which. */
+function ownPlace(input: QueuedInput, step: NativeStep, state: State, steps: readonly NativeStep[]): boolean {
+  const created = Date.parse(step.created_at!), { at, others = [] } = input.dispatch!, near = sendsNear(input, state);
+  const later = others.filter(other => other.at > at && !near.some(send => send.at === other.at));
+  if (near.length === 1 && !later.some(other => atOrAfter(created, other.at))) return true;
+  if (others.length >= MAX_OTHERS) return false;
+  const sends = [...near, ...later], text = seenText(input.text);
+  const found = steps.filter(other => explicitInput(other) && atOrAfter(Date.parse(other.created_at!), near[0]!.at) && seenText(other.content) === text &&
+    (!!text || mediaImages(other).length === input.images.length));
+  return found.length === sends.length && found.indexOf(step) === near.findIndex(send => send.input) &&
+    found.every((other, i) => atOrAfter(Date.parse(other.created_at!), sends[i]!.at));
 }
 
 function hasTruncatedField(step: NativeStep): boolean {
@@ -560,7 +562,8 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     write: (id, json) => file.write(id, json, true),
     validMarker: d => Number.isSafeInteger(d?.ordinal) && d.ordinal > 0 &&
       Number.isSafeInteger(d.after) && Number.isSafeInteger(d.at) && d.at > 0 &&
-      (d.again === undefined || Array.isArray(d.again) && d.again.length <= MAX_AGAIN && d.again.every(at => Number.isSafeInteger(at) && at > 0)),
+      (d.others === undefined || Array.isArray(d.others) && d.others.length <= MAX_OTHERS &&
+        d.others.every(other => Number.isSafeInteger(other?.at) && other.at > 0 && Number.isSafeInteger(other.images) && other.images >= 0)),
     validEcho: echo => Number.isSafeInteger(echo?.ordinal) && echo.ordinal > 0 &&
       typeof echo.digest === "string" && ECHO_DIGEST_RE.test(echo.digest) &&
       (echo.digests === undefined || Array.isArray(echo.digests) && echo.digests.length <= MAX_EXTRA_DIGESTS &&
@@ -572,10 +575,24 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
   });
   const checked = new WeakMap<State, CheckedEntry>();
   const ordinalIndex = new WeakMap<State, Map<number, Receipt<Echo>>>();
-  // The words of a written input without a receipt go out once more: a step that reads like it can now be the other one.
-  function sentAgain(rawId: string, words: string, at: number, by?: QueuedInput) {
-    const markers = new Map((journal.state(rawId)?.inputs ?? []).flatMap(input => input !== by && input.dispatch && sameWords(input) === words
-      ? [[input, { ...input.dispatch, again: [...input.dispatch.again ?? [], at].slice(0, MAX_AGAIN) }] as const] : []));
+  // What went out in the last minute, for the next input with the same words.
+  let lately: (OtherSend & { rawId: string; words: string })[] = [];
+  // A message goes out. A step that reads like it can now be the record of any send of the same words.
+  function noteSend(rawId: string, text: unknown, images: readonly { mime: string; data: string }[], at: number, input?: QueuedInput) {
+    const words = wordsOf(text, images), send = { at, images: images.length };
+    if (!words) return;
+    const markers = new Map<QueuedInput, Dispatch>();
+    const add = (to: QueuedInput, others: OtherSend[]) => {
+      if (others.length) markers.set(to, { ...to.dispatch!, others: [...to.dispatch!.others ?? [], ...others].slice(0, MAX_OTHERS) });
+    };
+    for (const other of journal.state(rawId)?.inputs ?? []) {
+      if (other !== input && other.dispatch && wordsOf(other.text, other.images) === words) add(other, [send]);
+    }
+    lately = lately.filter(sent => at - sent.at <= CLAIM_WINDOW_MS + 1_000);
+    if (input?.dispatch) {
+      add(input, lately.filter(sent => sent.rawId === rawId && sent.words === words).map(({ at, images }) => ({ at, images })));
+    }
+    lately.push({ ...send, rawId, words });
     // It holds in memory also when the write fails, and must not hold back the message that goes out.
     if (markers.size) try { journal.remark(rawId, markers); } catch {}
   }
@@ -1316,7 +1333,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       const echo = receiptsByOrd.get(at)?.echo;
       return !!echo && hasEchoDigest(echo, echoDigest(step.native_step_index ?? step.step_index, cleanUserText(step.content), step.created_at));
     };
-    const sends = sendsByWords(state), claims = claimSteps(state, steps, sends, owned), claimed = new Set(claims.values());
+    const claims = claimSteps(state, steps, owned), claimed = new Set(claims.values());
     for (const step of steps) {
       if (!explicitInput(step)) continue;
       ordinal++;
@@ -1329,7 +1346,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
 
       const claim = claims.get(step), at = byOrdinal.get(ordinal), placed = at && !claimed.has(at) ? at : undefined;
       const input = step.client_msg_id ? byId.get(step.client_msg_id) : claim ??
-        (placed && !owned(step, ordinal) && ownPlace(placed, step, sends) ? placed : undefined);
+        (placed && !owned(step, ordinal) && ownPlace(placed, step, state, steps) ? placed : undefined);
       // The step in its place records another message.
       if (!input && placed && !step.client_msg_id && !confirmed.has(placed)) observed.set(placed, { step, reason: "mismatch" });
       current = undefined;
@@ -1874,11 +1891,11 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     dispatch(rawId: string, input: QueuedInput, ordinal: number, after: number) {
       const at = Date.now();
       journal.dispatch(rawId, input, { ordinal, after, at });
-      sentAgain(rawId, sameWords(input), at, input);
+      noteSend(rawId, input.text, input.images, at, input);
     },
     /** A message goes out directly, not from the queue. */
-    sentDirectly(rawId: string, text: string, images: number) {
-      sentAgain(rawId, `${images}:${seenText(text)}`, Date.now());
+    sentDirectly(rawId: string, text: string, images: readonly { mime: string; data: string }[]) {
+      noteSend(rawId, text, images, Date.now());
     },
     contains: (rawId: string, input: QueuedInput) => journal.state(rawId)?.inputs.includes(input),
     hasDispatch: (rawId: string) => journal.state(rawId)?.inputs.some(input => input.dispatch),

@@ -900,7 +900,7 @@ func TestConversationPatrolLeavesAnUnconfirmedMessageAlone(t *testing.T) {
 	if _, blocked := patrol.Status("in-doubt"); blocked != "" || len(src.sendNowCnt) != 0 {
 		t.Errorf("in-doubt: blocked = %q, sent = %v", blocked, src.sendNowCnt)
 	}
-	if _, blocked := patrol.Status("one-waits"); blocked != "in_doubt_delivery" {
+	if _, blocked := patrol.Status("one-waits"); blocked != "unsafe_runtime_queue_stuck" {
 		t.Errorf("one-waits: blocked = %q", blocked)
 	}
 }

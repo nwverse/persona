@@ -242,7 +242,7 @@ func ClassifyRecoverySafetyAt(snap ConversationPatrolSnapshot, now time.Time) Re
 		return RecoverySafety{reason: "relay_state_unknown"}
 	case snap.isInboxOrGuest:
 		return RecoverySafety{reason: "inbox_or_guest_conversation"}
-	case snap.hasInDoubt || len(waiting) > 0 && row.Hierarchy != nil && len(row.Hierarchy.QueuedUnconfirmed) > 0:
+	case snap.hasInDoubt:
 		return RecoverySafety{reason: "in_doubt_delivery"}
 	case snap.hasUnsafeQueueItem:
 		return RecoverySafety{reason: "unsafe_queue_item"}

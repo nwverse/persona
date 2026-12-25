@@ -1669,12 +1669,13 @@ An explicit native user input with a matching client ID clears the marker and pa
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized
 text without the characters nobody sees (zero-width spaces and joiners, which Antigravity leaves out), as many photos,
 and a timestamp from the second of the write to a minute later. Its ordinal and step number do not count: both can
-shift. The same words sent again, from the queue or directly, are noted beside the message that still waits for its
-receipt (`again`), so a lost message is never confirmed by a later one. Sends of the same words less than a minute apart
-take one input each, in the order they were written; with more or fewer inputs than sends none is recognized. An input
-at the expected ordinal, after the saved step, at or after dispatch, is still accepted, also for a photo without a
-caption, unless the same words went out again by then. Each photo requires the same media type and exact bytes from the
-native export or a readable local file.
+shift. Each message that waits for its receipt remembers every other send of the same words, from the queue or directly:
+all later ones, and those of the minute before (`others`). So a lost message is never confirmed by the record of another
+send. Sends less than a minute apart take one input each, in the order they were written; with more or fewer inputs than
+sends none is recognized. A message without words goes by its photos. An input at the expected ordinal, after the saved
+step, at or after dispatch, is still accepted when no other send of the same words can have left it, or when there is an
+input for every send. Each photo requires the same media type and exact bytes from the native export or a readable
+local file.
 The hub and the node do not wait for an unconfirmed message (`proto.WaitingQueued`): supervision, relays and messages
 from other Agents go in past it, and the conversation patrol does not take it for a stuck queue. It still counts as
 queued where the hub archives, compacts, continues or switches a conversation by itself, and where it settles or
