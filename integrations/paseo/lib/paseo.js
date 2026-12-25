@@ -40,7 +40,8 @@ export class PaseoError extends Error {
 }
 
 /**
- * A connection to the daemon of a Paseo home that keeps itself up. Events: 'connected' (serverInfo) after each hello,
+ * A connection to the daemon of a Paseo home that keeps itself up. Events: 'connected' (serverInfo, and the process that
+ * Paseo's agents run below) after each hello,
  * 'disconnected' (reason) when it ends; while disconnected, requests fail at once.
  */
 export class PaseoClient extends EventEmitter {
@@ -83,7 +84,7 @@ export class PaseoClient extends EventEmitter {
 
   stop() {
     this.stopped = true
-    this.epoch++
+    this.epoch++ // a connection on its way is not taken
     this.lastError = ''
     clearTimeout(this.retryTimer)
     this.clearTimers?.()
@@ -108,10 +109,10 @@ export class PaseoClient extends EventEmitter {
     try {
       ws = await this.dial({ ...to, path: '/ws', timeoutMs: 10_000 })
     } catch (err) {
-      if (this.stopped || gen !== this.epoch) return
+      if (gen !== this.epoch) return
       return this.again(`Paseo at ${owner?.socketPath ?? listen}: ${err.message}`, running)
     }
-    if (this.stopped || gen !== this.epoch) {
+    if (gen !== this.epoch) {
       ws.close(1000, 'bye')
       return
     }
@@ -133,19 +134,16 @@ export class PaseoClient extends EventEmitter {
       const what = `${code}${reason ? ` ${reason}` : ''}`
       this.drop(new PaseoError('Paseo 的连接断了', 'disconnected'))
       if (was) this.emit('disconnected', what)
-      if (code === 4401 || code === 4003) this.lastError ||= `Paseo refused the connection (${code} ${reason})`
-      const refused = code === 4401 || code === 4003 || code === 4002
+      const refused = code === 4401 || code === 4003
+      if (refused) this.lastError ||= `Paseo refused the connection (${code} ${reason})`
       // Who ended it: the bridge (no answer to its pings, no server_info, its setup failed, a frame it refused), Paseo
       // (its close frame), or nobody said: a socket that ended without a close frame (1006) dropped, as when Paseo is
       // killed.
       const ended = ws.local ? `the bridge closed the connection (${what})`
         : code === 1006 ? 'the connection to Paseo dropped (1006)' : `Paseo closed the connection (${what})`
-      this.again(this.lastError || ended, !refused && daemonTarget(this.home).running)
+      this.again(this.lastError || ended, !refused && code !== 4002 && daemonTarget(this.home).running)
     }
-    if (ws.closed) {
-      onClose(ws.code ?? 1006, ws.reason ?? '')
-      return
-    }
+    if (ws.closed) return onClose(ws.code, ws.reason)
     this.clearTimers = clearTimers
     pinger = setInterval(() => {
       if (this.ws !== ws) {
@@ -185,10 +183,9 @@ export class PaseoClient extends EventEmitter {
         if (inner.type === 'status' && inner.payload?.status === 'server_info') {
           clearTimeout(helloTimer)
           this.serverInfo = inner.payload
-          this.daemonPid = pid // the process its agents run below
           this.retry = this.retryMin
           this.lastError = ''
-          this.emit('connected', this.serverInfo)
+          this.emit('connected', this.serverInfo, pid)
         }
         return
       }
