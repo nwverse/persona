@@ -125,7 +125,7 @@ func (c *Component) writeExhaustedNotice(ctx context.Context, machine, sid strin
 	if !c.replyInputCurrent(writeCtx, machine, sid, owner) {
 		return
 	}
-	if _, err := c.host.AppendFeedOnce(writeCtx, id, sid, assistantwire.FeedNotice, "", assistantwire.FeedNoticeBody{
+	if _, err := c.host.AppendFeedOnce(writeCtx, id, sid, assistantwire.FeedNotice, owner.ID, assistantwire.FeedNoticeBody{
 		Text:                text,
 		EmptyNudgeExhausted: true,
 		OwnerItemID:         assistantwire.ConversationItemID(owner.ID),

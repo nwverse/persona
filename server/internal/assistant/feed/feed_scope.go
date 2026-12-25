@@ -112,8 +112,8 @@ func ExtensionFeed[P any](s *Component, ctx context.Context, items []assistantwi
 		return b.EmptyNudgeExhausted
 	}
 	aboutTodo := func(it assistantwire.FeedItem) bool {
-		// An exhaustion notice carries the owner item id in its body and, for older hubs, may still have it in Ref;
-		// it is the conversation's own notice, never a to-do reference.
+		// An exhaustion notice carries the owner item id in its body and Ref for older web clients; it is the
+		// conversation's own notice, never a to-do reference.
 		return slices.Contains(todoFeedKinds, it.Kind) ||
 			it.Kind == feedNotice && it.Ref != "" && !emptyNudgeNotice(it)
 	}

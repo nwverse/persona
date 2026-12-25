@@ -435,9 +435,9 @@ func TestRecoverStopsOnErrorAfterANudge(t *testing.T) {
 	}
 }
 
-// The exhaustion notice must not carry the owner id in Ref: extension feed filtering treats a non-empty notice Ref
-// as a to-do id and hides the line. The owner id travels in the body instead (#34938 review).
-func TestWriteExhaustedNoticeKeepsOwnerOutOfRef(t *testing.T) {
+// The exhaustion notice keeps the owner id in Ref for older web readers and also carries it in the body for new
+// readers. Extension filtering exempts the exhaustion marker so Ref is not interpreted as a to-do id (#34938 review).
+func TestWriteExhaustedNoticeKeepsOwnerIDInRefAndBody(t *testing.T) {
 	const machine, sid = "server", "main-chat"
 	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "go", ClientMsgID: "app-1"}
 	tool := proto.Item{ID: "t2#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tool", ToolName: "Bash"}
@@ -456,8 +456,8 @@ func TestWriteExhaustedNoticeKeepsOwnerOutOfRef(t *testing.T) {
 	if len(h.feed) != 1 {
 		t.Fatalf("notices = %d, want 1", len(h.feed))
 	}
-	if h.refs[0] != "" {
-		t.Fatalf("notice ref = %q, want empty (owner id must not look like a to-do id)", h.refs[0])
+	if h.refs[0] != owner.ID {
+		t.Fatalf("notice ref = %q, want %q for older web readers", h.refs[0], owner.ID)
 	}
 	var body struct {
 		EmptyNudgeExhausted bool   `json:"empty_nudge_exhausted"`

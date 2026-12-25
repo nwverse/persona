@@ -1137,11 +1137,27 @@ describe("empty-turn auto nudge exhaustion anchor", () => {
     expect(retryEmptyAllowed(owner, "seg:u6#0", owners, [owner, nudge1, nudge2])).toBe(true);
   });
 
-  it("reads the owner id from the notice body and still understands legacy Ref notices", () => {
+  it("reads Ref-only, body-only, and dual-written owner ids", () => {
     const feed = [
-      { kind: "notice", body: { empty_nudge_exhausted: true, owner_item_id: "u-body#0" } },
-      { kind: "notice", ref: "u-ref#0", body: { empty_nudge_exhausted: true } },
+      { kind: "notice", ref: "u-ref-only#0", body: { empty_nudge_exhausted: true } },
+      { kind: "notice", body: { empty_nudge_exhausted: true, owner_item_id: "u-body-only#0" } },
+      { kind: "notice", ref: "u-both#0", body: { empty_nudge_exhausted: true, owner_item_id: "u-both-body#0" } },
     ];
-    expect([...exhaustedEmptyOwnerIds(feed)].sort()).toEqual(["u-body#0", "u-ref#0"]);
+    expect([...exhaustedEmptyOwnerIds(feed)].sort()).toEqual([
+      "u-body-only#0",
+      "u-both-body#0",
+      "u-ref-only#0",
+    ]);
+  });
+
+  it("keeps the anchor available to a pre-change reader that only reads ref", () => {
+    const feed = [{ kind: "notice", ref: "u1#0", body: { empty_nudge_exhausted: true } }];
+    const legacyIds = new Set(
+      feed
+        .filter((item) => item.kind === "notice" && item.body?.empty_nudge_exhausted === true)
+        .flatMap((item) => item.ref ? [item.ref] : []),
+    );
+    expect(legacyIds.has("u1#0")).toBe(true);
+    expect(exhaustedEmptyOwnerIds(feed).has("u1#0")).toBe(true);
   });
 });
