@@ -63,6 +63,89 @@ func (s *okrStore) latestManualRequestForBoard(ctx context.Context, direction, t
 	return &latest
 }
 
+// collectionCoverageReport is the explicit, reviewable completeness verdict
+// for one authorized population. Population coverage is measured against the
+// manifest fixed at authorization; input verification stays declared-only
+// because the hub cannot observe node-side file reads. It therefore never
+// reports an unconditional "complete" for the source boundary.
+type collectionCoverageReport struct {
+	CycleID           string   `json:"cycle_id"`
+	Status            string   `json:"status"`
+	PopulationTotal   int      `json:"population_total"`
+	MeasuredSeries    int      `json:"measured_series"`
+	MissingSeries     []string `json:"missing_series,omitempty"`
+	EvidenceCount     int      `json:"evidence_count"`
+	InputVerification string   `json:"input_verification"`
+	InputsComplete    bool     `json:"inputs_complete"`
+	ContractDigest    string   `json:"contract_digest,omitempty"`
+	PopulationDigest  string   `json:"population_digest,omitempty"`
+}
+
+// collectionCoverage reads the retained per-run source evidence for a cycle and
+// compares the measured series union with the binding's population manifest.
+func (s *okrStore) collectionCoverage(ctx context.Context, b collectionBinding, cycleID string) (collectionCoverageReport, error) {
+	report := collectionCoverageReport{
+		CycleID:           cycleID,
+		Status:            collectionCoverageUnverified,
+		InputVerification: collectionInputDeclaredOnly,
+		InputsComplete:    false,
+	}
+	if b.Proof == (collectionSourceProof{}) || b.Proof.CycleID != cycleID {
+		return report, nil
+	}
+	manifest, err := b.Proof.populationManifest()
+	if err != nil {
+		return report, err
+	}
+	report.ContractDigest = b.Proof.ContractDigest
+	report.PopulationDigest = b.Proof.PopulationDigest
+	report.PopulationTotal = len(manifest)
+	measured := make(map[string]bool, len(manifest))
+	records, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc,
+		okrSourceEvidencePrefix(b.Direction, b.Tenure, cycleID),
+		okrPrefixEnd(okrSourceEvidencePrefix(b.Direction, b.Tenure, cycleID)))
+	if err != nil {
+		return report, err
+	}
+	for i := range records {
+		evidence, decodeErr := okrDecode[collectionSourceEvidence](&records[i])
+		if decodeErr != nil {
+			return report, decodeErr
+		}
+		if evidence.CycleID != cycleID {
+			continue
+		}
+		// Evidence belongs to the population manifest and contract that was
+		// active when its run committed. After a definition/contract change and
+		// re-authorization, an old run must not satisfy the new manifest.
+		if evidence.ContractDigest != b.Proof.ContractDigest ||
+			evidence.PopulationDigest != b.Proof.PopulationDigest {
+			continue
+		}
+		report.EvidenceCount++
+		for _, series := range evidence.Series {
+			measured[series] = true
+		}
+	}
+	measuredInManifest := 0
+	for _, item := range manifest {
+		if measured[item.SeriesID] {
+			measuredInManifest++
+			continue
+		}
+		report.MissingSeries = append(report.MissingSeries, item.SeriesID)
+	}
+	// Count only manifest series so a stale or out-of-population evidence
+	// series can never make MeasuredSeries exceed PopulationTotal.
+	report.MeasuredSeries = measuredInManifest
+	if report.PopulationTotal > 0 && len(report.MissingSeries) == 0 {
+		report.Status = collectionCoverageComplete
+	} else if report.EvidenceCount > 0 {
+		report.Status = collectionCoveragePartial
+	}
+	return report, nil
+}
+
 // Reading the board never creates, repairs or starts a task. A missing
 // scheduler must not make the historical measurement ledger unreadable.
 func (s *okrStore) boardCollection(ctx context.Context, board okrwire.Board, ptr okrActivePointer) *okrwire.CollectionBindingView {
@@ -98,6 +181,13 @@ func (s *okrStore) boardCollection(ctx context.Context, board okrwire.Board, ptr
 	}
 	live, err := s.checkCollectionOwner(ctx, binding, true)
 	if err != nil {
+		return view
+	}
+	// A missing or stale source proof means the binding's review scope no
+	// longer matches the live cycle; the scheduler must not present it as live
+	// until the owner re-authorizes the fixed rules and population manifest.
+	if err := binding.Proof.verify(*board.Cycle); err != nil {
+		view.State = okrwire.BindingUnavailable
 		return view
 	}
 

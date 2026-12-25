@@ -1,27 +1,26 @@
-//go:build !node_shard || node_assistant
-
-package node
+package assistant
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
 func TestAssistantProfileUsesValidSourceAfterReadFailure(t *testing.T) {
-	f := cliProfileTest(t)
-	n := f.n
-	n.home = os.Getenv("HOME")
-	source := filepath.Join(n.home, ".claude")
+	home := t.TempDir()
+	source := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(source, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(source, "settings.json"), []byte("not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	alternate := filepath.Join(n.home, "channel")
+	alternate := filepath.Join(home, "channel")
 	if err := os.MkdirAll(alternate, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -29,9 +28,9 @@ func TestAssistantProfileUsesValidSourceAfterReadFailure(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(alternate, "settings.json"), settings, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.claudeStartDir.Store(&alternate)
-	profile := filepath.Join(n.dir, "profiles", "other")
-	if err := n.prepareAssistantProfile(profile); err != nil {
+	var mu sync.Mutex
+	profile := filepath.Join(t.TempDir(), "profiles", "other")
+	if err := PrepareProfile(&mu, profile, source, source, []string{source, alternate}, nil, nil, nil); err != nil {
 		t.Fatalf("a later valid source was blocked by an earlier read failure: %v", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(profile, "settings.json"))
@@ -42,49 +41,47 @@ func TestAssistantProfileUsesValidSourceAfterReadFailure(t *testing.T) {
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	if groups := taggedAssistantBypassGroups(got); len(groups) != 1 {
+	if groups := taggedBypassGroups(got); len(groups) != 1 {
 		t.Fatalf("later valid source was not seeded: %s", raw)
 	}
 }
 
 func TestAssistantProfileIgnoresUnrelatedSourceReadFailure(t *testing.T) {
-	f := cliProfileTest(t)
-	n := f.n
-	n.home = os.Getenv("HOME")
-	source := filepath.Join(n.home, ".claude")
+	home := t.TempDir()
+	source := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(source, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(source, "settings.json"), []byte(`{"hooks":{}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	unrelated := filepath.Join(n.home, "some-project-claude")
+	unrelated := filepath.Join(home, "some-project-claude")
 	if err := os.MkdirAll(unrelated, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(unrelated, "settings.json"), []byte(`{"hooks": {,}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.claudeStartDir.Store(&unrelated)
-	const id = "a5500000-0000-4000-8000-000000000590"
-	p, err := n.spawnClaude(id, t.TempDir(), "claude", false, false, cliExec())
-	if err != nil {
+	var mu sync.Mutex
+	var logBuf bytes.Buffer
+	logf := func(format string, args ...any) {
+		fmt.Fprintf(&logBuf, format+"\n", args...)
+	}
+	profile := filepath.Join(t.TempDir(), "profiles", "claude")
+	if err := PrepareProfile(&mu, profile, source, source, []string{source, unrelated}, nil, nil, logf); err != nil {
 		t.Fatalf("an unrelated broken source without any opt-in blocked a new profile: %v", err)
 	}
-	defer p.stop()
-	if _, err := os.Stat(filepath.Join(n.dir, "profiles", "claude", "settings.json")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(profile, "settings.json")); !os.IsNotExist(err) {
 		t.Fatalf("a source without an opt-in produced settings: %v", err)
 	}
-	if got := f.log.String(); !strings.Contains(got, unrelated) {
+	if got := logBuf.String(); !strings.Contains(got, unrelated) {
 		t.Fatalf("the ignored source error was not observable in the node log: %q", got)
 	}
 }
 
 func TestAssistantProfileRetriesSourceReadFailure(t *testing.T) {
-	f := cliProfileTest(t)
-	n := f.n
-	n.home = os.Getenv("HOME")
-	source := filepath.Join(n.home, ".claude")
+	home := t.TempDir()
+	source := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(source, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -92,9 +89,9 @@ func TestAssistantProfileRetriesSourceReadFailure(t *testing.T) {
 	if err := os.WriteFile(path, []byte("not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	profile := filepath.Join(n.dir, "profiles", "claude")
-	const id = "a5500000-0000-4000-8000-000000000564"
-	if _, err := n.spawnClaude(id, t.TempDir(), "claude", false, false, cliExec()); err == nil {
+	var mu sync.Mutex
+	profile := filepath.Join(t.TempDir(), "profiles", "claude")
+	if err := PrepareProfile(&mu, profile, source, source, []string{source}, nil, nil, nil); err == nil {
 		t.Fatal("an unreadable source policy did not abort the first start")
 	}
 	if _, err := os.Stat(profile); !os.IsNotExist(err) {
@@ -104,11 +101,9 @@ func TestAssistantProfileRetriesSourceReadFailure(t *testing.T) {
 	if err := os.WriteFile(path, settings, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p, err := n.spawnClaude(id, t.TempDir(), "claude", false, false, cliExec())
-	if err != nil {
+	if err := PrepareProfile(&mu, profile, source, source, []string{source}, nil, nil, nil); err != nil {
 		t.Fatalf("second start did not retry after the source became readable: %v", err)
 	}
-	defer p.stop()
 	if _, err := os.Stat(filepath.Join(profile, "settings.json")); err != nil {
 		t.Fatalf("second start has no seeded settings: %v", err)
 	}

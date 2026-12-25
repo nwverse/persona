@@ -160,3 +160,40 @@ func TestEvaluateHubToolWritableRoots(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateHubToolRelativeWritableRoots(t *testing.T) {
+	relDocs := &proto.BoundaryConstraints{WritableRoots: []string{"docs"}}
+	relDot := &proto.BoundaryConstraints{WritableRoots: []string{"."}}
+
+	// Relative writable_roots resolve against an absolute session cwd.
+	for _, tc := range []struct {
+		name       string
+		bc         *proto.BoundaryConstraints
+		home       string
+		sessionCwd string
+		dest       string
+		wantDenied bool
+	}{
+		{"posix inside relative docs", relDocs, "/home/alice", "/home/alice/repo", "/home/alice/repo/docs/out.md", false},
+		{"posix exact relative docs", relDocs, "/home/alice", "/home/alice/repo", "/home/alice/repo/docs", false},
+		{"posix tilde dest inside relative docs", relDocs, "/home/alice", "/home/alice/repo", "~/repo/docs/out.md", false},
+		{"posix prefix trap denied", relDocs, "/home/alice", "/home/alice/repo", "/home/alice/repo/docs-other/out.md", true},
+		{"posix outside dir denied", relDocs, "/home/alice", "/home/alice/repo", "/home/alice/repo/src/main.go", true},
+		{"posix traversal denied", relDocs, "/home/alice", "/home/alice/repo", "/home/alice/repo/docs/../src/main.go", true},
+		{"posix dot root allows inside cwd", relDot, "/home/alice", "/home/alice/repo", "/home/alice/repo/README.md", false},
+		{"posix dot root denies sibling", relDot, "/home/alice", "/home/alice/repo", "/home/alice/other/README.md", true},
+		{"missing session cwd fails closed", relDocs, "/home/alice", "", "/home/alice/repo/docs/out.md", true},
+		{"relative session cwd fails closed", relDocs, "/home/alice", "repo", "/home/alice/repo/docs/out.md", true},
+		{"traversal in session cwd fails closed", relDocs, "/home/alice", "/home/alice/../outside", "/home/outside/docs/out.md", true},
+		{"windows inside relative docs", relDocs, `C:\Users\alice`, `C:\Users\alice\repo`, `C:\Users\alice\repo\docs\out.md`, false},
+		{"windows outside relative docs", relDocs, `C:\Users\alice`, `C:\Users\alice\repo`, `C:\Users\alice\repo\src\out.md`, true},
+	} {
+		args, _ := json.Marshal(map[string]any{
+			"direction": "fetch", "machine": "other", "path": "/remote/a.md", "dest": tc.dest,
+		})
+		denied, reason := gates.EvaluateHubToolWithContext(tc.bc, tc.home, tc.sessionCwd, "file_transfer", args, false, false, false)
+		if denied != tc.wantDenied {
+			t.Errorf("%s: denied=%v (%s), want %v", tc.name, denied, reason, tc.wantDenied)
+		}
+	}
+}

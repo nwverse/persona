@@ -3,6 +3,7 @@ package orca
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -29,6 +30,69 @@ func TestBookNoteClosedAndPersonaID(t *testing.T) {
 	closed := b.Closed(open, taken, now.Add(2*time.Hour))
 	if len(closed) != 1 || closed[0].Orca != "oc1" {
 		t.Fatalf("closed = %+v", closed)
+	}
+}
+
+// What a chat is listed as while Orca does not list it: a bot's Home Chat by the bot's name until somebody names it, the
+// one before a reset by its own title again, a chat of the bot's with no title of its own by its agent.
+func TestClosedChatNames(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	const space, folder = "folder:h", "/home/example/.orca/bots/bot"
+	home := Entry{Orca: "home-1", Agent: "claude", Cwd: folder, Space: space, SpaceName: "Помощник", Title: "Home", Bot: "Помощник", Home: true}
+	with := func(e Entry, change func(*Entry)) Entry { change(&e); return e }
+	for name, c := range map[string]struct {
+		steps func(b *Book)
+		want  map[string]string
+	}{
+		"the open Home Chat": {func(*Book) {}, map[string]string{"home-1": "Помощник"}},
+		"after a reset": {func(b *Book) {
+			b.Note(with(home, func(e *Entry) { e.Orca = "home-2" }), now)
+		}, map[string]string{"home-1": "Home", "home-2": "Помощник"}},
+		"another bot's Home Chat": {func(b *Book) {
+			b.Note(with(home, func(e *Entry) { e.Orca, e.Space, e.Bot = "home-3", "folder:c", "Ελεγκτής" }), now)
+		}, map[string]string{"home-1": "Помощник", "home-3": "Ελεγκτής"}},
+		"named in Orca": {func(b *Book) {
+			b.Note(with(home, func(e *Entry) { e.Title = "Operations" }), now)
+		}, map[string]string{"home-1": "Operations"}},
+		"named Home in Persona": {func(b *Book) {
+			b.Name("home-1", "Home")
+			b.Note(home, now) // Orca lists it again under the name it was given
+		}, map[string]string{"home-1": "Home"}},
+		"the bots not read yet": {func(b *Book) {
+			b.Note(with(home, func(e *Entry) { e.Bot, e.Home = "", false }), now)
+		}, map[string]string{"home-1": "Помощник"}},
+		"chats with no title": {func(b *Book) {
+			b.Note(with(home, func(e *Entry) { e.Orca, e.Title, e.Home = "run-1", "", false }), now)
+			b.Note(with(home, func(e *Entry) { e.Orca, e.Title, e.Home, e.Agent = "run-2", "помощник", false, "antigravity" }), now)
+			b.Note(Entry{Orca: "chat-1", Agent: "claude", Cwd: "/w/app", Space: "repo::/w/app"}, now)
+		}, map[string]string{"home-1": "Помощник", "run-1": "Claude Code", "run-2": "Antigravity", "chat-1": "app"}},
+	} {
+		b := OpenBook("")
+		b.Note(home, now)
+		c.steps(b)
+		got := map[string]string{}
+		for _, e := range b.Closed(nil, nil, now) {
+			got[e.Orca] = ClosedRow(e).Title
+		}
+		if !maps.Equal(got, c.want) {
+			t.Errorf("%s: %q, want %q", name, got, c.want)
+		}
+	}
+}
+
+// A closed chat's workspace has the name the book kept; an entry an earlier node wrote has its branch's or folder's.
+func TestClosedChatWorkspaceName(t *testing.T) {
+	for _, c := range []struct {
+		e    Entry
+		want string
+	}{
+		{Entry{Cwd: "/home/example/.orca/bots/bot-2", SpaceName: "Ελεγκτής"}, "Ελεγκτής"},
+		{Entry{Cwd: "/home/example/.orca/bots/bot-2"}, "bot-2"},
+		{Entry{Cwd: "/w/app", Branch: "refs/heads/feat"}, "feat"},
+	} {
+		if got := ClosedRow(c.e).SpaceName; got != c.want {
+			t.Errorf("%+v: %q, want %q", c.e, got, c.want)
+		}
 	}
 }
 
