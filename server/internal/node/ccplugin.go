@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
@@ -503,7 +504,7 @@ func (n *Node) ccPluginSend(ctx context.Context, c claudeProc, id, text string) 
 	if n.ccPlugins.session(id, c.pid) == nil && !n.ccPluginRejoined(ctx, c, id) {
 		return false, relayNoPlugin
 	}
-	idle := claudeBgStatus[c.Status] == proto.StatusIdle
+	idle := claude.MapBgStatus(c.Status) == proto.StatusIdle
 	working := c.Status == "busy" || c.Status == "waiting"
 	switch {
 	case idle:

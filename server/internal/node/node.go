@@ -35,6 +35,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -142,7 +144,7 @@ type Node struct {
 	// closeoutBriefs: what the manager said to tell each starting session of the closeout's form (closeout_start.go).
 	closeoutBriefs closeoutBriefs
 	// desktopSeen: when someone was found attending a session in Claude's desktop app (claudedesktop_unread.go).
-	desktopSeen desktopSeenStore
+	desktopSeen desktop.SeenStore
 
 	// boot: when this node and, when known, its computer started (zero in unit tests without node.New).
 	boot struct{ node, host time.Time }
@@ -468,16 +470,12 @@ type Node struct {
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
 	usageRetried map[string]time.Time
 
-	// Antigravity automatic compaction. Policy and account reservations each
-	// own their synchronization. agyIdleMu protects per-session tracking.
+	// Antigravity automatic compaction. Policy, account reservations, and per-session
+	// tracking each own their synchronization; pendingIxSessions stores immutable snapshots.
 	agyIdlePolicy     compactbeforeinput.AgyIdlePolicy
 	agyQuota          compactbeforeinput.AgyQuotaGate
-	agyIdleMu         sync.Mutex
-	agyIdleClock      func() time.Time // nil uses time.Now (tests override per-node)
-	agyIdleSessions   map[string]*agyIdleState
-	agyIdleInFlight   int
-	agyAttemptSeq     uint64
-	pendingIxSessions map[string]bool
+	agyIdle           agy.IdleCompactor
+	pendingIxSessions atomic.Pointer[map[string]bool]
 	// adoptedFailures: failures a handover carried here, resumed once this connection's session state is loaded.
 	adoptedFailures []adoptedFailure
 	// fallbacks: each conversation's last model switch that answered, and the hold on it (assistant_fallback_hold.go).
@@ -4798,12 +4796,9 @@ func claudeProbe(ctx context.Context) (version string, missing bool) {
 		cmd := loginShell(c, localClaudeVersionCommand())
 		killGroupOnCancel(cmd) // and does not wait on for a child that keeps the output open
 		return cmd.Output()
-	}, claudeProbeResult)
+	}, claude.ProbeResult)
 }
 
-func claudeProbeResult(out []byte, err error, timedOut bool) (string, bool) {
-	return nodekit.ClaudeProbeResult(out, err, timedOut, func(lines []string, exit127 bool) string { return nodekit.MissingFrom("claude", lines, exit127) })
-}
 func parseClaudeVersion(out string) string { return nodekit.ParseClaudeVersion(out) }
 
 func (n *Node) sessionBoundaryConstraints(id string) *proto.BoundaryConstraints {

@@ -623,7 +623,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			settings.BoolLock("visual_answers_lane2b", in.VisualAnswersLane2B, in.ExpectedVisualAnswersLane2B, v.on(featurechannel.FeatureVisualAnswersLane2B())),
 			settings.BoolLock("health_strength_atlas", in.HealthStrengthAtlas, in.ExpectedHealthStrengthAtlas, v.on(featurechannel.FeatureHealthStrengthAtlas())),
 			settings.BoolLock("worktree_build_cache", in.WorktreeBuildCache, in.ExpectedWorktreeBuildCache, v.on(featurechannel.FeatureWorktreeBuildCache())),
-			settings.BoolLock("sidebar_derived_nav", in.SidebarDerivedNav, in.ExpectedSidebarDerivedNav, v.on(featurechannel.FeatureSidebarDerivedNav()))); err != nil {
+			settings.BoolLock("sidebar_derived_nav", in.SidebarDerivedNav, in.ExpectedSidebarDerivedNav, settings.BoolOn(v.SidebarDerivedNav))); err != nil {
 			return err
 		}
 		if len(in.WorkspaceRulesPatch) > 0 {
@@ -730,12 +730,15 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.ExtensionInstructionsMode != nil {
 			v.ExtensionInstructionsMode = extInstrMode
 		}
-		settings.ApplyPermissionTierPatch(
+		if err := settings.ApplyPermissionTierPatch(
 			in.PermissionTierRaw != nil, in.OrchestrationPolicyRaw != nil,
 			in.PermissionTier, in.OrchestrationPolicy, in.DefaultPermissionMode,
+			in.ConfirmAutonomous,
 			&v.PermissionTier, &v.DefaultPermissionMode, &v.OrchestrationPolicy,
 			&v.AutoApproveReversibleSettings, &v.ParkWatchAutoApprove,
-		)
+		); err != nil {
+			return err
+		}
 		if in.MaxReworkRounds != nil {
 			n := *in.MaxReworkRounds
 			v.MaxReworkRounds = &n
@@ -1023,7 +1026,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.todoRevisionChanged()
 	}
 	strengthAtlasChanged := settings.BoolOn(beforeTodoSettings.HealthStrengthAtlas) != settings.BoolOn(saved.HealthStrengthAtlas)
-	sidebarDerivedNavChanged := saved.on(featurechannel.FeatureSidebarDerivedNav()) != beforeTodoSettings.on(featurechannel.FeatureSidebarDerivedNav())
+	sidebarDerivedNavChanged := settings.BoolOn(saved.SidebarDerivedNav) != settings.BoolOn(beforeTodoSettings.SidebarDerivedNav)
 	if notify || strengthAtlasChanged || retentionTouched || todoProjectionChanged || leadersReordered || saved.todosV2AutoSeenMode() != beforeTodoSettings.todosV2AutoSeenMode() ||
 		saved.todosV2QuietHours() != beforeTodoSettings.todosV2QuietHours() ||
 		saved.todosV2DigestWindowMinutes() != beforeTodoSettings.todosV2DigestWindowMinutes() ||
@@ -1039,7 +1042,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		sidebarDerivedNavChanged || (beforeTodoSettings.SidebarDerivedNav == nil) != (saved.SidebarDerivedNav == nil) || saved.supervisedTasksQuietUnreadOn() != beforeTodoSettings.supervisedTasksQuietUnreadOn() || saved.FeatureChannel != beforeTodoSettings.FeatureChannel || saved.PermissionTier != beforeTodoSettings.PermissionTier {
 		broadcastSettingsChanged(ctx, s)
 	}
-	if in.PermissionTierRaw != nil && saved.PermissionTier != before.PermissionTier {
+	if saved.PermissionTier != beforeTodoSettings.PermissionTier {
 		s.models().SyncCursorPermissionMode(ctx)
 	}
 	if agyIdleAutoCompactOf(beforeTodoSettings) != agyIdleAutoCompactOf(saved) {
@@ -1049,7 +1052,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.logf("assistant: worktree_build_cache changed: %t -> %t (route=PUT /api/v1/assistant client=%q)", settings.BoolOn(beforeTodoSettings.WorktreeBuildCache), settings.BoolOn(saved.WorktreeBuildCache), r.Header.Get("X-Persona-Client"))
 	}
 	if sidebarDerivedNavChanged {
-		s.logf("assistant: sidebar_derived_nav changed: %t -> %t (route=PUT /api/v1/assistant client=%q)", beforeTodoSettings.on(featurechannel.FeatureSidebarDerivedNav()), saved.on(featurechannel.FeatureSidebarDerivedNav()), r.Header.Get("X-Persona-Client"))
+		s.logf("assistant: sidebar_derived_nav changed: %t -> %t (route=PUT /api/v1/assistant client=%q)", settings.BoolOn(beforeTodoSettings.SidebarDerivedNav), settings.BoolOn(saved.SidebarDerivedNav), r.Header.Get("X-Persona-Client"))
 	}
 	s.settingsChanged(ctx)
 	if schedulesPausedOf(beforeTodoSettings) != schedulesPausedOf(saved) {
@@ -1148,6 +1151,8 @@ func writeSettingsSaveError(w http.ResponseWriter, err error) {
 		apierr.WriteCode(w, http.StatusConflict, "configuration_conflict", err)
 	case errors.Is(err, settings.ErrProfileConflict):
 		apierr.Write(w, http.StatusConflict, err)
+	case errors.Is(err, settings.ErrFullAccessConfirmRequired):
+		apierr.WriteCode(w, http.StatusBadRequest, settings.CodeFullAccessConfirmRequired, err)
 	case errors.Is(err, settings.ErrLabsSeenLimit), errors.Is(err, segmentrotate.ErrAutoFreshSegmentPatch):
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, errAssistantSettingsUnread):

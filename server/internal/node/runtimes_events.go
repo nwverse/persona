@@ -330,10 +330,10 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 		// Rename and rewind (#6294) are for the runtime's own top-level sessions, not a sub-Agent's row: a "<session>@<id>"
 		// is an agent inside a session, not one the runtime lists, and a session another one started folds under it.
 		sub := s.IsSubagent || strings.Contains(s.SessionID, subagentSep)
-		// A row may narrow what the runtime declared for its own session: sending, rewind, modes and model (what the
-		// agent behind it can do: Paseo's providers differ, and Paseo changes nothing of an agent it keeps archived,
-		// #8133). Only a row may offer to restore the files with a rewind. A row that says nothing keeps what the runtime
-		// declared (an older bridge's rows).
+		// A row may narrow what the runtime declared for its own session: sending, rewind, modes, model and the queue's
+		// actions (what the agent behind it can do: Paseo's providers differ, and Paseo changes nothing of an agent it keeps
+		// archived, #8133; an older Orca has no queue to change). Only a row may offer to restore the files with a rewind. A
+		// row that says nothing keeps what the runtime declared (an older bridge's rows).
 		var own proto.SessionCapabilities
 		if s.Capabilities != nil {
 			own = *s.Capabilities
@@ -369,7 +369,7 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 			SupervisionPolicy: caps.Assistant && caps.SupervisionPolicy && !sub,
 			Close:             capBool(caps.Close), ReversibleClose: caps.Close && caps.ReversibleClose, Rename: capBool(caps.Rename && !sub), Modes: capBool(claudeModes),
 			Rewind: capBool(rewind), RewindCode: capBool(rewindCode), EditInPlace: rewind, Fork: caps.Fork && !sub && forkTarget(s) && !forkDenied[s.SessionID],
-			QueueEdit: capBool(caps.QueueEdit && !sub), QueueSendNow: capBool(caps.QueueSendNow && !sub),
+			QueueEdit: capBool(caps.QueueEdit && !sub && keeps(own.QueueEdit)), QueueSendNow: capBool(caps.QueueSendNow && !sub && keeps(own.QueueSendNow)),
 			Model: capBool(model),
 			// A runtime that queues a model change during a turn says so on the row (Antigravity, #38181).
 			ModelQueue:        model && own.ModelQueue,

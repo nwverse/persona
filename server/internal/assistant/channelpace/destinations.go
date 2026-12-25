@@ -2,6 +2,7 @@ package channelpace
 
 import (
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/channel"
@@ -83,37 +84,71 @@ func (l *Ledger) Replied(r *channel.Run) bool {
 	return has(r.ReplyTo) || slices.ContainsFunc(r.Folded, func(f channel.Folded) bool { return has(f.ReplyTo) })
 }
 
-// AskOutstanding reports whether r's conversation is still answering another run that was asked again. A second ask sent
+// AskOutstanding reports whether r's conversation is being asked, or still answering, for another run. A second ask sent
 // now could be taken into that turn and mix the two answers again.
-func AskOutstanding(r *channel.Run, runs []*channel.Run) bool {
+func (l *Ledger) AskOutstanding(r *channel.Run, runs []*channel.Run) bool {
+	if by, ok := l.asking[[2]string{r.MachineID, r.SessionID}]; ok && by != r.ID {
+		return true
+	}
 	return slices.ContainsFunc(runs, func(o *channel.Run) bool {
 		return o.ID != r.ID && o.MachineID == r.MachineID && o.SessionID == r.SessionID && o.Asked() && !o.ReceiptPending && !o.Recalled
 	})
 }
 
+// ClaimAsk takes r's conversation for r's ask, false while AskOutstanding. Runs are checked at the same time and a run
+// only counts as asked once its ask was sent, so the claim holds from this decision until ReleaseAsk.
+func (l *Ledger) ClaimAsk(r *channel.Run, runs []*channel.Run) bool {
+	if l.AskOutstanding(r, runs) {
+		return false
+	}
+	if l.asking == nil {
+		l.asking = map[[2]string]string{}
+	}
+	l.asking[[2]string{r.MachineID, r.SessionID}] = r.ID
+	return true
+}
+
+// ReleaseAsk ends r's claim, whether its ask was sent (the run is marked asked by then) or not. book guards l and is not
+// held by the caller.
+func (l *Ledger) ReleaseAsk(r *channel.Run, book sync.Locker) {
+	book.Lock()
+	defer book.Unlock()
+	if k := [2]string{r.MachineID, r.SessionID}; l.asking[k] == r.ID {
+		delete(l.asking, k)
+	}
+}
+
+// Settling reports whether a turn without its last words (unsure) may still be writing them. since is when it first
+// looked so, kept by the caller.
+func Settling(unsure bool, now time.Time, since *time.Time) bool {
+	if !unsure {
+		*since = time.Time{}
+		return false
+	}
+	if since.IsZero() {
+		*since = now
+	}
+	return now.Sub(*since) < channel.AnswerSettle
+}
+
 // SharedTurn decides about run r's reading rd and the result made of it. The words never stay in res: it becomes the
 // neutral line, or nothing when channel_reply already answered the request. unsettled is when the turn first looked
 // unfinished, kept by the caller. settle: the turn may still be writing, look again. queued: another run's ask comes
-// first. ask: ask for this run's own answer. None of them, or an ask that cannot be sent: end the run with res.
+// first. ask: ask for this run's own answer, claimed until ReleaseAsk. None of them, or an ask that cannot be sent: end the run with res.
 func (l *Ledger) SharedTurn(r *channel.Run, runs []*channel.Run, rd channel.Reading, res *channel.Result, look channel.Look, unsettled *time.Time) (settle, queued, ask bool) {
 	ended := res.End != channel.EndDone
 	res.WithholdMixed(look.Lang)
 	if l.CloseReplied(r, res) || ended { // stopped or failed: asking would start it again
 		return false, false, false
 	}
-	if !rd.Words {
-		if unsettled.IsZero() {
-			*unsettled = look.Now
-		}
-		if look.Now.Sub(*unsettled) < channel.AnswerSettle {
-			return true, false, false
-		}
+	if !rd.Words && Settling(true, look.Now, unsettled) {
+		return true, false, false
 	}
 	if r.Asked() {
 		return false, false, false
 	}
-	queued = AskOutstanding(r, runs)
-	return false, queued, !queued
+	ask = l.ClaimAsk(r, runs)
+	return false, !ask, ask
 }
 
 // CloseReplied empties a withheld result when channel_reply already answered r's request.

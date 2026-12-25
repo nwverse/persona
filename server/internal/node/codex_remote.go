@@ -23,7 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 var errCodexNoOwner = errors.New("没有可共享的 app-server 运行入口")
@@ -1774,7 +1773,7 @@ func (c *codexRemote) message(m codexMessage) {
 	case "turn/completed":
 		// A turn that began before Persona joined (a resume started with its message, #5598) never had its
 		// turn/started here: with no turn known, this is its end, or its live text would stay on the hub.
-		if t.turn == ev.Turn.ID || (t.turn == "" && ev.Turn.ID != t.ended) {
+		if codexdaemon.ShouldCompleteTurn(t.turn, t.ended, ev.Turn.ID) {
 			if p := t.plan; p != nil && p.turn == ev.Turn.ID && p.cancel == nil {
 				if ev.Turn.Status == "completed" {
 					ctx, cancel := context.WithCancel(c.ctx)
@@ -1790,13 +1789,8 @@ func (c *codexRemote) message(m codexMessage) {
 			t.externalTurn = false
 			t.personaTurn = ""
 			t.startingPersonaTurn = false
-			t.failure, t.failureKind = "", ""
-			t.interrupted = ev.Turn.Status == "interrupted"
-			if ev.Turn.Status == "failed" { // interrupted is the user's Esc, no failure
-				if t.failure, t.failureKind = transcript.CodexTurnError(ev.Turn.Error); t.failure == "" {
-					t.failure = transcript.CodexTurnFailed // failed with no error to say why
-				}
-			}
+			outcome := codexdaemon.ResolveTurnCompletion(ev.Turn.Status, ev.Turn.Error)
+			t.failure, t.failureKind, t.interrupted = outcome.Failure(), outcome.FailureKind(), outcome.Interrupted()
 			t.partial = ""
 			t.buffer = nil
 			emit = true

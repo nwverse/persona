@@ -266,6 +266,9 @@ func (s *Store) writeSnapshotSaveMuLocked(p *SaveSnapshot) error {
 					_ = os.Remove(staged)
 				}
 				if removeUncommitted {
+					if p.split.ev != nil && p.split.ev != prevEv {
+						_ = p.split.ev.Close()
+					}
 					if p.split.hot != nil && p.split.hot != prevHot {
 						_ = p.split.hot.Close()
 					}

@@ -507,10 +507,9 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 		return err
 	}
 
-	// admission is nil for a redelivery whose admission and receipt already
-	// committed atomically: the ledger dedups the receipt, and only the
-	// reviewable evidence index is backfilled. This keeps a transient evidence
-	// write failure recoverable instead of stranding a committed request.
+	// Only the execution admission can be committed with its artifact. The
+	// receipt's idempotent replay is handled inside ingest; a terminal
+	// admission is never reopened to bypass this state guard.
 	var admission *boundAdmissionCommit
 	if occurrence.RequestID != "" {
 		requestID := string(occurrence.RequestID)
@@ -518,33 +517,22 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 		if loadErr != nil {
 			return loadErr
 		}
-		if request == nil {
+		if request == nil || request.State != modapi.ManualStateExecution ||
+			request.RunID != string(occurrence.RunID) {
 			return modapi.ErrScheduleNotEligible
 		}
-		sameRun := request.RunID == string(occurrence.RunID)
-		switch {
-		case request.State == modapi.ManualStateCommitted && sameRun:
-			// Idempotent recovery: no new admission op in the batch.
-		case request.State == modapi.ManualStateExecution && sameRun:
-			requestRecord, getErr := s.get(ctx, okrStateCollection, okrManualKey(binding.Direction, binding.Tenure, requestID))
-			if getErr != nil {
-				return getErr
-			}
-			if requestRecord == nil {
-				return modapi.ErrScheduleNotEligible
-			}
-			admission, err = s.commitManualAdmission(*request, requestRecord)
-			if err != nil {
-				return err
-			}
-		default:
-			// A different run identity, a terminal failed/unknown admission or
-			// a not-yet-executing request must never book an artifact.
+		requestRecord, getErr := s.get(ctx, okrStateCollection, okrManualKey(binding.Direction, binding.Tenure, requestID))
+		if getErr != nil {
+			return getErr
+		}
+		if requestRecord == nil {
 			return modapi.ErrScheduleNotEligible
+		}
+		admission, err = s.commitManualAdmission(*request, requestRecord)
+		if err != nil {
+			return err
 		}
 	} else if occurrence.EventKey != "" {
-		// Merge-event admissions use the same atomic commit and the same
-		// post-commit evidence index; allow the identical recovery path.
 		eventAdmission, loadErr := s.loadMergeEvent(ctx, binding.Direction, binding.Tenure, occurrence.EventKey)
 		if loadErr != nil {
 			return loadErr
@@ -552,9 +540,14 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 		if eventAdmission != nil &&
 			eventAdmission.State == modapi.ManualStateCommitted &&
 			eventAdmission.RunID == string(occurrence.RunID) {
-			// Idempotent recovery: the event admission already committed.
+			if eventAdmission.CycleID != ticket.cycle {
+				// The committed observation belongs to the original cycle; a
+				// replay after rollover must not be ingested into the active one.
+				return modapi.ErrScheduleNotEligible
+			}
+			// The receipt replay below is idempotent and writes no new evidence.
 		} else {
-			admission, err = s.commitMergeEvent(ctx, binding, occurrence)
+			admission, err = s.commitMergeEvent(ctx, binding, occurrence, ticket)
 			if err != nil {
 				return err
 			}
@@ -565,14 +558,7 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 	if occurrenceID == "" {
 		occurrenceID = okrIDHash(string(payload))
 	}
-	result, err := s.ingestBoundArtifactWithAdmission(ctx, ticket, occurrenceID, in, admission)
-	if err != nil {
-		return err
-	}
-	// Retain the reviewable source evidence next to the committed receipt.
-	// A replay reuses the same artifact identity and is deduplicated; after a
-	// committed admission this is also the idempotent backfill path.
-	if err := s.recordCollectionSourceEvidence(ctx, ticket, occurrenceID, in, result); err != nil {
+	if _, err := s.ingestBoundArtifactWithAdmission(ctx, ticket, occurrenceID, in, admission); err != nil {
 		return err
 	}
 	return nil
