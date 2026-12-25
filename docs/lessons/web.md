@@ -11,6 +11,14 @@
   differently, the number and the rows disagree, so add the case to `spec/fixtures/entries/tray/cases.json`, which both
   sides replay.
 
+## Take only what changed when a chat's history gets a new token (#41375)
+
+- The newest page was compared with the loaded rows as a whole, and one differing step in its last turn threw all of them
+  away: someone reading far above was put at the end, with everything they had opened gone. Compare line by line, keep what
+  comes before the first difference, and join only at a message that is the same in id, line number, time and words.
+- Test a join against what the new history says, row by row, over random histories
+  (`transcript-reconcile.tail.test.ts`): a line twice or a line lost hides easily in hand-written cases.
+
 ## Saving a chat copies what is new (#39469)
 
 - A chat at work is saved for switching back about once a second. The save sent all of it (up to 2,000 items) through
