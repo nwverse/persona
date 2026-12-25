@@ -4,16 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"slices"
 	"testing"
-	"time"
 
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
-	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -83,8 +79,6 @@ type rewindMachine struct {
 	loses       int    // so many answers to the rewind get lost
 }
 
-const rewindChat = "chat-1"
-
 func newRewindMachine(rt *rapid.T, t *testing.T, fake *orcarttest.Fake) *rewindMachine {
 	m := &rewindMachine{fake: fake, can: rapid.IntRange(0, 4).Draw(rt, "older Orca") > 0, answers: map[string]any{}, restores: "all"}
 	caps := orcaisotest.ControlsCaps
@@ -94,33 +88,15 @@ func newRewindMachine(rt *rapid.T, t *testing.T, fake *orcarttest.Fake) *rewindM
 	fake.Reset()
 	fake.SetStatus(map[string]any{"capabilities": caps})
 	fake.SetWorktrees(map[string]any{"worktreeId": "repo::/w/app", "path": "/w/app", "hostId": "local", "agents": []any{map[string]any{
-		"paneKey": "structured-agent-session-" + rewindChat + ":leaf", "agentType": "codex", "state": "done", "updatedAt": 1793850000000}}})
+		"paneKey": "structured-agent-session-chat-1:leaf", "agentType": "codex", "state": "done", "updatedAt": 1793850000000}}})
 	fake.Handle("agentSession.options", func(map[string]any) any {
 		return map[string]any{"current": map[string]any{}, "rewind": map[string]any{"supported": true}}
 	})
 	fake.Handle("agentSession.history", func(map[string]any) any { return map[string]any{"ok": true, "page": m.page()} })
 	fake.Handle("agentSession.rewindCheckpoint", m.checkpoint)
 	fake.Handle("agentSession.rewind", m.goBack)
-	m.b = NewBridge(&orcart.Client{MetaPath: fake.MetaPath}, nil, rewindLocal{}, func(string, ...any) {})
-	m.b.peer = rpc.New("o", io.Discard)
-	m.b.tabsPoll, m.b.botsPoll = time.Hour, time.Hour
-	m.b.refresh(t.Context())
+	m.b = listingBridge(t, fake)
 	return m
-}
-
-// rewindLocal is as much of the node as the bridge needs to list the chat.
-type rewindLocal struct{ BridgeLocal }
-
-func (rewindLocal) StartPrefix() string            { return "persona-" }
-func (rewindLocal) Preview(s string) string        { return s }
-func (rewindLocal) LauncherModelLimit() int        { return 10 }
-func (rewindLocal) PublishChats(map[string]string) {}
-func (rewindLocal) PublishBotHomes(*BotHomes)      {}
-func (rewindLocal) NoteChat(orca, _, _, title string, _ Worktree, updated int64, _ time.Time) (string, string, int64) {
-	return "p-" + orca, title, updated
-}
-func (rewindLocal) AppendClosed(rows []*orcawire.SessionRow, _ map[string]bool, _ map[string]string, _ map[string]bool, _ time.Time) []*orcawire.SessionRow {
-	return rows
 }
 
 func (m *rewindMachine) next() int { m.n++; return m.n }
@@ -263,7 +239,7 @@ func (m *rewindMachine) rewind(t *rapid.T) {
 	possible := there >= 0 && !m.works && (!files || m.can && !m.busy && m.said[there].missing == "")
 	before, was, rewinds := slices.Clone(m.said), m.files, m.fake.Count("agentSession.rewind")
 
-	raw, _ := json.Marshal(map[string]any{"session_id": "p-" + rewindChat, "prompt": named.text, "occurrence": same, "prompts_after": len(m.app) - 1 - i, "restore": restore})
+	raw, _ := json.Marshal(map[string]any{"session_id": orcaStartHubID, "prompt": named.text, "occurrence": same, "prompts_after": len(m.app) - 1 - i, "restore": restore})
 	out, err := m.b.request(t.Context(), "session.rewind", raw)
 	m.between, m.loses = nil, 0
 
