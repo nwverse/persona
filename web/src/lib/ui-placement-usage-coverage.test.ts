@@ -76,6 +76,7 @@ const CORE_REGION_CLASSIFICATION: Record<
       "core/conversation.direction-handoff",
       "core/conversation.chat-width",
       "core/conversation.rewind-list",
+      "core/conversation.extension-panels",
     ],
     displayOnly: [],
     deferred: [],

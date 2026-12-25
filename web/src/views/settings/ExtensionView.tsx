@@ -258,10 +258,11 @@ function ExtensionView({ remember, target, partition, onView: onViewProp, ...pro
   if (ready) negotiated.current = true;
   // System/embedded slots remain full fitted snapshots. Old hubs keep the exact existing component.
   // Another manager's extension draws over HTTP, which names its manager on each request (docs/assistant/managers.md "Clients").
+  // So does a panel beside a conversation: the stream's open does not carry which one.
   // The manager's own pages (an id starting with "-": the subscription pages #2041, Dashboards #15017) are drawn over HTTP
   // only, so they have nothing to wait for the hello for either.
   const managerPage = httpOnlyUI(props.extension);
-  const httpOnly = !!(props.embedded || props.compact || otherManager(props.manager) || managerPage || legacyNegotiation || (known && !supported));
+  const httpOnly = !!(props.context?.conversation || props.embedded || props.compact || otherManager(props.manager) || managerPage || legacyNegotiation || (known && !supported));
   const language = currentLanguage();
   const rememberState = Boolean(remember && !props.compact && !props.embedded && !props.state);
   const scope = useMemo(feedCacheScope, []);

@@ -2411,7 +2411,7 @@ data class ExtensionUIItem(
      */
     val hosts: List<String>? = null,
     /**
-     * nav_page only.
+     * A nav_page, or a side_panel opened from a conversation (conversation).
      */
     val icon: String? = null,
     /**
@@ -2448,6 +2448,12 @@ data class ExtensionUIItem(
      * Full pages and side panels only: the files a button of this page (action.upload) may take from the user.
      */
     val upload: ExtensionUIUpload? = null,
+    /**
+     * Experimental. side_panel only: the app offers the panel in a conversation's header and tells it which
+     * conversation is shown (UIParams.conversation). Needs assistant.read for Persona conversations, agents.read for
+     * Agent sessions.
+     */
+    val conversation: Boolean? = null,
 )
 
 /**
@@ -3166,6 +3172,37 @@ data class ExtensionUIParams(
      * ui.action only, for an action with upload: the files the user picked, in the order picked.
      */
     val files: List<ExtensionUIFile>? = null,
+    /**
+     * Experimental. A side_panel with conversation only: the conversation beside it, when the extension may read that
+     * kind.
+     */
+    val conversation: ExtensionUIConversation? = null,
+)
+
+/**
+ * assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).
+ */
+object ExtensionUIConversationKind {
+    const val ASSISTANT = "assistant"
+    const val AGENT = "agent"
+    val ALL = listOf("assistant", "agent")
+}
+
+/**
+ * The conversation a side panel is shown beside (docs "Opened from a conversation"): only what names it, never its
+ * title or messages.
+ */
+@Serializable
+data class ExtensionUIConversation(
+    val kind: String = "",
+    /**
+     * The conversation's id (assistant.conversations), or the Agent session's id.
+     */
+    val id: String = "",
+    /**
+     * agent only: the computer the session is on.
+     */
+    @SerialName("machine_id") val machineId: String? = null,
 )
 
 /**

@@ -1664,7 +1664,7 @@ type UIItem struct {
 	FallbackUI string `json:"fallback_ui,omitempty"`
 	// launcher_section only.
 	Hosts []string `json:"hosts,omitempty"`
-	// nav_page only.
+	// A nav_page, or a side_panel opened from a conversation (conversation).
 	Icon string `json:"icon,omitempty"`
 	// nav_page only: the icon's named color in the sidebar, the same colors as a row's icon_color, drawn only while the
 	// owner chose Colored sidebar icons (#10822); without it the icon stays the sidebar's neutral ink.
@@ -1684,6 +1684,9 @@ type UIItem struct {
 	WebBundle *WebBundle `json:"web_bundle,omitempty"`
 	// Full pages and side panels only: the files a button of this page (action.upload) may take from the user.
 	Upload *UIUpload `json:"upload,omitempty"`
+	// Experimental. side_panel only: the app offers the panel in a conversation's header and tells it which conversation
+	// is shown (UIParams.conversation). Needs assistant.read for Persona conversations, agents.read for Agent sessions.
+	Conversation bool `json:"conversation,omitempty"`
 }
 
 // UIUpload: the files a page takes from the user (docs "Files from the user"): the hub refuses any other type, a
@@ -2472,6 +2475,28 @@ type UIParams struct {
 	Item                      *UIInboxItem            `json:"item,omitempty"`
 	// ui.action only, for an action with upload: the files the user picked, in the order picked.
 	Files []UIFile `json:"files,omitempty"`
+	// Experimental. A side_panel with conversation only: the conversation beside it, when the extension may read that
+	// kind.
+	Conversation *UIConversation `json:"conversation,omitempty"`
+}
+
+// UIConversationKind: assistant: a Persona conversation (assistant.read). agent: an Agent session (agents.read).
+const (
+	UIConversationKindAssistant = "assistant"
+	UIConversationKindAgent     = "agent"
+)
+
+// UIConversationKinds are the values of UIConversationKind, in order.
+var UIConversationKinds = []string{"assistant", "agent"}
+
+// UIConversation: the conversation a side panel is shown beside (docs "Opened from a conversation"): only what names
+// it, never its title or messages.
+type UIConversation struct {
+	Kind string `json:"kind"`
+	// The conversation's id (assistant.conversations), or the Agent session's id.
+	ID string `json:"id"`
+	// agent only: the computer the session is on.
+	MachineID string `json:"machine_id,omitempty"`
 }
 
 // UIFile: A file the user uploaded for an action (docs "Files from the user"): its name as the user's file was called
@@ -16880,6 +16905,7 @@ var newDef = map[string]func() any{
 	"ExtensionInfo":                       func() any { return new(ExtensionInfo) },
 	"InitializeResult":                    func() any { return new(InitializeResult) },
 	"UIParams":                            func() any { return new(UIParams) },
+	"UIConversation":                      func() any { return new(UIConversation) },
 	"UIFile":                              func() any { return new(UIFile) },
 	"ProtectedCopy":                       func() any { return new(ProtectedCopy) },
 	"UIBundleActionResult":                func() any { return new(UIBundleActionResult) },

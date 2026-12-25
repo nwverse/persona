@@ -1052,6 +1052,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         formFactors: ["regular"],
       },
       {
+        id: "core/conversation.extension-panels",
+        titleKey: "settings-ui-layout.item_header_extension_panels",
+        descKey: "settings-ui-layout.item_header_extension_panels_desc",
+        icon: "extension",
+        defaultVisibility: "hidden",
+      },
+      {
         id: "protected/header.more",
         hostProtected: true,
         protectedReasonKey: "settings-ui-layout.protected_more_reason",

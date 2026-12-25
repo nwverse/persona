@@ -33,7 +33,7 @@ type UIItem struct {
 	// FallbackUI names another full page in the same extension.
 	FallbackUI fallbackUIID `json:"fallback_ui,omitzero"`
 	Hosts      []string     `json:"hosts,omitempty"`
-	// Icon is a nav_page's icon, from UIIcons (each app draws its own); the default when empty.
+	// Icon is a nav_page's icon, or that of a side panel with Conversation, from UIIcons (each app draws its own); the default when empty.
 	Icon string `json:"icon,omitempty"`
 	// IconColor is a nav_page's icon color, one of wire.Colors as a row's icon_color: drawn only while the owner chose
 	// Colored sidebar icons (#10822, docs/extensions/extensions.md "UI slots"); the sidebar's neutral ink when empty.
@@ -54,6 +54,9 @@ type UIItem struct {
 	// Upload is the files a button of this page (action.upload) may take from the user: a full page's or a side
 	// panel's only (docs/extensions/extensions.md "Files from the user").
 	Upload *UIUpload `json:"upload,omitempty"`
+	// Conversation: a side panel the app offers in a conversation's header, told which conversation is shown
+	// (docs/extensions/extensions.md "Opened from a conversation"). Experimental.
+	Conversation bool `json:"conversation,omitempty"`
 }
 
 // UIUpload is what a page takes from the user: file name extensions (".epub"), the most bytes one file may be, and
@@ -251,6 +254,25 @@ type UIParams struct {
 	// Files are the files the user uploaded for this action (Upload, action.upload), in the order picked: each in the
 	// extension's own data directory until ui.action returns.
 	Files []wire.UIFile `json:"files,omitempty"`
+	// Conversation is the one a side panel with UIItem.Conversation is shown beside.
+	Conversation *wire.UIConversation `json:"conversation,omitempty"`
+}
+
+// conversationKindScopes is the grant that lets an extension know which conversation of a kind is shown.
+var conversationKindScopes = map[string]string{
+	wire.UIConversationKindAssistant: ScopeAssistantRead,
+	wire.UIConversationKindAgent:     ScopeAgentsRead,
+}
+
+// ConversationKinds are the kinds of conversation u may be opened from and told about under the hub scopes granted.
+func (u UIItem) ConversationKinds(granted []string) []string {
+	var out []string
+	for _, kind := range wire.UIConversationKinds {
+		if u.Conversation && SidePanel(u.Placement) && slices.Contains(granted, conversationKindScopes[kind]) {
+			out = append(out, kind)
+		}
+	}
+	return out
 }
 
 // BadgeEvent is ui.badge, sent by a plugin: the badge on its nav_page's entry (no text clears it).
