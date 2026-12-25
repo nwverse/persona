@@ -503,6 +503,30 @@ func (c *Component) UnlistedGatewayCandidate(ctx context.Context, machine, launc
 	return checked, true
 }
 
+// resolveTierCandidateModel resolves a non-empty tier candidate model and revalidates the resolved spelling
+// against the launcher's synced gateway catalog so a stale node cache row cannot rewrite an accepted candidate
+// into a spelling disallowed by the catalog or DisableOneMillionSuffix.
+func (c *Component) resolveTierCandidateModel(ctx context.Context, machine, launcher, model string) (string, bool) {
+	resolved, offered := c.ResolveCandidateModel(ctx, machine, launcher, model)
+	if !offered {
+		return "", false
+	}
+	l, managed := c.ManagedNamed(ctx, launcher)
+	if !managed {
+		return resolved, true
+	}
+	if _, unlisted := UnlistedGatewayModel(l, resolved); !unlisted {
+		return resolved, true
+	}
+	if matched, ok := gatewayCatalogMatchedModel(l, model); ok {
+		return matched, true
+	}
+	if _, unlisted := UnlistedGatewayModel(l, model); !unlisted {
+		return strings.TrimSpace(model), true
+	}
+	return "", false
+}
+
 // unlistedFallbackTarget judges only an automatic target/default choice. Expansion carries a caller's forced model
 // into targets that do not pin their own; a different pinned model remains subject to the catalog check.
 func unlistedFallbackTarget(stored []StoredLauncher, target proto.FallbackTarget, forcedModel string) (string, bool) {

@@ -259,6 +259,461 @@ func TestUnlistedGatewayCandidatePreservesDirectlyListedModel(t *testing.T) {
 	})
 }
 
+func TestTierSelectionPreservesCatalogValidatedSpelling(t *testing.T) {
+	t.Run("choose and keep preserve bare catalog model over stale 1m node row when 1m is disabled", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			candidate string
+			wantModel string
+			keep      bool
+		}{
+			{name: "choose exact bare", candidate: "org/chat-model", wantModel: "org/chat-model"},
+			{name: "keep exact bare", candidate: "org/chat-model", wantModel: "org/chat-model", keep: true},
+			{name: "choose mixed-case bare", candidate: "ORG/CHAT-MODEL", wantModel: "org/chat-model"},
+			{name: "keep mixed-case bare", candidate: "ORG/CHAT-MODEL", wantModel: "org/chat-model", keep: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, f, _ := modelService(t)
+				f.launcherList = []proto.Launcher{
+					{Name: "bare-gw", Agent: "claude", Model: "org/other-default"},
+					{Name: "backup-gw", Agent: "claude", Model: "org/backup-model"},
+				}
+				f.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
+					var req struct {
+						Launcher string `json:"launcher"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					if req.Launcher == "backup-gw" {
+						return proto.LauncherModels{
+							Agent:  "claude",
+							Models: []proto.AgentModel{{ID: "org/backup-model", Default: true}},
+						}, nil
+					}
+					return proto.LauncherModels{
+						Agent:  "claude",
+						Models: []proto.AgentModel{{ID: "org/chat-model[1m]", Default: true}},
+					}, nil
+				})
+				putLaunchers(t, s,
+					StoredLauncher{
+						ManagedLauncher: proto.ManagedLauncher{
+							Name:                    "bare-gw",
+							Kind:                    "launcher",
+							API:                     "messages",
+							BaseURL:                 "https://gateway.example.com",
+							Model:                   "org/other-default",
+							Models:                  []proto.ProviderModel{{ID: "org/other-default"}},
+							DisableOneMillionSuffix: true,
+						},
+						GatewayCatalog: &gatewayModelCatalog{
+							SyncedAt: time.Now().UTC(),
+							Models: []proto.ProviderModel{
+								{ID: "org/other-default"},
+								{ID: "org/chat-model"},
+							},
+						},
+					},
+					StoredLauncher{
+						ManagedLauncher: proto.ManagedLauncher{
+							Name:    "backup-gw",
+							Kind:    "launcher",
+							API:     "messages",
+							BaseURL: "https://backup.example.com",
+							Model:   "org/backup-model",
+							Models:  []proto.ProviderModel{{ID: "org/backup-model"}},
+						},
+						GatewayCatalog: &gatewayModelCatalog{
+							SyncedAt: time.Now().UTC(),
+							Models:   []proto.ProviderModel{{ID: "org/backup-model"}},
+						},
+					},
+				)
+				profile := &ModelProfile{ID: "trial", Tiers: map[string]ModelTier{
+					"core": {
+						CandidatePolicy: CandidatePolicyOrdered,
+						Candidates: []TierCandidate{
+							{Launcher: "bare-gw", Model: tc.candidate},
+							{Launcher: "backup-gw", Model: "org/backup-model"},
+						},
+					},
+				}}
+				facts := TierFacts{Machine: "server", Profile: profile}
+				if tc.keep {
+					facts.Keep = &TierKeep{Prev: TaskDispatch{
+						Tier: "core", Candidate: 0, Launcher: "bare-gw", Model: tc.candidate,
+					}}
+				}
+				pick, err := s.PickTierCandidate(context.Background(), "core", facts)
+				if err != nil {
+					t.Fatalf("PickTierCandidate failed: %v", err)
+				}
+				if got := pick.Tier.First(); got.Launcher != "bare-gw" || got.Model != tc.wantModel {
+					t.Fatalf("selected candidate = %+v, want bare-gw / %s", got, tc.wantModel)
+				}
+				if tc.keep && pick.Reason != DispatchKept {
+					t.Fatalf("keep pick reason = %q, want %q", pick.Reason, DispatchKept)
+				}
+			})
+		}
+	})
+
+	t.Run("choose and keep preserve prefixed catalog model over stale bare node echo", func(t *testing.T) {
+		for _, keep := range []bool{false, true} {
+			name := "choose"
+			if keep {
+				name = "keep"
+			}
+			t.Run(name, func(t *testing.T) {
+				s, f, _ := modelService(t)
+				f.launcherList = []proto.Launcher{
+					{Name: "prefixed-gw", Agent: "claude", Model: "vendor/other-default"},
+					{Name: "backup-gw", Agent: "claude", Model: "vendor/backup-model"},
+				}
+				f.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
+					var req struct {
+						Launcher string `json:"launcher"`
+					}
+					_ = json.Unmarshal(raw, &req)
+					if req.Launcher == "backup-gw" {
+						return proto.LauncherModels{
+							Agent:  "claude",
+							Models: []proto.AgentModel{{ID: "vendor/backup-model", Default: true}},
+						}, nil
+					}
+					return proto.LauncherModels{
+						Agent:  "claude",
+						Models: []proto.AgentModel{{ID: "chat-model", Default: true}},
+					}, nil
+				})
+				putLaunchers(t, s,
+					StoredLauncher{
+						ManagedLauncher: proto.ManagedLauncher{
+							Name:    "prefixed-gw",
+							Kind:    "launcher",
+							API:     "messages",
+							BaseURL: "https://gateway.example.com",
+							Model:   "vendor/other-default",
+							Models:  []proto.ProviderModel{{ID: "vendor/other-default"}},
+						},
+						GatewayCatalog: &gatewayModelCatalog{
+							SyncedAt: time.Now().UTC(),
+							Models: []proto.ProviderModel{
+								{ID: "vendor/other-default"},
+								{ID: "vendor/chat-model"},
+							},
+						},
+					},
+					StoredLauncher{
+						ManagedLauncher: proto.ManagedLauncher{
+							Name:    "backup-gw",
+							Kind:    "launcher",
+							API:     "messages",
+							BaseURL: "https://backup.example.com",
+							Model:   "vendor/backup-model",
+							Models:  []proto.ProviderModel{{ID: "vendor/backup-model"}},
+						},
+						GatewayCatalog: &gatewayModelCatalog{
+							SyncedAt: time.Now().UTC(),
+							Models:   []proto.ProviderModel{{ID: "vendor/backup-model"}},
+						},
+					},
+				)
+				profile := &ModelProfile{ID: "trial", Tiers: map[string]ModelTier{
+					"core": {
+						CandidatePolicy: CandidatePolicyOrdered,
+						Candidates: []TierCandidate{
+							{Launcher: "prefixed-gw", Model: "vendor/chat-model"},
+							{Launcher: "backup-gw", Model: "vendor/backup-model"},
+						},
+					},
+				}}
+				facts := TierFacts{Machine: "server", Profile: profile}
+				if keep {
+					facts.Keep = &TierKeep{Prev: TaskDispatch{
+						Tier: "core", Candidate: 0, Launcher: "prefixed-gw", Model: "vendor/chat-model",
+					}}
+				}
+				pick, err := s.PickTierCandidate(context.Background(), "core", facts)
+				if err != nil {
+					t.Fatalf("PickTierCandidate failed: %v", err)
+				}
+				if got := pick.Tier.First(); got.Launcher != "prefixed-gw" || got.Model != "vendor/chat-model" {
+					t.Fatalf("selected candidate = %+v, want prefixed-gw / vendor/chat-model", got)
+				}
+			})
+		}
+	})
+
+	t.Run("disallowed 1m and retired candidates remain rejected while valid aliases resolve", func(t *testing.T) {
+		s, f, _ := modelService(t)
+		f.launcherList = []proto.Launcher{
+			{Name: "bare-gw", Agent: "claude", Model: "org/claude-opus-4-6"},
+			{Name: "backup-gw", Agent: "claude", Model: "org/backup-model"},
+		}
+		f.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
+			var req struct {
+				Launcher string `json:"launcher"`
+			}
+			_ = json.Unmarshal(raw, &req)
+			if req.Launcher == "backup-gw" {
+				return proto.LauncherModels{
+					Agent:  "claude",
+					Models: []proto.AgentModel{{ID: "org/backup-model", Default: true}},
+				}, nil
+			}
+			return proto.LauncherModels{
+				Agent: "claude",
+				Models: []proto.AgentModel{
+					{ID: "org/claude-opus-4-6[1m]", Default: true},
+					{ID: "org/claude-opus-4-6"},
+					{ID: "opus", Resolved: "org/claude-opus-4-6"},
+				},
+			}, nil
+		})
+		putLaunchers(t, s,
+			StoredLauncher{
+				ManagedLauncher: proto.ManagedLauncher{
+					Name:                    "bare-gw",
+					Kind:                    "launcher",
+					API:                     "messages",
+					BaseURL:                 "https://gateway.example.com",
+					Model:                   "org/claude-opus-4-6",
+					OpusModel:               "org/claude-opus-4-6",
+					Models:                  []proto.ProviderModel{{ID: "org/claude-opus-4-6"}},
+					DisableOneMillionSuffix: true,
+				},
+				GatewayCatalog: &gatewayModelCatalog{
+					SyncedAt: time.Now().UTC(),
+					Models:   []proto.ProviderModel{{ID: "org/claude-opus-4-6"}},
+				},
+			},
+			StoredLauncher{
+				ManagedLauncher: proto.ManagedLauncher{
+					Name:    "backup-gw",
+					Kind:    "launcher",
+					API:     "messages",
+					BaseURL: "https://backup.example.com",
+					Model:   "org/backup-model",
+					Models:  []proto.ProviderModel{{ID: "org/backup-model"}},
+				},
+				GatewayCatalog: &gatewayModelCatalog{
+					SyncedAt: time.Now().UTC(),
+					Models:   []proto.ProviderModel{{ID: "org/backup-model"}},
+				},
+			},
+		)
+
+		// Explicitly requesting the disallowed [1m] spelling when DisableOneMillionSuffix is true
+		// must fail over to backup-gw even though the node cache still holds the stale [1m] row.
+		profileDisallowed := &ModelProfile{ID: "disallowed-1m", Tiers: map[string]ModelTier{
+			"core": {
+				CandidatePolicy: CandidatePolicyOrdered,
+				Candidates: []TierCandidate{
+					{Launcher: "bare-gw", Model: "org/claude-opus-4-6[1m]"},
+					{Launcher: "backup-gw", Model: "org/backup-model"},
+				},
+			},
+		}}
+		pick, err := s.PickTierCandidate(context.Background(), "core", TierFacts{Machine: "server", Profile: profileDisallowed})
+		if err != nil {
+			t.Fatalf("PickTierCandidate(disallowed 1m failover) failed: %v", err)
+		}
+		if got := pick.Tier.First(); got.Launcher != "backup-gw" || got.Model != "org/backup-model" {
+			t.Fatalf("disallowed [1m] selected = %+v, want failover to backup-gw / org/backup-model", got)
+		}
+
+		// A genuinely retired model must still be rejected and fail over to backup-gw.
+		profileRetired := &ModelProfile{ID: "retired-model", Tiers: map[string]ModelTier{
+			"core": {
+				CandidatePolicy: CandidatePolicyOrdered,
+				Candidates: []TierCandidate{
+					{Launcher: "bare-gw", Model: "org/retired-model"},
+					{Launcher: "backup-gw", Model: "org/backup-model"},
+				},
+			},
+		}}
+		pickRetired, err := s.PickTierCandidate(context.Background(), "core", TierFacts{Machine: "server", Profile: profileRetired})
+		if err != nil {
+			t.Fatalf("PickTierCandidate(retired failover) failed: %v", err)
+		}
+		if got := pickRetired.Tier.First(); got.Launcher != "backup-gw" || got.Model != "org/backup-model" {
+			t.Fatalf("retired model selected = %+v, want failover to backup-gw / org/backup-model", got)
+		}
+
+		// Valid tier alias "opus" still resolves cleanly when its target is listed in the catalog.
+		profileAlias := &ModelProfile{ID: "valid-alias", Tiers: map[string]ModelTier{
+			"core": {
+				CandidatePolicy: CandidatePolicyOrdered,
+				Candidates: []TierCandidate{
+					{Launcher: "bare-gw", Model: "opus"},
+					{Launcher: "backup-gw", Model: "org/backup-model"},
+				},
+			},
+		}}
+		pickAlias, err := s.PickTierCandidate(context.Background(), "core", TierFacts{Machine: "server", Profile: profileAlias})
+		if err != nil {
+			t.Fatalf("PickTierCandidate(valid alias) failed: %v", err)
+		}
+		if got := pickAlias.Tier.First(); got.Launcher != "bare-gw" || got.Model == "" {
+			t.Fatalf("valid alias selected = %+v, want bare-gw", got)
+		}
+	})
+}
+
+func TestTierSelectionCatalogPreservationProperties(outerT *testing.T) {
+	baseGen := rapid.Custom(func(t *rapid.T) string {
+		prefix := rapid.SampledFrom([]string{"", "org/", "vendor/"}).Draw(t, "prefix")
+		family := rapid.SampledFrom([]string{"claude-opus-4-6", "claude-sonnet-4-6", "gpt-5"}).Draw(t, "family")
+		return prefix + family
+	})
+	varyCase := func(t *rapid.T, s, label string) string {
+		switch rapid.IntRange(0, 2).Draw(t, label) {
+		case 1:
+			return strings.ToUpper(s)
+		case 2:
+			return strings.ToLower(s)
+		default:
+			return s
+		}
+	}
+
+	s, f, _ := modelService(outerT)
+	var curAgent, curStaleNodeID string
+	f.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
+		var req struct {
+			Launcher string `json:"launcher"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		if req.Launcher == "backup-gw" {
+			return proto.LauncherModels{
+				Agent:  "claude",
+				Models: []proto.AgentModel{{ID: "org/backup-model", Default: true}},
+			}, nil
+		}
+		return proto.LauncherModels{
+			Agent:  curAgent,
+			Models: []proto.AgentModel{{ID: curStaleNodeID, Default: true}},
+		}, nil
+	})
+	backup := StoredLauncher{
+		ManagedLauncher: proto.ManagedLauncher{
+			Name:    "backup-gw",
+			Kind:    "launcher",
+			Agent:   "claude",
+			API:     "messages",
+			BaseURL: "https://backup.example.com",
+			Model:   "org/backup-model",
+			Models:  []proto.ProviderModel{{ID: "org/backup-model"}},
+		},
+		GatewayCatalog: &gatewayModelCatalog{
+			SyncedAt: time.Now().UTC(),
+			Models:   []proto.ProviderModel{{ID: "org/backup-model"}},
+		},
+	}
+
+	rapid.Check(outerT, func(t *rapid.T) {
+		catBase := baseGen.Draw(t, "catBase")
+		catSuffix := rapid.SampledFrom([]string{"", "[1m]"}).Draw(t, "catSuffix")
+		catID := catBase + catSuffix
+
+		disable1M := rapid.Bool().Draw(t, "disable1M")
+		api := rapid.SampledFrom([]string{"messages", "responses"}).Draw(t, "api")
+		agent := "claude"
+		if api == "responses" {
+			agent = "codex"
+		}
+
+		staleMode := rapid.SampledFrom([]string{"1m", "bare", "leaf"}).Draw(t, "staleMode")
+		var staleNodeID string
+		switch staleMode {
+		case "1m":
+			staleNodeID = catBase + "[1m]"
+		case "bare":
+			staleNodeID = catBase
+		default:
+			if idx := strings.LastIndexByte(catBase, '/'); idx >= 0 {
+				staleNodeID = catBase[idx+1:]
+			} else {
+				staleNodeID = catBase + "[1m]"
+			}
+		}
+
+		sameBase := rapid.Bool().Draw(t, "sameBase")
+		queryBase := catBase
+		if !sameBase {
+			queryBase = "retired/other-model"
+		}
+		querySuffix := rapid.SampledFrom([]string{"", "[1m]"}).Draw(t, "querySuffix")
+		queryID := varyCase(t, queryBase, "queryCase") + querySuffix
+		useKeep := rapid.Bool().Draw(t, "useKeep")
+
+		primary := StoredLauncher{
+			ManagedLauncher: proto.ManagedLauncher{
+				Name:                    "primary-gw",
+				Kind:                    "launcher",
+				Agent:                   agent,
+				API:                     api,
+				BaseURL:                 "https://gateway.example.com",
+				Model:                   "org/other-default",
+				Models:                  []proto.ProviderModel{{ID: "org/other-default"}},
+				DisableOneMillionSuffix: disable1M,
+			},
+			GatewayCatalog: &gatewayModelCatalog{
+				SyncedAt: time.Now().UTC(),
+				Models: []proto.ProviderModel{
+					{ID: "org/other-default"},
+					{ID: catID},
+				},
+			},
+		}
+
+		curAgent, curStaleNodeID = agent, staleNodeID
+		f.launcherList = []proto.Launcher{
+			{Name: "primary-gw", Agent: agent, Model: "org/other-default"},
+			{Name: "backup-gw", Agent: "claude", Model: "org/backup-model"},
+		}
+		putLaunchers(outerT, s, primary, backup)
+		s.invalidateGatewayModelRows("primary-gw")
+
+		profile := &ModelProfile{ID: "prop", Tiers: map[string]ModelTier{
+			"core": {
+				CandidatePolicy: CandidatePolicyOrdered,
+				Candidates: []TierCandidate{
+					{Launcher: "primary-gw", Model: queryID},
+					{Launcher: "backup-gw", Model: "org/backup-model"},
+				},
+			},
+		}}
+		facts := TierFacts{Machine: "server", Profile: profile}
+		if useKeep {
+			facts.Keep = &TierKeep{Prev: TaskDispatch{
+				Tier: "core", Candidate: 0, Launcher: "primary-gw", Model: queryID,
+			}}
+		}
+		pick, err := s.PickTierCandidate(context.Background(), "core", facts)
+		if err != nil {
+			t.Fatalf("PickTierCandidate failed: %v", err)
+		}
+		got := pick.Tier.First()
+		_, queryUnlisted := UnlistedGatewayModel(primary, queryID)
+		if !queryUnlisted {
+			if got.Launcher != "primary-gw" {
+				t.Fatalf("listed candidate cat=%q query=%q stale=%q api=%s disable1M=%v keep=%v fell over to %+v",
+					catID, queryID, staleNodeID, api, disable1M, useKeep, got)
+			}
+			if _, dispatchedUnlisted := UnlistedGatewayModel(primary, got.Model); dispatchedUnlisted {
+				t.Fatalf("dispatched model %q is unlisted by catalog %q (query=%q stale=%q api=%s disable1M=%v keep=%v)",
+					got.Model, catID, queryID, staleNodeID, api, disable1M, useKeep)
+			}
+		} else if got.Launcher == "primary-gw" {
+			if _, dispatchedUnlisted := UnlistedGatewayModel(primary, got.Model); dispatchedUnlisted {
+				t.Fatalf("unlisted query=%q dispatched catalog-disallowed model %q (cat=%q stale=%q api=%s disable1M=%v keep=%v)",
+					queryID, got.Model, catID, staleNodeID, api, disable1M, useKeep)
+			}
+		}
+	})
+}
+
 func TestGatewayCatalogWindowMatchingProperties(t *testing.T) {
 	chatIDGen := rapid.Custom(func(t *rapid.T) string {
 		prefix := rapid.SampledFrom([]string{"", "org/", "vendor/", "acme/team/"}).Draw(t, "prefix")
