@@ -1055,7 +1055,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 				v.StartDefaults = in.StartDefaults
 			}
 		}
-		return nil
+		return settings.ApplyEmptyTurnNudge(&v.EmptyTurnNudge, &v.EmptyTurnNudgeMaxAttempts, in.EmptyTurnNudge, in.EmptyTurnNudgeMaxAttempts)
 	}, profileEditOptions{save: save, notify: &notify, selectMain: in.Main != ""})
 	if err != nil {
 		writeSettingsSaveError(w, err)
@@ -1194,7 +1194,7 @@ func writeSettingsSaveError(w http.ResponseWriter, err error) {
 		apierr.WriteCode(w, http.StatusConflict, "configuration_conflict", err)
 	case errors.Is(err, settings.ErrProfileConflict):
 		apierr.Write(w, http.StatusConflict, err)
-	case errors.Is(err, settings.ErrLabsSeenLimit), errors.Is(err, segmentrotate.ErrAutoFreshSegmentPatch):
+	case errors.Is(err, settings.ErrLabsSeenLimit), errors.Is(err, segmentrotate.ErrAutoFreshSegmentPatch), errors.Is(err, settings.ErrInvalidEmptyTurnNudgeMax):
 		apierr.Write(w, http.StatusBadRequest, err)
 	case errors.Is(err, errAssistantSettingsUnread):
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))

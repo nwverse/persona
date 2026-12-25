@@ -62,14 +62,20 @@ func (c *Component) Recover(ctx context.Context, machine string, sess proto.Sess
 	if transcript.CompletedSilentSupervisionRound(page.Items) {
 		return
 	}
-	if episode.nudges == 0 && sess.TurnError != "" {
-		return
-	}
 	if c.host.HeldBy(ctx, machine, sid) != nil {
 		return
 	}
 
 	lang := c.host.Lang(ctx)
+	if sess.TurnError != "" {
+		// An errored turn is never nudged, at any attempt. The first owner failure keeps its existing error card; once a
+		// nudge is durable and that follow-up itself errored with no text, persist the manual-retry notice instead of
+		// spending another model call up to the cap. Stopped turns are already excluded above.
+		if episode.nudges > 0 {
+			c.writeExhaustedNotice(ctx, machine, sid, episode.owner, lang)
+		}
+		return
+	}
 	// Every nudge is a distinct, deterministic attempt: the hub's send-once claim and the node tail guard make a
 	// duplicated completion or manager failover deliver at most once per attempt, while a genuinely new empty nudge
 	// turn advances the count. The count is the number of answer_again markers already durable in the transcript.
@@ -119,9 +125,10 @@ func (c *Component) writeExhaustedNotice(ctx context.Context, machine, sid strin
 	if !c.replyInputCurrent(writeCtx, machine, sid, owner) {
 		return
 	}
-	if _, err := c.host.AppendFeedOnce(writeCtx, id, sid, assistantwire.FeedNotice, owner.ID, assistantwire.FeedNoticeBody{
+	if _, err := c.host.AppendFeedOnce(writeCtx, id, sid, assistantwire.FeedNotice, "", assistantwire.FeedNoticeBody{
 		Text:                text,
 		EmptyNudgeExhausted: true,
+		OwnerItemID:         assistantwire.ConversationItemID(owner.ID),
 	}); err != nil {
 		c.host.Logf("assistant %s: could not record the missing reply notice", textfmt.Short(sid))
 	}

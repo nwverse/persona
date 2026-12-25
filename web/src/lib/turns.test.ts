@@ -1084,6 +1084,10 @@ describe("empty-turn auto nudge exhaustion anchor", () => {
     }
   });
 
+  const seg = (id: string, userId: string, extra: Record<string, unknown> = {}) => ({
+    kind: "segment", id, seg: { emptyResponse: true, user: { id: userId }, ...extra },
+  }) as unknown as Parameters<typeof retryEmptyAllowed>[0];
+
   it("re-anchors Retry to the exhausted owner but not to a nudge or an unrelated owner", () => {
     const feed = [
       { kind: "notice", ref: "u1#0", body: { text: "Try sending again.", empty_nudge_exhausted: true } },
@@ -1091,13 +1095,53 @@ describe("empty-turn auto nudge exhaustion anchor", () => {
     ];
     const owners = exhaustedEmptyOwnerIds(feed);
     expect(owners.has("u1#0")).toBe(true);
-    const ownerLine = { kind: "segment", id: "seg:u1#0", seg: { emptyResponse: true, user: { id: "u1#0" } } } as unknown as Parameters<typeof retryEmptyAllowed>[0];
-    expect(retryEmptyAllowed(ownerLine, "seg:u6#0", owners)).toBe(true);
+    const ownerLine = seg("seg:u1#0", "u1#0");
+    const nudge = seg("seg:u4#0", "u4#0", { emptyResponse: undefined, user: { id: "u4#0", injected: { state: "answer_again" } } });
+    expect(retryEmptyAllowed(ownerLine, "seg:u6#0", owners, [ownerLine, nudge])).toBe(true);
     // A real injected nudge segment is never marked emptyResponse (it is not the owner), so no Retry attaches there.
-    const nudgeLine = { kind: "segment", id: "seg:u6#0", seg: { user: { id: "u6#0", injected: { state: "answer_again" } } } } as unknown as Parameters<typeof retryEmptyAllowed>[0];
-    expect(retryEmptyAllowed(nudgeLine, "seg:u6#0", owners)).toBe(false);
+    expect(retryEmptyAllowed(nudge, "seg:u6#0", owners, [ownerLine, nudge])).toBe(false);
     // An earlier owner without the exhaustion anchor stays gated (the existing out-of-order protection).
-    const other = { kind: "segment", id: "seg:u9#0", seg: { emptyResponse: true, user: { id: "u9#0" } } } as unknown as Parameters<typeof retryEmptyAllowed>[0];
-    expect(retryEmptyAllowed(other, "seg:u6#0", owners)).toBe(false);
+    const other = seg("seg:u9#0", "u9#0");
+    expect(retryEmptyAllowed(other, "seg:u6#0", owners, [other, nudge])).toBe(false);
+  });
+
+  it("works on projected chat lines across a later ordinary turn", () => {
+    const items: Item[] = [
+      u(1, "old question"),
+      tool(2, "t2"), res(3, "t2"),
+      answerAgain(4, "u4#0"), a(5, " "),
+      u(6, "a newer question"), a(7, "answered"),
+    ];
+    const lines = chatLines(items, { live: false });
+    const oldOwner = lines.find((l) => l.kind === "segment" && l.seg.user?.text === "old question");
+    const newerOwner = lines.find((l) => l.kind === "segment" && l.seg.user?.text === "a newer question");
+    if (oldOwner?.kind !== "segment" || newerOwner?.kind !== "segment") throw new Error("owners missing");
+    const feed = [{ kind: "notice", body: { empty_nudge_exhausted: true, owner_item_id: "u1#0" } }];
+    const owners = exhaustedEmptyOwnerIds(feed);
+    expect(retryEmptyAllowed(oldOwner, newerOwner.id, owners, lines)).toBe(false);
+  });
+
+  it("only keeps Retry on the exhausted owner when everything after it is its own nudge episode", () => {
+    const feed = [{ kind: "notice", body: { text: "x", empty_nudge_exhausted: true, owner_item_id: "u1#0" } }];
+    const owners = exhaustedEmptyOwnerIds(feed);
+    const owner = seg("seg:u1#0", "u1#0");
+    const nudge1 = seg("seg:u4#0", "u4#0", { emptyResponse: undefined, user: { id: "u4#0", injected: { state: "answer_again" } } });
+    const nudge2 = seg("seg:u6#0", "u6#0", { emptyResponse: undefined, user: { id: "u6#0", injected: { state: "answer_again" } } });
+    // A newer ordinary owner turn after the episode means the old payload would replay out of order: no Retry.
+    const newerOwner = seg("seg:u8#0", "u8#0", { emptyResponse: false });
+    expect(retryEmptyAllowed(owner, "seg:u8#0", owners, [owner, nudge1, nudge2, newerOwner])).toBe(false);
+    // A non-segment line (API error / notice / day divider) after the nudges also breaks the episode.
+    const errorLine = { kind: "apiError", id: "err-1", item: { id: "e1" } } as unknown as Parameters<typeof retryEmptyAllowed>[0];
+    expect(retryEmptyAllowed(owner, "err-1", owners, [owner, nudge1, errorLine])).toBe(false);
+    // The original exhausted episode with only its nudges after it keeps Retry.
+    expect(retryEmptyAllowed(owner, "seg:u6#0", owners, [owner, nudge1, nudge2])).toBe(true);
+  });
+
+  it("reads the owner id from the notice body and still understands legacy Ref notices", () => {
+    const feed = [
+      { kind: "notice", body: { empty_nudge_exhausted: true, owner_item_id: "u-body#0" } },
+      { kind: "notice", ref: "u-ref#0", body: { empty_nudge_exhausted: true } },
+    ];
+    expect([...exhaustedEmptyOwnerIds(feed)].sort()).toEqual(["u-body#0", "u-ref#0"]);
   });
 });

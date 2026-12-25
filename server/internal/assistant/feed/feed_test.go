@@ -228,3 +228,23 @@ func TestHiddenFromExtensionFailsClosed(t *testing.T) {
 		t.Fatalf("conversations shown %v, want [plain]", got)
 	}
 }
+
+// A missing-reply exhaustion notice is the conversation's own line even when an older hub stored the owner item id
+// in Ref. The filter must not read that Ref as a to-do id and hide the notice when the id is not a known to-do (#34938).
+func TestExtensionFeedKeepsEmptyNudgeExhaustedNoticeWithLegacyRef(t *testing.T) {
+	h := memoryHost(t)
+	at := time.Now()
+	body, _ := json.Marshal(assistantwire.FeedNoticeBody{
+		Text:                "The Assistant did not give an answer. Try sending your message again.",
+		EmptyNudgeExhausted: true,
+		OwnerItemID:         "u1#0",
+	})
+	items := []assistantwire.FeedItem{
+		{ID: "exhausted-new", Conversation: "conv", At: at, Kind: feedNotice, Body: body},
+		{ID: "exhausted-legacy", Conversation: "conv", At: at, Kind: feedNotice, Ref: "u1#0", Body: body},
+	}
+	out, _, _ := ExtensionFeed(New(h), context.Background(), items, map[string]*testPlan{}, planTasks, h.said)
+	if want := []string{"exhausted-new", "exhausted-legacy"}; !slices.Equal(ids(out), want) {
+		t.Fatalf("items %v, want %v (exhaustion notices are conversation notices, not to-do refs)", ids(out), want)
+	}
+}

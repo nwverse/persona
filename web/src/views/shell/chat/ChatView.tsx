@@ -4636,8 +4636,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // the last line (the injected nudge segments are). The exhaustion feed notice re-anchors Retry to that owner row.
   const exhaustedEmptyOwners = useMemo(() => exhaustedEmptyOwnerIds(taskFeed), [taskFeed]);
   const emptyRetryFor = useCallback((line: ChatLine) => (
-    !detached && !viewingHistory && retryEmptyAllowed(line, lastLine?.id, exhaustedEmptyOwners) ? emptyAction : undefined
-  ), [detached, viewingHistory, emptyAction, lastLine?.id, exhaustedEmptyOwners]);
+    !detached && !viewingHistory && retryEmptyAllowed(line, lastLine?.id, exhaustedEmptyOwners, lines) ? emptyAction : undefined
+  ), [detached, viewingHistory, emptyAction, lastLine?.id, exhaustedEmptyOwners, lines]);
   // the failure notice "Retry" was pressed on: kept here, not in the note, so it stays gone while the session goes through
   // needs-you and back before the hub clears it (iOS ChatView @State retried)
   const [retriedOn, setRetried] = useState<{ chat: string; reason?: string }>();

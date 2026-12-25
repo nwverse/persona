@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -31,6 +32,8 @@ type fakeHost struct {
 	queued  int
 	sends   int
 	feed    []string
+	refs    []string
+	bodies  []any
 }
 
 var _ Host = (*fakeHost)(nil)
@@ -38,13 +41,15 @@ var _ Host = (*fakeHost)(nil)
 func (h *fakeHost) AfterSettle(_ context.Context, _ func(context.Context, string, string), machine, sid string) {
 	h.settled = append(h.settled, machine+"/"+sid)
 }
-func (h *fakeHost) AppendFeedOnce(_ context.Context, id, _, _, _ string, _ any) (bool, error) {
+func (h *fakeHost) AppendFeedOnce(_ context.Context, id, _, _, ref string, body any) (bool, error) {
 	for _, existing := range h.feed {
 		if existing == id {
 			return false, nil // mirrors the store's once-per-id feed write
 		}
 	}
 	h.feed = append(h.feed, id)
+	h.refs = append(h.refs, ref)
+	h.bodies = append(h.bodies, body)
 	return true, nil
 }
 func (h *fakeHost) HeldBy(context.Context, string, string) *proto.Interaction { return h.held }
@@ -375,4 +380,94 @@ func TestRecoverBoundedNudgesAndExhaustion(t *testing.T) {
 			t.Fatalf("disabled: sends=%d feed=%d, want 0/0", h.sends, len(h.feed))
 		}
 	})
+}
+
+// A turn error must stop recovery before EVERY attempt, including a nudge turn that itself errored and ended with no
+// final text: the notice is written once and no further model call is spent (#34938 review).
+func TestRecoverStopsOnErrorAfterANudge(t *testing.T) {
+	const machine, sid = "server", "main-chat"
+	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Summarize the run.", ClientMsgID: "app-1"}
+	tool := proto.Item{ID: "t2#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tool", ToolName: "Bash"}
+	result := proto.Item{ID: "r3#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool", Text: "ok"}
+	newNudge := func(seq int) proto.Item {
+		return proto.Item{ID: fmt.Sprintf("u%d#0", seq), Seq: seq, Role: "user", Kind: proto.KindText,
+			Text:     prompts.RenderAssistantAnswerAgain(prompts.AssistantAnswerAgain{Language: "en"}),
+			Injected: &proto.Injected{Kind: proto.InjectedSystem, State: "answer_again"}}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		errorKind string
+		wantSend  int
+	}{
+		{name: "error after the first nudge", errorKind: proto.TurnErrorTransient, wantSend: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			c, h := newFake(t)
+			h.claim = true
+			h.HandleCalls(func(context.Context, string, string, any) (any, error) { return nil, nil })
+			c.RememberInput(ctx, machine, sid, "app-1", time.Now())
+			h.page = []proto.Item{owner, tool, result}
+			c.Recover(ctx, machine, proto.Session{SessionID: sid, Status: proto.StatusDone})
+			if h.sends != 1 {
+				t.Fatalf("first settle sends = %d, want 1", h.sends)
+			}
+			// The nudge turn ended in an error with no assistant text: the durable marker is in the page.
+			h.page = []proto.Item{owner, tool, result, newNudge(4)}
+			c.Recover(ctx, machine, proto.Session{
+				SessionID: sid, Status: proto.StatusDone, TurnError: "upstream failed", TurnErrorKind: tc.errorKind,
+			})
+			if h.sends != tc.wantSend {
+				t.Fatalf("sends after errored nudge = %d, want %d (no extra model call)", h.sends, tc.wantSend)
+			}
+			if len(h.feed) != 1 {
+				t.Fatalf("notices = %d, want one manual-retry notice", len(h.feed))
+			}
+			// A repeated settle keeps the notice once and still sends nothing.
+			c.Recover(ctx, machine, proto.Session{
+				SessionID: sid, Status: proto.StatusDone, TurnError: "upstream failed", TurnErrorKind: tc.errorKind,
+			})
+			if h.sends != tc.wantSend || len(h.feed) != 1 {
+				t.Fatalf("repeat changed sends=%d notices=%d", h.sends, len(h.feed))
+			}
+		})
+	}
+}
+
+// The exhaustion notice must not carry the owner id in Ref: extension feed filtering treats a non-empty notice Ref
+// as a to-do id and hides the line. The owner id travels in the body instead (#34938 review).
+func TestWriteExhaustedNoticeKeepsOwnerOutOfRef(t *testing.T) {
+	const machine, sid = "server", "main-chat"
+	owner := proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "go", ClientMsgID: "app-1"}
+	tool := proto.Item{ID: "t2#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tool", ToolName: "Bash"}
+	result := proto.Item{ID: "r3#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool", Text: "ok"}
+	ctx := t.Context()
+	c, h := newFake(t)
+	h.claim = true
+	h.HandleCalls(func(context.Context, string, string, any) (any, error) { return nil, nil })
+	c.RememberInput(ctx, machine, sid, "app-1", time.Now())
+	h.page = []proto.Item{owner, tool, result}
+	c.Recover(ctx, machine, proto.Session{SessionID: sid, Status: proto.StatusDone})
+	if h.sends != 1 {
+		t.Fatalf("first settle sends = %d, want 1", h.sends)
+	}
+	c.writeExhaustedNotice(ctx, machine, sid, owner, i18n.Lang("en"))
+	if len(h.feed) != 1 {
+		t.Fatalf("notices = %d, want 1", len(h.feed))
+	}
+	if h.refs[0] != "" {
+		t.Fatalf("notice ref = %q, want empty (owner id must not look like a to-do id)", h.refs[0])
+	}
+	var body struct {
+		EmptyNudgeExhausted bool   `json:"empty_nudge_exhausted"`
+		OwnerItemID         string `json:"owner_item_id"`
+	}
+	raw, _ := json.Marshal(h.bodies[0])
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("body %s: %v", raw, err)
+	}
+	if !body.EmptyNudgeExhausted || body.OwnerItemID != owner.ID {
+		t.Fatalf("body = %s, want exhausted marker with owner item id %q", raw, owner.ID)
+	}
 }
