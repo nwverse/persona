@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -31,15 +30,6 @@ func (s *Service) schedule() *schedule.Component {
 	}
 	c := schedule.NewWithFeatures(scheduleHost{s, s, s, s, s}, scheduleBriefing{s}, s.pageRoutine(), s.pushRoutine, schedule.WithOwnedSlotResolver(schedule.OwnedSlotResolver(&s.moduleRuntime)))
 	c.SetParkWake(s.listParkWakeOns, s.applyParkWakeOn)
-	c.SetFleetAutonomy(
-		func(ctx context.Context, callerMachine, callerSession, targetMachine string) bool {
-			_, historyOK := s.fleetStore().(resolvedInteractionInserter)
-			return historyOK && s.trustedInternalCaller(ctx, callerMachine, callerSession) && s.confirmedFleetMachine(ctx, targetMachine)
-		},
-		func(ctx context.Context, machine, session, toolName, op, setting, summary string, before, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, save func(context.Context) error) error {
-			return s.auditFleetAutonomy(ctx, machine, session, toolName, op, setting, summary, before, after, restoreTool, restoreArgs, proto.DecisionDirection, save)
-		},
-	)
 	c.SetScriptNodeCapable(func(m string) bool { return routinecheck.ScheduledScriptCapable(m, s.devs) })
 	s.backgroundComponents.schedule.CompareAndSwap(nil, c)
 	return s.backgroundComponents.schedule.Load()
@@ -368,10 +358,6 @@ func (h scheduleHost) ValidateTaskSelections(ctx context.Context, machine string
 
 func (h scheduleHost) WaitKey(machine string, session string, c proto.Session) string {
 	return h.s.waitKey(machine, session, c)
-}
-
-func (h scheduleHost) WaitPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
-	return h.s.waitPreparedCard(ctx, ix, op)
 }
 
 func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }

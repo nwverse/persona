@@ -15,9 +15,9 @@
       "outSha256": "e89aaac6e34c8d5fa89813bb4fdc1583025c5dd0a07bb6b176b283c10d049701"
     },
     "src/background.js": {
-      "srcSha256": "211c3cd01b888a03582577dd27be379179520cac566f9bed33a3ae62353ad341",
+      "srcSha256": "8843674338ebedfe5f1b83f546771035679543584aa426a126ca66c9ee7cf602",
       "out": "lib/background.js",
-      "outSha256": "e9bb5a0bfbffeba325531aded3842d103ef27468e7001e8b1f30e6e9d4b6316d"
+      "outSha256": "2a92705b6af02c8436444e5e8b123663b36449173f2aa67757aef4fa9638750d"
     },
     "src/cold-history.ts": {
       "srcSha256": "55c6e20b7b9460023b0cd50bcfe8de6cd69e88a74e717213606014a5a26e0689",

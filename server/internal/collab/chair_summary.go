@@ -301,7 +301,9 @@ func (e *Engine) commitChair(ctx context.Context, permit collabwire.TurnPermit, 
 		if _, err := e.chargeBudgetLocked(ctx, permit.GroupID, permit.RunID, tokens, e.now()); err != nil {
 			return err
 		}
-		_, err = e.chairEvaluateLocked(ctx, collabwire.ChairDecisionRequest{GroupID: permit.GroupID, RunID: permit.RunID, ChairID: permit.SpeakerID, Converged: true, Summary: text}, permit.TurnID)
+		summary, todos, card := linkProposals(text)
+		_, err = e.chairEvaluateLocked(ctx, collabwire.ChairDecisionRequest{GroupID: permit.GroupID, RunID: permit.RunID, ChairID: permit.SpeakerID,
+			Converged: true, Summary: summary, ProposedTodoIDs: todos, ProposedCardRef: card}, permit.TurnID)
 		return err
 	})
 }

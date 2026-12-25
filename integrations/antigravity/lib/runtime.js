@@ -36,7 +36,7 @@ import {
   MAX_SHARED_ADMISSION_WAIT_MS,
   resolveSharedAcpMax,
 } from "./start-gate.js";
-import{createTurnLiveTracker,turnOutputTokensFromSteps,turnRetryFromSteps}from"./live-tps.js";import{createSessionStateStore}from"./session-state.js";import{createPendingModels,PENDING_MODEL}from"./pending-model.js";import{createSummaryStateStore,isAgentIntroducedHead,isOrcaWorkerHead,isScheduledHead,resolveEffectiveContextWindow}from"./summary-db.js";import{createFileVersions}from"./file-versions.js";import{fileMtimeMs,historyMs,scanBrainIds}from"./history.js";import{backgroundNotice,backgroundRow,backgroundStart,extractBackground,isFailedPlannerStep,toolName}from"./background.js";import{daemonBinary,mcpServers,contextOpening,fileTagPattern}from"./compat.js";import{MCP_SERVER_NAMES,wirePackageName}from"../../runtime-sdk/lib/compat.js";import{createHash,randomBytes}from"node:crypto";import{closeSync,constants,existsSync,fstatSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,statSync,writeFileSync}from"node:fs";import{homedir}from"node:os";import{isAbsolute,basename,join,resolve}from"node:path";import"node:sqlite";import{setTimeout as delay}from"node:timers/promises";import{pathToFileURL}from"node:url";import{createRuntime,installCurrent,interactionId,isPagePrompt,page,RpcError,snippet,summaryOf,verifyPackage}from"../../runtime-sdk/index.js";import{isAssistantDir,stateDir}from"../../runtime-sdk/lib/identity.js";import{AgyAcpClient,isPidDead,sweepOrphanLaunchDirs}from"./acp.js";import{createCompatProbe,incompatibleError}from"./probe.js";import{readMediaImage}from"./media.js";import{discoverModels,EFFORT_SUFFIX,findConfiguredModel,isOrchestratorModel,mapModels,SIGNIN_TIMEOUT}from"./models.js";import{acpErrorLog,acpModelId,isAuthenticationRequired,isInlineMediaBudgetError,isInterruptedErrorText,nativeErrorStep,streamedErrorInfo}from"./errors.js";import{clearMediaBudget,GUARD_PLUGIN}from"./media-guard.js";import{credentialStampReader}from"./sign-in.js";import { usageAccountFromQuota } from "./usage.js";
+import{createTurnLiveTracker,turnOutputTokensFromSteps,turnRetryFromSteps}from"./live-tps.js";import{createSessionStateStore}from"./session-state.js";import{createPendingModels,PENDING_MODEL}from"./pending-model.js";import{createSummaryStateStore,isAgentIntroducedHead,isOrcaWorkerHead,isScheduledHead,resolveEffectiveContextWindow}from"./summary-db.js";import{createFileVersions}from"./file-versions.js";import{fileMtimeMs,historyMs,scanBrainIds}from"./history.js";import{backgroundNotice,backgroundRow,backgroundStart,extractBackground,isFailedPlannerStep,isServerRestartNotice,toolName}from"./background.js";import{daemonBinary,mcpServers,contextOpening,fileTagPattern}from"./compat.js";import{MCP_SERVER_NAMES,wirePackageName}from"../../runtime-sdk/lib/compat.js";import{createHash,randomBytes}from"node:crypto";import{closeSync,constants,existsSync,fstatSync,lstatSync,mkdirSync,openSync,readdirSync,readFileSync,readSync,realpathSync,statSync,writeFileSync}from"node:fs";import{homedir}from"node:os";import{isAbsolute,basename,join,resolve}from"node:path";import"node:sqlite";import{setTimeout as delay}from"node:timers/promises";import{pathToFileURL}from"node:url";import{createRuntime,installCurrent,interactionId,isPagePrompt,page,RpcError,snippet,summaryOf,verifyPackage}from"../../runtime-sdk/index.js";import{isAssistantDir,stateDir}from"../../runtime-sdk/lib/identity.js";import{AgyAcpClient,isPidDead,sweepOrphanLaunchDirs}from"./acp.js";import{createCompatProbe,incompatibleError}from"./probe.js";import{readMediaImage}from"./media.js";import{discoverModels,EFFORT_SUFFIX,findConfiguredModel,isOrchestratorModel,mapModels,SIGNIN_TIMEOUT}from"./models.js";import{acpErrorLog,acpModelId,isAuthenticationRequired,isInlineMediaBudgetError,isInterruptedErrorText,nativeErrorStep,streamedErrorInfo}from"./errors.js";import{clearMediaBudget,GUARD_PLUGIN}from"./media-guard.js";import{credentialStampReader}from"./sign-in.js";import { usageAccountFromQuota } from "./usage.js";
 import { createUsageWindows } from "./usage-windows.js";
 import{API_KEY_METHOD,discoverProviderModels,geminiKeyMode,redactLog}from"./provider.js";import{AgyAcpPool,isNativeOAuthChannel,NativeOAuthRecovery,NATIVE_UNSET,normalizeChannel}from"./pool.js";import{isPolicyDir,parsePolicyVersion,POLICY_DIR_NAME,policyDigest,policyDirOf,policyTemplateKey,readPolicy,readPolicyMeta,removePolicy,splitPolicy,splitPolicyNotes,SUPERVISION_ERROR_CODE,sweepOrphanPolicies,syncPolicy}from"./policy.js";import{buildInboxAgyArgs,GUEST_POLICY_ERROR_CODE,INBOX_ORIGIN,INBOX_PERMISSION_MODES,INBOX_POLICY_ERROR_CODE,isGuestToolAllowed,isInboxKnowledgeReadAllowed,isInboxOwnStepsReadAllowed,isInboxPersonaMcpAllowed,isInboxPersonaMcpEnvelope,isInboxToolPermissionDenied,isIsolatedPersonaMcpSchemaReadAllowed,normalizeGuestPolicy,normalizeInboxPolicy,removeInboxSettings,SAFE_TOKEN_RE,writeGuestSettings,writeInboxSettings}from"./inbox-policy.js";import{HUGE_TRANSCRIPT_READ_BYTES,agyModeToPersona,applyHandoffIdentities,captureTranscriptCursor,cleanAssistantText,cleanUserText,clearCheckpointIndexes,clearExtOutputSizeCache,clearItemsStateCache,completedReply,repeatedStreamTimeout,stalledContextError,externalOutputMetaOf,finishTurnDuration,forkReplyPosition,forkStepIndex,getCachedTranscriptSteps,getCheckpointIndex,getTranscriptRawCheckpoints,hasCachedItems,hasCachedTranscript,hydrateExternalSizesAsync,hydrateExternalSizesSync,insertTurnDuration,isCompactCommand,isObservedWake,isUpdateStepsTool,itemWeight,itemsStateCacheStats,LABEL,LIVE_TOOL_USE_ID,MAX_TRANSCRIPT_CACHE_BYTES,abortErr,beginHighWork,clearPagingBrain,makeWorkCtrl,mapElicitationAnswer,mapElicitationRequest,mapPermissionToolCall,markImmutableSteps,hasExternalOutput,nativeWorking,normalizePriority,personaModeToAgy,pinPagingBrain,promoteWorkCtrl,lookupCachedItem,PREFIX,protectActiveTranscript,protectBrainDir,readCheckpointSliceAsync,readTranscript,readTranscriptAsync,readTranscriptDeltaAsync,readTranscriptDeltaSync,releaseColdTranscriptCaches,rememberObservedWake,RUNTIME,saveCheckpointIndex,isSilentFinishTailNoise,silentFinishDisposition,captureStepIds,STEP_IDENTITY,copyStepSymbols,handoffReceiptKey,rememberHandoffIdentities,stepIdentity,stepWeight,stepsMaxSeq,stepsPrefixMatchesIds,stepsToItems,stepsToItemsAsync,stepsWeightRange,transcriptState,transcriptStateEvidence,transcriptStateFromEvidence,transcriptVersion,touchTranscriptRevision,verifiedTranscriptVersion,workspacePathOf}from"./map.js";const UNKNOWN_MODEL=/\bunknown model\b|\bmodel_not_found\b/i,SIGNED_IN_AGAIN="the Antigravity CLI signed in again",SIGN_IN_ERROR="agy reported a sign-in error",SIGNED_OUT=/\b(?:signed out|logged out|not signed in|not logged in|(?:log|sign)[ -]?in required|please (?:sign|log)[ -]?in|invalid_grant|re-?authenticat\w*|refresh[ _-]?token\b.*\b(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh[ _-]?token|revoked\b.*\b(?:log[ -]?in|credentials?))\b/i,AUTO_REFUSAL_NOTICE="agy \u62D2\u7EDD\u4E86 Auto \u6A21\u5F0F\uFF0C\u5DF2\u6539\u7531 Persona \u81EA\u52A8\u6279\u51C6\u6743\u9650\u8BF7\u6C42",AUTO_MODE_REFUSAL=/\bauto(?:\s+mode)?\b.*\b(?:not available|unavailable|unsupported|disabled|not rolled out|sandbox)\b|\b(?:invalid|unknown|unsupported)\s+mode(?:\s*id)?\b/i,AGY_NO_AUTO_MODES=["default","acceptEdits","plan","bypassPermissions"],MODE_NOTICE_STEP="PERSONA_MODE_NOTICE",HISTORY_EPOCH=".persona-history-epoch",STEERED_INPUTS=".persona-steered-inputs",SESSION_MODE=".persona-permission-mode",SESSION_MODEL=".persona-model",PERSONA_DRIVEN=".persona-driven",PERSONA_TITLE=".persona-title",VALID_MODES=new Set(["default","acceptEdits","plan","auto","bypassPermissions"]),RUNTIME_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,LAUNCHER_RE=/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/,PREFIX_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/,ASSISTANT_FOR_RE=/^[A-Za-z_][A-Za-z0-9_-]*$/,newToken=()=>randomBytes(4).toString("hex");function previewTitle(preview){const line=cleanUserText(preview).split(/\s*\n/)[0];if(/^Content of \S+:$/.test(line)||contextOpening(line))return"";const chars=[...line];return chars.length>60?chars.slice(0,60).join("").trimEnd()+"\u2026":chars.join("")}
 const AGY_FAILED_STEP_STATUSES = new Set(["ERROR", "CANCELLED", "CANCELED", "CORTEX_STEP_STATUS_ERROR", "CORTEX_STEP_STATUS_CANCELLED", "CORTEX_STEP_STATUS_CANCELED"]);
@@ -1567,7 +1567,9 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
       if ((silent || params.compact_only || /^\/compact$/i.test(turn.userText)) &&
           turn.written && !turn.cancelled && !turn.steering && !turn.hadBackground &&
           !params.images?.length && !turn.toolActivity && !permissionAsks.get(rawId)?.size &&
-          !steps.some(s => s.step_index > turn.exportedBaseMax && (s.type === "SYSTEM_MESSAGE" ||
+          !steps.some(s => s.step_index > turn.exportedBaseMax && (
+            (s.type === "SYSTEM_MESSAGE" || s.type === "CORTEX_STEP_TYPE_SYSTEM_MESSAGE") &&
+              (turn.hadWorkingChild || !isServerRestartNotice(s)) ||
             explicitInput(s) && cleanUserText(s.content) !== turn.userText || s.tool_calls?.length))) {
         turn.compactStopping = true;
         turn.cancelDeadline = workClock() + interruptSettleMs;
@@ -2843,6 +2845,61 @@ async function advanceRollingTailAsync(rawId, opts = {}) {
   });
 }
 
+function seedNavHighlightIndex(rawId, raw, fullCursor, mapped, exported, revisionRecord) {
+  if (stopped || archived.has(rawId) || !mapped || !Array.isArray(mapped.rawItems)) return;
+  let cursor = fullCursor;
+  let windowBaseState = mapped.capturedState;
+  let baseRawItems;
+  let windowRawItems;
+  if (cursor && windowBaseState) {
+    baseRawItems = mapped.capturedItems ?? mapped.rawItems.slice(0, mapped.capturedItemCount);
+    windowRawItems = splitWindowItems(baseRawItems, mapped.rawItems, mapped.capturedItemCount);
+  } else if (mapped.endState) {
+    cursor = captureTranscriptCursor(raw, 0, 0);
+    if (!cursor || cursor.trailingSteps.length > 0) return;
+    windowBaseState = mapped.endState;
+    baseRawItems = mapped.rawItems;
+    windowRawItems = [];
+  } else {
+    return;
+  }
+  const baseExt = extractNavItems(baseRawItems);
+  const winExt = extractNavItems(windowRawItems, baseExt.relevantToolUseIds, baseExt.turnAnswers);
+  const windowBaseMeta = computeStepMeta(null, raw.steps, 0, cursor.windowStartIndex, 0);
+  const meta = cursor.windowStartIndex < raw.steps.length
+    ? computeStepMeta(windowBaseMeta, raw.steps, cursor.windowStartIndex, raw.steps.length, 0) : windowBaseMeta;
+  const winBytes = stepsWeightRange(cursor.windowSteps) + stepsWeightRange(cursor.trailingSteps);
+  const bytes = 4096 + winBytes + baseExt.bytes + winExt.bytes;
+  saveNavHighlightIndex(rawId, {
+    cursor,
+    verified: cursor.unverifiedAppends === 0,
+    revisionRecord: revisionRecord || touchTranscriptRevision(cursor.target),
+    sentMsgVersion: sentMsgVersionOf(rawId),
+    windowBaseState,
+    baseEvents: baseExt.events,
+    baseAnswers: baseExt.answers,
+    baseRelevantToolUseIds: baseExt.relevantToolUseIds,
+    baseItemSeqById: baseExt.itemSeqById,
+    baseToolUseById: baseExt.toolUseById,
+    baseTurnAnswers: baseExt.turnAnswers,
+    baseBytes: baseExt.bytes,
+    windowEvents: winExt.events,
+    windowAnswers: winExt.answers,
+    windowItemSeqById: winExt.itemSeqById,
+    windowToolUseById: winExt.toolUseById,
+    windowBytes: winExt.bytes,
+    windowBaseMeta,
+    meta,
+    toSeq: mapped.toSeq,
+    branch: raw.branch || "",
+    revision: raw.revision || "",
+    compact: !!raw.compact,
+    exportedHistory: exported.history,
+    sourceRevision: raw.updateVersion || 0,
+    bytes,
+  });
+}
+
 function seedListedIncState(rawId, raw, fullCursor, parsed, bg, exported, revisionRecord) {
   if (stopped || archived.has(rawId) || !parsed) return;
   let cursor = fullCursor;
@@ -3951,61 +4008,6 @@ function extractNavItems(items, priorRelevantToolUseIds = null, priorTurnAnswers
     turnAnswers: { count: turnAnswerCount, chars: turnAnswerChars },
     bytes,
   };
-}
-
-function seedNavHighlightIndex(rawId, raw, fullCursor, mapped, exported, revisionRecord) {
-  if (stopped || archived.has(rawId) || !mapped || !Array.isArray(mapped.rawItems)) return;
-  let cursor = fullCursor;
-  let windowBaseState = mapped.capturedState;
-  let baseRawItems;
-  let windowRawItems;
-  if (cursor && windowBaseState) {
-    baseRawItems = mapped.capturedItems ?? mapped.rawItems.slice(0, mapped.capturedItemCount);
-    windowRawItems = splitWindowItems(baseRawItems, mapped.rawItems, mapped.capturedItemCount);
-  } else if (mapped.endState) {
-    cursor = captureTranscriptCursor(raw, 0, 0);
-    if (!cursor || cursor.trailingSteps.length > 0) return;
-    windowBaseState = mapped.endState;
-    baseRawItems = mapped.rawItems;
-    windowRawItems = [];
-  } else {
-    return;
-  }
-  const baseExt = extractNavItems(baseRawItems);
-  const winExt = extractNavItems(windowRawItems, baseExt.relevantToolUseIds, baseExt.turnAnswers);
-  const windowBaseMeta = computeStepMeta(null, raw.steps, 0, cursor.windowStartIndex, 0);
-  const meta = cursor.windowStartIndex < raw.steps.length
-    ? computeStepMeta(windowBaseMeta, raw.steps, cursor.windowStartIndex, raw.steps.length, 0) : windowBaseMeta;
-  const winBytes = stepsWeightRange(cursor.windowSteps) + stepsWeightRange(cursor.trailingSteps);
-  const bytes = 4096 + winBytes + baseExt.bytes + winExt.bytes;
-  saveNavHighlightIndex(rawId, {
-    cursor,
-    verified: cursor.unverifiedAppends === 0,
-    revisionRecord: revisionRecord || touchTranscriptRevision(cursor.target),
-    sentMsgVersion: sentMsgVersionOf(rawId),
-    windowBaseState,
-    baseEvents: baseExt.events,
-    baseAnswers: baseExt.answers,
-    baseRelevantToolUseIds: baseExt.relevantToolUseIds,
-    baseItemSeqById: baseExt.itemSeqById,
-    baseToolUseById: baseExt.toolUseById,
-    baseTurnAnswers: baseExt.turnAnswers,
-    baseBytes: baseExt.bytes,
-    windowEvents: winExt.events,
-    windowAnswers: winExt.answers,
-    windowItemSeqById: winExt.itemSeqById,
-    windowToolUseById: winExt.toolUseById,
-    windowBytes: winExt.bytes,
-    windowBaseMeta,
-    meta,
-    toSeq: mapped.toSeq,
-    branch: raw.branch || "",
-    revision: raw.revision || "",
-    compact: !!raw.compact,
-    exportedHistory: exported.history,
-    sourceRevision: raw.updateVersion || 0,
-    bytes,
-  });
 }
 
 async function advanceNavHighlightIndexAsync(rawId, opts = {}) {
@@ -5365,7 +5367,13 @@ function reconcileBackgroundLiveTools(rawId,turn,exported,steps=exported?.steps)
 function calibrateTurnLive(rawId,turn,exported){if(!turn?.live||turn.live.closed||!Number.isInteger(turn.exportedBaseMax))return;try{let steps=exported?.steps;if(!steps&&turn.liveSteps?.length>0){const delta=pollTurnExportDeltaSync(rawId,turn);delta&&(steps=delta.steps)}if(!steps){if(isUncachedHugeTranscript(rawId)){refreshTurnExportAsync(rawId,turn);return}steps=exportedTranscriptOf(rawId).steps}reconcileBackgroundLiveTools(rawId,turn,exported,steps);if(turn.calibratedSteps?.deref()===steps)return;turn.calibratedSteps=new WeakRef(steps),turn.live.retry(turnRetryFromSteps(steps,turn.exportedBaseMax));const total=turnOutputTokensFromSteps(steps,turn.exportedBaseMax);total>0&&turn.live.calibrate(total)}catch{}}
 function captureCarriedRollingTail(rawId,turn,baseRaw,base,priorPending,rawCursor){const entry=turn._preStartTail??rollingTails.get(rawId);turn._preStartTail=void 0;if(!entry||entry.live||!entry.cursor||!entry.endState||entry.sentMsgVersion!==sentMsgVersionOf(rawId)||priorPending.length||nativeCuts.has(rawId)||promptRetriesFor(rawId)||promptNoticesFor(rawId)||modeNotices.has(rawId)||forkSeeds.has(rawId)||base.history!==entry.exportedHistory||base.steps.length!==entry.meta?.count||entry.compact!==!!baseRaw.compact)return null;const ver=transcriptVersion(brainDirOf(rawId),!0);if(!ver||entry.cursor.target!==ver.target||entry.cursor.fileMeta!==ver.fileMeta||entry.cursor.receiptVersion!==ver.receiptVersion||entry.cursor.byteLength!==ver.size||!entry.cursor.metaStable&&!(rawCursor&&entry.cursor.hash===rawCursor.hash))return null;if(entry.meta.count>0){const lastBase=base.steps[base.steps.length-1];if(entry.meta.lastStep?.step_index!==lastBase?.step_index||entry.meta.lastStep?.created_at!==lastBase?.created_at)return null}return{entry,sentMsgVersion:entry.sentMsgVersion}}
 function installCarriedRollingTail(rawId,pid,turn,expectedSentMsgVersion){const carried=turn._carriedTail;turn._carriedTail=void 0;if(!carried?.entry||liveOverlay(pid)!==turn||sentMsgVersionOf(rawId)!==expectedSentMsgVersion)return;const liveTr=withModeNotice(rawId,transcriptOf(rawId));if(!liveTr||liveTr.live!==turn||liveTr.immutablePrefix!==carried.entry.meta.count)return;const prev=carried.entry,base=trimTailItems(prev.items,MAX_ROLLING_TAIL_ENTRY_BYTES-4096,prev);saveRollingTail(rawId,{...base,bytes:base.bytes+4096,live:new WeakRef(turn),sentMsgVersion:expectedSentMsgVersion,history:liveTr.history,offset:liveTr.immutablePrefix,windowBaseState:prev.endState})}
-function prepareLiveTurn(rawId,turn){turn.releaseTranscript=protectActiveTranscript(brainDirOf(rawId));const baseRaw=readTranscript(brainDirOf(rawId),!0),base=exportedTranscriptOf(rawId,baseRaw),curMax=maxStepIndex(base.steps),previous=promptFailures.get(rawId);turn.previousDeadline=previous?.deadlineIndex!==void 0&&previous.input===inputKey(rawId,base)&&!completedReply(lastRelevantStep(base.steps,previous.deadlineIndex-1)??{});let pending=unexportedTurns.get(rawId);pending&&pendingReplaced(rawId,pending,base,curMax)&&(unexportedTurns.delete(rawId),pending=void 0);const priorPending=pending?.steps??[],rawCursor=!nativeCuts.has(rawId)&&!promptRetriesFor(rawId)&&!promptNoticesFor(rawId)&&!forkSeeds.has(rawId)?captureTranscriptCursor(baseRaw,0,0):null;turn._carriedTail=captureCarriedRollingTail(rawId,turn,baseRaw,base,priorPending,rawCursor);const baseMax=maxStepIndex([...base.steps,...priorPending]);turn.base=priorPending.length?pending.base:base,Object.assign(turn,captureTurnInputCursor(base,curMax,pending?.inputCount)),turn.priorPending=priorPending,turn.hadBackground=backgroundTasks(rawId,base.steps).running.length>0,turn.historySeq=priorPending.length?pending.seq:turn.seq,turn.baseMaxIndex=baseMax,turn.nextStepIndex=baseMax+1,turn.startedIso=new Date().toISOString(),pending&&typeof turn.userText=="string"&&(turn.latestInput=capturePendingInput(turn,pending)),turn.liveSteps=[],turn.liveTextCommitted=!1,turn.activeThoughtStep=turn.liveStep=null,turn.pendingThought="",turn.liveToolsById=new Map,turn.nextToolNum=0,turn.exportCursor=rawCursor&&!rawCursor.trailingSteps.length&&(rawCursor.windowBaseStepIndex===curMax||curMax===-1&&rawCursor.windowStartIndex===0)?rawCursor:null,turn.live=trackTurnLive(toPersonaId(rawId),Date.parse(turn.startedIso)||Date.now())}
+function prepareLiveTurn(rawId,turn){turn.releaseTranscript=protectActiveTranscript(brainDirOf(rawId));const baseRaw=readTranscript(brainDirOf(rawId),!0),base=exportedTranscriptOf(rawId,baseRaw),curMax=maxStepIndex(base.steps),previous=promptFailures.get(rawId);turn.previousDeadline=previous?.deadlineIndex!==void 0&&previous.input===inputKey(rawId,base)&&!completedReply(lastRelevantStep(base.steps,previous.deadlineIndex-1)??{});let pending=unexportedTurns.get(rawId);pending&&pendingReplaced(rawId,pending,base,curMax)&&(unexportedTurns.delete(rawId),pending=void 0);const priorPending=pending?.steps??[],rawCursor=!nativeCuts.has(rawId)&&!promptRetriesFor(rawId)&&!promptNoticesFor(rawId)&&!forkSeeds.has(rawId)?captureTranscriptCursor(baseRaw,0,0):null;turn._carriedTail=captureCarriedRollingTail(rawId,turn,baseRaw,base,priorPending,rawCursor);const baseMax=maxStepIndex([...base.steps,...priorPending]);turn.base=priorPending.length?pending.base:base,Object.assign(turn,captureTurnInputCursor(base,curMax,pending?.inputCount)),turn.priorPending=priorPending;
+  const bg = backgroundTasks(rawId, base.steps);
+  turn.hadBackground = bg.running.length > 0;
+  if (turn.compaction && !turn.hadBackground) {
+    turn.hadWorkingChild = [...bg.invokedSubagents.keys()].some(id => nativeWorking(nativeStateOf(id)));
+  }
+  turn.historySeq=priorPending.length?pending.seq:turn.seq,turn.baseMaxIndex=baseMax,turn.nextStepIndex=baseMax+1,turn.startedIso=new Date().toISOString(),pending&&typeof turn.userText=="string"&&(turn.latestInput=capturePendingInput(turn,pending)),turn.liveSteps=[],turn.liveTextCommitted=!1,turn.activeThoughtStep=turn.liveStep=null,turn.pendingThought="",turn.liveToolsById=new Map,turn.nextToolNum=0,turn.exportCursor=rawCursor&&!rawCursor.trailingSteps.length&&(rawCursor.windowBaseStepIndex===curMax||curMax===-1&&rawCursor.windowStartIndex===0)?rawCursor:null,turn.live=trackTurnLive(toPersonaId(rawId),Date.parse(turn.startedIso)||Date.now())}
 function trackTurnLive(pid,startedAtMs){return createTurnLiveTracker({startedAtMs,throttleMs:options.liveThrottleMs,heartbeatMs:options.liveHeartbeatMs,isWatching:()=>rt.watching(pid),onEmit:live=>rt.live(pid,live)})}
 
   // Apply the pure turn-machine's IO directives for a cycle reset/reopen. The machine

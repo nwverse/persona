@@ -72,6 +72,17 @@ extension LookupSource {
         case .linked(let words): DrawnWords(words)
         }
     }
+
+    /// The words as this layout of them has them: a chat draws a line break of the source as one, the knowledge base, a Lark
+    /// message or an extension's card as a space, which only the layout tells.
+    func drawn(as placed: [(origin: CGPoint, layout: Text.Layout)]) -> DrawnWords {
+        let words = drawn
+        guard case .markdown(let content) = self, let layout = placed.first?.layout else { return words }
+        let lines = DrawnPlaces.paragraphs(in: layout)
+        if words.paragraphs.count == lines { return words }
+        let spaced = DrawnWords.of(content, spaces: true)
+        return spaced.paragraphs.count == lines ? spaced : DrawnWords(text: "", links: []) // neither: no word is guessed
+    }
 }
 
 private struct PressableLinks: ViewModifier {
@@ -106,27 +117,17 @@ struct LinkPressHit {
     /// The link at `point` (in the block), if a glyph of one is there or within a fingertip's reach of it. None when
     /// the block's layout and its words are not the same characters.
     static func find(at point: CGPoint, in placed: [(origin: CGPoint, layout: Text.Layout)], words source: LookupSource) -> LinkPressHit? {
-        guard placed.count == 1, let (origin, layout) = placed.first else { return nil } // a block is one text
-        let words = source.drawn, length = words.text.utf16.count
-        var places = DrawnPlaces(words)
-        var glyphs: [(line: Int, at: Int, rect: CGRect)] = []
+        let words = source.drawn
+        guard let glyphs = LookupGeometry.glyphs(in: placed, words: words) else { return nil }
         var near: (at: Int?, distance: CGFloat)?
-        for (n, line) in layout.enumerated() {
-            places.next(line)
-            let box = line.typographicBounds.rect.offsetBy(dx: origin.x, dy: origin.y), dy = max(box.minY - point.y, 0, point.y - box.maxY)
-            for run in line {
-                for glyph in run {
-                    let rect = glyph.typographicBounds.rect.offsetBy(dx: origin.x, dy: origin.y), at = places.place(of: glyph)
-                    if let at { glyphs.append((n, at, rect)) }
-                    let d = hypot(max(rect.minX - point.x, 0, point.x - rect.maxX), dy)
-                    if d <= Theme.Space.xs, near.map({ d < $0.distance }) ?? true { near = (at, d) }
-                }
-            }
+        for glyph in glyphs {
+            let dx = max(glyph.box.minX - point.x, 0, point.x - glyph.box.maxX), dy = max(glyph.lineBox.minY - point.y, 0, point.y - glyph.lineBox.maxY)
+            let d = hypot(dx, dy)
+            if d <= Theme.Space.xs, near.map({ d < $0.distance }) ?? true { near = (glyph.at, d) }
         }
-        guard let at = near?.at, glyphs.allSatisfy({ $0.at < length }), let link = words.links.first(where: { NSLocationInRange(at, $0.range) }) else { return nil }
-        let boxes = Dictionary(grouping: glyphs.filter { NSLocationInRange($0.at, link.range) }, by: \.line).sorted { $0.key < $1.key }
+        guard let at = near?.at, let link = words.links.first(where: { NSLocationInRange(at, $0.range) }) else { return nil }
         return LinkPressHit(url: link.url, words: (words.text as NSString).substring(with: link.range),
-                            rects: boxes.compactMap { $0.value.map(\.rect).reduce(nil) { $0?.union($1) ?? $1 } })
+                            rects: LookupGeometry.lineRects(for: link.range, in: glyphs))
     }
 }
 

@@ -204,16 +204,20 @@ func (d *hostTellDelivery) TellDeliveryReceipt(ctx context.Context, key string) 
 	return receipt, res.Found, nil
 }
 
+// hostTaskCaller is the subset of *ext.Hub the workout task port uses; tests substitute a stand-in.
+type hostTaskCaller interface {
+	Call(ctx context.Context, method string, params, out any) error
+}
+
 // hostWorkoutTasks adapts the deterministic workout task port.
 type hostWorkoutTasks struct {
-	hub *ext.Hub
+	hub hostTaskCaller
 }
 
 var _ devices.WorkoutTaskPort = (*hostWorkoutTasks)(nil)
 
 func (p *hostWorkoutTasks) EnsureWorkoutTask(ctx context.Context, task devices.WorkoutTask) (devices.WorkoutTaskConfirmation, error) {
-	var res hostWorkoutTaskResult
-	err := p.hub.Call(ctx, hostWorkoutTaskMethod, hostWorkoutTaskParams{
+	params := hostWorkoutTaskParams{
 		TaskID:         task.ID,
 		WorkoutID:      task.WorkoutID,
 		IdempotencyKey: task.IdempotencyKey,
@@ -221,7 +225,17 @@ func (p *hostWorkoutTasks) EnsureWorkoutTask(ctx context.Context, task devices.W
 		Activity:       task.Activity,
 		TrainingDay:    task.TrainingDay.Date,
 		Report:         task.ReportDocument,
-	}, &res)
+	}
+	var res hostWorkoutTaskResult
+	err := p.hub.Call(ctx, hostWorkoutTaskMethod, params, &res)
+	if err != nil && params.Report != "" && hostTaskRejectsReport(err) {
+		// An older hub decodes with DisallowUnknownFields and rejects the additive report field as
+		// invalid_params. Retry once without it so the task and its receipt are still created; capability is
+		// detected from the wire error, never from a version string. Other errors (unavailable, network) do not
+		// degrade, and a hub that accepts report succeeds on the first call with the full payload.
+		params.Report = ""
+		err = p.hub.Call(ctx, hostWorkoutTaskMethod, params, &res)
+	}
 	if err != nil {
 		return devices.WorkoutTaskConfirmation{}, err
 	}
@@ -229,6 +243,13 @@ func (p *hostWorkoutTasks) EnsureWorkoutTask(ctx context.Context, task devices.W
 		return devices.WorkoutTaskConfirmation{}, devices.ErrDeliveryUnknown
 	}
 	return devices.WorkoutTaskConfirmation{TaskID: res.TaskID, Created: res.Created}, nil
+}
+
+// hostTaskRejectsReport reports the strict-decoder rejection an older hub returns for the unknown report field.
+// Code is the stable wire contract; the decoder message is intentionally not matched.
+func hostTaskRejectsReport(err error) bool {
+	var wireErr *ext.Error
+	return errors.As(err, &wireErr) && wireErr.Code == "invalid_params"
 }
 
 func (svc *service) hostInstallationRef() string {

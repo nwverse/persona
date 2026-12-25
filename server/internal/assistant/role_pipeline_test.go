@@ -331,7 +331,7 @@ func TestTodoRolePipelineSummaryProjectionAndLiveUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	list, _ = s.listedTodos(t.Context(), false)
-	if rp := list[0].RolePipeline; rp == nil || rp.State != "rework" || rp.LastFinding != "timer leak" || !rp.Stages[2].SentBack || rp.ReworkRounds != 1 {
+	if rp := list[0].RolePipeline; rp == nil || rp.State != "rework" || rp.LastFinding == "" || rp.LastFinding != rp.HumanReason || strings.Contains(rp.LastFinding, "timer leak") || !strings.Contains(rp.TechnicalDetail, "timer leak") || !rp.Stages[2].SentBack || rp.ReworkRounds != 1 {
 		t.Fatalf("summary rework: %+v", rp)
 	}
 	off := false
@@ -362,7 +362,7 @@ func TestRolePipelineSummaryClearsReworkAfterPass(t *testing.T) {
 	}
 	list, err := s.listedTodos(t.Context(), false)
 	require(t, !(err != nil || len(list) != 1 || list[0].RolePipeline == nil), "rework summary: %+v %v", list, err)
-	if rp := list[0].RolePipeline; rp.State != assistantwire.RolePipelineStateRework || !rp.Stages[1].SentBack || rp.LastFinding != "timer leak" {
+	if rp := list[0].RolePipeline; rp.State != assistantwire.RolePipelineStateRework || !rp.Stages[1].SentBack || rp.LastFinding == "" || rp.LastFinding != rp.HumanReason || strings.Contains(rp.LastFinding, "timer leak") || !strings.Contains(rp.TechnicalDetail, "timer leak") {
 		t.Fatalf("active rework should carry its sent-back stage and finding: %+v", rp)
 	}
 	if _, _, err := s.applyRolePipelineReceipt(t.Context(), todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: second}, 0, time.Now()); err != nil {
