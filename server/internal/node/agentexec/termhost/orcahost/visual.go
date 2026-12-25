@@ -35,8 +35,10 @@ const (
 
 // orcaTheme gives the variables Orca offers its pages (--background, --chart-1…) Persona's values. Every client hands a
 // page its own colors, light or dark, as --p-*, so this is the only place that knows both names. One a client does not
-// give stays unset, and the page falls back to its own color. Primary is the ink: --p-accent-ink is the text on an accent
-// on the phones and an accent-colored text on the web. The charts take a client's chart colors where it gives them.
+// give stays unset, and the page falls back to its own color. The page lies on a card, so its background is the card's.
+// Primary is the ink: --p-accent-ink is the text on an accent on the phones and an accent-colored text on the web. A
+// client's chart colors go first (--p-chart-1…); the role colors after them stand in the order that keeps the first four
+// apart for color-blind readers in every client's light and dark theme.
 var orcaTheme = "<style>:root{" + strings.Join([]string{
 	"--background:var(--p-surface)", "--foreground:var(--p-ink)",
 	"--card:var(--p-inset)", "--card-foreground:var(--p-ink)",
@@ -48,8 +50,8 @@ var orcaTheme = "<style>:root{" + strings.Join([]string{
 	"--destructive:var(--p-red)", "--destructive-foreground:var(--p-surface)",
 	"--border:var(--p-border-strong)", "--input:var(--p-border-strong)", "--ring:var(--p-accent)",
 	"--radius:var(--p-radius-control)", "--font-sans:var(--p-font-sans)", "--font-mono:var(--p-font-mono)",
-	"--chart-1:var(--p-chart-1,var(--p-accent))", "--chart-2:var(--p-chart-2,var(--p-orange))", "--chart-3:var(--p-chart-3,var(--p-green))",
-	"--chart-4:var(--p-chart-4,var(--p-ai))", "--chart-5:var(--p-chart-5,var(--p-red))",
+	"--chart-1:var(--p-chart-1,var(--p-accent))", "--chart-2:var(--p-chart-2,var(--p-orange))", "--chart-3:var(--p-chart-3,var(--p-ai))",
+	"--chart-4:var(--p-chart-4,var(--p-green))", "--chart-5:var(--p-chart-5,var(--p-red))",
 }, ";") + "}</style>"
 
 var (

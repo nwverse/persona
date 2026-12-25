@@ -147,6 +147,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
 
       await page.addInitScript(
         ({ themeArg, surfaceArg, desktopArg, storageArg }) => {
+          if (window.origin === "null") return; // an HTML page's sandboxed frame: it has no storage
           localStorage.setItem("persona.token", "mock");
           localStorage.setItem("persona.language", "en");
           localStorage.setItem("persona.theme", themeArg);

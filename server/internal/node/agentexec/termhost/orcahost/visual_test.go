@@ -4,6 +4,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -65,6 +67,35 @@ func TestReadVisualGivesThePagePersonasTheme(t *testing.T) {
 	}
 	if bad := fake.Invalid(); len(bad) > 0 {
 		t.Fatalf("Orca's schema refused %v", bad)
+	}
+}
+
+// spec/fixtures/orca-visual holds a page as an agent writes one, its picture, and served.html, what the node makes of
+// them: the page the clients' own tests draw. UPDATE_GOLDEN=1 writes it again.
+func TestReadVisualServesTheSharedPage(t *testing.T) {
+	dir := filepath.Join("..", "..", "..", "..", "..", "..", "spec", "fixtures", "orca-visual")
+	file := func(name string) []byte {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	fake := orcarttest.New(t)
+	fake.SetVisual(orcaisotest.ChatID, "latency-by-region.html", string(file("latency-by-region.html")))
+	fake.SetVisualImage(orcaisotest.ChatID, "map.png", "image/png", file("map.png"))
+	page, err := readVisual(t, fake, orcaisotest.ChatID, "latency-by-region.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("UPDATE_GOLDEN") != "" {
+		if err := os.WriteFile(filepath.Join(dir, "served.html"), []byte(page), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if page != string(file("served.html")) {
+		t.Errorf("served.html is not what the node serves now; look at the difference and run with UPDATE_GOLDEN=1:\n%s", page)
 	}
 }
 
