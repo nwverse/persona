@@ -1,6 +1,7 @@
 package persona.feature.settings
 
 import androidx.compose.material3.Text
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -10,6 +11,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -37,7 +39,12 @@ class ReplyHtmlPageTest {
     @Test fun aPageTakesAPlaceWhenOneIsFree() {
         repeat(AssistantHtmlSandbox.MostRunning) { assertTrue(AssistantHtmlSandbox.claim()) }
         var wanted by mutableStateOf(true)
-        rule.setContent { Text(if (rememberRunningPlace(wanted)) "runs" else "waits") }
+        val said = mutableListOf<String>()
+        rule.setContent {
+            val words = when (rememberRunningPlace(wanted)) { true -> "runs"; false -> "waits"; null -> "has not asked" }
+            SideEffect { said += words }
+            Text(words)
+        }
         rule.onNodeWithText("waits").assertExists()
 
         AssistantHtmlSandbox.release()
@@ -46,8 +53,16 @@ class ReplyHtmlPageTest {
         assertEquals(AssistantHtmlSandbox.MostRunning, AssistantHtmlSandbox.running.get())
 
         wanted = false
-        rule.onNodeWithText("waits").assertExists()
+        rule.onNodeWithText("has not asked").assertExists()
         repeat(AssistantHtmlSandbox.MostRunning - 1) { AssistantHtmlSandbox.release() }
+        // With a place free from the start nothing says that it waits, not even for a frame.
+        rule.waitForIdle()
+        said.clear()
+        wanted = true
+        rule.onNodeWithText("runs").assertExists()
+        assertFalse("$said", "waits" in said)
+        wanted = false
+        rule.waitForIdle()
     }
 
     @Test fun aPageTakesTheColorOfWhatItLiesOn() {

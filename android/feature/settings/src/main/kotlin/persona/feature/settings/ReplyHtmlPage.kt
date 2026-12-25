@@ -78,7 +78,7 @@ private fun RunningPage(html: String, fills: Boolean = false, paused: Boolean = 
     var stopped by remember(html, run) { mutableStateOf(false) }
     val runs = rememberRunningPlace(wanted = !stopped && !paused)
     when {
-        runs -> key(html, run, theme) {
+        runs == true -> key(html, run, theme) {
             AndroidView(
                 factory = { context ->
                     WebView(context).also { view ->
@@ -101,23 +101,31 @@ private fun RunningPage(html: String, fills: Boolean = false, paused: Boolean = 
             )
         }
         stopped -> PageNote(stringResource(R.string.settings_card_html_stopped)) { run++ }
-        !paused -> PageNote(stringResource(R.string.settings_card_html_too_many))
+        runs == false -> PageNote(stringResource(R.string.settings_card_html_too_many))
     }
 }
 
-/** One of the [AssistantHtmlSandbox.MostRunning] places while [wanted]: held once one is free, given back when it no longer is. */
+/**
+ * Whether a page has one of the [AssistantHtmlSandbox.MostRunning] places: it takes one as soon as one is free and gives it
+ * back when it is no longer [wanted]. Null before it has asked, so nothing is said of waiting that was not.
+ */
 @Composable
-internal fun rememberRunningPlace(wanted: Boolean): Boolean {
-    var held by remember { mutableStateOf(false) }
+internal fun rememberRunningPlace(wanted: Boolean): Boolean? {
+    var held by remember { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(wanted) {
-        while (wanted && !held) {
-            if (AssistantHtmlSandbox.claim()) held = true else delay(PlaceRetryMillis)
+        while (wanted && held != true) {
+            val got = AssistantHtmlSandbox.claim()
+            held = got
+            if (!got) delay(PlaceRetryMillis)
         }
     }
     DisposableEffect(wanted) {
-        onDispose { if (held) { AssistantHtmlSandbox.release(); held = false } }
+        onDispose {
+            if (held == true) AssistantHtmlSandbox.release()
+            held = null
+        }
     }
-    return held && wanted
+    return held.takeIf { wanted }
 }
 
 @Composable
