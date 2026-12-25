@@ -27,16 +27,16 @@ type codexLimitSample struct {
 // package; the node shim keeps its own field-shaped view.
 type CodexLimitSample = codexLimitSample
 
-// CodexTailBytes is how much of a rollout's end is searched for the last token_count event.
-const CodexTailBytes = 512 << 10
+// codexTailBytes is how much of a rollout's end is searched for the last token_count event.
+const codexTailBytes = 512 << 10
 
 // LastCodexSampleFromTail scans a rollout tail backward for the newest Codex-owned token_count
-// rate_limits line. The caller is responsible for slicing the file's last CodexTailBytes and
+// rate_limits line. The caller is responsible for slicing the file's last codexTailBytes and
 // removing the first (cut) line; the scan itself is the exact line walk the node used.
 func LastCodexSampleFromTail(buf []byte) (CodexLimitSample, bool) {
 	for end := len(buf); end > 0; {
 		start := bytes.LastIndexByte(buf[:end], '\n') + 1
-		if s, ok := ParseCodexRateLimits(buf[start:end]); ok {
+		if s, ok := parseCodexRateLimits(buf[start:end]); ok {
 			return s, true
 		}
 		end = start - 1
@@ -59,9 +59,9 @@ func CodexAccountName(plan string) string {
 	return "Codex " + strings.ToUpper(plan[:1]) + plan[1:]
 }
 
-// AppendCodexWindow appends one parsed Codex window when it carries a percentage and a positive
+// appendCodexWindow appends one parsed Codex window when it carries a percentage and a positive
 // length; an epoch-second reset is converted to UTC.
-func AppendCodexWindow(windows []proto.UsageWindow, usedPercent *float64, minutes *int, resetsAt *int64) []proto.UsageWindow {
+func appendCodexWindow(windows []proto.UsageWindow, usedPercent *float64, minutes *int, resetsAt *int64) []proto.UsageWindow {
 	if usedPercent == nil || minutes == nil || *minutes <= 0 {
 		return windows
 	}
@@ -73,10 +73,10 @@ func AppendCodexWindow(windows []proto.UsageWindow, usedPercent *float64, minute
 	return append(windows, win)
 }
 
-// CodexCreditsAvailable reports whether a Codex rate_limits snapshot explicitly reports spendable
+// codexCreditsAvailable reports whether a Codex rate_limits snapshot explicitly reports spendable
 // credits behind its subscription windows: hasCredits must be true, spendControlReached must not
 // be true, and either unlimited is true or balance parses as a finite positive number.
-func CodexCreditsAvailable(hasCredits, unlimited bool, balance json.RawMessage, spendControlReached *bool) bool {
+func codexCreditsAvailable(hasCredits, unlimited bool, balance json.RawMessage, spendControlReached *bool) bool {
 	if spendControlReached != nil && *spendControlReached {
 		return false
 	}
@@ -118,9 +118,9 @@ func parsePositiveCodexBalance(raw json.RawMessage) (float64, bool) {
 	return v, true
 }
 
-// ParseCodexRateLimits reads one rollout line; ok only for a token_count event of Codex's own limit
+// parseCodexRateLimits reads one rollout line; ok only for a token_count event of Codex's own limit
 // that carries at least one window with a length.
-func ParseCodexRateLimits(line []byte) (codexLimitSample, bool) {
+func parseCodexRateLimits(line []byte) (codexLimitSample, bool) {
 	if !bytes.Contains(line, []byte(`"rate_limits"`)) {
 		return codexLimitSample{}, false
 	}
@@ -158,11 +158,11 @@ func ParseCodexRateLimits(line []byte) (codexLimitSample, bool) {
 		s.Plan = strings.ToLower(strings.TrimSpace(*rl.PlanType))
 	}
 	if rl.Credits != nil {
-		s.CreditsAvailable = CodexCreditsAvailable(rl.Credits.HasCredits, rl.Credits.Unlimited, rl.Credits.Balance, rl.SpendControlReached)
+		s.CreditsAvailable = codexCreditsAvailable(rl.Credits.HasCredits, rl.Credits.Unlimited, rl.Credits.Balance, rl.SpendControlReached)
 	}
 	for _, w := range []*codexLimitWindow{rl.Primary, rl.Secondary} {
 		if w != nil {
-			s.Windows = AppendCodexWindow(s.Windows, w.UsedPercent, w.WindowMinutes, w.ResetsAt)
+			s.Windows = appendCodexWindow(s.Windows, w.UsedPercent, w.WindowMinutes, w.ResetsAt)
 		}
 	}
 	return s, len(s.Windows) > 0
@@ -207,7 +207,7 @@ func ParseCodexAppRateLimits(raw json.RawMessage, sourceKey string, labelFn func
 	var windows []proto.UsageWindow
 	for _, w := range []*window{bucket.Primary, bucket.Secondary} {
 		if w != nil {
-			windows = AppendCodexWindow(windows, w.UsedPercent, w.WindowDurationMins, w.ResetsAt)
+			windows = appendCodexWindow(windows, w.UsedPercent, w.WindowDurationMins, w.ResetsAt)
 		}
 	}
 	if len(windows) == 0 {
@@ -215,7 +215,7 @@ func ParseCodexAppRateLimits(raw json.RawMessage, sourceKey string, labelFn func
 	}
 	sort.SliceStable(windows, func(i, j int) bool { return windows[i].WindowMinutes < windows[j].WindowMinutes })
 	plan := strings.ToLower(strings.TrimSpace(bucket.PlanType))
-	creditsAvailable := bucket.Credits != nil && CodexCreditsAvailable(
+	creditsAvailable := bucket.Credits != nil && codexCreditsAvailable(
 		bucket.Credits.HasCredits,
 		bucket.Credits.Unlimited,
 		bucket.Credits.Balance,
