@@ -155,7 +155,7 @@ Pick a path based on what you have:
   Grok is the exception: it can't run the main chat or Agents, only background work such as sorting and processing.
 - **Have nothing**: pick a vendor from the same list, click **Where do I get a key?** to sign up on their site and copy a key, then come back and paste it.
 
-The list currently has: Anthropic official, DeepSeek, Kimi (Moonshot AI), Zhipu GLM, Alibaba Cloud Model Studio (Qwen), MiniMax, and Grok (xAI); Kimi and MiniMax also have international editions.
+The list currently has: Anthropic official, DeepSeek, Kimi (Moonshot AI), Zhipu GLM, Alibaba Cloud Model Studio (Qwen), MiniMax, Volcengine Ark, and Grok (xAI); Kimi and MiniMax also have international editions.
 The ones marked as directly available in mainland China can be opened with a Chinese phone number and payment method; Anthropic official, Grok and the two international editions need an overseas account and payment method. If none fit, choose **Custom compatible gateway** at the end of the list.
 
 **Settings › Model Providers** on iPhone and Android has the same "pick a vendor, just paste the key" wizard as the web.
