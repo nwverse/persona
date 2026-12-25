@@ -530,8 +530,8 @@ func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, strin
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	if cls == RecallPrivacyBlock {
-		return RecallItem{}, "domain_health", false
+	if reason, blocked := recallPrivacyRejected(cls); blocked {
+		return RecallItem{}, reason, false
 	}
 	if dom == WireDomainLife && tt != "personal_affair" {
 		// Life workflow cards stay out of the work-focused first batch but are
@@ -678,8 +678,8 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 		return RecallItem{}, "speaker_ai_only", false
 	}
 	cls := ClassifyRecallSourcePrivacy(s)
-	if cls == RecallPrivacyBlock {
-		return RecallItem{}, "domain_health", false
+	if reason, blocked := recallPrivacyRejected(cls); blocked {
+		return RecallItem{}, reason, false
 	}
 	dom := RecallPrivacyToWireDomain(s.Domain, cls)
 	if containsSecretPattern(blob) {
@@ -763,8 +763,8 @@ func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 		return RecallItem{}, "speaker_ai_only", false
 	}
 	cls := ClassifyRecallSourcePrivacy(s)
-	if cls == RecallPrivacyBlock {
-		return RecallItem{}, "domain_health", false
+	if reason, blocked := recallPrivacyRejected(cls); blocked {
+		return RecallItem{}, reason, false
 	}
 	dom := RecallPrivacyToWireDomain(s.Domain, cls)
 	if containsSecretPattern(strings.ToLower(s.Text + " " + s.Choice + " " + s.Fix)) {
@@ -959,7 +959,7 @@ func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource) Rec
 			continue
 		}
 		cls := ClassifyRecallSourcePrivacy(s)
-		if cls == RecallPrivacyBlock {
+		if _, blocked := recallPrivacyRejected(cls); blocked {
 			continue
 		}
 		for _, e := range s.Entities {
@@ -1243,10 +1243,27 @@ const (
 	RecallPrivacyBlock
 )
 
-// recallAllowLifeDomain is the single compile-time kill-switch for life-domain
-// recall (set to false to suppress all owner-private life items uniformly
-// without adding any runtime configuration key).
-const recallAllowLifeDomain = true
+// recallAllowLifeDomain is the single compile-time/default kill-switch for
+// life-domain recall (set to false to exclude all owner-private life items from
+// index projection, catalog counts/labels, and recall without adding config).
+var recallAllowLifeDomain = true
+
+// SetRecallAllowLifeDomainForTest toggles recallAllowLifeDomain for tests and returns a restore func.
+func SetRecallAllowLifeDomainForTest(allow bool) func() {
+	prev := recallAllowLifeDomain
+	recallAllowLifeDomain = allow
+	return func() { recallAllowLifeDomain = prev }
+}
+
+func recallPrivacyRejected(cls RecallPrivacyClass) (string, bool) {
+	if cls == RecallPrivacyBlock {
+		return "domain_health", true
+	}
+	if !recallAllowLifeDomain && cls == RecallPrivacyOwnerPrivate {
+		return "domain_life_disabled", true
+	}
+	return "", false
+}
 
 var (
 	healthASCIIMarkers = []string{
@@ -1289,8 +1306,22 @@ func init() {
 	}
 }
 
-// matchesHealthText checks all ASCII and CJK health text markers in a single
-// zero-allocation pass using a precomputed first-byte bitmask and 2-byte guard.
+func hasPrefixASCIIFold(s, lower string) bool {
+	if len(s) < len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func matchesHealthText(hay string) bool {
 	n := len(hay)
 	if n < 6 {
@@ -1302,7 +1333,6 @@ func matchesHealthText(hay string) bool {
 		if mask == 0 {
 			continue
 		}
-		rem := n - i
 		b1 := hay[i+1]
 		b1Low := b1
 		if b1Low >= 'A' && b1Low <= 'Z' {
@@ -1313,36 +1343,17 @@ func matchesHealthText(hay string) bool {
 			mask &= mask - 1
 			if tz < nASCII {
 				kw := healthASCIIMarkers[tz]
-				if rem < len(kw) || b1Low != kw[1] {
-					continue
-				}
-				matched := true
-				for j := 2; j < len(kw); j++ {
-					hc := hay[i+j]
-					if hc >= 'A' && hc <= 'Z' {
-						hc += 'a' - 'A'
-					}
-					if hc != kw[j] {
-						matched = false
-						break
-					}
-				}
-				if matched {
+				if b1Low == kw[1] && hasPrefixASCIIFold(hay[i+2:], kw[2:]) {
 					return true
 				}
-			} else {
-				kw := healthCJKTextMarkers[tz-nASCII]
-				if rem >= len(kw) && b1 == kw[1] && hay[i:i+len(kw)] == kw {
-					return true
-				}
+			} else if kw := healthCJKTextMarkers[tz-nASCII]; b1 == kw[1] && strings.HasPrefix(hay[i+2:], kw[2:]) {
+				return true
 			}
 		}
 	}
 	return false
 }
 
-// containsASCIIFoldSubstr matches a pre-lowercased ASCII substring against hay
-// with zero heap allocations and without word-boundary restrictions.
 func containsASCIIFoldSubstr(hay, needleLower string) bool {
 	n := len(needleLower)
 	if n == 0 || n > len(hay) {
@@ -1354,21 +1365,7 @@ func containsASCIIFoldSubstr(hay, needleLower string) bool {
 		firstUpper = first - ('a' - 'A')
 	}
 	for i, limit := 0, len(hay)-n; i <= limit; i++ {
-		if hay[i] != first && hay[i] != firstUpper {
-			continue
-		}
-		matched := true
-		for j := 1; j < n; j++ {
-			hc := hay[i+j]
-			if hc >= 'A' && hc <= 'Z' {
-				hc += 'a' - 'A'
-			}
-			if hc != needleLower[j] {
-				matched = false
-				break
-			}
-		}
-		if matched {
+		if (hay[i] == first || hay[i] == firstUpper) && hasPrefixASCIIFold(hay[i+1:], needleLower[1:]) {
 			return true
 		}
 	}
@@ -1394,62 +1391,72 @@ func matchesAnyFoldOrCJK(s string, ascii, cjk []string) bool {
 
 func isHealthTag(s string) bool { return matchesAnyFoldOrCJK(s, healthASCIITags, healthCJKTags) }
 
+// RecallPrivacyInput carries named fields for ClassifyRecallPrivacy so callers
+// cannot accidentally pass space names, tags, or dimensions as body text.
+type RecallPrivacyInput struct {
+	Domain       string
+	Categories   []string // categories, subjects, tags, portrait dimensions, relation predicates
+	OriginSpaces []string // origin space slugs/IDs/names (including stance Where places/reincluded)
+	Texts        []string // body text fields only (clinical/biometric phrase guard)
+}
+
 // ClassifyRecallPrivacy is the single source of truth for item-side privacy.
 // Precedence (fail-closed):
-//  1. Health in domain, categories, originSpace, or any text -> RecallPrivacyBlock.
-//  2. Life domain, sensitive life categories, or life originSpace (overrides work) -> RecallPrivacyOwnerPrivate.
-//  3. Non-empty unrecognized domain -> RecallPrivacyOwnerPrivate.
-//  4. Empty or known work/general domain with no matches -> RecallPrivacyPublicOrWork.
-func ClassifyRecallPrivacy(domain, originSpace string, categories []string, texts ...string) RecallPrivacyClass {
-	dom := strings.TrimSpace(domain)
+//  1. Health in domain, origin spaces, categories, or any text -> RecallPrivacyBlock.
+//  2. Non-public domain (life or unrecognized), life origin space, or sensitive life
+//     category (overrides work) -> RecallPrivacyOwnerPrivate.
+//  3. Empty or known work/general domain with no matches -> RecallPrivacyPublicOrWork.
+func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
+	dom := strings.TrimSpace(in.Domain)
 	knownPublic := dom == "" || dom == WireDomainWork || dom == WireDomainGeneral ||
 		strings.EqualFold(dom, WireDomainWork) || strings.EqualFold(dom, "workspace") || strings.EqualFold(dom, WireDomainGeneral)
 	if !knownPublic && isHealthTag(dom) {
 		return RecallPrivacyBlock
 	}
-	if originSpace != "" && isHealthTag(originSpace) {
-		return RecallPrivacyBlock
+	for _, sp := range in.OriginSpaces {
+		if sp != "" && isHealthTag(sp) {
+			return RecallPrivacyBlock
+		}
 	}
-	for _, c := range categories {
+	for _, c := range in.Categories {
 		if isHealthTag(c) {
 			return RecallPrivacyBlock
 		}
 	}
-	for _, txt := range texts {
-		if matchesHealthText(txt) {
+	for _, txt := range in.Texts {
+		if len(txt) >= 6 && matchesHealthText(txt) {
 			return RecallPrivacyBlock
-		}
-	}
-	if (!knownPublic && (strings.EqualFold(dom, WireDomainLife) || strings.EqualFold(dom, "personal") ||
-		strings.EqualFold(dom, "family") || strings.EqualFold(dom, "private"))) ||
-		(originSpace != "" && matchesAnyFoldOrCJK(originSpace, lifeSpaceASCIITags, lifeCJKTags)) {
-		return RecallPrivacyOwnerPrivate
-	}
-	for _, c := range categories {
-		if matchesAnyFoldOrCJK(c, lifeCategoryASCIITags, lifeCJKTags) {
-			return RecallPrivacyOwnerPrivate
 		}
 	}
 	if !knownPublic {
 		return RecallPrivacyOwnerPrivate
 	}
+	for _, sp := range in.OriginSpaces {
+		if sp != "" && matchesAnyFoldOrCJK(sp, lifeSpaceASCIITags, lifeCJKTags) {
+			return RecallPrivacyOwnerPrivate
+		}
+	}
+	for _, c := range in.Categories {
+		if matchesAnyFoldOrCJK(c, lifeCategoryASCIITags, lifeCJKTags) {
+			return RecallPrivacyOwnerPrivate
+		}
+	}
 	return RecallPrivacyPublicOrWork
 }
 
-// ClassifyRecallSourcePrivacy applies ClassifyRecallPrivacy to every field of s
-// that can be returned or matched (including Steps, AntiPatterns, Entities).
+// ClassifyRecallSourcePrivacy applies ClassifyRecallPrivacy to s with named
+// fields (never passing entity names or tags as body text).
 func ClassifyRecallSourcePrivacy(s RecallSource) RecallPrivacyClass {
-	var buf [24]string
-	texts := buf[:0]
-	for _, f := range []string{s.Text, s.Situation, s.Choice, s.Object, s.TaskHint, s.Pitfall, s.Fix} {
-		if f != "" {
-			texts = append(texts, f)
-		}
+	spBuf := [1]string{s.OriginSpace}
+	var spaces []string
+	if s.OriginSpace != "" {
+		spaces = spBuf[:]
 	}
+	var buf [16]string
+	texts := append(buf[:0], s.Text, s.Situation, s.Choice, s.Object, s.TaskHint, s.Pitfall, s.Fix)
 	texts = append(texts, s.Steps...)
 	texts = append(texts, s.AntiPatterns...)
-	texts = append(texts, s.Entities...)
-	return ClassifyRecallPrivacy(s.Domain, s.OriginSpace, s.Categories, texts...)
+	return ClassifyRecallPrivacy(RecallPrivacyInput{Domain: s.Domain, Categories: s.Categories, OriginSpaces: spaces, Texts: texts})
 }
 
 // RecallPrivacyToWireDomain maps a raw domain and unified privacy verdict to

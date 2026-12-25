@@ -547,30 +547,37 @@ func TestPrivacyClassifierAndRequestAllowlist(t *testing.T) {
 	itemCases := []struct {
 		name   string
 		domain string
-		space  string
+		spaces []string
 		cats   []string
 		texts  []string
 		want   RecallPrivacyClass
 	}{
-		{"work_clean", WireDomainWork, "eng/core", []string{"engineering"}, []string{"declarative broker config"}, RecallPrivacyPublicOrWork},
-		{"general_empty_clean", "", "", nil, []string{"keep deployment repeatable"}, RecallPrivacyPublicOrWork},
-		{"health_domain", WireDomainHealth, "", nil, []string{"routine note"}, RecallPrivacyBlock},
-		{"health_space", WireDomainWork, "apple-health", nil, []string{"routine note"}, RecallPrivacyBlock},
-		{"health_cjk_category", WireDomainWork, "", []string{cjkHealthCat}, []string{"routine note"}, RecallPrivacyBlock},
-		{"health_in_steps_text_ascii", WireDomainWork, "eng/core", nil, []string{"normal title", "check blood pressure logs"}, RecallPrivacyBlock},
-		{"health_in_steps_text_cjk", WireDomainWork, "eng/core", nil, []string{"normal title", "track " + cjkHeartRate}, RecallPrivacyBlock},
-		{"life_space_overrides_work", WireDomainWork, "personal/journal", nil, []string{"quarterly checklist"}, RecallPrivacyOwnerPrivate},
-		{"visa_space_overrides_work", WireDomainWork, "visa/h1b", nil, []string{"document packet"}, RecallPrivacyOwnerPrivate},
-		{"sensitive_category_overrides_work", WireDomainWork, "eng/core", []string{"legal_id"}, []string{"renewal checklist"}, RecallPrivacyOwnerPrivate},
-		{"cjk_finance_category_overrides_work", WireDomainWork, "eng/core", []string{cjkFinanceCat}, []string{"account note"}, RecallPrivacyOwnerPrivate},
-		{"unrecognized_domain_fail_closed", "secret_lab", "eng/core", nil, []string{"internal note"}, RecallPrivacyOwnerPrivate},
-		{"health_beats_life", WireDomainLife, "personal/notes", []string{"finance"}, []string{"prescription refill"}, RecallPrivacyBlock},
+		{"work_clean", WireDomainWork, []string{"eng/core"}, []string{"engineering"}, []string{"declarative broker config"}, RecallPrivacyPublicOrWork},
+		{"general_empty_clean", "", nil, nil, []string{"keep deployment repeatable"}, RecallPrivacyPublicOrWork},
+		{"health_domain", WireDomainHealth, nil, nil, []string{"routine note"}, RecallPrivacyBlock},
+		{"health_space", WireDomainWork, []string{"apple-health"}, nil, []string{"routine note"}, RecallPrivacyBlock},
+		{"health_opaque_id_and_cjk_space_name", WireDomainWork, []string{"oc_opaque_1", cjkHealthCat}, nil, []string{"routine note"}, RecallPrivacyBlock},
+		{"health_cjk_category", WireDomainWork, nil, []string{cjkHealthCat}, []string{"routine note"}, RecallPrivacyBlock},
+		{"health_in_steps_text_ascii", WireDomainWork, []string{"eng/core"}, nil, []string{"normal title", "check blood pressure logs"}, RecallPrivacyBlock},
+		{"health_in_steps_text_cjk", WireDomainWork, []string{"eng/core"}, nil, []string{"normal title", "track " + cjkHeartRate}, RecallPrivacyBlock},
+		{"life_space_overrides_work", WireDomainWork, []string{"personal/journal"}, nil, []string{"quarterly checklist"}, RecallPrivacyOwnerPrivate},
+		{"life_opaque_id_and_space_name", WireDomainWork, []string{"oc_opaque_2", "Personal Life"}, nil, []string{"quarterly checklist"}, RecallPrivacyOwnerPrivate},
+		{"visa_space_overrides_work", WireDomainWork, []string{"visa/h1b"}, nil, []string{"document packet"}, RecallPrivacyOwnerPrivate},
+		{"sensitive_category_overrides_work", WireDomainWork, []string{"eng/core"}, []string{"legal_id"}, []string{"renewal checklist"}, RecallPrivacyOwnerPrivate},
+		{"cjk_finance_category_overrides_work", WireDomainWork, []string{"eng/core"}, []string{cjkFinanceCat}, []string{"account note"}, RecallPrivacyOwnerPrivate},
+		{"unrecognized_domain_fail_closed", "secret_lab", []string{"eng/core"}, nil, []string{"internal note"}, RecallPrivacyOwnerPrivate},
+		{"health_beats_life", WireDomainLife, []string{"personal/notes"}, []string{"finance"}, []string{"prescription refill"}, RecallPrivacyBlock},
 	}
 	for _, tc := range itemCases {
 		t.Run("item/"+tc.name, func(t *testing.T) {
-			got := ClassifyRecallPrivacy(tc.domain, tc.space, tc.cats, tc.texts...)
+			got := ClassifyRecallPrivacy(RecallPrivacyInput{
+				Domain:       tc.domain,
+				Categories:   tc.cats,
+				OriginSpaces: tc.spaces,
+				Texts:        tc.texts,
+			})
 			if got != tc.want {
-				t.Fatalf("ClassifyRecallPrivacy(%q, %q, %v, %v) = %v, want %v", tc.domain, tc.space, tc.cats, tc.texts, got, tc.want)
+				t.Fatalf("ClassifyRecallPrivacy(%q, %v, %v, %v) = %v, want %v", tc.domain, tc.spaces, tc.cats, tc.texts, got, tc.want)
 			}
 		})
 	}
@@ -640,5 +647,60 @@ func TestRecallCorrectness_ExplicitMissRetryBypassesCapAndEmptyQueryTerms(t *tes
 		if len(emptyResp.Items) != 0 {
 			t.Fatalf("query %q with zero effective terms must return empty, got %+v", q, emptyResp.Items)
 		}
+	}
+}
+
+func TestLifeSwitchDisabledExcludesProjectionAndCatalog(t *testing.T) {
+	srcs := []RecallSource{
+		{
+			ID: "work-wf", Kind: RecallKindWorkflowCard, Facet: "workflow", Domain: WireDomainWork,
+			TaskType: "solution_design", TaskHint: "deploy checklist",
+			Steps:      []string{"check staging metrics", "roll out canary"},
+			ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, LastDay: "2026-12-20",
+			Entities: []string{"project:broker"},
+		},
+		{
+			ID: "life-wf", Kind: RecallKindWorkflowCard, Facet: "workflow", Domain: WireDomainLife,
+			OriginSpace: "personal/visa", TaskType: "personal_affair", TaskHint: "visa prep",
+			Steps:      []string{"gather original packet", "verify appointment dates"},
+			ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, LastDay: "2026-12-20",
+			Entities: []string{"project:visa-trip"},
+		},
+		{
+			ID: "life-person", Kind: RecallKindPersonProfile, Facet: "people", Domain: WireDomainLife,
+			Text: "Personal family contact note.", Confirmed: true,
+			ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, LastDay: "2026-12-20",
+		},
+		{
+			ID: "life-stance", Kind: RecallKindStanceTension, Facet: "judgement", Domain: WireDomainLife,
+			Text: "Personal trip pace preference.", Confirmed: true,
+			ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, LastDay: "2026-12-20",
+		},
+		{
+			ID: "life-portrait", Kind: RecallKindPersonProfile, Facet: "persona", Domain: WireDomainLife,
+			Text: "Prefers quiet neighborhood walks.", Confirmed: true,
+			ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, LastDay: "2026-12-20",
+		},
+	}
+
+	defer SetRecallAllowLifeDomainForTest(false)()
+	idx := BuildRecallIndex(srcs, recentOpts())
+
+	for _, it := range idx.Items() {
+		if it.Domain == WireDomainLife || strings.HasPrefix(it.ID, "life-") {
+			t.Fatalf("life item entered index while recallAllowLifeDomain=false: %+v", it)
+		}
+	}
+	cat := idx.Catalog()
+	for _, b := range cat.WorkflowBuckets {
+		if b.Name == "personal-affair" {
+			t.Fatalf("catalog advertised personal-affair bucket while life disabled: %+v", cat)
+		}
+	}
+	if cat.KeyPeopleCount != 0 || cat.VerifiedStance != 0 || cat.PortraitDims != 0 {
+		t.Fatalf("catalog leaked life counts while life disabled: %+v", cat)
+	}
+	if cat.ProjectCount != 1 || len(cat.TopProjects) != 1 || cat.TopProjects[0] != "broker" {
+		t.Fatalf("unexpected catalog projects: %+v", cat)
 	}
 }

@@ -237,8 +237,8 @@ func hasHealthEntryCategories(cats []entry.Category) bool {
 }
 
 func hasHealthCategoryOrSubject(categories, subjects []string) bool {
-	return ClassifyRecallPrivacy("", "", categories) == RecallPrivacyBlock ||
-		ClassifyRecallPrivacy("", "", subjects) == RecallPrivacyBlock
+	return ClassifyRecallPrivacy(RecallPrivacyInput{Categories: categories}) == RecallPrivacyBlock ||
+		ClassifyRecallPrivacy(RecallPrivacyInput{Categories: subjects}) == RecallPrivacyBlock
 }
 
 // formatSourceRef derives a compact canonical KB source reference from e's

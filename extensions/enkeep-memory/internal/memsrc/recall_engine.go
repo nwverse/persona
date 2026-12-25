@@ -475,15 +475,15 @@ func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
 	allowLife := RecallRequestAllowsLife(req)
 	out := make([]RecallItem, 0, len(items))
 	for _, it := range items {
-		var buf [12]string
-		texts := append(buf[:0], it.Text, it.DoInstead)
-		texts = append(texts, it.Steps...)
-		texts = append(texts, it.AntiPatterns...)
-		cls := ClassifyRecallPrivacy(it.Domain, it.OriginSpace, nil, texts...)
-		if cls == RecallPrivacyBlock {
-			continue
+		spBuf := [1]string{it.OriginSpace}
+		var spaces []string
+		if it.OriginSpace != "" {
+			spaces = spBuf[:]
 		}
-		if cls == RecallPrivacyOwnerPrivate && !allowLife {
+		var buf [12]string
+		texts := append(append(append(buf[:0], it.Text, it.DoInstead), it.Steps...), it.AntiPatterns...)
+		cls := ClassifyRecallPrivacy(RecallPrivacyInput{Domain: it.Domain, OriginSpaces: spaces, Texts: texts})
+		if cls == RecallPrivacyBlock || (cls == RecallPrivacyOwnerPrivate && !allowLife) {
 			continue
 		}
 		out = append(out, it)

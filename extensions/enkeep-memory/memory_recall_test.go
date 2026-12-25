@@ -867,6 +867,227 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 				}
 			},
 		},
+		{
+			name: "stance_where_places_opaque_health_name", targetID: "st:st-where-health", queryTok: "opalhealth",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				cjkHealth := string([]rune{0x5065, 0x5eb7})
+				return RecallProjectionInputs{
+					Stances: []entry.StanceExportView{{
+						ID: "st-where-health", Layer: "stance", Domain: memsrc.WireDomainGeneral,
+						Topic: "opalhealth", Text: "Use consistent morning cadence for opalhealth reviews.",
+						Where: &entry.StanceWhereView{
+							Mode:   "limited",
+							Places: []entry.StancePlaceRef{{Kind: "space", ID: "oc_space_opaque_91", Name: cjkHealth}},
+						},
+						Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high",
+						UpdatedAt: "2026-12-20T00:00:00Z",
+					}},
+				}
+			},
+		},
+		{
+			name: "stance_where_reincluded_opaque_health_name", targetID: "st:st-reinc-health", queryTok: "berylhealth",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{
+					Stances: []entry.StanceExportView{{
+						ID: "st-reinc-health", Layer: "stance", Domain: memsrc.WireDomainWork,
+						Topic: "berylhealth", Text: "Use simple baseline notes for berylhealth tracking.",
+						Where: &entry.StanceWhereView{
+							Mode:       "limited",
+							Reincluded: []entry.StancePlaceRef{{Kind: "space", ID: "oc_space_opaque_92", Name: "Health"}},
+						},
+						Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high",
+						UpdatedAt: "2026-12-20T00:00:00Z",
+					}},
+				}
+			},
+		},
+		{
+			name: "stance_where_places_opaque_life_name", targetID: "st:st-where-life", queryTok: "garnetlife",
+			allowWork: false, allowPriv: true,
+			build: func() RecallProjectionInputs {
+				cjkPersonalLife := string([]rune{0x4e2a, 0x4eba, 0x751f, 0x6d3b})
+				return RecallProjectionInputs{
+					Stances: []entry.StanceExportView{{
+						ID: "st-where-life", Layer: "stance", Domain: memsrc.WireDomainWork,
+						Topic: "garnetlife", Text: "Keep garnetlife weekend plans lightweight.",
+						Where: &entry.StanceWhereView{
+							Mode:   "limited",
+							Places: []entry.StancePlaceRef{{Kind: "space", ID: "oc_space_opaque_93", Name: cjkPersonalLife}},
+						},
+						Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high",
+						UpdatedAt: "2026-12-20T00:00:00Z",
+					}},
+				}
+			},
+		},
+		{
+			name: "stance_where_reincluded_opaque_life_name", targetID: "st:st-reinc-life", queryTok: "peridotlife",
+			allowWork: false, allowPriv: true,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{
+					Stances: []entry.StanceExportView{{
+						ID: "st-reinc-life", Layer: "stance", Domain: memsrc.WireDomainWork,
+						Topic: "peridotlife", Text: "Keep peridotlife travel notes concise.",
+						Where: &entry.StanceWhereView{
+							Mode:       "limited",
+							Reincluded: []entry.StancePlaceRef{{Kind: "space", ID: "oc_space_opaque_94", Name: "Family"}},
+						},
+						Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high",
+						UpdatedAt: "2026-12-20T00:00:00Z",
+					}},
+				}
+			},
+		},
+		{
+			name: "removed_contact_by_name", targetID: "e-rem-name", queryTok: "jordanremname",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{
+					Contacts: map[string]*entry.Contact{
+						"person:u-rem1": {Person: "person:u-rem1", Name: "Jordan Removed", Aliases: []string{"J-Rem"}, Manual: "removed"},
+					},
+					Entries: map[string]*entry.Entry{
+						"e-rem-name": {
+							ID: "e-rem-name", Facet: entry.People, Part: entry.PartFact, Status: entry.Stable,
+							Domain: memsrc.WireDomainWork, Person: "Jordan Removed",
+							Text: "Jordan Removed handles jordanremname triage.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+						},
+					},
+				}}
+			},
+		},
+		{
+			name: "removed_contact_by_alias", targetID: "e-rem-alias", queryTok: "jordanremalias",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{
+					Contacts: map[string]*entry.Contact{
+						"person:u-rem2": {Person: "person:u-rem2", Name: "Jordan Removed", Aliases: []string{"J-Rem"}, Manual: "removed"},
+					},
+					Entries: map[string]*entry.Entry{
+						"e-rem-alias": {
+							ID: "e-rem-alias", Facet: entry.People, Part: entry.PartFact, Status: entry.Stable,
+							Domain: memsrc.WireDomainWork, Person: "J-Rem",
+							Text: "J-Rem handles jordanremalias triage.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+						},
+					},
+				}}
+			},
+		},
+		{
+			name: "removed_contact_graph_alias_only", targetID: "graph:a-alias-rem", queryTok: "graphaliasrem",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{
+					Contacts: map[string]*entry.Contact{
+						"person:u-rem3": {Person: "person:u-rem3", Name: "Jordan Removed", Manual: "removed"},
+					},
+					Graph: &store.Graph{
+						Nodes: map[string]*store.Node{
+							"n-jr": {
+								ID: "n-jr", Type: "person", Name: "JR", Status: "active",
+								Aliases: []store.Alias{{Name: "Jordan Removed"}},
+							},
+							"n-p": {ID: "n-p", Type: "project", Name: "graphaliasrem", Status: "active"},
+						},
+						Assertions: map[string]*store.Assertion{
+							"a-alias-rem": {
+								ID: "a-alias-rem", S: "n-jr", P: "maintains", O: "n-p",
+								Status: "active", Source: "user", Confidence: "high",
+							},
+						},
+					},
+				}}
+			},
+		},
+		{
+			name: "removed_contact_cluster_member_ignored", targetID: "e-cluster-rem-member", queryTok: "clusterremmember",
+			allowWork: true, allowPriv: true,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{
+					Contacts: map[string]*entry.Contact{
+						"person:u-rem4": {Person: "person:u-rem4", Name: "Removed Member", Manual: "removed"},
+					},
+					Entries: map[string]*entry.Entry{
+						"e-cluster-rem-member": {
+							ID: "e-cluster-rem-member", Facet: entry.World, Status: entry.Stable,
+							Domain: memsrc.WireDomainWork, Members: []string{"m-rem-health", "m-active-work"},
+							Text: "Consolidated clusterremmember operational guide.", ActiveDays: days, Sessions: 2, Count: 2,
+						},
+						"m-rem-health": {
+							ID: "m-rem-health", Facet: entry.World, Status: entry.Stable,
+							Domain: memsrc.WireDomainHealth, Person: "person:u-rem4",
+							Text: "Removed contact blood pressure member should not participate.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+						},
+						"m-active-work": {
+							ID: "m-active-work", Facet: entry.World, Status: entry.Stable,
+							Domain: memsrc.WireDomainWork, Text: "Active clusterremmember note.",
+							ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+						},
+					},
+				}}
+			},
+		},
+		{
+			name: "homonym_removed_by_id_excluded", targetID: "e-homonym-id", queryTok: "homonymidcheck",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{
+					Contacts: map[string]*entry.Contact{
+						"person:alex-old": {Person: "person:alex-old", Name: "Alex Shared", Aliases: []string{"AlexS"}, Manual: "removed"},
+						"person:alex-now": {Person: "person:alex-now", Name: "Alex Shared", Aliases: []string{"AlexS"}},
+					},
+					Entries: map[string]*entry.Entry{
+						"e-homonym-id": {
+							ID: "e-homonym-id", Facet: entry.People, Part: entry.PartFact, Status: entry.Stable,
+							Domain: memsrc.WireDomainWork, Person: "person:alex-old",
+							Text: "Alex Shared owns homonymidcheck deployment.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+						},
+					},
+				}}
+			},
+		},
+		{
+			name: "homonym_active_by_name_kept", targetID: "e-homonym-name", queryTok: "homonymnamecheck",
+			allowWork: true, allowPriv: true,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{
+					Contacts: map[string]*entry.Contact{
+						"person:alex-old": {Person: "person:alex-old", Name: "Alex Shared", Aliases: []string{"AlexS"}, Manual: "removed"},
+						"person:alex-now": {Person: "person:alex-now", Name: "Alex Shared", Aliases: []string{"AlexS"}},
+					},
+					Entries: map[string]*entry.Entry{
+						"e-homonym-name": {
+							ID: "e-homonym-name", Facet: entry.People, Part: entry.PartFact, Status: entry.Stable,
+							Domain: memsrc.WireDomainWork, Person: "Alex Shared",
+							Text: "Alex Shared owns homonymnamecheck deployment.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+						},
+					},
+				}}
+			},
+		},
+		{
+			name: "homonym_active_by_alias_kept", targetID: "e-homonym-alias", queryTok: "homonymaliascheck",
+			allowWork: true, allowPriv: true,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{
+					Contacts: map[string]*entry.Contact{
+						"person:alex-old": {Person: "person:alex-old", Name: "Alex Shared", Aliases: []string{"AlexS"}, Manual: "removed"},
+						"person:alex-now": {Person: "person:alex-now", Name: "Alex Shared", Aliases: []string{"AlexS"}},
+					},
+					Entries: map[string]*entry.Entry{
+						"e-homonym-alias": {
+							ID: "e-homonym-alias", Facet: entry.People, Part: entry.PartFact, Status: entry.Stable,
+							Domain: memsrc.WireDomainWork, Person: "AlexS",
+							Text: "AlexS owns homonymaliascheck deployment.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+						},
+					},
+				}}
+			},
+		},
 	}
 
 	reqSpecs := []struct {
@@ -898,36 +1119,50 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 		return false
 	}
 
-	for _, ic := range items {
-		in := ic.build()
-		idx := BuildRecallIndexFromInputs(in, opts)
-		for _, rc := range reqSpecs {
-			t.Run(ic.name+"/"+rc.name, func(t *testing.T) {
-				want := ic.allowWork
-				if rc.allowLife {
-					want = ic.allowPriv
-				}
-				req := memsrc.RecallRequest{
-					Trigger:             memsrc.RecallTriggerTurnOpen,
-					Domain:              rc.domain,
-					IsOwnerPrivateSpace: rc.isPrivate,
-					Query:               ic.queryTok,
-				}
-				hotResp := memsrc.SelectRecall(req, idx, nil, now)
-				gotHot := hasID(hotResp.Items, ic.targetID)
-
-				liveExtras, liveStats := QueryLiveRecallCandidatesFromInputs(in, req, opts)
-				liveResp := memsrc.SelectRecallWithStats(req, nil, liveExtras, liveStats, nil, now)
-				gotLive := hasID(liveResp.Items, ic.targetID)
-
-				if gotHot != gotLive {
-					t.Fatalf("parity mismatch: hot=%v live=%v (want=%v) hotItems=%+v liveItems=%+v", gotHot, gotLive, want, hotResp.Items, liveResp.Items)
-				}
-				if gotHot != want {
-					t.Fatalf("verdict mismatch: got=%v want=%v (items=%+v)", gotHot, want, hotResp.Items)
-				}
-			})
+	for _, lifeOn := range []bool{true, false} {
+		modeName := "life_on"
+		if !lifeOn {
+			modeName = "life_off"
 		}
+		t.Run(modeName, func(t *testing.T) {
+			defer memsrc.SetRecallAllowLifeDomainForTest(lifeOn)()
+			for _, ic := range items {
+				in := ic.build()
+				idx := BuildRecallIndexFromInputs(in, opts)
+				if !lifeOn && !ic.allowWork && ic.allowPriv {
+					if hasID(idx.Items(), ic.targetID) {
+						t.Fatalf("life_off: life item %s must not enter hot index", ic.targetID)
+					}
+				}
+				for _, rc := range reqSpecs {
+					t.Run(ic.name+"/"+rc.name, func(t *testing.T) {
+						want := ic.allowWork
+						if lifeOn && rc.allowLife {
+							want = ic.allowPriv
+						}
+						req := memsrc.RecallRequest{
+							Trigger:             memsrc.RecallTriggerTurnOpen,
+							Domain:              rc.domain,
+							IsOwnerPrivateSpace: rc.isPrivate,
+							Query:               ic.queryTok,
+						}
+						hotResp := memsrc.SelectRecall(req, idx, nil, now)
+						gotHot := hasID(hotResp.Items, ic.targetID)
+
+						liveExtras, liveStats := QueryLiveRecallCandidatesFromInputs(in, req, opts)
+						liveResp := memsrc.SelectRecallWithStats(req, nil, liveExtras, liveStats, nil, now)
+						gotLive := hasID(liveResp.Items, ic.targetID)
+
+						if gotHot != gotLive {
+							t.Fatalf("parity mismatch: hot=%v live=%v (want=%v) hotItems=%+v liveItems=%+v", gotHot, gotLive, want, hotResp.Items, liveResp.Items)
+						}
+						if gotHot != want {
+							t.Fatalf("verdict mismatch: got=%v want=%v (items=%+v)", gotHot, want, hotResp.Items)
+						}
+					})
+				}
+			}
+		})
 	}
 }
 
@@ -1021,7 +1256,8 @@ func TestReviewR1_Regressions_StanceLayerAndExpiredGraph(t *testing.T) {
 		},
 		Graph: g,
 	}
-	srcs := recallSourcesFromContactsAndGraph(st, buildRecallEntityNameLookup(st), nil)
+	excluded := excludedContactRefs(st)
+	srcs := recallSourcesFromContactsAndGraph(st, buildRecallEntityNameLookup(st, excluded), excluded, nil)
 	if len(srcs) != 1 || srcs[0].ID != "graph:a-active" {
 		t.Fatalf("expected only active non-expired non-removed graph relation, got %+v", srcs)
 	}
@@ -1188,5 +1424,189 @@ func TestReviewR1_Regressions_ConcurrentClusterEvidenceAndCancellation(t *testin
 	}
 	if !gotWF {
 		t.Fatalf("canceled call poisoned session anti-repeat ledger; follow-up items=%+v", resp.Items)
+	}
+}
+
+func TestReviewR2_Regressions_RemovedMemberEvidenceAndLifeOffCatalog(t *testing.T) {
+	evActive := []entry.Evidence{{Ref: "ev-active", Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}}
+	evRemoved := []entry.Evidence{{Ref: "ev-removed", Role: "user", Who: entry.WhoSelf, Day: "2026-12-11"}}
+	days := []string{"2026-12-10", "2026-12-12"}
+
+	// 1) Removed contact cluster member contributes neither privacy classification nor evidence.
+	st := &store.State{
+		Contacts: map[string]*entry.Contact{
+			"person:rem-only": {Person: "person:rem-only", Name: "Removed Only", Manual: "removed"},
+		},
+		Entries: map[string]*entry.Entry{
+			"cluster-mixed": {
+				ID: "cluster-mixed", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainWork, Members: []string{"m-rem", "m-ok"},
+				Text: "Mixed cluster note.", ActiveDays: days, Sessions: 2, Count: 2,
+			},
+			"cluster-all-removed": {
+				ID: "cluster-all-removed", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainWork, Members: []string{"m-rem"},
+				Text: "Cluster backed only by removed contact.", ActiveDays: days, Sessions: 2, Count: 2,
+			},
+			"m-rem": {
+				ID: "m-rem", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainHealth, Person: "person:rem-only",
+				Text: "Removed contact blood pressure log.", Evidence: evRemoved,
+			},
+			"m-ok": {
+				ID: "m-ok", Facet: entry.World, Status: entry.Stable,
+				Domain: memsrc.WireDomainWork, Text: "Active member note.", Evidence: evActive,
+			},
+		},
+	}
+	excluded := excludedContactRefs(st)
+	if got := entryResolvedEvidence(st, st.Entries["cluster-mixed"], excluded); len(got) != 1 || got[0].Ref != "ev-active" {
+		t.Fatalf("expected only active member evidence, got %+v", got)
+	}
+	if got := entryResolvedEvidence(st, st.Entries["cluster-all-removed"], excluded); len(got) != 0 {
+		t.Fatalf("expected no evidence when all cluster members belong to removed contacts, got %+v", got)
+	}
+	if cls := classifyEntryPrivacy(st, st.Entries["cluster-mixed"], excluded); cls != memsrc.RecallPrivacyPublicOrWork {
+		t.Fatalf("removed member must not classify cluster as blocked, got %v", cls)
+	}
+
+	// 2) Compare recallAllowLifeDomain=true vs false: when false, life items and life sidecars do not enter index or catalog.
+	in := RecallProjectionInputs{
+		State: &store.State{
+			Entries: map[string]*entry.Entry{
+				"e-work-ok": {
+					ID: "e-work-ok", Facet: entry.World, Status: entry.Stable,
+					Domain: memsrc.WireDomainWork, Scopes: []entry.Scope{{Name: "project:alpha"}},
+					Text:       "Work architecture invariant.",
+					ActiveDays: days, Sessions: 2, Count: 2, Evidence: evActive,
+				},
+				"e-life-wf": {
+					ID: "e-life-wf", Facet: entry.Workflow, Status: entry.Stable,
+					Domain: memsrc.WireDomainLife, TaskType: "personal_affair", TaskHint: "errands",
+					Steps: []string{"check calendar", "confirm booking"},
+					Text:  "Personal errand workflow.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: evActive,
+				},
+				"e-life-person": {
+					ID: "e-life-person", Facet: entry.People, Part: entry.PartFact, Status: entry.Stable,
+					Domain: memsrc.WireDomainLife, Person: "person:friend1",
+					Text: "Friend prefers weekend tea.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: evActive,
+				},
+				"e-life-proj": {
+					ID: "e-life-proj", Facet: entry.World, Status: entry.Stable,
+					Domain: memsrc.WireDomainLife, Scopes: []entry.Scope{{Name: "project:home-remodel"}},
+					Text: "Home remodel budget notes.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: evActive,
+				},
+			},
+		},
+		Stances: []entry.StanceExportView{
+			{
+				ID: "st-work-ok", Layer: "stance", Domain: memsrc.WireDomainWork,
+				Topic: "release_cadence", Text: "Prefer small frequent releases.",
+				Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high",
+				UpdatedAt: "2026-12-20T00:00:00Z",
+			},
+			{
+				ID: "st-life-drop", Layer: "stance", Domain: memsrc.WireDomainLife,
+				Topic: "weekend_rhythm", Text: "Keep weekends quiet.",
+				Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high",
+				UpdatedAt: "2026-12-20T00:00:00Z",
+			},
+		},
+		Portrait: &portrait.Portrait{
+			Sections: []portrait.DimensionSection{
+				{
+					Dimension: entry.PortraitDimThinkingDecision,
+					Claims: []portrait.PortraitClaim{{
+						ID: "pt-work-1", Dimension: entry.PortraitDimThinkingDecision,
+						Status: entry.PortraitStatusConfirmed, Text: "Direct review style.",
+						Subjects: []string{"engineering"},
+					}},
+				},
+				{
+					Dimension: entry.PortraitDimFinanceLegal,
+					Claims: []portrait.PortraitClaim{{
+						ID: "pt-life-1", Dimension: entry.PortraitDimFinanceLegal,
+						Status: entry.PortraitStatusConfirmed, Text: "Quiet weekend family budget routine.",
+						Subjects: []string{"family"},
+					}},
+				},
+				{
+					Dimension: entry.PortraitDimHealthLifestyle,
+					Claims: []portrait.PortraitClaim{{
+						ID: "pt-health-1", Dimension: entry.PortraitDimHealthLifestyle,
+						Status: entry.PortraitStatusConfirmed, Text: "Health dimension claim must be blocked via Categories.",
+					}},
+				},
+			},
+		},
+		Overview: &overview.State{
+			Patterns: map[string]*overview.Pattern{
+				"ov-work-ok": {
+					ID: "ov-work-ok", Facet: string(entry.Judgement), Kind: overview.KindPrinciple,
+					Lifecycle: overview.Core, Dimension: "decision",
+					Text: "Engineering platform focus.", Subjects: []string{"platform"},
+					SourcesCount: 3, ScenesCount: 2, LastEvidence: "2026-12-20",
+				},
+				"ov-life-drop": {
+					ID: "ov-life-drop", Facet: string(entry.Judgement), Kind: overview.KindPrinciple,
+					Lifecycle: overview.Core, Dimension: "personal", Categories: []string{entry.CatFinance},
+					Text: "Home renovation notes.", Subjects: []string{"personal-affair"},
+					SourcesCount: 3, ScenesCount: 2, LastEvidence: "2026-12-20",
+				},
+			},
+		},
+	}
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+	opts.IncludesSidecars = true
+
+	// Baseline with life switch on: life entries & counts are present, health is still blocked.
+	restoreOn := memsrc.SetRecallAllowLifeDomainForTest(true)
+	idxOn := BuildRecallIndexFromInputs(in, opts)
+	restoreOn()
+	catOn := idxOn.Catalog()
+	if catOn.KeyPeopleCount != 1 || catOn.VerifiedStance != 4 || catOn.PortraitDims != 2 {
+		t.Fatalf("life_on baseline unexpected catalog counts: %+v", catOn)
+	}
+	var hasPersonalBucket bool
+	for _, b := range catOn.WorkflowBuckets {
+		if b.Name == "personal-affair" {
+			hasPersonalBucket = true
+		}
+	}
+	if !hasPersonalBucket {
+		t.Fatalf("life_on baseline missing personal-affair bucket: %+v", catOn.WorkflowBuckets)
+	}
+
+	// Switch off: life items do not enter hot index, and life labels/counts vanish from catalog.
+	defer memsrc.SetRecallAllowLifeDomainForTest(false)()
+	idx := BuildRecallIndexFromInputs(in, opts)
+	for _, it := range idx.Items() {
+		if it.Domain == memsrc.WireDomainLife || strings.Contains(it.ID, "life") || strings.Contains(it.ID, "health") {
+			t.Fatalf("life_off leaked life/health item into hot index: %+v", it)
+		}
+	}
+	cat := idx.Catalog()
+	if cat.KeyPeopleCount != 0 {
+		t.Fatalf("life_off catalog KeyPeopleCount=%d, want 0", cat.KeyPeopleCount)
+	}
+	if cat.VerifiedStance != 2 {
+		t.Fatalf("life_off catalog VerifiedStance=%d, want 2", cat.VerifiedStance)
+	}
+	if cat.PortraitDims != 1 {
+		t.Fatalf("life_off catalog PortraitDims=%d, want 1", cat.PortraitDims)
+	}
+	if cat.ProjectCount != 1 {
+		t.Fatalf("life_off catalog ProjectCount=%d, want 1 (projects=%v)", cat.ProjectCount, cat.TopProjects)
+	}
+	for _, b := range cat.WorkflowBuckets {
+		if b.Name == "personal-affair" {
+			t.Fatalf("life_off catalog leaked workflow bucket %+v", b)
+		}
+	}
+	for _, p := range cat.TopProjects {
+		if p == "home-remodel" {
+			t.Fatalf("life_off catalog leaked life project %q", p)
+		}
 	}
 }
