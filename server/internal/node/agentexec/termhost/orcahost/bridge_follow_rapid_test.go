@@ -1,0 +1,309 @@
+package orcahost
+
+import (
+	"encoding/json"
+	"fmt"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"pgregory.net/rapid"
+
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/transcript"
+)
+
+// Property test of an open chat (bridge_follow.go). The real bridge follows a journal that keeps Orca's rules
+// (orcarttest.Journal) for a hub that passes on what it is told, to apps that open the chat at any moment, only take what
+// is pushed, and leave. What the chat has to show is stated by what wrote it (journalModel), never by how it is read:
+//
+//   - After every look, every app shows the chat from where it began, as it is now: nothing missing, twice or out of order,
+//     and no step lost from a fold. That is what opening it then shows. It holds through rows written again, with a change
+//     or without, messages Orca moves, events it forgot, a rewind or a cleared context, reads that fail, Orca restarting,
+//     the hub or the node being away in between, and others who open the chat or leave it.
+//   - Each push goes on from the one before, over all of that. An app that takes them all has nothing to ask for, and only a
+//     rewind or a cleared context has it read the chat anew.
+//   - A look at a chat in which nothing happened since the last one pushes nothing.
+
+// liveModel is a chat, the bridge that follows it, and everybody who has it open.
+type liveModel struct {
+	*journalModel
+	b     *Bridge
+	node  *toNode
+	r     journalReads
+	o     *openChat // nil: the hub does not watch the chat
+	now   time.Time
+	epoch int
+	held  []string // messages Orca holds
+	given []string // messages the agent has and did not answer to
+
+	// What the hub was told last (server/internal/hub, Machine.lastSeq and .lastHistory), and whether the node has a hub.
+	since   int
+	history string
+	here    bool
+	onFrom  int // where the next push has to go on from; -1: anywhere
+	apps    []*liveApp
+}
+
+// liveApp is an app that has the chat open.
+type liveApp struct {
+	*modelApp
+	history string
+}
+
+// send has somebody send a message. The chat shows it once the agent gets it, or never will.
+func (m *liveModel) send() {
+	name := m.next("q")
+	m.j.Submit(name, said("user", name))
+	m.held = append(m.held, name)
+}
+
+func (m *liveModel) settle(place int, name string) {
+	m.held = slices.DeleteFunc(m.held, func(h string) bool { return h == name })
+	m.questions++
+	m.rows = append(m.rows, &modelRow{id: "orca:" + name, place: place, asked: m.questions, kind: "question", name: name, owners: true})
+}
+
+// rewind puts the chat back to before one of its questions; before the first one, it is a chat whose context was cleared.
+func (m *liveModel) rewind(t *rapid.T) {
+	questions := slices.DeleteFunc(slices.Clone(m.rows), func(r *modelRow) bool { return r.kind != "question" })
+	if len(questions) == 0 || len(m.held) > 0 {
+		return
+	}
+	to := rapid.SampledFrom(questions).Draw(t, "to before")
+	m.epoch++
+	m.j.Rewind(to.id, fmt.Sprintf("ep-%d", m.epoch))
+	m.rows, m.questions, m.given = m.rows[:slices.Index(m.rows, to)], to.asked-1, nil
+}
+
+// watch is the hub's session.watch, from where it was told of the chat last.
+func (m *liveModel) watch() {
+	m.o, m.onFrom = m.b.opened(m.r.ctx, openedID, orcaWatchParams{SinceSeq: m.since, History: m.history}, func() {}), -1
+}
+
+// opens has one more app open the chat: it reads the newest page, and is told what happens from then on.
+func (m *liveModel) opens(t *rapid.T) {
+	t.Helper()
+	got, err := m.b.request(m.r.ctx, "session.items", json.RawMessage(`{"session_id":"`+openedID+`","turns":2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.hands(t)
+	page := *got.(*itemsPage)
+	a := &liveApp{&modelApp{r: m.r}, page.History}
+	a.begins(page)
+	page.Items = transcript.FoldWorkLatest(page.Items)
+	a.take(page)
+	if m.apps = append(m.apps, a); m.o == nil {
+		m.watch()
+	}
+}
+
+// look looks at the chat once, a while later.
+func (m *liveModel) look(t *rapid.T) {
+	t.Helper()
+	if m.o == nil {
+		return
+	}
+	m.now = m.now.Add(time.Duration(rapid.IntRange(1, 9000).Draw(t, "ms")) * time.Millisecond)
+	m.b.look(m.r.ctx, m.o, m.now)
+}
+
+// hands gives the hub, and it the apps, what was pushed.
+func (m *liveModel) hands(t *rapid.T) {
+	t.Helper()
+	for _, p := range m.node.take() {
+		if !m.here {
+			continue // nobody hears it
+		}
+		if p.FromSeq == nil || p.ToSeq < *p.FromSeq || p.MoreAfter || p.History == m.history && m.onFrom >= 0 && *p.FromSeq != m.onFrom {
+			t.Fatalf("a push that has to go on from %d of %s: %+v", m.onFrom, m.history, p)
+		}
+		if p.History != m.history || p.ToSeq > m.since {
+			m.since = p.ToSeq
+		}
+		m.history, m.onFrom = p.History, p.ToSeq
+		for _, a := range m.apps {
+			m.takes(t, a, p)
+		}
+	}
+}
+
+// takes is what every app does with a push (docs/protocol/protocol.md "Continuity of items").
+func (m *liveModel) takes(t *rapid.T, a *liveApp, p itemsPush) {
+	t.Helper()
+	if p.History != a.history { // it reads the chat anew
+		*a = liveApp{openModelApp(t, m.r), p.History}
+		return
+	}
+	if *p.FromSeq > a.to {
+		t.Fatalf("an app that has the chat up to %d gets %+v: it missed something", a.to, p)
+	}
+	p.ToSeq = max(p.ToSeq, a.to)
+	// While older pages are not loaded, an item from before the app's first is left to its own page.
+	p.Items = slices.DeleteFunc(slices.Clone(p.Items), func(it proto.Item) bool { return it.Seq < a.from })
+	a.catchUp(p.itemsPage)
+}
+
+// settled looks at the chat until nothing is new, which is after one look, and checks what everybody shows.
+func (m *liveModel) settled(t *rapid.T) {
+	t.Helper()
+	m.look(t)
+	m.hands(t)
+	if !m.here {
+		return
+	}
+	for _, a := range m.apps {
+		a.shows(t, m.journalModel)
+	}
+	m.look(t)
+	if again := m.node.take(); len(again) != 0 {
+		t.Fatalf("nothing happened since, and it pushes %+v", again)
+	}
+}
+
+func TestRapidAnOpenChatShowsWhatWasWritten(t *testing.T) {
+	c, chats := newPagedChat(t), 0
+	rapid.Check(t, func(t *rapid.T) {
+		chats++
+		chat := fmt.Sprintf("live_%d", chats)
+		m := &liveModel{journalModel: &journalModel{j: orcarttest.NewJournal("ep-1")}, node: &toNode{came: make(chan struct{}, 1)},
+			now: time.Unix(1_800_000_000, 0), epoch: 1, here: true}
+		m.j.Short(rapid.IntRange(1, 40).Draw(t, "rows a page"))
+		c.fake.SetJournal(chat, m.j)
+		starts := func() { // a node with a bridge that knows nothing yet
+			m.b = NewBridge(&Runtime{MetaPath: c.fake.MetaPath}, nil, &watchLocal{}, c.Logf)
+			m.b.peer, m.b.orcaOf = rpc.New("o", m.node), map[string]string{openedID: chat}
+			m.r = journalReads{ctx: c.Context(), b: m.b, chat: chat}
+			for _, a := range m.apps {
+				a.r = m.r
+			}
+			m.o = nil
+		}
+		starts()
+		comes := func(t *rapid.T) { // the hub is there, and asks for the chat if somebody has it open
+			if m.here = true; m.o != nil {
+				m.b.ends(m.o)
+			}
+			if m.o = nil; len(m.apps) == 0 {
+				return
+			}
+			if m.watch(); m.since > 0 {
+				m.onFrom = m.since
+				return
+			}
+			for _, a := range m.apps { // the hub was told nothing yet: what an app missed it notices by itself
+				a.keepUp(t)
+			}
+		}
+		t.Repeat(map[string]func(*rapid.T){
+			"the chat goes on": func(t *rapid.T) {
+				for range rapid.IntRange(1, 6).Draw(t, "times") {
+					m.goOn(t)
+				}
+				m.settled(t)
+			},
+			"it goes on, and nobody has looked yet": func(t *rapid.T) { m.goOn(t) },
+			"somebody sends a message": func(t *rapid.T) {
+				m.send()
+				m.settled(t)
+			},
+			"the agent gets one": func(t *rapid.T) {
+				if len(m.held) == 0 {
+					return
+				}
+				name := m.held[0]
+				m.settle(m.j.HandOver(name), name)
+				m.given = append(m.given, name)
+				m.settled(t)
+			},
+			"the agent never gets one": func(t *rapid.T) {
+				if len(m.held) == 0 {
+					return
+				}
+				name := rapid.SampledFrom(m.held).Draw(t, "which")
+				m.settle(m.j.Reject(name), name)
+				m.settled(t)
+			},
+			"the agent takes one it got": func(t *rapid.T) {
+				if len(m.given) == 0 {
+					return
+				}
+				m.j.Accept(m.given[0])
+				m.given = m.given[1:]
+				m.settled(t)
+			},
+			"the chat is rewound or cleared": func(t *rapid.T) {
+				m.rewind(t)
+				m.settled(t)
+			},
+			"Orca forgets what happened": func(t *rapid.T) { m.j.Forget() },
+			"reads fail": func(t *rapid.T) {
+				var reads atomic.Int32
+				reads.Store(int32(rapid.IntRange(0, 4).Draw(t, "after")))
+				c.fake.Handle("agentSession.history", func(p orcarttest.Params) any {
+					if p["sessionId"] == chat && reads.Add(-1) < 0 {
+						return orcarttest.Fail{Code: "runtime_busy"}
+					}
+					return m.j.History(p)
+				})
+				m.look(t)
+				c.fake.Handle("agentSession.history", nil)
+				m.hands(t)
+			},
+			"Orca restarts": func(t *rapid.T) {
+				c.fake.Stop()
+				m.look(t)
+				if err := c.fake.Restart(fmt.Sprintf("token-%d", rapid.IntRange(0, 9).Draw(t, "token"))); err != nil {
+					t.Fatal(err)
+				}
+				m.settled(t)
+			},
+			"an app opens it": func(t *rapid.T) {
+				if m.here {
+					m.opens(t)
+					m.settled(t)
+				}
+			},
+			"an app leaves": func(t *rapid.T) {
+				if len(m.apps) == 0 {
+					return
+				}
+				i := rapid.IntRange(0, len(m.apps)-1).Draw(t, "which")
+				if m.apps = slices.Delete(m.apps, i, i+1); len(m.apps) == 0 && m.o != nil {
+					m.b.unwatch(openedID)
+					m.o = nil
+				}
+			},
+			"an app scrolls back": func(t *rapid.T) {
+				if m.settled(t); len(m.apps) > 0 && m.here {
+					a := rapid.SampledFrom(m.apps).Draw(t, "which")
+					a.scrollBack(t, rapid.IntRange(1, 3).Draw(t, "turns"))
+					a.shows(t, m.journalModel)
+				}
+			},
+			"the hub is gone": func(t *rapid.T) { // what is pushed before the node knows is lost
+				m.here = false
+				m.look(t)
+				if m.hands(t); m.o != nil {
+					m.b.ends(m.o)
+					m.o = nil
+				}
+			},
+			"the hub is back": func(t *rapid.T) {
+				comes(t)
+				m.settled(t)
+			},
+			"the node restarts": func(t *rapid.T) {
+				starts()
+				comes(t)
+				m.settled(t)
+			},
+		})
+		comes(t)
+		m.settled(t)
+	})
+}

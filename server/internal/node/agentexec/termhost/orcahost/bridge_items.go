@@ -52,6 +52,11 @@ type orcaItemsParams struct {
 	ItemID     string `json:"item_id"`
 }
 
+// newest: the page asked for is the chat's newest.
+func (p orcaItemsParams) newest() bool {
+	return p.ThroughSeq <= 0 && p.AfterSeq == nil && (p.BeforeSeq == nil || *p.BeforeSeq <= 0)
+}
+
 // itemsPage is the session.items answer: the items, the journal's epoch and its last event the page knows of. The
 // pointers are there only on the pages they are about, false and zero included: has_more on one that goes back,
 // from_seq (the place it goes on from) and more_after on a catch-up, from_seq and more on a stretch. committed_to_seq
@@ -88,6 +93,8 @@ type chatJournal struct {
 	orca  string
 	epoch string
 	live  int64 // the last event read about
+	// whole: a catch-up has every row of the exchanges it goes on from, as when Orca forgot which were written again.
+	whole bool
 }
 
 // read is one read of the journal: "tail" (at is not used), or "before" or "after" a place of it.
@@ -296,7 +303,7 @@ func (j *chatJournal) since(ctx context.Context, after int64) (*itemsPage, error
 		if err != nil {
 			return nil, err
 		}
-		rows, opts, err := j.withPast(ctx, after, rows, forgot)
+		rows, opts, err := j.withPast(ctx, after, rows, forgot || j.whole)
 		if err != nil {
 			return nil, err
 		}

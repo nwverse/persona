@@ -162,6 +162,7 @@ type Bridge struct {
 	openRevs map[string]map[string]int64
 
 	open map[string]*openChat // the chats somebody has open, by Persona session id (bridge_follow.go)
+	left map[string]bool      // the ones everybody has left since
 
 	bots orcaBotsState
 }
@@ -953,12 +954,15 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 	_ = json.Unmarshal(params, &p)
 	ok := okResult{OK: true}
 	switch method {
-	case "session.watch", "session.unwatch": // bridge_follow.go
-		if method == "session.unwatch" || p.Transcript {
-			b.unwatch(p.SessionID, nil)
-		} else {
-			b.watch(ctx, p.SessionID, p.orcaWatchParams)
+	case "session.watch": // bridge_follow.go
+		if p.Transcript {
+			b.unwatch(p.SessionID)
+			return ok, nil
 		}
+		b.watch(ctx, p.SessionID, p.orcaWatchParams)
+		return ok, nil
+	case "session.unwatch":
+		b.unwatch(p.SessionID)
 		return ok, nil
 	case "session.start": // a new chat: no Orca session yet (bridge_start.go)
 		return b.start(ctx, params)
@@ -978,6 +982,9 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 	var err error
 	switch method {
 	case "session.items": // a chat whose content is not a transcript here, or a Claude chat's before its file is written
+		if p.newest() {
+			b.upToDate(ctx, p.SessionID)
+		}
 		return b.items(ctx, orca, p.orcaItemsParams)
 	case "session.item": // an item of one, whose text its page cut
 		return b.item(ctx, orca, p.ItemID)

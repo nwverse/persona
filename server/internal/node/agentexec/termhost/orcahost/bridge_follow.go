@@ -6,6 +6,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -62,10 +63,12 @@ type openChat struct {
 	wrote   atomic.Bool   // it was written to from here since the last look
 	row     openRow       // its row at the last refresh; Bridge.mu guards it
 
-	// The rest is its follower's alone. What the apps have of the chat is all of it up to an event of a history.
+	mu sync.Mutex // one look at a time; it guards the rest
+	// What the apps have of the chat is all of it up to an event of a history.
 	history string // "": nobody knows
 	at      int64
 	late    bool                  // its end could not be read when it was opened
+	back    bool                  // the hub or the node was away: the apps are told what they missed
 	told    map[string]proto.Item // the items pushed, by id, as they went out last
 	moved   time.Time             // when something last happened in it, or was asked of it from here
 	closed  bool                  // in Orca, at the last look
@@ -78,13 +81,24 @@ type openRow struct {
 	status string
 }
 
-// watch is session.watch: somebody has the chat open from now on. The place its pushes go on from is settled before the
-// answer, since an app asks for what is before it right after.
+// watch is session.watch: somebody has the chat open from now on.
 func (b *Bridge) watch(ctx context.Context, persona string, p orcaWatchParams) {
 	life, stop := context.WithCancel(rpc.ConnContext(ctx))
+	go b.follow(life, b.opened(ctx, persona, p, stop))
+}
+
+// opened is a chat somebody opens, in place of what was open of it before (stop ends its follower). The place its pushes
+// go on from is settled now, before the node gets its answer: an app asks for what is before that place right after.
+func (b *Bridge) opened(ctx context.Context, persona string, p orcaWatchParams, stop context.CancelFunc) *openChat {
 	o := &openChat{persona: persona, stop: stop, nudged: make(chan struct{}, 1), history: p.History, at: int64(max(p.SinceSeq, 0))}
 	_, o.closed = b.chatOf(persona)
-	if o.at == 0 {
+	b.mu.Lock()
+	if b.left[persona] {
+		o.at = 0 // whoever opens it now reads it: the hub's place is that of apps that have left
+		delete(b.left, persona)
+	}
+	b.mu.Unlock()
+	if o.back = o.at > 0; !o.back {
 		o.late = !b.fromTheEnd(ctx, o)
 	}
 	b.mu.Lock()
@@ -97,7 +111,7 @@ func (b *Bridge) watch(ctx context.Context, persona string, p orcaWatchParams) {
 	if old != nil {
 		old.stop()
 	}
-	go b.follow(life, o)
+	return o
 }
 
 // fromTheEnd has a chat's pushes go on from the journal's end as it is now; false when it cannot be read.
@@ -116,18 +130,39 @@ func (b *Bridge) fromTheEnd(ctx context.Context, o *openChat) bool {
 	return true
 }
 
-// unwatch is session.unwatch: nobody has the chat open any more. only (nil: whichever) is the follower meant, so that one
-// that ends does not take a newer one along.
-func (b *Bridge) unwatch(persona string, only *openChat) {
+// unwatch is session.unwatch: nobody has the chat open any more.
+func (b *Bridge) unwatch(persona string) {
 	b.mu.Lock()
-	o := b.open[persona]
-	if o == nil || only != nil && o != only {
-		b.mu.Unlock()
-		return
+	if b.left == nil {
+		b.left = map[string]bool{}
 	}
-	delete(b.open, persona)
+	b.left[persona] = true
+	o := b.open[persona]
+	b.mu.Unlock()
+	if o != nil {
+		b.ends(o)
+	}
+}
+
+// ends stops following an open chat; another watch of the same chat that took its place goes on.
+func (b *Bridge) ends(o *openChat) {
+	b.mu.Lock()
+	if b.open[o.persona] == o {
+		delete(b.open, o.persona)
+	}
 	b.mu.Unlock()
 	o.stop()
+}
+
+// upToDate looks at an open chat before an app that opens it, too, reads its newest page. What the page has in a fold would
+// be pushed after it otherwise, and an app that gets a step of a fold it has gives up the fold with all its other steps.
+func (b *Bridge) upToDate(ctx context.Context, persona string) {
+	b.mu.Lock()
+	o := b.open[persona]
+	b.mu.Unlock()
+	if o != nil {
+		b.look(ctx, o, time.Now())
+	}
 }
 
 // chatOf is Orca's session id of a chat the bridge lists, one Persona has just started among them ("" for any other),
@@ -181,7 +216,7 @@ func (o *openChat) lookNow() {
 // follow looks at an open chat until ctx ends. The node does not say so when its hub is gone, and nobody watches then
 // either: a hub that comes back asks again for the chats it wants.
 func (b *Bridge) follow(ctx context.Context, o *openChat) {
-	defer b.unwatch(o.persona, o)
+	defer b.ends(o)
 	for pause := time.Duration(0); ; {
 		t := time.NewTimer(pause)
 		select {
@@ -199,6 +234,8 @@ func (b *Bridge) follow(ctx context.Context, o *openChat) {
 
 // look brings the apps up to where a chat is now, and is how long to wait before the next look.
 func (b *Bridge) look(ctx context.Context, o *openChat, now time.Time) time.Duration {
+	o.mu.Lock()
+	defer o.mu.Unlock()
 	orca, closed := b.chatOf(o.persona)
 	if o.wrote.Swap(false) || closed && !o.closed { // Orca may write a chat's last rows after it was closed
 		o.moved = now
@@ -239,7 +276,7 @@ func (b *Bridge) bring(ctx context.Context, o *openChat, j *chatJournal) (bool, 
 		o.history = j.history()
 	}
 	if o.history != j.history() { // rewound or cleared: every app reads the chat anew
-		o.history, o.at, o.late, o.told = j.history(), j.live, false, nil
+		o.history, o.at, o.late, o.back, o.told = j.history(), j.live, false, false, nil
 		at := int(o.at)
 		page := j.answer([]proto.Item{}, o.at)
 		page.FromSeq, page.CommittedToSeq = &at, &at
@@ -252,14 +289,17 @@ func (b *Bridge) bring(ctx context.Context, o *openChat, j *chatJournal) (bool, 
 	}
 	o.late = false
 	if j.live <= o.at {
+		o.back = false // they missed nothing
 		return false, nil
 	}
 	for n := range followPages {
 		at := int(o.at)
+		j.whole = o.back
 		page, err := j.page(ctx, orcaItemsParams{AfterSeq: &at})
 		if err != nil {
 			return n > 0, err
 		}
+		o.back = false
 		more := page.MoreAfter
 		page.MoreAfter = more && n == followPages-1
 		page.Items = o.news(page.Items)
