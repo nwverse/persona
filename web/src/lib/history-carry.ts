@@ -101,20 +101,20 @@ export async function reachReader({ prev, page, reading, opened, older, range }:
     more = Boolean(p.has_more);
   }
   const folds = openedFolds(prev(), items, opened, reading());
-  const steps = await Promise.all(folds.map(async (fold) => {
-    const out: Item[] = [];
+  const work = await Promise.all(folds.map(async (fold) => {
+    const steps: Item[] = [];
     for (let from = fold.seq; Date.now() < until;) {
       const p = await Promise.race([range(from, fold.fold!.through_seq).catch(() => undefined), late]);
       if (!p || !current(p)) return [];
-      out.push(...(p.items ?? []));
-      if (!p.more || !p.items?.length) return p.more ? [] : out.filter((item) => insideFold(item, fold));
+      steps.push(...(p.items ?? []));
+      if (!p.more || !p.items?.length) return p.more ? [] : steps.filter((item) => insideFold(item, fold));
       from = p.items.at(-1)!.seq + 1;
     }
     return [];
   }));
   clearTimeout(timer);
-  for (const work of steps) if (work.length) items = mergeItems(items, work);
-  return { page: { ...page, items, has_more: more }, opened: folds.filter((_, i) => steps[i]!.length > 0) };
+  for (const steps of work) if (steps.length) items = mergeItems(items, steps);
+  return { page: { ...page, items, has_more: more }, opened: folds.filter((_, i) => work[i]!.length > 0) };
 }
 
 /** The new history's placeholders for the summaries the reader had opened: in the same message's turn, the same one
@@ -123,16 +123,16 @@ function openedFolds(prev: readonly Item[], items: readonly Item[], opened: Read
   if (!opened.size) return [];
   const found = matchItems(prev, items), reader = prev.find((item) => ids?.includes(item.id))?.seq ?? Infinity;
   const near = [...opened.values()].sort((a, b) => Math.abs(a.seq - reader) - Math.abs(b.seq - reader)).slice(0, OPENED_FOLDS);
-  const out: Item[] = [];
+  const places: Item[] = [];
   for (const fold of near) {
     const first = prev.findIndex((item) => item.seq >= fold.seq), message = turnOf(prev, first - 1), turn = message && found.get(message.id);
     if (!message || !turn) continue;
     const nth = [...opened.values(), ...prev.filter((item) => item.fold)].filter((f) => f.seq > message.seq && f.seq < fold.seq).length;
     const start = items.indexOf(turn), next = items.findIndex((item, i) => i > start && isMessage(item));
     const place = items.slice(start + 1, next < 0 ? undefined : next).filter((item) => item.fold)[nth];
-    if (place && !out.includes(place)) out.push(place);
+    if (place && !places.includes(place)) places.push(place);
   }
-  return out;
+  return places;
 }
 
 /** Block `x#2` of an entry: its part, 0 for the first. */
