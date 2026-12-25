@@ -133,19 +133,19 @@ func TestOrcaBotItemAnswerOrcaRefusedIsAskedAgain(t *testing.T) {
 	}
 }
 
-// Orca's owner-only refusal does not change: the same question is not offered again, and the comment is posted once.
-func TestOrcaBotItemOwnerOnlyRefusalIsNotAskedAgain(t *testing.T) {
+// Orca takes no owner's comment from the local socket: the answer goes into the chat that asked, once, and the question
+// is not asked again (#41191; the other cases are in orcahost). It used to be dropped, which this test pinned (#19487).
+func TestOrcaBotItemAnswerGoesIntoTheChatWhenOrcaTakesNoComment(t *testing.T) {
 	_, hub, o := orcaBotsBridge(t, func(ix proto.Interaction) proto.Resolution {
 		return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Front end"}}
 	}, func(o *orcaisotest.Bots) { o.OwnerOnly = true })
-	waitFor(t, "the refused answer", func() bool { return o.Fake.Count("bots.items.owner.comment") >= 1 })
+	waitFor(t, "the answer in the chat", func() bool { return len(o.Took()) > 0 })
 	reads := o.Fake.Count("bots.items.list")
 	waitFor(t, "two more reads of the items", func() bool { return o.Fake.Count("bots.items.list") >= reads+2 })
 	hub.mu.Lock()
-	asked := len(hub.asked)
-	hub.mu.Unlock()
-	if asked != 1 || o.Fake.Count("bots.items.owner.comment") != 1 {
-		t.Fatalf("%d cards and %d answers, want 1 and 1", asked, o.Fake.Count("bots.items.owner.comment"))
+	defer hub.mu.Unlock()
+	if got := o.Took(); len(hub.asked) != 1 || o.Fake.Count("bots.items.owner.comment") != 1 || len(got) != 1 || got[0].Chat != orcaisotest.BotHome {
+		t.Fatalf("%d cards, %d comments and messages %+v, want one of each", len(hub.asked), o.Fake.Count("bots.items.owner.comment"), got)
 	}
 }
 
