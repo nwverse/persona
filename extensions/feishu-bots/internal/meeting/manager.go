@@ -91,6 +91,7 @@ type Manager struct {
 	tokenRefusedCode   map[int]bool
 
 	mu                sync.Mutex
+	shutdownCtx       context.Context           // host/plugin lifecycle context; cancellation detaches watchLoops without leaving or finalizing
 	activeByMeeting   map[string]*activeSession // meetingNo or meetingID -> session
 	activeByBot       map[string]*activeSession // botID -> session
 	joiningByMeeting  map[string]string         // meetingNo or meetingID -> botID currently executing join RPC
@@ -152,6 +153,7 @@ type activeSession struct {
 	lastPollErrText        string
 	lastPollErrLogAt       time.Time
 	hasPollError           bool
+	detached               bool
 	finalized              bool
 
 	qaWG sync.WaitGroup
@@ -196,6 +198,26 @@ func NewManager(st *store.Store, hc *hub.Client, logf func(string, ...any)) *Man
 		botIdentities:     map[string]botIdentity{},
 		lastScanByBot:     map[string]BotScanStatus{},
 	}
+}
+
+// SetShutdownContext binds the plugin/host lifecycle context to the Manager.
+// When ctx is canceled (for example, during a Hub upgrade or graceful extension restart),
+// active watchLoops flush any dirty record metadata and exit cleanly while keeping
+// meetings status="active" without calling BotLeaveMeeting or finalizing summaries.
+func (m *Manager) SetShutdownContext(ctx context.Context) {
+	m.mu.Lock()
+	m.shutdownCtx = ctx
+	m.mu.Unlock()
+}
+
+func (m *Manager) currentShutdownContext() context.Context {
+	m.mu.Lock()
+	ctx := m.shutdownCtx
+	m.mu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 // SetCalendarTokenRefresher configures how ScanAutoJoin refreshes expiring calendar OAuth tokens.
@@ -367,6 +389,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		botAppName:       id.appName,
 		seenEventIDs:     map[string]time.Time{},
 		seenFingerprints: map[string]fingerprintRecord{},
+		lastSavedAt:      rec.JoinedAt,
 	}
 
 	greeting := strings.TrimSpace(bot.Meeting.Greeting)
@@ -391,7 +414,7 @@ func (m *Manager) join(ctx context.Context, bot store.BotConfig, client *feishu.
 		_ = client.BotMeetingMessage(ctx, meetingID, greeting, "greet-"+rec.ID)
 	}
 
-	go m.watchLoop(sctx, sess, maxMeetingDuration, false)
+	go m.watchLoop(sctx, m.currentShutdownContext(), sess, maxMeetingDuration, false)
 	return rec, nil
 }
 
@@ -413,7 +436,16 @@ func (m *Manager) RecoverActiveMeetings(
 		return 0
 	}
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = m.currentShutdownContext()
+	} else {
+		m.mu.Lock()
+		if m.shutdownCtx == nil {
+			m.shutdownCtx = ctx
+		}
+		m.mu.Unlock()
+	}
+	if ctx.Err() != nil {
+		return 0
 	}
 
 	botByID := make(map[string]store.BotConfig, len(bots))
@@ -426,6 +458,9 @@ func (m *Manager) RecoverActiveMeetings(
 	resumed := 0
 
 	for _, rec := range records {
+		if ctx.Err() != nil {
+			return resumed
+		}
 		if rec.Status != "active" {
 			continue
 		}
@@ -493,7 +528,10 @@ func (m *Manager) RecoverActiveMeetings(
 		// races a concurrent JoinByInvite/JoinByNumber). Because ListMeetings returns
 		// newest first, any older duplicate active record is converged to ended, while
 		// a session that is ALREADY running for this exact record.ID is simply skipped.
-		sctx, cancel := context.WithCancel(ctx)
+		// Keep sess.ctx independent from the plugin lifecycle ctx: sess.cancel signals
+		// explicit meeting termination (Leave / OnMeetingEnded), whereas ctx cancellation
+		// detaches watchLoop without leaving or finalizing the meeting.
+		sctx, cancel := context.WithCancel(context.Background())
 		sess := &activeSession{
 			record:                 rec,
 			ctx:                    sctx,
@@ -562,7 +600,7 @@ func (m *Manager) RecoverActiveMeetings(
 		m.logf("feishu-bots [%s]: recovered active meeting %s (meeting_id=%s, lines=%d, remaining=%s)",
 			bot.ID, rec.ID, rec.MeetingID, len(entries), remaining.Round(time.Second))
 		resumed++
-		go m.watchLoop(sctx, sess, remaining, true)
+		go m.watchLoop(sctx, ctx, sess, remaining, true)
 	}
 	return resumed
 }
@@ -946,7 +984,10 @@ func (m *Manager) refreshCalendarToken(ctx context.Context, bot store.BotConfig,
 	return updated, true
 }
 
-func (m *Manager) watchLoop(ctx context.Context, sess *activeSession, deadline time.Duration, immediatePoll bool) {
+func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSession, deadline time.Duration, immediatePoll bool) {
+	if shutdownCtx == nil {
+		shutdownCtx = context.Background()
+	}
 	defer func() {
 		m.mu.Lock()
 		if m.activeByBot[sess.bot.ID] == sess {
@@ -979,12 +1020,26 @@ func (m *Manager) watchLoop(ctx context.Context, sess *activeSession, deadline t
 	defer maxDeadline.Stop()
 
 	pollOnce := func() bool {
+		if ctx.Err() != nil {
+			m.finalize(sess)
+			return true
+		}
+		if shutdownCtx.Err() != nil {
+			m.detach(sess)
+			return true
+		}
 		pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
+		stopShutdownWatch := context.AfterFunc(shutdownCtx, pcancel)
 		activities, next, ended, err := sess.client.PollMeetingActivities(pctx, sess.record.MeetingID, pageToken)
+		stopShutdownWatch()
 		pcancel()
 		if err != nil {
 			if ctx.Err() != nil {
 				m.finalize(sess)
+				return true
+			}
+			if shutdownCtx.Err() != nil {
+				m.detach(sess)
 				return true
 			}
 			if isMeetingEndedError(err) {
@@ -1022,6 +1077,13 @@ func (m *Manager) watchLoop(ctx context.Context, sess *activeSession, deadline t
 		select {
 		case <-ctx.Done():
 			m.finalize(sess)
+			return
+		case <-shutdownCtx.Done():
+			if ctx.Err() != nil {
+				m.finalize(sess)
+				return
+			}
+			m.detach(sess)
 			return
 		case <-maxDeadline.C:
 			m.finalize(sess)
@@ -1146,39 +1208,52 @@ func (m *Manager) handlePollError(sess *activeSession, err error) {
 		logWindow = pollErrorLogMinInterval
 	}
 
-	var (
-		shouldLog  bool
-		shouldSave bool
-	)
-	sess.persistMu.Lock()
-	defer sess.persistMu.Unlock()
-
-	var recCopy store.MeetingRecord
-	sess.mu.Lock()
-	if !sess.finalized {
-		if sess.lastPollErrLogAt.IsZero() || sess.lastPollErrText != formatted || now.Sub(sess.lastPollErrLogAt) >= logWindow {
-			sess.lastPollErrText = formatted
-			sess.lastPollErrLogAt = now
-			shouldLog = true
+	var shouldLog bool
+	if m.store != nil {
+		var (
+			shouldSave bool
+			recCopy    store.MeetingRecord
+		)
+		sess.persistMu.Lock()
+		sess.mu.Lock()
+		if !sess.finalized && !sess.detached {
+			if sess.lastPollErrLogAt.IsZero() || sess.lastPollErrText != formatted || now.Sub(sess.lastPollErrLogAt) >= logWindow {
+				sess.lastPollErrText = formatted
+				sess.lastPollErrLogAt = now
+				shouldLog = true
+			}
+			if sess.record.Error != formatted {
+				sess.record.Error = formatted
+				sess.hasPollError = true
+				recCopy = sess.record
+				shouldSave = true
+			} else {
+				sess.hasPollError = true
+			}
 		}
-		if sess.record.Error != formatted {
+		sess.mu.Unlock()
+		if shouldSave {
+			if serr := m.store.SaveMeeting(recCopy); serr != nil {
+				m.logf("feishu-bots [%s]: persist poll error for meeting %s failed: %v", sess.bot.ID, sess.record.MeetingID, serr)
+			}
+		}
+		sess.persistMu.Unlock()
+	} else {
+		sess.mu.Lock()
+		if !sess.finalized && !sess.detached {
+			if sess.lastPollErrLogAt.IsZero() || sess.lastPollErrText != formatted || now.Sub(sess.lastPollErrLogAt) >= logWindow {
+				sess.lastPollErrText = formatted
+				sess.lastPollErrLogAt = now
+				shouldLog = true
+			}
 			sess.record.Error = formatted
 			sess.hasPollError = true
-			recCopy = sess.record
-			shouldSave = true
-		} else {
-			sess.hasPollError = true
 		}
+		sess.mu.Unlock()
 	}
-	sess.mu.Unlock()
 
 	if shouldLog {
 		m.logf("feishu-bots [%s]: meeting %s poll error: %s", sess.bot.ID, sess.record.MeetingID, formatted)
-	}
-	if shouldSave && m.store != nil {
-		if serr := m.store.SaveMeeting(recCopy); serr != nil {
-			m.logf("feishu-bots [%s]: persist poll error for meeting %s failed: %v", sess.bot.ID, sess.record.MeetingID, serr)
-		}
 	}
 }
 
@@ -1191,7 +1266,7 @@ func (m *Manager) handlePollSuccess(sess *activeSession, nextPageToken string) {
 		recCopy    store.MeetingRecord
 	)
 	sess.mu.Lock()
-	if !sess.finalized {
+	if !sess.finalized && !sess.detached {
 		if nextPageToken != "" && sess.record.PollPageToken != nextPageToken {
 			sess.record.PollPageToken = nextPageToken
 			shouldSave = true
@@ -1245,7 +1320,7 @@ func (m *Manager) ingestActivity(sess *activeSession, ev feishu.MeetingActivityE
 	sess.persistMu.Lock()
 
 	sess.mu.Lock()
-	if sess.finalized {
+	if sess.finalized || sess.detached {
 		sess.mu.Unlock()
 		sess.persistMu.Unlock()
 		return false
@@ -1514,8 +1589,14 @@ func (m *Manager) answerMeetingQuestion(sess *activeSession, existingRef *hub.Se
 	if sess.ctx.Err() != nil {
 		return
 	}
+	shutdownCtx := m.currentShutdownContext()
+	if shutdownCtx.Err() != nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(sess.ctx, qaTurnTimeout)
 	defer cancel()
+	stopShutdownWatch := context.AfterFunc(shutdownCtx, cancel)
+	defer stopShutdownWatch()
 
 	// Optional lightweight emoji acknowledgement on wake trigger (best-effort; never blocks Q&A).
 	if ackEmoji := strings.TrimSpace(sess.bot.Meeting.AckReaction); ackEmoji != "" {
@@ -1581,10 +1662,13 @@ func (m *Manager) answerMeetingQuestion(sess *activeSession, existingRef *hub.Se
 	}
 
 	if err != nil {
+		if shutdownCtx.Err() != nil {
+			return
+		}
 		m.logf("feishu-bots [%s]: meeting %s Q&A failed: %v", sess.bot.ID, sess.record.MeetingID, err)
 		sess.persistMu.Lock()
 		sess.mu.Lock()
-		if !sess.finalized {
+		if !sess.finalized && !sess.detached {
 			sess.record.Error = truncateError("qa: " + err.Error())
 			recCopy := sess.record
 			sess.mu.Unlock()
@@ -1597,7 +1681,7 @@ func (m *Manager) answerMeetingQuestion(sess *activeSession, existingRef *hub.Se
 	}
 
 	reply := FormatMeetingReply(answer)
-	if reply == "" || ctx.Err() != nil {
+	if reply == "" || ctx.Err() != nil || shutdownCtx.Err() != nil {
 		return
 	}
 
@@ -1605,10 +1689,13 @@ func (m *Manager) answerMeetingQuestion(sess *activeSession, existingRef *hub.Se
 	sess.recordSentEcho(reply, m.now())
 	uuid := "qa-" + sess.record.ID + "-" + store.NewID("r")
 	if err := sess.client.BotMeetingMessage(ctx, sess.record.MeetingID, reply, uuid); err != nil {
+		if shutdownCtx.Err() != nil {
+			return
+		}
 		m.logf("feishu-bots [%s]: meeting %s reply send failed: %v", sess.bot.ID, sess.record.MeetingID, err)
 		sess.persistMu.Lock()
 		sess.mu.Lock()
-		if !sess.finalized {
+		if !sess.finalized && !sess.detached {
 			sess.record.Error = truncateError("reply: " + err.Error())
 			recCopy := sess.record
 			sess.mu.Unlock()
@@ -1621,7 +1708,7 @@ func (m *Manager) answerMeetingQuestion(sess *activeSession, existingRef *hub.Se
 	}
 	sess.persistMu.Lock()
 	sess.mu.Lock()
-	if !sess.finalized && sess.record.Error != "" {
+	if !sess.finalized && !sess.detached && sess.record.Error != "" {
 		sess.record.Error = ""
 		recCopy := sess.record
 		sess.mu.Unlock()
@@ -1671,6 +1758,50 @@ func isUnsupportedPermissionModeError(err error) bool {
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "http 400") && (strings.Contains(msg, "permission_mode") || strings.Contains(msg, "plan"))
+}
+
+// detach gracefully stops watching an active meeting on plugin/host shutdown without
+// calling BotLeaveMeeting, finalizing, or changing status away from "active". Any
+// unflushed record metadata (LinesCount, LastActivityAt, PollPageToken) is persisted
+// so the restarted process can resume seamlessly via RecoverActiveMeetings.
+func (m *Manager) detach(sess *activeSession) {
+	sess.persistMu.Lock()
+	defer sess.persistMu.Unlock()
+
+	var (
+		shouldSave bool
+		recCopy    store.MeetingRecord
+	)
+	sess.mu.Lock()
+	if sess.finalized || sess.detached {
+		sess.mu.Unlock()
+		return
+	}
+	sess.detached = true
+	if sess.record.Status == "active" {
+		if n := len(sess.transcript); n > sess.record.LinesCount {
+			sess.record.LinesCount = n
+		}
+		if sess.needsInitialStateFlush ||
+			sess.record.LinesCount != sess.lastSavedLinesCount ||
+			(!sess.record.LastActivityAt.IsZero() && (sess.lastSavedAt.IsZero() || sess.record.LastActivityAt.After(sess.lastSavedAt))) {
+			sess.needsInitialStateFlush = false
+			sess.lastSavedLinesCount = sess.record.LinesCount
+			sess.lastSavedAt = m.now().UTC()
+			recCopy = sess.record
+			shouldSave = true
+		}
+	}
+	linesCount := sess.record.LinesCount
+	sess.mu.Unlock()
+
+	if shouldSave && m.store != nil {
+		if err := m.store.SaveMeeting(recCopy); err != nil {
+			m.logf("feishu-bots [%s]: flush active meeting %s state on shutdown failed: %v", sess.bot.ID, recCopy.ID, err)
+		}
+	}
+	m.logf("feishu-bots [%s]: detached active meeting %s (meeting_id=%s, lines=%d) for process shutdown",
+		sess.bot.ID, sess.record.ID, sess.record.MeetingID, linesCount)
 }
 
 func (m *Manager) finalize(sess *activeSession) {

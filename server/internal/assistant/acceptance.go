@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/acceptexpiry"
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
+	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -56,12 +57,14 @@ type acceptAsk struct {
 	// card says the verdict, one sentence of why and one link instead of the three lines. Outcome is the verdict
 	// (outcomeDone, outcomeCannot, outcomeDecide; "" reads as done: a deployed task's ask says that on top of its three
 	// lines), Reason the sentence, Recommend the option a decision recommends, which "OK" takes.
-	Conclusion     bool   `json:"conclusion,omitempty"`
-	Outcome        string `json:"outcome,omitempty"`
-	Headline       string `json:"headline,omitempty"`
-	Reason         string `json:"reason,omitempty"`
-	EvidenceDetail string `json:"evidence_detail,omitempty"`
-	Recommend      string `json:"recommend,omitempty"`
+	Conclusion     bool                   `json:"conclusion,omitempty"`
+	Outcome        string                 `json:"outcome,omitempty"`
+	Headline       string                 `json:"headline,omitempty"`
+	Reason         string                 `json:"reason,omitempty"`
+	EvidenceDetail string                 `json:"evidence_detail,omitempty"`
+	Story          *workspace.StoryNotice `json:"story,omitempty"`         // immutable: copies of an ask share it
+	StoryRefresh   bool                   `json:"story_refresh,omitempty"` // an existing raised card still needs the current story saved/redrawn
+	Recommend      string                 `json:"recommend,omitempty"`
 	// ResumeTerminal identifies the Agent whose resume was refused before this decision was raised.
 	ResumeTerminal *SessionRef `json:"resume_terminal,omitempty"`
 	// Deadline: a decision's deadline (#3127, decision_deadline.go); zero: none. Past it unanswered, a Reversible one
@@ -168,6 +171,11 @@ func acceptCardKey(id string, asked time.Time) string {
 func acceptCardDue(a *acceptAsk) bool {
 	return a != nil && !a.AskedAt.IsZero() && a.MessageID == "" && !a.NoCard && (a.AcceptedAt.IsZero() || a.BySupervisor) &&
 		a.RecheckAt.IsZero()
+}
+
+// sameDecisionState identifies the exact owner-facing state of a round, including a supervisor recheck or raise-again.
+func sameDecisionState(a, b *acceptAsk) bool {
+	return a != nil && b != nil && a.AskedAt.Equal(b.AskedAt) && a.RaisedAt.Equal(b.RaisedAt) && a.RecheckAt.Equal(b.RecheckAt)
 }
 
 // acceptFeedbackRound is the persisted recovery state of one user_check feedback round.
