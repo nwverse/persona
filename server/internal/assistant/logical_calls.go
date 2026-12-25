@@ -1000,7 +1000,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 		}
 	}
 	purpose := s.conversationModelPurpose(ctx, machine, session)
-	launcher, done, err := s.models().ApplyLogicalSegmentDefault(ctx, purpose, machine, session, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, a.Model, a.Effort, a.PermissionMode, askedLauncher, askedModel, inherited, p, func(l string) (string, error) {
+	launcher, done, err := s.models().ApplyLogicalSegmentDefault(ctx, purpose, machine, session, a.MachineID, a.Launcher, a.Engine, route.Runtime, route.Channel, a.Model, a.Effort, a.PermissionMode, askedLauncher, askedModel, inherited, followsSetting, p, func(l string) (string, error) {
 		t, err := s.logicalTarget(ctx, a.MachineID, l)
 		return t.Engine, err
 	})

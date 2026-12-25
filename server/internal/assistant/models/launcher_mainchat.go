@@ -427,9 +427,6 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 		from, _ = c.host.Session(ctx, machine, sid)
 	}
 	to, left := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, fallbacks, from.Launcher)
-	model, _ := params["model"].(string)
-	// An unreadable catalog normally keeps the requested model. A canceled request must never authorize a fallback.
-	kept := to != "" && model != "" && c.LauncherHasModel(WithLauncherPurpose(ctx, "assistant"), machine, to, model)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -441,6 +438,18 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 			return "", r.refusal
 		}
 		return "", i18n.Err("assistant-start.launcher_no_substitute", i18n.Args{"launcher": name, "machine": where})
+	}
+	return c.runInstead(ctx, machine, purpose, name, to, picked, params)
+}
+
+// runInstead has params run on the owner's substitute to in place of launcher name, keeping their model where to has it,
+// and leaves the note that says so. params are changed only once everything is resolved.
+func (c *Component) runInstead(ctx context.Context, machine, purpose, name, to string, picked bool, params map[string]any) (note string, err error) {
+	model, _ := params["model"].(string)
+	// An unreadable catalog normally keeps the requested model. A canceled request must never authorize a fallback.
+	kept := model != "" && c.LauncherHasModel(WithLauncherPurpose(ctx, "assistant"), machine, to, model)
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	next := maps.Clone(params)
 	next["launcher"] = to
@@ -455,7 +464,8 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	if err != nil {
 		return "", err
 	}
-	args := i18n.Args{"launcher": name, "machine": where, "to": to, "model": model}
+	d, _ := c.host.Device(ctx, machine)
+	args := i18n.Args{"launcher": name, "machine": textfmt.FirstNonEmpty(d.Name, machine), "to": to, "model": model}
 	key := "assistant-start.launcher_swapped"
 	if model != "" && !kept {
 		key = "assistant-start.launcher_swapped_model"
