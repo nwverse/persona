@@ -5922,10 +5922,24 @@ Claude Code Assistant conversations with `capabilities.rewind_any_point: true`. 
   that settles the rewind also takes its first message off the list, so no restart sends one twice. Persona's own automatic "Continue"
   for a failed turn is not sent again: the turn it is for was stopped. A process that does not exit in time answers `rewind_busy` with
   `reason: "not_stopped"`: nothing is rewound, it stays the conversation's process, and what was taken back goes in once it is gone.
-- A held message that the conversation refuses for good (its file or skill is gone, the segment is retired, or the refusal says
-  `retryable: false`) does not hold up the ones behind it. The node hands it to the manager with `assistant.held_refused`
-  (`{session_id, message, reason}`) and forgets it once the manager has it. The manager lists it in the conversation's `undelivered` as
-  failed ([assistant.md](../assistant/assistant.md) "Messages that could not go in"). Any other failure keeps it for the next send or connection.
+- **How a held message ends.** Every one ends once, as delivered or as not delivered, and the delivered ones in their order, with nobody
+  sending anything else. Each has an `id`, under which Claude Code gets it.
+  - A send that fails for a reason that can pass is tried again after 5, 10 and 20 seconds and then every 30, by the node itself, also
+    after a restart. Until it went in, a newer message is refused with `busy` and `delivered: "none"`, so the manager keeps that one and
+    sends it again later, behind it.
+  - It is given up when the conversation refuses it for good (its file or skill is gone, the segment is retired, or the refusal says
+    `retryable: false`), when nobody can tell whether it arrived (`delivered: "unknown"`), or when 5 minutes are over since the first
+    failed try began (`failed_at`; `failure`: why it failed). Each try ends by then at the latest, and one after that only looks whether
+    the message went in, so a node that was away for longer does not send it either.
+  - Giving up is first a matter of the store. The node puts it (`refused`: why) and reads it back (`state.load` with `stop_session_id`,
+    which has the session's `rewind_held` too). Only then do the messages behind it go in, and only then is the manager asked to list it.
+    A node that ends before that starts from what is stored, and the message still waits. What is listed is not sent again.
+  - The manager lists it with `assistant.held_refused` (`{session_id, message, reason}`), and the node forgets it once it does. Until then
+    the node asks again, on its own: no message waits for that. The manager knows it by its `id`, and shows it in the conversation's
+    `undelivered` as failed ([assistant.md](../assistant/assistant.md) "Messages that could not go in"). It never turns one away for what
+    it is: one too big to keep whole is kept with its words, to be deleted only. A deleted conversation's are dropped.
+  - A node that ends after it gave a message to Claude Code and before it noted that finds the `id` in the transcript and does not send
+    it again.
 - In a logical conversation, inputs that only wait (`queued`) stay behind the rewind, with or without `stop`, while one that is on its way
   or may have arrived (`sending`, `in_doubt`) still answers `rewind_busy`.
 - `prompt` in the answer is empty unless the target is the owner's own message; clients put nothing in the composer then.
@@ -5939,11 +5953,28 @@ the record of a refusal to the start of the refused turn; so does a refusal with
 `--resume` joins that message's lines again and the removed calls return. A point before the last `compact_boundary` cannot be
 resumed at all (`No message found with message.uuid`), so it stays `rewind_before_compact`, and clients offer a branch instead.
 
+**What is archived**: what the computer says it cut, and nothing else. The manager asks with `report_cut: true`, and the answer has `cut`:
+`{items, omitted?, after?}`, the items that went, in order and as a page of `session.items` has them without picture data, and the item the
+conversation goes on after. Of more than 2,000 items, or 32 MiB, it has the first and the last ones whole, and in `omitted` the ids of those between;
+they count, and quotes of them are superseded. The branch, the quotes and the cards are made of that. Nothing is read back after the
+rewind, so it does not matter what goes in next. `cut` is not passed on to clients. A computer that does not know the question answers with
+`target_item_id` alone, and the branch is what was read before, from that point on. The rewinds of one conversation are done one after the
+other.
+
+When the manager or the connection ends in between, the manager keeps nothing, and the branch the computer lists itself
+(`session.branches`) is shown. It has one for as long as the transcript does. A rewind to the first message starts a new transcript with
+the next message; the old one stays beside it (`<id>.jsonl.rewound.bak`, until the next such rewind) and is listed as a branch of the new
+one.
+
 **What the node remembers**: the pending rewind (`pending_rewind_cut`: its first and last line) until the next message resumed at the anchor,
 and after that (`rewind_cuts`) the cuts a later reader could not see in the file: a turn the owner did not type, a point inside a turn,
 supervision rounds. A second rewind before that message keeps the first one's cut too. A line copied further down with the same uuid
 neither opens a cut again nor ends it early: the first one counts. A file cut short by the pruning of a refused turn keeps what is left of them. While a rewind is pending that
 pruning does not run: the refused turn is already left out, and the resume point may lie inside it.
+The manager stores all of it with the session (`state.put` / `state.load`, `db.NodeSession`), and says so with `keeps_rewinds: true` in the
+answer to `state.load`. Until a connection's manager has given that word the node does not offer `rewind_any_point` and does not stop a
+turn to rewind; once it has, the session rows are published again
+([rolling-upgrade-compatibility.md](rolling-upgrade-compatibility.md)).
 
 **Delivered messages**: a supervision or relayed message counts as delivered when its send was accepted and its line was seen. Rewinding its
 turn away changes no delivery record: it is not delivered again and nothing waits for it. A task signal it carried is not raised

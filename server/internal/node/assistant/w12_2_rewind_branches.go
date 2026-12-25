@@ -36,7 +36,7 @@ func SessionBranches(d BranchDeps, id string) ([]proto.BranchPoint, error) {
 		return nil, nil
 	}
 	_, _, _ = f.RefreshSpan()
-	return f.BranchPoints(), nil
+	return f.Branches(), nil
 }
 
 // BranchSubtree returns the items of one abandoned Claude JSONL subtree.
@@ -46,7 +46,7 @@ func BranchSubtree(d BranchDeps, id, rootUUID string, foldWork bool) (BranchSubt
 		return BranchSubtreeResult{}, err
 	}
 	_, _, _ = f.RefreshSpan()
-	items, partial, err := f.BranchSubtree(rootUUID, foldWork)
+	items, partial, err := f.Branch(rootUUID, foldWork)
 	if err != nil {
 		return BranchSubtreeResult{}, err
 	}

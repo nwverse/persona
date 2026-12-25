@@ -53,11 +53,12 @@ type assistantInput struct {
 	recoverID string
 }
 
-// writeInput writes in as a user message with a new id and remembers it until Claude says what became of it. It is
+// writeInput writes in as a user message with a new id (a held one: its own) and remembers it until Claude says what became of it. It is
 // remembered before it is written: Claude Code says it queued it within a millisecond (measured on 2.1.322), and the
 // reader drops a lifecycle line of an id it does not know. A message whose write failed is forgotten again.
 func (p *assistantProc) writeInput(in assistantInput) error {
-	in.id, in.queued, in.at = newUUID(), false, time.Now()
+	in.queued, in.at = false, time.Now()
+	in.id, in.turn = in.turn.MessageID(newUUID())
 	if in.beforeWrite != nil {
 		if err := in.beforeWrite(); err != nil {
 			return err

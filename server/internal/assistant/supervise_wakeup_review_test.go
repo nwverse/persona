@@ -498,7 +498,7 @@ func TestUndeliveredDecisionOutboxIsolatesOriginalAsksAndOtherHandoffs(t *testin
 	s.stopSuperviseTimers()
 	deliverytest.CheckOutbox(t, database, todo.ID, deliverytest.Outbox{
 		Decision: func(at time.Time, choice string) bool {
-			return s.handUndeliveredDecision(t.Context(), todo.ID, at, choice, "worker stopped")
+			return s.handUndeliveredDecision(t.Context(), todo.ID, at, choice, errors.New("worker stopped"))
 		},
 		Other: func(key, detail string) bool {
 			return s.signalReplacing(nil, superviseSignal{Todo: todo.ID, Kind: sigIdle, Handoff: true, Key: key, Detail: detail})
@@ -536,7 +536,7 @@ func TestUndeliveredDecisionHandoffSuppressionSettles(t *testing.T) {
 	s.stopSuperviseTimers()
 	s.setStore(func() Store { return st })
 	st.FailPuts(errors.New("outbox down"))
-	if s.handUndeliveredDecision(t.Context(), todo.ID, time.Now().Add(-time.Minute), "use the safe option", "no Agent") {
+	if s.handUndeliveredDecision(t.Context(), todo.ID, time.Now().Add(-time.Minute), "use the safe option", errors.New("no Agent")) {
 		t.Fatal("outbox write failure treated as handled")
 	}
 }
