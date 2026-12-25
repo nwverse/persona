@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -54,11 +55,11 @@ func (n *Node) agySelfHealBlocked(id string, a host.Agent, now time.Time) string
 	plain := screen.Plain(text)
 	lower := strings.ToLower(plain)
 	if err != nil || screen.ParseDialog(plain) != nil || screen.Choosing(plain) ||
-		strings.Contains(lower, "allow ") || strings.Contains(lower, "esc to cancel") || agyStartNotice(plain) {
+		strings.Contains(lower, "allow ") || strings.Contains(lower, "esc to cancel") || panebind.StartNotice(plain) {
 		return ""
 	}
 	rows := contentRows(screenRows(plain))
-	ready := agyInputReady(plain)
+	ready := panebind.InputReady(plain)
 	if len(rows) > 0 {
 		prompt := strings.TrimSpace(rows[len(rows)-1])
 		ready = ready || prompt == "❯" || prompt == ">"
