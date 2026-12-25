@@ -1284,7 +1284,7 @@ struct AssistantView: View {
     private var healthModelPick: Binding<String?> { picks.healthModelBinding(multi: model.managerRoster?.isMulti == true) }
 
     /// Resend on a failed first message (the one this page shows, `shownFailure`, or a space page's own): the op id a
-    /// chat's Resend would choose (`FailedStart.resendOp`), then the start.
+    /// `FailedStart.again` chooses, then the start.
     private func resend(_ m: FailedStart.Message?) {
         // A start under way holds every page's first message, Resend's too: a space's page still shows its own failed one,
         // with its Resend, while another page's start spins up (#19500), and two starts would race for `pending`.
@@ -1293,11 +1293,12 @@ struct AssistantView: View {
             model.toast = Toast(ManagerOfflineNote.text(offline), style: .error)
             return
         }
+        guard FailedStart.canGoAgain(m, features: model.hubFeatures) else { return model.notDone() }
         let receipts = model.hubFeatures.contains(AssistantStart.feature)
         Task {
-            let op = await FailedStart.resendOp(m, api: api, receipts: receipts)
+            let again = await FailedStart.again(m, api: api, receipts: receipts)
             guard m.space != nil || model.showsPage(of: api) else { return } // another manager's page by now
-            await start(m.text, m.images, space: m.space, op: op, resending: m)
+            await start(m.text, m.images, space: m.space, op: again.op, resending: m, fresh: again.fresh)
         }
     }
 
@@ -1344,9 +1345,9 @@ struct AssistantView: View {
     }
 
     /// `space`: the space the conversation opens in (Health passes "health"; it never becomes the main conversation).
-    /// `op`: its op id (`AssistantStart`); Resend passes the one it chose.
+    /// `op`: its op id (`AssistantStart`); Resend passes the one it chose, and whether nothing started under it (`fresh`).
     private func start(_ text: String, _ images: [ImagePayload], space: String? = nil, op: UUID = UUID(),
-                       resending: FailedStart.Message? = nil) async {
+                       resending: FailedStart.Message? = nil, fresh: Bool = true) async {
         guard let api = model.api else { return }
         // One start at a time on Persona's page (#31254 review B1): a call's start under way holds it, and the two would
         // both open the main conversation on the main page before there is one. Health's and a space's never do.
@@ -1355,7 +1356,9 @@ struct AssistantView: View {
         let makesMain = space == nil && model.assistantConfig != nil && model.assistantMain == nil
         var choice = resending?.choice ?? startChoice(space: space, api: api, includeEffort: resending == nil, main: makesMain)
         if resending == nil { starterEffort = nil }
-        if resending?.op != op { choice.main = makesMain }
+        if fresh { choice.main = makesMain }
+        // An earlier try with this id may have started it, whatever the last one ends with.
+        var mayHaveStarted = resending?.op == op && resending?.mayHaveStarted == true
         model.readiness.failure = nil
         // From Health: back to the root, which shows the message coming as for any new conversation.
         if space != nil {
@@ -1371,8 +1374,10 @@ struct AssistantView: View {
         withAnimation(Theme.Motion.standard) { pending = PendingStart(text: text, imageCount: images.count, op: op) }
         let newChat = model.assistantNewChat
         do {
-            let s = try await model.assistantStarts.typed(api: api, receipts: model.hubFeatures.contains(AssistantStart.feature),
-                                                          text: text, images: images, choice: choice, space: space, op: op)
+            let features = model.hubFeatures
+            let s = try await model.assistantStarts.typed(api: api, receipts: features.isEmpty ? nil : features.contains(AssistantStart.feature),
+                                                          text: text, images: images, choice: choice, space: space, op: op,
+                                                          unclear: { mayHaveStarted = true })
             if choice.main { Task { await model.refreshAssistant() } }
             let decision = AssistantStartDecision(startGeneration: newChat, currentGeneration: model.assistantNewChat,
                                                   pendingOp: pending?.op, op: op, succeeded: true,
@@ -1402,7 +1407,7 @@ struct AssistantView: View {
                 if decision.failure == .show { model.readiness.failure = coded }
                 if decision.failure == .show || decision.failure == .record {
                     failedStart.fail(FailedStart.Message(text: text, images: images, space: space, op: op,
-                                                         mayHaveStarted: FailedStart.mayHaveStarted(error),
+                                                         mayHaveStarted: FailedStart.mayHaveStarted(error, before: mayHaveStarted),
                                                          reason: why.reason, refusal: why.refusal, at: .now,
                                                          manager: space == nil ? api.shownManager : nil, choice: choice,
                                                          triedAgain: FailedStart.triedAgain(error, op: op, resending: resending)))

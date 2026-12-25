@@ -87,27 +87,42 @@ struct FailedStartTests {
         #expect(FailedStart.mayHaveStarted(APIError(status: 520, message: "Web server returned an unknown error")), "not the hub's word")
     }
 
+    /// After a try that may have started it, only an answer kept for the id as a failure ends the doubt.
+    @Test func aLaterErrorDoesNotEndTheDoubt() {
+        let offline = APIError(status: 503, message: "", fields: ["code": "assistant_offline"])
+        #expect(FailedStart.mayHaveStarted(offline, before: true) && !FailedStart.mayHaveStarted(offline))
+        #expect(!FailedStart.mayHaveStarted(APIError(status: 409, message: "", fields: ["code": "launcher_missing"]), before: true))
+        #expect(!FailedStart.mayHaveStarted(APIError(status: 409, message: "", fields: ["code": "op_id_reused"]), before: true), "its own id is no use")
+    }
+
     @Test func resendAsksTheHubOnlyWhenItMayHaveStarted() async {
         let hub = FakeHub()
         let m = message(mayHaveStarted: false)
         hub.on("GET", "/api/v1/ops/\(m.op.uuidString.lowercased())", json: #"{"state":"done"}"#)
-        #expect(await FailedStart.resendOp(m, api: hub.client, receipts: true) != m.op)
+        let again = await FailedStart.again(m, api: hub.client, receipts: true)
+        #expect(again.op != m.op && again.fresh)
         #expect(hub.requests.isEmpty)
-        #expect(await FailedStart.resendOp(message(mayHaveStarted: true), api: hub.client, receipts: false) != m.op)
+        #expect(await FailedStart.again(message(mayHaveStarted: true), api: hub.client, receipts: false).op != m.op)
         #expect(hub.requests.isEmpty)
+        #expect(FailedStart.canGoAgain(m, features: []), "it never started: nothing to ask")
+        #expect(!FailedStart.canGoAgain(message(mayHaveStarted: true), features: []), "no hello yet: nobody knows whether the hub can say")
+        #expect(FailedStart.canGoAgain(message(mayHaveStarted: true), features: ["client_ops"]))
     }
 
+    /// `fresh`: nothing was started under the id, so whether it becomes the main conversation goes by how things are now.
     @Test(arguments: [false, true]) func resendKeepsTheOpUnlessThatStartFailed(triedAgain: Bool) async {
-        for (state, keeps) in [("done", true), ("pending", true), ("failed", false), ("unknown", !triedAgain)] {
+        for (state, keeps, fresh) in [("done", true, false), ("pending", true, false), ("failed", false, true), ("unknown", !triedAgain, triedAgain)] {
             let hub = FakeHub()
             var m = message(mayHaveStarted: true)
             m.triedAgain = triedAgain ? true : nil
             hub.on("GET", "/api/v1/ops/\(m.op.uuidString.lowercased())", json: #"{"state":"\#(state)"}"#)
-            let kept = await FailedStart.resendOp(m, api: hub.client, receipts: true) == m.op
-            #expect(kept == keeps, "\(state)")
+            let again = await FailedStart.again(m, api: hub.client, receipts: true)
+            #expect((again.op == m.op) == keeps && again.fresh == fresh, "\(state)")
         }
         let hub = FakeHub() // no such op (404): it starts now, once
         let m = message(mayHaveStarted: true)
-        #expect(await FailedStart.resendOp(m, api: hub.client, receipts: true) == m.op)
+        #expect(await FailedStart.again(m, api: hub.client, receipts: true) == FailedStart.Again(op: m.op, fresh: true))
+        hub.on("GET", "/api/v1/ops/\(m.op.uuidString.lowercased())") { _ in throw URLError(.notConnectedToInternet) }
+        #expect(await FailedStart.again(m, api: hub.client, receipts: true) == FailedStart.Again(op: m.op, fresh: false), "no answer")
     }
 }

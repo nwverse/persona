@@ -196,10 +196,10 @@ extension StarterCall {
     /// The Persona page's typed first message (`AssistantView.start`, its suggestions and Resend): the start request
     /// with the message, through the durable start (`AssistantStart`, `op`), holding the page's start until it settles
     /// unless it opens in a space. `StarterCall.Refusal.startInFlight`, and nothing sent, while another start holds it.
-    func typed(api: APIClient, receipts: Bool, text: String, images: [ImagePayload], choice: FailedStart.Choice, space: String?,
-               op: UUID) async throws -> Session {
+    func typed(api: APIClient, receipts: Bool?, text: String, images: [ImagePayload], choice: FailedStart.Choice, space: String?,
+               op: UUID, unclear: (() -> Void)? = nil) async throws -> Session {
         let send = {
-            try await AssistantStart.run(receipts: receipts, op: op) { op in
+            try await AssistantStart.run(receipts: receipts, op: op, unclear: unclear) { op in
                 try await api.startConversation(prompt: text, images: images, launcher: choice.launcher, model: choice.model,
                                                 permissionMode: choice.permissionMode, effort: choice.effort,
                                                 main: choice.main, space: space, opID: op)

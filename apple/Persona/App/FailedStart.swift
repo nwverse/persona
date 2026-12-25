@@ -79,10 +79,19 @@ final class FailedStart {
     }
 
     /// Whether `error` leaves the start possibly done: the hub may have started it though the app was told otherwise.
-    nonisolated static func mayHaveStarted(_ error: Error) -> Bool {
+    /// `before`: a try before it with the same id may have. Then only an answer the hub keeps for the id as a failure ends the
+    /// doubt; the assistant restarting, say, refuses before anybody looks for the id.
+    nonisolated static func mayHaveStarted(_ error: Error, before: Bool = false) -> Bool {
         if InboxHandOffModel.mayHaveGone(error) { return true } // a proxy's error without a word from the hub too
-        if let e = error as? APIError, e.code != nil || (400..<500).contains(e.status) { return false }
-        return error.isGap || error.isOffline || error.isTimeout
+        if let e = error as? APIError, e.code != nil || (400..<500).contains(e.status) { return before && e.status != 400 && e.status != 409 }
+        return before || error.isGap || error.isOffline || error.isTimeout
+    }
+
+    /// How a failed first message goes again.
+    nonisolated struct Again: Equatable, Sendable {
+        var op: UUID
+        /// Nothing was started under `op`: whether it becomes the main conversation goes by how things are now.
+        var fresh: Bool
     }
 
     /// The op id Resend goes with. When it may have started, the hub is asked about the old id first, and that id stays in
@@ -90,16 +99,25 @@ final class FailedStart {
     /// answer (it starts now, or the hub has it after all; a new id opened a second conversation then); not known, once, as a
     /// manager that lost its reply finds the conversation again under the id. Only one that failed, or is not known after
     /// that try either, goes as a new start: the old id would get its first answer again.
-    static func resendOp(_ m: Message, api: APIClient, receipts: Bool) async -> UUID {
-        guard receipts, m.mayHaveStarted else { return UUID() }
-        let state = try? await api.opState(m.op)
-        return state == "failed" || state == "unknown" && m.triedAgain == true ? UUID() : m.op
+    static func again(_ m: Message, api: APIClient, receipts: Bool) async -> Again {
+        guard receipts, m.mayHaveStarted else { return Again(op: UUID(), fresh: true) }
+        let state: String?
+        do { state = try await api.opState(m.op) } catch { return Again(op: m.op, fresh: false) }
+        if state == "failed" || state == "unknown" && m.triedAgain == true { return Again(op: UUID(), fresh: true) }
+        return Again(op: m.op, fresh: state == nil)
     }
 
-    /// Whether a Resend with the old id (`op`) ended with the hub not knowing either (`Message.triedAgain`).
+    /// Before the hub's first hello of a run nobody knows whether it can be asked (`AssistantStart.feature`), and a start that
+    /// may have gone would open a second conversation.
+    nonisolated static func canGoAgain(_ m: Message, features: Set<String>) -> Bool { !m.mayHaveStarted || !features.isEmpty }
+
+    /// Whether a Resend with the old id (`op`) got an answer that the hub keeps as "unknown" and gives for the id from now on
+    /// (`Message.triedAgain`): its own 5xx or unknown receipt. The assistant restarting, a start still running, a request that
+    /// found nobody or an error from something in front of the hub are none.
     nonisolated static func triedAgain(_ error: Error, op: UUID, resending: Message?) -> Bool? {
         guard let resending, resending.op == op else { return nil }
-        let e = error as? APIError
-        return e?.fields["delivered"] == "unknown" || e?.code == OpReceipt.unknownCode ? true : resending.triedAgain
+        guard let e = error as? APIError, e.code != nil || e.fields["delivered"] != nil, e.status >= 500 || e.code == OpReceipt.unknownCode,
+              !CodedFailure.passesBySelf(e) else { return resending.triedAgain }
+        return true
     }
 }

@@ -13,13 +13,19 @@ struct FailedStartTableTests {
         case refused, neverArrived, started, running
         /// It started and the manager's reply got lost: a manager that finds it again under its id, and an older one that cannot.
         case inDoubt, inDoubtForGood
+        /// It started and its computer dropped: a hub before v0.21.0 says so without a word of delivery.
+        case computerDropped
         /// It started, and something in front of the hub answered with an error of its own.
         case proxyError
+        /// It started, the answer got lost, and the assistant was restarting for every try after that in the same send.
+        case startedThenOffline
     }
 
     nonisolated enum Moment: String, CaseIterable, Sendable {
         /// The hub answers. / It does not say what became of the old id, and then takes the request. / It is away for the first tap.
         case answers, askFails, away
+        /// The assistant is still restarting at the first tap: refused before anybody looks for the id.
+        case assistantOffline
         /// The app was killed and started again before Resend.
         case relaunched
     }
@@ -29,7 +35,7 @@ struct FailedStartTableTests {
         var kept: [String: String] = [:]
         /// The ids that opened a conversation.
         var opened: [String] = [], posted: [String] = []
-        var asksFail = false, away = false
+        var asksFail = false, away = false, assistantOffline = false
         private var askedWhileRunning = false
 
         init(_ first: Fate) {
@@ -43,9 +49,11 @@ struct FailedStartTableTests {
                 }
                 if isFirst { return try answerFirst(id, first) }
                 guard !away else { throw URLError(.notConnectedToInternet) }
+                guard !assistantOffline else { throw Self.offline }
                 switch kept[id] {
                 case "failed"?: throw Self.refusal
                 case "unknown"? where first == .inDoubtForGood: throw Self.inDoubt
+                case "unknown"? where first == .computerDropped: throw Self.dropped
                 case "pending"?:
                     defer { askedWhileRunning = true }
                     guard askedWhileRunning else { return Data(#"{"state":"pending"}"#.utf8) }
@@ -61,14 +69,18 @@ struct FailedStartTableTests {
             switch first {
             case .refused: kept[id] = "failed"
             case .neverArrived: break
-            case .started, .proxyError: kept[id] = "done"
+            case .started, .proxyError, .startedThenOffline: kept[id] = "done"
             case .running: kept[id] = "pending"
-            case .inDoubt, .inDoubtForGood: kept[id] = "unknown"
+            case .inDoubt, .inDoubtForGood, .computerDropped: kept[id] = "unknown"
             }
             if first != .refused, first != .neverArrived { opened.append(id) }
             switch first {
             case .refused: throw Self.refusal
             case .inDoubt, .inDoubtForGood: throw Self.inDoubt
+            case .computerDropped: throw Self.dropped
+            case .startedThenOffline:
+                assistantOffline = true
+                throw URLError(.timedOut)
             case .proxyError: throw APIError(status: 520, message: "Web server returned an unknown error")
             default: throw URLError(.timedOut)
             }
@@ -76,40 +88,48 @@ struct FailedStartTableTests {
 
         static let refusal = APIError(status: 409, message: "That launcher isn't on the computer", fields: ["code": "launcher_missing"])
         static let inDoubt = APIError(status: 502, message: "The assistant restarted", fields: ["code": "assistant_in_doubt", "delivered": "unknown"])
+        static let dropped = APIError(status: 502, message: "The computer didn't answer", fields: ["code": "node_unreachable"])
+        static let offline = APIError(status: 503, message: "The assistant is restarting", fields: ["code": "assistant_offline"])
         static let session = Data(#"{"session":{"machine_id":"m","session_id":"new","title":"t","cwd":"/tmp/p","status":"idle","state":"idle"}}"#.utf8)
     }
 
     /// One start as the page makes it; the message it leaves when it failed.
-    private func start(_ hub: Hub, op: UUID, resending: FailedStart.Message?) async -> FailedStart.Message? {
+    private func start(_ hub: Hub, op: UUID, resending: FailedStart.Message?, triesOn: Bool = false) async -> FailedStart.Message? {
+        var mayHaveStarted = resending?.op == op && resending?.mayHaveStarted == true // as `AssistantView.start`
         do {
-            // The first request is sent once: what a gap's own tries do is `AssistantStartTests`'.
-            _ = try await AssistantStart.run(receipts: true, op: op, keepTrying: { resending != nil && !hub.away }, gapWait: { _, _ in }) { op in
+            // The first request is sent once but for `triesOn`: what a gap's own tries do is `AssistantStartTests`'.
+            _ = try await AssistantStart.run(receipts: true, op: op, keepTrying: { (triesOn || resending != nil) && !hub.away },
+                                             restartWait: { _ in }, gapWait: { _, _ in }, unclear: { mayHaveStarted = true }) { op in
                 try await hub.fake.client.startConversation(prompt: "Plan a weekend trip.", opID: op)
             }
             return nil
         } catch {
-            return FailedStart.Message(text: "Plan a weekend trip.", images: [], space: nil, op: op, mayHaveStarted: FailedStart.mayHaveStarted(error),
+            return FailedStart.Message(text: "Plan a weekend trip.", images: [], space: nil, op: op,
+                                       mayHaveStarted: FailedStart.mayHaveStarted(error, before: mayHaveStarted),
                                        reason: error.shown, at: .now, triedAgain: FailedStart.triedAgain(error, op: op, resending: resending))
         }
     }
 
     @Test(arguments: Fate.allCases, Moment.allCases) func resendOpensNoSecondConversation(fate: Fate, moment: Moment) async throws {
         let hub = Hub(fate)
-        var failed = try #require(await start(hub, op: UUID(), resending: nil))
+        var failed = try #require(await start(hub, op: UUID(), resending: nil, triesOn: fate == .startedThenOffline))
         if moment == .relaunched { failed = try JSONDecoder().decode(FailedStart.Message.self, from: JSONEncoder().encode(failed)) }
         hub.asksFail = moment == .askFails
         hub.away = moment == .away
+        hub.assistantOffline = moment == .assistantOffline
+        let forGood = fate == .inDoubtForGood || fate == .computerDropped
         var taps = 0, left: FailedStart.Message? = failed
         while let message = left, taps < 5 {
             taps += 1
-            let op = await FailedStart.resendOp(message, api: hub.fake.client, receipts: true)
-            left = await start(hub, op: op, resending: message)
+            let again = await FailedStart.again(message, api: hub.fake.client, receipts: true)
+            left = await start(hub, op: again.op, resending: message)
             hub.asksFail = false
             hub.away = false
+            hub.assistantOffline = false
         }
         #expect(left == nil, "it never started")
         // Sent again after the old id was tried once more and the hub still could not say: the person's choice.
-        #expect(hub.opened.count == (fate == .inDoubtForGood ? 2 : 1), "opened \(hub.opened.count) of \(hub.posted.count) requests")
-        #expect(taps == 1 + (fate == .inDoubtForGood ? 1 : 0) + (moment == .away ? 1 : 0), "\(taps) taps")
+        #expect(hub.opened.count == (forGood ? 2 : 1), "opened \(hub.opened.count) of \(hub.posted.count) requests")
+        #expect(taps == 1 + (forGood ? 1 : 0) + (moment == .away || moment == .assistantOffline ? 1 : 0), "\(taps) taps")
     }
 }
