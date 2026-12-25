@@ -1925,8 +1925,14 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     else queuedTurns.delete(pid);
   }
   function recordDispatch(rawId, entry, turn, ordinal = turn.inputCount) {
-    if (!entry.input) return;
-    storeQueue(toPersonaId(rawId), "send", () => queuedInputs.dispatch(rawId, entry.input, ordinal, turn.exportedBaseMax));
+    const pid = toPersonaId(rawId), { seq } = turn;
+    // agy can take the message as long as its turn runs, or a request of it is still open after a hand-over.
+    const running = () => promptTurns.get(pid)?.seq === seq || !!activeTurns.get(pid)?.nativePrompt?.open;
+    if (!entry.input) {
+      queuedInputs.sentDirectly(rawId, entry.params?.text ?? turn.userText, entry.images ?? [], running, entry);
+      return;
+    }
+    storeQueue(pid, "send", () => queuedInputs.dispatch(rawId, entry.input, ordinal, turn.exportedBaseMax, running));
   }
   const queueChecks = new Map();
   function refreshQueueCacheDeps(rawId) {
@@ -5698,7 +5704,7 @@ async function sendTurn(params, preserveLatest = false, policyFollowUpCount = 0)
     }
     const ready = release && !waiting && promiseForEntry(entry);
     if (!ready) entry.input = acceptedInput(rawId, entry);
-    const autoDrain = !runner && waiting?.parkedBeforeWrite && !waiting.recovered && !awaitingEcho(pid) && !hasLiveWork(pid) && !isNativeBusy(rawId);
+    const autoDrain = !runner && waiting?.parkedBeforeWrite && !waiting.recovered && !hasLiveWork(pid) && !isNativeBusy(rawId);
     replaceQueue(pid, [...queue, entry]);
     if (autoDrain) {
       const first = shiftQueue(pid, waiting);

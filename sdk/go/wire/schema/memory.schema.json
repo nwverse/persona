@@ -385,6 +385,138 @@
         "rejected": {"type": "array", "items": {"$ref": "#/$defs/MemoryFeedbackRejection"}}
       },
       "required": ["batch_id", "mode", "applied_to_live", "accepted", "deduped"]
+    },
+    "MemoryRecallItemID": {
+      "type": "string", "x-id": "MemoryRecallItemID", "minLength": 1, "maxLength": 128,
+      "description": "A stable opaque identifier for one unified memory recall item."
+    },
+    "MemoryRecallTaskType": {
+      "type": "string", "x-id": "MemoryRecallTaskType", "maxLength": 64,
+      "description": "An open task-type token passed through from the platform to a memory source without platform-side allowlisting."
+    },
+    "MemoryRecallSubKind": {
+      "type": "string", "x-id": "MemoryRecallSubKind", "maxLength": 64,
+      "description": "An optional subtype token refined by the memory source within a recall item kind."
+    },
+    "MemoryRecallSpeakerVerified": {
+      "type": "boolean", "x-tristate": "MemoryRecallSpeakerVerified",
+      "description": "Whether the speaker attribution of the recalled item was verified."
+    },
+    "MemoryRecallTrigger": {
+      "type": "string", "x-enum": "closed",
+      "enum": ["turn_open", "phase_shift", "tool_error", "miss_retry"],
+      "description": "Why the platform requested unified memory recall."
+    },
+    "MemoryRecallKind": {
+      "type": "string", "x-enum": "closed",
+      "enum": ["workflow_card", "tool_pitfall", "stance_tension", "rule_scoped", "entity_fact", "person_profile"],
+      "description": "Canonical kind of a recalled dynamic memory item. Unknown future values are retained on the wire."
+    },
+    "MemoryRecallItemStatus": {
+      "type": "string", "x-enum": "closed",
+      "enum": ["active", "candidate", "dormant", "retired"],
+      "description": "Lifecycle status of a recalled item. Consumers only inject active items."
+    },
+    "MemoryRecallFeedbackKind": {
+      "type": "string", "x-enum": "closed",
+      "enum": ["miss_report", "expand_request"],
+      "description": "Kind of privacy-minimized recall closure feedback."
+    },
+    "MemoryRecallTriggerIndex": {
+      "type": "object",
+      "description": "Compact trigger metadata attached to a recalled item.",
+      "properties": {
+        "task_types": {"type": "array", "items": {"$ref": "#/$defs/MemoryRecallTaskType"}},
+        "task_hint": {"type": "string"},
+        "tool_scopes": {"type": "array", "items": {"type": "string"}},
+        "error_sigs": {"type": "array", "items": {"type": "string"}},
+        "entities": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "MemoryRecallItem": {
+      "type": "object",
+      "description": "One compact dynamic memory item returned by memory.recall.",
+      "properties": {
+        "id": {"$ref": "#/$defs/MemoryRecallItemID"},
+        "text": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "status": {"$ref": "#/$defs/MemoryRecallItemStatus"},
+        "origin_space": {"type": "string"},
+        "standing": {"type": "boolean"},
+        "rank": {"type": "integer"},
+        "domain": {"$ref": "#/$defs/MemoryBriefDomain"},
+        "subjects": {"type": "array", "items": {"type": "string"}},
+        "source_ref": {"type": "string"},
+        "updated_at": {"type": "string"},
+        "speaker_verified": {"type": "boolean", "x-tristate": "MemoryRecallSpeakerVerified"},
+        "supersedes": {"type": "string"},
+        "kind": {"$ref": "#/$defs/MemoryRecallKind"},
+        "sub_kind": {"$ref": "#/$defs/MemoryRecallSubKind"},
+        "triggers": {"$ref": "#/$defs/MemoryRecallTriggerIndex"},
+        "expand_body": {"type": "string"},
+        "lineage_key": {"type": "string"},
+        "ttl_policy": {"type": "string"},
+        "do_instead": {"type": "string"},
+        "task_type": {"$ref": "#/$defs/MemoryRecallTaskType"},
+        "steps": {"type": "array", "items": {"type": "string"}},
+        "anti_patterns": {"type": "array", "items": {"type": "string"}},
+        "verified": {"type": "boolean"},
+        "score": {"type": "integer"}
+      },
+      "required": ["id", "text", "status", "kind"]
+    },
+    "MemoryRecallFeedback": {
+      "type": "object",
+      "description": "A content-free closure event optionally returned by memory.recall on miss_retry.",
+      "properties": {
+        "session_hash": {"type": "string"},
+        "trigger": {"$ref": "#/$defs/MemoryRecallTrigger"},
+        "task_type": {"$ref": "#/$defs/MemoryRecallTaskType"},
+        "missed_item_id_or_hint": {"type": "string", "maxLength": 128},
+        "catalog_handle": {"type": "string", "maxLength": 128},
+        "injected_ids": {"type": "array", "items": {"$ref": "#/$defs/MemoryRecallItemID"}},
+        "kind": {"$ref": "#/$defs/MemoryRecallFeedbackKind"},
+        "day": {"type": "string"}
+      },
+      "required": ["session_hash", "trigger", "kind"]
+    },
+    "MemoryRecallParams": {
+      "type": "object",
+      "description": "memory.recall: a read-only unified recall request across turn_open, phase_shift, tool_error and miss_retry triggers. The platform fills contribution from the manifest, passes through inferred task_type without allowlisting, and sets is_owner_private_space to true only when the session is affirmatively verified as the owner's private personal space.",
+      "properties": {
+        "contribution": {"$ref": "manifest.schema.json#/$defs/ID", "description": "The memory_sources item's id."},
+        "session_id": {"$ref": "#/$defs/MemoryBriefSessionID"},
+        "trigger": {"$ref": "#/$defs/MemoryRecallTrigger"},
+        "domain": {"$ref": "#/$defs/MemoryBriefDomain"},
+        "space": {"type": "string", "maxLength": 128},
+        "is_owner_private_space": {"type": "boolean"},
+        "projects": {"type": "array", "maxItems": 16, "items": {"type": "string"}},
+        "query": {"type": "string", "maxLength": 1024},
+        "task_type": {"$ref": "#/$defs/MemoryRecallTaskType"},
+        "tool_scopes": {"type": "array", "maxItems": 8, "items": {"type": "string"}},
+        "error_sig": {"type": "string", "maxLength": 128},
+        "kinds": {"type": "array", "maxItems": 8, "items": {"$ref": "#/$defs/MemoryRecallKind"}},
+        "entities": {"type": "array", "maxItems": 32, "items": {"type": "string"}},
+        "exclude_ids": {"type": "array", "maxItems": 64, "items": {"$ref": "#/$defs/MemoryRecallItemID"}},
+        "catalog_handle": {"type": "string", "maxLength": 128},
+        "item_ids": {"type": "array", "maxItems": 16, "items": {"$ref": "#/$defs/MemoryRecallItemID"}},
+        "max_bytes": {"type": "integer", "minimum": 128, "maximum": 1400, "description": "Dynamic recall byte ceiling requested for this trigger."},
+        "budget_ms": {"type": "integer", "minimum": 1, "maximum": 8000, "description": "Caller-side work budget in milliseconds."},
+        "tension_active": {"type": "boolean"}
+      },
+      "required": ["contribution", "trigger"]
+    },
+    "MemoryRecallResult": {
+      "type": "object",
+      "description": "Bounded unified recall response. items is always an array, including an empty array when nothing matches or when recall degrades.",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/$defs/MemoryRecallItem"}},
+        "total_bytes": {"type": "integer", "minimum": 0},
+        "degraded": {"type": "boolean"},
+        "warnings": {"type": "array", "items": {"type": "string"}},
+        "trace_id": {"$ref": "#/$defs/MemoryTraceID"},
+        "feedback": {"$ref": "#/$defs/MemoryRecallFeedback"}
+      },
+      "required": ["items", "total_bytes"]
     }
   }
 }

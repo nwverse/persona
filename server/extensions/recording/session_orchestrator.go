@@ -302,11 +302,28 @@ type summaryNotifier struct {
 	app *runtimeApp
 }
 
+// dropAudioAfterMinutes deletes the recording's hub-mode audio once minutes
+// from a final transcript have been written or permanently failed.
+func (n summaryNotifier) dropAudioAfterMinutes(ctx context.Context, id string) {
+	if n.app == nil || n.app.audio == nil {
+		return
+	}
+	state, err := n.app.recordingState(ctx, id)
+	if err != nil || state == nil || !state.HubTranscribed || state.Transcription == nil {
+		return
+	}
+	if state.Transcription.State != "final" && state.Transcription.State != "failed" {
+		return
+	}
+	_ = n.app.audio.Delete(ctx, id)
+}
+
 func (n summaryNotifier) OnMinutesWritten(ctx context.Context, ev summarywriter.MinutesWrittenEvent) {
 	if n.app == nil {
 		return
 	}
 	id := string(ev.ID)
+	n.dropAudioAfterMinutes(ctx, id)
 	title := "Minutes are ready"
 	body := fmt.Sprintf("The minutes of recording %s are ready.", id)
 	if docs := n.app.summaries; docs != nil {
@@ -339,6 +356,7 @@ func (n summaryNotifier) OnMinutesFailed(ctx context.Context, ev summarywriter.M
 		return
 	}
 	id := string(ev.ID)
+	n.dropAudioAfterMinutes(ctx, id)
 	title := "Minutes could not be written"
 	body := fmt.Sprintf("Minutes for recording %s failed: %s", id, ev.Reason)
 	occurrence := minutesFailedKey(ev)

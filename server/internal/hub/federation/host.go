@@ -40,6 +40,12 @@ type CenterStore interface {
 	ApplyRevokedTokens(ctx context.Context, list []db.ExportedToken) ([]string, error)
 }
 
+// RecordStore persists mesh topology epochs and records in the hub settings store.
+type RecordStore interface {
+	Setting(ctx context.Context, key string, dst any) (bool, error)
+	PutSetting(ctx context.Context, key string, v any) error
+}
+
 // Host is the root Hub as the peer subsystem sees it. The root federationPort
 // adapter implements it; every method is a leaf collaboration that stays in
 // the root because it owns lifecycle, stores, secrets, TLS, election,
@@ -76,6 +82,7 @@ type Host interface {
 	StoreDB() *db.DB
 	PeerStore() PeerStore
 	CenterStore() CenterStore
+	RecordStore() RecordStore
 
 	IsDeviceRevoked(id string) bool
 	ForgetToken(id string)
@@ -93,13 +100,11 @@ type Host interface {
 	CheckDRPeerHello(peerHubID string, hello Hello) error
 	ApplyDRPeerHello(l *Link) error
 
-	MeshTouch()
+	BuildRecord() *Record
 	MeshRebuild()
-	MeshPublish(force bool)
-	MeshPersist(force bool)
-	MeshRecord(from *Link, rec *Record)
-	View() View
-	RecordOf(id string) *Record
+	BeginMeshPersist(onDefer func()) (end func(), ok bool)
+	MaybeSyncCenterRevocations(from *Link, rec *Record)
+	View() *TopologyView
 	// IndexPeerMachines records this hub's current machines in the peer-count index for the admin peer list.
 	IndexPeerMachines(idx *peercount.Index)
 	// RouteMachines is the local-computer rows of the admin routing picture, with their reported paths.
@@ -121,10 +126,5 @@ type Host interface {
 	MeshHandleArtifactsDraftSettled(ctx context.Context, from string, params json.RawMessage) (any, error)
 	MeshHandleArtifactsStateSettled(ctx context.Context, from string, params json.RawMessage) (any, error)
 
-	MarkTunnelGraceful()
-	SetTunnelHandler(h http.Handler)
-	HasMeshMembers() bool
 	StopHandoverRetry()
-	DecodeJSONBody(w http.ResponseWriter, r *http.Request, v any, limit int64) error
-	WriteBodyErr(w http.ResponseWriter, err, bad error)
 }

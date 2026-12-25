@@ -676,7 +676,7 @@ The descriptions of the two visitor model settings say so (`desc_larkx_guest`, `
 | Hermes Agent (`hermes`) | `integrations/hermes/companion.mjs` provides an opt-in workspace launcher via the official `hermes acp` transport | `integrations/hermes/README.md` |
 | Kiro CLI (`kiro`) | `integrations/kiro/companion.mjs`: embedded `persona-kiro-runtime` companion, supervised by the node when `kiro-cli` is installed and no external Kiro companion is connected (`server/internal/node/kirobridge.go`, `PERSONA_BUILTIN_KIRO=0` turns it off); workspace launcher over `kiro-cli acp --agent-engine v2`; lists saved v2 sessions through `kiro-cli chat --list-sessions`, models through `--list-models`, switches models in chat, and offers Launcher default / Allow all (Allow once, never Allow always); declares `caps.supervision_policy`: a supervised conversation runs on its own agent `~/.kiro/agents/persona-sup-<native id>.json` (a full copy of `chat.defaultAgent` with the policy appended to its prompt), started with `--agent` and moved there with `session/set_mode` when `session/load` restores the session's previously saved agent; declares `caps.readonly`: a plan start runs on its own read-only agent `~/.kiro/agents/persona-ro-<id>.json` (read, search and web tools only, no shell, no MCP); declares `caps.keep_always`: Kiro is only ever answered Allow once, and a write card carries its single absolute `path` as `file_path` too, for directory-scoped hub rules; declares `caps.assistant_environment`: the node's `env` goes to the conversation's dedicated worker, which runs on `~/.kiro/agents/persona-assistant.json`, a copy of `chat.defaultAgent` without local auto-approvals (an allowed-command prefix becomes a deny rule for every other command), so every write and command is asked of Persona; renames a conversation in the `title` of Kiro's session file (`caps.rename`) and closes one by ending its turn and worker and clearing its policy and read-only agent files (`caps.close`, not reversible); no message queue, fork or rewind | `integrations/kiro/README.md` |
 | Antigravity CLI (`antigravity`) | `integrations/antigravity/companion.mjs`: companion process; reads CLI transcripts and runs terminal-less Agent and assistant sessions through `agy acp` | "Antigravity CLI" below |
-| Antigravity Desktop (`antigravity-desktop`) | `integrations/antigravity/desktop.mjs`: embedded `persona-antigravity-runtime` desktop companion, auto-supervised on macOS by `personad` via `server/internal/node/agydesktopbridge.go` while Antigravity Desktop is running and no external desktop companion is connected | "Antigravity Desktop (macOS)" below |
+| Antigravity Desktop (`antigravity-desktop`) | `integrations/antigravity/desktop.mjs`: embedded `persona-antigravity-runtime` desktop companion, auto-supervised on macOS and Linux by `personad` via `server/internal/node/agydesktopbridge.go` while Antigravity Desktop is running and no external desktop companion is connected | "Antigravity Desktop (macOS and Linux)" below |
 | Managed Agents (`managed-agents`, configurable) | `integrations/managed-agents/companion.mjs`: standalone companion for Volcengine Ark Managed Agents and compatible endpoints (cloud or self-hosted, the user's own key); reads sessions over the REST API, sends, interrupts, starts, and answers tool confirmations and question / plan tools on the phone; `--listen` makes it a daemon | `docs/integrations/managed-agents.md` |
 | Cursor CLI (`cursor-cli`) | Built into the node (`server/internal/node/agentexec/cursor/cursor_history.go`) once Cursor is switched on for the computer; `integrations/cursor-cli/companion.mjs` remains the optional companion that adds Herdr Core follow-ups | [Cursor CLI history](#cursor-cli-history) |
 | Cursor ACP (`cursor-acp`) | Built into `RuntimeHost` (`server/internal/node/agentexec/cursor/cursoracp_bridge.go`) over `net.Pipe()`; default start path for Persona-started Cursor sessions via `cursor-agent acp`, with on-demand `session/load` recovery, hub-side `KeepAlways` approvals, plan cards, and question cards | [Cursor ACP](#cursor-acp) |
@@ -876,9 +876,9 @@ and unmanaged terminals remain read-only. A short deadline prevents stale queued
 Set `PERSONA_CURSOR_HOME` to use a different Cursor data directory (the node's built-in reader
 honors it too) or `PERSONA_RUNTIME_SOCKET` to use a different local Persona runtime socket.
 
-### Antigravity Desktop (macOS)
+### Antigravity Desktop (macOS and Linux)
 
-On macOS, when `personad node` runs (`--attach` or `--stdio`), Node.js 22.5+ (`node:sqlite`) is available,
+On macOS and Linux, when `personad node` runs (`--attach` or `--stdio`), Node.js 22.5+ (`node:sqlite`) is available,
 Antigravity Desktop is running (a live current-user `0600` hub descriptor under
 `~/.gemini/antigravity/daemon/hub_<port>.json`, or `$ANTIGRAVITY_APP_DATA_DIR/daemon/`), and no external
 `antigravity-desktop` runtime is connected on `runtime.sock`, the node automatically unpacks the embedded
@@ -887,7 +887,7 @@ and supervises `integrations/antigravity/desktop.mjs` (`--desktop-dir`, `--paren
 `server/internal/node/agydesktopbridge.go`). When Antigravity Desktop exits (two consecutive missing probes),
 the node stops the built-in companion cleanly; when Antigravity Desktop restarts on a new process or port,
 the node restarts the companion; and unexpected companion exits back off exponentially (capped at 1 minute
-after connecting, or 1 hour when exiting without connecting). On Linux, Windows, and macOS hosts without
+after connecting, or 1 hour when exiting without connecting). On Windows, and on macOS or Linux hosts without
 Antigravity Desktop running, the node does not start the desktop companion.
 
 To run the desktop companion manually from a checkout (for development or custom options), start it directly:
@@ -1670,10 +1670,24 @@ using Edit to recover one or Delete to withdraw it. A review edit can include `e
 `expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
-completed input must match the expected ordinal, follow the saved step and have a timestamp at or after dispatch.
-The normalized text and ordered attachments must match, including an empty caption for photos alone. Each photo
-requires the same media type and exact bytes from the native export or a readable local file.
-The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
+completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized
+text without the characters nobody sees (zero-width spaces and joiners, which Antigravity leaves out), as many photos,
+and a timestamp from the second of the write to a minute later. Its ordinal and step number do not count: both can
+shift. Each message that waits for its receipt remembers every other send of the same words, from the queue or directly:
+all later ones, those of the minute before, and those into a turn that still ran (`others`). So a lost message is never confirmed by the record of another
+send. Sends less than a minute apart take one input each, in the order they were written; with more or fewer inputs than
+sends none is recognized. A message without words goes by its photos. An input at the expected ordinal, after the saved
+step, at or after dispatch, is still accepted when no other send of the same words can have left it, or when there is an
+input for every send. Each photo requires the same media type and exact bytes from the native export or a readable
+local file.
+The hub and the node do not wait for an unconfirmed message (`proto.WaitingQueued`): supervision, relays and messages
+from other Agents go in past it, and the conversation patrol does not take it for a stuck queue. It still counts as
+queued where the hub archives, compacts, continues or switches a conversation by itself, and where it settles or
+recovers a task.
+The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart. Among them is a
+note for each message of the last minute, from the queue or sent directly: a digest of its words, the time and the
+number of photos, no text. So a restart does not forget what else can have left an input. The file exists as soon as a
+message was sent. A branch ignores a copy of the file that names the conversation it came from.
 
 An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new completed `CHECKPOINT` (#28400).
 For local Antigravity maintenance the node sends bare `/compact` when the generated `AGENTS.md` already

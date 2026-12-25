@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import persona.spacepro.pairing.PairingInputParser
 import persona.spacepro.remote.ScreenPageScripts
 import persona.spacepro.remote.ScreenPhase
+import java.util.Locale
 import kotlin.math.roundToInt
 
 /** Pure spatial viewport, display-selection, clipboard, and diagnostics rules for Remote Screen v2. */
@@ -207,35 +208,42 @@ object RemoteScreenClipboardSanitizer {
     private const val REDACTED_VALUE = "[redacted]"
     private const val MAX_JSON_DEPTH = 8
     private val JSON_PARSER = Json { ignoreUnknownKeys = true }
+    private fun normalizeCredentialKey(raw: String): String =
+        raw.lowercase(Locale.ROOT).replace("_", "").replace("-", "")
+
     private val SENSITIVE_KEYS: Set<String> = setOf(
-        "pair_token",
-        "device_token",
-        "session_token",
-        "access_token",
-        "refresh_token",
-        "auth_token",
+        "pairtoken",
+        "devicetoken",
+        "sessiontoken",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "idtoken",
         "token",
-        "api_key",
         "apikey",
-        "client_secret",
+        "xapikey",
+        "xauthtoken",
+        "xaccesstoken",
+        "csrftoken",
+        "xsrftoken",
+        "clientsecret",
         "secret",
         "password",
         "passwd",
         "authorization",
-        "set-cookie",
+        "setcookie",
         "cookie",
-        "x-api-key",
     )
     private val CREDENTIAL_KEY_GROUP =
-        "(?:pair_token|device_token|session_token|access_token|refresh_token|auth_token|token|api_key|apikey|client_secret|secret|password|passwd|authorization|set-cookie|cookie|x-api-key)"
+        "(?:pair[_-]*token|device[_-]*token|session[_-]*token|access[_-]*token|refresh[_-]*token|auth[_-]*token|id[_-]*token|csrf[_-]*token|xsrf[_-]*token|x[_-]*auth[_-]*token|x[_-]*access[_-]*token|token|api[_-]*key|x[_-]*api[_-]*key|client[_-]*secret|secret|password|passwd|authorization|set[_-]*cookie|cookie)"
     private val JSON_CREDENTIAL_REGEX = Regex(
         "(?i)(\"$CREDENTIAL_KEY_GROUP\"\\s*:\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|\\{[^}]*\\}|\\[[^]]*\\]|-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|true|false|null)",
     )
     private val COOKIE_HEADER_REGEX = Regex(
-        "(?i)(\\b(?:set-cookie|cookie)\\s*[:=]\\s*)([^\\r\\n]+)",
+        "(?i)(\\b(?:set[_-]*cookie|cookie)\\s*[:=]\\s*)([^\\r\\n]+)",
     )
     private val AUTH_HEADER_REGEX = Regex(
-        "(?i)(\\b(?:authorization|x-api-key)\\s*[:=]\\s*)([^\\r\\n]+)",
+        "(?i)(\\b(?:authorization|x[_-]*api[_-]*key|api[_-]*key|x[_-]*auth[_-]*token|x[_-]*access[_-]*token|id[_-]*token|access[_-]*token|refresh[_-]*token)\\s*[:=]\\s*)([^\\r\\n]+)",
     )
     private val KV_CREDENTIAL_REGEX = Regex(
         "(?i)(\\b$CREDENTIAL_KEY_GROUP\\b\\s*[:=]\\s*)(?:\"([^\"]*)\"|'([^']*)'|([^\\s,;\"'&}]+))",
@@ -347,7 +355,7 @@ object RemoteScreenClipboardSanitizer {
                 var changed = false
                 val out = LinkedHashMap<String, JsonElement>(element.size)
                 for ((key, value) in element) {
-                    if (key.lowercase() in SENSITIVE_KEYS) {
+                    if (normalizeCredentialKey(key) in SENSITIVE_KEYS) {
                         val alreadyRedacted = value is JsonPrimitive && value.isString && value.content == REDACTED_VALUE
                         if (!alreadyRedacted) changed = true
                         out[key] = JsonPrimitive(REDACTED_VALUE)

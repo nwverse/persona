@@ -21,7 +21,6 @@ type capturedCallCtx struct {
 	hasCallCtx  bool
 	ownerCaller bool
 }
-
 type callCtxCaptureExt struct {
 	*guestExt
 	calls []capturedCallCtx
@@ -36,13 +35,11 @@ func (e *callCtxCaptureExt) CallTool(ctx context.Context, machine, session, name
 	})
 	return e.guestExt.CallTool(ctx, machine, session, name, args, assistant)
 }
-
 func TestMCPCallSetsCallContextConversationIDOnlyForOwnerAssistantConversations(t *testing.T) {
 	_, s, base := guestService(t)
 	ext := &callCtxCaptureExt{guestExt: base}
 	s.SetExtensions(ext)
 	ctx := context.Background()
-
 	if err := s.guestSet(ctx, "server", "guest-sess", []string{"lark_agent_reply"}); err != nil {
 		t.Fatal(err)
 	}
@@ -177,9 +174,7 @@ type extToolsBoundaryCall struct {
 func (e *extToolsBoundaryExt) AgentTools(context.Context, bool) (agents, assistantOnly []proto.Tool) {
 	return nil, []proto.Tool{{Name: "extx_find", Description: "Find something from the extension.", InputSchema: json.RawMessage(`{"type":"object"}`)}}
 }
-
 func (e *extToolsBoundaryExt) ExtensionAssistantTool(name string) bool { return name == "extx_find" }
-
 func (e *extToolsBoundaryExt) CallTool(ctx context.Context, _ string, _ string, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool) {
 	cc, hasCtx := connector.CallContextOf(ctx)
 	scopeMain, scopeGuest, hasScope := connector.ToolCallScopeOf(ctx)
@@ -203,7 +198,6 @@ func TestExtensionToolsServiceBoundary(t *testing.T) {
 		proto.Session{SessionID: "ext-health", Assistant: true, Space: SpaceHealth, Status: proto.StatusIdle},
 	)
 	ctx := context.Background()
-
 	mainTools := s.sessionMCPTools(ctx, "server", "ext-main", true, false)
 	if !toolListed(mainTools, "extx_find") {
 		t.Fatal("the main-space list must contain extx_find")
@@ -384,19 +378,25 @@ func TestOwnerRegistrationChangesAssistantCatalog(t *testing.T) {
 		}
 		return reply.CatalogDigest
 	}
-	listed := func() bool {
-		return toolListed(s.sessionMCPTools(ctx, "mac", "personal", true, false), "extension_discover")
+	extensionTool := func() (proto.Tool, bool) {
+		reply := visibilityDiscovery(t, s, ctx, `{"session_id":"personal","assistant":true,"with_visibility":true}`)
+		i := slices.IndexFunc(reply.Tools, func(tool proto.Tool) bool { return tool.Name == "extension_discover" })
+		if i < 0 {
+			return proto.Tool{}, false
+		}
+		return reply.Tools[i], true
 	}
 	finish := s.beginAssistantStartSpace("mac", "", "")
 	before := probe()
-	if listed() {
+	if _, ok := extensionTool(); ok {
 		t.Fatal("unregistered conversation received owner discovery")
 	}
 	s.originSet(ctx, "mac", "personal", OriginUser, "", "")
 	finish()
 	after := probe()
-	if !listed() || before == after || probe() != after {
-		t.Fatal("registering a personal conversation should change its visible catalog once")
+	tool, ok := extensionTool()
+	if !ok || !tool.DeferLoading || before != after || probe() != after {
+		t.Fatalf("registration must add extension_discover fold-deferred with a stable digest: ok=%v deferred=%v %s->%s",
+			ok, tool.DeferLoading, before, after)
 	}
-	t.Logf("owner registration changed catalog %s -> %s", before, after)
 }

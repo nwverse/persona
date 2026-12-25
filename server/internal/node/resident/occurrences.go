@@ -1,8 +1,10 @@
 package resident
 
 import (
+	"cmp"
 	"encoding/json"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -88,6 +90,53 @@ func (s *occurrenceStore) forget(key string) {
 	delete(s.mem, key)
 	s.compactLocked()
 	s.flushLocked()
+}
+
+// forgetAt drops key only when its kept time still equals at, so a late finish
+// cannot erase a newer occurrence's timestamp.
+func (s *occurrenceStore) forgetAt(key string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.mem[key]
+	if !ok || !cur.Equal(at) {
+		return
+	}
+	delete(s.mem, key)
+	s.compactLocked()
+	s.flushLocked()
+}
+
+type occurrenceEntry struct {
+	key string
+	at  time.Time
+}
+
+// snapshot returns the live (non-expired) entries, oldest first.
+func (s *occurrenceStore) snapshot() []occurrenceEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.mem) == 0 {
+		return nil
+	}
+	before := len(s.mem)
+	s.compactLocked()
+	if len(s.mem) != before {
+		s.flushLocked()
+	}
+	if len(s.mem) == 0 {
+		return nil
+	}
+	out := make([]occurrenceEntry, 0, len(s.mem))
+	for k, at := range s.mem {
+		out = append(out, occurrenceEntry{key: k, at: at})
+	}
+	slices.SortFunc(out, func(a, b occurrenceEntry) int {
+		if c := a.at.Compare(b.at); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key, b.key)
+	})
+	return out
 }
 
 // compactLocked drops the times older than keep, and the oldest beyond

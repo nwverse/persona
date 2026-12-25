@@ -92,7 +92,7 @@ func (s *revMemStore) CompareSettingsRevisions(ctx context.Context, expected map
 }
 
 type dirLeadHost struct {
-	Host
+	stubDirectionPort
 	leads map[string]bool
 }
 
@@ -102,7 +102,7 @@ func TestDeletingManagedLauncherPrunesDirectionPins(t *testing.T) {
 	f := newFakeHub().withMachine()
 	st := &revMemStore{MemStore: &platformtest.MemStore{}}
 	s := newServiceOnM8(t, f, st)
-	s.host = dirLeadHost{Host: s.host, leads: map[string]bool{"lead-old": true, "lead-keep": true}}
+	s.directions = dirLeadHost{leads: map[string]bool{"lead-old": true, "lead-keep": true}}
 	ctx := t.Context()
 	putLaunchers(t, s,
 		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-old", Agent: "claude", BaseURL: "https://old.example", APIKey: "sk-old"}},
@@ -586,7 +586,7 @@ func TestDeletingChannelPrunesRetiredAliasNames(t *testing.T) {
 	f := newFakeHub().withMachine()
 	st := &revMemStore{MemStore: &platformtest.MemStore{}}
 	s := newServiceOnM8(t, f, st)
-	s.host = dirLeadHost{Host: s.host, leads: map[string]bool{"lead-retired": true, "lead-keep": true}}
+	s.directions = dirLeadHost{leads: map[string]bool{"lead-retired": true, "lead-keep": true}}
 	ctx := t.Context()
 
 	// Persist two channels: "corp" has an active Anthropic endpoint ("corp-claude") plus a retired Codex alias
@@ -725,7 +725,7 @@ func TestPruneDirectionPinsSkipsConcurrentlyReplacedPin(t *testing.T) {
 	base := &revMemStore{MemStore: &platformtest.MemStore{}}
 	st := &racingRevMemStore{revMemStore: base}
 	s := newServiceOnM8(t, f, st)
-	s.host = dirLeadHost{Host: s.host, leads: map[string]bool{"lead-race": true, "lead-stale": true}}
+	s.directions = dirLeadHost{leads: map[string]bool{"lead-race": true, "lead-stale": true}}
 	ctx := t.Context()
 
 	if _, err := s.writeDirectionPin(ctx, "lead-race", &assistantwire.ModelDirectionPin{DirectionID: "lead-race", Provider: "launcher.gw-old", Model: "m-old"}); err != nil {

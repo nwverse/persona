@@ -14,6 +14,7 @@ import (
 
 type sessionRelayHost struct {
 	Host
+	stubDirectionPort
 	c     *Component
 	leads map[string]bool
 	pin   ModelPick
@@ -34,24 +35,6 @@ func (h *sessionRelayHost) LogicalAdapterPick(context.Context, string, proto.Ses
 	return nil
 }
 
-func (h *sessionRelayHost) SendOnPick(ctx context.Context, machine, sid string, params map[string]any, pick ModelPick, _ i18n.Lang) error {
-	if proto.IsExternalLauncher(pick.Launcher) {
-		var err error
-		ctx, err = h.c.ExternalPickContext(ctx, machine, sid, pick)
-		if err != nil {
-			return err
-		}
-	}
-	params["launcher"] = pick.Launcher
-	if pick.Model != "" {
-		params["model"] = pick.Model
-	}
-	if pick.Effort != "" {
-		params["effort"] = pick.Effort
-	}
-	return h.c.ApplyPickedModel(ctx, params)
-}
-
 func newSessionRelayHost(s *Component) *sessionRelayHost {
 	h := &sessionRelayHost{
 		Host:  s.host,
@@ -62,6 +45,7 @@ func newSessionRelayHost(s *Component) *sessionRelayHost {
 		},
 	}
 	s.host = h
+	s.directions = h
 	return h
 }
 
@@ -180,6 +164,7 @@ func TestSupervisionRelayExternalPickScope(t *testing.T) {
 	s, host, _, launcher := newBotMainExternalFixture(t)
 	relay := &sessionRelayHost{Host: s.host, c: s, leads: map[string]bool{}}
 	s.host = relay
+	s.directions = relay
 	saveTestPick(t, s, "main", launcher.Name, "vendor/model-one", "")
 	ctx := t.Context()
 

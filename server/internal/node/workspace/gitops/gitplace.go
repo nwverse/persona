@@ -38,6 +38,56 @@ func (p gitPlace) EqualPlace(q gitPlace) bool { return p == q }
 // FillGitPlace records a session's project/worktree/branch from its working directory.
 func FillGitPlace(s *proto.Session) { fillGitPlace(s) }
 
+type gitPlaceMemoKey struct {
+	cwd      string
+	repoRoot string
+}
+
+type gitPlaceMemoVal struct {
+	repoRoot string
+	worktree string
+	branch   string
+}
+
+// PassMemo memoizes per-directory workspace and git-place lookups across rows
+// within a single session-list pass so thousands of rows sharing a handful of
+// working directories avoid repeated mutex acquisitions and path cleans.
+type PassMemo struct {
+	wsCwd    map[string]string
+	gitPlace map[gitPlaceMemoKey]gitPlaceMemoVal
+}
+
+// Fill sets s.WorkspaceCwd (via wsCwd) and fills s's git place identically to
+// FillGitPlace, reusing cached lookups for repeated directories in this pass.
+func (m *PassMemo) Fill(s *proto.Session, wsCwd func(string) string) {
+	if s.Cwd == "" {
+		s.WorkspaceCwd = ""
+	} else if ws, ok := m.wsCwd[s.Cwd]; ok {
+		s.WorkspaceCwd = ws
+	} else {
+		ws = wsCwd(s.Cwd)
+		if m.wsCwd == nil {
+			m.wsCwd = make(map[string]string, 16)
+		}
+		m.wsCwd[s.Cwd] = ws
+		s.WorkspaceCwd = ws
+	}
+	if !s.Assistant && s.Cwd != "" && s.Worktree == "" && s.Branch == "" {
+		key := gitPlaceMemoKey{cwd: s.Cwd, repoRoot: s.RepoRoot}
+		if v, ok := m.gitPlace[key]; ok {
+			s.RepoRoot, s.Worktree, s.Branch = v.repoRoot, v.worktree, v.branch
+			return
+		}
+		fillGitPlace(s)
+		if m.gitPlace == nil {
+			m.gitPlace = make(map[gitPlaceMemoKey]gitPlaceMemoVal, 16)
+		}
+		m.gitPlace[key] = gitPlaceMemoVal{repoRoot: s.RepoRoot, worktree: s.Worktree, branch: s.Branch}
+		return
+	}
+	fillGitPlace(s)
+}
+
 // FillCurrentGitPlace records where the agent works now.
 func FillCurrentGitPlace(s *proto.Session, currentCwd string) { fillCurrentGitPlace(s, currentCwd) }
 

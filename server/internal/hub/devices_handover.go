@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -163,14 +162,7 @@ func (h *Hub) nodePackages() (url, proxy string) {
 
 // devicesMesh is the mesh as the manager needs it (nil without one).
 func (h *Hub) devicesMesh() *devicewire.Mesh {
-	ms := &h.mesh
-	ms.mu.Lock()
-	running := ms.running
-	var settle time.Time
-	if running && len(ms.peers) > 0 && len(ms.links) == 0 {
-		settle = ms.started.Add(meshSettle)
-	}
-	ms.mu.Unlock()
+	running, settle := h.peerComponent().SettleStatus(meshSettle)
 	if !running {
 		if h.drQuarantined() {
 			return &devicewire.Mesh{Member: true, Hubs: map[string]devicewire.MeshHub{}}
@@ -184,13 +176,13 @@ func (h *Hub) devicesMesh() *devicewire.Mesh {
 	if out.Member {
 		out.CenterName = h.hubNameOf(h.centerID())
 	}
-	v := h.meshView()
+	v := h.topologyView()
 	if v != nil {
-		for id, vh := range v.hubs {
+		for id, vh := range v.AllHubs {
 			if id == h.hubID() {
 				continue
 			}
-			out.Hubs[id] = devicewire.MeshHub{Name: h.hubNameOf(id), Reachable: vh.reachable, RTTMS: v.rttTo(id)}
+			out.Hubs[id] = devicewire.MeshHub{Name: h.hubNameOf(id), Reachable: vh.Reachable, RTTMS: v.RTTTo(id)}
 		}
 	}
 	if !out.Member {
@@ -399,7 +391,7 @@ func (h *Hub) addMachineLive(mc MachineConfig) {
 // is not running (tests) does not read it again.
 func (h *Hub) removeMachineLive(id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = h.sharing().RetireShareMachine(ctx, id)
+	_ = h.retireShareMachine(ctx, id)
 	cancel()
 	d := &h.devices
 	d.mu.Lock()
@@ -478,23 +470,5 @@ func (h *Hub) linkPingTimes() (every, timeout time.Duration, set bool) {
 // memberRecords are the records of the hubs whose computers the center reaches through them: the other hubs that
 // take this hub for their center, not seen for too long excluded.
 func (h *Hub) memberRecords() []*hubRecord {
-	self := h.hubID()
-	ms := &h.mesh
-	ms.mu.Lock()
-	defer ms.mu.Unlock()
-	if !ms.running {
-		return nil
-	}
-	var out []*hubRecord
-	for id, r := range ms.records {
-		if id == self || r.Center != self || time.Since(ms.seenAt[id]) > meshRecordKeep {
-			continue
-		}
-		if _, paired := ms.peers[id]; !paired && !h.meshView().reachable(id) {
-			continue // left the group (no longer paired with anyone here)
-		}
-		out = append(out, r)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].HubID < out[j].HubID })
-	return out
+	return h.peerComponent().MemberRecords()
 }

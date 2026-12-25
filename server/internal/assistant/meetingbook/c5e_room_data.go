@@ -10,25 +10,46 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
-// Wave C5e read-only room data ports. The extension supplies only the raw tool arguments for the recording id already
-// pinned by the Manager. Language, to-do state, artifact ownership and cloud-document credentials stay host-side.
+// Wave C5e/C7 read-only room data ports. The extension supplies only the raw tool arguments for the recording id
+// already pinned by the Manager. Language, to-do state, artifact ownership and cloud-document credentials stay host-side.
 
 const (
 	roomArtifactPreviewRunes  = 400
 	sensitiveMeetingDocReason = "document is marked sensitive and cannot be opened in a meeting"
 )
 
+// RoomMaterialReader is the narrow read-only recording data used by the candidate room tools.
+type RoomMaterialReader interface {
+	EarlierMaterial(rawID, query string) ([]recordingwire.EarlierMeeting, error)
+	Artifacts(rawID string) ([]recordingwire.Artifact, int64, error)
+	MeetingRead(rawID string) (recordingwire.Meeting, recordingwire.Recording, error)
+}
+
+type kbRoomMaterialReader struct{ e *kb.Engine }
+
+func (r kbRoomMaterialReader) EarlierMaterial(rawID, query string) ([]recordingwire.EarlierMeeting, error) {
+	return r.e.EarlierMaterial(rawID, query)
+}
+
+func (r kbRoomMaterialReader) Artifacts(rawID string) ([]recordingwire.Artifact, int64, error) {
+	return r.e.ArtifactsRead(rawID)
+}
+
+func (r kbRoomMaterialReader) MeetingRead(rawID string) (recordingwire.Meeting, recordingwire.Recording, error) {
+	return r.e.MeetingRead(rawID)
+}
+
 type roomHostPorts struct {
-	material   recordinghost.RoomMaterialFactory // nil without the recording module
+	material   func(*kb.Engine) RoomMaterialReader // nil without the recording extension enabled
 	lang       func(context.Context) i18n.Lang
 	actionTodo func(context.Context, string) string
 	// runtime resolves the current RecordingRuntime at call time. The Assistant builds these ports before it stores
@@ -39,11 +60,28 @@ type roomHostPorts struct {
 }
 
 // WithRoomHost attaches the Assistant-root capabilities used only by the candidate room's read tools. The recorded
-// material comes from the recording module, absent when modules has it off.
+// material comes directly from Core KB read paths, absent when recording is switched off or built out.
 func (p *Ports) WithRoomHost(modules moduleswitch.Set, lang func(context.Context) i18n.Lang,
 	actionTodo func(context.Context, string) string, runtime func() *RecordingRuntime) *Ports {
-	p.room = &roomHostPorts{material: recordinghost.RoomMaterial(modules), lang: lang, actionTodo: actionTodo, runtime: runtime}
+	var material func(*kb.Engine) RoomMaterialReader
+	if RecordingInBuild(modules) {
+		material = func(e *kb.Engine) RoomMaterialReader {
+			if e == nil {
+				return nil
+			}
+			return kbRoomMaterialReader{e: e}
+		}
+	}
+	p.room = &roomHostPorts{material: material, lang: lang, actionTodo: actionTodo, runtime: runtime}
 	return p
+}
+
+// RecordingInBuild reports whether the recording standard extension is compiled into this build and enabled by s.
+func RecordingInBuild(s moduleswitch.Set) bool {
+	if _, compiled := builtinext.LookupProgram("recording"); !compiled {
+		return false
+	}
+	return !builtinext.ProgramOff(s, "recording")
 }
 
 type roomToolDataRequest struct {
@@ -67,7 +105,7 @@ func roomToolFailure(text string) RoomToolDataResult {
 	return RoomToolDataResult{Text: text, Failed: true}
 }
 
-func (b *c5c2Backend) roomMaterial(ctx context.Context) (*kb.Engine, recordinghost.RoomMaterialReader, error) {
+func (b *c5c2Backend) roomMaterial(ctx context.Context) (*kb.Engine, RoomMaterialReader, error) {
 	if b == nil || b.ports == nil || b.ports.knowledge == nil || b.ports.room == nil {
 		return nil, nil, ErrHostPortUnavailable
 	}
@@ -75,12 +113,11 @@ func (b *c5c2Backend) roomMaterial(ctx context.Context) (*kb.Engine, recordingho
 	if err != nil || e == nil {
 		return nil, nil, ErrHostPortUnavailable
 	}
-	core := e.RecordingCore()
 	factory := b.ports.room.material
 	if factory == nil {
 		return nil, nil, ErrHostPortUnavailable
 	}
-	reader := factory(core)
+	reader := factory(e)
 	if reader == nil {
 		return nil, nil, ErrHostPortUnavailable
 	}

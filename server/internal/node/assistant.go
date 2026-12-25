@@ -93,16 +93,17 @@ var errAssistantOriginBusy = errors.New("conversation origin changed while the p
 type assistantProc struct {
 	fixedEffort string // immutable launcher or settings override for this Claude process
 
-	cacheProxy assistantCacheProxy
-	runner     *runnerProcess
-	id         string
-	agent      string // "claude" (stream-json) or "codex" (app-server, assistant_codex.go)
-	cx         *codexConn
-	launcher   string
-	cwd        string
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	exited     chan struct{}
+	cacheProxy    assistantCacheProxy
+	runner        *runnerProcess
+	runnerAdopted atomic.Bool // hot takeover (keeper adoption / runner restore), not a fresh spawn (#41396)
+	id            string
+	agent         string // "claude" (stream-json) or "codex" (app-server, assistant_codex.go)
+	cx            *codexConn
+	launcher      string
+	cwd           string
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	exited        chan struct{}
 	// exitDone closes once the exit-watcher goroutine finishes post-exit notifications (recordAssistantExitError,
 	// emitDelta, notifySessions), after exited has already closed.
 	exitDone chan struct{}
@@ -1714,7 +1715,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		visitorChanged := p.visitor != visitor || p.model.Visitor != visitor || p.model.IsRouter() != router
 		policyChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
 		sameRoleRevision := prompts.SameRolePolicyRevision(p.model.SupervisionInstructions, execution.SupervisionInstructions, p.model.SupervisionRole, execution.SupervisionRole)
-		roleChanged := policyChanged && !sameRoleRevision
+		roleChanged := policyChanged && !sameRoleRevision && !(execution.SupervisionRole != assistantwire.SupervisionRoleNone && nodeassistant.FirstRegistrationBaseline(p.model.SupervisionRole, p.model.SupervisionInstructions))
 		styleWas := p.model.StyleInstructions
 		// A compaction is work of its own that sets neither p.busy nor a task inventory (the compaction's init is
 		// deliberately not a turn, see the system/init reader below). Count it here so a restart condition that
@@ -2660,7 +2661,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					if n.state != nil {
 						st, _ = n.state.get(p.id)
 					}
-					n.logf("assistant %s: request attribution %s", p.id[:8], runtimeextras.RequestAttributionFields(p.id, first, p.runner != nil, st.IsMain, st.IsLeader, identity.InSpace(p.cwd), background, p.agent, cmp.Or(p.pidStart, "unknown"), runtimeextras.CacheTotal(u.Input, u.CacheRead, u.CacheCreate), u.CacheRead, u.CacheCreate))
+					n.logf("assistant %s: request attribution %s", p.id[:8], runtimeextras.RequestAttributionFields(p.id, first, p.runnerAdopted.Load(), st.IsMain, st.IsLeader, identity.InSpace(p.cwd), background, p.agent, cmp.Or(p.pidStart, "unknown"), runtimeextras.CacheTotal(u.Input, u.CacheRead, u.CacheCreate), u.CacheRead, u.CacheCreate))
 				}
 				if resumed {
 					n.notifySessionsSoon()
@@ -3071,7 +3072,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			if st, err := pass.stat(path); err == nil {
 				m = n.meta(path, st)
 				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(nodeassistant.AnswerText(m.answer, m.lastText)), st.Size()
-				s.Goal = m.goal
+				s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
 				n.setSessionContext(&s, m)
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
@@ -3105,7 +3106,6 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		}
 		liveCodex := p.agent == "codex" && p.cx != nil
 		if liveCodex {
-			s.Plan = m.plan
 			p.cx.mu.Lock()
 			checklist := p.cx.checklist
 			threadID := p.cx.threadID

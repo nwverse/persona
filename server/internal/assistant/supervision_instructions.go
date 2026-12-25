@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 
+	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/supervisionpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/tonecards"
@@ -55,62 +56,27 @@ func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p ma
 	return s.supervisionPolicyOf().ToneSessionBlock(ctx, machine, id, p, placed)
 }
 
-// supervisionSettingsRow is one snapshot of the settings as the policy reads it (supervisionpolicy.Settings).
-type supervisionSettingsRow struct{ v Settings }
+func (v Settings) SupMain() string                               { return v.Main }
+func (v Settings) SupMainMachine() string                        { return v.mainRouteMachine() }
+func (v Settings) SupMachine() string                            { return v.MachineID }
+func (v Settings) SupBackground() string                         { return v.BackgroundSupervisor }
+func (v Settings) SupBackgroundMachine() string                  { return v.BackgroundSupervisorMachineID }
+func (v Settings) SupPolicyFor(role supervisionrole.Role) string { return v.supervisionPolicyFor(role) }
 
-func (r *supervisionSettingsRow) Main() string              { return r.v.Main }
-func (r *supervisionSettingsRow) MainMachine() string       { return r.v.mainRouteMachine() }
-func (r *supervisionSettingsRow) Machine() string           { return r.v.MachineID }
-func (r *supervisionSettingsRow) Background() string        { return r.v.BackgroundSupervisor }
-func (r *supervisionSettingsRow) BackgroundMachine() string { return r.v.BackgroundSupervisorMachineID }
-func (r *supervisionSettingsRow) PolicyFor(role supervisionrole.Role) string {
-	return r.v.supervisionPolicyFor(role)
-}
-
-// supervisionPolicyHost is the policy's Host: the Service it forwards to, held in a field so that the compiler writes
-// the adapter no wrapper for each of the Service's methods.
+// supervisionPolicyHost is the policy's Host, forwarding to the Service; the compiler writes the adapters.
 type supervisionPolicyHost struct{ s *Service }
-
-var _ supervisionpolicy.Host = (*supervisionPolicyHost)(nil)
-
-// snapshot is the settings cfg holds. cfg is the row Settings answered, so a decision reads one snapshot; any other
-// value (the policy never makes one) reads the settings as they are now.
-func (h *supervisionPolicyHost) snapshot(ctx context.Context, cfg supervisionpolicy.Settings) Settings {
-	if row, ok := cfg.(*supervisionSettingsRow); ok {
-		return row.v
-	}
-	return h.s.settings(ctx)
-}
 
 func (h *supervisionPolicyHost) Session(ctx context.Context, machine, id string) (proto.Session, bool) {
 	return h.s.session(ctx, machine, id)
 }
-
 func (h *supervisionPolicyHost) Settings(ctx context.Context) supervisionpolicy.Settings {
-	return &supervisionSettingsRow{v: h.s.settings(ctx)}
+	return h.s.settings(ctx)
 }
-
 func (h *supervisionPolicyHost) SupervisionRoleOf(ctx context.Context, id string) supervisionrole.Role {
 	return h.s.supervisionRoleOf(ctx, id)
 }
 
-func (h *supervisionPolicyHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
-
-func (h *supervisionPolicyHost) DirectionMachine(ctx context.Context, cfg supervisionpolicy.Settings, id string) string {
-	return h.s.directionMachine(ctx, h.snapshot(ctx, cfg), id)
-}
-
-func (h *supervisionPolicyHost) IsBackgroundCallerOn(ctx context.Context, machine, session string) bool {
-	return h.s.isBackgroundCallerOn(ctx, machine, session)
-}
-
-func (h *supervisionPolicyHost) IsBackgroundSession(ctx context.Context, id string) bool {
-	return h.s.isBackgroundSession(ctx, id)
-}
-
-// OwnsOpenSupervision reads the to-do book under its read lock, so todos.go is not edited.
-// A non-leader conversation with saved active conversation notes also carries its side role policy so notes take effect.
-func (h *supervisionPolicyHost) OwnsOpenSupervision(ctx context.Context, id string) (bool, error) {
+func (h *supervisionPolicyHost) SideEligible(ctx context.Context, _ string, id string) (bool, error) {
 	s := h.s
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return false, err
@@ -126,11 +92,42 @@ func (h *supervisionPolicyHost) OwnsOpenSupervision(ctx context.Context, id stri
 	return s.hasActiveConversationNotes(ctx, id), nil
 }
 
+func (h *supervisionPolicyHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
+
+func (h *supervisionPolicyHost) DirectionMachine(ctx context.Context, cfg supervisionpolicy.Settings, id string) string {
+	return h.s.directionMachine(ctx, cfg.(Settings), id)
+}
+
+func (h *supervisionPolicyHost) IsBackgroundCallerOn(ctx context.Context, machine, session string) bool {
+	return h.s.isBackgroundCallerOn(ctx, machine, session)
+}
+func (h *supervisionPolicyHost) IsBackgroundSession(ctx context.Context, id string) bool {
+	return h.s.isBackgroundSession(ctx, id)
+}
+
 func (h *supervisionPolicyHost) GuestOf(ctx context.Context, machine, session string) (bool, error) {
 	_, guest, err := h.s.guestOf(ctx, machine, session)
 	return guest, err
 }
 
+func (h *supervisionPolicyHost) AgentCallTarget(ctx context.Context, cm, cs, m, sid string) (supervisionpolicy.AgentCallTarget, bool, error) {
+	if err := h.s.ensureTodosLoaded(ctx); err != nil {
+		return supervisionpolicy.AgentCallTarget{}, false, err
+	}
+	am, c, err := h.s.findAgentFor(ctx, cm, cs, m, sid, custody.ActionRead())
+	if err != nil {
+		return supervisionpolicy.AgentCallTarget{}, false, nil
+	}
+	t, open := h.s.openTodoOfAgent(am.ID, c.SessionID)
+	if !open {
+		t, open = h.s.closedTodoOfAgent(am.ID, c.SessionID) // its bool means "found"; Open below reads the ledger
+	}
+	if !open {
+		return supervisionpolicy.AgentCallTarget{}, false, nil
+	}
+	up, _ := h.s.supervisorAboveTask(ctx, t)
+	return supervisionpolicy.NewAgentCallTarget(am.ID, c.SessionID, supervisionpolicy.NewAgentTask(t.ID, t.DoneAt == nil, t.Supervision != nil, supervisorOf(t)), h.s.isMainOn(ctx, cm, cs), h.s.backgroundSupervises(ctx, cs, t), h.s.governsSpaceTask(ctx, cs, t), up), true, nil
+}
 func (h *supervisionPolicyHost) LeadIdle(c proto.Session, known bool) bool { return leadIdle(c, known) }
 
 func (h *supervisionPolicyHost) RecordSupervisionRole(ctx context.Context, machine, id string, role supervisionrole.Role) error {
@@ -141,9 +138,8 @@ func (h *supervisionPolicyHost) WorkingSupervisionRole(ctx context.Context, mach
 	return h.s.workingSupervisionRole(ctx, machine, id)
 }
 
-// LeaderPolicy hands leaderPolicy the snapshot cfg holds, so direction_notes.go is not edited.
 func (h *supervisionPolicyHost) LeaderPolicy(ctx context.Context, id, policy string, idle bool, role supervisionrole.Role, cfg supervisionpolicy.Settings) (string, error) {
-	return h.s.leaderPolicy(ctx, id, policy, idle, role, h.snapshot(ctx, cfg))
+	return h.s.leaderPolicy(ctx, id, policy, idle, role, cfg.(Settings))
 }
 
 func (h *supervisionPolicyHost) LeaderDirectOn(ctx context.Context, id string) bool {

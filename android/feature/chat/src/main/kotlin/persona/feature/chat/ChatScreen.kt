@@ -1616,6 +1616,8 @@ private fun ChatPagePendingCards(
     }
     val actions = ctx.actions
     val taps = ctx.pageRequests.taps.value
+    val managerRoster = LocalManagerRoster.current
+    val managerGroup = LocalManagerGroup.current
     Box(
         Modifier
             .then(if (cards.isNotEmpty()) Modifier.layoutId(PendingCardsFooterSlot) else Modifier)
@@ -1636,8 +1638,36 @@ private fun ChatPagePendingCards(
             suggestion = footerMeasure.ruleLine,
             resize = resize,
             commandInputErrors = ctx.interactionController.commandInputErrors,
+            stopFor = { request -> cardStopAction(ctx, request, managerRoster, managerGroup) },
+            stopping = ctx.controls.busy,
         )
     }
+}
+
+private fun cardStopAction(
+    ctx: ChatPageContext,
+    request: Interaction,
+    managerRoster: ManagerRoster?,
+    managerGroup: String?,
+): (() -> Unit)? {
+    if (ctx.inputs.chrome.actions == null) return null
+    val target = cardStopSession(
+        request = request,
+        chatSession = ctx.session,
+        sessionList = ctx.pageSources.sessionList.value,
+        childSessions = ctx.childCards.byKey,
+        sideSessions = ctx.childCards.sides,
+        taskAgentSessions = ctx.pageRequests.taskAgentSessions.value,
+        lookupSessions = ctx.inputs.chrome.lookupRows,
+        chatKey = ctx.key,
+        readOnly = ctx.readOnly,
+        online = ctx.connection == null || ctx.connection == ConnectionState.Online,
+        managerOffline = { candidate ->
+            if (candidate.key == ctx.key) ctx.pageSession.managerOffline
+            else managerOfflineNote(ctx.res, managerRoster, managerGroup, candidate.machineId, candidate.manager) != null
+        },
+    ) ?: return null
+    return { ctx.controls.run(target, ChatAction.Interrupt) }
 }
 
 @NonRestartableComposable
@@ -2109,6 +2139,7 @@ private fun ChatPageActiveFooter(
             val sessionList = ctx.pageSources.sessionList.value
             val source = sessionList.firstOrNull { it.key == request.sessionKey } ?: ctx.pageRequests.taskAgentSessions.value[raw]
             val blocked = when {
+                request.isTerminalOnly -> null
                 card.task && source != null -> if (source.canAnswerInteraction(request)) null else approvalBlockedReason(ctx.res, source)
                 ctx.canApprove -> null
                 else -> approvalBlockedReason(ctx.res, session)
@@ -2141,6 +2172,8 @@ private fun ChatPageActiveFooter(
                 }
             }
             val taps = ctx.pageRequests.taps.value
+            val managerRoster = LocalManagerRoster.current
+            val managerGroup = LocalManagerGroup.current
             ToDecidePanel(
                 card, decisionIds, decisionIndex, decisionState, cap,
                 ctx.pageSources.machines.value.firstOrNull { it.id == request.machineId },
@@ -2149,6 +2182,8 @@ private fun ChatPageActiveFooter(
                 { ctx.interactionController.answer(request, it) },
                 onOverlay = actions.onStackOverlay, suggestion = footerMeasure.ruleLine,
                 onDiscardLocal = { ctx.interactionController.discard(request) },
+                onStop = cardStopAction(ctx, request, managerRoster, managerGroup),
+                stopping = ctx.controls.busy,
             )
         }
     }

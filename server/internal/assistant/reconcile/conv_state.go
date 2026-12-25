@@ -83,7 +83,7 @@ func (v ExecutionView) ReadHeaderSuffix(projectedState string) string {
 func DeriveConversationState(in ConversationSignals) ExecutionView {
 	row := in.row
 	relayed := int(row.QueuedRelayed)
-	runtimeQueued := max(0, len(row.Queued)-relayed)
+	runtimeQueued, runtimeWaiting := max(0, len(row.Queued)-relayed), len(proto.WaitingQueued(row))
 	managerQueued := in.managerQueued
 	if !in.managerQueueKnown {
 		managerQueued = max(in.managerQueued, relayed)
@@ -97,7 +97,7 @@ func DeriveConversationState(in ConversationSignals) ExecutionView {
 		len(row.Queued) > 0 || runtimeQueued > 0 || managerQueued > 0 || in.userPaused
 	// SuppressDirectSend only guards paused/isolated runtime queues, explicit user pause, or in-flight patrol recovery;
 	// it never freezes manager queue delivery/reconciliation on pending_interaction or StatusBlocked.
-	suppressDirect := runtimeQueued > 0 || in.userPaused || in.patrolRecovering || patrolBlocker != ""
+	suppressDirect := runtimeWaiting > 0 || in.userPaused || in.patrolRecovering || patrolBlocker != ""
 	out := ExecutionView{
 		queuedTotal: runtimeQueued + managerQueued, runtimeQueued: runtimeQueued, managerQueued: managerQueued,
 		needsYou: needsYou, switchBlocked: switchBlocked, busyForSwitch: switchBlocked || row.Status == proto.StatusWorking,
@@ -126,7 +126,7 @@ func DeriveConversationState(in ConversationSignals) ExecutionView {
 		out.exec, out.reason = StateRecovering, "relay_draining"
 	case pendingInput:
 		out.exec, out.reason = StateRecovering, "input_delivery_pending"
-	case runtimeQueued > 0:
+	case runtimeWaiting > 0:
 		out.exec, out.reason = StatePaused, "runtime_queue_paused"
 	case in.userPaused:
 		out.exec, out.reason = StatePaused, "user_paused"

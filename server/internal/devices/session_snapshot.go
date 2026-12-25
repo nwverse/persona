@@ -72,6 +72,7 @@ func (m *Machine) installSessionsSnapshot(snapshot *sessionSnapshot, list []prot
 	m.sessionsListed = true
 	m.initialListDone = true
 	m.sessionsComplete = complete
+	m.recordDeltaLocked(SessionDelta{full: true})
 	m.lastSeen = time.Now().UTC()
 	m.mu.Unlock()
 	m.lanes.observeSessions(list)

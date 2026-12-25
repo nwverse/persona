@@ -125,6 +125,37 @@ func SameTurn(a, b Execution) bool {
 		TurnEffort(a) == TurnEffort(b) && FoldedSpecEffort(a) == FoldedSpecEffort(b)
 }
 
+// SameCacheWarmExecution reports whether current names the same cache-warm
+// circuit identity as stored. The caller must pass the final effective
+// execution: a policy or tone-card revision deferred while the conversation
+// works is already folded into current, so an unchanged prefix reuses its
+// proxy instead of switching ports and restarting the worker. Optional system
+// layers are compared only when current attests them (Resolved), and Origin is
+// compared by the tool-policy class FingerprintFields normalizes to, so ordinary
+// origin aliases do not invalidate an identical tool prefix. Per-turn dynamic
+// state such as CacheKeepalive is deliberately excluded: the proxy applies its
+// policy on every tick.
+func SameCacheWarmExecution(current, stored Execution) bool {
+	if current.Model != stored.Model ||
+		current.Effort != stored.Effort ||
+		current.Fingerprint != stored.Fingerprint ||
+		current.IsMain != stored.IsMain ||
+		current.Interactive != stored.Interactive ||
+		current.Visitor != stored.Visitor ||
+		current.SupervisionInstructions != stored.SupervisionInstructions ||
+		current.SessionProfile != stored.SessionProfile ||
+		AssistantOriginToolPolicy(current.Origin) != AssistantOriginToolPolicy(stored.Origin) {
+		return false
+	}
+	if current.StyleResolved && current.StyleInstructions != stored.StyleInstructions {
+		return false
+	}
+	if current.SystemPromptResolved && current.SystemPrompt != stored.SystemPrompt {
+		return false
+	}
+	return true
+}
+
 // TurnEffort returns the effective wire effort for a turn.
 func TurnEffort(m Execution) string {
 	if m.Effort == EffortAuto && FoldedSpecEffort(m) == "" {

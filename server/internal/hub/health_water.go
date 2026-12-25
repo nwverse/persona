@@ -48,11 +48,6 @@ func (h *Hub) notifyHealthWater(owner string, n assistantwire.Notification) (*pu
 	wants := alertWanted((pushWants{Kind: "input"}).fn(), h.desktopOnline())
 	policy := pushPolicy{kind: assistantwire.NotifyHealthWater, level: assistantwire.LevelP1, manager: owner, notificationID: n.ID, title: n.Title, body: n.Body, gateClass: assistantwire.PushGateSubscribed}
 	selected, reachable, held, tracker, burstRes := h.push.sendFromPolicyTracked(owner, policy, build, healthWaterCollapse, wants, quietNone, nil, nil, true, h.pushZeroAccepted)
-	var ws wsReach
-	if held == "" {
-		ws = h.notifyWSFrom(owner, kindAlert, build, wants, quietNone)
-		tracker.setLiveDelivered(ws.liveDelivered)
-		h.push.settleBurst(burstRes, selected+ws.selected > 0)
-	}
-	return &pushOutcome{devices: selected + ws.selected, reachable: reachable + ws.reachable, kept: ws.kept, held: held}, nil
+	out := h.finishNotify(owner, kindAlert, build, wants, quietNone, selected, reachable, held, tracker, burstRes)
+	return &out, nil
 }

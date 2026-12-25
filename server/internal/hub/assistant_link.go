@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -521,7 +522,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			ctx = withLegacyTodoStart(ctx)
 		} else {
 			ctx = withAllowTodoCreationID(ctx)
-			if p.ShareDelegation != nil && !rawParamsHaveResume(p.Params) {
+			if p.ShareDelegation != nil && !publicshare.RawParamsHaveResume(p.Params) {
 				if res := h.verifyShareDelegation(ctx, from, m.cfg.ID, *p.ShareDelegation); res.Verified {
 					ctx = withVerifiedDelegatedShare(ctx, res)
 				}

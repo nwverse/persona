@@ -390,9 +390,9 @@ fun AssistantSidebarContent(
                     AssistantInfo.Launcher, AssistantInfo.Settings -> onAction(AssistantSidebarAction.Launcher)
                 } },
                 onNew = { onAction(AssistantSidebarAction.NewConversation) },
-                // The health space (docs/assistant/health.md): the Assistant page opens its newest chat or its new-chat page when module.health is active.
-                onHealth = if (demo || !persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, LocalHubFeatures.current, connected = hubConnected) ||
-                    (merged != null && repository !is persona.core.contracts.api.AssistantConversations)) null
+                // The health space (docs/assistant/health.md, #41744): stays reachable even when module.health is off or
+                // disconnected so historical Health chats and permanent read-only Health records remain accessible.
+                onHealth = if (demo || (merged != null && repository !is persona.core.contracts.api.AssistantConversations)) null
                     else ({ onAction(AssistantSidebarAction.Health) }),
                 onSettings = onSettings,
                 onInbox = onInbox, inboxCount = inboxCount,

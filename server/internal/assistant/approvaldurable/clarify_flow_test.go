@@ -475,3 +475,108 @@ func TestClarifyAtElapsedDetachedWaitTriggersExpiry(t *testing.T) {
 		t.Fatal("elapsed ClarifyAt did not trigger ExpirePreparedGen -> EndPreparedIf(expired)")
 	}
 }
+
+func TestStaleDecisionGenRejectedConcurrentlyWithOwnerResolve(t *testing.T) {
+	card := newClarifyTestCard("ix-stale-gen-race", t.Context(), true)
+	card.prepared.Clarified = true
+	card.prepared.Waiting = true
+	card.prepared.DecisionGen = 2
+	card.prepared.DecisionDeadline = time.Now().UTC().Add(time.Hour)
+	close(card.prepared.Release)
+
+	var applied atomic.Int32
+	var expiredCalls atomic.Int32
+	card.prepared.Op.Apply = func(context.Context, proto.Resolution) (string, error) {
+		applied.Add(1)
+		return "applied", nil
+	}
+
+	var port *clarifyTestPort
+	port = &clarifyTestPort{
+		Base:  platformtest.NewBase(t),
+		t:     t,
+		cards: map[string]*drQuarantineCard{card.ix.ID: card},
+		endIfFn: func(c ClarifyCard, status, reason, text string, guard func(*Prepared) bool) bool {
+			var won bool
+			port.WithFleet(func(tx FleetTx) {
+				a := c.Prepared()
+				if a == nil || a.Terminal || c.Claimed() || !tx.CardCurrent(c) {
+					return
+				}
+				if guard != nil && !guard(a) {
+					return
+				}
+				a.Terminal = true
+				c.SetClaimed(true)
+				won = true
+			})
+			if won {
+				expiredCalls.Add(1)
+			}
+			return won
+		},
+	}
+	t.Cleanup(func() {
+		port.WithFleet(func(FleetTx) { card.prepared.StopTimersLocked() })
+	})
+
+	// Stale generation 0 and 1 callbacks must never expire or detach generation 2.
+	var wg sync.WaitGroup
+	var cf ClarifyFlow
+	for _, staleGen := range []uint64{0, 1} {
+		g := staleGen
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			cf.ExpirePreparedGen(port, card, g)
+		}()
+		go func() {
+			defer wg.Done()
+			if cf.DetachPreparedGen(port, card, g, true) {
+				t.Errorf("DetachPreparedGen succeeded for stale gen %d", g)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if expiredCalls.Load() != 0 {
+		t.Fatalf("stale decision generation expired live card (%d times)", expiredCalls.Load())
+	}
+
+	// Race stale generation expiry against concurrent terminal claims on generation 2.
+	var claimWins atomic.Int32
+	start := make(chan struct{})
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			var won bool
+			port.WithFleet(func(tx FleetTx) {
+				a := card.Prepared()
+				if a == nil || a.Terminal || card.Claimed() || !tx.CardCurrent(card) {
+					return
+				}
+				a.Terminal = true
+				card.SetClaimed(true)
+				won = true
+			})
+			if won {
+				claimWins.Add(1)
+				_, _ = card.prepared.Op.Apply(t.Context(), proto.Resolution{})
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		cf.ExpirePreparedGen(port, card, 1) // stale generation
+	}()
+	close(start)
+	wg.Wait()
+
+	if claimWins.Load() != 1 || applied.Load() != 1 || expiredCalls.Load() != 0 {
+		t.Fatalf("claimWins=%d applied=%d expiredCalls=%d, want 1, 1, 0", claimWins.Load(), applied.Load(), expiredCalls.Load())
+	}
+}

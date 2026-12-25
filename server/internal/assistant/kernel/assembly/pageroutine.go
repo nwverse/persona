@@ -7,7 +7,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
-	"github.com/nwverse/persona/server/internal/assistant/views"
 )
 
 // PageRoutinePorts are the origin, start and invalidation questions the dashboard page routines ask. The exported
@@ -27,12 +26,41 @@ type pageRoutinePorts struct {
 	SameMachine          func(a string, b string) bool
 	Schedule             func() *schedule.Component
 	SessionOrigin        func(ctx context.Context, machine string, session string) (origin, originMachine, ref string, found bool, err error)
-	Views                func() *views.Component
+	Pages                func() pageroutine.Pages
 }
 
-// NewPageRoutine constructs the dashboard page routines on the root's narrow ports.
+// NewPageRoutine constructs the dashboard page routines on the root's narrow ports. Required ports are verified at
+// construction time so none can be silently dropped.
 func NewPageRoutine(base platform.Base, sessions platform.SessionLookup, p PageRoutinePorts) *pageroutine.Component {
+	requirePageRoutinePorts(base, sessions, p)
 	return pageroutine.New(pageRoutineHost{Base: base, SessionLookup: sessions, pageRoutinePorts: p})
+}
+
+func requirePageRoutinePorts(base platform.Base, sessions platform.SessionLookup, p PageRoutinePorts) {
+	checks := []struct {
+		name string
+		ok   bool
+	}{
+		{"Base", base != nil},
+		{"SessionLookup", sessions != nil},
+		{"CanonicalMachine", p.CanonicalMachine != nil},
+		{"GuestOf", p.GuestOf != nil},
+		{"BackgroundSupervisor", p.BackgroundSupervisor != nil},
+		{"OutwardReader", p.OutwardReader != nil},
+		{"Starts", p.Starts != nil},
+		{"StartingCount", p.StartingCount != nil},
+		{"AccessChanged", p.AccessChanged != nil},
+		{"DiscoveryChanged", p.DiscoveryChanged != nil},
+		{"SameMachine", p.SameMachine != nil},
+		{"Schedule", p.Schedule != nil},
+		{"SessionOrigin", p.SessionOrigin != nil},
+		{"Pages", p.Pages != nil},
+	}
+	for _, check := range checks {
+		if !check.ok {
+			panic("assembly.NewPageRoutine: missing required port " + check.name)
+		}
+	}
 }
 
 type pageRoutineHost struct {
@@ -82,4 +110,10 @@ func (h pageRoutineHost) SessionOrigin(ctx context.Context, machine string, sess
 	return h.pageRoutinePorts.SessionOrigin(ctx, machine, session)
 }
 
-func (h pageRoutineHost) Views() *views.Component { return h.pageRoutinePorts.Views() }
+func (h pageRoutineHost) Pages() pageroutine.Pages {
+	pages := h.pageRoutinePorts.Pages()
+	if pages == nil {
+		panic("assembly.pageRoutineHost: nil Pages collaborator")
+	}
+	return pages
+}

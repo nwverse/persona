@@ -20,14 +20,14 @@ import (
 func TestPromptRuntimeSlim(t *testing.T) {
 	f := claudeMDHub(Device{ID: "server", Name: "服务器", Kind: "local"})
 	s := newTestService(t, f)
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	ctx := t.Context()
 
 	defaultSlim := s.claudeMD(ctx, "server", false)
 	setSettings(t, s, func(v *Settings) { v.PromptRuntimeSlim = new(false) })
-	golden(t, "assistant_claude_md.bare", s.claudeMD(ctx, "server", false))
+	golden(t, "assistant_claude_md.bare", strings.ReplaceAll(s.claudeMD(ctx, "server", false), s.knowledge.Dir(), "<hub>/data"))
 	s.noBackground = false
-	golden(t, "assistant_claude_md.background", s.claudeMD(ctx, "server", false))
+	golden(t, "assistant_claude_md.background", strings.ReplaceAll(s.claudeMD(ctx, "server", false), s.knowledge.Dir(), "<hub>/data"))
 	s.noBackground = true
 	if _, err := s.prepare(ctx, "server"); err != nil {
 		t.Fatal(err)

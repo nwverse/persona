@@ -117,7 +117,8 @@ Selecting Plan on a new terminal session does not qualify that pane for enforced
 When the selected launcher and host cannot enforce the requested protection, `task_plan` returns
 `readonly_unsupported` with available alternatives before it saves or starts a task. Persona checks again at launch
 for edited cards and older plans. It does not silently start a writable task or substitute a launcher
-(`server/internal/assistant/models/launch_catalog.go`).
+(`server/internal/assistant/models/launch_catalog.go`). A pipeline's read-only stage may move to another Agent that
+enforces read-only, and says so ([collaboration roles](collaboration-roles.md)).
 
 Advanced users can choose **Settings > Assistant > Read-only task protection > Instructions only**, or use
 `persona_settings` with key `assistant.readonly_mode` and value `prompt`. Agent-initiated changes require the owner's

@@ -21,6 +21,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -137,7 +138,20 @@ internal class SpatialConnectionCoordinator(
     private val onRefreshSessionReview: (SessionKey) -> Unit,
 ) {
     private val pairing = PairingJobs(runtime.hubStorageLock)
+    private val disconnectCoalescer = DisconnectPersistenceCoalescer()
+    private val recoveryGate = PairingRecoveryGate()
     private var pendingExternalPairing: ParsedPairingInput? = null
+    private var pendingDegradedRosterReset: Boolean = false
+    private var activeStartupRestoreSeq: Long = -1L
+    private var activeQrLookupSeq: Long? = null
+    private var deferredStartupRestoreContext: Context? = null
+    private var deferredRestorePendingAfterPairing: Boolean = false
+    private var deferredRestorePendingAfterDismiss: Boolean = false
+    private var deferredColdStartVoiceContext: Context? = null
+    private var deferredColdStartVoiceHandler: ((Context, () -> Boolean) -> Unit)? = null
+    private var deferredColdStartVoiceEpoch: Long = 0L
+    private var recoveryAttemptSeq: Long = 0L
+    private var activeRecoverySeq: Long? = null
     private var localProbeJob: Job? = null
     private var noticeCollectorJob: Job? = null
     private var connectionStateJob: Job? = null
@@ -579,86 +593,178 @@ internal class SpatialConnectionCoordinator(
     suspend fun signHubResourceUrl(target: String, fresh: Boolean = false): String? =
         synchronized(runtime.hubStorageLock) { runtime.activeUrlSigner }?.signOrNull(target, fresh = fresh)
 
-    fun probeLocalMacHub(endpoint: String = SpatialAppController.DEFAULT_LOCAL_HUB_URL) {
+    fun probeLocalMacHub(
+        endpoint: String = SpatialAppController.DEFAULT_LOCAL_HUB_URL,
+        expectedGeneration: Long? = null,
+        requireUnpaired: Boolean = false,
+    ) {
         val normalized = PairingInputParser.normalizeUrl(endpoint)
             ?.takeIf(PairingInputParser::isLoopbackUrl)
             ?: return
-        val expectedGen = synchronized(runtime.hubStorageLock) {
-            if (state.value.workspaceMode is WorkspaceMode.Live) return
-            localProbeJob?.cancel()
-            runtime.lifecycleGen
-        }
-        state.update { current ->
-            current.copy(
-                localHubProbe = current.localHubProbe.copy(
-                    probing = true,
-                    endpoint = normalized,
-                    lastError = null,
-                ),
-            )
-        }
-        val launched = defaultScope.launch(Dispatchers.IO) {
-            val result = runCatching {
-                val req = Request.Builder().url("$normalized/api/v1/health").get().build()
-                localProbeHttp.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IllegalStateException("http_${resp.code}")
-                    }
-                    val bodyText = resp.body?.string().orEmpty()
-                    SpatialHubEndpoints.parseLocalHealthPayload(normalized, bodyText)
-                }
-            }
-            synchronized(runtime.hubStorageLock) {
-                if (!isActive || runtime.lifecycleGen != expectedGen) return@launch
-                if (state.value.workspaceMode is WorkspaceMode.Live) return@launch
-                val nextProbe = result.getOrElse { err ->
-                    LocalHubProbeState(
-                        probing = false,
-                        detected = false,
-                        endpoint = normalized,
-                        lastError = SpatialErrorFormatting.formatUserFacingError(err, state.value.selectedLanguageTag),
-                    )
-                }
-                state.update { it.copy(localHubProbe = nextProbe) }
-            }
-        }
+        var jobToStart: Job? = null
         synchronized(runtime.hubStorageLock) {
-            if (runtime.lifecycleGen == expectedGen) {
-                localProbeJob = launched
-            } else {
-                launched.cancel()
+            if (state.value.workspaceMode is WorkspaceMode.Live) return
+            if (requireUnpaired && state.value.workspaceMode !is WorkspaceMode.Unpaired) return
+            if (expectedGeneration != null && runtime.lifecycleGen != expectedGeneration) return
+            localProbeJob?.cancel()
+            val expectedGen = runtime.lifecycleGen
+            state.update { current ->
+                current.copy(
+                    localHubProbe = current.localHubProbe.copy(
+                        probing = true,
+                        endpoint = normalized,
+                        lastError = null,
+                    ),
+                )
             }
+            val lazyJob = defaultScope.launch(Dispatchers.IO, start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                val result = runCatching {
+                    val req = Request.Builder().url("$normalized/api/v1/health").get().build()
+                    localProbeHttp.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            throw IllegalStateException("http_${resp.code}")
+                        }
+                        val bodyText = resp.body?.string().orEmpty()
+                        SpatialHubEndpoints.parseLocalHealthPayload(normalized, bodyText)
+                    }
+                }
+                synchronized(runtime.hubStorageLock) {
+                    if (!isActive || runtime.lifecycleGen != expectedGen) return@launch
+                    if (state.value.workspaceMode is WorkspaceMode.Live) return@launch
+                    if (requireUnpaired && state.value.workspaceMode !is WorkspaceMode.Unpaired) return@launch
+                    val nextProbe = result.getOrElse { err ->
+                        LocalHubProbeState(
+                            probing = false,
+                            detected = false,
+                            endpoint = normalized,
+                            lastError = SpatialErrorFormatting.formatUserFacingError(err, state.value.selectedLanguageTag),
+                        )
+                    }
+                    state.update { it.copy(localHubProbe = nextProbe) }
+                }
+            }
+            localProbeJob = lazyJob
+            jobToStart = lazyJob
         }
+        jobToStart?.start()
     }
 
     fun connectDetectedLocalHub(context: Context) {
         val app = context.applicationContext
         runtime.appContext = app
-        if (restoreSavedHubIfPresent(app)) {
-            state.update { it.copy(settingsOpen = false, activeWebDestination = null) }
-            return
-        }
         val current = state.value
-        val link = current.pairingLinkInput.trim()
-        val token = current.pairingTokenInput.trim()
+        val capturedRawLink = current.pairingLinkInput
+        val capturedRawToken = current.pairingTokenInput
+        val link = capturedRawLink.trim()
+        val token = capturedRawToken.trim()
         val probeEndpoint = current.localHubProbe.endpoint.ifBlank { SpatialAppController.DEFAULT_LOCAL_HUB_URL }
-        if (link.isNotEmpty() && PairingInputParser.parse(link, token) != null) {
-            pairFromInputs(app, link, token)
-            return
+        val probedHubId = current.localHubProbe.hubId?.trim()?.takeIf(String::isNotEmpty)
+        val (gen, reqSeq) = synchronized(runtime.hubStorageLock) {
+            runtime.lifecycleGen to recoveryGate.nextRequestSeq()
         }
-        if (token.isNotEmpty()) {
-            pairFromInputs(app, probeEndpoint, token)
-            return
+        val probeKey = SpatialHubRosterPolicy.normalizeAllowedRoute(probeEndpoint)
+            ?.let(SpatialHubRosterPolicy::routeDedupeKey)
+        val parsedMatchingLink = link.takeIf(String::isNotEmpty)
+            ?.let { PairingInputParser.parse(it, token) }
+            ?.takeIf { parsed ->
+                val linkKey = SpatialHubRosterPolicy.normalizeAllowedRoute(parsed.url)
+                    ?.let(SpatialHubRosterPolicy::routeDedupeKey)
+                val endpointMatches = probeKey != null && linkKey == probeKey
+                val hubMatches = probedHubId == null || parsed.hubId == null || parsed.hubId == probedHubId
+                endpointMatches && hubMatches
+            }
+        defaultScope.launch(Dispatchers.IO) {
+            // Only restore a saved hub if it actually matches the probed local hub identity/endpoint.
+            val matchedStored = SecureHubStore.load(app)?.takeIf { stored ->
+                if (probedHubId != null) {
+                    stored.hubId == probedHubId
+                } else {
+                    probeKey != null && (listOf(stored.address) + stored.candidates).any {
+                        SpatialHubRosterPolicy.normalizeAllowedRoute(it)
+                            ?.let(SpatialHubRosterPolicy::routeDedupeKey) == probeKey
+                    }
+                }
+            }
+            var activation: LiveHubActivation? = null
+            var shouldProbe = false
+            synchronized(runtime.hubStorageLock) {
+                val liveState = state.value
+                if (runtime.lifecycleGen != gen ||
+                    !recoveryGate.isCurrentRequest(reqSeq) ||
+                    runtime.activeLiveConnection != null ||
+                    pairing.hasAttempt
+                ) {
+                    return@synchronized
+                }
+                if (liveState.pairingLinkInput != capturedRawLink || liveState.pairingTokenInput != capturedRawToken) {
+                    return@synchronized
+                }
+                // Check matching retained credentials BEFORE restoring an older stored hub so a
+                // newly exchanged post-handshake credential is never discarded.
+                // Only match token-only retained credentials when the manual link field is blank,
+                // so a token entered for server A can never be redirected to server B.
+                val retainedFromInput = parsedMatchingLink?.let { recoveryGate.matchingRetained(pairingRequestKey(it)) }
+                    ?: if (link.isEmpty() && token.isNotEmpty()) {
+                        PairingInputParser.parse(probeEndpoint, token)
+                            ?.let { recoveryGate.matchingRetained(pairingRequestKey(it)) }
+                    } else {
+                        null
+                    }
+                val targetHubIdForRetained = probedHubId ?: matchedStored?.hubId
+                val retainedForProbedHub = targetHubIdForRetained?.let { targetId ->
+                    recoveryGate.currentRetained()?.takeIf { it.hub.hubId == targetId }
+                }
+                val prioritizedRetained = retainedFromInput ?: retainedForProbedHub
+                if (prioritizedRetained != null) {
+                    presentRetainedRecoveryPrompt(prioritizedRetained)
+                    return@synchronized
+                }
+                if (matchedStored != null) {
+                    activation = connectLiveHubLocked(
+                        hubId = matchedStored.hubId,
+                        address = matchedStored.address,
+                        token = matchedStored.token,
+                        fingerprint = matchedStored.fingerprint,
+                        deviceId = matchedStored.deviceId,
+                        candidates = matchedStored.candidates,
+                        systemOrigins = matchedStored.systemOrigins,
+                    )?.also {
+                        state.update { s -> s.copy(settingsOpen = false, activeWebDestination = null) }
+                    }
+                    return@synchronized
+                }
+                if (parsedMatchingLink != null) {
+                    startParsedOrRetainedPairingLocked(app, parsedMatchingLink)
+                    return@synchronized
+                }
+                if (link.isEmpty() && token.isNotEmpty()) {
+                    PairingInputParser.parse(probeEndpoint, token)?.let { parsedProbe ->
+                        startParsedOrRetainedPairingLocked(app, parsedProbe)
+                        return@synchronized
+                    }
+                }
+                state.update {
+                    it.copy(
+                        pairingLinkInput = if (link.isEmpty()) probeEndpoint else it.pairingLinkInput,
+                        settingsOpen = true,
+                        settingsSection = SettingsSection.Connection,
+                        activeWebDestination = null,
+                    )
+                }
+                shouldProbe = link.isEmpty()
+            }
+            activation?.let { active ->
+                onFinalizeCancelVoice(active.previousResources.voiceCutoffToken)
+                active.previousResources.demoHub?.close()
+                active.previousResources.liveConnection?.close()
+                portPreviewCoordinator?.closeAsync(active.previousResources.portOpener)
+                activateLiveConnectionIfCurrent(active)
+                return@launch
+            }
+            if (shouldProbe) {
+                probeLocalMacHub(probeEndpoint, expectedGeneration = gen, requireUnpaired = false)
+            }
         }
-        state.update {
-            it.copy(
-                pairingLinkInput = it.pairingLinkInput.ifBlank { probeEndpoint },
-                settingsOpen = true,
-                settingsSection = SettingsSection.Connection,
-                activeWebDestination = null,
-            )
-        }
-        probeLocalMacHub(probeEndpoint)
     }
 
     fun pairFromPrivateHandoff(context: Context, link: String) {
@@ -1346,6 +1452,36 @@ internal class SpatialConnectionCoordinator(
         probeLocalMacHub()
     }
 
+    private fun pairingRequestKey(parsed: ParsedPairingInput): String =
+        PairingRecoveryGate.computeRequestKey(
+            url = parsed.url,
+            token = parsed.token,
+            hubId = parsed.hubId,
+            fingerprint = parsed.fingerprint,
+            alternates = parsed.alternates,
+            systemOrigins = parsed.systemOrigins,
+        )
+
+    private var pendingPromptEpoch: Long = 0L
+
+    private fun presentRetainedRecoveryPrompt(credential: PairingRecoveryGate.PendingCredential) {
+        pendingExternalPairing = null
+        pendingDegradedRosterReset = credential.resetsRoster
+        val epoch = ++pendingPromptEpoch
+        state.update {
+            it.copy(
+                autoPairingInProgress = false,
+                pendingPairLinkConfirmation = credential.url,
+                pendingPairLinkResetsRoster = credential.resetsRoster,
+                pendingPairLinkRetriesSave = !credential.resetsRoster,
+                pendingPairLinkPromptEpoch = epoch,
+                settingsOpen = true,
+                settingsSection = SettingsSection.Connection,
+                pairingStatus = PairingStatus.Failed("secure_storage_unavailable"),
+            )
+        }
+    }
+
     fun onQrPairingScanned(context: Context, scannedText: String) {
         val parsed = PairingInputParser.parse(scannedText)
         if (parsed == null) {
@@ -1354,41 +1490,275 @@ internal class SpatialConnectionCoordinator(
         }
         val app = context.applicationContext
         runtime.appContext = app
-        synchronized(runtime.hubStorageLock) {
-            if (queueReplacementIfPaired(parsed, SecureHubStore.hasStoredHub(app))) return
-            pairWithParsed(context = app, parsed = parsed, isAutoPair = false)
+        val reqKey = pairingRequestKey(parsed)
+        val (scanGen, scanSeq, blockedByRetained) = synchronized(runtime.hubStorageLock) {
+            // If cold-start restoration is still running, remember it so explicit dismissal ("Keep current") resumes it.
+            if (activeStartupRestoreSeq >= 0L && deferredStartupRestoreContext == null) {
+                deferredStartupRestoreContext = app
+            }
+            // Preserve any existing retained credential (even on first-pair recovery when storage is empty)
+            // so an unrelated QR scan can never discard an already-redeemed one-time code.
+            val existingRetained = recoveryGate.currentRetained()
+            if (existingRetained != null) {
+                val (seq, _) = recoveryGate.beginScan(reqKey)
+                presentRetainedRecoveryPrompt(existingRetained)
+                Triple(runtime.lifecycleGen, seq, existingRetained)
+            } else {
+                val (seq, retained) = recoveryGate.beginScan(reqKey)
+                if (retained != null) {
+                    presentRetainedRecoveryPrompt(retained)
+                } else {
+                    activeQrLookupSeq = seq
+                }
+                Triple(runtime.lifecycleGen, seq, retained)
+            }
+        }
+        if (blockedByRetained != null) return
+        defaultScope.launch(Dispatchers.IO) {
+            try {
+                // Perform all storage I/O and non-migrating roster checks off the caller thread without holding hubStorageLock.
+                val hasStored = SecureHubStore.hasStoredHub(app)
+                val isDegraded = hasStored &&
+                    SecureHubStore.loadRosterResult(app, migrateLegacyPlaintext = false) is SecureHubStore.RosterLoadResult.Degraded
+                synchronized(runtime.hubStorageLock) {
+                    if (activeQrLookupSeq == scanSeq) {
+                        activeQrLookupSeq = null
+                    }
+                    if (!recoveryGate.isCurrentRequest(scanSeq)) return@synchronized
+                    val existingRetained = recoveryGate.currentRetained()
+                    if (existingRetained != null) {
+                        presentRetainedRecoveryPrompt(existingRetained)
+                        return@synchronized
+                    }
+                    // If startup restoration completed while this scan was in flight, still queue confirmation
+                    // against the now-live hub instead of silently dropping the incoming intent.
+                    if (runtime.lifecycleGen != scanGen) {
+                        if (state.value.workspaceMode is WorkspaceMode.Live) {
+                            val _ = queueReplacementIfPaired(parsed, hasStoredHub = true, isDegraded = isDegraded)
+                        }
+                        return@synchronized
+                    }
+                    if (queueReplacementIfPaired(parsed, hasStoredHub = hasStored, isDegraded = isDegraded)) return@synchronized
+                    pairWithParsed(context = app, parsed = parsed, isAutoPair = false)
+                }
+            } finally {
+                val shouldCheckDeferred = synchronized(runtime.hubStorageLock) {
+                    if (activeQrLookupSeq == scanSeq) {
+                        activeQrLookupSeq = null
+                    }
+                    activeQrLookupSeq == null &&
+                        state.value.pendingPairLinkConfirmation == null &&
+                        recoveryGate.currentRetained() == null
+                }
+                if (shouldCheckDeferred) {
+                    resumeDeferredStartupRestoreIfIdle()
+                }
+            }
         }
     }
 
-    fun queueReplacementIfPaired(parsed: ParsedPairingInput, hasStoredHub: Boolean): Boolean =
+    fun queueReplacementIfPaired(
+        parsed: ParsedPairingInput,
+        hasStoredHub: Boolean,
+        isDegraded: Boolean = false,
+    ): Boolean =
         synchronized(runtime.hubStorageLock) {
             if (!hasStoredHub && state.value.workspaceMode !is WorkspaceMode.Live) return@synchronized false
-            if (pendingExternalPairing == null) {
+            if (pendingExternalPairing == null && recoveryGate.currentRetained() == null) {
                 pendingExternalPairing = parsed
+                pendingDegradedRosterReset = isDegraded
+                val epoch = ++pendingPromptEpoch
                 state.update {
                     it.copy(
                         pendingPairLinkConfirmation = parsed.url,
+                        pendingPairLinkResetsRoster = isDegraded,
+                        pendingPairLinkRetriesSave = false,
+                        pendingPairLinkPromptEpoch = epoch,
                         settingsOpen = true,
                         settingsSection = SettingsSection.Connection,
-                        pairingStatus = PairingStatus.Idle,
+                        pairingStatus = if (isDegraded) PairingStatus.Failed("secure_storage_unavailable") else PairingStatus.Idle,
                     )
                 }
             }
             true
         }
 
-    fun confirmPendingPairLink(context: Context) {
+    fun confirmPendingPairLink(
+        context: Context,
+        expectedPromptEpoch: Long? = null,
+        expectedDestructiveReset: Boolean = false,
+    ) {
+        val app = context.applicationContext
+        val recoveryToCommit: PairingRecoveryGate.PendingCredential?
+        val parsedToPair: ParsedPairingInput?
+        val allowDegradedRecovery: Boolean
+        val destructiveResetAuthorized: Boolean
         synchronized(runtime.hubStorageLock) {
-            val parsed = pendingExternalPairing ?: return
-            pairWithParsed(context.applicationContext, parsed, isAutoPair = false)
+            recoveryToCommit = recoveryGate.currentRetained()
+            parsedToPair = pendingExternalPairing
+            if (recoveryToCommit == null && parsedToPair == null) return
+            val needsReset = (recoveryToCommit?.resetsRoster == true) || pendingDegradedRosterReset
+            if (expectedPromptEpoch != null && expectedPromptEpoch != pendingPromptEpoch) {
+                return
+            }
+            destructiveResetAuthorized = PairingRecoveryGate.isResetAuthorized(
+                expectedPromptEpoch = expectedPromptEpoch,
+                currentPromptEpoch = pendingPromptEpoch,
+                expectedDestructiveReset = expectedDestructiveReset,
+            )
+            if (needsReset && !destructiveResetAuthorized) {
+                return
+            }
+            allowDegradedRecovery = pendingDegradedRosterReset && destructiveResetAuthorized
+        }
+        if (recoveryToCommit != null) {
+            retryPendingPersistenceRecovery(
+                app = app,
+                recovery = recoveryToCommit,
+                destructiveResetConfirmed = recoveryToCommit.resetsRoster && destructiveResetAuthorized,
+            )
+            return
+        }
+        val parsed = parsedToPair ?: return
+        pairWithParsed(app, parsed, isAutoPair = false, allowDegradedRecovery = allowDegradedRecovery)
+    }
+
+    private fun retryPendingPersistenceRecovery(
+        app: Context,
+        recovery: PairingRecoveryGate.PendingCredential,
+        destructiveResetConfirmed: Boolean,
+    ) {
+        // Resume persistence directly with the already-exchanged credential (never re-redeem a one-time code).
+        // Destructive full-roster reset ONLY executes when explicitly authorized by confirmPendingPairLink().
+        synchronized(runtime.hubStorageLock) {
+            if (!recoveryGate.canCommit(recovery)) return
+            val expectedGen = runtime.lifecycleGen
+            recoveryGate.nextRequestSeq()
+            val myRecoverySeq = ++recoveryAttemptSeq
+            activeRecoverySeq = myRecoverySeq
+            pairing.start(defaultScope) { attempt ->
+                try {
+                    val activation = withContext(Dispatchers.IO) {
+                        pairing.whileCurrent(attempt) {
+                            val decision = recoveryGate.commitRetained(
+                                expected = recovery,
+                                destructiveResetConfirmed = destructiveResetConfirmed,
+                                isStillCurrent = { runtime.lifecycleGen == expectedGen },
+                                checkDegraded = {
+                                    SecureHubStore.loadRosterResult(app, migrateLegacyPlaintext = false) is SecureHubStore.RosterLoadResult.Degraded
+                                },
+                                saveOrdinary = { hub -> SecureHubStore.saveWithOutcome(app, hub) },
+                                replaceDegraded = { hub -> SecureHubStore.replaceDegradedRosterWithSingleHubWithOutcome(app, hub) },
+                            )
+                            when (decision) {
+                                PairingRecoveryGate.CommitDecision.Ignored -> null
+                                is PairingRecoveryGate.CommitDecision.RequireResetConfirmation -> {
+                                    presentRetainedRecoveryPrompt(decision.credential)
+                                    null
+                                }
+                                PairingRecoveryGate.CommitDecision.TooManyRoutes -> {
+                                    dismissPendingPairLink(cancelRecoveryAttempt = false)
+                                    state.update {
+                                        it.copy(
+                                            autoPairingInProgress = false,
+                                            pairingStatus = PairingStatus.Failed("too_many_routes"),
+                                        )
+                                    }
+                                    null
+                                }
+                                is PairingRecoveryGate.CommitDecision.Failed -> {
+                                    presentRetainedRecoveryPrompt(decision.credential)
+                                    null
+                                }
+                                is PairingRecoveryGate.CommitDecision.Persisted -> {
+                                    dismissPendingPairLink(cancelRecoveryAttempt = false)
+                                    connectLiveHubLocked(
+                                        hubId = decision.credential.hub.hubId,
+                                        address = decision.credential.hub.address,
+                                        token = decision.credential.hub.token,
+                                        fingerprint = decision.credential.hub.fingerprint,
+                                        deviceId = decision.credential.hub.deviceId,
+                                        candidates = decision.credential.hub.candidates,
+                                        systemOrigins = decision.credential.hub.systemOrigins,
+                                        landOnAssistant = decision.credential.isAutoPair,
+                                    )
+                                }
+                            }
+                        }
+                    } ?: return@start
+                    onFinalizeCancelVoice(activation.previousResources.voiceCutoffToken)
+                    activation.previousResources.demoHub?.close()
+                    activation.previousResources.liveConnection?.close()
+                    portPreviewCoordinator?.closeAsync(activation.previousResources.portOpener)
+                    activateLiveConnectionIfCurrent(activation)
+                } finally {
+                    synchronized(runtime.hubStorageLock) {
+                        if (activeRecoverySeq == myRecoverySeq) {
+                            activeRecoverySeq = null
+                        }
+                    }
+                }
+            }
         }
     }
 
-    fun dismissPendingPairLink() {
+    fun dismissPendingPairLink(
+        cancelRecoveryAttempt: Boolean = true,
+        resumeDeferredStartupRestore: Boolean = true,
+        clearDeferredStartupRestore: Boolean = false,
+        expectedPromptEpoch: Long? = null,
+    ) {
+        val shouldResumeIdle: Boolean
         synchronized(runtime.hubStorageLock) {
+            if (expectedPromptEpoch != null && expectedPromptEpoch != pendingPromptEpoch) {
+                return
+            }
             pendingExternalPairing = null
-            state.update { it.copy(pendingPairLinkConfirmation = null) }
+            pendingDegradedRosterReset = false
+            recoveryGate.clearRetained()
+            if (cancelRecoveryAttempt && activeRecoverySeq != null) {
+                activeRecoverySeq = null
+                pairing.cancel()
+            }
+            val epoch = ++pendingPromptEpoch
+            val shouldClearFailure = cancelRecoveryAttempt && resumeDeferredStartupRestore
+            state.update {
+                it.copy(
+                    pendingPairLinkConfirmation = null,
+                    pendingPairLinkResetsRoster = false,
+                    pendingPairLinkRetriesSave = false,
+                    pendingPairLinkPromptEpoch = epoch,
+                    pairingStatus = if (shouldClearFailure && it.pairingStatus is PairingStatus.Failed) {
+                        PairingStatus.Idle
+                    } else {
+                        it.pairingStatus
+                    },
+                )
+            }
+            if (!resumeDeferredStartupRestore && clearDeferredStartupRestore) {
+                deferredStartupRestoreContext = null
+                deferredRestorePendingAfterPairing = false
+            }
+            shouldResumeIdle = resumeDeferredStartupRestore && cancelRecoveryAttempt
         }
+        if (shouldResumeIdle) {
+            resumeDeferredStartupRestoreIfIdle(allowWhileSettingsOpen = true)
+        }
+    }
+
+    private fun startParsedOrRetainedPairingLocked(app: Context, parsed: ParsedPairingInput) {
+        val reqKey = pairingRequestKey(parsed)
+        val retainedMatch = recoveryGate.matchingRetained(reqKey)
+        if (retainedMatch != null) {
+            if (retainedMatch.resetsRoster) {
+                // Never bypass explicit "Reset all & connect" confirmation via the ordinary Connect button.
+                presentRetainedRecoveryPrompt(retainedMatch)
+            } else {
+                retryPendingPersistenceRecovery(app, retainedMatch, destructiveResetConfirmed = false)
+            }
+            return
+        }
+        pairWithParsed(context = app, parsed = parsed, isAutoPair = false)
     }
 
     fun pairFromInputs(
@@ -1403,21 +1773,25 @@ internal class SpatialConnectionCoordinator(
             state.update { it.copy(pairingStatus = PairingStatus.Failed("invalid_input")) }
             return
         }
-        pairWithParsed(context = app, parsed = parsed, isAutoPair = false)
+        synchronized(runtime.hubStorageLock) {
+            startParsedOrRetainedPairingLocked(app, parsed)
+        }
     }
 
     private fun pairWithParsed(
         context: Context,
         parsed: ParsedPairingInput,
         isAutoPair: Boolean,
+        allowDegradedRecovery: Boolean = false,
     ) {
-        startPairing(context, isAutoPair, passwordLogin = false) { parsed }
+        startPairing(context, isAutoPair, passwordLogin = false, allowDegradedRecovery = allowDegradedRecovery) { parsed }
     }
 
     private fun startPairing(
         context: Context,
         isAutoPair: Boolean,
         passwordLogin: Boolean,
+        allowDegradedRecovery: Boolean = false,
         resolveInput: suspend () -> ParsedPairingInput,
     ) {
         val stage = when {
@@ -1426,7 +1800,8 @@ internal class SpatialConnectionCoordinator(
             else -> "probe"
         }
         synchronized(runtime.hubStorageLock) {
-            dismissPendingPairLink()
+            recoveryGate.nextRequestSeq()
+            dismissPendingPairLink(resumeDeferredStartupRestore = false, clearDeferredStartupRestore = false)
             pairing.start(defaultScope) { attempt ->
                 pairing.whileCurrent(attempt) {
                     state.update {
@@ -1441,7 +1816,7 @@ internal class SpatialConnectionCoordinator(
                 try {
                     val parsed = resolveInput()
                     currentCoroutineContext().ensureActive()
-                    completePairingWithParsed(context, parsed, attempt, isAutoPair)
+                    completePairingWithParsed(context, parsed, attempt, isAutoPair, allowDegradedRecovery)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -1458,6 +1833,29 @@ internal class SpatialConnectionCoordinator(
                     pairing.whileCurrent(attempt) {
                         state.update { it.copy(autoPairingInProgress = false) }
                     }
+                    // Always re-evaluate deferred startup restoration after PairingJobs clears current,
+                    // eliminating the lost-wakeup window when Settings closes during finalization.
+                    defaultScope.launch(Dispatchers.IO) {
+                        attempt.join()
+                        val allowOpenSettings = synchronized(runtime.hubStorageLock) {
+                            val userEditingPairing = state.value.settingsOpen &&
+                                state.value.settingsSection == SettingsSection.Connection &&
+                                (state.value.pairingLinkInput.isNotBlank() || state.value.pairingTokenInput.isNotBlank())
+                            val shouldEvaluate = deferredRestorePendingAfterPairing &&
+                                (!state.value.settingsOpen || deferredRestorePendingAfterDismiss) &&
+                                !userEditingPairing &&
+                                state.value.workspaceMode is WorkspaceMode.Unpaired &&
+                                runtime.activeLiveConnection == null &&
+                                runtime.activeDemoHub == null &&
+                                state.value.pendingPairLinkConfirmation == null &&
+                                recoveryGate.currentRetained() == null &&
+                                activeQrLookupSeq == null
+                            if (shouldEvaluate) deferredRestorePendingAfterDismiss else null
+                        }
+                        if (allowOpenSettings != null) {
+                            resumeDeferredStartupRestoreIfIdle(allowWhileSettingsOpen = allowOpenSettings)
+                        }
+                    }
                 }
             }
         }
@@ -1468,11 +1866,12 @@ internal class SpatialConnectionCoordinator(
         parsed: ParsedPairingInput,
         attempt: Job,
         isAutoPair: Boolean,
+        allowDegradedRecovery: Boolean = false,
     ) {
         val isLoopbackInitiated = PairingInputParser.isLoopbackPairing(parsed)
         val paired = pairThroughWay(parsed, attempt)
         val activation = pairing.whileCurrent(attempt) {
-            val allowedUrls = SpatialHubEndpoints.pairedHubUrls(paired, SecureHubStore.load(context), isLoopbackInitiated)
+            val allowedUrls = SpatialHubEndpoints.pairedHubUrls(paired, SecureHubStore.loadNonMigrating(context), isLoopbackInitiated)
             if (allowedUrls.isEmpty()) {
                 state.update {
                     it.copy(
@@ -1484,7 +1883,16 @@ internal class SpatialConnectionCoordinator(
             }
             val primaryAddress = allowedUrls.first()
             val filteredCandidates = allowedUrls.drop(1)
-            val persisted = persistPairedHub(
+            val candidateHub = SecureHubStore.StoredHub(
+                hubId = paired.hubId,
+                address = primaryAddress,
+                token = paired.token,
+                fingerprint = paired.fingerprint,
+                deviceId = paired.deviceId,
+                candidates = filteredCandidates,
+                systemOrigins = paired.systemOrigins,
+            )
+            var saveOutcome = persistPairedHubWithOutcome(
                 context = context,
                 hubId = paired.hubId,
                 address = primaryAddress,
@@ -1494,14 +1902,35 @@ internal class SpatialConnectionCoordinator(
                 candidates = filteredCandidates,
                 systemOrigins = paired.systemOrigins,
             )
-            if (!persisted) {
+            if (saveOutcome is SecureHubStore.SaveOutcome.TooManyRoutes) {
                 state.update {
                     it.copy(
                         autoPairingInProgress = false,
-                        pairingStatus = PairingStatus.Failed("secure_storage_unavailable"),
+                        pairingStatus = PairingStatus.Failed("too_many_routes"),
                     )
                 }
                 return@whileCurrent null
+            }
+            if (saveOutcome !is SecureHubStore.SaveOutcome.Saved) {
+                val isDegraded = SecureHubStore.loadRosterResult(context, migrateLegacyPlaintext = false) is SecureHubStore.RosterLoadResult.Degraded
+                if (isDegraded && allowDegradedRecovery) {
+                    if (SecureHubStore.replaceDegradedRosterWithSingleHub(context, candidateHub)) {
+                        saveOutcome = SecureHubStore.SaveOutcome.Saved
+                    }
+                }
+                if (saveOutcome !is SecureHubStore.SaveOutcome.Saved) {
+                    val resetsRoster = SecureHubStore.loadRosterResult(context, migrateLegacyPlaintext = false) is SecureHubStore.RosterLoadResult.Degraded
+                    val credential = PairingRecoveryGate.PendingCredential(
+                        hub = candidateHub,
+                        url = parsed.url,
+                        requestKey = pairingRequestKey(parsed),
+                        isAutoPair = isAutoPair,
+                        resetsRoster = resetsRoster,
+                    )
+                    recoveryGate.retain(credential)
+                    presentRetainedRecoveryPrompt(credential)
+                    return@whileCurrent null
+                }
             }
             connectLiveHubLocked(
                 hubId = paired.hubId,
@@ -1568,11 +1997,22 @@ internal class SpatialConnectionCoordinator(
     fun disconnectHub(context: Context) {
         val app = context.applicationContext
         runtime.appContext = app
+        var previousResources: TeardownResources? = null
+        var ticket: DisconnectPersistenceCoalescer.Ticket? = null
         var previousHubId: String? = null
-        val previousResources = synchronized(runtime.hubStorageLock) {
-            previousHubId = runtime.activeHubId
-            val resources = teardownActiveHubLocked(cancelPairing = true)
-            clearPersistedHub(app)
+        synchronized(runtime.hubStorageLock) {
+            val activeId = runtime.activeHubId
+            val isUnpaired = state.value.workspaceMode is WorkspaceMode.Unpaired
+            val nextTicket = disconnectCoalescer.beginOrCoalesce(
+                activeHubId = activeId,
+                isUnpaired = isUnpaired,
+                nextGeneration = {
+                    previousResources = teardownActiveHubLocked(cancelPairing = true)
+                    runtime.lifecycleGen
+                },
+            ) ?: return
+            previousHubId = activeId
+            ticket = nextTicket
             state.update {
                 SpatialUiState(
                     selectedLanguageTag = it.selectedLanguageTag,
@@ -1588,6 +2028,7 @@ internal class SpatialConnectionCoordinator(
                     customDeskPresets = emptyList(),
                     activeCustomDeskPresetId = null,
                     workspaceMode = WorkspaceMode.Unpaired,
+                    pairingStatus = PairingStatus.Idle,
                     swarmBoard = SpatialSwarmBoardState(hubGeneration = runtime.lifecycleGen),
                     machineTelemetry = SpatialMachineTelemetryState(hubGeneration = runtime.lifecycleGen),
                     machineManagement = SpatialMachineManagementState(hubGeneration = runtime.lifecycleGen),
@@ -1601,14 +2042,32 @@ internal class SpatialConnectionCoordinator(
                     assistantGovernance = SpatialAssistantGovernanceState(hubGeneration = runtime.lifecycleGen),
                 )
             }
-            resources
         }
-        onFinalizeCancelVoice(previousResources.voiceCutoffToken)
-        previousResources.demoHub?.close()
-        previousResources.liveConnection?.close()
-        portPreviewCoordinator?.closeAsync(previousResources.portOpener)
+        val activeTicket = ticket ?: return
+        defaultScope.launch(Dispatchers.IO) {
+            val shouldProbe = synchronized(runtime.hubStorageLock) {
+                if (!disconnectCoalescer.shouldExecute(activeTicket)) {
+                    return@synchronized false
+                }
+                val cleared = clearPersistedHub(app, activeTicket.hubId)
+                disconnectCoalescer.finish(activeTicket)
+                val sameGen = runtime.lifecycleGen == activeTicket.probeGeneration
+                if (!cleared && sameGen) {
+                    state.update { it.copy(pairingStatus = PairingStatus.Failed("secure_storage_unavailable")) }
+                }
+                sameGen
+            }
+            if (shouldProbe) {
+                probeLocalMacHub(expectedGeneration = activeTicket.probeGeneration, requireUnpaired = true)
+            }
+        }
+        previousResources?.let { resources ->
+            onFinalizeCancelVoice(resources.voiceCutoffToken)
+            resources.demoHub?.close()
+            resources.liveConnection?.close()
+            portPreviewCoordinator?.closeAsync(resources.portOpener)
+        }
         previousHubId?.let { sshTunnel.ways.close(it) }
-        probeLocalMacHub()
     }
 
     private fun connectLiveHubLocked(
@@ -1633,6 +2092,10 @@ internal class SpatialConnectionCoordinator(
             preservedPhotoIds = composerRecovery?.preservedPhotoIds ?: emptySet(),
             suppressComposerReset = composerRecovery != null,
         )
+        disconnectCoalescer.invalidateForLiveReconnect(hubId)
+        deferredStartupRestoreContext = null
+        deferredRestorePendingAfterPairing = false
+        deferredRestorePendingAfterDismiss = false
         val hubGen = runtime.lifecycleGen
         val childScope = runtime.createHubCoroutineScopeLocked(defaultScope)
         val hubScope = HubScope(hubId, UUID.randomUUID().toString())
@@ -2676,6 +3139,15 @@ internal class SpatialConnectionCoordinator(
         suppressComposerReset: Boolean = false,
     ): TeardownResources {
         pendingExternalPairing = null
+        pendingDegradedRosterReset = false
+        deferredStartupRestoreContext = null
+        deferredRestorePendingAfterPairing = false
+        deferredRestorePendingAfterDismiss = false
+        if (cancelPairing) {
+            cancelDeferredColdStartVoice()
+        }
+        recoveryGate.clearRetained()
+        activeRecoverySeq = null
         runtime.lifecycleGen += 1
         connectionStateCollectorSeq += 1L
         runtime.activeDemoSessionGens = emptySet()
@@ -2888,7 +3360,7 @@ internal class SpatialConnectionCoordinator(
         }
     }
 
-    private fun persistPairedHub(
+    private fun persistPairedHubWithOutcome(
         context: Context,
         hubId: String,
         address: String,
@@ -2897,7 +3369,7 @@ internal class SpatialConnectionCoordinator(
         deviceId: String?,
         candidates: List<String> = emptyList(),
         systemOrigins: Set<String> = emptySet(),
-    ): Boolean = SecureHubStore.save(
+    ): SecureHubStore.SaveOutcome = SecureHubStore.saveWithOutcome(
         context,
         SecureHubStore.StoredHub(
             hubId = hubId,
@@ -2910,8 +3382,171 @@ internal class SpatialConnectionCoordinator(
         ),
     )
 
-    private fun clearPersistedHub(context: Context) {
-        SecureHubStore.clear(context)
+    private fun clearPersistedHub(context: Context, hubId: String?): Boolean {
+        return SecureHubStore.clearHub(context, hubId)
+    }
+
+    fun cancelDeferredColdStartVoice() {
+        synchronized(runtime.hubStorageLock) {
+            deferredColdStartVoiceEpoch++
+            deferredColdStartVoiceContext = null
+            deferredColdStartVoiceHandler = null
+        }
+    }
+
+    fun resumeDeferredStartupRestoreIfIdle(allowWhileSettingsOpen: Boolean = false) {
+        val reserved: Triple<Context, Long, Long>? = synchronized(runtime.hubStorageLock) {
+            if (runtime.activeLiveConnection != null ||
+                runtime.activeDemoHub != null ||
+                state.value.workspaceMode !is WorkspaceMode.Unpaired ||
+                state.value.pendingPairLinkConfirmation != null ||
+                recoveryGate.currentRetained() != null ||
+                activeQrLookupSeq != null
+            ) {
+                return@synchronized null
+            }
+            if (pairing.hasAttempt || activeStartupRestoreSeq >= 0L) {
+                deferredRestorePendingAfterPairing = true
+                if (allowWhileSettingsOpen) {
+                    deferredRestorePendingAfterDismiss = true
+                }
+                return@synchronized null
+            }
+            val ctx = deferredStartupRestoreContext ?: return@synchronized null
+            deferredStartupRestoreContext = null
+            deferredRestorePendingAfterPairing = false
+            deferredRestorePendingAfterDismiss = false
+            val seq = recoveryGate.nextRequestSeq()
+            activeStartupRestoreSeq = seq
+            Triple(ctx, runtime.lifecycleGen, seq)
+        }
+        if (reserved != null) {
+            restoreSavedHubIfPresentAsync(
+                context = reserved.first,
+                preReserved = reserved.second to reserved.third,
+                allowWhileSettingsOpen = allowWhileSettingsOpen,
+            )
+        }
+    }
+
+    fun deferColdStartVoiceIfRestoring(
+        context: Context,
+        onResume: (Context, () -> Boolean) -> Unit,
+    ): Boolean =
+        synchronized(runtime.hubStorageLock) {
+            if (activeStartupRestoreSeq < 0L) return@synchronized false
+            deferredColdStartVoiceEpoch++
+            deferredColdStartVoiceContext = context.applicationContext
+            deferredColdStartVoiceHandler = onResume
+            true
+        }
+
+    fun restoreSavedHubIfPresentAsync(
+        context: Context,
+        preReserved: Pair<Long, Long>? = null,
+        allowWhileSettingsOpen: Boolean = true,
+        onNotRestored: (() -> Unit)? = null,
+    ) {
+        val app = context.applicationContext
+        val (expectedGen, restoreSeq) = preReserved ?: synchronized(runtime.hubStorageLock) {
+            val seq = recoveryGate.nextRequestSeq()
+            activeStartupRestoreSeq = seq
+            runtime.lifecycleGen to seq
+        }
+        defaultScope.launch(Dispatchers.IO) {
+            try {
+                val stored = SecureHubStore.load(app)
+                var shouldInvokeNotRestored = false
+                var resumePendingCloseAllowSettings: Boolean? = null
+                val activation = synchronized(runtime.hubStorageLock) {
+                    if (activeStartupRestoreSeq == restoreSeq) {
+                        activeStartupRestoreSeq = -1L
+                    }
+                    val supersededByRequest = !recoveryGate.isCurrentRequest(restoreSeq)
+                    val preemptedByPrompt = pendingExternalPairing != null || recoveryGate.currentRetained() != null
+                    val blockedBySettings = state.value.settingsOpen && !allowWhileSettingsOpen
+                    val userEditingPairing = state.value.settingsOpen &&
+                        state.value.settingsSection == SettingsSection.Connection &&
+                        (state.value.pairingLinkInput.isNotBlank() || state.value.pairingTokenInput.isNotBlank())
+                    if (runtime.lifecycleGen != expectedGen ||
+                        supersededByRequest ||
+                        preemptedByPrompt ||
+                        blockedBySettings ||
+                        userEditingPairing ||
+                        runtime.activeLiveConnection != null ||
+                        runtime.activeDemoHub != null ||
+                        pairing.hasAttempt
+                    ) {
+                        if ((supersededByRequest || preemptedByPrompt || blockedBySettings || userEditingPairing) &&
+                            stored != null &&
+                            runtime.activeLiveConnection == null &&
+                            runtime.activeDemoHub == null &&
+                            state.value.workspaceMode is WorkspaceMode.Unpaired
+                        ) {
+                            deferredStartupRestoreContext = app
+                            val shouldResumePendingClose = deferredRestorePendingAfterPairing &&
+                                (!state.value.settingsOpen || deferredRestorePendingAfterDismiss) &&
+                                !userEditingPairing &&
+                                !preemptedByPrompt &&
+                                activeQrLookupSeq == null &&
+                                !pairing.hasAttempt
+                            if (shouldResumePendingClose) {
+                                resumePendingCloseAllowSettings = deferredRestorePendingAfterDismiss
+                            }
+                        }
+                        null
+                    } else if (stored == null) {
+                        deferredStartupRestoreContext = null
+                        deferredRestorePendingAfterPairing = false
+                        shouldInvokeNotRestored = true
+                        null
+                    } else {
+                        deferredStartupRestoreContext = null
+                        deferredRestorePendingAfterPairing = false
+                        connectLiveHubLocked(
+                            hubId = stored.hubId,
+                            address = stored.address,
+                            token = stored.token,
+                            fingerprint = stored.fingerprint,
+                            deviceId = stored.deviceId,
+                            candidates = stored.candidates,
+                            systemOrigins = stored.systemOrigins,
+                        )
+                    }
+                }
+                if (activation != null) {
+                    onFinalizeCancelVoice(activation.previousResources.voiceCutoffToken)
+                    activation.previousResources.demoHub?.close()
+                    activation.previousResources.liveConnection?.close()
+                    portPreviewCoordinator?.closeAsync(activation.previousResources.portOpener)
+                    activateLiveConnectionIfCurrent(activation)
+                } else if (resumePendingCloseAllowSettings != null) {
+                    resumeDeferredStartupRestoreIfIdle(allowWhileSettingsOpen = resumePendingCloseAllowSettings == true)
+                } else if (shouldInvokeNotRestored) {
+                    onNotRestored?.invoke()
+                }
+            } finally {
+                val voiceResume: Triple<Context, (Context, () -> Boolean) -> Unit, Long>? = synchronized(runtime.hubStorageLock) {
+                    if (activeStartupRestoreSeq == restoreSeq) {
+                        activeStartupRestoreSeq = -1L
+                    }
+                    if (activeStartupRestoreSeq < 0L) {
+                        val ctx = deferredColdStartVoiceContext
+                        val handler = deferredColdStartVoiceHandler
+                        val epoch = deferredColdStartVoiceEpoch
+                        deferredColdStartVoiceContext = null
+                        deferredColdStartVoiceHandler = null
+                        if (ctx != null && handler != null) Triple(ctx, handler, epoch) else null
+                    } else {
+                        null
+                    }
+                }
+                voiceResume?.let { (ctx, handler, capturedEpoch) ->
+                    // Validate epoch strictly inside the dictation-ownership critical section.
+                    handler(ctx) { capturedEpoch == deferredColdStartVoiceEpoch }
+                }
+            }
+        }
     }
 
     fun restoreSavedHubIfPresent(context: Context): Boolean {

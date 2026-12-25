@@ -232,7 +232,8 @@ type app struct {
 	tensionBrief tensionBriefState
 	// recallIndex is the bounded value-free hot projection backing memory.recall.
 	// It is rebuilt after Publish and swapped atomically; nil before the first build.
-	recallIndex atomic.Pointer[memsrc.RecallIndex]
+	recallIndex   atomic.Pointer[memsrc.RecallIndex]
+	recallDerived atomic.Pointer[recallSnapshotDerived]
 	// recallSessMu guards recallSess (per-session anti-repeat / tool-error budget).
 	recallSessMu sync.Mutex
 	recallSess   map[string]*recallSessionState

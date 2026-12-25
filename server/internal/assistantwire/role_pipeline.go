@@ -219,7 +219,20 @@ type RolePipelineReceipt struct {
 	ReworkToStage *int `json:"rework_to_stage,omitempty"`
 	// SeatRole: the parallel verification seat this receipt belongs to, when it is not sent from the seat's session.
 	SeatRole CollaborationRoleSlug `json:"seat_role,omitempty"`
+	// NotStarted: why the manager could not start the stage at all. Never read from a request.
+	NotStarted string `json:"-"`
 }
+
+// RolePipelineNoReadonlyAgent says that no Agent on the computer that enforces read-only could start the stage.
+const RolePipelineNoReadonlyAgent = "no_readonly_agent"
+
+// NoReadonlyAgentError is the refusal of read-only work that was tried on every Agent of its computer.
+type NoReadonlyAgentError struct {
+	Refusal error `json:"-"`
+}
+
+func (e *NoReadonlyAgentError) Error() string { return e.Refusal.Error() }
+func (e *NoReadonlyAgentError) Unwrap() error { return e.Refusal }
 
 // RolePipelineAttempt is one receipt and what the manager decided about it.
 type RolePipelineAttempt struct {
@@ -235,7 +248,9 @@ type RolePipelineAttempt struct {
 	Findings        []string              `json:"findings,omitempty"`
 	Accepted        bool                  `json:"accepted"`
 	Reason          string                `json:"reason,omitempty"`
-	At              time.Time             `json:"at"`
+	// NotStarted: why the manager could not start the stage at all (RolePipelineNoReadonlyAgent), on a blocked one.
+	NotStarted string    `json:"not_started,omitempty"`
+	At         time.Time `json:"at"`
 }
 
 // RolePipelineRework is one bounded round back to a prior stage, carrying the review's findings and the evidence
@@ -466,6 +481,10 @@ type RolePipelineStageSession struct {
 	ReadOnly bool      `json:"readonly,omitempty"`
 	Worktree bool      `json:"worktree,omitempty"`
 	At       time.Time `json:"at"`
+	// InsteadOf names the role's Agent that cannot enforce read-only on this computer, and Used the one that ran the
+	// stage in its place; both are empty when the role's own choice ran.
+	InsteadOf string `json:"instead_of,omitempty"`
+	Used      string `json:"used,omitempty"`
 }
 
 // RolePipelinePlanSpec is a planned task's request for a pipeline, from task_plan or the plan card's edit. Stages

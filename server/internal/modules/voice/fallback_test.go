@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -347,12 +348,149 @@ func TestUnsupportedActionIsHandedOverOnce(t *testing.T) {
 	}
 }
 
+// retried has the model make one call of tool, once the user typed one line, and make it again by itself when it is told
+// how that went; it returns what it was told each time.
+func retried(t *testing.T, hub *fakeHub, start map[string]any, tool, args string) (first, second string, a *app, up *fakeUpstream) {
+	t.Helper()
+	setVar(t, &gateWait, 200*time.Millisecond)
+	up = scriptedUpstream(t, func(u *fakeUpstream, c *websocket.Conn, from, text string) {
+		switch {
+		case from == "" && strings.HasPrefix(text, "再"):
+			tellCall(u, c, "d3", "call-d3", tool, args, "bare")
+		case from == "":
+			tellCall(u, c, "d1", "call-d1", tool, args, "bare")
+		case from == "d1":
+			tellCall(u, c, "d2", "call-d2", tool, args, "bare")
+		}
+	})
+	a = dialApp(t, testPlugin(t, toolProvider(up), hub.server(t)), start)
+	a.until(ofType("ready"))
+	a.send(map[string]any{"type": "text", "text": "跑一下测试"})
+	return content(up.nextMatch(on("d1"))), content(up.nextMatch(on("d2"))), a, up
+}
+
+const agentCall = `{"machine_id":"m","session_id":"a1","text":"跑一下测试"}`
+
+// A protocol 1 send_to_agent whose answer was lost may have been typed: the model does not send it again by itself, the
+// user's new words do. One the hub refused was not sent, and may be tried again at once.
+func TestSendToAgentInDoubtIsNotRetried(t *testing.T) {
+	unprompted := prompts.RenderVoiceRefused(prompts.VoiceRefused{Lang: "zh-Hans", Code: "unprompted", Task: "跑一下测试", Agent: true})
+	for name, lose := range map[string]func(*fakeHub){
+		"connection dropped": func(h *fakeHub) { h.cut = true },
+		"gateway gave up":    func(h *fakeHub) { h.onSend = func(sentMsg) (int, string) { return http.StatusGatewayTimeout, "" } },
+	} {
+		t.Run(name, func(t *testing.T) {
+			hub := agentHub(t)
+			var asked atomic.Int32
+			lose(hub)
+			if answer := hub.onSend; answer != nil {
+				hub.onSend = func(m sentMsg) (int, string) { asked.Add(1); return answer(m) }
+			}
+			tries := func() int { return max(int(asked.Load()), len(hub.messages())) }
+			first, second, a, up := retried(t, hub, map[string]any{"type": "start"}, "send_to_agent", agentCall)
+			if !strings.Contains(first, "不确定有没有发到") || second != unprompted {
+				t.Errorf("told %q, then of the model's own retry %q", first, second)
+			}
+			if n := tries(); n != 1 {
+				t.Fatalf("a send in doubt was made %d times", n)
+			}
+			a.send(map[string]any{"type": "text", "text": "再发一次"})
+			up.nextMatch(on("d3"))
+			if n := tries(); n != 2 {
+				t.Fatalf("the user's new words sent it %d times in all, want 2", n)
+			}
+		})
+	}
+	t.Run("refused by the hub", func(t *testing.T) {
+		hub := agentHub(t)
+		var asked atomic.Int32
+		hub.onSend = func(sentMsg) (int, string) {
+			if asked.Add(1) == 1 {
+				return http.StatusConflict, `{"error":"the agent is busy"}`
+			}
+			return 0, ""
+		}
+		first, second, _, _ := retried(t, hub, map[string]any{"type": "start"}, "send_to_agent", agentCall)
+		if strings.Contains(first, "不确定") || second != prompts.RenderVoiceToolResult(prompts.VoiceToolResult{Lang: "zh-Hans", Tool: "send_to_agent"}) {
+			t.Errorf("told %q, then %q", first, second)
+		}
+		if n := len(hub.messages()); n != 1 {
+			t.Fatalf("a send that did not get there was tried again %d times, want 1", n)
+		}
+	})
+}
+
+// The gate turned off lets a handover go without the user's words, but not one in doubt: the model does not make it
+// again by itself, and the log says why. With nothing in doubt the gate stays off: the next one goes at once.
+func TestGateOffHoldsAHandoverInDoubt(t *testing.T) {
+	off := boundStart("a1", map[string]any{"speech_gate": false})
+	const task = `{"task":"跑一下测试"}`
+	t.Run("in doubt", func(t *testing.T) {
+		hub := agentHub(t)
+		hub.cut = true
+		first, second, a, _ := retried(t, hub, off, "delegate_task", task)
+		if !strings.Contains(first, "不确定有没有发到") || !strings.Contains(second, unpromptedWords) {
+			t.Errorf("told %q, then of the model's own retry %q", first, second)
+		}
+		if n := len(hub.messages()); n != 1 {
+			t.Fatalf("a handover in doubt was sent %d times with the gate off", n)
+		}
+		a.send(map[string]any{"type": "text", "text": "再发一次"})
+		hub.waitSent(2)
+	})
+	t.Run("not in doubt", func(t *testing.T) {
+		hub := agentHub(t)
+		if _, second, _, _ := retried(t, hub, off, "delegate_task", task); strings.Contains(second, unpromptedWords) {
+			t.Errorf("told of the second: %q", second)
+		}
+		hub.waitSent(2)
+	})
+}
+
+// A reconnect whose service refuses the tools empties the session's tools while a search in flight is being answered:
+// what is said next goes by the tools as they were read once, never by an index into a list read again. The tools here
+// are so many that finding the one that hands over takes a while, and the reconnect lands inside it.
+func TestToolsGoneWhileAMissIsAnswered(t *testing.T) {
+	many := make([]string, 1<<20, 1<<20+1)
+	for i := range many {
+		many[i] = "ask_nobody_" // as long as ask_persona, so each is compared whole
+	}
+	setVar(t, &toolNames, append(many, "ask_persona"))
+	during := 0
+	for round := 0; round < 200 && during < 3; round++ {
+		c := &conversation{p: &Provider{ID: "rt", Dialect: DialectLive}, version: 1, ctx: t.Context(), misses: 2, missAt: time.Now()}
+		began, ended := make(chan struct{}), make(chan any, 1)
+		var out string
+		go func() {
+			defer func() { ended <- recover() }()
+			close(began)
+			out = c.toolOutput(event{name: "search_knowledge", args: `{"query":"x"}`})
+		}()
+		<-began
+		for range round % 20 * 100 { // a little later each round, from at once on
+			runtime.Gosched()
+		}
+		c.toolless.Store(true)
+		inside := len(ended) == 0
+		if p := <-ended; p != nil {
+			t.Fatalf("round %d: the tools went while the miss was answered: panic: %v", round, p)
+		}
+		if inside && strings.Contains(out, "ask_persona") {
+			during++ // it had read the tools before they went, and answered after
+		}
+	}
+	if during < 3 {
+		t.Fatalf("the tools went during the answer only %d times: this shows nothing", during)
+	}
+}
+
 // What the model is told to do next (voice/missed), whole.
 func TestMissedPrompt(t *testing.T) {
 	for name, d := range map[string]prompts.VoiceMissed{
 		"first":       {Hand: "delegate_task"},
 		"last":        {Hand: "delegate_task", Last: true},
 		"skipped":     {Hand: "delegate_task", Skipped: true},
+		"result":      {Hand: "delegate_task", Result: "Nothing found in the knowledge base."},
 		"unsupported": {Hand: "ask_persona", Unsupported: "phone_music_play"},
 	} {
 		golden(t, "missed."+name, prompts.RenderVoiceMissed(d))
