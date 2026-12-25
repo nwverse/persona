@@ -1394,8 +1394,7 @@ function BoundedPersonalAgents({ reg, hover, activeKey, go }: { reg: RegFn; hove
   const onMenu = useCallback((s: AgentSession, el: HTMLElement) => setRowMenu({ s, el }), []);
   const page = useSyncExternalStore(personalSessions.subscribe, personalSessions.getSnapshot, personalSessions.getSnapshot);
   const going = useGoingIds();
-  const visibleRows = useMemo(() => (page.loaded ? page.rows.filter((s) => !going.has(s.id)) : []), [page.loaded, page.rows, going]);
-  const hasRow = useCallback((key: string) => visibleRows.some((s) => agentRowOpen(s, key)), [visibleRows]);
+  const hasRow = useCallback((key: string) => page.loaded && page.rows.some((s) => !going.has(s.id) && agentRowOpen(s, key)), [page.loaded, page.rows, going]);
   const hasRowRef = useRef(hasRow);
   hasRowRef.current = hasRow;
   const registerFallback = locateCtx.registerFallback;
@@ -1404,7 +1403,7 @@ function BoundedPersonalAgents({ reg, hover, activeKey, go }: { reg: RegFn; hove
   const locatingBot = Boolean(locateBotKey && hasRow(locateBotKey));
   const [folded, toggle] = useFolded("personal-agents", false, { holds: activeKey.startsWith("a:") || locatingBot });
   const accounts = useAccountGroups();
-  if (!page.loaded || !visibleRows.length) return null;
+  if (!page.loaded || !page.rows.some((s) => !going.has(s.id))) return null;
   const isOpen = (s: AgentSession) => agentRowOpen(s, locateBotKey ?? activeKey);
   return <Section top title={t("sidebar.personal_agents")} folded={folded} onToggle={toggle} right={<GroupCount n={page.total} label={t("sidebar.agent_count", { count: page.total })} />}>
     {!folded && <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark} isOpen={isOpen} locating={locatingBot}
