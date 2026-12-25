@@ -31,7 +31,7 @@ export function BotRow({ s, open = false, ring }: { s: AgentSession; open?: bool
       {/* the row's end stands beside the name, so the line under it has the row's whole width */}
       <span className="flex min-w-0 flex-1 flex-col">
         <span className="flex min-w-0 items-center gap-2">
-          <span className={cx("min-w-0 flex-1 truncate text-meta text-ink", (open || state === "needs_you") && "font-medium")}>{s.title || t("lib-format.untitled_session")}</span>
+          <span className={cx("min-w-0 flex-1 truncate text-meta", state === "unavailable" && !open ? "text-ink-3" : "text-ink", (open || state === "needs_you") && "font-medium")}>{s.title || t("lib-format.untitled_session")}</span>
           {needs > 0
             ? <span className={cx("shrink-0", !open && "transition-[margin] duration-150 group-hover/row:mr-5 motion-reduce:transition-none")}><NeedsCount n={needs} /></span>
             : s.rankTimeMs > 0 && Number.isFinite(active.getTime()) && <When at={active.toISOString()} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3", !open && "group-hover/row:invisible")} />}

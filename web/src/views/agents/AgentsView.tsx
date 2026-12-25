@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AgentAvatar, type AvatarSession } from "./AgentAvatar";
 import { arrangeSessions, togglePin, updateAgentPrefs, useAgentPrefs, pendingOutgoing, providerLabel, useAgentList, type AgentMessage, type Outgoing } from "../../lib/agents";
-import { fetchMessages, pageRows, personalAgentDraftKey, fetchAgentOutbox, markRead, mergeMessages, onAgentsChanged, sendMessage, setLocalRead, type SaidBlock, type WorkStep } from "../../lib/agent-more";
+import { fetchMessages, pageRows, personalAgentDraftKey, fetchAgentOutbox, markRead, mergeMessages, onAgentsChanged, sendMessage, setLocalRead, type PageRow, type SaidBlock, type WorkStep } from "../../lib/agent-more";
 import { agentRoute, takeDraftAlong } from "../../lib/agent-bot";
 import {
   applyPersonalOutbox,
@@ -334,14 +334,14 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
 
   const shown = pendingOutgoing(out, messages ?? []);
   const rows = useMemo(() => pageRows(messages ?? []), [messages]);
-  // the turns whose steps somebody opened, by the messages those came in
+  // the turns whose steps somebody opened, by those steps' keys
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
-  const toggleWork = (from: string[], open: boolean) => {
+  const toggleWork = (keys: string[], open: boolean) => {
     // opened at the end of the page, it stays under the pointer: the next message does not scroll it away
     if (open) stick.current = false;
     setOpened((cur) => {
       const next = new Set(cur);
-      for (const x of from) if (open) next.add(x); else next.delete(x);
+      for (const key of keys) if (open) next.add(key); else next.delete(key);
       return next;
     });
   };
@@ -401,11 +401,11 @@ function AgentSessionView({ id, onToggleSidebar, embedded = false }: { id: strin
           )}
           {!messages && !error && <Loading />}
           {error && <p className="text-[13px] text-red">{error}</p>}
-          {messages && !messages.length && !shown.length && <p className="text-center text-[13px] text-ink-3">{t("agents-agentsview.no_messages")}</p>}
+          {messages && !rows.length && !shown.length && <p className="text-center text-[13px] text-ink-3">{t("agents-agentsview.no_messages")}</p>}
           {rows.map((r) => {
             if (r.kind === "said") return <MessageRow key={r.key} m={r.message} blocks={r.blocks} />;
-            const open = r.from.some((x) => opened.has(x));
-            return <WorkLine key={r.key} steps={r.steps} open={open} onToggle={() => toggleWork(r.from, !open)} />;
+            const open = r.steps.some((s) => opened.has(s.key));
+            return <WorkLine key={r.key} steps={r.steps} open={open} onToggle={() => toggleWork(r.steps.map((s) => s.key), !open)} />;
           })}
           {shown.map((o) => (
             <div key={o.clientId} className="flex flex-col items-end gap-1">
@@ -460,7 +460,7 @@ function MissingAgent({ onToggleSidebar, embedded }: { onToggleSidebar: () => vo
 
 /** A turn's steps on the way to its answer behind one line (super rule 2), closed until somebody opens it: thoughts, tool
  *  calls, work in the background and whatever else the source sends that this page has no drawing for. */
-function WorkLine({ steps, open, onToggle }: { steps: WorkStep[]; open: boolean; onToggle: () => void }) {
+function WorkLine({ steps, open, onToggle }: { steps: Extract<PageRow, { kind: "work" }>["steps"]; open: boolean; onToggle: () => void }) {
   return (
     <div data-work-line className="min-w-0 text-label text-ink-3">
       {/* folds a turn's steps in place */}
@@ -468,7 +468,7 @@ function WorkLine({ steps, open, onToggle }: { steps: WorkStep[]; open: boolean;
         <span className="tabular-nums">{t("lib-work-groups.work")} · {t("agents-agentsview.work_steps", { count: steps.length })}</span>
       </DisclosureHeader>
       <DisclosureBody open={open} lazy className="mt-1 ml-1.5 flex min-w-0 flex-col gap-0.5 border-l-2 border-tool-rail pl-3">
-        {steps.map((step, i) => <Step key={i} step={step} />)}
+        {steps.map((s) => <Step key={s.key} step={s.step} />)}
       </DisclosureBody>
     </div>
   );

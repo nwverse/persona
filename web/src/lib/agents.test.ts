@@ -69,7 +69,7 @@ describe("pageRows", () => {
   const msg = (id: string, role: string, ...blocks: AgentMessage["blocks"]): AgentMessage => ({ externalId: id, role, blocks, createTimeMs: 1, position: 1 });
   const text = (x: string) => ({ type: "text", text: x });
   const tool = (name: string) => ({ type: "tool-call", name });
-  const shape = (messages: AgentMessage[]) => pageRows(messages).map((r) => (r.kind === "said" ? `${r.key}: ${r.blocks.map((b) => (b.kind === "text" ? b.text : b.kind)).join(" + ")}` : `[${r.steps.map((s) => s.name || s.of).join(" ")}]`));
+  const shape = (messages: AgentMessage[]) => pageRows(messages).map((r) => (r.kind === "said" ? `${r.key}: ${r.blocks.map((b) => (b.kind === "text" ? b.text : b.kind)).join(" + ")}` : `[${r.steps.map(({ step }) => step.name || step.of).join(" ")}]`));
 
   it("keeps one row of steps a turn, where the first of them came, and every message's own words", () => {
     expect(shape([
@@ -87,12 +87,11 @@ describe("pageRows", () => {
     expect(shape([msg("a1", "assistant", text("Let me look."), tool("shell")), msg("a2", "assistant", text("Done."))])).toEqual(["a1: Let me look.", "[shell]", "a2: Done."]);
   });
 
-  it("knows a turn by the messages its steps came in, so an opened one stays open as the turn grows at either end", () => {
-    const tail = [msg("a2", "assistant", tool("read")), msg("a3", "assistant", tool("shell"))];
-    const before = pageRows(tail)[0];
-    const after = pageRows([msg("u1", "user", text("Fix it")), msg("a1", "assistant", tool("list")), ...tail, msg("a4", "assistant", tool("write"))])[1];
-    expect(before.kind === "work" && before.from).toEqual(["a2", "a3"]);
-    expect(after.kind === "work" && after.from).toEqual(["a1", "a2", "a3", "a4"]);
+  it("knows each step by its message and its place there, however its turn grows at either end", () => {
+    const keys = (messages: AgentMessage[]) => pageRows(messages).flatMap((r) => (r.kind === "work" ? r.steps.map((s) => `${s.key} ${s.step.name}`) : []));
+    const tail = [msg("a2", "assistant", tool("read")), msg("a3", "assistant", text("Next."), tool("shell"), tool("shell"))];
+    expect(keys(tail)).toEqual(["a2/0 read", "a3/1 shell", "a3/2 shell"]);
+    expect(keys([msg("u1", "user", text("Fix it")), msg("a1", "assistant", tool("list")), ...tail, msg("a4", "assistant", tool("write"))])).toEqual(["a1/0 list", ...keys(tail), "a4/0 write"]);
   });
 
   it("draws no row for a message without words, and no step for a thought without any", () => {

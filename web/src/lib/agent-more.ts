@@ -201,11 +201,11 @@ export function blockView(b: AgentBlock, role = "assistant"): SaidBlock | WorkSt
   return stepOf(b, STEP_OF[type] ?? "other");
 }
 
-/** A row of the page: what one message says, or everything an agent did on the way in one turn. `from`: the messages the
- *  steps came in, by which an opened line stays open while its turn grows, at either end. */
+/** A row of the page: what one message says, or everything an agent did on the way in one turn. A step's `key` is its
+ *  message and its place there: by it an opened line stays open while its turn grows, at either end. */
 export type PageRow =
   | { kind: "said"; key: string; message: AgentMessage; blocks: SaidBlock[] }
-  | { kind: "work"; key: string; steps: WorkStep[]; from: string[] };
+  | { kind: "work"; key: string; steps: { key: string; step: WorkStep }[] };
 
 /** The page's rows, in order. A turn runs from one message of the user's to the next, and its steps are one row, where the
  *  first of them came (super rule 2); every message keeps its own words. */
@@ -215,7 +215,7 @@ export function pageRows(messages: readonly AgentMessage[]): PageRow[] {
   for (const message of messages) {
     if (message.role === "user") work = undefined;
     let said: SaidBlock[] | undefined;
-    for (const b of message.blocks ?? []) {
+    for (const [i, b] of (message.blocks ?? []).entries()) {
       const v = blockView(b, message.role);
       if ((v.kind === "text" || (v.kind === "step" && v.of === "thinking")) && !v.text.trim()) continue; // no words: nothing said, no thought
       if (v.kind !== "step") {
@@ -223,9 +223,9 @@ export function pageRows(messages: readonly AgentMessage[]): PageRow[] {
         said.push(v);
         continue;
       }
-      if (!work) rows.push((work = { kind: "work", key: `${message.externalId}:work`, steps: [], from: [] }));
-      work.steps.push(v);
-      if (work.from.at(-1) !== message.externalId) work.from.push(message.externalId);
+      const key = `${message.externalId}/${i}`;
+      if (!work) rows.push((work = { kind: "work", key: `work:${key}`, steps: [] }));
+      work.steps.push({ key, step: v });
     }
   }
   return rows;
