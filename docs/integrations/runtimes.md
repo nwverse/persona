@@ -1270,8 +1270,8 @@ foreground segment. Transport updates, a steer write, and background log growth 
 A message that joins a turn is an ACP request of its own, and agy can leave one of the requests unanswered when a model
 error ends the turn (#41373). The companion does not wait for the limit then. It ends the turn when the record shows an
 error, every message of the turn and nothing but older messages behind the error, when agy's own summary is idle with
-all steps written, and when both have stayed that way for five seconds. A background command, an open card, a message on
-its way, a stop or a newer message leaves the turn as it is. The conversation shows the recorded error, as after any
+all steps written, and when nothing more was written or streamed for five seconds. A background command, an open card,
+a message on its way, a stop or a newer message leaves the turn as it is. The conversation shows the recorded error, as after any
 failed turn, and an answer that still arrives is dropped. The hub's automatic continue follows its usual rules
 (`docs/assistant/agent-work.md`): it covers assistant conversations and Agents with an open to-do, not a plain Agent
 conversation, which rests as `idle`.

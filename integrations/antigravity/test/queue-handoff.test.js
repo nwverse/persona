@@ -7151,6 +7151,18 @@ for (const [what, value] of [
   })
 }
 
+test('a joined turn goes on while agy streams text after the error', async t => {
+  const one = await failedJoinedTurn(t, { options: { bgWaitGraceMs: 700 } })
+  one.history.respond(0)
+  for (let i = 0; i < 8; i++) {
+    one.fx.pushUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Trying again. ' } })
+    await new Promise(r => setTimeout(r, 200))
+  }
+  assert.equal(one.ended(), 0)
+  assert.equal(one.fx.row().status, 'working')
+  await until('the turn ends once agy is quiet', () => one.fx.runtime.idle() && one.ended() === 1, SLOW)
+})
+
 test('a joined turn goes on while agy waits for a permission', async t => {
   const one = await failedJoinedTurn(t, { asks: true })
   one.history.respond(0)

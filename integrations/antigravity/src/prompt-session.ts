@@ -134,6 +134,8 @@ export class PromptSession {
     };
     this.#sending = () => [...pending].some(request => !request.sent);
     this.#finish = () => {
+      this.#observer?.controller.abort();
+      this.#observer = undefined;
       for (const request of pending) {
         request.detached = true;
         request.controller.abort();

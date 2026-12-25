@@ -150,6 +150,22 @@ test('retryPrompt does not replay a turn whose exported step failed or cancelled
   }
 })
 
+test('finishing a turn also gives up the open request of the turn before it', async () => {
+  const requests = []
+  const acp = { proc: {}, prompt: (_id, _blocks, options) => new Promise(resolve => { requests.push({ ...options, resolve }); options.onSent?.() }) }
+  const session = new PromptSession(acp, 's1')
+  const options = { cancelled: () => false, continuing: false, stopSteering: () => {}, drain: () => false }
+  const first = session.run([{ type: 'text', text: 'one' }], options)
+  session.settle() // its work goes on in the background
+  assert.deepEqual(await first, { semantic: true })
+  assert.equal(session.open, true)
+  const second = session.run([{ type: 'text', text: 'two' }], { ...options, continuing: true })
+  session.finish()
+  assert.deepEqual(await second, { result: { stopReason: 'end_turn' } })
+  assert.equal(session.open, false)
+  assert.deepEqual(requests.map(request => request.signal.aborted), [true, true])
+})
+
 test('a finished session counts its open requests as answered and tells when a message is still on its way', async () => {
   const requests = []
   const acp = { proc: {}, prompt: (_id, _blocks, options) => new Promise(resolve => requests.push({ ...options, resolve })) }
