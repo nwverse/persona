@@ -220,7 +220,6 @@ func (s *Service) guestPrepare(ctx context.Context, machine string, workspace bo
 func (s *Service) handoffOf(ctx context.Context, machine, session string) (string, bool, error) {
 	return s.meetingSession().GuestTargetOf(ctx, machine, session, meetingsessionwire.GuestKindBotHandoff)
 }
-
 func larkxComponent(s *Service) *larkxdm.Service {
 	s.guests.dm.Bind(larkxDMHost{s: s})
 	return &s.guests.dm
