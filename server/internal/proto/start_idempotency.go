@@ -92,25 +92,27 @@ func VisitorCodexRequest(params any) bool {
 
 // ParamsHasVisitor reports whether a node RPC params payload carries the manager-vouched visitor mark.
 func ParamsHasVisitor(params any) bool {
-	visitor, _ := visitorParams(params)
+	visitor, _, _ := visitorParams(params)
 	return visitor
 }
 
-func visitorParams(params any) (bool, string) {
+func visitorParams(params any) (visitor bool, bind, runtime string) {
 	if m, ok := params.(map[string]any); ok {
-		visitor, _ := m["visitor"].(bool)
-		start, _ := m["visitor_bind"].(string)
-		return visitor, start
+		visitor, _ = m["visitor"].(bool)
+		bind, _ = m["visitor_bind"].(string)
+		runtime, _ = m["visitor_runtime"].(string)
+		return visitor, bind, runtime
 	}
 	var fields struct {
 		Visitor bool   `json:"visitor"`
-		Start   string `json:"visitor_bind"`
+		Bind    string `json:"visitor_bind"`
+		Runtime string `json:"visitor_runtime"`
 	}
 	raw, err := json.Marshal(params)
 	if err != nil || json.Unmarshal(raw, &fields) != nil {
-		return false, ""
+		return false, "", ""
 	}
-	return fields.Visitor, fields.Start
+	return fields.Visitor, fields.Bind, fields.Runtime
 }
 
 // MissingVisitorCapability checks the peer that will actually receive a
@@ -119,16 +121,19 @@ func MissingVisitorCapability(info NodeInfo, params any) string {
 	has := func(capability string) bool {
 		return info.Protocol > 0 && slices.Contains(info.Capabilities, capability)
 	}
-	isolation, binding := has(nodeproto.VisitorIsolation), has(nodeproto.VisitorBinding)
-	if isolation && binding {
+	isolation, binding, given := has(nodeproto.VisitorIsolation), has(nodeproto.VisitorBinding), has(nodeproto.VisitorGivenID)
+	if isolation && binding && given {
 		return ""
 	}
-	visitor, start := visitorParams(params)
+	visitor, start, runtime := visitorParams(params)
 	if !isolation && visitor {
 		return nodeproto.VisitorIsolation
 	}
 	if !binding && start != "" {
 		return nodeproto.VisitorBinding
+	}
+	if !given && runtime != "" {
+		return nodeproto.VisitorGivenID
 	}
 	return ""
 }

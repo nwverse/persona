@@ -385,6 +385,31 @@ struct ProtectedRangesTests {
         #expect(linked > 800)
     }
 
+    @Test func aReferenceLinkToAFileTakesTheMarkToo() throws {
+        let md = "看 [讲义][n] 和 [笔记][]，[网页][w]、`[x][n]`\n\n[n]: </work/讲义 1.pdf> \"标题\"\n[笔记]: /work/a.md:3\n[w]: https://example.com/a.pdf"
+        let p = PathMarkdown(md)
+        #expect(p.writtenPaths == ["/work/讲义 1.pdf"] && p.paths.isEmpty)
+        let out = p.linked(marks: { _ in true }) { _ in true }.markdown
+        #expect(out == md.replacing("看 [讲义][n]", with: "看 [\(PathMarkdown.mark)讲义][n]"))
+        func links(_ text: String) throws -> [URL] {
+            try AttributedString(markdown: text, options: .init(interpretedSyntax: .full)).runs.compactMap { $0.link }
+        }
+        #expect(try links(out) == links(md) && links(md).count == 3) // all still links, `[笔记][]` too, whose words are its name
+    }
+
+    @Test func aReferenceIsReadAsMarkdownDoes() throws {
+        func paths(_ text: String) -> [String] { PathMarkdown(text).writtenPaths }
+        #expect(paths("[a][N  x]\n\n[n X]: /work/a.md") == ["/work/a.md"]) // any case, spaces as one
+        #expect(paths("[a][n]\n\n[n]: /work/a.md\n[n]: /work/b.md") == ["/work/a.md"]) // the first counts
+        #expect(paths("[n]: /work/a.md 'T'\n[m]: /work/b.md\n\n[a][n] [b][m]") == ["/work/a.md", "/work/b.md"])
+        // No definition: words go before it in the paragraph, more after it, a code block, not defined at all.
+        for text in ["[a][n] 看\n[n]: /work/a.md", "[a][n]\n\n[n]: /work/a.md 和别的", "[a][n]\n\n```\n[n]: /work/a.md\n```", "[a][n]\n\n#标签\n[n]: /work/a.md", "[a][n]\n\n[n]: /work/a.md \"没写完", "[a][n]\n\n    [n]: /work/a.md", "[a][n]"] {
+            #expect(paths(text).isEmpty, "\(text)")
+            let parsed = try AttributedString(markdown: text, options: .init(interpretedSyntax: .full))
+            #expect(!parsed.runs.contains { $0.link != nil }, "\(text)")
+        }
+    }
+
     @Test func aWrittenLinksPathIsReadAsMarkdownDoes() {
         func paths(_ line: String) -> [String] { PathMarkdown(line).writtenPaths }
         #expect(paths("[a](/work/a.ts:12) [b](/work/b.ts:3-9) [c](/work/c.ts#L4)") == ["/work/a.ts", "/work/b.ts", "/work/c.ts"])

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -760,4 +761,12 @@ func RetireResultToken(res any) string {
 		return token
 	}
 	return ""
+}
+
+// StartRefused says whether err, a runtime's answer to a start, means that nothing runs: it refused, or was not asked. An
+// answer that was lost does not.
+func StartRefused(err error) bool {
+	var re *rpc.Error
+	return errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) ||
+		errors.As(err, &re) && re.Code != proto.CodeStartOutcomeUnknown && re.Message != rpc.ErrClosed.Error() && !sessionexec.MaybeDelivered(err)
 }

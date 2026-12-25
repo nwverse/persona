@@ -93,6 +93,8 @@ export interface OpenAppOptions {
   /** Serve the preview through an alternate browser origin, for secure-context tests. */
   origin?: string;
   features?: string[];
+  /** More of the socket's greeting, such as `ui_placements_owner`. */
+  hello?: Record<string, unknown>;
   inboxItems?: MockInboxItem[];
   todos?: Todo[];
   storage?: Record<string, string>;
@@ -130,6 +132,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
         path = "/",
         origin,
         features = [],
+        hello = {},
         inboxItems = DEFAULT_INBOX_ITEMS,
         todos = [],
         storage = {},
@@ -287,7 +290,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
 
       await page.routeWebSocket("**/api/v1/ws**", (ws) => {
         const send = (message: Record<string, unknown>) => ws.send(JSON.stringify(message));
-        send({ type: "hello", server_version: "demo", hub_name: "Demo hub", features });
+        send({ type: "hello", server_version: "demo", hub_name: "Demo hub", features, ...hello });
         ws.onMessage((data) => {
           const msg = JSON.parse(String(data)) as Record<string, unknown>;
           if (msg.type === "app_ping") send({ type: "pong" });

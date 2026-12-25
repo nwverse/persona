@@ -1037,6 +1037,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         defaultVisibility: "hidden",
       },
       {
+        id: "core/conversation.rewind-list",
+        titleKey: "settings-ui-layout.item_header_rewind",
+        descKey: "settings-ui-layout.item_header_rewind_desc",
+        icon: "undo",
+        defaultVisibility: "hidden",
+      },
+      {
         id: "core/conversation.chat-width",
         titleKey: "settings-ui-layout.item_header_chat_width",
         descKey: "settings-ui-layout.item_header_chat_width_desc",
@@ -1481,6 +1488,21 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     ],
   },
   {
+    id: "core/conversation.rewind",
+    domain: "chat",
+    scene: "chat",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_rewind",
+    descKey: "settings-ui-layout.slot_rewind_desc",
+    icon: "undo",
+    clients: ["web"],
+    variants: [],
+    items: [
+      { id: "core/conversation.rewind-turn", titleKey: "settings-ui-layout.item_rewind_turn", descKey: "settings-ui-layout.item_rewind_turn_desc", icon: "undo", defaultVisibility: "hidden" },
+    ],
+  },
+  {
     id: "core/conversation.background-drawer",
     domain: "chat",
     scene: "chat",
@@ -1596,6 +1618,8 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       },
       { id: "core/messages.collaboration-mentions", titleKey: "settings-ui-layout.item_messages_collab_mentions", descKey: "settings-ui-layout.item_messages_collab_mentions_desc", icon: "at", defaultVisibility: "pinned" },
       { id: "core/messages.collaboration-quarantine", titleKey: "settings-ui-layout.item_messages_collab_quarantine", descKey: "settings-ui-layout.item_messages_collab_quarantine_desc", icon: "clock", defaultVisibility: "pinned" },
+      { id: "core/messages.collaboration-next-round", titleKey: "settings-ui-layout.item_messages_collab_next_round", descKey: "settings-ui-layout.item_messages_collab_next_round_desc", icon: "users", defaultVisibility: "hidden" },
+      { id: "core/messages.collaboration-chair-advice", titleKey: "settings-ui-layout.item_messages_collab_chair_advice", descKey: "settings-ui-layout.item_messages_collab_chair_advice_desc", icon: "users", defaultVisibility: "hidden" },
     ],
   },
 

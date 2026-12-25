@@ -39,12 +39,13 @@ func VisitorRun(params json.RawMessage, bin string, loaded error, visitor func(s
 	return map[string]any{"command": VisitorArgv(bin, p.SessionID, []string{}, visitor)}, nil
 }
 
-// VisitorArgv is argv, the program of session, run as a visitor's when the session is one.
+// VisitorArgv is argv, the program of session, run as a visitor's when the session is one: argv itself where nothing goes
+// in front, so an empty one is never nil for it.
 func VisitorArgv(bin, session string, argv []string, visitor func(session string) bool) []string {
-	if !visitor(session) {
-		return argv
+	if front := VisitorRunPrefix(bin, session); len(front) > 0 && visitor(session) {
+		return append(front, argv...)
 	}
-	return append(VisitorRunPrefix(bin, session), argv...)
+	return argv
 }
 
 // VisitorRunCommand is the personad command that stands before the program of a visitor's session (RunVisitor): personad

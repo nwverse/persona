@@ -201,7 +201,7 @@ public nonisolated struct PathMarkdown: Sendable {
         public var code: Bool
     }
 
-    /// A link the answer writes itself (`[label](/work/notes.md)`) to a file on the computer.
+    /// A link the answer writes itself (`[label](/work/notes.md)`, or `[label][name]` with the name defined) to a file on the computer.
     public struct Written: Sendable {
         /// Where its label starts, past the `[`.
         public var label: Int
@@ -233,7 +233,9 @@ public nonisolated struct PathMarkdown: Sendable {
         var written: [Written] = []
         var fence: MarkdownFence?
         var at = 0
-        for line in source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+        let lines = source.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let references = Self.references(in: lines)
+        for line in lines {
             defer { at += (line as NSString).length + 1 }
             let t = line.trimmingCharacters(in: .whitespaces)
             if let f = fence {
@@ -249,7 +251,7 @@ public nonisolated struct PathMarkdown: Sendable {
                 spots.append(s)
             }
             if written.count < limit {
-                written += Self.written(in: line).map { Written(label: $0.label + at, path: $0.path) }
+                written += Self.written(in: line, references: references).map { Written(label: $0.label + at, path: $0.path) }
             }
             if spots.count >= limit { break }
         }
@@ -358,24 +360,63 @@ public nonisolated struct PathMarkdown: Sendable {
         return words.last?.isWhitespace ?? (start == 0)
     }
 
-    /// The links to a file on the computer that a line writes itself: where each label starts, and the path, without its line
-    /// (`PathLinkURL.local`).
-    static func written(in line: String) -> [(label: Int, path: String)] {
-        guard line.contains("](") else { return [] }
+    /// The links to a file on the computer that a line writes itself, `[label](path)` or `[label][name]` with the name defined
+    /// in `references`: where each label starts, and the path, without its line (`PathLinkURL.local`).
+    static func written(in line: String, references: [String: String] = [:]) -> [(label: Int, path: String)] {
+        guard line.contains("](") || line.contains("][") && !references.isEmpty else { return [] }
         let u = Array(line.utf16)
         let code = codeSpans(u)
         return protectedRanges(in: line).compactMap { r in
             guard u[r.location] == 0x5B, !code.contains(where: { NSIntersectionRange($0.whole, r).length == r.length }) else { return nil }
             let escapes = u[..<r.location].reversed().prefix { $0 == 0x5C }.count
-            guard escapes % 2 == 0, let close = u[r.location...].firstIndex(of: 0x5D), close + 1 < u.count, u[close + 1] == 0x28,
-                  let to = destination(u, from: close + 2), let url = URL(string: to), let path = PathLinkURL.local(url)?.path else { return nil }
-            return path.contains("/") || path.contains(".") ? (r.location + 1, path) : nil
+            guard escapes % 2 == 0, let close = u[r.location...].firstIndex(of: 0x5D), close + 1 < u.count else { return nil }
+            if u[close + 1] == 0x5B { // not `[name][]`: a mark in its label would be part of the name
+                return references[Self.reference(String(decoding: u[(close + 2)..<(NSMaxRange(r) - 1)], as: UTF16.self))].map { (r.location + 1, $0) }
+            }
+            guard u[close + 1] == 0x28, let path = destination(u, from: close + 2).flatMap(Self.file) else { return nil }
+            return (r.location + 1, path)
         }
     }
 
+    /// The file on the computer a written link's destination names; nil for any other.
+    private static func file(_ destination: String) -> String? {
+        guard let url = URL(string: destination), let path = PathLinkURL.local(url)?.path else { return nil }
+        return path.contains("/") || path.contains(".") ? path : nil
+    }
+
+    /// The files the text's reference definitions name (`[name]: /work/a.md "Title"`), by name; the first of a name counts. Only a
+    /// definition where one may stand, outside a code block and not going on with a paragraph's words.
+    private static func references(in lines: [String]) -> [String: String] {
+        guard lines.contains(where: { $0.contains("]:") }) else { return [:] }
+        var out: [String: String] = [:], seen: Set<String> = []
+        var fence: MarkdownFence?, may = true
+        for line in lines {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if let f = fence {
+                if f.isClosed(by: t) { fence = nil }
+                may = true
+                continue
+            }
+            if let f = MarkdownFence.opening(t) { fence = f; continue }
+            guard may, !t.isEmpty, line.prefix(4) != "    ", !line.hasPrefix("\t") else { may = t.isEmpty; continue }
+            let u = Array(t.utf16)
+            guard u[0] == 0x5B, let close = u.firstIndex(of: 0x5D), close > 1, close + 1 < u.count, u[close + 1] == 0x3A,
+                  let to = destination(u, from: close + 2, inLink: false) else { may = t.hasPrefix("#") && [" ", nil].contains(t.drop { $0 == "#" }.first); continue }
+            let name = reference(String(decoding: u[1..<close], as: UTF16.self))
+            if seen.insert(name).inserted { out[name] = file(to) }
+        }
+        return out
+    }
+
+    /// A reference's name as CommonMark compares it: in any case, a run of spaces as one.
+    private static func reference(_ name: String) -> String {
+        name.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+    }
+
     /// A link's destination, from past its `(`, as CommonMark reads it: in angle brackets, or without spaces and with its
-    /// parentheses in pairs; then a title, if any, and the `)`. nil when it is no link.
-    private static func destination(_ u: [UInt16], from start: Int) -> String? {
+    /// parentheses in pairs; then a title, if any, and the `)`; not `inLink`, a definition's, which ends its line. nil when it is
+    /// neither.
+    private static func destination(_ u: [UInt16], from start: Int, inLink: Bool = true) -> String? {
         let space: Set<UInt16> = [0x20, 0x09], escape: UInt16 = 0x5C, paren: UInt16 = 0x28, closeParen: UInt16 = 0x29
         var i = start, out: [UInt16] = []
         func skip() { while i < u.count, space.contains(u[i]) { i += 1 } }
@@ -412,10 +453,11 @@ public nonisolated struct PathMarkdown: Sendable {
         if i < u.count, i > bare, let end = [0x22: 0x22, 0x27: 0x27, 0x28: 0x29][u[i]] as UInt16? { // a title
             i += 1
             while i < u.count, u[i] != end { i += u[i] == escape ? 2 : 1 }
+            guard i < u.count else { return nil }
             i += 1
             skip()
         }
-        return i < u.count && u[i] == closeParen ? String(decoding: out, as: UTF16.self) : nil
+        return (inLink ? i < u.count && u[i] == closeParen : i >= u.count && !out.isEmpty) ? String(decoding: out, as: UTF16.self) : nil
     }
 
     /// `path` without the line at its end (`:12`, `:12:5`, `:12-20`), as the web's `PATH_LINE_END`.

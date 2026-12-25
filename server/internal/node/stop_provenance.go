@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -24,16 +25,27 @@ func (s *stateFile) stopped(id string, cause proto.StopCause) (at int64) {
 	return at
 }
 
-// clearStopAfterAssistantInput retires the Stop or Exit from before an accepted input.
+// clearStopBefore retires the Stop or Exit from before an accepted input.
 // An interrupt can be recorded before it takes the typing lock, so keep any newer mark.
-func (s *stateFile) clearStopAfterAssistantInput(id string, previousStopAt int64) {
-	s.update(id, func(st *sessionState) bool {
-		if st.StopCauseAt != previousStopAt || (st.StopCause != proto.StopUser && st.StopCause != proto.StopExit) {
-			return false
+func (st *sessionState) clearStopBefore(previousStopAt int64) bool {
+	if st.StopCauseAt != previousStopAt || (st.StopCause != proto.StopUser && st.StopCause != proto.StopExit) {
+		return false
+	}
+	st.StopCause = proto.StopUnknown
+	st.StopCauseAt = max(time.Now().UnixNano(), st.StopCauseAt+1)
+	return true
+}
+
+// inputAccepted records in one write what the message ctx sends settles by going in: the stop before it, the rewind it went on
+// from (rewound) and, when it is a held one, its place among them. Two writes would let a restart between them send it twice.
+func (n *Node) inputAccepted(ctx context.Context, id string, previousStopAt int64, rewound bool) {
+	n.state.update(id, func(st *sessionState) bool {
+		stop := st.clearStopBefore(previousStopAt)
+		if rewound {
+			st.clearRewind()
 		}
-		st.StopCause = proto.StopUnknown
-		st.StopCauseAt = max(time.Now().UnixNano(), st.StopCauseAt+1)
-		return true
+		held := runtimeextras.SendingHeld(ctx) && runtimeextras.PopHeld(&st.RewindHeld)
+		return stop || rewound || held
 	})
 }
 
