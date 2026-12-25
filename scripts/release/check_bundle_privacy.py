@@ -29,7 +29,8 @@ long values and generic IP/email checks remain active there; any changed byte fa
 --whole-short also reads every gzip member and zstd frame inside a file: a Go build embeds code compressed (the runtime
 packages, server/internal/runtimepkg, are zstd tars of JavaScript, named .tar.gz; the web client's hashed assets are
 stored gzipped), and its printable strings are noise until it is unpacked. Each is scanned like the rest of the file,
-besides the file's own bytes. zstd needs Python 3.14 or the zstd command. Without both, a file with a zstd frame fails.
+besides the file's own bytes. zstd needs Python 3.14 or a zstd command that works. Without both, a file with a zstd
+frame fails.
 Prints the file and the kind of hit, never the value.
 For public Go builds, narrowly scoped dependency constants are classified separately from private data. This requires
 a build with exactly the tags of server/build-tags.txt (the public marker and ts_omit_ feature tags), and unreplaced
@@ -44,6 +45,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import functools
 import hashlib
 import ipaddress
 import itertools
@@ -935,7 +937,10 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 ZSTD_WINDOW_LOG = 27
 
 
-ZSTD_UNREADABLE = "a zstd frame nothing here can unpack (needs Python 3.14 or the zstd command)"
+ZSTD_UNREADABLE = "a zstd frame nothing here can unpack (needs Python 3.14 or a zstd command that works)"
+# What a zstd command that works makes of a frame.
+ZSTD_SAMPLE = bytes.fromhex("28b52ffd04587900007a7374642072656164732074686973ca60c5c7")
+ZSTD_SAMPLE_TEXT = b"zstd reads this"
 
 
 class ZstdUnavailable(Exception):
@@ -960,8 +965,20 @@ def _zstd_library_pieces(data, start, limit):
         return
 
 
+@functools.lru_cache(maxsize=None)
+def _zstd_command_works(command):
+    """Whether command unpacks a known frame. One that is broken gives nothing, just as a magic that starts no frame."""
+    try:
+        done = subprocess.run([command, "-dcq", "--long=%d" % ZSTD_WINDOW_LOG], input=ZSTD_SAMPLE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and done.stdout == ZSTD_SAMPLE_TEXT
+
+
 def _zstd_command_pieces(command, data, start, limit):
-    """The same with the zstd command, which writes a frame's bytes as it reads them and stops at what is no frame."""
+    """The same with the zstd command, which writes a frame's bytes as it reads them and stops at what is no frame. Its
+    exit code is 1 then. With any other, or killed, it did not read what was there: ZstdUnavailable."""
     process = subprocess.Popen([command, "-dcq", "--long=%d" % ZSTD_WINDOW_LOG],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
@@ -975,7 +992,10 @@ def _zstd_command_pieces(command, data, start, limit):
     feeder = threading.Thread(target=feed, daemon=True)
     feeder.start()
     try:
-        yield process.stdout.read(limit)
+        piece = process.stdout.read(limit)
+        if len(piece) < limit and process.wait() not in (0, 1):
+            raise ZstdUnavailable(ZSTD_UNREADABLE)
+        yield piece
     finally:
         process.kill()
         process.wait()
@@ -993,7 +1013,7 @@ def zstd_frames(data, limit=GZIP_MEMBER_LIMIT):
         if start + 4 < len(data) and not data[start + 4] & 0b1011:
             if zstd is not None:
                 pieces = _zstd_library_pieces(data, start, limit)
-            elif command := shutil.which("zstd"):
+            elif (command := shutil.which("zstd")) and _zstd_command_works(command):
                 pieces = _zstd_command_pieces(command, data, start, limit)
             else:
                 raise ZstdUnavailable(ZSTD_UNREADABLE)

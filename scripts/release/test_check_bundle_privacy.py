@@ -787,6 +787,20 @@ class GoDependenciesTests(unittest.TestCase):
             self.assertIn("zstd frame nothing here can unpack", output)
             code, output = self.scan(binary, words=(key,))
             self.assertEqual(code, 0, output)
+        # A command that is broken, or dies at a frame, says nothing about it either.
+        real, packed = shutil.which("zstd"), binary + part("// " + key + filler)
+        broken = {"always fails": "exit 1", "crashes": "exit 134", "says nothing": "exit 0", "is not a program": None}
+        if real:
+            broken["dies at the real frame"] = 'head -c 100000 > "$0.in"; [ "$(wc -c < "$0.in")" -gt 100 ] && kill -9 $$; exec "%s" "$@" < "$0.in"' % real
+        for name, script in broken.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                command = Path(folder) / "zstd"
+                command.write_text("#!/bin/sh\n" + script + "\n" if script else "nothing")
+                command.chmod(0o755)
+                with patch.object(cbp, "zstd", None), patch.object(cbp.shutil, "which", return_value=str(command)):
+                    code, output = self.scan(packed, words=(key,))
+                self.assertNotEqual(code, 0)
+                self.assertIn("zstd frame nothing here can unpack", output)
 
     def test_app_accepts_only_the_exact_configured_public_relay_url(self):
         relay = "https://relay.example.test/relay"

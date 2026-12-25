@@ -427,6 +427,10 @@ func TestReadPartRefusesABadPart(t *testing.T) {
 			t.Errorf("%s: read %d files", name, len(files))
 		}
 	}
+	// The packages of an older checkout have the same names: the error says what to do.
+	if _, err := read([]byte{0x1f, 0x8b, 8, 0}); err == nil || !strings.Contains(err.Error(), "go generate") {
+		t.Errorf("a gzip part: %v", err)
+	}
 	for cut := range len(good) {
 		if files, err := read(good[:cut]); err == nil {
 			t.Fatalf("cut to %d of %d bytes: read %d files", cut, len(good), len(files))

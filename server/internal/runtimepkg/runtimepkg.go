@@ -13,6 +13,7 @@ package runtimepkg
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"embed"
@@ -292,7 +293,11 @@ func readPart(fsys fs.FS, name string) ([]File, error) {
 	}
 	defer f.Close()
 	base := path.Base(name)
-	zr, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(partWindow))
+	in := bufio.NewReader(f)
+	if magic, _ := in.Peek(2); bytes.Equal(magic, []byte{0x1f, 0x8b}) { // the parts were gzip once, under the same names
+		return nil, fmt.Errorf("%s was packed by an older checkout: run go generate ./internal/runtimepkg", base)
+	}
+	zr, err := zstd.NewReader(in, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(partWindow))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", base, err)
 	}
