@@ -1345,7 +1345,10 @@ export interface GatedCommandSummary {
 export interface Interaction {
   native_question_indices?: number[];
   question_source_unavailable?: boolean;
+  /** A card to read: only the place that asked takes its answer. */
   terminal_only?: boolean;
+  /** The app that takes the answer of a `terminal_only` card ("orca"); absent, the agent's own terminal or app. */
+  answer_in?: string;
   id: string;
   can_queue_answer?: boolean;
   answer_delivery?: "queued" | "unconfirmed" | "input_draft" | "dialog_open";

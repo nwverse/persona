@@ -703,7 +703,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	inSpace := runtimeInSpace(h, ix) || identity.InSpace(sessionCwd) || identity.InSpace(execCwd) ||
 		(hasRow && (s.Space != "" || identity.InSpace(s.Cwd))) || n.isSpaceSession(assistantSid)
 	ix.AlwaysKeys = n.runtimeAlwaysKeys(h, rt, &ix, assistantSid, inSpace, isAsstSession)
-	ix.ExpiresAt = time.Now().UTC().Add(runtimeextras.CardWait(p.TimeoutSeconds, nodeclient.HookTimeout))
+	ix.ExpiresAt = time.Now().UTC().Add(runtimeextras.CardWait(p.TimeoutSeconds, nodeclient.HookTimeout, ix.TerminalOnly))
 	if h.agent() == agyAgent && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
 		(ixMeta.EnforceReadonly || n.isDispatchReadonly(ix.SessionID) || (assistantSid != "" && n.isDispatchReadonly(assistantSid))) {
 		return n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, st.Cwd), st.Cwd, n.runtimeSupportsEnforcedReadonly(h))
@@ -784,7 +784,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 
 func (n *Node) agyPlanModeAllowed(id, mode string) bool {
 	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
-	return nodekit.AgyPlanModeAllowed(id, mode, permissionModes, isGuest, n.state != nil && n.assistantOrigin(id) == originInbox)
+	return nodekit.AgyPlanModeAllowed(id, mode, proto.PermissionModes, isGuest, n.state != nil && n.assistantOrigin(id) == originInbox)
 }
 
 func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendingPlanMode, applied string) bool {

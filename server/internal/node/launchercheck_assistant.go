@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -61,8 +62,8 @@ func (n *Node) assistantCheckFor(ctx context.Context, launcher string, o launche
 		return assistantCheck{}, err
 	}
 	c := assistantCheck{on: true, configDir: n.assistantConfigDir(launcher, selected), configPath: n.assistantConfigPath(selected)}
-	if slices.Contains(effortLevels, o.effort) {
-		c.args = modeFlags("", o.effort) // an effort the chat could not run is left to the model's default
+	if modelpool.IsClaudeEffort(o.effort) {
+		c.args = modelpool.ModeFlags("", o.effort) // an effort the chat could not run is left to the model's default
 	}
 	// Its personad mcp names the check's directory, no conversation of the assistant's: the node answers its tool
 	// list as an Agent's, which loads every Persona tool, while Claude Code still defers its own built-ins.
