@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -806,7 +807,7 @@ func (n *Node) startTabFailed(ctx context.Context, launch host.Launcher, created
 		}
 		return withKeptTab(e, pane, n.keepStartTab(launch, created, ws, id))
 	}
-	var stalled *claudeStalled
+	var stalled *claude.Stalled
 	var rejected *startLineRejected
 	switch {
 	case rpcCode(err) == proto.CodeShellWaiting:
