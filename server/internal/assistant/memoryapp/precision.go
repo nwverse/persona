@@ -1,14 +1,15 @@
 package memoryapp
 
 import (
-	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // Ticket numbers are identifiers, not fuzzy terms. Compare complete digit runs
 // so neither a truncated prefix nor a different last digit can match.
-var recallNumber = regexp.MustCompile(`[0-9]{5,}`)
+var recallNumber = lazyre.New(`[0-9]{5,}`)
 
 func (e Entry) evidenceText() string {
 	if e.record.Observation {
