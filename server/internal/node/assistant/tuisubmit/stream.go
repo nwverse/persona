@@ -2,6 +2,8 @@ package tuisubmit
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -183,7 +185,7 @@ func (t *Translator) Idle() []map[string]any {
 	return t.end(t.lastText, t.apiError, "")
 }
 
-func (t *Translator) Undeliverable(note string) []map[string]any {
+func (t *Translator) undeliverable(note string) []map[string]any {
 	if t.busy {
 		t.undelivered = note
 		return nil
@@ -191,13 +193,21 @@ func (t *Translator) Undeliverable(note string) []map[string]any {
 	return append(t.start(), t.end(note, true, "")...)
 }
 
-// Stopped ends the turn the node expects of a message that a Stop cancelled before it was typed. Nothing failed, so a turn
-// under way keeps its own outcome.
-func (t *Translator) Stopped() []map[string]any {
-	if t.busy {
-		return nil
+// Undelivered is what the node hears about count messages that never reached Claude Code: their turn failed, and why. The
+// receipt of one that a Stop cancelled says so already. That fails nothing: it ends the turn the node expects of the
+// message, and a turn under way keeps its own outcome.
+func (t *Translator) Undelivered(err error, count int) []map[string]any {
+	if errors.Is(err, ErrInputStopped) {
+		if t.busy {
+			return nil
+		}
+		return append(t.start(), t.end("Request interrupted by user", false, "")...)
 	}
-	return append(t.start(), t.end("Request interrupted by user", false, "")...)
+	note := "Interactive Claude Code did not get your message (" + err.Error() + "). Send it again."
+	if count > 1 {
+		note = fmt.Sprintf("Interactive Claude Code did not get your last %d messages (%v). Send them again.", count, err)
+	}
+	return t.undeliverable(note)
 }
 
 func (t *Translator) Busy() bool { return t.busy }

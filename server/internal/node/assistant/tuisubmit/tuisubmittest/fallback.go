@@ -71,7 +71,7 @@ func CheckPrintFallback(t *testing.T, unavailableJournal bool, tuiFallbackSubtyp
 
 // CheckStopBeforeWrite sends a delayed owner message through a real node after Stop. It is reported cancelled, starts no
 // turn and leaves the conversation stopped (wrong says what is not so). The next message goes in once.
-func CheckStopBeforeWrite(t *testing.T, id, path, dest string, cooldown bool, call func(string, []byte) error, wrong func() string, write func(io.WriteCloser) error) {
+func CheckStopBeforeWrite(t *testing.T, id, path, dest string, cooldown bool, stop func() int64, call func(string, []byte) error, wrong func() string, write func(io.WriteCloser) error) {
 	t.Helper()
 	hub := time.Now().Add(5 * time.Second)
 	raw, _ := json.Marshal(map[string]any{"session_id": id, "interactive": true, "hub_input_at": hub})
@@ -91,6 +91,15 @@ func CheckStopBeforeWrite(t *testing.T, id, path, dest string, cooldown bool, ca
 	if text := wrong(); text != "" {
 		t.Fatalf("after a cancelled message: %s", text)
 	}
+	// last is what the node wrote last to the process it has.
+	last := func() ([]byte, error) {
+		var buf bytes.Buffer
+		err := write(orderWriter{&buf})
+		return buf.Bytes(), err
+	}
+	if line, err := last(); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("a process was left running: %s, %v", line, err)
+	}
 	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(10 * time.Millisecond) { // settled once the process is gone
 		if raw, _ := os.ReadFile(path); bytes.Contains(raw, []byte(`"status":"cancelled"`)) && bytes.Contains(raw, []byte(`"id":"delayed"`)) {
 			break
@@ -99,7 +108,9 @@ func CheckStopBeforeWrite(t *testing.T, id, path, dest string, cooldown bool, ca
 			t.Fatal("nothing reported the cancelled message")
 		}
 	}
-	send("fresh", hub.Add(time.Second))
+	if send("fresh", hub.Add(time.Second)); wrong() == "" {
+		t.Fatal("the message after Stop did not lift it")
+	}
 	if cooldown {
 		data, err := os.ReadFile(dest)
 		if err != nil || !bytes.Contains(data, []byte("fresh")) || bytes.Contains(data, []byte("delayed")) {
@@ -107,17 +118,28 @@ func CheckStopBeforeWrite(t *testing.T, id, path, dest string, cooldown bool, ca
 		}
 		return
 	}
-	var buf bytes.Buffer
-	if err := write(orderWriter{&buf}); err != nil {
+	line, err := last()
+	if err != nil {
 		t.Fatal(err)
 	}
 	j, err := tuisubmit.OpenInputJournal(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.Close()
-	if _, send, err := j.StageLine(buf.Bytes(), "", tuisubmit.InputPane{}, false); !send || err != nil {
-		t.Fatalf("the message after Stop: sent=%v err=%v", send, err)
+	_, typed, err := j.StageLine(line, "", tuisubmit.InputPane{}, false)
+	j.Close()
+	if !typed || err != nil || !bytes.Contains(line, []byte(`"client_msg_id":"fresh"`)) {
+		t.Fatalf("the message after Stop: sent=%v err=%v %s", typed, err, line)
+	}
+	// A stopped message that still finds a process goes to its bridge, which cancels it. It does not lift the Stop that
+	// has yet to end that process.
+	again := hub.Add(3 * time.Second)
+	if err := tuisubmit.StopInputsAtHub(path, time.Unix(0, stop()), again); err != nil {
+		t.Fatal(err)
+	}
+	send("late", hub.Add(2*time.Second))
+	if line, err := last(); err != nil || !bytes.Contains(line, []byte(`"client_msg_id":"late"`)) || wrong() != "" {
+		t.Fatalf("a stopped message with a process: %v, %q %s", err, wrong(), line)
 	}
 }
 
