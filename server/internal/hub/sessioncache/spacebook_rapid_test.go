@@ -247,6 +247,13 @@ func TestRapidSpaceBookKeepsWhatPeopleChose(t *testing.T) {
 		h.pins.Sessions, h.mutes.Sessions, h.mutes.Allowed = []string{"studio/a"}, []string{"mini/a"}, []string{"studio/s1"}
 		var computers []*modelComputer
 		for _, name := range []string{"studio", "mini"} {
+			for _, of := range modelNames { // about half of them are chosen from the start
+				for _, p := range []*httpauth.PreferencePins{&h.pins, &h.mutes} {
+					if rapid.Bool().Draw(t, "chosen") {
+						p.Spaces = append(p.Spaces, name+"/"+of)
+					}
+				}
+			}
 			c := newComputer(name)
 			for i := range 3 { // one of each host, and one more
 				host := modelHosts[i%len(modelHosts)]
@@ -267,7 +274,12 @@ func TestRapidSpaceBookKeepsWhatPeopleChose(t *testing.T) {
 				}
 			}
 		}
+		// rapid draws the first names of these, sorted, more often than the others.
 		t.Repeat(map[string]func(*rapid.T){
+			"all is listed": func(t *rapid.T) { computer(t).list(t, h, modelHosts, false) },
+			"another name": func(t *rapid.T) {
+				computer(t).with(t, func(s *modelSpace) { s.name = rapid.SampledFrom(modelNames).Draw(t, "name") })
+			},
 			"open": func(t *rapid.T) { computer(t).open(t, h) },
 			"close": func(t *rapid.T) {
 				c := computer(t)
@@ -275,9 +287,6 @@ func TestRapidSpaceBookKeepsWhatPeopleChose(t *testing.T) {
 					c.ended = append(c.ended, gone.sessions...)
 					c.spaces = slices.DeleteFunc(c.spaces, func(s *modelSpace) bool { return s == gone })
 				})
-			},
-			"rename": func(t *rapid.T) {
-				computer(t).with(t, func(s *modelSpace) { s.name = rapid.SampledFrom(modelNames).Draw(t, "name") })
 			},
 			"swap": func(t *rapid.T) {
 				c := computer(t)
@@ -306,7 +315,6 @@ func TestRapidSpaceBookKeepsWhatPeopleChose(t *testing.T) {
 			},
 			"pin":  choose(&h.pins),
 			"mute": choose(&h.mutes),
-			"list": func(t *rapid.T) { computer(t).list(t, h, modelHosts, false) },
 			"list some of it": func(t *rapid.T) {
 				computer(t).list(t, h, rapid.SliceOfDistinct(rapid.SampledFrom(modelHosts), rapid.ID).Draw(t, "answered"), false)
 			},
