@@ -65,6 +65,13 @@ class SpaceProWave56AgentArchivesTest {
         fake.supported = false
         coordinator.refresh()
         assertFalse(coordinator.state.value.supported)
+
+        // 404 on restore classifies as ERROR_REQUEST_FAILED, NOT ERROR_UNSUPPORTED.
+        val (restoreKey, _) = SpatialAgentArchivesPolicy.mapFailure(
+            persona.core.hub.HubFailure(persona.core.hub.HubError.Server, status = 404),
+            fromList = false,
+        )
+        assertEquals(SpatialAgentArchivesPolicy.ERROR_REQUEST_FAILED, restoreKey)
     }
 
     @Test

@@ -645,7 +645,8 @@ func TestDecisionStoryFirstPostSaveFailureRetriesWithoutRestart(t *testing.T) {
 
 func TestDecisionStoryPostAskDoesNotMountOverNewerRound(t *testing.T) {
 	needsLarkLayer(t)
-	for _, kind := range []string{"resolved", "new-round"} {
+	// "old park": the caller read the to-do before the review that ended its old owner-priority park (#9564).
+	for _, kind := range []string{"resolved", "new-round", "resolved, old park", "new-round, old park"} {
 		t.Run(kind, func(t *testing.T) {
 			st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 			s, f, todo, _, _ := conclusionServiceOn(t, st, true)
@@ -653,6 +654,9 @@ func TestDecisionStoryPostAskDoesNotMountOverNewerRound(t *testing.T) {
 			s.todos.todos[todo.ID].Supervision.State = reviewNeedsUser
 			s.todos.mu.Unlock()
 			cur := todoNow(s, todo.ID)
+			if strings.HasSuffix(kind, "old park") {
+				cur.Supervision = &Supervision{State: reviewNeedsUser, Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkOwnerPriority}}}
+			}
 			ask := acceptAsk{Conclusion: true, Outcome: outcomeDecide, AskedAt: time.Now().UTC(), Headline: "Proceed?", Recommend: "Approve"}
 			s.accept.asks = map[string]*acceptAsk{todo.ID: {}}
 			s.accept.loaded = true
@@ -660,7 +664,7 @@ func TestDecisionStoryPostAskDoesNotMountOverNewerRound(t *testing.T) {
 			f.answerApp(AppFeishu, FeishuPost, func(json.RawMessage) (any, error) {
 				s.accept.mu.Lock()
 				next := copyAcceptAsk(s.accept.asks[todo.ID].prepared)
-				if kind == "resolved" {
+				if strings.HasPrefix(kind, "resolved") {
 					next.AcceptedAt = time.Now().UTC()
 				} else {
 					next.AskedAt = next.AskedAt.Add(time.Minute)

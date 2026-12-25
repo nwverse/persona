@@ -21,15 +21,9 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// fullSessionThreadBinder is the optional root-side route binding. The core Host surface stays narrow; the
-// assistant root adapter implements it to attach the full-session conversation to the owner channel thread.
-type fullSessionThreadBinder interface {
-	BindFullSessionThread(ctx context.Context, chatID, rootID, machine, session string) bool
-}
-
-func bindFullSessionThread(ctx context.Context, h Host, chatID, rootID, machine, session string) {
-	if b, ok := h.(fullSessionThreadBinder); ok {
-		b.BindFullSessionThread(ctx, chatID, rootID, machine, session)
+func (s *Service) bindFullSessionThread(ctx context.Context, chatID, rootID, machine, session string) {
+	if s.threadBinder != nil {
+		s.threadBinder.BindFullSessionThread(ctx, chatID, rootID, machine, session)
 	}
 }
 
@@ -186,7 +180,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		// A repeated hand-over after an earlier binding write failed retries the topic binding; the turn itself is
 		// already running and must not start twice.
 		if full && sessionID != "" {
-			bindFullSessionThread(ctx, h, chatID, threadRoot, machineID, sessionID)
+			s.bindFullSessionThread(ctx, chatID, threadRoot, machineID, sessionID)
 		}
 		return nil
 	}
@@ -381,7 +375,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	}
 	b.mu.Unlock()
 	if changed && err != nil {
-		if wh, ok := h.(WorkspaceHost); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, actualSession) {
+		if wh, ok := s.workspaceHost(); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, actualSession) {
 			h.Logf("larkx dm: could not stop an unbound visitor thread: %v", err)
 		}
 		return tellRefusal(ctx, h, turn, session, err)
@@ -392,7 +386,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		// when the visitor asked inside one, otherwise the request id that roots the answer topic. The host re-checks
 		// that the session is a real full Persona session before writing the owner channel route; a failure here
 		// never blocks the visitor turn, and the next request retries the binding.
-		bindFullSessionThread(ctx, h, chatID, threadRoot, machine, session)
+		s.bindFullSessionThread(ctx, chatID, threadRoot, machine, session)
 	}
 	h.Audit(ctx, "triggered", "", turn, session)
 	return nil
