@@ -999,8 +999,12 @@ func (b *runtimeRegistry) sessionForPID(h *runtimeConn, pid int) string {
 	return sid
 }
 
-// setAgentsPID takes the process h's sessions run below from now on (runtime.agents_pid), and records them there.
+// setAgentsPID takes the process that all h's sessions run below from now on (told under no session's id in
+// runtime.session_pids), and records them there. It is for the runtimes that do not run their sessions below themselves.
 func (b *runtimeRegistry) setAgentsPID(h *runtimeConn, pid int) {
+	if !proto.RuntimeHostsAgentsElsewhere(h.id()) {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h.mu.Lock()

@@ -2892,21 +2892,16 @@ test('the processes sessions run in are told when they change, and again to a no
   const rt = createRuntime({ listSessions: () => [] }, { runtime: 'fake', socketPath: n.path, retryMs: 20, pushDelayMs: 5, refreshMs: 0 })
   t.after(() => rt.stop())
   rt.sessionPid('early', 5000)
-  rt.agentsPid(4100)
   rt.start()
   await n.ready
   await until('runtime ready', () => rt.ready)
-  await until('the other told on connecting', () => n.last('runtime.agents_pid')?.pid === 4100)
   await until('told on connecting', () => n.last('runtime.session_pids')?.pids?.early === 5000)
   rt.sessionPid('late', 5001)
   rt.sessionPid('early', 0)
   await until('told as they change', () => JSON.stringify(n.last('runtime.session_pids')?.pids) === '{"late":5001}')
-  rt.agentsPid()
-  await until('not known any more', () => n.last('runtime.agents_pid')?.pid === 0)
-  rt.agentsPid(4200)
   const hellos = n.hellos
   n.peer.close(new Error('drop for reconnect'))
-  await until('told again', () => n.hellos > hellos && n.last('runtime.agents_pid')?.pid === 4200 && n.last('runtime.session_pids')?.pids?.late === 5001)
+  await until('told again', () => n.hellos > hellos && n.last('runtime.session_pids')?.pids?.late === 5001)
   await rt.stop()
   n.events.length = 0
   rt.start()

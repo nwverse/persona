@@ -44,7 +44,7 @@ func RuntimeTakesSessionID(runtime string) bool {
 }
 
 // RuntimeHostsAgentsElsewhere: runtime only speaks for its sessions, which run below another program's process: it says
-// which (runtime.agents_pid).
+// which (runtime.session_pids, under no session's id).
 func RuntimeHostsAgentsElsewhere(runtime string) bool { return runtime == EnginePaseo }
 
 // EngineNames are the engines a machine may use, with the names the app shows.

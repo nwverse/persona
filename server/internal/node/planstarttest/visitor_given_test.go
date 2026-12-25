@@ -107,7 +107,7 @@ func (w *toolHub) givenRuntimeIn(p *testProc, runtime string, agents int, caps .
 		t.Fatal(err)
 	}
 	if agents > 0 {
-		r.tell(t, "runtime.agents_pid", map[string]any{"pid": agents})
+		r.tell(t, "runtime.session_pids", map[string]any{"pids": map[string]int{"": agents}})
 		_ = r.Call(t.Context(), "test.taken", nil, nil) // refused, after the node has taken it
 	}
 	return r

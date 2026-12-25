@@ -655,7 +655,7 @@ was not told is one the node cannot tell, not the owner's: while the runtime lis
 gets Persona's tools only when it names that session.
 
 Paseo runs all its Agents below its daemon and does not say which process is whose. Its bridge tells the daemon:
-`rt.agentsPid(pid)` (`runtime.agents_pid`), and the node believes only the bridge it started.
+`rt.sessionPid('', pid)`, the process of no session in particular, and the node believes only the bridge it started.
 While that process is not known, a visitor's start in Paseo, and a message to a visitor's session there, are refused. While
 a visitor's session is open in Paseo, or an Agent it started there, **the owner's own Agents in Paseo cannot use Persona's
 tools and commands** (#40319). They are answered an error that says why and what to do: close the visitor's session in

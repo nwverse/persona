@@ -1296,15 +1296,6 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		}
 		return
 	}
-	if event == "runtime.agents_pid" {
-		var p struct {
-			PID int `json:"pid"`
-		}
-		if json.Unmarshal(params, &p) == nil && !h.isDaemon() {
-			rh.reg.setAgentsPID(h, p.PID)
-		}
-		return
-	}
 	if event == "runtime.session_pids" {
 		if !h.isDaemon() {
 			var p struct {
@@ -1312,6 +1303,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			}
 			if json.Unmarshal(params, &p) == nil {
 				rh.reg.setSessionPIDs(h, p.PIDs)
+				rh.reg.setAgentsPID(h, p.PIDs[""])
 			}
 		}
 		return

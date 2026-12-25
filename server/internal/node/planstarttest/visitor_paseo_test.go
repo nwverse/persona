@@ -71,12 +71,12 @@ func TestAVisitorsSessionInPaseo(t *testing.T) {
 	rows(givenOwners, givenVisitor)
 	check("after a restart")
 	next := procs.start("next-daemon")
-	rt.tell(t, "runtime.agents_pid", map[string]any{"pid": next.pid})
+	rt.tell(t, "runtime.session_pids", map[string]any{"pids": map[string]int{"": next.pid}})
 	command = next.child("next-command")
 	rows(givenOwners, givenVisitor)
 	check("once the daemon is another")
 
-	rt.tell(t, "runtime.agents_pid", map[string]any{"pid": 0})
+	rt.tell(t, "runtime.session_pids", map[string]any{"pids": map[string]int{}})
 	rows(givenOwners, givenVisitor)
 	send := func(id string) error {
 		_, err := w.h.call("session.send", map[string]any{"session_id": id, "visitor": id == givenVisitor, "text": "more", "client_msg_id": id})
@@ -207,7 +207,7 @@ func TestTheOwnersAgentsInPaseoComeBackOnceNoVisitorIsThere(t *testing.T) {
 
 	next := procs.start("next-daemon")
 	owners = next.child("owners-next-agent").child("owners-next-command")
-	rt.tell(t, "runtime.agents_pid", map[string]any{"pid": next.pid})
+	rt.tell(t, "runtime.session_pids", map[string]any{"pids": map[string]int{"": next.pid}})
 	lists(proto.StatusOffline)
 	check("once Paseo has started again, with the visitor's session closed", false)
 	lists(proto.StatusWorking)

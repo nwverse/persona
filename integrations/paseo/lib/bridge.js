@@ -770,10 +770,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
 
   // ---- connecting ----
 
-  paseo.on('connected', (info) => {
-    rt.agentsPid(paseo.daemonPid ?? 0) // before its sessions are listed
-    void onPaseo(info)
-  })
+  paseo.on('connected', (info) => void onPaseo(info))
   paseo.on('disconnected', (why) => {
     log(`paseo: disconnected (${why})`)
     clearSettle()
@@ -798,6 +795,7 @@ export function createPaseoBridge(deps = {}, options = {}) {
   })
 
   async function onPaseo(info) {
+    rt.sessionPid('', paseo.daemonPid) // all its sessions run below it; before they are listed
     clearTimeout(awayTimer)
     awayTimer = undefined
     clearSettle()
