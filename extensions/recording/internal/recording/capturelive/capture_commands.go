@@ -107,6 +107,10 @@ func (s *Service) handleStop(w http.ResponseWriter, r *http.Request, id string) 
 	st.updatedAt = now
 	s.recMu.Unlock()
 
+	closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	_ = s.CloseLiveTranscription(closeCtx, id)
+	closeCancel()
+
 	state := "ended"
 	if !already && s.hasActiveFeed(id) {
 		// A live feed still finishing may end itself; the projection reports

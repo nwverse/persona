@@ -560,7 +560,6 @@ internal/quota legacy
 internal/quotacli legacy
 internal/readonlycmd legacy
 internal/recordingcli legacy
-internal/recordinghost legacy
 internal/recordingspeakers legacy
 internal/recordingwire legacy
 internal/relay legacy

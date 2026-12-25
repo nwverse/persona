@@ -77,7 +77,7 @@ internal fun SpaceHome(
     val palette = PersonaTheme.palette
     val name = track?.name ?: slug
     val icon = SpaceIcons.of(track?.iconToken)
-    val history = remember(chats) { HealthEntry.history(chats.orEmpty()) }
+    val history = remember(chats) { SpaceHistory.conversations(chats.orEmpty()) }
     var readMd by remember(slug, api) { mutableStateOf<SpaceMd?>(null) }
     var mdFailed by remember(slug, api) { mutableStateOf(false) }
     LaunchedEffect(slug, api) {

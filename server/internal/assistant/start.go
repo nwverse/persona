@@ -2258,24 +2258,7 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 // message wins), checked and fingerprinted like a message's pick. One that can't run on machine, or runs the other
 // agent kind (launcher_kind.go), refuses the message.
 func (s *Service) sendOnPick(ctx context.Context, machine, sid string, p map[string]any, pick models.ModelPick, lang i18n.Lang) error {
-	if proto.IsExternalLauncher(pick.Launcher) {
-		var err error
-		ctx, err = s.models().ExternalPickContext(ctx, machine, sid, pick)
-		if err != nil {
-			return err
-		}
-	} else {
-		if err := s.models().ModelPickRefusal(ctx, machine, pick.Launcher, lang, true); err != nil {
-			return err
-		}
-		pick.MachineID = machine
-	}
-	if err := errors.Join(s.models().OtherKindPick(ctx, machine, sid, pick.Launcher), s.models().StalePickRefusal(ctx, machine, sid, pick, lang)); err != nil {
-		return err // a pick of another kind, or one out of the session's managed profile: nothing is sent
-	}
-	return models.PreservePermissionMode(p, func() error {
-		return s.models().ApplyAndCheckPickFor(ctx, machine, s.conversationModelPurpose(ctx, machine, sid), p, pick)
-	})
+	return s.models().ApplySendOnPick(ctx, machine, sid, s.conversationModelPurpose(ctx, machine, sid), p, pick, lang)
 }
 
 func (s *Service) conversationModelPurpose(ctx context.Context, machine, sid string) string {

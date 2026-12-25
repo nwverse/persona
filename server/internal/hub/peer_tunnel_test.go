@@ -184,9 +184,7 @@ func startRealTunnelHub(t *testing.T, opts realTunnelHubOpts) *realTunnelHub {
 	}
 
 	h.initMesh(ctx)
-	h.mesh.mu.Lock()
-	h.mesh.ping = [2]time.Duration{300 * time.Millisecond, 2 * time.Second}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetPing(300*time.Millisecond, 2*time.Second)
 	h.startMesh(ctx)
 	h.startDevices(ctx)
 

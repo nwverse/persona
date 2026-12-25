@@ -34,24 +34,6 @@ func (h *sessionRelayHost) LogicalAdapterPick(context.Context, string, proto.Ses
 	return nil
 }
 
-func (h *sessionRelayHost) SendOnPick(ctx context.Context, machine, sid string, params map[string]any, pick ModelPick, _ i18n.Lang) error {
-	if proto.IsExternalLauncher(pick.Launcher) {
-		var err error
-		ctx, err = h.c.ExternalPickContext(ctx, machine, sid, pick)
-		if err != nil {
-			return err
-		}
-	}
-	params["launcher"] = pick.Launcher
-	if pick.Model != "" {
-		params["model"] = pick.Model
-	}
-	if pick.Effort != "" {
-		params["effort"] = pick.Effort
-	}
-	return h.c.ApplyPickedModel(ctx, params)
-}
-
 func newSessionRelayHost(s *Component) *sessionRelayHost {
 	h := &sessionRelayHost{
 		Host:  s.host,

@@ -33,6 +33,7 @@ internal class GovernanceActions(
     val onDeliveryGate: (String) -> Unit,
     val onAcceptLandingGuard: (AcceptLandingGuardSwitch, Boolean) -> Unit = { _, _ -> },
     val onWorkspacePreference: (String) -> Unit,
+    val onReplyWakeDefault: (String) -> Unit,
     val onTaskLessons: (Boolean) -> Unit,
     val onAgentTasks: (Boolean) -> Unit,
     val onWaitUntil: (Boolean) -> Unit,
@@ -109,6 +110,7 @@ internal fun LazyListScope.assistantGovernanceSections(
         config.deliveryGate != null ||
         AcceptLandingGuardSwitch.entries.any { it.value(config) != null } ||
         config.taskWorkspacePreference != null ||
+        config.agentReplyWakeDefault != null ||
         config.startRequestedTasks != null ||
         config.taskLessons != null ||
         config.agentTasks != null ||
@@ -230,6 +232,33 @@ internal fun LazyListScope.assistantGovernanceSections(
                     )
                 }
                 Caption(stringResource(R.string.assistant_governance_workspace_caption))
+            }
+        }
+
+        config.agentReplyWakeDefault?.let { mode ->
+            item("governance-reply-wake-default") {
+                val modes = AssistantGovernanceBounds.REPLY_WAKE_DEFAULTS
+                val selected = modes.indexOf(mode).coerceAtLeast(0)
+                Spacer(Modifier.height(Tokens.Space.s))
+                JCard(Modifier.testTag("governance-reply-wake-default")) {
+                    Text(
+                        stringResource(R.string.assistant_governance_reply_wake_default),
+                        style = PersonaTheme.type.label,
+                        color = PersonaTheme.palette.ink,
+                    )
+                    Spacer(Modifier.height(Tokens.Space.s))
+                    JSegmented(
+                        options = listOf(
+                            JSegment(stringResource(R.string.assistant_governance_reply_wake_immediate)),
+                            JSegment(stringResource(R.string.assistant_governance_reply_wake_deferred)),
+                            JSegment(stringResource(R.string.assistant_governance_reply_wake_none)),
+                        ),
+                        selected = selected,
+                        onSelect = { if (!busy) actions.onReplyWakeDefault(modes[it]) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Caption(stringResource(R.string.assistant_governance_reply_wake_caption))
             }
         }
 

@@ -56,6 +56,8 @@
   "change_readonly_mode": "Read-only task protection: {before} -> {after}. sandbox keeps existing runtime protection (Codex uses a read-only sandbox; Claude uses instructions). prompt uses instructions only, not a security boundary; normal runtime permissions still apply. Applies to new task starts and retries, not running agents. Switch back to sandbox to restore the default.",
   "title_task_workspace_preference": "Task workspace preference",
   "change_task_workspace_preference": "Task workspace preference: {before} → {after}",
+  "title_agent_reply_wake_default": "Wake Persona after Agent replies",
+  "change_agent_reply_wake_default": "Wake Persona after Agent replies: {before} → {after}. Applies to new sends without an explicit reply_wake while Persona messages an Agent on a task it supervises; explicit reply_wake and completion, failure, blocked and question signals still wake Persona immediately.",
   "title_workspace_profile": "Task workspace profile",
   "change_workspace_profile": "Use these naming rules and workspace preferences for future tasks. The details show the saved and proposed values.",
   "title_workspace_digest": "Routine notification digest window",

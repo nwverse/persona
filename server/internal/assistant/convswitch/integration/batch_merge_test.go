@@ -57,7 +57,7 @@ func (r progressReceipts) Observe(ctx context.Context, key convswitch.OperationK
 	} else if sid == "one" {
 		phase = "accepted"
 	}
-	return *convswitch.Started(id, phase, epoch), nil
+	return convswitch.Started(id, phase, epoch), nil
 }
 
 // A second pass commits a terminal decision and a new batch while the
