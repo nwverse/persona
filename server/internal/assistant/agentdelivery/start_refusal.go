@@ -75,11 +75,19 @@ func neverRan(err error) bool {
 // evidence about that send permits another one (phase).
 const phaseLeft proto.SessionDeliveryState = "accepted"
 
+type successorKey struct{}
+
+// ForSuccessor marks ctx as the start of the Agent that takes the task over, with the owner's answer.
+func ForSuccessor(ctx context.Context) context.Context {
+	return context.WithValue(ctx, successorKey{}, true)
+}
+
 // PassToSuccessor records, before the start goes out, that the answer leaves with a new Agent as its first message. A
-// manager that stops meanwhile then neither resumes the old Agent with it nor starts another new one.
+// manager that stops meanwhile then neither resumes the old Agent with it nor starts another new one. Every start comes
+// by here; one that is not marked (ForSuccessor) takes no answer with it, and leaves the receipt in ctx alone.
 func PassToSuccessor(ctx context.Context) error {
 	p, ok := ctx.Value(probeKey{}).(decisionProbe)
-	if !ok {
+	if !ok || ctx.Value(successorKey{}) == nil {
 		return nil
 	}
 	next := *p.receipt

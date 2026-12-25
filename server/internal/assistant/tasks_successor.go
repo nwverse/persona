@@ -121,7 +121,7 @@ func (s *Service) startTaskSuccessor(ctx context.Context, t Todo, last proto.Ses
 		}
 	}
 	sup := supervisorOf(t)
-	c, err := s.startResolved(sctx, resolved, params, launchCustodyMeta{
+	c, err := s.startResolved(agentdelivery.ForSuccessor(sctx), resolved, params, launchCustodyMeta{
 		ParentKind: db.CustodyParentConversation, ParentSession: sup, Origin: "task_successor", TodoID: t.ID, confirmed: confirmed,
 	})
 	if err != nil {

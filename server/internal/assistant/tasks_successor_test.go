@@ -544,3 +544,19 @@ func TestTaskSuccessorRuntimeFromOwnerCard(t *testing.T) {
 		return deliverytest.ChosenEngineEnd{Wakes: len(wakes), Starts: startCalls(f)[before:], Receipt: askOf(s, todo.ID).Answer}
 	})
 }
+
+// A pipeline stage starts its Agent by the same way as a successor. An owner's answer under way there stays as it is.
+func TestRoleStageStartLeavesAnOwnerAnswerAlone(t *testing.T) {
+	s, f, todo, _, _ := conclusionServiceOn(t, todoTestDB(t), false)
+	before, saves := len(startCalls(f)), 0
+	answer := decisionAnswerReceipt{Delivery: decisionAnswerPending, ProbeMachine: "box", ProbeSession: "old", ProbeID: "msg"}
+	was := answer
+	ctx := answer.WithProbe(t.Context(), func(_, _ *decisionAnswerReceipt) error { saves++; return nil })
+	resolved := assistantwire.ResolvedLaunchWire{Machine: "box", Todo: todo.ID, Runtime: "claude", LegacyLauncher: "claude", Workdir: "/code"}
+	if _, err := s.startRoleWorker(ctx, todo, resolved, nil, nil, "Check the fix.", "Review", ""); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(startCalls(f)) - before; n != 1 || saves != 0 || answer != was {
+		t.Fatalf("%d starts, %d saves of the answer: %+v", n, saves, answer)
+	}
+}

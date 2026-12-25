@@ -61,7 +61,13 @@ func TestAnswerPassedToASuccessor(t *testing.T) {
 		r = decisionAnswerReceipt{Delivery: "pending", UpdatedAt: time.Now(), ProbeMachine: "box", ProbeSession: "s1", ProbeID: "msg-1", NeedsReconcile: true,
 			SuccessorRuntime: "claude", HandbackReason: "resume_not_allowed", ProbePhase: proto.SessionDeliveryRejected, Resume: decisionResume{Required: true, Entity: "s1"}}
 		saved = 0
-		return r.WithProbe(context.Background(), func(_, _ *DecisionAnswerReceipt) error { saved++; return nil })
+		return ForSuccessor(r.WithProbe(context.Background(), func(_, _ *DecisionAnswerReceipt) error { saved++; return nil }))
+	}
+	// Another Agent's start, with the same receipt in its context.
+	fresh()
+	was := r
+	if err := PassToSuccessor(r.WithProbe(context.Background(), func(_, _ *DecisionAnswerReceipt) error { saved++; return nil })); err != nil || saved != 0 || r != was {
+		t.Fatalf("a start that is not the successor's took the answer (%v, saved %d): %+v", err, saved, r)
 	}
 	ctx := fresh()
 	if err := PassToSuccessor(ctx); err != nil || saved != 1 || r.HandbackPending() {
