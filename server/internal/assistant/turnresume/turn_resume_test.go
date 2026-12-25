@@ -152,12 +152,17 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 	for _, tc := range []struct {
 		name, words, kind string
 		live, queued      bool
+		row               proto.Session
 		state             string
 		sends             int
 	}{
 		{name: "passing error, seen live", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true, state: db.TurnNeedsManual},
 		{name: "used up quota, seen live", words: "You've hit your session limit", kind: proto.TurnErrorUsageLimit, live: true, queued: true, state: db.TurnNeedsManual},
 		{name: "left open by an older hub", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true, state: db.TurnNeedsManual},
+		{name: "agy had gone on to the message when the restart killed it", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true,
+			row: proto.Session{TurnErrorKind: proto.TurnErrorStopped, TurnError: "agy acp exited (SIGTERM)"}, state: db.TurnResuming, sends: 1},
+		{name: "the restart stopped it", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true,
+			row: proto.Session{Capabilities: &proto.SessionCapabilities{StopCause: proto.StopRestart}}, state: db.TurnResuming, sends: 1},
 		{name: "a turn of its own after the error", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", state: db.TurnResuming, sends: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -166,7 +171,10 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 			h.fs.rows[rapidOwnerID].CreatedAt = now.Add(-2 * time.Minute)
 			h.fs.rows[rapidOwnerID].UpdatedAt = now.Add(-2 * time.Minute)
 			h.fh.historyOK = true
-			h.fh.historyRow = proto.Session{SessionID: "s1", Status: proto.StatusIdle, TurnError: tc.words, TurnErrorKind: tc.kind}
+			h.fh.historyRow = proto.Session{SessionID: "s1", Status: proto.StatusIdle, TurnError: tc.words, TurnErrorKind: tc.kind, Capabilities: tc.row.Capabilities}
+			if tc.row.TurnError != "" {
+				h.fh.historyRow.TurnError, h.fh.historyRow.TurnErrorKind = tc.row.TurnError, tc.row.TurnErrorKind
+			}
 			h.fh.items = []proto.Item{
 				{ID: "u0#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check the build", ClientMsgID: "earlier", TS: now.Add(-10 * time.Minute)},
 				{ID: "a0#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "API Error: " + tc.words, IsError: true, TS: now.Add(-time.Minute)},
@@ -174,7 +182,7 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 			}
 			if tc.live {
 				h.comp.SettleLedger(t.Context(), "m1", h.fh.historyRow)
-				if row := h.row(); row.State != tc.state {
+				if row := h.row(); (row.State == db.TurnNeedsManual) != (tc.state == db.TurnNeedsManual) {
 					t.Errorf("the turn's end left the message %s", row.State)
 				}
 			}

@@ -29,6 +29,8 @@ func TestAssessTurnResumeTiesAJoinedMessageToTheErrorBeforeIt(t *testing.T) {
 			with(joined, func(it *proto.Item) { it.ClientMsgID, it.TS = "earlier", at(5) }), joined}},
 		{name: "a notice of the runtime, then the end mark", failed: true, items: []proto.Item{opening, work,
 			with(broken, func(it *proto.Item) { it.Role, it.Kind, it.IsError = "system", proto.KindNotice, true }), {Kind: "turn_duration", TS: at(30)}, joined}},
+		{name: "another turn between the error and the message", items: []proto.Item{opening, work, broken,
+			with(opening, func(it *proto.Item) { it.ClientMsgID, it.TS = "second", at(30) }), joined}},
 		{name: "a turn of its own after the error", items: []proto.Item{opening, work, broken,
 			with(joined, func(it *proto.Item) { it.Queued = false })}},
 		{name: "sent after the error", items: []proto.Item{opening, work, broken, with(joined, func(it *proto.Item) { it.TS = at(31) })}},
@@ -58,9 +60,11 @@ func TestAssessTurnResumeFailedBeforeProperties(t *testing.T) {
 		"error": {Role: "assistant", Kind: proto.KindText, Text: "API Error: 503 upstream unavailable"},
 		"tool":  {Role: "assistant", Kind: proto.KindToolUse, ToolName: "Read"},
 		"user":  {Role: "user", Kind: proto.KindText, Text: "one more thing", Queued: true},
+		"open":  {Role: "user", Kind: proto.KindText, Text: "another turn"},
+		"done":  {Role: "user", Kind: proto.KindToolResult, ToolUseID: "t0", Text: "ok"},
 		"end":   {Kind: "turn_duration"},
 	}
-	names := []string{"text", "error", "tool", "user", "end"}
+	names := []string{"text", "error", "tool", "done", "user", "open", "end"}
 	rapid.Check(t, func(t *rapid.T) {
 		start, sent := time.Date(2026, 1, 5, 10, 0, 0, 0, time.UTC), rapid.IntRange(0, 20).Draw(t, "sent")
 		var items []proto.Item
@@ -82,7 +86,7 @@ func TestAssessTurnResumeFailedBeforeProperties(t *testing.T) {
 		add(proto.Item{Role: "user", Kind: proto.KindText, Text: "and the tests", ClientMsgID: "joined", Queued: true}, sent)
 		for _, name := range rapid.SliceOfN(rapid.SampledFrom(names), 0, 3).Draw(t, "after") {
 			add(kinds[name], 21)
-			later = later || name == "user" // what another input brings is not the owner's turn
+			later = later || name == "user" || name == "open" // what another input brings is not the owner's turn
 			want = want && (later || name == "end")
 		}
 		if b, reason := AssessTurnResume(items, false, "joined"); reason == TurnResumeEligible && b.FailedBefore() != want {

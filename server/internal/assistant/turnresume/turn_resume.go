@@ -229,9 +229,13 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
 		return
 	}
+	failure := "" // the error the conversation rests with, unless the restart itself stopped it
 	if row, ok := c.host.HistorySession(ctx, active.MachineID, active.SessionID); ok {
 		if row.IsDeleted() {
 			return
+		}
+		if row.Capabilities == nil || row.Capabilities.StopCause != proto.StopRestart {
+			failure = row.TurnError
 		}
 		if row.Capabilities != nil && (row.Capabilities.StopCause == proto.StopUser || row.Capabilities.StopCause == proto.StopExit) {
 			c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
@@ -315,8 +319,10 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
 		return
 	}
-	if reason == transcript.TurnResumeEligible && boundary.FailedBefore() {
-		// Its turn's failure is taken care of like any other: a passing one is continued, the rest waits for the owner.
+	if reason == transcript.TurnResumeEligible && boundary.FailedBefore() && boundary.MatchesOwnerFailure(failure) {
+		// The conversation still rests with the error of the turn that the message had joined. It is taken care of like
+		// any failed turn: a passing one is continued, the rest waits for the owner. A message that the runtime had
+		// gone on to when the restart killed it is continued below.
 		c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
 		return
 	}

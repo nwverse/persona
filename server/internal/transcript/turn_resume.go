@@ -460,7 +460,7 @@ func isTurnFailure(it proto.Item) bool {
 func failureBeforeInput(before []proto.Item, at time.Time) string {
 	for _, it := range slices.Backward(before) {
 		switch {
-		case it.Role == "user" && it.ToolUseID == "", it.Kind == "turn_duration":
+		case it.Role == "user" && it.ToolUseID == "" && it.Queued, it.Kind == "turn_duration":
 			continue // other messages that joined the turn, and its end mark
 		case !isTurnFailure(it) || at.IsZero() || it.TS.Before(at):
 			return ""
