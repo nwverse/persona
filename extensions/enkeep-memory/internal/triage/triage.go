@@ -606,7 +606,7 @@ func isViewedOnlyDoc(signals []string) bool {
 // DigestOnly.
 func eventHasSubstance(c Chat, lines []norm.Line) (bool, string) {
 	m := c.Meta
-	if meaningfulText(m.Note) || meaningfulText(m.Content) || hasLabeledLine(lines, "备注：", "正文：") {
+	if meaningfulText(m.Note) || meaningfulText(m.Content) || hasLabeledLine(lines, "备注：", docBodyLabel) {
 		return true, "含备注或正文的日程"
 	}
 	title := strings.TrimSpace(m.Title)

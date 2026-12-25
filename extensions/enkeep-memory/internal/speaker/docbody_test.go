@@ -85,10 +85,38 @@ func TestAttributeDocBodyTable(t *testing.T) {
 			},
 		},
 		{
-			name:        "timestamp field line is not a chat header",
+			name:        "multi-section chinese weekly report with repeated section fields stays own",
 			wantSuspect: "",
 			segs: []docSeg{
-				{"时间：2026-03-10 10:00\n背景：记录一次常规方案复盘。\n结论：保持现有分桶策略不变。", true},
+				{"# 本周进展\n## 1. 检索优化\n背景：当前召回延迟偏高。\n方案：改为先过滤再重排。\n结论：下周二灰度。\n\n## 2. 内存治理\n背景：峰值接近 1 GiB。\n方案：分批释放缓存。\n结论：已完成压测。", true},
+			},
+		},
+		{
+			name:        "authored meeting minutes with timestamp field and multiple topic sections stay own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"# 项目周会纪要\n时间：2026-03-10 10:00\n参会人：Sam Example、Kim Sample\n\n## 议题一：文档归属\n结论：改用整篇判断。\n负责人：我\n\n## 议题二：性能压测\n结论：周末补跑一轮。\n负责人：Kim Sample", true},
+			},
+		},
+		{
+			name:        "single-section doc with timestamp field and consecutive repeated note labels stays own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"时间：2026-03-10 10:00\n背景：整理上半年的重点规划。\n\n第一阶段先稳住核心链路。\n注意：不要改动现有接口签名。\n\n第二阶段再做自动归档。\n注意：上线前需要双跑一周。", true},
+			},
+		},
+		{
+			name:        "english multi-section proposal with repeated labels stays own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"## Service A\nGoal: cut p99 latency by 40%.\nRisk: cache cold start.\n\n## Service B\nGoal: drop idle memory below 512 MiB.\nRisk: slower backfill throughput.", true},
+			},
+		},
+		{
+			name:        "mid-sentence clock time in prose stays own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"我们约定明天 10:00 开会讨论灰度方案，下午再确认发布窗口。", true},
 			},
 		},
 		{
@@ -106,17 +134,17 @@ func TestAttributeDocBodyTable(t *testing.T) {
 			},
 		},
 		{
-			name:        "bullet, task list, and markdown table stay own",
+			name:        "task list and plain markdown table with repeated cells stay own",
 			wantSuspect: "",
 			segs: []docSeg{
-				{"- [ ] First task\n- [x] Second task\n| Bed | Crop |\n| --- | --- |\n| North | Basil |", true},
+				{"- [ ] First task\n- [x] Second task\n| 模块 | 负责人 | 状态 |\n| --- | --- | --- |\n| 检索优化 | 我 | 已完成 |\n| 内存治理 | 我 | 进行中 |", true},
 			},
 		},
 		{
 			name:        "ordinary at-mention prose stays own",
 			wantSuspect: "",
 			segs: []docSeg{
-				{"@张三 请确认本周发布清单。\n@Sam please confirm the checklist by Friday.", true},
+				{"@张三 请确认本周发布清单。\n@Sam Example please confirm the checklist by Friday.", true},
 			},
 		},
 		{
@@ -283,10 +311,31 @@ func TestAttributeDocBodyTable(t *testing.T) {
 			},
 		},
 		{
-			name:        "chinese forwarded-from marker marks whole doc suspect",
+			name:        "chinese forwarded-from and short zhuanzi markers mark whole doc suspect",
 			wantSuspect: "forward",
 			segs: []docSeg{
-				{"转发自 张三\n\n第一段别人的观点。\n\n第二段别人的观点。", false},
+				{"转发自 张三\n\n第一段别人的观点。", false},
+			},
+		},
+		{
+			name:        "chinese short zhuanzi marker marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"转自 行业周报\n\n原文观点摘录。", false},
+			},
+		},
+		{
+			name:        "forwarded chat history brackets mark whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"请看下面记录：\n[聊天记录]\n关于发布窗口的讨论。", false},
+			},
+		},
+		{
+			name:        "merged forwarded chat history brackets mark whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"[合并转发的聊天记录]\n下周三先灰度 10%。", false},
 			},
 		},
 		{
@@ -297,10 +346,38 @@ func TestAttributeDocBodyTable(t *testing.T) {
 			},
 		},
 		{
-			name:        "english from header marks whole doc suspect",
+			name:        "bold-wrapped english From header marks whole doc suspect",
 			wantSuspect: "forward",
 			segs: []docSeg{
-				{"My note.\nFrom: Sam Example <sam@example.com>\nSubject: Proposal\n\nTheir body.", false},
+				{"**From:** Sam Example <sam@example.com>\n\nI disagree with this plan.", false},
+			},
+		},
+		{
+			name:        "bold-wrapped chinese sender and forward separator mark whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"**发件人：** 张三\n\n建议推迟上线。", false},
+			},
+		},
+		{
+			name:        "bold-wrapped forwarded separator marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"**---------- Forwarded message ----------**\nOriginal body.", false},
+			},
+		},
+		{
+			name:        "list-wrapped and table-wrapped mail sender mark whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"- 发件人：Sam Example\n- 建议推迟发布。", false},
+			},
+		},
+		{
+			name:        "table-wrapped mail sender marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"| 发件人：Sam Example | 主题：方案评审 |", false},
 			},
 		},
 
@@ -320,31 +397,80 @@ func TestAttributeDocBodyTable(t *testing.T) {
 			},
 		},
 		{
-			name:        "chinese reply lead-ins with and without prefix mark whole doc suspect",
+			name:        "bold-wrapped and table-wrapped wrote lead-ins mark whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"**On Tue, Mar 3, 2026, Sam Example wrote:**\nLet's wait until Friday.", false},
+			},
+		},
+		{
+			name:        "table-wrapped wrote lead-in marks whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"| On Tue, Mar 3, Sam wrote: | Let's wait. |", false},
+			},
+		},
+		{
+			name:        "chinese reply lead-in without prefix marks whole doc suspect",
 			wantSuspect: "reply",
 			segs: []docSeg{
 				{"Agreed.\n2026年3月3日 10:00，Kim Sample 写道：\n不同意这个方案。", false},
 			},
 		},
 		{
-			name:        "pasted chinese at-reply lead marks whole doc suspect",
+			name:        "pasted chinese at-reply, bold, list, and table forms mark whole doc suspect",
 			wantSuspect: "reply",
 			segs: []docSeg{
-				{"回复 @张三：不同意这个方案，建议立刻回滚。", false},
+				{"**回复 @张三：** 不同意这个方案，建议立刻回滚。", false},
 			},
 		},
 		{
-			name:        "pasted chinese quote-reply lead marks whole doc suspect",
+			name:        "list-wrapped chinese at-reply marks whole doc suspect",
 			wantSuspect: "reply",
 			segs: []docSeg{
-				{"引用 @李四：先把接口限流调低再观察。", false},
+				{"- 回复 @张三：不同意这个方案，建议立刻回滚。", false},
 			},
 		},
 		{
-			name:        "pasted english reply-to lead marks whole doc suspect",
+			name:        "table-wrapped chinese at-reply marks whole doc suspect",
 			wantSuspect: "reply",
 			segs: []docSeg{
-				{"Reply to @Sam Example: agreed, let's roll back first.", false},
+				{"| 回复 @张三：不同意这个方案 |", false},
+			},
+		},
+		{
+			name:        "reply or quote lead without at-sign marks whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"引用 李四：先把接口限流调低再观察。", false},
+			},
+		},
+		{
+			name:        "english reply-to without at-sign marks whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"Reply to Sam Example: agreed, let's roll back first.", false},
+			},
+		},
+		{
+			name:        "multi-word english names in at-reply mark whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"Sam Example @Kim Sample: let's hold off until Friday.\nKim Sample @Sam Example: agreed, I will pause the rollout.", false},
+			},
+		},
+		{
+			name:        "three-word and non-ascii names in at-reply mark whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"Reply to @Mary Jane Watson: agreed, let's roll back first.", false},
+			},
+		},
+		{
+			name:        "non-ascii multi-word name in at-reply marks whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"Reply to @José García: please check the logs.", false},
 			},
 		},
 		{
@@ -364,6 +490,41 @@ func TestAttributeDocBodyTable(t *testing.T) {
 			},
 		},
 		{
+			name:        "bold-wrapped and list-wrapped chat timestamps mark whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"**10:02 Sam Example:** let's hold off on this release.", false},
+			},
+		},
+		{
+			name:        "list-wrapped stamped chat lines mark whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"- 10:02 Sam Example: the beds are ready\n- 10:03 Kim Sample: I will water them", false},
+			},
+		},
+		{
+			name:        "numbered list-wrapped bracketed chat line marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"1. [2026-03-10 10:02] 张三：先别合并", false},
+			},
+		},
+		{
+			name:        "table-wrapped bare clock cell marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"| 10:02 | 张三 | 我觉得这个方案风险太大，先别上线 |", false},
+			},
+		},
+		{
+			name:        "table-wrapped name-clock cell marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"| 张三 14:23 | 不同意这个方案，先别上线 |", false},
+			},
+		},
+		{
 			name:        "dated chat excerpt marks whole doc suspect",
 			wantSuspect: "chat",
 			segs: []docSeg{
@@ -371,17 +532,31 @@ func TestAttributeDocBodyTable(t *testing.T) {
 			},
 		},
 		{
-			name:        "bracketed dated chat excerpt marks whole doc suspect",
+			name:        "bracketed clock without space before speaker marks whole doc suspect",
 			wantSuspect: "chat",
 			segs: []docSeg{
-				{"[2026/03/03 10:05:12] Kim Sample: another line\nwrapped detail", false},
+				{"[10:02]张三：不同意上线", false},
+			},
+		},
+		{
+			name:        "bracketed dated clock without space before speaker marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"[2026-03-10 10:02]张三：先把限流调低", false},
+			},
+		},
+		{
+			name:        "fullwidth parenthesized and lenticular bracketed clock without space mark whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"（10:02）李四：同意\n【10:03】张三：好的", false},
 			},
 		},
 		{
 			name:        "same-day chat without date or brackets marks whole doc suspect",
 			wantSuspect: "chat",
 			segs: []docSeg{
-				{"张三 14:23\n我觉得这个方案风险太大，先别上线。\n李四 14:25\n同意，等压测过了再看。", false},
+				{"**张三 14:23**\n我觉得这个方案风险太大，先别上线。\n李四 14:25\n同意，等压测过了再看。", false},
 			},
 		},
 		{
@@ -392,17 +567,45 @@ func TestAttributeDocBodyTable(t *testing.T) {
 			},
 		},
 		{
-			name:        "parenthesized timestamp comment header marks whole doc suspect",
+			name:        "inline name plus parenthesized timestamp plus colon and body marks whole doc suspect",
 			wantSuspect: "chat",
 			segs: []docSeg{
-				{"张三（2026-03-10 10:02）：\n@李四 这里需要补充回滚方案。", false},
+				{"张三（2026-03-10 10:02）：不同意这个方案，先别上线。", false},
 			},
 		},
 		{
-			name:        "name and dated timestamp header marks whole doc suspect",
+			name:        "inline name plus short parenthesized clock plus colon and body marks whole doc suspect",
 			wantSuspect: "chat",
 			segs: []docSeg{
-				{"Copied chat:\nSam Example 2026-03-03 10:02\nFirst line from Sam.\n\nMy own follow-up.", false},
+				{"张三（10:02）：建议先回滚。", false},
+			},
+		},
+		{
+			name:        "inline english name plus bracketed or bare clock plus colon and body marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"Sam Example [10:02]: let's revert this change.", false},
+			},
+		},
+		{
+			name:        "inline english name plus parenthesized dated clock plus colon and body marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"Sam Example (2026-03-10 10:02): I disagree with this plan.", false},
+			},
+		},
+		{
+			name:        "inline english name plus bare clock plus colon and body marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"Sam Example 14:23: I disagree with this plan.", false},
+			},
+		},
+		{
+			name:        "name and dated or bracketed timestamp header marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"Copied chat:\nSam Example 2026-03-03 10:02\nFirst line from Sam.", false},
 			},
 		},
 		{
@@ -443,10 +646,31 @@ func TestAttributeDocBodyTable(t *testing.T) {
 
 		// --- Whole-document suspect: dialogue ---
 		{
-			name:        "multi-speaker dialogue with repeated name marks whole doc suspect",
+			name:        "multi-speaker dialogue with alternating repeat marks whole doc suspect",
 			wantSuspect: "dialogue",
 			segs: []docSeg{
 				{"Sam: shall we plant tomorrow?\nKim: yes, morning works best.\nSam: great, I will bring seeds.", false},
+			},
+		},
+		{
+			name:        "bold-wrapped multi-speaker dialogue marks whole doc suspect",
+			wantSuspect: "dialogue",
+			segs: []docSeg{
+				{"**张三**：明天上线？\n**李四**：风险太大。\n**张三**：那就推迟。", false},
+			},
+		},
+		{
+			name:        "list-wrapped multi-speaker dialogue marks whole doc suspect",
+			wantSuspect: "dialogue",
+			segs: []docSeg{
+				{"- Sam: shall we plant tomorrow?\n- Kim: yes\n- Sam: great", false},
+			},
+		},
+		{
+			name:        "same-section alternating field pairs are accepted as dialogue suspect",
+			wantSuspect: "dialogue",
+			segs: []docSeg{
+				{"负责人：Sam Example\n截止：周五\n负责人：Kim Sample\n截止：下周一", false},
 			},
 		},
 
