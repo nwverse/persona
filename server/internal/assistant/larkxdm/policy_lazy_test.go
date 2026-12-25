@@ -108,7 +108,8 @@ func TestUnrestrictedPolicyInstallAndReadConcurrently(t *testing.T) {
 	wg.Wait()
 }
 
-// slowMachineHost waits in its first MachineID call until released, as a cold settings read would.
+// slowMachineHost counts its MachineID calls; with release set, its first call waits until released, as a cold
+// settings read would.
 type slowMachineHost struct {
 	*testHost
 	calls            atomic.Int32
@@ -116,7 +117,7 @@ type slowMachineHost struct {
 }
 
 func (h *slowMachineHost) MachineID(ctx context.Context) string {
-	if h.calls.Add(1) == 1 {
+	if h.calls.Add(1) == 1 && h.release != nil {
 		close(h.entered)
 		<-h.release
 	}
@@ -228,5 +229,94 @@ func TestARotatedStartKeepsTheTurnsDecision(t *testing.T) {
 	}
 	if req := h.startReqs[1]; req.sessionID != "sess_fresh" || !req.fullSession || req.unrestricted || rec.Unrestricted {
 		t.Fatalf("rotated start %+v, record unrestricted=%v; want the turn's decision, restricted", req, rec.Unrestricted)
+	}
+}
+
+// A repeated hand-over of a request that already started reads neither the owner's switch nor this computer's name:
+// a cold or stalled settings read never delays it.
+func TestARepeatedHandOverReadsNoSettings(t *testing.T) {
+	for _, full := range []bool{false, true} {
+		h := &slowMachineHost{testHost: &testHost{store: &testStore{}}}
+		s := &Service{newID: h.allocSessionID}
+		s.Bind(h)
+		reads := 0
+		s.SetUnrestrictedPolicy(func(context.Context) bool { reads++; return false })
+		b := s.larkxDMBook()
+		b.records, b.loaded = map[string]*record{}, true
+		turn := basePhase1Turn()
+		turn.RequestID, turn.FullSession = "om_once", full
+		if err := s.Start(t.Context(), turn); err != nil {
+			t.Fatal(err)
+		}
+		machineReads, switchReads := h.calls.Load(), reads
+		if err := s.Start(t.Context(), turn); err != nil {
+			t.Fatalf("full=%v: repeated hand-over: %v", full, err)
+		}
+		if h.calls.Load() != machineReads || reads != switchReads || len(h.startReqs) != 1 {
+			t.Fatalf("full=%v: the repeat read the computer's name %d more times and the switch %d more times, starts %d; want none and one start",
+				full, h.calls.Load()-machineReads, reads-switchReads, len(h.startReqs))
+		}
+	}
+}
+
+// While one hand-over reads the switch and this computer's name outside the book's lock, another hand-over of the
+// same request takes it and starts it. The first sees that when it locks again and does not start the request twice.
+func TestAHandOverTakenMeanwhileStartsOnce(t *testing.T) {
+	ctx := context.Background()
+	h := &slowMachineHost{testHost: &testHost{store: &testStore{}}, entered: make(chan struct{}), release: make(chan struct{})}
+	s := &Service{newID: h.allocSessionID}
+	s.Bind(h)
+	b := s.larkxDMBook()
+	b.records, b.loaded = map[string]*record{}, true
+	var starts atomic.Int32
+	started, finish := make(chan struct{}), make(chan struct{})
+	h.startReturnID = func(req testStartCall) string {
+		if starts.Add(1) == 1 {
+			close(started)
+			<-finish
+		}
+		return req.sessionID
+	}
+	turn := basePhase1Turn()
+	turn.RequestID = "om_twice"
+
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- s.Start(ctx, turn) }()
+	select {
+	case <-h.entered:
+	case err := <-firstDone:
+		t.Fatalf("the first hand-over did not read the computer's name: %v", err)
+	}
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- s.Start(ctx, turn) }()
+	select {
+	case <-started:
+	case err := <-secondDone:
+		close(h.release)
+		t.Fatalf("the second hand-over did not start the request: %v", err)
+	case <-time.After(5 * time.Second):
+		close(h.release)
+		t.Fatal("the second hand-over waited for the first one's settings read")
+	}
+
+	close(h.release)
+	select {
+	case err := <-firstDone:
+		if err != nil {
+			t.Fatalf("first hand-over: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(finish)
+		t.Fatal("the first hand-over waited for the second one's start")
+	}
+	close(finish)
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second hand-over: %v", err)
+	}
+	rec := b.records[key(string(turn.SenderID), string(turn.ChatID))]
+	// h.starts holds every start prompt and every text sent to a session: the first hand-over must add neither.
+	if len(h.startReqs) != 1 || len(h.starts) != 1 || rec == nil || !rec.Started || rec.RequestID != "om_twice" {
+		t.Fatalf("starts %d, prompts and sends %d, record %+v; want the request started once and nothing else sent",
+			len(h.startReqs), len(h.starts), rec)
 	}
 }

@@ -169,27 +169,52 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		tuple, _ := json.Marshal([]string{senderID, chatID, threadRoot})
 		k = "group:" + hash(string(tuple))
 	}
-	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on. The
-	// owner's switch is read once for the turn: its record and every start it makes use this one decision. The switch
-	// and this computer's name are read before the book's lock: either read may wait on the settings store.
+	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on.
 	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
-	unrestricted := fullSession && s.unrestrictedEnabled(ctx)
-	machine := h.MachineID(ctx)
 	b := s.larkxDMBook()
+	// replayed, under b.mu, finishes a repeated hand-over of a request that already started: it retries the topic
+	// binding (after an earlier binding write failed) and never starts the turn twice. It unlocks b.mu when true.
+	replayed := func() bool {
+		rec := b.records[k]
+		if rec == nil || rec.RequestID != requestID || !rec.Started || (rec.State != stateAsked && rec.State != stateSent) {
+			return false
+		}
+		full, machineID, sessionID := rec.FullSession, rec.MachineID, rec.SessionID
+		b.mu.Unlock()
+		if full && sessionID != "" {
+			bindFullSessionThread(ctx, h, chatID, threadRoot, machineID, sessionID)
+		}
+		return true
+	}
 	b.mu.Lock()
 	if err := b.load(ctx, h); err != nil {
 		b.mu.Unlock()
 		return tellRefusal(ctx, h, turn, "", RecordsUnavailable(err))
 	}
+	if replayed() {
+		return nil
+	}
+	seen := b.records[k]
+	var seenRequest, seenState string
+	var seenAt time.Time
+	if seen != nil {
+		seenRequest, seenState, seenAt = seen.RequestID, seen.State, seen.At
+	}
+	b.mu.Unlock()
+	// The owner's switch is read once for the turn: its record and every start it makes use this one decision. The
+	// switch and this computer's name are read after the replay check, which needs neither, and outside the book's
+	// lock: either read may wait on the settings store.
+	unrestricted := fullSession && s.unrestrictedEnabled(ctx)
+	machine := h.MachineID(ctx)
+	b.mu.Lock()
+	if replayed() {
+		return nil
+	}
 	rec := b.records[k]
-	if rec != nil && rec.RequestID == requestID && rec.Started && (rec.State == stateAsked || rec.State == stateSent) {
-		full, machineID, sessionID := rec.FullSession, rec.MachineID, rec.SessionID
+	if rec != nil && rec.RequestID == requestID && (rec != seen || rec.RequestID != seenRequest || rec.State != seenState || !rec.At.Equal(seenAt)) {
+		// Another hand-over of this same request took it while the lock was released and is starting it: this one
+		// must not start it twice.
 		b.mu.Unlock()
-		// A repeated hand-over after an earlier binding write failed retries the topic binding; the turn itself is
-		// already running and must not start twice.
-		if full && sessionID != "" {
-			bindFullSessionThread(ctx, h, chatID, threadRoot, machineID, sessionID)
-		}
 		return nil
 	}
 	idleHours := turn.IdleHours
