@@ -1542,8 +1542,13 @@ func TestTheEndIsNotWaitedOutByTheMinute(t *testing.T) {
 	defer stop()
 	done := make(chan struct{})
 	go func() { defer close(done); r.work.Watch(ctx) }()
+	look := time.NewTicker(20 * time.Millisecond)
+	defer look.Stop()
 	for ctx.Err() == nil && must[*record](t)(r.work.load(sideWork, testID)).Phase != wire.CodeHandoffSealed {
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-look.C:
+		case <-ctx.Done():
+		}
 	}
 	if ctx.Err() != nil {
 		t.Error("the copy was not closed when its time was over")

@@ -387,7 +387,9 @@ func (f *fleet) start() {
 
 func eventually(t *testing.T, what string, ok func() bool) {
 	t.Helper()
-	for end := time.Now().Add(60 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+	look := time.NewTicker(50 * time.Millisecond)
+	defer look.Stop()
+	for end := time.Now().Add(60 * time.Second); time.Now().Before(end); <-look.C {
 		if ok() {
 			return
 		}
