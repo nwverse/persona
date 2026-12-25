@@ -2,6 +2,7 @@ package transcripttext
 
 import (
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -330,6 +331,33 @@ func TestLocalizedPaseoLines(t *testing.T) {
 	for l, want := range map[i18n.Lang]string{i18n.En: "Another session", i18n.Ja: "別のセッション", i18n.ZhHans: transcript.FromSession} {
 		if got := Items(l, untitled)[0]; got.From != want || got.Text != "Found it." {
 			t.Errorf("%s: %+v", l, got)
+		}
+	}
+}
+
+// Every notice a node writes for Orca's notes in a chat (the node-orca catalog, orcahost/journal_notes.go) reaches each
+// reader in their language, its names and words as they were; on a scheduled task's run too, whose notice is a task's.
+func TestOrcaNoticesInTheReadersLanguage(t *testing.T) {
+	raw, err := os.ReadFile("../../i18n/locales/zh-Hans/node-orca.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var texts map[string]string
+	if err := json.Unmarshal(raw, &texts); err != nil || len(texts) < 20 {
+		t.Fatalf("%d notices, %v", len(texts), err)
+	}
+	args := i18n.Args{"name": i18n.Verbatim("Digest “v2”."), "why": i18n.Verbatim("Out of space."), "from": i18n.Verbatim("Grok"), "to": i18n.Verbatim("Claude Code"),
+		"about": i18n.Verbatim("Check the numbers: all."), "task": i18n.Verbatim("修复 the parser"), "number": "12", "title": i18n.Verbatim("Book the room")}
+	for name := range texts {
+		key := "node-orca." + name
+		written := i18n.T(i18n.Default, key, args)
+		for _, l := range i18n.Langs {
+			for _, it := range []proto.Item{{Role: "system", Kind: proto.KindNotice, Text: written},
+				{Role: "system", Kind: proto.KindNotice, Text: written, Task: &proto.TaskNote{Kind: "task", Status: "completed", Title: "Digest"}}} {
+				if got, want := Items(l, []proto.Item{it})[0].Text, i18n.T(l, key, args); got != want {
+					t.Errorf("%s %s: %q, want %q", l, name, got, want)
+				}
+			}
 		}
 	}
 }

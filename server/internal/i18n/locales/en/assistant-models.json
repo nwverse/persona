@@ -90,7 +90,7 @@
   "desc_outbound_compose": "Rewrites outbound message drafts into clear human-facing prose before approval, without tools or full session history. Follows Processing until given its own model.",
   "desc_meeting_answer": "Answers questions asked in a meeting Persona attends, from the meeting's material only.",
   "desc_schedule": "Scheduled tasks, such as the morning briefing, run as Persona's own conversations.",
-  "desc_assistant_supervise": "Follows up and reviews the tasks Persona hands out, so the main chat stays free to answer you: it reads their signals, checks the evidence and sends work back. Nobody waits on it.",
+  "desc_assistant_supervise": "Follows up and reviews the tasks Persona hands out, so the main chat stays free to answer you: it reads their signals, checks the evidence and sends work back. Nobody waits on it. This setting is used only by the standalone background supervisor; Main chat, direction leads and other conversations keep their own model settings when they handle supervision tasks.",
   "desc_meeting_room": "Persona in a recorded meeting: answers the questions asked there, keeps the topics and highlights, and describes photos. Runs only on Claude Code.",
   "desc_meeting_minutes": "Writes a recorded meeting's minutes: a short meeting in one pass, a long one part by part and then merged into the minutes and summary card.",
   "desc_meeting_explainer": "Automatically spots difficult or unfamiliar terms and concepts in live captions during meetings or classes and shows brief private explanations, without occupying the main chat.",

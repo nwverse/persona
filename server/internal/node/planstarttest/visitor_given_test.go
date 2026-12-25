@@ -306,6 +306,70 @@ func TestAVisitorsConversationOnKiro(t *testing.T) {
 	}
 }
 
+// A visitor's start that names no runtime is for a program of the computer's own. A runtime that has a launcher of that name
+// is not asked for it, nothing is kept, and the start may be made again. The owner's start of the same name goes on.
+func TestAVisitorsStartGoesToNoRuntimeItDoesNotName(t *testing.T) {
+	const id = "01a20000-0000-7000-8000-0000000000a6"
+	for _, runtime := range []string{"hermes", "kiro"} {
+		w, procs := watchTools(newVisitorNodeHarness(t, realHome(t), nil)), newTestProcs(t)
+		rt := w.givenRuntime(procs.start("bridge-"+runtime), runtime)
+		starts := map[string]map[string]any{"session.start": givenStart(w, runtime, id)}
+		if runtime == "kiro" {
+			starts["assistant.send"] = map[string]any{"launcher": "kiro", "visitor": true, "cwd": filepath.Join(w.h.dir, "assistant"),
+				"new_session_id": id, "text": "How is the project?", "origin": "channel", "origin_known": true}
+		}
+		for method, p := range starts {
+			delete(p, "visitor_runtime")
+			rt.onStart(func(p map[string]any) string { t.Errorf("%s was asked for %v", runtime, p); return id })
+			for range 2 {
+				_, err := w.h.call(method, p)
+				if re := (*rpc.Error)(nil); !errors.As(err, &re) || re.Code != "visitor_unsupported" || !strings.Contains(re.Message, "nothing was started") ||
+					!strings.Contains(string(re.Data), `"delivered":"none"`) {
+					t.Errorf("%s on %s: %v", method, runtime, err)
+				}
+				if st := string(w.h.state(id)); st != "" && st != "null" {
+					t.Errorf("%s on %s: kept %s", method, runtime, st)
+				}
+			}
+			rt.onStart(func(map[string]any) string { return runtime + "-owners-" + strings.ReplaceAll(method, ".", "-") })
+			delete(p, "visitor")
+			if _, err := w.h.call(method, p); err != nil {
+				t.Errorf("the owner's %s on %s: %v", method, runtime, err)
+			}
+		}
+	}
+}
+
+// A command below the process of a visitor's conversation is that conversation's for as long as the process runs, also when
+// the conversation is closed, and no visitor's session is running.
+func TestACommandOfAClosedVisitorsConversationIsItsOwn(t *testing.T) {
+	const id = "kiro-01a20000-0000-7000-8000-0000000000a7"
+	w, procs := watchTools(newVisitorNodeHarness(t, realHome(t), nil)), newTestProcs(t)
+	bridge, terminal := procs.start("bridge"), procs.start("terminal")
+	rt := w.givenRuntime(bridge, "kiro")
+	rt.onStart(func(map[string]any) string { return id })
+	if _, err := w.h.call("assistant.send", map[string]any{"launcher": "kiro", "visitor": true, "visitor_runtime": "kiro", "cwd": filepath.Join(w.h.dir, "assistant"),
+		"new_session_id": id, "text": "How is the project?", "origin": "channel", "origin_known": true}); err != nil {
+		t.Fatal(err)
+	}
+	worker := bridge.child("worker")
+	command := worker.child("command")
+	rt.tell(t, "runtime.session_pids", map[string]any{"pids": map[string]int{id: worker.pid}})
+	w.runs(rt.Peer, proto.StatusWorking, time.Now(), id)
+	check := func(when string) {
+		t.Helper()
+		if as := w.calls(command, id, "", givenOwners, piMadeUp); !all(as, id) {
+			t.Errorf("%s: a command of the visitor's asked as %q", when, as)
+		}
+		if as := w.calls(terminal, ""); !all(as, "") {
+			t.Errorf("%s: the owner's terminal asked as %q", when, as)
+		}
+	}
+	check("while it runs")
+	w.runs(rt.Peer, proto.StatusOffline, time.Now(), id)
+	check("once it is closed")
+}
+
 // Where nothing tells which process a session runs in, as on Windows or where the runtime's sessions run elsewhere, a
 // visitor's start is refused with the reason, and the runtime is not asked.
 func TestAVisitorsStartWhereItsProcessIsNotKnownSaysWhy(t *testing.T) {

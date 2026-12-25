@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -63,4 +64,25 @@ func (p scopedSchedulePort) Retire(ctx context.Context, ownerKey string, taskID 
 		return modapi.ErrScheduleUnavailable
 	}
 	return p.backend.RetireOwnedTask(ctx, p.moduleID, ownerKey, taskID)
+}
+
+func (p scopedSchedulePort) AuthorizeCollector(ctx context.Context, ownerKey string, spec modapi.CollectorSpec) (modapi.OwnedSchedule, error) {
+	if p.backend == nil {
+		return modapi.OwnedSchedule{}, modapi.ErrScheduleUnavailable
+	}
+	return p.backend.AuthorizeOwnedCollector(ctx, p.moduleID, ownerKey, spec)
+}
+
+func (p scopedSchedulePort) RunOwnedManual(ctx context.Context, ownerKey, requestID string) (modapi.OwnedManualRun, error) {
+	if p.backend == nil {
+		return modapi.OwnedManualRun{}, modapi.ErrScheduleUnavailable
+	}
+	return p.backend.RunOwnedManual(ctx, p.moduleID, ownerKey, requestID)
+}
+
+func (p scopedSchedulePort) RunOwnedEvent(ctx context.Context, ownerKey, eventKey, eventName string, mergedAt time.Time) (modapi.OwnedEventRun, error) {
+	if p.backend == nil {
+		return modapi.OwnedEventRun{}, modapi.ErrScheduleUnavailable
+	}
+	return p.backend.RunOwnedEvent(ctx, p.moduleID, ownerKey, eventKey, eventName, mergedAt)
 }

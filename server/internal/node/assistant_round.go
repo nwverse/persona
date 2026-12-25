@@ -189,7 +189,7 @@ func (p *assistantProc) workWord() string {
 // every message (lifecycle) and has said nothing of this one yet, for up to assistantInputKeep. One that never says
 // anything (no command_lifecycle) holds none it did not queue.
 func (p *assistantProc) holdsLocked(w assistantInput) bool {
-	return w.queued || p.lifecycle && time.Since(w.at) <= assistantInputKeep
+	return w.queued || p.lifecycle && time.Since(w.at) <= nodeassistant.InputKeep
 }
 
 // assistantSettle is how long a process that is not working (workingLocked) prints nothing before the node takes it for
@@ -324,11 +324,11 @@ func (n *Node) noteRoundFork(forkID, baseID string) {
 		return
 	}
 	n.mu.Lock()
-	if n.roundForks == nil {
-		n.roundForks = map[string]string{}
+	if n.assistantState.roundForks == nil {
+		n.assistantState.roundForks = map[string]string{}
 	}
-	already := n.roundForks[forkID] == baseID
-	n.roundForks[forkID] = baseID
+	already := n.assistantState.roundForks[forkID] == baseID
+	n.assistantState.roundForks[forkID] = baseID
 	p := n.processes.Session(baseID)
 	n.mu.Unlock()
 	if n.state != nil {
@@ -374,7 +374,7 @@ func (n *Node) roundForkParent(id string) string {
 		return ""
 	}
 	n.mu.Lock()
-	base := n.roundForks[id]
+	base := n.assistantState.roundForks[id]
 	n.mu.Unlock()
 	if base != "" {
 		return base

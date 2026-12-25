@@ -2,8 +2,32 @@ package codexhome
 
 import (
 	"fmt"
+	"sync"
 	"time"
 )
+
+// UnavailableLogGate rate-limits unavailable-home diagnostic lines per Codex
+// home and counts suppressed emissions in between.
+type UnavailableLogGate struct {
+	mu         sync.Mutex
+	last       time.Time
+	suppressed int
+}
+
+// Allow reports whether a diagnostic line may be emitted at now (spaced by at
+// least window) and returns how many earlier lines were suppressed since the
+// last emission.
+func (g *UnavailableLogGate) Allow(now time.Time, window time.Duration) (ok bool, suppressed int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if now.Sub(g.last) < window {
+		g.suppressed++
+		return false, 0
+	}
+	suppressed = g.suppressed
+	g.last, g.suppressed = now, 0
+	return true, suppressed
+}
 
 // UnavailableLogInfo carries the timing and count facts for the one diagnostic
 // line the node emits when a bounded home index cannot verify a home. The node

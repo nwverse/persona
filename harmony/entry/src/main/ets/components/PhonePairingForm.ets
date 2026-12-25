@@ -315,8 +315,8 @@ export struct PhonePairingForm {
             }.margin({ top: 17.67 })
           }
           if (!this.password) { this.accessSection() }
-        }.width('100%').padding({ left: 16, right: 16, top: 29, bottom: 32 })
-      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
+        }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 32 })
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto).clip(true)
     }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
   }
 }

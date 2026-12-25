@@ -20,10 +20,12 @@ function count(source: Payload | undefined, key: string): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.floor(value)) : 0;
 }
 
-/** One line of plain words from Markdown: no emphasis marks, link targets, heading or list markers. */
+/** One line of plain words from Markdown: no emphasis marks, link targets, heading, list, or table pipe markers. */
 export function plainPreview(value: string): string {
   return value.split('\n').map((line: string) => line.trim().replace(/^(?:#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?)/, ''))
-    .filter((line: string) => !!line && !/^(```|~~~)/.test(line)).join(' ')
+    .filter((line: string) => !!line && !/^(```|~~~)/.test(line) && !/^\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?$/.test(line))
+    .map((line: string) => (/^\|.*\|$/.test(line) ? line.slice(1, -1).replace(/\s*\|\s*/g, ' · ').trim() : line))
+    .filter((line: string) => !!line).join(' ')
     .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/(\*\*|__|`)/g, '').replace(/\s+/g, ' ').trim();
 }
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -726,43 +728,57 @@ func TestTellLoopWaitsForClaimAndEnable(t *testing.T) {
 	}
 }
 
-// The five health_ device tools are the host-owned contract served through the manager's HostTools offer and
-// approval pipeline, and the plugin ToolCatalog is their implementation registry. Managers older than the
-// HostTools seam discover them from the manifest, so the manifest declares exactly those five names; new managers
-// deduplicate the declaration against the host offer and the registry's owner seam admits the same names. No other
-// hub-reserved health family name (the legacy intake/strength tools) may be declared here.
-func TestManifestDeclaresExactlyTheHostManagedDeviceTools(t *testing.T) {
+// hostToolsBuild is the UTC build number of the first hub release line that
+// carries the extmgr HostTools offer seam (introduced by the claimed Health
+// authority work). A package that leaves the five device tools undeclared
+// still needs that hub, because the host offer is what serves them.
+const hostToolsBuild = 202612250045
+
+// The five health_ device tools are host-owned contracts served through the
+// manager's HostTools offer and approval pipeline. The manifest must not
+// declare them: a declaration is a reserved-name conflict on hubs that predate
+// the owner exemption, and it exposes per-tool switches that the host offer
+// does not own. The engines floor excludes hubs without HostTools.
+func TestManifestOmitsHostManagedDeviceToolsAndRequiresHostToolsHub(t *testing.T) {
 	var source map[string]any
 	if err := json.Unmarshal(authorManifest, &source); err != nil {
 		t.Fatal(err)
 	}
 	contributes, _ := source["contributes"].(map[string]any)
-	declared, ok := contributes["mcp_tools"].([]any)
-	if !ok {
-		t.Fatal("mcp_tools must declare the five host-managed device tools for older managers")
+	if declared, ok := contributes["mcp_tools"].([]any); ok && len(declared) != 0 {
+		t.Fatalf("manifest mcp_tools = %v, want no host-managed declarations", declared)
 	}
-	catalog := devices.ToolCatalog()
-	if len(declared) != len(catalog) {
-		t.Fatalf("manifest mcp_tools = %d entries, want %d host-managed tools", len(declared), len(catalog))
+	declaredNames := map[string]bool{}
+	if declared, ok := contributes["mcp_tools"].([]any); ok {
+		for _, item := range declared {
+			if entry, ok := item.(map[string]any); ok {
+				name, _ := entry["id"].(string)
+				declaredNames[name] = true
+			}
+		}
 	}
-	for i, descriptor := range catalog {
-		item, ok := declared[i].(map[string]any)
-		if !ok {
-			t.Fatalf("mcp_tools[%d] = %#v, want an object", i, declared[i])
+	for _, descriptor := range devices.ToolCatalog() {
+		if declaredNames[descriptor.Name] {
+			t.Fatalf("%s must not be declared in mcp_tools; it is host-managed", descriptor.Name)
 		}
-		if item["id"] != descriptor.Name {
-			t.Fatalf("mcp_tools[%d].id = %v, want %s", i, item["id"], descriptor.Name)
+	}
+
+	engines, _ := source["engines"].(map[string]any)
+	requirement, _ := engines["persona"].(string)
+	floor := 0
+	for _, bound := range strings.Fields(requirement) {
+		if strings.HasPrefix(bound, ">=") {
+			n, err := strconv.Atoi(strings.TrimPrefix(bound, ">="))
+			if err != nil {
+				t.Fatalf("engines.persona %q: %v", requirement, err)
+			}
+			if n > floor {
+				floor = n
+			}
 		}
-		wantAccess := "read"
-		if !descriptor.ReadOnly {
-			wantAccess = "write"
-		}
-		if item["access"] != wantAccess {
-			t.Fatalf("%s access = %v, want %s", descriptor.Name, item["access"], wantAccess)
-		}
-		if item["agents"] != false {
-			t.Fatalf("%s agents = %v, want false: the host offer owns Agents access", descriptor.Name, item["agents"])
-		}
+	}
+	if floor < hostToolsBuild {
+		t.Fatalf("engines.persona floor %d must be at least %d (HostTools): %q", floor, hostToolsBuild, requirement)
 	}
 }
 

@@ -34,6 +34,8 @@ type taskOwner struct {
 	Direction  string `json:"direction,omitempty"`
 	Tenure     string `json:"tenure,omitempty"`
 	Generation uint64 `json:"generation,omitempty"`
+	// EventsFrom is the exact start of this enabled period, including for interval tasks.
+	EventsFrom time.Time `json:"events_from,omitzero"`
 }
 
 // ErrOwnedTask is returned when a generic task API targets a module-owned
@@ -152,6 +154,10 @@ func (c *Component) SetOwnedTaskEnabled(ctx context.Context, moduleID, key strin
 	next.Enabled = enabled
 	DisabledTransition(old, &next, now)
 	if enabled {
+		// Task copies share the owner pointer, so leave the previous snapshot intact.
+		owner := *old.Owner
+		owner.EventsFrom = now
+		next.Owner = &owner
 		Rearm(old, &next, now)
 		if next.Repeat == RepeatInterval {
 			next.At = now.Add(time.Duration(next.EveryMinutes) * time.Minute)
@@ -238,8 +244,18 @@ func (c *Component) runOwnedSlotOnce(t Task, due, now time.Time, manual, retried
 	if !now.IsZero() && runAt.Before(now.UTC()) {
 		runAt = now.UTC()
 	}
+	runID := "run_" + randomHex(12)
+	requestID := ""
+	eventKey := ""
+	if dispatch != nil {
+		if dispatch.runID != "" {
+			runID = dispatch.runID
+		}
+		requestID = dispatch.manualRequestID
+		eventKey = dispatch.eventKey
+	}
 	run := ScheduleRun{
-		ID:      "run_" + randomHex(12),
+		ID:      runID,
 		Kind:    t.Kind(),
 		RefID:   t.ID,
 		Title:   t.Label(),
@@ -285,9 +301,14 @@ func (c *Component) runOwnedSlotOnce(t Task, due, now time.Time, manual, retried
 		}
 	}
 	occurrence := modapi.ScheduleOccurrence{
-		OwnerKey: cur.Owner.Key,
-		TaskID:   modapi.OwnedScheduleID(cur.ID),
-		RunID:    modapi.ScheduleRunID(run.ID),
+		OwnerKey:  cur.Owner.Key,
+		TaskID:    modapi.OwnedScheduleID(cur.ID),
+		RunID:     modapi.ScheduleRunID(run.ID),
+		RequestID: modapi.ManualRequestID(requestID),
+		EventKey:  eventKey,
+	}
+	if cur.scriptMode() {
+		return c.runOwnedScriptSlot(cur, run, manual, dispatch, consumer, occurrence)
 	}
 	err = consumer.DispatchSchedule(baseCtx, occurrence)
 	if errors.Is(err, modapi.ErrScheduleNotEligible) {
@@ -323,5 +344,5 @@ func (c *Component) settleOwnedSlot(t Task, run ScheduleRun, err error, skipped 
 		// must not retry, alert or start a session for an ineligible occurrence.
 		return taskAttemptResult{task: t, run: run, err: nil, handled: true}
 	}
-	return taskAttemptResult{task: t, run: run, err: err, handled: true}
+	return taskAttemptResult{task: t, run: run, err: err, unknown: run.DeliveryUnknown, handled: true}
 }

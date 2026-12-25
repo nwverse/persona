@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
@@ -261,7 +262,7 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 		allow = append(allow, "Read")
 		allow = append(allow, n.inboxReadRules()...) // inbox_policy.go
 	}
-	allow = append(allow, healthReportRules(cwd)...) // healthdeny.go
+	allow = append(allow, nodeassistant.HealthReportRules(cwd)...)
 	toolFlags := []string{"--mcp-config", string(mcp), "--allowedTools", strings.Join(append([]string{n.assistantTools(legacyMCP)}, allow...), ","), "--tools", builtins}
 	if toolSet != "" {
 		toolFlags = append(toolFlags, "--strict-mcp-config")
@@ -273,8 +274,8 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 	if inbox {
 		deny = append(deny, n.inboxSecretDenyRules()...)
 	}
-	deny = append(deny, n.healthDenyRules(cwd)...)    // healthdeny.go
-	deny = append(deny, spaceSystemDenyRules(cwd)...) // Space system files stay manager-owned (#29846)
+	deny = append(deny, n.healthDenyRules(cwd)...)                  // healthdeny.go
+	deny = append(deny, nodeassistant.SpaceSystemDenyRules(cwd)...) // Space system files stay manager-owned (#29846)
 	if len(deny) > 0 {
 		toolFlags = append(toolFlags, append([]string{"--disallowedTools"}, deny...)...)
 	}
@@ -291,7 +292,7 @@ func claudeShellBuiltins(goos, tools string) string { return nodekit.ClaudeShell
 func (n *Node) assistantCLICommand(shell, launcher, cwd string, itself bool, args, env []string) *exec.Cmd {
 	if runtime.GOOS == "windows" {
 		env = osproc.PowerShellEnvironment(shell, env)
-		env = append(withoutEnv(env, []string{claudePowerShellToolEnv}), claudePowerShellToolEnv+"=1")
+		env = append(withoutEnv(env, []string{claude.PowerShellToolEnv}), claude.PowerShellToolEnv+"=1")
 	}
 	command := n.launcherCommandIn(launcher, envValue(env, "CLAUDE_CONFIG_DIR"), scriptPath)
 	if itself {
@@ -629,7 +630,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if !writePolicy.IsZero() {
 		env = append(env, "PERSONA_MAIN_WRITE_BOUNDARY=1")
 	}
-	var tuiNote, tuiMode, tuiEffort string
+	var tuiNote, tuiMode, tuiEffort, inputJournal string
 	var tuiLine []byte
 	if proto.IsExternalLauncher(launcher) {
 		cmd, cleanupAdapter, err = n.externalCLICommand(startCtx, id, launcher, cwd, execution, args, env)
@@ -643,9 +644,11 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 			tuiMode, tuiEffort = n.tuiStartModes(id, wantMode, execution)
 			full := withStartModes(args, tuiMode, tuiEffort)
 			interactive := n.assistantCLICommand(shell, launcher, cwd, itself, tuiArgs(full), env)
+			inputJournal = n.tuiInputPath(id)
 			printCmd := n.assistantCLICommand(shell, launcher, cwd, itself, full, env)
 			cmd, tuiLine = n.assistantTUICommand(tuiSpec{Session: id, Cwd: cwd, Resume: resume, AcceptBypass: tuiMode == proto.ModeBypass,
-				ConfigDirs: slices.Compact(append([]string{envValue(env, "CLAUDE_CONFIG_DIR")}, n.claudeConfigDirs()...)), SubmitConfirm: execution.TUISubmitConfirm}, interactive, printCmd)
+				ConfigDirs: slices.Compact(append([]string{envValue(env, "CLAUDE_CONFIG_DIR")}, n.claudeConfigDirs()...)), SubmitConfirm: execution.TUISubmitConfirm,
+				InputJournal: inputJournal}, interactive, printCmd)
 		}
 	}
 	cmd, err = n.confineClaudeStart(writePolicy, cwd, cmd)
@@ -656,7 +659,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	msysCmdLine(cmd)
 	var stdin io.WriteCloser
 	var stdout, stderr io.ReadCloser
-	instructions := instructionsDigest(cwd)
+	instructions := nodeassistant.InstructionsDigest(cwd)
 	if runner != nil {
 		ctx, cancel := context.WithTimeout(startCtx, 30*time.Second)
 		if proto.IsExternalLauncher(launcher) {
@@ -699,7 +702,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		catalogDigest: catalog, instructions: instructions, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, visitor: visitor, direct: compaction.direct, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
 		writeLaunchPolicy: writePolicy,
 		mcpRevision:       mounts.Revision,
-		round:             round.anchor != "" && !round.rewind, requireInit: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, tuiNote: tuiNote,
+		round:             round.anchor != "" && !round.rewind, requireInit: round.anchor != "", toolSet: round.toolSet, toolSearch: toolSearch, endpoint: compaction.endpoint, tui: tui, inputJournal: inputJournal, tuiNote: tuiNote,
 		pidStart: assistantPIDStart(cmd)}
 	startedCacheProxy = true
 	if cacheProxy != nil && !visitor && !router {
@@ -725,7 +728,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 	if runner != nil {
 		stderrLogger = log.New(io.Discard, "", 0)
 	}
-	go watchAssistantStderr(stderrLogger, p, stderr)
+	go nodeassistant.WatchStderr(w123StartProc{p}, stderrLogger, stderr)
 	go n.readAssistant(p, stdout)
 	go n.watchClaudeExit(p, cmd, cacheProxy, cleanupMCP, cleanupAdapter, releaseGates)
 	if proto.IsExternalLauncher(launcher) {
@@ -741,19 +744,6 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		}
 	}
 	return p, nil
-}
-
-func assistantStderrPipe(cmd *exec.Cmd) (io.ReadCloser, func(), error) {
-	return nodeassistant.StderrPipe(cmd)
-}
-
-// watchAssistantStderr logs an assistant process's error lines, and, when its stderr ends (it exited) within
-// assistantEarlyExit of born, its last lines whatever they say: it did not start. WSL's "open terminal failed: not a
-// terminal" has no "error" in it, and the assistant stayed silent with nothing in any log (#1994).
-// The tail is kept on the process too (without blank lines and terminal colors): a send that started it reports it when
-// it exits before starting (awaitStart).
-func watchAssistantStderr(logger *log.Logger, p *assistantProc, stderr io.ReadCloser) {
-	nodeassistant.WatchStderr(w123StartProc{p}, logger, stderr)
 }
 
 // ansiRe: terminal color and style sequences (an interactive zsh's prompt plugins print them on stderr).
@@ -802,6 +792,12 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	o.recordAssistantExitError(id, p, waitErr)
 	o.emitDelta(id, "")
 	o.notifySessions()
+	p.mu.Lock()
+	pending := p.tui || p.round // a supervision round runs without the bridge that replays what waits
+	p.mu.Unlock()
+	if pending {
+		go o.recoverTUIInputs(o.firstPromptParent, id)
+	}
 }
 
 const assistantEffortEnv = "CLAUDE_CODE_EFFORT_LEVEL"
@@ -933,6 +929,24 @@ func (d w123StartProc) CmdExitCode() (int, bool) {
 		return 0, false
 	}
 	return d.p.cmd.ProcessState.ExitCode(), true
+}
+
+// RecordUnreadError stores the first stdout-read failure under the process
+// lock for the StopUnreadAssistant port.
+func (d w123StartProc) RecordUnreadError(err error) {
+	d.p.mu.Lock()
+	defer d.p.mu.Unlock()
+	if d.p.unreadErr == nil {
+		d.p.unreadErr = err
+	}
+}
+
+// Stop is the runner-aware lifecycle cleanup: assistantProc.stop marks the
+// process stopped, signals its runner (term then kill escalation), or stops a
+// direct child group. A runner-hosted local launcher needs it so the runner
+// reaps the orphaned interactive child and frees its slot.
+func (d w123StartProc) Stop() {
+	d.p.stop()
 }
 
 func (d w123StartProc) StopProcessGroup() {

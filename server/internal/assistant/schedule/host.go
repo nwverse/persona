@@ -53,8 +53,9 @@ type Host interface {
 	CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool
 	// DefaultPermissionMode is Service.defaultPermissionMode (2 uses).
 	DefaultPermissionMode(ctx context.Context) string
-	// DirectionClearInProgress is Service.directionClearInProgress (1 uses).
-	DirectionClearInProgress(ctx context.Context, machine string, id string) bool
+	// RunWaits reports whether a run waits outside conversation id: while its context is being cleared, or, asked last for
+	// a run that is due, while its latest turn is a safety refusal.
+	RunWaits(ctx context.Context, machine string, id string, due bool) bool
 	// DirectionTaskPrompt is Service.directionTaskPrompt (1 uses).
 	DirectionTaskPrompt(ctx context.Context, t Task, due time.Time, now time.Time, loc *time.Location, manual bool, kb bool) string
 	// EnsureFanoutLoaded is Service.ensureFanoutLoaded (1 uses).

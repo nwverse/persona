@@ -11,13 +11,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/journalwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A chat's controls (#17046, docs/integrations/orca.md "Structured sessions"): its permission mode, plan mode
 // (Orca's interactionMode), effort and model (agentSession.setOption), its name (agentSession.rename), a rewind
-// (agentSession.rewind) and its read mark (agentSession.acknowledgeAttention). An Orca without the method a control
+// (agentSession.rewind) and its read mark (bridge_read.go). An Orca without the method a control
 // needs (status.get's capabilities) refuses it, and says so in the user's words.
 
 // orcaStatusMaxAge: the runtime's status (which controls its chats take) is read again at most this often.
@@ -199,6 +200,7 @@ func (b *Bridge) rename(ctx context.Context, orca, title string) error {
 	b.tabCustomTitles = next
 	b.mu.Unlock()
 	b.bots.noteRename(orca, trimmed)
+	b.local.NameChat(orca, trimmed)
 	return nil
 }
 
@@ -217,8 +219,8 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		return nil, rewindError(rewindUnsupported, "Orca rewinds the conversation only.")
 	}
 	want := orcaSquash(prompt)
-	type message struct{ id, text string }
-	var users []message // the user's messages, newest first
+	type message struct{ id, text, shown string } // its words, and as a page shows them: a long one is cut there
+	var users []message                           // the user's messages, newest first
 	epoch := ""
 	var cursor *orcart.HistoryCursor
 	for range orcaRewindPages {
@@ -226,7 +228,7 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		if cursor != nil {
 			dir = "before"
 		}
-		page, err := b.c.Journal(ctx, orca, dir, cursor, orcaItemsMax)
+		page, err := b.c.Journal(ctx, orca, dir, cursor, journalRows)
 		if err != nil {
 			return nil, orcaWriteErr(err)
 		}
@@ -238,8 +240,9 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		items := page.Items
 		slices.SortFunc(items, func(a, b orcart.JournalItem) int { return cmp.Compare(b.Sequence, a.Sequence) })
 		for _, it := range items {
-			if it.Body.Kind == "message" && it.Body.Role == "user" {
-				users = append(users, message{it.ItemID, orcaSquash(orcaUserText(it.Body))})
+			if text, ok := promptText(it, true); ok {
+				shown, _ := promptText(it, false)
+				users = append(users, message{it.ItemID, text, shown})
 			}
 		}
 		if !page.HasOlder || len(items) == 0 {
@@ -249,8 +252,11 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 	}
 	seen := 0
 	for i, m := range users {
-		if m.text != want {
-			continue
+		if orcaSquash(m.text) != want {
+			if orcaSquash(m.shown) != want {
+				continue
+			}
+			prompt = m.text // the app gets back what it only has in part
 		}
 		if seen++; seen < occurrence {
 			continue
@@ -278,34 +284,27 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 	return nil, rewindError(rewindMismatch, "The message is not where the app saw it. Reload the chat and try again. Nothing was changed.")
 }
 
-// orcaUserText is a user message's words as the user wrote them: its text blocks, one after another.
-func orcaUserText(body orcart.JournalBody) string {
+// promptText is the message to the agent a user row is, its texts one after another as the chat shows them: whole, or with
+// a long one cut as on a page. ok is false for a row that is none and that the apps do not count either: a command, a
+// compaction Orca ran on its own, a subagent's row. A picture alone is a message without words.
+func promptText(row orcart.JournalItem, whole bool) (text string, ok bool) {
+	if row.Body.Role != journalwire.RoleUser || row.AgentID != "" {
+		return "", false
+	}
 	var parts []string
-	for _, b := range body.Blocks {
-		if b.Type == "text" && strings.TrimSpace(b.Text) != "" {
-			parts = append(parts, b.Text)
+	for _, it := range chatItems([]orcart.JournalItem{row}, itemOptions{whole: whole}) {
+		if it.Role == "user" && it.Kind == proto.KindText {
+			parts = append(parts, it.Text)
 		}
 	}
-	return strings.Join(parts, "\n")
+	picture := slices.ContainsFunc(row.Body.Blocks, func(b orcart.JournalBlock) bool { return b.Type == journalwire.BlockImage })
+	return strings.Join(parts, "\n"), picture || len(parts) > 0
 }
 
 // orcaSquash is text with each run of white space as one space: a message as the app shows it (its transcript's or
 // Codex's words) and as Orca's journal keeps it compare alike.
 func orcaSquash(text string) string {
 	return strings.Join(strings.Fields(text), " ")
-}
-
-// seen is session.seen: Orca clears the chat's unread mark up to its journal's end (agentSession.acknowledgeAttention),
-// on an Orca that has it; nothing on one that does not.
-func (b *Bridge) seen(ctx context.Context, orca string) error {
-	if !b.status(ctx).Has(orcart.CapAttentionAck) {
-		return nil
-	}
-	page, err := b.c.Journal(ctx, orca, "tail", nil, 1)
-	if err != nil {
-		return err
-	}
-	return b.c.Seen(ctx, orca, page.Epoch, page.Live)
 }
 
 // orcaControlParams are the params of the calls about a chat's controls.

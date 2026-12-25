@@ -2,6 +2,7 @@ package taskworkspace
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -10,17 +11,47 @@ import (
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
+type retireCall struct {
+	key    string
+	taskID modapi.OwnedScheduleID
+}
+
 type fakeSchedulePort struct {
 	tasks      map[string]modapi.OwnedSchedule
 	enabled    map[string]bool
 	retired    []retireCall
 	ensureErrs map[string]error
 	setErrs    map[string]error
+
+	consumers    map[string]modapi.ScheduleConsumer
+	authorized   map[string]modapi.CollectorSpec
+	runPayload   json.RawMessage
+	runErr       error
+	runUnknown   bool
+	busy         bool
+	runCalls     []fakeManualRun
+	eventCalls   []fakeEventRun
+	inspects     int
+	authorizeErr error
+
+	// holdAfterDispatch is closed once the consumer has accepted admission;
+	// RunOwnedManual/RunOwnedEvent block until releaseArtifact is closed,
+	// letting tests observe the durable execution state without sleeping.
+	holdAfterDispatch chan struct{}
+	releaseArtifact   chan struct{}
 }
 
-type retireCall struct {
-	key    string
-	taskID modapi.OwnedScheduleID
+type fakeManualRun struct {
+	key       string
+	requestID string
+	runID     string
+}
+
+type fakeEventRun struct {
+	key       string
+	eventKey  string
+	eventName string
+	runID     string
 }
 
 func newFakeSchedulePort() *fakeSchedulePort {
@@ -29,10 +60,15 @@ func newFakeSchedulePort() *fakeSchedulePort {
 		enabled:    map[string]bool{},
 		ensureErrs: map[string]error{},
 		setErrs:    map[string]error{},
+		consumers:  map[string]modapi.ScheduleConsumer{},
+		authorized: map[string]modapi.CollectorSpec{},
 	}
 }
 
-func (p *fakeSchedulePort) RegisterSlot(string, modapi.ScheduleConsumer) error { return nil }
+func (p *fakeSchedulePort) RegisterSlot(slot string, consumer modapi.ScheduleConsumer) error {
+	p.consumers[slot] = consumer
+	return nil
+}
 
 func (p *fakeSchedulePort) EnsureTask(_ context.Context, spec modapi.OwnedTaskSpec) (modapi.OwnedSchedule, error) {
 	if err := p.ensureErrs[spec.Key]; err != nil {
@@ -50,6 +86,7 @@ func (p *fakeSchedulePort) EnsureTask(_ context.Context, spec modapi.OwnedTaskSp
 }
 
 func (p *fakeSchedulePort) Inspect(_ context.Context, key string) (modapi.OwnedSchedule, error) {
+	p.inspects++
 	cur, ok := p.tasks[key]
 	if !ok {
 		return modapi.OwnedSchedule{}, modapi.ErrScheduleNotEligible
@@ -84,6 +121,92 @@ func (p *fakeSchedulePort) Retire(_ context.Context, key string, taskID modapi.O
 	return nil
 }
 
+func (p *fakeSchedulePort) AuthorizeCollector(_ context.Context, key string, spec modapi.CollectorSpec) (modapi.OwnedSchedule, error) {
+	if p.authorizeErr != nil {
+		return modapi.OwnedSchedule{}, p.authorizeErr
+	}
+	cur, ok := p.tasks[key]
+	if !ok {
+		cur = modapi.OwnedSchedule{OwnerKey: key, TaskID: modapi.OwnedScheduleID("task-" + key), Generation: 1, Activation: 1, Approved: true}
+	}
+	cur.Collector = modapi.CollectorGrant{
+		Approved:    true,
+		AllowManual: spec.AllowManual,
+		Consumer:    okrCollectionSlot,
+		Generation:  cur.Generation,
+	}
+	p.tasks[key] = cur
+	p.authorized[key] = spec
+	return cur, nil
+}
+
+func (p *fakeSchedulePort) RunOwnedManual(ctx context.Context, key, requestID string) (modapi.OwnedManualRun, error) {
+	if p.busy {
+		return modapi.OwnedManualRun{RunID: modapi.ScheduleRunID("run-busy")}, modapi.ErrOwnedRunBusy
+	}
+	runID := "run-" + requestID
+	p.runCalls = append(p.runCalls, fakeManualRun{key: key, requestID: requestID, runID: runID})
+	occurrence := modapi.ScheduleOccurrence{
+		OwnerKey:  key,
+		TaskID:    modapi.OwnedScheduleID(p.tasks[key].TaskID),
+		RunID:     modapi.ScheduleRunID(runID),
+		RequestID: modapi.ManualRequestID(requestID),
+	}
+	if err := p.executeOccurrence(ctx, occurrence); err != nil {
+		return modapi.OwnedManualRun{RunID: occurrence.RunID}, err
+	}
+	return modapi.OwnedManualRun{RunID: occurrence.RunID, Unknown: p.runUnknown}, nil
+}
+
+func (p *fakeSchedulePort) RunOwnedEvent(ctx context.Context, key, eventKey, eventName string, _ time.Time) (modapi.OwnedEventRun, error) {
+	if p.busy {
+		return modapi.OwnedEventRun{RunID: modapi.ScheduleRunID("run-busy")}, modapi.ErrOwnedRunBusy
+	}
+	runID := "run-" + eventKey
+	p.eventCalls = append(p.eventCalls, fakeEventRun{key: key, eventKey: eventKey, eventName: eventName, runID: runID})
+	occurrence := modapi.ScheduleOccurrence{
+		OwnerKey: key,
+		TaskID:   modapi.OwnedScheduleID(p.tasks[key].TaskID),
+		RunID:    modapi.ScheduleRunID(runID),
+		EventKey: eventKey,
+	}
+	if err := p.executeOccurrence(ctx, occurrence); err != nil {
+		return modapi.OwnedEventRun{RunID: occurrence.RunID}, err
+	}
+	return modapi.OwnedEventRun{RunID: occurrence.RunID, Unknown: p.runUnknown}, nil
+}
+
+func (p *fakeSchedulePort) executeOccurrence(ctx context.Context, occurrence modapi.ScheduleOccurrence) error {
+	consumer, ok := p.consumers[okrCollectionSlot]
+	if !ok {
+		return modapi.ErrScheduleUnavailable
+	}
+	if err := consumer.DispatchSchedule(ctx, occurrence); err != nil {
+		return err
+	}
+	if p.holdAfterDispatch != nil {
+		close(p.holdAfterDispatch)
+		select {
+		case <-p.releaseArtifact:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if p.runErr != nil {
+		return p.runErr
+	}
+	if p.runPayload != nil {
+		artifact, ok := consumer.(modapi.ScheduleArtifactConsumer)
+		if !ok {
+			return modapi.ErrScheduleUnavailable
+		}
+		if err := artifact.DispatchArtifact(ctx, occurrence, p.runPayload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type reconcileDirectionLister struct {
 	seat modapi.WorkspaceDirection
 	dirs []modapi.WorkspaceDirection
@@ -113,6 +236,9 @@ func reconcileFixture(t *testing.T, status okrwire.CycleStatus) (*okrStore, *fak
 	s.directionLister = lister
 	s.schedules = port
 	s.owned = port
+	if err := port.RegisterSlot(okrCollectionSlot, s); err != nil {
+		t.Fatal(err)
+	}
 	return s, port, lister, b
 }
 
@@ -145,6 +271,68 @@ func TestReconcileBindsBeforeArming(t *testing.T) {
 	again, _ := port.Inspect(ctx, key)
 	if again.TaskID != before || !again.Enabled {
 		t.Fatalf("second sweep changed task: %+v", again)
+	}
+}
+
+// TestProofRestampPreservesBindingSortKey guards the authorization CAS: the
+// proof update must keep the "b/" sort index so reconcileCollections still
+// discovers the binding and does not disarm its task as an unknown tenure.
+func TestProofRestampPreservesBindingSortKey(t *testing.T) {
+	ctx := t.Context()
+	s, port, _, _ := reconcileFixture(t, okrwire.CycleStatusActive)
+	if err := s.reconcileCollections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key := collectionKey("direction", "term")
+	record, err := s.get(ctx, okrStateCollection, key)
+	if err != nil || record == nil {
+		t.Fatalf("binding missing before proof restamp: %v", err)
+	}
+	binding, err := okrDecode[collectionBinding](record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := port.Inspect(ctx, key)
+	if err != nil || !before.Enabled {
+		t.Fatalf("task should be armed before restamp: %+v err=%v", before, err)
+	}
+
+	// Production re-authorization re-stamps the proof through the CAS path.
+	view, err := s.activeCollectionCycle(ctx, binding.Direction, binding.Tenure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.stampCollectionProof(ctx, binding, view); err != nil {
+		t.Fatalf("stamp proof: %v", err)
+	}
+
+	records, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc,
+		[]byte("b/"), okrPrefixEnd([]byte("b/")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for i := range records {
+		if string(records[i].Key) == string(okrKey(key)) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("proof update moved binding out of the b/ scan range: %d records", len(records))
+	}
+
+	if err := s.reconcileCollections(ctx); err != nil {
+		t.Fatalf("sweep after proof restamp failed: %v", err)
+	}
+	after, err := port.Inspect(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.Enabled {
+		t.Fatalf("reconcile disabled the armed task after proof restamp: %+v", after)
+	}
+	if after.TaskID != before.TaskID || after.Generation != before.Generation {
+		t.Fatalf("task identity changed: before=%+v after=%+v", before, after)
 	}
 }
 

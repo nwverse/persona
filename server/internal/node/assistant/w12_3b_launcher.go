@@ -38,7 +38,11 @@ func AwaitLocalLauncher(ctx context.Context, d StartProc, answerWait, stopWait t
 			return nil
 		}
 	}
-	d.StopProcessGroup() // the whole process group
+	// Runner-aware stop: it marks p.stopped and sends the runner term/kill
+	// request (or stops the direct child group), so a runner-hosted launcher is
+	// reaped and its slot released instead of leaving an orphaned interactive
+	// child. The external-adapter path below keeps the raw group sweep.
+	d.Stop()
 	select {
 	case <-d.Exited():
 	case <-time.After(stopWait):

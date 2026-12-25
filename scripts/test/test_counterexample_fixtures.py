@@ -72,6 +72,37 @@ def load_fixtures():
     return [(path.name, json.loads(path.read_text(encoding="utf-8"))) for path in sorted(DIR.glob("*.json"))]
 
 
+# windows_path mirrors server/internal/proto/nodepath.go: a drive path (C:\... or C:/...) needs a letter drive and
+# a root separator, and a share path (\\server\share\...) needs non-empty server and share segments, neither "."
+# nor "..".
+def windows_path(p):
+    if len(p) >= 3 and p[1] == ":" and p[2] in ("\\", "/"):
+        code = ord(p[0]) | 0x20
+        return 0x61 <= code <= 0x7A
+    if not p.startswith("\\\\"):
+        return False
+    tail = p[2:]
+    sep = first_path_separator(tail)
+    if sep <= 0:
+        return False
+    server = tail[:sep]
+    if server in (".", ".."):
+        return False
+    after_server = tail[sep + 1 :]
+    share_end = first_path_separator(after_server)
+    share = after_server if share_end < 0 else after_server[:share_end]
+    return share not in ("", ".", "..")
+
+
+def first_path_separator(p):
+    match = re.search(r"[\\/]", p)
+    return -1 if match is None else match.start()
+
+
+def node_abs(p):
+    return p.startswith("/") or windows_path(p)
+
+
 def owner_confirmable(row):
     return (
         row.get("reason") == "unverified"
@@ -82,7 +113,7 @@ def owner_confirmable(row):
         and bool(row.get("launcher"))
         and bool(row.get("agent"))
         and bool(row.get("host"))
-        and str(row.get("workspace", "")).startswith("/")
+        and node_abs(row.get("workspace") or "")
     )
 
 
@@ -128,7 +159,8 @@ def validate_preview(step, where):
 # Security fields compared by permconfirm.samePreviewSlice in
 # server/internal/assistant/task/permconfirm/policy.go. samePreviewSlice normalizes the server's derived
 # owner_confirmable and unverified_cause legacy notes away and treats empty allowed_modes as nil; every other
-# TaskPermissionPreview wire field is compared by value.
+# TaskPermissionPreview wire field is compared by value. The one conditional exception is source: when ownerConfirms
+# holds for the submitted and fresh row, samePreviewSlice copies the fresh source over the submitted one.
 COMPARED_ROW_FIELDS = (
     "requested",
     "effective",
@@ -158,8 +190,21 @@ def canonical_row(row):
     return canonical
 
 
+def owner_confirms(submitted, fresh):
+    sub = canonical_row(submitted)
+    return (
+        sub["source"] == "owner_confirmed"
+        and owner_confirmable(fresh)
+        and sub["revision"] == canonical_row(fresh)["revision"]
+    )
+
+
 def row_changed(before, after):
-    return canonical_row(before) != canonical_row(after)
+    left = canonical_row(before)
+    right = canonical_row(after)
+    if owner_confirms(before, after):
+        left["source"] = right["source"]
+    return left != right
 
 
 def rows_equal(left, right):
@@ -324,7 +369,7 @@ class PreviewDriftComparisonTest(unittest.TestCase):
         changes = {
             "requested": "default",
             "effective": "default",
-            "source": "owner_confirmed",
+            "source": "default",
             "reason": "blocked_dependency",
             "revision": "rev-2",
             "allowed_modes": ["default"],
@@ -377,6 +422,108 @@ class PreviewDriftComparisonTest(unittest.TestCase):
         self.assertFalse(row_changed(self.BASE_ROW, unconfirmable))
         self.assertTrue(owner_confirmable(self.BASE_ROW))
         self.assertFalse(owner_confirmable(unconfirmable))
+
+    def test_owner_confirms_normalizes_source_only_for_owner_confirmed_fresh_rows(self):
+        submitted = self.row(source="owner_confirmed")
+        fresh = self.row(source="launcher")
+        self.assertEqual(submitted["revision"], fresh["revision"])
+        self.assertTrue(owner_confirms(submitted, fresh))
+        self.assertFalse(row_changed(submitted, fresh))
+        self.assertTrue(rows_equal([submitted], [fresh]))
+
+        negative_cases = {
+            "reverse direction": (self.row(source="launcher"), self.row(source="owner_confirmed")),
+            "unrelated source change": (self.row(source="launcher"), self.row(source="default")),
+            "reason is not unverified": (
+                self.row(source="owner_confirmed", reason="blocked_dependency"),
+                self.row(source="launcher", reason="blocked_dependency"),
+            ),
+            "requested is plan": (
+                self.row(source="owner_confirmed", requested="plan"),
+                self.row(source="launcher", requested="plan"),
+            ),
+            "relative workspace": (
+                self.row(source="owner_confirmed", workspace="project/a"),
+                self.row(source="launcher", workspace="project/a"),
+            ),
+            "mismatched revision": (
+                self.row(source="owner_confirmed", revision="rev-1"),
+                self.row(source="launcher", revision="rev-2"),
+            ),
+        }
+        for label, (submitted, fresh) in negative_cases.items():
+            with self.subTest(case=label):
+                self.assertFalse(owner_confirms(submitted, fresh))
+                self.assertTrue(row_changed(submitted, fresh))
+                self.assertFalse(rows_equal([submitted], [fresh]))
+
+    def test_owner_confirmable_workspace_matches_node_abs(self):
+        for label, workspace in (
+            ("POSIX absolute", "/project/a"),
+            ("Windows drive with backslash", "C:\\project\\a"),
+            ("Windows drive with slash", "C:/project/a"),
+            ("UNC share", "\\\\server\\share"),
+            ("UNC share with trailing separator", "\\\\server\\share\\"),
+            ("UNC share directory", "\\\\server\\share\\dir"),
+            ("UNC share with repeated separator below root", "\\\\server\\share\\\\me"),
+            ("UNC share with forward slash", "\\\\server/share"),
+            ("UNC share directory with forward slash", "\\\\server/share/dir"),
+        ):
+            with self.subTest(case=label):
+                row = self.row(workspace=workspace)
+                self.assertTrue(node_abs(workspace))
+                self.assertTrue(owner_confirmable(row))
+                self.assertTrue(owner_confirms(self.row(source="owner_confirmed", workspace=workspace), row))
+        for label, workspace in (
+            ("relative workspace", "project/a"),
+            ("empty workspace", ""),
+            ("bare drive", "C:"),
+            ("drive-relative path", "C:project"),
+            ("non-letter drive", "1:\\project"),
+            ("UNC prefix only", "\\\\"),
+            ("UNC prefix with third separator", "\\\\\\"),
+            ("UNC leading extra separator", "\\\\\\share\\x"),
+            ("incomplete UNC server", "\\\\server"),
+            ("incomplete UNC share", "\\\\server\\"),
+            ("UNC share empty after repeated separator", "\\\\server\\\\"),
+            ("UNC repeated separator before share", "\\\\server\\\\share"),
+            ("UNC repeated forward separators before share", "\\\\server//share"),
+            ("UNC mixed separators before share", "\\\\server\\/share"),
+            ("UNC repeated separator before share directory", "\\\\server\\\\sub\\dir"),
+            ("UNC dot server", "\\\\.\\share"),
+            ("UNC dotdot server", "\\\\..\\share"),
+            ("UNC dot share", "\\\\server\\."),
+            ("UNC dotdot share", "\\\\server\\.."),
+            ("UNC dot share with rest", "\\\\server\\.\\x"),
+            ("UNC dotdot share with rest", "\\\\server\\..\\other"),
+        ):
+            with self.subTest(case=label):
+                row = self.row(workspace=workspace)
+                self.assertFalse(node_abs(workspace))
+                self.assertFalse(owner_confirmable(row))
+                self.assertFalse(owner_confirms(self.row(source="owner_confirmed", workspace=workspace), row))
+
+    def test_buggy_mutation_flags_empty_revision_without_other_drift(self):
+        empty = self.row(revision="")
+        steps = [
+            {"kind": "preview", "rows": [empty], "ready_count": 0, "blocked_count": 1},
+            {"kind": "confirm", "index": 0},
+            {"kind": "server_refresh", "rows": [dict(empty)], "ready_count": 0, "blocked_count": 1},
+            {"kind": "start"},
+        ]
+        outcome, violated = replay(steps, "empty-revision-no-drift", mutation="retain_confirmation_across_refresh")
+        self.assertTrue(violated)
+        self.assertEqual(outcome, "refused")
+
+        kept = self.row(revision="rev-1")
+        kept_steps = [
+            {"kind": "preview", "rows": [kept], "ready_count": 0, "blocked_count": 1},
+            {"kind": "confirm", "index": 0},
+            {"kind": "server_refresh", "rows": [dict(kept)], "ready_count": 0, "blocked_count": 1},
+            {"kind": "start"},
+        ]
+        _, kept_violated = replay(kept_steps, "kept-revision-no-drift", mutation="retain_confirmation_across_refresh")
+        self.assertFalse(kept_violated)
 
 
 class CounterexampleFixturesTest(unittest.TestCase):

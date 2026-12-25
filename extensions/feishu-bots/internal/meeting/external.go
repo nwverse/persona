@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/feishu"
+	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/proactive"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/store"
 )
 
@@ -233,7 +234,7 @@ func (m *Manager) attemptExternalJoin(
 		if eventKey != "" {
 			m.recordExternalEvent(eventKey, now)
 		}
-		cp := rec
+		cp := sanitizePublicMeetingRecord(rec)
 		return ExternalAutoJoinResult{
 			Joined:    true,
 			Status:    "joined",
@@ -294,14 +295,24 @@ func isNonRetryableJoinConflict(err error) bool {
 	return false
 }
 
+func sanitizePublicMeetingRecord(rec store.MeetingRecord) store.MeetingRecord {
+	pub := rec.Public()
+	if pub.Error != "" {
+		pub.Error = proactive.SanitizeOutbound(pub.Error)
+	}
+	return pub
+}
+
 func (m *Manager) meetingHolder(meetingNo string) (botID string, meetingID string, rec *store.MeetingRecord, active bool, held bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if holder := m.activeByMeeting[meetingNo]; holder != nil {
-		cp := holder.record
-		return holder.bot.ID, holder.record.MeetingID, &cp, true, true
+	holder := m.activeByMeeting[meetingNo]
+	holderBot, joining := m.joiningByMeeting[meetingNo]
+	m.mu.Unlock()
+	if holder != nil {
+		cp := sanitizePublicMeetingRecord(holder.recordSnapshot())
+		return holder.bot.ID, cp.MeetingID, &cp, true, true
 	}
-	if holderBot, joining := m.joiningByMeeting[meetingNo]; joining {
+	if joining {
 		return holderBot, "", nil, false, true
 	}
 	return "", "", nil, false, false

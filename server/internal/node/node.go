@@ -33,11 +33,15 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
@@ -70,6 +74,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/quota"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/spacedoc/spacedocadapt"
 	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/streams"
 	"github.com/nwverse/persona/server/internal/sysmon"
@@ -81,10 +86,10 @@ import (
 )
 
 type Node struct {
-	logical                  *sessionexec.Binding[context.Context]
-	readonlyReports          *readonlyreport.Registry
-	answerOnly               steerrest.AnswerOnlyGuards // answer-again turns must not execute/write tools (#33624 R2-Q5)
-	cacheWarm                *assistantCachePool
+	logical         *sessionexec.Binding[context.Context]
+	readonlyReports *readonlyreport.Registry
+	answerOnly      steerrest.AnswerOnlyGuards // answer-again turns must not execute/write tools (#33624 R2-Q5)
+
 	pollExists               pollExistsCache
 	pollDirNames             pollDirNamesCache
 	agyOutside               agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
@@ -113,11 +118,12 @@ type Node struct {
 	memoryMerged     map[string]map[string]bool
 	memoryMergeRetry map[string]time.Time
 
-	memoryMu           sync.Mutex
-	scratchMu          sync.Mutex
-	homeSpaceMu        sync.Mutex // panes.home: one look, find or make, open at a time (panes_home.go)
-	Version            string
-	skillImports       assistantskills.Importer
+	memoryMu sync.Mutex
+
+	scratchMu   sync.Mutex
+	homeSpaceMu sync.Mutex // panes.home: one look, find or make, open at a time (panes_home.go)
+	Version     string
+
 	updater            *nodeupdate.Manager // resident-owned, shared across attach connections
 	reload             *ResidentReload     // admission/draining while the attach transport stays available
 	driverRegistry     *agentexec.Registry // process-level capability dispatch; injected by nodecmd, defaulted for direct construction
@@ -257,11 +263,6 @@ type Node struct {
 	files   map[string]*transcript.File // session id -> parsed transcript
 	paths   map[string]string           // session id -> transcript path
 	pathsAt map[string]time.Time        // when a path was last reported or chosen (transcriptPath looks again after 30 s)
-	// compactDoneSnapshots keeps recent Compaction=Done rows for assistant conversations that have neither a live
-	// process nor a transcript file (the first-turn context-overflow heal removes the only JSONL, #24951). The
-	// ordinary row sources then have no row for the id, so without this snapshot the done state never reaches
-	// clients waiting on the compaction. Guarded by mu; entries expire and are skipped once a real row exists.
-	compactDoneSnapshots map[string]compactDoneSnapshot
 	// agyShown: agy pane row -> the conversation it showed when it was last listed (agyaliases.go).
 	agyShown map[string]agyShown
 	// agyStopped: agy conversation -> the pane the user closed or stopped it in, and when (agystopped.go).
@@ -307,16 +308,19 @@ type Node struct {
 	onAgentsList map[string]bool
 	// lastPanes: the pane each session was last seen live in (it is no longer live when its agent exits or is
 	// suspended), to tell the two apart when a send finds it gone on a host that cannot resume it.
-	lastPanes           map[string]string
-	launches            map[string]claudeLaunch // herdr pane -> how Persona started its Claude, for herdr's restore (herdrresume.go)
-	resumes             resumeLocks             // one resume report at a time per herdr pane (herdrresume.go reportResume)
-	panes               map[string]string       // pane id -> session id (learned from hooks)
-	idAlias             map[string]paneAlias    // fallback row id -> the session the pane turned out to run (pifamily.go)
-	layouts             map[string]layout       // host kind -> space / slot names from its last snapshot
-	processes           assistant.Processes[*assistantProc]
-	exitErrors          map[string]assistantExitError     // unexpected mid-turn assistant exits (assistant_turn_failure.go)
-	assistantCategories map[string]sessionCategoriesState // session id -> last manager-attested categories (categories_env.go)
-	spare               *assistantProc                    // warm process waiting for the next new conversation
+	lastPanes map[string]string
+	launches  map[string]claudeLaunch // herdr pane -> how Persona started its Claude, for herdr's restore (herdrresume.go)
+	resumes   resumeLocks             // one resume report at a time per herdr pane (herdrresume.go reportResume)
+	panes     map[string]string       // pane id -> session id (learned from hooks)
+	idAlias   map[string]paneAlias    // fallback row id -> the session the pane turned out to run (pifamily.go)
+	layouts   map[string]layout       // host kind -> space / slot names from its last snapshot
+	processes assistant.Processes[*assistantProc]
+	// assistantState is the single handle for assistant-Chat fields that no root
+	// white-box test pins by a bare Node selector; see assistantState.
+	assistantState assistantState
+	exitErrors     map[string]assistantExitError // unexpected mid-turn assistant exits (assistant_turn_failure.go)
+	// session id -> last manager-attested categories (categories_env.go)
+	spare *assistantProc // warm process waiting for the next new conversation
 
 	lastList         string                     // serialized last sessions.changed payload
 	sessionProbeList []proto.Session            // immutable visible rows, for stop vetoes only while incomplete
@@ -358,7 +362,7 @@ type Node struct {
 	resumeWait       sync.WaitGroup             // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
 	lostFirst        lostPrompts                // session id -> why its first message did not go in (firstprompt.go)
 	workSent         workSent                   // Cursor / agy pane -> when a message last went in (worksent.go)
-	agyQueues        agyQueues                  // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
+	agyQueues        agy.QueueBook              // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
 	events           *herdrEvents               // herdr's event stream (herdrevents.go)
 	hostSig          map[string]*watcherSignals // change signals of the registered watcher hosts, by host kind (herdrevents.go)
 	cdirs            *claudeDirs                // Claude Code config directories in use (claudedirs.go)
@@ -370,9 +374,7 @@ type Node struct {
 	toolViews        toolViewTracker
 	// foldGrants is the node-local "session × original tool name" grant table
 	// for folded meta-tool cards (#23568); persisted to fold-grants.json when dir is set.
-	foldGrants nodekit.FoldGrantTable
-	// profileSeedMu orders a new/empty assistant profile's hook seed across concurrent starts of one launcher.
-	profileSeedMu    sync.Mutex
+	foldGrants       nodekit.FoldGrantTable
 	hooks            *hooks.Turns // per-session turn counters from Persona's hooks (hookturn.go)
 	live             liveReplies  // the replies Claude is showing, from its MessageDisplay hook (livereply.go)
 	bgWait           bgWatch      // whether background commands only wait (bgwait.go)
@@ -401,7 +403,7 @@ type Node struct {
 	cx              codexCards        // Codex questions and approvals listed to the hub (codexask.go)
 	kept            map[string]bool   // sessions always listed (node.configure keep_sessions)
 	forked          map[string]bool   // sessions "Branch to new chat" made (fork.go): listed however short they are
-	roundForks      map[string]string // forked background supervision round session id -> base supervisor id (assistant_round.go)
+	// forked background supervision round session id -> base supervisor id (assistant_round.go)
 	// ccPlugins: Persona's Claude Code plugin in the sessions outside Persona's terminals that loaded it (ccplugin.go).
 	ccPlugins ccPluginRegistry
 	// uncertainResumes: resumes whose outcome was uncertain, which the assistant's next resume waits out
@@ -441,11 +443,11 @@ type Node struct {
 
 	// The pi family's panes listed by their fallback id, and omp's stopped sessions (pifamily.go, ompdisk.go).
 	familySeen map[string]familySeenPane // omp pane -> first seen (zero: there when the node started), last session
-	ompDisk    *ompDiskState
+	ompDisk    *light.DiskStore
 	// ompFullIndex is the uncapped catalog of every omp session file (sessions.history and old stopped sessions);
 	// ompTranscripts caches the parsed pi-compatible JSONL of stopped omp sessions for session.items paging.
-	ompFullIndex   *ompFullIndex
-	ompTranscripts *ompTranscriptCache
+	ompFullIndex   *light.FullIndex
+	ompTranscripts *light.TranscriptCache
 	ompFiles       map[string]string // omp session id -> the session file herdr's omp integration reported (ompresume.go)
 
 	// cursor reads Cursor CLI's conversations under ~/.cursor once the manager turns it on (node.configure
@@ -466,28 +468,18 @@ type Node struct {
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
 	usageRetried map[string]time.Time
 
-	// Antigravity automatic compaction. Policy and account reservations each
-	// own their synchronization. agyIdleMu protects per-session tracking.
+	// Antigravity automatic compaction. Policy, account reservations, and per-session
+	// tracking each own their synchronization; pendingIxSessions stores immutable snapshots.
 	agyIdlePolicy     compactbeforeinput.AgyIdlePolicy
 	agyQuota          compactbeforeinput.AgyQuotaGate
-	agyIdleMu         sync.Mutex
-	agyIdleClock      func() time.Time // nil uses time.Now (tests override per-node)
-	agyIdleSessions   map[string]*agyIdleState
-	agyIdleInFlight   int
-	agyAttemptSeq     uint64
-	pendingIxSessions map[string]bool
-	// recovery is the bounded model-failure table with one master lock: the AttachWithTransport Registry shared by
-	// every generation/keeper, or a hand-built Node's lazy private one; recoveryClosed halts the ending Node's attempts.
-	recovery       *assistantrecovery.Registry[*assistantTurnRecovery]
-	recoveryClosed bool
+	agyIdle           agy.IdleCompactor
+	pendingIxSessions atomic.Pointer[map[string]bool]
 	// adoptedFailures: failures a handover carried here, resumed once this connection's session state is loaded.
 	adoptedFailures []adoptedFailure
 	// fallbacks: each conversation's last model switch that answered, and the hold on it (assistant_fallback_hold.go).
 	fallbacks map[string]*assistantFallback
 	// unavailable: launcher + "\x00" + model a recovery found the gateway does not serve, and until when it is skipped.
 	unavailable map[string]time.Time
-	// recoveryPersistMu serializes each recovery marker's snapshot with its session-state update and persist callback.
-	recoveryPersistMu sync.Mutex
 	// recoveryMarks: the client-visible, node-owned record of each protected conversation's model recovery (#7824).
 	// The durable copy lives in session state (state.put); this map is the working one and its hydration source.
 	recoveryMarks map[string]*proto.ModelRecovery
@@ -548,12 +540,9 @@ type Node struct {
 	expectedTokens   map[string]map[string]string
 	expectedSynced   bool
 
-	// ctxSent: assistant conversation → the snapshot sections it has seen; ctxOpenTodoIndex keeps the last raw index
-	// across compaction as a comparison baseline only. ctxTools: the tools its process last started with.
-	ctxSent          map[string]map[string]string
-	ctxRev           map[string]int64 // assistant conversation → the revision of the last snapshot delivered to it (contextOlder)
-	ctxOpenTodoIndex map[string]string
-	ctxTools         map[string][]string
+	// ctxSent: assistant conversation → the snapshot sections it has seen. ctxOpenTodoIndex/ctxTools live in assistantState.
+	ctxSent map[string]map[string]string
+	ctxRev  map[string]int64 // assistant conversation → the revision of the last snapshot delivered to it (contextOlder)
 
 	// ports: the agents' listening ports (ports.go); streams: the forwarded connections to them (streams.Mux).
 	ports   portState
@@ -600,8 +589,6 @@ type Node struct {
 
 	// assistantPrepared keeps each assistant directory's last prepare state (clicall.go).
 	assistantPrepared map[string]assistantPrepareState
-	// Keep both native skill directories and their startup instructions consistent across concurrent prepares and launches.
-	assistantSkillsMu sync.Mutex
 
 	// claudeV is claude's version as last asked (agentplugin.go).
 	claudeV claudeVersionCache
@@ -609,8 +596,6 @@ type Node struct {
 	claudeNativeV claudeVersionCache
 	// engRep: the engines node.info said last, Orca's row as told since (orcaengine.go).
 	engRep engineReport
-	// resumeSignIn: launchers' sign-in per profile as last asked for a resume (assistant_resume_signin.go).
-	resumeSignIn resumeSignInCache
 
 	// agentFilters: the extensions' filters of sessions kept out of the list (node.configure, agentfilters.go)
 	agentFilters []proto.AgentFilter
@@ -649,6 +634,25 @@ type Node struct {
 	inputs      *screenInputs
 	methodsOnce sync.Once
 	rpcMethods  Methods
+}
+
+// assistantState holds assistant-Chat fields no root white-box test accesses by
+// a bare n.<field> selector. Lock discipline is unchanged (n.mu or the field's
+// own mutex); test-pinned assistant fields stay on Node.
+type assistantState struct {
+	cacheWarm            *assistantCachePool                                 // warm launcher cache pool (assistant_cache_keepalive.go)
+	skillImports         assistantskills.Importer                            // native skill-directory importer
+	compactDoneSnapshots map[string]compactDoneSnapshot                      // Compaction=Done rows for conversations with no live process or transcript (#24951), guarded by mu
+	assistantCategories  map[string]sessionCategoriesState                   // session id -> last manager-attested categories
+	roundForks           map[string]string                                   // forked supervision round id -> base supervisor id
+	recovery             *assistantrecovery.Registry[*assistantTurnRecovery] // bounded model-failure table, shared by generations/keeper
+	recoveryClosed       bool                                                // the ending Node halted recovery attempts
+	recoveryPersistMu    sync.Mutex                                          // serializes recovery-marker snapshot with state update
+	profileSeedMu        sync.Mutex                                          // orders assistant profile hook-seed across starts
+	assistantSkillsMu    sync.Mutex                                          // native skill dirs/instructions across concurrent prepares
+	resumeSignIn         resumeSignInCache                                   // launcher sign-in per profile for resume
+	ctxOpenTodoIndex     map[string]string                                   // last raw Todo index across compaction (baseline only)
+	ctxTools             map[string][]string                                 // tools the assistant process last started with
 }
 
 // activeAskTable returns the process-long ask table for a resident Node, or the
@@ -868,7 +872,7 @@ func (n *Node) prepareAgentFiles() {
 
 // Serve runs the manager protocol for one session using injected local services.
 func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *localServices) error {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(tuisubmit.WithInputReportWake(ctx))
 	defer cancel()
 	n.serveCtx = ctx
 	defer n.releaseReadonlyReports() // standalone ends grants; resident shares them through carry
@@ -1042,6 +1046,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 		n.noteVisitorProcesses() // of what the runtimes listed before
 		if ok {
 			close(n.stateReady)
+			go n.recoverTUIInputsAfterConfig(ctx)
 		} else {
 			close(n.stateMissed)
 		}
@@ -1052,9 +1057,11 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 			n.noteVisitorProcesses()
 			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
+			go n.recoverTUIInputsAfterConfig(ctx)
 		}
 	}()
 	go n.retryWorkerReports(ctx)
+	go n.retryTUIInputReports(ctx)
 	if n.spool != nil {
 		n.replayed = make(chan struct{})
 		go func() {
@@ -1488,6 +1495,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		BoundDirectories        []string                       `json:"bound_directories"`
 		ContentTaint            *proto.ContentTaint            `json:"content_taint,omitzero"`
 		ClearContentTaint       bool                           `json:"clear_content_taint,omitempty"`
+		BoundaryConstraints     *proto.BoundaryConstraints     `json:"boundary_constraints,omitempty"`
 		// HTTP is a quota plugin's request to send to a launcher's gateway (launchers.http); nil asks for the gateway.
 		HTTP             *quota.Request                `json:"http,omitempty"`
 		Async            bool                          `json:"async"`
@@ -1564,7 +1572,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 
 		// Interactive: assistant.send, session.send and assistant.warm run Claude as interactive Claude Code
 		// (assistant_tui.go).
-		Interactive bool `json:"claude_interactive"`
+		Interactive       bool `json:"claude_interactive"`
+		RecoverOwnerInput bool `json:"recover_owner_input"`
 		// TUISubmitConfirm is the manager's tui_submit_confirm value for the interactive bridge.
 		TUISubmitConfirm *bool `json:"tui_submit_confirm"`
 
@@ -2765,33 +2774,37 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				}
 			}
 		}
+		if p.BoundaryConstraints != nil {
+			normBC, err := p.BoundaryConstraints.Normalize()
+			if err != nil {
+				return nil, refusal("invalid_params", err.Error(), nil)
+			}
+			if normBC.Active() {
+				n.applySessionBoundaryConstraints(cmp.Or(p.SessionID, p.ResumeSessionID), normBC)
+				defer func() {
+					if sess := nodekit.StartResultSession(result, resultErr); sess != nil {
+						n.applySessionBoundaryConstraints(sess.SessionID, normBC)
+					}
+				}()
+			}
+		}
 		if p.ContentTaint.Active() || p.ClearContentTaint {
 			ct, clr := p.ContentTaint.Clone(), p.ClearContentTaint && nodekit.ClearContentTaintExact(params)
 			if pre := cmp.Or(p.SessionID, p.ResumeSessionID); pre != "" {
 				n.applySessionContentTaint(pre, ct, clr)
 			}
 			defer func() {
-				if resultErr == nil {
-					if out, ok := result.(map[string]any); ok {
-						if sess, ok := out["session"].(*proto.Session); ok && sess != nil {
-							n.applySessionContentTaint(sess.SessionID, ct, clr)
-						}
-					}
+				if sess := nodekit.StartResultSession(result, resultErr); sess != nil {
+					n.applySessionContentTaint(sess.SessionID, ct, clr)
 				}
 			}()
 		}
 		if subagentStart {
-			parentSID := strings.TrimSpace(p.ParentSessionID)
-			parentMID := strings.TrimSpace(p.ParentMachineID)
+			parentSID, parentMID := strings.TrimSpace(p.ParentSessionID), strings.TrimSpace(p.ParentMachineID)
 			origin := cmp.Or(strings.TrimSpace(p.SubagentOrigin), proto.SubagentOriginDispatch)
 			defer func() {
-				if resultErr != nil {
-					return
-				}
-				if out, ok := result.(map[string]any); ok {
-					if sess, ok := out["session"].(*proto.Session); ok && sess != nil {
-						n.recordStartSubagent(sess, parentSID, parentMID, origin)
-					}
+				if sess := nodekit.StartResultSession(result, resultErr); sess != nil {
+					n.recordStartSubagent(sess, parentSID, parentMID, origin)
 				}
 			}()
 		}
@@ -3205,7 +3218,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if !isSyntheticSegmentMsgID(opts.ClientMsgID) {
 			sctx = withClientMsgID(sctx, opts.ClientMsgID) // a runtime's message goes under it (assistant_runtime.go)
 		}
-		sctx = runtimeextras.WithOnceID(sctx, opts.OnceID)
+		sctx = runtimeextras.WithAgyMigrateAuthMode(runtimeextras.WithOnceID(sctx, opts.OnceID), params)
 		sctx = nodekit.WithStartOpID(withSupervisionDelivery(sctx, p.MessageSource), p.OpID)
 		if p.ContentTaint.Active() || p.ClearContentTaint {
 			ct, clr := p.ContentTaint.Clone(), p.ClearContentTaint && nodekit.ClearContentTaintExact(params)
@@ -3446,10 +3459,16 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					msgCtx := ctx
 					if !syntheticSegment {
 						msgCtx = withClientMsgID(msgCtx, opts.ClientMsgID)
+						if p.RecoverOwnerInput && p.MessageSource == nil && opts.OnceID == "" {
+							msgCtx = context.WithValue(msgCtx, tuiOwnerInputKey{}, opts.ClientMsgID)
+						}
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into assistantSend.
-					msgCtx = compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull)
+					msgCtx = runtimeextras.WithAgyMigrateAuthMode(compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull), params)
 					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", p.Effort, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt))
+					return err
+				}
+				if err := runtimeextras.ApplyAgyNativeMigrateFromContext(runtimeextras.WithAgyMigrateAuthMode(ctx, params), false, true, nil); err != nil {
 					return err
 				}
 				if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, ""); isGuest {
@@ -3884,11 +3903,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			ItemID string `json:"item_id"`
 		}
 		_ = json.Unmarshal(params, &a)
-		html, err := n.visualizationHTML(p.SessionID, a.ItemID)
-		if err != nil {
-			return nil, err
-		}
-		return html, nil
+		return n.visualizationHTML(ctx, p.SessionID, a.ItemID)
 	case "session.item": // one item whole: the text a page cut (full_size)
 		var a struct {
 			ItemID string `json:"item_id"`
@@ -4359,9 +4374,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// conversations' Read and Edit are denied, each with its track's slug (nodeproto.DenyDirs, healthdeny.go);
 			// nil from a manager that does not send them: the list kept stays.
 			DenyDirs []denyDir `json:"deny_dirs"`
-			// Space names a track's own directory (nodeproto.TrackSpaces, assistant_space.go); nil for the
+			// Space names a track's own directory (nodeproto.TrackSpaces, node/assistant/space.go); nil for the
 			// assistant's and the health space's.
-			Space *spacePrepare `json:"space"`
+			Space *nodeassistant.SpacePrepare `json:"space"`
 			// TrackKind is the kind of the directory's track (orchestration for the assistant's own), which its
 			// processes get as PERSONA_TRACK_KIND (track_kind_env.go); "" from a manager that does not say it.
 			TrackKind string `json:"track_kind"`
@@ -4390,8 +4405,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		fullNonClaudeMD := a.NonClaude.Full
 		nonClaudeMD := a.NonClaude.Full
 		compactViews := false
-		n.assistantSkillsMu.Lock()
-		defer n.assistantSkillsMu.Unlock()
+		n.assistantState.assistantSkillsMu.Lock()
+		defer n.assistantState.assistantSkillsMu.Unlock()
 		if a.Space == nil {
 			if idx := a.ExtensionInstructionsIndex; idx != nil && len(idx.Guides) > 0 {
 				if err := syncExtensionGuideFiles(dir, idx.Guides); err != nil {
@@ -4467,17 +4482,17 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		if a.Space != nil {
-			spaceMD, err := prepareSpaceDir(dir, *a.Space)
+			spaceMD, err := nodeassistant.PrepareSpaceDir(dir, *a.Space)
 			if err != nil {
 				return nil, err
 			}
-			md := []byte(spaceInstructions(a.ClaudeMD, spaceMD))
+			md := []byte(nodeassistant.SpaceInstructions(a.ClaudeMD, spaceMD))
 			for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-				if err := writeIfChanged(filepath.Join(dir, name), md); err != nil {
+				if err := nodeassistant.WriteIfChanged(filepath.Join(dir, name), md); err != nil {
 					return nil, err
 				}
 			}
-			return map[string]any{"cwd": dir, "plugin_skills_need": need, "space_md_digest": digestOf(spaceMD)}, nil
+			return map[string]any{"cwd": dir, "plugin_skills_need": need, "space_md_digest": spacedocadapt.Read(spaceMD).Digest}, nil
 		}
 		// Keep the complete source beside compact instructions. A later per-send skill sync can revoke readiness;
 		// assistantRuntimeSkills restores these bytes instead of leaving a compact prompt with a personal guide.
@@ -4581,6 +4596,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if n.isAssistantSession(p.SessionID) {
 			defer n.execution().Writes().Take(p.SessionID)()
+			if err := n.stopTUIInputs(p.SessionID); err != nil {
+				return nil, err
+			}
 			n.forgetCacheWarm(p.SessionID)
 			n.cancelAssistantRecovery(p.SessionID)
 			n.stopAssistantProcessAndForgetTasks(p.SessionID)
@@ -4607,6 +4625,15 @@ func ok(err error) (any, error) { return nodekit.OK(err) }
 // sessionInfo is session.info for a session with a transcript here: what the transcript says (counts, model, version,
 // branch), its launcher, and the modes it runs with now.
 func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, error) {
+	desktopDeleted := func(path string, missing bool, fallback error) error {
+		return nodekit.DesktopSessionDeletedError(path, missing, func(written time.Time, hasTime bool) bool {
+			n.mu.Lock()
+			kept, forked := n.kept[id], n.forked[id]
+			n.mu.Unlock()
+			x := readClaudeDesktopIndex(n.home)
+			return hasTime && x.DeletedTranscript(id, written, kept, forked) || !hasTime && x.DeletedExplicit(id, kept, forked)
+		}, func() error { return n.readErr(id, fallback) })
+	}
 	f, err := n.file(id)
 	if err != nil {
 		if src, ok := n.codexSource(id); ok {
@@ -4622,10 +4649,24 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 			}
 			return nodekit.CodexUnavailableSessionInfo(id, src.thread, model, effort, n.effectiveStopCause(id)), nil
 		}
+		var nt noTranscript
+		if errors.As(err, &nt) {
+			return nil, desktopDeleted("", true, err)
+		}
 		return nil, n.readErr(id, err)
 	}
-	n.refresh(id, f)
+	if err := n.refresh(id, f); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, desktopDeleted("", true, noTranscript{id})
+		}
+		return nil, err
+	}
 	m := f.Meta()
+	if !m.Codex && m.Surface == transcript.SurfaceDesktop {
+		if err := desktopDeleted(f.Where(), false, noTranscript{id}); err != nil {
+			return nil, err
+		}
+	}
 	st, _ := n.state.get(id)
 	if st.Launcher == "" {
 		st.Launcher = n.inferLauncher(id)
@@ -4641,17 +4682,19 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 		n.codexDesktopEffortRow(&row, src, n.metaOf(id))
 		model, effort = row.Model, row.Effort
 	}
-	if pane, err := n.paneFor(ctx, id); err == nil && !n.isAssistantSession(id) {
+	assistant := n.isAssistantSession(id)
+	if pane, err := n.paneFor(ctx, id); err == nil && !assistant {
 		if screen, err := n.readPane(ctx, pane, "visible", 60); err == nil && tuiMode(screen) != "" {
 			mode = tuiMode(screen) // shift+tab in the terminal shows up in the transcript only with the next prompt
 		}
 	}
 	path := f.Where()
 	cwd := m.Cwd // an agent's latest directory
-	if n.isAssistantSession(id) {
+	if assistant {
 		cwd = n.assistantCwd(id, path, cwd) // a conversation's own, where it started (#2368)
 	}
-	return nodekit.SessionInfoMap(id, path, cwd, model, st.Launcher, m.GitBranch, m.Version, mode, effort, m.ContextTokens, m.OutputTokens, m.Compactions, m.Turns, m.StartedAt, m.LastActivity, n.effectiveStopCause(id), st.TaskID, st.WorkspaceID, st.WorkspaceLabel), nil
+	return nodekit.SessionInfoMap(id, path, cwd, model, st.Launcher, mode, effort, m, assistant,
+		n.effectiveStopCause(id), st.TaskID, st.WorkspaceID, st.WorkspaceLabel), nil
 }
 
 // assistantCwd is the directory assistant conversation id runs in: its running process's, else where it started as
@@ -4759,6 +4802,22 @@ func claudeProbeResult(out []byte, err error, timedOut bool) (string, bool) {
 }
 func parseClaudeVersion(out string) string { return nodekit.ParseClaudeVersion(out) }
 
+func (n *Node) sessionBoundaryConstraints(id string) *proto.BoundaryConstraints {
+	if n == nil || n.state == nil {
+		return nil
+	}
+	return n.state.boundaryConstraints(n.canonicalAssistantSession(id))
+}
+func (n *Node) hasSessionBoundaryConstraints(id string) bool {
+	return n.sessionBoundaryConstraints(id).Active()
+}
+func (n *Node) applySessionBoundaryConstraints(id string, bc *proto.BoundaryConstraints) {
+	if n != nil && n.state != nil && bc.Active() {
+		if sid := n.canonicalAssistantSession(id); sid != "" {
+			n.state.setBoundaryConstraints(sid, bc)
+		}
+	}
+}
 func (n *Node) sessionContentTaint(id string) *proto.ContentTaint {
 	if n == nil || n.state == nil {
 		return nil

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
@@ -44,12 +45,6 @@ func (n *Node) recoveryProtected(id string) bool {
 func (n *Node) modelRecovery(id string) *proto.ModelRecovery {
 	return nodeassistant.W122ModelRecoveryRead(w122ModelDeps{n}, id)
 }
-
-// modelRecoverySwitched is assistantrecovery.Switched.
-var modelRecoverySwitched = assistantrecovery.Switched
-
-// modelRecoveryProbeFrom is assistantrecovery.ProbeFrom.
-var modelRecoveryProbeFrom = assistantrecovery.ProbeFrom
 
 // putModelRecovery stores the marker in memory and persists the session state so a node restart keeps it.
 func (n *Node) putModelRecovery(id string, r *proto.ModelRecovery) {
@@ -117,9 +112,6 @@ func (n *Node) releaseModelRecoveryLocked(id, configured string) (dropped bool) 
 	return nodeassistant.W122ReleaseLocked(w122ModelDeps{n}, id, configured)
 }
 
-// unavailableKey is the launcher/model map key; the pure key rule lives in assistantrecovery.UnavailableKey.
-var unavailableKey = assistantrecovery.UnavailableKey
-
 // configuredModelAvailable probes the configured model via W122ConfiguredAvailable.
 func (n *Node) configuredModelAvailable(ctx context.Context, id string) bool {
 	return nodeassistant.W122ConfiguredAvailable(w122ModelDeps{n}, ctx, id)
@@ -142,11 +134,8 @@ var assistantModelProbe = func(ctx context.Context, n *Node, launcher, model str
 
 // probeGateway parses custom headers and injects the bounded client; the HTTP core is assistantrecovery.ProbeGateway.
 func probeGateway(ctx context.Context, base, key, model, headers string) bool {
-	return assistantrecovery.ProbeGateway(ctx, base, key, model, headers, piHeaders(headers), modelProbeHTTPClient)
+	return assistantrecovery.ProbeGateway(ctx, base, key, model, headers, light.Headers(headers), modelProbeHTTPClient)
 }
-
-// probeStatusOK is the probe's rule: only a 2xx proves the configured model is served and has quota right now.
-var probeStatusOK = assistantrecovery.StatusOK
 
 // modelProbeHTTPClient sends availability probes; a gateway that hangs must not hold the probe loop.
 var modelProbeHTTPClient = &http.Client{Timeout: 15 * time.Second,
@@ -218,8 +207,10 @@ func (d w122ModelDeps) W122PutLocked(id string, r *proto.ModelRecovery) {
 	d.n.putModelRecoveryLocked(id, r)
 }
 func (d w122ModelDeps) W122Persist(id string) { d.n.persistModelRecovery(id) }
-func (d w122ModelDeps) W122PersistLock()      { d.n.recoveryPersistMu.Lock() }
-func (d w122ModelDeps) W122PersistUnlock()    { d.n.recoveryPersistMu.Unlock() }
+func (d w122ModelDeps) W122PersistLock()      { d.n.assistantState.recoveryPersistMu.Lock() }
+func (d w122ModelDeps) W122PersistUnlock() {
+	d.n.assistantState.recoveryPersistMu.Unlock()
+}
 func (d w122ModelDeps) W122MarkSnapshot(id string) *proto.ModelRecovery {
 	d.n.mu.Lock()
 	defer d.n.mu.Unlock()

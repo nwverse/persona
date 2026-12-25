@@ -52,6 +52,9 @@ func (s *Service) supportsStartIdempotency(m Device) bool {
 func (s *Service) supportsTodoCreationID(m Device) bool {
 	return s.nodeCapability(m, nodeproto.TodoCreationID, m.TodoCreationID)
 }
+func (s *Service) supportsBoundaryConstraints(m Device) bool {
+	return s.nodeCapability(m, nodeproto.BoundaryConstraints, m.BoundaryConstraints)
+}
 
 func (t PlanTask) canWaitForReconnect() bool {
 	return t.planID != "" && t.TodoID != "" && t.Machine != "" &&

@@ -196,6 +196,9 @@ func (h *Manager) stopExtensions() {
 	}
 	wg.Wait()
 	h.extTokens.flush()
+	if ps.root != "" && !hasUnconfirmedUpgrade(ps.dir, h.build) && !hasHubRollbackMarker(ps.dir) {
+		extension.MigrateReusedToolsInDir(ps.root)
+	}
 }
 
 // Started is closed once Run has started everything.
@@ -1003,6 +1006,7 @@ func (h *Manager) NodeConnected(machine string) {
 	if m == nil {
 		return
 	}
+	h.orcaBotsChanged(machine)               // read now, not at the next look (orcabots_rows.go)
 	h.imessageProviderMachineOnline(machine) // retire old replies before waking the connector
 	h.connectors.MachineOnline(machine)
 	bg := context.Background()

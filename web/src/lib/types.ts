@@ -1,7 +1,6 @@
 import type { TodoReadMetadata } from "./todo-board-wire";
 import type { PendingCard } from "./card-actions-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
-import type { PromptCache } from "./prompt-cache-wire";
 import type { PlanSnapshot } from "./plan-snapshot-wire";
 import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
@@ -426,9 +425,6 @@ export interface Session {
   context_window?: number;
   /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542). */
   context_breakdown?: ContextBreakdown;
-  /** When a Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes to it
-   *  again; sent only for a large context (#18249, lib/prompt-cache.ts). */
-  prompt_cache?: PromptCache;
   /** The levels `effort` may be set to when they are not Claude Code's: a Codex thread driven through its app-server (only its effort changes; docs/protocol/protocol.md). */
   efforts?: string[];
   /** Native Codex speed. Absent while the current setting is unknown. */
@@ -509,6 +505,10 @@ export interface Session {
   turn_error_resets_at?: string;
   /** The CLI continues by itself once the usage limit resets. */
   turn_error_resumes?: boolean;
+  /** Automatic deliveries (supervision, relayed messages, notices, scheduled follow-ups) are paused after a refusal. */
+  updates_paused?: boolean;
+  /** How many automatic updates are waiting while updates_paused is true. */
+  updates_paused_count?: number;
   /** Where it stands in its work (docs/assistant/agent-work.md): set by the hub once it triaged a stopped turn. */
   work?: WorkState;
   pending_interactions?: number;
@@ -605,6 +605,8 @@ export interface Session {
   /** An assistant conversation moved out of the list (docs/assistant/assistant.md "Managing its own conversations"), or
    *  an archived agent (docs/protocol/protocol.md "Agent session archives": only the Archived list has those). */
   archived?: boolean;
+  /** Client-only: hydrated from exact `/info` outside the active list (read-only history, never a list member). */
+  unlisted?: boolean;
   /** Monotonic timestamp when this Agent session's archive state last changed. */
   archive_changed_at?: string;
   /** Provenance of the last archive state change (who/what archived or restored the Agent session). */
@@ -968,8 +970,9 @@ export interface Item {
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
   image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
-  /** A Codex visualize marker (kind "visualization"): a self-contained HTML fragment on the node, fetched through the
-   *  session visualization route. `mode` is "wide" or absent; the bytes are never carried here. */
+  /** An HTML page the agent shows in its reply (kind "visualization"), fetched through the session visualization route:
+   *  its path on the node, or the bare file name of an Orca chat's. `mode` is "wide" or absent; the bytes are never
+   *  carried here. */
   visualization?: { path: string; mode?: string; title?: string };
   /** Sent by another Claude session (cross-session messaging), not typed by you: its name. */
   from?: string;
@@ -1799,6 +1802,8 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
   approval_plain_explain?: boolean;
   auto_approve_reversible_settings?: boolean;
+  /** Unified three-tier global permission level ("default" | "auto" | "bypassPermissions"). Omitted by older managers. */
+  permission_tier?: string;
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
   health_main_chat?: UILabChoice;

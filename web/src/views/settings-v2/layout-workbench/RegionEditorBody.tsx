@@ -3,6 +3,7 @@ import { useState } from "react";
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/icons";
 import { MESSAGE_BACKGROUND_ACTIVITY } from "../../chat/message-process-blocks-placements";
+import { DerivedClickPopoverOption } from "../../settings/DerivedClickPopoverOption";
 import { supportsWorkbenchReorder, type ResolvedWorkbenchItem, type ResolvedWorkbenchRegion } from "../interface-layout-model";
 import {
   EntryDestinationPicker,
@@ -675,6 +676,25 @@ export function RegionEditorBody({
               );
             })}
           </div>
+        </div>
+      )}
+
+      {/* Three-column-specific derived popover behavior (kept visible with a clear hint in single-column mode) */}
+      {!onlyHidden && region.id === "core/navigation.sidebar-conversations" && (
+        <div className="uil-inspector-block" data-testid="uil-sidebar-derived-options">
+          <DerivedClickPopoverOption
+            manager={layout.shownManagerId}
+            passiveRead
+            inactiveInSingleColumn={variant !== "three-column"}
+            onSwitchToThreeColumn={
+              canWritePlacements && offeredVariants.includes("three-column")
+                ? () => {
+                    syncCanvasToRegion(region.id);
+                    handleVariantChange(region, "three-column");
+                  }
+                : undefined
+            }
+          />
         </div>
       )}
 

@@ -341,6 +341,12 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## A rollout line is told by its own top-level type (#3159)
 
+- A Claude response can span a round boundary (#41076). Keep its report row alongside its running
+  token counts. Otherwise a notice between two blocks can receive the later output even though it
+  made no model call. Compare the streamed report with one containing just the final block.
+- Apply the same Claude usage rules as the node meter before remembering a message ID (#41065).
+  Error replies can carry nonzero counts, and a zero placeholder before the report window can hide
+  real usage after the cutoff. A cache read alone still counts as usage.
 - When adding a message source, check the Assistant token report against the hub's message-source
   template (#41009). Six known sources were grouped under `other`, hiding the cost of scheduled tasks
   and extension events. Keep unknown labels out of the report because they can contain private text.

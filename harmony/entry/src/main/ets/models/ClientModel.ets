@@ -93,8 +93,8 @@ import type { OverallAdoptionIdentity, UIPlacementChoice, UIPlacementFormFactor,
 import { UIPlacementReads } from '../core/UIPlacementReads';
 import type { UIPlacementEditorStatus, UIPlacementOverallOutcome, UIPlacementUndoOutcome } from '../core/UIPlacementReads';
 import { publicPlacementAccess, UI_PLACEMENTS_FEATURE } from '../core/UIPlacementsLegacyCompat';
-import { secondaryPlacementPatch, secondaryPlacementReset } from '../core/SecondaryPlacements';
-import type { SecondaryPlacementGroup, SecondaryPlacementSection } from '../core/SecondaryPlacements';
+import { isSidebarThreeColumnActive, secondaryPlacementPatch, secondaryPlacementReset, sidebarConversationsVariantPatch } from '../core/SecondaryPlacements';
+import type { SecondaryPlacementGroup, SecondaryPlacementSection, SidebarConversationVariantChoice } from '../core/SecondaryPlacements';
 import type { UIPlacementAccess, UIPlacementRead } from '../core/UIPlacementsLegacyCompat';
 import type { UIPlacementOwnerRef, UIPlacementPatch } from './UIPlacementsWire';
 import { groupUserImages, transcriptItemImageVersion, transcriptItemSourceMachine } from '../core/MessageImageGallery';
@@ -147,6 +147,7 @@ import {
   collaborationRolesFlag,
   isConfigurationConflict,
   isIntelligentUIV1Supported,
+  isSidebarDerivedNavEnabled,
   isVisualAnswersDensitySupported,
   resolveIntelligentUIV1Enabled,
   resolveVisualAnswersDensity
@@ -809,6 +810,7 @@ export class ClientModel {
   @Trace mainMachineId: string = '';
   /** Legacy assistant profile fold switch; the server omits it for the default folded behavior. */
   @Trace mainBackgroundFolded: boolean = true;
+  @Trace legacySidebarDerivedNavServer: boolean = false;
   /** Device form factor used to resolve form-scoped placement layers; updated by the conversation shell. */
   private backgroundFoldFormFactor: UIPlacementFormFactor = 'compact';
   /** Last effective fold value already pushed to the transcript; the first sync only seeds it. */
@@ -1874,6 +1876,22 @@ export class ClientModel {
     if (patch) await this.placementReads.patch(patch);
   }
 
+  sidebarThreeColumnEnabled(formFactor: UIPlacementFormFactor = this.backgroundFoldFormFactor): boolean {
+    return isSidebarThreeColumnActive(
+      this.publicPlacementRead,
+      formFactor,
+      this.legacySidebarDerivedNavServer,
+      isSidebarDerivedNavEnabled(),
+    );
+  }
+
+  async editSidebarConversationVariant(formFactor: UIPlacementFormFactor, choice: SidebarConversationVariantChoice): Promise<void> {
+    const read = this.publicPlacementRead;
+    if (!read || !this.connected || this.viewerRole !== 'full') return;
+    const patch = sidebarConversationsVariantPatch(read, formFactor, choice);
+    if (patch) await this.placementReads.patch(patch);
+  }
+
   async resetSecondaryPlacements(formFactor: UIPlacementFormFactor, group: SecondaryPlacementGroup): Promise<void> {
     const read = this.publicPlacementRead;
     if (!read || !this.connected || this.viewerRole !== 'full') return;
@@ -2487,6 +2505,9 @@ export class ClientModel {
 
   acceptAssistantSettings(assistant: Record<string, Object>, confirmedEdit: boolean = false, fullSnapshot: boolean = false): void {
     this.acceptConversationOrder(assistant, fullSnapshot);
+    if (fullSnapshot || Wire.has(assistant, 'sidebar_derived_nav')) {
+      this.legacySidebarDerivedNavServer = Wire.bool(assistant, 'sidebar_derived_nav', false);
+    }
     if (fullSnapshot || Wire.has(assistant, 'main_background_folded')) {
       const nextBackgroundFolded = Wire.bool(assistant, 'main_background_folded', true);
       const previousBackgroundFolded = this.mainBackgroundFolded;
@@ -3312,7 +3333,9 @@ export class ClientModel {
     const heldIds = new Set(this.heldMessages().map((item: HeldAgentMessage): string => item.id)), scope = this.scope(), generation = this.generation, target = this.target();
     const repo = this.repository;
     const current = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo;
-    const matched = this.localMessages.filter((entry: ChatOutboxEntry): boolean => entry.target === target && (this.echoedMessages.has(entry.id) || heldIds.has(entry.id)));
+    const echoedLower = this.echoedMessageIdsLower();
+    const matched = this.localMessages.filter((entry: ChatOutboxEntry): boolean => entry.target === target &&
+      (this.echoedMessages.has(entry.id) || echoedLower.has(entry.id.trim().toLowerCase()) || heldIds.has(entry.id)));
     this.publishMessages();
     if (matched.length) {
       Promise.all(matched.map((entry: ChatOutboxEntry): Promise<void> => this.completeLocalDelivery(entry, scope, repo, generation))).then(async (): Promise<void> => {
@@ -4707,7 +4730,7 @@ export class ClientModel {
   offersHeldAction(message: ChatMessage, retry: boolean): boolean {
     const expected = message.held;
     if (!expected || message.ownerTarget !== this.target() || !this.connected || this.demo || !this.profile.id ||
-      this.echoedMessages.has(expected.id)) return false;
+      this.echoedMessages.has(expected.id) || this.echoedMessageIdsLower().has(expected.id.trim().toLowerCase())) return false;
     const selected = this.selected, row = this.heldSourceRow(selected), data = row.data(), capabilities = this.capabilities();
     if (selected.kind === 'conversation') {
       if (capabilities.readOnly || !(selected.session || selected.id) || (selected.group && selected.group !== this.profile.id) ||

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2269,8 +2270,9 @@ func (s *Service) unlinkTodoSpace(ctx context.Context, todoID, mid, space string
 	return nil
 }
 
-// TodoSpaceRenamed: the hub renamed a workspace (todos.space_renamed): todo_spaces and the agents' via follow; when
-// the new name is already linked to another todo, the old link is void (#873).
+// TodoSpaceRenamed: a workspace has another name (todos.space_renamed), given in Persona or at its computer:
+// todo_spaces and the agents' via follow; when the new name is already linked to another todo, the old link is void
+// (#873). The hub tells every rename it sees, and one made in Persona twice: without a link to it nothing changes.
 func (s *Service) TodoSpaceRenamed(ctx context.Context, r TodoSpaceRenamed) {
 	if r.Old == "" || r.New == "" || r.Old == r.New {
 		return
@@ -2285,12 +2287,13 @@ func (s *Service) TodoSpaceRenamed(ctx context.Context, r TodoSpaceRenamed) {
 	_, voided := s.todos.spacesByKey[spaceKey(r.MachineID, r.New)]
 	holder := s.todos.spacesByKey[oldKey]
 	s.todos.mu.RUnlock()
+	if holder == "" {
+		s.todos.writing.Unlock()
+		return
+	}
 	// The holder's links in an assistant space stay when the rename voids the space, in the same write (the store
 	// decides whether it does).
-	var keep db.KeptLinks
-	if holder != "" {
-		keep = s.spaceLinksOf(holder, r.MachineID, oldKey, time.Now().UTC())
-	}
+	keep := s.spaceLinksOf(holder, r.MachineID, oldKey, time.Now().UTC())
 	if st := s.todoDB(); st != nil {
 		var err error
 		if voided, err = st.RenameTodoSpace(ctx, r.MachineID, r.Old, r.New, keep); err != nil {
@@ -2301,11 +2304,9 @@ func (s *Service) TodoSpaceRenamed(ctx context.Context, r TodoSpaceRenamed) {
 	}
 	if voided {
 		s.logf("rename space: target space %s/%s already linked to another todo; voiding old link for %s", r.MachineID, r.New, r.Old)
-		if holder != "" {
-			s.todos.mu.Lock()
-			s.keepLinksLocked(holder, r.MachineID, oldKey, keep)
-			s.todos.unlockMutated(holder)
-		}
+		s.todos.mu.Lock()
+		s.keepLinksLocked(holder, r.MachineID, oldKey, keep)
+		s.todos.unlockMutated(holder)
 		s.voidTodoSpaceInMemory(r.MachineID, r.Old)
 	} else {
 		s.renameTodoSpaceInMemory(r.MachineID, r.Old, r.New)
@@ -2417,15 +2418,16 @@ func (s *Service) linkTodoAgentWithSourceAllowingDone(ctx context.Context, todoI
 }
 
 type todoAgentLinkMode struct {
-	allowDone   bool
-	recovered   *proto.Session // A recovered Agent must still be unlinked when the link commits.
-	started     bool           // The session was started for this link: it has no turn before it (RoundBases.Linked).
-	still       func() bool    // A decision made before the write lock must still hold under it (errTodoLinksChanged).
-	planID      string
-	beforeWrite func() error
-	storeLink   func(time.Time) ([]string, error)
-	linkedAt    *time.Time      // Returns the committed link time for cleanup after an asynchronous start.
-	handedOver  func(Todo) bool // Somebody hands it to this Agent, asked under the write lock while it is put off: it leaves Someday (#39661).
+	allowDone     bool
+	recovered     *proto.Session // A recovered Agent must still be unlinked when the link commits.
+	started       bool           // The session was started for this link: it has no turn before it (RoundBases.Linked).
+	still         func() bool    // A decision made before the write lock must still hold under it (errTodoLinksChanged).
+	planID        string
+	beforeWrite   func() error
+	storeLink     func(time.Time) ([]string, error)
+	linkedAt      *time.Time      // Returns the committed link time for cleanup after an asynchronous start.
+	handedOver    func(Todo) bool // Somebody hands it to this Agent, asked under the write lock while it is put off: it leaves Someday (#39661).
+	fixedLinkedAt time.Time       // Replay of a previously claimed collaboration seat uses its stored link identity.
 }
 
 var errTodoLinksChanged = errors.New("the to-do's Agents changed since this was decided")
@@ -2521,7 +2523,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		via = taskapp.ConversationVia
 	}
 	now := time.Now().UTC()
-	linkedAt := managerhost.EffectiveLinkTime(ctx, now)
+	linkedAt := cmp.Or(mode.fixedLinkedAt, managerhost.EffectiveLinkTime(ctx, now))
 	before, _ := s.todoNow(todoID)
 	leavesSomeday := mode.handedOver != nil && before.SomedayUntil != nil && mode.handedOver(before)
 	if mode.recovered != nil {

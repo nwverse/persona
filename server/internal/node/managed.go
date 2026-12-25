@@ -24,6 +24,8 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
@@ -125,6 +127,14 @@ func (n *Node) managedLauncher(name string) (proto.ManagedLauncher, bool) {
 		}
 	}
 	return l, ok
+}
+
+// managedKnown reports whether the manager has named this computer's launchers since the node started. Until then a name
+// added in Persona looks like one nothing defines.
+func (n *Node) managedKnown() bool {
+	n.managed.mu.Lock()
+	defer n.managed.mu.Unlock()
+	return n.managed.byID != nil
 }
 
 // managedCatalog is the entry as the catalog has it (never what was pulled): what an execution's fingerprint is made of,
@@ -288,7 +298,7 @@ const codexHeaderBindingsEnv = "PERSONA_CODEX_HEADER_BINDINGS"
 // withCodexHeaders carries provider header values in generated environment variables. The separate bindings value
 // contains only header and variable names; codexProviderArgs turns it into Codex's env_http_headers configuration.
 func withCodexHeaders(env []string, raw string) []string {
-	headers := piHeaders(raw)
+	headers := light.Headers(raw)
 	if len(headers) == 0 {
 		return env
 	}
@@ -423,7 +433,7 @@ func agentExecutableOnDisk(bin string) string {
 			if local := os.Getenv("LOCALAPPDATA"); filepath.IsAbs(local) {
 				candidates = append(candidates, filepath.Join(local, "Programs", "OpenAI", "Codex", "bin", "codex.exe"))
 			}
-			candidates = append(candidates, bundledCodexAppCLI())
+			candidates = append(candidates, codexstart.BundledAppCLI())
 		}
 	}
 	for _, dir := range agentSystemDirs {

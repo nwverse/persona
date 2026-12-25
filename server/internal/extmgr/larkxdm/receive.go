@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,6 +17,7 @@ import (
 
 func parseConfig(raw json.RawMessage) config {
 	var in struct {
+		guestPolicy
 		Enabled       bool          `json:"guest_dm_enabled"`
 		Mode          string        `json:"guest_dm_mode"`
 		Senders       []string      `json:"guest_dm_allowed_senders"`
@@ -40,9 +42,11 @@ func parseConfig(raw json.RawMessage) config {
 		IdleHours     int           `json:"guest_dm_conversation_idle_hours"`
 	}
 	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &in)
+		if json.Unmarshal(raw, &in) != nil {
+			return config{mode: modeOff}
+		}
 	}
-	c := config{enabled: in.Enabled, mode: in.Mode, senders: map[string]bool{}, chats: map[string]bool{},
+	c := config{policy: in.guestPolicy, enabled: in.Enabled, mode: in.Mode, senders: map[string]bool{}, chats: map[string]bool{},
 		projects: in.Projects, topics: in.Topics, memory: in.Memory, mainSummaries: in.MainSummaries,
 		ownerNote: in.OwnerNote, visitorRules: normalizeVisitorRules(in.VisitorRules),
 		readonlyTools: in.ReadOnlyTools, fullSession: in.FullSession,
@@ -117,6 +121,40 @@ func (c config) rulesFor(sender, chat string) string {
 	return ""
 }
 
+func (p guestPolicy) topics(sender string) (string, string) {
+	allow, deny := p.Allow, p.Deny
+	for _, rule := range p.Overrides {
+		if strings.TrimSpace(rule.Sender) == sender {
+			if strings.TrimSpace(rule.Allow) != "" {
+				allow = rule.Allow
+			}
+			if strings.TrimSpace(rule.Deny) != "" {
+				deny = rule.Deny
+			}
+			break
+		}
+	}
+	return allow, deny
+}
+
+func (p guestPolicy) groupAllowed(chat string) bool {
+	switch p.Scope {
+	case "", "allowlist":
+		return len(p.Groups) <= 32 && slices.Contains(p.Groups, chat)
+	case "all_except":
+		if len(p.Excluded) > 32 {
+			return false
+		}
+		for _, id := range p.Excluded {
+			if id = strings.TrimSpace(id); id == "" || id == chat {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func admission(c config, m message) string {
 	if !c.enabled || c.mode == "" || c.mode == modeOff {
 		return "off"
@@ -124,11 +162,16 @@ func admission(c config, m message) string {
 	if c.mode != modeShadow && c.mode != modeConfirm && c.mode != modeAuto {
 		return "bad_mode"
 	}
-	if m.Guest == nil || m.Owner == nil || *m.Owner || m.ChatKind != string(channel.ChatKindDirect) {
+	group := m.ChatKind == string(channel.ChatKindGroup)
+	if m.Guest == nil || m.Owner == nil || *m.Owner || (!group && m.ChatKind != string(channel.ChatKindDirect)) || (group && !c.policy.groupAllowed(m.ChatID)) {
 		return "not_guest_dm"
 	}
 	g := m.Guest
-	if g.Version != guestVersion || g.Trigger != "agent" && g.Trigger != "mention" {
+	if group {
+		if g.Version != 2 || g.Trigger != "mention" || strings.TrimSpace(m.TopicRoot) != m.TopicRoot || m.TopicRoot == "" || m.TopicRoot == "0" || len(m.TopicRoot) > 256 || strings.ContainsAny(m.TopicRoot, ":\r\n") {
+			return "bad_descriptor"
+		}
+	} else if (g.Version != guestVersion && g.Version != 2) || (g.Trigger != "agent" && g.Trigger != "mention" && !(g.Version == 2 && c.policy.Plain && g.Trigger == "plain")) {
 		return "bad_descriptor"
 	}
 	if m.ID == "" || g.RequestID != m.ID || g.ChatID != m.ChatID || m.ChatID == "" || g.SenderID == "" || g.SenderID == "me" {
@@ -137,7 +180,7 @@ func admission(c config, m message) string {
 	if !c.senders[g.SenderID] || len(c.senders) == 0 {
 		return "sender_not_allowed"
 	}
-	if len(c.chats) > 0 && !c.chats[m.ChatID] {
+	if !group && len(c.chats) > 0 && !c.chats[m.ChatID] {
 		return "chat_not_allowed"
 	}
 	if m.Context != "" || m.Quote != "" || m.Forward != "" || m.Thread != "" || m.Topic != "" ||
@@ -241,6 +284,14 @@ func (s *Service) HourlyCount(key string) int {
 	return len(s.hours[key])
 }
 
+// A v2 refusal must not open the connector's local answer guard.
+func (m message) refused() error {
+	if m.Guest != nil && m.Guest.Version == 2 {
+		return &rpc.Error{Code: assistantwire.CodeGuestIgnored, Message: "not_admitted"}
+	}
+	return nil
+}
+
 // Receive handles one plugin channel.receive only after the manager's own policy admits it. It never issues an owner
 // action and never calls the ordinary channels.receive path.
 func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (bool, error) {
@@ -253,7 +304,7 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 		if why != "off" && why != "sender_not_allowed" && why != "not_guest_dm" {
 			h.Audit("refused", why, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		}
-		return true, nil
+		return true, m.refused()
 	}
 	key := m.Guest.SenderID + "/" + m.ChatID
 	now := time.Now().UTC()
@@ -264,8 +315,9 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 		return true, &rpc.Error{Code: assistantwire.CodeGuestBusy, Message: "another visitor request is being handed over"}
 	default:
 		h.Audit("refused", why, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
-		return true, nil
+		return true, m.refused()
 	}
+	defer s.Done(key)
 	expiresAt := time.Now().Add(30 * time.Minute)
 	// Phase one stops injecting the hand-written project/topic summary lists: the read-only tool tier lets the
 	// visitor query the live knowledge base. The old keys stay parsed for config compatibility but are not injected.
@@ -273,7 +325,7 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 	turn := assistantwire.LarkxDMGuestTurn{
 		RequestID: assistantwire.LarkxDMRequestID(m.ID), MessageID: assistantwire.LarkxDMRequestID(m.ID),
 		ChatID: assistantwire.LarkxDMRequestChatID(m.ChatID), SenderID: assistantwire.LarkxDMSenderID(m.Guest.SenderID),
-		Question: strings.TrimSpace(m.Text), Mode: cfg.mode,
+		Question: strings.TrimSpace(m.Text), Mode: cfg.mode, TopicRoot: strings.TrimSpace(m.TopicRoot),
 		MemoryFiles: cfg.memory, MainSummaries: cfg.mainSummaries, OwnerNote: cfg.ownerNote,
 		VisitorRules: visitorRules, ReadOnlyTools: cfg.readonlyTools, FullSession: cfg.fullSession,
 		Review:        cfg.review,
@@ -281,8 +333,16 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 		GuestPrompt: cfg.guestPrompt, HoldNotice: cfg.holdNotice,
 		MaxAnswer: cfg.answerMax, IdleHours: cfg.idleHours, ExpiresAt: expiresAt,
 	}
-	// An exact-pair workspace grant upgrades the turn to the native research guest with bounded read tools.
-	if wh, ok := h.(WorkspaceHost); ok {
+	// New triggers never inherit a full session or a direct-chat workspace grant.
+	turn.Group = m.ChatKind == string(channel.ChatKindGroup)
+	turn.TopicAllow, turn.TopicDeny = cfg.policy.topics(m.Guest.SenderID)
+	turn.Guarded = turn.Group || m.Guest.Trigger == "plain" || turn.TopicAllow != "" || turn.TopicDeny != ""
+	if turn.Group {
+		turn.MemoryFiles, turn.MainSummaries = nil, nil
+	}
+	if turn.Group || m.Guest.Trigger == "plain" {
+		turn.FullSession = false
+	} else if wh, ok := h.(WorkspaceHost); ok {
 		if revision, tools, autoSend, granted := s.WorkspaceBinding(ctx, wh, m.Guest.SenderID, m.ChatID, m.ID); granted {
 			if turn.Mode != modeShadow {
 				turn.Mode = modeConfirm
@@ -297,8 +357,16 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 		"chat_id": m.ChatID, "sender_id": m.Guest.SenderID, "request_id": m.ID, "mode": cfg.mode,
 	})
 	err := h.CallAssistant(ctx, turn)
-	s.Done(key)
 	if err != nil {
+		var ignored *rpc.Error
+		if errors.As(err, &ignored) && ignored.Code == assistantwire.CodeGuestIgnored {
+			reason := "topic_error"
+			if ignored.Message == "topic_miss" {
+				reason = "topic_miss"
+			}
+			h.Audit("ignored", reason, map[string]any{"request_id": m.ID})
+			return true, err
+		}
 		s.Release(key, m.ID, now)
 		reason := "assistant_unavailable"
 		var re *rpc.Error

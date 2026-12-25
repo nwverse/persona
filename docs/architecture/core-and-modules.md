@@ -39,7 +39,7 @@ One manifest concept, with the same field names on every platform: `schema/modul
 who it is (`id`, `api`, `origin`: `builtin` or `extension`, `default`: `on` or `off`, omitted means `on`, `title`), what
 it depends on (`needs`: must be loaded; `wants`: used when loaded), and one list per kind of slot it adds to: `feature`
 (a wire feature flag), `hub_routes`, `mcp_tools`, `prompt_sections`, `settings`, `shell_places`, `chat_card_kinds`,
-`composer_actions`, `chat_accessories`, `background_jobs`, `record_collections`, `schedules`, `db_migrations`,
+`composer_actions`, `chat_accessories`, `background_jobs`, `record_collections`, `schedules`, `events`, `db_migrations`,
 `i18n_namespaces`,
 `node_programs`, `channel_kinds`, `frame_handlers` and `push_categories`. A module adds nothing it does not declare, and
 a host refuses a contribution the manifest does not name. Where an extension point exists or is filed, the slot uses its
@@ -118,6 +118,7 @@ missing quietly.
 | `background_jobs` | Yes | `Host.AddBackgroundJob(name, run)`: all jobs of one module share a child context of `Service.Run`. When a module is unloaded, the manager withdraws its contributions, cancels the jobs, and waits for them to exit before it can start that owner again |
 | `record_collections` | Yes | `Host.Records()` serves `Get`, ordered/cursor-paginated `Scan` and atomic version-checked `Commit` for exactly the manifest's collection names. Built-in modules share the extension `storage_records` engine and its bounds, quotas, concurrency gate, revision checks and idempotent batches, but each manager and `module:<id>` owner has its own storage space. An undeclared collection is refused before storage, and a module with no list loads unchanged with no record access. No module-owned table or migration is involved |
 | `schedules` (module-owned slots) | Yes | `Host.Schedules()`: the module names its slots in `schedules` and registers one occurrence consumer per name while loaded. The manager owns the schedule store and gates every `EnsureTask`/`Inspect`/`SetEnabled`/`Retire` call to the calling module and to a consumer live in the current kernel generation; occurrences dispatch only to that registered consumer. Task Workspace's `okr-collection` is the first consumer. The daily briefing's `facts` routine stays a standard extension supplied by the existing scheduler, not a module slot |
+| `events` (internal event sources) | Yes | `Host.Events()`: the module names internal event sources in `events` and registers one typed consumer per name while loaded. The manager delivers an event only to the consumer live in the current kernel generation; a disabled or unloaded module receives no callback. Registration alone grants no execution: an owner-reviewed script scope must name the same source and the manager rechecks the grant and enabled period at dispatch. Task Workspace's `workspace.delivery.merged` is the first source |
 | `prompt_sections`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers`, `push_categories`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories` | Not yet | Declared but not served: each gets a `Host` method when its first module moves (#13408 remaining work, #13400 to #13403) |
 
 Extensions get the same-purpose capabilities as extension points rather than module slots: an extension declares `schedules` jobs (armed and paused with the extension by the extension manager, #13402) and `notification_categories` alert kinds (#13402). The built-in module `schedules` slot above is a separate module-owned registration, while the `push_categories` module slot stays unserved for built-in modules.
@@ -590,8 +591,9 @@ including an official market replacement. The old module is not registered along
 
 The [Volcengine speech extension](../extensions/volcengine-speech.md) owns its manifest, form, voices, models, status
 page and service client in `server/extensions/volc`. `server/cmd/volc` runs that same program independently. The host
-binds the standard speech provider's meeting switch to Recording settings. Only the setup offer (`hub-volc_extension.setup_*`)
-stays in the hub's catalogs. Voice remains a separate extension. `volc` is also the first id of `modapi.ExtensionModules` ("Modules from extensions" below): once the
+binds the standard speech provider's meeting switch to Recording settings. The hub keeps only the read-only
+`GET /api/v1/extensions/-/speech-setup` readiness route for rolling-upgrade clients; no vendor wording stays in its catalogs
+(#41174). Voice remains a separate extension. `volc` is also the first id of `modapi.ExtensionModules` ("Modules from extensions" below): once the
 official market's `volc` package is installed (handed off from the built-in, or on a build without the module), that
 package decides `module.volc`, on while it is enabled with both `transcription/volc` and `speech/volc` on; until
 then the built-in module's flag stands as before.
@@ -659,10 +661,14 @@ extension package without its clients noticing. Only the host decides which: `mo
   per id (`builtinHandoffShape`): every other id keeps the historical hub HTTP-runtime rule (so volc and voice are
   unchanged), while `imessage` (#16271, T16271-8) requires a non-deno RPC hub runtime, a darwin-only node reader
   without node HTTP whose `node.machines` field is the `machines` configuration property and whose configuration
-  declares no other property. The built-in `voice` registers only in its form's shape (hub.json's takeover keeps its
-  id and upstreams), and is not offered while it has what the package cannot take: a quota gateway's upstream, or a
-  computer to archive calls on (`archive_machine`; the package's first version writes no archive, so such a hub keeps
-  the built-in). The iMessage hand-off is likewise withheld whenever the built-in's effective reader Mac still comes
+  declares no other property. The built-in `voice` registers `AllowBuiltinHandoff` only for its default form row with
+  no manager.json entry; a manager.json entry it took over keeps its id and upstreams and is refused by
+  `CanHandoffBuiltin`. It is also not offered while it has what the package cannot yet take: a derived upstream from a
+  quota gateway, Volcengine Speech or DeepSeek Speech (`voiceStaysBuiltin`, since only the built-in receives the
+  `PERSONA_VOICE_*_CONFIG` environment), or a computer to archive calls on (`archive_machine`; package 1.3.0 ships
+  the writer but the machine `files` routes stay closed to extension tokens until a bounded capability opens, so such
+  a hub keeps the built-in). A plain direct-upstream form row still hands off to official market 1.3.0. The iMessage
+  hand-off is likewise withheld whenever the built-in's effective reader Mac still comes
   from manager.json's `imessage.machine` (`imessageStaysBuiltin`, derived from the same resolution as
   `imessageMachine`): the row has no picked Mac, or the row is switched off even though a Mac is saved (the row's own
   Mac is used only while it is enabled). The package carries only the extension's `machines` config and inherits the
