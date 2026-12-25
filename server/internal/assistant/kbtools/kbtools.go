@@ -95,6 +95,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		var (
 			out           string
 			total         int
+			hitCount      int
 			ids           []string
 			truncated     bool
 			aliasExpanded bool
@@ -103,9 +104,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			stopCause     string
 		)
 		if scoped {
-			out, total, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageScopedContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, scrubText, skips...)
+			out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageScopedContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, scrubText, skips...)
 		} else {
-			out, total, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, skips...)
+			out, total, hitCount, ids, truncated, aliasExpanded, partial, stopReason, stopCause, err = e.SearchCoverageContextOutcome(searchCtx, a.Query, a.Kind, messages, limit, skipPath, skips...)
 		}
 		parentErr := ctx.Err()
 		cancelSearch()
@@ -118,7 +119,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if parentErr != nil {
 			return "", parentErr
 		}
-		return c.formatSearchToolOutput(ctx, a.Query, out, total, ids, truncated, aliasExpanded, partial,
+		return c.formatSearchToolOutput(ctx, a.Query, out, total, hitCount, ids, truncated, aliasExpanded, partial,
 			kb.SearchIndexed && e.Store.SearchIndexReadyCached(), stopReason, stopCause)
 	case "kb_list":
 		var a struct {
@@ -367,7 +368,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 
 // formatSearchToolOutput renders the coverage header and the text the model reads. Only a completed search may use
 // the ordinary no-match wording; every other stop with no rendered hits says that coverage is incomplete.
-func (c *Component) formatSearchToolOutput(ctx context.Context, query, out string, total int, ids []string,
+func (c *Component) formatSearchToolOutput(ctx context.Context, query, out string, total, hitCount int, ids []string,
 	truncated, aliasExpanded, partial, indexReady bool, stopReason, stopCause string,
 ) (string, error) {
 	stopReason = kbwire.NormalizeSearchStop(stopReason)
@@ -381,20 +382,23 @@ func (c *Component) formatSearchToolOutput(ctx context.Context, query, out strin
 		stopCause = kbwire.NormalizeSearchCause(stopCause)
 	}
 	incomplete := kbwire.SearchStopIsIncomplete(stopReason)
-	partial = partial || incomplete
-	if out == "" {
+	zeroIncomplete := hitCount == 0 && stopReason != kbwire.SearchStopComplete
+	partial = partial || incomplete || zeroIncomplete
+	if zeroIncomplete {
+		// Notices such as [skipped] extra-directory warnings must not mask the fact that no complete empty answer
+		// was obtained. With no displayed hit there is nothing for the general partial-results sentence to describe.
+		out = i18n.T(c.host.Lang(ctx), "assistant-kb_tools.search_incomplete_empty")
+	} else if out == "" {
 		l := c.host.Lang(ctx)
-		switch {
-		case stopReason == kbwire.SearchStopComplete && strings.TrimSpace(query) == "":
+		if stopReason == kbwire.SearchStopComplete && strings.TrimSpace(query) == "" {
 			out = i18n.T(l, "assistant-kb_tools.search_empty_no_query")
-		case stopReason == kbwire.SearchStopComplete:
+		} else if stopReason == kbwire.SearchStopComplete {
 			out = i18n.T(l, "assistant-kb_tools.search_empty", i18n.Args{"query": query})
-		default:
-			// This includes a result-cap anomaly with no rendered hits: never claim a completed empty archive.
+		} else {
 			out = i18n.T(l, "assistant-kb_tools.search_incomplete_empty")
 		}
 	}
-	if partial {
+	if partial && hitCount > 0 {
 		out += "\n" + i18n.T(c.host.Lang(ctx), "assistant-kb_tools.search_partial")
 	}
 	headerFields := map[string]any{

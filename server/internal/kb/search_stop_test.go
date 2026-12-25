@@ -71,7 +71,7 @@ func TestSearchCoverageQueueTimeoutDoesNotScan(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
 	defer cancel()
-	_, _, _, _, _, _, reason, cause, err := e.SearchCoverageContextOutcome(ctx, "needle", "", false, 10, nil)
+	_, _, _, _, _, _, _, reason, cause, err := e.SearchCoverageContextOutcome(ctx, "needle", "", false, 10, nil)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("admission error = %v, want deadline", err)
 	}
@@ -85,14 +85,17 @@ func TestSearchCoverageQueueTimeoutDoesNotScan(t *testing.T) {
 
 func TestSearchCoverageInterruptedScanOutcomes(t *testing.T) {
 	tests := []struct {
-		name       string
-		content    string
-		cancel     bool
-		wantReason string
-		wantCause  string
+		name           string
+		content        string
+		cancel         bool
+		wantReason     string
+		wantCause      string
+		wantCandidates string
 	}{
-		{name: "deadline zero hits", content: "ordinary text without the term\n", wantReason: kbwire.SearchStopScanTruncated, wantCause: kbwire.SearchCauseDeadline},
-		{name: "deadline with a hit", content: "one line containing needle\n", wantReason: kbwire.SearchStopPartialResults, wantCause: kbwire.SearchCauseDeadline},
+		{name: "deadline zero hits", content: "ordinary text without the term\n", wantReason: kbwire.SearchStopScanTruncated, wantCause: kbwire.SearchCauseDeadline, wantCandidates: "zero"},
+		// A matching line observed before cancellation can still be absent from the ranked report. Classification
+		// follows displayable returned hits, not merely a match seen internally.
+		{name: "deadline with an unreturned match", content: "one line containing needle\n", wantReason: kbwire.SearchStopScanTruncated, wantCause: kbwire.SearchCauseDeadline, wantCandidates: "positive"},
 		{name: "parent cancellation", content: "ordinary text without the term\n", cancel: true, wantReason: kbwire.SearchStopCanceled, wantCause: kbwire.SearchCauseCanceled},
 	}
 	for _, tc := range tests {
@@ -117,18 +120,25 @@ func TestSearchCoverageInterruptedScanOutcomes(t *testing.T) {
 			}
 			t.Cleanup(func() { findReadHook = oldHook })
 
-			_, total, _, _, _, partial, reason, cause, err := e.SearchCoverageContextOutcome(ctx, "needle", "", false, 10, nil)
+			_, total, hitCount, _, _, _, partial, reason, cause, err := e.SearchCoverageContextOutcome(ctx, "needle", "", false, 10, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if reason != tc.wantReason || cause != tc.wantCause || !partial {
 				t.Fatalf("stop = %s/%s partial=%v, want %s/%s partial=true", reason, cause, partial, tc.wantReason, tc.wantCause)
 			}
-			if tc.wantReason == kbwire.SearchStopPartialResults && total == 0 {
-				t.Fatal("partial-results outcome reported no matched candidates")
+			if reason == kbwire.SearchStopScanTruncated && hitCount != 0 {
+				t.Fatalf("scan-truncated zero-result outcome returned %d hits", hitCount)
 			}
-			if tc.wantReason == kbwire.SearchStopScanTruncated && total != 0 {
-				t.Fatalf("zero-hit truncation counted %d candidates", total)
+			switch tc.wantCandidates {
+			case "zero":
+				if total != 0 {
+					t.Fatalf("zero-hit truncation counted %d candidates", total)
+				}
+			case "positive":
+				if total == 0 {
+					t.Fatal("an observed but unreturned match was not counted in coverage")
+				}
 			}
 		})
 	}
@@ -163,7 +173,7 @@ func TestSlowSearchLogHasOnlyNumbersEnumsAndNoQueryOrPath(t *testing.T) {
 	}
 	e.searchSlowAfter = -1 // force the aggregate line for this small synthetic search
 
-	_, _, _, _, _, _, reason, cause, err := e.SearchCoverageContextOutcome(context.Background(), query, "", false, 10, nil)
+	_, _, _, _, _, _, _, reason, cause, err := e.SearchCoverageContextOutcome(context.Background(), query, "", false, 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

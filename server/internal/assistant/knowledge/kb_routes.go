@@ -558,26 +558,34 @@ func (s *Component) routes() {
 				if r.Context().Err() != nil {
 					return
 				}
-				if searchErr != nil || kbSearchInterruptedZero(len(res), stopReason) {
+				if searchErr != nil {
 					writeKBSearchIncomplete(w, stopReason, stopCause)
 					return
 				}
 				res, matched := filterMeetingNo(res)
+				// Judge only displayable results: a partial search whose hits were all removed by the meeting-number
+				// filter is still an interrupted zero and must not become a confident empty/non-match response.
+				if kbSearchInterruptedZero(len(res), stopReason) {
+					writeKBSearchIncomplete(w, stopReason, stopCause)
+					return
+				}
 				if res == nil {
 					res = []kb.Result{}
 				}
 				apierr.WriteJSON(w, kbSearchResultsResponse{
 					Results: res, MeetingNoMatched: matched,
-					Partial:    stopReason == kbwire.SearchStopPartialResults,
+					Partial:    kbwire.SearchStopIsIncomplete(stopReason),
 					StopReason: stopReason, StopCause: stopCause,
 				})
 				return
 			}
 			var res []kb.Result
+			var stopReason, stopCause string
+			searchCtx, cancelSearch := s.searchContext(r.Context())
 			if kind == "" && !isExt {
-				res = e.FindContext(r.Context(), q, 80)
+				res, stopReason, stopCause = e.FindContextOutcome(searchCtx, q, 80)
 			} else { // ranked over every kind (Find's order does not depend on its limit), then filtered
-				res = e.FindContext(r.Context(), q, math.MaxInt)
+				res, stopReason, stopCause = e.FindContextOutcome(searchCtx, q, math.MaxInt)
 				if kind != "" {
 					res = slices.DeleteFunc(res, func(x kb.Result) bool { return x.Entry.Kind != kind })
 				}
@@ -588,14 +596,27 @@ func (s *Component) routes() {
 				}
 				res = res[:min(len(res), 80)]
 			}
-			res, matched := filterMeetingNo(res)
+			stopReason = kbwire.NormalizeSearchStop(stopReason)
+			if stopCause != "" {
+				stopCause = kbwire.NormalizeSearchCause(stopCause)
+			}
+			cancelSearch()
 			if r.Context().Err() != nil {
+				return
+			}
+			res, matched := filterMeetingNo(res)
+			if kbSearchInterruptedZero(len(res), stopReason) {
+				writeKBSearchIncomplete(w, stopReason, stopCause)
 				return
 			}
 			if res == nil {
 				res = []kb.Result{}
 			}
-			apierr.WriteJSON(w, kbSearchResultsResponse{Results: res, MeetingNoMatched: matched})
+			apierr.WriteJSON(w, kbSearchResultsResponse{
+				Results: res, MeetingNoMatched: matched,
+				Partial:    kbwire.SearchStopIsIncomplete(stopReason),
+				StopReason: stopReason, StopCause: stopCause,
+			})
 			return
 		}
 		messages := r.URL.Query().Get("messages") != "0"

@@ -60,10 +60,26 @@ func (s *searchRunStats) indexDone(start time.Time) {
 	}
 }
 
+// walkDone records one directory-enumeration wait. Legacy searches have one main walk; tiered searches use
+// walkRound because an enumeration round also includes the extra directories.
 func (s *searchRunStats) walkDone(start time.Time, files int) {
-	if s != nil {
-		s.walkNS.Add(time.Since(start).Nanoseconds())
-		s.filesTotal.Add(int64(files))
+	s.walkRound(time.Since(start), files)
+}
+
+// walkRound adds enumeration wall time and keeps the largest single-round file count. Fallback stages can walk the
+// same archive again, so adding every round would misrepresent the archive's size; extra-directory entries belong
+// to the current round's count supplied by the caller.
+func (s *searchRunStats) walkRound(took time.Duration, files int) {
+	if s == nil {
+		return
+	}
+	s.walkNS.Add(took.Nanoseconds())
+	n := int64(files)
+	for {
+		old := s.filesTotal.Load()
+		if n <= old || s.filesTotal.CompareAndSwap(old, n) {
+			break
+		}
 	}
 }
 

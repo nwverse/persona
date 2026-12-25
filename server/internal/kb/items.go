@@ -582,8 +582,13 @@ func (e *Engine) SearchFilteredContextOutcome(ctx context.Context, query string,
 	e.logSearchPhase("directory walk", time.Since(walkStart))
 	if o != nil {
 		stats.walkDone(walkStart, len(o.files)+len(o.days)+len(o.moments))
+	} else {
+		stats.walkDone(walkStart, 0)
 	}
-	if o == nil || s.stopped() {
+	// Check cancellation even when o is nil: the nil walk is exactly the lock-wait timeout path, and Go's ||
+	// short-circuit must not skip the interruption marker.
+	stopped := s.stopped()
+	if o == nil || stopped {
 		return s.hits, "", "", nil
 	}
 	s.scanAll(o.files)
@@ -745,8 +750,13 @@ func (e *Engine) SearchKindFilteredContextOutcome(ctx context.Context, query, ki
 	e.logSearchPhase("directory walk", time.Since(walkStart))
 	if o != nil {
 		stats.walkDone(walkStart, len(o.files)+len(o.days)+len(o.moments))
+	} else {
+		stats.walkDone(walkStart, 0)
 	}
-	if o == nil || s.stopped() {
+	// Check cancellation even when o is nil: the nil walk is exactly the lock-wait timeout path, and Go's ||
+	// short-circuit must not skip the interruption marker.
+	stopped := s.stopped()
+	if o == nil || stopped {
 		return s.hits, "", "", nil
 	}
 	type ranked struct {

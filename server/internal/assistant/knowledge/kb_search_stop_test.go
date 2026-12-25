@@ -45,6 +45,7 @@ func TestKBSearchHTTPInterruptedZeroIsNotASuccessfulEmptyArray(t *testing.T) {
 
 	for _, path := range []string{
 		"/api/v1/kb-search?q=synthetic&results=1&tiered=1",
+		"/api/v1/kb-search?q=synthetic&results=1",
 		"/api/v1/kb-search?q=synthetic",
 	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
@@ -84,5 +85,18 @@ func TestKBSearchHTTPCompletedEmptyStillReturnsAnEmptyList(t *testing.T) {
 	}
 	if strings.Contains(body, `"partial":true`) {
 		t.Fatalf("completed empty marked partial: %s", body)
+	}
+
+	// The default App/Web path (without tiered=1) uses FindContextOutcome and must emit the same closed enum.
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/kb-search?q=synthetic-no-match&results=1", nil)
+	rec = httptest.NewRecorder()
+	serveHTTP(s, rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("default results=1 status %d, body %s", rec.Code, rec.Body.String())
+	}
+	body = rec.Body.String()
+	if !strings.Contains(body, `"results":[]`) || !strings.Contains(body, `"stop_reason":"complete"`) ||
+		strings.Contains(body, `"stop_reason":""`) {
+		t.Fatalf("default completed empty response has an invalid stop enum: %s", body)
 	}
 }

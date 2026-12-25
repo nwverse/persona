@@ -259,8 +259,12 @@ func (e *Engine) collectTieredWithAlias(ctx context.Context, ws []string, filter
 	}
 	walkStart := time.Now()
 	o := e.rankedFilesContext(ctx, kindFilter, messages)
-	e.logSearchPhase("directory walk", time.Since(walkStart))
-	s.stats.walkDone(walkStart, len(o.files)+len(o.days)+len(o.moments))
+	walkDuration := time.Since(walkStart)
+	roundFiles := len(o.files) + len(o.days) + len(o.moments)
+	// Each fallback stage walks the same main archive again. Record the largest round, with this round's extra-directory
+	// entries added below, instead of summing duplicate archive walks into a misleading file total.
+	defer func() { s.stats.walkRound(walkDuration, roundFiles) }()
+	e.logSearchPhase("directory walk", walkDuration)
 	if s.stopped() {
 		return nil
 	}
@@ -310,10 +314,16 @@ func (e *Engine) collectTieredWithAlias(ctx context.Context, ws []string, filter
 	}
 	s.scanEnts(derived, false, capacity)
 	if kindFilter == "" && !s.stopped() {
+		scanExtra := func(p, rel string) {
+			scanStart := time.Now()
+			s.scanFile(p, rel)
+			s.stats.scanDone(scanStart)
+		}
 		for _, dir := range extraDirs {
 			if s.stopped() {
 				break
 			}
+			extraWalkStart := time.Now()
 			_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 				if extraDirWalkHook != nil {
 					extraDirWalkHook(p)
@@ -324,6 +334,9 @@ func (e *Engine) collectTieredWithAlias(ctx context.Context, ws []string, filter
 				if err != nil {
 					return nil
 				}
+				if !d.IsDir() {
+					roundFiles++
+				}
 				if d.IsDir() && p != dir && strings.HasPrefix(d.Name(), ".") {
 					return filepath.SkipDir
 				}
@@ -331,14 +344,15 @@ func (e *Engine) collectTieredWithAlias(ctx context.Context, ws []string, filter
 					rel, err := filepath.Rel(s.engine.Store.Dir, p)
 					if err != nil || strings.HasPrefix(rel, "..") {
 						if skipPath == nil || !skipPath(p) {
-							s.scanFile(p, filepath.ToSlash(p))
+							scanExtra(p, filepath.ToSlash(p))
 						}
 					} else if s.eligible(filepath.ToSlash(rel)) {
-						s.scanFile(p, filepath.ToSlash(rel))
+						scanExtra(p, filepath.ToSlash(rel))
 					}
 				}
 				return nil
 			})
+			walkDuration += time.Since(extraWalkStart)
 		}
 		s.scanEnts(o.moments, false, limit)
 	}
@@ -742,6 +756,10 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 			report.Hits = segHits
 			return report
 		}
+		if ctx.Err() != nil {
+			searchStatsFromContext(ctx).noteInterrupted()
+			return report
+		}
 	}
 
 	// Stage 2: paragraph / nearby-line proximity AND when 2+ tokens exist (heading + bullets, adjacent lines),
@@ -771,6 +789,10 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 				report.Fallback = true
 				report.FallbackMode = fallbackProximity
 				report.Hits = anchorHits
+				return report
+			}
+			if ctx.Err() != nil {
+				searchStatsFromContext(ctx).noteInterrupted()
 				return report
 			}
 		}
@@ -857,11 +879,7 @@ func (e *Engine) SearchTieredResultsContextOutcome(ctx context.Context, query, k
 	}
 	hitLimit := max(limit*hitsPerResult, 24)
 	rep := e.searchTieredCovered(ctx, nil, query, kind, messages, hitLimit, skipPath, skip...)
-	observedHits := len(rep.Hits)
-	if stats.matched.Load() > 0 {
-		observedHits = 1
-	}
-	reason, cause = classifySearchStop(ctx.Err(), stats.interrupted.Load(), observedHits, false)
+	reason, cause = classifySearchStop(ctx.Err(), stats.interrupted.Load(), len(rep.Hits), false)
 	e.logSlowSearch(stats, len(rep.Hits), int(stats.matched.Load()), reason, cause)
 	if len(rep.Hits) == 0 {
 		return nil, reason, cause, nil
