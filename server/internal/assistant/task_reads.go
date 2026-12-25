@@ -122,8 +122,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 		return snapshot, nil
 	}
 	var snapshot routes.ListSnapshot
-	var pinnedToken string
-	var pin func(routes.ListSnapshot) string
+	pinnedToken, pin := "", (func(routes.ListSnapshot) string)(nil)
 	if role != "" && role != roleFull {
 		snapshot, err = build(ctx)
 	} else {
