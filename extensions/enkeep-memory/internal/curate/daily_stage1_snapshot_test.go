@@ -916,7 +916,11 @@ func TestSnapshotScanRejectsOversizedDecompression(t *testing.T) {
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readerContainsAny(&buf, [][]byte{[]byte("absent-needle")}, 128); err == nil {
+	gz, err := gzip.NewReader(&buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readerContainsAny(gz, [][]byte{[]byte("absent-needle")}, 128); err == nil {
 		t.Fatal("oversized decompression was accepted")
 	}
 }
