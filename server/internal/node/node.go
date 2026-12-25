@@ -4655,8 +4655,7 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 		}
 		if st, ok := n.reopenableSegment(ctx, id); ok {
 			mode, effort := n.modesOf(id)
-			none := transcript.Meta{StartedAt: st.StartedAt, LastActivity: st.StartedAt} // a Persona conversation, nothing said yet
-			return nodekit.SessionInfoMap(id, "", st.Cwd, st.Model, st.Launcher, mode, effort, none, true,
+			return nodekit.EmptySegmentInfoMap(id, st.Cwd, st.Model, st.Launcher, mode, effort, st.StartedAt,
 				n.effectiveStopCause(id), st.TaskID, st.WorkspaceID, st.WorkspaceLabel), nil
 		}
 		var nt noTranscript

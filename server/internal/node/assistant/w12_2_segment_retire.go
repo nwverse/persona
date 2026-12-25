@@ -16,6 +16,9 @@ type W122SegmentState struct {
 	found   bool
 	retired bool
 	epoch   W122SegmentEpochState
+	// empty and launcher: segment_empty.go.
+	empty    bool
+	launcher string
 }
 
 // NewW122SegmentState builds a segment-state projection.

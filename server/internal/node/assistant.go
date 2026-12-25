@@ -563,16 +563,9 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 			return nil
 		}
 	}
-	var st sessionState
-	var hasState bool
-	if n.state != nil {
-		st, hasState = n.state.get(id)
-	}
-	switch n.emptySegmentAgent(ctx, id, st) {
-	case "claude":
-		return nil
-	case "codex":
-		return missingSegmentGeneration(ctx)
+	st, hasState := n.segmentRecord(id)
+	if known, err := nodeassistant.EmptySegmentResumable(ctx, w122SegmentDeps{n}, segmentStateOf(id, st, hasState)); known {
+		return err
 	}
 	if n.runtimes == nil {
 		return fmt.Errorf("conversation %s is gone", id)
