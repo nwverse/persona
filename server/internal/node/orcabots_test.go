@@ -2,7 +2,6 @@ package node
 
 import (
 	"encoding/json"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -20,9 +19,9 @@ func orcaBotsBridge(t *testing.T, resolve func(proto.Interaction) proto.Resoluti
 	for _, fn := range setup {
 		o.Set(fn)
 	}
-	saved, savedPoll, savedTabs, savedBots := orcaClient, orcaBridgePoll, orcaTabsPoll, orcaBotsPoll
+	saved, savedPoll, savedTabs, savedBots, savedBook := orcaClient, orcaBridgePoll, orcaTabsPoll, orcaBotsPoll, orcaBookPath
 	orcaClient = func() *orcart.Client { return &orcart.Client{MetaPath: o.Fake.MetaPath} }
-	orcaBridgePoll, orcaTabsPoll, orcaBotsPoll = 50*time.Millisecond, 50*time.Millisecond, 100*time.Millisecond
+	orcaBridgePoll, orcaTabsPoll, orcaBotsPoll, orcaBookPath = 50*time.Millisecond, 50*time.Millisecond, 100*time.Millisecond, func() string { return o.Fake.MetaPath + ".chats" }
 	n, hub := runtimeNode(t)
 	release := make(chan struct{})
 	if resolve == nil {
@@ -35,7 +34,7 @@ func orcaBotsBridge(t *testing.T, resolve func(proto.Interaction) proto.Resoluti
 	t.Cleanup(func() {
 		close(release)
 		n.runtimeHost.setOrcaBridge(false)
-		orcaClient, orcaBridgePoll, orcaTabsPoll, orcaBotsPoll = saved, savedPoll, savedTabs, savedBots
+		orcaClient, orcaBridgePoll, orcaTabsPoll, orcaBotsPoll, orcaBookPath = saved, savedPoll, savedTabs, savedBots, savedBook
 	})
 	waitFor(t, "the Home Chat listed", func() bool { _, ok := listed(t, n)[orcaisotest.BotHomeUUID]; return ok })
 	return n, hub, o
@@ -121,22 +120,14 @@ func TestOrcaBotItemAnswerOrcaRefusedIsAskedAgain(t *testing.T) {
 }
 
 // Orca takes no owner's comment from the local socket: the answer goes into the chat that asked, once, and the question
-// is not asked again, nor by the bot's row (#41191, #41425; the other cases are in orcahost). It used to be dropped, which
-// this test pinned (#19487).
+// is not asked again (#41191; the other cases are in orcahost). It used to be dropped, which this test pinned (#19487).
 func TestOrcaBotItemAnswerGoesIntoTheChatWhenOrcaTakesNoComment(t *testing.T) {
-	book, saved := filepath.Join(t.TempDir(), "chats.json"), orcaBookPath
-	orcaBookPath = func() string { return book }
-	t.Cleanup(func() { orcaBookPath = saved })
-	n, hub, o := orcaBotsBridge(t, func(ix proto.Interaction) proto.Resolution {
+	_, hub, o := orcaBotsBridge(t, func(ix proto.Interaction) proto.Resolution {
 		return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Front end"}}
 	}, func(o *orcaisotest.Bots) { o.OwnerOnly = true })
 	waitFor(t, "the answer in the chat", func() bool { return len(o.Took()) > 0 })
 	reads := o.Fake.Count("bots.items.list")
 	waitFor(t, "two more reads of the items", func() bool { return o.Fake.Count("bots.items.list") >= reads+2 })
-	var roster proto.OrcaBotRoster
-	if raw, err := nodeCall(t, n, "agentbot.roster", map[string]any{}); err != nil || json.Unmarshal(raw, &roster) != nil || len(roster.Bots) != 1 || roster.Bots[0].NeedsYou != 0 {
-		t.Fatalf("the bot's row still asks: %s %v", raw, err)
-	}
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	if got := o.Took(); len(hub.asked) != 1 || o.Fake.Count("bots.items.owner.comment") != 1 || len(got) != 1 || got[0].Chat != orcaisotest.BotHome {
@@ -228,11 +219,11 @@ func TestOrcaWorkerTranscriptListsAsSubagent(t *testing.T) {
 	}
 }
 
-// The bridge publishes the Orca chats it lists, Orca session id → Persona session id, for the workers they dispatch and
-// for agentbot.roster, which names the session each bot's open Home Chat is listed under: after a reset the new one's,
-// and none once the bridge has stopped and taken its chats back. The node says each time that the roster changed.
+// The bridge publishes the chats it lists, Orca session → Persona session, for the workers they dispatch and for
+// agentbot.roster. That names the session of each bot's open Home Chat, none once the bridge has stopped, and counts no
+// question the owner has answered, though Orca lists it (#41425). The node says each time that the roster changed.
 func TestOrcaBridgePublishesItsChats(t *testing.T) {
-	n, hub, o := orcaBotsBridge(t, nil)
+	n, hub, o := orcaBotsBridge(t, func(proto.Interaction) proto.Resolution { return proto.Resolution{Text: "Yes"} })
 	told := 0
 	settles := func(session string) {
 		t.Helper()
@@ -243,7 +234,7 @@ func TestOrcaBridgePublishesItsChats(t *testing.T) {
 			hub.mu.Unlock()
 			var roster proto.OrcaBotRoster
 			raw, err := nodeCall(t, n, "agentbot.roster", map[string]any{})
-			return err == nil && json.Unmarshal(raw, &roster) == nil && len(roster.Bots) == 1 && string(roster.Bots[0].SessionID) == session && told > before
+			return err == nil && json.Unmarshal(raw, &roster) == nil && len(roster.Bots) == 1 && string(roster.Bots[0].SessionID) == session && roster.Bots[0].NeedsYou == 0 && told > before
 		})
 	}
 	settles(orcaisotest.BotHomeUUID)
