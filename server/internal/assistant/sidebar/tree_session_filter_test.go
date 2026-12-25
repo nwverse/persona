@@ -125,7 +125,10 @@ func TestSessionChangeFilterInvalidatesOnTreeChanges(t *testing.T) {
 		{"subagent running", func(l []proto.Session) []proto.Session { l[0].Subagents[0].Running = true; return l }},
 		{"subagent parent_id", func(l []proto.Session) []proto.Session { l[0].Subagents[0].ParentID = "parent-next"; return l }},
 		{"subagent session_id", func(l []proto.Session) []proto.Session { l[0].Subagents[0].SessionID = "sess-000@sub-2"; return l }},
-		{"subagent description", func(l []proto.Session) []proto.Session { l[0].Subagents[0].Description = "Updated description"; return l }},
+		{"subagent description", func(l []proto.Session) []proto.Session {
+			l[0].Subagents[0].Description = "Updated description"
+			return l
+		}},
 		{"subagent type", func(l []proto.Session) []proto.Session { l[0].Subagents[0].Type = "research"; return l }},
 		{"work phase", func(l []proto.Session) []proto.Session { l[0].Work.Phase = proto.WorkBlocked; return l }},
 		{"work on", func(l []proto.Session) []proto.Session { l[0].Work.On = proto.WaitAgent; return l }},
@@ -140,7 +143,10 @@ func TestSessionChangeFilterInvalidatesOnTreeChanges(t *testing.T) {
 		{"work resets_at", func(l []proto.Session) []proto.Session { l[0].Work.ResetsAt = t0.Add(5 * time.Minute); return l }},
 		{"work wake_at", func(l []proto.Session) []proto.Session { l[0].Work.WakeAt = t0.Add(6 * time.Minute); return l }},
 		{"pending interactions", func(l []proto.Session) []proto.Session { l[0].PendingInteractions = 1; return l }},
-		{"blocking background task", func(l []proto.Session) []proto.Session { l[0].Background = []proto.BackgroundTask{{ID: "bg-1"}}; return l }},
+		{"blocking background task", func(l []proto.Session) []proto.Session {
+			l[0].Background = []proto.BackgroundTask{{ID: "bg-1"}}
+			return l
+		}},
 		{"workflow running", func(l []proto.Session) []proto.Session { l[0].Workflows[0].Running = true; return l }},
 		{"children working", func(l []proto.Session) []proto.Session {
 			l[0].Hierarchy = &proto.SessionHierarchy{Children: &proto.SessionChildren{Total: 1, Working: 1}}
