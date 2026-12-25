@@ -13,13 +13,13 @@ import (
 // and linked conversation IDs. Owned by agentexec/cursor so internal/node keeps thin wiring only.
 type PaneStore struct {
 	mu       sync.Mutex
-	reports  map[string]PaneReport
-	launches map[string]Launch
-	guesses  map[string]Guess
-	procs    map[string]ProcProbe
+	reports  map[string]cursorPaneReport
+	launches map[string]cursorLaunch
+	guesses  map[string]cursorGuess
+	procs    map[string]cursorProcProbe
 	paths    map[string]string
 	missing  map[string]time.Time
-	tails    map[string]Tail
+	tails    map[string]cursorTail
 	linked   map[string]string
 }
 
@@ -27,9 +27,9 @@ func (c *PaneStore) NoteLaunch(pane, cwd string, at time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.launches == nil {
-		c.launches = map[string]Launch{}
+		c.launches = map[string]cursorLaunch{}
 	}
-	c.launches[pane] = NewLaunch(cwd, at)
+	c.launches[pane] = cursorLaunch{cwd: cwd, at: at}
 	delete(c.reports, pane)
 	delete(c.guesses, pane)
 	delete(c.procs, pane)
@@ -69,10 +69,10 @@ func (c *PaneStore) Report(pane string) (PaneReport, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	r, ok := c.reports[pane]
-	if !ok || r.Conversation() == "" {
+	if !ok || r.conversation == "" {
 		return PaneReport{}, false
 	}
-	if l, ok := c.launches[pane]; ok && r.At().Before(l.At()) {
+	if l, ok := c.launches[pane]; ok && r.at.Before(l.at) {
 		return PaneReport{}, false
 	}
 	return r, true
@@ -82,7 +82,7 @@ func (c *PaneStore) ApplyHook(pane string, h HookInput, transcriptPath string, n
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.reports == nil {
-		c.reports = map[string]PaneReport{}
+		c.reports = map[string]cursorPaneReport{}
 	}
 	prev, had := c.reports[pane]
 	next, ignore := ApplyPaneHookEvent(prev, had, h, transcriptPath, now)
@@ -92,7 +92,7 @@ func (c *PaneStore) ApplyHook(pane string, h HookInput, transcriptPath string, n
 	c.reports[pane] = next
 	delete(c.guesses, pane)
 	delete(c.procs, pane)
-	changed = prev.Conversation() != next.Conversation() || prev.TurnAt().IsZero() != next.TurnAt().IsZero() || prev.Command() != next.Command()
+	changed = prev.conversation != next.conversation || prev.turnAt.IsZero() != next.turnAt.IsZero() || prev.command != next.command
 	return changed, false
 }
 
@@ -101,18 +101,18 @@ func (c *PaneStore) ClaimedElsewhere(pane string) map[string]bool {
 	defer c.mu.Unlock()
 	out := map[string]bool{}
 	for p, r := range c.reports {
-		if p != pane && r.Conversation() != "" {
-			out[r.Conversation()] = true
+		if p != pane && r.conversation != "" {
+			out[r.conversation] = true
 		}
 	}
 	for p, pr := range c.procs {
-		if p != pane && pr.Native() != "" {
-			out[pr.Native()] = true
+		if p != pane && pr.native != "" {
+			out[pr.native] = true
 		}
 	}
 	for p, g := range c.guesses {
-		if p != pane && g.Native() != "" {
-			out[g.Native()] = true
+		if p != pane && g.native != "" {
+			out[g.native] = true
 		}
 	}
 	return out
@@ -158,11 +158,11 @@ func (c *PaneStore) ProcessConversation(home, paneID string, fgPID int) string {
 	c.mu.Lock()
 	p, ok := c.procs[paneID]
 	c.mu.Unlock()
-	if ok && p.PID() == fgPID && time.Since(p.Checked()) < cursorGuessEvery {
-		return p.Native()
+	if ok && p.pid == fgPID && time.Since(p.checked) < cursorGuessEvery {
+		return p.native
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cursorOpenFilesTimeout)
-	files, readable := ECursorOpenFiles(ctx, fgPID)
+	files, readable := cursorOpenFiles(ctx, fgPID)
 	cancel()
 	native := ""
 	if readable {
@@ -170,9 +170,9 @@ func (c *PaneStore) ProcessConversation(home, paneID string, fgPID int) string {
 	}
 	c.mu.Lock()
 	if c.procs == nil {
-		c.procs = map[string]ProcProbe{}
+		c.procs = map[string]cursorProcProbe{}
 	}
-	c.procs[paneID] = NewProcProbe(fgPID, native, time.Now())
+	c.procs[paneID] = cursorProcProbe{pid: fgPID, native: native, checked: time.Now()}
 	c.mu.Unlock()
 	return native
 }
@@ -181,20 +181,20 @@ func (c *PaneStore) Guess(home, paneID, title, agentCwd string, startOf func() (
 	c.mu.Lock()
 	g, tried := c.guesses[paneID]
 	c.mu.Unlock()
-	if tried && time.Since(g.Checked()) < cursorGuessEvery {
-		return g.Native()
+	if tried && time.Since(g.checked) < cursorGuessEvery {
+		return g.native
 	}
 	guess := ""
 	if launch, ok := startOf(); ok {
-		guess = GuessConversation(home, title, launch.At(), []string{launch.Cwd(), agentCwd}, c.ClaimedElsewhere(paneID), func(native string) string {
+		guess = GuessConversation(home, title, launch.at, []string{launch.cwd, agentCwd}, c.ClaimedElsewhere(paneID), func(native string) string {
 			return c.TranscriptOf(home, native)
 		})
 	}
 	c.mu.Lock()
 	if c.guesses == nil {
-		c.guesses = map[string]Guess{}
+		c.guesses = map[string]cursorGuess{}
 	}
-	c.guesses[paneID] = NewGuess(guess, time.Now())
+	c.guesses[paneID] = cursorGuess{native: guess, checked: time.Now()}
 	c.mu.Unlock()
 	return guess
 }
@@ -214,8 +214,8 @@ func (c *PaneStore) TranscriptEnded(path string) (ended bool, mtime time.Time, o
 	c.mu.Lock()
 	t, had := c.tails[path]
 	c.mu.Unlock()
-	if had && t.Size() == st.Size() && t.Mtime().Equal(st.ModTime()) {
-		return t.Ended(), t.Mtime(), true
+	if had && t.size == st.Size() && t.mtime.Equal(st.ModTime()) {
+		return t.ended, t.mtime, true
 	}
 	ended, ok = ReadTranscriptEnded(path, st.Size())
 	if !ok {
@@ -223,22 +223,22 @@ func (c *PaneStore) TranscriptEnded(path string) (ended bool, mtime time.Time, o
 	}
 	c.mu.Lock()
 	if c.tails == nil {
-		c.tails = map[string]Tail{}
+		c.tails = map[string]cursorTail{}
 	}
 	if len(c.tails) > 64 {
 		clear(c.tails)
 	}
-	c.tails[path] = NewTail(st.Size(), st.ModTime(), ended)
+	c.tails[path] = cursorTail{size: st.Size(), mtime: st.ModTime(), ended: ended}
 	c.mu.Unlock()
 	return ended, st.ModTime(), true
 }
 
 func (c *PaneStore) PaneCommand(pane string, now time.Time) string {
 	r, ok := c.Report(pane)
-	if !ok || r.Command() == "" || now.Sub(r.CommandAt()) > cursorCommandFresh {
+	if !ok || r.command == "" || now.Sub(r.commandAt) > cursorCommandFresh {
 		return ""
 	}
-	return r.Command()
+	return r.command
 }
 
 // AskTracker remembers when each open Cursor terminal approval card was first seen.
@@ -279,7 +279,7 @@ type HistoryStore struct {
 	root         string
 	grokRoot     string
 	at           time.Time
-	titles       map[string]TitleEntry
+	titles       map[string]cursorTitleEntry
 	order        []Chat
 	byID         map[string]Chat
 	errs         map[string]error

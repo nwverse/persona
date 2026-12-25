@@ -24,6 +24,11 @@
     <string name="assistant_governance_workspace_existing">优先复用现有</string>
     <string name="assistant_governance_workspace_new">优先新建隔离</string>
     <string name="assistant_governance_workspace_caption">决定可写 Git 任务默认复用空闲工作区还是创建独立工作目录。</string>
+    <string name="assistant_governance_reply_wake_default">Agent 回复后要不要马上叫醒 Persona</string>
+    <string name="assistant_governance_reply_wake_immediate">马上叫醒（默认）</string>
+    <string name="assistant_governance_reply_wake_deferred">攒 10 分钟一起</string>
+    <string name="assistant_governance_reply_wake_none">不叫醒</string>
+    <string name="assistant_governance_reply_wake_caption">Persona 给正在做任务的 Agent 补发消息后，Agent 的普通回复要不要让 Persona 立刻再跑一轮。选后两项更省额度；做完、失败、卡住、提问仍会马上叫醒。</string>
     <string name="assistant_governance_task_lessons">从验收通过的任务沉淀经验</string>
     <string name="assistant_governance_task_lessons_caption">从已完成任务中提取简短可复用经验，供后续同类任务参考。</string>
     <string name="assistant_governance_agent_tasks">督办 Agent 任务</string>

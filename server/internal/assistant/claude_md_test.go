@@ -31,7 +31,7 @@ func claudeMDHub(devices ...Device) *fakeHub {
 func TestAssistantInstructionsKeepTaskReviewWithItsPlanningLead(t *testing.T) {
 	f := claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"})
 	s := newTestService(t, f)
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	if text := s.claudeMD(context.Background(), "server", false); strings.Contains(text, "新任务统一由主对话督办") || !strings.Contains(text, "主管派的任务归该主管，主对话派的归主对话") {
 		t.Fatal("the default slim platform instructions disagree with direction ownership")
 	}
@@ -53,17 +53,17 @@ func TestGoldenAssistantClaudeMD(t *testing.T) {
 		return map[string]any{"tools": []map[string]string{{"name": "phone_calendar_events"}, {"name": "phone_reminders_create"}, {"name": "phone_maps_route"}}}, nil
 	})
 	s := newTestService(t, f)
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	setSettings(t, s, func(v *Settings) { v.PromptRuntimeSlim = ptr(false) })
-	golden(t, "assistant_claude_md.full", s.claudeMD(ctx, "server", false))
+	golden(t, "assistant_claude_md.full", strings.ReplaceAll(s.claudeMD(ctx, "server", false), s.knowledge.Dir(), "<hub>/data"))
 
 	bare := claudeMDHub(Device{ID: "server", Name: "服务器", Kind: "local"})
 	s = newTestService(t, bare)
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	setSettings(t, s, func(v *Settings) { v.PromptRuntimeSlim = ptr(false) })
-	golden(t, "assistant_claude_md.bare", s.claudeMD(ctx, "server", false))
+	golden(t, "assistant_claude_md.bare", strings.ReplaceAll(s.claudeMD(ctx, "server", false), s.knowledge.Dir(), "<hub>/data"))
 	// lark-cli (docs/plans/plan-lark-cli.md).
-	golden(t, "assistant_claude_md.lark_cli", s.claudeMD(ctx, "server", true))
+	golden(t, "assistant_claude_md.lark_cli", strings.ReplaceAll(s.claudeMD(ctx, "server", true), s.knowledge.Dir(), "<hub>/data"))
 
 	// With the work guide off, prepare writes the views-only guide with the machine's lark-cli setting.
 	setSettings(t, s, func(v *Settings) { v.WorkGuide = ptr(false) })
@@ -227,7 +227,7 @@ func TestGoldenAssistantClaudeMDLanguage(t *testing.T) {
 	ctx := context.Background()
 	f := claudeMDHub(Device{ID: "server", Name: "服务器", Kind: "local"})
 	s := newTestService(t, f)
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	before := s.claudeMD(ctx, "server", false)
 	if !strings.Contains(before, "；用中文。") {
 		t.Fatal("the Chinese CLAUDE.md lost 用中文")
@@ -254,7 +254,7 @@ func TestAssistantClaudeMDFinalResponseCompleteness(t *testing.T) {
 	ctx := context.Background()
 	f := claudeMDHub(Device{ID: "server", Name: "服务器", Kind: "local"})
 	s := newTestService(t, f)
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	const rule = "需要用户完整读到的决定确认、清单、数字、代码或长段内容，放在本轮最后的正式回复里，不要只写在工具调用之间的进度说明里。"
 	for _, locale := range []string{"", "zh-Hans", "en", "ja"} {
 		f.hello.Locale = locale
@@ -273,7 +273,7 @@ func TestAssistantClaudeMDProcessTextLanguage(t *testing.T) {
 	ctx := context.Background()
 	f := claudeMDHub(Device{ID: "server", Name: "服务器", Kind: "local"})
 	s := newTestService(t, f)
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	const rule = "工作中写给用户看的每一句（工具调用之间的说明、进度、在等什么）也用这种语言，不因为读的代码、日志或资料是英文就改用英文。"
 	for _, locale := range []string{"", "zh-Hans", "en", "ja"} {
 		f.hello.Locale = locale

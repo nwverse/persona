@@ -34,12 +34,12 @@ type snap struct {
 	main, mainMachine, machine, background, backgroundMachine string
 }
 
-func (s *snap) Main() string              { return s.main }
-func (s *snap) MainMachine() string       { return s.mainMachine }
-func (s *snap) Machine() string           { return s.machine }
-func (s *snap) Background() string        { return s.background }
-func (s *snap) BackgroundMachine() string { return s.backgroundMachine }
-func (s *snap) PolicyFor(role supervisionrole.Role) string {
+func (s *snap) SupMain() string              { return s.main }
+func (s *snap) SupMainMachine() string       { return s.mainMachine }
+func (s *snap) SupMachine() string           { return s.machine }
+func (s *snap) SupBackground() string        { return s.background }
+func (s *snap) SupBackgroundMachine() string { return s.backgroundMachine }
+func (s *snap) SupPolicyFor(role supervisionrole.Role) string {
 	return fmt.Sprintf("policy %s #%d", word(role), s.n)
 }
 
@@ -62,11 +62,11 @@ type fake struct {
 	directions map[string]string // DirectionMachine's answer by conversation
 	bgCallers  map[string]bool   // by machine/id
 	bgSessions map[string]bool
-	owns       map[string]bool
-	ownsErr    error
 	guests     map[string]bool // by machine/id
 	guestErr   error
 	busy       map[string]bool // LeadIdle answers false for a known conversation listed here
+	noSide     map[string]bool // SideEligible answers false for these machine/id keys
+	eligErr    error
 	recordErr  error
 	working    map[string]supervisionrole.Role // by machine/id
 	leaderErr  error
@@ -123,6 +123,14 @@ func (f *fake) SupervisionRoleOf(_ context.Context, id string) supervisionrole.R
 	return supervisionrole.RoleSide()
 }
 
+func (f *fake) SideEligible(_ context.Context, machine, id string) (bool, error) {
+	f.record("SideEligible %s/%s", machine, id)
+	if f.eligErr != nil {
+		return false, f.eligErr
+	}
+	return !f.noSide[machine+"/"+id], nil
+}
+
 func (f *fake) SameMachine(a, b string) bool {
 	f.record("SameMachine %s %s", a, b)
 	return a == b
@@ -141,11 +149,6 @@ func (f *fake) IsBackgroundCallerOn(_ context.Context, machine, session string) 
 func (f *fake) IsBackgroundSession(_ context.Context, id string) bool {
 	f.record("IsBackgroundSession %s", id)
 	return f.bgSessions[id]
-}
-
-func (f *fake) OwnsOpenSupervision(_ context.Context, id string) (bool, error) {
-	f.record("OwnsOpenSupervision %s", id)
-	return f.owns[id], f.ownsErr
 }
 
 func (f *fake) GuestOf(_ context.Context, machine, session string) (bool, error) {
@@ -307,9 +310,10 @@ func chosen(f *fake, machine, id string) role {
 
 func TestInstructionsChooseTheRole(t *testing.T) {
 	legacy := prompts.RenderSupervisionInstructions()
-	errOwners := errors.New("to-do book unavailable")
+	safety := prompts.RenderSupervisionSafety()
 	errGuests := errors.New("guests unreadable")
 	errNotes := errors.New("notes unreadable")
+	errEligibility := errors.New("eligibility unreadable")
 	for _, tc := range []struct {
 		name        string
 		set         func(f *fake)
@@ -374,10 +378,20 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 			"GuestOf home/bg", "LeadIdle  false", "RecordSupervisionRole home/bg background",
 			`LeaderPolicy bg "policy background #1" idle=true background #1`},
 	}, {
-		name: "the background supervisor's id on a computer the settings do not name for it", machine: home, id: bg,
-		set: func(f *fake) { f.settings.backgroundMachine = away },
+		name: "the background supervisor's id on a computer the settings do not name for it is an ordinary conversation", machine: home, id: bg,
+		set: func(f *fake) {
+			f.settings.backgroundMachine = away
+			f.noSide = map[string]bool{"home/bg": true}
+		},
 		calls: []string{"Settings #1", "Session home/bg", "IsBackgroundCallerOn home/bg", "SupervisionRoleOf bg",
-			"OwnsOpenSupervision bg"},
+			"SideEligible home/bg", "WorkingSupervisionRole home/bg"},
+	}, {
+		name: "the background supervisor's id on a computer the settings do not name keeps a registered side role", machine: home, id: bg,
+		set:  func(f *fake) { f.settings.backgroundMachine = away },
+		want: role{text: "led: " + safety, role: "side"},
+		calls: []string{"Settings #1", "Session home/bg", "IsBackgroundCallerOn home/bg", "SupervisionRoleOf bg",
+			"SideEligible home/bg", "GuestOf home/bg", "LeadIdle  false", "RecordSupervisionRole home/bg side",
+			fmt.Sprintf(`LeaderPolicy bg %q idle=true side #1`, safety)},
 	}, {
 		name: "the background supervisor's caller", machine: home, id: "round",
 		set:  func(f *fake) { f.bgCallers = map[string]bool{"home/round": true} },
@@ -391,22 +405,29 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 		set:   func(f *fake) { f.list(proto.Session{MachineID: home, SessionID: "agent"}) },
 		calls: []string{"Settings #1", "Session home/agent", "IsBackgroundCallerOn home/agent", "SupervisionRoleOf agent"},
 	}, {
-		name: "a side conversation's unknown ownership is an error, not a demotion", machine: home, id: "side",
-		set:  func(f *fake) { f.ownsErr = errOwners },
-		want: role{err: errOwners},
+		name: "a registered side conversation without an open task still gets the fixed safety instruction", machine: home, id: "side",
+		want: role{text: "led: " + safety, role: "side"},
 		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
-			"OwnsOpenSupervision side"},
+			"SideEligible home/side", "GuestOf home/side", "LeadIdle  false", "RecordSupervisionRole home/side side",
+			fmt.Sprintf(`LeaderPolicy side %q idle=true side #1`, safety)},
 	}, {
-		name: "a side conversation without an open task", machine: home, id: "side",
+		name: "a side conversation with an open task gets the same fixed safety instruction", machine: home, id: "side",
+		set:  func(f *fake) { f.list(assistantRow(home, "side")) },
+		want: role{text: "led: " + safety, role: "side"},
 		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
-			"OwnsOpenSupervision side"},
+			"SideEligible home/side", "GuestOf home/side", "LeadIdle side true",
+			"RecordSupervisionRole home/side side", fmt.Sprintf(`LeaderPolicy side %q idle=true side #1`, safety)},
 	}, {
-		name: "a side conversation that supervises an open task", machine: home, id: "side",
-		set:  func(f *fake) { f.owns = map[string]bool{"side": true}; f.list(assistantRow(home, "side")) },
-		want: role{text: "led: policy side #1", role: "side"},
+		name: "an ordinary assistant conversation with no supervision history gets no policy", machine: home, id: "side",
+		set: func(f *fake) { f.noSide = map[string]bool{"home/side": true} },
 		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
-			"OwnsOpenSupervision side", "GuestOf home/side", "LeadIdle side true",
-			"RecordSupervisionRole home/side side", `LeaderPolicy side "policy side #1" idle=true side #1`},
+			"SideEligible home/side", "WorkingSupervisionRole home/side"},
+	}, {
+		name: "an unreadable eligibility ledger fails closed", machine: home, id: "side",
+		set:  func(f *fake) { f.eligErr = errEligibility },
+		want: role{err: errEligibility},
+		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
+			"SideEligible home/side"},
 	}, {
 		name: "unreadable guests fail closed", machine: home, id: main,
 		set:   func(f *fake) { f.guestErr = errGuests },
@@ -426,14 +447,13 @@ func TestInstructionsChooseTheRole(t *testing.T) {
 	}, {
 		name: "a busy conversation keeps the role it runs on", machine: home, id: "side",
 		set: func(f *fake) {
-			f.owns = map[string]bool{"side": true}
 			f.list(assistantRow(home, "side"))
 			f.busy = map[string]bool{"side": true}
 			f.working = map[string]supervisionrole.Role{"home/side": supervisionrole.RoleLeader()}
 		},
 		want: role{text: "led: policy leader #1", role: "leader"},
 		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
-			"OwnsOpenSupervision side", "GuestOf home/side", "LeadIdle side true",
+			"SideEligible home/side", "GuestOf home/side", "LeadIdle side true",
 			"WorkingSupervisionRole home/side", `LeaderPolicy side "policy leader #1" idle=false side #1`},
 	}, {
 		name: "a busy conversation with no role kept keeps the complete legacy policy", machine: home, id: main,
@@ -490,6 +510,7 @@ func callers() map[string]any {
 }
 
 func TestPutInstructionsOverwritesTheCallersKeys(t *testing.T) {
+	safety := prompts.RenderSupervisionSafety()
 	for _, tc := range []struct {
 		name        string
 		set         func(f *fake)
@@ -589,12 +610,13 @@ func TestPutInstructionsOverwritesTheCallersKeys(t *testing.T) {
 		err:   "invalid supervision startup role string",
 		calls: []string{"Settings #1"},
 	}, {
-		name: "unknown ownership changes nothing", machine: home, id: "side", params: callers(),
-		set:  func(f *fake) { f.ownsErr = errors.New("to-do book unavailable") },
-		want: callers(),
-		err:  "to-do book unavailable",
+		name: "a side conversation carries the fixed safety instruction", machine: home, id: "side", params: callers(),
+		set:  func(f *fake) { f.list(assistantRow(home, "side")) },
+		want: map[string]any{"supervision_instructions": "led: " + safety, "supervision_role": "side", "text": "hello"},
 		calls: []string{"Settings #1", "Session home/side", "IsBackgroundCallerOn home/side", "SupervisionRoleOf side",
-			"OwnsOpenSupervision side"},
+			"SideEligible home/side", "GuestOf home/side", "LeadIdle side true", "RecordSupervisionRole home/side side",
+			fmt.Sprintf(`LeaderPolicy side %q idle=true side #1`, safety),
+			"NodeAnnounced home assistant_style_instructions"},
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFake()

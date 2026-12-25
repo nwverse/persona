@@ -2,8 +2,11 @@ package memrecall
 
 import (
 	"container/list"
+	"slices"
 	"strings"
 	"sync"
+
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // DefaultMaxSessions is the default LRU session cap for TurnRecallLedger.
@@ -83,8 +86,113 @@ type sessionSlot struct {
 	tier1Bytes int
 	turnQuery  string
 	turnCwd    string
-	fatigue    turnFatigueCooler // guarded by sessionSlot.mu
-	elem       *list.Element     // guarded by TurnRecallLedger.mu
+	fatigue    turnFatigueCooler   // guarded by sessionSlot.mu
+	unified    unifiedSessionState // guarded by sessionSlot.mu
+	elem       *list.Element       // guarded by TurnRecallLedger.mu
+}
+
+const maxUnifiedSessionIDs = 64
+
+type unifiedSessionState struct {
+	opened        bool
+	injectedOrder []wire.MemoryRecallItemID
+	injectedSet   map[wire.MemoryRecallItemID]bool
+	toolErrOrder  []wire.MemoryRecallItemID
+	toolErrSet    map[wire.MemoryRecallItemID]bool
+}
+
+// PlanUnifiedRecall selects the unified recall trigger (turn_open on the first
+// substantive user turn of session, phase_shift on every subsequent substantive
+// user turn) and returns a bounded snapshot of previously injected item IDs.
+func (l *TurnRecallLedger) PlanUnifiedRecall(session string) (wire.MemoryRecallTrigger, []wire.MemoryRecallItemID) {
+	session = strings.TrimSpace(session)
+	if l == nil || session == "" {
+		return wire.MemoryRecallTriggerTurnOpen, nil
+	}
+	slot := l.getOrCreateSlot(session)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	exclude := slices.Clone(slot.unified.injectedOrder)
+	if !slot.unified.opened {
+		return wire.MemoryRecallTriggerTurnOpen, exclude
+	}
+	return wire.MemoryRecallTriggerPhaseShift, exclude
+}
+
+// CommitUnifiedRecall marks session as opened and records injected item IDs
+// inside a bounded FIFO ring (at most 64 IDs).
+func (l *TurnRecallLedger) CommitUnifiedRecall(session string, ids []wire.MemoryRecallItemID) {
+	session = strings.TrimSpace(session)
+	if l == nil || session == "" {
+		return
+	}
+	slot := l.getOrCreateSlot(session)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	slot.unified.opened = true
+	if len(ids) == 0 {
+		return
+	}
+	if slot.unified.injectedSet == nil {
+		slot.unified.injectedSet = make(map[wire.MemoryRecallItemID]bool)
+	}
+	appendBoundedIDs(&slot.unified.injectedOrder, slot.unified.injectedSet, ids, maxUnifiedSessionIDs)
+}
+
+// ToolErrorSeenIDs returns a bounded snapshot of item IDs already surfaced by
+// tool_error recall in session.
+func (l *TurnRecallLedger) ToolErrorSeenIDs(session string) []wire.MemoryRecallItemID {
+	session = strings.TrimSpace(session)
+	if l == nil || session == "" {
+		return nil
+	}
+	slot := l.lookupSlot(session)
+	if slot == nil {
+		return nil
+	}
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	return slices.Clone(slot.unified.toolErrOrder)
+}
+
+// TryMarkToolErrorSeen atomically checks whether (session, itemID) was already
+// surfaced in this session and records it if new. Returns false if duplicate.
+func (l *TurnRecallLedger) TryMarkToolErrorSeen(session string, itemID wire.MemoryRecallItemID) bool {
+	session = strings.TrimSpace(session)
+	itemID = wire.MemoryRecallItemID(strings.TrimSpace(string(itemID)))
+	if itemID == "" {
+		return false
+	}
+	if l == nil || session == "" {
+		return true
+	}
+	slot := l.getOrCreateSlot(session)
+	slot.mu.Lock()
+	defer slot.mu.Unlock()
+	if slot.unified.toolErrSet == nil {
+		slot.unified.toolErrSet = make(map[wire.MemoryRecallItemID]bool)
+	}
+	if slot.unified.toolErrSet[itemID] {
+		return false
+	}
+	appendBoundedIDs(&slot.unified.toolErrOrder, slot.unified.toolErrSet, []wire.MemoryRecallItemID{itemID}, maxUnifiedSessionIDs)
+	return true
+}
+
+func appendBoundedIDs(order *[]wire.MemoryRecallItemID, set map[wire.MemoryRecallItemID]bool, ids []wire.MemoryRecallItemID, capLimit int) {
+	for _, raw := range ids {
+		id := wire.MemoryRecallItemID(strings.TrimSpace(string(raw)))
+		if id == "" || set[id] {
+			continue
+		}
+		set[id] = true
+		*order = append(*order, id)
+	}
+	for len(*order) > capLimit {
+		evicted := (*order)[0]
+		*order = (*order)[1:]
+		delete(set, evicted)
+	}
 }
 
 // NewTurnRecallLedger returns a TurnRecallLedger capped at maxSessions (defaulting to

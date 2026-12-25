@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -276,16 +277,8 @@ func TestListPassAssistantChecks(t *testing.T) {
 	n.state.put(sidA, sessionState{Cwd: room})
 
 	// A held lock makes a non-assistant row view only. Keep the external process scan out of the fixture.
-	n.agyOutside.at, n.agyOutside.scan = now.Add(time.Hour), map[string]agyHolder{}
-	sweep := agyPresenceLockSweep
-	agyPresenceLockSweep = func(paths []string) []agyLockState {
-		states := make([]agyLockState, len(paths))
-		for i := range states {
-			states[i] = agyLockHeld
-		}
-		return states
-	}
-	t.Cleanup(func() { agyPresenceLockSweep = sweep })
+	n.agyOutside.Seed(now.Add(time.Hour), map[string]agyinput.OutsideHolder{})
+	withAgyPresenceHooks(t, func(string) agyLockState { return agyLockHeld }, nil)
 
 	plain := byID(n.sessionListIn(t.Context(), false, nil))
 	if row := plain[recentID]; plain[oldID].SessionID != oldID || row.PermissionMode != proto.ModeBypass || row.ReadOnlyReason != proto.ReadOnlyAgyTerminal {

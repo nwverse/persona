@@ -44,7 +44,7 @@ func (n *Node) inputAccepted(ctx context.Context, id string, previousStopAt int6
 		if rewound {
 			st.clearRewind()
 		}
-		held := runtimeextras.SendingHeld(ctx) && runtimeextras.PopHeld(&st.RewindHeld)
+		held := runtimeextras.PopHeld(ctx, &st.RewindHeld)
 		return stop || rewound || held
 	})
 }

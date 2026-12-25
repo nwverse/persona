@@ -486,6 +486,12 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     public var effectiveDirectionId: ConversationID?
     /// The label of effective_direction_id from the owner's direction settings; absent when no label is known.
     public var effectiveDirectionName: String?
+    /// The conversation that started the task, when it has one. Absent for a task started outside a conversation and
+    /// from an older manager.
+    public var origin: ConversationID?
+    /// The conversation supervising the task, when one is set. Absent for an unsupervised task and from an older
+    /// manager.
+    public var supervisor: ConversationID?
     /// Whether the task currently has an open ask awaiting the owner.
     public var askPending: Bool?
     /// Whether the task is muted from supervision and digest nudges, aligned with PUT /api/v1/tasks/{id}/quiet and
@@ -502,7 +508,7 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     /// Server close blocker; absent when completion is allowed or the task is closed.
     public var closeGuard: TodoCloseGuard?
 
-    public init(id: TaskID = TaskID(""), manager: TaskManagerID = TaskManagerID(""), title: TaskTitle = TaskTitle(""), phase: CoreTaskPhase = .unknown(""), updatedAt: String = "", wait: CoreTaskWait? = nil, idle: CoreTaskIdle? = nil, working: CoreTaskWorking? = nil, needs: CoreTaskNeeds? = nil, rolePipeline: RolePipelineSummary? = nil, createdAt: String? = nil, doneAt: String? = nil, cancelledAt: String? = nil, dueAt: String? = nil, seenAt: String? = nil, partOf: TaskID? = nil, project: String? = nil, effectiveDirectionId: ConversationID? = nil, effectiveDirectionName: String? = nil, askPending: Bool? = nil, quiet: Bool? = nil, priority: CoreTaskPriority? = nil, failedStartSuperseded: Bool? = nil, closeGuard: TodoCloseGuard? = nil) {
+    public init(id: TaskID = TaskID(""), manager: TaskManagerID = TaskManagerID(""), title: TaskTitle = TaskTitle(""), phase: CoreTaskPhase = .unknown(""), updatedAt: String = "", wait: CoreTaskWait? = nil, idle: CoreTaskIdle? = nil, working: CoreTaskWorking? = nil, needs: CoreTaskNeeds? = nil, rolePipeline: RolePipelineSummary? = nil, createdAt: String? = nil, doneAt: String? = nil, cancelledAt: String? = nil, dueAt: String? = nil, seenAt: String? = nil, partOf: TaskID? = nil, project: String? = nil, effectiveDirectionId: ConversationID? = nil, effectiveDirectionName: String? = nil, origin: ConversationID? = nil, supervisor: ConversationID? = nil, askPending: Bool? = nil, quiet: Bool? = nil, priority: CoreTaskPriority? = nil, failedStartSuperseded: Bool? = nil, closeGuard: TodoCloseGuard? = nil) {
         self.id = id
         self.manager = manager
         self.title = title
@@ -522,6 +528,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.project = project
         self.effectiveDirectionId = effectiveDirectionId
         self.effectiveDirectionName = effectiveDirectionName
+        self.origin = origin
+        self.supervisor = supervisor
         self.askPending = askPending
         self.quiet = quiet
         self.priority = priority
@@ -549,6 +557,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         case project
         case effectiveDirectionId = "effective_direction_id"
         case effectiveDirectionName = "effective_direction_name"
+        case origin
+        case supervisor
         case askPending = "ask_pending"
         case quiet
         case priority
@@ -577,6 +587,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.project = try c.decodeIfPresent(String.self, forKey: .project)
         self.effectiveDirectionId = try c.decodeIfPresent(ConversationID.self, forKey: .effectiveDirectionId)
         self.effectiveDirectionName = try c.decodeIfPresent(String.self, forKey: .effectiveDirectionName)
+        self.origin = try c.decodeIfPresent(ConversationID.self, forKey: .origin)
+        self.supervisor = try c.decodeIfPresent(ConversationID.self, forKey: .supervisor)
         self.askPending = try c.decodeIfPresent(Bool.self, forKey: .askPending)
         self.quiet = try c.decodeIfPresent(Bool.self, forKey: .quiet)
         self.priority = try c.decodeIfPresent(CoreTaskPriority.self, forKey: .priority)

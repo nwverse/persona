@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -229,9 +230,14 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
 		return
 	}
-	if row, ok := c.host.HistorySession(ctx, active.MachineID, active.SessionID); ok {
+	failure, failureKind := "", "" // the error the conversation rests with, unless the restart itself stopped it
+	row, listed := c.host.HistorySession(ctx, active.MachineID, active.SessionID)
+	if listed {
 		if row.IsDeleted() {
 			return
+		}
+		if row.Capabilities == nil || row.Capabilities.StopCause != proto.StopRestart {
+			failure, failureKind = turnerr.LatestTurnError(row)
 		}
 		if row.Capabilities != nil && (row.Capabilities.StopCause == proto.StopUser || row.Capabilities.StopCause == proto.StopExit) {
 			c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
@@ -301,7 +307,7 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		case end.TurnError == "" && end.Status != proto.StatusInterrupted && end.Status != proto.StatusOffline &&
 			transcript.HasUserVisibleAction(boundary.OwnerItems(pageItems)):
 			c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
-		case !proto.SilentTurnKind(end.TurnErrorKind) && boundary.MatchesOwnerFailure(end.TurnError):
+		case restsWithFailure(boundary, end.TurnError, end.TurnErrorKind):
 			// The session's error must belong to this owner turn.
 			c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
 		}
@@ -314,6 +320,19 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 	if reason == transcript.TurnResumeEligible && transcript.LastCallReachedUser(boundary.OwnerItems(pageItems)) {
 		c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
 		return
+	}
+	if reason == transcript.TurnResumeEligible && boundary.FailedBefore() {
+		if !listed { // its row tells whether the conversation still rests with that error
+			c.abandoned(ctx, t, lastActivity(t, boundary))
+			return
+		}
+		if restsWithFailure(boundary, failure, failureKind) {
+			// The conversation still rests with the error of the turn that the message had joined. It is taken care of
+			// like any failed turn: a passing one is continued, the rest waits for the owner. A message that the
+			// runtime had gone on to when the restart killed it is continued below.
+			c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
+			return
+		}
 	}
 	if reason == transcript.TurnResumeEligible && boundary.FailedAfterAnswer() {
 		// The answer and the error are both in the chat. A continuation has every tool and would
@@ -463,6 +482,16 @@ func lastActivity(t db.TurnExecution, b transcript.TurnResumeBoundary) time.Time
 		return t.CreatedAt
 	}
 	return b.LastActivity()
+}
+
+// restsWithFailure reports whether the session's error, words of a kind, is the one that the owner's message failed with.
+// A stopped turn or one without output is none. Without words only a lasting error counts, for a message that had joined
+// the turn: the automatic continue needs the words, so after a passing one nothing else would continue the message.
+func restsWithFailure(b transcript.TurnResumeBoundary, words, kind string) bool {
+	if proto.SilentTurnKind(kind) {
+		return false
+	}
+	return b.MatchesOwnerFailure(words) || b.FailedBefore() && words == "" && kind != "" && kind != proto.TurnErrorTransient
 }
 
 // abandoned settles a turn that has been silent for turnResumeNoticeAge, for good and
@@ -682,7 +711,7 @@ func refusalFallbackUnserved(text, model string) bool {
 	}
 	low := strings.ToLower(text)
 	return strings.Contains(low, "model_not_found") ||
-		model != "" && strings.Contains(low, strings.ToLower(model)) && strings.Contains(low, "404")
+		model != "" && strings.Contains(low, strings.ToLower(model)) && httpstatus.Has(low, "404")
 }
 
 func randomTurnToken() string {

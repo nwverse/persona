@@ -162,6 +162,9 @@ func (s *Service) armMinutesAsk(ctx context.Context, did kbdoc.DomainID) error {
 		m.MinutesAsks++
 		planMinutes(m)
 	})
+	if err == nil {
+		s.parts.drop(did) // the owner wants another answer, not the one kept
+	}
 	return err
 }
 
@@ -193,8 +196,13 @@ func clearMinutesFailures(m *Meta) {
 }
 
 // minutesDue reports whether a meeting is waiting for minutes.
+// Plain voice notes (kind "note" without a manual ask or matched calendar meeting)
+// do not trigger automatic minutes generation (parity with legacy Recording.IsMeeting).
 func minutesDue(m *Meta, now time.Time) bool {
 	if m.Kind == KindDay || m.Trimmed() {
+		return false
+	}
+	if m.Kind != KindMeeting && !m.MinutesAsked && m.Meeting == nil {
 		return false
 	}
 	if !m.Complete || m.Chars == 0 {
@@ -257,7 +265,7 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 	}
 
 	zone := s.zoneFor(m)
-	lang := langCode(m.Language)
+	lang := langCode(s.languageOf(m))
 	owner := s.promptOwner(m, lang, photos, arts)
 	chunks, partial := minutesalgo.ChunkLines(lines, minutesOneCall, minutesChunk, minutesMaxChunks)
 	if len(chunks) == 0 {
@@ -286,15 +294,13 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 			MeetingInput: meetingInput, Part: 1, Parts: 1,
 			Transcript: minutesalgo.RenderMinutesLines(chunk, start, zone),
 		}
-		raw, err := s.completeMinutesJSON(ctx, owner, swprompt.MinutesUser(user), minutesTokens)
-		if err != nil {
+		if err := s.askPart(ctx, did, PurposeMeetingMinutes, swprompt.MinutesSystem(owner), swprompt.MinutesUser(user), minutesTokens, func(raw []byte) (err error) {
+			answer, err = decodeMinutesAnswer(raw)
+			return err
+		}); err != nil {
 			return s.recordMinutesFailure(ctx, did, m, err)
 		}
-		ans, err := decodeMinutesAnswer(raw)
-		if err != nil {
-			return s.recordMinutesFailure(ctx, did, m, err)
-		}
-		answer, read = ans, chunk
+		read = chunk
 	} else {
 		collected := make([]collectedPart, 0, len(chunks))
 		for i, chunk := range chunks {
@@ -302,12 +308,11 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 				MeetingInput: meetingInput, Part: i + 1, Parts: len(chunks),
 				Transcript: minutesalgo.RenderMinutesLines(chunk, start, zone),
 			}
-			raw, err := s.completeMinutesJSON(ctx, owner, swprompt.MinutesUser(user), minutesTokens)
-			if err != nil {
-				return s.recordMinutesFailure(ctx, did, m, err)
-			}
-			ans, err := decodeMinutesAnswer(raw)
-			if err != nil {
+			var ans minutesalgo.Answer
+			if err := s.askPart(ctx, did, PurposeMeetingMinutes, swprompt.MinutesSystem(owner), swprompt.MinutesUser(user), minutesTokens, func(raw []byte) (err error) {
+				ans, err = decodeMinutesAnswer(raw)
+				return err
+			}); err != nil {
 				return s.recordMinutesFailure(ctx, did, m, err)
 			}
 			collected = append(collected, collectedPart{lines: chunk, answer: ans})
@@ -443,21 +448,17 @@ func (s *Service) saveMinutes(ctx context.Context, did kbdoc.DomainID, made *mad
 		}, nil
 	})
 	if err != nil {
-		s.later.put(did, m, made.text, made, err, s.clock())
+		s.tryLater(did, m, made.text, made, err)
 		return nil, err
 	}
 	s.later.drop(did)
+	s.parts.drop(did)
 
 	result := &minutesResult{ID: did, Version: doc.Version, Revision: doc.Revision, Quiet: effectiveQuiet, Minutes: doc}
 	if settled && !effectiveQuiet && s.notify.OnMinutesWritten != nil { // else the ones made again are told
 		s.notify.OnMinutesWritten(ctx, MinutesWrittenEvent{ID: did, Revision: doc.Revision, Version: doc.Version})
 	}
 	return result, nil
-}
-
-// completeMinutesJSON calls the model with the minutes system prompt.
-func (s *Service) completeMinutesJSON(ctx context.Context, owner swprompt.Owner, user string, maxTokens int) ([]byte, error) {
-	return s.completeJSON(ctx, PurposeMeetingMinutes, swprompt.MinutesSystem(owner), user, maxTokens)
 }
 
 func (s *Service) completeJSON(ctx context.Context, purpose, system, user string, maxTokens int) ([]byte, error) {
@@ -468,6 +469,7 @@ func (s *Service) completeJSON(ctx context.Context, purpose, system, user string
 	if err != nil {
 		return nil, wrapModelError(err)
 	}
+	s.later.answered()
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil, ErrModelNoObject
 	}
@@ -476,8 +478,11 @@ func (s *Service) completeJSON(ctx context.Context, purpose, system, user string
 
 // recordMinutesFailure applies the legacy failure counters and state plan.
 func (s *Service) recordMinutesFailure(ctx context.Context, did kbdoc.DomainID, m *Meta, err error) (*minutesResult, error) {
+	if errors.Is(err, minutesalgo.ErrMinutesUnusable) {
+		s.parts.drop(did) // the parts can be read, and still nothing comes of them: ask for others
+	}
 	if errors.Is(err, ErrModelFailed) {
-		s.later.put(did, m, "", nil, err, s.clock())
+		s.tryLater(did, m, "", nil, err)
 		return nil, err
 	}
 	if isModelOutage(err) || errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
@@ -507,6 +512,7 @@ func (s *Service) recordMinutesFailure(ctx context.Context, did kbdoc.DomainID, 
 		becameFailed = prevState != stateFailed && cur.MinutesState == stateFailed
 	})
 	if commitErr != nil {
+		s.tryLater(did, m, "", nil, commitErr) // it could not be counted, so it waits: the call was paid for
 		return nil, commitErr
 	}
 	if becameFailed && s.notify.OnMinutesFailed != nil {

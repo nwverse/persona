@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -93,6 +94,7 @@ func (h *Hub) pinRoutes(api *http.ServeMux) {
 // preferenceDeps binds the mutes/pins routes to the root store, cache and change signals.
 func (h *Hub) preferenceDeps() httpauth.PreferenceDeps {
 	return httpauth.PreferenceDeps{
+		Writing:   &h.reported.choosing,
 		ReadMutes: h.readMutes,
 		SaveMutes: h.saveMutes,
 		ReadPins:  h.readPins,
@@ -141,7 +143,7 @@ func (h *Hub) broadcastAgentPreferenceEvent(typ proto.AgentPreferenceEventType) 
 	}
 }
 
-// renameSpace renames a herdr workspace and carries its pins / mutes over (they are keyed by "machine/name").
+// renameSpace renames a workspace from Persona. What people keep by its name follows.
 func (h *Hub) renameSpace(w http.ResponseWriter, r *http.Request, m *Machine) {
 	var in struct {
 		Name string `json:"name"`
@@ -151,20 +153,7 @@ func (h *Hub) renameSpace(w http.ResponseWriter, r *http.Request, m *Machine) {
 		return
 	}
 	wid, name := r.PathValue("wid"), strings.TrimSpace(in.Name)
-	old, inWorkspace := "", ""
-	for _, s := range m.sessionList() {
-		if s.SpaceID == wid && s.SpaceName != "" {
-			old = s.SpaceName
-			break
-		}
-		// A runtime session's workspace stands for the space it is in (Paseo's project, which Android names that way).
-		if inWorkspace == "" && s.SourceKind == "runtime" && s.WorkspaceID == wid && s.SpaceName != "" {
-			inWorkspace = s.SpaceName
-		}
-	}
-	if old == "" {
-		old = inWorkspace
-	}
+	old := sessioncache.SpaceNameOf(m.sessionList(), wid)
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	var res struct {
@@ -177,40 +166,32 @@ func (h *Hub) renameSpace(w http.ResponseWriter, r *http.Request, m *Machine) {
 	if res.Name != "" { // the name the space shows now (a named herdr session's has the session in front); older nodes say none
 		name = res.Name
 	}
-	if old != "" && old != name {
-		// A todo linked to it by name follows (the manager's; not while it is not connected).
-		h.asst().TodoSpaceRenamed(context.Background(), assistantwire.TodoSpaceRenamed{MachineID: m.cfg.ID, Old: old, New: name})
-	}
-	if old != "" && old != name && h.store != nil {
-		from, to := m.cfg.ID+"/"+old, m.cfg.ID+"/"+name
-		for _, typ := range []proto.AgentPreferenceEventType{proto.PinsEventType, proto.MutesEventType} {
-			key := string(typ)
-			p := Pins{}
-			if found, err := h.store.Setting(ctx, key, &p); err != nil || !found {
-				continue
-			}
-			changed := false
-			for i, s := range p.Spaces {
-				if s == from {
-					p.Spaces[i], changed = to, true
-				}
-			}
-			if changed {
-				_ = h.store.PutSetting(ctx, key, p)
-				if typ == proto.MutesEventType {
-					h.mutesMu.Lock()
-					h.mutes = &p
-					h.mutesMu.Unlock()
-					h.mutesChanged()
-				} else if typ == proto.PinsEventType {
-					h.pinsMu.Lock()
-					h.pins = &p
-					h.pinsMu.Unlock()
-					h.pinsChanged()
-				}
-				h.broadcastAgentPreferenceEvent(typ)
-			}
-		}
+	if old != "" && old != name { // what fails is done when the computer's list shows the new name (spaceRenamedThere)
+		_ = h.carrySpace(ctx, assistantwire.TodoSpaceRenamed{MachineID: m.cfg.ID, Old: old, New: name})
 	}
 	writeJSON(w, map[string]any{"ok": true, "name": name})
+}
+
+// carrySpace carries what people keep by a workspace's name ("machine/name") over to the name it has now: its to-do's
+// link (the manager's, and not while it is not connected), its pins and its mutes. Done twice, it is done once.
+func (h *Hub) carrySpace(ctx context.Context, r assistantwire.TodoSpaceRenamed) error {
+	h.asst().TodoSpaceRenamed(context.Background(), r)
+	return httpauth.RenamePreferenceSpace(ctx, h.preferenceDeps(), r.MachineID+"/"+r.Old, r.MachineID+"/"+r.New)
+}
+
+// spaceRenamedThere is carrySpace for a workspace that its computer's list showed to be renamed there
+// (fleetCache.places). It is false, to be tried again, while the hub's writes are paused (quiesce.go) and when a write
+// failed.
+func (h *Hub) spaceRenamedThere(r assistantwire.TodoSpaceRenamed) bool {
+	if !h.quiesce.begin() {
+		return false
+	}
+	defer h.quiesce.end()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := h.carrySpace(ctx, r)
+	if err != nil {
+		h.logf("[%s] a workspace was renamed there: its pins and mutes: %v", r.MachineID, err)
+	}
+	return err == nil
 }

@@ -68,7 +68,7 @@ func (h *peer) selfPeerInfo() peerInfo {
 	if fp == "" || fpNext == fp {
 		fpNext = ""
 	}
-	g := h.group()
+	g := h.groupState()
 	info := peerInfo{HubID: h.hubID(), Name: h.hubName(), Version: h.version(), FP: fp, FPNext: fpNext, TLSPort: port, Center: g.Center, Term: g.Term,
 		Instance: h.Host.DRCenterInstance(), PlainEndpoints: h.plainEndpoints()}
 	for _, e := range h.endpointList() {
@@ -276,16 +276,15 @@ func peerCredName(name, hubID string) string {
 // Commit the pairing and its election together. After a crash, the first link
 // must advertise the selected primary even if neither hub saw a record yet.
 func (h *peer) savePeer(ctx context.Context, p db.Peer, group meshGroup) error {
-	ms := h.Mesh
-	ms.GroupMu.Lock()
-	cur := h.group()
+	h.groupMu.Lock()
+	cur := h.groupState()
 	old, had := h.pairedWith(p.HubID)
 	group, err := h.proposeGroupLocked(cur, group, true)
 	if err == nil {
 		group, err = h.persistJoinedPeer(ctx, p, cur, group)
 	}
 	if err != nil {
-		ms.GroupMu.Unlock()
+		h.groupMu.Unlock()
 		return err
 	}
 	if had && old.CredentialID != "" && old.CredentialID != p.CredentialID {
@@ -295,10 +294,10 @@ func (h *peer) savePeer(ctx context.Context, p db.Peer, group meshGroup) error {
 		h.forgetToken(old.CredentialID)
 		h.closePeerLinksOf(old.CredentialID)
 	}
-	(*ms.PendingLocal) = meshGroup{}
+	h.pendingLocal = meshGroup{}
 	h.installGroup(cur, group, "joined the group of "+clip(oneLine(p.Name), 40))
 	h.publishPeer(p)
-	ms.GroupMu.Unlock()
+	h.groupMu.Unlock()
 	h.startDialer(p.HubID)
 	return nil
 }
@@ -316,7 +315,7 @@ func (h *peer) persistJoinedPeer(ctx context.Context, p db.Peer, cur, group mesh
 			if err != nil {
 				return err
 			}
-			group, err = h.persistGroup(ctx, tx.QueryRow, self, group, true)
+			group, err = persistGroup(ctx, tx.QueryRow, self, group, true)
 			return err
 		})
 		return group, err
@@ -345,19 +344,15 @@ func (h *peer) peerSaved(p db.Peer) {
 }
 
 func (h *peer) publishPeer(p db.Peer) {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	if (*ms.Peers) == nil {
-		(*ms.Peers) = map[string]db.Peer{}
-	}
-	(*ms.Peers)[p.HubID] = p
-	delete((*ms.DialErr), p.HubID)
-	old := (*ms.Links)[p.HubID]
-	ms.Mu.Unlock()
+	h.mu.Lock()
+	meshPut(&h.peers, p.HubID, p)
+	delete(h.dialErr, p.HubID)
+	old := h.links[p.HubID]
+	h.mu.Unlock()
 	if old != nil {
 		old.close(peerCloseDuplicate, "paired again")
 	}
-	h.MeshTouch()
+	h.meshTouch()
 }
 
 // servePeerPair is POST /api/v1/peer/pair: another hub (A) brings this hub's code (this hub is B).
@@ -445,10 +440,9 @@ func (h *peer) servePeerPair(w http.ResponseWriter, r *http.Request) {
 // unpairPeer ends a pairing from this side: the credential this hub issued is revoked, the other hub told (when it
 // can be reached), the link closed and the dialing stopped.
 func (h *peer) unpairPeer(ctx context.Context, hubID string, tell bool) (bool, error) {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	row, ok := (*ms.Peers)[hubID]
-	ms.Mu.Unlock()
+	h.mu.Lock()
+	row, ok := h.peers[hubID]
+	h.mu.Unlock()
 	if !ok {
 		return false, nil
 	}
@@ -467,11 +461,11 @@ func (h *peer) unpairPeer(ctx context.Context, hubID string, tell bool) (bool, e
 			return false, err
 		}
 	}
-	ms.Mu.Lock()
-	delete((*ms.Peers), hubID)
-	delete((*ms.DialErr), hubID)
-	l := (*ms.Links)[hubID]
-	ms.Mu.Unlock()
+	h.mu.Lock()
+	delete(h.peers, hubID)
+	delete(h.dialErr, hubID)
+	l := h.links[hubID]
+	h.mu.Unlock()
 	h.stopDialer(hubID)
 	if row.CredentialID != "" && h.Store() != nil {
 		if _, err := h.Store().RevokeDeviceToken(ctx, row.CredentialID); err != nil {
@@ -481,20 +475,20 @@ func (h *peer) unpairPeer(ctx context.Context, hubID string, tell bool) (bool, e
 	}
 	if l != nil {
 		l.close(peerCloseUnpaired, "unpaired")
-		ms.Mu.Lock()
-		if (*ms.Links)[hubID] == l {
-			delete((*ms.Links), hubID)
+		h.mu.Lock()
+		if h.links[hubID] == l {
+			delete(h.links, hubID)
 		}
-		ms.Mu.Unlock()
+		h.mu.Unlock()
 	}
-	h.MeshTouch()
-	h.MeshRebuild()
+	h.meshTouch()
+	h.meshRebuild()
 	if v := h.Host.View(); v != nil && !v.Reachable(hubID) {
-		ms.Mu.Lock()
-		delete((*ms.Records), hubID)
-		(*ms.Dirty) = true
-		ms.Mu.Unlock()
-		h.MeshRebuild()
+		h.mu.Lock()
+		delete(h.records, hubID)
+		h.dirty = true
+		h.mu.Unlock()
+		h.meshRebuild()
 	}
 	h.logf("mesh: unpaired %q (%s)", row.Name, hubID)
 	h.leftGroup() // no peer left: this hub is its own center again
@@ -511,10 +505,9 @@ func (h *peer) peerUnpaired(hubID string) {
 
 // peerForCredential is the paired hub a credential was issued to ("" for none).
 func (h *peer) peerForCredential(id string) string {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	defer ms.Mu.Unlock()
-	for hid, p := range *ms.Peers {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for hid, p := range h.peers {
 		if p.CredentialID == id {
 			return hid
 		}
@@ -538,10 +531,9 @@ func (h *peer) peerPairPrincipal(ctx context.Context, tok string) (principal, bo
 
 // pairedWith is the pairing with a hub, if there is one.
 func (h *peer) pairedWith(hubID string) (db.Peer, bool) {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	defer ms.Mu.Unlock()
-	p, ok := (*ms.Peers)[hubID]
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	p, ok := h.peers[hubID]
 	return p, ok
 }
 

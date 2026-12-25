@@ -23,6 +23,7 @@ import (
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -100,6 +101,9 @@ var undeliveredLoopMinWait = 100 * time.Millisecond
 // undeliveredMaxBytes bounds one kept message (its words and pictures as the app sent them): a bigger one is not kept
 // and the app gets the failure as before.
 const undeliveredMaxBytes = 16 << 20
+
+// refusedMaxText bounds the words kept of a refused message that is over that.
+const refusedMaxText = 64 << 10
 
 // KeptMessage is one owner message kept for its conversation.
 type KeptMessage struct {
@@ -277,6 +281,9 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	if err != nil {
 		return proto.UndeliveredMessage{}, err
 	}
+	if at, ok := p.Params["hub_input_at"].(string); p.Human && ok {
+		params["hub_input_at"] = at
+	}
 	if !p.Human {
 		delete(params, "migrate_auth_mode")
 	}
@@ -371,29 +378,43 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 
 // KeepRefused is assistant.held_refused: a message that waited when its conversation was rewound and that the conversation refuses
 // for good. It is kept as failed at once, never sent again by itself; its new id lets a Retry through, which the old one, taken
-// once already, would not. The same message kept twice (the node did not hear the answer) is kept once.
+// once already, would not. The same message kept twice (the node did not hear the answer) is kept once. The node asks until it is
+// told that the message is kept, so what comes here is never refused for what it is: one too big to keep whole is kept with what
+// fits, and only an error that passes is answered. A conversation that is deleted has nobody left to show it to.
 func (c *Component) KeepRefused(ctx context.Context, machine string, params json.RawMessage) error {
 	var q assistantwire.HeldRefused
 	if err := json.Unmarshal(params, &q); err != nil {
 		return err
 	}
 	sid, m := string(q.SessionID), q.Message
-	if err := c.host.ConversationAvailable(ctx, machine, sid); err != nil {
+	if err := c.host.ConversationAvailable(ctx, machine, sid); errors.Is(err, db.ErrConversationDeleted) {
+		c.host.Logf("undelivered: %s is deleted, and with it a message it refused after a rewind", textfmt.Short(sid))
+		return nil
+	} else if err != nil {
 		return err
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	sum := sha256.Sum256(raw)
-	id := "rewind-held:" + hex.EncodeToString(sum[:16])
+	name := string(m.ID)
+	if name == "" { // from a node that did not name them yet
+		sum := sha256.Sum256(raw)
+		name = hex.EncodeToString(sum[:16])
+	}
+	id := "rewind-held:" + name
 	var kept map[string]any
 	if err := json.Unmarshal(raw, &kept); err != nil {
 		return err
 	}
 	kept["client_msg_id"] = id
-	if kept, err = undeliveredbg.FilterParams(kept, undeliveredMaxBytes, assistantwire.CodeBadRequest); err != nil {
-		return err
+	why, whole := "assistant-undelivered.after_rewind", true
+	fits, err := undeliveredbg.FilterParams(kept, undeliveredMaxBytes, assistantwire.CodeBadRequest)
+	if err != nil {
+		why, whole = "assistant-undelivered.after_rewind_too_big", false
+		if fits, err = undeliveredbg.FilterParams(map[string]any{"text": textfmt.ClipBytes(m.Text, refusedMaxText), "client_msg_id": id}, undeliveredMaxBytes, assistantwire.CodeBadRequest); err != nil {
+			return err
+		}
 	}
 	delete(kept, "migrate_auth_mode")
 	from := string(m.ClientMsgID)
@@ -410,8 +431,8 @@ func (c *Component) KeepRefused(ctx context.Context, machine string, params json
 		return nil
 	}
 	was := b.st[sid]
-	b.st[sid] = append(slices.Clip(was), KeptMessage{ID: id, Machine: machine, Session: sid, Params: kept, Lang: string(lang), At: time.Now().UTC(),
-		State: proto.UndeliveredFailed, Error: i18n.T(lang, "assistant-undelivered.after_rewind", i18n.Args{"reason": q.Reason}), NotOwners: !owners})
+	b.st[sid] = append(slices.Clip(was), KeptMessage{ID: id, Machine: machine, Session: sid, Params: fits, Lang: string(lang), At: time.Now().UTC(),
+		State: proto.UndeliveredFailed, Error: i18n.T(lang, why, i18n.Args{"reason": q.Reason}), NotOwners: !owners || !whole})
 	if err = c.saveUndeliveredLocked(); err != nil {
 		b.st[sid] = was
 	}
@@ -628,7 +649,8 @@ func (c *Component) Loop(ctx context.Context) {
 		c.undeliveredPass(ctx, started)
 		wait := undeliveredTick
 		if next, ok := c.nextDeadline(started); ok {
-			if d := time.Until(next); d > 0 && d < wait {
+			// A deadline that expired during the pass needs the minimum wait below.
+			if d := time.Until(next); d < wait {
 				wait = d
 			}
 		}
@@ -1299,6 +1321,9 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 				if found && !signedOut {
 					now := time.Now().UTC()
 					err = c.updateKeptLocked(sid, mid, func(m *KeptMessage) {
+						// A manual retry is a new attempt. Only the hub can stamp its receipt.
+						m.Params = maps.Clone(m.Params)
+						delete(m.Params, "hub_input_at")
 						m.State, m.At, m.NextAt, m.Attempts, m.OwnerRetry = proto.UndeliveredWaiting, now, now, 0, true
 						m.LookUntil, m.Looks, m.WaitIdle, m.WaitBackground, m.WaitCompaction, m.WaitBehind = time.Time{}, 0, false, false, false, false
 						m.WaitAvailable = false

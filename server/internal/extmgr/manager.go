@@ -49,7 +49,6 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/subscriptions"
@@ -139,9 +138,9 @@ type Options struct {
 	// AudioStreamAdmission applies the Manager writer-lease gate before a migratable audio WebSocket is proxied to a
 	// candidate extension. The legacy Assistant socket applies the same gate itself. nil (tests) admits directly.
 	AudioStreamAdmission func() (release func(), ok bool)
-	// RecordingCapture returns the assistant's server-internal meeting capture port; nil when the recording module
-	// is absent or switched off (tests).
-	RecordingCapture func() recordinghost.Capture
+	// RecordingCapture returns the assistant's server-internal meeting capture port (a recordingwire.Capture);
+	// nil when recording is absent or switched off (tests).
+	RecordingCapture func() any
 	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
 	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
 	RecordingBridge func() any
@@ -255,6 +254,9 @@ type Manager struct {
 
 	opts Options
 	cfg  *Config
+	// healthClaimFreeBytes is a test seam for server-side disk-capacity measurement. Production uses the manager data
+	// directory and never trusts client-supplied available_bytes.
+	healthClaimFreeBytes func() (int64, error)
 	// larkxPeerUser overrides the direct-chat peer lookup used by the
 	// same-source send guard; nil uses the concrete *db.DB inbox projection.
 	larkxPeerUser func(ctx context.Context, chatID string) (string, bool, error)
@@ -841,8 +843,8 @@ func (h *Manager) secretKeyPath() string {
 	return filepath.Join(h.cfg.dir, secretKeyFile)
 }
 
-// RecordingCapture returns the server-internal meeting capture port when the recording module is enabled; nil otherwise.
-func (h *Manager) RecordingCapture() recordinghost.Capture {
+// RecordingCapture returns the server-internal meeting capture port when recording is enabled; nil otherwise.
+func (h *Manager) RecordingCapture() any {
 	if h == nil || h.opts.RecordingCapture == nil {
 		return nil
 	}

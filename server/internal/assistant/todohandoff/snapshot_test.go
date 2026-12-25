@@ -419,6 +419,7 @@ func TestExtractTranscriptAttributesMessageSourceToPersona(t *testing.T) {
 		{Role: "user", Kind: proto.KindText, Text: persistedRelay},
 		{Role: "user", Kind: proto.KindText, Text: prompts.ProtectUserMessage(persistedSupervision)},
 		{Role: "user", Kind: proto.KindText, From: "reviewer", Text: "Peer review comment"},
+		{Role: "assistant", Kind: proto.KindText, Text: "Nothing to report.", CodexHeartbeatQuiet: true}, // said nothing: no turn
 	}
 
 	_, _, _, turns := ExtractTranscript(items)

@@ -64,7 +64,7 @@ func TestDirectPromptProfileMainSupervisionFlow(t *testing.T) {
 func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 	f := claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"})
 	s, ctx, call := newTestService(t, f), t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
-	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
+	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: t.TempDir()})
 	f.setSessions("server", proto.Session{SessionID: "main-1", MachineID: "server", Assistant: true}, proto.Session{SessionID: "side-1", MachineID: "server", Assistant: true})
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 	prepared := func(policy string, direct *bool) (map[string]any, string) {

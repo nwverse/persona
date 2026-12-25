@@ -37,9 +37,6 @@ const (
 	historySourceCursor = sessionexec.HistorySourceCursor
 )
 
-// historyParams is the node-facing alias of the core request record.
-type historyParams = sessionexec.HistoryParams
-
 func init() { nodeRPC("sessions.history", (*Node).sessionsHistory) } // sessions active in a time window, inactive ones too
 
 // sessionsHistory answers sessions.history: one page of every source's sessions in the window (or of the one source

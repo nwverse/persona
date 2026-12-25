@@ -17,12 +17,12 @@ import (
 
 type rapidPolicyBenchSettings struct{}
 
-func (rapidPolicyBenchSettings) Main() string              { return main }
-func (rapidPolicyBenchSettings) MainMachine() string       { return home }
-func (rapidPolicyBenchSettings) Machine() string           { return home }
-func (rapidPolicyBenchSettings) Background() string        { return bg }
-func (rapidPolicyBenchSettings) BackgroundMachine() string { return home }
-func (rapidPolicyBenchSettings) PolicyFor(role supervisionrole.Role) string {
+func (rapidPolicyBenchSettings) SupMain() string              { return main }
+func (rapidPolicyBenchSettings) SupMainMachine() string       { return home }
+func (rapidPolicyBenchSettings) SupMachine() string           { return home }
+func (rapidPolicyBenchSettings) SupBackground() string        { return bg }
+func (rapidPolicyBenchSettings) SupBackgroundMachine() string { return home }
+func (rapidPolicyBenchSettings) SupPolicyFor(role supervisionrole.Role) string {
 	return "policy " + word(role)
 }
 
@@ -40,6 +40,10 @@ func (rapidPolicyBenchHost) SupervisionRoleOf(context.Context, string) supervisi
 	return supervisionrole.RoleSide()
 }
 
+func (rapidPolicyBenchHost) SideEligible(context.Context, string, string) (bool, error) {
+	return true, nil
+}
+
 func (rapidPolicyBenchHost) SameMachine(a, b string) bool { return a == b }
 
 func (rapidPolicyBenchHost) DirectionMachine(context.Context, Settings, string) string { return home }
@@ -47,10 +51,6 @@ func (rapidPolicyBenchHost) DirectionMachine(context.Context, Settings, string) 
 func (rapidPolicyBenchHost) IsBackgroundCallerOn(context.Context, string, string) bool { return false }
 
 func (rapidPolicyBenchHost) IsBackgroundSession(context.Context, string) bool { return false }
-
-func (rapidPolicyBenchHost) OwnsOpenSupervision(context.Context, string) (bool, error) {
-	return true, nil
-}
 
 func (rapidPolicyBenchHost) GuestOf(context.Context, string, string) (bool, error) { return false, nil }
 

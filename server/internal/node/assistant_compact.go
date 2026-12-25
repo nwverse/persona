@@ -24,8 +24,6 @@ import (
 // one is compacted (compactIdle), or thread/compact/start to Codex. Where it is at goes in the session state
 // (session.compaction): the apps show it, and one that a node restart cut off is not left running.
 
-const assistantCompactTimeout = 10 * time.Minute
-
 // takeWarmOverflowHeal atomically claims p for the warm overflow heal after the (potentially slow) whole-transcript
 // scan. The entry checks read busy/compacting/taskCount once before the scan; while the JSONL is scanned the output
 // reader can advance a queued message, start a turn or add a background task. Under n.mu and p.mu it re-verifies
@@ -407,7 +405,7 @@ func (g *compactGate) Exited() <-chan struct{}          { return g.p.exited }
 func (g *compactGate) Logf(format string, args ...any)  { g.n.logf(format, args...) }
 func (g *compactGate) ShortID(id string) string         { return short(id) }
 func (g *compactGate) ContextUse(id string) (int, int)  { return g.n.contextUse(id) }
-func (g *compactGate) CompactionTimeout() time.Duration { return assistantCompactTimeout }
+func (g *compactGate) CompactionTimeout() time.Duration { return nodeassistant.CompactTimeout }
 func (g *compactGate) IdleWait() time.Duration          { return g.n.idleCompactWait }
 func (g *compactGate) StartCompaction(ctx context.Context, at time.Time, origin string) error {
 	return g.n.compactAssistantProc(ctx, g.p, at, origin)

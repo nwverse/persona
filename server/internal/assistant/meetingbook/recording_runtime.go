@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -114,7 +113,6 @@ type RecordingRuntime struct {
 	ports             *Ports
 	expectedDirectory string
 	directoryID       string
-	legacy            recordinghost.Layer
 	capture           recordingwire.Capture
 	captureFacade     *candidateCaptureFacade
 	control           WriterControl
@@ -199,22 +197,6 @@ func (r *RecordingRuntime) SetControl(control WriterControl) {
 	r.mu.Lock()
 	r.control = control
 	r.mu.Unlock()
-}
-
-func (r *RecordingRuntime) BindLegacy(layer recordinghost.Layer) {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.enabled || r.selectErr != nil || r.selected != WriterLegacy {
-		return
-	}
-	r.legacy = layer
-	r.control = &legacyWriterControl{layer: layer}
-	r.capture = recordinghost.CaptureOf(layer)
-	r.verified = layer != nil
-	r.ready = layer != nil && !r.frozen
 }
 
 // SetCandidateReady is called only by the generation-bound Manager coordinator after verification. Changing run id
@@ -481,13 +463,4 @@ func (r *RecordingRuntime) SetCapture(capture recordingwire.Capture) {
 	r.mu.Lock()
 	r.capture = capture
 	r.mu.Unlock()
-}
-
-func (r *RecordingRuntime) LegacyLayer() recordinghost.Layer {
-	if r == nil {
-		return nil
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.legacy
 }

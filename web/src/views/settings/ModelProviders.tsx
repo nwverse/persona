@@ -4,6 +4,7 @@ import { formatTokens } from "../../lib/tokens";
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, enc, errorText } from "../../lib/api";
 import { agentName, isTraeCli } from "../../lib/agent-kind";
+import { agentApprovalModeTitle, codingAgentPermissionHref } from "../../lib/agent-permission-copy";
 import { modeTitle } from "../../lib/session-actions";
 import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Menu, Spinner, toast, useMenu } from "../../ui/atoms";
@@ -361,6 +362,10 @@ export function LauncherDetailDialog({ name, machine = null, onClose, onChanged,
   onRegister?: (l: LauncherView) => void;
 }) {
   const machines = useStore((s) => s.machines);
+  const assistantTier = useStore((s) => s.assistant?.permission_tier);
+  const assistantTierExplicit = useStore((s) => s.assistant?.permission_tier_explicit);
+  const unifiedManager = useStore((s) => s.assistant?.manager);
+  const [persistedModelTier, setPersistedModelTier] = useState<string | undefined>(undefined);
   const more = useMenu();
   const [l, setL] = useState<LauncherView | null>(null);
   const [error, setError] = useState("");
@@ -394,18 +399,35 @@ export function LauncherDetailDialog({ name, machine = null, onClose, onChanged,
     setRefreshingModels(false);
     setModelRefreshFailed(false);
     setSavingDefaultMode(false);
+    setPersistedModelTier(undefined);
     more.close();
     if (!name) return;
     let live = true;
     api<{ launcher: LauncherView }>(`${enLauncher(name)}${machine ? `?machine=${enc(machine)}` : ""}`)
-      .then((r) => live && setL(r.launcher))
+      .then((r) => {
+        if (!live) return;
+        setL(r.launcher);
+        if (r.launcher.agent === "cursor" && !assistantTierExplicit && assistantTier) {
+          // Older 3-tier managers omit permission_tier_explicit on /assistant; /model-config only projects
+          // permission_tier when explicitly persisted, distinguishing configured vs unconfigured managers.
+          api<{ permission_tier?: string }>("/model-config")
+            .then((mc) => {
+              if (live && typeof mc.permission_tier === "string" && mc.permission_tier !== "") {
+                setPersistedModelTier(mc.permission_tier);
+              }
+            })
+            .catch(() => {});
+        }
+      })
       .catch((e) => live && setError(errorText(e)));
     return () => {
       live = false;
       modelRefresh.current?.abort();
       modelRefresh.current = null;
     };
-  }, [name, machine]);
+  }, [name, machine, assistantTier, assistantTierExplicit]);
+
+  const unifiedTier = assistantTierExplicit ? assistantTier : persistedModelTier;
 
   const refreshModels = async () => {
     if (!l?.model_sync || modelRefresh.current) return;
@@ -602,25 +624,50 @@ export function LauncherDetailDialog({ name, machine = null, onClose, onChanged,
 
           {l.agent === "cursor" && (
             <KV title={t("settings.cursor_default_permission_mode_title")}>
-              <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
-                <label htmlFor="cursor-default-permission-mode" className="text-submeta text-ink-2">
-                  {t("settings.cursor_default_permission_mode_label")}
-                </label>
-                <select
-                  id="cursor-default-permission-mode"
-                  value={l.default_permission_mode ?? "bypassPermissions"}
-                  disabled={savingDefaultMode}
-                  onChange={(e) => void saveCursorDefaultMode(e.target.value)}
-                  className="rounded-control border border-hairline bg-surface px-2.5 py-1.5 text-submeta text-ink"
-                >
-                  {(["bypassPermissions", "acceptEdits", "plan", "default"] as const).map((m) => (
-                    <option key={m} value={m}>{modeTitle(m)}</option>
-                  ))}
-                </select>
-              </div>
-              <p className="pb-1.5 text-submeta leading-relaxed text-ink-3">
-                {t("settings.cursor_default_permission_mode_hint")}
-              </p>
+              {unifiedTier ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                    <span className="text-submeta text-ink-2">
+                      {t("settings.cursor_default_permission_mode_label")}
+                    </span>
+                    <span className="text-submeta font-medium text-ink">
+                      {agentApprovalModeTitle(l.default_permission_mode ?? unifiedTier)}
+                    </span>
+                  </div>
+                  <p className="pb-1.5 text-submeta leading-relaxed text-ink-3">
+                    {t("settings-agent-permissions.unified_cursor_hint")}{" "}
+                    <button
+                      type="button"
+                      className="text-accent-ink underline hover:opacity-80"
+                      onClick={() => { onClose(); navigate(codingAgentPermissionHref(unifiedManager)); }}
+                    >
+                      {t("settings-agent-permissions.open_settings")}
+                    </button>
+                  </p>
+                </>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 py-1.5">
+                    <label htmlFor="cursor-default-permission-mode" className="text-submeta text-ink-2">
+                      {t("settings.cursor_default_permission_mode_label")}
+                    </label>
+                    <select
+                      id="cursor-default-permission-mode"
+                      value={l.default_permission_mode ?? "bypassPermissions"}
+                      disabled={savingDefaultMode}
+                      onChange={(e) => void saveCursorDefaultMode(e.target.value)}
+                      className="rounded-control border border-hairline bg-surface px-2.5 py-1.5 text-submeta text-ink"
+                    >
+                      {(["bypassPermissions", "acceptEdits", "plan", "default"] as const).map((m) => (
+                        <option key={m} value={m}>{modeTitle(m)}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <p className="pb-1.5 text-submeta leading-relaxed text-ink-3">
+                    {t("settings.cursor_default_permission_mode_hint")}
+                  </p>
+                </>
+              )}
             </KV>
           )}
 

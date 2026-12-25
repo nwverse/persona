@@ -3,6 +3,7 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,20 +17,24 @@ import (
 )
 
 type fakeClaimMigrationService struct {
-	report         db.HealthMigrationPreflightReport
-	preflightErr   error
-	beginRun       *db.HealthMigrationRun
-	beginErr       error
-	importErr      error
-	verifyReadback *db.HealthMigrationVerificationReadback
-	verifyErr      error
-	claimAuthority db.HealthAuthority
-	claimErr       error
-	recovery       db.HealthMigrationRecoveryManifest
-	recoveryErr    error
-	abortManifest  db.HealthMigrationRecoveryManifest
-	abortErr       error
-	currentRun     *db.HealthMigrationRun
+	report          db.HealthMigrationPreflightReport
+	preflightErr    error
+	lastInput       db.HealthMigrationPreflightInput
+	lastMigrationID string
+	resumeRun       *db.HealthMigrationRun
+	resumeErr       error
+	beginRun        *db.HealthMigrationRun
+	beginErr        error
+	importErr       error
+	verifyReadback  *db.HealthMigrationVerificationReadback
+	verifyErr       error
+	claimAuthority  db.HealthAuthority
+	claimErr        error
+	recovery        db.HealthMigrationRecoveryManifest
+	recoveryErr     error
+	abortManifest   db.HealthMigrationRecoveryManifest
+	abortErr        error
+	currentRun      *db.HealthMigrationRun
 
 	preflights   int
 	begins       int
@@ -38,12 +43,14 @@ type fakeClaimMigrationService struct {
 	claims       int
 	recoveries   int
 	aborts       int
+	lastAbortID  string
 	confirmation db.HealthMigrationConfirmation
 	migrationID  string
 }
 
-func (s *fakeClaimMigrationService) Preflight(_ context.Context, _ db.HealthMigrationPreflightInput) (db.HealthMigrationPreflightReport, error) {
+func (s *fakeClaimMigrationService) Preflight(_ context.Context, in db.HealthMigrationPreflightInput) (db.HealthMigrationPreflightReport, error) {
 	s.preflights++
+	s.lastInput = in
 	return s.report, s.preflightErr
 }
 
@@ -70,7 +77,21 @@ func (s *fakeClaimMigrationService) Verify(context.Context, string) (*db.HealthM
 
 func (s *fakeClaimMigrationService) Claim(context.Context, string, [32]byte) (db.HealthAuthority, error) {
 	s.claims++
+	if s.currentRun != nil {
+		s.currentRun.Phase = db.HealthMigrationClaimed
+	}
 	return s.claimAuthority, s.claimErr
+}
+
+func (s *fakeClaimMigrationService) Resume(_ context.Context, migrationID string) (*db.HealthMigrationRun, error) {
+	s.lastMigrationID = migrationID
+	if s.resumeErr != nil {
+		return nil, s.resumeErr
+	}
+	if s.resumeRun != nil {
+		return s.resumeRun, nil
+	}
+	return s.beginRun, nil
 }
 
 func (s *fakeClaimMigrationService) Recovery(context.Context, string) (db.HealthMigrationRecoveryManifest, error) {
@@ -78,8 +99,9 @@ func (s *fakeClaimMigrationService) Recovery(context.Context, string) (db.Health
 	return s.recovery, s.recoveryErr
 }
 
-func (s *fakeClaimMigrationService) Abort(context.Context, string) (db.HealthMigrationRecoveryManifest, error) {
+func (s *fakeClaimMigrationService) Abort(_ context.Context, migrationID string) (db.HealthMigrationRecoveryManifest, error) {
 	s.aborts++
+	s.lastAbortID = migrationID
 	return s.abortManifest, s.abortErr
 }
 
@@ -120,6 +142,7 @@ func newHealthClaimRouteTest(t *testing.T, state string, recordMutations ...func
 	h.opts.ClaimedModule = policy
 	h.opts.ClaimMigration = nil
 	h.opts.ManagerID = "manager-health-test"
+	h.healthClaimFreeBytes = func() (int64, error) { return 1 << 40, nil }
 	store := &routeClaimStore{
 		claimedSpaceStore: base.store.(*claimedSpaceStore),
 		target: db.HealthMigrationTarget{
@@ -354,6 +377,17 @@ func TestHealthClaimPreflightAndExplicitConfirmation(t *testing.T) {
 		svc.confirmation.SpaceID != "space-1" {
 		t.Fatalf("confirmation was not bound to preflight: %+v", svc.confirmation)
 	}
+	if svc.lastInput.AvailableBytes != 1<<40 {
+		t.Fatalf("capacity was client-supplied: %d", svc.lastInput.AvailableBytes)
+	}
+	claim, ok := out["claim"].(map[string]any)
+	if !ok || claim["claim_available"] != false {
+		t.Fatalf("claimed view should recompute unavailable: %v", out)
+	}
+	run, ok := claim["run"].(map[string]any)
+	if !ok || run["phase"] != db.HealthMigrationClaimed {
+		t.Fatalf("claimed response run = %v", claim["run"])
+	}
 }
 
 func TestHealthClaimRejectsMissingOrTamperedConfirmation(t *testing.T) {
@@ -416,6 +450,68 @@ func TestHealthClaimAuthorityChangeAfterPreflight(t *testing.T) {
 	}
 }
 
+func TestHealthClaimPreflightIgnoresClientCapacityAndRecomputesFailure(t *testing.T) {
+	h, _, svc, token := newHealthClaimRouteTest(t, modapi.ModuleOwnershipLegacy)
+	handler := h.routes()
+	path := healthClaimPath(healthhost.ProviderID, "")
+
+	code, out := call(t, handler, http.MethodGet, path+"/preflight?available_bytes=not-a-number", token, "")
+	if code != http.StatusOK || out["claim_available"] != true {
+		t.Fatalf("invalid client capacity should be ignored code=%d body=%v", code, out)
+	}
+	if svc.lastInput.AvailableBytes != 1<<40 {
+		t.Fatalf("server capacity = %d", svc.lastInput.AvailableBytes)
+	}
+
+	svc.report.OK = false
+	svc.report.FailedChecks = []string{"capacity"}
+	svc.preflightErr = healthhost.ErrMigrationPreflight
+	code, out = call(t, handler, http.MethodGet, path+"/preflight", token, "")
+	if code != http.StatusOK || out["claim_available"] != false {
+		t.Fatalf("failed preflight should return unavailable code=%d body=%v", code, out)
+	}
+	if blockers, _ := out["blockers"].([]any); len(blockers) == 0 || blockers[0] != "capacity" {
+		t.Fatalf("failed checks missing from body: %v", out)
+	}
+}
+
+func TestHealthClaimResumeRouteContinuesDurableRun(t *testing.T) {
+	h, _, svc, token := newHealthClaimRouteTest(t, modapi.ModuleOwnershipFrozen)
+	handler := h.routes()
+	path := healthClaimPath(healthhost.ProviderID, "/resume")
+
+	code, out := call(t, handler, http.MethodPost, path, token, `{"migration_id":"hm4_test_run"}`)
+	if code != http.StatusOK || out["ok"] != true {
+		t.Fatalf("resume code=%d body=%v", code, out)
+	}
+	if svc.lastMigrationID != "hm4_test_run" || svc.imports != 1 || svc.verifies != 1 || svc.claims != 1 {
+		t.Fatalf("resume did not continue Import->Verify->Claim: id=%q counts=%+v",
+			svc.lastMigrationID, svc)
+	}
+	claim, ok := out["claim"].(map[string]any)
+	if !ok || claim["claim_available"] != false {
+		t.Fatalf("resume claim view = %v", out)
+	}
+	run, ok := claim["run"].(map[string]any)
+	if !ok || run["phase"] != db.HealthMigrationClaimed {
+		t.Fatalf("resume run snapshot = %v", claim["run"])
+	}
+}
+
+func TestHealthClaimResumeRejectsServiceConflict(t *testing.T) {
+	h, _, svc, token := newHealthClaimRouteTest(t, modapi.ModuleOwnershipFrozen)
+	svc.resumeErr = errors.New("migration epoch changed")
+	handler := h.routes()
+
+	code, out := call(t, handler, http.MethodPost, healthClaimPath(healthhost.ProviderID, "/resume"), token, `{}`)
+	if code != http.StatusConflict || out["code"] != "health_claim_unavailable" {
+		t.Fatalf("conflict code=%d body=%v", code, out)
+	}
+	if svc.imports != 0 {
+		t.Fatal("invalid resume continued import")
+	}
+}
+
 func TestHealthClaimRecoveryAndAbort(t *testing.T) {
 	h, _, svc, token := newHealthClaimRouteTest(t, modapi.ModuleOwnershipLegacy)
 	handler := h.routes()
@@ -442,8 +538,11 @@ func TestHealthClaimRecoveryAndAbort(t *testing.T) {
 
 	svc.currentRun = nil
 	code, out = call(t, handler, http.MethodPost, path+"/abort", token, `{}`)
-	if code != http.StatusBadRequest || out["code"] != "migration_id_required" {
-		t.Fatalf("missing abort id code=%d body=%v", code, out)
+	if code != http.StatusOK || out["ok"] != true {
+		t.Fatalf("frozen-without-run abort code=%d body=%v", code, out)
+	}
+	if svc.lastAbortID != "" {
+		t.Fatalf("abort id = %q, want empty authority-only rollback", svc.lastAbortID)
 	}
 }
 

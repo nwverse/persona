@@ -1,5 +1,5 @@
 import { join } from 'node:path'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
@@ -391,27 +391,45 @@ input.on('line', (line) => {
     if (plan.tool && !plan.toolStart && !plan.toolStartOnly) update(tool)
     if (plan.lateTool) setTimeout(() => update(tool), plan.lateTool)
     if (plan.wakeOnFile) {
-      const appendWakeExport = (reply) => {
-        const transcript = `${directory}/config/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`
-        let index = readFileSync(transcript, 'utf8').trim().split('\n').length
+      const wakeTranscript = `${directory}/config/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`
+      const wakeStepList = (reply, wakePlan) => [
+        ...(wakePlan.wakeCheckpoint ? [{ type: 'CHECKPOINT', source: 'SYSTEM' }] : []),
+        ...(wakePlan.wakeNotice ? [{ type: 'SYSTEM_MESSAGE', content: wakePlan.wakeNotice }] : []),
+        { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
+        { type: 'GENERIC', content: 'done', status: 'DONE' },
+        { type: 'PLANNER_RESPONSE', content: reply || 'Wake answer.' },
+      ]
+      const appendWakeExport = (reply, wakePlan, from = 0, to) => {
+        let index = readFileSync(wakeTranscript, 'utf8').trim().split('\n').length
         const now = new Date().toISOString()
-        for (const step of [
-          { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
-          { type: 'GENERIC', content: 'done', status: 'DONE' },
-          { type: 'PLANNER_RESPONSE', content: reply || 'Wake answer.' },
-        ]) {
-          appendFileSync(transcript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
+        for (const step of wakeStepList(reply, wakePlan).slice(from, to)) {
+          appendFileSync(wakeTranscript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
         }
       }
+      let wakeIndex = 0
+      let wakeRunning = false
       const waitWake = () => {
-        if (existsSync(`${directory}/${plan.wakeOnFile}`)) {
-          if (!plan.wakeAskPermission) {
+        const wakePlan = { ...plan, ...(plan.wakes?.[wakeIndex] || {}) }
+        if (wakeRunning || !existsSync(`${directory}/${wakePlan.wakeOnFile}`)) {
+          setTimeout(waitWake, 20)
+          return
+        }
+        wakeRunning = true
+        // Antigravity can write some steps of its wake answer before the runtime receives the first update.
+        const early = wakePlan.wakeStepsFirst || 0
+        if (early > 0) appendWakeExport(wakePlan.wakeReply, wakePlan, 0, early)
+        const sendWakeUpdate = () => {
+          if (wakePlan.wakeNoticedOnFile && !existsSync(`${directory}/${wakePlan.wakeNoticedOnFile}`)) {
+            setTimeout(sendWakeUpdate, 20)
+            return
+          }
+          if (!wakePlan.wakeAskPermission) {
             update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
           }
-          if (plan.wakeAskPermission) {
+          if (wakePlan.wakeAskPermission) {
             update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
             const permId = `wake-perm-${++prompts}`
-            pendingPermission = { permId, promptId: null, wakeExport: plan.wakeExport, wakeReply: plan.wakeReply, sessionId }
+            pendingPermission = { permId, promptId: null, wakeExport: wakePlan.wakeExport, wakeReply: wakePlan.wakeReply, sessionId }
             send({
               id: permId,
               method: 'session/request_permission',
@@ -426,11 +444,18 @@ input.on('line', (line) => {
             })
             return
           }
-          if (plan.wakeReply) update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.wakeReply } })
-          if (plan.wakeExport) appendWakeExport(plan.wakeReply)
-          return
+          if (wakePlan.wakeReply) update({ sessionUpdate: 'agent_message_chunk', content: { text: wakePlan.wakeReply } })
+          if (wakePlan.wakeExport) appendWakeExport(wakePlan.wakeReply, wakePlan, early)
+          try { rmSync(`${directory}/${wakePlan.wakeOnFile}`) } catch { /* the test owns the trigger file */ }
+          if (wakeIndex + 1 < (plan.wakes?.length || 0)) {
+            wakeIndex += 1
+            wakeRunning = false
+            setTimeout(waitWake, 20)
+          } else {
+            wakeRunning = false
+          }
         }
-        setTimeout(waitWake, 20)
+        sendWakeUpdate()
       }
       setTimeout(waitWake, 20)
     }

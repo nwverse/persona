@@ -480,6 +480,14 @@ export function withoutOldest(items: Item[], start: number): Item[] {
   return rest;
 }
 
+/** What of a catch-up (`batch`) joins the loaded rows. It can bring a line from before them again, written again where it
+ *  stands (a command that ran for long and has ended, #41364). While older pages are not loaded (`more`) the page it is on
+ *  brings it: in front of the rows it would be what the next older page starts before, and the lines between would never
+ *  load. */
+export function fromLoaded(rows: readonly Item[], more: boolean, batch: Item[]): Item[] {
+  return more && rows.length ? batch.filter((it) => it.seq >= rows[0].seq) : batch;
+}
+
 /** `it` with what the item it replaces was marked with. */
 function carryOver(old: Item | undefined, it: Item): Item {
   let next = old?.supervisionUser ? { ...it, supervisionUser: true } : it;
@@ -2363,6 +2371,48 @@ export function withoutTrailingEmptyResponse(lines: ChatLine[]): ChatLine[] {
 export function emptyResponseKey(line: ChatLine): string | undefined {
   if (line.kind !== "segment" || !line.seg.emptyResponse || !line.seg.user) return undefined;
   return `${line.id}|${line.seg.user.id}`;
+}
+
+/**
+ * The original owner segment ids whose bounded automatic empty-reply nudges are spent. The hub records this on the
+ * exhaustion feed notice (`empty_nudge_exhausted` + `owner_item_id`); the owner segment keeps its emptyResponse marker
+ * across the injected nudge blocks even though the nudges, not the owner, are the last transcript lines.
+ */
+export function exhaustedEmptyOwnerIds(feed: readonly { kind?: string; ref?: string; body?: Record<string, unknown> | null }[] | undefined): Set<string> {
+  const ids = new Set<string>();
+  for (const item of feed ?? []) {
+    if (item.kind !== "notice" || item.body?.empty_nudge_exhausted !== true) continue;
+    // New hubs carry the owner item id in the notice body; older hubs stored it in the feed item's Ref.
+    const bodyId = typeof item.body?.owner_item_id === "string" ? item.body.owner_item_id : "";
+    const ownerId = bodyId || item.ref || "";
+    if (ownerId) ids.add(ownerId);
+  }
+  return ids;
+}
+
+/**
+ * Whether an emptyResponse segment is the live last line or the exhaustion-anchored original owner turn. The
+ * exhaustion anchor is only safe while every line after the owner segment is one of its own injected answer_again
+ * nudges: once the conversation has moved on (a newer owner turn, an error card, a divider), Retry would replay the
+ * stale owner payload out of order. `following` is the full ordered timeline; callers that cannot supply it keep the
+ * older id-set-only behaviour for compatibility.
+ */
+export function retryEmptyAllowed(
+  line: ChatLine,
+  lastLineId: string | undefined,
+  exhaustedOwners: ReadonlySet<string>,
+  following?: readonly ChatLine[],
+): boolean {
+  if (line.kind !== "segment" || !line.seg.emptyResponse) return false;
+  if (line.id === lastLineId) return true;
+  const ownerId = line.seg.user?.id;
+  if (!ownerId || !exhaustedOwners.has(ownerId)) return false;
+  if (following === undefined) return true;
+  const index = following.findIndex((candidate) => candidate.id === line.id);
+  if (index < 0) return false;
+  return following.slice(index + 1).every((candidate) => (
+    candidate.kind === "segment" && candidate.seg.user?.injected?.state === "answer_again"
+  ));
 }
 
 /** The top-level segments marked emptyResponse whose message `unconfirmed` holds: turns this page saw open that ended

@@ -213,13 +213,9 @@ func TestComputerCodeCallers(t *testing.T) {
 	}
 	h.cfg.PublicURL = "https://hub.example.com"
 
-	h.mesh.mu.Lock()
-	h.mesh.running, h.mesh.group = true, meshGroup{Center: "another-hub", Term: 1}
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetRunningGroup(true, meshGroup{Center: "another-hub", Term: 1})
 	askCode(t, h, tok, body, 409, "mesh_member")
-	h.mesh.mu.Lock()
-	h.mesh.running = false
-	h.mesh.mu.Unlock()
+	h.peerComponent().SetRunning(false)
 	if h.cfgEntry("onb-a") != nil {
 		t.Fatal("added on a member")
 	}

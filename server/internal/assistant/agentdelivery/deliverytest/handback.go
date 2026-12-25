@@ -81,11 +81,17 @@ type Handback struct {
 	Task, Machine, Session, Choice string
 	AskedAt                        time.Time
 	OnNode                         func(string, NodeReply)
+	List                           func(...proto.Session)
+	Note                           func() string // what the answered card says
+	Relay                          func()        // the owner's choice reaches the Agent through the supervisor's conversation
+	End                            func()        // the supervisor ends the round
 	Accept                         func() *httptest.ResponseRecorder
 	AskAgain                       func() bool
 	Pending                        func() bool
 	Restart                        func()
 	Replay                         func()
+	Reconnect                      func() // the sweep of a hub that has just connected
+	Told                           func() []assistantwire.TodoAnswerDelivery
 	Wake                           func()
 	Receipt                        func() *agentdelivery.DecisionAnswerReceipt
 	Sent                           func() []map[string]any

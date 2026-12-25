@@ -281,11 +281,7 @@ func (s *Service) sendFromCard(ctx context.Context, cardID, itemID string, send 
 		return InboxItem{}, false, err
 	}
 	if sent {
-		b.mu.Lock()
-		if ib := b.items[itemID]; ib != nil {
-			it = ib.listed()
-		}
-		b.mu.Unlock()
+		it, _ = b.snapshotItemListed(itemID)
 		return it, true, nil
 	}
 	// A card put in before its item was filed ("Done", "Ignore", read elsewhere, archived) is not a way to reply to it:

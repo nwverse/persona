@@ -156,3 +156,22 @@ func DecodeAgentReadArgs(args json.RawMessage, input any) error {
 	}
 	return DecodeTaskArgsWithAlias(norm, input, "turns", "tail", params)
 }
+
+// DecodeAgentReadTarget applies the same target normalization as DecodeAgentReadArgs without enforcing the rest of
+// the schema: the deprecated top-level id alias folds into session_id (including case-insensitive canonical keys),
+// and encoding/json matches machine/session_id keys case-insensitively. The live call gate must judge exactly the
+// target the tool handler resolves, so it uses this instead of a second hand-written field set (#41737).
+func DecodeAgentReadTarget(args json.RawMessage) (machine, sessionID string, err error) {
+	norm, err := FoldIDAlias(args, "session_id", "id")
+	if err != nil {
+		return "", "", err
+	}
+	var target struct {
+		Machine   string `json:"machine"`
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(norm, &target); err != nil {
+		return "", "", err
+	}
+	return target.Machine, target.SessionID, nil
+}

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -144,7 +145,7 @@ func (n *Node) switchOrchDeps() agy.SwitchOrchDeps {
 	d.Agent = n.agent
 	d.WorkSentRecent = func(pane string, at time.Time) bool { return n.workSent.recent(pane, at) }
 	d.CheckPane = n.checkPane
-	d.StartNotice = agyStartNotice
+	d.StartNotice = panebind.StartNotice
 	d.BusyRefusal = func() error {
 		return refusal(notDelivered, "Agent is busy; wait for the current turn to finish before switching model or effort", nil)
 	}
@@ -354,7 +355,7 @@ func (n *Node) setAgyPaneModes(ctx context.Context, id string, a host.Agent, mod
 
 // The CLI puts its cycle-mode hints inside the composer. Inspect only that box.
 func agyPanePermissionMode(text string) string {
-	return agy.SwitchOrchPanePermissionMode(text, agyStartNotice)
+	return agy.SwitchOrchPanePermissionMode(text, panebind.StartNotice)
 }
 
 func (n *Node) setAgyPermissionMode(ctx context.Context, pane, want string) error {

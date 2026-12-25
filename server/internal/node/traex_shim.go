@@ -5,10 +5,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -31,9 +29,8 @@ import (
 //     synthetic classic-herdr resume fallback), a spinner in the terminal title or "esc to interrupt" on screen is
 //     working, a numbered choice on screen is blocked, and anything else is a finished turn.
 
-// The TRAE protocol/status/pane-selection core lives in
-// agentexec/codex/traex; the node wrappers below preserve the historical names
-// and inject the node-local shell predicate and resume source.
+// The TRAE protocol/status/pane-selection core lives in agentexec/codex/traex;
+// this file binds the node's process, host, cache and launcher adapters.
 
 func (n *Node) traexHome() string {
 	if n.sessionScope != nil {
@@ -73,24 +70,12 @@ type traexState struct {
 	at     time.Time
 }
 
-// traexOwnerSet is the owner scan result; the implementation lives in agentexec/codex/traex behind a narrow port.
-type traexOwnerSet = traex.OwnerSet
-
-// traexOwners maps each live dedicated (non-shared) compatible CLI process to its newest main conversation.
-func (n *Node) traexOwners() map[int]string {
-	out := map[int]string{}
-	for pid, threads := range n.traexOwnerThreads(n.traexThreads()) {
-		out[pid] = threads[0]
+func traexThreadMap(threads map[string]codexAppThread) map[string]traex.Thread {
+	out := make(map[string]traex.Thread, len(threads))
+	for id, t := range threads {
+		out[id] = traex.Thread{ID: t.ID, Source: t.Source, Cwd: t.Cwd}
 	}
 	return out
-}
-
-// traexOwnerThreads keeps every main writer owned by a dedicated (non-shared) process, newest first: a host's
-// existing session may still have its own writer even when another thread is newer. Known subagents never fall back
-// to their own id. Legacy subagents may supply a root confirmed by rollout metadata; older CLIs without metadata keep
-// the owner-file fallback.
-func (n *Node) traexOwnerThreads(threads map[string]codexAppThread) map[int][]string {
-	return n.traexReadOwners(threads).Direct
 }
 
 func (n *Node) traexOwnerDeps() traex.OwnerDeps {
@@ -108,25 +93,8 @@ func (n *Node) traexOwnerDeps() traex.OwnerDeps {
 	}
 }
 
-func (n *Node) traexReadOwners(threads map[string]codexAppThread) traexOwnerSet {
-	tt := make(map[string]traex.Thread, len(threads))
-	for id, t := range threads {
-		tt[id] = traex.Thread{ID: t.ID, Source: t.Source, Cwd: t.Cwd}
-	}
-	return traex.ReadOwners(n.traexOwnerDeps(), tt)
-}
-
-func traexAppServerName(name string) bool { return traex.AppServerName(name) }
-
-func traexAppServerArgs(argv []string) bool { return traex.AppServerArgs(argv) }
-
-// traexUnwrapRunner strips leading `env` or script-runtime wrappers so subcommand parsing sees the CLI itself.
-func traexUnwrapRunner(argv []string) []string { return traex.UnwrapRunner(argv) }
-
-func isTraexProgram(name string) bool { return traex.IsProgram(name) }
-
 func (n *Node) isTraexLauncher(name string) bool {
-	if isTraexProgram(name) {
+	if traex.IsProgram(name) {
 		return true
 	}
 	base := filepath.Base(name)
@@ -138,105 +106,6 @@ func (n *Node) isTraexLauncher(name string) bool {
 	}
 	return false
 }
-
-func traexFlagTakesValue(flag string) bool { return traex.FlagTakesValue(flag) }
-
-// traexIsShell is the node-local shell predicate the resume parser uses (Unix
-// shells plus Windows PowerShell/cmd).
-func traexIsShell(prog string) bool {
-	return shellProgram(prog) || windowsPowerShellProgram(prog)
-}
-
-// traexResumedIDFromArgs extracts an explicitly resumed conversation ID from a TRAE CLI client command line.
-// Non-resume commands and UUIDs inside prompts or other subcommands are ignored.
-func traexResumedIDFromArgs(argv []string, allowAnyProgram bool, isManaged func(string) bool) string {
-	return traex.ResumedIDFromArgs(argv, allowAnyProgram, isManaged, traexIsShell)
-}
-
-func traexResumeFlag(args []string, i *int, inResume bool) (string, bool) {
-	return traex.ResumeFlag(args, i, inResume)
-}
-
-func (n *Node) traexPaneForegroundResumed(ctx context.Context, pane string, p *host.Agent, allowAnyProgram, allowHostQuery bool, observed map[string][]int) string {
-	parse := func(argv []string, permissive bool) string {
-		return traexResumedIDFromArgs(argv, permissive, n.isTraexLauncher)
-	}
-	if p != nil && len(p.ForegroundArgv) > 0 {
-		if id := parse(p.ForegroundArgv, false); id != "" {
-			return id
-		}
-		if allowAnyProgram {
-			return parse(p.ForegroundArgv, true)
-		}
-		return ""
-	}
-	if p != nil && p.ForegroundPID > 0 {
-		if argv, err := processArgv(p.ForegroundPID); err == nil && len(argv) > 0 {
-			if id := parse(argv, false); id != "" {
-				return id
-			}
-			if allowAnyProgram {
-				return parse(argv, true)
-			}
-			return ""
-		}
-	}
-	if !allowHostQuery || pane == "" || n.hosts == nil {
-		return ""
-	}
-	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	pids, err := n.paneProcesses(pctx, pane)
-	cancel()
-	if observed != nil {
-		observed[pane] = pids
-	}
-	if err != nil || len(pids) == 0 {
-		return ""
-	}
-	argvs := make([][]string, 0, len(pids))
-	for _, pid := range pids {
-		if argv, err := processArgv(pid); err == nil && len(argv) > 0 {
-			argvs = append(argvs, argv)
-		}
-	}
-	for _, argv := range argvs {
-		if id := parse(argv, false); id != "" {
-			return id
-		}
-	}
-	if allowAnyProgram {
-		for _, argv := range argvs {
-			if id := parse(argv, true); id != "" {
-				return id
-			}
-		}
-	}
-	return ""
-}
-
-// traexNativeStatus returns a host's native lifecycle status for a TRAE terminal when present.
-// Classic herdr's PaneReportResume fallback claims unrecognized panes with a synthetic idle state
-// (no AgentSession, or Source == resumeSource); those still fall back to title/screen detection.
-func traexNativeStatus(a host.Agent) string {
-	return traex.NativeStatus(a, resumeSource)
-}
-
-// Classic Herdr can report synthetic Idle before Persona's second RPC
-// supplies a session. Only a distinct native reporter positively identifies it.
-func traexAppliedStatus(a host.Agent, source string) string {
-	return traex.AppliedStatus(a, source, traex.ForegroundSource, resumeSource)
-}
-
-// paneEnvRe finds a host's pane variable (host.PaneEnv) in a process's environment, NUL- (Linux) or space-separated
-// (ps -E).
-func paneEnvRe(name string) *regexp.Regexp {
-	return regexp.MustCompile(`(?:^|[\x00\s])` + regexp.QuoteMeta(name) + `=([^\x00\s]+)`)
-}
-
-var herdrPaneEnvRe = paneEnvRe(herdrPaneEnv)
-
-// paneEnvRes caches paneEnvRe per variable.
-var paneEnvRes sync.Map // name -> *regexp.Regexp
 
 // paneOfPID reads the pane a process runs in from its environment (Linux: /proc; macOS: ps -E): the variable of the
 // first host whose PaneEnv it holds, as a stored PaneRef. Cached per pid.
@@ -259,11 +128,7 @@ func (n *Node) paneOfPID(pid int) string {
 		cancel()
 	}
 	for _, h := range n.hosts.All() {
-		re, ok := paneEnvRes.Load(h.PaneEnv())
-		if !ok {
-			re, _ = paneEnvRes.LoadOrStore(h.PaneEnv(), paneEnvRe(h.PaneEnv()))
-		}
-		if m := re.(*regexp.Regexp).FindSubmatch(env); m != nil {
+		if m := traex.PaneEnvRe(h.PaneEnv()).FindSubmatch(env); m != nil {
 			p = host.PaneRef{Kind: h.Kind(), ID: string(m[1])}.String()
 			if h.Kind() == host.Herdr { // which server's pane: a named session's is qualified (#2196)
 				picked := pickedEnv(string(env))
@@ -285,42 +150,35 @@ func (n *Node) traexSnapshotAgents(ctx context.Context, panes []host.Agent, agen
 		m := metaOf(h, p)
 		return traex.Meta{Root: m.root, Cwd: m.cwd, Sub: m.sub}
 	}
+	var paneProcs func(context.Context, string) ([]int, error)
+	if n.hosts != nil {
+		paneProcs = func(ctx context.Context, pane string) ([]int, error) {
+			pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			return n.paneProcesses(pctx, pane)
+		}
+	}
 	return traex.SnapshotAgents(traex.SnapshotDeps{
-		Home: n.traexHome(),
-		Threads: func() map[string]traex.Thread {
-			threads := n.traexThreads()
-			out := make(map[string]traex.Thread, len(threads))
-			for id, t := range threads {
-				out[id] = traex.Thread{ID: t.ID, Source: t.Source, Cwd: t.Cwd}
-			}
-			return out
-		},
+		Home:    n.traexHome(),
+		Threads: func() map[string]traex.Thread { return traexThreadMap(n.traexThreads()) },
 		ReadOwners: func(tt map[string]traex.Thread) traex.OwnerSet {
 			return traex.ReadOwners(n.traexOwnerDeps(), tt)
 		},
-		PaneOfPID:         n.paneOfPID,
-		ForegroundResumed: n.traexPaneForegroundResumed,
-		Status:            n.traexStatus,
-		RolloutPath:       rolloutPath,
-		MetaOf:            metaOfPort,
-		ParentPID:         parentPID,
+		PaneOfPID:     n.paneOfPID,
+		IsManaged:     n.isTraexLauncher,
+		IsShell:       func(p string) bool { return shellProgram(p) || windowsPowerShellProgram(p) },
+		ProcessArgv:   func(pid int) ([]string, error) { return processArgv(pid) },
+		PaneProcesses: paneProcs,
+		Status:        n.traexStatus,
+		RolloutPath:   rolloutPath,
+		MetaOf:        metaOfPort,
+		ParentPID:     parentPID,
 	}, ctx, panes, agents)
 }
 
-// traexPaneThread picks one terminal conversation per pane. Nested exec writers inherit the pane environment,
-// but cannot replace an ancestor's conversation. Among independent roots a still-owned host id wins, else the
-// lowest pid makes the choice stable. Without ancestry and a host claim, ambiguous writers are left unclaimed.
-func traexPaneThread(owners map[int][]string, preferred string, parent func(int) (int, error)) string {
-	return traex.PaneThread(owners, preferred, parent)
-}
-
-// traexScreenStatus reuses the screen reader used to guard sends, so a Markdown list above the live composer cannot
-// mark a resting pane blocked. The run hint below the last completed turn still detects work without a title spinner.
-func traexScreenStatus(text string) string { return traex.ScreenStatus(text) }
-
 // traexStatus: working from the title's spinner at once; otherwise the screen, read at most every 2s.
 func (n *Node) traexStatus(ctx context.Context, p host.Agent) string {
-	if r := []rune(strings.TrimSpace(p.RawTitle)); len(r) > 0 && r[0] >= 0x2800 && r[0] <= 0x28FF {
+	if traex.TitleWorking(p.RawTitle) {
 		return proto.StatusWorking // braille spinner: a turn is running
 	}
 	traexCache.Lock()
@@ -339,7 +197,7 @@ func (n *Node) traexStatus(ctx context.Context, p host.Agent) string {
 			status = proto.StatusUnknown
 		}
 	} else {
-		status = traexScreenStatus(text)
+		status = traex.ScreenStatus(text)
 	}
 	traexCache.Lock()
 	traexCache.status[p.PaneID] = traexState{status, time.Now()}

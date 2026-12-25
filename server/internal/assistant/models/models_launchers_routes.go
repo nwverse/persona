@@ -377,6 +377,7 @@ func (c *Component) LauncherRoutes() {
 			}
 			c.forgetLauncherSecrets(name) // what was kept of its keys (launcher_secrets.go)
 			c.invalidateGatewayModelRows(name)
+			c.pruneRemovedLauncherPicks(ctx, func(_, launcher string) bool { return launcher == name })
 			apierr.WriteJSON(w, map[string]any{"ok": true, "deleted": true})
 			return
 		}

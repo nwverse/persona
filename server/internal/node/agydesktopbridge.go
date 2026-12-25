@@ -21,8 +21,8 @@ import (
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
-// The Antigravity Desktop companion runtime (docs/integrations/runtimes.md "Antigravity Desktop (macOS)").
-// On macOS, when Antigravity Desktop is running (a live private descriptor under ~/.gemini/antigravity/daemon/hub_<port>.json)
+// The Antigravity Desktop companion runtime (docs/integrations/runtimes.md "Antigravity Desktop (macOS and Linux)").
+// On macOS and Linux, when Antigravity Desktop is running (a live private descriptor under ~/.gemini/antigravity/daemon/hub_<port>.json)
 // and no external antigravity-desktop runtime is connected on runtime.sock, a production RuntimeHost writes out the embedded
 // persona-antigravity-runtime package and supervises `antigravity/desktop.mjs` itself so Desktop conversations appear in
 // Persona automatically without manual setup.
@@ -114,13 +114,17 @@ func (rh *RuntimeHost) wakeAgyDesktopBridge() {
 	}
 }
 
+func agyDesktopBridgeSupportedPlatform(plat string) bool {
+	return plat == "darwin" || plat == "linux"
+}
+
 func (rh *RuntimeHost) setAgyDesktopBridge(on bool) {
 	b := rh.agyDesktop()
 	b.lifecycleMu.Lock()
 	defer b.lifecycleMu.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if on && agyDesktopBridgePlatform != "darwin" {
+	if on && !agyDesktopBridgeSupportedPlatform(agyDesktopBridgePlatform) {
 		return
 	}
 	if on == (b.cancel != nil) {
@@ -162,9 +166,9 @@ var agyDesktopHubAlive = func(pid, port int) bool {
 	return true
 }
 
-// findAgyDesktopHub reports whether Antigravity Desktop has a live local hub on macOS.
+// findAgyDesktopHub reports whether Antigravity Desktop has a live local hub on macOS or Linux.
 var findAgyDesktopHub = func() (agyDesktopHub, bool) {
-	if agyDesktopBridgePlatform != "darwin" {
+	if !agyDesktopBridgeSupportedPlatform(agyDesktopBridgePlatform) {
 		return agyDesktopHub{}, false
 	}
 	for _, dir := range agyDesktopDataDirs() {

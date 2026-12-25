@@ -166,7 +166,7 @@ nonisolated enum IntentSupport {
         defaults.string(forKey: IntentText.hubGroupKey) ?? ""
     }
 
-    /// The client of the group the app has selected: where the To-dos and Personal Agents pages read, so what Siri
+    /// The client of the group the app has selected: where the To-dos and Bots pages read, so what Siri
     /// says and sends matches them (and the Spotlight index). The first group's when it is gone.
     static func selectedClient() throws -> APIClient { try client(group: selectedGroup()) }
 
