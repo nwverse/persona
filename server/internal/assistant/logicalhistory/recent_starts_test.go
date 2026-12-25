@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,6 +51,17 @@ func (s *recentStartStubDevices) CallNode(ctx context.Context, machine, method s
 		return s.onCall(ctx, machine, method, raw)
 	}
 	return nil, nil
+}
+func (s *recentStartStubDevices) Request(ctx context.Context, method string, raw json.RawMessage) (any, bool, error) {
+	if method != devicewire.MethodCall && method != devicewire.MethodRetireCall {
+		return nil, false, nil
+	}
+	var p devicewire.NodeCall
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, true, err
+	}
+	out, err := s.CallNode(ctx, p.MachineID, p.Method, p.Params)
+	return out, true, err
 }
 
 type recentStartWiring struct {
@@ -217,5 +229,86 @@ func TestPhysicalSessionUnlistedFailsClosedOnIncompleteSnapshot(t *testing.T) {
 	devs.sessions["devbox"] = []proto.Session{aliased}
 	if PhysicalSessionUnlisted(devs, "devbox", "active-worker") {
 		t.Fatal("PhysicalSessionUnlisted returned true for an aliased session")
+	}
+	if PhysicalSessionUnlisted(devs, "devbox", "   ") {
+		t.Fatal("PhysicalSessionUnlisted returned true for a blank session ID")
+	}
+}
+
+func TestLogicalDevicesRequestObservesStartStopRetireAndConversationDeleted(t *testing.T) {
+	const sid = "2bb3cc4d-5ee6-4789-abcd-ef0123456789"
+	const aliasID = "alias-worker-2bb3"
+
+	makeSession := func() proto.Session {
+		s := proto.Session{
+			SessionID:        sid,
+			Agent:            "claude",
+			Cwd:              "/workspace/repo",
+			Status:           proto.StatusWorking,
+			Starting:         true,
+			StartedByPersona: true,
+		}
+		s.SetAliases([]string{aliasID})
+		return s
+	}
+
+	stopReply := json.RawMessage(`{"stopped":true}`)
+	devs := &recentStartStubDevices{
+		sessions: map[string][]proto.Session{"devbox": {}},
+		onCall: func(_ context.Context, _ string, method string, _ json.RawMessage) (json.RawMessage, error) {
+			if method == "session.start" || method == devicewire.MethodStartWorkSession {
+				return json.Marshal(map[string]any{"session": makeSession()})
+			}
+			return stopReply, nil
+		},
+	}
+	base := platformtest.NewBase(t)
+	c := New(fakeHost{base}, nil)
+	c.w = recentStartWiring{}
+	ld := NewLogicalDevices(devs, c)
+
+	callReq := func(rpcMethod, nodeMethod string, params any) {
+		t.Helper()
+		pRaw, _ := json.Marshal(params)
+		env, _ := json.Marshal(devicewire.NodeCall{MachineID: "devbox", Method: nodeMethod, Params: pRaw})
+		if _, handled, err := ld.Request(context.Background(), rpcMethod, env); !handled || err != nil {
+			t.Fatalf("Request(%s/%s): handled=%v err=%v", rpcMethod, nodeMethod, handled, err)
+		}
+	}
+
+	// 1. Start via devices.call -> retained and readable by both primary ID and alias.
+	callReq(devicewire.MethodCall, "session.start", map[string]any{"cwd": "/workspace/repo"})
+	if row, ok, err := ld.ReadSession("devbox", aliasID, false); err != nil || !ok || row.SessionID != sid {
+		t.Fatalf("ReadSession(alias) after Request(session.start) = (%+v, ok=%v, err=%v)", row, ok, err)
+	}
+
+	// 2. Guarded stop returning stopped=false (still busy) keeps the recent-start entry.
+	stopReply = json.RawMessage(`{"stopped":false,"closed":false}`)
+	callReq(devicewire.MethodRetireCall, nodeproto.RetireGuarded, map[string]any{"session_id": aliasID})
+	if list, _, _, _, err := ld.ReadSessionsSnapshot(nil, "devbox", false, nil); err != nil || len(list) != 1 {
+		t.Fatalf("ReadSessionsSnapshot after refused retire_guarded = (%+v, err=%v), want retained row", list, err)
+	}
+
+	// 3. Guarded stop confirming stopped=true via alias clears the recent-start entry.
+	stopReply = json.RawMessage(`{"stopped":true}`)
+	callReq(devicewire.MethodRetireCall, nodeproto.RetireGuarded, map[string]any{"session_id": aliasID})
+	if list, _, _, _, err := ld.ReadSessionsSnapshot(nil, "devbox", false, nil); err != nil || len(list) != 0 {
+		t.Fatalf("ReadSessionsSnapshot after confirmed retire_guarded = (%+v, err=%v), want empty", list, err)
+	}
+
+	// 4. session.stop and session.retire via devices.call also clear retained entries.
+	for _, stopMethod := range []string{"session.stop", "session.retire"} {
+		callReq(devicewire.MethodCall, devicewire.MethodStartWorkSession, map[string]any{"cwd": "/workspace/repo"})
+		callReq(devicewire.MethodCall, stopMethod, map[string]any{"session_id": aliasID})
+		if list, _, _, _, err := ld.ReadSessionsSnapshot(nil, "devbox", false, nil); err != nil || len(list) != 0 {
+			t.Fatalf("ReadSessionsSnapshot after %s = (%+v, err=%v), want empty", stopMethod, list, err)
+		}
+	}
+
+	// 5. Component.ConversationDeleted clears retained entries (including by alias).
+	callReq(devicewire.MethodCall, "session.start", map[string]any{"cwd": "/workspace/repo"})
+	c.ConversationDeleted("devbox", aliasID)
+	if list, _, _, _, err := ld.ReadSessionsSnapshot(nil, "devbox", false, nil); err != nil || len(list) != 0 {
+		t.Fatalf("ReadSessionsSnapshot after ConversationDeleted = (%+v, err=%v), want empty", list, err)
 	}
 }

@@ -1,11 +1,15 @@
 package fleetinventory_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -86,6 +90,34 @@ func TestRecentStartsRecordSessionAndAliasReconcile(t *testing.T) {
 	if after := book.Merge("devbox", nil, base.Add(3*time.Second), nil); len(after) != 0 {
 		t.Fatalf("Merge after alias reconciliation resurrected entry: %+v", after)
 	}
+
+	// Entry carrying its own aliases: Lookup, Merge (node lists alias as primary ID), and Forget by alias + sameMachine.
+	sameMachine := func(a, b string) bool {
+		return (a == "devbox" || a == "devbox-alias") && (b == "devbox" || b == "devbox-alias")
+	}
+	withOwnAlias := proto.Session{SessionID: "agent-primary", Agent: "claude", Status: proto.StatusWorking, UpdatedAt: base}
+	withOwnAlias.SetAliases([]string{"agent-alt"})
+	book.RecordSession("devbox", withOwnAlias, base)
+
+	got, ok := book.Lookup("devbox-alias", "agent-alt", base.Add(time.Second), sameMachine)
+	if !ok || got.SessionID != "agent-primary" || got.MachineID != "devbox-alias" {
+		t.Fatalf("Lookup by alias+sameMachine = (%+v, ok=%v), want agent-primary", got, ok)
+	}
+	// Node lists the session using the retained entry's alias as primary ID -> no duplicate row and entry is cleared.
+	merged = book.Merge("devbox-alias", []proto.Session{{SessionID: "agent-alt", Agent: "claude", Status: proto.StatusWorking}}, base.Add(2*time.Second), sameMachine)
+	if len(merged) != 1 || merged[0].SessionID != "agent-alt" {
+		t.Fatalf("Merge when node lists entry alias as primary ID = %+v, want single agent-alt row", merged)
+	}
+	if after := book.Merge("devbox", nil, base.Add(3*time.Second), sameMachine); len(after) != 0 {
+		t.Fatalf("Merge after own-alias reconciliation resurrected entry: %+v", after)
+	}
+
+	// Forget by alias and aliased machine ID removes the retained entry.
+	book.RecordSession("devbox", withOwnAlias, base)
+	book.Forget("devbox-alias", "agent-alt", sameMachine)
+	if _, found := book.Lookup("devbox", "agent-primary", base.Add(time.Second), sameMachine); found {
+		t.Fatal("Forget by alias + sameMachine did not clear retained entry")
+	}
 }
 
 func TestParseSessionsListProbe(t *testing.T) {
@@ -110,6 +142,8 @@ func TestParseSessionsListProbe(t *testing.T) {
 		{"incomplete present", incompletePresent, "worker-1", false, true, true, true},
 		{"alias match", withAlias, "alias-1", false, true, false, true},
 		{"prefix match", completeAbsent, "other-", true, true, false, true},
+		{"empty id rejected", completeAbsent, "", true, false, false, false},
+		{"whitespace id rejected", completeAbsent, "   \t ", true, false, false, false},
 		{"missing sessions field", json.RawMessage(`{"incomplete":false}`), "worker-1", false, false, false, false},
 		{"malformed incomplete flag", json.RawMessage(`{"sessions":[],"incomplete":"yes"}`), "worker-1", false, false, false, false},
 		{"malformed json", json.RawMessage(`{"sessions":`), "worker-1", false, false, false, false},
@@ -123,6 +157,61 @@ func TestParseSessionsListProbe(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestProbeNodeSession(t *testing.T) {
+	ctx := context.Background()
+	errUnknown := errors.New("unknown method")
+	isUnknown := func(err error, _ string) bool { return errors.Is(err, errUnknown) }
+
+	t.Run("sessions.exists confirmed absent does not trip machine", func(t *testing.T) {
+		missing, trip, _, _, hasFB := fleetinventory.ProbeNodeSession(ctx, "s1", false, true,
+			func(_ context.Context, method string, _ json.RawMessage) (json.RawMessage, error) {
+				if method != devicewire.MethodSessionsExists {
+					t.Fatalf("unexpected method %s", method)
+				}
+				return json.RawMessage(`{"exists":false}`), nil
+			}, isUnknown)
+		if !missing || trip || hasFB {
+			t.Fatalf("got (missing=%v, trip=%v, hasFB=%v), want (true, false, false)", missing, trip, hasFB)
+		}
+	})
+
+	t.Run("sessions.exists transport error trips machine", func(t *testing.T) {
+		missing, trip, _, _, hasFB := fleetinventory.ProbeNodeSession(ctx, "s1", false, true,
+			func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+				return nil, errors.New("deadline exceeded")
+			}, isUnknown)
+		if missing || !trip || hasFB {
+			t.Fatalf("got (missing=%v, trip=%v, hasFB=%v), want (false, true, false)", missing, trip, hasFB)
+		}
+	})
+
+	t.Run("unknown sessions.exists falls back to sessions.list and returns reusable snapshot", func(t *testing.T) {
+		missing, trip, fb, fbComplete, hasFB := fleetinventory.ProbeNodeSession(ctx, "s1", false, true,
+			func(_ context.Context, method string, _ json.RawMessage) (json.RawMessage, error) {
+				if method == devicewire.MethodSessionsExists {
+					return nil, errUnknown
+				}
+				if method != assistantwire.DeviceSessionsList {
+					t.Fatalf("unexpected fallback method %s", method)
+				}
+				return json.RawMessage(`{"sessions":[{"session_id":"other"}]}`), nil
+			}, isUnknown)
+		if !missing || trip || !hasFB || !fbComplete || len(fb) != 1 || fb[0].SessionID != "other" {
+			t.Fatalf("got (missing=%v, trip=%v, hasFB=%v, fbComplete=%v, fb=%+v)", missing, trip, hasFB, fbComplete, fb)
+		}
+	})
+
+	t.Run("incomplete sessions.list fallback fails closed without tripping transport", func(t *testing.T) {
+		missing, trip, _, fbComplete, hasFB := fleetinventory.ProbeNodeSession(ctx, "s1", false, false,
+			func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+				return json.RawMessage(`{"sessions":[],"incomplete":true}`), nil
+			}, isUnknown)
+		if missing || trip || !hasFB || fbComplete {
+			t.Fatalf("got (missing=%v, trip=%v, hasFB=%v, fbComplete=%v), want (false, false, true, false)", missing, trip, hasFB, fbComplete)
+		}
+	})
 }
 
 func TestMarshalSessionsListReply(t *testing.T) {
@@ -148,14 +237,15 @@ func TestMarshalSessionsListReply(t *testing.T) {
 		t.Fatalf("muted order = %v, want [s2 s1]", gotComplete.Muted)
 	}
 
-	rawIncomplete, err := fleetinventory.MarshalSessionsListReply(list, nil, false)
+	rawIncomplete, err := fleetinventory.MarshalSessionsListReply(nil, nil, false)
 	if err != nil {
 		t.Fatalf("MarshalSessionsListReply(incomplete): %v", err)
 	}
 	var gotIncomplete struct {
-		Incomplete bool `json:"incomplete"`
+		Sessions   json.RawMessage `json:"sessions"`
+		Incomplete bool            `json:"incomplete"`
 	}
-	if err := json.Unmarshal(rawIncomplete, &gotIncomplete); err != nil || !gotIncomplete.Incomplete {
-		t.Fatalf("incomplete reply = %s (err=%v), want incomplete=true", rawIncomplete, err)
+	if err := json.Unmarshal(rawIncomplete, &gotIncomplete); err != nil || !gotIncomplete.Incomplete || string(gotIncomplete.Sessions) != "[]" {
+		t.Fatalf("incomplete reply = %s (err=%v), want incomplete=true and sessions=[]", rawIncomplete, err)
 	}
 }

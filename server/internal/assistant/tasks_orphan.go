@@ -133,8 +133,12 @@ func (s *Service) orphanAgents(ctx context.Context, t Todo, now time.Time, reach
 		}
 		return s.deletionRows(ctx, machine, got, false), complete, nil
 	}
-	probe := func(machine, sid string) bool {
-		return s.standalone() || s.probeUnlistedSession(ctx, machine, sid, false) == sessionPresenceMissing
+	probe := func(machine, sid string, remaining time.Duration) (bool, bool, []proto.Session, bool, bool) {
+		if s.standalone() {
+			return true, false, nil, false, false
+		}
+		p, trip, fb, fbComplete, hasFB := s.probeUnlistedSessionOutcome(ctx, machine, sid, false, remaining)
+		return p == sessionPresenceMissing, trip, fb, fbComplete, hasFB
 	}
 	for _, a := range t.Agents {
 		if a.ReleasedAt != nil || a.DismissedAt != nil {

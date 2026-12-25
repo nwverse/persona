@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -130,7 +131,21 @@ func (c *Component) LogicalChanged() {
 
 // ForgetRecentStart clears any temporary started-session fallback for sid.
 func (c *Component) ForgetRecentStart(machine, sid string) {
-	c.logical.recentStarts.Forget(machine, sid)
+	var sameMachine func(string, string) bool
+	if ld, ok := c.w.DeviceLayer().(*LogicalDevices); ok {
+		if machine != "" {
+			machine = ld.Devices.Canonical(machine)
+		}
+		sameMachine = ld.sameMachine
+	}
+	c.logical.recentStarts.Forget(machine, sid, sameMachine)
+}
+
+// ConversationDeleted clears any retained recent-start entry for sid and
+// invalidates the logical conversation index.
+func (c *Component) ConversationDeleted(machine, sid string) {
+	c.ForgetRecentStart(machine, sid)
+	c.LogicalChanged()
 }
 
 // LogicalIndexCached returns the in-memory logical conversation projection without touching
@@ -839,17 +854,29 @@ func (d *logicalDevices) CallNode(ctx context.Context, machine, method string, r
 }
 
 // observeAssistantStart retains newly started assistant conversations (assistant.send)
-// and coding Agents (session.start / work_session.start) until the node's sessions.list
-// reports them, and clears entries when session.close or conversation.delete succeeds.
+// and coding Agents (session.start / session.start.work) until the node's sessions.list
+// reports them, and clears entries when stop/close/retire RPCs succeed.
 func (d *logicalDevices) observeAssistantStart(machine, method string, reqRaw, resRaw json.RawMessage) {
 	switch method {
-	case "session.close", "conversation.delete":
+	case nodeproto.SessionClose, "session.stop", "session.retire", devicewire.MethodCloseTaskTerminal:
 		var req struct {
 			SessionID string `json:"session_id"`
 		}
 		if len(reqRaw) > 0 && json.Unmarshal(reqRaw, &req) == nil && req.SessionID != "" {
-			d.s.logical.recentStarts.Forget(d.Devices.Canonical(machine), req.SessionID)
+			d.s.logical.recentStarts.Forget(d.Devices.Canonical(machine), req.SessionID, d.sameMachine)
 		}
+		return
+	case nodeproto.StopIfIdle, nodeproto.RetireGuarded:
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if len(reqRaw) == 0 || json.Unmarshal(reqRaw, &req) != nil || req.SessionID == "" {
+			return
+		}
+		if !guardedStopConfirmed(resRaw) {
+			return
+		}
+		d.s.logical.recentStarts.Forget(d.Devices.Canonical(machine), req.SessionID, d.sameMachine)
 		return
 	case "session.start", devicewire.MethodStartWorkSession:
 		if len(resRaw) == 0 {
@@ -936,20 +963,74 @@ func (d *logicalDevices) observeAssistantStart(machine, method string, reqRaw, r
 	d.s.logical.recentStarts.Record(row.MachineID, row, now)
 }
 
-func (d *logicalDevices) Request(ctx context.Context, method string, raw json.RawMessage) (any, bool, error) {
-	if (method == devicewire.MethodCall || method == devicewire.MethodRetireCall) && ctx.Value(histguard.LogicalSourceKey{}) == nil {
-		var p devicewire.NodeCall
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return nil, true, err
+func guardedStopConfirmed(resRaw json.RawMessage) bool {
+	if len(resRaw) == 0 {
+		return true
+	}
+	var res struct {
+		Stopped *bool `json:"stopped"`
+		Closed  *bool `json:"closed"`
+		Retired *bool `json:"retired"`
+		Busy    bool  `json:"busy"`
+	}
+	if json.Unmarshal(resRaw, &res) != nil {
+		return true
+	}
+	if res.Busy {
+		return false
+	}
+	if res.Stopped != nil || res.Closed != nil || res.Retired != nil {
+		return (res.Stopped != nil && *res.Stopped) || (res.Closed != nil && *res.Closed) || (res.Retired != nil && *res.Retired)
+	}
+	return true
+}
+
+func rawReplyJSON(out any) json.RawMessage {
+	switch v := out.(type) {
+	case nil:
+		return nil
+	case json.RawMessage:
+		return v
+	case []byte:
+		return json.RawMessage(v)
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil
 		}
+		return raw
+	}
+}
+
+func (d *logicalDevices) Request(ctx context.Context, method string, raw json.RawMessage) (any, bool, error) {
+	isNodeCall := method == devicewire.MethodCall || method == devicewire.MethodRetireCall
+	var p devicewire.NodeCall
+	hasCall := false
+	if isNodeCall {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			if ctx.Value(histguard.LogicalSourceKey{}) == nil {
+				return nil, true, err
+			}
+		} else {
+			hasCall = true
+		}
+	}
+	if isNodeCall && ctx.Value(histguard.LogicalSourceKey{}) == nil {
 		if method == devicewire.MethodRetireCall && !nodeproto.SupportsRetireCancel(p.Method) {
 			return nil, true, &rpc.Error{Code: bus.CodeInvalidParams, Message: "devices.retire_call requires a cancellable retirement method"}
 		}
 		if out, handled, err := d.s.logicalCall(WithLogicalTransport(ctx, method, p), p.MachineID, p.Method, p.Params); handled {
+			if err == nil {
+				d.observeAssistantStart(p.MachineID, p.Method, p.Params, rawReplyJSON(out))
+			}
 			return out, true, err
 		}
 	}
-	return d.Devices.Request(ctx, method, raw)
+	out, ok, err := d.Devices.Request(ctx, method, raw)
+	if ok && err == nil && hasCall {
+		d.observeAssistantStart(p.MachineID, p.Method, p.Params, rawReplyJSON(out))
+	}
+	return out, ok, err
 }
 
 func (d *logicalDevices) Follow(ctx context.Context, machine, session string, on bool) error {
@@ -1246,7 +1327,7 @@ func (s *Component) IsUnwrittenSegmentReadable(ctx context.Context, c *db.Logica
 // to reject a session that has reappeared or a machine whose replacement connection
 // has not supplied a complete list yet.
 func PhysicalSessionUnlisted(physical ports.Devices, machine, session string) bool {
-	if physical == nil {
+	if physical == nil || strings.TrimSpace(session) == "" {
 		return false
 	}
 	if _, isReal := physical.(*devices.Devices); isReal {
