@@ -174,42 +174,40 @@ func TestCatalogProbe(t *testing.T) {
 }
 
 func TestPreserveUnpersistedTraex(t *testing.T) {
-	t.Run("alive_unpersisted_traex_refreshes_digest_in_place", func(t *testing.T) {
-		var refreshed bool
-		var gotDigest string
-		ok := PreserveUnpersistedTraex("traex", true, false, func() string {
-			refreshed = true
-			return "digest-new"
-		}, func(d string) { gotDigest = d })
-		if !ok || !refreshed || gotDigest != "digest-new" {
-			t.Fatalf("got ok=%v refreshed=%v digest=%q", ok, refreshed, gotDigest)
+	t.Run("defers_restart_until_rollout_persists_without_advancing_digest", func(t *testing.T) {
+		startup := "digest-old"
+		discover := func(_ context.Context, _ assistantwire.MCPToolsQuery) (assistantwire.MCPToolsReply, error) {
+			return assistantwire.MCPToolsReply{CatalogDigest: "digest-new"}, nil
 		}
-	})
-	t.Run("empty_refresh_digest_keeps_existing_value", func(t *testing.T) {
-		gotDigest := "digest-old"
-		ok := PreserveUnpersistedTraex("traex", true, false, func() string { return "" }, func(d string) { gotDigest = d })
-		if !ok || gotDigest != "digest-old" {
-			t.Fatalf("got ok=%v digest=%q", ok, gotDigest)
+		stale := Stale(t.Context(), discover, "session", "workspace", "", false, true, func() string { return startup })
+		if !stale {
+			t.Fatalf("expected catalog to be stale before turn 1")
+		}
+		// Before turn 1 writes a rollout, defer the restart and keep startup digest unchanged.
+		if !PreserveUnpersistedTraex("traex", true, false) {
+			t.Fatalf("expected unpersisted live traex process to defer catalog restart")
+		}
+		if startup != "digest-old" {
+			t.Fatalf("startup digest unexpectedly changed to %q", startup)
+		}
+		// Once turn 1 persists the rollout, the guard returns false and Stale still fires.
+		if PreserveUnpersistedTraex("traex", true, true) {
+			t.Fatalf("persisted traex must allow deferred catalog restart")
+		}
+		if !Stale(t.Context(), discover, "session", "workspace", "", false, true, func() string { return startup }) {
+			t.Fatalf("expected deferred catalog restart to still fire after rollout persists")
 		}
 	})
 	t.Run("dead_traex_not_kept", func(t *testing.T) {
-		var refreshed bool
-		if PreserveUnpersistedTraex("traex", false, false, func() string { refreshed = true; return "d" }, nil) || refreshed {
-			t.Fatalf("dead traex must not be kept or refreshed")
+		if PreserveUnpersistedTraex("traex", false, false) {
+			t.Fatalf("dead traex must not defer catalog restart")
 		}
 	})
 	t.Run("non_traex_agent_not_kept", func(t *testing.T) {
 		for _, agent := range []string{"codex", "claude", ""} {
-			var refreshed bool
-			if PreserveUnpersistedTraex(agent, true, false, func() string { refreshed = true; return "d" }, nil) || refreshed {
+			if PreserveUnpersistedTraex(agent, true, false) {
 				t.Fatalf("agent %q must not trigger traex guard", agent)
 			}
-		}
-	})
-	t.Run("persisted_traex_allows_normal_recycle", func(t *testing.T) {
-		var refreshed bool
-		if PreserveUnpersistedTraex("traex", true, true, func() string { refreshed = true; return "d" }, nil) || refreshed {
-			t.Fatalf("persisted traex must allow normal catalog restart")
 		}
 	})
 }
