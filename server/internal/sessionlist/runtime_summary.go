@@ -128,6 +128,7 @@ func RuntimeSummary(s proto.Session) runtimeRowSummary {
 		Hierarchy:                 s.Hierarchy, // folded_under, children, started_at: the child cards and the parent's state (#5120)
 	}
 	// Complete session rows carry context_breakdown, context_sample_at, and output_tokens for usage detail.
+	// Summary rows still carry prompt_cache because a list refresh can update a chat's cache warning.
 	if h := out.Hierarchy; h != nil && (len(h.BackgroundEnded) != 0 || h.ContextBreakdown != nil || !h.ContextSampleAt.IsZero() || h.OutputTokens != 0) {
 		hierarchy := *h
 		hierarchy.BackgroundEnded = nil

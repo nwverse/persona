@@ -1570,6 +1570,12 @@ After a turn, Claude Code may draw a dim (SGR 2) next-message suggestion in an e
 - Node (`node/suggestion.go`): on Claude working / blocked → idle / done, read visible screen at 0 / 2 / 5 / 10 seconds (2.1.312 suggestions usually appear within seconds). Stop once found, store `proto.Session.Suggestion`; stop if draft exists. Clear on working again or Persona send / key input. No extra high-frequency screen reads.
 - Short replies such as “ok” may lack suggestions; replies outlining next steps usually have one (tested “add all three to the README”).
 
+## Expired prompt cache (#18249, UI removed in #41029)
+
+The client composer notice originally introduced in #18249 has been removed from all clients (Web, Apple iOS/macOS, and HarmonyOS; Android never shipped it) in #41029.
+
+- Node (`transcript.Meta.ContextAt` / `CacheTTL`, `node/contextwindow.go`) and Hub (`Session.prompt_cache`, `schema/wire/prompt-cache.schema.json`) retain `prompt_cache` emission and pass-through solely as a deprecated rolling-upgrade compatibility field for older supported clients until those clients are retired (`docs/protocol/protocol.md`).
+
 ## Refusal fallback notices and unavailable models (#2203)
 
 Claude Code can write `system/model_refusal_fallback` after an upstream refusal, switching from `originalModel` to

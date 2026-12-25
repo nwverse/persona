@@ -144,6 +144,7 @@ func TestRuntimeSessionSummaryOmitsUsageDetails(t *testing.T) {
 		Hierarchy: &proto.SessionHierarchy{
 			FoldedUnder: "parent", Children: &proto.SessionChildren{Total: 1}, StartedAt: at,
 			ContextBreakdown: breakdown, ContextSampleAt: at, OutputTokens: outputTokens,
+			PromptCache: proto.NewPromptCache(at, proto.PromptCacheTTLFiveMinutes, 120000),
 		},
 	}
 	m.sessions = []proto.Session{s}
@@ -175,7 +176,7 @@ func TestRuntimeSessionSummaryOmitsUsageDetails(t *testing.T) {
 			t.Errorf("exact lookup missing %s", key)
 		}
 	}
-	for _, key := range []string{"folded_under", "children", "started_at", "context_tokens", "context_window"} {
+	for _, key := range []string{"folded_under", "children", "started_at", "context_tokens", "context_window", "prompt_cache"} {
 		if full[key] == nil || !reflect.DeepEqual(summary[key], full[key]) {
 			t.Errorf("%s: summary has %v, exact lookup has %v", key, summary[key], full[key])
 		}
