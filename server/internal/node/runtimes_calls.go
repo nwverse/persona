@@ -1274,7 +1274,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				h.clearPendingPlanMode(p.SessionID)
 			}
 			var degraded bool
-			effectiveMode, degraded = runtimeextras.RuntimeEffectiveMode(p.PermissionMode, resMode, isInbox, isGuest, permissionModes)
+			effectiveMode, degraded = runtimeextras.RuntimeEffectiveMode(p.PermissionMode, resMode, isInbox, isGuest, proto.PermissionModes)
 			n.setAutoDegraded(p.SessionID, degraded)
 			if n.state != nil {
 				n.state.update(p.SessionID, func(st *sessionState) bool {

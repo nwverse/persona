@@ -205,6 +205,23 @@ Owners can enable these advanced settings after updating the hub and extension. 
 - New plain and group triggers always use isolated guests, even with full DM sessions or workspace grants enabled. Group turns omit selected DM memory and main-chat summaries. Existing review, read-only tool, quota and disclosure settings apply. Enabling group routing reserves group messages from listed visitors for the guest filter, including excluded groups. Enabling plain DMs or topic filtering similarly takes precedence over trusted commands in DMs.
 - Set `guest_topic_allow` and `guest_topic_deny` in ordinary language. In `guest_topic_overrides`, enter one `sender_id` with optional `allow` and `deny` text. Each blank field inherits its global value. Prohibitions win. The hub uses the inbox triage model for new triggers and for existing guest triggers with topic rules. With no rules, new triggers require a clear, safe request. A miss, malformed result or six-second timeout consumes one quota slot and leaves only a local audit entry. No reaction, notice or draft is sent. The classifier can make mistakes. Use narrow rules and owner confirmation for sensitive topics.
 
+### Rules by visitor and group
+
+Update the hub first. Both advanced lists start empty. Clearing both restores the original global and per-visitor topic settings. The extension uses a new descriptor version for guarded requests with scoped rules so older managers reject them. The manager reads its own settings for each incoming request.
+
+To let only one listed visitor ask ordinary questions in DMs and mention you in any group, leave global plain messages disabled and the global group allowlist empty. Enable guests, list all eligible visitors and choose `all_confirm` as the default. In `guest_sender_rules`, add one row with that visitor's `sender_id`, `dm_plain` set to `true`, `group_scope` set to `all_except` and `mode` set to `auto`. Other visitors still need an explicit DM trigger. Auto replies must pass the usual review.
+
+| Decision | Resolution |
+| --- | --- |
+| Eligibility | Guest access, a non-off global mode and exact sender membership are required. Direct chat restrictions still apply. |
+| Direct messages | Choose `inherit`, `true` or `false` for prefix-free messages. Quoted replies still require a verified chain and an explicit trigger. |
+| Group mentions | Inherit the global scope or select `off`, `allowlist` with the visitor's own `groups`, or `all_except`. Both global and personal exclusions veto access under scoped rules. A nonempty `allowed_senders` in a matching `guest_group_rules` row further restricts access. A group cannot grant access. |
+| Topics | The first nonblank permission wins in order of group, visitor, legacy visitor override, global. Matching new rules accumulate prohibitions from all four levels. The existing classifier checks prohibitions first. |
+| Reply | A visitor can override a non-off default. A group can only tighten the result. Strictest first is `off`, `shadow` (draft only), `all_confirm` (review each reply), `auto`. Personal confirmation disables workspace auto-send. |
+| Isolation | Scoped group routing reserves group messages from listed visitors. A personal rule also reserves that visitor's direct messages. Rejected requests cannot fall back to a trusted command. |
+
+Use one row per exact sender or group ID, up to 32 rows per list. Enter up to 32 comma-separated IDs in list cells. Omit a field or select `inherit` where available to keep the default. Duplicate identities or malformed rules stop guest admission until corrected.
+
 ## Allowlisted private-DM guests
 
 Guest requests are off by default. **允许指定访客私聊唤起助手** (`guest_dm_enabled`) plus **访客发送者 ID 白名单** (`guest_dm_allowed_senders`) lets the listed non-owner senders use the configured trigger prefix or a real @mention of the signed-in account in a one-to-one chat. **访客私聊 ID 白名单** (`guest_dm_allowed_chats`) optionally limits the chats as well. Leaving the chat list empty adds no chat restriction. Use the stable sender and chat IDs shown by larkx rather than display names. Only fresh live requests in the direct chat or one of its topics qualify. By default, group messages, history catch-up, ordinary quotes without an explicit signal and AI replies do not trigger a guest turn. A main-stream quote (positive position with root and parent) qualifies only when it carries a real @mention or the trigger prefix and both quoted messages are kept in the same DM and form one chain. Even with plain messages enabled, a fake `@name`, cross-chat or unverifiable quote stays inert.

@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	// StandingReach is how far back StandingWords looks: about a hundred quiet turns of half a megabyte each.
-	StandingReach = 64 << 20
+	// standingReach is how far back StandingWords looks: about a hundred quiet turns of half a megabyte each.
+	standingReach = 64 << 20
 	standingBlock = 512 << 10
 	// standingLineMost: a longer line is a tool's result or a picture, never the words looked for.
 	standingLineMost = 4 << 20
@@ -21,13 +21,13 @@ const (
 // StandingWords is what an agent said last, and when, outside its turns that ended with nothing to say (a bot's NO_REPLY
 // in Orca: transcript.Meta.QuietEnd): what stands after such a turn, whatever it said on the way. answered: a person
 // wrote to the agent since, so a question in text is no longer open. It is read back from end; from holds what a
-// rollout says on its first line only. text is "" when nothing is found within StandingReach.
+// rollout says on its first line only. text is "" when nothing is found within standingReach.
 //
 // It goes line by line, as a bot woken by events can have many quiet turns in a row, and parses only what was said:
 // nearly all of those turns is what their tools gave back.
 func StandingWords(f io.ReaderAt, end int64, from transcript.Meta) (text string, at time.Time, answered bool) {
 	quiet := false // inside a quiet turn, whose words are passed over up to its start
-	linesBack(f, end, max(end-StandingReach, 0), standingBlock, func(line []byte) bool {
+	linesBack(f, end, max(end-standingReach, 0), standingBlock, func(line []byte) bool {
 		m := from
 		switch kind := kindOf(line); {
 		case kind == turnLine:

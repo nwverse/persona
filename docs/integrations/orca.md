@@ -10,9 +10,10 @@ runtime `server/internal/orcart/orcarttest`.
 
 ## Orca source
 
-First built against Orca 1.4.245's source; checked since against 1.4.277 and, on 2026-11-30, 1.4.284 (their runtime
-bundles and isolated headless runtimes, "Cautions" below; what changed in 1.4.284 is in
-[plan-orca-support.md](../plans/plan-orca-support.md), "Orca 1.4.284 re-check (2026-11-30)").
+First built against Orca 1.4.245's source; checked since against 1.4.277, on 2026-11-30 against 1.4.284, and on
+2026-12-25 against 1.4.322 (their runtime bundles and isolated headless runtimes, "Cautions" below; what changed is in
+[plan-orca-support.md](../plans/plan-orca-support.md), "Orca 1.4.322 re-check (2026-12-25)" and "Orca 1.4.284 re-check
+(2026-11-30)").
 
 ### Connection
 
@@ -75,7 +76,7 @@ Orca is an engine of its own (engine name `orca`, display name "Orca"), alone or
 | Recognize hook pane | With no `HERDR_PANE_ID` or `HC_TERMINAL_ID`, `personad hook` reads `ORCA_PANE_KEY` (fallback `ORCA_AGENT_PANE`) and reports `orca:<tabId>:<leafId>`. node records these only on Orca-engine machines (herdr machines continue ignoring Orca panes). claude launched in Orca usually lacks Persona hooks (only Persona's own launches add them through `--settings`) | ✅ |
 | New sessions, mode / thinking-effort changes | Implements `host.Launcher`; `terminal.create` supports creation in registered worktrees or their subdirectories and attempts to register unregistered Git repositories automatically. A directory in no worktree (`~/.persona`, say) gets its terminal in the worktree Orca is showing (`isActive`), else the first local one, and the start `cd`s there: Orca's UI does not adopt a terminal made in a worktree it is not showing, which about 2 s later becomes `orphaned` with its `tabId` / `leafId` rewritten to `pty:<worktreeId>@@…`, the same handle and incarnation (#5547). The node keeps the pane key creation gave, and the host finds a terminal it made (a start's, or the one Orca opens in a new worktree) by its handle and incarnation: one Orca orphaned and re-keyed stays listed under that key, its processes and agent row looked up under both keys, so the start's typing, readiness wait, tab rename and closing still reach it; one the user moved to another tab is listed where it is now. `Run` accepts an orphaned terminal only when it is that re-keyed one; a terminal whose handle changed is not ours (#972). A start whose pane is gone for 6 looks in a row (3 s) fails saying so. A start's terminal is created with the start environment as `terminal.create`'s `env` (`PERSONA_AGENT=1` and the startup switches, `host.EnvLauncher`; an Orca that refuses the field gets the create again without it, #17036). `terminal.create`'s `cwd` is not honoured for this create (Orca 1.4.277), so the start `cd`s through its launch grant, and New Terminal / Open Terminal Here for a folder asks for the terminal with `command: "cd <folder>"` and `startupCommandDelivery: "shell-ready"` (Orca types it into that new shell once it is ready; no launch grant for a user's shell). Mode and effort: the mode by shift+tab; effort, speed and the model by their slash commands once the input box is free, empty or showing only Claude's grey suggestion, which the box probe tells from a draft ("The box probe (#17042)" below; [engines.md](engines.md), "Capabilities by engine") | ✅ |
 | Live terminal, colored screen reads | Only over paired encrypted WebSocket; hub falls back to screen reads ([plan-orca-support.md](../plans/plan-orca-support.md), "Streaming transport (#17048)": no-go until Orca adds a method) | ❌ |
-| Takeover dimensions (the phone's size while it drives) | `host.Fitter` (#19324, `node/agentexec/termhost/orcahost/fit.go`, `node/terminal_fit.go`): an app that drives the terminal and can do so by reading its screen (`fit`) gets it fitted with `terminal.resizeForClient {mode: "mobile-fit", cols, rows, clientId: "persona"}` (looked up afresh: the call takes no incarnation fence), once per drive, and `{mode: "restore"}` on every way the drive ends, the fit recorded in the node's directory meanwhile so a restarted node gives it back. Taken back at the computer (`terminal.restoreFit`: the tty's size or a desktop Orca's display mode changes) ends the drive and is not fitted again; Orca's phone app having it (`terminal.getDisplayMode` `isPhoneFitted`) is `attach_busy`; `terminal.getAutoRestoreFit` is only read (it never applies to a socket fit). `method_not_found` keeps the plain view ([terminal.md](terminal.md), "32. Orca terminals at the phone's size") | ✅ Android, the web on a touch device (#19343; a desktop browser and iOS read at the computer's size) |
+| Takeover dimensions (the phone's size while it drives) | `host.Fitter` (#19324, `node/agentexec/termhost/orcahost/fit.go`, `node/agentexec/termhost/fitmgr.go`): an app that drives the terminal and can do so by reading its screen (`fit`) gets it fitted with `terminal.resizeForClient {mode: "mobile-fit", cols, rows, clientId: "persona"}` (looked up afresh: the call takes no incarnation fence), once per drive, and `{mode: "restore"}` on every way the drive ends, the fit recorded in the node's directory meanwhile so a restarted node gives it back. Taken back at the computer (`terminal.restoreFit`: the tty's size or a desktop Orca's display mode changes) ends the drive and is not fitted again; Orca's phone app having it (`terminal.getDisplayMode` `isPhoneFitted`) is `attach_busy`; `terminal.getAutoRestoreFit` is only read (it never applies to a socket fit). `method_not_found` keeps the plain view ([terminal.md](terminal.md), "32. Orca terminals at the phone's size") | ✅ Android, the web on a touch device (#19343; a desktop browser and iOS read at the computer's size) |
 | Push changes | Not on the socket (all `*.subscribe` methods are streaming) | — |
 
 ### Findings
@@ -181,8 +182,10 @@ shows no change).
   parameter schema (`src/shared/rpc-contract`), returning and recording `invalid_argument` for invalid requests; tests verify none occur. And against a real Orca
   that is not the user's: the `orcaiso` tests start a headless Orca server with a temporary HOME, profile and port and drive start, send, keys, close, split,
   close tab, rename, worktree create / remove and a folder project's worktree made with Git (#13363) through the host
-  (and, given a Claude Code binary, the box probe and the send check that uses it), refusing any profile but the temporary one (`node/hostorca_iso_test.go`,
-  [testing.md](../operations/testing.md), "Isolated Orca runtime (#17058)").
+  (and, given a Claude Code binary, the box probe and the send check that uses it), and real bots, chat queues, rewind
+  with files and inline visuals through the bridge (`node/hostorca_iso_test.go`,
+  `node/agentexec/termhost/orcahost/*_iso_test.go`, [testing.md](../operations/testing.md), "Isolated Orca runtime (#17058)"),
+  refusing any profile but the temporary one.
   node's test package points `ORCA_USER_DATA_PATH` at a nonexistent directory, preventing every test from touching real Orca.
 
 ## Structured sessions (#2072)
@@ -217,8 +220,8 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - A workspace (`SpaceName`: the terminals' spaces, `panes.list`, the chats' rows and the closed chats) is called by its branch when it is a Git worktree, as before; the workspace catalog
     shows the title it has in Orca. A **folder workspace** (`worktree.ps` `workspaceKind: folder-workspace`) has the name it has in Orca (`displayName`) in all of them: a bot's home folder
     is `bot-2` when the bot's name has no Latin letters, while its workspace has the bot's name. When a read of `worktree.ps` fails, or Orca is not running, the workspace keeps the name it
-    had. A start still finds a folder's workspace by the folder, never by such a name. Pins, mutes and to-do links of a workspace are kept by its name, as everywhere, so one made while a
-    folder workspace was listed under its folder's name has to be made again.
+    had. A start still finds a folder's workspace by the folder, never by such a name. Pins, mutes and to-do links of a workspace are kept by its name, as everywhere; when a
+    workspace gets another name at its computer, the hub carries them over automatically unless the new name is shared with another workspace (#41280).
   - A chat (`ChatTitle`) has its own title, with one exception. Orca calls every bot's Home Chat "Home" (in whatever language it runs) and names every chat of a bot after the bot in
     `worktree.ps`, so neither tells several bots, or one bot's chats, apart (#38557). A bot's **open Home Chat is therefore listed under the bot's name**, and no other chat of the bot is: its
     side chats and runs have their own titles, an earlier Home Chat is "Home" again once the bot has another one, and a chat Orca has no title for is called by its agent, as on its tab.
@@ -242,9 +245,12 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
     page of every working chat at each refresh, of one at rest once it changed, at once after a change made here, every 400 ms while a working chat holds messages, and every 5
     seconds while one at rest does (a queue Orca paused). On Orca 1.4.322 a read takes 2.7 ms (95th percentile 8 ms) and a refresh with eight working chats 15 ms
     (`BenchmarkOrcaRefresh` counts the calls).
-  - A message leaves the list when the chat shows it, so it is never shown twice or nowhere. Orca's journal, the content of every chat but Claude's, has it the moment it leaves the
-    queue, also while the agent has not answered yet (its submission is still `pending`). Claude's transcript has one that starts a turn once Orca hands it over (`handedOverAt`), but
-    one given to the running turn only when Claude gets to it: until then it stays listed, and taking it back is refused (`queue_taken`).
+  - A message leaves the list when the chat shows it, so it is never shown twice or nowhere. Orca's journal, the content of every chat but Claude's, shows it once Orca hands it over
+    (`handedOverAt`; "An open chat" below), also while the agent has not answered yet (its submission is still `pending`). Claude's transcript then has one that starts a turn, but
+    one given to the running turn only when Claude gets to it. Until then it stays listed, and taking it back is refused (`queue_taken`). Where somebody has the chat open, the look
+    that sends the message to the apps reads the list as well, so both change together.
+    One case is left. The page read for the list has one row and names a message only while its row is the newest. When Orca holds one behind a turn that goes on writing (sent now in
+    Orca's own window, to an agent that takes none into its turn), it is neither listed nor in the chat until that turn ends.
   - Between two queued turns `worktree.ps` calls the chat done for 10 to 20 ms while the page already says `working` and names the next message's submission. The bridge goes by the
     page there, so nobody is told that the chat finished.
   - Editing (`session.queue.edit`) is `agentSession.queuedMessageMove`, as few as it takes, for the messages that change places, then `queuedMessageDelete` for those that leave: a
@@ -259,12 +265,12 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - A message sent with `steer` goes into the running turn where the agent takes one there (`steering: inject` in `agentSession.options`; it is sent with no `delivery`). Elsewhere,
     and on an Orca that does not say (before 1.4.290), the bridge stops the turn and the message starts the next. So does Send now, or Orca would hold the message until the turn
     ends. While a turn waits on the user's answer nothing is stopped: a steered message waits, and Orca refuses a Send now in its words.
-    Nor is anything stopped while the message before is on its way to the agent (Send now pressed twice, a steer right after a message at rest): the chat shows that one already, and
-    a stop would put it back in the queue, to show a second time, or, had it never waited, keep it from the agent for good. Such a message sent again answers `orca_unknown`.
+    Nor is anything stopped while the message before is on its way to the agent (Send now pressed twice, a steer right after a message at rest): a stop would put that one back in
+    the queue, or, had it never waited, keep it from the agent for good. Such a message sent again answers `orca_unknown`.
   - The queue's methods are there with `agent-session.queued-messages.v2`, moving one with `agent-session.queued-message-reorder.v1`; `steering` is named since 1.4.290. On an Orca
     without them messages wait as before, unlisted, and the rows take the actions away (`capabilities.queue_edit`, `queue_send_now`: false). So does a closed chat's row; its
     waiting messages are listed again once a message opens the chat.
-- **Controls** (#17046, `orcabridge_controls.go`; the bridge declares `caps.modes`, `model`, `rename`, `rewind` and `seen`):
+- **Controls** (#17046, `orcahost/bridge_controls.go`; the bridge declares `caps.modes`, `model`, `rename`, `rewind` and `seen`):
   - Permission mode, effort and model are `agentSession.setOption`, in that order: model, then the effort chosen with it, then the mode. Persona's `default` /
     `acceptEdits` / `auto` / `bypassPermissions` are Orca's `ask` / `accept-edits` / `auto` / `full-access`. **Plan** is not a permission mode in Orca but its
     interaction mode (`setOption interactionMode plan`, Orca 1.4.277): a row in it reads `permission_mode: plan`, and any other mode picked on it sets
@@ -305,7 +311,7 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
     The separate `agentSession.acknowledgeAttention` (`agent-session.attention-ack.v1`) acknowledges notifications
     through the observed journal cursor. Older pairs without a turn reference retain only that notification call.
   - A closed chat (above) takes none of these until a message opens it again.
-- **Starting a chat** (#17047, `orcabridge_start.go`; `caps.start`):
+- **Starting a chat** (#17047, `orcahost/bridge_start.go`; `caps.start`):
   - Launchers: one per provider Orca runs as a chat (its structured agents; on Orca 1.4.277 the ones `agentSession.agents` names) and found installed
     (`preflight.installedAgents`; both read at most once a minute), on an Orca whose `agent.launch` takes the chat surface (`agent.launch.surface.v1`):
     `orca-<provider>` (`orca-claude`, `orca-codex`…), display name "Orca chat · <provider>", pushed with `runtime.launchers` as they change. A provider
@@ -347,18 +353,56 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   show commands/files like hook cards), plan approvals to plan cards, and questions to question cards. Return answers with Orca option IDs and `expectedRevision`.
   Cards disappear from the phone if answered on the computer first. Every answer of a question goes: Orca 1.4.277 takes at most four in one reply and refuses more, which
   then counts as an answer not taken. An answer Orca did not take (refused, or its outcome unknown) is never dropped: while Orca still waits on the prompt it goes on the phone
-  again as a new card (its own id), a permission card with Orca's words on why in its `reason`.
+  again as a new card (its own id), a permission card with Orca's words on why in its `reason`. Since Orca 1.4.321, Orca refuses answers over the local socket; see "Requests only Orca takes the answer to" below.
 - **Errors**: the bridge's refusals keep their codes (`runtime_away`, `refused` and `session_gone` with `delivered: none`, `unknown` with `delivered: unknown`) and carry a
-  `reason` (`orca_away`, `orca_refused`, `orca_unknown`, `orca_session_gone`, `orca_closed`) the hub words in the request's language (`rpc-errors.<reason>`), Orca's own
+  `reason` (`orca_away`, `orca_refused`, `orca_unknown`, `orca_session_gone`, `orca_closed`, `orca_mode_in_orca`) the hub words in the request's language (`rpc-errors.<reason>`), Orca's own
   words as the detail.
 - **Write envelope**: every write carries `envelope {sessionId, clientOperationId, expectedRuntimeFence, payloadFingerprint}`.
   `clientOperationId` is `<13-digit-milliseconds>-<32-hex-digits>`; the same message (same `client_msg_id`) reuses it, so Orca returns the original result on resend, never sends twice.
   `payloadFingerprint` is SHA-256 of canonical JSON `{method, sessionId, fields}` (sorted keys, no spaces, escaping as JavaScript `JSON.stringify`).
   Approvals and questions use `agentSession.respondTo:approval` / `respondTo:question`. `expectedRuntimeFence` comes from `page.fence` in `history`
   (no longer compared since 1.4.246, but must be a positive integer). `refusal` with `ok:false` means nothing was done; `agent_session_operation_unknown` means completion is unknown.
-- **Socket has request/response methods only**: `agentSession.subscribe*` are streaming methods available only on paired WebSocket, so this uses polling.
+- **Socket has request/response methods only**: `agentSession.subscribe*` are streaming methods available only on paired WebSocket, so this uses polling ("An open chat" below).
 - **Live checks** (2026-11-05, Orca 1.4.246, newly created test sessions closed afterward): `setOption`, `send` (same operation ID resend does not send twice),
   Bash approval card content and deny (file not created), answering an already answered approval, `cancel` (working → stopped), and `close` all matched the behavior above.
+
+### Requests only Orca takes the answer to
+
+Since Orca 1.4.321, `agentSession.respondToApproval`, `agentSession.respondToQuestion`, and `agentSession.setOption`
+with `permissionMode` refuse every caller except Orca's own desktop and mobile apps (`invalid_argument`, "Only a person
+using Orca…"). The local socket counts as an agent; Orca 1.4.319 and older have no such check. Sending, stopping
+(`agentSession.cancel`), `setOption` for `model`, `effort`, and `interactionMode` (plan), queue edits, rewind, close,
+and reveal stay open. Persona never presents itself as Orca's desktop app or a paired device, and never answers a
+request by stopping the turn and sending text (#41220; code: `server/internal/node/agentexec/termhost/orcahost/answers.go`,
+`server/internal/orcart/session.go`).
+
+- **Detection per runtime.** Orca checks the caller right after schema validation and before looking up the session.
+  Once per `runtimeId` (whenever open chats exist), the bridge calls `orcart.Client.TakesAnswers` — an
+  `agentSession.respondToApproval` naming a nonexistent session (`orcart.NoSession`) that changes nothing in any
+  version — and remembers the result for that `runtimeId`. A real answer or mode change refused with `orcart.PersonOnly`
+  teaches the bridge the same. When Orca restarts or updates (`runtimeId` changes), the bridge asks again; older
+  versions keep answering from Persona unchanged.
+- **One card to read.** When Orca takes answers only in its own apps, each pending prompt becomes one read-only card
+  (`terminal_only: true`, `answer_in: "orca"`) under a dedicated card-id namespace (`orcaPromptCardID`) so a version
+  change across a node restart never reattaches a card to read onto an earlier answerable card. Installed apps lock the
+  whole card (including the question pager), so a prompt with several questions is sent as one question text listing
+  every numbered question and its choices. The card waits up to 24 hours (`runtimeextras.ReadCardWait`), and the node's
+  `resident.CardTimes` keeps creation times for 25 hours so a card to read survives hub and node restarts as one card
+  with no second notification. It is withdrawn as soon as the request disappears in Orca (answered or cancelled there),
+  and never loops on refusal or immediate dismissal (at most `orcaReadTries` attempts).
+- **Owner-only, no answer buttons, row locked.** The manager keeps `AnsweredElsewhere` cards with the owner (never
+  routed or delegated), refuses `POST /api/v1/interactions/{id}/resolve` with `409 terminal_only` and the localized
+  Orca message (`card-answer_in.orca`), omits secondary actions in `card` and one-tap options (`OneTapQuestion`), omits
+  Live Activity and push action buttons (`INTERACTION_INPUT`, `card-answer_in.orca_push`), sends read-only text to
+  channels and Feishu, and sets `capabilities.approve: false` on the chat's row while every pending card is to read so
+  installed apps lock it too (`fleetinventory.CardsToRead`). The chat still counts once as waiting for the owner on the
+  Agents list (even after it was opened or marked read), on a bot's row (`status: "needs_you"`), and in the Inbox, and
+  all three clear once answered in Orca.
+- **Permission modes.** `orcaControls` narrows `capabilities.permission_modes` (for Claude chats too) to the mode the
+  chat already runs in plus `plan`; `setModes` refuses another permission mode with `orca_mode_in_orca` before changing
+  model or effort, while `plan`, `model`, `effort`, sending, and Stop stay available.
+- **Live checks.** Verified against isolated Orca 1.4.322 and 1.4.319 with the ACP stand-in agent
+  (`TestOrcaIsolatedChatAnswers` in `server/internal/node/agentexec/termhost/orcahost/answers_iso_test.go`).
 
 ### What Orca writes around a message (#41190)
 
@@ -391,7 +435,7 @@ such an end for no finished turn: the row is unread only when the earlier answer
 receipt and judgment as they were (`docs/protocol/agent-states.md`, "Seen"). A marker beside real words is dropped and the words are the answer. So it is beside a page the
 agent shows (below), and a page alone is an answer too.
 
-What is read from Orca's journal (below) is not read this way yet.
+A chat whose content is Orca's journal (below) follows the same rules: `rowInput` combines Orca's row metadata with `transcript.ReadOrcaInput`, quiet replies become `codex_heartbeat_quiet` items, and the bridge reads a chat's quiet end off the journal once per finished turn (`journal_end.go`).
 
 ### What a journal's rows become (#41189)
 
@@ -399,7 +443,7 @@ What is read from Orca's journal (below) is not read this way yet.
 `server/internal/node/agentexec/termhost/orcahost`. The shapes were read from live chats of 1.4.322 and are the same in the bundles since 1.4.277. A field whose shape is new reads as empty.
 
 - **Pages** (`bridge_items.go`). A row's `sequence` is the journal event that first wrote it. Writing the row again (a call that ends, a reply that grows) is a later event and does not
-  move it. So an item is `<seq>#<index>` in its row's place, a call `n` and its result `n+1`, and `history` is the journal's epoch (`orca:<epoch>`), which a rewind or a cleared context changes.
+  move it; only the row of a message somebody sends moves, once ("An open chat" below). So an item is `<seq>#<index>` in its row's place, a call `n` and its result `n+1`, and `history` is the journal's epoch (`orca:<epoch>.items2`, versioned so apps reload pages held from before envelopes and quiet ends were read), which a rewind or a cleared context changes.
   - Back: `turns` goes back to whole questions, at most 2,000 rows; `limit` counts items. A page never starts inside a row, nor between a change and the call that made it,
     however long ago that began.
     The newest page may end on a thought Orca has only begun to write. It stays out of the fold (`transcript.FoldWorkLatest`): it comes again as it grows, and an app takes a fold away
@@ -430,13 +474,46 @@ What is read from Orca's journal (below) is not read this way yet.
   run that could not start, memory updated, another agent or model, a request sent, work handed to an agent, a compaction, an interruption, and a part of the chat Orca cannot show. The node writes them
   from the `node-orca` catalog in Chinese and the hub words them in the reader's language (`hub/transcripttext`). Warnings and errors stay in Orca's words. Everything else is bookkeeping
   and makes no item: turns, what Orca told a bot, a tidy-up, an offer to connect an app, an item's comments and links.
-- **Who wrote a user row** (`journal_writers.go`). Orca marks a row nobody typed: `origin` and `automationRun` (a scheduled task: `source` with its name), `from` (another agent: `from` with its
-  name), `asker` (someone in a chat app). Only an unmarked row and the owner's own words from a chat app are the owner's. A mark nobody knows is not the owner's either, because words taken for the owner's
-  can settle a decision. A compaction Orca ran on its own is not a message. `typedBy` is no such mark: Orca records what Persona sends as typed by an agent (`by: "agent"`, any caller of the local
-  socket), and `own: false` only says that the device is signed in to another Orca account than this computer, which is often the owner's own.
+- **Who wrote a user row** (`journal_writers.go`). `rowInput` combines Orca's row marks with `transcript.ReadOrcaInput` on the text, taking Orca's envelopes and front context off (a line holding only context makes no item). Orca marks a row nobody typed: `origin` and `automationRun` (a scheduled task: `source` with its name), `from` (another agent: `from` with its name), `asker` (someone in a chat app). Either side is enough to rule out the owner: a row is the owner's only when both the row marks and the text leave it so, because words taken for the owner's can settle a decision. When both name someone else, a schedule or specific sender on the row wins, while a row that only says "not the owner" gives way to a more specific sender or source in the text. A compaction Orca ran on its own is not a message. `typedBy` is no such mark: Orca records what Persona sends as typed by an agent (`by: "agent"`, any caller of the local socket), and `own: false` only says that the device is signed in to another Orca account than this computer, which is often the owner's own.
+- **Quiet ends** (`journal_end.go`). A reply whose text blocks hold only `NO_REPLY` (with no pictures or inline pages) becomes a `codex_heartbeat_quiet` item, and the marker beside words or inline pages is dropped (`replyWords`, `itemWriter.reply`). For a chat at rest without a local Claude transcript, `Bridge.putEnd` reads back from the journal's end (20 rows first, up to 2,000) once per finished turn, cached by the row's `updatedAt` (retried after `orcaHeadRetry` on failure). A turn's last words decide: words on the way in a quiet turn do not stand, `reply-boundary` starts a new reply within a turn, and a turn that ended without a word is not quiet unless it was a command (such as Orca's idle compaction) or has only begun. On a quiet end, the row carries `quiet_end`, `said_at`, `last_text` (what the agent said or showed last outside quiet turns) and `asks` / `asks_read` (empty when the owner wrote since).
 - A row with `agentId` is a subagent's own and is left out. Pictures (`image-ref`) are not shown yet.
 - The fake runtime answers from `orcarttest.Journal`, which keeps these rules. Tool calls as blocks of a message, an older form, are still read; Codex's `request_user_input_async` is one, and is left out because
   the text beside it says the question.
+
+### An open chat (#41424)
+
+While somebody has a chat open whose content is the journal, the hub watches it (`session.watch`) and the bridge pushes what happens in it (`session.items`, `bridge_follow.go`). A chat whose content the node reads from a
+Claude transcript is the node's to follow (`transcript: true`). The local socket has no pushes, so the bridge looks at the journal's end: one `agentSession.history` call (`tail`, one row). Only when that moved does it read
+what is new, with the same `after_seq` page an app gets that asks. So an open chat shows what opening it again shows.
+
+- **How often** (one call each time; 4 to 10 ms on a live Orca with 29 chats and journals of up to 32,000 events):
+
+  | The chat | Looked at | Calls to Orca in a minute |
+  | --- | --- | --- |
+  | something happened in the last 10 seconds, or Persona just wrote to it | every 0.4 s | 150, and one or two for each thing that is new |
+  | works and says nothing (a long command) | every second | 60 |
+  | at rest, or waiting for a person's answer | every 5 s | 12 |
+  | closed, not listed, or open nowhere | not at all | 0 |
+
+  It is also looked at once right after Persona wrote to it (a message, a stop, an answer to a card), and when its row in `worktree.ps` changed (a turn began at the computer), which the bridge reads every 1.5 s anyway.
+- **How fast.** On an isolated Orca with a stand-in agent, a hub and a browser, a turn with several steps was on the page 0.24 s after the agent wrote it (median; 0.41 s at worst). Before, it came with the apps' own
+  safety net: 6.1 s (9.8 s at worst), and the page said that it was not live.
+- **Every push goes on from the one before** (`from_seq` is the last `to_seq`). One without items says that the apps have the chat up to there: a turn's bookkeeping, or rows Orca wrote again without a change. Those are
+  not sent twice. What was missed comes in at most eight pages; the apps ask for the rest.
+- **Where a watch begins.** At the journal's end as it is before the watch is answered, since an app asks for what is before that right after. When the hub or the node was away, the watch goes on from the place the hub
+  names, with the exchanges around that place whole: an app that has some of their steps in a fold gives up the fold for the steps. When everybody had left the chat, whoever opens it now reads it, and nothing is
+  repeated. A place in another history (rewound, cleared) gets one empty push with the new `history`: the apps read the chat anew.
+- **An app that opens a chat others have open** reads its newest page after the others were told what it holds. Else the step that ended last would be pushed after the page, into a fold.
+- **A message somebody sends moves.** Orca writes its row at the event of the send, and gives it a new `sequence` when the agent gets it: about 15 ms later while the agent runs, seconds later when it has to start. An
+  end without that (stopped first, the agent failed to start, Orca restarted) gives it its place as well. An item is known by its place, so a page leaves the row out until then (`orcart/held.go`, from the page's
+  `submissions`). Until then the app that sent the message shows its own copy, and one that waited in the chat's queue stays in the row's list. A stop puts such a one back in the queue
+  (`rejected`, with its `queuedMessageId`) and leaves its row behind; it gets another when it goes again, so no page has the first.
+- **A read can fail for a moment** while a chat goes on (`agent_session_journal_unreadable`). The client makes a read once more after 0.1 s, a write never.
+- **What a row does not show any more is taken back.** The journal has the first piece of a reply while the model writes it, so the line that asks for a page (`::orca-visual`, "Inline visuals" below) can be there by half, as
+  words. Once it is whole the row has the page and no words. A catch-up and a push then bring the words' item without a text and `withdrawn`, which every app leaves out (`docs/protocol/protocol.md` "Withdrawn messages");
+  a page read anew does not have it.
+- **What stays as it is.** The words of a reply while the model writes them: the journal has its first piece, then nothing until it is finished. A row Orca takes out of a journal again (`removedItemIds`; seen for a
+  stop's own note and in Claude chats), and the note that background work ended when that goes on after all, stay in an open chat until it is read again.
 
 ## Inline visuals (#41194)
 
@@ -477,7 +554,7 @@ The bot list shows only explicit manager-owned registrations in **Agents → Bot
 
 Each registration is an independent `agents.Source`. The manager resolves the bound computer and uses `Machine.call`; the node alone calls Orca through `orcart.Client`. The internal `agentbot.describe`, `agentbot.history` and `agentbot.send` RPCs require an exact, unambiguous local structured-session binding. Missing, stale or duplicate bindings fail closed rather than falling back to a default bot or another session. Existing `/api/v1/agents...` routes, `agents.read` / `agents.control`, full / answer device rules, outbox, invalidation and polling are unchanged.
 
-History comes from `agentSession.history`: stable `itemId`, `sequence`, `observedAt` and message `role` / `blocks`, with `page.window.nextCursor {epoch, sequence}` encoded as the existing API's opaque older-page cursor. `rankTimeMs` is the bound row's update time or the newest history message, whichever is later. Assistant replies are read from this history, never synthesized from a send receipt; acceptance does not mean completion. A page has the owner's and the bot's words (#41189). The bot's work between two of them is one `tool-call` block, which the apps keep closed: `name` says which tools, as the apps know them, and how often, `status` and `summary` are the last step's, `input` lists what each was about. It follows the bot's words it came after, or is a message of its own after the owner's. Thinking, Orca's own notes, a subagent's rows and what a schedule or another agent wrote to the bot stay in the chat itself. A page goes back to something said, and to the call of a change, at most five reads.
+History comes from `agentSession.history`: stable `itemId`, `sequence`, `observedAt` and message `role` / `blocks`, with `page.window.nextCursor {epoch, sequence}` encoded as the existing API's opaque older-page cursor. `rankTimeMs` is the bound row's update time or the newest history message, whichever is later. Assistant replies are read from this history, never synthesized from a send receipt; acceptance does not mean completion. A page has the owner's words (without Orca's envelopes) and the bot's words (without `NO_REPLY` markers, leaving out quiet replies, #41189). The bot's work between two of them is one `tool-call` block, which the apps keep closed: `name` says which tools, as the apps know them, and how often, `status` and `summary` are the last step's, `input` lists what each was about. It follows the bot's words it came after, or is a message of its own after the owner's. Thinking, Orca's own notes, a subagent's rows and what a schedule or another agent wrote to the bot stay in the chat itself. A page goes back to something said, and to the call of a change, at most five reads.
 
 For writes, the manager persists only idempotency metadata (endpoint binding, SHA-256 of the exact text, operation ID and creation time), not message text or a transcript. It does so before calling the node, and passes that operation ID as Orca's `clientOperationId`; `agentSession.send` computes the exact payload fingerprint. The same client ID and payload therefore replay after a manager/node restart, while a changed payload or binding conflicts before another write. `retryUnknown` is never set and unknown outcomes never auto-repost. A retry is always the user's explicit retry with the same client ID. The book keeps the newest 2,000 operations (four times the outbox's 500), so a client ID outlives its outbox row; only a retry after that many newer sends would get a fresh operation ID.
 

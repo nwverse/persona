@@ -11,6 +11,7 @@ package panebind_test
 // and RPC suites stay in the node root package.
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -282,4 +283,50 @@ func TestAgyPresenceProbeBrain(t *testing.T) {
 	if got := panebind.BrainState(panebind.LockUnknown, lock, nil, false); got != panebind.LockUnknown {
 		t.Fatalf("unknown lock, processes unreadable: %v", got)
 	}
+}
+
+func TestPresenceForPaneAndCachedBrainOpen(t *testing.T) {
+	t.Run("presence_for_pane_disambiguation", func(t *testing.T) {
+		presence := map[int]string{101: migPbTestID, 102: migPbTestID, 103: migPbOtherTestID, 104: "not-a-uuid"}
+		lookup := func(_ context.Context, pid int) string { return presence[pid] }
+
+		if got := panebind.PresenceForPane(t.Context(), func(context.Context) ([]int, error) {
+			return []int{0, 104, 101, 102}, nil
+		}, lookup); got != migPbTestID {
+			t.Fatalf("single conversation across duplicate PIDs = %q, want %q", got, migPbTestID)
+		}
+		if got := panebind.PresenceForPane(t.Context(), func(context.Context) ([]int, error) {
+			return []int{101, 103}, nil
+		}, lookup); got != "" {
+			t.Fatalf("ambiguous foreground PIDs = %q, want empty", got)
+		}
+		if got := panebind.PresenceForPane(t.Context(), func(context.Context) ([]int, error) {
+			return nil, nil
+		}, lookup); got != "" {
+			t.Fatalf("empty PIDs = %q, want empty", got)
+		}
+	})
+
+	t.Run("cached_brain_open_reuses_until_invalidated", func(t *testing.T) {
+		panebind.InvalidateBrainCache()
+		t.Cleanup(panebind.InvalidateBrainCache)
+		calls := 0
+		probe := func(context.Context) (map[string][]int, bool) {
+			calls++
+			return map[string][]int{migPbTestID: {calls}}, true
+		}
+		first, ok := panebind.CachedBrainOpen(probe)
+		if !ok || len(first[migPbTestID]) != 1 || first[migPbTestID][0] != 1 {
+			t.Fatalf("first CachedBrainOpen = %v, %v", first, ok)
+		}
+		second, ok := panebind.CachedBrainOpen(probe)
+		if !ok || calls != 1 || second[migPbTestID][0] != 1 {
+			t.Fatalf("cached read missed: calls=%d second=%v ok=%v", calls, second, ok)
+		}
+		panebind.InvalidateBrainCache()
+		third, ok := panebind.CachedBrainOpen(probe)
+		if !ok || calls != 2 || third[migPbTestID][0] != 2 {
+			t.Fatalf("invalidated read did not refresh: calls=%d third=%v ok=%v", calls, third, ok)
+		}
+	})
 }

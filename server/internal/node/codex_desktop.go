@@ -606,7 +606,6 @@ func init() {
 	codexdesktop.ProcessExecPath = processExecPath
 	codexdesktop.PrepareDesktopChild = prepareDesktopChild
 	codexdesktop.KillGroupOnCancel = killGroupOnCancel
-	codexdesktop.CodexStartProgram = codexStartProgram
 	codexdesktop.AgentExecutableOnDisk = agentExecutableOnDisk
 	codexdesktop.DesktopSeedEnv = desktopSeedEnv
 	codexdesktop.WithoutGoneRollout = func(src codexdesktop.Source, pass *codexdesktop.CodexListPass) codexdesktop.Source {

@@ -33,7 +33,6 @@ func TestAgySwarmWorkersKeepTheirCoordinatorAtWork(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			n, herdr, home := herdrNode(t)
 			t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
-			withAgyLockSweep(t, c.lock, nil)
 			withAgyPresenceHooks(t, func(string) agyLockState { return c.lock }, nil)
 			agyTestFile(t, n.agyDataRoot(), agyTestID, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"Start"}`+"\n")
 			row := map[bool]string{true: agyTestRow, false: "agy-" + agyTestID}[c.status == ""]
