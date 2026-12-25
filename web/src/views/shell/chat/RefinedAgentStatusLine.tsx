@@ -263,8 +263,10 @@ export function RefinedAgentStatusLine({
   items,
   stretch,
   lines,
+  hasUnloadedHistory,
   onCompact,
   compactBlocked,
+  compactBusy,
   onJumpToItem,
   hasAction,
   noContext = false,
@@ -368,10 +370,12 @@ export function RefinedAgentStatusLine({
       variant={meterVariant(variants["core/composer.context-meter"])}
       session={session}
       items={items}
+      hasUnloadedHistory={hasUnloadedHistory}
       assistant={isAssistant}
       refined
       onCompact={onCompact}
       compactBlocked={compactBlocked}
+      compactBusy={compactBusy}
       onJumpToItem={onJumpToItem}
     />
   ) : null;

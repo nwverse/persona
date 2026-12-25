@@ -120,9 +120,11 @@ export interface ContextMeterPopoverProps {
   anchor: RefObject<HTMLElement | null>;
   session: Session;
   items?: readonly Item[];
+  hasUnloadedHistory?: boolean;
   assistant?: boolean;
   onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
   compactBlocked?: boolean;
+  compactBusy?: boolean;
   onJumpToItem?: (id: string) => void;
   onClose: () => void;
 }
@@ -138,9 +140,11 @@ export interface ContextMeterProps {
   /** Rendered directly inside `@container/composer`: degrades to a compact ring at narrow widths. */
   inComposer?: boolean;
   items?: readonly Item[];
+  hasUnloadedHistory?: boolean;
   assistant?: boolean;
   onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
   compactBlocked?: boolean;
+  compactBusy?: boolean;
   onJumpToItem?: (id: string) => void;
   /** Controlled popover open state; omitted uses internal toggle state. */
   open?: boolean;
@@ -162,9 +166,11 @@ export function ContextMeter({
   refined = false,
   inComposer = false,
   items,
+  hasUnloadedHistory,
   assistant,
   onCompact,
   compactBlocked,
+  compactBusy,
   onJumpToItem,
   open: controlledOpen,
   onOpenChange,
@@ -288,9 +294,11 @@ export function ContextMeter({
           anchor: buttonRef,
           session,
           items,
+          hasUnloadedHistory,
           assistant,
           onCompact,
           compactBlocked,
+          compactBusy,
           onJumpToItem,
           onClose: close,
         })
@@ -300,9 +308,11 @@ export function ContextMeter({
             anchor={buttonRef}
             session={session}
             items={items}
+            hasUnloadedHistory={hasUnloadedHistory}
             assistant={assistant}
             onCompact={onCompact}
             compactBlocked={compactBlocked}
+            compactBusy={compactBusy}
             onJumpToItem={onJumpToItem}
             onClose={close}
           />

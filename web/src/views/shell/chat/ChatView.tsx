@@ -5341,6 +5341,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const compactBlocked = isAssistant
     ? Boolean(gate.blocked || readOnlySession || archivedHere || session?.archived || session?.unlisted || !sessionCan(session, "send"))
     : agentCompactBlocked;
+  const compactBusy = Boolean(working || outgoing > 0);
   const childReadOnly = !footerTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && childChat;
   const showComposerControls = !readOnlySession && !readOnlyContinue && !childReadOnly;
   // Move the same controls out of the hidden editor, not the draft or the queue. Respect More, hidden and bottom-bar placements.
@@ -5350,7 +5351,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const statusProps = !readOnlyTakeover && session ? {
     session, assistant: isAssistant, items: earlier.liveItems, stretch: earlier.host,
     lines: displayItems === earlier.liveItems ? allLines : undefined,
-    onJumpToItem: jumpToTopicItem, compactBlocked,
+    hasUnloadedHistory: Boolean(earlier.hasMore || earlier.stretches.length > 0),
+    onJumpToItem: jumpToTopicItem, compactBlocked, compactBusy,
     onCompact: isAssistant || readOnlySession || archivedHere || session.archived || session.deleted ? undefined : compactSession,
     showSource: !readOnlyContinue,
     noContext: plain,
