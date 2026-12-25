@@ -16,6 +16,21 @@ func VisitorRuntime(ctx context.Context) string {
 	return runtime
 }
 
+// VisitorRefused is why a runtime is not asked for ctx's start or message (visitor: it is a visitor's), nil when it is.
+// isolated: the runtime isolates visitors; must: it runs them in no other way. A visitor's new start names the runtime it is
+// for (WithVisitorRuntime, WithVisitorBinding). One that does not is for a program of the computer's own, and no runtime runs
+// it. unnamed: it need not, as a session that is there, or Pi's companion, which is asked by its launcher's name and has
+// checks of its own.
+func VisitorRefused(ctx context.Context, visitor, isolated, must, unnamed bool) error {
+	switch {
+	case !isolated && (VisitorBinding(ctx) != "" || visitor && must):
+		return ErrVisitorMismatch
+	case visitor && !unnamed && VisitorRuntime(ctx) == "" && VisitorBinding(ctx) == "":
+		return ErrVisitorUnnamed
+	}
+	return nil
+}
+
 // VisitorElsewhere says whether a visitor's start sent for one runtime would go to runtime, which is another ("" none).
 func VisitorElsewhere(ctx context.Context, runtime string) bool {
 	want := VisitorRuntime(ctx)

@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/quotaroute"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -53,6 +54,9 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 		workload = quotaroute.WorkloadInteractiveMain
 	}
 	ctx = models.WithGuardrailWorkload(ctx, workload)
+	if !manual {
+		ctx = safetyrefusal.Automatic(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute+policy.wait)
 	defer cancel()
 	loc := c.host.Location(ctx)
@@ -309,7 +313,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				// Offline/no-device and capability-gate errors are pre-dispatch; gone is a resume-only preflight refusal.
 				// A lost RPC answer or closed link says nothing about whether the turn already started.
 				unsent = TaskSourceDefinitelyUnsent(err, t.SessionID)
-				if err != nil && !manual && dispatch.busyDeferrable && scheduledrun.IsBusyRefusal(err) {
+				if !manual && dispatch.defers(err) {
 					// Confirmed undelivered busy/retirement refusal (including a legacy node's bare sentinel):
 					// release the durable dispatch claim and defer with backoff instead of failing the follow-up.
 					dispatch.markBusy(err, m.ID, t.SessionID)
@@ -430,7 +434,7 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 				startRun(&m)
 				return taskAttemptResult{sess: proto.Session{MachineID: t.RunMachineID, SessionID: t.RunSessionID}, handled: true}
 			}
-			if err != nil && !manual && dispatch.busyDeferrable && scheduledrun.IsBusyRefusal(err) {
+			if !manual && dispatch.defers(err) {
 				// TOCTOU between the SessionBusy cache check and the resume: the runner was retiring or the slot
 				// collided. Defer durably like the source branch instead of reporting RunFailed.
 				dispatch.markBusy(err, m.ID, t.RunSessionID)

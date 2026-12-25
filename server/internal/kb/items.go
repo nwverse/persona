@@ -570,6 +570,9 @@ func (e *Engine) SearchFilteredContextOutcome(ctx context.Context, query string,
 		}
 	}()
 	stats := newSearchRunStats()
+	if skipPath != nil {
+		stats.redactForVisibility()
+	}
 	ctx = contextWithSearchStats(ctx, stats)
 	release, err := e.beginSearch(ctx)
 	if err != nil {
@@ -738,6 +741,9 @@ func (e *Engine) SearchKindFilteredContextOutcome(ctx context.Context, query, ki
 		return nil, kbwire.SearchStopComplete, kbwire.SearchCauseNone, nil
 	}
 	stats := newSearchRunStats()
+	if skipPath != nil {
+		stats.redactForVisibility()
+	}
 	ctx = contextWithSearchStats(ctx, stats)
 	release, err := e.beginSearch(ctx)
 	if err != nil {
@@ -896,18 +902,23 @@ func (s *searcher) stopped() bool {
 func (s *searcher) scanAll(l []*dirEnt, keep ...func(*dirEnt) bool) {
 	scanStart := time.Now()
 	defer s.stats.scanDone(scanStart)
-	want := func(d *dirEnt) bool {
+	cheap := func(d *dirEnt) bool {
+		return len(keep) == 0 || keep[0](d)
+	}
+	// allow runs the expensive entity visibility and meeting-fold predicates. With an index it is called only after
+	// the file survived the index check, so a proven negative never causes a full entity read.
+	allow := func(d *dirEnt) bool {
 		if s.skipPath != nil && s.skipPath(d.rel) || s.folded(d.rel) {
 			return false
 		}
-		return len(keep) == 0 || keep[0](d)
+		return true
 	}
 	if s.filter == nil {
 		for _, d := range l {
 			if s.full() || s.stopped() {
 				return
 			}
-			if want(d) {
+			if cheap(d) && allow(d) {
 				s.scan(d.fullPath(s.e.Store.Dir))
 			}
 		}
@@ -924,19 +935,32 @@ func (s *searcher) scanAll(l []*dirEnt, keep ...func(*dirEnt) bool) {
 				return
 			}
 			d := part[i]
-			if !want(d) {
+			if !cheap(d) {
 				return
 			}
 			paths[i] = d.fullPath(s.e.Store.Dir)
 			if recordingViewFile(d.rel) {
+				if !allow(d) {
+					paths[i] = ""
+				}
 				return // not read from disk (searchText): the index does not have it
 			}
 			// A file that is gone is left to scan, which finds it so.
 			st := statFile(paths[i])
-			s.stats.noteStat()
+			if !s.stats.visibilityRedacted() {
+				s.stats.noteStat()
+			}
 			if st.ok && s.filter.skip(d.rel, st) {
 				s.stats.noteIndexExcluded()
 				paths[i] = ""
+				return
+			}
+			if !allow(d) {
+				paths[i] = ""
+				return
+			}
+			if s.stats.visibilityRedacted() {
+				s.stats.noteStat()
 			}
 		})
 		for _, path := range paths {
@@ -960,7 +984,7 @@ func (s *searcher) scan(p string) {
 		return
 	}
 	readStart := time.Now()
-	t, _, ok := s.e.searchText(p, s.gen, s.recording)
+	t, _, ok := s.e.searchTextObserved(p, s.gen, s.recording, s.stats)
 	s.stats.readDone(readStart, ok)
 	if !ok || !hasAll(t.lower, s.ws) {
 		return

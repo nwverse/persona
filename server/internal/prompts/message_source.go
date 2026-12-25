@@ -103,7 +103,8 @@ func ProtectUserMessage(text string) string {
 		return text
 	}
 	_, metadata := sourceMetadata(text)
-	if metadata || ParseRelaySource(text) != nil || ParseInjected(text) != nil {
+	if metadata || ParseRelaySource(text) != nil || ParseInjected(text) != nil ||
+		AutomatedDeliverySource(text) != nil {
 		return messageSourceText(text, struct {
 			Author string `json:"author"`
 		}{"user"})
@@ -215,6 +216,18 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 	if source := proto.SourceFromInjected(it.Injected); source != nil {
 		return source
 	}
+	// Manager sends carry a client_msg_id and may predate the persisted source block; the
+	// fixed system headers identify them, while an author=user paste stays exempt.
+	if source := AutomatedDeliverySource(it.Text); source != nil {
+		return source
+	}
+	// Wait wakes keep a stable hub-assigned client_msg_id even when their text is localized
+	// (deploy_skipped wakes have no English header in older builds). An owner-pasted block keeps
+	// its author=user sentinel and stays owner-authored.
+	if !UserAuthoredContext(it.Text) && it.Role == "user" && it.Kind == proto.KindText &&
+		strings.HasPrefix(it.ClientMsgID, WaitWakeClientIDPrefix) {
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Wait until"}
+	}
 	if !inferText {
 		return nil
 	}
@@ -243,4 +256,39 @@ func DeliveredSource(text string) *proto.MessageSource {
 func UserAuthoredContext(text string) bool {
 	source, found := sourceMetadata(text)
 	return found && source == nil
+}
+
+// WaitWakeClientIDPrefix is the client_msg_id prefix every wait-until wake keeps
+// (taskapp.AgentWaitMessageID): it survives localization of the wake text.
+const WaitWakeClientIDPrefix = "wait-until:"
+
+// AutomatedDeliverySource recognizes the hub's own notices delivered into a task Agent's
+// conversation when the send predates a MessageSource block (older manager builds, queued
+// retries, wait-until and PR-event wakes, forwarded Inbox events). It is a compatibility
+// fallback for the manager send path; a message the owner's own app pasted carries the
+// author=user sentinel and stays owner-authored. The title distinguishes the notice while the
+// kind stays SourceNotice, matching the Inbox processing source.
+func AutomatedDeliverySource(text string) *proto.MessageSource {
+	if UserAuthoredContext(text) {
+		return nil
+	}
+	head := strings.TrimSpace(text)
+	switch {
+	case strings.HasPrefix(head, "<persona-untrusted-inbox-event>"):
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Inbox"}
+	case strings.HasPrefix(head, "[Persona wait_until — automated hub notification, not a user instruction]"):
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Wait until"}
+	case strings.HasPrefix(head, "[Persona PR Event — automated hub notification, not a user instruction]"):
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "PR event"}
+	// Older deploy_skipped wakes were localized without the English header; match the three
+	// shipped locales by their fixed first sentence. i18n-ignore: these are hub-rendered data.
+	case strings.HasPrefix(head, "Local deployment skipped the commit you were waiting for."):
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Wait until"}
+	case strings.HasPrefix(head, "本机部署跳过了你在等的提交。"):
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Wait until"}
+	case strings.HasPrefix(head, "待機していたコミットがローカルデプロイでスキップされました。"):
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Wait until"}
+	default:
+		return nil
+	}
 }

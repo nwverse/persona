@@ -26,8 +26,15 @@ const FeedNotice = "notice"
 
 // FeedNoticeBody is a notice's body.
 type FeedNoticeBody struct {
+	// Cause is NoticeCauseRestart on the notice of a turn a restart cut off, so a client does not
+	// explain the missing reply a second time.
+	Cause string `json:"cause,omitempty"`
+
 	Text string `json:"text"`
 }
+
+// NoticeCauseRestart is FeedNoticeBody.Cause for a turn interrupted by a restart.
+const NoticeCauseRestart = "restart"
 
 // FeedReportBody is the payload of a supervisor's task report.
 type FeedReportBody struct {

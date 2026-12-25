@@ -38,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
@@ -868,7 +869,7 @@ func (n *Node) prepareAgentFiles() {
 
 // Serve runs the manager protocol for one session using injected local services.
 func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *localServices) error {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(tuisubmit.WithInputReportWake(ctx))
 	defer cancel()
 	n.serveCtx = ctx
 	defer n.releaseReadonlyReports() // standalone ends grants; resident shares them through carry
@@ -1042,6 +1043,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 		n.noteVisitorProcesses() // of what the runtimes listed before
 		if ok {
 			close(n.stateReady)
+			go n.recoverTUIInputsAfterConfig(ctx)
 		} else {
 			close(n.stateMissed)
 		}
@@ -1052,9 +1054,11 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 			n.noteVisitorProcesses()
 			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
+			go n.recoverTUIInputsAfterConfig(ctx)
 		}
 	}()
 	go n.retryWorkerReports(ctx)
+	go n.retryTUIInputReports(ctx)
 	if n.spool != nil {
 		n.replayed = make(chan struct{})
 		go func() {
@@ -1564,7 +1568,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 
 		// Interactive: assistant.send, session.send and assistant.warm run Claude as interactive Claude Code
 		// (assistant_tui.go).
-		Interactive bool `json:"claude_interactive"`
+		Interactive       bool `json:"claude_interactive"`
+		RecoverOwnerInput bool `json:"recover_owner_input"`
 		// TUISubmitConfirm is the manager's tui_submit_confirm value for the interactive bridge.
 		TUISubmitConfirm *bool `json:"tui_submit_confirm"`
 
@@ -3446,6 +3451,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					msgCtx := ctx
 					if !syntheticSegment {
 						msgCtx = withClientMsgID(msgCtx, opts.ClientMsgID)
+						if p.RecoverOwnerInput && p.MessageSource == nil && opts.OnceID == "" {
+							msgCtx = context.WithValue(msgCtx, tuiOwnerInputKey{}, opts.ClientMsgID)
+						}
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into assistantSend.
 					msgCtx = compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull)
@@ -4581,6 +4589,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if n.isAssistantSession(p.SessionID) {
 			defer n.execution().Writes().Take(p.SessionID)()
+			if err := n.stopTUIInputs(p.SessionID); err != nil {
+				return nil, err
+			}
 			n.forgetCacheWarm(p.SessionID)
 			n.cancelAssistantRecovery(p.SessionID)
 			n.stopAssistantProcessAndForgetTasks(p.SessionID)

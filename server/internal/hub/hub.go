@@ -381,7 +381,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.upd = newUpdater(h)
 	h.upd.controlledBoot = controlled
 	h.upd.requestCutoverStop = requestStop
-	h.upd.confirmed = !updating // an update under way is confirmed by this process (its watchdog waits for that)
+	h.upd.confirmed.Store(!updating) // an update under way is confirmed by this process (its watchdog waits for that)
 	h.upd.logSource()
 	var replayCutover func()
 	if controlled != nil {
@@ -461,7 +461,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.hubID = h.hubID
 	h.push.userLang = h.userLang
 	h.push.userLoc = h.userLocation
-	h.defaultOwner(ctx) // whose time zone that is: read once now, afterwards only in the background (lastDefaultOwner)
+	h.defaultOwnerForBroadcast(ctx) // whose time zone that is: read once now, for two seconds at most, afterwards only in the background (lastDefaultOwner)
 	h.push.attention = h.attentionMode
 	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
 	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)

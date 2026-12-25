@@ -20,7 +20,7 @@ var reservedSendFields = []string{
 	"creation_id", "incarnation", "caller", "submission", "share_authority", "skill_owner",
 	"owner_subject", "owner_approval_handled", "launcher_note", "todo_creation_id", "share_mode",
 	"share_delegation", "relay_from", "relay_from_machine", "relay_from_runtime",
-	"clear_content_taint", "content_taint", "visitor", "relay_from_session",
+	"clear_content_taint", "content_taint", "visitor", "relay_from_session", "recover_owner_input",
 }
 
 // StripReservedSendFields removes internal hub/manager/share metadata fields case-insensitively so
@@ -67,20 +67,24 @@ func KeepLauncher(errBody []byte, msg map[string]any) string {
 	return ""
 }
 
-// ParseBackgroundTasksBlocker decodes background-task blocker metadata from a 409 conversation_busy body.
-func ParseBackgroundTasksBlocker(body []byte) (proto.UndeliveredBlocker, []proto.BlockingBackgroundTask, int) {
-	if len(body) == 0 {
-		return "", nil, 0
+// ParseBusyRefusal decodes a 409 conversation_busy body's structured reason and background-task blocker metadata.
+// Both are empty when the refusal carries no such detail.
+func ParseBusyRefusal(code string, body []byte) (reason assistantwire.BusyReason, blocker proto.UndeliveredBlocker, tasks []proto.BlockingBackgroundTask, count int) {
+	if code != assistantwire.CodeConversationBusy || len(body) == 0 {
+		return "", "", nil, 0
 	}
 	var detail struct {
 		Reason               assistantwire.BusyReason       `json:"reason"`
 		BackgroundTasks      []proto.BlockingBackgroundTask `json:"background_tasks"`
 		BackgroundTasksCount int                            `json:"background_tasks_count"`
 	}
-	if json.Unmarshal(body, &detail) != nil || detail.Reason != assistantwire.BusyReasonBackgroundTasks {
-		return "", nil, 0
+	if json.Unmarshal(body, &detail) != nil {
+		return "", "", nil, 0
 	}
-	return proto.UndeliveredBlockerBackgroundTasks, detail.BackgroundTasks, max(detail.BackgroundTasksCount, len(detail.BackgroundTasks))
+	if detail.Reason == assistantwire.BusyReasonBackgroundTasks {
+		return detail.Reason, proto.UndeliveredBlockerBackgroundTasks, detail.BackgroundTasks, max(detail.BackgroundTasksCount, len(detail.BackgroundTasks))
+	}
+	return detail.Reason, "", nil, 0
 }
 
 // switchSendWait is how long the hub waits for a message carrying out a launcher switch: the node's checks before the

@@ -117,6 +117,7 @@
   "rename_title": "Rename",
   "agent_device_label": "{agent}. {where}",
   "search_stopped": "Stopped. What loaded is kept.",
+  "saved_copy": "Showing the copy saved {time}",
   "search_busy": "The chat is updating. Try again in a moment.",
   "search_load_failed": "Couldn't load earlier messages. Try again.",
   "search_no_progress": "Nothing earlier came in. Try again later.",

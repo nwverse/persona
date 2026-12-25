@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"net/http"
 	"path"
 	"slices"
@@ -1886,12 +1885,12 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 			s.humanSent.noteShareTurn(p.SessionID, id, sharedelegation.NewTurnToken(p.ShareTurnToken, p.Caller.Issuer, p.Caller.OwnerSubject))
 		}
 		if said {
-			missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
+			missingReplyOf(s).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
 		}
 	case err == nil:
 		s.humanSent.noteForReply(p.SessionID, id, sent)
 		if said {
-			missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
+			missingReplyOf(s).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
 		}
 	}
 	if err == nil && approvalTarget != "" && owner && p.Human && !p.ReplyInput && own && !marked {

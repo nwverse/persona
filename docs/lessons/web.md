@@ -2546,3 +2546,13 @@ worker protocol plain structured-clone data (a compact HAST render IR, token IR,
 as page override rehype plugins stay on the main thread and run on the returned tree. Tests without `Worker` take the
 synchronous same-pipeline fallback; test the worker protocol with a fake `Worker` and the service directly
 (`createMarkdownWorkerService`), never by moving Mermaid into the worker — it needs layout in its isolated iframe.
+
+## A saved chat page must accept items it does not know
+
+The browser's copies of a chat (IndexedDB, and `localStorage` for the main chat) were checked item by item against a closed
+list of kinds, and one unknown item refused the whole page without a word. `turn_duration`, which ends every finished turn,
+was not on the list, so the copy stayed at the moment before a turn ended, and each reload opened on it. Check the types of
+the fields the chat reads, and leave kinds and optional fields open: the live chat already draws such items. A page the
+conversation has long moved past (`feedCacheOutdated`) also waits for the newest one, up to 5 seconds, instead of being
+painted first. Whenever it is shown, offline too, it says when it is from, until the newest page is read or a catch-up's last
+frame (no `more_after`, no `batch_more`, no hole) has joined on.

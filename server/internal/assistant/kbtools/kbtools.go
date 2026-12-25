@@ -24,6 +24,10 @@ import (
 // The tools on the knowledge base, which is the assistant's own (kb_*, internal/assistant/knowledge): kb_search,
 // kb_list, kb_get and kb_update. The arguments, the rules and what the model reads are here.
 
+// kbSearchBudget is the per-call search ceiling; a variable so focused tests can expire admission without holding a
+// real search slot for 30 seconds.
+var kbSearchBudget = kb.ForegroundSearchBudget
+
 // ---- kb_* (prompts/mcp/kb) ----
 
 // Tool runs the kb tool name (kb_search, kb_list, kb_get or kb_update) with args, and is what the model reads of it.
@@ -93,7 +97,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if scoped && len(skips) == 0 {
 			skips = []func(string) bool{kb.PrivateProfileLine}
 		}
-		searchCtx, cancelSearch := context.WithTimeout(ctx, kb.ForegroundSearchBudget)
+		searchCtx, cancelSearch := context.WithTimeout(ctx, kbSearchBudget)
 		var (
 			out           string
 			total         int

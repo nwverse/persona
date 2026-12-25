@@ -108,7 +108,7 @@ nonisolated struct DrawnWords: Sendable {
                             if top { skips = false } else { nestedSkips = false }
                         } else {
                             add("\n", link: run.link)
-                            if top, !hard { skips = true }
+                            if !hard { if top { skips = true } } else if top { skips = false } else { nestedSkips = false }
                         }
                     }
                 }

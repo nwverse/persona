@@ -73,6 +73,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
@@ -1100,6 +1101,14 @@ func (s *Service) lang(ctx context.Context) i18n.Lang {
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
 func (s *Service) call(ctx context.Context, device, method string, params, out any) error {
+	var pass *safetyrefusal.Pass
+	if method == DeviceAssistantSend || a2aDeliveryMethod(method) { // first, so that a message that has to wait leaves nothing written
+		var err error
+		if pass, err = s.relays.refusals.Admit(ctx, params, func(id string) bool { return s.refused(ctx, device, id) }); err != nil {
+			return err
+		}
+		defer pass.Close()
+	}
 	if !dispatchguard.WakeBypassed(ctx) {
 		if err := s.goalWakeBeforeSend(ctx, device, method, params); err != nil {
 			return beforeNodeWrite(method, rpc.NotSent(err))
@@ -1404,7 +1413,11 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if attempted, ok := ctx.Value(launchAttemptedKey{}).(*atomic.Bool); ok && attempted != nil {
 		attempted.Store(true)
 	}
-	res, err := larkxComponent(s).FirstMessage(device, method, params, s.nodeSession, func() (json.RawMessage, error) { return s.callDevice(cctx, p) })
+	res, err := larkxComponent(s).FirstMessage(device, method, params, s.nodeSession, func() (json.RawMessage, error) {
+		res, err := s.callDevice(cctx, p)
+		pass.Used(err == nil || relayInDoubt(err) || sendUnknown(err))
+		return res, err
+	})
 	res, err = larkxComponent(s).KeepAnswer(ctx, kept, device, method, params, res, err, before) // answered under another id: kept theirs too, stopped, or refused (larkxdm/visitor_starts.go; FirstMessage: a waiting Codex's first message, the owner's start)
 	if err != nil && sessionSend {
 		if sent, ok := params.(map[string]any); ok {
@@ -1820,6 +1833,12 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	for key, q := range logicalKept {
 		v := view(key[1], key[0])
 		v.Undelivered = append(v.Undelivered, q...) // a logical conversation's input that has not gone in (logical_undelivered.go)
+	}
+	s.relays.mu.Lock()
+	waiting := safetyrefusal.Waiting(s.relays.st.SetupNotified, func(id string) int { return len(s.relays.st.Queue[id]) })
+	s.relays.mu.Unlock()
+	for id, n := range waiting {
+		hosted(id).UpdatesPausedCount = n
 	}
 	for _, id := range s.heldConversations() {
 		hosted(id).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)

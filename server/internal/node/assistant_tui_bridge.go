@@ -14,6 +14,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 )
 
 // `personad assistant-tui`: one assistant conversation's interactive Claude Code, as the node sees a claude -p
@@ -104,10 +106,19 @@ func (b *tuiBridge) fallback(ctx context.Context, reason string, pending [][]byt
 	}
 	// Said once claude -p runs; the node does not take it for a start (tuiFallbackLine): claude -p's own lines are.
 	b.out.emit(map[string]any{"type": "system", "subtype": tuiFallbackSubtype, "reason": reason})
+	b.submitter().GiveUp(b.replayInputs) // claude -p takes the newer messages now
+	write := func(l []byte) error {
+		tuisubmit.ReleaseInput(b.spec.InputJournal, l) // it tracks none
+		_, err := w.Write(l)
+		if err != nil {
+			_ = tuisubmit.AcceptInput(b.spec.InputJournal, l)
+		}
+		return err
+	}
 	go func() {
 		defer w.Close()
 		for _, l := range pending {
-			if _, err := w.Write(l); err != nil {
+			if write(l) != nil {
 				return
 			}
 		}
@@ -117,7 +128,7 @@ func (b *tuiBridge) fallback(ctx context.Context, reason string, pending [][]byt
 				if !ok {
 					return
 				}
-				if _, err := w.Write(l); err != nil {
+				if write(l) != nil {
 					return
 				}
 			case <-ctx.Done():

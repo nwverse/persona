@@ -8,7 +8,7 @@ import { chatLines } from "../../lib/turns";
 import { getState, markConversationDeleted, type listenSession, type ItemsEvent } from "../../lib/store";
 import { chooseManager, resetManagerChoice } from "../../lib/manager-choice";
 import type { Item, ItemsPage } from "../../lib/types";
-import { FEED_CACHE_SAVE_MS, resetStalePullsForTests, useTranscript, type Transcript, type TranscriptTimelineRead } from "./useTranscript";
+import { OUTDATED_CACHE_WAIT_MS, FEED_CACHE_SAVE_MS, resetStalePullsForTests, useTranscript, type Transcript, type TranscriptTimelineRead } from "./useTranscript";
 
 interface Pending {
   path: string;
@@ -1132,6 +1132,147 @@ describe("stale-while-revalidate freshness", () => {
     expect(shown.cacheRefreshing).toBe(true);
   });
 
+  describe("a page the conversation has long moved past", () => {
+    const later = new Date(stamp + 3 * 60 * 60_000).toISOString();
+    const newest: ItemsPage = { history: "v1", items: [item("late-q", 90, "Later", "user"), item("late-a", 91)], to_seq: 91, has_more: true };
+    const rendered = () => new Set(renders.map((r) => r.ids.join(",")));
+
+    it("is never painted before the newest page", async () => {
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      expect(renders[0]).toEqual({ loading: true, ids: [] });
+      expect(calls[0].path).toContain("turns=2");
+      await answer(newest);
+      await settle();
+      expect(rendered()).toEqual(new Set(["", "late-q,late-a"]));
+      expect(shown.savedCopyAt).toBeUndefined();
+      expect(readFeedCache(scope)).toMatchObject({ coveredSeq: 91 });
+    });
+
+    it("is shown with its time when the newest page is slow, then replaced", async () => {
+      vi.useFakeTimers();
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      act(() => { vi.advanceTimersByTime(OUTDATED_CACHE_WAIT_MS - 1); });
+      expect(ids()).toEqual([]);
+      act(() => { vi.advanceTimersByTime(1); });
+      expect(ids()).toEqual(["question", "answer"]);
+      expect(shown).toMatchObject({ loading: false, savedCopyAt: stamp });
+      await answer(newest);
+      expect(ids()).toEqual(["late-q", "late-a"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("is shown at once when the read fails or the browser is offline", async () => {
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      expect(ids()).toEqual(["question", "answer"]);
+      expect(shown.savedCopyAt).toBe(stamp);
+
+      act(() => root.unmount());
+      root = createRoot(document.createElement("div"));
+      renders = [];
+      vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      render({ rev: 20, updatedAt: later });
+      expect(renders[0]).toEqual({ loading: false, ids: ["question", "answer"] });
+    });
+
+    it("says when it is from while the browser is offline, until the newest page is in", async () => {
+      writeFeedCache(scope, cachedAt());
+      const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      render({ rev: 20, updatedAt: later });
+      expect(renders[0]).toEqual({ loading: false, ids: ["question", "answer"] });
+      expect(shown.savedCopyAt).toBe(stamp);
+      await fail();
+      expect(shown.savedCopyAt).toBe(stamp);
+      online.mockReturnValue(true);
+      act(() => { void shown.refresh!(); });
+      await answer(newest, calls.length - 1);
+      expect(ids()).toEqual(["late-q", "late-a"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("does not date a recent copy opened offline", () => {
+      writeFeedCache(scope, cachedAt());
+      vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      render({ rev: 9, updatedAt: new Date(stamp + 60_000).toISOString() });
+      expect(ids()).toEqual(["question", "answer"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("loses its time once live items have caught it up, and not before", async () => {
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      expect(shown.savedCopyAt).toBe(stamp);
+      // more to come, then a hole, then a frame that names no start: none of them is the whole way
+      push({ history: "v1", items: [item("m1", 12)], from_seq: 11, to_seq: 12, more_after: true });
+      expect(shown.savedCopyAt).toBe(stamp);
+      push({ history: "v1", items: [item("m2", 13)], from_seq: 12, to_seq: 13, batch_more: true });
+      expect(shown.savedCopyAt).toBe(stamp);
+      push({ history: "v1", items: [item("m9", 19)], from_seq: 18, to_seq: 19 });
+      expect(shown.savedCopyAt).toBe(stamp);
+      push({ history: "v1", items: [item("m3", 14)], from_seq: 13, to_seq: 14 });
+      expect(shown.savedCopyAt).toBe(stamp); // 15 to 18 are still missing
+      push({ history: "v1", items: [item("m4", 16), item("m9", 19)], from_seq: 14, to_seq: 19 });
+      expect(shown.savedCopyAt).toBeUndefined();
+      expect(ids()).toEqual(["question", "answer", "m1", "m2", "m3", "m4", "m9"]);
+    });
+
+    it("waits after a reload until the session list says whether it is still the newest", async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(stamp + 3 * 60 * 60_000);
+      writeFeedCache(scope, cachedAt());
+      render();
+      expect(renders[0]).toEqual({ loading: true, ids: [] });
+      render({ updatedAt: later });
+      expect(ids()).toEqual([]);
+      render({ updatedAt: new Date(stamp).toISOString() });
+      expect(ids()).toEqual(["question", "answer"]);
+      expect(shown).toMatchObject({ loading: false, savedCopyAt: undefined });
+    });
+
+    it("does not come back over a newest page that is empty", async () => {
+      vi.useFakeTimers();
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await answer({ history: "v2", items: [], to_seq: 0, has_more: false });
+      act(() => { vi.advanceTimersByTime(OUTDATED_CACHE_WAIT_MS); });
+      expect(ids()).toEqual([]);
+    });
+  });
+
+  it("keeps the recorded order, each message once, through a cached open, an interjection, a reconnect and a switch", async () => {
+    const record: Item[] = [
+      item("q1", 10, "First question", "user"), item("a1", 11, "First answer"),
+      item("q2#0", 12, "Look at this", "user"), { id: "q2#1", seq: 12, role: "user", kind: "image", image: { mime: "image/png", lazy: true } } as Item,
+      { id: "t1", seq: 13, role: "assistant", kind: "tool_use", tool_name: "Read", tool_use_id: "call" } as Item,
+      { ...item("q3", 14, "And this too", "user"), queued: true },
+      { id: "r1", seq: 15, role: "user", kind: "tool_result", tool_use_id: "call", text: "ok" } as Item,
+      item("a2", 16, "Second answer"), item("q4", 17, "Last question", "user"), item("a4", 18, "Last answer"),
+    ];
+    const upTo = (seq: number, after = 0) => record.filter((row) => row.seq > after && row.seq <= seq);
+    writeFeedCache(scope, cachedAt({ items: upTo(11), rev: 4 }));
+    const live = { rev: 9, updatedAt: new Date(stamp + 60_000).toISOString() };
+    render(live);
+    push({ history: "v1", items: upTo(18, 16), from_seq: 16, to_seq: 18 }); // live, ahead of the read below
+    await answer({ history: "v1", items: upTo(16, 11), from_seq: 11, to_seq: 16 });
+    await settle();
+    expect(ids()).toEqual(record.map((row) => row.id));
+
+    act(() => listener!.reconnected!()); // the hub restarted: the newest page is read again
+    await answer({ history: "v1", items: upTo(18, 11), to_seq: 18, has_more: true });
+    expect(ids()).toEqual(record.map((row) => row.id));
+
+    render({ sid: "other", main: false });
+    calls.length = 0;
+    render(live);
+    expect(ids()).toEqual(record.map((row) => row.id));
+    await answer({ history: "v1", items: [], from_seq: 18, to_seq: 18 });
+    expect(ids()).toEqual(record.map((row) => row.id));
+  });
+
   it("compares cached freshness against the sidebar store's live session row", () => {
     writeFeedCache(scope, cachedAt({ rev: 4 }));
     Object.assign(getState(), {
@@ -1439,7 +1580,7 @@ describe("Batch 2 cached continuation and reconcile fencing", () => {
   const seedComplete = (patch: Partial<FeedCache> = {}) =>
     writeFeedCache(scope, saved({
       items: [item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")],
-      hasMore: false, history: "v1", coveredSeq: 11, clearFloorSeq: 0, rev: 9, updatedAt: 1_000_000,
+      hasMore: false, history: "v1", coveredSeq: 11, clearFloorSeq: 0, rev: 9, updatedAt: Date.now(),
       ...patch,
     }));
 

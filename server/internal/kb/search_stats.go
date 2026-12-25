@@ -27,6 +27,10 @@ type searchRunStats struct {
 	filesRead     atomic.Int64
 	matched       atomic.Int64
 	interrupted   atomic.Bool
+	// redactHidden is set when a caller-supplied path predicate can hide unauthorized or out-of-scope entries.
+	// Enumeration and index-exclusion totals are then omitted (reported as zero): both depend on entries the caller
+	// must not know about. Match/read counters are only incremented after that predicate admits a path.
+	redactHidden bool
 }
 
 type searchRunStatsKey struct{}
@@ -75,6 +79,9 @@ func (s *searchRunStats) walkRound(took time.Duration, files int) {
 	}
 	s.walkNS.Add(took.Nanoseconds())
 	n := int64(files)
+	if s.redactHidden {
+		n = 0
+	}
 	for {
 		old := s.filesTotal.Load()
 		if n <= old || s.filesTotal.CompareAndSwap(old, n) {
@@ -105,9 +112,21 @@ func (s *searchRunStats) noteStat() {
 }
 
 func (s *searchRunStats) noteIndexExcluded() {
-	if s != nil {
+	if s != nil && !s.redactHidden {
 		s.indexExcluded.Add(1)
 	}
+}
+
+// redactForVisibility keeps the request's slow-search counts independent of how many hidden entries the archive
+// contains or whether those entries match the query. It must be called before the first directory walk.
+func (s *searchRunStats) redactForVisibility() {
+	if s != nil {
+		s.redactHidden = true
+	}
+}
+
+func (s *searchRunStats) visibilityRedacted() bool {
+	return s != nil && s.redactHidden
 }
 
 func (s *searchRunStats) noteMatch() {
@@ -164,6 +183,8 @@ func searchMillis(ns *atomic.Int64) int64 { return ns.Load() / int64(time.Millis
 
 // slowLine is deliberately a flat sequence of numeric fields plus two closed enums. It receives no query or paths.
 func (s *searchRunStats) slowLine(hits, matched int, reason, cause string) string {
+	reason = kbwire.NormalizeSearchStop(reason)
+	cause = kbwire.NormalizeSearchCause(cause)
 	return fmt.Sprintf("search: slow total_ms=%d wait_slot_ms=%d index_ms=%d walk_ms=%d scan_ms=%d read_ms=%d "+
 		"files_total=%d index_excluded=%d stat_checked=%d files_read=%d hits=%d matched_candidates=%d "+
 		"stop_reason=%s stop_cause=%s",

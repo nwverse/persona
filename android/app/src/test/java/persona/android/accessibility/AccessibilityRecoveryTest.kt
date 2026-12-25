@@ -557,4 +557,79 @@ class AccessibilityRecoveryTest {
         markCapsuleWanted()
         assertTrue(CapsuleKeeper.recover(context))
     }
+
+    // ---- unpairing (#40470 review P2) ----
+
+    @Test
+    fun unpairingClearsRemoteReminderAndRecomputeShowsCapsuleOnly() {
+        markCapsuleWanted()
+        markRemoteWanted()
+        AccessibilityRecovery.recover(context)
+        assertEquals(1, notifications().size)
+
+        val scope = HubScope("test-hub", "generation")
+        PhoneControlAccessibilityRecovery.bindPairing(context, scope)
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, null)
+        AccessibilityRecovery.refresh(context)
+
+        assertEquals(1, notifications().size)
+        assertEquals(
+            context.getString(R.string.app_capsule_keeper_off_title),
+            notifications().single().extras.getString("android.title"),
+        )
+    }
+
+    @Test
+    fun unpairingWithNoCapsuleClearsTheSharedNotification() {
+        markRemoteWanted()
+        AccessibilityRecovery.recover(context)
+        assertEquals(1, notifications().size)
+
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, null)
+        AccessibilityRecovery.refresh(context)
+
+        assertEquals(0, notifications().size)
+    }
+
+    @Test
+    fun serviceRebindAfterUnpairDoesNotBringBackRemoteRecovery() {
+        shadowOf(context as Application).grantPermissions(Manifest.permission.WRITE_SECURE_SETTINGS)
+        markRemoteWanted()
+        AccessibilityRecovery.recover(context)
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, null)
+
+        // Android can rebind the still-enabled service while the process survives; unpairing must not re-create intent.
+        PhoneControlAccessibilityRecovery.onServiceConnected(context)
+        // Simulate the component disappearing after unpair (OEM reset or the person disabling it).
+        writeEnabledServices(thirdPartyComponent)
+        val outcome = PhoneControlAccessibilityRecovery.recover(context, masterEnabled = true)
+
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.NotWanted, outcome)
+        assertFalse(listContains(remoteComponent))
+        assertFalse(AccessibilityRecovery.refresh(context))
+        assertEquals(0, notifications().size)
+    }
+
+    @Test
+    fun newPairingWithoutMasterSwitchDoesNotRecoverOrRemind() = runTest {
+        val oldScope = HubScope("test-hub", "old-generation")
+        val newScope = HubScope("test-hub", "new-generation")
+        PhoneControlAccessibilityRecovery.bindPairing(context, oldScope)
+        markRemoteWanted()
+        PhoneControlAccessibilityRecovery.onPairingClosed(context, null)
+
+        PhoneControlAccessibilityRecovery.bindPairing(context, newScope)
+        val settings = PhoneToolSettings(context, newScope, backgroundScope)
+        settings.setRemoteControlEnabled(false)
+
+        val outcome = PhoneControlAccessibilityRecovery.recover(
+            context,
+            masterEnabled = settings.readStoredRemoteControlEnabled(),
+            legacyMasterEnabled = settings.readStoredRemoteControlEnabled(),
+            owner = newScope,
+        )
+        assertEquals(PhoneControlAccessibilityRecovery.Outcome.MasterDisabled, outcome)
+        assertFalse(AccessibilityRecovery.refresh(context))
+        assertEquals(0, notifications().size)
+    }
 }

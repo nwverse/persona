@@ -1,4 +1,6 @@
 {
+  "model_input_unconfirmed": "メッセージが会話に届いたか確認できません。会話を確認し、必要なら再送してください。",
+  "model_input_recovery_unavailable": "待機中だった一部のメッセージが届いたか確認できません。会話を確認し、必要なら再送してください。",
   "guard_need_id": "このセッションへの送信にはメッセージIDが必要です（接続が切れたあとに二重送信しないため）",
   "guard_no_record": "メッセージIDを記録できなかったため、このセッションには送信していません",
   "invalid_steer": "steer には true または false を指定してください。",

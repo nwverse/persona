@@ -34,7 +34,13 @@ TIME_FRACTION = re.compile(r"^(.{10}[T ][0-9]{2}:[0-9]{2}:[0-9]{2})[.,]([0-9]+)"
 # The leading <persona-context> blocks a message can start with (snapshot, message source, forwarded text).
 LEAD_CONTEXT = re.compile(r"(?s)^\s*<persona-context\b([^>]*)>(.*?)</persona-context>\s*")
 SOURCE_KIND = re.compile(r'\bkind="message-source"')
-SOURCE_KINDS = {"conversation", "patrol", "followup", "supervision", "meeting", "wake", "ask_later", "task_notice", "inbox", "system"}
+# Only expose known MessageSource kinds (server/internal/proto/item.go) and legacy round labels.
+# An unrecognized kind can contain arbitrary transcript text.
+SOURCE_KINDS = {
+    "conversation", "patrol", "followup", "supervision", "notice", "scheduled_task", "meeting",
+    "extension", "side_conversation", "weekly_review", "owner_words_progress",
+    "wake", "ask_later", "task_notice", "inbox", "system",
+}
 # A source kind the hub writes under another name than the report's round kind: an automatic continuation after a
 # transient error or a usage-limit reset (proto.SourceAutoContinue, #14112) is the same round as the older
 # transcripts' localized limit-continue marker below, so both count as a follow-up.

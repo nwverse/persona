@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/lockhealth"
+	"github.com/nwverse/persona/server/internal/hub/httpauth/healthstatus"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 )
 
@@ -30,7 +31,8 @@ type healthProbeStore interface {
 // healthMonitor holds per-manager deep-health circuits and optional test hooks.
 type healthMonitor struct {
 	registry         hubhealth.Registry
-	circuit          *hubhealth.Circuit // optional test override for AssistantID
+	features         healthstatus.FeatureList // GET /api/v1/health's
+	circuit          *hubhealth.Circuit       // optional test override for AssistantID
 	probeHubPG       func(context.Context) (bool, string)
 	probeManager     func(context.Context) (assistantwire.HealthDeepReport, bool, error)
 	probeManagerByID func(context.Context, string) (assistantwire.HealthDeepReport, bool, error)
@@ -66,6 +68,7 @@ func (h *Hub) healthMonitorLoop(ctx context.Context) {
 		cancel()
 		if ctx.Err() == nil { // a look cut short by the hub's stop says nothing about the database
 			alerts.Look(time.Now(), resp.Hub.DBReachable)
+			h.healthMon.features.Soon(h.defaultOwnerOrErr, h.features)(ctx) // so the last good list is never an old one
 		}
 	}
 }
@@ -349,9 +352,7 @@ func (h *Hub) healthz(w http.ResponseWriter, r *http.Request) {
 	if h.isMember() {
 		if l := h.nextLink(h.centerID()); l == nil || l.Proxy == nil { // as forwardToCenter finds no way there
 			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_ = json.NewEncoder(w).Encode(map[string]any{"ready": false, "reason": "center_unreachable"})
+			hubhealth.WriteReadyResponse(w, false, false, "center_unreachable", "", false, 0, 0, 0)
 			return
 		}
 	}

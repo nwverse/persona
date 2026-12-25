@@ -370,7 +370,9 @@ func replaceModuleFeatures(current, modules []string) []string {
 
 // appendDefaultManagerFeatures keeps forwarding the live default manager's hello features to older clients.
 func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
-	id := h.defaultOwner(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	id := h.defaultOwner(ctx)
 	for _, manager := range h.busRoster() {
 		if manager.ID != id {
 			continue

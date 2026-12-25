@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -677,6 +678,120 @@ func TestCompatWaterValidateOnlyWritesNothing(t *testing.T) {
 	}
 	if !env.store.hasReceipt || len(env.store.entries) != 1 {
 		t.Fatalf("actual import did not commit: entries=%d receipt=%v", len(env.store.entries), env.store.hasReceipt)
+	}
+}
+
+type compatTrackingBody struct {
+	data   []byte
+	pos    int
+	read   int64
+	closed bool
+}
+
+func (b *compatTrackingBody) Read(p []byte) (int, error) {
+	if b.pos >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.pos:])
+	b.pos += n
+	b.read += int64(n)
+	return n, nil
+}
+
+func (b *compatTrackingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+type compatFailingBody struct {
+	closed bool
+}
+
+func (b *compatFailingBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func (b *compatFailingBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+func TestCompatWaterImportKeepsBadRequestForReadErrors(t *testing.T) {
+	env := newCompatTestEnv(t)
+	handler := env.svc.compatHTTP()
+	body := &compatFailingBody{}
+
+	req := httptest.NewRequest(http.MethodPost, compatImportPath, body)
+	req.Body = body
+	req.Header.Set(compatMarker, "1")
+	req.Header.Set("X-Health-Water-Storage-Key", "water-test-key")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("read error status = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if !body.closed {
+		t.Fatal("request body was not closed")
+	}
+}
+
+func TestCompatWaterImportRejectsOversizedBodyWithoutReadingItAll(t *testing.T) {
+	env := newCompatTestEnv(t)
+	handler := env.svc.compatHTTP()
+	body := &compatTrackingBody{data: []byte(strings.Repeat("a", int(compatWaterImportMaxBody)+4096))}
+
+	req := httptest.NewRequest(http.MethodPost, compatImportPath, body)
+	req.Body = body
+	req.Header.Set(compatMarker, "1")
+	req.Header.Set("Accept-Language", "en")
+	req.Header.Set("X-Health-Water-Storage-Key", "water-test-key")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d, want 413: %s", rec.Code, rec.Body.String())
+	}
+	if body.read >= int64(len(body.data)) {
+		t.Fatalf("handler consumed the full %d-byte body (%d bytes read)", len(body.data), body.read)
+	}
+	if body.read > compatWaterImportMaxBody+1 {
+		t.Fatalf("handler consumed %d bytes, limit is %d", body.read, compatWaterImportMaxBody)
+	}
+	if !body.closed {
+		t.Fatal("request body was not closed")
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("error response is not JSON: %v (%q)", err, rec.Body.String())
+	}
+	if payload["code"] != "water_import_failed" || payload["error"] == "" {
+		t.Fatalf("unexpected error body: %v", payload)
+	}
+}
+
+func TestCompatWaterImportAcceptsValidBodyAtSizeLimit(t *testing.T) {
+	env := newCompatTestEnv(t)
+	handler := env.svc.compatHTTP()
+	rawState := `{"records":[{"id":"old-1","at":"2026-12-20T10:00:00Z","ml":250}]}`
+	prefix := `{"state":` + rawState + `}`
+	padding := int(compatWaterImportMaxBody) - len(prefix)
+	if padding <= 0 {
+		t.Fatalf("valid snapshot is longer than the %d-byte limit", compatWaterImportMaxBody)
+	}
+	body := prefix + strings.Repeat(" ", padding)
+
+	req := httptest.NewRequest(http.MethodPost, compatImportPath, strings.NewReader(body))
+	req.Header.Set(compatMarker, "1")
+	req.Header.Set("Accept-Language", "en")
+	req.Header.Set("X-Health-Water-Storage-Key", "water-test-key")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("body at the size limit = %d %s", rec.Code, rec.Body.String())
+	}
+	result := decodeCompatMap(t, rec)
+	if result["imported"].(float64) != 1 {
+		t.Fatalf("boundary import result = %v", result)
 	}
 }
 

@@ -100,12 +100,30 @@ func CheckSendRefusedBackgroundTasksForwardsBlockerAndTasksToKept(t *testing.T, 
 		t.Fatalf("kept %d messages, want 1", len(kept))
 	}
 	if kept[0].Code != assistantwire.CodeConversationBusy ||
+		kept[0].Reason != assistantwire.BusyReasonBackgroundTasks ||
 		kept[0].Blocker != proto.UndeliveredBlockerBackgroundTasks ||
 		kept[0].BackgroundTasksCount != 1 ||
 		len(kept[0].BackgroundTasks) != 1 ||
 		kept[0].BackgroundTasks[0].Description != "sleep 4200" ||
 		!kept[0].BackgroundTasks[0].StartedAt.Equal(started) {
 		t.Fatalf("kept[0] = %+v, want background_tasks blocker and task metadata", kept[0])
+	}
+
+	// The same busy code with reason="compacting" (the node compacted while its categories were stale) forwards that
+	// reason and no background blocker, so the manager waits for compaction rather than the turn end.
+	send2, keeps2 := open(t, &rpc.Error{
+		Code:    assistantwire.CodeConversationBusy,
+		Message: "refused while compacting",
+		Data:    json.RawMessage(`{"delivered":"none","reason":"compacting"}`),
+	})
+	w = send2(`{"text":"during compact","client_msg_id":"keep-busy-compact"}`)
+	if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"delivered":"later"`) {
+		t.Fatalf("compacting answer: %d %s, want 202 delivered:later", w.Code, w.Body)
+	}
+	kept2 := keeps2()
+	if len(kept2) != 1 || kept2[0].Code != assistantwire.CodeConversationBusy ||
+		kept2[0].Reason != assistantwire.BusyReasonCompacting || kept2[0].Blocker != "" {
+		t.Fatalf("kept2[0] = %+v, want busy refusal with reason=compacting and no background blocker", kept2[0])
 	}
 }
 
