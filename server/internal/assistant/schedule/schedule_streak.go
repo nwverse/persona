@@ -19,10 +19,14 @@ const StreakLimit = 3
 // automatic retry that failed is the same failure once more (watchScheduledRun): neither counts. A not-ready skip
 // waits silently for its computer or model, so it neither counts nor ends the streak. An owner skip
 // was intentional and does not count either. Any run that went
-// through, a retry or a "Run now" included, ends the streak: the task works.
+// through, a retry or a "Run now" included, ends the streak: the task works. A delivered ok run whose watcher
+// settled as unconfirmed still ends a failure streak, while in-flight or unknown phases remain uncounted.
 func Counted(r ScheduleRun) bool {
-	if r.Phase.Unresolved() || r.DeliveryUnknown {
+	if r.DeliveryUnknown {
 		return false
+	}
+	if r.Phase.Unresolved() {
+		return r.Status == RunOK && r.Phase == assistantwire.ScheduleUnconfirmed
 	}
 	return r.Status == RunOK || !r.Manual && !r.Retried && !r.NotReady && !r.ConditionSkipped && !r.OwnerSkipped && !r.BackoffSkipped
 }
