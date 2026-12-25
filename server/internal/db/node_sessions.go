@@ -384,9 +384,9 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 // snapshots. Neither an unrelated session nor the age of this session affects the lookup.
 func (d *DB) NodeSessionStop(ctx context.Context, machine, id string) (NodeSession, bool, error) {
 	var row NodeSession
-	err := d.pool.QueryRow(ctx, `SELECT s.value->>'stop_cause', (s.value->>'stop_cause_at')::bigint
+	err := d.pool.QueryRow(ctx, `SELECT s.value->>'stop_cause', (s.value->>'stop_cause_at')::bigint, s.value->'rewind_held'
 		FROM node_sessions n JOIN settings s ON s.key = 'node_model.' || n.machine_id || '.' || n.session_id
-		WHERE n.machine_id = $1 AND n.session_id = $2`, machine, id).Scan(&row.StopCause, &row.StopCauseAt)
+		WHERE n.machine_id = $1 AND n.session_id = $2`, machine, id).Scan(&row.StopCause, &row.StopCauseAt, &row.RewindHeld)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return NodeSession{}, false, nil
 	}

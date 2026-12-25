@@ -1,6 +1,7 @@
 package logicalhistory
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -66,9 +67,14 @@ func (n *transcriptNode) CallNode(_ context.Context, _, method string, raw json.
 	defer n.mu.Unlock()
 	switch method {
 	case assistantwire.DeviceSessionItems:
+		var p struct {
+			Limit     int `json:"limit"`
+			BeforeSeq int `json:"before_seq"`
+		}
+		_ = json.Unmarshal(raw, &p)
 		_, _, _ = n.file.RefreshSpan()
-		items, _, span := n.file.Page(0, 1000)
-		return json.Marshal(map[string]any{"history": span.History, "items": items})
+		items, more, span := n.file.Page(p.BeforeSeq, cmp.Or(p.Limit, 1000))
+		return json.Marshal(map[string]any{"history": span.History, "items": items, "has_more": more})
 	case assistantwire.DeviceSessionRewindPreview:
 		if n.previewErr != nil {
 			return nil, n.previewErr
@@ -112,7 +118,7 @@ func (n *transcriptNode) CallNode(_ context.Context, _, method string, raw json.
 		if n.lost != nil {
 			return nil, n.lost
 		}
-		return json.Marshal(transcript.CutOf(shown, n.file.Shown()).Report(p.ReportCut && !n.older, plan, map[string]any{
+		return json.Marshal(transcript.CutOf(shown, n.file.Shown()).Report(p.ReportCut && !n.older, nil, map[string]any{
 			"prompt":         plan.Prompt(),
 			"restore":        "conversation",
 			"code_restored":  false,
@@ -534,5 +540,75 @@ func TestABranchNobodyKeptIsStillListed(t *testing.T) {
 	sub, err := next.readNodeSubtree(t.Context(), "server", "chat", "u2", false)
 	if err != nil || len(sub.items) != 2 || sub.items[0].Text != "words of u2" {
 		t.Fatalf("the branch has %+v, %v", sub, err)
+	}
+}
+
+// A conversation longer than one read goes on after the item before the cut, wherever a read ends and wherever the computer moves the
+// cut to; and all that went is counted and superseded, also what is too much to be kept whole.
+func TestTheBranchOfALongConversation(t *testing.T) {
+	const turns = 1002 // two items each; a read has 2000
+	for _, tc := range []struct {
+		name, target   string
+		older, refused bool // it does not say what it cut; the whole first turn was refused, so the cut goes back to its beginning
+		from, anchor   string
+		items          int
+	}{
+		{name: "at the first item of a read", target: "u3#0", from: "u3#0", anchor: "a2#0", items: 2000},
+		{name: "at the first item of a read, older computer", target: "u3#0", older: true, from: "u3#0", anchor: "a2#0", items: 2000},
+		{name: "moved to the first item of all", target: "a1002#0", refused: true, from: "u1#0", items: 1 + 2003},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openRewindDB(t)
+			path := filepath.Join(t.TempDir(), "chat.jsonl")
+			var file strings.Builder
+			parent, enc := any(nil), json.NewEncoder(&file)
+			say := func(role, uuid string, more map[string]any) {
+				l := map[string]any{"type": role, "uuid": uuid, "parentUuid": parent, "timestamp": "2026-01-02T10:00:00Z",
+					"message": map[string]any{"id": "m" + uuid, "role": role, "content": []any{map[string]any{"type": "text", "text": "words of " + uuid}}}}
+				maps.Copy(l, more)
+				if err := enc.Encode(l); err != nil {
+					t.Fatal(err)
+				}
+				parent = uuid
+			}
+			for i := range turns {
+				if role := "user"; i == 0 || !tc.refused {
+					say(role, fmt.Sprintf("u%d", i+1), nil)
+				} else {
+					say("assistant", fmt.Sprintf("b%d", i+1), nil)
+				}
+				say("assistant", fmt.Sprintf("a%d", i+1), nil)
+			}
+			if tc.refused {
+				parent = "a1001"
+				lines := strings.SplitAfter(file.String(), "\n")
+				file.Reset()
+				file.WriteString(strings.Join(lines[:len(lines)-2], ""))
+				say("assistant", "a1002", map[string]any{"isApiErrorMessage": true, "message": map[string]any{"id": "ma1002", "role": "assistant", "stop_reason": "refusal",
+					"content": []any{map[string]any{"type": "text", "text": "refused"}}}})
+			}
+			if err := os.WriteFile(path, []byte(file.String()), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			node := &transcriptNode{path: path, file: transcript.NewFile(path), older: tc.older}
+			var superseded []string
+			c := New(rewindHost{fakeHost: fakeHost{platformtest.NewBase(t)}, store: store, node: node, superseded: &superseded}, nil)
+			out, err := c.Rewind(t.Context(), "server", devicewire.NodeCall{MachineID: "server", Method: assistantwire.DeviceSessionRewind,
+				Params: json.RawMessage(`{"session_id":"chat","target_item_id":"` + tc.target + `","restore":"conversation","reason":"rewind"}`)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			branches, err := store.ListCommittedBranches(t.Context(), "server", "chat")
+			if err != nil || len(branches) != 1 {
+				t.Fatalf("branches %+v, %v; answer %s", branches, err, out)
+			}
+			b := branches[0]
+			if string(b.ReplacedItemID) != tc.from || string(b.AnchorItemID) != tc.anchor || b.ItemCount != tc.items || b.Partial != (tc.items > db.MaxBranchSnapshotItems) {
+				t.Errorf("branch from %s after %q, %d items, partial %v", b.ReplacedItemID, b.AnchorItemID, b.ItemCount, b.Partial)
+			}
+			if gone := slices.Compact(slices.Sorted(slices.Values(superseded))); len(superseded) != tc.items || len(gone) != tc.items {
+				t.Errorf("%d quotes superseded, %d different", len(superseded), len(gone))
+			}
+		})
 	}
 }

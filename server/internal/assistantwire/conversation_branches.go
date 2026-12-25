@@ -78,6 +78,16 @@ type RewindCut struct {
 	Keep bool   `json:"keep,omitempty"`
 }
 
+// RewindReport is what a rewind took out of the conversation, as the node that did it says in the answer ("cut", when it was asked for
+// with report_cut). It is the one record of it: the manager keeps the branch from it and reads nothing back.
+type RewindReport struct {
+	Items []proto.Item `json:"items"`
+	// Omitted are the ids of the items between the two halves of Items, when there are too many to say them all.
+	Omitted []proto.ItemID `json:"omitted,omitempty"`
+	// After is the item the conversation goes on after, "" for none in this transcript.
+	After proto.ItemID `json:"after,omitempty"`
+}
+
 // RewindHeldID names a message for as long as it is held, to the manager too. It is a UUID, the one Claude Code gets the message under.
 type RewindHeldID string
 
@@ -92,8 +102,9 @@ type RewindHeld struct {
 	OnceID      RelayOnceID         `json:"once_id,omitempty"`
 	// SkillOwner: whose skills Text picks from. The manager says it with a send, and a picked skill is not found without it.
 	SkillOwner string `json:"skill_owner,omitempty"`
-	// FailedAt is when the first try that did not go in began (Unix seconds), 0 before that.
-	FailedAt int64 `json:"failed_at,omitempty"`
+	// FailedAt is when the first try that did not go in began (Unix seconds), 0 before that, and Failure is why it did not.
+	FailedAt int64  `json:"failed_at,omitempty"`
+	Failure  string `json:"failure,omitempty"`
 	// Refused is why it will never be sent: what is left is to give it to the manager.
 	Refused string `json:"refused,omitempty"`
 }

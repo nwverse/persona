@@ -58,7 +58,7 @@ type rewindOpts struct {
 	Stop bool `json:"stop,omitempty"`
 	// ExpectedBoundary is the preview's Boundary: a rewind that would take more than was confirmed is refused.
 	ExpectedBoundary string `json:"expected_boundary,omitempty"`
-	// ReportCut asks for the ids of what went (transcript.CutItems), by which the manager keeps the branch.
+	// ReportCut asks for what went (assistantwire.RewindReport), from which the manager keeps the branch.
 	ReportCut bool `json:"report_cut,omitempty"`
 }
 

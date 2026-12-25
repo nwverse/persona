@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -2374,7 +2373,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	if err := finishExternalStartup(ctx); err != nil {
 		return "", err
 	}
-	_ = os.Remove(rewindBackupPath) // "" when there is none
 	n.inputAccepted(ctx, id, previousStopAt, round.rewind || forceFreshRewind)
 	commit()
 	awaitList(n.notifySessionsSoon())

@@ -81,8 +81,12 @@ func (c *computer) startManaged() {
 	var nodes sync.WaitGroup
 	ready := make(chan struct{})
 	connected := sync.OnceFunc(func() { close(ready) })
+	states := c.states
+	if states == nil {
+		states = c.store
+	}
 	d := devices.New(devices.Options{
-		Store: c.store, Hub: managerHub{}, ManagerID: "assistant",
+		Store: states, Hub: managerHub{}, ManagerID: "assistant",
 		Answer: func(ctx context.Context, _, method string, params json.RawMessage) (any, bool, error) {
 			c.mu.Lock()
 			own := c.manager

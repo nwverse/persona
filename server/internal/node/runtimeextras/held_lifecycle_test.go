@@ -58,6 +58,9 @@ type heldWorld struct {
 	asks   int
 	end    context.CancelFunc
 	dying  chan struct{}
+	lost   time.Duration // what the node puts before this never reaches the store
+	slow   time.Duration // and what it puts before this is written only then
+	late   []byte
 	waits  func() bool
 	send   func() error // the node's, for a newer message
 }
@@ -67,10 +70,27 @@ func (w *heldWorld) since() time.Duration { return time.Since(w.begun) }
 func (w *heldWorld) held() (out []assistantwire.RewindHeld) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if err := json.Unmarshal(w.store, &out); err != nil {
+	if err := json.Unmarshal(w.savedLocked(), &out); err != nil {
 		w.t.Fatal(err)
 	}
 	return out
+}
+
+func (w *heldWorld) savedLocked() []byte {
+	if w.late != nil && w.since() >= w.slow {
+		w.store, w.late = w.late, nil
+	}
+	return w.store
+}
+
+func (w *heldWorld) putLocked(raw []byte) {
+	switch at := w.since(); {
+	case at < w.lost:
+	case at < w.slow:
+		w.late = raw
+	default:
+		w.store, w.late = raw, nil
+	}
 }
 
 // live starts a node on what the store has.
@@ -79,6 +99,11 @@ func (w *heldWorld) live() {
 	ours, its := net.Pipe()
 	node, manager := rpc.New("node", ours), rpc.New("manager", its)
 	manager.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		if method == "state.load" {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return map[string]any{"sessions": map[string]any{"conversation": map[string]any{"rewind_held": json.RawMessage(w.savedLocked())}}}, nil
+		}
 		var q assistantwire.HeldRefused
 		if method != assistantwire.NodeHeldRefused || json.Unmarshal(params, &q) != nil || q.Reason == "" || q.Message.ID == "" {
 			w.t.Errorf("%s %s", method, params)
@@ -119,7 +144,7 @@ func (w *heldWorld) live() {
 			raw, _ := json.Marshal(mine)
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			w.store = raw
+			w.putLocked(raw)
 		}
 	}
 	record := func(ctx context.Context) {
@@ -130,6 +155,9 @@ func (w *heldWorld) live() {
 		defer w.mu.Unlock()
 		if w.inFile[m.ID] {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		w.tries[m.Text]++
 		how := goesIn
@@ -168,11 +196,13 @@ func (w *heldWorld) live() {
 	again := &sessionexec.Again{}
 	var replay func() error
 	replay = func() error {
-		defer queue.Take("conversation")()
-		err := runtimeextras.SendHeld(conn, node, "conversation", edit(conn), send)
+		release := queue.Take("conversation")
+		err := edit(conn).Send(conn, node, "conversation", send)
+		release()
 		if err != nil {
 			again.Run(conn, "conversation", func() bool { return replay() == nil })
 		}
+		again.Now(conn, "given up", func() bool { return edit(conn).GiveBack(conn, node, "conversation") == nil })
 		return err
 	}
 	w.waits = func() bool { state.Lock(); defer state.Unlock(); return runtimeextras.HeldWaits(mine) }
@@ -230,6 +260,8 @@ func TestEveryHeldMessageEndsOnce(t *testing.T) {
 		name     string
 		try      tries
 		keep     func(time.Duration, int) keeping
+		lost     time.Duration   // until when what the node puts gets lost
+		slow     time.Duration   // until when the store does not write what it is given
 		restarts []time.Duration // when the node starts again
 		away     time.Duration   // for how long there is no connection then
 		in, out  []string
@@ -249,8 +281,14 @@ func TestEveryHeldMessageEndsOnce(t *testing.T) {
 		{name: "and again with the next one", try: tries{A: always(dies), B: always(dies)}, in: []string{A, B, C}, busy: time.Minute},
 		{name: "the node starts again and again while it fails", try: tries{A: always(fails)}, restarts: []time.Duration{time.Second, time.Minute, 3 * time.Minute, 4 * time.Minute}, in: []string{B, C}, out: []string{A}, busy: 6 * time.Minute},
 		{name: "the manager is away over the time it has", try: tries{A: always(fails)}, restarts: []time.Duration{time.Minute}, away: 20 * time.Minute, in: []string{B, C}, out: []string{A}, busy: 22 * time.Minute},
-		{name: "the manager cannot keep it for long", try: tries{A: always(isRefused)}, keep: awayUntil(25*time.Minute, cannot), in: []string{B, C}, out: []string{A}, busy: time.Minute},
-		{name: "the manager never answers for long", try: tries{A: always(isRefused)}, keep: awayUntil(25*time.Minute, isSilent), in: []string{B, C}, out: []string{A}, busy: 2 * time.Minute},
+		{name: "the manager cannot keep it for long", try: tries{A: always(isRefused)}, keep: awayUntil(25*time.Minute, cannot), in: []string{B, C}, out: []string{A}},
+		{name: "the manager never answers for long", try: tries{A: always(isRefused)}, keep: awayUntil(25*time.Minute, isSilent), in: []string{B, C}, out: []string{A}},
+		{name: "it is refused for good, and that is stored late", try: tries{A: always(isRefused)}, slow: 2 * time.Minute, in: []string{B, C}, out: []string{A}, busy: 3 * time.Minute},
+		{name: "the node ends before it is stored that one is given up", try: tries{A: first(1, isRefused)}, lost: 4 * time.Second, restarts: []time.Duration{4 * time.Second}, in: []string{A, B, C}, busy: time.Minute},
+		{name: "its time is up while the manager is away, and it could go in by then", try: tries{A: until(2*time.Minute, fails)}, restarts: []time.Duration{time.Minute}, away: 20 * time.Minute, in: []string{B, C}, out: []string{A}, busy: 22 * time.Minute},
+		{name: "it went in, the node ended before it noted that, and its time is up", try: tries{A: func(_ time.Duration, n int) outcome {
+			return []outcome{fails, dies}[min(n, 2)-1]
+		}}, away: 20 * time.Minute, in: []string{A, B, C}, busy: 22 * time.Minute},
 		{name: "the manager's answer is lost and the message could go in by then", try: tries{A: until(6*time.Minute, fails)}, keep: func(_ time.Duration, n int) keeping {
 			if n < 4 {
 				return losesAnswer
@@ -262,7 +300,7 @@ func TestEveryHeldMessageEndsOnce(t *testing.T) {
 		for _, asked := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, newer message %v", tc.name, asked), func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
-					w := &heldWorld{t: t, try: tc.try, keep: tc.keep, begun: time.Now(), inFile: map[assistantwire.RewindHeldID]bool{}, kept: map[assistantwire.RewindHeldID]string{}, tries: map[string]int{}, dying: make(chan struct{})}
+					w := &heldWorld{t: t, try: tc.try, keep: tc.keep, lost: tc.lost, slow: tc.slow, begun: time.Now(), inFile: map[assistantwire.RewindHeldID]bool{}, kept: map[assistantwire.RewindHeldID]string{}, tries: map[string]int{}, dying: make(chan struct{})}
 					w.store, _ = json.Marshal([]assistantwire.RewindHeld{{Text: A}, runtimeextras.HeldTurnInput(assistantwire.RewindHeld{ClientMsgID: "m2"}).Hold(B, nil, false, ""), {Text: C, Supervision: true}})
 					w.live()
 					stop := time.After(40 * time.Minute)
@@ -277,6 +315,7 @@ func TestEveryHeldMessageEndsOnce(t *testing.T) {
 						case <-w.dying: // it ends by itself
 							w.dying = make(chan struct{})
 							w.end()
+							time.Sleep(tc.away) // sleep-ok: advances only the synctest virtual clock
 							w.live()
 						case <-tick.C:
 							if len(restarts) > 0 && w.since() >= restarts[0] {

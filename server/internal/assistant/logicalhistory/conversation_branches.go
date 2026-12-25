@@ -35,6 +35,7 @@ const (
 	pendingEditGroupTTL     = 5 * time.Minute
 	branchSnapshotPageLimit = 2000
 	branchSnapshotMaxPages  = 4
+	settleBranchTimeout     = 30 * time.Second
 	maxBranchPreviewRunes   = 160
 )
 
@@ -210,10 +211,11 @@ func (c *Component) clearEditGroup(machine, sid string, groupID proto.BranchGrou
 // conversation_branches as pending BEFORE forwarding to the node, commits on success (or discards
 // pending on failure), supersedes cached assistant.quotes, and attaches branch_id/branch_group_id.
 //
-// The node decides where it cuts, and may write more until then, so what is kept is what its answer says went (cutReport), not what
-// was read before. When this process or the connection ends in between, nothing is kept here: the node still has the branch in its
-// transcript and lists it (session.branches), which OverlayBranches shows for as long as no kept one names the same line. One
-// conversation is rewound once at a time, so no branch takes in what an earlier one has.
+// What is kept comes from one place. The node that does the rewind says in its answer what it took out (assistantwire.RewindReport), and
+// the branch, the quotes and the cards are made of that alone: what was read before, and the node's transcript afterwards, may both be
+// something else by then. What was read before counts only for a node that does not say. When this process or the connection ends in
+// between, nothing is kept here: the node still has the branch and lists it (session.branches), which OverlayBranches shows for as long
+// as no kept one names the same line. One conversation is rewound once at a time, so no branch takes in what an earlier one has.
 func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.NodeCall) (json.RawMessage, error) {
 	var req rewindCallParams
 	if err := json.Unmarshal(call.Params, &req); err != nil || req.SessionID == "" {
@@ -266,7 +268,10 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 	}
 
 	// Snapshot the active branch tail BEFORE mutating on the node.
-	shown, history, ok := s.readRewindSnapshotItems(ctx, machine, sid, logicalConv, req)
+	shown, history, ok := s.readBack(ctx, machine, sid, logicalConv, func(items []proto.Item) bool {
+		at := locateRewindTargetIndex(items, req)
+		return at >= 0 && lineStart(items, at) > 0 // and what it goes on after
+	})
 	kept := rewoundBranch{machine: machine, sid: sid, req: req, history: history, assistant: isAssistant}
 	if at := locateRewindTargetIndex(shown, req); ok && at >= 0 {
 		kept.cutAt(shown, at)
@@ -283,13 +288,14 @@ func (s *Component) Rewind(ctx context.Context, machine string, call devicewire.
 	}
 	innerCtx := context.WithValue(ctx, RewindInnerKey{}, true)
 	out, err := s.dispatchSessionRewind(innerCtx, machine, call, logicalConv)
-	ctx = context.WithoutCancel(ctx) // it happened: what it left is kept whoever still waits
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleBranchTimeout) // it happened: what it left is kept whoever still waits
+	defer cancel()
 	if err != nil {
 		_ = s.deletePendingBranch(ctx, kept.id)
 		return nil, err
 	}
 	report, out := readCutReport(out, logicalConv)
-	s.settleBranch(ctx, &kept, shown, report)
+	s.settleBranch(ctx, &kept, shown, logicalConv, report)
 	s.host.HistoryRewound(machine, sid)
 	if logicalConv != nil {
 		if active, ok := logicalConv.Active(); ok {
@@ -342,15 +348,21 @@ type rewoundBranch struct {
 	anchor proto.ItemID // the last item left, "" for none
 	target proto.Item   // the one it was cut at
 	items  []proto.Item
+	left   []proto.ItemID // more that went, from the middle of items
+}
+
+// lineStart is where the line of items[at] starts.
+func lineStart(items []proto.Item, at int) int {
+	for line := itemLineKey(proto.ItemID(items[at].ID)); at > 0 && line != "" && itemLineKey(proto.ItemID(items[at-1].ID)) == line; {
+		at--
+	}
+	return at
 }
 
 // cutAt takes everything from the line of shown[at] on.
 func (b *rewoundBranch) cutAt(shown []proto.Item, at int) {
 	b.target, b.anchor = shown[at], ""
-	for line := itemLineKey(proto.ItemID(b.target.ID)); at > 0 && line != "" && itemLineKey(proto.ItemID(shown[at-1].ID)) == line; {
-		at--
-	}
-	if at > 0 {
+	if at = lineStart(shown, at); at > 0 {
 		b.anchor = proto.ItemID(shown[at-1].ID)
 	}
 	b.items = shown[at:]
@@ -362,6 +374,9 @@ func (b *rewoundBranch) itemIDs() []string {
 		if it.ID != "" {
 			out = append(out, it.ID)
 		}
+	}
+	for _, id := range b.left {
+		out = append(out, string(id))
 	}
 	return out
 }
@@ -389,6 +404,7 @@ func (s *Component) keepPending(ctx context.Context, b *rewoundBranch) error {
 		FeedIDs:        feedIDs,
 		SourceHistory:  b.history,
 		Items:          b.items,
+		Omitted:        len(b.left),
 		CreatedAt:      time.Now().UTC(),
 	}); err != nil {
 		return err
@@ -397,11 +413,11 @@ func (s *Component) keepPending(ctx context.Context, b *rewoundBranch) error {
 	return nil
 }
 
-// settleBranch commits the branch that was kept before the rewind, when it is what the node says went. Otherwise it keeps what did
-// go in its place; without that it keeps nothing, since the node lists the branch itself.
-func (s *Component) settleBranch(ctx context.Context, kept *rewoundBranch, shown []proto.Item, report cutReport) {
-	real, same, err := s.reallyCut(ctx, *kept, shown, report)
-	if err == nil && !same {
+// settleBranch commits what the node says went, in place of what was kept before the rewind. When that cannot be kept nothing is: the
+// node lists the branch itself.
+func (s *Component) settleBranch(ctx context.Context, kept *rewoundBranch, shown []proto.Item, conv *db.LogicalConversation, report cutReport) {
+	real, err := s.reallyCut(ctx, *kept, shown, conv, report)
+	if err == nil && real.id == "" && len(real.items) > 0 {
 		err = s.keepPending(ctx, &real)
 	}
 	if err == nil && real.id != "" {
@@ -421,67 +437,61 @@ func (s *Component) settleBranch(ctx context.Context, kept *rewoundBranch, shown
 	*kept = real
 }
 
-// reallyCut is kept as the node's report has it; same says that it is that already.
-func (s *Component) reallyCut(ctx context.Context, kept rewoundBranch, shown []proto.Item, report cutReport) (real rewoundBranch, same bool, err error) {
-	if report.Target == "" || len(report.Items) == 0 && itemLineKey(report.Target) == itemLineKey(proto.ItemID(kept.target.ID)) {
-		return kept, true, nil // a node that says no more, or that it cut where it was asked to
-	}
-	if len(report.Items) > 0 && proto.ItemID(kept.target.ID) == report.Target && slices.Equal(kept.itemIDs(), report.Items) {
-		return kept, true, nil
+// reallyCut is the branch by the node's report. One that does not say what went was cut where it was asked to, or, when it names
+// another point, there; without that point among what was read nothing can be kept.
+func (s *Component) reallyCut(ctx context.Context, kept rewoundBranch, shown []proto.Item, conv *db.LogicalConversation, report cutReport) (real rewoundBranch, err error) {
+	if report.Cut == nil && (report.Target == "" || itemLineKey(report.Target) == itemLineKey(proto.ItemID(kept.target.ID))) {
+		return kept, nil
 	}
 	real = kept
-	real.id, real.group = "", ""
-	at := slices.IndexFunc(shown, func(it proto.Item) bool { return proto.ItemID(it.ID) == report.Target })
-	if at >= 0 {
-		real.cutAt(shown, at)
-	}
-	if len(report.Items) == 0 && at >= 0 {
-		return real, false, nil
-	}
-	// By the ids it reports. What was not read before the rewind, since it is from before that or was written after, is read now.
-	byID := map[string]proto.Item{}
-	for _, it := range shown {
-		byID[it.ID] = it
-	}
-	if len(report.Items) == 0 || slices.ContainsFunc(report.Items, func(id string) bool { _, ok := byID[id]; return !ok }) {
-		sub, err := s.readNodeSubtree(ctx, kept.machine, kept.sid, cmp.Or(report.Root, itemEntryUUID(report.Target)), false)
-		if err != nil {
-			return real, false, err
+	real.id, real.group, real.items = "", "", nil
+	if report.Cut == nil {
+		if at := slices.IndexFunc(shown, func(it proto.Item) bool { return proto.ItemID(it.ID) == report.Target }); at >= 0 {
+			real.cutAt(shown, at)
 		}
-		for _, it := range sub.items {
-			byID[it.ID] = it
-			if len(report.Items) == 0 {
-				report.old = append(report.old, it.ID)
-			}
-		}
+		return real, nil
 	}
-	real.items = nil
-	for _, id := range slices.Concat(report.Items, report.old) {
-		if it, ok := byID[id]; ok {
-			real.items = append(real.items, it)
-		}
-	}
-	if len(real.items) == 0 {
-		return real, false, errors.New("the node has none of the items it cut")
-	}
-	real.target = real.items[0]
+	real.items, real.left, real.anchor, real.target = report.Cut.Items, report.Cut.Omitted, report.Cut.After, report.Cut.Items[0]
 	if i := slices.IndexFunc(real.items, func(it proto.Item) bool { return proto.ItemID(it.ID) == report.Target }); i >= 0 {
 		real.target = real.items[i]
 	}
-	if report.After != "" {
-		real.anchor = report.After
+	if real.anchor == "" {
+		real.anchor, err = s.lastBeforeSegment(ctx, kept.machine, kept.sid, conv)
 	}
-	return real, false, nil
+	return real, err
 }
 
-// cutReport is what the node's answer to a rewind says went, by the ids the conversation shows. Items and After are missing from one
-// that was not asked, or does not know the question; Target, the first of them, from an even older one.
+// lastBeforeSegment is the last item before the active segment of conv, "" when that is its first: a cut at a segment's first item goes
+// on after it, and the node knows only its own segment. The segments before do not change any more, so it does not matter when this is
+// read.
+func (s *Component) lastBeforeSegment(ctx context.Context, machine, sid string, conv *db.LogicalConversation) (proto.ItemID, error) {
+	if conv == nil {
+		return "", nil
+	}
+	active, ok := conv.Active()
+	if !ok || active.Ordinal <= 1 {
+		return "", nil
+	}
+	last := func(items []proto.Item) proto.ItemID {
+		for _, it := range slices.Backward(items) {
+			if seg, _, _ := proto.ParseSegmentItemID(it.ID); it.ID != "" && seg != active.ID {
+				return proto.ItemID(it.ID)
+			}
+		}
+		return ""
+	}
+	items, _, ok := s.readBack(ctx, machine, sid, conv, func(items []proto.Item) bool { return last(items) != "" })
+	if !ok {
+		return "", errors.New("the conversation before the rewound part could not be read")
+	}
+	return last(items), nil
+}
+
+// cutReport is what the node's answer to a rewind says went, by the ids the conversation shows. Cut is missing from one that does not
+// know the question, Target, the first item that went, from an even older one.
 type cutReport struct {
-	Target proto.ItemID `json:"target_item_id"`
-	Items  []string     `json:"cut_item_ids"`
-	After  proto.ItemID `json:"cut_after_item_id"`
-	Root   string       `json:"cut_root_uuid"` // the line under which the node has them (session.branch_subtree)
-	old    []string
+	Target proto.ItemID                `json:"target_item_id"`
+	Cut    *assistantwire.RewindReport `json:"cut"`
 }
 
 // readCutReport takes the report out of the answer. The point it was cut at stays in, by its public id.
@@ -497,16 +507,23 @@ func readCutReport(out json.RawMessage, conv *db.LogicalConversation) (r cutRepo
 				}
 				return proto.SegmentItemID(active.ID, id)
 			}
-			r.Target, r.After = proto.ItemID(public(string(r.Target))), proto.ItemID(public(string(r.After)))
-			for i := range r.Items {
-				r.Items[i] = public(r.Items[i])
+			r.Target = proto.ItemID(public(string(r.Target)))
+			if r.Cut != nil {
+				r.Cut.After = proto.ItemID(public(string(r.Cut.After)))
+				for i := range r.Cut.Items {
+					r.Cut.Items[i].ID = public(r.Cut.Items[i].ID)
+				}
+				for i, id := range r.Cut.Omitted {
+					r.Cut.Omitted[i] = proto.ItemID(public(string(id)))
+				}
 			}
 		}
 	}
+	if r.Cut != nil && len(r.Cut.Items) == 0 {
+		r.Cut = nil
+	}
 	answer, err := editObject(out, func(doc map[string]json.RawMessage) {
-		for _, key := range []string{"cut_item_ids", "cut_after_item_id", "cut_root_uuid"} {
-			delete(doc, key)
-		}
+		delete(doc, "cut")
 		if r.Target != "" {
 			doc["target_item_id"], _ = json.Marshal(r.Target)
 		}
@@ -604,7 +621,8 @@ func attachBranchReplyFields(raw json.RawMessage, branchID proto.BranchID, group
 	return merged
 }
 
-func (c *Component) readRewindSnapshotItems(ctx context.Context, machine, sid string, logicalConv *db.LogicalConversation, req rewindCallParams) ([]proto.Item, string, bool) {
+// readBack reads the conversation's items from the end back until there are enough, or as many as a snapshot may take.
+func (c *Component) readBack(ctx context.Context, machine, sid string, logicalConv *db.LogicalConversation, enough func([]proto.Item) bool) ([]proto.Item, string, bool) {
 	snapCtx := histguard.WithLiveRead(context.WithValue(ctx, branchSnapshotReadKey{}, true))
 	var combined []proto.Item
 	var history string
@@ -648,7 +666,7 @@ func (c *Component) readRewindSnapshotItems(ctx context.Context, machine, sid st
 		if len(page.Items) > 0 {
 			combined = append(slices.Clone(page.Items), combined...)
 		}
-		if locateRewindTargetIndex(combined, req) >= 0 {
+		if enough(combined) {
 			return combined, history, true
 		}
 		hasMore := page.HasMore != nil && *page.HasMore
@@ -665,7 +683,7 @@ func (c *Component) readRewindSnapshotItems(ctx context.Context, machine, sid st
 		nextBefore := firstSeq
 		beforeSeq = &nextBefore
 	}
-	return combined, history, len(combined) > 0
+	return combined, history, true
 }
 
 func isRewindSnapshotUserItem(it proto.Item) bool {
@@ -1810,8 +1828,8 @@ func (c *Component) createPendingBranch(ctx context.Context, snap db.Conversatio
 		}
 	}
 	items := slices.Clone(snap.Items)
-	partial := false
-	total := len(items)
+	partial := snap.Omitted > 0
+	total := len(items) + snap.Omitted
 	if len(items) > db.MaxBranchSnapshotItems {
 		half := db.MaxBranchSnapshotItems / 2
 		items = append(slices.Clone(items[:half]), items[len(items)-half:]...)

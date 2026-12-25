@@ -149,7 +149,7 @@ func (n *branchTestNode) dispatch(method string, params json.RawMessage) (json.R
 			"code_restored": false,
 			"input_cleared": true,
 			"history":       n.history[sid],
-			"first_message": cut == 0, "target_item_id": cur[cut].ID, "moved": moved,
+			"first_message": cut == 0, "target_item_id": cur[cut].ID, "moved": moved, "cut": assistantwire.RewindReport{Items: cur[cut:], After: proto.ItemID(append([]proto.Item{{}}, cur...)[cut].ID)},
 		})
 
 	case assistantwire.DeviceSessionRewindPreview:

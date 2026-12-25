@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
@@ -254,7 +255,8 @@ type computer struct {
 
 	// manager answers a request in place of the harness when it says so (a computer with a store).
 	manager func(ctx context.Context, method string, params json.RawMessage) (out any, handled bool, err error)
-	store   *db.DB // when set, the hub is the real manager on this store (manager_test.go)
+	store   *db.DB        // when set, the hub is the real manager on this store (manager_test.go)
+	states  devices.Store // and has the nodes' states here, nil for the same
 
 	remote interface {
 		Call(ctx context.Context, method string, params, out any) error

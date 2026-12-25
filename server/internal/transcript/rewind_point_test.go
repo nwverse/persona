@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -459,22 +460,92 @@ func ids(items []proto.Item) string {
 	return strings.Join(out, " ")
 }
 
-// What a rewind left out is told by what was shown before and after it: the ids in order, and what it goes on after.
+// What a rewind left out is told by what was shown before and after it: the items in order, and what it goes on after. Of very many
+// the middle is told by its ids alone, and no picture travels with it.
 func TestCutOfIsWhatWent(t *testing.T) {
-	for _, tc := range []struct {
-		before, now []string
-		want        string
-	}{
-		{[]string{"a", "b", "c", "d"}, []string{"a", "b"}, `{"cut_after_item_id":"b","cut_item_ids":["c","d"],"cut_root_uuid":""}`},
-		{[]string{"a", "b"}, nil, `{"cut_after_item_id":"","cut_item_ids":["a","b"],"cut_root_uuid":""}`},
-		{[]string{"a", "b"}, []string{"a", "b", "c"}, `{}`},
-	} {
-		if got, _ := json.Marshal(CutOf(tc.before, tc.now).Report(true, RewindPlan{}, map[string]any{})); string(got) != tc.want {
-			t.Errorf("%v to %v: %s, want %s", tc.before, tc.now, got, tc.want)
+	list := func(names ...string) (out []proto.Item) {
+		for _, name := range names {
+			out = append(out, proto.Item{ID: name, Image: &proto.Image{Data: "AAAA"}})
 		}
-		if got := CutOf(tc.before, tc.now).Report(false, RewindPlan{}, map[string]any{}); len(got) != 0 {
+		return out
+	}
+	var many []string
+	for i := range MaxBranchItems + 3 {
+		many = append(many, strconv.Itoa(i))
+	}
+	for _, tc := range []struct {
+		before, now, want []string
+		after             string
+		omitted           []string
+	}{
+		{before: []string{"a", "b", "c", "d"}, now: []string{"a", "b"}, want: []string{"c", "d"}, after: "b"},
+		{before: []string{"a", "b"}, want: []string{"a", "b"}},
+		{before: []string{"a", "b"}, now: []string{"a", "b", "c"}},
+		{before: append([]string{"a"}, many...), now: []string{"a"}, after: "a", want: slices.Concat(many[:1000], many[1003:]), omitted: many[1000:1003]},
+	} {
+		raw, _ := json.Marshal(CutOf(list(tc.before...), list(tc.now...)).Report(true, func(items []proto.Item) { items[0].Withdrawn = true }, map[string]any{}))
+		var got struct {
+			Cut assistantwire.RewindReport `json:"cut"`
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		var omitted []string
+		for _, id := range got.Cut.Omitted {
+			omitted = append(omitted, string(id))
+		}
+		if ids(got.Cut.Items) != strings.Join(tc.want, " ") || string(got.Cut.After) != tc.after || !slices.Equal(omitted, tc.omitted) {
+			t.Errorf("%d to %d items: %d after %q, without %v", len(tc.before), len(tc.now), len(got.Cut.Items), got.Cut.After, omitted)
+		}
+		if slices.ContainsFunc(got.Cut.Items, func(it proto.Item) bool { return it.Image == nil || it.Image.Data != "" }) {
+			t.Error("a picture's data was told")
+		}
+		if len(got.Cut.Items) > 0 && !got.Cut.Items[0].Withdrawn {
+			t.Error("the items were not finished")
+		}
+		if got := CutOf(list(tc.before...), list(tc.now...)).Report(false, nil, map[string]any{}); len(got) != 0 {
 			t.Errorf("told unasked: %v", got)
 		}
+	}
+}
+
+// A rewind to the first message has a new transcript started in place of the old one. The old one is listed as a branch of the new
+// one, before its first message and after, and can be read.
+func TestATranscriptStartedAnewListsTheOldOne(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chat.jsonl")
+	write := func(lines ...string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	said := func(role, uuid, parent string) string {
+		return `{"type":"` + role + `","uuid":"` + uuid + `","parentUuid":` + parent + `,"timestamp":"2026-01-02T10:00:00Z","message":{"id":"m` + uuid + `","role":"` + role + `","content":[{"type":"text","text":"words of ` + uuid + `"}]}}`
+	}
+	// The first line is a record that shows, and no message: the rewind to the first message does not take it.
+	write(`{"type":"system","subtype":"api_error","uuid":"s0","parentUuid":null,"timestamp":"2026-01-02T10:00:00Z","durationMs":5}`,
+		said("user", "u1", "null"), said("assistant", "a1", `"u1"`), said("user", "u2", `"a1"`), said("assistant", "a2", `"u2"`))
+	if err := os.Rename(path, ResetPath(path)); err != nil {
+		t.Fatal(err)
+	}
+	write(said("user", "n1", "null"), said("assistant", "b1", `"n1"`))
+	f := NewFile(path)
+	if _, _, err := f.RefreshSpan(); err != nil {
+		t.Fatal(err)
+	}
+	shown, _, span := f.Page(0, 100)
+	if ids(shown) != "n1#0 b1#0" || !strings.HasSuffix(span.History, ".r1") {
+		t.Fatalf("shows %s, history %s", ids(shown), span.History)
+	}
+	got := f.Branches()
+	if len(got) != 1 || got[0].RootUUID != "u1" || got[0].AnchorUUID != "" || got[0].SupersededUUID != "n1" || !got[0].Manual || got[0].ItemCount != 4 {
+		t.Fatalf("branches %+v", got)
+	}
+	if items, _, err := f.Branch("u1", false); err != nil || ids(items) != "u1#0 a1#0 u2#0 a2#0" {
+		t.Fatalf("the branch has %s, %v", ids(items), err)
+	}
+	if _, _, err := f.Branch("u2", false); err == nil {
+		t.Fatal("a line inside it is a branch of its own")
 	}
 }
 

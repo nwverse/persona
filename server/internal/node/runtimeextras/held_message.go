@@ -50,9 +50,13 @@ func heldIDOf(ctx context.Context) assistantwire.RewindHeldID {
 // HeldEdit runs one change of a conversation's held messages, which are stored when it says that it changed them.
 type HeldEdit func(change func(held *[]assistantwire.RewindHeld) bool)
 
-// A held message ends in one of two ways, once: it went in, or the manager keeps it with the owner's undelivered messages. Until
-// then the stored list has it. It is sent while it has no Refused, in its order. Refused, once stored, is final: the message is
-// never sent again, whatever becomes of the call that gives it to the manager, so nothing behind it waits for that call.
+// A held message ends in one of two ways, once: it went in, or the manager lists it as not delivered. Until then the stored list has
+// it. The steps, in this order:
+//
+//  1. It is sent while it has no Refused, in its order (Send).
+//  2. Giving it up is a decision of the store: only once the manager has stored it (stored) does anything behind it move on, and is
+//     the manager asked to list it. A later node that reads the store decides the same.
+//  3. The manager is asked apart from that (GiveBack), for as long as it takes. No message waits for it.
 
 // next is the first message still to be sent. A message from before they had ids gets one.
 func (edit HeldEdit) next() (m assistantwire.RewindHeld, ok bool) {
@@ -102,26 +106,37 @@ func (edit HeldEdit) drop(id assistantwire.RewindHeldID) {
 	edit.change(id, func(*assistantwire.RewindHeld) (bool, bool) { return false, true })
 }
 
-func (edit HeldEdit) refuse(id assistantwire.RewindHeldID, reason string) {
-	edit.change(id, func(m *assistantwire.RewindHeld) (bool, bool) {
-		m.Refused = cmp.Or(reason, "refused")
-		return true, false
-	})
-}
-
 // heldGiveUp is how long a message that keeps failing holds up the ones behind it, from its first try on.
 const heldGiveUp = 5 * time.Minute
 
-// exhausted notes that a try of message id begun at started failed, and says whether it has been tried for long enough.
-func (edit HeldEdit) exhausted(id assistantwire.RewindHeldID, started time.Time) (done bool) {
-	edit.change(id, func(m *assistantwire.RewindHeld) (first, _ bool) {
-		if first = m.FailedAt == 0; first {
-			m.FailedAt = started.Unix()
+// deadline is until when m may be sent, once a try has failed.
+func deadline(m assistantwire.RewindHeld) time.Time { return time.Unix(m.FailedAt, 0).Add(heldGiveUp) }
+
+// failed notes that a try of m, begun at started, failed for reason, and says whether m is given up: it was the last one (final), or
+// its time is up. The first failure and when that was are kept for a node that has only them to go by.
+func (edit HeldEdit) failed(m assistantwire.RewindHeld, started time.Time, reason string, final bool) (over bool) {
+	edit.change(m.ID, func(m *assistantwire.RewindHeld) (changed, _ bool) {
+		if m.FailedAt == 0 {
+			m.FailedAt, m.Failure, changed = started.Unix(), reason, true
 		}
-		done = time.Since(time.Unix(m.FailedAt, 0)) >= heldGiveUp
-		return first, false
+		if over = final || !time.Now().Before(deadline(*m)); over {
+			if !final {
+				reason = m.Failure // the last try may only say that there was no time left
+			}
+			m.Refused, changed = cmp.Or(reason, "refused"), true
+		}
+		return changed, false
 	})
-	return done
+	return over
+}
+
+// refused is every message that is given up.
+func (edit HeldEdit) refused() (out []assistantwire.RewindHeld) {
+	edit(func(held *[]assistantwire.RewindHeld) bool {
+		out = slices.DeleteFunc(slices.Clone(*held), func(m assistantwire.RewindHeld) bool { return m.Refused == "" })
+		return false
+	})
+	return out
 }
 
 // HeldWaits says whether any of held is still to be sent.
@@ -130,11 +145,11 @@ func HeldWaits(held []assistantwire.RewindHeld) bool {
 }
 
 // BeginBehindHeld is begin, the turn of a newer message at conversation's input, once nothing is held any more: messages may
-// be held again while it waits for its turn. replay sends them; while they do not go in, neither does the newer one: it is refused
-// as busy, which the manager keeps for later. waits says whether any is held that it has to stay behind.
+// be held again while it waits for its turn. replay sends them and says whether one is left that it has to stay behind; then it is
+// refused as busy, which the manager keeps for later. waits says whether one came since.
 func BeginBehindHeld(waits func() bool, replay func() error, begin func() (func(), error), lang i18n.Lang) (func(), error) {
 	for {
-		if err := replay(); err != nil && waits() {
+		if err := replay(); err != nil {
 			data, _ := json.Marshal(map[string]any{"delivered": "none", "reason": assistantwire.BusyReasonTurn, "retryable": true})
 			return nil, &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: i18n.T(lang, "rpc-errors.assistant_held_ahead"), Data: data}
 		}
@@ -155,24 +170,28 @@ func PopHeld(ctx context.Context, held *[]assistantwire.RewindHeld) (popped bool
 }
 
 const (
-	heldSendTimeout = 150 * time.Second // as a lost task's message
-	heldKeepTimeout = 30 * time.Second
+	heldSendTimeout  = 150 * time.Second // as a lost task's message
+	heldStoreTimeout = 20 * time.Second  // as state.load
+	heldKeepTimeout  = 30 * time.Second
 )
 
-// SendHeld sends conversation session its held messages (edit), one at a time and in order, while the connection conn lasts (nil:
-// the node never served), and gives the manager on peer the ones that never go in. It returns nil only when none is left; after an
-// error the caller tries again (sessionexec.Again). send returns nil for a message that is in already. Never sent are Persona's own
-// automatic "Continue", since the rewind cut or stopped the turn it is for and nobody's words are lost with it, and one that the
-// conversation refuses for good, that may have arrived, or that has not gone in for heldGiveUp.
-func SendHeld(conn context.Context, peer *rpc.Peer, session string, edit HeldEdit, send func(context.Context, assistantwire.RewindHeld) error) error {
+var errNoManager = errors.New("no manager to keep the refused messages")
+
+// Send sends conversation session its held messages, one at a time and in order, while the connection conn lasts (nil: the node never
+// served). It returns nil once each went in or is given up; after an error the caller tries again (sessionexec.Again), and what is
+// newer waits. send returns nil for a message that is in already, and its context ends when the message's time is up, so a try after
+// that only finds out whether it went in. Never sent are Persona's own automatic "Continue", since the rewind cut or stopped the turn
+// it is for and nobody's words are lost with it, and one that the conversation refuses for good or that may have arrived.
+func (edit HeldEdit) Send(conn context.Context, peer *rpc.Peer, session string, send func(context.Context, assistantwire.RewindHeld) error) error {
 	if conn == nil {
 		conn = context.Background()
 	}
-	return errors.Join(edit.sendAll(conn, send), edit.handOver(conn, peer, session))
-}
-
-func (edit HeldEdit) sendAll(conn context.Context, send func(context.Context, assistantwire.RewindHeld) error) error {
-	for m, ok := edit.next(); ok; m, ok = edit.next() {
+	for sure := []assistantwire.RewindHeldID(nil); ; {
+		m, more := edit.next()
+		var err error
+		if sure, err = edit.stored(conn, peer, session, sure); err != nil || !more {
+			return err
+		}
 		if conn.Err() != nil {
 			return conn.Err()
 		}
@@ -181,42 +200,81 @@ func (edit HeldEdit) sendAll(conn context.Context, send func(context.Context, as
 			continue
 		}
 		started := time.Now()
-		ctx, cancel := context.WithTimeout(context.WithValue(conn, sendingHeldKey{}, m.ID), heldSendTimeout)
-		err := send(ctx, m)
+		until := started.Add(heldSendTimeout)
+		if m.FailedAt != 0 && deadline(m).Before(until) {
+			until = deadline(m)
+		}
+		ctx, cancel := context.WithDeadline(context.WithValue(conn, sendingHeldKey{}, m.ID), until)
+		err = send(ctx, m)
 		cancel()
 		switch {
 		case err == nil, !edit.has(m.ID): // recorded as in, whatever failed after that
 			edit.drop(m.ID)
 		case conn.Err() != nil:
 			return conn.Err()
-		case heldRefused(err), sessionexec.MaybeDelivered(err), edit.exhausted(m.ID, started):
-			edit.refuse(m.ID, reasonOf(err))
-		default:
+		case !edit.failed(m, started, reasonOf(err), heldRefused(err) || sessionexec.MaybeDelivered(err)):
 			return err
 		}
 	}
-	return nil
 }
 
-// handOver gives the manager every message that is refused. The manager knows one it has already by its id, so a call whose answer
-// was lost is made again. The context is its own: the one of the send is over when that is why the message is given up.
-func (edit HeldEdit) handOver(conn context.Context, peer *rpc.Peer, session string) error {
-	var refused []assistantwire.RewindHeld
-	edit(func(held *[]assistantwire.RewindHeld) bool {
-		refused = slices.DeleteFunc(slices.Clone(*held), func(m assistantwire.RewindHeld) bool { return m.Refused == "" })
-		return false
-	})
-	if len(refused) == 0 {
-		return nil
+// stored returns the messages that are given up once the manager's store says so too, or an error. sure are the ones it said so of
+// before. state.put has no answer, but state.load reads what was put before it (as saveStopCause goes by). A stored message whose
+// time is up is given up for whoever reads it, with or without Refused.
+func (edit HeldEdit) stored(conn context.Context, peer *rpc.Peer, session string, sure []assistantwire.RewindHeldID) ([]assistantwire.RewindHeldID, error) {
+	var ids []assistantwire.RewindHeldID
+	for _, m := range edit.refused() {
+		ids = append(ids, m.ID)
+	}
+	if !slices.ContainsFunc(ids, func(id assistantwire.RewindHeldID) bool { return !slices.Contains(sure, id) }) {
+		return ids, nil
 	}
 	if peer == nil {
-		return errors.New("no manager to keep the refused messages")
+		return nil, errNoManager
 	}
-	ctx, cancel := context.WithTimeout(conn, heldKeepTimeout)
+	ctx, cancel := context.WithTimeout(conn, heldStoreTimeout)
 	defer cancel()
-	for _, m := range refused {
+	var saved struct {
+		Sessions map[string]struct {
+			Held []assistantwire.RewindHeld `json:"rewind_held"`
+		} `json:"sessions"`
+	}
+	if err := peer.Call(ctx, "state.load", map[string]string{"stop_session_id": session}, &saved); err != nil {
+		return nil, fmt.Errorf("whether a given up message is stored: %w", err)
+	}
+	for _, m := range saved.Sessions[session].Held {
+		over := m.Refused != "" || m.FailedAt != 0 && !time.Now().Before(deadline(m))
+		if !over && (m.ID == "" || slices.Contains(ids, m.ID)) {
+			return nil, errors.New("the manager has not stored yet that a message is given up")
+		}
+	}
+	return ids, nil
+}
+
+// HeldRefused says whether the manager still has to be asked to list any of held (GiveBack).
+func HeldRefused(held []assistantwire.RewindHeld) bool {
+	return slices.ContainsFunc(held, func(m assistantwire.RewindHeld) bool { return m.Refused != "" })
+}
+
+// GiveBack has the manager on peer list every message that is given up, and forgets it. The manager knows one it has already by its id,
+// so a call whose answer was lost is made again.
+func (edit HeldEdit) GiveBack(conn context.Context, peer *rpc.Peer, session string) error {
+	if conn == nil {
+		conn = context.Background()
+	}
+	ids, err := edit.stored(conn, peer, session, nil)
+	if err != nil {
+		return err
+	}
+	for _, m := range edit.refused() {
+		if !slices.Contains(ids, m.ID) { // given up since: whoever did that asks again
+			continue
+		}
 		q := assistantwire.HeldRefused{SessionID: wireids.SessionID(session), Message: m, Reason: m.Refused}
-		if err := peer.Call(ctx, assistantwire.NodeHeldRefused, q, nil); err != nil {
+		ctx, cancel := context.WithTimeout(conn, heldKeepTimeout)
+		err := peer.Call(ctx, assistantwire.NodeHeldRefused, q, nil)
+		cancel()
+		if err != nil {
 			return fmt.Errorf("the manager did not keep a refused message: %w", err)
 		}
 		edit.drop(m.ID)
