@@ -48,7 +48,7 @@ import { ANSWERED_LIST_MAX, cardFold, cardLine, nextWaiting, showsAnswered } fro
 import { useCardCut, useFitsAboveRow } from "./card-cut";
 import { FoldRow } from "./FoldRow";
 import { answeredShown, answeredTally, keptAnswers, latestAnswer, nextRun, runPosition, tallyDetail, answeredHideAt } from "./card-stack";
-import { CardDetails, CardFold, CardText, WholeText } from "./CardDetails";
+import { CardDetails, CardText, WholeText } from "./CardDetails";
 import { agentName, sessionAgent } from "../../lib/agent-kind";
 import { conversationRoute } from "../../lib/conversation-page";
 import { cardState, requestRoute } from "../../lib/card-focus";
@@ -1138,7 +1138,6 @@ function PlanCard({ ix, canReview }: { ix: Interaction; canReview: boolean }) {
 // The complete tool-approval card loads with the first permission interaction, keeping its optional clarification UI
 // and permission editor out of the first screen. Its slot stays identifiable while the chunk loads or cannot load.
 const PermissionCard = lazyPage(() => import("./PermissionCard").then((m) => m.PermissionCard));
-const PermissionBody = lazyPage(() => import("./PermissionCard").then((m) => m.PermissionBody));
 // A card the assistant answered for the user (its "Change answer"): drawn only after such an answer, so its chunk is off
 // the first screen and loads with the first one (the idle tier has no room for it).
 const DelegatedCard = lazyPage(() => import("./Delegated").then((m) => m.DelegatedCard));
@@ -1395,39 +1394,12 @@ function DelegateContext({ lines, className = "mb-2" }: { lines: ReturnType<type
   );
 }
 
-interface ReadQuestionBlock {
-  header?: string;
-  question: string;
-  options: { label: string; description?: string }[];
-}
-
-/** Splits either multiple structured questions or the flattened multi-question text orcahost sends for locked apps
- *  ("1. Q\n• Choice — desc\n\n2. Q2\n• Choice") into structured blocks so the web card lays them out cleanly. */
-function readQuestions(questions: Interaction["questions"]): ReadQuestionBlock[] {
+/** Whether a question card to read holds several questions (either multiple entries or orcahost's flattened blocks). */
+function isMultiReadQuestion(questions: Interaction["questions"]): boolean {
   const qs = questions ?? [];
-  if (qs.length > 1) {
-    return qs.map((q) => ({ header: q.header, question: q.question, options: q.options ?? [] }));
-  }
-  if (qs.length === 1 && !(qs[0].options?.length) && qs[0].question.includes("\n")) {
-    const blocks = qs[0].question.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
-    const parsed = blocks.map((block) => {
-      const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
-      const options: { label: string; description?: string }[] = [];
-      const qLines: string[] = [];
-      for (const line of lines) {
-        if (line.startsWith("• ")) {
-          const rest = line.slice(2);
-          const sep = rest.indexOf(" — ");
-          options.push(sep >= 0 ? { label: rest.slice(0, sep), description: rest.slice(sep + 3) } : { label: rest });
-        } else {
-          qLines.push(line);
-        }
-      }
-      return { question: qLines.join("\n"), options };
-    });
-    if (parsed.length > 1 || parsed.some((p) => p.options.length > 0)) return parsed;
-  }
-  return qs.map((q) => ({ header: q.header, question: q.question, options: q.options ?? [] }));
+  if (qs.length > 1) return true;
+  if (qs.length === 1 && !(qs[0].options?.length) && qs[0].question.includes("\n\n")) return true;
+  return false;
 }
 
 /** A card a task's supervisor holds (lib/supervisor-held.ts), or a request only another app takes the answer to
@@ -1436,46 +1408,19 @@ function readQuestions(questions: Interaction["questions"]): ReadQuestionBlock[]
 function SupervisorHeldCard({ ix }: { ix: Interaction }) {
   const about = useContext(CardAbout);
   const supHeld = supervisorHeld(ix);
-  const readApp = supHeld ? undefined : cardToRead(ix);
-  const toRead = readApp !== undefined;
-  const plan = toRead && ix.kind === "plan";
-  const permission = toRead && ix.kind === "permission";
-  const question = toRead && ix.kind === "question";
-  const blocks = question ? readQuestions(ix.questions) : [];
-  const multi = blocks.length > 1;
-  const single = blocks.length === 1 ? blocks[0] : null;
-  const renderChoices = (options: { label: string; description?: string }[]) => (
-    <ul className="flex min-w-0 list-disc flex-col gap-1 pl-4 text-meta leading-snug text-ink">
-      {options.map((o) => (
-        <li key={o.label} className="[overflow-wrap:anywhere]">
-          <span className="font-medium text-ink">{o.label}</span>
-          {o.description && <span className="text-ink-2"> — {o.description}</span>}
-        </li>
-      ))}
-    </ul>
-  );
-  const multiList = multi ? (
-    <div className="flex min-w-0 flex-col gap-3">
-      {blocks.map((b, i) => (
-        <div key={i} className="flex min-w-0 flex-col gap-1">
-          {b.header && <span className="text-submeta font-medium text-ink-3">{b.header}</span>}
-          <p className="text-meta font-medium leading-snug text-ink whitespace-pre-wrap [overflow-wrap:anywhere]">{b.question}</p>
-          {b.options.length > 0 && renderChoices(b.options)}
-        </div>
-      ))}
-    </div>
-  ) : null;
-  const singleChoices = single && single.options.length > 0 ? renderChoices(single.options) : null;
+  const toRead = !supHeld && cardToRead(ix) !== undefined;
+  const multi = toRead && ix.kind === "question" && isMultiReadQuestion(ix.questions);
+  const singleQ = toRead && ix.kind === "question" && !multi ? ix.questions?.[0] : undefined;
   const kicker = toRead
-    ? (plan ? t("chat-interactions.plan_kicker")
-      : permission ? t("chat-interactions.permission_kicker")
-      : (single?.header || t("chat-interactions.question")))
+    ? (ix.kind === "plan" ? t("chat-interactions.plan_kicker")
+      : ix.kind === "permission" ? t("chat-interactions.permission_kicker")
+      : (singleQ?.header || t("chat-interactions.question")))
     : t("chat-delegate.supervisor_held");
   const title = toRead
-    ? (plan ? t("chat-interactions.plan_title")
-      : permission ? t("chat-delegate.supervisor_held_permission", { tool: cardToolName(ix) || ix.tool_name || "" })
-      : multi ? t("chat-cardblocked.questions_title")
-      : single ? single.question
+    ? (ix.kind === "plan" ? t("chat-interactions.plan_title")
+      : ix.kind === "permission" ? t("chat-delegate.supervisor_held_permission", { tool: cardToolName(ix) || ix.tool_name || "" })
+      : multi ? t("chat-interactions.question")
+      : singleQ ? singleQ.question
       : about || t("chat-interactions.screen_title"))
     : (ix.kind === "screen" ? ix.dialog?.question || t("chat-interactions.screen_title")
       : ix.kind === "plan" ? t("chat-interactions.plan_title")
@@ -1489,14 +1434,9 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
       looking={supHeld}
       kicker={kicker}
       title={title}
+      titleContent={multi ? <Suspense fallback={title}><CardToReadMultiTitle /></Suspense> : undefined}
       footer={toRead ? (
-        <>
-          <p data-card-to-read={readApp} role="status" className="flex min-w-0 flex-1 basis-56 items-start gap-1.5 text-label leading-snug text-ink-2">
-            <Icon name="monitor" size={13} stroke={2.2} className="mt-0.5 shrink-0 text-ink-3" />
-            <span className="min-w-0 [overflow-wrap:anywhere]">{t("chat-cardblocked.orca")}</span>
-          </p>
-          <Suspense fallback={null}><CardToReadStop ix={ix} /></Suspense>
-        </>
+        <Suspense fallback={null}><CardToReadFooter ix={ix} /></Suspense>
       ) : (
         <p data-supervisor-held className="flex min-w-0 items-start gap-1.5 text-label leading-snug text-ink-2">
           <Icon name="eye" size={13} stroke={2.2} className="mt-px shrink-0 text-ink-3" />
@@ -1504,20 +1444,11 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
         </p>
       )}
     >
-      {plan ? (
-        <CardText id={`${ix.id}:plan`} title={t("chat-interactions.plan_title")} text={ix.plan ?? ""} look="markdown" lines={6}
-          className="rounded-control bg-inset px-3 py-2.5 shadow-hairline" />
-      ) : permission ? (
-        <Suspense fallback={<Loading />}><PermissionBody ix={ix} /></Suspense>
-      ) : multi && multiList ? (
-        <div className="rounded-control bg-inset px-3 py-2.5 shadow-hairline">
-          <CardFold id={`${ix.id}:questions`} title={t("chat-cardblocked.questions_title")} whole={multiList}>{multiList}</CardFold>
-        </div>
-      ) : singleChoices ? (
-        <CardFold id={`${ix.id}:choices`} title={single!.question} whole={singleChoices}>{singleChoices}</CardFold>
-      ) : !question && detail && detail !== title ? (
-        <p className="text-meta leading-snug break-words whitespace-pre-wrap text-ink-2">{detail}</p>
-      ) : null}
+      {toRead ? (
+        <Suspense fallback={<Loading />}><CardToReadBody ix={ix} fallback={detail && detail !== title ? detail : undefined} /></Suspense>
+      ) : (
+        detail && detail !== title && <p className="text-meta leading-snug break-words whitespace-pre-wrap text-ink-2">{detail}</p>
+      )}
     </Card>
   );
 }
@@ -1811,7 +1742,9 @@ export function AnsweredSummary({ answered }: { answered: Answered[] }) {
 /** Under a card this page can't answer (#7497): why, and Live link where there is one. Its own chunk, loaded with the
  *  first blocked card, since most cards are answerable; until it is in, the card stays as it is. */
 const CardBlockedLine = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardBlockedLine));
-const CardToReadStop = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadStop));
+const CardToReadBody = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadBody));
+const CardToReadFooter = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadFooter));
+const CardToReadMultiTitle = lazyPage(() => import("./CardBlockedLine").then((m) => m.CardToReadMultiTitle));
 
 function QueuedAnswerAction({ ix }: { ix: Interaction }) {
   const [sending, setSending] = useState(false);
