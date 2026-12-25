@@ -194,8 +194,9 @@ func searchCandidateMatchesFilters(c searchCandidate, project, harness string, s
 // and hit reading to the sessionexec scan engine. The prefilter is built once
 // per scan, exactly as the old scan built it once for every candidate.
 type sessionSearchSource struct {
-	n  *Node
-	pf *sessionsearch.Prefilter
+	n       *Node
+	pf      *sessionsearch.Prefilter
+	maxHits int // per-session hit cap (sessionexec.MaxHitsFor); 0 reads as the cross-session cap
 }
 
 func (s sessionSearchSource) Candidates(ctx context.Context) []sessionexec.SearchCandidate {
@@ -207,7 +208,7 @@ func (s sessionSearchSource) CodexAppFile(ctx context.Context, id string) (strin
 }
 
 func (s sessionSearchSource) Hits(ctx context.Context, c sessionexec.SearchCandidate, words []string, includeTools bool) (devicewire.SearchSession, int, bool, bool) {
-	return s.n.searchCandidateHits(ctx, c, words, s.pf, includeTools)
+	return s.n.searchCandidateHitsMax(ctx, c, words, s.pf, includeTools, s.maxHits)
 }
 
 // sessionsSearchScan is sessions.search's only backend today ("scan", docs/plans/plan-session-search.md section
@@ -215,7 +216,7 @@ func (s sessionSearchSource) Hits(ctx context.Context, c sessionexec.SearchCandi
 // the already-folded query (searchtext.Words). The bounded loop, filters and truncation live in sessionexec.Scan;
 // this node supplies discovery and transcript reads.
 func (n *Node) sessionsSearchScan(ctx context.Context, words []string, p devicewire.SessionsSearchParams, limit int) devicewire.SessionsSearchReply {
-	return sessionexec.Scan(ctx, sessionSearchSource{n: n, pf: sessionsearch.NewPrefilter(words)}, words, p, limit)
+	return sessionexec.Scan(ctx, sessionSearchSource{n: n, pf: sessionsearch.NewPrefilter(words), maxHits: sessionexec.MaxHitsFor(p)}, words, p, limit)
 }
 
 func addUncovered(m map[string]int, program string) map[string]int {
@@ -227,13 +228,22 @@ func addUncovered(m map[string]int, program string) map[string]int {
 // (the caller's own size cap, sessions_search.go), and partial is true when ctx ended before every older segment
 // of a continued Codex thread was searched.
 func (n *Node) searchCandidateHits(ctx context.Context, c searchCandidate, words []string, pf *sessionsearch.Prefilter, includeTools bool) (sess devicewire.SearchSession, hitBytes int, partial bool, ok bool) {
+	return n.searchCandidateHitsMax(ctx, c, words, pf, includeTools, searchMaxHitsPerSession)
+}
+
+// searchCandidateHitsMax is searchCandidateHits with the caller's own per-session hit cap: a search scoped to one
+// session (SessionsSearchParams.SessionID) lists up to sessionexec.SearchMaxHitsScoped of its hits.
+func (n *Node) searchCandidateHitsMax(ctx context.Context, c searchCandidate, words []string, pf *sessionsearch.Prefilter, includeTools bool, maxHits int) (sess devicewire.SearchSession, hitBytes int, partial bool, ok bool) {
+	if maxHits <= 0 {
+		maxHits = searchMaxHitsPerSession
+	}
 	sess = devicewire.SearchSession{SessionID: wireids.SessionID(c.ID), Harness: c.Harness, Cwd: c.Cwd, Title: c.Title, UpdatedAt: c.Mtime}
 	moreHits := 0
 	if c.Path != "" {
 		if sessionsearch.FileMayMatch(ctx, c.Path, pf) {
 			f, items, err := n.searchTranscript(c.ID, c.Path)
 			if err == nil {
-				hits, more, n := searchItemsForHits(f, items, words, includeTools, searchMaxHitsPerSession-len(sess.Hits))
+				hits, more, n := searchItemsForHits(f, items, words, includeTools, maxHits-len(sess.Hits))
 				sess.Hits = append(sess.Hits, hits...)
 				moreHits += more
 				hitBytes += n
@@ -247,7 +257,7 @@ func (n *Node) searchCandidateHits(ctx context.Context, c searchCandidate, words
 			partial = true
 			break
 		}
-		if len(sess.Hits) >= searchMaxHitsPerSession {
+		if len(sess.Hits) >= maxHits {
 			break
 		}
 		if !sessionsearch.FileMayMatch(ctx, old, pf) {
@@ -262,7 +272,7 @@ func (n *Node) searchCandidateHits(ctx context.Context, c searchCandidate, words
 		if err != nil {
 			continue
 		}
-		hits, more, n := searchItemsForHits(of, items, words, includeTools, searchMaxHitsPerSession-len(sess.Hits))
+		hits, more, n := searchItemsForHits(of, items, words, includeTools, maxHits-len(sess.Hits))
 		for i := range hits {
 			hits[i].ItemID, hits[i].Seq, hits[i].Segment = "", 0, "older"
 		}

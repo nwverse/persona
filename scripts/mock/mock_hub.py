@@ -28067,6 +28067,27 @@ class H(BaseHTTPRequestHandler):
                 step = max(1, int(os.environ["MOCK_PERF_METRIC_STEP"]))
             return self.send_json({"metrics": machine_metrics(p.split("/")[4], secs, step), "range": r, "step": step})
         if p == "/api/v1/sessions": return self.send_json(*paged_sessions(q))
+        if p == "/api/v1/sessions/content-search" and q.get("session_id", [""])[0]:
+            # Search in chat over the whole session (#41062): every word in one item's text, newest first, as the node's
+            # scoped sessions.search answers; the other forms of the route are not mocked.
+            sid, mid = q["session_id"][0], q.get("machine_id", [""])[0]
+            words = q.get("query", [""])[0].lower().split()
+            hits = []
+            for x in reversed(find_items(sid)):
+                text = x.get("text") or ""
+                low = text.lower()
+                if not words or x.get("kind") != "text" or not all(w in low for w in words):
+                    continue
+                at = low.find(words[0])
+                start = max(0, at - 40)
+                snippet = ("…" if start else "") + text[start:at + len(words[0]) + 80].replace("\n", " ")
+                lead = at - start + (1 if start else 0)
+                hits.append({"item_id": x["id"], "seq": x["seq"], "role": x.get("role", "assistant"), "snippet": snippet,
+                             "ranges": [[lead, lead + len(words[0])]]})
+            results = [{"session_id": sid, "machine_id": mid, "harness": "claude", "hits": hits[:100],
+                        "more_hits": max(0, len(hits) - 100)}] if hits else []
+            return self.send_json({"results": results, "computers": [{"machine_id": mid, "status": "searched", "backend": "scan"}],
+                                   "scoped": True})
         if tasks_area(self, "GET", p, None): return
         if p == "/api/v1/todos": return self.send_json({"todos": sorted_todos()})
         if p.startswith("/api/v1/todos/") and p.endswith("/decisions") and p.count("/") == 5:

@@ -5,7 +5,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ChatSearchHit, ChatSearchResults, SearchCategory } from "../../lib/chat-search";
 import { foldHolding } from "../../lib/chat-search-history";
-import { groupHits, searchChat, snippetParts } from "../../lib/chat-search-match";
+import { groupHits, SEARCH_LIMIT, searchChat, snippetParts } from "../../lib/chat-search-match";
+import { mergeRemoteHits, searchWholeSession, type RemoteChatSearch } from "../../lib/chat-search-remote";
 import type { Item } from "../../lib/types";
 import { t } from "../../i18n";
 import { Button, Dialog, Spinner } from "../../ui/atoms";
@@ -41,6 +42,8 @@ export interface ChatSearchProps {
   items?: Item[];
   /** When set, fetches folded work ranges on demand while the search dialog is open. */
   foldSession?: { mid: string; sid: string; history?: string };
+  /** When set, the hub also searches the turns of this session that are not loaded (chat-search-remote.ts). */
+  remoteSession?: { mid: string; sid: string };
   /** The folded work is being fetched for the search (useFoldSearch). */
   foldsLoading?: boolean;
   /** Some folded work is not searched (its fetch failed, or past the budget). */
@@ -73,6 +76,7 @@ export function ChatSearch({
   onQuery,
   items = NO_ITEMS,
   foldSession,
+  remoteSession,
   foldsLoading = false,
   foldsPartial = false,
   rounds,
@@ -116,11 +120,32 @@ export function ChatSearch({
   );
   // only while the panel shows: the query stays after a pick, and the chat keeps changing under it. A controlled
   // result set or matcher replaces searchChat but keeps the same debounce path.
-  const results = useMemo(() => {
+  const localResults = useMemo(() => {
     if (!open) return NO_RESULTS;
     if (hasControlledResults) return controlledResultsStale ? NO_RESULTS : controlledResults;
     return (searchItems ?? searchChat)(searchableItems, effectiveApplied);
   }, [open, searchableItems, effectiveApplied, hasControlledResults, controlledResults, controlledResultsStale, searchItems]);
+  // The turns that are not loaded: asked of the hub once the query settles, while there is history above. The loaded
+  // turns' hits show at once; the hub's join them, and a hub or computer that cannot answer leaves today's search.
+  const remoteMid = remoteSession?.mid;
+  const remoteSid = remoteSession?.sid;
+  const remoteQuery = open && hasMore && remoteMid && remoteSid && !hasControlledResults ? effectiveApplied.trim() : "";
+  const [remote, setRemote] = useState<{ key: string; found?: RemoteChatSearch }>();
+  const remoteKey = remoteQuery ? JSON.stringify([remoteMid, remoteSid, remoteQuery]) : "";
+  useEffect(() => {
+    if (!remoteKey || !remoteMid || !remoteSid) return;
+    const ctl = new AbortController();
+    searchWholeSession(remoteMid, remoteSid, remoteQuery, ctl.signal).then(
+      (found) => ctl.signal.aborted || setRemote({ key: remoteKey, found }),
+      () => ctl.signal.aborted || setRemote({ key: remoteKey }),
+    );
+    return () => ctl.abort();
+  }, [remoteKey, remoteMid, remoteSid, remoteQuery]);
+  const remoteSettled = remote?.key === remoteKey;
+  const remoteFound = remoteKey && remoteSettled ? remote?.found : undefined;
+  const remoteSearching = Boolean(remoteKey) && !remoteSettled;
+  const loadedIds = useMemo(() => new Set(searchableItems.map((i) => i.id)), [searchableItems]);
+  const results = useMemo(() => mergeRemoteHits(localResults, remoteFound, loadedIds, SEARCH_LIMIT), [localResults, remoteFound, loadedIds]);
   const groups = useMemo(() => groupHits(results.hits), [results.hits]);
 
   const [internalLoading, setInternalLoading] = useState(false);
@@ -224,7 +249,7 @@ export function ChatSearch({
             aria-label={t("chat-chatsearch.placeholder")}
             className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-ink-3"
           />
-          {searching && <Spinner size={12} />}
+          {(searching || remoteSearching) && <Spinner size={12} />}
         </label>
         <div className="flex flex-col gap-0.5 px-1 text-[12px] text-ink-3">
           <span>{t("chat-chatsearch.summary", { hits: count, rounds })}</span>
@@ -257,7 +282,9 @@ export function ChatSearch({
               </section>
             ))
           )}
-          <p className="px-1 py-2 text-[11.5px] leading-relaxed text-ink-3">{t("chat-chatsearch.footnote")}</p>
+          <p className="px-1 py-2 text-[11.5px] leading-relaxed text-ink-3" data-search-scope={remoteFound?.whole ? "whole" : "loaded"}>
+            {remoteFound?.whole ? t("chat-chatsearch.footnote_whole") : remoteSearching ? t("chat-chatsearch.searching_whole") : t("chat-chatsearch.footnote")}
+          </p>
         </div>
       </div>
     </Dialog>

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Cross-device session content search (#757 step 2, PR D; design: docs/plans/plan-session-search.md "3. Across
@@ -82,18 +83,48 @@ type contentSearchSource struct {
 // contentSearchSources is every computer this manager connects, bound to params (every one is asked the same
 // question): online decides whether it is actually asked (contentSearchFanOut).
 func (d *Devices) contentSearchSources(params devicewire.SessionsSearchParams) []contentSearchSource {
+	return d.contentSearchSourcesOn(params, "")
+}
+
+// contentSearchSourcesOn is contentSearchSources narrowed to the computer machineID names ("" is every computer): a
+// search scoped to one session (params.SessionID) asks only the computer that session runs on.
+func (d *Devices) contentSearchSourcesOn(params devicewire.SessionsSearchParams, machineID string) []contentSearchSource {
 	var out []contentSearchSource
 	for _, m := range d.machinesNow() {
+		if machineID != "" && m.cfg.ID != machineID {
+			continue
+		}
 		m.mu.Lock()
 		online := m.online
 		m.mu.Unlock()
 		out = append(out, contentSearchSource{id: m.cfg.ID, name: m.name(), online: online, ask: func(ctx context.Context) (devicewire.SessionsSearchReply, error) {
 			var reply devicewire.SessionsSearchReply
 			err := m.call(ctx, devicewire.MethodSessionsSearch, params, &reply)
-			return reply, err
+			return contentSearchScoped(reply, params.SessionID), err
 		}})
 	}
 	return out
+}
+
+// contentSearchScoped keeps only the session a scoped search asked for. A node from before
+// SessionsSearchParams.SessionID ignores the field and answers with every session it found; its other sessions and
+// its cross-session "more" say nothing about the one that was asked for, so they are dropped here.
+func contentSearchScoped(reply devicewire.SessionsSearchReply, sessionID wireids.SessionID) devicewire.SessionsSearchReply {
+	if sessionID == "" {
+		return reply
+	}
+	kept := reply.Sessions[:0:0]
+	for _, s := range reply.Sessions {
+		if s.SessionID == sessionID {
+			kept = append(kept, s)
+		}
+	}
+	reply.Sessions = kept
+	reply.More = false
+	if !reply.Scoped {
+		reply.Partial = true // the node searched across sessions: nothing says it reached every turn of this one
+	}
+	return reply
 }
 
 // contentSearchClampBudgetMS clamps n (an HTTP caller's raw budget_ms, which strconv.Atoi can hand back as large as
@@ -166,6 +197,9 @@ type contentSearchReply struct {
 	Computers []contentSearchComputer `json:"computers"`
 	Partial   bool                    `json:"partial,omitempty"`
 	More      bool                    `json:"more,omitempty"`
+	// Scoped is true when the request named a session_id and this manager scoped the search to it: a manager from
+	// before session_id answers across sessions without it, so a client never reads that answer as one session's.
+	Scoped bool `json:"scoped,omitempty"`
 }
 
 // contentSearchAsked is one source's outcome: its reply (zero value when err != nil or it was never asked), the
@@ -181,7 +215,12 @@ type contentSearchAsked struct {
 // contentSearchFanOut asks every online source in parallel, each bounded by contentSearchAskDeadline derived from
 // ctx (the caller's own cancellation and deadline both reach it), and merges the answers.
 func (d *Devices) contentSearchFanOut(ctx context.Context, params devicewire.SessionsSearchParams) contentSearchReply {
-	sources := d.contentSearchSources(params)
+	return d.contentSearchFanOutOn(ctx, params, "")
+}
+
+// contentSearchFanOutOn is contentSearchFanOut over the one computer machineID names ("" is every computer).
+func (d *Devices) contentSearchFanOutOn(ctx context.Context, params devicewire.SessionsSearchParams, machineID string) contentSearchReply {
+	sources := d.contentSearchSourcesOn(params, machineID)
 	ask := contentSearchAskDeadline(params.BudgetMS)
 	asked := make([]contentSearchAsked, len(sources))
 	var wg sync.WaitGroup
@@ -304,7 +343,10 @@ func (d *Devices) contentSearchRoutes(mux *http.ServeMux) {
 			Project:      q.Get("project"),
 			Harness:      q.Get("harness"),
 			IncludeTools: q.Get("include_tools") == "1" || q.Get("include_tools") == "true",
+			SessionID:    wireids.SessionID(q.Get("session_id")),
 		}
+		// machine_id narrows the ask to one computer; with session_id it is search in chat over one whole session.
+		machineID := q.Get("machine_id")
 		if v := q.Get("since"); v != "" {
 			since, err := time.Parse(time.RFC3339, v)
 			if err != nil {
@@ -333,6 +375,8 @@ func (d *Devices) contentSearchRoutes(mux *http.ServeMux) {
 			params.BudgetMS = contentSearchClampBudgetMS(n)
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		writeJSON(w, d.contentSearchFanOut(r.Context(), params))
+		reply := d.contentSearchFanOutOn(r.Context(), params, machineID)
+		reply.Scoped = params.SessionID != ""
+		writeJSON(w, reply)
 	})
 }

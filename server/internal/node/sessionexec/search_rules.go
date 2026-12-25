@@ -35,8 +35,11 @@ const (
 	SearchDefaultBudget     = 2500 * time.Millisecond
 	SearchMaxBudget         = 5000 * time.Millisecond
 	SearchMaxHitsPerSession = 3
-	SearchResultCap         = 64 << 10 // 64 KiB of snippet text, across every session
-	SearchMaxQueryRunes     = 200
+	// SearchMaxHitsScoped is the hit cap of a search scoped to one session
+	// (SessionsSearchParams.SessionID): the list search in chat shows.
+	SearchMaxHitsScoped = 100
+	SearchResultCap     = 64 << 10 // 64 KiB of snippet text, across every session
+	SearchMaxQueryRunes = 200
 )
 
 // CodeSearchSuperseded is sessions.search's refusal when a newer search on the
@@ -187,7 +190,8 @@ type SearchSource interface {
 // applies the filter, the per-session hit cap (inside Hits), the result byte
 // cap and the session limit exactly as the node scan did.
 func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.SessionsSearchParams, limit int) devicewire.SessionsSearchReply {
-	reply := devicewire.SessionsSearchReply{Backend: "scan"}
+	reply := devicewire.SessionsSearchReply{Backend: "scan", Scoped: p.SessionID != ""}
+	scopeFound := false
 	candidates := src.Candidates(ctx)
 	SortCandidatesNewestFirst(candidates)
 	if ctx.Err() != nil {
@@ -199,6 +203,12 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 		if err := ctx.Err(); err != nil {
 			reply.Partial = true
 			break
+		}
+		if p.SessionID != "" {
+			if c.ID != string(p.SessionID) {
+				continue
+			}
+			scopeFound = true
 		}
 		if !CandidateMatchesFilters(c, p.Project, p.Harness, p.Since) {
 			continue
@@ -234,7 +244,20 @@ func Scan(ctx context.Context, src SearchSource, words []string, p devicewire.Se
 			break
 		}
 	}
+	// A scoped search whose session is not among this node's candidates searched nothing: say so, never "no hits".
+	if reply.Scoped && !scopeFound {
+		reply.Uncovered = AddUncovered(reply.Uncovered, "session")
+	}
 	return reply
+}
+
+// MaxHitsFor is the per-session hit cap of one search: SearchMaxHitsScoped when
+// it is scoped to a single session, SearchMaxHitsPerSession across sessions.
+func MaxHitsFor(p devicewire.SessionsSearchParams) int {
+	if p.SessionID != "" {
+		return SearchMaxHitsScoped
+	}
+	return SearchMaxHitsPerSession
 }
 
 // SupersededError is the wire error a replaced search returns.
