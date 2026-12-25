@@ -8,7 +8,7 @@ import Testing
 /// that did go out and whose answer was lost is the other way round: its copy in the chat settles it, and it is never typed
 /// a second time.
 @MainActor
-@Suite(.serialized)
+@Suite(.serialized, .timeLimit(.minutes(1)))
 struct UnsentMessageTests {
     private let key = SessionKey(machineID: "m", sessionID: "unsent")
     private let messages = "/api/v1/sessions/m/unsent/messages"
@@ -243,6 +243,7 @@ struct UnsentMessageTests {
     @Test func aHandOffThatArrivedIsReportedSent() async throws {
         let chat = Transcript(), hub = hub(chat), model = try app(hub)
         defer { finish(model) }
+        model.linksUpForTests = true
         hub.onAsync("POST", messages) { _ in
             chat.say("Summarize this mail")
             await model.fill(SessionKey(machineID: "m", sessionID: "unsent"), startingAfter: 0)
