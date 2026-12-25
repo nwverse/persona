@@ -5,7 +5,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -15,36 +14,22 @@ import (
 )
 
 // assistantIdleTimeout: how long an idle process is kept, unless the main conversation's release policy says otherwise
-// (assistantRelease).
+// (nodeassistant.ReleaseWindow).
 const assistantIdleTimeout = nodeassistant.IdleTimeout
-
-// assistantRelease is when the main conversation's idle process is let go and the context it is compacted at first,
-// from the manager's idle compaction policy (assistant.idle_release_minutes, a saved assistant.idle_auto_compact_tokens,
-// #12008). Zero values keep assistantIdleTimeout and the window's threshold (compactIdleAt).
-type assistantRelease struct {
-	after     time.Duration
-	compactAt int
-}
-
-// releaseOf reads a policy's release fields via the node-free assistant core; one out of range stays zero.
-func releaseOf(c assistantwire.IdleCompaction) assistantRelease {
-	r := nodeassistant.ReleaseOf(c)
-	return assistantRelease{after: r.After(), compactAt: r.CompactAt()}
-}
 
 // assistantReleases returns the release policy of each managed conversation (the main conversation
 // and a direction lead attested with is_leader) that has one, from the policy the manager last sent
 // with its messages (kept on its record, so it outlives a node restart). An ordinary side
 // conversation's record never applies one even if a caller supplied a policy. Read without n.mu
 // held: the reaper takes n.mu and each process's lock afterwards.
-func (n *Node) assistantReleases(ids []string) map[string]assistantRelease {
-	out := map[string]assistantRelease{}
+func (n *Node) assistantReleases(ids []string) map[string]nodeassistant.ReleaseWindow {
+	out := map[string]nodeassistant.ReleaseWindow{}
 	for _, id := range ids {
 		st, ok := n.state.get(id)
 		if !ok || (!st.IsMain && !st.IsLeader) || st.IdleCompaction == nil {
 			continue
 		}
-		if r := releaseOf(st.IdleCompaction.Policy); r != (assistantRelease{}) {
+		if r := nodeassistant.ReleaseOf(st.IdleCompaction.Policy); r != (nodeassistant.ReleaseWindow{}) {
 			out[id] = r
 		}
 	}
@@ -318,7 +303,7 @@ func (p *assistantProc) reapable(now time.Time) bool {
 }
 
 func (p *assistantProc) reapableWith(now time.Time, subagentActive bool) bool {
-	return nodeassistant.ReapableWith(p, now, subagentActive, assistantIdleTimeout, assistantTaskMaxIdle, assistantInputKeep)
+	return nodeassistant.ReapableWith(p, now, subagentActive, assistantIdleTimeout, assistantTaskMaxIdle, nodeassistant.InputKeep)
 }
 
 // idleCompactable: about to be let go with a context worth compacting first; p.mu is held. Threshold/role rules live
@@ -383,9 +368,9 @@ func (p *assistantProc) W122Manual() bool                { return p.manual }
 func (p *assistantProc) W122ControlsLen() int            { return len(p.controls) }
 func (p *assistantProc) W122Lifecycle() bool             { return p.lifecycle }
 func (p *assistantProc) W122TasksLen() int               { return len(p.tasks) }
-func (p *assistantProc) W122ReleaseAfter() time.Duration { return p.release.after }
+func (p *assistantProc) W122ReleaseAfter() time.Duration { return p.release.After() }
 func (p *assistantProc) W122CompactIdleAt() int          { return p.compactIdleAt }
-func (p *assistantProc) W122ReleaseCompactAt() int       { return p.release.compactAt }
+func (p *assistantProc) W122ReleaseCompactAt() int       { return p.release.CompactAt() }
 func (p *assistantProc) W122Round() bool                 { return p.round }
 func (p *assistantProc) W122Compacted() bool             { return p.compacted }
 func (p *assistantProc) W122ContextTokens() int          { return p.context }
@@ -408,7 +393,7 @@ func (p *assistantProc) W122CXBusy() bool {
 }
 
 func (p *assistantProc) W122SetRelease(r nodeassistant.ReleaseWindow) {
-	p.release = assistantRelease{after: r.After(), compactAt: r.CompactAt()}
+	p.release = r
 }
 
 func (p *assistantProc) W122MarkManualTimeout() {
@@ -499,12 +484,7 @@ func (d w122Deps) SweepAgyIdleCompactions(ctx context.Context, now time.Time) {
 func (d w122Deps) AgyNow() time.Time { return d.n.agyNow() }
 
 func (d w122Deps) Releases(ids []string) map[string]nodeassistant.ReleaseWindow {
-	root := d.n.assistantReleases(ids)
-	out := make(map[string]nodeassistant.ReleaseWindow, len(root))
-	for id, r := range root {
-		out[id] = nodeassistant.NewReleaseWindow(r.after, r.compactAt)
-	}
-	return out
+	return d.n.assistantReleases(ids)
 }
 
 func (d w122Deps) RunningSubagentSet(ids []string) map[string]bool {
@@ -519,7 +499,7 @@ func (d w122Deps) RecoveryLookup(id string) bool {
 
 func (d w122Deps) HookFlightActive(id string) bool { return d.n.hookFlights.active(id) }
 
-func (d w122Deps) CompactTimeout() time.Duration { return assistantCompactTimeout }
+func (d w122Deps) CompactTimeout() time.Duration { return nodeassistant.CompactTimeout }
 
 func (d w122Deps) LifeTryTake(id string) (func(), bool) {
 	return d.n.assistantExec().Life().TryTake(id)
@@ -604,6 +584,6 @@ func (d w122Deps) LoggerPrintf(format string, args ...any) {
 }
 
 func (d w122Deps) IdleCompactDefault() int    { return assistantIdleCompact }
-func (d w122Deps) InputKeep() time.Duration   { return assistantInputKeep }
+func (d w122Deps) InputKeep() time.Duration   { return nodeassistant.InputKeep }
 func (d w122Deps) IdleTimeout() time.Duration { return assistantIdleTimeout }
 func (d w122Deps) TaskMaxIdle() time.Duration { return assistantTaskMaxIdle }
