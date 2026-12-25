@@ -110,9 +110,10 @@ type Machine struct {
 	fswPending bool
 	fswForce   bool
 
-	lastSeq     map[string]int // session id -> latest cursor within its history
-	lastHistory map[string]string
-	readSched   readPriorityGate // per-machine foreground read/watch priority over bulk backfill
+	lastSeq      map[string]int // session id -> latest cursor within its history
+	lastHistory  map[string]string
+	replyPending *replyPlaceholderState
+	readSched    readPriorityGate // per-machine foreground read/watch priority over bulk backfill
 	// derived: a computer only a member hub has in hub.json; the center reaches it through that hub.
 	derived bool
 
@@ -188,7 +189,7 @@ func (m *Machine) ownerOrCarrier() string {
 }
 
 func newMachine(h *Hub, cfg MachineConfig) *Machine {
-	m := &Machine{cfg: cfg, hub: h, watchers: map[string]int{}, lastSeq: map[string]int{}, lastHistory: map[string]string{}}
+	m := &Machine{cfg: cfg, hub: h, watchers: map[string]int{}, lastSeq: map[string]int{}, lastHistory: map[string]string{}, replyPending: newReplyPlaceholderState()}
 	m.setName(cfg.Name)
 	return m
 }
@@ -875,6 +876,9 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		}
 		m.mu.Unlock()
 		row, listed := m.session(p.SessionID)
+		if listed && row.Assistant && row.PaneID == "" {
+			m.hub.recordReplyPlaceholders(m, p.SessionID, p.Items)
+		}
 		m.hub.sessionCache.ApplyPushFrame(sessioncache.NewKey(m.cfg.ID, p.SessionID),
 			sessioncache.NewSession(listed, listed && row.Assistant && row.PaneID == "",
 				m.conversationDeleted(p.SessionID) || listed && row.IsDeleted(), row.Rev),

@@ -28,25 +28,52 @@ type NodeCall func(ctx context.Context, method string, params any, out any) erro
 // the nearest user input before that placeholder, so a two-turn page cannot attribute the current turn to the first
 // prompt on it. A page without that input is not eligible.
 func MarkSettled(ctx context.Context, machineID, sessionID string, items []proto.Item, call ManagerCall) []proto.Item {
+	marked, _ := MarkSettledChanged(ctx, machineID, sessionID, items, call)
+	return marked
+}
+
+// MarkSettledChanged is MarkSettled and reports whether the last placeholder changed.
+func MarkSettledChanged(ctx context.Context, machineID, sessionID string, items []proto.Item, call ManagerCall) ([]proto.Item, bool) {
 	if call == nil || machineID == "" || sessionID == "" || len(items) == 0 {
-		return items
+		return items, false
 	}
 	last := candidateIndex(items)
 	if last < 0 {
-		return items
+		return items, false
 	}
 	owner, ok := ownerBeforeCandidate(items, last)
 	if !ok {
-		return items
+		return items, false
 	}
 	settled, err := hasRecoveryNotice(ctx, machineID, sessionID, owner, call)
 	if err != nil || !settled {
-		return items
+		return items, false
 	}
 	out := slices.Clone(items)
 	out[last].Kind = proto.KindNotice
 	out[last].Text = transcript.InterruptedNotice
-	return out
+	return out, true
+}
+
+// PlaceholderOwner returns the opening input of the exchange ending at placeholder index last. It is the same owner
+// rule used by the latest-page projection and by the hub's incremental pending index.
+func PlaceholderOwner(items []proto.Item, last int) (proto.Item, bool) {
+	return ownerBeforeCandidate(items, last)
+}
+
+// MarkItemWithOwner settles one known placeholder using its independently stored owner. It returns the item and whether
+// the recovery notice exists; an unknown owner leaves the item unchanged without querying the manager.
+func MarkItemWithOwner(ctx context.Context, machineID, sessionID string, item proto.Item, owner proto.Item, call ManagerCall) (proto.Item, bool) {
+	if item.Role != "assistant" || item.Kind != proto.KindText || !item.RuntimePlaceholder || !transcript.ReplyPlaceholder(item.Text) || call == nil || owner.ID == "" {
+		return item, false
+	}
+	settled, err := hasRecoveryNotice(ctx, machineID, sessionID, owner, call)
+	if err != nil || !settled {
+		return item, false
+	}
+	item.Kind = proto.KindNotice
+	item.Text = transcript.InterruptedNotice
+	return item, true
 }
 
 // MarkItem handles a single-item response by checking the latest turn page. The full-item route has no page owner and

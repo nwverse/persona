@@ -50,6 +50,9 @@ function ReadOnlyProbe() {
 }
 
 const item = (id: string, seq: number): Item => ({ id, seq, role: "user", kind: "text", text: id });
+const assistant = (id: string, seq: number, text: string, runtime = false): Item => ({
+  id, seq, role: "assistant", kind: "text", text, runtime_placeholder: runtime,
+});
 const subscribes = () => sent.filter((m) => m.type === "subscribe");
 const hello = () => act(() => handlers.reconnected?.());
 async function settleFirstRead(page: ItemsPage | Error) {
@@ -90,6 +93,17 @@ describe("useTranscript subscribe", () => {
     sent.length = 0;
     hello();
     expect(subscribes()).toEqual([expect.objectContaining({ session_id: "A", since_seq: 10 })]);
+  });
+
+  it("declares the cached pending placeholder when subscribing after the first page", async () => {
+    await settleFirstRead({
+      items: [
+        item("u1#0", 1),
+        assistant("a1#0", 2, "No response requested.", true),
+      ],
+      to_seq: 2,
+    });
+    expect(subscribes()).toEqual([expect.objectContaining({ since_seq: 2, pending_reply: "a1#0" })]);
   });
 
   it("still lets the subscription bring the last turns when the first read failed", async () => {
