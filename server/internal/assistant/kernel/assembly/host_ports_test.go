@@ -2,21 +2,30 @@ package assembly
 
 import (
 	"context"
+	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
+	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/searchindex"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/views"
+	"github.com/nwverse/persona/server/internal/assistant/workouts"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
@@ -478,5 +487,346 @@ func TestNotifyLogExplicitPorts(t *testing.T) {
 	}
 	if NewNotifyLog(nonNilBase, nonNilRoutes, fullPorts()) == nil {
 		t.Fatal("NewNotifyLog returned nil with all required ports")
+	}
+}
+
+type stubClaimHost struct{ healthtell.ClaimHost }
+
+// Verify NewHealthTell wires HealthDisabled explicitly through healthtell.WithHealthDisabled and fails fast when any
+// required platform, claim, or delivery port is omitted at construction time.
+func TestHealthTellExplicitPorts(t *testing.T) {
+	ctx := t.Context()
+	expectPanic := func(name, wantSub string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+			if msg, ok := r.(string); !ok || !strings.Contains(msg, wantSub) {
+				t.Fatalf("%s: unexpected panic: %v (want %q)", name, r, wantSub)
+			}
+		}()
+		fn()
+	}
+
+	var nonNilBase platform.Base = struct{ platform.Base }{}
+	var nonNilRoutes platform.Routes = struct{ platform.Routes }{}
+	var nonNilClaim healthtell.ClaimHost = stubClaimHost{}
+	fullPorts := func(disabled bool) HealthTellPorts {
+		return HealthTellPorts{
+			AnswerOnly:        func(*http.Request) bool { return false },
+			ClaudeHealthStart: func(context.Context, string) bool { return false },
+			HealthDisabled:    func() bool { return disabled },
+			MachineID:         func(context.Context) string { return "mac" },
+			NoteReportTurn:    func(string) {},
+			SendText:          func(context.Context, assistantwire.SessionRef, string, string) error { return nil },
+			SendUnknown:       func(error) bool { return false },
+			StartUserSignedIn: func(context.Context, assistantwire.StartParams) (proto.Session, error) { return proto.Session{}, nil },
+			TrainingChatOpen:  func(context.Context, string, string, bool) bool { return false },
+			UserSpoke:         func(context.Context, assistantwire.SessionRef) {},
+		}
+	}
+
+	expectPanic("missing Base", "missing required port Base", func() {
+		NewHealthTell(nil, nonNilRoutes, nonNilClaim, fullPorts(false))
+	})
+	expectPanic("missing Routes", "missing required port Routes", func() {
+		NewHealthTell(nonNilBase, nil, nonNilClaim, fullPorts(false))
+	})
+	expectPanic("missing ClaimHost", "missing required port ClaimHost", func() {
+		NewHealthTell(nonNilBase, nonNilRoutes, nil, fullPorts(false))
+	})
+	for _, tc := range []struct {
+		name   string
+		mutate func(*HealthTellPorts)
+	}{
+		{"AnswerOnly", func(p *HealthTellPorts) { p.AnswerOnly = nil }},
+		{"ClaudeHealthStart", func(p *HealthTellPorts) { p.ClaudeHealthStart = nil }},
+		{"HealthDisabled", func(p *HealthTellPorts) { p.HealthDisabled = nil }},
+		{"MachineID", func(p *HealthTellPorts) { p.MachineID = nil }},
+		{"NoteReportTurn", func(p *HealthTellPorts) { p.NoteReportTurn = nil }},
+		{"SendText", func(p *HealthTellPorts) { p.SendText = nil }},
+		{"SendUnknown", func(p *HealthTellPorts) { p.SendUnknown = nil }},
+		{"StartUserSignedIn", func(p *HealthTellPorts) { p.StartUserSignedIn = nil }},
+		{"TrainingChatOpen", func(p *HealthTellPorts) { p.TrainingChatOpen = nil }},
+		{"UserSpoke", func(p *HealthTellPorts) { p.UserSpoke = nil }},
+	} {
+		t.Run("missing_"+tc.name, func(t *testing.T) {
+			p := fullPorts(false)
+			tc.mutate(&p)
+			expectPanic(tc.name, "missing required port "+tc.name, func() {
+				NewHealthTell(nonNilBase, nonNilRoutes, nonNilClaim, p)
+			})
+		})
+	}
+
+	c := NewHealthTell(nonNilBase, nonNilRoutes, nonNilClaim, fullPorts(true))
+	if c == nil {
+		t.Fatal("NewHealthTell returned nil with all required ports")
+	}
+	if _, err := c.DeliverClaimed(ctx, "tell-1", "hello", "key-1"); err != healthtell.ErrHealthDisabled {
+		t.Fatalf("DeliverClaimed with disabled gate = %v, want ErrHealthDisabled", err)
+	}
+}
+
+type stubClaimedWorkoutExt struct {
+	receiptFound bool
+	commitDup    bool
+}
+
+func (s stubClaimedWorkoutExt) ClaimedWorkoutReceipt(context.Context, string) (bool, error) {
+	return s.receiptFound, nil
+}
+func (s stubClaimedWorkoutExt) CommitClaimedWorkout(context.Context, []byte, string) (bool, error) {
+	return s.commitDup, nil
+}
+
+// Verify NewWorkouts wires workouts.AuthorityPort explicitly and fails fast when any required platform, schedule, or
+// Health authority port is omitted at construction time.
+func TestWorkoutsExplicitPorts(t *testing.T) {
+	ctx := t.Context()
+	ext := stubClaimedWorkoutExt{receiptFound: true, commitDup: true}
+	var authority workouts.AuthorityPort = workoutsHost{workoutsPorts: workoutsPorts{
+		HealthClaimed:         func(context.Context) bool { return true },
+		HealthWorkoutsBlocked: func(context.Context) bool { return true },
+		HealthExtensions:      ext,
+	}}
+	if !authority.HealthClaimed(ctx) || !authority.HealthWorkoutsBlocked(ctx) {
+		t.Fatal("workoutsHost did not delegate authority booleans")
+	}
+	if found, err := authority.ClaimedWorkoutReceipt(ctx, "w-1"); err != nil || !found {
+		t.Fatalf("ClaimedWorkoutReceipt = (%v, %v), want (true, nil)", found, err)
+	}
+	if dup, err := authority.CommitClaimedWorkout(ctx, []byte(`{}`), "workout-w-1"); err != nil || !dup {
+		t.Fatalf("CommitClaimedWorkout = (%v, %v), want (true, nil)", dup, err)
+	}
+
+	expectPanic := func(name, wantSub string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+			if msg, ok := r.(string); !ok || !strings.Contains(msg, wantSub) {
+				t.Fatalf("%s: unexpected panic: %v (want %q)", name, r, wantSub)
+			}
+		}()
+		fn()
+	}
+
+	var nonNilBase platform.Base = struct{ platform.Base }{}
+	var nonNilRoutes platform.Routes = struct{ platform.Routes }{}
+	fullPorts := func(blocked bool) WorkoutsPorts {
+		return WorkoutsPorts{
+			HealthWorkoutReceived: func(context.Context, assistantwire.StrengthWorkout) error { return nil },
+			HealthWorkoutReport: func(context.Context, string, string) (assistantwire.StrengthReportPrompt, bool, error) {
+				return assistantwire.StrengthReportPrompt{}, false, nil
+			},
+			HealthClaimed:         func(context.Context) bool { return true },
+			HealthWorkoutsBlocked: func(context.Context) bool { return blocked },
+			HealthExtensions:      ext,
+			LockedSchedule:        func(context.Context) (*schedule.Schedule, error) { return nil, nil },
+			SaveLocked:            func(*schedule.Schedule, []schedule.Task) error { return nil },
+		}
+	}
+
+	expectPanic("missing Base", "missing required port Base", func() {
+		NewWorkouts(nil, nonNilRoutes, fullPorts(false))
+	})
+	expectPanic("missing Routes", "missing required port Routes", func() {
+		NewWorkouts(nonNilBase, nil, fullPorts(false))
+	})
+	for _, tc := range []struct {
+		name   string
+		mutate func(*WorkoutsPorts)
+	}{
+		{"HealthWorkoutReceived", func(p *WorkoutsPorts) { p.HealthWorkoutReceived = nil }},
+		{"HealthWorkoutReport", func(p *WorkoutsPorts) { p.HealthWorkoutReport = nil }},
+		{"HealthClaimed", func(p *WorkoutsPorts) { p.HealthClaimed = nil }},
+		{"HealthWorkoutsBlocked", func(p *WorkoutsPorts) { p.HealthWorkoutsBlocked = nil }},
+		{"HealthExtensions", func(p *WorkoutsPorts) { p.HealthExtensions = nil }},
+		{"LockedSchedule", func(p *WorkoutsPorts) { p.LockedSchedule = nil }},
+		{"SaveLocked", func(p *WorkoutsPorts) { p.SaveLocked = nil }},
+	} {
+		t.Run("missing_"+tc.name, func(t *testing.T) {
+			p := fullPorts(false)
+			tc.mutate(&p)
+			expectPanic(tc.name, "missing required port "+tc.name, func() {
+				NewWorkouts(nonNilBase, nonNilRoutes, p)
+			})
+		})
+	}
+
+	c := NewWorkouts(nonNilBase, nonNilRoutes, fullPorts(true))
+	if c == nil {
+		t.Fatal("NewWorkouts returned nil with all required ports")
+	}
+	if _, created, err := c.EnsureClaimedTask(ctx, "workout-w1", "w1", "Run", "Running", "{}"); err == nil || created {
+		t.Fatalf("EnsureClaimedTask with blocked gate = created=%v err=%v, want blocked error", created, err)
+	}
+}
+
+// Verify NewSearchIndex validates all required platform and collaborator ports fail-fast at construction time and
+// accepts an explicit optional PressureCheck hook without implicit host type assertions.
+func TestSearchIndexExplicitPorts(t *testing.T) {
+	expectPanic := func(name, wantSub string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+			if msg, ok := r.(string); !ok || !strings.Contains(msg, wantSub) {
+				t.Fatalf("%s: unexpected panic: %v (want %q)", name, r, wantSub)
+			}
+		}()
+		fn()
+	}
+
+	var nonNilBase platform.Base = struct{ platform.Base }{}
+	var nonNilRoutes platform.Routes = struct{ platform.Routes }{}
+	var mu sync.Mutex
+	fullPorts := func() SearchIndexPorts {
+		return SearchIndexPorts{
+			ConversationAvailable: func(context.Context, string, string) error { return nil },
+			ConversationDeleted:   func(context.Context, string, string) (bool, error) { return false, nil },
+			Conversations:         func(context.Context) ([]proto.Session, string) { return nil, "" },
+			DeletionFence:         func() sync.Locker { return &mu },
+			DeletionLedger:        func(context.Context) func(string, string) bool { return nil },
+			LogicalIndexCached:    func() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation) { return nil, nil },
+			MachineID:             func(context.Context) string { return "mac" },
+			OwnerLines:            func(context.Context, proto.Session, []db.SearchItemRow, []proto.Item) {},
+			PhysicalAliases:       func(m string) []string { return []string{m} },
+			StoreDurable:          func() bool { return false },
+		}
+	}
+
+	expectPanic("missing Base", "missing required port Base", func() {
+		NewSearchIndex(nil, nonNilRoutes, fullPorts())
+	})
+	expectPanic("missing Routes", "missing required port Routes", func() {
+		NewSearchIndex(nonNilBase, nil, fullPorts())
+	})
+	for _, tc := range []struct {
+		name   string
+		mutate func(*SearchIndexPorts)
+	}{
+		{"ConversationAvailable", func(p *SearchIndexPorts) { p.ConversationAvailable = nil }},
+		{"ConversationDeleted", func(p *SearchIndexPorts) { p.ConversationDeleted = nil }},
+		{"Conversations", func(p *SearchIndexPorts) { p.Conversations = nil }},
+		{"DeletionFence", func(p *SearchIndexPorts) { p.DeletionFence = nil }},
+		{"DeletionLedger", func(p *SearchIndexPorts) { p.DeletionLedger = nil }},
+		{"LogicalIndexCached", func(p *SearchIndexPorts) { p.LogicalIndexCached = nil }},
+		{"MachineID", func(p *SearchIndexPorts) { p.MachineID = nil }},
+		{"OwnerLines", func(p *SearchIndexPorts) { p.OwnerLines = nil }},
+		{"PhysicalAliases", func(p *SearchIndexPorts) { p.PhysicalAliases = nil }},
+		{"StoreDurable", func(p *SearchIndexPorts) { p.StoreDurable = nil }},
+	} {
+		t.Run("missing_"+tc.name, func(t *testing.T) {
+			p := fullPorts()
+			tc.mutate(&p)
+			expectPanic(tc.name, "missing required port "+tc.name, func() {
+				NewSearchIndex(nonNilBase, nonNilRoutes, p)
+			})
+		})
+	}
+
+	p := fullPorts()
+	p.PressureCheck = func(context.Context) bool { return true }
+	if NewSearchIndex(nonNilBase, nonNilRoutes, p, searchindex.WithPressureCheck(func(context.Context) bool { return false })) == nil {
+		t.Fatal("NewSearchIndex returned nil with all required ports")
+	}
+}
+
+// Verify NewMemoryDream validates all required platform and collaborator ports fail-fast at construction time.
+func TestMemoryDreamExplicitPorts(t *testing.T) {
+	expectPanic := func(name, wantSub string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+			if msg, ok := r.(string); !ok || !strings.Contains(msg, wantSub) {
+				t.Fatalf("%s: unexpected panic: %v (want %q)", name, r, wantSub)
+			}
+		}()
+		fn()
+	}
+
+	var nonNilBase platform.Base = struct{ platform.Base }{}
+	var nonNilRoutes platform.Routes = struct{ platform.Routes }{}
+	fullPorts := func() MemoryDreamPorts {
+		return MemoryDreamPorts{
+			Binding:                 func(context.Context) memorydream.Binding { return memorydream.Binding{} },
+			ConversationAvailable:   func(context.Context, string, string) error { return nil },
+			ConversationIDAvailable: func(context.Context, string) error { return nil },
+			ConversationRowSpace:    func(context.Context, proto.Session) (string, bool) { return "", true },
+			HasBotInboxItem:         func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool { return false },
+			HistorySession:          func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
+			HoldDeletes:             func() func() { return func() {} },
+			InboxConfigFresh:        func(context.Context) (assistantwire.InboxConfig, error) { return assistantwire.InboxConfig{}, nil },
+			IsAssistantRow:          func(proto.Session) bool { return false },
+			JustMeNow:               func(string, string) bool { return false },
+			KBWriteAllowed:          func(context.Context, string, string) bool { return false },
+			Knowledge:               func() *knowledge.Component { return nil },
+			LogicalIndex:            func() (map[[2]string]*db.LogicalConversation, error) { return nil, nil },
+			Models:                  func() *models.Component { return nil },
+			OriginBlocked: func(context.Context, string, string, *assistantwire.InboxVisibilityConfig, []assistantwire.Device) bool {
+				return true
+			},
+			OwnerStyle: func() *ownerstyle.Component { return nil },
+			PhysicalLogicalIndex: func(map[[2]string]*db.LogicalConversation, string, string) (*db.LogicalConversation, error) {
+				return nil, nil
+			},
+			QueryInboxConfig:  func(context.Context) (assistantwire.InboxConfig, error) { return assistantwire.InboxConfig{}, nil },
+			ReadNotedSpaces:   func(context.Context, []string) (map[string]string, error) { return nil, nil },
+			ShadowedAssistant: func(context.Context, string, string) bool { return false },
+		}
+	}
+
+	expectPanic("missing Base", "missing required port Base", func() {
+		NewMemoryDream(nil, nonNilRoutes, fullPorts())
+	})
+	expectPanic("missing Routes", "missing required port Routes", func() {
+		NewMemoryDream(nonNilBase, nil, fullPorts())
+	})
+	for _, tc := range []struct {
+		name   string
+		mutate func(*MemoryDreamPorts)
+	}{
+		{"Binding", func(p *MemoryDreamPorts) { p.Binding = nil }},
+		{"ConversationAvailable", func(p *MemoryDreamPorts) { p.ConversationAvailable = nil }},
+		{"ConversationIDAvailable", func(p *MemoryDreamPorts) { p.ConversationIDAvailable = nil }},
+		{"ConversationRowSpace", func(p *MemoryDreamPorts) { p.ConversationRowSpace = nil }},
+		{"HasBotInboxItem", func(p *MemoryDreamPorts) { p.HasBotInboxItem = nil }},
+		{"HistorySession", func(p *MemoryDreamPorts) { p.HistorySession = nil }},
+		{"HoldDeletes", func(p *MemoryDreamPorts) { p.HoldDeletes = nil }},
+		{"InboxConfigFresh", func(p *MemoryDreamPorts) { p.InboxConfigFresh = nil }},
+		{"IsAssistantRow", func(p *MemoryDreamPorts) { p.IsAssistantRow = nil }},
+		{"JustMeNow", func(p *MemoryDreamPorts) { p.JustMeNow = nil }},
+		{"KBWriteAllowed", func(p *MemoryDreamPorts) { p.KBWriteAllowed = nil }},
+		{"Knowledge", func(p *MemoryDreamPorts) { p.Knowledge = nil }},
+		{"LogicalIndex", func(p *MemoryDreamPorts) { p.LogicalIndex = nil }},
+		{"Models", func(p *MemoryDreamPorts) { p.Models = nil }},
+		{"OriginBlocked", func(p *MemoryDreamPorts) { p.OriginBlocked = nil }},
+		{"OwnerStyle", func(p *MemoryDreamPorts) { p.OwnerStyle = nil }},
+		{"PhysicalLogicalIndex", func(p *MemoryDreamPorts) { p.PhysicalLogicalIndex = nil }},
+		{"QueryInboxConfig", func(p *MemoryDreamPorts) { p.QueryInboxConfig = nil }},
+		{"ReadNotedSpaces", func(p *MemoryDreamPorts) { p.ReadNotedSpaces = nil }},
+		{"ShadowedAssistant", func(p *MemoryDreamPorts) { p.ShadowedAssistant = nil }},
+	} {
+		t.Run("missing_"+tc.name, func(t *testing.T) {
+			p := fullPorts()
+			tc.mutate(&p)
+			expectPanic(tc.name, "missing required port "+tc.name, func() {
+				NewMemoryDream(nonNilBase, nonNilRoutes, p)
+			})
+		})
+	}
+	if NewMemoryDream(nonNilBase, nonNilRoutes, fullPorts()) == nil {
+		t.Fatal("NewMemoryDream returned nil with all required ports")
 	}
 }

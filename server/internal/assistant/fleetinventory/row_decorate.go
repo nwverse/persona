@@ -20,6 +20,7 @@ func CollectPendingCards[P any](
 	unpack func(P) (ix, disp proto.Interaction, receivedAt time.Time),
 ) (counts map[string]int, toRead CardsToRead, freshCounts map[string]int, waiting map[string]bool, asking map[string]proto.Interaction) {
 	counts = map[string]int{}
+	toRead = CardsToRead{}
 	freshCounts = map[string]int{}
 	waiting = map[string]bool{}
 	asking = map[string]proto.Interaction{}
