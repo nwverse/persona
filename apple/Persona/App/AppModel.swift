@@ -1149,8 +1149,8 @@ final class AppModel {
             // All-day recording: the erases and deletes the watch hasn't confirmed go now that a send reaches it
             // (docs/assistant/day-recap.md「Erasing」「Deleting」), paired with a hub or not.
             RecordingDayReceiver.shared.sessionActivated()
-            RecordingModule.tellWatch() // what the hub says of recording, as last remembered (#15214)
             guard let self, self.isPaired, !self.isDemo else { return }
+            RecordingModule.tellWatch(awaitingHello: self.hub?.isAwaitingHello ?? true) // never push "off" before live hello (#41329)
             WatchSync.shared.push(persona: self.personas.chosenID)
             self.pushWatchConfigs()
             summariesChanged()
@@ -7734,7 +7734,7 @@ final class AppModel {
         directionsReadFor = []
         directionNames = [:]
         ModuleState.shared.follow(hub?.group ?? "", features: hub?.currentFeatures ?? []) // the modules this hub allows (#13849)
-        RecordingModule.tellSurfaces()
+        RecordingModule.tellSurfaces(awaitingHello: hub?.isAwaitingHello ?? true)
         if let g = hub?.group {
             assistantConfig = heldAssistant(g)
         }
