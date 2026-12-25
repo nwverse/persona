@@ -30,6 +30,7 @@ func (s *ReplyPlaceholderState) Record(machineID, sessionID string, items []prot
 	}
 	key := [2]string{machineID, sessionID}
 	from := 0
+	found := false
 	for i := range items {
 		it := items[i]
 		if it.Role == "user" && it.ToolUseID == "" && !it.Withdrawn &&
@@ -49,6 +50,20 @@ func (s *ReplyPlaceholderState) Record(machineID, sessionID string, items []prot
 		s.mu.Lock()
 		s.byKey[key] = replyPlaceholder{itemID: it.ID, seq: it.Seq, owner: owner}
 		s.mu.Unlock()
+		found = true
+	}
+	if found {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old, ok := s.byKey[key]; ok {
+		for _, it := range items {
+			if it.Seq > old.seq {
+				delete(s.byKey, key)
+				break
+			}
+		}
 	}
 }
 
