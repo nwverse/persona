@@ -1539,7 +1539,7 @@ func (s *Service) setNotes(ctx context.Context, v json.RawMessage) (*ownChange, 
 }
 
 func sidebarDerivedNavSetting(s *Service, actions []string) ownSetting {
-	base := boolSettingWith(s, "assistant.sidebar_derived_nav", "assistant-settings_tool.change_sidebar_derived_nav", actions, func(ctx context.Context) bool { return s.settings(ctx).on(featurechannel.FeatureSidebarDerivedNav()) }, func(v *Settings) **bool { return &v.SidebarDerivedNav })
+	base := boolSettingWith(s, "assistant.sidebar_derived_nav", "assistant-settings_tool.change_sidebar_derived_nav", actions, func(ctx context.Context) bool { return settings.BoolOn(s.settings(ctx).SidebarDerivedNav) }, func(v *Settings) **bool { return &v.SidebarDerivedNav })
 	origSet := base.set
 	base.set = func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 		ch, err := origSet(ctx, raw)
