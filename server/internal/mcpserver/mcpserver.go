@@ -553,7 +553,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			}
 			return toolResult(proto.TextResult(callFailure(ctx, err), true)), nil
 		}
-		appendFoldParams(&res, foldSchema)
+		appendFoldParams(&res, p.Name, p.Arguments, foldSchema)
 		appendCurrentSchema(ctx, p.Name, &res)
 		guardToolResult(p.Name, &res)
 		return toolResult(res), nil
@@ -597,6 +597,13 @@ func invokeTool(ctx context.Context, in toolInvokeParams) (proto.ToolResult, boo
 	args := in.Arguments
 	if in.Name == fileTransferTool { // a path on this computer relative to the agent's directory (file_transfer.go)
 		args = fileTransferArgs(args, workingDir())
+	}
+	if in.Name == reportToSupervisorTool {
+		a, err := reportArtifactArgs(args, workingDir())
+		if err != nil {
+			return proto.TextResult(err.Error(), true), false, nil
+		}
+		args = a
 	}
 	var copied *clipboardCopy // phone_clipboard_set with file: read here, on the agent's machine (clipboard_file.go)
 	if in.Name == clipboardSetTool {

@@ -1099,8 +1099,14 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     The optional **Settings → Labs** trial (#30151) separates conversation messages and tool outputs so a large result
     is easy to find. Select a category to inspect the loaded text. Back or Escape returns to the overview.
     The status line menu shows, hides, reorders and resets fields in this browser. It shows the latest generation sample
-    when available and labels an observed turn average separately. Quota starts in the menu. Turn off the trial to
-    restore the original layout.
+    when available and labels an observed turn average separately. Quota and **Cache hit rate** start hidden.
+    With the context meter in the status line, enable **Cache hit rate** to see the share of prompt tokens read
+    from cache across loaded messages (cache reads divided by input, cache reads and cache writes combined).
+    Hover for the latest turn's rate when reported. As in the reply details, a background agent's usage counts
+    toward the turn that launched it. A folded background round with no breakdown has no latest-turn rate.
+    Once the session has cache data, a turn with input and no cache reads shows 0% even when the provider
+    omits zero counts. Output alone has no rate. Without session cache data the field stays hidden and the enabled switch says
+    **No data yet**. Select the context meter to open Session insights. Turn off the trial to restore the original layout.
   - Interaction cards (questions / plans / permissions / terminal dialogs / MCP forms and links) sit above the input, styled as an Approval Card; **Leave to computer**, a text button on its own row under the card's body (Android's words), hands the request back to the computer's terminal (`dismiss`): one click, no confirmation, and it goes into the answered line naming the request, as an answer does (the hub answers that card only with 410 afterwards, so there is nothing to undo; #2450).
     When a terminal dialog card can't be answered on this page, **Close Agent** is available below the explanation if the session can close. Closing requires confirmation, and the button is disabled while an answer is pending (#27041).
     While the current chat has a pending command-input card (#14571), the composer says **A command is waiting for your input**. **Answer** opens and focuses that existing card, with its single entry in Needs you. The compact dock gives the card more room above its sticky footer until the command ends or the composer takes focus. The composer can still send a message. If Antigravity explicitly reports that its queue is held by background work, the chat shows the background wait and explains that messages wait until the work ends, even when there is no command-input card.
