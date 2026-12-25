@@ -1,5 +1,5 @@
 {
-  "source": "d4f64c5ee7a19f93461a82a2368de17484b01b1a",
+  "source": "bcedfbf4cddb2978c5cd257a7e0925f59e92b376",
   "imports": {
     "github.com/nwverse/persona/server/internal/assistantwire": "github.com/nwverse/persona-extensions/extensions/voice/internal/assistantwire",
     "github.com/nwverse/persona/server/internal/channel": "github.com/nwverse/persona-extensions/extensions/voice/internal/channel",
@@ -202,6 +202,10 @@
     {
       "src": "server/internal/modules/voice/empty_target_test.go",
       "dst": "internal/voice/empty_target_test.go"
+    },
+    {
+      "src": "server/internal/modules/voice/fallback_test.go",
+      "dst": "internal/voice/fallback_test.go"
     },
     {
       "src": "server/internal/modules/voice/gate.go",
@@ -665,6 +669,13 @@
       "src": "server/internal/proto/item.go",
       "dst": "internal/hubapi/item.go",
       "decl": "Item",
+      "trim": true,
+      "why": "Cut down to the fields the voice program reads (and decoded by encoding/json alone): the rest of the hub's type stays in the hub."
+    },
+    {
+      "src": "server/internal/proto/item.go",
+      "dst": "internal/hubapi/item.go",
+      "decl": "StoredItem",
       "trim": true,
       "why": "Cut down to the fields the voice program reads (and decoded by encoding/json alone): the rest of the hub's type stays in the hub."
     },

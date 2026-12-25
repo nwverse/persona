@@ -59,7 +59,7 @@
 
 ## 移植保真
 
-程序就是内置的代码。`tools/portcheck/check.sh` 对照 `port.json` 里记录的 persona 版本检查：133 个文件与 hub 的完全相同（只改 import 路径）；hub 私有包的最小副本（`internal/{channel,transcript,compat,nodeproto,prompts,i18n,lazyre,assistantwire,wireids}`）中 49 个文件的 463 个声明与 hub 逐字节相同；`internal/hubapi` 是 hub 的 `proto` 类型裁到只剩读到的字段（检查它恰好如此，并解码 hub 自己编码的夹具）；508 个模板和词条逐字节复制；其余每个文件都在表里写明改了什么、为什么（另有 11 个仅内置文件被弃用：假协议、ssh/key_command、模块壳和官方包记录）。`persona-extension.json` 的版本必须不低于该版本 `official_package.json` 的记录（1.3.0 >= 1.2.26）：独立发布可以为包内修正抬高版本，但绝不能低于移植来源的记录。`tools/portcheck/extract.sh` 重新生成副本；`tools/portcheck/hub-fixtures.sh` 重新生成 `testdata/hub`（hub 自己编码出的这些类型），由 `TestHubTypesDecodeHubFixtures` 解码检查。
+程序就是内置的代码。`tools/portcheck/check.sh` 对照 `port.json` 里记录的 persona 版本检查：134 个文件与 hub 的完全相同（只改 import 路径）；hub 私有包的最小副本（`internal/{channel,transcript,compat,nodeproto,prompts,i18n,lazyre,assistantwire,wireids}`）中 51 个文件的 477 个声明与 hub 逐字节相同；`internal/hubapi` 是 hub 的 `proto` 类型裁到只剩读到的字段（检查它恰好如此，并解码 hub 自己编码的夹具）；514 个模板和词条逐字节复制；其余每个文件都在表里写明改了什么、为什么（另有 11 个仅内置文件被弃用：假协议、ssh/key_command、模块壳和官方包记录）。`persona-extension.json` 的版本必须不低于该版本 `official_package.json` 的记录（1.3.0 >= 1.2.28）：独立发布可以为包内修正抬高版本，但绝不能低于移植来源的记录。`tools/portcheck/extract.sh` 重新生成副本；`tools/portcheck/hub-fixtures.sh` 重新生成 `testdata/hub`（hub 自己编码出的这些类型），由 `TestHubTypesDecodeHubFixtures` 解码检查。
 
 ## 开发
 
