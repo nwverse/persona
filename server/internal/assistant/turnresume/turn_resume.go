@@ -235,9 +235,8 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		if row.IsDeleted() {
 			return
 		}
-		words, kind := turnerr.LatestTurnError(row)
-		if !proto.SilentTurnKind(kind) && (row.Capabilities == nil || row.Capabilities.StopCause != proto.StopRestart) {
-			failure, failureKind = words, kind
+		if row.Capabilities == nil || row.Capabilities.StopCause != proto.StopRestart {
+			failure, failureKind = turnerr.LatestTurnError(row)
 		}
 		if row.Capabilities != nil && (row.Capabilities.StopCause == proto.StopUser || row.Capabilities.StopCause == proto.StopExit) {
 			c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
@@ -307,7 +306,7 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		case end.TurnError == "" && end.Status != proto.StatusInterrupted && end.Status != proto.StatusOffline &&
 			transcript.HasUserVisibleAction(boundary.OwnerItems(pageItems)):
 			c.finish(ctx, t, db.TurnDone, "the turn reached the owner")
-		case !proto.SilentTurnKind(end.TurnErrorKind) && boundary.MatchesOwnerFailure(end.TurnError):
+		case restsWithFailure(boundary, end.TurnError, end.TurnErrorKind):
 			// The session's error must belong to this owner turn.
 			c.finish(ctx, t, db.TurnNeedsManual, failedTurn)
 		}
@@ -326,8 +325,7 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 			c.abandoned(ctx, t, lastActivity(t, boundary))
 			return
 		}
-		// Without words only a lasting error settles it: nothing else would continue the message after a passing one.
-		if boundary.MatchesOwnerFailure(failure) || failure == "" && failureKind != "" && failureKind != proto.TurnErrorTransient {
+		if restsWithFailure(boundary, failure, failureKind) {
 			// The conversation still rests with the error of the turn that the message had joined. It is taken care of
 			// like any failed turn: a passing one is continued, the rest waits for the owner. A message that the
 			// runtime had gone on to when the restart killed it is continued below.
@@ -483,6 +481,16 @@ func lastActivity(t db.TurnExecution, b transcript.TurnResumeBoundary) time.Time
 		return t.CreatedAt
 	}
 	return b.LastActivity()
+}
+
+// restsWithFailure reports whether the session's error, words of a kind, is the one that the owner's message failed with.
+// A stopped turn or one without output is none. Without words only a lasting error counts, for a message that had joined
+// the turn: the automatic continue needs the words, so after a passing one nothing else would continue the message.
+func restsWithFailure(b transcript.TurnResumeBoundary, words, kind string) bool {
+	if proto.SilentTurnKind(kind) {
+		return false
+	}
+	return b.MatchesOwnerFailure(words) || b.FailedBefore() && words == "" && kind != "" && kind != proto.TurnErrorTransient
 }
 
 // abandoned settles a turn that has been silent for turnResumeNoticeAge, for good and
