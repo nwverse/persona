@@ -265,6 +265,28 @@ describe("main conversation first-screen cache", () => {
     expect(shown.hasMore).toBe(true);
   });
 
+  it("asks for a turn by its first block, a picture before the words", async () => {
+    const asked: string[][] = [];
+    render({ isFollowing: () => true, outOfView: (message, running) => { asked.push([message, running]); return message === "ask-2#0"; } });
+    await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
+    const picture = (id: string, seq: number): Item => ({ ...item(id, seq, "", "user"), kind: "image", text: undefined });
+    const turn = (n: number, seq: number) => [picture(`ask-${n}#0`, seq), item(`ask-${n}#1`, seq, "Question", "user"), ...Array.from({ length: 80 }, (_, step) => item(`step-${n}-${step}`, seq + 1 + step))];
+    push({ history: "v1", items: [...turn(1, 2), ...turn(2, 100), ...turn(3, 200)], from_seq: 1, to_seq: 280 });
+    expect(asked).toEqual([["ask-2#0", "ask-3#0"]]);
+    expect(shown.items[0]!.id).toBe("ask-2#0");
+  });
+
+  it("lets a few items go too once more than 2,048 are loaded", async () => {
+    render({ isFollowing: () => true, outOfView: (message) => message === "ask-2" });
+    await answer({ history: "v1", items: [item("ask-1", 1, "Question", "user")], to_seq: 1, has_more: false });
+    const rows = [item("say-1", 2), item("ask-2", 3, "Question", "user"), item("say-2", 4), item("ask-3", 5, "Question", "user"), ...Array.from({ length: 2043 }, (_, step) => item(`step-${step}`, step + 6))];
+    push({ history: "v1", items: rows, from_seq: 1, to_seq: 2048 });
+    expect(shown.items).toHaveLength(2048);
+    push({ history: "v1", items: [item("note", 2049, "Noted", "system")], from_seq: 2048, to_seq: 2049 });
+    expect(shown.items[0]!.id).toBe("ask-2");
+    expect(shown.items).toHaveLength(2047);
+  });
+
   it("cuts to the newest items past 2,048 when no turn can go", async () => {
     render({ isFollowing: () => true, outOfView: () => false });
     await answer({ history: "v1", items: [item("ask", 1, "Question", "user")], to_seq: 1, has_more: false });

@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import type { Item } from "../../src/lib/types";
-import { AT, MACHINE, MAIN_ID, MAIN_SESSION, expect, test, type OpenAppFn } from "./fixtures/mock-hub";
+import { AT, MACHINE, MAIN_ID, MAIN_SESSION, PNG_1X1, expect, test, type OpenAppFn } from "./fixtures/mock-hub";
 
 // While Persona works and the chat follows its end, older messages are released by whole exchanges far above the view:
 // nothing on the screen comes and goes. Safari's engine, on a computer that has it:
@@ -9,15 +9,22 @@ import { AT, MACHINE, MAIN_ID, MAIN_SESSION, expect, test, type OpenAppFn } from
 type Row = Item & { ts: string };
 const iso = (second: number) => new Date(Date.parse(AT) + second * 1000).toISOString();
 
-/** One exchange from `at` on: the message, its steps (a call and its result a second), the answer. */
-const exchange = (turn: number, at: number, steps: number, { wake = false, answer = true } = {}): Row[] => [
-  { id: `u${turn}#0`, seq: 0, ts: iso(at), role: "user", kind: "text", text: wake ? "Check the tasks." : `Question ${turn}: please look.`, ...(wake && { wake }) },
+/** One exchange from `at` on: the message (`picture`: with one before its words, as the hub sends them), its steps (a
+ *  call and its result a second), the answer. */
+const exchange = (turn: number, at: number, steps: number, { wake = false, answer = true, picture = false } = {}): Row[] => [
+  ...(picture ? [{ id: `u${turn}#0`, seq: 0, ts: iso(at), role: "user", kind: "image", image: { mime: "image/png", data: PNG_1X1.toString("base64") } } as Row] : []),
+  { id: `u${turn}#${picture ? 1 : 0}`, seq: 0, ts: iso(at), role: "user", kind: "text", text: wake ? "Check the tasks." : `Question ${turn}: please look.`, ...(wake && { wake }) },
   ...Array.from({ length: steps }, (_, step): Row[] => [
     { id: `c${turn}-${step}#0`, seq: 0, ts: iso(at + 1 + step), role: "assistant", kind: "tool_use", tool_use_id: `t${turn}-${step}`, tool_name: "Bash", tool_input: { command: `echo ${turn}.${step}` } },
     { id: `r${turn}-${step}#0`, seq: 0, ts: iso(at + 1 + step), role: "user", kind: "tool_result", tool_use_id: `t${turn}-${step}`, text: `out ${turn}.${step}` },
   ]).flat(),
   ...(answer ? [{ id: `a${turn}#0`, seq: 0, ts: iso(at + steps + 5), role: "assistant", kind: "text", text: `Answer ${turn}. ${"It says what was found in a few plain sentences. ".repeat(4)}` } as Row] : []),
 ];
+/** The rows with their line numbers after `from`: the blocks of one message are one line. */
+const numbered = (rows: Row[], from: number) => {
+  let seq = from, entry = "";
+  return rows.map((row) => { const own = row.id.split("#")[0]!; if (own !== entry) seq++; entry = own; return { ...row, seq }; });
+};
 /** The card of a task handed out at `at`, drawn after the exchange it was handed out in. */
 const card = (id: string, at: number) => {
   const plan = { id, conversation: MAIN_ID, state: "started", created_at: iso(at), tasks: [{ title: `Task ${id}`, prompt: "x", machine: MACHINE.id, cwd: "/demo" }] };
@@ -25,7 +32,7 @@ const card = (id: string, at: number) => {
 };
 
 async function openWorking(openApp: OpenAppFn, start: Row[], cards: ReturnType<typeof card>[], height = 640) {
-  const hub = { all: start.map((row, index) => ({ ...row, seq: index + 1 })), older: 0 };
+  const hub = { all: numbered(start, 0), older: 0 };
   const session = { ...MAIN_SESSION, state: "working", status: "working" };
   let send: ((message: Record<string, unknown>) => void) | undefined;
   const page = await openApp({
@@ -50,7 +57,7 @@ async function openWorking(openApp: OpenAppFn, start: Row[], cards: ReturnType<t
   send!({ type: "session", session });
   await page.waitForTimeout(1000); // a short page has filled the view
   const push = (rows: Row[]) => {
-    const from = hub.all.at(-1)!.seq, next = rows.map((row, index) => ({ ...row, seq: from + 1 + index }));
+    const from = hub.all.at(-1)!.seq, next = numbered(rows, from);
     hub.all = [...hub.all, ...next];
     send!({ type: "items", machine_id: MACHINE.id, session_id: MAIN_ID, history: "one", from_seq: from, to_seq: hub.all.at(-1)!.seq, items: next });
   };
@@ -78,17 +85,19 @@ test("a card and its exchange stay while the answer under them goes on", async (
   expect([await rowIds(page), hub.older]).toEqual([before, older]);
 });
 
-test("a chat that grows lets old exchanges go with their cards, and loads none of them again", async ({ openApp }) => {
+for (const picture of [false, true]) test(`a chat that grows lets old exchanges go with their cards, and loads none of them again${picture ? ", with a picture in each message" : ""}`, async ({ openApp }) => {
   const turns = 24, at = (turn: number) => turn * 200;
-  const { page, hub, push } = await openWorking(openApp, [1, 2, 3].flatMap((turn) => exchange(turn, at(turn), 6)), Array.from({ length: turns }, (_, index) => card(`${index + 1}`, at(index + 1) + 4)));
+  const { page, hub, push } = await openWorking(openApp, [1, 2, 3].flatMap((turn) => exchange(turn, at(turn), 6, { picture })), Array.from({ length: turns }, (_, index) => card(`${index + 1}`, at(index + 1) + 4)));
   const older = hub.older;
   for (let turn = 4; turn <= turns; turn++) {
-    push(exchange(turn, at(turn), 6));
+    push(exchange(turn, at(turn), 6, { picture }));
     await expect(page.locator("[data-answer]", { hasText: `Answer ${turn}.` })).toBeInViewport();
     await page.waitForTimeout(100);
     const shown = await rowIds(page);
     expect(shown.filter((id) => id === "card").length).toBe(shown.filter((id) => id !== "card").length);
   }
+  // From 24 rows on only those near the view are drawn: all 24 exchanges and their cards would be 48.
+  await expect(page.locator("[data-virtual-transcript]")).toHaveCount(0);
   expect((await rowIds(page)).filter((id) => id !== "card").length).toBeLessThan(12);
   expect(hub.older).toBe(older);
 });

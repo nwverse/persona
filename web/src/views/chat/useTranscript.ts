@@ -132,6 +132,7 @@ function followingWindowStart(
     while (at > 0 && rows[at - 1].seq === rows[at].seq) at--;
     return at;
   };
+  const opener = (at: number) => rows.slice(lineStart(at), at + 1).find(isUserInput)!.id; // a picture before the words names the row
   const cutsExpanded = (start: number) => {
     const first = rows[start].seq;
     for (const fold of expanded.values()) {
@@ -143,8 +144,8 @@ function followingWindowStart(
   const last = outOfView ? 1 : rows.length - FOLLOWING_WINDOW_ITEMS;
   for (let at = rows.length - 1; start < 0 && at >= last; at--) {
     if (!startsTurn(rows[at])) continue;
-    if (++turns < 2) running = rows[at].id;
-    else if (rows.length - at >= FOLLOWING_WINDOW_ITEMS / 2 && (outOfView?.(rows[at].id, running) ?? true)) start = lineStart(at);
+    if (++turns < 2) running = opener(at);
+    else if (rows.length - at >= FOLLOWING_WINDOW_ITEMS / 2 && (outOfView?.(opener(at), running) ?? true)) start = lineStart(at);
   }
   if (start < 0 && outOfView && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
   if (start < 0) { // no safe turn boundary (for example one very long turn): a hard newest window
@@ -161,7 +162,7 @@ function followingWindowStart(
     const first = rows[start].seq;
     const needed = rows.findIndex((row, at) => at < start && (row.queued || (row.fold && row.fold.through_seq >= first) ||
       (startsSubagent(row) && (!row.tool_use_id || !finished!.has(row.tool_use_id) || reported.has(row.tool_use_id)))));
-    if (needed < 0) return outOfView && start < FOLLOWING_WINDOW_ITEMS / 2 ? 0 : start;
+    if (needed < 0) return outOfView && start < FOLLOWING_WINDOW_ITEMS / 2 && rows.length <= FOLLOWING_LIMIT_ITEMS ? 0 : start;
     for (start = needed; start > 0 && !startsTurn(rows[start]);) start--;
     start = lineStart(start);
   }
