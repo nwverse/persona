@@ -133,16 +133,13 @@ input.on('line', (line) => {
     return
   }
   if (req.method === 'session/set_mode') {
-    if (ctrl.failSetMode) {
-      send({ id: req.id, error: { code: -32000, message: 'Setup failed before prompt' } })
-      return
-    }
+    const answer = ctrl.failSetMode ? { error: { code: -32000, message: 'Setup failed before prompt' } } : { result: {} }
     const ms = Number(ctrl.setModeDelayMs || 0)
     if (ms > 0) {
-      setTimeout(() => send({ id: req.id, result: {} }), ms)
+      setTimeout(() => send({ id: req.id, ...answer }), ms)
       return
     }
-    send({ id: req.id, result: {} })
+    send({ id: req.id, ...answer })
     return
   }
   if (!req.method && req.id !== undefined) {
@@ -4654,25 +4651,29 @@ test('a permission change that puts the own model back ends the borrowing', asyn
   workGoesOn()
 })
 
-test('a message with another model joins only a request on its own account', async t => {
+test('supervision and a message with another model join only a request on their own account', async t => {
   const channel = { id: 'other-account', auth_mode: 'gemini-api-key', env: { GEMINI_API_KEY: 'other' } }
   const { send, answered, written, workGoesOn } = await heldByWork(t, { options: { ...OWN_MODEL, channel }, runtime: { modelYieldMs: 0 } })
   // Naming no account is naming the default one: the conversation went back to it while the work ran.
   await assert.rejects(send('How is it going?', 'own', { model: 'other-model', channel: undefined }), BACKGROUND_BUSY)
-  await assert.rejects(send(SUPERVISION + 'The report is in.', 'sup', { ...OTHER_MODEL, channel: undefined }), BACKGROUND_BUSY)
+  for (const [id, more] of [['sup', OTHER_MODEL], ['sup-own', { ...OWN_MODEL, temporary_model: true }], ['sup-none', { model: undefined, effort: undefined, temporary_model: true }]]) {
+    await assert.rejects(send(SUPERVISION + 'The report is in.', id, { ...more, channel: undefined }), BACKGROUND_BUSY)
+  }
   await Promise.all([send('How is it going?', 'again', { model: 'other-model' }), written(3)])
   await answered('How is it going?', 'again', 'Well.')
   workGoesOn()
 })
 
-test('no message with another model joins while a permission change is on its way', async t => {
+test('neither supervision nor a message with another model joins while a permission change is on its way', async t => {
   const { fx, call, send, answered, written, workGoesOn } = await heldByWork(t, { options: OWN_MODEL, runtime: { modelYieldMs: 0 } })
   const modeCalls = () => fx.calls().filter(call => call.method === 'session/set_mode').length
   const before = modeCalls()
   fx.setControl({ setModeDelayMs: 400 })
   const change = call('session.modes', { permission_mode: 'bypassPermissions' })
   await until('the change is on its way', () => modeCalls() > before, SLOW)
-  await assert.rejects(send(SUPERVISION + 'The report is in.', 'sup', { ...OTHER_MODEL, mode: 'default' }), BACKGROUND_BUSY)
+  for (const [id, more] of [['sup', OTHER_MODEL], ['sup-own', { ...OWN_MODEL, temporary_model: true }], ['own', { model: 'other-model' }]]) {
+    await assert.rejects(send((more.temporary_model ? SUPERVISION : '') + 'The report is in.', id, { ...more, mode: 'default' }), BACKGROUND_BUSY)
+  }
   await change
   await assert.rejects(send(SUPERVISION + 'The report is in.', 'sup-2', { ...OTHER_MODEL, mode: 'default' }), BACKGROUND_BUSY)
   await Promise.all([send(SUPERVISION + 'The report is in.', 'sup-3', { ...OTHER_MODEL, mode: 'bypassPermissions' }), written(3)])
@@ -4687,6 +4688,21 @@ test('a message queued while the turn was busy goes in by itself once its model 
   })
   await new Promise(done => setTimeout(done, 400))
   assert.equal(history.prompts().length, 2, 'it waits first')
+  await written(3)
+  await until('it left the queue', () => !fx.row().queued, SLOW)
+  workGoesOn()
+})
+
+test('a queued message whose turn came during a permission change goes in once the change is over', async t => {
+  const { history, call, written, fx, workGoesOn } = await heldByWork(t, {
+    options: OWN_MODEL, runtime: { modelYieldMs: 500 },
+    whileBusy: async send => assert.equal((await send('Use the other model.', 'early', { model: 'other-model' })).queued, true),
+  })
+  fx.setControl({ setModeDelayMs: 1_200, failSetMode: true })
+  const change = assert.rejects(call('session.modes', { permission_mode: 'plan' }))
+  await new Promise(done => setTimeout(done, 900))
+  assert.equal(history.prompts().length, 2, 'it waits for the change')
+  await change
   await written(3)
   await until('it left the queue', () => !fx.row().queued, SLOW)
   workGoesOn()
