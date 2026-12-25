@@ -81,6 +81,7 @@ type SessionCaps struct {
 	QueueEdit       CapOffer `json:"queue_edit,omitzero"`
 	QueueSendNow    CapOffer `json:"queue_send_now,omitzero"`
 	Rewind          bool     `json:"rewind"`
+	RewindCode      bool     `json:"rewind_code,omitempty"` // a rewind can put the files back too
 }
 
 // SessionRow is one runtime.sessions row the bridge pushes. Its JSON tags and presence match the historical untyped
@@ -105,6 +106,7 @@ type SessionRow struct {
 	Rev                 int64        `json:"rev"`
 	RuntimeReadTurn     string       `json:"runtime_read_turn,omitempty"`
 	RuntimeMarkedUnread bool         `json:"runtime_marked_unread,omitempty"`
+	RuntimeReadAt       time.Time    `json:"runtime_read_at,omitzero"`
 	SessionID           SessionID    `json:"session_id"`
 	SpaceID             SpaceID      `json:"space_id"`
 	SpaceName           string       `json:"space_name"`

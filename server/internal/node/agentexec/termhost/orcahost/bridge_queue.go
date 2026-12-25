@@ -2,7 +2,6 @@ package orcahost
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -388,7 +387,7 @@ func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expecte
 func (b *Bridge) takeOut(ctx context.Context, orca, id string) (bool, error) {
 	w := b.write(orca, "")
 	left, err := b.c.DropQueued(ctx, w, id)
-	if err != nil && !orcart.Refused(err) && !errors.Is(err, orcart.ErrNotRunning) {
+	if answerLost(err) {
 		left, err = b.c.DropQueued(ctx, w, id)
 	}
 	return left, err

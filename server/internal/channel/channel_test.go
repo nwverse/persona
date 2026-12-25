@@ -511,6 +511,23 @@ func TestAnswerIsTheLastWords(t *testing.T) {
 	}
 }
 
+// A turn that ended with nothing to say sends a channel nothing, also when the Agent wrote a line on the way.
+func TestAnswerOfAQuietTurn(t *testing.T) {
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: "Check the inbox."},
+		{Role: "assistant", Kind: proto.KindText, Text: "Three new mails, reading them."},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash"},
+		{Role: "assistant", Kind: proto.KindText, Text: "Nothing to report.", CodexHeartbeatQuiet: true},
+	}
+	if got := Answer(items); len(got) != 0 {
+		t.Fatalf("answer %+v, want none", got)
+	}
+	items[3].CodexHeartbeatQuiet = false
+	if got := Answer(items); len(got) != 1 || got[0].Text != "Nothing to report." {
+		t.Fatalf("the same words as an answer: %+v", got)
+	}
+}
+
 // The node projects a whole-reply sentinel ("No response requested.") as folded thinking for both background and
 // work-bearing foreground rounds. Answer must still take that sentinel as the terminal answer so channel recovery
 // recognizes the placeholder and explains it instead of dropping the turn as wordless. Ordinary thoughts stay out.
