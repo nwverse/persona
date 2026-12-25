@@ -69,6 +69,25 @@ func (e *GapError) Error() string {
 // Unwrap makes errors.Is(err, ErrGap) true for a gap signal.
 func (e *GapError) Unwrap() error { return ErrGap }
 
+func (e *GapError) clone() *GapError {
+	if e == nil {
+		return nil
+	}
+	return &GapError{from: e.from, to: e.to, topics: append([]string(nil), e.topics...)}
+}
+
+func (e *GapError) addTopic(topic string) {
+	if topic == "" {
+		return
+	}
+	for _, existing := range e.topics {
+		if existing == topic {
+			return
+		}
+	}
+	e.topics = append(e.topics, topic)
+}
+
 // NotifyFunc delivers one event to a subscriber, named as the extension wire
 // names it ("event."+topic for an event, "event.gap" for a gap).
 type NotifyFunc func(ctx context.Context, event string, params map[string]any) error
@@ -155,9 +174,15 @@ type Bus struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	mu     sync.Mutex
-	subs   map[string]*subscription
-	closed bool
+	mu       sync.Mutex
+	subs     map[string]*subscription
+	starting map[string]bool
+	closed   bool
+
+	// saveMu serializes snapshot capture and Store.Save so a stale snapshot
+	// can never be written after a newer one. Callers never hold b.mu or s.mu
+	// when acquiring it, and subscriber callbacks run without it.
+	saveMu sync.Mutex
 }
 
 // New returns a bus. A nil store disables durable subscriptions; live
@@ -165,7 +190,7 @@ type Bus struct {
 func New(store Store, opts ...Option) *Bus {
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Bus{store: store, now: time.Now, ctx: ctx, cancel: cancel, subs: map[string]*subscription{},
-		logf: func(string, ...any) {}}
+		starting: map[string]bool{}, logf: func(string, ...any) {}}
 	for _, opt := range opts {
 		opt(b)
 	}
@@ -173,12 +198,15 @@ func New(store Store, opts ...Option) *Bus {
 }
 
 // subscription is one subscriber's queue and durable delivery offset.
+// pending holds the waiting events; inflight is the single event the worker is
+// delivering now, kept apart so overflow never evicts it.
 type subscription struct {
 	cfg      Subscriber
 	capacity int
 
 	mu        sync.Mutex
 	pending   []Record
+	inflight  *Record
 	nextSeq   uint64
 	delivered uint64
 	floor     uint64
@@ -231,14 +259,30 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 		b.mu.Unlock()
 		return fmt.Errorf("%w: %q is already subscribed", ErrInvalidSubscription, cfg.id)
 	}
-	b.subs[cfg.id] = s
+	if b.starting == nil {
+		b.starting = map[string]bool{}
+	}
+	if b.starting[cfg.id] {
+		b.mu.Unlock()
+		return fmt.Errorf("%w: %q is already subscribed", ErrInvalidSubscription, cfg.id)
+	}
+	b.starting[cfg.id] = true
 	b.mu.Unlock()
+
+	registered := false
+	defer func() {
+		if registered {
+			return
+		}
+		b.mu.Lock()
+		delete(b.starting, cfg.id)
+		b.mu.Unlock()
+	}()
 
 	var gapErr *GapError
 	if cfg.durable {
 		states, err := b.store.Load(ctx)
 		if err != nil {
-			b.remove(cfg.id)
 			return err
 		}
 		for _, state := range states {
@@ -250,19 +294,32 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 		if s.nextSeq == 0 {
 			s.nextSeq = 1
 		}
-		if s.delivered < s.floor {
-			gapErr = &GapError{from: s.delivered + 1, to: s.floor}
-			s.gap = gapErr
-			s.delivered = s.floor
+		if s.gap != nil {
+			gapErr = s.gap.clone()
 		}
 		if err := b.save(s); err != nil {
-			b.remove(cfg.id)
 			return err
 		}
 	}
 
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return ErrClosed
+	}
+	if _, exists := b.subs[cfg.id]; exists {
+		b.mu.Unlock()
+		return fmt.Errorf("%w: %q is already subscribed", ErrInvalidSubscription, cfg.id)
+	}
+	b.subs[cfg.id] = s
+	delete(b.starting, cfg.id)
+	registered = true
 	if cfg.durable {
 		b.wg.Add(1)
+	}
+	b.mu.Unlock()
+
+	if cfg.durable {
 		go b.run(s)
 		s.kick()
 	}
@@ -275,6 +332,7 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 func (b *Bus) remove(id string) {
 	b.mu.Lock()
 	delete(b.subs, id)
+	delete(b.starting, id)
 	b.mu.Unlock()
 }
 
@@ -283,10 +341,34 @@ func (s *subscription) restore(state Subscription) {
 	s.delivered = state.delivered
 	s.floor = state.floor
 	s.pending = cloneRecords(state.pending)
+	s.inflight = nil
 	for _, r := range s.pending {
 		if r.seq >= s.nextSeq {
 			s.nextSeq = r.seq + 1
 		}
+	}
+	s.rebuildGap()
+}
+
+// rebuildGap derives the unreported dropped range from the retained state.
+// Retained events below floor can only be a restored in-flight head, which is
+// delivered before the gap that follows it.
+func (s *subscription) rebuildGap() {
+	s.gap = nil
+	if s.delivered >= s.floor {
+		return
+	}
+	start := s.delivered + 1
+	i := 0
+	for i < len(s.pending) && s.pending[i].seq < start {
+		i++
+	}
+	for start <= s.floor && i < len(s.pending) && s.pending[i].seq == start {
+		start++
+		i++
+	}
+	if start <= s.floor {
+		s.gap = &GapError{from: start, to: s.floor}
 	}
 }
 
@@ -337,24 +419,55 @@ func (b *Bus) enqueue(s *subscription, topic string, payload map[string]any) {
 	}
 	rec := Record{seq: s.nextSeq, topic: topic, payload: raw, at: b.now()}
 	s.nextSeq++
-	if len(s.pending) >= s.capacity {
-		dropped := s.pending[0]
-		s.pending = s.pending[1:]
-		if dropped.seq > s.floor {
-			s.floor = dropped.seq
-		}
-		if s.delivered < s.floor && s.gap == nil {
-			s.gap = &GapError{from: s.delivered + 1, to: s.floor, topics: []string{dropped.topic}}
-		}
+	// The in-flight event occupies one queue slot; overflow drops the oldest
+	// waiting event and never the one already being delivered. When a
+	// capacity-1 queue holds only the in-flight head, the new event overflows.
+	limit := s.capacity
+	if s.inflight != nil {
+		limit--
 	}
-	s.pending = append(s.pending, rec)
-	state := s.state()
+	if limit < 0 {
+		limit = 0
+	}
+	if len(s.pending) >= limit {
+		if len(s.pending) > 0 {
+			dropped := s.pending[0]
+			s.pending = s.pending[1:]
+			s.recordDropLocked(dropped)
+			s.pending = append(s.pending, rec)
+		} else {
+			s.recordDropLocked(rec)
+		}
+	} else {
+		s.pending = append(s.pending, rec)
+	}
 	s.mu.Unlock()
 
-	if err := b.store.Save(b.ctx, state); err != nil {
+	if err := b.save(s); err != nil {
 		b.logf("eventbus: %s: cannot persist %s: %v", s.cfg.id, topic, err)
 	}
 	s.kick()
+}
+
+// recordDropLocked advances floor and widens the unreported gap for one
+// dropped event. The caller holds s.mu.
+func (s *subscription) recordDropLocked(dropped Record) {
+	if dropped.seq > s.floor {
+		s.floor = dropped.seq
+	}
+	if s.gap == nil {
+		s.gap = &GapError{from: dropped.seq, to: s.floor}
+	}
+	if dropped.seq < s.gap.from {
+		s.gap.from = dropped.seq
+	}
+	if dropped.seq > s.gap.to {
+		s.gap.to = dropped.seq
+	}
+	if s.floor > s.gap.to {
+		s.gap.to = s.floor
+	}
+	s.gap.addTopic(dropped.topic)
 }
 
 func (b *Bus) deliverLive(s *subscription, topic string, payload map[string]any) {
@@ -370,6 +483,7 @@ func (b *Bus) deliverLive(s *subscription, topic string, payload map[string]any)
 // that removes an event or advances the offset.
 func (b *Bus) run(s *subscription) {
 	defer b.wg.Done()
+	defer s.clearInflight()
 	for {
 		select {
 		case <-b.ctx.Done():
@@ -377,7 +491,7 @@ func (b *Bus) run(s *subscription) {
 		case <-s.wake:
 		}
 		for b.ctx.Err() == nil {
-			rec, gap, ok := s.peek()
+			rec, gap, ok := s.nextDelivery()
 			if !ok {
 				break
 			}
@@ -485,11 +599,47 @@ func (b *Bus) generationAllowed(s *subscription) bool {
 	return s.gen == current
 }
 
+// nextDelivery returns the next item for the worker and moves a waiting event
+// into the in-flight slot so overflow can never evict it. A retry returns the
+// same in-flight event until it is acknowledged or dropped.
+func (s *subscription) nextDelivery() (Record, *GapError, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inflight != nil {
+		return *s.inflight, nil, true
+	}
+	if s.gap != nil && (len(s.pending) == 0 || s.pending[0].seq > s.gap.from) {
+		return Record{}, s.gap.clone(), true
+	}
+	if len(s.pending) == 0 {
+		return Record{}, nil, false
+	}
+	rec := s.pending[0]
+	s.pending = s.pending[1:]
+	s.inflight = &rec
+	return rec, nil, true
+}
+
+// clearInflight returns an unacknowledged in-flight event to the front of the
+// waiting queue when the worker exits, so a concurrent save or a restart never
+// loses the head.
+func (s *subscription) clearInflight() {
+	s.mu.Lock()
+	if s.inflight != nil {
+		s.pending = append([]Record{*s.inflight}, s.pending...)
+		s.inflight = nil
+	}
+	s.mu.Unlock()
+}
+
 func (s *subscription) peek() (Record, *GapError, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.gap != nil {
-		return Record{}, s.gap, true
+	if s.inflight != nil {
+		return *s.inflight, nil, true
+	}
+	if s.gap != nil && (len(s.pending) == 0 || s.pending[0].seq > s.gap.from) {
+		return Record{}, s.gap.clone(), true
 	}
 	if len(s.pending) == 0 {
 		return Record{}, nil, false
@@ -501,10 +651,14 @@ func (s *subscription) peek() (Record, *GapError, bool) {
 func (s *subscription) ack(seq uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if len(s.pending) == 0 || s.pending[0].seq != seq {
+	switch {
+	case s.inflight != nil && s.inflight.seq == seq:
+		s.inflight = nil
+	case len(s.pending) > 0 && s.pending[0].seq == seq:
+		s.pending = s.pending[1:]
+	default:
 		return
 	}
-	s.pending = s.pending[1:]
 	if seq > s.delivered {
 		s.delivered = seq
 	}
@@ -516,11 +670,19 @@ func (s *subscription) drop(seq uint64) {
 	s.ack(seq)
 }
 
+// ackGap records delivery of the reported gap range. If overflow widened the
+// gap while it was being delivered, the remaining range stays pending for the
+// next delivery.
 func (s *subscription) ackGap(to uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.gap != nil && s.gap.to == to {
-		s.gap = nil
+	if s.gap != nil {
+		switch {
+		case to >= s.gap.to:
+			s.gap = nil
+		case to >= s.gap.from:
+			s.gap.from = to + 1
+		}
 	}
 	if to > s.delivered {
 		s.delivered = to
@@ -533,15 +695,29 @@ func (s *subscription) ackGap(to uint64) {
 func (s *subscription) state() Subscription {
 	topics := append([]string(nil), s.cfg.topics...)
 	sort.Strings(topics)
+	var pending []Record
+	if s.inflight != nil {
+		pending = make([]Record, 0, len(s.pending)+1)
+		pending = append(pending, cloneRecord(*s.inflight))
+		for _, r := range s.pending {
+			pending = append(pending, cloneRecord(r))
+		}
+	} else {
+		pending = cloneRecords(s.pending)
+	}
 	return Subscription{
 		id: s.cfg.id, extension: s.cfg.extension, topics: topics, durable: s.cfg.durable,
-		nextSeq: s.nextSeq, delivered: s.delivered, floor: s.floor, pending: cloneRecords(s.pending),
+		nextSeq: s.nextSeq, delivered: s.delivered, floor: s.floor, pending: pending,
 	}
 }
 
-// save records the subscriber's queue and offset. The caller must not hold
-// s.mu.
+// save records the subscriber's queue and offset. saveMu serializes snapshot
+// capture and Store.Save: a later save always captures a state at least as new
+// as an earlier one, so an older snapshot can never overwrite a newer one.
+// The caller must not hold s.mu or b.mu.
 func (b *Bus) save(s *subscription) error {
+	b.saveMu.Lock()
+	defer b.saveMu.Unlock()
 	s.mu.Lock()
 	state := s.state()
 	s.mu.Unlock()
@@ -563,11 +739,13 @@ func (b *Bus) Close() {
 	}
 	b.mu.Unlock()
 
-	b.cancel()
 	for _, s := range subs {
 		s.mu.Lock()
 		s.closed = true
 		s.mu.Unlock()
+	}
+	b.cancel()
+	for _, s := range subs {
 		s.kick()
 	}
 	b.wg.Wait()
@@ -618,13 +796,17 @@ func decode(raw json.RawMessage) map[string]any {
 	return out
 }
 
+func cloneRecord(r Record) Record {
+	return Record{seq: r.seq, topic: r.topic, payload: append(json.RawMessage(nil), r.payload...), at: r.at}
+}
+
 func cloneRecords(in []Record) []Record {
 	if len(in) == 0 {
 		return nil
 	}
 	out := make([]Record, len(in))
 	for i, r := range in {
-		out[i] = Record{seq: r.seq, topic: r.topic, payload: append(json.RawMessage(nil), r.payload...), at: r.at}
+		out[i] = cloneRecord(r)
 	}
 	return out
 }

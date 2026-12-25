@@ -198,12 +198,15 @@ func (h *Manager) collabLarkRelay(out collabLarkOut) {
 		}
 		return
 	}
-	key := ""
+	key, round := "", 0
 	switch out.status {
 	case collabLarkStarted:
 		key = "hub-collab.lark_opened"
 	case collabLarkFeedback:
 		key = "hub-collab.lark_feedback"
+		if run, err := eng.GetRun(ctx, b.RunID); err == nil && run.CurrentRound > 1 {
+			round = run.CurrentRound
+		}
 	case collabLarkFinished:
 		id := b.RunID
 		if out.followup != "" {
@@ -218,7 +221,11 @@ func (h *Manager) collabLarkRelay(out collabLarkOut) {
 	if key == "" {
 		return
 	}
-	h.collabLarkCommitPost(b, key+string(out.followup), i18n.T(h.userLang(), key), func(x *collabLarkBinding) bool {
+	purpose := key + string(out.followup)
+	if round > 0 {
+		purpose += ":" + strconv.Itoa(round)
+	}
+	h.collabLarkCommitPost(b, purpose, i18n.T(h.userLang(), key), func(x *collabLarkBinding) bool {
 		if out.followup != "" {
 			if x.FollowupID != out.followup || x.FollowupDone {
 				return false
@@ -226,10 +233,10 @@ func (h *Manager) collabLarkRelay(out collabLarkOut) {
 			x.FollowupDone = true
 			return true
 		}
-		if x.Status >= out.status {
+		if x.Status > out.status || x.Status == out.status && round <= x.Round {
 			return false
 		}
-		x.Status = out.status
+		x.Status, x.Round = out.status, max(x.Round, round)
 		return true
 	})
 }
@@ -267,7 +274,7 @@ func (h *Manager) collabLarkReconcile(eng collabport.Engine, bindings []collabLa
 			continue
 		}
 		status := collabport.LarkReconcileReceiptStatus(run.Status, run.RoundtablePhase)
-		if status > b.Status {
+		if status > b.Status || status == collabLarkFeedback && status == b.Status && run.CurrentRound > max(1, b.Round) {
 			h.collabLarkQueueOut(collabLarkOut{binding: b, status: status})
 		}
 		msgs, _, _, _ := eng.ListGroupMessages(ctx, b.GroupID, 0, 0, collabDetailMessages)

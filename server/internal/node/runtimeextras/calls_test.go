@@ -1,9 +1,11 @@
 package runtimeextras
 
 import (
+	"context"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestAgyCompanionModeHelpersFallbackAware(t *testing.T) {
@@ -36,5 +38,16 @@ func TestAgyCompanionModeHelpersFallbackAware(t *testing.T) {
 				t.Errorf("AgySendMode(%q, %q) = %q, want %q", tc.rowMode, tc.savedMode, got, tc.wantSend)
 			}
 		})
+	}
+}
+
+func TestStartRefused(t *testing.T) {
+	for err, want := range map[error]bool{
+		rpc.ErrNotSent: true, &rpc.Error{Code: "invalid_params"}: true, context.DeadlineExceeded: false, nil: false, rpc.ErrClosed: false,
+		&rpc.Error{Code: proto.CodeStartOutcomeUnknown}: false, &rpc.Error{Code: "x", Data: []byte(`{"delivered":"unknown"}`)}: false,
+	} {
+		if got := StartRefused(err); got != want {
+			t.Errorf("%v: %v", err, got)
+		}
 	}
 }

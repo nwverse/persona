@@ -1618,6 +1618,8 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       },
       { id: "core/messages.collaboration-mentions", titleKey: "settings-ui-layout.item_messages_collab_mentions", descKey: "settings-ui-layout.item_messages_collab_mentions_desc", icon: "at", defaultVisibility: "pinned" },
       { id: "core/messages.collaboration-quarantine", titleKey: "settings-ui-layout.item_messages_collab_quarantine", descKey: "settings-ui-layout.item_messages_collab_quarantine_desc", icon: "clock", defaultVisibility: "pinned" },
+      { id: "core/messages.collaboration-next-round", titleKey: "settings-ui-layout.item_messages_collab_next_round", descKey: "settings-ui-layout.item_messages_collab_next_round_desc", icon: "users", defaultVisibility: "hidden" },
+      { id: "core/messages.collaboration-chair-advice", titleKey: "settings-ui-layout.item_messages_collab_chair_advice", descKey: "settings-ui-layout.item_messages_collab_chair_advice_desc", icon: "users", defaultVisibility: "hidden" },
     ],
   },
 

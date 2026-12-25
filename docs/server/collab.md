@@ -30,7 +30,8 @@ freezes the org / OKR graph.
 
 A run has a wall-clock limit (`max_wall_clock_ms`, five minutes by default) and a member may hold one turn for at most
 ten minutes. Both count the Agents' time, not the owner's: while a turn waits for the owner to approve its send, the
-run's deadline and the turn's expiry move out by exactly the time the owner takes (`owner_wait.go`). The approval card
+run's deadline and the turn's expiry move out by exactly the time the owner takes (`owner_wait.go`). So does the run's
+deadline between rounds, while a roundtable waits for the owner to choose what comes next. The approval card
 itself expires after fifteen minutes, which stops the run with `timeout_guardrail` so an unanswered card cannot hold a
 group. A transport asks through the optional `TurnApprover`; one without it is timed as a whole.
 
@@ -41,6 +42,26 @@ member already had the message, the turn's dispatcher goes on listening for two 
 in that time, the chair's included, is filed as returned after takeover and never advances the run. The A2A worker may
 observe such a task (`GroupTurns.Listening`) but never send for it (`GroupTurns.Live`). Turning collaboration off or
 stopping the manager ends the wait. The member's own session is not interrupted.
+
+## Between roundtable rounds
+
+When every speaker of a round has answered, the roundtable waits for the owner (`next_round.go`):
+
+- **Another round** (`POST …/runs/{run}/next-round`, optional `order`) is the owner's decision alone.
+- **The chair's suggestion** (`POST …/runs/{run}/advice`) is an approved chair turn whose answer is posted as an
+  ordinary message. It decides nothing, and names in it wake nobody. A suggestion that fails leaves the roundtable
+  waiting; a restart while it is under way ends the run, as for any other turn.
+- **The summary** (`POST …/runs/{run}/summary`) closes the roundtable.
+
+`max_rounds` (3) and `max_no_evidence_rounds` (2) hold for the owner too. A refused round changes nothing, so the summary
+stays possible. Evidence is a member's evidence reference or an evidence note on a message of the current round; members'
+answers carry no references yet, so in practice the owner's evidence note is what allows a third round. A run that is
+out of time or budget offers no round either. The group's detail reports
+`next_round` (`available`, and the `limit` in the way), and clients only show it.
+
+On the Web, Another round and the chair's suggestion are Interface layout entries
+(`core/messages.collaboration-next-round`, `core/messages.collaboration-chair-advice`) that start hidden; the owner turns
+them on. The summary is always there.
 
 ## The review panel
 

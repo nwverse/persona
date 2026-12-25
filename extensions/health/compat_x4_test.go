@@ -611,12 +611,21 @@ func TestCompatTellExecutedAndMCPPipeline(t *testing.T) {
 }
 
 type fakeStatePort struct {
+	mu    sync.RWMutex
 	state hostHealthState
 	err   error
 }
 
 func (f *fakeStatePort) State(context.Context) (hostHealthState, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	return f.state, f.err
+}
+
+func (f *fakeStatePort) setState(state hostHealthState) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.state = state
 }
 
 func TestHostGateRequiresClaimAndEnable(t *testing.T) {
@@ -692,7 +701,7 @@ func TestTellLoopWaitsForClaimAndEnable(t *testing.T) {
 		t.Fatalf("tell state during disabled round = %+v ok=%v err=%v", tell, ok, err)
 	}
 
-	gate.state = hostHealthState{Enabled: true, Claimed: true}
+	gate.setState(hostHealthState{Enabled: true, Claimed: true})
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if env.delivery.count() == 1 {
@@ -717,43 +726,20 @@ func TestTellLoopWaitsForClaimAndEnable(t *testing.T) {
 	}
 }
 
-func TestManifestMCPToolsMatchCatalog(t *testing.T) {
+// The hub reserves the health_ tool family for its own built-in tools and refuses an extension manifest that
+// declares them. The five names stay the host-owned contract served through the manager's offer/approval pipeline;
+// the plugin ToolCatalog is their implementation registry, so the manifest must never shadow them.
+func TestManifestDoesNotDeclareReservedHealthTools(t *testing.T) {
 	var source map[string]any
 	if err := json.Unmarshal(authorManifest, &source); err != nil {
 		t.Fatal(err)
 	}
 	contributes, _ := source["contributes"].(map[string]any)
-	items, _ := contributes["mcp_tools"].([]any)
-	if len(items) != len(devices.ToolCatalog()) {
-		t.Fatalf("manifest tools = %d, catalog = %d", len(items), len(devices.ToolCatalog()))
+	if _, declared := contributes["mcp_tools"]; declared {
+		t.Fatal("health_ tools are hub-reserved: the manifest must not declare mcp_tools")
 	}
-	byName := map[string]map[string]any{}
-	for _, raw := range items {
-		tool := raw.(map[string]any)
-		byName[tool["id"].(string)] = tool
-	}
-	for _, descriptor := range devices.ToolCatalog() {
-		tool, ok := byName[descriptor.Name]
-		if !ok {
-			t.Fatalf("manifest missing %s", descriptor.Name)
-		}
-		wantAccess := "read"
-		if !descriptor.ReadOnly {
-			wantAccess = "write"
-		}
-		if tool["access"] != wantAccess {
-			t.Fatalf("%s access = %v, want %s", descriptor.Name, tool["access"], wantAccess)
-		}
-		if tool["description"] != descriptor.Summary {
-			t.Fatalf("%s description drift: manifest=%v catalog=%q", descriptor.Name, tool["description"], descriptor.Summary)
-		}
-		if tool["agents"] != false {
-			t.Fatalf("%s agents must be false", descriptor.Name)
-		}
-		schema, _ := tool["input_schema"].(map[string]any)
-		if schema["additionalProperties"] != false {
-			t.Fatalf("%s schema must forbid additional properties", descriptor.Name)
-		}
+	if len(devices.ToolCatalog()) != 5 {
+		t.Fatalf("ToolCatalog = %d entries, want 5", len(devices.ToolCatalog()))
 	}
 }
 
