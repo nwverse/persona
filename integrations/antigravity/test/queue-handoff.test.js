@@ -895,6 +895,24 @@ test('the notes of what went out stay few and push no real receipt out', async t
   assert.ok(onceReceipts.length <= 8, `${onceReceipts.length} notes`)
 })
 
+test('messages that read the same take their steps in order also when they went out in one millisecond', async t => {
+  for (const [what, prepare] of [
+    ['both from the queue', ({ queue }) => { queue('one', 1, 10); queue('two', 2, 10) }],
+    ['the first one directly', ({ q, queue }) => { q.sentDirectly(SESSION, 'Go on', []); queue('two', 2, 10) }],
+    ['three from the queue', ({ queue }) => { queue('one', 1, 10); queue('two', 2, 10); queue('three', 3, 10) }],
+    ['written by an older version', ({ queue }) => { for (const input of [queue('one', 1, 10), queue('two', 2, 10)]) delete input.dispatch.others }],
+  ]) {
+    const made = lostMessage(t), { q, recorded } = made
+    prepare(made)
+    const ids = what === 'the first one directly' ? [undefined, 'two'] : what.startsWith('three') ? ['one', 'two', 'three'] : ['one', 'two']
+    const steps = ids.map((_, i) => recorded(11 + i))
+    assert.equal(await q.reconcile(SESSION, steps.slice(1), () => false), undefined, `${what}: a record is missing`)
+    assert.deepEqual(await q.reconcile(SESSION, steps, () => false), [], what)
+    assert.deepEqual(ids.map((_, i) => q.clientMsgId(SESSION, 11 + i, 'Go on', i + 1, steps[i].created_at)), ids, what)
+    t.mock.timers.reset()
+  }
+})
+
 test('two sends in one millisecond before a restart still count as two', async t => {
   const { q, restarted, recorded, pass } = lostMessage(t)
   q.replace(SESSION, [], [{ text: 'Go on', images: [], clientMsgId: 'waiting' }])

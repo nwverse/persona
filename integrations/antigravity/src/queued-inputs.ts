@@ -374,14 +374,16 @@ function wordsOf(text: unknown, images: readonly { mime: string; data: string }[
 /** input and the other sends that a step can record in its stead, less than a minute apart one by one, oldest first. A
  *  step without a photo can also be the record of a message with one, not the other way round. */
 function sendsNear(input: QueuedInput, state: State): Sent[] {
-  const { at, others = [] } = input.dispatch!, words = wordsOf(input.text, input.images);
-  const sends: Sent[] = [{ at, images: input.images.length, input }, ...others];
-  // A queue that an older version wrote has no list.
-  for (const { dispatch, text, images } of state.inputs) {
-    if (dispatch && dispatch !== input.dispatch && !others.some(other => other.at === dispatch.at) && wordsOf(text, images) === words) {
+  const { at, others = [] } = input.dispatch!, words = wordsOf(input.text, input.images), sends: Sent[] = [];
+  // In the order they went out, also within one millisecond. A queue that an older version wrote has no list.
+  for (const each of state.inputs) {
+    const { dispatch, text, images } = each;
+    if (each === input) sends.push({ at, images: images.length, input });
+    else if (dispatch && !others.some(other => Math.ceil(other.at) === dispatch.at) && wordsOf(text, images) === words) {
       sends.push({ at: dispatch.at, images: images.length });
     }
   }
+  sends.push(...others);
   const same = sends.filter(send => !input.images.length || send.images === input.images.length).sort((a, b) => a.at - b.at);
   const own = same.findIndex(send => send.input);
   let from = own, to = own + 1;
@@ -603,7 +605,8 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       const same: OtherSend[] = lately.filter(sent => sent.rawId === rawId && sent.words === words)
         .map(sent => ({ at: sent.at, images: sent.images, ...(recent(sent) ? {} : { open: true as const }) }));
       const known = same.map(sent => sent.at);
-      add(input, [...same, ...notes.filter(({ of, at }) => of === said && !known.includes(at)).map(({ at, images }) => ({ at, images }))]);
+      add(input, [...same, ...notes.filter(({ of, at }) => of === said && !known.includes(at)).map(({ at, images }) => ({ at, images }))]
+        .map(sent => sent.at < at ? sent : { ...sent, at: at - 0.5 })); // before it, also when it was the same millisecond
     }
     lately.push({ rawId, words, at, images: images.length, by, running });
     // It holds in memory also when the write fails, and must not hold back the message that goes out.
