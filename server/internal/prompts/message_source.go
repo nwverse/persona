@@ -5,6 +5,7 @@ import (
 	"html"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -184,7 +185,8 @@ func ParseRelayQuoteID(text string) string {
 
 // ItemSource prefers explicit fields, then persisted provenance, then existing
 // injected metadata and exact legacy templates. App messages with IDs accept
-// only provenance from a manager-assigned delivery. Item.From is a name.
+// only provenance from a manager-assigned delivery, never from what the text
+// quotes. Item.From is a name.
 func ItemSource(it proto.Item) *proto.MessageSource {
 	if it.Source != nil && it.Source.Kind != "" {
 		return it.Source
@@ -216,20 +218,11 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 	if source := proto.SourceFromInjected(it.Injected); source != nil {
 		return source
 	}
-	// Manager sends carry a client_msg_id and may predate the persisted source block; the
-	// fixed system headers identify them, while an author=user paste stays exempt.
+	if !inferText {
+		return legacyNoticeSource(it)
+	}
 	if source := AutomatedDeliverySource(it.Text); source != nil {
 		return source
-	}
-	// Wait wakes keep a stable hub-assigned client_msg_id even when their text is localized
-	// (deploy_skipped wakes have no English header in older builds). An owner-pasted block keeps
-	// its author=user sentinel and stays owner-authored.
-	if !UserAuthoredContext(it.Text) && it.Role == "user" && it.Kind == proto.KindText &&
-		strings.HasPrefix(it.ClientMsgID, WaitWakeClientIDPrefix) {
-		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Wait until"}
-	}
-	if !inferText {
-		return nil
 	}
 	if source := ParseRelaySource(it.Text); source != nil {
 		return source
@@ -262,9 +255,33 @@ func UserAuthoredContext(text string) bool {
 // (taskapp.AgentWaitMessageID): it survives localization of the wake text.
 const WaitWakeClientIDPrefix = "wait-until:"
 
+// legacyNoticeSource is the source of a notice the manager sent before it recorded one, told by the client_msg_id the
+// manager gave it. An app's message to a task's Agent has an id too and no author=user mark, so the text alone proves
+// nothing: the owner may be quoting a notice.
+func legacyNoticeSource(it proto.Item) *proto.MessageSource {
+	if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || UserAuthoredContext(it.Text) {
+		return nil
+	}
+	if strings.HasPrefix(it.ClientMsgID, WaitWakeClientIDPrefix) {
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Wait until"} // whatever language the wake is in
+	}
+	if !managerDerivedID(it.ClientMsgID) {
+		return nil
+	}
+	return AutomatedDeliverySource(it.Text)
+}
+
+// managerDerivedID reports whether id is a name-derived UUID (version 5), which the manager gives a forwarded Inbox
+// event and a PR event so that a retry keeps its id (assistant's namedClientID). The apps' ids are random (version 4).
+func managerDerivedID(id string) bool {
+	u, err := uuid.Parse(id)
+	return err == nil && len(id) == 36 && u.Version() == 5
+}
+
 // AutomatedDeliverySource recognizes the hub's own notices delivered into a task Agent's
 // conversation when the send predates a MessageSource block (older manager builds, queued
-// retries, wait-until and PR-event wakes, forwarded Inbox events). It is a compatibility
+// retries, wait-until and PR-event wakes, forwarded Inbox events). It reads the text only, so
+// for a message with a client_msg_id or a sender's name use ItemSource. It is a compatibility
 // fallback for the manager send path; a message the owner's own app pasted carries the
 // author=user sentinel and stays owner-authored. The title distinguishes the notice while the
 // kind stays SourceNotice, matching the Inbox processing source.
