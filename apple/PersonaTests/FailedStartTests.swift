@@ -2,8 +2,8 @@ import Foundation
 import Testing
 @testable import Persona
 
-/// A first message whose start failed (#1368): whether it may have started, and the op id its Resend goes with (as a
-/// chat's Resend: the old one only when the hub says that start is done or still running).
+/// A first message whose start failed (#1368): whether it may have started, and the op id its Resend goes with (the old one, but
+/// for a start that the hub says failed; `FailedStartTableTests` plays them through).
 @MainActor
 struct FailedStartTests {
     private func message(mayHaveStarted: Bool) -> FailedStart.Message {
@@ -84,6 +84,7 @@ struct FailedStartTests {
         #expect(!FailedStart.mayHaveStarted(APIError(status: 409, message: "", fields: ["code": "launcher_missing"])))
         #expect(!FailedStart.mayHaveStarted(APIError(status: 503, message: "", fields: ["code": "assistant_offline"])))
         #expect(!FailedStart.mayHaveStarted(APIError(status: 400, message: "bad request")))
+        #expect(FailedStart.mayHaveStarted(APIError(status: 520, message: "Web server returned an unknown error")), "not the hub's word")
     }
 
     @Test func resendAsksTheHubOnlyWhenItMayHaveStarted() async {
@@ -96,16 +97,17 @@ struct FailedStartTests {
         #expect(hub.requests.isEmpty)
     }
 
-    @Test func resendKeepsTheOpOnlyWhenTheHubSaysItStartedOrIsStarting() async {
-        for (state, keeps) in [("done", true), ("pending", true), ("failed", false), ("unknown", false)] {
+    @Test(arguments: [false, true]) func resendKeepsTheOpUnlessThatStartFailed(triedAgain: Bool) async {
+        for (state, keeps) in [("done", true), ("pending", true), ("failed", false), ("unknown", !triedAgain)] {
             let hub = FakeHub()
-            let m = message(mayHaveStarted: true)
+            var m = message(mayHaveStarted: true)
+            m.triedAgain = triedAgain ? true : nil
             hub.on("GET", "/api/v1/ops/\(m.op.uuidString.lowercased())", json: #"{"state":"\#(state)"}"#)
             let kept = await FailedStart.resendOp(m, api: hub.client, receipts: true) == m.op
             #expect(kept == keeps, "\(state)")
         }
-        let hub = FakeHub() // no such op (404): a new one
+        let hub = FakeHub() // no such op (404): it starts now, once
         let m = message(mayHaveStarted: true)
-        #expect(await FailedStart.resendOp(m, api: hub.client, receipts: true) != m.op)
+        #expect(await FailedStart.resendOp(m, api: hub.client, receipts: true) == m.op)
     }
 }

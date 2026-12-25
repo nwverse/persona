@@ -39,6 +39,8 @@ final class FailedStart {
         /// page alone shows it and sends it again.
         var manager: String? = nil
         var choice: Choice? = nil
+        /// Resend went with its old id, and the hub still could not say whether it had started: the next one is a new start.
+        var triedAgain: Bool? = nil
 
         func samePage(_ o: Message) -> Bool { space == o.space && (space != nil || manager == o.manager) }
 
@@ -78,18 +80,26 @@ final class FailedStart {
 
     /// Whether `error` leaves the start possibly done: the hub may have started it though the app was told otherwise.
     nonisolated static func mayHaveStarted(_ error: Error) -> Bool {
-        if let e = error as? APIError {
-            if e.fields["delivered"] == "unknown" || e.code == OpReceipt.unknownCode || e.code == OpReceipt.pendingCode { return true }
-            if e.code != nil || (400..<500).contains(e.status) { return false }
-        }
+        if InboxHandOffModel.mayHaveGone(error) { return true } // a proxy's error without a word from the hub too
+        if let e = error as? APIError, e.code != nil || (400..<500).contains(e.status) { return false }
         return error.isGap || error.isOffline || error.isTimeout
     }
 
-    /// The op id Resend goes with, as a chat's Resend chooses (`AppModel.retry`): when it may have started, the hub is
-    /// asked about the old id first; done (its answer is the conversation) or still running keeps it, anything else is
-    /// a new one, since the old id would be answered with its first outcome.
+    /// The op id Resend goes with. When it may have started, the hub is asked about the old id first, and that id stays in
+    /// use, since one id opens one conversation: done (its answer is the conversation) or still running; no such op, or no
+    /// answer (it starts now, or the hub has it after all; a new id opened a second conversation then); not known, once, as a
+    /// manager that lost its reply finds the conversation again under the id. Only one that failed, or is not known after
+    /// that try either, goes as a new start: the old id would get its first answer again.
     static func resendOp(_ m: Message, api: APIClient, receipts: Bool) async -> UUID {
-        guard receipts, m.mayHaveStarted, let state = try? await api.opState(m.op) else { return UUID() }
-        return state == "done" || state == "pending" ? m.op : UUID()
+        guard receipts, m.mayHaveStarted else { return UUID() }
+        let state = try? await api.opState(m.op)
+        return state == "failed" || state == "unknown" && m.triedAgain == true ? UUID() : m.op
+    }
+
+    /// Whether a Resend with the old id (`op`) ended with the hub not knowing either (`Message.triedAgain`).
+    nonisolated static func triedAgain(_ error: Error, op: UUID, resending: Message?) -> Bool? {
+        guard let resending, resending.op == op else { return nil }
+        let e = error as? APIError
+        return e?.fields["delivered"] == "unknown" || e?.code == OpReceipt.unknownCode ? true : resending.triedAgain
     }
 }

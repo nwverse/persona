@@ -1404,7 +1404,8 @@ struct AssistantView: View {
                     failedStart.fail(FailedStart.Message(text: text, images: images, space: space, op: op,
                                                          mayHaveStarted: FailedStart.mayHaveStarted(error),
                                                          reason: why.reason, refusal: why.refusal, at: .now,
-                                                         manager: space == nil ? api.shownManager : nil, choice: choice))
+                                                         manager: space == nil ? api.shownManager : nil, choice: choice,
+                                                         triedAgain: FailedStart.triedAgain(error, op: op, resending: resending)))
                 }
             }
             if decision.failure == .show, coded != nil { model.readinessChanged() }
