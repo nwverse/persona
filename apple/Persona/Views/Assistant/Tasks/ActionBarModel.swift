@@ -79,6 +79,9 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     /// Bumped whenever the content is set from inputs: a background result applies only if nothing newer was set since
     /// its inputs were read (the first draw after a return, worked out at once, is newer than a late result).
     @ObservationIgnored private var stamp = 0
+    /// The clock of the inputs the content was last worked out from: a tick within a second of it (the first draw, then
+    /// its appearance and its loop starting) has nothing to work out for the clock.
+    @ObservationIgnored private var contentClock: Date?
     #if DEBUG
     /// Each result taken, with the inputs it was worked out from (tests).
     @ObservationIgnored var taken: ((ActionBarInputs, ActionTrayContent) -> Void)?
@@ -106,6 +109,7 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
         let inputs = gather()
         let made = AssistantActionBar.work(inputs)
         content = made
+        contentClock = inputs.now
         lastInputs = inputs
         stamp &+= 1
         changedWhileAway = false
@@ -168,15 +172,19 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
         lastInputs = inputs
         stamp &+= 1
         let mine = stamp
-        if clock || !(previous.map { inputs.sameData(as: $0) } ?? false) {
+        let clockWork = clock && !(contentClock.map { abs(inputs.now.timeIntervalSince($0)) < 1 } ?? false)
+        if clockWork || !(previous.map { inputs.sameData(as: $0) } ?? false) {
             let work = work
             let result = await Task.detached(priority: .userInitiated) { await work(inputs) }.value
             #if DEBUG
             worked += 1
             #endif
-            if mine == stamp, result != content {
-                content = result
-                revision &+= 1
+            if mine == stamp {
+                contentClock = inputs.now
+                if result != content {
+                    content = result
+                    revision &+= 1
+                }
             }
             #if DEBUG
             taken?(inputs, result)

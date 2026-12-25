@@ -206,6 +206,19 @@ struct ActionBarModelTests {
         #expect(model.content == AssistantActionBar.work(expected))
     }
 
+    /// The first draw works it out at once; the appearance and the bar's loop starting right after it tick, and find
+    /// nothing to work out for a clock under a second old (#41247 review).
+    @Test func theTicksRightAfterTheFirstDrawWorkNothingOut() async throws {
+        let source = Source()
+        source.todos = (0..<5).map { todo("t\($0)", at: Double($0)) }
+        let model = ActionBarModel { [self] in inputs("main", source) }
+        _ = model.current()
+        model.appeared()
+        model.tick()
+        try await settle(model)
+        #expect(model.worked == 0, "nothing worked out in the background")
+    }
+
     /// A background result still under way while the bar went away and came back with newer data does not replace what
     /// that return worked out.
     @Test func aLateResultDoesNotReplaceANewerDraw() async throws {
