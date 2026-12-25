@@ -112,11 +112,12 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 			step := rapid.SampledFrom([]string{"change", "change", "change", "look", "look", "told", "online", "answers", "Orca", "rename the computer", "poll"}).Draw(rt, "step")
 			switch step {
 			case "change":
-				peer.set(func(p *orcaBotsPeer) {
-					if p.roster.Running {
-						p.roster.Bots = changeOrcaBot(rt, slices.Clone(p.roster.Bots))
-					}
-				})
+				var roster proto.OrcaBotRoster
+				peer.set(func(p *orcaBotsPeer) { roster = p.roster })
+				if roster.Running { // drawn outside the peer's lock: a run that is cut short ends in a draw
+					roster.Bots = changeOrcaBot(rt, slices.Clone(roster.Bots))
+					peer.set(func(p *orcaBotsPeer) { p.roster = roster })
+				}
 			case "look":
 				h.discoverOrcaBots(ctx)
 			case "told":
