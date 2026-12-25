@@ -264,8 +264,16 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
     the app puts the message back in its own input box (`input_cleared: true`). A Claude chat that Orca rewinds goes on in a fork of its Claude session: the
     bridge reads the chat's provider session again at once (and at most every 10 seconds while its row changes), so the row names the new transcript and keeps
     its id.
-  - Seen is `agentSession.acknowledgeAttention {sessionId, observedCursor}` up to the journal's end (`agent-session.attention-ack.v1`; nothing on an Orca
-    without it), so a chat read in Persona is not unread in Orca.
+  - **Read receipts** (#41291, checked against Orca 1.4.322). The bridge polls `agentActivity.marks` once for all open chats
+    on a host with `agent-activity.marks.v1`, including when `worktree.ps` is unchanged. The first reply is a snapshot.
+    Later requests carry its epoch and revision. A null entry removes one mark and a reset replaces the snapshot.
+    A read covering the pane's current `done` state (`stateStartedAt`, in milliseconds) lists it as `idle` in Persona.
+    A manual unread for this turn can reopen it after a previous Persona read. Clearing an activity alone leaves its read
+    state alone. Neither workspace flags nor a missing activity tell whether a chat was read.
+  - For a Persona read, the manager echoes the listed result's opaque `runtime_read_turn`. The bridge checks the
+    pane and turn again and sends `agentActivity.setRead` for that pane only, bounded by its completion time.
+    The separate `agentSession.acknowledgeAttention` (`agent-session.attention-ack.v1`) acknowledges notifications
+    through the observed journal cursor. Older pairs without a turn reference retain only that notification call.
   - A closed chat (above) takes none of these until a message opens it again.
 - **Starting a chat** (#17047, `orcabridge_start.go`; `caps.start`):
   - Launchers: one per provider Orca runs as a chat (its structured agents; on Orca 1.4.277 the ones `agentSession.agents` names) and found installed

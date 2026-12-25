@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
@@ -21,12 +22,12 @@ import (
 )
 
 // ranBridge is a bridge running against the fake Orca, seen from the node's end of its connection: the rows it last
-// pushed, and every status a chat had in one.
+// pushed, and all it ever pushed of a chat.
 type ranBridge struct {
-	peer     *rpc.Peer
-	mu       sync.Mutex
-	rows     map[string]*orcawire.SessionRow
-	statuses map[string][]string
+	peer *rpc.Peer
+	mu   sync.Mutex
+	rows map[string]*orcawire.SessionRow
+	told map[string][]orcawire.SessionRow
 }
 
 // runBridge runs a bridge that refreshes every poll.
@@ -34,7 +35,7 @@ func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridg
 	t.Helper()
 	bridgeEnd, nodeEnd := net.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
-	r := &ranBridge{peer: rpc.New("n", nodeEnd), statuses: map[string][]string{}}
+	r := &ranBridge{peer: rpc.New("n", nodeEnd), told: map[string][]orcawire.SessionRow{}}
 	r.peer.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil }
 	r.peer.OnEvent = func(event string, params json.RawMessage) {
 		var push struct {
@@ -48,7 +49,7 @@ func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridg
 		r.rows = map[string]*orcawire.SessionRow{}
 		for _, row := range push.Sessions {
 			id := string(row.SessionID)
-			r.rows[id], r.statuses[id] = row, append(r.statuses[id], row.Status)
+			r.rows[id], r.told[id] = row, append(r.told[id], *row)
 		}
 	}
 	nodeDone, bridgeDone := make(chan error, 1), make(chan error, 1)
@@ -143,16 +144,20 @@ func TestOrcaChatListsWhatWaits(t *testing.T) {
 }
 
 // Between two turns Orca's row says for a moment that the chat is done, while the next waiting message is already on its
-// way to the agent. The chat goes on working: an app told that it is done would call it finished.
+// way to the agent. The chat goes on working: it is not told as finished, and the turn is not one to mark as read, also
+// when the person reads along in Orca. The last turn's end is.
 func TestOrcaChatWorksOnBetweenQueuedTurns(t *testing.T) {
-	for _, session := range []string{codexChat, orcaisotest.ChatID} {
-		t.Run(session, func(t *testing.T) {
-			id := codexChat
-			if session == orcaisotest.ChatID {
-				id = orcaisotest.ChatUUID
-			}
+	for _, tc := range []struct {
+		session, id string
+		reads       bool
+		ends        string
+	}{{codexChat, codexChat, false, proto.StatusDone}, {codexChat, codexChat, true, proto.StatusIdle},
+		{orcaisotest.ChatID, orcaisotest.ChatUUID, false, proto.StatusDone}, {orcaisotest.ChatID, orcaisotest.ChatUUID, true, proto.StatusIdle}} {
+		t.Run(fmt.Sprintf("%s read in Orca %v", tc.session, tc.reads), func(t *testing.T) {
+			id := tc.id
 			o := orcaisotest.NewChats(t)
-			q := o.Queue(session, orcart.SteerInject)
+			o.ReadInOrca(tc.reads)
+			q := o.Queue(tc.session, orcart.SteerInject)
 			q.Run()
 			q.Type("a", "one")
 			q.Slow()
@@ -164,14 +169,18 @@ func TestOrcaChatWorksOnBetweenQueuedTurns(t *testing.T) {
 			polls := o.Fake.Count("worktree.ps")
 			waitUntil(t, "a few refreshes", func() bool { return o.Fake.Count("worktree.ps") >= polls+5 })
 			r.mu.Lock()
-			statuses := slices.Compact(slices.Clone(r.statuses[id]))
-			r.mu.Unlock()
-			if !slices.Equal(statuses, []string{proto.StatusWorking}) {
-				t.Fatalf("the chat was %v", statuses)
+			for _, row := range r.told[id] {
+				if row.Status != proto.StatusWorking || row.RuntimeReadTurn != "" {
+					t.Errorf("the chat was told as %s, its turn to read %q", row.Status, row.RuntimeReadTurn)
+				}
 			}
+			r.mu.Unlock()
 			q.Arrive()
 			q.End()
-			waitUntil(t, "the chat done", func() bool { return r.row(id).Status == proto.StatusDone })
+			waitUntil(t, "the chat "+tc.ends, func() bool { return r.row(id).Status == tc.ends })
+			if turn := r.row(id).RuntimeReadTurn; (turn == "") != tc.reads {
+				t.Fatalf("the finished turn to read is %q", turn)
+			}
 		})
 	}
 }

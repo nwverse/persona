@@ -31,7 +31,7 @@ import (
 //  4. An edit takes out the messages the app named and no other, and leaves the rest in the order it asked for; one of
 //     what is there works. Send now sends the next one. A turn is stopped only for an agent that takes no message into it.
 //  5. After the next read the row lists what waits, in order, and nothing the chat shows already.
-//  6. The chat never reads finished while Orca works in it, or is about to.
+//  6. The chat never reads finished, or as a turn to mark as read, while Orca works in it or is about to.
 func TestRapidOrcaChatQueue(t *testing.T) {
 	rest, steer := orcaQueueRest, orcaSteerPoll
 	orcaQueueRest, orcaSteerPoll = 0, 0 // the next refresh is the next read, and no send waits by the clock
@@ -98,6 +98,7 @@ func newQueueMachine(rt *rapid.T, t *testing.T, o *orcaisotest.Chats, session st
 		takes: steering == orcart.SteerInject, id: "p-" + session, accepted: map[string]bool{}, back: map[string]bool{}, stopped: map[string]bool{},
 		pictures: map[string]string{}}
 	o.Fake.Reset()
+	o.ReadInOrca(rapid.Bool().Draw(rt, "read along in Orca"))
 	if rapid.Bool().Draw(rt, "agent slow to read") {
 		m.q.Slow()
 	}
@@ -525,8 +526,8 @@ func (m *queueMachine) shows(t *rapid.T, was []string) {
 			t.Fatalf("%q is neither listed nor in the chat", text)
 		}
 	}
-	if works := m.q.Working(); works != (row.Status == proto.StatusWorking) {
-		t.Fatalf("the row says %s, Orca works: %v", row.Status, works)
+	if works := m.q.Working(); works != (row.Status == proto.StatusWorking) || works && row.RuntimeReadTurn != "" {
+		t.Fatalf("the row says %s, its turn to read is %q, and Orca works: %v", row.Status, row.RuntimeReadTurn, works)
 	}
 }
 

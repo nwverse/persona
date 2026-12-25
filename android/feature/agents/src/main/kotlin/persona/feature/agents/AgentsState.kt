@@ -20,6 +20,7 @@ import persona.core.domain.answer.RequestExpiry
 import persona.core.domain.answer.hasOptionPreview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
@@ -493,6 +494,9 @@ class AgentsPreferences @Inject constructor(
     suspend fun folds(grouping: AgentGrouping, folded: Set<String>) { store.edit { it[foldsKey(grouping)] = folded } }
     /** "Expand all" opens every tab group too, as it opens every space (#2792). */
     suspend fun openAllTabs() { store.edit { it.remove(foldedTabsKey) } }
+    /** Whether this phone keeps the Bots section folded, in every grouping. */
+    val botsFolded: Flow<Boolean> get() = store.data.map { it[botsFoldedKey] ?: false }.distinctUntilChanged()
+    suspend fun foldBots(folded: Boolean) { store.edit { it[botsFoldedKey] = folded } }
     suspend fun togglePin(id: String) = hub.togglePin(id)
     suspend fun toggleMute(id: String) = hub.toggleMute(id)
     suspend fun markSeen(sessions: List<Session>) {
@@ -511,6 +515,7 @@ private val UNSUPPORTED_STATUSES = setOf(404, 405, 501)
 private val groupingKey = stringPreferencesKey("grouping")
 private val sortKey = stringPreferencesKey("sort")
 private val foldedTabsKey = stringSetPreferencesKey("folded-tabs")
+private val botsFoldedKey = booleanPreferencesKey("agents-bots-folded")
 private val compactKey = booleanPreferencesKey("compact")
 private val rowStyleKey = stringPreferencesKey("row-style")
 private val seenRowsKey = stringPreferencesKey("agents-seen-rows")

@@ -169,8 +169,21 @@ func NewChats(t *testing.T) *Chats {
 	return o
 }
 
-// QueueCaps are the status.get capabilities of an Orca that lets a caller change and send a chat's waiting messages.
-var QueueCaps = append([]string{orcart.CapChatQueue, orcart.CapChatQueueOrder}, ControlsCaps...)
+// QueueCaps are the status.get capabilities of an Orca that lets a caller change and send a chat's waiting messages, and
+// tells which finished turns were read.
+var QueueCaps = append([]string{orcart.CapChatQueue, orcart.CapChatQueueOrder, orcart.CapActivityMarks}, ControlsCaps...)
+
+// ReadInOrca says whether the person reads each finished turn in Orca's own window as it comes in.
+func (o *Chats) ReadInOrca(reads bool) {
+	o.Fake.Handle("agentActivity.marks", func(orcarttest.Params) any {
+		read := orcarttest.Params{}
+		if reads {
+			read["structured-agent-session-"+ChatID+":aa"], read["structured-agent-session-"+CodexID+":bb"] = 1893456000000, 1893456000000
+		}
+		return orcarttest.Params{"epoch": "test", "revision": 1, "reset": true, "marks": orcarttest.Params{
+			"acknowledgedAgentsByPaneKey": read, "manuallyUnreadTurnsByPaneKey": orcarttest.Params{}}}
+	})
+}
 
 // Queue has the fake follow the messages of the chat session (ChatID or CodexID): what a turn makes wait, and what goes
 // in when, as Orca does (orcarttest.Queue). Its row works while a turn runs, and its options report steering.
@@ -224,11 +237,11 @@ func (o *Chats) trees() {
 	if claude {
 		agents = append(agents, orcarttest.Params{"paneKey": "structured-agent-session-" + ChatID + ":aa", "agentType": "claude",
 			"state": state, "mainAgent": orcarttest.Params{"state": main}, "conversationName": title,
-			"lastAssistantMessage": preview, "updatedAt": claudeAt})
+			"lastAssistantMessage": preview, "updatedAt": claudeAt, "stateStartedAt": claudeAt})
 	}
 	if codex {
 		agents = append(agents, orcarttest.Params{"paneKey": "structured-agent-session-" + CodexID + ":bb", "agentType": "codex",
-			"state": codexState, "conversationName": "Fix the build", "updatedAt": codexAt})
+			"state": codexState, "conversationName": "Fix the build", "updatedAt": codexAt, "stateStartedAt": codexAt})
 	}
 	agents = append(agents, orcarttest.Params{"paneKey": "tab-1:leaf-1", "agentType": "claude", "state": "done"})
 	o.Fake.SetWorktrees(orcarttest.Params{"worktreeId": "repo::/w/app", "path": "/w/app", "branch": "refs/heads/feat",

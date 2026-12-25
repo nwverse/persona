@@ -772,3 +772,16 @@ func StartRefused(err error) bool {
 	return errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) ||
 		errors.As(err, &re) && re.Code != proto.CodeStartOutcomeUnknown && re.Message != rpc.ErrClosed.Error() && !sessionexec.MaybeDelivered(err)
 }
+
+// SendSeen forwards a read only to the runtime still listing the same result. An ordinary session.seen
+// from an older manager has no turn reference and leaves the legacy call shape intact.
+func SendSeen(receipt proto.RuntimeSeen, lookup func(string) (proto.Session, bool), call func(string, any) (json.RawMessage, error)) error {
+	if receipt.Turn != "" {
+		current, listed := lookup(string(receipt.SessionID))
+		if !listed || current.RuntimeReadTurn() != receipt.Turn {
+			return nil
+		}
+	}
+	_, err := call("session.seen", receipt)
+	return err
+}

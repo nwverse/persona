@@ -28,29 +28,31 @@ type SessionCaps struct {
 // SessionRow is one runtime.sessions row the bridge pushes. Its JSON tags and presence match the historical untyped
 // map row exactly; the node decodes it into proto.Session plus its own extras.
 type SessionRow struct {
-	Agent            string       `json:"agent"`
-	AgentLabel       string       `json:"agent_label,omitempty"`
-	BypassAvailable  bool         `json:"bypass_available,omitempty"`
-	Capabilities     *SessionCaps `json:"capabilities,omitempty"`
-	CodexThread      string       `json:"codex_thread,omitempty"`
-	Cwd              string       `json:"cwd"`
-	Effort           string       `json:"effort,omitempty"`
-	Efforts          []string     `json:"efforts,omitempty"`
-	Launcher         string       `json:"launcher,omitempty"`
-	LastText         string       `json:"last_text,omitempty"`
-	Model            string       `json:"model,omitempty"`
-	ParentSpaceID    SpaceID      `json:"parent_space_id,omitempty"`
-	PermissionMode   string       `json:"permission_mode,omitempty"`
-	Queued           []string     `json:"queued,omitempty"`
-	Rev              int64        `json:"rev"`
-	SessionID        SessionID    `json:"session_id"`
-	SpaceID          SpaceID      `json:"space_id"`
-	SpaceName        string       `json:"space_name"`
-	StartedByPersona bool         `json:"started_by_persona,omitempty"`
-	Status           string       `json:"status"`
-	Title            string       `json:"title"`
-	Transcript       string       `json:"transcript,omitempty"`
-	UpdatedAt        time.Time    `json:"updated_at"`
+	Agent               string       `json:"agent"`
+	AgentLabel          string       `json:"agent_label,omitempty"`
+	BypassAvailable     bool         `json:"bypass_available,omitempty"`
+	Capabilities        *SessionCaps `json:"capabilities,omitempty"`
+	CodexThread         string       `json:"codex_thread,omitempty"`
+	Cwd                 string       `json:"cwd"`
+	Effort              string       `json:"effort,omitempty"`
+	Efforts             []string     `json:"efforts,omitempty"`
+	Launcher            string       `json:"launcher,omitempty"`
+	LastText            string       `json:"last_text,omitempty"`
+	Model               string       `json:"model,omitempty"`
+	ParentSpaceID       SpaceID      `json:"parent_space_id,omitempty"`
+	PermissionMode      string       `json:"permission_mode,omitempty"`
+	Queued              []string     `json:"queued,omitempty"`
+	Rev                 int64        `json:"rev"`
+	RuntimeReadTurn     string       `json:"runtime_read_turn,omitempty"`
+	RuntimeMarkedUnread bool         `json:"runtime_marked_unread,omitempty"`
+	SessionID           SessionID    `json:"session_id"`
+	SpaceID             SpaceID      `json:"space_id"`
+	SpaceName           string       `json:"space_name"`
+	StartedByPersona    bool         `json:"started_by_persona,omitempty"`
+	Status              string       `json:"status"`
+	Title               string       `json:"title"`
+	Transcript          string       `json:"transcript,omitempty"`
+	UpdatedAt           time.Time    `json:"updated_at"`
 }
 
 // RefusalData is the structured data attached to a host Local.Refusal. The node's refusal constructor stamps the
