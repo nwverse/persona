@@ -2260,7 +2260,7 @@
   "cloud-hosts": {
     "en": {
       "name": "Cloud Hosts",
-      "description": "Puts your rented servers and serverless containers on the computers' page: lists the instances and services of your AWS (EC2, Lightsail, App Runner), Google Cloud (Compute Engine, Cloud Run), Oracle Cloud, Fly.io Machines, Render and common VPS panels (Pterodactyl / Pelican, SolusVM, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr) and servers without an API, shows whether each is running, starts, stops, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console. Credentials are kept in the Hub's sealed secrets and never leave this extension.",
+      "description": "Puts your rented servers and serverless containers on the computers' page: lists the instances and services of your AWS (EC2, Lightsail, App Runner), Google Cloud (Compute Engine, Cloud Run), Oracle Cloud, Fly.io Machines, Render, Lightning AI Studios and common VPS panels (Pterodactyl / Pelican, SolusVM, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr) and servers without an API, shows whether each is running, starts, stops, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console. Credentials are kept in the Hub's sealed secrets and never leave this extension.",
       "tags": [
         "Cloud",
         "Servers",
@@ -2274,7 +2274,7 @@
     },
     "ja": {
       "name": "クラウドホスト",
-      "description": "レンタルサーバーとサーバーレスコンテナをコンピューターページにまとめます。AWS（EC2・Lightsail・App Runner）、Google Cloud（Compute Engine・Cloud Run）、Oracle Cloud、Fly.io Machines、Render、主要 VPS パネル（Pterodactyl/Pelican、SolusVM、Virtualizor、Proxmox VE、Hetzner Cloud、DigitalOcean、Vultr）、API のないサーバーのインスタンスとサービスを一覧し、稼働状態表示、起動・停止・再起動・再デプロイ、アドレス読取、スナップショット、コンソール表示ができます。認証情報は Hub の封印シークレットに保管され、この拡張の外に出ません。",
+      "description": "レンタルサーバーとサーバーレスコンテナをコンピューターページにまとめます。AWS（EC2・Lightsail・App Runner）、Google Cloud（Compute Engine・Cloud Run）、Oracle Cloud、Fly.io Machines、Render、Lightning AI Studios、主要 VPS パネル（Pterodactyl/Pelican、SolusVM、Virtualizor、Proxmox VE、Hetzner Cloud、DigitalOcean、Vultr）、API のないサーバーのインスタンスとサービスを一覧し、稼働状態表示、起動・停止・再起動・再デプロイ、アドレス読取、スナップショット、コンソール表示ができます。認証情報は Hub の封印シークレットに保管され、この拡張の外に出ません。",
       "tags": [
         "クラウド",
         "サーバー",
