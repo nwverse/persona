@@ -38,6 +38,20 @@ func okrRoutes(store *okrStore) []workspaceRoute {
 			in.DirectionID = direction
 			return store.setControls(r.Context(), in)
 		})},
+		{"POST", "/okr/directions/{id}/collection/authorize", serveWorkspace(store, func(r *http.Request) (okrwire.CollectionBindingView, error) {
+			direction, err := okrPathDirection(r, "")
+			if err != nil {
+				return okrwire.CollectionBindingView{}, err
+			}
+			return store.authorizeCollection(r.Context(), string(direction), r.URL.Query().Get("tenure_id"))
+		})},
+		{"POST", "/okr/directions/{id}/collection/run", serveWorkspaceBody(store, okrControlsBodyLimit, func(r *http.Request, in okrwire.ManualCollectionRequest) (okrwire.CollectionRunResult, error) {
+			direction, err := okrPathDirection(r, "")
+			if err != nil {
+				return okrwire.CollectionRunResult{}, err
+			}
+			return store.runCollection(r.Context(), string(direction), r.URL.Query().Get("tenure_id"), string(in.RequestID))
+		})},
 		{"POST", "/okr/directions/{id}/observations", serveWorkspaceBody(store, okrObservationBodyLimit, func(r *http.Request, in okrwire.ObservationWriteRequest) (okrwire.ObservationWriteResult, error) {
 			direction, err := okrPathDirection(r, in.DirectionID)
 			if err != nil {
@@ -183,7 +197,7 @@ func (s *okrStore) WriteError(w http.ResponseWriter, err error) {
 		status = http.StatusNotFound
 	case errors.Is(err, errOKRForbidden):
 		status = http.StatusForbidden
-	case errors.Is(err, errOKRConflict), errors.Is(err, modapi.ErrRecordConflict):
+	case errors.Is(err, errOKRConflict), errors.Is(err, modapi.ErrRecordConflict), errors.Is(err, modapi.ErrOwnedRunBusy):
 		status = http.StatusConflict
 	case errors.Is(err, errOKRInvalid), errors.Is(err, modapi.ErrRecordInvalid), errors.Is(err, modapi.ErrRecordCursor), errors.Is(err, modapi.ErrRecordQuota):
 		status = http.StatusBadRequest
