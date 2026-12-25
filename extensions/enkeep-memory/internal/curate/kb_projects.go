@@ -448,8 +448,8 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 		out[job.idx] = entry.KBProject{ID: le.ID, Name: le.Name}
 	}
 	stats.Failures = failures
-	if firstErr != nil && errors.Is(firstErr, ErrDailyStage1ReadTimeout) {
-		return nil, firstErr
+	if err := stage1TrackerErr(ctx); err != nil {
+		return nil, err
 	}
 
 	// Prune entries that disappeared from the list and merge only successful refreshes into the newest in-memory
@@ -593,8 +593,8 @@ func (c *Curator) fetchKBProjectsTargeted(
 		}
 	}
 	stats.Failures = failures
-	if firstErr != nil && errors.Is(firstErr, ErrDailyStage1ReadTimeout) {
-		return nil, true, firstErr
+	if err := stage1TrackerErr(ctx); err != nil {
+		return nil, true, err
 	}
 
 	c.kbMu.Lock()

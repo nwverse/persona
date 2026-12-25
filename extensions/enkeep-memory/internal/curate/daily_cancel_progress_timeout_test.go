@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
+	srcs "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -402,10 +403,7 @@ func TestDailyCancelProgress_PerStageAndSubstageMidLoopCancelResume(t *testing.T
 			if _, err := c2.RunDaily(context.Background(), ckptDay, false); err != nil {
 				t.Fatalf("resumed RunDaily after %s: %v", pt.name, err)
 			}
-			if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
-				t.Fatalf("resumed pass after %s differed from uninterrupted reference:\n--- got\n%s\n--- want\n%s",
-					pt.name, gotPrint, wantPrint)
-			}
+			assertCkptEqual(t, ckptFingerprint(t, dir), wantPrint, "resumed pass after "+pt.name)
 		})
 	}
 }
@@ -603,7 +601,7 @@ func buildFullS1Platform(day string) *countingTimeoutPlatform {
 				Day: day,
 				Messages: []wire.KBDayMessage{
 					{N: 1, Text: "10:00 Me: Working on Project Alpha release checklist."},
-					{N: 2, Text: "10:01 转达待核: we should keep Project Alpha milestones tight"},
+					{N: 2, Text: "10:01 " + srcs.SpeakerRelayCand + ": we should keep Project Alpha milestones tight"},
 				},
 			},
 			"grp1/" + day: {
@@ -757,10 +755,7 @@ func TestDailyStage1ReadTimeouts_PerRPCTimeoutTraversal(t *testing.T) {
 				if rec.isCommon {
 					t.Fatalf("common read #%d (%s) timed out but RunDaily succeeded instead of failing the day", rec.seq, rec.kind)
 				}
-				if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
-					t.Fatalf("recovered pass after timeout on #%d (%s) differed from baseline:\n--- got\n%s\n--- want\n%s",
-						rec.seq, rec.kind, gotPrint, wantPrint)
-				}
+				assertCkptEqual(t, ckptFingerprint(t, dir), wantPrint, fmt.Sprintf("recovered pass after timeout on #%d (%s)", rec.seq, rec.kind))
 				return
 			}
 
@@ -802,10 +797,7 @@ func TestDailyStage1ReadTimeouts_PerRPCTimeoutTraversal(t *testing.T) {
 			if _, retryErr := c.RunDaily(context.Background(), day, false); retryErr != nil {
 				t.Fatalf("clean retry on same Curator after RPC #%d (%s) failed: %v", rec.seq, rec.kind, retryErr)
 			}
-			if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
-				t.Fatalf("clean retry on same Curator after RPC #%d (%s) differed from baseline:\n--- got\n%s\n--- want\n%s",
-					rec.seq, rec.kind, gotPrint, wantPrint)
-			}
+			assertCkptEqual(t, ckptFingerprint(t, dir), wantPrint, fmt.Sprintf("clean retry on same Curator after RPC #%d (%s)", rec.seq, rec.kind))
 		})
 	}
 }
@@ -1114,8 +1106,19 @@ func TestDailyCancelProgress_HostPressureNeverUnlocksMidLoop(t *testing.T) {
 
 	// Build a governed context under active L2 pressure (pressure.Quiet(ctx) == false).
 	gov := pressure.NewGovernor(c.Pressure, 1, nil)
-	// Seed L2 tier on the governor so pressure.Quiet(ctx) is false.
-	gov.Sleep = func(context.Context, time.Duration) error { return nil }
+	// Seed L2 tier on the governor so pressure.Quiet(ctx) is false. Sleep a few
+	// milliseconds so any unintended lock release inside a yield point is reliably
+	// observed by the concurrent St.TryLock probe.
+	gov.Sleep = func(ctx context.Context, _ time.Duration) error {
+		timer := time.NewTimer(5 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	}
 	pCtx, stopGov := gov.Attach(context.Background())
 	defer stopGov()
 	// Also attach storeIO to prove that even if a caller accidentally had storeIO on ctx,

@@ -179,11 +179,11 @@ func TestNoteActiveDaysHistoryAware(t *testing.T) {
 	// The streaming Curator method routes through the same predicate on the
 	// hot state (no cold store in this minimal state).
 	c := &Curator{St: &store.Store{S: s}}
-	if err := c.noteActiveDaysStreaming(context.Background(), "2026-12-05"); err != nil {
-		t.Fatalf("noteActiveDaysStreaming: %v", err)
+	if err := c.noteActiveDaysStreamingChecked(context.Background(), "2026-12-05", false); err != nil {
+		t.Fatalf("noteActiveDaysStreamingChecked: %v", err)
 	}
 	if strings.Contains(strings.Join(s.ActiveDays, ","), "2015-") {
-		t.Fatalf("streaming noteActiveDaysStreaming added history days: %v", s.ActiveDays)
+		t.Fatalf("streaming noteActiveDaysStreamingChecked added history days: %v", s.ActiveDays)
 	}
 }
 

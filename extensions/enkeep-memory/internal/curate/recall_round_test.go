@@ -140,7 +140,9 @@ func TestStreamingRecallRoundsMatchFullCorpusAndCutScans(t *testing.T) {
 	scans.Store(0)
 	for b := 0; b < len(actions); b += consolidateBatchItems {
 		be := min(b+consolidateBatchItems, len(actions))
-		_ = recallStreamingBatch(reS.S, actions[b:be], recallTop)
+		if _, err := recallStreamingBatchCtx(context.Background(), nil, false, reS.S, actions[b:be], recallTop); err != nil {
+			t.Fatalf("recallStreamingBatchCtx: %v", err)
+		}
 	}
 	oldScans := scans.Load()
 	if want := int64(actionCount / consolidateBatchItems); oldScans != want {

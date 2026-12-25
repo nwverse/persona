@@ -595,7 +595,7 @@ func (p *streamingRecallPlan) recalledFor(actions []*entry.Entry) map[string][]*
 		}
 	}
 	if p.needsRescan {
-		// refreshFor will rebuild the plan and call recalledFor again; skip pointless cold lookups here.
+		// refreshForCtx will rebuild the plan and call recalledFor again; skip pointless cold lookups here.
 		return out
 	}
 	ids := make(map[string][]string, len(accs))
@@ -659,15 +659,10 @@ func (p *streamingRecallPlan) recalledFor(actions []*entry.Entry) map[string][]*
 	return out
 }
 
-// refreshFor is recalledFor plus one causal-invalidations rebuild. The rebuild performs another cold scan only
+// refreshForCtx is recalledFor plus one causal-invalidations rebuild. The rebuild performs another cold scan only
 // when an earlier batch invalidated a ranked cold entry or an unranked cold promotion could have lowered the real
 // candidate pool to or below recallAll; ordinary promotions of still-live entries need none.
 // It must be called with the store lock held.
-func (p *streamingRecallPlan) refreshFor(actions []*entry.Entry) map[string][]*entry.Entry {
-	out, _ := p.refreshForCtx(context.Background(), actions)
-	return out
-}
-
 func (p *streamingRecallPlan) refreshForCtx(ctx context.Context, actions []*entry.Entry) (map[string][]*entry.Entry, error) {
 	out := p.recalledFor(actions)
 	if p == nil || !p.needsRescan {
@@ -697,13 +692,8 @@ func (p *streamingRecallPlan) Close() {
 	}
 }
 
-// recallStreamingBatch computes exact recall(fullCorpus, a, top) for all actions in a single batch using
+// recallStreamingBatchCtx computes exact recall(fullCorpus, a, top) for all actions in a single batch using
 // one hot scan plus one bounded-batch streaming scan over the cold entries segment (no evidence loaded).
-func recallStreamingBatch(s *store.State, actions []*entry.Entry, top int) map[string][]*entry.Entry {
-	out, _ := recallStreamingBatchCtx(context.Background(), nil, false, s, actions, top)
-	return out
-}
-
 func recallStreamingBatchCtx(ctx context.Context, c *Curator, checkPause bool, s *store.State, actions []*entry.Entry, top int) (map[string][]*entry.Entry, error) {
 	out := make(map[string][]*entry.Entry, len(actions))
 	if s == nil || len(actions) == 0 {
@@ -979,10 +969,6 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 			day, run.Counts["consolidate_pending"], replayed, recorded, misses, time.Since(tStart).Seconds())
 	}
 	return nil
-}
-
-func (c *Curator) noteActiveDaysStreaming(ctx context.Context, day string) error {
-	return c.noteActiveDaysStreamingChecked(ctx, day, false)
 }
 
 func (c *Curator) noteActiveDaysStreamingChecked(ctx context.Context, day string, checkPause bool) error {
