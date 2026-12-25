@@ -22,8 +22,9 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 				h := newTestHub(t)
 				la := h.live
 				state := FleetState{Phase: "needsYou", NeedsYou: 1, Items: []FleetItem{{ID: "computer/session", Title: "Review changes"}}}
-				la.last, la.emptyAt, la.doneSince, la.answeredAt = state, time.Now(), time.Now(), time.Now()
-				la.episode = 3
+				la.flush(FleetState{Phase: "working", Working: 1, Assistant: true}, false, false)
+				la.flush(state, false, false)
+				wantLast, wantEpisode, wantEmptyAt, wantDoneSince, wantAnsweredAt := la.SharedState()
 				for _, id := range []string{"phone", "tablet", "idle", "unreachable", "other"} {
 					credential := "dev_revoked"
 					if id == "other" {
@@ -43,13 +44,13 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 							v.ActivityID, v.PushToken = id+"-activity", id+"-update"
 						}
 					})
-					la.sent[id], la.sentAt[id], la.started[id] = []byte("previous state"), time.Now(), 3
+					la.MarkSent(id, state, time.Now(), true)
 				}
 				// Revocation must dismiss a running activity even if its preference has since been disabled.
 				if err := h.push.setPrefs("tablet", NotifyPrefs{LiveActivity: false}); err != nil {
 					t.Fatal(err)
 				}
-				other := la.rows["other"]
+				other, _ := la.Row("other")
 				var mu sync.Mutex
 				var requests []relayproto.PushRequest
 				release := make(chan struct{})
@@ -99,7 +100,7 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 					if _, ok := h.push.device(id); !ok {
 						t.Fatalf("%s forgotten before end attempts completed", id)
 					}
-					if _, ok := la.rows[id]; ok {
+					if _, ok := la.Row(id); ok {
 						t.Fatalf("%s can still receive fleet updates during revocation", id)
 					}
 				}
@@ -109,14 +110,18 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 				if got := h.push.list(); len(got) != 1 || got[0].DeviceID != "other" {
 					t.Fatalf("revocation did not forget exactly its devices: %+v", got)
 				}
-				if !reflect.DeepEqual(la.last, state) || la.episode != 3 || la.emptyAt.IsZero() || la.doneSince.IsZero() || la.answeredAt.IsZero() ||
-					la.rows["other"] != other || len(la.sent) != 1 || len(la.sentAt) != 1 || len(la.started) != 1 {
+				gotLast, gotEpisode, gotEmptyAt, gotDoneSince, gotAnsweredAt := la.SharedState()
+				gotOther, _ := la.Row("other")
+				if !reflect.DeepEqual(gotLast, wantLast) || gotEpisode != wantEpisode ||
+					!gotEmptyAt.Equal(wantEmptyAt) || !gotDoneSince.Equal(wantDoneSince) || !gotAnsweredAt.Equal(wantAnsweredAt) ||
+					gotOther != other || la.SentCount() != 1 {
 					t.Fatal("revocation changed shared fleet state or retained revoked device state")
 				}
 				h.revoked("dev_revoked")
 				h.revoked("")
 				synctest.Wait()
-				if len(requests) != 2 || la.rows["other"] != other {
+				gotOther, _ = la.Row("other")
+				if len(requests) != 2 || gotOther != other {
 					t.Fatal("repeated or empty revocation sent more pushes or changed another activity")
 				}
 			})
