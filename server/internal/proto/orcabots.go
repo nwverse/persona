@@ -1,6 +1,10 @@
 package proto
 
-import "github.com/nwverse/persona/server/internal/wireids"
+import (
+	"encoding/json"
+
+	"github.com/nwverse/persona/server/internal/wireids"
+)
 
 // Orca bots (docs/integrations/orca.md "Bots found on a computer", #16891): the bots of the Orca app on one
 // computer, as that computer's node reads them from Orca's local runtime socket (bots.roster, bots.chats,
@@ -40,9 +44,10 @@ type OrcaBot struct {
 	SessionID wireids.SessionID `json:"session_id,omitempty"`
 	// AgentLabel names an Agent the apps do not know, as on the session's row (Session.agent_label).
 	AgentLabel string `json:"agent_label,omitempty"`
-	// State is what the bot's chats are doing, in the sessions' words: StatusBlocked while one waits for an approval or an
-	// answer, else StatusWorking while one works, else StatusIdle; empty when none of them is listed.
-	State string `json:"state,omitempty"`
+	// State is what the bot's chats are doing: OrcaBotStateBlocked while one waits for an approval or an answer, else
+	// OrcaBotStateWorking while one works, else OrcaBotStateIdle; OrcaBotStateUnknown ("", omitted on the wire) when
+	// none of them is listed or an older node omits it.
+	State OrcaBotState `json:"state,omitempty"`
 	// LastSaid is the Home Chat's newest reply with words in it and Ask the newest question waiting on the owner, both as
 	// Orca has them: cut short, with their Markdown.
 	LastSaid string `json:"last_said,omitempty"`
@@ -52,6 +57,42 @@ type OrcaBot struct {
 // EventOrcaBotsChanged (node → manager, no params) says that what the computer's agentbot.roster answers changed, so
 // the manager reads it now instead of at its next look. An older manager and hub ignore it.
 const EventOrcaBotsChanged = "agentbot.changed"
+
+// OrcaBotState is what a bot's chats are doing on its computer (OrcaBot.State): a closed set, with OrcaBotStateUnknown
+// ("", omitted on the wire) when none of them is listed or an older node omits it. A value this build does not know
+// (from a newer node) decodes as OrcaBotStateUnknown.
+type OrcaBotState string
+
+// The four values OrcaBot.State carries on the wire: nothing known, idle, working or blocked.
+const (
+	OrcaBotStateUnknown OrcaBotState = ""
+	OrcaBotStateIdle    OrcaBotState = "idle"
+	OrcaBotStateWorking OrcaBotState = "working"
+	OrcaBotStateBlocked OrcaBotState = "blocked"
+)
+
+// Valid reports whether s is one of the four OrcaBotState values (OrcaBotStateUnknown included).
+func (s OrcaBotState) Valid() bool {
+	switch s {
+	case OrcaBotStateUnknown, OrcaBotStateIdle, OrcaBotStateWorking, OrcaBotStateBlocked:
+		return true
+	}
+	return false
+}
+
+// UnmarshalJSON decodes a wire state, collapsing any value this build does not know to OrcaBotStateUnknown.
+func (s *OrcaBotState) UnmarshalJSON(b []byte) error {
+	var raw string
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	if v := OrcaBotState(raw); v.Valid() {
+		*s = v
+	} else {
+		*s = OrcaBotStateUnknown
+	}
+	return nil
+}
 
 // BotStatus is what a bot is doing, as its Agents → Bots row says it: a closed set the manager decides, never a client.
 type BotStatus string

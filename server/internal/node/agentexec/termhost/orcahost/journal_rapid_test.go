@@ -50,15 +50,16 @@ type modelRow struct {
 	id     string // the row's
 	place  int    // the event that first wrote it
 	asked  int    // the questions there were then
-	kind   string // question, reply, thought, call, note; "" shows nothing
+	kind   string // question, reply, thought, call, note, pages (a reply with pages); "" shows nothing
 	name   string // the words; of a call its id; of a note its title
+	pages  []string
 	tool   int    // of a call, in modelTools
 	shown  string // a call's tool as the apps know it
 	state  string // running, ok, failed; of a note running, ok
 	output string
 	change string
 	owners bool // of a question: the owner's own
-	late   bool // it ended after a second further question: an app opened before may still show it running
+	late   bool // it ended, or a reply went on, after a second further question: an app opened before may still show it as it was
 }
 
 // lines are what a person should see of the row now.
@@ -72,6 +73,15 @@ func (r *modelRow) lines() []string {
 		return []string{call, strings.Join(slices.DeleteFunc([]string{"result", r.name, r.state, r.output, r.change}, func(s string) bool { return s == "" }), " ")}
 	case r.kind == "" || r.kind == "note" && r.state == "running":
 		return nil
+	case r.kind == "pages":
+		var out []string
+		if r.name != "" {
+			out = append(out, "reply "+r.name)
+		}
+		for _, page := range r.pages {
+			out = append(out, "page "+page)
+		}
+		return out
 	}
 	return []string{r.kind + " " + r.name}
 }
@@ -88,6 +98,8 @@ func lineOf(it proto.Item) string {
 		return "question " + it.Text
 	case it.Kind == proto.KindText && it.Role == "assistant":
 		return "reply " + it.Text
+	case it.Kind == proto.KindVisualization && it.Visualization != nil:
+		return "page " + it.Visualization.Path
 	case it.Kind == proto.KindThinking:
 		return "thought " + it.Text
 	case it.Kind == proto.KindToolUse:

@@ -281,9 +281,16 @@ func (c *Client) forget(m *runtimeMeta) {
 
 // Call runs one method within timeout and decodes its result into out (nil: ignored). The runtime's compatibility is
 // checked first (once per runtime); a call refused as unauthorized, or that cannot connect, reads the metadata file
-// again and is tried once more (Orca restarted).
+// again and is tried once more (Orca restarted), and so is a read of a journal that was unreadable for a moment.
 func (c *Client) Call(ctx context.Context, timeout time.Duration, method string, params, out any) error {
 	err := c.call(ctx, timeout, method, params, out, true)
+	if readOnlyMethods[method] && unreadable(err) {
+		select {
+		case <-ctx.Done():
+		case <-time.After(unreadableRetry):
+			err = c.call(ctx, timeout, method, params, out, true)
+		}
+	}
 	if !gaveUp(ctx) { // a caller giving up is not Orca failing
 		c.note(method, err)
 	}
