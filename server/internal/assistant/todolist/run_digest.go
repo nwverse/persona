@@ -105,7 +105,7 @@ func digestSession(s proto.Session, taskOnly bool) sessionDigest {
 	}
 	if w := s.Work; w != nil {
 		d.hasWork = true
-		d.workSeg = w.Phase
+		d.workSeg = string(w.Phase)
 		d.workOn = w.On
 		d.workWait = w.Wait
 		d.workHasAgent = w.Agent != nil
