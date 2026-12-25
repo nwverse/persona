@@ -2,7 +2,6 @@ package models
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -14,6 +13,7 @@ import (
 	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -229,121 +229,111 @@ func TestWhoStandsInForReadonlyWork(t *testing.T) {
 	}
 }
 
-// slowInventory is a computer whose first look-up, which every launch begins with, takes as long as wait says.
-type slowInventory struct {
+// slowComputer is a computer whose first look-up, which every launch begins with, is what looked does; a setting named
+// unread cannot be read there.
+type slowComputer struct {
 	*roleLaunchTestHost
-	wait func(context.Context)
+	looked func(context.Context)
+	unread string
 }
 
-func (h *slowInventory) MachineByName(ctx context.Context, name string) (assistantwire.Device, bool) {
-	if wait := h.wait; wait != nil {
-		h.wait = nil
-		wait(ctx)
+func (h *slowComputer) MachineByName(ctx context.Context, name string) (assistantwire.Device, bool) {
+	if looked := h.looked; looked != nil {
+		h.looked = nil
+		looked(ctx)
 	}
 	return h.roleLaunchTestHost.MachineByName(ctx, name)
 }
 
-// The search for a stand-in ends in time, and what it could not find out it neither says nor leaves behind: the refusal
-// stays as it was, and the launchers' health, their list and the computer's own service read as before.
-func TestSearchForAStandInEnds(t *testing.T) {
-	after := func(d time.Duration) func(context.Context) {
-		return func(ctx context.Context) {
-			select {
-			case <-ctx.Done():
-			case <-time.After(d):
-			}
-		}
+func (h *slowComputer) Store() platform.Store {
+	return unreadSetting{h.roleLaunchTestHost.Store(), h.unread}
+}
+
+type unreadSetting struct {
+	platform.Store
+	key string
+}
+
+func (s unreadSetting) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == s.key {
+		return false, errors.New("the setting cannot be read")
 	}
-	never := func(ctx context.Context) { <-ctx.Done() }
+	return s.Store.Setting(ctx, key, out)
+}
+
+// After a while no other launcher is tried, and the one being tried is seen through. Only a search that asked them all
+// says that none can: what could not be read, or was not tried any more, leaves the refusal as it was.
+func TestSearchForAStandInStopsGoingOn(t *testing.T) {
+	const slow, quick = readonlyElsewhereMost + time.Second, readonlyElsewhereMost - time.Millisecond
 	for _, tc := range []struct {
-		name       string
-		inventory  func(context.Context)
-		list       func(context.Context) // before the list is answered
-		unread     bool                  // the list fails
-		ownService bool                  // a provider that asks for the computer's own service, which does not answer
-		signedOut  bool                  // Claude Code
-		leaves     time.Duration         // the caller
-		want       string
-		took       time.Duration
+		name      string
+		first     time.Duration // the first launcher takes this long
+		signedOut []string      // these cannot
+		only      bool          // Claude Code is the only one
+		noList    bool
+		unread    string        // a setting
+		leaves    time.Duration // the caller
+		want      string
+		none      bool // it is said that none can
 	}{
-		{name: "the list cannot be read", unread: true},
-		{name: "the list never comes", list: never, took: readonlyElsewhereMost},
-		{name: "the first one never answers", inventory: never, took: readonlyElsewhereMost},
-		{name: "the first one is slow and cannot, the second can", inventory: after(3 * time.Second), signedOut: true, want: "codex", took: 3 * time.Second},
-		{name: "found just in time", inventory: after(7850 * time.Millisecond), want: "claude", took: 7850 * time.Millisecond},
-		{name: "found after the mark and before the end", inventory: after(7950 * time.Millisecond), took: 7950 * time.Millisecond},
-		{name: "the own service is not answered", ownService: true, took: readonlyElsewhereMost - readonlyElsewhereSpare},
-		{name: "the caller leaves", inventory: never, leaves: time.Second, took: time.Second},
+		{name: "the first is slow and cannot, the second is not tried", first: slow, signedOut: []string{"claude"}},
+		{name: "exactly at the end", first: readonlyElsewhereMost, signedOut: []string{"claude"}},
+		{name: "the first cannot, in time for the second", first: quick, signedOut: []string{"claude"}, want: "codex"},
+		{name: "the first is slow and can", first: slow, want: "claude"},
+		{name: "the only one is slow and cannot", first: slow, signedOut: []string{"claude"}, only: true, none: true},
+		{name: "all of them cannot, in time", signedOut: []string{"claude", "codex"}, none: true},
+		{name: "the list cannot be read", noList: true},
+		{name: "what is hidden cannot be read", unread: LaunchersHiddenKey},
+		{name: "the caller leaves", first: slow, leaves: time.Second, signedOut: []string{"claude"}, only: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				launchers := []proto.Launcher{{Name: "claude", Agent: "claude", Source: "zshrc"}, {Name: "codex", Agent: "codex", Source: "zshrc"}}
+				if tc.only {
+					launchers = launchers[:1]
+				}
 				c, h := newRoleLaunchComponent(t)
 				answer := launchersOnly(launchers)
 				h.HandleCalls(func(ctx context.Context, machine, method string, params any) (any, error) {
-					switch {
-					case method == DeviceLaunchersOwnService:
-						never(ctx)
-						return nil, ctx.Err()
-					case method == assistantwire.DeviceLaunchersList && tc.unread:
+					if tc.noList && method == assistantwire.DeviceLaunchersList {
 						return nil, errors.New("the computer does not answer")
-					case method == assistantwire.DeviceLaunchersList && tc.list != nil:
-						tc.list(ctx)
-						return nil, ctx.Err()
 					}
 					return answer(ctx, machine, method, params)
 				})
 				c.models.Zshrc = map[string][]proto.Launcher{"box": launchers}
 				putRoleLaunchProfile(t, h, map[string]ModelTier{"core": {Launcher: "agy-first"}})
-				health := HealthStore{Records: []LauncherHealth{}}
-				if tc.signedOut {
-					health.Records = append(health.Records, LauncherHealth{Machine: "box", Launcher: "claude", Agent: "claude", Channel: proto.NativeChannel("claude"),
+				var health HealthStore
+				for _, name := range tc.signedOut {
+					health.Records = append(health.Records, LauncherHealth{Machine: "box", Launcher: name, Agent: name, Channel: proto.NativeChannel(name),
 						ChannelKind: proto.ChannelNative, State: HealthNotLoggedIn, Kind: ErrKindNotLoggedIn, Source: HealthSourceCheck, CheckedAt: time.Now()})
 				}
 				if err := h.MemStore().PutSetting(t.Context(), LaunchersHealthKey, health); err != nil {
 					t.Fatal(err)
 				}
-				own := OwnSeen{St: proto.OwnServiceState{Agent: "claude", Known: true, Own: true, Via: "login"}, At: time.Now().Add(-2 * OwnServiceFresh)}
-				if tc.ownService {
-					putLaunchers(t, c, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Agent: "claude", BaseURL: "https://gw.example.com",
-						APIKey: "example-key", OwnService: proto.OwnServiceSkip}})
-					c.models.Own = map[string]OwnSeen{"box/claude": own}
-				}
-				seen := func() string {
-					records, limits := c.LauncherHealthSnapshot(t.Context())
-					var stored HealthStore
-					_, _ = h.MemStore().Setting(t.Context(), LaunchersHealthKey, &stored)
-					raw, _ := json.Marshal([]any{records, limits, stored})
-					return string(raw)
-				}
-				before := seen()
-				c.host = &slowInventory{roleLaunchTestHost: h, wait: tc.inventory}
+				tried := false
+				c.host = &slowComputer{roleLaunchTestHost: h, unread: tc.unread, looked: func(ctx context.Context) {
+					tried = true
+					if deadline, ok := ctx.Deadline(); ok || ctx.Value(PickerDiscoveryDeadline{}) != nil {
+						t.Errorf("the launch is resolved under a deadline of ours: %v", deadline)
+					}
+					select {
+					case <-ctx.Done():
+					case <-time.After(tc.first):
+					}
+				}}
 				ctx, leave := context.WithCancel(t.Context())
 				defer leave()
 				if tc.leaves > 0 {
 					time.AfterFunc(tc.leaves, leave)
 				}
-				refusal, began := &rpc.Error{Code: "readonly_unsupported", Message: "Antigravity cannot enforce read-only access on box."}, time.Now()
+				refusal := &rpc.Error{Code: "readonly_unsupported", Message: "Antigravity cannot enforce read-only access on box."}
 				wire, _, err := c.readonlyElsewhere(ctx, readonlyStageRequest(assistantwire.LaunchDraftInput{Preset: "@core"}), refusal)
-				if took := time.Since(began); took != tc.took {
-					t.Errorf("it took %v, want %v", took, tc.took)
+				var none *assistantwire.NoReadonlyAgentError
+				if said := errors.As(err, &none); wire.LegacyLauncher != tc.want || said != tc.none || tc.want != "" && err != nil || tc.want == "" && !said && err != error(refusal) {
+					t.Errorf("launch = %q, %v; want %q, or the refusal (said that none can: %v)", wire.LegacyLauncher, err, tc.want, tc.none)
 				}
-				if wire.LegacyLauncher != tc.want || tc.want == "" && err != error(refusal) || tc.want != "" && err != nil {
-					t.Errorf("launch = %q, %v; want %q or the refusal as it was", wire.LegacyLauncher, err, tc.want)
-				}
-				synctest.Wait()
-				if now := seen(); now != before {
-					t.Errorf("health was %s, is %s", before, now)
-				}
-				if tc.ownService && c.models.Own["box/claude"] != own {
-					t.Errorf("the own service was %+v, is %+v", own, c.models.Own["box/claude"])
-				}
-				// The computer answers again: nothing kept from the search stands in the way.
-				if !tc.unread {
-					h.HandleCalls(answer)
-					if list, known := c.LaunchersHere(t.Context(), "box"); !known || len(list) < len(launchers) {
-						t.Errorf("launchers = %v, %v", list, known)
-					}
+				if tried == (tc.noList || tc.unread != "") {
+					t.Errorf("a launcher was tried: %v", tried)
 				}
 			})
 		})
