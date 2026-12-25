@@ -1,0 +1,15 @@
+<resources>
+    <string name="designsystem_perm_reason_unverified">Persona 无法核验这项任务请求的权限。</string>
+    <string name="designsystem_perm_reason_unverified_machine">无法在 %1$s 上核验请求的权限。</string>
+    <string name="designsystem_perm_reason_unverified_agent_unknown">Persona 认不出启动器「%1$s」会运行哪个 Agent，没法替你核对权限。</string>
+    <string name="designsystem_perm_reason_unverified_agent_unknown_any">Persona 认不出这项任务的启动器会运行哪个 Agent，没法替你核对权限。</string>
+    <string name="designsystem_perm_reason_unverified_offline">%1$s 现在没连上。</string>
+    <string name="designsystem_perm_reason_unverified_target">Persona 没法提前定下这项任务要用的电脑、文件夹或启动器。</string>
+    <string name="designsystem_perm_reason_unverified_next_agent_unknown">可以跟 Persona 说换成 Claude Code 或 Codex 这类认得出的启动器，或者点「编辑」换一台电脑。</string>
+    <string name="designsystem_perm_reason_unverified_next_offline">等它连上后再开，或者点「编辑」换一台电脑。</string>
+    <string name="designsystem_perm_reason_unverified_next_target">点「编辑」选好电脑，或者跟 Persona 说要怎么调整。</string>
+    <string name="designsystem_perm_confirm_hint">Persona 无法确认这台电脑上实际会运行哪个 Agent。你确认后，会按所选权限启动。</string>
+    <string name="designsystem_perm_confirm_action">我确认，用%1$s启动</string>
+    <string name="designsystem_perm_confirmed">已确认：开始时用%1$s启动</string>
+    <string name="designsystem_perm_confirm_undo">撤销</string>
+</resources>

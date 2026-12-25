@@ -26,9 +26,9 @@ func (c *conversation) runTool(gen int, e event) {
 		c.runExpressionTool(gen, e) // as change_look: answered whatever the service declares now
 		return
 	}
-	if !slices.Contains(c.toolSet(), e.name) {
+	if tools := c.toolSet(); !slices.Contains(tools, e.name) {
 		c.logf("call %s: %s is a tool this session did not declare: not run", firstNonEmpty(e.callID, "-"), e.name)
-		if next := c.missed(prompts.VoiceMissed{Unsupported: e.name}); next != "" { // told so, never left waiting for it (#38335)
+		if next := c.missed(tools, prompts.VoiceMissed{Unsupported: e.name}); next != "" { // told so, never left waiting for it (#38335)
 			delete(c.delegations, e.id)
 			go c.deliver(&sentWords{words: plainWords(next), delegation: e.id, gen: gen, onCall: true})
 		}
@@ -117,10 +117,14 @@ func (c *conversation) runTool(gen int, e event) {
 }
 
 // toolOutput runs e's hub tool. A search that finds nothing says what to do next; past the one more look a request gets,
-// the hub is not asked (#38335).
+// the hub is not asked (#38335). A send_to_agent that may have been typed is a handover in doubt, as any other.
 func (c *conversation) toolOutput(e event) string {
 	if e.name != "search_knowledge" {
-		return runTool(c.ctx, c.pl.hub, c.language(), e.name, e.args)
+		out, doubt := hubTool(c.ctx, c.pl.hub, c.language(), e.name, e.args)
+		if doubt {
+			c.inDoubt()
+		}
+		return out
 	}
 	c.mu.Lock()
 	if _, line := c.lastUserLineAfter(c.missAt); line && !c.gate.echoes || c.misses == 0 || c.askedSince(c.missAt) { // a new request
@@ -129,25 +133,26 @@ func (c *conversation) toolOutput(e event) string {
 	spent := c.misses > 1
 	c.mu.Unlock()
 	if spent {
-		return c.missed(prompts.VoiceMissed{Skipped: true})
+		return c.missed(c.toolSet(), prompts.VoiceMissed{Skipped: true})
 	}
-	out := runTool(c.ctx, c.pl.hub, c.language(), e.name, e.args)
+	out, _ := hubTool(c.ctx, c.pl.hub, c.language(), e.name, e.args)
 	if out != prompts.RenderVoiceToolResult(prompts.VoiceToolResult{Lang: string(c.language()), Tool: e.name}) {
 		return out
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.misses++
-	return strings.TrimSpace(out + "\n" + c.missed(prompts.VoiceMissed{Last: c.misses > 1}))
+	return c.missed(c.toolSet(), prompts.VoiceMissed{Result: out, Last: c.misses > 1})
 }
 
-// missed is d with the session's tool that hands work over; "" in a session with none.
-func (c *conversation) missed(d prompts.VoiceMissed) string {
-	hand := slices.IndexFunc(c.toolSet(), func(n string) bool { return n == "delegate_task" || n == "ask_persona" })
+// missed is d with the one of the session's tools that hands work over; d's own result alone when there is none. tools
+// is toolSet as it was read once: a reconnect can empty it at any time (toolless, not under mu).
+func (c *conversation) missed(tools []string, d prompts.VoiceMissed) string {
+	hand := slices.IndexFunc(tools, func(n string) bool { return n == "delegate_task" || n == "ask_persona" })
 	if hand < 0 {
-		return ""
+		return d.Result
 	}
-	d.Hand = c.toolSet()[hand]
+	d.Hand = tools[hand]
 	return prompts.RenderVoiceMissed(d)
 }
 
@@ -225,8 +230,8 @@ func (c *conversation) handOver(name, task, delegation string, gen int, at time.
 // can come after the model acted on it). The user's own voice since at, by the time the model acted, opens it too: a
 // reply that only calls a tool has the user's caption come after the call's result on the measured service (gate.go).
 //
-// With the gate off (the app's setting, speechGate.off) it is let through at once, and the log says what the gate
-// would have decided. name is what the log calls what waits (its delegation, its call): the gate's decision on it is
+// With the gate off (the app's setting, speechGate.off) it is let through at once, unless a handover is in doubt (sure),
+// and the log says what the gate would have decided. name is what the log calls what waits (its delegation, its call): the gate's decision on it is
 // a line of the log, with what it went by (logGate).
 func (c *conversation) whenSpoken(name string, at time.Time, f func(spoken bool)) {
 	c.waitGate(name, at, false, "", f)
@@ -262,8 +267,9 @@ func (c *conversation) waitGate(name string, at time.Time, caption bool, reply s
 			heard := heard || c.gate.heardSince(at, now)
 			due := caption && c.captionDue()
 			held := due && reply != "" && slices.Contains(c.silent, reply)
-			open := (heard || worded) && c.sure()
-			pass := open || off // what goes: the gate is open, or off
+			sure := c.sure()
+			open := (heard || worded) && sure
+			pass := open || off && sure // what goes: the gate is open, or off; never one in doubt nobody asked for again
 			if !worded {
 				by = "own voice; their caption had not come"
 			}
@@ -275,7 +281,10 @@ func (c *conversation) waitGate(name string, at time.Time, caption bool, reply s
 			if pass && !due || !now.Before(deadline) {
 				basis := c.gate.explain(at, acted, now, voice)
 				c.mu.Unlock()
-				c.logGate(name, off, open, by, now.Sub(acted), basis, waitedDue, due)
+				if !sure {
+					basis = "an earlier handover is in doubt; " + basis
+				}
+				c.logGate(name, off && sure, open, by, now.Sub(acted), basis, waitedDue, due)
 				f(pass)
 				return
 			}

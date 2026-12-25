@@ -279,16 +279,7 @@ func (c *Component) savePicks(ctx context.Context, st platform.Store, sid, machi
 // next pick (nil: none) and whether anything changed. For a switched conversation (active segment ordinal > 1), the
 // conversation switch owner commits the segment pick; otherwise CommitOriginalModelPick updates the epoch-1 pick book.
 func (c *Component) UpdateModelPick(ctx context.Context, sid string, change func(p ModelPick, had bool) (*ModelPick, bool)) error {
-	var picked bool
-	wrapped := func(p ModelPick, had bool) (*ModelPick, bool) {
-		next, changed := change(p, had)
-		picked = changed && next != nil
-		return next, changed
-	}
-	if handled, err := c.host.LogicalUpdatePick(ctx, sid, wrapped); handled {
-		if err == nil && picked {
-			c.DropFollowMark(ctx, sid)
-		}
+	if handled, err := c.host.LogicalUpdatePick(ctx, sid, change); handled {
 		return err
 	}
 	return c.CommitOriginalModelPick(ctx, sid, change)
