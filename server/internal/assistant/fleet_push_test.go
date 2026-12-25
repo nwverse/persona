@@ -120,6 +120,7 @@ func TestFinishedPushDecidedOnce(t *testing.T) {
 func TestFinishedPushSkipsBackgroundPlaceholder(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, reply, turnError string
+		quiet                          bool
 		want                           int
 	}{
 		{name: "supervision placeholder", source: proto.SourceSupervision, reply: "No response requested."},
@@ -127,6 +128,7 @@ func TestFinishedPushSkipsBackgroundPlaceholder(t *testing.T) {
 		{name: "relay result", source: proto.SourceConversation, reply: "Verification passed.", want: 1},
 		{name: "direct placeholder", reply: "No response requested.", want: 1},
 		{name: "model error", source: proto.SourceSupervision, reply: "No response requested.", turnError: "Model overloaded", want: 1},
+		{name: "nothing to say after an unseen answer", reply: "The import is done.", quiet: true},
 	} {
 		runFleetBubble(t, tc.name, func(t *testing.T, ft *fleetTest) {
 			fastDone(ft)
@@ -141,6 +143,7 @@ func TestFinishedPushSkipsBackgroundPlaceholder(t *testing.T) {
 			ft.sessions("mac", work)
 			done := work
 			done.Status, done.LastText, done.TurnError = proto.StatusDone, tc.reply, tc.turnError
+			done.SetQuietEnd(tc.quiet, time.Now())
 			ft.sessions("mac", done)
 			if got := ft.pushesOf(assistantwire.NotifyDone, 1, 400*time.Millisecond); len(got) != tc.want {
 				t.Fatalf("finished pushes = %d, want %d", len(got), tc.want)

@@ -159,6 +159,29 @@ func TestCompletionDuplicateEvents(t *testing.T) {
 	stillTurns(t, "after the review waits again", oneEach, s, todo.ID, f)
 }
 
+// A quiet turn (a bot's NO_REPLY in Orca) is none of the task's: the review its start took off waits again, told once.
+func TestCompletionOutlastsQuietTurns(t *testing.T) {
+	s, f, todo := newSupervisedService(t)
+	nodeListed(s, f, turnRow(proto.StatusWorking, 2, ""))
+	f.setItems(turnPage("turn-1", "修好了", true)...)
+	done := turnRow(proto.StatusDone, 3, "修好了")
+	nodeListed(s, f, done)
+	wantTurns(t, "the turn", oneEach, s, todo.ID, f)
+	done.SetQuietEnd(true, done.UpdatedAt)
+	for done.Rev = 5; done.Rev < 9; done.Rev += 2 {
+		before := workMark(s, todo.ID)
+		nodeListed(s, f, turnRow(proto.StatusWorking, done.Rev-1, ""))
+		startTaken(t, s, todo.ID, before)
+		page := turnPage(fmt.Sprintf("turn-%d", done.Rev), "没有新情况", true)
+		page[1].CodexHeartbeatQuiet, done.UpdatedAt = true, turnStamp()
+		f.setItems(page...)
+		nodeListed(s, f, done)
+		waitFor(t, "the review to wait again", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
+		s.superviseWatch(context.Background(), time.Now())
+		stillTurns(t, "after a quiet turn", oneEach, s, todo.ID, f)
+	}
+}
+
 // A second turn in the same session is its own completion: here it ran while the manager heard nothing from the
 // node (disconnected), and the list it hears afterwards says done, as the one before did.
 func TestCompletionWhileDisconnected(t *testing.T) { turnBubble(t, completionWhileDisconnected) }
