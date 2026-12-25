@@ -2,6 +2,7 @@ package larkxdm
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -84,4 +85,21 @@ func TestUnrestrictedPolicyReadHoldsNoBookLock(t *testing.T) {
 	if len(h.startReqs) != 2 {
 		t.Fatalf("starts = %d, want both turns", len(h.startReqs))
 	}
+}
+
+// The root wiring installs the policy on every call that reaches the component while turns read it (#41500 made that
+// safe); under -race, concurrent installs and reads stay free of data races.
+func TestUnrestrictedPolicyInstallAndReadConcurrently(t *testing.T) {
+	s := &Service{}
+	var wg sync.WaitGroup
+	for i := range 8 {
+		on := i%2 == 0
+		wg.Go(func() {
+			for range 100 {
+				s.SetUnrestrictedPolicy(func(context.Context) bool { return on })
+				_ = s.UnrestrictedEnabled(context.Background())
+			}
+		})
+	}
+	wg.Wait()
 }
