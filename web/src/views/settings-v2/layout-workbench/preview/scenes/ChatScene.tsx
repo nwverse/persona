@@ -243,7 +243,7 @@ export function ChatScene({
   );
   const composerPinned = [
     ...composer.inComposer,
-    ...hidden.filter(({ slot, id }) => slot === "in-composer" && !isMenuAction(id)),
+    ...hidden.filter(({ slot, id }) => slot !== "bottom-bar" && !isMenuAction(id)),
   ].filter(hasCatalogEntry) as ComposerEntry[];
   const leftEntries = [
     ...composer.inComposerLeft,
