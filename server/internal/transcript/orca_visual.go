@@ -14,6 +14,9 @@ import (
 //
 // The line becomes a visualization item whose path is that bare file name. Only Orca knows the folder, so the node asks
 // it for the page (orcahost.ReadVisual) and never opens a path from here. A line Orca would not take stays as written.
+// So does one on a Claude line not written in an Orca chat (orcaEntrypoint): only the agents of Orca's chats are told
+// about it, so elsewhere it is somebody's words about it. Codex names its client once per thread, not per line, so a
+// Codex reply is read the same whoever ran it.
 const (
 	orcaVisualPrefix = "::orca-visual{"
 	// orcaVisualsMost is how many of a reply's pages Orca shows; the lines after them stay as written.
@@ -23,11 +26,6 @@ const (
 	orcaVisualFileMost  = 128
 	orcaVisualTitleMost = 120
 )
-
-// orcaEntrypoint is the entrypoint Claude Code writes on every line of an Orca chat. A transcript without it keeps the
-// line: only the agents of Orca's chats are told about it, so elsewhere it is somebody's words about it. Codex names
-// its client once per thread, not per line, so a Codex reply is read the same whoever ran it.
-const orcaEntrypoint = "orca"
 
 var (
 	orcaVisualFileRe = lazyre.New(`^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]*\.html$`)
@@ -45,6 +43,25 @@ func OrcaVisualFile(path string) (file string, ok bool) {
 		return "", false
 	}
 	return path, true
+}
+
+// OrcaVisuals is a reply read from Orca's own journal: its words, and the pages of the chat's folder its lines name. The
+// pages other tools show (codex_visualize.go) are files of this computer, which a transcript's reader looks for: here
+// their lines stay as written.
+func OrcaVisuals(reply string) (words string, pages []VisualizationRef) {
+	if !strings.Contains(reply, orcaVisualPrefix) {
+		return reply, nil
+	}
+	return splitVisualDirectives(reply, false, true)
+}
+
+// OrcaVisualsNamed is such a reply where only words are shown: what its pages are called stands after its words.
+func OrcaVisualsNamed(reply string) string {
+	words, pages := OrcaVisuals(reply)
+	if len(pages) == 0 {
+		return reply
+	}
+	return strings.TrimSpace(words + "\n\n" + visualizationNames(pages))
 }
 
 // orcaVisualOf is the page a line of a reply names, by Orca's rules: at most three spaces before it (more is a code

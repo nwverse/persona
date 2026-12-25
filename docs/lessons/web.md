@@ -116,6 +116,15 @@ An expanding sidebar can clip its full-width layer while the list inside already
 Use the shell's transition state to resume row scrolling after the opening commit, including when reduced
 motion skips the transition. A list's own transition events cannot report that its outer column has finished.
 
+## Where a sticky heading is now is not where it will stick (#41518)
+
+`getBoundingClientRect` gives a sticky heading's place at this moment: the list's top while it sticks, further down while
+its group has not come up yet. That answers "is this row covered", not "where can this row go". `revealSidebarRow` took
+the bottom of a heading past the list's lower edge as the start of the free space, found none, and left the first row
+under it at that edge, just out of view, on every later try too. For a place to scroll to, add up the heights of the
+headings that will stick over the row. Test with the row's heading below the view, at its edge and above it, not only
+with one that sticks already.
+
 ## A box that scrolls itself needs every ancestor to stop growing (#27121)
 
 Personal To-dos put the shared calendar in a page container with `overflow-y-auto` and a child without `min-h-0`, so

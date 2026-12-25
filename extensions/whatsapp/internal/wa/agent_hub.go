@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 const hubMaxResponseBytes = 16 << 20
@@ -35,7 +37,7 @@ func newHubAPI(base, token string) *hubAPI {
 	return &hubAPI{
 		base:  base,
 		token: token,
-		http:  &http.Client{Timeout: 2 * time.Minute},
+		http:  ext.NewSafeHTTPClient(2 * time.Minute),
 	}
 }
 

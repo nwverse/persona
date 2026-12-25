@@ -159,7 +159,7 @@ func (f *File) coldScanFor(highlights bool) *coldScan {
 		withTree:  !f.coldTreeInstalled(highlights),
 		hotSize:   f.offset,
 		ephemeral: f.tree.hasEphemeralState(),
-		meta:      Meta{Sidechain: f.meta.Sidechain, Codex: f.win.codex},
+		meta:      Meta{Sidechain: f.meta.Sidechain, Codex: f.win.codex, OrcaRollout: f.win.orca},
 		codex:     f.win.codex, sidechain: f.meta.Sidechain,
 		done: make(chan struct{}),
 	}
@@ -374,7 +374,7 @@ func (s *coldScan) visitHighlight(seq int, line []byte) {
 	}
 }
 
-const coldRecordVersion = 2 // 2: treeRec.seq
+const coldRecordVersion = 3 // 2: treeRec.seq. 3: an Orca chat's lines read without what Orca puts around them.
 
 type coldRecord struct {
 	hasTree, hasInputs, hasHighlights bool

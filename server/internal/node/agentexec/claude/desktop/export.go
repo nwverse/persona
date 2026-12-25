@@ -24,9 +24,14 @@ const MaxOffline = maxDesktopOffline
 // MaxFolded bounds the sessions folded under another row.
 const MaxFolded = maxDesktopFolded
 
-// Files is the process-local parsed-index cache and association store. It is a
-// pointer so the node's white-box tests share the exact state the parser uses.
-var Files = &claudeDesktopFiles
+// HasRetainedAssociation reports whether the process-local deleted-entry cache
+// still retains a tombstone association for marker.
+func HasRetainedAssociation(marker string) bool {
+	claudeDesktopFiles.Lock()
+	defer claudeDesktopFiles.Unlock()
+	_, ok := claudeDesktopFiles.Associations[marker]
+	return ok
+}
 
 const shownTogether = 5 * time.Second
 

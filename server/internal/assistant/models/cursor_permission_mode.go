@@ -37,8 +37,9 @@ func normalizeCursorDefaultPermissionMode(mode string) (string, error) {
 
 // CursorDefaultPermissionMode returns the effective default permission mode for new Cursor sessions.
 // When the unified global permission tier is configured, it governs Cursor deterministically via
-// dispatchcap.CursorModeForTier (auto -> default, bypassPermissions -> bypassPermissions, default -> default);
-// otherwise the legacy per-launcher setting (default: bypassPermissions) applies for rolling-upgrade compatibility.
+// dispatchcap.CursorModeForTier (default -> default, acceptEdits -> acceptEdits, auto -> default,
+// bypassPermissions -> bypassPermissions); otherwise the legacy per-launcher setting (default: bypassPermissions)
+// applies for rolling-upgrade compatibility.
 func (c *Component) CursorDefaultPermissionMode(ctx context.Context) string {
 	if tier, ok := dispatchcap.ParsePermissionTier(c.host.Settings(ctx).permissionTier); ok {
 		return dispatchcap.CursorModeForTier(tier)

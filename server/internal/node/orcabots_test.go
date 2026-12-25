@@ -203,7 +203,7 @@ func TestOrcaWorkerTranscriptListsAsSubagent(t *testing.T) {
 	reply, _ := json.Marshal(map[string]any{"type": "assistant", "cwd": orcaCwd,
 		"message": map[string]any{"role": "assistant", "content": []map[string]any{{"type": "text", "text": strings.Repeat("Polished. ", 300)}}}})
 	at := time.Now().Add(-time.Hour)
-	writeTranscript(t, home, orcaCwd, sidA, at, user(orcaPreamble("4f000000-0000-4000-8000-000000000001"), nil), string(reply))
+	writeTranscript(t, home, orcaCwd, sidA, at, user(orcaPreamble("4f000000-0000-4000-8000-000000000001"), map[string]any{"entrypoint": "orca"}), string(reply))
 	writeTranscript(t, home, orcaCwd, sidB, at, user(orcaPreamble("4f000000-0000-4000-8000-000000000001"),
 		map[string]any{"forkedFrom": map[string]any{"sessionId": sidA}}), string(reply))
 	writeTranscript(t, home, orcaCwd, sidC, at, user("Polish the draft.", nil), string(reply))

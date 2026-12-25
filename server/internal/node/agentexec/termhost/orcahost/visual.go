@@ -101,6 +101,22 @@ func ReadVisual(ctx context.Context, c *Runtime, chat, file string, smaller func
 
 func visualGone(why string) error { return &rpc.Error{Code: "not_found", Message: why} }
 
+// visualization answers session.visualization in a chat read from its journal: the page the item id names.
+func (b *Bridge) visualization(ctx context.Context, orca, id string) (string, error) {
+	found, err := b.item(ctx, orca, id)
+	if away := (*rpc.Error)(nil); errors.As(err, &away) && away.Code == "runtime_away" {
+		return "", orcaChatErr("runtime_away", "orca_away_page", nil, "") // for a page the reader is told where to open it
+	}
+	if err != nil {
+		return "", err
+	}
+	it, _ := found.(proto.Item)
+	if it.Visualization == nil {
+		return "", visualGone("no page in item " + id)
+	}
+	return ReadVisual(ctx, b.c, orca, it.Visualization.Path, b.local.PicturePreview)
+}
+
 // visualPictures fills the pictures of one page in.
 type visualPictures struct {
 	c       *Runtime

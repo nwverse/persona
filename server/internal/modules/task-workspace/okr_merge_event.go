@@ -102,7 +102,7 @@ func (s *okrStore) settleStaleMergeAdmissions(ctx context.Context, candidates []
 	if err != nil || active == nil {
 		return err
 	}
-	current, err := s.mergeEventCycleCurrent(ctx, *active)
+	_, current, err := s.mergeEventCycleCurrent(ctx, *active)
 	if err != nil {
 		return err
 	}
@@ -200,27 +200,24 @@ func mergeEventActive(state string) bool {
 	return state == modapi.ManualStateAccepted || state == modapi.ManualStateExecution
 }
 
-// mergeEventCycleCurrent reports whether an admission still belongs to the
-// active cycle and its proof time remains inside that cycle's window. An
-// admission written before cycle binding carries an empty cycle id and cannot
-// be verified, so it is treated as stale conservatively.
-func (s *okrStore) mergeEventCycleCurrent(ctx context.Context, admission mergeEventAdmission) (bool, error) {
-	if admission.CycleID == "" {
-		return false, nil
-	}
+// mergeEventCycleCurrent reports the active cycle that admits an event and
+// whether its proof time remains inside that cycle's window. Records written
+// before cycle binding carry an empty cycle id; recover them against the
+// current active cycle when the same proof still belongs to its window.
+func (s *okrStore) mergeEventCycleCurrent(ctx context.Context, admission mergeEventAdmission) (string, bool, error) {
 	view, err := s.activeCollectionCycle(ctx, admission.DirectionID, admission.TenureID)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	if view.cycle != admission.CycleID {
-		return false, nil
-	}
-	snapshot, _, err := s.cycle(ctx, admission.DirectionID, admission.TenureID, admission.CycleID)
-	if err != nil {
-		return false, err
+	cycleID := admission.CycleID
+	if cycleID != "" && cycleID != view.cycle {
+		return "", false, nil
 	}
 	when := admission.Proof.MergedAt
-	return !when.Before(snapshot.Cycle.PeriodStart) && when.Before(snapshot.Cycle.PeriodEnd), nil
+	if when.Before(view.snapshot.Cycle.PeriodStart) || !when.Before(view.snapshot.Cycle.PeriodEnd) {
+		return "", false, nil
+	}
+	return view.cycle, true, nil
 }
 
 // driveMergeEvent invokes the owned event run for one persisted admission and
@@ -232,7 +229,7 @@ func (s *okrStore) driveMergeEvent(ctx context.Context, admission mergeEventAdmi
 	direction := admission.DirectionID
 	tenure := admission.TenureID
 	eventKey := admission.EventKey
-	current, cycleErr := s.mergeEventCycleCurrent(ctx, admission)
+	cycleID, current, cycleErr := s.mergeEventCycleCurrent(ctx, admission)
 	if cycleErr != nil {
 		if errors.Is(cycleErr, errOKRForbidden) || errors.Is(cycleErr, modapi.ErrScheduleUnavailable) {
 			err = s.terminalizeMergeEvent(ctx, direction, tenure, eventKey,
@@ -249,6 +246,7 @@ func (s *okrStore) driveMergeEvent(ctx context.Context, admission mergeEventAdmi
 			modapi.ManualStateFailed, mergeEventCycleClosedReason)
 		return false, err
 	}
+	admission.CycleID = cycleID
 	run, runErr := s.owned.RunOwnedEvent(ctx, collectionKey(direction, tenure), eventKey,
 		mergeCollectionEvent, admission.Proof.MergedAt)
 	if runErr != nil {
@@ -361,13 +359,14 @@ func (s *okrStore) markEventExecution(ctx context.Context, b collectionBinding, 
 	default:
 		return modapi.ErrScheduleNotEligible
 	}
-	current, err := s.mergeEventCycleCurrent(ctx, *admission)
+	cycleID, current, err := s.mergeEventCycleCurrent(ctx, *admission)
 	if err != nil {
 		return err
 	}
 	if !current {
 		return modapi.ErrScheduleNotEligible
 	}
+	admission.CycleID = cycleID
 	if err := s.confirmEventProof(ctx, b, admission); err != nil {
 		return err
 	}
