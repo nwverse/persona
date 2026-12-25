@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/notifylog"
 	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -390,4 +391,92 @@ func TestA2AHopHostRequiredAdmissionPorts(t *testing.T) {
 		}
 	}()
 	NewA2AHop(platform.Base(nil), platform.SessionLookup(nil), &a2ahop.WakeBook{}, &inturn.Book[a2ahop.Note]{}, A2AHopPorts{})
+}
+
+// Verify NewNotifyLog validates every required platform and collaborator port at construction time and delegates
+// every notifylog.Host method cleanly without borrowing external lock or slice pointers.
+func TestNotifyLogExplicitPorts(t *testing.T) {
+	ctx := t.Context()
+	sched := &schedule.Schedule{Loaded: true}
+	var changed bool
+	var followUpID, followUpSoonID assistantwire.NotificationID
+	var h notifylog.Host = notifyLogHost{notifyLogPorts: notifyLogPorts{
+		NotificationsChanged: func(context.Context) { changed = true },
+		DeliveryFollowUp:     func(_ context.Context, id assistantwire.NotificationID) { followUpID = id },
+		DeliveryFollowUpSoon: func(_ context.Context, id assistantwire.NotificationID) { followUpSoonID = id },
+		SessionTodo: func(_ context.Context, machine, session string) (string, bool) {
+			return "todo-1", machine == "mac" && session == "sess-1"
+		},
+		MainConversation: func(context.Context) string { return "conv-main" },
+		LockedSchedule: func(context.Context) (*schedule.Schedule, error) {
+			return sched, nil
+		},
+	}}
+
+	h.NotificationsChanged(ctx)
+	h.DeliveryFollowUp(ctx, "ntf_1")
+	h.DeliveryFollowUpSoon(ctx, "ntf_2")
+	todoID, todoOK := h.SessionTodo(ctx, "mac", "sess-1")
+	gotSched, err := h.LockedSchedule(ctx)
+	if !changed || followUpID != "ntf_1" || followUpSoonID != "ntf_2" || !todoOK || todoID != "todo-1" ||
+		h.MainConversation(ctx) != "conv-main" || err != nil || gotSched != sched {
+		t.Fatalf("notifyLogHost did not delegate cleanly: changed=%v followUp=%q/%q todo=%q/%v main=%q sched=%p err=%v",
+			changed, followUpID, followUpSoonID, todoID, todoOK, h.MainConversation(ctx), gotSched, err)
+	}
+
+	expectPanic := func(name, wantSub string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s: expected panic", name)
+			}
+			if msg, ok := r.(string); !ok || !strings.Contains(msg, wantSub) {
+				t.Fatalf("%s: unexpected panic: %v (want %q)", name, r, wantSub)
+			}
+		}()
+		fn()
+	}
+
+	var nonNilBase platform.Base = struct{ platform.Base }{}
+	var nonNilRoutes platform.Routes = struct{ platform.Routes }{}
+	fullPorts := func() NotifyLogPorts {
+		return NotifyLogPorts{
+			NotificationsChanged: func(context.Context) {},
+			DeliveryFollowUp:     func(context.Context, assistantwire.NotificationID) {},
+			DeliveryFollowUpSoon: func(context.Context, assistantwire.NotificationID) {},
+			SessionTodo:          func(context.Context, string, string) (string, bool) { return "", false },
+			MainConversation:     func(context.Context) string { return "" },
+			LockedSchedule:       func(context.Context) (*schedule.Schedule, error) { return nil, nil },
+		}
+	}
+
+	expectPanic("NewNotifyLog missing Base", "missing required port Base", func() {
+		NewNotifyLog(nil, nonNilRoutes, fullPorts())
+	})
+	expectPanic("NewNotifyLog missing Routes", "missing required port Routes", func() {
+		NewNotifyLog(nonNilBase, nil, fullPorts())
+	})
+	for _, tc := range []struct {
+		name   string
+		mutate func(*NotifyLogPorts)
+	}{
+		{"NotificationsChanged", func(p *NotifyLogPorts) { p.NotificationsChanged = nil }},
+		{"DeliveryFollowUp", func(p *NotifyLogPorts) { p.DeliveryFollowUp = nil }},
+		{"DeliveryFollowUpSoon", func(p *NotifyLogPorts) { p.DeliveryFollowUpSoon = nil }},
+		{"SessionTodo", func(p *NotifyLogPorts) { p.SessionTodo = nil }},
+		{"MainConversation", func(p *NotifyLogPorts) { p.MainConversation = nil }},
+		{"LockedSchedule", func(p *NotifyLogPorts) { p.LockedSchedule = nil }},
+	} {
+		t.Run("missing_"+tc.name, func(t *testing.T) {
+			p := fullPorts()
+			tc.mutate(&p)
+			expectPanic(tc.name, "missing required port "+tc.name, func() {
+				NewNotifyLog(nonNilBase, nonNilRoutes, p)
+			})
+		})
+	}
+	if NewNotifyLog(nonNilBase, nonNilRoutes, fullPorts()) == nil {
+		t.Fatal("NewNotifyLog returned nil with all required ports")
+	}
 }
