@@ -137,14 +137,14 @@ nonisolated struct DrawnPlaces {
         var low = Int.max, high = -1
         for run in line {
             for glyph in [run.first, run.last] {
-                guard let at = glyph?.characterIndices.first.map(LookupGeometry.offset) else { continue }
+                guard let at = glyph?.characterIndices.first.map(Self.offset) else { continue }
                 low = min(low, at)
                 high = max(high, at)
             }
         }
         if ended || low <= last { begin(ended: false) }
         last = max(last, high)
-        for run in line where Self.isPicture(run) { if let at = run.first?.characterIndices.first { pictures.append(LookupGeometry.offset(at)) } }
+        for run in line where Self.isPicture(run) { if let at = run.first?.characterIndices.first { pictures.append(Self.offset(at)) } }
     }
 
     private mutating func begin(ended: Bool) {
@@ -157,8 +157,14 @@ nonisolated struct DrawnPlaces {
     /// Where a glyph of that line is in the words; nil for a picture, or when the layout is not of these words.
     func place(of glyph: Text.Layout.RunSlice) -> Int? {
         guard let first = glyph.characterIndices.first, starts.indices.contains(paragraph) else { return nil }
-        let at = LookupGeometry.offset(first)
+        let at = Self.offset(first)
         return pictures.contains(at) ? nil : starts[paragraph] + at - pictures.count { $0 < at }
+    }
+
+    /// A character index as an offset into the text's characters (UTF-16, as the layout counts them).
+    static func offset(_ i: Text.Layout.CharacterIndex) -> Int {
+        // `CharacterIndex` is a frozen wrapper of one Int (its offset); there is no public accessor.
+        unsafeBitCast(i, to: Int.self)
     }
 
     /// Whether a run is a picture in the words: it has no descent.

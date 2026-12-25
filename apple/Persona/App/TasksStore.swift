@@ -80,6 +80,12 @@ final class TasksStore {
     @ObservationIgnored private let openTodoHandler: (@MainActor (String) -> Void)?
     @ObservationIgnored private let openURLHandler: (@MainActor (URL) -> Void)?
     @ObservationIgnored private let todoStore: TodoStore
+    /// `taskAgents()`'s last set and the list revision it was gathered from.
+    @ObservationIgnored private var taskAgentsKept: (revision: UInt64, keys: Set<TaskAgents.Key>)?
+    #if DEBUG
+    /// How many times `taskAgents()` gathered its set rather than reusing it (tests).
+    @ObservationIgnored private(set) var taskAgentsGathered = 0
+    #endif
     @ObservationIgnored private let viewStore: AssistantViewsStore
     @ObservationIgnored private var generation: UInt = 0
     @ObservationIgnored private var loading: [String: Task<Void, Never>] = [:]
@@ -431,6 +437,24 @@ final class TasksStore {
         let manual = todos.values.filter { ($0.origin ?? "").isEmpty }.map(\.id)
         return DockAgent.shown(model.goingAgents, conversation: conversation, main: main, group: group,
                                taskAgents: keys, manualTodos: Set(manual))
+    }
+
+    /// `task(of:) != nil` for many keys at once (the widget snapshot's rows, #40471): the active agents of the open tasks,
+    /// gathered once per to-do list instead of a scan of every to-do for each key. A kept set reads nothing a view
+    /// observes: its one caller, the widget snapshot, is written on `TodoStore.hubListChanged`, not by observation.
+    func taskAgents() -> TaskAgents {
+        let group = AppModel.shared.hub?.group ?? ""
+        let revision = todoStore.todosRevision
+        if let kept = taskAgentsKept, kept.revision == revision { return TaskAgents(group: group, keys: kept.keys) }
+        var keys = Set<TaskAgents.Key>()
+        for t in todos.values where t.origin != nil && t.effectiveDoneAt == nil {
+            for a in t.activeAgents { keys.insert(.init(machine: a.machineID, session: a.sessionID)) }
+        }
+        #if DEBUG
+        taskAgentsGathered += 1
+        #endif
+        taskAgentsKept = (revision, keys)
+        return TaskAgents(group: group, keys: keys)
     }
 
     /// The task (a todo from an assistant conversation, not done) an agent works for.
@@ -1099,4 +1123,20 @@ nonisolated struct TaskDetailRoute: Hashable, Sendable {
     var agent: SessionKey?
     /// A dispatch's resolved Agent, shown first on the task's page.
     var taskAgent: SessionKey?
+}
+
+/// The agents some open task works with (`TasksStore.taskAgents()`), on the hub group it was gathered for.
+nonisolated struct TaskAgents: Sendable {
+    struct Key: Hashable, Sendable {
+        let machine: String
+        let session: String
+    }
+
+    let group: String
+    let keys: Set<Key>
+
+    /// Whether `key` is one of them: `TasksStore.task(of:) != nil`.
+    func contains(_ key: SessionKey) -> Bool {
+        key.group == group && keys.contains(Key(machine: key.machineID, session: key.sessionID))
+    }
 }

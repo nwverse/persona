@@ -8,7 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -19,12 +19,13 @@ import (
 // card on plain claude is offered as before.
 func TestGrantCardSaysWhyItCannotBeChosen(t *testing.T) {
 	for _, tc := range []struct {
-		name, launcher, defaultMode, cause string
-		away                               bool
+		name, launcher, defaultMode string
+		cause                       assistantwire.OfferUnverifiedCause
+		away                        bool
 	}{
-		{name: "a wrapper", launcher: "cc-wrap", defaultMode: proto.ModeBypass, cause: permconfirm.CauseAgentUnknown},
-		{name: "a wrapper nobody gave a permission", launcher: "cc-wrap", cause: permconfirm.CauseAgentUnknown},
-		{name: "the computer is away", launcher: "claude", defaultMode: proto.ModeBypass, away: true, cause: permconfirm.CauseComputerOffline},
+		{name: "a wrapper", launcher: "cc-wrap", defaultMode: proto.ModeBypass, cause: assistantwire.OfferUnverifiedCauseAgentUnknown},
+		{name: "a wrapper nobody gave a permission", launcher: "cc-wrap", cause: assistantwire.OfferUnverifiedCauseAgentUnknown},
+		{name: "the computer is away", launcher: "claude", defaultMode: proto.ModeBypass, away: true, cause: assistantwire.OfferUnverifiedCauseComputerOffline},
 		{name: "plain claude", launcher: "claude", defaultMode: proto.ModeBypass},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

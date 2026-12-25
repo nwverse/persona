@@ -1058,7 +1058,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	bindCache(id)
-	n.state.clearStopAfterAssistantInput(id, previousStopAt)
+	n.inputAccepted(ctx, id, previousStopAt, false)
 	if h.agent() == agyAgent {
 		n.clearAgyStopped(id, sentAt)
 	}
