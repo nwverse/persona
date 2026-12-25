@@ -59,19 +59,18 @@ describe("blockView", () => {
     expect(blockView({ type: "usage_report", totals: { input: 12, output: 3 } })).toEqual(step({ name: "usage report", fields: [{ name: "totals.input", value: "12" }, { name: "totals.output", value: "3" }] }));
   });
 
-  it("ends a very long input in an ellipsis", () => {
-    const v = blockView({ type: "tool-call", name: "Batch", input: Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`k${i}`, i])) });
-    expect(v.kind === "step" && [v.fields.length, v.fields.at(-1)]).toEqual([41, { name: "", value: "…" }]);
-  });
-
-  it("reads a long or deep answer no further than it shows", () => {
+  it("shows a long call whole, and reads an endless one no further than it shows", () => {
+    const call = (n: number) => blockView({ type: "tool-call", name: "Batch", input: Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, i])) });
+    const whole = call(300), cut = call(600);
+    expect(whole.kind === "step" && [whole.fields.length, whole.fields.at(-1)]).toEqual([300, { name: "k299", value: "299" }]);
+    expect(cut.kind === "step" && [cut.fields.length, cut.fields.at(-1)]).toEqual([501, { name: "", value: "…" }]);
     let read = 0;
     const row = { get path() { read++; return "a.go"; } };
-    const v = blockView({ type: "tool-call", name: "List", input: Array.from({ length: 5000 }, () => row) });
-    expect(v.kind === "step" && v.fields.length).toBe(41);
-    expect(read).toBeLessThan(100);
-    const deep = "[".repeat(50_000) + "{\"a\":1}" + "]".repeat(50_000);
-    expect(blockView({ type: "tool-result", text: deep })).toEqual(step({ of: "result", fields: [{ name: "0.0.0.0.0.0.0.0", value: "…" }] }));
+    blockView({ type: "tool-call", name: "List", input: Array.from({ length: 5000 }, () => row) });
+    expect(read).toBeLessThan(1000);
+    const nested = (n: number) => blockView({ type: "tool-result", text: `${"[".repeat(n)}{"a":1}${"]".repeat(n)}` });
+    expect(nested(10)).toEqual(step({ of: "result", fields: [{ name: `${Array(10).fill("0").join(".")}.a`, value: "1" }] }));
+    expect(nested(50_000)).toEqual(step({ of: "result", fields: [{ name: Array(32).fill("0").join("."), value: "…" }] }));
   });
 });
 

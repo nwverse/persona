@@ -135,9 +135,10 @@ const STEP_OF: Record<string, WorkStep["of"]> = {
 const WORDS = ["text", "summary", "thinking", "lastMessage", "output", "content", "message", "title", "description"];
 /** Keys nobody reads: ids, and moments as bare numbers. */
 const skipped = (key: string, value: unknown) => /^id$|(?:Id|ID|_id)$/.test(key) || (typeof value === "number" && /(?:At|_at|Ms|_ms)$/.test(key));
-/** The most lines a step's fields take, and how deep into an answer they go: what lies beyond is one "…". */
-const FIELD_LINES = 40;
-const FIELD_DEPTH = 8;
+/** The most lines a step's fields take, and how deep they go: far past any call somebody reads, so an opened step shows
+ *  all of it. What lies beyond is one "…", for an answer that would hold the page up. */
+const FIELD_LINES = 500;
+const FIELD_DEPTH = 32;
 
 /** What a string spells as JSON, for the sources that send a tool's input or its answer so; undefined for words. */
 function spelled(text: string): object | undefined {
@@ -150,8 +151,8 @@ function spelled(text: string): object | undefined {
   }
 }
 
-/** Adds a value as lines of its own words: `command: go test ./...`, `edits.0.path: a.go`. A tool's long answer is read
- *  no further than the step shows it. */
+/** Adds a value as lines of its own words: `command: go test ./...`, `edits.0.path: a.go`. It is read no further than the
+ *  step shows it. */
 function addFields(lines: StepField[], value: unknown, name = "", depth = 0) {
   if (lines.length > FIELD_LINES) return;
   const inner = typeof value === "string" ? (spelled(value) ?? value) : value;
