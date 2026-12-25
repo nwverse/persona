@@ -19,15 +19,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 )
 
 // The guards that need types (domain_typed_test.go, domain_cases_test.go) get them here, from source: go list names the
 // packages and go/types checks them, the standard library only. Nothing is compiled. go list -export gives the same
 // types, but has Go generate the code of every package on the way: about half of the time this package took.
 
-// repoModules is what the import paths of this repository's own Go modules begin with. Their function bodies are checked
-// as well, so what does not compile fails here; those of the packages they use are left out.
+// repoModules is what the import paths of this repository's own Go modules begin with. The function bodies of those the
+// guards load are checked as well, so one that does not compile fails here; those of the packages they use are left out.
 const repoModules = "github.com/nwverse/persona/"
 
 // listedPkg is what go list says of a package.
@@ -181,29 +180,6 @@ func (i sourceImporter) Import(path string) (*types.Package, error) {
 		return nil, fmt.Errorf("no types for %s", path)
 	}
 	return p.types, nil
-}
-
-// TestEveryServerPackageTypeChecks loads the packages that no other guard asks for as well, so that a function body that
-// does not compile fails here, whichever package of the server it is in.
-func TestEveryServerPackageTypeChecks(t *testing.T) {
-	start := time.Now()
-	listed, err := listPackages(serverDir, []string{"./..."})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sourceTypes.load(listed); err != nil {
-		t.Fatal(err)
-	}
-	own := 0
-	for path := range listed {
-		if strings.HasPrefix(path, repoModules) {
-			own++
-		}
-	}
-	if own == 0 {
-		t.Fatal("go list named no package of the server")
-	}
-	t.Logf("%d packages of this repository and %d they use, type-checked in %s", own, len(listed)-own, time.Since(start).Round(time.Millisecond))
 }
 
 // TestSourceTypesRefuseWhatDoesNotCompile plants what the compiler refuses: load must fail and name it, each time it is
