@@ -101,7 +101,11 @@ struct ActionBarModelPropertyTests {
         var dropped = 0, outOfOrder = 0, machineSwitches = 0, groupSwitches = 0
     }
 
-    @Test func everySeededRunEndsOnTheLatestData() async throws {
+    /// A model that never settles stops the run at once, not after every later step has waited its limit.
+    struct Unsettled: Error {}
+
+    @Test(.timeLimit(.minutes(2)))
+    func everySeededRunEndsOnTheLatestData() async throws {
         var totals = Totals()
         for seed in 0..<80 { try await run(seed: seed, totals: &totals) }
         #expect(totals.dropped > 0, "late results came after a newer draw and were dropped")
@@ -175,6 +179,7 @@ struct ActionBarModelPropertyTests {
                 try await Task.sleep(for: .microseconds(200))
             }
             Issue.record("the models did not settle (seed \(seed))")
+            throw Unsettled()
         }
 
         for _ in 0..<50 {
