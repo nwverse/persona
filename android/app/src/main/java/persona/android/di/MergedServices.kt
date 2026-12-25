@@ -573,6 +573,7 @@ internal fun routedChatActions(
     override suspend fun stopBackgroundAndSendUndelivered(session: Session, messageId: String) =
         of(session.machineId).stopBackgroundAndSendUndelivered(session, messageId)
     override suspend fun info(session: Session) = of(session.machineId).info(session)
+    override suspend fun lookupLink(session: Session) = of(session.machineId).lookupLink(session)
     override suspend fun completeRow(session: Session) = of(session.machineId).completeRow(session)
     override suspend fun completeRow(session: Session, includeArchived: Boolean) =
         of(session.machineId).completeRow(session, includeArchived)
@@ -878,6 +879,7 @@ internal fun mergedAgentsState(list: List<GroupNames>, states: List<AgentsWiring
         mainSender = states[chosen].mainSender,
         creationPreferences = states.firstNotNullOfOrNull { it.creationPreferences },
         archives = mergedAgentArchives(list, states.map { it.archives }),
+        bots = mergedAgentBots(states.mapNotNull { it.bots }),
         agentShares = agentShares,
     )
 }

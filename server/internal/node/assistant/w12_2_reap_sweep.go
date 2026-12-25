@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 )
 
 // Wave 12-2 idle sweep, compact-before-release and the reap loop. Lock
@@ -73,6 +74,13 @@ func SweepAssistants(d ReapDeps) {
 		ReapIdleProcess(d, item.id, item.p)
 	}
 	if stale != nil {
+		stale.W122Lock()
+		idleMS := int64(0)
+		if lastActive := stale.W122LastActive(); !lastActive.IsZero() {
+			idleMS = now.Sub(lastActive).Milliseconds()
+		}
+		stale.W122Unlock()
+		d.LoggerPrintf("assistant: worker exit reason=spare_expired idle_ms=%d", idleMS)
 		stale.W122Stop()
 	}
 }
@@ -103,6 +111,10 @@ func ReapIdleHeld(d ReapDeps, id string, p Proc, skipped bool) {
 	p.W122Lock()
 	attributable := p.W122Attributable()
 	reap := ReapableWith(p, now, subActive, d.IdleTimeout(), d.TaskMaxIdle(), d.InputKeep()) && (!attributable || (!recovering && !hookActive))
+	idleMS := int64(0)
+	if lastActive := p.W122LastActive(); !lastActive.IsZero() {
+		idleMS = now.Sub(lastActive).Milliseconds()
+	}
 	if reap && skipped {
 		p.W122MarkCompacted()
 	}
@@ -120,6 +132,15 @@ func ReapIdleHeld(d ReapDeps, id string, p Proc, skipped bool) {
 	if !attributable {
 		d.CancelAssistantRecovery(id)
 	}
+	exitDetail := ""
+	if skipped {
+		exitDetail = "compacted_before_release"
+	}
+	// The exit reason and idle span are attribution only (#41268 PR 1); the
+	// stop decision above is unchanged.
+	runtimeextras.RecordWorkerExit(id, runtimeextras.WorkerExitIdle, now, idleMS, exitDetail)
+	d.LoggerPrintf("assistant %s: worker exit reason=%s idle_ms=%d detail=%s",
+		id[:8], runtimeextras.WorkerExitIdle, idleMS, exitDetail)
 	p.W122Stop()             // idle release preserves the independent cache snapshot
 	d.RememberTasks(id, nil) // let go on purpose: nothing to tell it after a restart
 }

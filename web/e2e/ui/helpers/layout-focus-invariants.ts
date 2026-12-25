@@ -616,6 +616,9 @@ export interface FocusCycleOptions {
   requireFocusRing?: boolean;
   /** Fail when fewer visible focusable controls were found inside the scope (default: 2). */
   minControls?: number;
+  /** Opt-in wait (ms) for a focused control revealed by a controlled opacity transition on a `:focus-within` ancestor
+   *  (such as message actions that fade in on focus). Default 0: visibility must be immediate. */
+  focusRevealMs?: number;
 }
 
 export interface FocusCycleReport {
@@ -625,6 +628,41 @@ export interface FocusCycleReport {
 }
 
 const FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+
+/**
+ * Asserts an overlay opened with focus on the first visible keyboard-focusable control inside its scope, or on the
+ * scope element itself when it has no visible control. Focus left outside the scope or on a later control fails closed.
+ */
+export async function expectModalInitialFocus(
+  page: Page,
+  options: { scope: string; requireFocusVisible?: boolean },
+): Promise<FocusSnapshot> {
+  const first = await page.evaluate(({ scope, focusable }) => {
+    const root = document.querySelector<HTMLElement>(scope);
+    if (!root) return { found: false, matches: false, active: "missing scope", target: "" };
+    const visible = [...root.querySelectorAll<HTMLElement>(focusable)].filter((el) => {
+      if (el.tabIndex < 0 || el.getClientRects().length === 0 || el.closest("[inert]")) return false;
+      for (let node: HTMLElement | null = el; node && node !== root.parentElement; node = node.parentElement) {
+        const cs = getComputedStyle(node);
+        if (cs.display === "none" || cs.visibility === "hidden" || cs.visibility === "collapse") return false;
+      }
+      return true;
+    });
+    const active = document.activeElement as HTMLElement | null;
+    const target = visible[0] ?? root;
+    const labelOf = (el: HTMLElement | null) =>
+      `${el?.tagName.toLowerCase() ?? "none"} "${(el?.getAttribute("aria-label") || el?.textContent || "").trim().replace(/\s+/g, " ").slice(0, 40)}"`;
+    return { found: true, matches: active === target, active: labelOf(active), target: labelOf(target) };
+  }, { scope: options.scope, focusable: FOCUSABLE_SELECTOR });
+  expect(first.found, `initial focus scope ${options.scope} exists`).toBe(true);
+  expect(first.matches, `initial focus is on the first visible control ${first.target} inside ${options.scope} (found ${first.active})`).toBe(true);
+  const snapshot = await activeFocus(page, { root: options.scope });
+  expectFocusSnapshotValid(snapshot, { scope: options.scope });
+  if (options.requireFocusVisible) {
+    expect(snapshot.focusVisible, `initial focus on ${snapshot.tag} "${snapshot.label}" lacks :focus-visible`).toBe(true);
+  }
+  return snapshot;
+}
 
 /**
  * Walks real Tab and Shift+Tab keyboard cycles inside a modal or drawer: focuses the first visible control, presses Tab
@@ -656,7 +694,34 @@ export async function expectTabCycle(page: Page, options: FocusCycleOptions): Pr
   }, { scope: options.scope, focusable: FOCUSABLE_SELECTOR });
   expect(setup.count, `Tab cycle found visible controls inside ${options.scope}: ${setup.labels.join(", ")}`).toBeGreaterThanOrEqual(options.minControls ?? 2);
   const checkStep = async (step: number, direction: "forward" | "backward"): Promise<FocusWalkStep & { returnedToFirst: boolean; visited: number }> => {
-    const snapshot = await activeFocus(page, { root: options.scope });
+    let snapshot = await activeFocus(page, { root: options.scope });
+    if (snapshot.present && !snapshot.visible && (options.focusRevealMs ?? 0) > 0) {
+      // Only a control whose ancestor is a controlled opacity transition may settle after the key event; without that
+      // opt-in evidence, or for any other hidden control, the visibility assertion below fails immediately.
+      const reveal = await page.evaluate((scope) => {
+        const root = document.querySelector<HTMLElement>(scope);
+        const active = document.activeElement as HTMLElement | null;
+        if (!root || !active || !root.contains(active)) return false;
+        for (let node = active.parentElement; node && node !== root.parentElement; node = node.parentElement) {
+          const cs = getComputedStyle(node);
+          const transitionsOpacity = cs.transitionProperty.split(",").some((part) => part.trim() === "opacity");
+          if (transitionsOpacity && Number.parseFloat(cs.opacity) < 1) return true;
+        }
+        return false;
+      }, options.scope);
+      if (reveal) {
+        await expect
+          .poll(async () => {
+            const next = await activeFocus(page, { root: options.scope });
+            return next.present && next.visible;
+          }, {
+            message: `cycle step ${step}: focused ${snapshot.tag} "${snapshot.label}" becomes visibly rendered`,
+            timeout: options.focusRevealMs,
+          })
+          .toBe(true);
+        snapshot = await activeFocus(page, { root: options.scope });
+      }
+    }
     expect(snapshot.present, `cycle step ${step}: active element exists`).toBe(true);
     expect(snapshot.inRoot, `cycle step ${step}: focus stays inside ${options.scope} (found ${snapshot.tag} "${snapshot.label}")`).toBe(true);
     expect(snapshot.inert, `cycle step ${step}: focus is not inert`).toBe(false);

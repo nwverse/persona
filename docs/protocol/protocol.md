@@ -4605,8 +4605,9 @@ no pin references. Profile writes ignore both flags, the pin list and the intern
 
 The main chat and background supervisor cannot be pinned. Outside directions have no lead chat. Pinning
 or unpinning a conversation leaves `leaders`, task supervision and filings unchanged. On upgrade the manager
-appends active direction chats once, preserving existing pins even if the result exceeds 50. Manual additions
-go first and require fewer than 50 active pins. A full list allows promotion without a new pin. A legacy
+appends active direction chats once, preserving existing pins even if the result exceeds 50. Manual additions go first and require fewer than 50 active pins. Newly promoting or adding a conversation-backed
+direction (`…/make`, `…/start`, or newly added entries in `assistant.leaders`) auto-pins it once at the front when
+room permits, without re-pinning pre-existing directions or blocking at capacity. A legacy
 conversion that would need a new pin fails at capacity and leaves supervision intact.
 
 The three pin routes require full user-device credentials and no body. The target must belong to this manager's
@@ -6026,7 +6027,7 @@ Now the node recognizes that line and tags each of its items with `client_msg_id
 - **Accepted before the answer**: the node writes the owner's message to disk before it hands it to the process and before it answers the send. A message that only waited behind another one when the process ended is typed by the next process, once the earlier one is confirmed gone. A send that is refused takes its record back.
 - **Order**: an older message is never replayed after a newer one. When a replay fails, when `claude -p` takes over from an interactive start that failed, when a process starts without the journal because its lock stayed held, or when the owner's next message goes into a print-mode process or a supervision round, the older messages still waiting are reported `unconfirmed` and are not replayed later.
 - **Stop** cancels what was sent up to the moment the owner pressed it. Recovery repeats that moment and never moves it forward, so a message sent afterwards goes in. One from before the stop that reaches the process later is reported `cancelled`, and the conversation says so.
-- **Evidence of a read wins**: a message whose model input row is in the transcript is `read`, also when a stop, a queue removal or an `unconfirmed` verdict came first and the hub already has it. The node keeps looking at `unconfirmed` messages, and at `cancelled` ones it had typed, for 24 hours after they were sent: in the lines a running process writes, and in the transcript when the next process starts. Only the receipt changes. A `cancelled` message is never typed again. When the owner sends a message again under the same `client_msg_id`, up to four earlier attempts that were typed stay with it, so a read of any of them makes the message `read`, and the newer attempt is not replayed. The order of other messages then goes by when the attempt that was read was sent. An attempt the owner was told did not go in is settled as `unconfirmed` and never typed later. Among reports for one message the hub takes `read` over anything and keeps `cancelled` against `unconfirmed`. A hub from before this rule keeps `cancelled`.
+- **Evidence of a read wins**: a message whose model input row is in the transcript is `read`, also when a stop, a queue removal or an `unconfirmed` verdict came first and the hub already has it. The node keeps looking at `unconfirmed` messages, and at `cancelled` ones it had typed, for 24 hours after they were sent: in the lines a running process writes, and in the transcript when the next process starts. Only the receipt changes. A `cancelled` message is never typed again. When the owner sends a message again under the same `client_msg_id`, up to four earlier attempts that were typed stay with it, so a read of any of them makes the message `read`, and the newer attempt is not replayed. The order of other messages then goes by when the attempt that was read was sent, or by the last send when a newer attempt cannot be checked in the transcript. An attempt the owner was told did not go in is settled as `unconfirmed` and never typed later. Among reports for one message the hub takes `read` over anything and keeps `cancelled` against `unconfirmed`. A hub from before this rule keeps `cancelled`.
 - A message the manager kept and sends later carries `recover_owner_input` when it was recorded as a person's own.
 - **A new conversation's first message is not covered.** It travels in `POST /api/v1/assistant/conversations`, which starts the conversation and has no message operation, `client_msg_id` or `recover_owner_input`. It carries no delivery reference, has no `model_input`, and is not replayed when the process exits. The start operation's own receipt says whether the conversation began.
 - **Boundary with interrupted-turn recovery**: the native transcript decides. A message with no model input row was never read and belongs to this replay. A message with such a row was read, is reported `read`, and is never replayed; if its answer was cut off, `AssessTurnResume` finds the row and that recovery continues the turn. `AssessTurnResume` answers "owner input is not present" for a message that is only queued, which never starts a continuation.
@@ -9066,6 +9067,7 @@ Every `message` and `error` is in the language of the request's `Accept-Language
   | 121014 | `not_started` | (waits) | none |
   | 121015 | `security_blocked` | no | none |
   | 121016 | `agents_not_allowed` (the host must turn on AI Summary and Allow agents to join meetings; other words when the owner organizes the event) | yes | none |
+  | 121027 | `ai_summary_off` (AI Summary is off in the meeting; the host can turn it on during it; other words when the owner organizes the event) | yes | none |
   | others | `join_failed` | yes | none |
 
   A wait that gives up ends `not_started_timeout` (not retryable).
@@ -9076,7 +9078,8 @@ two devices) share one wait. While the bot is in that meeting, the answer is its
 
 **Waiting.** A meeting that has not started is tried again every minute. Each time Feishu asks to slow down the wait
 doubles, up to 16 minutes. It goes on until the event ends, or for 2 hours for a typed number. It ends `failed` on any
-refusal Feishu names for good, on Feishu's internal error or invalid parameters (121001, 121002), or after 10 tries in a
+other refusal the table above names (also one the host can lift during the meeting, such as 121016 or 121027: the owner
+is told what to ask for and sends the join again), on Feishu's internal error or invalid parameters (121001, 121002), or after 10 tries in a
 row that fail for no named reason. The wait is kept in the manager's settings (`bots.feishu.meeting_joins`, its
 password sealed with the manager's key, which a key rotation re-seals), with the owner who asked, and goes on after a
 restart. It is dropped without a word to anyone:

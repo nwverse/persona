@@ -167,17 +167,23 @@ extension AppModel {
         #endif
     }
 
-    /// A card can arrive while offline. Check it once, then persist the exact decision before the hub can claim the ID.
+    /// A card can arrive while offline. Check it once, then persist the exact decision before the hub can claim the ID, and
+    /// that the message is about to leave (`PendingMessage.dispatched`): an app killed while the request is out must not take
+    /// it for one that never went.
     private func pendingDelivery(_ key: SessionKey, _ msg: PendingMessage) async -> FollowUpDelivery {
         let store = chat(key)
         let index = store.pending.firstIndex { $0.id == msg.id }
         if let index, let saved = store.pending[index].delivery { return saved }
         let delivery = FollowUpDelivery(steer: msg.steer.flatMap { followUpSteer(key, text: msg.text, choice: $0) },
                                         launcher: assistantLaunchers[key], model: assistantModels[key])
-        if let index, msg.steer != nil {
-            store.pending[index].delivery = delivery
-            writeOutbox()
-            await CacheWrites.drain()
+        if let index {
+            let news = msg.steer != nil || store.pending[index].dispatched != true
+            if msg.steer != nil { store.pending[index].delivery = delivery }
+            store.pending[index].dispatched = true
+            if news {
+                writeOutbox()
+                await CacheWrites.drain()
+            }
         }
         return delivery
     }
@@ -189,7 +195,7 @@ extension AppModel {
     func sendPending(_ key: SessionKey, _ msg: PendingMessage, clearDraft: String? = nil) async -> SendOutcome {
         noteFailure(key, msg.id, nil)
         // Restored outbox entries wait for metadata; opaque IDs do not identify a writable source.
-        guard let session = latest(key) else { return .waiting }
+        guard let session = latest(key), !session.unlisted else { return .waiting }
         if let effort = effortRequests[key] ?? session.pendingEffort {
             holdForEffort(key, msg.id, effort: effort)
             return .effortWaiting
