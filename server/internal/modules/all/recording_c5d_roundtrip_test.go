@@ -232,8 +232,8 @@ func TestRecordingC5dSameDirectoryRoundTrip(t *testing.T) {
 		return runID != oldRunG || generation != oldGenerationG
 	})
 	runG, generationG := c5dRTWaitReady(t, runtimeG)
-	if len(assistantMigratableRoutes()) != 22 {
-		t.Fatalf("migratable route count = %d, want 22", len(assistantMigratableRoutes()))
+	if len(assistantMigratableRoutes()) != 23 {
+		t.Fatalf("migratable route count = %d, want 23", len(assistantMigratableRoutes()))
 	}
 
 	// H: candidate reads and modifies old data, creates a new recording through
