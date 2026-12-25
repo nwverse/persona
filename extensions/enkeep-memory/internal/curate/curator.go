@@ -33,6 +33,7 @@ import (
 	srcs "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -1009,9 +1010,19 @@ func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.K
 		// A document, meeting, or event: render its summary/recent plus structured meta.json fields
 		// (title, at, where, url, projects, signals, note, content) so single-file KB items with empty
 		// d.Summary/d.Recent are never silently dropped.
-		rendered := extractMetaEntityLines(d, c.loc())
+		rendered, kinds := renderMetaEntity(d, c.loc())
+		authored := kind == "docs" && triage.IsAuthoredDoc(u.Meta.Signals)
 		for i, l := range rendered {
-			u.Lines = append(u.Lines, norm.Line{N: i + 1, Body: l})
+			line := norm.Line{N: i + 1, Body: l}
+			if authored && i < len(kinds) {
+				switch kinds[i] {
+				case speaker.BodyOwn:
+					line.Speaker = norm.Me
+				case speaker.BodyGhost:
+					line.Speaker = voice.Ghost
+				}
+			}
+			u.Lines = append(u.Lines, line)
 		}
 		if slices.Contains(kbsrc.ObservedKinds, kind) {
 			u.ObsHash = docContentHash(d, u.Meta)
@@ -2153,6 +2164,12 @@ func decodeRecapPoints(raw json.RawMessage) []recapPointLine {
 // extractMetaEntityLines renders docs, meetings, and events from d.Summary/d.Recent and/or d.Meta JSON fields
 // (title, at, where, url, projects, signals, note, content) with a 12,000-rune safety cap.
 func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
+	lines, _ := renderMetaEntity(d, loc)
+	return lines
+}
+
+// renderMetaEntity is extractMetaEntityLines plus per-line body attribution from speaker.ClassifyBodyLines.
+func renderMetaEntity(d wire.KBDetail, loc *time.Location) ([]string, []speaker.BodyLineKind) {
 	var m struct {
 		Title    string   `json:"title"`
 		Name     string   `json:"name"`
@@ -2167,6 +2184,16 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 	_ = json.Unmarshal(d.Meta, &m)
 
 	var lines []string
+	bodyAt := -1
+	finish := func() ([]string, []speaker.BodyLineKind) {
+		lines = clipRenderedLines(lines, maxMetaEntityRunes)
+		if bodyAt < 0 || bodyAt >= len(lines) {
+			return lines, nil
+		}
+		kinds := make([]speaker.BodyLineKind, len(lines))
+		copy(kinds[bodyAt:], speaker.ClassifyBodyLines(m.Content))
+		return lines, kinds
+	}
 	hasBase := strings.TrimSpace(d.Summary) != "" || strings.TrimSpace(d.Recent) != ""
 	if hasBase {
 		lines = append(lines, splitNonEmpty(d.Summary)...)
@@ -2177,11 +2204,12 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 			}
 		}
 		if content := strings.TrimSpace(m.Content); content != "" && !strings.Contains(d.Summary, content) {
+			bodyAt = len(lines)
 			for _, l := range splitNonEmpty(content) {
 				lines = append(lines, "正文："+l)
 			}
 		}
-		return clipRenderedLines(lines, maxMetaEntityRunes)
+		return finish()
 	}
 
 	if title := firstNonEmptyStr(m.Title, m.Name); title != "" {
@@ -2208,10 +2236,13 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 	for _, l := range splitNonEmpty(m.Note) {
 		lines = append(lines, "备注："+l)
 	}
-	for _, l := range splitNonEmpty(m.Content) {
-		lines = append(lines, "正文："+l)
+	if strings.TrimSpace(m.Content) != "" {
+		bodyAt = len(lines)
+		for _, l := range splitNonEmpty(m.Content) {
+			lines = append(lines, "正文："+l)
+		}
 	}
-	return clipRenderedLines(lines, maxMetaEntityRunes)
+	return finish()
 }
 
 func (c *Curator) resolveAttendeePeople(ctx context.Context, attendees, existing []string) []string {
