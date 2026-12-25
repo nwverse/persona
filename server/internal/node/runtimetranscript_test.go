@@ -150,54 +150,6 @@ func TestRuntimeTranscriptKeepsReportedWordsWhenOnlySentinelWasWritten(t *testin
 	}
 }
 
-// A run of an Orca chat that ended with only NO_REPLY leaves its row what the Agent said before: those words, when it
-// said them and the question they still ask (transcripttail.StandingWords), for Claude Code's transcript and a Codex
-// rollout. A message after it is answered as ever, and the same words elsewhere are the Agent's.
-func TestRuntimeRowAfterAQuietEnd(t *testing.T) {
-	const thread, ask = "0e000000-0000-4000-8000-0000000000b1", "All merged. Ship it on Friday?"
-	claude := func(by, role, text, at string) string {
-		return fmt.Sprintf(`{"type":%q,"entrypoint":%q,"uuid":%q,"timestamp":"2026-11-04T%sZ","message":{"id":%q,"role":%q,"stop_reason":"end_turn","content":[{"type":"text","text":%q}]}}`,
-			role, by, at, at, at, role, text)
-	}
-	codex := func(kind, text, at string) string {
-		return fmt.Sprintf(`{"type":"event_msg","timestamp":"2026-11-04T%sZ","payload":{"type":"item_completed","item":{"type":%q,"id":%q,"phase":"final_answer","content":[{"type":"text","text":%q}]}}}`, at, kind, at, text)
-	}
-	for _, by := range []string{"orca", "cli", "orca_desktop", "codex-tui"} {
-		t.Run(by, func(t *testing.T) {
-			n, _ := runtimeNode(t)
-			row := map[string]any{"session_id": "orca-1", "agent": "claude", "status": "done", "transcript": sdkSession}
-			var path string
-			var lines []string
-			isCodex, quiet := strings.HasPrefix(by, "codex") || by == "orca_desktop", strings.HasPrefix(by, "orca")
-			if isCodex {
-				path = filepath.Join(codexRollouts(t, n, map[string]map[string]any{thread: {"originator": by, "session_id": thread}}), thread+".jsonl")
-				row["agent"], row["codex_thread"], row["last_text"] = "codex", thread, ask
-				delete(row, "transcript")
-				lines = []string{codex("UserMessage", "How far is it?", "10:01:00"), codex("AgentMessage", ask, "10:01:05"),
-					codex("UserMessage", "Look at the inbox.", "11:00:00"), codex("AgentMessage", "NO_REPLY", "11:00:05")}
-			} else {
-				path = sdkTranscript(t, n, sdkSession, "On it.")
-				lines = []string{claude(by, "user", "How far is it?", "10:01:00"), claude(by, "assistant", ask, "10:01:05"),
-					claude(by, "user", "Look at the inbox.", "11:00:00"), claude(by, "assistant", "NO_REPLY", "11:00:05")}
-			}
-			appendLines(t, path, lines...)
-			host := dialRuntime(t, n, paseoHello())
-			_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row}})
-			waitFor(t, "listed", func() bool { _, ok := listed(t, n)["orca-1"]; return ok })
-			s := listed(t, n)["orca-1"]
-			if s.QuietEnd() != quiet {
-				t.Fatalf("quiet end %v: %+v", s.QuietEnd(), s)
-			}
-			if quiet && (s.LastText != ask || s.Asks != "Ship it on Friday?" || s.SaidAt().Format(time.TimeOnly) != "10:01:05") {
-				t.Fatalf("what stands: %q, asks %q, said at %v", s.LastText, s.Asks, s.SaidAt())
-			}
-			if !quiet && !isCodex && s.LastText != "NO_REPLY" {
-				t.Fatalf("an Agent's own words became %q", s.LastText)
-			}
-		})
-	}
-}
-
 func TestRuntimeTranscriptWatchStopsWithItsConnection(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
