@@ -1290,11 +1290,12 @@ class Connector:
                                        or m.get("sender_type") not in (None, "", "user")
                                        or self._trusted_sender_is_bot(chat, sender)):
             return None
+        text = m.get("text") or ""
+        if self._has_reply_suffix(text.rstrip()) or self.store.claimed(HOOK_KEY + m["id"]):
+            return None
         # Direct topics require negative positions. Topic groups can use positive
         # positions too. Never infer thread membership from a quote alone.
         root = str(m.get("root") or "")
-        dm_topic = ((m.get("position") or 0) < 0 and bool(m.get("in_topic"))
-                    and root not in ("", "0", str(m.get("id") or "")))
         if kind == "group":
             if m.get("in_topic"):
                 if root in ("", "0") or (root == m["id"] and (m.get("position") or 0) < 0):
@@ -1302,27 +1303,85 @@ class Connector:
             elif (m.get("position") or 0) < 0 or root not in ("", "0") or any(
                     str(m.get(k) or "") not in ("", "0") for k in ("parent", "topic_id", "thread_id")):
                 return None
-        elif not dm_topic and ((m.get("position") or 0) < 0 or m.get("in_topic") or root
-                             or any(str(m.get(key) or "") not in ("", "0")
-                                    for key in ("parent", "topic_id", "thread_id"))):
-            return None
-        text = m.get("text") or ""
-        if self._has_reply_suffix(text.rstrip()) or self.store.claimed(HOOK_KEY + m["id"]):
-            return None
-        if kind == "group":
             request = mention_request(text, m.get("mentions"), me)
             return ("mention", request) if request and not m.get("at_all") else None
+
+        # Direct quotes require both an explicit trigger and a verified local chain.
+        parent = str(m.get("parent") or "")
+        mid = str(m.get("id") or "")
+        position = m.get("position") or 0
+        dm_topic = (position < 0 and bool(m.get("in_topic"))
+                    and root not in ("", "0", mid))
+        main_stream_quote = (
+            position > 0 and not m.get("in_topic")
+            and root not in ("", "0", mid) and parent not in ("", "0", mid)
+            and not any(str(m.get(key) or "") not in ("", "0")
+                        for key in ("topic_id", "thread_id"))
+        )
+        if not dm_topic and not main_stream_quote and (
+                position < 0 or m.get("in_topic") or root
+                or any(str(m.get(key) or "") not in ("", "0")
+                       for key in ("parent", "topic_id", "thread_id"))):
+            return None
+        trigger = request = None
         for source in _command_texts(m):
             request = agent_request(source, self.prefix)
             if request is not None:
-                return "agent", request
-        if self.mention:
+                trigger = "agent"
+                break
+        if trigger is None and self.mention:
             request = mention_request(text, m.get("mentions"), me)
             if request is not None:
-                return "mention", request
-        if self.guest_dm_plain and text.strip():
-            return "plain", text.strip()
-        return None
+                trigger = "mention"
+        if trigger is None:
+            if self.guest_dm_plain and not main_stream_quote and text.strip():
+                return "plain", text.strip()
+            return None
+        if main_stream_quote and not self._guest_quote_chain_verified(root, parent, chat):
+            return None
+        return trigger, request
+
+    @staticmethod
+    def _guest_quote_request(m):
+        """A main-stream quote request: positive position, not a native topic reply, with distinct root and parent."""
+        mid = str(m.get("id") or "")
+        root = str(m.get("root") or "")
+        parent = str(m.get("parent") or "")
+        return ((m.get("position") or 0) > 0 and not m.get("in_topic")
+                and root not in ("", "0", mid) and parent not in ("", "0", mid))
+
+    def _guest_quote_chain_verified(self, root, parent, chat):
+        """A main-stream quote may trigger only when both chain ids are kept in this exact DM and form one chain:
+        the parent is either the root itself (a quote of a top-level message) or a reply whose stored root is the
+        same root. The referenced messages' senders are irrelevant (the owner may quote the visitor's own message or
+        an earlier answer); a missing, cross-chat or contradictory row fails closed."""
+        root_row = self.store.message(root)
+        parent_row = self.store.message(parent)
+        if (root_row is None or parent_row is None
+                or root_row.get("chat") != chat or parent_row.get("chat") != chat):
+            return False
+        if parent == root:
+            return True
+        parent_root = str(parent_row.get("root") or "")
+        return parent_root in ("", "0", root)
+
+    def _guest_human_reply_exists(self, m, root, me):
+        """Whether the owner already answered after this request in the same quote chain. Matching uses the explicit
+        parent (a reply to the request itself) or the verified chain root. Persona's own sends and echoes are not
+        human replies; ordering follows Feishu position, with equal/unknown ordering failing closed."""
+        if not me:
+            return False
+        req_id = str(m.get("id") or "")
+        req_pos = int(m.get("position") or 0)
+        req_at = float(m.get("at") or 0)
+        for row in self.store.guest_chain_messages(str(m.get("chat") or ""), root, req_id):
+            if row.get("sender") != me or self._is_outgoing(row):
+                continue
+            pos = int(row.get("position") or 0)
+            at = float(row.get("at") or 0)
+            if pos > req_pos or (pos == req_pos and at >= req_at):
+                return True
+        return False
 
     def _maybe_guest_dm(self, m, prior_chat=None):
         """Hands one live, fresh, allowlisted visitor trigger to the hub. _on_live is the only caller, so history
@@ -1342,6 +1401,9 @@ class Connector:
             if blocked or not kind or kind != m.get("chat_kind"):
                 return
         trigger, request = found
+        if self._guest_quote_request(m) and self._guest_human_reply_exists(
+                m, str(m.get("root") or ""), me):
+            return
         message = {
             "id": m["id"], "text": request or (AGENT_EMPTY % self.prefix),
             "chat_id": m["chat"], "chat_kind": "direct", "owner": False,
@@ -2011,6 +2073,12 @@ class Connector:
         in_topic = bool(request and request.get("in_topic") and root not in ("", "0")
                         and (chat.get("kind") == "group" or ((request.get("position") or 0) < 0
                                                              and root != guest["id"])))
+        # Re-check immediately before delivery (including an approved draft): the owner may have answered manually in
+        # the same quote chain while the turn ran. Suppress without claiming the send key so the hub records success and
+        # never retries; the last check is as close to the Feishu send as this process can get.
+        if request is not None and self._guest_quote_request(request) and self._guest_human_reply_exists(request, root, me):
+            self._log("guest answer suppressed: owner replied in the same quote chain")
+            return {"suppressed": True}
         text = _append_reply_suffix(raw, self.guest_suffix)
         out = self._channel_out("channel:" + ref, guest["chat"], text,
                                 root if in_topic else guest["id"], reply_in_thread=in_topic, account=me)
