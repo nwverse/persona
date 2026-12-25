@@ -652,3 +652,139 @@ func TestRecoverRespectsInFlightJoinAndKeepsLinesCountMonotonicAndStripsAutoJoin
 	cancel()
 	time.Sleep(60 * time.Millisecond)
 }
+
+func TestRecoverDoesNotLeaveOrEndLiveMeetingAndFlushesFirstRecoveredActivityWithPersistedHistory(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC)
+
+	// Case A: An older expired record shares MeetingID "vc_shared" with a newer active record.
+	// ListMeetings returns newest first, so mt_shared_new resumes first; mt_shared_old must NOT call BotLeaveMeeting!
+	if err := st.SaveMeeting(store.MeetingRecord{
+		ID:        "mt_shared_old",
+		BotID:     "bot_shared",
+		MeetingID: "vc_shared",
+		MeetingNo: "777888999",
+		Status:    "active",
+		JoinedAt:  now.Add(-5 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SaveMeeting(store.MeetingRecord{
+		ID:            "mt_shared_new",
+		BotID:         "bot_shared",
+		MeetingID:     "vc_shared",
+		MeetingNo:     "777888999",
+		Status:        "active",
+		JoinedAt:      now.Add(-15 * time.Minute),
+		LinesCount:    2,
+		PollPageToken: "cursor_xyz_secret",
+		Error:         `poll: Get "https://open.feishu.cn/open-apis/vc/v1/bots/events?meeting_id=vc_shared&page_size=50&page_token=cursor_xyz_secret": i/o timeout`,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 2; i++ {
+		if err := st.AppendMeetingTranscript("mt_shared_new", store.TranscriptEntry{
+			Speaker: "Alice",
+			Text:    fmt.Sprintf("pre-restart line %d", i),
+			At:      now.Add(-10 * time.Minute),
+			EventID: fmt.Sprintf("ev_pre_%d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var leaveMu sync.Mutex
+	var leftIDs []string
+	fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+		case "/open-apis/vc/v1/bots/join":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"meeting_id": "vc_live_concurrent"}})
+		case "/open-apis/vc/v1/bots/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{}}})
+		case "/open-apis/vc/v1/bots/leave":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			leaveMu.Lock()
+			leftIDs = append(leftIDs, body["meeting_id"])
+			leaveMu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		}
+	}))
+	defer fakeFeishu.Close()
+
+	mgr := NewManager(st, nil, nil)
+	mgr.now = func() time.Time { return now }
+	mgr.pollInterval = time.Hour
+
+	client := feishu.NewClient("cli_s", "sec_s", "feishu").WithBaseURL(fakeFeishu.URL)
+	botShared := store.BotConfig{ID: "bot_shared", Name: "Shared", Enabled: true, AppID: "cli_s", AppSecret: "sec_s"}
+	botConcurrent := store.BotConfig{ID: "bot_conc", Name: "Conc", Enabled: true, AppID: "cli_c", AppSecret: "sec_c"}
+
+	// Case B: Simulate a join that already completed before async RecoverActiveMeetings runs.
+	// Its active record is present in Store AND already running in activeByBot/activeByMeeting.
+	liveRec, err := mgr.JoinByNumber(context.Background(), botConcurrent, client, "333444555", "", "Live Concurrent")
+	if err != nil {
+		t.Fatalf("concurrent JoinByNumber failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	resumed := mgr.RecoverActiveMeetings(ctx, []store.BotConfig{botShared, botConcurrent}, func(store.BotConfig) *feishu.Client { return client })
+	if resumed != 1 {
+		t.Fatalf("expected 1 newly recovered meeting (mt_shared_new; bot_conc already live), got %d", resumed)
+	}
+
+	// Verify bot_conc's live session was NOT converged to ended.
+	gotLive, _ := st.FindMeeting("bot_conc", liveRec.ID)
+	if gotLive.Status != "active" {
+		t.Fatalf("expected already-running session %s to stay active, got %+v", liveRec.ID, gotLive)
+	}
+
+	// Verify mt_shared_old converged to ended WITHOUT calling BotLeaveMeeting on vc_shared.
+	gotOld, _ := st.FindMeeting("bot_shared", "mt_shared_old")
+	if gotOld.Status != "ended" {
+		t.Fatalf("expected mt_shared_old ended, got %+v", gotOld)
+	}
+	leaveMu.Lock()
+	for _, id := range leftIDs {
+		if id == "vc_shared" {
+			leaveMu.Unlock()
+			t.Fatalf("BotLeaveMeeting was called on vc_shared while newer session owns it! leftIDs=%v", leftIDs)
+		}
+	}
+	leaveMu.Unlock()
+
+	// Verify AutoJoinExternal strips embedded page_token from Error as well as PollPageToken.
+	autoRes := mgr.AutoJoinExternal(ctx, ExternalAutoJoinRequest{MeetingNo: "777888999"}, []store.BotConfig{botShared}, func(store.BotConfig) *feishu.Client { return client })
+	if autoRes.Status != "already_joined" || autoRes.Meeting == nil {
+		t.Fatalf("expected already_joined for 777888999, got %+v", autoRes)
+	}
+	if autoRes.Meeting.PollPageToken != "" || strings.Contains(autoRes.Meeting.Error, "cursor_xyz_secret") {
+		t.Fatalf("AutoJoinExternal leaked poll cursor: %+v", autoRes.Meeting)
+	}
+
+	// Case C: Recovered session already has 2 persisted lines; the very first new caption after recovery
+	// must flush LinesCount=3 to disk immediately even within the throttle window.
+	mgr.OnMeetingActivity("bot_shared", "", "", feishu.MeetingActivityEvent{
+		MeetingID:   "vc_shared",
+		EventID:     "ev_post_1",
+		SpeakerName: "Bob",
+		Text:        "First caption after recovery with existing history",
+		Source:      "push",
+	})
+	gotNew, _ := st.FindMeeting("bot_shared", "mt_shared_new")
+	if gotNew.LinesCount != 3 {
+		t.Fatalf("expected immediate LinesCount=3 flush after recovery with non-empty history, got %d", gotNew.LinesCount)
+	}
+
+	_ = mgr.Leave(context.Background(), "bot_conc", liveRec.MeetingID)
+	cancel()
+	time.Sleep(60 * time.Millisecond)
+}

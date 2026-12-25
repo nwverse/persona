@@ -407,10 +407,20 @@ type MeetingRecord struct {
 	Error          string    `json:"error,omitempty"`
 }
 
-// Public returns a copy of MeetingRecord safe for external MCP/UI listing (omitting internal poll cursors).
+var pageTokenParamRe = regexp.MustCompile(`(?i)([?&]page_token=)[^&\s"'<>]+`)
+
+// Public returns a copy of MeetingRecord safe for external MCP/HTTP/UI listing
+// (omitting internal poll cursors and stripping any page_token embedded in error URLs).
 func (m MeetingRecord) Public() MeetingRecord {
 	cp := m
+	rawCursor := strings.TrimSpace(cp.PollPageToken)
 	cp.PollPageToken = ""
+	if cp.Error != "" {
+		cp.Error = pageTokenParamRe.ReplaceAllString(cp.Error, "${1}[REDACTED]")
+		if rawCursor != "" {
+			cp.Error = strings.ReplaceAll(cp.Error, rawCursor, "[REDACTED]")
+		}
+	}
 	return cp
 }
 
