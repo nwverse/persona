@@ -88,21 +88,29 @@ jobs:
                       if error.returncode != 1:
                           raise
                       git(*fetch, "--unshallow", "origin", base, head)
-                  raw = git("diff", "--name-only", "-z", f"{base}...{head}")
+                  raw = git("diff", "--no-renames", "--name-only", "-z", f"{base}...{head}")
                   return raw.decode("utf-8", "replace").split("\0")
 
           def changed_paths(base, head):
               pull = f"pulls/{os.environ['PR_NUMBER']}"
               paths = set()
+              file_count = 0
               try:
                   for page in range(1, 31):
                       files = get(f"{pull}/files?per_page=100&page={page}")
-                      paths.update(file["filename"] for file in files)
+                      for file in files:
+                          file_count += 1
+                          paths.add(file["filename"])
+                          # A shared path renamed into extensions/ must still mark
+                          # the shared bucket; the API reports only the new name.
+                          if (file.get("status") == "renamed"
+                                  and file.get("previous_filename")):
+                              paths.add(file["previous_filename"])
                       if len(files) < 100:
                           # Files are served for the live PR. Reject stale or incomplete pages.
                           current = get(pull)
                           if (current["head"]["sha"] == head and current["base"]["sha"] == base
-                                  and len(paths) == current["changed_files"]):
+                                  and file_count == current["changed_files"]):
                               return paths
                           break
               except (URLError, OSError, ValueError, KeyError, TypeError) as error:
@@ -258,3 +266,158 @@ jobs:
           bash scripts/extensions/package.sh "$EXT_ID" >/dev/null
           python3 -I scripts/extensions/check-program-version.py "$EXT_ID"
           echo "$EXT_ID $(python3 -I scripts/extensions/manifest.py version "$EXT_ID"): ok"
+
+  # Shared-module impact gate. The select job computes shared_changed for sdk/go,
+  # pluginkit and other shared paths, but test-extension only runs when extension-local
+  # paths changed. These jobs consume shared_changed so a shared-module edit still
+  # validates sdk/go itself, every reverse-dependent extension (sharded compile) and
+  # the core anchor extensions (race tests).
+  shared-impact-plan:
+    name: Plan shared-module extension impact
+    needs: [select]
+    if: needs.select.outputs.shared_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
+      shards: ${{ steps.plan.outputs.shards }}
+      anchors: ${{ steps.plan.outputs.anchors }}
+      affected_count: ${{ steps.plan.outputs.affected_count }}
+      has_groups: ${{ steps.plan.outputs.has_groups }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            python3 -I scripts/extensions/select_affected.py \
+              --git-diff "${BASE_SHA}...${HEAD_SHA}" \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            python3 -I scripts/extensions/select_affected.py \
+              --all --github-output "$GITHUB_OUTPUT"
+          fi
+
+  # Always-selected (the workflow itself only triggers on extension ecosystem
+  # paths): the selector graph invariants and the shared_changed wiring test must
+  # also run on extension-only PRs, before an extension can change the spaces
+  # importers or the core anchor set and drift unnoticed.
+  shared-impact-tests:
+    name: Shared impact selector tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run selector and shared-impact wiring tests
+        run: |
+          python3 -I scripts/extensions/test-select-affected.py
+          python3 -I scripts/extensions/test-shared-impact-ci.py
+
+  shared-sdk-race:
+    name: SDK Go race tests
+    needs: [select]
+    if: needs.select.outputs.shared_changed == 'true'
+    runs-on: persona-linux-fast
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pluginkit/go.mod
+          cache-dependency-path: |
+            pluginkit/go.sum
+            tools/go.sum
+            sdk/go/go.sum
+      - name: Run sdk/go race tests
+        run: go -C sdk/go test -race -count=1 ./...
+
+  shared-impact-compile:
+    name: Shared impact compile (shard ${{ matrix.index }})
+    needs: [select, shared-impact-plan]
+    if: >-
+      needs.select.outputs.shared_changed == 'true' &&
+      needs.shared-impact-plan.outputs.has_groups == 'true'
+    runs-on: persona-linux-fast
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include: ${{ fromJSON(needs.shared-impact-plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pluginkit/go.mod
+          cache-dependency-path: |
+            pluginkit/go.sum
+            tools/go.sum
+            sdk/go/go.sum
+            extensions/*/go.sum
+      - name: Vet and compile affected extensions
+        env:
+          EXTENSIONS: ${{ join(matrix.extensions, ' ') }}
+        run: |
+          set -euo pipefail
+          for ext_id in $EXTENSIONS; do
+            ext_dir="extensions/$ext_id"
+            if [ ! -f "$ext_dir/go.mod" ]; then
+              echo "skip $ext_id: no Go module"
+              continue
+            fi
+            echo "::group::$ext_id"
+            go -C "$ext_dir" vet ./...
+            go -C "$ext_dir" test -c -o /dev/null ./...
+            echo "::endgroup::"
+          done
+
+  shared-impact-anchors:
+    name: Core anchor race tests (${{ matrix.anchor }})
+    needs: [select, shared-impact-plan]
+    if: >-
+      needs.select.outputs.shared_changed == 'true' &&
+      needs.shared-impact-plan.outputs.anchors != '[]'
+    runs-on: persona-linux-fast
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        anchor: ${{ fromJSON(needs.shared-impact-plan.outputs.anchors) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pluginkit/go.mod
+          cache-dependency-path: |
+            pluginkit/go.sum
+            tools/go.sum
+            sdk/go/go.sum
+            extensions/*/go.sum
+      - name: Race-test core anchor extension
+        env:
+          EXT_ID: ${{ matrix.anchor }}
+        run: |
+          set -euo pipefail
+          ext_dir="extensions/$EXT_ID"
+          if [ ! -f "$ext_dir/go.mod" ]; then
+            echo "skip $EXT_ID: no Go module"
+            exit 0
+          fi
+          go -C "$ext_dir" test -race -count=1 -timeout=20m ./...
