@@ -405,13 +405,11 @@ func connectorMessage(target, text string) connector.InboxReply {
 // Called only after the suggestion has been persisted. Its normal version and
 // send-once guards still decide whether this exact draft can be consumed.
 func (s *Service) autoSendSuggestion(ctx context.Context, id string, version int) (bool, error) {
-	b := &s.inbox
-	b.mu.Lock()
-	it := b.items[id]
+	it, ok := s.inboxItemCopy(id)
 	var target, machine, session, text string
 	var hasHardBlocks bool
-	if it != nil && it.open() && it.Source == "larkcli" && it.Connector != nil && it.Connector.CanReply {
-		g := currentSuggestion(it)
+	if ok && it.open() && it.Source == "larkcli" && it.Connector != nil && it.Connector.CanReply {
+		g := currentSuggestion(&it)
 		if g != nil && g.Version == version && g.Kind == SuggestReply && g.Conversation == nil && !g.Handback && len(g.Changes) == 0 {
 			target = messageTarget(it.Connector.Thread)
 			text = g.Text
@@ -421,7 +419,6 @@ func (s *Service) autoSendSuggestion(ctx context.Context, id string, version int
 			}
 		}
 	}
-	b.mu.Unlock()
 	if target == "" {
 		return false, nil
 	}

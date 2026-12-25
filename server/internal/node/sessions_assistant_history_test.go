@@ -3,6 +3,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -105,8 +106,7 @@ func TestAssistantHistoryListsClaudeAssistantTranscripts(t *testing.T) {
 // the runtime's own assistant marker is honored and ordinary Agent rows are dropped. Runtimes that never answer are
 // marked failed and cost the page one wait, not one each: before, they lost the caller the whole computer's history.
 func TestAssistantHistoryFiltersRuntimeRowsToAssistants(t *testing.T) {
-	defer func(d time.Duration) { assistantRuntimesTimeout = d }(assistantRuntimesTimeout)
-	assistantRuntimesTimeout = 2 * time.Second
+	const budget = 2 * time.Second
 	n, _ := runtimeNode(t)
 	now, stuck := time.Now().UTC().Add(-time.Minute), make(chan struct{})
 	t.Cleanup(func() { close(stuck) })
@@ -132,9 +132,14 @@ func TestAssistantHistoryFiltersRuntimeRowsToAssistants(t *testing.T) {
 	waitFor(t, "runtimes ready", func() bool { return len(n.runtimes.ready()) == 3 })
 
 	start := time.Now()
-	ans := historyCall(t, n, map[string]any{"assistant": true, "limit": 200,
-		"since": now.Add(-30 * 24 * time.Hour).Format(time.RFC3339Nano), "until": now.Add(time.Hour).Format(time.RFC3339Nano)})
-	if took := time.Since(start); took >= 2*assistantRuntimesTimeout {
+	ctx, cancel := context.WithTimeout(t.Context(), budget)
+	defer cancel()
+	ans, err := n.sessionsHistory(ctx, mustHistoryJSON(t, map[string]any{"assistant": true, "limit": 200,
+		"since": now.Add(-30 * 24 * time.Hour).Format(time.RFC3339Nano), "until": now.Add(time.Hour).Format(time.RFC3339Nano)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took >= 2*budget {
 		t.Errorf("the stuck runtimes were waited for one after the other: %s", took)
 	}
 	if len(ans.Rows) != 1 || ans.Rows[0].Session.SessionID != "agy-assistant-1" || !ans.Rows[0].Session.Assistant || ans.Complete {

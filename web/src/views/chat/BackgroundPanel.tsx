@@ -12,6 +12,7 @@ import { t } from "../../i18n";
 import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { useBackgroundChat, type BackgroundChat, type BackgroundPanel as BackgroundPanelObject } from "../../lib/background-panel";
 import { openPanel, type Panel } from "../../lib/panel";
+import { overlayAbove } from "../../lib/overlay-open";
 import { composing } from "../../lib/send-history";
 import { getSession, useStore } from "../../lib/store";
 import { loopCadence, loopNext } from "../../lib/tasks";
@@ -253,7 +254,7 @@ function BackgroundPanelView({
   } : undefined;
   return (
     <div ref={container} className="flex min-h-0 flex-1 flex-col" data-background-panel onKeyDown={(event) => {
-      if (!commandCurrent || event.key !== "Escape" || event.defaultPrevented || document.querySelector("[role=menu],[role=dialog]")) return;
+      if (!commandCurrent || event.key !== "Escape" || event.defaultPrevented || overlayAbove(event.currentTarget)) return;
       // Preserve IME cancellation, including Safari's 229 sentinel, without also closing the outer panel.
       if (composing(event.nativeEvent)) { event.stopPropagation(); return; }
       event.preventDefault(); event.stopPropagation(); goBack();

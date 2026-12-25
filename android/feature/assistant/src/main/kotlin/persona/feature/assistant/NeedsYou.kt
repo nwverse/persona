@@ -23,6 +23,7 @@ import persona.core.designsystem.Status
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PhIcon
 import persona.core.designsystem.icons.PhIcons
+import persona.core.domain.answer.firstQuestionPrompt
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.inbox.orderHubInbox
 import persona.core.domain.sort.AgentPreferences
@@ -112,7 +113,8 @@ fun needsYou(
     }.map { request ->
         NeedsYouLine.Agent(request.homeKey, request.id, request.kind, request.toolName,
             who = if (request.homeKey in foldedHomes) agentName(null, null, bySession[request.homeKey])
-                else agentName(request, bySession[request.homeKey]), what = oneLine(request.headline.shown),
+                else agentName(request, bySession[request.homeKey]),
+            what = oneLine(if (request.kind == "question") firstQuestionPrompt(request.questions) ?: request.headline.shown else request.headline.shown),
             side = request.sideHome, contextView = request.contextView.takeIf { request.kind == "question" })
     }
     val all: List<NeedsYouLine> = agents + inboxLines(messages)
@@ -133,7 +135,7 @@ fun needsYouBySession(rows: List<NeedsYouRow>, sessions: List<Session>, messages
         val session = bySession[row.key]
         NeedsYouLine.Agent(row.key, card?.id.orEmpty(), card?.kind ?: "screen", card?.toolName,
             who = agentName(card?.sessionTitle?.takeIf { card.foldedUnder.isNullOrBlank() }, card?.cwd, session),
-            what = card?.let { oneLine(it.headline.shown) }.orEmpty(),
+            what = card?.let { oneLine(if (it.kind == "question") firstQuestionPrompt(it.questions) ?: it.headline.shown else it.headline.shown) }.orEmpty(),
             row = row.id, terminal = card == null, side = card?.sideHome,
             contextView = card?.contextView.takeIf { card?.kind == "question" })
     }

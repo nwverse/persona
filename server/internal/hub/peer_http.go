@@ -370,14 +370,9 @@ func (h *Hub) memberForward(next http.Handler) http.Handler {
 			tlsWord = "tls"
 		}
 		ctx, cancel := context.WithCancel(r.Context())
-		ms := &h.mesh
-		ms.mu.Lock()
-		meshPut(&ms.proxied, &cancel, struct{}{})
-		ms.mu.Unlock()
+		untrack := h.peerComponent().TrackProxied(&cancel)
 		defer func() {
-			ms.mu.Lock()
-			delete(ms.proxied, &cancel)
-			ms.mu.Unlock()
+			untrack()
 			cancel()
 		}()
 		forward := r.WithContext(ctx)
@@ -661,14 +656,7 @@ func (c *codeWriter) Flush() { _ = http.NewResponseController(c.ResponseWriter).
 
 // dropProxiedApps cuts every request this hub is passing on (the center changed).
 func (h *Hub) dropProxiedApps() {
-	ms := &h.mesh
-	ms.mu.Lock()
-	proxied := ms.proxied
-	ms.proxied = nil
-	ms.mu.Unlock()
-	for cancel := range proxied {
-		(*cancel)()
-	}
+	h.peerComponent().DropProxied()
 }
 
 // registerPeerAdmin mounts the signed-in administrator peers/mesh/routes endpoints through the federation package,

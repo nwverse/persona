@@ -208,6 +208,39 @@ func (s *Service) settingsReversible(ctx context.Context, beforeVal, afterVal an
 
 func reversibleSettingJSON(v any) json.RawMessage { return settings.SettingJSON(v) }
 
+func (s *Service) updatePreparedSetting(ctx context.Context, assign func(*Settings) error) error {
+	_, err := s.updateSettings(ctx, assign)
+	return err
+}
+
+func (s *Service) preparedOwnChange(ctx context.Context, prepared settings.PreparedChange[Settings]) *ownChange {
+	apply := prepared.ApplyFunc()
+	if apply == nil {
+		return &ownChange{summary: prepared.Summary()}
+	}
+	r := prepared.ReversibleImage()
+	var reversible *reversibleSetting
+	if r.HasRaw() {
+		rawCurrent := r.RawCurrent()
+		reversible = &reversibleSetting{
+			before: r.RawBefore(), after: r.RawAfter(), checkRaw: r.RawCheck(),
+			current: func(v Settings) json.RawMessage { return rawCurrent(v) },
+			assign:  r.Assign(), applied: r.Applied(), afterSave: r.AfterSave(),
+		}
+	} else {
+		reversible = s.settingsReversible(ctx, r.Before(), r.After(),
+			r.Current(), r.Assign(), r.Applied(), r.AfterSave())
+	}
+	if restoreArgs := r.RestoreArgs(); len(restoreArgs) > 0 {
+		reversible.restoreArgs = restoreArgs
+	}
+	return &ownChange{
+		cardText:   prepared.CardText(),
+		apply:      apply,
+		reversible: reversible,
+	}
+}
+
 // card is what the approval card says in l.
 func (c *ownChange) card(l i18n.Lang) string {
 	if c.cardText != nil {
@@ -477,6 +510,11 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.task_workspace_preference", getSet),
 			get: func(ctx context.Context) (string, error) { return s.taskWorkspacePreference(ctx), nil },
 			set: s.setTaskWorkspacePreference},
+		{Setting: settings.ManagerEntry(settings.AgentReplyWakeKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return settings.FormatAgentReplyWakeDefault(s.settings(ctx).AgentReplyWakeDefault), nil
+			},
+			set: s.setAgentReplyWakeDefault},
 		{Setting: settings.ManagerEntry("assistant.recording_audio_days", getSet),
 			get: func(ctx context.Context) (string, error) {
 				return minutesDaysLabel(s.lang(ctx), s.recordingAudioDays(ctx)), nil
@@ -1582,28 +1620,12 @@ func (s *Service) setBoolSetting(ctx context.Context, v json.RawMessage, current
 // setBoolSettingWith is setBoolSetting for a setting kept some other way than a *bool (write stores on).
 func (s *Service) setBoolSettingWith(ctx context.Context, v json.RawMessage, current func(context.Context) bool, unchanged string,
 	card func(l i18n.Lang, before, after string) string, read func(Settings) any, write func(v *Settings, on bool), applied string) (*ownChange, error) {
-	var on bool
-	if err := json.Unmarshal(v, &on); err != nil {
-		return nil, errors.New("value must be true or false")
+	prepared, err := settings.PrepareBoolSetting[Settings](ctx, v, current, unchanged, card, read, write, applied,
+		func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged)
+	if err != nil {
+		return nil, err
 	}
-	before := current(ctx)
-	if on == before {
-		return &ownChange{summary: unchanged}, nil
-	}
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	word := map[bool]string{true: "assistant-settings_tool.on", false: "assistant-settings_tool.off"}
-	return &ownChange{cardText: func(l i18n.Lang) string { return card(l, i18n.T(l, word[before]), i18n.T(l, word[on])) },
-		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { write(v, on); return nil }); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			return fmt.Sprintf(applied, on), nil
-		},
-		reversible: s.settingsReversible(ctx, before, on, read, func(v *Settings) error { write(v, on); return nil }, fmt.Sprintf(applied, on), nil),
-	}, nil
+	return s.preparedOwnChange(ctx, prepared), nil
 }
 
 // setReversibleBoolSetting is deliberately separate from setBoolSetting: only the two display-only candidates accept
@@ -1613,51 +1635,17 @@ func (s *Service) setBoolSettingWith(ctx context.Context, v json.RawMessage, cur
 func (s *Service) setReversibleBoolSetting(ctx context.Context, v json.RawMessage, defaultValue bool,
 	current func(context.Context) bool, unchanged string, card func(l i18n.Lang, before, after string) string,
 	field func(*Settings) **bool, applied string) (*ownChange, error) {
-	auto := s.reversibleSettingsEnabled(ctx) || s.hello(ctx).Assistant.InternalFleetAutonomy
-	var next *bool
-	if err := json.Unmarshal(v, &next); err != nil {
-		return nil, errors.New("value must be true or false")
-	}
-	if next == nil && !auto {
-		next = new(bool) // encoding/json historically decoded null into a non-pointer false for these two settings.
-	}
-	before := current(ctx)
-	after := defaultValue
-	if next != nil {
-		after = *next
-	}
 	saved := s.settings(ctx)
-	beforeRaw := reversibleSettingJSON(*field(&saved))
-	if auto {
-		if bytes.Equal(beforeRaw, reversibleSettingJSON(next)) {
-			return &ownChange{summary: unchanged}, nil
-		}
-	} else if after == before {
-		return &ownChange{summary: unchanged}, nil
+	prepared, err := settings.PrepareReversibleBoolSetting[Settings](ctx, v,
+		s.reversibleSettingsEnabled(ctx) || s.hello(ctx).Assistant.InternalFleetAutonomy,
+		defaultValue, current(ctx), reversibleSettingJSON(*field(&saved)), unchanged, card,
+		func(v Settings) json.RawMessage { return reversibleSettingJSON(*field(&v)) },
+		func(v *Settings, next *bool) error { *field(v) = next; return nil },
+		applied, func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged)
+	if err != nil {
+		return nil, err
 	}
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	word := map[bool]string{true: "assistant-settings_tool.on", false: "assistant-settings_tool.off"}
-	return &ownChange{
-		cardText: func(l i18n.Lang) string { return card(l, i18n.T(l, word[before]), i18n.T(l, word[after])) },
-		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { *field(v) = next; return nil }); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			return fmt.Sprintf(applied, after), nil
-		},
-		reversible: &reversibleSetting{
-			before: beforeRaw,
-			after:  reversibleSettingJSON(next),
-			current: func(v Settings) json.RawMessage {
-				return reversibleSettingJSON(*field(&v))
-			},
-			assign:  func(v *Settings) error { *field(v) = next; return nil },
-			applied: fmt.Sprintf(applied, after),
-		},
-	}, nil
+	return s.preparedOwnChange(ctx, prepared), nil
 }
 
 func (s *Service) setDaemonAlertTargets(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -1855,32 +1843,33 @@ func (s *Service) setStartRequestedTasks(ctx context.Context, v json.RawMessage)
 }
 
 func (s *Service) setTaskWorkspacePreference(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	var value string
-	if err := json.Unmarshal(raw, &value); err != nil || !validWorkspacePreference(value) {
-		return nil, fmt.Errorf("value must be prefer-existing or prefer-new")
-	}
 	before := s.taskWorkspacePreference(ctx)
-	if before == value {
-		return &ownChange{summary: "assistant.task_workspace_preference is unchanged"}, nil
+	prepared, err := settings.PrepareTaskWorkspacePreference[Settings](ctx, raw, before,
+		func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged,
+		func(v Settings) any { return v.TaskWorkspacePreference },
+		func(v *Settings, value string) error {
+			v.TaskWorkspacePreference = value
+			return nil
+		})
+	if err != nil {
+		return nil, err
 	}
-	if s.store() == nil {
-		return nil, fmt.Errorf("no database on this manager")
+	return s.preparedOwnChange(ctx, prepared), nil
+}
+
+func (s *Service) setAgentReplyWakeDefault(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	before := settings.FormatAgentReplyWakeDefault(s.settings(ctx).AgentReplyWakeDefault)
+	prepared, err := settings.SetAgentReplyWakeDefault[Settings](ctx, raw, before,
+		func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged,
+		func(v Settings) any { return v.AgentReplyWakeDefault },
+		func(v *Settings, after string) error {
+			v.AgentReplyWakeDefault = after
+			return nil
+		})
+	if err != nil {
+		return nil, err
 	}
-	return &ownChange{
-		cardText: func(l i18n.Lang) string {
-			return i18n.T(l, "assistant-settings_tool.change_task_workspace_preference", i18n.Args{"before": before, "after": value})
-		},
-		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.TaskWorkspacePreference = value; return nil }); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			return "assistant.task_workspace_preference is " + value + " for new task plans", nil
-		},
-		reversible: s.settingsReversible(ctx, before, value, func(v Settings) any { return v.TaskWorkspacePreference },
-			func(v *Settings) error { v.TaskWorkspacePreference = value; return nil },
-			"assistant.task_workspace_preference is "+value+" for new task plans", nil),
-	}, nil
+	return s.preparedOwnChange(ctx, prepared), nil
 }
 
 func (s *Service) setMainBackgroundFolded(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -2341,10 +2330,19 @@ func (s *Service) setInboxSignals(ctx context.Context, v json.RawMessage) (*ownC
 }
 
 func (s *Service) setSupervisionTriage(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.supervisionTriageOn, supervisionTriageSettingKey+" is unchanged",
+	prepared, err := settings.PrepareBoolSetting[Settings](ctx, v, s.supervisionTriageOn,
+		supervisionTriageSettingKey+" is unchanged",
 		func(l i18n.Lang, before, after string) string {
 			return i18n.T(l, "assistant-settings_tool.change_supervision_triage", i18n.Args{"before": before, "after": after})
-		}, func(v *Settings) **bool { return &v.SupervisionTriage }, supervisionTriageSettingKey+" is %v.")
+		},
+		func(v Settings) any { return v.SupervisionTriage },
+		func(v *Settings, on bool) { v.SupervisionTriage = &on },
+		supervisionTriageSettingKey+" is %v.",
+		func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged)
+	if err != nil {
+		return nil, err
+	}
+	return s.preparedOwnChange(ctx, prepared), nil
 }
 
 func (s *Service) promptContextDedupOn(ctx context.Context) bool {
@@ -2354,61 +2352,35 @@ func (s *Service) promptContextDedupOn(ctx context.Context) bool {
 // setAutoSupervisionMessages is the older on/off form: true is the mode all, false off. A value already in effect is a
 // no-op, so true leaves outcomes as it is.
 func (s *Service) setAutoSupervisionMessages(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	beforeMode := s.supervisionMode(ctx)
-	saved := s.settings(ctx)
-	ch, err := s.setBoolSetting(ctx, v, s.autoSupervisionOn, "assistant.auto_supervision_messages is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_auto_supervision_messages", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool {
-		v.AutoSupervisionMode = "" // the saved switch decides again (supervisionModeOf): true is all, false off
-		return &v.AutoSupervisionMessages
-	}, "assistant.auto_supervision_messages is %v now (settingsChanged applies the switch at once; turning it off withdraws what waited, turning it on replays nothing).")
-	if err == nil && ch != nil && ch.reversible != nil {
-		ch.reversible.checkRaw = reversibleSettingJSON([2]any{saved.AutoSupervisionMode, saved.AutoSupervisionMessages})
-		ch.reversible.current = func(v Settings) json.RawMessage {
-			return reversibleSettingJSON([2]any{v.AutoSupervisionMode, v.AutoSupervisionMessages})
-		}
-		if beforeMode == supervisionModeOutcomes {
-			ch.reversible.restoreArgs = reversibleSettingJSON(map[string]any{"action": "set", "key": "assistant.auto_supervision_mode", "value": beforeMode})
-		}
+	prepared, err := settings.PrepareAutoSupervisionMessages[Settings](ctx, v, s.supervisionMode(ctx), s.autoSupervisionOn(ctx),
+		func(v Settings) any { return [2]any{v.AutoSupervisionMode, v.AutoSupervisionMessages} },
+		func(v *Settings, on bool) error {
+			v.AutoSupervisionMode = "" // the saved switch decides again (supervisionModeOf): true is all, false off
+			v.AutoSupervisionMessages = &on
+			return nil
+		},
+		func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged)
+	if err != nil {
+		return nil, err
 	}
-	return ch, err
+	return s.preparedOwnChange(ctx, prepared), nil
 }
 
 // setAutoSupervisionMode changes which automatic supervision messages are sent (supervise_switch.go). The older switch
 // is kept in step (mode != off) for older readers and downgrades.
 func (s *Service) setAutoSupervisionMode(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	var mode string
-	if err := json.Unmarshal(v, &mode); err != nil || !slices.Contains(supervisionModes, mode) {
-		return nil, errors.New("value must be all, outcomes or off")
-	}
 	before := s.supervisionMode(ctx)
-	if mode == before {
-		return &ownChange{summary: "assistant.auto_supervision_mode is unchanged"}, nil
+	prepared, err := settings.PrepareAutoSupervisionMode[Settings](v, before,
+		func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged,
+		func(v Settings) any { return [2]any{v.AutoSupervisionMode, v.AutoSupervisionMessages} },
+		func(v *Settings, mode string, on bool) error {
+			v.AutoSupervisionMode, v.AutoSupervisionMessages = mode, &on
+			return nil
+		})
+	if err != nil {
+		return nil, err
 	}
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	name := func(l i18n.Lang, m string) string {
-		return i18n.T(l, "assistant-settings_tool.auto_supervision_mode_"+m)
-	}
-	on := mode != supervisionModeOff
-	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_auto_supervision_mode", i18n.Args{"before": name(l, before), "after": name(l, mode)})
-	},
-		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error {
-				v.AutoSupervisionMode, v.AutoSupervisionMessages = mode, &on
-				return nil
-			}); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			return fmt.Sprintf("assistant.auto_supervision_mode is %s now (applied at once; what the new mode drops is withdrawn, nothing withdrawn is replayed).", mode), nil
-		},
-		reversible: s.settingsReversible(ctx, before, mode, func(v Settings) any { return [2]any{v.AutoSupervisionMode, v.AutoSupervisionMessages} },
-			func(v *Settings) error { v.AutoSupervisionMode, v.AutoSupervisionMessages = mode, &on; return nil },
-			fmt.Sprintf("assistant.auto_supervision_mode is %s now (applied at once; what the new mode drops is withdrawn, nothing withdrawn is replayed).", mode), nil),
-	}, nil
+	return s.preparedOwnChange(ctx, prepared), nil
 }
 
 func (s *Service) setInboxTodoForward(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -2426,11 +2398,20 @@ func (s *Service) setPREventsRouteToAgent(ctx context.Context, v json.RawMessage
 }
 
 func (s *Service) setMainSupervisesOwnTasks(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.mainSupervisesOwnTasks, "assistant.main_supervises_own_tasks is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_main_supervises_own_tasks", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.MainSupervisesOwnTasks },
+	prepared, err := settings.PrepareBoolSetting[Settings](ctx, v, s.mainSupervisesOwnTasks,
+		"assistant.main_supervises_own_tasks is unchanged",
+		func(l i18n.Lang, before, after string) string {
+			return i18n.T(l, "assistant-settings_tool.change_main_supervises_own_tasks", i18n.Args{"before": before, "after": after})
+		},
+		func(v Settings) any { return v.MainSupervisesOwnTasks },
+		func(v *Settings, on bool) { v.MainSupervisesOwnTasks = &on },
 		"assistant.main_supervises_own_tasks is %v for the signals raised from now on (open tasks keep running; what the "+
-			"background supervisor was already sent it finishes).")
+			"background supervisor was already sent it finishes).",
+		func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged)
+	if err != nil {
+		return nil, err
+	}
+	return s.preparedOwnChange(ctx, prepared), nil
 }
 
 func (s *Service) setParkWatchAutoApprove(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -2478,24 +2459,34 @@ func (s *Service) setRelayQueueAlertMinutes(ctx context.Context, raw json.RawMes
 }
 
 func (s *Service) setChatReplyRelay(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	ch, err := s.setBoolSetting(ctx, v, func(ctx context.Context) bool { return relaypriority.ChatReplyRelayOn(s.settings(ctx).ChatReplyRelay) },
-		"assistant.chat_reply_relay is unchanged", func(l i18n.Lang, before, after string) string {
+	prepared, err := settings.PrepareBoolSetting[Settings](ctx, v,
+		func(context.Context) bool { return relaypriority.ChatReplyRelayOn(s.settings(ctx).ChatReplyRelay) },
+		"assistant.chat_reply_relay is unchanged",
+		func(l i18n.Lang, before, after string) string {
 			return i18n.T(l, "assistant-settings_tool.change_chat_reply_relay", i18n.Args{"before": before, "after": after})
-		}, func(v *Settings) **bool { return &v.ChatReplyRelay },
-		"assistant.chat_reply_relay is %v from now on.")
-	if err != nil || ch == nil || ch.apply == nil {
-		return ch, err
+		},
+		func(v Settings) any { return v.ChatReplyRelay },
+		func(v *Settings, on bool) { v.ChatReplyRelay = &on },
+		"assistant.chat_reply_relay is %v from now on.",
+		func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged)
+	if err != nil {
+		return nil, err
 	}
-	ch.reversible.afterSave = func(ctx context.Context) {
+	ch := s.preparedOwnChange(ctx, prepared)
+	if ch.apply == nil {
+		return ch, nil
+	}
+	afterSave := func(ctx context.Context) {
 		if !relaypriority.ChatReplyRelayOn(s.settings(ctx).ChatReplyRelay) {
 			s.dropQueuedChatReplies(ctx, "", time.Time{})
 		}
 	}
+	ch.reversible.afterSave = afterSave
 	apply := ch.apply
 	ch.apply = func(ctx context.Context) (string, error) {
 		out, err := apply(ctx)
 		if err == nil {
-			ch.reversible.afterSave(ctx)
+			afterSave(ctx)
 		}
 		return out, err
 	}
@@ -2503,37 +2494,22 @@ func (s *Service) setChatReplyRelay(ctx context.Context, v json.RawMessage) (*ow
 }
 
 func (s *Service) setTodosV2AutoSeen(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	var mode string
-	if err := json.Unmarshal(v, &mode); err != nil {
-		return nil, errors.New("todos_v2_auto_seen must be off, subtasks or all_autonomous")
-	}
-	mode = strings.TrimSpace(mode)
-	if !slices.Contains(todosV2AutoSeenModes, mode) {
-		return nil, errors.New("todos_v2_auto_seen must be off, subtasks or all_autonomous")
-	}
 	before := s.settings(ctx).todosV2AutoSeenMode()
-	if mode == before {
-		return &ownChange{summary: todosV2AutoSeenSettingKey + " is unchanged"}, nil
-	}
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	return &ownChange{
-		cardText: func(l i18n.Lang) string {
-			return fmt.Sprintf("Change %s: %s → %s", todosV2AutoSeenSettingKey, before, mode)
+	prepared, err := settings.PrepareEnumSetting[Settings](v, todosV2AutoSeenSettingKey, todosV2AutoSeenModes, before,
+		"todos_v2_auto_seen must be off, subtasks or all_autonomous",
+		func(l i18n.Lang, old, next string) string {
+			return fmt.Sprintf("Change %s: %s → %s", todosV2AutoSeenSettingKey, old, next)
 		},
-		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.TodosV2AutoSeen = mode; return nil }); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			s.todosChanged(ctx)
-			return fmt.Sprintf("%s is %s.", todosV2AutoSeenSettingKey, mode), nil
-		},
-		reversible: s.settingsReversible(ctx, before, mode, func(v Settings) any { return v.TodosV2AutoSeen },
-			func(v *Settings) error { v.TodosV2AutoSeen = mode; return nil },
-			fmt.Sprintf("%s is %s.", todosV2AutoSeenSettingKey, mode), s.todosChanged),
-	}, nil
+		func(mode string) string { return fmt.Sprintf("%s is %s.", todosV2AutoSeenSettingKey, mode) },
+		func() bool { return s.store() != nil }, s.updatePreparedSetting,
+		[]func(context.Context){s.settingsChanged, s.todosChanged},
+		s.todosChanged,
+		func(v Settings) any { return v.TodosV2AutoSeen },
+		func(v *Settings, mode string) error { v.TodosV2AutoSeen = mode; return nil })
+	if err != nil {
+		return nil, err
+	}
+	return s.preparedOwnChange(ctx, prepared), nil
 }
 
 func (s *Service) setTodosV2PendingReviewSLAHours(ctx context.Context, v json.RawMessage) (*ownChange, error) {

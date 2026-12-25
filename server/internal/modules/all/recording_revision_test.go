@@ -16,12 +16,50 @@ import (
 
 	"github.com/nwverse/persona/server/extensions/recording/docwriter"
 	"github.com/nwverse/persona/server/extensions/recording/kbport"
+	"github.com/nwverse/persona/server/extensions/recording/materialalgo"
 	"github.com/nwverse/persona/server/extensions/recording/summarywriter"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbdocadapt"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
+
+const cutoverReplayID = "6f1c2a3b-0000-4000-8000-000000005e01"
+
+func openCutoverEngine(tb testing.TB, dir string) *kb.Engine {
+	tb.Helper()
+	st, err := kb.NewStore(dir)
+	if err != nil {
+		tb.Fatalf("open KB %s: %v", dir, err)
+	}
+	return &kb.Engine{Store: st, Owner: "Cutover Test Owner", Logf: func(string, ...any) {}}
+}
+
+func cutoverUpload(rev int64, now time.Time, texts ...string) recordingwire.RecordingUpload {
+	u := recordingwire.RecordingUpload{
+		Revision: rev, StartedAt: now, Duration: float64(10 * len(texts)), Language: "en-US",
+		Device: "phone", Title: "Cutover replay", Complete: false, Kind: recordingwire.RecordingMeeting,
+		Attendance: recordingwire.AttendanceParticipant,
+	}
+	for i, text := range texts {
+		u.Segments = append(u.Segments, kbwire.RecordingSegment{Start: float64(10 * i), End: float64(10*i + 9), Text: text})
+	}
+	return u
+}
+
+func candidateUpload(u recordingwire.RecordingUpload) materialalgo.Upload {
+	out := materialalgo.Upload{
+		Revision: u.Revision, StartedAt: u.StartedAt, Device: u.Device,
+		Kind: materialalgo.UploadKind(u.Kind), Title: u.Title, Language: u.Language,
+	}
+	for _, segment := range u.Segments {
+		out.Segments = append(out.Segments, materialalgo.Segment{
+			Start: segment.Start, End: segment.End, Text: segment.Text,
+		})
+	}
+	return out
+}
 
 // countingModel answers every minutes call with the same made-up minutes and counts the calls; during runs within one.
 type countingModel struct {
@@ -41,6 +79,23 @@ func (m *countingModel) CompleteJSON(context.Context, string, string, string, in
 // recordingWriters are the recording extension's writers over e's real store, reached the way the extension reaches it.
 func recordingWriters(tb testing.TB, e *kb.Engine, model summarywriter.ModelCompleter, clock func() time.Time) (*docwriter.Service, func(...summarywriter.Option) *summarywriter.Service) {
 	tb.Helper()
+	client := recordingBridge(tb, e)
+	return docwriter.New(client, docwriter.WithClock(clock)), func(opts ...summarywriter.Option) *summarywriter.Service {
+		return summarywriter.New(client, model, append(opts, summarywriter.WithClock(clock))...)
+	}
+}
+
+// recordingProgram makes both writers connected as the program connects them, anew at each call (a restart).
+func recordingProgram(tb testing.TB, e *kb.Engine, model summarywriter.ModelCompleter, clock func() time.Time) func(...summarywriter.Option) (*docwriter.Service, *summarywriter.Service) {
+	tb.Helper()
+	client := recordingBridge(tb, e)
+	return func(opts ...summarywriter.Option) (*docwriter.Service, *summarywriter.Service) {
+		return summarywriter.NewWithDocs(client, model, []docwriter.Option{docwriter.WithClock(clock)}, append(opts, summarywriter.WithClock(clock))...)
+	}
+}
+
+func recordingBridge(tb testing.TB, e *kb.Engine) *kbport.Client {
+	tb.Helper()
 	adapter := kbdocadapt.New(e)
 	ln, err := net.Listen("unix", filepath.Join(tb.TempDir(), "kb.sock"))
 	if err != nil {
@@ -55,9 +110,7 @@ func recordingWriters(tb testing.TB, e *kb.Engine, model summarywriter.ModelComp
 		tb.Fatal(err)
 	}
 	tb.Cleanup(func() { _ = client.Close(); _ = srv.Close() })
-	return docwriter.New(client, docwriter.WithClock(clock)), func(opts ...summarywriter.Option) *summarywriter.Service {
-		return summarywriter.New(client, model, append(opts, summarywriter.WithClock(clock))...)
-	}
+	return client
 }
 
 func phoneSends(tb testing.TB, d *docwriter.Service, revision int64, at time.Time, complete bool, lines ...string) docwriter.RecordingStatus {

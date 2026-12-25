@@ -6,6 +6,9 @@ import persona.core.contracts.Interaction
 import persona.core.contracts.Question
 import persona.core.contracts.api.ConnectionState
 import persona.core.designsystem.resolve
+import persona.core.domain.answer.answerInDisplayName
+import persona.core.domain.answer.firstQuestionPrompt
+import persona.core.domain.answer.parseReadOnlyQuestions
 
 @StringRes
 internal fun ongoingTitle(state: ConnectionState): Int = when (state) {
@@ -51,9 +54,22 @@ internal fun requestCopy(context: Context, ix: Interaction): Pair<String, String
         "elicitation" -> elicitationMessage(ix)?.let { context.getString(R.string.notify_body_elicitation, it) } ?: headline
         else -> headline
     }
-    val line = if (ix.kind == "elicitation") detail.lineSequence().first() else headline
-    return line to detail
+    val line = when (ix.kind) {
+        "elicitation" -> detail.lineSequence().first()
+        "question" -> firstQuestionPrompt(ix.questions) ?: headline
+        else -> headline
+    }
+    if (!ix.isTerminalOnly) return line to detail
+    val where = whereToAnswerLine(context, ix)
+    val finalDetail = if (detail.isBlank()) where else "$detail\n$where"
+    val finalLine = if (line.isBlank()) where else "$line · $where"
+    return finalLine to finalDetail
 }
+
+private fun whereToAnswerLine(context: Context, ix: Interaction): String =
+    ix.answerInDisplayName?.let { app -> context.getString(R.string.notify_answer_in_app, app) }
+        ?: if (ix.kind == "screen") context.getString(R.string.notify_terminal_only_hooks)
+        else context.getString(R.string.notify_terminal_only)
 
 private fun elicitationMessage(ix: Interaction): String? =
     listOf(ix.summary, ix.elicitation?.message).firstNotNullOfOrNull { it?.trim()?.takeIf(String::isNotEmpty) }
@@ -67,17 +83,20 @@ private const val QUESTION_OPTION_MAX = 20
 private val UNICODE_SPACE = Regex("[\\p{Z}\\u0009-\\u000D\\u0085]+")
 
 private fun questionBody(context: Context, questions: List<Question>): String {
+    val parsed = parseReadOnlyQuestions(questions)
+    if (parsed.isEmpty()) return ""
+    val first = parsed.first()
     val lines = mutableListOf<String>()
-    questions.first().question.trim().takeIf(String::isNotEmpty)?.let(lines::add)
+    first.question.trim().takeIf(String::isNotEmpty)?.let(lines::add)
     // A label's line break would break the notification's lines.
-    val labels = questions.first().options.map { it.label.split(UNICODE_SPACE).filter(String::isNotEmpty).joinToString(" ") }
+    val labels = first.options.map { it.label.split(UNICODE_SPACE).filter(String::isNotEmpty).joinToString(" ") }
         .filter(String::isNotEmpty)
     if (labels.isNotEmpty()) {
         val shown = labels.take(QUESTION_OPTIONS).joinToString(" / ") { clip(it, QUESTION_OPTION_MAX) }
         val rest = labels.size - QUESTION_OPTIONS
         lines += if (rest > 0) "$shown ${context.getString(R.string.notify_question_more_options, rest)}" else shown
     }
-    val rest = questions.size - 1
+    val rest = parsed.size - 1
     if (rest > 0) lines += context.resources.getQuantityString(R.plurals.notify_question_more, rest, rest)
     return lines.joinToString("\n")
 }

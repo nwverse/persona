@@ -10,7 +10,7 @@ import (
 )
 
 // goldenDir points at the legacy writers' prompt goldens (read-only reference).
-const goldenDir = "../../../internal/modules/recording/writers/testdata/prompts"
+const goldenDir = "testdata/prompts"
 
 func readGolden(t *testing.T, name string) string {
 	t.Helper()

@@ -16,9 +16,8 @@ import (
 
 // publishedAutoHandoffExtensions are the standard built-ins whose same-ID
 // packages are published on the official marketplace. Issue #41259 (Phase
-// U3-1) opts their compiled predecessors into the controlled unattended
-// built-in-to-market handoff. recording is intentionally absent: it has no
-// standalone official package yet.
+// U3-1) opted the first 14 in, and Wave C6 (#36339) adds recording now that
+// extensions/recording/ ships as a standalone official package.
 var publishedAutoHandoffExtensions = []string{
 	"briefing",
 	"cache-monitor",
@@ -30,6 +29,7 @@ var publishedAutoHandoffExtensions = []string{
 	"openai-speech",
 	"outbound-style",
 	"proposal-brief",
+	"recording",
 	"second-opinion",
 	"volc",
 	"web-publishing",
@@ -54,9 +54,9 @@ func registeredStandardManifest(t *testing.T, id string) (builtinext.StandardExt
 }
 
 // TestPublishedExtensionsOptInToAutoHandoff pins the composition-root policy
-// for every published standard extension and keeps recording opted out. A
-// build trimmed with persona_without_<id> omits the registration, so that case
-// is skipped rather than failed; the default build exercises all 14.
+// for every published standard extension. A build trimmed with
+// persona_without_<id> omits the registration, so that case is skipped rather
+// than failed; the default build exercises all 15.
 func TestPublishedExtensionsOptInToAutoHandoff(t *testing.T) {
 	for _, id := range publishedAutoHandoffExtensions {
 		t.Run(id, func(t *testing.T) {
@@ -71,15 +71,6 @@ func TestPublishedExtensionsOptInToAutoHandoff(t *testing.T) {
 				t.Fatalf("%s must keep the explicit owner-initiated handoff enabled", id)
 			}
 		})
-	}
-
-	if desc, _, ok := registeredStandardManifest(t, "recording"); ok {
-		if desc.AutoHandoff {
-			t.Fatal("recording must stay AutoHandoff: false until its standalone package is published")
-		}
-		if !desc.DisableBuiltinHandoff {
-			t.Fatal("recording must keep DisableBuiltinHandoff: true while the legacy writer remains")
-		}
 	}
 }
 

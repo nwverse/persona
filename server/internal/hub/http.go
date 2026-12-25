@@ -36,6 +36,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/hub/files/servemime"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/lookupload"
@@ -1062,7 +1063,7 @@ func (h *Hub) interruptSession(w http.ResponseWriter, r *http.Request, m *Machin
 		return
 	}
 	clientop.InterruptParams(p, sid, received)
-	r = h.sharing().CaptureHumanSubmission(r, "")
+	r = h.captureHumanSubmission(r, "")
 	out, ok := h.callNode(w, r, m, "session.interrupt", p, 90*time.Second, "", nil)
 	if !ok {
 		return
@@ -1228,7 +1229,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		return
 	}
 	if !handoff && !hasSubagent && replay == nil {
-		r = h.sharing().CaptureHumanSubmission(r, p.Prompt)
+		r = h.captureHumanSubmission(r, p.Prompt)
 	}
 	// Taken before the to-do handoff adds its own words and images: only the owner's own input counts.
 	firstInput := p.ResumeSessionID == "" && (strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0)
@@ -1784,6 +1785,7 @@ type client struct {
 	conn           *websocket.Conn
 	frameMu        sync.Mutex // held for each data frame writeWS writes (rejectClientHello: client_admission.go)
 	out            chan []byte
+	terminal       *socketflow.TerminalQueue
 	bootstrap      *socketBootstrap
 	mu             sync.Mutex
 	meter          *socketTraffic
@@ -2414,7 +2416,8 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	c.out = make(chan []byte, 512)
-	c.bootstrap = &socketBootstrap{batches: make(chan [][]byte, 2)}
+	c.terminal = socketflow.NewTerminalQueue(socketflow.DefaultTerminalFrames, socketflow.DefaultTerminalBytes, &h.traffic.flow)
+	c.bootstrap = socketflow.NewBootstrap(nil)
 	c.traffic = h.requestTrafficAttribution(r, who)
 	c.startSocketTraffic(strings.Contains(upgrade.Header().Get("Sec-WebSocket-Extensions"), "permessage-deflate"))
 	c.uiConnection = randomHex(24)
@@ -2461,6 +2464,9 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 		}
 		h.terminalDrop(c)
 		h.fullDrop(c)
+		if c.terminal != nil {
+			c.terminal.Close()
+		}
 		h.uiConnectionGone(c)
 		for _, manager := range c.extTerm.Managers() {
 			_ = h.notifyBus(manager, extwire.EventExtTerminalConnectionGone, h.uiPrincipal(c))
@@ -2513,7 +2519,7 @@ func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
 	}
 	h.sendPendingInteractions(c, false)
 	h.sendDesktops(c)
-	c.bootstrap.publish(c.out, true)
+	c.bootstrap.Publish(c.out, true)
 
 	for {
 		_, data, readErr := conn.Read(ctx)

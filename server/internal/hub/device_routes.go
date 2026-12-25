@@ -77,7 +77,7 @@ func (h *Hub) prefsViewWire(p NotifyPrefs) httpauth.DevicePrefsView {
 // the Live Activity signal runs only after the store write succeeds, as before.
 func (h *Hub) editDevicePrefs(ctx context.Context, id, actorID string, body json.RawMessage) (httpauth.DevicePrefsView, error) {
 	var bad error // the body's: 400; any other error is the store's
-	before, prefs, err := h.push.editPrefs(id, actorID, func(prefs *NotifyPrefs) error {
+	before, prefs, err := h.push.editPrefsContext(ctx, id, actorID, func(prefs *NotifyPrefs) error {
 		if bad = json.Unmarshal(body, prefs); bad == nil {
 			bad = prefs.Quiet.validate()
 		}

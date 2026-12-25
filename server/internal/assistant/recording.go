@@ -15,14 +15,11 @@ import (
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
-type recordingLayer = recordinghost.Layer
-
 func (s *Service) loadRecording() {
-	enabled := recordinghost.InBuild(s.moduleSwitch)
+	enabled := meetingbook.RecordingInBuild(s.moduleSwitch)
 	runtime, err := meetingbook.NewConfiguredRecordingRuntime(context.Background(), enabled, s.currentStore(), s.recordingPorts())
 	s.backgroundComponents.recordingRuntime = runtime
 	if err != nil {
@@ -30,14 +27,6 @@ func (s *Service) loadRecording() {
 			s.logf("recording: writer selection or same-directory verification failed; all business writes are closed: %v", err)
 		}
 		return
-	}
-	if !enabled || runtime.Selected() != meetingbook.WriterLegacy {
-		return
-	}
-	host := recordingHost{s: s, Port: meetingbook.NewPort(s.meetingSession, s.defaultRoomTools), Ports: runtime.Ports()}
-	if rec, ok := recordinghost.New(s.moduleSwitch, host, s.recOpts); ok {
-		s.rec = rec
-		runtime.BindLegacy(rec)
 	}
 }
 
@@ -54,7 +43,7 @@ func (s *Service) recordingModuleOn() bool {
 	if s.backgroundComponents.recordingRuntime != nil {
 		return s.backgroundComponents.recordingRuntime.Enabled()
 	}
-	return s.rec != nil
+	return false
 }
 
 func (s *Service) enterRecordingWriter(w http.ResponseWriter, r *http.Request) (func(), bool) {
@@ -70,21 +59,12 @@ func (s *Service) enterRecordingWriter(w http.ResponseWriter, r *http.Request) (
 	return release, true
 }
 
-func (s *Service) recordingWait(d time.Duration) {
-	if s.rec == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), d)
-	defer cancel()
-	if err := s.rec.Wait(ctx); err != nil {
-		s.logf("recording: background work still running at the end: %v", err)
-	}
-}
+func (s *Service) recordingWait(time.Duration) {}
 
 var recordingCapabilities = spacework.RecordingCapabilities
 
 func withRecording(caps []string, svc *Service) []string {
-	on := recordinghost.InBuild(moduleswitch.Set{})
+	on := meetingbook.RecordingInBuild(moduleswitch.Set{})
 	if svc != nil {
 		on = svc.recordingOn()
 	}
@@ -98,7 +78,7 @@ func (s *Service) recordingOn() bool {
 	if s.backgroundComponents.recordingRuntime != nil {
 		return s.backgroundComponents.recordingRuntime.Ready()
 	}
-	return s.rec != nil
+	return false
 }
 
 const (
@@ -124,15 +104,6 @@ func meetingSource(p map[string]any) bool {
 }
 
 func (s *Service) recordingAudioSocket(w http.ResponseWriter, r *http.Request) {
-	if s.rec != nil {
-		release, ok := s.enterRecordingWriter(w, r)
-		if !ok {
-			return
-		}
-		defer release()
-		s.rec.AudioSocket(w, r)
-		return
-	}
 	if runtime := s.RecordingRuntime(); runtime != nil && runtime.RoutesControlled() {
 		http.Error(w, "recording candidate unavailable", http.StatusServiceUnavailable)
 		return
@@ -140,15 +111,13 @@ func (s *Service) recordingAudioSocket(w http.ResponseWriter, r *http.Request) {
 	http.NotFound(w, r)
 }
 
-func (s *Service) RecordingCapture() recordinghost.Capture {
+func (s *Service) RecordingCapture() recordingwire.Capture {
 	if s == nil {
 		return nil
 	}
 	var capture recordingwire.Capture
 	if s.backgroundComponents.recordingRuntime != nil {
 		capture = s.backgroundComponents.recordingRuntime.Capture()
-	} else {
-		capture = recordinghost.CaptureOf(s.rec)
 	}
 	return meetingbook.ProjectCaptureWithBridge(capture, s.meetingSession, s.knowledge, s.runCtx, s.defaultRoomTools, s.transcriptionTarget, s.trans, s.writerLease.EnterAudioStream)
 }
@@ -184,12 +153,8 @@ func (s *Service) recordingPorts() *meetingbook.Ports {
 	}, ports)).WithRoomHost(s.moduleSwitch, s.lang, s.actionTodo, s.RecordingRuntime)
 }
 
-func (s *Service) RecordingBridge() any { return s.recordingPorts() }
-func (s *Service) finalPasses(ctx context.Context) {
-	if s.rec != nil {
-		s.rec.FinalPasses(ctx)
-	}
-}
+func (s *Service) RecordingBridge() any        { return s.recordingPorts() }
+func (s *Service) finalPasses(context.Context) {}
 
 func (s *Service) meetingSession() *meetingsessionapp.Service {
 	return meetingbook.LazyService(&s.backgroundComponents.meetingSession, meetingbook.NewDeps(
@@ -201,9 +166,6 @@ func (s *Service) meetingHooks() meetingbook.Hooks {
 	return meetingbook.NewHooks(s.recordingModuleOn, s.meetingSession)
 }
 func (s *Service) meetingRefuses(ctx context.Context, machine, session, name string, assistant bool) (proto.ToolResult, bool) {
-	if s.rec != nil {
-		return s.rec.MeetingRefuses(ctx, machine, session, name, assistant)
-	}
 	if !s.recordingModuleOn() {
 		return proto.ToolResult{}, false
 	}
@@ -217,9 +179,6 @@ func (s *Service) meetingRefuses(ctx context.Context, machine, session, name str
 	return meetingbook.MeetingTurnToolRefusal(running, err, name, s.lang(ctx))
 }
 func (s *Service) roomRefusesSend(ctx context.Context, machine, session, lang string) error {
-	if s.rec != nil {
-		return s.rec.RoomRefusesSend(ctx, machine, session, lang)
-	}
 	if !s.recordingModuleOn() || s.recordingOn() {
 		return nil
 	}
@@ -227,9 +186,6 @@ func (s *Service) roomRefusesSend(ctx context.Context, machine, session, lang st
 	return meetingbook.CandidateRoomSendError(ctx, rooms, s.recordingOn(), machine, session, s.appLang(ctx, lang))
 }
 func (s *Service) roomToolCall(ctx context.Context, recording, name string, args json.RawMessage) proto.ToolResult {
-	if s.rec != nil {
-		return s.rec.RoomToolCall(ctx, recording, name, args)
-	}
 	if !s.recordingModuleOn() {
 		return proto.TextResult("this meeting is not available now", true)
 	}
@@ -241,9 +197,6 @@ func (s *Service) roomToolCall(ctx context.Context, recording, name string, args
 }
 
 func (s *Service) meetingRoomTools() []proto.Tool {
-	if s.rec != nil {
-		return s.rec.RoomTools()
-	}
 	if !s.recordingModuleOn() {
 		return nil
 	}
@@ -251,9 +204,6 @@ func (s *Service) meetingRoomTools() []proto.Tool {
 }
 
 func (s *Service) meetingRoomToolNames() []string {
-	if s.rec != nil {
-		return s.rec.RoomToolNames()
-	}
 	if !s.recordingModuleOn() {
 		return nil
 	}

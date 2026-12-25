@@ -121,9 +121,6 @@ func (s *Service) transcriptionReadinessChanged() {
 	c.stale = true
 	c.wakeLocked()
 	c.mu.Unlock()
-	if s.rec != nil {
-		s.rec.TranscriptionChanged() // never under the registry's callback
-	}
 }
 
 // transcriptionReadinessReset: the transcribers changed (SetExtensions): no answer stands until one is probed.
@@ -148,9 +145,6 @@ func (s *Service) transcriptionSettingsChanged(ctx context.Context) {
 		c.resetLocked(choice)
 	}
 	c.mu.Unlock()
-	if s.rec != nil {
-		s.rec.TranscriptionJobsCheck(ctx)
-	}
 }
 
 // resetLocked drops the answer: none stands for choice until a probe publishes one (an older probe never does).

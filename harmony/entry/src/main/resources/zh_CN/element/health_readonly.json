@@ -1,0 +1,108 @@
+{
+  "string": [
+    {
+      "name": "health_history_records_title",
+      "value": "已保存的健康历史"
+    },
+    {
+      "name": "health_history_records_desc",
+      "value": "随时查看并导出已记录的饮水、蛋白质、力量训练与健康样本历史。"
+    },
+    {
+      "name": "health_history_tab_intake",
+      "value": "摄入记录"
+    },
+    {
+      "name": "health_history_tab_strength",
+      "value": "力量训练"
+    },
+    {
+      "name": "health_history_tab_samples",
+      "value": "健康样本"
+    },
+    {
+      "name": "health_history_empty_intake",
+      "value": "暂无摄入历史记录。"
+    },
+    {
+      "name": "health_history_empty_strength",
+      "value": "暂无力量训练历史记录。"
+    },
+    {
+      "name": "health_history_empty_samples",
+      "value": "暂无已归档的健康样本。"
+    },
+    {
+      "name": "health_history_export",
+      "value": "导出"
+    },
+    {
+      "name": "health_history_exporting",
+      "value": "正在导出…"
+    },
+    {
+      "name": "health_history_exported",
+      "value": "已导出 {name}"
+    },
+    {
+      "name": "health_history_export_failed",
+      "value": "未能导出健康历史。"
+    },
+    {
+      "name": "health_history_load_more",
+      "value": "加载更多"
+    },
+    {
+      "name": "health_history_loading_more",
+      "value": "正在加载…"
+    },
+    {
+      "name": "health_history_load_failed",
+      "value": "未能载入健康历史。"
+    },
+    {
+      "name": "health_history_unavailable",
+      "value": "健康历史暂时不可用。"
+    },
+    {
+      "name": "health_history_unsupported",
+      "value": "请先更新 Hub 以浏览永久健康历史。"
+    },
+    {
+      "name": "health_history_removed",
+      "value": "已移除"
+    },
+    {
+      "name": "health_history_warmup",
+      "value": "热身"
+    },
+    {
+      "name": "health_history_strength_set",
+      "value": "{weight} kg × {reps} 次"
+    },
+    {
+      "name": "health_route_tab_home",
+      "value": "健康"
+    },
+    {
+      "name": "health_route_tab_workspace",
+      "value": "报告与对话"
+    },
+    {
+      "name": "health_route_tab_history",
+      "value": "历史记录"
+    },
+    {
+      "name": "health_readonly_archived_title",
+      "value": "健康功能已停用"
+    },
+    {
+      "name": "health_readonly_archived_body",
+      "value": "即使健康扩展已停用或卸载，你已保存的历史记录仍可随时查看和导出。"
+    },
+    {
+      "name": "health_kit_sync_manage_settings",
+      "value": "在设备设置中管理华为健康同步"
+    }
+  ]
+}

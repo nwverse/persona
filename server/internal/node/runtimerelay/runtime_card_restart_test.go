@@ -37,8 +37,14 @@ type cardNode struct {
 		NodeEvent(machine, event string, raw json.RawMessage) bool
 	}
 
-	mu        sync.Mutex
-	withdrawn []string // the ids the node withdrew
+	mu             sync.Mutex
+	withdrawn      []string     // the ids the node withdrew
+	withdrawnTimes []cardCancel // the (id, created_at) pairs the node withdrew
+}
+
+type cardCancel struct {
+	ID        string    `json:"id"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // cardAsk is one interaction.create at the hub, which answers it when the test does.
@@ -123,12 +129,11 @@ func (c *cardNode) connectHub() {
 			manager.NodeEvent(cardMachine, event, params)
 		}
 		if event == "interaction.cancel" {
-			var p struct {
-				ID string `json:"id"`
-			}
+			var p cardCancel
 			_ = json.Unmarshal(params, &p)
 			c.mu.Lock()
 			c.withdrawn = append(c.withdrawn, p.ID)
+			c.withdrawnTimes = append(c.withdrawnTimes, p)
 			c.mu.Unlock()
 		}
 	}
@@ -148,6 +153,12 @@ func (c *cardNode) withdrew() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.withdrawn...)
+}
+
+func (c *cardNode) withdrewOccurrences() []cardCancel {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]cardCancel(nil), c.withdrawnTimes...)
 }
 
 func (c *cardNode) until(what string, ok func() bool) {
@@ -337,8 +348,8 @@ func TestRuntimeCardUnderAnOldIDWithDifferentFieldsIsAnother(t *testing.T) {
 	c.remembers(2)
 }
 
-// A cut-off request that is later settled locally by runtimeAsk without calling hooks.Authorize drops its kept time so
-// a subsequent request under the same id gets a fresh creation time.
+// A cut-off request that is later settled locally by runtimeAsk without calling hooks.Authorize withdraws the previous
+// hub occurrence and drops its kept time so a subsequent request under the same id gets a fresh creation time.
 func TestRuntimeCardLocalExitDropsKeptTime(t *testing.T) {
 	c := newCardNode(t)
 	c.start()
@@ -354,6 +365,11 @@ func TestRuntimeCardLocalExitDropsKeptTime(t *testing.T) {
 	if end := wait(t, "local dismissal", r.ask(local)); end.err != nil || !end.res.Dismiss {
 		t.Fatalf("local runtimeAsk = (%+v, %v), want Dismiss=true", end.res, end.err)
 	}
+	c.until("the first card to be withdrawn", func() bool {
+		return slices.ContainsFunc(c.withdrewOccurrences(), func(w cardCancel) bool {
+			return w.ID == first.ID && w.CreatedAt.Equal(first.CreatedAt)
+		})
+	})
 	c.remembers(0)
 	r.ask(base)
 	if next := wait(t, "the next card", c.asks); !next.CreatedAt.After(first.CreatedAt) {

@@ -468,6 +468,8 @@ extension SDKOperations {
         /// second), the launch's time to first draw and the resume time.
         nonisolated static func daily(_ p: MXMetricPayload) -> [String: Any] {
             var d: [String: Any] = ["days": p.timeStampEnd.timeIntervalSince(p.timeStampBegin) / 86_400]
+            // Already milliseconds a second: MetricKit's unit for it is "ms per s" (the header's "Dimensionless" only says
+            // it cannot be converted). Do not multiply by 1000.
             if let ratio = p.animationMetrics?.scrollHitchTimeRatio { d["scroll_hitch_ms_per_s"] = ratio.value }
             if let hangs = p.applicationResponsivenessMetrics?.histogrammedApplicationHangTime {
                 let b = buckets(hangs)

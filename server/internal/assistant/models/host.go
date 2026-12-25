@@ -107,8 +107,6 @@ type Host interface {
 	SavedLauncher(ctx context.Context) (string, bool)
 	// SecretRefs is Service.refs.
 	SecretRefs() LauncherSecrets
-	// SendOnPick is Service.sendOnPick.
-	SendOnPick(ctx context.Context, machine string, sid string, p map[string]any, pick ModelPick, lang i18n.Lang) error
 	// Settings is Service.modelSettings.
 	Settings(ctx context.Context) SettingsView
 	// SettleDelay is Service.settleDelay.

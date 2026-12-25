@@ -1077,7 +1077,9 @@ func (h *Manager) forgetLeaseGrant(machine, id string) {
 // refreshLeaseReadiness reads the registry's readiness again after a change, so the next lease round answers from
 // memory (best effort, bounded, on the control pool).
 func (ps *extensions) refreshLeaseReadiness(base context.Context) {
+	ps.mu.Lock()
 	reg := ps.reg
+	ps.mu.Unlock()
 	if reg == nil {
 		return
 	}
