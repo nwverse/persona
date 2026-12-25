@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -148,9 +149,31 @@ func (c *Component) LauncherRuntimeSource(ctx context.Context, machine, name str
 	return ""
 }
 
+type visitorStartKey struct{}
+
+// WithVisitorStart notes for VisitorStartLauncher which setting of the owner's a visitor's start is under: the launcher of
+// visitors' conversations (PurposeLarkxGuest) or of the Agents those start (PurposeLarkxGuestAgent).
+func WithVisitorStart(ctx context.Context, purpose string) context.Context {
+	return context.WithValue(ctx, visitorStartKey{}, purpose)
+}
+
+// launcherSetFor says whether the owner's own setting of purpose names launcher, first or as a fallback. Hiding one from
+// the pickers does not take that back; one that only a start names, or another setting, stays hidden.
+func (c *Component) launcherSetFor(ctx context.Context, purpose, launcher string) bool {
+	if purpose == "" || launcher == "" {
+		return false
+	}
+	r, err := c.ModelRecord(ctx, purpose)
+	return err == nil && (r.Binding.Provider == LauncherProvider(launcher) ||
+		slices.ContainsFunc(r.FallbackList(), func(b assistantwire.PurposeFallbackBinding) bool { return b.Provider == LauncherProvider(launcher) }))
+}
+
 // VisitorStartLauncher resolves the route and the node capabilities needed to keep a visitor start. For a runtime that
 // takes the id it is given it answers that runtime as the agent.
 func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, engine string, old, piStart, binding bool, announced func(capability string) bool) (string, string, bool) {
+	if purpose, _ := ctx.Value(visitorStartKey{}).(string); c.launcherSetFor(ctx, purpose, name) {
+		ctx = withAddedUnhidden(ctx, name)
+	}
 	if name == "pi" || name == "pi-web" {
 		if piStart && !old {
 			picker, known, err := c.PickerLaunchersKnown(ctx, machine, "")

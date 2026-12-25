@@ -179,3 +179,75 @@ func TestVisitorsOnRuntimesThatTakeAnID(t *testing.T) {
 		t.Error("started on a computer that does not hold the runtime to its id")
 	}
 }
+
+// The owner sets a launcher for visitors and hides it from the pickers: a visitor's conversation still runs on it, and so do
+// its Agents on theirs. A hidden launcher the owner did not set for that is refused as before, whoever names it.
+func TestVisitorsUseAHiddenLauncherOnlyWhereTheOwnerSetIt(t *testing.T) {
+	const conversations, agents = models.PurposeLarkxGuest, models.PurposeLarkxGuestAgent
+	kiro, opencode, hermes := assistantwire.ModelBinding{Provider: "launcher.kiro"}, assistantwire.ModelBinding{Provider: "launcher.opencode"}, assistantwire.ModelBinding{Provider: "launcher.hermes"}
+	named := func(launcher string) string {
+		return `{"machine":"server","cwd":"/home/u/work/a","prompt":"check"` + map[bool]string{true: `,"launcher":"` + launcher + `"`}[launcher != ""] + `}`
+	}
+	for _, c := range []struct {
+		name     string
+		settings map[string]models.ModelRecord
+		on       string // where the conversation runs ("" refused)
+		agent    string // what its Agent's start names
+		agentOn  string // where that runs ("" refused)
+	}{
+		{"Kiro for conversations", map[string]models.ModelRecord{conversations: {Binding: kiro}}, "kiro", "kiro", ""},
+		{"OpenCode for conversations", map[string]models.ModelRecord{conversations: {Binding: opencode}}, "opencode", "kiro", ""},
+		{"Hermes for their Agents", map[string]models.ModelRecord{conversations: {Binding: opencode}, agents: {Binding: hermes}}, "opencode", "", "hermes"},
+		{"another than the one for their Agents", map[string]models.ModelRecord{conversations: {Binding: opencode}, agents: {Binding: hermes}}, "opencode", "kiro", ""},
+		{"Kiro for the owner's Main chat alone", map[string]models.ModelRecord{"assistant": {Binding: kiro}}, "", "", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w, devices, _ := refusalWorld(t)
+			names := []string{"kiro", "opencode", "hermes"}
+			var allowed []proto.DiscoveredOptInEntry
+			w.hub.fleetTestHub.mu.Lock()
+			w.hub.launchers["server"] = slices.DeleteFunc(w.hub.launchers["server"], func(l proto.Launcher) bool { return slices.Contains(names, l.Name) })
+			for _, name := range names {
+				w.hub.launchers["server"] = append(w.hub.launchers["server"], proto.Launcher{Name: name, Source: name, Agent: name, Assistant: name != "hermes", PromptOptional: true})
+				allowed = append(allowed, proto.DiscoveredOptInEntry{Machine: "server", Launcher: name, Enabled: true})
+			}
+			w.hub.fleetTestHub.mu.Unlock()
+			must(t, w.db.PutSetting(t.Context(), "execution.discovered_opt_in", map[string]any{"initialized": true, "version": 1, "enabled": allowed}))
+			must(t, w.db.PutSetting(t.Context(), models.LaunchersHiddenKey, names))
+			for purpose, r := range c.settings {
+				r.Revision = 1
+				must(t, w.db.PutSetting(t.Context(), models.ModelRecordKey(purpose), r))
+			}
+			w.restart(w.db)
+			full := ""
+			w.hub.on(func(method, id string) {
+				if method == assistant.DeviceAssistantSend {
+					full = id
+				}
+			}, nil)
+			err := overBusWithDevices(w, piVisitorDevices{devices}).Call(t.Context(), assistantwire.MethodLarkxDMGuest, assistantwire.LarkxDMGuestTurn{RequestID: "req_hidden", MessageID: "om_1", ChatID: "oc_hidden",
+				SenderID: "ou_hidden", Question: "How is the project?", Mode: "auto", Review: "rules", FullSession: true, MaxAnswer: 500, IdleHours: 24, ExpiresAt: time.Now().Add(time.Hour)}, nil)
+			w.hub.settle()
+			if c.on == "" {
+				if err == nil || full != "" {
+					t.Fatalf("ran as %q: %v", full, err)
+				}
+				return
+			}
+			if err != nil || !strings.HasPrefix(full, c.on+"-") || w.keptStart(full) == "" {
+				t.Fatalf("not run on %s: %q, %v", c.on, full, err)
+			}
+			before := len(w.hub.agentStarts())
+			text, denied := w.on("visitor", full, true).Call("agent_start", named(c.agent))
+			w.hub.settle()
+			starts := w.hub.agentStarts()[before:]
+			if c.agentOn == "" {
+				if !denied || len(starts) != 0 {
+					t.Fatalf("a visitor's Agent runs on a launcher the owner hid: %v (%s)", starts, text)
+				}
+			} else if denied || len(starts) != 1 || starts[0]["launcher"] != c.agentOn || starts[0]["visitor_runtime"] != c.agentOn {
+				t.Fatalf("no Agent on %s: %v (%s)", c.agentOn, starts, text)
+			}
+		})
+	}
+}

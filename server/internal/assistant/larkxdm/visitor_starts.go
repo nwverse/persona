@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -286,7 +287,11 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 	}
 	launcher, _ := p["launcher"].(string)
 	kind, _ := p["agent_type"].(string)
-	agent, engine, ownID := runs(ctx, machine, launcher)
+	setting := models.PurposeLarkxGuestAgent
+	if method == assistantwire.DeviceAssistantSend {
+		setting = models.PurposeLarkxGuest
+	}
+	agent, engine, ownID := runs(models.WithVisitorStart(ctx, setting), machine, launcher)
 	host, _ := p["host"].(string)
 	own := host == "" && !ownID && proto.RuntimeTakesSessionID(agent) // the launcher's own runtime, wherever others start
 	if method != assistantwire.DeviceAssistantSend && proto.RuntimeEngine(cmp.Or(host, engine)) && !own {
