@@ -274,6 +274,68 @@ func TestReconcileBindsBeforeArming(t *testing.T) {
 	}
 }
 
+// TestProofRestampPreservesBindingSortKey guards the authorization CAS: the
+// proof update must keep the "b/" sort index so reconcileCollections still
+// discovers the binding and does not disarm its task as an unknown tenure.
+func TestProofRestampPreservesBindingSortKey(t *testing.T) {
+	ctx := t.Context()
+	s, port, _, _ := reconcileFixture(t, okrwire.CycleStatusActive)
+	if err := s.reconcileCollections(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key := collectionKey("direction", "term")
+	record, err := s.get(ctx, okrStateCollection, key)
+	if err != nil || record == nil {
+		t.Fatalf("binding missing before proof restamp: %v", err)
+	}
+	binding, err := okrDecode[collectionBinding](record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := port.Inspect(ctx, key)
+	if err != nil || !before.Enabled {
+		t.Fatalf("task should be armed before restamp: %+v err=%v", before, err)
+	}
+
+	// Production re-authorization re-stamps the proof through the CAS path.
+	view, err := s.activeCollectionCycle(ctx, binding.Direction, binding.Tenure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.stampCollectionProof(ctx, binding, view); err != nil {
+		t.Fatalf("stamp proof: %v", err)
+	}
+
+	records, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc,
+		[]byte("b/"), okrPrefixEnd([]byte("b/")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for i := range records {
+		if string(records[i].Key) == string(okrKey(key)) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("proof update moved binding out of the b/ scan range: %d records", len(records))
+	}
+
+	if err := s.reconcileCollections(ctx); err != nil {
+		t.Fatalf("sweep after proof restamp failed: %v", err)
+	}
+	after, err := port.Inspect(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !after.Enabled {
+		t.Fatalf("reconcile disabled the armed task after proof restamp: %+v", after)
+	}
+	if after.TaskID != before.TaskID || after.Generation != before.Generation {
+		t.Fatalf("task identity changed: before=%+v after=%+v", before, after)
+	}
+}
+
 func TestReconcileDoesNotArmWithoutGrant(t *testing.T) {
 	ctx := t.Context()
 	s, port, _, b := reconcileFixture(t, okrwire.CycleStatusActive)

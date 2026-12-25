@@ -134,11 +134,11 @@ type orcaBridgeLocal struct {
 	runtime *RuntimeHost
 }
 
-func (local orcaBridgeLocal) NoteChat(orca, agent, provider, title string, tree orcahost.Worktree, updated int64, now time.Time) (string, string, int64) {
-	entry := local.note(orcaBookEntry{Orca: orca, Agent: agent, Provider: provider, Title: title, Cwd: tree.Path, Space: tree.WorktreeID,
-		Branch: tree.Branch, Parent: orcaParent(tree.WorktreeID, tree.ParentWorktreeID), Updated: updated}, now)
-	return entry.Persona, entry.Title, entry.Updated
+func (local orcaBridgeLocal) NoteChat(entry orcawire.BookEntry, now time.Time) orcawire.BookEntry {
+	return local.note(entry, now)
 }
+
+func (local orcaBridgeLocal) NameChat(orca, name string) { local.Book.Name(orca, name) }
 
 func (local orcaBridgeLocal) AppendClosed(rows []*orcawire.SessionRow, open map[string]bool, taken map[string]string, closed map[string]bool, now time.Time) []*orcawire.SessionRow {
 	for _, entry := range local.closed(open, taken, now) {
@@ -167,7 +167,7 @@ func (local orcaBridgeLocal) Watched(session string) bool {
 	return local.runtime.reg.isWatched(session)
 }
 func (orcaBridgeLocal) Preview(text string) string                    { return bridgePreview(text) }
-func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orcaImages(images) }
+func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orca.Images(images) }
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
 	return toolSummary(name, input)
 }
@@ -184,12 +184,6 @@ func (orcaBridgeLocal) StartID(requested string) string {
 
 // orcaClosedRow is the row of a chat closed in Orca, from the book; the typed builder lives in the orca package.
 func orcaClosedRow(e orcaBookEntry) *orcawire.SessionRow { return orca.ClosedRow(e) }
-
-// orcaImageKeep is how long an image written for Orca stays.
-const orcaImageKeep = orca.ImageKeep
-
-// orcaImages writes the phone's images out as files for Orca; the implementation lives in the orca package.
-func orcaImages(images []proto.Image) ([]string, error) { return orca.Images(images) }
 
 func (n *Node) handleAgentBot(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	return orcahost.HandleAgentBot(ctx, method, raw, orcaClient)

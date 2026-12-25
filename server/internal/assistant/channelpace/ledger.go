@@ -50,6 +50,7 @@ type Ledger struct {
 	// lastEnded: channel -> its latest ask that ended without being answered there.
 	lastEnded map[string]EndedAsk
 	connected bool
+	requests  requestMarks
 }
 
 // SetAnswering marks run id as sending its answer, or clears that mark.

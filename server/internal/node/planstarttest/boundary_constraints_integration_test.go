@@ -388,3 +388,124 @@ func TestNodeOrdinaryForkAndStateReloadPreserveBoundaryConstraints(t *testing.T)
 		t.Fatalf("aside fork dropped no_git_push_merge: %+v", asideState.BoundaryConstraints)
 	}
 }
+
+func TestNodeFileTransferUploadEnforcesBoundaryConstraintsSymlinkEscape(t *testing.T) {
+	const sid = "55555555-5555-4555-8555-555555555555"
+
+	stateRaw, err := json.Marshal(map[string]any{
+		"launcher":   "claude",
+		"started_at": time.Now().UTC(),
+		"boundary_constraints": proto.BoundaryConstraints{
+			WritableRoots: []string{"~/work/repo/docs"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newDocInterceptHarness(t, map[string]json.RawMessage{sid: stateRaw})
+	repo := h.workCwd
+	docs := filepath.Join(repo, "docs")
+	outside := filepath.Join(h.home, "outside")
+	for _, d := range []string{docs, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkDir := filepath.Join(docs, "link")
+	if err := os.Symlink(outside, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	danglingLink := filepath.Join(docs, "dangling")
+	if err := os.Symlink(filepath.Join(outside, "notyet"), danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	bc := proto.BoundaryConstraints{WritableRoots: []string{docs}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Symlink parent escape, nested missing directory behind symlink, symlink-as-dir, and dangling symlink must all be refused.
+	for _, tc := range []struct {
+		name   string
+		params map[string]any
+	}{
+		{"symlink parent with explicit bc", map[string]any{
+			"dest": proto.UploadDestPath, "path": filepath.Join(linkDir, "out.txt"), "name": "out.txt",
+			"size": 3, "make_dirs": true, "boundary_constraints": bc, "cwd": repo,
+		}},
+		{"symlink parent with session_id only", map[string]any{
+			"dest": proto.UploadDestPath, "path": filepath.Join(linkDir, "out2.txt"), "name": "out2.txt",
+			"size": 3, "make_dirs": true, "session_id": sid,
+		}},
+		{"nested missing dir behind symlink", map[string]any{
+			"dest": proto.UploadDestPath, "path": filepath.Join(linkDir, "newsub", "out.txt"), "name": "out.txt",
+			"size": 3, "make_dirs": true, "boundary_constraints": bc, "cwd": repo,
+		}},
+		{"symlink directory target", map[string]any{
+			"dest": proto.UploadDestPath, "path": linkDir, "name": "out.txt",
+			"size": 3, "make_dirs": true, "boundary_constraints": bc, "cwd": repo,
+		}},
+		{"dangling symlink parent", map[string]any{
+			"dest": proto.UploadDestPath, "path": filepath.Join(danglingLink, "out.txt"), "name": "out.txt",
+			"size": 3, "make_dirs": true, "boundary_constraints": bc, "cwd": repo,
+		}},
+		{"relative writable_root blocks symlink escape", map[string]any{
+			"dest": proto.UploadDestPath, "path": filepath.Join(linkDir, "rel.txt"), "name": "rel.txt",
+			"size": 3, "make_dirs": true, "boundary_constraints": proto.BoundaryConstraints{WritableRoots: []string{"docs"}}, "cwd": repo,
+		}},
+		{"no_file_writes denies even in-root transfer", map[string]any{
+			"dest": proto.UploadDestPath, "path": filepath.Join(docs, "blocked.txt"), "name": "blocked.txt",
+			"size": 3, "make_dirs": true, "boundary_constraints": proto.BoundaryConstraints{NoFileWrites: true}, "cwd": repo,
+		}},
+	} {
+		var begin map[string]any
+		if err := h.peer.Call(ctx, "file.upload.begin", tc.params, &begin); err == nil {
+			if id, _ := begin["upload_id"].(string); id != "" {
+				_ = h.peer.Call(ctx, "file.upload.abort", map[string]any{"upload_id": id}, nil)
+			}
+			t.Fatalf("%s: file.upload.begin unexpectedly succeeded: %+v", tc.name, begin)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(outside, "newsub")); !os.IsNotExist(err) {
+		t.Fatalf("symlink escape created directory outside writable_roots: %v", err)
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("outside directory must remain empty after denied transfers, got %v (%v)", entries, err)
+	}
+
+	// 2. Legitimate in-root transfer succeeds (both absolute root and relative root with cwd) and echoes boundary_constraints=true.
+	for _, tc := range []struct {
+		name string
+		root string
+		dest string
+	}{
+		{"absolute root", docs, filepath.Join(docs, "ok.txt")},
+		{"relative root with cwd", "docs", filepath.Join(docs, "sub", "rel-ok.txt")},
+	} {
+		var begin struct {
+			UploadID            string `json:"upload_id"`
+			BoundaryConstraints bool   `json:"boundary_constraints"`
+		}
+		if err := h.peer.Call(ctx, "file.upload.begin", map[string]any{
+			"dest": proto.UploadDestPath, "path": tc.dest, "name": filepath.Base(tc.dest),
+			"size": 5, "make_dirs": true, "cwd": repo,
+			"boundary_constraints": proto.BoundaryConstraints{WritableRoots: []string{tc.root}},
+		}, &begin); err != nil {
+			t.Fatalf("%s: legitimate file.upload.begin failed: %v", tc.name, err)
+		}
+		if !begin.BoundaryConstraints {
+			t.Fatalf("%s: file.upload.begin did not echo boundary_constraints=true", tc.name)
+		}
+		if err := h.peer.Call(ctx, "file.upload.chunk", map[string]any{"upload_id": begin.UploadID, "offset": 0, "data": []byte("hello")}, nil); err != nil {
+			t.Fatalf("%s: file.upload.chunk failed: %v", tc.name, err)
+		}
+		var out proto.UploadedFile
+		if err := h.peer.Call(ctx, "file.upload.end", map[string]any{"upload_id": begin.UploadID}, &out); err != nil {
+			t.Fatalf("%s: file.upload.end failed: %v", tc.name, err)
+		}
+		got, err := os.ReadFile(tc.dest)
+		if err != nil || string(got) != "hello" {
+			t.Fatalf("%s: expected %q at %s, got %q (%v)", tc.name, "hello", tc.dest, got, err)
+		}
+	}
+}
