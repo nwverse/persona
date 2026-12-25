@@ -25,6 +25,8 @@
     "GET /api/v1/modules/task-workspace/okr/directions/{id}",
     "POST /api/v1/modules/task-workspace/okr/directions/{id}/cycles",
     "PUT /api/v1/modules/task-workspace/okr/directions/{id}/controls",
+    "POST /api/v1/modules/task-workspace/okr/directions/{id}/collection/authorize",
+    "POST /api/v1/modules/task-workspace/okr/directions/{id}/collection/run",
     "POST /api/v1/modules/task-workspace/okr/directions/{id}/observations",
     "POST /api/v1/modules/task-workspace/okr/directions/{id}/artifacts",
     "GET /api/v1/modules/task-workspace/okr/directions/{id}/history",

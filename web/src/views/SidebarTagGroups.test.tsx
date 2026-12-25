@@ -1310,6 +1310,113 @@ describe.each([false, true])("Sidebar conversation groups (#25940, derived=%s)",
       expectGreyed(say("conversation-groups.hold_pinned"));
       expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
     });
+
+    // The structural pinned reason must not replace a hold that applies to every row (#41146 review P2, #39427).
+    it("9. a pinned chat in a restored snapshot keeps the loading hold ahead of the pinned guidance", async () => {
+      assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
+      setPairedToken("fixture"); // a signed-out browser keeps no copy
+      reset();
+      writeAssistantSnapshot("", "assistant", assistantBody);
+      const release = hold(reads);
+      const load = refreshAssistant();
+      await showSidebar(undefined, true);
+
+      // The snapshot is display-only: no live profile, so the menu explains the not-loaded groups rather than
+      // telling the user to unpin when no Unpin action is available offline.
+      await openMenu("c-plan");
+      expectGreyed(say("conversation-groups.hold_loading"));
+      expect(document.body.textContent).not.toContain(say("conversation-groups.hold_pinned"));
+      // The pinned row is structurally outside every tag group even while the global loading hold is shown: a tagged
+      // pinned chat must not offer a greyed Remove from group item under that hold either.
+      expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
+
+      // Once the real profile loads, the same pinned chat returns to the pinned guidance.
+      await release();
+      await act(async () => { await load; });
+      await flush();
+      await openMenu("c-plan");
+      expectGreyed(say("conversation-groups.hold_pinned"));
+    });
+
+    it("10. a pinned chat keeps the stale-scope hold after the login scope moves on", async () => {
+      assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
+      await renderSidebar(undefined, true);
+      await openMenu("c-plan");
+      expectGreyed(say("conversation-groups.hold_pinned"));
+
+      // The open menu was bound to the old credential scope; re-pairing retires that scope while the menu stays open.
+      act(() => setPairedToken(getToken()));
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+      expectGreyed(say("conversation-groups.hold_changed"));
+      expect(document.body.textContent).not.toContain(say("conversation-groups.hold_pinned"));
+      // The stale-scope hold replaces only the explanation; the pinned row still belongs to no tag group.
+      expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
+    });
+
+    it("11. a pinned chat on a live, current profile shows the pinned hold", async () => {
+      assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
+      await renderSidebar(undefined, true);
+      await openMenu("c-plan");
+      expectGreyed(say("conversation-groups.hold_pinned"));
+      expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
+      expect(writes).toEqual([]);
+    });
+
+    // Re-pairing retires the open menu's scope while the new login still has no live profile: both global holds apply.
+    it("12. a stale scope outranks the loading hold when both are present (#41178 follow-up)", async () => {
+      assistantBody.pinned_conversations = [{ conversation_id: "c-plan", machine_id: "hub" }];
+      await renderSidebar(undefined, true);
+      await openMenu("c-plan");
+      expectGreyed(say("conversation-groups.hold_pinned"));
+
+      const release = hold(reads);
+      act(() => setPairedToken(getToken()));
+      const load = refreshAssistant();
+      await showSidebar(undefined, true);
+
+      // scopeCurrent is false and groupHold is loading at once; the scope-first order must show changed.
+      const menuText = () => [...document.querySelectorAll('[role="menu"]')].map((m) => m.textContent ?? "").join("");
+      expectGreyed(say("conversation-groups.hold_changed"));
+      expect(menuText()).not.toContain(say("conversation-groups.hold_loading"));
+      expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
+
+      await release();
+      await act(async () => { await load; });
+      await flush();
+      await openMenu("c-plan");
+      expectGreyed(say("conversation-groups.hold_pinned"));
+    });
+
+    it.runIf(!derived)("13. a tagged scheduled task chat keeps the changed-scope hold without Remove from group", async () => {
+      assistantBody.conversations.push(conv("c-task", "Morning reminder", { origin: "task", tags: ["planning"] }));
+      await renderSidebar({ name: "persona", sid: "c-task" }, true);
+      await openMenu("c-task");
+      expectGreyed(say("conversation-groups.hold_task"));
+      expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
+
+      act(() => setPairedToken(getToken()));
+      await act(async () => { await refreshAssistant(); });
+      await flush();
+      expectGreyed(say("conversation-groups.hold_changed"));
+      expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
+    });
+
+    it.runIf(!derived)("14. a tagged scheduled task chat in a restored snapshot keeps the loading hold without Remove from group", async () => {
+      assistantBody.conversations.push(conv("c-task", "Morning reminder", { origin: "task", tags: ["planning"] }));
+      setPairedToken("fixture");
+      reset();
+      writeAssistantSnapshot("", "assistant", assistantBody);
+      const release = hold(reads);
+      const load = refreshAssistant();
+      await showSidebar({ name: "persona", sid: "c-task" }, true);
+      await openMenu("c-task");
+      expectGreyed(say("conversation-groups.hold_loading"));
+      expect(menuItem(t("conversation-groups.remove_from_group"))).toBeUndefined();
+      await release();
+      await act(async () => { await load; });
+      await flush();
+    });
   });
 
   describe("a chat dragged into, between and out of groups (#39557)", () => {

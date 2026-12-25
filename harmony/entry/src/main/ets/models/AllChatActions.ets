@@ -20,7 +20,8 @@ import {
   isConversationPinned,
   isDirectionLeader,
   mapConversationPinErrorCode,
-  removeConversationFromSidebarConfig
+  removeConversationFromSidebarConfig,
+  restoreConversationToSidebarConfig
 } from '../core/ConversationPins.ts';
 import { generateClientUuidV4 } from '../core/PinnedProgressModel.ts';
 
@@ -46,7 +47,7 @@ export class ChatDirection {
   constructor(id: string,name: string) { this.id=id; this.name=name; }
 }
 
-class FilingUndo {
+export class FilingUndo {
   target: ChatActionTarget;
   previous: string | null;
   kind: string;
@@ -55,6 +56,19 @@ class FilingUndo {
   constructor(target: ChatActionTarget,previous: string | null) {
     this.target=target; this.previous=previous; this.kind='move'; this.archivedRow=undefined; this.sidebar='';
   }
+}
+
+/** Result of one undo attempt. `current` is false when a newer mutation superseded its acknowledgement. */
+export class UndoOutcome {
+  readonly succeeded: boolean;
+  readonly current: boolean;
+  constructor(succeeded: boolean,current: boolean) {
+    this.succeeded=succeeded; this.current=current;
+  }
+}
+
+class WriteGate {
+  current: boolean = false;
 }
 
 // The Hub owns each write. A held gesture or late response cannot act on another manager's rows.
@@ -73,6 +87,7 @@ export class AllChatActions {
   private treeInput: string = '';
   private missingRoutes: boolean = false;
   private readRevision: number = 0;
+  private mutationEpoch: number = 0;
   private externalDirectionIds: Set<string> = new Set();
   @Trace private filedBySession: Map<string, string> = new Map();
 
@@ -240,9 +255,11 @@ export class AllChatActions {
   }
 
   private async write(target: ChatActionTarget,path: string,method: string,body: Record<string,Object>,admit: () => boolean,
-    acknowledge: (response: Record<string,Object>) => void,
-    dispatch?: (admitCheck: () => boolean) => Promise<Record<string,Object>>): Promise<boolean> {
+    acknowledge: (response: Record<string,Object>,epoch: number) => void,
+    dispatch?: (admitCheck: () => boolean) => Promise<Record<string,Object>>,
+    gate?: WriteGate): Promise<boolean> {
     if (!this.permitted(target,path) || !admit()) return false;
+    const epoch = ++this.mutationEpoch;
     this.pending=[...this.pending,target.key]; this.clearNotice();
     const manager = this.targetManager(target);
     const headers: Record<string, string> | undefined = manager ? { 'X-Persona-Manager': manager } : undefined;
@@ -253,13 +270,15 @@ export class AllChatActions {
         ? await dispatch(admitCheck)
         : await target.client.repo().call(path, method, body, '', admitCheck, false, undefined, false, undefined, headers);
       if (this.current(target)) {
-        acknowledge(result);
+        if (gate) gate.current = epoch === this.mutationEpoch;
+        acknowledge(result, epoch);
         return true;
       }
       if (target.client.connected && target.client.owns(target.generation,target.scope)) target.client.refresh().catch(() => {});
       return false;
     } catch (problem) {
-      if (this.current(target)) {
+      if (this.current(target) && (!gate || epoch === this.mutationEpoch)) {
+        if (gate) gate.current = true;
         const error=problem as Error, data=error as Object as Record<string,Object>;
         const code=typeof data['code']==='string' ? String(data['code']) : error.message;
         const status=typeof data['status']==='number' ? Number(data['status']) : 0;
@@ -281,11 +300,12 @@ export class AllChatActions {
     } finally { if (this.current(target)) this.pending=this.pending.filter((key:string) => key!==target.key); }
   }
 
-  async archive(target: ChatActionTarget): Promise<void> {
+  async archive(target: ChatActionTarget): Promise<FilingUndo | undefined> {
     const path='/api/v1/assistant/conversations/'+encodeURIComponent(target.session)+'/archive';
-    if (!this.canChangeChat(target) || !this.permitted(target,path)) return;
+    if (!this.canChangeChat(target) || !this.permitted(target,path)) return undefined;
     this.hidden=[...this.hidden,target.key];
     let archivedOk=false;
+    const created: FilingUndo[] = [];
     target.client.setConversationArchived?.(target.machine,target.session,true);
     try {
       await this.write(target,path,'POST',{},() => this.canChangeChat(target),(_result:Record<string,Object>) => {
@@ -298,11 +318,13 @@ export class AllChatActions {
         const entry=new FilingUndo(target,null);
         entry.kind='archive'; entry.archivedRow=archivedRow; entry.sidebar=sidebar;
         this.undo=entry;
+        created.push(entry);
         target.client.refresh().catch(() => {});
       });
       if (!archivedOk && this.current(target)) {
         target.client.setConversationArchived?.(target.machine,target.session,false);
       }
+      return created[0];
     } finally { if (this.current(target)) this.hidden=this.hidden.filter((key:string) => key!==target.key); }
   }
 
@@ -403,19 +425,20 @@ export class AllChatActions {
     });
   }
 
-  private async undoArchive(undo: FilingUndo): Promise<boolean> {
+  private async undoArchive(undo: FilingUndo): Promise<UndoOutcome> {
     const target=undo.target;
     const path='/api/v1/assistant/conversations/'+encodeURIComponent(target.session)+'/unarchive';
     if (!this.current(target)) {
       if (this.undo===undo) this.undo=undefined;
-      return false;
+      return new UndoOutcome(false,false);
     }
     if (target.client.operationBlocked(path)) {
       if (this.undo===undo) this.undo=undefined;
       this.notice='pending_action'; this.failure=true;
-      return false;
+      return new UndoOutcome(false,true);
     }
     const admit=(): boolean => this.current(target) && !target.client.operationBlocked(path);
+    const gate=new WriteGate();
     const ok=await this.write(target,path,'POST',{},admit,(_result:Record<string,Object>) => {
       const row=undo.archivedRow;
       if (row && !target.client.conversations.some((item:ResourceRow) => this.same(target,item))) {
@@ -426,22 +449,38 @@ export class AllChatActions {
         restored.session=row.session || row.id;
         target.client.conversations=target.client.conversations.concat([restored]);
       }
-      if (undo.sidebar) target.client.sidebarConfig=undo.sidebar;
+      // Restore only this conversation's sidebar membership from its pre-archive snapshot, so a
+      // stale acknowledgement can never bring back a conversation a newer archive removed.
+      target.client.sidebarConfig=JSON.stringify(restoreConversationToSidebarConfig(
+        Wire.parse(target.client.sidebarConfig),
+        Wire.parse(undo.sidebar || target.client.sidebarConfig),
+        target.session));
       target.client.setConversationArchived?.(target.machine,target.session,false);
-      this.notice='unarchived_toast';
-      if (this.undo===undo) this.undo=undefined;
+      // A newer mutation owns the notice, failure and undo state; a stale acknowledgement must not clobber them.
+      if (gate.current) {
+        this.notice='unarchived_toast';
+        if (this.undo===undo) this.undo=undefined;
+      }
       target.client.refresh().catch(() => {});
-    });
+    },undefined,gate);
     if (!ok && this.undo===undo) this.undo=undefined;
-    return ok;
+    return new UndoOutcome(ok,gate.current);
+  }
+
+  /** Runs the exact captured undo entry only while it is still the current one. */
+  async undoEntry(entry: FilingUndo | undefined): Promise<UndoOutcome> {
+    if (!entry || this.undo!==entry) return new UndoOutcome(false,false);
+    if (entry.kind==='archive') return await this.undoArchive(entry);
+    await this.file(entry.target,undefined,true);
+    const undone=!this.failure && this.notice==='phone_chat_move_undone';
+    return new UndoOutcome(undone,undone);
   }
 
   async undoMove(): Promise<boolean> {
     const entry=this.undo;
     if (!entry) return false;
-    if (entry.kind==='archive') return await this.undoArchive(entry);
-    await this.file(entry.target,undefined,true);
-    return !this.failure && this.notice==='phone_chat_move_undone';
+    const outcome=await this.undoEntry(entry);
+    return outcome.succeeded;
   }
 }
 

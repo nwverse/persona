@@ -453,7 +453,7 @@ test('Wave43D Area 3: Blocked claude_bg archive/delete (#26069), optimistic arch
   assert.match(archivedSheetSrc, /setConversationArchived\?\.\(row\.machine,\s*id,\s*true\)/);
   const autoSheetSrc = readEts('components/AutoConversationsSheet.ets');
   assert.match(autoSheetSrc, /await this\.actions\.archive\(this\.targetOf\(row\)\)/);
-  assert.match(autoSheetSrc, /this\.actions\.undoMove\(\)/);
+  assert.match(autoSheetSrc, /this\.actions\.undoEntry\(undoEntry\)/);
   assert.doesNotMatch(autoSheetSrc, /owner\.repo\(\)\.call\(/);
   assert.doesNotMatch(autoSheetSrc, /setConversationArchived/);
   const allActionsSrc = readEts('models/AllChatActions.ets');

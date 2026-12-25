@@ -203,6 +203,25 @@ describe("the plan's pill in the dock (#5156)", () => {
     expect(flyout()!.querySelectorAll("[data-plan-step-jump]")).toHaveLength(0);
   });
 
+  it("keeps the chip in the visible thinking block when work steps are hidden", async () => {
+    placementState.set(workStepsHiddenPlacements());
+    transcript.items = [
+      ...items,
+      { id: "th#0", seq: 5, role: "assistant", kind: "thinking", text: "Reviewing the plan before the edits." },
+    ];
+    act(() => root.render(<ChatView mid="m" sid="s" onToggleSidebar={() => {}} />));
+    await flush();
+
+    // SegmentView still draws PlanChip through thinkingProps, so the pill's planId jump has a real target.
+    expect(host.querySelector("[data-plan-chip]")).not.toBeNull();
+
+    await act(async () => pill()!.click());
+    const rows = [...flyout()!.querySelectorAll("[data-todo]")];
+    // The derived call anchors have no mounted work rows, so they stay static; the chip itself remains reachable.
+    expect(rows.map((row) => row.tagName)).toEqual(["DIV", "DIV", "DIV"]);
+    expect(flyout()!.querySelectorAll("[data-plan-step-jump]")).toHaveLength(0);
+  });
+
   it("pinned, Esc closes the flyout and does not stop the running turn", async () => {
     act(() => root.render(<ChatView mid="m" sid="s" onToggleSidebar={() => {}} />));
     await flush();

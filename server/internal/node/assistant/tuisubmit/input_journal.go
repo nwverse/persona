@@ -279,8 +279,10 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 		if in.Status == "" {
 			verdicts[i].read, verdicts[i].cancelled, verdicts[i].queued = in.inspect()
 		}
-		if (in.Status == tuiInputRead || verdicts[i].read != "") && in.Sent.After(lastRead) {
-			lastRead = in.Sent
+		if in.Status == tuiInputRead || verdicts[i].read != "" {
+			if sent := in.readSent(); sent.After(lastRead) {
+				lastRead = sent
+			}
 		}
 	}
 	// A message never goes in after a newer one that was read.
@@ -385,6 +387,20 @@ func (in tuiPendingInput) inspect() (read string, cancelled, queued bool) {
 		}
 	}
 	return read, cancelled, queued
+}
+
+// readSent is when the newest attempt of the read in that has a model input row was sent. It is the last send when the
+// transcript no longer tells.
+func (in tuiPendingInput) readSent() time.Time {
+	if len(in.Earlier) == 0 {
+		return in.Sent
+	}
+	for _, attempt := range slices.Insert(slices.Clone(in.Earlier), 0, in) { // newest first
+		if read, _, _ := attempt.inspectAttempt(); read != "" {
+			return attempt.Sent
+		}
+	}
+	return in.Sent
 }
 
 type inputEvidence struct {

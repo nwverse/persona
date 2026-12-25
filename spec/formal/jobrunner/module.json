@@ -71,7 +71,18 @@
       "invariant": "ProbeRetried",
       "target": {
         "j1State": "pending_future",
-        "j1End": "none"
+        "j1End": "none",
+        "j1Retried": true
+      }
+    },
+    {
+      "name": "RetriedDue",
+      "cfg": "cfg/probe_RetriedDue.cfg",
+      "invariant": "ProbeRetriedDue",
+      "target": {
+        "j1State": "pending_due",
+        "j1End": "none",
+        "j1Retried": true
       }
     },
     {
@@ -154,10 +165,17 @@
       "old": "  /\\ SetJState(j, \"unknown\")  (* lease expiry freezes unknown *)",
       "new": "  /\\ SetJState(j, \"pending_due\")  (* lease expiry freezes unknown *)",
       "target": "I6_LeaseExpiryNoReplay"
+    },
+    {
+      "id": "M7_retry_keeps_slot",
+      "old": "  /\\ SetJSlot(j, FALSE)  (* release slot on retry *)",
+      "new": "  /\\ SetJSlot(j, TRUE)  (* release slot on retry *)",
+      "target": "I2_UniqueLease"
     }
   ],
   "traces": [
     "traces/ack_and_stale_outcome.jsonl",
+    "traces/retry_immediate_due_and_ack.jsonl",
     "traces/retry_due_and_ack.jsonl",
     "traces/dead_letter_and_stale_outcome.jsonl",
     "traces/lease_expiry_no_replay.jsonl",
