@@ -268,11 +268,9 @@ func (n *Node) sendText(ctx context.Context, pane, text string) error {
 	return h.SendText(ctx, ref, text)
 }
 
-// endingKeys are the keys that only stop, leave or empty something: a lent copy that is closed still takes them.
-var endingKeys = []string{"esc", "escape", "ctrl+c", "ctrl+d", "ctrl+u", "backspace"}
-
 func (n *Node) sendKeys(ctx context.Context, pane string, keys ...string) error {
-	if slices.ContainsFunc(keys, func(key string) bool { return !slices.Contains(endingKeys, key) }) {
+	ending := []string{"esc", "escape", "ctrl+c", "ctrl+d", "ctrl+u", "backspace"} // a closed lent copy still takes what only stops or empties
+	if slices.ContainsFunc(keys, func(key string) bool { return !slices.Contains(ending, key) }) {
 		if err := n.paneTakes(pane); err != nil {
 			return err
 		}

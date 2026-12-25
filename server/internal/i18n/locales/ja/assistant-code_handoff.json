@@ -4,7 +4,7 @@
   "access_read": "読み取りのみ。変更は受け取りません",
   "access_edit": "変更できます。変更は別のブランチに戻り、プッシュはされません",
   "no_delegate": "。ほかへの受け渡しはできません",
-  "no_remote": "リモートなし。読み取り権限は確認できません",
+  "no_remote": "リモートなし。Persona は読み取り権限を確認できません",
   "delegate": "。そのコンピュータのほかの Agent に渡せます",
   "omitted": "。ほかに {count} ファイルは送りません",
   "excluded": "。除外：{names}"
