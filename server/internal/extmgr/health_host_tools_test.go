@@ -22,7 +22,7 @@ func TestHealthX4HostOfferedDeviceToolsDispatchOverMCP(t *testing.T) {
 	if _, err := h.render("home", ""); err != nil {
 		t.Fatalf("initialize Health plugin: %v", err)
 	}
-	provider, _ := h.manager.extensions.reg.SnapshotExactWithSettingsEpoch("health")
+	provider, epoch := h.manager.extensions.reg.SnapshotExactWithSettingsEpoch("health")
 	if provider == nil {
 		t.Fatal("Health provider is not registered")
 	}
@@ -59,6 +59,33 @@ func TestHealthX4HostOfferedDeviceToolsDispatchOverMCP(t *testing.T) {
 	if live := h.manager.extensions.reg.Get(provider.Record.ID); live != nil {
 		live.Problem = ""
 	}
+	// The compatibility manifest declares the same five names for older managers.
+	// On this manager each must resolve exactly once, as the host-managed offer,
+	// and never as a manifest copy.
+	offers := h.manager.offeredTools(t.Context())
+	counts := map[string]int{}
+	for _, tool := range offers {
+		name := string(tool.item.ID)
+		if names[name] == "" {
+			continue
+		}
+		counts[name]++
+		if !tool.hostManaged {
+			t.Fatalf("%s must resolve as host-managed, got a manifest offer", name)
+		}
+	}
+	for name := range names {
+		if counts[name] != 1 {
+			t.Fatalf("%s offered %d times, want exactly one: %+v", name, counts[name], offers)
+		}
+	}
+	_, assistantOnly := h.manager.AgentTools(t.Context(), true)
+	for name := range names {
+		if mcpTestHasTool(assistantOnly, name) {
+			t.Fatalf("%s emitted a duplicate manifest definition to assistant tools", name)
+		}
+	}
+
 	ctx := connector.WithCallContext(t.Context(), connector.CallContext{ConversationID: "conv-host-tool"})
 	ctx = connector.WithSpaceToolCallScope(ctx, true, "health", true, false, "conv-host-tool", binding)
 
@@ -72,6 +99,13 @@ func TestHealthX4HostOfferedDeviceToolsDispatchOverMCP(t *testing.T) {
 	}
 	if text := mcpToolResultText(res); text == "" {
 		t.Fatalf("empty tool result: %+v", res)
+	}
+
+	// The direct manifest read path must not serve the host-owned name either;
+	// the ownership check runs before runtime readiness.
+	slot := Installation{host: h.manager, provider: provider, epoch: epoch}
+	if _, ok := slot.ReadTool(t.Context(), "health_devices_query"); ok {
+		t.Fatal("ReadTool exposed host-managed health_devices_query from the manifest")
 	}
 
 	// Write tool resolves into the describe/approval pipeline rather than executing directly.

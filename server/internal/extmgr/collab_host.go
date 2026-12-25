@@ -335,6 +335,7 @@ func (h *Manager) collabRoutes(api *http.ServeMux) {
 	api.HandleFunc("POST /api/v1/collab/groups/{id}/runs/{run}/summary", h.collabAPI(h.requestCollabSummary))
 	api.HandleFunc("POST /api/v1/collab/groups/{id}/runs/{run}/advice", h.collabAPI(h.requestCollabAdvice))
 	api.HandleFunc("POST /api/v1/collab/groups/{id}/runs/{run}/next-round", h.collabAPI(h.startCollabNextRound))
+	api.HandleFunc("PUT /api/v1/collab/groups/{id}/runs/{run}/links", h.collabAPI(h.linkCollabResolution))
 	api.HandleFunc("POST /api/v1/collab/groups/{id}/messages/{msg}/relay", h.collabAPI(h.postCollabRelay))
 	api.HandleFunc("POST /api/v1/collab/groups/{id}/roundtable", h.collabAPI(h.startCollabRoundtable))
 	api.HandleFunc("POST /api/v1/collab/groups/{id}/messages/{msg}/annotations", h.collabAPI(h.annotateCollabMessage))

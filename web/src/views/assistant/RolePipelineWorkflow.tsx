@@ -220,7 +220,7 @@ function RowDetail({ row, pipeline, workflow }: { row: Row; pipeline: RolePipeli
   const { seat, stage, index } = row;
   const matched = matchingRolePipelineSummary(pipeline, workflow.summary);
   const blockedFinding = rolePipelineEffectiveState(matched ?? workflow.summary) === "blocked" && index === pipeline.current
-    ? (matched?.last_finding ?? workflow.summary.last_finding ?? "") : "";
+    ? (matched?.human_reason ?? "") : "";
   const receipts = pipeline.attempts?.filter((a) => a.stage_index === index && (!seat || a.role === seat.role)).reverse() ?? [];
   // Receipts retain the reporting role and round. A retry can be running again
   // before it has a receipt, while stages before the return point remain valid.

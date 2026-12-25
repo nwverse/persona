@@ -68,7 +68,7 @@ isolated copies under `build/mutants/<id>/`; the canonical spec is never modifie
 
 Explicit parse/runtime error markers take priority over any invariant-looking text, and success
 requires both the success line and exit 0 with no error lines. A syntax or parse error can therefore
-never be counted as a mutant kill or an ablation witness. Observed TLC 1.8.0 exit codes are 0 for
+never be counted as a mutant kill or an ablation witness. Observed TLC 1.7.4 exit codes are 0 for
 success, 11 for deadlock, 12 for invariant violation, and 150/151 for parse/config errors, but the
 classifier decides from the explicit output text and requires matching exit codes.
 
@@ -131,8 +131,8 @@ JAR="$HARNESS_TLA2TOOLS_JAR"
 - `require_java` requires JDK 17+ (OpenJDK 21 tested). Missing `java`, a failing `java -version`,
   an empty major version, a non-numeric major version, or major below 17 all fail closed with exit 1.
   It never installs Java.
-- `ensure_tla2tools` resolves `tla2tools.jar` v1.8.0 with pinned SHA-256
-  `146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89`. It checks an explicit
+- `ensure_tla2tools` resolves `tla2tools.jar` v1.7.4 with pinned SHA-256
+  `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`. It checks an explicit
   `TLA2TOOLS_JAR` override (which must match the pinned digest), the destination path, and shared
   caches; otherwise it downloads to a temporary file, verifies SHA-256, and only then performs an
   atomic `mv` into place. Any mismatch fails closed.

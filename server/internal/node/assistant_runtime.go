@@ -16,21 +16,19 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
-	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/nodeclient"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -58,7 +56,7 @@ var assistantCall = map[string]bool{
 
 // gateToolTimeout bounds one run of a gated command as a runtime's tool (ol events waits at most 300 s by its own
 // flags).
-var gateToolTimeout = 6 * time.Minute
+var gateToolTimeout = nodeassistant.GateToolTimeout
 
 // assistantRuntime is the runtime offering launcher as an assistant launcher (caps.assistant), nil when none does or
 // the login shell has a launcher of that name (except discovered agy account wrappers routed through isolated ACP channel
@@ -456,7 +454,8 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if isAgy && proto.IsOrchestratorModelID(pickedModel) {
 		pickedEffort = ""
 	}
-	recordedEffort := pickedEffort
+	supervisionTurn := !startedNew && ctx.Value(supervisionDeliveryKey{}) == true
+	recordedEffort := runtimeextras.RuntimeSupervisionEffort(supervisionTurn, pickedEffort)
 	if isAgy && pickedModel != "" && pickedEffort != "" {
 		pickedModel, pickedEffort = n.agyRuntimeModelEffort(launcher, pickedModel, pickedEffort)
 	}
@@ -506,12 +505,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		// Omitting the channel keeps a warm worker on its previous account.
 		turn["native_channel"] = true
 	}
-	if pickedModel != "" {
-		turn["model"] = pickedModel
-	}
-	if pickedEffort != "" {
-		turn["effort"] = pickedEffort
-	}
+	runtimeextras.ApplyRuntimeTurnModel(turn, pickedModel, pickedEffort, supervisionTurn)
 	if orch != nil {
 		turn["orchestrator"] = orch
 	}
@@ -701,13 +695,13 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 	}
 	originStateChanged := !deferOriginPersist && (st.Origin != origin || st.OriginKnown != originKnown)
-	persistedSource := sourceSession(rtSource, id)
+	saveLauncher, persistedSource := runtimeextras.RuntimePersistedState(supervisionTurn, known, st.Launcher, launcher, st.ModelSource, sourceSession(rtSource, id))
 	sourceChanged := persistedSource.Role != "" && st.ModelSource != persistedSource
-	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != launcher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || sourceChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) || (visitor && !st.Visitor) {
+	if startedNew || !known || !st.RuntimeAssistant || st.IsMain != main || st.Launcher != saveLauncher || st.Cwd != cwd || hasInput && st.TaskExecution != strict || (remote && !wasRemote) || originStateChanged || sourceChanged || (isGuest && (st.Guest == nil || st.GuestKind == "")) || (visitor && !st.Visitor) {
 		if st.StartedAt.IsZero() {
 			st.StartedAt = time.Now().UTC()
 		}
-		st.Launcher, st.Cwd = launcher, cwd
+		st.Launcher, st.Cwd = saveLauncher, cwd
 		if persistedSource.Role != "" {
 			st.ModelSource = persistedSource
 		}
@@ -814,7 +808,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			if err != nil {
 				return "", err
 			}
-			live = joinInstructionRemainderAndPolicy(remainder, live)
+			live = joinInstructionRemainderAndPolicy(prompts.RenderRuntimeInstructionRemainder(remainder), live)
 		}
 		if !noOwnerData && st.AwaitingFirstMessage {
 			memoryTools := h.remoteAgent() && origin != originInbox && n.guestOf(id) == nil && !visitor && cwd != "" && identity.IsAssistantDir(filepath.Clean(cwd))
@@ -953,7 +947,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		sendAutoDegraded = true
 		if !deferOriginPersist {
 			n.noteModes(id, mode, recordedEffort)
-			n.persistModes(id, mode, pickedEffort, modeExplicit)
+			n.persistModes(id, mode, recordedEffort, modeExplicit)
 			n.setAutoDegraded(id, true)
 		}
 		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
@@ -985,7 +979,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			sendAutoDegraded = true
 			if !deferOriginPersist {
 				n.noteModes(id, mode, recordedEffort)
-				n.persistModes(id, mode, pickedEffort, modeExplicit)
+				n.persistModes(id, mode, recordedEffort, modeExplicit)
 				n.setAutoDegraded(id, true)
 			}
 		}
@@ -1249,65 +1243,20 @@ func (n *Node) runtimeStartWithAck(ctx context.Context, h *runtimeConn, params m
 }
 
 func (n *Node) runtimeInstructionsWithTools(cwd, memDir string, memoryTools bool) string {
-	r := prompts.RuntimeInstructions{Dir: memDir, MemoryTools: memoryTools, PrimaryMemoryWriter: n.primaryMemoryWriter(context.Background())}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	for _, g := range n.assistantLark(ctx).Gates {
-		if g.Tool != nil && n.gateScript(cwd, &g) != "" {
-			r.Gates = append(r.Gates, prompts.RuntimeGate{Title: g.Title, Command: g.Command, Tool: g.Tool.Name})
-		}
-	}
-	return runtimeextras.FirstTurnInstructions(r)
+	return nodeassistant.RuntimeInstructionsWithTools(w123GateDeps{n}, cwd, memDir, memoryTools)
 }
 
 // assistantRuntimeSkillsForSend refreshes skills only while this process still has the prepare's connector state.
 // After a restart, disk state can prove only the instruction fallback; running a full sync then would treat forgotten
 // connectors as signed out and remove their skills before the manager's next prepare.
 func (n *Node) assistantRuntimeSkillsForSend(cwd string) {
-	if n.assistantDirectoryPrepared(cwd) {
-		n.assistantRuntimeSkills(cwd)
-		return
-	}
-	if n.assistantInstructionDirectoryPrepared(cwd) {
-		n.restoreAssistantInstructionFallback(cwd)
-	}
+	nodeassistant.AssistantRuntimeSkillsForSend(w123GateDeps{n}, cwd)
 }
 
 // assistantRuntimeSkills puts the assistant's skills where agent runtimes look for a project's (<cwd>/.agents/skills),
 // beside Claude's (.claude/skills, assistantLarkEnv).
 func (n *Node) assistantRuntimeSkills(cwd string) {
-	n.syncRuntimeSkillDir(cwd, filepath.Join(cwd, ".agents", "skills"))
-	n.restoreAssistantInstructionFallback(cwd)
-}
-
-func (n *Node) restoreAssistantInstructionFallback(cwd string) {
-	n.assistantSkillsMu.Lock()
-	defer n.assistantSkillsMu.Unlock()
-	if assistantskills.ViewsGuideReady(cwd) {
-		return
-	}
-	mode, err := os.ReadFile(filepath.Join(cwd, assistantInstructionMode))
-	if err != nil || string(mode) != assistantInstructionModeViews {
-		return // compact view instructions were never selected for this directory
-	}
-	full, err := os.ReadFile(filepath.Join(cwd, assistantInstructionFallback))
-	if err != nil {
-		n.logger.Printf("assistant: restore complete instructions: %v", err)
-		return
-	}
-	nonClaude, err := os.ReadFile(filepath.Join(cwd, assistantNonClaudeFallback))
-	if err != nil && !os.IsNotExist(err) {
-		n.logger.Printf("assistant: restore complete non-Claude instructions: %v", err)
-		return
-	}
-	if err := writeAssistantInstructionFiles(cwd, string(full), string(nonClaude)); err != nil {
-		n.logger.Printf("assistant: restore complete instructions: %v", err)
-		return
-	}
-	// Stay on the complete form until a later prepare verifies the managed skill again.
-	if err := writeIfChanged(filepath.Join(cwd, assistantInstructionMode), []byte(assistantInstructionModeFull)); err != nil {
-		n.logger.Printf("assistant: record complete-instruction fallback: %v", err)
-	}
+	nodeassistant.AssistantRuntimeSkills(w123GateDeps{n}, cwd)
 }
 
 // gateScript finds a command gate's skill in this runtime view, the owner's skills, or the main assistant.
@@ -1320,40 +1269,13 @@ func (n *Node) gateScript(cwd string, g *proto.CommandGate) string {
 
 // gateTool is the command gate offering the runtime tool name, nil when none does.
 func (n *Node) gateTool(name string) *proto.CommandGate {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	for _, g := range n.assistantLark(ctx).Gates {
-		if g.Tool != nil && g.Tool.Name == name {
-			return &g
-		}
-	}
-	return nil
+	return nodeassistant.GateTool(w123GateDeps{n}, name)
 }
 
 // gateTools are the runtime tools of the command gates whose skill is on this machine (the user's skills, or already
 // in the assistant's directory).
 func (n *Node) gateTools() []proto.Tool {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	var out []proto.Tool
-	for _, g := range n.assistantLark(ctx).Gates {
-		if g.Tool == nil || g.Tool.Name == "" {
-			continue
-		}
-		if n.gateScript(identity.AssistantDir(n.home), &g) == "" {
-			continue
-		}
-		out = append(out, proto.Tool{Name: g.Tool.Name, Description: g.Tool.Description, InputSchema: gateToolSchema(g),
-			Shell: []string{g.Command, g.Script}})
-	}
-	return out
-}
-
-func gateToolSchema(g proto.CommandGate) json.RawMessage {
-	raw, _ := json.Marshal(map[string]any{"type": "object", "required": []string{"args"}, "properties": map[string]any{
-		"args": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
-			"description": "The words after " + g.Command + ": METHOD PATH [JSON body] and its flags, one per item"}}})
-	return raw
+	return nodeassistant.GateTools(w123GateDeps{n})
 }
 
 // assistantGateTool runs a gated command for an assistant conversation on a runtime: the gate decides first, as for a
@@ -1361,141 +1283,20 @@ func gateToolSchema(g proto.CommandGate) json.RawMessage {
 // the phone with editable text for eligible proxy-authenticated send/reply calls, the configured rules deny), then the
 // skill's script runs here with the gate's credentials in its environment only.
 func (n *Node) assistantGateTool(ctx context.Context, g *proto.CommandGate, session string, raw json.RawMessage) proto.ToolResult {
-	var a struct {
-		Args []string `json:"args"`
-	}
-	if json.Unmarshal(raw, &a) != nil || len(a.Args) == 0 {
-		return proto.TextResult(`args: the words after `+g.Command+`, e.g. ["GET", "/me"]`, true)
-	}
-	if gateUsageRequested(a.Args) {
-		return proto.TextResult(gateUsage(g.Command), true)
-	}
-	st, _ := n.state.get(session)
-	cwd := st.Cwd
-	if cwd == "" {
-		cwd = identity.AssistantDir(n.home)
-	}
-	env, release := n.assistantLarkEnv(cwd, session) // also syncs the skills into .claude/skills
-	defer release()                                  // this run's address at the gate proxy
-	script := n.gateScript(cwd, g)
-	if script == "" {
-		return proto.TextResult("这台电脑上没有 "+g.Command+" 所在的技能（"+g.Script+"）", true)
-	}
-	words := make([]string, len(a.Args))
-	for i, w := range a.Args {
-		words[i] = shellQuote(w)
-	}
-	command := g.Command + " " + strings.Join(words, " ")
-	ix := proto.Interaction{
-		ID:           "ix_" + randHex(6),
-		SessionID:    session,
-		Cwd:          cwd,
-		CreatedAt:    time.Now().UTC(),
-		ExpiresAt:    time.Now().Add(nodeclient.HookTimeout).UTC(),
-		ToolName:     g.Tool.Name,
-		ToolInput:    raw,
-		SessionTitle: filepath.Base(cwd),
-	}
-	if s, _, ok := n.runtimes.rowOf(session); ok && s.Title != "" {
-		ix.SessionTitle = s.Title
-	}
-	cfg := n.assistantLark(ctx)
-	call, _, original, editable := n.editableLarkCall(cfg, command, cwd)
-	if editable {
-		ix.EditableText = original
-	}
-	out, err := n.larkCheckOutcome(ctx, session, cwd, command, ix)
-	if err != nil {
-		return proto.TextResult("没有执行："+err.Error(), true)
-	}
-	if out.decision != "allow" {
-		return gateToolDenyResult(out)
-	}
-	editedApplied := editable && out.editedText != "" && (out.editedText != original || out.editedFrom != "")
-	if editable && out.editedText != "" && out.editedText != original {
-		card := out.card
-		if card.InteractionID == "" {
-			card.InteractionID = ix.ID
-		}
-		if err := n.applyLarkProxyEdit(ctx, cfg, session, card, call, out.editedText); err != nil {
-			return proto.TextResult("没有执行："+err.Error(), true)
-		}
-	}
-	rctx, cancel := context.WithTimeout(ctx, gateToolTimeout)
-	defer cancel()
-	res := runGateScript(rctx, g.Command, script, a.Args, cwd, env)
-	if editedApplied {
-		res = appendEditedExecutionErrorNotice(res, out.editedText)
-	}
-	return res
-}
-
-func appendEditedExecutionErrorNotice(res proto.ToolResult, editedText string) proto.ToolResult {
-	if !res.IsError {
-		return res
-	}
-	notice := proto.EditedExecutionErrorNotice(editedText)
-	if notice == "" {
-		return res
-	}
-	if len(res.Content) == 0 {
-		res.Content = []proto.Content{{Type: "text", Text: notice}}
-		return res
-	}
-	res.Content = slices.Clone(res.Content)
-	for i := len(res.Content) - 1; i >= 0; i-- {
-		if res.Content[i].Type == "text" {
-			if strings.TrimSpace(res.Content[i].Text) == "" {
-				res.Content[i].Text = notice
-			} else {
-				res.Content[i].Text = strings.TrimRight(res.Content[i].Text, "\n") + "\n\n" + notice
-			}
-			return res
-		}
-	}
-	res.Content = append(res.Content, proto.Content{Type: "text", Text: notice})
-	return res
+	return nodeassistant.AssistantGateTool(ctx, w123GateDeps{n}, g, session, raw)
 }
 
 // gateToolDenyResult maps a non-allow larkCheckOutcome to an MCP tool result, keeping detached pending cards as
 // non-error WaitingText/ClarifyingText, preserving owner deny notes, and avoiding misleading retry prompts on dismiss.
 func gateToolDenyResult(out larkCheckOutcome) proto.ToolResult {
-	switch {
-	case out.pending:
-		msg := strings.TrimSpace(out.reason)
-		if msg == "" {
-			msg = approvalops.WaitingText + " The command was not executed."
-		}
-		return proto.TextResult(msg, false)
-	case out.dismiss:
-		msg := strings.TrimSpace(out.reason)
-		if msg == "" {
-			msg = "审批已取消或未完成，没有执行，请勿自动重试。"
-		}
-		return proto.TextResult(msg, true)
-	case out.userDenied:
-		if out.userNote != "" {
-			return proto.TextResult("没有执行（用户已拒绝）："+out.userNote, true)
-		}
-		msg := strings.TrimSpace(out.reason)
-		if msg == "" {
-			msg = "用户拒绝了这次操作，没有执行。"
-		}
-		return proto.TextResult(msg, true)
-	default:
-		msg := strings.TrimSpace(out.reason)
-		if msg == "" {
-			msg = "权限校验未放行，无法执行该操作。"
-		}
-		return proto.TextResult("没有执行："+msg, true)
-	}
+	return nodeassistant.GateToolDenyResult(w123LarkGateOutcome(out))
 }
 
 // gateOutputCap is how much of a gated command's output goes back to the assistant; gateOutputNotice follows it when
 // there was more.
-const gateOutputCap = 64 * 1024
+const gateOutputCap = nodeassistant.GateOutputCap
 
-const gateOutputNotice = "\n…（输出太长，后面的没有放进来；用 -o 写到文件里再读）"
+const gateOutputNotice = nodeassistant.GateOutputNotice
 
 // runGateScript runs a gated command's skill script with bash in cwd and returns its combined output as the tool's
 // result: an error result when it exits non-zero (with its output) or cannot run. The script runs in a process group of
@@ -1503,33 +1304,7 @@ const gateOutputNotice = "\n…（输出太长，后面的没有放进来；用 
 // (sleep 300 &) no longer keeps the call waiting past WaitDelay. On Unix the group is also stopped once the script has
 // exited, so what it left running does not outlive the call. Only the first gateOutputCap bytes are kept in memory.
 func runGateScript(ctx context.Context, name, script string, args []string, cwd string, env []string) proto.ToolResult {
-	cmd := osproc.BashCommand(ctx, append([]string{script}, args...)...) // Windows: Git Bash, never WSL's bash.exe
-	cmd.Dir, cmd.Env = cwd, append(withoutEnv(os.Environ(), []string{categoriesEnv}), env...)
-	killGroupOnCancel(cmd)
-	osproc.MSYSCmdLine(cmd) // after killGroupOnCancel replaced SysProcAttr: arguments as Git Bash splits them
-	out := &cappedBuffer{max: gateOutputCap}
-	cmd.Stdout, cmd.Stderr = out, out // the same comparable writer: exec calls it from one goroutine at a time
-	if err := cmd.Start(); err != nil {
-		return proto.TextResult(name+": "+err.Error(), true)
-	}
-	err := cmd.Wait()
-	if runtime.GOOS != "windows" {
-		// The group outlives its leader while a member is left; already empty is ESRCH. Not on Windows: there the
-		// stop is taskkill /T by the leader's pid, which is gone (and may be reused) once it has exited.
-		_ = osproc.StopGroup(cmd.Process.Pid, true)
-	}
-	if errors.Is(err, exec.ErrWaitDelay) { // the script exited 0; a child it left held the pipe until WaitDelay
-		err = nil
-	}
-	text := string(out.buf)
-	if out.dropped > 0 {
-		text += gateOutputNotice
-	}
-	var exit *exec.ExitError
-	if err != nil && !errors.As(err, &exit) {
-		return proto.TextResult(name+": "+err.Error(), true)
-	}
-	return proto.TextResult(text, err != nil)
+	return nodeassistant.RunGateScript(ctx, w123GateScriptDeps{}, name, script, args, cwd, env)
 }
 
 // cappedBuffer keeps the first max bytes written to it and counts the rest without holding them.
@@ -1561,4 +1336,100 @@ func transcriptFileExistsIn(p string, pass *codexListPass) bool {
 // rotationNeeded compares the same two strings.
 func runtimePolicyRotates(rotating, carriesPolicy bool, sending, running string) bool {
 	return rotating && carriesPolicy && sending != running
+}
+
+// w123GateDeps adapts the node's state, skill mutex and Lark gate machinery to
+// the node/assistant gate-tool port. The core keeps the tool policy; the root
+// keeps credential leases, the phone outcome type and process preparation.
+type w123GateDeps struct{ n *Node }
+
+func (d w123GateDeps) BaseEnv() []string {
+	return withoutEnv(os.Environ(), []string{categoriesEnv})
+}
+
+func (d w123GateDeps) PrepareCommand(cmd *exec.Cmd) {
+	killGroupOnCancel(cmd)
+	osproc.MSYSCmdLine(cmd)
+}
+
+func (d w123GateDeps) Lark(ctx context.Context) proto.AssistantLark {
+	return d.n.assistantLark(ctx)
+}
+
+func (d w123GateDeps) GateScript(cwd string, g *proto.CommandGate) string {
+	return d.n.gateScript(cwd, g)
+}
+
+func (d w123GateDeps) StateCwd(session string) string {
+	st, _ := d.n.state.get(session)
+	return st.Cwd
+}
+
+func (d w123GateDeps) Home() string { return d.n.home }
+
+func (d w123GateDeps) LarkEnv(cwd, session string) ([]string, func()) {
+	return d.n.assistantLarkEnv(cwd, session)
+}
+
+func (d w123GateDeps) RuntimeTitle(session string) (string, bool) {
+	if row, _, ok := d.n.runtimes.rowOf(session); ok {
+		return row.Title, true
+	}
+	return "", false
+}
+
+func (d w123GateDeps) EditableCall(cfg proto.AssistantLark, command, cwd string) (any, string, bool) {
+	call, _, original, editable := d.n.editableLarkCall(cfg, command, cwd)
+	return call, original, editable
+}
+
+func (d w123GateDeps) CheckOutcome(ctx context.Context, session, cwd, command string, ix proto.Interaction) (nodeassistant.LarkGateOutcome, error) {
+	out, err := d.n.larkCheckOutcome(ctx, session, cwd, command, ix)
+	if err != nil {
+		return nodeassistant.LarkGateOutcome{}, err
+	}
+	return w123LarkGateOutcome(out), nil
+}
+
+func (d w123GateDeps) ApplyEdit(ctx context.Context, cfg proto.AssistantLark, session string, card proto.LarkLetThrough, call any, edited string) error {
+	return d.n.applyLarkProxyEdit(ctx, cfg, session, card, call.(larkCall), edited)
+}
+
+func (d w123GateDeps) DirectoryPrepared(cwd string) bool {
+	return d.n.assistantDirectoryPrepared(cwd)
+}
+
+func (d w123GateDeps) InstructionPrepared(cwd string) bool {
+	return d.n.assistantInstructionDirectoryPrepared(cwd)
+}
+
+func (d w123GateDeps) SyncSkillDir(cwd, target string) {
+	d.n.syncRuntimeSkillDir(cwd, target)
+}
+
+func (d w123GateDeps) LockSkills()   { d.n.assistantSkillsMu.Lock() }
+func (d w123GateDeps) UnlockSkills() { d.n.assistantSkillsMu.Unlock() }
+
+func (d w123GateDeps) Logf(format string, args ...any) {
+	d.n.logger.Printf(format, args...)
+}
+
+func (d w123GateDeps) RandHex(n int) string { return randHex(n) }
+
+func w123LarkGateOutcome(out larkCheckOutcome) nodeassistant.LarkGateOutcome {
+	return nodeassistant.NewLarkGateOutcome(out.decision, out.reason, out.userNote,
+		out.editedText, out.editedFrom, out.card, out.pending, out.dismiss, out.userDenied)
+}
+
+// w123GateScriptDeps is the Node-less process preparation the root
+// runGateScript wrapper passes to the extracted script runner.
+type w123GateScriptDeps struct{}
+
+func (w123GateScriptDeps) BaseEnv() []string {
+	return withoutEnv(os.Environ(), []string{categoriesEnv})
+}
+
+func (w123GateScriptDeps) PrepareCommand(cmd *exec.Cmd) {
+	killGroupOnCancel(cmd)
+	osproc.MSYSCmdLine(cmd)
 }

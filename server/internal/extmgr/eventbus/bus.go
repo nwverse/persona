@@ -176,7 +176,7 @@ type Bus struct {
 
 	mu       sync.Mutex
 	subs     map[string]*subscription
-	starting map[string]bool
+	starting map[string]*startingSub
 	closed   bool
 
 	// saveMu serializes snapshot capture and Store.Save so a stale snapshot
@@ -190,7 +190,7 @@ type Bus struct {
 func New(store Store, opts ...Option) *Bus {
 	ctx, cancel := context.WithCancel(context.Background())
 	b := &Bus{store: store, now: time.Now, ctx: ctx, cancel: cancel, subs: map[string]*subscription{},
-		starting: map[string]bool{}, logf: func(string, ...any) {}}
+		starting: map[string]*startingSub{}, logf: func(string, ...any) {}}
 	for _, opt := range opts {
 		opt(b)
 	}
@@ -225,6 +225,36 @@ func (s *subscription) wants(topic string) bool {
 	return false
 }
 
+// startingSub holds the events published while a subscription is still
+// starting. The subscription is not in b.subs until Store.Load, restore and
+// the initial save finish, so Publish buffers matching events here instead of
+// dropping them. Once done is set, Publish records directly into s.
+type startingSub struct {
+	s        *subscription
+	mu       sync.Mutex
+	buffered []bufferedEvent
+	done     bool
+	failed   bool
+}
+
+// bufferedEvent is one event captured before the subscription could record it.
+type bufferedEvent struct {
+	topic   string
+	payload json.RawMessage
+	at      time.Time
+}
+
+func (st *startingSub) wants(topic string) bool { return st.s.wants(topic) }
+
+// fail drops any buffered events and makes later Publish calls ignore this
+// starting subscription.
+func (st *startingSub) fail() {
+	st.mu.Lock()
+	st.failed = true
+	st.buffered = nil
+	st.mu.Unlock()
+}
+
 func (s *subscription) kick() {
 	select {
 	case s.wake <- struct{}{}:
@@ -237,6 +267,10 @@ func (s *subscription) kick() {
 // the offset is older than the retained events, Subscribe returns a *GapError
 // (errors.Is(err, ErrGap)) and the subscriber still runs: it is first told
 // with event.gap, then receives what is retained.
+//
+// Events published while Load, restore and the initial save run are buffered
+// and recorded after the restored state, with the restored nextSeq, before the
+// worker starts. A failed start drops them and frees the ID for another call.
 func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 	if err := validate(cfg); err != nil {
 		return err
@@ -249,6 +283,7 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 		capacity = DefaultQueue
 	}
 	s := &subscription{cfg: cfg, capacity: capacity, wake: make(chan struct{}, 1)}
+	st := &startingSub{s: s}
 
 	b.mu.Lock()
 	if b.closed {
@@ -260,23 +295,20 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 		return fmt.Errorf("%w: %q is already subscribed", ErrInvalidSubscription, cfg.id)
 	}
 	if b.starting == nil {
-		b.starting = map[string]bool{}
+		b.starting = map[string]*startingSub{}
 	}
-	if b.starting[cfg.id] {
+	if _, exists := b.starting[cfg.id]; exists {
 		b.mu.Unlock()
 		return fmt.Errorf("%w: %q is already subscribed", ErrInvalidSubscription, cfg.id)
 	}
-	b.starting[cfg.id] = true
+	b.starting[cfg.id] = st
 	b.mu.Unlock()
 
-	registered := false
+	committed := false
 	defer func() {
-		if registered {
-			return
+		if !committed {
+			b.abortStarting(cfg.id, st)
 		}
-		b.mu.Lock()
-		delete(b.starting, cfg.id)
-		b.mu.Unlock()
 	}()
 
 	var gapErr *GapError
@@ -284,6 +316,12 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 		states, err := b.store.Load(ctx)
 		if err != nil {
 			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if b.isClosed() {
+			return ErrClosed
 		}
 		for _, state := range states {
 			if state.id == cfg.id && state.extension == cfg.extension {
@@ -294,9 +332,52 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 		if s.nextSeq == 0 {
 			s.nextSeq = 1
 		}
-		if s.gap != nil {
-			gapErr = s.gap.clone()
+		// Record events published while Load ran after the restored state.
+		st.mu.Lock()
+		s.mu.Lock()
+		for _, ev := range st.buffered {
+			s.appendLocked(ev.topic, ev.payload, ev.at)
 		}
+		st.buffered = nil
+		s.mu.Unlock()
+		st.mu.Unlock()
+		if err := b.save(s); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	// Events published while the initial save ran are still buffered; record
+	// them after the restored state and persist them before the worker starts.
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return ErrClosed
+	}
+	if _, exists := b.subs[cfg.id]; exists {
+		b.mu.Unlock()
+		return fmt.Errorf("%w: %q is already subscribed", ErrInvalidSubscription, cfg.id)
+	}
+	st.mu.Lock()
+	s.mu.Lock()
+	for _, ev := range st.buffered {
+		s.appendLocked(ev.topic, ev.payload, ev.at)
+	}
+	drained := len(st.buffered)
+	st.buffered = nil
+	if s.gap != nil {
+		gapErr = s.gap.clone()
+	} else {
+		gapErr = nil
+	}
+	s.mu.Unlock()
+	st.done = true
+	st.mu.Unlock()
+	b.mu.Unlock()
+
+	if cfg.durable && drained > 0 {
 		if err := b.save(s); err != nil {
 			return err
 		}
@@ -311,9 +392,9 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 		b.mu.Unlock()
 		return fmt.Errorf("%w: %q is already subscribed", ErrInvalidSubscription, cfg.id)
 	}
-	b.subs[cfg.id] = s
 	delete(b.starting, cfg.id)
-	registered = true
+	b.subs[cfg.id] = s
+	committed = true
 	if cfg.durable {
 		b.wg.Add(1)
 	}
@@ -327,6 +408,26 @@ func (b *Bus) Subscribe(ctx context.Context, cfg Subscriber) error {
 		return gapErr
 	}
 	return nil
+}
+
+// abortStarting rolls back an unfinished subscription. Buffered events are
+// dropped and the ID is free for a later Subscribe.
+func (b *Bus) abortStarting(id string, st *startingSub) {
+	st.fail()
+	b.mu.Lock()
+	if b.starting[id] == st {
+		delete(b.starting, id)
+	}
+	b.mu.Unlock()
+	st.s.mu.Lock()
+	st.s.closed = true
+	st.s.mu.Unlock()
+}
+
+func (b *Bus) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
 }
 
 func (b *Bus) remove(id string) {
@@ -390,6 +491,12 @@ func (b *Bus) Publish(topic string, payload map[string]any) {
 			matched = append(matched, s)
 		}
 	}
+	starting := make([]*startingSub, 0, len(b.starting))
+	for _, st := range b.starting {
+		if st.s.cfg.durable && st.wants(topic) {
+			starting = append(starting, st)
+		}
+	}
 	b.mu.Unlock()
 
 	for _, s := range matched {
@@ -397,11 +504,43 @@ func (b *Bus) Publish(topic string, payload map[string]any) {
 			b.enqueue(s, topic, payload)
 		}
 	}
+	if len(starting) > 0 {
+		b.publishStarting(starting, topic, payload)
+	}
 	// The live wire stays synchronous, exactly as it was before durable
 	// subscriptions existed: no queue, no write and the same event name.
 	for _, s := range matched {
 		if !s.cfg.durable {
 			b.deliverLive(s, topic, payload)
+		}
+	}
+}
+
+// publishStarting records one event for durable subscriptions that are still
+// starting. While startup is in progress the event is buffered for the
+// subscription to drain after restore; once startup has committed its restored
+// state it is recorded directly.
+func (b *Bus) publishStarting(starting []*startingSub, topic string, payload map[string]any) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		for _, st := range starting {
+			b.logf("eventbus: %s: cannot record %s: %v", st.s.cfg.id, topic, err)
+		}
+		return
+	}
+	now := b.now()
+	for _, st := range starting {
+		st.mu.Lock()
+		switch {
+		case st.failed:
+			st.mu.Unlock()
+		case st.done:
+			s := st.s
+			st.mu.Unlock()
+			b.enqueueRaw(s, topic, raw, now)
+		default:
+			st.buffered = append(st.buffered, bufferedEvent{topic: topic, payload: raw, at: now})
+			st.mu.Unlock()
 		}
 	}
 }
@@ -417,7 +556,35 @@ func (b *Bus) enqueue(s *subscription, topic string, payload map[string]any) {
 		s.mu.Unlock()
 		return
 	}
-	rec := Record{seq: s.nextSeq, topic: topic, payload: raw, at: b.now()}
+	s.appendLocked(topic, raw, b.now())
+	s.mu.Unlock()
+
+	if err := b.save(s); err != nil {
+		b.logf("eventbus: %s: cannot persist %s: %v", s.cfg.id, topic, err)
+	}
+	s.kick()
+}
+
+// enqueueRaw records an event whose payload is already marshaled.
+func (b *Bus) enqueueRaw(s *subscription, topic string, raw json.RawMessage, at time.Time) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.appendLocked(topic, raw, at)
+	s.mu.Unlock()
+
+	if err := b.save(s); err != nil {
+		b.logf("eventbus: %s: cannot persist %s: %v", s.cfg.id, topic, err)
+	}
+	s.kick()
+}
+
+// appendLocked records one event, assigning the next sequence and applying the
+// bounded-queue overflow rule. The caller holds s.mu.
+func (s *subscription) appendLocked(topic string, raw json.RawMessage, at time.Time) {
+	rec := Record{seq: s.nextSeq, topic: topic, payload: raw, at: at}
 	s.nextSeq++
 	// The in-flight event occupies one queue slot; overflow drops the oldest
 	// waiting event and never the one already being delivered. When a
@@ -441,12 +608,6 @@ func (b *Bus) enqueue(s *subscription, topic string, payload map[string]any) {
 	} else {
 		s.pending = append(s.pending, rec)
 	}
-	s.mu.Unlock()
-
-	if err := b.save(s); err != nil {
-		b.logf("eventbus: %s: cannot persist %s: %v", s.cfg.id, topic, err)
-	}
-	s.kick()
 }
 
 // recordDropLocked advances floor and widens the unreported gap for one

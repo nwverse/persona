@@ -57,13 +57,25 @@ number of rows with a non-empty `reason`.
 
 ## Deterministic provenance and minimality
 
-The fixtures are not hand-edited examples. For each file, the MBT engine runs the buggy mutation model with the
-recorded `seed` for `original_length` steps, observes the deterministic violation, and shrinks the failing action
-sequence with `minimizeCounterexample` (ddmin plus the 1-minimal single-element pass). The provenance test
-`web/src/lib/mbt-counterexample-fixtures.test.ts` regenerates the same seed, shrinks the failing trace again, and
-asserts that `minimized_steps` equals the committed sequence and that removing any single step no longer fails. The
-zero-dependency validator `scripts/test/test_counterexample_fixtures.py` checks the schema, row fields, counts,
-provenance fields, 1-minimality against the recorded mutation, and that every consumer path named below exists.
+The fixtures are not hand-edited examples. The provenance generator in
+`web/src/lib/mbt-counterexample-fixtures.test.ts` derives every U1 row payload from the recorded `seed` alone using a
+closed deterministic vocabulary: the seed selects the failure class (stale revision, missing revision, or a row that
+stops being owner-confirmable) and a seeded PRNG picks the synthetic target values. The generator never reads the
+committed `preview`, `confirm`, `server_refresh`, or `start` payloads. For each file, the MBT engine runs the buggy
+mutation model built from that generated vocabulary with the recorded `seed` for `original_length` steps, observes the
+deterministic violation, and shrinks the failing action sequence with `minimizeCounterexample` (ddmin plus the
+1-minimal single-element pass). The provenance test then asserts strict deep equality between the independently
+generated and shrunk minimal sequence (every step and row payload) and the committed `minimized_steps`, and that
+removing any single step no longer fails. A negative self-check mutates committed row payloads and requires that
+provenance assertion to fail closed.
+
+Both this provenance test and the zero-dependency validator `scripts/test/test_counterexample_fixtures.py` compare
+every security-relevant `TaskPermissionPreview` wire field that `permconfirm.samePreviewSlice` compares (`requested`,
+`effective`, `source`, `reason`, `revision`, `allowed_modes`, `machine`, `role_id`, `role`, `workspace`, `launcher`,
+`host`, `agent`, and `model`), normalizing only the derived `owner_confirmable` and `unverified_cause` notes; a refresh
+that keeps `revision` while changing `allowed_modes` or `effective` is detected as preview drift and fails closed. The
+validator also checks the schema, row fields, counts, provenance fields, 1-minimality against the recorded mutation,
+and that every consumer path named below exists.
 
 ## Consumers
 

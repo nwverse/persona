@@ -125,21 +125,41 @@ def validate_preview(step, where):
         )
 
 
+# Security fields compared by permconfirm.samePreviewSlice in
+# server/internal/assistant/task/permconfirm/policy.go. samePreviewSlice normalizes the server's derived
+# owner_confirmable and unverified_cause legacy notes away and treats empty allowed_modes as nil; every other
+# TaskPermissionPreview wire field is compared by value.
+COMPARED_ROW_FIELDS = (
+    "requested",
+    "effective",
+    "source",
+    "reason",
+    "revision",
+    "allowed_modes",
+    "machine",
+    "role_id",
+    "role",
+    "workspace",
+    "launcher",
+    "host",
+    "agent",
+    "model",
+)
+
+
+def canonical_row(row):
+    canonical = {}
+    for field in COMPARED_ROW_FIELDS:
+        value = row.get(field)
+        if field == "allowed_modes":
+            canonical[field] = list(value or [])
+        else:
+            canonical[field] = "" if value is None else value
+    return canonical
+
+
 def row_changed(before, after):
-    return any(
-        before.get(key) != after.get(key)
-        for key in (
-            "requested",
-            "reason",
-            "revision",
-            "workspace",
-            "machine",
-            "launcher",
-            "agent",
-            "host",
-            "owner_confirmable",
-        )
-    )
+    return canonical_row(before) != canonical_row(after)
 
 
 def rows_equal(left, right):
@@ -198,7 +218,12 @@ def replay(steps, where, mutation=None):
                 raise ValueError(f"{where}.minimized_steps[{index}]: start before preview")
             if mutation == "retain_confirmation_across_refresh":
                 if any(
-                    index < len(fresh) and row_changed(displayed[index], fresh[index])
+                    index < len(fresh)
+                    and (
+                        row_changed(displayed[index], fresh[index])
+                        or not owner_confirmable(fresh[index])
+                        or fresh[index]["revision"] == ""
+                    )
                     for index in confirmed
                 ):
                     buggy_violation = True
@@ -271,6 +296,87 @@ def validate_fixture(file_name, fixture):
     if not isinstance(expected["violation"], str) or not expected["violation"].strip():
         raise ValueError(f"{file_name}: expected violation must be a non-empty string")
     return fixture
+
+
+class PreviewDriftComparisonTest(unittest.TestCase):
+    BASE_ROW = {
+        "requested": "bypassPermissions",
+        "effective": "",
+        "source": "launcher",
+        "reason": "unverified",
+        "unverified_cause": "agent_unknown",
+        "owner_confirmable": True,
+        "revision": "rev-1",
+        "allowed_modes": [],
+        "machine": "mac",
+        "workspace": "/project/a",
+        "launcher": "cc-wrap",
+        "host": "herdr",
+        "agent": "claude",
+    }
+
+    def row(self, **overrides):
+        row = dict(self.BASE_ROW)
+        row.update(overrides)
+        return row
+
+    def test_row_changed_compares_every_security_wire_field(self):
+        changes = {
+            "requested": "default",
+            "effective": "default",
+            "source": "owner_confirmed",
+            "reason": "blocked_dependency",
+            "revision": "rev-2",
+            "allowed_modes": ["default"],
+            "machine": "linux",
+            "role_id": "role-1",
+            "role": "Role One",
+            "workspace": "/project/b",
+            "launcher": "claude",
+            "host": "other-host",
+            "agent": "codex",
+            "model": "model-x",
+        }
+        self.assertEqual(set(changes), set(COMPARED_ROW_FIELDS))
+        for field, value in changes.items():
+            with self.subTest(field=field):
+                changed = self.row(**{field: value})
+                self.assertTrue(row_changed(self.BASE_ROW, changed))
+                self.assertFalse(rows_equal([self.BASE_ROW], [changed]))
+
+    def test_same_revision_permission_drift_fails_closed(self):
+        for field, value in (("allowed_modes", ["default"]), ("effective", "default")):
+            with self.subTest(field=field):
+                changed = self.row(**{field: value})
+                self.assertEqual(changed["revision"], self.BASE_ROW["revision"])
+                self.assertTrue(row_changed(self.BASE_ROW, changed))
+                self.assertFalse(rows_equal([self.BASE_ROW], [changed]))
+                steps = [
+                    {"kind": "preview", "rows": [self.BASE_ROW], "ready_count": 0, "blocked_count": 1},
+                    {"kind": "confirm", "index": 0},
+                    {"kind": "server_refresh", "rows": [changed], "ready_count": 0, "blocked_count": 1},
+                    {"kind": "start"},
+                ]
+                outcome, violated = replay(
+                    steps, f"same-revision-{field}", mutation="retain_confirmation_across_refresh"
+                )
+                self.assertTrue(violated)
+                self.assertEqual(outcome, "refused")
+
+    def test_canonical_row_normalizes_omitted_optional_fields_and_empty_modes(self):
+        omitted = {
+            key: value
+            for key, value in self.BASE_ROW.items()
+            if key not in ("role_id", "role", "model", "host", "allowed_modes")
+        }
+        expanded = self.row(role_id="", role="", model="", host="", allowed_modes=[])
+        self.assertFalse(row_changed(omitted, expanded))
+
+    def test_row_changed_normalizes_derived_legacy_notes(self):
+        unconfirmable = self.row(unverified_cause="computer_offline", owner_confirmable=False)
+        self.assertFalse(row_changed(self.BASE_ROW, unconfirmable))
+        self.assertTrue(owner_confirmable(self.BASE_ROW))
+        self.assertFalse(owner_confirmable(unconfirmable))
 
 
 class CounterexampleFixturesTest(unittest.TestCase):

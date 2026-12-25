@@ -1710,8 +1710,9 @@ Compaction invalidates the Persona tool receipt. The companion can renew it with
 that same live process with unchanged settings. It cannot start a replacement, reload an evicted session
 or replay a rejected prompt. A refusal before the write returns `compact_failed` with `delivered: "none"`.
 
-The prompt can stay open after the checkpoint, for example when a restart notice wakes the model and it leaves a
-background command running. Once exported work follows the checkpoint, the queued messages are steered into
+For bare, compact-only and silent compaction, a complete agy restart notice (bare or sent by `system`) alone
+does not keep the prompt open after the checkpoint if no background task or subagent was working at dispatch.
+Other system messages still keep it open. Once exported work follows the checkpoint, the queued messages are steered into
 that prompt in order, under the same conditions as Send Now, and later messages are steered instead of queued. A
 `/compact` that answers at its checkpoint leaves its queue to run as turns of their own, and other turns keep the
 queue as described above.

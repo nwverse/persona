@@ -138,6 +138,7 @@ type syncState struct {
 	Picks    []string               `json:"picks,omitempty"`    // to-dos the owner picked
 	Held     map[string]string      `json:"held,omitempty"`     // to-dos not sent, by ID, with their title
 	Next     string                 `json:"next,omitempty"`     // the linked issue the next run begins with
+	Settled  string                 `json:"settled,omitempty"`  // the pair settled long ago the next run looks at first
 	Alike    map[string]string      `json:"alike,omitempty"`    // to-dos not synced because their notes are those of an issue's to-do
 	Bindings map[string]syncBinding `json:"bindings,omitempty"` // by project ID
 

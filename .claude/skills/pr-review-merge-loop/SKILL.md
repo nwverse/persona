@@ -56,13 +56,13 @@ and `architecture` lenses (ordinary single-domain PRs run one lens; high-risk pa
 lens) and skips lockfiles and generated files; Stage 2 runs an independent read-only adversarial verifier
 only when Stage 1 produced a candidate P0/P1 (zero calls for clean or P2-only PRs), shares the single
 review deadline and fails closed by retaining unverified candidates as their original P0/P1 and category
-when budget, timeout, output or category validation fails; Stage 3 deduplicates across lenses and
-chunks using an optional internal `root_cause` identifier or the normalized summary (with conflict
-protection so distinct root causes at the same path and line are verified independently), then
-merges distinct root causes that still share one publication anchor `(path, line, severity)` into
-one finding that keeps every distinct summary and suggestion and the conservative manual-parking
-category (`architecture` > `admission` > `product`), validates changed-line anchors, orders
-`P0 → P1 → P2` and enforces `P2 <= 2` including downgraded P2s. The shipped `pr_watch.py` blocks on P0 and P1 findings
+when budget, timeout, output or category validation fails; Stage 3 runs in a fixed order:
+validates changed-line anchors, deduplicates across lenses and chunks using an optional internal
+`root_cause` identifier or the normalized summary (with conflict protection so distinct root causes
+at the same path and line are verified independently), sorts `P0 → P1 → P2`, merges distinct root
+causes that still share one publication anchor `(path, line, severity)` into one finding that keeps
+every distinct summary and suggestion and the conservative manual-parking category
+(`architecture` > `admission` > `product`), and finally enforces `P2 <= 2` including downgraded P2s. The shipped `pr_watch.py` blocks on P0 and P1 findings
 and publishes P2 findings as notes (at most two per PR), matching `ma-review`'s blocking policy;
 automatic repair is limited to P0 findings and local code/test P1 findings, while architecture,
 admission or product P1 findings stop for the author or maintainers, are never sent to automatic

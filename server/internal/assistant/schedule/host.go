@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/routinecheck"
@@ -183,8 +182,6 @@ type Host interface {
 	ValidateTaskSelections(ctx context.Context, machine string, sid string, params map[string]any, promptSelections bool) error
 	// WaitKey is Service.waitKey (1 uses).
 	WaitKey(machine string, session string, c proto.Session) string
-	// WaitPreparedCard is Service.waitPreparedCard (1 uses).
-	WaitPreparedCard(ctx context.Context, ix proto.Interaction, op approval.Operation) (approval.Outcome, error)
 	// WorkEntry is Service.workEntry (2 uses).
 	WorkEntry(k [2]string) (db.SessionWork, bool)
 	// The root's rules and shared constants the schedule asks for (schedule.map's c.host ident lines).
@@ -270,10 +267,6 @@ type Component struct {
 	// transientRand overrides the jitter RNG for transient retry backoff in tests; nil uses math/rand/v2.Int64N.
 	transientRand func(int64) int64
 
-	// fleetAutonomyAllowed and fleetAutonomyAudit are wired by schedule_wire.go without widening Host.
-	fleetAutonomyAllowed func(ctx context.Context, callerMachine, callerSession, targetMachine string) bool
-	fleetAutonomyAudit   func(ctx context.Context, machine, session, toolName, op, setting, summary string, before, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, save func(context.Context) error) error
-
 	// scriptNodeCapable, scriptManagerID and scriptConsumers are wired without widening Host.
 	scriptNodeCapable func(machine string) bool
 	scriptManagerID   string
@@ -284,15 +277,6 @@ type Component struct {
 	// dispatch. It is wired by the assistant composition root without widening Host.
 	ownedSlotsMu      sync.RWMutex
 	ownedSlotResolver func(Task) (modapi.ScheduleConsumer, error)
-}
-
-// SetFleetAutonomy wires the fail-closed confirmed-fleet caller check and write-ahead audit recorder.
-func (c *Component) SetFleetAutonomy(
-	allowed func(ctx context.Context, callerMachine, callerSession, targetMachine string) bool,
-	audit func(ctx context.Context, machine, session, toolName, op, setting, summary string, before, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, save func(context.Context) error) error,
-) {
-	c.fleetAutonomyAllowed = allowed
-	c.fleetAutonomyAudit = audit
 }
 
 // SetScriptNodeCapable wires the fail-closed nodeproto.ScheduledScript capability check without widening Host.

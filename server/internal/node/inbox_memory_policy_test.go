@@ -67,6 +67,13 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 		writer := newOneMemoryNode(t)
 		writer.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true}, time.Now())
 		checkMemory(t, writer, "ordinary-claude", baseSettings, true)
+		writer.state.put("owner", sessionState{Cwd: writer.cwd, Origin: "user", OriginKnown: true})
+		if _, ok := writer.sessionAllowsMemoryTools("owner"); ok {
+			t.Fatal("primary writer left local memory tools available")
+		}
+		if !strings.Contains(writer.runtimeInstructionsWithTools(writer.cwd, "", false), "memory_remember") {
+			t.Fatal("first turn omitted the primary writer")
+		}
 	})
 
 	// Defense-in-depth: if a Claude PermissionRequest hook ever fires for a write into the shared memory directory

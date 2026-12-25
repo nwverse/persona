@@ -1,5 +1,6 @@
 import MarkdownUI
 import PersonaKit
+import PersonaWire
 import SwiftUI
 import CoreText
 import UIKit
@@ -148,19 +149,7 @@ private struct SelectableInLift: ViewModifier {
         guard case .reply = words else {
             return PathText.linked(text, PathRefs.find(in: text), web: true, link: .clear, model: model, scope: scope, pin: nil).map { String($0.words.characters) } ?? text
         }
-        guard let scope else { return text }
-        let all = PathMarkdown(text).nameable
-        // Each part of a long answer by itself, as its row draws it.
-        let lines = text.components(separatedBy: "\n"), starts = parts.filter { $0 > 0 && $0 < lines.count }
-        return zip([0] + starts, starts + [lines.count]).map { from, to in
-            let part = lines[from..<max(from, to)].joined(separator: "\n"), paths = PathMarkdown(part)
-            let there = LinkedMarkdown.linkable(paths, model: model, scope: scope)
-            guard !there.isEmpty else { return part }
-            let drawn = LinkedMarkdown.settled(there, model: model, scope: scope, pin: nil)
-            let names = LinkedMarkdown.names(paths, among: all).filter { drawn.contains($0.key) && model?.filePresence.kind($0.key, in: scope) == .file }
-            return paths.linked(plainCode: true, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
-        }
-        .joined(separator: "\n")
+        return LinkedMarkdown.drawn(text, parts: parts, model: model, scope: scope)
         #else
         return text
         #endif
@@ -168,6 +157,34 @@ private struct SelectableInLift: ViewModifier {
 }
 
 #if os(iOS)
+extension LinkedMarkdown {
+    /// The view over the words is drawn again and again while they are selected: what does not change is worked out once (P4).
+    private static let mendedMemo = TextMemo<String>(limit: 8), pathsMemo = TextMemo<PathMarkdown>(limit: 64)
+
+    /// A reply's text with its files as its rows draw them, for the text view over them: its bold beside Chinese punctuation mended
+    /// first (`CJKEmphasis`), as the rows' is, or the two would not agree on which paths are links; a block's translation under it as
+    /// it is, as its slot draws it.
+    static func drawn(_ text: String, parts: [Int], model: AppModel?, scope: FileScope?) -> String {
+        guard let scope else { return text }
+        let written = text.components(separatedBy: "\n"), mended = Self.mendedMemo(text) { CJKEmphasis.apply($0) }
+        var lines = mended.components(separatedBy: "\n")
+        if lines.count == written.count {
+            for (n, line) in written.enumerated() where [ReplyTranslationText.translationLine, ReplyTranslationText.headingTranslationLine].contains(line.first) { lines[n] = line }
+        }
+        // Each part of a long answer by itself, as its row draws it.
+        let all = Self.pathsMemo(mended) { PathMarkdown($0) }.nameable, starts = parts.filter { $0 > 0 && $0 < lines.count }
+        return zip([0] + starts, starts + [lines.count]).map { from, to in
+            let part = lines[from..<max(from, to)].joined(separator: "\n"), paths = Self.pathsMemo(part) { PathMarkdown($0) }
+            let there = Self.linkable(paths, model: model, scope: scope)
+            guard !there.isEmpty else { return part }
+            let drawn = Self.settled(there, model: model, scope: scope, pin: nil)
+            let names = Self.names(paths, among: all).filter { drawn.contains($0.key) && model?.filePresence.kind($0.key, in: scope) == .file }
+            return paths.linked(plainCode: true, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
+        }
+        .joined(separator: "\n")
+    }
+}
+
 /// A long press on the lifted message: where it landed, in the window, for its words to be selected there.
 /// iOS only: `UIGestureRecognizerRepresentable` is not available on visionOS.
 struct LiftPress: UIGestureRecognizerRepresentable {

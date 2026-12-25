@@ -251,6 +251,13 @@ type Registry struct {
 	// shape alone never prove its source. The composition root owns the product-specific shape; nil keeps the
 	// generic gate for every package.
 	TriageRulesExempt func(m *Manifest, source Source, verifiedOfficial bool) bool
+	// HostManagedTool reports that the host composition owns a reserved mcp_tools
+	// name for extensionID (its definition and execution are offered through the
+	// host-managed seam). Such an extension may still declare the same name in its
+	// manifest for older managers that lack the host offer; the manager deduplicates
+	// the two declarations at listing. Any other extension remains refused by the
+	// exact-name and family reservations. Nil keeps the strict hub-ownership rule.
+	HostManagedTool func(extensionID, toolID string) bool
 
 	operationMu sync.Mutex // serializes package/record changes, including plan recovery and cleanup
 	planProblem error      // while a commit confirmation or package recovery is unresolved, no new writes; wait for a reload

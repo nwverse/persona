@@ -233,12 +233,19 @@ func (c *syncRun) pass(ctx context.Context) error {
 	for _, r := range list {
 		c.rows[r.ID] = r
 	}
-	var ids []string
+	var ids, settled []string
 	for id, l := range c.st.Links {
 		if !l.Ended && !c.settledLongAgo(l) || c.st.Choices[id] != "" {
 			ids = append(ids, id)
+		} else if !l.Ended {
+			settled = append(settled, id)
 		}
 	}
+	reopened, err := c.reopened(ctx, settled)
+	if err != nil {
+		return err
+	}
+	ids = append(ids, reopened...)
 	slices.Sort(ids)
 	if c.issues, err = c.linked(ctx, ids); err != nil {
 		return err
@@ -358,12 +365,38 @@ func (c *syncRun) outOfSight(ctx context.Context, ids []string) (map[string]bool
 func (c *syncRun) update(change func(*syncState)) error { return c.s.store.updateAt(c.gen, change) }
 
 // settledLongAgo reports a pair closed on both sides whose issue has not changed for a month.
-// It is no longer asked for by ID; reopening its to-do brings it back.
+// It is asked for only in its turn; reopening either side brings it back.
 func (c *syncRun) settledLongAgo(l syncLink) bool {
 	at, err := time.Parse(time.RFC3339, l.Linear.Version)
 	return err == nil && l.Pending == nil && l.Notice == "" && len(l.Conflicts)+len(l.Hints) == 0 &&
 		l.Persona.Status != statusOpen && l.Linear.Status != statusOpen && c.now.Sub(at) > 30*24*time.Hour &&
 		(c.rows[l.TodoID].ID == "" || c.rows[l.TodoID].side().Status != statusOpen)
+}
+
+// reopened are those of the pairs settled long ago whose issue is open again. A run asks for one
+// page of them and the next run goes on behind it, so any number costs one request a run.
+func (c *syncRun) reopened(ctx context.Context, settled []string) ([]string, error) {
+	if len(settled) == 0 {
+		return nil, nil
+	}
+	slices.Sort(settled)
+	if len(settled) > syncPageSize {
+		start, _ := slices.BinarySearch(settled, c.st.Settled)
+		settled = slices.Concat(settled[start:], settled[:start])
+		next := settled[syncPageSize]
+		settled = settled[:syncPageSize]
+		if err := c.update(func(st *syncState) { st.Settled = next }); err != nil {
+			return nil, err
+		}
+	}
+	issues, err := c.linked(ctx, settled)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(settled, func(id string) bool {
+		it, found := issues[id]
+		return !found || it.Trashed || issueSide(it).Status != statusOpen
+	}), nil
 }
 
 func (c *syncRun) linked(ctx context.Context, ids []string) (map[string]syncIssue, error) {
@@ -746,7 +779,7 @@ func (c *syncRun) toPersona(ctx context.Context, l *syncLink, field, value, pers
 		if field == fieldPlace {
 			return c.s.hub.File(ctx, row, c.places.direction[value])
 		}
-		return c.s.hub.UpdatePersonal(ctx, l.TodoID, title, finished)
+		return c.s.hub.UpdatePersonal(ctx, row, title, finished)
 	})
 	if !done || err != nil {
 		return false, err
