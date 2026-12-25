@@ -379,9 +379,9 @@ the item, the node asks Orca for the page. Checked on isolated runtimes of Orca 
   stays in the text as it was written.
 - **In which chats.** In a Claude transcript only on lines written in an Orca chat (Claude Code records `"entrypoint":"orca"` on each); elsewhere the text is about the
   feature and stays. A Codex rollout names its client once, at its start, which a read of its end does not see, so Codex replies are read the same whoever ran them.
-  Transcripts of other agents keep the line. So does what is read from Orca's journal, the chats of other agents (`chatItems`) and the bots' log: their pages come with
-  the rest of what the journal has (#41189).
-- **Getting the page** (`orcahost/visual.go`). `session.visualization` looks up the item and asks Orca, by the chat and the bare name (`agentSession.readVisual`).
+  Transcripts of other agents keep the line. A chat read from Orca's journal shows its pages the same way (`itemWriter.reply`), whichever agent it has: the page keeps its number while the
+  reply grows. A line of another tool's page (`::persona-visual`) stays there as written, since it names a file of the computer and the bridge only reads what the chat's folder has.
+- **Getting the page** (`orcahost/visual.go`). `session.visualization` looks up the item, in the transcript or by the bridge in the journal, and asks Orca, by the chat and the bare name (`agentSession.readVisual`).
   Persona opens no path itself. The chat is the one Orca lists for the session or, once it is closed, the one the bridge's book has, so a closed chat's pages can be read
   for as long as Orca keeps them.
 - **Pictures** a page shows with `<img src>` from the chat's folder are put into it as data URLs (`agentSession.readVisualImage` with `sharedCopy`, which reads that
@@ -394,7 +394,7 @@ the item, the node asks Orca for the page. Checked on isolated runtimes of Orca 
 - **No page.** A page or chat Orca no longer has is `not_found` and an Orca without the method `unsupported`; the card keeps the title and offers Retry. While Orca is not
   running the refusal is `runtime_away` with the reason `orca_away_page`, and the card says to open Orca there.
 - **Where only words are shown** the page is named instead: at the end of the reply for an app that does not draw the item (`visualizations`, [protocol.md](../protocol/protocol.md)
-  "Pages in a reply (`visualizations`)") and for the assistant's reads of a chat, and in a preview or notification of a reply that is a page alone.
+  "Pages in a reply (`visualizations`)"), for the assistant's reads of a chat and in Agents → Bots, and in a preview or notification of a reply that is a page alone.
 
 ## Registered bot endpoints (#12610)
 

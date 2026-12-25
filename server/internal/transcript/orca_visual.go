@@ -47,6 +47,25 @@ func OrcaVisualFile(path string) (file string, ok bool) {
 	return path, true
 }
 
+// OrcaVisuals is a reply read from Orca's own journal: its words, and the pages of the chat's folder its lines name. The
+// pages other tools show (codex_visualize.go) are files of this computer, which a transcript's reader looks for: here
+// their lines stay as written.
+func OrcaVisuals(reply string) (words string, pages []VisualizationRef) {
+	if !strings.Contains(reply, orcaVisualPrefix) {
+		return reply, nil
+	}
+	return splitVisualDirectives(reply, false, true)
+}
+
+// OrcaVisualsNamed is such a reply where only words are shown: what its pages are called stands after its words.
+func OrcaVisualsNamed(reply string) string {
+	words, pages := OrcaVisuals(reply)
+	if len(pages) == 0 {
+		return reply
+	}
+	return strings.TrimSpace(words + "\n\n" + visualizationNames(pages))
+}
+
 // orcaVisualOf is the page a line of a reply names, by Orca's rules: at most three spaces before it (more is a code
 // block), quoted attributes without escapes, none twice; one not known here is passed over.
 func orcaVisualOf(line string) (VisualizationRef, bool) {
