@@ -2680,7 +2680,7 @@ Specification in [assistant-views.md](../assistant/assistant-views.md). Uses the
 
 ## Pages in a reply (#41216)
 
-A reply can show HTML pages: Codex's visualize plugin ([codex.md](../integrations/codex.md), "Visualize") and `::persona-visual` lines are `visualization` items after the reply's words, with the same `seq`. The app draws them as the web does; it says so with `visualizations` in `client_hello.features`.
+A reply can show HTML pages: from Codex's visualize plugin ([codex.md](../integrations/codex.md), "Visualize"), a `::persona-visual` line or an Orca chat's inline visual ([orca.md](../integrations/orca.md), "Inline visuals (#41194)"). Each is a `visualization` item after the reply's words, with the same `seq`, and the app draws it as the web does. It says so with `visualizations` in `client_hello.features` and on every read of items (`X-Persona-Features`): for a client that does not, the hub names the page in the reply's words, and the app keeps what it reads.
 
 | Part | Location |
 | --- | --- |
