@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -94,6 +95,15 @@ func (q *writeQuiescer) end() {
 		q.idle = nil
 	}
 	q.mu.Unlock()
+}
+
+// writeGate adapts q (nil-safe) into the narrow pause/resume admission contract
+// shared by the hub's push subsystems and hub/push/app runtimes.
+func (q *writeQuiescer) writeGate() pushapp.WriteGate {
+	if q == nil {
+		return pushapp.WriteGate{}
+	}
+	return pushapp.NewWriteGate(quiesceHeld, q.beginOrDefer, q.end)
 }
 
 func (h *Hub) pauseForSwitch(ctx context.Context) error {
@@ -309,10 +319,8 @@ func (h *Hub) resumeDevelopmentWriters() {
 	h.scheduleDeviceSessionFinishes()
 	h.lockTests.wake()
 	h.resumeMachineEntries()
-	h.live.resumeWrites()
+	h.resumePushWriters()
 	h.wakeClientOps()
-	h.push.resumeWrites()
-	h.resumePushGradingLayerReconcile()
 	h.resumePersonaTiers()
 	h.resumeMeshPersist()
 	h.resumeAssistantProfile()

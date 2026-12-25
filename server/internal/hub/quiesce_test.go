@@ -1412,9 +1412,7 @@ func TestResumedLiveActivitySaveCannotOverwriteNewerUpdate(t *testing.T) {
 			newerDone <- la.updateContext(ctx, "dev1", func(v *db.LiveActivity) { v.PushToken = "new-tok" })
 		}()
 		waitFor(t, "newer Live Activity update queued", func() bool {
-			la.mu.Lock()
-			defer la.mu.Unlock()
-			return la.rowGen["dev1"] >= 2
+			return la.saves.Generation("dev1") >= 2
 		})
 		close(releaseOld)
 		select {
@@ -1447,9 +1445,7 @@ func TestResumedLiveActivitySaveCannotOverwriteNewerUpdate(t *testing.T) {
 		if err := la.updateContext(ctx, "dev1", func(v *db.LiveActivity) { v.PushToken = "old-tok" }); err != nil {
 			t.Fatal(err)
 		}
-		la.mu.Lock()
-		devMu := la.deviceSaveMuLocked("dev1")
-		la.mu.Unlock()
+		devMu := la.saves.DeviceLock("dev1")
 
 		devMu.Lock()
 		h.resumeDevelopmentWriters()
@@ -1458,9 +1454,7 @@ func TestResumedLiveActivitySaveCannotOverwriteNewerUpdate(t *testing.T) {
 			newerDone <- la.updateContext(ctx, "dev1", func(v *db.LiveActivity) { v.PushToken = "new-tok" })
 		}()
 		waitFor(t, "newer Live Activity update queued", func() bool {
-			la.mu.Lock()
-			defer la.mu.Unlock()
-			return la.rowGen["dev1"] >= 2
+			return la.saves.Generation("dev1") >= 2
 		})
 		devMu.Unlock()
 		select {
@@ -2192,272 +2186,267 @@ func TestFinishDeviceSessionIsNonBlockingAndSerialized(t *testing.T) {
 	})
 }
 
-type failingMiddleLiveActivityStore struct {
-	*meshStore
-	mu     sync.Mutex
-	tokens []string
-	onSave func(db.LiveActivity) error
-}
+// Deferred APNs/relay dead-token forgets must not delete a device that was
+// revoked and re-registered under a new credential, even when the physical
+// phone presents the exact same APNs token and relay URL under a frozen clock.
+func TestPushDeferredForgetDoesNotClobberRevokedAndReregisteredSameToken(t *testing.T) {
+	for _, mode := range []string{"revoke-before-resume", "revoke-after-resume-pop"} {
+		t.Run(mode, func(t *testing.T) {
+			h := newTestHub(t)
+			rows := &deviceRows{rows: map[string]db.Device{}}
+			h.store, h.push.store, h.push.quiesce = rows, rows, &h.quiesce
+			fixed := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+			h.push.now = func() time.Time { return fixed }
 
-func (s *failingMiddleLiveActivityStore) SaveLiveActivity(_ context.Context, v db.LiveActivity) error {
-	s.mu.Lock()
-	s.tokens = append(s.tokens, v.PushToStartToken)
-	s.mu.Unlock()
-	if s.onSave != nil {
-		return s.onSave(v)
-	}
-	return nil
-}
-
-// When one flush loop drains three generations (1: ok, 2: error, 3: ok) while
-// callers wait on devMu, the middle caller still receives its SaveLiveActivity
-// error instead of seeing the newest generation's nil result.
-func TestLiveActivitySaveRetainsIntermediateFailureForWaiter(t *testing.T) {
-	h := newTestHub(t)
-	middleErr := db.ErrPushRegistrationConflict
-	gen1Entered := make(chan struct{})
-	releaseGen1 := make(chan struct{})
-	gen2Entered := make(chan struct{})
-	releaseGen2 := make(chan struct{})
-	var gen1Once, gen2Once sync.Once
-	store := &failingMiddleLiveActivityStore{
-		meshStore: newMeshStore(),
-		onSave: func(v db.LiveActivity) error {
-			switch v.PushToStartToken {
-			case "tok-1":
-				gen1Once.Do(func() {
-					close(gen1Entered)
-					<-releaseGen1
-				})
-				return nil
-			case "tok-2":
-				gen2Once.Do(func() {
-					close(gen2Entered)
-					<-releaseGen2
-				})
-				return middleErr
-			case "tok-3":
-				return nil
-			default:
-				return nil
+			old := Device{
+				DeviceID: "phone-1", Name: "Phone", Kind: "iphone",
+				Credential: "cred-old", CredentialID: "cred-old",
+				APNSToken: "reused-tok", RelayURL: "https://relay.example.com",
+				RelayGrant: "grant-old", PushKey: "pk-same", Topic: "app.example", APNSEnv: "production",
 			}
-		},
-	}
-	h.store = store
-	la := h.live
-	ctx := context.Background()
-
-	err1Ch := make(chan error, 1)
-	go func() {
-		err1Ch <- la.updateContext(ctx, "dev1", func(v *db.LiveActivity) { v.PushToStartToken = "tok-1" })
-	}()
-	select {
-	case <-gen1Entered:
-	case <-time.After(time.Second):
-		t.Fatal("gen 1 save did not start")
-	}
-
-	// Queue gen 2 while gen 1 holds devMu.
-	err2Ch := make(chan error, 1)
-	go func() {
-		err2Ch <- la.updateContext(ctx, "dev1", func(v *db.LiveActivity) { v.PushToStartToken = "tok-2" })
-	}()
-	waitFor(t, "gen 2 queued", func() bool {
-		la.mu.Lock()
-		defer la.mu.Unlock()
-		return la.rowGen["dev1"] == 2
-	})
-
-	// Finish gen 1 so the same flush loop picks up gen 2.
-	close(releaseGen1)
-	select {
-	case <-gen2Entered:
-	case <-time.After(time.Second):
-		t.Fatal("gen 2 save did not start")
-	}
-
-	// Queue gen 3 while gen 2 is still in flight in caller 1's flush loop.
-	err3Ch := make(chan error, 1)
-	go func() {
-		err3Ch <- la.updateContext(ctx, "dev1", func(v *db.LiveActivity) { v.PushToStartToken = "tok-3" })
-	}()
-	waitFor(t, "gen 3 queued", func() bool {
-		la.mu.Lock()
-		defer la.mu.Unlock()
-		return la.rowGen["dev1"] == 3
-	})
-
-	// Release gen 2 (fails with middleErr); caller 1's loop then drains gen 3 (succeeds).
-	close(releaseGen2)
-
-	for i, tc := range []struct {
-		ch   chan error
-		want error
-	}{
-		{err1Ch, nil},
-		{err2Ch, middleErr},
-		{err3Ch, nil},
-	} {
-		select {
-		case err := <-tc.ch:
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("caller %d error = %v, want %v", i+1, err, tc.want)
+			if err := h.push.register(old); err != nil {
+				t.Fatal(err)
 			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("caller %d did not return", i+1)
-		}
-	}
-
-	store.mu.Lock()
-	gotTokens := slices.Clone(store.tokens)
-	store.mu.Unlock()
-	if !slices.Equal(gotTokens, []string{"tok-1", "tok-2", "tok-3"}) {
-		t.Fatalf("saved tokens = %v, want [tok-1 tok-2 tok-3]", gotTokens)
-	}
-	la.mu.Lock()
-	leaked := len(la.saveWaiters)
-	la.mu.Unlock()
-	if leaked != 0 {
-		t.Fatalf("saveWaiters leaked %d entries", leaked)
-	}
-}
-
-type holdDurationOrderStore struct {
-	*meshStore
-	mu        sync.Mutex
-	holds     []time.Duration
-	heldUntil map[string]time.Time
-	onHold    func(device string, asOf time.Time, hold time.Duration)
-}
-
-func (s *holdDurationOrderStore) HoldLiveActivityStart(_ context.Context, device string, asOf time.Time, hold time.Duration) (bool, error) {
-	if s.onHold != nil {
-		s.onHold(device, asOf, hold)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.holds = append(s.holds, hold)
-	if s.heldUntil == nil {
-		s.heldUntil = map[string]time.Time{}
-	}
-	s.heldUntil[device] = asOf.Add(hold)
-	return true, nil
-}
-
-// A deferred fleetMaxAge hold replayed on resume cannot land after and
-// overwrite a newer post-resume liftHold (whether background or HTTP-admitted).
-func TestLiveActivityDeferredHoldCannotOverwriteNewerLift(t *testing.T) {
-	t.Run("lift arrives before resumeWrites runs", func(t *testing.T) {
-		for _, heldCtx := range []bool{false, true} {
-			name := "background-ctx"
-			if heldCtx {
-				name = "quiesce-held-ctx"
+			old, _ = h.push.device("phone-1")
+			if err := h.quiesce.pause(context.Background()); err != nil {
+				t.Fatal(err)
 			}
-			t.Run(name, func(t *testing.T) {
-				h := newTestHub(t)
-				store := &holdDurationOrderStore{meshStore: newMeshStore()}
-				h.store = store
-				la := h.live
-				startAt := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-				liftAt := startAt.Add(30 * time.Second)
+			h.push.forgetIfCurrent(old)
 
-				if err := h.quiesce.pause(context.Background()); err != nil {
+			newer := old
+			newer.Credential, newer.CredentialID, newer.RelayGrant = "cred-new", "cred-new", "grant-new"
+			h.quiesce.resume()
+			if mode == "revoke-before-resume" {
+				h.revokePushCredential("cred-old")
+				if err := h.push.register(newer); err != nil {
 					t.Fatal(err)
 				}
-				la.holdStart(context.Background(), "dev1", startAt, fleetMaxAge)
+				h.resumePushWriters()
+			} else {
+				h.push.saveMu.Lock()
+				h.resumePushWriters()
+				h.push.saveMu.Unlock()
+				h.revokePushCredential("cred-old")
+				if err := h.push.register(newer); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.push.saveMu.Lock()
+			h.push.saveMu.Unlock()
 
-				// Simulate the window after quiesce.resume() before resumeWrites()'s
-				// background goroutine drains deferredHolds.
-				h.quiesce.resume()
-				liftCtx := context.Background()
-				if heldCtx {
-					if !h.quiesce.begin() {
-						t.Fatal("quiesce begin failed after resume")
-					}
-					defer h.quiesce.end()
-					liftCtx = withQuiesceHeld(liftCtx)
-				}
-				la.liftHold(liftCtx, "dev1", liftAt)
-				la.resumeWrites()
-				h.nodeWorkers.Wait()
+			got, ok := h.push.device("phone-1")
+			if !ok || got.Credential != "cred-new" || got.RelayGrant != "grant-new" {
+				t.Fatalf("device after replay = %+v (ok=%v), want cred-new", got, ok)
+			}
+			if persisted, ok, _ := rows.row("phone-1"); !ok || persisted.Credential != "cred-new" {
+				t.Fatalf("persisted device = %+v (ok=%v), want cred-new", persisted, ok)
+			}
+		})
+	}
+}
 
-				store.mu.Lock()
-				gotHolds := slices.Clone(store.holds)
-				finalDue := store.heldUntil["dev1"]
-				store.mu.Unlock()
-				if !slices.Equal(gotHolds, []time.Duration{fleetMaxAge, fleetRefresh}) {
-					t.Fatalf("hold durations = %v, want [%s %s]", gotHolds, fleetMaxAge, fleetRefresh)
-				}
-				wantDue := liftAt.Add(fleetRefresh)
-				if !finalDue.Equal(wantDue) {
-					t.Fatalf("final heldUntil = %s, want %s", finalDue, wantDue)
-				}
-			})
+// Deferred Web Push forgets and first-key dispatches must respect revocation
+// and re-subscription: stale forgets cannot drop the newer subscription, and
+// stale first-key dispatches neither mint a VAPID key nor clobber newer status.
+func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t *testing.T) {
+	t.Run("deferred forget does not clobber resubscribed browser", func(t *testing.T) {
+		f := newFakePushService(t)
+		h := webPushHub(t, f)
+		store := &bgWriteStore{meshStore: newMeshStore()}
+		h.store, h.push.web.store, h.push.web.quiesce = store, store, &h.quiesce
+		w := h.push.web
+		fixed := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+		w.now = func() time.Time { return fixed }
+
+		b := f.browser(t, "/push/same-ep")
+		sub1 := webSub{Device: "web-1", Credential: "cred-old", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth, Key: "vapid"}
+		if err := w.subscribe(sub1); err != nil {
+			t.Fatal(err)
+		}
+		sub1, _ = w.get("web-1")
+		if err := h.quiesce.pause(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		w.forgetIfCurrent(sub1)
+
+		h.quiesce.resume()
+		h.revokePushCredential("cred-old")
+		sub2 := sub1
+		sub2.Credential = "cred-new"
+		if err := w.subscribe(sub2); err != nil {
+			t.Fatal(err)
+		}
+		h.resumePushWriters()
+		w.saveMu.Lock()
+		w.saveMu.Unlock()
+
+		if got, ok := w.get("web-1"); !ok || got.Credential != "cred-new" {
+			t.Fatalf("web sub after replay = %+v (ok=%v), want cred-new", got, ok)
 		}
 	})
 
-	t.Run("lift waits for in-flight resumed hold replay", func(t *testing.T) {
-		h := newTestHub(t)
-		holdEntered := make(chan struct{})
-		releaseHold := make(chan struct{})
-		var once sync.Once
-		store := &holdDurationOrderStore{
-			meshStore: newMeshStore(),
-			onHold: func(_ string, _ time.Time, hold time.Duration) {
-				if hold == fleetMaxAge {
-					once.Do(func() {
-						close(holdEntered)
-						<-releaseHold
-					})
-				}
-			},
+	t.Run("revoked first-key deferred push skips key creation and unblocks resubscribe", func(t *testing.T) {
+		f := newFakePushService(t)
+		h := webPushHub(t, f)
+		store := &bgWriteStore{meshStore: newMeshStore()}
+		h.store, h.push.web.store, h.push.web.quiesce = store, store, &h.quiesce
+		w := h.push.web
+
+		b := f.browser(t, "/push/revoke-key")
+		sub1 := webSub{Device: "web-rk", Credential: "cred-1", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}
+		if err := w.subscribe(sub1); err != nil {
+			t.Fatal(err)
 		}
-		h.store = store
-		la := h.live
-		startAt := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-		liftAt := startAt.Add(30 * time.Second)
+		sub1, _ = w.get(sub1.Device)
+		retired := make(chan error, 1)
+		w.sent = func(_ string, _ int, err error) {
+			if errors.Is(err, errWebPushRetired) {
+				select {
+				case retired <- err:
+				default:
+				}
+			}
+		}
 
 		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		la.holdStart(context.Background(), "dev1", startAt, fleetMaxAge)
+		w.dispatch(sub1, []byte(`{"v":1,"title":"stale"}`), webpush.Message{TTL: webPushTTL})
+		waitFor(t, "stale first-key push deferred", func() bool {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			return len(w.pendingPushes) == 1
+		})
 
+		h.revokePushCredential("cred-1")
 		h.resumeDevelopmentWriters()
 		select {
-		case <-holdEntered:
+		case <-retired:
 		case <-time.After(2 * time.Second):
-			t.Fatal("resumed hold replay did not start")
+			t.Fatal("revoked deferred push did not retire on resume")
 		}
+		if n := store.settingWrites(webPushKeysSetting); n != 0 {
+			t.Fatalf("VAPID key writes = %d, want 0 for revoked subscription", n)
+		}
+		f.none(t)
 
-		liftDone := make(chan struct{})
-		go func() {
-			la.liftHold(context.Background(), "dev1", liftAt)
-			close(liftDone)
-		}()
-		select {
-		case <-liftDone:
-			t.Fatal("liftHold completed before in-flight deferred hold finished")
-		case <-time.After(25 * time.Millisecond):
+		// Re-subscribe on the same endpoint and verify a new dispatch succeeds cleanly.
+		sub2 := sub1
+		sub2.Credential = "cred-2"
+		if err := w.subscribe(sub2); err != nil {
+			t.Fatal(err)
 		}
+		sub2, _ = w.get(sub2.Device)
+		w.dispatch(sub2, []byte(`{"v":1,"title":"fresh"}`), webpush.Message{TTL: webPushTTL})
+		if got := webOpened(t, b, f.next(t)); got["title"] != "fresh" {
+			t.Fatalf("delivered = %v, want fresh", got)
+		}
+		waitFor(t, "queue tail cleaned up", func() bool {
+			w.queueMu.Lock()
+			defer w.queueMu.Unlock()
+			return len(w.tails) == 0
+		})
+	})
+}
 
-		close(releaseHold)
-		select {
-		case <-liftDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("liftHold did not complete after deferred hold finished")
+// Deferred Live Activity saves and holds are dropped when the credential is
+// revoked, in-flight resumed saves drain before revocation returns so a newer
+// re-registration wins, and late 410 Gone callbacks never resurrect deleted rows.
+func TestLiveActivityPausedSaveAndHoldInvalidatedByRevokeAndReregister(t *testing.T) {
+	t.Run("paused save and hold dropped on revoke", func(t *testing.T) {
+		h := newTestHub(t)
+		store := &liveActivityOrderStore{meshStore: newMeshStore()}
+		h.store, h.push.store = store, store
+		if err := h.push.register(Device{DeviceID: "dev1", Credential: "cred-1", CredentialID: "cred-1", APNSToken: "apns"}); err != nil {
+			t.Fatal(err)
 		}
+		if err := h.quiesce.pause(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) { v.PushToken = "stale-tok" }); err != nil {
+			t.Fatal(err)
+		}
+		h.live.holdStart(context.Background(), "dev1", time.Now(), fleetMaxAge)
+
+		h.revokePushCredential("cred-1")
+		h.resumeDevelopmentWriters()
 		h.nodeWorkers.Wait()
 
 		store.mu.Lock()
-		gotHolds := slices.Clone(store.holds)
-		finalDue := store.heldUntil["dev1"]
+		events := slices.Clone(store.events)
 		store.mu.Unlock()
-		if !slices.Equal(gotHolds, []time.Duration{fleetMaxAge, fleetRefresh}) {
-			t.Fatalf("hold durations = %v, want [%s %s]", gotHolds, fleetMaxAge, fleetRefresh)
+		if len(events) != 0 {
+			t.Fatalf("revoked deferred hold replayed: %v", events)
 		}
-		wantDue := liftAt.Add(fleetRefresh)
-		if !finalDue.Equal(wantDue) {
-			t.Fatalf("final heldUntil = %s, want %s", finalDue, wantDue)
+		h.live.updateIfPresent("dev1", func(v *db.LiveActivity) bool {
+			v.PushToken, v.ActivityID = "", ""
+			return true
+		})
+		h.live.mu.Lock()
+		_, resurrected := h.live.rows["dev1"]
+		h.live.mu.Unlock()
+		if resurrected {
+			t.Fatal("late callback resurrected revoked Live Activity row")
+		}
+	})
+
+	t.Run("in-flight resumed save drains before revoke returns and newer update wins", func(t *testing.T) {
+		h := newTestHub(t)
+		store := &hookedSettingsStore{meshStore: newMeshStore()}
+		h.store, h.push.store = store, store
+		if err := h.push.register(Device{DeviceID: "dev1", Credential: "cred-1", CredentialID: "cred-1", APNSToken: "apns-1"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.quiesce.pause(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) { v.PushToken = "stale-tok" }); err != nil {
+			t.Fatal(err)
+		}
+
+		inOld := make(chan struct{})
+		releaseOld := make(chan struct{})
+		var once sync.Once
+		store.onSave = func(v db.LiveActivity) {
+			if v.PushToken == "stale-tok" {
+				once.Do(func() { close(inOld); <-releaseOld })
+			}
+		}
+
+		h.resumeDevelopmentWriters()
+		select {
+		case <-inOld:
+		case <-time.After(2 * time.Second):
+			t.Fatal("resumed save did not start")
+		}
+		revokeDone := make(chan struct{})
+		go func() {
+			defer close(revokeDone)
+			h.revokePushCredential("cred-1")
+		}()
+		select {
+		case <-revokeDone:
+			t.Fatal("revokePushCredential returned while stale save was in flight")
+		case <-time.After(25 * time.Millisecond):
+		}
+		close(releaseOld)
+		select {
+		case <-revokeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("revokePushCredential did not finish")
+		}
+		if err := h.push.register(Device{DeviceID: "dev1", Credential: "cred-2", CredentialID: "cred-2", APNSToken: "apns-2"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.live.updateContext(context.Background(), "dev1", func(v *db.LiveActivity) { v.PushToken = "fresh-tok" }); err != nil {
+			t.Fatal(err)
+		}
+		h.nodeWorkers.Wait()
+		store.hookMu.Lock()
+		got := store.laLast.PushToken
+		store.hookMu.Unlock()
+		if got != "fresh-tok" {
+			t.Fatalf("final persisted token = %q, want fresh-tok", got)
 		}
 	})
 }
