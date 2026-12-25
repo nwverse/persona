@@ -588,32 +588,27 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     const add = (to: QueuedInput, others: OtherSend[]) => {
       if (others.length) markers.set(to, { ...to.dispatch!, others: [...to.dispatch!.others ?? [], ...others].slice(0, MAX_OTHERS) });
     };
-    const state = journal.state(rawId), mark = `sent ${digest(words)} `;
-    let waits = false;
-    for (const other of state?.inputs ?? []) {
-      if (other === input || wordsOf(other.text, other.images) !== words) continue;
-      if (other.dispatch) add(other, [{ at, images: images.length }]);
-      else waits = true;
+    for (const other of journal.restore(rawId)) {
+      if (other !== input && other.dispatch && wordsOf(other.text, other.images) === words) add(other, [{ at, images: images.length }]);
     }
     const recent = (sent: { at: number }) => at - sent.at <= CLAIM_WINDOW_MS + 1_000;
+    // A restart forgets lately. The receipts keep the last minute: a message sent soon after it needs them.
+    const mark = `sent ${digest(words)} `, receipts = (journal.state(rawId)?.receipts ?? []).filter(({ onceId }) =>
+      !onceId?.startsWith("sent ") || recent(JSON.parse(onceId.slice(mark.length))));
     lately = lately.filter(sent => recent(sent) || sent.running());
     if (input?.dispatch) {
       const same: OtherSend[] = lately.filter(sent => sent.rawId === rawId && sent.words === words)
         .map(sent => ({ at: sent.at, images: sent.images, ...(recent(sent) ? {} : { open: true as const }) }));
       const noted = same.map(sent => sent.at);
-      for (const { onceId } of state!.receipts) {
+      for (const { onceId } of receipts) {
         const sent = onceId?.startsWith(mark) && JSON.parse(onceId.slice(mark.length)) as OtherSend;
-        if (sent && recent(sent) && !noted.includes(sent.at)) same.push(sent);
+        if (sent && !noted.includes(sent.at)) same.push(sent);
       }
       add(input, same);
     }
     lately.push({ rawId, words, at, images: images.length, by, running });
     // It holds in memory also when the write fails, and must not hold back the message that goes out.
-    try {
-      if (markers.size) journal.remark(rawId, markers);
-      // The same words still wait to go out, maybe after a restart that forgets this send: a receipt keeps it.
-      if (waits) journal.replace(rawId, [{ text: "", images: [], onceId: mark + JSON.stringify({ at, images: images.length }) }], []);
-    } catch {}
+    try { journal.remark(rawId, markers, [...receipts, { onceId: mark + JSON.stringify({ at, images: images.length }) }]); } catch {}
   }
   const verifiedMedia = new WeakMap<NativeStep, VerifiedMediaEntry>();
   const verifiedMediaByKey = new Map<string, string[] | null>();

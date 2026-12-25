@@ -703,7 +703,7 @@ function lostMessage(t) {
   const recorded = (step_index, content = 'Go on') => ({ type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content,
     step_index, created_at: new Date(Math.floor(Date.now() / 1000) * 1000).toISOString() })
   const restarted = () => { const next = open(); next.restore(SESSION); return next }
-  return { q, queue, recorded, restarted, pass: ms => t.mock.timers.setTime(Date.now() + ms) }
+  return { dir, q, queue, recorded, restarted, pass: ms => t.mock.timers.setTime(Date.now() + ms) }
 }
 
 for (const [what, wait] of [['at once', 200], ['20 s later', 20_000], ['an hour later', 3_600_000]]) {
@@ -854,6 +854,35 @@ test('the same words queued all day hold no later message back and confirm no lo
   q.sentDirectly(SESSION, 'Go on', [])
   await q.reconcile(SESSION, [...steps, recorded(60)], () => false)
   assert.equal(q.lookup(SESSION, 'm39'), 'uncertain')
+})
+
+test('a message queued after a restart is not confirmed by the same words sent directly just before it', async t => {
+  for (const [what, gap, both] of [['lost', 200, false], ['recorded too', 200, true], ['a minute later', 62_000, false]]) {
+    const { q, restarted, recorded, pass } = lostMessage(t)
+    q.sentDirectly(SESSION, 'Go\u200b on', []) // nothing is queued, and no queue was ever saved
+    pass(gap)
+    const next = restarted(), later = { text: 'Go on', images: [], clientMsgId: 'later' }
+    next.replace(SESSION, [], [later])
+    next.dispatch(SESSION, later, 2, 10)
+    const steps = [recorded(11), ...(both ? [recorded(12)] : [])], found = both || gap > 61_000
+    assert.deepEqual(await next.reconcile(SESSION, steps, () => false), found ? [] : undefined, what)
+    assert.equal(next.lookup(SESSION, 'later'), found ? 'confirmed' : 'uncertain', what)
+    t.mock.timers.reset()
+  }
+})
+
+test('the notes of what went out stay few and push no real receipt out', async t => {
+  const { dir, q, recorded, pass } = lostMessage(t)
+  const first = { text: 'Check the build', images: [], clientMsgId: 'first' }
+  q.replace(SESSION, [], [first])
+  q.dispatch(SESSION, first, 1, 10)
+  await q.reconcile(SESSION, [recorded(11, 'Check the build')], () => false)
+  for (let i = 0; i < 600; i++) { pass(10_000); q.sentDirectly(SESSION, `Go on ${i}`, []) }
+  assert.equal(q.lookup(SESSION, 'first'), 'confirmed')
+  const file = readdirSync(join(dir, 'brain', SESSION)).find(name => name.startsWith('.persona-queue-'))
+  const { receipts, onceReceipts } = JSON.parse(readFileSync(join(dir, 'brain', SESSION, file), 'utf8'))
+  assert.equal(receipts.length, 1)
+  assert.ok(onceReceipts.length <= 8, `${onceReceipts.length} notes`)
 })
 
 test('two sends in one millisecond before a restart still count as two', async t => {

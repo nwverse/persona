@@ -4,7 +4,7 @@
   "tsconfigSha256": "7a4f9c666ce2aabd39c7b37a3893ce108e8ceadb2cc1b81d67e1a148b68739ea",
   "buildScriptSha256": "6c1dcb45bc6c9f01e383cefe4e792c8a0e63acec941d06d1d709567571bf2497",
   "typeDeclarations": {
-    "src/types/queue-journal.d.ts": "37e88afb3ded6795d47fe2e329b4d6b136cc439e17f5c15426b153f2d9bca7c6",
+    "src/types/queue-journal.d.ts": "b1fb8931a5ec8fc38a4a18ed5f5594d110afaffd8e756b6d0e18e1f3527d624a",
     "src/types/runtime-sdk.d.ts": "060385527c318962793e4e1d2cc2e24001434390888a5c23d85f47db0c49b83b",
     "src/types/turn-lifecycle-dependencies.d.ts": "72e27f1a6ca2fc9f5a056af82917436db8f2af020521b81a66dd76c0753decc9"
   },
@@ -125,9 +125,9 @@
       "outSha256": "8c3cfc8a64cbe146595dd432535146754853526b80925e918ba82aaecec32390"
     },
     "src/queued-inputs.ts": {
-      "srcSha256": "2cba17395b6be5b160fd5fce0fdf1f0fad8183c3914ccb2f7af098973885cfe5",
+      "srcSha256": "0166fe501ac3bce42877fc3e8338fbed1aa463c235eb1595222d920c307eb8a9",
       "out": "lib/queued-inputs.js",
-      "outSha256": "79ea4a89cf0db4ab2e83f3796ec37592f1e5a5b60a0911c3ee4e10e343d88c78"
+      "outSha256": "489c1675deb9fe1862d76632f29ffa5a070923d1fb39bbc5dfcd6114f73a7965"
     },
     "src/remote-agent.ts": {
       "srcSha256": "bc71637543862ca74f3f32d7e8a25c9c7fccd11f2469d351b545ce3000df9de9",
