@@ -253,24 +253,6 @@ func (c *Curator) RefreshKBProjects(ctx context.Context) ([]entry.KBProject, err
 	return c.fetchKBProjects(ctx, true, false, "wire_places")
 }
 
-// RebuildKBProjects forces a full project-list reconciliation from the source
-// and restores both the cache and the authoritative project list in the ledger.
-// It is the recovery path for a missing, truncated, or stale ledger file after
-// a restart.
-func (c *Curator) RebuildKBProjects(ctx context.Context) ([]entry.KBProject, error) {
-	c.MarkKBProjectsDirty("")
-	projects, err := c.RefreshKBProjects(ctx)
-	if err != nil {
-		return projects, err
-	}
-	if c.St != nil && c.St.Dir != "" && len(projects) > 0 {
-		if _, werr := c.St.RebuildKBProjectsFile(projects, nil); werr != nil {
-			c.logf("exits: project ledger rebuild not saved: %v", werr)
-		}
-	}
-	return projects, nil
-}
-
 func kbCacheFullDue(fullAt string, now time.Time) bool {
 	if fullAt == "" {
 		return true
@@ -325,12 +307,9 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 	epoch := rt.epoch
 	c.kbMu.Unlock()
 
-	needsRebuild := c.St != nil && c.St.KBProjectsNeedsRebuild()
-
 	// Targeted fast path: when the cache is warm (within the 7-day full reconcile window) and only a small set
 	// of explicit project ids changed, fetch those ids directly via kb.get without issuing a full kb.list("projects").
-	// When the project ledger needs a full rebuild after missing/corrupt startup degradation, run the full list pass.
-	if !needsRebuild && !dirtyAll && len(dirty) > 0 && len(dirty) <= kbProjectsTargetedMax && len(snapshot) > 0 && !kbCacheFullDue(fullAt, now) {
+	if !dirtyAll && len(dirty) > 0 && len(dirty) <= kbProjectsTargetedMax && len(snapshot) > 0 && !kbCacheFullDue(fullAt, now) {
 		if projects, handled, err := c.fetchKBProjectsTargeted(ctx, src, nowText, snapshot, dirty, epoch, strict, notify, logPrefix); handled {
 			return projects, err
 		}
@@ -500,19 +479,7 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 		}
 	}
 	if c.St != nil && c.St.Dir != "" {
-		if c.St.KBProjectsNeedsRebuild() && failures == 0 && !isDryRunContext(ctx) {
-			if c.St.TxnActive() {
-				c.St.StageKBProjectsCache(cache)
-			} else if _, werr := c.St.RebuildKBProjectsFile(projects, cache); werr != nil {
-				if errors.Is(werr, store.ErrTxnActive) {
-					c.St.StageKBProjectsCache(cache)
-				} else {
-					c.logf("%s: project ledger rebuild not saved: %v", logPrefix, werr)
-				}
-			}
-		} else {
-			c.persistKBProjects(ctx, cache)
-		}
+		c.persistKBProjects(ctx, cache)
 	}
 	if notify && failures == 0 && c.OnKBProjects != nil && ctx.Err() == nil {
 		c.OnKBProjects(cloneKBProjectList(projects))

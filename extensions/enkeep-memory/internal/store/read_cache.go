@@ -61,8 +61,8 @@ type readCacheItem struct {
 }
 
 // serveReadCache is a concurrency-safe byte-billed LRU. It performs no disk or
-// sidecar I/O under its own lock; callers fetch values outside the lock and
-// insert them afterwards with the generation captured under the sidecar read lock.
+// sidecar I/O under its own lock; sidecar readers insert decoded values while
+// still holding their sidecar ioMu.RLock (lock order: ioMu -> readCache.mu).
 type serveReadCache struct {
 	mu       sync.Mutex
 	maxBytes int64
@@ -523,13 +523,6 @@ func (s *State) readCacheGet(domain ReadCacheDomain, gen int, id string) (any, b
 		return nil, false
 	}
 	return s.readCache.get(domain, gen, id)
-}
-
-func (s *State) readCachePut(domain ReadCacheDomain, gen int, id string, value any) {
-	if s == nil || s.readCache == nil || value == nil {
-		return
-	}
-	s.readCache.put(domain, gen, id, value)
 }
 
 // readCacheResetDomain drops one domain's entries (generation replacement).

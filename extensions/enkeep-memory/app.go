@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"log"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -4409,10 +4408,20 @@ func (a *app) readWithLedgers(domains ...store.LedgerDomain) (*store.State, func
 
 // readWithItems acquires a read projection populated with legacy v3 Items on
 // demand when lazy ledgers or the items sidecar omit Items from the published
-// serving snapshot. Non-lazy stores without an items sidecar use a.read() directly.
+// serving snapshot. When items-v3.json exists, it reads the committed sidecar
+// directly via LoadReadOnlyItems without acquiring Store.mu or rewriting disk.
 func (a *app) readWithItems() (*store.State, func()) {
 	if a.c == nil || a.c.St == nil || (!a.c.St.LazyLedgersActive() && !a.c.St.HasItemsSidecar()) {
 		return a.read()
+	}
+	if a.c.St.HasItemsSidecar() {
+		st, done := a.read()
+		if items, err := store.LoadReadOnlyItems(a.c.St.Dir); err == nil {
+			cp := *st
+			cp.Items = items
+			return &cp, done
+		}
+		return st, done
 	}
 	deadline := time.Now().Add(readWithLedgersMaxWait)
 	locked := a.c.St.TryLock()
@@ -4421,34 +4430,7 @@ func (a *app) readWithItems() (*store.State, func()) {
 		locked = a.c.St.TryLock()
 	}
 	if !locked {
-		st, done := a.read()
-		if a.c.St.HasItemsSidecar() {
-			if items, err := store.LoadReadOnlyItems(a.c.St.Dir); err == nil {
-				cp := *st
-				cp.Items = items
-				return &cp, done
-			}
-		}
-		return st, done
-	}
-	if a.c.St.HasItemsSidecar() {
-		rel, err := a.c.St.AcquireItems()
-		if err != nil {
-			a.c.St.Unlock()
-			st, done := a.read()
-			if items, rerr := store.LoadReadOnlyItems(a.c.St.Dir); rerr == nil {
-				cp := *st
-				cp.Items = items
-				return &cp, done
-			}
-			return st, done
-		}
-		items := maps.Clone(a.c.St.S.Items)
-		st := a.c.St.ReadProjection(time.Now())
-		rel()
-		a.c.St.Unlock()
-		st.Items = items
-		return st, func() {}
+		return a.read()
 	}
 	st := a.c.St.ReadProjection(time.Now())
 	a.c.St.Unlock()

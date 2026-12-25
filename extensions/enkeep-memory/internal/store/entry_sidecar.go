@@ -394,6 +394,10 @@ type hotEntriesSidecar struct {
 	// progress across appends so reader fds and sparse blocks stay open.
 	readCache   atomic.Pointer[serveReadCache]
 	tailScanned int64
+
+	// testBeforeCachePut is an optional test hook invoked under ioMu.RLock right
+	// before filling readCache, to deterministically interleave concurrent writes.
+	testBeforeCachePut func(id string)
 }
 
 func (hs *hotEntriesSidecar) attachReadCache(c *serveReadCache) {
@@ -1180,22 +1184,25 @@ func (hs *hotEntriesSidecar) scanTailWindowLocked(f *os.File, start, end int64) 
 }
 
 func (hs *hotEntriesSidecar) lookup(id string) (*entry.Entry, bool, error) {
-	e, _, ok, err := hs.lookupWithGen(id)
-	return e, ok, err
-}
-
-func (hs *hotEntriesSidecar) lookupWithGen(id string) (*entry.Entry, int, bool, error) {
 	if hs == nil || id == "" {
-		return nil, 0, false, nil
+		return nil, false, nil
 	}
 	hs.ioMu.RLock()
 	defer hs.ioMu.RUnlock()
 	if hs.gen <= 0 {
-		return nil, 0, false, nil
+		return nil, false, nil
 	}
 	hs.reads.Add(1)
 	e, ok, err := hs.lookupRLocked(id)
-	return e, hs.gen, ok, err
+	if err == nil && ok && e != nil {
+		if hs.testBeforeCachePut != nil {
+			hs.testBeforeCachePut(id)
+		}
+		if rc := hs.readCache.Load(); rc != nil {
+			rc.put(ReadCacheColdFields, hs.gen, id, projectColdEntryFields(e))
+		}
+	}
+	return e, ok, err
 }
 
 func (hs *hotEntriesSidecar) lookupNoCount(id string) (*entry.Entry, bool, error) {
@@ -1324,6 +1331,10 @@ type memberSummarySidecar struct {
 	// progress across appends so reader fds and sparse blocks stay open.
 	readCache   atomic.Pointer[serveReadCache]
 	tailScanned int64
+
+	// testBeforeCachePut is an optional test hook invoked under ioMu.RLock right
+	// before filling readCache, to deterministically interleave concurrent writes.
+	testBeforeCachePut func(id string)
 }
 
 func (ms *memberSummarySidecar) attachReadCache(c *serveReadCache) {
@@ -2094,22 +2105,25 @@ func (ms *memberSummarySidecar) scanTailWindowLocked(f *os.File, start, end int6
 }
 
 func (ms *memberSummarySidecar) lookup(id string) (*entry.MemberSummary, bool, error) {
-	m, _, ok, err := ms.lookupWithGen(id)
-	return m, ok, err
-}
-
-func (ms *memberSummarySidecar) lookupWithGen(id string) (*entry.MemberSummary, int, bool, error) {
 	if ms == nil || id == "" {
-		return nil, 0, false, nil
+		return nil, false, nil
 	}
 	ms.ioMu.RLock()
 	defer ms.ioMu.RUnlock()
 	if ms.gen <= 0 {
-		return nil, 0, false, nil
+		return nil, false, nil
 	}
 	ms.reads.Add(1)
 	m, ok, err := ms.lookupRLocked(id)
-	return m, ms.gen, ok, err
+	if err == nil && ok {
+		if ms.testBeforeCachePut != nil {
+			ms.testBeforeCachePut(id)
+		}
+		if rc := ms.readCache.Load(); rc != nil {
+			rc.put(ReadCacheMemberSummary, ms.gen, id, m)
+		}
+	}
+	return m, ok, err
 }
 
 func (ms *memberSummarySidecar) lookupNoCount(id string) (*entry.MemberSummary, bool, error) {

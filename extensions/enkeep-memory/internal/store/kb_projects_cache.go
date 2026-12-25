@@ -38,9 +38,7 @@ type KBProjectsFile struct {
 	Cache    *KBProjectsCache  `json:"cache,omitempty"`
 }
 
-// LoadKBProjectsFile reads the project ledger file. A missing, empty, or
-// truncated/corrupt file is treated as empty so startup and refreshes can
-// rebuild it from the knowledge base.
+// LoadKBProjectsFile reads the project ledger file. A missing or empty file is an empty value.
 func LoadKBProjectsFile(dir string) (*KBProjectsFile, error) {
 	f := &KBProjectsFile{}
 	if dir == "" {
@@ -57,7 +55,7 @@ func LoadKBProjectsFile(dir string) (*KBProjectsFile, error) {
 		return f, nil
 	}
 	if err := json.Unmarshal(b, f); err != nil {
-		return &KBProjectsFile{}, nil
+		return nil, err
 	}
 	return f, nil
 }
@@ -94,29 +92,6 @@ func kbProjectsCacheBusinessEqual(a, b *KBProjectsCache) bool {
 	return true
 }
 
-// kbProjectsBusinessEqual reports whether two authoritative project lists carry
-// identical business fields regardless of input order.
-func kbProjectsBusinessEqual(a, b []entry.KBProject) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	ap := make([]entry.KBProject, len(a))
-	bp := make([]entry.KBProject, len(b))
-	copy(ap, a)
-	copy(bp, b)
-	sort.Slice(ap, func(i, j int) bool { return ap[i].ID < ap[j].ID })
-	sort.Slice(bp, func(i, j int) bool { return bp[i].ID < bp[j].ID })
-	for i := range ap {
-		if ap[i].ID != bp[i].ID ||
-			ap[i].Name != bp[i].Name ||
-			!slices.Equal(ap[i].Aliases, bp[i].Aliases) ||
-			!slices.Equal(ap[i].Dirs, bp[i].Dirs) {
-			return false
-		}
-	}
-	return true
-}
-
 // KBProjectsWriteCount reports the number of actual atomic ledger replacements
 // since the store opened (test and observability hook).
 func (s *Store) KBProjectsWriteCount() int64 {
@@ -124,16 +99,6 @@ func (s *Store) KBProjectsWriteCount() int64 {
 		return 0
 	}
 	return s.kbWrites.Load()
-}
-
-// KBProjectsNeedsRebuild reports whether split-store startup encountered a
-// missing or corrupt ledger/kb-projects.json and degraded to empty until the
-// next full knowledge-base refresh rebuilds it.
-func (s *Store) KBProjectsNeedsRebuild() bool {
-	if s == nil {
-		return false
-	}
-	return s.kbNeedsRebuild.Load()
 }
 
 // UpdateKBProjectsFile updates only the performance cache in the project ledger.
@@ -165,7 +130,7 @@ func (s *Store) UpdateKBProjectsFile(_ []entry.KBProject, cache *KBProjectsCache
 			existing = &KBProjectsFile{}
 		}
 	}
-	if fileValid && !s.kbNeedsRebuild.Load() && kbProjectsCacheBusinessEqual(existing.Cache, cache) {
+	if fileValid && kbProjectsCacheBusinessEqual(existing.Cache, cache) {
 		return false, nil
 	}
 	existing.Cache = cache
@@ -173,7 +138,7 @@ func (s *Store) UpdateKBProjectsFile(_ []entry.KBProject, cache *KBProjectsCache
 	if err != nil {
 		return false, err
 	}
-	if fileValid && !s.kbNeedsRebuild.Load() && bytes.Equal(bytes.TrimSpace(raw), bytes.TrimSpace(b)) {
+	if fileValid && bytes.Equal(bytes.TrimSpace(raw), bytes.TrimSpace(b)) {
 		return false, nil
 	}
 	if err := s.commitKBProjectsWriteLocked(b, len(existing.Projects)); err != nil {
@@ -218,56 +183,6 @@ func (s *Store) commitKBProjectsWriteLocked(b []byte, records int) error {
 		}
 	}
 	return nil
-}
-
-// RebuildKBProjectsFile rewrites the project ledger from authoritative project
-// data (typically re-fetched from the knowledge base after the file is missing
-// or unusable). It obeys txnActive and is idempotent when the file is already
-// valid and business-equivalent. The caller must hold no store lock; saveMu is
-// acquired internally.
-func (s *Store) RebuildKBProjectsFile(projects []entry.KBProject, cache *KBProjectsCache) (bool, error) {
-	if s == nil || s.Dir == "" {
-		return false, nil
-	}
-	s.saveMu.Lock()
-	defer s.saveMu.Unlock()
-	if s.txnActive.Load() {
-		return false, ErrTxnActive
-	}
-	path := splitPath(s.Dir, LedgerKBProjectsFile)
-	raw, rerr := os.ReadFile(path)
-	if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-		return false, rerr
-	}
-	existing := &KBProjectsFile{}
-	fileValid := false
-	if rerr == nil && len(bytes.TrimSpace(raw)) > 0 {
-		if uerr := json.Unmarshal(raw, existing); uerr == nil {
-			fileValid = true
-		} else {
-			existing = &KBProjectsFile{}
-		}
-	}
-	f := &KBProjectsFile{Projects: projects, Cache: cache}
-	if cache == nil && fileValid {
-		// Recovery of the authoritative list preserves a valid cache when no new cache was supplied.
-		f.Cache = existing.Cache
-	}
-	b, err := encodeJSONValue(f)
-	if err != nil {
-		return false, err
-	}
-	if fileValid && !s.kbNeedsRebuild.Load() {
-		if bytes.Equal(bytes.TrimSpace(raw), bytes.TrimSpace(b)) ||
-			(kbProjectsBusinessEqual(existing.Projects, f.Projects) && kbProjectsCacheBusinessEqual(existing.Cache, f.Cache)) {
-			return false, nil
-		}
-	}
-	if err := s.commitKBProjectsWriteLocked(b, len(projects)); err != nil {
-		return true, err
-	}
-	s.kbNeedsRebuild.Store(false)
-	return true, nil
 }
 
 // StageKBProjectsCache hands the daily pass's cache update to the Stage 5 ledger write. The cache is consumed once by

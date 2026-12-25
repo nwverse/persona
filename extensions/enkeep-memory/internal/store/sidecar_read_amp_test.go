@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -502,5 +504,178 @@ func TestSidecarTailScanPartialLineDoesNotAdvancePastParsed(t *testing.T) {
 	got, ok, err := es.lookup("synth-partial-id")
 	if err != nil || !ok || len(got) != 1 || got[0].Quote != "completed quote" {
 		t.Fatalf("completed line lookup failed: got=%+v ok=%v err=%v", got, ok, err)
+	}
+}
+
+// TestConcurrentReadFillVsSameGenAppendAndDelete deterministically interleaves
+// a reader that has already decoded the old record (still inside ioMu.RLock
+// right before filling readCache) with a concurrent writer performing a real
+// Store.Save() same-generation update and deletion across evidence, hot-entry
+// (cold_fields), and member-summary sidecars. Because cache fill happens under
+// ioMu.RLock, the writer's eviction always runs after any in-flight fill and no
+// stale or deleted value can survive in readCache.
+func TestConcurrentReadFillVsSameGenAppendAndDelete(t *testing.T) {
+	dir, _ := buildEvidenceHeavySplitStore(t, 12)
+	st := openLazyServe(t, dir)
+
+	idUpdate := "synth-ev-3"
+	idDelete := "synth-ev-4"
+
+	evGenBefore := st.S.evSidecar.currentGen()
+	hotGenBefore := st.S.hotSidecar.currentGen()
+	msGenBefore := st.S.msSidecar.currentGen()
+
+	// Publish a snapshot with empty readCache for the target IDs.
+	st.Lock()
+	snapBefore := st.ReadServeProjection(time.Now())
+	st.Unlock()
+
+	// Gate: pause readers right before cache fill inside ioMu.RLock across all
+	// three sidecars, start a real Store.Save() updating idUpdate and deleting
+	// idDelete while readers still hold ioMu.RLock, then release readers so
+	// they fill old values and drop ioMu.RLock, letting Save() proceed to write
+	// and evict.
+	var entered sync.WaitGroup
+	entered.Add(6) // 2 IDs x 3 sidecars
+	releaseReaders := make(chan struct{})
+
+	installHook := func(set func(func(string))) {
+		var hitUpdate, hitDelete atomic.Bool
+		set(func(id string) {
+			switch id {
+			case idUpdate:
+				if hitUpdate.CompareAndSwap(false, true) {
+					entered.Done()
+					<-releaseReaders
+				}
+			case idDelete:
+				if hitDelete.CompareAndSwap(false, true) {
+					entered.Done()
+					<-releaseReaders
+				}
+			}
+		})
+	}
+	installHook(func(fn func(string)) { st.S.evSidecar.testBeforeCachePut = fn })
+	installHook(func(fn func(string)) { st.S.hotSidecar.testBeforeCachePut = fn })
+	installHook(func(fn func(string)) { st.S.msSidecar.testBeforeCachePut = fn })
+	defer func() {
+		st.S.evSidecar.testBeforeCachePut = nil
+		st.S.hotSidecar.testBeforeCachePut = nil
+		st.S.msSidecar.testBeforeCachePut = nil
+	}()
+
+	var readersWG sync.WaitGroup
+	for _, id := range []string{idUpdate, idDelete} {
+		e := snapBefore.Entries[id]
+		readersWG.Add(3)
+		go func(ent *entry.Entry) {
+			defer readersWG.Done()
+			_ = snapBefore.EntryEvidence(ent)
+		}(e)
+		go func(ent *entry.Entry) {
+			defer readersWG.Done()
+			_, _ = snapBefore.EntryPitfallFix(ent)
+		}(e)
+		go func(ent *entry.Entry) {
+			defer readersWG.Done()
+			_ = snapBefore.MemberSummaryOf(ent)
+		}(e)
+	}
+
+	// Wait until all 6 readers have decoded the old value and are paused right
+	// before readCache.put inside ioMu.RLock.
+	entered.Wait()
+
+	writerStarted := make(chan struct{})
+	writerErr := make(chan error, 1)
+	go func() {
+		st.Lock()
+		defer st.Unlock()
+		e := st.MutateEntry(idUpdate)
+		e.Evidence = append(e.Evidence, entry.Evidence{
+			Source: entry.SrcChat, Ref: "chats/race-upd", Day: "2026-12-25", N: 11,
+			Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement,
+			Quote: "Concurrent updated quote",
+		})
+		e.Pitfall = "Concurrent updated pitfall"
+		e.MemberSummary = &entry.MemberSummary{
+			Resolved:          777,
+			DeadMembers:       []string{"dead-race"},
+			ColdClaimsVersion: entry.ColdClaimsSummaryVersion,
+		}
+		delete(st.S.Entries, idDelete)
+		close(writerStarted)
+		writerErr <- st.Save()
+	}()
+
+	// Let the writer enter Save() and reach sidecar ioMu.Lock() contention.
+	<-writerStarted
+	time.Sleep(25 * time.Millisecond)
+
+	// Unblock readers so they execute readCache.put(old) under ioMu.RLock and
+	// release ioMu.RLock; the writer then completes same-gen append + evict.
+	close(releaseReaders)
+	readersWG.Wait()
+	if err := <-writerErr; err != nil {
+		t.Fatalf("concurrent Save(): %v", err)
+	}
+
+	// Confirm same-generation append (no compaction).
+	if st.S.evSidecar.currentGen() != evGenBefore ||
+		st.S.hotSidecar.currentGen() != hotGenBefore ||
+		st.S.msSidecar.currentGen() != msGenBefore {
+		t.Fatalf("expected same-gen append; gens ev=%d->%d hot=%d->%d ms=%d->%d",
+			evGenBefore, st.S.evSidecar.currentGen(),
+			hotGenBefore, st.S.hotSidecar.currentGen(),
+			msGenBefore, st.S.msSidecar.currentGen())
+	}
+
+	st.Lock()
+	snapAfter := st.ReadServeProjection(time.Now())
+	st.Unlock()
+
+	// No stale old value may remain cached for either the updated or deleted ID.
+	if _, ok := snapAfter.readCacheGet(ReadCacheEvidence, evGenBefore, idUpdate); ok {
+		t.Fatal("stale evidence cache survived concurrent read-fill vs append")
+	}
+	if _, ok := snapAfter.readCacheGet(ReadCacheColdFields, hotGenBefore, idUpdate); ok {
+		t.Fatal("stale cold_fields cache survived concurrent read-fill vs append")
+	}
+	if _, ok := snapAfter.readCacheGet(ReadCacheMemberSummary, msGenBefore, idUpdate); ok {
+		t.Fatal("stale member_summary cache survived concurrent read-fill vs append")
+	}
+	if _, ok := snapAfter.readCacheGet(ReadCacheEvidence, evGenBefore, idDelete); ok {
+		t.Fatal("deleted evidence cache survived concurrent read-fill vs delete")
+	}
+	if _, ok := snapAfter.readCacheGet(ReadCacheColdFields, hotGenBefore, idDelete); ok {
+		t.Fatal("deleted cold_fields cache survived concurrent read-fill vs delete")
+	}
+	if _, ok := snapAfter.readCacheGet(ReadCacheMemberSummary, msGenBefore, idDelete); ok {
+		t.Fatal("deleted member_summary cache survived concurrent read-fill vs delete")
+	}
+
+	// Subsequent reads must observe the new values for idUpdate and absence for idDelete.
+	gotEv := snapAfter.EntryEvidence(snapAfter.Entries[idUpdate])
+	if len(gotEv) != 4 || gotEv[3].Quote != "Concurrent updated quote" {
+		t.Fatalf("updated evidence = %+v", gotEv)
+	}
+	if gotPit, _ := snapAfter.EntryPitfallFix(snapAfter.Entries[idUpdate]); gotPit != "Concurrent updated pitfall" {
+		t.Fatalf("updated pitfall = %q", gotPit)
+	}
+	if gotMS := snapAfter.MemberSummaryOf(snapAfter.Entries[idUpdate]); gotMS == nil || gotMS.Resolved != 777 {
+		t.Fatalf("updated member summary = %+v", gotMS)
+	}
+	if snapAfter.Entries[idDelete] != nil {
+		t.Fatal("deleted entry still present in snapshot")
+	}
+	if _, ok, err := st.S.evSidecar.lookup(idDelete); err != nil || ok {
+		t.Fatalf("deleted evidence still present in sidecar: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := st.S.hotSidecar.lookup(idDelete); err != nil || ok {
+		t.Fatalf("deleted hot entry still present in sidecar: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := st.S.msSidecar.lookup(idDelete); err != nil || ok {
+		t.Fatalf("deleted member summary still present in sidecar: ok=%v err=%v", ok, err)
 	}
 }

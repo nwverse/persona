@@ -324,7 +324,6 @@ func (s *Store) ReloadFromDiskLocked() error {
 	}
 	s.split = fresh.split
 	s.splitOn.Store(fresh.split != nil)
-	s.kbNeedsRebuild.Store(fresh.kbNeedsRebuild.Load())
 	if fresh.saveSeq > s.saveSeq {
 		s.saveSeq = fresh.saveSeq
 	}

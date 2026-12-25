@@ -380,6 +380,10 @@ type evidenceSidecar struct {
 	// optional for standalone sidecar tests and stored atomically so concurrent
 	// writers and readers never race on cache attachment.
 	readCache atomic.Pointer[serveReadCache]
+
+	// testBeforeCachePut is an optional test hook invoked under ioMu.RLock right
+	// before filling readCache, to deterministically interleave concurrent writes.
+	testBeforeCachePut func(id string)
 }
 
 func (es *evidenceSidecar) attachReadCache(c *serveReadCache) {
@@ -990,26 +994,30 @@ func (es *evidenceSidecar) Close() error {
 }
 
 // lookup reads one entry's complete evidence from disk: the latest tail record when there is one, otherwise the
-// sorted region through the sparse index (at most evidenceSparseEvery records scanned).
+// sorted region through the sparse index (at most evidenceSparseEvery records scanned). When a readCache is
+// attached, successful reads fill the cache while ioMu.RLock is still held (lock order: ioMu -> readCache.mu)
+// so a concurrent same-generation append or deletion can never be overwritten by a late fill.
 func (es *evidenceSidecar) lookup(id string) ([]entry.Evidence, bool, error) {
-	ev, _, ok, err := es.lookupWithGen(id)
-	return ev, ok, err
-}
-
-// lookupWithGen atomically returns the decoded evidence alongside the generation
-// observed under the same ioMu.RLock so callers never cache data under a mismatched gen.
-func (es *evidenceSidecar) lookupWithGen(id string) ([]entry.Evidence, int, bool, error) {
 	if es == nil || id == "" {
-		return nil, 0, false, nil
+		return nil, false, nil
 	}
 	es.ioMu.RLock()
 	defer es.ioMu.RUnlock()
 	if es.gen <= 0 {
-		return nil, 0, false, nil
+		return nil, false, nil
 	}
 	es.reads.Add(1)
 	ev, ok, err := es.lookupRLocked(id)
-	return ev, es.gen, ok, err
+	if err == nil && ok {
+		ev = ev[:len(ev):len(ev)]
+		if es.testBeforeCachePut != nil {
+			es.testBeforeCachePut(id)
+		}
+		if rc := es.readCache.Load(); rc != nil {
+			rc.put(ReadCacheEvidence, es.gen, id, ev)
+		}
+	}
+	return ev, ok, err
 }
 
 func (es *evidenceSidecar) lookupNoCount(id string) ([]entry.Evidence, bool, error) {
@@ -1295,36 +1303,30 @@ func (es *evidenceSidecar) readRecordFromFileAt(f *os.File, off int64) (*evidenc
 }
 
 // lookupBatch resolves a batch of entry IDs with a single file open, coalescing sorted-region
-// sparse blocks so multiple IDs sharing one block are scanned once. Safe for concurrent readers.
+// sparse blocks so multiple IDs sharing one block are scanned once. Successful lookups fill any
+// attached readCache while ioMu.RLock is still held (lock order: ioMu -> readCache.mu).
+// Safe for concurrent readers.
 func (es *evidenceSidecar) lookupBatch(ids []string) (map[string][]entry.Evidence, error) {
-	out, _, err := es.lookupBatchWithGen(ids)
-	return out, err
-}
-
-// lookupBatchWithGen resolves a batch of entry IDs and returns the generation observed
-// under the same ioMu.RLock so callers never cache batch results under a mismatched gen.
-func (es *evidenceSidecar) lookupBatchWithGen(ids []string) (map[string][]entry.Evidence, int, error) {
 	if es == nil || len(ids) == 0 {
-		return nil, 0, nil
+		return nil, nil
 	}
 	es.ioMu.RLock()
 	defer es.ioMu.RUnlock()
 	if es.gen <= 0 {
-		return nil, 0, nil
+		return nil, nil
 	}
-	gen := es.gen
 	if err := es.ensureLazy(); err != nil {
-		return nil, gen, err
+		return nil, err
 	}
 	f, err := os.Open(evidenceGenPath(es.dataDir, es.gen))
 	if err != nil {
-		return nil, gen, err
+		return nil, err
 	}
 	defer f.Close()
 	if fi, serr := f.Stat(); serr != nil {
-		return nil, gen, serr
+		return nil, serr
 	} else if fi.Size() < es.size {
-		return nil, gen, fmt.Errorf("evidence sidecar: file truncated (size=%d < committed=%d)", fi.Size(), es.size)
+		return nil, fmt.Errorf("evidence sidecar: file truncated (size=%d < committed=%d)", fi.Size(), es.size)
 	}
 
 	out := make(map[string][]entry.Evidence, len(ids))
@@ -1349,7 +1351,7 @@ func (es *evidenceSidecar) lookupBatchWithGen(ids []string) (map[string][]entry.
 			es.reads.Add(1)
 			rec, rerr := es.readRecordFromFileAt(f, off)
 			if rerr != nil {
-				return out, gen, rerr
+				return out, rerr
 			}
 			if rec.ID == id && !rec.Del {
 				out[id] = rec.Ev[:len(rec.Ev):len(rec.Ev)]
@@ -1359,10 +1361,15 @@ func (es *evidenceSidecar) lookupBatchWithGen(ids []string) (map[string][]entry.
 		sortedIDs = append(sortedIDs, id)
 	}
 	if len(sortedIDs) == 0 || es.sortedBytes == 0 {
-		return out, gen, nil
+		if rc := es.readCache.Load(); rc != nil && len(out) > 0 {
+			for id, ev := range out {
+				rc.put(ReadCacheEvidence, es.gen, id, ev)
+			}
+		}
+		return out, nil
 	}
 	if len(es.sparse) == 0 {
-		return out, gen, fmt.Errorf("evidence sidecar: missing sparse index for gen %d (sorted_bytes=%d)", es.gen, es.sortedBytes)
+		return out, fmt.Errorf("evidence sidecar: missing sparse index for gen %d (sorted_bytes=%d)", es.gen, es.sortedBytes)
 	}
 	sort.Strings(sortedIDs)
 
@@ -1393,7 +1400,7 @@ func (es *evidenceSidecar) lookupBatchWithGen(ids []string) (map[string][]entry.
 		for n := 0; n < evidenceSparseEvery && pos < len(want); n++ {
 			line, rerr := br.ReadBytes('\n')
 			if rerr != nil && !errors.Is(rerr, io.EOF) {
-				return out, gen, fmt.Errorf("evidence sidecar: batch read: %w", rerr)
+				return out, fmt.Errorf("evidence sidecar: batch read: %w", rerr)
 			}
 			if len(line) == 0 {
 				if rerr != nil {
@@ -1402,11 +1409,11 @@ func (es *evidenceSidecar) lookupBatchWithGen(ids []string) (map[string][]entry.
 				continue
 			}
 			if line[len(line)-1] != '\n' {
-				return out, gen, fmt.Errorf("evidence sidecar: truncated record in sorted block %d", blk.blockIdx)
+				return out, fmt.Errorf("evidence sidecar: truncated record in sorted block %d", blk.blockIdx)
 			}
 			var rec evidenceRecord
 			if uerr := json.Unmarshal(line, &rec); uerr != nil {
-				return out, gen, fmt.Errorf("evidence sidecar: %w", uerr)
+				return out, fmt.Errorf("evidence sidecar: %w", uerr)
 			}
 			for pos < len(want) && want[pos] < rec.ID {
 				pos++
@@ -1423,7 +1430,12 @@ func (es *evidenceSidecar) lookupBatchWithGen(ids []string) (map[string][]entry.
 			}
 		}
 	}
-	return out, gen, nil
+	if rc := es.readCache.Load(); rc != nil && len(out) > 0 {
+		for id, ev := range out {
+			rc.put(ReadCacheEvidence, es.gen, id, ev)
+		}
+	}
+	return out, nil
 }
 
 // streamLazy streams all live records matching want (nil means all) directly without buffering
@@ -1523,7 +1535,7 @@ func (s *State) EntryEvidence(e *entry.Entry) []entry.Evidence {
 			return ev
 		}
 	}
-	ev, gen, ok, err := s.evSidecar.lookupWithGen(e.ID)
+	ev, ok, err := s.evSidecar.lookup(e.ID)
 	if err != nil {
 		log.Printf("enkeep-memory: evidence sidecar lookup %s failed: %v", e.ID, err)
 		return e.Evidence
@@ -1531,9 +1543,7 @@ func (s *State) EntryEvidence(e *entry.Entry) []entry.Evidence {
 	if !ok {
 		return e.Evidence
 	}
-	ev = ev[:len(ev):len(ev)]
-	s.readCachePut(ReadCacheEvidence, gen, e.ID, ev)
-	return ev
+	return ev[:len(ev):len(ev)]
 }
 
 // ForEachEntryEvidence visits every entry matching filter (nil means all non-nil entries) with its

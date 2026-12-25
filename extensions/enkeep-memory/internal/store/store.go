@@ -820,9 +820,8 @@ type Store struct {
 	stateFileBytes atomic.Int64
 	// stagedKBCache is the daily pass's project-cache update, consumed once by the Stage 5 ledger write.
 	// Guarded by saveMu, like split.
-	stagedKBCache  *KBProjectsCache
-	kbNeedsRebuild atomic.Bool
-	kbWrites       atomic.Int64
+	stagedKBCache *KBProjectsCache
+	kbWrites      atomic.Int64
 	// evidenceScrubSeq counts scrubs (forgotten sources, redacted secrets): the next split save compacts the evidence
 	// sidecar so no superseded record keeps what was removed.
 	evidenceScrubSeq atomic.Uint64
@@ -1037,7 +1036,6 @@ func (s *Store) loadStateLocked() error {
 			s.saveSeq = rt.man.Seq
 		}
 		s.splitOn.Store(true)
-		s.kbNeedsRebuild.Store(rt.kbProjectsNeedsRebuild)
 		s.initLedgerSlotsLocked(rt, s.openOpts.LazyLedgers)
 		// A crash after state.json named a new sidecar generation and before the old one was deleted leaves the old
 		// one behind (it may hold what a forget removed): delete it now.
@@ -1051,7 +1049,6 @@ func (s *Store) loadStateLocked() error {
 	} else {
 		s.split = nil
 		s.splitOn.Store(false)
-		s.kbNeedsRebuild.Store(false)
 		s.initLedgerSlotsLocked(nil, false)
 		// An interrupted split migration leaves split-manifest.json beside a single-file state.json;
 		// remove the uncommitted manifest so tools and the next migration see a clean single-file directory.
