@@ -22,7 +22,7 @@ func BenchmarkBotList(b *testing.B) {
 		return json.Unmarshal(page, out)
 	})
 	row := RowOfBot("studio", "Studio", proto.OrcaBot{BotID: "bot-1", Name: "Helper", Agent: "claude", HomeSessionID: "chat-1", LastActiveMs: 100,
-		Folder: "/home/example/.orca/bots/helper", State: proto.StatusIdle, LastSaid: "Done."}, true)
+		Folder: "/home/example/.orca/bots/helper", State: proto.OrcaBotStateIdle, LastSaid: "Done."}, true)
 	for _, kind := range []string{"asked", "held"} {
 		b.Run(kind, func(b *testing.B) {
 			held := kind == "held"
