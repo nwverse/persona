@@ -87,8 +87,7 @@ func TestRecordingC5dSameDirectoryRoundTrip(t *testing.T) {
 		})
 	}
 
-	// A: explicit legacy startup, with no candidate production process. The unset default is candidate after C5e,
-	// so this rollback half of the round trip records its legacy choice before constructing the Layer.
+	// A: explicit legacy startup, with no candidate production process.
 	if err := database.PutSetting(ctx, meetingbook.WriterSettingKey, meetingbook.WriterSetting{
 		Mode: meetingbook.WriterLegacy,
 	}); err != nil {
@@ -233,8 +232,8 @@ func TestRecordingC5dSameDirectoryRoundTrip(t *testing.T) {
 		return runID != oldRunG || generation != oldGenerationG
 	})
 	runG, generationG := c5dRTWaitReady(t, runtimeG)
-	if len(assistantMigratableRoutes()) != 22 {
-		t.Fatalf("migratable route count = %d, want 22", len(assistantMigratableRoutes()))
+	if len(assistantMigratableRoutes()) != 23 {
+		t.Fatalf("migratable route count = %d, want 23", len(assistantMigratableRoutes()))
 	}
 
 	// H: candidate reads and modifies old data, creates a new recording through

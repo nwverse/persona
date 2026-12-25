@@ -1019,8 +1019,8 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 
 // The recording module follows build and runtime switches: routes, capabilities, room tools and audio socket.
 func TestRecordingFollowsItsModule(t *testing.T) {
-	if s := New(Options{}); s.rec != nil {
-		t.Fatal("unset writer constructed the legacy recording Layer")
+	if s := New(Options{}); (s.rec != nil) != recordinghost.InBuild(moduleswitch.Set{}) {
+		t.Fatalf("with no writer selected the legacy recording Layer is there: %t", s.rec != nil)
 	}
 	for _, c := range []struct {
 		name string

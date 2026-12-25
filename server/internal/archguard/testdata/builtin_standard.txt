@@ -19,8 +19,8 @@ mail
 openai-speech
 outbound-style
 proposal-brief
-# Recording extraction (Tracking #34719, Wave C5e #40037): the standalone recording extension is the default
-# candidate writer. The legacy recordinghost module remains linked for an explicit same-directory rollback.
+# Recording extraction (Tracking #34719): the standalone recording extension runs when the candidate writer is
+# selected. The legacy recordinghost module is the default writer.
 recording
 second-opinion
 volc

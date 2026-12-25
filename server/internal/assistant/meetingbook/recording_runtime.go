@@ -20,9 +20,9 @@ const (
 	WriterLegacy    = extwire.RecordingWriterLegacy
 	WriterCandidate = extwire.RecordingWriterCandidate
 
-	// defaultWriterMode is the writer used when the Manager has no explicit selection. Wave C5e makes the bundled
-	// candidate the default; an explicit legacy setting remains the same-directory rollback path.
-	defaultWriterMode = WriterCandidate
+	// defaultWriterMode is the writer used when the Manager has no explicit selection: the previous one, until the
+	// bundled candidate keeps every rule of it (docs/assistant/meeting-minutes.md "The default writer and the candidate").
+	defaultWriterMode = WriterLegacy
 
 	// WriterSettingKey is the Manager-scoped Postgres setting. Its JSON value is WriterSetting.
 	WriterSettingKey = "assistant.recording_writer"

@@ -16,7 +16,7 @@ import (
 
 // These properties cover the durable writer-selection state machine used by SwitchWriter:
 //
-//  1. An absent or empty mode selects candidate; legacy and candidate are explicit choices and every other mode
+//  1. An absent or empty mode selects legacy; legacy and candidate are explicit choices and every other mode
 //     fails closed.
 //  2. A trial may quiesce only when the persisted effective mode equals the running writer. The revision read for
 //     that comparison is the revision used by the final CAS.
@@ -34,7 +34,7 @@ type writerCASRow struct {
 
 func (r writerCASRow) effectiveMode() WriterMode {
 	if !r.found || r.setting.Mode == "" {
-		return WriterCandidate
+		return WriterLegacy
 	}
 	return r.setting.Mode
 }
@@ -309,11 +309,11 @@ func TestRapidWriterSettingResolution(t *testing.T) {
 		setting, err := LoadWriterSetting(context.Background(), store)
 		wantMode := mode
 		if !found || mode == "" {
-			wantMode = WriterCandidate
+			wantMode = WriterLegacy
 		}
 		if !found {
-			if err != nil || setting.Mode != WriterCandidate {
-				rt.Fatalf("absent row: setting=%+v err=%v, want candidate", setting, err)
+			if err != nil || setting.Mode != WriterLegacy {
+				rt.Fatalf("absent row: setting=%+v err=%v, want legacy", setting, err)
 			}
 			return
 		}

@@ -11,7 +11,7 @@ import (
 )
 
 // ChannelStore is the in-memory settings/channel store with the legacy writer as its absent selection. The Assistant
-// root's legacy-module fixtures embed it so the C5e default candidate does not silently turn those tests into
+// root's legacy-module fixtures embed it so that a change of the default never silently turns those tests into
 // candidate-mode tests. An explicit value, including an empty or unknown mode, passes through unchanged.
 type ChannelStore struct {
 	platformtest.ChannelStore

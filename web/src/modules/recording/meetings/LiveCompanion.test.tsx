@@ -17,6 +17,7 @@ const mockHub = vi.hoisted(() => ({
   privateAsks: [] as PrivateAsk[],
   privateAskEnabled: true,
   privateAskMode: "direct" as "direct" | "main_chat",
+  privateAskTold: true,
   revs: { explainer: 0, explanations: 0, private_asks: 0 },
   explainerPuts: [] as Array<Record<string, unknown>>,
   justMePosts: [] as Array<Record<string, unknown>>,
@@ -48,8 +49,7 @@ vi.mock("../../../lib/api", async (orig) => ({
         ...(mockHub.explainerSupported ? { explainer: { ...mockHub.explainer } } : {}),
         explanations: [...mockHub.explanations],
         private_asks: [...mockHub.privateAsks],
-        private_ask_enabled: mockHub.privateAskEnabled,
-        private_ask_mode: mockHub.privateAskMode,
+        ...(mockHub.privateAskTold ? { private_ask_enabled: mockHub.privateAskEnabled, private_ask_mode: mockHub.privateAskMode } : {}),
         revs: { ...mockHub.revs },
       };
     }
@@ -133,6 +133,7 @@ beforeEach(async () => {
   mockHub.privateAsks = [];
   mockHub.privateAskEnabled = true;
   mockHub.privateAskMode = "direct";
+  mockHub.privateAskTold = true;
   mockHub.revs = { explainer: 0, explanations: 0, private_asks: 0 };
   mockHub.explainerPuts = [];
   mockHub.justMePosts = [];
@@ -294,6 +295,14 @@ describe("LiveExplainer + LiveAsk parallel companion", () => {
     expect(row.getAttribute("data-state")).toBe("answered");
     expect(row.textContent).toContain("Immediate direct reply from POST");
     expect(row.textContent).toContain("instant-model");
+  });
+
+  it("says main chat, not direct, with a server that has neither the explainer nor direct answers", async () => {
+    mockHub.explainerSupported = false;
+    mockHub.privateAskTold = false;
+    await mountHarness();
+    expect(host.querySelector('[data-testid="meeting-explainer-panel"]')).toBeNull();
+    expect(host.querySelector('[data-testid="meeting-ask-panel"]')?.getAttribute("data-mode")).toBe("main_chat");
   });
 
   it("preserves main_chat mode and conversation coordinates across subsequent live syncs", async () => {

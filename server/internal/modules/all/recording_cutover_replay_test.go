@@ -34,39 +34,29 @@ import (
 
 const cutoverReplayID = "6f1c2a3b-0000-4000-8000-000000005e01"
 
-func TestRecordingCutoverDefaultWriterIsCandidate(t *testing.T) {
+// The writer of a Manager that never chose one is the previous one, all the way through the real Assistant composition;
+// a choice made is kept, and the candidate one constructs no legacy Layer.
+func TestRecordingCutoverDefaultWriterIsLegacy(t *testing.T) {
 	setting, err := meetingbook.LoadWriterSetting(t.Context(), nil)
-	if err != nil || setting.Mode != meetingbook.WriterCandidate {
-		t.Fatalf("default writer=%q err=%v, want candidate", setting.Mode, err)
+	if err != nil || setting.Mode != meetingbook.WriterLegacy {
+		t.Fatalf("default writer=%q err=%v, want legacy", setting.Mode, err)
 	}
-	runtime, err := meetingbook.NewConfiguredRecordingRuntime(t.Context(), true, nil, nil)
-	if err != nil || runtime.Selected() != meetingbook.WriterCandidate {
-		t.Fatalf("default runtime writer=%q err=%v, want candidate", runtime.Selected(), err)
-	}
-	empty := &cutoverMemorySettings{}
-	if err := empty.put(t.Context(), meetingbook.WriterSettingKey, meetingbook.WriterSetting{}); err != nil {
-		t.Fatal(err)
-	}
-	setting, err = meetingbook.LoadWriterSetting(t.Context(), empty)
-	if err != nil || setting.Mode != meetingbook.WriterCandidate {
-		t.Fatalf("empty writer setting=%+v err=%v, want candidate", setting, err)
+	for _, c := range []struct{ chosen, want meetingbook.WriterMode }{
+		{"", meetingbook.WriterLegacy}, {meetingbook.WriterLegacy, meetingbook.WriterLegacy}, {meetingbook.WriterCandidate, meetingbook.WriterCandidate},
+	} {
+		store := &cutoverMemorySettings{}
+		if err := store.put(t.Context(), meetingbook.WriterSettingKey, meetingbook.WriterSetting{Mode: c.chosen}); err != nil {
+			t.Fatal(err)
+		}
+		runtime, err := meetingbook.NewConfiguredRecordingRuntime(t.Context(), true, store, nil)
+		if err != nil || runtime.Selected() != c.want {
+			t.Fatalf("chosen %q: runtime writer=%q err=%v, want %q", c.chosen, runtime.Selected(), err, c.want)
+		}
 	}
 
-	// The real Assistant composition path must select candidate without constructing or retaining the legacy Layer.
-	// Consequently its Routes/AudioSocket/Capture/Hook, background sweeps, transcription callbacks and meeting-room
-	// calls all take the nil-legacy branch; C5d's real-process round trip separately proves there is no fallback after
-	// the candidate dies.
-	service := assistant.New(assistant.Options{})
-	serviceRuntime := service.RecordingRuntime()
-	if serviceRuntime == nil || serviceRuntime.Selected() != meetingbook.WriterCandidate {
-		t.Fatalf("assistant runtime=%+v, want candidate", serviceRuntime)
-	}
-	if serviceRuntime.LegacyLayer() != nil || serviceRuntime.Capture() == nil {
-		t.Fatalf("default candidate bound legacy state: layer=%T capture=%T",
-			serviceRuntime.LegacyLayer(), serviceRuntime.Capture())
-	}
-	if capture := service.RecordingCapture(); capture == nil {
-		t.Fatal("assistant did not expose the candidate capture facade")
+	runtime := assistant.New(assistant.Options{}).RecordingRuntime()
+	if runtime == nil || runtime.Selected() != meetingbook.WriterLegacy || runtime.LegacyLayer() == nil {
+		t.Fatalf("assistant runtime=%+v, want legacy with its layer", runtime)
 	}
 }
 
