@@ -207,7 +207,7 @@ func TestReadOrcaInput(t *testing.T) {
 // the owner's words with the rules in front.
 func TestReadOrcaInputOpenContext(t *testing.T) {
 	const words = "16, please."
-	kept := func(name, text, wantKept string, want ...OrcaInput) {
+	kept := func(name, text, wantKept string, want ...orcaInput) {
 		t.Helper()
 		line, ok := readOrcaLine(text)
 		if !ok || line.kept != wantKept || len(line.said) != len(want) {
@@ -220,19 +220,19 @@ func TestReadOrcaInputOpenContext(t *testing.T) {
 			}
 		}
 	}
-	owner := OrcaInput{Text: words}
+	owner := orcaInput{Text: words}
 	skills := "[The skills from your linked projects, as they are now; this replaces any earlier list.]\n\n## Skills from linked projects\n\n  - tidy: Tidies up.\n\n" + orcaWork + "\n\nPush it."
 	cut := "\n\n──── From: " + orcaPeerAddr + " (status) ────\nSubject: Hi\nHello."
-	run := func(text string) OrcaInput { return OrcaInput{Text: text, Source: orcaScheduled()} }
+	run := func(text string) orcaInput { return orcaInput{Text: text, Source: orcaScheduled()} }
 	kept("rules, SOUL.md, memory", strings.Join([]string{orcaRules, orcaSoul, orcaMemory, orcaWork, words}, "\n\n"), orcaRules+"\n\n"+orcaSoul, owner)
 	kept("SOUL.md, a chat app", orcaSoul+"\n\n"+orcaChatOf("Slack · direct message", "<@U01> (your owner)", "[Orca: their message]", orcaData(words)), orcaSoul, owner)
-	kept("rules, mail", orcaRules+"\n\n"+orcaMailOf(orcaPeerAddr, "status", "Hi", "Hello.", orcaReply)+"\n\n"+orcaMailNote, orcaRules, OrcaInput{Text: "Hi\n\nHello.", From: FromSession})
+	kept("rules, mail", orcaRules+"\n\n"+orcaMailOf(orcaPeerAddr, "status", "Hi", "Hello.", orcaReply)+"\n\n"+orcaMailNote, orcaRules, orcaInput{Text: "Hi\n\nHello.", From: FromSession})
 	kept("context before it is taken off", orcaChats+"\n\n"+orcaSoul+"\n\n"+orcaMemory+"\n\n"+words, orcaSoul, owner)
 	kept("nothing marked follows", orcaRules+"\n\n"+words, orcaRules+"\n\n"+words)
 	kept("a mark in the middle of a line", orcaRules+"\n\n- say "+orcaWork+"\n\n"+words, orcaRules+"\n\n- say "+orcaWork+"\n\n"+words)
 	kept("a mark that does not read", orcaRules+"\n\n"+strings.TrimSuffix(orcaWork, ">>>")+"\n\n"+words, orcaRules+"\n\n"+strings.TrimSuffix(orcaWork, ">>>")+"\n\n"+words)
 	// Only the first mark after it is read on. What a project says of its skills is anyone's: no mark in it counts.
-	kept("a mail cut short", orcaSoul+cut, orcaSoul, OrcaInput{Text: strings.TrimSpace(cut), From: FromSession})
+	kept("a mail cut short", orcaSoul+cut, orcaSoul, orcaInput{Text: strings.TrimSpace(cut), From: FromSession})
 	kept("a list of skills", skills, skills)
 	// No person sent a run: all of it is the run's, the rules it came with included.
 	kept("a run", orcaRunSay+"\n\n"+orcaRules+"\n\nWrite the brief.", "", run(orcaRunSay+"\n\n"+orcaRules+"\n\nWrite the brief."))

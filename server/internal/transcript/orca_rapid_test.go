@@ -205,7 +205,7 @@ func TestRapidOrcaInputAsTyped(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		space := rapid.SampledFrom([]string{"", " ", "\n", "\n\n", "\t"})
 		text := space.Draw(t, "before") + rapidWords(t, byOwner, append(rapidQuotes, rapidRules...)) + space.Draw(t, "after")
-		if in, ok := ReadOrcaInput(text); ok || !reflect.DeepEqual(in, OrcaInput{Text: text}) {
+		if in, ok := ReadOrcaInput(text); ok || !reflect.DeepEqual(in, proto.Item{Text: text}) {
 			t.Fatalf("%q\nread as %+v", text, in)
 		}
 	})
@@ -312,7 +312,7 @@ func TestRapidOrcaInputOddText(t *testing.T) {
 		if again, ok2 := ReadOrcaInput(text); ok2 != ok || !reflect.DeepEqual(again, in) {
 			t.Fatalf("read twice: %+v, then %+v", in, again)
 		}
-		if !ok && !reflect.DeepEqual(in, OrcaInput{Text: text}) {
+		if !ok && !reflect.DeepEqual(in, proto.Item{Text: text}) {
 			t.Fatalf("not an envelope, yet changed: %+v", in)
 		}
 		for line := range strings.SplitSeq(in.Text, "\n") {

@@ -18,22 +18,14 @@ const (
 	standingLineMost = 4 << 20
 )
 
-// Standing is what an agent said last outside its turns that ended with nothing to say (a bot's NO_REPLY in Orca:
-// transcript.Meta.QuietEnd): what stands after such a turn, whatever it said on the way. Answered: a person wrote to
-// the agent since, so a question in Text is no longer open.
-type Standing struct {
-	Text     string
-	At       time.Time
-	Answered bool
-}
-
-// StandingWords reads it back from end; from holds what a rollout says on its first line only. Text is "" when nothing
-// is found within StandingReach.
+// StandingWords is what an agent said last, and when, outside its turns that ended with nothing to say (a bot's NO_REPLY
+// in Orca: transcript.Meta.QuietEnd): what stands after such a turn, whatever it said on the way. answered: a person
+// wrote to the agent since, so a question in text is no longer open. It is read back from end; from holds what a
+// rollout says on its first line only. text is "" when nothing is found within StandingReach.
 //
 // It goes line by line, as a bot woken by events can have many quiet turns in a row, and parses only what was said:
 // nearly all of those turns is what their tools gave back.
-func StandingWords(f io.ReaderAt, end int64, from transcript.Meta) Standing {
-	var s Standing
+func StandingWords(f io.ReaderAt, end int64, from transcript.Meta) (text string, at time.Time, answered bool) {
 	quiet := false // inside a quiet turn, whose words are passed over up to its start
 	linesBack(f, end, max(end-StandingReach, 0), standingBlock, func(line []byte) bool {
 		m := from
@@ -42,24 +34,24 @@ func StandingWords(f io.ReaderAt, end int64, from transcript.Meta) Standing {
 			quiet = false
 		case kind == inputLine:
 			quiet = quiet && m.Codex // a Claude turn starts with its message, a Codex one before it
-			s.Answered = s.Answered || slices.ContainsFunc(transcript.ParseLine(0, line, &m), byOwner)
+			answered = answered || slices.ContainsFunc(transcript.ParseLine(0, line, &m), byOwner)
 		case kind == steerLine:
-			s.Answered = s.Answered || slices.ContainsFunc(transcript.ParseLine(0, line, &m), byOwner)
+			answered = answered || slices.ContainsFunc(transcript.ParseLine(0, line, &m), byOwner)
 		case kind == replyLine:
 			items := transcript.ParseLine(0, line, &m)
 			if m.QuietEnd {
 				quiet = true
 			} else if !quiet && m.LastText != "" {
-				s.Text = m.LastText
+				text = m.LastText
 				if i := slices.IndexFunc(items, byAgent); i >= 0 {
-					s.At = items[i].TS
+					at = items[i].TS
 				}
 				return false
 			}
 		}
 		return true
 	})
-	return s
+	return text, at, answered
 }
 
 // byAgent: words of the agent's, or a page it showed, which can be all of a reply.

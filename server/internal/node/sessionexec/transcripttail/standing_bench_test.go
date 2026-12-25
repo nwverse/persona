@@ -28,7 +28,7 @@ func BenchmarkStandingWords(b *testing.B) {
 			b.SetBytes(int64(len(text)))
 			b.ReportAllocs()
 			for b.Loop() {
-				if s := StandingWords(strings.NewReader(text), int64(len(text)), transcript.Meta{}); s.Text != "Sorted: three are left." {
+				if said, _, _ := StandingWords(strings.NewReader(text), int64(len(text)), transcript.Meta{}); said != "Sorted: three are left." {
 					b.Fatalf("%+v", s)
 				}
 			}

@@ -486,13 +486,13 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		if covered && !rewound && prev.quietEnd && prev.lastTextAt.Equal(m.lastTextAt) {
 			m.lastText, m.answer, m.saidAt, m.asks = prev.lastText, prev.answer, prev.saidAt, prev.asks // the same end, read before
 		} else {
-			stands := transcripttail.StandingWords(f, st.Size(), transcript.Meta{Codex: tm.Codex, OrcaRollout: tm.OrcaRollout})
-			if assistantwire.CutOff(stands.Text) {
-				stands = transcripttail.Standing{} // a turn that failed: this one's end is past it
+			text, at, answered := transcripttail.StandingWords(f, st.Size(), transcript.Meta{Codex: tm.Codex, OrcaRollout: tm.OrcaRollout})
+			if assistantwire.CutOff(text) {
+				text, at = "", time.Time{} // a turn that failed: this one's end is past it
 			}
-			m.lastText, m.answer, m.saidAt = stands.Text, stands.Text, stands.At
-			if !stands.Answered {
-				m.asks = closeout.AskOf(stands.Text)
+			m.lastText, m.answer, m.saidAt = text, text, at
+			if !answered {
+				m.asks = closeout.AskOf(text)
 			}
 		}
 	}

@@ -107,7 +107,7 @@ func (m *Meta) orcaItems(mk func(int, string, string) proto.Item, part int, text
 	}
 	said, kept := line.said, line.kept
 	if len(said) == 0 && kept != "" { // the message cannot be told from the context: all of it is Orca's
-		said, kept = orcaSays(OrcaInput{Text: kept, Source: orcaNotice()}).said, ""
+		said, kept = orcaSays(orcaInput{Text: kept, Source: orcaNotice()}).said, ""
 	}
 	for i, one := range said {
 		n := part
@@ -194,8 +194,8 @@ func (m *Meta) quietEnd(at time.Time) {
 
 // ---- a user line ----
 
-// OrcaInput is a user line of an Orca chat as people should read it.
-type OrcaInput struct {
+// orcaInput is a user line of an Orca chat as people should read it.
+type orcaInput struct {
 	Text   string               // the words, Orca's own context taken off; "" when the line held nothing else
 	From   string               // who wrote them when not the owner (Item.From)
 	Source *proto.MessageSource // an automated input's source; nil for a person's words
@@ -212,21 +212,23 @@ func orcaNotice() *proto.MessageSource {
 	return &proto.MessageSource{Kind: proto.SourceNotice, Title: orcaTitle}
 }
 
-// ReadOrcaInput reads a user line of a chat Orca runs. false: none of Orca's envelopes, the text is as typed. An
-// envelope that does not read to its end keeps its text, never as the owner's. Mails delivered together come as one text
-// here, under their sender's name when it is one; a transcript shows them apart (orcaItems).
-func ReadOrcaInput(text string) (OrcaInput, bool) {
+// ReadOrcaInput reads a user line of a chat Orca runs, as an item with Text, From and Source alone: the words without
+// Orca's own context ("" when the line held nothing else), who wrote them when not the owner, and an automated input's
+// source. false: none of Orca's envelopes, the text is as typed. An envelope that does not read to its end keeps its
+// text, never as the owner's. Mails delivered together come as one text here, under their sender's name when it is one;
+// a transcript shows them apart (orcaItems).
+func ReadOrcaInput(text string) (proto.Item, bool) {
 	line, ok := readOrcaLine(text)
 	if !ok {
-		return OrcaInput{Text: text}, false
+		return proto.Item{Text: text}, false
 	}
 	if len(line.said) == 0 {
 		if line.kept != "" {
-			return OrcaInput{Text: line.kept, Source: orcaNotice()}, true
+			return proto.Item{Text: line.kept, Source: orcaNotice()}, true
 		}
-		return OrcaInput{}, true
+		return proto.Item{}, true
 	}
-	in := line.said[0].OrcaInput
+	in := line.said[0].orcaInput
 	for _, next := range line.said[1:] {
 		in.Text += "\n\n" + next.Text
 		if in.Source != nil && next.Source == nil {
@@ -235,7 +237,7 @@ func ReadOrcaInput(text string) (OrcaInput, bool) {
 			in.From = FromSession
 		}
 	}
-	return in, true
+	return proto.Item{Text: in.Text, From: in.From, Source: in.Source}, true
 }
 
 // orcaNoReply is what an agent of an Orca chat answers when it has nothing to say.
@@ -289,9 +291,10 @@ type orcaLine struct {
 }
 
 // orcaSaid is one message of a line. typed: the owner's words as typed in Orca, a prompt like any other, which may
-// still open with a block of Persona's own. Anyone else's, and what the owner wrote in a chat app, are read no further.
+// still open with a block of Persona's own. Anyone else's, and what the owner wrote in a chat app or a group room, are
+// read no further.
 type orcaSaid struct {
-	OrcaInput
+	orcaInput
 	typed bool
 }
 
@@ -641,7 +644,7 @@ func readOrcaLine(text string) (orcaLine, bool) {
 	}
 	var (
 		kept       []string
-		from       OrcaInput // who sent the message, as far as the pieces say
+		from       orcaInput // who sent the message, as far as the pieces say
 		read, sent bool      // there were pieces; one said when the message was sent
 	)
 	s := whole
@@ -677,7 +680,7 @@ func readOrcaLine(text string) (orcaLine, bool) {
 	switch {
 	case ok:
 		if from.Source != nil && len(line.said) == 1 && line.said[0].Source == nil && line.said[0].From == "" {
-			line = orcaSays(OrcaInput{Text: line.said[0].Text, Source: from.Source})
+			line = orcaSays(orcaInput{Text: line.said[0].Text, Source: from.Source})
 		}
 	case s == "":
 	case orcaMarks(s) || read && (strings.HasPrefix(s, "[Orca") || strings.HasPrefix(s, "Only [Orca") || strings.HasPrefix(s, "<<<")):
@@ -696,7 +699,7 @@ func readOrcaLine(text string) (orcaLine, bool) {
 			from.From = "" // no person sent it
 		}
 		from.Text = words
-		line = orcaLine{said: []orcaSaid{{OrcaInput: from, typed: from.From == "" && from.Source == nil}}}
+		line = orcaLine{said: []orcaSaid{{orcaInput: from, typed: from.From == "" && from.Source == nil}}}
 	}
 	line.kept = strings.Join(kept, "\n\n")
 	return line, true
@@ -706,19 +709,19 @@ func readOrcaLine(text string) (orcaLine, bool) {
 // before Orca 1.4.314 was all that said so, else as typed.
 func orcaPromptFirst(s string) (orcaLine, bool) {
 	if words, run := orcaRunWords(s); run {
-		return orcaSays(OrcaInput{Text: words, Source: orcaScheduled()}), true
+		return orcaSays(orcaInput{Text: words, Source: orcaScheduled()}), true
 	}
 	return orcaLine{}, false
 }
 
 // orcaSays is a line that says one thing, not typed in Orca.
-func orcaSays(in OrcaInput) orcaLine { return orcaLine{said: []orcaSaid{{OrcaInput: in}}} }
+func orcaSays(in orcaInput) orcaLine { return orcaLine{said: []orcaSaid{{orcaInput: in}}} }
 
 // orcaWhole is a line whose message cannot be told from what Orca put around it: a run's when no person sent it, else
 // kept as Orca's.
-func orcaWhole(s string, from OrcaInput) orcaLine {
+func orcaWhole(s string, from orcaInput) orcaLine {
 	if from.Source != nil {
-		return orcaSays(OrcaInput{Text: s, Source: from.Source})
+		return orcaSays(orcaInput{Text: s, Source: from.Source})
 	}
 	return orcaLine{kept: s}
 }
@@ -760,32 +763,32 @@ func orcaMessages(s string) (orcaLine, bool) {
 		if mails, ok := orcaMails(s); ok {
 			return mails, true
 		}
-		return orcaSays(OrcaInput{Text: s, From: FromSession}), true
+		return orcaSays(orcaInput{Text: s, From: FromSession}), true
 	}
 	if chat := orcaChatRe.FindStringSubmatch(head); chat != nil {
 		if line, ok := orcaChat(chat, after); ok {
 			return line, true
 		}
-		return orcaSays(OrcaInput{Text: s, From: chat[1]}), true
+		return orcaSays(orcaInput{Text: s, From: chat[1]}), true
 	}
 	if strings.HasPrefix(head, orcaHandover) {
 		if _, words, ok := strings.Cut("\n"+after, orcaHandedWords); ok && strings.HasSuffix(head, "]") {
-			return orcaLine{said: []orcaSaid{{OrcaInput: OrcaInput{Text: strings.TrimSpace(words)}, typed: true}}}, true
+			return orcaLine{said: []orcaSaid{{orcaInput: orcaInput{Text: strings.TrimSpace(words)}, typed: true}}}, true
 		}
-		return orcaSays(OrcaInput{Text: s, Source: orcaNotice()}), true
+		return orcaSays(orcaInput{Text: s, Source: orcaNotice()}), true
 	}
 	if strings.HasPrefix(head, orcaBriefHead) {
-		return orcaSays(OrcaInput{Text: s, From: FromSession}), true // its coordinator's task, with Orca's rules for workers
+		return orcaSays(orcaInput{Text: s, From: FromSession}), true // its coordinator's task, with Orca's rules for workers
 	}
 	if strings.HasPrefix(head, orcaRoomHead) {
 		return orcaRoom(after) // one that does not read to its end is still marked (orcaMarks), so nobody's
 	}
 	if orcaCheckRe.MatchString(s) {
-		return orcaSays(OrcaInput{Text: s, Source: orcaNotice()}), true
+		return orcaSays(orcaInput{Text: s, Source: orcaNotice()}), true
 	}
 	for _, p := range orcaPrompts {
 		if strings.HasPrefix(s, p.head) {
-			return orcaSays(OrcaInput{Text: s, Source: p.source()}), true
+			return orcaSays(orcaInput{Text: s, Source: p.source()}), true
 		}
 	}
 	return orcaLine{}, false
@@ -802,7 +805,7 @@ func orcaRoom(after string) (orcaLine, bool) {
 	if !ok {
 		return orcaLine{}, false
 	}
-	var in OrcaInput
+	var in orcaInput
 	if ask := orcaRoomAskRe.FindStringSubmatch(rest); ask != nil {
 		in.From, rest = oneLine(ask[1], noteTitleLen), rest[len(ask[0]):]
 	}
@@ -977,7 +980,7 @@ func orcaChat(chat []string, after string) (orcaLine, bool) {
 	if len(words) == 0 {
 		return orcaLine{}, true
 	}
-	return orcaSays(OrcaInput{Text: strings.Join(words, "\n\n"), From: orcaWriter(chat[1], chat[2])}), true
+	return orcaSays(orcaInput{Text: strings.Join(words, "\n\n"), From: orcaWriter(chat[1], chat[2])}), true
 }
 
 // orcaWriter is who wrote a chat app's message, from the end of its first line: "" for the owner (orcaOwnerRe), the bot
@@ -1038,7 +1041,7 @@ func orcaMails(s string) (orcaLine, bool) {
 			return orcaLine{}, false
 		}
 		if in := orcaMail(s[at:rules[i].start]); in.Text != "" {
-			out.said = append(out.said, orcaSaid{OrcaInput: in})
+			out.said = append(out.said, orcaSaid{orcaInput: in})
 		}
 		if at = rules[i].end; orcaMailEnd(strings.TrimLeft(s[at:], "\n")) {
 			return out, true
@@ -1066,7 +1069,7 @@ func orcaMailEnd(s string) bool {
 
 // orcaMail reads one mail up to its closing rule: its subject and words, without the lines for the agent's command
 // line around them. Mail Orca sends itself (an update of the bot's items) is a notice.
-func orcaMail(s string) OrcaInput {
+func orcaMail(s string) orcaInput {
 	head, rest, _ := strings.Cut(s, "\n")
 	subject, body, _ := strings.Cut(rest, "\n")
 	subject = strings.TrimSpace(strings.TrimPrefix(subject, orcaMailSubject))
@@ -1098,12 +1101,12 @@ func orcaMail(s string) OrcaInput {
 		if i := orcaItemCheckRe.FindStringIndex(body); i != nil {
 			body = body[:i[0]]
 		}
-		return OrcaInput{Text: strings.TrimSpace(subject + "\n\n" + orcaUnmarked(body)), Source: orcaNotice()}
+		return orcaInput{Text: strings.TrimSpace(subject + "\n\n" + orcaUnmarked(body)), Source: orcaNotice()}
 	}
 	if name == "" {
 		name = FromSession
 	}
-	return OrcaInput{Text: strings.TrimSpace(subject + "\n\n" + body), From: name}
+	return orcaInput{Text: strings.TrimSpace(subject + "\n\n" + body), From: name}
 }
 
 // orcaSender is the name on a mail, "" when it is only an address (a session, a worker, a run). own: Orca itself

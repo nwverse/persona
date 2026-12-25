@@ -65,8 +65,15 @@ func (c *chat) tool(bytes int) {
 	c.line(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": []map[string]any{{"type": "tool_result", "tool_use_id": "call", "content": out}}}})
 }
 
-func (c *chat) standing() Standing {
-	return StandingWords(strings.NewReader(c.b.String()), int64(c.b.Len()), transcript.Meta{Codex: c.codex, OrcaRollout: c.codex})
+type stood struct {
+	Text     string
+	At       time.Time
+	Answered bool
+}
+
+func (c *chat) standing() (s stood) {
+	s.Text, s.At, s.Answered = StandingWords(strings.NewReader(c.b.String()), int64(c.b.Len()), transcript.Meta{Codex: c.codex, OrcaRollout: c.codex})
+	return s
 }
 
 // After turns that ended with NO_REPLY the last answer stands, not what those turns said on the way, however much their
@@ -108,7 +115,7 @@ func TestStandingWords(t *testing.T) {
 	if s := first.standing(); s.Text != "Hello." || !s.At.Equal(second(1)) {
 		t.Fatalf("a file of one line: %+v", s)
 	}
-	if s := StandingWords(strings.NewReader(""), 0, transcript.Meta{}); s != (Standing{}) {
+	if s := (&chat{}).standing(); s != (stood{}) {
 		t.Fatalf("an empty file: %+v", s)
 	}
 }
