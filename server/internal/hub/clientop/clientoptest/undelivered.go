@@ -2,6 +2,7 @@ package clientoptest
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,13 @@ import (
 
 // OpenRefusal connects the Hub's real send handler and manager bus to a node that returns the given refusal.
 type OpenRefusal func(*testing.T, error) (send func(string) *httptest.ResponseRecorder, keeps func() []assistantwire.KeepUndeliveredParams)
+
+// SendAsPrincipal posts a JSON body to the Hub's send handler authenticated as the given device and extension.
+type SendAsPrincipal func(device, extension, body string) *httptest.ResponseRecorder
+
+// OpenUndeliveredSend connects the Hub's real send handler and manager bus with optional undelivered_ahead state
+// and node refusal, returning a principal-aware sender, recorded keep calls, and node send attempt counter.
+type OpenUndeliveredSend func(t *testing.T, ahead bool, refusal error) (SendAsPrincipal, func() []assistantwire.KeepUndeliveredParams, func() int32)
 
 // A connection that drops before the send's result is known is kept too, with the original attempt's start time: the
 // manager must look for it in the transcript before trying again, not resend blindly and not leave it only "unknown".
@@ -154,4 +162,110 @@ func CheckLegacyFirstOwnerAuthSend(t *testing.T, open OpenRefusal) {
 			}
 		})
 	}
+}
+
+// CheckSendBehindAndMigrateKept verifies both FIFO queuing behind older kept messages and that an owner device's
+// explicit native sign-in migration control (`migrate_auth_mode`) survives every kept-message retention path while
+// non-owner or invalid callers remain refused fail-closed without keeping anything.
+func CheckSendBehindAndMigrateKept(t *testing.T, open OpenUndeliveredSend) {
+	t.Run("plain send behind kept messages", func(t *testing.T) {
+		send, keeps, tries := open(t, true, nil)
+		if w := send("", "", `{"text":"second","client_msg_id":"keep-2"}`); w.Code != http.StatusAccepted {
+			t.Fatalf("answer: %d %s", w.Code, w.Body)
+		}
+		if kept := keeps(); len(kept) != 1 || kept[0].Code != assistantwire.CodeUndeliveredAhead || tries() != 0 {
+			t.Fatalf("kept %+v, tries %d", kept, tries())
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		ahead    bool
+		refusal  error
+		rawMode  string
+		wantMode string
+		wantCode string
+	}{
+		{
+			name:     "undelivered_ahead preserves canonical gemini-api-key",
+			ahead:    true,
+			rawMode:  " GEMINI-API-KEY ",
+			wantMode: proto.AgyAuthModeGeminiAPIKey,
+			wantCode: assistantwire.CodeUndeliveredAhead,
+		},
+		{
+			name:     "conversation_busy preserves canonical oauth",
+			refusal:  &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "busy"},
+			rawMode:  " OAuth ",
+			wantMode: proto.AgyAuthModeOAuth,
+			wantCode: assistantwire.CodeConversationBusy,
+		},
+		{
+			name:     "conversation_compacting preserves migrate_auth_mode",
+			refusal:  &rpc.Error{Code: assistantwire.CodeConversationCompacting, Message: "compacting"},
+			rawMode:  proto.AgyAuthModeGeminiAPIKey,
+			wantMode: proto.AgyAuthModeGeminiAPIKey,
+			wantCode: assistantwire.CodeConversationCompacting,
+		},
+		{
+			name:     "node 5xx failure preserves migrate_auth_mode",
+			refusal:  errors.New("launcher did not start in time"),
+			rawMode:  proto.AgyAuthModeGeminiAPIKey,
+			wantMode: proto.AgyAuthModeGeminiAPIKey,
+		},
+		{
+			name:     "delivery_unknown preserves migrate_auth_mode and tried_at",
+			refusal:  &rpc.Error{Code: assistantwire.CodeDeliveryUnknown, Message: "lost", Data: json.RawMessage(`{"delivered":"unknown"}`)},
+			rawMode:  proto.AgyAuthModeGeminiAPIKey,
+			wantMode: proto.AgyAuthModeGeminiAPIKey,
+			wantCode: assistantwire.CodeDeliveryUnknown,
+		},
+		{
+			name:     "agy_not_logged_in preserves migrate_auth_mode",
+			refusal:  &rpc.Error{Code: proto.CodeAgyNotLoggedIn, Message: "sign in", Data: json.RawMessage(`{"delivered":"none","launcher":"agy"}`)},
+			rawMode:  proto.AgyAuthModeOAuth,
+			wantMode: proto.AgyAuthModeOAuth,
+			wantCode: proto.CodeAgyNotLoggedIn,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			send, keeps, _ := open(t, tc.ahead, tc.refusal)
+			w := send("dev_owner", "", `{"text":"switch and resume","client_msg_id":"mig-1","migrate_auth_mode":"`+tc.rawMode+`"}`)
+			if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), `"delivered":"later"`) {
+				t.Fatalf("answer: %d %s, want 202 delivered:later", w.Code, w.Body)
+			}
+			kept := keeps()
+			if len(kept) != 1 {
+				t.Fatalf("kept %d messages, want 1: %+v", len(kept), kept)
+			}
+			if !kept[0].Human {
+				t.Fatalf("kept[0].Human = false, want true for owner device")
+			}
+			if tc.wantCode != "" && kept[0].Code != tc.wantCode {
+				t.Fatalf("kept[0].Code = %q, want %q", kept[0].Code, tc.wantCode)
+			}
+			if got := kept[0].Params["migrate_auth_mode"]; got != tc.wantMode {
+				t.Fatalf("kept[0].Params[migrate_auth_mode] = %#v, want %q", got, tc.wantMode)
+			}
+			if tc.wantCode == assistantwire.CodeDeliveryUnknown && kept[0].TriedAt.IsZero() {
+				t.Fatalf("delivery_unknown kept entry missing TriedAt: %+v", kept[0])
+			}
+		})
+	}
+
+	t.Run("non-owner and invalid migrate_auth_mode fail closed without keeping", func(t *testing.T) {
+		send, keeps, tries := open(t, true, &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: "busy"})
+		if w := send("", "", `{"text":"hi","client_msg_id":"m-hub","migrate_auth_mode":"gemini-api-key"}`); w.Code != http.StatusForbidden {
+			t.Fatalf("master token status=%d body=%s, want 403", w.Code, w.Body)
+		}
+		if w := send("ext_dev", "ext-1", `{"text":"hi","client_msg_id":"m-ext","migrate_auth_mode":"gemini-api-key"}`); w.Code != http.StatusForbidden {
+			t.Fatalf("extension status=%d body=%s, want 403", w.Code, w.Body)
+		}
+		if w := send("dev_owner", "", `{"text":"hi","client_msg_id":"m-bad","migrate_auth_mode":"bogus"}`); w.Code != http.StatusBadRequest {
+			t.Fatalf("invalid mode status=%d body=%s, want 400", w.Code, w.Body)
+		}
+		if len(keeps()) != 0 || tries() != 0 {
+			t.Fatalf("disallowed sends must not keep or hit node: keeps=%d tries=%d", len(keeps()), tries())
+		}
+	})
 }
