@@ -70,9 +70,9 @@ async function openChat(openApp: OpenAppFn, turns: number, folds = false, all = 
   // WebKit tells of a scroll a frame later: one still on its way would make the first step up look like a step down.
   await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
   /** One more line at the end, told by the socket. */
-  const say = (text: string) => {
+  const say = (text: string, role: Item["role"] = "assistant") => {
     const last = hub.all.at(-1)!;
-    const next: Row = { id: `said-${last.seq}#0`, seq: last.seq + 1, role: "assistant", kind: "text", text, ts: new Date(Date.parse(last.ts) + 1000).toISOString() };
+    const next: Row = { id: `said-${last.seq}#0`, seq: last.seq + 1, role, kind: "text", text, ts: new Date(Date.parse(last.ts) + 1000).toISOString() };
     hub.all = [...hub.all, next];
     send!({ type: "items", machine_id: MACHINE.id, session_id: MAIN_ID, history: hub.history, from_seq: last.seq, to_seq: next.seq, items: [next] });
   };
@@ -331,12 +331,31 @@ test("the search loading an older page right after leaves the reader where they 
   const before = await place(page, 45);
   await page.locator("header").getByRole("button", { name: /more/i }).last().click();
   await page.getByRole("menuitem", { name: "Search in chat" }).click();
-  await page.locator("[data-chat-search] input").fill("no such words");
+  await page.locator("[data-chat-search] input").fill("Question 35:");
+  await expect(page.locator("[data-chat-search]")).toContainText("0 matches");
+  let go = () => {}, pages = 0;
+  const later = new Promise<void>((resolve) => { go = resolve; });
+  hub.answer = async () => { if (pages++) await later; }; // one page: the search goes on past its first hit
   await page.getByRole("button", { name: "Load earlier and keep searching" }).click();
   await expect(page.locator("[data-virtual-transcript]")).toHaveCount(1);
   await page.waitForTimeout(1000);
-  await page.keyboard.press("Escape");
-  await expect(page.locator("[data-chat-search] input")).toHaveCount(0);
-  await page.waitForTimeout(400);
+  expect(Math.abs((await place(page, 45)).top! - before.top!)).toBeLessThanOrEqual(2);
+  go();
+});
+
+test("new questions that turn the list into a window of rows leave the reader where they are", async ({ openApp }) => {
+  // Safari's engine lays the page out between the old rows going and the window coming, and cut the scroll to nothing.
+  const { page, hub, rewrite, say } = await openChat(openApp, 60);
+  await readAt(page, 45);
+  await rewrite(renamed(hub.all));
+  await page.waitForTimeout(1500); // the hold on the row has ended
+  await expect(page.locator("[data-virtual-transcript]")).toHaveCount(0);
+  const before = await place(page, 45);
+  for (const turn of [61, 62]) {
+    say(`Question ${turn}: and this?`, "user");
+    await page.waitForTimeout(100);
+  }
+  await expect(page.locator("[data-virtual-transcript]")).toHaveCount(1);
+  await page.waitForTimeout(500);
   expect(Math.abs((await place(page, 45)).top! - before.top!)).toBeLessThanOrEqual(2);
 });

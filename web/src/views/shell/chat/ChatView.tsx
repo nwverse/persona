@@ -242,6 +242,7 @@ import type { VirtualRowSizeChange } from "../../chat/virtual/VirtualTranscriptR
 import type { VirtualTranscriptController, VirtualTranscriptRow } from "../../chat/virtual/types";
 import { useWidthBucket } from "../../chat/virtual/useWidthBucket";
 import { useFlowRowHeights } from "../../chat/virtual/use-flow-row-heights";
+import { useRowSwap, type RowSwap } from "../../chat/virtual/row-swap";
 import { anchorContentTop, chatLineRow, captureSemanticAnchor, restoreSemanticAnchor, type SemanticAnchor } from "../../chat/virtual/anchors";
 import { openForward, peekJump, takeJump, type ForwardChat, type ForwardPick } from "../../../lib/forward";
 import { pickParts } from "../../chat/picking-parts";
@@ -378,12 +379,14 @@ const READER_SCROLL_MS = 1_000;
 
 /** Transcript rows in normal flex flow: short conversations, and the fallback shown for the frame the virtualizer chunk
  *  is loading. */
-function TranscriptRowsFlow({ rows, scrollEl, preview, virtualRef }: {
+function TranscriptRowsFlow({ rows, scrollEl, preview, virtualRef, swap }: {
   rows: readonly VirtualTranscriptRow[];
   scrollEl: HTMLElement | null;
   preview: { heights: Map<string, number> };
   virtualRef: RefObject<VirtualTranscriptController | null>;
+  swap: RowSwap;
 }) {
+  useRowSwap(scrollEl, swap);
   // Suspense can replace the preview without rendering ActiveChatView again.
   useFlowRowHeights(scrollEl, preview.heights, virtualRef);
   return (
@@ -1728,6 +1731,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, []);
   const virtualRef = useRef<VirtualTranscriptController | null>(null);
   const widthBucket = useWidthBucket(scrollEl);
+  const rowSwap = useRef<RowSwap>({});
   const semanticAnchor = useRef<SemanticAnchor | null>(null);
   const decisionScroll = useRef<DecisionScroll>(null);
   const scrollWriter = useRef(createScrollWriterState(0));
@@ -5913,12 +5917,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                   manualBoundaryRowIndexRef.current = manualBoundaryRowKey
                     ? transcriptRows.findIndex((row) => row.key === manualBoundaryRowKey)
                     : -1;
-                  const flow = { scrollEl, preview, virtualRef };
+                  const flow = { scrollEl, preview, virtualRef, swap: rowSwap.current };
                   return transcriptRows.length >= VIRTUAL_TRANSCRIPT_MIN_ROWS ? (
                     <Suspense fallback={<ChatContext.Provider value={{ ...linesCtx, preparingWindow: true }}><TranscriptRowsFlow {...flow} rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
                       <VirtualTranscriptRows
                         rows={transcriptRows}
                         scroller={scrollEl}
+                        swap={rowSwap.current}
                         controllerRef={virtualRef}
                         revealLineId={revealLineId}
                         getReading={() => readingAnchor.current?.session === sessionKey && !atEnd.current && !touchScrolling.current
