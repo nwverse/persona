@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -16,7 +17,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/model"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/pressure"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
@@ -131,7 +134,6 @@ func TestDailyCancelProgress_HeartbeatProgressVsStall(t *testing.T) {
 		t.Fatalf("replayed = %d, want 1", metaAfterReplay.Replayed)
 	}
 
-	// Inspect logged heartbeat lines.
 	logMu.Lock()
 	joined := strings.Join(logs, "\n")
 	logMu.Unlock()
@@ -189,7 +191,6 @@ func TestDailyCancelProgress_StageLogsAndReplayKeyMiss(t *testing.T) {
 			t.Errorf("missing expected stage log %q in:\n%s", want, allLogs)
 		}
 	}
-	// Verify no fixture text/title/body leaked into stage/heartbeat logs.
 	for _, sensitive := range []string{"Before servicing the", "placeholder"} {
 		if strings.Contains(allLogs, sensitive) {
 			t.Fatalf("stage/heartbeat logs leaked sensitive text %q", sensitive)
@@ -232,43 +233,38 @@ func TestDailyCancelProgress_StageLogsAndReplayKeyMiss(t *testing.T) {
 	}
 }
 
-// TestDailyCancelProgress_StreamingTailCancelWithinStride verifies that each
-// S3 tail loop checks cancellation every dailyYieldStride items and aborts
-// cleanly without writing to disk.
-func TestDailyCancelProgress_StreamingTailCancelWithinStride(t *testing.T) {
-	t.Setenv("ENKEEP_COLD_TIER", "on")
-	dir := t.TempDir()
+// seedColdTailEntries seeds > dailyYieldStride*2 cold-tiered entries (mixing
+// relations, typed actions, and settle-eligible entries) into dir so that
+// every S3 init & tail streaming loop crosses multiple 256-item check strides.
+func seedColdTailEntries(t *testing.T, dir string) {
+	t.Helper()
 	st, err := store.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	day := "2026-12-20"
 	st.Lock()
-	const nEntries = dailyYieldStride*2 + 64
-	for i := 0; i < nEntries; i++ {
-		id := fmt.Sprintf("synth-tail-%04d", i)
+	const nCold = dailyYieldStride*2 + 64
+	for i := 0; i < nCold; i++ {
+		id := fmt.Sprintf("synth-cold-tail-%04d", i)
 		e := &entry.Entry{
 			ID:     id,
 			Facet:  entry.Workflow,
 			Grain:  entry.Action,
 			Status: entry.Candidate,
 			Origin: entry.Behavior,
-			Type:   "review",
-			Text:   fmt.Sprintf("Synthetic tail rule %04d for cancel test", i),
-			First:  "2026-12-01",
-			Last:   day,
+			Type:   fmt.Sprintf("synth_type_%02d", i%5),
+			Text:   fmt.Sprintf("Synthetic cold tail entry %04d for traversal", i),
+			First:  "2026-01-01",
+			Last:   "2026-01-02",
 			Count:  1,
 			Evidence: []entry.Evidence{{
 				Source: entry.SrcChat,
-				Ref:    fmt.Sprintf("chats/tail-%04d", i),
-				Day:    day,
+				Ref:    fmt.Sprintf("chats/cold-tail-%04d", i),
+				Day:    "2026-01-02",
 				N:      1,
 			}},
 		}
-		if i > 0 {
-			e.Parent = fmt.Sprintf("synth-tail-%04d", i-1)
-		}
-		if i%3 == 0 {
+		if i%4 == 0 {
 			e.Facet = entry.World
 			e.Predicate = "owns"
 			e.Subject = "Owner"
@@ -280,125 +276,950 @@ func TestDailyCancelProgress_StreamingTailCancelWithinStride(t *testing.T) {
 		st.Unlock()
 		t.Fatal(err)
 	}
-	savesBefore := st.StateSaveCount()
-	st.Unlock()
-	defer st.Close()
-
-	c := &Curator{
-		St:   st,
-		Cfg:  Defaults(),
-		Loc:  time.UTC,
-		Now:  func() time.Time { return time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC) },
-		Logf: func(string, ...any) {},
+	if err := st.Retier(ckptDay); err != nil {
+		st.Unlock()
+		t.Fatal(err)
 	}
-	canceledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	t.Run("cleanRelationsStreaming", func(t *testing.T) {
-		st.Lock()
-		defer st.Unlock()
-		run := &store.Run{ID: "tail-clean", Counts: map[string]int{}}
-		err := c.cleanRelationsStreaming(canceledCtx, false, run)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("cleanRelationsStreaming err = %v, want context.Canceled", err)
-		}
-	})
-	t.Run("learnTypesStreaming", func(t *testing.T) {
-		st.Lock()
-		defer st.Unlock()
-		run := &store.Run{ID: "tail-learn", Counts: map[string]int{}}
-		err := c.learnTypesStreaming(canceledCtx, false, run)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("learnTypesStreaming err = %v, want context.Canceled", err)
-		}
-	})
-	t.Run("expandTouchedWithAncestorsStreaming", func(t *testing.T) {
-		st.Lock()
-		defer st.Unlock()
-		touched := make(map[string]bool, nEntries)
-		for i := 0; i < nEntries; i++ {
-			touched[fmt.Sprintf("synth-tail-%04d", i)] = true
-		}
-		_, err := c.expandTouchedWithAncestorsStreaming(canceledCtx, false, touched)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expandTouchedWithAncestorsStreaming err = %v, want context.Canceled", err)
-		}
-	})
-	t.Run("settleSubsetStreaming", func(t *testing.T) {
-		st.Lock()
-		defer st.Unlock()
-		run := &store.Run{ID: "tail-cancel", Counts: map[string]int{}}
-		err := c.settleSubsetStreaming(canceledCtx, false, day, run, nil)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("settleSubsetStreaming err = %v, want context.Canceled", err)
-		}
-	})
-	t.Run("backgroundPaused", func(t *testing.T) {
-		c.IsPaused = func() bool { return true }
-		defer func() { c.IsPaused = nil }()
-		st.Lock()
-		defer st.Unlock()
-		run := &store.Run{ID: "tail-pause", Counts: map[string]int{}}
-		err := c.cleanRelationsStreaming(context.Background(), true, run)
-		if !errors.Is(err, ErrBackgroundPaused) {
-			t.Fatalf("cleanRelationsStreaming paused err = %v, want ErrBackgroundPaused", err)
-		}
-	})
-	if got := st.StateSaveCount() - savesBefore; got != 0 {
-		t.Fatalf("streaming tail cancellation wrote state.json %d time(s), want 0", got)
+	st.Unlock()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// TestDailyCancelProgress_MidS3TailCancelAndResumeEquivalence cancels a real
-// daily pass inside the S3 tail (after S3 consolidation batches finish, before
-// S5 commit) and verifies: zero disk writes on the aborted pass, and resuming
-// produces an identical final state to an uninterrupted pass.
-func TestDailyCancelProgress_MidS3TailCancelAndResumeEquivalence(t *testing.T) {
+// TestDailyCancelProgress_PerStageAndSubstageMidLoopCancelResume is Traversal
+// Suite #1: cancels a real cold-tier-enabled RunDaily once inside every stage
+// and mid-loop inside every S3 tail sub-stage (clean_relations, learn_types,
+// settle) as well as S3 init cold scans, verifies zero partial disk writes on
+// the aborted pass, resumes, and asserts exact full-state equivalence against
+// an uninterrupted reference run.
+func TestDailyCancelProgress_PerStageAndSubstageMidLoopCancelResume(t *testing.T) {
+	t.Setenv("ENKEEP_COLD_TIER", "on")
+
 	refDir := t.TempDir()
+	seedColdTailEntries(t, refDir)
 	refModel := newCkptStepModel(ckptClock())
-	ref := openCkptCurator(t, refDir, refModel, ckptClock(), true)
+	ref := openCkptCurator(t, refDir, refModel, ckptClock(), false)
+	if !ref.St.S.HasColdStore() {
+		t.Fatal("expected cold store in reference curator")
+	}
 	if _, err := ref.RunDaily(context.Background(), ckptDay, false); err != nil {
 		t.Fatalf("reference RunDaily: %v", err)
 	}
 	wantPrint := ckptFingerprint(t, refDir)
 
-	dir := t.TempDir()
-	first := newCkptStepModel(ckptClock())
-	c1 := openCkptCurator(t, dir, first, ckptClock(), true)
-	preRunPrint := ckptFingerprint(t, dir)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	c1.DailyStageHook = func(stage string) {
-		if stage == DailyStageS3 {
-			cancel()
-		}
+	type cancelPoint struct {
+		name      string
+		stageHook string // cancel when DailyStageHook hits this stage
+		logCancel string // cancel immediately when this stage start log is emitted
+		logArm    string // arm ColdStreamHook to cancel mid-loop after this log appears
+		pauseBG   bool   // if true, trigger pause_background instead of ctx.Cancel
 	}
-	savesBefore := c1.St.StateSaveCount()
-	if _, err := c1.RunDaily(ctx, ckptDay, false); !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled S3 RunDaily err = %v, want context.Canceled", err)
-	}
-	if got := c1.St.StateSaveCount() - savesBefore; got != 0 {
-		t.Fatalf("aborted S3 pass saved state.json %d time(s), want 0", got)
-	}
-	if midPrint := ckptFingerprint(t, dir); midPrint != preRunPrint {
-		t.Fatalf("aborted S3 pass left partial state on disk:\n--- got\n%s\n--- want\n%s", midPrint, preRunPrint)
+	points := []cancelPoint{
+		{name: "S1_stage_boundary", stageHook: DailyStageS1},
+		{name: "S2_stage_boundary", stageHook: DailyStageS2},
+		{name: "S3_stage_boundary", stageHook: DailyStageS3},
+		{name: "S3_init_cold_midloop_cancel", logArm: "stage S2 done:"},
+		{name: "S3_init_cold_midloop_pause", logArm: "stage S2 done:", pauseBG: true},
+		{name: "S3_sub_clean_relations_midloop", logArm: "stage S3 sub=clean_relations start"},
+		{name: "S3_sub_clean_relations_pause", logArm: "stage S3 sub=clean_relations start", pauseBG: true},
+		{name: "S3_sub_learn_types_midloop", logArm: "stage S3 sub=learn_types start"},
+		{name: "S3_sub_settle_midloop", logArm: "stage S3 sub=settle start"},
+		{name: "S4a_stage_start", logCancel: "stage S4a start"},
+		{name: "S4c_stage_boundary", stageHook: DailyStageS4c},
 	}
 
-	second := newCkptStepModel(ckptClock())
-	c2 := openCkptCurator(t, dir, second, ckptClock(), false)
-	if _, err := c2.RunDaily(context.Background(), ckptDay, false); err != nil {
-		t.Fatalf("resumed RunDaily: %v", err)
-	}
-	if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
-		t.Fatalf("resumed pass after S3 cancel differed from uninterrupted:\n--- got\n%s\n--- want\n%s", gotPrint, wantPrint)
+	for _, pt := range points {
+		t.Run(pt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			seedColdTailEntries(t, dir)
+			firstModel := newCkptStepModel(ckptClock())
+			c1 := openCkptCurator(t, dir, firstModel, ckptClock(), false)
+			preRunPrint := ckptFingerprint(t, dir)
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var armed atomic.Bool
+			var triggered atomic.Bool
+			var paused atomic.Bool
+			if pt.pauseBG {
+				c1.IsPaused = func() bool { return paused.Load() }
+			}
+			if pt.stageHook != "" {
+				c1.DailyStageHook = func(stage string) {
+					if stage == pt.stageHook && triggered.CompareAndSwap(false, true) {
+						cancel()
+					}
+				}
+			}
+			if pt.logCancel != "" || pt.logArm != "" {
+				c1.Logf = func(format string, args ...any) {
+					msg := fmt.Sprintf(format, args...)
+					if pt.logCancel != "" && strings.Contains(msg, pt.logCancel) && triggered.CompareAndSwap(false, true) {
+						cancel()
+					}
+					if pt.logArm != "" && strings.Contains(msg, pt.logArm) {
+						armed.Store(true)
+					}
+				}
+			}
+			if pt.logArm != "" {
+				c1.St.S.ColdStreamHook = func() {
+					if armed.Load() && triggered.CompareAndSwap(false, true) {
+						if pt.pauseBG {
+							paused.Store(true)
+						} else {
+							cancel()
+						}
+					}
+				}
+			}
+
+			savesBefore := c1.St.StateSaveCount()
+			_, err := c1.RunDaily(ctx, ckptDay, false)
+			if !triggered.Load() {
+				t.Fatalf("cancel point %s was never reached during RunDaily (err=%v)", pt.name, err)
+			}
+			if pt.pauseBG {
+				if !errors.Is(err, ErrBackgroundPaused) {
+					t.Fatalf("paused RunDaily err = %v, want ErrBackgroundPaused", err)
+				}
+			} else {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("cancelled RunDaily err = %v, want context.Canceled", err)
+				}
+				if got := c1.St.StateSaveCount() - savesBefore; got != 0 {
+					t.Fatalf("aborted pass saved state.json %d time(s), want 0", got)
+				}
+			}
+			if midPrint := ckptFingerprint(t, dir); midPrint != preRunPrint {
+				t.Fatalf("aborted pass mutated state on disk:\n--- got\n%s\n--- want\n%s", midPrint, preRunPrint)
+			}
+
+			// Resume on the same directory and verify exact state equivalence.
+			secondModel := newCkptStepModel(ckptClock())
+			c2 := openCkptCurator(t, dir, secondModel, ckptClock(), false)
+			if _, err := c2.RunDaily(context.Background(), ckptDay, false); err != nil {
+				t.Fatalf("resumed RunDaily after %s: %v", pt.name, err)
+			}
+			if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
+				t.Fatalf("resumed pass after %s differed from uninterrupted reference:\n--- got\n%s\n--- want\n%s",
+					pt.name, gotPrint, wantPrint)
+			}
+		})
 	}
 }
 
+// ---- Traversal Suite #2: Per-RPC Stage-1 Timeout Traversal --------------------------------------------------------
+
+type s1CallRecord struct {
+	seq      int
+	kind     string
+	isCommon bool
+}
+
+// countingTimeoutPlatform implements both kbsrc.Source and hubapi.LedgerReader,
+// records every Stage-1 RPC in deterministic order, verifies St.Lock is never
+// held during any network wait, and can inject a genuine timeout (blocking
+// until ctx.Done()) on any exact 1-based RPC index.
+type countingTimeoutPlatform struct {
+	hubapi.None
+	mu           sync.Mutex
+	st           *store.Store
+	s1Done       *atomic.Bool
+	lockHeldErr  string
+	timeoutAtSeq int // 1-based RPC index to block until ctx.Done(); 0 = none
+	seq          int
+	calls        []s1CallRecord
+	timedOutHits int
+
+	owner    wire.KBOwner
+	recent   []wire.KBEntry
+	lists    map[string][]wire.KBEntry
+	details  map[string]wire.KBDetail
+	days     map[string]wire.KBDayResult
+	ledger   []hubapi.LedgerEntry
+	ledgerFn func(ctx context.Context) ([]hubapi.LedgerEntry, error)
+}
+
+func (p *countingTimeoutPlatform) checkCall(ctx context.Context, kind string, isCommon bool) error {
+	if p.s1Done != nil && p.s1Done.Load() {
+		return ctx.Err()
+	}
+	// Requirement #7: never hold St.Lock while waiting on a network RPC.
+	if p.st != nil {
+		if p.st.TryLock() {
+			p.st.Unlock()
+		} else {
+			p.mu.Lock()
+			if p.lockHeldErr == "" {
+				p.lockHeldErr = fmt.Sprintf("St.Lock was held during network RPC %s", kind)
+			}
+			p.mu.Unlock()
+		}
+	}
+	p.mu.Lock()
+	p.seq++
+	seq := p.seq
+	p.calls = append(p.calls, s1CallRecord{seq: seq, kind: kind, isCommon: isCommon})
+	shouldTimeout := p.timeoutAtSeq > 0 && seq == p.timeoutAtSeq
+	p.mu.Unlock()
+
+	if shouldTimeout {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			p.mu.Lock()
+			if p.lockHeldErr == "" {
+				p.lockHeldErr = fmt.Sprintf("RPC #%d (%s) called without Stage-1 timeout deadline", seq, kind)
+			}
+			p.mu.Unlock()
+			return fmt.Errorf("missing timeout deadline on %s", kind)
+		}
+		<-ctx.Done()
+		p.mu.Lock()
+		p.timedOutHits++
+		p.mu.Unlock()
+		return ctx.Err()
+	}
+	return ctx.Err()
+}
+
+func (p *countingTimeoutPlatform) Owner(ctx context.Context) (wire.KBOwner, error) {
+	if err := p.checkCall(ctx, "kb.owner", true); err != nil {
+		return wire.KBOwner{}, err
+	}
+	return p.owner, nil
+}
+
+func (p *countingTimeoutPlatform) Recent(ctx context.Context, _, _ time.Time) ([]wire.KBEntry, error) {
+	if err := p.checkCall(ctx, "kb.recent", true); err != nil {
+		return nil, err
+	}
+	return slices.Clone(p.recent), nil
+}
+
+func (p *countingTimeoutPlatform) List(ctx context.Context, kind string) ([]wire.KBEntry, error) {
+	if err := p.checkCall(ctx, "kb.list:"+kind, true); err != nil {
+		return nil, err
+	}
+	return slices.Clone(p.lists[kind]), nil
+}
+
+func (p *countingTimeoutPlatform) Get(ctx context.Context, kind, id string) (wire.KBDetail, error) {
+	isCommon := kind == "projects"
+	if err := p.checkCall(ctx, "kb.get:"+kind+"/"+id, isCommon); err != nil {
+		return wire.KBDetail{}, err
+	}
+	d, ok := p.details[kind+"/"+id]
+	if !ok {
+		return wire.KBDetail{}, fmt.Errorf("missing fixture %s/%s", kind, id)
+	}
+	return d, nil
+}
+
+func (p *countingTimeoutPlatform) Day(ctx context.Context, chat, day string) (wire.KBDayResult, error) {
+	if err := p.checkCall(ctx, "kb.day:"+chat+"/"+day, false); err != nil {
+		return wire.KBDayResult{}, err
+	}
+	return p.days[chat+"/"+day], nil
+}
+
+func (p *countingTimeoutPlatform) Update(context.Context, wire.KBUpdateParams) (map[string]json.RawMessage, error) {
+	return nil, nil
+}
+
+func (p *countingTimeoutPlatform) Ledger(ctx context.Context, _ hubapi.LedgerQuery) ([]hubapi.LedgerEntry, error) {
+	if p.ledgerFn != nil {
+		if err := p.checkCall(ctx, "hub.ledger", true); err != nil {
+			return nil, err
+		}
+		return p.ledgerFn(ctx)
+	}
+	if err := p.checkCall(ctx, "hub.ledger", true); err != nil {
+		return nil, err
+	}
+	return slices.Clone(p.ledger), nil
+}
+
+func buildFullS1Platform(day string) *countingTimeoutPlatform {
+	ts := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	prevDay := "2026-12-19"
+	return &countingTimeoutPlatform{
+		owner: wire.KBOwner{Name: "Synthetic Owner", Aliases: []string{"OwnerAlias"}},
+		recent: []wire.KBEntry{
+			// 1) DM chat with person member (triggers Get:chats, Day, Get:people, speakerOwner)
+			{Kind: "chats", ID: "dm1", Name: "DM One", Updated: ts},
+			// 2) Group chat where owner did not speak on day (triggers ownerLast Day(prevDay) + Get:people)
+			{Kind: "chats", ID: "grp1", Name: "Group One", Updated: ts},
+			// 3) Doc pickup (observed today, written earlier)
+			{Kind: "docs", ID: "doc1", Name: "Doc One", Updated: ts.Add(-48 * time.Hour), Seen: ts},
+		},
+		lists: map[string][]wire.KBEntry{
+			"people": {
+				{Kind: "people", ID: "p1", Name: "Person One", Updated: ts},
+				{Kind: "people", ID: "p2", Name: "Person Two", Updated: ts},
+			},
+			"projects": {
+				{Kind: "projects", ID: "proj1", Name: "Project Alpha", Updated: ts},
+			},
+			"recordings": {
+				// Extra recording discovered via List("recordings") -> triggers scanRecordingUnits + resolveAttendeePeople + Get:recordings
+				{Kind: "recordings", ID: "rec1", Name: "Rec One", Updated: ts},
+			},
+		},
+		details: map[string]wire.KBDetail{
+			"chats/dm1": {
+				Kind: "chats", ID: "dm1",
+				Meta: json.RawMessage(`{"id":"dm1","name":"DM One","kind":"dm","people":["p1"]}`),
+			},
+			"chats/grp1": {
+				Kind: "chats", ID: "grp1",
+				Meta: json.RawMessage(`{"id":"grp1","name":"Group One","kind":"group","people":["p1","p2"]}`),
+			},
+			"docs/doc1": {
+				Kind: "docs", ID: "doc1",
+				Meta: json.RawMessage(`{"id":"doc1","name":"Doc One","kind":"doc","author":"Synthetic Owner","people":["p1"],"content":"Synthetic project alpha milestone plan."}`),
+			},
+			"people/p1": {
+				Kind: "people", ID: "p1",
+				Meta: json.RawMessage(`{"id":"p1","name":"Person One","aliases":["P1"]}`),
+			},
+			"people/p2": {
+				Kind: "people", ID: "p2",
+				Meta: json.RawMessage(`{"id":"p2","name":"Person Two","aliases":["P2"]}`),
+			},
+			"projects/proj1": {
+				Kind: "projects", ID: "proj1",
+				Meta: json.RawMessage(`{"id":"proj1","name":"Project Alpha","aliases":["Alpha"]}`),
+			},
+			"recordings/rec1": {
+				Kind:    "recordings",
+				ID:      "rec1",
+				Meta:    json.RawMessage(`{"id":"rec1","name":"Rec One","kind":"recording","started_at":"2026-12-20T09:00:00Z","source_rev":"1|1|rev1","minutes_version":1}`),
+				Minutes: json.RawMessage(`{"title":"Rec One","attendees":["Person One"],"start":"2026-12-20T09:00:00Z","summary":"Synthetic recording discussion on Project Alpha."}`),
+			},
+		},
+		days: map[string]wire.KBDayResult{
+			"dm1/" + day: {
+				Day: day,
+				Messages: []wire.KBDayMessage{
+					{N: 1, Text: "10:00 Me: Working on Project Alpha release checklist."},
+					{N: 2, Text: "10:01 转达待核: we should keep Project Alpha milestones tight"},
+				},
+			},
+			"grp1/" + day: {
+				Day:  day,
+				Prev: prevDay,
+				Messages: []wire.KBDayMessage{
+					{N: 1, Text: "11:00 Person One: Syncing on Project Alpha."},
+					{N: 2, Text: "11:01 Person Two: Sounds good."},
+				},
+			},
+			"grp1/" + prevDay: {
+				Day: prevDay,
+				Messages: []wire.KBDayMessage{
+					{N: 1, Text: "09:00 Me: Checking in on Group One."},
+				},
+			},
+		},
+		ledger: []hubapi.LedgerEntry{
+			{By: "user", Quote: "we should keep Project Alpha milestones tight"},
+		},
+	}
+}
+
+func newFullS1Curator(t *testing.T, dir string, plat *countingTimeoutPlatform) (*Curator, *store.Store) {
+	t.Helper()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	// Enable onboarding focus + active backfill so focusFirst also runs its List("projects") call in S1.
+	// Pre-seed contacts cursor so this pass exercises day-of S1 reads (without 28-day warmup fan-out).
+	st.Lock()
+	st.S.Backfill = &store.Backfill{From: "2026-12-19", To: "2026-12-20"}
+	st.S.Onboarding = &entry.Onboarding{Focus: []string{"Project Alpha"}}
+	if st.S.Cursors == nil {
+		st.S.Cursors = map[string]string{}
+	}
+	st.S.Cursors[contactsCursor] = "2026-12-19"
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	st.Unlock()
+	plat.st = st
+
+	cfg := Defaults()
+	cfg.Language = "en"
+	cfg.ModelPrimary = []string{"synth-primary"}
+	m := &funcModel{answer: func(step string, _ map[string]any) any {
+		switch step {
+		case "daily":
+			return map[string]any{"observations": []any{}}
+		default:
+			return map[string]any{}
+		}
+	}}
+	return &Curator{
+		Src:               plat,
+		Hub:               plat,
+		St:                st,
+		Model:             m,
+		Cfg:               cfg,
+		Loc:               time.UTC,
+		Now:               func() time.Time { return time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC) },
+		Logf:              func(string, ...any) {},
+		Stage1ReadTimeout: 25 * time.Millisecond,
+	}, st
+}
+
+// TestDailyStage1ReadTimeouts_PerRPCTimeoutTraversal is Traversal Suite #2:
+// counts every single Stage-1 RPC N made by a clean RunDaily pass (including
+// Owner, Recent, List:recordings/people/projects, Get:chats/docs/recordings/
+// people/projects, Day, ownerLast Day, Ledger, and focusFirst List:projects),
+// verifies St.Lock is never held during any network RPC, and then times out
+// RPC #1, #2, ..., #N one by one. Every single k must yield one of ONLY two
+// legal outcomes:
+//   - recovered on end-of-S1 retry with exact baseline state equivalence; OR
+//   - failed day with ErrDailyStage1ReadTimeout (NOT context.DeadlineExceeded),
+//     DoneCount == 0, zero poisoned cache, and a clean retry on the SAME Curator
+//     matching baseline state.
+func TestDailyStage1ReadTimeouts_PerRPCTimeoutTraversal(t *testing.T) {
+	const day = "2026-12-20"
+
+	// Baseline pass: record exact RPC sequence and baseline state fingerprint.
+	baseDir := t.TempDir()
+	basePlat := buildFullS1Platform(day)
+	baseCur, _ := newFullS1Curator(t, baseDir, basePlat)
+	// Capture ONLY Stage-1 RPCs (stop recording once S1 finishes, before S4a/S4c).
+	var s1Done atomic.Bool
+	basePlat.s1Done = &s1Done
+	baseCur.DailyStageHook = func(stage string) {
+		if stage == DailyStageS1 {
+			s1Done.Store(true)
+		}
+	}
+	if _, err := baseCur.RunDaily(context.Background(), day, false); err != nil {
+		t.Fatalf("baseline RunDaily: %v", err)
+	}
+	if basePlat.lockHeldErr != "" {
+		t.Fatalf("baseline lock violation: %s", basePlat.lockHeldErr)
+	}
+	baseCalls := slices.Clone(basePlat.calls)
+	if len(baseCalls) < 12 {
+		t.Fatalf("expected >= 12 Stage-1 RPCs in baseline, got %d: %+v", len(baseCalls), baseCalls)
+	}
+	// Verify every required platform read kind was exercised in the baseline.
+	seenKind := func(prefix string) bool {
+		for _, c := range baseCalls {
+			if strings.HasPrefix(c.kind, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, req := range []string{
+		"kb.owner", "kb.recent", "kb.list:recordings", "kb.list:people", "kb.list:projects",
+		"kb.get:chats/", "kb.get:docs/", "kb.get:recordings/", "kb.get:people/", "kb.get:projects/",
+		"kb.day:dm1/", "kb.day:grp1/2026-12-19", "hub.ledger",
+	} {
+		if !seenKind(req) {
+			t.Fatalf("baseline did not exercise required RPC %q; calls=%+v", req, baseCalls)
+		}
+	}
+	wantPrint := ckptFingerprint(t, baseDir)
+
+	for _, rec := range baseCalls {
+		t.Run(fmt.Sprintf("rpc_%02d_%s", rec.seq, rec.kind), func(t *testing.T) {
+			dir := t.TempDir()
+			plat := buildFullS1Platform(day)
+			plat.timeoutAtSeq = rec.seq
+			var subS1Done atomic.Bool
+			plat.s1Done = &subS1Done
+			c, st := newFullS1Curator(t, dir, plat)
+			c.DailyStageHook = func(stage string) {
+				if stage == DailyStageS1 {
+					subS1Done.Store(true)
+				}
+			}
+
+			_, err := c.RunDaily(context.Background(), day, false)
+			if plat.lockHeldErr != "" {
+				t.Fatalf("St.Lock violation during timeout traversal: %s", plat.lockHeldErr)
+			}
+			if plat.timedOutHits != 1 {
+				t.Fatalf("RPC #%d (%s) was not genuinely timed out (hits=%d, err=%v)", rec.seq, rec.kind, plat.timedOutHits, err)
+			}
+
+			if err == nil {
+				// Outcome A: unit-scoped read recovered on end-of-S1 retry.
+				if rec.isCommon {
+					t.Fatalf("common read #%d (%s) timed out but RunDaily succeeded instead of failing the day", rec.seq, rec.kind)
+				}
+				if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
+					t.Fatalf("recovered pass after timeout on #%d (%s) differed from baseline:\n--- got\n%s\n--- want\n%s",
+						rec.seq, rec.kind, gotPrint, wantPrint)
+				}
+				return
+			}
+
+			// Outcome B: whole day failed cleanly.
+			if !errors.Is(err, ErrDailyStage1ReadTimeout) {
+				t.Fatalf("RPC #%d (%s) err = %v, want ErrDailyStage1ReadTimeout", rec.seq, rec.kind, err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("RPC #%d (%s): ErrDailyStage1ReadTimeout must NOT wrap context.DeadlineExceeded: %v", rec.seq, rec.kind, err)
+			}
+			if dc, derr := st.DoneCount(); derr != nil || dc != 0 {
+				t.Fatalf("RPC #%d (%s): DoneCount = %d (err=%v), want 0", rec.seq, rec.kind, dc, derr)
+			}
+			// Verify no failed/timed-out read poisoned any cache.
+			if c.who != nil {
+				c.who.mu.Lock()
+				for pid, person := range c.who.details {
+					if person.Name == "" {
+						c.who.mu.Unlock()
+						t.Fatalf("RPC #%d (%s): poisoned empty person detail cached for %q", rec.seq, rec.kind, pid)
+					}
+				}
+				c.who.mu.Unlock()
+			}
+			if rec.kind == "hub.ledger" && c.ledger != nil {
+				c.ledger.mu.Lock()
+				cached := !c.ledger.at.IsZero()
+				c.ledger.mu.Unlock()
+				if cached {
+					t.Fatalf("RPC #%d (hub.ledger): timed-out ledger read poisoned ledgerCache.at", rec.seq)
+				}
+			}
+
+			// Re-run on the SAME Curator with timeout disabled: if any cache was
+			// poisoned, this retry will diverge from baseline or fail.
+			plat.mu.Lock()
+			plat.timeoutAtSeq = 0
+			plat.mu.Unlock()
+			if _, retryErr := c.RunDaily(context.Background(), day, false); retryErr != nil {
+				t.Fatalf("clean retry on same Curator after RPC #%d (%s) failed: %v", rec.seq, rec.kind, retryErr)
+			}
+			if gotPrint := ckptFingerprint(t, dir); gotPrint != wantPrint {
+				t.Fatalf("clean retry on same Curator after RPC #%d (%s) differed from baseline:\n--- got\n%s\n--- want\n%s",
+					rec.seq, rec.kind, gotPrint, wantPrint)
+			}
+		})
+	}
+}
+
+// TestDailyStage1ReadTimeouts_EdgeCases tests 3-consecutive abort, persistent
+// single-unit retry failure, parent cancellation vs timeout separation,
+// S2 recordingVersion timeout & cancel, 60-doc pickup quota preservation
+// across retry, cold-tier I/O failure in S3, and ledger non-timeout errors.
+func TestDailyStage1ReadTimeouts_EdgeCases(t *testing.T) {
+	const day = "2026-12-20"
+
+	t.Run("three_consecutive_unit_timeouts_abort_immediately", func(t *testing.T) {
+		kb, _ := synthTimeoutKBEntries(day, "c1", "c2", "c3", "c4", "c5")
+		kb.unitTimeouts["chats/c1"] = 5
+		kb.unitTimeouts["chats/c2"] = 5
+		kb.unitTimeouts["chats/c3"] = 5
+		c, _ := newTimeoutTestCurator(t, kb)
+
+		s1Ctx := withStage1ReadBudget(context.Background(), day, c.stage1ReadTimeout())
+		_, refused, err := c.unitsWhereForKindsWithStatsAndResolutions(s1Ctx, day, nil, nil, nil, nil)
+		if !errors.Is(err, ErrDailyStage1ReadTimeout) {
+			t.Fatalf("err = %v, want ErrDailyStage1ReadTimeout", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ErrDailyStage1ReadTimeout must not wrap context.DeadlineExceeded: %v", err)
+		}
+		if refused != 0 {
+			t.Fatalf("refusedSkipped = %d, want 0", refused)
+		}
+		kb.mu.Lock()
+		a4, a5, a1 := kb.unitAttempts["chats/c4"], kb.unitAttempts["chats/c5"], kb.unitAttempts["chats/c1"]
+		kb.mu.Unlock()
+		if a4 != 0 || a5 != 0 || a1 != 1 {
+			t.Fatalf("expected immediate abort after 3 consecutive timeouts: c1=%d c4=%d c5=%d", a1, a4, a5)
+		}
+	})
+
+	t.Run("persistent_unit_timeout_fails_retry_without_done_or_deadline_exceeded", func(t *testing.T) {
+		kb, _ := synthTimeoutKBEntries(day, "c1", "c2")
+		kb.unitTimeouts["chats/c1"] = 5
+		c, st := newTimeoutTestCurator(t, kb)
+
+		_, err := c.RunDaily(context.Background(), day, false)
+		if !errors.Is(err, ErrDailyStage1ReadTimeout) {
+			t.Fatalf("RunDaily err = %v, want ErrDailyStage1ReadTimeout", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("ErrDailyStage1ReadTimeout must not wrap context.DeadlineExceeded: %v", err)
+		}
+		if dc, derr := st.DoneCount(); derr != nil || dc != 0 {
+			t.Fatalf("DoneCount = %d (err=%v), want 0", dc, derr)
+		}
+	})
+
+	t.Run("parent_cancel_is_not_classified_as_timeout", func(t *testing.T) {
+		kb, _ := synthTimeoutKBEntries(day, "c1", "c2")
+		kb.unitTimeouts["chats/c1"] = 5
+		c, _ := newTimeoutTestCurator(t, kb)
+		c.Stage1ReadTimeout = 5 * time.Second
+
+		ctx, cancel := context.WithCancel(context.Background())
+		kb.onGet = func(_ context.Context, kind, id string) {
+			if kind == "chats" && id == "c1" {
+				go func() {
+					time.Sleep(15 * time.Millisecond)
+					cancel()
+				}()
+			}
+		}
+
+		_, err := c.RunDaily(ctx, day, false)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("parent cancel err = %v, want context.Canceled", err)
+		}
+		if errors.Is(err, ErrDailyStage1ReadTimeout) {
+			t.Fatalf("parent cancel must NOT be classified as ErrDailyStage1ReadTimeout: %v", err)
+		}
+	})
+
+	t.Run("s2_recording_version_timeout_and_cancel_fail_day", func(t *testing.T) {
+		for _, mode := range []string{"timeout", "cancel"} {
+			t.Run(mode, func(t *testing.T) {
+				ts := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+				kb := &timeoutTestKB{
+					owner:        wire.KBOwner{Name: "Synthetic Owner"},
+					unitTimeouts: map[string]int{},
+					listBlock:    map[string]bool{},
+					details:      map[string]wire.KBDetail{},
+					days:         map[string]wire.KBDayResult{},
+				}
+				// Recording without source_rev or minutes_version so S2 recordingVersion must call Get("recordings", "r1").
+				kb.recent = []wire.KBEntry{{Kind: "recordings", ID: "r1", Name: "Rec One", Updated: ts}}
+				kb.details["recordings/r1"] = wire.KBDetail{
+					Kind:    "recordings",
+					ID:      "r1",
+					Meta:    json.RawMessage(`{"id":"r1","name":"Rec One","kind":"recording","started_at":"2026-12-20T09:00:00Z"}`),
+					Minutes: json.RawMessage(`"Synthetic recording discussion line 1.\nSynthetic recording discussion line 2."`),
+				}
+				c, st := newTimeoutTestCurator(t, kb)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				var getCount atomic.Int32
+				kb.onGet = func(_ context.Context, kind, id string) {
+					if kind == "recordings" && id == "r1" {
+						n := getCount.Add(1)
+						if n == 2 { // 1st is S1 read; 2nd is S2 recordingVersion lookup
+							if mode == "timeout" {
+								kb.mu.Lock()
+								kb.unitTimeouts["recordings/r1"] = 99
+								kb.mu.Unlock()
+							} else {
+								cancel()
+							}
+						}
+					}
+				}
+				if mode == "cancel" {
+					c.Stage1ReadTimeout = 5 * time.Second
+				}
+
+				_, err := c.RunDaily(ctx, day, false)
+				if mode == "timeout" {
+					if !errors.Is(err, ErrDailyStage1ReadTimeout) {
+						t.Fatalf("S2 recordingVersion timeout err = %v, want ErrDailyStage1ReadTimeout", err)
+					}
+					if errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("S2 recordingVersion timeout must not wrap context.DeadlineExceeded: %v", err)
+					}
+				} else if !errors.Is(err, context.Canceled) {
+					t.Fatalf("S2 recordingVersion cancel err = %v, want context.Canceled", err)
+				}
+				if dc, derr := st.DoneCount(); derr != nil || dc != 0 {
+					t.Fatalf("DoneCount = %d (err=%v), want 0", dc, derr)
+				}
+			})
+		}
+	})
+
+	t.Run("doc_pickup_60_cap_preserved_across_s1_retry", func(t *testing.T) {
+		ts := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+		buildKB := func(timeoutFirst bool) *timeoutTestKB {
+			kb := &timeoutTestKB{
+				owner:        wire.KBOwner{Name: "Synthetic Owner"},
+				unitTimeouts: map[string]int{},
+				listBlock:    map[string]bool{},
+				details:      map[string]wire.KBDetail{},
+				days:         map[string]wire.KBDayResult{},
+			}
+			for i := 1; i <= docObsPickupCap+3; i++ {
+				id := fmt.Sprintf("doc-%03d", i)
+				kb.recent = append(kb.recent, wire.KBEntry{
+					Kind: "docs", ID: id, Name: "Doc " + id,
+					Updated: ts.Add(-48 * time.Hour), Seen: ts,
+				})
+				kb.details["docs/"+id] = wire.KBDetail{
+					Kind: "docs", ID: id,
+					Meta: json.RawMessage(fmt.Sprintf(`{"id":%q,"name":"Doc %s","kind":"doc","author":"Synthetic Owner","content":"Body %s"}`, id, id, id)),
+				}
+			}
+			if timeoutFirst {
+				kb.unitTimeouts["docs/doc-001"] = 1
+			}
+			return kb
+		}
+
+		cClean, _ := newTimeoutTestCurator(t, buildKB(false))
+		uClean, _, err := cClean.unitsWhereForKindsWithStatsAndResolutions(
+			withStage1ReadBudget(context.Background(), day, cClean.stage1ReadTimeout()), day, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("clean doc pickup pass: %v", err)
+		}
+
+		cRetry, _ := newTimeoutTestCurator(t, buildKB(true))
+		uRetry, _, err := cRetry.unitsWhereForKindsWithStatsAndResolutions(
+			withStage1ReadBudget(context.Background(), day, cRetry.stage1ReadTimeout()), day, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("retry doc pickup pass: %v", err)
+		}
+		if len(uClean) != docObsPickupCap || len(uRetry) != docObsPickupCap {
+			t.Fatalf("pickup counts clean=%d retry=%d, both want %d", len(uClean), len(uRetry), docObsPickupCap)
+		}
+		for i := range uClean {
+			if uClean[i].Ref != uRetry[i].Ref {
+				t.Fatalf("doc pickup[%d]: retry=%s clean=%s (must match identically)", i, uRetry[i].Ref, uClean[i].Ref)
+			}
+		}
+	})
+
+	t.Run("cold_tier_io_error_in_s3_fails_pass_instead_of_model_unavailable", func(t *testing.T) {
+		t.Setenv("ENKEEP_COLD_TIER", "on")
+		dir := t.TempDir()
+		seedColdTailEntries(t, dir)
+		st, err := store.Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		// Add one pending hot action so S3 actually runs buildStreamingRecallPlan against cold tier.
+		st.Lock()
+		st.S.Entries["hot-pending-1"] = &entry.Entry{
+			ID: "hot-pending-1", Facet: entry.Workflow, Grain: entry.Action,
+			Status: entry.Candidate, Origin: entry.Behavior,
+			Type: "review", Text: "Pending action for cold I/O error test",
+			First: ckptDay, Last: ckptDay, Count: 1,
+		}
+		st.Unlock()
+
+		// Corrupt the cold segment directory/files right before buildStreamingRecallPlan runs.
+		c := &Curator{
+			St:    st,
+			Model: &funcModel{answer: func(string, map[string]any) any { return map[string]any{"decisions": []any{}} }},
+			Cfg:   Defaults(),
+			Loc:   time.UTC,
+			Now:   ckptClock().Now,
+			Logf:  func(string, ...any) {},
+		}
+		// Remove cold segment files after init passes (3rd cold stream is buildStreamingRecallPlan).
+		var streamCount atomic.Int32
+		st.S.ColdStreamHook = func() {
+			if streamCount.Add(1) == 2 {
+				matches, _ := filepath.Glob(filepath.Join(dir, "cold", "*"))
+				for _, p := range matches {
+					_ = os.RemoveAll(p)
+				}
+			}
+		}
+		run := &store.Run{ID: "cold-io-err", Counts: map[string]int{}}
+		err = c.consolidateStreamingExec(context.Background(), c.Model, ckptDay, run, nil, true, true)
+		if err == nil {
+			t.Fatalf("expected cold-tier I/O error to fail consolidateStreamingExec, got nil (notes=%v)", run.Notes)
+		}
+		for _, note := range run.Notes {
+			if strings.Contains(note, "模型不可用") {
+				t.Fatalf("cold-tier I/O error was misreported as model unavailable: %v", run.Notes)
+			}
+		}
+	})
+
+	t.Run("ledger_denied_and_waiting_hub_are_not_timeouts", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "denied", err: &hubapi.LedgerDenied{Scope: "assistant.entries.list"}},
+			{name: "waiting_hub", err: hubapi.ErrWaitingHub},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				plat := buildFullS1Platform(day)
+				plat.ledgerFn = func(context.Context) ([]hubapi.LedgerEntry, error) { return nil, tc.err }
+				c, _ := newFullS1Curator(t, t.TempDir(), plat)
+				if _, err := c.RunDaily(context.Background(), day, false); err != nil {
+					t.Fatalf("RunDaily with ledger %s failed: %v", tc.name, err)
+				}
+			})
+		}
+	})
+}
+
+// ---- Host-Pressure Lock-Preservation Test -------------------------------------------------------------------------
+
+type staticPressureSource struct {
+	reading pressure.Reading
+}
+
+func (s staticPressureSource) Read(context.Context) pressure.Reading { return s.reading }
+
+// TestDailyCancelProgress_HostPressureNeverUnlocksMidLoop proves that while
+// the host is under active pressure (L2 hold), none of the S2/S3/S3-tail long
+// local loops ever release c.St.Lock() mid-loop, while pressure.Suspended(ctx)
+// still aborts cleanly without releasing the lock.
+func TestDailyCancelProgress_HostPressureNeverUnlocksMidLoop(t *testing.T) {
+	t.Setenv("ENKEEP_COLD_TIER", "on")
+	dir := t.TempDir()
+	seedColdTailEntries(t, dir)
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Seed hot entries (> dailyYieldStride) too so both hot and cold loops cross strides.
+	st.Lock()
+	hotIDs := make(map[string]bool)
+	for i := 0; i < dailyYieldStride+32; i++ {
+		id := fmt.Sprintf("synth-hot-pressure-%04d", i)
+		hotIDs[id] = true
+		st.S.Entries[id] = &entry.Entry{
+			ID: id, Facet: entry.Workflow, Grain: entry.Action,
+			Status: entry.Candidate, Origin: entry.Behavior,
+			Type: "review", Text: fmt.Sprintf("Synthetic hot entry %04d", i),
+			First: ckptDay, Last: ckptDay, Count: 1,
+			Evidence: []entry.Evidence{{Source: entry.SrcChat, Ref: "chats/p1", Day: ckptDay, N: 1}},
+		}
+	}
+	st.Unlock()
+
+	c := &Curator{
+		St:       st,
+		Cfg:      Defaults(),
+		Loc:      time.UTC,
+		Now:      ckptClock().Now,
+		Logf:     func(string, ...any) {},
+		Pressure: staticPressureSource{reading: pressure.Reading{Tier: pressure.L2, Reasons: []string{"cpu"}}},
+	}
+
+	// Build a governed context under active L2 pressure (pressure.Quiet(ctx) == false).
+	gov := pressure.NewGovernor(c.Pressure, 1, nil)
+	// Seed L2 tier on the governor so pressure.Quiet(ctx) is false.
+	gov.Sleep = func(context.Context, time.Duration) error { return nil }
+	pCtx, stopGov := gov.Attach(context.Background())
+	defer stopGov()
+	// Also attach storeIO to prove that even if a caller accidentally had storeIO on ctx,
+	// dailyLoopStep STILL never touches storeIO or unlocks c.St.Lock().
+	pCtxWithIO := withStoreIO(pCtx, newStoreIO(st))
+
+	runLockedAndProbe := func(name string, fn func(ctx context.Context) error) {
+		t.Run(name, func(t *testing.T) {
+			st.Lock()
+			defer st.Unlock()
+
+			stopProbe := make(chan struct{})
+			var unlockedCount atomic.Int64
+			var probeWG sync.WaitGroup
+			probeWG.Add(1)
+			go func() {
+				defer probeWG.Done()
+				for {
+					select {
+					case <-stopProbe:
+						return
+					default:
+						if st.TryLock() {
+							unlockedCount.Add(1)
+							st.Unlock()
+						}
+						runtime.Gosched()
+					}
+				}
+			}()
+
+			err := fn(pCtxWithIO)
+			close(stopProbe)
+			probeWG.Wait()
+
+			if err != nil {
+				t.Fatalf("%s returned unexpected error under non-suspended L2 pressure: %v", name, err)
+			}
+			if got := unlockedCount.Load(); got != 0 {
+				t.Fatalf("%s released St.Lock %d time(s) mid-loop under host pressure, want 0", name, got)
+			}
+		})
+	}
+
+	runLockedAndProbe("cleanRelationsCtx", func(ctx context.Context) error {
+		return c.cleanRelationsCtx(ctx, true, &store.Run{ID: "p-clean", Counts: map[string]int{}})
+	})
+	runLockedAndProbe("learnTypesCtx", func(ctx context.Context) error {
+		return c.learnTypesCtx(ctx, true, &store.Run{ID: "p-learn", Counts: map[string]int{}})
+	})
+	runLockedAndProbe("settleSubsetCtx", func(ctx context.Context) error {
+		return c.settleSubsetCtx(ctx, true, ckptDay, &store.Run{ID: "p-settle", Counts: map[string]int{}}, nil)
+	})
+	runLockedAndProbe("cleanRelationsStreaming", func(ctx context.Context) error {
+		return c.cleanRelationsStreaming(ctx, true, &store.Run{ID: "p-sclean", Counts: map[string]int{}})
+	})
+	runLockedAndProbe("learnTypesStreaming", func(ctx context.Context) error {
+		return c.learnTypesStreaming(ctx, true, &store.Run{ID: "p-slearn", Counts: map[string]int{}})
+	})
+	runLockedAndProbe("expandTouchedWithAncestorsStreaming", func(ctx context.Context) error {
+		_, err := c.expandTouchedWithAncestorsStreaming(ctx, true, hotIDs)
+		return err
+	})
+	runLockedAndProbe("settleSubsetStreaming", func(ctx context.Context) error {
+		return c.settleSubsetStreaming(ctx, true, ckptDay, &store.Run{ID: "p-ssettle", Counts: map[string]int{}}, nil)
+	})
+	runLockedAndProbe("noteActiveDaysStreamingChecked", func(ctx context.Context) error {
+		return c.noteActiveDaysStreamingChecked(ctx, ckptDay, true)
+	})
+	runLockedAndProbe("pendingStubsStreaming", func(ctx context.Context) error {
+		_, err := c.pendingStubsStreaming(ctx, ckptDay, true)
+		return err
+	})
+	runLockedAndProbe("buildStreamingRecallPlanChecked", func(ctx context.Context) error {
+		act := st.S.Entries["synth-hot-pressure-0000"]
+		p, err := buildStreamingRecallPlanChecked(ctx, c, true, st.S, []*entry.Entry{act}, recallTop)
+		if p != nil {
+			p.Close()
+		}
+		return err
+	})
+	runLockedAndProbe("buildSoleRecordingIndex", func(ctx context.Context) error {
+		_, err := c.buildSoleRecordingIndex(ctx, true, map[string]struct{}{"recordings/rec-x": {}})
+		return err
+	})
+
+	// Verify pressure.Suspended(ctx) aborts immediately with pressure.ErrSuspended without unlocking.
+	t.Run("pressure_suspended_aborts_without_unlocking", func(t *testing.T) {
+		suspCtx, cancelCause := context.WithCancelCause(context.Background())
+		cancelCause(pressure.ErrSuspended)
+		st.Lock()
+		defer st.Unlock()
+		err := c.cleanRelationsStreaming(suspCtx, true, &store.Run{ID: "p-susp", Counts: map[string]int{}})
+		if !errors.Is(err, pressure.ErrSuspended) {
+			t.Fatalf("suspended loop err = %v, want pressure.ErrSuspended", err)
+		}
+	})
+}
+
 // TestDailyCancelProgress_SoleRecordingIndexAndNoRevisionGate verifies:
-//   - No-revision early gate (MinutesVersion==0, SourceRev=="", !dirty, !hasPriorDone)
-//     performs 0 cold scans.
+//   - No-revision early gate performs 0 cold scans.
 //   - Multiple recordings in one pass reuse a single pass-scoped cold+hot scan.
-//   - Results match a brute-force scan over hot+cold entries (same sorted IDs).
+//   - Index retains ONLY entries matching this pass's target recording refs
+//     (never retaining unrelated corpus single-source candidates in memory).
 //   - Context cancellation during scan aborts cleanly.
 func TestDailyCancelProgress_SoleRecordingIndexAndNoRevisionGate(t *testing.T) {
 	t.Setenv("ENKEEP_COLD_TIER", "on")
@@ -410,8 +1231,6 @@ func TestDailyCancelProgress_SoleRecordingIndexAndNoRevisionGate(t *testing.T) {
 	day := "2026-12-20"
 	st.Lock()
 
-	// Seed old Candidate entries (tiered cold) for rec-a (superseded), rec-b (mixed multi-source: must NOT be sole),
-	// rec-c (same rev: must NOT be superseded), plus a Stable control (must NEVER be eligible), and hot Candidate entries.
 	seedRec := func(id, ref, rev string, minVer int, status entry.Status, lastDay string, extraEv *entry.Evidence) {
 		evs := []entry.Evidence{{
 			Source: entry.SrcRecording, Ref: ref, Day: lastDay, N: 1,
@@ -423,7 +1242,7 @@ func TestDailyCancelProgress_SoleRecordingIndexAndNoRevisionGate(t *testing.T) {
 		st.S.Entries[id] = &entry.Entry{
 			ID: id, Facet: entry.World, Grain: entry.Action,
 			Status: status, Origin: entry.Behavior,
-			Text: "Synthetic recording entry " + id,
+			Text:  "Synthetic recording entry " + id,
 			First: lastDay, Last: lastDay, Count: 1,
 			Evidence: evs,
 		}
@@ -435,6 +1254,8 @@ func TestDailyCancelProgress_SoleRecordingIndexAndNoRevisionGate(t *testing.T) {
 		Source: entry.SrcChat, Ref: "chats/other", Day: "2026-01-02", N: 1,
 	})
 	seedRec("cold-rec-c-same", "recordings/rec-c", "2|2|sum2", 2, entry.Candidate, "2026-01-01", nil)
+	seedRec("cold-unrelated-chat", "chats/unrelated", "", 0, entry.Candidate, "2026-01-01", nil)
+	seedRec("cold-unrelated-rec", "recordings/rec-other", "1|1|sum1", 1, entry.Candidate, "2026-01-01", nil)
 	seedRec("hot-rec-a-3", "recordings/rec-a", "1|1|sum1", 1, entry.Candidate, day, nil)
 	seedRec("hot-rec-d-1", "recordings/rec-d", "1|1|sum1", 1, entry.Candidate, day, nil)
 
@@ -465,45 +1286,56 @@ func TestDailyCancelProgress_SoleRecordingIndexAndNoRevisionGate(t *testing.T) {
 
 	c := &Curator{St: st2, Cfg: Defaults(), Loc: time.UTC}
 	var idx *soleRecordingIndex
+	passTargets := map[string]struct{}{
+		"recordings/rec-a": {},
+		"recordings/rec-b": {},
+		"recordings/rec-c": {},
+		"recordings/rec-d": {},
+	}
 
 	// 1. No-revision early gate: 0 cold scans.
 	st2.Lock()
-	gotGate, err := c.soleRecordingCandidates(context.Background(), &idx, false, "recordings/rec-new", recordingVersionInfo{}, false, false)
+	gotGate, err := c.soleRecordingCandidates(context.Background(), &idx, passTargets, false, "recordings/rec-new", recordingVersionInfo{}, false, false)
 	st2.Unlock()
 	if err != nil {
 		t.Fatalf("no-revision gate err: %v", err)
 	}
-	if len(gotGate) != 0 {
-		t.Fatalf("no-revision gate returned %d entries, want 0", len(gotGate))
-	}
-	if scans.Load() != 0 {
-		t.Fatalf("no-revision gate triggered %d cold scans, want 0", scans.Load())
+	if len(gotGate) != 0 || scans.Load() != 0 {
+		t.Fatalf("no-revision gate returned %d entries / %d scans, want 0/0", len(gotGate), scans.Load())
 	}
 
-	// 2. Multiple recordings in one pass: only 1 cold scan total.
+	// 2. Multiple recordings in one pass: only 1 cold scan total and ONLY passTargets retained in idx.
 	st2.Lock()
-	gotA, err := c.soleRecordingCandidates(context.Background(), &idx, false, "recordings/rec-a", recordingVersionInfo{SourceRev: "2|2|sum2", MinutesVersion: 2}, true, true)
+	gotA, err := c.soleRecordingCandidates(context.Background(), &idx, passTargets, false, "recordings/rec-a", recordingVersionInfo{SourceRev: "2|2|sum2", MinutesVersion: 2}, true, true)
 	if err != nil {
 		st2.Unlock()
 		t.Fatalf("rec-a: %v", err)
 	}
-	gotB, err := c.soleRecordingCandidates(context.Background(), &idx, false, "recordings/rec-b", recordingVersionInfo{SourceRev: "2|2|sum2", MinutesVersion: 2}, true, true)
+	gotB, err := c.soleRecordingCandidates(context.Background(), &idx, passTargets, false, "recordings/rec-b", recordingVersionInfo{SourceRev: "2|2|sum2", MinutesVersion: 2}, true, true)
 	if err != nil {
 		st2.Unlock()
 		t.Fatalf("rec-b: %v", err)
 	}
-	gotC, err := c.soleRecordingCandidates(context.Background(), &idx, false, "recordings/rec-c", recordingVersionInfo{SourceRev: "2|2|sum2", MinutesVersion: 2}, false, true)
+	gotC, err := c.soleRecordingCandidates(context.Background(), &idx, passTargets, false, "recordings/rec-c", recordingVersionInfo{SourceRev: "2|2|sum2", MinutesVersion: 2}, false, true)
 	if err != nil {
 		st2.Unlock()
 		t.Fatalf("rec-c: %v", err)
 	}
-	gotD, err := c.soleRecordingCandidates(context.Background(), &idx, false, "recordings/rec-d", recordingVersionInfo{SourceRev: "2|2|sum2", MinutesVersion: 2}, true, true)
+	gotD, err := c.soleRecordingCandidates(context.Background(), &idx, passTargets, false, "recordings/rec-d", recordingVersionInfo{SourceRev: "2|2|sum2", MinutesVersion: 2}, true, true)
 	st2.Unlock()
 	if err != nil {
 		t.Fatalf("rec-d: %v", err)
 	}
 	if scans.Load() != 1 {
 		t.Fatalf("pass-scoped soleRecordingIndex ran %d cold scans for 4 recordings, want 1", scans.Load())
+	}
+	if idx == nil {
+		t.Fatal("expected non-nil soleRecordingIndex")
+	}
+	for ref := range idx.byRef {
+		if _, ok := passTargets[ref]; !ok {
+			t.Fatalf("soleRecordingIndex retained unrelated corpus ref %q outside passTargets", ref)
+		}
 	}
 
 	idsOf := func(xs []*entry.Entry) []string {
@@ -518,11 +1350,8 @@ func TestDailyCancelProgress_SoleRecordingIndexAndNoRevisionGate(t *testing.T) {
 	if !slices.Equal(idsOf(gotA), wantA) {
 		t.Fatalf("rec-a candidates = %v, want %v", idsOf(gotA), wantA)
 	}
-	if len(gotB) != 0 {
-		t.Fatalf("mixed-source rec-b candidates = %v, want empty", idsOf(gotB))
-	}
-	if len(gotC) != 0 {
-		t.Fatalf("unchanged-rev rec-c candidates = %v, want empty", idsOf(gotC))
+	if len(gotB) != 0 || len(gotC) != 0 {
+		t.Fatalf("unexpected candidates: rec-b=%v rec-c=%v", idsOf(gotB), idsOf(gotC))
 	}
 	if !slices.Equal(idsOf(gotD), []string{"hot-rec-d-1"}) {
 		t.Fatalf("rec-d candidates = %v, want [hot-rec-d-1]", idsOf(gotD))
@@ -533,16 +1362,15 @@ func TestDailyCancelProgress_SoleRecordingIndexAndNoRevisionGate(t *testing.T) {
 	cancel()
 	var cancelIdx *soleRecordingIndex
 	st2.Lock()
-	_, err = c.soleRecordingCandidates(canceled, &cancelIdx, false, "recordings/rec-a", recordingVersionInfo{SourceRev: "2|2|sum2", MinutesVersion: 2}, true, true)
+	_, err = c.soleRecordingCandidates(canceled, &cancelIdx, passTargets, false, "recordings/rec-a", recordingVersionInfo{SourceRev: "2|2|sum2", MinutesVersion: 2}, true, true)
 	st2.Unlock()
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled soleRecordingCandidates err = %v, want context.Canceled", err)
 	}
 }
 
-// timeoutTestKB is a synthetic Source whose RPCs can block until ctx.Done()
-// (proving genuine timeout cancellation with zero goroutine leaks) or return
-// synthetic entries.
+// ---- Synthetic timeout KB helper for edge-case tests --------------------------------------------------------------
+
 type timeoutTestKB struct {
 	mu           sync.Mutex
 	owner        wire.KBOwner
@@ -550,8 +1378,8 @@ type timeoutTestKB struct {
 	recentBlock  bool
 	listBlock    map[string]bool
 	unitAttempts map[string]int
-	unitTimeouts map[string]int // how many initial attempts should block until callCtx.Done()
-	unitCtxDone  map[string]int // counts genuine callCtx cancellations observed
+	unitTimeouts map[string]int
+	unitCtxDone  map[string]int
 	details      map[string]wire.KBDetail
 	days         map[string]wire.KBDayResult
 	onGet        func(ctx context.Context, kind, id string)
@@ -677,148 +1505,4 @@ func synthTimeoutKBEntries(day string, ids ...string) (*timeoutTestKB, time.Time
 		}
 	}
 	return kb, ts
-}
-
-// TestDailyStage1ReadTimeouts verifies all Stage-1 platform read timeout rules:
-//   - single-unit timeout continues reading remaining units, retries ONCE at
-//     end of Stage 1, and succeeds when the retry completes;
-//   - single-unit timeout that still times out on retry fails the whole day
-//     with ErrDailyStage1ReadTimeout, refusedSkipped == 0, and Done untouched;
-//   - 3 consecutive unit timeouts abort immediately without reading later units;
-//   - list read timeout (kb.recent, kb.list:recordings) fails immediately;
-//   - parent context cancellation is never misclassified as a timeout.
-func TestDailyStage1ReadTimeouts(t *testing.T) {
-	const day = "2026-12-20"
-
-	t.Run("single_unit_timeout_recovers_on_end_of_s1_retry", func(t *testing.T) {
-		kb, _ := synthTimeoutKBEntries(day, "c1", "c2", "c3")
-		kb.unitTimeouts["chats/c1"] = 1 // times out first try, succeeds on end-of-S1 retry
-		c, _ := newTimeoutTestCurator(t, kb)
-
-		s1Ctx := withStage1ReadBudget(context.Background(), day, c.stage1ReadTimeout())
-		units, refused, err := c.unitsWhereForKindsWithStatsAndResolutions(s1Ctx, day, nil, nil, nil, nil)
-		if err != nil {
-			t.Fatalf("expected recovery on end-of-S1 retry, got err: %v", err)
-		}
-		if refused != 0 {
-			t.Fatalf("refusedSkipped = %d, want 0", refused)
-		}
-		if len(units) != 3 {
-			t.Fatalf("got %d units, want 3", len(units))
-		}
-		kb.mu.Lock()
-		attempts1 := kb.unitAttempts["chats/c1"]
-		attempts2 := kb.unitAttempts["chats/c2"]
-		attempts3 := kb.unitAttempts["chats/c3"]
-		canceled1 := kb.unitCtxDone["chats/c1"]
-		kb.mu.Unlock()
-		if attempts1 != 2 || canceled1 != 1 {
-			t.Fatalf("c1 attempts=%d ctxDone=%d, want 2/1", attempts1, canceled1)
-		}
-		if attempts2 != 1 || attempts3 != 1 {
-			t.Fatalf("remaining units should still be read once: c2=%d c3=%d", attempts2, attempts3)
-		}
-	})
-
-	t.Run("single_unit_timeout_fails_retry_never_marks_done_or_refused", func(t *testing.T) {
-		kb, _ := synthTimeoutKBEntries(day, "c1", "c2")
-		kb.unitTimeouts["chats/c1"] = 5 // times out on initial read AND retry
-		c, st := newTimeoutTestCurator(t, kb)
-
-		_, err := c.RunDaily(context.Background(), day, false)
-		if !errors.Is(err, ErrDailyStage1ReadTimeout) {
-			t.Fatalf("RunDaily err = %v, want ErrDailyStage1ReadTimeout", err)
-		}
-		if !strings.Contains(err.Error(), "1 unit(s)") {
-			t.Fatalf("error should report timed-out unit count, got: %v", err)
-		}
-		if dc, derr := st.DoneCount(); derr != nil || dc != 0 {
-			t.Fatalf("DoneCount after Stage-1 timeout = %d (err=%v), want 0", dc, derr)
-		}
-		kb.mu.Lock()
-		attempts1 := kb.unitAttempts["chats/c1"]
-		attempts2 := kb.unitAttempts["chats/c2"]
-		kb.mu.Unlock()
-		if attempts1 != 2 {
-			t.Fatalf("c1 attempts = %d, want exactly 2 (initial + single retry)", attempts1)
-		}
-		if attempts2 != 1 {
-			t.Fatalf("c2 should have been read once before end-of-S1 retry, got %d", attempts2)
-		}
-	})
-
-	t.Run("three_consecutive_unit_timeouts_abort_immediately", func(t *testing.T) {
-		kb, _ := synthTimeoutKBEntries(day, "c1", "c2", "c3", "c4", "c5")
-		kb.unitTimeouts["chats/c1"] = 5
-		kb.unitTimeouts["chats/c2"] = 5
-		kb.unitTimeouts["chats/c3"] = 5
-		c, _ := newTimeoutTestCurator(t, kb)
-
-		s1Ctx := withStage1ReadBudget(context.Background(), day, c.stage1ReadTimeout())
-		_, refused, err := c.unitsWhereForKindsWithStatsAndResolutions(s1Ctx, day, nil, nil, nil, nil)
-		if !errors.Is(err, ErrDailyStage1ReadTimeout) {
-			t.Fatalf("err = %v, want ErrDailyStage1ReadTimeout", err)
-		}
-		if refused != 0 {
-			t.Fatalf("refusedSkipped = %d, want 0", refused)
-		}
-		kb.mu.Lock()
-		a4 := kb.unitAttempts["chats/c4"]
-		a5 := kb.unitAttempts["chats/c5"]
-		a1 := kb.unitAttempts["chats/c1"]
-		kb.mu.Unlock()
-		if a4 != 0 || a5 != 0 {
-			t.Fatalf("expected immediate abort after 3 consecutive timeouts, but c4=%d c5=%d", a4, a5)
-		}
-		if a1 != 1 {
-			t.Fatalf("expected no retry after 3 consecutive timeouts, c1 attempts=%d", a1)
-		}
-	})
-
-	t.Run("list_timeout_fails_day_immediately", func(t *testing.T) {
-		kb, _ := synthTimeoutKBEntries(day, "c1")
-		kb.recentBlock = true
-		c, st := newTimeoutTestCurator(t, kb)
-
-		_, err := c.RunDaily(context.Background(), day, false)
-		if !errors.Is(err, ErrDailyStage1ReadTimeout) {
-			t.Fatalf("kb.recent timeout err = %v, want ErrDailyStage1ReadTimeout", err)
-		}
-		if dc, derr := st.DoneCount(); derr != nil || dc != 0 {
-			t.Fatalf("DoneCount = %d (err=%v), want 0", dc, derr)
-		}
-
-		kb2, _ := synthTimeoutKBEntries(day, "c1")
-		kb2.listBlock["recordings"] = true
-		c2, _ := newTimeoutTestCurator(t, kb2)
-		_, err = c2.RunDaily(context.Background(), day, false)
-		if !errors.Is(err, ErrDailyStage1ReadTimeout) {
-			t.Fatalf("kb.list:recordings timeout err = %v, want ErrDailyStage1ReadTimeout", err)
-		}
-	})
-
-	t.Run("parent_cancel_is_not_classified_as_timeout", func(t *testing.T) {
-		kb, _ := synthTimeoutKBEntries(day, "c1", "c2")
-		kb.unitTimeouts["chats/c1"] = 5
-		c, _ := newTimeoutTestCurator(t, kb)
-		c.Stage1ReadTimeout = 5 * time.Second // long budget so parent cancel wins first
-
-		ctx, cancel := context.WithCancel(context.Background())
-		kb.onGet = func(_ context.Context, kind, id string) {
-			if kind == "chats" && id == "c1" {
-				go func() {
-					time.Sleep(15 * time.Millisecond)
-					cancel()
-				}()
-			}
-		}
-
-		_, err := c.RunDaily(ctx, day, false)
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("parent cancel err = %v, want context.Canceled", err)
-		}
-		if errors.Is(err, ErrDailyStage1ReadTimeout) {
-			t.Fatalf("parent cancel must NOT be classified as ErrDailyStage1ReadTimeout: %v", err)
-		}
-	})
 }

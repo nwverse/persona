@@ -137,12 +137,8 @@ func (c *Curator) noteType(f entry.Facet, name string) {
 	}
 }
 
-// learnTypes counts the types the action entries carry too (the daily extraction proposes them), once per entry, so
+// learnTypesCtx counts the types the action entries carry too (the daily extraction proposes them), once per entry, so
 // a type the extraction keeps using joins the table.
-func (c *Curator) learnTypes(run *store.Run) {
-	_ = c.learnTypesCtx(context.Background(), false, run)
-}
-
 func (c *Curator) learnTypesCtx(ctx context.Context, checkPause bool, run *store.Run) error {
 	s := c.St.S
 	seen := map[entry.Facet]map[string]int{}

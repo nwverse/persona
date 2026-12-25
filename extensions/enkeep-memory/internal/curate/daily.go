@@ -35,7 +35,6 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/verify"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
-	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 // ErrDailyReadRefusedRetry is returned by RunDailyWithPriorRefusals on the first DailyReadRefusalRetries
@@ -542,6 +541,12 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		}
 		if !dry {
 			c.observeContacts(s1Ctx, day, units)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if err := stage1TrackerErr(s1Ctx); err != nil {
+				return nil, err
+			}
 			c.checkSpeakers(day, units)
 			c.weakOwnerNote(units)
 		}
@@ -667,8 +672,14 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		c.St.S.Funnel[day] = funnel
 		c.recordAdmitted(day, admitted, dry)
 		triage.Order(admitted)
-		if n := c.focusFirst(ioCtx, admitted, byRef); n > 0 {
+		if n := c.focusFirst(s1Ctx, admitted, byRef); n > 0 {
 			run.Counts["focus_first"] = n // first-run replay: units about the user's focus (first-run question 3) first
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err := stage1TrackerErr(s1Ctx); err != nil {
+			return nil, err
 		}
 	}
 	live.progress(func(p *Progress) {
@@ -850,9 +861,17 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	// Stage 2 no longer writes state.json as it goes: each finished unit is a line of the checkpoint, its answer is
 	// in raw/, and the state is written once, at the commit.
 	refOccurrences := make(map[string]int, len(admitted))
+	var passRecRefs map[string]struct{}
 	for _, d := range admitted {
 		refOccurrences[d.Chat]++
+		if u := byRef[d.Chat]; isRecordingUnit(u) {
+			if passRecRefs == nil {
+				passRecRefs = map[string]struct{}{}
+			}
+			passRecRefs[u.Ref] = struct{}{}
+		}
 	}
+	s2RecCtx := withStage1ReadBudget(ioCtx, day, c.stage1ReadTimeout())
 	for ui, d := range admitted {
 		if err := ctx.Err(); err != nil {
 			closePrefetch()
@@ -875,7 +894,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		var recTrack *recordingDigestTrack
 		if isRecordingUnit(u) {
 			var rerr error
-			recTrack, rerr = c.beginRecordingDigest(s1Ctx, &recIdx, u, !dry) // its knowledge-base read releases the store's lock
+			recTrack, rerr = c.beginRecordingDigest(s2RecCtx, &recIdx, passRecRefs, u, !dry) // its knowledge-base read releases the store's lock
 			if rerr != nil {
 				closePrefetch()
 				return nil, rerr
@@ -1646,17 +1665,12 @@ func (c *Curator) fetchKnownEntitiesWithBudget(ctx context.Context, k7, k7group 
 		if ctx.Err() != nil {
 			return k, ctx.Err()
 		}
-		var es []wire.KBEntry
-		var listErr error
-		timedOut, callErr := c.runStage1HubCall(ctx, "kb.list:people", func(callCtx context.Context) error {
-			es, listErr = c.src(ctx).List(callCtx, "people")
-			return listErr
-		})
+		es, listErr := c.src(ctx).List(ctx, "people")
 		if ctx.Err() != nil {
 			return k, ctx.Err()
 		}
-		if timedOut {
-			return k, callErr
+		if errors.Is(listErr, ErrDailyStage1ReadTimeout) {
+			return k, listErr
 		}
 		if listErr == nil {
 			for _, e := range es {
@@ -1710,6 +1724,12 @@ func (c *Curator) fetchKnownEntitiesWithBudget(ctx context.Context, k7, k7group 
 	w.mu.Unlock()
 	if c.Src != nil && ctx.Err() == nil {
 		k.weak = c.speakerOwner(ctx).Weak
+	}
+	if ctx.Err() != nil {
+		return k, ctx.Err()
+	}
+	if err := stage1TrackerErr(ctx); err != nil {
+		return k, err
 	}
 	return k, nil
 }
@@ -2415,7 +2435,7 @@ func (c *Curator) ingestWithTrack(b *graph.Builder, u *Unit, d triage.Decision, 
 
 	standaloneRec := false
 	if recTrack == nil && isRecordingUnit(u) {
-		recTrack, _ = c.beginRecordingDigest(context.Background(), nil, u, false)
+		recTrack, _ = c.beginRecordingDigest(context.Background(), nil, nil, u, false)
 		standaloneRec = true
 	}
 	prevEntries := snapshotEntries(c.St.S)
@@ -3987,9 +4007,12 @@ func isRecordingUnit(u *Unit) bool {
 	return speaker.IsAllDayRecording(speakerUnit(u))
 }
 
-func (c *Curator) beginRecordingDigest(ctx context.Context, recIdx **soleRecordingIndex, u *Unit, checkPause bool) (*recordingDigestTrack, error) {
+func (c *Curator) beginRecordingDigest(ctx context.Context, recIdx **soleRecordingIndex, targetRefs map[string]struct{}, u *Unit, checkPause bool) (*recordingDigestTrack, error) {
 	recID := strings.TrimPrefix(u.Ref, "recordings/")
-	ver := c.recordingVersion(ctx, u, recID)
+	ver, verr := c.recordingVersion(ctx, u, recID)
+	if verr != nil {
+		return nil, verr
+	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -4013,7 +4036,7 @@ func (c *Curator) beginRecordingDigest(ctx context.Context, recIdx **soleRecordi
 	if c.St != nil && c.St.S != nil {
 		hasPriorDone, _ = c.St.DoneHasChat(u.Ref, "daily")
 	}
-	prior, err := c.soleRecordingCandidates(ctx, recIdx, checkPause, u.Ref, ver, upgraded || dirty, hasPriorDone)
+	prior, err := c.soleRecordingCandidates(ctx, recIdx, targetRefs, checkPause, u.Ref, ver, upgraded || dirty, hasPriorDone)
 	if err != nil {
 		return nil, err
 	}
@@ -4027,7 +4050,7 @@ func (c *Curator) beginRecordingDigest(ctx context.Context, recIdx **soleRecordi
 	}, nil
 }
 
-func (c *Curator) recordingVersion(ctx context.Context, u *Unit, recID string) recordingVersionInfo {
+func (c *Curator) recordingVersion(ctx context.Context, u *Unit, recID string) (recordingVersionInfo, error) {
 	var ver recordingVersionInfo
 	if u != nil {
 		if s := strings.TrimSpace(u.CurrRev); s != "" {
@@ -4043,12 +4066,13 @@ func (c *Curator) recordingVersion(ctx context.Context, u *Unit, recID string) r
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		var detail wire.KBDetail
-		var gerr error
-		_, _ = c.runStage1HubCall(ctx, "kb.get:recording_version", func(callCtx context.Context) error {
-			detail, gerr = c.src(ctx).Get(callCtx, "recordings", recID)
-			return gerr
-		})
+		detail, gerr := c.src(ctx).Get(ctx, "recordings", recID)
+		if ctx.Err() != nil {
+			return ver, ctx.Err()
+		}
+		if errors.Is(gerr, ErrDailyStage1ReadTimeout) {
+			return ver, gerr
+		}
 		if gerr == nil {
 			sig, mv := RecordingVersionSig(detail)
 			if ver.MinutesVersion == 0 && mv > 0 {
@@ -4071,7 +4095,7 @@ func (c *Curator) recordingVersion(ctx context.Context, u *Unit, recID string) r
 	if ver.MinutesVersion == 0 && ver.SourceRev != "" {
 		ver.MinutesVersion = parseMinutesVersionFromRev(ver.SourceRev)
 	}
-	return ver
+	return ver, nil
 }
 
 func parseMinutesVersionFromRev(rev string) int {
@@ -4151,11 +4175,14 @@ func soleRecordingEvidenceMatches(evList []entry.Evidence, recRef string, ver re
 	return true
 }
 
-func (c *Curator) buildSoleRecordingIndex(ctx context.Context, checkPause bool) (*soleRecordingIndex, error) {
+func (c *Curator) buildSoleRecordingIndex(ctx context.Context, checkPause bool, targetRefs map[string]struct{}) (*soleRecordingIndex, error) {
 	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
 		return nil, err
 	}
 	idx := &soleRecordingIndex{byRef: map[string][]soleRecIndexedEntry{}}
+	if len(targetRefs) == 0 {
+		return idx, nil
+	}
 	steps := 0
 	if c.St.HasColdTier() && !c.St.ColdLoaded() {
 		if err := c.St.S.StreamColdEntries(true, func(e *entry.Entry) error {
@@ -4167,7 +4194,9 @@ func (c *Curator) buildSoleRecordingIndex(ctx context.Context, checkPause bool) 
 			}
 			evList := c.St.S.EntryEvidence(e)
 			if ref, ok := soleRecordingEvidenceRef(e, evList); ok {
-				idx.byRef[ref] = append(idx.byRef[ref], soleRecIndexedEntry{id: e.ID, isCold: true, ev: evList})
+				if _, want := targetRefs[ref]; want {
+					idx.byRef[ref] = append(idx.byRef[ref], soleRecIndexedEntry{id: e.ID, isCold: true, ev: evList})
+				}
 			}
 			return nil
 		}); err != nil {
@@ -4184,7 +4213,9 @@ func (c *Curator) buildSoleRecordingIndex(ctx context.Context, checkPause bool) 
 		}
 		evList := c.St.S.EntryEvidence(e)
 		if ref, ok := soleRecordingEvidenceRef(e, evList); ok {
-			idx.byRef[ref] = append(idx.byRef[ref], soleRecIndexedEntry{id: e.ID, isCold: false})
+			if _, want := targetRefs[ref]; want {
+				idx.byRef[ref] = append(idx.byRef[ref], soleRecIndexedEntry{id: e.ID, isCold: false})
+			}
 		}
 	}
 	for ref := range idx.byRef {
@@ -4197,7 +4228,7 @@ func (c *Curator) buildSoleRecordingIndex(ctx context.Context, checkPause bool) 
 
 // soleRecordingCandidates returns pre-existing live world/people Candidate entries backed solely by older versions
 // of recRef. Multi-source, Stable, Pinned, Seed, or user-owned entries are never eligible for auto-retirement.
-func (c *Curator) soleRecordingCandidates(ctx context.Context, idxPtr **soleRecordingIndex, checkPause bool, recRef string, ver recordingVersionInfo, dirty, hasPriorDone bool) ([]*entry.Entry, error) {
+func (c *Curator) soleRecordingCandidates(ctx context.Context, idxPtr **soleRecordingIndex, targetRefs map[string]struct{}, checkPause bool, recRef string, ver recordingVersionInfo, dirty, hasPriorDone bool) ([]*entry.Entry, error) {
 	if c == nil || c.St == nil || c.St.S == nil {
 		return nil, nil
 	}
@@ -4211,8 +4242,12 @@ func (c *Curator) soleRecordingCandidates(ctx context.Context, idxPtr **soleReco
 		idx = *idxPtr
 	}
 	if idx == nil {
+		refs := targetRefs
+		if len(refs) == 0 {
+			refs = map[string]struct{}{recRef: {}}
+		}
 		var err error
-		idx, err = c.buildSoleRecordingIndex(ctx, checkPause)
+		idx, err = c.buildSoleRecordingIndex(ctx, checkPause, refs)
 		if err != nil {
 			return nil, err
 		}

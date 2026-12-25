@@ -473,7 +473,7 @@ func (c *Curator) consolidateExec(ctx context.Context, m model.Model, day string
 		}
 		return nil
 	}
-	if stop != nil {
+	if errors.Is(stop, model.ErrUnavailable) {
 		if lockStore {
 			c.St.Lock()
 		}
@@ -483,65 +483,78 @@ func (c *Curator) consolidateExec(ctx context.Context, m model.Model, day string
 		}
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
+	if stop != nil {
+		return stop
+	}
+	if err := c.runS3Tail(ctx, day, lockStore, checkPause,
+		func() error { return c.cleanRelationsCtx(ctx, checkPause, run) },
+		func() error { return c.learnTypesCtx(ctx, checkPause, run) },
+		func() error {
+			// Guard against historical rerun/backfill status ping-pong: when day < latestActiveDay, settle only touched
+			// entries (plus their parent classes/abstracts) at effectiveToday = maxDay(day, latestActiveDay).
+			if latest := latestActiveDayOf(c.St.S); latest != "" && day < latest && consTouched != nil {
+				return c.settleSubsetCtx(ctx, checkPause, day, run, expandTouchedWithAncestors(c.St.S, consTouched))
+			}
+			return c.settleSubsetCtx(ctx, checkPause, day, run, nil)
+		},
+	); err != nil {
 		return err
 	}
-	if lockStore {
-		c.St.Lock()
-		defer c.St.Unlock()
-	}
-	c.St.BeginEventBatch()
-	defer func() {
-		if err := c.St.EndEventBatch(); err != nil {
-			c.logf("event log flush: %v", err)
-		}
-	}()
-	tailCtx := ctx
-	if lockStore {
-		tailCtx = withStoreIO(ctx, newStoreIO(c.St))
-	}
-	prog := passProgressOf(ctx)
-	runSub := func(name string, fn func() error) error {
-		ts := time.Now()
-		if prog != nil {
-			prog.EnterStage("S3_" + name)
-			c.logf("daily %s stage S3 sub=%s start", day, name)
-		}
-		if err := fn(); err != nil {
-			return err
-		}
-		if prog != nil {
-			c.logf("daily %s stage S3 sub=%s done: elapsed=%.2fs", day, name, time.Since(ts).Seconds())
-		}
-		return nil
-	}
-	if err := runSub("clean_relations", func() error {
-		return c.cleanRelationsCtx(tailCtx, checkPause, run)
-	}); err != nil {
-		return err
-	}
-	if err := runSub("learn_types", func() error {
-		return c.learnTypesCtx(tailCtx, checkPause, run)
-	}); err != nil {
-		return err
-	}
-	if err := runSub("settle", func() error {
-		// Guard against historical rerun/backfill status ping-pong: when day < latestActiveDay, settle only touched
-		// entries (plus their parent classes/abstracts) at effectiveToday = maxDay(day, latestActiveDay).
-		if latest := latestActiveDayOf(c.St.S); latest != "" && day < latest && consTouched != nil {
-			return c.settleSubsetCtx(tailCtx, checkPause, day, run, expandTouchedWithAncestors(c.St.S, consTouched))
-		}
-		return c.settleSubsetCtx(tailCtx, checkPause, day, run, nil)
-	}); err != nil {
-		return err
-	}
-	if prog != nil {
+	if prog := passProgressOf(ctx); prog != nil {
 		replayed, recorded, misses := 0, 0, 0
 		if prog.cp != nil {
 			replayed, recorded, misses = prog.cp.replayStats()
 		}
 		c.logf("daily %s stage S3 done: pending=%d replayed=%d recorded=%d replay_miss=%d elapsed=%.1fs",
 			day, run.Counts["consolidate_pending"], replayed, recorded, misses, time.Since(tStart).Seconds())
+	}
+	return nil
+}
+
+// runS3Tail executes the three Stage-3 tail sub-stages (clean_relations,
+// learn_types, settle) cleanly. Each sub-stage runs under St.Lock + EventBatch
+// with zero mid-loop lock release; when lockStore is true, host-pressure waits
+// (yieldPoint) occur ONLY at the consistent boundaries between sub-stages after
+// EventBatch is closed and St.Lock is released.
+func (c *Curator) runS3Tail(ctx context.Context, day string, lockStore, checkPause bool, cleanFn, learnFn, settleFn func() error) error {
+	prog := passProgressOf(ctx)
+	subs := []struct {
+		name string
+		fn   func() error
+	}{
+		{name: "clean_relations", fn: cleanFn},
+		{name: "learn_types", fn: learnFn},
+		{name: "settle", fn: settleFn},
+	}
+	for _, sub := range subs {
+		if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+			return err
+		}
+		if lockStore {
+			if err := yieldPoint(ctx); err != nil {
+				return err
+			}
+			c.St.Lock()
+		}
+		c.St.BeginEventBatch()
+		ts := time.Now()
+		if prog != nil {
+			prog.EnterStage("S3_" + sub.name)
+			c.logf("daily %s stage S3 sub=%s start", day, sub.name)
+		}
+		err := sub.fn()
+		if flushErr := c.St.EndEventBatch(); flushErr != nil {
+			c.logf("event log flush: %v", flushErr)
+		}
+		if lockStore {
+			c.St.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+		if prog != nil {
+			c.logf("daily %s stage S3 sub=%s done: elapsed=%.2fs", day, sub.name, time.Since(ts).Seconds())
+		}
 	}
 	return nil
 }

@@ -434,10 +434,12 @@ func feedStreamingRecall(s *store.State, byFacet map[entry.Facet][]*streamingRec
 // current hot entries into cloned top lists, and point-reads the final cold candidates through the entries
 // index (or a pass-scoped offset index for a legacy snapshot). The decoded cold corpus is never retained.
 type streamingRecallPlan struct {
-	s       *store.State
-	top     int
-	actions []*entry.Entry
-	accs    map[string]*streamingRecallAcc
+	c          *Curator
+	checkPause bool
+	s          *store.State
+	top        int
+	actions    []*entry.Entry
+	accs       map[string]*streamingRecallAcc
 	// planHot records the hot entry IDs present when the plan's cold scan ran. Any entry absent from planHot
 	// that later appears in s.Entries during the same round was either newly created or faulted in from cold.
 	// Keeping only this hot-tier ID snapshot stays O(|hot|) and never retains cold-corpus IDs.
@@ -450,12 +452,14 @@ type streamingRecallPlan struct {
 }
 
 func buildStreamingRecallPlan(ctx context.Context, s *store.State, actions []*entry.Entry, top int) (*streamingRecallPlan, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	return buildStreamingRecallPlanChecked(ctx, nil, false, s, actions, top)
+}
+
+func buildStreamingRecallPlanChecked(ctx context.Context, c *Curator, checkPause bool, s *store.State, actions []*entry.Entry, top int) (*streamingRecallPlan, error) {
+	if err := dailyLoopCheckCtx(ctx, c, checkPause); err != nil {
+		return nil, err
 	}
-	p := &streamingRecallPlan{s: s, top: top, actions: slices.Clone(actions), accs: make(map[string]*streamingRecallAcc, len(actions))}
+	p := &streamingRecallPlan{c: c, checkPause: checkPause, s: s, top: top, actions: slices.Clone(actions), accs: make(map[string]*streamingRecallAcc, len(actions))}
 	if s == nil || len(actions) == 0 || !s.HasColdStore() {
 		return p, nil
 	}
@@ -480,13 +484,8 @@ func buildStreamingRecallPlan(ctx context.Context, s *store.State, actions []*en
 				if pr := passProgressOf(ctx); pr != nil {
 					pr.NoteItems(dailyYieldStride)
 				}
-				if ctx != nil {
-					if err := ctx.Err(); err != nil {
-						return err
-					}
-					if err := yieldStep(ctx); err != nil {
-						return err
-					}
+				if err := dailyLoopCheckCtx(ctx, c, checkPause); err != nil {
+					return err
 				}
 			}
 			feedStreamingRecall(s, byFacet, e)
@@ -497,11 +496,9 @@ func buildStreamingRecallPlan(ctx context.Context, s *store.State, actions []*en
 		p.Close()
 		return nil, err
 	}
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			p.Close()
-			return nil, err
-		}
+	if err := dailyLoopCheckCtx(ctx, c, checkPause); err != nil {
+		p.Close()
+		return nil, err
 	}
 	return p, nil
 }
@@ -667,22 +664,30 @@ func (p *streamingRecallPlan) recalledFor(actions []*entry.Entry) map[string][]*
 // candidate pool to or below recallAll; ordinary promotions of still-live entries need none.
 // It must be called with the store lock held.
 func (p *streamingRecallPlan) refreshFor(actions []*entry.Entry) map[string][]*entry.Entry {
+	out, _ := p.refreshForCtx(context.Background(), actions)
+	return out
+}
+
+func (p *streamingRecallPlan) refreshForCtx(ctx context.Context, actions []*entry.Entry) (map[string][]*entry.Entry, error) {
 	out := p.recalledFor(actions)
 	if p == nil || !p.needsRescan {
-		return out
+		return out, nil
 	}
 	roundActions := p.actions
 	p.Close()
-	fresh, err := buildStreamingRecallPlan(context.Background(), p.s, roundActions, p.top)
-	if err != nil || fresh == nil {
-		return out
+	fresh, err := buildStreamingRecallPlanChecked(ctx, p.c, p.checkPause, p.s, roundActions, p.top)
+	if err != nil {
+		return nil, err
+	}
+	if fresh == nil {
+		return out, nil
 	}
 	p.accs = fresh.accs
 	p.actions = fresh.actions
 	p.planHot = fresh.planHot
 	p.lookup = nil
 	out = p.recalledFor(actions)
-	return out
+	return out, nil
 }
 
 func (p *streamingRecallPlan) Close() {
@@ -695,22 +700,30 @@ func (p *streamingRecallPlan) Close() {
 // recallStreamingBatch computes exact recall(fullCorpus, a, top) for all actions in a single batch using
 // one hot scan plus one bounded-batch streaming scan over the cold entries segment (no evidence loaded).
 func recallStreamingBatch(s *store.State, actions []*entry.Entry, top int) map[string][]*entry.Entry {
+	out, _ := recallStreamingBatchCtx(context.Background(), nil, false, s, actions, top)
+	return out
+}
+
+func recallStreamingBatchCtx(ctx context.Context, c *Curator, checkPause bool, s *store.State, actions []*entry.Entry, top int) (map[string][]*entry.Entry, error) {
 	out := make(map[string][]*entry.Entry, len(actions))
 	if s == nil || len(actions) == 0 {
-		return out
+		return out, nil
 	}
 	if !s.HasColdStore() {
 		for _, a := range actions {
 			out[a.ID] = recall(s, a, top)
 		}
-		return out
+		return out, nil
 	}
-	p, err := buildStreamingRecallPlan(context.Background(), s, actions, top)
-	if err != nil || p == nil {
-		return out
+	p, err := buildStreamingRecallPlanChecked(ctx, c, checkPause, s, actions, top)
+	if err != nil {
+		return nil, err
+	}
+	if p == nil {
+		return out, nil
 	}
 	defer p.Close()
-	return p.refreshFor(actions)
+	return p.refreshForCtx(ctx, actions)
 }
 
 // ---- Streaming Daily consolidation execution ----------------------------------------------------------------------
@@ -733,15 +746,14 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 	if lockStore {
 		c.St.Lock()
 	}
-	initCtx := ctx
-	if lockStore {
-		initCtx = withStoreIO(ctx, newStoreIO(c.St))
-	}
 	c.St.BeginEventBatch()
-	initErr := c.noteActiveDaysStreaming(initCtx, day)
+	initErr := c.noteActiveDaysStreamingChecked(ctx, day, checkPause)
+	var byFacet map[entry.Facet][]pendingStub
 	if initErr == nil {
 		c.seedTypes()
-		byFacet := c.pendingStubsStreaming(day)
+		byFacet, initErr = c.pendingStubsStreaming(ctx, day, checkPause)
+	}
+	if initErr == nil {
 		for _, f := range entry.Facets {
 			stubs := byFacet[f]
 			if len(stubs) == 0 {
@@ -831,12 +843,8 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 					break
 				}
 				ids = ids[nextIdx:]
-				scanCtx := jctx
-				if lockStore {
-					scanCtx = withStoreIO(jctx, newStoreIO(c.St))
-				}
 				var planErr error
-				plan, planErr = buildStreamingRecallPlan(scanCtx, c.St.S, window, recallTop)
+				plan, planErr = buildStreamingRecallPlanChecked(jctx, c, checkPause, c.St.S, window, recallTop)
 				queue = window
 				j.unlockState()
 				if planErr != nil {
@@ -852,13 +860,22 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 			probeN := min(consolidateBatchItems, len(queue))
 			probe := queue[:probeN]
 			j.lockState()
-			recalled := plan.refreshFor(probe)
-			batch := consBatchWithRecall(probe, recalled)
-			batchIDs := make([]string, len(batch))
-			for idx, e := range batch {
-				batchIDs[idx] = e.ID
+			recalled, refErr := plan.refreshForCtx(jctx, probe)
+			var batch []*entry.Entry
+			var batchIDs []string
+			if refErr == nil {
+				batch = consBatchWithRecall(probe, recalled)
+				batchIDs = make([]string, len(batch))
+				for idx, e := range batch {
+					batchIDs[idx] = e.ID
+				}
 			}
 			j.unlockState()
+			if refErr != nil {
+				j.setStop(refErr)
+				cancel()
+				return
+			}
 			queue = queue[len(batch):]
 			cacheMore := multipleFacets || batchNo > 0 || len(queue) > 0 || len(ids) > 0
 			err := j.judgeIDsStreaming(jctx, jobs[i].f, batchIDs, batch, recalled, plan, cacheMore)
@@ -872,15 +889,23 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 				case errors.Is(err, ErrBackgroundPaused):
 					j.setStop(ErrBackgroundPaused)
 					cancel()
+				case errors.Is(err, pressure.ErrSuspended):
+					j.setStop(err)
+					cancel()
 				case errors.Is(err, model.ErrPaused), errors.Is(err, model.ErrUnavailable):
 					j.setStop(err)
 					cancel()
 				case jctx.Err() != nil:
 				default:
-					j.lockState()
-					run.Notes = append(run.Notes, fmt.Sprintf("整理（%s）：%v", jobs[i].f, err))
-					run.Counts["consolidate_errors"]++
-					j.unlockState()
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						j.setStop(err)
+						cancel()
+					} else {
+						j.lockState()
+						run.Notes = append(run.Notes, fmt.Sprintf("整理（%s）：%v", jobs[i].f, err))
+						run.Counts["consolidate_errors"]++
+						j.unlockState()
+					}
 				}
 			}
 			batchNo++
@@ -914,7 +939,7 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 		}
 		return nil
 	}
-	if stop != nil {
+	if errors.Is(stop, model.ErrUnavailable) {
 		if lockStore {
 			c.St.Lock()
 		}
@@ -924,57 +949,25 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 		}
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	if stop != nil {
+		// Cold-tier file read or other non-model failure must fail the pass rather
+		// than being misreported as model unavailability.
+		return stop
 	}
-	if lockStore {
-		c.St.Lock()
-		defer c.St.Unlock()
-	}
-	c.St.BeginEventBatch()
-	defer func() {
-		if err := c.St.EndEventBatch(); err != nil {
-			c.logf("event log flush: %v", err)
-		}
-	}()
-	tailCtx := ctx
-	if lockStore {
-		tailCtx = withStoreIO(ctx, newStoreIO(c.St))
-	}
-	runSub := func(name string, fn func() error) error {
-		ts := time.Now()
-		if prog != nil {
-			prog.EnterStage("S3_" + name)
-			c.logf("daily %s stage S3 sub=%s start", day, name)
-		}
-		if err := fn(); err != nil {
-			return err
-		}
-		if prog != nil {
-			c.logf("daily %s stage S3 sub=%s done: elapsed=%.2fs", day, name, time.Since(ts).Seconds())
-		}
-		return nil
-	}
-	if err := runSub("clean_relations", func() error {
-		return c.cleanRelationsStreaming(tailCtx, checkPause, run)
-	}); err != nil {
-		return err
-	}
-	if err := runSub("learn_types", func() error {
-		return c.learnTypesStreaming(tailCtx, checkPause, run)
-	}); err != nil {
-		return err
-	}
-	if err := runSub("settle", func() error {
-		if latest := latestActiveDayOf(c.St.S); latest != "" && day < latest && consTouched != nil {
-			expanded, err := c.expandTouchedWithAncestorsStreaming(tailCtx, checkPause, consTouched)
-			if err != nil {
-				return err
+	if err := c.runS3Tail(ctx, day, lockStore, checkPause,
+		func() error { return c.cleanRelationsStreaming(ctx, checkPause, run) },
+		func() error { return c.learnTypesStreaming(ctx, checkPause, run) },
+		func() error {
+			if latest := latestActiveDayOf(c.St.S); latest != "" && day < latest && consTouched != nil {
+				expanded, err := c.expandTouchedWithAncestorsStreaming(ctx, checkPause, consTouched)
+				if err != nil {
+					return err
+				}
+				return c.settleSubsetStreaming(ctx, checkPause, day, run, expanded)
 			}
-			return c.settleSubsetStreaming(tailCtx, checkPause, day, run, expanded)
-		}
-		return c.settleSubsetStreaming(tailCtx, checkPause, day, run, nil)
-	}); err != nil {
+			return c.settleSubsetStreaming(ctx, checkPause, day, run, nil)
+		},
+	); err != nil {
 		return err
 	}
 	if prog != nil {
@@ -989,7 +982,11 @@ func (c *Curator) consolidateStreamingExec(ctx context.Context, m model.Model, d
 }
 
 func (c *Curator) noteActiveDaysStreaming(ctx context.Context, day string) error {
-	if err := c.dailyLoopCheckNow(ctx, false); err != nil {
+	return c.noteActiveDaysStreamingChecked(ctx, day, false)
+}
+
+func (c *Curator) noteActiveDaysStreamingChecked(ctx context.Context, day string, checkPause bool) error {
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
 		return err
 	}
 	// The hot-entry active-day fold uses the history-era predicate so days
@@ -1013,7 +1010,7 @@ func (c *Curator) noteActiveDaysStreaming(ctx context.Context, day string) error
 	}
 	steps := 0
 	return s.StreamColdEntries(true, func(e *entry.Entry) error {
-		if err := c.dailyLoopStep(ctx, false, &steps); err != nil {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
 			return err
 		}
 		if e.Grain == entry.Action && e.First <= day {
@@ -1029,10 +1026,17 @@ func (c *Curator) noteActiveDaysStreaming(ctx context.Context, day string) error
 	})
 }
 
-func (c *Curator) pendingStubsStreaming(day string) map[entry.Facet][]pendingStub {
+func (c *Curator) pendingStubsStreaming(ctx context.Context, day string, checkPause bool) (map[entry.Facet][]pendingStub, error) {
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return nil, err
+	}
 	s := c.St.S
 	out := map[entry.Facet][]pendingStub{}
+	steps := 0
 	for _, e := range s.Entries {
+		if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+			return nil, err
+		}
 		if !isPendingAction(e, day) {
 			continue
 		}
@@ -1041,8 +1045,11 @@ func (c *Curator) pendingStubsStreaming(day string) map[entry.Facet][]pendingStu
 		})
 	}
 	if s.HasColdStore() {
-		_ = s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
+		if err := s.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, false, func(batch []*entry.Entry) error {
 			for _, e := range batch {
+				if err := c.dailyLoopStep(ctx, checkPause, &steps); err != nil {
+					return err
+				}
 				if !isPendingAction(e, day) {
 					continue
 				}
@@ -1051,12 +1058,17 @@ func (c *Curator) pendingStubsStreaming(day string) map[entry.Facet][]pendingStu
 				})
 			}
 			return nil
-		})
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if err := c.dailyLoopCheckNow(ctx, checkPause); err != nil {
+		return nil, err
 	}
 	for f := range out {
 		sortPendingStubs(out[f])
 	}
-	return out
+	return out, nil
 }
 
 func (c *Curator) fileCardsStreaming(stubs []pendingStub, run *store.Run) []pendingStub {
@@ -1207,13 +1219,18 @@ func (j *consJudge) judgeIDsStreaming(ctx context.Context, f entry.Facet, batchI
 	}
 	recalled := preRecalled
 	if recalled == nil {
+		var rerr error
 		if plan != nil {
 			// Split recursion reaches this point after the first half's decisions were applied. Re-merge the
 			// current hot state (and rebuild the cold top lists once if an invalidation requires it) instead of
 			// reusing the parent batch's frozen candidate map.
-			recalled = plan.refreshFor(batch)
+			recalled, rerr = plan.refreshForCtx(ctx, batch)
 		} else {
-			recalled = recallStreamingBatch(s, batch, recallTop)
+			recalled, rerr = recallStreamingBatchCtx(ctx, c, j.checkPause, s, batch, recallTop)
+		}
+		if rerr != nil {
+			j.unlockState()
+			return rerr
 		}
 	}
 	in := consInput{Facet: string(f), Meaning: facetMeaning[f], Lang: c.language(), Types: c.typeNames(f), Rule: mergeRule[f], Entries: []consEntry{}}

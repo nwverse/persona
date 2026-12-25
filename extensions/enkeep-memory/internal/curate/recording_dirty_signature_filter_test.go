@@ -365,7 +365,7 @@ func TestRunDailyClearsUnchangedDirtyRecordingWithoutRetirement(t *testing.T) {
 	c := &Curator{Src: kb, St: st, Model: m, Cfg: cfg, Loc: time.UTC, Now: func() time.Time { return sigFilterTime }}
 
 	// Control: a dirty re-digest would treat the older evidence as superseded and retire it.
-	prior, err := c.soleRecordingCandidates(context.Background(), nil, false, "recordings/"+id, recordingVersionInfo{SourceRev: sig, MinutesVersion: 2}, true, false)
+	prior, err := c.soleRecordingCandidates(context.Background(), nil, nil, false, "recordings/"+id, recordingVersionInfo{SourceRev: sig, MinutesVersion: 2}, true, false)
 	if err != nil {
 		t.Fatalf("soleRecordingCandidates: %v", err)
 	}

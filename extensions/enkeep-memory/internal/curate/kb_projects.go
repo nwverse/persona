@@ -323,12 +323,7 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 		}
 	}
 
-	var es []wire.KBEntry
-	var err error
-	timedOut, callErr := c.runStage1HubCall(ctx, "kb.list:projects", func(callCtx context.Context) error {
-		es, err = src.List(callCtx, "projects")
-		return err
-	})
+	es, err := src.List(ctx, "projects")
 	if ctx != nil && ctx.Err() != nil {
 		if !strict {
 			c.logf("%s: knowledge-base projects not read: %v", logPrefix, ctx.Err())
@@ -336,8 +331,8 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 		}
 		return nil, ctx.Err()
 	}
-	if timedOut {
-		return nil, callErr
+	if errors.Is(err, ErrDailyStage1ReadTimeout) {
+		return nil, err
 	}
 	if err != nil {
 		if !strict {
@@ -389,7 +384,7 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 	if cerr := ctx.Err(); cerr != nil {
 		if !strict {
 			c.logf("%s: knowledge-base projects not read: %v", logPrefix, cerr)
-			return c.lastProjects(), nil
+			return c.lastProjects(), cerr
 		}
 		return nil, cerr
 	}
@@ -453,6 +448,9 @@ func (c *Curator) fetchKBProjects(ctx context.Context, strict, notify bool, logP
 		out[job.idx] = entry.KBProject{ID: le.ID, Name: le.Name}
 	}
 	stats.Failures = failures
+	if firstErr != nil && errors.Is(firstErr, ErrDailyStage1ReadTimeout) {
+		return nil, firstErr
+	}
 
 	// Prune entries that disappeared from the list and merge only successful refreshes into the newest in-memory
 	// generation. A change event that arrived during the fetch leaves its ids dirty for the next pass.
@@ -543,7 +541,7 @@ func (c *Curator) fetchKBProjectsTargeted(
 	if cerr := ctx.Err(); cerr != nil {
 		if !strict {
 			c.logf("%s: knowledge-base projects not read: %v", logPrefix, cerr)
-			return c.lastProjects(), true, nil
+			return c.lastProjects(), true, cerr
 		}
 		return nil, true, cerr
 	}
@@ -595,6 +593,9 @@ func (c *Curator) fetchKBProjectsTargeted(
 		}
 	}
 	stats.Failures = failures
+	if firstErr != nil && errors.Is(firstErr, ErrDailyStage1ReadTimeout) {
+		return nil, true, firstErr
+	}
 
 	c.kbMu.Lock()
 	rt := c.kbRuntimeLocked()
@@ -696,9 +697,15 @@ func (c *Curator) getKBProjectDetails(ctx context.Context, src kbsrc.Source, job
 								return
 							}
 						}
-						gctx, cancel := context.WithTimeout(ctx, kbProjectsGetTimeout)
+						gctx := ctx
+						var cancel context.CancelFunc
+						if b, hasBudget := stage1ReadBudgetOf(ctx); !hasBudget || b.timeout > kbProjectsGetTimeout {
+							gctx, cancel = context.WithTimeout(ctx, kbProjectsGetTimeout)
+						}
 						d, err := src.Get(gctx, "projects", job.listEntry.ID)
-						cancel()
+						if cancel != nil {
+							cancel()
+						}
 						lim.note(err)
 						lim.release()
 						oc := kbGetOutcome{idx: job.idx, err: err}
@@ -825,7 +832,7 @@ func kbTransientGetError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, kbsrc.ErrNotFound) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrDailyStage1ReadTimeout) {
 		return true
 	}
 	msg := strings.ToLower(err.Error())

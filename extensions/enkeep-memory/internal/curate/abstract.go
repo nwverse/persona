@@ -921,7 +921,7 @@ func (c *Curator) cleanRelationsCtx(ctx context.Context, checkPause bool, run *s
 			return err
 		}
 		e := s.Entries[id]
-		if !e.Live() || e.Pinned || e.User != nil {
+		if e == nil || !e.Live() || e.Pinned || e.User != nil {
 			continue
 		}
 		if unresolvedEnd(e) && !slices.Contains(e.Flags, flagUnresolved) {
