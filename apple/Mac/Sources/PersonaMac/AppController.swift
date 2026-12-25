@@ -33,7 +33,17 @@ final class AppController {
     private(set) var sessions: [Value] = []
     private var lastIslandModel: IslandModel = .empty
     private var lastLiveSessions: [Value] = []
-    private var sidebarTrees: [Bool: Value] = [:]
+    /// What the hub last sent for the sidebar, kept as it came: the projection is worked out from it off the main actor.
+    private var sidebarSessions: Data?
+    /// Reads of the session list asked for, and the latest one shown: an answer that comes late never undoes a newer one.
+    private var sessionReads = 0
+    private var shownSessionRead = 0
+    private var sidebarRoster: Data?
+    private var sidebarTrees: [Bool: Data] = [:]
+    private lazy var sidebarProjection = LatestProjection<ConversationSidebar.Input, ConversationSidebar.Projection>(
+        compute: { await ConversationSidebar.compute($0) },
+        deliver: { [weak self] in self?.window.conversationsChanged($0) }
+    )
     private var sidebarTreeRead: Task<Void, Never>?
     private var sidebarTreeRefreshPending = false
     private var sidebarPagesRead: Task<Void, Never>?
@@ -177,7 +187,10 @@ final class AppController {
             self.store.save(current)
             (self.client?.transport as? URLSessionTransport)?.updatePinSet(rotated)
         }
-        socket.onLink = { [weak self] state in self?.linkChanged(state) }
+        socket.onLink = { [weak self, weak socket] state in
+            guard let self, self.socket === socket else { return }
+            self.linkChanged(state)
+        }
         socket.onEvent = { [weak self, weak socket] event in
             guard let self, self.socket === socket else { return }
             self.received(event)
@@ -364,11 +377,16 @@ final class AppController {
 
     func refreshSessions() {
         guard let client else { return }
+        sessionReads += 1
+        let read = sessionReads
         Task { [weak self] in
             guard let data = try? await client.get("/api/v1/sessions"),
-                  case let .record(r) = (try? ValueJSON.value(data: data)) ?? .null,
+                  case let .record(r) = (try? await ConversationSidebar.decode(data)) ?? .null,
                   let self, self.client === client else { return }
+            guard read > self.shownSessionRead else { return }
+            self.shownSessionRead = read
             self.sessions = r["sessions"]?.asList ?? []
+            self.sidebarSessions = data
             self.countsChanged()
             self.updateConversationSidebar()
         }
@@ -385,20 +403,21 @@ final class AppController {
         let requested = settings.conversationTree
         sidebarTreeRead = Task { [weak self] in
             let path = ConversationSidebar.treePath(expandingConversations: requested)
-            let response: Value?
+            let response: Result<Data?, Error>
             do {
-                let value = try await ConversationSidebar.decode(client.get(path))
-                response = ConversationSidebar.isTree(value) ? value : .null
+                let data = try await client.get(path)
+                let value = try await ConversationSidebar.decode(data)
+                response = .success(ConversationSidebar.isTree(value) ? data : nil)
             } catch HubError.http(status: 404, code: _, message: _) {
-                response = .null
+                response = .success(nil)
             } catch {
-                response = nil
+                response = .failure(error)
             }
             guard let self, !Task.isCancelled, self.client === client, self.settings.conversationTree == requested else { return }
             self.sidebarTreeRead = nil
-            if let response {
-                if response.isNull { self.sidebarTrees.removeAll() }
-                else { self.sidebarTrees[requested] = response }
+            if case let .success(answer) = response {
+                if let tree = answer { self.sidebarTrees[requested] = tree }
+                else { self.sidebarTrees.removeAll() }
                 self.updateConversationSidebar()
             }
             if self.sidebarTreeRefreshPending { self.refreshSidebarTree() }
@@ -409,8 +428,9 @@ final class AppController {
         sidebarPagesRead?.cancel()
         guard let client else { return }
         sidebarPagesRead = Task { [weak self] in
-            guard let omitted = try? await client.sidebarOmissions(), !Task.isCancelled else { return }
-            self?.window.sidebarOmissionsChanged(omitted)
+            guard let omitted = try? await client.sidebarOmissions(),
+                  let self, !Task.isCancelled, self.client === client else { return }
+            self.window.sidebarOmissionsChanged(omitted)
         }
     }
 
@@ -423,6 +443,7 @@ final class AppController {
                   let self, !Task.isCancelled, self.client === client else { return }
             let hadOrthogonal = self.supportsOrthogonalConversationPins
             self.sidebarAssistant = ConversationSidebar.AssistantRoster(metadata)
+            self.sidebarRoster = data
             self.updateConversationSidebar()
             if self.supportsOrthogonalConversationPins != hadOrthogonal {
                 self.window.secondaryLayoutChanged()
@@ -435,11 +456,10 @@ final class AppController {
     }
 
     func updateConversationSidebar() {
-        let projection = ConversationSidebar.project(
-            classic: sidebarTrees[false], expanded: sidebarTrees[true], enabled: settings.conversationTree,
-            sessions: sessions, current: window.currentRoute.params["sid"], assistant: sidebarAssistant
-        )
-        window.conversationsChanged(projection)
+        sidebarProjection.submit(ConversationSidebar.Input(
+            sessions: sidebarSessions, classic: sidebarTrees[false], expanded: sidebarTrees[true], assistant: sidebarRoster,
+            enabled: settings.conversationTree, current: window.currentRoute.params["sid"]
+        ))
     }
 
     private func resetConversationSidebar() {
@@ -454,8 +474,13 @@ final class AppController {
         let hadOrthogonal = supportsOrthogonalConversationPins
         sidebarAssistant = nil
         sidebarTrees.removeAll()
+        sidebarSessions = nil
+        shownSessionRead = sessionReads
+        sidebarRoster = nil
+        // At once, and nothing from before may come after it.
+        sidebarProjection.reset()
         window.resetConversationSidebar()
-        updateConversationSidebar()
+        window.conversationsChanged(.empty)
         if hadOrthogonal { window.secondaryLayoutChanged() }
     }
 
@@ -531,7 +556,14 @@ final class AppController {
         }
     }
 
+    /// Everything here goes at once, and only then is the hub told, however long it takes: nothing below the wait touches
+    /// this object, which may be paired again by then. What the old hub still answers is dropped, as its client is gone.
     func signOut() async {
+        guard account != nil || client != nil else { return }
+        let pairing = Pairing(store: store)
+        let left = pairing.forget()
+        account = nil
+        client = nil
         socket?.stop()
         socket = nil
         incompatibility = nil
@@ -539,14 +571,12 @@ final class AppController {
         window.hideCompatibilityGuide()
         uiPlacements.reset()
         resetSavedPrompts()
-        await Pairing(store: store).signOut()
-        account = nil
-        client = nil
         sessions = []
         resetConversationSidebar()
         counts = CountsBook()
         countsChanged()
         window.showSetup()
+        if let left { await pairing.revoke(left) }
     }
 
     func settingsValue() -> Value {
