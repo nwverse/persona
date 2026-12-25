@@ -42,6 +42,9 @@ type queuePage struct {
 		QueuedMessageID string  `json:"queuedMessageId"`
 		DispatchState   string  `json:"dispatchState"`
 		SubmittedAt     float64 `json:"submittedAt"` // when Orca took it out
+		// HandedOverAt is when the agent got it, on an Orca that keeps note of that (HandoverRecorded).
+		HandoverRecorded bool    `json:"handoverRecorded"`
+		HandedOverAt     float64 `json:"handedOverAt"`
 	} `json:"submissions"`
 	LatestTurn *struct {
 		Turn struct {
@@ -62,13 +65,16 @@ func (p queuePage) waiting() []JournalItem {
 	return out
 }
 
-// taken are the messages Orca took out of the queue that the agent has not read yet, by id: true for one given to the
-// turn that runs, false for one that starts the next.
+// taken are the messages Orca took out of the queue that the agent has not answered to yet, by id. Orca's journal has them
+// already. True: the agent's own record cannot, because Orca still holds the message (the turn ends first, or the agent
+// starts) or gave it to the turn that runs, which reads it when it gets there. False: the agent starts a turn with it.
 func (p queuePage) taken() map[string]bool {
 	out := map[string]bool{}
 	for _, s := range p.Submissions {
 		if s.QueuedMessageID != "" && s.DispatchState == "pending" {
-			out[s.QueuedMessageID] = p.LatestTurn != nil && p.LatestTurn.Turn.State == "running" && p.LatestTurn.Turn.StartedAt < s.SubmittedAt
+			held := s.HandoverRecorded && s.HandedOverAt == 0
+			joins := p.LatestTurn != nil && p.LatestTurn.Turn.State == "running" && p.LatestTurn.Turn.StartedAt < s.SubmittedAt
+			out[s.QueuedMessageID] = held || joins
 		}
 	}
 	return out

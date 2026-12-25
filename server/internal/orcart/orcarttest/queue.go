@@ -13,8 +13,9 @@ import (
 //   - a message sent while a turn runs waits, and the turn's end starts the first waiting one;
 //   - one sent for the running turn waits too, until the agent takes it into the turn (steering "inject") or the turn ends;
 //   - a stop pauses the queue; any message that goes in after it has the rest go on;
-//   - a message on its way to the agent is in no list, only a pending submission. A stop puts it back in the queue, and a
-//     turn that ends before the agent read it leaves it to start the next.
+//   - a message on its way to the agent is a pending submission, and in the journal the moment it leaves the queue. Orca
+//     holds it until the agent is ready for it (a running turn that takes none, an agent that starts), and a stop then
+//     puts it back in the queue. A turn that ends before the agent read it leaves it to start the next.
 type Queue struct {
 	mu       sync.Mutex
 	steering string
@@ -22,6 +23,8 @@ type Queue struct {
 	working  bool
 	paused   bool
 	slow     bool   // a message on its way to the agent arrives only with Arrive
+	holds    bool   // and Orca holds it meanwhile
+	lags     bool   // the chat's row says done while a message is on its way
 	prompt   string // the request the turn waits on
 	turn     string // the latest turn's state ("": none yet), and when it began
 	began    int
@@ -36,7 +39,9 @@ type card struct {
 	body       map[string]any
 	steers     bool
 	unattended bool
-	takenAt    int // when it left the queue for the agent
+	direct     bool // it was never in the queue
+	takenAt    int  // when it went on its way to the agent
+	held       bool // Orca still has it then
 }
 
 // words are the card's text, a picture as its path.
@@ -103,9 +108,9 @@ func submission(op string, c card) any {
 
 // hand gives a card to the agent: at once, or on its way until Arrive (held: until the running turn ends).
 func (q *Queue) hand(c card, held bool) {
-	c.takenAt = q.revision
+	c.takenAt, c.held = q.revision, held || q.holds
 	q.onTheWay = append(q.onTheWay, c)
-	if !held && !q.slow {
+	if !c.held && !q.slow {
 		q.arrive()
 	}
 }
@@ -126,7 +131,7 @@ func (q *Queue) send(op string, p map[string]any) (any, string) {
 	if i < 0 {
 		c := card{id: op, body: p["body"].(map[string]any), steers: p["delivery"] == nil}
 		if !q.working {
-			q.working, q.paused = true, false
+			q.working, q.paused, c.direct = true, false, true
 			q.hand(c, false)
 			return submission(op, card{}), ""
 		}
@@ -145,7 +150,15 @@ func (q *Queue) stop(string, map[string]any) (any, string) {
 	was := q.working
 	if was {
 		q.working, q.turn, q.prompt, q.paused = false, "interrupted", "", true
-		q.cards, q.onTheWay = append(q.onTheWay, q.cards...), nil
+		var back []card
+		for _, c := range q.onTheWay {
+			if c.held {
+				back = append(back, c)
+			} else {
+				q.got = append(q.got, c)
+			}
+		}
+		q.cards, q.onTheWay = append(back, q.cards...), nil
 	}
 	return map[string]any{"cancelled": was}, ""
 }
@@ -216,6 +229,9 @@ func (q *Queue) Run() { q.do(func() { q.working, q.turn, q.began = true, "runnin
 func (q *Queue) End() {
 	q.do(func() {
 		q.working, q.turn, q.prompt = len(q.onTheWay) > 0, "completed", ""
+		for i := range q.onTheWay { // what Orca held for the turn's end
+			q.onTheWay[i].held = q.holds
+		}
 		switch {
 		case q.working && !q.slow:
 			q.arrive()
@@ -227,8 +243,11 @@ func (q *Queue) End() {
 	})
 }
 
-// Slow has the messages Orca hands on arrive at the agent only with Arrive.
+// Slow has the messages Orca hands on arrive at the agent only with Arrive; Hold has Orca keep them until then, as while
+// the agent starts; Lag has the chat's row say done meanwhile, as Orca's does for a moment between two turns.
 func (q *Queue) Slow() { q.do(func() { q.slow = true }) }
+func (q *Queue) Hold() { q.do(func() { q.slow, q.holds = true, true }) }
+func (q *Queue) Lag()  { q.do(func() { q.lags = true }) }
 
 // Arrive has the agent read what is on its way to it.
 func (q *Queue) Arrive() { q.do(q.arrive) }
@@ -261,11 +280,17 @@ func (q *Queue) file(id, text string, pictures []string, unattended bool) {
 	q.do(func() { q.cards = append(q.cards, card{id: id, body: body, unattended: unattended}) })
 }
 
-// Working reports whether a turn runs, Revision how often the chat changed.
+// Working reports whether a turn runs, RowWorks whether the chat's row says so, Revision how often the chat changed.
 func (q *Queue) Working() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.working
+}
+
+func (q *Queue) RowWorks() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.working && !(q.lags && len(q.onTheWay) > 0)
 }
 
 func (q *Queue) Revision() int {
@@ -299,7 +324,7 @@ func (q *Queue) Options(options map[string]any) map[string]any {
 }
 
 // Page adds to an agentSession.history page what Orca says there of the chat's turn and queue, and the journal rows of
-// the messages the agent got.
+// the messages that left the queue.
 func (q *Queue) Page(page map[string]any) map[string]any {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -319,13 +344,20 @@ func (q *Queue) Page(page map[string]any) map[string]any {
 		cards = append(cards, m)
 	}
 	for _, c := range q.onTheWay {
-		pending = append(pending, map[string]any{"clientMessageId": "sent-" + c.id, "queuedMessageId": c.id, "dispatchState": "pending",
-			"submittedAt": at(c.takenAt), "origin": "client"})
+		s := map[string]any{"clientMessageId": "sent-" + c.id, "queuedMessageId": c.id, "dispatchState": "pending",
+			"submittedAt": at(c.takenAt), "handoverRecorded": true, "handedOverAt": at(c.takenAt), "origin": "client"}
+		if c.held {
+			delete(s, "handedOverAt")
+		}
+		if c.direct {
+			delete(s, "queuedMessageId")
+		}
+		pending = append(pending, s)
 	}
 	if q.prompt != "" {
 		prompts = append(prompts, q.prompt)
 	}
-	for i, c := range q.got {
+	for i, c := range slices.Concat(q.got, q.onTheWay) {
 		items = append(items, map[string]any{"itemId": "orca:" + c.id, "revision": 1, "sequence": i + 1, "observedAt": at(i), "body": c.body})
 	}
 	page["working"], page["actionablePromptIds"], page["submissions"] = q.working, prompts, pending

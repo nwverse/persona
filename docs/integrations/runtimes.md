@@ -336,7 +336,8 @@ field, and one listed `working` or `blocked`, leaves the transcript to say alone
 field.
 
 Four things stay the runtime's word on such a row. Its `queued`: Claude Code has not seen a message that waits in the runtime (#41192). When the row lists none, a session at work
-shows its transcript's queue, the messages the runtime handed over that Claude has not read. Its own `background` list is kept beside the background tasks the transcript shows (#4494): work the runtime started for the
+shows its transcript's queue, the messages the runtime handed over that Claude has not read, and `queue_edit` and `queue_send_now` read false meanwhile: the runtime can no longer change
+those or send them sooner. Its own `background` list is kept beside the background tasks the transcript shows (#4494): work the runtime started for the
 session outside Claude Code. If both sources name the same task ID, it counts once and the transcript keeps its richer local details
 (including its output file, #9320). Its `model` decides the context window when it names a 1M variant (`…[1m]`, #4496): Claude Code writes the id without the suffix into the
 transcript, and a gateway writes an id of its own, so the transcript alone reads as 200K, or as no window. A window the transcript records itself keeps the transcript's word,

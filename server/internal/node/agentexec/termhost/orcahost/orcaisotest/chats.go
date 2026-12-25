@@ -207,7 +207,7 @@ func (o *Chats) trees() {
 	codexState, codexAt, claudeAt := "done", 1793850001000, 1793850000000
 	for session, q := range o.queues {
 		now := "done"
-		if q.Working() {
+		if q.RowWorks() {
 			now = "working"
 		}
 		if session == CodexID {

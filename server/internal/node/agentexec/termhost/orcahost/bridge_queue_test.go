@@ -20,11 +20,13 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// ranBridge is a bridge running against the fake Orca, seen from the node's end of its connection.
+// ranBridge is a bridge running against the fake Orca, seen from the node's end of its connection: the rows it last
+// pushed, and every status a chat had in one.
 type ranBridge struct {
-	peer *rpc.Peer
-	mu   sync.Mutex
-	rows map[string]*orcawire.SessionRow
+	peer     *rpc.Peer
+	mu       sync.Mutex
+	rows     map[string]*orcawire.SessionRow
+	statuses map[string][]string
 }
 
 // runBridge runs a bridge that refreshes every poll.
@@ -32,7 +34,7 @@ func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridg
 	t.Helper()
 	bridgeEnd, nodeEnd := net.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
-	r := &ranBridge{peer: rpc.New("n", nodeEnd)}
+	r := &ranBridge{peer: rpc.New("n", nodeEnd), statuses: map[string][]string{}}
 	r.peer.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil }
 	r.peer.OnEvent = func(event string, params json.RawMessage) {
 		var push struct {
@@ -41,13 +43,13 @@ func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridg
 		if event != "runtime.sessions" || json.Unmarshal(params, &push) != nil {
 			return
 		}
-		rows := map[string]*orcawire.SessionRow{}
-		for _, row := range push.Sessions {
-			rows[string(row.SessionID)] = row
-		}
 		r.mu.Lock()
-		r.rows = rows
-		r.mu.Unlock()
+		defer r.mu.Unlock()
+		r.rows = map[string]*orcawire.SessionRow{}
+		for _, row := range push.Sessions {
+			id := string(row.SessionID)
+			r.rows[id], r.statuses[id] = row, append(r.statuses[id], row.Status)
+		}
 	}
 	nodeDone, bridgeDone := make(chan error, 1), make(chan error, 1)
 	go func() { nodeDone <- r.peer.Serve(ctx, nodeEnd) }()
@@ -106,7 +108,8 @@ func (r *ranBridge) ask(t *testing.T, method string, params map[string]any) (ans
 const codexChat = orcaisotest.CodexID // the Codex chat's Persona session id too
 
 // A message sent while the chat works answers queued and is listed on its row, with those typed in Orca's own window;
-// mail no person typed is not. It leaves the list when the chat shows it, not before, and the row's rev moves with it.
+// mail no person typed is not. It leaves the list as Orca takes it out for the agent, however long that says nothing: the
+// chat, Orca's journal, shows it from then on, and the row's rev moves with it so the apps read it.
 func TestOrcaChatListsWhatWaits(t *testing.T) {
 	o := orcaisotest.NewChats(t)
 	q := o.Queue(codexChat, orcart.SteerInject)
@@ -127,27 +130,55 @@ func TestOrcaChatListsWhatWaits(t *testing.T) {
 	}
 
 	q.Slow()
-	q.End() // Orca takes the message out for the agent, which starts on it a moment later
-	polls := o.Fake.Count("agentSession.history")
-	waitUntil(t, "a few more reads", func() bool { return o.Fake.Count("agentSession.history") >= polls+4 })
-	if row := r.row(codexChat); !slices.Equal(row.Queued, []string{"second", ""}) {
-		t.Fatalf("a message on its way to the agent: the row lists %q", row.Queued)
-	}
-	if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{1}}); refused != "queue_taken/orca_queue_taken" {
-		t.Fatalf("taking it back answers %q", refused)
-	}
-	q.Arrive()
+	q.End()
 	if after := r.shows(t, codexChat, ""); after.Rev <= before.Rev {
 		t.Fatalf("rev %d, then %d once the message went in", before.Rev, after.Rev)
 	}
-	if items, _ := r.ask(t, "session.items", map[string]any{"session_id": codexChat}); !strings.Contains(items, `"text":"second"`) {
-		t.Fatalf("the chat does not show the message: %s", items)
+	if items, _ := r.ask(t, "session.items", map[string]any{"session_id": codexChat}); strings.Count(items, `"text":"second"`) != 1 {
+		t.Fatalf("the chat does not show the message once: %s", items)
+	}
+	if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{1}}); refused != "queue_changed/orca_queue_changed" {
+		t.Fatalf("taking it back answers %q", refused)
+	}
+}
+
+// Between two turns Orca's row says for a moment that the chat is done, while the next waiting message is already on its
+// way to the agent. The chat goes on working: an app told that it is done would call it finished.
+func TestOrcaChatWorksOnBetweenQueuedTurns(t *testing.T) {
+	for _, session := range []string{codexChat, orcaisotest.ChatID} {
+		t.Run(session, func(t *testing.T) {
+			id := codexChat
+			if session == orcaisotest.ChatID {
+				id = orcaisotest.ChatUUID
+			}
+			o := orcaisotest.NewChats(t)
+			q := o.Queue(session, orcart.SteerInject)
+			q.Run()
+			q.Type("a", "one")
+			q.Slow()
+			q.Lag()
+			r := runBridge(t, o, 20*time.Millisecond)
+			r.shows(t, id, "one")
+			q.End()
+			r.shows(t, id)
+			polls := o.Fake.Count("worktree.ps")
+			waitUntil(t, "a few refreshes", func() bool { return o.Fake.Count("worktree.ps") >= polls+5 })
+			r.mu.Lock()
+			statuses := slices.Compact(slices.Clone(r.statuses[id]))
+			r.mu.Unlock()
+			if !slices.Equal(statuses, []string{proto.StatusWorking}) {
+				t.Fatalf("the chat was %v", statuses)
+			}
+			q.Arrive()
+			q.End()
+			waitUntil(t, "the chat done", func() bool { return r.row(id).Status == proto.StatusDone })
+		})
 	}
 }
 
 // A Claude chat's content is Claude's transcript. It has a message that starts a turn as soon as Orca hands it over, so
-// that one leaves the list then; one given to the running turn is there only when Claude gets to it, and stays listed until
-// then, too late to be taken back.
+// that one leaves the list then, not while Orca holds it; one given to the running turn is there only when Claude gets to
+// it, and stays listed until then, too late to be taken back.
 func TestOrcaClaudeChatListsWhatClaudeHasNotRead(t *testing.T) {
 	const id = orcaisotest.ChatUUID
 	o := orcaisotest.NewChats(t)
@@ -169,11 +200,20 @@ func TestOrcaClaudeChatListsWhatClaudeHasNotRead(t *testing.T) {
 	}
 	q.Arrive()
 	r.shows(t, id, "two")
-	q.End() // the other starts a turn
-	r.shows(t, id)
+	q.Type("c", "three")
+	q.End() // the next starts a turn
+	r.shows(t, id, "three")
 	if got := q.Got(); !slices.Equal(got, []string{"one"}) {
 		t.Fatalf("the agent has read %v", got)
 	}
+	q.Arrive()
+	q.Hold()
+	q.End()
+	polls = o.Fake.Count("agentSession.history")
+	waitUntil(t, "a few more reads", func() bool { return o.Fake.Count("agentSession.history") >= polls+4 })
+	r.shows(t, id, "three")
+	q.Arrive()
+	r.shows(t, id)
 }
 
 // Editing the queue takes messages out and moves the others, and answers with the queue as it was and its pictures. It
@@ -314,6 +354,36 @@ func TestOrcaChatSendsTheNextNow(t *testing.T) {
 				t.Fatalf("an empty queue answers %q", refused)
 			}
 		})
+	}
+}
+
+// While the message sent now is still on its way, sending the next, or one for the turn, stops nothing: a stop would put it
+// back in the queue. With nothing behind it there is nothing more to do.
+func TestOrcaChatStopsNothingForAMessageOnItsWay(t *testing.T) {
+	o := orcaisotest.NewChats(t)
+	q := o.Queue(codexChat, orcart.SteerQueue)
+	q.Run()
+	q.Type("a", "one")
+	q.Type("b", "two")
+	q.Hold()
+	r := runBridge(t, o, 20*time.Millisecond)
+	r.shows(t, codexChat, "one", "two")
+	for _, waits := range [][]string{{"two"}, {}, {}} {
+		if answer, refused := r.ask(t, "session.queue.send_now", map[string]any{"session_id": codexChat}); answer != `{"sent":true}` {
+			t.Fatalf("answers %s %q", answer, refused)
+		}
+		r.shows(t, codexChat, waits...)
+	}
+	if answer, refused := r.ask(t, "session.send", map[string]any{"session_id": codexChat, "text": "three", "client_msg_id": "m-1", "steer": true}); answer != `{"ok":true,"queued":true}` {
+		t.Fatalf("a steer answers %s %q", answer, refused)
+	}
+	r.shows(t, codexChat, "three")
+	if stops, sent := o.Fake.Count("agentSession.cancel"), o.Fake.Count("agentSession.queuedMessageSend"); stops != 1 || sent != 2 {
+		t.Fatalf("%d stops and %d sent for two messages", stops, sent)
+	}
+	q.Arrive()
+	if got := q.Got(); !slices.Equal(got, []string{"one", "two"}) {
+		t.Fatalf("the agent got %v", got)
 	}
 }
 

@@ -35,14 +35,15 @@ type orcaQueue struct {
 	rows  []orcaQueued
 	shown []string // the ids behind the row's list as it was last made: what the apps' indexes count
 	moves int64    // how many times the list changed: the row's rev moves with it, so the apps read the chat again
-	// live: the chat works, so its queue moves by itself. journal: its content is Orca's journal, not Claude's transcript.
-	live, journal bool
-	rev           int64     // the chat's last change when its queue was asked for
-	readAt        time.Time // zero: read it at the next refresh
-	failedAt      time.Time // when it last could not be read: again after orcaHeadRetry
+	// live: the chat works, so its queue moves by itself. starts: Orca starts a waiting message, which the chat's row may
+	// not say yet. journal: the chat's content is Orca's journal, not Claude's transcript.
+	live, starts, journal bool
+	rev                   int64     // the chat's last change when its queue was asked for
+	readAt                time.Time // zero: read it at the next refresh
+	failedAt              time.Time // when it last could not be read: again after orcaHeadRetry
 }
 
-// orcaQueued is one waiting message. taken: Orca took it out for the agent, which does not have it yet.
+// orcaQueued is one waiting message. taken: Orca took it out for the agent, and the chat does not show it yet.
 type orcaQueued struct {
 	id, text string
 	images   []string
@@ -75,16 +76,16 @@ func (b *Bridge) queueDue(c orcaChat, st *orcart.Status) bool {
 	}
 	moved := q.rev != c.rev
 	q.live, q.journal, q.rev = live, c.agent != "claude", c.rev
-	return q.readable() && (live || moved || q.readAt.IsZero() || len(q.rows) > 0 && time.Since(q.readAt) >= orcaQueueRest)
+	return q.readable() && (live || q.starts || moved || q.readAt.IsZero() || len(q.rows) > 0 && time.Since(q.readAt) >= orcaQueueRest)
 }
 
 // readable: the queue's last read did not just fail.
 func (q *orcaQueue) readable() bool { return time.Since(q.failedAt) >= orcaHeadRetry }
 
 // noteQueue keeps what a chat's head (nil: it could not be read) says waits in it, and reports whether the list changed.
-// A message Orca took out for the agent stays on it, as taken, until the chat shows it: Orca's journal does once the
-// agent has read it; Claude's transcript, a Claude chat's content, at once when it starts a turn, and once Claude has read
-// it when it went into the running one.
+// A message leaves the list when the chat shows it. Orca's journal does the moment it leaves the queue. Claude's
+// transcript, a Claude chat's content, does when Claude starts a turn with it, but one given to the running turn only once
+// Claude gets to it: until then it stays listed, as taken.
 func (b *Bridge) noteQueue(orca string, hd *orcart.Head) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -93,12 +94,13 @@ func (b *Bridge) noteQueue(orca string, hd *orcart.Head) bool {
 	case q == nil: // an Orca whose queues are not read, or a chat not listed yet
 		return false
 	case hd == nil:
-		q.failedAt = time.Now()
+		q.failedAt, q.starts = time.Now(), false
 		return false
 	}
+	q.starts = hd.Working && len(hd.Taken) > 0
 	var rows []orcaQueued
 	for _, r := range q.rows {
-		if joins, taken := hd.Taken[r.id]; taken && (joins || q.journal) {
+		if hd.Taken[r.id] && !q.journal {
 			r.taken = true
 			rows = append(rows, r)
 		}
@@ -121,7 +123,8 @@ func (b *Bridge) noteQueue(orca string, hd *orcart.Head) bool {
 }
 
 // queueRow puts a chat's waiting messages on its row; an Orca without the methods to change them offers neither the list
-// nor its actions, and the chat goes on as before them.
+// nor its actions, and the chat goes on as before them. Between two turns Orca's row says for a moment that the chat is
+// done while the next message is already on its way: the chat goes on working, or the apps would call it finished.
 func (b *Bridge) queueRow(row *orcawire.SessionRow, orca string, st *orcart.Status) {
 	no := false
 	if !st.Has(orcart.CapChatQueue) {
@@ -134,6 +137,9 @@ func (b *Bridge) queueRow(row *orcawire.SessionRow, orca string, st *orcart.Stat
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if q := b.queues[orca]; q != nil {
+		if q.starts && (row.Status == proto.StatusDone || row.Status == proto.StatusIdle) {
+			row.Status = proto.StatusWorking
+		}
 		q.shown = nil
 		for _, r := range q.rows {
 			row.Queued, q.shown = append(row.Queued, r.text), append(q.shown, r.id)
@@ -148,7 +154,7 @@ func (b *Bridge) queuesMoved(ctx context.Context) bool {
 	b.mu.Lock()
 	var chats []string
 	for orca, q := range b.queues {
-		if q.live && len(q.rows) > 0 && q.readable() {
+		if (q.live || q.starts) && len(q.rows) > 0 && q.readable() {
 			chats = append(chats, orca)
 		}
 	}
@@ -215,8 +221,9 @@ func (b *Bridge) send(ctx context.Context, orca, key, text string, images []stri
 }
 
 // intoTurn readies a chat for a message that should not wait for the running turn: true when the agent takes one into
-// the turn; else it stops the turn, unless that waits on the user, whose answer comes first. A chat that cannot be read
-// is left to Orca (true), which puts a message for the turn there or in the queue.
+// the turn; else it stops the turn, unless that waits on the user, whose answer comes first, or a waiting message is
+// about to start (onItsWay). A chat that cannot be read is left to Orca (true), which puts a message for the turn there or
+// in the queue.
 func (b *Bridge) intoTurn(ctx context.Context, orca string) (bool, error) {
 	hd, err := b.c.Head(ctx, orca)
 	if err != nil || !hd.Working || len(hd.Prompts) > 0 {
@@ -226,7 +233,21 @@ func (b *Bridge) intoTurn(ctx context.Context, orca string) (bool, error) {
 	if o, err := b.c.Options(ctx, orca); err != nil || o.Steering == orcart.SteerInject {
 		return true, nil
 	}
+	if onItsWay(hd) {
+		return false, nil
+	}
 	return false, b.c.CancelSession(ctx, b.write(orca, ""))
+}
+
+// onItsWay reports whether Orca took a waiting message out that the agent has not begun with. A stop then would put it
+// back in the queue, and Orca's journal, which has it already, would show it a second time once it goes again.
+func onItsWay(hd *orcart.Head) bool {
+	for _, held := range hd.Taken {
+		if held {
+			return true
+		}
+	}
+	return false
 }
 
 // editQueue is session.queue.edit: keep are the indexes of the waiting messages that stay, in the order they should have;
@@ -345,8 +366,9 @@ func orcaQueueMoves(now, want []string) []orcaQueueMove {
 
 // sendQueuedNow is session.queue.send_now: the first waiting message goes to the agent now and the rest follow in order,
 // as the apps say of it; a queue Orca had paused goes on so. A chat whose agent takes no message into its turn has the
-// turn stopped first, or Orca would hold the message until the turn ends. Orca can also send the whole queue as one
-// message (queuedMessagesSendAll); that rewrites the words, and the apps could not tell their own messages in it.
+// turn stopped first, or Orca would hold the message until the turn ends; not while the message before it is on its way
+// (onItsWay), which pressing twice asks for. Orca can also send the whole queue as one message (queuedMessagesSendAll);
+// that rewrites the words, and the apps could not tell their own messages in it.
 func (b *Bridge) sendQueuedNow(ctx context.Context, orca string) (any, error) {
 	if !b.status(ctx).Has(orcart.CapChatQueue) {
 		return nil, orcaQueueErr("send_now_unsupported", "send_now_unsupported")
@@ -356,23 +378,21 @@ func (b *Bridge) sendQueuedNow(ctx context.Context, orca string) (any, error) {
 	if err != nil {
 		return nil, orcaWriteErr(err)
 	}
-	if len(hd.Queue) == 0 && len(hd.Taken) == 0 {
+	switch {
+	case len(hd.Queue) == 0 && len(hd.Taken) == 0:
 		return nil, orcaQueueErr("nothing_queued", "nothing_queued")
+	case len(hd.Queue) == 0: // the last one went already
+		return queueReply{Sent: true}, nil
 	}
-	if hd.Working && len(hd.Prompts) == 0 {
+	if hd.Working && len(hd.Prompts) == 0 && !onItsWay(hd) {
 		if o, err := b.c.Options(ctx, orca); err == nil && o.Steering == orcart.SteerQueue {
 			if err := b.c.CancelSession(ctx, b.write(orca, "")); err != nil {
 				return nil, orcaWriteErr(err)
 			}
-			if hd, err = b.c.Head(ctx, orca); err != nil { // a message Orca held for the turn's end is back in the queue
-				return nil, orcaWriteErr(err)
-			}
 		}
 	}
-	if len(hd.Queue) > 0 {
-		if err := b.c.SendQueued(ctx, b.write(orca, ""), hd.Queue[0].ItemID); err != nil {
-			return nil, orcaWriteErr(err)
-		}
+	if err := b.c.SendQueued(ctx, b.write(orca, ""), hd.Queue[0].ItemID); err != nil {
+		return nil, orcaWriteErr(err)
 	}
 	return queueReply{Sent: true}, nil
 }

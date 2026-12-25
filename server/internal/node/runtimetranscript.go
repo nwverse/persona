@@ -368,10 +368,15 @@ func (n *Node) mergeRuntimeTranscript(s *proto.Session) string {
 	}
 	m.putActivity(s)
 	s.WokeByTask = m.wake
-	// What waits in the runtime itself is on its row (Orca, T3 Code): Claude Code has not seen those messages, so its
-	// transcript lists only what waits there after the runtime handed it over.
+	// What waits in the runtime itself is on its row (Orca, T3 Code): Claude Code has not seen those messages. When nothing
+	// does, a session at work lists its transcript's queue, what the runtime handed over and Claude has not read. Claude has
+	// those already, so the runtime can neither change them nor send them sooner.
 	if len(s.Queued) == 0 && (s.Status == proto.StatusWorking || s.Status == proto.StatusBlocked) {
-		s.Queued = m.queue
+		if s.Queued = m.queue; len(s.Queued) > 0 && s.Capabilities != nil {
+			caps := *s.Capabilities // shared between rows
+			caps.QueueEdit, caps.QueueSendNow = proto.Bool(false), proto.Bool(false)
+			s.Capabilities = &caps
+		}
 	}
 	own := s.Background
 	n.setBackground(s, m)                                         // as for a pane's session: its workflows, and the background tasks not shown as them

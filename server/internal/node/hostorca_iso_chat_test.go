@@ -114,7 +114,7 @@ func TestOrcaIsolatedChatQueue(t *testing.T) {
 			send("six", nil, `{"ok":true,"queued":true}`)
 			send("seven", nil, `{"ok":true,"queued":true}`)
 			row(proto.StatusWorking, "six", "seven")
-			call("session.interrupt", map[string]any{}, `{"ok":true}`)
+			call("session.interrupt", map[string]any{}, `{"ok":true,"state":"cancelling"}`)
 			row(proto.StatusDone, "six", "seven") // Orca holds them until something goes in
 			call("session.queue.send_now", map[string]any{}, `{"sent":true}`)
 			got("one", "four", "five", "three <image>", "six")

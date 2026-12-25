@@ -228,9 +228,11 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - Orca does not say on the local socket that a queue changed. The newest page of `agentSession.history` carries it (`queuedMessages`, `submissions`), so the bridge reads that
     page of every working chat at each refresh, of one at rest once it changed, at once after a change made here, every 400 ms while a working chat holds messages, and every 5
     seconds while one at rest does (a queue Orca paused). On Orca 1.4.322 a read takes 2.7 ms (95th percentile 8 ms) and a refresh with eight working chats 15 ms.
-  - A message Orca took out for the agent stays listed until the chat shows it, so it is never shown twice or nowhere. Where the content is Orca's journal, that is when the agent
-    has it (its submission is no longer `pending`). Claude's transcript has a message that starts a turn at once, and one given to the running turn when Claude gets to it. Taking
-    such a message back is refused (`queue_taken`).
+  - A message leaves the list when the chat shows it, so it is never shown twice or nowhere. Orca's journal, the content of every chat but Claude's, has it the moment it leaves the
+    queue, also while the agent has not answered yet (its submission is still `pending`). Claude's transcript has one that starts a turn once Orca hands it over (`handedOverAt`), but
+    one given to the running turn only when Claude gets to it: until then it stays listed, and taking it back is refused (`queue_taken`).
+  - Between two queued turns `worktree.ps` calls the chat done for 10 to 20 ms while the page already says `working` and names the next message's submission. The bridge goes by the
+    page there, so nobody is told that the chat finished.
   - Editing (`session.queue.edit`) is `agentSession.queuedMessageMove`, as few as it takes, for the messages that change places, then `queuedMessageDelete` for those that leave: a
     queue that moves on in between costs no message. It answers the queue as it was, with its pictures read back from their files, so an app can put a message back in its box.
     Nothing changes when the queue is no longer the one the row listed, or the one the app says it shows (`expected_queue`): `queue_changed`.
@@ -239,6 +241,8 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - A message sent with `steer` goes into the running turn where the agent takes one there (`steering: inject` in `agentSession.options`; it is sent with no `delivery`). Elsewhere,
     and on an Orca that does not say, the bridge stops the turn and the message starts the next. Send now does the same where Orca says the agent takes none (`steering: queue`):
     Orca would hold the message until the turn ends. While a turn waits on the user's answer nothing is stopped: a steered message waits, and Orca refuses a Send now in its words.
+    Nor is anything stopped while the message before is on its way (Send now pressed twice): a stop puts that one back in the queue but leaves its journal row, and the chat would
+    show it twice.
   - The queue's methods are there with `agent-session.queued-messages.v2`, moving one with `agent-session.queued-message-reorder.v1`; `steering` is named since 1.4.290. On an Orca
     without them messages wait as before, unlisted, and the rows take the actions away (`capabilities.queue_edit`, `queue_send_now`: false). So does a closed chat's row; its
     waiting messages are listed again once a message opens the chat.

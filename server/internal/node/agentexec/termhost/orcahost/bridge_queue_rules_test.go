@@ -81,6 +81,10 @@ func TestOrcaQueueDue(t *testing.T) {
 	due("nothing waits any more", chat("done", 2), false)
 	b.queueChanged("chat")
 	due("changed here", chat("done", 2), true)
+	b.noteQueue("chat", &orcart.Head{Working: true, Taken: map[string]bool{"a": false}})
+	due("Orca starts the next message", chat("done", 2), true)
+	read()
+	due("it did", chat("done", 2), false)
 	b.noteQueue("chat", nil)
 	due("it could not be read", chat("working", 3), false)
 }

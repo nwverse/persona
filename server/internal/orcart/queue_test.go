@@ -124,14 +124,32 @@ func TestQueuedMessagesAreChanged(t *testing.T) {
 			t.Fatalf("on their way %v, %v, want %v", hd, err, want)
 		}
 	}
-	taken(map[string]bool{"a": true}) // given to the turn that runs
+	taken(map[string]bool{"a": true}) // Orca holds it until the turn ends
 	q.Slow()
 	q.End()
-	taken(map[string]bool{"a": false}) // which ended before the agent read it: it starts the next
+	taken(map[string]bool{"a": false}) // the agent starts the next with it
 	if left, err := c.DropQueued(ctx, queueWrite(""), "a"); err != nil || left {
 		t.Fatalf("take out one on its way: %v %v", left, err)
 	}
 	if err := c.SendQueued(ctx, queueWrite(""), "nobody"); !orcart.Refused(err) {
 		t.Fatalf("send one that does not wait: %v", err)
+	}
+}
+
+// Where the agent takes a message into its turn, one it was given there is on its way until the agent has read it.
+func TestAMessageGivenToTheTurnIsOnItsWay(t *testing.T) {
+	c, _, q := queueClient(t, orcart.SteerInject)
+	q.Run()
+	q.Slow()
+	q.Type("a", "message a")
+	if err := c.SendQueued(context.Background(), queueWrite(""), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if hd, err := c.Head(context.Background(), chat); err != nil || !hd.Working || len(hd.Queue) != 0 || !maps.Equal(hd.Taken, map[string]bool{"a": true}) {
+		t.Fatalf("given to the turn: %+v, %v", hd, err)
+	}
+	q.Arrive()
+	if hd, err := c.Head(context.Background(), chat); err != nil || len(hd.Taken) != 0 {
+		t.Fatalf("read: %+v, %v", hd, err)
 	}
 }

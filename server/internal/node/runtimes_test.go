@@ -1086,8 +1086,8 @@ func TestRuntimeAskAlwaysKeysOnlyWhenAsked(t *testing.T) {
 }
 
 // A row takes the queue's actions away from its own session (#41192: an Orca without the methods); one that says nothing
-// keeps what the runtime declared. What waits in the runtime is what a working Claude session lists; its transcript's queue,
-// what the runtime handed over, shows when nothing does.
+// keeps what the runtime declared. What waits in the runtime is what a working Claude session lists. When nothing does, its
+// transcript's queue shows, what the runtime handed over: too late for the runtime to change it or send it sooner.
 func TestRuntimeRowNarrowsItsQueue(t *testing.T) {
 	n, _ := runtimeNode(t)
 	path := sdkTranscript(t, n, sdkSession, "Working on it.")
@@ -1103,21 +1103,20 @@ func TestRuntimeRowNarrowsItsQueue(t *testing.T) {
 		queued        string
 	}{
 		{nil, []string{"waits in the runtime"}, true, true, "waits in the runtime"},
-		{map[string]any{"queue_edit": false}, nil, false, true, "typed into Claude Code"},
-		{map[string]any{"queue_edit": false, "queue_send_now": false}, nil, false, false, "typed into Claude Code"},
+		{map[string]any{"queue_edit": false}, []string{"waits in the runtime"}, false, true, "waits in the runtime"},
+		{map[string]any{"queue_edit": false, "queue_send_now": false}, []string{"waits in the runtime"}, false, false, "waits in the runtime"},
+		{nil, nil, false, false, "typed into Claude Code"},
+		{nil, []string{"waits in the runtime"}, true, true, "waits in the runtime"},
 	} {
 		_ = h.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "paseo-a1", "transcript": sdkSession,
 			"agent": "claude", "status": "working", "cwd": "/w/app", "queued": tc.waits, "capabilities": tc.caps}}})
-		var s proto.Session
-		waitFor(t, fmt.Sprintf("the row with %v", tc.caps), func() bool {
+		waitFor(t, fmt.Sprintf("%q listed, edit %v, send now %v, from a row with %v", tc.queued, tc.edit, tc.sendNow, tc.caps), func() bool {
 			freshOffline()
-			s = listed(t, n)["paseo-a1"]
+			s := listed(t, n)["paseo-a1"]
 			c := s.Capabilities
-			return c != nil && c.QueueEdit != nil && *c.QueueEdit == tc.edit && c.QueueSendNow != nil && *c.QueueSendNow == tc.sendNow
+			return c != nil && c.QueueEdit != nil && *c.QueueEdit == tc.edit && c.QueueSendNow != nil && *c.QueueSendNow == tc.sendNow &&
+				slices.Equal(s.Queued, []string{tc.queued})
 		})
-		if !slices.Equal(s.Queued, []string{tc.queued}) {
-			t.Errorf("%v: the row lists %q, want %q", tc.caps, s.Queued, tc.queued)
-		}
 	}
 	// What the app shows goes along with an edit, so a runtime can tell that the queue changed.
 	if _, err := nodeCall(t, n, "session.queue.edit", map[string]any{"session_id": "paseo-a1", "keep": []int{}, "expected_queue": []string{"a"}}); err != nil {
