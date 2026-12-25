@@ -1030,6 +1030,28 @@ describe("foreground work after a background task wakes the Assistant", () => {
     expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
   });
 
+  it("hides Stop and ignores Esc after a task notice before the opener's duration", async () => {
+    await draw({ ...wake, role: "user", kind: "text", wake: false }, newTool,
+      { ...duration, seq: 8, turn_duration: { user_item_id: "u1#0" } } as Item);
+    expect(stopBtn()).toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts).not.toHaveBeenCalled();
+  });
+
+  it("keeps Stop and Esc for a same-record patrol after a tool result and late owner duration", async () => {
+    await draw(
+      { id: "entry#0", seq: 5, role: "user", kind: "text", text: "Owner" },
+      { id: "entry#1", seq: 5, role: "user", kind: "tool_result", tool_use_id: "previous" },
+      { id: "entry#2", seq: 5, role: "user", kind: "text", text: "Patrol" },
+      newTool, { ...duration, seq: 8, turn_duration: { user_item_id: "entry#0" } } as Item,
+    );
+    expect(visible(stopBtn())).toBe(true);
+    pressEscape();
+    await flush();
+    expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
+  });
+
   it("keeps Stop and Esc for the live tool when a late duration names the previous input", async () => {
     const lateDuration: Item = {
       id: "d0#0", seq: 8, role: "system", kind: "turn_duration" as Item["kind"],
