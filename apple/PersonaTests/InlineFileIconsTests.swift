@@ -99,6 +99,67 @@ struct InlineFileIconsTests {
         #expect(try ReplyText.copyText(v.part(range(0, (v.text as NSString).length))) == written.replacing("看 `/work/a.md`", with: "看 a.md"))
     }
 
+    private struct Seen: TextRenderer {
+        let layout: (Text.Layout) -> Void
+        func draw(layout: Text.Layout, in ctx: inout GraphicsContext) { self.layout(layout) }
+    }
+
+    /// The word a tap on the last letter of each line of a block finds (word lookup), drawn by the chat's theme.
+    private static func tapped(_ words: LookupSource, _ view: some View) -> [String]? {
+        var layout: Text.Layout?
+        _ = ImageRenderer(content: view.textRenderer(Seen { layout = $0 }).frame(width: 360)).uiImage
+        guard let layout else { return nil }
+        let drawn = words.drawn(as: [(.zero, layout)])
+        guard let glyphs = LookupGeometry.glyphs(in: [(.zero, layout)], words: drawn) else { return nil }
+        return layout.indices.compactMap { n in
+            guard let last = glyphs.last(where: { $0.line == n && $0.at.map { (drawn.text as NSString).character(at: $0) > 0x20 } ?? false }),
+                  let at = LookupGeometry.characterIndex(at: CGPoint(x: last.box.midX, y: last.box.midY), in: glyphs) else { return nil }
+            return drawn.word(at: at)?.word
+        }
+    }
+
+    /// A layout counts from 0 again after every line break: a tap on a later line found a word of the first one.
+    @Test(arguments: [
+        ("alpha beta\ngamma delta", false, ["beta", "delta"]),
+        ("### alpha beta<br>gamma delta", false, ["beta", "delta"]),
+        ("alpha **beta**<br>gamma `code` delta", false, ["beta", "delta"]),
+        ("see [web](https://example.com) beta\n`/work/a.md` delta", false, ["beta", "delta"]),
+        ("alpha\n**beta** gamma", false, ["alpha", "gamma"]), // MarkdownUI draws no space after what starts a line
+        // A break drawn as a space, as in the knowledge base, keeps a wide indent after it; in a chat it is no part of the line.
+        ("alpha beta\ngamma delta  \nepsilon zeta", true, ["delta", "zeta"]),
+        ("alpha beta\n\u{3000}\u{3000}gamma delta  \nepsilon zeta", true, ["delta", "zeta"]),
+        ("alpha beta\n\u{3000}\u{3000}gamma delta\nepsilon zeta", false, ["beta", "delta", "zeta"]),
+        ("alpha<br>\nbeta gamma  \ndelta", true, ["alpha", "gamma", "delta"]),
+    ])
+    func aTapFindsTheWordOfItsLine(source: String, spaces: Bool, words: [String]) {
+        let content = Self.content(source, names: ["/work/a.md": "a.md"])
+        #expect(Self.tapped(.markdown(content), Markdown(content).markdownSoftBreakMode(spaces ? .space : .lineBreak).markdownTheme(.persona)) == words)
+    }
+
+    /// The inbox's summary counts the mark before it as a character.
+    @Test func aTapFindsTheWordAfterAMark() {
+        let text = Text(Image(systemName: Theme.Icon.success)) + Text(verbatim: " hello there\nsee you")
+        #expect(Self.tapped(.plain("\u{FFFC} hello there\nsee you"), text) == ["there", "you"])
+    }
+
+    /// Where the renderer leaves a space out, the words are still two, and so is their sentence.
+    @Test func aSpaceThatIsNotDrawnStillPartsTheWords() throws {
+        let drawn = DrawnWords.of(MarkdownContent("alpha\n**beta** gamma\n[site](https://example.com) delta, *zeta* kappa."))
+        #expect(drawn.text == "alpha\nbetagamma\nsitedelta, zeta kappa.")
+        func at(_ word: String) -> Int { (drawn.text as NSString).range(of: word).location }
+        for word in ["alpha", "beta", "gamma", "delta", "zeta", "kappa"] {
+            let found = try #require(drawn.word(at: at(word) + 1))
+            #expect(found.word == word && (drawn.text as NSString).substring(with: found.range) == word)
+        }
+        #expect(drawn.word(at: at("gamma"))?.context == "beta gamma" && drawn.word(at: at("site")) == nil)
+        #expect(TextLookupWords.occurrences(of: ["gamma"], in: drawn.spaced).map(drawn.fromSpaced) == [(drawn.text as NSString).range(of: "gamma")])
+    }
+
+    @Test func aTapOnALinkOrCodeIsNoLookup() {
+        let drawn = DrawnWords.of(MarkdownContent(CodeCopyMarkdown.linked("run `make` or see [web](https://example.com) now")))
+        #expect(drawn.taken.map { (drawn.text as NSString).substring(with: $0) } == ["make", "web"])
+    }
+
     /// A block, and where the places of its icons are in its words as drawn.
     private nonisolated static let blocks: [(String, [Int])] = [
         ("### 1. `/work/a.md`", [3]),

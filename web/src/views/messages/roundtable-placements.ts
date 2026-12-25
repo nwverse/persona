@@ -7,28 +7,34 @@ export const MESSAGES_COLLABORATION_NEXT_ROUND =
   "core/messages.collaboration-next-round" satisfies MessagesWorkspaceToolbarEntryID;
 export const MESSAGES_COLLABORATION_CHAIR_ADVICE =
   "core/messages.collaboration-chair-advice" satisfies MessagesWorkspaceToolbarEntryID;
+export const MESSAGES_COLLABORATION_RESULT_LINKS =
+  "core/messages.collaboration-result-links" satisfies MessagesWorkspaceToolbarEntryID;
 
 export const roundtablePlacementBinding = {
   region: "core/messages.workspace-toolbar",
   entries: {
     [MESSAGES_COLLABORATION_NEXT_ROUND]: { defaultVisibility: "hidden" },
     [MESSAGES_COLLABORATION_CHAIR_ADVICE]: { defaultVisibility: "hidden" },
+    [MESSAGES_COLLABORATION_RESULT_LINKS]: { defaultVisibility: "hidden" },
   },
 } as const;
 
 export interface ProjectedRoundtable {
   nextRound: boolean;
   advice: boolean;
+  links: boolean;
 }
 
-/** Reads the toolbar projection the thread already resolved; an unadopted or older layout keeps both hidden. */
+/** Reads the toolbar projection the thread already resolved; an unadopted or older layout keeps them hidden. */
 export function projectRoundtable(toolbar: Pick<ProjectedMessagesWorkspaceToolbar, "visibility">): ProjectedRoundtable {
   const vis = new Map<string, UIPlacementVisibility>([
     [MESSAGES_COLLABORATION_NEXT_ROUND, toolbar.visibility[MESSAGES_COLLABORATION_NEXT_ROUND] ?? "hidden"],
     [MESSAGES_COLLABORATION_CHAIR_ADVICE, toolbar.visibility[MESSAGES_COLLABORATION_CHAIR_ADVICE] ?? "hidden"],
+    [MESSAGES_COLLABORATION_RESULT_LINKS, toolbar.visibility[MESSAGES_COLLABORATION_RESULT_LINKS] ?? "hidden"],
   ]);
   return {
     nextRound: vis.get(MESSAGES_COLLABORATION_NEXT_ROUND) !== "hidden",
     advice: vis.get(MESSAGES_COLLABORATION_CHAIR_ADVICE) !== "hidden",
+    links: vis.get(MESSAGES_COLLABORATION_RESULT_LINKS) !== "hidden",
   };
 }

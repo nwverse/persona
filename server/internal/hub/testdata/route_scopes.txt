@@ -1580,6 +1580,7 @@ spaces               PUT /api/v1/assistant/tracks/{slug}/space-md
 -                    PUT /api/v1/bots/feishu
 -                    PUT /api/v1/bots/feishu/group-access
 -                    PUT /api/v1/channels/{id}
+-                    PUT /api/v1/collab/groups/{id}/runs/{run}/links
 -                    PUT /api/v1/connectors/github/auth
 -                    PUT /api/v1/connectors/sent/chat-rules/{id}
 -                    PUT /api/v1/connectors/{id}/settings

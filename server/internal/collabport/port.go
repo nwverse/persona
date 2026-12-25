@@ -81,6 +81,7 @@ type Engine interface {
 	Message(ctx context.Context, groupID collabwire.GroupID, msgID collabwire.GroupMessageID) (collabwire.GroupMessage, error)
 	PostDirectedMessage(ctx context.Context, runID collabwire.GroupRunID, req collabwire.PostMessageRequest) (collabwire.PostMessageResult, error)
 	ConfirmRoundtableAgenda(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, actorID collabwire.ParticipantID, agenda []string) (collabwire.GroupRun, error)
+	LinkResolution(ctx context.Context, req collabwire.LinkResolutionRequest) (collabwire.GroupRun, error)
 	NextRound(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, actorID collabwire.ParticipantID, order []collabwire.ParticipantID) (collabwire.GroupRun, error)
 	NextRoundOffer(ctx context.Context, run collabwire.GroupRun) (*collabwire.NextRoundOffer, error)
 	EditMessage(ctx context.Context, req collabwire.EditMessageRequest) (collabwire.GroupMessage, error)
