@@ -146,7 +146,7 @@ func withoutComments(src []byte, trimIndent bool) (out []byte, changed, ok bool)
 			continue
 		}
 		if len(gap) > 0 {
-			if prev == js.RegExpToken || keepsApart(b.Bytes(), text) {
+			if keepsApart(prev, b.Bytes(), text) {
 				b.Write(gap)
 			} else {
 				changed = true
@@ -162,15 +162,16 @@ func withoutComments(src []byte, trimIndent bool) (out []byte, changed, ok bool)
 	}
 }
 
-// keepsApart reports whether next, written right after before, could be read as part of the same token as its end: two
-// words, two signs that make another operator, or a pair some reader takes for a comment. It says yes when in doubt: a
-// space too many costs a byte.
-func keepsApart(before, next []byte) bool {
+// keepsApart reports whether next, written right after before (whose last token is of type prev), could be read as part
+// of the same token as its end: two words, a word and a regular expression's flags, two signs that make another
+// operator, or a pair some reader takes for a comment. Two signs always keep their space, needed or not.
+func keepsApart(prev js.TokenType, before, next []byte) bool {
 	if len(before) == 0 || len(next) == 0 {
 		return false
 	}
 	last, first := before[len(before)-1], next[0]
-	if isWordByte(last) {
+	// a name can end in `}`: `\u{61}`
+	if isWordByte(last) || js.IsIdentifierName(prev) || prev == js.PrivateIdentifierToken || prev == js.RegExpToken {
 		return isWordByte(first) || first == '.'
 	}
 	const signs = "+-*/%<>=!&|^~?."
