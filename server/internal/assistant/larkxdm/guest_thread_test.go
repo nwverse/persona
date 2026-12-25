@@ -49,7 +49,7 @@ func TestBindGuardedThreadRefusesForeignLiveOwnerWithoutCommit(t *testing.T) {
 	}
 }
 
-func TestBindGuardedThreadAllowsSelfDeadAndUnreachable(t *testing.T) {
+func TestBindGuardedThreadAllowsSelfAndStaleButProtectsUnknown(t *testing.T) {
 	cases := []struct {
 		name   string
 		owner  channelroute.GuestOccupant

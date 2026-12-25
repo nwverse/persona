@@ -103,17 +103,6 @@ func GuestOccupants(b *assistantwire.ChannelTopics, keys Keys, now time.Time, tt
 	return occupants
 }
 
-// GuestAdmit decides from an inspected snapshot. The self session is always allowed; an active foreign owner blocks
-// the bind until the caller's liveness check confirms that session is no longer reusable.
-func GuestAdmit(occupants []GuestOccupant, selfSession string) bool {
-	for _, occupant := range occupants {
-		if occupant.active && occupant.sessionID != "" && occupant.sessionID != selfSession {
-			return false
-		}
-	}
-	return true
-}
-
 // GuestOwnershipChanged reports whether any inspected key changed identity or binding between the snapshot and the
 // current state, including a key that gained an owner or lost one. A write must not proceed on a stale decision.
 func GuestOwnershipChanged(snapshot, current []GuestOccupant) bool {
@@ -137,15 +126,4 @@ func GuestOwnershipChanged(snapshot, current []GuestOccupant) bool {
 		}
 	}
 	return false
-}
-
-// GuestCommit re-checks the snapshot and binds both keys through BindKeys only when ownership is unchanged. It returns
-// the cloned topics; the caller persists them and records the new binding through the existing thread-binding path.
-func GuestCommit(current *assistantwire.ChannelTopics, keys Keys, snapshot []GuestOccupant, newTopicID assistantwire.ChannelTopicID, now time.Time, ttl time.Duration) (*assistantwire.ChannelTopics, bool) {
-	resolved := ResolveRouteKeys(current, keys, now, ttl)
-	currentOccupants := GuestOccupants(current, resolved, now, ttl)
-	if GuestOwnershipChanged(snapshot, currentOccupants) {
-		return current, false
-	}
-	return BindKeys(current, resolved, newTopicID, now, ttl), true
 }
