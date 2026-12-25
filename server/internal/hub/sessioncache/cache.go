@@ -556,6 +556,20 @@ func (c *Cache) Len() int {
 	return len(c.entries)
 }
 
+// Tip returns the highest cached transcript sequence and history token for key, if cached.
+func (c *Cache) Tip(key Key) (seq int, history string, ok bool) {
+	if c == nil {
+		return 0, "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.entries[key]
+	if e == nil || e.history == "" {
+		return 0, "", false
+	}
+	return e.coveredTo, e.history, true
+}
+
 func (c *Cache) deleteLocked(k Key) {
 	if e, ok := c.entries[k]; ok {
 		c.total -= e.bytes
@@ -1407,8 +1421,11 @@ func serveStaleLocked(e *entry, q Query) (Page, bool) {
 	if p, ok := serveLocked(e, q); ok {
 		return p, true
 	}
-	if q.after || q.foldBackground || e.folded || e.foldBackground || !q.lazyImages && e.imagesLazy {
+	if q.foldBackground || e.folded || e.foldBackground || !q.lazyImages && e.imagesLazy {
 		return Page{}, false
+	}
+	if q.after {
+		return serveStaleAfterLocked(e, q)
 	}
 	if q.foldWork {
 		if q.beforeSeq > 0 {
@@ -1459,6 +1476,47 @@ func sliceTailItems(all []proto.Item, q Query) ([]proto.Item, bool) {
 		start--
 	}
 	return cloneItems(all[start:end]), start > 0
+}
+
+// serveStaleAfterLocked serves contiguous cached items after q.afterSeq when the node is
+// unavailable and the cached tail's end is not proven (!e.atEnd). It preserves strict
+// contiguity (coveredFrom <= afterSeq <= coveredTo) and live-projection watermarks, and
+// sets moreAfter=true so clients know newer items may still exist on the node.
+func serveStaleAfterLocked(e *entry, q Query) (Page, bool) {
+	n := q.afterSeq
+	if e.committedToSeq != nil {
+		if n <= *e.committedToSeq || e.rereadThrough != nil || unreplacedFrontier(e) < *e.committedToSeq {
+			return Page{}, false
+		}
+	}
+	if n < e.coveredFrom || n > e.coveredTo {
+		return Page{}, false
+	}
+	all := make([]proto.Item, 0, len(e.items))
+	for _, it := range e.items {
+		if it.Seq > n {
+			all = append(all, it)
+		}
+	}
+	truncated := false
+	if len(all) > maxAfterItems {
+		end := maxAfterItems
+		for end < len(all) && all[end].Seq == all[end-1].Seq {
+			end++
+		}
+		truncated = end < len(all)
+		all = all[:end]
+	}
+	to := max(e.coveredTo, n)
+	if truncated && len(all) > 0 {
+		to = all[len(all)-1].Seq
+	}
+	from := n
+	return Page{
+		items: all, tailBranches: cloneBranches(e.tailBranches), committedToSeq: cloneInt(e.committedToSeq),
+		hasMore: false, moreAfter: true,
+		span: Span{history: e.history, fromSeq: &from, toSeq: &to, clearFloorSeq: e.clear.ptr()},
+	}, true
 }
 
 // itemsAfter are the items an entry covering what follows from can hold of an after_seq page or a pushed frame. Either may

@@ -97,8 +97,9 @@ type Machine struct {
 	// session.unwatch calls per session (a 1-slot channel, so a wait for it can end with the caller's ctx), nodeWatch
 	// is what the last of them left (absent: not watched). A slot goes when no call holds or waits for it and the
 	// session is neither subscribed nor watched on the node (dropWatchSlot).
-	watchMu   map[string]*watchSlot
-	nodeWatch map[string]nodeWatchState
+	watchMu    map[string]*watchSlot
+	nodeWatch  map[string]nodeWatchState
+	watchRetry sessioncache.WatchRetry
 	// The web panels' open folders on this machine (fswatch.go): fswMu guards the fields below. One worker syncs the
 	// node at a time, with fswPending coalescing changes made while it is out; fswForce resends even an empty set on a
 	// new connection. fswSent says an empty set must still be sent (the node has a non-empty one, or a forced one
@@ -722,6 +723,35 @@ func (m *Machine) syncWatch(ctx context.Context, id string) {
 	}
 	defer unlock()
 	m.syncWatchLocked(ctx, id)
+}
+
+func (m *Machine) syncWatchWithRetry(ctx context.Context, id string) {
+	m.syncWatch(ctx, id)
+	m.mu.Lock()
+	retry, p := m.watchers[id] > 0 && m.nodeWatch[id] == nodeWatchUnknown, m.peer
+	m.mu.Unlock()
+	if !retry || !m.reachable() {
+		return
+	}
+	var done <-chan struct{}
+	if p != nil {
+		done = p.Done()
+	}
+	m.watchRetry.Schedule(id, done, func(rctx context.Context) bool {
+		m.syncWatch(rctx, id)
+		m.mu.Lock()
+		settled := m.watchers[id] == 0 || m.nodeWatch[id] == nodeWatching
+		m.mu.Unlock()
+		return settled || !m.reachable()
+	})
+}
+
+func (m *Machine) backlogTip(cache *sessioncache.Cache, key sessioncache.Key, sid string) sessioncache.BacklogTip {
+	row, _ := m.session(sid)
+	m.mu.Lock()
+	seq, hist := m.lastSeq[sid], m.lastHistory[sid]
+	m.mu.Unlock()
+	return sessioncache.BuildBacklogTip(cache, key, seq, hist, row.Status, row.State, row.Rev)
 }
 
 // syncWatchLocked is syncWatch with session id's watchLock held. It sends calls until the node was told what the

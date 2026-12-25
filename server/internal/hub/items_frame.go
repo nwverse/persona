@@ -3,6 +3,7 @@ package hub
 import (
 	"encoding/json"
 
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionlist"
 )
@@ -46,49 +47,13 @@ type itemsFrameOpts struct {
 }
 
 func buildItemsFrameMap(opts itemsFrameOpts, items []proto.Item, span itemSpan, includeHasMore, includeMoreAfter, includeBatchMore bool) map[string]any {
-	if items == nil {
-		items = []proto.Item{}
-	}
-	out := map[string]any{
-		"type": "items", "machine_id": opts.machineID, "session_id": opts.sessionID, "items": items,
-	}
-	if span.History != "" {
-		out["history"] = span.History
-	}
-	if span.FromSeq != nil {
-		out["from_seq"] = *span.FromSeq
-	}
-	if span.ToSeq != nil {
-		out["to_seq"] = *span.ToSeq
-	}
-	if span.ClearFloorSeq != nil {
-		out["clear_floor_seq"] = *span.ClearFloorSeq
-	}
-	if span.CommittedToSeq != nil {
-		out["committed_to_seq"] = *span.CommittedToSeq
-	}
-	if opts.backlog {
-		out["backlog"] = true
-	}
-	if opts.partial {
-		out["partial"] = true
-	}
-	if opts.fallback {
-		out["fallback"] = true
-	}
-	if opts.stale {
-		out["stale"] = true
-	}
-	if includeHasMore && opts.hasMore != nil {
-		out["has_more"] = *opts.hasMore
-	}
-	if includeMoreAfter && opts.moreAfter {
-		out["more_after"] = true
-	}
-	if includeBatchMore {
-		out["batch_more"] = true
-	}
-	return out
+	return sessioncache.BuildItemsFrameMap(sessioncache.ItemsFrameParams{
+		MachineID: opts.machineID, SessionID: opts.sessionID, Items: items,
+		Span: sessioncache.NewSpan(span.History, span.FromSeq, span.ToSeq, span.ClearFloorSeq), CommittedToSeq: span.CommittedToSeq,
+		Backlog: opts.backlog, Partial: opts.partial, Fallback: opts.fallback, Stale: opts.stale,
+		HasMore: opts.hasMore, MoreAfter: opts.moreAfter,
+		IncludeHasMore: includeHasMore, IncludeMoreAfter: includeMoreAfter, IncludeBatchMore: includeBatchMore,
+	})
 }
 
 func splitChunkSpan(orig itemSpan, chunk []proto.Item, first, last bool, prevTo int) itemSpan {
