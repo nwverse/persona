@@ -707,6 +707,11 @@ func (b *Bridge) prompts(ctx context.Context, waiting map[string]string, takes b
 			var next *orcaAsk
 			var withdraw string
 			b.mu.Lock()
+			// An in-flight ask goroutine may have just learned answersInOrca while read() was polling; never re-offer an
+			// answerable card after that.
+			if b.answers.inOrca {
+				takes = false
+			}
 			a := b.asks[key]
 			due := a == nil || !a.retryAt.IsZero() && !b.now().Before(a.retryAt)
 			if a != nil && a.toRead == takes { // who takes its answer was learned meanwhile: another card
