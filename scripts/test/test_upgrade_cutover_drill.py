@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
 import signal
 import stat
 import subprocess
@@ -32,6 +33,26 @@ class UpgradeCutoverDrillTest(unittest.TestCase):
         self.assertEqual(drill.parse_args(scenario + ["--from-bin", "previous"]).from_bin, Path("previous"))
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             drill.parse_args(scenario + ["--to-bin", "candidate"])
+
+    def test_the_hub_accepts_the_app_version_that_the_drill_states(self):
+        source = (drill.ROOT / "server/internal/proto/features_protocol.go").read_text()
+        floor = int(re.search(r"^\s*MinClientProtocol\s*=\s*(\d+)$", source, re.MULTILINE)[1])
+        self.assertGreaterEqual(drill.CLIENT_PROTOCOL, floor, "raise CLIENT_PROTOCOL with the floor")
+
+    def test_every_scenario_states_its_app_version(self):
+        for scenario in (*drill.SCENARIOS, "history", "client-compat"):
+            with self.subTest(scenario=scenario):
+                lab = drill.Lab.__new__(drill.Lab)
+                lab.scenario, lab.token, lab.url = scenario, "token", "http://127.0.0.1:1"
+                lab.root, lab.env = Path("/drill"), {}
+                with patch.object(drill.HTTP, "open", side_effect=lambda *_, **__: io.BytesIO(b"{}")) as sent:
+                    lab.api("/api/v1/health")
+                    lab.api("/api/v1/health", protocol=1)
+                stated = [call.args[0].get_header("X-persona-client-protocol") for call in sent.call_args_list]
+                self.assertEqual(stated, [str(drill.CLIENT_PROTOCOL), "1"])
+                with patch.object(lab, "spawn") as spawned, patch.object(drill, "wait"):
+                    lab.watch()
+                self.assertIn(f"client_protocol={drill.CLIENT_PROTOCOL}&", spawned.call_args.args[1][1])
 
     def test_bridge_notes_give_both_languages_the_rehearsed_command(self):
         notes = drill.bridge_notes("v1.2.3")

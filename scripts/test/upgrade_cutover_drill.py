@@ -49,6 +49,8 @@ POLICY = {"format": 1, "hub_from_generation": 3, "manager_from_generation": 3,
           "config": [{"path": "token", "warning": True}]}
 UPDATE = "/api/v1/hub/update"
 READ_SETTINGS = "/api/v1/read-settings"
+# What the drill says it speaks, as a current app does. The Hub refuses an app below proto.MinClientProtocol.
+CLIENT_PROTOCOL = 2
 PREVIOUS = "v0.16.0"
 INSTALL_COMMAND = 'curl -fsSL "$bridge/install.sh" | PERSONA_DL="$bridge" sh -s -- --hub'
 HISTORY = (PREVIOUS, "v0.17.0", "v0.18.0")
@@ -606,12 +608,11 @@ class Lab:
 
     def api(self, path, payload=None, *, method=None, protocol=None, expect=None, raw=False):
         data = None if payload is None else json.dumps(payload).encode()
-        headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json", "Accept-Language": "en"}
-        if self.scenario == "client-compat":
-            headers.update({"X-Persona-Client-Protocol": str(protocol or 2), "X-Persona-Min-Hub-Protocol": "1",
-                            "X-Persona-Client": "web/1"})
-            if path == "/api/v1/assistant":
-                headers["X-Persona-Manager"] = "assistant"
+        headers = {"Authorization": "Bearer " + self.token, "Content-Type": "application/json", "Accept-Language": "en",
+                   "X-Persona-Client-Protocol": str(protocol or CLIENT_PROTOCOL), "X-Persona-Min-Hub-Protocol": "1",
+                   "X-Persona-Client": "web/1"}
+        if self.scenario == "client-compat" and path == "/api/v1/assistant":
+            headers["X-Persona-Manager"] = "assistant"
         request = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
         try:
             timeout = 40 if self.scenario == "client-compat" else 12
@@ -1299,7 +1300,8 @@ class Lab:
         self.read_write()
 
     def watch(self):
-        self.spawn("ws", [self.root / "watch", self.url.replace("http:", "ws:") + "/api/v1/ws"],
+        query = urllib.parse.urlencode({"client_protocol": CLIENT_PROTOCOL, "min_hub_protocol": 1})
+        self.spawn("ws", [self.root / "watch", self.url.replace("http:", "ws:") + "/api/v1/ws?" + query],
                    dict(self.env, CUTOVER_DRILL_TOKEN=self.token))
         wait("WebSocket hello", lambda: {"type": "hello"} in self.events())
 
