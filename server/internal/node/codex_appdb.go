@@ -228,8 +228,6 @@ func cachedCodexArchivedInDB(home, thread string) bool {
 	return maps[0][thread] || maps[1][thread]
 }
 
-func codexDBTarget(db string) string { return sqlitecli.Target(db) }
-
 func fileStamp(path string) string { return codexdesktop.FileStamp(path) }
 
 // readCodexAppThreads reads the unarchived rows of ids (validID only: they are put in the query as they are), plus
@@ -373,10 +371,6 @@ func codexAppThreadOfIn(src codexSource, pass *codexListPass) (codexAppThread, b
 	return t, ok
 }
 
-func sameOrCompressedRolloutPath(existingPath, rawPath, home, canonical string) bool {
-	return appdb.SameOrCompressedRolloutPath(existingPath, rawPath, home, canonical)
-}
-
 // registerCodexAppThreads registers the chats the Codex App's sidebar lists, which rollouts misses when their rollout is
 // older than its two weeks or gone: with the rollout the App's database names while it exists (including .jsonl.zst
 // when Codex compressed a rollout whose SQLite row still points to .jsonl), else with none.
@@ -413,7 +407,7 @@ func (n *Node) registerCodexAppThreads(home string, pass *codexListPass) {
 		}
 		if cur, known := existing[t.ID]; known {
 			if cur.path == stripWinExtendedPath(cur.path) &&
-				(t.RolloutPath == "" || sameOrCompressedRolloutPath(cur.path, t.RolloutPath, home, canonical)) {
+				(t.RolloutPath == "" || appdb.SameOrCompressedRolloutPath(cur.path, t.RolloutPath, home, canonical)) {
 				continue
 			}
 		}

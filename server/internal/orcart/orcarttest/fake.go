@@ -155,6 +155,9 @@ func (f *Fake) onItsWay(method string) {
 	}
 }
 
+// Drop makes a handler answer nothing: the connection ends, as when Orca goes away with a call in its hands.
+type Drop struct{}
+
 // New starts a fake runtime in a fresh directory (TempDir).
 func New(t testing.TB) *Fake {
 	t.Helper()
@@ -280,6 +283,9 @@ func (f *Fake) serve(c net.Conn) {
 		}
 		if h != nil {
 			result = h(req.Params)
+		}
+		if _, ok := result.(Drop); ok {
+			return
 		}
 		if _, gone := result.(lost); gone {
 			return

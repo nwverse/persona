@@ -180,6 +180,17 @@ func (c *Component) AuthorizeOwnedScript(ctx context.Context, moduleID, ownerKey
 		CardID:     wireids.InteractionID(cardID),
 		ApprovedAt: decisionAt,
 	}
+	// Bind the event trigger to the authorization window. Tasks enabled before
+	// this source existed keep a zero EventsFrom, and an unchanged enabled
+	// state never runs SetOwnedTaskEnabled to arm it. Seed the boundary at the
+	// decision instant so the reapproval is effective immediately while older
+	// merges stay excluded. A boundary already present (normal enable period)
+	// is preserved. Copy the owner pointer to leave the prior snapshot intact.
+	if draft.Enabled && draft.Script.EventSource != "" && draft.Owner != nil && draft.Owner.EventsFrom.IsZero() {
+		owner := *draft.Owner
+		owner.EventsFrom = decisionAt
+		draft.Owner = &owner
+	}
 
 	sc, err = c.LockedSchedule(ctx)
 	if err != nil {

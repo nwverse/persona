@@ -408,9 +408,10 @@ export interface RegionAdoptionChange {
   /** Default checkbox selection: true only for non-overriding changes so user customizations stay protected. */
   defaultSelected: boolean;
   /**
-   * Recommended visibility written as a `set_visibility` override at the selected scope when a conflicting
-   * ancestor-scope override would mask the adopted baseline. The op stays on the selected scope so shared
-   * global/form-factor layers (and other clients inheriting them) are never modified.
+   * Recommended visibility written as a `set_visibility` override at the selected scope when the ancestor
+   * visibility remaining after clearing the selected-scope override still conflicts with the recommendation and
+   * would mask the adopted baseline. The op stays on the selected scope so shared global/form-factor layers (and
+   * other clients inheriting them) are never modified.
    */
   selectedScopeVisibility?: UIPlacementVisibility;
 }
@@ -789,8 +790,18 @@ export function planRegionGroupedAdopt(
       // at an ancestor (global or the shared form-factor scope) would persist the recommendation host and value in
       // a shared baseline, exposing the entry to compact/native clients that inherit that layer. An ancestor hide is
       // instead masked by a selected-scope visibility override, whose layer wins during combine.
+      //
+      // Base the mask on the ancestor record that actually remains after the selected-scope clear: the narrowest
+      // (highest-priority) ancestor visibility along the layer chain. A remaining ancestor value equal to the
+      // recommendation is inherited as-is, so writing the same value at the selected scope would only leave a durable
+      // override that suppresses later recommendation updates.
+      const survivingAncestorVisibility = overrideVisibilityRecords
+        .filter((record) => record.scope !== scope)
+        .at(-1)?.visibility;
       const hasAncestorVisibilityConflict =
-        visibilityConflict && overrideScopes.some((overrideScope) => overrideScope !== scope);
+        visibilityConflict &&
+        survivingAncestorVisibility !== undefined &&
+        survivingAncestorVisibility !== recEntry.visibility;
       if (visibilityConflict && overrideScopes.includes(scope)) {
         confirmations.push({ target: { region_id: regionId, id }, leaf: "visibility" });
       }

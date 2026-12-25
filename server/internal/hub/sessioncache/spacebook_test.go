@@ -8,6 +8,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,19 +23,26 @@ func in(id, space, name string) proto.Session {
 
 func with(s proto.Session, change func(*proto.Session)) proto.Session { change(&s); return s }
 
+// restarted is b in the next hub process.
+func restarted(t rapid.TB, b *SpaceBook) *SpaceBook {
+	raw, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := new(SpaceBook)
+	if err := json.Unmarshal(raw, next); err != nil {
+		t.Fatalf("does not read: %v: %s", err, raw)
+	}
+	return next
+}
+
 // listed takes lists in turn and gives what each of them said was renamed, as "old→new" ("" for a list that said nothing).
 // With restarts another hub process takes each of them.
 func listed(t *testing.T, restarts bool, lists ...[]proto.Session) []string {
 	b, out := new(SpaceBook), make([]string, len(lists))
 	for i, list := range lists {
 		if restarts {
-			raw, err := json.Marshal(b)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if b = new(SpaceBook); json.Unmarshal(raw, b) != nil {
-				t.Fatalf("does not read: %s", raw)
-			}
+			b = restarted(t, b)
 		}
 		var said []string
 		for _, r := range b.Take("studio", list, bookedAt.Add(time.Duration(i)*time.Minute)) {
@@ -180,15 +189,23 @@ func TestSpaceBookForgetsWhatIsGone(t *testing.T) {
 		early, late    int // what the last list says a little before the time is up, and after
 	}{
 		{"its session is back", []proto.Session{in("s1", "w1", "a"), k}, []proto.Session{k}, []proto.Session{in("s1", "w1", "b")}, 1, 0},
+		{"its computer has listed nothing", []proto.Session{in("s1", "w1", "a")}, nil, []proto.Session{in("s1", "w1", "b")}, 1, 0},
 		{"a host that says nothing has the name", []proto.Session{in("s1", "w1", "a"), other}, []proto.Session{in("s1", "w1", "a")}, []proto.Session{in("s1", "w1", "b")}, 0, 1},
 	} {
 		for want, after := range map[*int]time.Duration{&c.early: placeMemory - time.Hour, &c.late: placeMemory + time.Hour} {
-			var b SpaceBook
-			b.Take("studio", c.was, bookedAt)
-			b.Take("studio", c.left, bookedAt)
-			b.Take("studio", append(slices.Clone(c.left), in("s4", "w4", "z")), bookedAt.Add(after))
-			if got := b.Take("studio", c.now, bookedAt.Add(after)); len(got) != *want {
-				t.Errorf("%s, %v later: %v, want %d", c.name, after, got, *want)
+			for i := range 4 { // with another list by then, or this one is the first that says something new; with a restart, or without
+				b, between, restart := new(SpaceBook), i&1 == 0, i&2 == 0
+				b.Take("studio", c.was, bookedAt)
+				if restart {
+					b = restarted(t, b)
+				}
+				b.Take("studio", c.left, bookedAt)
+				if between {
+					b.Take("studio", append(slices.Clone(c.left), in("s4", "w4", "z")), bookedAt.Add(after))
+				}
+				if got := b.Take("studio", c.now, bookedAt.Add(after)); len(got) != *want {
+					t.Errorf("%s, %v later, a list between %v, a restart %v: %v, want %d", c.name, after, between, restart, got, *want)
+				}
 			}
 		}
 	}
