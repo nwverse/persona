@@ -133,5 +133,14 @@
   "inspector_inj_forward": "転送履歴",
   "inspector_inj_extension_event": "拡張イベント",
   "inspector_tool_input": "入力",
-  "inspector_tool_output": "出力"
+  "inspector_tool_output": "出力",
+  "compact_window_label": "コンテキストウィンドウ",
+  "compact_window_global": "グローバル",
+  "compact_window_global_title": "グローバル設定に従う（{value}）",
+  "compact_window_launcher_default": "ランチャー既定",
+  "compact_window_custom": "カスタム（{tokens}）",
+  "compact_window_use_global": "すべてのチャットに適用",
+  "compact_window_hint": "このチャットのみに適用され、次の待機中メッセージまたは再起動時に反映されます。",
+  "compact_window_global_saved": "すべてのチャットのコンテキストウィンドウを更新しました。",
+  "compact_window_save_failed": "コンテキストウィンドウを更新できませんでした: {error}"
 }

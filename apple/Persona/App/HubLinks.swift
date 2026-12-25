@@ -57,7 +57,7 @@ final class HubLink: Identifiable {
     static func placementReader(for placementScope: AppleUIPlacementScope) -> UIPlacementReader {
         UIPlacementReader(
             scope: placementScope, region: ConversationHeaderPlacement.region,
-            additionalRegions: [MessageProcessBlock.registration(on: placementScope), ConversationChromePlacement.region]
+            additionalRegions: [MessageProcessBlock.registration(on: placementScope)]
                 + (placementScope == .mac ? [] : [MessageFooterPlacement.region, ComposerActionPlacement.region, AgyAccountsPlacement.region])
                 + (placementScope == .iPhone ? [PhoneTabPlacement.region] : [])
                 + SecondaryPlacementRegion.registrations(on: placementScope)
@@ -90,10 +90,6 @@ final class HubLink: Identifiable {
     /// Region-narrow shell placement views so each SwiftUI host observes only the region it draws (P5).
     var headerShellPlacements: AppleShellPlacements {
         AppleShellPlacements(scope: Self.placementScope, header: uiPlacementProjection)
-    }
-
-    var chromeShellPlacements: AppleShellPlacements {
-        AppleShellPlacements(scope: Self.placementScope, chrome: uiPlacementProjection(in: ConversationChromePlacement.region.id))
     }
 
     var messageShellPlacements: AppleShellPlacements {

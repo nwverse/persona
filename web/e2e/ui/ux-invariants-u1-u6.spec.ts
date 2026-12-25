@@ -19,13 +19,39 @@ import {
   test as hubTest,
 } from "./fixtures/mock-hub";
 import {
+  activeFocus,
   collectGeometryViolations,
   expectActiveFocusValid,
   expectEscapeRestoresFocus,
   expectFocusContained,
   expectLayoutInvariants,
+  expectTabCycle,
   expectTabReaches,
 } from "./helpers/layout-focus-invariants";
+import { WEB_UI_PLACEMENT_REGISTRY } from "../../src/lib/ui-placements-registry";
+
+const DECLARED_PLACEMENT_IDS = (() => {
+  const ids = new Set<string>();
+  for (const region of Object.values(WEB_UI_PLACEMENT_REGISTRY).flat()) {
+    const entries = [
+      ...("entries" in region && region.entries ? region.entries : []),
+      ...("pendingEntries" in region && region.pendingEntries ? region.pendingEntries : []),
+    ];
+    for (const entry of entries) ids.add(typeof entry === "string" ? entry : entry.id);
+  }
+  return ids;
+})();
+
+/** Every placement attribute rendered on the page must be declared by the Web placement registry (U6). */
+async function expectRenderedPlacementsDeclared(page: Page): Promise<string[]> {
+  const rendered = await page.locator("[data-ui-placement]").evaluateAll((els) =>
+    els.map((el) => el.getAttribute("data-ui-placement") ?? "").filter((id) => id.startsWith("core/") || id.startsWith("module/")),
+  );
+  expect(rendered.length, "rendered placement attributes on the page").toBeGreaterThan(0);
+  const unique = [...new Set(rendered)].sort();
+  expect(unique.filter((id) => !DECLARED_PLACEMENT_IDS.has(id)), "rendered placement IDs declared in WEB_UI_PLACEMENT_REGISTRY").toEqual([]);
+  return unique;
+}
 
 const readText = (file: URL): string => readFileSync(file, "utf8");
 const readJson = <T = Record<string, unknown>>(file: URL): T => JSON.parse(readText(file)) as T;
@@ -851,6 +877,7 @@ test("U6 desktop: default-hidden placements stay absent and the shell passes dec
   for (const shown of ["core/navigation.search-chats", "core/navigation.open-split", "core/navigation.conversation-display", "core/navigation.conversation-create"]) {
     await expect(page.locator(`[data-ui-placement="${shown}"]`), `${shown} pinned by default`).toHaveCount(1);
   }
+  await expectRenderedPlacementsDeclared(page);
   await expectLayoutInvariants(page, { minControls: 8 });
   await expectLayoutInvariants(page, {
     root: "[data-app-shell] > main header",
@@ -869,7 +896,9 @@ test("U6 desktop: default-hidden placements stay absent and the shell passes dec
   await expectLayoutInvariants(page, {
     root: "[data-sidebar-root]",
     overflowContainers: ["[data-sidebar-root]"],
+    overlapContainers: ["[data-sidebar-root]"],
     minControls: 8,
+    minOverlapPairs: 8,
   });
   // Tab and Shift+Tab reach the primary header controls with valid :focus-visible state.
   await expectTabReaches(page, [
@@ -908,6 +937,7 @@ test("U6 mobile: default-hidden placements stay absent and header, composer and 
   for (const hidden of ["core/navigation.fullscreen", "core/navigation.conversation-row-machine", "core/navigation.conversation-create-direction"]) {
     await expect(page.locator(`[data-ui-placement="${hidden}"]`), `${hidden} default hidden on mobile`).toHaveCount(0);
   }
+  await expectRenderedPlacementsDeclared(page);
   await expectLayoutInvariants(page, { minControls: 6 });
   await expectLayoutInvariants(page, {
     root: "[data-app-shell] > main header",
@@ -927,6 +957,7 @@ test("U6 mobile: default-hidden placements stay absent and header, composer and 
   await toggle.click();
   const drawer = page.locator('[data-sidebar-column][role="dialog"][aria-modal="true"]');
   await expect(drawer).toBeVisible();
+  await settleAnimations(drawer);
   await expect(main).toHaveJSProperty("inert", true);
   await expectLayoutInvariants(page, {
     root: '[data-sidebar-column][role="dialog"]',
@@ -939,10 +970,194 @@ test("U6 mobile: default-hidden placements stay absent and header, composer and 
   for (const hidden of ["core/navigation.fullscreen", "core/navigation.conversation-row-machine", "core/navigation.conversation-create-direction"]) {
     await expect(drawer.locator(`[data-ui-placement="${hidden}"]`), `${hidden} default hidden in mobile drawer`).toHaveCount(0);
   }
+  await expectRenderedPlacementsDeclared(page);
   await expectActiveFocusValid(page, { scope: '[data-sidebar-column][role="dialog"]' });
   await expectFocusContained(page, { scope: '[data-sidebar-column][role="dialog"]', steps: 10, directions: ["forward"], minDistinct: 3 });
   await expectEscapeRestoresFocus(page, { overlay: drawer, trigger: toggle });
   await expect(main).toHaveJSProperty("inert", false);
+});
+
+// -- D5: multi-viewport geometry, focus cycles, Escape restoration and honest pins --
+
+const APPROVAL_CARD = {
+  id: "ix_d5_approval",
+  machine_id: MACHINE.id,
+  session_id: AGENT_ID,
+  kind: "permission",
+  agent: "claude",
+  tool_name: "Bash",
+  tool_input: { command: "npm test", description: "Run tests" },
+  delegate: { reason: "Owner must approve", recommend: "Allow" },
+  created_at: AT,
+};
+
+const approvalApi = ({ path }: { path: string }) =>
+  path === "/interactions" ? { body: { interactions: [APPROVAL_CARD] } } : undefined;
+
+test("D5 desktop deep-link geometry: the Agent session route passes overlap, clipping and overflow checks", async ({ openApp, page }) => {
+  await openApp({ viewport: { width: 1440, height: 900 }, path: `/s/${MACHINE.id}/${AGENT_ID}` });
+  await page.getByText("Split panel active.", { exact: false }).first().waitFor({ state: "visible" });
+  await expectLayoutInvariants(page, { minControls: 8 });
+  await expectLayoutInvariants(page, {
+    root: "[data-app-shell] > main header",
+    overflowContainers: ["[data-app-shell] > main header"],
+    overlapContainers: ["[data-app-shell] > main header"],
+    minControls: 4,
+    minOverlapPairs: 4,
+  });
+  await expectLayoutInvariants(page, {
+    root: "[data-chat-dock]",
+    overflowContainers: ["[data-chat-dock]"],
+    overlapContainers: ["[data-chat-dock]"],
+    minControls: 4,
+    minOverlapPairs: 4,
+  });
+  await expectLayoutInvariants(page, {
+    root: "[data-sidebar-root]",
+    overflowContainers: ["[data-sidebar-root]"],
+    overlapContainers: ["[data-sidebar-root]"],
+    minControls: 8,
+    minOverlapPairs: 8,
+  });
+});
+
+test("D5 mobile deep-link geometry: the Agent session route and sidebar drawer pass overlap, clipping and overflow checks", async ({ openApp, page }) => {
+  await openApp({ viewport: { width: 390, height: 844 }, path: `/s/${MACHINE.id}/${AGENT_ID}` });
+  await page.getByText("Split panel active.", { exact: false }).first().waitFor({ state: "visible" });
+  await expectLayoutInvariants(page, { minControls: 6 });
+  await expectLayoutInvariants(page, {
+    root: "[data-app-shell] > main header",
+    overflowContainers: ["[data-app-shell] > main header"],
+    overlapContainers: ["[data-app-shell] > main header"],
+    minControls: 2,
+  });
+  await expectLayoutInvariants(page, {
+    root: "[data-chat-dock]",
+    overflowContainers: ["[data-chat-dock]"],
+    overlapContainers: ["[data-chat-dock]"],
+    minControls: 2,
+  });
+  const main = page.locator("[data-app-shell] > main").first();
+  const toggle = main.locator("header").first().getByRole("button", { name: /^Sidebar/ }).first();
+  await toggle.click();
+  const drawer = page.locator('[data-sidebar-column][role="dialog"][aria-modal="true"]');
+  await expect(drawer).toBeVisible();
+  await settleAnimations(drawer);
+  await expectLayoutInvariants(page, {
+    root: '[data-sidebar-column][role="dialog"]',
+    overflowContainers: ['[data-sidebar-column][role="dialog"]'],
+    overlapContainers: ["[data-sidebar-root]"],
+    minControls: 6,
+    minOverlapPairs: 4,
+  });
+  await page.keyboard.press("Escape");
+  await expect(drawer).toBeHidden();
+  await expectLayoutInvariants(page, { minControls: 6 });
+});
+
+test("D5 desktop focus: the search modal cycles Tab and Shift+Tab with visible focus rings and restores focus on Escape", async ({ openApp, page }) => {
+  await openApp({ viewport: { width: 1440, height: 900 } });
+  const search = page.locator('button[aria-label="Search chats"]').first();
+  await search.click();
+  const dialog = page.getByRole("dialog", { name: "Search sessions" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Saved searches" })).toBeEnabled();
+  await settleAnimations(dialog);
+  const cycle = await expectTabCycle(page, { scope: '[role="dialog"]', minControls: 3 });
+  expect(cycle.count, "search modal visible focusables").toBeGreaterThanOrEqual(3);
+  expect(cycle.labels.length, "search modal focus labels").toBe(cycle.count);
+  await expectEscapeRestoresFocus(page, { overlay: dialog, trigger: search });
+});
+
+test("D5 desktop approval surface: approval controls are keyboard reachable with focus rings, and Escape closes the panel back to its trigger", async ({ openApp, page }) => {
+  await openApp({ viewport: { width: 1440, height: 900 }, api: approvalApi });
+  await openSplitPanelAgent(page);
+  const panel = page.locator("aside[data-side-panel]");
+  await expect(panel).toBeVisible();
+  await settleAnimations(panel);
+  await expect(panel.locator("[data-pending-card]")).toHaveCount(1);
+  await expect(panel.locator("[data-pending-card]").getByRole("button", { name: "Allow", exact: true })).toBeVisible();
+  // The desktop split panel is a non-modal pane beside the conversation: Tab reaches its approval controls with a
+  // visible focus ring, and may continue past its last control into the page.
+  await expectTabReaches(page, ["aside[data-side-panel] [data-pending-card] button"], {
+    startSelector: "aside[data-side-panel] [data-pending-card] button",
+    steps: 24,
+    requireFocusRing: true,
+  });
+  await panel.locator("[data-pending-card]").getByRole("button", { name: "Always allow", exact: true }).focus();
+  await page.keyboard.press("Tab");
+  const ring = await activeFocus(page, { root: "aside[data-side-panel]" });
+  expect(ring.label, "keyboard focus lands on Allow").toBe("Allow");
+  expect(ring.focusVisible, "keyboard-focused Allow has :focus-visible").toBe(true);
+  expect(ring.focusRing, `Allow shows a focus ring (outline=${ring.outline}, box-shadow=${ring.boxShadow})`).toBe(true);
+  // Escape on the panel header (outside the card's own Escape handling) closes the panel and restores the agent row.
+  const trigger = page.locator(`[data-running-agent="${MACHINE.id}/${AGENT_ID}"]`);
+  await panel.getByRole("button", { name: "Close panel" }).focus();
+  await expectEscapeRestoresFocus(page, { overlay: panel, trigger });
+});
+
+test("D5 mobile drawer focus: the sidebar drawer cycles Tab and Shift+Tab with visible focus rings and restores focus on Escape", async ({ openApp, page }) => {
+  await openApp({ viewport: { width: 390, height: 844 } });
+  const main = page.locator("[data-app-shell] > main").first();
+  const toggle = main.locator("header").first().getByRole("button", { name: /^Sidebar/ }).first();
+  await toggle.click();
+  const drawer = page.locator('[data-sidebar-column][role="dialog"][aria-modal="true"]');
+  await expect(drawer).toBeVisible();
+  await settleAnimations(drawer);
+  await expect(main).toHaveJSProperty("inert", true);
+  const cycle = await expectTabCycle(page, { scope: '[data-sidebar-column][role="dialog"]', minControls: 3 });
+  expect(cycle.count, "mobile drawer visible focusables").toBeGreaterThanOrEqual(3);
+  await expectEscapeRestoresFocus(page, { overlay: drawer, trigger: toggle });
+  await expect(main).toHaveJSProperty("inert", false);
+});
+
+test("D5 mobile approval surface: Escape on the panel closes it and restores focus to the agent row", async ({ openApp, page }) => {
+  await openApp({ viewport: { width: 390, height: 844 }, api: approvalApi });
+  await openSplitPanelAgent(page);
+  const panel = page.locator("aside[data-side-panel]");
+  await expect(panel).toBeVisible();
+  await settleAnimations(panel);
+  await expect(panel.locator("[data-pending-card]")).toHaveCount(1);
+  const trigger = page.locator(`[data-running-agent="${MACHINE.id}/${AGENT_ID}"]`);
+  await panel.getByRole("button", { name: "Close panel" }).focus();
+  await expectEscapeRestoresFocus(page, { overlay: panel, trigger });
+});
+
+test("D5 pinned defect: mobile approval side panel leaves keyboard focus untrapped behind the fixed overlay", async ({ openApp, page }) => {
+  // Pre-existing production defect pinned as a repro test (docs/review/ux-invariants.md U6 layout/focus rules):
+  // web/src/views/shell/overlays/SidePanel.tsx:387-401 renders the narrow side panel as a fixed full-screen <aside>
+  // with tabIndex={-1} and Escape handling only; it has no role="dialog"/aria-modal and no Tab trap. It is mounted by
+  // SidePanelHost (web/src/App.tsx:158-170, which renders <SidePanel /> at line 166), while main and sidebar stay
+  // interactive. Tabbing past the panel's last control lands on the background page. This pin asserts the observed
+  // defect and fails closed once the panel becomes a modal trap.
+  await openApp({ viewport: { width: 390, height: 844 }, api: approvalApi });
+  await openSplitPanelAgent(page);
+  const panel = page.locator("aside[data-side-panel]");
+  await expect(panel).toBeVisible();
+  await settleAnimations(panel);
+  expect(await panel.getAttribute("role"), "pinned: fixed overlay lacks role=dialog").toBeNull();
+  expect(await panel.getAttribute("aria-modal"), "pinned: fixed overlay lacks aria-modal").toBeNull();
+  const mainInert = await page.locator("[data-app-shell] > main").first().evaluate((el) => (el as HTMLElement).inert);
+  expect(mainInert, "pinned: main stays interactive behind the fixed overlay").toBe(false);
+  await panel.locator("button").first().focus();
+  let escaped: string | null = null;
+  for (let step = 0; step < 32; step++) {
+    await page.keyboard.press("Tab");
+    const active = await page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      const aside = document.querySelector("aside[data-side-panel]");
+      return {
+        inPanel: Boolean(el && aside && aside.contains(el)),
+        tag: el?.tagName ?? "",
+        label: (el?.getAttribute("aria-label") || el?.textContent || "").trim().replace(/\s+/g, " ").slice(0, 40),
+      };
+    });
+    if (!active.inPanel) {
+      escaped = `${active.tag}:${active.label}`;
+      break;
+    }
+  }
+  expect(escaped, "pinned: keyboard focus currently escapes the fixed approval panel to the page behind").not.toBeNull();
 });
 
 // ── R4: main-thread work stays bounded with chat size ─────────────────────────────────────────────────────────

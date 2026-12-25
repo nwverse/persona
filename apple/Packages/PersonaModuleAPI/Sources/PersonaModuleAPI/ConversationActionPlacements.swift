@@ -134,23 +134,3 @@ public enum AgyAccountsPlacement: String, CaseIterable, Sendable {
         projection?.visibility(of: id) != .hidden
     }
 }
-
-/// Optional conversation chrome banners registered by the Apple hosts (`core/conversation.chrome`).
-///
-/// The prompt-cache expiry notice defaults hidden so idle Agent chats stay quiet until explicitly pinned.
-public enum ConversationChromePlacement: String, CaseIterable, Sendable {
-    case promptCacheNotice = "core/conversation.prompt-cache-notice"
-
-    public var id: UIPlacementID { UIPlacementID(rawValue) }
-    public var defaultVisibility: UIPlacementVisibility { .hidden }
-
-    public static let region = UIPlacementRegion(
-        id: UIPlacementRegionID("core/conversation.chrome"),
-        entries: Set(allCases.map(\.id))
-    )
-
-    /// Whether the banner is shown: default hidden, visible only when explicitly projected as `.pinned`.
-    public func shows(in projection: UIPlacementProjection?) -> Bool {
-        projection?.visibility(of: id) == .pinned
-    }
-}

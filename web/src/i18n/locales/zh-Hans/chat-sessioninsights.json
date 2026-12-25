@@ -133,5 +133,14 @@
   "inspector_inj_forward": "转发记录",
   "inspector_inj_extension_event": "扩展事件",
   "inspector_tool_input": "输入参数",
-  "inspector_tool_output": "返回结果"
+  "inspector_tool_output": "返回结果",
+  "compact_window_label": "上下文窗口",
+  "compact_window_global": "跟随全局",
+  "compact_window_global_title": "跟随全局设置（{value}）",
+  "compact_window_launcher_default": "启动器默认",
+  "compact_window_custom": "自定义（{tokens}）",
+  "compact_window_use_global": "应用到所有对话",
+  "compact_window_hint": "仅对当前对话生效，将在下次空闲消息或重启时应用。",
+  "compact_window_global_saved": "已更新所有对话的上下文窗口设置。",
+  "compact_window_save_failed": "无法更新上下文窗口：{error}"
 }

@@ -7992,7 +7992,7 @@ struct Composer: View, Equatable {
     private var glowsWhileReplying: Bool { glowEnabled && shellChat && status == .working }
     /// After /clear the pane runs a new session: the page follows it.
     var onCleared: ((SessionKey) -> Void)? = nil
-    /// Continue in a New Chat opened another Agent (`PromptCacheNote`, #18249): the page follows it.
+    /// Auto-resume or another composer action sent into a different target session: the page follows it.
     var onOpenSession: ((SessionKey) -> Void)? = nil
     /// The box got or lost the keyboard.
     var onFocus: ((Bool) -> Void)? = nil
@@ -8763,22 +8763,6 @@ struct Composer: View, Equatable {
                 UltracodeLostNote(key: key, session: s)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            // An idle Agent whose prompt cache has most likely expired, with a large context (#18249): what the next
-            // message costs, and the cheaper ways on. Never the assistant's conversations (their cache is kept warm).
-            // Governed by `core/conversation.chrome` -> `core/conversation.prompt-cache-notice` (default hidden;
-            // shown only when explicitly pinned).
-            if let s = session, let cache = s.promptCache, s.assistant != true, !status.isActive, s.canSend,
-               s.archived != true, s.isSubagent != true,
-               PromptCacheNote.isAllowed(by: model.link(key.group)?.chromeShellPlacements.chrome) {
-                PromptCacheNote(key: key, cache: cache, modelID: s.model,
-                                compact: { model.sendNow(key, text: "/compact") },
-                                opened: { next in onOpenSession?(next) },
-                                catalog: { ids in
-                                    guard let api = model.api(key.group) else { throw CancellationError() }
-                                    return try await api.catalogPrices(ids)
-                                })
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
             // After an upstream refusal the session runs on a fallback model (#4489): which, and the way back.
             if showsAgyQuota, let s = session {
                 AgyQuotaNotice(key: key, session: s,
@@ -9020,8 +9004,8 @@ struct Composer: View, Equatable {
                                    if let gate { gate.action(); Task { @MainActor in text = t }; return } // the draft stays
                                    if held.busy { return holdForUploads(restoring: t) }
                                    Task {
-                                       let accepted = await sendText(t)
-                                       if !accepted, text.isEmpty { text = t }
+                                       let accepted = await sendText(t, draftClearedByBar: true)
+                                       if !accepted, model.restoreUnsentDraft(t, for: key) { selection = nil }
                                    }
                                })
             } else {
@@ -9342,7 +9326,10 @@ struct Composer: View, Equatable {
             Task { await runMainClear() }
             return
         }
-        if let gate { gate.action() } else { Task { await sendText(text) } }
+        if let gate { gate.action() } else {
+            let raw = text
+            Task { await sendText(raw) }
+        }
     }
 
     private func clearSentDraft(ifMatching raw: String) {
@@ -9352,12 +9339,12 @@ struct Composer: View, Equatable {
     }
 
     @discardableResult
-    private func sendText(_ raw: String) async -> Bool {
+    private func sendText(_ raw: String, draftClearedByBar: Bool = false) async -> Bool {
         if startDirectionClear(raw) { return true }
         // `/permissions` typed and sent opens the mode list, as picking it does; nothing goes to the agent (#6513). With
         // anything attached it is a message (#7996 review).
         if SessionModes.opensPermissions(raw, offered: canPickPermissions, attached: hasAttachments) {
-            clearSentDraft(ifMatching: raw)
+            if !draftClearedByBar { clearSentDraft(ifMatching: raw) }
             showPermissions = true
             return true
         }
@@ -9370,7 +9357,7 @@ struct Composer: View, Equatable {
             selection = nil
             text = ""
             let ok = await model.clearMainContext()
-            if !ok { text = restoring }
+            if !ok, model.restoreUnsentDraft(restoring, for: key) { selection = nil }
             return ok
         }
         #if os(iOS)
@@ -9379,10 +9366,12 @@ struct Composer: View, Equatable {
         guard model.allowSend(key) else { return false }
         #endif
         if held.busy { holdForUploads(); return false }
+        let snapshot = model.captureComposerSendSnapshot(for: key, rawText: raw, draftClearedBeforeSend: draftClearedByBar)
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let ctx = model.composerContexts[key] ?? []
-        let comments = model.composerComments[key] ?? []
-        let files = held.ready
+        let ctx = snapshot.contexts
+        let comments = snapshot.comments
+        let files = snapshot.attachedFiles
+        let images = snapshot.images
         guard !t.isEmpty || !images.isEmpty || !files.isEmpty || !ctx.isEmpty || !comments.isEmpty else { return false }
         // Picked page excerpts ride along as <persona-context> tags before what was typed, comments as `> ` blocks
         // after them (the web's order), videos and files as <persona-file> after the text, which stays as typed (#8361).
@@ -9415,33 +9404,27 @@ struct Composer: View, Equatable {
         // Routed to a task ("Tell “xx”"): straight to its agent, not to Persona (docs/assistant/unified-entry.md「Routing」).
         // Not with videos: they are on this conversation's machine, the task's agent may be on another.
         if model.session(key)?.canSend == true, images.isEmpty, files.isEmpty, key.group == (model.hub?.group ?? ""), TasksStore.shared.sendRouted(key.sessionID, text: message) {
-            clearSentDraft(ifMatching: raw)
-            model.composerContexts[key] = nil
-            model.composerComments[key] = nil
+            if model.consumeSentComposerSnapshot(snapshot, for: key) { selection = nil }
             return true
         }
         // On screen at once; the request runs in the background (a failure turns the bubble into "Resend").
         // For an eligible stopped Agent on iOS, transparently resume it first and preserve the draft on failure (#40706).
         #if os(iOS)
         let targetKey: SessionKey
-        switch await model.sendWithAutoResumeIfNeeded(key, text: message, images: images.map(\.1), isOwnerComposer: true) {
+        switch await model.sendWithAutoResumeIfNeeded(key, text: message, images: snapshot.imagePayloads, isOwnerComposer: true) {
         case .sent(let destination):
             targetKey = destination
         case .resumeInFlight, .failed:
             return false
         }
         #else
-        guard model.sendNow(key, text: message, images: images.map(\.1), isOwnerComposer: true) else { return false }
+        guard model.sendNow(key, text: message, images: snapshot.imagePayloads, isOwnerComposer: true) else { return false }
         let targetKey = key
         #endif
-        clearSentDraft(ifMatching: raw)
+        if model.consumeSentComposerSnapshot(snapshot, for: key) { selection = nil }
         #if os(iOS)
         if text.isEmpty, key == model.assistantMain { replySpeechContext?.sentDraft() }
         #endif
-        images = []
-        held.sentFiles()
-        model.composerContexts[key] = nil
-        model.composerComments[key] = nil
         if targetKey != key { onOpenSession?(targetKey) }
         return true
     }
@@ -9450,7 +9433,7 @@ struct Composer: View, Equatable {
     /// prompt bar clears it right after asking to send).
     private func holdForUploads(restoring raw: String? = nil) {
         model.toast = Toast(held.waitNote)
-        if let raw, text.isEmpty { Task { text = raw } }
+        if let raw { Task { if model.restoreUnsentDraft(raw, for: key) { selection = nil } } }
     }
 
 

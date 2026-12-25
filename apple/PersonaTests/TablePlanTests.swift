@@ -174,6 +174,37 @@ struct TablePlanTests {
         #expect(rows == [["#", "事项", "裁定"], ["1", "小组件", "见 文档 和 a|b"]])
     }
 
+    /// Valid GFM tables without outer pipes parse all columns and measure non-empty column widths instead of
+    /// collapsing to zero columns.
+    @Test func rowsAndMeasureSupportPipeLessGFMTables() {
+        let pipeLess = "Component | Owner | Status\n--- | :-: | ---:\nParser | Core | Ready\nPlanner | Layout | `a\\|b`"
+        #expect(MarkdownTableText.rows(pipeLess) == [
+            ["Component", "Owner", "Status"],
+            ["Parser", "Core", "Ready"],
+            ["Planner", "Layout", "a|b"],
+        ])
+        let measured = MarkdownTableText.measure(pipeLess, fontSize: 15)
+        #expect(measured.natural.count == 3)
+        #expect(measured.minimum.count == 3)
+        #expect(measured.alignments == [.leading, .center, .trailing])
+        #expect(measured.natural.allSatisfy { $0 > 0 })
+
+        // Mixed outer pipes (leading-only, trailing-only, and trailing empty cell).
+        #expect(MarkdownTableText.rows("| a | b\n| --- | ---\n| 1 | 2") == [["a", "b"], ["1", "2"]])
+        #expect(MarkdownTableText.rows("a | b |\n--- | --- |\n1 | 2 |") == [["a", "b"], ["1", "2"]])
+        #expect(MarkdownTableText.rows("| a | b |\n| --- | --- |\n| 1 | |") == [["a", "b"], ["1", ""]])
+    }
+
+    /// An empty column plan (0 columns) never produces a 1 pt clamped width equal to `chrome(columns: 0)`.
+    @Test func emptyPlanNeverClampsToOnePoint() {
+        let empty = TablePlan(minimum: [], maximum: [], scrolls: false)
+        #expect(FittedTable.fittedWidth(for: empty, chrome: TablePlan.chrome(columns: 0)) == nil)
+        let scrolling = TablePlan(minimum: [120, 120], maximum: [120, 120], scrolls: true)
+        #expect(FittedTable.fittedWidth(for: scrolling, chrome: TablePlan.chrome(columns: 2)) == nil)
+        let fitting = TablePlan(minimum: [80, 120], maximum: [80, 120], scrolls: false)
+        #expect(FittedTable.fittedWidth(for: fitting, chrome: TablePlan.chrome(columns: 2)) == 200 + TablePlan.chrome(columns: 2))
+    }
+
     /// Each column's alignment from the delimiter row, as GFM reads it (#3863): `--:` trailing, `:-:` centered, `:--`
     /// and `---` leading.
     @Test func alignmentsOfTheDelimiterRow() {

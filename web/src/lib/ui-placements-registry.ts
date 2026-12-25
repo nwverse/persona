@@ -141,7 +141,6 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/conversation.pinned-anchor-bar",
       "core/conversation.goal-bar",
       "core/conversation.running-status-bar",
-      "core/conversation.prompt-cache-notice",
       "core/conversation.queue-strip",
     ),
     {
@@ -155,6 +154,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/conversation.rewind", "core/conversation.rewind-turn"),
       migratedHosts: ["web/src/views/chat/RewindHere.tsx"],
+    },
+    {
+      ...items(
+        "core/conversation.compact-window",
+        "core/conversation.compact-window-override",
+        "core/conversation.compact-window-apply-global",
+      ),
+      migratedHosts: ["web/src/views/chat/SessionInsightsPopover.tsx"],
     },
     {
       ...items(
@@ -768,7 +775,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ],
     },
     {
-      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr"),
+      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr",
+        "module/task-workspace/direction-okr-collection"),
       migratedHosts: ["web/src/modules/task-workspace/direction-okr/DirectionOkrSlot.tsx"],
     },
     surface("core/tasks.board-content"),

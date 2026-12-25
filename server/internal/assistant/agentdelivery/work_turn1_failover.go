@@ -139,6 +139,9 @@ func BuildWorkTurn1AgentStartParams(
 			params["permission_mode"] = mode
 		}
 	}
+	if prev.BoundaryConstraints.Active() {
+		params[proto.ParamBoundaryConstraints] = prev.BoundaryConstraints.Clone()
+	}
 	return params
 }
 

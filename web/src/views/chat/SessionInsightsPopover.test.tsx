@@ -394,7 +394,10 @@ describe("ContextMeter + lazy SessionInsightsPopover", () => {
 
     mocks.toast.mockReset();
     mocks.features = [COMPACT_FEATURE];
-    mocks.api.mockRejectedValueOnce(new Error("busy"));
+    mocks.api.mockImplementation(async (url: string) => {
+      if (String(url).endsWith("/compact")) throw new Error("busy");
+      return {};
+    });
     await mount(
       <SessionInsightsPopover anchor={anchor} session={{ ...baseSession, assistant: true }} assistant onClose={onClose} />,
     );

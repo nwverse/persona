@@ -872,7 +872,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 						input["env"] = env
 					}
 				}
-				if err := n.applyAgySessionParams(ctx, h, p.SessionID, launcher, input, enforceRO, !n.runtimeAssistant(p.SessionID)); err != nil {
+				if err := n.applyAgySessionParams(runtimeextras.WithAgyMigrateAuthMode(ctx, params), h, p.SessionID, launcher, input, enforceRO, !n.runtimeAssistant(p.SessionID)); err != nil {
 					return err
 				}
 				if h.agent() == cursorAgent && n.state != nil {

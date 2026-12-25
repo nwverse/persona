@@ -2,7 +2,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { clearFeedCache, FEED_CACHE_MAX_BYTES, feedCacheRunner, feedCacheScope, readFeedCache, readMemoryPage, writeFeedCache, writeMemoryPage, type FeedCache } from "../../lib/feed-cache";
+import { clearFeedCache, clearMemoryPages, FEED_CACHE_MAX_BYTES, feedCacheRunner, feedCacheScope, readFeedCache, readMemoryPage, writeFeedCache, writeMemoryPage, type FeedCache } from "../../lib/feed-cache";
 import { displayLines, loadedFrom, type FeedItem } from "../../lib/feed";
 import { chatLines } from "../../lib/turns";
 import { getState, markConversationDeleted, type listenSession, type ItemsEvent } from "../../lib/store";
@@ -1202,6 +1202,7 @@ describe("stale-while-revalidate freshness", () => {
     });
 
     it("loses its time once live items have caught it up, and not before", async () => {
+      vi.useFakeTimers();
       writeFeedCache(scope, cachedAt());
       render({ rev: 20, updatedAt: later });
       await fail();
@@ -1216,8 +1217,125 @@ describe("stale-while-revalidate freshness", () => {
       push({ history: "v1", items: [item("m3", 14)], from_seq: 13, to_seq: 14 });
       expect(shown.savedCopyAt).toBe(stamp); // 15 to 18 are still missing
       push({ history: "v1", items: [item("m4", 16), item("m9", 19)], from_seq: 14, to_seq: 19 });
-      expect(shown.savedCopyAt).toBeUndefined();
+      expect(shown.savedCopyAt).toBe(stamp); // the read the first frame asked for has not run yet
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(calls.at(-1)!.path).toContain("after_seq=19");
+      await answer({ history: "v1", items: [], from_seq: 19, to_seq: 19, has_more: false }, calls.length - 1);
       expect(ids()).toEqual(["question", "answer", "m1", "m2", "m3", "m4", "m9"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("loses its time at once when a catch-up joins on in one frame", async () => {
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      push({ history: "v1", items: [item("m1", 12)], from_seq: 11, to_seq: 12 });
+      expect(ids()).toEqual(["question", "answer", "m1"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("keeps its time through an update of the last item while missing items are still to be read", async () => {
+      vi.useFakeTimers();
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      push({ history: "v1", items: [item("m1", 12)], from_seq: 11, to_seq: 12, more_after: true });
+      const update = (text: string) => push({ history: "v1", items: [item("m1", 12, text)], from_seq: 12, to_seq: 12 });
+      update("before the read");
+      expect(shown.savedCopyAt).toBe(stamp);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      expect(calls.at(-1)!.path).toContain("after_seq=12");
+      update("during the read");
+      expect(shown.savedCopyAt).toBe(stamp);
+      await answer({ history: "v1", items: [item("m2", 13)], from_seq: 12, to_seq: 13, has_more: false }, calls.length - 1);
+      expect(ids()).toEqual(["question", "answer", "m1", "m2"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    it("keeps its time through an update of the last item after the read of the missing items failed", async () => {
+      vi.useFakeTimers();
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      push({ history: "v1", items: [item("m1", 12)], from_seq: 11, to_seq: 12, more_after: true });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+      await act(async () => calls.pop()!.reject(new Error("offline")));
+      push({ history: "v1", items: [item("m1", 12, "updated")], from_seq: 12, to_seq: 12 });
+      expect(shown.savedCopyAt).toBe(stamp);
+    });
+
+    it("does not bring its time back when the history is rewritten after the newest page came in", async () => {
+      writeFeedCache(scope, cachedAt());
+      render({ rev: 20, updatedAt: later });
+      await fail();
+      expect(shown.savedCopyAt).toBe(stamp);
+      act(() => { void shown.refresh!(); });
+      await answer(newest, calls.length - 1);
+      expect(shown.savedCopyAt).toBeUndefined();
+      push({ history: "v2", clear_floor_seq: 0, items: [], from_seq: 1, to_seq: 1 });
+      expect(ids()).toEqual(["late-q", "late-a"]);
+      expect(shown).toMatchObject({ replacing: true, savedCopyAt: undefined });
+      await act(async () => calls.pop()!.reject(new Error("offline")));
+      expect(ids()).toEqual(["late-q", "late-a"]);
+      expect(shown.savedCopyAt).toBeUndefined();
+    });
+
+    describe("with older history in IndexedDB", () => {
+      let resolveDeep: (page: FeedCache | null) => void = () => {};
+      const deep = (patch: Partial<FeedCache> = {}) => cachedAt({
+        items: [item("old-q", 1, "Older", "user"), item("old-a", 2), item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")],
+        hasMore: false, ...patch,
+      });
+      const hydrate = (page: FeedCache | null) => act(async () => { resolveDeep(page); await Promise.resolve(); await Promise.resolve(); });
+      beforeEach(() => {
+        vi.stubGlobal("indexedDB", {});
+        const runner = feedCacheRunner as Required<typeof feedCacheRunner>;
+        const run = runner.run;
+        vi.spyOn(runner, "run").mockImplementation((op: number, ...args: unknown[]) =>
+          op === 5 ? new Promise<FeedCache | null>((done) => { resolveDeep = done; }) : run(op, ...args));
+        writeFeedCache(scope, cachedAt());
+        clearMemoryPages(); // a reload: only localStorage and IndexedDB are left
+        render({ rev: 20, updatedAt: later });
+      });
+
+      it("shows it with the held page when the hub cannot be reached", async () => {
+        await hydrate(deep());
+        expect(ids()).toEqual([]); // still held back: nothing old flashes
+        await fail();
+        expect(ids()).toEqual(["old-q", "old-a", "question", "answer"]);
+        expect(shown).toMatchObject({ hasMore: false, savedCopyAt: stamp });
+      });
+
+      it("adds it when it comes in after the held page is on screen", async () => {
+        await fail();
+        expect(ids()).toEqual(["question", "answer"]);
+        await hydrate(deep());
+        expect(ids()).toEqual(["old-q", "old-a", "question", "answer"]);
+        expect(shown).toMatchObject({ hasMore: false, savedCopyAt: stamp });
+      });
+
+      it("does not join it to a newest page that took the held one's place", async () => {
+        await answer(newest);
+        await hydrate(deep());
+        expect(ids()).toEqual(["late-q", "late-a"]);
+        expect(shown.hasMore).toBe(true);
+      });
+
+      it("does not join it to a newest page that replaced the held one on screen", async () => {
+        await fail();
+        act(() => { void shown.refresh!(); });
+        await answer(newest, calls.length - 1);
+        await hydrate(deep());
+        expect(ids()).toEqual(["late-q", "late-a"]);
+        expect(shown.hasMore).toBe(true);
+      });
+
+      it("does not join two saved pages with a hole between them", async () => {
+        await hydrate(deep({ items: [item("old-q", 1, "Older", "user"), item("old-a", 2)] }));
+        await fail();
+        expect(ids()).toEqual(["question", "answer"]);
+        expect(shown.hasMore).toBe(true);
+      });
     });
 
     it("waits after a reload until the session list says whether it is still the newest", async () => {

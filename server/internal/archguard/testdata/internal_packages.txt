@@ -32,6 +32,7 @@ internal/assistant legacy
 internal/assistant/a2adirectory legacy
 internal/assistant/a2ahop legacy
 internal/assistant/acceptexpiry legacy
+internal/assistant/acceptfeedback refactor-split extracted owner feedback round identity and recovery state from internal/assistant acceptance handling (PR-38599)
 internal/assistant/acceptgap legacy
 internal/assistant/acceptlanding legacy
 internal/assistant/actionbatchhost legacy

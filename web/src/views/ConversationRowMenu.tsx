@@ -860,7 +860,10 @@ export function conversationGroupMenuItems(source: NonNullable<ConversationRowMe
 
 function sidebarGroupMenu(source: NonNullable<ConversationRowMenuProps["groupSource"]>, anchor: HTMLElement): ConversationRowMenuBodyProps["groupMenu"] {
   const { chat, onChoose, edit } = source;
-  if (!source.action) return { groups: source.groups, group: groupOf(chat.tags, source.groups), blocked: groupHoldText(source.hold), choose: () => {} };
+  if (!source.action) {
+    const group = source.hold === "pinned" || source.hold === "task" ? "" : groupOf(chat.tags, source.groups);
+    return { groups: source.groups, group, blocked: groupHoldText(source.hold), choose: () => {} };
+  }
   const { action } = source;
   return {
     groups: action.expected,

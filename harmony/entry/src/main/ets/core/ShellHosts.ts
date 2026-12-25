@@ -1,4 +1,4 @@
-import { conversationActionLayout, conversationHeaderLayout, NEW_CHAT_PLACEMENT, showPromptCacheNotice } from './ConversationPlacements';
+import { conversationActionLayout, conversationHeaderLayout, NEW_CHAT_PLACEMENT } from './ConversationPlacements';
 import type { ConversationHeaderLayout } from './ConversationPlacements';
 import { secondaryPlacementLayout } from './SecondaryPlacements';
 import type { NativePlacementActions, UIPlacementFormFactor } from './UIPlacementProjection';
@@ -24,10 +24,6 @@ export class ShellPlacements {
 
   get newChatInTitle(): boolean {
     return this.header.visibility.get(NEW_CHAT_PLACEMENT) === 'pinned';
-  }
-
-  get showPromptCacheNotice(): boolean {
-    return showPromptCacheNotice(this.read, this.form);
   }
 
   get newAgentInTitle(): boolean {

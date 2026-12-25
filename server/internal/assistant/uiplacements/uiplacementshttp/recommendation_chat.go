@@ -140,7 +140,6 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.goal-bar", pinned),
 				web("core/conversation.running-status-bar", pinned),
 				web("core/conversation.queue-strip", pinned),
-				hostedPlacement("core/conversation.prompt-cache-notice", hidden, "web", "harmony", "ios", "macos"),
 			},
 		},
 		{
@@ -160,6 +159,14 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			Scope: "global", RegionID: "core/conversation.rewind",
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/conversation.rewind-turn", hidden),
+			},
+		},
+		{
+			// Per-conversation auto-compact window controls inside SessionInsightsPopover (#41052).
+			Scope: "global", RegionID: "core/conversation.compact-window",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.compact-window-override", hidden),
+				web("core/conversation.compact-window-apply-global", hidden),
 			},
 		},
 		{

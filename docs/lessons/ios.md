@@ -3744,8 +3744,8 @@ if context.date >= expiry { … } }`, and showed right after a reply although th
 comparison was true from the first frame. Comparing the real clock instead (`Date() >= expiry`), or putting
 `Date.distantPast` first in the schedule, drew nothing at first, but in a hosted probe on the iOS 26.0 simulator neither
 was drawn again at the expiry, so the line never came. A `.task(id: expiry)` that sleeps until the expiry and then sets
-state (as the web's timer does) shows it on time, and a later expiry restarts the task; `PersonaTests/PromptCacheNoteTests`
-hosts the note in a window and checks all three. A view that must change at a moment in time: sleep to it in a task
+state (as the web's timer does) shows it on time, and a later expiry restarts the task (verified in a hosted window
+test). A view that must change at a moment in time: sleep to it in a task
 keyed by that moment, and test the hosted view, since a check of the expiry logic alone passed throughout.
 
 ## Room for a bar drawn on the window: the page's own frame, not padding around it (2026-12-07, #24480)

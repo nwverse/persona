@@ -39,6 +39,8 @@ func (h *autoCompactHost) Settings(ctx context.Context) autocompact.View {
 	cfg := h.s.settings(ctx)
 	return autocompact.NewView(mainAutoCompactPolicyOf(cfg), func(machine, sid string) string {
 		return h.s.compactRole(ctx, cfg, machine, sid)
+	}).WithWindow(func(machine, sid string) (int, bool) {
+		return h.s.models().ResolvedCompactWindow(ctx, machine, sid)
 	})
 }
 
