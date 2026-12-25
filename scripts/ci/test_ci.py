@@ -463,6 +463,14 @@ class ManualWorkflowTests(unittest.TestCase):
                 'sdk/go/**',
                 'sdk/ts/**',
                 '.github/workflows/extensions-ci.yml',
+                '.github/workflows/extensions-publish.yml',
+            ]}},
+            'extensions-publish.yml': {'push': {'branches': ['main'], 'paths': [
+                'extensions/**',
+                'pluginkit/**',
+                'catalog/l10n.json',
+                'scripts/extensions/**',
+                '.github/workflows/extensions-publish.yml',
             ]}},
         }
         for workflow in workflows:
