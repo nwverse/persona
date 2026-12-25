@@ -109,21 +109,21 @@ describe("confirmed conversation deletion", () => {
     markConversationDeleted("hub", "trip"); act(() => root.render(<ChatView mid="hub" sid="trip" assistant />)); await flush();
     await vi.waitFor(async () => { await flush(); expect(host.textContent).toContain(t("conversation-delete.deleted_title")); }); expect(host.querySelector('textarea,[contenteditable="true"]')).toBeNull(); expect(host.textContent).not.toContain("Trip planning");
   });
-  it("explains active direction ending, sends end_direction=true, and removes the leader locally", async () => {
-    getState().assistant!.leaders = ["trip", "other-dir"];
-    getState().assistant!.pinned_conversations = [{ conversation_id: "trip", machine_id: "hub" }];
-    await menu(); await click('[role="menuitem"]', t("conversation-menu.delete"));
-    await vi.waitFor(async () => {
-      await flush();
-      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t("conversation-delete.active_direction_notice"));
-    });
-    await click('[role="dialog"] button', t("conversation-delete.end_direction_and_delete_confirm"));
-    expect(deletedCalls()).toHaveLength(1);
-    expect(JSON.parse(deletedCalls()[0][1].body as string)).toEqual({ machine_id: "hub", end_direction: true });
-    expect(getState().assistant?.conversations).toEqual([]);
-    expect(getState().assistant?.leaders).toEqual(["other-dir"]);
-    expect(getState().assistant?.pinned_conversations).toEqual([]);
-    expect(fetcher.mock.calls.some(([url]) => String(url).includes("/assistant/directions/tree"))).toBe(true);
-    expect(document.querySelector('[role="dialog"]')).toBeNull();
+  it.each(["an active direction", "a pinned chat"] as const)("offers no Delete for %s until that ends (#40579)", async (kind) => {
+    const deletes = () => [...document.querySelectorAll('[role="menuitem"]')].filter((e) => e.textContent?.trim() === t("conversation-menu.delete"));
+    const opened = async () => {
+      await menu();
+      await vi.waitFor(async () => { await flush(); expect(document.querySelectorAll('[role="menuitem"]').length).toBeGreaterThan(1); });
+    };
+    if (kind === "an active direction") getState().assistant!.leaders = ["trip", "other-dir"];
+    else getState().assistant!.pinned_conversations = [{ conversation_id: "trip", machine_id: "hub" }];
+    await opened();
+    expect(deletes()).toEqual([]);
+
+    act(() => root.render(null));
+    getState().assistant = { ...getState().assistant!, leaders: ["other-dir"], pinned_conversations: [] };
+    await opened();
+    await vi.waitFor(async () => { await flush(); expect(deletes()).toHaveLength(1); });
+    expect(deletedCalls()).toHaveLength(0);
   });
 });

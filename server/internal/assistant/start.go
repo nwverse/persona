@@ -939,7 +939,7 @@ func (s *Service) startRuns(ctx context.Context, machine, launcher string) (stri
 	old := announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
 	old = old || launcher == "codex" && !s.nodeAnnounced(machine, nodeproto.VisitorCodex)
 	return s.models().VisitorStartLauncher(ctx, machine, launcher, m.Engine, old, announces && nodes.NodeAnnounced(machine, nodeproto.VisitorPiStart),
-		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding))
+		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding), announces && nodes.NodeAnnounced(machine, nodeproto.VisitorGivenID))
 }
 
 // startConversation starts a new conversation of the assistant's own (the background supervisor's, a scheduled task's,

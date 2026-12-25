@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 type semanticReadFunc func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult
@@ -595,6 +596,32 @@ func TestRepliedChatStatusKeepsLexicalSearch(t *testing.T) {
 		raw, err := json.Marshal(fields)
 		if err != nil || string(raw)+"\n"+body != legacy {
 			t.Fatalf("%s: lexical response changed", source)
+		}
+	}
+}
+
+func TestSemanticResultsPreserveLexicalStop(t *testing.T) {
+	c := New(newHost(t))
+	match := assistantwire.KBSemanticMatch{ID: "fact", Text: "delivery on Tuesday"}
+	for _, tc := range []struct {
+		reason, cause string
+		incomplete    bool
+	}{
+		{kbwire.SearchStopComplete, kbwire.SearchCauseNone, false},
+		{kbwire.SearchStopScanTruncated, kbwire.SearchCauseDeadline, true},
+	} {
+		out, err := c.formatSearchToolOutput(t.Context(), "delivery", "", 0, 0, nil, false, false, false, true, tc.reason, tc.cause, match)
+		if err != nil {
+			t.Fatal(err)
+		}
+		header := stopSearchHeader(t, out)
+		_, body, _ := strings.Cut(out, "\n")
+		partial, _ := header["partial"].(bool)
+		if header["stop_reason"] != tc.reason || header["stop_cause"] != tc.cause || partial != tc.incomplete || (body != "") != tc.incomplete {
+			t.Fatalf("unexpected lexical coverage: %s", out)
+		}
+		if got := semanticResults(t, out); len(got) != 1 || got[0].Text != match.Text {
+			t.Fatalf("lost semantic result: %s", out)
 		}
 	}
 }

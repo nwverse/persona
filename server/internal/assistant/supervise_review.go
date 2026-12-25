@@ -695,6 +695,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", err
 		}
 	}
+	if err := acceptedGaps.UnreadError(t.ID); err != nil { // the last refusal before the write: every other one is said first
+		return "", err
+	}
 	var pendingGuard *db.TodoReviewGuard
 	if a.UserCheck {
 		guard := delivery.guard(db.TodoReviewGuard{})
@@ -1122,7 +1125,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				}
 			}
 			r := TaskReview{Link: validWebURL(a.Link), Links: append([]visualLink(nil), a.Links...), At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, Reason: a.Reason, UserCheck: a.UserCheck, By: roundbind.ScheduledCheckReviewBy(decisionbrief.ScheduledCheckOf(ctx)),
-				DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, FollowUpMode: a.FollowUpMode, WithdrewNeedsUser: withdraw, Cannot: a.Outcome == outcomeCannot, VerifiedDelivery: delivery, DeliveryVerification: reviewEvidence, AutoReviewDisposition: autoDisposition}
+				DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, FollowUpMode: a.FollowUpMode, WithdrewNeedsUser: withdraw, Cannot: a.Outcome == outcomeCannot, VerifiedDelivery: delivery, DeliveryVerification: reviewEvidence, AutoReviewDisposition: autoDisposition, EvidenceDetail: strings.TrimSpace(acceptedGaps.SkippedNote())}
 			if verdict == reviewAccepted && t.DoneAt == nil {
 				r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)
 			}
@@ -1480,7 +1483,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				verifiedBySup = ok && ownerDelivery == nil
 			}
 		}
-		return supervisepure.AcceptedReviewReply(t.ID, against, withdraw, verifiedBySup, acceptedHere && ownerDelivery != nil, carded), nil
+		return supervisepure.AcceptedReviewReply(t.ID, against+acceptedGaps.SkippedNote(), withdraw, verifiedBySup, acceptedHere && ownerDelivery != nil, carded), nil
 	case reviewNeedsUser:
 		if priorReply != nil {
 			choice, err := s.keepPriorDecisionReply(ctx, t, decision, priorReply, reviewedAt)

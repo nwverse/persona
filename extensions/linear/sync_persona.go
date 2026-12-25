@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,8 @@ type todoRow struct {
 	// OwnerRequested is set by the hub alone, for a to-do the owner made in an app or asked for
 	// in a message of theirs. An extension cannot set it.
 	OwnerRequested bool `json:"owner_requested"`
+	// StateRevision makes an edit conditional on nothing having changed.
+	StateRevision int64 `json:"state_revision"`
 }
 
 // todoHub is what the sync needs of the hub. Its token holds todos.read and todos.write only.
@@ -32,11 +35,21 @@ type todoHub interface {
 	// OpenWork reports whether a personal to-do has work handed to an Agent that is not over.
 	OpenWork(ctx context.Context, id string) (bool, error)
 	NoteLink(ctx context.Context, todoID, issueID, text string) error
+	Directions(ctx context.Context) (map[string]syncDirection, error)
+	CreateDirection(ctx context.Context, name, project string) (syncDirection, error)
+	File(ctx context.Context, row todoRow, directionID string) error
+}
+
+// syncDirection is a Persona direction as extensions are shown it: none of a hidden space.
+type syncDirection struct {
+	ID, Name, Project string
+	Ended, External   bool
 }
 
 var (
 	errTodoGone    = errors.New("the to-do is gone")
 	errTodoRefused = errors.New("Persona did not accept the change")
+	errTodoChanged = errors.New("the to-do changed meanwhile")
 	errTodoLater   = errors.New("Persona cannot answer about its to-dos now")
 )
 
@@ -83,6 +96,58 @@ func newHubTodos(base, token string) (*hubTodos, error) {
 	}
 	return &hubTodos{base: strings.TrimRight(base, "/"), token: token, sdk: sdk,
 		http: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+}
+
+func directionOf(l ext.Leader) syncDirection {
+	return syncDirection{ID: l.ID, Name: cmpOr(l.Name, l.Title), Project: l.Project, Ended: l.Ended, External: l.External}
+}
+
+func (h *hubTodos) Directions(ctx context.Context) (map[string]syncDirection, error) {
+	list, err := h.sdk.ListLeaders(ctx)
+	if err != nil {
+		return nil, errTodoLater
+	}
+	out := map[string]syncDirection{}
+	for _, l := range list {
+		out[l.ID] = directionOf(l)
+	}
+	return out, nil
+}
+
+// CreateDirection makes a direction without a conversation. The hub has no key to make it only
+// once: a lost answer must be looked up.
+func (h *hubTodos) CreateDirection(ctx context.Context, name, project string) (syncDirection, error) {
+	l, err := h.sdk.CreateDirection(ctx, ext.CreateDirectionRequest{Name: name, Project: project})
+	return directionOf(l), hubWriteError(err)
+}
+
+// File puts a checklist item under a direction, or under none, unless it changed since it was
+// read. It is marked personal in the same edit: an item without a type would be the direction's
+// lead to pull and hand to an Agent, and nobody asked for that.
+func (h *hubTodos) File(ctx context.Context, row todoRow, directionID string) error {
+	body, err := json.Marshal(map[string]any{"direction_id": directionID, "item_type": "personal", "expected_version": row.StateRevision})
+	if err != nil || !todoIDPattern.MatchString(row.ID) {
+		return errTodoRefused
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, h.base+"/api/v1/todos/"+row.ID, bytes.NewReader(body))
+	if err != nil {
+		return errTodoRefused
+	}
+	req.Header.Set("Authorization", "Bearer "+h.token)
+	req.Header.Set("Content-Type", "application/json")
+	res, err := h.http.Do(req)
+	if err != nil {
+		return errTodoLater
+	}
+	defer res.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<20))
+	switch {
+	case res.StatusCode == http.StatusOK:
+		return nil
+	case res.StatusCode == http.StatusConflict:
+		return errTodoChanged
+	}
+	return hubWriteError(&ext.HubHTTPError{StatusCode: res.StatusCode})
 }
 
 // closedRows is how many closed to-dos a list brings; a linked one past them is read by itself.

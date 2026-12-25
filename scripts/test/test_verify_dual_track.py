@@ -23,8 +23,12 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fake_exe  # noqa: E402
 
 
 WORKTREE_ROOT = Path(__file__).resolve().parents[2]
@@ -213,9 +217,7 @@ class VerifyDualTrackRunnerTests(unittest.TestCase):
         self._git("config", "commit.gpgsign", "false")
         for rel, content in DEFAULT_FILES.items():
             self._write(rel, content)
-        runner_dest = self._write(
-            "scripts/ci/verify_dual_track.sh", RUNNER.read_text(encoding="utf-8"))
-        runner_dest.chmod(0o755)
+        shutil.copy(RUNNER, self.repo / "scripts/ci/verify_dual_track.sh")
         self._git("add", "-A")
         self._git("commit", "-q", "-m", "base")
 
@@ -223,9 +225,7 @@ class VerifyDualTrackRunnerTests(unittest.TestCase):
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir(exist_ok=True)
         for name, body in (("go", GO_STUB), ("java", JAVA_STUB)):
-            tool = bin_dir / name
-            tool.write_text(body, encoding="utf-8")
-            tool.chmod(0o755)
+            fake_exe.write(bin_dir / name, body)
         jar = self.tmp / "tla2tools.jar"
         jar.write_text("stub jar\n", encoding="utf-8")
         return bin_dir, jar
@@ -248,13 +248,8 @@ class VerifyDualTrackRunnerTests(unittest.TestCase):
     def _git_wrapper_env(self, mode):
         bin_dir = self.tmp / f"gitbin-{mode}"
         bin_dir.mkdir(exist_ok=True)
-        wrapper = bin_dir / "git"
-        wrapper.write_text(
-            GIT_WRAPPER.format(
-                real_git=REAL_GIT.replace('"', '\\"'), mode=mode),
-            encoding="utf-8",
-        )
-        wrapper.chmod(0o755)
+        fake_exe.write(bin_dir / "git", GIT_WRAPPER.format(
+            real_git=REAL_GIT.replace('"', '\\"'), mode=mode))
         return {"PATH": str(bin_dir) + os.pathsep + self.env["PATH"]}
 
     def _assert_changed_path_collection_failed(self, result, label):

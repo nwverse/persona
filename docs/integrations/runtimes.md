@@ -45,9 +45,10 @@ that provider A2A tools for its own session and should stay in its MCP environme
 A runtime that runs each session in a process of its own, and does not isolate a
 visitor's, asks `await rt.visitorRun(sessionId)` each time before it starts such a
 process, and puts the answer in front of the program and its arguments. It is
-empty for a session that is not a visitor's. On Linux it is
-`personad visitor-run <session> --`: whatever leaves the program stays that
-session's for as long as it runs (`server/internal/node/nodekit/visitor_left.go`).
+always a list: empty for a session that is not a visitor's, and on systems other
+than Linux. There it is `personad visitor-run <session> --`: whatever leaves the
+program stays that session's for as long as it runs
+(`server/internal/node/nodekit/visitor_left.go`).
 Exit code, signals, input and output are the program's own. Hermes and Kiro do this.
 
 A runtime that releases idle sessions and can safely wake them with an
@@ -632,6 +633,32 @@ launcher at this one (`unavailable[].instead`, [model-config.md](../assistant/mo
 
 Model and reasoning effort are up to the runtime (DSH picks them in its Web GUI); Persona's model config doesn't pick a specific model for such launchers. DSH's approach is in `docs/integrations/dsh.md` ("Assistant"),
 end to end in `integrations/dsh/e2e/assistant.mjs`.
+
+### Visitor sessions
+
+A private-chat visitor's session can run on Hermes and Kiro (`proto.RuntimeTakesSessionID`): Agents on both,
+conversations on Kiro. They run a session under the `session_id` its start gives. The manager keeps that ID as the
+visitor's first, and names the runtime it chose (`visitor_runtime`). A node announcing `visitor_given_id_v1` refuses a
+start that would go to another runtime, and saves the visitor mark and the process the session will run in before it
+asks the runtime (`startVisitorAs` in `server/internal/node/assistant_guest.go`), so both hold when the node starts again.
+The same start may be asked again under its ID. An answer under another ID refuses the start: a session nothing was known
+of is noted as the visitor's and stopped, and one that was there, or that another start may have made meanwhile, is left as
+it is (`visitorAstray`). What the runtime started counts as the visitor's until it is stopped or has ended
+(`nodekit/visitor_stray.go`).
+
+The node tells which session a command is of by its process and that process's parents, as [for Pi](pi.md#visitor-sessions).
+These runtimes run each session in a process of its own and tell the node which: `rt.sessionPid(sessionId, pid)`
+(`runtime.session_pids`), `0` once it is retired. The node keeps the process as that session's until it exits, by its ID
+and its start (`nodekit/session_processes.go`), whatever the runtime lists or tells by then. So a command below it is that
+session's for as long as the process runs, and the owner's sessions in the same runtime keep their tools. A process that
+was not told is one the node cannot tell, not the owner's: while the runtime lists a visitor's session, a command there
+gets Persona's tools only when it names that session.
+
+On Windows the node cannot tell which process is calling (#40033), so a visitor's start on these runtimes is
+refused there (`visitor_system_unsupported`). The visitor is told why in their language.
+
+These runtimes have no isolation: a visitor there can read and write files and run commands on that computer as the owner.
+The descriptions of the two visitor model settings say so (`desc_larkx_guest`, `desc_larkx_guest_agent`).
 
 ## Existing runtimes
 

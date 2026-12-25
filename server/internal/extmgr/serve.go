@@ -1029,6 +1029,10 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 		if string(t.item.ID) == guestdm.WorkspaceProviderTool {
 			continue
 		}
+		if t.hostManaged {
+			// The assistant owns this tool's prompt definition; the offer only routes execution and approval.
+			continue
+		}
 		def := h.toolDef(ctx, t)
 		if t.agents {
 			extAgentTools = append(extAgentTools, def)

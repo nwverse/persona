@@ -917,6 +917,23 @@ Use a fixed domain to find the hub after reconnecting changes its IPv6 prefix (`
 - **When it updates**: once at startup, then whenever addresses change. Failures back off exponentially from 1 second, capped at 5 minutes. Logs record only the failure reason, not the token, URL, or response content.
 - **It only updates DNS**: it neither opens a listener nor allows firewall traffic. To make the App use the domain, also put the HTTPS URL including its TLS port in `public.advertise`; only then does it appear in the candidate list and the QR code's `alt`.
 
+## Alerts about the server itself
+
+The hub tells the owner on their iPhone and iPad when it can no longer keep anything, or soon will not be able to. There is nothing to set: the limits are constants in `server/internal/hubhealth/owner_alert.go`.
+
+| What | Told when | Told again | Told that it is over |
+| --- | --- | --- | --- |
+| The database does not answer | for 60 seconds without one answer | after 1 hour, then every 6 hours, while it is out | after 2 minutes in which it answered every look, with how long it was down (not when the hub restarted meanwhile) |
+| A disk is low | less than 8 GB free, or 10% on a small disk | once a day | at a quarter more than that limit (10 GB), after 2 steady minutes |
+| A disk is about to run out | less than 2 GB free, or 3% on a small disk | every 2 hours | as above |
+
+- **Which disks**: the one with the hub's data directory, and the one with the database's files when that is another one on this computer (a database in a container is found through Docker). Volumes that share one pool of free space count as one disk. A disk the hub cannot see is not reported, and not guessed.
+- **Trouble that comes and goes**: when it is back within an hour of the last "it is over", the next one waits for 30 minutes without another outage. A hub that restarts goes on from the pushes stored in the database instead of telling the same thing again.
+- **How it arrives**: a P0 push ([server.md](../server/server.md), "Push grading") that push grading does not hold, silent during quiet hours and in quiet mode, and never a call. The newest one about a matter replaces the one before it. While no such device is paired, the alert waits for one. When the devices cannot be reached, the hub tries for about a minute; after that only the next reminder says it again. Sending it needs nothing from the database.
+- **What it cannot tell**: a hub that is not running sends nothing, and a hub that starts while its database is down stops at once. An alert sent during an outage is stored once the database is back: when the hub stops before that, for example because the whole computer restarts, the next hub does not know of it and does not say that the outage is over. Browsers and Android phones without a push route do not get these alerts.
+
+Something outside the server covers that: have a monitor or a reverse proxy ask `GET /healthz` (no sign-in). It answers 503 when the hub cannot reach its database, when the assistant is overloaded and on a linked hub that lost its center; `reason` says which. `GET /api/v1/health` only says that the process is alive: it stays 200 when the database is stopped (one that hangs can hold up the answer), because the updater and the apps read it that way and would roll back or take the server for gone.
+
 ## For developers
 
 - When a new feature needs a value "specific to one person" (machine name, domain, account, email, path, launcher, internal company tool), add it to one of the two configs above, never to code,

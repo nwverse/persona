@@ -21,6 +21,7 @@ import { getState } from "../../lib/store";
 import type { GoalInfo, Session } from "../../lib/types";
 import { Button, cx, Dialog } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { textareaClass } from "../assistant/parts";
 
 export const GOAL_BAR_BASE = "flex w-full min-w-0 shrink-0 items-center gap-2 rounded-[8px] border bg-field px-2.5 py-1.5 text-left text-[12px] transition-colors hover:bg-hover";
 
@@ -288,7 +289,7 @@ export function GoalBar({ goal, onSendGoalCommand, session, assistant, canPauseR
                       onConfirm();
                     }
                   }}
-                  className="min-h-24 resize-y rounded-control bg-surface px-3 py-2 text-meta text-ink shadow-btn outline-none focus:shadow-[inset_0_0_0_1px_var(--accent)] disabled:opacity-60"
+                  className={cx(textareaClass, "min-h-24")}
                 />
               </label>
               {reservedDraft && (
