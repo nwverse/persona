@@ -202,7 +202,7 @@ func TestCursorACPPreCompactRoutesToLiveSessionCalibratesAndResetsWarning(t *tes
 	}
 
 	bridge := newCursorBridgeForTest(dir, nil)
-	bridge.SetContextWindowLookup(windowLookup)
+	bridge.contextWindowLookup = windowLookup
 	s := newCursorSessionForTest(sid, conv, proto.StatusIdle, false, nil)
 	s.model = "claude-opus-4-6"
 	bridge.sessions[sid] = s

@@ -1,5 +1,6 @@
 package persona.feature.chat
 
+import androidx.test.core.app.ApplicationProvider
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
@@ -198,6 +199,32 @@ class ReplyPageCardTest {
         val untitled = page.copy(id = "a1#2", visualization = Visualization("errors.html"))
         assertEquals("[Latency by region]\n[errors.html]", pageNames(reply, listOf(reply, page, untitled, other)) { "[$it]" })
         assertEquals("", pageNames(reply.copy(seq = 9), listOf(page)) { "[$it]" })
+    }
+
+    /** Copy in the long-press menu and in the bar below a reply, and a forward, name the pages after the words. */
+    @Test fun copiesAndForwardsNameThePages() {
+        val target = MessageTarget(reply.id, "Europe is slow.", user = false, starItem = reply)
+        val menu = MessageMenuState()
+        val rows = ChatRowActions(SessionKey("m", "s"), fullText = { "" }, openPath = null, photos = null, pictures = { emptyList() }, openImages = { _, _ -> },
+            menu = menu, retryLineId = null, onRetry = {}, items = { listOf(reply, page) })
+        var resources: android.content.res.Resources? = null
+        rule.setContent {
+            resources = androidx.compose.ui.platform.LocalResources.current
+            PersonaTheme {
+                CompositionLocalProvider(LocalChatRowActions provides rows) {
+                    ReplyActionFooter(reply, target, streaming = false, usage = null)
+                    MessageMenuSheet(menu, writes = true, onQuote = {}, onEdit = {}, onContext = {}, onForward = null, onNotice = {})
+                }
+            }
+        }
+        val clipboard = ApplicationProvider.getApplicationContext<android.content.Context>().getSystemService(android.content.ClipboardManager::class.java)
+        val copied = { clipboard.primaryClip?.getItemAt(0)?.text?.toString() }
+        rule.onNodeWithTag("reply-action-${reply.id}-copy").performClick()
+        rule.runOnIdle { assertEquals("Europe is slow.\n\n[Page: Latency by region]", copied()); clipboard.clearPrimaryClip() }
+        rule.runOnIdle { menu.actionRows!!(target).first { it.first == MessageAction.Copy }.second.onClick() }
+        rule.runOnIdle { assertEquals("Europe is slow.\n\n[Page: Latency by region]", copied()) }
+        assertEquals("**Slow.**\n\n[Page: Latency by region]", withPageNames("**Slow.**\n", reply, listOf(reply, page), resources!!))
+        assertEquals("Plain. ", withPageNames("Plain. ", reply, listOf(reply), resources!!))
     }
 
     /**

@@ -36,6 +36,8 @@ import (
 //     each new question gets a card of its own, and one the bridge took down comes back while the item waits.
 //  5. The tries are bounded: an answer Orca does not say it took is sent three times at most (a comment once), and with
 //     Orca answering again every answer is settled after a few reads, and nothing is sent or asked after that.
+//  6. The bot's row asks for the question for as long as the item waits on it, until the bridge knows that the bot has
+//     the owner's answer; then it asks no more, whatever Orca lists, in a node that has just started too (#41425).
 func TestRapidOrcaItemAnswerLifecycle(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		w := newItemWorld(t, rt, rapid.Bool().Draw(rt, "Orca takes no comment"))
@@ -54,7 +56,7 @@ func TestRapidOrcaItemAnswerLifecycle(t *testing.T) {
 			}
 		}
 		rt.Repeat(map[string]func(*rapid.T){ // the owner's three times: it happens more often
-			"":                    func(*rapid.T) { w.checkOnce() },
+			"":                    func(*rapid.T) { w.checkOnce(); w.checkRow() },
 			"the owner acts":      event(w.drawOwner),
 			"the owner is quick":  event(w.drawOwner),
 			"the owner is there":  event(w.drawOwner),
@@ -131,6 +133,38 @@ func TestOrcaItemAnswerMeetsARestart(t *testing.T) {
 	}
 }
 
+// The owner has done their part once the bot has the answer: the bot's row asks no more and the manager is told, although
+// Orca lists the question until the bot has recorded the answer on its item, and it stays so in a node that starts
+// again. The item's next question asks at once, and goes on asking when its card is handed back.
+func TestAnsweredOrcaItemLeavesTheBotsRow(t *testing.T) {
+	w := newItemWorld(t, t, true)
+	defer w.end()
+	row := func(when string, want int) {
+		t.Helper()
+		if needs, asks := w.row(); needs != want || (asks != "") != (want > 0) {
+			t.Fatalf("%s: %d wait and it asks %q, want %d", when, needs, asks, want)
+		}
+	}
+	w.reads()
+	row("the card is up", 1)
+	told := w.local.told
+	w.answers("words 1")
+	row("the bot has the answer", 0)
+	if w.local.told == told {
+		t.Fatal("the manager was not told to read the bots again")
+	}
+	w.goesAway("the node")
+	row("the node restarts", 0)
+	w.nodeRuns(true)
+	w.reads()
+	row("the new node has read the bots", 0)
+	w.moveOn("")
+	row("the bot asks something else", 1)
+	w.reads()
+	w.owner(w.cards[len(w.cards)-1], itemHandedBack, "", proto.Resolution{Dismiss: true})
+	row("its card was handed back", 1)
+}
+
 const (
 	itemUp         = ""
 	itemAnswered   = "answered"
@@ -166,6 +200,7 @@ type itemCard struct {
 	sent     map[string]string // the id the answer went to Orca under, by method
 	tries    map[string]int    // how often it did, the node still running afterwards
 	silent   bool              // Orca never says what became of it (drawFate)
+	known    bool              // a bridge heard from Orca that the bot has it
 }
 
 // itemCall is a comment or a message in Orca's hands: the test says what becomes of it.
@@ -728,6 +763,8 @@ func (w *itemWorld) decide(c *itemCall) {
 	}
 	if w.bridge != nil { // else the next node does not know of this try
 		card.tries[c.method]++
+		_, lost := reply.(orcarttest.Drop)
+		card.known = card.known || !lost && w.arrived(card)
 	}
 	c.reply <- reply
 }
@@ -807,6 +844,29 @@ func (w *itemWorld) checkCards() {
 	}
 }
 
+// row is what the bot's row asks, read by a node that remembers nothing itself: how many items wait, and the question.
+func (w *itemWorld) row() (needs int, asks string) {
+	got, err := new(BotRoster).Read(context.Background(), &orcart.Client{MetaPath: w.orca.Fake.MetaPath}, nil, w.local.BotQuestions())
+	if err != nil {
+		w.Fatal(err)
+	}
+	for _, b := range got.Bots { // none while Orca is stopped, or once the bot was removed
+		needs, asks = needs+b.NeedsYou, asks+b.Ask
+	}
+	return needs, asks
+}
+
+// checkRow is invariant 6.
+func (w *itemWorld) checkRow() {
+	want := 0
+	if w.runs && w.question != "" && !slices.ContainsFunc(w.cards, func(c *itemCard) bool { return c.question == w.question && c.known }) {
+		want = 1
+	}
+	if needs, asks := w.row(); needs != want || (asks != "") != (want > 0) {
+		w.Fatalf("%d items wait on the bot's row, which asks %q, want %d: %s", needs, asks, want, w)
+	}
+}
+
 // arrived: Orca has the answer to card c.
 func (w *itemWorld) arrived(c *itemCard) bool {
 	return slices.ContainsFunc(w.orca.Took(), func(m orcaisotest.BotMessage) bool { return m.OperationID == c.sent[itemMessageMethod] }) ||
@@ -826,6 +886,7 @@ func (w *itemWorld) converge() {
 			w.pass(time.Minute)
 			w.reads()
 			w.checkOnce()
+			w.checkRow()
 		}
 	}
 	done := func() [3]int {

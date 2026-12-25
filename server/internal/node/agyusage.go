@@ -366,7 +366,7 @@ func (n *Node) readAgyTranscriptMeta(dir, conversation string, now time.Time, re
 			}
 		}
 	}
-	usage.SetTurn(summarizeAgyTurn(turnSteps))
+	usage.SetTurn(agytranscript.SummarizeTurn(turnSteps))
 	usage.SetModTime(info.ModTime().UTC())
 	usage.SetSize(info.Size())
 	subs := agysubagent.Extract(conversation, agySubagentSteps(steps), agysubagent.ExternalReader(root), now).Subagents()

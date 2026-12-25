@@ -489,18 +489,16 @@ func okrSourceEvidenceSortKey(direction, tenure, cycle, artifactID string, measu
 		[]byte(okrTimeKey(measuredAt)+"/"+okrIDHash(artifactID))...)
 }
 
-// recordCollectionSourceEvidence retains the source evidence for a committed
-// bound artifact. The authoritative measurement already committed through
-// ingestBoundArtifact; this index only makes the input boundary reviewable.
-// It is idempotent for a redelivered occurrence and never blocks the receipt
-// on node-side input verification, which the hub cannot perform.
-func (s *okrStore) recordCollectionSourceEvidence(
-	ctx context.Context,
+// newCollectionSourceEvidence builds the immutable per-run review record from
+// the proof active for the admission. It is encoded into the artifact batch;
+// a later proof change must never rewrite an already committed run.
+func newCollectionSourceEvidence(
 	ticket collectionAdmission,
 	occurrenceID string,
 	in okrwire.ArtifactIngestRequest,
 	result okrwire.ArtifactIngestResult,
-) error {
+	recordedAt time.Time,
+) collectionSourceEvidence {
 	series := make([]string, 0, len(result.Results))
 	for _, item := range result.Results {
 		series = append(series, string(item.SeriesID))
@@ -522,7 +520,7 @@ func (s *okrStore) recordCollectionSourceEvidence(
 		ContractDigest:    ticket.binding.Proof.ContractDigest,
 		PopulationDigest:  ticket.binding.Proof.PopulationDigest,
 		InputVerification: collectionInputDeclaredOnly,
-		RecordedAt:        s.now().UTC(),
+		RecordedAt:        recordedAt,
 	}
 	if in.CodeScale != nil {
 		evidence.FileScope = in.CodeScale.FileScope
@@ -531,45 +529,17 @@ func (s *okrStore) recordCollectionSourceEvidence(
 		evidence.EnvFingerprint = in.Benchmark.EnvFingerprint
 		evidence.SampleCount = in.Benchmark.SampleCount
 	}
-	key := okrSourceEvidenceKey(evidence.DirectionID, evidence.TenureID, evidence.CycleID, evidence.ArtifactID)
-	op, err := okrPut(okrStateCollection, key, 0,
-		okrSourceEvidenceSortKey(evidence.DirectionID, evidence.TenureID, evidence.CycleID, evidence.ArtifactID, evidence.MeasuredAt),
-		evidence)
-	if err != nil {
-		return err
-	}
-	if err := s.commit(ctx, []modapi.RecordOperation{op}); err != nil {
-		if !errors.Is(err, errOKRConflict) {
-			return err
-		}
-		// Redelivery of the same artifact: keep the retained evidence. A
-		// different source body under the same artifact identity is a conflict.
-		record, getErr := s.get(ctx, okrStateCollection, key)
-		if getErr != nil || record == nil {
-			return err
-		}
-		existing, decodeErr := okrDecode[collectionSourceEvidence](record)
-		if decodeErr != nil {
-			return decodeErr
-		}
-		if existing.SourceRef != evidence.SourceRef || existing.Kind != evidence.Kind ||
-			!equalStringSlice(existing.Series, evidence.Series) {
-			return errOKRConflict
-		}
-	}
-	return nil
+	return evidence
 }
 
-func equalStringSlice(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
+func collectionSourceEvidenceOperation(evidence collectionSourceEvidence) (modapi.RecordOperation, error) {
+	return okrPut(
+		okrStateCollection,
+		okrSourceEvidenceKey(evidence.DirectionID, evidence.TenureID, evidence.CycleID, evidence.ArtifactID),
+		0,
+		okrSourceEvidenceSortKey(evidence.DirectionID, evidence.TenureID, evidence.CycleID, evidence.ArtifactID, evidence.MeasuredAt),
+		evidence,
+	)
 }
 
 func okrStateCheck(key string, revision modapi.RecordRevision) modapi.RecordOperation {
@@ -598,5 +568,5 @@ func (s *okrStore) ingestBoundArtifactWithAdmission(ctx context.Context, ticket 
 	in.TenureID = okrwire.TenureID(b.Tenure)
 	in.CycleID = okrwire.CycleID(ticket.cycle)
 	in.ArtifactID = okrwire.ArtifactID("bound-" + okrIDHash(ticket.cycle) + "-" + okrIDHash(b.Task) + "-" + okrIDHash(occurrence))
-	return s.ingestArtifactWithAdmission(ctx, in, &ticket, admission)
+	return s.ingestArtifactWithAdmission(ctx, in, &ticket, occurrence, admission)
 }

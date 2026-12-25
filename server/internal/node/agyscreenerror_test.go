@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -39,7 +40,7 @@ func agyErrorScreen(conversation string, index int, warning ...string) string {
 func agySilentTurn(inputAt time.Time) agyTurnEvidence {
 	created := inputAt.UTC().Format(time.RFC3339Nano)
 	zero, one, two := 0, 1, 2
-	return summarizeAgyTurn([]agyStep{*newAgyStep().SetIndex(&zero).SetSeq(1).SetType("USER_INPUT").SetSource("USER_EXPLICIT").SetContent("hello").SetCreatedAt(created), *newAgyStep().SetIndex(&one).SetSeq(2).SetType("PLANNER_RESPONSE").SetStatus("DONE").SetContent("Hi.").SetCreatedAt(created), *newAgyStep().SetIndex(&two).SetSeq(3).SetType("USER_INPUT").SetSource("USER_EXPLICIT").SetContent("what is next?").SetCreatedAt(created)})
+	return agytranscript.SummarizeTurn([]agyStep{*newAgyStep().SetIndex(&zero).SetSeq(1).SetType("USER_INPUT").SetSource("USER_EXPLICIT").SetContent("hello").SetCreatedAt(created), *newAgyStep().SetIndex(&one).SetSeq(2).SetType("PLANNER_RESPONSE").SetStatus("DONE").SetContent("Hi.").SetCreatedAt(created), *newAgyStep().SetIndex(&two).SetSeq(3).SetType("USER_INPUT").SetSource("USER_EXPLICIT").SetContent("what is next?").SetCreatedAt(created)})
 }
 
 // The error read off the screen ends the turn as an exported error step would: a usage limit, with no work before it.
@@ -302,7 +303,7 @@ func TestAgyTurnWithScreenErrorGapAndSystemWakeActivity(t *testing.T) {
 		// Non-explicit USER_INPUT (e.g. SYSTEM_WAKE) starts a new turn and must clear previous turn's activity.
 		created := at.UTC().Format(time.RFC3339Nano)
 		zero, one, two := 0, 1, 2
-		ev := summarizeAgyTurn([]agyStep{*newAgyStep().SetIndex(&zero).SetSeq(1).SetType("USER_INPUT").SetSource("USER_EXPLICIT").SetContent("check repo").SetCreatedAt(created), *newAgyStep().SetIndex(&one).SetSeq(2).SetType("PLANNER_RESPONSE").SetStatus("DONE").SetCreatedAt(created).SetToolCalls([]*agyToolCall{newAgyToolCall().SetName("run_command").SetArgs([]byte(`{"CommandLine":"git status"}`))}), *newAgyStep().SetIndex(&two).SetSeq(3).SetType("USER_INPUT").SetSource("SYSTEM_WAKE").SetContent("timer fired").SetCreatedAt(created)})
+		ev := agytranscript.SummarizeTurn([]agyStep{*newAgyStep().SetIndex(&zero).SetSeq(1).SetType("USER_INPUT").SetSource("USER_EXPLICIT").SetContent("check repo").SetCreatedAt(created), *newAgyStep().SetIndex(&one).SetSeq(2).SetType("PLANNER_RESPONSE").SetStatus("DONE").SetCreatedAt(created).SetToolCalls([]*agyToolCall{newAgyToolCall().SetName("run_command").SetArgs([]byte(`{"CommandLine":"git status"}`))}), *newAgyStep().SetIndex(&two).SetSeq(3).SetType("USER_INPUT").SetSource("SYSTEM_WAKE").SetContent("timer fired").SetCreatedAt(created)})
 		if ev.Activity() != "" || ev.ActivityWords() != "" {
 			t.Fatalf("SYSTEM_WAKE leaked previous turn activity: activity=%q words=%q", ev.Activity(), ev.ActivityWords())
 		}

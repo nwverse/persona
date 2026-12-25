@@ -516,7 +516,7 @@ func (m *Machine) setSessionListRaws(list []proto.Session, raws []string) {
 	m.setSessionListState(list, raws, false)
 }
 
-func (m *Machine) setSessionListState(list []proto.Session, raws []string, incomplete bool) {
+func (m *Machine) setSessionListState(list []proto.Session, raws []string, incomplete bool) []proto.Session {
 	var newDeletions []string
 	for _, row := range list {
 		if row.IsDeleted() && !m.conversationDeleted(row.SessionID) {
@@ -578,6 +578,7 @@ func (m *Machine) setSessionListState(list []proto.Session, raws []string, incom
 	for _, id := range unsettled {
 		go m.settleEnded(id)
 	}
+	return list
 }
 
 // keptList is a kept list as rawsOf names it: where its sessions are and how many. A list is never changed in place
