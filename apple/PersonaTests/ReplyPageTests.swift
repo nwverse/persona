@@ -131,6 +131,13 @@ import PersonaWire
         await #expect(throws: APIError.self) { _ = try await hub.client.replyPage(ref: "studio") }
     }
 
+    /// Its doctype comes first, or its body would be as tall as its window; the policy still comes before anything of the page.
+    @Test func aPageIsLoadedAsADocumentOfItsOwn() {
+        let page = sandboxDocument("<h1>Latency</h1>", standards: true), card = sandboxDocument("<h1>Latency</h1>", standards: false)
+        #expect(page == "<!doctype html>\n" + card)
+        #expect(card.hasPrefix(#"<meta http-equiv="Content-Security-Policy" content="default-src 'none';"#) && card.hasSuffix("<h1>Latency</h1>"))
+    }
+
     @Test func theIPhoneAppSaysItDrawsThem() {
         #expect(LiveConnection.helloFeatures(RequestClientMetadata(platform: .iOS, surface: .app, version: "1")).contains("visualizations"))
         for other in [RequestClientMetadata(platform: .macOS, surface: .app, version: "1"), RequestClientMetadata(platform: .visionOS, surface: .app, version: "1"),

@@ -3971,3 +3971,11 @@ says Not Turned On, and the main screen shows no outage notice (`PushHealth.stat
 device has registered (`PushRegistrar.refreshRoute` waits for an APNs token and no registration on its way): a
 never-asked device has none, and the read records a missing route that shows as an outage the moment the user allows.
 The first Allow also forgets a missing route read before, which an older version's Settings page wrote.
+
+## A page without its doctype first is as tall as its window (#41217)
+
+WebKit lays a document out in quirks mode when anything stands before its doctype, such as the policy's `<meta>` that the HTML
+cards' sandbox puts first. Its body then fills the window: a page of 310 px in a web view of 640 measures 640, and the card had an
+empty half. A table's text also falls back to 16 px. `SandboxedHTMLView(standards: true)` puts a doctype before the policy; the
+height is then the root element's, which has the body's margins in it. A web view's process can also take seconds to start (18 on
+a hosted simulator): count what a page should do in time from `onStart`, not from when the view is made.

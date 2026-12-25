@@ -216,7 +216,7 @@ struct ReplyPageCard: View, Equatable {
     }
 
     private func sandbox(_ page: String, fills: Bool) -> some View {
-        SandboxedHTMLView(html: page, themeTokens: HTMLThemeTokens.current(for: scheme), displayMode: fills ? .fullscreen : .inline,
+        SandboxedHTMLView(html: page, themeTokens: HTMLThemeTokens.current(for: scheme), displayMode: fills ? .fullscreen : .inline, standards: true,
                           onRequest: { _ in }, // it may ask to answer or to open a link: a reply's page never does either
                           onResize: { if !fills { drew($0) } },
                           onUnavailable: { failure = Failure(); expanded = false },
@@ -227,7 +227,9 @@ struct ReplyPageCard: View, Equatable {
     private var fullScreen: some View {
         NavigationStack {
             Group { if let page { sandbox(page, fills: true) } }
+                .padding(.horizontal, Theme.Space.l)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(EditorialV35.card) // the page's own surface, to the edges
                 .ignoresSafeArea(edges: .bottom)
                 .navigationTitle(name)
                 .navigationBarTitleDisplayMode(.inline)
