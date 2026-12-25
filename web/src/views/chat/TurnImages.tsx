@@ -77,7 +77,9 @@ function Tile({ img, mid, sid, cwd, h, onResize, onOpen }: { img: TurnImage; mid
   const { size, imageProps } = useIntrinsicImageSize(metadataRatio === undefined ? thumb : undefined);
   // Keep the strip's height fixed when a picture loads and its tile widens or narrows.
   const ratio = metadataRatio ?? imageAspectRatio(size) ?? 1;
-  const w = Math.round(h * Math.max(h === ONE_H ? 0.75 : 1, Math.min(1.78, ratio)));
+  // A lone picture's box takes the shapes of a single photo in a message (PhotoGrid.tsx lonePicture): no bands around it.
+  const [min, max] = h === ONE_H ? [0.5, 3] : [1, 1.78];
+  const w = Math.round(h * Math.max(min, Math.min(max, ratio)));
   useLayoutEffect(onResize, [w, onResize]);
   return (
     <button
@@ -86,7 +88,7 @@ function Tile({ img, mid, sid, cwd, h, onResize, onOpen }: { img: TurnImage; mid
       title={[img.label, meta(img)].filter(Boolean).join(" · ")}
       aria-label={img.label}
       className="group relative shrink-0 overflow-hidden rounded-[10px] bg-field shadow-hairline outline-none focus-visible:ring-2 focus-visible:ring-accent"
-      style={{ width: w, height: h, animation: "fade-in 220ms ease-out both" }}
+      style={{ width: w, maxWidth: h === ONE_H ? "100%" : undefined, height: h, animation: "fade-in 220ms ease-out both" }}
     >
       <ChatPicture
         kind="turn"
