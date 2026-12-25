@@ -293,12 +293,9 @@ func liveAssistant(row proto.Session, manager string) bool {
 	return outboundonce.LiveAssistant(row, manager)
 }
 
-func (s *Service) callerPorts(ctx context.Context, machine, self string, useDirection bool) outboundonce.CallerPorts {
+func (s *Service) callerPorts(ctx context.Context, machine, self string) outboundonce.CallerPorts {
 	cfg := s.settings(ctx)
-	home := cfg.MachineID
-	if useDirection {
-		home = cmp.Or(s.directionMachine(ctx, cfg, self), home)
-	}
+	home := cmp.Or(s.directionMachine(ctx, cfg, self), cfg.MachineID)
 	if s.isMain(ctx, self) {
 		home = cfg.mainRouteMachine()
 	}
@@ -320,7 +317,7 @@ func (s *Service) callerPorts(ctx context.Context, machine, self string, useDire
 //     noted conversation spaces, and any open task's todoPolicy)
 func (s *Service) internalAgentSendSafe(ctx context.Context, machine, self string, target Device, agent proto.Session) (proto.Session, bool) {
 	return outboundonce.CheckInternalAgentSend(outboundonce.NewAgentSendPorts(
-		s.callerPorts(ctx, machine, self, true), s.supervises(ctx, self), target.ID, agent.SessionID,
+		s.callerPorts(ctx, machine, self), s.supervises(ctx, self), target.ID, agent.SessionID,
 		func(id string) bool { d, ok := s.device(ctx, id); return ok && d.Kind != "hub" },
 		func(sp string) bool { p := s.trackPolicy(ctx, sp); return p.ConfirmOutbound || p.Redact },
 		func() bool { p := s.selfPolicy(ctx, self); return p.ConfirmOutbound || p.Redact },
@@ -467,31 +464,67 @@ func (s *Service) confirmOutboundTo(ctx context.Context, machine, self, targetMa
 	return s.confirmOutboundHandoff(ctx, machine, self, targetMachine, targetSession, newDescendant, nil, tool, text, summary, input)
 }
 
+// targetSpaceAllowed reports whether a verified caller in callerSpace may target targetSpace internally.
+func (s *Service) targetSpaceAllowed(ctx context.Context, callerSpace, targetSpace string) bool {
+	tp := s.trackPolicy(ctx, targetSpace)
+	return outboundonce.TargetSpaceAllowed(callerSpace, s.trackPolicy(ctx, callerSpace).DenyMainRead, targetSpace, tp.ConfirmOutbound, tp.Redact, tp.DenyMainRead)
+}
+
+// planTargetsInternal verifies every planned task targets an owned non-hub machine and allowed non-isolated space.
+func (s *Service) planTargetsInternal(ctx context.Context, home, space string, tasks []PlanTask) bool {
+	allowDir := func(d Device, dir string) bool {
+		return s.targetSpaceAllowed(ctx, space, s.spaceSlugAt(ctx, d, proto.ExpandHome(dir, d.Home)))
+	}
+	return outboundonce.CheckPlanTargets(len(tasks), func(i int) outboundonce.PlanTarget {
+		t, sp, ex := tasks[i], "", ""
+		if t.spaceWorkspace() {
+			sp = t.Workspace.Space
+		} else if t.Workspace != nil && t.Workspace.Mode == workspaceExisting {
+			ex = t.Workspace.Existing
+		}
+		return outboundonce.NewPlanTarget(t.Machine, sp, t.spaceWorkspace(), taskRunDir(t), ex, t.ReuseTodo)
+	}, outboundonce.NewPlanTargetPorts(
+		func(m string) bool { d, ok := s.machineByName(ctx, m); return ok && d.Kind != "hub" },
+		func(sp string) bool { return s.targetSpaceAllowed(ctx, space, sp) },
+		func(m, dir string) bool {
+			if m != "" {
+				d, ok := s.machineByName(ctx, m)
+				return ok && allowDir(d, dir)
+			}
+			return allowDir(Device{}, dir) && !slices.ContainsFunc(s.devices(ctx), func(d Device) bool { return !allowDir(d, dir) })
+		},
+		func(id string) bool {
+			td, ok, err := s.todo(ctx, id)
+			return err != nil || ok && s.todoPolicyBlocked(ctx, home, td, true)
+		},
+	))
+}
+
 // internalTodoCallerSafe verifies that conversation self is a live same-manager non-isolated caller.
 func (s *Service) internalTodoCallerSafe(ctx context.Context, machine, self, space string, known bool) (string, bool) {
 	return outboundonce.VerifyTodoCaller(outboundonce.NewTodoCallerPorts(
-		s.callerPorts(ctx, machine, self, true), space, known,
-		func(home string) bool { return s.sessionSpacePolicyBlocked(ctx, home, self) },
-		func(sp string) bool { p := s.trackPolicy(ctx, sp); return p.ConfirmOutbound || p.Redact },
+		s.callerPorts(ctx, machine, self), space, known,
+		func(home string) bool { return s.sessionSpacePolicyBlocked(ctx, home, self, true) },
+		func(sp string) bool { return s.trackPolicy(ctx, sp).blocksTaskTransfer(true) },
 		func(ids []string) (map[string]string, error) { return s.readNotedSpaces(ctx, ids) },
-		func(sp string) bool { return s.trackPolicy(ctx, sp).blocksTaskTransfer() },
+		func(sp string) bool { return s.trackPolicy(ctx, sp).blocksTaskTransfer(true) },
 	))
 }
 
 // internalTodoOwned verifies that taskID exists, is non-isolated under this manager, and is owned or supervised by self.
-func (s *Service) internalTodoOwned(ctx context.Context, home, self, space, taskID string) bool {
+func (s *Service) internalTodoOwned(ctx context.Context, home, self, taskID string) bool {
 	t, found, err := s.todo(ctx, taskID)
-	toMain := space == ""
 	var snap outboundonce.TodoTargetSnapshot
 	if taskID != "" && err == nil && found {
 		agents := make([][2]string, len(t.Agents))
 		for i, ag := range t.Agents {
 			agents[i] = [2]string{ag.MachineID, ag.SessionID}
 		}
-		snap = outboundonce.NewTodoTargetSnapshot(true, s.todoPolicyBlocked(ctx, home, t, toMain), t.Origin, supervisorOf(t), t.DirectionID, t.ConversationID, s.governsSpaceTask(ctx, self, t), agents)
+		snap = outboundonce.NewTodoTargetSnapshot(true, s.todoPolicyBlocked(ctx, home, t, true), t.Origin, supervisorOf(t), t.DirectionID, t.ConversationID, s.governsSpaceTask(ctx, self, t), agents)
 	}
 	return outboundonce.VerifyTodoOwned(outboundonce.NewTodoOwnedPorts(
-		s.id, home, self, toMain, snap, s.canonical,
+		s.id, home, self, true, snap, s.canonical,
+		func(id string) bool { d, ok := s.device(ctx, id); return ok && d.Kind != "hub" },
 		func(m, sid string) (proto.Session, bool) { return s.session(ctx, m, sid) },
 		func(h, sid string, tm bool) bool { return s.sessionSpacePolicyBlocked(ctx, h, sid, tm) },
 		func(ids []string) (map[string]string, error) { return s.readNotedSpaces(ctx, ids) },
@@ -502,19 +535,10 @@ func (s *Service) internalTodoOwned(ctx context.Context, home, self, space, task
 // outboundVerdict classifies the call boundary through outboundonce.BoundaryInside and preserves matched categories.
 func (s *Service) outboundVerdict(ctx context.Context, machine, self, targetMachine, targetSession string, newDescendant bool, tool, text, space string, known bool, input json.RawMessage) outboundonce.PrivacyOutcome {
 	boundary := privacy.BoundaryOutside()
-	var home string
-	var callerChecked, callerSafe bool
-	checkCaller := func() bool {
-		if !callerChecked {
-			home, callerSafe = s.internalTodoCallerSafe(ctx, machine, self, space, known)
-			callerChecked = true
-		}
-		return callerSafe
-	}
 	in := outboundonce.NewBoundaryInput(machine, self, targetMachine, targetSession, newDescendant, tool, space, known, input)
 	if outboundonce.BoundaryInside(in, outboundonce.NewBoundaryPorts(
-		checkCaller,
-		func(id string) bool { return checkCaller() && s.internalTodoOwned(ctx, home, self, space, id) },
+		func() (string, bool) { return s.internalTodoCallerSafe(ctx, machine, self, space, known) },
+		func(home, id string) bool { return s.internalTodoOwned(ctx, home, self, id) },
 		func(id string) bool { d, ok := s.device(ctx, s.canonical(id)); return ok && d.Kind != "hub" },
 		func() bool {
 			return s.sameOwnerInternalAgentSend(ctx, machine, self, Device{ID: targetMachine}, proto.Session{SessionID: targetSession})

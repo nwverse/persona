@@ -1490,8 +1490,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if dispatch.spaceWorkspace() {
 				targetSpace = dispatch.Workspace.Space
 			}
-			targetPol := s.trackPolicy(ctx, targetSpace)
-			if am.Kind != "hub" && (targetSpace == "" || targetSpace == callerSpace) && !targetPol.ConfirmOutbound && !targetPol.Redact && !targetPol.DenyMainRead {
+			if am.Kind != "hub" && s.targetSpaceAllowed(ctx, callerSpace, targetSpace) {
 				target = am.ID
 			}
 			if ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, target, "", false, name, a.Prompt, where+"\n\n"+a.Prompt, sharedelegation.WithoutSecretEnv(args)); err != nil {

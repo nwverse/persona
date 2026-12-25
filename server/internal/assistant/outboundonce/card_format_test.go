@@ -61,6 +61,16 @@ func TestFormatCardSummaryThreeElementsAcrossLocales(t *testing.T) {
 			},
 		},
 		{
+			name: "en pure transfer_supervision todo_update",
+			lang: i18n.En,
+			det:  NewCardDetails("todo_update", "", "Quarterly roadmap", "", json.RawMessage(`{"id":"todo_9","transfer_supervision":true}`), "confirm", true, true, false, nil, nil, true),
+			wants: []string{
+				"Destination: To-do: Quarterly roadmap",
+				"Content: transfer_supervision: true",
+				"Why privacy check triggered: Protected space “confirm” confirms all outbound actions",
+			},
+		},
+		{
 			name: "en empty content metadata action",
 			lang: i18n.En,
 			det:  NewCardDetails("agent_modes", "Worker · box", "", "", nil, "confirm", true, true, false, nil, nil, true),

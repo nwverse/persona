@@ -107,14 +107,32 @@ func TestTaskWriteStaysInternal(t *testing.T) {
 	if TaskWriteStaysInternal("todo_create", json.RawMessage(`{"title":"Other conv","conversation_id":"conv-2"}`), "conv-1") {
 		t.Fatal("cross-conversation todo_create must not stay internal")
 	}
-	if !TaskWriteStaysInternal("todo_update", json.RawMessage(`{"id":"todo_1","notes":"updated","direction_id":null}`), "conv-1") {
-		t.Fatal("normal todo_update with null direction_id should stay internal")
+	if TaskWriteStaysInternal("todo_create", json.RawMessage(`{"title":"Auto","audience":"autonomous"}`), "conv-1") {
+		t.Fatal("todo_create with explicit audience must not stay internal")
+	}
+	if TaskWriteStaysInternal("todo_create", json.RawMessage(`{"title":"Piece","part_of":"todo_parent"}`), "conv-1") {
+		t.Fatal("todo_create with non-empty part_of must not stay internal")
+	}
+	if !TaskWriteStaysInternal("todo_create", json.RawMessage(`{"title":"Clear","part_of":null,"audience":""}`), "conv-1") {
+		t.Fatal("todo_create with null part_of and empty audience should stay internal")
+	}
+	if TaskWriteStaysInternal("todo_create", json.RawMessage(`{"title":"Bad","part_of":123}`), "conv-1") {
+		t.Fatal("non-string part_of must fail closed")
+	}
+	if !TaskWriteStaysInternal("todo_update", json.RawMessage(`{"id":"todo_1","notes":"updated","direction_id":null,"part_of":""}`), "conv-1") {
+		t.Fatal("normal todo_update with null direction_id and empty part_of should stay internal")
 	}
 	if TaskWriteStaysInternal("todo_update", json.RawMessage(`{"id":"todo_1","transfer_supervision":true}`), "conv-1") {
 		t.Fatal("transfer_supervision must not stay internal")
 	}
 	if TaskWriteStaysInternal("todo_update", json.RawMessage(`{"id":"todo_1","direction_id":"lead-2"}`), "conv-1") {
 		t.Fatal("reassigning direction_id to another supervisor must not stay internal")
+	}
+	if TaskWriteStaysInternal("todo_update", json.RawMessage(`{"id":"todo_1","audience":"autonomous"}`), "conv-1") {
+		t.Fatal("todo_update with explicit audience must not stay internal")
+	}
+	if TaskWriteStaysInternal("todo_update", json.RawMessage(`{"id":"todo_1","part_of":"todo_parent"}`), "conv-1") {
+		t.Fatal("todo_update attaching part_of must not stay internal")
 	}
 	if TaskWriteStaysInternal("todo_update", json.RawMessage(`{bad`), "conv-1") {
 		t.Fatal("malformed todo_update JSON must fail closed")
@@ -138,6 +156,17 @@ func TestTaskWriteTextAndNormalize(t *testing.T) {
 	if norm := NormalizeOutboundText("todo_update", "", raw); norm != got {
 		t.Fatalf("NormalizeOutboundText(todo_update empty) = %q, want %q", norm, got)
 	}
+	createRaw := json.RawMessage(`{"title":"Topic item","notes":"Passport TEST-0001","topic_message_id":"om_1"}`)
+	if norm := NormalizeOutboundText("todo_create", "", createRaw); !strings.Contains(norm, "title: Topic item") || !strings.Contains(norm, "notes: Passport TEST-0001") || strings.Contains(norm, "om_1") {
+		t.Fatalf("NormalizeOutboundText(todo_create empty) = %q", norm)
+	}
+	if norm := NormalizeOutboundText("task_create", "", createRaw); !strings.Contains(norm, "notes: Passport TEST-0001") {
+		t.Fatalf("NormalizeOutboundText(task_create empty) = %q", norm)
+	}
+	transferOnly := json.RawMessage(`{"id":"todo_1","transfer_supervision":true}`)
+	if gotTransfer := TaskWriteText(transferOnly); gotTransfer != "transfer_supervision: true" {
+		t.Fatalf("TaskWriteText(transfer_supervision only) = %q, want transfer_supervision: true", gotTransfer)
+	}
 	if norm := NormalizeOutboundText("agent_send", "raw agent text", raw); norm != "raw agent text" {
 		t.Fatalf("NormalizeOutboundText(agent_send) mutated text: %q", norm)
 	}
@@ -146,8 +175,8 @@ func TestTaskWriteTextAndNormalize(t *testing.T) {
 func TestBoundaryInsideUnifiedClasses(t *testing.T) {
 	basePorts := func() BoundaryPorts {
 		return NewBoundaryPorts(
-			func() bool { return true },
-			func(id string) bool { return id == "todo_owned" },
+			func() (string, bool) { return "m1", true },
+			func(_, id string) bool { return id == "todo_owned" },
 			func(m string) bool { return m == "m1" || m == "m2" },
 			func() bool { return true },
 			func() bool { return false },
@@ -181,16 +210,84 @@ func TestBoundaryInsideUnifiedClasses(t *testing.T) {
 	if BoundaryInside(NewBoundaryInput("m1", "s1", "", "", false, "agent_start", "", true, nil), basePorts()) {
 		t.Fatal("agent_start without target machine must stay outside boundary")
 	}
-	unsafeCaller := NewBoundaryPorts(func() bool { return false }, func(string) bool { return true }, func(string) bool { return true }, func() bool { return true }, func() bool { return false })
+	unsafeCaller := NewBoundaryPorts(func() (string, bool) { return "", false }, func(string, string) bool { return true }, func(string) bool { return true }, func() bool { return true }, func() bool { return false })
 	if BoundaryInside(NewBoundaryInput("m1", "s1", "m1", "", false, "agent_start", "", true, nil), unsafeCaller) {
 		t.Fatal("agent_start from unsafe/isolated/guest caller must stay outside boundary")
 	}
 	if !BoundaryInside(NewBoundaryInput("m1", "s1", "m2", "w1", false, "a2a_send", "", true, nil), basePorts()) {
 		t.Fatal("same-owner a2a_send should be inside boundary")
 	}
-	unverifiedAgent := NewBoundaryPorts(func() bool { return true }, func(string) bool { return true }, func(string) bool { return true }, func() bool { return false }, func() bool { return false })
+	unverifiedAgent := NewBoundaryPorts(func() (string, bool) { return "m1", true }, func(string, string) bool { return true }, func(string) bool { return true }, func() bool { return false }, func() bool { return false })
 	if BoundaryInside(NewBoundaryInput("m1", "s1", "m2", "w1", false, "a2a_send", "", true, nil), unverifiedAgent) {
 		t.Fatal("unverified a2a_send must stay outside boundary")
+	}
+}
+
+func TestTargetSpaceAndPlanTargetsAndNilPorts(t *testing.T) {
+	if !TargetSpaceAllowed("", false, "", false, false, false) {
+		t.Fatal("main to ordinary dir should be allowed")
+	}
+	if !TargetSpaceAllowed("qa-plain", false, "", false, false, false) {
+		t.Fatal("plain space to ordinary dir should be allowed")
+	}
+	if !TargetSpaceAllowed("qa-plain", false, "qa-plain", false, false, false) {
+		t.Fatal("plain space to own dir should be allowed")
+	}
+	if TargetSpaceAllowed("restricted", true, "", false, false, false) {
+		t.Fatal("restricted (DenyMainRead) caller must not escape to ordinary dir")
+	}
+	if TargetSpaceAllowed("restricted", true, "restricted", false, false, true) {
+		t.Fatal("DenyMainRead target space must remain gated")
+	}
+	if TargetSpaceAllowed("qa-plain", false, "other-plain", false, false, false) {
+		t.Fatal("cross-space dispatch must remain gated")
+	}
+	if TargetSpaceAllowed("", false, "health", true, true, true) {
+		t.Fatal("main to health space must remain gated")
+	}
+
+	okPorts := NewPlanTargetPorts(
+		func(m string) bool { return m == "box" },
+		func(sp string) bool { return sp == "" || sp == "qa-plain" },
+		func(_, dir string) bool { return !strings.Contains(dir, "health") },
+		func(id string) bool { return id == "todo-health" },
+	)
+	if !PlanTargetsInternal([]PlanTarget{NewPlanTarget("box", "", false, "/code/app", "", "")}, okPorts) {
+		t.Fatal("valid plan target should pass")
+	}
+	if PlanTargetsInternal([]PlanTarget{NewPlanTarget("member-hub", "", false, "/code/app", "", "")}, okPorts) {
+		t.Fatal("member-hub or unknown machine must fail closed")
+	}
+	if PlanTargetsInternal([]PlanTarget{NewPlanTarget("box", "", false, "/home/.persona/health/work", "", "")}, okPorts) {
+		t.Fatal("protected target directory must fail closed")
+	}
+	if PlanTargetsInternal([]PlanTarget{NewPlanTarget("box", "", false, "/code/app", "", "todo-health")}, okPorts) {
+		t.Fatal("isolated reused todo must fail closed")
+	}
+
+	// Zero-value ports must fail closed without panicking across all exported helpers.
+	for _, tool := range []string{"task_create", "task_update", "agent_start", "a2a_send", "web_publish"} {
+		if BoundaryInside(NewBoundaryInput("m1", "s1", "m1", "w1", false, tool, "", true, json.RawMessage(`{"id":"t1"}`)), BoundaryPorts{}) {
+			t.Fatalf("BoundaryInside(%s) with zero ports must fail closed", tool)
+		}
+	}
+	if _, _, ok := VerifyCaller(CallerPorts{}); ok {
+		t.Fatal("VerifyCaller with zero ports must fail closed")
+	}
+	if _, ok := CheckInternalAgentSend(AgentSendPorts{supervises: true, targetID: "m1", agentSessionID: "a1"}); ok {
+		t.Fatal("CheckInternalAgentSend with zero ports must fail closed")
+	}
+	if _, ok := VerifyTodoCaller(TodoCallerPorts{known: true}); ok {
+		t.Fatal("VerifyTodoCaller with zero ports must fail closed")
+	}
+	if VerifyTodoOwned(TodoOwnedPorts{snap: NewTodoTargetSnapshot(true, false, "s1", "", "", "", false, nil)}) {
+		t.Fatal("VerifyTodoOwned with zero ports must fail closed")
+	}
+	if CheckPlanTargets(1, nil, okPorts) || PlanTargetsInternal([]PlanTarget{NewPlanTarget("box", "", false, "/code/app", "", "")}, PlanTargetPorts{}) {
+		t.Fatal("PlanTargetsInternal with nil callbacks must fail closed")
+	}
+	if got := ResolveTargetLabel("box", "s1", nil, nil, nil); got != "s1 · box" {
+		t.Fatalf("ResolveTargetLabel with nil callbacks = %q", got)
 	}
 }
 
@@ -199,9 +296,12 @@ func TestVerifyCallerAndTodoOwnedBoundaries(t *testing.T) {
 		"m1/self":         {SessionID: "self", MachineID: "m1", Assistant: true, Status: proto.StatusIdle},
 		"m1/foreign-orig": {SessionID: "foreign-orig", MachineID: "m1", Assistant: true, Manager: "other-mgr"},
 		"m2/foreign-ag":   {SessionID: "foreign-ag", MachineID: "m2", Manager: "other-mgr"},
+		"m2/noted-ag":     {SessionID: "noted-ag", MachineID: "m2", Status: proto.StatusIdle},
+		"hub/hub-ag":      {SessionID: "hub-ag", MachineID: "hub", Status: proto.StatusIdle},
 	}
 	lookup := func(m, s string) (proto.Session, bool) { r, ok := sess[m+"/"+s]; return r, ok }
 	idFn := func(s string) string { return s }
+	ownMachine := func(m string) bool { return m == "m1" || m == "m2" }
 	noOutward := func(string, string) bool { return false }
 	noGuest := func(string, string) bool { return false }
 
@@ -216,16 +316,25 @@ func TestVerifyCallerAndTodoOwnedBoundaries(t *testing.T) {
 	}
 
 	noSessBlock := func(string, string, bool) bool { return false }
-	noNoted := func([]string) (map[string]string, error) { return map[string]string{}, nil }
-	noTrackBlock := func(string, bool) bool { return false }
+	notedFn := func([]string) (map[string]string, error) { return map[string]string{"noted-ag": "health"}, nil }
+	trackBlock := func(sp string, _ bool) bool { return sp == "health" }
 
-	if !VerifyTodoOwned(NewTodoOwnedPorts("mgr-1", "m1", "self", true, NewTodoTargetSnapshot(true, false, "self", "", "", "", false, nil), idFn, lookup, noSessBlock, noNoted, noTrackBlock)) {
+	if !VerifyTodoOwned(NewTodoOwnedPorts("mgr-1", "m1", "self", true, NewTodoTargetSnapshot(true, false, "self", "", "", "", false, nil), idFn, ownMachine, lookup, noSessBlock, notedFn, trackBlock)) {
 		t.Fatal("owned todo should pass")
 	}
-	if VerifyTodoOwned(NewTodoOwnedPorts("mgr-1", "m1", "self", true, NewTodoTargetSnapshot(true, false, "self", "", "", "", false, [][2]string{{"m2", "foreign-ag"}}), idFn, lookup, noSessBlock, noNoted, noTrackBlock)) {
+	if VerifyTodoOwned(NewTodoOwnedPorts("mgr-1", "m1", "self", true, NewTodoTargetSnapshot(true, false, "self", "", "", "", false, [][2]string{{"m2", "foreign-ag"}}), idFn, ownMachine, lookup, noSessBlock, notedFn, trackBlock)) {
 		t.Fatal("todo with foreign-manager agent must fail closed")
 	}
-	if VerifyTodoOwned(NewTodoOwnedPorts("mgr-1", "m1", "self", true, NewTodoTargetSnapshot(true, false, "foreign-orig", "", "", "", true, nil), idFn, lookup, noSessBlock, noNoted, noTrackBlock)) {
+	if VerifyTodoOwned(NewTodoOwnedPorts("mgr-1", "m1", "self", true, NewTodoTargetSnapshot(true, false, "self", "", "", "", false, [][2]string{{"m2", "noted-ag"}}), idFn, ownMachine, lookup, noSessBlock, notedFn, trackBlock)) {
+		t.Fatal("todo with agent noted in isolated space must fail closed")
+	}
+	if VerifyTodoOwned(NewTodoOwnedPorts("mgr-1", "m1", "self", true, NewTodoTargetSnapshot(true, false, "self", "", "", "", false, [][2]string{{"hub", "hub-ag"}}), idFn, ownMachine, lookup, noSessBlock, notedFn, trackBlock)) {
+		t.Fatal("todo with agent on member hub must fail closed")
+	}
+	if VerifyTodoOwned(NewTodoOwnedPorts("mgr-1", "m1", "self", true, NewTodoTargetSnapshot(true, false, "self", "", "", "", false, [][2]string{{"unknown-box", "ag-1"}}), idFn, ownMachine, lookup, noSessBlock, notedFn, trackBlock)) {
+		t.Fatal("todo with agent on unresolved machine must fail closed")
+	}
+	if VerifyTodoOwned(NewTodoOwnedPorts("mgr-1", "m1", "self", true, NewTodoTargetSnapshot(true, false, "foreign-orig", "", "", "", true, nil), idFn, ownMachine, lookup, noSessBlock, notedFn, trackBlock)) {
 		t.Fatal("todo with foreign-manager origin must fail closed")
 	}
 }

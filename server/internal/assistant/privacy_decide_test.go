@@ -28,15 +28,16 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 	s.trackReg.mu.Unlock()
 	s.tracksChanged()
 	platformtest.SetupRelaySessions(f.setSessions, s.recordSubagentLink)
+	_ = store.PutSetting(ctx, channelsStateKey, platformtest.RelayChannelState())
 
 	// A tagging timeout in an ordinary space uses the general default.
 	f.mu.Lock()
-	f.infoTagFails = true
+	f.infoTagFails, f.devices = true, platformtest.RelayDevices()
 	f.mu.Unlock()
 	checks := platformtest.OutboundChecks{
 		Confirm: s.confirmOutboundTo, Mutate: s.confirmCrossSpaceMutation, Send: s.toolConversationSend, RunTool: s.runTool, Action: s.Action,
-		PlanConfirm: func(ctx context.Context, m, caller, tm, title, prompt string) bool {
-			p, _ := s.applyPlanPrivacy(ctx, m, caller, []PlanTask{{Title: title, Machine: tm, Cwd: "/code/gateway", Prompt: prompt}})
+		PlanConfirm: func(ctx context.Context, m, caller, tm, cwd, title, prompt string) bool {
+			p, _ := s.applyPlanPrivacy(ctx, m, caller, []PlanTask{{Title: title, Machine: tm, Cwd: cwd, Prompt: prompt}})
 			return p.ConfirmOutbound
 		},
 		Pending: s.pendingQuestions, TagCalls: f.infoTagCalls, Await: func() (proto.Interaction, bool) { return awaitCard(s) },
@@ -46,8 +47,7 @@ func TestPrivacyDecideSpaceTimeoutAndCustodyBoundary(t *testing.T) {
 
 	// 2. Tagged sensitive text handed to own custody descendant -> inside boundary, no card.
 	f.mu.Lock()
-	f.infoTagFails = false
-	f.infoTag = `{"categories":["legal_id"]}`
+	f.infoTagFails, f.infoTag = false, `{"categories":["legal_id"]}`
 	f.mu.Unlock()
 	checks.CheckDescendant(t, ctx)
 	checks.CheckLocalTask(t, ctx, s.confirmOutbound, store.AddInfoCategories)
