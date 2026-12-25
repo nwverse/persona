@@ -633,6 +633,9 @@ nothing looked broken: every bubble had text in it.
   nothing and a rule about attributing nothing pull in different directions there, and only "keep it, folded" satisfies both.
 - Decide whose session it is by what its transcript says on disk (Claude Code's `entrypoint`, a rollout's `originator`), not
   by whether the engine runs: history is read when it does not.
+- The chats on disk hold most of what an engine writes, not all of it. A chat that changed its agent, a group room and the
+  prompts after a restart were in none of those at hand. List every place in the engine that sends a message, then play
+  the scenes in a throwaway one and read what the agent was really given.
 - "Nothing to say" is a state of the turn, not a text. As a text it became the last words, a finished turn, a push, a
   task's answer and an unread mark, each in its own place; as a flag on the item and the row, each of them asks once.
   What stands is what was said before, and `updated_at` must stay the truth, or archiving and idle rules misfire.
