@@ -715,6 +715,8 @@ Chat page:
     node checks screen then /rewind; success notice and restores message into App input if Claude input cleared, failures explain (old hub, full-permission credential required, node refusal).
     Rewound turns refetch on `history` change. Six buttons divide chat width when needed. Mock `MOCK_REWIND=1`,
     review session, `-showRewind bar|ask|run` (bar / picker / directly rewind chat only).
+  - A source message the page cut (`Item.fullSize`) reads the rest as it is lifted (`MessageRest`): the bar says it is loading, or why it could not
+    be read. Copy, Select Text, Quote, Forward and Share wait for all of it, and ask again after a failure; so do a swipe and the row's shortcuts.
   - Rewind to any point (#41719, web #40310, `RewindPoints.swift`, `RewindPointSheet.swift`): in a Persona conversation with
     `capabilities.rewind_any_point`, Rewind is in the menu of every message and reply, whoever started the turn (a relayed or supervision
     message opens its menu on a long press only there). It asks for a preview first and shows what goes; when the chat moves on meanwhile it

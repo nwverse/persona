@@ -1,6 +1,7 @@
 import SwiftUI
 import Testing
 @testable import Persona
+import PersonaModuleAPI
 import PersonaWire
 
 @MainActor
@@ -168,5 +169,152 @@ struct MessageSourceTests {
             try await Task.sleep(for: .milliseconds(50))
         }
         #expect(words(window).contains { $0.contains("Two tasks need a look") })
+    }
+
+    // MARK: A message the page cut
+
+    private static let ending = "Last line: approve the refund"
+
+    /// The hub, holding its answers back until told.
+    private final class Hub {
+        var asked = 0
+        var answers: [CheckedContinuation<String, Error>] = []
+        func read() async throws -> String {
+            asked += 1
+            return try await withCheckedThrowingContinuation { answers.append($0) }
+        }
+        func answer(_ result: Result<String, Error>) { answers.removeFirst().resume(with: result) }
+    }
+
+    /// A long source message never opened in the chat, and what lifts it, on a screen.
+    private func onScreen(_ menu: MessageMenu, _ hub: Hub, compact: String?) -> UIWindow {
+        var message = Item(id: "sup#0", seq: 1, role: "user", kind: .text, text: "First line: two tasks need a look")
+        message.fullSize = 90_000
+        let page = ZStack {
+            SourceMessage(item: message, source: MessageSource(kind: "supervision", title: "Retry loop"), compactLabel: compact)
+            MessageLiftLayer(menu: menu)
+        }
+        .environment(menu)
+        .environment(\.loadFullText, { _ in try await hub.read() })
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow()
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = UIHostingController(rootView: page)
+        window.isHidden = false
+        return window
+    }
+
+    private func until(_ window: UIWindow, _ done: () -> Bool) async throws {
+        for _ in 0..<60 where !done() {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
+    /// Presses the message, again until its row, which has just come on screen, takes it.
+    private func press(_ window: UIWindow, _ menu: MessageMenu, selecting: Bool = false) async throws {
+        try await until(window) {
+            guard menu.lift == nil else { return true }
+            menu.selected = menu.selected == nil ? "sup#0" : nil
+            menu.selectAfterLift = selecting ? "sup#0" : nil
+            return false
+        }
+        try #require(menu.lift != nil)
+    }
+
+    private func selected(_ view: UIView) -> [String] {
+        ((view as? UITextView).map { [$0.text ?? ""] } ?? []) + view.subviews.flatMap(selected)
+    }
+
+    private func tap(_ placement: MessageFooterPlacement, _ menu: MessageMenu) throws {
+        let bar = try #require(menu.lift?.bar)
+        try #require(MessageActionBar.actions(for: bar, menu: menu, placement: nil).first { $0.placement == placement }).perform()
+    }
+
+    private var whole: String { (["First line: two tasks need a look"] + (2...40).map { "Line \($0)" } + [Self.ending]).joined(separator: "\n") }
+
+    /// Lifted without having been opened: Select Text has every word once the hub answers, and nothing before.
+    @Test(arguments: [nil, "Morning check"]) func selectTextOnACutMessageWaitsForAllOfIt(compact: String?) async throws {
+        let menu = MessageMenu(), hub = Hub()
+        let window = onScreen(menu, hub, compact: compact)
+        defer { window.isHidden = true }
+        try await press(window, menu, selecting: true)
+        try await until(window) { hub.asked > 0 }
+        #expect(selected(window).isEmpty) // not the start of it
+        try #require(hub.asked == 1)
+        hub.answer(.success(whole))
+        try await until(window) { selected(window).contains { $0.contains(Self.ending) } }
+        #expect(selected(window).contains { $0.contains("First line") && $0.contains(Self.ending) })
+        #expect(hub.asked == 1)
+    }
+
+    /// Tapped before the hub answers, Copy, Quote, Forward and Share run with all of the message, once it has.
+    @Test(arguments: [MessageFooterPlacement.copy, .quote, .forward, .shareImage])
+    func theBarNeverHandsOverTheStartOfACutMessage(_ placement: MessageFooterPlacement) async throws {
+        let menu = MessageMenu(), hub = Hub()
+        var got: [String] = []
+        menu.quote = { text, _, _, _ in got.append(text) }
+        if placement == .forward { menu.forward = { got.append($0.text) } }
+        UIPasteboard.general.string = "before"
+        let window = onScreen(menu, hub, compact: nil)
+        defer { window.isHidden = true }
+        try await press(window, menu)
+        try await until(window) { hub.asked > 0 }
+        try tap(placement, menu)
+        #expect(got.isEmpty && menu.sharing == nil && UIPasteboard.general.string == "before")
+        try #require(hub.asked == 1)
+        hub.answer(.success(whole))
+        func words() -> String? {
+            switch placement {
+            case .copy: UIPasteboard.general.string
+            case .shareImage: menu.sharing?.text
+            default: got.first
+            }
+        }
+        try await until(window) { words()?.contains(Self.ending) == true }
+        #expect(words()?.contains(Self.ending) == true)
+        #expect(menu.lift == nil) // done, it closes
+    }
+
+    /// The hub cannot be reached: the lifted message says so, nothing is copied, and another try gets it all.
+    @Test func aCutMessageThatCannotBeReadSaysSo() async throws {
+        let menu = MessageMenu(), hub = Hub()
+        UIPasteboard.general.string = "before"
+        let window = onScreen(menu, hub, compact: nil)
+        defer { window.isHidden = true }
+        try await press(window, menu)
+        try await until(window) { hub.asked > 0 }
+        #expect(menu.lift?.reading == .reading)
+        try tap(.copy, menu)
+        hub.answer(.failure(URLError(.notConnectedToInternet)))
+        try await until(window) { menu.lift?.reading != .reading }
+        #expect(menu.lift?.reading == .failed(String(localized: "Can't reach the hub")))
+        #expect(UIPasteboard.general.string == "before")
+        menu.readLift()
+        try await until(window) { hub.asked > 1 }
+        hub.answer(.success(whole))
+        try await until(window) { menu.lift?.bar.rest == nil }
+        #expect(menu.lift?.reading == .read(whole) && menu.lift?.bar.text.contains(Self.ending) == true)
+        #expect(UIPasteboard.general.string == "before") // the tap that failed is not kept
+    }
+
+    /// A swipe or a shortcut on the row itself, nothing lifted; one for a chat that is no longer shown is dropped.
+    @Test func aCutMessagesRowActionsWaitTooAndStayInTheirChat() async throws {
+        let menu = MessageMenu(), hub = Hub()
+        let here = SessionKey(machineID: "box", sessionID: "a"), there = SessionKey(machineID: "box", sessionID: "b")
+        let bar = MessageBarInfo(id: "sup#0", text: "First line", isUser: false, pending: false,
+                                 rest: MessageRest(read: { try await hub.read() }, words: { $0 }))
+        var got: [String] = []
+        for (next, expected) in [(here, [whole]), (there, [])] as [(SessionKey, [String])] {
+            got = []
+            menu.shows(here, viewing: nil, readOnly: false)
+            menu.withWhole(bar) { got.append($0.text) }
+            for _ in 0..<40 where hub.answers.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(got.isEmpty)
+            menu.shows(next, viewing: nil, readOnly: false)
+            hub.answer(.success(whole))
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(got == expected)
+        }
     }
 }

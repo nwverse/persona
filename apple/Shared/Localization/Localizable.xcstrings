@@ -46601,6 +46601,28 @@
         }
       }
     },
+    "Couldn't load the whole message: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't load the whole message: %1$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージの全文を読み込めませんでした：%1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没能加载完整消息：%1$@"
+          }
+        }
+      }
+    },
     "Couldn't read this file. [Web Publishing]": {
       "extractionState": "manual",
       "localizations": {
@@ -128537,6 +128559,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在载入预设的模型选项…"
+          }
+        }
+      }
+    },
+    "Loading the whole message…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading the whole message…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージの全文を読み込み中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在加载完整消息…"
           }
         }
       }
