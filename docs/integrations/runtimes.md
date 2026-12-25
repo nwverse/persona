@@ -503,7 +503,7 @@ To avoid going to the computer and clicking every time, the plugin is split into
 - **Package**: a set of files and their hash (sorted by path, one `path\0sha256 of content\n` per file, then a sha256 over the whole). Which files belong to a package is listed twice, in Go
   (`Packages` in `server/internal/runtimepkg`) and JS (`PACKAGES` in `runtime-sdk/lib/package.js`), and the two must match
   (guarded by `TestPackagesMatchTheLoader`). Before building personad, run `go generate ./internal/runtimepkg`, which packs these files from `integrations/` and embeds them in the binary
-  (gzipped, a directory several packages share stored once; a package is unpacked the first time node needs it)
+  (compressed with zstd, a directory several packages share stored once; a package is unpacked the first time node needs it)
   (the Dockerfile, `deploy.sh` and `publish.sh` all run it), so node always carries the plugin from the same build as itself. A build that skipped generation carries no package and offers nothing.
 - **Packed without comments** (#28442): `Generate` packs the `.js` and `.mjs` files of the runtime packages (`Packages`, not `Assets`) without their `//` and `/* */` comments
   (`server/internal/runtimepkg/jscomments.go`). Every line break stays, so line numbers in stack traces still match the files in `integrations/`. A leading `#!` line stays, and so do

@@ -2,7 +2,6 @@ package runtimepkg
 
 import (
 	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +14,9 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"testing/fstest"
+
+	"pgregory.net/rapid"
 )
 
 // The same vector as integrations/runtime-sdk/test/loader.test.js: the loader and personad must hash alike.
@@ -81,8 +83,9 @@ func TestGenerate(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// What an earlier run left: a tree of the layout before parts and a part no package takes now. README.md stays.
-	for _, stale := range []string{"persona-dsh-runtime/dsh/lib/a.js", "dsh-0000000000000000.tar.gz", "README.md"} {
+	// What an earlier run left: a tree of the layout before parts, a part from before zstd and a part no package takes
+	// now. README.md stays.
+	for _, stale := range []string{"persona-dsh-runtime/dsh/lib/a.js", "dsh-0000000000000000.tar.gz", "dsh-0000000000000000.tar.zst", "README.md"} {
 		_ = os.MkdirAll(filepath.Join(out, filepath.Dir(stale)), 0o755)
 		if err := os.WriteFile(filepath.Join(out, stale), []byte("old"), 0o644); err != nil {
 			t.Fatal(err)
@@ -104,12 +107,6 @@ func TestGenerate(t *testing.T) {
 	parts, _ := filepath.Glob(filepath.Join(out, "*"+partSuffix))
 	if entries, _ := os.ReadDir(out); len(parts) != 8 || len(entries) != 10 || string(mustRead(t, filepath.Join(out, "README.md"))) != "old" {
 		t.Fatalf("wrote %d parts, %d entries", len(parts), len(entries))
-	}
-	for _, part := range parts {
-		zr, err := gzip.NewReader(bytes.NewReader(mustRead(t, part)))
-		if err != nil || zr.Name != "" || zr.ModTime.Unix() > 0 {
-			t.Fatalf("%s: gzip header %v", part, err)
-		}
 	}
 	again := t.TempDir()
 	if _, err := Generate(src, again); err != nil {
@@ -395,6 +392,66 @@ func TestAntigravityBuildManifestSync(t *testing.T) {
 	}
 }
 
+// A part that is damaged, cut short, too large or of another kind is an error, never a package with other files.
+func TestReadPartRefusesABadPart(t *testing.T) {
+	good, err := pack([]File{{Path: "pi/a.js", Data: bytes.Repeat([]byte("let a = 1\n"), 400)}, {Path: "pi/b.js", Data: []byte("let b = 2\n")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(data []byte) ([]File, error) { return readPart(fstest.MapFS{"p": {Data: data}}, "p") }
+	if files, err := read(good); err != nil || len(files) != 2 || files[1].Path != "pi/b.js" {
+		t.Fatalf("a good part: %v, %d files", err, len(files))
+	}
+	pack := func(files ...File) []byte {
+		data, err := pack(files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	flipped := bytes.Clone(good)
+	flipped[len(flipped)-1] ^= 1 // the checksum
+	for name, data := range map[string][]byte{
+		"empty": {}, "not zstd": []byte("not a part at all"), "gzip": {0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff},
+		"another checksum": flipped, "something behind it": append(bytes.Clone(good), "tail"...),
+		"over the limit":          pack(File{Path: "pi/big.js", Data: make([]byte, MaxSize+1)}),
+		"over the limit together": pack(File{Path: "pi/a.js", Data: make([]byte, MaxSize/2+1)}, File{Path: "pi/b.js", Data: make([]byte, MaxSize/2+1)}),
+		"a path outside":          pack(File{Path: "../a.js", Data: []byte("x")}),
+	} {
+		if files, err := read(data); err == nil {
+			t.Errorf("%s: read %d files", name, len(files))
+		}
+	}
+	for cut := range len(good) {
+		if files, err := read(good[:cut]); err == nil {
+			t.Fatalf("cut to %d of %d bytes: read %d files", cut, len(good), len(files))
+		}
+	}
+}
+
+// Whatever a package's files are, unpacking a part gives them back, and the order they came in does not matter.
+func TestPackProperties(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		data := rapid.MapOfN(rapid.StringMatching(`[a-z]{1,8}(/[a-z]{1,8}){0,2}\.js`), rapid.SliceOfN(rapid.Byte(), 0, 5000), 1, 8).Draw(t, "files")
+		var files []File
+		for path, b := range data {
+			files = append(files, File{Path: path, Data: b})
+		}
+		part, err := pack(files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.SortFunc(files, func(a, b File) int { return strings.Compare(b.Path, a.Path) })
+		if again, err := pack(files); err != nil || !bytes.Equal(part, again) {
+			t.Fatalf("another order gives another part (%v)", err)
+		}
+		got, err := readPart(fstest.MapFS{"p": {Data: part}}, "p")
+		if err != nil || len(got) != len(files) || Hash(got) != Hash(files) {
+			t.Fatalf("unpacked %d of %d files: %v", len(got), len(files), err)
+		}
+	})
+}
+
 func mustRead(t *testing.T, path string) []byte {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -429,7 +486,7 @@ func TestDistEmbeddedNames(t *testing.T) {
 
 	t.Run("populated dist returns sorted package names without unpacking", func(t *testing.T) {
 		dir := t.TempDir()
-		index := `{"persona-pi-runtime":["pi-0123456789abcdef.tar.gz"],"persona-antigravity-runtime":["antigravity-0123456789abcdef.tar.gz"]}` + "\n"
+		index := `{"persona-pi-runtime":["pi-0123456789abcdef.tar.zst"],"persona-antigravity-runtime":["antigravity-0123456789abcdef.tar.zst"]}` + "\n"
 		if err := os.WriteFile(filepath.Join(dir, indexFile), []byte(index), 0o644); err != nil {
 			t.Fatal(err)
 		}
