@@ -1,20 +1,21 @@
 package federation
 
 import (
+	"context"
 	"sync"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // Peer is the stateful peer subsystem component. It embeds the root Host
-// (so every host collaboration method promotes unchanged) and the live Mesh
-// handle bound to the root meshState maps/lock. The tunnel island state lives
-// here too. Root constructs one Peer per Hub via NewPeer and keeps thin
-// delegating wrappers so the existing call sites compile unchanged.
+// (so every host collaboration method promotes unchanged) and directly owns
+// the single authoritative federation runtime state (peers, links, records,
+// dialers, election state, and snapshot persistence state). The tunnel island
+// state lives here too. Root constructs one Peer per Hub via NewPeer and keeps
+// thin delegating wrappers so the existing call sites compile unchanged.
 type peer struct {
 	Host
-	// Mesh is a stable pointer to the shared live mesh handle. Using a pointer
-	// (rather than a value copy) keeps scalar transitions and any map-header
-	// replacement visible to every critical section and to the root.
-	Mesh *Mesh
 
 	// Tunnel is the live root tunnel state (Hub.tunnel), shared by pointer so
 	// the root's public.go/http.go crossings and the moved tunnel core mutate
@@ -26,19 +27,49 @@ type peer struct {
 	decodeCfg MachineCfgDecoder
 
 	// Election write coordinator: sole owner of groupMu and pending election
-	// retries. Lock order is always groupMu -> Mesh.Mu.
+	// retries. Lock order is always groupMu -> mu.
 	groupMu           sync.Mutex
 	pendingGroup      Group
 	pendingPeer       string
 	pendingCredential string
 	pendingLocal      Group
-	groupUnread       bool // guarded by Mesh.Mu; failed startup read must not bootstrap a primary
+	groupUnread       bool // guarded by mu; failed startup read must not bootstrap a primary
+
+	// Snapshot persistence serializer. Lock order is always snapshotMu -> mu.
+	snapshotMu   sync.Mutex
+	saveAt       time.Time
+	saveDeferred bool
+
+	// Runtime federation state: sole owner of mu and all peer/link/record/dialer state.
+	mu             sync.Mutex
+	running        bool
+	ctx            context.Context
+	started        time.Time
+	epoch, rev     int64
+	group          Group // written under groupMu -> mu, read under mu
+	committedPeers map[string]string
+	peerReadRetry  map[string]struct{}
+	peersUnread    bool
+	linkSerial     uint64
+	links          map[string]*peerLink
+	records        map[string]*Record
+	seenAt         map[string]time.Time
+	peers          map[string]db.Peer
+	dialers        map[string]*peerDialer
+	built          []byte
+	publish        bool
+	seenWake       chan struct{}
+	seenPending    map[string]db.Peer
+	dirty          bool
+	dialErr        map[string]peerDialState
+	ping           [2]time.Duration
+	proxied        map[*context.CancelFunc]struct{}
+	changed        chan struct{}
 }
 
-// NewPeer binds a Host, its live mesh handle, the root tunnel state and the
-// root-owned machine cfg decoder.
-func NewPeer(host Host, mesh *Mesh, tunnel *TunnelState, decodeCfg MachineCfgDecoder) *peer {
-	return &peer{Host: host, Mesh: mesh, Tunnel: tunnel, decodeCfg: decodeCfg}
+// NewPeer binds a Host, the root tunnel state and the root-owned machine cfg decoder.
+func NewPeer(host Host, tunnel *TunnelState, decodeCfg MachineCfgDecoder) *peer {
+	return &peer{Host: host, Tunnel: tunnel, decodeCfg: decodeCfg}
 }
 
 // TunnelStateView returns the shared tunnel state for root field access.

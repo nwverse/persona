@@ -21,7 +21,6 @@ func meshGroupNewer(g, old meshGroup) bool {
 
 // loadGroup reads the group's center from the database (a hub that never had one is its own, term 0).
 func (h *peer) loadGroup(ctx context.Context) {
-	ms := h.Mesh
 	h.groupMu.Lock()
 	defer h.groupMu.Unlock()
 	self := h.hubID()
@@ -29,9 +28,9 @@ func (h *peer) loadGroup(ctx context.Context) {
 	if cs := h.centerStore(); cs != nil {
 		center, term, ok, err := cs.MeshGroup(ctx, self)
 		if err != nil {
-			ms.Mu.Lock()
+			h.mu.Lock()
 			h.groupUnread = true
-			ms.Mu.Unlock()
+			h.mu.Unlock()
 			h.logf("mesh: load the group's center: %v", err)
 			return
 		}
@@ -39,13 +38,11 @@ func (h *peer) loadGroup(ctx context.Context) {
 			g = meshGroup{Center: center, Term: term}
 		}
 	}
-	ms.Mu.Lock()
+	h.mu.Lock()
 	recovered := h.groupUnread
-	if ms.Group != nil {
-		*ms.Group = g
-	}
+	h.group = g
 	h.groupUnread = false
-	ms.Mu.Unlock()
+	h.mu.Unlock()
 	if recovered {
 		h.Host.GroupChanged("", g.Center)
 	} else if g.Center != self {
@@ -53,27 +50,20 @@ func (h *peer) loadGroup(ctx context.Context) {
 	}
 }
 
-func (h *peer) group() meshGroup {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	defer ms.Mu.Unlock()
-	running := ms.Running != nil && *ms.Running
-	if running && h.groupUnread {
+func (h *peer) groupState() meshGroup {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.running && h.groupUnread {
 		return meshGroup{}
 	}
-	var g meshGroup
-	if ms.Group != nil {
-		g = *ms.Group
-	}
-	if !running || g.Center == "" {
+	g := h.group
+	if !h.running || g.Center == "" {
 		g.Center = h.hubID()
 	}
 	return g
 }
 
-func (h *peer) groupUnreadLocked() bool { return h.groupUnread }
-
-func (h *peer) centerID() string { return h.group().Center }
+func (h *peer) centerID() string { return h.groupState().Center }
 
 func (h *peer) isCenter() bool { return h.centerID() == h.hubID() }
 
@@ -93,7 +83,7 @@ func (h *peer) adoptPeerGroupInstance(from *peerLink, proposal meshGroup, propos
 	if from != nil {
 		peerID = from.HubID
 	}
-	if fence := EvaluateDRFence(h.hubID(), h.Host.DRInstance(), h.group(), h.Host.DRSelfFenced(), peerID, proposal.Center, proposal.Term, proposalInstance); fence.Action() == DRFenceSelfFence {
+	if fence := EvaluateDRFence(h.hubID(), h.Host.DRInstance(), h.groupState(), h.Host.DRSelfFenced(), peerID, proposal.Center, proposal.Term, proposalInstance); fence.Action() == DRFenceSelfFence {
 		h.Host.EnterDRSelfFence(context.Background(), fence.LocalTerm(), fence.ObservedTerm(), fence.ObservedFrom(), fence.Reason())
 		return false
 	}
@@ -128,7 +118,7 @@ func (h *peer) setGroup(center string, atLeast int64, why string) (meshGroup, er
 }
 
 func (h *peer) selectPairedGroupLocked(center string, term int64, why string) (meshGroup, error) {
-	cur := h.group()
+	cur := h.groupState()
 	g, _, err := h.changeGroupLocked(center, term, true, why)
 	if err != nil {
 		h.pendingLocal = meshGroup{Center: center, Term: term}
@@ -146,7 +136,6 @@ func (h *peer) proposeGroupLocked(cur, g meshGroup, promote bool) (meshGroup, er
 	if h.Host.DRSelfFenced() {
 		return cur, ErrDRSelfFenced
 	}
-	ms := h.Mesh
 	if cur.Center == "" {
 		return cur, errors.New("mesh: group has not been loaded")
 	}
@@ -154,14 +143,12 @@ func (h *peer) proposeGroupLocked(cur, g meshGroup, promote bool) (meshGroup, er
 		return cur, nil
 	}
 	if promote {
-		ms.Mu.Lock()
+		h.mu.Lock()
 		g.Term = max(g.Term, cur.Term, h.pendingGroup.Term)
-		if ms.Records != nil {
-			for _, r := range *ms.Records {
-				g.Term = max(g.Term, r.Term)
-			}
+		for _, r := range h.records {
+			g.Term = max(g.Term, r.Term)
 		}
-		ms.Mu.Unlock()
+		h.mu.Unlock()
 		if g.Term == math.MaxInt64 {
 			return cur, errors.New("mesh: group term exhausted")
 		}
@@ -171,7 +158,7 @@ func (h *peer) proposeGroupLocked(cur, g meshGroup, promote bool) (meshGroup, er
 }
 
 func (h *peer) changeGroupLocked(center string, term int64, promote bool, why string) (meshGroup, bool, error) {
-	cur := h.group()
+	cur := h.groupState()
 	g, err := h.proposeGroupLocked(cur, meshGroup{Center: center, Term: term}, promote)
 	if err != nil || g == cur {
 		return cur, false, err
@@ -199,12 +186,9 @@ func (h *peer) persistElection(g meshGroup, promote bool) (meshGroup, error) {
 }
 
 func (h *peer) installGroup(cur, next meshGroup, why string) {
-	ms := h.Mesh
-	ms.Mu.Lock()
-	if ms.Group != nil {
-		*ms.Group = next
-	}
-	ms.Mu.Unlock()
+	h.mu.Lock()
+	h.group = next
+	h.mu.Unlock()
 	if cur != next {
 		h.logf("mesh: the center is now %s, term %d (%s)", h.hubLabel(next.Center), next.Term, why)
 		h.Host.GroupChanged(cur.Center, next.Center)
@@ -240,9 +224,9 @@ func (h *peer) viewReachable(id string) bool {
 // Promoting a new center while the current center is unreachable requires confirmation.
 func (h *peer) setCenter(ctx context.Context, target string, confirm bool) (meshGroup, error) {
 	if h.Host.DRSelfFenced() {
-		return h.group(), ErrDRSelfFenced
+		return h.groupState(), ErrDRSelfFenced
 	}
-	g := h.group()
+	g := h.groupState()
 	if target == "" {
 		target = h.hubID()
 	}
@@ -257,7 +241,7 @@ func (h *peer) setCenter(ctx context.Context, target string, confirm bool) (mesh
 	}
 	next, err := h.setGroup(target, g.Term, "set as center in the admin page")
 	if err != nil {
-		return h.group(), fmt.Errorf("%w: %w", errMeshElection, err)
+		return h.groupState(), fmt.Errorf("%w: %w", errMeshElection, err)
 	}
 	return next, nil
 }
@@ -266,16 +250,15 @@ func (h *peer) leftGroup() {
 	if h.Host.DRSelfFenced() {
 		return
 	}
-	ms := h.Mesh
 	h.groupMu.Lock()
 	defer h.groupMu.Unlock()
-	ms.Mu.Lock()
-	alone := ms.Peers == nil || len(*ms.Peers) == 0
-	ms.Mu.Unlock()
+	h.mu.Lock()
+	alone := len(h.peers) == 0
+	h.mu.Unlock()
 	if !alone {
 		return
 	}
-	cur, remote := h.group(), h.pendingGroup
+	cur, remote := h.groupState(), h.pendingGroup
 	term := max(remote.Term, h.pendingLocal.Term)
 	h.pendingGroup = meshGroup{}
 	if cur.Center != h.hubID() || meshGroupNewer(remote, cur) {
@@ -292,7 +275,7 @@ func (h *peer) retryGroup() {
 		return
 	}
 	if local := h.pendingLocal; local.Center != "" {
-		cur := h.group()
+		cur := h.groupState()
 		if cur.Center == "" {
 			return
 		}

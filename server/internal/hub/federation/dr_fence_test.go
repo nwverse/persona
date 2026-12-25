@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -268,14 +267,14 @@ func (h *drFenceTestHost) CheckDRPeerHello(peerHubID string, hello Hello) error 
 func (h *drFenceTestHost) ApplyDRPeerHello(_ *Link) error { return nil }
 
 func TestPeerHelloFirstFrameTriggersSelfFence(t *testing.T) {
-	var epoch int64 = 1
-	running := true
 	host := &drFenceTestHost{
 		selfID:       "hub-primary",
 		selfInstance: "inst-old",
 		group:        Group{Center: "hub-primary", Term: 3},
 	}
-	p := NewPeer(host, &Mesh{Mu: new(sync.Mutex), Running: &running, Epoch: &epoch, Group: &host.group}, nil, nil)
+	p := NewPeer(host, nil, nil)
+	p.SetRunningGroup(true, host.group)
+	p.SetEpoch(1)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
 	l := &Link{HubID: "hub-member", Ctx: ctx, Cancel: cancel}
@@ -307,55 +306,48 @@ func TestPeerHelloFirstFrameTriggersSelfFence(t *testing.T) {
 	if !host.selfFenced || host.fencedObserved != 103 || host.fencedFrom != "hub-member" {
 		t.Fatalf("stale primary did not self-fence properly: fenced=%t observed=%d from=%q", host.selfFenced, host.fencedObserved, host.fencedFrom)
 	}
-	if host.group.Term != 3 {
-		t.Fatalf("stale primary must never bump its local term; got %d, want 3", host.group.Term)
+	if got := p.Group(); got.Term != 3 {
+		t.Fatalf("stale primary must never bump its local term; got %d, want 3", got.Term)
 	}
 }
 
 func TestFencePeerLinksClosesLinksAndCancelsDialers(t *testing.T) {
-	running := true
 	linkCtx, linkCancel := context.WithCancelCause(t.Context())
 	defer linkCancel(nil)
 	dialCtx, dialCancel := context.WithCancel(t.Context())
 	defer dialCancel()
 
-	links := map[string]*Link{"hub-peer": {HubID: "hub-peer", Ctx: linkCtx, Cancel: linkCancel}}
-	dialers := map[string]*Dialer{"hub-peer": {credential: "cred-1", cancel: dialCancel, Done: make(chan struct{})}}
-	peers := map[string]db.Peer{"hub-peer": {HubID: "hub-peer", CredentialID: "cred-1"}}
 	host := &drFenceTestHost{selfID: "hub-primary", selfInstance: "inst-old", selfFenced: true}
-	p := NewPeer(host, &Mesh{
-		Mu:      new(sync.Mutex),
-		Running: &running,
-		Links:   &links,
-		Dialers: &dialers,
-		Peers:   &peers,
-	}, nil, nil)
+	p := NewPeer(host, nil, nil)
+	p.SetRunning(true)
+	p.SetLink("hub-peer", &Link{HubID: "hub-peer", Ctx: linkCtx, Cancel: linkCancel})
+	p.dialers = map[string]*Dialer{"hub-peer": {credential: "cred-1", cancel: dialCancel, Done: make(chan struct{})}}
+	peerRow := db.Peer{HubID: "hub-peer", CredentialID: "cred-1"}
+	p.SetPeer(peerRow)
 
 	p.FencePeerLinks()
-	if len(links) != 0 || len(dialers) != 0 {
-		t.Fatalf("FencePeerLinks must clear live links and dialers: links=%d dialers=%d", len(links), len(dialers))
+	if p.Link("hub-peer") != nil || p.DialerCount() != 0 {
+		t.Fatalf("FencePeerLinks must clear live links and dialers: link=%v dialers=%d", p.Link("hub-peer"), p.DialerCount())
 	}
-	if len(peers) != 1 {
-		t.Fatalf("FencePeerLinks must retain configured peers for post-unquarantine recovery, got %d", len(peers))
+	if !p.HasPairedPeers() {
+		t.Fatalf("FencePeerLinks must retain configured peers for post-unquarantine recovery")
 	}
 	if linkCtx.Err() == nil || dialCtx.Err() == nil {
 		t.Fatalf("FencePeerLinks must cancel both link and dialer contexts: link=%v dial=%v", linkCtx.Err(), dialCtx.Err())
 	}
 
-	// While self-fenced, startPairedDialer, ResumePeerDialers, and RegisterLink all reject under ms.Mu.
-	ctx := t.Context()
-	p.Mesh.Ctx = &ctx
-	committed := map[string]string{"hub-peer": "cred-1"}
-	p.Mesh.CommittedPeers = &committed
-	p.StartPairedDialer(peers["hub-peer"])
+	// While self-fenced, startPairedDialer, ResumePeerDialers, and RegisterLink all reject under p.mu.
+	p.SetContext(t.Context())
+	p.SetCommittedPeers(map[string]string{"hub-peer": "cred-1"})
+	p.StartPairedDialer(peerRow)
 	p.ResumePeerDialers()
-	if len(dialers) != 0 {
-		t.Fatalf("dialers must not start while self-fenced, got %d", len(dialers))
+	if p.DialerCount() != 0 {
+		t.Fatalf("dialers must not start while self-fenced, got %d", p.DialerCount())
 	}
 	if err := p.RegisterLink(&Link{HubID: "hub-peer", Credential: "cred-1"}); !errors.Is(err, ErrDRSelfFenced) {
 		t.Fatalf("RegisterLink while self-fenced: got %v, want ErrDRSelfFenced", err)
 	}
-	if len(links) != 0 {
-		t.Fatalf("RegisterLink must not install link while self-fenced, got %d", len(links))
+	if p.Link("hub-peer") != nil {
+		t.Fatalf("RegisterLink must not install link while self-fenced")
 	}
 }

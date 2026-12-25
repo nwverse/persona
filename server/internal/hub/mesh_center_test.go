@@ -114,10 +114,7 @@ func TestConcurrentMeshRecordBuildKeepsCurrentNeighbors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &Hub{cfg: defaultConfig()}
 			h.public.id = hubA
-			h.mesh.running = true
-			h.mesh.records = make(map[string]*hubRecord)
-			h.mesh.seenAt = make(map[string]time.Time)
-			h.mesh.changed = make(chan struct{})
+			h.peerComponent().ResetFixture(true, meshGroup{}, nil, nil, nil)
 
 			var connected atomic.Bool
 			build := func() *hubRecord {
@@ -1376,7 +1373,8 @@ func TestMeshLastUnpairDuringElectionOutage(t *testing.T) {
 		}
 		l := historyLink(h, "other", "self", "current")
 		requireNoError(t, h.registerLink(l))
-		requireNoError(t, s.SavePeer(t.Context(), h.mesh.peers["other"]))
+		otherPeer, _ := h.pairedWith("other")
+		requireNoError(t, s.SavePeer(t.Context(), otherPeer))
 		h.adoptPeerGroup(l, meshGroup{Center: "other", Term: 5}, "direct peer")
 		removed, err := h.unpairPeer(t.Context(), "other", false)
 		requireNoError(t, err)

@@ -149,6 +149,12 @@ func (p federationPort) StoreDB() *db.DB {
 }
 func (p federationPort) PeerStore() federation.PeerStore     { return p.Hub.peerStore() }
 func (p federationPort) CenterStore() federation.CenterStore { return p.Hub.centerStore() }
+func (p federationPort) RecordStore() federation.RecordStore {
+	if p.Hub.store == nil {
+		return nil
+	}
+	return p.Hub.store
+}
 
 func (p federationPort) GroupChanged(oldCenter, newCenter string) {
 	p.Hub.groupChanged(oldCenter, newCenter)
@@ -172,11 +178,15 @@ func (p federationPort) ApplyDRPeerHello(l *federation.Link) error {
 func (p federationPort) View() federation.View                    { return p.Hub.mesh.view.Load() }
 func (p federationPort) IndexPeerMachines(idx *peercount.Index)   { p.Hub.indexPeerMachines(idx) }
 func (p federationPort) RouteMachines() []federation.RouteMachine { return p.Hub.routeMachines() }
-func (p federationPort) MeshRecord(from *federation.Link, rec *federation.Record) {
-	p.Hub.meshRecord(from, (*hubRecord)(rec))
+func (p federationPort) BuildRecord() *federation.Record          { return p.Hub.buildRecord() }
+func (p federationPort) BeginMeshPersist(onDefer func()) (func(), bool) {
+	if !p.Hub.quiesce.beginOrDefer(onDefer) {
+		return nil, false
+	}
+	return p.Hub.quiesce.end, true
 }
-func (p federationPort) RecordOf(id string) *federation.Record {
-	return (*federation.Record)(p.Hub.recordOf(id))
+func (p federationPort) MaybeSyncCenterRevocations(from *federation.Link, rec *federation.Record) {
+	p.Hub.maybeSyncCenterRevocations(from, rec)
 }
 
 func (p federationPort) PrincipalOf(ctx context.Context) federation.Principal {
@@ -197,54 +207,11 @@ func (p federationPort) MachineUnrevoke(ctx context.Context, from string, params
 	return machineremove.ServeUnrevoke(ctx, revokePort{p.Hub}, wireids.HubID(from), params)
 }
 
-func (p federationPort) DecodeJSONBody(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
-	return decodeJSONBody(w, r, v, limit)
-}
-func (p federationPort) WriteBodyErr(w http.ResponseWriter, err, bad error) {
-	writeBodyErr(w, err, bad)
-}
-
-func (p federationPort) MarkTunnelGraceful() { p.Hub.tunnel.Graceful.Store(true) }
-func (p federationPort) SetTunnelHandler(h http.Handler) {
-	p.Hub.tunnel.Handler.Store(&h)
-}
-func (p federationPort) HasMeshMembers() bool { return p.Hub.meshHasMembersOriginal() }
-
-// meshHandleLocked builds the pure pointer view over h.mesh's real fields.
-// Every field is an address of the root meshState field, so root and
-// federation share one source of truth. Caller must hold h.mesh.mu (or be in
-// single-goroutine construction).
-func (h *Hub) meshHandleLocked() *federation.Mesh {
-	ms := &h.mesh
-	return &federation.Mesh{
-		Mu:             &ms.mu,
-		Running:        &ms.running,
-		Ctx:            &ms.ctx,
-		Epoch:          &ms.epoch,
-		Group:          (*federation.Group)(&ms.group),
-		CommittedPeers: &ms.committedPeers,
-		PeerReadRetry:  &ms.peerReadRetry,
-		LinkSerial:     &ms.linkSerial,
-		Links:          &ms.links,
-		Records:        &ms.records,
-		SeenAt:         &ms.seenAt,
-		Peers:          &ms.peers,
-		Dialers:        &ms.dialers,
-		SeenWake:       &ms.seenWake,
-		SeenPending:    &ms.seenPending,
-		Dirty:          &ms.dirty,
-		DialErr:        &ms.dialErr,
-		Ping:           &ms.ping,
-		Proxied:        &ms.proxied,
-	}
-}
-
-// peerComponent constructs the federation Peer exactly once. The Mesh view
-// points at h.mesh fields directly, so there is no scalar copy, no refresh and
-// no TryLock; construction only takes field addresses and needs no lock.
+// peerComponent constructs the federation Peer exactly once. Federation owns
+// its runtime state directly with no pointer view back into h.mesh.
 func (h *Hub) peerComponent() *federation.Peer {
 	h.peerFedOnce.Do(func() {
-		h.peerFed = federation.NewPeer(federationPort{h}, h.meshHandleLocked(), &h.tunnel, federation.DecodeMachineCfg[MachineConfig])
+		h.peerFed = federation.NewPeer(federationPort{h}, &h.tunnel, federation.DecodeMachineCfg[MachineConfig])
 	})
 	return h.peerFed
 }
@@ -252,10 +219,7 @@ func (h *Hub) peerComponent() *federation.Peer {
 var _ federation.Host = federationPort{}
 
 // Uppercase Host forwards for Hub methods that remain lowercase in root.
-func (p federationPort) MeshTouch()                            { p.Hub.meshTouch() }
 func (p federationPort) MeshRebuild()                          { p.Hub.meshRebuild() }
-func (p federationPort) MeshPublish(f bool)                    { p.Hub.meshPublish(f) }
-func (p federationPort) MeshPersist(f bool)                    { p.Hub.meshPersist(f) }
 func (p federationPort) IsDeviceRevoked(id string) bool        { return p.Hub.isDeviceRevoked(id) }
 func (p federationPort) RevokePeerAuth(l []db.ExportedToken)   { p.Hub.revokePeerAuth(l) }
 func (p federationPort) Revoked(id string)                     { p.Hub.revoked(id) }
@@ -296,8 +260,10 @@ func (p federationPort) SetupPeerHTTP(l *federation.Link) { p.Hub.setupPeerHTTP(
 
 func (p federationPort) WSDone() { p.Hub.wsHandlers.Done() }
 
-// PeerMesh satisfies federation.linkMeshHolder for root-constructed test links.
-func (h *Hub) PeerMesh() *federation.Mesh { return h.peerComponent().Mesh }
+// IsInstalledLink satisfies federation.linkOwner for root-constructed test links.
+func (h *Hub) IsInstalledLink(hubID string, l *peerLink) bool {
+	return h.peerComponent().IsInstalledLink(hubID, l)
+}
 
 const peerCodeLife = federation.PeerCodeLife
 
@@ -307,9 +273,13 @@ const (
 	maxLinkTunnelsTotal     = federation.MaxLinkTunnelsTotal
 )
 
-// Scalar mesh-state write-throughs so the federation handle and root
-// meshState stay identical for lifecycle/election transitions.
-func (p federationPort) StopHandoverRetry() { p.Hub.mesh.stopHandoverRetry() }
+func (p federationPort) StopHandoverRetry() {
+	ms := &p.Hub.mesh
+	ms.mu.Lock()
+	ms.handoverGen++
+	ms.stopHandoverRetry()
+	ms.mu.Unlock()
+}
 
 func (p federationPort) WithPublicProxy(ctx context.Context) context.Context {
 	return context.WithValue(ctx, publicProxyKey{}, true)
@@ -444,21 +414,14 @@ func (p federationPort) AcceptPeerStream(l *federation.Link, id string) error {
 	return p.Hub.acceptPeerStream(l, id)
 }
 
-func (h *Hub) hasMeshMembers() bool { return h.peerComponent().HasMeshMembers() }
-
-// meshHasMembersOriginal is the pre-move join logic used by the Host adapter;
-// it must not route back through the federation component.
-func (h *Hub) meshHasMembersOriginal() bool {
+func (h *Hub) hasMeshMembers() bool {
 	if !h.isCenter() {
 		return false
 	}
-	self := h.hubID()
-	h.mesh.mu.Lock()
-	paired := len(h.mesh.peers) > 0
-	h.mesh.mu.Unlock()
-	if paired {
+	if h.peerComponent().HasPairedPeers() {
 		return true
 	}
+	self := h.hubID()
 	v := h.meshView()
 	if v == nil {
 		return false
@@ -632,15 +595,19 @@ func (h *Hub) handOverCredentials() {
 	if cs == nil {
 		return
 	}
+	g, parent, running := h.peerComponent().HandoverTarget()
+	if !running || parent == nil || parent.Err() != nil || g.Center == "" ||
+		g.Center == h.hubID() || !h.mesh.view.Load().reachable(g.Center) {
+		return
+	}
 	ms := &h.mesh
 	ms.mu.Lock()
-	g, parent := ms.group, ms.ctx
-	if !ms.running || parent == nil || parent.Err() != nil || g.Center == "" ||
-		g.Center == h.hubID() || !ms.view.Load().reachable(g.Center) || ms.handedTo == g {
+	if ms.handedTo == g {
 		ms.mu.Unlock()
 		return
 	}
 	ms.handedTo = g
+	gen := ms.handoverGen
 	ms.stopHandoverRetry()
 	ms.mu.Unlock()
 	go func() {
@@ -658,10 +625,11 @@ func (h *Hub) handOverCredentials() {
 		}
 		if err != nil {
 			h.logf("mesh: hand the device credentials to the center: %v", err)
+			stillRunning := h.peerComponent().Running()
 			ms.mu.Lock()
 			if ms.handedTo == g {
 				ms.handedTo = meshGroup{}
-				if ms.running && parent.Err() == nil {
+				if stillRunning && ms.handoverGen == gen && parent.Err() == nil {
 					ms.handoverRetry = time.AfterFunc(credsHandoverRetryEvery, h.handOverCredentials)
 				}
 			}
@@ -797,11 +765,12 @@ func (h *Hub) discovered(e mdns.Entry) {
 func (h *Hub) discoveredHubs() []discoveredHub {
 	ms := &h.mesh
 	ms.mu.Lock()
-	defer ms.mu.Unlock()
+	snapshot := maps.Clone(ms.discovered)
+	ms.mu.Unlock()
 	out := []discoveredHub{}
-	for id, d := range ms.discovered {
+	for id, d := range snapshot {
 		// The browser refreshes unchanged records silently and emits a goodbye on expiry.
-		if _, paired := ms.peers[id]; paired {
+		if _, paired := h.pairedWith(id); paired {
 			continue
 		}
 		d.Addresses = nonNilSlice(d.Addresses)

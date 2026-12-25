@@ -474,13 +474,8 @@ func (h *Hub) artifactAppOrigins() []string {
 		return false
 	}
 	self := h.hubID()
-	ms := &h.mesh
-	ms.mu.Lock()
 	var memberOrigins []string
-	for id, rec := range ms.records {
-		if id == self || rec == nil || rec.Center != self {
-			continue
-		}
+	for _, rec := range h.peerComponent().RecordsForCenter(self) {
 		candidates := rec.AppOrigins
 		if len(candidates) == 0 {
 			candidates = rec.Endpoints
@@ -499,7 +494,6 @@ func (h *Hub) artifactAppOrigins() []string {
 			}
 		}
 	}
-	ms.mu.Unlock()
 	slices.Sort(memberOrigins)
 	for _, o := range memberOrigins {
 		if !slices.Contains(out, o) {

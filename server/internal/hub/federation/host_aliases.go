@@ -39,10 +39,7 @@ func (h *peer) forgetUnknownTokens(hs []string)     { h.Host.ForgetUnknownTokens
 func (h *peer) revokePeerAuth(l []db.ExportedToken) { h.Host.RevokePeerAuth(l) }
 func (h *peer) revoked(id string)                   { h.Host.Revoked(id) }
 func (h *peer) forgetToken(id string)               { h.Host.ForgetToken(id) }
-func (h *peer) meshTouch()                          { h.Host.MeshTouch() }
 func (h *peer) meshRebuild()                        { h.Host.MeshRebuild() }
-func (h *peer) meshPublish(force bool)              { h.Host.MeshPublish(force) }
-func (h *peer) meshPersist(force bool)              { h.Host.MeshPersist(force) }
 func (h *peer) fleetRegroup()                       { h.Host.FleetRegroup() }
 func (h *peer) enterWS() bool                       { return h.Host.EnterWS() }
 func (h *peer) wSDone()                             { h.Host.WSDone() }
@@ -68,10 +65,5 @@ func (h *peer) version() string              { return h.Host.Version() }
 
 func (h *peer) setupPeerHTTP(l *peerLink)                     { h.Host.SetupPeerHTTP(l) }
 func (h *peer) acceptPeerStream(l *peerLink, id string) error { return h.Host.AcceptPeerStream(l, id) }
-
-func (h *peer) decodeJSONBody(w http.ResponseWriter, r *http.Request, v any, limit int64) error {
-	return h.Host.DecodeJSONBody(w, r, v, limit)
-}
-func (h *peer) writeBodyErr(w http.ResponseWriter, err, bad error) { h.Host.WriteBodyErr(w, err, bad) }
 
 func (h *peer) authSourceKey(r *http.Request) string { return h.Host.AuthSourceKey(r) }
