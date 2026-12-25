@@ -214,5 +214,12 @@ struct ActionBarModelTests {
         let one = ActionBarModel.model("conversation-one", key: nil)
         #expect(ActionBarModel.model("conversation-one", key: nil) === one)
         #expect(ActionBarModel.model("conversation-two", key: nil) !== one)
+        // The main conversation moved to another computer: its key's computer changed, and so does the model, which
+        // reads the conversation's own asks by that key.
+        let onMac = SessionKey(group: "", machineID: "mac-a", sessionID: "conversation-one")
+        let onBox = SessionKey(group: "", machineID: "box-b", sessionID: "conversation-one")
+        let first = ActionBarModel.model("conversation-one", key: onMac)
+        #expect(ActionBarModel.model("conversation-one", key: onMac) === first)
+        #expect(ActionBarModel.model("conversation-one", key: onBox) !== first)
     }
 }

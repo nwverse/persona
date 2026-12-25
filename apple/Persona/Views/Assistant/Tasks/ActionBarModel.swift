@@ -49,11 +49,15 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
 ///   replaces the whole content, so a count never disagrees with its own list, and an equal result does not redraw.
 /// - The first draw, and the first draw after the data changed while the bar was away, work it out at once, as before.
 ///   An open tray works it out at each draw (`AssistantActionBar.content`), so what the person opens is the latest.
-/// - One model per conversation and hub group (`model(_:key:)`): a result is for the conversation it was asked for.
+/// - One model per conversation, hub group and key's computer (`model(_:key:)`): a result is for the conversation it was
+///   asked for, read with the key it is shown with.
 @MainActor @Observable final class ActionBarModel {
+    /// A conversation as the bar is shown for it: with its key's computer too, since the main conversation's key moves
+    /// with its main route and the model reads the conversation's own asks by that key.
     nonisolated struct Scope: Hashable, Sendable {
         var conversation: String
         var group: String
+        var machine: String?
     }
 
     /// Bumped when a result differs from the last: the closed bar redraws for it, and for nothing else here.
@@ -192,7 +196,7 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     static let kept = 16
 
     static func model(_ conversation: String, key: SessionKey?) -> ActionBarModel {
-        let scope = Scope(conversation: conversation, group: key?.group ?? AppModel.shared.hub?.group ?? "")
+        let scope = Scope(conversation: conversation, group: key?.group ?? AppModel.shared.hub?.group ?? "", machine: key?.machineID)
         if let model = models[scope] {
             if order.last != scope { order.removeAll { $0 == scope }; order.append(scope) }
             return model
