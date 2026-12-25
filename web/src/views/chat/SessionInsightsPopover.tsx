@@ -516,7 +516,7 @@ export function SessionInsightsPopover({
   const detail = response?.path === path ? response.detail : undefined;
   const expanded = selected !== null;
   const compactWindowBase = isAssistant && session.session_id
-    ? `/api/v1/assistant/conversations/${encodeURIComponent(session.session_id)}/compact-window`
+    ? `/assistant/conversations/${encodeURIComponent(session.session_id)}/compact-window`
     : "";
   const compactWindowQuery = session.machine_id ? `?machine_id=${encodeURIComponent(session.machine_id)}` : "";
   const compactWindowPath = compactWindowBase ? compactWindowBase + compactWindowQuery : "";
@@ -701,7 +701,7 @@ export function SessionInsightsPopover({
     if (!compactWindow || compactWindowSaving || compactWindow.override === null || !Number.isInteger(compactWindow.override)) return;
     setCompactWindowSaving(true);
     try {
-      await api("/api/v1/assistant", { method: "PUT", json: { main_compact_window: compactWindow.override } });
+      await api("/assistant", { method: "PUT", json: { main_compact_window: compactWindow.override } });
       setCompactWindowResp({ key: compactWindowKey, state: { ...compactWindow, global: compactWindow.override } });
       toast(t("chat-sessioninsights.compact_window_global_saved"));
     } catch (e) {
@@ -890,7 +890,11 @@ export function SessionInsightsPopover({
                 aria-pressed={active}
                 title={title}
                 disabled={compactWindowSaving}
-                onClick={() => { if (!active) void selectCompactWindow(preset.value); }}
+                onClick={() => {
+                  // An ordinary chat can store an explicit 0 while its default chip (value null) shows active:
+                  // clicking it must still DELETE that override back to the inherited default (#41213).
+                  if (!active || (preset.isDefault && compactWindow.override === 0)) void selectCompactWindow(preset.value);
+                }}
                 data-ui-placement={COMPACT_WINDOW_OVERRIDE}
                 data-compact-window-option={preset.key}
                 className={cx(

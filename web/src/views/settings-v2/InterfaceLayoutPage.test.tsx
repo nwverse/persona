@@ -2445,7 +2445,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // The rewind list and Rewind to here on messages nobody typed (#40310) each add one.
     // The two opt-in roundtable actions and the result links in Messages (#18605) add three.
     // The per-chat context window presets and apply-global button (#41052) add two.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("45");
+    // The question outline pinned above conversations (core/conversation.question-outline, #38708) adds one.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("46");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, and Select are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");

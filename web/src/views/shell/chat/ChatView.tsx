@@ -93,7 +93,7 @@ import { subscribe as subscribeLook } from "../../../ui/look";
 import { warmMarkdown } from "../../../ui/MarkdownOnDemand";
 import { CodeTerminal } from "../../../ui/code-terminal";
 import { chatAgents, chatTasks, chatTodoClosed, workspaceSubjectOf } from "../../../lib/workspace-chat";
-import { useWorkspaceLab, workspaceLab } from "../../../lib/labs";
+import { useDirectionOutlineLab, useWorkspaceLab, workspaceLab } from "../../../lib/labs";
 import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../../lib/shell-entry";
 const ArchivedNotice = lazy(() => import("../../../ui/ArchivedNotice"));
@@ -170,7 +170,7 @@ import {
   type ChatHeaderPlacement,
 } from "../../chat/conversation-header-placements";
 import { headerOverflowPlacementIDForKey, isPanelMenuItem } from "../../chat/fixed-chat-placements";
-import { projectConversationChrome } from "../../chat/conversation-chrome-placements";
+import { CONVERSATION_QUESTION_OUTLINE, projectConversationChrome } from "../../chat/conversation-chrome-placements";
 import { ComposerBottomActionSlot, ComposerLayout, ComposerStatus } from "./composer-layout/host";
 import { resolveComposerLayout } from "../../chat/composer-layout/resolve";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "../../chat/header";
@@ -329,6 +329,10 @@ const TaskDecision = lazy(() => import("../../assistant/TaskDecision"));
 // a chat that is nowhere (a stale or mistyped link): rare, so its notice and words are a chunk of their own
 const LazyNotFoundNotice = lazy(() => import("../../chat/NotFoundNotice").then((m) => ({ default: m.NotFoundNotice })));
 const SessionChangeStatus = lazy(() => import("../../chat/SessionChangeStatus").then((m) => ({ default: m.SessionChangeStatus })));
+// The direction question outline (#38708): placed in Interface layout (core/conversation.question-outline, hidden by
+// default) and with its Labs switch on, pinned above a direction's (or the main) conversation; closed, or empty until
+// the owner opens it, a slim bar reopens it. Otherwise this chunk is never loaded.
+const PinnedOutline = lazy(() => import("../../../pages/direction-outline/PinnedOutline"));
 const QueueAcceptance = lazyPage(() => import("../../chat/queue-entries").then((m) => m.QueueAcceptance));
 const ContextRestartNotice = lazyPage(() => import("./ContextRestartNotice").then((m) => m.ContextRestartNotice));
 const AutoFreshSegmentNotice = lazyPage(() => import("../../chat/AutoFreshSegmentNotice").then((m) => m.AutoFreshSegmentNotice));
@@ -978,6 +982,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid, sessionClearScope, clearPanelKind, live]);
   const isDirectionLeader = Boolean(assistant && !isMain && assistantInfo?.leaders?.includes(sid));
   const isPersistentAssistant = isMain || isDirectionLeader;
+  // With its Labs switch on (off by default), a direction's conversation and the main one carry the question outline.
+  const directionOutlineOn = useDirectionOutlineLab();
   const freshSession = Boolean(assistant && !embedded && !chrome && !readOnlySession && !isMain && !session?.unlisted &&
     hubHas(hubFeatures, "assistant_new_segment") && canStartFreshSession(assistantInfo, session));
   const clears = clearsMain ? "main" : freshSession ? "fresh" : undefined;
@@ -1070,7 +1076,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }
     setPending((ps) => removeWithdrawnQueuedIds(ps, ids));
   }, [mid, sid, recoveryScope]);
-  const ownQueued = useMemo(() => ownQueuedSlice(session), [session]);
+  const { queued, queued_relayed } = session ?? {};
+  const ownQueued = useMemo(() => ownQueuedSlice({ queued, queued_relayed }), [queued, queued_relayed]);
   const withdrawnQueuedIds = session?.withdrawn_queued_ids;
   const { optimisticQueue, shownPending, inQueueIds: inQueue, expiringPending } = useMemo(
     () => partitionPendingForRender(pending, ownQueued, state, withdrawnQueuedIds),
@@ -4305,8 +4312,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(chromePlacements.showRunningStatusBar && session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
-    () => ({ watchSegment, tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
-    [watchSegment, tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
+    () => ({ ownQueued, watchSegment, tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
+    [ownQueued, watchSegment, tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
   );
   // ── "Search in chat" (ChatSearch.tsx, Android ChatSearchState): where the reader was when it opened, going to a hit (the
   // rows that hold it open, search-reveal.ts), lit for HIT_MS, and "Back to where you were" ──
@@ -5630,6 +5637,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           sendEpoch={pinSendEpoch}
           extraActions={!inPanel && !embedded ? renderPinExtraActions : undefined}
         />
+      )}
+      {chromePlacements.showQuestionOutline && directionOutlineOn && isPersistentAssistant && !embedded && !inPanel && (
+        <Suspense fallback={null}><PinnedOutline data-ui-placement={CONVERSATION_QUESTION_OUTLINE} conversation={sid} main={isMain} manager={session?.manager || assistantManager || activeManager} /></Suspense>
       )}
       <div ref={setStageEl} data-chat-stage className="shrink-0 empty:hidden" />
       <div className="relative min-h-0 flex-1">

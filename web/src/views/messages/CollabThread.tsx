@@ -9,6 +9,7 @@ import { requestRoute } from "../../lib/card-focus";
 import {
   annotateCollabMessage,
   collabGroup,
+  groupPath,
   linkCollabResolution,
   mentionableMembers,
   pauseCollabRun,
@@ -30,6 +31,7 @@ import {
 } from "../../lib/collab";
 import type { MessagingMention, MessagingOutgoing } from "../../lib/extension-wire";
 import { clock } from "../../lib/format";
+import { useRoster } from "../../lib/managers";
 import type { MessagingSourceProvider } from "../../lib/messaging-sources";
 import { isResumed } from "../../lib/reconnect";
 import type { Route } from "../../lib/router";
@@ -39,7 +41,7 @@ import type { Interaction } from "../../lib/types";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { Button, cx, IconButton, Loading, Menu, Pill, toast, useMenu } from "../../ui/atoms";
 import { NARROW, useMedia } from "../../ui/media-query";
-import { collabLinks } from "./collab-links";
+import { collabLinks, ofGroupManager } from "./collab-links";
 import { CollabRouteConfirm } from "./CollabRouteConfirm";
 import {
   MESSAGES_COLLABORATION_MENTIONS,
@@ -99,11 +101,14 @@ function dispatchFailure(reason?: string) {
   }
 }
 
-function roundPrompt(next?: CollabNextRound) {
+function roundPrompt(next?: CollabNextRound, run?: CollabRun) {
   if (!next) return t("messages.collab_summary_prompt");
   if (next.available) return t("messages.collab_round_prompt");
   switch (next.limit) {
-    case "no_new_evidence": return t("messages.collab_round_no_evidence");
+    case "no_new_evidence": {
+      const count = run?.policy.max_no_evidence_rounds;
+      return count ? t("messages.collab_round_no_evidence", { count }) : t("messages.collab_round_limit");
+    }
     case "timeout_guardrail":
     case "causal_budget_exhausted": return t("messages.collab_round_spent");
     default: return t("messages.collab_round_limit");
@@ -208,6 +213,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   const run = detail?.active_run;
   const lastRun = run ?? detail?.runs?.at(-1);
   const failure = dispatchFailure(lastRun?.stop_reason);
+  const roster = useRoster();
   const todos = useStore((s) => s.todos);
   const interactions = useStore((s) => s.interactions);
   const approval = useStore((s) => readOnly ? undefined : turnApproval(run, s.interactions));
@@ -274,7 +280,8 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
   const nextRound = table.nextRound || table.advice ? detail.next_round : undefined;
   const canGoOn = Boolean(nextRound?.available);
   const finished = run ? undefined : lastRun;
-  const resultLinks = table.links && finished?.resolution ? collabLinks(finished.resolution, todos, interactions) : undefined;
+  const resultLinks = table.links && finished?.resolution ? collabLinks(finished.resolution, todos, interactions,
+    ofGroupManager(groupPath(conversationId), roster)) : undefined;
   const canLink = !readOnly && Boolean(resultLinks?.choices.length);
   const changeLinks = (key: string) => {
     const choice = resultLinks?.choices.find((c) => c.key === key);
@@ -329,7 +336,7 @@ export function CollabThread({ provider, conversationId, account }: CollabThread
         {!readOnly && <div className="ml-auto flex flex-wrap items-center gap-1.5">
           {summaryRequest && (
             <div data-testid="collab-round-controls" className="flex flex-wrap items-center gap-2">
-              <span className="text-submeta text-ink-2">{roundPrompt(nextRound)}</span>
+              <span className="text-submeta text-ink-2">{roundPrompt(nextRound, run)}</span>
               {canGoOn && table.nextRound && (
                 /* projected collaboration-next-round action: the owner's decision */
                 <Button data-ui-placement={MESSAGES_COLLABORATION_NEXT_ROUND} tone="secondary" busy={busy === "next-round"} disabled={!!busy} onClick={summaryRequest.nextRound}>

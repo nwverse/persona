@@ -130,6 +130,9 @@ describe("the chip (#5324)", () => {
         </ComposerLayout.Provider>,
       );
       expect(html).toContain('data-variant="compact"');
+      // the icon alone: as wide as the chip is tall, so the round ends make a circle
+      const cls = html.match(/<button[^>]*class="([^"]*)"/)![1].split(/\s+/);
+      expect(cls).toEqual(expect.arrayContaining(["aspect-square", "justify-center", "px-0!"]));
       expect(html).not.toContain(`>${label(mode)}<`);
       expect(html.match(/<svg/g)).toHaveLength(1);
       expect(html).toContain(`aria-label="${t("chat-sessiondialogs.header_mode", { mode: label(mode) })}"`);
@@ -154,6 +157,7 @@ describe("the chip (#5324)", () => {
     // Default label variant degrades Full access too at narrow composer width, with warning tint surface
     const bypassLabel = renderToStaticMarkup(<PermissionPicker session={{ ...session, permission_mode: "bypassPermissions" }} assistant />);
     expect(bypassLabel).toContain("@max-[600px]/composer:hidden");
+    expect(bypassLabel).toContain("@max-[600px]/composer:aspect-square");
     expect(bypassLabel).toContain("@max-[600px]/composer:bg-orange-tint");
     expect(bypassLabel).toContain("@max-[600px]/composer:text-orange");
   });

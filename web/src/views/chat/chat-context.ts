@@ -17,6 +17,7 @@ export const ApprovalHostChat = createContext<{ mid: string; sid: string } | nul
 export interface ChatContextValue {
   /** A bounded preview while loading the transcript window. Avoid opening interactive cards twice. */
   preparingWindow?: boolean;
+  ownQueued?: readonly string[];
   watchSegment?: RefCallback<HTMLElement>;
   tasks: TaskIndex;
   /** The session's subagents, by the tool_use_id of the call that launched them. */

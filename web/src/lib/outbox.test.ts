@@ -877,7 +877,62 @@ describe("automatic delivery checks", () => {
     expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.cancelled"));
     hubHello();
     await vi.advanceTimersByTimeAsync(250);
-    expect(fetcher).toHaveBeenCalledOnce(); // that answer is final
+    expect(outbox()["m/a"]).toHaveLength(1);
+    expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.cancelled"));
+    await vi.advanceTimersByTimeAsync(10 * 60_000);
+    expect(fetcher).toHaveBeenCalledTimes(2); // once more on the signal, and no polling
+  });
+
+  it.each([["a reconnect", () => hubHello()], ["focus", () => { browser.dispatchEvent(new Event("focus")); }], ["the end of the turn", () => {
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = { m: [{ session_id: "a", state: "idle", status: "idle" }] };
+    storeEvents.changes.forEach((listener) => listener());
+  }]])("lets go of a cancelled message at %s once it turned out read", async (_name, wake) => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = { m: [{ session_id: "a", state: "working", status: "working" }] };
+    const all = { [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "cancelled" }) };
+    receipts(all);
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"][0]).toMatchObject({ cancelled: true });
+    storeEvents.changes.forEach((listener) => listener());
+    all[first] = stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "read" });
+    wake();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"]).toBeUndefined();
+    (getState() as { sessions: Record<string, unknown[]> }).sessions = {};
+  });
+
+  it("asks about a cancelled message once more after its late read can no longer come, and then stops", async () => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    const all = { [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "cancelled" }) };
+    const fetcher = receipts(all);
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    vi.setSystemTime(at + 26 * 60 * 60_000);
+    fetcher.mockResolvedValueOnce(response(null, 502)); // no answer settles nothing
+    for (const calls of [2, 3, 3, 3]) {
+      hubHello();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(fetcher).toHaveBeenCalledTimes(calls);
+    }
+    expect(entryReason(outbox()["m/a"][0])).toBe(t("lib-outbox.cancelled"));
+  });
+
+  it("finds a read that came while nothing asked, after the time for late reads", async () => {
+    const at = Date.now() - 1000;
+    page.visibilityState = "visible";
+    const all = { [first]: stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "cancelled" }) };
+    receipts(all);
+    kept(first, "An earlier question", at, at);
+    await vi.advanceTimersByTimeAsync(250);
+    vi.setSystemTime(at + 30 * 60 * 60_000);
+    all[first] = stamped(first, "done", "2026-12-24T10:00:00.1Z", { model_input: "read" });
+    hubHello();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(outbox()["m/a"]).toBeUndefined();
   });
 
   it.each([["focus", () => { browser.dispatchEvent(new Event("focus")); }], ["the end of the turn", () => {
