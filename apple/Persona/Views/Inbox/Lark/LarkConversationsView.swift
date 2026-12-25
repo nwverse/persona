@@ -440,7 +440,7 @@ private struct LarkConversationsPage: View {
     private var mixesAgents: Bool { MessagesPreference.shared.agentsInMessages }
     private var mixesCodingAgents: Bool { MessagesPreference.shared.codingAgentsInMessages }
     private var agents: [PersonalAgentSession] { mixesAgents ? agentFeed.sessions : [] }
-    /// The hub group the personal Agents are read from: an Orca bot opens its own chat there (`PersonalAgentLink`).
+    /// The hub group the personal Agents are read from: an Orca bot opens its own chat there (`botChat`).
     private var agentsGroup: String { model.hub?.group ?? "" }
     /// The coding Agents the Agents list shows (`RuntimeSessionLists.sessions`, every session until a hub's paged list
     /// lands), not `model.allSessions` itself, which redraws this page on every push about any Agent
@@ -880,7 +880,13 @@ private struct LarkConversationsPage: View {
             NavigationLink(value: c) { LarkConversationRow(conversation: c, display: display, showSourceBadge: showSourceBadge) }
                 .accessibilityIdentifier("feishu-chat-" + c.id)
         case .agent(let s):
-            PersonalAgentLink(session: s, group: agentsGroup) { LarkAgentRow(session: s) }
+            Group {
+                if let chat = s.botChat(group: agentsGroup) {
+                    SettingsListLink(value: chat) { LarkAgentRow(session: s) }
+                } else {
+                    NavigationLink(value: s) { LarkAgentRow(session: s) }
+                }
+            }
                 .accessibilityIdentifier("feishu-agent-" + s.id)
                 .contextMenu {
                     let pinned = PersonalAgentPrefsStore.shared.prefs.isPinned(s.id)

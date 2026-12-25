@@ -1,4 +1,4 @@
-import SwiftUI
+import Foundation
 import PersonaWire
 
 // The Orca bots among the personal Agents (#41199): what a bot's row says and the chat it opens. The hub decides the
@@ -74,22 +74,5 @@ extension AppModel {
         openChat = nil
         selectedTab = .chats
         openPersonalAgent = session
-    }
-}
-
-/// A personal Agent's row that opens it: a bot's own chat as the Agents list opens one (in a split's list column through
-/// the split's path, `SettingsListLink`: a value link there could open nothing further), else its conversation page.
-struct PersonalAgentLink<Label: View>: View {
-    let session: PersonalAgentSession
-    /// The hub group the row was read from.
-    let group: String
-    @ViewBuilder var label: () -> Label
-
-    var body: some View {
-        if let chat = session.botChat(group: group) {
-            SettingsListLink(value: chat, label: label)
-        } else {
-            NavigationLink(value: session, label: label)
-        }
     }
 }

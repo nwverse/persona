@@ -191,7 +191,7 @@ private struct AgentConsoleExternalDestinations: ViewModifier {
             .navigationDestination(for: PersonalAgentSession.self) { session in
                 PersonalAgentSessionView(session: session).id(session.id).splitDetailPage()
             }
-            // An Orca bot's own chat (`PersonalAgentLink`).
+            // An Orca bot's own chat (`botChat`).
             .navigationDestination(for: SessionKey.self) { key in
                 ChatView(key: key).id(key).splitDetailPage(ownsBack: true)
             }

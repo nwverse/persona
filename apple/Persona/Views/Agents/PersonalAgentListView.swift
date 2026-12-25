@@ -74,8 +74,13 @@ struct PersonalAgentListView: View {
                 Section {
                     ForEach(g.sessions) { s in
                         // No swipe actions (the owner asked, #138): pin, groups and Remove from List are in the long-press menu.
-                        PersonalAgentLink(session: s, group: group) {
-                            PersonalAgentRow(session: s, pinned: prefs.isPinned(s.id))
+                        Group {
+                            if let chat = s.botChat(group: group) {
+                                // Through the path in a split's list column too, where a value link could open nothing further.
+                                SettingsListLink(value: chat) { PersonalAgentRow(session: s, pinned: prefs.isPinned(s.id)) }
+                            } else {
+                                NavigationLink(value: s) { PersonalAgentRow(session: s, pinned: prefs.isPinned(s.id)) }
+                            }
                         }
                         .contextMenu { rowMenu(s) }
                     }
@@ -284,6 +289,8 @@ struct PersonalAgentListView: View {
 private struct PersonalAgentRow: View {
     let session: PersonalAgentSession
     var pinned = false
+    /// A bot's items that wait for the user: the count at the end is theirs, before the unread one's.
+    private var needsYou: Int { session.bot?.needsYou ?? 0 }
 
     var body: some View {
         if session.bot == nil {
@@ -310,15 +317,13 @@ private struct PersonalAgentRow: View {
             }
             .padding(.leading, session.parentSessionKey == nil ? 0 : Theme.Space.l)
             Spacer(minLength: Theme.Space.s)
-            if let bot = session.bot, bot.needsYou > 0 {
-                CountBadge(count: bot.needsYou, look: .needs, label: StateName.count(.needsYou, bot.needsYou))
-            } else {
-                if !session.canSend {
-                    ThemedIcon(Theme.Icon.locked).foregroundStyle(.secondary)
-                }
-                if session.unreadCount > 0 {
-                    CountBadge(count: session.unreadCount, look: .tone(StatusPalette.unread))
-                }
+            if !session.canSend, needsYou == 0 {
+                ThemedIcon(Theme.Icon.locked).foregroundStyle(.secondary)
+            }
+            if needsYou > 0 || session.unreadCount > 0 {
+                CountBadge(count: needsYou > 0 ? needsYou : session.unreadCount,
+                           look: needsYou > 0 ? .needs : .tone(StatusPalette.unread),
+                           label: needsYou > 0 ? StateName.count(.needsYou, needsYou) : nil)
             }
         }
     }
