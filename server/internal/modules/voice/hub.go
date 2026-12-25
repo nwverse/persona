@@ -274,12 +274,8 @@ func (h *hubClient) kbGet(ctx context.Context, kind, id string) (kbEntry, error)
 
 // kbTopics are the knowledge base's topics as GET /api/v1/kb/topics lists them: their names.
 func (h *hubClient) kbTopics(ctx context.Context) ([]string, error) {
-	var out struct {
-		Items []struct {
-			Name string `json:"name"`
-		} `json:"items"`
-	}
-	if err := h.call(ctx, "GET", "/api/v1/kb/topics", nil, &out); err != nil {
+	out, err := read[struct{ Items []struct{ Name string } }](ctx, h, "/api/v1/kb/topics")
+	if err != nil {
 		return nil, err
 	}
 	names := make([]string, 0, len(out.Items))
