@@ -5,10 +5,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 )
 
 func TestBookNoteClosedAndPersonaID(t *testing.T) {
@@ -55,6 +59,39 @@ func TestEntryChangedIgnoresSeen(t *testing.T) {
 	b.Title = "x"
 	if !EntryChanged(a, b) {
 		t.Fatal("title change must be detected")
+	}
+}
+
+// What the bridge knows of the bots' questions is there for the next node, in a private file of its own.
+func TestBookKeepsBotQuestions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chats.json")
+	file := filepath.Join(filepath.Dir(path), questionsFile)
+	OpenBook(path).KeepBotQuestions(nil)
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatalf("a file for no questions: %v", err)
+	}
+	want := []orcawire.BotQuestion{
+		{Key: "item-1/e4", Bot: "bot-1", Attempt: 2, Failed: "why",
+			Answer: &orcawire.BotAnswer{Card: "orcaitem_1", Lang: "en", Chat: "chat-1", Words: "Yes", Tries: 1}},
+		{Key: "item-2/e1", Bot: "bot-1", Done: true},
+	}
+	OpenBook(path).KeepBotQuestions(want)
+	next := OpenBook(path)
+	if got := next.BotQuestions(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("the next node has %+v, want %+v", got, want)
+	}
+	if st, err := os.Stat(file); err != nil || runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
+		t.Fatalf("the file: %v, %v", st, err)
+	}
+	next.KeepBotQuestions([]orcawire.BotQuestion{})
+	if got := OpenBook(path).BotQuestions(); len(got) != 0 {
+		t.Fatalf("settled questions are still kept: %+v", got)
+	}
+	if err := os.WriteFile(file, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := OpenBook(path).BotQuestions(); got != nil {
+		t.Fatalf("a damaged file gives %+v", got)
 	}
 }
 

@@ -19,11 +19,12 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// listLocal lists the chats it was told of, the ones Orca no longer has as closed.
+// listLocal lists the chats it was told of, the ones Orca no longer has as closed, and keeps the bots' questions.
 type listLocal struct {
 	startLocal
 	mu   sync.Mutex
 	seen []string
+	kept []orcawire.BotQuestion
 }
 
 func personaOf(orca string) string { return "persona-of-" + orca }
@@ -46,6 +47,25 @@ func (l *listLocal) AppendClosed(rows []*orcawire.SessionRow, open map[string]bo
 		}
 	}
 	return rows
+}
+
+// forget drops the chats from the list, until they are seen open again.
+func (l *listLocal) forget() {
+	l.mu.Lock()
+	l.seen = nil
+	l.mu.Unlock()
+}
+
+func (l *listLocal) BotQuestions() []orcawire.BotQuestion {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.kept)
+}
+
+func (l *listLocal) KeepBotQuestions(kept []orcawire.BotQuestion) {
+	l.mu.Lock()
+	l.kept = kept
+	l.mu.Unlock()
 }
 
 func (*listLocal) Flush()                         {}
@@ -263,13 +283,20 @@ func TestOrcaItemCommentIsTriedOncePerRuntime(t *testing.T) {
 	h.delivered(2) // the last answer was a comment, not a message
 }
 
-// The bridge starts again before the bot dealt with the answer, and the hub hands it the same answer: the chat has it
-// once.
+// The bridge starts again before the bot dealt with the answer. The next one knows that the bot has it: the chat gets it
+// once, and nobody is asked again. Without what was kept it asks under the same card id, and the same answer lands once.
 func TestOrcaItemAnswerIsSentOnceAcrossARestart(t *testing.T) {
 	h := newItemHub(t)
 	stop := h.run()
 	h.delivered(1)
 	stop()
+	stop = h.run()
+	h.delivered(1)
+	if n := len(h.asked()); n != 1 {
+		t.Fatalf("%d cards, want 1", n)
+	}
+	stop()
+	h.local.KeepBotQuestions(nil)
 	h.run()
 	h.eventually("the card asked again", func() bool { return len(h.asked()) == 2 })
 	h.delivered(1)
@@ -415,10 +442,10 @@ func TestOrcaItemAnswerWhileOrcaIsStoppedComesBack(t *testing.T) {
 // sending in it. Another card's answer is another message, in the same words too.
 func TestOrcaItemMessageIsOneOperationPerCard(t *testing.T) {
 	o := orcaisotest.NewBots(t)
-	m := orcaItemMessage{chat: orcaisotest.BotHome, words: "Item 1 “Find latency wins”:\nYes"}
+	m := orcawire.BotAnswer{Chat: orcaisotest.BotHome, Words: "Item 1 “Find latency wins”:\nYes"}
 	for _, card := range []string{"orcaitem_1", "orcaitem_1", "orcaitem_2"} {
 		b, _, _ := answerBridge(t, o) // a bridge just started: it remembers nothing of the message before
-		m.card = card
+		m.Card = card
 		if err := b.postItemMessage(t.Context(), m); err != nil {
 			t.Fatalf("card %s: %v", card, err)
 		}

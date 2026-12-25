@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -109,7 +110,8 @@ type orcaItemAsk struct {
 	attempt int                // how many times it was put on the phone before; each time under its own card id
 	done    bool               // answered, handed back or expired: not offered again while the item waits on this question
 	failed  string             // why the bot did not get the last answer ("" when none failed): the next card says so
-	unsure  *orcaItemMessage   // the last answer, while it is not known whether Orca took it: sent again before asking again
+	// answer is the owner's last answer until it is known what became of it: sent again before asking again.
+	answer *orcawire.BotAnswer
 }
 
 type botChatMeta struct {
@@ -139,6 +141,8 @@ type orcaBotsState struct {
 	at        time.Time // when the bots were last read
 	running   bool      // a read is under way
 	asks      map[string]*orcaItemAsk
+	known     sync.Once  // asks has what the bridge before this one kept (knownItems)
+	keeping   sync.Mutex // one keepItems at a time; taken before mu
 	homes     *BotHomes
 	meta      *botChatMeta
 	logged    bool   // a failed read was logged (one line until a read works again)
@@ -204,6 +208,7 @@ func (b *Bridge) botsTick(ctx context.Context, chats []orcaChat, orcaOf map[stri
 
 // readBots reads the bots once and brings the cards and the fold in step with them.
 func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[string]string, closed map[string]bool) {
+	b.knownItems()
 	bots, err := b.c.Bots(ctx)
 	switch {
 	case errors.Is(err, orcart.ErrNotRunning), orcart.IsCode(err, "method_not_found"), orcart.IsCode(err, "method_not_supported"):
@@ -231,7 +236,7 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 	prev := b.bots.botMeta()
 	homes := &BotHomes{keep: map[string]bool{}}
 	meta := &botChatMeta{names: map[string]string{}, titles: map[string]string{}, botIDs: map[string]proto.OrcaRef{}}
-	live := map[string]bool{} // the cards wanted now
+	live := map[string]bool{} // the questions waiting now, and whether a chat Persona lists can hold their card
 	read := map[string]bool{} // the bots whose items were read
 	for i := range bots {
 		bot := &bots[i]
@@ -290,14 +295,21 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 			if home := personaOf[string(bot.HomeSessionID)]; home != "" && (persona == "" || closed[persona]) {
 				persona = home // raised in a chat Persona does not list, or lists closed: the bot's open Home Chat
 			}
+			key := orcaItemKey(it)
+			live[key] = persona != ""
 			if persona == "" {
 				continue // no home in Persona's list: Orca's own panel holds it
 			}
-			key := orcaItemKey(it)
-			live[key] = true
 			b.offerItem(ctx, key, string(bot.BotID), persona, it)
 		}
 	}
+	b.bots.mu.Lock()
+	for _, a := range b.bots.asks {
+		if !slices.ContainsFunc(bots, func(bot proto.OrcaBot) bool { return string(bot.BotID) == a.bot }) {
+			read[a.bot] = true // a bot that is gone waits on nothing
+		}
+	}
+	b.bots.mu.Unlock()
 	slices.SortFunc(homes.homes, func(a, b orcaBotHome) int { return strings.Compare(a.folder, b.folder) })
 	b.bots.setMeta(meta)
 	b.publishBotHomes(homes)
@@ -335,22 +347,25 @@ func orcaItemKey(it proto.OrcaBotItem) string {
 
 // settleItemCards takes down the cards of questions no longer waiting: of a bot whose items were read (read) and not
 // among live. nil read is Orca being gone: every card is taken down, and what is known of its question kept, as it may
-// still wait when Orca is back. A question asked again then is a new card: the hub refuses an id it has ended.
+// still wait when Orca is back; so it is for a question no chat can hold now. A question asked again then is a new
+// card: the hub refuses an id it has ended.
 func (b *Bridge) settleItemCards(live, read map[string]bool) {
 	b.bots.mu.Lock()
-	defer b.bots.mu.Unlock()
 	for key, a := range b.bots.asks {
-		if live[key] || read != nil && !read[a.bot] {
+		held, waits := live[key]
+		if held || read != nil && !read[a.bot] {
 			continue
 		}
 		if a.cancel != nil {
-			a.cancel() // the goroutine takes the card off the phone
-			a.cancel, a.attempt, a.retryAt = nil, a.attempt+1, time.Now()
+			a.cancel() // its goroutine takes the card off the phone and hears how it ended (itemCardEnded)
+			a.cancel, a.attempt = nil, a.attempt+1
 		}
-		if read != nil {
+		if read != nil && !waits {
 			delete(b.bots.asks, key)
 		}
 	}
+	b.bots.mu.Unlock()
+	b.keepItems()
 }
 
 // offerItem puts one item question on the phone unless it is there already, or was answered, handed back or expired.
@@ -358,19 +373,16 @@ func (b *Bridge) settleItemCards(live, read map[string]bool) {
 // the phone again as a new card that says why (settleItem), or first sends an answer Orca may have taken once more.
 func (b *Bridge) offerItem(ctx context.Context, key, bot, persona string, it proto.OrcaBotItem) {
 	b.bots.mu.Lock()
-	if b.bots.asks == nil {
-		b.bots.asks = map[string]*orcaItemAsk{}
-	}
 	mine := &orcaItemAsk{bot: bot}
 	if a := b.bots.asks[key]; a != nil {
-		if a.done || a.retryAt.IsZero() || time.Now().Before(a.retryAt) {
+		if a.done || a.retryAt.IsZero() || b.now().Before(a.retryAt) {
 			b.bots.mu.Unlock()
 			return
 		}
-		mine.attempt, mine.failed, mine.unsure = a.attempt, a.failed, a.unsure
+		mine.attempt, mine.failed, mine.answer = a.attempt, a.failed, a.answer
 	}
 	b.bots.asks[key] = mine
-	if m := mine.unsure; m != nil {
+	if m := mine.answer; m != nil {
 		b.bots.mu.Unlock()
 		go b.sendItemMessage(ctx, key, mine, *m)
 		return
@@ -378,41 +390,47 @@ func (b *Bridge) offerItem(ctx context.Context, key, bot, persona string, it pro
 	ix := orcaItemInteraction(persona, it)
 	ix.ID = orcaItemCardID(key, mine.attempt)
 	ix.Questions[0].Question = joinParagraphs(mine.failed, ix.Questions[0].Question)
-	askCtx, cancel := context.WithCancel(ctx)
+	up, cancel := context.WithCancel(ctx)
 	mine.cancel = cancel
 	b.bots.mu.Unlock()
 	go func() {
 		defer cancel()
-		var res proto.Resolution
-		err := b.peer.Call(askCtx, "interaction.create", interactionParams{Interaction: ix}, &res)
-		if !b.itemCardEnded(key, mine) || askCtx.Err() != nil {
+		// Taken down, the card is withdrawn, and the ask goes on until the hub says how it ended: the owner may have
+		// answered it a moment before.
+		defer context.AfterFunc(up, func() {
 			if ctx.Err() == nil {
 				_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: ix.ID})
 			}
-			return
-		}
-		if err != nil {
-			b.retryItem(key, mine, time.Now().Add(orcaAskRetry))
-			return
-		}
+		})()
+		var res proto.Resolution
+		err := b.peer.Call(ctx, "interaction.create", interactionParams{Interaction: ix}, &res)
 		text := ""
-		if !res.Dismiss { // handed back, or nobody answered in time: Orca's own panel answers it
+		if err == nil && !res.Dismiss { // else handed back, or nobody answered in time: Orca's own panel answers it
 			text = orcaItemAnswer(ix, it, res)
 		}
-		if text == "" {
+		switch {
+		case ctx.Err() != nil || !b.itemCardEnded(key, mine, text != ""):
+		case err != nil:
+			b.retryItem(key, mine, b.now().Add(orcaAskRetry))
+		case text == "":
 			b.settleItem(key, mine, "")
-			return
+		default:
+			b.answerItem(ctx, key, mine, it, ix.ID, text)
 		}
-		b.answerItem(ctx, key, mine, it, ix.ID, text)
 	}()
 }
 
-// itemCardEnded notes that a's card is off the phone, so nothing takes it down any more; false when it was taken down
-// before it was answered.
-func (b *Bridge) itemCardEnded(key string, a *orcaItemAsk) bool {
+// itemCardEnded notes that the hub said how a's card ended, with an answer or without. false: there is nothing more to
+// do for it, as its item stopped waiting on the question, or as the bridge took the card down and nobody had answered
+// it before that; its question may then be asked again.
+func (b *Bridge) itemCardEnded(key string, a *orcaItemAsk, answered bool) bool {
 	b.bots.mu.Lock()
 	defer b.bots.mu.Unlock()
-	if b.bots.asks[key] != a || a.cancel == nil {
+	if b.bots.asks[key] != a {
+		return false
+	}
+	if a.cancel == nil && !answered {
+		a.retryAt = b.now()
 		return false
 	}
 	a.cancel = nil
