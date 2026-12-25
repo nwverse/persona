@@ -3,7 +3,7 @@ package settings
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"errors"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -22,37 +22,48 @@ func ValidTaskWorkspacePreference(v string) bool {
 	return v == TaskWorkspacePreferExisting || v == TaskWorkspacePreferNew
 }
 
-// TaskWorkspacePreferenceHost is what the root Service provides to read and save
-// the task workspace preference.
-type TaskWorkspacePreferenceHost interface {
-	TaskWorkspacePreference(ctx context.Context) string
-	SaveTaskWorkspacePreference(ctx context.Context, value string) error
-}
-
-// SetTaskWorkspacePreference validates and returns the unchanged summary and
-// card/apply closures, mirroring SetCodeMode. The root owns persistence,
-// reversibility and settings-change notifications.
-func SetTaskWorkspacePreference(ctx context.Context, raw json.RawMessage, host TaskWorkspacePreferenceHost) (
-	after, summary string, cardText func(i18n.Lang) string, apply func(context.Context) (string, error), err error,
-) {
+// PrepareTaskWorkspacePreference validates the preference and builds its
+// card, apply and restore image. The root owns persistence and notification.
+func PrepareTaskWorkspacePreference[S any](
+	ctx context.Context,
+	raw json.RawMessage,
+	current string,
+	hasStore func() bool,
+	save func(context.Context, func(*S) error) error,
+	changed func(context.Context),
+	currentValue func(S) any,
+	write func(*S, string) error,
+) (PreparedChange[S], error) {
 	var value string
 	if err := json.Unmarshal(raw, &value); err != nil || !ValidTaskWorkspacePreference(value) {
-		return "", "", nil, nil, fmt.Errorf("value must be prefer-existing or prefer-new")
+		return PreparedChange[S]{}, errors.New("value must be prefer-existing or prefer-new")
 	}
-	before := host.TaskWorkspacePreference(ctx)
-	after = value
-	if before == value {
-		return after, TaskWorkspacePreferenceKey + " is unchanged", nil, nil, nil
+	if current == value {
+		return PreparedChange[S]{Summary: TaskWorkspacePreferenceKey + " is unchanged"}, nil
 	}
-	summary = TaskWorkspacePreferenceKey + " is " + value + " for new task plans"
-	cardText = func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_task_workspace_preference", i18n.Args{"before": before, "after": value})
+	if !hasStore() {
+		return PreparedChange[S]{}, errors.New("no database on this manager")
 	}
-	apply = func(ctx context.Context) (string, error) {
-		if err := host.SaveTaskWorkspacePreference(ctx, value); err != nil {
-			return "", err
-		}
-		return summary, nil
-	}
-	return after, summary, cardText, apply, nil
+	summary := TaskWorkspacePreferenceKey + " is " + value + " for new task plans"
+	assign := func(v *S) error { return write(v, value) }
+	return PreparedChange[S]{
+		Summary: summary,
+		CardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_task_workspace_preference", i18n.Args{"before": current, "after": value})
+		},
+		Apply: func(ctx context.Context) (string, error) {
+			if err := save(ctx, assign); err != nil {
+				return "", err
+			}
+			changed(ctx)
+			return summary, nil
+		},
+		Reversible: &PreparedReversible[S]{
+			Before:  current,
+			After:   value,
+			Current: currentValue,
+			Assign:  assign,
+			Applied: summary,
+		},
+	}, nil
 }

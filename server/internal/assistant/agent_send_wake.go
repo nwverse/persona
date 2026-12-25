@@ -78,7 +78,8 @@ func (s *Service) resolveSendReplyWake(ctx context.Context, self, machine, sessi
 		facts.Parked = t.Supervision.parking() != nil
 	}
 	facts.NativeLoop = target.Loop != nil
-	return agentwait.ResolveDefaultReplyWake(facts)
+	policy, applied := agentwait.ResolveDefaultReplyWake(facts)
+	return policy, applied
 }
 
 func (s *Service) trackAgentSendReplyWait(ctx context.Context, self, machine string, pre proto.Session, sentAt time.Time, inputIDs ...string) {

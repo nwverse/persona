@@ -12,44 +12,57 @@ import (
 // AgentReplyWakeKey is the own-setting key for the omitted reply_wake default.
 const AgentReplyWakeKey = "assistant.agent_reply_wake_default"
 
-// AgentReplyWakeHost is what the root Service provides to validate and save
-// the omitted reply_wake default.
-type AgentReplyWakeHost interface {
-	AgentReplyWakeDefault(ctx context.Context) string
-	SaveAgentReplyWakeDefault(ctx context.Context, after string) error
-}
-
 // SetAgentReplyWakeDefault validates the setting and returns the resolved value,
-// unchanged summary and card/apply closures, mirroring SetCodeMode. The root
-// owns persistence, reversibility and settings-change notifications through
-// the host.
-func SetAgentReplyWakeDefault(ctx context.Context, raw json.RawMessage, host AgentReplyWakeHost) (
-	after string, summary string, cardText func(i18n.Lang) string, apply func(context.Context) (string, error), err error,
-) {
+// unchanged summary and card/apply closures. The root provides the current
+// value and persistence; it owns reversibility and settings-change
+// notifications.
+func SetAgentReplyWakeDefault[S any](
+	ctx context.Context,
+	raw json.RawMessage,
+	current string,
+	hasStore func() bool,
+	save func(context.Context, func(*S) error) error,
+	changed func(context.Context),
+	currentValue func(S) any,
+	write func(*S, string) error,
+) (PreparedChange[S], error) {
 	var value string
 	if err := json.Unmarshal(raw, &value); err != nil {
-		return "", "", nil, nil, errors.New("value must be immediate, deferred or none")
+		return PreparedChange[S]{}, errors.New("value must be immediate, deferred or none")
 	}
 	mode, known := agentwait.ParseReplyWakeMode(value)
 	if !known || value == "" {
-		return "", "", nil, nil, errors.New("value must be immediate, deferred or none")
+		return PreparedChange[S]{}, errors.New("value must be immediate, deferred or none")
 	}
-	after = mode.String()
-	before := host.AgentReplyWakeDefault(ctx)
-	if before == after {
-		return after, AgentReplyWakeKey + " is unchanged", nil, nil, nil
+	after := mode.String()
+	if current == after {
+		return PreparedChange[S]{Summary: AgentReplyWakeKey + " is unchanged"}, nil
 	}
-	summary = AgentReplyWakeKey + " is " + after + " for agent_send without reply_wake on supervised tasks"
-	cardText = func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_agent_reply_wake_default", i18n.Args{"before": before, "after": after})
+	if !hasStore() {
+		return PreparedChange[S]{}, errors.New("no database on this hub")
 	}
-	apply = func(ctx context.Context) (string, error) {
-		if err := host.SaveAgentReplyWakeDefault(ctx, after); err != nil {
-			return "", err
-		}
-		return summary, nil
-	}
-	return after, summary, cardText, apply, nil
+	summary := AgentReplyWakeKey + " is " + after + " for agent_send without reply_wake on supervised tasks"
+	assign := func(v *S) error { return write(v, after) }
+	return PreparedChange[S]{
+		Summary: summary,
+		CardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_agent_reply_wake_default", i18n.Args{"before": current, "after": after})
+		},
+		Apply: func(ctx context.Context) (string, error) {
+			if err := save(ctx, assign); err != nil {
+				return "", err
+			}
+			changed(ctx)
+			return summary, nil
+		},
+		Reversible: &PreparedReversible[S]{
+			Before:  current,
+			After:   after,
+			Current: currentValue,
+			Assign:  assign,
+			Applied: summary,
+		},
+	}, nil
 }
 
 // FormatAgentReplyWakeDefault projects the stored raw value onto a valid mode.
