@@ -4826,7 +4826,7 @@ header of a conversation and tells the extension which conversation is shown.
   place's `conversations` (`["assistant", "agent"]`) in `GET …/-/ui`, the list the web already loads for the sidebar:
   drawing the entry sends no request and calls no extension. The entry is the placement
   `core/conversation.extension-panels`: hidden as shipped, like every new optional entry, and turned on in Settings ›
-  Interface layout, for the toolbar or ⋯, separately for wide and narrow headers. It carries the panel's title and icon; with several such
+  Interface Layout, for the toolbar or ⋯, separately for wide and narrow headers. It carries the panel's title and icon; with several such
   panels it stands for the open one, else the first the hub lists, and the others open from ⌘K. A conversation that is unlisted, or a Health one, does not offer it.
 - **What the extension is told.** `ui.render` and `ui.action` carry `conversation`: `{"kind": "assistant", "id": "…"}`
   (the id `assistant.conversations` lists) or `{"kind": "agent", "id": "…", "machine_id": "…"}`. Only what names it:
