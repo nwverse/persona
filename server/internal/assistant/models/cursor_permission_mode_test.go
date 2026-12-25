@@ -124,7 +124,11 @@ func TestCursorDefaultPermissionMode(t *testing.T) {
 	}
 
 	// Unified global permission_tier overrides the legacy per-launcher setting deterministically:
-	// auto -> default (never bypass), bypassPermissions -> bypassPermissions, default -> default.
+	// default -> default, acceptEdits -> acceptEdits, auto -> default (never bypass), bypassPermissions -> bypassPermissions.
+	h.tierOverride = "acceptEdits"
+	if got := c.CursorDefaultPermissionMode(t.Context()); got != "acceptEdits" {
+		t.Fatalf("CursorDefaultPermissionMode with tier=acceptEdits = %q, want acceptEdits", got)
+	}
 	h.tierOverride = "auto"
 	if got := c.CursorDefaultPermissionMode(t.Context()); got != proto.ModeDefault {
 		t.Fatalf("CursorDefaultPermissionMode with tier=auto = %q, want default", got)

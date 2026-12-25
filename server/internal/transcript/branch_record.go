@@ -19,7 +19,7 @@ import (
 
 const (
 	branchRecordKind    = "branches"
-	branchRecordVersion = 1
+	branchRecordVersion = 2 // 2: an Orca chat's lines read without what Orca puts around them
 )
 
 // branchRecord is the branch tree's records of lines 1..lines, which end at offset end; check samples the bytes

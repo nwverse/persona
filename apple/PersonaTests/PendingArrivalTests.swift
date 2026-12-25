@@ -161,6 +161,8 @@ struct PendingArrivalTests {
         #expect(kept.dispatched == dispatched)
         #expect(PendingMessage.arrived(kept, as: user(9, "继续", at: Date())) == (dispatched != false))
         #expect(PendingMessage.arrived(kept, as: tagged(9, "继续", p.id)))
+        p.refused = true // nothing of it was typed
+        #expect(!PendingMessage.arrived(p, as: user(9, "继续", at: Date())))
     }
 
     // The field decodes from the hub's JSON and is absent from an older hub's.

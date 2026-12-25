@@ -312,11 +312,11 @@ func ManagedEnvLayers(files []string) []string {
 // PowerShellToolEnv is the settings env key that forces the PowerShell tool.
 const PowerShellToolEnv = "CLAUDE_CODE_USE_POWERSHELL_TOOL"
 
-// ResolvePowerShellPath resolves the PATH value the PowerShell policy writes.
+// resolvePowerShellPath resolves the PATH value the PowerShell policy writes.
 // An explicit settings PATH (already validated as a string by the node adapter)
 // wins over the process PATH; the PowerShell executable directory is prepended
 // unless it is already the first PATH entry (compared case-insensitively).
-func ResolvePowerShellPath(settingsPath, processPath, pwsh string, hasSettingsPath bool) string {
+func resolvePowerShellPath(settingsPath, processPath, pwsh string, hasSettingsPath bool) string {
 	path := processPath
 	if hasSettingsPath {
 		path = settingsPath

@@ -65,10 +65,13 @@ func (l *bookBridgeLocal) ToolSummary(string, json.RawMessage) string {
 	return ""
 }
 func (l *bookBridgeLocal) ReadonlyStartUnsupported() error { return nil }
-func (l *bookBridgeLocal) RealPath(p string) string        { return p }
-func (l *bookBridgeLocal) LauncherModelLimit() int         { return 200 }
-func (l *bookBridgeLocal) StartPrefix() string             { return orca.StartPrefix }
-func (l *bookBridgeLocal) StartID(id string) string        { return id }
+func (l *bookBridgeLocal) PicturePreview(img *proto.Image, _ int) (*proto.Image, error) {
+	return img, nil
+}
+func (l *bookBridgeLocal) RealPath(p string) string { return p }
+func (l *bookBridgeLocal) LauncherModelLimit() int  { return 200 }
+func (l *bookBridgeLocal) StartPrefix() string      { return orca.StartPrefix }
+func (l *bookBridgeLocal) StartID(id string) string { return id }
 
 func waitUntil(t *testing.T, desc string, cond func() bool) {
 	t.Helper()

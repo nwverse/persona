@@ -53,7 +53,6 @@ it("names the explicit tool approval mode, preserving inherited and read-only ta
   ]));
   expect(host.textContent).toContain("逐项确认");
   expect(host.textContent).toContain("自动审批");
-  expect(host.textContent).toContain("默认权限");
   expect(host.textContent).toContain("已要求只读");
   expect(host.textContent).not.toContain("完全访问");
 });

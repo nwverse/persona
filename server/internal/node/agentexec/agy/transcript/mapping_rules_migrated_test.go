@@ -1,13 +1,51 @@
-//go:build !node_shard || node_agy
+package transcript_test
 
-package node
+// Migrated from server/internal/node/agytranscript_test.go (#41307, W13-4E).
+// Both suites previously instantiated a zero-value Node only to read a single
+// compact transcript export; they now exercise agytranscript directly.
 
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 )
+
+const migTrTestID = "11111111-2222-4333-8444-555555555555"
+
+func migTrWriteFile(t *testing.T, root, id, content string) string {
+	t.Helper()
+	path := filepath.Join(root, "brain", id, agytranscript.TranscriptPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func migTrReadHistory(t *testing.T, root, id string) agytranscript.AgyHistory {
+	t.Helper()
+	brain, err := agytranscript.Brain(root, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer brain.Close()
+	info, err := brain.Stat(agytranscript.TranscriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, _, _, err := agytranscript.ReadExport(brain, agytranscript.TranscriptPath, info, id, nil, agytranscript.AgyRevision{}, time.Now(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := agytranscript.PrepareInputs(agytranscript.OwnSteps(primary.Fold().Steps()), nil, nil)
+	return agytranscript.MapHistory(steps, info.ModTime(), nil)
+}
 
 func TestAgyPaneTranscriptMapping(t *testing.T) {
 	// The JSONL example from issue #10236.
@@ -68,21 +106,12 @@ func TestAgyPaneTranscriptMapping(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			file := agyTestFile(t, root, agyTestID, tc.fixture)
+			file := migTrWriteFile(t, root, migTrTestID, tc.fixture)
 			mtime := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 			if err := os.Chtimes(file, mtime, mtime); err != nil {
 				t.Fatal(err)
 			}
-			brain, err := agyBrain(root, agyTestID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer brain.Close()
-			var n Node
-			history, _, err := n.agyRead(brain, file, agyTestID, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			history := migTrReadHistory(t, root, migTrTestID)
 			if history.Seq() != tc.toSeq || len(history.Items()) != len(tc.want) {
 				t.Fatalf("to_seq %d, items %+v", history.Seq(), history.Items())
 			}
@@ -139,17 +168,8 @@ func TestAgyContextResourceHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			root := t.TempDir()
-			file := agyTestFile(t, root, agyTestID, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":`+string(content)+"}\n")
-			brain, err := agyBrain(root, agyTestID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer brain.Close()
-			var n Node
-			history, _, err := n.agyRead(brain, file, agyTestID, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			migTrWriteFile(t, root, migTrTestID, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":`+string(content)+"}\n")
+			history := migTrReadHistory(t, root, migTrTestID)
 			if len(history.Items()) != 1 || history.Items()[0].Role != "user" || history.Items()[0].Text != tc.want {
 				t.Fatalf("history = %+v, want user text %q", history.Items(), tc.want)
 			}
