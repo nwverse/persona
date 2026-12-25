@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import Persona
 import PersonaWire
@@ -189,21 +190,21 @@ struct CardToReadTests {
         #expect(FleetActions.verdict(.allow, "ix-p", group: "", occurrence: perm.createdAtWire, among: [perm]) == .readOnly(.answerInApp(.orca)))
         #expect(FleetActions.verdict(.approvePlan, "ix-pl", group: "", occurrence: plan.createdAtWire, among: [plan]) == .readOnly(.answerInApp(.orca)))
 
-        var resolvedCount = 0
+        let resolved = OSAllocatedUnfairLock(initialState: 0) // how often the hub was asked
         await #expect(throws: FleetActions.ReadOnlyError(block: .answerInApp(.orca))) {
             try await FleetActions.settle(.allow, "ix-p", group: "", occurrence: perm.createdAtWire, loaded: [perm]) { work in
-                try await work(.init(cards: { [perm] }, resolve: { _ in resolvedCount += 1 }))
+                try await work(.init(cards: { [perm] }, resolve: { _ in resolved.withLock { $0 += 1 } }))
             }
         }
-        #expect(resolvedCount == 0)
+        #expect(resolved.withLock { $0 } == 0)
 
         // Even when unloaded locally, fetching from hub.cards() refuses before resolve.
         await #expect(throws: FleetActions.ReadOnlyError(block: .answerInApp(.orca))) {
             try await FleetActions.settle(.approvePlan, "ix-pl", group: "", occurrence: plan.createdAtWire, loaded: []) { work in
-                try await work(.init(cards: { [plan] }, resolve: { _ in resolvedCount += 1 }))
+                try await work(.init(cards: { [plan] }, resolve: { _ in resolved.withLock { $0 += 1 } }))
             }
         }
-        #expect(resolvedCount == 0)
+        #expect(resolved.withLock { $0 } == 0)
 
         // FleetState.firstActionable ignores items with nil or empty interaction id (what server sends for terminal_only).
         let readOnlyItem = FleetState.Item(id: "box/s1", title: "Demo", place: "Box", kind: .permission,

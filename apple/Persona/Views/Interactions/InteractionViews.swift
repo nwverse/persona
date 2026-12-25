@@ -561,7 +561,7 @@ struct InteractionPanel: View {
     /// form, a raw terminal and Beautiful UI's terminal dialog scroll whole in the panel, capped to the cards' area too.
     private var ownsScroll: Bool {
         if isCardToRead { return true }
-        switch interaction.kind {
+        return switch interaction.kind {
         case .question, .plan: true
         case .permission: !interaction.requiresFieldInput && !interaction.isSecretHandoff
         case .screen: interaction.heldMessage != nil || (!AppStyle.current.usesBeautifulUI && interaction.screenDialog != nil)
