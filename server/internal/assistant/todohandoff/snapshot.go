@@ -676,6 +676,7 @@ var runtimeTrailerPrefixes = func() []string {
 		firstNonEmptyLine(prompts.RenderReadonlyTaskConstraint("English")),
 		firstNonEmptyLine(prompts.RenderPlanFirstTaskConstraint()),
 		firstNonEmptyLine(prompts.RenderTaskDoneWhen([]string{"x"})),
+		firstNonEmptyLine(prompts.RenderTaskOutOfBounds([]string{"x"})),
 	}
 	out := make([]string, 0, len(raw))
 	for _, p := range raw {

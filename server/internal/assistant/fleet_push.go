@@ -262,20 +262,6 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 			text = counts
 		}
 	}
-	if links := s.consumeSideSupervisionLinks(id); len(links) > 0 && !redact {
-		var missing []string
-		for _, link := range links {
-			if link != "" && !strings.Contains(text, link) {
-				missing = append(missing, link)
-			}
-		}
-		if len(missing) > 0 {
-			if text != "" {
-				text += "\n"
-			}
-			text += strings.Join(missing, "\n")
-		}
-	}
 	notifID := "ntf_" + randomHex(8)
 	var recorded func(ctx context.Context, res NotifyResult, err error) // set for a scheduled task's conversation
 	if s.taskSessionRep(machine, id) {

@@ -1113,6 +1113,15 @@ only owner, as for Claude. The node words the refusal with the row's background 
 through `session.queue.send_now` with `stop_background` (agy stops its background commands with it); the runtime's
 queue stays. A message already answered `queued` stays queued, and Send now asks before stopping anything.
 
+## A rule that keeps a message out needs an end (#41097)
+
+To keep a supervision model out of the owner's conversation, #40944 let no supervision message join an open Antigravity
+request, whether its model differed or not. With a background command running, that request is the only way in, so
+supervision and relays waited for as long as the command ran, and after a supervision turn so did the owner's own words.
+The isolation tests passed: none had background work. A rule that refuses to join an open request now names what really
+differs, and says how a message gets in when the work never ends. Test it with work that outlives the turn
+(`heldByWork` in `integrations/antigravity/test/queue-handoff.test.js`).
+
 ## A refusal that does not say "not delivered" is retried as if it might have gone in (#36759)
 
 After native Antigravity on a computer switched from OAuth to an API key, every conversation made under OAuth refused
@@ -1446,6 +1455,33 @@ slash-only message on its own, leaves the snapshot unsent for the next message, 
 snapshot the conversation has seen (`TestAssistantOnARuntimeSendsASlashCommandOnItsOwn`). The chat bubble showed the
 doubled text because the chat is drawn from the agent's own transcript: when a user bubble looks wrong, compare it with
 the hub's record of what was sent before looking at the client.
+
+## A content revision is not a save counter (#40923)
+
+The recording extension's saves compare and swap by the recording's `revision`, and each save raised it. The rest of the
+system reads the same number as the version of the text. So minutes were older than their recording the moment they were
+stored, and were written again every two minutes, and the summary followed each time. A recording created that way was
+numbered from 1, while the phones number by the clock, so each of them kept sending it. Every test passed, because the
+fake store raised its own counter and left the number inside the record alone.
+
+- Before a number gets a second use, list who reads it and what each reader concludes when it moves.
+- Repeated work hides what never asked for it: a photo added to finished minutes, a request made while the model wrote
+  and the second notice of a failure all worked only because everything was made again. When a loop goes, look for what
+  relied on it.
+- Reproduce with the numbers the real clients send. With 1, 2, 3 the server seemed to refuse a phone's later upload; no
+  phone counts like that.
+- A fake store has to change the record the way the real one does. Run the flow twice through the real store: the second
+  round after a success is where a missed "already done" shows (`TestRecordingContentRevisionThroughTheRealStore`).
+
+## Sort errors by their code, not by their words (#40924)
+
+"refused" in a message was read as "the model declined to answer". The database was down, and its error said
+`connect: connection refused`: three rounds of that, and the meeting's minutes were `failed` for good. Text from another
+layer means what that layer meant. Pass a typed code across the boundary, and let anything without one mean "could not
+be reached", which never counts against the thing being worked on.
+
+A client's default time limit is part of the same boundary: 15 seconds suit a settings read, and cut off every model
+call for a long meeting. Give a call that has its own limit a client without one (`sessionport.Client.AssignedModel`).
 
 ## Maintenance in front of a message is the message's wait (#35565)
 

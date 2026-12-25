@@ -1696,6 +1696,31 @@ Recorded screens: `server/internal/screen/testdata/claude-2.1.318-rewind-*`; par
 - Tests: `claudeSim` in `node/rewind_sim_test.go` renders the recorded screens, and `TestClaudeSimMatchesRecordedScreens` compares each row, so flow tests use actual screen appearances. Its restore gate can hold the prompt back after the panel closes, making the late-restore race deterministic instead of relying on a sleep.
   Live testing runs only in a disposable session (`go test -tags herdrlive -run TestLiveRewind`, `PERSONA_LIVE_PANE` / `PERSONA_LIVE_PROMPT`), with an isolated herdr server and a fresh directory, never the agent's working herdr or a real conversation.
 
+## Where print mode can resume (2026-12-24, #40310, 2.1.353)
+
+Measured with the CLI against a local stand-in for the model API that logs each request, so what the model gets is known, not guessed.
+
+- `--resume-session-at <uuid>` takes any line of the latest chain after the last compaction: a reply, a tool result, the user's message, an
+  attachment. A line before the last `compact_boundary` exits with `No message found with message.uuid of: …`, in a small file too.
+- **A model message is several lines** (thinking, text, each tool call), with one `message.id`. Resumed at its text, before its calls, the
+  model gets the text alone. The next plain `--resume` then joins the message's lines by that id again, and **the calls and their results
+  that were gone back over are in the context again**. Cut only where a model message starts (`transcript/rewind_point.go`).
+- Resumed at a tool call without its result, the CLI adds `[Tool result missing due to internal error]` itself.
+- **A refused turn** is, in order: the user line, `system/informational`, an `isMeta` user line asking the model to go on once,
+  `system/model_refusal_no_fallback`, and a `<synthetic>` reply with `stop_reason: "refusal"`. The session row is then `done` with
+  `turn_error` and no kind: nothing about it is busy. The CLI leaves the refused message out of the next request by itself, but when the
+  cause is an earlier turn every later one is refused, and only going back before the cause helps.
+- **A refusal with words** is written under the model's own name with `stop_reason: "refusal"`, once before and once after that `isMeta` line; the
+  `<synthetic>` line follows. Telling a refusal by `<synthetic>` alone missed it, and the refused message stayed in the context.
+- Pruning a refused turn off the file (`PruneClaudeRefusalFile`) must not run while a rewind waits for its next message: the line to resume at
+  may be inside that turn, and without it every send fails.
+- A cut in the middle of a turn, or before a message the owner did not type, cannot be read off the file later: the tree rule needs two of the
+  user's messages under one parent. The node remembers those cuts (`rewind_cuts`).
+- Messages Claude Code holds in its queue die with the process. `cancel_async_message` before the stop says for each whether it had started.
+  "Not cancelled" is no reason to drop it: the stop cuts it off right after.
+- A message sent over stream-json keeps its `uuid` as its line's uuid. One taken into a running turn is no user line but an `attachment` of type
+  `queued_command` with a uuid of its own and the sent one in `source_uuid`.
+
 ## Paseo's rewind of a Claude Code agent forks its session (2026-11-12, #6293, Paseo 0.14)
 
 - `agent.rewind.request` with `mode: "conversation"` forks the Claude session at the last answered turn before the target (the Agent SDK's `forkSession`): a new `<id>.jsonl` beside the old one, which stays untouched, and the agent moves to the new id (`persistence.sessionId`). With no answered turn before it, the agent gets a fresh id and no transcript until its next prompt.

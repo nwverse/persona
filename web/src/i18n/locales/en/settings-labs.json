@@ -201,7 +201,7 @@
   "selection_autofocus_rollback": "Turn this off to focus the comment box manually again. Your comments and drafts are kept.",
   "area_direction_outline": "Question outline",
   "direction_outline_title": "Show the question outline",
-  "direction_outline_hint": "See the questions across your directions in one outline: on Overview, above direction and main conversations, and on each direction's page. When off, Overview shows follow-ups and the digest as before.",
+  "direction_outline_hint": "See the questions across your directions in one outline: on Overview and on each direction's page, and above direction and main conversations once you also place Question outline under Conversation Chrome in Interface Layout. When off, Overview shows follow-ups and the digest as before.",
   "direction_outline_activation": "Applies right away in this browser.",
   "direction_outline_rollback": "Turn this off to go back to the previous Overview. Your outline rows are kept.",
   "visual_answers_group": "Visual answers",

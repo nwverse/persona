@@ -60,6 +60,49 @@ describe("sidebar conversation tree preference", () => {
     expect(updates).toEqual([false, true]);
   });
 
+  it("preserves legacy off on upgrade when an existing browser profile has no saved opt-in", () => {
+    // Old build: user enabled then disabled (removing KEY), leaving other profile keys behind.
+    localStorage.setItem("persona.theme", "dark");
+    expect(readSidebarConversationTreeEnabled()).toBe(false);
+    expect(localStorage.getItem(key)).toBe("0");
+    expect(localStorage.getItem("persona.sidebar-conversation-tree.v2")).toBe("1");
+
+    // Explicitly opting back in works and survives future reads even with legacy keys present.
+    expect(writeSidebarConversationTreeEnabled(true)).toBe(true);
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(readSidebarConversationTreeEnabled()).toBe(true);
+  });
+
+  it("keeps legacy explicit opt-in ('1') enabled on upgrade even with existing profile keys", () => {
+    localStorage.setItem("persona.token", "tok");
+    localStorage.setItem(key, "1");
+    expect(readSidebarConversationTreeEnabled()).toBe(true);
+  });
+
+  it("pins a fresh profile as migrated so signing in later keeps the default-on setting", () => {
+    expect(readSidebarConversationTreeEnabled()).toBe(true);
+    expect(localStorage.getItem("persona.sidebar-conversation-tree.v2")).toBe("1");
+    expect(localStorage.getItem(key)).toBeNull();
+
+    // User now signs in (writing persona.token and theme) — must remain on, not flip to legacy off.
+    localStorage.setItem("persona.token", "new-session-token");
+    localStorage.setItem("persona.theme", "dark");
+    expect(readSidebarConversationTreeEnabled()).toBe(true);
+    expect(localStorage.getItem(key)).toBeNull();
+  });
+
+  it("keeps fresh sign-in via setToken / setPairedToken default-on without prior reads", async () => {
+    const { setPairedToken, setToken } = await import("./api");
+    setToken("fresh-token", "dev-1");
+    expect(localStorage.getItem("persona.sidebar-conversation-tree.v2")).toBe("1");
+    expect(readSidebarConversationTreeEnabled()).toBe(true);
+
+    localStorage.clear();
+    setPairedToken("paired-token", "dev-2");
+    expect(localStorage.getItem("persona.sidebar-conversation-tree.v2")).toBe("1");
+    expect(readSidebarConversationTreeEnabled()).toBe(true);
+  });
+
   it("defaults to On when storage is unavailable", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("Storage unavailable"); });
     expect(readSidebarConversationTreeEnabled()).toBe(true);

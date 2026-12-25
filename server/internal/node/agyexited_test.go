@@ -181,7 +181,7 @@ func TestMarkAgyExitedHeldButReachable(t *testing.T) {
 	n.runtimes.setSessionList(h, []proto.Session{row(agyTestID), row(agyOtherTestID)}, agyRowExtras{}, nil)
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID)) // the first is open in a pane
 	n.runtimes.mu.Lock()
-	n.runtimes.agyWork = map[string]*agyCompanionTurn{agyOtherTestID: {inFlight: 1}} // the companion runs the second
+	n.runtimes.agyWork = map[string]*agyCompanionTurn{agyOtherTestID: {InFlight: 1}} // the companion runs the second
 	n.runtimes.mu.Unlock()
 
 	list := []proto.Session{row(agyTestID), row(agyOtherTestID)}

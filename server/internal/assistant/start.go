@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"net/http"
 	"path"
 	"slices"
@@ -874,7 +873,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		} else if p.GuestGroup != "" {
 			err = s.guestSetGroup(ctx, machine, guestID, p.GuestGroup, p.GuestTools)
 		} else if p.GuestLarkxDM != "" {
-			err = guestSetLarkxDM(s, ctx, machine, guestID, p.GuestLarkxDM, p.GuestTools)
+			err = larkxdm.RegisterGuest(ctx, s.meetingSession(), machine, guestID, p.GuestLarkxDM, p.GuestTools)
 		} else {
 			err = s.guestSet(ctx, machine, guestID, p.GuestTools)
 		}
@@ -939,7 +938,7 @@ func (s *Service) startRuns(ctx context.Context, machine, launcher string) (stri
 	old := announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
 	old = old || launcher == "codex" && !s.nodeAnnounced(machine, nodeproto.VisitorCodex)
 	return s.models().VisitorStartLauncher(ctx, machine, launcher, m.Engine, old, announces && nodes.NodeAnnounced(machine, nodeproto.VisitorPiStart),
-		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding))
+		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding), announces && nodes.NodeAnnounced(machine, nodeproto.VisitorGivenID))
 }
 
 // startConversation starts a new conversation of the assistant's own (the background supervisor's, a scheduled task's,
@@ -1172,6 +1171,17 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 			return proto.Session{}, err
 		}
 	}
+	// Pre-inherit overrides before the first send; Always grants stay post-start. External main picks already reserve p.NewSessionID in prepareExternalMain; only an empty id is minted (#41213).
+	from := handoff.From
+	if from == "" && len(before.Former) > 0 {
+		from = before.Former[0].SessionID
+	}
+	if from != "" {
+		p.NewSessionID = cmp.Or(p.NewSessionID, newGuestSessionID())
+		if s.mainAlwaysCopyAllowed(context.WithoutCancel(ctx), from, p.NewSessionID) {
+			_ = s.models().InheritCompactWindowOverrides(context.WithoutCancel(ctx), from, p.NewSessionID)
+		}
+	}
 	sess, err := s.startConversationOn(ctx, p, true)
 	if err != nil {
 		var refused *models.PickError
@@ -1208,13 +1218,12 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 	}
 	s.settingsChanged(ctx)
 	if handoff.From != "" {
-		s.handOverMainTasks(context.WithoutCancel(ctx), handoff.From, sess.SessionID)  // its open tasks follow (main_handover.go)
-		s.handOverMainAlways(context.WithoutCancel(ctx), handoff.From, sess.SessionID) // its Always-allow grants follow once (#16158)
+		s.handOverMainTasks(context.WithoutCancel(ctx), handoff.From, sess.SessionID) // its open tasks follow (main_handover.go)
 	} else {
-		s.handOverFormerMainTasks(context.WithoutCancel(ctx)) // e.g. after /clear, which puts the old main in Former with no handoff.From
-		if cfg := s.settings(ctx); len(cfg.Former) > 0 && cfg.Former[0].SessionID != "" && cfg.Former[0].SessionID != sess.SessionID {
-			s.handOverMainAlways(context.WithoutCancel(ctx), cfg.Former[0].SessionID, sess.SessionID)
-		}
+		s.handOverFormerMainTasks(context.WithoutCancel(ctx)) // after /clear: the old main is Former, handoff.From empty
+	}
+	if from != "" && from != sess.SessionID {
+		s.handOverMainAlways(context.WithoutCancel(ctx), from, sess.SessionID) // grants follow once (#16158); overrides already inherited early
 	}
 	return sess, nil
 }
@@ -1886,12 +1895,12 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 			s.humanSent.noteShareTurn(p.SessionID, id, sharedelegation.NewTurnToken(p.ShareTurnToken, p.Caller.Issuer, p.Caller.OwnerSubject))
 		}
 		if said {
-			missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
+			missingReplyOf(s).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
 		}
 	case err == nil:
 		s.humanSent.noteForReply(p.SessionID, id, sent)
 		if said {
-			missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
+			missingReplyOf(s).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
 		}
 	}
 	if err == nil && approvalTarget != "" && owner && p.Human && !p.ReplyInput && own && !marked {
@@ -2127,11 +2136,11 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 	}
 	s.putCacheKeepalive(ctx, machine, sid, p["is_main"] == true, p)
 	leader := s.supervisionRoleOf(ctx, sid).IsLeader()
-	putMainCompactWindow(cfg, p, leader || role == "space")
 	supervisor := leader || s.isBackground(ctx, sid)
 	if err := s.resolveSendModel(ctx, machine, sid, p, lang, supervisor); err != nil {
 		return err
 	}
+	putMainCompactWindow(ctx, s, cfg, machine, sid, p, leader || role != "")
 	if _, set := p["interject_background"]; !set && cfg.InterjectBackground != nil && *cfg.InterjectBackground {
 		p["interject_background"] = true
 	}

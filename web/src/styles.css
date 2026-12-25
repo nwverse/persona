@@ -218,6 +218,9 @@
   /* A ring inside an entry that is new and waits for the owner's look (the task tray's Summary, #24076): the AI's purple,
      which turns with the theme, so one value serves light and dark. */
   --shadow-ring-new: inset 0 0 0 1.5px var(--hue-purple);
+  /* The leading edge of a Task Story diagram node that waits for the owner (#40545): the needs-you status color,
+     which turns with the theme, so one value serves light and dark. */
+  --shadow-edge-needs: inset 2px 0 0 var(--status-needs);
 }
 
 [data-terminal-scheme="dark"], .dark {
@@ -368,6 +371,7 @@
   --shadow-nav-preview: var(--shadow-nav-preview);
   --shadow-inset-field: var(--shadow-inset-field);
   --shadow-ring-new: var(--shadow-ring-new);
+  --shadow-edge-needs: var(--shadow-edge-needs);
 
   --radius-chip: 6px;
   --radius-control: 8px;
@@ -411,6 +415,9 @@ body {
 
 /* ── Keyframes & Interactive Surfaces ──────────────────── */
 @keyframes shimmer-text{0%{background-position:150%}to{background-position:-50%}}
+/* the band is four labels wide and moves two to the right; its copy, one label wide, moves two back */
+@keyframes chat-shimmer-band{0%{transform:translateX(-87.5%)}to{transform:translateX(-37.5%)}}
+@keyframes chat-shimmer-hold{0%{transform:translateX(350%)}to{transform:translateX(150%)}}
 @keyframes fade-up{0%{opacity:0;transform:translateY(6px) scale(.992)}to{opacity:1;transform:none}}
 @keyframes fade-in{0%{opacity:0}to{opacity:1}}
 @keyframes eq-bounce{0%,to{transform:scaleY(.35)}50%{transform:scaleY(1)}}
@@ -1023,17 +1030,35 @@ body {
    card keeps the column's, so nothing in it moves while the ring shows */
 [data-answer][data-search-hit] { outline-offset: 6px; } /* text has no padding of its own: the ring sits just outside it */
 [data-answer][data-search-hit]:not(:has(pre, table, .card-ui)) { width: fit-content; max-width: 100%; }
-/* Active working/thinking text shimmer (inspired by Orca tw-shimmer).
- * Keep currentColor available to paint the gradient when the glyph fill is transparent. */
+/* Active working/thinking text shimmer (inspired by Orca tw-shimmer). A masked band with a brighter copy of the words
+ * (ui/atoms.tsx ShimmerBand) slides over them while the copy slides back as far, so the copy stands still and only the
+ * light moves. Both are transforms, which the compositor runs: an animated background-position restyles and paints on
+ * the main thread 60 times a second for as long as the agent works, and takes every spinner on the page along. */
+.chat-shimmer { overflow: hidden; }
+.chat-shimmer:not(.absolute) { position: relative; } /* a label that leaves (TurnStatusVerb) keeps its own absolute place */
+.chat-shimmer-band { display: none; }
 .attachment-progress-fill { width: 45%; }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-  .chat-shimmer {
-    background-image: linear-gradient(90deg, currentColor 0%, color-mix(in srgb, currentColor 42%, var(--ink)) 50%, currentColor 100%);
-    background-size: 200% 100%;
-    -webkit-background-clip: text;
-    background-clip: text;
-    -webkit-text-fill-color: transparent;
-    animation: shimmer-text 2.2s linear infinite;
+  .chat-shimmer-band {
+    display: block;
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 400%;
+    pointer-events: none;
+    color: color-mix(in srgb, currentColor 42%, var(--ink));
+    mask: linear-gradient(90deg, transparent, #000 50%, transparent) 0 0 / 50% 100%;
+    will-change: transform;
+    animation: chat-shimmer-band 2.2s linear infinite;
+  }
+  .chat-shimmer-band::before {
+    content: attr(data-text);
+    display: block;
+    width: 25%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    will-change: transform;
+    animation: chat-shimmer-hold 2.2s linear infinite;
   }
   .attachment-shimmer {
     background-image: linear-gradient(105deg, transparent 22%, color-mix(in srgb, var(--surface) 68%, transparent) 50%, transparent 78%);
@@ -1476,6 +1501,28 @@ a.path-link { text-decoration-color: transparent; }
   @media (pointer: coarse) {
     &::before { content: ""; position: absolute; top: min(0px, calc(50% - 22px)); bottom: min(0px, calc(50% - 22px)); left: min(0px, calc(50% - 22px)); right: min(0px, calc(50% - 22px)); }
   }
+}
+/* The composer's row of buttons (Composer.tsx) never wraps. From eight buttons on, its gaps give way before the row runs
+   out of the card: what is left after 30px a button, 18px more for the model's, and the words the meter and the follow-up
+   button have from 420px on, shared out. The file input and the stretching space are children too, so eight buttons are
+   ten children. A finger's area then ends in the middle of the gap, so Stop and Send keep their whole width. Dictation
+   hides the other buttons and has the row to itself. */
+[data-composer-toolbar] {
+  --tool-gap: clamp(1px, (100cqw - 18px - var(--tool-words)) / var(--tools, 1) - 30px, var(--tool-gap-max));
+  --tool-gap-max: 4px;
+  --tool-words: 0px;
+  gap: var(--tool-gap);
+  @media (pointer: coarse) { --tool-gap-max: 8px; }
+  @container composer (width >= 420px) { --tool-words: 56px; }
+  &:not([data-dictating]):has(> :nth-child(10)) {
+    --tools: 8;
+    .touch-hit::before { inset-inline: calc(var(--tool-gap) / -2); }
+    [data-ui-placement="core/composer.model"] { min-width: 0; }
+  }
+  &:not([data-dictating]):has(> :nth-child(11)) { --tools: 9; }
+  &:not([data-dictating]):has(> :nth-child(12)) { --tools: 10; }
+  &:not([data-dictating]):has(> :nth-child(13)) { --tools: 11; }
+  &:not([data-dictating]):has(> :nth-child(14)) { --tools: 12; }
 }
 /* The same for a ✕ in a tile's top-right corner (an attachment's remove): the area grows out of the corner instead, up
    through the 6 px gap above a row of tiles (no further) and right as far as touch-hit reaches, and only --hit-in-x /

@@ -29,6 +29,7 @@
   "show_all": "Show all {count}",
   "show_first": "Show first {count}",
   "assign_title": "Direction",
+  "assign_unified_hint": "Every chat already supports task follow-up, project links, and standing notes. Pin a chat to keep it at the top and protect it from accidental deletion; unpin to allow deletion.",
   "assign_role_group": "Conversation direction organization",
   "assign_standalone": "Standalone chat",
   "assign_standalone_desc": "Keep this chat on its own, neither a direction nor filed under one.",
@@ -59,5 +60,18 @@
   "handoff_busy": "Wait for this chat to finish its current work before starting a new direction chat.",
   "handoff_not_found": "This chat is no longer an active direction.",
   "handoff_failed": "Couldn't start a new direction chat: {error}",
-  "handoff_refresh_failed": "The new direction chat is ready, but refreshing failed: {error}"
+  "handoff_refresh_failed": "The new direction chat is ready, but refreshing failed: {error}",
+  "create_title": "New direction",
+  "create_name_label": "Name",
+  "create_name_placeholder": "e.g. Launch prep, Home renovation",
+  "create_name_required": "Enter a name for this direction.",
+  "create_prompt_label": "First message (optional)",
+  "create_prompt_placeholder": "Describe the goal or first step to send right away",
+  "create_prompt_hint": "Leave blank to open an empty direction chat without sending a message.",
+  "create_submit": "Create direction",
+  "create_done": "Created direction “{name}”",
+  "create_start_failed": "Couldn't create the chat: {error}",
+  "create_make_failed": "The chat was created, but setting it as a direction failed: {error}",
+  "create_open_chat": "Open chat anyway",
+  "create_limit_reached": "Active directions reached the limit ({used}/{limit}). End an unneeded direction below to free a slot."
 }

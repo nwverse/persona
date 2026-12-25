@@ -229,7 +229,7 @@ var ccPluginInstalledFor = func(n *Node, dir string) bool {
 // ccPluginRejoined: no plugin of session id's claude c has polled this node yet, the node started a moment ago, and c
 // can have one (ccPluginRejoinWindow); true once its first poll came within ccPluginRejoinWait.
 func (n *Node) ccPluginRejoined(ctx context.Context, c claudeProc, id string) bool {
-	if time.Since(n.bootAt) > ccPluginRejoinWindow || c.dir == "" || !ccPluginInstalledFor(n, filepath.Dir(c.dir)) {
+	if time.Since(n.boot.node) > ccPluginRejoinWindow || c.dir == "" || !ccPluginInstalledFor(n, filepath.Dir(c.dir)) {
 		return false
 	}
 	deadline := time.Now().Add(ccPluginRejoinWait)

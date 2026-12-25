@@ -226,6 +226,17 @@ type app struct {
 	wirePlaces wirePlacesState
 	// tensionBrief holds lock-free lazy read-only snapshots and concurrency bounds for memory.tension_brief.
 	tensionBrief tensionBriefState
+	// recallIndex is the bounded value-free hot projection backing memory.recall.
+	// It is rebuilt after Publish and swapped atomically; nil before the first build.
+	recallIndex atomic.Pointer[memsrc.RecallIndex]
+	// recallSessMu guards recallSess (per-session anti-repeat / tool-error budget).
+	recallSessMu sync.Mutex
+	recallSess   map[string]*recallSessionState
+	// recallMaxSessions overrides the default registry cap in tests; 0 uses const.
+	recallMaxSessions int
+	// recallFB is the best-effort append-only miss-recall feedback sink.
+	recallFBmu sync.Mutex
+	recallFB   *recallFeedbackSink
 	// claimsLogMu protects the latest content-free applicability-corrections log
 	// readability status surfaced in enkeep_rerun_status when claims_read=on.
 	claimsLogMu     sync.Mutex
@@ -404,8 +415,9 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		// every call still waits for a turn of the shared limiter, reruns behind the scheduled passes.
 		Workers: model.LimitConcurrent}
 	if hub != nil {
-		// The daily pass gives way to the hub's foreground; a hub without host.pressure reads as no pressure.
-		a.c.Pressure = pressure.NewClient(hub.Call, func(f string, args ...any) { log.Printf("enkeep-memory: "+f, args...) })
+		// The daily pass gives way to the hub's foreground through the typed Hub.HostPressure; a hub without
+		// host.pressure reads as no pressure (fail-open L0).
+		a.c.Pressure = pressure.NewClient(hub.HostPressure, func(f string, args ...any) { log.Printf("enkeep-memory: "+f, args...) })
 	}
 	overview.SetExitApplicabilityMerge(a.applicabilityMergeMode())
 	a.c.SetPauseBackground(cfg.PauseBackground)

@@ -32,7 +32,6 @@ var paneClosers = map[string]string{
 	"CloseStart":              "a Codex start abandoned before Codex ran (codexstart; node's closeCodexStart until #35871)",
 	"closeNewTab":             "a start whose command never ran",
 	"closeRejectedBackendTab": "a newly created backend terminal that failed directory verification before the first message",
-	"failedTerminal":          "a Herdr App terminal whose launch failed",
 	"closeFinished":           "panes.close_finished: the user's Close finished terminals (stopped.go)",
 	"closeFinishedPane":       "a finished Agent's terminal after its grace period, rechecked under its recovery lock (finished_close.go, #10111)",
 	"closeStalledTab":         "the user's retry of a stalled Orca start: its kept tab, with no agent in it, whose one launch is used (#9534)",

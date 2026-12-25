@@ -736,6 +736,11 @@ data class Session(
     @SerialName("requested_model") val requestedModel: String? = null,
     @SerialName("permission_mode") val permissionMode: String? = null,
     /**
+     * Queued permission mode change waiting for a safe boundary (docs/protocol/protocol.md "Session mode changes"):
+     * carried separately from [permissionMode] (the effective mode). Never implies a grant; omitted once resolved.
+     */
+    @SerialName("pending_permission_mode") val pendingPermissionMode: String? = null,
+    /**
      * The agent's process can take Allow Everything while it runs (its start flags put the mode in its cycle, read off the
      * process by the node; #1379, #3957). False while unknown and from older hubs: then Allow Everything is a start's choice.
      */
@@ -754,6 +759,8 @@ data class Session(
     @SerialName("assistant") val assistant: Boolean = false,
     /** The hub says the session matches an Agent directory hide rule. Older hubs leave this out. */
     @SerialName("hidden_by_directory") val hiddenByDirectory: Boolean = false,
+    /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation (#40686). */
+    @SerialName("hidden_in_agents") val hiddenInAgents: Boolean = false,
     /** A conversation put away in the archive (kept, not listed in active history). */
     @SerialName("archived") val archived: Boolean = false,
     /** When archive state last changed; absent on older hubs. */
@@ -1340,6 +1347,7 @@ data class Item(
      * Folded onto the following reply's model label rather than drawn as a standalone row. Absent on older hubs.
      */
     @SerialName("model_switch") val modelSwitch: String? = null,
+    @SerialName("turn_model") val turnModel: String? = null,
     /** What the model requests this item stands for used (#5426). Older hubs omit it. */
     val usage: List<TokenUsage> = emptyList(),
     /**

@@ -257,8 +257,13 @@ only the prompt and the answer travel.
   CLI, `~/.zshrc` / `PATH` launcher, built-in Antigravity companion launcher, or a managed launcher that does not speak
   Messages — on that computer and in its scope. A managed launcher that speaks Messages keeps being called over HTTP with
   its own address and key, as before; direct API connections are unchanged. Other CLIs/runtimes without a verified
-  zero-tool contract (such as `omp` or external runtimes) are not offered. A launcher deleted since it was picked fails
-  with "can't call this provider", never a run.
+  zero-tool contract (such as `omp` or external runtimes) are not offered, except the verified dynamic drivers below. A
+  launcher deleted since it was picked fails with "can't call this provider", never a run.
+- **A verified dynamic driver**: a connected runtime may advertise the driver SPI with both `uses.model_invocation` and
+  `behaviors.model_run`. The node admits it only while a dynamic `ModelInvoker` is registered at the same adapter key,
+  marks its launcher `model_run: true`, and sends the run over `driver.invoke`; a non-empty effort must be in that
+  descriptor's effort vocabulary. The manager additionally requires the descriptor facts and rejects remote-agent
+  launchers. Disconnecting the runtime revokes both registry entries, so later requests fail closed.
 - **An external Antigravity companion on the node's own sign-in** (#28936): the node yields to an external `agy`
   companion (`docs/integrations/runtimes.md`, "Antigravity CLI"), and its `agy` launcher is then offered here too when the
   node verified, as the companion said hello, that the run would be the same account: the companion's own process
@@ -833,6 +838,7 @@ effort object. Approve the change on the confirmation card. Set it to `null` to 
 - **Unset follows Agents for provider, model and effort**: with nothing saved, or after a reset, the next handling chat starts on Agents' binding, including later changes there. Nobody who doesn't open this row sees a change.
 - **Permission is the safety exception**: with no `permission_mode` saved on `inbox.agent` itself, a handling chat uses `default`, never an inherited Agents `bypassPermissions`. Only an explicit AI-twin permission choice replaces that default; clearing it restores `default`. A caller-supplied mode cannot elevate Inbox, and Plan or an unsupported mode on the resolved launcher falls back to `default`; the settings API rejects a new Plan choice. The choice applies to new chats and stopped chats when they resume, without restarting a live process. It travels separately as manager-only `inbox_permission_mode`, so an older manager's caller-controlled mode cannot elevate a new node and an older node retains its default clamp. Manager/node origin policy and tool gates remain independent of the launcher mode.
 - **Its own namespace**: a save goes only to `model_config.overrides.v1.inbox.agent`. The retired `model_config.inbox.agent` record, its revision and the old `inbox.agent.launcher` are neither read nor copied; before the first save the revision is 0 and the override empty.
+- **Exposed in `persona_settings`**: `persona_settings` exposes the same record as `model_config.inbox.agent`: `get` returns the effective binding, override, revision, and compatible providers; an approved `set` accepts a provider ID or a sparse `{"provider"?, "model"?, "effort"?}` object (`null` clears the override to follow Agents again), and `test` runs a bounded read-only connection check.
 - **Its machine**: launcher and model checks run on the computer the twin starts on (`inbox.agent.machine` when the hub has it, else the assistant's). That choice, the twin's switch and its rules are Inbox settings and are not part of this purpose.
 - **Unchanged elsewhere**: saving changes neither Agents nor Lark /agent, and running handling chats keep the launcher they started on. Provider deletion is refused while only this override uses the provider; category-default assignment never writes it; model profiles switch categories only.
 
@@ -1079,7 +1085,9 @@ model is chosen and scanned by a name for people; the name a gateway or runtime 
   (`Item.model`); a click or tap shows the name exactly as reported, with a copy button. On the web a reply with a
   cost card names it there instead, with the id and its copy button (#28697). When that model is not the one
   picked for the reply (`Same` is false: a fallback, a gateway re-route, a swap) the reply says so plainly in the
-  warning colour, "Answered by X (you picked Y)". Which model was picked for a reply is known after a switch (its
+  warning colour, "Answered by X (you picked Y)". A dedicated supervision request travels with its input source and
+  is projected as `turn_model` on that turn's assistant items. It takes precedence for that reply alone. Without it,
+  the pick is known after a switch (its
   notice) and, for the replies since the model last changed, from `requested_model` (never `model_pick`, the next
   message's); before a change nothing explains, nothing is compared. `Same` compares what the two name, never their
   text: in any case and with any separators, by id or by the name an id reads as ("seed Lite" and `seed-lite`, "Opus

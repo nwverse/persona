@@ -1737,7 +1737,35 @@ export interface OkrMetricBoard {
   series: OkrSeriesState[];
 }
 
+export type OkrManualCollectionState =
+  | "accepted"
+  | "execution"
+  | "committed"
+  | "failed"
+  | "unknown";
+
+export interface OkrCollectionBinding {
+  state: "off" | "unbound" | "unavailable" | "bound";
+  next_run_at?: string;
+  last_attempt_at?: string;
+  last_measured_at?: string;
+  /** True only after the live, digest-approved collector allows manual runs. */
+  manual_allowed?: boolean;
+  manual_state?: "" | OkrManualCollectionState;
+  manual_request_id?: string;
+  manual_updated_at?: string;
+}
+
+export interface OkrCollectionRunResult {
+  request_id: string;
+  state: OkrManualCollectionState;
+  reason?: string;
+  /** Present only when the ledger batch committed a measurement. */
+  last_measured_at?: string;
+}
+
 export interface OkrBoard {
+  collection_binding?: OkrCollectionBinding;
   direction_id: string;
   tenure_id: string;
   controls: OkrControls;
@@ -1962,6 +1990,7 @@ export async function fetchDirectionOkrBoard(
       alerts_subscribed: false,
     },
     controls_revision: typeof res.controls_revision === "number" ? res.controls_revision : 0,
+    collection_binding: res.collection_binding,
     cycle: res.cycle,
     metrics: Array.isArray(res.metrics) ? res.metrics : [],
     recent_changes: Array.isArray(res.recent_changes) ? res.recent_changes : [],
@@ -1994,6 +2023,40 @@ export async function updateDirectionOkrControls(
     signal: opts.signal,
     isAuthContextCurrent: authFence(opts.owner),
   });
+}
+
+export async function authorizeDirectionOkrCollection(
+  directionId: string,
+  opts: OkrDirectionQueryOptions = {},
+): Promise<OkrCollectionBinding> {
+  return api<OkrCollectionBinding>(
+    `${PREFIX}/okr/directions/${enc(directionId)}/collection/authorize`,
+    {
+      method: "POST",
+      query: okrQueryParams({ tenure_id: opts.tenureId }),
+      headers: managerHeaders(opts.manager),
+      signal: opts.signal,
+      isAuthContextCurrent: authFence(opts.owner),
+    },
+  );
+}
+
+export async function runDirectionOkrCollection(
+  directionId: string,
+  requestId: string,
+  opts: OkrDirectionQueryOptions = {},
+): Promise<OkrCollectionRunResult> {
+  return api<OkrCollectionRunResult>(
+    `${PREFIX}/okr/directions/${enc(directionId)}/collection/run`,
+    {
+      method: "POST",
+      json: { request_id: requestId },
+      query: okrQueryParams({ tenure_id: opts.tenureId }),
+      headers: managerHeaders(opts.manager),
+      signal: opts.signal,
+      isAuthContextCurrent: authFence(opts.owner),
+    },
+  );
 }
 
 export async function recordDirectionOkrObservation(

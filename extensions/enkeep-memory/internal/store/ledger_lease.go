@@ -419,8 +419,11 @@ func (s *Store) initLedgerSlotsLocked(rt *splitRuntime, lazyLedgers bool) {
 }
 
 // LazyLedgersActive reports whether the store manages cold ledger domains on demand.
+// Read the atomic split flag (maintained together with s.split under the reload
+// lock) rather than the s.split pointer, which ReloadFromDiskLocked replaces
+// concurrently with UI reads under -race.
 func (s *Store) LazyLedgersActive() bool {
-	return s != nil && s.openOpts.LazyLedgers && s.split != nil
+	return s != nil && s.openOpts.LazyLedgers && s.splitOn.Load()
 }
 
 // LedgerLoaded reports whether dom is currently materialized in Store.S.
@@ -434,7 +437,7 @@ func (s *Store) LedgerLoaded(dom LedgerDomain) bool {
 	}
 	s.ledgerMu.Lock()
 	defer s.ledgerMu.Unlock()
-	if !s.openOpts.LazyLedgers || s.split == nil || s.ledgerSlots == nil {
+	if !s.openOpts.LazyLedgers || !s.splitOn.Load() || s.ledgerSlots == nil {
 		return true
 	}
 	slot := s.ledgerSlots[norm]

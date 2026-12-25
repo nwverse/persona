@@ -360,9 +360,9 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 			switch {
 			case cached == nil || cached.origin != origin || !usagequota.Fresh(cached.at, now, agyStatusCacheTTL):
 				probe = &agyUsageIdentity{origin: origin, at: now}
-			case cached.value.name != "" || cached.value.accountKey != "":
+			case cached.value.Name != "" || cached.value.AccountKey != "":
 				applyAgyIdentity(&a, cached.value)
-				accountKey, inferred = cached.value.accountKey, true
+				accountKey, inferred = cached.value.AccountKey, true
 			}
 		}
 	}

@@ -26,16 +26,17 @@ func (h *runtimeConn) canPreparePiVisitor(launcher string) bool {
 	return launcher == "pi-web" && h.agent() == piAgent && h.id() == "pi-files" && !h.remoteAgent() && !h.isDaemon()
 }
 
-// Reserve a fresh Pi ID under the state writer lock. Check both the initial
-// snapshot and any record written while Pi was preparing the empty session.
-func (n *Node) claimPiVisitor(before map[string]bool, id string) error {
+// claimVisitor reserves a fresh ID for a visitor's session, kept as st says, under the state writer lock. It checks both
+// the initial snapshot and any record written while the session was prepared.
+func (n *Node) claimVisitor(before map[string]bool, id string, st sessionState) error {
 	if before == nil || before[id] || !runtimeIDRe.MatchString(id) || n.state == nil {
 		return nodekit.ErrVisitorMismatch
 	}
-	s := n.state
+	s, claimed := n.state, st
+	claimed.Visitor = true
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
-	if _, exists := s.get(id); exists || !s.updateRecordPersistLocked(id, &sessionState{Visitor: true}, func(*sessionState) bool { return true }) {
+	if _, exists := s.get(id); exists || !s.updateRecordPersistLocked(id, &claimed, func(*sessionState) bool { return true }) {
 		return nodekit.ErrVisitorMismatch
 	}
 	return nil
@@ -99,7 +100,7 @@ func (n *Node) resumeInTerminal(ctx context.Context, cwd string, argv []string, 
 	}
 	defer os.RemoveAll(dir)
 	file := filepath.Join(dir, "start.json")
-	b, _ := json.Marshal(codexStartFile{Argv: argv})
+	b, _ := json.Marshal(codexStartFile{Argv: nodekit.VisitorArgv(n.bin, id, argv, n.isVisitorSession)})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return nil, err
 	}

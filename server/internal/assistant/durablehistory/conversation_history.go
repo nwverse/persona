@@ -623,6 +623,14 @@ func FinalizeItems(items []proto.Item, p Params) []proto.Item {
 }
 
 func finalizeItems(items []proto.Item, p Params, tailTruncated bool) []proto.Item {
+	if models := transcript.ReplyTurnModels(items); len(models) > 0 {
+		items = slices.Clone(items)
+		for i := range items {
+			if model := models[items[i].ID]; model != "" {
+				items[i].TurnModel = model
+			}
+		}
+	}
 	latest := p.Before == nil || *p.Before <= 0
 	if (p.FoldBackground || p.FoldClasses != "") && p.After == nil && p.Through == nil && !p.Strict {
 		opts := backgroundFoldOptions(items, p).WithPageTailTruncated(tailTruncated)
@@ -827,7 +835,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 			limit = p.TurnRawLimit
 		}
 	}
-	read, cancel := c.DurableRead(ctx)
+	read, cancel := c.DurableRead(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourcePage()))
 	if p.Turns > 0 && newest {
 		// The limit only caps how far back the turns may reach; the rows before them are never answered, so the
 		// store need not read and decode them.
@@ -1054,7 +1062,7 @@ func (s *Component) historyUserInputs(ctx context.Context, st PageStore, h *db.C
 	if !logread.Covers(h.Coverage, 0, end) {
 		return nil, false
 	}
-	read, cancel := s.DurableRead(ctx)
+	read, cancel := s.DurableRead(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceUserInputs()))
 	defer cancel()
 	if navStore, ok := st.(navigationIndexStore); ok {
 		res, err := navStore.ConversationNavigationIndex(read, h.MachineID, h.SessionID, h.History, end,
@@ -1411,7 +1419,7 @@ func (c *Component) Handoff(ctx context.Context, st PageStore, h *db.Conversatio
 	if partial && !allowPartial {
 		return nil, false
 	}
-	read, cancel := c.DurableRead(ctx)
+	read, cancel := c.DurableRead(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceHandoff()))
 	rows, err := st.ConversationItems(read, h.MachineID, h.SessionID, h.History, 0, *h.TailSeq, 500, true)
 	cancel()
 	if err != nil {

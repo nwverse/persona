@@ -23,8 +23,8 @@ var assistantProfileWrite = writeFileAtomic
 // existing profile is left alone. An empty one is retried: it has no local
 // rules or other user state, and may be left by an earlier failed start.
 func (n *Node) prepareAssistantProfile(configPath string) error {
-	n.profileSeedMu.Lock()
-	defer n.profileSeedMu.Unlock()
+	n.assistantState.profileSeedMu.Lock()
+	defer n.assistantState.profileSeedMu.Unlock()
 	_, statErr := os.Stat(configPath)
 	created := errors.Is(statErr, os.ErrNotExist)
 	if err := os.MkdirAll(configPath, 0o700); err != nil {

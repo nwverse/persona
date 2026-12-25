@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/promptnotice"
 	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
@@ -112,27 +113,41 @@ func agyContextWindow(l *proto.ManagedLauncher, model string, recorded, used int
 	return transcriptindex.AgyContextWindow(l, model, recorded, used, launcherContextWindow, catalogLookup, contextWindowOf, fallbackModels...)
 }
 
-func (n *Node) agyContextWindowFor(s *proto.Session, transcriptModel string, recorded, used int) int {
-	if recorded > 0 {
-		return recorded
-	}
-	var lPtr *proto.ManagedLauncher
-	var fallbacks []string
-	if s != nil {
-		if l, ok := n.sessionManagedLauncher(s.SessionID, s.Launcher); ok {
-			lPtr = &l
-		}
-		var requested string
-		if s.RequestedModel != nil && *s.RequestedModel != "" {
-			requested = *s.RequestedModel
-		} else if n != nil && n.state != nil && s.SessionID != "" {
-			if st, ok := n.state.get(s.SessionID); ok {
-				requested = st.Model
+// usageMetaDeps binds the list pass, Node state and transcript-index rules
+// the usage orchestration reads.
+func (n *Node) usageMetaDeps(pass *codexListPass) agy.UsageMetaDeps {
+	return agy.UsageMetaDeps{
+		Window: agyContextWindow,
+		ManagedLauncher: func(sessionID, launcher string) (proto.ManagedLauncher, bool) {
+			if n == nil {
+				return proto.ManagedLauncher{}, false
 			}
-		}
-		fallbacks = transcriptindex.AgyFallbackModels(s.Model, transcriptModel, requested)
+			return n.sessionManagedLauncher(sessionID, launcher)
+		},
+		StateModel: func(sessionID string) string {
+			if n == nil || n.state == nil || sessionID == "" {
+				return ""
+			}
+			if st, ok := n.state.get(sessionID); ok {
+				return st.Model
+			}
+			return ""
+		},
+		FallbackModels: transcriptindex.AgyFallbackModels,
+		CatalogLookup:  lookupAgyModelWindow,
+		MetaForList: func(conversation string) (agytranscript.AgyTranscriptUsage, bool) {
+			u, ok := n.agyTranscriptMetaForList(conversation, pass)
+			return u.agyTranscriptUsage, ok
+		},
+		SetBreakdown: setAgyContextBreakdown,
+		FillDerived: func(row *proto.Session, bd *proto.ContextBreakdown) {
+			fillBreakdownDerived(row, bd, 0)
+		},
 	}
-	return agyContextWindow(lPtr, transcriptModel, recorded, used, lookupAgyModelWindow, fallbacks...)
+}
+
+func (n *Node) agyContextWindowFor(s *proto.Session, transcriptModel string, recorded, used int) int {
+	return agy.UsageMetaContextWindowFor(n.usageMetaDeps(nil), s, transcriptModel, recorded, used)
 }
 
 // resolveAgyContextWindow fills missing context metadata for a companion-supplied row.
@@ -156,28 +171,7 @@ func (n *Node) resolveAgyContext(s *proto.Session, conversation string) {
 }
 
 func (n *Node) resolveAgyContextIn(s *proto.Session, conversation string, pass *codexListPass) {
-	if s.ContextTokens > 0 && s.ContextWindow <= 0 {
-		s.ContextWindow = proto.Tokens32(n.agyContextWindowFor(s, s.Model, 0, int(s.ContextTokens)))
-	}
-	if s.UpdatedAt.IsZero() && conversation != "" {
-		if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok && !u.ModTime().IsZero() {
-			s.UpdatedAt = u.ModTime()
-		}
-	}
-	if bd := s.ContextBreakdown(); bd != nil && (bd.Source == proto.ContextBreakdownExact || s.ContextTokens > 0) {
-		fillBreakdownDerived(s, bd, 0)
-		return
-	}
-	s.SetContextBreakdown(nil)
-	if s.ContextTokens <= 0 {
-		return
-	}
-	// The companion may have filtered out a rewound tail that is still on disk. Pair the
-	// local category weights with companion counts only when their observed usage agrees.
-	if u, ok := n.agyTranscriptMetaForList(conversation, pass); ok && proto.Tokens32(u.ContextTokens()) == s.ContextTokens &&
-		(s.OutputTokensValue() == 0 || int32(u.OutputTokens()) == s.OutputTokensValue()) {
-		setAgyContextBreakdown(s, u.ContextStats())
-	}
+	agy.UsageMetaResolveContextIn(n.usageMetaDeps(pass), s, conversation)
 }
 
 func setAgyContextBreakdown(s *proto.Session, stats transcript.ContextStats) {

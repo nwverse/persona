@@ -1,9 +1,11 @@
 package cardpolicy
 
 import (
+	"net/url"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -118,4 +120,81 @@ func WorkResolutionSends(ix proto.Interaction, r proto.Resolution, skip, notNow,
 	}
 	items, only := ParseWorkResolution(ix, r, skip, isDeferred, canonical)
 	return len(items) > 0 && !WorkDefers(only, skip, notNow, stop, hold) && !(len(only) == 1 && only[wait])
+}
+
+// RetiredInferredCard reports whether a persisted work entry is a legacy card read off reply prose.
+func RetiredInferredCard(by, interactionID string, questionCount int, byConvReply, byModel string) bool {
+	return by == byConvReply || by == byModel && (interactionID != "" || questionCount > 0)
+}
+
+// AnswerLabel renders canonical answer a in language l using keys and tr.
+func AnswerLabel(l i18n.Lang, a string, keys map[string]string, tr func(i18n.Lang, string) string) string {
+	if k, ok := keys[a]; ok {
+		return tr(l, k)
+	}
+	return a
+}
+
+// CanonicalAnswer maps a localized card answer label back to its canonical key across all supported languages.
+func CanonicalAnswer(a string, keys map[string]string, tr func(i18n.Lang, string) string) string {
+	for name, k := range keys {
+		for _, l := range i18n.Langs {
+			if tr(l, k) == a {
+				return name
+			}
+		}
+	}
+	return a
+}
+
+// ApprovalCovers reports whether an approved next step covers w's risky wait without new risky actions or links.
+func ApprovalCovers(approvedThen string, w *proto.WorkState) bool {
+	if approvedThen == "" || w.Phase != proto.WorkBlocked || w.Wait == "" || w.Link != nil {
+		return false
+	}
+	approved := strings.ToLower(approvedThen)
+	for _, word := range RiskyWordsIn(w.Then) {
+		if !strings.Contains(approved, word) {
+			return false
+		}
+	}
+	return true
+}
+
+// SupersededCard drops curInteractionID from cards when a later turn's work entry replaces it.
+func SupersededCard(curInteractionID string, curTurnAt time.Time, curOn string, curRetries int, nextInteractionID string, nextTurnAt time.Time, nextPhase proto.WorkPhase, nextBy string, cards map[string]proto.Interaction) (string, bool) {
+	if curInteractionID == "" || curInteractionID == nextInteractionID {
+		return "", false
+	}
+	later := nextTurnAt.After(curTurnAt.Add(2 * time.Second))
+	retired := curOn == proto.WaitUser && curRetries > 0 && nextPhase == "" && nextBy == "rule" && nextTurnAt.After(curTurnAt)
+	if !later && !retired {
+		return "", false
+	}
+	_, out := cards[curInteractionID]
+	delete(cards, curInteractionID)
+	return curInteractionID, out
+}
+
+// CardSessionGone tracks how long a card's session has been missing from its machine's list.
+func CardSessionGone(id, why string, now time.Time, goneAfter time.Duration, gone map[string]time.Time) bool {
+	if why != "gone" || id == "" {
+		delete(gone, id)
+		return false
+	}
+	since, ok := gone[id]
+	if !ok {
+		if len(gone) > 1000 {
+			clear(gone)
+		}
+		gone[id] = now
+		return false
+	}
+	return now.Sub(since) >= goneAfter
+}
+
+// HTTPSLink reports whether u is a valid http(s) URL with a non-empty host.
+func HTTPSLink(u string) bool {
+	p, err := url.Parse(strings.TrimSpace(u))
+	return err == nil && (p.Scheme == "https" || p.Scheme == "http") && p.Host != ""
 }

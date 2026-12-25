@@ -64,9 +64,7 @@ func TestUserPromptSubmitPausesPendingAgentDecision(t *testing.T) {
 	}
 }
 
-// A prompt reaches the transcript after its hook; a long relayed or scripted one reaches the hook as a paste, its source
-// block unseen there (#26600). Read once it lands: a source block (a script's, Persona's) leaves the default alone,
-// the owner's own words still pause it.
+// A prompt reaches the transcript after its hook; a long relayed or scripted one reaches the hook as a paste, its source block unseen there (#26600). Read once it lands: a source block (a script's, Persona's) leaves the default alone, the owner's own words still pause it.
 func TestHookPromptReadOnceItLandsDecidesTheDecision(t *testing.T) {
 	// The production second and window scaled down (they took 11 s here): the prompt lands after the first look and a
 	// retry well inside the window finds it, then the test waits past the window and its last retry, as before.
@@ -99,9 +97,7 @@ func TestHookPromptReadOnceItLandsDecidesTheDecision(t *testing.T) {
 	}
 }
 
-// On a computer that reports its Agents' lines, a hook prompt waits for its line's judgement, the deadline default
-// with it (#28478): the owner's typed line pauses the default, another sender's does not, and a prompt whose line never
-// comes pauses it as before, so the owner's words are never taken for a script's.
+// On a computer that reports its Agents' lines, a hook prompt waits for its line's judgement, the deadline default with it (#28478): the owner's typed line pauses the default, another sender's does not, and a prompt whose line never comes pauses it as before, so the owner's words are never taken for a script's.
 func TestHookPromptWaitsForItsLinesJudgement(t *testing.T) {
 	old := promptHoldFor
 	promptHoldFor = 400 * time.Millisecond
@@ -148,8 +144,7 @@ type linesDevs struct{ Devices } // devices whose nodes report their Agents' lin
 
 func (linesDevs) NodeAnnounced(_, capability string) bool { return capability == nodeproto.OwnerLines }
 
-// An accept holds its todo's action lock across session.send. Its own UserPromptSubmit must not wait for that lock on
-// the manager's read loop: the event returns now and the ordered decision work runs once the send has completed.
+// An accept holds its todo's action lock across session.send. Its own UserPromptSubmit must not wait for that lock on the manager's read loop: the event returns now and the ordered decision work runs once the send has completed.
 func TestDecisionPromptDoesNotBlockOnAcceptActionLock(t *testing.T) {
 	s, _, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
@@ -328,9 +323,7 @@ func TestDecisionAgentReplyPauseSurvivesReload(t *testing.T) {
 	}
 }
 
-// A side-conversation agent_send must never settle or withdraw the task's pending decision,
-// even when an older node reports the hook with prompt_source=user. The hub reads the turn's
-// prompt and blocks on its provenance (issue #12369).
+// A side-conversation agent_send must never settle or withdraw the task's pending decision, even when an older node reports the hook with prompt_source=user. The hub reads the turn's prompt and blocks on its provenance (issue #12369).
 func TestSideConversationHookDoesNotWithdrawDecision(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
@@ -359,9 +352,7 @@ func TestSideConversationHookDoesNotWithdrawDecision(t *testing.T) {
 	}
 }
 
-// The hub's own user_spoke path can carry text with provenance. A side-conversation or relay
-// envelope there is rejected before the ask is touched, while ordinary owner text still pauses
-// the default (issue #12369).
+// The hub's own user_spoke path can carry text with provenance. A side-conversation or relay envelope there is rejected before the ask is touched, while ordinary owner text still pauses the default (issue #12369).
 func TestSideConversationUserSpokeTextDoesNotWithdrawDecision(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
@@ -381,9 +372,7 @@ func TestSideConversationUserSpokeTextDoesNotWithdrawDecision(t *testing.T) {
 	})
 }
 
-// A multi-hop relay reaching the Agent is another conversation's input, never the owner
-// answering its pending decision: neither the text path nor the hook transcript backstop may
-// settle or withdraw the card (issue #12369).
+// A multi-hop relay reaching the Agent is another conversation's input, never the owner answering its pending decision: neither the text path nor the hook transcript backstop may settle or withdraw the card (issue #12369).
 func TestRelayMessageDoesNotWithdrawDecision(t *testing.T) {
 	relay := prompts.RenderRelay(prompts.Relay{FromID: "conv-other", FromTitle: "Direction",
 		Tool: "conversation_send", Hop: 1, MaxHops: 3, Text: "take this follow-up"})
@@ -423,10 +412,7 @@ func TestRelayMessageDoesNotWithdrawDecision(t *testing.T) {
 	})
 }
 
-// An owner pasting the side-conversation template into their own message keeps ownership:
-// ProtectUserMessage's author=user block must take precedence over the raw side-conversation
-// markers, so the reply pauses the default instead of being silently ignored (semantic review
-// P2 on #12383).
+// An owner pasting the side-conversation template into their own message keeps ownership: ProtectUserMessage's author=user block must take precedence over the raw side-conversation markers, so the reply pauses the default instead of being silently ignored (semantic review P2 on #12383).
 func TestProtectedSideConversationPasteStillCountsAsOwner(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
@@ -446,8 +432,7 @@ func TestProtectedSideConversationPasteStillCountsAsOwner(t *testing.T) {
 	})
 }
 
-// An injected system notice with no MessageSource kind (the answer_again re-prompt) must not
-// settle or withdraw a pending decision through the text path (semantic review P2 on #12383).
+// An injected system notice with no MessageSource kind (the answer_again re-prompt) must not settle or withdraw a pending decision through the text path (semantic review P2 on #12383).
 func TestInjectedNoticeDoesNotWithdrawDecision(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
@@ -467,10 +452,7 @@ func TestInjectedNoticeDoesNotWithdrawDecision(t *testing.T) {
 	}
 }
 
-// UserPromptSubmit fires before the prompt lands in the transcript, so turns:1 can still show
-// the previous turn. A side conversation sitting in that older turn must not block the owner's
-// genuine reply: when every visible prompt is older than the hook, the node's prompt_source
-// classification stands and the default is paused (CaC033 review on #12383).
+// UserPromptSubmit fires before the prompt lands in the transcript, so turns:1 can still show the previous turn. A side conversation sitting in that older turn must not block the owner's genuine reply: when every visible prompt is older than the hook, the node's prompt_source classification stands and the default is paused (CaC033 review on #12383).
 func TestStaleTranscriptSideConversationDoesNotBlockOwnerHook(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
@@ -499,10 +481,7 @@ func TestStaleTranscriptSideConversationDoesNotBlockOwnerHook(t *testing.T) {
 	})
 }
 
-// The hook transcript backstop must reject an injected notice with no MessageSource kind the
-// same way the user_spoke text path does. The item is fresh, so the stale-turn fail-open does
-// not apply: only the ParseInjected guard distinguishes it from an owner reply (CaC033
-// re-verification on #12383: this hook-path guard had no test).
+// The hook transcript backstop must reject an injected notice with no MessageSource kind the same way the user_spoke text path does. The item is fresh, so the stale-turn fail-open does not apply: only the ParseInjected guard distinguishes it from an owner reply (CaC033 re-verification on #12383: this hook-path guard had no test).
 func TestInjectedNoticeHookDoesNotWithdrawDecision(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)
@@ -531,10 +510,7 @@ func TestInjectedNoticeHookDoesNotWithdrawDecision(t *testing.T) {
 	}
 }
 
-// On the hook path too, an owner pasting the side-conversation template inside a
-// ProtectUserMessage block keeps ownership: the UserAuthoredContext early return must win over
-// the raw markers, so the reply pauses the default and hands back instead of being dropped as a
-// side conversation (CaC033 re-verification on #12383: this hook-path guard had no test).
+// On the hook path too, an owner pasting the side-conversation template inside a ProtectUserMessage block keeps ownership: the UserAuthoredContext early return must win over the raw markers, so the reply pauses the default and hands back instead of being dropped as a side conversation (CaC033 re-verification on #12383: this hook-path guard had no test).
 func TestProtectedSideConversationPasteHookStillCountsAsOwner(t *testing.T) {
 	s, f, todo := decisionAgentReplyService(t)
 	a := askOf(s, todo.ID)

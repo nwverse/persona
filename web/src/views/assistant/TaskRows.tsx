@@ -10,7 +10,8 @@ import { lazy, memo, Suspense, useEffect, useId, useRef, useState, type ReactNod
 import { t } from "../../i18n";
 import { sanitizeOneLine, type QueuedRunningTask, type RowSteps } from "../../lib/assistant-overview";
 import { taskInConversation, taskMeter, taskSubtaskMeter, type TaskCardMetadata, type TaskMeter } from "../../lib/task-cards";
-import { answerableDecisionAsk, hubNeedsYouSection, ownerDeliveryApproval } from "../../lib/todo-triage";
+import { hubNeedsYouSection, ownerDeliveryApproval } from "../../lib/todo-triage";
+import { rowDecisionAsk } from "../../lib/decision-card";
 import { agentRowKey, agentRowLabel, agentRowMark, agentRowStopped, agentRowTone, todoChipLabel, todoChipState } from "../../lib/task-row-status";
 import type { NeedsYouItem, RunningTask } from "../../lib/assistant-entries";
 import { field, hasDeferredPlanTasks, startFailure, useFeed, type FeedItem, type TaskPlan } from "../../lib/feed";
@@ -53,6 +54,8 @@ import { RowStepsBody } from "./RowSteps";
 import { ROW_END_HIDDEN, TaskRowFrame } from "./TaskRowFrame";
 import { DisclosureBody } from "../../ui/DisclosureSection";
 import { DisclosureChevron } from "../../ui/Disclosure";
+import { taskStory } from "../../lib/task-story";
+import { TaskStoryLatestChange } from "./TaskStory";
 import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 const TaskDeliverables = lazyPage(() => import("./TaskDeliverables").then((m) => m.default));
@@ -345,6 +348,12 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
         : undefined}
     />
   );
+  const story = todo && !rowIsFinished && state !== "cancelled" ? taskStory({ todo, now: clock }) : undefined;
+  const storyLine = story && todo ? (
+    <div className="pr-3 pb-2.5 pl-10" data-task-story-row={todo.id}>
+      <TaskStoryLatestChange story={story} todo={todo} now={clock} />
+    </div>
+  ) : null;
   const waitInfo = todo && (todo.wait != null || todo.result_report) ? (
     <div className="pr-3 pb-2.5 pl-10">
       {todo.result_report && <TaskResultStatus todo={todo} />}
@@ -357,16 +366,18 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
       <Suspense fallback={null}><RolePipelineMiniRail todo={todo} className="mt-0" /></Suspense>
     </div>
   );
-  if (!waitInfo && !opens) return pipelineRail ? (
+  if (!waitInfo && !opens) return pipelineRail || storyLine ? (
     <div ref={opened} className="scroll-m-2">
       {row}
       {pipelineRail}
+      {storyLine}
     </div>
   ) : row;
   return (
     <div ref={opened} className="scroll-m-2">
       {row}
       {pipelineRail}
+      {storyLine}
       {waitInfo}
       {opens && todo && (
         <DisclosureBody open={open} lazy id={stepsId}>
@@ -526,7 +537,7 @@ export function NeedsYouBody({ item, nested = false, step = false, calmVerify = 
   const taskOpenAttr = item.kind === "task" && !nested ? { "data-counts-open": item.countsOpen ? "true" : "false" } : {};
   const delivery = item.kind === "task" && !item.approvalElsewhere && ownerDeliveryApproval(item.todo);
   const decisionAsk = item.kind === "task" && !item.approvalElsewhere && (delivery || hubNeedsYouSection(item.todo) !== false)
-    ? answerableDecisionAsk(item.todo, item.decisionDeferred)
+    ? rowDecisionAsk(item.todo, item.decisionDeferred)
     : undefined;
   const hasTaskAction = delivery || Boolean(decisionAsk);
   const hasOptions = decisionAsk && !decisionAsk.questions?.length && askOptions(decisionAsk).length > 0;
