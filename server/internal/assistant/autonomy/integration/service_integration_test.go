@@ -772,15 +772,15 @@ func TestAutonomousPersonaSettingsCardlessAuditRollbackAndTierRegression(t *test
 		t.Fatalf("autonomous batch settings failed: res=%+v cards=%d", batchRes, hub.cardCount())
 	}
 
-	// Self-escalation to autonomous via MCP stays hard-blocked (0 cards, error).
-	escRes := svc.Tool(ctx, assistant.ToolCall{
+	// Already autonomous -> setting autonomous is unchanged (0 cards, no error, no audit entry).
+	sameRes := svc.Tool(ctx, assistant.ToolCall{
 		Name:      "persona_settings",
 		MachineID: "server",
 		SessionID: "main-sess",
 		Arguments: json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`),
 	})
-	if !escRes.IsError || hub.cardCount() != 0 {
-		t.Fatalf("self-escalation must fail with 0 cards: res=%+v cards=%d", escRes, hub.cardCount())
+	if sameRes.IsError || hub.cardCount() != 0 || !strings.Contains(sameRes.Content[0].Text, settings.OrchestrationPolicyKey+" is unchanged") {
+		t.Fatalf("autonomous -> autonomous must be unchanged with 0 cards: res=%+v cards=%d", sameRes, hub.cardCount())
 	}
 
 	// Downgrading autonomous -> model_led from trusted main executes cardlessly, is audited as non-reversible (no rollback back into autonomous).
@@ -804,6 +804,59 @@ func TestAutonomousPersonaSettingsCardlessAuditRollbackAndTierRegression(t *test
 	rbDown := doHTTP(t, svc, http.MethodPost, "/api/v1/assistant/autonomy/audit/"+string(downList.Entries[0].ID)+"/rollback", "full", "")
 	if rbDown.Code != http.StatusBadRequest {
 		t.Fatalf("rolling back autonomous downgrade must return 400, got %d body=%s", rbDown.Code, rbDown.Body.String())
+	}
+
+	// Now in guided: escalating back to autonomous (single or batch) MUST issue an owner-only card (never cardless).
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"single", `{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`},
+		{"batch", `{"action":"batch","changes":[{"action":"set","key":"assistant.task_lessons","value":false},{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}]}`},
+	} {
+		t.Run("escalation_requires_owner_card_"+tc.name, func(t *testing.T) {
+			done := make(chan proto.ToolResult, 1)
+			go func() {
+				done <- svc.Tool(ctx, assistant.ToolCall{
+					Name:      "persona_settings",
+					MachineID: "server",
+					SessionID: "main-sess",
+					Arguments: json.RawMessage(tc.args),
+				})
+			}()
+			var card proto.Interaction
+			select {
+			case card = <-hub.cards:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s escalation did not emit owner card", tc.name)
+			}
+			if card.DecisionClass != proto.DecisionInPerson {
+				t.Fatalf("%s escalation card class = %q, want %q", tc.name, card.DecisionClass, proto.DecisionInPerson)
+			}
+			// Assistant-attributed approval must NOT apply the escalation.
+			yes := true
+			ansRaw, _ := json.Marshal(proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant})
+			if _, err := svc.Action(ctx, assistant.Action{Op: "answer", InteractionID: card.ID, Answer: ansRaw}); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case r := <-done:
+				if r.IsError {
+					t.Fatalf("%s escalation returned error: %+v", tc.name, r)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("%s escalation did not return", tc.name)
+			}
+			getRes := svc.Tool(ctx, assistant.ToolCall{
+				Name:      "persona_settings",
+				MachineID: "server",
+				SessionID: "main-sess",
+				Arguments: json.RawMessage(`{"action":"get","key":"assistant.orchestration_policy"}`),
+			})
+			if getRes.IsError || getRes.Content[0].Text != settings.OrchestrationGuided {
+				t.Fatalf("%s escalation leaked policy=%+v, want guided", tc.name, getRes)
+			}
+		})
 	}
 }
 

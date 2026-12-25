@@ -82,8 +82,30 @@ func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 	if p, md := prepared(orchestrationGuided, &on); p0["prompt_profile"] != nil || p0["supervision_reference"] != guidedRef || md != guided || p["prompt_profile"] != nil || p["supervision_reference"] != guidedRef {
 		t.Fatal("guided with prompt_direct unset or true did not prepare the standard profile")
 	}
-	if res := s.toolPersonaSettings(ctx, call, json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`)); !res.IsError || s.settings(ctx).directPromptOn() {
-		t.Fatalf("the model raised the tier: %+v", res)
+	// The model cannot raise the tier cardlessly: persona_settings waits on an owner-only card; declining keeps guided and standard profile.
+	escCtx, cancelEsc := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelEsc()
+	escDone := make(chan proto.ToolResult, 1)
+	go func() {
+		escDone <- s.toolPersonaSettings(escCtx, call, json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`))
+	}()
+	var escCard proto.Interaction
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if pending := s.pendingInteractions(); len(pending) > 0 {
+			escCard = pending[0]
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if escCard.ID == "" || escCard.DecisionClass != proto.DecisionInPerson || s.settings(ctx).directPromptOn() {
+		t.Fatalf("the model raised the tier without an owner-only card: card=%+v direct=%v", escCard, s.settings(ctx).directPromptOn())
+	}
+	deny := false
+	_ = s.resolve(escCard.ID, proto.Resolution{Allow: &deny})
+	<-escDone
+	if s.settings(ctx).directPromptOn() {
+		t.Fatal("denied escalation turned direct prompt on")
 	}
 	sideBefore := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "side-1"}).Text
 	_, slim := prepared(orchestrationAutonomous, &off)

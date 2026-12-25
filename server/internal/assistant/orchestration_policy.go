@@ -426,15 +426,21 @@ func (s *Service) setOrchestrationPolicy(ctx context.Context, raw json.RawMessag
 		return &ownChange{summary: note}, nil
 	}
 	assign := func(v *Settings) error { v.OrchestrationPolicy = policy; return nil }
+	applied := settings.OrchestrationPolicyAppliedSummary(policy) + note
+	var decisionClass proto.DecisionClass
+	if policy == orchestrationAutonomous {
+		decisionClass = proto.DecisionInPerson
+	}
 	return &ownChange{
-		batchProfile: &reversibleSetting{assign: assign},
-		cardText:     cardFn,
+		decisionClass: decisionClass,
+		batchProfile:  &reversibleSetting{assign: assign, applied: applied},
+		cardText:      cardFn,
 		apply: func(ctx context.Context) (string, error) {
 			if _, err := s.updateSettings(ctx, assign); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)
-			return settings.OrchestrationPolicyAppliedSummary(policy) + note, nil
+			return applied, nil
 		},
 	}, nil
 }
