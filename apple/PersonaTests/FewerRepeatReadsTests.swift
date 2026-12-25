@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// Lists that rarely change are read again only when stale (#41159): the extensions' declarations, the extension list,
 /// the top bar's launcher models, and the direction tree after a burst of pushes.
