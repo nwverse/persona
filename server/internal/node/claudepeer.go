@@ -106,5 +106,3 @@ func peerHeldNotice(path string, offset int64) (dialogwire.HeldCause, bool) {
 }
 
 func peerLine(br *bufio.Reader) ([]byte, error) { return peer.Line(br) }
-
-func peerInboxExists(socket string) bool { return peer.InboxExists(socket) }
