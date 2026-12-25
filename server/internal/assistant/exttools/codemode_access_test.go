@@ -116,13 +116,14 @@ func TestCodeModeAllowedProjection(t *testing.T) {
 
 func TestDiscoveryToolsProjectsAccessAndFlag(t *testing.T) {
 	out := map[string]any{}
-	raw := []proto.Tool{{Name: "kb_search"}, {Name: "todo_create"}}
+	raw := []proto.Tool{{Name: "kb_search"}, {Name: "todo_create"}, {Name: "expand_event"}}
 	p := &fakeAccessProvider{known: map[string]bool{}, readOnly: map[string]bool{}}
 	tools, ok, guest := DiscoveryTools(out, raw, p, true, true, false, "")
 	if !ok || guest {
 		t.Fatalf("ok=%v guest=%v", ok, guest)
 	}
-	if len(tools) != 2 || tools[0].Access != proto.ToolAccessRead || tools[1].Access != proto.ToolAccessWrite {
+	if len(tools) != 3 || tools[0].Access != proto.ToolAccessRead || tools[1].Access != proto.ToolAccessWrite ||
+		tools[2].Name != "expand_event" || tools[2].Access != proto.ToolAccessRead {
 		t.Fatalf("access projection wrong: %+v", tools)
 	}
 	if out[CodeModeWireKey] != true {

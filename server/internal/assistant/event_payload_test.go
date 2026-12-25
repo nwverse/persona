@@ -162,9 +162,6 @@ func TestExpandEventRoundTripAfterRestart(t *testing.T) {
 				if tool.DeferLoading != tc.assistant {
 					t.Fatalf("expand_event deferral for assistant=%v, set=%q: %+v", tc.assistant, tc.toolSet, tool)
 				}
-				if tool.Access != proto.ToolAccessRead {
-					t.Fatalf("expand_event access = %q, want read (tool set %q, assistant=%v)", tool.Access, tc.toolSet, tc.assistant)
-				}
 			}
 		}
 		if !found {
