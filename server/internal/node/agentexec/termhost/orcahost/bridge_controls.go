@@ -236,25 +236,25 @@ func (b *Bridge) rewind(ctx context.Context, orca string, p orcaControlParams) (
 		}
 	}
 	w := b.write(orca, "")
-	done, err := b.c.Rewind(ctx, w, to.id, to.epoch, files)
+	restored, partly, err := b.c.Rewind(ctx, w, to.id, to.epoch, files)
 	if answerLost(err) {
-		if again, e := b.c.Rewind(ctx, w, to.id, to.epoch, files); !errors.Is(e, orcart.ErrNotRunning) {
-			done, err = again, e
+		if r, p, e := b.c.Rewind(ctx, w, to.id, to.epoch, files); !errors.Is(e, orcart.ErrNotRunning) {
+			restored, partly, err = r, p, e
 		}
 	}
 	switch reason := orcart.RewindRefusal(err); {
 	case err == nil:
 		b.reread(orca, true)
-		switch done {
-		case orcart.FilesNotRestored:
-			return nil, orcaChatErr(rewindFilesFailed, "orca_rewind_files_failed", nil, "")
-		case orcart.FilesPartlyRestored:
+		switch {
+		case partly:
 			return nil, orcaChatErr(rewindFailed, "orca_rewind_files_partly", nil, "")
+		case files && !restored:
+			return nil, orcaChatErr(rewindFilesFailed, "orca_rewind_files_failed", nil, "")
 		}
 		// The app puts the message back in its own input box: nothing of it is left in one the next message from
 		// Persona goes through.
 		reply := rewindReply{Prompt: to.text, Restore: restoreConversation, InputCleared: true}
-		if done == orcart.FilesRestored {
+		if restored {
 			reply.Restore, reply.CodeRestored = restoreCodeAndConversation, true
 		}
 		return reply, nil

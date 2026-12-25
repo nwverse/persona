@@ -54,21 +54,12 @@ func (c *Client) RewindCheckpoint(ctx context.Context, sessionID, itemID string)
 	return cmp.Or(res.Reason, "checkpoint-unavailable"), nil
 }
 
-// RewoundFiles is what a rewind did to the files of the chat's folder.
-type RewoundFiles int
-
-const (
-	FilesLeft           RewoundFiles = iota // it was not asked to touch them
-	FilesRestored                           // they are as they were before the message
-	FilesNotRestored                        // the chat went back and they did not: they are as before the rewind
-	FilesPartlyRestored                     // the chat went back, and some of them, which Orca could not undo
-)
-
 // Rewind is agentSession.rewind: the chat goes back to before the user's message itemID, in the journal epoch the
 // caller read it in, and with files the files of its folder too. Orca refuses one whose epoch moved on (RewindRefusal
 // "stale-epoch"), one it cannot do now ("busy") and files it has no checkpoint of (RewindCheckpoint's words), and
-// nothing changed then. It puts the chat back first and the files after it, so those can fail alone (RewoundFiles).
-func (c *Client) Rewind(ctx context.Context, w Write, itemID, epoch string, files bool) (RewoundFiles, error) {
+// nothing changed then. It puts the chat back first and the files after it, so those can fail alone. restored: the files
+// are as they were before the message. partly: some are, and Orca could not undo that. Neither: they were left as they are.
+func (c *Client) Rewind(ctx context.Context, w Write, itemID, epoch string, files bool) (restored, partly bool, err error) {
 	fields := map[string]any{"itemId": itemID, "expectedEpoch": epoch}
 	if files {
 		fields["restoreFiles"] = true
@@ -78,16 +69,10 @@ func (c *Client) Rewind(ctx context.Context, w Write, itemID, epoch string, file
 		Restored bool `json:"filesRestored"`
 		Partly   bool `json:"filesRollbackIncomplete"`
 	}
-	err := c.mutate(ctx, "agentSession.rewind", "agentSession.rewind", w, fields, &done)
-	switch {
-	case err != nil || !files:
-		return FilesLeft, err
-	case done.Restored:
-		return FilesRestored, nil
-	case done.Partly:
-		return FilesPartlyRestored, nil
+	if err := c.mutate(ctx, "agentSession.rewind", "agentSession.rewind", w, fields, &done); err != nil {
+		return false, false, err
 	}
-	return FilesNotRestored, nil
+	return files && done.Restored, files && !done.Restored && done.Partly, nil
 }
 
 // RewindRefusal is why Orca refused a rewind ("stale-epoch", "busy"…, from its refusal message
