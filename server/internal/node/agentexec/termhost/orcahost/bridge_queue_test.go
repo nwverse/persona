@@ -734,6 +734,24 @@ func TestOrcaChatQueueEditRefusesStaleRow(t *testing.T) {
 		}
 	})
 
+	t.Run("a message just queued can be taken back at once", func(t *testing.T) {
+		o := orcaisotest.NewChats(t)
+		q := o.Queue(codexChat, orcart.SteerInject)
+		q.Run()
+		q.Type("a", "A")
+		q.Type("b", "B")
+		r := runBridge(t, o, 20*time.Millisecond)
+		r.shows(t, codexChat, "A", "B")
+		q.Type("c", "C")
+		r.shows(t, codexChat, "A", "B", "C")
+		if answer, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{0, 1}}); refused != "" || answer != `{"queue":["A","B","C"]}` {
+			t.Fatalf("taking back the newest message answers %s %q", answer, refused)
+		}
+		if got := q.Waiting(); !slices.Equal(got, []string{"A", "B"}) {
+			t.Fatalf("after the newest was taken back: %v", got)
+		}
+	})
+
 	t.Run("first row allows immediate edit without expected_queue", func(t *testing.T) {
 		o := orcaisotest.NewChats(t)
 		q := o.Queue(codexChat, orcart.SteerInject)

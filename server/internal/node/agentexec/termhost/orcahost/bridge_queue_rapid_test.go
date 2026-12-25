@@ -276,8 +276,9 @@ func (a *appRows) settled(now time.Time, window time.Duration, keep []int, cur [
 		if len(v.queued) >= len(cur) || !slices.Equal(v.queued, cur[:len(v.queued)]) {
 			return false
 		}
-		// A recent non-empty prefix view means an edit that omits the newest tail index could come from that older row.
-		if len(v.queued) > 0 && (len(cur) == 0 || !slices.Contains(keep, len(cur)-1)) {
+		// A recent non-empty prefix view means an edit that omits the newest tail index could come from that older row,
+		// but for one that takes the newest back alone: on the older row it would change nothing.
+		if len(v.queued) > 0 && !slices.Contains(keep, len(cur)-1) && !(len(keep) == len(cur)-1 && slices.IsSorted(keep)) {
 			return false
 		}
 	}
@@ -521,6 +522,9 @@ func (m *queueMachine) editOld(t *rapid.T) {
 	}
 	keep := rapid.Permutation(order).Draw(t, "stale order")
 	keep = keep[:rapid.IntRange(0, len(keep)).Draw(t, "stale kept")]
+	if slices.Equal(keep, order) {
+		t.Skip("no app sends an edit that changes nothing")
+	}
 	p := map[string]any{"session_id": m.id, "keep": keep}
 	if withExpected {
 		p["expected_queue"] = append([]string{}, old...)

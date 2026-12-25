@@ -165,7 +165,8 @@ func (b *Bridge) queueRow(row *orcawire.SessionRow, orca string, st *orcart.Stat
 		if q.shownOnce && !slices.Equal(q.shown, next) {
 			if len(next) > len(q.shown) && slices.Equal(q.shown, next[:len(q.shown)]) {
 				// Pure tail append moves no existing index: an edit that keeps the newest tail index proves it saw
-				// this row, while one that omits it could come from a shorter old row and would drop the new tail.
+				// this row, while one that omits it could come from a shorter old row and would drop the new tail
+				// (but for newestLeaves).
 				if len(q.shown) > 0 {
 					q.grewAt = now
 				}
@@ -284,6 +285,17 @@ func onItsWay(hd *orcart.Head) bool {
 	return false
 }
 
+// newestLeaves: an edit takes back the newest of the waiting messages and nothing else, as after a slip. It saw that
+// message: on a row from before it the same indexes are the whole list, an edit that changes nothing, and no app sends one.
+func newestLeaves(keep []int, waiting int) bool {
+	for i, k := range keep {
+		if k != i {
+			return false
+		}
+	}
+	return len(keep) == waiting-1
+}
+
 // editQueue is session.queue.edit: keep are the indexes of the waiting messages that stay, in the order they should have;
 // the others leave. It answers the queue as it was, with its pictures, so the app can put a message back in its box.
 // Nothing changes when the queue is not the one the row showed, or expected (what the app shows, when it says so). The
@@ -329,7 +341,7 @@ func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expecte
 		now := b.clock()
 		if !shiftedAt.IsZero() && now.Sub(shiftedAt) < orcaQueueSettle {
 			changed = true
-		} else if !grewAt.IsZero() && now.Sub(grewAt) < orcaQueueSettle && !stays[len(rows)-1] {
+		} else if !grewAt.IsZero() && now.Sub(grewAt) < orcaQueueSettle && !stays[len(rows)-1] && !newestLeaves(keep, len(rows)) {
 			changed = true
 		}
 	}
