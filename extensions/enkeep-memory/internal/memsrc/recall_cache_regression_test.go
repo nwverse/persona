@@ -158,7 +158,7 @@ func TestPoolViewCacheKeyIncludesCatalog(t *testing.T) {
 	cat2 := &RecallCatalogData{WorkflowBuckets: []CatalogBucket{{Name: "incident-debug", Count: 9}}}
 
 	args := func(cat *RecallCatalogData) (*poolBase, *poolRoomView, error) {
-		base, view, _, err := pagePoolViewCtx(context.Background(), st, nil, nil,
+		_, base, view, _, err := pagePoolViewCtx(context.Background(), st, nil, nil,
 			Nucleus4KContentBudgetBytes, false, "2026-12-24", 0, false,
 			StandingProfileNucleus4K, true, false, nil, nil, false, "", nil, true, nil, cat)
 		return base, view, err

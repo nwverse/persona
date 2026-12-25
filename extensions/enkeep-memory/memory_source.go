@@ -3,12 +3,17 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
+	"hash/fnv"
 	"log"
 	"os"
+	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -26,6 +31,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/people"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/profile"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -255,37 +261,545 @@ type (
 	exitTraceBuildSF = sfGroup[exitTraceCacheKey, exitTraceResult]
 )
 
+type memoryInvalidationClass int
+
+const (
+	// invClassWithdrawal always advances withdrawalGen, drops any SWR stale
+	// pool immediately, and NEVER short-circuits on content generation.
+	invClassWithdrawal memoryInvalidationClass = iota
+	// invClassContentRefresh may short-circuit when the full pool-build content
+	// fingerprint is readable and identical to the last invalidated fingerprint.
+	// When content changed, it retains the previous completed immutable pool for
+	// bounded SWR fallback as long as withdrawalGen has not advanced.
+	invClassContentRefresh
+)
+
+func (c memoryInvalidationClass) String() string {
+	if c == invClassWithdrawal {
+		return "withdrawal"
+	}
+	return "content_refresh"
+}
+
+// DefaultInvalidationLogThrottleInterval bounds repetitive cache invalidation
+// log lines per (reason, content_changed) bucket.
+const DefaultInvalidationLogThrottleInterval = 30 * time.Second
+
+// knownMemoryInvalidationReasons is the authoritative classification of every
+// reason passed to invalidateMemoryCaches. Any empty or unrecognized reason
+// defaults fail-safe to invClassWithdrawal (never short-circuits and always
+// bumps withdrawalGen). Guarded by an exhaustive AST test over all call sites.
+var knownMemoryInvalidationReasons = map[string]memoryInvalidationClass{
+	// Withdrawal reasons (NEVER short-circuit, ALWAYS bump withdrawalGen):
+	"mark_wrong": invClassWithdrawal,
+	"delete":     invClassWithdrawal,
+	"block":      invClassWithdrawal,
+	"forget":     invClassWithdrawal,
+	"delta":      invClassWithdrawal, // LiveDelta can carry mark_wrong / delete tombstones
+	"config":     invClassWithdrawal, // config can change privacy, contacts, or visibility
+	"withdrawal": invClassWithdrawal, // publish detected switch/contact/delete/wrong/forget change
+	// Content-refresh reasons (content-gated; SWR-eligible while withdrawalGen unchanged):
+	"curate":      invClassContentRefresh,
+	"rule_update": invClassContentRefresh,
+	"portrait":    invClassContentRefresh,
+	"profile":     invClassContentRefresh,
+	"restore":     invClassContentRefresh,
+	"wire_places": invClassContentRefresh,
+}
+
+func classifyMemoryInvalidationReason(reason string) (string, memoryInvalidationClass) {
+	normReason := strings.TrimSpace(reason)
+	if normReason == "" {
+		return "unspecified", invClassWithdrawal
+	}
+	if cls, ok := knownMemoryInvalidationReasons[normReason]; ok {
+		return normReason, cls
+	}
+	return normReason, invClassWithdrawal
+}
+
+type invLogKey struct {
+	reason  string
+	changed bool
+}
+
+type invLogBucket struct {
+	lastLog    time.Time
+	suppressed int
+}
+
 type memorySourceCache struct {
-	gen              uint64
-	ppKey            personPortraitsCacheKey
-	ppValid          bool
-	ppItems          []entry.PersonPortraitExport
-	ppBuilds         uint64
-	memKey           extrasCacheKey
-	memValid         bool
-	memExtras        []memsrc.Extra
-	memExtrasGen     uint64
-	memBuilds        uint64
-	traceExtrasKey   extrasCacheKey
-	traceExtrasValid bool
-	traceExtras      []memsrc.Extra
-	exitKey          exitTraceCacheKey
-	exitValid        bool
-	exitCands        []memsrc.Candidate
-	exitTraces       []entry.ExitTraceItem
-	aliasKey         carrierAliasCacheKey
-	aliasValid       bool
-	aliases          map[string][]settle.CorrectionAlias
-	aliasFP          string
-	aliasBuilds      uint64
-	aliasSF          sfGroup[carrierAliasCacheKey, carrierAliasResult]
-	exitTraceSF      exitTraceBuildSF
+	gen                uint64
+	ppKey              personPortraitsCacheKey
+	ppValid            bool
+	ppItems            []entry.PersonPortraitExport
+	ppBuilds           uint64
+	memKey             extrasCacheKey
+	memValid           bool
+	memExtras          []memsrc.Extra
+	memExtrasGen       uint64
+	memBuilds          uint64
+	traceExtrasKey     extrasCacheKey
+	traceExtrasValid   bool
+	traceExtras        []memsrc.Extra
+	exitKey            exitTraceCacheKey
+	exitValid          bool
+	exitCands          []memsrc.Candidate
+	exitTraces         []entry.ExitTraceItem
+	aliasKey           carrierAliasCacheKey
+	aliasValid         bool
+	aliases            map[string][]settle.CorrectionAlias
+	aliasFP            string
+	aliasBuilds        uint64
+	aliasSF            sfGroup[carrierAliasCacheKey, carrierAliasResult]
+	exitTraceSF        exitTraceBuildSF
+	lastContentFP      uint64
+	hasLastContentFP   bool
+	lastPublishedWFP   uint64
+	hasLastPublishedWP bool
+	dataWithdrawalGen  uint64
+	invLog             map[invLogKey]*invLogBucket
+	invLogInterval     time.Duration
+	invLogNow          func() time.Time
+	invLogSink         func(string, ...any)
+	invShortCircuits   uint64
+}
+
+func hashWriteU64(h hash.Hash64, v uint64) {
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], v)
+	_, _ = h.Write(b[:])
+}
+
+func hashWriteStr(h hash.Hash64, s string) {
+	hashWriteU64(h, uint64(len(s)))
+	_, _ = h.Write([]byte(s))
+}
+
+func hashWriteBool(h hash.Hash64, v bool) {
+	if v {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+}
+
+func hashWritePtr(h hash.Hash64, v any) {
+	if v == nil {
+		hashWriteU64(h, 0)
+		return
+	}
+	rv := reflect.ValueOf(v)
+	if rv.Kind() == reflect.Pointer && !rv.IsNil() {
+		hashWriteU64(h, uint64(rv.Pointer()))
+		return
+	}
+	hashWriteU64(h, 0)
+}
+
+func statFileFingerprint(path string, statFn func(string) (os.FileInfo, error)) (exists bool, size int64, modNano int64, ok bool) {
+	if statFn == nil {
+		statFn = os.Stat
+	}
+	info, err := statFn(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, 0, 0, true
+		}
+		return false, 0, 0, false
+	}
+	return true, info.Size(), info.ModTime().UnixNano(), true
+}
+
+// withdrawalStateFingerprint hashes every state-level withdrawal/privacy/contacts
+// dimension on st so onPublish can detect withdrawals (switches turned off,
+// contacts removed/excluded, person merges, deleted or wrong-marked entries,
+// tombstones, source forgets) even when triggered via Publish().
+func withdrawalStateFingerprint(st *store.State) uint64 {
+	h := fnv.New64a()
+	if st == nil {
+		return h.Sum64()
+	}
+	hashWriteU64(h, st.ForgetEpoch)
+	if len(st.ForgottenSources) > 0 {
+		keys := make([]string, 0, len(st.ForgottenSources))
+		for k := range st.ForgottenSources {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			hashWriteStr(h, k)
+			hashWriteU64(h, st.ForgottenSources[k])
+		}
+	}
+	hashWriteU64(h, uint64(len(st.Tombstones)))
+	if len(st.Tombstones) > 0 {
+		ids := make([]string, 0, len(st.Tombstones))
+		for _, tb := range st.Tombstones {
+			ids = append(ids, string(tb.Facet)+"|"+tb.Key+"|"+tb.At)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			hashWriteStr(h, id)
+		}
+	}
+	if len(st.Switches) > 0 {
+		keys := make([]string, 0, len(st.Switches))
+		for k := range st.Switches {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			sw := st.Switches[k]
+			hashWriteStr(h, k)
+			hashWriteStr(h, sw.Value)
+			hashWriteStr(h, sw.At)
+		}
+	}
+	if st.Onboarding != nil {
+		hashWriteStr(h, st.Onboarding.Use)
+	}
+	if len(st.Contacts) > 0 {
+		keys := make([]string, 0, len(st.Contacts))
+		for k := range st.Contacts {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			ct := st.Contacts[k]
+			hashWriteStr(h, k)
+			if ct != nil {
+				hashWriteStr(h, ct.Manual)
+				hashWriteStr(h, ct.PortraitTier)
+				hashWriteBool(h, ct.LocalOnly)
+			}
+		}
+	}
+	if len(st.PersonMerges) > 0 {
+		ms := make([]string, 0, len(st.PersonMerges))
+		for _, m := range st.PersonMerges {
+			ps := slices.Clone(m.Persons)
+			sort.Strings(ps)
+			ms = append(ms, m.ID+"|"+m.Name+"|"+strings.Join(ps, ","))
+		}
+		sort.Strings(ms)
+		for _, s := range ms {
+			hashWriteStr(h, s)
+		}
+	}
+	var withdrawnIDs []string
+	for id, e := range st.Entries {
+		if e == nil {
+			continue
+		}
+		isWrong := e.Deleted
+		if !isWrong && len(e.Verdicts) > 0 && e.Verdicts[len(e.Verdicts)-1].Mark == curate.ActWrong {
+			isWrong = true
+		}
+		if isWrong {
+			withdrawnIDs = append(withdrawnIDs, id)
+		}
+	}
+	sort.Strings(withdrawnIDs)
+	hashWriteU64(h, uint64(len(withdrawnIDs)))
+	for _, id := range withdrawnIDs {
+		hashWriteStr(h, id)
+	}
+	return h.Sum64()
+}
+
+// detectPublishedWithdrawal reports whether st's withdrawal/privacy/contacts
+// fingerprint changed since the previously published snapshot.
+func (a *app) detectPublishedWithdrawal(st *store.State) bool {
+	if a == nil || st == nil {
+		return true
+	}
+	wfp := withdrawalStateFingerprint(st)
+	a.memCacheMu.Lock()
+	changed := a.memCache.hasLastPublishedWP && a.memCache.lastPublishedWFP != wfp
+	a.memCache.lastPublishedWFP = wfp
+	a.memCache.hasLastPublishedWP = true
+	a.memCacheMu.Unlock()
+	return changed
+}
+
+// memoryContentFingerprint hashes every input that shapes memoryPageCtx /
+// pagePoolViewCtx. If any required snapshot or disk sidecar fingerprint cannot
+// be read, it returns (0, false) so the caller treats the state as changed
+// (never short-circuiting on uncertainty).
+func (a *app) memoryContentFingerprint() (uint64, bool) {
+	if a == nil || a.c == nil || a.c.Live == nil {
+		return 0, false
+	}
+	snap := a.c.Live.Snapshot()
+	if snap == nil || snap.State == nil {
+		return 0, false
+	}
+	st := snap.State
+	h := fnv.New64a()
+
+	// 1. Published snapshot identity, withdrawal state, graph summary, and small-state entries.
+	hashWriteU64(h, snap.Seq)
+	hashWritePtr(h, st)
+	hashWriteU64(h, uint64(len(st.Entries)))
+	hashWriteU64(h, uint64(len(st.Corrections)))
+	hashWriteU64(h, uint64(len(st.ActiveDays)))
+	if st.Graph != nil {
+		hashWriteU64(h, uint64(len(st.Graph.Merges)))
+		hashWriteU64(h, uint64(len(st.Graph.Nodes)))
+	} else if gh := st.GraphHotIndex(); gh != nil {
+		hashWriteU64(h, uint64(gh.MergeCount))
+		hashWriteU64(h, uint64(gh.NodeCount))
+	}
+	hashWriteBool(h, ledger.RecallTier1Enabled())
+	hashWriteU64(h, withdrawalStateFingerprint(st))
+	if len(st.Entries) <= 64 {
+		ids := make([]string, 0, len(st.Entries))
+		for id := range st.Entries {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			e := st.Entries[id]
+			hashWriteStr(h, id)
+			if e != nil {
+				hashWriteStr(h, string(e.Status))
+				hashWriteBool(h, e.Deleted)
+				hashWriteBool(h, e.Pinned)
+				hashWriteStr(h, e.Text)
+				hashWriteStr(h, e.Updated)
+				hashWriteStr(h, e.Last)
+				hashWriteU64(h, uint64(e.Count))
+				hashWriteU64(h, uint64(len(e.Verdicts)))
+				if e.Export != nil {
+					hashWriteStr(h, e.Export.Text)
+					hashWriteStr(h, e.Export.Basis)
+					hashWriteBool(h, e.Export.Withheld)
+				}
+			}
+		}
+	}
+
+	// 2. Profile summary and retired sources on snapshot.
+	hashWritePtr(h, snap.Profile)
+	if snap.Profile != nil {
+		hashWriteStr(h, snap.Profile.GeneratedAt)
+		hashWriteStr(h, snap.Profile.BasisHash)
+		hashWriteStr(h, snap.Profile.Overview)
+		hashWriteU64(h, uint64(len(snap.Profile.Sections)))
+		hashWriteU64(h, uint64(len(snap.Profile.Sensitive)))
+	}
+	if len(snap.RetiredSources) > 0 {
+		rs := make([]string, 0, len(snap.RetiredSources))
+		for k, v := range snap.RetiredSources {
+			if v {
+				rs = append(rs, k)
+			}
+		}
+		sort.Strings(rs)
+		hashWriteU64(h, uint64(len(rs)))
+		for _, k := range rs {
+			hashWriteStr(h, k)
+		}
+	}
+
+	// 3. LiveDelta overlay and shared rejected lineages.
+	hashWriteU64(h, a.liveDeltaGen())
+	if rej := a.sharedRejectedLineages(); len(rej) > 0 {
+		rk := make([]string, 0, len(rej))
+		for _, tb := range rej {
+			rk = append(rk, tb.LedgerRef+"|"+tb.TextFingerprint+"|"+tb.MarkedAt+"|"+strings.Join(tb.EvidenceIDs, ","))
+		}
+		sort.Strings(rk)
+		hashWriteU64(h, uint64(len(rk)))
+		for _, k := range rk {
+			hashWriteStr(h, k)
+		}
+	}
+
+	// 4. Service day, config modes, and hub wire capabilities.
+	asOfDay := a.serviceAsOfDay()
+	standingProf := a.standingProfile()
+	cfg := a.cfg()
+	wireActive, wireReincluded := a.wireApplicabilityFlags()
+	ovP2Mode, _, ovP2Err := cfg.ResolveOverviewPrincipleV2()
+	if ovP2Err != nil {
+		return 0, false
+	}
+	hashWriteStr(h, asOfDay)
+	hashWriteStr(h, standingProf)
+	hashWriteU64(h, uint64(cfg.ResidentBytes))
+	hashWriteStr(h, a.standingPromoteMode())
+	hashWriteStr(h, a.overviewStandingMode())
+	claimsMode := cfg.ClaimsReadMode()
+	hashWriteStr(h, claimsMode)
+	hashWriteStr(h, a.applicabilityMergeMode())
+	hashWriteBool(h, a.selfcardAtlasEnabled())
+	hashWriteBool(h, wireActive)
+	hashWriteBool(h, wireReincluded)
+	hashWriteStr(h, a.stanceLayerMode())
+	hashWriteStr(h, a.prefLang())
+	hashWriteU64(h, uint64(cfg.FocusLimit()))
+	hashWriteBool(h, cfg.PeoplePortraitDualChannel)
+	hashWriteStr(h, ovP2Mode)
+
+	// 5. Carrier snapshots (overview, ledger, portrait, stances).
+	snaps := a.captureCarrierSnapshots()
+	hashWritePtr(h, snaps.ov)
+	if snaps.ov != nil {
+		hashWriteU64(h, uint64(len(snaps.ov.Patterns)))
+		hashWriteStr(h, snaps.ov.Refreshed)
+		hashWriteStr(h, snaps.ov.ContractsSig)
+		hashWriteStr(h, snaps.ov.ProfileCoreSig)
+		hashWriteU64(h, uint64(len(snaps.ov.Dead)))
+	}
+	hashWritePtr(h, snaps.led)
+	if snaps.led != nil {
+		hashWriteStr(h, snaps.led.UpdatedAt)
+		hashWriteU64(h, uint64(len(snaps.led.Rules)))
+		hashWriteU64(h, uint64(len(snaps.led.RejectedLineages)))
+	}
+	pt := a.portraitLoadedSnapshot()
+	a.portraitMu.RLock()
+	ptSeq := a.portraitSeq
+	a.portraitMu.RUnlock()
+	hashWriteU64(h, ptSeq)
+	hashWritePtr(h, pt)
+	if pt != nil {
+		hashWriteStr(h, pt.GeneratedAt)
+		hashWriteStr(h, pt.BasisHash)
+		hashWriteU64(h, uint64(len(pt.RejectedLineages)))
+	}
+	hashWriteU64(h, snaps.stancesGen)
+
+	// 6. Managed rulebook dedup rules (content hash, so emptying an already-empty
+	// rulebook cache does not look like a content change).
+	rbRules := a.cachedRulebookDedupRules()
+	hashWriteU64(h, uint64(len(rbRules)))
+	for _, r := range rbRules {
+		hashWriteStr(h, r.Rulebook)
+		hashWriteStr(h, r.ID)
+		hashWriteStr(h, r.Key)
+		hashWriteStr(h, r.Group)
+		hashWriteStr(h, r.ExtID)
+		hashWriteStr(h, r.Text)
+		hashWriteStr(h, r.CompactText)
+		hashWriteU64(h, uint64(len(r.Tags)))
+		for _, tg := range r.Tags {
+			hashWriteStr(h, tg)
+		}
+	}
+
+	// 7. Recall hot index catalog and wire place index.
+	if ridx := a.recallIndex.Load(); ridx != nil {
+		hashWritePtr(h, ridx)
+		cat := ridx.Catalog()
+		hashWriteStr(h, memsrc.RecallCatalogFingerprint(&cat))
+	}
+	if wpi := a.wirePlaceIndexSnapshot(); wpi != nil {
+		hashWriteStr(h, wpi.Version)
+	}
+	hashWriteStr(h, a.wireReaderKey)
+
+	// 8. Disk sidecar stats that feed pool building (unreadable error => changed).
+	dir := strings.TrimSpace(a.stateDir())
+	if dir != "" {
+		// profile-summary.json can be refreshed directly on disk (e.g. profile:refresh)
+		// without publishing a new store.State snapshot.
+		pExists, pSize, pMod, pOK := statFileFingerprint(filepath.Join(dir, profile.FileName), nil)
+		if !pOK {
+			return 0, false
+		}
+		hashWriteBool(h, pExists)
+		hashWriteU64(h, uint64(pSize))
+		hashWriteU64(h, uint64(pMod))
+		if claimsMode == curate.ClaimsReadOn {
+			exists, size, modNano, ok := statFileFingerprint(filepath.Join(dir, store.ApplicabilityCorrectionsFile), a.statCorrectionLog)
+			if !ok {
+				return 0, false
+			}
+			hashWriteBool(h, exists)
+			hashWriteU64(h, uint64(size))
+			hashWriteU64(h, uint64(modNano))
+		}
+		if isUnifiedStandingProfile(standingProf) {
+			exists, size, modNano, ok := statFileFingerprint(filepath.Join(dir, store.ApplicabilityPairsFile), nil)
+			if !ok {
+				return 0, false
+			}
+			hashWriteBool(h, exists)
+			hashWriteU64(h, uint64(size))
+			hashWriteU64(h, uint64(modNano))
+		}
+		if a.selfcardAtlasEnabled() {
+			cExists, cSize, cMod, cOK := statFileFingerprint(filepath.Join(dir, store.CorrectionsFile), nil)
+			if !cOK {
+				return 0, false
+			}
+			hashWriteBool(h, cExists)
+			hashWriteU64(h, uint64(cSize))
+			hashWriteU64(h, uint64(cMod))
+			hashWriteU64(h, uint64(selfCardCoreCorrectionSeq(dir)))
+		}
+	}
+
+	return h.Sum64(), true
+}
+
+func (a *app) logMemoryInvalidation(reason string, class memoryInvalidationClass, changed bool) {
+	if a == nil {
+		return
+	}
+	a.memCacheMu.Lock()
+	interval := a.memCache.invLogInterval
+	if interval <= 0 {
+		interval = DefaultInvalidationLogThrottleInterval
+	}
+	nowFn := a.memCache.invLogNow
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	if a.memCache.invLog == nil {
+		a.memCache.invLog = map[invLogKey]*invLogBucket{}
+	}
+	k := invLogKey{reason: reason, changed: changed}
+	b := a.memCache.invLog[k]
+	if b == nil {
+		b = &invLogBucket{}
+		a.memCache.invLog[k] = b
+	}
+	shouldLog := b.lastLog.IsZero() || now.Sub(b.lastLog) >= interval
+	suppressed := 0
+	if shouldLog {
+		suppressed = b.suppressed
+		b.suppressed = 0
+		b.lastLog = now
+	} else {
+		b.suppressed++
+	}
+	sink := a.memCache.invLogSink
+	a.memCacheMu.Unlock()
+
+	if !shouldLog {
+		return
+	}
+	if sink != nil {
+		sink("enkeep-memory: cache invalidation: reason=%s class=%s content_changed=%t suppressed=%d", reason, class.String(), changed, suppressed)
+		return
+	}
+	log.Printf("enkeep-memory: cache invalidation: reason=%s class=%s content_changed=%t suppressed=%d", reason, class.String(), changed, suppressed)
 }
 
 // invalidateLocalMemoryCaches drops every process-local projection of memory.entries without sending a hub
 // notification. Internal write steps that run before the primary state save/publish use this while holding the
 // store lock; the outer committed operation then calls invalidateMemoryCaches after the durable commit.
 func (a *app) invalidateLocalMemoryCaches() {
+	memsrc.BumpWithdrawalGen()
+	a.invalidateLocalMemoryCachesWithMode(true)
+}
+
+func (a *app) invalidateLocalMemoryCachesWithMode(hardClear bool) {
 	if a == nil {
 		return
 	}
@@ -313,7 +827,11 @@ func (a *app) invalidateLocalMemoryCaches() {
 	if a.c != nil && a.c.St != nil {
 		a.c.St.LiveDelta().ClearOverlayCache()
 	}
-	memsrc.ClearPagePoolCache()
+	if hardClear {
+		memsrc.ClearPagePoolCache()
+	} else {
+		memsrc.InvalidatePagePoolForRefresh()
+	}
 	// Drop the process-local self-card/atlas freeze dedup cache; the on-disk freeze ledger
 	// and frozen surface remain the durable same-day snapshot.
 	a.selfCardFreezeMu.Lock()
@@ -325,17 +843,59 @@ func (a *app) invalidateLocalMemoryCaches() {
 // invalidateMemoryCaches drops local projections and then asks the hub to drop its cached read. Callers invoke
 // it only after the underlying durable write (state save/publish, live-delta append, ledger/overview/portrait
 // sidecar save, or an applied configuration change) has completed. The optional reason is a short stable label
-// for the hub event; the first one wins. The hub notification is coalesced and asynchronous, so this stays O(1)
-// and safe to call while the caller holds the store lock.
+// for the hub event; the first one wins. Withdrawal reasons (and empty/unrecognized reasons) always advance
+// withdrawalGen, hard-clear any SWR fallback pool, and never short-circuit. Non-withdrawal content-refresh
+// reasons short-circuit when the full pool-build content fingerprint is readable and unchanged.
 func (a *app) invalidateMemoryCaches(reason ...string) {
 	if a == nil {
 		return
 	}
-	a.invalidateLocalMemoryCaches()
 	why := ""
 	if len(reason) > 0 {
 		why = reason[0]
 	}
+	normReason, class := classifyMemoryInvalidationReason(why)
+	if class == invClassWithdrawal {
+		// Advance withdrawalGen BEFORE clearing caches so any read currently
+		// waiting on an SWR timer immediately refuses the stale pool.
+		memsrc.BumpWithdrawalGen()
+		fp, ok := a.memoryContentFingerprint()
+		a.memCacheMu.Lock()
+		if normReason != "config" {
+			a.memCache.dataWithdrawalGen++
+		}
+		if ok {
+			a.memCache.lastContentFP = fp
+			a.memCache.hasLastContentFP = true
+		} else {
+			a.memCache.hasLastContentFP = false
+		}
+		a.memCacheMu.Unlock()
+		a.invalidateLocalMemoryCachesWithMode(true)
+		a.logMemoryInvalidation(normReason, class, true)
+		a.notifyMemoryChanged(why)
+		return
+	}
+
+	fp, ok := a.memoryContentFingerprint()
+	a.memCacheMu.Lock()
+	changed := !ok || !a.memCache.hasLastContentFP || a.memCache.lastContentFP != fp
+	if ok {
+		a.memCache.lastContentFP = fp
+		a.memCache.hasLastContentFP = true
+	} else {
+		a.memCache.hasLastContentFP = false
+	}
+	if !changed {
+		a.memCache.invShortCircuits++
+	}
+	a.memCacheMu.Unlock()
+
+	a.logMemoryInvalidation(normReason, class, changed)
+	if !changed {
+		return
+	}
+	a.invalidateLocalMemoryCachesWithMode(false)
 	// All local caches are invalidated before the hub event is queued. The notifier never calls
 	// Hub.Notify synchronously and never propagates a delivery failure.
 	a.notifyMemoryChanged(why)
@@ -1512,6 +2072,55 @@ func (a *app) memoryPage(p memsrc.Params) (memsrc.Result, memsrc.Counts, error) 
 }
 
 func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result, memsrc.Counts, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return memsrc.Result{}, memsrc.Counts{}, err
+		}
+	}
+	// Seed lastContentFP once so unchanged non-withdrawal invalidations after
+	// startup/warm reads can short-circuit cleanly.
+	a.memCacheMu.RLock()
+	needSeedFP := !a.memCache.hasLastContentFP
+	a.memCacheMu.RUnlock()
+	if needSeedFP {
+		if fp, ok := a.memoryContentFingerprint(); ok {
+			a.memCacheMu.Lock()
+			if !a.memCache.hasLastContentFP {
+				a.memCache.lastContentFP = fp
+				a.memCache.hasLastContentFP = true
+			}
+			a.memCacheMu.Unlock()
+		}
+	}
+	dataWithdrawalGen := func() uint64 {
+		a.memCacheMu.RLock()
+		g := a.memCache.dataWithdrawalGen
+		a.memCacheMu.RUnlock()
+		return g
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		startDataWGen := dataWithdrawalGen()
+		res, counts, err := a.memoryPageCtxOnce(ctx, p)
+		if err != nil {
+			return res, counts, err
+		}
+		// If a data withdrawal (mark_wrong, delete, block, forget, privacy/contacts
+		// switch) occurred while this read was waiting/executing, re-read from the
+		// post-withdrawal snapshot so withdrawn items never reappear. Pure config
+		// hot-reloads still bump memsrc.BumpWithdrawalGen() (blocking SWR stale
+		// pools and cache poisoning) while preserving single-snapshot completion for
+		// in-flight reads.
+		if dataWithdrawalGen() == startDataWGen || attempt == 2 {
+			return res, counts, nil
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return memsrc.Result{}, memsrc.Counts{}, ctx.Err()
+		}
+	}
+	return a.memoryPageCtxOnce(ctx, p)
+}
+
+func (a *app) memoryPageCtxOnce(ctx context.Context, p memsrc.Params) (memsrc.Result, memsrc.Counts, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return memsrc.Result{}, memsrc.Counts{}, err

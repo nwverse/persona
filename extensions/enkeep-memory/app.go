@@ -3006,10 +3006,14 @@ func (a *app) flushForgottenSources() {
 		a.forgetMu.Unlock()
 
 		sort.Strings(srcs)
+		// Advance withdrawalGen before ForgetSources runs so no concurrent read
+		// waiting on a rebuild can fall back to a pre-forget stale pool.
+		memsrc.BumpWithdrawalGen()
 		n, err := a.c.ForgetSources(srcs)
 		if err != nil {
 			log.Printf("enkeep-memory: batch forget %d source(s) (%s): %v", len(srcs), strings.Join(srcs, ", "), err)
 		} else {
+			a.invalidateMemoryCaches("forget")
 			log.Printf("enkeep-memory: batch forgotten %d source(s) (%s), %d derived records removed", len(srcs), strings.Join(srcs, ", "), n)
 		}
 		if cb != nil {

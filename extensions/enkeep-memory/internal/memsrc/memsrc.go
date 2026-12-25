@@ -13,6 +13,7 @@ import (
 	"errors"
 	"hash"
 	"hash/fnv"
+	"log"
 	"regexp"
 	"slices"
 	"sort"
@@ -2878,6 +2879,17 @@ func HubPageWithContext(ctx context.Context, st *store.State, sum *profile.Summa
 // pagination truncation; entry order, text, subjects, and wire applicability
 // fields match the Standing==true entries of PageWith byte-for-byte.
 func StandingEntriesWith(st *store.State, sum *profile.Summary, extras []Extra, p Params) ([]Entry, error) {
+	return StandingEntriesWithContext(context.Background(), st, sum, extras, p)
+}
+
+// StandingEntriesWithContext is StandingEntriesWith honoring ctx cancellation
+// while waiting on standingCache singleflight builds.
+func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, p Params) ([]Entry, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	if st == nil {
 		return nil, nil
 	}
@@ -2939,7 +2951,10 @@ func StandingEntriesWith(st *store.State, sum *profile.Summary, extras []Extra, 
 		}
 	}
 
-	standingItems, _, _, preAudit := buildStandingItems(st, extras, nil, room, false, asOfDay, profileName, effectiveUnified, nonMainVerified, p.UnifiedLineSession, effSrc, wireBacking, wireAppKey, standWireOpts, p.ActiveSources)
+	standingItems, _, _, preAudit, err := buildStandingItemsCtx(ctx, st, extras, nil, room, false, asOfDay, profileName, effectiveUnified, nonMainVerified, p.UnifiedLineSession, effSrc, wireBacking, wireAppKey, standWireOpts, p.ActiveSources)
+	if err != nil {
+		return nil, err
+	}
 	if profileName == StandingProfileNucleus4K {
 		standingItems = appendRecallCatalogSegment(standingItems, p.RecallCatalog)
 	}
@@ -3063,9 +3078,15 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			}
 		}
 	}
-	base, view, built, err := pagePoolViewCtx(ctx, st, sum, extras, room, hub, asOfDay, p.ExtrasGen, from != nil, profile, effectiveUnified, nonMainVerified, p.UnifiedLineSession, p.ClaimsSource, wireBacking, wireAppKey, poolWireOpts, selfCardSurfaceActive || p.SkipUnifiedMeta, p.ActiveSources, p.RecallCatalog)
+	renderSt, base, view, built, err := pagePoolViewCtx(ctx, st, sum, extras, room, hub, asOfDay, p.ExtrasGen, from != nil, profile, effectiveUnified, nonMainVerified, p.UnifiedLineSession, p.ClaimsSource, wireBacking, wireAppKey, poolWireOpts, selfCardSurfaceActive || p.SkipUnifiedMeta, p.ActiveSources, p.RecallCatalog)
 	if err != nil {
 		return Result{}, Counts{}, err
+	}
+	if renderSt != nil {
+		st = renderSt
+		if wireOpts != nil {
+			wireOpts.State = renderSt
+		}
 	}
 	if built {
 		// Schedule trailing-edge OS memory scavenging only after this page render
@@ -3577,6 +3598,7 @@ type poolRoomView struct {
 	profile           string // standing profile ("legacy" | "core15" | "applicability" | "nucleus4k"); views are cached per room AND profile
 	nonMainVerified   bool
 	unifiedKey        string // "" for legacy formatting; non-empty when UnifiedLine is enabled
+	sessionKey        string // unifiedLineCacheKey(unifiedLine, session) for SWR session isolation
 	wireAppKey        string // "" when wire applicability is off; non-empty when enabled
 	activeSrcKey      string // "" when no explicitly retired sources are configured
 	catalogKey        string // RecallCatalogFingerprint of the Seg 4 data (cache invalidation)
@@ -3671,24 +3693,170 @@ const (
 	// 4K/16K views share that base; switching snapshots atomically drops the
 	// previous base and state pointers instead of keeping two large bases.
 	maxPoolBaseCache = 1
+	// maxStandingCacheSlots keeps at least 4 distinct standing-set slots per
+	// active snapshot (e.g. 4K, 16K, applicability, core15) so concurrent rooms
+	// or profiles never thrash each other.
+	maxStandingCacheSlots = 4
+
+	// DefaultPoolRebuildWaitBudget bounds how long a read waits on an in-flight
+	// pool rebuild before falling back to the previous completed immutable pool
+	// (when withdrawalGen has not advanced).
+	DefaultPoolRebuildWaitBudget = 3 * time.Second
+	// DefaultSlowWaitLogThreshold logs waits on poolViewSF / standingSF longer
+	// than this threshold.
+	DefaultSlowWaitLogThreshold = 2 * time.Second
+	// DefaultSlowBuildLogThreshold logs non-cold pool builds slower than this.
+	DefaultSlowBuildLogThreshold = 500 * time.Millisecond
 )
+
+type stalePagePool struct {
+	st            *store.State
+	bases         []poolBaseEntry
+	withdrawalGen uint64
+}
 
 // pagePoolCache caches the shared compact non-standing base pool and per-room standing views for the active
 // snapshot *store.State so paginated 4K and 16K memory.entries RPCs share one compact base instead of duplicating
 // ~17K items and cached line strings across rooms. Switching to a new *store.State replaces the active state and
-// releases the old snapshot for GC.
+// releases the old snapshot for GC. During a non-withdrawal rebuild window only, stale holds the previous completed
+// immutable pool so reads waiting past the rebuild wait budget can fall back; installing the new pool or advancing
+// poolWithdrawalGen drops stale immediately.
 var pagePoolCache struct {
-	mu    sync.RWMutex
-	gen   uint64
-	st    *store.State
-	bases []poolBaseEntry
+	mu            sync.RWMutex
+	gen           uint64
+	st            *store.State
+	withdrawalGen uint64
+	bases         []poolBaseEntry
+	stale         *stalePagePool
 }
 
 var (
 	poolFastPathHits atomic.Int64
 	poolHashComputes atomic.Int64
 	poolBaseBuilds   atomic.Int64
+	poolStaleServes  atomic.Int64
+
+	// poolWithdrawalGen is a monotonic generation incremented on every withdrawal
+	// (mark wrong, delete, block, forget, privacy/contacts/config change, or any
+	// unrecognized invalidation reason). A stale pool is eligible for SWR fallback
+	// ONLY when its recorded withdrawalGen equals poolWithdrawalGen at the exact
+	// moment of return.
+	poolWithdrawalGen atomic.Uint64
+
+	poolRebuildWaitBudgetNs atomic.Int64
+	slowWaitLogThresholdNs  atomic.Int64
+	slowBuildLogThresholdNs atomic.Int64
+
+	cacheDiagLogMu sync.RWMutex
+	cacheDiagLogf  func(string, ...any)
+
+	poolBuildHookMu     sync.RWMutex
+	poolBuildHook       func()
+	standingBuildHookMu sync.RWMutex
+	standingBuildHook   func()
 )
+
+func init() {
+	poolRebuildWaitBudgetNs.Store(int64(DefaultPoolRebuildWaitBudget))
+	slowWaitLogThresholdNs.Store(int64(DefaultSlowWaitLogThreshold))
+	slowBuildLogThresholdNs.Store(int64(DefaultSlowBuildLogThreshold))
+}
+
+func poolRebuildWaitBudget() time.Duration {
+	return time.Duration(poolRebuildWaitBudgetNs.Load())
+}
+
+func slowWaitLogThreshold() time.Duration {
+	return time.Duration(slowWaitLogThresholdNs.Load())
+}
+
+func slowBuildLogThreshold() time.Duration {
+	return time.Duration(slowBuildLogThresholdNs.Load())
+}
+
+func diagLogf(format string, args ...any) {
+	cacheDiagLogMu.RLock()
+	fn := cacheDiagLogf
+	cacheDiagLogMu.RUnlock()
+	if fn != nil {
+		fn(format, args...)
+		return
+	}
+	log.Printf(format, args...)
+}
+
+// SetCacheDiagLogf installs a custom sink for content-free memsrc cache
+// diagnostic logs (nil restores log.Printf) and returns the previous sink.
+func SetCacheDiagLogf(fn func(string, ...any)) func(string, ...any) {
+	cacheDiagLogMu.Lock()
+	prev := cacheDiagLogf
+	cacheDiagLogf = fn
+	cacheDiagLogMu.Unlock()
+	return prev
+}
+
+// SetPoolCacheTimingsForTest overrides the SWR wait budget and slow wait/build
+// log thresholds for deterministic tests and returns a restore function.
+func SetPoolCacheTimingsForTest(waitBudget, slowWait, slowBuild time.Duration) func() {
+	prevWait := poolRebuildWaitBudgetNs.Swap(int64(waitBudget))
+	prevSlowWait := slowWaitLogThresholdNs.Swap(int64(slowWait))
+	prevSlowBuild := slowBuildLogThresholdNs.Swap(int64(slowBuild))
+	return func() {
+		poolRebuildWaitBudgetNs.Store(prevWait)
+		slowWaitLogThresholdNs.Store(prevSlowWait)
+		slowBuildLogThresholdNs.Store(prevSlowBuild)
+	}
+}
+
+// SetPoolBuildHookForTest installs an optional hook invoked inside poolViewSF
+// builds for deterministic concurrency/SWR testing.
+func SetPoolBuildHookForTest(fn func()) func() {
+	poolBuildHookMu.Lock()
+	prev := poolBuildHook
+	poolBuildHook = fn
+	poolBuildHookMu.Unlock()
+	return func() {
+		poolBuildHookMu.Lock()
+		poolBuildHook = prev
+		poolBuildHookMu.Unlock()
+	}
+}
+
+// SetStandingBuildHookForTest installs an optional hook invoked inside
+// standingSF builds for deterministic concurrency/cancellation testing.
+func SetStandingBuildHookForTest(fn func()) func() {
+	standingBuildHookMu.Lock()
+	prev := standingBuildHook
+	standingBuildHook = fn
+	standingBuildHookMu.Unlock()
+	return func() {
+		standingBuildHookMu.Lock()
+		standingBuildHook = prev
+		standingBuildHookMu.Unlock()
+	}
+}
+
+// CurrentWithdrawalGen returns the current monotonic withdrawal generation.
+func CurrentWithdrawalGen() uint64 {
+	return poolWithdrawalGen.Load()
+}
+
+// BumpWithdrawalGen advances the monotonic withdrawal generation and drops any
+// retained SWR fallback pool immediately so withdrawn entries can never be
+// served from a stale pool.
+func BumpWithdrawalGen() uint64 {
+	g := poolWithdrawalGen.Add(1)
+	pagePoolCache.mu.Lock()
+	pagePoolCache.stale = nil
+	pagePoolCache.mu.Unlock()
+	return g
+}
+
+// PagePoolStaleServeCount returns how many reads served the previous completed
+// immutable pool after exceeding the bounded rebuild wait budget.
+func PagePoolStaleServeCount() int64 {
+	return poolStaleServes.Load()
+}
 
 // PagePoolCacheStats returns monotonic diagnostic counters for pagePoolView fast-path hits,
 // full FNV-128a hash computations, and cold poolBase builds.
@@ -3721,17 +3889,7 @@ func (g *poolSFGroup[K, V]) DoCtx(ctx context.Context, key K, fn func() V) (V, e
 	return g.DoCtxRetained(ctx, key, nil, fn)
 }
 
-// DoCtxRetained behaves like DoCtx, and when this caller initiates the
-// background build it synchronously invokes retain() before returning or
-// spawning fn, releasing the returned cleanup inside the background goroutine
-// before signaling completion.
-func (g *poolSFGroup[K, V]) DoCtxRetained(ctx context.Context, key K, retain func() func(), fn func() V) (V, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			var zero V
-			return zero, err
-		}
-	}
+func (g *poolSFGroup[K, V]) startOrJoin(key K, retain func() func(), fn func() V) *poolSFCall[V] {
 	g.mu.Lock()
 	if g.calls == nil {
 		g.calls = make(map[K]*poolSFCall[V])
@@ -3762,6 +3920,21 @@ func (g *poolSFGroup[K, V]) DoCtxRetained(ctx context.Context, key K, retain fun
 		}()
 	}
 	g.mu.Unlock()
+	return c
+}
+
+// DoCtxRetained behaves like DoCtx, and when this caller initiates the
+// background build it synchronously invokes retain() before returning or
+// spawning fn, releasing the returned cleanup inside the background goroutine
+// before signaling completion.
+func (g *poolSFGroup[K, V]) DoCtxRetained(ctx context.Context, key K, retain func() func(), fn func() V) (V, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			var zero V
+			return zero, err
+		}
+	}
+	c := g.startOrJoin(key, retain, fn)
 
 	if ctx == nil || ctx.Done() == nil {
 		<-c.done
@@ -3811,11 +3984,36 @@ var (
 	poolViewSF poolSFGroup[poolViewBuildKey, poolPair]
 )
 
-// ClearPagePoolCache releases any cached *store.State, standing set, backfill Tags cache, and recall skeleton
-// graph references immediately so old snapshots become eligible for GC right after Publish instead of waiting
-// for the next RPC.
+// ClearPagePoolCache releases any cached *store.State, SWR fallback pool, standing set, backfill Tags cache,
+// and recall skeleton graph references immediately so old snapshots become eligible for GC right after Publish
+// or withdrawal instead of waiting for the next RPC.
 func ClearPagePoolCache() {
+	clearPagePoolCache(false)
+}
+
+// InvalidatePagePoolForRefresh drops live snapshot caches for a non-withdrawal refresh while temporarily
+// retaining the previous completed immutable pool for bounded SWR fallback (only when its withdrawalGen
+// still matches CurrentWithdrawalGen()). Installing the next pool or advancing withdrawalGen drops it.
+func InvalidatePagePoolForRefresh() {
+	clearPagePoolCache(true)
+}
+
+func clearPagePoolCache(keepStale bool) {
 	pagePoolCache.mu.Lock()
+	if keepStale {
+		curWGen := poolWithdrawalGen.Load()
+		if pagePoolCache.st != nil && len(pagePoolCache.bases) > 0 && pagePoolCache.withdrawalGen == curWGen {
+			pagePoolCache.stale = &stalePagePool{
+				st:            pagePoolCache.st,
+				bases:         pagePoolCache.bases,
+				withdrawalGen: pagePoolCache.withdrawalGen,
+			}
+		} else if pagePoolCache.stale != nil && pagePoolCache.stale.withdrawalGen != curWGen {
+			pagePoolCache.stale = nil
+		}
+	} else {
+		pagePoolCache.stale = nil
+	}
 	pagePoolCache.gen++
 	pagePoolCache.st = nil
 	pagePoolCache.bases = nil
@@ -3829,12 +4027,11 @@ func ClearPagePoolCache() {
 	backfillTagsCache.strIntern = nil
 	backfillTagsCache.mu.Unlock()
 
-	standingCache.Lock()
+	standingCache.mu.Lock()
+	standingCache.gen++
 	standingCache.st = nil
-	standingCache.key = ""
-	standingCache.set = nil
-	standingCache.preAudit = nil
-	standingCache.Unlock()
+	standingCache.slots = nil
+	standingCache.mu.Unlock()
 
 	projectSlugRegistry.Lock()
 	projectSlugRegistry.clearGen++
@@ -3849,7 +4046,7 @@ func ClearPagePoolCache() {
 // CacheRetained reports whether any package-level snapshot cache currently retains a state or graph pointer.
 func CacheRetained() (poolState, standingState, skeletonGraph bool) {
 	pagePoolCache.mu.RLock()
-	poolState = pagePoolCache.st != nil || len(pagePoolCache.bases) > 0
+	poolState = pagePoolCache.st != nil || len(pagePoolCache.bases) > 0 || pagePoolCache.stale != nil
 	pagePoolCache.mu.RUnlock()
 
 	backfillTagsCache.mu.RLock()
@@ -3858,9 +4055,9 @@ func CacheRetained() (poolState, standingState, skeletonGraph bool) {
 	}
 	backfillTagsCache.mu.RUnlock()
 
-	standingCache.Lock()
-	standingState = standingCache.st != nil || len(standingCache.set) > 0 || standingCache.preAudit != nil
-	standingCache.Unlock()
+	standingCache.mu.RLock()
+	standingState = standingCache.st != nil || len(standingCache.slots) > 0
+	standingCache.mu.RUnlock()
 
 	projectSlugRegistry.RLock()
 	if projectSlugRegistry.st != nil || projectSlugRegistry.idx != nil {
@@ -3870,6 +4067,123 @@ func CacheRetained() (poolState, standingState, skeletonGraph bool) {
 
 	skeletonGraph = recall.SkeletonCacheRetained()
 	return poolState, standingState, skeletonGraph
+}
+
+// lookupStalePagePool returns the previous completed immutable pool if and only
+// if its recorded withdrawalGen equals CurrentWithdrawalGen() at the moment of
+// return and it matches the caller's structural view invariants (including
+// sessionKey, wireAppKey, activeSrcKey, and catalogKey isolation).
+func lookupStalePagePool(hub bool, room int, profile string, nonMainVerified bool, unifiedLine bool, sessionKey string, wireBacking bool, wireAppKey string, wantUnifiedMeta bool, activeSrcKey string, catalogKey string) (*store.State, *poolBase, *poolRoomView, bool) {
+	wgenBefore := poolWithdrawalGen.Load()
+	pagePoolCache.mu.RLock()
+	stale := pagePoolCache.stale
+	if stale == nil || stale.st == nil || stale.withdrawalGen != wgenBefore {
+		pagePoolCache.mu.RUnlock()
+		return nil, nil, nil, false
+	}
+	wantApp := profile == StandingProfileApplicability
+	wantNuc := profile == StandingProfileNucleus4K
+	var matchedSt *store.State
+	var matchedBase *poolBase
+	var matchedView *poolRoomView
+	for i := range stale.bases {
+		be := &stale.bases[i]
+		bk := be.base.key
+		if bk.hub != hub || bk.wireBacking != wireBacking || bk.applicabilityProfile != wantApp || bk.nucleus4KProfile != wantNuc {
+			continue
+		}
+		if (bk.unifiedKey != "") != unifiedLine {
+			continue
+		}
+		for _, v := range be.views {
+			if v.room != room || v.profile != profile || v.nonMainVerified != nonMainVerified || v.sessionKey != sessionKey || v.wireAppKey != wireAppKey || v.activeSrcKey != activeSrcKey || v.catalogKey != catalogKey {
+				continue
+			}
+			if wantUnifiedMeta && v.unifiedMeta == nil {
+				continue
+			}
+			matchedSt, matchedBase, matchedView = stale.st, be.base, v
+			break
+		}
+		if matchedView != nil {
+			break
+		}
+	}
+	staleWGen := stale.withdrawalGen
+	pagePoolCache.mu.RUnlock()
+
+	if matchedView == nil {
+		return nil, nil, nil, false
+	}
+	// Final moment-of-return withdrawal check: if a withdrawal occurred while
+	// inspecting the stale pool, refuse it and wait for the fresh rebuild.
+	if poolWithdrawalGen.Load() != staleWGen {
+		return nil, nil, nil, false
+	}
+	return matchedSt, matchedBase, matchedView, true
+}
+
+func buildBackgroundReadCacheRetainer(claimsSrc *exitline.ClaimsSource, wireOpts *WireFoldOptions) func() func() {
+	var callerRC, wireRC *exitline.ClaimsReadCache
+	if claimsSrc != nil && claimsSrc.Active() && claimsSrc.ReadCache != nil {
+		callerRC = claimsSrc.ReadCache
+	}
+	if wireOpts != nil && wireOpts.Source != nil && wireOpts.Source != claimsSrc && wireOpts.Source.Active() && wireOpts.Source.ReadCache != nil && wireOpts.Source.ReadCache != callerRC {
+		wireRC = wireOpts.Source.ReadCache
+	}
+	if callerRC == nil && wireRC == nil {
+		return nil
+	}
+	return func() func() {
+		var rel1, rel2 func()
+		if callerRC != nil {
+			rel1 = callerRC.Retain()
+		}
+		if wireRC != nil {
+			rel2 = wireRC.Retain()
+		}
+		return func() {
+			if rel2 != nil {
+				rel2()
+			}
+			if rel1 != nil {
+				rel1()
+			}
+		}
+	}
+}
+
+func detachBackgroundReadSources(st *store.State, claimsSrc *exitline.ClaimsSource, wireOpts *WireFoldOptions, needColdLookup bool) (*exitline.ClaimsSource, *WireFoldOptions, func()) {
+	bgClaimsSrc := detachScopedLookupForBackground(st, claimsSrc)
+	bgEffSrc, bgCleanup := withScopedReadCachesForMode(st, bgClaimsSrc, needColdLookup)
+	var wCleanup func()
+	var bgWireOpts *WireFoldOptions
+	if wireOpts != nil {
+		wo := *wireOpts
+		if wo.Source == nil || wo.Source == claimsSrc {
+			wo.Source = bgEffSrc
+		} else {
+			var wSrc *exitline.ClaimsSource
+			wSrc, wCleanup = withScopedReadCachesForMode(st, detachScopedLookupForBackground(st, wo.Source), needColdLookup)
+			wo.Source = wSrc
+		}
+		bgWireOpts = &wo
+	}
+	cleanup := func() {
+		if wCleanup != nil {
+			wCleanup()
+		}
+		bgCleanup()
+	}
+	return bgEffSrc, bgWireOpts, cleanup
+}
+
+func hasStalePoolCandidate() bool {
+	wgen := poolWithdrawalGen.Load()
+	pagePoolCache.mu.RLock()
+	ok := pagePoolCache.stale != nil && pagePoolCache.stale.st != nil && len(pagePoolCache.stale.bases) > 0 && pagePoolCache.stale.withdrawalGen == wgen
+	pagePoolCache.mu.RUnlock()
+	return ok
 }
 
 func unifiedLineCacheKey(unifiedLine bool, session *settle.SessionFacts) string {
@@ -3883,17 +4197,17 @@ func unifiedLineCacheKey(unifiedLine bool, session *settle.SessionFacts) string 
 }
 
 func pagePoolView(st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay string, extrasGen uint64, continuation bool, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, skipUnifiedMeta bool) (*poolBase, *poolRoomView) {
-	base, view, built, _ := pagePoolViewCtx(context.Background(), st, sum, extras, room, hub, asOfDay, extrasGen, continuation, profile, unifiedLine, nonMainVerified, session, claimsSrc, wireBacking, wireAppKey, wireOpts, skipUnifiedMeta, nil, nil)
+	_, base, view, built, _ := pagePoolViewCtx(context.Background(), st, sum, extras, room, hub, asOfDay, extrasGen, continuation, profile, unifiedLine, nonMainVerified, session, claimsSrc, wireBacking, wireAppKey, wireOpts, skipUnifiedMeta, nil, nil)
 	if built {
 		memguard.SchedulePostBuildScavenge("pool_build")
 	}
 	return base, view
 }
 
-func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay string, extrasGen uint64, continuation bool, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, skipUnifiedMeta bool, activeSources map[string]bool, recallCatalog *RecallCatalogData) (*poolBase, *poolRoomView, bool, error) {
+func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary, extras []Extra, room int, hub bool, asOfDay string, extrasGen uint64, continuation bool, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, skipUnifiedMeta bool, activeSources map[string]bool, recallCatalog *RecallCatalogData) (*store.State, *poolBase, *poolRoomView, bool, error) {
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, false, err
+			return nil, nil, nil, false, err
 		}
 	}
 	profile = NormalizeStandingProfile(profile)
@@ -3923,7 +4237,7 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 							base, view := be.base, v
 							pagePoolCache.mu.RUnlock()
 							poolFastPathHits.Add(1)
-							return base, view, false, nil
+							return st, base, view, false, nil
 						}
 					}
 					break
@@ -3966,7 +4280,7 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 							}
 							pagePoolCache.mu.Unlock()
 						}
-						return base, view, false, nil
+						return st, base, view, false, nil
 					}
 				}
 				break
@@ -3980,34 +4294,13 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 	// caller-owned LookupScoped cold-FD leases (acquiring its own paired lease) while
 	// retaining a ref-counted lease on the caller's bounded ClaimsReadCache so all cold-build
 	// phases share one bounded read/member cache and still release cleanly on early ctx cancel.
-	var retainReadCaches func() func()
-	var callerRC, wireRC *exitline.ClaimsReadCache
-	if claimsSrc != nil && claimsSrc.Active() && claimsSrc.ReadCache != nil {
-		callerRC = claimsSrc.ReadCache
-	}
-	if wireOpts != nil && wireOpts.Source != nil && wireOpts.Source != claimsSrc && wireOpts.Source.Active() && wireOpts.Source.ReadCache != nil && wireOpts.Source.ReadCache != callerRC {
-		wireRC = wireOpts.Source.ReadCache
-	}
-	if callerRC != nil || wireRC != nil {
-		retainReadCaches = func() func() {
-			var rel1, rel2 func()
-			if callerRC != nil {
-				rel1 = callerRC.Retain()
-			}
-			if wireRC != nil {
-				rel2 = wireRC.Retain()
-			}
-			return func() {
-				if rel2 != nil {
-					rel2()
-				}
-				if rel1 != nil {
-					rel1()
-				}
-			}
-		}
-	}
-	pair, err := poolViewSF.DoCtxRetained(ctx, poolViewBuildKey{st: st, key: bkey, room: room, profile: profile, nonMainVerified: nonMainVerified, unifiedKey: unifiedKey, wireAppKey: wireAppKey, activeSrcKey: activeSrcKey, wantUnifiedMeta: wantUnifiedMeta, catalogKey: catalogKey}, retainReadCaches, func() poolPair {
+	retainReadCaches := buildBackgroundReadCacheRetainer(claimsSrc, wireOpts)
+
+	buildStartWGen := poolWithdrawalGen.Load()
+	sessionKey := unifiedLineCacheKey(unifiedLine, session)
+	sfKey := poolViewBuildKey{st: st, key: bkey, room: room, profile: profile, nonMainVerified: nonMainVerified, unifiedKey: unifiedKey, wireAppKey: wireAppKey, activeSrcKey: activeSrcKey, wantUnifiedMeta: wantUnifiedMeta, catalogKey: catalogKey}
+	waitStart := time.Now()
+	call := poolViewSF.startOrJoin(sfKey, retainReadCaches, func() poolPair {
 		// Re-check cache in case another singleflight build just installed it.
 		pagePoolCache.mu.RLock()
 		curGen := pagePoolCache.gen
@@ -4030,23 +4323,20 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 		}
 		pagePoolCache.mu.RUnlock()
 
-		bgClaimsSrc := detachScopedLookupForBackground(st, claimsSrc)
-		needColdLookup := unifiedLine || wireBacking
-		bgEffSrc, bgCleanup := withScopedReadCachesForMode(st, bgClaimsSrc, needColdLookup)
-		defer bgCleanup()
+		buildStarted := time.Now()
+		evReadsBefore := st.EvidenceDiskReads()
+		rcBefore := st.ServeReadCacheStats()
+		coldBuild := existingBase == nil
 
-		var bgWireOpts *WireFoldOptions
-		if wireOpts != nil {
-			wo := *wireOpts
-			if wo.Source == nil || wo.Source == claimsSrc {
-				wo.Source = bgEffSrc
-			} else {
-				wSrc, wCleanup := withScopedReadCachesForMode(st, detachScopedLookupForBackground(st, wo.Source), needColdLookup)
-				defer wCleanup()
-				wo.Source = wSrc
-			}
-			bgWireOpts = &wo
+		poolBuildHookMu.RLock()
+		hook := poolBuildHook
+		poolBuildHookMu.RUnlock()
+		if hook != nil {
+			hook()
 		}
+
+		bgEffSrc, bgWireOpts, bgCleanup := detachBackgroundReadSources(st, claimsSrc, wireOpts, unifiedLine || wireBacking)
+		defer bgCleanup()
 
 		base := existingBase
 		if base == nil {
@@ -4072,12 +4362,25 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 
 		view := buildPoolRoomView(st, base, sum, extras, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, bgEffSrc, wireBacking, wireAppKey, bgWireOpts, wantUnifiedMeta, activeSources, recallCatalog)
 
+		buildElapsed := time.Since(buildStarted)
+		if coldBuild || buildElapsed >= slowBuildLogThreshold() {
+			evReadsDelta := st.EvidenceDiskReads() - evReadsBefore
+			rcAfter := st.ServeReadCacheStats()
+			diagLogf("memsrc: pool build: cold=%t elapsed_ms=%d room=%d profile=%s hub=%t entries=%d standing=%d ev_reads=%d read_cache_hits=%d read_cache_misses=%d read_cache_evictions=%d read_cache_bytes=%d read_cache_entries=%d",
+				coldBuild, buildElapsed.Milliseconds(), room, profile, hub, view.counts.Entries, view.counts.Standing, evReadsDelta,
+				rcAfter.Hits-rcBefore.Hits, rcAfter.Misses-rcBefore.Misses, rcAfter.Evictions-rcBefore.Evictions, rcAfter.Bytes, rcAfter.Entries)
+		}
+
 		pagePoolCache.mu.Lock()
-		if pagePoolCache.gen == curGen {
+		if pagePoolCache.gen == curGen && poolWithdrawalGen.Load() == buildStartWGen {
 			if pagePoolCache.st != st {
 				pagePoolCache.st = st
 				pagePoolCache.bases = nil
 			}
+			pagePoolCache.withdrawalGen = buildStartWGen
+			// New pool landed: release the previous SWR fallback pool immediately so
+			// steady-state memory stays bounded to maxPoolBaseCache = 1.
+			pagePoolCache.stale = nil
 			baseIdx := -1
 			for i := range pagePoolCache.bases {
 				if pagePoolCache.bases[i].base.key == bkey {
@@ -4124,10 +4427,78 @@ func pagePoolViewCtx(ctx context.Context, st *store.State, sum *profile.Summary,
 		pagePoolCache.mu.Unlock()
 		return poolPair{base: base, view: view, built: recordFast}
 	})
-	if err != nil {
-		return nil, nil, false, err
+
+	logSlowWait := func(outcome string) {
+		if d := time.Since(waitStart); d >= slowWaitLogThreshold() {
+			diagLogf("memsrc: poolViewSF wait: wait_ms=%d room=%d profile=%s hub=%t outcome=%s",
+				d.Milliseconds(), room, profile, hub, outcome)
+		}
 	}
-	return pair.base, pair.view, pair.built, nil
+
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
+	// Bounded SWR wait: when a previous completed immutable pool is available and
+	// withdrawalGen has not advanced, wait up to poolRebuildWaitBudget (~3s) for
+	// the rebuild to finish, then re-verify withdrawalGen at the exact moment of
+	// return. If withdrawalGen advanced while waiting, refuse the stale pool and
+	// wait for the fresh rebuild instead.
+	if budget := poolRebuildWaitBudget(); budget > 0 && hasStalePoolCandidate() {
+		timer := time.NewTimer(budget)
+		select {
+		case <-call.done:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			logSlowWait("rebuilt")
+			if call.panicked {
+				panic(call.panicVal)
+			}
+			return st, call.val.base, call.val.view, call.val.built, nil
+		case <-ctxDone:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			logSlowWait("canceled")
+			return nil, nil, nil, false, ctx.Err()
+		case <-timer.C:
+			if staleSt, staleBase, staleView, ok := lookupStalePagePool(hub, room, profile, nonMainVerified, unifiedLine, sessionKey, wireBacking, wireAppKey, wantUnifiedMeta, activeSrcKey, catalogKey); ok {
+				poolStaleServes.Add(1)
+				logSlowWait("stale_fallback")
+				return staleSt, staleBase, staleView, false, nil
+			}
+			// Stale pool was invalidated by a withdrawal (or did not match this view);
+			// fall through and wait for the rebuild normally.
+		}
+	}
+
+	if ctxDone == nil {
+		<-call.done
+		logSlowWait("rebuilt")
+		if call.panicked {
+			panic(call.panicVal)
+		}
+		return st, call.val.base, call.val.view, call.val.built, nil
+	}
+	select {
+	case <-call.done:
+		logSlowWait("rebuilt")
+		if call.panicked {
+			panic(call.panicVal)
+		}
+		return st, call.val.base, call.val.view, call.val.built, nil
+	case <-ctxDone:
+		logSlowWait("canceled")
+		return nil, nil, nil, false, ctx.Err()
+	}
 }
 
 // buildPoolBase builds the room-independent sorted compactItem base pool (24 B/item, zero cached line strings).
@@ -4377,10 +4748,34 @@ func buildStandingItems(
 	wireOpts *WireFoldOptions,
 	activeSources map[string]bool,
 ) ([]item, map[string]bool, int, *WireApplicabilityAudit) {
+	items, promoted, withheld, audit, _ := buildStandingItemsCtx(context.Background(), st, extras, profileIDs, room, hub, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, wireOpts, activeSources)
+	return items, promoted, withheld, audit
+}
+
+func buildStandingItemsCtx(
+	ctx context.Context,
+	st *store.State,
+	extras []Extra,
+	profileIDs []string,
+	room int,
+	hub bool,
+	asOfDay, profile string,
+	unifiedLine bool,
+	nonMainVerified bool,
+	session *settle.SessionFacts,
+	effSrc *exitline.ClaimsSource,
+	wireBacking bool,
+	wireAppKey string,
+	wireOpts *WireFoldOptions,
+	activeSources map[string]bool,
+) ([]item, map[string]bool, int, *WireApplicabilityAudit, error) {
 	profile = NormalizeStandingProfile(profile)
 	views := collectV05Views(extras)
 	tombstones := collectRejectedLineages(extras)
-	stand, preAudit := standingSet(st, extras, room, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, wireOpts, activeSources)
+	stand, preAudit, err := standingSetCtx(ctx, st, extras, room, asOfDay, profile, unifiedLine, nonMainVerified, session, effSrc, wireBacking, wireAppKey, wireOpts, activeSources)
+	if err != nil {
+		return nil, nil, 0, nil, err
+	}
 
 	var standingItems []item
 	var promotedIDs map[string]bool
@@ -4524,7 +4919,7 @@ func buildStandingItems(
 
 		sort.Slice(standingItems, func(i, j int) bool { return before(standingItems[i].key(), standingItems[j].key()) })
 	}
-	return standingItems, promotedIDs, promotedWithheld, preAudit
+	return standingItems, promotedIDs, promotedWithheld, preAudit, nil
 }
 
 // buildPoolRoomView computes the small room-specific standing overlay and exact Counts over a shared poolBase.
@@ -4618,6 +5013,7 @@ func buildPoolRoomView(st *store.State, base *poolBase, sum *profile.Summary, ex
 		profile:         profile,
 		nonMainVerified: nonMainVerified,
 		unifiedKey:      unifiedKey,
+		sessionKey:      unifiedLineCacheKey(unifiedLine, session),
 		wireAppKey:      wireAppKey,
 		activeSrcKey:    activeSrcKey,
 		catalogKey:      RecallCatalogFingerprint(recallCatalog),
@@ -7426,19 +7822,53 @@ type standing struct {
 	text string
 }
 
-// standingCache keeps the last standing set: the hub reads memory.entries a page at a time (a hundred pages and
-// more), all of one snapshot; the set is worked out once per snapshot and its extras. A new snapshot (after a run, a
-// mark, a delete: the light refresh) is a new state and works it out again.
-var standingCache struct {
-	sync.Mutex
-	st       *store.State
+type standingCacheEntry struct {
 	key      string
 	set      map[string]standing
 	preAudit *WireApplicabilityAudit
 }
 
-// standingSet is the standing set of st and the overview/v0.5 extras (Resident), by id.
-func standingSet(st *store.State, extras []Extra, room int, asOfDay string, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, activeSources map[string]bool) (map[string]standing, *WireApplicabilityAudit) {
+type standingBuildKey struct {
+	st  *store.State
+	key string
+}
+
+type standingResult struct {
+	set      map[string]standing
+	preAudit *WireApplicabilityAudit
+}
+
+// standingCache keeps up to maxStandingCacheSlots (>=4) standing sets for the
+// active snapshot *store.State (e.g. 4K/16K/applicability/core15 concurrently).
+// Cache misses compute workStandingSet outside standingCache.mu via standingSF
+// so concurrent rooms/profiles never serialize on one lock and waiting callers
+// honor ctx cancellation immediately. Switching snapshots drops old slots.
+var standingCache struct {
+	mu    sync.RWMutex
+	gen   uint64
+	st    *store.State
+	slots []standingCacheEntry
+}
+
+var (
+	standingSF     poolSFGroup[standingBuildKey, standingResult]
+	standingBuilds atomic.Int64
+)
+
+// StandingCacheBuildCount returns the monotonic count of cold workStandingSet
+// computations (diagnostic/test helper).
+func StandingCacheBuildCount() int64 {
+	return standingBuilds.Load()
+}
+
+// standingSetCtx returns the standing set of st and extras by id, honoring ctx
+// cancellation while waiting on an in-flight standingSF build.
+func standingSetCtx(ctx context.Context, st *store.State, extras []Extra, room int, asOfDay string, profile string, unifiedLine bool, nonMainVerified bool, session *settle.SessionFacts, claimsSrc *exitline.ClaimsSource, wireBacking bool, wireAppKey string, wireOpts *WireFoldOptions, activeSources map[string]bool) (map[string]standing, *WireApplicabilityAudit, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
 	profile = NormalizeStandingProfile(profile)
 	asOf, _ := resolveAsOf(asOfDay)
 	unifiedKey := unifiedAndClaimsCacheKey(unifiedLine, session, claimsSrc)
@@ -7488,14 +7918,105 @@ func standingSet(st *store.State, extras []Extra, room int, asOfDay string, prof
 		}
 	}
 	key := kb.String()
-	standingCache.Lock()
-	defer standingCache.Unlock()
-	if standingCache.st == st && standingCache.key == key {
-		return standingCache.set, standingCache.preAudit
+
+	standingCache.mu.RLock()
+	if standingCache.st == st {
+		for _, slot := range standingCache.slots {
+			if slot.key == key {
+				set, preAudit := slot.set, slot.preAudit
+				standingCache.mu.RUnlock()
+				return set, preAudit, nil
+			}
+		}
 	}
-	set, preAudit := workStandingSet(st, extras, room, asOf, profile, unifiedLine, nonMainVerified, session, claimsSrc, wireBacking, wireOpts, activeSources)
-	standingCache.st, standingCache.key, standingCache.set, standingCache.preAudit = st, key, set, preAudit
-	return set, preAudit
+	standingCache.mu.RUnlock()
+
+	retainReadCaches := buildBackgroundReadCacheRetainer(claimsSrc, wireOpts)
+	waitStart := time.Now()
+	call := standingSF.startOrJoin(standingBuildKey{st: st, key: key}, retainReadCaches, func() standingResult {
+		standingCache.mu.RLock()
+		curGen := standingCache.gen
+		if standingCache.st == st {
+			for _, slot := range standingCache.slots {
+				if slot.key == key {
+					r := standingResult{set: slot.set, preAudit: slot.preAudit}
+					standingCache.mu.RUnlock()
+					return r
+				}
+			}
+		}
+		standingCache.mu.RUnlock()
+
+		standingBuildHookMu.RLock()
+		hook := standingBuildHook
+		standingBuildHookMu.RUnlock()
+		if hook != nil {
+			hook()
+		}
+
+		bgEffSrc, bgWireOpts, bgCleanup := detachBackgroundReadSources(st, claimsSrc, wireOpts, unifiedLine || wireBacking)
+		defer bgCleanup()
+
+		standingBuilds.Add(1)
+		set, preAudit := workStandingSet(st, extras, room, asOf, profile, unifiedLine, nonMainVerified, session, bgEffSrc, wireBacking, bgWireOpts, activeSources)
+
+		standingCache.mu.Lock()
+		if standingCache.gen == curGen {
+			if standingCache.st != st {
+				standingCache.st = st
+				standingCache.slots = nil
+			}
+			updated := false
+			for i := range standingCache.slots {
+				if standingCache.slots[i].key == key {
+					standingCache.slots[i].set = set
+					standingCache.slots[i].preAudit = preAudit
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				entry := standingCacheEntry{key: key, set: set, preAudit: preAudit}
+				if len(standingCache.slots) >= maxStandingCacheSlots {
+					copy(standingCache.slots, standingCache.slots[1:])
+					standingCache.slots[len(standingCache.slots)-1] = entry
+				} else {
+					standingCache.slots = append(standingCache.slots, entry)
+				}
+			}
+		}
+		standingCache.mu.Unlock()
+		return standingResult{set: set, preAudit: preAudit}
+	})
+	var (
+		res standingResult
+		err error
+	)
+	if ctx == nil {
+		<-call.done
+		if call.panicked {
+			panic(call.panicVal)
+		}
+		res = call.val
+	} else {
+		select {
+		case <-call.done:
+			if call.panicked {
+				panic(call.panicVal)
+			}
+			res = call.val
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
+	if d := time.Since(waitStart); d >= slowWaitLogThreshold() {
+		diagLogf("memsrc: standingCache wait: wait_ms=%d room=%d profile=%s canceled=%t",
+			d.Milliseconds(), room, profile, err != nil)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return res.set, res.preAudit, nil
 }
 
 // ResidentMostFor is how many lines a room holds: ResidentMost for the default, one more per 120 bytes beyond it.

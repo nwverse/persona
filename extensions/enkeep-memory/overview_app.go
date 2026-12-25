@@ -105,9 +105,14 @@ func (a *app) onPublish(st *store.State) {
 	if active, _ := a.wireApplicabilityFlags(); active {
 		a.syncWirePlaceIndexProjectsSync(st)
 	}
-	// Publish runs after the primary state save; this also covers daily/weekly checkpoints and
-	// people/contact writes that change the memory projection.
-	a.invalidateMemoryCaches("curate")
+	// Publish runs after the primary state save; detect whether this publish
+	// withdrew/deleted/marked-wrong/switched-off/forgot items or changed
+	// contacts/privacy state so withdrawals always advance withdrawalGen.
+	if a.detectPublishedWithdrawal(st) {
+		a.invalidateMemoryCaches("withdrawal")
+	} else {
+		a.invalidateMemoryCaches("curate")
+	}
 	if a == nil || st == nil {
 		return
 	}

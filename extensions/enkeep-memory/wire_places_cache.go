@@ -541,7 +541,7 @@ func (a *app) syncWirePlaceIndexForState(st *store.State) {
 		return
 	}
 	if a.syncWirePlaceIndexProjectsSync(st) {
-		a.invalidateMemoryCaches()
+		a.invalidateMemoryCaches("wire_places")
 	}
 	now := time.Now().UTC()
 	a.wirePlaces.mu.Lock()
@@ -585,7 +585,7 @@ func (a *app) noteKBProjectsFetched(projects []entry.KBProject) {
 
 	idx := memsrc.BuildWirePlaceIndex(projects, nil, sc.Sessions, sc.Conversations)
 	if a.publishWirePlaceIndex(gen, idx) {
-		a.invalidateMemoryCaches()
+		a.invalidateMemoryCaches("wire_places")
 	}
 }
 
@@ -1033,7 +1033,7 @@ func (a *app) executeWirePlacesRefresh(
 
 	idx := memsrc.BuildWirePlaceIndex(effectiveProjects, nil, sessions, convs)
 	if a.publishWirePlaceIndexForPass(gen, passCancelGen, idx) {
-		a.invalidateMemoryCaches()
+		a.invalidateMemoryCaches("wire_places")
 	}
 }
 
