@@ -364,6 +364,61 @@ class GitContinuityRegressions(CatalogFixture, unittest.TestCase):
         self.pr_base = self.commit("Advance documentation only")
         self.assertTrue(self.check())
 
+    def auto_patch_candidate(self, changed_files):
+        # The published catalog is 1.2.3 and anchors change detection at the initial commit.
+        prior_body = copy.deepcopy(self.body)
+        prior_body["generation"] = {
+            "repository": catalog.SOURCE_REPOSITORY, "repository_id": catalog.SOURCE_REPOSITORY_ID,
+            "base_catalog_hash": catalog.payload_hash(catalog.encode(prior_body)),
+            "source_commit": self.original,
+            "source_inventory_hash": catalog.inventory_hash(index.tree_inventory(self.original)),
+            "mode": "versions"}
+        prior_path = self.directory / "published-1.2.3.json"
+        prior_payload, _ = self.write_signed(prior_body)
+        prior_path.write_bytes(self.catalog_path.read_bytes())
+        for relative, content in changed_files:
+            path = self.repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        new_sha = self.commit("Change extension source without bumping version")
+        # The tracked manifest still says 1.2.3; the signed catalog carries the deterministic patch 1.2.4.
+        candidate = copy.deepcopy(self.body)
+        candidate["extensions"][0]["manifest"]["version"] = "1.2.4"
+        candidate["generation"] = {
+            "repository": catalog.SOURCE_REPOSITORY, "repository_id": catalog.SOURCE_REPOSITORY_ID,
+            "base_catalog_hash": catalog.payload_hash(prior_payload),
+            "source_commit": new_sha,
+            "source_inventory_hash": catalog.inventory_hash(index.tree_inventory(new_sha)),
+            "mode": "versions"}
+        self.write_signed(candidate)
+        return prior_path, new_sha
+
+    def test_code_only_change_requires_and_accepts_auto_patch(self):
+        prior_path, new_sha = self.auto_patch_candidate([
+            ("extensions/demo/src/change.py", "value = 1\n"),
+        ])
+        self.assertTrue(index.check(self.catalog_path, base_catalog=prior_path, base_ref=new_sha,
+                                   repository_id=catalog.SOURCE_REPOSITORY_ID))
+
+    def test_test_only_change_does_not_require_a_new_release(self):
+        prior_path, new_sha = self.auto_patch_candidate([
+            ("extensions/demo/tests/test_change.py", "def test_ok():\n    assert True\n"),
+        ])
+        # The candidate still carries 1.2.4 in this helper; a test-only change must resolve to no release,
+        # so the mismatching patch is rejected. The unchanged 1.2.3 catalog is accepted instead.
+        self.assertFalse(index.check(self.catalog_path, base_catalog=prior_path, base_ref=new_sha,
+                                    repository_id=catalog.SOURCE_REPOSITORY_ID))
+        unchanged = copy.deepcopy(self.body)
+        unchanged["generation"] = {
+            "repository": catalog.SOURCE_REPOSITORY, "repository_id": catalog.SOURCE_REPOSITORY_ID,
+            "base_catalog_hash": catalog.payload_hash(catalog.verified(prior_path)[0]),
+            "source_commit": new_sha,
+            "source_inventory_hash": catalog.inventory_hash(index.tree_inventory(new_sha)),
+            "mode": "versions"}
+        self.write_signed(unchanged)
+        self.assertTrue(index.check(self.catalog_path, base_catalog=prior_path, base_ref=new_sha,
+                                    repository_id=catalog.SOURCE_REPOSITORY_ID))
+
     def test_signed_source_inventory_cannot_be_replayed_after_source_removal(self):
         self.advance_source()
         self.candidate()

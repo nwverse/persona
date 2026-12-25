@@ -45,6 +45,7 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 // Plugins (docs/extensions/extensions.md): one registry of every plugin — built into personad, written in hub.json, installed on
@@ -663,7 +664,8 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 		_ = reg.AddHubJSON(p.Manifest, p.Legacy, p.Record.Enabled)
 	}
 	reg.RemoteManifest = ps.remoteManifest
-	reg.Logf = h.logf                    // what Load did about an interrupted uninstall
+	reg.Logf = h.logf // what Load did about an interrupted uninstall
+	reg.LegacyReusedTools = func() bool { return hasUnconfirmedUpgrade(ps.dir, h.build) }
 	reg.CanEnable = h.canEnableExtension // the inbox's rules (extension_inbox.go)
 	reg.PlanCandidates = h.extensionPlanCandidates
 	reg.PlanGuard = h.guardExtensionPlan
@@ -773,6 +775,100 @@ func (h *Manager) dataDirOrTemp() string {
 		return h.cfg.dir
 	}
 	return os.TempDir()
+}
+
+// hasUnconfirmedUpgrade reports whether this Hub or Manager runtime currently has an unconfirmed upgrade
+// marker on disk (Hub pending/adoption, standalone Manager launchd activation, an unpromoted Manager
+// development worker trial, or a worker supervised by an older N-1 supervisor that does not advertise
+// reused-tool rollback support). While true, Registry stays in legacy tools/<slot>/machine-<name>-<hash>
+// layout across both Load and Install/Upgrade so N-1 watchdog, edge, or supervisor rollbacks stay usable.
+func hasUnconfirmedUpgrade(dir string, build update.Build) bool {
+	if dir == "" {
+		return false
+	}
+	cleanDir := filepath.Clean(dir)
+	if hasHubUpgradeMarker(cleanDir) {
+		return true
+	}
+	// A manager under <home>/managers/<id> also follows a pending Hub upgrade in <home>/update/.
+	if parent := filepath.Dir(cleanDir); filepath.Base(parent) == "managers" {
+		if home := filepath.Dir(parent); home != parent && hasHubUpgradeMarker(home) {
+			return true
+		}
+	}
+	// Independent launchd manager activation marker written by managerupdate.
+	if _, err := os.Lstat(filepath.Join(cleanDir, ".manager-update-active.json")); !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	// Development-manager worker: standalone managers keep worker state under <dir>/update/development-manager,
+	// while the built-in assistant service keeps it under <home>/managers/assistant/update/development-manager.
+	if work := os.Getenv("PERSONA_DEVELOPMENT_MANAGER_WORKER"); work != "" {
+		workParent := filepath.Clean(filepath.Dir(work))
+		devDirs := []string{
+			filepath.Join(cleanDir, "update", "development-manager"),
+			filepath.Join(cleanDir, "managers", "assistant", "update", "development-manager"),
+		}
+		for _, devDir := range devDirs {
+			if workParent != devDir {
+				continue
+			}
+			// An older N-1 supervisor cannot revert machine-tools/ if this worker later falls back.
+			if os.Getenv("PERSONA_MANAGER_UPDATE_REUSED_TOOL_ROLLBACK") != "1" {
+				return true
+			}
+			var state struct {
+				Current *struct {
+					Target struct {
+						Commit  string `json:"commit"`
+						Version string `json:"version"`
+						Build   int64  `json:"build"`
+					} `json:"target"`
+				} `json:"current"`
+			}
+			ok, err := update.Load(filepath.Join(devDir, "state.json"), &state)
+			if err != nil || !ok || state.Current == nil ||
+				state.Current.Target.Commit != build.Commit ||
+				state.Current.Target.Version != build.Version ||
+				state.Current.Target.Build != build.Number {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasHubUpgradeMarker(home string) bool {
+	updateDir := filepath.Join(home, "update")
+	if update.HasPendingRecovery(updateDir) {
+		return true
+	}
+	if _, err := os.Lstat(update.DevelopmentAdoptionPath(updateDir)); !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	return false
+}
+
+// hasHubRollbackMarker reports whether a rollback marker (update/rolledback.json) is present for dir
+// or its parent Hub home. During rollback shutdown, pending.json has already been removed by markRolledBack,
+// so stopExtensions must check this marker to avoid migrating restored legacy links back to machine-tools/.
+func hasHubRollbackMarker(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	cleanDir := filepath.Clean(dir)
+	check := func(home string) bool {
+		_, err := os.Lstat(update.RolledBackPath(filepath.Join(home, "update")))
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	if check(cleanDir) {
+		return true
+	}
+	if parent := filepath.Dir(cleanDir); filepath.Base(parent) == "managers" {
+		if home := filepath.Dir(parent); home != parent && check(home) {
+			return true
+		}
+	}
+	return false
 }
 
 // startExtensions runs every plugin that is not running yet (connectors' ones run since attachExtensions).

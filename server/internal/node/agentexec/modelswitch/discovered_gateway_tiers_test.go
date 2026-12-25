@@ -40,8 +40,11 @@ func TestResolveDiscoveredClaudeEnv(t *testing.T) {
 	if shell["ANTHROPIC_MODEL"] != "removed" || probeEnv["CLAUDE_CODE_EFFORT_LEVEL"] != "high" {
 		t.Fatal("mutated caller maps")
 	}
-	got, _ := ConfiguredClaudeModelDefault(ClaudeDefaultSettingsFromMap(map[string]any{"model": "chosen", "env": map[string]any{"CLAUDE_CODE_EFFORT_LEVEL": "max"}}),
-		env, nil, []proto.AgentModel{{ID: "chosen", Efforts: []string{"low", "max"}}})
+	parsed, err := ParseClaudeDefaultSettingsJSON([]byte(`{"model":"chosen","env":{"CLAUDE_CODE_EFFORT_LEVEL":"max"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := ConfiguredClaudeModelDefault(parsed, env, nil, []proto.AgentModel{{ID: "chosen", Efforts: []string{"low", "max"}}})
 	if got[0].DefaultEffort != "max" {
 		t.Fatalf("explicit settings env lost precedence: %+v", got)
 	}

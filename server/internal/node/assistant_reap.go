@@ -96,7 +96,7 @@ func (c *codexConn) finishInterrupt(err error) {
 	p := c.p
 	c.updateTaskInventory(func(n *Node, current, kept bool) bool {
 		p.taskStopPending.Store(false)
-		if !current && !kept && (n.processes.Session(p.id) != nil || n.recoveryClosed) {
+		if !current && !kept && (n.processes.Session(p.id) != nil || n.assistantState.recoveryClosed) {
 			return false
 		}
 		p.turnInterrupted = true

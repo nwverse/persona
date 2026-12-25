@@ -46246,6 +46246,28 @@
         }
       }
     },
+    "Conversation Banners": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conversation Banners"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話バナー"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话提示条"
+          }
+        }
+      }
+    },
     "Conversation Layout": {
       "extractionState": "manual",
       "localizations": {
@@ -336370,6 +336392,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "覆盖所有已置顶对话与进行中的方向。每条说明仅作用于对应对话及它新发起的任务。"
+          }
+        }
+      }
+    },
+    "Prompt Cache Expiry Notice": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prompt Cache Expiry Notice"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロンプトキャッシュ期限切れ通知"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缓存过期提示"
           }
         }
       }

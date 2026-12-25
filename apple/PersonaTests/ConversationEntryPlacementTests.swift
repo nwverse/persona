@@ -29,6 +29,8 @@ struct ConversationEntryPlacementTests {
             let reader = HubLink.placementReader(for: scope)
             await reader.hello(hello) { data }?.value
             #expect(reader.projection != nil)
+            let chrome = try #require(reader.currentProjection(in: ConversationChromePlacement.region.id))
+            #expect(!ConversationChromePlacement.promptCacheNotice.shows(in: chrome))
             #expect(reader.projection(in: MessageProcessBlock.regionID) != nil)
             #expect(reader.projection(in: SecondaryPlacementRegion.inboxList.id) != nil)
             let sidebar = try #require(reader.currentProjection(in: SidebarConversationPlacement.region.id))
@@ -103,6 +105,49 @@ struct ConversationEntryPlacementTests {
                 await reader.hello(hello) { data }?.value
                 #expect(visible() == (target == scope))
             }
+            reader.hello(.init(features: [], owner: nil)) {
+                Issue.record("Legacy hubs do not read placements")
+                return Data()
+            }
+            #expect(!visible())
+        }
+    }
+
+    @Test func promptCacheNoticeDefaultsHiddenFollowsOnlySelectedScopeAndClearsOnLegacyHello() async throws {
+        struct Snapshot: Encodable {
+            let layout: UIPlacementLayout
+            let recommendation: UIPlacementRecommendation
+        }
+        let notice = ConversationChromePlacement.promptCacheNotice
+        let region = ConversationChromePlacement.region.id
+        let owner = UIPlacementOwnerRef(kind: .hubPublic, hubScope: "example", managerId: .init("layout"))
+        let hello = UIPlacementHello(features: [UIPlacementHello.feature], owner: owner)
+        let baseline = UIPlacementBucket(scope: .init("global"), regionId: region, entries: [
+            .init(id: notice.id, binding: .init(hosts: ["web", "harmony", "ios", "macos"]), visibility: .hidden),
+        ])
+        for scope in AppleUIPlacementScope.allCases {
+            let reader = HubLink.placementReader(for: scope)
+            func visible() -> Bool { notice.shows(in: reader.currentProjection(in: region)) }
+            #expect(!visible())
+            for target in AppleUIPlacementScope.allCases {
+                let choice = UIPlacementBucket(scope: .init(target.rawValue), regionId: region,
+                                               entries: [.init(id: notice.id, visibility: .pinned)])
+                let layout = UIPlacementLayout(owner: owner, revision: .init("1"), baseline: [baseline], overrides: [choice])
+                let state = Snapshot(layout: layout, recommendation: .init(digest: "test", baseline: [baseline]))
+                let data = try JSONEncoder().encode(state)
+                await reader.hello(hello) { data }?.value
+                #expect(visible() == (target == scope))
+            }
+            let explicitHidden = UIPlacementBucket(scope: .init(scope.rawValue), regionId: region,
+                                                   entries: [.init(id: notice.id, visibility: .hidden)])
+            let hiddenState = Snapshot(
+                layout: .init(owner: owner, revision: .init("2"), baseline: [baseline], overrides: [explicitHidden]),
+                recommendation: .init(digest: "test", baseline: [baseline])
+            )
+            let hiddenData = try JSONEncoder().encode(hiddenState)
+            await reader.hello(hello) { hiddenData }?.value
+            #expect(!visible())
+
             reader.hello(.init(features: [], owner: nil)) {
                 Issue.record("Legacy hubs do not read placements")
                 return Data()

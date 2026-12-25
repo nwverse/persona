@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/closeoutgate"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
@@ -183,7 +184,7 @@ func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worke
 			if len(in) == 0 {
 				return false
 			}
-			blocked = errors.New("report_to_supervisor findings require a task started with multi_issue_report: true")
+			blocked = supervisequeue.ErrFindingsRequireOptIn
 			return false
 		}
 		r := v.Investigation

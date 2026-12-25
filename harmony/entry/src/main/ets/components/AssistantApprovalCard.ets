@@ -1021,14 +1021,49 @@ export struct AssistantActivityCards {
     }
   }
 
+  @Builder notice() {
+    if (Wire.text(this.body, 'text').trim()) {
+      Text(Wire.text(this.body, 'text').trim())
+        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.secondary)
+        .textAlign(TextAlign.Center)
+        .width('100%')
+        .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+        .id('feed.notice')
+    }
+  }
+
+  @Builder inboxSuggestion() {
+    if (Wire.text(this.body, 'text').trim() || Wire.text(this.body, 'summary').trim() || Wire.text(this.body, 'draft').trim()) {
+      Column({ space: Tokens.gap }) {
+        if (Wire.text(this.body, 'sender') || Wire.text(this.body, 'chat')) {
+          Text([Wire.text(this.body, 'sender'), Wire.text(this.body, 'chat')].filter((value: string): boolean => !!value).join(' · '))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('sys.color.font_secondary'))
+            .width('100%')
+        }
+        MarkdownText({
+          text: foldCardText(
+            this.formatFeedMarkdown(
+              Wire.text(this.body, 'summary') || Wire.text(this.body, 'text') || Wire.text(this.body, 'draft'),
+              Wire.bool(this.body, 'outward_write')
+            ),
+            { maxLines: 5 }
+          ).text,
+          onLink: (address: string): void => this.onLink(address)
+        })
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .borderRadius(Tokens.radiusCard)
+    }
+  }
+
   @Builder unsupported() {
-    Column({ space: Tokens.gap }) {
-      Text(tr('assistant_feed_unsupported_activity'))
-        .fontSize(Tokens.typeSize('bodyUi', this.environment.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('bodyUi'))
-        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-    }.width('100%').alignItems(HorizontalAlign.Start).padding(Tokens.page)
-      .backgroundColor($r('sys.color.comp_background_tertiary'))
+    // Match iOS FeedLine (`case .unknown: EmptyView()`): never pollute the live chat stream with a grey fallback box.
   }
 
   @Computed get directStartReceipt(): DirectStartPresentation | undefined {
@@ -1086,6 +1121,8 @@ export struct AssistantActivityCards {
     else if (Wire.text(item, 'kind') === 'review') this.review()
     else if (Wire.text(item, 'kind') === 'routed') this.routed()
     else if (Wire.text(item, 'kind') === 'report') this.report()
+    else if (Wire.text(item, 'kind') === 'notice') this.notice()
+    else if (Wire.text(item, 'kind') === 'inbox_suggestion') this.inboxSuggestion()
     else if (Wire.text(item, 'kind') === 'message' || Wire.text(item, 'kind') === 'write_back') this.message(item)
     else this.unsupported()
   }

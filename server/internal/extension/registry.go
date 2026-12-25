@@ -221,6 +221,10 @@ type Registry struct {
 	OnChange func(Change)
 	// Logf is the hub's log (what Load did about an interrupted uninstall); nil: nothing is logged.
 	Logf func(format string, args ...any)
+	// LegacyReusedTools keeps reused host-tool links under tools/<slot>/machine-<name>-<hash>/bin
+	// (deferring migration on Load and writing legacy-compatible paths on Install/Upgrade) while an
+	// unconfirmed upgrade or an N-1 supervisor may still roll back to a pre-v11 binary.
+	LegacyReusedTools func() bool
 	// RemoteManifest asks a remote plugin for its manifest (the hub's host; initialize, or GET /manifest).
 	RemoteManifest func(ctx context.Context, r Remote) (*Manifest, error)
 	// CanEnable says why a plugin (its record and manifest) may not be on now, nil when it may: asked before it is
@@ -447,7 +451,9 @@ func (r *Registry) Load(ctx context.Context) error {
 		return err
 	}
 	r.recoverUninstalls(ctx, rows) // before the rows are read: a package put back is found where its row says
-	r.migrateReusedTools()         // move any legacy tools/<id>/machine-<name> links into machine-tools/<id>/<name>
+	if !r.useLegacyReusedTools() {
+		r.migrateReusedTools() // move any legacy tools/<id>/machine-<name> links into machine-tools/<id>/<name>
+	}
 	r.mu.Lock()
 	r.dropStalePreviews()
 	clear(r.dormant)

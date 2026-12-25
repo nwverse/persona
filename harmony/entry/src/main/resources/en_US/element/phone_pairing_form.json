@@ -119,6 +119,10 @@
     {
       "name": "phone_pair_qr_unrecognized",
       "value": "Not a Persona hub pairing QR code."
+    },
+    {
+      "name": "hub_identity_error",
+      "value": "Hub identity or TLS pin verification failed. Scan a fresh QR code or check the address and fingerprint."
     }
   ]
 }

@@ -1407,8 +1407,8 @@ func (d w123GateDeps) SyncSkillDir(cwd, target string) {
 	d.n.syncRuntimeSkillDir(cwd, target)
 }
 
-func (d w123GateDeps) LockSkills()   { d.n.assistantSkillsMu.Lock() }
-func (d w123GateDeps) UnlockSkills() { d.n.assistantSkillsMu.Unlock() }
+func (d w123GateDeps) LockSkills()   { d.n.assistantState.assistantSkillsMu.Lock() }
+func (d w123GateDeps) UnlockSkills() { d.n.assistantState.assistantSkillsMu.Unlock() }
 
 func (d w123GateDeps) Logf(format string, args ...any) {
 	d.n.logger.Printf(format, args...)

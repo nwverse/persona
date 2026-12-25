@@ -8728,8 +8728,11 @@ struct Composer: View, Equatable {
             }
             // An idle Agent whose prompt cache has most likely expired, with a large context (#18249): what the next
             // message costs, and the cheaper ways on. Never the assistant's conversations (their cache is kept warm).
+            // Governed by `core/conversation.chrome` -> `core/conversation.prompt-cache-notice` (default hidden;
+            // shown only when explicitly pinned).
             if let s = session, let cache = s.promptCache, s.assistant != true, !status.isActive, s.canSend,
-               s.archived != true, s.isSubagent != true {
+               s.archived != true, s.isSubagent != true,
+               PromptCacheNote.isAllowed(by: model.link(key.group)?.chromeShellPlacements.chrome) {
                 PromptCacheNote(key: key, cache: cache, modelID: s.model,
                                 compact: { model.sendNow(key, text: "/compact") },
                                 opened: { next in onOpenSession?(next) },

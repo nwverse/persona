@@ -47,10 +47,10 @@ func (n *Node) recoveryReg() *assistantrecovery.Registry[*assistantTurnRecovery]
 	if n.keeper() != nil && n.keeper().recovery != nil {
 		return n.keeper().recovery // read-only: the keeper/registry are set before the node serves
 	}
-	if n.recovery == nil {
-		n.recovery = assistantrecovery.NewRegistry[*assistantTurnRecovery]() // hand-built node; callers hold n.mu
+	if n.assistantState.recovery == nil {
+		n.assistantState.recovery = assistantrecovery.NewRegistry[*assistantTurnRecovery]() // hand-built node; callers hold n.mu
 	}
-	return n.recovery
+	return n.assistantState.recovery
 }
 
 func (n *Node) newAssistantRecovery(id, launcher string, execution modelExecution, key, current, replyModel string) *assistantTurnRecovery {
@@ -216,7 +216,7 @@ func (n *Node) clearAssistantRecovery(p *assistantProc, answered bool) {
 	launcher, model := p.launcher, p.model
 	p.mu.Unlock()
 	n.mu.Lock()
-	if n.recoveryClosed && n.processes.Session(p.id) != p {
+	if n.assistantState.recoveryClosed && n.processes.Session(p.id) != p {
 		reg := n.recoveryReg()
 		reg.Lock()
 		if r := reg.Table()[p.id]; r != nil && (r.proc == nil || r.proc == p) {
@@ -343,7 +343,7 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 		// The busy process's own chain is authoritative even if a newer request has already entered the map.
 		r = turnRecovery
 	}
-	if n.recoveryClosed {
+	if n.assistantState.recoveryClosed {
 		owner := p.ownerOr(n)
 		if owner != n { // a result that read the old owner just before adoption continues on the new one
 			n.mu.Unlock()

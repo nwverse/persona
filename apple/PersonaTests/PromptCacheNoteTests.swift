@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PersonaModuleAPI
 import PersonaWire
 import SwiftUI
 import Testing
@@ -31,6 +32,61 @@ import UIKit
                 Spacer(minLength: 0)
             }
         }
+    }
+
+    private struct GatedHost: View {
+        let probe: Probe
+        let key: SessionKey
+        let projection: UIPlacementProjection?
+        var body: some View {
+            VStack(spacing: 0) {
+                if PromptCacheNote.isAllowed(by: projection) {
+                    PromptCacheNote(key: key, cache: probe.cache, modelID: nil, compact: nil, opened: { _ in },
+                                    catalog: { _ in [:] })
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { probe.height = $0 }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private static func chromeProjection(
+        scope: AppleUIPlacementScope = .iPhone,
+        visibility: UIPlacementVisibility?,
+        hosts: [String] = ["web", "harmony", "ios", "macos"]
+    ) -> UIPlacementProjection {
+        let region = ConversationChromePlacement.region
+        let id = ConversationChromePlacement.promptCacheNotice.id
+        let recommendation = UIPlacementBucket(
+            scope: .init("global"), regionId: region.id,
+            entries: [.init(id: id, binding: .init(hosts: ["web", "harmony", "ios", "macos"]), visibility: .hidden)]
+        )
+        let baseline = UIPlacementBucket(
+            scope: .init("global"), regionId: region.id,
+            entries: [.init(id: id, binding: .init(hosts: hosts), visibility: .hidden)]
+        )
+        let overrides = visibility.map {
+            [UIPlacementBucket(scope: .init(scope.rawValue), regionId: region.id, entries: [.init(id: id, visibility: $0)])]
+        } ?? []
+        return UIPlacementProjection(
+            layout: .init(baseline: [baseline], overrides: overrides),
+            recommendation: .init(baseline: [recommendation]),
+            scope: scope, region: region
+        )
+    }
+
+    private func hostingGated(_ probe: Probe, projection: UIPlacementProjection?, _ body: () async throws -> Void) async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        defer { window.isHidden = true }
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 300)
+        let key = SessionKey(machineID: "macbook", sessionID: "prompt-cache-gated-\(UUID().uuidString)")
+        window.rootViewController = UIHostingController(
+            rootView: GatedHost(probe: probe, key: key, projection: projection).environment(AppModel())
+        )
+        window.isHidden = false
+        window.layoutIfNeeded()
+        try await body()
     }
 
     private static let iso = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
@@ -105,6 +161,36 @@ import UIKit
             let shown = await firstTime(within: .seconds(10)) { probe.shown }
             let when = try #require(shown, "never shown again past the new expiry")
             #expect(when >= at.addingTimeInterval(-0.1), "shown again \(at.timeIntervalSince(when)) s before the new expiry")
+        }
+    }
+
+    @Test func placementGateDefaultsHiddenAndHonorsPinnedOrHidden() {
+        #expect(!PromptCacheNote.isAllowed(by: nil))
+        #expect(!PromptCacheNote.isAllowed(by: Self.chromeProjection(visibility: nil)))
+        #expect(!PromptCacheNote.isAllowed(by: Self.chromeProjection(visibility: .hidden)))
+        #expect(!PromptCacheNote.isAllowed(by: Self.chromeProjection(visibility: .more)))
+        #expect(!PromptCacheNote.isAllowed(by: Self.chromeProjection(visibility: .pinned, hosts: ["web"])))
+        #expect(PromptCacheNote.isAllowed(by: Self.chromeProjection(visibility: .pinned)))
+        #expect(PromptCacheNote.isAllowed(by: Self.chromeProjection(scope: .iPad, visibility: .pinned)))
+        #expect(PromptCacheNote.isAllowed(by: Self.chromeProjection(scope: .mac, visibility: .pinned)))
+    }
+
+    @Test func gatedHostStaysHiddenByDefaultAndWhenExplicitlyHidden() async throws {
+        let expired = Self.cache(expiring: .now.addingTimeInterval(-60))
+        for projection in [nil, Self.chromeProjection(visibility: nil), Self.chromeProjection(visibility: .hidden)] {
+            let probe = Probe(expired)
+            try await hostingGated(probe, projection: projection) {
+                let shown = await firstTime(within: .milliseconds(500)) { probe.shown }
+                #expect(shown == nil, "prompt-cache notice should stay hidden unless explicitly pinned")
+            }
+        }
+    }
+
+    @Test func gatedHostShowsExpiredNoteWhenExplicitlyPinned() async throws {
+        let probe = Probe(Self.cache(expiring: .now.addingTimeInterval(-60)))
+        try await hostingGated(probe, projection: Self.chromeProjection(visibility: .pinned)) {
+            let shown = await firstTime(within: .seconds(5)) { probe.shown }
+            #expect(shown != nil, "pinned prompt-cache notice never showed, height \(String(describing: probe.height))")
         }
     }
 }

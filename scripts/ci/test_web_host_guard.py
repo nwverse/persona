@@ -2037,6 +2037,33 @@ export function TypeSelect({ types, value, onChange }) {
                             continue
                         self.assertIn(location, surfaces)
 
+    def test_declared_row_builder_push_descriptors_keep_live_surface(self):
+        # #39480: a builder assembled with `items.push({key, title})` row
+        # descriptors must still trace to the declared row-actions builder, not
+        # only an array literal of `.map()` spreads.
+        path = "web/src/views/SidebarRowHoverCard.tsx"
+        source = """
+function Progress({ tasks }) {
+  const items = [];
+  for (const task of tasks) {
+    items.push({ key: task.id, title: task.title, state: "working" });
+  }
+  items.push({ unrelated: true });
+  return <ul>{items.map((item) => <li key={item.key}>{item.title}</li>)}</ul>;
+}
+"""
+        catalog = slots.local()
+        owners = guard.discovery.Ownership(
+            (ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        entries, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        item_entries = [entry for entry in entries if entry.identity.startswith("item items")]
+        self.assertEqual(
+            {"web/row-actions/react/builders/items"},
+            {entry.surface for entry in item_entries},
+        )
+        # Plain objects without a stable row identity/label are not row descriptors.
+        self.assertEqual(1, len(item_entries))
+
     def test_message_marks_cannot_borrow_a_placement_or_disguise_a_badge_as_prose(self):
         for path in ("web/src/ui/MessageBody.tsx", "web/src/views/shell/chat/MessageStream.tsx"):
             before = {path: 'const Note = () => <span>Example</span>'}

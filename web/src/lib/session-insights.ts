@@ -230,6 +230,58 @@ export function normalizeContextBreakdown(
   };
 }
 
+// Accept increases only: a subagent can report again after a resume. Both Session
+// insights and the live status line must use the same per-field maxima.
+function tokenReader(add: (model: string, fast: boolean, input: number, output: number, read: number, write: number) => void) {
+  const reports = new Map<string, { input: number; output: number; read: number; write: number }>();
+  return (u: TokenUsage, fallbackModel = "") => {
+    const input = positive(u.in), output = positive(u.out);
+    const read = positive(u.cache_read), write = positive(u.cache_write);
+    if (input + output + read + write === 0) return;
+    const model = u.model ? bareModel(u.model) : u.id ? "" : fallbackModel;
+    const fast = Boolean(u.fast);
+    if (u.id) {
+      const key = `${u.id}\n${model}\n${fast ? 1 : 0}`;
+      const prev = reports.get(key);
+      if (prev) {
+        add(model, fast, Math.max(0, input - prev.input), Math.max(0, output - prev.output),
+          Math.max(0, read - prev.read), Math.max(0, write - prev.write));
+        prev.input = Math.max(prev.input, input);
+        prev.output = Math.max(prev.output, output);
+        prev.read = Math.max(prev.read, read);
+        prev.write = Math.max(prev.write, write);
+        return;
+      }
+      reports.set(key, { input, output, read, write });
+    }
+    add(model, fast, input, output, read, write);
+  };
+}
+
+/** Same accounting as the popover without building or sorting a model breakdown. */
+export function cacheHitCounter() {
+  let input = 0, read = 0, write = 0;
+  const add = tokenReader((_model, _fast, inp, _output, r, w) => {
+    input += inp;
+    read += r;
+    write += w;
+  });
+  return {
+    add,
+    rate: () => formatHitRate(hitRateOf(input, read, write).cacheHitRate),
+    get read() { return read; },
+    get prompt() { return input + read + write; },
+  };
+}
+
+type CacheCount = ReturnType<typeof cacheHitCounter>;
+
+// As in reply details, a prompt with zero reads is a miss. The protocol omits zero counts.
+export function turnHitRate(direct: CacheCount, agents?: CacheCount): string | null {
+  const prompt = direct.prompt + (agents?.prompt ?? 0);
+  return formatHitRate(prompt ? (direct.read + (agents?.read ?? 0)) / prompt : null);
+}
+
 /**
  * Aggregates cumulative token and cache usage across all loaded items of a session.
  * Deduplicates subagent reports (entries with a non-empty `id`) by `(id, model, fast)` using the max per field,
@@ -238,51 +290,21 @@ export function normalizeContextBreakdown(
 export function aggregateSessionTokens(items: readonly Item[]): SessionTokenSummary | null {
   if (!items.length) return null;
 
-  const reports = new Map<string, { model: string; fast: boolean; input: number; output: number; cacheRead: number; cacheWrite: number }>();
   const models = new Map<string, RawBucket>();
   let nextOrder = 0;
 
-  const ensureModel = (model: string, fast: boolean): RawBucket => {
+  const ingest = tokenReader((model, fast, input, output, read, write) => {
     const key = `${model}\n${fast ? 1 : 0}`;
     let bucket = models.get(key);
     if (!bucket) {
       bucket = { model, fast, order: nextOrder++, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
       models.set(key, bucket);
     }
-    return bucket;
-  };
-
-  const ingest = (u: TokenUsage, fallbackModel: string) => {
-    const inp = positive(u.in);
-    const out = positive(u.out);
-    const read = positive(u.cache_read);
-    const write = positive(u.cache_write);
-    if (inp + out + read + write === 0) return;
-
-    const model = u.model ? bareModel(u.model) : u.id ? "" : fallbackModel;
-    const fast = Boolean(u.fast);
-    ensureModel(model, fast);
-
-    if (u.id) {
-      const reportKey = `${u.id}\n${model}\n${fast ? 1 : 0}`;
-      const prev = reports.get(reportKey);
-      if (prev) {
-        prev.input = Math.max(prev.input, inp);
-        prev.output = Math.max(prev.output, out);
-        prev.cacheRead = Math.max(prev.cacheRead, read);
-        prev.cacheWrite = Math.max(prev.cacheWrite, write);
-      } else {
-        reports.set(reportKey, { model, fast, input: inp, output: out, cacheRead: read, cacheWrite: write });
-      }
-      return;
-    }
-
-    const bucket = ensureModel(model, fast);
-    bucket.input += inp;
-    bucket.output += out;
+    bucket.input += input;
+    bucket.output += output;
     bucket.cacheRead += read;
     bucket.cacheWrite += write;
-  };
+  });
 
   for (const item of items) {
     const fallbackModel = item.model ? bareModel(item.model) : "";
@@ -292,14 +314,6 @@ export function aggregateSessionTokens(items: readonly Item[]): SessionTokenSumm
     if (item.fold?.usage?.length) {
       for (const u of item.fold.usage) ingest(u, fallbackModel);
     }
-  }
-
-  for (const r of reports.values()) {
-    const bucket = ensureModel(r.model, r.fast);
-    bucket.input += r.input;
-    bucket.output += r.output;
-    bucket.cacheRead += r.cacheRead;
-    bucket.cacheWrite += r.cacheWrite;
   }
 
   const modelRows: (SessionModelUsage & { order: number })[] = [];
@@ -584,12 +598,12 @@ export function compactActionSupport(
   session: Session | undefined,
   opts: { assistant?: boolean; hubSupportsAssistantCompact?: boolean; hasSendCompact?: boolean; blocked?: boolean; routed?: boolean },
 ): CompactSupport {
-  if (!session || session.deleted || session.archived) {
+  if (!session || session.unlisted || session.deleted || session.archived) {
     return { supported: false, mode: null, running: false, disabled: false, disabledReason: null };
   }
   const isAssistant = Boolean(opts.assistant || session.assistant);
   const supported = isAssistant
-    ? Boolean(opts.hubSupportsAssistantCompact)
+    ? Boolean(opts.hubSupportsAssistantCompact && sessionCan(session, "send"))
     : Boolean(!session.source_kind && sessionCan(session, "send") && opts.hasSendCompact);
   if (!supported) {
     return { supported: false, mode: null, running: false, disabled: false, disabledReason: null };

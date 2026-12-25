@@ -267,8 +267,8 @@ class Report:
         self.files += 1
         kind = "before_first_message"
         conv = os.path.splitext(os.path.basename(path))[0]
-        # message id -> usage counted so far and whether the response began in the window; Claude Code writes one
-        # line per content block. Lines before --since still keep this state and the round kind, but count nothing.
+        # Each Claude response keeps its cumulative usage and original report row. A missing row
+        # marks a response that began before --since, even if later blocks fall inside the window.
         seen = {}
         with open(path, encoding="utf-8-sig", errors="replace") as f:
             for line_number, line in enumerate(f):
@@ -305,28 +305,27 @@ class Report:
                 if not isinstance(key, str) or not key:
                     uuid = e.get("uuid")
                     key = ("line", uuid if isinstance(uuid, str) and uuid else line_number)
-                prev = seen.get(key)
-                target = self.sidechain if e.get("isSidechain") else self.kinds[kind]
-                if prev is None:
-                    seen[key] = dict(counts, counted=counted)
+                if key not in seen:
+                    target = self.sidechain if e.get("isSidechain") else self.kinds[kind]
+                    seen[key] = (counts, target if counted else None)
                     if not counted:
                         continue
                     target["model_calls"] += 1
                     for k, value in counts.items():
                         target[k] += value
-                        if not e.get("isSidechain"):
+                        if target is not self.sidechain:
                             self.conversations[conv][k] += value
                     continue
-                # A later line of the same response: count only what grew (output tokens stream in), and only for a
-                # response that began in the window.
+                # Another round may have started since the first block of this response.
+                prev, target = seen[key]
+                if target is None:
+                    continue
                 for k, value in counts.items():
                     grown = value - prev[k]
                     if grown > 0:
-                        prev[k] += grown
-                        if not prev["counted"]:
-                            continue
+                        prev[k] = value
                         target[k] += grown
-                        if not e.get("isSidechain"):
+                        if target is not self.sidechain:
                             self.conversations[conv][k] += grown
 
     def add_codex_file(self, path):

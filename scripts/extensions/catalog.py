@@ -65,6 +65,96 @@ def version_key(version):
     return tuple(int(p) for p in core.split(".")), not dash, identifiers
 
 
+def next_patch_version(version):
+    """The next core patch after a published version.
+
+    The repository manifest is the minimum desired version, so an automatic release never reuses a
+    prerelease identifier: `1.2.3` (and `1.2.3-rc.1`) becomes `1.2.4`. Version ordering still comes
+    from version_key/valid_version above, never from a second parser.
+    """
+    if not valid_version(version):
+        raise ValueError(f"version {version!r} is not MAJOR.MINOR.PATCH")
+    major, minor, patch = (int(part) for part in version.split("-", 1)[0].split("."))
+    return f"{major}.{minor}.{patch + 1}"
+
+
+def manifest_core(manifest):
+    """Manifest content covered by source_inventory_hash, without the monotonic version field.
+
+    The version is a minimum desired version: an automatic patch may publish a higher market version
+    while the tracked manifest stays at its current value, so version differences alone are not a
+    content change.
+    """
+    return {key: value for key, value in manifest.items() if key != "version"}
+
+
+def metadata_changed(owned, previous):
+    """Source-only entry fields (tags/icon/replaces) that update the catalog without a new archive."""
+    return (owned.get("tags", []) != previous.get("tags", [])
+            or owned.get("replaces", "") != previous.get("replaces", "")
+            or owned.get("icon", "") != previous.get("icon", ""))
+
+
+def resolve_release(owned, previous, tree_changed):
+    """Deterministically resolve the target release for one source entry.
+
+    `tree_changed` is None when git history is unavailable (caller degrades to manifest comparison),
+    True/False for whether publishable files changed since the last published source commit.
+
+    Returns `(kind, target_manifest)` where kind is one of "new", "manual", "patch" or "metadata",
+    or None when the extension is unchanged and the catalog entry must be left as published.
+    """
+    source = owned["manifest"]
+    source_version = source.get("version")
+    if not valid_version(source_version):
+        raise ValueError(f"version {source_version!r} is not MAJOR.MINOR.PATCH")
+    if previous is None:
+        return "new", dict(source)
+    current = current_release(previous)
+    published = current["manifest"]["version"]
+    if not valid_version(published):
+        raise ValueError(f"published version {published!r} is not MAJOR.MINOR.PATCH")
+    if version_key(source_version) > version_key(published):
+        # A manual minor/major (or any explicitly higher) version wins.
+        return "manual", dict(source)
+    core_changed = canonical_json(manifest_core(source)) != canonical_json(manifest_core(current["manifest"]))
+    # The manifest file itself is excluded from tree_changed by the caller: its content is compared
+    # above and tags/icon/replaces are source-only metadata handled separately.
+    content_changed = core_changed or bool(tree_changed)
+    forced_metadata = len(previous.get("releases", ())) > 1
+    if not content_changed and not metadata_changed(owned, previous) and not forced_metadata:
+        return None
+    if content_changed:
+        target_version = next_patch_version(published)
+        return "patch", dict(source, version=target_version)
+    # Tags/icon/replaces (or release-history pruning) reuse the immutable archive at its published version.
+    return "metadata", dict(source, version=published)
+
+
+def expected_catalog_inventory(inventory, prior, changed_ids):
+    """The complete source-owned inventory a catalog must carry after deterministic resolution.
+
+    `changed_ids` is None when git history is unavailable; an unchanged extension keeps its signed
+    prior inventory (including an automatically bumped version not yet reflected in the source file).
+    """
+    result = []
+    for owned in inventory:
+        extension_id = owned["manifest"]["id"]
+        previous = prior.get(extension_id)
+        tree_changed = None if changed_ids is None else extension_id in changed_ids
+        resolved = resolve_release(owned, previous, tree_changed)
+        if resolved is None:
+            if previous is None:
+                raise ValueError(f"{extension_id}: resolved unchanged without a prior entry")
+            result.append(entry_inventory(previous))
+            continue
+        _, target_manifest = resolved
+        entry = dict(owned)
+        entry["manifest"] = target_manifest
+        result.append(entry_inventory(entry))
+    return sorted(result, key=lambda item: item["manifest"]["id"])
+
+
 def persona_floor(manifest):
     """Read the effective Hub build floor in the Hub's >=N / <N range syntax."""
     engines = manifest.get("engines", {})

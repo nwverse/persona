@@ -222,6 +222,26 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(s["sidechain"]["cache_creation_input_tokens"], 50)
         self.assertEqual(s["total"]["model_calls"], 3)
 
+    def test_streamed_usage_stays_with_the_round_that_started_the_call(self):
+        notice = user(rendered("assistant/testdata/prompts/push_delivery_failed.en.golden"))
+        start = reply("m1", cache_read=40, output=5)
+        final = reply("m1", cache_read=100, output=20)
+        lines = [user("hello"), start, notice, final, final]
+        s = self.run_lines(lines)
+        self.assertEqual(s, self.run_lines([user("hello"), final, notice]))
+        self.assertEqual(s["by_kind"]["owner"]["output_tokens_share"], 1)
+        self.assertEqual(s["by_kind"]["notice"]["cache_read_input_tokens"], 0)
+
+        rows = self.run_lines(lines + [reply("m2", output=7)])["by_kind"]
+        self.assertEqual((rows["notice"]["model_calls"], rows["notice"]["output_tokens"]), (1, 7))
+
+    def test_streamed_sidechain_growth_stays_out_of_main_totals(self):
+        s = self.run_lines([user("hello"), reply("s1", output=3, isSidechain=True),
+                            user(source("followup") + "continue"), reply("s1", output=12)])
+        self.assertEqual((s["sidechain"]["model_calls"], s["sidechain"]["output_tokens"]), (1, 12))
+        self.assertEqual((s["total"]["model_calls"], s["total"]["output_tokens"]), (0, 0))
+        self.assertEqual(s["conversations"], 0)
+
     def test_since_keeps_the_round_and_responses_that_span_it(self):
         def at(entry, ts):
             return {**entry, "timestamp": ts}
