@@ -210,10 +210,10 @@ func (cp *dailyCheckpoint) readStage1Snapshot(promptVersion, ruleset string) (*d
 		return nil, os.ErrNotExist
 	}
 	path := snapshotPath(cp.dir)
-	if di, err := os.Stat(cp.dir); err != nil {
+	if di, err := os.Lstat(cp.dir); err != nil {
 		return nil, err
 	} else if !di.IsDir() {
-		return nil, fmt.Errorf("checkpoint directory is not a directory")
+		return nil, fmt.Errorf("checkpoint directory is not a real directory")
 	} else if di.Mode().Perm() != 0o700 {
 		if err := os.Chmod(cp.dir, 0o700); err != nil {
 			return nil, fmt.Errorf("checkpoint directory permissions cannot be tightened")
@@ -236,6 +236,13 @@ func (cp *dailyCheckpoint) readStage1Snapshot(promptVersion, ruleset string) (*d
 		return nil, err
 	}
 	defer f.Close()
+	openedInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !openedInfo.Mode().IsRegular() || openedInfo.Mode().Perm() != 0o600 || !os.SameFile(fi, openedInfo) {
+		return nil, fmt.Errorf("snapshot changed while it was being opened")
+	}
 	gz, err := gzip.NewReader(f)
 	if err != nil {
 		return nil, err
@@ -422,19 +429,9 @@ type dailyResumeRecheck struct {
 // returned units and preserve the original ordering.
 func (c *Curator) recheckFrozenDailyAdmission(day string, units []Unit, decisions []triage.Decision, cfg triage.Config) ([]Unit, []triage.Decision, dailyResumeRecheck) {
 	var rep dailyResumeRecheck
-	forgotten := map[string]uint64{}
-	if c != nil && c.St != nil && c.St.S != nil {
-		for src, epoch := range c.St.S.ForgottenSources {
-			forgotten[src] = epoch
-		}
-	}
-	if c != nil {
-		for src, epoch := range c.forgottenEpoch {
-			if _, ok := forgotten[src]; !ok {
-				forgotten[src] = epoch
-			}
-		}
-	}
+	// effectiveForgottenSourcesLocked takes forgetMu itself; reading the
+	// in-memory epoch map directly here would race a concurrent forget batch.
+	forgotten := c.effectiveForgottenSourcesLocked()
 	keptUnits := make([]Unit, 0, len(units))
 	keptDecisions := make([]triage.Decision, 0, len(decisions))
 	var droppedRefs []string
@@ -509,7 +506,7 @@ func frozenUnitForgotten(ref string, forgotten map[string]uint64) bool {
 		if src == "" {
 			continue
 		}
-		if src == ref || src == id || strings.HasPrefix(id, src+"-") {
+		if src == ref || src == id || strings.EqualFold(u.Meta.Source, src) || strings.HasPrefix(id, src+"-") {
 			return true
 		}
 	}
@@ -595,7 +592,7 @@ const miB = 1 << 20
 
 // readerContainsAny reports whether any needle occurs in r. It keeps only the
 // small overlap needed to match across read boundaries.
-func readerContainsAny(r io.Reader, needles [][]byte) (bool, error) {
+func readerContainsAny(r io.Reader, needles [][]byte, maxBytes int64) (bool, error) {
 	maxNeedle := 0
 	for _, n := range needles {
 		if len(n) > maxNeedle {
@@ -607,9 +604,14 @@ func readerContainsAny(r io.Reader, needles [][]byte) (bool, error) {
 	}
 	carry := make([]byte, 0, maxNeedle-1)
 	buf := make([]byte, 32*1024)
+	var total int64
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
+			total += int64(n)
+			if maxBytes > 0 && total > maxBytes {
+				return false, fmt.Errorf("snapshot scan exceeds the byte limit")
+			}
 			chunk := make([]byte, 0, len(carry)+n)
 			chunk = append(chunk, carry...)
 			chunk = append(chunk, buf[:n]...)

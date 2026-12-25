@@ -108,6 +108,9 @@ const (
 	dailySignalsStaged  = "signals-staged"
 	dailyStage4aFrame   = "stage4a-frame.json"
 	dailyCheckpointPref = "daily-"
+	dailyCacheTagFile   = "CACHEDIR.TAG"
+	dailyCacheTagBody   = "Signature: 8a477f597d28d172789f06886806bc55\n" +
+		"# This directory is a disposable daily-pass cache and can be excluded from backups.\n"
 )
 
 // dailyStageFiles maps a recording stage to the append-only file its replies go to. Stage 1 keeps its replies in
@@ -332,6 +335,26 @@ func DailyCheckpointDir(dataDir, day string) string {
 	return filepath.Join(dataDir, DailyCheckpointRoot, dailyCheckpointPref+day)
 }
 
+// ensureDailyCheckpointCacheTag marks the checkpoint root as a cache for
+// backup tools that implement the CACHEDIR.TAG convention. It never follows a
+// symlink and is best-effort: checkpointing still works without the marker.
+func ensureDailyCheckpointCacheTag(root string) {
+	path := filepath.Join(root, dailyCacheTagFile)
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode().IsRegular() {
+			return
+		}
+		return // do not follow or replace an untrusted non-regular entry
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(dailyCacheTagBody)
+	_ = f.Sync()
+	_ = f.Close()
+}
+
 // openDailyCheckpoint opens day's checkpoint, resuming one left by an earlier pass with the same prompt, ruleset and
 // force flag, or starting a new one (a stale or unreadable directory is removed first). A directory that cannot be
 // created returns an error; the caller then runs without a checkpoint, as before.
@@ -380,6 +403,7 @@ func openDailyCheckpoint(dataDir, day string, forced bool, now func() time.Time,
 		return nil, err
 	}
 	_ = os.Chmod(cp.dir, 0o700)
+	ensureDailyCheckpointCacheTag(filepath.Dir(cp.dir))
 	if cp.resumed {
 		cp.meta.Resumes++
 		cp.meta.GracefulStop = false
@@ -663,6 +687,9 @@ func (cp *dailyCheckpoint) begin(stage string) {
 	defer cp.mu.Unlock()
 	cp.stage = stage
 	cp.meta.Stage = stage
+	if stage == DailyStageS2 || stage == DailyStageS2Replay {
+		cp.meta.ReplayedUnits = 0
+	}
 	cp.saveMetaLocked()
 }
 
@@ -722,15 +749,17 @@ func (cp *dailyCheckpoint) progress(done, total int) {
 	}
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
-	if done < cp.meta.Done {
-		done = cp.meta.Done
+	prevDone, prevTotal := cp.meta.Done, cp.meta.Total
+	if done < prevDone {
+		done = prevDone
 	}
-	if total < cp.meta.Total {
-		total = cp.meta.Total
+	if total < prevTotal {
+		total = prevTotal
 	}
 	cp.meta.Done, cp.meta.Total = done, total
 	cp.meta.StageDone, cp.meta.StageTotal = done, total
-	if time.Since(cp.lastMeta) >= dailyMetaThrottle || done == total {
+	firstAtEnd := done == total && (done != prevDone || total != prevTotal)
+	if time.Since(cp.lastMeta) >= dailyMetaThrottle || firstAtEnd {
 		cp.saveMetaLocked()
 	}
 }
@@ -767,6 +796,7 @@ func (cp *dailyCheckpoint) beginS2Replay() {
 	cp.mu.Lock()
 	cp.stage = DailyStageS2Replay
 	cp.meta.Stage = DailyStageS2Replay
+	cp.meta.ReplayedUnits = 0
 	cp.saveMetaLocked()
 	cp.mu.Unlock()
 }
@@ -1548,21 +1578,37 @@ func dirContainsAny(dir string, needles [][]byte) (bool, error) {
 		if err != nil || hit || d.IsDir() {
 			return err
 		}
+		if d.Name() == dailyStage1SnapshotFile && !d.Type().IsRegular() {
+			// Never follow a symlink or another non-regular snapshot entry. An
+			// unauthentic snapshot is treated as containing the forgotten source so
+			// the whole uncommitted checkpoint is removed.
+			hit = true
+			return filepath.SkipAll
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
 		if d.Name() == dailyStage1SnapshotFile {
 			f, oerr := os.Open(path)
 			if oerr != nil {
-				return errors.New("frozen stage-1 snapshot could not be opened")
+				hit = true // fail closed: an unreadable snapshot must not preserve the source
+				return filepath.SkipAll
 			}
 			gz, gerr := gzip.NewReader(f)
 			if gerr != nil {
 				_ = f.Close()
-				return errors.New("frozen stage-1 snapshot could not be decompressed")
+				hit = true
+				return filepath.SkipAll
 			}
-			found, rerr := readerContainsAny(gz, needles)
+			found, rerr := readerContainsAny(gz, needles, maxDailyStage1SnapshotBytes)
 			_ = gz.Close()
 			_ = f.Close()
 			if rerr != nil {
-				return errors.New("frozen stage-1 snapshot could not be scanned")
+				// Corrupt/truncated gzip, a checksum failure or an over-limit
+				// decompression is unverifiable: clean the checkpoint rather than
+				// skipping the forget pass.
+				hit = true
+				return filepath.SkipAll
 			}
 			if found {
 				hit = true

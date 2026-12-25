@@ -1287,6 +1287,11 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	})
 	if dailyAtChanged || (wasPaused && !cfg.PauseBackground) {
 		clear(a.dailyBackoff)
+		// A manual pause can stop an older unfinished day after midnight. Its
+		// process-local attempt marker must not survive the resume.
+		a.mu.Lock()
+		a.tried = slices.DeleteFunc(a.tried, isDailyTriedKey)
+		a.mu.Unlock()
 	}
 	// Model route hot-apply: rebuild an immutable *model.Route sharing persistent routeStats and
 	// swap it atomically via routeRef so in-flight calls finish on their snapshotted route while
@@ -1708,10 +1713,12 @@ func (a *app) tick(ctx context.Context) {
 		dailyDays = append(dailyDays, day)
 	}
 	slices.Sort(dailyDays)
+	forcedDays := a.forcedDailyReruns()
 	for _, day := range dailyDays {
-		// The queue is strictly oldest first. If its head is not runnable yet,
-		// do not overtake it with a newer day; the next tick retries the head.
-		if day != yesterday && a.attempted(day) {
+		// Only an explicit forced reread keeps the old one-attempt-per-process
+		// guard. Durable unfinished and pressure-owed formal days are rate-limited
+		// by backoff/pressure below, not permanently blocked by a.tried.
+		if day != yesterday && forcedDays[day] && a.attempted(day) {
 			return
 		}
 		if a.dailyInBackoff(day, nowFn()) {
@@ -2126,6 +2133,27 @@ func (a *app) attempted(day string) bool {
 	return slices.Contains(a.tried, day)
 }
 
+// isDailyTriedKey reports whether k is a bare day key used by a daily attempt;
+// other kinds use a "kind@period" prefix.
+func isDailyTriedKey(k string) bool {
+	_, err := time.Parse("2006-01-02", k)
+	return err == nil
+}
+
+// forcedDailyReruns returns the days explicitly queued for a forced reread.
+func (a *app) forcedDailyReruns() map[string]bool {
+	out := map[string]bool{}
+	if a == nil || a.c == nil || a.c.St == nil {
+		return out
+	}
+	a.withStateNonBlocking(func(s *store.State) {
+		for _, day := range s.ForceReruns {
+			out[day] = true
+		}
+	})
+	return out
+}
+
 func (a *app) ran(kind, period string) bool {
 	done := false
 	a.withStateNonBlocking(func(s *store.State) {
@@ -2228,8 +2256,10 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 		loc = time.UTC
 	}
 	yesterday := nowFn().In(loc).AddDate(0, 0, -1).Format("2006-01-02")
-	scheduledDaily := kind == "daily" && period == yesterday && !a.ran("daily", period)
-	rerun := kind == "backfill" || kind == "synth" || kind == "daily" && period != yesterday
+	forced := a.forcedDailyReruns()[period]
+	unfinished := slices.Contains(a.pendingUnfinishedDailyDays(nowFn()), period) || slices.Contains(a.owedDays(), period)
+	scheduledDaily := kind == "daily" && !a.ran("daily", period) && !forced && (period == yesterday || unfinished)
+	rerun := kind == "backfill" || kind == "synth" || kind == "daily" && !scheduledDaily
 	if rerun {
 		runCtx = model.WithPriority(model.WithClass(runCtx, model.ClassRerun), model.PriorityLow)
 	}
@@ -2302,9 +2332,11 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 		rawErr := err
 		a.finishRun(func() {
 			a.lastErr = ""
-			if errors.Is(rawErr, context.Canceled) {
-				// A pass stopped by a drain was not a try: once the drain is over the tick starts it again, from its
-				// checkpoint, without waiting for the next start of the process.
+			if errors.Is(rawErr, context.Canceled) || errors.Is(rawErr, curate.ErrBackgroundPaused) ||
+				errors.Is(rawErr, model.ErrPaused) || errors.Is(rawErr, pressure.ErrSuspended) {
+				// A drain, a user pause, a model hold or host pressure did not consume
+				// this day's attempt. This matters after midnight too: an older unfinished
+				// formal day must not remain permanently blocked by its process-local key.
 				key := triedKey(kind, period)
 				a.tried = slices.DeleteFunc(a.tried, func(k string) bool { return k == key })
 			}
