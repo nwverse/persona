@@ -10,10 +10,7 @@ import persona.core.contracts.api.AssistantSpace
  */
 internal object HealthEntry {
     /** The health chats to list, newest first (`updated_at`; ties by session id), archived ones and side chats left out. */
-    fun history(conversations: List<Session>): List<Session> = conversations
-        .filter { !it.archived && !it.isSideChat }
-        .distinctBy { it.key }
-        .sortedWith(compareByDescending<Session> { it.updated }.thenBy { it.sessionId })
+    fun history(conversations: List<Session>): List<Session> = SpaceHistory.conversations(conversations)
 
     /**
      * New chat's blank page, opened on [from]: the health space's when New was tapped on a health chat or on the health

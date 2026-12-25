@@ -18,6 +18,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -112,7 +114,15 @@ fun SettingsPane(
             )
         }
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+    val liveHubId = (state.workspaceMode as? WorkspaceMode.Live)?.hubId
+    var acknowledgedFailure by rememberSaveable(liveHubId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(state.pairingStatus) {
+        if (state.pairingStatus !is PairingStatus.Failed) {
+            acknowledgedFailure = null
+        }
+    }
+
+    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
             Crossfade(
                 targetState = state.settingsSection,
                 animationSpec = tween(durationMillis = 180),
@@ -135,6 +145,8 @@ fun SettingsPane(
                         onExitDemo = onExitDemo,
                         sshTunnel = sshTunnel,
                         sshActions = sshActions,
+                        acknowledgedFailure = acknowledgedFailure,
+                        onAcknowledgeFailure = { acknowledgedFailure = it },
                         deskPresetsActions = deskPresetsActions,
                         serverSettingsActions = serverSettingsActions,
                     )
@@ -181,12 +193,24 @@ private fun ConnectionSettingsCard(
     sshActions: SshTunnelActions?,
     deskPresetsActions: DeskPresetsActions? = null,
     serverSettingsActions: ServerSettingsActions? = null,
+    acknowledgedFailure: String? = null,
+    onAcknowledgeFailure: (String?) -> Unit = {},
 ) {
     val context = LocalContext.current
     val palette = LocalSpatialPalette.current
     val live = state.workspaceMode as? WorkspaceMode.Live
     val livePresentation = live?.connectionState?.spatialPresentation()
     var changeConnection by rememberSaveable(live?.hubId) { mutableStateOf(false) }
+    var prevChangeConnection by remember(live?.hubId) { mutableStateOf(false) }
+    LaunchedEffect(state.pairingStatus, changeConnection, acknowledgedFailure) {
+        val failed = state.pairingStatus as? PairingStatus.Failed
+        if (prevChangeConnection && !changeConnection && failed != null) {
+            onAcknowledgeFailure(failed.message)
+        } else if (failed != null && failed.message != acknowledgedFailure && state.pendingPairLinkConfirmation == null) {
+            changeConnection = true
+        }
+        prevChangeConnection = changeConnection
+    }
     val showPairing = live == null || changeConnection || state.pendingPairLinkConfirmation != null
     LazyColumn(
         modifier = Modifier
@@ -205,7 +229,13 @@ private fun ConnectionSettingsCard(
                     verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
                 ) {
                     Text(
-                        text = stringResource(R.string.spacepro_settings_replace_hub_title),
+                        text = stringResource(
+                            when {
+                                state.pendingPairLinkResetsRoster -> R.string.spacepro_settings_reset_roster_title
+                                state.pendingPairLinkRetriesSave -> R.string.spacepro_settings_retry_save_title
+                                else -> R.string.spacepro_settings_replace_hub_title
+                            },
+                        ),
                         style = spatialBodyStyle(),
                         color = PicoTheme.colorScheme.labelPrimary,
                     )
@@ -237,7 +267,17 @@ private fun ConnectionSettingsCard(
                                 contentColor = palette.dangerAccent,
                             ),
                         ) {
-                            Text(text = stringResource(R.string.spacepro_settings_replace_hub_confirm), style = spatialBodyStyle(), maxLines = 1)
+                            Text(
+                                text = stringResource(
+                                    when {
+                                        state.pendingPairLinkResetsRoster -> R.string.spacepro_settings_reset_roster_confirm
+                                        state.pendingPairLinkRetriesSave -> R.string.spacepro_settings_retry_save_confirm
+                                        else -> R.string.spacepro_settings_replace_hub_confirm
+                                    },
+                                ),
+                                style = spatialBodyStyle(),
+                                maxLines = 1,
+                            )
                         }
                     }
                 }

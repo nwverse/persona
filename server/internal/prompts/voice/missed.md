@@ -1,6 +1,8 @@
-{{- /* What the voice model does next when its search found nothing (after the tool's own answer), when it searched past its
+{{- /* What the voice model does next when its search found nothing (after .Result, the tool's own answer), when it searched past its
 one more look (.Skipped: this search was not made), or when it called a tool there is not (.Unsupported) (#38335): one
 more look or one handover, then what came of it. Data: VoiceMissed. */ -}}
+{{- with .Result}}{{.}}
+{{end -}}
 {{- if .Unsupported -}}
 There is no tool {{.Unsupported}} here, so nothing was done. Do not call it again. If the user asked for it and you have not handed it over yet, hand it over once with {{.Hand}}; if you have, wait for its result.
 {{- else if .Skipped -}}
