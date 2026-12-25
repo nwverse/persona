@@ -36,6 +36,40 @@ func StripReservedSendFields(p map[string]any) {
 	}
 }
 
+// ValidateSendControls validates optional client-supplied control fields on a hub send request (`steer`,
+// `migrate_auth_mode`), canonicalizing valid values in place and returning (status, code, i18nKey) on failure.
+// Explicit native sign-in migration (`migrate_auth_mode`) is only permitted for owner full-device sends (#36259).
+func ValidateSendControls(p map[string]any, allowMigrate bool) (status int, code, i18nKey string) {
+	if raw, present := p["steer"]; present {
+		if _, ok := raw.(bool); !ok {
+			return http.StatusBadRequest, "invalid_steer", "hub-send.invalid_steer"
+		}
+	}
+	if raw, present := p["migrate_auth_mode"]; present {
+		if raw == nil {
+			delete(p, "migrate_auth_mode")
+			return 0, "", ""
+		}
+		mode, ok := raw.(string)
+		if !ok {
+			return http.StatusBadRequest, "invalid_migrate_auth_mode", "hub-send.invalid_migrate_auth_mode"
+		}
+		trimmed := strings.ToLower(strings.TrimSpace(mode))
+		if trimmed == "" {
+			delete(p, "migrate_auth_mode")
+			return 0, "", ""
+		}
+		if trimmed != proto.AgyAuthModeOAuth && trimmed != proto.AgyAuthModeGeminiAPIKey {
+			return http.StatusBadRequest, "invalid_migrate_auth_mode", "hub-send.invalid_migrate_auth_mode"
+		}
+		if !allowMigrate {
+			return http.StatusForbidden, "forbidden", "hub-send.migrate_forbidden"
+		}
+		p["migrate_auth_mode"] = trimmed
+	}
+	return 0, "", ""
+}
+
 // KeepableConflictCode reports whether a 409 send refusal should be handed to assistant.keep_undelivered so the
 // owner's message is retained safely rather than dropped on the floor (busy, compacting, or Antigravity sign-in
 // required; #10194, #33481).
