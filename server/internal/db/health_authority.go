@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // Health authority states are the only persisted ownership states. Migration progress and verification details
@@ -24,11 +27,11 @@ const (
 
 var (
 	// ErrHealthAuthorityClosed rejects legacy business writes after freeze or claim.
-	ErrHealthAuthorityClosed = errors.New("health legacy writes are closed by authority")
+	ErrHealthAuthorityClosed = assistantwire.ErrHealthAuthorityClosed
 	// ErrHealthAuthorityConflict reports a stale epoch or an illegal state transition.
 	ErrHealthAuthorityConflict = errors.New("health authority state or epoch conflict")
 	// ErrHealthAuthorityUnavailable fails closed when the singleton or its database guard cannot be verified.
-	ErrHealthAuthorityUnavailable = errors.New("health authority is unavailable")
+	ErrHealthAuthorityUnavailable = assistantwire.ErrHealthAuthorityUnavailable
 )
 
 // HealthAuthorityTarget identifies the exact extension installation and stable RecordStore space.
@@ -211,13 +214,22 @@ func (d *DB) InstallHealthAuthorityGuards(ctx context.Context) error {
 	// waiting for FOR UPDATE before ACCESS EXCLUSIVE trigger DDL would form a lock cycle. The DDL itself serializes
 	// with writes, and Freeze/Claim take the authority lock in their own transactions.
 	for _, table := range healthLegacyTables {
+		if slices.Contains(healthLaterTables, table) {
+			// The names a build gave them before they were kept out of older builds' count. Dropped here, not ahead of
+			// the loop: the tables are locked in the order every build locks them.
+			for _, name := range []string{"health_authority_" + table + "_guard", "health_authority_" + table + "_truncate_guard"} {
+				if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS `+pgx.Identifier{name}.Sanitize()+` ON `+pgx.Identifier{table}.Sanitize()); err != nil {
+					return err
+				}
+			}
+		}
 		name := pgx.Identifier{healthTriggerName(table)}.Sanitize()
 		tableName := pgx.Identifier{table}.Sanitize()
 		if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS `+name+` ON `+tableName); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `CREATE TRIGGER `+name+` BEFORE INSERT OR UPDATE OR DELETE ON `+tableName+
-			` FOR EACH ROW EXECUTE FUNCTION health_authority_write_guard_v2()`); err != nil {
+			` FOR EACH ROW EXECUTE FUNCTION health_authority_write_guard_v3()`); err != nil {
 			return err
 		}
 		truncateName := pgx.Identifier{healthTruncateTriggerName(table)}.Sanitize()
@@ -233,7 +245,7 @@ func (d *DB) InstallHealthAuthorityGuards(ctx context.Context) error {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `CREATE TRIGGER health_authority_settings_guard BEFORE INSERT OR UPDATE OR DELETE ON settings
-		FOR EACH ROW EXECUTE FUNCTION health_authority_write_guard_v2()`); err != nil {
+		FOR EACH ROW EXECUTE FUNCTION health_authority_write_guard_v3()`); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `DROP TRIGGER IF EXISTS health_authority_settings_truncate_guard ON settings`); err != nil {
@@ -258,8 +270,8 @@ func (d *DB) InstallHealthAuthorityGuards(ctx context.Context) error {
 		AND NOT t.tgisinternal`).Scan(&count); err != nil {
 		return err
 	}
-	if count != 2*len(healthLegacyTables)+2 {
-		return fmt.Errorf("%w: installed %d of %d triggers", ErrHealthAuthorityUnavailable, count, 2*len(healthLegacyTables)+2)
+	if want := 2*(len(healthLegacyTables)-len(healthLaterTables)) + 2; count != want {
+		return fmt.Errorf("%w: installed %d of %d triggers", ErrHealthAuthorityUnavailable, count, want)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
@@ -291,8 +303,23 @@ func (d *DB) EnableHealthAuthority(ctx context.Context) error {
 	return d.RequireHealthAuthorityLease()
 }
 
-func healthTriggerName(table string) string { return "health_authority_" + table + "_guard" }
+// healthLaterTables are the guarded tables an already released build does not know. Such a build counts every trigger
+// named health_authority_…_guard when it starts and exits when there are more than its own, so after a way back to it the
+// assistant never came up. The guards of these tables have names it does not count (healthTriggerName). A table added to
+// healthLegacyTables from now on goes here too.
+var healthLaterTables = []string{"health_offline_snapshots"}
+
+func healthTriggerName(table string) string {
+	if slices.Contains(healthLaterTables, table) {
+		return table + "_authority_guard"
+	}
+	return "health_authority_" + table + "_guard"
+}
+
 func healthTruncateTriggerName(table string) string {
+	if slices.Contains(healthLaterTables, table) {
+		return table + "_authority_truncate_guard"
+	}
 	return "health_authority_" + table + "_truncate_guard"
 }
 
@@ -309,6 +336,7 @@ var healthLegacyTables = []string{
 	"health_archive_samples",
 	"health_archive_batches",
 	"health_archive_progress",
+	"health_offline_snapshots",
 }
 
 var healthProtectedSettings = map[string]bool{
@@ -317,6 +345,7 @@ var healthProtectedSettings = map[string]bool{
 	"health.intake.water_reminder": true,
 	"health.intake.water_import":   true,
 	"health.archive":               true,
+	"health.offline_cache":         true,
 	"health.training_chat":         true,
 	"health.main_chat":             true,
 }
@@ -730,11 +759,13 @@ func (d *DB) CheckHealthAuthorityStartup(ctx context.Context) error {
 		WHERE n.nspname = current_schema() AND NOT t.tgisinternal AND t.tgenabled = 'O'
 		AND (
 			((c.relname = ANY($1) OR c.relname = 'settings')
-				AND t.tgname = 'health_authority_' || c.relname || '_guard'
-				AND p.proname = 'health_authority_write_guard_v2'
+				AND t.tgname = CASE WHEN c.relname = ANY($2) THEN c.relname || '_authority_guard'
+					ELSE 'health_authority_' || c.relname || '_guard' END
+				AND p.proname = 'health_authority_write_guard_v3'
 				AND (t.tgtype & 4) <> 0 AND (t.tgtype & 8) <> 0 AND (t.tgtype & 16) <> 0)
 			OR ((c.relname = ANY($1) OR c.relname = 'settings')
-				AND t.tgname = 'health_authority_' || c.relname || '_truncate_guard'
+				AND t.tgname = CASE WHEN c.relname = ANY($2) THEN c.relname || '_authority_truncate_guard'
+					ELSE 'health_authority_' || c.relname || '_truncate_guard' END
 				AND p.proname = 'health_authority_truncate_guard'
 				AND (t.tgtype & 32) <> 0)
 			OR (c.relname = 'health_authority' AND t.tgname = 'health_authority_row_guard'
@@ -742,7 +773,7 @@ func (d *DB) CheckHealthAuthorityStartup(ctx context.Context) error {
 				AND (t.tgtype & 8) <> 0 AND (t.tgtype & 16) <> 0)
 			OR (c.relname = 'health_authority' AND t.tgname = 'health_authority_no_truncate'
 				AND p.proname = 'health_authority_no_truncate' AND (t.tgtype & 32) <> 0)
-		)`, healthLegacyTables).Scan(&count); err != nil {
+		)`, healthLegacyTables, healthLaterTables).Scan(&count); err != nil {
 		return err
 	}
 	if count != 2*len(healthLegacyTables)+4 {

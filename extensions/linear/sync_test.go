@@ -518,7 +518,7 @@ func TestSyncOverMonthsStaysBounded(t *testing.T) {
 	}
 	n := w.count("query SyncIssues")
 	w.mustRun()
-	if got := w.count("query SyncIssues") - n; got != 1 {
+	if got := w.count("query SyncIssues") - n; got != 2 { // new issues, and a page of the settled ones
 		t.Fatalf("%d reads for one pair closed long ago", got)
 	}
 	w.set("todo_1", "done_at", nil)

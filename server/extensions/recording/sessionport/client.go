@@ -119,6 +119,7 @@ type Client struct {
 	token      string
 	callWait   time.Duration
 	http       *http.Client
+	model      *http.Client // http without its limit: a model call has its own (AssignedModel)
 }
 
 var _ Port = (*Client)(nil)
@@ -144,6 +145,7 @@ func NewClient(socketPath, token string, opts ...Option) (*Client, error) {
 		token:      token,
 		callWait:   cfg.callTimeout,
 		http:       &http.Client{Transport: transport, Timeout: cfg.callTimeout},
+		model:      &http.Client{Transport: transport},
 	}, nil
 }
 
@@ -154,6 +156,10 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) call(ctx context.Context, path string, request, response any) error {
+	return c.callOn(ctx, c.http, path, request, response)
+}
+
+func (c *Client) callOn(ctx context.Context, client *http.Client, path string, request, response any) error {
 	var body io.Reader
 	if request != nil {
 		raw, err := json.Marshal(request)
@@ -170,7 +176,7 @@ func (c *Client) call(ctx context.Context, path string, request, response any) e
 	if request != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	res, err := c.http.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return &Error{cause: err}
 	}

@@ -830,6 +830,7 @@ go server/internal/hub/storeguard core
 go server/internal/hub/swarmhttp core
 go server/internal/hub/swarmhttptest core
 go server/internal/hub/taskcaps core
+go server/internal/hub/taskcaps/phonefallback core
 go server/internal/hub/todoids core
 go server/internal/hub/transcripttext core
 go server/internal/hub/uiplacements/usagetest core

@@ -167,6 +167,8 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 			w.str(`"pending_permission_mode":`, *s.PendingPermissionMode, false)
 		}
 		w.boolean(`"permission_change_failed":`, s.PermissionChangeFailed, true)
+		w.boolean(`"updates_paused":`, s.UpdatesPaused, true)
+		w.integer(`"updates_paused_count":`, int64(s.UpdatesPausedCount), true)
 	}
 	if pending := s.PendingSwitchValue(); pending != nil {
 		w.value(`"pending_switch":`, pending)

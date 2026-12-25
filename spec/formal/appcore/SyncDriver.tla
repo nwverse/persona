@@ -12,7 +12,7 @@ Configs     == 1..2
 SeqMax      == 1
 SeqNone     == 2
 SeqToks     == 0..2
-StreamToks  == {"none", "a", "b"}
+StreamToks  == {"none", "empty", "a", "b"}
 
 VARIABLES
   cfg, cursor_present, cursor_stream, cursor_seq,
@@ -262,11 +262,12 @@ FrameHelloBase(stream, seq, resumedFlag) ==
   /\ HasHandle
   /\ LET first == FrameFirst
          base_notice == IF first THEN FALSE ELSE restart_notice
-         hello_resumed == resumedFlag /\ stream /= "none" /\ stream = (IF cursor_present THEN cursor_stream ELSE "")
-         cursor_present_after == IF stream = "none" THEN FALSE ELSE TRUE
-         cursor_stream_after == IF stream = "none" THEN "a" ELSE stream
+         stream_present == stream /= "none" /\ stream /= "empty"
+         hello_resumed == resumedFlag /\ stream_present /\ stream = (IF cursor_present THEN cursor_stream ELSE "")
+         cursor_present_after == IF stream_present THEN TRUE ELSE FALSE
+         cursor_stream_after == IF stream_present THEN stream ELSE "a"
          cursor_seq_after ==
-           IF stream = "none" THEN 0
+           IF ~stream_present THEN 0
            ELSE IF cursor_present /\ stream = cursor_stream THEN
              IF hello_resumed THEN cursor_seq ELSE MaxSeq(cursor_seq, seq)
            ELSE seq

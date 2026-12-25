@@ -12,7 +12,13 @@ src="extensions/$id"
 dist="${PERSONA_PACKAGE_DIST:-dist}"
 case "$dist" in /*) ;; *) dist="$PWD/$dist" ;; esac
 manifest=$(scripts/extensions/manifest.py path "$id")
+# PERSONA_PACKAGE_VERSION overrides the tracked minimum version for a deterministic automatic patch
+# release. It changes only the archived manifest and file names; the source manifest is never edited.
 version=$(scripts/extensions/manifest.py version "$id")
+if [ -n "${PERSONA_PACKAGE_VERSION:-}" ]; then
+  scripts/extensions/manifest.py validate-version "$PERSONA_PACKAGE_VERSION"
+  version="$PERSONA_PACKAGE_VERSION"
+fi
 dist=$(python3 -I - "$src" "$dist" "$version" <<'PY'
 import pathlib, sys
 
@@ -38,7 +44,7 @@ mkdir -p "$out/bin"
 # prefer persona-extension.json, and
 # hubs from before tags (nwverse/persona#2424) refuse a manifest with them. Only persona-extension.json is committed;
 # stop writing persona-plugin.json once the compatibility period ends (docs/reference.md, "Compatibility").
-scripts/extensions/manifest.py packaged "$id" >"$out/persona-extension.json"
+scripts/extensions/manifest.py packaged "$id" "$version" >"$out/persona-extension.json"
 cp "$out/persona-extension.json" "$out/persona-plugin.json"
 build_manifest="$out/persona-extension.json"
 # Package source-owned assets (icons and their licenses) alongside skills, instructions, looks and translations.

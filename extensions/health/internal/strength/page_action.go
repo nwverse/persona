@@ -165,7 +165,7 @@ func (s *Strength) Action(ctx context.Context, req healthapi.PageRequest) (*wire
 			PrimaryMuscles: current.PrimaryMuscles, SecondaryMuscles: current.SecondaryMuscles,
 			Equipment: current.Equipment, WeightRule: current.WeightRule, Setting: current.Setting,
 		}
-		updated, err := s.UpdateExercise(ctx, current.ID, input)
+		updated, err := s.UpdateExercise(ctx, current.ID, func(Exercise) ExerciseInput { return input })
 		if err != nil {
 			return nil, s.actionError(lang, err)
 		}

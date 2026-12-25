@@ -430,3 +430,66 @@ func TestMCPToolsAgentEligibility(t *testing.T) {
 		}
 	})
 }
+
+// The host-managed tool owner may carry the reserved name in its manifest for
+// older managers; every other package, and a non-owned sibling, stays refused.
+func TestMCPToolsHostManagedOwnerMayDeclareReservedName(t *testing.T) {
+	ctx := context.Background()
+	previewPackage := func(t *testing.T, r *Registry, extID, toolID string) error {
+		t.Helper()
+		dir := t.TempDir()
+		writePackage(t, dir, func(m map[string]any) {
+			m["id"] = extID
+			m["contributes"] = map[string]any{"mcp_tools": []any{
+				mcpTool(func(it map[string]any) { it["id"] = toolID }),
+			}}
+		})
+		_, err := r.Preview(ctx, "dir:"+dir, "")
+		return err
+	}
+
+	newRegistry := func(t *testing.T, owner func(string, string) bool) *Registry {
+		t.Helper()
+		r, _, _ := newTestRegistry(t)
+		r.Reserve("mcp_tools", "health_devices_query", "health_intake")
+		r.HostManagedTool = owner
+		return r
+	}
+
+	t.Run("owner declaration accepted", func(t *testing.T) {
+		r := newRegistry(t, func(extensionID, toolID string) bool {
+			return extensionID == "health" && toolID == "health_devices_query"
+		})
+		if err := previewPackage(t, r, "health", "health_devices_query"); err != nil {
+			t.Fatalf("the host-managed owner's legacy manifest declaration must preview: %v", err)
+		}
+	})
+
+	t.Run("same extension without ownership of the name refused", func(t *testing.T) {
+		r := newRegistry(t, func(extensionID, toolID string) bool {
+			return extensionID == "health" && toolID == "health_tell_list"
+		})
+		err := previewPackage(t, r, "health", "health_devices_query")
+		if err == nil || !strings.Contains(err.Error(), `"health_devices_query"`) {
+			t.Fatalf("a name the host seam does not own must stay refused, got: %v", err)
+		}
+	})
+
+	t.Run("owner non-owned sibling refused", func(t *testing.T) {
+		r := newRegistry(t, func(extensionID, toolID string) bool {
+			return extensionID == "health" && toolID == "health_devices_query"
+		})
+		err := previewPackage(t, r, "health", "health_evil")
+		if err == nil || !strings.Contains(err.Error(), `starts like the hub's own tools`) {
+			t.Fatalf("owner must not claim a different family member, got: %v", err)
+		}
+	})
+
+	t.Run("no host callback stays strict", func(t *testing.T) {
+		r := newRegistry(t, nil)
+		err := previewPackage(t, r, "health", "health_devices_query")
+		if err == nil {
+			t.Fatal("without a host owner callback the reserved declaration must be refused")
+		}
+	})
+}

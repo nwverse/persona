@@ -147,6 +147,14 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json \
             -o persona-extensions.json
+      - name: Fetch last published source commit for change detection
+        run: |
+          set -euo pipefail
+          prev_sha=$(python3 -I -c 'import json; w=json.load(open("persona-extensions.json")); print(json.loads(w["payload"]).get("generation", {}).get("source_commit", ""))')
+          if [ -n "$prev_sha" ]; then
+            # Blobless fetch provides the prior tree; diff only needs names and fetches blobs on demand.
+            git fetch --no-tags --filter=blob:none origin "$prev_sha"
+          fi
       - name: Verify extension manifests and layout
         run: |
           python3 -I scripts/extensions/check-layout.py
@@ -164,6 +172,11 @@ jobs:
             --confirm-cutover \
             --mode "$MODE" \
             --output "$RUNNER_TEMP/packages"
+      - name: Report skipped extensions in the job summary
+        if: always()
+        run: |
+          python3 -I scripts/extensions/publish-oci.py report \
+            --plan "$RUNNER_TEMP/packages/plan.json"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -202,6 +215,13 @@ jobs:
         run: |
           curl -fsSL https://raw.githubusercontent.com/nwverse/persona-extensions/main/persona-extensions.json \
             -o persona-extensions.json
+      - name: Fetch last published source commit for plan recomputation
+        run: |
+          set -euo pipefail
+          prev_sha=$(python3 -I -c 'import json; w=json.load(open("persona-extensions.json")); print(json.loads(w["payload"]).get("generation", {}).get("source_commit", ""))')
+          if [ -n "$prev_sha" ]; then
+            git fetch --no-tags --filter=blob:none origin "$prev_sha"
+          fi
       - name: Resolve package plan run id
         id: package-run
         env:
@@ -358,3 +378,11 @@ jobs:
           echo "Direct distribution push failed for a non-ruleset reason:" >&2
           cat "$RUNNER_TEMP/dist-push.log" >&2
           exit "$push_status"
+      # Healthy extensions have already been signed and mirrored above. Only now fail the run so
+      # per-extension build/push failures are visible without blocking the healthy catalog sync.
+      - name: Fail after catalog sync if any extension was skipped
+        if: always()
+        env:
+          PLAN_PATH: ${{ runner.temp }}/package-plan/plan.json
+        run: |
+          python3 -I scripts/extensions/publish-oci.py report --plan "$PLAN_PATH" --fail

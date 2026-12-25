@@ -6,6 +6,9 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setRoute } from "../../lib/feed";
 import type { Session } from "../../lib/types";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
+import { uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope } from "../../lib/ui-placements-wire";
+import { CONVERSATION_CHROME_REGION, CONVERSATION_PROMPT_CACHE_NOTICE } from "./conversation-chrome-placements";
 import { ChatView } from "../shell/chat/ChatView";
 
 const mocks = vi.hoisted(() => ({
@@ -21,9 +24,38 @@ const mocks = vi.hoisted(() => ({
   } as Session,
   features: [] as string[],
   blocked: undefined as { label: string; onClick?: () => void } | undefined,
+  placements: undefined as PublicPlacements | undefined,
   api: vi.fn(),
   apiOp: vi.fn(),
   toast: vi.fn(),
+}));
+
+function pinnedPromptCachePlacements(): PublicPlacements {
+  const region_id = uIPlacementRegionID(CONVERSATION_CHROME_REGION);
+  const baselineEntries = [
+    { id: uIPlacementID(CONVERSATION_PROMPT_CACHE_NOTICE), visibility: "hidden" as const, binding: { hosts: ["web" as const] } },
+  ];
+  const pinnedEntries = [{ id: uIPlacementID(CONVERSATION_PROMPT_CACHE_NOTICE), visibility: "pinned" as const }];
+  return {
+    layout: {
+      owner: { kind: "hub_public", hub_scope: "test-hub", manager_id: uIPlacementManagerID("assistant") },
+      revision: uIPlacementRevision("rev-pin-prompt-cache"),
+      baseline: [{ scope: uIPlacementScope("global"), region_id, entries: baselineEntries }],
+      overrides: [
+        { scope: uIPlacementScope("web:regular"), region_id, entries: pinnedEntries },
+        { scope: uIPlacementScope("web:compact"), region_id, entries: pinnedEntries },
+      ],
+    },
+    recommendation: {
+      digest: "digest-pin-prompt-cache",
+      baseline: [{ scope: uIPlacementScope("global"), region_id, entries: baselineEntries }],
+    },
+  };
+}
+
+vi.mock("../../lib/ui-placements-client", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/ui-placements-client")>(),
+  usePublicUIPlacements: () => mocks.placements,
 }));
 
 vi.mock("../shell/chat/Composer", async (importOriginal) => ({
@@ -99,6 +131,7 @@ beforeEach(() => {
   root = createRoot(host);
   mocks.blocked = undefined;
   mocks.features = [];
+  mocks.placements = undefined;
   mocks.session = {
     machine_id: "hub",
     session_id: "c1",
@@ -145,7 +178,19 @@ async function settle() {
 }
 
 describe("ChatView expired prompt cache line", () => {
-  it("shows over an idle Agent's composer in place of the context restart notice", async () => {
+  it("stays hidden by default when core/conversation.prompt-cache-notice is unadopted or hidden", async () => {
+    mocks.session = { ...mocks.session, prompt_cache: expired(), context_restart_recommended: true };
+    await act(async () => {
+      root.render(<ChatView mid="hub" sid="c1" />);
+    });
+    await settle();
+    expect(host.querySelector("[data-prompt-cache-notice]")).toBeNull();
+    // With prompt-cache-notice hidden by placement, the existing context restart fallback remains available.
+    expect(host.querySelector("[data-context-restart-notice]")).not.toBeNull();
+  });
+
+  it("shows over an idle Agent's composer in place of the context restart notice when explicitly pinned", async () => {
+    mocks.placements = pinnedPromptCachePlacements();
     mocks.session = { ...mocks.session, prompt_cache: expired(), context_restart_recommended: true };
     await act(async () => {
       root.render(<ChatView mid="hub" sid="c1" />);
@@ -154,7 +199,8 @@ describe("ChatView expired prompt cache line", () => {
     expect(host.querySelector("[data-context-restart-notice]")).toBeNull();
   });
 
-  it("turns up when the cache expires while the chat is open", async () => {
+  it("turns up when the cache expires while the chat is open and placement is pinned", async () => {
+    mocks.placements = pinnedPromptCachePlacements();
     // A busy renderer may need longer than the cache lifetime just to mount.
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     try {
@@ -170,7 +216,8 @@ describe("ChatView expired prompt cache line", () => {
     await waitForSelector("[data-prompt-cache-notice]", host);
   });
 
-  it("stays away while the Agent works and when the row has no prompt cache", async () => {
+  it("stays away while the Agent works and when the row has no prompt cache even when pinned", async () => {
+    mocks.placements = pinnedPromptCachePlacements();
     mocks.session = { ...mocks.session, status: "working", state: "working", prompt_cache: expired() };
     await act(async () => {
       root.render(<ChatView mid="hub" sid="c1" />);
@@ -186,7 +233,8 @@ describe("ChatView expired prompt cache line", () => {
     expect(host.querySelector("[data-prompt-cache-notice]")).toBeNull();
   });
 
-  it("is not drawn in the assistant's conversations", async () => {
+  it("is not drawn in the assistant's conversations even when pinned", async () => {
+    mocks.placements = pinnedPromptCachePlacements();
     mocks.session = { ...mocks.session, assistant: true, prompt_cache: expired() };
     await act(async () => {
       root.render(<ChatView mid="hub" sid="c1" assistant />);

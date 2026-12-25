@@ -331,7 +331,7 @@ lane_formal_existing() {
   echo "== AGY turnfsm TLC runs (normal, crash, deadlock)"
   local jar="${TLA_JAR:-${TLA2TOOLS_JAR:-}}"
   if [ -z "$jar" ]; then
-    for candidate in "$ROOT/server/internal/upgrade/spec/build/tla2tools.jar" "/tmp/tla-tools/tla2tools.jar" "$HOME/.cache/tla2tools/1.8.0/tla2tools.jar"; do
+    for candidate in "$ROOT/server/internal/upgrade/spec/build/tla2tools.jar" "/tmp/tla-tools/tla2tools.jar" "$HOME/.cache/tla2tools/1.7.4/tla2tools.jar"; do
       if [ -f "$candidate" ]; then
         jar="$candidate"
         break

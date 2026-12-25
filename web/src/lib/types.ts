@@ -509,6 +509,10 @@ export interface Session {
   turn_error_resets_at?: string;
   /** The CLI continues by itself once the usage limit resets. */
   turn_error_resumes?: boolean;
+  /** Automatic deliveries (supervision, relayed messages, notices, scheduled follow-ups) are paused after a refusal. */
+  updates_paused?: boolean;
+  /** How many automatic updates are waiting while updates_paused is true. */
+  updates_paused_count?: number;
   /** Where it stands in its work (docs/assistant/agent-work.md): set by the hub once it triaged a stopped turn. */
   work?: WorkState;
   pending_interactions?: number;
@@ -605,6 +609,8 @@ export interface Session {
   /** An assistant conversation moved out of the list (docs/assistant/assistant.md "Managing its own conversations"), or
    *  an archived agent (docs/protocol/protocol.md "Agent session archives": only the Archived list has those). */
   archived?: boolean;
+  /** Client-only: hydrated from exact `/info` outside the active list (read-only history, never a list member). */
+  unlisted?: boolean;
   /** Monotonic timestamp when this Agent session's archive state last changed. */
   archive_changed_at?: string;
   /** Provenance of the last archive state change (who/what archived or restored the Agent session). */

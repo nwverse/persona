@@ -190,7 +190,7 @@
     },
     {
       "id": "M8_resumed_without_cursor",
-      "old": "         hello_resumed == resumedFlag /\\ stream /= \"none\" /\\ stream = (IF cursor_present THEN cursor_stream ELSE \"\")",
+      "old": "         hello_resumed == resumedFlag /\\ stream_present /\\ stream = (IF cursor_present THEN cursor_stream ELSE \"\")",
       "new": "         hello_resumed == resumedFlag",
       "target": "I8_ResumedNeedsCursor"
     },
@@ -211,6 +211,12 @@
       "old": "NextBackoff(b) == IF b * 2 > MaxBackoff THEN MaxBackoff ELSE b * 2",
       "new": "NextBackoff(b) == b * 8",
       "target": "I11_BackoffBound"
+    },
+    {
+      "id": "M12_empty_stream_resumes_without_cursor",
+      "old": "         hello_resumed == resumedFlag /\\ stream_present /\\ stream = (IF cursor_present THEN cursor_stream ELSE \"\")",
+      "new": "         hello_resumed == resumedFlag /\\ stream /= \"none\" /\\ (stream /= \"empty\" \\/ ~cursor_present) /\\ (IF stream = \"empty\" THEN \"\" ELSE stream) = (IF cursor_present THEN cursor_stream ELSE \"\")",
+      "target": "I8_ResumedNeedsCursor"
     }
   ],
   "traces": [
@@ -219,6 +225,7 @@
     "traces/connected_resume_and_stale_frames.jsonl",
     "traces/drop_grace_restart_recovery.jsonl",
     "traces/drop_restart_extended.jsonl",
+    "traces/empty_stream_hello_never_resumes.jsonl",
     "traces/ensure_connected_after_failure.jsonl",
     "traces/private_extension_first.jsonl",
     "traces/random_00.jsonl",

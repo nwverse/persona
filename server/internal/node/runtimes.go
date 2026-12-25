@@ -405,6 +405,13 @@ func (h *runtimeConn) supportsResolveCall() bool {
 	return h.ready && h.daemon == "" && h.hello.Caps.ResolveCall
 }
 
+// closes says whether it can close a session.
+func (h *runtimeConn) closes() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.Close
+}
+
 // agent is the agent its sessions run.
 func (h *runtimeConn) agent() string {
 	h.mu.Lock()

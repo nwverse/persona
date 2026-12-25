@@ -160,19 +160,27 @@ enum TaskPlace {
     /// of the row asks again.
     var ownerConfirmed: [Int: String] = [:]
 
-    /// The rows of `preview` the owner confirmed, still on the revision they saw.
+    /// The rows of `preview` the owner confirmed, still on the revision they saw. A row whose revision is empty,
+    /// whitespace-only or omitted on the wire fails closed and is never counted as confirmed.
     func confirmedRows(_ preview: PlanPermissionReview?) -> [Int] {
         guard let preview else { return [] }
         return ownerConfirmed.keys.sorted().filter { i in
-            preview.permissions.indices.contains(i) && preview.permissions[i].ownerConfirmable == true
-                && preview.permissions[i].revision == ownerConfirmed[i]
+            guard let revision = confirmableRevision(preview, i) else { return false }
+            return revision == ownerConfirmed[i]
         }
+    }
+
+    /// `preview`'s row `i` when it is owner-confirmable and carries a non-empty revision, nil otherwise.
+    private func confirmableRevision(_ preview: PlanPermissionReview, _ i: Int) -> String? {
+        guard preview.permissions.indices.contains(i), preview.permissions[i].ownerConfirmable == true else { return nil }
+        return preview.permissions[i].confirmableRevision
     }
 
     /// Starts `plan` with its checked permissions, with the rows the owner confirmed and `also` (one confirmed just now).
     func startChecked(_ plan: TaskPlan, also: [Int] = [], store: TasksStore = .shared) {
         guard let preview else { return }
-        let confirm = Array(Set(confirmedRows(preview) + also)).sorted()
+        let alsoConfirmable = also.filter { confirmableRevision(preview, $0) != nil }
+        let confirm = Array(Set(confirmedRows(preview) + alsoConfirmable)).sorted()
         guard preview.readyCount + confirm.count > 0 else { return }
         let blocked = preview.blockedCount - confirm.count
         let displayed = edits ?? plan.tasks
@@ -438,12 +446,14 @@ struct PlanCard: View {
                                 ultra: offered ? .init(on: ultracode.indices.contains(n) ? ultracode[n] : (task.ultracode == true),
                                                        blocked: Ultracode.blocked(machine: task.machine)) : nil,
                                 onUltra: { picked.ultra[n] = $0 },
-                                ownerConfirm: preview?.reason == "unverified" && preview?.ownerConfirmable == true ? .init(
+                                ownerConfirm: preview?.reason == "unverified" && preview?.ownerConfirmable == true
+                                    && preview?.confirmableRevision != nil ? .init(
                                     confirmed: picked.confirmedRows(activePreview).contains(n),
                                     // the plan's only task: the owner's confirmation starts it at once
                                     confirm: {
+                                        guard let preview, preview.confirmableRevision != nil else { return }
                                         if displayedTasks.count == 1 { picked.startChecked(plan, also: [n]) }
-                                        else if let revision = preview?.revision { picked.ownerConfirmed[n] = revision }
+                                        else { picked.ownerConfirmed[n] = preview.revision }
                                     },
                                     cancel: { picked.ownerConfirmed[n] = nil }) : nil)
                 }
@@ -794,7 +804,8 @@ struct PlanTaskRow: View {
                     .accessibilityIdentifier("plan.task.pipeline.summary")
             }
             if let preview = permission {
-                if let ownerConfirm, preview.reason == "unverified", preview.ownerConfirmable == true, !preview.requested.isEmpty {
+                if let ownerConfirm, preview.reason == "unverified", preview.ownerConfirmable == true,
+                   preview.confirmableRevision != nil, !preview.requested.isEmpty {
                     ownerConfirmView(ownerConfirm, mode: AgentPermissionCopy.modeTitle(preview.requested), machine: machineName)
                 } else if preview.reason == "unverified" {
                     let copy = Self.unverifiedText(preview, machine: machineName)

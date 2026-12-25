@@ -3,7 +3,9 @@ package budget
 import (
 	"errors"
 	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,6 +45,63 @@ func stateWith(lines ...string) *store.State {
 		}
 	}
 	return st
+}
+
+func TestIndependentWritersPreserveBudgetsAndAlerts(t *testing.T) {
+	dir := t.TempDir()
+	daily := func(model string) Budget { return Budget{Span: Daily, Model: model, Limit: 1000} }
+	for _, model := range []string{"active", "obsolete"} {
+		if err := Open(dir).Set(daily(model)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The assistant and the running extension have separate handles to the same files.
+	st := stateWith("2026-11-13 09 active 850")
+	now := nowAt("2026-11-13 09:30")
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, model := range []string{"alpha", "beta", "gamma"} {
+		wg.Go(func() {
+			<-start
+			if err := Open(dir).Set(daily(model)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Go(func() {
+		<-start
+		if deleted, err := Open(dir).DeleteIfPresent(Daily, "obsolete"); err != nil || !deleted {
+			t.Errorf("delete: %t, %v", deleted, err)
+		}
+	})
+	var counts [2]int
+	for i := range counts {
+		wg.Go(func() {
+			<-start
+			notes, err := Open(dir).Alerts(st, now, loc)
+			if err != nil {
+				t.Error(err)
+			}
+			counts[i] = len(notes)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	reopened := Open(dir)
+	got, err := reopened.List()
+	if err != nil || len(got) != 4 {
+		t.Errorf("saved budgets: %+v, %v", got, err)
+	}
+	for _, model := range []string{"active", "alpha", "beta", "gamma"} {
+		if !slices.Contains(got, daily(model)) {
+			t.Errorf("lost budget for %s", model)
+		}
+	}
+	if notes, err := reopened.Alerts(st, now, loc); err != nil || counts[0]+counts[1] != 1 || len(notes) != 0 {
+		t.Errorf("want one alert across both writers and none on reopen, got %v and %+v, %v", counts, notes, err)
+	}
 }
 
 func TestBudgetThresholdsOncePerDay(t *testing.T) {

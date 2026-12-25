@@ -153,8 +153,11 @@ const openService = () => {
 if (!JSON.parse(readFileSync(`${directory}/trajectory.json`, 'utf8')).lazyService) openService()
 const input = createInterface({ input: process.stdin })
 let prompts = 0
+let wakePermissions = 0
 let heldPrompt
 let pendingPermission
+let currentModelId = ''
+let currentThoughtLevel = ''
 input.on('line', (line) => {
   const req = JSON.parse(line)
   appendFileSync(calls, JSON.stringify({ worker: process.pid, ...req }) + '\n')
@@ -204,6 +207,12 @@ input.on('line', (line) => {
     writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
     process.exit(1)
   }
+  if (req.method === 'session/set_model' && Array.isArray(snapshot.failModelsOnce) && snapshot.failModelsOnce[0] === req.params?.modelId) {
+    snapshot.failModelsOnce.shift()
+    writeFileSync(`${directory}/trajectory.json`, JSON.stringify(snapshot))
+    send({ id: req.id, error: { code: -32603, message: `Transient model switch failure: ${req.params.modelId}` } })
+    return
+  }
   if (req.method === 'session/set_model' && Array.isArray(snapshot.rejectModels) && snapshot.rejectModels.includes(req.params?.modelId)) {
     send({ id: req.id, error: { code: -32000, message: `Unknown model ID: ${req.params.modelId}` } })
     return
@@ -215,9 +224,49 @@ input.on('line', (line) => {
     setTimeout(wait, 20)
     return
   }
+  if (req.method === 'session/set_model' && !snapshot.emitConfigUpdateOnModel) {
+    currentModelId = req.params?.modelId || ''
+    send({ id: req.id, result: {} })
+    return
+  }
+  if (req.method === 'session/set_model' && snapshot.emitConfigUpdateOnModel) {
+    const mid = req.params?.modelId || ''
+    currentModelId = mid
+    const derived = mid.endsWith('-low') ? 'low' : mid.endsWith('-high') ? 'high' : ''
+    const eff = derived || (snapshot.stickyThoughtLevel ? currentThoughtLevel : '')
+    const configOptions = [
+      { id: 'model', category: 'model', currentValue: mid },
+      ...(eff ? [{ id: 'thought_level', currentValue: eff }] : []),
+    ]
+    send({
+      method: 'session/update',
+      params: { sessionId: req.params?.sessionId, update: { sessionUpdate: 'config_option_update', configOptions } },
+    })
+    send({ id: req.id, result: { configOptions } })
+    return
+  }
+  if (req.method === 'session/set_mode' && snapshot.emitConfigUpdateOnMode) {
+    const mid = currentModelId || snapshot.resumeDefaults?.model || ''
+    const derived = mid.endsWith('-low') ? 'low' : mid.endsWith('-high') ? 'high' : ''
+    const eff = derived || (snapshot.stickyThoughtLevel ? currentThoughtLevel : '')
+    const configOptions = [
+      { id: 'model', category: 'model', currentValue: mid },
+      ...(eff ? [{ id: 'thought_level', currentValue: eff }] : []),
+      { id: 'mode', category: 'mode', currentValue: req.params?.modeId || 'default' },
+    ]
+    send({
+      method: 'session/update',
+      params: { sessionId: req.params?.sessionId, update: { sessionUpdate: 'config_option_update', configOptions } },
+    })
+    send({ id: req.id, result: { configOptions, currentModeId: req.params?.modeId || 'default' } })
+    return
+  }
   if (req.method === 'session/set_mode' && snapshot.rejectAutoMode && req.params?.modeId === 'auto') {
     send({ id: req.id, error: { code: -32602, message: 'Auto mode is not available' } })
     return
+  }
+  if (req.method === 'session/set_config_option' && req.params?.configId === 'thought_level') {
+    currentThoughtLevel = req.params?.value || ''
   }
   if (req.method === 'session/set_config_option' && snapshot.invalidSessionOnConfigOnce) {
     delete snapshot.invalidSessionOnConfigOnce
@@ -247,6 +296,42 @@ input.on('line', (line) => {
     return
   }
   if (req.method === 'session/resume' || req.method === 'session/load') {
+    if (snapshot.wakeOnResume && !loaded.has(req.params.sessionId)) {
+      const plan = snapshot.wakeOnResumePlan || {}
+      const sessionId = req.params.sessionId
+      const update = (value) => send({ method: 'session/update', params: { sessionId, update: value } })
+      update({ sessionUpdate: 'tool_call', toolCallId: 'wake-tool', name: 'run_command', status: 'in_progress' })
+      if (plan.wakeAskPermission) {
+        const permId = `wake-perm-${++wakePermissions}`
+        pendingPermission = { permId, promptId: null, wakeExport: plan.wakeExport, wakeReply: plan.wakeReply, sessionId }
+        send({
+          id: permId,
+          method: 'session/request_permission',
+          params: {
+            sessionId,
+            toolCall: { toolCallId: 'wake-tool', name: 'run_command', rawInput: { CommandLine: 'echo wake' } },
+            options: [
+              { optionId: 'allow', name: 'Allow', kind: 'allow_once' },
+              { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
+            ],
+          },
+        })
+      } else {
+        if (plan.wakeReply) update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.wakeReply } })
+        if (plan.wakeExport) {
+          const transcript = `${directory}/config/brain/${sessionId}/.system_generated/logs/transcript_full.jsonl`
+          let index = readFileSync(transcript, 'utf8').trim().split('\n').length
+          const now = new Date().toISOString()
+          for (const step of [
+            { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
+            { type: 'GENERIC', content: 'done', status: 'DONE' },
+            { type: 'PLANNER_RESPONSE', content: plan.wakeReply || 'Wake answer.' },
+          ]) {
+            appendFileSync(transcript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
+          }
+        }
+      }
+    }
     if (snapshot.confirmEveryMcp || (snapshot.confirmFirstMcp && !loaded.has(req.params.sessionId))) {
       const args = req.params.mcpServers?.[0]?.args ?? []
       // Stand in for the initial proxy. Later resumes intentionally leave their receipt empty.

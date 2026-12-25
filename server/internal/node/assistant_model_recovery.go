@@ -218,8 +218,10 @@ func (d w122ModelDeps) W122PutLocked(id string, r *proto.ModelRecovery) {
 	d.n.putModelRecoveryLocked(id, r)
 }
 func (d w122ModelDeps) W122Persist(id string) { d.n.persistModelRecovery(id) }
-func (d w122ModelDeps) W122PersistLock()      { d.n.recoveryPersistMu.Lock() }
-func (d w122ModelDeps) W122PersistUnlock()    { d.n.recoveryPersistMu.Unlock() }
+func (d w122ModelDeps) W122PersistLock()      { d.n.assistantState.recoveryPersistMu.Lock() }
+func (d w122ModelDeps) W122PersistUnlock() {
+	d.n.assistantState.recoveryPersistMu.Unlock()
+}
 func (d w122ModelDeps) W122MarkSnapshot(id string) *proto.ModelRecovery {
 	d.n.mu.Lock()
 	defer d.n.mu.Unlock()

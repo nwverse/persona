@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -101,6 +102,20 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	// after the closures, so the policy binds to the live Manager through this forwarder.
 	var healthSpace *healthtell.SpacePolicy
 	opts.HostSpaceBound = healthtell.Bound
+	opts.HostTools = func(extensionID string) []extmgr.HostToolDecl {
+		if extensionID != healthhost.ProviderID {
+			return nil
+		}
+		out := make([]extmgr.HostToolDecl, 0, len(healthhost.DeviceToolNames()))
+		for _, name := range healthhost.DeviceToolNames() {
+			access := "read"
+			if healthhost.DeviceWriteTool(name) {
+				access = "write"
+			}
+			out = append(out, extmgr.HostToolDecl{ID: hostmodule.HostToolID(name), Access: access})
+		}
+		return out
+	}
 	opts.HostSpaceAdmit = func(ctx context.Context, extensionID, toolID string, call exttools.SpaceCall, binding exttools.SpaceBinding) bool {
 		if healthSpace == nil {
 			return false

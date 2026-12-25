@@ -230,7 +230,7 @@ private struct FormulaBaselines: ViewModifier {
     let content: MarkdownContent?
 
     func body(content label: Content) -> some View {
-        let words = folders != nil ? content.map(DrawnWords.of) : nil
+        let words = folders != nil ? content.map { DrawnWords.of($0) } : nil
         let icons = words.map { InlineFileIcons.icons(in: $0, folders: folders ?? []) } ?? [:]
         if formulas || !icons.isEmpty { // one renderer for both: another would draw the block anew, its formulas gone for a moment
             label.textRenderer(InlineFileIconRenderer(icons: icons, words: words ?? DrawnWords(text: "", links: []), formulas: formulas))

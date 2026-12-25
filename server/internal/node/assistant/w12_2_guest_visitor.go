@@ -39,6 +39,8 @@ type W122GuestProcessDeps interface {
 	ClaudeSessionForPID(pid int) (string, bool)
 	PaneCallersForPID(pid int) []string
 	HasKnownPanes(pid int) bool
+	// SessionOfProcess is the session that process pid alone runs, and its runtime's process.
+	SessionOfProcess(pid int) (session string, runtime int)
 	MatchingVisitorAgent(line []int) string
 
 	RuntimeConnPID(h any) int
@@ -144,7 +146,10 @@ func W122GuestVisitorIn(d W122GuestProcessDeps, line []int, from, self int) (ses
 // W122GuestVisitorAbove is W122GuestVisitorIn by the sessions known to run in line.
 func W122GuestVisitorAbove(d W122GuestProcessDeps, line []int, self int) (session string, unsure []string) {
 	at, live := d.VisitorsNow()
-	if !live {
+	if !live && !slices.ContainsFunc(line, func(pid int) bool {
+		id, _ := d.SessionOfProcess(pid)
+		return d.IsVisitorSession(id)
+	}) {
 		return "", nil
 	}
 	if d.TerminalsStarted() {
@@ -169,6 +174,15 @@ func W122GuestVisitorAbove(d W122GuestProcessDeps, line []int, self int) (sessio
 	}
 	if id := d.MatchingVisitorAgent(line); id != "" {
 		return id, nil
+	}
+	for i := len(line) - 1; i >= 0; i-- { // from the outside: a runtime inside a visitor's session does not say whose a process is
+		id, runtime := d.SessionOfProcess(line[i])
+		if in, unsure := at.Of(line[slices.Index(line, runtime)+1:]); id == "" || in != "" || len(unsure) > 0 {
+			continue
+		} else if d.IsVisitorSession(id) {
+			return id, nil
+		}
+		delete(at, runtime) // the owner's: what else that runtime runs is not asking
 	}
 	return at.Of(line)
 }

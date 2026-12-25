@@ -12,8 +12,8 @@ Rust tests. It reuses the shared L1 harness in `spec/formal/harness/` directly
 any harness code. The JSONL traces are emitted by real calls to the production
 `SyncDriver` API and checked against the TLC transition graph.
 
-- Checker: TLC `tla2tools.jar` **v1.8.0** (official release), SHA-256
-  `146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89` on
+- Checker: TLC `tla2tools.jar` **v1.7.4** (official release), SHA-256
+  `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88` on
   OpenJDK 21.0.13.1 (tested on an Apple M1 Max).
 - Lane: local opt-in only, invoked by
   `bash scripts/ci/verify_formal_appcore.sh`. It is not wired into any hosted
@@ -41,7 +41,7 @@ any harness code. The JSONL traces are emitted by real calls to the production
 - `cfg/ablate_suspend.cfg` — ablation `StrictSuspend = FALSE`; TLC must violate
   `AllSafe`.
 - `cfg/probe_*.cfg` — ten reachability probes (negated targets).
-- `traces/*.jsonl` — 21 real Rust scenario traces (414 checkpoints), regenerated
+- `traces/*.jsonl` — 22 real Rust scenario traces (422 checkpoints), regenerated
   by the Rust integration test and compared byte for byte by the runner.
 
 ## State abstraction and bounds
@@ -56,7 +56,7 @@ and fixes these finite bounds:
 | `MaxSuspend` | `1` — at most one outstanding wake-suspend timer |
 | `MaxBackoff` | `20` — backoff in abstract units of one second (`1, 2, 4, 8, 16, 20`) |
 | `cfg` | `0` (none), `1` / `2` (hub fixed to 1, credential token) |
-| cursor | stream token `a` / `b` and sequence `0..1`; `none` resets to `a` / `0` |
+| cursor | stream token `a` / `b` and sequence `0..1`; `none` and an empty stream (`empty`) reset to `a` / `0` before the resume decision |
 | timers | `reconnect`, `grace`, `phase_timer`, `suspend_timers` carry the ticket id/presence the invariants need; exact wall-clock deadlines and jitter samples are abstracted away |
 | stale/early inputs | production ignores them and leaves state unchanged; the model has no edge and a trace records an empty action delta |
 
@@ -105,7 +105,7 @@ graph, replays TLC's counterexample and requires exact BFS-minimal length:
 ## Single-line mutant matrix
 
 Each mutant changes exactly one line of `SyncDriver.tla` and must kill exactly
-its directed invariant (11/11 killed, zero unintended kills):
+its directed invariant (12/12 killed, zero unintended kills):
 
 | Mutant | Perturbation | Killed invariant |
 | --- | --- | --- |
@@ -120,16 +120,20 @@ its directed invariant (11/11 killed, zero unintended kills):
 | `M9_suspend_without_background` | background suspend forgets the background flag | `I9_SuspendedBackground` |
 | `M10_drop_origin_beyond_generation` | created drop origin is `generation + 1` | `I10_DropOriginFence` |
 | `M11_backoff_overgrows` | backoff grows by 8 instead of doubling to the cap | `I11_BackoffBound` |
+| `M12_empty_stream_resumes_without_cursor` | empty stream hello marks resumed only when the driver holds no cursor, modeling the pre-fix bug | `I8_ResumedNeedsCursor` |
 
 ## Trace refinement
 
 `native/app-core/crates/persona-core/tests/sync_trace_refinement.rs` drives the
 real production `persona_core::sync::SyncDriver` with no stubs or production
-edits. It runs eleven targeted edge scenarios (reconnect, rejected handshake,
+edits. It runs twelve targeted edge scenarios (reconnect, rejected handshake,
 generation bumps, stale out-of-order frames, drop/grace/restart recovery,
 suspend/wake, network loss and phase debounce, stalled reconnect, credential
-renewal, cursor reset) and ten seeded randomized scripts, asserting the real
-invariants after every step and requiring every modeled action to be exercised.
+renewal, cursor reset, empty-stream hello) and ten seeded randomized scripts,
+asserting the real invariants after every step and requiring every modeled
+action to be exercised. The empty-stream hello scenario covers both a fresh
+cursor-less driver and an established cursor, and the bounded property test
+checks that an empty stream behaves like an absent stream in every cursor state.
 
 When `PERSONA_APPCORE_TRACE_DIR` is set to a directory, the test writes one
 `<scenario>.jsonl` per scenario (a path ending in `.jsonl` appends all streams).
@@ -162,8 +166,8 @@ that is removed on exit, so the worktree stays clean. The runner looks for the
 pinned jar in the harness cache (`~/.cache/persona-formal/tla2tools.jar` and
 `/tmp/tla-tools/tla2tools.jar`) before fetching it and verifies its SHA-256;
 no jar is ever committed. Observed graph sizes on OpenJDK 21 / M1 Max:
-`normal` 1,538 distinct states (39,298 generated), `fault` and `deadlock` 4,514
-distinct states (69,522 generated), graph 4,514 states / 69,521 edges / 1
+`normal` 1,538 distinct states (45,074 generated), `fault` and `deadlock` 4,514
+distinct states (77,090 generated), graph 4,514 states / 77,089 edges / 1
 initial state, each TLC run under two seconds with one worker.
 
 ## Explicit non-goals

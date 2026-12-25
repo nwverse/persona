@@ -30,22 +30,5 @@
     "reminder_snooze": {
       "title": "稍后提醒"
     }
-  },
-  "mcp_tools": {
-    "health_devices_query": {
-      "description": "读取一部明确选定的健康手机的可用性、摘要、记录、变更或训练。"
-    },
-    "health_tell_list": {
-      "description": "列出已收到、已送达和已执行的健康留言。"
-    },
-    "health_tell_receive": {
-      "description": "将主人的健康语句收入收件箱；发送仍走正常对话审批流程。"
-    },
-    "health_workout_receipt": {
-      "description": "查询一条训练回执或列出保留的回执。"
-    },
-    "health_workout_report": {
-      "description": "提交汇总训练报告，并使用确定性的幂等回执处理。"
-    }
   }
 }

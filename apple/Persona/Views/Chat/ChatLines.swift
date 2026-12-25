@@ -1260,9 +1260,10 @@ struct ChatLines {
         return (work, collaboration, workOffset)
     }
 
-    /// ChatStore leaves the hub's localized English interruption in the exchange's ordered rows.
+    /// ChatStore leaves the hub's localized English interruption in the exchange's ordered rows; the CJK notices
+    /// arrive as trailing rows. Both forms are the transcript's interrupt notice (`isTurnInterrupt`).
     private static func isEnglishInterrupt(_ row: ChatRow) -> Bool {
-        if case .notice(let item) = row { return item.task == nil && item.text == "Interrupted" } // i18n-ignore: transcript marker
+        if case .notice(let item) = row { return item.modelRefusal == nil && isTurnInterrupt(item) }
         return false
     }
 

@@ -73,6 +73,7 @@ export function createHermesRuntime({
         if (s?.acp === acp) {
           keepWorker(s)
           s.acp = undefined
+          tellWorker(s, 0)
           s.turn?.abort.abort()
           if (!s.turn && !s.persisted && sessions.has(s.id)) {
             s.status = 'offline'
@@ -84,7 +85,13 @@ export function createHermesRuntime({
       },
     })
     workers.add(acp)
+    if (s) tellWorker(s, acp.child?.pid)
     return acp
+  }
+
+  // Each session has a worker of its own, which the node tells its commands by (0: none any more).
+  function tellWorker(s, pid) {
+    if (s.id && Number.isSafeInteger(pid)) rt.sessionPid(s.id, pid)
   }
 
   function state(raw, cwd, info = {}) {
@@ -218,6 +225,7 @@ export function createHermesRuntime({
     if (s.acp === acp) {
       keepWorker(s)
       s.acp = undefined
+      tellWorker(s, 0)
     }
     void acp.stop().catch(() => log('Could not stop a retired Hermes worker'))
   }
@@ -384,6 +392,7 @@ export function createHermesRuntime({
       s.starting = true
       nativeSessions.set(s.raw, s)
       sessions.set(s.id, s)
+      tellWorker(s, acp.child?.pid)
       await saved.save(s.raw, s.id)
       identitySaved = true
       if (stopped || acp.closed) throw new Error('Hermes ACP disconnected during startup')
@@ -401,7 +410,10 @@ export function createHermesRuntime({
       return { session: row(s) }
     } catch (error) {
       keepWorker(s)
-      if (sessions.get(s.id) === s) sessions.delete(s.id)
+      if (sessions.get(s.id) === s) {
+        sessions.delete(s.id)
+        tellWorker(s, 0)
+      }
       if (nativeSessions.get(s.raw) === s) nativeSessions.delete(s.raw)
       if (identitySaved) await saved.remove(s.raw).catch(() => log('Could not remove a rolled-back Hermes session identity'))
       await acp.stop()

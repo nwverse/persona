@@ -6,13 +6,13 @@
   "source_layer": "web",
   "seed": 20261226,
   "original_length": 28,
-  "description": "The owner confirms an unverified plan row on revision rev-1; the server's fresh preview has moved to rev-2 before the start request arrives.",
+  "description": "The owner confirms an unverified plan row on revision rev-1; the server's fresh preview has moved to rev-5 before the start request arrives.",
   "minimized_steps": [
     {
       "kind": "preview",
       "rows": [
         {
-          "requested": "bypassPermissions",
+          "requested": "acceptEdits",
           "effective": "",
           "source": "launcher",
           "reason": "unverified",
@@ -38,13 +38,13 @@
       "kind": "server_refresh",
       "rows": [
         {
-          "requested": "bypassPermissions",
+          "requested": "acceptEdits",
           "effective": "",
           "source": "launcher",
           "reason": "unverified",
           "unverified_cause": "agent_unknown",
           "owner_confirmable": true,
-          "revision": "rev-2",
+          "revision": "rev-5",
           "allowed_modes": [],
           "machine": "mac",
           "workspace": "/project/a",

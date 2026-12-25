@@ -152,12 +152,6 @@ func TestRapidHandoffVersionGateMonotonic(t *testing.T) {
 			} else if parsed.Compare(prev) > 0 {
 				rt.Fatalf("refused newer version %s over %s", candidate, installed)
 			}
-			if voicePackageOlder(candidate, installed) != (parsed.Compare(prev) > 0) {
-				rt.Fatalf("voicePackageOlder(%q, %q) disagrees with version order", candidate, installed)
-			}
-		}
-		if voicePackageOlder("", installed) {
-			rt.Fatal("empty voice record counted as older")
 		}
 	})
 }

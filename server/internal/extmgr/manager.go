@@ -85,6 +85,12 @@ type Options struct {
 	// both predicates; nil keeps the declarative track-kind rules only.
 	HostSpaceBound func(extensionID, toolID string) bool
 	HostSpaceAdmit func(ctx context.Context, extensionID, toolID string, call exttools.SpaceCall, binding exttools.SpaceBinding) bool
+	// HostTools lists tool names the assistant owns (built-in prompt definitions) but whose implementation the
+	// composition routes to an active claimed extension runtime. A package manifest cannot declare these names: the
+	// hub reserves their tool family for its own tools, so the composition supplies the declarations and the same
+	// HostSpaceBound/HostSpaceAdmit policy gates discovery and execution. The manager interprets neither domain names
+	// nor access values beyond the wire read/write classification.
+	HostTools func(extensionID string) []HostToolDecl
 	// Dir is the data directory (~/.persona): hub.json, extensions/ in it, and secret.key unless SecretKey says.
 	Dir string
 	// SecretKey is the manager's own key file (the built-in manager's in its directory, managerconf.OwnFile); "":

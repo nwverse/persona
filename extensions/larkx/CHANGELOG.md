@@ -1,5 +1,9 @@
 # larkx changelog
 
+## 0.9.7 - 2026-12-25
+
+- Deduplicate trailing standalone reply suffix lines in `channel.send`, push messages, guest DM replies and guest refusal notices so replies that already end with `agent_reply_suffix` (or `guest_dm_reply_suffix` / route `suffix`) are not emitted with a doubled footer.
+
 ## 0.9.6 - 2026-12-24
 
 - Add an optional per-command `"reply_in_thread": true|false` field to structured `agent_command_threads` rules. When set, it overrides the global `agent_reply_in_thread` switch for that command's acknowledgement (`ack_text`) and final answer, including the `agent_quoted_reply_target` root choice; when omitted, the global setting applies. The value must be a native JSON boolean (strings, numbers and `null` are rejected at startup). A request already written inside a topic always answers in that same topic regardless of the command value, preserving the existing invariant. Plain `/command` entries and rules without the field are unchanged. Add `en`, `zh-Hans` and `ja` localization for the setting.

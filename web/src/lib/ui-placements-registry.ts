@@ -141,6 +141,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       "core/conversation.pinned-anchor-bar",
       "core/conversation.goal-bar",
       "core/conversation.running-status-bar",
+      "core/conversation.prompt-cache-notice",
       "core/conversation.queue-strip",
     ),
     {
@@ -496,7 +497,9 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/messages.workspace-toolbar", "core/messages.pin", "core/messages.refresh", "core/messages.new-collaboration",
         managed("core/messages.settings", "messages.messages_settings", { category: "notifications" }),
-        "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine"),
+        "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine",
+        "core/messages.collaboration-next-round", "core/messages.collaboration-chair-advice",
+        "core/messages.collaboration-result-links"),
       migratedHosts: [
         "web/src/views/messages/Messages.tsx",
         "web/src/views/messages/CollabThread.tsx",

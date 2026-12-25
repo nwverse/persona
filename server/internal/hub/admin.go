@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
@@ -240,9 +239,6 @@ func (h *Hub) adminPage(dir string) http.Handler {
 	embedded, _ := fs.Sub(webDist, "webdist")
 	return httpauth.AdminPage(dir, embedded)
 }
-
-// readAdminJSON decodes a small JSON body into v (an empty body is {}).
-var readAdminJSON = apierr.ReadAdminJSON
 
 // supervised is whether something restarts the hub when it exits: systemd (INVOCATION_ID), a container's restart
 // policy, or PERSONA_SUPERVISED=1 for anything else that does.

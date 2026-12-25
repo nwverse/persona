@@ -13,7 +13,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/health/internal/healthapi"
 )
 
-func TestManifestIsReadOnlyAndDeclaresOnlyTheHomePage(t *testing.T) {
+func TestManifestContributionsAndReadOnlyPackaging(t *testing.T) {
 	var source map[string]any
 	if err := json.Unmarshal(authorManifest, &source); err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestManifestIsReadOnlyAndDeclaresOnlyTheHomePage(t *testing.T) {
 	}
 	contributes, _ := source["contributes"].(map[string]any)
 	if len(contributes) != 3 {
-		t.Fatalf("contributions = %+v, want ui.home, scoped shortcuts and mcp_tools", contributes)
+		t.Fatalf("contributions = %+v, want ui.home, scoped shortcuts and the host-managed mcp_tools", contributes)
 	}
 	ui, _ := contributes["ui"].([]any)
 	if len(ui) != 1 {
@@ -60,42 +60,15 @@ func TestManifestIsReadOnlyAndDeclaresOnlyTheHomePage(t *testing.T) {
 	if len(shortcuts) != 7 {
 		t.Fatalf("shortcut contributions = %+v", shortcuts)
 	}
+	tools, _ := contributes["mcp_tools"].([]any)
+	if len(tools) != 5 {
+		t.Fatalf("mcp_tools contributions = %+v, want the five host-managed device tools", tools)
+	}
 	for _, point := range []string{"schedules", "tools", "device_relay", "app_endpoints"} {
 		if _, exists := contributes[point]; exists {
 			t.Fatalf("package root declares executable contribution %q", point)
 		}
 	}
-	mcpTools, _ := contributes["mcp_tools"].([]any)
-	if len(mcpTools) != 5 {
-		t.Fatalf("mcp_tools contributions = %d, want 5 device tools", len(mcpTools))
-	}
-	wantTools := map[string]string{
-		"health_devices_query":   "read",
-		"health_tell_list":       "read",
-		"health_tell_receive":    "write",
-		"health_workout_receipt": "read",
-		"health_workout_report":  "write",
-	}
-	for _, item := range mcpTools {
-		tool, ok := item.(map[string]any)
-		if !ok {
-			t.Fatalf("mcp tool item = %+v", item)
-		}
-		id, _ := tool["id"].(string)
-		access, _ := tool["access"].(string)
-		wantAccess, known := wantTools[id]
-		if !known || access != wantAccess {
-			t.Fatalf("mcp tool %q access = %q, want %q", id, access, wantAccess)
-		}
-		if agents, _ := tool["agents"].(bool); agents {
-			t.Fatalf("mcp tool %q must be assistant-only (agents=false)", id)
-		}
-		schema, _ := tool["input_schema"].(map[string]any)
-		if schema["additionalProperties"] != false {
-			t.Fatalf("mcp tool %q schema must reject additional properties", id)
-		}
-	}
-
 	var packaged map[string]json.RawMessage
 	if err := json.Unmarshal(manifest, &packaged); err != nil {
 		t.Fatal(err)

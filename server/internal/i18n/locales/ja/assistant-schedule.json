@@ -132,12 +132,5 @@
   "bad_push": "「完了時の通知」の値 {push} が不明です（\"\" は毎回 / \"asked\" は知らせるときだけ）",
   "push_null": "「完了時の通知」に null は指定できません（\"\" は毎回 / \"asked\" は知らせるときだけ）",
   "push_not_string": "「完了時の通知」は文字列で指定してください：{error}",
-  "tier_with_model": "タスクは階層か独自のランチャー / モデル / 思考レベルのどちらかに従います。階層を指定する場合はこの3つを空にするか、階層を指定しないでください。",
-  "consent_create": "定期タスク「{title}」を作成（{schedule}・{push}）",
-  "consent_edit": "定期タスク「{title}」を変更（{schedule}・{push}）",
-  "consent_promote": "「{title}」を定期タスクに変更（{schedule}・{push}）",
-  "consent_push_every": "毎回通知",
-  "consent_push_asked": "必要なときだけ通知",
-  "consent_prompt": "実行内容：{prompt}",
-  "consent_run_if": "事前チェックコマンド：{command}"
+  "tier_with_model": "タスクは階層か独自のランチャー / モデル / 思考レベルのどちらかに従います。階層を指定する場合はこの3つを空にするか、階層を指定しないでください。"
 }

@@ -47,20 +47,22 @@ type collabLarkState struct {
 // (collabLarkChat) it is the chat itself: its current table is the one RootID opened, every reply quotes that
 // message in the chat's main stream, and a new "/roundtable" moves RootID on.
 type collabLarkBinding struct {
-	FollowupID   collabwire.GroupRunID     `json:"followup_id,omitempty"`
-	FollowupDone bool                      `json:"followup_done,omitempty"`
-	ID           string                    `json:"id,omitempty"`
-	Pair         string                    `json:"pair,omitempty"`
-	RunID        collabwire.GroupRunID     `json:"run_id,omitempty"`
-	Status       int                       `json:"status,omitempty"`
-	Candidate    collabwire.GroupMessageID `json:"candidate,omitempty"`
-	Position     int64                     `json:"position,omitempty"`
-	Outstanding  int                       `json:"outstanding,omitempty"`
-	ChatID       string                    `json:"chat_id"`
-	RootID       string                    `json:"root_id"`
-	Mode         string                    `json:"mode,omitempty"`
-	GroupID      collabwire.GroupID        `json:"group_id"`
-	CreatedAt    time.Time                 `json:"created_at"`
+	FollowupID   collabwire.GroupRunID `json:"followup_id,omitempty"`
+	FollowupDone bool                  `json:"followup_done,omitempty"`
+	ID           string                `json:"id,omitempty"`
+	Pair         string                `json:"pair,omitempty"`
+	RunID        collabwire.GroupRunID `json:"run_id,omitempty"`
+	Status       int                   `json:"status,omitempty"`
+	// Round is the last roundtable round whose end the topic was told of; 0 is the first.
+	Round       int                       `json:"round,omitempty"`
+	Candidate   collabwire.GroupMessageID `json:"candidate,omitempty"`
+	Position    int64                     `json:"position,omitempty"`
+	Outstanding int                       `json:"outstanding,omitempty"`
+	ChatID      string                    `json:"chat_id"`
+	RootID      string                    `json:"root_id"`
+	Mode        string                    `json:"mode,omitempty"`
+	GroupID     collabwire.GroupID        `json:"group_id"`
+	CreatedAt   time.Time                 `json:"created_at"`
 }
 
 // The two kinds of group chat the liaison tells apart. The persisted mode

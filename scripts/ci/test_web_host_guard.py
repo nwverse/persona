@@ -603,6 +603,48 @@ export default function ReadOnlyAgentLine({ session, onResumed }) {
             "</div>", "{extraGate && <BrandNewControl onClick={runExtra} />}\n    </div>", 1)
         self.assertTrue(self.page_diff({chat: new_chat}, {chat: injected}))
 
+    def test_context_restart_notice_survives_prompt_cache_notice_retirement(self):
+        # #41029: removing PromptCacheNotice promotes ContextRestartNotice out of the ternary else-branch
+        # without changing ContextRestartNotice's own session?.context_restart_recommended && !archivedHere gate.
+        chat = chat_path("ChatView.tsx")
+        old_chat = header() + '''
+function ActiveChatView() {
+  return (
+    <div hidden={Boolean(picker) || composerLockedByHistory}>
+      {session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent &&
+        !session.read_only_reason && !compacting ? (
+        <Suspense fallback={null}>
+          <PromptCacheNotice session={session} cache={promptCache} />
+        </Suspense>
+      ) : session?.context_restart_recommended && !archivedHere && (
+        <Suspense fallback={null}>
+          <ContextRestartNotice session={session} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+'''
+        new_chat = header() + '''
+function ActiveChatView() {
+  return (
+    <div hidden={Boolean(picker) || composerLockedByHistory}>
+      {session?.context_restart_recommended && !archivedHere && (
+        <Suspense fallback={null}>
+          <ContextRestartNotice session={session} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+'''
+        self.assertFalse(self.page_diff({chat: old_chat}, {chat: new_chat}))
+        # Dropping ContextRestartNotice's own gate is still rejected.
+        self.assertTrue(self.page_diff(
+            {chat: new_chat},
+            {chat: new_chat.replace("session?.context_restart_recommended && !archivedHere", "false")},
+        ))
+
     def test_display_projection_cannot_be_replaced_with_an_unconditional_mode(self):
         for path, old, new in (
             # The unified fold decision must stay derived from the hub policy plus the session full-log
@@ -1994,6 +2036,33 @@ export function TypeSelect({ types, value, onChange }) {
                             # surface; a declaration plus a value reference is their liveness proof.
                             continue
                         self.assertIn(location, surfaces)
+
+    def test_declared_row_builder_push_descriptors_keep_live_surface(self):
+        # #39480: a builder assembled with `items.push({key, title})` row
+        # descriptors must still trace to the declared row-actions builder, not
+        # only an array literal of `.map()` spreads.
+        path = "web/src/views/SidebarRowHoverCard.tsx"
+        source = """
+function Progress({ tasks }) {
+  const items = [];
+  for (const task of tasks) {
+    items.push({ key: task.id, title: task.title, state: "working" });
+  }
+  items.push({ unrelated: true });
+  return <ul>{items.map((item) => <li key={item.key}>{item.title}</li>)}</ul>;
+}
+"""
+        catalog = slots.local()
+        owners = guard.discovery.Ownership(
+            (ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        entries, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        item_entries = [entry for entry in entries if entry.identity.startswith("item items")]
+        self.assertEqual(
+            {"web/row-actions/react/builders/items"},
+            {entry.surface for entry in item_entries},
+        )
+        # Plain objects without a stable row identity/label are not row descriptors.
+        self.assertEqual(1, len(item_entries))
 
     def test_message_marks_cannot_borrow_a_placement_or_disguise_a_badge_as_prose(self):
         for path in ("web/src/ui/MessageBody.tsx", "web/src/views/shell/chat/MessageStream.tsx"):

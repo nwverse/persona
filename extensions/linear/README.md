@@ -99,7 +99,9 @@ assistant worded for you.
 
 **Handed-over work.** Completing, canceling or renaming the issue of an Agent's task, or of a
 to-do you handed to an Agent or a conversation, only shows on the tab. It is finished in
-Persona. A task that failed to start stays open in Linear.
+Persona. A task that failed to start stays open in Linear. What was handed over is known from the
+hub's optional personal to-dos module. While that module is off, changes from Linear still reach
+personal to-dos, but work handed over from one while it was on is not seen.
 
 **Conflicts.** Each link keeps the values both sides last agreed on, so only a real change is
 carried over and the sync's own writes never come back. When both sides changed the same
@@ -121,6 +123,8 @@ you pick it. Everything else goes on.
 
 It runs every five minutes, and within half a minute of a to-do changing. Polling needs no
 public address, which a Linear webhook would. A rate limit doubles the wait, up to an hour.
+A pair closed on both sides whose issue has not changed for a month is looked at in turn, 50 of
+them a run, so reopening one of many in Linear can take longer to arrive.
 An item that keeps failing is stepped over; three in a row end the run. Links wait while the
 key cannot see their team, and the sync pauses when the key belongs to another workspace.
 After you choose another team, new items go there; pairs already linked stay in step where they

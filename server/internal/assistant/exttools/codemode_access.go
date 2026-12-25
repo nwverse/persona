@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -19,6 +20,7 @@ const CodeModeKey = "assistant.code_mode"
 // CodeModeWireKey is the discovery reply field carrying the code_mode projection.
 const CodeModeWireKey = "code_mode"
 const CodeModeLevelWireKey = "code_mode_level"
+const CodeModeWriteToolsWireKey = "code_mode_write_tools"
 
 // CodeModeEnabled resolves the saved switch: nil (unset) is off, so the feature is
 // upstream-default-off; an explicit true is on.
@@ -136,6 +138,19 @@ type accessRegistry interface {
 	ToolAccess(name string) (known, readOnly bool)
 }
 
+// connectorAccess combines connector ownership with authoritative access.
+type connectorAccess interface {
+	ConnectorOwner
+	accessRegistry
+}
+
+// codeWriteNameAllowed keeps the discovery projection and offer check aligned.
+func codeWriteNameAllowed(name string, p accessRegistry) bool {
+	connector, ok := p.(connectorAccess)
+	return ownercard.IsTodoUpdateTool(name) || name == "message_send" || ownercard.BuiltinWrite(name) ||
+		(ok && ConnectorWrite(connector, name))
+}
+
 // AccessFor classifies one tool from the authoritative registry first and the
 // conservative built-in read table second; unknown/unclassified fail closed to write.
 // The production extmgr.Manager.ToolAccess already contains its own panic guard.
@@ -154,7 +169,7 @@ func AccessFor(name string, p accessRegistry) proto.ToolAccess {
 	return proto.ToolAccessWrite
 }
 
-func ConnectorWrite(p Provider, name string) bool {
+func ConnectorWrite(p connectorAccess, name string) bool {
 	if p == nil || !p.ConnectorTool(name) {
 		return false
 	}
@@ -162,10 +177,34 @@ func ConnectorWrite(p Provider, name string) bool {
 	return known && !readOnly
 }
 
+// CodeWriteTargetNames returns the visible tools this session can pass to
+// code_exec requestWrite/plan.add. It is only a discovery projection; every
+// call still passes through the manager's approval and audit chain.
+func CodeWriteTargetNames(p accessRegistry, tools []proto.Tool) []string {
+	names := make([]string, 0)
+	for _, tool := range tools {
+		if codeWriteNameAllowed(tool.Name, p) && AccessFor(tool.Name, p) == proto.ToolAccessWrite {
+			names = append(names, tool.Name)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// CodeWriteTargetsForReply adds the target list to a write-capable discovery
+// reply. Read and worker replies intentionally omit it.
+func CodeWriteTargetsForReply(out map[string]any, p accessRegistry, tools []proto.Tool) {
+	level, _ := out[CodeModeLevelWireKey].(codemode.Level)
+	if !level.AllowsWrite() {
+		return
+	}
+	out[CodeModeWriteToolsWireKey] = CodeWriteTargetNames(p, tools)
+}
+
 // CodeWriteOffer binds a supported write to the current authenticated catalog.
 func CodeWriteOffer(ctx context.Context, machine, session, name string, p Provider,
 	catalog func(context.Context, string, string, bool, bool) ([]proto.Tool, error)) (string, error) {
-	allowed := ownercard.IsTodoUpdateTool(name) || name == "message_send" || ownercard.BuiltinWrite(name) || ConnectorWrite(p, name)
+	allowed := codeWriteNameAllowed(name, p)
 	if !allowed || AccessFor(name, p) != proto.ToolAccessWrite {
 		return "", fmt.Errorf("%s is not supported for Code Mode writes", name)
 	}
@@ -220,5 +259,6 @@ func DiscoveryToolsWithLevel(out map[string]any, raw any, p accessRegistry, leve
 	}
 	out[CodeModeWireKey] = effective.AllowsRead()
 	out[CodeModeLevelWireKey] = effective
+	CodeWriteTargetsForReply(out, p, tools)
 	return tools, ok, guest
 }

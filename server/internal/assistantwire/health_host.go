@@ -74,7 +74,17 @@ type HealthWorkoutTaskParams struct {
 	Activity       string              `json:"activity,omitempty"`
 	TrainingDay    string              `json:"training_day,omitempty"`
 	Timezone       string              `json:"timezone,omitempty"`
+	// Report is the validated workout report JSON document (the first JSON value
+	// the plugin decoded). The schedule task embeds it verbatim in the report
+	// prompt so cardio workouts keep duration, distance, heart rate and splits.
+	// It is a named document type rather than a weak json.RawMessage field.
+	Report HealthWorkoutReportDocument `json:"report,omitempty"`
 }
+
+// HealthWorkoutReportDocument is the validated workout report JSON document. It
+// stays a named string on the wire so the contract keeps the raw-JSON value
+// without introducing a weak json.RawMessage field.
+type HealthWorkoutReportDocument string
 
 // HealthWorkoutTaskResult returns the durable schedule task and whether this call created it.
 type HealthWorkoutTaskResult struct {

@@ -239,7 +239,7 @@ ZStack {
                     Row(title: l10n("Layout.MessageBlocks"))
                     Row(title: l10n("Layout.AssistantReply"), subtitle: l10n("Layout.AlwaysShown")).id("message-block-answer")
                 }
-                for region in slice(secondaryLayout, 0, 3) key region.id {
+                for region in slice(secondaryLayout, 0, 4) key region.id {
                     Card {
                         HStack(spacing: 10) {
                             Text(l10n(region.title)).grow()

@@ -175,11 +175,22 @@ func (c *Component) WorkoutReport(ctx context.Context, id, language string) (ass
 	if !report.Found() {
 		return assistantwire.StrengthReportPrompt{}, false, nil
 	}
-	start, parseErr := time.Parse("2006-01-02", report.StartDay())
+	start, parseErr := parseReportStartDay(report.StartDay(), h.Location(ctx))
 	if parseErr != nil {
 		start = time.Time{}
 	}
 	return assistantwire.StrengthReportPrompt{Prompt: report.Prompt(), Start: start}, true, nil
+}
+
+// parseReportStartDay keeps the plugin's reported local day in the owner/Health
+// location. Parsing it as UTC midnight would move a negative-offset day (for
+// example America/Los_Angeles) to the previous calendar day when formatted
+// again in the owner zone, misrouting the training chat.
+func parseReportStartDay(day string, loc *time.Location) (time.Time, error) {
+	if loc == nil {
+		loc = time.UTC
+	}
+	return time.ParseInLocation("2006-01-02", day, loc)
 }
 
 // CardAction settles one strength card bundle: the compiled module in LEGACY, the plugin in CLAIMED. The handler

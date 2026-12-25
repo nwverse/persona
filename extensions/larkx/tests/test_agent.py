@@ -1481,6 +1481,41 @@ class AgentSuffixTest(unittest.TestCase):
         self.c.channel_send({"ref": "r1", "text": "这是总结", "kind": "answer", "reply_to": "m1"})
         self.assertEqual(self.backend.sent, [("c1", "这是总结\n\n🤖 由 AI 助手代答", "m1")])
 
+    def test_an_answer_already_ending_with_suffix_is_not_duplicated(self):
+        suffix = "🤖 由 AI 助手代答"
+        self.use(suffix)
+        for idx, body in enumerate((
+            "这是总结\n\n" + suffix,
+            "这是总结\n" + suffix + "  ",
+            "这是总结\n\n  " + suffix + "\n",
+            "这是总结\n\n" + suffix + "\n\n" + suffix,
+        ), 1):
+            mid = "m_dup_%d" % idx
+            self.c._on_live(message(mid, "c1", idx, sender=ME, text="/agent 总结"))
+            self.handed()
+            self.c.channel_send({"ref": "r_dup_%d" % idx, "text": body, "kind": "answer", "reply_to": mid})
+            self.assertEqual(self.backend.sent[-1], ("c1", "这是总结\n\n" + suffix, mid))
+
+    def test_suffix_only_and_inline_mention_are_handled_distinctly(self):
+        suffix = "🤖 由 AI 助手代答"
+        self.use(suffix)
+        self.c._on_live(message("m_only", "c1", 1, sender=ME, text="/agent 总结"))
+        self.handed()
+        self.c.channel_send({"ref": "r_only", "text": suffix, "kind": "answer", "reply_to": "m_only"})
+        self.assertEqual(self.backend.sent[-1], ("c1", suffix, "m_only"))
+
+        self.c._on_live(message("m_inline", "c1", 2, sender=ME, text="/agent 总结"))
+        self.handed()
+        self.c.channel_send({"ref": "r_inline", "text": "当前后缀是 " + suffix, "kind": "answer", "reply_to": "m_inline"})
+        self.assertEqual(self.backend.sent[-1], ("c1", "当前后缀是 " + suffix + "\n\n" + suffix, "m_inline"))
+
+    def test_push_already_ending_with_suffix_is_not_duplicated(self):
+        suffix = "🤖 由 AI 助手代答"
+        self.use(suffix)
+        self.backend.own_chat_id = "c_me"
+        self.c.channel_send({"ref": "r_push_dup", "text": "后台任务做完了\n\n" + suffix, "kind": "push"})
+        self.assertEqual(self.backend.sent, [("c_me", "后台任务做完了\n\n" + suffix, None)])
+
     def test_a_blank_suffix_keeps_the_default(self):
         for blank in ("", "   \n ", None):
             self.assertEqual(Connector(self.backend, self.c.store, self.hub, suffix=blank).suffix, AGENT_SUFFIX)

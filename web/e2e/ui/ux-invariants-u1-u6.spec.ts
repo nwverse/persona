@@ -27,11 +27,19 @@ import {
   expectTabReaches,
 } from "./helpers/layout-focus-invariants";
 
-const repoFile = (relative: string): string => readFileSync(new URL(`../../../${relative}`, import.meta.url), "utf8");
-const repoJson = <T = Record<string, unknown>>(relative: string): T => JSON.parse(repoFile(relative)) as T;
+const readText = (file: URL): string => readFileSync(file, "utf8");
+const readJson = <T = Record<string, unknown>>(file: URL): T => JSON.parse(readText(file)) as T;
+
+// Files outside web/ are written out in full. scripts/ci/paths.py finds them here to decide which changes run the web
+// checks; a path with a variable at its start would mean every file in the repository.
+const HUB_TRANSCRIPT_WORDS = {
+  en: new URL("../../../server/internal/i18n/locales/en/hub-transcript_text.json", import.meta.url),
+  "zh-Hans": new URL("../../../server/internal/i18n/locales/zh-Hans/hub-transcript_text.json", import.meta.url),
+  ja: new URL("../../../server/internal/i18n/locales/ja/hub-transcript_text.json", import.meta.url),
+};
 
 const localeValue = (file: string, language: string, key: string): string => {
-  const catalog = repoJson<Record<string, unknown>>(`web/src/i18n/locales/${language}/${file}.json`);
+  const catalog = readJson<Record<string, unknown>>(new URL(`../../src/i18n/locales/${language}/${file}.json`, import.meta.url));
   const value = catalog[key];
   if (typeof value !== "string") throw new Error(`missing ${language}/${file}.${key}`);
   return value;
@@ -497,7 +505,7 @@ test("U2 a superseded permission card gives way to exactly one screen card and n
 // ── U3: owner-visible text, refusals, supervision markers and cross-locale interruption ────────────────────────
 
 test("U3 owner text stays visible, a policy refusal is not an owner bubble and supervision markers do not leak", async ({ openApp }) => {
-  const golden = repoFile("server/internal/assistant/testdata/prompts/supervise.digest.golden").split("\n");
+  const golden = readText(new URL("../../../server/internal/assistant/testdata/prompts/supervise.digest.golden", import.meta.url)).split("\n");
   const supervisionRaw = [golden[0], golden[1], golden[2], "", "1. Synthetic task (todo_demo, signal=idle): synthetic checkpoint"].join("\n");
   const policyText = "Persona command policy blocked the command (not a manual user rejection):\nWriting to this path is blocked.\nDo not retry the blocked command. Choose a compliant alternative or explain this restriction to the user.";
   const autoContinue = '<persona-context kind="message-source" title="">\n{"kind":"auto-continue"}\n</persona-context>\n' + policyText;
@@ -510,7 +518,7 @@ test("U3 owner text stays visible, a policy refusal is not an owner bubble and s
     { id: "u4", seq: 6, role: "user", kind: "text", text: policyText, ts: AT, client_msg_id: "owner-policy" },
     { id: "a4#0", seq: 7, role: "assistant", kind: "text", text: "Understood.", ts: AT },
     { id: "u5", seq: 8, role: "user", kind: "text", text: "Continue after interrupt", ts: AT, client_msg_id: "owner-5" },
-    { id: "n5#0", seq: 9, role: "system", kind: "notice", text: repoJson<Record<string, string>>("server/internal/i18n/locales/zh-Hans/hub-transcript_text.json").interrupted, ts: AT },
+    { id: "n5#0", seq: 9, role: "system", kind: "notice", text: readJson<Record<string, string>>(HUB_TRANSCRIPT_WORDS["zh-Hans"]).interrupted, ts: AT },
   ];
   const page = await openApp({
     api: ({ path }) => path === `/sessions/${MACHINE.id}/${MAIN_ID}/items` ? { body: { items, has_more: false } } : undefined,
@@ -552,7 +560,7 @@ for (const uiLanguage of ["en", "zh-Hans", "ja"] as const) {
     const transcriptLanguages = ["en", "zh-Hans", "ja"] as const;
     const markers = transcriptLanguages.map((language) => ({
       language,
-      marker: repoJson<Record<string, string>>(`server/internal/i18n/locales/${language}/hub-transcript_text.json`).interrupted,
+      marker: readJson<Record<string, string>>(HUB_TRANSCRIPT_WORDS[language]).interrupted,
     }));
     const expectedInterrupted = localeValue("chat-chatview", uiLanguage, "interrupted");
     const handledLabels = [
@@ -733,7 +741,7 @@ test("U4 archiving an idle agent is reversible through Undo and returns the row 
 // ── U5: streaming Markdown and bounded card evaluation ──────────────────────────────────────────────────────────
 
 test("U5 shared single-tilde fixtures stay literal and double tilde remains strikethrough in the browser", async ({ openApp }) => {
-  const fixture = repoJson<{ cases: { name: string; input: { markdown: string }; expected: { struck: string[]; text: string } }[] }>("spec/fixtures/markdown/strikethrough.json");
+  const fixture = readJson<{ cases: { name: string; input: { markdown: string }; expected: { struck: string[]; text: string } }[] }>(new URL("../../../spec/fixtures/markdown/strikethrough.json", import.meta.url));
   const markdown = fixture.cases.map((entry) => entry.input.markdown).join("\n\n");
   const page = await openApp({
     api: ({ path }) => path === `/sessions/${MACHINE.id}/${MAIN_ID}/items` ? { body: { items: [

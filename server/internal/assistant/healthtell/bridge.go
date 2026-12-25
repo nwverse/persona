@@ -30,7 +30,7 @@ type TellPort interface {
 
 // WorkoutTaskPort creates the Manager-owned deterministic schedule task.
 type WorkoutTaskPort interface {
-	EnsureClaimedTask(ctx context.Context, taskID, workoutID, title, activity string) (string, bool, error)
+	EnsureClaimedTask(ctx context.Context, taskID, workoutID, title, activity, report string) (string, bool, error)
 }
 
 // StateFunc returns the host-owned enablement/notification gate snapshot.
@@ -144,7 +144,7 @@ func (b *Bridge) workoutTask(ctx context.Context, params json.RawMessage) (any, 
 	if b.workouts == nil {
 		return nil, &rpc.Error{Code: "unavailable", Message: "health workout scheduling unavailable"}
 	}
-	taskID, created, err := b.workouts.EnsureClaimedTask(ctx, string(in.TaskID), string(in.WorkoutID), in.Title, in.Activity)
+	taskID, created, err := b.workouts.EnsureClaimedTask(ctx, string(in.TaskID), string(in.WorkoutID), in.Title, in.Activity, string(in.Report))
 	if err != nil {
 		return nil, err
 	}

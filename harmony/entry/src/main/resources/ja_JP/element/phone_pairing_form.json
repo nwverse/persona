@@ -119,6 +119,10 @@
     {
       "name": "phone_pair_qr_unrecognized",
       "value": "Persona ハブのペアリング用 QR コードではありません。"
+    },
+    {
+      "name": "hub_identity_error",
+      "value": "ハブの本人確認または TLS ピン検証に失敗しました。新しい QR コードを読み取るか、アドレスとフィンガープリントを確認してください。"
     }
   ]
 }

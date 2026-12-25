@@ -1535,6 +1535,13 @@ function discover(source, imports, line, offers, config, facts = {}) {
     // The command-waiting gate now keys off the direct-send capability instead of the old canCompose alias.
     if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && name === "CommandWaitingNotice")
       visible = visible.replace(/\bcanCompose\b/g, "canDirectSend");
+    // #41029: PromptCacheNotice used to shadow ContextRestartNotice as the true branch of a ternary;
+    // retiring PromptCacheNotice drops that negated branch while ContextRestartNotice keeps its own gate.
+    if (source.fileName.endsWith("views/shell/chat/ChatView.tsx") && name === "ContextRestartNotice")
+      visible = visible.replace(
+        " && !session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent && !session.read_only_reason && !compacting",
+        "",
+      );
     // startNew keeps its onClick handler; the disabled/busy gate belonged to the removed resume flow.
     const keptGuards = source.fileName.endsWith("views/shell/chat/ReadOnlyAgentLine.tsx") && name === "startNew"
       ? guards.filter(guard => !/^(disabled|busy)=/.test(guard))
@@ -1635,9 +1642,18 @@ function discover(source, imports, line, offers, config, facts = {}) {
       const list = ts.isCallExpression(node) ? ref(node.expression.expression) : (collection(node) || derivedCollection(node));
       if (lists.test(list) || list === "items" || list === "out") {
         for (const item of node.elements ?? node.arguments) {
+          // Row collections such as the sidebar hover-card progress list are built by
+          // pushing stable row descriptors (`{key,title}`); credit the descriptor too so a
+          // catalog-declared `items` builder keeps its live coverage after push refactors.
+          const rowDescriptor = list === "items" && ts.isObjectLiteralExpression(item);
+          const rowFields = rowDescriptor ? props(item) : {};
+          const isRow = rowDescriptor &&
+            (rowFields.key || rowFields.id) &&
+            (rowFields.title || rowFields.label || rowFields.name);
           if (ts.isStringLiteralLike(item) || ts.isIdentifier(item) || ts.isPropertyAccessExpression(item) ||
-              ts.isCallExpression(item) || ts.isSpreadElement(item))
-            add(item, "item " + list, {}, target(ts.isSpreadElement(item) ? item.expression : item));
+              ts.isCallExpression(item) || ts.isSpreadElement(item) || isRow)
+            add(item, "item " + list, rowDescriptor ? rowFields : {},
+                target(ts.isSpreadElement(item) ? item.expression : item), "", rowDescriptor ? list : "");
         }
       }
     }

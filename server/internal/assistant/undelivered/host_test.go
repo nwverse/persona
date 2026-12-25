@@ -24,6 +24,10 @@ type fakeHost struct {
 	claims  []bool // per ClaimSupervisorSettleLocked: whether the book's lock was held
 	drained []string
 	gone    error // what ConversationAvailable says
+
+	disabledMu      sync.Mutex
+	conversationOff bool
+	disabledChecks  int
 }
 
 func (h *fakeHost) AppLang(context.Context, string) i18n.Lang { return i18n.En }
@@ -42,6 +46,26 @@ func (h *fakeHost) ClaimSupervisorSettleLocked(KeptMessage) func(context.Context
 func (h *fakeHost) Computers() ports.Devices { return nil }
 
 func (h *fakeHost) ConversationAvailable(context.Context, string, string) error { return h.gone }
+
+// ConversationDisabled models a health-disabled conversation; each call counts one due evaluation in a pass.
+func (h *fakeHost) ConversationDisabled(context.Context, string, string) bool {
+	h.disabledMu.Lock()
+	defer h.disabledMu.Unlock()
+	h.disabledChecks++
+	return h.conversationOff
+}
+
+func (h *fakeHost) setConversationDisabled(off bool) {
+	h.disabledMu.Lock()
+	h.conversationOff = off
+	h.disabledMu.Unlock()
+}
+
+func (h *fakeHost) conversationDisabledChecks() int {
+	h.disabledMu.Lock()
+	defer h.disabledMu.Unlock()
+	return h.disabledChecks
+}
 
 func (h *fakeHost) DrainQueued(machine string, id string) {
 	h.record.Lock()

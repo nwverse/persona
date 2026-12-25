@@ -1590,6 +1590,7 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 	}
 
 	now := e.now()
+	run = afterOwnerWait(run, now)
 	if !run.DeadlineAt.IsZero() && now.After(run.DeadlineAt) {
 		if err := e.stopRunWithReasonLocked(ctx, &g, &run, collabwire.RunStopReasonTimeoutGuardrail, now); err != nil {
 			return collabwire.GroupRun{}, err
@@ -1669,14 +1670,14 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 			Summary:            summaryText,
 			ChairID:            req.ChairID,
 			MinorityObjections: minorityObjections,
-			LinkedTodoIds:      slices.Clone(req.LinkedTodoIDs),
-			DecisionCardRef:    req.DecisionCardRef,
+			ProposedTodoIds:    slices.Clone(req.ProposedTodoIDs),
+			ProposedCardRef:    req.ProposedCardRef,
 			CreatedAt:          now,
 		}
 		run.ActiveTurn = nil
 		run.PendingQueue = nil
 
-		if req.RequiresOwnerDecision || req.DecisionCardRef != "" {
+		if req.RequiresOwnerDecision {
 			run.Status = collabwire.GroupRunStatusWaitingDecision
 			run.RoundtablePhase = collabwire.RoundtablePhaseWaitingDecision
 			run.StopReason = collabwire.RunStopReasonWaitingOwnerDecision

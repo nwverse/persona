@@ -172,6 +172,7 @@ class PhoneControlRuntime(
 
     init {
         PhoneControlNotificationBridge.register(notificationHandler)
+        PhoneControlAccessibilityRecovery.bindPairing(appContext, settings.scope)
         // Once the pairing-scoped settings have loaded, migrate the legacy master switch into the accessibility intent
         // and recover the service after an update/restart. The DataStore's first value is the real stored one (the
         // StateFlow placeholder is false), so wait for it instead of reading the placeholder.
@@ -181,6 +182,7 @@ class PhoneControlRuntime(
                 appContext,
                 masterEnabled = storedMaster,
                 legacyMasterEnabled = storedMaster,
+                owner = settings.scope,
             )
             PhoneControlAccessibilityRecovery.onStateChanged?.invoke()
         }

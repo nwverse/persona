@@ -1308,7 +1308,7 @@ final class LiveConnection {
     /// restart coming.
     private func note(_ meta: FrameMeta) {
         if meta.type == "hello" {
-            resumed = meta.resumed && meta.eventStream != nil && meta.eventStream == cursor.stream
+            resumed = cursor.resumes(stream: meta.eventStream, resumed: meta.resumed)
             cursor = cursor.afterHello(stream: meta.eventStream, seq: meta.eventSeq, resumed: resumed)
         } else {
             cursor = cursor.afterEvent(meta.eventSeq)

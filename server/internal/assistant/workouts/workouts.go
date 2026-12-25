@@ -287,7 +287,9 @@ func (c *Component) RoutesOn(r platform.Routes) {
 // EnsureClaimedTask is the WorkoutTaskPort implementation for the claimed plugin: it creates or returns the
 // deterministic workout-<id> schedule task in the Health space. The plugin owns its durable business receipt and
 // commits it only after this call succeeds; the Manager never replays history and never routes the task to main chat.
-func (c *Component) EnsureClaimedTask(ctx context.Context, taskID, workoutID, title, activity string) (string, bool, error) {
+// report is the validated report JSON document the plugin submitted; it seeds the task prompt so cardio workouts keep
+// their measurements, while a strength task is re-rendered with the per-set context at PromptNow time.
+func (c *Component) EnsureClaimedTask(ctx context.Context, taskID, workoutID, title, activity, report string) (string, bool, error) {
 	if taskID == "" || workoutID == "" {
 		return "", false, errors.New("workout task identity is required")
 	}
@@ -309,7 +311,7 @@ func (c *Component) EnsureClaimedTask(ctx context.Context, taskID, workoutID, ti
 	now := time.Now().UTC()
 	task := schedule.Task{
 		ID: taskID, WorkoutID: workoutID, Title: title,
-		Prompt:    prompts.RenderWorkoutReport(prompts.WorkoutReport{Data: ""}),
+		Prompt:    prompts.RenderWorkoutReport(prompts.WorkoutReport{Data: report}),
 		Repeat:    schedule.RepeatOnce,
 		At:        now,
 		Enabled:   true,
