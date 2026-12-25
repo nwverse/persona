@@ -1591,9 +1591,10 @@ a send that failed after that said nothing. Two rules:
   across a reload). It is named by its time, on the clock of the computer that wrote it, or else by its id. Its line number is
   no help: a runtime need not change `history` when its chat moves to a transcript that counts from the start again.
 - A copy found by its words takes the bubble, not the outcome. If the hub then says the message did not go in, the failure
-  and Retry come back. If it says nothing, its receipt is asked without a word, the message being in the chat already: only a
-  missing or failed receipt brings the failure (`keepOutcome` in `web/src/lib/outbox.ts`). With any other the copy counts, or
-  a delivered message would stand twice for good.
+  and Retry come back. If it says nothing, its receipt is asked, without a word meanwhile (`keepOutcome` in
+  `web/src/lib/outbox.ts`): a missing or failed one brings the failure, a delivered one ends it, an unsure one shows Check. Do
+  not let the words end it. Whose copy a line is cannot be told for certain (two equal sends, a line from just before), and
+  each wrong guess loses a message in silence.
 
 ## Composer cleared only after delivery (#1176)
 

@@ -243,33 +243,53 @@ describe("a delivered message's bubble goes with its untied copy, though the cha
   });
 });
 
-describe("the same bubble goes when the answer was lost, whatever could be learnt of it", () => {
+/** The bubble says it is not sure, with Check: neither gone nor a failure. */
+const unsureShown = () => {
+  expect(own()).toHaveLength(1);
+  expect(host.querySelector('[data-outbox] [role="alert"]')).toBeNull();
+  expect(buttons(host.querySelector("[data-outbox]"))).toContain(t("chat-outboxbubbles.check"));
+  expect(buttons(host.querySelector("[data-outbox]"))).not.toContain(t("chat-outboxbubbles.resend"));
+};
+
+describe("when the answer was lost, the receipt decides and not the words", () => {
   // the hub's own answer, or the page's tries running out
   const unsure = () => answer(502, { error: "no answer in time", delivered: "unknown" });
 
-  it("its copy came first, and the receipt is as unsure as the answer", async () => {
+  it.each([
+    ["is as unsure as the answer", () => operation("unknown", sentId())],
+    ["is not in yet", () => operation("pending", sentId())],
+    ["cannot be read on this hub", () => new Response("404 page not found", { status: 404 })],
+  ])("it shows Check when the receipt %s, and goes once it says delivered", async (_, said) => {
     await open();
     await send();
     await write(copy());
+    receipt = said;
+    await unsure();
+    await settled(500);
+    expect(own()).toHaveLength(said().status === 200 && (await said().json()).state === "pending" ? 0 : 1);
+    await settled(40_000);
+    unsureShown();
+    receipt = () => operation("done", sentId(), { model_input: "unconfirmed" });
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await settled(500);
+    expect(own()).toHaveLength(0);
+    expect(kept()).toEqual([]);
+  });
+
+  it("it shows Check when the line that took its bubble turns out to be another message's", async () => {
+    await open();
+    await send();
+    const line = copy();
+    await write(line);
+    expect(own()).toHaveLength(0);
+    await write({ ...line, client_msg_id: "somebody-else" });
     receipt = () => operation("unknown", sentId());
     await unsure();
     await settled(500);
-    expect(own()).toHaveLength(0);
-    expect(kept()).toEqual([]);
+    unsureShown();
   });
 
-  it("its copy came first, and the hub has no receipts to read", async () => {
-    await open();
-    await send();
-    await write(copy());
-    receipt = () => new Response("404 page not found", { status: 404 });
-    await noAnswer();
-    await settled(500);
-    expect(own()).toHaveLength(0);
-    expect(kept()).toEqual([]);
-  });
-
-  it("its copy came first, to a page that had not caught up when it was sent", async () => {
+  it("it goes when its copy came first, to a page that had not caught up when it was sent", async () => {
     await sendWhileAway();
     await write(copy());
     receipt = () => operation("done", sentId(), { model_input: "unconfirmed" });
@@ -279,7 +299,7 @@ describe("the same bubble goes when the answer was lost, whatever could be learn
     expect(kept()).toEqual([]);
   });
 
-  it("the chat was left and opened again while it was on its way", async () => {
+  it("it goes when the chat was left and opened again while it was on its way", async () => {
     await open();
     await send();
     receipt = () => operation("pending", sentId());
@@ -293,7 +313,7 @@ describe("the same bubble goes when the answer was lost, whatever could be learn
     expect(kept()).toEqual([]);
   });
 
-  it("another page sent it, and its copy was in the chat's first page here", async () => {
+  it("it goes when another page sent it, and its copy was in the chat's first page here", async () => {
     let went: Promise<boolean> | undefined;
     await open(chat, undefined, async () => {
       hub.expectSend("send", WORDS);
@@ -308,7 +328,7 @@ describe("the same bubble goes when the answer was lost, whatever could be learn
     expect(kept()).toEqual([]);
   });
 
-  it("another page sent it and is not told that it failed, which would offer to send it again", async () => {
+  it("the page that sent it is not told that it failed, which would offer to send it again", async () => {
     await open();
     hub.expectSend("send", WORDS);
     let went: Promise<boolean> | undefined;
@@ -565,13 +585,6 @@ describe.each([
 });
 
 describe("a message that only looks like the lost one does not end it when the receipt is unsure too", () => {
-  /** The bubble says it is not sure, with Check: neither gone nor a failure. */
-  const unsure = () => {
-    expect(own()).toHaveLength(1);
-    expect(alert()).toBeNull();
-    expect(buttons(host.querySelector("[data-outbox]"))).toContain(t("chat-outboxbubbles.check"));
-  };
-
   it.each([
     ["before the chat's first page was read here", sendBeforeFirstPage],
     ["right after the chat was opened again", sendOnOpeningAgain],
@@ -583,7 +596,7 @@ describe("a message that only looks like the lost one does not end it when the r
     await noAnswer();
     await settled(500);
     expect(drawn(older.id)).not.toBeNull();
-    unsure();
+    unsureShown();
   });
 
   it.each(["here, before the lines missed meanwhile were read", "on another page"])("the same words from before a send made %s", async (from) => {
@@ -601,7 +614,7 @@ describe("a message that only looks like the lost one does not end it when the r
     receipt = () => operation("unknown", sentId());
     await noAnswer();
     await settled(500);
-    unsure();
+    unsureShown();
   });
 
   it.each(["taken by the hub just before", "waiting in the outbox"])("the copy of an equal send, %s", async (first) => {
