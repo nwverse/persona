@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +34,9 @@ import (
 //  5. After the next read the row lists what waits, in order, and nothing the chat shows already. Where the chat is Orca's
 //     journal, each message is in the list or in the chat, once.
 //  6. The chat never reads finished, or as a turn to mark as read, while Orca works in it or is about to.
+//  7. A delayed edit made on an old row (without expected_queue while the new row is still in flight within
+//     orcaQueueSettle, or with expected_queue at any age) never removes, moves or changes a message the person did not
+//     choose.
 func TestRapidOrcaChatQueue(t *testing.T) {
 	pause := orcaSteerPoll
 	orcaSteerPoll = 0 // no send waits by the clock
@@ -47,11 +51,13 @@ func TestRapidOrcaChatQueue(t *testing.T) {
 					"send":               m.send,
 					"send again":         m.sendAgain,
 					"edit":               m.edit,
+					"edit old row":       m.editOld,
 					"send now":           m.sendNow,
 					"stop":               m.stop,
 					"read":               m.read,
 					"read under way":     m.readUnderWay,
 					"glance":             m.glance,
+					"time passes":        m.pass,
 					"turn ends":          func(*rapid.T) { m.turnEnds() },
 					"turn ends (2)":      func(*rapid.T) { m.turnEnds() },
 					"agent reads":        func(*rapid.T) { m.q.Arrive() },
@@ -86,6 +92,9 @@ type queueMachine struct {
 	orca   string
 	id     string
 
+	clockMu sync.Mutex
+	clock   time.Time
+
 	written  int
 	sends    []map[string]any
 	texts    []string        // every message, by its words
@@ -97,9 +106,12 @@ type queueMachine struct {
 
 func newQueueMachine(rt *rapid.T, t *testing.T, o *orcaisotest.Chats, session string) *queueMachine {
 	steering := rapid.SampledFrom([]string{orcart.SteerInject, orcart.SteerInject, orcart.SteerQueue, ""}).Draw(rt, "steering")
-	m := &queueMachine{T: t, q: o.Queue(session, steering), fake: o.Fake, app: &appRows{}, claude: session == orcaisotest.ChatID,
-		takes: steering == orcart.SteerInject, orca: session, id: "p-" + session, accepted: map[string]bool{}, back: map[string]bool{}, stopped: map[string]bool{},
+	m := &queueMachine{T: t, q: o.Queue(session, steering), fake: o.Fake, claude: session == orcaisotest.ChatID,
+		takes: steering == orcart.SteerInject, orca: session, id: "p-" + session,
+		clock:    time.UnixMilli(1795756224333),
+		accepted: map[string]bool{}, back: map[string]bool{}, stopped: map[string]bool{},
 		pictures: map[string]string{}}
+	m.app = &appRows{now: m.now, id: m.id}
 	o.Fake.Reset()
 	o.ReadInOrca(rapid.Bool().Draw(rt, "read along in Orca"))
 	if rapid.Bool().Draw(rt, "agent slow to read") {
@@ -112,10 +124,34 @@ func newQueueMachine(rt *rapid.T, t *testing.T, o *orcaisotest.Chats, session st
 		m.q.Lag()
 	}
 	m.b = NewBridge(&orcart.Client{MetaPath: o.Fake.MetaPath}, nil, queueLocal{}, func(string, ...any) {})
+	m.b.now = m.now
 	m.b.peer = rpc.New("o", m.app)
 	m.b.bots.at, m.b.tabsPoll, m.b.botsPoll = time.Now(), time.Hour, time.Hour // the chat alone, no bots
 	m.read(rt)
 	return m
+}
+
+func (m *queueMachine) now() time.Time {
+	m.clockMu.Lock()
+	defer m.clockMu.Unlock()
+	return m.clock
+}
+
+func (m *queueMachine) advance(d time.Duration) {
+	m.clockMu.Lock()
+	m.clock = m.clock.Add(d)
+	m.clockMu.Unlock()
+}
+
+func (m *queueMachine) pass(t *rapid.T) {
+	d := rapid.SampledFrom([]time.Duration{
+		250 * time.Millisecond,
+		time.Second,
+		orcaQueueSettle - time.Millisecond,
+		orcaQueueSettle,
+		orcaQueueRest,
+	}).Draw(t, "passes")
+	m.advance(d)
 }
 
 // queueLocal is as much of the node as the bridge needs for a chat's messages: a picture's data is its file here.
@@ -151,8 +187,21 @@ func (queueLocal) Pictures(paths []string) (images []proto.Image) {
 	return images
 }
 
-// appRows are the rows the app was last told.
-type appRows struct{ rows []orcawire.SessionRow }
+// clientView is one waiting-list snapshot a client may hold: supersededAt is zero while it is still the latest row.
+type clientView struct {
+	queued       []string
+	supersededAt time.Time
+	outage       bool // true when this view ended because the chat disappeared (Orca restart)
+}
+
+// appRows are the rows the app was last told, and the earlier waiting lists a delayed client may still hold.
+type appRows struct {
+	mu    sync.Mutex
+	now   func() time.Time
+	id    string
+	rows  []orcawire.SessionRow
+	views []clientView
+}
 
 func (a *appRows) Write(line []byte) (int, error) {
 	var push struct {
@@ -162,18 +211,95 @@ func (a *appRows) Write(line []byte) (int, error) {
 		} `json:"params"`
 	}
 	if json.Unmarshal(line, &push) == nil && push.Event == "runtime.sessions" {
+		a.mu.Lock()
 		a.rows = push.Params.Sessions
+		var cur *orcawire.SessionRow
+		for i := range a.rows {
+			if string(a.rows[i].SessionID) == a.id {
+				cur = &a.rows[i]
+				break
+			}
+		}
+		var next []string
+		if cur != nil {
+			next = slices.Clone(cur.Queued)
+		}
+		switch {
+		case cur == nil:
+			if len(a.views) > 0 && a.views[len(a.views)-1].supersededAt.IsZero() {
+				a.views[len(a.views)-1].supersededAt = a.now()
+				a.views[len(a.views)-1].outage = true
+			}
+		case len(a.views) == 0:
+			a.views = append(a.views, clientView{queued: next})
+		default:
+			last := &a.views[len(a.views)-1]
+			if !last.supersededAt.IsZero() {
+				a.views = append(a.views, clientView{queued: next})
+			} else if !slices.Equal(last.queued, next) {
+				last.supersededAt = a.now()
+				a.views = append(a.views, clientView{queued: next})
+			}
+		}
+		a.mu.Unlock()
 	}
 	return len(line), nil
 }
 
 func (a *appRows) of(id string) *orcawire.SessionRow {
-	for i, row := range a.rows {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, row := range a.rows {
 		if string(row.SessionID) == id {
-			return &a.rows[i]
+			cp := row
+			return &cp
 		}
 	}
 	return nil
+}
+
+// settled reports whether an edit on the current row without expected_queue is guaranteed not to be blocked by the
+// settle window: stated from the pushed row history alone, independent of production fields.
+func (a *appRows) settled(now time.Time, window time.Duration, keep []int, cur []string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.views) == 0 {
+		return false
+	}
+	for _, v := range a.views {
+		if v.supersededAt.IsZero() || now.Sub(v.supersededAt) >= window {
+			continue
+		}
+		if v.outage {
+			return false
+		}
+		// Any non-prefix recent view means an index shifted/shrank recently.
+		if len(v.queued) >= len(cur) || !slices.Equal(v.queued, cur[:len(v.queued)]) {
+			return false
+		}
+		// A recent non-empty prefix view means an edit that omits the newest tail index could come from that older row,
+		// but for one that takes the newest back alone: on the older row it would change nothing.
+		if len(v.queued) > 0 && !slices.Contains(keep, len(cur)-1) && !(len(keep) == len(cur)-1 && slices.IsSorted(keep)) {
+			return false
+		}
+	}
+	return true
+}
+
+// staleViews returns earlier non-empty rows replaced within maxAge (0: any age, for edits with expected_queue).
+func (a *appRows) staleViews(now time.Time, maxAge time.Duration) [][]string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out [][]string
+	for _, v := range a.views {
+		if v.supersededAt.IsZero() || len(v.queued) == 0 {
+			continue
+		}
+		if maxAge == 0 || now.Sub(v.supersededAt) < maxAge {
+			out = append(out, slices.Clone(v.queued))
+		}
+	}
+	return out
 }
 
 // words are messages without their pictures.
@@ -325,10 +451,11 @@ func (m *queueMachine) edit(t *rapid.T) {
 		sense = len(slices.Compact(slices.Sorted(slices.Values(keep)))) == len(keep) && slices.Min(keep) >= 0 && slices.Max(keep) < len(list)
 	}
 	p := map[string]any{"session_id": m.id, "keep": keep}
-	if rapid.Bool().Draw(t, "names what it shows") {
+	named := rapid.Bool().Draw(t, "names what it shows")
+	if named {
 		p["expected_queue"] = append([]string{}, list...)
 	}
-	fresh, unread, before := m.fits(list), words(m.q.Unread()), m.q.Waiting()
+	fresh, settled, unread, before := m.fits(list), named || m.app.settled(m.now(), orcaQueueSettle, keep, list), words(m.q.Unread()), m.q.Waiting()
 	calm := m.meanwhile(t)
 	var was proto.QueueEdit
 	nothing, err := m.ask("session.queue.edit", p, &was)
@@ -339,7 +466,7 @@ func (m *queueMachine) edit(t *rapid.T) {
 	switch {
 	case err != nil && calm && nothing && !slices.Equal(before, m.q.Waiting()):
 		t.Fatalf("keep %v of %q answers that nothing was done (%v), and %q became %q", keep, list, err, before, m.q.Waiting())
-	case err != nil && calm && fresh && sense && !late && len(list) > 0:
+	case err != nil && calm && fresh && settled && sense && !late && len(list) > 0:
 		t.Fatalf("keep %v of %q, which is what is there, answers %v", keep, list, err)
 	case err != nil:
 		return // whatever it asked for is still there (keepsItsWord)
@@ -373,6 +500,70 @@ func (m *queueMachine) edit(t *rapid.T) {
 	left := slices.DeleteFunc(m.typed(), func(s string) bool { return !slices.Contains(kept, s) })
 	if calm && !slices.Equal(left, kept) {
 		t.Fatalf("keep %v of %q leaves %q", keep, list, left)
+	}
+}
+
+// editOld models a delayed client that still holds an earlier row and acts on its indexes: without expected_queue while
+// the replacement row is still in flight (< settle window), or with expected_queue at any age. An edit made on an old
+// row must never remove, move or change a message the person did not choose.
+func (m *queueMachine) editOld(t *rapid.T) {
+	withExpected := rapid.Bool().Draw(t, "stale names what it shows")
+	maxAge := orcaQueueSettle
+	if withExpected {
+		maxAge = 0
+	}
+	views := m.app.staleViews(m.now(), maxAge)
+	if len(views) == 0 {
+		t.Skip("no stale row in flight")
+	}
+	old := rapid.SampledFrom(views).Draw(t, "old row")
+	order := make([]int, len(old))
+	for i := range old {
+		order[i] = i
+	}
+	keep := rapid.Permutation(order).Draw(t, "stale order")
+	keep = keep[:rapid.IntRange(0, len(keep)).Draw(t, "stale kept")]
+	if slices.Equal(keep, order) {
+		t.Skip("no app sends an edit that changes nothing")
+	}
+	p := map[string]any{"session_id": m.id, "keep": keep}
+	if withExpected {
+		p["expected_queue"] = append([]string{}, old...)
+	}
+	before := m.q.Waiting()
+	calm := m.meanwhile(t)
+	var was proto.QueueEdit
+	nothing, err := m.ask("session.queue.edit", p, &was)
+	if err != nil {
+		if calm && nothing && !slices.Equal(before, m.q.Waiting()) {
+			t.Fatalf("stale keep %v of %q answered nothing done (%v), and %q became %q", keep, old, err, before, m.q.Waiting())
+		}
+		return
+	}
+	// If the edit was accepted, the queue it acted on MUST have been the exact list the delayed client showed.
+	if !slices.Equal(was.Queue, old) {
+		t.Fatalf("stale edit keep %v of old row %q acted on different queue %q (expected_queue=%v)", keep, old, was.Queue, withExpected)
+	}
+	kept := []string{}
+	for i, text := range old {
+		if slices.Contains(keep, i) {
+			continue
+		}
+		if slices.Contains(m.typed(), text) {
+			t.Fatalf("stale keep %v of %q leaves %q waiting", keep, old, text)
+		}
+		if !slices.Contains(m.reached(), text) {
+			m.back[text] = true
+		}
+	}
+	for _, i := range keep {
+		if slices.Contains(m.typed(), old[i]) {
+			kept = append(kept, old[i])
+		}
+	}
+	left := slices.DeleteFunc(m.typed(), func(s string) bool { return !slices.Contains(kept, s) })
+	if calm && !slices.Equal(left, kept) {
+		t.Fatalf("stale keep %v of %q leaves %q", keep, old, left)
 	}
 }
 

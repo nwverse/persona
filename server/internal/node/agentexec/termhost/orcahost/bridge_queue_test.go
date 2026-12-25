@@ -21,19 +21,42 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// testClock is a race-free controlled clock for bridge queue tests.
+type testClock struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+func (c *testClock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.at
+}
+
+func (c *testClock) advance(d time.Duration) {
+	c.mu.Lock()
+	c.at = c.at.Add(d)
+	c.mu.Unlock()
+}
+
 // ranBridge is a bridge running against the fake Orca, seen from the node's end of its connection: the rows it last
 // pushed, and all it ever pushed of a chat.
 type ranBridge struct {
-	peer *rpc.Peer
-	mu   sync.Mutex
-	rows map[string]*orcawire.SessionRow
-	told map[string][]orcawire.SessionRow
+	peer  *rpc.Peer
+	clock *testClock
+	mu    sync.Mutex
+	rows  map[string]*orcawire.SessionRow
+	told  map[string][]orcawire.SessionRow
 }
 
-// runBridge runs a bridge on the fake Orca that refreshes every poll.
+// advance moves the bridge's controlled clock forward by d.
+func (r *ranBridge) advance(d time.Duration) { r.clock.advance(d) }
+
+// runBridge runs a bridge on the fake Orca that refreshes every poll, driven by a controlled clock.
 func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridge {
 	t.Helper()
-	r := runBridgeOn(t, &orcart.Client{MetaPath: o.Fake.MetaPath}, &bookBridgeLocal{book: orca.OpenBook("")}, poll)
+	clock := &testClock{at: time.UnixMilli(1795756224333)}
+	r := runBridgeWithClock(t, &orcart.Client{MetaPath: o.Fake.MetaPath}, &bookBridgeLocal{book: orca.OpenBook("")}, poll, clock)
 	t.Cleanup(func() {
 		if bad := o.Fake.Invalid(); len(bad) > 0 {
 			t.Errorf("Orca's schema refused %v", bad)
@@ -42,12 +65,17 @@ func runBridge(t *testing.T, o *orcaisotest.Chats, poll time.Duration) *ranBridg
 	return r
 }
 
-// runBridgeOn runs one on the Orca behind client.
+// runBridgeOn runs one on the Orca behind client with the real wall clock (used by isolated real-Orca tests).
 func runBridgeOn(t *testing.T, client *orcart.Client, local orcahost.BridgeLocal, poll time.Duration) *ranBridge {
+	t.Helper()
+	return runBridgeWithClock(t, client, local, poll, nil)
+}
+
+func runBridgeWithClock(t *testing.T, client *orcart.Client, local orcahost.BridgeLocal, poll time.Duration, clock *testClock) *ranBridge {
 	t.Helper()
 	bridgeEnd, nodeEnd := net.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
-	r := &ranBridge{peer: rpc.New("n", nodeEnd), told: map[string][]orcawire.SessionRow{}}
+	r := &ranBridge{peer: rpc.New("n", nodeEnd), clock: clock, told: map[string][]orcawire.SessionRow{}}
 	r.peer.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil }
 	r.peer.OnEvent = func(event string, params json.RawMessage) {
 		var push struct {
@@ -67,6 +95,9 @@ func runBridgeOn(t *testing.T, client *orcart.Client, local orcahost.BridgeLocal
 	nodeDone, bridgeDone := make(chan error, 1), make(chan error, 1)
 	go func() { nodeDone <- r.peer.Serve(ctx, nodeEnd) }()
 	bridge := orcahost.NewBridge(client, bridgeEnd, local, t.Logf)
+	if clock != nil {
+		orcahost.SetClockForTest(bridge, clock.now)
+	}
 	go func() { bridgeDone <- bridge.Run(ctx, "test", "inst", poll, poll, time.Hour) }()
 	t.Cleanup(func() {
 		cancel()
@@ -135,7 +166,7 @@ func TestOrcaChatListsWhatWaits(t *testing.T) {
 	q.Type("typed", "", "/tmp/shot.png")
 	q.Mail("mail", "report from another agent")
 	before := r.shows(t, codexChat, "second", "")
-	if c := before.Capabilities; c.QueueEdit != nil || c.QueueSendNow != nil {
+	if c := before.Capabilities; c.QueueEdit != orcawire.CapOfferInherit || c.QueueSendNow != orcawire.CapOfferInherit {
 		t.Fatalf("the row takes the queue's actions away: %+v", c)
 	}
 
@@ -325,6 +356,11 @@ func TestOrcaChatQueueEdit(t *testing.T) {
 		t.Fatalf("%d moves for one", n)
 	}
 	r.shows(t, codexChat, "look", "message a", "message b", "message c", "message d")
+	// Right after a reorder, an edit without expected_queue is refused until the new row has settled.
+	if _, refused = edit([]int{0, 1, 3, 4}, nil); refused != "queue_changed/orca_queue_changed" {
+		t.Fatalf("unsettled edit right after reorder answers %q", refused)
+	}
+	r.advance(orcahost.QueueSettleWindowForTest())
 	if answer, refused = edit([]int{0, 1, 3, 4}, nil); refused != "" || !strings.Contains(answer, `"message b"`) {
 		t.Fatalf("take one back answers %s %q", answer, refused)
 	}
@@ -338,6 +374,7 @@ func TestOrcaChatQueueEdit(t *testing.T) {
 		t.Fatalf("it left %v", got)
 	}
 	r.shows(t, codexChat, "look", "message c", "message d") // the refusal has the row read again
+	r.advance(orcahost.QueueSettleWindowForTest())
 	if _, refused = edit([]int{}, nil); refused != "" {
 		t.Fatalf("clearing the queue answers %q", refused)
 	}
@@ -364,6 +401,9 @@ func TestOrcaChatQueueEditTakesNothingOutOfAQueueThatMovedOn(t *testing.T) {
 	if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{2, 1}}); refused != "queue_changed/orca_queue_changed" {
 		t.Fatalf("answers %q", refused)
 	}
+	if n := o.Fake.Count("agentSession.queuedMessageMove"); n != 1 {
+		t.Fatalf("%d moves attempted, want 1 (first row should reach move)", n)
+	}
 	if n := o.Fake.Count("agentSession.queuedMessageDelete"); n != 0 || len(q.Waiting()) != 3 {
 		t.Fatalf("%d taken out, %v wait", n, q.Waiting())
 	}
@@ -388,6 +428,7 @@ func TestOrcaChatQueueEditHandsOverWhatItTookOut(t *testing.T) {
 		t.Fatalf("the agent got %v, %v wait", got, waits)
 	}
 	r.shows(t, codexChat, "message c", "message d")
+	r.advance(orcahost.QueueSettleWindowForTest())
 	q.Next(0, nil, true)
 	if answer, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{1}}); answer != `{"queue":["message c","message d"]}` {
 		t.Fatalf("after a lost answer it says %s %q", answer, refused)
@@ -624,7 +665,7 @@ func TestOrcaChatWithoutAQueue(t *testing.T) {
 	r := runBridge(t, o, 20*time.Millisecond)
 	waitUntil(t, "the chat works", func() bool { return r.row(codexChat).Status == proto.StatusWorking })
 	row := r.row(codexChat)
-	if c := row.Capabilities; len(row.Queued) != 0 || c.QueueEdit == nil || *c.QueueEdit || c.QueueSendNow == nil || *c.QueueSendNow {
+	if c := row.Capabilities; len(row.Queued) != 0 || c.QueueEdit != orcawire.CapNotOffered || c.QueueSendNow != orcawire.CapNotOffered {
 		t.Fatalf("the row %+v %+v", row, c)
 	}
 	reads, polls := o.Fake.Count("agentSession.history"), o.Fake.Count("worktree.ps")
@@ -640,7 +681,7 @@ func TestOrcaChatWithoutAQueue(t *testing.T) {
 	}
 	o.With(func(o *orcaisotest.Chats) { o.Claude = false })
 	waitUntil(t, "the Claude chat closed", func() bool { return r.row(orcaisotest.ChatUUID).Status == proto.StatusOffline })
-	if c := r.row(orcaisotest.ChatUUID).Capabilities; c.QueueEdit == nil || *c.QueueEdit || c.QueueSendNow == nil || *c.QueueSendNow {
+	if c := r.row(orcaisotest.ChatUUID).Capabilities; c.QueueEdit != orcawire.CapNotOffered || c.QueueSendNow != orcawire.CapNotOffered {
 		t.Fatalf("a closed chat offers %+v", c)
 	}
 	if _, refused := r.ask(t, "session.queue.send_now", map[string]any{"session_id": orcaisotest.ChatUUID}); refused != "unsupported/orca_closed" {
@@ -669,4 +710,163 @@ func TestOrcaChatsAtRestAreNotReadForTheirQueue(t *testing.T) {
 	if n := reads(5); n < 4 || n > 8 {
 		t.Fatalf("%d reads in 5 refreshes for one working chat", n)
 	}
+}
+
+// Issue #41561: when a refresh just replaced the queue ids on the row and an app still holding the old row sends an
+// edit without expected_queue, the bridge refuses it with queue_changed instead of touching another message.
+func TestOrcaChatQueueEditRefusesStaleRow(t *testing.T) {
+	t.Run("shifted indexes after head leaves and tail arrives", func(t *testing.T) {
+		o := orcaisotest.NewChats(t)
+		q := o.Queue(codexChat, orcart.SteerInject)
+		q.Run()
+		q.Type("a", "A")
+		q.Type("b", "B")
+		r := runBridge(t, o, 20*time.Millisecond)
+		r.shows(t, codexChat, "A", "B")
+
+		// Agent takes A and someone queues C; the bridge refreshes to [B, C], while the app still shows [A, B].
+		q.End()
+		q.Type("c", "C")
+		r.shows(t, codexChat, "B", "C")
+
+		// App withdraws "A" (keep: [1]) from the old row without expected_queue: must NOT withdraw B.
+		if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{1}}); refused != "queue_changed/orca_queue_changed" {
+			t.Fatalf("stale edit answers %q, want queue_changed/orca_queue_changed", refused)
+		}
+		if got := q.Waiting(); !slices.Equal(got, []string{"B", "C"}) {
+			t.Fatalf("stale edit touched the queue: %v", got)
+		}
+		// Still refused just before the settle window expires, even after refreshes of the unchanged row.
+		r.advance(orcahost.QueueSettleWindowForTest() - time.Millisecond)
+		polls := o.Fake.Count("worktree.ps")
+		waitUntil(t, "unchanged refreshes", func() bool { return o.Fake.Count("worktree.ps") >= polls+2 })
+		if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{1}}); refused != "queue_changed/orca_queue_changed" {
+			t.Fatalf("edit 1ms before settle answers %q", refused)
+		}
+		// An edit that names expected_queue is judged by its texts immediately.
+		if answer, refused := r.ask(t, "session.queue.edit", map[string]any{
+			"session_id": codexChat, "keep": []int{1}, "expected_queue": []string{"B", "C"},
+		}); refused != "" || answer != `{"queue":["B","C"]}` {
+			t.Fatalf("verified edit answers %s %q", answer, refused)
+		}
+		r.shows(t, codexChat, "C")
+		// Once the settle window passes, an edit without expected_queue succeeds.
+		r.advance(orcahost.QueueSettleWindowForTest())
+		if answer, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{}}); refused != "" || answer != `{"queue":["C"]}` {
+			t.Fatalf("settled edit answers %s %q", answer, refused)
+		}
+	})
+
+	t.Run("appended tail not dropped by stale row edit", func(t *testing.T) {
+		o := orcaisotest.NewChats(t)
+		q := o.Queue(codexChat, orcart.SteerInject)
+		q.Run()
+		q.Type("a", "A")
+		q.Type("b", "B")
+		r := runBridge(t, o, 20*time.Millisecond)
+		r.shows(t, codexChat, "A", "B")
+
+		// Someone queues C at the end; refresh pushes [A, B, C] while the app still shows [A, B].
+		q.Type("c", "C")
+		r.shows(t, codexChat, "A", "B", "C")
+
+		// App withdraws "A" (keep: [1]) from the old [A, B] row without expected_queue: must NOT delete C.
+		if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{1}}); refused != "queue_changed/orca_queue_changed" {
+			t.Fatalf("stale edit after append answers %q, want queue_changed/orca_queue_changed", refused)
+		}
+		if got := q.Waiting(); !slices.Equal(got, []string{"A", "B", "C"}) {
+			t.Fatalf("stale edit after append touched the queue: %v", got)
+		}
+		// A fresh edit that keeps index 2 (proving it saw the appended tail) works immediately without waiting.
+		if answer, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{2, 1}}); refused != "" || answer != `{"queue":["A","B","C"]}` {
+			t.Fatalf("fresh edit keeping appended tail answers %s %q", answer, refused)
+		}
+		if got := q.Waiting(); !slices.Equal(got, []string{"C", "B"}) {
+			t.Fatalf("after fresh edit: %v", got)
+		}
+	})
+
+	t.Run("a message just queued can be taken back at once", func(t *testing.T) {
+		o := orcaisotest.NewChats(t)
+		q := o.Queue(codexChat, orcart.SteerInject)
+		q.Run()
+		q.Type("a", "A")
+		q.Type("b", "B")
+		r := runBridge(t, o, 20*time.Millisecond)
+		r.shows(t, codexChat, "A", "B")
+		q.Type("c", "C")
+		r.shows(t, codexChat, "A", "B", "C")
+		if answer, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{0, 1}}); refused != "" || answer != `{"queue":["A","B","C"]}` {
+			t.Fatalf("taking back the newest message answers %s %q", answer, refused)
+		}
+		if got := q.Waiting(); !slices.Equal(got, []string{"A", "B"}) {
+			t.Fatalf("after the newest was taken back: %v", got)
+		}
+	})
+
+	t.Run("first row allows immediate edit without expected_queue", func(t *testing.T) {
+		o := orcaisotest.NewChats(t)
+		q := o.Queue(codexChat, orcart.SteerInject)
+		q.Run()
+		q.Type("a", "A")
+		q.Type("b", "B")
+		r := runBridge(t, o, 20*time.Millisecond)
+		r.shows(t, codexChat, "A", "B")
+		if answer, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{1}}); refused != "" || answer != `{"queue":["A","B"]}` {
+			t.Fatalf("first-row edit answers %s %q", answer, refused)
+		}
+	})
+
+	t.Run("Orca restart within settle window still refuses stale edit", func(t *testing.T) {
+		o := orcaisotest.NewChats(t)
+		q := o.Queue(codexChat, orcart.SteerInject)
+		q.Run()
+		q.Type("a", "A")
+		q.Type("b", "B")
+		r := runBridge(t, o, 20*time.Millisecond)
+		r.shows(t, codexChat, "A", "B")
+
+		o.Fake.Stop()
+		waitUntil(t, "chat unlisted while Orca is away", func() bool { return r.row(codexChat).Status == proto.StatusOffline })
+		q.Withdraw("a")
+		q.Type("c", "C")
+		if err := o.Fake.Start(); err != nil {
+			t.Fatal(err)
+		}
+		r.shows(t, codexChat, "B", "C")
+		if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{1}}); refused != "queue_changed/orca_queue_changed" {
+			t.Fatalf("post-restart stale edit answers %q, want queue_changed/orca_queue_changed", refused)
+		}
+		if got := q.Waiting(); !slices.Equal(got, []string{"B", "C"}) {
+			t.Fatalf("post-restart stale edit touched the queue: %v", got)
+		}
+	})
+
+	// Regression from TestRapidOrcaChatQueue: a queue empties right before Orca restarts and refills after;
+	// the shift timestamp must survive the restart even though shown was empty when Orca went away.
+	t.Run("empty before Orca restart preserves settle window", func(t *testing.T) {
+		o := orcaisotest.NewChats(t)
+		q := o.Queue(codexChat, orcart.SteerInject)
+		q.Run()
+		q.Type("a", "A")
+		r := runBridge(t, o, 20*time.Millisecond)
+		r.shows(t, codexChat, "A")
+
+		q.Withdraw("a")
+		r.shows(t, codexChat)
+
+		o.Fake.Stop()
+		waitUntil(t, "chat unlisted while Orca is away", func() bool { return r.row(codexChat).Status == proto.StatusOffline })
+		q.Type("b", "B")
+		if err := o.Fake.Start(); err != nil {
+			t.Fatal(err)
+		}
+		r.shows(t, codexChat, "B")
+		if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{}}); refused != "queue_changed/orca_queue_changed" {
+			t.Fatalf("stale edit after empty+restart answers %q, want queue_changed/orca_queue_changed", refused)
+		}
+		if got := q.Waiting(); !slices.Equal(got, []string{"B"}) {
+			t.Fatalf("stale edit after empty+restart touched the queue: %v", got)
+		}
+	})
 }

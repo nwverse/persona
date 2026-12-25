@@ -328,6 +328,8 @@ func (s *Store) ReloadFromDiskLocked() error {
 		s.saveSeq = fresh.saveSeq
 	}
 	s.stagedKBCache = nil
+	s.kbProjects = fresh.kbProjects
+	s.kbProjectsLoaded = fresh.kbProjectsLoaded
 	s.txnActive.Store(false)
 	s.saveMu.Unlock()
 	s.pendingDehydrateEntries = nil
