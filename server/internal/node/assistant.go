@@ -2451,14 +2451,14 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			Compact struct {
 				Post int `json:"post_tokens"`
 			} `json:"compact_metadata"`
-			ParentToolUseID *string                     `json:"parent_tool_use_id"`
-			IsError         bool                        `json:"is_error"`
-			Result          string                      `json:"result"`
-			InterruptAt     string                      `json:"interrupt_at"`
-			Errors          json.RawMessage             `json:"errors"`
-			LocalCommand    string                      `json:"local_command_source"`
-			Reason          string                      `json:"reason"` // tuiFallbackSubtype: why interactive did not start
-			ModelUsage      map[string]claudeModelUsage `json:"modelUsage"`
+			ParentToolUseID *string                         `json:"parent_tool_use_id"`
+			IsError         bool                            `json:"is_error"`
+			Result          string                          `json:"result"`
+			InterruptAt     string                          `json:"interrupt_at"`
+			Errors          json.RawMessage                 `json:"errors"`
+			LocalCommand    string                          `json:"local_command_source"`
+			Reason          string                          `json:"reason"` // tuiFallbackSubtype: why interactive did not start
+			ModelUsage      map[string]assistant.ModelUsage `json:"modelUsage"`
 		}
 		if err := json.Unmarshal(line, &ev); err != nil {
 			p.invalidateUpdateTasks()
@@ -2718,7 +2718,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 			p.interruptedAt = steerrest.ObserveInterrupt(p.interruptedAt, ev.Result, ev.InterruptAt, time.Now()) // transcript time beats read time (#33624 R2-Q3)
 			p.manual, p.releaseCompaction = false, false
 			p.compactLang, p.compactCanceled = "", false
-			window := reportedWindow(ev.ModelUsage, p.replyModel)
+			window := nodeassistant.ReportedWindow(ev.ModelUsage, p.replyModel)
 			changed, idleAt := p.followWindow(window), p.compactIdleAt
 			p.compacting = false
 			if !recovering {
