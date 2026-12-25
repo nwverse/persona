@@ -1541,6 +1541,15 @@ func (d *Devices) Sessions(id string) ([]proto.Session, bool) {
 	return m.sessionList(), true
 }
 
+// SessionDeltaSince returns the merged SessionDelta since sinceRev for machine id; false when no such machine exists.
+func (d *Devices) SessionDeltaSince(id string, sinceRev uint64) (SessionDelta, bool) {
+	m := d.machineByID(id)
+	if m == nil {
+		return NewFullSessionDelta(0), false
+	}
+	return m.sessionDeltaSince(sinceRev), true
+}
+
 // SessionsSnapshot returns machine id's sessions together with whether that exact snapshot
 // is complete enough to prune absent state marks, read under the same machine lock.
 func (d *Devices) SessionsSnapshot(id string) ([]proto.Session, bool, bool) {

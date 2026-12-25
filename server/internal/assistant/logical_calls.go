@@ -1248,6 +1248,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		PublishSoon:                 s.publishSoon,
 		AppendFeedItem:              s.appendFeedItem,
 		SetSessions:                 s.setSessions,
+		SetSessionsFromNode:         s.setSessionsFromNode,
 		InOrder:                     s.inOrder,
 		ForgetSearchRefusals: func() {
 			if search := s.search.Load(); search != nil {

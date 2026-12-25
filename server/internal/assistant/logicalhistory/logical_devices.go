@@ -630,6 +630,73 @@ func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
 	return list, found && err == nil
 }
 
+type sessionDeltaSource interface {
+	SessionDeltaSince(id string, sinceRev uint64) (devices.SessionDelta, bool)
+}
+
+// SessionDeltaSince forwards the underlying device delta and maps any changed or removed physical segment IDs
+// to their logical conversation IDs using the exact PhysicalAliases lookup used by projectSessions.
+// Cross-machine logical roots or non-canonical machine aliases conservatively fall back to a full delta.
+func (d *logicalDevices) SessionDeltaSince(machine string, sinceRev uint64) (devices.SessionDelta, bool) {
+	src, ok := d.Devices.(sessionDeltaSource)
+	if !ok {
+		return devices.NewFullSessionDelta(0), false
+	}
+	delta, found := src.SessionDeltaSince(machine, sinceRev)
+	if !found || delta.IsFull() {
+		return delta, found
+	}
+	if d.Devices.Canonical(machine) != machine {
+		return delta.AsFull(), true
+	}
+	rows, index, err := d.s.ReadLogicalIndex(true, true)
+	if err != nil {
+		return delta.AsFull(), true
+	}
+	// If this machine hosts any logical conversation with segments on another machine, fall back to full so
+	// cross-machine segment transitions are never missed. Always mark same-machine switched logical roots
+	// (Epoch > 1) dirty because their projected Revision can advance independently of physical rows.
+	for _, c := range rows {
+		if !d.sameMachine(c.MachineID, machine) {
+			continue
+		}
+		for _, seg := range c.Segments {
+			if !d.sameMachine(seg.MachineID, machine) {
+				return delta.AsFull(), true
+			}
+		}
+		if c.Epoch > 1 && c.SessionID != "" {
+			delta = delta.WithChanged(c.SessionID)
+		}
+	}
+	if len(delta.Changed()) == 0 && len(delta.Removed()) == 0 {
+		return delta, true
+	}
+	aliases := d.s.w.PhysicalAliases(machine)
+	lookup := conversationhistory.IndexLookup(index, func(string) []string { return aliases })
+	addLogical := func(physID string) bool {
+		c, lookupErr := lookup(machine, physID)
+		if lookupErr != nil {
+			return false
+		}
+		if c != nil && c.SessionID != "" {
+			delta = delta.WithChanged(c.SessionID)
+		}
+		return true
+	}
+	for id := range delta.Changed() {
+		if !addLogical(id) {
+			return delta.AsFull(), true
+		}
+	}
+	for id := range delta.Removed() {
+		if !addLogical(id) {
+			return delta.AsFull(), true
+		}
+	}
+	return delta, true
+}
+
 func (d *logicalDevices) readSessions(dst []proto.Session, machine string, useLastGood bool) ([]proto.Session, bool, error) {
 	list, found, _, _, err := d.ReadSessionsSnapshot(dst, machine, useLastGood, nil)
 	return list, found, err
