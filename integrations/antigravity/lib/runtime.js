@@ -1570,7 +1570,8 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
         !Number.isInteger(turn.firstNativeStep) || turn.steering)) return;
     return steps.find(s => s.type === "CHECKPOINT" && s.status === "DONE" &&
       s.step_index > turn.exportedBaseMax && (!turn.pin || (Number.isInteger(s.step_index) &&
-        s.step_index >= turn.firstNativeStep && Date.parse(s.created_at) >= turn.writeStarted)));
+        // Antigravity dates steps to the second: the index tells this prompt's checkpoint from an earlier one.
+        s.step_index >= turn.firstNativeStep && atOrAfter(Date.parse(s.created_at), turn.writeStarted))));
   }
   function observeCompaction(rawId, pid, turn, steps, params, acp, branch) {
     const silent = params.silent_compaction === true;
