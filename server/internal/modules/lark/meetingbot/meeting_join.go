@@ -579,6 +579,8 @@ func pickReason(err error) larkmeetingwire.LarkMeetingJoinReason {
 		return larkmeetingwire.LarkMeetingJoinReasonSecurityBlocked
 	case 121016:
 		return larkmeetingwire.LarkMeetingJoinReasonAgentsNotAllowed
+	case 121027:
+		return larkmeetingwire.LarkMeetingJoinReasonAiSummaryOff
 	}
 	return larkmeetingwire.LarkMeetingJoinReasonJoinFailed
 }
@@ -634,8 +636,11 @@ func reasonMessage(lang i18n.Lang, reason larkmeetingwire.LarkMeetingJoinReason,
 		reason = larkmeetingwire.LarkMeetingJoinReasonJoinFailed
 	}
 	key := "hub-meeting_join.reason_" + string(reason)
-	if organizer && reason == larkmeetingwire.LarkMeetingJoinReasonAgentsNotAllowed {
-		key += "_organizer"
+	if organizer {
+		switch reason {
+		case larkmeetingwire.LarkMeetingJoinReasonAgentsNotAllowed, larkmeetingwire.LarkMeetingJoinReasonAiSummaryOff:
+			key += "_organizer"
+		}
 	}
 	return i18n.T(lang, key)
 }
