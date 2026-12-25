@@ -230,4 +230,11 @@ func TestChatOf(t *testing.T) {
 	if got := ChatOf(nil, "", "persona-1"); got != "" {
 		t.Errorf("without a bridge or a book: %q", got)
 	}
+	// Both are listed under the session they share: the later one, whatever order the list is read in.
+	both := map[string]string{"oc-old": "shared", "oc-new": "shared"}
+	for range 20 {
+		if got := ChatOf(both, path, "shared"); got != "oc-new" {
+			t.Fatalf("two chats of one session: %q", got)
+		}
+	}
 }

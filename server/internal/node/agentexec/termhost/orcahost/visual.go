@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"html"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -58,7 +59,18 @@ var (
 	visualPictureRe = lazyre.New(`(?i)(<img\b[^>]*?\ssrc\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`)
 	// elsewhereRe: a picture that is no file of this computer: a web address, data: and the like (not C:\…, nor file:).
 	elsewhereRe = lazyre.New(`(?i)^(?://|[a-z][a-z0-9+.-]+:)`)
+	// pictureFileRe is what Orca takes for a picture's file: a path or a name with one of these endings.
+	pictureFileRe = lazyre.New(`(?i)^(?:file://|[a-z]:[\\/]|/[^/]|(?:\./)?[^\s./\\:#?]).*\.(?:png|jpe?g|gif|webp|avif|bmp|svg)$`)
 )
+
+// pictureFile: src, as a page has it, may be a picture in the chat's folder, so Orca can be asked for it.
+func pictureFile(src string) bool {
+	if elsewhereRe.MatchString(src) && !strings.HasPrefix(strings.ToLower(src), "file:") || len(src) > 1024 {
+		return false
+	}
+	up := slices.Contains(strings.FieldsFunc(src, func(r rune) bool { return r == '/' || r == '\\' }), "..")
+	return !up && pictureFileRe.MatchString(src)
+}
 
 // ReadVisual is the page named file of Orca's chat, ready for a client's HTML sandbox: Persona's theme given to Orca's
 // variables, and the pictures of the chat's folder in the page. smaller draws a picture that is too large for that at a
@@ -107,7 +119,7 @@ func (p *visualPictures) fill(ctx context.Context, page string) string {
 	read := map[string]string{}
 	for _, m := range visualPictureRe.FindAllStringSubmatchIndex(page, -1) {
 		src := html.UnescapeString(strings.TrimSpace(page[max(m[4], m[6], m[8]):max(m[5], m[7], m[9])]))
-		if src == "" || elsewhereRe.MatchString(src) && !strings.HasPrefix(strings.ToLower(src), "file:") {
+		if !pictureFile(src) {
 			continue
 		}
 		url, known := read[src]

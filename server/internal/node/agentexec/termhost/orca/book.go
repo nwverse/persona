@@ -185,24 +185,36 @@ func (b *Book) Entry(orca string) (Entry, bool) {
 }
 
 // ChatOf is the Orca session id of the chat a Persona session is, "" when none is known: one the bridge lists now
-// (listed: Orca session id → Persona session id), else the one of the book at path seen last. ids are the session's id
-// and, where it has one, its agent's own: a chat no longer listed is found by its agent's session too, which is what its
-// transcript goes by then.
+// (listed: Orca session id → Persona session id), else one of the book at path; of several, as when a chat was closed and
+// its agent's session opened again in another, the one seen last. ids are the session's id and, where it has one, its
+// agent's own: a chat no longer listed is found by its agent's session too, which is what its transcript goes by then.
 func ChatOf(listed map[string]string, path string, ids ...string) string {
-	for orca, persona := range listed {
-		if persona != "" && slices.Contains(ids, persona) {
-			return orca
+	book := OpenBook(path).byOrca
+	mine := func(id string) bool { return id != "" && slices.Contains(ids, id) }
+	best, last := "", int64(0)
+	take := func(chat string) {
+		seen := int64(0)
+		if e := book[chat]; e != nil {
+			seen = e.Seen
+		}
+		if best == "" || seen > last || seen == last && chat > best {
+			best, last = chat, seen
 		}
 	}
-	best := Entry{}
-	for _, e := range OpenBook(path).byOrca {
-		for _, id := range ids {
-			if id != "" && (e.Persona == id || e.Provider == id) && (e.Seen > best.Seen || e.Seen == best.Seen && e.Orca > best.Orca) {
-				best = *e
-			}
+	for chat, persona := range listed {
+		if mine(persona) {
+			take(chat)
 		}
 	}
-	return best.Orca
+	if best != "" {
+		return best
+	}
+	for chat, e := range book {
+		if mine(e.Persona) || mine(e.Provider) {
+			take(chat)
+		}
+	}
+	return best
 }
 
 // Flush writes the book when it changed, at most every few seconds (any time when force), keeping the BookMax chats
