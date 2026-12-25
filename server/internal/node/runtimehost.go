@@ -1163,7 +1163,7 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		rh.attachRuntimeDriver(h, hello)
 		runtimeextras.LogRuntime(rh.logger.Printf, "connected", hello.Runtime, h.serial, hello.Version, nil)
 		rh.claimCodex(h, hello.CodexClaims)
-		if (rh.autoCompanions || h.relayExt != "" || hello.Driver != nil) && (hello.Launcher != "" || len(hello.Launchers) > 0) {
+		if cursor.LendsAssistantCap(hello.Runtime) || (rh.autoCompanions || h.relayExt != "" || hello.Driver != nil) && (hello.Launcher != "" || len(hello.Launchers) > 0) {
 			if n := rh.current(); n != nil && n.runtimePeer() != nil {
 				_ = n.runtimePeer().Notify("launchers.changed", map[string]any{})
 			}

@@ -20,11 +20,6 @@ import (
 // senderAsk bounds the look for a line's sender on the assistant's computer.
 const senderAsk = 30 * time.Second
 
-// nodeCaller is the host's call to a computer's node (platform.Base.Call).
-type nodeCaller interface {
-	Call(ctx context.Context, device, method string, params, out any) error
-}
-
 // The lines typed into the Agents' sessions on a computer (step 3 of #22393): the node reports each user line its
 // Agents' transcripts gain (assistantwire.MethodOwnerLines, #22405), with what it saw of the sender, once the manager
 // asks for them (NodeConfigureCall); the manager judges each with owner_messages' rule (source.ReportedLine) and keeps
@@ -106,14 +101,13 @@ func (w Words) sentFrom(ctx context.Context, machine, assistantMachine string, l
 	if len(qs) == 0 || assistantMachine == "" || assistantMachine == machine {
 		return nil, true
 	}
-	caller, ok := w.host.(nodeCaller)
-	if !ok {
+	if w.caller == nil {
 		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, senderAsk)
 	defer cancel()
 	var res proto.SendersResult
-	if err := caller.Call(ctx, assistantMachine, proto.MethodSessionsSenders, proto.SendersRequest{Lines: qs}, &res); err != nil {
+	if err := w.caller.Call(ctx, assistantMachine, proto.MethodSessionsSenders, proto.SendersRequest{Lines: qs}, &res); err != nil {
 		if !strings.Contains(err.Error(), "unknown method") {
 			w.host.Logf("assistant: owner words: senders on %s: %v", assistantMachine, err)
 		}

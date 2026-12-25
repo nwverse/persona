@@ -682,6 +682,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 		conclusion string
 		url        string
 		summary    string
+		fromStatus bool // legacy commit status, not a GitHub Actions check run
 	}
 	checks := "none"
 	var failedItems []failedCheckItem
@@ -697,7 +698,7 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			}
 			failedItems = append(failedItems, failedCheckItem{
 				id: st.ID, name: name, conclusion: strings.ToLower(strings.TrimSpace(st.State)),
-				url: strings.TrimSpace(st.TargetURL), summary: strings.TrimSpace(st.Description),
+				url: strings.TrimSpace(st.TargetURL), summary: strings.TrimSpace(st.Description), fromStatus: true,
 			})
 		}
 	}
@@ -786,18 +787,61 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			return failedItems[i].id < failedItems[j].id
 		})
 		var names, digest []string
+		digestSeen := map[string]bool{}
+		// Every failing check run counts separately, even same-named runs from distinct providers;
+		// only a legacy commit status is merged away when a check run already carries its identity.
+		var runKeys map[string]bool
+		statusKeys := make([]string, 0)
+		count := 0
+		allCancelled := true
 		for _, item := range failedItems {
 			if item.name != "" && !slices.Contains(names, item.name) && len(names) < 3 {
 				names = append(names, item.name)
 			}
-			if key := NormalizedFailingCheckIdentity(item.name, item.id); key != "" && !slices.Contains(digest, key) {
+			baseKey := NormalizedFailingCheckIdentity(item.name, item.id)
+			key := baseKey
+			if item.conclusion == "cancelled" && key != "" {
+				// Cancellation is not a real failed re-run: suffix its identity so a later genuine
+				// failure observed without the intervening pending snapshot announces as a new episode.
+				key += ":cancelled"
+			}
+			if key != "" && !digestSeen[key] {
+				digestSeen[key] = true
 				digest = append(digest, key)
 			}
+			if item.conclusion != "cancelled" {
+				allCancelled = false
+			}
+			if item.fromStatus {
+				if baseKey != "" {
+					statusKeys = append(statusKeys, baseKey)
+				}
+				continue
+			}
+			count++
+			if baseKey != "" {
+				if runKeys == nil {
+					runKeys = map[string]bool{}
+				}
+				runKeys[baseKey] = true
+			}
+		}
+		seenStatus := map[string]bool{}
+		for _, key := range statusKeys {
+			if seenStatus[key] || runKeys[key] {
+				continue
+			}
+			seenStatus[key] = true
+			count++
 		}
 		sort.Strings(digest)
 		digestStr := strings.Join(digest, ",")
 		if checksTruncated {
-			digestStr = "truncated"
+			if allCancelled {
+				digestStr = "truncated:cancelled"
+			} else {
+				digestStr = "truncated"
+			}
 		}
 		failing = FailingCheck{
 			id:         failedItems[0].id,
@@ -805,9 +849,8 @@ func readGitHubChecks(ctx context.Context, get Getter, repo, headSHA string) (st
 			conclusion: failedItems[0].conclusion,
 			url:        failedItems[0].url,
 			summary:    failedItems[0].summary,
-			// Distinct identities, matching digest: a legacy status plus the same-named check run is one check.
-			count:  len(digest),
-			digest: digestStr,
+			count:      count,
+			digest:     digestStr,
 		}
 	}
 	return checks, failing, nil

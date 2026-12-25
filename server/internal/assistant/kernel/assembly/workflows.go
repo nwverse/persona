@@ -33,9 +33,34 @@ type workoutsPorts struct {
 	SaveLocked            func(sc *schedule.Schedule, tasks []schedule.Task) error
 }
 
-// NewWorkouts constructs workout uploads on the root's narrow ports.
+// NewWorkouts constructs workout uploads on the root's narrow ports. Required platform, schedule, and Health
+// authority ports are verified at construction time so none can be silently dropped.
 func NewWorkouts(base platform.Base, routes platform.Routes, p WorkoutsPorts) *workouts.Component {
-	return workouts.New(workoutsHost{Base: base, Routes: routes, workoutsPorts: p})
+	requireWorkoutsPorts(base, routes, p)
+	h := workoutsHost{Base: base, Routes: routes, workoutsPorts: p}
+	return workouts.New(h, workouts.WithAuthority(h))
+}
+
+func requireWorkoutsPorts(base platform.Base, routes platform.Routes, p WorkoutsPorts) {
+	checks := []struct {
+		name string
+		ok   bool
+	}{
+		{"Base", base != nil},
+		{"Routes", routes != nil},
+		{"HealthWorkoutReceived", p.HealthWorkoutReceived != nil},
+		{"HealthWorkoutReport", p.HealthWorkoutReport != nil},
+		{"HealthClaimed", p.HealthClaimed != nil},
+		{"HealthWorkoutsBlocked", p.HealthWorkoutsBlocked != nil},
+		{"HealthExtensions", p.HealthExtensions != nil},
+		{"LockedSchedule", p.LockedSchedule != nil},
+		{"SaveLocked", p.SaveLocked != nil},
+	}
+	for _, check := range checks {
+		if !check.ok {
+			panic("assembly.NewWorkouts: missing required port " + check.name)
+		}
+	}
 }
 
 type workoutsHost struct {
@@ -43,6 +68,11 @@ type workoutsHost struct {
 	platform.Routes
 	workoutsPorts
 }
+
+var (
+	_ workouts.Host          = workoutsHost{}
+	_ workouts.AuthorityPort = workoutsHost{}
+)
 
 func (h workoutsHost) HealthWorkoutReceived(ctx context.Context, w assistantwire.StrengthWorkout) error {
 	return h.workoutsPorts.HealthWorkoutReceived(ctx, w)
@@ -143,9 +173,46 @@ type memoryDreamPorts struct {
 	ShadowedAssistant       func(ctx context.Context, machine, id string) bool
 }
 
-// NewMemoryDream constructs memory dreaming on the root's narrow ports.
+// NewMemoryDream constructs memory dreaming on the root's narrow ports. Required platform and collaborator ports are
+// verified at construction time so none can be silently dropped.
 func NewMemoryDream(base platform.Base, routes platform.Routes, p MemoryDreamPorts) *memorydream.Component {
+	requireMemoryDreamPorts(base, routes, p)
 	return memorydream.New(memoryDreamHost{Base: base, Routes: routes, memoryDreamPorts: p})
+}
+
+func requireMemoryDreamPorts(base platform.Base, routes platform.Routes, p MemoryDreamPorts) {
+	checks := []struct {
+		name string
+		ok   bool
+	}{
+		{"Base", base != nil},
+		{"Routes", routes != nil},
+		{"Binding", p.Binding != nil},
+		{"ConversationAvailable", p.ConversationAvailable != nil},
+		{"ConversationIDAvailable", p.ConversationIDAvailable != nil},
+		{"ConversationRowSpace", p.ConversationRowSpace != nil},
+		{"HasBotInboxItem", p.HasBotInboxItem != nil},
+		{"HistorySession", p.HistorySession != nil},
+		{"HoldDeletes", p.HoldDeletes != nil},
+		{"InboxConfigFresh", p.InboxConfigFresh != nil},
+		{"IsAssistantRow", p.IsAssistantRow != nil},
+		{"JustMeNow", p.JustMeNow != nil},
+		{"KBWriteAllowed", p.KBWriteAllowed != nil},
+		{"Knowledge", p.Knowledge != nil},
+		{"LogicalIndex", p.LogicalIndex != nil},
+		{"Models", p.Models != nil},
+		{"OriginBlocked", p.OriginBlocked != nil},
+		{"OwnerStyle", p.OwnerStyle != nil},
+		{"PhysicalLogicalIndex", p.PhysicalLogicalIndex != nil},
+		{"QueryInboxConfig", p.QueryInboxConfig != nil},
+		{"ReadNotedSpaces", p.ReadNotedSpaces != nil},
+		{"ShadowedAssistant", p.ShadowedAssistant != nil},
+	}
+	for _, check := range checks {
+		if !check.ok {
+			panic("assembly.NewMemoryDream: missing required port " + check.name)
+		}
+	}
 }
 
 type memoryDreamHost struct {
@@ -153,6 +220,8 @@ type memoryDreamHost struct {
 	platform.Routes
 	memoryDreamPorts
 }
+
+var _ memorydream.Host = memoryDreamHost{}
 
 func (h memoryDreamHost) Binding(ctx context.Context) memorydream.Binding {
 	return h.memoryDreamPorts.Binding(ctx)

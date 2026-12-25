@@ -27,7 +27,8 @@ data class SpatialWorkspaceBoardState(
     val errorKey: String? = null,
     val errorDetail: String? = null,
 ) {
-    val canWrite: Boolean get() = board?.canWrite == true
+    val isBoardEnabled: Boolean get() = settings?.enabled != false
+    val canWrite: Boolean get() = isBoardEnabled && board?.canWrite == true
     val revision: Long get() = board?.revision ?: 0L
     val columns: List<WorkspaceBoardColumn> get() = board?.columns.orEmpty()
 

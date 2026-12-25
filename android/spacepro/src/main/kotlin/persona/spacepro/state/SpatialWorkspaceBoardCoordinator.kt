@@ -77,7 +77,13 @@ class SpatialWorkspaceBoardCoordinator(
         }
         try {
             val settings = withContext(ioDispatcher) { api.readSettings() }
-            val board = withContext(ioDispatcher) { api.readBoard() }
+            val board = when {
+                settings is WorkspaceBoardSettingResult.Loaded && !settings.settings.enabled ->
+                    persona.core.contracts.api.WorkspaceBoardReadResult.Loaded(
+                        persona.core.contracts.WorkspaceBoardState(revision = 0L, canWrite = false),
+                    )
+                else -> withContext(ioDispatcher) { api.readBoard() }
+            }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider() || seq != refreshSeq || startCommitSeq != mutationCommitSeq) {
                     if (hubGen == hubGenerationProvider() && seq == refreshSeq) {
@@ -129,36 +135,8 @@ class SpatialWorkspaceBoardCoordinator(
             }
         }
         if (!claimed) return false
-        return try {
-            val result = withContext(ioDispatcher) { api.putSettings(enabled) }
-            synchronized(stateLock) {
-                if (hubGen != hubGenerationProvider()) return false
-                val nextBusy = _state.value.busyKeys - SpatialWorkspaceBoardPolicy.BUSY_SETTINGS
-                when (result) {
-                    is WorkspaceBoardSettingResult.Loaded -> {
-                        mutationCommitSeq += 1L
-                        refreshSeq += 1L
-                        _state.value = _state.value.copy(busyKeys = nextBusy, settings = result.settings)
-                        true
-                    }
-                    is WorkspaceBoardSettingResult.Unsupported -> {
-                        _state.value = _state.value.copy(
-                            busyKeys = nextBusy,
-                            supported = false,
-                            errorKey = SpatialWorkspaceBoardPolicy.ERROR_UNSUPPORTED,
-                        )
-                        false
-                    }
-                    is WorkspaceBoardSettingResult.Failed -> {
-                        _state.value = _state.value.copy(
-                            busyKeys = nextBusy,
-                            errorKey = SpatialWorkspaceBoardPolicy.ERROR_REQUEST_FAILED,
-                            errorDetail = SpatialWorkspaceBoardPolicy.redact(result.message),
-                        )
-                        false
-                    }
-                }
-            }
+        val result = try {
+            withContext(ioDispatcher) { api.putSettings(enabled) }
         } catch (ce: CancellationException) {
             synchronized(stateLock) {
                 if (hubGen == hubGenerationProvider()) {
@@ -175,7 +153,95 @@ class SpatialWorkspaceBoardCoordinator(
                     errorDetail = SpatialWorkspaceBoardPolicy.redact(error.message),
                 )
             }
-            false
+            return false
+        }
+
+        // Phase 1: commit settings write unconditionally under hubGen fence and bump commit/refresh fences.
+        val reloadFence: Pair<Long, Long>? = synchronized(stateLock) {
+            if (hubGen != hubGenerationProvider()) return false
+            val nextBusy = _state.value.busyKeys - SpatialWorkspaceBoardPolicy.BUSY_SETTINGS
+            when (result) {
+                is WorkspaceBoardSettingResult.Loaded -> {
+                    mutationCommitSeq += 1L
+                    refreshSeq += 1L
+                    if (!result.settings.enabled) {
+                        _state.value = _state.value.copy(
+                            busyKeys = nextBusy,
+                            loaded = true,
+                            supported = true,
+                            settings = result.settings,
+                            errorKey = null,
+                            errorDetail = null,
+                        )
+                        null
+                    } else {
+                        _state.value = _state.value.copy(
+                            loaded = true,
+                            loading = false,
+                            supported = true,
+                            settings = result.settings,
+                            errorKey = null,
+                            errorDetail = null,
+                        )
+                        refreshSeq to mutationCommitSeq
+                    }
+                }
+                is WorkspaceBoardSettingResult.Unsupported -> {
+                    _state.value = _state.value.copy(
+                        busyKeys = nextBusy,
+                        supported = false,
+                        errorKey = SpatialWorkspaceBoardPolicy.ERROR_UNSUPPORTED,
+                    )
+                    return false
+                }
+                is WorkspaceBoardSettingResult.Failed -> {
+                    _state.value = _state.value.copy(
+                        busyKeys = nextBusy,
+                        errorKey = SpatialWorkspaceBoardPolicy.ERROR_REQUEST_FAILED,
+                        errorDetail = SpatialWorkspaceBoardPolicy.redact(result.message),
+                    )
+                    return false
+                }
+            }
+        }
+        if (reloadFence == null) return true
+
+        // Phase 2: follow-up board reload fenced strictly on (reloadSeq, reloadCommitSeq).
+        val (reloadSeq, reloadCommitSeq) = reloadFence
+        val reloadResult = try {
+            Result.success(withContext(ioDispatcher) { api.readBoard() })
+        } catch (ce: CancellationException) {
+            synchronized(stateLock) {
+                if (hubGen == hubGenerationProvider()) {
+                    _state.value = _state.value.copy(busyKeys = _state.value.busyKeys - SpatialWorkspaceBoardPolicy.BUSY_SETTINGS)
+                }
+            }
+            throw ce
+        } catch (error: Throwable) {
+            Result.failure(error)
+        }
+
+        return synchronized(stateLock) {
+            if (hubGen != hubGenerationProvider()) return false
+            val cleared = _state.value.copy(busyKeys = _state.value.busyKeys - SpatialWorkspaceBoardPolicy.BUSY_SETTINGS)
+            if (reloadSeq != refreshSeq || reloadCommitSeq != mutationCommitSeq) {
+                _state.value = cleared
+                true
+            } else if (reloadResult.isSuccess) {
+                _state.value = SpatialWorkspaceBoardReducer.applyLoaded(
+                    cleared,
+                    hubGen,
+                    result,
+                    reloadResult.getOrThrow(),
+                )
+                true
+            } else {
+                _state.value = cleared.copy(
+                    errorKey = SpatialWorkspaceBoardPolicy.ERROR_REQUEST_FAILED,
+                    errorDetail = SpatialWorkspaceBoardPolicy.redact(reloadResult.exceptionOrNull()?.message),
+                )
+                false
+            }
         }
     }
 

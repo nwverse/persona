@@ -10,7 +10,8 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024
 export { extractShellGates, matchShellGate }
 
 // The commands the assistant's tools gate, as the node (runtime: its connection) last listed them; not ready until they
-// are read, and again once the hub has been away.
+// are read, and again once the hub has been away. An empty list is no answer: the node gives one while it cannot tell whose
+// the request is.
 export function createGateRules(runtime, log) {
   let rules = [], ready = false, epoch = 0
   const unread = () => { rules = []; ready = false }
@@ -20,7 +21,7 @@ export function createGateRules(runtime, log) {
     reset() { epoch++; unread() },
     async tools() {
       const at = epoch, list = await runtime().tools({ assistant: true })
-      if (runtime().hubConnected && epoch === at) {
+      if (list.length && runtime().hubConnected && epoch === at) {
         rules = extractShellGates(list)
         ready = true
       }

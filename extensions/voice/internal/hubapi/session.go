@@ -52,7 +52,7 @@ type Session struct {
 	// Empty for the agents the apps know (Claude Code, Codex, a compatible CLI).
 	AgentLabel      string `json:"agent_label,omitempty"`
 	Model           string `json:"model,omitempty"`
-	*SessionPending        // One word for both optional switches, inlined on the wire.
+	*SessionPending        // One word for optional changes, inlined on the wire.
 	// Origin is who opened an assistant conversation and OriginRef what of (docs/protocol/protocol.md"Origin of assistant chats"):
 	// user, channel, inbox, task, spawned, lark_agent, extension; "" is the user's. Set by the manager's fleet from
 	// the assistant's snapshot (internal/assistant/fleet.go).
@@ -176,6 +176,11 @@ const (
 	TurnErrorMediaBudgetExceeded = "media_budget_exceeded"
 	// TurnErrorContextStalled marks repeated timeouts without a confirmed reply in this segment.
 	TurnErrorContextStalled = "context_stalled"
+	// TurnErrorForegroundUnconfirmed marks an Antigravity foreground released at its deadline with an
+	// unconfirmed outcome (TurnErrorKind user, no automatic retry): the result is unknown, not a model
+	// service failure. While background work is still live the session shows that background work instead
+	// of a model error (#39600).
+	TurnErrorForegroundUnconfirmed = "foreground_unconfirmed"
 	// TurnErrorContextTooLong: the conversation's input (prompt, messages or tool history) exceeds the model or
 	// gateway's context-length ceiling, including gateway forms such as "prompt length <N> exceeds max length <M>"
 	// (#24951). Compacting the conversation or starting a new one is the recovery; the node also heals a trailing
@@ -200,7 +205,7 @@ const (
 	TurnErrorUpstreamInvalidArgument = "upstream_invalid_argument"
 )
 
-// SessionPending holds the optional switches for a session. Both fields are peers on the wire.
+// SessionPending holds the optional switches for a session. Fields are peers on the wire. Copy before writing: session rows share this pointer.
 type SessionPending struct {
 	PendingSwitch *PendingSwitch `json:"pending_switch,omitempty"`
 	PendingModel  *QueuedModel   `json:"pending_model,omitempty"`

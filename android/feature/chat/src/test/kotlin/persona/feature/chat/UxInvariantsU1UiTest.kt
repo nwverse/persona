@@ -11,6 +11,10 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -294,6 +298,7 @@ class UxInvariantsU1UiTest {
         rule.waitForIdle()
 
         rule.onNodeWithText("verify the requested permissions on Mac Studio.", substring = true, useUnmergedTree = true).assertExists()
+        rule.onNodeWithTag("plan-task-perm-0-mode", useUnmergedTree = true).assertTextEquals("Ask per request")
         assertNoRawInternalCodes()
         rule.onNodeWithTag("plan-task-perm-0-confirm", useUnmergedTree = true).assertExists()
         rule.onNodeWithTag("plan-start-plan-u1-confirm").assertIsNotEnabled()
@@ -301,6 +306,18 @@ class UxInvariantsU1UiTest {
         rule.onNodeWithTag("plan-task-perm-0-confirm", useUnmergedTree = true).performClick()
         rule.waitForIdle()
         rule.onNodeWithTag("plan-task-perm-0-confirmed", useUnmergedTree = true).assertExists()
+        rule.onNodeWithTag("plan-task-perm-0-mode", useUnmergedTree = true).assertTextEquals("Accept edits")
+        rule.onNodeWithText(
+            "Follows the Agent's built-in mode and accepts file edits automatically.",
+            useUnmergedTree = true,
+        ).assertExists()
+        rule.onNodeWithTag("plan-task-perm-0-confirmed", useUnmergedTree = true)
+            .assertTextEquals("Confirmed: starts with Accept edits")
+        assertTrue(
+            "the confirmed row header and description never fall back to Ask per request",
+            rule.onAllNodesWithText("Ask per request", substring = true, useUnmergedTree = true)
+                .fetchSemanticsNodes().isEmpty(),
+        )
         rule.onNodeWithTag("plan-task-perm-0-confirm", useUnmergedTree = true).assertDoesNotExist()
         rule.onNodeWithTag("plan-start-plan-u1-confirm").assertIsEnabled()
 
@@ -309,6 +326,7 @@ class UxInvariantsU1UiTest {
         rule.waitForIdle()
         rule.onNodeWithTag("plan-task-perm-0-confirm", useUnmergedTree = true).assertExists()
         rule.onNodeWithTag("plan-task-perm-0-confirmed", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithTag("plan-task-perm-0-mode", useUnmergedTree = true).assertTextEquals("Ask per request")
         rule.onNodeWithTag("plan-start-plan-u1-confirm").assertIsNotEnabled()
 
         // Confirm again and start; confirm_unverified names the displayed row and revision.
@@ -322,6 +340,95 @@ class UxInvariantsU1UiTest {
         assertEquals(0, api.legacyStartCalls)
         assertNoRawInternalCodes()
     }
+
+    @Test fun planCardUsesNonEditCopyForAgentSettingsAndCardOutdatedWhileKeepingEditHintsOtherwise() {
+        val rows = listOf(
+            TaskPermissionPreview(
+                requested = "auto",
+                effective = "",
+                source = "launcher",
+                reason = "unverified",
+                unverifiedCause = PlanUnverifiedCause.AgentUnknown,
+                ownerConfirmable = false,
+                revision = "rev-1",
+                allowedModes = listOf("default", "auto"),
+                machine = "mac-studio",
+                workspace = "/Users/me/server",
+                launcher = "cc-wrap",
+                host = "herdr",
+                agent = "Claude Code",
+            ),
+            TaskPermissionPreview(
+                requested = "auto",
+                effective = "",
+                source = "launcher",
+                reason = "unverified",
+                unverifiedCause = PlanUnverifiedCause.Unknown("agent_settings"),
+                ownerConfirmable = false,
+                revision = "rev-1",
+                allowedModes = listOf("default", "auto"),
+                machine = "mac-studio",
+                workspace = "/Users/me/server",
+                launcher = "cc-wrap",
+                host = "herdr",
+                agent = "Claude Code",
+            ),
+            TaskPermissionPreview(
+                requested = "auto",
+                effective = "",
+                source = "launcher",
+                reason = "unverified",
+                unverifiedCause = PlanUnverifiedCause.Unknown("card_outdated"),
+                ownerConfirmable = false,
+                revision = "rev-1",
+                allowedModes = listOf("default", "auto"),
+                machine = "mac-studio",
+                workspace = "/Users/me/server",
+                launcher = "cc-wrap",
+                host = "herdr",
+                agent = "Claude Code",
+            ),
+        )
+        val api = UiPlanApi(PlanPermissionReview(permissions = rows, readyCount = 0, blockedCount = rows.size))
+        val plan = TaskPlan(
+            id = "plan-u1-plan-causes",
+            conversation = "conv-1",
+            state = "open",
+            tasks = rows.mapIndexed { index, row ->
+                PlanTask(title = "Task ${index + 1}", machine = row.machine, cwd = row.workspace, permission = row.requested)
+            },
+        )
+        mount(api, plan)
+        rule.waitUntil(5_000) { api.previewCalls >= 1 }
+        rule.waitForIdle()
+
+        rule.onNodeWithTag("plan-task-perm-0-blocked", useUnmergedTree = true).assertTextEquals(
+            "Persona can’t tell which Agent the launcher “cc-wrap” runs, so it can’t check this permission for you.",
+        )
+        rule.onNodeWithTag("plan-task-perm-0-next", useUnmergedTree = true).assertTextEquals(
+            "Ask Persona to switch to a launcher it recognizes, such as Claude Code or Codex, or use Edit to pick another computer.",
+        )
+        rule.onNodeWithTag("plan-task-perm-1-blocked", useUnmergedTree = true).assertTextEquals(
+            "This Agent’s own settings decide its permission, so Persona can’t allow it here.",
+        )
+        rule.onNodeWithTag("plan-task-perm-1-next", useUnmergedTree = true).assertTextEquals(
+            "To go on: have Persona close this read-only task and start a new one.",
+        )
+        rule.onNodeWithTag("plan-task-perm-2-blocked", useUnmergedTree = true).assertTextEquals(
+            "This card no longer matches the task’s current conversation or folder.",
+        )
+        rule.onNodeWithTag("plan-task-perm-2-next", useUnmergedTree = true).assertTextEquals(
+            "If it still says this after a refresh, ask Persona for a new card.",
+        )
+        assertEquals(1, editTextsWithin("plan-task-perm-0").size)
+        assertTrue("agent_settings never falls back to Edit", editTextsWithin("plan-task-perm-1").isEmpty())
+        assertTrue("card_outdated never falls back to Edit", editTextsWithin("plan-task-perm-2").isEmpty())
+    }
+
+    private fun editTextsWithin(tag: String): List<String> =
+        rule.onAllNodes(hasText("Edit", substring = true) and hasAnyAncestor(hasTestTag(tag)), useUnmergedTree = true)
+            .fetchSemanticsNodes()
+            .map { node -> node.config.getOrNull(SemanticsProperties.Text)?.joinToString("|") { it.text }.orEmpty() }
 
     @Test fun unconfirmableAndMissingRevisionRowsStayFailClosedWithPlainCopyAndNoRawCodes() {
         val rows = listOf(

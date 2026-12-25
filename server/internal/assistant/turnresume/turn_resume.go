@@ -202,7 +202,7 @@ func (c *Component) RecoverOne(ctx context.Context, t db.TurnExecution) {
 // asked for it, nil for a scan by the manager that started at started.
 func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *proto.Session, started time.Time) {
 	endEvent := end != nil
-	if gate, ok := c.host.(conversationDisabledHost); ok && gate.ConversationDisabled(ctx, t.Machine, t.Session) {
+	if c.conversationDisabled != nil && c.conversationDisabled(ctx, t.Machine, t.Session) {
 		return
 	}
 	ledger, st := c.ledger(), c.logicalStore()
@@ -357,10 +357,8 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		c.manual(ctx, t, reason, boundary.OwnerItemID())
 		return
 	}
-	if reader, ok := c.host.(interface {
-		ReplyAttempted(context.Context, db.TurnExecution) (bool, error)
-	}); ok {
-		attempted, err := reader.ReplyAttempted(ctx, t)
+	if c.replyAttempted != nil {
+		attempted, err := c.replyAttempted(ctx, t)
 		if err != nil {
 			return
 		}
@@ -642,13 +640,10 @@ func (c *Component) manual(ctx context.Context, t db.TurnExecution, reason, owne
 		c.finish(ctx, t, db.TurnNeedsManual, reason)
 		return
 	}
-	notifier, ok := c.host.(interface {
-		FinishRestart(context.Context, db.TurnExecution, string, string) (bool, error)
-	})
-	if !ok {
+	if c.finishRestart == nil {
 		return
 	}
-	changed, err := notifier.FinishRestart(ctx, t, reason, ownerItemID)
+	changed, err := c.finishRestart(ctx, t, reason, ownerItemID)
 	if err != nil {
 		c.host.Logf("turn resume %s: could not record the interruption notice: %v", shortID(t.Session), err)
 		return

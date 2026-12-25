@@ -316,7 +316,7 @@ func TestSettleLedgerUnansweredContinuationLeavesOneRestartNotice(t *testing.T) 
 		proto.Item{ID: "empty#0", Seq: 14, Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."},
 		proto.Item{ID: "end#0", Seq: 15, Kind: "turn_duration"},
 	)
-	New(h.host).SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1"})
+	New(h.host, WithFinishRestart(h.fh.FinishRestart)).SettleLedger(t.Context(), "m1", proto.Session{SessionID: "s1"})
 
 	if row := h.row(); row.State != db.TurnNeedsManual {
 		t.Fatalf("failed continuation state = %q, want %q", row.State, db.TurnNeedsManual)
@@ -415,7 +415,7 @@ func TestSecondRestartAfterUncertainContinuationLeavesOneNotice(t *testing.T) {
 	h.fs.rows[rapidOwnerID].ClaimExpiresAt = &expired
 	h.fs.rows[rapidOwnerID].CreatedAt = time.Now().Add(-3 * time.Hour)
 	for range 2 {
-		New(h.host).Sweep(t.Context(), time.Now())
+		New(h.host, WithFinishRestart(h.fh.FinishRestart)).Sweep(t.Context(), time.Now())
 	}
 	if row := h.row(); row.State != db.TurnNeedsManual || row.AutoResumeCount != 1 || h.sends() != 1 || len(h.fh.restartNotices) != 1 {
 		t.Fatalf("second restart: state=%s budget=%d sends=%d notices=%d", row.State, row.AutoResumeCount, h.sends(), len(h.fh.restartNotices))
@@ -1069,7 +1069,7 @@ func TestTurnResumeDoesNotContinueSafeguardsRefusal(t *testing.T) {
 			store:     store,
 			execution: proto.AssistantExecution{State: proto.ExecutionStopped},
 		}
-		comp := New(host)
+		comp := New(host, WithFinishRestart(host.FinishRestart))
 		const ownerText = "please continue"
 		comp.RecordOwner(context.Background(), "m1", "claude-main", "msg-1", ownerText, nil)
 		items := []proto.Item{{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, ClientMsgID: "msg-1", Text: ownerText}}
