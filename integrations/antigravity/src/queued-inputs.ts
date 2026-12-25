@@ -579,8 +579,9 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
   });
   const checked = new WeakMap<State, CheckedEntry>();
   const ordinalIndex = new WeakMap<State, Map<number, Receipt<Echo>>>();
-  // What Antigravity may not have taken yet: the sends of the last minute, and those into a turn that still runs.
-  let lately: { rawId: string; words: string; at: number; images: number; by?: object; running: () => boolean }[] = [];
+  // What Antigravity may not have taken yet, or only just took: the sends of the last minute, and those into a turn that
+  // still ran within it. until: when that was last seen.
+  let lately: { rawId: string; words: string; at: number; until: number; images: number; by?: object; running: () => boolean }[] = [];
   // A message goes out. A step that reads like it can now be the record of any send of the same words.
   function noteSend(rawId: string, text: unknown, images: readonly { mime: string; data: string }[], at: number, running: () => boolean, by?: object, input?: QueuedInput) {
     const words = wordsOf(text, images);
@@ -600,7 +601,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       const [kind, of, at, images] = onceId.split(" ") as [string, string, string, string], note = { of, at: +at, images: +images };
       return kind !== "sent" || recent(note) && notes.push(note);
     });
-    lately = lately.filter(sent => recent(sent) || sent.running());
+    lately = lately.filter(sent => recent({ at: sent.until }) || sent.running());
     if (input?.dispatch) {
       const same: OtherSend[] = lately.filter(sent => sent.rawId === rawId && sent.words === words)
         .map(sent => ({ at: sent.at, images: sent.images, ...(recent(sent) ? {} : { open: true as const }) }));
@@ -608,7 +609,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       add(input, [...same, ...notes.filter(({ of, at }) => of === said && !known.includes(at)).map(({ at, images }) => ({ at, images }))]
         .map(sent => sent.at < at ? sent : { ...sent, at: at - 0.5 })); // before it, also when it was the same millisecond
     }
-    lately.push({ rawId, words, at, images: images.length, by, running });
+    lately.push({ rawId, words, at, until: at, images: images.length, by, running });
     // It holds in memory also when the write fails, and must not hold back the message that goes out.
     try { journal.remark(rawId, markers, [...receipts, { onceId: `sent ${said} ${at} ${images.length}` }]); } catch {}
   }
@@ -931,6 +932,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
   }
 
   function needsReconcile(rawId: string, steps: readonly NativeStep[]) {
+    for (const sent of lately) if (sent.rawId === rawId && sent.running()) sent.until = Date.now();
     const state = journal.state(rawId);
     if (!state) {
       watchedDeps.delete(rawId);

@@ -895,6 +895,37 @@ test('the notes of what went out stay few and push no real receipt out', async t
   assert.ok(onceReceipts.length <= 8, `${onceReceipts.length} notes`)
 })
 
+test('what joined a long turn counts until a minute after the turn ended', async t => {
+  let runs = true
+  // Written directly, taken 90 s later, right before the turn ended. The queued one behind it is lost.
+  const { q, queue, recorded, pass } = lostMessage(t), steps = [recorded(9, 'Earlier')]
+  q.sentDirectly(SESSION, 'Go on', [], () => runs)
+  for (let i = 0; i < 9; i++) { pass(10_000); q.needsReconcile(SESSION, steps) }
+  steps.push(recorded(11))
+  runs = false
+  queue('lost', 3, 11)
+  assert.equal(await q.reconcile(SESSION, [...steps], () => false), undefined)
+  assert.equal(q.lookup(SESSION, 'lost'), 'uncertain')
+  t.mock.timers.reset()
+
+  // One direct, one queued 40 s later, both taken at 80 s. The turn ends and the same words go out again.
+  const next = lostMessage(t), all = []
+  runs = true
+  next.q.sentDirectly(SESSION, 'Go on', [], () => runs)
+  next.pass(40_000)
+  next.q.needsReconcile(SESSION, all)
+  next.queue('second', 2, 10)
+  next.pass(40_000)
+  next.q.needsReconcile(SESSION, all)
+  all.push(next.recorded(11), next.recorded(12))
+  runs = false
+  next.pass(5_000)
+  next.queue('third', 3, 12)
+  all.push(next.recorded(13))
+  assert.deepEqual(await next.q.reconcile(SESSION, all, () => false), [])
+  assert.deepEqual([12, 13].map((index, i) => next.q.clientMsgId(SESSION, index, 'Go on', i + 2, all[i + 1].created_at)), ['second', 'third'])
+})
+
 test('messages that read the same take their steps in order also when they went out in one millisecond', async t => {
   for (const [what, prepare] of [
     ['both from the queue', ({ queue }) => { queue('one', 1, 10); queue('two', 2, 10) }],
