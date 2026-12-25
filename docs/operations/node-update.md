@@ -463,6 +463,6 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
 For an [older node](../../server/internal/devices/deploy_legacy.go) using `node_hot_update_v1`, check the
 new instance ID during `switching`. Compare the reported `runners_before` and `runners_reattached`
 counts with the deployment record. Missing or inconsistent evidence leaves the update unconfirmed so the
-watchdog can restore the old binary. A conversation listed under `legacy_runners` may finish on its earlier
-runtime after the node itself has updated. See the [Runner handover contract](../protocol/protocol.md#capability-gated-runner-handover)
+watchdog can restore the old binary. A nonzero [`legacy_runners` count](../../server/internal/devices/machine.go) means
+some conversations still run on a version different from the node's current version. See the [Runner handover contract](../protocol/protocol.md#capability-gated-runner-handover)
 for admission limits, inventory, retries and confirmation.

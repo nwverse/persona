@@ -6588,7 +6588,7 @@ Views, components, actions, responses, placements and context all use schema-gen
   new side (`to` "end" when the length is not known yet), kept per file so showing more of a gap that came needs no request, and `expand` is not used then. `code.line_url` adds **Copy Link to
   Line** to the code viewer's line menu (https only). Commenting: a second line number on the same side picks the lines between (`start_line`, the picked lines tinted, the box under the
   last one, what is typed kept); the box sends alone (**Comment**) or as a draft of the pending review (`draft`, **Add to Review**, first once a review is under way), its ✕ closes it, and
-  **Suggest Change** (`suggestions`, new side) starts a ```suggestion block from the lines as they are. A comment's suggestion is drawn as a small diff of the lines it is on; **Resolve** /
+  **Suggest Change** (`suggestions`, new side) starts a fenced `suggestion` block from the lines as they are. A comment's suggestion is drawn as a small diff of the lines it is on; **Resolve** /
   **Reopen** send `resolve`; a resolved thread is folded to its first comment. Unit tests `ExtensionCodeReviewTests`, UI test `ExtensionCodeReviewUITests` (`showcase › snapshots › code-review-v5`; the mock answers
   `context` with made-up lines of a 90-line file).
 - UI version 6 (#827, "UI version 6"): pages, the native stream and the app's cards and sections send 6 (`pageVersion`, `ExtensionPageStream.uiVersion`, `cardVersion`), so the hub sends
@@ -6974,7 +6974,8 @@ Built-in `personad voice` ("Built-in voice extension" below) is unaffected: it i
 ## Telegram: from built-in extension to extension (#1704)
 
 The [standalone Telegram connector](../../extensions/telegram/) replaced the bundled `personad-telegram`
-in #1704. The `nwverse/persona-extensions` marketplace distributes updates (#2057). The
+in the previous tracker’s `#1704`. The `nwverse/persona-extensions` marketplace distributes updates
+(previous tracker `#2057`). The
 [Telegram resolver](../../extensions/telegram/internal/tg/proxy.go) uses an HTTP CONNECT tunnel when the
 environment selects a proxy for a data center. Otherwise it dials the data center directly over TCP.
 Check [sandbox network restrictions](#sandbox-1856) before relying on direct connections.

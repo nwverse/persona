@@ -17,7 +17,7 @@ Three optional hub integrations: Lark gateway (third-party user-authenticated we
 
 ## Gateway ownership
 
-The Lark gateway moved out of the hub in #1520. References to the old gateway code in `hub/lark*.go`
+The Lark gateway moved out of the hub (previous tracker `#1520`). References to the old gateway code in `hub/lark*.go`
 and `internal/lark` are historical. The [Lark configuration](../../server/internal/lark/config.go) still
 supports the official CLI and reads legacy settings. For current ownership of the CLI, bot,
 authentication and sync code, use the [migration inventory](lark-migration-inventory.md). The

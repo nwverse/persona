@@ -28,23 +28,23 @@ Place necessary historical text under its module directory and list it below.
 | [`android/2026-11-09-inbox-completion-section-read.md`](android/2026-11-09-inbox-completion-section-read.md) | Completion projection, assistant-section read controls and synthetic UI/API checks (#1807) |
 | [`android/2026-11-08-inbox-conversation-identity.md`](android/2026-11-08-inbox-conversation-identity.md) | Grouped inbox chat-kind and sender identity loss, historical negative controls and native render checks (#1583) |
 | [`android/2026-11-08-android-inbox-swipe.md`](android/2026-11-08-android-inbox-swipe.md) | Grouped inbox swipe regression, historical cause, synthetic pointer and reconciliation checks (#1491) |
-| [`assistant/task-completion-6525.md`](assistant/task-completion-6525.md) | Completion race reproductions, reconnect ordering, and historical evidence limits (#6525) |
-| [`apple/apple-rolling-compatibility-6192-acceptance.md`](apple/apple-rolling-compatibility-6192-acceptance.md) | Actual pre-rename hub interoperability, final Apple full-suite counts, inspected GUI evidence, preserved baseline failures and native-system limits (#6192 / #6277) |
-| [`apple/apple-extension-stream-6176.md`](apple/apple-extension-stream-6176.md) | Apple native extension streams: isolated-hub acceptance, atomic reduction, consent/fences and remaining GUI/unit gates (#6176) |
+| [`assistant/task-completion-6525.md`](assistant/task-completion-6525.md) | Completion race reproductions, reconnect ordering, and historical evidence limits (previous tracker `#6525`) |
+| [`apple/apple-rolling-compatibility-6192-acceptance.md`](apple/apple-rolling-compatibility-6192-acceptance.md) | Actual pre-rename hub interoperability, final Apple full-suite counts, inspected GUI evidence, preserved baseline failures and native-system limits (previous tracker `#6192` / `#6277`) |
+| [`apple/apple-extension-stream-6176.md`](apple/apple-extension-stream-6176.md) | Apple native extension streams: isolated-hub acceptance, atomic reduction, consent/fences and remaining GUI/unit gates (previous tracker `#6176`) |
 | [`android/android-p0-acceptance.md`](android/android-p0-acceptance.md) | Android P0 round 4 joint acceptance checklist |
 | [`android/android-p0-status.md`](android/android-p0-status.md) | Android v1 P0 status |
-| [`apple/agents-grouping-5766.md`](apple/agents-grouping-5766.md) | iPhone Agents grouping and initial long-list limits (#5766) |
-| [`apple/agents-list-5929-local-acceptance.md`](apple/agents-list-5929-local-acceptance.md) | Bounded Agents list API: local acceptance (#5929) |
+| [`apple/agents-grouping-5766.md`](apple/agents-grouping-5766.md) | iPhone Agents grouping and initial long-list limits (previous tracker `#5766`) |
+| [`apple/agents-list-5929-local-acceptance.md`](apple/agents-list-5929-local-acceptance.md) | Bounded Agents list API: local acceptance (previous tracker `#5929`) |
 | [`apple/apple-html-mac-normal-20261106.md`](apple/apple-html-mac-normal-20261106.md) | Apple HTML: normal Mac matrix for the latest Coordinator (2026-11-06) |
-| [`apple/ios-perf-5730-final.md`](apple/ios-perf-5730-final.md) | iOS 60 FPS optimization closeout and remaining performance limits (#5730) |
+| [`apple/ios-perf-5730-final.md`](apple/ios-perf-5730-final.md) | iOS 60 FPS optimization closeout and remaining performance limits (previous tracker `#5730`) |
 | [`apple/live-updates.md`](apple/live-updates.md) | Live updates must not interrupt user actions (2026-10-31) |
 | [`apple/ios-state-records.md`](apple/ios-state-records.md) | iOS redraw work: data flow before it, root causes, staged plan, per-step push costs and the pre-#1046 follow-latest review (2026-11-04) |
 | [`apple/live-activity-records.md`](apple/live-activity-records.md) | Live Activity: build 92 avatar investigation and battery-investigation push counts (2026-11-02) |
 | [`apple/mac-records.md`](apple/mac-records.md) | Mac acceptance checklist review history and real-window roles and checklist rules (2026-11-01 to 2026-11-03, #403) |
 | [`apple/mac.md`](apple/mac.md) | Retired native Mac app: its former frozen scope, implementation and performance records (#6770) |
 | [`apple/mac-design.md`](apple/mac-design.md) | Retired native Mac design language and historical layout conventions (#6770) |
-| [`apple/persona-native-6152-acceptance.md`](apple/persona-native-6152-acceptance.md) | Apple native naming migration acceptance (#6152) |
-| [`apple/persona-native-6152-reversible-acceptance.md`](apple/persona-native-6152-reversible-acceptance.md) | Apple reversible native-state compatibility acceptance (#6152) |
+| [`apple/persona-native-6152-acceptance.md`](apple/persona-native-6152-acceptance.md) | Apple native naming migration acceptance (previous tracker `#6152`) |
+| [`apple/persona-native-6152-reversible-acceptance.md`](apple/persona-native-6152-reversible-acceptance.md) | Apple reversible native-state compatibility acceptance (previous tracker `#6152`) |
 | [`assistant/assistant-rich-ui-predeployment-2026-11-06.md`](assistant/assistant-rich-ui-predeployment-2026-11-06.md) | Main chat rich UI: pre-deployment acceptance |
 | [`assistant/assistant-records.md`](assistant/assistant-records.md) | Main chat before the 2026-10-26 capability upgrade, the tests added for it, and the capability measurements and retest on the production hub (2026-10-26 to 2026-10-31) |
 | [`assistant/voice-plan.md`](assistant/voice-plan.md) | Voice mode phase one: work breakdown, acceptance and test plan, risks and the design-review answers (2026-11-05 / 06) |
@@ -61,12 +61,12 @@ Place necessary historical text under its module directory and list it below.
 | [`integrations/codex-app-server-research.md`](integrations/codex-app-server-research.md) | Codex app-server: source research behind the integration, pinned upstream and Persona line references (2026-11-01 to 2026-11-07) |
 | [`operations/tab-switch-performance-739.md`](operations/tab-switch-performance-739.md) | Persona/Agents switching CPU and request measurements, targeted fixes and the separate Mac/TestFlight acceptance boundary (#739) |
 | [`operations/apple-tab-switch-validation-739.md`](operations/apple-tab-switch-validation-739.md) | Original Apple 240-sample matrix, cadence/payload observations, hidden HTTP follow-up and open acceptance gates (#739 / #1159) |
-| [`operations/node-link-update-validation.md`](operations/node-link-update-validation.md) | Persona Link node update acceptance (#1158) |
-| [`operations/persona-only-277-acceptance.md`](operations/persona-only-277-acceptance.md) | Persona-only naming acceptance (#277) |
+| [`operations/node-link-update-validation.md`](operations/node-link-update-validation.md) | Persona Link node update acceptance (previous tracker `#1158`) |
+| [`operations/persona-only-277-acceptance.md`](operations/persona-only-277-acceptance.md) | Persona-only naming acceptance (previous tracker `#277`) |
 | [`apple/plan-chat-topbar.md`](apple/plan-chat-topbar.md) | Superseded Apple chat-header proposal and decisions; current implementation is in the iOS guide |
 | [`operations/plan-hub-center.md`](operations/plan-hub-center.md) | Historical primary-hub design and rollout plan; current contract is in the mesh guide |
 | [`operations/plan-hub-mesh.md`](operations/plan-hub-mesh.md) | Superseded multi-hub topology proposal; current primary/member behavior is in the mesh guide |
-| [`operations/rolling-upgrade-compatibility-verification.md`](operations/rolling-upgrade-compatibility-verification.md) | Rolling-upgrade verification (#6223) |
+| [`operations/rolling-upgrade-compatibility-verification.md`](operations/rolling-upgrade-compatibility-verification.md) | Rolling-upgrade verification (previous tracker `#6223`) |
 | [`operations/windows-records.md`](operations/windows-records.md) | node on Windows: real-machine checks of Orca, herdr, install, tray, Claude outside Persona's terminals and Codex (2026-11-03 to 2026-11-07) |
 | [`operations/link-menu-tray.md`](operations/link-menu-tray.md) | Retired Mac menu bar and Windows tray implementation and migration record; current independent Link service is in `docs/operations/link.md` (#6770) |
 | [`operations/hub-restart-records.md`](operations/hub-restart-records.md) | Seamless hub restarts: measured results after #1617 and the before-change journal (2026-11-04) |
