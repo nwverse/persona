@@ -1838,8 +1838,12 @@ export class ClientConnectionController {
           this.rawPendingInteractionsLoaded = false;
           this.model.pendingSignalsRev++;
           this.host.refreshMainBackgroundProjection();
+          this.sessions.markInteractionsRefreshDirty();
         }
-        if (type === 'interaction_resolved') this.applyInteractionResolved(data);
+        if (type === 'interaction_resolved') {
+          this.applyInteractionResolved(data);
+          this.sessions.markInteractionsRefreshDirty();
+        }
         if (type === 'task_plan') this.sessions.acceptPlanEvent(data);
         if (type === 'inbox') {
           this.host.inboxRead().change++;
@@ -1849,7 +1853,7 @@ export class ClientConnectionController {
         if (type === 'machines' || type === 'managers') {
           this.sessions.markRosterRefreshDirty();
         }
-        this.host.queueRefresh(['session','sessions','sessions_delta','session_delta','machines','managers','inbox'].includes(type));
+        this.host.queueRefresh(['session','sessions','sessions_delta','session_delta','item','items','task_plan','assistant_feed','machines','managers','inbox'].includes(type));
       }
     } catch (_) { this.model.error = 'failed'; }
   }

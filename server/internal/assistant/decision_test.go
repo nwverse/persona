@@ -292,9 +292,6 @@ func TestDecisionAskedWhileAPleaseVerifyIsWritten(t *testing.T) {
 // A session list that keeps failing leaves the task's Agents unknown: the owner's choice is still made (#17431), recorded
 // and handed to the supervisor once, never sent again by the hub, and the owner is told it did not reach the Agent.
 func TestSessionListFailureRecordsDecisionForSupervisor(t *testing.T) {
-	reachA, reachB, reachM := agentReachAttempts, agentReachBackoff, agentReachMax
-	agentReachAttempts, agentReachBackoff, agentReachMax = 2, time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = reachA, reachB, reachM })
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
 	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
@@ -309,8 +306,8 @@ func TestSessionListFailureRecordsDecisionForSupervisor(t *testing.T) {
 	if err != nil || !result.taken || !errors.As(result.undelivered, &routeErr) || routeErr.Key != "assistant-tasks.route_offline" {
 		t.Fatalf("a failed session list did not record the decision: result=%+v err=%v", result, err)
 	}
-	if f.sessionsListCalls("box")-calls != agentReachAttempts+2 { // #24952 looks the Agent up before it records the answer
-		t.Fatalf("session list calls = %d, want the recording's lookup, the relay's and %d retries", f.sessionsListCalls("box")-calls, agentReachAttempts)
+	if f.sessionsListCalls("box")-calls != s.tasks.reachAttempts+2 { // #24952 looks the Agent up before it records the answer
+		t.Fatalf("session list calls = %d, want the recording's lookup, the relay's and %d retries", f.sessionsListCalls("box")-calls, s.tasks.reachAttempts)
 	}
 	s.supervise.dedupMu.Lock()
 	s.supervise.mu.Lock()

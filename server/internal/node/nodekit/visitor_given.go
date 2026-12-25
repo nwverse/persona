@@ -31,6 +31,20 @@ func VisitorRefused(ctx context.Context, visitor, isolated, must, unnamed bool) 
 	return nil
 }
 
+// OwnersOnly is why a runtime that has no way of its own to run a guest's or a visitor's conversation (Cursor) is not asked
+// for one, nil for the owner's. A visitor's start that names no runtime is refused as VisitorRefused does.
+func OwnersOnly(ctx context.Context, guest, visitor bool, guests error) error {
+	switch {
+	case guest || VisitorBinding(ctx) != "":
+		return guests
+	case visitor && VisitorRuntime(ctx) != "":
+		return ErrVisitorMismatch
+	case visitor:
+		return ErrVisitorUnnamed
+	}
+	return nil
+}
+
 // VisitorElsewhere says whether a visitor's start sent for one runtime would go to runtime, which is another ("" none).
 func VisitorElsewhere(ctx context.Context, runtime string) bool {
 	want := VisitorRuntime(ctx)

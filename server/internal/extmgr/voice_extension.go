@@ -404,6 +404,17 @@ func (ps *extensions) voiceDefaultTranscriber(p *extension.Extension) bool {
 	return ps.isVoice(p) || ps.voiceOfficialPackage(p)
 }
 
+// voiceArchiveSet says whether p's saved settings name a computer to archive calls on (archive_machine): the
+// official package cannot write that archive until a narrow, archive_dir-bounded machine files capability is opened
+// to extension tokens, so such a hub keeps the built-in (voiceStaysBuiltin, builtinMarketUpgrade).
+func voiceArchiveSet(config json.RawMessage) bool {
+	var f struct {
+		ArchiveMachine string `json:"archive_machine"`
+	}
+	_ = json.Unmarshal(config, &f)
+	return strings.TrimSpace(f.ArchiveMachine) != ""
+}
+
 const gatewaySecretKey = "gateway_key"
 
 // voiceSpec gives the built-in voice extension what the hub.json entry it took over had (docs/assistant/voice.md "How the

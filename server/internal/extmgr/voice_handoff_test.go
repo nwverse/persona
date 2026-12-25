@@ -262,7 +262,7 @@ func TestVoiceBuiltinMarketHandoff(t *testing.T) {
 		t.Fatalf("the default transcription before: %q", pinned)
 	}
 
-	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.0.0", true, false))
+	mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", true, false))
 	if item := voiceCatalogItem(t, h, phone); item["upgradable"] != true || item["installed_source"] != extension.SourceBuiltin {
 		t.Fatalf("catalog item %+v", item)
 	}
@@ -301,6 +301,15 @@ func TestVoiceBuiltinMarketHandoff(t *testing.T) {
 	}
 	if want := filepath.Join(cur.Dir, "bin", "voice"); spec.Command != want {
 		t.Fatalf("the package program must run itself: command %q, want %q", spec.Command, want)
+	}
+	// The official package owns its settings: the host injects no built-in-only hub/derived upstream env.
+	for _, env := range spec.Env {
+		if strings.HasPrefix(env, "PERSONA_VOICE_HUB_CONFIG=") ||
+			strings.HasPrefix(env, "PERSONA_VOICE_GATEWAY_CONFIG=") ||
+			strings.HasPrefix(env, "PERSONA_VOICE_VOLC_CONFIG=") ||
+			strings.HasPrefix(env, "PERSONA_VOICE_DEEPSEEK_CONFIG=") {
+			t.Fatalf("the official package was given the built-in's upstream env: %s", env)
+		}
 	}
 	if code, info := call(t, h.routes(), "GET", "/api/v1/extensions/voice/info", h.cfg.Token, ""); code != 200 {
 		t.Fatalf("the package's /info %d %v", code, info)
@@ -349,20 +358,23 @@ func TestVoiceSuccessorKeepsYieldedBuiltinAfterRestart(t *testing.T) {
 	}
 }
 
-// A quota gateway's upstream and a call archive target no longer hold the handoff back: the official package runs its
-// own program and keeps the form's settings as its own (its manifest declares the same archive fields), while the
-// gateway/Volc/DeepSeek upstreams are injected only into the built-in. hub.json's takeover still blocks it (its id and
-// upstreams are hub.json's; disabled there it is held off as well). A package missing one of the built-in's points is
-// not offered either.
-func TestVoiceHandoffAcceptsGatewayAndArchiveButNotHubJSON(t *testing.T) {
+// The built-in stays on the hub while the official package cannot yet take over what it has: a call archive
+// computer (the machine files routes stay closed to extension tokens), a quota gateway's, Volcengine Speech's or
+// DeepSeek Speech's derived upstream (only the built-in receives PERSONA_VOICE_*_CONFIG), or a manager.json
+// takeover (AllowBuiltinHandoff is registered for the default form row only, so CanHandoffBuiltin refuses it). A
+// plain direct-upstream form configuration is offered and hands off to official market 1.3.0; the package then runs
+// its own program (no voice_standin substitution, #40978). A package missing one of the built-in's points is not
+// offered either.
+func TestVoiceHandoffGuardBlocksArchiveAndDerivedUpstreams(t *testing.T) {
 	needsVoiceModule(t)
 	ctx := context.Background()
-	t.Run("form", func(t *testing.T) {
+
+	t.Run("direct upstream offered to 1.3.0", func(t *testing.T) {
 		h, phone := voiceMarketHub(t)
 		setUpBuiltinVoice(t, h, false)
-		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.0.0", false, false))
+		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", false, false))
 		if !voiceUpgradeOffered(t, h, phone, mid) {
-			t.Fatal("the form's built-in is not offered the upgrade")
+			t.Fatal("the form's built-in is not offered the 1.3.0 upgrade")
 		}
 		// A package without one of the built-in's points (the calls, or meeting transcription) cannot replace it.
 		rec, entry, err := h.marketEntry(mid, voiceExtensionID)
@@ -379,39 +391,75 @@ func TestVoiceHandoffAcceptsGatewayAndArchiveButNotHubJSON(t *testing.T) {
 			}
 		}
 	})
-	t.Run("gateway", func(t *testing.T) {
+
+	// assertBlocked pins the guard at every decision point: voiceStaysBuiltin, the upgrade decision/catalog and the
+	// preview all withhold the offer.
+	assertBlocked := func(t *testing.T, h *Manager, phone, mid string) {
+		t.Helper()
+		if !h.extensions.voiceStaysBuiltin(ctx, h.extensions.reg.SnapshotExact(voiceExtensionID)) {
+			t.Fatal("voiceStaysBuiltin is false for a configuration the package cannot take over")
+		}
+		if voiceUpgradeOffered(t, h, phone, mid) {
+			t.Fatal("the upgrade is offered despite the retained handoff guard")
+		}
+		code, preview := call(t, h.routes(), "POST", "/api/v1/extensions/-/catalog/preview", phone,
+			fmt.Sprintf(`{"market":%q,"extension":"voice"}`, mid))
+		if code == 200 && preview["upgrade"] == true {
+			t.Fatalf("previewed as an upgrade: %+v", preview)
+		}
+	}
+
+	t.Run("quota gateway", func(t *testing.T) {
 		h, phone := voiceMarketHub(t)
 		setUpBuiltinVoice(t, h, false)
-		before := h.extensions.reg.SnapshotExact(voiceExtensionID).Record
-		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", true, false))
 		addQuotaGateway(t, h, true)
 		if h.extensions.voiceGatewayState(ctx) == nil {
 			t.Fatal("no gateway upstream")
 		}
-		if !voiceUpgradeOffered(t, h, phone, mid) {
-			t.Fatal("not offered with a gateway upstream")
-		}
-		handoffVoice(t, h, phone, mid)
-		cur := h.extensions.reg.SnapshotExact(voiceExtensionID)
-		if cur == nil || cur.Record.Source != extension.SourceInstalled ||
-			!sameValue(h.extensions.reg.SavedConfig(cur), before.Config) ||
-			!h.extensions.reg.SecretsSet(ctx, cur)[voiceSecretKey] {
-			t.Fatalf("handoff with a gateway upstream did not keep settings and key: %+v", cur.Record)
-		}
-		hp := h.extensions.get(voiceExtensionID)
-		spec, err := h.extensions.specOf(ctx, cur, hp)
-		if err != nil {
+		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", true, false))
+		assertBlocked(t, h, phone, mid)
+	})
+	t.Run("volcengine speech", func(t *testing.T) {
+		needsVolcModule(t)
+		h, phone := voiceMarketHub(t)
+		setUpBuiltinVoice(t, h, false)
+		reg := h.extensions.reg
+		reg.SettingsCheck = nil // seed settings directly, without the program's network check
+		if err := reg.SetEnabled(ctx, volcSpeechID, true, "test"); err != nil {
 			t.Fatal(err)
 		}
-		for _, env := range spec.Env {
-			if strings.HasPrefix(env, "PERSONA_VOICE_GATEWAY_CONFIG=") ||
-				strings.HasPrefix(env, "PERSONA_VOICE_VOLC_CONFIG=") ||
-				strings.HasPrefix(env, "PERSONA_VOICE_DEEPSEEK_CONFIG=") {
-				t.Fatalf("the official package was given the built-in's upstream env: %s", env)
-			}
+		if err := reg.SetSecret(ctx, volcSpeechID, "key", "test-key-0123456789", "test"); err != nil {
+			t.Fatal(err)
 		}
+		if h.extensions.voiceVolcSpec(ctx, false) == nil {
+			t.Fatal("no Volcengine upstream")
+		}
+		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", false, false))
+		assertBlocked(t, h, phone, mid)
 	})
-	t.Run("archive", func(t *testing.T) {
+	t.Run("deepseek speech", func(t *testing.T) {
+		needsDeepSeekSpeechModule(t)
+		h, phone := voiceMarketHub(t)
+		setUpBuiltinVoice(t, h, false)
+		reg := h.extensions.reg
+		reg.SettingsCheck = nil // seed settings directly, as TestVoiceGetsTheDeepSeekUpstream does
+		if err := reg.SetEnabled(ctx, deepSeekSpeechID, true, "test"); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetConfig(ctx, deepSeekSpeechID,
+			json.RawMessage(`{"voice":"tide","chat_model":"deepseek-v4.1-flash"}`), "test"); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetSecret(ctx, deepSeekSpeechID, "key", "sk-main-0123456789", "test"); err != nil {
+			t.Fatal(err)
+		}
+		if h.extensions.voiceDeepSeekSpec(ctx, false) == nil {
+			t.Fatal("no DeepSeek upstream")
+		}
+		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", false, false))
+		assertBlocked(t, h, phone, mid)
+	})
+	t.Run("archive machine", func(t *testing.T) {
 		h, phone := voiceMarketHub(t)
 		setUpBuiltinVoice(t, h, false)
 		// Saved as the settings page saves it once the computer is known (the form checks the machine's id).
@@ -423,18 +471,20 @@ func TestVoiceHandoffAcceptsGatewayAndArchiveButNotHubJSON(t *testing.T) {
 		}
 		reg := restartExtensions(h)
 		mid := stageOfficialVoice(t, h, phone, voicePackageDir(t, "1.3.0", false, false))
-		if !reg.CanHandoffBuiltin(voiceExtensionID) || !voiceUpgradeOffered(t, h, phone, mid) {
-			t.Fatal("not offered with a call archive set")
+		if !reg.CanHandoffBuiltin(voiceExtensionID) {
+			t.Fatal("the form row lost its handoff registration after restart")
 		}
-		handoffVoice(t, h, phone, mid)
-		cur := reg.SnapshotExact(voiceExtensionID)
-		if cur == nil || cur.Record.Source != extension.SourceInstalled ||
-			!sameValue(reg.SavedConfig(cur), archiveConfig) || !reg.SecretsSet(ctx, cur)[voiceSecretKey] {
-			t.Fatalf("handoff did not keep the archive settings and key: %+v", cur.Record)
+		assertBlocked(t, h, phone, mid)
+		// Clearing the archive computer makes the hub's built-in movable again.
+		if err := reg.SetConfig(ctx, voiceExtensionID, json.RawMessage(`{"url":"wss://live.example.com/v1/live"}`), "test"); err != nil {
+			t.Fatal(err)
+		}
+		if !voiceUpgradeOffered(t, h, phone, mid) {
+			t.Fatal("not offered once the archive is cleared")
 		}
 	})
 	for _, disabled := range []bool{false, true} {
-		t.Run(fmt.Sprintf("hub.json disabled=%v", disabled), func(t *testing.T) {
+		t.Run(fmt.Sprintf("manager.json disabled=%v", disabled), func(t *testing.T) {
 			entry := voiceEntry(voiceExtensionID)
 			entry.Disabled = disabled
 			h, phone := voiceMarketHub(t, entry)

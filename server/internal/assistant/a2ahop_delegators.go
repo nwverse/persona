@@ -801,7 +801,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		},
 		QueuedFor: func(id string) int { return s.queuedFor(id) },
 		RelayDelivered: func(ctx context.Context, to string, m a2ahop.Conv) {
-			s.relayDelivered(ctx, to, fromHopConv(m))
+			s.relayDeliveredWithLater(ctx, to, fromHopConv(m), false)
 		},
 		QueueFind: func(id string, pred func(a2ahop.Conv) bool) (a2ahop.Conv, bool) {
 			b := &s.relays

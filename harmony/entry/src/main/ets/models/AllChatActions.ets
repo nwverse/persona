@@ -103,7 +103,7 @@ export class AllChatActions {
     if (target.session===Wire.text(config,'background_supervisor') ||
         target.session===client.mainId && (!client.mainMachineId || client.mainMachineId===target.machine)) return undefined;
     return client.conversations.find((row: ResourceRow) =>
-      this.same(target, row) && (!Wire.bool(row.data(), 'archived') || this.hidden.includes(target.key))
+      this.same(target, row) && (!Wire.bool(row.readData(), 'archived') || this.hidden.includes(target.key))
     );
   }
 
@@ -134,7 +134,7 @@ export class AllChatActions {
   }
   isExternalDirection(target: ChatActionTarget): boolean {
     const row = this.row(target);
-    return this.externalDirectionIds.has(target.session) || (!!row && Wire.bool(row.data(), 'external'));
+    return this.externalDirectionIds.has(target.session) || (!!row && Wire.bool(row.readData(), 'external'));
   }
   isPinnedConversation(target: ChatActionTarget): boolean {
     return isConversationPinned(Wire.parse(target.client.sidebarConfig), target.session);
@@ -213,7 +213,7 @@ export class AllChatActions {
         (!ownWrite && this.pending.includes(target.key)) || this.isDirection(target) || this.directions.some((d:ChatDirection) => d.id===target.session)) return [];
     const followers=new Set<string>();
     for (const todo of client.todos) {
-      const data=todo.data();
+      const data=todo.readData();
       if (Wire.text(data,'done_at') || !Wire.text(Wire.object(data,'supervision'),'supervisor')) continue;
       for (const agent of Wire.rows(data,'agents')) {
         if (!Wire.text(agent,'released_at') && !Wire.text(agent,'dismissed_at')) followers.add(Wire.text(agent,'machine_id')+'/'+Wire.text(agent,'session_id'));
@@ -223,7 +223,7 @@ export class AllChatActions {
     for (let depth=0;depth<8 && session;depth++) {
       if (followers.has(target.machine+'/'+session)) return [];
       const row=client.sessions.find((r:ResourceRow) => r.machine===target.machine && (r.session || r.id)===session);
-      const parent=Wire.text(row ? row.data() : session===target.session ? current.data() : {},'parent_session_id') || (session.includes('@') ? session.split('@')[0] : '');
+      const parent=Wire.text(row ? row.readData() : session===target.session ? current.readData() : {},'parent_session_id') || (session.includes('@') ? session.split('@')[0] : '');
       if (!parent || parent===session) break;
       session=parent;
     }

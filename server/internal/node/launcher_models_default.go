@@ -85,31 +85,30 @@ func (n *Node) filterDiscoveredGatewayTiers(ctx context.Context, launcher, cwd s
 		p.Shell = shell.Shell
 	}
 	own := modelswitch.PickOwnSettings(p.Args, n.launcherOwnSettings(ctx, launcher))
-	return modelswitch.ResolveAndFilterDiscoveredGatewayTiers(p.Shell, p.Env, p.Unset, n.home, own, absConfigDir,
-		func(path string) (map[string]string, error) {
-			s, err := readLauncherSettings(path, cwd, n.home)
-			if err != nil {
-				return nil, err
-			}
-			return settingsEnv(s), nil
-		}, models)
+	return modelswitch.ResolveAndFilterDiscoveredGatewayTiers(p.Shell, p.Env, p.Unset, n.home, own, absConfigDir, n.readSettingsEnvFn(cwd), models)
 }
 
-// launcherModelEnvironment includes the shell's inherited variables, the launcher's changes and its profile's
-// settings env. The explicit --settings env is applied last by configuredClaudeModelDefault.
-func (n *Node) launcherModelEnvironment(p Probe, cwd string) (map[string]string, bool) {
-	return modelswitch.ResolveDiscoveredClaudeEnv(p.Shell, p.Env, p.Unset, n.home, "", absConfigDir,
-		func(path string) (map[string]string, error) {
-			s, err := readLauncherSettings(path, cwd, n.home)
-			if err != nil {
-				return nil, err
-			}
+func (n *Node) readSettingsEnvFn(cwd string) func(string) (map[string]string, error) {
+	return func(path string) (map[string]string, error) {
+		if s, err := readLauncherSettings(path, cwd, n.home); err == nil {
 			return settingsEnv(s), nil
-		})
+		} else {
+			return nil, err
+		}
+	}
+}
+
+func (n *Node) launcherModelEnvironment(p Probe, cwd string) (map[string]string, bool) {
+	return modelswitch.ResolveDiscoveredClaudeEnv(p.Shell, p.Env, p.Unset, n.home, "", absConfigDir, n.readSettingsEnvFn(cwd))
 }
 
 func configuredClaudeModelDefault(settings map[string]any, inherited map[string]string, args []string, models []proto.AgentModel) ([]proto.AgentModel, int) {
-	return modelswitch.ConfiguredClaudeModelDefault(modelswitch.ClaudeDefaultSettingsFromMap(settings), inherited, args, models)
+	if raw, err := json.Marshal(settings); err == nil {
+		if parsed, err := modelswitch.ParseClaudeDefaultSettingsJSON(raw); err == nil {
+			return modelswitch.ConfiguredClaudeModelDefault(parsed, inherited, args, models)
+		}
+	}
+	return models, -1
 }
 
 // claudeSettingsModel finds a default declared by an explicit settings file, including env-only profiles.

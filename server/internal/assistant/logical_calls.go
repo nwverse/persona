@@ -162,7 +162,7 @@ func readPhysicalTailItems(ctx context.Context, st conversationHistoryStore, mac
 	through := tailSeq
 	turnsSeen := 0
 	for pageIdx := 0; pageIdx < timelineImportanceReadPages && through > 0; pageIdx++ {
-		rows, err := st.ConversationItems(ctx, machine, sid, history, 0, through, timelineImportanceReadLimit, true)
+		rows, err := st.ConversationItems(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceTailItems()), machine, sid, history, 0, through, timelineImportanceReadLimit, true)
 		if err != nil || len(rows) == 0 {
 			break
 		}

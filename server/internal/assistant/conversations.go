@@ -1066,6 +1066,11 @@ func relayDeliveryText(msg relayMsg, w quoteWords) string {
 
 // relayDelivered notes a message that went into conversation to: the hop it is working on, or the report turn a
 func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
+	s.relayDeliveredWithLater(ctx, to, msg, true)
+}
+
+func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg relayMsg, settleLater bool) {
+	s.settleRelayLaterCarry(ctx, to, keptwatch.CarryKey(to, relayMsgID(to, msg)), settleLater)
 	s.handoffDelivered(to, msg) // what it hands over is taken now (handoffstats)
 	if msg.Tool == assistantwire.DaemonAlertTool {
 		// Reaching the conversation starts the 10-minute same-key cooldown and returns without noteReportTurn,

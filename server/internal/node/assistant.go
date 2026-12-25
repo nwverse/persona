@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/codexspare"
@@ -636,26 +637,9 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 
 type sendTraceKey struct{}
 
-func serviceTierRefusal(ctx context.Context, code string) error {
-	return refusal(code, i18n.T(i18n.From(ctx), "rpc-errors."+code), nil)
-}
-
-func agentSwitchNewConversationRefusal(ctx context.Context) error {
-	return refusal(
-		proto.CodeLauncherIncompatible,
-		i18n.T(i18n.From(ctx), "rpc-errors.assistant_agent_switch_new_conversation"),
-		map[string]any{"reason": "assistant_agent_switch_new_conversation"},
-	)
-}
-
 // assistantInputOrigin resolves an existing conversation's origin for both content checks and sends.
 func assistantInputOrigin(st sessionState, requested modelExecution, resume bool) (origin string, known bool) {
-	origin, known = requested.Origin, requested.OriginKnown || st.OriginKnown || !resume
-	if resume && !requested.OriginKnown && (st.OriginKnown || st.Origin != "" || origin == "") {
-		// A persisted decision, including a legacy non-empty Inbox origin, wins over an unattested caller value.
-		origin = st.Origin
-	}
-	return origin, known
+	return nodeassistant.InputOrigin(requested.Origin, requested.OriginKnown, st.OriginKnown, resume, st.Origin)
 }
 
 // assistantSend delivers a user message, starting or restarting the headless claude when needed.
@@ -818,7 +802,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			options[i].ServiceTier = ""
 		}
 		if resume {
-			return "", serviceTierRefusal(ctx, "assistant_service_tier_start_only")
+			return "", nodeassistant.ServiceTierRefusal(ctx, "assistant_service_tier_start_only")
 		}
 	}
 	if err := n.validAssistantModes(ctx, launcherOr(launcher, st.Launcher), mode, effort); err != nil {
@@ -1092,17 +1076,17 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if id != "" {
 			infoGuest, _, _, _, _ = n.guestSessionInfo(id, cwd)
 		}
-		if guest != nil || infoGuest || nodekit.VisitorBinding(ctx) != "" {
-			return "", errGuestAgent
+		if err := nodekit.OwnersOnly(ctx, guest != nil || infoGuest, visitor, errGuestAgent); err != nil {
+			return "", err
 		}
 		if router {
 			return "", refusal(assistantwire.CodeRouterRuntimeUnsupported, "cursor ACP does not support isolated router sessions", nil)
 		}
 		if startTier != "" {
-			return "", serviceTierRefusal(ctx, "assistant_service_tier_unsupported")
+			return "", nodeassistant.ServiceTierRefusal(ctx, "assistant_service_tier_unsupported")
 		}
 		if id != "" && !cursorRuns {
-			return "", agentSwitchNewConversationRefusal(ctx)
+			return "", nodeassistant.AgentSwitchNewConversationRefusal(ctx)
 		}
 		if err := n.checkSessionFileCwd(ctx, id, cwd, text, st); err != nil {
 			return "", err
@@ -1182,7 +1166,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		}
 		if startTier != "" {
-			return "", serviceTierRefusal(ctx, "assistant_service_tier_unsupported")
+			return "", nodeassistant.ServiceTierRefusal(ctx, "assistant_service_tier_unsupported")
 		}
 		if execution.ConfigDir != "" && !isGuest {
 			return "", errors.New(assistantwire.ConfigDirClaudeOnly)
@@ -1197,7 +1181,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		}
 		if id != "" && (onRuntime == nil || !runs) && !(runs && launcher == "") { // another kind of agent than its own
-			return "", agentSwitchNewConversationRefusal(ctx)
+			return "", nodeassistant.AgentSwitchNewConversationRefusal(ctx)
 		}
 		if err := n.checkSessionFileCwd(ctx, id, cwd, text, st); err != nil {
 			return "", err
@@ -1355,7 +1339,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		execution.Interactive, execution.CacheKeepalive = false, nil
 	}
 	if startTier != "" && agent != "codex" {
-		return "", serviceTierRefusal(ctx, "assistant_service_tier_unsupported")
+		return "", nodeassistant.ServiceTierRefusal(ctx, "assistant_service_tier_unsupported")
 	}
 	if guest != nil && agent != "claude" {
 		return "", errGuestAgent
@@ -1574,7 +1558,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	// Claude takes bypassPermissions only at start; Codex gets the policy with every turn (codexPolicy).
 	if p != nil && p.alive() && p.agent != agent {
-		return "", agentSwitchNewConversationRefusal(ctx)
+		return "", nodeassistant.AgentSwitchNewConversationRefusal(ctx)
 	}
 	if p.cacheWarmTripped() {
 		if err := n.recycleSendCacheWarm(ctx, p, recoveryProc, recoveryTasksRevision); err != nil {
@@ -2006,7 +1990,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			n.logf("assistant %s: Codex refused service tier %q before its first turn: %v", short(id), startTier, err)
 			n.stopAssistantProcess(id)
 			n.notifySessions()
-			return "", serviceTierRefusal(ctx, "assistant_service_tier_refused")
+			return "", nodeassistant.ServiceTierRefusal(ctx, "assistant_service_tier_refused")
 		}
 		n.noteModes(id, mode, noteEffort)
 	}
@@ -2405,20 +2389,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 // node the assistant directory is its own (assistantFallbackDir), and a stored built-in one goes back to it
 // (unlistedAssistantDir): resumed outside the scope, the conversation was never listed.
 func (n *Node) storedCwd(stored string) string {
-	if n.unlistedAssistantDir(stored) {
-		stored = ""
-	}
-	if stored != "" {
-		if dirExists(stored) {
-			return stored
-		}
-		if name := filepath.Base(stored); name != "." && name != string(filepath.Separator) {
-			if moved := filepath.Join(identity.DataDir(n.home), name); dirExists(moved) && !n.unlistedAssistantDir(moved) {
-				return moved
-			}
-		}
-	}
-	return n.assistantFallbackDir()
+	return nodeassistant.StoredCwd(stored, n.home, dirExists, n.unlistedAssistantDir, n.assistantFallbackDir)
 }
 
 // readAssistant turns the stream-json output into live deltas and turn-finished signals.
@@ -2803,16 +2774,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 // never exit, leaving its conversation busy for good; stopped, its exit watcher cleans up. os.ErrClosed is the pipe
 // closed by cmd.Wait: the process has already exited.
 func stopUnreadAssistant(logger *log.Logger, p *assistantProc, name string, err error) {
-	if err == nil || errors.Is(err, os.ErrClosed) {
-		return
-	}
-	logger.Printf("assistant %s: stdout read: %v", name, err)
-	p.mu.Lock()
-	if p.unreadErr == nil {
-		p.unreadErr = err
-	}
-	p.mu.Unlock()
-	p.stop()
+	nodeassistant.StopUnreadAssistant(logger, name, err, w123StartProc{p})
 }
 
 // deltaEvery is how often the text of a reply being generated goes to the hub (as `session.delta`, the whole text so
@@ -3226,12 +3188,7 @@ var listPushWait = 3 * time.Second
 
 // awaitList waits for done at most listPushWait.
 func awaitList(done <-chan struct{}) {
-	t := time.NewTimer(listPushWait)
-	defer t.Stop()
-	select {
-	case <-done:
-	case <-t.C:
-	}
+	nodeassistant.AwaitList(done, listPushWait)
 }
 
 // notifyList is notifySessions with the list built.
@@ -3255,10 +3212,7 @@ func (n *Node) notifyList(list []proto.Session, incomplete bool) {
 // out for the line after it. Its last words when those are an error notice (the push marks the turn cut off by
 // their start, assistantwire.CutOff) or the tail read held none of the turn's words.
 func assistantAnswer(m quickMeta) string {
-	if m.answer == "" || assistantwire.CutOff(m.lastText) {
-		return m.lastText
-	}
-	return m.answer
+	return nodeassistant.AnswerText(m.answer, m.lastText)
 }
 
 func (n *Node) StopCause(id string) proto.StopCause            { return n.stopCause(id) }

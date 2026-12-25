@@ -552,7 +552,8 @@ private fun messageActionRows(target: MessageTarget, writes: Boolean, forward: B
  * history). Session capabilities (a source that cannot send) also turn it off once the session carries them.
  */
 // A session that takes no messages (a source without send, docs/protocol/protocol.md "Codex sources and capabilities") offers no quote, edit or context.
-internal fun messageMenuWrites(readOnly: Boolean, session: Session?): Boolean = !readOnly && session?.canSend != false
+internal fun messageMenuWrites(readOnly: Boolean, session: Session?, canCompose: Boolean = session?.canSend != false): Boolean =
+    !readOnly && canCompose
 
 /** "Edit": the message back in the composer (after a draft already there), its photos as attachments again. */
 internal fun ChatComposerState.edit(message: String) {

@@ -112,7 +112,7 @@ func TestMCPMeetingTranscriptToolAndUIRendering(t *testing.T) {
 		JoinedAt:      t0.Add(time.Hour),
 		LinesCount:    2,
 		PollPageToken: "secret_cursor_2",
-		Error:         "poll: feishu bot_meeting_events: code=99991672 msg=missing scope api_key=sk-abcdefghijklmnopqrstuvwx",
+		Error:         `poll: Get "https://open.feishu.cn/open-apis/vc/v1/bots/events?meeting_id=vc_222&page_token=secret_cursor_2": code=99991672 msg=missing scope api_key=sk-abcdefghijklmnopqrstuvwx`,
 	}
 	if err := svc.store.SaveMeeting(m1); err != nil {
 		t.Fatal(err)
