@@ -12,7 +12,7 @@ import (
 // StandingWords reads a transcript backwards. A chat is drawn turn by turn, forwards, beside what a person following it
 // would know, and after each turn the two must agree:
 //
-//   - what stands is the last thing the agent said in a turn that did not end with NO_REPLY, and when it said it;
+//   - what stands is the last thing the agent said or showed in a turn that did not end with NO_REPLY, and when it did;
 //     nothing such a quiet turn said on the way counts, whatever its tools gave back;
 //   - it is answered exactly when the owner wrote since, to start a turn or into a running one; a scheduled run and
 //     another agent's mail answer nothing.
@@ -64,11 +64,14 @@ func TestRapidStandingWords(t *testing.T) {
 					message(false)
 				}
 			}
-			switch rapid.SampledFrom([]string{"quiet", "words", "nothing"}).Draw(t, "the turn ends with") {
+			switch rapid.SampledFrom([]string{"quiet", "words", "page", "nothing"}).Draw(t, "the turn ends with") {
 			case "quiet": // it said nothing to anyone: what stood before it stands, and may have been answered in it
 				c.say("NO_REPLY")
 				stands = before
 				stands.answered = before.answered || wrote
+			case "page": // all it shows is a page, which stands by its title
+				title := words.Draw(t, "title")
+				stands = standing{text: title, at: second(c.say(`::orca-visual{file="page.html" title="` + title + `"}` + rapid.SampledFrom([]string{"", "\nNO_REPLY"}).Draw(t, "marker under the page")))}
 			case "words":
 				text := words.Draw(t, "answer")
 				stands = standing{text: text, at: second(c.say(text + rapid.SampledFrom([]string{"", "\n\nNO_REPLY"}).Draw(t, "marker under it")))}

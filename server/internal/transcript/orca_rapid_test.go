@@ -21,7 +21,7 @@ import (
 //   - cut short anywhere, it never gives anyone else's words to the owner and never hides a word of the owner's; neither
 //     does one with Orca's own end mark in the words of an earlier conversation;
 //   - any mix of marks reads without a panic, the same way twice, and adds nothing that was not there;
-//   - NO_REPLY is quiet only when it is the whole reply, and beside words only its own lines go;
+//   - NO_REPLY is quiet only when it is the whole reply, never beside a page, and beside words only its own lines go;
 //   - a session Orca does not run has the items and the end it would have if Orca had no reader at all.
 const (
 	byOwner = "ownersword"
@@ -377,7 +377,22 @@ func TestRapidOrcaReply(t *testing.T) {
 		if again, quiet := ReadOrcaReply(got); again != got || quiet {
 			t.Fatalf("read again: %q, %v", again, quiet)
 		}
+		page := rapid.SampledFrom([]string{"", "", orcaVisualLine}).Draw(t, "a page")
 		for _, r := range orcaRuns {
+			if page != "" {
+				l := newOrcaLog(r.codex, r.by)
+				l.ask("Go on.")
+				l.say(rapid.SampledFrom([]string{page + "\n" + text, text + "\n" + page}).Draw(t, "with the page"), true)
+				var m Meta
+				items := l.read(1, &m)
+				said := ""
+				if it := items[len(items)-2]; it.Role == "assistant" {
+					said = it.Text
+				}
+				if m.QuietEnd || items[len(items)-1].Kind != proto.KindVisualization || strings.TrimSpace(said) != strings.TrimSpace(want) || m.LastText == OrcaQuietText {
+					t.Fatalf("%s: %q and a page: quiet %v, items %+v, want the words %q", r.by, text, m.QuietEnd, items, want)
+				}
+			}
 			for _, by := range append([]string{r.by}, r.others...) {
 				l := newOrcaLog(r.codex, by)
 				l.ask("Go on.")

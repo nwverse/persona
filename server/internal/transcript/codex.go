@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -668,13 +669,13 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 		if it.Phase == "final_answer" {
 			text, quiet = codexHeartbeatAnswer(text)
 		}
-		text, vizRefs := splitVisualizations(codexThreadLinks(text))
+		text, vizRefs := splitVisualizations(codexThreadLinks(text), true)
 		text, silent := meta.orcaReply(text, len(vizRefs) > 0)
 		if text == "" && len(vizRefs) == 0 && !silent {
 			return nil
 		}
 		// AgentMessage is what Codex said, including narration between tool calls; only Reasoning is thinking.
-		if t := WithoutBotmuxSentinel(text); t != "" {
+		if t := WithoutBotmuxSentinel(cmp.Or(text, visualizationNames(vizRefs))); t != "" {
 			meta.LastText, meta.QuietEnd = t, false
 			meta.turnSaid(t)
 		}

@@ -11,13 +11,12 @@ import (
 // (#25023); an earlier text of the turn that is not one still is. leadIn: one was passed over. Only the outcome reads
 // replies so: the other readers of ReplyItem keep the turn's last text.
 func OutcomeReply(items []proto.Item) (reply string, leadIn bool) {
-	if Quiet(items) {
-		return "", false
-	}
 	tools := false
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		switch {
+		case it.CodexHeartbeatQuiet: // nothing to say (Quiet), whatever it wrote on the way
+			return "", leadIn
 		case it.Kind == proto.KindToolUse:
 			tools = true
 		case it.Kind == proto.KindText && it.Role == "assistant" && strings.TrimSpace(it.Text) != "":

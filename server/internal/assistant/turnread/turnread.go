@@ -57,8 +57,16 @@ func ReplyItem(items []proto.Item) proto.Item {
 }
 
 // Quiet reports that a turn ended with nothing to say (proto.Item.CodexHeartbeatQuiet: a quiet Codex heartbeat, a bot's
-// NO_REPLY in Orca). What the agent answered before it stands.
-func Quiet(items []proto.Item) bool { return lastText(items).CodexHeartbeatQuiet }
+// NO_REPLY in Orca). What the agent answered before it stands. A page it showed after saying so is an answer, though
+// one without words.
+func Quiet(items []proto.Item) bool {
+	for i := len(items) - 1; i >= 0; i-- {
+		if it := items[i]; it.Role == "assistant" && (it.Kind == proto.KindVisualization || it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "") {
+			return it.CodexHeartbeatQuiet
+		}
+	}
+	return false
+}
 
 // Answering are a session's last two turns as its answer is read from them: a latest one that was quiet is passed over
 // for the one before.

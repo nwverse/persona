@@ -114,12 +114,10 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
     page.on("pageerror", (err) => pageErrors.push(String(err)));
     page.on("console", (msg) => {
       if (msg.type() !== "error") return;
-      // Negative / compatibility API tests may expect a mocked 404 or 502. Keep all other console failures actionable.
-      const expected502 = msg.text() === "Failed to load resource: the server responded with a status of 502 (Bad Gateway)"
-        && testInfo.annotations.some((a) => a.type === "expected-http-502" && a.description === msg.location().url);
-      const expected404 = msg.text() === "Failed to load resource: the server responded with a status of 404 (Not Found)"
-        && testInfo.annotations.some((a) => a.type === "expected-http-404" && a.description === msg.location().url);
-      if (!expected502 && !expected404) consoleErrors.push(msg.text());
+      // Negative / compatibility API tests may expect a mocked failure (404, 409, 502). Keep all other console failures actionable.
+      const status = /^Failed to load resource: the server responded with a status of (404|409|502) /.exec(msg.text())?.[1];
+      const expected = status && testInfo.annotations.some((a) => a.type === `expected-http-${status}` && a.description === msg.location().url);
+      if (!expected) consoleErrors.push(msg.text());
     });
 
     const openApp: OpenAppFn = async (options = {}) => {
@@ -147,6 +145,7 @@ export const test = base.extend<{ openApp: OpenAppFn }>({
 
       await page.addInitScript(
         ({ themeArg, surfaceArg, desktopArg, storageArg }) => {
+          if (window.origin === "null") return; // an HTML page's sandboxed frame: it has no storage
           localStorage.setItem("persona.token", "mock");
           localStorage.setItem("persona.language", "en");
           localStorage.setItem("persona.theme", themeArg);

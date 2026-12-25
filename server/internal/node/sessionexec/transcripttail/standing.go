@@ -51,7 +51,7 @@ func StandingWords(f io.ReaderAt, end int64, from transcript.Meta) Standing {
 				quiet = true
 			} else if !quiet && m.LastText != "" {
 				s.Text = m.LastText
-				if i := slices.IndexFunc(items, func(it proto.Item) bool { return it.Role == "assistant" && it.Kind == proto.KindText }); i >= 0 {
+				if i := slices.IndexFunc(items, byAgent); i >= 0 {
 					s.At = items[i].TS
 				}
 				return false
@@ -60,6 +60,11 @@ func StandingWords(f io.ReaderAt, end int64, from transcript.Meta) Standing {
 		return true
 	})
 	return s
+}
+
+// byAgent: words of the agent's, or a page it showed, which can be all of a reply.
+func byAgent(it proto.Item) bool {
+	return it.Role == "assistant" && (it.Kind == proto.KindText || it.Kind == proto.KindVisualization)
 }
 
 // byOwner: a message a person typed: not a run's, a notice, another agent's, or a tool's result.

@@ -47,6 +47,7 @@
   "tm_plan_rejected": "计划被退回",
   "tm_labeled": "{label}：{text}",
   "open_new_chat": "打开新建的对话",
+  "visualization_elsewhere": "「{title}」是一个页面，这个应用暂时还不能显示。请在网页版打开这个对话查看。",
   "loaded_tool": "已加载工具 {name}",
   "runtime_error": "出错了",
   "runtime_error_cause": "出错了：{error}",

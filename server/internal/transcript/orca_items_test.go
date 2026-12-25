@@ -173,6 +173,7 @@ func TestOrcaChatLines(t *testing.T) {
 			[]said{{"Alice Example", "Is it done?"}}},
 		"a worker's brief":       {orcaWorkerBrief, []said{{FromSession, orcaWorkerBrief}}},
 		"the owner in a room":    {orcaRoomOf("Green.", "Original human instruction", words), []said{{"", words}}},
+		"the owner on a page":    {orcaChats + "\n\nWhat is this?\n\n" + orcaVisualLine, []said{{"", "What is this?\n\n" + orcaVisualLine}}}, // looked for in replies only
 		"rules with no end mark": {kept, []said{{"", orcaKept(orcaRules) + words}}},
 		"rules alone":            {orcaRules + "\n\n" + words, []said{{notice, orcaRules + "\n\n" + words}}},
 	} {
@@ -280,6 +281,19 @@ func TestOrcaQuietEnd(t *testing.T) {
 		last := items[len(items)-1]
 		if m.QuietEnd || m.LastText != "One is waiting." || last.Text != "One is waiting." || last.CodexHeartbeatQuiet {
 			t.Fatalf("%s: words beside the marker: %v %q, item %+v", run, m.QuietEnd, m.LastText, last)
+		}
+
+		// A page it shows (orca_visual.go) is an answer, alone or beside the marker.
+		for _, reply := range []string{orcaVisualLine, orcaVisualLine + "\n\nNO_REPLY", "NO_REPLY\n" + orcaVisualLine} {
+			l := chat(r.by)
+			l.ask("Show the latency.")
+			l.say(reply, true)
+			var m Meta
+			items := l.read(1, &m)
+			page, before := items[len(items)-1], items[len(items)-2]
+			if m.QuietEnd || m.LastText != "Latency by region" || page.Kind != proto.KindVisualization || before.Role != "user" {
+				t.Fatalf("%s: %q is quiet %v, last words %q, items %+v", run, reply, m.QuietEnd, m.LastText, items)
+			}
 		}
 
 		// In any other session it is what the agent said.

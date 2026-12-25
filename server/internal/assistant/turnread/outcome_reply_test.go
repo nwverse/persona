@@ -1,6 +1,7 @@
 package turnread_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -59,6 +60,11 @@ func TestQuietTurnHasNoReply(t *testing.T) {
 	}
 	if reply, leadIn := turnread.OutcomeReply(quiet); reply != "" || leadIn {
 		t.Fatalf("a quiet turn came to %q, %v", reply, leadIn)
+	}
+	// A page shown after the marker is an answer, one without words: nothing before it is taken for them.
+	shown := append(slices.Clone(quiet), proto.Item{Kind: proto.KindVisualization, Role: "assistant"})
+	if reply, _ := turnread.OutcomeReply(shown); turnread.Quiet(shown) || reply != "" || turnread.ReplyItem(shown).Text != "" {
+		t.Fatalf("a page after the marker: quiet %v, came to %q", turnread.Quiet(shown), reply)
 	}
 	if turnread.Silent(quiet) {
 		t.Fatal("a quiet turn is no failed one")

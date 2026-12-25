@@ -335,9 +335,43 @@ Orca adds and rewords these pieces; the fixtures in `orca_test.go` are invented 
 puts `quiet_end` on the row and shows what the agent said last outside such turns: `last_text`, `asks` (unless the owner wrote since) and `said_at`, when it said so
 (`node/sessionexec/transcripttail` `StandingWords`, which reads back at most 64 MB). What the agent wrote on the way in a quiet turn is not shown either. The manager then takes
 such an end for no finished turn: the row is unread only when the earlier answer is unseen, there is no push, triage, knowledge note or line of the day, and a task's turn ends with the answer before it, its
-receipt and judgment as they were (`docs/protocol/agent-states.md`, "Seen"). A marker beside real words is dropped and the words are the answer.
+receipt and judgment as they were (`docs/protocol/agent-states.md`, "Seen"). A marker beside real words is dropped and the words are the answer. So it is beside a page the
+agent shows (below), and a page alone is an answer too.
 
 A chat whose content is Orca's journal (above) is not read this way yet.
+
+## Inline visuals (#41194)
+
+An agent in an Orca chat can show an HTML page in its reply: a chart, a diagram, a table. It writes the page into the chat's own folder under Orca's
+profile and names the file on a line by itself:
+
+`::orca-visual{file="latency-by-region.html" title="Latency by region"}`
+
+Persona takes the line out of the reply and adds a `visualization` item after it, the kind Codex's pages have ([codex.md](codex.md), "Visualize"). When a client opens
+the item, the node asks Orca for the page. Checked on isolated runtimes of Orca 1.4.284 and 1.4.322.
+
+- **Reading the line** (`server/internal/transcript/orca_visual.go`), by Orca's rules: outside fenced code, at most three spaces before it, at most 512 characters.
+  `file` is a bare name ending in `.html` (at most 128 characters: letters, digits, `.`, `_` and `-`, a letter or digit first, no `..`, no name Windows keeps for a
+  device), `title` has at most 120. Attributes are quoted, without a backslash, none twice; one Persona does not know is passed over. The first eight lines of a reply count. Any other line
+  stays in the text as it was written.
+- **In which chats.** In a Claude transcript only on lines written in an Orca chat (Claude Code records `"entrypoint":"orca"` on each); elsewhere the text is about the
+  feature and stays. A Codex rollout names its client once, at its start, which a read of its end does not see, so Codex replies are read the same whoever ran them.
+  Transcripts of other agents keep the line. So does what is read from Orca's journal, the chats of other agents (`orcaItems`) and the bots' log: their pages come with
+  the rest of what the journal has (#41189).
+- **Getting the page** (`orcahost/visual.go`). `session.visualization` looks up the item and asks Orca, by the chat and the bare name (`agentSession.readVisual`).
+  Persona opens no path itself. The chat is the one Orca lists for the session or, once it is closed, the one the bridge's book has, so a closed chat's pages can be read
+  for as long as Orca keeps them.
+- **Pictures** a page shows with `<img src>` from the chat's folder are put into it as data URLs (`agentSession.readVisualImage` with `sharedCopy`, which reads that
+  folder only; Orca 1.4.292 and later). A large one is made smaller first, and what does not fit into 1 MiB is left out. Pictures named in CSS or by a script are not
+  filled in, and nothing is loaded from the web: a page keeps the sandbox and the network rules every visualization has.
+- **Colors.** A page asks for Orca's theme variables (`--background`, `--muted-foreground`, `--chart-1`…). The node gives each the value of Persona's `--p-*` token for the
+  same role (`orcaTheme`), so the page follows the app's light or dark theme; the names meet nowhere else, and no color is Orca's. A client may also give its chart colors,
+  `--p-chart-1` to `--p-chart-5`; without them the role colors stand in. The web gives them, lets a script read them with `getComputedStyle`, and starts the page
+  again when the theme changes.
+- **No page.** A page or chat Orca no longer has is `not_found` and an Orca without the method `unsupported`; the card keeps the title and offers Retry. While Orca is not
+  running the refusal is `runtime_away` with the reason `orca_away_page`, and the card says to open Orca there.
+- **Where only words are shown** the page is named instead: at the end of the reply for an app that does not draw the item (`visualizations`, [protocol.md](../protocol/protocol.md)
+  "Pages in a reply (`visualizations`)") and for the assistant's reads of a chat, and in a preview or notification of a reply that is a page alone.
 
 ## Registered bot endpoints (#12610)
 
