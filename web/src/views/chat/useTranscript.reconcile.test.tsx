@@ -673,3 +673,271 @@ describe("useTranscript prefix-preserving tail reconciliation", () => {
     expect(shown.hasMore).toBe(true);
   });
 });
+
+describe("useTranscript replacing-window pendingFrames history guard", () => {
+  it("drops untagged stale frames (smaller and larger seq) buffered during replacing while keeping same-history pushes and clean coverage spans", async () => {
+    vi.useFakeTimers();
+    render("replacing-mixed");
+    await answer(["turns=2"], {
+      history: "opencode:s1",
+      has_more: false,
+      to_seq: 400,
+      items: [
+        item("db-399", 399, "earlier prompt", "user"),
+        item("db-400", 400, "earlier reply"),
+      ],
+    });
+
+    const ws = listeners.get("m/replacing-mixed")?.items!;
+    // Cross-history push triggers replacing with pendingHistory = "opencode:s1:live".
+    act(() => {
+      ws({
+        machine_id: "m",
+        session_id: "replacing-mixed",
+        history: "opencode:s1:live",
+        from_seq: 119,
+        to_seq: 120,
+        items: [item("live-120", 120, "live seq 120")],
+      });
+    });
+    expect(shown.replacing).toBe(true);
+
+    // Server already flipped back to "opencode:s1": conflicting history triggers rewritten() with empty pendingHistory.
+    await answer(["turns=2"], {
+      history: "opencode:s1",
+      has_more: false,
+      to_seq: 401,
+      items: [
+        item("db-399", 399, "earlier prompt", "user"),
+        item("db-400", 400, "earlier reply"),
+        item("db-401", 401, "db reply 401"),
+      ],
+    });
+    expect(shown.replacing).toBe(true);
+    expect(calls).toHaveLength(1);
+
+    // During the replacement read, buffer both untagged stale frames (smaller seq 121 and gapped larger seq 900)
+    // and a valid same-history incremental push (seq 402).
+    act(() => {
+      ws({
+        machine_id: "m",
+        session_id: "replacing-mixed",
+        from_seq: 120,
+        to_seq: 121,
+        items: [item("stale-121", 121, "stale smaller seq")],
+      });
+      ws({
+        machine_id: "m",
+        session_id: "replacing-mixed",
+        from_seq: 899,
+        to_seq: 900,
+        items: [item("stale-900", 900, "stale gapped seq")],
+      });
+      ws({
+        machine_id: "m",
+        session_id: "replacing-mixed",
+        history: "opencode:s1",
+        from_seq: 401,
+        to_seq: 402,
+        items: [item("db-402", 402, "valid live push")],
+      });
+    });
+
+    await answer(["turns=2"], {
+      history: "opencode:s1",
+      has_more: false,
+      to_seq: 401,
+      items: [
+        item("db-399", 399, "earlier prompt", "user"),
+        item("db-400", 400, "earlier reply"),
+        item("db-401", 401, "db reply 401"),
+      ],
+    });
+
+    expect(shown.replacing).toBe(false);
+    expect(shown.history).toBe("opencode:s1");
+    expect(shown.items.map((i) => `${i.seq}:${i.id}`)).toEqual([
+      "399:db-399",
+      "400:db-400",
+      "401:db-401",
+      "402:db-402",
+    ]);
+
+    // Dropped stale-900 must not poison spans or trigger a spurious gap fill; next contiguous push attaches cleanly.
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    expect(calls).toHaveLength(0);
+    act(() => {
+      ws({
+        machine_id: "m",
+        session_id: "replacing-mixed",
+        history: "opencode:s1",
+        from_seq: 402,
+        to_seq: 403,
+        items: [item("db-403", 403, "next contiguous push")],
+      });
+    });
+    expect(shown.items.at(-1)?.id).toBe("db-403");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600); });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("drops mismatched-history pendingFrames when a replacing fallback page commits with a different history", async () => {
+    render("replacing-fallback-mismatch");
+    const ws = listeners.get("m/replacing-fallback-mismatch")?.items!;
+
+    // Empty rewrite announcement arrives with :live before initial read settles (screen stays empty).
+    act(() => {
+      ws({
+        machine_id: "m",
+        session_id: "replacing-fallback-mismatch",
+        history: "opencode:s1:live",
+        from_seq: 0,
+        to_seq: 0,
+        items: [],
+      });
+    });
+
+    // Initial read conflicts with pendingHistory -> enters replacing with empty screen.
+    await answer(["turns=2"], {
+      history: "opencode:s1",
+      has_more: true,
+      to_seq: 400,
+      items: [item("db-399", 399, "q", "user"), item("db-400", 400, "a")],
+    });
+    expect(shown.replacing).toBe(true);
+
+    // Buffer both an explicitly tagged :live frame and an untagged frame inheriting pendingHistory = ":live".
+    act(() => {
+      ws({
+        machine_id: "m",
+        session_id: "replacing-fallback-mismatch",
+        history: "opencode:s1:live",
+        from_seq: 120,
+        to_seq: 121,
+        items: [item("live-121", 121, "live 121")],
+      });
+      ws({
+        machine_id: "m",
+        session_id: "replacing-fallback-mismatch",
+        from_seq: 121,
+        to_seq: 122,
+        items: [item("live-122", 122, "live 122")],
+      });
+    });
+
+    // Replacement read degrades to a fallback page in "opencode:s1": must NOT merge ":live" pendingFrames above seq 399.
+    await answer(["turns=2"], {
+      history: "opencode:s1",
+      has_more: true,
+      to_seq: 400,
+      partial: true,
+      fallback: true,
+      items: [
+        item("db-399", 399, "earlier prompt", "user"),
+        item("db-400", 400, "earlier reply"),
+      ],
+    });
+
+    expect(shown.replacing).toBe(false);
+    expect(shown.history).toBe("opencode:s1");
+    expect(shown.items.map((i) => `${i.seq}:${i.id}`)).toEqual([
+      "399:db-399",
+      "400:db-400",
+    ]);
+  });
+
+  it("drops untagged stale frames when a failed replacement read recovers via replacementReplay while preserving same-history pushes", async () => {
+    render("replacing-replay-recovery");
+    await answer(["turns=2"], {
+      history: "opencode:s1",
+      has_more: false,
+      to_seq: 400,
+      items: [item("db-399", 399, "q", "user"), item("db-400", 400, "a")],
+    });
+
+    const ws = listeners.get("m/replacing-replay-recovery")?.items!;
+    act(() => {
+      ws({
+        machine_id: "m",
+        session_id: "replacing-replay-recovery",
+        history: "opencode:s1:live",
+        from_seq: 119,
+        to_seq: 120,
+        items: [item("live-120", 120, "live 120")],
+      });
+    });
+    await answer(["turns=2"], {
+      history: "opencode:s1",
+      has_more: false,
+      to_seq: 400,
+      items: [item("db-399", 399, "q", "user"), item("db-400", 400, "a")],
+    });
+    expect(shown.replacing).toBe(true);
+
+    act(() => {
+      // Stale untagged smaller-seq frame arrives before replacementReplay establishes pendingHistory.
+      ws({
+        machine_id: "m",
+        session_id: "replacing-replay-recovery",
+        from_seq: 120,
+        to_seq: 121,
+        items: [item("stale-121", 121, "stale smaller seq")],
+      });
+      // Authoritative replay for "opencode:s1" followed by a same-history live push.
+      ws({
+        machine_id: "m",
+        session_id: "replacing-replay-recovery",
+        history: "opencode:s1",
+        has_more: false,
+        to_seq: 400,
+        items: [item("db-399", 399, "q", "user"), item("db-400", 400, "a")],
+      });
+      ws({
+        machine_id: "m",
+        session_id: "replacing-replay-recovery",
+        history: "opencode:s1",
+        from_seq: 400,
+        to_seq: 401,
+        items: [item("db-401", 401, "live after replay")],
+      });
+    });
+
+    await failCall(["turns=2"]);
+
+    expect(shown.replacing).toBe(false);
+    expect(shown.history).toBe("opencode:s1");
+    expect(shown.items.map((i) => `${i.seq}:${i.id}`)).toEqual([
+      "399:db-399",
+      "400:db-400",
+      "401:db-401",
+    ]);
+  });
+
+  it("keeps buffering untagged pushes for legacy backends that omit history on both pages and pushes", async () => {
+    render("legacy-no-history");
+    await answer(["turns=2"], {
+      has_more: false,
+      to_seq: 10,
+      items: [item("p10", 10, "initial")],
+    });
+
+    const ws = listeners.get("m/legacy-no-history")?.items!;
+    act(() => { void shown.refresh?.(); });
+    act(() => {
+      ws({
+        machine_id: "m",
+        session_id: "legacy-no-history",
+        from_seq: 10,
+        to_seq: 11,
+        items: [item("p11", 11, "live push")],
+      });
+    });
+    await answer(["turns=2"], {
+      has_more: false,
+      to_seq: 10,
+      items: [item("p10", 10, "initial")],
+    });
+
+    expect(shown.items.map((i) => `${i.seq}:${i.id}`)).toEqual(["10:p10", "11:p11"]);
+  });
+});
