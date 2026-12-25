@@ -924,6 +924,30 @@ test('what joined a long turn counts until a minute after the turn ended', async
   all.push(next.recorded(13))
   assert.deepEqual(await next.q.reconcile(SESSION, all, () => false), [])
   assert.deepEqual([12, 13].map((index, i) => next.q.clientMsgId(SESSION, index, 'Go on', i + 2, all[i + 1].created_at)), ['second', 'third'])
+  t.mock.timers.reset()
+
+  // The first is just within the minute, the second just after it, while the turn still runs. Only the first is taken.
+  const edge = lostMessage(t)
+  runs = true
+  edge.q.sentDirectly(SESSION, 'Go on', [], () => runs)
+  edge.pass(60_800)
+  edge.queue('lost', 2, 10)
+  edge.pass(2_000)
+  assert.equal(await edge.q.reconcile(SESSION, [edge.recorded(11)], () => false), undefined)
+  t.mock.timers.reset()
+
+  // Taken 80 s late, and the same words again 30 s after the turn, under a step number that was used before.
+  const reused = lostMessage(t), late = []
+  runs = true
+  reused.q.sentDirectly(SESSION, 'Go on', [], () => runs)
+  for (let i = 0; i < 8; i++) { reused.pass(10_000); reused.q.needsReconcile(SESSION, late) }
+  late.push(reused.recorded(11))
+  runs = false
+  reused.pass(30_000)
+  reused.queue('again', 2, 12)
+  late.push(reused.recorded(12))
+  assert.deepEqual(await reused.q.reconcile(SESSION, late, () => false), [])
+  assert.equal(reused.q.clientMsgId(SESSION, 12, 'Go on', 2, late[1].created_at), 'again')
 })
 
 test('messages that read the same take their steps in order also when they went out in one millisecond', async t => {

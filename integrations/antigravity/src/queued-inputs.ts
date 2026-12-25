@@ -406,20 +406,22 @@ async function claimSteps(
     return [{ input, sends: sendsNear(input, state) }];
   });
   if (!open.length) return claims;
-  const records = (send: Sent, created: number) => atOrAfter(created, send.at) && created <= send.at + CLAIM_WINDOW_MS;
+  // What had joined a running turn can be taken as late as the input itself.
+  const records = (send: Sent, created: number, input: QueuedInput) =>
+    atOrAfter(created, send.at) && created <= (send.open ? input.dispatch! : send).at + CLAIM_WINDOW_MS;
   const dated: { step: NativeStep; created: number; text: string }[] = [];
   for (const step of steps) {
     const created = Date.parse(step.created_at!);
-    if (!explicitInput(step) || !open.some(({ sends }) => sends.some(send => records(send, created)))) continue;
+    if (!explicitInput(step) || !open.some(({ input, sends }) => sends.some(send => records(send, created, input)))) continue;
     const whole = isTruncatedStep(step) ? await full(step) : step;
     if (whole) dated.push({ step, created, text: seenText(whole.content) });
   }
   for (const { input, sends } of open) {
     const text = seenText(input.text), images = input.images.length;
-    const found = dated.filter(({ step, created, text: words }) => sends.some(send => records(send, created)) && !step.client_msg_id &&
+    const found = dated.filter(({ step, created, text: words }) => sends.some(send => records(send, created, input)) && !step.client_msg_id &&
       step.status === "DONE" && Number.isSafeInteger(step.step_index) && words === text &&
       (!images || mediaImages(step).length === images));
-    if (found.length !== sends.length || !found.every(({ created }, i) => records(sends[i]!, created))) continue;
+    if (found.length !== sends.length || !found.every(({ created }, i) => records(sends[i]!, created, input))) continue;
     const { step } = found[sends.findIndex(send => send.input)]!;
     if (mediaImages(step).length !== images || owned(step)) continue;
     if (claims.has(step)) contested.add(step);
@@ -604,7 +606,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     lately = lately.filter(sent => recent({ at: sent.until }) || sent.running());
     if (input?.dispatch) {
       const same: OtherSend[] = lately.filter(sent => sent.rawId === rawId && sent.words === words)
-        .map(sent => ({ at: sent.at, images: sent.images, ...(recent(sent) ? {} : { open: true as const }) }));
+        .map(sent => ({ at: sent.at, images: sent.images, ...(sent.until > sent.at || sent.running() ? { open: true as const } : {}) }));
       const known = same.map(sent => sent.at);
       add(input, [...same, ...notes.filter(({ of, at }) => of === said && !known.includes(at)).map(({ at, images }) => ({ at, images }))]
         .map(sent => sent.at < at ? sent : { ...sent, at: at - 0.5 })); // before it, also when it was the same millisecond
