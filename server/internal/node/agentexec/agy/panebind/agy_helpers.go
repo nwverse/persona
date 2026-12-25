@@ -20,6 +20,9 @@ import (
 
 const agyMinCatalogWindow = 1024
 
+// StandInTitle is the title the companion gives a conversation agy has not titled and that has no folder.
+const StandInTitle = "Antigravity"
+
 // MetadataRelPath is where agy's CLI keeps a summary of each of its conversations, under its data directory.
 const MetadataRelPath = "cache/conversation_metadata.json"
 
@@ -29,6 +32,50 @@ const MetadataMaxBytes = 16 << 20
 // IsStandInTitle reports whether r's title is the companion's untitled stand-in (its folder name or standIn).
 func IsStandInTitle(r proto.Session, standIn string) bool {
 	return r.Title == standIn || r.Cwd != "" && r.Title == filepath.Base(r.Cwd)
+}
+
+// ResolvePaneTitle titles s for an agy pane using the precedence: non-stand-in companion title -> native metadata
+// title -> transcript first prompt -> recorded start prompt when the current title is empty/agent/folder. Persona's
+// sourced agent-start-*.sh shell title is always cleared first.
+func ResolvePaneTitle(
+	s *proto.Session,
+	conversation, agent, standIn string,
+	isStartScript func(string) bool,
+	companionRow func(string) (proto.Session, bool),
+	nativeTitle func() string,
+	firstPromptTitle func() string,
+	startTitle func() string,
+) bool {
+	if isStartScript != nil && isStartScript(s.Title) {
+		s.Title = ""
+	}
+	if conversation != "" {
+		if companionRow != nil {
+			if r, ok := companionRow(agent + "-" + conversation); ok && r.Title != "" && (r.TitleManual || !IsStandInTitle(r, standIn)) {
+				s.Title, s.TitleManual, s.TitleSource = r.Title, r.TitleManual, r.TitleSource
+				return true
+			}
+		}
+		if nativeTitle != nil {
+			if title := nativeTitle(); title != "" {
+				s.Title, s.TitleManual, s.TitleSource = title, false, proto.TitleSourceUnknown
+				return true
+			}
+		}
+		if firstPromptTitle != nil {
+			if title := firstPromptTitle(); title != "" {
+				s.Title, s.TitleManual, s.TitleSource = title, false, proto.TitleSourcePrompt
+				return true
+			}
+		}
+	}
+	if startTitle != nil {
+		if title := startTitle(); title != "" && (s.Title == "" || s.Title == agent || (s.Cwd != "" && s.Title == filepath.Base(s.Cwd))) {
+			s.Title, s.TitleManual, s.TitleSource = title, false, proto.TitleSourcePrompt
+			return true
+		}
+	}
+	return false
 }
 
 // AgyTitleBook caches conversation titles parsed from agy's metadata file.

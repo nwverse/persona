@@ -128,14 +128,85 @@ func TestAgyNativeTitleMemoizedPerListPass(t *testing.T) {
 }
 
 func TestIsStandInTitle(t *testing.T) {
-	const standIn = "Antigravity"
-	if !panebind.IsStandInTitle(proto.Session{Title: standIn}, standIn) {
+	if !panebind.IsStandInTitle(proto.Session{Title: panebind.StandInTitle}, panebind.StandInTitle) {
 		t.Fatal("standIn label was not recognized")
 	}
-	if !panebind.IsStandInTitle(proto.Session{Title: "repo", Cwd: "/work/repo"}, standIn) {
+	if !panebind.IsStandInTitle(proto.Session{Title: "repo", Cwd: "/work/repo"}, panebind.StandInTitle) {
 		t.Fatal("folder basename was not recognized as stand-in")
 	}
-	if panebind.IsStandInTitle(proto.Session{Title: "Nightly Build", Cwd: "/work/repo"}, standIn) {
+	if panebind.IsStandInTitle(proto.Session{Title: "Nightly Build", Cwd: "/work/repo"}, panebind.StandInTitle) {
 		t.Fatal("real title was treated as stand-in")
+	}
+}
+
+func TestResolvePaneTitlePrecedence(t *testing.T) {
+	isStart := func(title string) bool { return title == ". /tmp/agent-start-1.sh && true" }
+
+	// Clears start-script title and falls back to start prompt when conversation is unknown.
+	s := proto.Session{SessionID: "agy-w1-p1", Cwd: "/work/repo", Title: ". /tmp/agent-start-1.sh && true"}
+	if !panebind.ResolvePaneTitle(&s, "", "agy", panebind.StandInTitle, isStart, nil, nil, nil, func() string { return "Start prompt" }) {
+		t.Fatal("expected start prompt fallback")
+	}
+	if s.Title != "Start prompt" || s.TitleManual || s.TitleSource != proto.TitleSourcePrompt {
+		t.Fatalf("got %+v", s)
+	}
+
+	// Companion stand-in title is skipped in favor of native metadata title, while manual stand-in wins.
+	s = proto.Session{SessionID: "agy-w1-p1", Cwd: "/work/repo", Title: "agy"}
+	panebind.ResolvePaneTitle(&s, migPbTestID, "agy", panebind.StandInTitle, isStart,
+		func(string) (proto.Session, bool) { return proto.Session{Title: "repo", Cwd: "/work/repo"}, true },
+		func() string { return "Native Title" },
+		func() string { return "First Prompt" },
+		func() string { return "Start Prompt" },
+	)
+	if s.Title != "Native Title" || s.TitleSource != proto.TitleSourceUnknown {
+		t.Fatalf("native title did not beat stand-in companion title: %+v", s)
+	}
+
+	s = proto.Session{SessionID: "agy-w1-p1", Cwd: "/work/repo", Title: "agy"}
+	panebind.ResolvePaneTitle(&s, migPbTestID, "agy", panebind.StandInTitle, isStart,
+		func(string) (proto.Session, bool) {
+			return proto.Session{Title: "repo", Cwd: "/work/repo", TitleManual: true, TitleSource: proto.TitleSourceManual}, true
+		},
+		func() string { return "Native Title" },
+		func() string { return "First Prompt" },
+		func() string { return "Start Prompt" },
+	)
+	if s.Title != "repo" || !s.TitleManual || s.TitleSource != proto.TitleSourceManual {
+		t.Fatalf("manual companion title did not win: %+v", s)
+	}
+}
+
+func TestAgyResolveNativeTitleMultiRootNoThrash(t *testing.T) {
+	root1 := t.TempDir()
+	root2 := t.TempDir()
+	at := time.Now().Add(-time.Hour)
+	writeNativeTitleMetadata(t, root1, map[string]string{migPbTestID: "Account One Title"}, at)
+	writeNativeTitleMetadata(t, root2, map[string]string{migPbOtherTestID: "Account Two Title"}, at)
+
+	cache := map[string]*panebind.AgyTitleBook{}
+	resolve := func(root, id string) string {
+		path := filepath.Join(root, filepath.FromSlash(panebind.MetadataRelPath))
+		return panebind.AgyResolveNativeTitle(
+			path, id, panebind.MetadataMaxBytes, nil,
+			func(p string) *panebind.AgyTitleBook { return cache[p] },
+			func(p string, book *panebind.AgyTitleBook) { cache[p] = book },
+			sameTitleFile,
+		)
+	}
+	if got := resolve(root1, migPbTestID); got != "Account One Title" {
+		t.Fatalf("root1 = %q", got)
+	}
+	if got := resolve(root2, migPbOtherTestID); got != "Account Two Title" {
+		t.Fatalf("root2 = %q", got)
+	}
+	// Same-size, same-mtime rewrites confirm per-path cache entries do not evict each other.
+	writeNativeTitleMetadata(t, root1, map[string]string{migPbTestID: "Rewritten One YYY"}, at)
+	writeNativeTitleMetadata(t, root2, map[string]string{migPbOtherTestID: "Rewritten Two ZZZ"}, at)
+	if got := resolve(root1, migPbTestID); got != "Account One Title" {
+		t.Fatalf("root1 cache thrashed: %q", got)
+	}
+	if got := resolve(root2, migPbOtherTestID); got != "Account Two Title" {
+		t.Fatalf("root2 cache thrashed: %q", got)
 	}
 }

@@ -36,6 +36,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -549,7 +550,7 @@ func TestOrcaIsolatedAgy(t *testing.T) {
 			t.Fatalf("pid %d's open presence lock reads %q, want %s", pid, got, conv)
 		}
 	}
-	if st := agyPresenceLockState(lock); st != agyLockHeld {
+	if st := panebind.PresenceLockState(lock); st != agyLockHeld {
 		t.Fatalf("the lock's state %v, want held (/proc/locks)", st)
 	}
 	paneRow := otherSession(host.Agent{Agent: agyAgent, PaneID: paneID})
@@ -583,7 +584,7 @@ func TestOrcaIsolatedAgy(t *testing.T) {
 		t.Fatalf("close agy's terminal: %v", err)
 	}
 	o.terminalGone(t, "agy's terminal closed", func(term orcart.Terminal) bool { return term.PaneKey() == pane.ID })
-	waitWithin(t, 20*time.Second, "the presence lock free", func() bool { return agyPresenceLockState(lock) == agyLockFree })
+	waitWithin(t, 20*time.Second, "the presence lock free", func() bool { return panebind.PresenceLockState(lock) == agyLockFree })
 	staleScan(o.h)
 	if err := n.refreshHosts(ctx); err != nil {
 		t.Fatal(err)
