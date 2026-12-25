@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 import PersonaModuleAPI
-#if os(iOS)
+#if canImport(UIKit)
 import UIKit
 #endif
 import PersonaWire
@@ -202,6 +202,7 @@ final class HubLink: Identifiable {
 
     /// A new socket must supply its own grants, even when it reuses the same credential.
     private var awaitingHello = true
+    var isAwaitingHello: Bool { awaitingHello }
     var currentFeatures: Set<String> { !awaitingHello && surfaceCapabilitiesConfig == config ? features : [] }
 
     func awaitModuleHello() -> Bool {
@@ -471,6 +472,7 @@ extension AppModel {
 
     /// Back in the app: every group's socket opens again.
     func resumeLinks() {
+        backgroundWakeLeases.removeAll()
         routesInForeground = true
         addressBoard.cameToFront(at: .now) // probes from now on say what they came to (#11390)
         reportGroups() // a period in front begins for Developing Persona's connection tally
@@ -499,6 +501,35 @@ extension AppModel {
     /// A silent push in the background: the group that sent it connects for its call (nil: every group).
     func wakeLinks(_ group: String?) {
         for link in links where group == nil || link.group == group { link.live.wake() }
+    }
+
+    /// Acquires a reference-counted background wake lease and opens the target group's socket(s).
+    /// Pair with `endBackgroundWake(_:)` so concurrent background wakes (silent push, HealthKit
+    /// workout wake) do not tear down each other's live connections mid-flight.
+    @discardableResult
+    func beginBackgroundWake(group: String?) -> UUID {
+        let lease = UUID()
+        backgroundWakeLeases.insert(lease)
+        wakeLinks(group)
+        return lease
+    }
+
+    /// Releases a background wake lease; suspends links only when the last active lease completes
+    /// while the app is still in the background.
+    func endBackgroundWake(
+        _ lease: UUID,
+        isBackground: () -> Bool = {
+            #if canImport(UIKit)
+            UIApplication.shared.applicationState == .background
+            #else
+            false
+            #endif
+        }
+    ) {
+        guard backgroundWakeLeases.remove(lease) != nil else { return }
+        if backgroundWakeLeases.isEmpty, isBackground() {
+            suspendLinks()
+        }
     }
 
     /// The group's name as lists label it: the user's name for it, else its first hub's (`hub_name`), else what the
@@ -895,10 +926,8 @@ extension AppModel {
             ModuleState.shared.follow(group, features: [])
             // Do not discard an in-progress capture on a transient reconnect.
             RecordingModule.tellSurfaces(awaitingHello: true)
-            #if os(iOS)
-            HealthSampleWatcher.shared.start()
-            workoutReports.handleHello(model: self)
-            #endif
+            // Keep HealthKit background observers registered across background link suspension;
+            // they are revoked only on an explicit hello without Health, unpair, or local toggle off.
         }
         if expired, !link.features.isDisjoint(with: ["module.health", "module.recording"]) {
             syncExtensionSurfaces()
@@ -971,6 +1000,9 @@ extension AppModel {
         guard let hub = registry.hubs.first(where: { $0.id == id }) else { return }
         guard registry.members(hub.group).count > 1 else { removeGroup(hub.group); return }
         #if os(iOS)
+        HealthBackgroundEligibility.shared.forgetGroups([hub.group], removingHubID: hub.hubID)
+        HealthSummaryObserver.shared.sync()
+        HealthSampleWatcher.shared.start()
         workoutReports.forgetGroups([hub.group], model: self, removing: hub)
         #endif
         closeTunnels(id)

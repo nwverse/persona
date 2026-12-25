@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/codexspare"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
@@ -1278,7 +1279,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		execution.Fingerprint = "launcher-default"
 	}
 	execution.IsMain = isMain && guest == nil
-	execution.supervision = resume && ctx.Value(supervisionDeliveryKey{}) == true
+	isSupervision, adoptedSupervision := resume && ctx.Value(supervisionDeliveryKey{}) == true, false
+	execution.supervision = isSupervision
+	requestedFollows, requestedSource := execution.FollowsSetting, execution.Source
 	protected := strictProtectedExecution(execution) || n.recoveryProtected(id)
 	if recovery == nil && id != "" && protected {
 		// Discard a pre-upgrade fallback hold/marker. The manager's current model choice is authoritative,
@@ -1856,6 +1859,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// what it runs, and the switch waits for the first message after it is idle. Refusing it left the user
 			// unable to send while the conversation kept starting tasks (#1554).
 			p.mu.Lock()
+			adoptedSupervision = p.model.supervision
 			launcher, execution = p.launcher, p.model
 			if p.needsRestartForLocked(mode) {
 				mode = "" // start-only: noted as applied, it would never get its new process
@@ -1906,11 +1910,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		}
 	}
-	// Model recovery or adoption of an existing process may have replaced execution above. Carry the manager's origin
-	// decision through that replacement before tool selection and persistence, including an explicitly ordinary empty origin.
-	execution.Origin = origin
-	execution.OriginKnown = originKnown || execution.OriginKnown
-	noteEffort := effectiveNoteEffort(effort, execution)
+	// Carry origin and supervision decisions past model recovery or busy process adoption.
+	execution.Origin, execution.OriginKnown, execution.supervision = origin, originKnown || execution.OriginKnown, isSupervision
+	if adoptedSupervision && !isSupervision {
+		execution.FollowsSetting, execution.Source = requestedFollows, requestedSource
+	}
+	// Display the explicit effort or the one folded into the model ID without sending it twice.
+	noteEffort := cmp.Or(effort, modelswitch.FoldedSpecEffort(execution.Execution))
 	if execution.supervision {
 		noteEffort = ""
 	}
@@ -1926,6 +1932,18 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	turnresume.ArmFlags(ctx, &execution.TurnResumeToolsDisabled, nil)
 	hasResumeTranscript := func(agent string) bool {
 		return n.assistantHasResumeTranscript(id, execution.ConfigDir, agent == "claude" && !forceFreshRewind && !round.rewind)
+	}
+	if p != nil {
+		p.mu.Lock()
+		if !execution.supervision {
+			if p.model.supervision {
+				p.model.supervision = false
+				p.model.FollowsSetting, p.model.Source = execution.FollowsSetting, execution.Source
+			}
+		} else if !p.workingLocked() {
+			p.model.supervision = true
+		}
+		p.mu.Unlock()
 	}
 	var wantResume bool
 	if p == nil {
@@ -2866,20 +2884,6 @@ func (p *assistantProc) needsRestartForLocked(mode string) bool {
 	return p.agent == "claude" && mode == proto.ModeBypass && !p.canBypass
 }
 
-// effectiveNoteEffort is the effort recorded in session display state (modes / AppEffort): the explicit wire effort
-// when present, or the folded suffix effort carried in Exec.Spec.Effort when the wire effort was omitted because the
-// effort was folded into the wire model ID (keeping execution.Effort empty so no redundant --effort or
-// apply_flag_settings is sent to the runtime).
-func effectiveNoteEffort(effort string, execution modelExecution) string {
-	if effort != "" {
-		return effort
-	}
-	if execution.Exec != nil && execution.Exec.WireEffort == "" && execution.Exec.Spec.Effort != "" {
-		return execution.Exec.Spec.Effort
-	}
-	return ""
-}
-
 // effortNeedsRestartLocked: an interactive process takes its effort as a start flag only, so another one needs a new
 // process (assistant_tui.go). p.mu is held.
 func (p *assistantProc) effortNeedsRestartLocked(effort string) bool {
@@ -2952,9 +2956,8 @@ func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution 
 		cwd := cmp.Or(cwd, st.Cwd)
 		// A supervision turn borrows this process, not the owner's saved model or profile.
 		if execution.supervision && st.Launcher != "" {
-			launcher, execution.ConfigDir, execution.Source = st.Launcher, st.ConfigDir, st.ModelSource
-			execution.Model, execution.Fingerprint, execution.Effort = st.Model, st.ModelFingerprint, st.ModelEffort
-			execution.PersistedModel = true
+			launcher, execution.ConfigDir, execution.Source, execution.FollowsSetting = st.Launcher, st.ConfigDir, st.ModelSource, st.FollowsSetting
+			execution.Model, execution.Fingerprint, execution.Effort, execution.PersistedModel = st.Model, st.ModelFingerprint, st.ModelEffort, true
 		}
 		launcherChanged := st.Launcher != launcher
 		modelChanged := !fromRecovery && (st.Model != execution.Model || st.ModelFingerprint != execution.Fingerprint ||
@@ -3041,7 +3044,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			queued = queuedTexts(p.queuedLocked()) // typed while it works and not taken yet (assistant_queue.go)
 		}
 		liveTasks := p.backgroundTaskDetailsLocked()
-		procModel := p.model.Model
+		procModel, procSupervision := p.model.Model, p.model.supervision
 		p.mu.Unlock()
 		if !busy {
 			if st, ok := n.state.get(p.id); ok && st.AwaitingFirstMessage {
@@ -3116,10 +3119,8 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			s.Capabilities.QueueEdit = proto.Bool(true)
 			s.Capabilities.QueueSendNow = proto.Bool(true)
 		}
-		if s.RequestedModel == nil {
-			model := procModel
-			s.RequestedModel = &model
-		}
+		st, hasState := n.state.get(p.id)
+		runtimeextras.ApplyIdleSupervisionSessionMask(&s, procSupervision, busy, p.launcher, procModel, hasState, st.Launcher, cmp.Or(n.pickedModel(p.id), st.Model))
 		out = append(out, s)
 	}
 	return out

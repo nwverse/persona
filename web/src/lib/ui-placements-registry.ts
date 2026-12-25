@@ -496,7 +496,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/messages.workspace-toolbar", "core/messages.pin", "core/messages.refresh", "core/messages.new-collaboration",
         managed("core/messages.settings", "messages.messages_settings", { category: "notifications" }),
-        "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine"),
+        "core/messages.collaboration-mentions", "core/messages.collaboration-quarantine",
+        "core/messages.collaboration-next-round", "core/messages.collaboration-chair-advice"),
       migratedHosts: [
         "web/src/views/messages/Messages.tsx",
         "web/src/views/messages/CollabThread.tsx",

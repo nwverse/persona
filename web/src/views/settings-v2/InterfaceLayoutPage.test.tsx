@@ -2442,7 +2442,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     // and core/navigation.conversation-create-direction adds 1 opt-in hidden sidebar entry.
     // Fourteen opt-in Task Story evidence/history controls add fourteen more.
     // The rewind list and Rewind to here on messages nobody typed (#40310) each add one.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("40");
+    // The two opt-in roundtable actions in Messages (#18605) add two.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("42");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, Keep in Unread, and Select are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");

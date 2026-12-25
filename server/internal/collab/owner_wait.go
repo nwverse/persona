@@ -9,11 +9,22 @@ import (
 )
 
 // The owner's own time is not the Agents' time (#18605, decision 2): while a turn waits for the owner to approve its
-// send, neither the run's wall clock nor the turn's expiry runs down.
+// send, neither the run's wall clock nor the turn's expiry runs down. The same holds between rounds, while a roundtable
+// waits for the owner to choose what comes next.
 
 // ownerApprovalWait is how long one turn may wait for the owner's approval, as other approval cards do. It bounds how
 // long an unanswered card can hold a group.
 const ownerApprovalWait = 15 * time.Minute
+
+// afterOwnerWait is run with the time a roundtable has waited for its owner added to its deadline: what a deadline check
+// reads, and what is saved with the change that ends the wait. The wait began with the run's last change, which is kept
+// with it, so a restart does not lose count. Any other run is returned as it is.
+func afterOwnerWait(run collabwire.GroupRun, now time.Time) collabwire.GroupRun {
+	if awaitsOwner(run) && !run.DeadlineAt.IsZero() {
+		run.DeadlineAt = run.DeadlineAt.Add(max(0, now.Round(0).Sub(run.UpdatedAt.Round(0))))
+	}
+	return run
+}
 
 // TurnApprover is a transport that needs the owner's approval before a turn may leave. It returns once the owner
 // answered; send hands over exactly the approved request.
@@ -81,15 +92,18 @@ func (x *Executor) send(ctx context.Context, req collabwire.TurnDispatchRequest)
 		dispatch, err = approver.ApproveTurn(waitCtx, req)
 		expired := ctx.Err() == nil && errors.Is(waitCtx.Err(), context.DeadlineExceeded)
 		stop()
+		// However the wait ended: a chair whose suggestion was declined leaves the run going.
+		approved, ended := x.engine.endOwnerWait(ctx, permit, since)
 		if expired {
 			return none, context.DeadlineExceeded
 		}
 		if err != nil {
 			return none, err
 		}
-		if permit, err = x.engine.endOwnerWait(ctx, permit, since); err != nil {
-			return none, err
+		if ended != nil {
+			return none, ended
 		}
+		permit = approved
 	}
 	budget, err := x.engine.TurnBudgetFor(ctx, permit)
 	if err != nil {
