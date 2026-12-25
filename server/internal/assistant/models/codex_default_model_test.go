@@ -145,15 +145,24 @@ func TestFinishModelManagedCodexDefaultFallback(t *testing.T) {
 				},
 			},
 			{
-				name:     "fixed channel empty catalog",
+				name:     "fixed channel without codex-compatible models",
 				launcher: "fixed-empty-codex",
 				setup: func(t *testing.T, c *Component) {
 					if err := c.SaveChannel(context.Background(), proto.ChannelConfig{
-						Name:        "fixed-empty",
-						BaseURL:     "https://relay.example.com/v1",
-						APIKey:      "test-key",
-						Endpoints:   []proto.ChannelEndpoint{{Protocol: proto.ProtocolOpenAIResponses}},
+						Name:    "fixed-empty",
+						BaseURL: "https://relay.example.com/v1",
+						APIKey:  "test-key",
+						Endpoints: []proto.ChannelEndpoint{
+							{Protocol: proto.ProtocolAnthropicMessages},
+							{Protocol: proto.ProtocolOpenAIResponses},
+						},
 						ModelPolicy: &proto.ModelPolicy{Mode: proto.ModelPolicyFixed},
+						Models: []proto.ChannelModel{
+							{
+								Canonical: "vendor/claude-only",
+								Edges:     []proto.ChannelEdge{{Protocol: proto.ProtocolAnthropicMessages}},
+							},
+						},
 					}, nil); err != nil {
 						t.Fatalf("SaveChannel: %v", err)
 					}

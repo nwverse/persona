@@ -152,7 +152,7 @@ func TestResolveCodexStartModel(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				got, err := ResolveCodexStartModel(
-					context.Background(),
+					i18n.With(context.Background(), i18n.En),
 					"codex", tc.provider.Name, "", false, "",
 					tc.cmd, nil,
 					func(name string) (proto.ManagedLauncher, bool) { return tc.provider, name == tc.provider.Name },
