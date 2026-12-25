@@ -1,6 +1,7 @@
 package taskboundary
 
 import (
+	"cmp"
 	"maps"
 	"path/filepath"
 	"strings"
@@ -511,6 +512,7 @@ func checkGitCallPushMerge(args []resolvedArg) (string, bool) {
 
 func checkForgeCallMerge(base string, args []resolvedArg) (string, bool) {
 	var pos []string
+	apiIdx := -1
 	for i := 0; i < len(args); i++ {
 		if !args[i].static {
 			if len(pos) < 2 {
@@ -526,15 +528,106 @@ func checkForgeCallMerge(base string, args []resolvedArg) (string, bool) {
 		if strings.HasPrefix(v, "-") {
 			continue
 		}
-		pos = append(pos, strings.ToLower(v))
+		low := strings.ToLower(v)
+		pos = append(pos, low)
+		if len(pos) == 1 && low == "api" {
+			apiIdx = i
+			break
+		}
 		if len(pos) == 2 {
 			break
 		}
+	}
+	if apiIdx >= 0 {
+		endpoint, mutating, dynamic := parseForgeAPI(args[apiIdx+1:])
+		if dynamic {
+			return base + " api <dynamic>", true
+		}
+		if mutating && forgeAPIEndpointMayPushOrMerge(endpoint) {
+			return base + " api " + cmp.Or(endpoint, "merge"), true
+		}
+		return "", false
 	}
 	if len(pos) >= 2 && (pos[0] == "pr" || pos[0] == "mr") && pos[1] == "merge" {
 		return base + " " + pos[0] + " merge", true
 	}
 	return "", false
+}
+
+// parseForgeAPI inspects arguments after `gh/ghx/glab api` to determine the target endpoint,
+// whether the HTTP call is mutating (explicit non-GET/HEAD method or body/field flags), and
+// whether any argument is non-static.
+func parseForgeAPI(args []resolvedArg) (endpoint string, mutating, dynamic bool) {
+	explicitMethod := ""
+	hasBody := false
+	for i := 0; i < len(args); i++ {
+		if !args[i].static {
+			return "", true, true
+		}
+		v := args[i].val
+		switch {
+		case v == "-X" || v == "--method":
+			if i+1 >= len(args) || !args[i+1].static {
+				return "", true, true
+			}
+			explicitMethod = strings.ToUpper(strings.TrimSpace(args[i+1].val))
+			i++
+		case strings.HasPrefix(v, "--method="):
+			explicitMethod = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(v, "--method=")))
+		case strings.HasPrefix(v, "-X") && len(v) > 2:
+			explicitMethod = strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(v, "-X"), "=")))
+		case v == "-f" || v == "-F" || v == "--field" || v == "--raw-field" || v == "--input":
+			hasBody = true
+			if i+1 < len(args) {
+				if !args[i+1].static {
+					return "", true, true
+				}
+				i++
+			}
+		case strings.HasPrefix(v, "-f") && len(v) > 2 ||
+			strings.HasPrefix(v, "-F") && len(v) > 2 ||
+			strings.HasPrefix(v, "--field=") || strings.HasPrefix(v, "--raw-field=") || strings.HasPrefix(v, "--input="):
+			hasBody = true
+		case v == "-H" || v == "--header" || v == "-q" || v == "--jq" || v == "-t" || v == "--template" ||
+			v == "--hostname" || v == "--cache" || v == "-p" || v == "--preview":
+			if i+1 < len(args) {
+				i++
+			}
+		case strings.HasPrefix(v, "-"):
+			continue
+		default:
+			if endpoint == "" {
+				endpoint = strings.ToLower(strings.TrimSpace(v))
+			}
+		}
+	}
+	if explicitMethod != "" {
+		mutating = explicitMethod != "GET" && explicitMethod != "HEAD"
+	} else {
+		mutating = hasBody
+	}
+	return endpoint, mutating, false
+}
+
+func forgeAPIEndpointMayPushOrMerge(endpoint string) bool {
+	ep := strings.ToLower(strings.TrimSpace(endpoint))
+	if ep == "" || strings.Contains(ep, "%") {
+		return true
+	}
+	ep = strings.TrimPrefix(ep, "/")
+	if idx := strings.IndexAny(ep, "?#"); idx >= 0 {
+		ep = ep[:idx]
+	}
+	ep = strings.TrimSuffix(ep, "/")
+	if ep == "graphql" || strings.HasSuffix(ep, "/graphql") {
+		return true
+	}
+	for _, marker := range []string{"/merge", "/merges", "/git/refs", "/git/commits", "/git/trees", "/git/blobs", "/contents/", "/merge_requests/"} {
+		if strings.Contains("/"+ep, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkShellOutwardSend returns (subject, true) if cmd performs or may perform
@@ -668,29 +761,16 @@ func checkForgeCallOutward(base string, args []resolvedArg) (string, bool) {
 		return "", false
 	}
 	if pos[0] == "api" {
+		apiIdx := 0
 		for i := 0; i < len(args); i++ {
-			if !args[i].static {
-				return base + " api", true
+			if args[i].static && strings.EqualFold(args[i].val, "api") {
+				apiIdx = i
+				break
 			}
-			v := args[i].val
-			if v == "-f" || v == "-F" || v == "--field" || v == "--raw-field" || v == "--input" ||
-				strings.HasPrefix(v, "--field=") || strings.HasPrefix(v, "--raw-field=") || strings.HasPrefix(v, "--input=") {
-				return base + " api", true
-			}
-			if v == "-X" || v == "--method" {
-				if i+1 >= len(args) || !args[i+1].static {
-					return base + " api", true
-				}
-				m := strings.ToUpper(args[i+1].val)
-				if m != "GET" && m != "HEAD" {
-					return base + " api " + m, true
-				}
-			}
-			if rest, ok := strings.CutPrefix(v, "--method="); ok {
-				if m := strings.ToUpper(rest); m != "GET" && m != "HEAD" {
-					return base + " api " + m, true
-				}
-			}
+		}
+		_, mutating, dynamic := parseForgeAPI(args[apiIdx+1:])
+		if dynamic || mutating {
+			return base + " api", true
 		}
 		return "", false
 	}
@@ -713,28 +793,60 @@ func checkCurlOutward(args []resolvedArg) bool {
 			return true
 		}
 		v := args[i].val
+		if v == "--" {
+			break
+		}
 		switch {
 		case v == "-X" || v == "--request":
 			if i+1 >= len(args) || !args[i+1].static {
 				return true
 			}
-			m := strings.ToUpper(args[i+1].val)
+			m := strings.ToUpper(strings.TrimSpace(args[i+1].val))
 			if m != "GET" && m != "HEAD" {
 				return true
 			}
 			i++
 		case strings.HasPrefix(v, "--request="):
-			m := strings.ToUpper(strings.TrimPrefix(v, "--request="))
+			m := strings.ToUpper(strings.TrimSpace(strings.TrimPrefix(v, "--request=")))
 			if m != "GET" && m != "HEAD" {
 				return true
 			}
-		case v == "-d" || v == "--data" || v == "--data-raw" || v == "--data-binary" || v == "--data-urlencode" || v == "--data-ascii" ||
-			v == "-F" || v == "--form" || v == "--form-string" || v == "-T" || v == "--upload-file" ||
+		case v == "--data" || v == "--data-raw" || v == "--data-binary" || v == "--data-urlencode" || v == "--data-ascii" ||
+			v == "--form" || v == "--form-string" || v == "--upload-file" ||
 			v == "--json" || v == "--mail-from" || v == "--mail-rcpt" ||
-			strings.HasPrefix(v, "-d") && len(v) > 2 ||
 			strings.HasPrefix(v, "--data") || strings.HasPrefix(v, "--form") || strings.HasPrefix(v, "--upload-file=") ||
 			strings.HasPrefix(v, "--json="):
 			return true
+		case strings.HasPrefix(v, "-") && !strings.HasPrefix(v, "--") && len(v) > 1:
+			// Scan POSIX/curl short-option clusters (e.g. -XPOST, -sXPUT, -sd payload).
+			for j := 1; j < len(v); j++ {
+				ch := v[j]
+				switch ch {
+				case 'X':
+					var m string
+					if j+1 < len(v) {
+						m = v[j+1:]
+					} else {
+						if i+1 >= len(args) || !args[i+1].static {
+							return true
+						}
+						m = args[i+1].val
+						i++
+					}
+					m = strings.ToUpper(strings.TrimSpace(m))
+					if m != "GET" && m != "HEAD" {
+						return true
+					}
+					j = len(v)
+				case 'd', 'F', 'T':
+					return true
+				case 'H', 'u', 'A', 'e', 'b', 'c', 'w', 'm', 'x', 'U', 'K', 'E', 'r', 'D', 'y', 'Y', 'z', 'C', 'Q', 'o':
+					if j+1 == len(v) && i+1 < len(args) {
+						i++
+					}
+					j = len(v)
+				}
+			}
 		}
 	}
 	return false
@@ -869,8 +981,32 @@ func verifySimpleCommandWritableRoots(args []string, curCwd *string, wb writebou
 		*curCwd = filepath.Clean(next)
 		return "", true
 
-	case "echo", "printf", "true", "false", "pwd", "cat", "head", "tail", "wc", "sort", "uniq", "cut", "tr", "ls":
+	case "echo", "printf", "true", "false", "pwd", "cat", "head", "tail", "wc", "cut", "tr", "ls":
 		// Pure stdout producers; any write redirection was already checked against wb.
+		return "", true
+
+	case "sort":
+		targets, ok := sortOutputTargets(args[1:])
+		if !ok {
+			return "sort", false
+		}
+		for _, target := range targets {
+			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
+				return target, false
+			}
+		}
+		return "", true
+
+	case "uniq":
+		target, ok := uniqOutputTarget(args[1:])
+		if !ok {
+			return "uniq", false
+		}
+		if target != "" {
+			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
+				return target, false
+			}
+		}
 		return "", true
 
 	case "touch", "mkdir", "rmdir", "rm", "tee":
@@ -985,4 +1121,118 @@ func mvAllTargets(args []string) ([]string, bool) {
 		pos = append(pos, a)
 	}
 	return pos, true
+}
+
+// sortOutputTargets extracts output file operands specified via -o / --output (including attached
+// and clustered short-option forms like -o/path or -ruo /path). Returns ok=false on malformed flags.
+func sortOutputTargets(args []string) ([]string, bool) {
+	var targets []string
+	flagsDone := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !flagsDone && a == "--" {
+			flagsDone = true
+			continue
+		}
+		if flagsDone {
+			continue
+		}
+		switch {
+		case a == "--output":
+			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" {
+				return nil, false
+			}
+			targets = append(targets, args[i+1])
+			i++
+		case strings.HasPrefix(a, "--output="):
+			val := strings.TrimPrefix(a, "--output=")
+			if strings.TrimSpace(val) == "" {
+				return nil, false
+			}
+			targets = append(targets, val)
+		case a == "--files0-from" || a == "--key" || a == "--field-separator" || a == "--temporary-directory" || a == "--buffer-size" || a == "--parallel" || a == "--batch-size" || a == "--compress-program" || a == "--random-source" || a == "--sort":
+			if i+1 >= len(args) {
+				return nil, false
+			}
+			i++
+		case strings.HasPrefix(a, "--"):
+			continue
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			for j := 1; j < len(a); j++ {
+				ch := a[j]
+				switch ch {
+				case 'o':
+					var val string
+					if j+1 < len(a) {
+						val = a[j+1:]
+					} else {
+						if i+1 >= len(args) {
+							return nil, false
+						}
+						val = args[i+1]
+						i++
+					}
+					if strings.TrimSpace(val) == "" {
+						return nil, false
+					}
+					targets = append(targets, val)
+					j = len(a)
+				case 'k', 't', 'T', 'S':
+					if j+1 == len(a) && i+1 < len(args) {
+						i++
+					}
+					j = len(a)
+				}
+			}
+		}
+	}
+	return targets, true
+}
+
+// uniqOutputTarget extracts the optional second positional output operand of uniq ([INPUT [OUTPUT]]).
+// Returns ("", true) when uniq writes only to stdout, (path, true) when writing to OUTPUT, or ok=false
+// when options/operands cannot be proven safe.
+func uniqOutputTarget(args []string) (string, bool) {
+	var pos []string
+	flagsDone := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if !flagsDone && a == "--" {
+			flagsDone = true
+			continue
+		}
+		if !flagsDone && strings.HasPrefix(a, "-") && a != "-" {
+			switch {
+			case a == "-f" || a == "-s" || a == "-w" || a == "--skip-fields" || a == "--skip-chars" || a == "--check-chars":
+				if i+1 >= len(args) {
+					return "", false
+				}
+				i++
+			case strings.HasPrefix(a, "--"):
+				continue
+			default:
+				for j := 1; j < len(a); j++ {
+					switch a[j] {
+					case 'f', 's', 'w':
+						if j+1 == len(a) && i+1 < len(args) {
+							i++
+						}
+						j = len(a)
+					}
+				}
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) <= 1 {
+		return "", true
+	}
+	if len(pos) > 2 {
+		return "", false
+	}
+	if pos[1] == "-" {
+		return "", true
+	}
+	return pos[1], true
 }
