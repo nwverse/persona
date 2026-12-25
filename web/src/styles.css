@@ -1624,6 +1624,8 @@ a.path-link { text-decoration-color: transparent; }
   --tool-gap-max: 4px;
   --tool-words: 0px;
   gap: var(--tool-gap);
+  /* the +'s mark, inside its round button, starts where the words above it and the line below do */
+  > input + [data-composer-plus] { margin-inline-start: -2px; }
   @media (pointer: coarse) { --tool-gap-max: 8px; }
   @container composer (width >= 420px) { --tool-words: 56px; }
   .touch-hit::before { inset-inline: min(0px, max(50% - 22px, 1px - var(--tool-gap))); }

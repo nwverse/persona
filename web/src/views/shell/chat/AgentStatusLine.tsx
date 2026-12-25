@@ -221,7 +221,7 @@ function LegacyAgentStatusLine({ session, showSource, assistant, items, hasUnloa
   const visible = entries.filter(({ id }) => controls[id]);
   if (!visible.length && !externalTrigger) return null;
   return (
-    <div data-composer-usage className="@container/agent-status min-w-0 px-2 pt-0.5">
+    <div data-composer-usage className="@container/agent-status min-w-0 pr-2 pl-3.5 pt-0.5">
       {visible.length > 0 && (
         <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
           {visible.map(({ id }) => <Fragment key={id}>{controls[id]}</Fragment>)}
