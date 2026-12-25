@@ -1,10 +1,8 @@
 package orcaisotest
 
 import (
-	"strconv"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
@@ -47,7 +45,6 @@ type Bots struct {
 	SendCodes []string          // the refusal codes of the next messages Orca turns down, before it takes one
 	LostSends int               // how many messages Orca takes without its answer getting back
 	Messages  []BotMessage      // the messages the chats took, each operation once
-	Now       func() time.Time  // Orca's clock (nil: time.Now)
 	ops       map[string]string // the operations taken: id → payload fingerprint
 }
 
@@ -279,9 +276,9 @@ func NewBots(t *testing.T) *Bots {
 	return o
 }
 
-// send is agentSession.send by the rules of Orca's operation ids (the same in every version that refuses an owner's
-// comment, 1.4.272 to 1.4.322): an id already taken replays for the same payload and conflicts for another one, in any
-// chat; an id not taken whose time is over 24 hours old is refused as expired, with nothing done.
+// send is agentSession.send by Orca's rules for a message's operation id (the same in every version that refuses an
+// owner's comment, 1.4.272 to 1.4.322): an id already taken replays for the same payload and conflicts for another one,
+// in any chat, however old the id's time is.
 func (o *Bots) send(p orcarttest.Params) any {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -297,15 +294,6 @@ func (o *Bots) send(p orcarttest.Params) any {
 			return refuse("agent_session_operation_conflict")
 		}
 		return botSendReply{OK: true, Replayed: true}
-	}
-	now := time.Now
-	if o.Now != nil {
-		now = o.Now
-	}
-	if ms, err := strconv.ParseInt(id[:min(len(id), 13)], 10, 64); err != nil {
-		return refuse("agent_session_operation_invalid")
-	} else if now().Sub(time.UnixMilli(ms)) > 24*time.Hour {
-		return refuse("agent_session_operation_expired")
 	}
 	if len(o.SendCodes) > 0 {
 		code := o.SendCodes[0]

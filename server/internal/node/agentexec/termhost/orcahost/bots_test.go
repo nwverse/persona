@@ -74,7 +74,6 @@ func TestAgentBotHistoryFollowsHomeChatReset(t *testing.T) {
 // started a new one, the send is refused with nothing written, never re-targeted.
 func TestAgentBotSendIsPinnedToTheResolvedHomeChat(t *testing.T) {
 	o := orcaisotest.NewBots(t)
-	o.Set(func(o *orcaisotest.Bots) { o.Now = func() time.Time { return time.UnixMilli(1795756400000) } }) // when the operations below were made
 	var receipt map[string]any
 	req := agents.BotSendRequest{BotID: orcaisotest.BotID, SessionID: orcaisotest.BotHome, OperationID: orcart.OperationID(time.UnixMilli(1795756300000), "k1"), Text: "Reply with one word."}
 	if err := agentBotCall(t, o.Fake, "agentbot.send", req, &receipt); err != nil || receipt["accepted"] != true {

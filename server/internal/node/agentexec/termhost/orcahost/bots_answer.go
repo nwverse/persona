@@ -72,7 +72,7 @@ func (b *Bridge) answerItem(ctx context.Context, key string, a *orcaItemAsk, it 
 // sendItemMessage sends m and settles a with what became of it. While Orca does not say whether it took it, the next
 // read of the items sends the same operation again (offerItem) instead of asking the owner again.
 func (b *Bridge) sendItemMessage(ctx context.Context, key string, a *orcaItemAsk, m orcaItemMessage) {
-	err := b.postItemMessage(ctx, m, time.Now())
+	err := b.postItemMessage(ctx, m)
 	if err != nil && ctx.Err() == nil {
 		b.logf("orca bridge: sending the answer to card %s into %s: %v", m.card, m.chat, err)
 	}
@@ -98,20 +98,13 @@ func (b *Bridge) sendItemMessage(ctx context.Context, key string, a *orcaItemAsk
 }
 
 // postItemMessage sends m as the owner's message (agentSession.send, queued behind a running turn), at most once for
-// its card. The operation id is made from the card's id and a time the bridge can work out again after a restart: the
-// start of the day (UTC). Orca replays an operation it has taken, in whichever chat, and refuses one it has not taken
-// whose time is over 24 hours old, with nothing done; so yesterday's id, tried first, only finds the answer that went
-// out before midnight.
-func (b *Bridge) postItemMessage(ctx context.Context, m orcaItemMessage, now time.Time) error {
+// its card: the operation id is made from the card's id alone, so a retry, a bridge started again and another day all
+// send the same operation, and Orca does nothing for one it has taken, in whichever chat. The id's time says nothing:
+// Orca keeps what it took of the messages for as long as the chat, and does not ask how old their ids are.
+func (b *Bridge) postItemMessage(ctx context.Context, m orcaItemMessage) error {
 	w := b.write(m.chat, "")
-	today := now.UTC().Truncate(24 * time.Hour)
-	w.OperationID = orcart.OperationID(today.Add(-24*time.Hour), m.card)
-	err := b.c.SendSession(ctx, w, m.words, nil)
-	if orcart.IsCode(err, "agent_session_operation_expired") {
-		w.OperationID = orcart.OperationID(today, m.card)
-		err = b.c.SendSession(ctx, w, m.words, nil)
-	}
-	return err
+	w.OperationID = orcart.OperationID(time.UnixMilli(0), m.card)
+	return b.c.SendSession(ctx, w, m.words, nil)
 }
 
 // itemChat is the chat an answer goes to: the one the item was raised in while it is open in Orca, else its bot's open

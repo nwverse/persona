@@ -392,26 +392,24 @@ func TestOrcaItemAnswerWhileOrcaIsStoppedComesBack(t *testing.T) {
 	}
 }
 
-// The operation id is the same all day; an answer sent just before midnight (UTC) and again just after it is one
-// message, though the bridge remembers nothing of the first.
-func TestOrcaItemMessageIsOneOperationAcrossMidnight(t *testing.T) {
+// An answer is one operation however late it is sent again: its id comes from the card's alone, with no time of the
+// sending in it. Another card's answer is another message, in the same words too.
+func TestOrcaItemMessageIsOneOperationPerCard(t *testing.T) {
 	o := orcaisotest.NewBots(t)
-	midnight := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
-	m := orcaItemMessage{card: "orcaitem_1", chat: orcaisotest.BotHome, words: "Item 1 “Find latency wins”:\nYes"}
-	for _, now := range []time.Time{midnight.Add(-9 * time.Hour), midnight.Add(-time.Second), midnight.Add(time.Second), midnight.Add(9 * time.Hour)} {
-		o.Set(func(o *orcaisotest.Bots) { o.Now = func() time.Time { return now.Add(5 * time.Millisecond) } })
-		b, _, _ := answerBridge(t, o) // a bridge just started
-		if err := b.postItemMessage(t.Context(), m, now); err != nil {
-			t.Fatalf("at %s: %v", now, err)
+	m := orcaItemMessage{chat: orcaisotest.BotHome, words: "Item 1 “Find latency wins”:\nYes"}
+	for _, card := range []string{"orcaitem_1", "orcaitem_1", "orcaitem_2"} {
+		b, _, _ := answerBridge(t, o) // a bridge just started: it remembers nothing of the message before
+		m.card = card
+		if err := b.postItemMessage(t.Context(), m); err != nil {
+			t.Fatalf("card %s: %v", card, err)
 		}
 	}
-	if got := o.Took(); len(got) != 1 {
-		t.Fatalf("messages %+v, want one", got)
+	var ids []string
+	for _, got := range o.Took() {
+		ids = append(ids, got.OperationID)
 	}
-	m.card = "orcaitem_2" // another card's answer in the same words is a message of its own
-	b, _, _ := answerBridge(t, o)
-	if err := b.postItemMessage(t.Context(), m, midnight.Add(9*time.Hour)); err != nil || len(o.Took()) != 2 {
-		t.Fatalf("%v, messages %+v, want two", err, o.Took())
+	if want := []string{orcart.OperationID(time.UnixMilli(0), "orcaitem_1"), orcart.OperationID(time.UnixMilli(0), "orcaitem_2")}; !slices.Equal(ids, want) {
+		t.Fatalf("operations %q, want one a card: %q", ids, want)
 	}
 }
 
