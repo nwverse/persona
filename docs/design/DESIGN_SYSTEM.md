@@ -3691,7 +3691,9 @@ screen and under them on a phone), and one primary button that finishes it in Pe
 the note on where data goes). The start itself stays visible, not primary, until the service says it can. Such an offer
 is owned by the extension that provides the service, never hardcoded by Core: the earlier Core-owned speech-service
 offer (`components/SpeechSetupOffer.tsx`, the iPhone's matching sheet, #23457) was removed with #41174, and the
-extension's own settings page carries its setup.
+extension's own settings page carries its setup. The read-only
+`GET /api/v1/extensions/-/speech-setup` route remains only as a rolling-upgrade compatibility view for older clients;
+it returns readiness alone and never an offer.
 
 ### 4.9 Sharing a conversation publicly
 

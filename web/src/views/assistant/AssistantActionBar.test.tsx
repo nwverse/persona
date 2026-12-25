@@ -999,6 +999,20 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(dockTitles()).not.toContain("Collect the quotes");
   });
 
+  it("keeps a legacy task with only released Agents out of the starting state and the dock", async () => {
+    const title = "Example historical task";
+    moreTodos = [{
+      id: "example-history", title, origin: conversation, plan_id: "example-old-plan", created_at: at, updated_at: at,
+      agents: [{ machine_id: "demo", session_id: "example-past-agent", linked_at: at, released_at: at }],
+    }];
+    await act(async () => { await refreshTodos(); });
+    act(() => entry("running").click());
+    const row = trayRow(title)!;
+    expect(row.querySelector("[data-task-status]")!.textContent).toBe(stateName("not_started"));
+    expect(row.querySelector("[data-shape='arc']")).toBeNull();
+    expect(dockTitles()).not.toContain(title);
+  });
+
   it("says Starting while a plan that took over a to-do starts its Agent, and moves it to Needs you once that start failed (#7552)", async () => {
     // a to-do a plan reuses keeps no plan_id (tasks_recover.go): the plan's task names it
     const reuse: TaskPlan = { id: "reuse-plan", conversation, state: "started", created_at: at, tasks: [{ title: "Reused", prompt: "Go on", cwd: "/demo", machine: "demo", todo_id: "reused-todo" }] };
