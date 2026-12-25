@@ -24,11 +24,11 @@
     <string name="assistant_governance_workspace_existing">Prefer existing</string>
     <string name="assistant_governance_workspace_new">Prefer new</string>
     <string name="assistant_governance_workspace_caption">Whether writable Git tasks reuse an idle workspace or create an isolated checkout by default.</string>
-    <string name="assistant_governance_reply_wake_default">Default wake for Agent replies</string>
-    <string name="assistant_governance_reply_wake_immediate">Wake at once</string>
-    <string name="assistant_governance_reply_wake_deferred">Hold and combine</string>
-    <string name="assistant_governance_reply_wake_none">Do not wake</string>
-    <string name="assistant_governance_reply_wake_caption">Applies only when you message an Agent on a task it supervises without choosing a wake mode. Explicit choices and completion, failure, question and interruption signals still wake you at once. Hold and combine uses the fixed 10-minute merge window; do not wake leaves the reply for agent_read.</string>
+    <string name="assistant_governance_reply_wake_default">Wake Persona after Agent replies</string>
+    <string name="assistant_governance_reply_wake_immediate">Wake now (default)</string>
+    <string name="assistant_governance_reply_wake_deferred">Combine within 10 min</string>
+    <string name="assistant_governance_reply_wake_none">Don't wake</string>
+    <string name="assistant_governance_reply_wake_caption">After Persona sends a follow-up message to an Agent working on a task, this decides whether the Agent's ordinary reply wakes Persona again at once. The two later options use fewer model runs; completion, failure, blocked and questions still wake Persona immediately.</string>
     <string name="assistant_governance_task_lessons">Learn from accepted tasks</string>
     <string name="assistant_governance_task_lessons_caption">Record short reusable lessons from accepted tasks and attach them to future work.</string>
     <string name="assistant_governance_agent_tasks">Supervise Agent tasks</string>

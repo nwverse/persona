@@ -588,8 +588,8 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			Value: "prefer-existing or prefer-new",
 		},
 		"assistant.agent_reply_wake_default": {
-			Title: "Default wake for Agent replies",
-			About: "What happens when a supervisor sends an Agent a message without choosing reply_wake, while that Agent works on a task the sender supervises. immediate (default) wakes the supervisor as soon as the ordinary reply batch settles, as before. deferred merges replies for the same task into one wake after a fixed 600-second window, reducing interruptions; a reply may arrive up to that window later. none keeps replies available for agent_read but never wakes the supervisor for them, so an answer that must be waited for needs an explicit reply_wake immediate on that send. Explicit reply_wake always wins, and completion, review, failure, blocked, question, ask, decision, needs-you, interrupted and offline outcomes still wake immediately. Handoff sends stay immediate. The policy is fixed when each send is made; changing this setting does not change already-queued waits.",
+			Title: "Wake Persona after Agent replies",
+			About: "What happens after Persona (the main chat or a direction lead) sends a follow-up message to an Agent working on a task Persona supervises and the send does not choose reply_wake. immediate (default) wakes Persona as soon as the ordinary reply batch settles, as before. deferred merges replies for the same task into one wake after a fixed 600-second window, reducing model runs; a reply may arrive up to that window later. none keeps the ordinary reply out of any wake and the sender can read it later in the Agent conversation. Explicit reply_wake always wins, and completion, review, failure, blocked, question, ask, decision, needs-you, interrupted and offline outcomes still wake Persona immediately. Handoff sends stay immediate. The policy is fixed when each send is made; changing this setting does not change already-queued waits.",
 			Value: `"immediate", "deferred" or "none" (default "immediate")`,
 		},
 		"assistant.recording_audio_days": {

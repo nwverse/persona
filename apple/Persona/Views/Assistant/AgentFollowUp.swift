@@ -663,13 +663,13 @@ struct AgentFollowUpView: View {
     @ViewBuilder private func followUpSection(_ s: APIClient.AssistantState) -> some View {
         if s.mainSupervisesOwnTasks != nil || s.agentTasks != nil || s.waitUntil != nil || s.agentReplyWakeDefault != nil {
             Section {
-                if let wake = s.agentReplyWakeDefault {
-                    Picker(selection: Binding(get: { wake }, set: { v in Task { await page.set(.replyWakeDefault(v)) } })) {
-                        Text("Wake at Once").lineLimit(1).tag("immediate")
-                        Text("Hold and Combine").lineLimit(1).tag("deferred")
+                if s.agentReplyWakeDefault != nil {
+                    Picker(selection: Binding(get: { s.agentReplyWakeDefault ?? "immediate" }, set: { v in Task { await page.set(.replyWakeDefault(v)) } })) {
+                        Text("Wake Now (Default)").lineLimit(1).tag("immediate")
+                        Text("Combine Within 10 Min").lineLimit(1).tag("deferred")
                         Text("Do Not Wake").lineLimit(1).tag("none")
                     } label: {
-                        Label { Text("Agent Reply Wakes Me").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.supervised) }
+                        Label { Text("Wake Persona After Agent Replies").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.supervised) }
                     }
                     .pickerStyle(.menu)
                     .disabled(page.saving.contains(.replyWakeDefault))
@@ -693,7 +693,7 @@ struct AgentFollowUpView: View {
             } header: {
                 Text("Follow-up [Agent Follow-Up]")
             } footer: {
-                Text("These follow-up and waiting options are off by default. With main-chat supervision off, the background supervisor follows up tasks Persona hands out. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake default applies only when you send an Agent a message on a task it supervises without choosing a wake mode; explicit choices and completion, failure, question and interruption signals still wake you at once. Hold and Combine keeps the fixed 10-minute merge window; Do Not Wake leaves the reply for you to read with agent_read.")
+                Text("These follow-up and waiting options are off by default. With main-chat supervision off, the background supervisor follows up tasks Persona hands out. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake choice is Persona's default for ordinary replies of an Agent it messages on a supervised task; completion, failure, blocked and questions still wake Persona at once.")
             }
         }
     }

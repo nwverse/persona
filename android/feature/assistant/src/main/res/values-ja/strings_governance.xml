@@ -24,11 +24,11 @@
     <string name="assistant_governance_workspace_existing">既存を優先</string>
     <string name="assistant_governance_workspace_new">新規を優先</string>
     <string name="assistant_governance_workspace_caption">書き込み可能な Git タスクが空きワークスペースを再利用するか、独立チェックアウトを作成するかを選びます。</string>
-    <string name="assistant_governance_reply_wake_default">Agent の通常返信の通知既定値</string>
-    <string name="assistant_governance_reply_wake_immediate">すぐに通知</string>
-    <string name="assistant_governance_reply_wake_deferred">保留してまとめる</string>
-    <string name="assistant_governance_reply_wake_none">通知しない</string>
-    <string name="assistant_governance_reply_wake_caption">監督対象タスクの Agent に通知方法を指定せずメッセージを送る場合にだけ適用されます。明示指定と、完了・失敗・質問・中断の各信号はすぐに通知します。保留してまとめるは固定の 10 分間のまとめ窓を使い、通知しないは返信を agent_read で読むまで保持します。</string>
+    <string name="assistant_governance_reply_wake_default">Agent の返信後に Persona をすぐ起こすか</string>
+    <string name="assistant_governance_reply_wake_immediate">すぐ起こす（既定）</string>
+    <string name="assistant_governance_reply_wake_deferred">10 分まとめ</string>
+    <string name="assistant_governance_reply_wake_none">起こさない</string>
+    <string name="assistant_governance_reply_wake_caption">Persona がタスク中の Agent に追加メッセージを送った後、Agent の通常返信で Persona をすぐもう一度起こすかを選びます。後の 2 つはモデル実行を抑えます。完了・失敗・停止・質問は引き続きすぐに Persona を起こします。</string>
     <string name="assistant_governance_task_lessons">完了タスクから学習</string>
     <string name="assistant_governance_task_lessons_caption">承認済みタスクから再利用可能な知見を記録し、今後の作業に添付します。</string>
     <string name="assistant_governance_agent_tasks">Agent タスクを監督</string>
