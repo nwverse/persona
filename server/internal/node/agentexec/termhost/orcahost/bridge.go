@@ -94,6 +94,7 @@ type BridgeLocal interface {
 	ForgetChat(string)
 	PublishChats(map[string]string)
 	PublishBotHomes(*BotHomes)
+	Watched(session string) bool // whether the hub watches the session
 	Preview(string) string
 	Images([]proto.Image) ([]string, error)
 	ToolSummary(string, json.RawMessage) string
@@ -156,6 +157,8 @@ type Bridge struct {
 	repush   bool
 	noChat   map[string]map[string]int64
 	openRevs map[string]map[string]int64
+
+	open map[string]*openChat // the chats somebody has open, by Persona session id (bridge_follow.go)
 
 	bots orcaBotsState
 }
@@ -327,6 +330,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 		b.pushed, b.repush = "", false
 	}
 	b.mu.Unlock()
+	b.noteRows(rows)
 	if raw, err := json.Marshal(rows); err == nil && string(raw) != b.pushed {
 		// unlisted_transcripts: none. The bridge lists the chats Orca closed itself (orcaClosedRow), so none of their
 		// Claude transcripts is left to the node as an ordinary session, which a Resume would open in a terminal.
@@ -685,6 +689,7 @@ func (b *Bridge) ask(ctx context.Context, key, orca, persona string, p orcart.Pr
 			from = orcaRowMode(head.opts)
 		}
 		b.mu.Unlock()
+		defer b.nudge(persona)
 		if err := b.answer(ctx, orca, p, res); err != nil {
 			b.logf("orca bridge: answering %s in %s: %v (offered again while Orca waits on it)", p.Body.Kind, orca, err)
 			var oe *orcart.Error
@@ -936,23 +941,32 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		Effort          string        `json:"effort"`
 		orcaItemsParams
 		orcaControlParams
+		orcaWatchParams
 	}
 	_ = json.Unmarshal(params, &p)
 	ok := okResult{OK: true}
 	switch method {
-	case "session.watch", "session.unwatch":
-		return ok, nil // a transcript is the node's to follow; a journal's rows come with the row's rev
+	case "session.watch", "session.unwatch": // bridge_follow.go
+		if method == "session.unwatch" || p.Transcript {
+			b.unwatch(p.SessionID, nil)
+		} else {
+			b.watch(ctx, p.SessionID, p.orcaWatchParams)
+		}
+		return ok, nil
 	case "session.start": // a new chat: no Orca session yet (bridge_start.go)
 		return b.start(ctx, params)
 	}
-	b.mu.Lock()
-	orca, closed := b.orcaOf[p.SessionID], b.closed[p.SessionID]
-	b.mu.Unlock()
+	orca, closed := b.chatOf(p.SessionID)
 	// Not one of Orca's chats: say so, also to session.items, which is how the node asks who owns a session it does
 	// not know yet (runtimeFor). An empty page here claimed every such session for good, a new assistant conversation
 	// whose transcript was not on disk yet included, and its next message was refused with the line below.
 	if orca == "" {
 		return nil, orcaChatErr("session_gone", "orca_session_gone", nil, "")
+	}
+	switch method {
+	case "session.items", "session.item", "session.seen":
+	default:
+		defer b.nudge(p.SessionID) // what this writes to the chat shows at once where it is open
 	}
 	var err error
 	switch method {

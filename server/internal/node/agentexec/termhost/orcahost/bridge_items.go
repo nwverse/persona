@@ -133,8 +133,11 @@ func (j *chatJournal) page(ctx context.Context, p orcaItemsParams) (*itemsPage, 
 }
 
 func (j *chatJournal) answer(items []proto.Item, to int64) *itemsPage {
-	return &itemsPage{Items: items, History: "orca:" + j.epoch, ToSeq: int(to)}
+	return &itemsPage{Items: items, History: j.history(), ToSeq: int(to)}
 }
+
+// history is the journal's epoch as pages name it.
+func (j *chatJournal) history() string { return "orca:" + j.epoch }
 
 // ---- back from a place ----
 
@@ -266,8 +269,10 @@ func lacksCallOf(rows, others []orcart.JournalItem) bool {
 
 // since is what happened after an event: the rows written after it, and those from before it that were written again.
 func (j *chatJournal) since(ctx context.Context, after int64) (*itemsPage, error) {
-	if _, err := j.read(ctx, "tail", 0, 1); err != nil {
-		return nil, err
+	if j.epoch == "" { // else its end was read already (bridge_follow.go)
+		if _, err := j.read(ctx, "tail", 0, 1); err != nil {
+			return nil, err
+		}
 	}
 	items, to := []proto.Item{}, j.live
 	if after < j.live {

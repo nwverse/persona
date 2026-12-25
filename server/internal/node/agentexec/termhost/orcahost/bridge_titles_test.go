@@ -64,6 +64,7 @@ func (l *bookBridgeLocal) ToolSummary(string, json.RawMessage) string {
 func (l *bookBridgeLocal) ReadonlyStartUnsupported() error { return nil }
 func (l *bookBridgeLocal) RealPath(p string) string        { return p }
 func (l *bookBridgeLocal) LauncherModelLimit() int         { return 200 }
+func (l *bookBridgeLocal) Watched(string) bool             { return false }
 func (l *bookBridgeLocal) StartPrefix() string             { return orca.StartPrefix }
 func (l *bookBridgeLocal) StartID(id string) string        { return id }
 

@@ -163,6 +163,9 @@ func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runti
 func (local orcaBridgeLocal) PublishBotHomes(homes *orcahost.BotHomes) {
 	local.runtime.setOrcaBotHomes(homes)
 }
+func (local orcaBridgeLocal) Watched(session string) bool {
+	return local.runtime.reg.isWatched(session)
+}
 func (orcaBridgeLocal) Preview(text string) string                    { return bridgePreview(text) }
 func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orcaImages(images) }
 func (orcaBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
