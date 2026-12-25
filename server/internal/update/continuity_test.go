@@ -3,6 +3,7 @@ package update
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -438,6 +439,118 @@ func encodeForTest(t *rapid.T, commits ...string) string {
 		t.Fatal(err)
 	}
 	return enc
+}
+
+func TestCheckNextContinuity(t *testing.T) {
+	served := &Manifest{
+		Version:   "0.25.0",
+		Build:     v0250Build,
+		Commit:    pinV0250Commit,
+		Channel:   ChannelStable,
+		Ancestors: pinTrainAncestors(t),
+	}
+	notAncestor := func(string, string) (bool, error) { return false, nil }
+	spec := "0.25.0=" + pinV0250Commit
+
+	// Default CheckNext keeps the strict ancestry gate: an off-main pin is rejected.
+	if err := CheckNext(served, v0260Build, v0260Commit, notAncestor); err == nil {
+		t.Fatal("default check-next must reject a non-ancestor served commit")
+	}
+	if err := CheckNextContinuity(served, v0260Build, v0260Commit, "0.26.0", ChannelStable,
+		notAncestor, []string{spec}); err != nil {
+		t.Fatalf("verified continuity rejected: %v", err)
+	}
+
+	cases := []struct {
+		name    string
+		served  *Manifest
+		build   int64
+		version string
+		channel string
+		specs   []string
+	}{
+		{"no specs", served, v0260Build, "0.26.0", ChannelStable, nil},
+		{"wrong pin version", served, v0260Build, "0.26.0", ChannelStable, []string{"0.24.0=" + pinV0250Commit}},
+		{"unknown served commit", func() *Manifest {
+			m := *served
+			m.Commit = commitD
+			return &m
+		}(), v0260Build, "0.26.0", ChannelStable, []string{spec}},
+		{"malformed spec", served, v0260Build, "0.26.0", ChannelStable, []string{"0.25.0"}},
+		{"candidate beta channel", served, v0260Build, "0.26.0", ChannelBeta, []string{spec}},
+		{"same or older candidate version", served, v0260Build, "0.25.0", ChannelStable, []string{spec}},
+		{"build not newer", served, v0250Build, "0.26.0", ChannelStable, []string{spec}},
+		{"unreadable served ancestors", func() *Manifest {
+			m := *served
+			m.Ancestors = "@@"
+			return &m
+		}(), v0260Build, "0.26.0", ChannelStable, []string{spec}},
+		{"beta served channel", func() *Manifest {
+			m := *served
+			m.Channel = ChannelBeta
+			return &m
+		}(), v0260Build, "0.26.0", ChannelStable, []string{spec}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := CheckNextContinuity(tc.served, tc.build, v0260Commit, tc.version, tc.channel,
+				notAncestor, tc.specs); err == nil {
+				t.Fatal("continuity check accepted an invalid release pair")
+			}
+		})
+	}
+}
+
+func TestCheckNextContinuityRapid(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		major := rapid.IntRange(0, 5).Draw(t, "major")
+		minor := rapid.IntRange(0, 8).Draw(t, "minor")
+		patch := rapid.IntRange(1, 20).Draw(t, "patch")
+		servedVersion := fmt.Sprintf("%d.%d.%d", major, minor, patch-1)
+		candidateVersion := fmt.Sprintf("%d.%d.%d", major, minor, patch)
+		servedCommit := rapid.StringMatching(`^[0-9a-f]{40}$`).Draw(t, "servedCommit")
+		candidateCommit := rapid.StringMatching(`^[0-9a-f]{40}$`).Draw(t, "candidateCommit")
+		servedBuild := int64(202601010000 + rapid.IntRange(0, 3600).Draw(t, "buildOffset"))
+		candidateBuild := servedBuild + int64(rapid.IntRange(1, 5000).Draw(t, "buildGap"))
+
+		enc, err := EncodeAncestors([]string{servedCommit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		served := &Manifest{Version: servedVersion, Build: servedBuild, Commit: servedCommit,
+			Channel: ChannelStable, Ancestors: enc}
+		notAncestor := func(string, string) (bool, error) { return false, nil }
+
+		validSpec := servedVersion + "=" + servedCommit
+		if err := CheckNextContinuity(served, candidateBuild, candidateCommit, candidateVersion,
+			ChannelStable, notAncestor, []string{validSpec}); err != nil {
+			t.Fatalf("valid random train rejected: %v", err)
+		}
+
+		// One mutation must close the exception.
+		mutation := rapid.IntRange(0, 5).Draw(t, "mutation")
+		var specs []string
+		version, channel := candidateVersion, ChannelStable
+		build := candidateBuild
+		switch mutation {
+		case 0:
+			specs = nil
+		case 1:
+			specs = []string{servedVersion + "=" + strings.Repeat("0", 40)}
+		case 2:
+			version = servedVersion
+		case 3:
+			channel = ChannelBeta
+		case 4:
+			build = servedBuild
+		case 5:
+			specs = []string{"bad-spec"}
+		}
+		if err := CheckNextContinuity(served, build, candidateCommit, version, channel,
+			notAncestor, specs); err == nil {
+			t.Fatalf("mutation %d was accepted", mutation)
+		}
+	})
 }
 
 func TestParseReleasePins(t *testing.T) {

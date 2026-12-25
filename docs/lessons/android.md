@@ -546,6 +546,14 @@ Pitfalls in the new multi-module Android App (`android/`, `docs/android/android.
 
 - `activity-alias` does not inherit its target Activity's metadata (2026-11-03, #758). After retaining the old launcher alias, reading `componentName` returned empty alias metadata, so the DEBUG launch adapter did not load and mock hub, style, and light / dark arguments were ignored. Query canonical `MainActivity` metadata, retaining the original key and single launcher; Release still must not register the DEBUG adapter. Screenshot scripts must verify pairing, actual mock requests, and every subprocess exit code. A welcome page or a successful later `printf` exit is not screenshot acceptance.
 
+- **An `AndroidView` with the focus must give it up before it leaves a lazy list's row** (#41216, #41468). Android looks for the next
+  view to focus the moment such a view is taken out. In touch mode only a text field qualifies, so the search ends in the
+  list, which measures itself at once for rows beyond its edge while the row is still losing the view, and the next frame
+  throws "LayoutNode should be attached to an owner" (Compose 1.12.1). Where it does not throw, the composer gets the focus
+  and the keyboard opens. Turn the view's `isFocusable` off in an effect and leave the view out one composition later
+  (`RowView` in `feature/settings/ReplyHtmlPage.kt`, for a reply's pages and an assistant's HTML cards). A test sees the crash only with the view focused, a level deeper in
+  its row than the row's own root, and `setInTouchMode(true)` before the window is made (`RowViewTest`); the same view in a
+  plain scrolling column passes.
 - Android's `AndroidView` does not clip to its layout bounds. A View calling `drawColor` in `onDraw` covers siblings above it (the terminal toolbar was entirely covered by the background); add `Modifier.clipToBounds()`.
 - A full-page Compose `Dialog(usePlatformDefaultWidth = false)` does not extend under system bars by default, leaving gray strips at the status bar and gesture bar (the scrim behind it).
   After adding `decorFitsSystemWindows = false`, the dialog's status-bar icons still do not follow the Activity and remain white on a light page (seen on historical sessions). Hence `JFullScreen`; the token baseline's `dialog` category counts direct `Dialog` calls in pages.

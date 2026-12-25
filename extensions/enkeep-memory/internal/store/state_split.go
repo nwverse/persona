@@ -1400,6 +1400,8 @@ func loadSplitIntoWith(dir string, st *State, opts splitLoadOptions) (*splitRunt
 	if st.transient == nil {
 		st.transient = &serveTransientCache{}
 	}
+	st.ensureReadCacheLocked()
+	st.wireReadCacheToSidecars()
 	st.MinReaderVersion = mark.BaseMinReaderVersion
 	st.splitMark = nil
 	return rt, nil
@@ -1935,7 +1937,7 @@ func (rt *splitRuntime) writeSidecarsToManifestCtx(ctx context.Context, p *SaveS
 			}
 			if dom.file == LedgerKBProjectsFile {
 				if p.st.stagedKBCache != nil {
-					b = mergeKBProjectsCache(b, p.st.stagedKBCache)
+					b = mergeKBProjectsCachePreservingUnchanged(rt.dir, b, p.st.stagedKBCache)
 				} else {
 					b = preserveKBProjectsCacheOnSave(rt.dir, b)
 				}
@@ -2484,6 +2486,9 @@ func (s *Store) MigrateToSplit(o SplitMigrateOptions) (*SplitMigrateReport, erro
 		if upgrading {
 			_ = os.Remove(pending)
 			_ = os.Remove(pendingMan)
+			if rt.ev != nil && rt.ev != prevRT.ev {
+				_ = rt.ev.Close()
+			}
 			if rt.hot != nil {
 				_ = rt.hot.Close()
 			}
@@ -2672,6 +2677,8 @@ func (s *Store) MigrateToSplit(o SplitMigrateOptions) (*SplitMigrateReport, erro
 	if s.S.transient == nil {
 		s.S.transient = &serveTransientCache{}
 	}
+	s.S.ensureReadCacheLocked()
+	s.S.wireReadCacheToSidecars()
 	if !upgrading {
 		s.initLedgerSlotsLocked(rt, false)
 	} else {
@@ -3122,6 +3129,9 @@ func RehydrateSplitWithOptions(dir string, opts SplitRehydrateOptions) (*SplitRe
 	}
 	_ = SyncDir(dir)
 	if rt != nil {
+		if rt.ev != nil {
+			_ = rt.ev.Close()
+		}
 		if rt.hot != nil {
 			_ = rt.hot.Close()
 		}

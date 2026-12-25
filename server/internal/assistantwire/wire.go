@@ -86,6 +86,11 @@ type Hello struct {
 	// SessionsPatch: the hub takes incremental machine lists (EventFleetSessionsPatch, #24003). An older hub
 	// omits it, and the manager tells whole lists as before.
 	SessionsPatch bool `json:"sessions_patch,omitempty"`
+	// IncompleteSessions: the hub merges incomplete machine lists (FleetSessions.Incomplete and
+	// FleetArchived.Incomplete) without evicting previously known sessions or dropping muted and space
+	// metadata for retained rows. An older hub omits it, and the manager rejects partial replacement
+	// snapshots and omits Incomplete as before.
+	IncompleteSessions bool `json:"incomplete_sessions,omitempty"`
 	// TodosTold: the hub leaves out of what an extension reads the to-dos a list does not name in TodosTold, and takes a patch of
 	// that field alone without touching the rows. An older hub never sends it; a manager then does not say which may be named.
 	TodosTold bool `json:"todos_told,omitempty"`

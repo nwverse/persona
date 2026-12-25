@@ -983,12 +983,23 @@ class SpatialAppController(
         activeDemoHubLocked = { runtime.activeDemoHub },
         isCurrentHubGen = runtime::isCurrentHubGen,
         advanceNavTokenLocked = { sessionStreamCoordinator.advanceTerminalNavigationTokenLocked() },
-        onOpenAgentTerminal = { hubGen, key ->
+        onOpenAgentTerminal = { hubGen, key, expectedNavToken ->
             sessionStreamCoordinator.openAgentInSubwindow(
                 sessionKey = key,
                 tab = SubwindowTab.Terminal,
                 expectedHubGen = hubGen,
                 returnWebDestination = HubWebDestination.Machines,
+                expectedNavigationToken = expectedNavToken,
+            )
+        },
+        onOpenAgentTerminalIfValid = { hubGen, key, expectedNavToken, canProceedLocked ->
+            sessionStreamCoordinator.openAgentInSubwindow(
+                sessionKey = key,
+                tab = SubwindowTab.Terminal,
+                expectedHubGen = hubGen,
+                returnWebDestination = HubWebDestination.Machines,
+                expectedNavigationToken = expectedNavToken,
+                canProceedLocked = canProceedLocked,
             )
         },
         onOpenStandaloneTerminal = { hubGen, paneKey, title, hostKind, workspaceId, tabId, paneId, isHomeSpace, onlyIfStillOnMachinesOrTerminal, expectedNavigationToken ->
@@ -1005,8 +1016,40 @@ class SpatialAppController(
                 expectedNavigationToken = expectedNavigationToken,
             )
         },
+        onOpenStandaloneTerminalIfValid = { hubGen, paneKey, title, hostKind, workspaceId, tabId, paneId, isHomeSpace, onlyIfStillOnMachinesOrTerminal, expectedNavigationToken, canProceedLocked ->
+            sessionStreamCoordinator.openStandaloneTerminalPane(
+                paneKey = paneKey,
+                title = title,
+                hostKind = hostKind,
+                workspaceId = workspaceId,
+                tabId = tabId,
+                paneId = paneId,
+                isHomeSpace = isHomeSpace,
+                expectedHubGen = hubGen,
+                onlyIfStillOnMachinesOrTerminal = onlyIfStillOnMachinesOrTerminal,
+                expectedNavigationToken = expectedNavigationToken,
+                canProceedLocked = canProceedLocked,
+            )
+        },
         onCloseStandaloneTerminals = { hubGen, paneKeys ->
             sessionStreamCoordinator.closeStandaloneTerminalsIfInspecting(hubGen, paneKeys)
+        },
+        onEnsureLaunchersLoaded = { machineId, hubGen, forceRefresh ->
+            agentModesCoordinator.ensureLaunchersForMachine(machineId, expectedHubGen = hubGen, forceRefresh = forceRefresh)
+        },
+        onEnsureHostLaunchersLoaded = { machineId, host, hubGen, forceRefresh ->
+            agentModesCoordinator.ensureLaunchersForMachine(
+                machineId,
+                expectedHubGen = hubGen,
+                forceRefresh = forceRefresh,
+                host = host,
+            )
+        },
+        verifyLiveGitBranch = { hubGen, machineId, cwd ->
+            val conn = synchronized(runtime.hubStorageLock) {
+                if (runtime.isCurrentHubGen(hubGen)) runtime.activeLiveConnection else null
+            } ?: return@SpatialTerminalPanesCoordinator null
+            persona.core.hub.HubSessionFiles(conn).status(machineId, cwd).branch
         },
     )
 
@@ -1159,6 +1202,9 @@ class SpatialAppController(
             )
         },
         stubGenerationLocked = { key -> runtime.readOnlyStubGenerationLocked(key) },
+        onTerminalSnapshotPublished = { key, snapshot ->
+            terminalPanesCoordinator.onTerminalSnapshotPublished(key, snapshot)
+        },
     )
 
     private val sessionStreamCoordinator: SpatialSessionStreamCoordinator = SpatialSessionStreamCoordinator(
@@ -4165,6 +4211,55 @@ class SpatialAppController(
 
     fun dismissTerminalPanesError(machineId: String, expectedHubGen: Long? = null) =
         terminalPanesCoordinator.dismissMachineError(machineId, expectedHubGen)
+
+    fun dismissTerminalGitReceipt(machineId: String, expectedHubGen: Long? = null) =
+        terminalPanesCoordinator.dismissGitReceipt(machineId, expectedHubGen)
+
+    fun gitTerminalPaneAction(
+        machineId: String,
+        op: persona.core.contracts.api.PaneGitOp,
+        pane: String? = null,
+        workspaceId: String? = null,
+        hostKind: String? = null,
+        expectedBranch: String? = null,
+        expectedCwd: String? = null,
+        expectedHubGen: Long? = null,
+    ) = terminalPanesCoordinator.gitPaneAction(
+        machineId = machineId,
+        op = op,
+        pane = pane,
+        workspaceId = workspaceId,
+        hostKind = hostKind,
+        expectedBranch = expectedBranch,
+        expectedCwd = expectedCwd,
+        expectedHubGen = expectedHubGen,
+    )
+
+    fun runAgentInTerminalPane(
+        machineId: String,
+        pane: String,
+        launcher: String,
+        hostKind: String? = null,
+        expectedHubGen: Long? = null,
+    ) = terminalPanesCoordinator.runAgentInPane(
+        machineId = machineId,
+        pane = pane,
+        launcher = launcher,
+        hostKind = hostKind,
+        expectedHubGen = expectedHubGen,
+    )
+
+    fun updateTerminalFontZoom(key: SessionKey, fontZoom: Float, expectedHubGen: Long? = null) =
+        terminalPanesCoordinator.updateTerminalFontZoom(key, fontZoom, expectedHubGen)
+
+    fun toggleTerminalSearch(key: SessionKey, expectedHubGen: Long? = null) =
+        terminalPanesCoordinator.toggleTerminalSearch(key, expectedHubGen)
+
+    fun updateTerminalSearchQuery(key: SessionKey, query: String, expectedHubGen: Long? = null) =
+        terminalPanesCoordinator.updateTerminalSearchQuery(key, query, expectedHubGen)
+
+    fun stepTerminalSearchMatch(key: SessionKey, delta: Int, expectedHubGen: Long? = null) =
+        terminalPanesCoordinator.stepTerminalSearchMatch(key, delta, expectedHubGen)
 
     // ---- Connection, Pairing, Demo, SSH Tunnel & WebView Auth ----
 

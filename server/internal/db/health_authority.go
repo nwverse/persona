@@ -542,6 +542,31 @@ func (d *DB) AbortHealthAuthority(ctx context.Context, expectedEpoch int64) (Hea
 		if err := d.requireAuthorityLease(ctx, tx); err != nil {
 			return err
 		}
+		// Lock the authority row for the entire check-and-transition so a concurrent Begin cannot insert a run or
+		// checkpoint between the active-run check and the LEGACY update.
+		var state, checkpointMigrationID string
+		var epoch int64
+		if err := tx.QueryRow(ctx, `SELECT state, epoch, COALESCE(migration_checkpoint->>'migration_id', '')
+			FROM health_authority WHERE singleton = 1 FOR UPDATE`).
+			Scan(&state, &epoch, &checkpointMigrationID); err != nil {
+			return err
+		}
+		if state != HealthAuthorityFrozen || epoch != expectedEpoch {
+			return ErrHealthAuthorityConflict
+		}
+		if checkpointMigrationID != "" {
+			return fmt.Errorf("%w: migration run %s owns this freeze", ErrHealthMigrationConflict, checkpointMigrationID)
+		}
+		var activeRun bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS(
+			SELECT 1 FROM health_migration_runs
+			WHERE phase IN ('FROZEN','IMPORTING','VERIFIED','MISMATCH'))`).
+			Scan(&activeRun); err != nil {
+			return err
+		}
+		if activeRun {
+			return fmt.Errorf("%w: an active migration run owns this freeze", ErrHealthMigrationConflict)
+		}
 		tag, err := tx.Exec(ctx, `UPDATE health_authority SET state = 'LEGACY', epoch = epoch + 1,
 			target_extension='', target_storage_key='', target_space_id='', installation_generation=0,
 			claim_evidence='{}'::jsonb, migration_checkpoint='{}'::jsonb,

@@ -15,7 +15,7 @@ import (
 // and the restore-once/persist sequencing; these wrappers preserve the
 // historical method names and white-box call sites.
 
-var usageWindowsMaxAge = orchestrator.MaxAge
+const usageWindowsMaxAge = orchestrator.MaxAge
 
 func (n *Node) usageWindowsStore() *orchestrator.Store {
 	st := orchestrator.NewStore(n.dir)
@@ -27,10 +27,6 @@ func (n *Node) usageWindowsStore() *orchestrator.Store {
 		return writeFileAtomic(path, data)
 	}
 	return st
-}
-
-func (n *Node) usageWindowsPath() string {
-	return n.usageWindowsStore().Path
 }
 
 // Restore once before a poll, report or snapshot can use the accounts.

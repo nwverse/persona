@@ -69,7 +69,7 @@ func (s *okrStore) prepareMergeCollection(ctx context.Context, candidates []merg
 	}
 	when := match.proof.MergedAt
 	if row == nil || revisionOf(row) != ticket.cycleRev || when.Before(snapshot.Cycle.PeriodStart) || !when.Before(snapshot.Cycle.PeriodEnd) {
-		return none, modapi.ErrScheduleNotEligible
+		return none, errMergeEventWindowClosed
 	}
 	key := collectionKey(direction, tenure)
 	live, err := s.schedules.Inspect(ctx, key)

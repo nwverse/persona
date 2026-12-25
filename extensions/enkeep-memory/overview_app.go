@@ -233,7 +233,8 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	if a.isClosed() || st == nil {
 		return
 	}
-	defer st.AcquireServeTransient()()
+	// Sidecar reads resolve through the shared bounded read cache instead of
+	// streaming the whole member-summary and hot-entry files per refresh.
 	ledChanged := a.reloadLedgerChanged()
 	if a.isClosed() {
 		return
