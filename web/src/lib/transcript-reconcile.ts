@@ -32,6 +32,7 @@ export type ReconcileTailResult =
       reconciled: true;
       items: Item[];
       nextHasMore: boolean;
+      /** The last line whose opened steps stay. */
       overlapEnd: number;
       pageFirstSeq: number;
       incomingCommitted: number;
@@ -156,7 +157,7 @@ function keepUnchanged(input: ReconcileTailInput): ReconcileTailResult | undefin
     return {
       ...kept,
       items: mergeItems(mergeItems(kept.items, changed), withoutFolded(pushes.filter((item) => item.seq >= pageFirstSeq), pageItems)),
-      overlapEnd: change - 1,
+      overlapEnd: pageFirstSeq - 1, // what the reader opened in the page's own range is read again
       incomingCommitted: page.committed_to_seq ?? page.to_seq ?? pageItems[pageItems.length - 1]!.seq,
     };
   }
@@ -169,12 +170,14 @@ export function reconcileHistoryTail(input: ReconcileTailInput): ReconcileTailRe
   const whole = compareTail(input);
   if (whole.reconciled) return whole;
   const { reason } = whole;
-  const differs = reason !== "empty" && reason !== "fallback" && reason !== "tail_branches" && reason !== "no_overlap";
+  // Not where the page starts past what was recorded for good (`no_committed_overlap`): those lines may still move.
+  const differs = reason === "overlap_mismatch" || reason === "prefix_removed" || reason === "committed_shrank" || reason === "untracked_shrink";
   return (differs && keepUnchanged(input)) || { reconciled: false, reason };
 }
 
-/** `timed`: the same item also has the same time. A rejection says at which line the two differ (`at`), if at one. */
-function compareTail(input: ReconcileTailInput, timed = false): Compared {
+/** `exact`: the same item also has the same time, and opened steps do not pass for the placeholder the page has for them:
+ *  only its ends and counts could be compared. A rejection says at which line the two differ (`at`), if at one. */
+function compareTail(input: ReconcileTailInput, exact = false): Compared {
   const { prevItems, prevCommittedToSeq, prevHasMore, expanded, page, pushes } = input;
   const pageItems = page.items ?? [];
   if (!prevItems.length || !pageItems.length) {
@@ -234,7 +237,7 @@ function compareTail(input: ReconcileTailInput, timed = false): Compared {
 
   for (const pItem of pageOverlap) {
     const prevMatch = prevByKey.get(`${pItem.seq}:${pItem.id}`);
-    if (prevMatch && sameCommittedItem(prevMatch, pItem) && (!timed || prevMatch.ts === pItem.ts)) continue;
+    if (prevMatch && sameCommittedItem(prevMatch, pItem) && (!exact || prevMatch.ts === pItem.ts)) continue;
 
     if (unfoldedRounds.some((fold) => insideFold(pItem, fold))) continue;
     if (isBackgroundFoldItem(pItem) && !expanded.has(pItem.id)) {
@@ -244,7 +247,7 @@ function compareTail(input: ReconcileTailInput, timed = false): Compared {
           replacedRounds.push(pItem);
           continue;
         }
-        if (pItem.fold!.through_seq <= overlapEnd) {
+        if (!exact && pItem.fold!.through_seq <= overlapEnd) {
           matchedExpandedIds.add(pItem.id);
           matchedExpandedFolds.push(pItem);
           continue;
@@ -252,7 +255,7 @@ function compareTail(input: ReconcileTailInput, timed = false): Compared {
       }
     }
 
-    const openFold = pItem.fold ? expanded.get(pItem.id) : undefined;
+    const openFold = pItem.fold && !exact ? expanded.get(pItem.id) : undefined;
     if (
       pItem.fold &&
       openFold &&

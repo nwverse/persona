@@ -582,6 +582,9 @@ export function useTranscript(mid: string, sid: string, opts: {
   // Bumped whenever the shown conversation starts over (another session, or the file was rewritten): an older page or a
   // fold asked for before that is dropped when it lands, so it never merges into the conversation shown by then.
   const generation = useRef(0);
+  // The last time a changed history joined the loaded rows, and the last line that stayed: steps past it that were asked
+  // for before are not this history's.
+  const joined = useRef({ times: 0, through: 0 });
   const earlierInFlight = useRef<EarlierRead | null>(null);
   const expanded = useRef(new Map<string, NonNullable<Item["fold"]> & { seq: number }>());
   const foldReads = useRef(new Set<Promise<ItemsPage>>());
@@ -1115,6 +1118,9 @@ export function useTranscript(mid: string, sid: string, opts: {
     mergeEarlierIntoCache.current = (older, nextHasMore) => {
       if (!ready || replacing.current || partialPage) return;
       const prevOldest = latest[0]?.seq;
+      // After a changed history joined, the loaded rows start before the newest page: older ones would leave a hole here.
+      const olderEnd = older.at(-1)?.seq;
+      if (prevOldest !== undefined && olderEnd !== undefined && itemsRef.current.some((row) => row.seq > olderEnd && row.seq < prevOldest)) return;
       if (trimmedSequence.current !== undefined && older.some((row) => row.seq === trimmedSequence.current)) {
         trimmedSequence.current = undefined;
       }
@@ -1997,6 +2003,13 @@ export function useTranscript(mid: string, sid: string, opts: {
           for (const [foldId, fold] of [...expanded.current.entries()]) {
             if (!fold || fold.through_seq > reconciled.overlapEnd) expanded.current.delete(foldId);
           }
+          joined.current = { times: joined.current.times + 1, through: reconciled.overlapEnd };
+          const rounds = new Map(reconciled.items.map((item) => [item.id, item.fold?.through_seq]));
+          const kept = [...backgroundFoldCacheRef.current].filter(([id]) => (rounds.get(id) ?? Infinity) <= reconciled.overlapEnd);
+          if (kept.length < backgroundFoldCacheRef.current.size) {
+            backgroundFoldCacheRef.current = new Map(kept);
+            setBackgroundFoldCache(new Map(kept));
+          }
           setItems(() => reconciled.items);
           if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
           else applyTailBranches(NO_TAIL_BRANCHES);
@@ -2699,11 +2712,16 @@ export function useTranscript(mid: string, sid: string, opts: {
     return read.promise;
   }, [mid, sid, apply, updateHasMore]);
 
+  /** Asked for now: whether steps up to `through` still are this history's when they come in. */
+  const stepsStay = (through: number) => {
+    const { times } = joined.current;
+    return () => joined.current.times === times || through <= joined.current.through;
+  };
   const readFold = useCallback(
     async (fold: Item, recoveryOnly = false): Promise<boolean> => {
       if (replacing.current) return false;
       if (!fold.fold) return true;
-      const gen = generation.current;
+      const gen = generation.current, current = stepsStay(fold.fold.through_seq);
       const controller = new AbortController();
       foldControllers.current.add(controller);
       let from = fold.seq;
@@ -2715,7 +2733,7 @@ export function useTranscript(mid: string, sid: string, opts: {
           const read = api<ItemsPage>(`${sessionPath(mid, sid)}/items?from_seq=${from}&through_seq=${fold.fold.through_seq}&lazy_images=1${include}`, { signal: controller.signal });
           foldReads.current.add(read);
           const p = await read.finally(() => foldReads.current.delete(read));
-          if (gen !== generation.current) return false;
+          if (gen !== generation.current || !current()) return false;
           const batch = p.items ?? [];
           out.push(...batch);
           if (!p.more || !batch.length) {
@@ -2757,13 +2775,13 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (replacing.current || !fold.fold) return null;
       const cached = backgroundFoldCacheRef.current.get(fold.id);
       if (cached && options?.continueFrom === undefined) return cached;
-      const gen = generation.current, controller = new AbortController();
+      const gen = generation.current, current = stepsStay(fold.fold.through_seq), controller = new AbortController();
       foldControllers.current.add(controller);
       try {
         const { fetchBackgroundFoldPage } = await import("../../lib/background-fold-fetch");
         if (gen !== generation.current) return null;
         const entry = await fetchBackgroundFoldPage({ mid, sid, fold, cached, continueFrom: options?.continueFrom, clearFloor: clearFloor.current, signal: controller.signal, track: trackFoldRead });
-        if (gen !== generation.current) return null;
+        if (gen !== generation.current || !current()) return null;
         backgroundFoldCacheRef.current.set(fold.id, entry);
         setBackgroundFoldCache(new Map(backgroundFoldCacheRef.current));
         return entry;

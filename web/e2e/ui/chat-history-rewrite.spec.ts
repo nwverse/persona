@@ -53,6 +53,13 @@ async function openChat(openApp: OpenAppFn, turns: number) {
     await page.evaluate(() => { const view = document.querySelector("[data-chat-scroll]")!; view.scrollTop = view.scrollHeight; });
     return before === asked && await toEnd(page) <= 2;
   }, { intervals: [400] }).toBe(true);
+  /** One more line at the end, told by the socket. */
+  const say = (text: string) => {
+    const last = hub.all.at(-1)!;
+    const next: Row = { id: `said-${last.seq}#0`, seq: last.seq + 1, role: "assistant", kind: "text", text, ts: new Date(Date.parse(last.ts) + 1000).toISOString() };
+    hub.all = [...hub.all, next];
+    send!({ type: "items", machine_id: MACHINE.id, session_id: MAIN_ID, history: hub.history, from_seq: last.seq, to_seq: next.seq, items: [next] });
+  };
   /** The history under a new name with `next` in it, told by the socket. */
   const rewrite = async (next: Row[]) => {
     hub.all = next;
@@ -63,7 +70,7 @@ async function openChat(openApp: OpenAppFn, turns: number) {
     await expect.poll(() => hub.reads.length).toBeGreaterThan(0);
     await page.waitForTimeout(500); // the page lands, its rows are measured
   };
-  return { page, hub, rewrite };
+  return { page, hub, rewrite, say };
 }
 
 /** Pages up until a question is loaded, puts it 120 px under the view's top and opens its steps and its thought. */
@@ -128,11 +135,15 @@ for (const turns of [14, 40]) { // drawn whole, and as a window of rows
     await expect(page.locator("[data-user-bubble]", { hasText: `Question ${turns - 3}:` })).toHaveCount(0);
   });
 
-  test(`${turns} turns: when the reader's row is taken back, the view shows the last one left`, async ({ openApp }) => {
-    const { page, hub, rewrite } = await openChat(openApp, turns);
+  test(`${turns} turns: when the reader's row is taken back, the view shows the last one left and follows from there`, async ({ openApp }) => {
+    const { page, hub, rewrite, say } = await openChat(openApp, turns);
     await readAt(page, turns - 3);
     await rewrite(hub.all.filter((item) => item.seq <= hub.all.find((last) => last.id === `a${turns - 5}#0`)!.seq));
     await expect(page.locator("[data-answer]", { hasText: `Answer ${turns - 5}.` })).toBeInViewport();
+    await expect(page.locator("[data-jump-pill]")).toHaveCount(0);
+    say(`The next words. ${"They go on for a while. ".repeat(60)}`);
+    await expect(page.locator("[data-answer]", { hasText: "The next words." })).toBeInViewport();
+    await expect.poll(() => toEnd(page)).toBeLessThanOrEqual(2);
   });
 
   test(`${turns} turns: at the end, the chat goes on following its newest words`, async ({ openApp }) => {

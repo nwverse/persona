@@ -24,7 +24,7 @@ describe("a history whose end changed", () => {
   it("keeps the loaded rows and takes the page from the first line that differs", () => {
     const res = read(shown, [user("u3", 5), row("a3", 6), user("u4", 7), row("step-2", 8), row("out-2", 9), row("a4", 10)]);
     expect(res.reconciled && lines(res.items)).toEqual([...lines(shown.slice(0, 7)), "8:step-2#0", "9:out-2#0", "10:a4#0"]);
-    expect(res).toMatchObject({ reconciled: true, nextHasMore: true, overlapEnd: 7, pageFirstSeq: 5, incomingCommitted: 10 });
+    expect(res).toMatchObject({ reconciled: true, nextHasMore: true, overlapEnd: 4, pageFirstSeq: 5, incomingCommitted: 10 });
   });
 
   it("drops only what a rewind took back", () => {
@@ -40,6 +40,12 @@ describe("a history whose end changed", () => {
     }
     const untimed = shown.map((i) => (i.seq === 5 ? { ...i, ts: undefined } : i));
     expect(read(untimed, page({ ts: undefined })).reconciled).toBe(false);
+  });
+
+  it("does not join past what was recorded for good", () => {
+    const page = [user("u3", 5), row("a3", 6), user("u4", 7), row("step-2", 8), row("out-2", 9)];
+    expect(read(shown, page, { prevCommittedToSeq: 5 }).reconciled).toBe(true);
+    expect(read(shown, page, { prevCommittedToSeq: 4 })).toEqual({ reconciled: false, reason: "no_committed_overlap" });
   });
 
   it("does not join at lines without a message of the user's among them", () => {
@@ -60,6 +66,16 @@ describe("a history whose end changed", () => {
     expect(res.reconciled && lines(res.items)).toEqual([...lines(older), "5:u3#0", `6:${grown.id}`, "9:a3#0", "10:u4#0", "11:a4#0"]);
   });
 
+  it("does not pass opened steps for a placeholder that only has their ends and counts", () => {
+    const work = [row("w1", 6), row("w2", 7), row("w3", 8)];
+    const raw = [...older, user("u3", 5), ...work, row("a3", 9), user("u4", 10), row("a4", 11)];
+    const res = read(raw, [user("u3", 5), fold(work), row("a3", 9), user("u4", 10), row("a4-2", 11)], { expanded: new Map([[fold(work).id, fold(work).fold]]) });
+    expect(res.reconciled && lines(res.items)).toEqual([...lines(older), "5:u3#0", `6:${fold(work).id}`, "9:a3#0", "10:u4#0", "11:a4-2#0"]);
+    // the reader's opened steps further up are not in the page: they stay
+    const up = read([user("u1", 1), ...[2, 3].map((seq) => row(`x${seq}`, seq)), row("a1", 4), ...raw.slice(4)], [user("u3", 5), fold(work), row("a3", 9), user("u4", 10), row("a4-2", 11)]);
+    expect(up.reconciled && lines(up.items).slice(0, 5)).toEqual(["1:u1#0", "2:x2#0", "3:x3#0", "4:a1#0", "5:u3#0"]);
+  });
+
   it("joins what was pushed after the page", () => {
     const res = read(shown, [user("u3", 5), row("a3", 6), user("u4", 7), row("step-2", 8)], { pushes: [row("out-2", 9), row("stale", 3)] });
     expect(res.reconciled && lines(res.items)).toEqual([...lines(shown.slice(0, 7)), "8:step-2#0", "9:out-2#0"]);
@@ -76,9 +92,9 @@ describe("random histories", () => {
   };
   const numbered = (turns: Item[][]) => { let seq = 0; return turns.map((turn) => turn.map((i) => ({ ...i, seq: ++seq }))); };
   /** A turn as a page carries it: its work folded once it has ended. */
-  const paged = (turn: Item[], last: boolean, open = false): Item[] => {
+  const paged = (turn: Item[], raw: boolean): Item[] => {
     const work = turn.slice(1, -1);
-    return last || open || work.length < 2 ? turn : [turn[0]!, fold(work), turn.at(-1)!];
+    return raw || work.length < 2 ? turn : [turn[0]!, fold(work), turn.at(-1)!];
   };
 
   it("joins without a line twice or a line lost, and never across a line that is missing further up", () => {
@@ -90,15 +106,20 @@ describe("random histories", () => {
       const turns = Array.from({ length: 3 + int(6) }, () => [message("user"), ...Array.from({ length: int(5) }, () => message("assistant")), message("assistant")]);
       const before = numbered(turns);
       const open = before.map(() => r() < 0.4), from = int(before.length - 1);
+      const newestFolded = r() < 0.5; // the hub folds the newest turn's work too, once it has ended
       // what the page did not say but the reader opened: the raw work, and the placeholder it stood for
       const expanded = new Map<string, Item["fold"]>();
       before.forEach((turn, i) => { const [, placeholder] = paged(turn, false); if (i >= from && open[i] && placeholder?.fold) expanded.set(placeholder.id, placeholder.fold); });
-      const held = before.slice(from).flatMap((turn, i, all) => paged(turn, i === all.length - 1, open[from + i]));
+      const held = before.slice(from).flatMap((turn, i, all) => paged(turn, open[from + i]! || (i === all.length - 1 && !newestFolded)));
 
       const next = turns.map((turn) => [...turn]);
       const kind = int(4), last = next.at(-1)!;
       let shifted = false;
-      if (kind === 0) for (let k = 1 + int(last.length - 1); k < last.length; k++) last[k] = { ...last[k]!, id: `again-${last[k]!.id}` };
+      if (kind === 0) {
+        for (let k = 1 + int(last.length - 1); k < last.length; k++) last[k] = { ...last[k]!, id: `again-${last[k]!.id}` };
+        const near = next.at(-2)!, k = 1 + int(near.length - 2);
+        if (near.length > 3 && r() < 0.3) near[k] = { ...near[k]!, text: "told again" }; // a step the placeholder does not show
+      }
       if (kind === 1) last.splice(1 + int(last.length - 1), 1 + int(2), ...Array.from({ length: int(4) }, () => message("assistant")));
       if (kind === 2) { // a rewind, to the end of a turn or into one
         next.splice(Math.max(2, next.length - 1 - int(3)));
@@ -109,8 +130,8 @@ describe("random histories", () => {
         if (r() < 0.5) early.splice(1, 1); else early.splice(1, 0, message("assistant"));
         shifted = true;
       }
-      const after = numbered(next), page = after.slice(-2).flatMap((turn, i) => paged(turn, i === 1));
-      const res = read(held, page, { expanded });
+      const after = numbered(next), form = (i: number) => paged(after[i]!, i === after.length - 1 && !newestFolded);
+      const res = read(held, [after.length - 2, after.length - 1].flatMap(form), { expanded });
       if (shifted) {
         expect(res.reconciled, `seed ${seed}: joined across a missing line`).toBe(false);
         refused++;
@@ -118,11 +139,19 @@ describe("random histories", () => {
       }
       if (!res.reconciled) continue;
       joined++;
-      // an opened turn stays opened while its lines are the same; the rest is as the page has it
-      const same = (i: number) => JSON.stringify(after[i]) === JSON.stringify(before[i]);
-      const want = after.slice(from).flatMap((turn, i, all) => paged(turn, i === all.length - 1, open[from + i]! && same(from + i) && from + i < before.length - 1));
-      expect(lines(res.items), `seed ${seed}, change ${kind}`).toEqual(lines(want));
       expect(new Set(res.items.map((i) => i.id)).size).toBe(res.items.length);
+      // a page that says nothing changed cannot tell of a step inside what the reader opened
+      const quiet = JSON.stringify([after.length - 2, after.length - 1].flatMap(form)) === JSON.stringify([after.length - 2, after.length - 1].flatMap((i) => paged(before[i]!, i === before.length - 1 && !newestFolded)));
+      // turn by turn what the new history says: opened steps stay before the page, and in it only when nothing in them changed
+      let rest = res.items;
+      for (let i = from; i < after.length; i++) {
+        const same = JSON.stringify(after[i]) === JSON.stringify(before[i]), above = i < after.length - 2;
+        const forms = above ? [paged(after[i]!, open[i]!)] : [form(i), ...(open[i] && (same || quiet) ? [before[i]!] : [])];
+        const found = forms.find((want) => JSON.stringify(rest.slice(0, want.length)) === JSON.stringify(want));
+        expect(found, `seed ${seed}, change ${kind}, turn ${i}: ${lines(rest).slice(0, 8).join(" ")}`).toBeDefined();
+        rest = rest.slice(found!.length);
+      }
+      expect(lines(rest), `seed ${seed}, change ${kind}`).toEqual([]);
     }
     expect(joined).toBeGreaterThan(1500);
     expect(refused).toBeGreaterThan(500);
