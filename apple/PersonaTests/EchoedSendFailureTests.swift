@@ -837,4 +837,30 @@ extension EchoedSendFailureTests {
             #expect(told.error == AppModel.mayHaveArrived, "\(told.error ?? "nothing")")
         }
     }
+
+    /// The first try went without an answer, and the next one was stopped by something else: the first may still have arrived.
+    @Test(arguments: ["the computer is offline", "a proxy refuses it"]) func aHandOffStoppedOnItsSecondTryMayHaveGone(stop: String) async throws {
+        let hub = FakeHub(), gate = Gate()
+        gate.open = true
+        gate.error = Self.noAnswer
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        var result: InboxHandOffModel.AgentSendResult?
+        let sending = Task { @MainActor in result = await model.sendForHandOff(key, text: "继续") }
+        defer { sending.cancel() }
+        try await until { model.chat(key).pending.first?.state == .waiting }
+        try #require(model.chat(key).pending.first?.state == .waiting && hub.sent("POST", messages).count == 1)
+        if stop == "a proxy refuses it" {
+            gate.error = APIError(status: 403, message: "Forbidden")
+        } else {
+            socket.send(.object(["type": .string("machines"), "machines": .array([.object(["id": .string(key.machineID), "name": .string("Laptop"),
+                                                                                         "kind": .string("local"), "online": .bool(false)])])]))
+            try await until { model.machine(key.machineRef)?.online == false }
+        }
+        model.flushOutbox()
+        try await until { result != nil }
+        let told = try #require(result)
+        #expect(!told.delivered && told.error == AppModel.mayHaveArrived, "\(told.error ?? "nothing")")
+        #expect(hub.sent("POST", messages).count == (stop == "a proxy refuses it" ? 2 : 1))
+    }
 }

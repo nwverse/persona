@@ -722,7 +722,8 @@ extension AppModel {
                     // model is captured here; deletion below still ends the wait.
                     try? await Task.sleep(for: .milliseconds(250))
                     continue
-                case .failed: return .failed(current.failure)
+                // It waited, so an earlier try may have gone, whatever stopped this one (the computer is offline now, say).
+                case .failed: return .failed(current.refused == true || current.dispatched == false ? current.failure : Self.mayHaveArrived)
                 case .sending, .waiting: break
                 }
             } else if echoed[key]?.contains(where: { $0.id == tracked.id }) == true {
