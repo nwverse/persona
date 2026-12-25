@@ -145,3 +145,29 @@ func TestNodeA2AWakeIdleReleasedAssistantConversation(t *testing.T) {
 		}
 	})
 }
+
+// A message whose delivery is unconfirmed can stay on the list for good. It holds no other Agent's message back, one
+// that still waits does (#41339).
+func TestNodeA2APassesAnUnconfirmedMessage(t *testing.T) {
+	n, hub := runtimeNode(t)
+	assistantHub(hub)
+	host := dialRuntime(t, n, assistantRuntimeHello())
+	sid := startedAssistant(t, n, host)
+	for i, queued := range [][]string{{"in doubt", "still waits"}, {"in doubt"}} {
+		if err := host.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{{
+			SessionID: sid, Cwd: identity.AssistantDir(n.home), Status: proto.StatusIdle, Queued: queued,
+			Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}},
+		}}}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the queue listed", func() bool { return len(listed(t, n)[sid].Queued) == len(queued) })
+		before := len(host.got("session.send"))
+		_, err := nodeCall(t, n, "session.a2a.send", map[string]any{
+			"session_id": sid, "text": "From another Agent", "client_msg_id": "a2a-doubt-" + string(rune('0'+i)), "a2a_wake_on_send": true,
+		})
+		sent := len(host.got("session.send")) - before
+		if waits := len(queued) > 1; waits && (rpcCode(err) != "a2a_session_busy" || sent != 0) || !waits && (err != nil || sent != 1) {
+			t.Errorf("queue %q: err = %v, %d sent", queued, err, sent)
+		}
+	}
+}

@@ -1668,14 +1668,17 @@ using Edit to recover one or Delete to withdraw it. A review edit can include `e
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized
 text without the characters nobody sees (zero-width spaces and joiners, which Antigravity leaves out), as many photos,
-a timestamp from the second of the write to a minute later, and no other message's receipt. Its ordinal and step number
-do not count: both can shift. Messages that read the same take one input each, in the order they were written; with more
-or fewer inputs than messages none is recognized this way. An input at the expected ordinal, after the saved step, at or
-after dispatch, is still accepted, also for a photo without a caption. Each photo requires the same media type and exact
-bytes from the native export or a readable local file.
-The hub does not wait for an unconfirmed message (`relaypriority.WaitingInRuntimeQueue`): supervision, relays and
-messages from other Agents go in past it. It still counts as queued where the hub archives, compacts or switches a
-conversation by itself.
+and a timestamp from the second of the write to a minute later. Its ordinal and step number do not count: both can
+shift. The same words sent again, from the queue or directly, are noted beside the message that still waits for its
+receipt (`again`), so a lost message is never confirmed by a later one. Sends of the same words less than a minute apart
+take one input each, in the order they were written; with more or fewer inputs than sends none is recognized. An input
+at the expected ordinal, after the saved step, at or after dispatch, is still accepted, also for a photo without a
+caption, unless the same words went out again by then. Each photo requires the same media type and exact bytes from the
+native export or a readable local file.
+The hub and the node do not wait for an unconfirmed message (`proto.WaitingQueued`): supervision, relays and messages
+from other Agents go in past it, and the conversation patrol does not take it for a stuck queue. It still counts as
+queued where the hub archives, compacts, continues or switches a conversation by itself, and where it settles or
+recovers a task.
 The companion keeps the last 512 confirmed or withdrawn client IDs to suppress retries after a restart.
 
 An explicit `/compact` settles (`session.compaction.settled`) as soon as the export shows a new completed `CHECKPOINT` (#28400).

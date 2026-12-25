@@ -1814,7 +1814,10 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     else queuedTurns.delete(pid);
   }
   function recordDispatch(rawId, entry, turn, ordinal = turn.inputCount) {
-    if (!entry.input) return;
+    if (!entry.input) {
+      queuedInputs.sentDirectly(rawId, entry.params?.text ?? turn.userText, entry.images?.length ?? 0);
+      return;
+    }
     storeQueue(toPersonaId(rawId), "send", () => queuedInputs.dispatch(rawId, entry.input, ordinal, turn.exportedBaseMax));
   }
   const queueChecks = new Map();

@@ -59,7 +59,8 @@ func (n *Node) a2aSessionReadyFor(ctx context.Context, id string, wake, refresh 
 		if sess.SessionID != id || sess.Archived || sess.Starting {
 			continue
 		}
-		if len(sess.Queued) == 0 && (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone) {
+		waiting := len(proto.WaitingQueued(sess)) // an unconfirmed message holds nothing back (#41339)
+		if waiting == 0 && (sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone) {
 			return nil
 		}
 		if sess.Status == proto.StatusWorking {
@@ -85,7 +86,7 @@ func (n *Node) a2aSessionReadyFor(ctx context.Context, id string, wake, refresh 
 			}
 			return a2aBusy()
 		}
-		if len(sess.Queued) != 0 {
+		if waiting != 0 {
 			if opt.urgent() && n.isLiveHeadlessClaudeAssistant(id) {
 				return nil
 			}

@@ -155,26 +155,9 @@ func A2AStopped(sess proto.Session) bool {
 	return false
 }
 
-// WaitingInRuntimeQueue counts the messages in c's own runtime queue that still wait to be sent: neither the relayed
-// ones nor those already written whose delivery is unconfirmed (QueuedUnconfirmed). The runtime passes the
-// unconfirmed ones over, and one can stay for good (#41339), so they hold nothing else back.
-func WaitingInRuntimeQueue(c proto.Session) int {
-	own := max(0, len(c.Queued)-int(c.QueuedRelayed))
-	if c.Hierarchy == nil {
-		return own
-	}
-	written := map[int]bool{}
-	for _, i := range c.Hierarchy.QueuedUnconfirmed {
-		if i >= 0 && i < own {
-			written[i] = true
-		}
-	}
-	return own - len(written)
-}
-
 // A2AIdle reports whether sess is live, not starting, not compacting, has no input waiting in a queue, and is idle/done.
 func A2AIdle(sess proto.Session) bool {
-	return !sess.Starting && !sess.Compaction.Running() && sess.QueuedRelayed == 0 && WaitingInRuntimeQueue(sess) == 0 &&
+	return !sess.Starting && !sess.Compaction.Running() && sess.QueuedRelayed == 0 && len(proto.WaitingQueued(sess)) == 0 &&
 		(sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone)
 }
 
@@ -487,7 +470,8 @@ func A2AResumeAllowed(sess proto.Session, allowSubagent bool) bool {
 
 // A2AAssistantWakeAllowed reports whether an offline assistant conversation may be woken on send.
 func A2AAssistantWakeAllowed(sess proto.Session, sendable bool) bool {
-	return sess.Assistant && sess.Status == proto.StatusOffline && !sess.Starting && len(sess.Queued) == 0 && sendable && !A2AStopped(sess)
+	return sess.Assistant && sess.Status == proto.StatusOffline && !sess.Starting && sess.QueuedRelayed == 0 && len(proto.WaitingQueued(sess)) == 0 &&
+		sendable && !A2AStopped(sess)
 }
 
 // A2ABusyEligible evaluates whether an urgent A2A message may proceed against a non-idle target session

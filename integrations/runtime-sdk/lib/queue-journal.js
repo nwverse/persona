@@ -107,6 +107,14 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
     }
   }
 
+  // Change the markers of inputs already dispatched, in one write.
+  function remark(id, markers) {
+    const inputs = sessions.get(id)?.inputs.filter(input => input.dispatch && markers.has(input)) ?? []
+    if (!inputs.length) return
+    for (const input of inputs) input.dispatch = markers.get(input)
+    save(id, sessions.get(id).inputs)
+  }
+
   function confirm(id, matches) {
     const state = sessions.get(id)
     if (!state || !matches.size) return
@@ -139,7 +147,7 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
   }
 
   return {
-    restore, replace, dispatch, confirm, amend,
+    restore, replace, dispatch, remark, confirm, amend,
     state: id => sessions.get(id),
     unavailable: id => unavailable.has(id),
     clear(id) {

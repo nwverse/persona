@@ -664,6 +664,99 @@ test('messages that read the same take one step each, in the order they were wri
   assert.equal(q.lookup(SESSION, 'three'), 'uncertain')
 })
 
+// A message that never arrived stays in doubt when the same words arrive later: the record then proves the later one.
+function lostMessage(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-01-05T10:00:00.400Z') })
+  const dir = mkdtempSync(join(tmpdir(), 'queue-lost-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  mkdirSync(join(dir, 'brain', SESSION), { recursive: true })
+  const open = () => createQueuedInputs(dir, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
+  const q = open()
+  const queue = (clientMsgId, ordinal, after, text = 'Go on') => {
+    const input = { text, images: [], clientMsgId }
+    q.replace(SESSION, [], [input])
+    q.dispatch(SESSION, input, ordinal, after)
+    return input
+  }
+  const recorded = (step_index, content = 'Go on') => ({ type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content,
+    step_index, created_at: new Date(Math.floor(Date.now() / 1000) * 1000).toISOString() })
+  const restarted = () => { const next = open(); next.restore(SESSION); return next }
+  return { q, queue, recorded, restarted, pass: ms => t.mock.timers.setTime(Date.now() + ms) }
+}
+
+for (const [what, wait] of [['at once', 200], ['20 s later', 20_000], ['an hour later', 3_600_000]]) {
+  test(`a lost message is not confirmed by the same words sent directly ${what}, also after a restart`, async t => {
+    for (const other of ['in the place of the lost one', 'behind another message']) {
+      const { q, queue, recorded, restarted, pass } = lostMessage(t)
+      queue('lost', 1, 10)
+      const steps = other.startsWith('in') ? [] : [recorded(11, 'Something else')]
+      pass(wait)
+      q.sentDirectly(SESSION, 'Go\u200b on', 0)
+      steps.push(recorded(12))
+      for (const each of [restarted(), q]) {
+        assert.equal(await each.reconcile(SESSION, steps, () => false), undefined, other)
+        assert.equal(each.lookup(SESSION, 'lost'), 'uncertain', other)
+      }
+      t.mock.timers.reset()
+    }
+  })
+}
+
+test('a message that did arrive is confirmed also when the same words went out again', async t => {
+  const { q, queue, recorded, pass } = lostMessage(t)
+  queue('first', 1, 10)
+  const steps = [recorded(10)]
+  pass(20_000)
+  q.sentDirectly(SESSION, 'Go on', 0)
+  steps.push(recorded(11))
+  assert.deepEqual(await q.reconcile(SESSION, steps, () => false), [])
+  assert.equal(q.clientMsgId(SESSION, 10, 'Go on', 1, steps[0].created_at), 'first')
+})
+
+test('a message lost days ago stays in doubt and holds no later one with the same words back', async t => {
+  for (const place of ['its own place', 'a step number used before']) {
+    const { q, queue, recorded, pass } = lostMessage(t)
+    queue('lost', 1, 10)
+    pass(3 * 24 * 3_600_000)
+    queue('today', 1, 10)
+    const step = recorded(place === 'its own place' ? 11 : 10)
+    assert.equal((await q.reconcile(SESSION, [step], () => false))?.length, 1, place)
+    assert.equal(q.lookup(SESSION, 'today'), 'confirmed', place)
+    assert.equal(q.lookup(SESSION, 'lost'), 'uncertain', place)
+    t.mock.timers.reset()
+  }
+})
+
+test('a lost message is not confirmed by a later queued one, also when that one was taken off the list', async t => {
+  const { q, queue, recorded, pass } = lostMessage(t)
+  queue('lost', 1, 10)
+  pass(5_000)
+  const later = queue('later', 1, 10)
+  const steps = [recorded(11)]
+  assert.equal(await q.reconcile(SESSION, steps, () => false), undefined, 'one record for two messages')
+  q.replace(SESSION, [later], [])
+  assert.equal(await q.reconcile(SESSION, [...steps], () => false), undefined)
+  assert.equal(q.lookup(SESSION, 'lost'), 'uncertain')
+})
+
+test('a direct message with the words of a lost one leaves the lost one on the list', async t => {
+  const { fx, history, call, queue } = await heldQueue(t)
+  await queue('Go on', 'lost')
+  history.reply('Opening reply')
+  history.respond(0)
+  await until('the queued message is written', () => history.prompts().length === 2, SLOW)
+  await fx.restart() // before agy recorded it
+  await until('it stays unconfirmed', () => fx.row()?.queued_unconfirmed?.length === 1, SLOW)
+  assert.equal((await call('session.send', { assistant: true, text: 'Go on', client_msg_id: 'again' })).ok, true)
+  await until('the direct message is written', () => history.prompts().length === 3, SLOW)
+  history.input('Go on')
+  history.reply('Going on.')
+  history.respond(2)
+  await until('the direct message is answered', () => fx.runtime.idle() && fx.row()?.last_text === 'Going on.', SLOW)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.deepEqual([fx.row().queued, fx.row().queued_unconfirmed], [['Go on'], [0]])
+})
+
 // The node tests verify the same vectors with the real encoder. Keep the companion suite Node-only.
 const jpegEchoes = JSON.parse(readFileSync(new URL('./fixtures/jpeg-echo.json', import.meta.url)))
 const jpegDigest = async ({ mime, data }) => {

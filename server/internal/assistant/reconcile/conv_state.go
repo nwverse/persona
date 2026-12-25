@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
-	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -84,7 +83,7 @@ func (v ExecutionView) ReadHeaderSuffix(projectedState string) string {
 func DeriveConversationState(in ConversationSignals) ExecutionView {
 	row := in.row
 	relayed := int(row.QueuedRelayed)
-	runtimeQueued, runtimeWaiting := max(0, len(row.Queued)-relayed), relaypriority.WaitingInRuntimeQueue(row)
+	runtimeQueued, runtimeWaiting := max(0, len(row.Queued)-relayed), len(proto.WaitingQueued(row))
 	managerQueued := in.managerQueued
 	if !in.managerQueueKnown {
 		managerQueued = max(in.managerQueued, relayed)
