@@ -64,3 +64,17 @@ func (p scopedSchedulePort) Retire(ctx context.Context, ownerKey string, taskID 
 	}
 	return p.backend.RetireOwnedTask(ctx, p.moduleID, ownerKey, taskID)
 }
+
+func (p scopedSchedulePort) AuthorizeCollector(ctx context.Context, ownerKey string, spec modapi.CollectorSpec) (modapi.OwnedSchedule, error) {
+	if p.backend == nil {
+		return modapi.OwnedSchedule{}, modapi.ErrScheduleUnavailable
+	}
+	return p.backend.AuthorizeOwnedCollector(ctx, p.moduleID, ownerKey, spec)
+}
+
+func (p scopedSchedulePort) RunOwnedManual(ctx context.Context, ownerKey, requestID string) (modapi.OwnedManualRun, error) {
+	if p.backend == nil {
+		return modapi.OwnedManualRun{}, modapi.ErrScheduleUnavailable
+	}
+	return p.backend.RunOwnedManual(ctx, p.moduleID, ownerKey, requestID)
+}

@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -273,76 +274,49 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			i18n.Args{"error": clip(oneLine(reopenErr.Error()), 120)}), media))
 		return true
 	}
-	if rerouted {
-		if decideAsk(&ask) {
-			s.deadlineAnswered(ctx, id, ask.AskedAt)
+	row := db.TodoDecisionRow{TodoID: id, Question: question, Choice: decisionText(text), Source: db.DecisionManual, SourceMessage: "feishu-" + messageID}
+	if decideAsk(&ask) {
+		s.deadlineAnswered(ctx, id, ask.AskedAt)
+	}
+	note := i18n.T(l, "assistant-reports.accept_sent")
+	if decideAsk(&ask) && !rerouted {
+		// Preserve the chat message as the source and the wrapped relay as the
+		// only payload. Reuse the card's durable handoff before acknowledging it.
+		result, _, err := s.takeRecordedDecisionAnswer(withOwnerDecisionAnswer(withoutCompositeOneShot(ctx)), id, t, &ask, row, msg, row.Choice)
+		switch {
+		case errors.Is(err, errAcceptStore):
+			note = i18n.T(l, "http-status.unavailable")
+		case err != nil:
+			note = i18n.T(l, "assistant-reports.accept_not_sent", i18n.Args{"error": decisionNotDeliveredReason(err, l)})
+		case result.delivery == decisionAnswerPending:
+			note = i18n.T(l, "assistant-reports.decision_chosen_pending_delivery", i18n.Args{"option": row.Choice})
+		case result.undelivered != nil:
+			note = i18n.T(l, "assistant-reports.accept_decided_not_sent", i18n.Args{"error": decisionNotDeliveredReason(result.undelivered, l)})
 		}
+	} else {
 		if st := s.todoDB(); st != nil {
-			at := decisionNow()
-			if ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
-				Question: question, Choice: decisionText(text), Source: db.DecisionManual,
-				SourceMessage: "feishu-" + messageID, CreatedAt: at}); err != nil {
+			row.ID, row.CreatedAt = "dec_"+randomHex(8), decisionNow()
+			if ok, err := s.insertDecision(ctx, st, row); err != nil {
 				s.logf("task %s: acceptance decision: %v", id, err)
 			} else if ok {
-				s.decisionsChanged(ctx, id, at)
+				s.decisionsChanged(ctx, id, row.CreatedAt)
 			}
 		}
-		if decideAsk(&ask) {
-			if err := s.userDecided(ctx, id, ask.AskedAt); err != nil {
-				s.logf("task %s: finish decision: %v", id, err)
-				return true
-			}
+		var err error
+		if !rerouted {
+			_, err = s.relayToTask(ctx, t.Origin, id, msg, text, nil)
+		} else if decideAsk(&ask) {
+			err = s.userDecided(ctx, id, ask.AskedAt)
 		}
-		if err := s.answeredInWordsErr(ctx, id, ask.AskedAt); err != nil {
+		if err == nil {
+			err = s.answeredInWordsErr(ctx, id, ask.AskedAt)
+		}
+		if err != nil {
 			s.logf("task %s: acceptance answer: %v", id, err)
-			s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, i18n.T(l, "assistant-reports.accept_not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 120)}), media))
-			return true
-		}
-		s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, i18n.T(l, "assistant-reports.accept_sent"), media))
-		return true
-	}
-	if decideAsk(&ask) {
-		s.deadlineAnswered(ctx, id, ask.AskedAt) // the owner answered: no default at its deadline, even if the send fails
-	}
-	if st := s.todoDB(); st != nil {
-		at := decisionNow()
-		if ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
-			Question: question, Choice: decisionText(text), Source: db.DecisionManual,
-			SourceMessage: "feishu-" + messageID, CreatedAt: at}); err != nil {
-			s.logf("task %s: acceptance decision: %v", id, err)
-		} else if ok {
-			s.decisionsChanged(ctx, id, at)
+			note = i18n.T(l, "assistant-reports.accept_not_sent", i18n.Args{"error": decisionNotDeliveredReason(err, l)})
 		}
 	}
-	sendCtx := ctx
-	if decideAsk(&ask) {
-		sendCtx = withTaskDecisionSend(withOwnerDecisionAnswer(ctx), ask.AskedAt)
-	}
-	if _, err := s.relayToTask(sendCtx, t.Origin, id, msg, text, nil); err != nil {
-		s.logf("task %s: acceptance to agent: %v", id, err)
-		why := clip(oneLine(err.Error()), 120)
-		if !decideAsk(&ask) {
-			s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, i18n.T(l, "assistant-reports.accept_not_sent", i18n.Args{"error": why}), media))
-			return true
-		}
-		// A decision answered in words is made even when its agent cannot take it now: recorded above, its ask is answered,
-		// and its supervisor is told to pass it on. Never resent by the hub, so the agent cannot get it twice.
-		s.answeredInWords(ctx, id, ask.AskedAt)
-		if _, endErr := s.decisionNotDelivered(ctx, id, ask.AskedAt, text, err); endErr != nil {
-			s.logf("task %s: finish decision: %v", id, endErr)
-			return true
-		}
-		s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, i18n.T(l, "assistant-reports.accept_decided_not_sent", i18n.Args{"error": why}), media))
-		return true
-	}
-	if decideAsk(&ask) {
-		if err := s.userDecided(ctx, id, ask.AskedAt); err != nil {
-			s.logf("task %s: finish decision: %v", id, err)
-			return true
-		}
-	}
-	s.answeredInWords(ctx, id, ask.AskedAt)
-	s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, i18n.T(l, "assistant-reports.accept_sent"), media))
+	s.chat().Note(ctx, larkhost.Target{}, messageID, acceptlanding.MediaDropped(l, note, media))
 	return true
 }
 
@@ -417,7 +391,6 @@ func (s *Service) finishUserCheckFeedbackRound(ctx context.Context, id string, a
 	}
 	return nil
 }
-
 func (s *Service) appendUserCheckFeedbackFeedOnce(ctx context.Context, conversation, todoID string, round acceptFeedbackRound, key string) (FeedItem, error) {
 	if conversation == "" {
 		return FeedItem{}, nil
@@ -472,14 +445,6 @@ func (s *Service) answeredInWordsErr(ctx context.Context, id string, askedAt tim
 	return nil
 }
 
-// answeredInWords: the owner's words answered task id's ask. Changed again: the next deploy asks again. A decision is answered:
-// its card stays known, and says so to a reply.
-func (s *Service) answeredInWords(ctx context.Context, id string, askedAt time.Time) {
-	if err := s.answeredInWordsErr(ctx, id, askedAt); err != nil {
-		s.logf("task %s: acceptance answer: %v", id, err)
-	}
-}
-
 // acceptResult is what came of one accept operation. The zero value means the round was not taken. undelivered is
 // non-nil only for a decision that was recorded and handed to its supervisor because no Agent could receive it.
 type acceptResult struct {
@@ -498,15 +463,46 @@ func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt t
 	if err := s.userDecided(ctx, id, askedAt); err != nil {
 		return acceptResult{}, err
 	}
-	s.handUndeliveredDecision(ctx, id, askedAt, choice, decisionNotDeliveredReason(cause, s.botLang(ctx)))
+	if !s.handUndeliveredDecision(ctx, id, askedAt, choice, decisionNotDeliveredReason(cause, s.botLang(ctx))) {
+		return acceptResult{}, errAcceptStore
+	}
 	return acceptResult{taken: true, undelivered: cause}, nil
 }
 
 // handUndeliveredDecision tells task id's supervisor to pass on the owner's decision choice on round askedAt, which
 // did not reach the Agent (reason: why).
-func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice, reason string) {
-	s.signal(superviseSignal{Todo: id, Kind: sigIdle, Key: "undelivered|" + askedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
-		Detail: i18n.T(s.botLang(ctx), "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200), "error": reason})})
+func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice, reason string) bool {
+	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true,
+		Detail: i18n.T(s.botLang(ctx), "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200), "error": reason})}
+	if s.handoffSuppressedOrTold(ctx, g) {
+		return true
+	}
+	if s.signalReplacing(nil, g) || s.store() != nil && s.supervisePendingDurably([]superviseSignal{g}) {
+		return true
+	}
+	return s.handoffSuppressedOrTold(ctx, g)
+}
+
+func (s *Service) handoffSuppressedOrTold(ctx context.Context, g superviseSignal) bool {
+	t, known := s.todoNow(g.Todo)
+	if !s.supervisionAllowed(ctx, g) || known && s.reporterStopped(ctx, t.Origin) {
+		return true
+	}
+	b := &s.supervise
+	b.mu.Lock()
+	told := b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key
+	b.mu.Unlock()
+	if told {
+		return true
+	}
+	st := s.store()
+	if st == nil {
+		return false
+	}
+	var history map[string]superviseFingerprint
+	key, hash := supervisequeue.HandoffFingerprint(g.Todo, g.Kind, g.Key)
+	ok, err := st.Setting(ctx, superviseDedupKey, &history)
+	return err == nil && ok && history[key].Key == "" && history[key].Hash == hash
 }
 
 // acceptTry marks task id verified; result.taken is false when already handled, never asked, or asked before the latest
@@ -548,7 +544,6 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 	}
 	return result, err
 }
-
 func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, askedAt time.Time, byDefault bool) (acceptResult, error) {
 	if !byDefault && !askedAt.IsZero() {
 		if asked := askedAt.Format(timeKeyLayout); asked != "" {

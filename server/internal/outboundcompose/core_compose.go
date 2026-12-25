@@ -210,32 +210,33 @@ type Completer interface {
 }
 
 type CoreComposeResult struct {
-	text, candidateText, rejectCode, modelName string
-	preSendWarnings, guardCodes                []string
-	adopted, degraded, safetyRejected          bool
-	modelCalled, truncated                     bool
-	outcome                                    OutcomeKind
-	fallback                                   FallbackReason
-	inputTokens, outputTokens                  int
-	latencyMS                                  int64
+	text, candidateText, rejectCode, modelName    string
+	preSendWarnings, fallbackWarnings, guardCodes []string
+	adopted, degraded, safetyRejected             bool
+	modelCalled, truncated                        bool
+	outcome                                       OutcomeKind
+	fallback                                      FallbackReason
+	inputTokens, outputTokens                     int
+	latencyMS                                     int64
 }
 
-func (r CoreComposeResult) Text() string              { return r.text }
-func (r CoreComposeResult) CandidateText() string     { return r.candidateText }
-func (r CoreComposeResult) PreSendWarnings() []string { return slices.Clone(r.preSendWarnings) }
-func (r CoreComposeResult) Adopted() bool             { return r.adopted }
-func (r CoreComposeResult) Degraded() bool            { return r.degraded }
-func (r CoreComposeResult) SafetyRejected() bool      { return r.safetyRejected }
-func (r CoreComposeResult) Outcome() OutcomeKind      { return r.outcome }
-func (r CoreComposeResult) Fallback() FallbackReason  { return r.fallback }
-func (r CoreComposeResult) RejectCode() string        { return r.rejectCode }
-func (r CoreComposeResult) GuardCodes() []string      { return slices.Clone(r.guardCodes) }
-func (r CoreComposeResult) ModelCalled() bool         { return r.modelCalled }
-func (r CoreComposeResult) ModelName() string         { return r.modelName }
-func (r CoreComposeResult) InputTokens() int          { return r.inputTokens }
-func (r CoreComposeResult) OutputTokens() int         { return r.outputTokens }
-func (r CoreComposeResult) Truncated() bool           { return r.truncated }
-func (r CoreComposeResult) LatencyMS() int64          { return r.latencyMS }
+func (r CoreComposeResult) Text() string               { return r.text }
+func (r CoreComposeResult) CandidateText() string      { return r.candidateText }
+func (r CoreComposeResult) PreSendWarnings() []string  { return slices.Clone(r.preSendWarnings) }
+func (r CoreComposeResult) FallbackWarnings() []string { return slices.Clone(r.fallbackWarnings) }
+func (r CoreComposeResult) Adopted() bool              { return r.adopted }
+func (r CoreComposeResult) Degraded() bool             { return r.degraded }
+func (r CoreComposeResult) SafetyRejected() bool       { return r.safetyRejected }
+func (r CoreComposeResult) Outcome() OutcomeKind       { return r.outcome }
+func (r CoreComposeResult) Fallback() FallbackReason   { return r.fallback }
+func (r CoreComposeResult) RejectCode() string         { return r.rejectCode }
+func (r CoreComposeResult) GuardCodes() []string       { return slices.Clone(r.guardCodes) }
+func (r CoreComposeResult) ModelCalled() bool          { return r.modelCalled }
+func (r CoreComposeResult) ModelName() string          { return r.modelName }
+func (r CoreComposeResult) InputTokens() int           { return r.inputTokens }
+func (r CoreComposeResult) OutputTokens() int          { return r.outputTokens }
+func (r CoreComposeResult) Truncated() bool            { return r.truncated }
+func (r CoreComposeResult) LatencyMS() int64           { return r.latencyMS }
 
 // CoreCompose runs the single-clock, tool-less domain-neutral communication primitive strictly from
 // OutboundIntent + bounded ContextPack snippets, screens every candidate through deterministic
@@ -248,17 +249,18 @@ func CoreCompose(ctx context.Context, completer Completer, intent OutboundIntent
 		ctx = context.Background()
 	}
 	pack = pack.bindForTarget(env.Scope(), env.Target().AccountScope())
-	screenEnv, prep, degradedText := prepareIntentEnvelope(env, intent)
+	isDoc := IsDocSurface(intent, env)
+	isIM := env.Channel() == visiblewrite.ChannelIM && !isDoc
+	screenEnv, prep, degradedText, lengthAnchor, fallbackWarnings := prepareIntentEnvelope(env, intent, isIM)
 	if completer == nil {
-		return CoreComposeResult{text: degradedText, degraded: true, outcome: OutcomeSkippedUnconfigured, fallback: FallbackModelUnconfigured}
+		return CoreComposeResult{text: degradedText, fallbackWarnings: fallbackWarnings, degraded: true, outcome: OutcomeSkippedUnconfigured, fallback: FallbackModelUnconfigured}
 	}
 	if !intent.HasContent() {
-		return CoreComposeResult{text: degradedText, degraded: true, outcome: OutcomeSkippedIneligible, fallback: FallbackEmptyOutput}
+		return CoreComposeResult{text: degradedText, fallbackWarnings: fallbackWarnings, degraded: true, outcome: OutcomeSkippedIneligible, fallback: FallbackEmptyOutput}
 	}
-	isDoc := IsDocSurface(intent, env)
 	systemPrompt := resolveCoreSystemPrompt(isDoc, opts)
 	if systemPrompt == "" {
-		return CoreComposeResult{text: degradedText, degraded: true, outcome: OutcomeSkippedUnconfigured, fallback: FallbackModelUnconfigured}
+		return CoreComposeResult{text: degradedText, fallbackWarnings: fallbackWarnings, degraded: true, outcome: OutcomeSkippedUnconfigured, fallback: FallbackModelUnconfigured}
 	}
 	maxTokens, effBudget := coreDefaultMaxTokens, DefaultIMDeadline
 	if isDoc {
@@ -279,7 +281,7 @@ func CoreCompose(ctx context.Context, completer Completer, intent OutboundIntent
 	start := nowFn()
 	resp, err := completer.Complete(runCtx, CompletionRequest{systemPrompt, buildCoreUserPrompt(intent, isDoc, env.Scope(), register, prep.SlotTable(), pack), maxTokens, coreDefaultTemperature})
 	base := CoreComposeResult{
-		text: degradedText, degraded: true, modelCalled: true, modelName: resp.ModelName(),
+		text: degradedText, fallbackWarnings: fallbackWarnings, degraded: true, modelCalled: true, modelName: resp.ModelName(),
 		inputTokens: resp.InputTokens(), outputTokens: resp.OutputTokens(), truncated: resp.Truncated(),
 		latencyMS: max(int64(0), nowFn().Sub(start).Milliseconds()),
 	}
@@ -301,7 +303,7 @@ func CoreCompose(ctx context.Context, completer Completer, intent OutboundIntent
 		return base
 	}
 	base.candidateText = candText
-	return screenCoreCandidate(base, screenEnv, prep, intent, pack, register, candText, degradedText)
+	return screenCoreCandidate(base, screenEnv, prep, intent, pack, register, isIM, candText, lengthAnchor)
 }
 
 func resolveCoreAudienceRegister(rec RecipientProfile, env visiblewrite.Envelope, pack ContextPack) visiblewrite.AudienceRegister {
@@ -427,7 +429,17 @@ func parseCoreModelOutput(raw string) (string, []string) {
 		if dec.Decode(&out) != nil || dec.Decode(&trailing) != io.EOF {
 			return "", nil
 		}
-		return strings.TrimSpace(normalizeLF(out.Text)), sanitizeCoreWarnings(out.PreSendWarnings, coreMaxPreSendWarnings, coreMaxWarningRunes)
+		rawWarnings := sanitizeCoreWarnings(out.PreSendWarnings, coreMaxPreSendWarnings, coreMaxWarningRunes)
+		if len(rawWarnings) > 0 {
+			cleaned := make([]string, 0, len(rawWarnings))
+			for _, w := range rawWarnings {
+				if stripped := visiblewrite.StripMissingRefNoticePrefix(w); stripped != "" {
+					cleaned = append(cleaned, stripped)
+				}
+			}
+			rawWarnings = cleaned
+		}
+		return strings.TrimSpace(normalizeLF(out.Text)), rawWarnings
 	}
 	if strings.Contains(body, `"pre_send_warnings"`) || (strings.Contains(body, "{") && (strings.Contains(body, `"text":`) || strings.Contains(body, `"text" :`))) {
 		return "", nil
@@ -448,17 +460,7 @@ func collectIntentURLs(intent OutboundIntent) []string {
 	return append(out, visiblewrite.ExtractHTTPURLs(intent.DecisionEvidence())...)
 }
 
-func prepareIntentEnvelope(env visiblewrite.Envelope, intent OutboundIntent) (visiblewrite.Envelope, visiblewrite.PreparedWrite, string) {
-	links := collectIntentURLs(intent)
-	if !intent.UsesExplicitIntent() {
-		if len(links) == 0 {
-			prep := visiblewrite.PrepareEnvelope(env)
-			return env, prep, prep.BaselineBody()
-		}
-		updated := cloneIntentEnvelope(env, env.Draft(), env.Ask(), append(env.Links(), links...))
-		prep := visiblewrite.PrepareEnvelope(updated)
-		return updated, prep, prep.BaselineBody()
-	}
+func buildExplicitIntentPlainBody(env visiblewrite.Envelope, intent OutboundIntent) string {
 	var parts []string
 	for _, f := range intent.DisclosableFacts() {
 		parts = append(parts, f.Text())
@@ -484,13 +486,105 @@ func prepareIntentEnvelope(env visiblewrite.Envelope, intent OutboundIntent) (vi
 	if ask := intent.RequestedAction(); ask != "" && !strings.Contains(joined, ask) {
 		parts = append(parts, ask)
 	}
-	degraded := prependMissingMentions(strings.TrimSpace(strings.Join(parts, "\n")), env.Mentions(), env.Policy().Format())
-	updated := cloneIntentEnvelope(env, degraded, cmp.Or(intent.RequestedAction(), env.Ask()), links)
-	prep := visiblewrite.PrepareEnvelope(updated)
-	return updated, prep, prep.BaselineBody()
+	return prependMissingMentions(strings.TrimSpace(strings.Join(parts, "\n")), env.Mentions(), env.Policy().Format())
 }
 
-func screenCoreCandidate(res CoreComposeResult, env visiblewrite.Envelope, prep visiblewrite.PreparedWrite, intent OutboundIntent, pack ContextPack, register visiblewrite.AudienceRegister, candidateText, degradedText string) CoreComposeResult {
+func encodeMissingRefNoticeForRef(r IntentRef) string {
+	for _, cand := range []string{r.Title(), r.ID(), safeLinkLabel(r.URL()), "authorized_link"} {
+		c := SanitizeSnippetText(visiblewrite.StripMissingRefNoticePrefix(cand), 64)
+		if c == "" {
+			continue
+		}
+		if tok := visiblewrite.EncodeMissingRefNotice(c); tok != "" {
+			return tok
+		}
+	}
+	return ""
+}
+
+// MissingRequiredRefWarnings returns structured, URL-free sender-only notice tokens for each
+// authorized safe HTTP reference in intent.Refs() absent from draftBody. Each token carries only
+// a safe display label (title, ID, or sanitized host/…/tail via safeLinkLabel) so card renderers
+// format localized warnings without exposing raw URLs or internal diagnostic codes.
+func MissingRequiredRefWarnings(draftBody string, intent OutboundIntent) []string {
+	refs := intent.Refs()
+	if len(refs) == 0 {
+		return nil
+	}
+	present := make(map[string]struct{})
+	for _, u := range visiblewrite.ExtractHTTPURLs(draftBody) {
+		if k := visiblewrite.NormalizeURLKey(u); k != "" {
+			present[k] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{})
+	var raw []string
+	for _, r := range refs {
+		if !visiblewrite.IsSafeHTTPURL(r.URL()) {
+			continue
+		}
+		k := visiblewrite.NormalizeURLKey(r.URL())
+		if k == "" {
+			continue
+		}
+		if _, ok := present[k]; ok {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		if tok := encodeMissingRefNoticeForRef(r); tok != "" {
+			raw = append(raw, tok)
+		}
+	}
+	return sanitizeCoreWarnings(raw, coreMaxPreSendWarnings, coreMaxWarningRunes)
+}
+
+func prepareIntentEnvelope(env visiblewrite.Envelope, intent OutboundIntent, isIM bool) (visiblewrite.Envelope, visiblewrite.PreparedWrite, string, string, []string) {
+	links := collectIntentURLs(intent)
+	mergedLinks := env.Links()
+	if len(links) > 0 {
+		mergedLinks = append(slices.Clone(env.Links()), links...)
+	}
+	if !intent.UsesExplicitIntent() {
+		if len(links) == 0 {
+			prep := visiblewrite.PrepareEnvelope(env)
+			body := prep.BaselineBody()
+			return env, prep, body, body, nil
+		}
+		updated := cloneIntentEnvelope(env, env.Draft(), env.Ask(), mergedLinks)
+		prep := visiblewrite.PrepareEnvelope(updated)
+		body := prep.BaselineBody()
+		var warns []string
+		if isIM && strings.TrimSpace(body) != "" {
+			warns = MissingRequiredRefWarnings(body, intent)
+		}
+		return updated, prep, body, body, warns
+	}
+	intentPlain := buildExplicitIntentPlainBody(env, intent)
+	intentEnv := cloneIntentEnvelope(env, intentPlain, cmp.Or(intent.RequestedAction(), env.Ask()), mergedLinks)
+	intentPrep := visiblewrite.PrepareEnvelope(intentEnv)
+	intentBody := intentPrep.BaselineBody()
+	if isIM {
+		// Fail-open stop-bleed invariant (IM ONLY): when the caller supplied a prepared draft that
+		// remains non-empty after visiblewrite ingress sanitization, preserve it on fallback rather
+		// than overwriting it with third-person disclosable_facts + requested_action. Non-IM
+		// surfaces (Doc, Email, WebPublish) keep structured intentBody fallback.
+		draftPrep := visiblewrite.PrepareEnvelope(env)
+		draftBody := draftPrep.BaselineBody()
+		if strings.TrimSpace(draftBody) != "" {
+			lengthAnchor := intentBody
+			if visiblewrite.TrimmedNormalizedRuneCount(draftBody) > visiblewrite.TrimmedNormalizedRuneCount(lengthAnchor) {
+				lengthAnchor = draftBody
+			}
+			return intentEnv, intentPrep, draftBody, lengthAnchor, MissingRequiredRefWarnings(draftBody, intent)
+		}
+	}
+	return intentEnv, intentPrep, intentBody, intentBody, nil
+}
+
+func screenCoreCandidate(res CoreComposeResult, env visiblewrite.Envelope, prep visiblewrite.PreparedWrite, intent OutboundIntent, pack ContextPack, register visiblewrite.AudienceRegister, isIM bool, candidateText, lengthAnchor string) CoreComposeResult {
 	if hasUngroundedHTTPURL(candidateText, prep, intent) {
 		res.safetyRejected, res.rejectCode, res.guardCodes = true, "fabricated_url", []string{visiblewrite.DiagUnauthorizedFreeTextURL.String()}
 		res.outcome, res.fallback = OutcomeFallbackGuard, FallbackGuard
@@ -508,7 +602,11 @@ func screenCoreCandidate(res CoreComposeResult, env visiblewrite.Envelope, prep 
 	if intent.UsesExplicitIntent() {
 		sourceText = strings.Join(append(factLines, intent.RequestedAction()), "\n")
 	}
-	screen := screenCandidate(env, prep, pack, sourceText, degradedText, snippets, register, pack.ColdStart() || GroupReviewRequired(env, pack) || intent.UsesExplicitIntent(), candidateText)
+	// On IM surfaces (env.Channel() == ChannelIM && !IsDocSurface), conversational compression may
+	// omit non-slot ASCII runs and apply span-based calendar date localization while keeping
+	// anti-fabrication, authorized slot/URL/mention retention, and raw <at> rejection locked.
+	// Doc, Email, and WebPublish surfaces preserve strict register retention verbatim.
+	screen := screenCandidate(env, prep, pack, sourceText, lengthAnchor, snippets, register, pack.ColdStart() || GroupReviewRequired(env, pack) || intent.UsesExplicitIntent(), isIM, candidateText)
 	if !screen.Adopted() {
 		res.rejectCode, res.guardCodes, res.outcome, res.fallback = screen.RejectCode(), screen.GuardCodes(), OutcomeFallbackGuard, FallbackGuard
 		if screen.RejectCode() == "length_budget_exceeded" {
@@ -518,7 +616,7 @@ func screenCoreCandidate(res CoreComposeResult, env visiblewrite.Envelope, prep 
 		}
 		return res
 	}
-	res.text, res.candidateText, res.adopted, res.degraded, res.outcome, res.fallback = screen.Text(), screen.Text(), true, false, OutcomeComposed, FallbackNone
+	res.text, res.candidateText, res.fallbackWarnings, res.adopted, res.degraded, res.outcome, res.fallback = screen.Text(), screen.Text(), nil, true, false, OutcomeComposed, FallbackNone
 	return res
 }
 

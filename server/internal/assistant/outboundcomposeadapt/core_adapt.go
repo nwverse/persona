@@ -337,7 +337,7 @@ func (c *Component) dispatchEnforce(
 		c.RecordComposeSkipped(req, FunnelReasonNoProvider)
 		intent := buildEffectiveCoreIntent(req, env, pack)
 		degraded := outboundcompose.CoreCompose(runCtx, nil, intent, env, pack, req.deadline, c.now)
-		return freezeCoreResult(pendingID, actionID, env, degraded, true)
+		return freezeCoreResult(pendingID, actionID, env, intent, degraded, true)
 	}
 	if c.legacyHookFallback && c.hook != nil {
 		if c.hook.ProviderCount() == 0 && c.actionLedger != nil && req.eventID != "" {
@@ -345,6 +345,7 @@ func (c *Component) dispatchEnforce(
 		}
 		res := c.composeEnforceViaHook(runCtx, pendingID, env, pack, req)
 		res.actionToken = actionID
+		res.deterministicWarnings = enforceBaselineDeterministicWarnings(env, req, res.baselineText)
 		return res
 	}
 	if c.actionLedger != nil && actionID != "" {
@@ -353,6 +354,7 @@ func (c *Component) dispatchEnforce(
 	c.RecordComposeSkipped(req, FunnelReasonNoProvider)
 	res := freezeDirectBaseline(pendingID, env)
 	res.actionToken = actionID
+	res.deterministicWarnings = enforceBaselineDeterministicWarnings(env, req, res.baselineText)
 	return res
 }
 
@@ -416,7 +418,7 @@ func (c *Component) composeEnforceCore(
 		emit(FunnelStageSkipped, WithFunnelReason(FunnelReasonUnavailable))
 		intent := buildEffectiveCoreIntent(req, env, pack)
 		degraded := outboundcompose.CoreCompose(runCtx, nil, intent, env, pack, req.deadline, nowFn)
-		return freezeCoreResult(pendingID, actionID, env, degraded, hasExplicitIntent)
+		return freezeCoreResult(pendingID, actionID, env, intent, degraded, hasExplicitIntent)
 	}
 
 	// Ensure a panic or non-model early return inside CoreCompose always releases any bound half-open probe.
@@ -465,7 +467,7 @@ func (c *Component) composeEnforceCore(
 	}
 	if res.Adopted() {
 		emit(FunnelStageApplied, WithFunnelLatencyMS(res.LatencyMS()))
-		return freezeCoreResult(pendingID, actionID, env, res, hasExplicitIntent)
+		return freezeCoreResult(pendingID, actionID, env, intent, res, hasExplicitIntent)
 	}
 	failReason := FunnelReasonProviderError
 	switch res.Fallback() {
@@ -477,7 +479,7 @@ func (c *Component) composeEnforceCore(
 		failReason = FunnelReasonEmptyCandidate
 	}
 	emit(FunnelStageFailed, WithFunnelReason(failReason), WithFunnelFindings(len(res.GuardCodes()), sanitizeFunnelCodes(res.GuardCodes())), WithFunnelLatencyMS(res.LatencyMS()))
-	return freezeCoreResult(pendingID, actionID, env, res, hasExplicitIntent)
+	return freezeCoreResult(pendingID, actionID, env, intent, res, hasExplicitIntent)
 }
 
 func (c *Component) allowLegacyShadowHook() bool {
@@ -803,7 +805,7 @@ func mapCoreAirlockOutcome(res outboundcompose.CoreComposeResult) outboundreceip
 	return outboundreceipt.AirlockDegradedPlain
 }
 
-func freezeCoreResult(pendingID, eventID string, env visiblewrite.Envelope, res outboundcompose.CoreComposeResult, hasExplicitIntent bool) FrozenPublishResult {
+func freezeCoreResult(pendingID, eventID string, env visiblewrite.Envelope, intent outboundcompose.OutboundIntent, res outboundcompose.CoreComposeResult, hasExplicitIntent bool) FrozenPublishResult {
 	prep := visiblewrite.PrepareEnvelope(env)
 	baseline := prep.BaselineBody()
 	finalText := res.Text()
@@ -816,9 +818,18 @@ func freezeCoreResult(pendingID, eventID string, env visiblewrite.Envelope, res 
 	}
 	frozenEnv := cloneEnvelope(env, pendingID, finalText)
 	oc := newComposeOutcome(res.Outcome(), res.Fallback(), res.GuardCodes(), res.LatencyMS())
-	var warnings []string
+	isIM := env.Channel() == visiblewrite.ChannelIM && !outboundcompose.IsDocSurface(intent, env)
+	var warnings, detWarnings []string
 	if res.Adopted() {
 		warnings = res.PreSendWarnings()
+		if isIM && strings.TrimSpace(baseline) != "" {
+			detWarnings = outboundcompose.MissingRequiredRefWarnings(baseline, intent)
+		}
+	} else if res.Degraded() {
+		detWarnings = res.FallbackWarnings()
+		if len(detWarnings) == 0 && isIM && strings.TrimSpace(baseline) != "" {
+			detWarnings = outboundcompose.MissingRequiredRefWarnings(baseline, intent)
+		}
 	}
 	return FrozenPublishResult{
 		pendingActionID:        pendingID,
@@ -829,14 +840,45 @@ func freezeCoreResult(pendingID, eventID string, env visiblewrite.Envelope, res 
 		composed:               res.Adopted() && finalText != baseline,
 		usedBaseline:           !res.Adopted() || finalText == baseline,
 		degraded:               res.Degraded(),
-		degradedExplicitIntent: res.Degraded() && hasExplicitIntent,
+		degradedExplicitIntent: res.Degraded() && hasExplicitIntent && (!isIM || strings.TrimSpace(baseline) == ""),
 		candidateHash:          outboundreceipt.HashPayload(res.CandidateText()),
 		preSendWarnings:        warnings,
+		deterministicWarnings:  detWarnings,
 		rendererVersion:        rendererVer,
 		canonicalPayloadHash:   visiblewrite.CanonicalPayloadHash(frozenEnv),
 		outcome:                oc,
 		hookGuardCodes:         res.GuardCodes(),
 	}
+}
+
+func enforceBaselineDeterministicWarnings(env visiblewrite.Envelope, req AsyncPublishRequest, baseline string) []string {
+	if req.mode != outboundcompose.ModeEnforce || req.Verbatim() || req.UserEdited() || req.intent == nil {
+		return nil
+	}
+	if env.Channel() != visiblewrite.ChannelIM || outboundcompose.IsDocSurface(*req.intent, env) {
+		return nil
+	}
+	if strings.TrimSpace(baseline) == "" {
+		return nil
+	}
+	if !reqHasExplicitIntent(req) {
+		if eligible, _ := outboundcompose.CheckEligibility(env, req.Verbatim(), req.UserEdited()); !eligible {
+			return nil
+		}
+	}
+	return outboundcompose.MissingRequiredRefWarnings(baseline, *req.intent)
+}
+
+// FallbackMissingRefWarnings returns deterministic missing-reference notice tokens for an eligible
+// enforce-mode IM request when composition falls through directly to the prepared baseline (such as
+// after a recoverable async reservation failure). Returns nil in ModeShadow, ModeOff, non-IM
+// surfaces, or verbatim/user-edited requests.
+func (c *Component) FallbackMissingRefWarnings(req AsyncPublishRequest) []string {
+	if c == nil {
+		return nil
+	}
+	prep := visiblewrite.PrepareEnvelope(req.envelope)
+	return enforceBaselineDeterministicWarnings(req.envelope, req, prep.BaselineBody())
 }
 
 type nodeWriteBypassAuditParams struct {

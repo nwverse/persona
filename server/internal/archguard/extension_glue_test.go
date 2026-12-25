@@ -107,12 +107,13 @@ var genericBuiltinext = map[string]string{
 // AddMCPTool. RecordsPort is exempt only with its exact three storage operations: a new or removed method changes
 // the row and makes it reappear in the frozen-allowlist comparison, so this exception cannot hide business growth.
 // Schedules is the Host method of the domain-neutral built-in schedules slot (docs/architecture/core-and-modules.md
-// "Slots", #40516): it registers a live slot consumer and manages the owner-scoped task lifecycle, while module policy
-// stays in the module. SchedulePort is pinned to its exact five operations for the same reason.
+// "Slots", #40516): it registers a live slot consumer, manages the owner-scoped task lifecycle and runs approved
+// script collectors on the pinned executor, while module policy stays in the module. SchedulePort is pinned to its
+// exact operations for the same reason.
 var genericModapiHost = map[string]bool{"Records": true, "Schedules": true}
 var genericModapiPorts = map[string]string{
 	"RecordsPort":  "Commit Get Scan",
-	"SchedulePort": "EnsureTask Inspect RegisterSlot Retire SetEnabled",
+	"SchedulePort": "AuthorizeCollector EnsureTask Inspect RegisterSlot Retire RunOwnedManual SetEnabled",
 }
 
 // genericModapiPortRow builds the same frozen row as the ordinary port scan. exempt is true only for the exact
