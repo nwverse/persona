@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // End-to-end sidebar locate tests covering:
 // - revealSidebarRow sticky-heading clearance & zero-wobble when already visible
+// - a row that is the first under a heading further down, opened by its link and located (#41518)
 // - unfolding only the target's ancestor groups (classic Sidebar & experimental SidebarDerived)
 // - one-click unfold from collapsed rail via revealSidebar
 // - identical titles on different machines matching strictly by machine_id + session_id
@@ -28,7 +29,7 @@ vi.hoisted(() => {
 import { initI18n } from "../i18n";
 import { writeSidebarDerivedNav } from "../lib/labs";
 import { getLayout, revealSidebar, setSidebarCollapsed } from "../lib/layout";
-import { clearSidebarLocate, locateInSidebar, setAgentGrouping, sidebarLocateTarget } from "../lib/sidebar-api";
+import { clearSidebarLocate, getPendingSidebarLocate, locateInSidebar, setAgentGrouping, sidebarLocateTarget } from "../lib/sidebar-api";
 import { revealSidebarRow } from "../lib/sidebar-locate";
 import { getState, refreshAssistant, reset, upsertSession } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
@@ -45,6 +46,11 @@ async function flush(rounds = 6) {
     });
   }
 }
+
+// Where a list draws what has its place `top` px down: higher as the list scrolls, and a heading never higher than
+// `sticks`, its place below the headings around it (styles.css .sidebar-group-heading). jsdom lays nothing out.
+const drawnAt = (list: HTMLElement, top: number, height: number, sticks = -Infinity) =>
+  new DOMRect(0, Math.max(top - list.scrollTop, sticks), 280, height);
 
 describe("revealSidebarRow geometry", () => {
   let box: HTMLDivElement;
@@ -96,6 +102,41 @@ describe("revealSidebarRow geometry", () => {
     expect(revealSidebarRow(row)).toBe("scrolled");
     // Visible band is [40, 400], center = 220; row center = 36 -> delta = 36 - 220 = -184 -> scrollTop = 116.
     expect(box.scrollTop).toBe(116);
+  });
+
+  // A heading further down than the list's lower edge left no space below it: its first row went to that edge, just out
+  // of view, and stayed there however often it was looked for (#41518).
+  it("brings a row to the same place wherever its headings were, the first one under a heading further down too", () => {
+    box.style.overflowY = "auto";
+    const heading = (group: HTMLElement) => {
+      group.setAttribute("data-sidebar-group", "");
+      const el = document.createElement("div");
+      el.setAttribute("data-sidebar-group-heading", "");
+      group.append(el);
+      return el;
+    };
+    const agents = document.createElement("div"), todo = document.createElement("div");
+    const outer = heading(agents), inner = heading(todo);
+    const first = document.createElement("a"), last = document.createElement("a");
+    todo.append(first, last);
+    agents.append(todo);
+    box.append(agents);
+    vi.spyOn(box, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 280, 500));
+    vi.spyOn(outer, "getBoundingClientRect").mockImplementation(() => drawnAt(box, 100, 62, 0));
+    vi.spyOn(inner, "getBoundingClientRect").mockImplementation(() => drawnAt(box, 1000, 26, 62));
+    vi.spyOn(first, "getBoundingClientRect").mockImplementation(() => drawnAt(box, 1026, 32));
+    vi.spyOn(last, "getBoundingClientRect").mockImplementation(() => drawnAt(box, 1400, 32));
+
+    for (const row of [first, last])
+      // the list at its top, with the heading at its lower edge, and past the row
+      for (const from of [0, 526, 1500]) {
+        box.scrollTop = from;
+        expect(revealSidebarRow(row)).toBe("scrolled");
+        // the headings take 62 + 26 px where they stick, so the middle of [88, 500] is the row's
+        expect(row.getBoundingClientRect().top).toBe(278);
+        expect(revealSidebarRow(row)).toBe("visible");
+        expect(row.getBoundingClientRect().top).toBe(278);
+      }
   });
 
   it("returns clipped while inside an inert or 0px Collapse container", () => {
@@ -251,6 +292,59 @@ describe("Sidebar locate current conversation", () => {
     expect(macAfter?.getAttribute("aria-expanded")).toBe("true");
     expect(linuxAfter?.getAttribute("aria-expanded")).toBe("false");
     expect(host.querySelector('a[href="/s/m1/s-a"]')).not.toBeNull();
+  });
+
+  // "Linux Box" is 2,000 px down a list 500 px tall, and its only Agent is the row right below that heading (#41518).
+  it.each([["Sidebar", false], ["SidebarDerived", true]])("%s brings the first row under a heading further down into view, opened by its link and located", async (_name, derived) => {
+    const agentsHeading = (el: Element) => el.matches("[data-sidebar-group-heading]") && el.querySelector("[data-sidebar-agents-controls]") !== null;
+    const linuxHeading = (el: Element) => el.matches("[data-sidebar-group-heading]") && !agentsHeading(el) && Boolean(el.textContent?.includes("Linux Box"));
+    const list = () => host.querySelector<HTMLElement>("[data-sidebar-scroller]")!;
+    const row = () => host.querySelector<HTMLElement>('a[href="/s/m2/s-b"]')!;
+    const soon = (check: () => void) => vi.waitFor(check, { timeout: 4000 });
+    const scrolls = document.createElement("style");
+    scrolls.textContent = "[data-sidebar-scroller] { overflow-y: auto; }";
+    document.head.append(scrolls);
+    const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(32);
+    const layout = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (agentsHeading(this)) return drawnAt(list(), 100, 62, 0);
+      if (linuxHeading(this)) return drawnAt(list(), 2000, 26, 62);
+      if (this.contains(row()) && !this.contains(list()) && !this.querySelector("[data-sidebar-group-heading]")) return drawnAt(list(), 2026, 32);
+      return new DOMRect(0, 0, 280, 500);
+    });
+    try {
+      await refreshAssistant();
+      writeSidebarDerivedNav(derived);
+      localStorage.setItem("persona.sidebarPrimaryTab", "local");
+      setAgentGrouping("machine");
+      await act(async () => {
+        root.render(<Sidebar route={{ name: "session", mid: "m2", sid: "s-b" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      });
+      await flush(10);
+      expect([...host.querySelectorAll("[data-sidebar-group-heading]")].some(linuxHeading), "the row stands under the heading the test lays out").toBe(true);
+      // the headings take 62 + 26 px where they stick, so the middle of [88, 500] is the row's
+      await soon(() => expect(row().getBoundingClientRect().top).toBe(278));
+
+      // the reader scrolls back to the top of the list, and presses Locate in the chat's header
+      act(() => void list().dispatchEvent(new Event("wheel", { bubbles: true })));
+      list().scrollTop = 0;
+      await flush();
+      expect(row().getBoundingClientRect().top).toBe(2026);
+      const locate = () => act(() => void locateInSidebar(sidebarLocateTarget({ mid: "m2", sid: "s-b" })));
+      locate();
+      await soon(() => expect(row().getBoundingClientRect().top).toBe(278));
+
+      // located again while it is in view, it stays where it is
+      const done = () => soon(() => expect(getPendingSidebarLocate()).toBeNull());
+      await done();
+      list().scrollTop -= 60;
+      locate();
+      await done();
+      expect(row().getBoundingClientRect().top).toBe(338);
+    } finally {
+      layout.mockRestore();
+      height.mockRestore();
+      scrolls.remove();
+    }
   });
 
   it("shows filter-hidden toast and preserves BotMux hide rule without unfolding or scrolling", async () => {

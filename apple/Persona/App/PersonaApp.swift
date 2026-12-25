@@ -85,6 +85,7 @@ struct PersonaApp: App {
                 #endif
                 .task(id: model.fleetLook) { LiveActivityController.shared.look(model.fleetLook) { model.fleetFaces } }
                 .onOpenURL { url in
+                    SDKOperations.switchInput("link") // a conversation it opens came from a link (#40918)
                     if let template = NativeTemplateLink.parameter(url) {
                         model.openNativeTemplate(template)
                         return
@@ -850,6 +851,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
                 // No interaction: a turn finished ("Done"), opened at its answer like from the list.
                 if action != UNNotificationDismissActionIdentifier, let ref {
                     let model = AppModel.shared
+                    SDKOperations.switchInput("link")
                     model.openExternal(machineID: ref.machine, sessionID: ref.session, group: ref.sourceGroup(model), latestAnswer: ixID == nil)
                 }
                 #if os(iOS)

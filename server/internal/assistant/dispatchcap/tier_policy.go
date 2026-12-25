@@ -8,15 +8,21 @@ import (
 )
 
 // Permission tier constants for Persona's single authoritative global permission configuration,
-// with exactly three tiers:
+// with four canonical tiers matching Claude Code execution modes 1:1:
 //
-//   - TierDefault ("default", Ask per request): Agents prompt according to
-//     their normal rules; Assistant proceeds step-by-step and confirms sensitive,
+//   - TierDefault ("default", Ask per request): Agents ask before editing files
+//     or running commands; Assistant proceeds step-by-step and confirms sensitive,
 //     reversible-setting, outward, and irreversible actions.
+//   - TierAcceptEdits ("acceptEdits", Auto accept edits): Agents automatically allow
+//     file edits and still ask before running commands (engines without native
+//     acceptEdits deterministically fall back to default via MapTierForAgent);
+//     Assistant stays in guided orchestration and confirms reversible-setting,
+//     outward, and irreversible actions.
 //   - TierAuto ("auto", Auto): Agents evaluate risk and auto-approve safe
-//     operations (engines without native auto deterministically map via MapTierForAgent);
-//     Assistant auto-approves low-risk internal reversible settings while still
-//     confirming outward, irreversible, and credential/login actions.
+//     operations (engines without native auto deterministically fall back to
+//     default via MapTierForAgent); Assistant auto-approves low-risk internal
+//     reversible settings while still confirming outward, irreversible, and
+//     credential/login actions.
 //   - TierFullAccess ("bypassPermissions", Full access): Agents edit files
 //     and run commands without confirmation prompts, and Assistant enters high-autonomy
 //     orchestration (autonomous behavior), while preserving every hard safety boundary
@@ -25,32 +31,36 @@ import (
 const (
 	// TierDefault asks per request and keeps step-by-step guided orchestration.
 	TierDefault = proto.ModeDefault
+	// TierAcceptEdits auto-accepts file edits while still confirming commands and guided Assistant actions.
+	TierAcceptEdits = "acceptEdits"
 	// TierAuto enables Agent auto-approval and Assistant low-risk internal reversible auto-approval.
 	TierAuto = "auto"
 	// TierFullAccess enables Agent full access (bypassPermissions) and Assistant autonomous orchestration.
 	TierFullAccess = proto.ModeBypass
 
-	// PermissionTierKey is the canonical persona_settings key for the unified three-tier permission configuration.
+	// PermissionTierKey is the canonical persona_settings key for the unified four-tier permission configuration.
 	PermissionTierKey = "assistant.permission_tier"
 	// CodeFullAccessConfirmRequired is the stable HTTP 400 error code when escalating permission_tier to
 	// bypassPermissions without explicit owner confirmation.
 	CodeFullAccessConfirmRequired = "full_access_confirmation_required"
 )
 
-// PermissionTiers lists the three canonical global permission tiers in ascending authority order.
-var PermissionTiers = []string{TierDefault, TierAuto, TierFullAccess}
+// PermissionTiers lists the four canonical global permission tiers in ascending authority order.
+var PermissionTiers = []string{TierDefault, TierAcceptEdits, TierAuto, TierFullAccess}
 
-// PermissionTierStrings returns a copy of the three canonical global permission tier wire strings in ascending order.
+// PermissionTierStrings returns a copy of the four canonical global permission tier wire strings in ascending order.
 func PermissionTierStrings() []string {
-	return []string{TierDefault, TierAuto, TierFullAccess}
+	return []string{TierDefault, TierAcceptEdits, TierAuto, TierFullAccess}
 }
 
-// ParsePermissionTier parses an exact canonical tier string ("default", "auto", "bypassPermissions").
+// ParsePermissionTier parses an exact canonical tier string ("default", "acceptEdits", "auto", "bypassPermissions").
 // Legacy aliases and unknown strings return ("", false).
 func ParsePermissionTier(raw string) (string, bool) {
 	switch strings.TrimSpace(raw) {
 	case TierDefault:
 		return TierDefault, true
+	case TierAcceptEdits:
+		return TierAcceptEdits, true
 	case TierAuto:
 		return TierAuto, true
 	case TierFullAccess:
@@ -61,14 +71,17 @@ func ParsePermissionTier(raw string) (string, bool) {
 }
 
 // NormalizePermissionTier normalizes any current or legacy permission mode / orchestration policy string
-// into one of the three canonical global tiers, failing closed to TierDefault on empty or unknown input.
+// into one of the four canonical global tiers, failing closed to TierDefault on empty or unknown input.
 //
 // Mapping rules (deterministic, fail-closed, never silently escalates):
-//   - "default", "acceptEdits", "plan", "guided", "model_led", "", unknown -> TierDefault
+//   - "default", "plan", "guided", "model_led", "", unknown -> TierDefault
+//   - "acceptEdits" -> TierAcceptEdits
 //   - "auto" -> TierAuto
 //   - "bypassPermissions", "bypass", "danger", "full", "autonomous" -> TierFullAccess
 func NormalizePermissionTier(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "acceptedits":
+		return TierAcceptEdits
 	case "auto":
 		return TierAuto
 	case "bypasspermissions", "bypass", "danger", "full", "autonomous":
@@ -79,10 +92,10 @@ func NormalizePermissionTier(raw string) string {
 }
 
 // ValidPermissionTierInput reports whether raw is accepted by the unified permission_tier API
-// (the three canonical tiers plus legacy aliases accepted for rolling-upgrade clients).
+// (the four canonical tiers plus legacy aliases accepted for rolling-upgrade clients).
 func ValidPermissionTierInput(raw string) bool {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "default", "auto", "bypasspermissions", "acceptedits", "plan", "guided", "model_led", "autonomous":
+	case "default", "acceptedits", "auto", "bypasspermissions", "plan", "guided", "model_led", "autonomous":
 		return true
 	default:
 		return false
@@ -90,7 +103,7 @@ func ValidPermissionTierInput(raw string) bool {
 }
 
 // LegacyPermissionModeNormalized reports whether raw is a retired/legacy global mode or policy
-// value that normalizes to a canonical tier (acceptEdits, plan, model_led, guided, autonomous).
+// value that normalizes to a canonical tier (plan, model_led, guided, autonomous).
 func LegacyPermissionModeNormalized(raw string) bool {
 	s := strings.TrimSpace(raw)
 	if _, exact := ParsePermissionTier(s); exact {
@@ -104,13 +117,15 @@ func IsFullAccessTier(tier string) bool {
 	return tier == TierFullAccess
 }
 
-// PermissionTierRank orders the three global tiers (default=0, auto=1, bypassPermissions=2).
+// PermissionTierRank orders the four global tiers (default=0, acceptEdits=1, auto=2, bypassPermissions=3).
 func PermissionTierRank(tier string) int {
 	switch tier {
-	case TierAuto:
+	case TierAcceptEdits:
 		return 1
-	case TierFullAccess:
+	case TierAuto:
 		return 2
+	case TierFullAccess:
+		return 3
 	default:
 		return 0
 	}
@@ -127,10 +142,10 @@ func RequiresOwnerConfirmation(target string) bool {
 // and legacy orchestration_policy without ever silently escalating a fresh install.
 //
 // Precedence:
-//  1. Explicit persisted permission_tier (canonical three-tier value).
+//  1. Explicit persisted permission_tier (canonical four-tier value).
 //  2. Legacy orchestration_policy == "autonomous" -> TierFullAccess (preserves upgraded autonomous owners).
-//  3. Legacy persisted default_permission_mode (normalized: acceptEdits/plan -> default, auto -> auto,
-//     bypassPermissions -> bypassPermissions).
+//  3. Legacy persisted default_permission_mode (normalized: plan -> default, acceptEdits -> acceptEdits,
+//     auto -> auto, bypassPermissions -> bypassPermissions).
 //  4. Fresh/unset -> TierDefault (safe fail-closed default).
 func ResolveGlobalTier(explicitTier, legacyDefaultMode, legacyOrchestrationPolicy string) string {
 	if parsed, ok := ParsePermissionTier(explicitTier); ok {
@@ -155,7 +170,7 @@ type GlobalPolicyEffects struct {
 	defaultPermissionMode         string
 }
 
-// Tier returns the canonical three-tier permission level.
+// Tier returns the canonical four-tier permission level.
 func (e GlobalPolicyEffects) Tier() string { return e.tier }
 
 // OrchestrationPolicy returns the projected assistant orchestration policy ("guided" or "autonomous").
@@ -169,7 +184,7 @@ func (e GlobalPolicyEffects) AutoApproveReversibleSettings() bool {
 // ParkWatchAutoApprove reports whether permitted (non-forbidden) command watches auto-approve.
 func (e GlobalPolicyEffects) ParkWatchAutoApprove() bool { return e.parkWatchAutoApprove }
 
-// DefaultPermissionMode returns the projected wire default_permission_mode ("default", "auto", "bypassPermissions").
+// DefaultPermissionMode returns the projected wire default_permission_mode ("default", "acceptEdits", "auto", "bypassPermissions").
 func (e GlobalPolicyEffects) DefaultPermissionMode() string { return e.defaultPermissionMode }
 
 // DeriveGlobalEffects computes the authoritative assistant-side effects for tier.
@@ -193,6 +208,14 @@ func DeriveGlobalEffects(tier string) GlobalPolicyEffects {
 			autoApproveReversibleSettings: true,
 			parkWatchAutoApprove:          false,
 			defaultPermissionMode:         TierAuto,
+		}
+	case TierAcceptEdits:
+		return GlobalPolicyEffects{
+			tier:                          TierAcceptEdits,
+			orchestrationPolicy:           "guided",
+			autoApproveReversibleSettings: false,
+			parkWatchAutoApprove:          false,
+			defaultPermissionMode:         TierAcceptEdits,
 		}
 	default:
 		return GlobalPolicyEffects{
@@ -272,7 +295,7 @@ func (r AgentModeResolution) Fallback() bool { return r.fallback }
 // Reason returns the stable machine-readable reason when Fallback is true or Mode is empty.
 func (r AgentModeResolution) Reason() string { return r.reason }
 
-// MapTierForAgent deterministically maps a global three-tier permission tier to the concrete
+// MapTierForAgent deterministically maps a global four-tier permission tier to the concrete
 // wire permission_mode supported by agent (and optional launcher-listed mode set) for purpose.
 //
 // Deterministic capability & fallback table (single source of truth):
@@ -284,15 +307,16 @@ func (r AgentModeResolution) Reason() string { return r.reason }
 //   - Mode="", Fallback=true, Reason="runtime_no_permission_mode".
 //   - Cursor (terminal & ACP):
 //   - TierDefault -> "default"
+//   - TierAcceptEdits -> "acceptEdits"
 //   - TierAuto -> "default" (Fallback=true, Reason="auto_fallback_to_default"; never escalates to bypass)
 //   - TierFullAccess -> "bypassPermissions"
 //   - Antigravity (agy):
 //   - PurposeAgent (inbox): TierAuto -> "default" (Fallback=true, Reason="inbox_auto_fallback_to_default")
-//   - Other purposes: supports all three tiers ("default", "auto", "bypassPermissions")
+//   - Other purposes: supports all four tiers ("default", "acceptEdits", "auto", "bypassPermissions")
 //   - Claude, Codex, chat-mode Traex, and standard/unknown launchers:
 //   - Honor listed modes when the launcher declares a non-empty mode set (for non-fixed profiles):
-//     exact match first, else for TierAuto fall back to "default" if listed (never escalate to bypass),
-//     else Mode="", Fallback=true, Reason="mode_not_listed".
+//     exact match first, else for TierAcceptEdits or TierAuto fall back to "default" if listed
+//     (never escalate to bypass), else Mode="", Fallback=true, Reason="mode_not_listed".
 func MapTierForAgent(purpose, agent string, listed proto.PermissionModeSet, tier string) AgentModeResolution {
 	norm := NormalizePermissionTier(tier)
 	a := strings.ToLower(strings.TrimSpace(agent))
@@ -311,7 +335,15 @@ func MapTierForAgent(purpose, agent string, listed proto.PermissionModeSet, tier
 		return AgentModeResolution{requestedTier: norm, mode: want}
 	}
 
-	// Deterministic fail-closed fallbacks: NEVER escalate (e.g. auto NEVER falls back to bypassPermissions).
+	// Deterministic fail-closed fallbacks: NEVER escalate (acceptEdits/auto NEVER fall back to bypassPermissions).
+	if norm == TierAcceptEdits && PermissionModeSupportedForPurpose(purpose, a, listed, proto.ModeDefault) {
+		return AgentModeResolution{
+			requestedTier: norm,
+			mode:          proto.ModeDefault,
+			fallback:      true,
+			reason:        "accept_edits_fallback_to_default",
+		}
+	}
 	if norm == TierAuto && PermissionModeSupportedForPurpose(purpose, a, listed, proto.ModeDefault) {
 		reason := "auto_fallback_to_default"
 		if purpose == PurposeAgent {
@@ -345,7 +377,7 @@ func MapTierForAgent(purpose, agent string, listed proto.PermissionModeSet, tier
 }
 
 // CursorModeForTier maps the global permission tier to the concrete Cursor default permission mode.
-// Cursor supports default and bypassPermissions (not auto), so TierAuto deterministically maps to default.
+// Cursor supports default, acceptEdits, and bypassPermissions (not auto), so TierAuto deterministically maps to default.
 func CursorModeForTier(tier string) string {
 	res := MapTierForAgent("", "cursor", 0, tier)
 	if res.Mode() != "" {

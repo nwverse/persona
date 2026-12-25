@@ -170,6 +170,7 @@ func (s *Service) taskReplies(ctx context.Context, t Todo) (out []taskDoneReply,
 			unlinked = append(unlinked, unlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
 			continue // the list's preview can predate the loss of the pane's binding
 		}
+		earlier, items = turnread.Answering(earlier, items)
 		ask, text := turnread.Exchange(items)
 		text = s.taskAnswer(ctx, m.ID, a.SessionID, items, text)
 		from, source := taskTurnSource(t, items)

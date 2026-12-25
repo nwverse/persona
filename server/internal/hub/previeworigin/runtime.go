@@ -40,9 +40,6 @@ import (
 // keeps only configuration, credential, machine and relay-accounting adapters through OriginDeps.
 
 const (
-	// featurePreviewOrigin is advertised in hello.features only when preview.domain is configured.
-	featurePreviewOrigin = "preview_origin"
-
 	sessionTTL         = 12 * time.Hour
 	codeTTL            = 30 * time.Second
 	codeLimit          = 512
@@ -99,7 +96,7 @@ type originMachine struct {
 	Name           func() string
 	PortAllowed    func(port int) bool
 	PortStreams    func() *streams.Mux
-	DialPortStream func(ctx context.Context, streamID string, port int) error
+	DialPortStream func(ctx context.Context, mux *streams.Mux, streamID string, port int) error
 }
 
 // OriginDeps binds the runtime to hub configuration, credentials, devices and relay accounting.
@@ -213,14 +210,6 @@ func RelayDeviceID(r *http.Request) string {
 	return id
 }
 
-// Features returns featurePreviewOrigin when preview.domain is validly configured.
-func (rt *originRuntime) Features(deps OriginDeps) []string {
-	if !rt.Enabled(deps) {
-		return nil
-	}
-	return []string{featurePreviewOrigin}
-}
-
 // Domain returns the validated preview domain, or "" when unconfigured/invalid.
 func (rt *originRuntime) Domain(deps OriginDeps) string {
 	cfg := deps.Config()
@@ -248,6 +237,16 @@ func (rt *originRuntime) SNIMatch(deps OriginDeps, serverName string) bool {
 	}
 	label, matched := HostLabel(serverName, domain)
 	return matched && label != ""
+}
+
+// EphemeralSeed returns 32 random bytes for the legacy token fallback on hubs without a
+// persistent token or secret box.
+func EphemeralSeed() ([]byte, error) {
+	seed := make([]byte, 32)
+	if _, err := io.ReadFull(rand.Reader, seed); err != nil {
+		return nil, err
+	}
+	return seed, nil
 }
 
 // Keys derives separate 32-byte keys for labels and session sealing from the hub's persistent secret.key
@@ -897,7 +896,7 @@ func (rt *originRuntime) DialStream(deps OriginDeps, dialCtx, reqCtx context.Con
 		timeout = defaultDialTimeout
 	}
 	dctx, cancel := context.WithTimeout(dialCtx, timeout)
-	err := m.DialPortStream(dctx, id, port)
+	err := m.DialPortStream(dctx, mux, id, port)
 	cancel()
 	if err != nil {
 		var re *rpc.Error

@@ -1,23 +1,26 @@
-//go:build !node_shard || node_agy
-
-package node
+package agy_test
 
 import (
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// Migrated from server/internal/node/agyassistants_bound_test.go (#41307, W13-4E).
 // The companion lists every Antigravity conversation in the assistant's directory. The list keeps the assistant's
 // quiet ones to the node's own bounds, and keeps whatever the manager names or is under way.
 func TestBoundQuietAgyAssistants(t *testing.T) {
-	n, _ := runtimeNode(t)
+	const (
+		agyAgent            = "agy"
+		offlineWindow       = 7 * 24 * time.Hour
+		maxAssistantOffline = 50
+	)
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
-	assistant := func(id string) {
-		n.state.put(id, sessionState{Launcher: agyAgent, Cwd: t.TempDir(), RuntimeAssistant: true})
-	}
+	assistants := map[string]bool{}
+	kept := map[string]bool{"agy-kept": true}
 	var rows []proto.Session
 	row := func(id, status string, age time.Duration) {
 		rows = append(rows, proto.Session{SessionID: id, Agent: agyAgent, Status: status, UpdatedAt: now.Add(-age)})
@@ -25,11 +28,11 @@ func TestBoundQuietAgyAssistants(t *testing.T) {
 	const quietRecent = maxAssistantOffline + 30
 	for i := range quietRecent { // a scheduled task's fresh conversation every few minutes
 		id := fmt.Sprintf("agy-quiet-%03d", i)
-		assistant(id)
+		assistants[id] = true
 		row(id, proto.StatusIdle, time.Duration(i)*5*time.Minute)
 	}
 	for _, id := range []string{"agy-old", "agy-kept", "agy-working", "agy-unseen"} {
-		assistant(id)
+		assistants[id] = true
 	}
 	row("agy-old", proto.StatusDone, 8*24*time.Hour)
 	row("agy-kept", proto.StatusIdle, 30*24*time.Hour)
@@ -37,9 +40,10 @@ func TestBoundQuietAgyAssistants(t *testing.T) {
 	row("agy-unseen", proto.StatusIdle, 30*24*time.Hour)
 	rows[len(rows)-1].UnseenResult = true
 	row("agy-not-assistant", proto.StatusIdle, 30*24*time.Hour) // the companion's own window bounds these
-	n.setKept([]string{"agy-kept"})
 
-	got := n.boundQuietAgyAssistants(rows, now)
+	got := agy.BoundQuietAssistants(rows, now, agyAgent, offlineWindow, maxAssistantOffline, func(s *proto.Session) bool {
+		return !kept[s.SessionID] && assistants[s.SessionID]
+	}, nil)
 	listed := map[string]bool{}
 	for _, s := range got {
 		listed[s.SessionID] = true

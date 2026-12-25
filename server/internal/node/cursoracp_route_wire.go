@@ -22,13 +22,7 @@ func (n *Node) setCursorACP(on bool) {
 }
 
 func (n *Node) setCursorDefaultPermissionMode(mode string) {
-	mode = strings.TrimSpace(mode)
-	if mode != "" {
-		mode = cursor.ENormalizeCursorACPMode(mode)
-	}
-	if !cursor.ECursorACPPermissionModes.Has(mode) {
-		mode = proto.ModeBypass
-	}
+	mode = cursor.NormalizeDefaultMode(mode)
 	v := mode
 	n.cursorDefaultMode.Store(&v)
 	if n.runtimeHost != nil {
@@ -37,7 +31,7 @@ func (n *Node) setCursorDefaultPermissionMode(mode string) {
 }
 
 func (n *Node) cursorDefaultPermissionMode() string {
-	if p := n.cursorDefaultMode.Load(); p != nil && cursor.ECursorACPPermissionModes.Has(*p) {
+	if p := n.cursorDefaultMode.Load(); p != nil && cursor.ACPPermissionModes.Has(*p) {
 		return *p
 	}
 	return proto.ModeBypass
@@ -58,17 +52,11 @@ func (n *Node) isCursorACPSession(id string) bool {
 		return false
 	}
 	if n.runtimes != nil {
-		if h, _, _ := n.runtimes.belongs(id); h != nil && h.id() == cursor.ECursorACPRuntimeID {
+		if h, _, _ := n.runtimes.belongs(id); h != nil && h.id() == cursor.ACPRuntimeID {
 			return true
 		}
 	}
-	uuid, ok := cursor.ECursorACPUUIDFromID(id)
-	if !ok {
-		return false
-	}
-	dir := filepath.Join(cursor.ECursorACPSessionsRoot(n.home), uuid)
-	_, ok = cursor.EReadCursorACPDiskSession(dir, uuid)
-	return ok
+	return cursor.HasACPDiskSession(n.home, id)
 }
 
 func (n *Node) willRouteCursorACPStart(ctx context.Context, host, inPane, resume, launcher, agentType string) bool {
@@ -83,7 +71,7 @@ func (n *Node) willRouteCursorACPStart(ctx context.Context, host, inPane, resume
 		return false
 	}
 	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(cursor.ECursorACPRuntimeID)
+	h := n.runtimes.byRuntime(cursor.ACPRuntimeID)
 	n.runtimes.mu.Unlock()
 	if h == nil {
 		return false
@@ -109,7 +97,7 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 	h := (*runtimeConn)(nil)
 	if n.runtimes != nil {
 		n.runtimes.mu.Lock()
-		h = n.runtimes.byRuntime(cursor.ECursorACPRuntimeID)
+		h = n.runtimes.byRuntime(cursor.ACPRuntimeID)
 		n.runtimes.mu.Unlock()
 	}
 
@@ -123,7 +111,7 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 			return nil, nil, false
 		}
 		if h == nil {
-			return nil, refusal(cursor.ECodeCursorACPUnavailable, "Cursor ACP runtime is not connected to resume this session.", nil), true
+			return nil, refusal(cursor.CodeACPUnavailable, "Cursor ACP runtime is not connected to resume this session.", nil), true
 		}
 		if rp.Model != "" {
 			if concrete, err := n.cursorPaneStartModel(ctx, cmp.Or(launcher, cursorAgent), rp.Model, rp.Effort); err == nil && concrete != "" {
@@ -162,7 +150,7 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 		if _, termErr := n.launcherFor(n.startKind(startCtx)); termErr == nil {
 			return nil, nil, false
 		} else {
-			return nil, refusal(cursor.ECodeCursorACPUnavailable, fmt.Sprintf("Cursor ACP runtime is unavailable and no local terminal engine is available (%v).", termErr), nil), true
+			return nil, refusal(cursor.CodeACPUnavailable, fmt.Sprintf("Cursor ACP runtime is unavailable and no local terminal engine is available (%v).", termErr), nil), true
 		}
 	}
 
@@ -172,10 +160,10 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 	}
 
 	switch rpcCode(err) {
-	case cursor.ECodeCursorACPAuthRequired:
+	case cursor.CodeACPAuthRequired:
 		// Never fall back to terminal when Cursor CLI is simply not signed in.
 		return nil, err, true
-	case cursor.ECodeCursorACPUnavailable, cursor.ECodeCursorACPHandshakeFailed:
+	case cursor.CodeACPUnavailable, cursor.CodeACPHandshakeFailed:
 		// Automatically fall back to terminal ONLY when a local terminal engine is available.
 		if _, termErr := n.launcherFor(n.startKind(startCtx)); termErr == nil {
 			n.logf("cursor-acp start failed (%v); falling back to terminal", err)
@@ -211,7 +199,7 @@ func (n *Node) cursorACPRuntime() *runtimeConn {
 		return nil
 	}
 	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(cursor.ECursorACPRuntimeID)
+	h := n.runtimes.byRuntime(cursor.ACPRuntimeID)
 	n.runtimes.mu.Unlock()
 	return h
 }

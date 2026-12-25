@@ -78,7 +78,7 @@ class AnsweredTextTest {
 
     @Config(qualifiers = "zh")
     @Test fun chineseReadsAsChinese() {
-        assertEquals("已经回答过了：批准，默认权限", InteractionReply(InteractionSubmission.AlreadyAnswered,
+        assertEquals("已经回答过了：批准，逐项确认", InteractionReply(InteractionSubmission.AlreadyAnswered,
             effective = Resolution(approve = true, mode = "default")).notice(res, plan))
         assertEquals("该请求已过期，回复未能送达", InteractionReply(InteractionSubmission.ResolvedElsewhere, endedStatus = "expired").notice(res, plan))
     }

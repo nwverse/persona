@@ -316,6 +316,8 @@ func (f *Fake) answerLocked(method string, p map[string]any) any {
 		return f.status
 	case "agentSession.agents":
 		return Fail{"method_not_found"} // an Orca before 1.4.277 (Handle answers as a newer one)
+	case "bots.list":
+		return Fail{"method_not_found"} // an Orca whose bots are read one by one (Handle answers as a current one)
 	case "agentSession.history", "agentSession.item":
 		session, _ := p["sessionId"].(string)
 		j := f.journals[session]
@@ -882,8 +884,19 @@ func validate(method string, p map[string]any) string {
 			return "name must be at most 4096 characters"
 		}
 		return first(str("sessionId", true), str("name", true))
-	case "agentSession.rewind":
+	case "agentSession.rewind": // its schema refuses unknown keys
+		for k, v := range p {
+			_, flag := v.(bool)
+			if !slices.Contains([]string{"envelope", "itemId", "expectedEpoch", "restoreFiles"}, k) || k == "restoreFiles" && !flag {
+				return "Unrecognized key or value: " + k
+			}
+		}
 		return first(envelopeOf(p), str("itemId", true), str("expectedEpoch", true))
+	case "agentSession.rewindCheckpoint":
+		if len(p) != 2 {
+			return "Unrecognized key"
+		}
+		return first(str("sessionId", true), str("itemId", true))
 	case "agentActivity.marks":
 		if epoch, ok := p["epoch"]; ok {
 			if s, ok := epoch.(string); !ok || len(s) > 64 {
