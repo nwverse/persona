@@ -107,7 +107,7 @@ describe("the matrix", () => {
     expect(document.querySelector("[data-harness-matrix]")!.textContent).toContain(t("ui-modelpanel.matrix_uses_scope", { days: 30 }));
     expect(document.querySelector("[data-harness-matrix]")!.textContent).toMatch(new RegExp(t("ui-modelpanel.matrix_updated", { when: ".+" })));
     expect(document.querySelector('[data-matrix-model="gemini-4-neon"]')!.textContent).toContain(t("ui-modelpanel.matrix_no_data"));
-    expect(matrixColumns([{ id: "a" }, { id: "b", uses: 40 }, { id: "c", uses: 60 }], "").map((m) => m.id)).toEqual(["c", "b", "a"]);
+    expect(matrixColumns([{ id: "a" }, { id: "b", uses: 0 }, { id: "c", uses: 6 }], "").map((m) => m.id)).toEqual(["c", "b", "a"]);
     expect(matrixColumns(gateway.models!, "gpt sol").map((m) => m.id)).toEqual(["gpt-6.1-sol"]);
   });
 

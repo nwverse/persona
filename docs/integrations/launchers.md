@@ -743,11 +743,9 @@ When a gateway has two or more harnesses, the pickers' answer (`GET /api/v1/mach
 both. The grid is an optional view, `core/model.engine-matrix`, hidden until the owner turns it on in Settings ›
 Interface Layout; until then, and on a hub that does not list the placement, each harness keeps a row of its own.
 
-- **Order**: most used first. Use is requests by Agents on every computer in the last 30 days (`machine_usage`, by model id without
-  date, window marker or level), whichever provider they went through. Counted at most every ten minutes.
-  A model without a figure reads "No data" and comes last.
-- **AA index**: the Artificial Analysis Intelligence Index. The hub has no source for it, so `aa_index` is never sent
-  and no app shows it or sorts by it.
+Columns go by use, most used first: requests by Agents on every computer in the last 30 days (`machine_usage`, by model
+id without date, window marker or level), whichever provider they went through, counted at most every ten minutes. A
+model with no count says so and comes last.
 
 ## Direct-API providers
 

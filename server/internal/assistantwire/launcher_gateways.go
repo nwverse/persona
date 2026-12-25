@@ -63,9 +63,6 @@ type GatewayModel struct {
 	// Uses are the requests Agents made with the model on every computer in the last LauncherGateway.UseDays days, whatever they
 	// reached it through; nil: not known.
 	Uses *int64 `json:"uses,omitempty"`
-	// AAIndex is the model's Artificial Analysis Intelligence Index; nil: no figure. The hub has no source for it yet,
-	// so it is always nil: a missing figure is said, never estimated.
-	AAIndex *float64 `json:"aa_index,omitempty"`
 }
 
 // HarnessCell is one harness with one model.

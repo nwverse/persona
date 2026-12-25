@@ -396,7 +396,7 @@ func TestMatrixJudgesEveryCell(t *testing.T) {
 	})
 	uses := map[string]int64{}
 	for _, m := range g.Models {
-		if m.Uses == nil || m.AAIndex != nil {
+		if m.Uses == nil {
 			t.Fatalf("column %+v", m)
 		}
 		uses[string(m.ID)] = *m.Uses
