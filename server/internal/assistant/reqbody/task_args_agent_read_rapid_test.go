@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 
 	"pgregory.net/rapid"
@@ -111,6 +112,25 @@ func TestRapidAgentReadTargetMatchesHandler(t *testing.T) {
 			rt.Fatalf("target divergence for %s: handler=%q/%q gate=%q/%q",
 				raw, handler.Machine, handler.SessionID, machine, sessionID)
 		}
+		// Map iteration in FoldIDAlias must not make repeated decoding of the same input diverge (#41816).
+		normalized, err := normalizeAgentReadArgs(raw)
+		if err != nil {
+			rt.Fatalf("normalization failed after handler success for %s: %v", raw, err)
+		}
+		for range 8 {
+			again, err := normalizeAgentReadArgs(raw)
+			if err != nil || !bytes.Equal(again, normalized) {
+				rt.Fatalf("normalization nondeterministic for %s: %s vs %s (%v)", raw, normalized, again, err)
+			}
+			var repeat agentReadHandlerInput
+			if err := DecodeAgentReadArgs(raw, &repeat); err != nil {
+				rt.Fatalf("handler decode diverged on repeat for %s: %v", raw, err)
+			}
+			m, s, err := DecodeAgentReadTarget(raw)
+			if err != nil || m != machine || s != sessionID {
+				rt.Fatalf("target decode diverged on repeat for %s: %q/%q err=%v", raw, m, s, err)
+			}
+		}
 	})
 }
 
@@ -132,5 +152,65 @@ func TestAgentReadDuplicateCaseKeysAfterTailFold(t *testing.T) {
 	}
 	if machine != "box" || sessionID != "closed-agent" {
 		t.Fatalf("gate target = %q/%q, want box/closed-agent", machine, sessionID)
+	}
+}
+
+// TestFoldIDAliasConflictsEveryCaseVariant deterministically rejects when any case-insensitive canonical spelling
+// disagrees with the alias value, regardless of Go's randomized map iteration (#41816).
+func TestFoldIDAliasConflictsEveryCaseVariant(t *testing.T) {
+	for _, tc := range []struct {
+		raw, canonical, alias, want string
+	}{
+		{
+			raw:       `{"machine":"box","session_id":"closed-agent","Turns":1,"TURNS":2,"tail":1}`,
+			canonical: "turns", alias: "tail", want: `"turns" and "tail" must match`,
+		},
+		{
+			raw:       `{"id":"a1","session_id":"a1","SESSION_ID":"b2"}`,
+			canonical: "session_id", alias: "id", want: `"session_id" and "id" must match`,
+		},
+	} {
+		for range 64 {
+			norm, err := FoldIDAlias(json.RawMessage(tc.raw), tc.canonical, tc.alias)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("FoldIDAlias(%s, %s): norm=%s err=%v; want %q", tc.canonical, tc.alias, norm, err, tc.want)
+			}
+			var in agentReadHandlerInput
+			if err := DecodeAgentReadArgs(json.RawMessage(tc.raw), &in); err == nil {
+				t.Fatalf("handler accepted conflicting variants %s: %+v", tc.raw, in)
+			}
+			if _, _, err := DecodeAgentReadTarget(json.RawMessage(tc.raw)); err == nil {
+				t.Fatalf("target decoder accepted conflicting variants %s", tc.raw)
+			}
+		}
+	}
+}
+
+// TestFoldIDAliasConsistentCaseVariantsStable asserts all-decoder results are byte-identical across repeated calls
+// when every case variant agrees with the alias.
+func TestFoldIDAliasConsistentCaseVariantsStable(t *testing.T) {
+	const raw = `{"machine":"box","session_id":"closed-agent","Turns":1,"TURNS":1,"tail":1}`
+	var wantNorm string
+	for range 64 {
+		norm, err := FoldIDAlias(json.RawMessage(raw), "turns", "tail")
+		if err != nil {
+			t.Fatalf("FoldIDAlias: %v", err)
+		}
+		if wantNorm == "" {
+			wantNorm = string(norm)
+		} else if string(norm) != wantNorm {
+			t.Fatalf("normalization diverged: %s vs %s", wantNorm, norm)
+		}
+		var in agentReadHandlerInput
+		if err := DecodeAgentReadArgs(json.RawMessage(raw), &in); err != nil {
+			t.Fatalf("DecodeAgentReadArgs: %v", err)
+		}
+		if in.Turns != 1 || in.SessionID != "closed-agent" {
+			t.Fatalf("handler resolved %+v, want turns=1 session=closed-agent", in)
+		}
+		machine, sessionID, err := DecodeAgentReadTarget(json.RawMessage(raw))
+		if err != nil || machine != "box" || sessionID != "closed-agent" {
+			t.Fatalf("target = %q/%q err=%v, want box/closed-agent", machine, sessionID, err)
+		}
 	}
 }

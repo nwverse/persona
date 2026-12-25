@@ -25,22 +25,20 @@ func FoldIDAlias(args json.RawMessage, canonical, alias string) (json.RawMessage
 	if !hasAlias {
 		return args, nil
 	}
-	canonKey := ""
-	if _, ok := top[canonical]; ok {
-		canonKey = canonical
-	} else {
-		for k := range top {
-			if k != alias && strings.EqualFold(k, canonical) {
-				if canonKey == "" || k < canonKey {
-					canonKey = k
-				}
-			}
+	// Check every case-insensitive canonical spelling. Go map iteration is randomized, so selecting just one
+	// matching key could make conflict detection depend on iteration order and diverge between the gate and the
+	// handler when several variants disagree (#41816).
+	canonicalCount := 0
+	for key, value := range top {
+		if key == alias || !strings.EqualFold(key, canonical) {
+			continue
 		}
-	}
-	if canonKey != "" {
-		if !idValuesEqual(top[canonKey], aliasRaw) {
+		canonicalCount++
+		if !idValuesEqual(value, aliasRaw) {
 			return nil, fmt.Errorf("%q and %q must match when both are provided", canonical, alias)
 		}
+	}
+	if canonicalCount > 0 {
 		delete(top, alias)
 		return json.Marshal(top)
 	}

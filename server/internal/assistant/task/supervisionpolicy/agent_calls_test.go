@@ -310,6 +310,14 @@ func TestRapidAgentReadGateTargetMatchesHandler(t *testing.T) {
 			rt.Fatalf("gate target %q/%q != handler %q/%q for %s",
 				host.gotMachine, host.gotSession, handler.Machine, handler.SessionID, raw)
 		}
+		for range 8 {
+			repeat := &fakeAgentCallHost{found: false}
+			_ = agentCallFor("agent_read", raw, repeat)
+			if repeat.gotMachine != host.gotMachine || repeat.gotSession != host.gotSession {
+				rt.Fatalf("gate target nondeterministic for %s: %q/%q vs %q/%q",
+					raw, host.gotMachine, host.gotSession, repeat.gotMachine, repeat.gotSession)
+			}
+		}
 	})
 }
 
@@ -332,4 +340,40 @@ func TestRapidAgentSendGateTargetMatchesHandler(t *testing.T) {
 				host.gotMachine, host.gotSession, handler.Machine, handler.SessionID, raw)
 		}
 	})
+}
+
+// TestAgentCallCaseVariantConflictNeverAllowsExecution pins the non-deterministic FoldIDAlias finding (#41816).
+// The gate defers unresolvable targets to the tool's own validation, so the required invariant is cross-layer: the
+// execution decoder must reject every conflicting payload and the gate must never allow a payload that handler
+// accepts. Repeating the call proves neither layer can randomly resolve a case variant and bypass closed-task authz.
+func TestAgentCallCaseVariantConflictNeverAllowsExecution(t *testing.T) {
+	raw := json.RawMessage(`{"machine":"box","session_id":"closed-agent","Turns":1,"TURNS":2,"tail":1}`)
+	closedTask := AgentTask{id: "t1", open: false, hasSupervision: true, supervisor: "leader"}
+	firstRefusal := ""
+	for i := range 64 {
+		var handler agentReadHandlerArgs
+		handlerErr := reqbody.DecodeAgentReadArgs(raw, &handler)
+		host := &fakeAgentCallHost{found: true, target: AgentCallTarget{task: closedTask}}
+		refusal := AgentCallRefusal(context.Background(), host, AgentCall{
+			machine: "caller", session: "leader", name: "agent_read", assistant: true, args: raw,
+		})
+		if handlerErr == nil {
+			t.Fatalf("iteration %d: execution decoder accepted conflicting variants: %+v", i, handler)
+		}
+		if i == 0 {
+			firstRefusal = refusal
+		} else if refusal != firstRefusal {
+			t.Fatalf("iteration %d: gate decision diverged: %q vs %q", i, refusal, firstRefusal)
+		}
+		// The normalization conflict leaves no target to authorize, so the host must not be guessed at.
+		if host.gotMachine != "" || host.gotSession != "" {
+			t.Fatalf("iteration %d: host consulted with %q/%q for an unresolvable target",
+				i, host.gotMachine, host.gotSession)
+		}
+		if refusal != "" &&
+			!strings.Contains(refusal, "task this agent ran for has ended") &&
+			!strings.Contains(refusal, "another conversation now supervises") {
+			t.Fatalf("iteration %d: unexpected refusal %q", i, refusal)
+		}
+	}
 }
