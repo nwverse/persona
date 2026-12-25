@@ -116,6 +116,7 @@ func (f *fake) provider(secret string) *core.Provider {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	a.(*adapter).look = time.Millisecond
 	return coretest.Provider(a, nil)
 }
 
@@ -188,18 +189,30 @@ func TestEvictedIsPreempted(t *testing.T) {
 	}
 }
 
+func TestOutOfCredits(t *testing.T) {
+	for reason, want := range map[string]string{"ORGANIZATION_OUT_OF_FUNDS": "已停止：组织额度用完", "TEAMSPACE_OUT_OF_FUNDS": "已停止：额度用完", "OUT_OF_FUNDS": "已停止：额度用完"} {
+		f := newFake(t)
+		f.answer["/v1/projects/ts1/cloudspaces/st-1"] = strings.Replace(stopped, "AUTO_SLEEP", reason, 1)
+		if d := read(t, f.provider(testKey), "zh-Hans").StateDetail; !strings.HasPrefix(d, want+" · ") {
+			t.Errorf("%s: %q", reason, d)
+		}
+	}
+}
+
 func TestDetail(t *testing.T) {
 	f := newFake(t)
 	p := f.provider(testKey)
 	in := read(t, p, "en")
-	if want := "Went to sleep after being idle · Starts on saved machine cpu-4 (price not reported) · Balance reported: 11.5 · " +
-		"next free credits 2027-01-01 · storage used 6.2 GB, free up to 10.0 GB"; in.StateDetail != want {
+	if want := "Went to sleep after being idle · Without Persona Link in ~/.lightning_studio/on_start.sh, it may use credits and stay offline · " +
+		"Saved machine cpu-4, may start on the default one (price not reported) · Balance reported: 11.5 · " +
+		"next free credits 2027-01-01 · storage used 6.2 GB (10.0 GB free)"; in.StateDetail != want {
 		t.Errorf("stopped:\n got %q\nwant %q", in.StateDetail, want)
 	}
 	if in.DisplayName != "Dev box" || in.Spec == nil || in.Spec.Size != "cpu-4" || in.ConsoleURL != consoleURL {
 		t.Errorf("%+v", in)
 	}
-	if zh := read(t, p, "zh-Hans").StateDetail; !strings.HasPrefix(zh, "闲置后自动休眠 · 按保存的机型启动：cpu-4（价格未报告） · 报告的余额：11.5") {
+	if zh := read(t, p, "zh-Hans").StateDetail; zh != "闲置后自动休眠 · 没把 Persona Link 写进 ~/.lightning_studio/on_start.sh 时，开机可能花了额度却仍然离线 · "+
+		"保存的机型 cpu-4，实际可能用默认机型（价格未报告） · 报告的余额：11.5 · 下次赠送额度 2027-01-01 · 已用存储 6.2 GB（免费 10.0 GB）" {
 		t.Errorf("zh: %q", zh)
 	}
 
@@ -229,7 +242,7 @@ func TestDetail(t *testing.T) {
 		f.answer["/v1/memberships"] = `{"memberships":[{"projectId":"ts1","balance":{"units":"1"},"nextFreeCreditsGrant":"soon"}]}`
 		f.answer["/v1/projects/ts1/cloudspaces/st-1"] = `{"id":"st-1","stopDetail":"The disk was full."}`
 	})
-	if d := read(t, p, "en").StateDetail; d != "The disk was full. · Machine type and price not reported" {
+	if d := read(t, p, "en").StateDetail; d != "The disk was full. · Without Persona Link in ~/.lightning_studio/on_start.sh, it may use credits and stay offline · Machine type and price not reported" {
 		t.Errorf("sparse: %q", d)
 	}
 
@@ -400,7 +413,7 @@ func TestStart(t *testing.T) {
 	p := f.provider(testKey)
 	for range 2 { // the hub's second try with the same id must not start it twice
 		res, err := act(p, wire.CloudActionKindStart, "r1")
-		if err != nil || res.Status != wire.CloudActionStatusAccepted || !strings.Contains(res.Message, "cpu-4 (price not reported)") {
+		if err != nil || res.Status != wire.CloudActionStatusAccepted || !strings.Contains(res.Message, "Saved machine cpu-4, may start on the default one (price not reported)") {
 			t.Fatalf("%+v %v", res, err)
 		}
 		coretest.Valid(t, "cloud.action", res)
@@ -486,6 +499,60 @@ func TestStartRefused(t *testing.T) {
 		}
 		if n := f.count("POST /v1/projects/ts1/cloudspaces/st-1/start"); (n == 2) != c.again {
 			t.Errorf("%d %q: sent %d times", c.status, c.words, n)
+		}
+	}
+}
+
+// Lightning accepts a start and only then says that it cannot be: the reason is the action's answer, and shows in the
+// Studio's notes when it comes too late for that.
+func TestStartFailsAfterItWasAccepted(t *testing.T) {
+	const status = "/v1/projects/ts1/cloudspaces/st-1/codestatus"
+	for _, c := range []struct {
+		alert string
+		code  wire.CloudErrorCode
+		says  string
+	}{
+		{`{"severity":"SERVER_ALERT_SEVERITY_ERROR","message":"No machines of this type are free"}`, wire.CloudErrorCodeCapacity, "No machines of this type are free"},
+		{`{"message":"Insufficient credits"}`, wire.CloudErrorCodeRefused, "Insufficient credits"},
+		{`{"type":"IMAGE_PULL"}`, wire.CloudErrorCodeRefused, "IMAGE_PULL"},
+	} {
+		f := newFake(t)
+		looks := 0
+		f.hook = func(w http.ResponseWriter, r *http.Request) bool {
+			if r.URL.Path != status {
+				return false
+			}
+			switch looks++; looks {
+			case 1:
+				w.WriteHeader(http.StatusBadGateway) // one look that fails says nothing
+			case 2:
+				fmt.Fprint(w, `{"inUse":{"phase":"CLOUD_SPACE_INSTANCE_STATE_PENDING"}}`)
+			default:
+				fmt.Fprint(w, `{"requested":{"alerts":[`+c.alert+`]}}`)
+			}
+			return true
+		}
+		if _, err := act(f.provider(testKey), wire.CloudActionKindStart, "r1"); coretest.Code(err) != c.code || !strings.Contains(err.Error(), c.says) {
+			t.Errorf("%s: %v", c.alert, err)
+		}
+		if looks != 3 {
+			t.Errorf("%s: looked %d times", c.alert, looks)
+		}
+	}
+
+	// a start that nothing is said about, or that runs, is accepted
+	f := newFake(t)
+	f.answer[status] = `{"inUse":{"phase":"CLOUD_SPACE_INSTANCE_STATE_RUNNING"}}`
+	if res, err := act(f.provider(testKey), wire.CloudActionKindStart, "r1"); err != nil || res.Status != wire.CloudActionStatusAccepted || f.count("GET "+status) != 1 {
+		t.Errorf("%+v %v after %d looks", res, err, f.count("GET "+status))
+	}
+
+	for phase, state := range map[string]wire.CloudInstanceState{"": wire.CloudInstanceStateStopped, "PENDING": wire.CloudInstanceStateStarting} {
+		f.set(func() {
+			f.answer["/v1/projects/ts1/cloudspaces/st-1"] = `{"id":"st-1","codeStatus":{"inUse":{"phase":"` + phase + `"},"requested":{"alerts":[{"message":"No machines of this type are free"}]}}}`
+		})
+		if in := read(t, f.provider(testKey), "en"); in.State != state || !strings.HasPrefix(in.StateDetail, "Lightning reports: No machines of this type are free · ") {
+			t.Errorf("%q: %+v", phase, in)
 		}
 	}
 }

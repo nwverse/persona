@@ -333,7 +333,7 @@
     {
       "name": "lightning_api_key",
       "title": "Lightning AI service-account key",
-      "description": "A service-account key (lit_sa_…) that an administrator of a Lightning AI organization creates under Service accounts, with access to the teamspaces to manage. Whether a free or personal account can create one is not documented. Keys expire after 30 days to 1 year. For several accounts, one name=key per line.",
+      "description": "A service-account key (lit_sa_…) that an administrator of a Lightning AI organization creates under Service accounts, with the Member role in the teamspaces to manage. A free plan probably cannot use one: Lightning asks for a Pro, Teams or Enterprise organization where its own tools take such a key (https://lightning.ai/docs/platform/developers/reference/cli/code). Keys expire after 30 days to 1 year. For several accounts, one name=key per line.",
       "hint": "last4"
     },
     {

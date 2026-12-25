@@ -44,6 +44,11 @@ const (
 	readBudget  = 14 * time.Second
 	writeBudget = 28 * time.Second
 
+	// startWatch is how long an accepted start is watched for a failure that only shows afterwards (no machine free, no
+	// credits), and startLook how often: short, since the hub waits for this answer and follows the start itself.
+	startWatch = 6 * time.Second
+	startLook  = time.Second
+
 	// refreshMargin is how long before its end an access token is replaced (the SDK's own margin).
 	refreshMargin = 300 * time.Second
 	// keptTokens is how many of an account's last access tokens are still removed from answers.
@@ -69,6 +74,7 @@ type adapter struct {
 	client   *http.Client
 	now      func() time.Time
 	accounts []*account
+	look     time.Duration // startLook, shorter in tests
 }
 
 // account is one service-account key and the access token it was last exchanged for.
@@ -91,7 +97,7 @@ var (
 
 // New is the Lightning AI adapter for cfg.
 func New(cfg Config) (core.Adapter, error) {
-	a := &adapter{base: strings.TrimSpace(cfg.BaseURL), client: cfg.HTTP, now: cfg.Now}
+	a := &adapter{base: strings.TrimSpace(cfg.BaseURL), client: cfg.HTTP, now: cfg.Now, look: startLook}
 	if a.base == "" {
 		a.base = DefaultBaseURL
 	}
@@ -292,23 +298,36 @@ func vendorError(resp *core.Response) *core.Error {
 	if detail == "" {
 		msg = fmt.Sprintf("%s answered status %d", vendor, resp.Status)
 	}
-	lower := strings.ToLower(detail)
+	if resp.Status == http.StatusUnauthorized || resp.Status == http.StatusNotFound {
+		return core.StatusError(vendor, resp.Status, detail)
+	}
+	if e := byWords(msg); e != nil {
+		return e
+	}
+	switch resp.Status {
+	case http.StatusPaymentRequired:
+		return core.Refused("%s", msg)
+	case http.StatusForbidden: // the key works, its role in the teamspace does not allow this
+		return core.Refused("%s", msg)
+	case http.StatusPreconditionFailed:
+		return core.InvalidState("%s", msg)
+	}
+	return core.StatusError(vendor, resp.Status, detail)
+}
+
+// byWords is the failure Lightning's own words name, nil when they name none this knows.
+func byWords(msg string) *core.Error {
+	lower := strings.ToLower(msg)
 	has := func(words ...string) bool {
 		return slices.ContainsFunc(words, func(w string) bool { return strings.Contains(lower, w) })
 	}
 	switch {
-	case resp.Status == http.StatusUnauthorized || resp.Status == http.StatusNotFound:
-		return core.StatusError(vendor, resp.Status, detail)
 	case has("capacity", "no machines", "out of stock"):
 		return core.Capacity("%s", msg)
-	case resp.Status == http.StatusPaymentRequired || has("insufficient", "out of funds", "credits", "balance", "quota"):
+	case has("insufficient", "out of funds", "credits", "balance", "quota"):
 		return core.Refused("%s", msg)
-	case resp.Status == http.StatusForbidden: // the key works, its role in the teamspace does not allow this
-		return core.Refused("%s", msg)
-	case resp.Status == http.StatusPreconditionFailed:
-		return core.InvalidState("%s", msg)
 	}
-	return core.StatusError(vendor, resp.Status, detail)
+	return nil
 }
 
 // number is a JSON number, or one in a string (how protobuf's JSON writes 64-bit integers). Anything else is not set.
@@ -351,18 +370,41 @@ type studio struct {
 	CodeConfig  struct {
 		Compute compute `json:"computeConfig"`
 	} `json:"codeConfig"`
-	CodeStatus struct {
-		InUse struct {
-			Phase         string  `json:"phase"`
-			Compute       compute `json:"computeConfig"`
-			Free          bool    `json:"free"`
-			Price         number  `json:"price"`
-			Region        string  `json:"instanceRegion"`
-			PublicIP      string  `json:"publicIpAddress"`
-			PrivateIP     string  `json:"privateIpAddress"`
-			StatusMessage string  `json:"statusMessage"`
-		} `json:"inUse"`
-	} `json:"codeStatus"`
+	CodeStatus codeStatus `json:"codeStatus"`
+}
+
+// codeStatus is the machine in use and, in Requested, what became of the one last asked for.
+type codeStatus struct {
+	Requested struct {
+		Alerts []struct {
+			Message string `json:"message"`
+			Type    string `json:"type"`
+		} `json:"alerts"`
+	} `json:"requested"`
+	InUse struct {
+		Phase         string  `json:"phase"`
+		Compute       compute `json:"computeConfig"`
+		Free          bool    `json:"free"`
+		Price         number  `json:"price"`
+		Region        string  `json:"instanceRegion"`
+		PublicIP      string  `json:"publicIpAddress"`
+		PrivateIP     string  `json:"privateIpAddress"`
+		StatusMessage string  `json:"statusMessage"`
+	} `json:"inUse"`
+}
+
+// alert is what Lightning says went wrong with the machine last asked for ("" when nothing did). Its SDK takes any such
+// alert for a failed start.
+func (c *codeStatus) alert() string {
+	for _, a := range c.Requested.Alerts {
+		if s := clip(a.Message); s != "" {
+			return s
+		}
+		if s := clip(a.Type); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 const (
@@ -400,9 +442,14 @@ func (s *studio) machine() string {
 }
 
 func stopReason(loc string, s *studio) string {
+	if a := s.CodeStatus.alert(); a != "" {
+		return alertNote(loc, a)
+	}
 	switch strings.TrimPrefix(s.StopReason, reasonPrefix) {
 	case "AUTO_SLEEP":
 		return core.T(loc, "Went to sleep after being idle", "闲置后自动休眠")
+	case "ORGANIZATION_OUT_OF_FUNDS":
+		return core.T(loc, "Stopped: the organization is out of credits", "已停止：组织额度用完")
 	case "OUT_OF_FUNDS", "TEAMSPACE_OUT_OF_FUNDS":
 		return core.T(loc, "Stopped: out of credits", "已停止：额度用完")
 	case "FREE_COMPUTE_QUOTA":
@@ -425,10 +472,16 @@ func stopReason(loc string, s *studio) string {
 	return clip(s.StopDetail) // Lightning's own sentence for people
 }
 
+func alertNote(loc, alert string) string {
+	return core.T(loc, "Lightning reports: ", "Lightning 报告：") + alert
+}
+
 // clip is a vendor's sentence short enough to leave room for the other facts.
 func clip(s string) string { return core.OneLine(s, 120) }
 
-// machineNote names the machine and its price as Lightning reports it: the unit is not documented, so none is claimed.
+// machineNote names the machine and its price as Lightning reports it: the price's unit is not documented, so none is
+// claimed. A stopped Studio's machine is the saved one, which is not promised: Lightning's pages say that a Studio that
+// slept comes back on the teamspace's default machine.
 func machineNote(loc string, s *studio, state wire.CloudInstanceState) string {
 	name := s.machine()
 	if name == "" {
@@ -444,11 +497,12 @@ func machineNote(loc string, s *studio, state wire.CloudInstanceState) string {
 	case use.Price.set:
 		price = core.T(loc, "price reported: ", "报告的价格：") + use.Price.String()
 	}
-	label := core.T(loc, "Machine ", "机型 ")
+	label, caveat := core.T(loc, "Machine ", "机型 "), ""
 	if core.Offers(actions(state), wire.CloudActionKindStart) {
-		label = core.T(loc, "Starts on saved machine ", "按保存的机型启动：")
+		label = core.T(loc, "Saved machine ", "保存的机型 ")
+		caveat = core.T(loc, ", may start on the default one", "，实际可能用默认机型")
 	}
-	return label + core.OneLine(name, 60) + core.T(loc, " (", "（") + price + core.T(loc, ")", "）")
+	return label + core.OneLine(name, 60) + caveat + core.T(loc, " (", "（") + price + core.T(loc, ")", "）")
 }
 
 // creditNotes is what Lightning says of the teamspace's credits and storage; what it does not say is left out.
@@ -467,7 +521,7 @@ func creditNotes(loc string, m *membership) []string {
 		gb := func(n number) string { return strconv.FormatFloat(n.value/1e9, 'f', 1, 64) + " GB" }
 		used := core.T(loc, "storage used ", "已用存储 ") + gb(m.CurrentStorageBytes)
 		if m.FreeStorageBytes.set {
-			used += core.T(loc, ", free up to ", "，免费上限 ") + gb(m.FreeStorageBytes)
+			used += core.T(loc, " (", "（免费 ") + gb(m.FreeStorageBytes) + core.T(loc, " free)", "）")
 		}
 		out = append(out, used)
 	}
@@ -511,7 +565,10 @@ func (a *adapter) toInstance(loc, account, project string, s *studio, m *members
 	var notes []string
 	switch state {
 	case wire.CloudInstanceStateStopped, wire.CloudInstanceStatePreempted:
-		notes = append(notes, stopReason(loc, s))
+		// before the press, since a start that cannot reconnect may still cost credits
+		notes = append(notes, stopReason(loc, s), core.T(loc,
+			"Without Persona Link in ~/.lightning_studio/on_start.sh, it may use credits and stay offline",
+			"没把 Persona Link 写进 ~/.lightning_studio/on_start.sh 时，开机可能花了额度却仍然离线"))
 	case wire.CloudInstanceStateRunning:
 		in.Region = use.Region
 		in.PublicIps, in.PrivateIps = core.PlainIPs(use.PublicIP), core.PlainIPs(use.PrivateIP)
@@ -525,6 +582,9 @@ func (a *adapter) toInstance(loc, account, project string, s *studio, m *members
 		notes = append(notes, core.T(loc, "Lightning reports ", "Lightning 报告状态：")+
 			core.OneLine(strings.TrimPrefix(use.Phase, phasePrefix), 60), clip(use.StatusMessage))
 	default:
+		if a := s.CodeStatus.alert(); a != "" && state == wire.CloudInstanceStateStarting {
+			notes = append(notes, alertNote(loc, a))
+		}
 		notes = append(notes, clip(use.StatusMessage))
 	}
 	if state != wire.CloudInstanceStateTerminated {
@@ -794,8 +854,38 @@ func (a *adapter) start(ctx context.Context, act core.Action, acct *account, pro
 	if err := a.call(ctx, acct, http.MethodPost, studiosPath(project)+"/"+url.PathEscape(s.ID)+"/start", nil, body, nil); err != nil {
 		return wire.CloudActionResult{}, err
 	}
+	if alert := a.watchStart(ctx, acct, project, s.ID); alert != "" {
+		msg := vendor + ": " + alert
+		if e := byWords(msg); e != nil {
+			return wire.CloudActionResult{}, e
+		}
+		return wire.CloudActionResult{}, core.Refused("%s", msg)
+	}
 	return wire.CloudActionResult{Status: wire.CloudActionStatusAccepted, Message: core.T(act.Locale,
 		"Asked Lightning AI to start the Studio. ", "已请 Lightning AI 启动 Studio。") + machineNote(act.Locale, s, state)}, nil
+}
+
+// watchStart is what Lightning says went wrong right after it accepted a start, "" when nothing did while it was
+// watched or the machine runs. A look that fails says nothing about the start.
+func (a *adapter) watchStart(ctx context.Context, acct *account, project, id string) string {
+	for range int(startWatch / startLook) {
+		select {
+		case <-ctx.Done():
+			return ""
+		case <-time.After(a.look):
+		}
+		var now codeStatus
+		if err := a.call(ctx, acct, http.MethodGet, studiosPath(project)+"/"+url.PathEscape(id)+"/codestatus", nil, nil, &now); err != nil {
+			continue
+		}
+		if alert := now.alert(); alert != "" {
+			return alert
+		}
+		if strings.TrimPrefix(now.InUse.Phase, phasePrefix) == "RUNNING" {
+			return ""
+		}
+	}
+	return ""
 }
 
 func (a *adapter) stop(ctx context.Context, act core.Action, acct *account, project string, s *studio) (wire.CloudActionResult, error) {
