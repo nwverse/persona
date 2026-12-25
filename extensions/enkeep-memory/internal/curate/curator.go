@@ -1010,17 +1010,21 @@ func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.K
 		// A document, meeting, or event: render its summary/recent plus structured meta.json fields
 		// (title, at, where, url, projects, signals, note, content) so single-file KB items with empty
 		// d.Summary/d.Recent are never silently dropped.
-		rendered, own := renderMetaEntity(d, c.loc())
+		rendered, own, ghost := renderMetaEntity(d, c.loc())
 		// A document the user wrote: its own body lines are the user's words (norm.Me, so voice.Role is RoleUser and
-		// speaker.Resolve gives WhoSelf). Quoted passages, forwarded messages, chat excerpts and the hub's summary
-		// lines stay unattributed; every other document's lines have no speaker, as before.
+		// speaker.Resolve gives WhoSelf); agent-drafted lines (whole-document or paragraph level) are marked
+		// voice.Ghost. Quoted passages, forwarded messages, chat excerpts and the hub's summary lines stay
+		// unattributed; every other document's lines have no speaker, as before.
 		authored := kind == "docs" && triage.IsAuthoredDoc(u.Meta.Signals)
 		for i, l := range rendered {
 			line := norm.Line{N: i + 1, Body: l}
-			if authored && own[i] {
-				// An agent's draft that the user kept in the document (voice.Relabel: a trace of its tool, a pasted
-				// write-up, a relay of the user) is not the user's own words.
-				line.Speaker = voice.Relabel(norm.Line{Speaker: norm.Me, Body: strings.TrimPrefix(l, "正文：")}).Speaker
+			if authored {
+				switch {
+				case ghost[i]:
+					line.Speaker = voice.Ghost
+				case own[i]:
+					line.Speaker = norm.Me
+				}
 			}
 			u.Lines = append(u.Lines, line)
 		}
@@ -2164,14 +2168,14 @@ func decodeRecapPoints(raw json.RawMessage) []recapPointLine {
 // extractMetaEntityLines renders docs, meetings, and events from d.Summary/d.Recent and/or d.Meta JSON fields
 // (title, at, where, url, projects, signals, note, content) with a 12,000-rune safety cap.
 func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
-	lines, _ := renderMetaEntity(d, loc)
+	lines, _, _ := renderMetaEntity(d, loc)
 	return lines
 }
 
-// renderMetaEntity is extractMetaEntityLines, also saying for each rendered line whether it is the author's own
-// body text: a body line (the content field's) that no quote, forwarded message or chat excerpt of the raw body
-// covers (speaker.OwnBodyLines). Hub summary lines, titles, notes and the other metadata lines are never own text.
-func renderMetaEntity(d wire.KBDetail, loc *time.Location) ([]string, []bool) {
+// renderMetaEntity is extractMetaEntityLines, also classifying each rendered line as the author's own body text
+// (own[i]) or agent-drafted text (ghost[i]) from the raw body via speaker.ClassifyBodyLines. Hub summary lines,
+// titles, notes and the other metadata lines are never own or ghost text.
+func renderMetaEntity(d wire.KBDetail, loc *time.Location) ([]string, []bool, []bool) {
 	var m struct {
 		Title    string   `json:"title"`
 		Name     string   `json:"name"`
@@ -2187,17 +2191,20 @@ func renderMetaEntity(d wire.KBDetail, loc *time.Location) ([]string, []bool) {
 
 	var lines []string
 	bodyAt := -1 // where the body lines start in lines
-	finish := func() ([]string, []bool) {
+	finish := func() ([]string, []bool, []bool) {
 		lines = clipRenderedLines(lines, maxMetaEntityRunes)
 		own := make([]bool, len(lines))
+		ghost := make([]bool, len(lines))
 		if bodyAt >= 0 {
-			for i, isOwn := range speaker.OwnBodyLines(m.Content) {
+			bodyOwn, bodyGhost := speaker.ClassifyBodyLines(m.Content)
+			for i := range bodyOwn {
 				if bodyAt+i < len(own) {
-					own[bodyAt+i] = isOwn
+					own[bodyAt+i] = bodyOwn[i]
+					ghost[bodyAt+i] = bodyGhost[i]
 				}
 			}
 		}
-		return lines, own
+		return lines, own, ghost
 	}
 	hasBase := strings.TrimSpace(d.Summary) != "" || strings.TrimSpace(d.Recent) != ""
 	if hasBase {

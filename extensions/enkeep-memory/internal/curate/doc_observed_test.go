@@ -449,17 +449,89 @@ func decideUnit(u Unit) triage.Decision {
 	return triage.Decide(triage.Chat{Entity: u.Entity, Meta: u.Meta, Lines: u.Lines, Who: u.Who}, Defaults().triage())
 }
 
-// A line of the document that carries an agent's trace is not the user's words, though the user kept it in the
-// document; the lines around it still are.
-func TestAuthoredDocAgentDraftedLineIsNotTheUsers(t *testing.T) {
-	u := authoredContentUnit(t, "My own note on the trellis spacing.\n\nDrafted outline of the plan.\n🤖 Generated with [Claude Code](https://claude.com/claude-code)")
-	own := lineWith(t, u, "My own note")
-	if u.Who[own.N] != entry.WhoSelf {
-		t.Errorf("the user's line: who %q", u.Who[own.N])
+// A multi-line drafted document ending with an agent footer is ghostwritten as a whole: none of its body lines are
+// attributed to the user, and it is not raised to TierOwn or the authored base score.
+func TestAuthoredDocMultiLineDraftWithFooterIsWholeGhost(t *testing.T) {
+	body := strings.Join([]string{
+		"Drafted overview of the trellis spacing.",
+		"Drafted watering schedule for summer.",
+		"",
+		"Drafted closing checklist.",
+		"🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+	}, "\n")
+	u := authoredContentUnit(t, body)
+	for _, sub := range []string{"Drafted overview", "Drafted watering", "Drafted closing", "Generated with"} {
+		l := lineWith(t, u, sub)
+		if l.Speaker != voice.Ghost || u.Who[l.N] != "" || voice.Role(l, "") == voice.RoleUser {
+			t.Errorf("%q was taken for the user's: speaker %q who %q", sub, l.Speaker, u.Who[l.N])
+		}
 	}
-	ghost := lineWith(t, u, "Generated with")
-	if ghost.Speaker != voice.Ghost || u.Who[ghost.N] != "" || voice.Role(ghost, "") == voice.RoleUser {
-		t.Errorf("an agent's line was taken for the user's: speaker %q who %q", ghost.Speaker, u.Who[ghost.N])
+	if d := decideUnit(u); d.Tier == triage.TierOwn || d.Score == triage.AuthoredDocScore || d.Score == triage.AuthoredLongDocScore {
+		t.Errorf("whole-ghost doc raised: tier %q score %v", d.Tier, d.Score)
+	}
+}
+
+// Discussing AI generation in the middle of a user-written document, or quoting one middle paragraph with a trace in a
+// longer document, does not disqualify the user's surrounding prose.
+func TestAuthoredDocMiddleAIGenerationMentionKeepsOwnBody(t *testing.T) {
+	u := authoredContentUnit(t, "My opening note on the trellis spacing.\n\nWe evaluated AI-generated outlines and kept our handwritten guide.\n\nMy closing recommendation.")
+	for _, sub := range []string{"My opening note", "AI-generated outlines", "My closing recommendation"} {
+		if l := lineWith(t, u, sub); u.Who[l.N] != entry.WhoSelf {
+			t.Errorf("%q: who %q, want self", sub, u.Who[l.N])
+		}
+	}
+	if d := decideUnit(u); d.Tier != triage.TierOwn {
+		t.Errorf("tier = %q, want %q", d.Tier, triage.TierOwn)
+	}
+
+	longWithMiddleTrace := strings.Join([]string{
+		"Opening line 1 of my guide.",
+		"Opening line 2 of my guide.",
+		"Opening line 3 of my guide.",
+		"Opening line 4 of my guide.",
+		"Opening line 5 of my guide.",
+		"",
+		"Sample block pasted mid-doc.",
+		"Drafted by Claude for comparison.",
+		"",
+		"Closing line 1 of my guide.",
+		"Closing line 2 of my guide.",
+		"Closing line 3 of my guide.",
+		"Closing line 4 of my guide.",
+		"Closing line 5 of my guide.",
+	}, "\n")
+	u2 := authoredContentUnit(t, longWithMiddleTrace)
+	if l := lineWith(t, u2, "Opening line 1"); u2.Who[l.N] != entry.WhoSelf {
+		t.Errorf("opening line lost self attribution: who %q", u2.Who[l.N])
+	}
+	if l := lineWith(t, u2, "Closing line 5"); u2.Who[l.N] != entry.WhoSelf {
+		t.Errorf("closing line lost self attribution: who %q", u2.Who[l.N])
+	}
+	for _, sub := range []string{"Sample block pasted", "Drafted by Claude"} {
+		if l := lineWith(t, u2, sub); l.Speaker != voice.Ghost || u2.Who[l.N] != "" {
+			t.Errorf("middle trace line %q: speaker %q who %q, want ghost/empty", sub, l.Speaker, u2.Who[l.N])
+		}
+	}
+	if d := decideUnit(u2); d.Tier != triage.TierOwn {
+		t.Errorf("long doc with middle trace tier = %q, want %q", d.Tier, triage.TierOwn)
+	}
+}
+
+// A long user-authored document with numbered lists and headings stays attributed to the user and gets the long base score.
+func TestAuthoredDocLongNumberedListStaysOwn(t *testing.T) {
+	var parts []string
+	parts = append(parts, "# Seasonal Greenhouse Checklist")
+	for i := 1; i <= 16; i++ {
+		parts = append(parts, fmt.Sprintf("%d. Inspect irrigation line %d, verify soil moisture readings, and record temperature logs.", i, i))
+	}
+	u := authoredContentUnit(t, strings.Join(parts, "\n"))
+	for _, sub := range []string{"Seasonal Greenhouse Checklist", "Inspect irrigation line 1,", "Inspect irrigation line 16,"} {
+		if l := lineWith(t, u, sub); u.Who[l.N] != entry.WhoSelf || l.Speaker != norm.Me {
+			t.Errorf("%q: speaker %q who %q, want me/self", sub, l.Speaker, u.Who[l.N])
+		}
+	}
+	if d := decideUnit(u); d.Tier != triage.TierOwn || d.Score != triage.AuthoredLongDocScore {
+		t.Errorf("long numbered list doc: tier %q score %v, want %q / %d", d.Tier, d.Score, triage.TierOwn, triage.AuthoredLongDocScore)
 	}
 }
 
@@ -475,11 +547,11 @@ func TestAuthoredDocWithOnlyAgentLinesIsNotRaised(t *testing.T) {
 
 // A reply lead-in, the unmarked reply under it and a fenced paste are not the author's; the author's own line is.
 func TestAuthoredDocReplyAndFencedPasteAreNotTheUsers(t *testing.T) {
-	u := authoredContentUnit(t, "Intro line about the trellis.\n```\nfenced paste line\n```\nOn Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\nUnmarked reply text.")
+	u := authoredContentUnit(t, "Intro line about the trellis.\n```\nfenced paste line\n```\nOn Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\n- First reply bullet.\nUnmarked reply text.")
 	if l := lineWith(t, u, "Intro line"); u.Who[l.N] != entry.WhoSelf {
 		t.Errorf("the author's line: who %q", u.Who[l.N])
 	}
-	for _, sub := range []string{"fenced paste line", "wrote:", "Unmarked reply text"} {
+	for _, sub := range []string{"fenced paste line", "wrote:", "First reply bullet", "Unmarked reply text"} {
 		if l := lineWith(t, u, sub); l.Speaker != "" || u.Who[l.N] != "" {
 			t.Errorf("%q was taken for the user's: speaker %q who %q", sub, l.Speaker, u.Who[l.N])
 		}

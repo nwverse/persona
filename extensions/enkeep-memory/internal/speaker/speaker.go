@@ -303,10 +303,18 @@ func (idx nameIndex) find(speaker string) []string {
 
 var mailAddr = regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)
 
+// forwardMarkerPattern matches forwarded or original message separators in English and Chinese (with optional
+// leading/trailing dashes, underscores, or equals). Shared by mail quoteStart and document body attribution
+// (docbody.go) so both recognize the same boundary.
+const forwardMarkerPattern = `(?:(?:-{2,}|_{2,}|={2,})\s*(?:forwarded message|original message|转发的邮件|原始邮件|转发消息)(?:\s*(?:-{2,}|_{2,}|={2,}))?|` +
+	`(?:begin forwarded message|forwarded from)\b|` +
+	`(?:forwarded message|original message|转发的邮件|原始邮件|转发消息)\s*[:：]?$|` +
+	`转发\s*[:：])`
+
 // Mail: where the sender's own words end. A forwarded message, a quoted older mail ("> …", "On … wrote:",
 // "-----Original Message-----", "发件人：…") is by whoever wrote it, not by the outer sender.
-var quoteStart = regexp.MustCompile(`(?im)^\s*(>|-{2,}\s*(forwarded message|original message|转发的邮件|原始邮件)\s*-{2,}|` +
-	`begin forwarded message:|on .{4,120} wrote:|在 .{4,120}写道[：:]|(from|发件人)\s*[:：].{1,200}$)`)
+var quoteStart = regexp.MustCompile(`(?im)^\s*(>|` + forwardMarkerPattern + `|` +
+	`on .{4,120} wrote:|在 .{4,120}写道[：:]|(from|发件人)\s*[:：].{1,200}$)`)
 
 // OwnText is the part of a message body the sender wrote: everything before the first quoted or forwarded part.
 func OwnText(body string) string {

@@ -216,6 +216,20 @@ func Automated(speaker string) bool { return speaker != norm.Me && automated.Mat
 // "以下是整理好的…"): text the user forwards or pastes with them in it is the assistant's, not the user's.
 var pasteFraming = regexp.MustCompile(`可以直接(转|发)给|下面这份|以下是(我)?(帮你|为你)?(整理|回复|草稿|改写|润色|生成)|文中的[“"]?我[”"]?是你|（?(由 ?)?AI ?(整理|生成|撰写)）`)
 
+// docPassOnFraming are English opening handoff phrases an assistant writes when delivering a draft for the user to
+// copy or forward. Unlike Pasted, DraftFraming never uses document length or Markdown list/heading structure.
+var docPassOnFraming = regexp.MustCompile(`(?i)` +
+	`^(?:here(?:'s| is) (?:the |a )?(?:draft|summary|outline|write-?up|version|note|document|reply|message)\b|` +
+	`below is (?:the |a )?(?:draft|summary|outline|write-?up|version|note|document|reply|message)\b|` +
+	`(?:i(?:'ve| have) )?(?:drafted|prepared|organized|summarized|written) (?:this|the following) for you\b)|` +
+	`\b(?:you can|ready to) (?:send|share|forward|copy|paste) (?:this|it) (?:directly )?to\b`)
+
+// DraftFraming says whether text carries assistant handoff framing ("以下是帮你整理的…", "Here is the draft …").
+// It never treats length or Markdown lists/headings as ghostwriting.
+func DraftFraming(body string) bool {
+	return pasteFraming.MatchString(body) || docPassOnFraming.MatchString(body)
+}
+
 // sectioned are the lines that make a text a structured write-up: Markdown headings and lists, 【…】 headings, "一、"
 // sections, **bold** spans.
 var sectioned = regexp.MustCompile(`(?m)^\s*(#{1,6} |[-*+] |\d+[.、] |【[^】\n]{1,24}】|[一二三四五六七八九十]+、)|\*\*[^*\n]+\*\*`)
