@@ -793,6 +793,45 @@ test('a direct message that was refused and written again counts once', async t 
   assert.deepEqual(await q.reconcile(SESSION, [...steps, recorded(12)], () => false), [])
 })
 
+test('a lost message is not confirmed by the same words that went out before a restart', async t => {
+  for (const [what, before] of [
+    ['directly', ({ q }) => q.sentDirectly(SESSION, 'Go\u200b on', [])],
+    ['from the queue, and were then taken off the list', ({ q, queue }) => q.replace(SESSION, [queue('withdrawn', 1, 10)], [])],
+  ]) {
+    for (const both of [false, true]) {
+      const { q, restarted, recorded, pass, ...rest } = lostMessage(t)
+      const waiting = { text: 'Go on', images: [], clientMsgId: 'waiting' }
+      q.replace(SESSION, [], [waiting])
+      before({ q, ...rest })
+      pass(200)
+      const next = restarted()
+      next.dispatch(SESSION, next.restore(SESSION)[0], 2, 10)
+      const steps = [recorded(11), ...(both ? [recorded(12)] : [])]
+      assert.deepEqual(await next.reconcile(SESSION, steps, () => false), both ? [] : undefined, what)
+      assert.equal(next.lookup(SESSION, 'waiting'), both ? 'confirmed' : 'uncertain', what)
+      if (both) assert.equal(next.clientMsgId(SESSION, 12, 'Go on', 2, steps[1].created_at), 'waiting', what)
+      t.mock.timers.reset()
+    }
+  }
+})
+
+test('a step that confirmed one message confirms no later one with the same words, whatever its place', async t => {
+  for (const [what, id, shift] of [['a relay', { onceId: 'relay' }, 0], ['a message at another place now', { clientMsgId: 'first' }, 1]]) {
+    const { q, restarted, recorded } = lostMessage(t)
+    const first = { text: 'Go on', images: [], ...id }, steps = [recorded(11)]
+    q.replace(SESSION, [], [first])
+    q.dispatch(SESSION, first, 1, 10)
+    assert.deepEqual(await q.reconcile(SESSION, steps, () => false), [], what)
+    const next = restarted(), later = { text: 'Go on', images: [], clientMsgId: 'later' }
+    next.replace(SESSION, [], [later])
+    next.dispatch(SESSION, later, 2, 11)
+    const moved = [...Array(shift).fill(recorded(9, 'Earlier')), ...steps]
+    assert.equal(await next.reconcile(SESSION, moved, () => false), undefined, what)
+    assert.equal(next.lookup(SESSION, 'later'), 'uncertain', what)
+    t.mock.timers.reset()
+  }
+})
+
 test('two direct messages at the same moment do not confirm a lost one with the same words', async t => {
   const { q, queue, recorded } = lostMessage(t)
   queue('lost', 1, 10)

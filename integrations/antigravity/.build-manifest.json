@@ -125,9 +125,9 @@
       "outSha256": "8c3cfc8a64cbe146595dd432535146754853526b80925e918ba82aaecec32390"
     },
     "src/queued-inputs.ts": {
-      "srcSha256": "d7f1606fea6f0f4789e2b050cf8db6065383ce69e21686e1bacd051d0e3b3c03",
+      "srcSha256": "4e10b03ed2dc3e7a1505a992057fc0e87bd17b40ef7699555b1dd7043d84a381",
       "out": "lib/queued-inputs.js",
-      "outSha256": "939a335d2683e9386336c4b17ca086b22c0d68a06d8835013bd8b6b2bcae96f0"
+      "outSha256": "19021d24d5635dc2927bd78ee6e2943d3e961121120d2a86903f169453a58251"
     },
     "src/remote-agent.ts": {
       "srcSha256": "bc71637543862ca74f3f32d7e8a25c9c7fccd11f2469d351b545ce3000df9de9",

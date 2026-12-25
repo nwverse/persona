@@ -394,7 +394,7 @@ function sendsNear(input: QueuedInput, state: State): Sent[] {
 /** The steps that record written inputs, by content and time. A place in the transcript can shift, and Antigravity can
  *  use a step number again, so neither keeps an input unconfirmed. Sends of the same words within a minute take one step
  *  each, in order. When there are more or fewer steps than sends, nobody can say which is which: no claim. */
-function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: NativeStep, ordinal: number) => boolean) {
+function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: NativeStep) => boolean) {
   const claims = new Map<NativeStep, QueuedInput>(), contested = new Set<NativeStep>();
   const open = state.inputs.flatMap(input => {
     if (!input.dispatch || !seenText(input.text) && !input.images.length || (input.dispatch.others?.length ?? 0) >= MAX_OTHERS) return [];
@@ -402,13 +402,11 @@ function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: Na
   });
   if (!open.length) return claims;
   const from = Math.min(...open.map(({ sends }) => sends[0]!.at)), until = Math.max(...open.map(({ sends }) => sends.at(-1)!.at)) + CLAIM_WINDOW_MS;
-  const dated: { step: NativeStep; ordinal: number; created: number }[] = [];
-  let ordinal = 0;
+  const dated: { step: NativeStep; created: number }[] = [];
   for (const step of steps) {
     if (!explicitInput(step)) continue;
-    ordinal++;
     const created = Date.parse(step.created_at!);
-    if (atOrAfter(created, from) && created <= until) dated.push({ step, ordinal, created });
+    if (atOrAfter(created, from) && created <= until) dated.push({ step, created });
   }
   const records = (send: Sent, created: number) => atOrAfter(created, send.at) && created <= send.at + CLAIM_WINDOW_MS;
   for (const { input, sends } of open) {
@@ -417,8 +415,8 @@ function claimSteps(state: State, steps: readonly NativeStep[], owned: (step: Na
       step.status === "DONE" && Number.isSafeInteger(step.step_index) && !isTruncatedStep(step) && seenText(step.content) === text &&
       (!images || mediaImages(step).length === images));
     if (found.length !== sends.length || !found.every(({ created }, i) => records(sends[i]!, created))) continue;
-    const { step, ordinal } = found[sends.findIndex(send => send.input)]!;
-    if (mediaImages(step).length !== images || owned(step, ordinal)) continue;
+    const { step } = found[sends.findIndex(send => send.input)]!;
+    if (mediaImages(step).length !== images || owned(step)) continue;
     if (claims.has(step)) contested.add(step);
     claims.set(step, input);
   }
@@ -588,18 +586,31 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       const known = to.dispatch!.others ?? [];
       if (others.length && known.length < MAX_OTHERS) markers.set(to, { ...to.dispatch!, others: [...known, ...others].slice(0, MAX_OTHERS) });
     };
-    for (const other of journal.state(rawId)?.inputs ?? []) {
-      if (other !== input && other.dispatch && wordsOf(other.text, other.images) === words) add(other, [{ at, images: images.length }]);
+    const state = journal.state(rawId), mark = `sent ${digest(words)} `;
+    let waits = false;
+    for (const other of state?.inputs ?? []) {
+      if (other === input || wordsOf(other.text, other.images) !== words) continue;
+      if (other.dispatch) add(other, [{ at, images: images.length }]);
+      else waits = true;
     }
     const recent = (sent: { at: number }) => at - sent.at <= CLAIM_WINDOW_MS + 1_000;
     lately = lately.filter(sent => recent(sent) || sent.running());
     if (input?.dispatch) {
-      add(input, lately.filter(sent => sent.rawId === rawId && sent.words === words)
-        .map(sent => ({ at: sent.at, images: sent.images, ...(recent(sent) ? {} : { open: true as const }) })));
+      const same: OtherSend[] = lately.filter(sent => sent.rawId === rawId && sent.words === words)
+        .map(sent => ({ at: sent.at, images: sent.images, ...(recent(sent) ? {} : { open: true as const }) }));
+      for (const { onceId } of state!.receipts) {
+        const sent = onceId?.split(mark)[1]?.split(" ").map(Number) as [number, number] | undefined;
+        if (sent && !same.some(({ at }) => at === sent[0])) same.push({ at: sent[0], images: sent[1] });
+      }
+      add(input, same);
     }
     lately.push({ rawId, words, at, images: images.length, by, running });
     // It holds in memory also when the write fails, and must not hold back the message that goes out.
-    if (markers.size) try { journal.remark(rawId, markers); } catch {}
+    try {
+      if (markers.size) journal.remark(rawId, markers);
+      // The same words still wait to go out, maybe after a restart that forgets this send: a receipt keeps it.
+      if (waits) journal.replace(rawId, [{ text: "", images: [], onceId: `${mark}${at} ${images.length}` }], []);
+    } catch {}
   }
   const verifiedMedia = new WeakMap<NativeStep, VerifiedMediaEntry>();
   const verifiedMediaByKey = new Map<string, string[] | null>();
@@ -1334,9 +1345,10 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
 
     const confirmed = new Map<QueuedInput, Echo>();
     const amended = new Map<string, Echo>();
-    const owned = (step: NativeStep, at: number) => {
-      const echo = receiptsByOrd.get(at)?.echo;
-      return !!echo && hasEchoDigest(echo, echoDigest(step.native_step_index ?? step.step_index, cleanUserText(step.content), step.created_at));
+    // The step already confirmed a message, wherever it stood then, and also one without a client ID.
+    const owned = (step: NativeStep) => {
+      const echo = echoDigest(step.native_step_index ?? step.step_index, cleanUserText(step.content), step.created_at);
+      return state.receipts.some(receipt => hasEchoDigest(receipt.echo, echo));
     };
     const claims = claimSteps(state, steps, owned), claimed = new Set(claims.values());
     for (const step of steps) {
@@ -1351,7 +1363,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
 
       const claim = claims.get(step), at = byOrdinal.get(ordinal), placed = at && !claimed.has(at) ? at : undefined;
       const input = step.client_msg_id ? byId.get(step.client_msg_id) : claim ??
-        (placed && !owned(step, ordinal) && ownPlace(placed, step, state, steps) ? placed : undefined);
+        (placed && !owned(step) && ownPlace(placed, step, state, steps) ? placed : undefined);
       // The step in its place records another message.
       if (!input && placed && !step.client_msg_id && !confirmed.has(placed)) observed.set(placed, { step, reason: "mismatch" });
       current = undefined;
