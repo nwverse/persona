@@ -8,7 +8,8 @@ import LoomCore
 /// sessions folded under a parent that is listed (web/src/lib/sessions.ts `listedAgents`, folded-rows.ts `foldRows`);
 /// a parent is counted once, in its folded state. A row's state is `activityOf` (web/src/lib/format.ts): the hub's
 /// `view` when it sends one, else the raw `state`. A Needs-you row the hub does not count (`view.counted == false`)
-/// is left out too.
+/// is left out too. A row the hub hides from the Agents list (`hidden_in_agents`, #40686) is left out; the web island
+/// skips every assistant conversation, one moved to Agents (`listed_in_agents`) included, and so does this.
 public enum IslandSessions {
     /// The most rows the island lists (ISLAND_ROWS on the web).
     public static let maxRows = 5
@@ -18,6 +19,7 @@ public enum IslandSessions {
         public var working = 0
         public var unread = 0
         /// Up to `limit` rows (the island's `maxRows` by default): Needs you, then Working, then Unread, each newest-entered first.
+        /// Each row's `state` is the one it is counted under, not the hub's raw `state`.
         public var rows: [Value] = []
     }
 
@@ -33,7 +35,7 @@ public enum IslandSessions {
         for r in all {
             // A child is never a row of its own (the hub's `view.counted` is the one exception: a counted request stays).
             if !counted(r), r["is_subagent"]?.isTruthy == true || foldedIn(r, listed) { continue }
-            if r["assistant"]?.isTruthy == true || r["archived"]?.isTruthy == true { continue }
+            if r["assistant"]?.isTruthy == true || r["archived"]?.isTruthy == true || r["hidden_in_agents"]?.isTruthy == true { continue }
             let state = foldedActivity(r)
             guard rank[state] != nil else { continue }
             // the hub's view says whether a Needs-you row counts (a muted agent or a held card does not); no view: it counts
@@ -54,7 +56,11 @@ public enum IslandSessions {
                 return ra != rb ? ra < rb : since(a.row) > since(b.row)
             }
             .prefix(limit)
-            .map { .record($0.row) }
+            .map { agent in
+                var row = agent.row
+                row["state"] = .string(agent.state)
+                return .record(row)
+            }
         return out
     }
 

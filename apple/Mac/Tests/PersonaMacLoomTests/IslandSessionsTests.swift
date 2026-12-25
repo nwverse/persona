@@ -12,6 +12,10 @@ final class IslandSessionsTests: XCTestCase {
         rows.compactMap { if case let .record(r) = $0 { return r["session_id"]?.asString } else { return nil } }
     }
 
+    private func states(_ rows: [Value]) -> [String] {
+        rows.compactMap { if case let .record(r) = $0 { return r["state"]?.asString } else { return nil } }
+    }
+
     func testUnreadOnlyListsRows() throws {
         let p = IslandSessions.project(try sessions(#"""
         [{"machine_id":"m","session_id":"a","state":"unread","state_since":"2026-12-13T10:00:00Z"},
@@ -33,6 +37,18 @@ final class IslandSessionsTests: XCTestCase {
         XCTAssertEqual(ids(p.rows), ["agent"])
     }
 
+    func testASessionHiddenFromAgentsIsNotCountedAndNeitherIsAChatMovedThere() throws {
+        let p = IslandSessions.project(try sessions(#"""
+        [{"machine_id":"m","session_id":"agent","state":"unread"},
+         {"machine_id":"m","session_id":"dispatched","state":"working","hidden_in_agents":true},
+         {"machine_id":"m","session_id":"asks","state":"idle","hidden_in_agents":true,"view":{"phase":"needs_you","counted":true}},
+         {"machine_id":"m","session_id":"child","state":"working","folded_under":"dispatched"},
+         {"machine_id":"m","session_id":"moved","state":"needs_you","assistant":true,"listed_in_agents":true}]
+        """#))
+        XCTAssertEqual([p.needsYou, p.working, p.unread], [0, 0, 1])
+        XCTAssertEqual(ids(p.rows), ["agent"], "as the web island: no hidden session or its child, no assistant conversation")
+    }
+
     func testChildrenFoldUnderTheirParent() throws {
         let p = IslandSessions.project(try sessions(#"""
         [{"machine_id":"m","session_id":"parent","state":"idle","children":{"working":2}},
@@ -44,6 +60,7 @@ final class IslandSessionsTests: XCTestCase {
         """#))
         XCTAssertEqual([p.needsYou, p.working, p.unread], [0, 1, 1], "the parent counts once, as working; an orphan stays a row")
         XCTAssertEqual(ids(p.rows), ["parent", "orphan"])
+        XCTAssertEqual(states(p.rows), ["working", "unread"], "the parent's row says working, as it is counted")
     }
 
     func testAViewDecidesTheStateAndWhetherNeedsYouCounts() throws {
@@ -58,6 +75,7 @@ final class IslandSessionsTests: XCTestCase {
         """#))
         XCTAssertEqual([p.needsYou, p.working, p.unread], [1, 1, 2])
         XCTAssertEqual(ids(p.rows), ["ask", "run", "new", "asks"], "needs you, working, then unread newest first")
+        XCTAssertEqual(states(p.rows), ["needs_you", "working", "unread", "unread"], "a row carries the state it is counted under")
     }
 
 
