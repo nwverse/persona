@@ -1,8 +1,5 @@
 # Lark's role in Persona
 
-> **Since 2026-11-04 (#1520, plugin step 3c)**: the entire Lark-gateway path (app `/api/v1/lark/…`, Inbox / knowledge source, Moments, assistant ol gate / credentials, `/agent`, personal Agent) moved out of open-source repository into Lark extension (`docs/extensions/extensions.md`, `docs/plans/plan-extensions.md` “Step 3”).
-> Extension preserves behavior below; referenced `hub/lark*.go` / `internal/lark` sources removed. Open-source keeps official `lark-cli`, Lark bot, Lark mail.
-
 **Persona is not a second Lark.** It gathers life / work information for AI processing; Lark is one source.
 (User correction 2026-10-27: previous Lark-like Workbench—search, cloud docs, calendar, meetings, Minutes, tasks, approvals, OKR, contacts, Moments feed, mail, favorites, topics, chat info, Today—entirely deleted.) Do not restore those pages.
 
@@ -17,6 +14,14 @@ For a visibility check, add `MOCK_LARK_UNREAD_PAGE_DELAY=0.5` to the long generi
 **Android Messages (#511)**: Settings › Connectors › Lark has the same off-by-default **Show messages on home** choice, stored on this device under `integrations.lark.enabled`. While on and native Lark chats are available, Messages is an optional place in the shared Assistant sidebar; a real pairing's initial null repository is loading and preserves restored routes until DI publishes it, while demo mode has no repository and hides both the switch and destination. Assistant and Agents remain the only primary destinations. It pages the default account's direct and group chats through the existing `scope=chats` transport and opens the existing native chat with Back to Messages. Rows show avatar, name, time, preview, unread / marked-unread and mute state. Loading, empty and failed first reads are distinct; retained rows survive refresh / tail failures and pagination stops on a repeated cursor. Disabling restores the retained Assistant path even behind Agents without switching tabs. There is no chat-body prefetch. This Android slice intentionally has no account chips, pinned shelf, All / Unread filter, deep search or conversation-list disk cache. Tests are `LarkMessagesRepositoryTest`, `LarkMessagesViewModelTest`, `LarkHomePreferenceTest`, `LarkMessagesNavigationTest`, and the native JVM `LarkMessagesShotsTest`, `LarkHomeShotsTest` and `LarkMessagesShellShotsTest`; details are in `docs/android/android.md` "Optional Lark Messages on home (#511)".
 
 Three optional hub integrations: Lark gateway (third-party user-authenticated web client through private extension), official `lark-cli` (`docs/plans/plan-lark-cli.md`), and a private Lark Agent extension. This document covers gateway; its deployment / variables / commands in extension instructions.
+
+## Gateway ownership
+
+The Lark gateway moved out of the hub in #1520. References to the old gateway code in `hub/lark*.go`
+and `internal/lark` are historical. The [Lark configuration](../../server/internal/lark/config.go) still
+supports the official CLI and reads legacy settings. For current ownership of the CLI, bot,
+authentication and sync code, use the [migration inventory](lark-migration-inventory.md). The
+[standalone LarkAgentX extension](../../extensions/larkx/) has its own installation and transport guide.
 
 ## What stays
 

@@ -7,13 +7,9 @@ This updates the executable used by the resident node; it does not update the co
 
 ### Runner nodes and Hub self-update
 
-During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
-that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
-including when automatic node updates are enabled. A deploying computer still blocks. Local
-nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
-This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
-There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
-keep the conservative behavior for older nodes.
+For a blue-green Hub switch, check the [Hub update rules](hub-update.md#runner-nodes-and-hub-self-update).
+To update the node itself, follow [Hot update](#hot-update) for `session_host_v1` or the
+[older Runner contract](#capability-gated-runner-handover) for `node_hot_update_v1`.
 
 
 ## Usage
@@ -464,33 +460,9 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
 
 ### Capability-gated Runner handover
 
-All additions are optional and leave the node protocol floor unchanged. Old nodes keep
-`waiting_idle` and, when supported, `draining`; missing capabilities never authorize a hot switch.
-A node may announce `node_hot_update_v1` only when its commit path bounds starting work to
-30 seconds and admitted RPCs to 10 seconds, returning `node_update_busy` before switching
-if either cannot safely finish. The hub skips its idle polling only for that capability.
-It transfers the package, commits, and displays `deploy_phase: switching` through confirmation.
-
-`node.info.runners` optionally lists `{session, runner_version, protocol, since}`; `since` is
-UTC. A node advertising the capability supplies complete inventory and associates handover
-evidence with its pending update transaction. It also refuses `node.update.confirm` until that
-transaction's Runner handover is complete, so an older hub cannot confirm it prematurely.
-The node reports optional integer `runners_before` and `runners_reattached` after handover,
-including explicit zeroes for an empty inventory. These count the committed transaction's
-Runner inventory, not just processes found by a later scan. A node must retain both counts
-until that update is confirmed or rolled back. Runners that finish during handover must still
-be accounted for as successfully reattached before their idle retirement. The new instance must
-have a different `instance.id`; missing counters, negative counts or unequal counts never
-confirm. The hub persists its pre-transfer count and instance with the deployment and requires
-the handover inventory to cover that count. It withholds `node.update.confirm` on incomplete
-evidence, reports `not_confirmed`, and leaves the existing node watchdog to restore the old binary.
-An eager reconnect must never bypass this check. While reattachment is incomplete, the hub
-refreshes `node.info` within the existing confirmation deadline so progress after the first
-handshake can be confirmed. No new rollback RPC is introduced.
-
-Machine snapshots optionally carry `legacy_runners`, the number of distinct conversations in
-reported Runners whose nonempty version differs from the current node version. Offline inventory
-is hidden. Machines explains that these conversations continue on the previous version and
-switch after finishing; it does not imply that the node update is still waiting for them.
-Old clients ignore added fields and unknown phases; new clients keep their generic deployment
-fallback for unknown phases. Capability production and Runner retirement are separate node work.
+For an [older node](../../server/internal/devices/deploy_legacy.go) using `node_hot_update_v1`, check the
+new instance ID during `switching`. Compare the reported `runners_before` and `runners_reattached`
+counts with the deployment record. Missing or inconsistent evidence leaves the update unconfirmed so the
+watchdog can restore the old binary. A conversation listed under `legacy_runners` may finish on its earlier
+runtime after the node itself has updated. See the [Runner handover contract](../protocol/protocol.md#capability-gated-runner-handover)
+for admission limits, inventory, retries and confirmation.

@@ -6881,8 +6881,8 @@ Swift `apple/Packages/PersonaWire/Sources/PersonaWire/ExtensionWire.swift`, Kotl
 unknown contributions return `no_contribution`; every `ui` View is drawable in its slot ("UI slots", "Compatibility"); exit within 5 seconds after stdin closes. Any language can use `conformance.Program(t, path, args…)`; Go can use `conformance.Serve`.
 Connector `connector/conformance.Check` tests both handshakes for every connector (direct / protocol, identical results).
 
-Complete external-program examples are connector extensions in the marketplace (such as personal WeChat connectors): outside this repo, delivered as extension packages (`.tar.gz` plus sha256),
-installed from an extension marketplace (or with `file:` or an admin upload), speaking extension protocol 1 plus connector protocol v2 to the hub. Their guides are published in their own repositories.
+See [WeChat](../../extensions/wechat/) for a standalone connector that uses extension protocol 1 and
+connector protocol v2. The [installation guide](../installation.md) covers marketplace and local packages.
 This repo uses the neutral `examplechat` connector fixture to represent such programs (`schema/extension/examples/Manifest.examplechat.json`);
 per-capability connector checks (`CheckProgram`, synthetic production-style fixtures): [connector-protocol.md](../protocol/connector-protocol.md) ("Conformance tests").
 
@@ -6973,7 +6973,11 @@ Built-in `personad voice` ("Built-in voice extension" below) is unaffected: it i
 
 ## Telegram: from built-in extension to extension (#1704)
 
-The Telegram connector was the built-in extension `telegram` (`personad-telegram`, beside personad). Since 2026-11-05 it is extension `telegram`, outside this repo: before 0.1.2 in a private extension repository, from 0.1.3 in `extensions/telegram/` of `nwverse/persona-extensions` (#2057), installed/upgraded from that marketplace. It connects directly over TCP to Telegram data centers and cannot run in the sandbox (official-marketplace installs default to no sandbox; see "Sandbox").
+The [standalone Telegram connector](../../extensions/telegram/) replaced the bundled `personad-telegram`
+in #1704. The `nwverse/persona-extensions` marketplace distributes updates (#2057). The
+[Telegram resolver](../../extensions/telegram/internal/tg/proxy.go) uses an HTTP CONNECT tunnel when the
+environment selects a proxy for a data center. Otherwise it dials the data center directly over TCP.
+Check [sandbox network restrictions](#sandbox-1856) before relying on direct connections.
 Connector id remains `telegram`, preserving login in `connector_secrets`, Inbox, knowledge base, connector switches/options under the same id; installation requires no new sign-in.
 During handoff, the registry lets the built-in yield to an installed extension with the same id (`Registry.Yields`): stop the built-in process before starting the extension, so both never connect to the same Telegram session simultaneously.
 Once the built-in is removed, hubs without the extension have no Telegram connector (the app shows only hub-listed connectors); the login row remains in the database for use when installed.
@@ -7155,7 +7159,7 @@ approved single-poller handoff.
 
 The extension uses the shared channel pipeline, not a full hub token or session polling: incoming messages call
 `channel.receive`; outbound messages and typing use `channel.send` and `channel.typing`. Its public manifest declares
-its network permissions. Source, protocol behavior and tests live in the extension repository.
+its network permissions. See the [source and protocol tests](../../extensions/wechat/internal/wechat/).
 
 ## Built-in extension: computer control (`cua`)
 
