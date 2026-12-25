@@ -59,6 +59,11 @@ describe("blockView", () => {
     expect(blockView({ type: "usage_report", totals: { input: 12, output: 3 } })).toEqual(step({ name: "usage report", fields: [{ name: "totals.input", value: "12" }, { name: "totals.output", value: "3" }] }));
   });
 
+  it("names a picture sent to an Orca chat, never its place on that computer", () => {
+    expect(blockView({ type: "image-ref", path: "/home/example/.cache/plan.png" }, "user")).toEqual({ kind: "attachment", name: "plan.png", image: true, url: null });
+    expect(blockView({ type: "image-ref" }, "user")).toEqual({ kind: "attachment", name: "", image: true, url: null });
+  });
+
   it("shows a long call whole, and reads an endless one no further than it shows", () => {
     const call = (n: number) => blockView({ type: "tool-call", name: "Batch", input: Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, i])) });
     const whole = call(300), cut = call(600);
@@ -95,6 +100,14 @@ describe("pageRows", () => {
 
   it("puts words said before the first step before it", () => {
     expect(shape([msg("a1", "assistant", text("Let me look."), tool("shell")), msg("a2", "assistant", text("Done."))])).toEqual(["a1: Let me look. | [shell]", "a2: Done."]);
+  });
+
+  it("begins a turn where the user says something, not where a tool's answer comes under their name", () => {
+    const answer = { type: "tool_result", content: [{ type: "text", text: "ok" }] };
+    expect(shape([
+      msg("u1", "user", text("Fix it"), { type: "image-ref" }), msg("a1", "assistant", tool("shell")), msg("u2", "user", answer), msg("u3", "user", text(" "), answer),
+      msg("a2", "assistant", text("Fixed.")), msg("u4", "user", { type: "image-ref" }), msg("a3", "assistant", tool("look")),
+    ])).toEqual(["u1: Fix it | attachment", "a1: [shell result result]", "a2: Fixed.", "u4: attachment", "a3: [look]"]);
   });
 
   it("knows each step by its message and its place there, however its turn grows at either end", () => {

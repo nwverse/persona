@@ -201,9 +201,11 @@ export function blockView(b: AgentBlock, role = "assistant"): SaidBlock | WorkSt
     return role === "tool" ? stepOf(b, "result") : { kind: "text", text: b.text };
   }
   if (type === "reaction" && typeof b.emoji === "string" && b.emoji) return { kind: "reaction", emoji: b.emoji };
-  if (type === "attachment") {
+  // a picture sent to an Orca chat is only its place on that computer: its name is all there is to show
+  const picture = type === "image-ref";
+  if (type === "attachment" || picture) {
     const url = safeAttachmentURL(b.url);
-    return { kind: "attachment", name: attachmentName(b.name, url), image: isImageAttachmentKind(b.kind), url };
+    return { kind: "attachment", name: attachmentName(b.name ?? b.path, url), image: picture || isImageAttachmentKind(b.kind), url };
   }
   return stepOf(b, STEP_OF[type] ?? "other");
 }
@@ -214,16 +216,20 @@ export type TurnWork = { kind: "tool"; steps: { key: string; step: WorkStep }[] 
 /** A row of the page: a message and what it draws, in order: its own words, and its turn's work if that began in it. */
 export type PageRow = { m: AgentMessage; parts: (SaidBlock | TurnWork)[] };
 
-/** The page's rows, in order. A turn runs from one message of the user's to the next, and all its steps are one part, where
+/** Text or a thought without words: nothing said, no thought. */
+const blank = (v: SaidBlock | WorkStep) => (v.kind === "text" || (v.kind === "step" && v.of === "thinking")) && !v.text.trim();
+
+/** The page's rows, in order. A turn runs from one thing the user said to the next, and all its steps are one part, where
  *  the first of them came (super rule 2); every message keeps its own words. A message with neither has no row. */
 export function pageRows(messages: readonly AgentMessage[]): PageRow[] {
   let work: TurnWork | undefined;
   return messages.map((m) => {
-    if (m.role === "user") work = undefined;
+    const read = (m.blocks ?? []).map((b) => blockView(b, m.role));
+    // some sources send a tool's answer under the user's name: that is still the same turn
+    if (m.role === "user" && read.some((v) => v.kind !== "step" && !blank(v))) work = undefined;
     const parts: PageRow["parts"] = [];
-    for (const [i, b] of (m.blocks ?? []).entries()) {
-      const v = blockView(b, m.role);
-      if ((v.kind === "text" || (v.kind === "step" && v.of === "thinking")) && !v.text.trim()) continue; // no words: nothing said, no thought
+    for (const [i, v] of read.entries()) {
+      if (blank(v)) continue;
       if (v.kind !== "step") {
         parts.push(v);
         continue;
