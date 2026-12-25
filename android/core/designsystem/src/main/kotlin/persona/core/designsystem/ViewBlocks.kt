@@ -37,10 +37,11 @@ class ViewBlocks(
     /** A question supplies evidence with no action, navigation, or data-model scope. */
     val contextView: (@Composable (ExtensionView, String, Modifier) -> Unit)? = null,
     /**
-     * An HTML page a reply shows (a `visualization` item), as tall as what it draws: nothing in it answers or opens a
-     * link. While [fullScreen] is set it fills the screen under [title] instead, until [onClose]. Null: none is drawn.
+     * An HTML page a reply shows (a `visualization` item), as tall as what it draws, on a [JCard]: nothing in it answers
+     * or opens a link. While fullScreen is set it fills the screen under its title; onFullScreen asks for that and ends it.
+     * Null: no page is drawn.
      */
-    val page: (@Composable (title: String, html: String, fullScreen: Boolean, onClose: () -> Unit) -> Unit)? = null,
+    val page: (@Composable (title: String, html: String, fullScreen: Boolean, onFullScreen: (Boolean) -> Unit) -> Unit)? = null,
 )
 
 val LocalViewBlocks = staticCompositionLocalOf<ViewBlocks?> { null }

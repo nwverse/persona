@@ -4,9 +4,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -14,10 +17,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -30,13 +36,12 @@ import kotlinx.serialization.json.contentOrNull
 import persona.core.contracts.Item
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.api.hubCodedFailure
-import persona.core.designsystem.GroupPosition
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
 import persona.core.designsystem.JButtonSize
-import persona.core.designsystem.JGroupItem
+import persona.core.designsystem.JCard
 import persona.core.designsystem.JIcon
-import persona.core.designsystem.JLoading
+import persona.core.designsystem.JSpinner
 import persona.core.designsystem.LocalViewBlocks
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
@@ -57,22 +62,26 @@ private sealed interface PageRead {
 
 /**
  * An HTML page a reply shows (a `visualization` item, #41216; web `VisualizationCard`): its title, and the page itself as
- * tall as what it draws, read when the card comes on screen. A tap on the title shows it full screen. While it loads and
- * when it can't be read the card keeps its title, so the reply never ends in nothing.
+ * tall as what it draws, read when the card comes on screen. A tap on the title shows it full screen. While it is read the
+ * card is its title alone, and when it can't be read it says so below it: a reply never ends in nothing.
  */
 @Composable
 internal fun ReplyPageCard(item: Item) {
     val load = LocalChatRowActions.current?.page
     val draw = LocalViewBlocks.current?.page
     val name = item.visualization?.name.orEmpty().ifEmpty { stringResource(R.string.chat_page_untitled) }
-    // A page in a shared picture is its title: nothing runs there.
-    if (LocalInPicture.current) return JGroupItem(GroupPosition.Single) { PageTitle(name) }
+    // Nothing runs in a shared picture, nor where rows have no actions (what an earlier engine wrote): the title says it.
+    if (load == null || draw == null || LocalInPicture.current) {
+        return JCard(Modifier.testTag(REPLY_PAGE_TAG), padding = 0.dp) { PageTitle(name) }
+    }
 
+    // The rows' actions change with the conversation, which is no reason to read the page again.
+    val currentLoad by rememberUpdatedState(load)
     var attempt by remember(item.id) { mutableIntStateOf(0) }
-    val read by produceState<PageRead>(PageRead.Loading, item.id, attempt, load) {
+    val read by produceState<PageRead>(PageRead.Loading, item.id, attempt) {
         value = PageRead.Loading
-        value = if (load == null) PageRead.Failed(null) else try {
-            PageRead.Ready(load(item))
+        value = try {
+            PageRead.Ready(currentLoad(item))
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -80,18 +89,21 @@ internal fun ReplyPageCard(item: Item) {
         }
     }
     var fullScreen by rememberSaveable(item.id) { mutableStateOf(false) }
-    JGroupItem(GroupPosition.Single, Modifier.testTag(REPLY_PAGE_TAG)) {
+    // Kept with the row: a page scrolled back to takes its room at once, before it is read and drawn again.
+    var room by rememberSaveable(item.id) { mutableIntStateOf(0) }
+    JCard(Modifier.testTag(REPLY_PAGE_TAG), padding = 0.dp) {
         val shown = read
-        PageTitle(name, onOpen = if (shown is PageRead.Ready && draw != null) ({ fullScreen = true }) else null)
-        when {
-            shown is PageRead.Loading -> JLoading(text = stringResource(R.string.chat_page_loading))
-            shown is PageRead.Ready && draw != null -> draw(name, shown.html, fullScreen) { fullScreen = false }
-            else -> Column(
+        PageTitle(name, loading = shown == PageRead.Loading, onOpen = if (shown is PageRead.Ready) ({ fullScreen = true }) else null)
+        when (shown) {
+            PageRead.Loading -> Spacer(Modifier.height(with(LocalDensity.current) { room.toDp() }))
+            is PageRead.Ready -> Column(Modifier.fillMaxWidth().onSizeChanged { room = it.height }) {
+                draw(name, shown.html, fullScreen) { fullScreen = it }
+            }
+            is PageRead.Failed -> Column(
                 Modifier.padding(start = rowPadding, end = rowPadding, bottom = Tokens.Space.m),
                 verticalArrangement = Arrangement.spacedBy(Tokens.Space.s),
             ) {
-                Text((shown as? PageRead.Failed)?.remedy ?: stringResource(R.string.chat_page_failed),
-                    style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
+                Text(shown.remedy ?: stringResource(R.string.chat_page_failed), style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
                 JButton(stringResource(R.string.chat_page_retry), { attempt++ }, kind = JButtonKind.Secondary,
                     size = JButtonSize.Small, icon = PersonaIcons.retry)
             }
@@ -100,7 +112,7 @@ internal fun ReplyPageCard(item: Item) {
 }
 
 @Composable
-private fun PageTitle(name: String, onOpen: (() -> Unit)? = null) {
+private fun PageTitle(name: String, loading: Boolean = false, onOpen: (() -> Unit)? = null) {
     val palette = PersonaTheme.palette
     val open = stringResource(R.string.chat_page_full_screen)
     Row(
@@ -113,6 +125,7 @@ private fun PageTitle(name: String, onOpen: (() -> Unit)? = null) {
     ) {
         JIcon(PhIcons.ChartBar, null, size = Tokens.Space.l, tint = palette.ink3)
         Text(name, Modifier.weight(1f), style = PersonaTheme.type.caption, color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (loading) JSpinner(Modifier.size(Tokens.Space.l))
         if (onOpen != null) JIcon(PersonaIcons.expandMessage, null, size = Tokens.Space.l, tint = palette.ink3)
     }
 }

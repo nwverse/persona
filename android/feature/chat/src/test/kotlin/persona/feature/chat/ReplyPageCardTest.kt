@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
@@ -15,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
@@ -25,6 +27,7 @@ import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -69,17 +72,17 @@ class ReplyPageCardTest {
     private val away = Refused("runtime_away",
         """{"error":"Orca isn’t running on that computer. Open Orca there to see this page.","code":"runtime_away","reason":"orca_away_page"}""")
 
-    private fun actions(load: suspend (Item) -> String) = ChatRowActions(SessionKey("studio", "s1"), fullText = { it.text.orEmpty() },
+    private fun actions(load: (suspend (Item) -> String)?) = ChatRowActions(SessionKey("studio", "s1"), fullText = { it.text.orEmpty() },
         openPath = null, photos = null, pictures = { emptyList() }, openImages = { _, _ -> }, menu = null, retryLineId = null, onRetry = {}, page = load)
 
     /** Stands for the app's sandbox: says what it was given, and a tap closes it when it fills the screen. */
-    private val blocks = ViewBlocks(parse = { _, _ -> null }, draw = {}, page = { title, html, fullScreen, onClose ->
-        Text(html)
-        if (fullScreen) Text("$title fills the screen", Modifier.clickable(onClick = onClose))
+    private val blocks = ViewBlocks(parse = { _, _ -> null }, draw = {}, page = { title, html, fullScreen, onFullScreen ->
+        Text(html, Modifier.height(200.dp))
+        if (fullScreen) Text("$title fills the screen", Modifier.clickable { onFullScreen(false) })
     })
 
     @Composable
-    private fun Card(item: Item, dark: Boolean = false, picture: Boolean = false, load: suspend (Item) -> String) {
+    private fun Card(item: Item, dark: Boolean = false, picture: Boolean = false, load: (suspend (Item) -> String)?) {
         PersonaTheme(darkTheme = dark, reduceMotion = true) {
             CompositionLocalProvider(LocalChatRowActions provides actions(load), LocalViewBlocks provides blocks, LocalInPicture provides picture) {
                 ReplyPageCard(item)
@@ -87,18 +90,20 @@ class ReplyPageCardTest {
         }
     }
 
+    private fun spinner() = rule.onNodeWithContentDescription("Loading")
+
     @Test fun thePageIsReadAndOpensFullScreenFromItsTitle() {
         val read = CompletableDeferred<String>()
         val asked = mutableListOf<String>()
         val load: suspend (Item) -> String = { asked += it.id; read.await() }
         rule.setContent { Card(page, load = load) }
         rule.onNodeWithText("Latency by region").assertHasNoClickAction()
-        rule.onNodeWithText("Loading the page…").assertExists()
+        spinner().assertExists()
 
         read.complete("<h1>Latency</h1>")
         rule.waitForIdle()
         rule.onNodeWithText("<h1>Latency</h1>").assertExists()
-        rule.onNodeWithText("Loading the page…").assertDoesNotExist()
+        spinner().assertDoesNotExist()
         rule.onNodeWithText("Latency by region").assertHasClickAction().performClick()
         rule.onNodeWithText("Latency by region fills the screen").performClick()
         rule.onNodeWithText("Latency by region fills the screen").assertDoesNotExist()
@@ -122,11 +127,48 @@ class ReplyPageCardTest {
         rule.onNodeWithText("Retry").assertDoesNotExist()
     }
 
+    /** The rows' actions are made again whenever the conversation changes: no reason to read a page twice. */
+    @Test fun otherChangesInTheChatDoNotReadThePageAgain() {
+        var reads = 0
+        var loads by mutableStateOf<suspend (Item) -> String>({ reads++; "<h1>Latency</h1>" })
+        rule.setContent { Card(page, load = loads) }
+        rule.onNodeWithText("<h1>Latency</h1>").assertExists()
+        loads = { reads++; "<h1>Again</h1>" }
+        rule.waitForIdle()
+        rule.onNodeWithText("<h1>Latency</h1>").assertExists()
+        assertEquals(1, reads)
+    }
+
+    /** Scrolled away and back: the card takes the page's room at once, so nothing around it moves while it is read again. */
+    @Test fun aPageScrolledBackToKeepsItsRoom() {
+        var read = CompletableDeferred("<h1>Latency</h1>")
+        var there by mutableStateOf(true)
+        rule.setContent {
+            val rows = rememberSaveableStateHolder()
+            if (there) rows.SaveableStateProvider("a1#1") { Card(page) { read.await() } }
+        }
+        val height = rule.onNodeWithTag(REPLY_PAGE_TAG).fetchSemanticsNode().size.height
+        there = false
+        rule.waitForIdle()
+        read = CompletableDeferred()
+        there = true
+        spinner().assertExists()
+        assertEquals(height, rule.onNodeWithTag(REPLY_PAGE_TAG).fetchSemanticsNode().size.height)
+    }
+
     @Test fun aSharedPictureNamesThePageAndRunsNothing() {
         var reads = 0
         rule.setContent { Card(page.copy(visualization = Visualization("/home/example/pages/errors.html")), picture = true) { reads++; "" } }
         rule.onNodeWithText("errors.html").assertExists()
         assertEquals(0, reads)
+    }
+
+    /** What an earlier engine wrote is only read: the page is named, with no spinner and no Retry that could not work. */
+    @Test fun whereRowsHaveNoActionsThePageIsNamed() {
+        rule.setContent { Card(page, load = null) }
+        rule.onNodeWithText("Latency by region").assertHasNoClickAction()
+        spinner().assertDoesNotExist()
+        rule.onNodeWithText("Retry").assertDoesNotExist()
     }
 
     @Test fun theReaderIsToldOnlyWhatTheyCanActOn() {
