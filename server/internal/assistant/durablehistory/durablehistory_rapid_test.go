@@ -756,10 +756,11 @@ func TestRapidQuietScanFilteringAndSweepBudget(t *testing.T) {
 		c2, _, node2, st2 := rapidDHQuietFixture(t)
 		UseClock(c2, func() time.Time { return now })
 		node2.scan = rows
-		beforeStored := len(st2.stored("pc", "s0", "s1", "s2", "assistant", "assistant-dir"))
+		storedIDs := []string{"s0", "s1", "s2", "listed"}
+		beforeStored := len(st2.stored("pc", storedIDs...))
 		pagesBefore := totalNodePages(node2)
 		c2.sweepQuiet(ctx, st2, "pc", "pc", nil, &quietBudget{reads: reads, checks: checks})
-		storedNow := len(st2.stored("pc", "s0", "s1", "s2", "assistant", "assistant-dir"))
+		storedNow := len(st2.stored("pc", storedIDs...))
 		storedAdded := storedNow - beforeStored
 		pagesDelta := totalNodePages(node2) - pagesBefore
 		if storedAdded > reads || storedAdded > checks {
@@ -774,26 +775,39 @@ func TestRapidQuietScanFilteringAndSweepBudget(t *testing.T) {
 		if checks == 0 && storedAdded != 0 {
 			rt.Fatalf("zero-check budget stored %d rows", storedAdded)
 		}
-		// Repeated sweeps with a full budget eventually store every found conversation.
-		done := 0
-		for sweep := 0; sweep < len(wantFound)+2; sweep++ {
+		// Repeated sweeps with a full budget eventually drain every pending quiet
+		// row and store every found conversation. Rows may share a session id with
+		// different revisions; pending is timestamp-sorted, so an id's final done
+		// marker is its last pending row, not the last input row in found.
+		wantDone := map[string]int64{}
+		for _, row := range wantPending {
+			wantDone[row.SessionID] = row.Rev
+		}
+		pendingLeft := func() int {
+			c2.history.mu.Lock()
+			defer c2.history.mu.Unlock()
+			return len(c2.history.quiet.pending["pc"])
+		}
+		for sweep := 0; sweep < len(wantPending)+2; sweep++ {
 			UseClock(c2, func() time.Time { return now })
 			c2.sweepQuiet(ctx, st2, "pc", "pc", nil, &quietBudget{reads: quietReadsPerSweep, checks: quietChecksPerSweep})
-			ids := make([]string, 0, len(wantFound))
-			for id := range wantFound {
-				ids = append(ids, id)
-			}
-			done = len(st2.stored("pc", ids...))
-			if done == len(wantFound) {
+			if pendingLeft() == 0 {
 				break
 			}
 		}
-		if done != len(wantFound) {
-			rt.Fatalf("eventually stored %d of %d found conversations", done, len(wantFound))
+		if left := pendingLeft(); left != 0 {
+			rt.Fatalf("repeated sweeps left %d pending quiet rows", left)
 		}
-		for id, row := range wantFound {
-			if !c2.quietDone(searchKey{"pc", id}, row.Rev) {
-				rt.Fatalf("conversation %q not marked done at rev %d", id, row.Rev)
+		ids := make([]string, 0, len(wantFound))
+		for id := range wantFound {
+			ids = append(ids, id)
+		}
+		if stored := len(st2.stored("pc", ids...)); stored != len(wantFound) {
+			rt.Fatalf("eventually stored %d of %d found conversations", stored, len(wantFound))
+		}
+		for id, rev := range wantDone {
+			if !c2.quietDone(searchKey{"pc", id}, rev) {
+				rt.Fatalf("conversation %q not marked done at rev %d", id, rev)
 			}
 		}
 		hits.hit("sweep_eventually_complete")
@@ -802,6 +816,58 @@ func TestRapidQuietScanFilteringAndSweepBudget(t *testing.T) {
 		"sweep_zero_reads", "filter_empty_id", "filter_listed", "filter_pane", "filter_deleted", "filter_subagent",
 		"filter_health_space", "filter_health_cwd", "filter_coding", "filter_assistant", "filter_assistant_dir",
 		"sweep_eventually_complete")
+}
+
+// TestRapidQuietSweepDuplicateSessionRevisionsBoundary regresses the quiet
+// sweep boundary where one scan reports five eligible rows with the same
+// session id, distinct revisions and increasing timestamps. The 4-read sweep
+// budget stores the four oldest revisions first; the fifth stays pending and
+// its revision becomes the final done marker on the next sweep.
+func TestRapidQuietSweepDuplicateSessionRevisionsBoundary(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	rows := make([]proto.Session, 0, 5)
+	for i := range 5 {
+		rows = append(rows, proto.Session{
+			SessionID: "s0",
+			Assistant: true,
+			Rev:       int64(i + 1),
+			UpdatedAt: now.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	c, _, node, st := rapidDHQuietFixture(t)
+	UseClock(c, func() time.Time { return now })
+	node.scan = rows
+	c.quietScan(ctx, "pc", nil)
+	if got, ok := c.Quiet("pc", "s0"); !ok || got.Rev != 5 {
+		t.Fatalf("Quiet(s0) = %+v, %v; want rev 5 from the last input row", got, ok)
+	}
+	budget := func() *quietBudget {
+		return &quietBudget{reads: quietReadsPerSweep, checks: quietChecksPerSweep}
+	}
+	c.sweepQuiet(ctx, st, "pc", "pc", nil, budget())
+	history, err := st.ConversationHistory(ctx, "pc", "s0")
+	if err != nil || history == nil || history.Revision != 4 {
+		t.Fatalf("after first 4-read sweep history = %+v, err = %v; want revision 4", history, err)
+	}
+	if !c.quietDone(searchKey{"pc", "s0"}, 4) || c.quietDone(searchKey{"pc", "s0"}, 5) {
+		t.Fatalf("after first sweep done(4)=%v done(5)=%v; want true/false",
+			c.quietDone(searchKey{"pc", "s0"}, 4), c.quietDone(searchKey{"pc", "s0"}, 5))
+	}
+	c.history.mu.Lock()
+	remaining := slices.Clone(c.history.quiet.pending["pc"])
+	c.history.mu.Unlock()
+	if len(remaining) != 1 || remaining[0].SessionID != "s0" || remaining[0].Rev != 5 {
+		t.Fatalf("after first sweep pending = %+v; want only rev 5 for s0", remaining)
+	}
+	c.sweepQuiet(ctx, st, "pc", "pc", nil, budget())
+	history, err = st.ConversationHistory(ctx, "pc", "s0")
+	if err != nil || history == nil || history.Revision != 5 {
+		t.Fatalf("after second sweep history = %+v, err = %v; want revision 5", history, err)
+	}
+	if !c.quietDone(searchKey{"pc", "s0"}, 5) {
+		t.Fatal("after second sweep conversation s0 not done at rev 5")
+	}
 }
 
 func totalNodePages(n *quietNode) int {
