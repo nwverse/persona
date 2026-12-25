@@ -63,9 +63,8 @@ func TestDirectPromptProfileMainSupervisionFlow(t *testing.T) {
 // a stored true changes nothing. The model cannot raise the tier itself.
 func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 	f := claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"})
-	s := newTestService(t, f)
+	s, ctx, call := newTestService(t, f), t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
 	s.knowledge = newKnowledge(s, &knowledge.Options{Dir: "<hub>/data"})
-	ctx, call := t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
 	f.setSessions("server", proto.Session{SessionID: "main-1", MachineID: "server", Assistant: true}, proto.Session{SessionID: "side-1", MachineID: "server", Assistant: true})
 	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main-1", "server" })
 	prepared := func(policy string, direct *bool) (map[string]any, string) {
@@ -114,9 +113,10 @@ func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 // persona_settings reads and stores assistant.prompt_direct; get names the effective value and where it comes from.
 func TestPromptDirectSetting(t *testing.T) {
 	f := claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"})
-	s := newTestService(t, f)
-	ctx, call := t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
-	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID, v.OrchestrationPolicy = "main-1", "server", orchestrationAutonomous })
+	s, ctx, call := newTestService(t, f), t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
+	setSettings(t, s, func(v *Settings) {
+		v.Main, v.MachineID, v.OrchestrationPolicy = "main-1", "server", orchestrationAutonomous
+	})
 	get := func() string {
 		t.Helper()
 		res := s.toolPersonaSettings(ctx, call, json.RawMessage(`{"action":"get","key":"assistant.prompt_direct"}`))
