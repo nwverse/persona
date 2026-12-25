@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,23 +19,9 @@ import (
 
 const effortAuto = modelpool.EffortAuto
 
-var effortLevels = append([]string{effortAuto}, proto.EffortLevels...)
-
-const effortPickerDefault = modelpool.EffortPickerDefaultHint
-
-var errEffortPickerNotOpen = errors.New("没打开思考强度的选择器（这个 Claude Code 版本可能不支持 /effort）")
-var permissionModes = proto.PermissionModes
 var processArgv = updateProcessArgv
 
-func claudeCanBypass(pid int) bool {
-	if pid <= 0 {
-		return false
-	}
-	args, err := processArgv(pid)
-	return err == nil && argsCanBypass(args)
-}
-func argsCanBypass(args []string) bool        { return modelpool.ArgsCanBypass(args) }
-func argsPermissionMode(args []string) string { return modelpool.ArgsPermissionMode(args) }
+func claudeCanBypass(pid int) bool { return modelpool.ProcessCanBypass(pid, processArgv) }
 
 type sessionModes struct {
 	Mode, Effort     string
@@ -53,7 +38,7 @@ type sessionModes struct {
 }
 
 func validModes(mode, effort string) error {
-	if err := modelpool.ValidateModeEffort(mode, effort, permissionModes, effortLevels); err != nil {
+	if err := modelpool.ValidateModeEffort(mode, effort); err != nil {
 		return refusal("bad_request", err.Error(), map[string]any{"delivered": "none"})
 	}
 	return nil
@@ -128,7 +113,6 @@ func (n *Node) setProcModelEffort(p *assistantProc, effort string, setProcEffort
 	}
 	return sup
 }
-func modeFlags(mode, effort string) string { return modelpool.ModeFlags(mode, effort) }
 
 func (n *Node) claudeGatewayDefaultMode(ctx context.Context, launcher, cwd, configDir string, managed proto.ManagedLauncher, managedHere bool) string {
 	return modelpool.ClaudeGatewayDefaultMode(ctx, launcher, cwd, configDir, managed, managedHere, gatewayPort{n})
@@ -299,7 +283,7 @@ func (n *Node) writeModes(id, cwd, mode, effort string, explicit, modelEffort bo
 	})
 }
 func claudeResumeRecord(st sessionState) bool {
-	return st.AppModeExplicit && ((st.Pane != "" && st.Launcher != "" && launcherAgentType(st.Launcher) == "claude") || (st.ExternalResume && st.Launcher == ""))
+	return modelpool.IsClaudeResumeRecord(st.AppModeExplicit, st.Pane, st.Launcher, launcherAgentType(st.Launcher), st.ExternalResume)
 }
 func (n *Node) currentModes(id string, m quickMeta) (mode, effort string) {
 	return n.currentModesWithEffort(id, m, "", time.Time{})
@@ -892,15 +876,10 @@ func (n *Node) noPaneForModes(id string) error {
 	}
 	return refusal(proto.CodeModesNotRunning, i18n.T(i18n.Default, "rpc-errors.modes_not_running"), nil)
 }
-func tuiComposerVisible(screen string) bool { return modelpool.TuiComposerVisible(screen) }
-func tuiPromptingScreen(text string) bool   { return modelpool.TuiPromptingScreen(text) }
-func tuiMode(screen string) string          { return modelpool.TuiMode(screen) }
+func tuiMode(screen string) string { return modelpool.TuiMode(screen) }
 func (n *Node) tuiSetMode(ctx context.Context, id, pane, mode string) (bool, error) {
 	return modelpool.DriveTuiMode(ctx, modesPaneDriver{n}, id, pane, mode)
 }
-func tuiPromptEmpty(screen string) bool          { return modelpool.TuiPromptEmpty(screen) }
-func promptTextEmpty(text string) bool           { return modelpool.PromptTextEmpty(text) }
-func tuiPromptText(screen string) (string, bool) { return modelpool.TuiPromptText(screen) }
 
 type boxState struct {
 	text           string // the box's text as shown ("" for none)
@@ -921,8 +900,8 @@ func (n *Node) claudeBox(ctx context.Context, pane string, probe bool) (boxState
 	if err != nil {
 		return boxState{}, err
 	}
-	text, _ := tuiPromptText(plain)
-	if tuiPromptEmpty(plain) {
+	text, _ := modelpool.TuiPromptText(plain)
+	if modelpool.TuiPromptEmpty(plain) {
 		return boxState{text: text}, nil
 	}
 	if !probe {
@@ -949,25 +928,16 @@ func inputDraftRefusal(what string, b boxState) error {
 		return unclearBoxRefusal(b.text)
 	}
 	key := modelpool.InputDraftRefusalKey(what, b.plain)
-	text := clipDraft(b.text)
+	text := modelpool.ClipDraft(b.text)
 	return refusal(screen.InputDraft, i18n.T(i18n.Default, key, i18n.Args{"draft": text}), map[string]any{"draft": text})
 }
 func unclearBoxRefusal(text string) error {
-	text = clipDraft(text)
+	text = modelpool.ClipDraft(text)
 	return refusal(screen.InputDraft, i18n.T(i18n.Default, "rpc-errors.input_box_unclear", i18n.Args{"draft": text}),
 		map[string]any{"draft": text})
 }
-func clipDraft(text string) string { return modelpool.ClipDraft(text) }
 func (n *Node) tuiSetEffort(ctx context.Context, pane, effort string) error {
-	err := modelpool.DriveEffort(ctx, modesPaneDriver{n}, pane, effort)
-	switch {
-	case errors.Is(err, modelpool.ErrEffortPickerNotOpen):
-		return errEffortPickerNotOpen
-	case errors.Is(err, modelpool.ErrEffortPickerStuck):
-		return errEffortPickerStuck
-	default:
-		return err
-	}
+	return modelpool.DriveEffort(ctx, modesPaneDriver{n}, pane, effort)
 }
 
 type modesPaneDriver struct{ n *Node }
@@ -1009,9 +979,6 @@ func (d modesPaneDriver) Refuse(code, message string, data json.RawMessage) erro
 }
 func (d modesPaneDriver) Logf(format string, args ...any) { d.n.logf(format, args...) }
 
-var effortSliderTitle = lazyre.New(`(?m)^[\t ]*Effort[\t ]*\r?$`)
-
-func effortOutcome(screen, effort string) error { return modelpool.EffortOutcome(screen, effort) }
 func (n *Node) syncAssistantModes(ctx context.Context, p *assistantProc) error {
 	return modelpool.SyncAssistantModes(ctx, p, assistantModesPort{p.ownerOr(n)})
 }
