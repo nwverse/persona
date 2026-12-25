@@ -31,6 +31,73 @@ func (b Build) stableReleasePrefix() (version, bool) {
 	return v, true
 }
 
+func checkNext(served *Manifest, build int64, commit string, isAncestor func(older, newer string) (bool, error),
+	specs []string, candidateVersion, candidateChannel string) error {
+	if served == nil {
+		return nil
+	}
+	if build <= served.Build {
+		return fmt.Errorf("build %d is not newer than the one served (%d): is this machine's clock right?", build, served.Build)
+	}
+	if served.Commit == "" || served.Commit == commit {
+		return nil
+	}
+	ok, err := isAncestor(served.Commit, commit)
+	if err != nil {
+		return fmt.Errorf("cannot tell whether the served release's commit %.12s comes before this one (git fetch?): %w", served.Commit, err)
+	}
+	if ok {
+		return nil
+	}
+	if len(specs) == 0 {
+		return fmt.Errorf("the served release's commit %.12s is not an ancestor of %.12s: this would publish an older branch as newer", served.Commit, commit)
+	}
+	return verifyReleaseContinuity(served, build, commit, candidateVersion, candidateChannel, specs)
+}
+
+// verifyReleaseContinuity is the publication-side twin of Build.Hold for an
+// off-main served pin. It reuses the same strict stable-version and commit
+// rules as the client, and additionally requires the served manifest's own
+// ancestors list to be present, decodable and to contain its commit.
+func verifyReleaseContinuity(served *Manifest, build int64, commit, candidateVersion, candidateChannel string, specs []string) error {
+	pins, err := ParseReleasePins(specs)
+	if err != nil {
+		return fmt.Errorf("invalid --supersedes: %w", err)
+	}
+	candidate := &Manifest{Version: candidateVersion, Channel: candidateChannel, Commit: commit, Supersedes: pins}
+	if err := candidate.ValidateSupersedes(); err != nil {
+		return fmt.Errorf("supersedes continuity does not verify: %w", err)
+	}
+	if served.Channel != "" && served.Channel != ChannelStable {
+		return fmt.Errorf("the served release is on channel %q, not stable", served.Channel)
+	}
+	servedVersion, err := parseStableReleaseVersion(served.Version)
+	if err != nil {
+		return fmt.Errorf("the served release version %q is not a stable X.Y.Z release", served.Version)
+	}
+	candidateRelease, _ := parseStableReleaseVersion(candidateVersion)
+	if !servedVersion.less(candidateRelease) {
+		return fmt.Errorf("candidate %s is not newer than the served %s", candidateVersion, served.Version)
+	}
+	if !fullCommitID(served.Commit) {
+		return fmt.Errorf("the served release commit %q must be a full 40-hex id", served.Commit)
+	}
+	if _, err := served.Contains(served.Commit); err != nil {
+		return fmt.Errorf("the served manifest's ancestors are missing or unreadable (%w); it cannot attest continuity", err)
+	}
+	for _, pin := range pins {
+		if !strings.EqualFold(pin.Commit, served.Commit) {
+			continue
+		}
+		if pin.Version != served.Version {
+			return fmt.Errorf("supersedes pin %.8s version %s does not match served version %s",
+				pin.Commit, pin.Version, served.Version)
+		}
+		return nil
+	}
+	return fmt.Errorf("the served commit %.12s is not listed in the verified supersedes pins", served.Commit)
+}
+
 func fullCommitID(s string) bool {
 	if len(s) != 40 {
 		return false
