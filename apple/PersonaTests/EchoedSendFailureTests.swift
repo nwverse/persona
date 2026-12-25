@@ -7,7 +7,7 @@ import Testing
 /// `client_msg_id`, come in while the request is out and take its bubble. Whatever the send then turns out to be must still
 /// be said: a refusal with its Retry, an unknown outcome checked with the hub before anything goes again.
 @MainActor
-@Suite(.serialized)
+@Suite(.serialized, .timeLimit(.minutes(1)))
 struct EchoedSendFailureTests {
     private let key = SessionKey(machineID: "m", sessionID: "echoed")
     private let messages = "/api/v1/sessions/m/echoed/messages"

@@ -135,8 +135,10 @@ extension AppModel {
     /// Still running, or the hub out of reach: asked again later. Anything else: it may have gone or not, which the bubble
     /// says; sending it again is the user's call (`retry`). A hub that keeps no receipts cannot say: the words settle it there.
     private func checkEchoed(_ key: SessionKey, _ id: UUID) {
-        guard features(key.group).contains("client_ops") else {
-            if outboxLinkUp(key.group) { chat(key).forgetEchoed(id) }
+        let offers = features(key.group)
+        guard offers.contains("client_ops") else {
+            // Not known yet while the hub was never reached in this run.
+            if !offers.isEmpty || outboxLinkUp(key.group) { chat(key).forgetEchoed(id) }
             return
         }
         guard checkingEchoed.insert(id).inserted else { return }
