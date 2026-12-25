@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/cindy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -95,7 +96,7 @@ func TestBridgeReportedBotmuxPreview(t *testing.T) {
 	t.Run("Cindy", func(t *testing.T) {
 		h := &runtimeConn{}
 		for _, step := range steps {
-			result, _ := mapCindySessionRow(cindyDBRow{ID: "sample", ListPreview: step.reply}, false, false, nil)
+			result, _ := cindy.MapSessionRow(cindy.DBRow{ID: "sample", ListPreview: step.reply}, false, false, nil)
 			raw, err := json.Marshal(result)
 			if err != nil {
 				t.Fatal(err)

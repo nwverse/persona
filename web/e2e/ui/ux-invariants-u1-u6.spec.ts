@@ -25,6 +25,7 @@ import {
   expectEscapeRestoresFocus,
   expectFocusContained,
   expectLayoutInvariants,
+  expectModalInitialFocus,
   expectTabCycle,
   expectTabReaches,
 } from "./helpers/layout-focus-invariants";
@@ -1123,41 +1124,48 @@ test("D5 mobile approval surface: Escape on the panel closes it and restores foc
   await expectEscapeRestoresFocus(page, { overlay: panel, trigger });
 });
 
-test("D5 pinned defect: mobile approval side panel leaves keyboard focus untrapped behind the fixed overlay", async ({ openApp, page }) => {
-  // Pre-existing production defect pinned as a repro test (docs/review/ux-invariants.md U6 layout/focus rules):
-  // web/src/views/shell/overlays/SidePanel.tsx:387-401 renders the narrow side panel as a fixed full-screen <aside>
-  // with tabIndex={-1} and Escape handling only; it has no role="dialog"/aria-modal and no Tab trap. It is mounted by
-  // SidePanelHost (web/src/App.tsx:158-170, which renders <SidePanel /> at line 166), while main and sidebar stay
-  // interactive. Tabbing past the panel's last control lands on the background page. This pin asserts the observed
-  // defect and fails closed once the panel becomes a modal trap.
+test("D5 mobile approval surface: the side panel is a modal focus trap with full forward/reverse Tab cycles, focus rings and Escape focus restoration", async ({ openApp, page }) => {
+  // docs/review/ux-invariants.md U6 layout/focus rules: on a narrow screen SidePanel.tsx renders the fixed overlay
+  // as a modal dialog (role="dialog", aria-modal="true"), makes the page behind inert, moves focus to its first
+  // visible control, keeps forward Tab and reverse Shift+Tab inside its full control cycle with visible focus rings,
+  // recovers focus that escapes, and returns focus to the trigger on Escape.
   await openApp({ viewport: { width: 390, height: 844 }, api: approvalApi });
   await openSplitPanelAgent(page);
   const panel = page.locator("aside[data-side-panel]");
   await expect(panel).toBeVisible();
+  expect(await panel.getAttribute("role"), "narrow overlay is role=dialog").toBe("dialog");
+  expect(await panel.getAttribute("aria-modal"), "narrow overlay is aria-modal=true").toBe("true");
+  await expect(page.locator("[data-app-shell] > main").first()).toHaveJSProperty("inert", true);
   await settleAnimations(panel);
-  expect(await panel.getAttribute("role"), "pinned: fixed overlay lacks role=dialog").toBeNull();
-  expect(await panel.getAttribute("aria-modal"), "pinned: fixed overlay lacks aria-modal").toBeNull();
-  const mainInert = await page.locator("[data-app-shell] > main").first().evaluate((el) => (el as HTMLElement).inert);
-  expect(mainInert, "pinned: main stays interactive behind the fixed overlay").toBe(false);
-  await panel.locator("button").first().focus();
-  let escaped: string | null = null;
-  for (let step = 0; step < 32; step++) {
-    await page.keyboard.press("Tab");
-    const active = await page.evaluate(() => {
-      const el = document.activeElement as HTMLElement | null;
-      const aside = document.querySelector("aside[data-side-panel]");
-      return {
-        inPanel: Boolean(el && aside && aside.contains(el)),
-        tag: el?.tagName ?? "",
-        label: (el?.getAttribute("aria-label") || el?.textContent || "").trim().replace(/\s+/g, " ").slice(0, 40),
-      };
-    });
-    if (!active.inPanel) {
-      escaped = `${active.tag}:${active.label}`;
-      break;
-    }
-  }
-  expect(escaped, "pinned: keyboard focus currently escapes the fixed approval panel to the page behind").not.toBeNull();
+  const initial = await expectModalInitialFocus(page, { scope: "aside[data-side-panel]" });
+  expect(initial.present, "initial focus is on a real control inside the panel").toBe(true);
+  expect(initial.inRoot, "initial focus is inside the approval panel").toBe(true);
+
+  // Focus escaping to an outside body-level control is pulled back inside the modal.
+  const escaped = await page.evaluate(() => {
+    const probe = document.createElement("button");
+    probe.id = "d5-sidepanel-focus-probe";
+    probe.textContent = "Outside probe";
+    document.body.append(probe);
+    probe.focus();
+    const inside = Boolean(document.activeElement && document.querySelector("aside[data-side-panel]")?.contains(document.activeElement));
+    const activeLabel = (document.activeElement?.getAttribute("aria-label") || document.activeElement?.textContent || "").trim();
+    probe.remove();
+    return { inside, activeLabel };
+  });
+  expect(escaped.inside, `focus escaping outside the panel returns inside (found ${escaped.activeLabel})`).toBe(true);
+
+  // Full closed cycles: forward Tab visits every visible focusable control and wraps from the last to the first;
+  // reverse Shift+Tab visits them in reverse and wraps from the first to the last. Non-text controls show a visible ring.
+  const cycle = await expectTabCycle(page, { scope: "aside[data-side-panel]", minControls: 2, requireFocusRing: true, focusRevealMs: 500 });
+  expect(cycle.labels.length, "initial visible focusable controls inside the approval panel").toBeGreaterThanOrEqual(2);
+  expect(cycle.count, "cycle visits at least every initially visible control").toBeGreaterThanOrEqual(cycle.labels.length);
+  expect(cycle.steps.length, "forward and reverse cycle steps were exercised").toBeGreaterThanOrEqual(cycle.count * 2);
+
+  const trigger = page.locator(`[data-running-agent="${MACHINE.id}/${AGENT_ID}"]`);
+  await panel.getByRole("button", { name: "Close panel" }).focus();
+  await expectEscapeRestoresFocus(page, { overlay: panel, trigger });
+  await expect(page.locator("[data-app-shell] > main").first()).toHaveJSProperty("inert", false);
 });
 
 // ── R4: main-thread work stays bounded with chat size ─────────────────────────────────────────────────────────

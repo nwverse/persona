@@ -190,3 +190,82 @@ test('a crashed assistant group leader cannot leave its native server descendant
     catch (err) { if (err.code === 'ENOENT') return true; throw err }
   })
 })
+
+function attributionPool(options = {}) {
+  let timestamp = 1_000
+  const created = []
+  const stopped = []
+  const events = []
+  const pool = createAssistantWorkers({
+    limit: options.limit ?? 2,
+    idleMs: options.idleMs ?? 100,
+    now: () => timestamp,
+    busy: () => false,
+    retiring: () => {},
+    onAttribution: (event) => events.push(event),
+    create: async (worker) => {
+      created.push(worker)
+      return { stop: async () => stopped.push(worker.generation) }
+    },
+  })
+  return {
+    pool, events, stopped,
+    advance(ms) { timestamp += ms },
+  }
+}
+
+test('worker attribution distinguishes cold start, reuse and generation', async () => {
+  const { pool, events } = attributionPool()
+  const session = { id: 'sess-1', prompt: 'secret prompt text' }
+  const first = await pool.acquire(session)
+  const second = await pool.acquire(session)
+  assert.equal(first, second)
+  assert.equal(events.filter((e) => e.event === 'worker_start').length, 1)
+  const started = events.find((e) => e.event === 'worker_start')
+  assert.equal(started.start_type, 'cold_start')
+  assert.equal(started.session, 'sess-1')
+  assert.equal(started.generation, 1)
+  const reused = events.filter((e) => e.event === 'worker_reuse')
+  assert.equal(reused.length, 1)
+  assert.equal(reused[0].start_type, 'reuse')
+  assert.equal(reused[0].generation, 1)
+  assert.ok(!JSON.stringify(events).includes('secret prompt text'), 'attribution must not carry prompt text')
+  await pool.stop()
+})
+
+test('capacity eviction records the capacity reason and idle span without sleeping', async () => {
+  const { pool, events, advance } = attributionPool({ limit: 1 })
+  const session = { id: 'sess-cap' }
+  const worker = await pool.acquire(session)
+  pool.release(worker)
+  advance(250)
+  const replacement = await pool.reserve({})
+  pool.bind(replacement, { id: 'sess-cap-2' })
+  const exit = events.find((e) => e.event === 'worker_exit' && e.session === 'sess-cap')
+  assert.ok(exit, 'expected an exit event for the evicted worker')
+  assert.equal(exit.reason, 'capacity')
+  assert.equal(exit.idle_ms, 250)
+  assert.equal(exit.generation, 1)
+  await pool.stop()
+})
+
+test('idle reap records the idle reason and idle span', async () => {
+  const { pool, events, advance } = attributionPool({ idleMs: 100 })
+  const worker = await pool.acquire({ id: 'sess-idle' })
+  pool.release(worker)
+  advance(101)
+  await pool.reap()
+  const exit = events.find((e) => e.event === 'worker_exit' && e.session === 'sess-idle')
+  assert.equal(exit.reason, 'idle')
+  assert.equal(exit.idle_ms, 101)
+  await pool.stop()
+})
+
+test('shutdown attributes the stopping reason and keeps the bounded ring', async () => {
+  const { pool, events } = attributionPool()
+  await pool.acquire({ id: 'sess-stop' })
+  await pool.stop()
+  const exit = events.find((e) => e.event === 'worker_exit')
+  assert.equal(exit.reason, 'stopping')
+  assert.equal(pool.attributionEvents.length, events.length)
+})

@@ -1,6 +1,4 @@
-//go:build !node_shard || node_assistant
-
-package node
+package assistant
 
 import (
 	"os"
@@ -17,11 +15,11 @@ func TestPrepareSpaceDir(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	md, err := prepareSpaceDir(dir, spacePrepare{Slug: "qa-plain", InitialSpaceMD: "# QA plain\n"})
+	md, err := PrepareSpaceDir(dir, SpacePrepare{Slug: "qa-plain", InitialSpaceMD: "# QA plain\n"})
 	if err != nil || md != "# QA plain\n" {
 		t.Fatalf("first prepare: %q %v", md, err)
 	}
-	for _, sub := range append([]string{""}, spaceFolders...) {
+	for _, sub := range append([]string{""}, SpaceFolders...) {
 		fi, err := os.Stat(filepath.Join(dir, sub))
 		if err != nil || !fi.IsDir() || fi.Mode().Perm() != 0o700 {
 			t.Errorf("%q: %v %v", sub, fi, err)
@@ -30,13 +28,13 @@ func TestPrepareSpaceDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "SPACE.md"), []byte("# Mine\n\nAnswer briefly.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if md, err := prepareSpaceDir(dir, spacePrepare{Slug: "qa-plain", InitialSpaceMD: "# QA plain\n"}); err != nil || md != "# Mine\n\nAnswer briefly.\n" {
+	if md, err := PrepareSpaceDir(dir, SpacePrepare{Slug: "qa-plain", InitialSpaceMD: "# QA plain\n"}); err != nil || md != "# Mine\n\nAnswer briefly.\n" {
 		t.Errorf("the user's SPACE.md is kept: %q %v", md, err)
 	}
-	if _, err := prepareSpaceDir(dir, spacePrepare{Slug: "qa-other"}); err == nil {
+	if _, err := PrepareSpaceDir(dir, SpacePrepare{Slug: "qa-other"}); err == nil {
 		t.Error("another track's slug: accepted")
 	}
-	if _, err := prepareSpaceDir(filepath.Join(root, "assistant"), spacePrepare{Slug: "assistant"}); err == nil {
+	if _, err := PrepareSpaceDir(filepath.Join(root, "assistant"), SpacePrepare{Slug: "assistant"}); err == nil {
 		t.Error("the assistant's directory: accepted")
 	}
 	elsewhere := filepath.Join(t.TempDir(), "secret.md")
@@ -50,37 +48,37 @@ func TestPrepareSpaceDir(t *testing.T) {
 	if err := os.Symlink(elsewhere, filepath.Join(linked, "SPACE.md")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prepareSpaceDir(linked, spacePrepare{Slug: "qa-linked"}); err == nil {
+	if _, err := PrepareSpaceDir(linked, SpacePrepare{Slug: "qa-linked"}); err == nil {
 		t.Error("a SPACE.md that is a link: read")
 	}
 
-	got := spaceInstructions("# Baseline\n\n", "# Mine\n")
+	got := SpaceInstructions("# Baseline\n\n", "# Mine\n")
 	if got != "# Baseline\n\n# Mine\n" {
 		t.Errorf("instructions = %q", got)
 	}
 	path := filepath.Join(dir, "CLAUDE.md")
-	if err := writeIfChanged(path, []byte(got)); err != nil {
+	if err := WriteIfChanged(path, []byte(got)); err != nil {
 		t.Fatal(err)
 	}
 	before, _ := os.Stat(path)
-	if err := writeIfChanged(path, []byte(got)); err != nil {
+	if err := WriteIfChanged(path, []byte(got)); err != nil {
 		t.Fatal(err)
 	}
 	after, _ := os.Stat(path)
 	if !os.SameFile(before, after) {
 		t.Error("the same instructions were written again")
 	}
-	if err := writeIfChanged(path, []byte(got+"more\n")); err != nil {
+	if err := WriteIfChanged(path, []byte(got+"more\n")); err != nil {
 		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(path); !strings.HasSuffix(string(b), "more\n") {
 		t.Errorf("changed instructions not written: %q", b)
 	}
-	long := strings.Repeat("x", spaceMDLimit+10)
+	long := strings.Repeat("x", SpaceMDLimit+10)
 	if err := os.WriteFile(filepath.Join(dir, "SPACE.md"), []byte(long), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if md, err := readSpaceMD(filepath.Join(dir, "SPACE.md")); err != nil || len(md) > spaceMDLimit+200 || !strings.Contains(md, "longer than 64 KB") {
+	if md, err := ReadSpaceMD(filepath.Join(dir, "SPACE.md")); err != nil || len(md) > SpaceMDLimit+200 || !strings.Contains(md, "longer than 64 KB") {
 		t.Errorf("a long SPACE.md: %d %v", len(md), err)
 	}
 }

@@ -88,7 +88,10 @@ type Kernel struct {
 	// slots is keyed by module id + NUL + declared schedule slot name.
 	slots     map[string]modapi.ScheduleConsumer
 	slotOrder []string
-	ports     modapi.Ports
+	// events is keyed by the declared internal event name.
+	events     map[string]modapi.EventConsumer
+	eventOrder []string
+	ports      modapi.Ports
 }
 
 // LoadedModule is the runtime identity and feature flag of an admitted built-in.
@@ -130,7 +133,7 @@ type Check func(routes iter.Seq2[string, http.HandlerFunc], tools []string) erro
 // Load admits the enabled modules in dependency order and checks their contributions against the host namespace.
 func (l *Loader) Load(off func(string) bool, check Check) *Kernel {
 	logf := l.logf
-	k := &Kernel{skipped: map[string]string{}, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]*modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, slots: map[string]modapi.ScheduleConsumer{}, ports: l.ports}
+	k := &Kernel{skipped: map[string]string{}, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]*modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, slots: map[string]modapi.ScheduleConsumer{}, events: map[string]modapi.EventConsumer{}, ports: l.ports}
 	skip := func(id, why string) {
 		k.skipped[id] = why
 		if why != switchedOffReason {
@@ -214,7 +217,7 @@ func (l *Loader) Load(off func(string) bool, check Check) *Kernel {
 		pending = slices.Delete(pending, next, next+1)
 		h := l.registrations[c.info.ID]
 		if h == nil {
-			h = &host{info: c.info, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]*modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, slots: map[string]modapi.ScheduleConsumer{}, ports: l.ports, logf: logf}
+			h = &host{info: c.info, settings: map[string]modapi.Setting{}, routes: map[string]http.HandlerFunc{}, tools: map[string]*modapi.MCPTool{}, jobs: map[string]modapi.BackgroundJob{}, slots: map[string]modapi.ScheduleConsumer{}, events: map[string]modapi.EventConsumer{}, ports: l.ports, logf: logf}
 			if err := c.m.Register(h); err != nil {
 				skip(c.info.ID, "register: "+err.Error())
 				continue
@@ -257,11 +260,22 @@ func (k *Kernel) take(h *host, check Check) error {
 			return fmt.Errorf("schedule slot %s is another module's", key)
 		}
 	}
+	for name := range h.events {
+		if _, ok := k.events[name]; ok {
+			return fmt.Errorf("event source %s is another module's", name)
+		}
+	}
 	// Every manifest-declared slot needs a live consumer; a declared but
 	// unregistered slot cannot admit or consume work.
 	for _, name := range h.info.Schedules {
 		if _, ok := h.slots[slotKey(h.info.ID, name)]; !ok {
 			return fmt.Errorf("schedule slot %q is not registered", name)
+		}
+	}
+	// A declared event source likewise needs a live consumer.
+	for _, name := range h.info.Events {
+		if _, ok := h.events[name]; !ok {
+			return fmt.Errorf("event source %q is not registered", name)
 		}
 	}
 	if check != nil {
@@ -288,6 +302,10 @@ func (k *Kernel) take(h *host, check Check) error {
 		k.slots[key] = consumer
 	}
 	k.slotOrder = append(k.slotOrder, h.slotOrder...)
+	for name, consumer := range h.events {
+		k.events[name] = consumer
+	}
+	k.eventOrder = append(k.eventOrder, h.eventOrder...)
 	return nil
 }
 
@@ -473,6 +491,8 @@ type host struct {
 	jobOrder   []string
 	slots      map[string]modapi.ScheduleConsumer
 	slotOrder  []string
+	events     map[string]modapi.EventConsumer
+	eventOrder []string
 	ports      modapi.Ports
 	logf       func(format string, args ...any)
 }
