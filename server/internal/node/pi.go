@@ -45,9 +45,6 @@ func (n *Node) claimVisitor(before map[string]bool, id string, st sessionState) 
 // piResumeWait is how long a resume in the engine waits for the pi it started to list the session (its extension).
 var piResumeWait = 30 * time.Second
 
-// validPane: a pane id a runtime may name.
-func validPane(p string) bool { return light.ValidPane(p) }
-
 // piSession is the session the pi in pane a runs: what herdr's pi integration reported (its session file), else what
 // the extension in it said (the pane in its list), else the pane a resume of ours started it in.
 func (n *Node) piSession(a host.Agent) string {

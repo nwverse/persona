@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -339,7 +340,7 @@ func (n *Node) linkCodexSidesIn(list []proto.Session, pass *codexListPass) {
 			parents[codexSourceID(home, id, cfg.LegacyHome)] = codexSourceID(home, row.AttachedParent, cfg.LegacyHome)
 		}
 	}
-	linkSideSessions(list, parents)
+	desktop.LinkSideSessions(list, parents)
 	n.codexPendingRows(list)
 }
 

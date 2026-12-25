@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -87,7 +88,7 @@ func (n *Node) rememberAssistantExitError(id, text, kind string, retiring *assis
 	if path := n.transcriptPath(id); path != "" {
 		if st, err := os.Stat(path); err == nil {
 			m := n.meta(path, st)
-			rev, lastText = st.Size(), snippet(assistantAnswer(m))
+			rev, lastText = st.Size(), snippet(nodeassistant.AnswerText(m.answer, m.lastText))
 		}
 	}
 

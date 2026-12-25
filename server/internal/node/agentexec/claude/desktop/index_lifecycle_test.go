@@ -67,7 +67,7 @@ func TestClaudeDesktopWindowsIndexLocations(t *testing.T) {
 	writeIndexEntryFixture(t, local, current, current, false, []string{prior}, `,"cwd":`+string(extra)+`,"originCwd":`+string(origin))
 	writeIndexEntryFixture(t, roaming, archived, archived, true, nil, "")
 	writeIndexEntryFixture(t, store, packaged, packaged, false, nil, "")
-	x := ReadIndexDirs(ClaudeDataDirs(home, "windows", "", ""))
+	x := ReadIndexDirs(claudeDesktopDataDirs(home, "windows", "", ""))
 	if !x.Listed(current) || !x.Listed(packaged) || x.Listed(archived) || !x.Hidden(archived, nil) {
 		t.Fatalf("desktop visibility = %v", x.Visible)
 	}

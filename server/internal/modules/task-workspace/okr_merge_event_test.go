@@ -3,12 +3,41 @@ package taskworkspace
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
+	"pgregory.net/rapid"
 )
+
+// busyAwareEventPort mirrors the scheduler's occurrence mutual exclusion: a
+// second event run for the same owned task while one is live receives
+// ErrOwnedRunBusy instead of executing the fake twice. Crash recovery then
+// distinguishes a live in-process run (busy, coalesce) from an interrupted
+// record left by a previous process (the call runs the stable occurrence).
+type busyAwareEventPort struct {
+	modapi.SchedulePort
+	mu      sync.Mutex
+	running bool
+}
+
+func (p *busyAwareEventPort) RunOwnedEvent(ctx context.Context, ownerKey, eventKey, eventName string, mergedAt time.Time) (modapi.OwnedEventRun, error) {
+	p.mu.Lock()
+	if p.running {
+		p.mu.Unlock()
+		return modapi.OwnedEventRun{RunID: modapi.ScheduleRunID("run-busy")}, modapi.ErrOwnedRunBusy
+	}
+	p.running = true
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.running = false
+		p.mu.Unlock()
+	}()
+	return p.SchedulePort.RunOwnedEvent(ctx, ownerKey, eventKey, eventName, mergedAt)
+}
 
 type fakeMergeDeliveryPort struct {
 	modapi.WorkspaceConfigPort
@@ -16,9 +45,13 @@ type fakeMergeDeliveryPort struct {
 	delivery     modapi.WorkspaceMergeDelivery
 	err          error
 	confirmCalls int
+	// echoProof returns the proof supplied to the confirmation call, letting
+	// tests drive distinct delivery identities without reconfiguring the
+	// fixed fixture delivery.
+	echoProof bool
 }
 
-func (f *fakeMergeDeliveryPort) ConfirmWorkspaceMerge(_ context.Context, _ modapi.WorkspaceTaskID, _ modapi.WorkspaceMergeProof) (modapi.WorkspaceMergeDelivery, bool, error) {
+func (f *fakeMergeDeliveryPort) ConfirmWorkspaceMerge(_ context.Context, _ modapi.WorkspaceTaskID, proof modapi.WorkspaceMergeProof) (modapi.WorkspaceMergeDelivery, bool, error) {
 	f.confirmCalls++
 	if f.err != nil {
 		return modapi.WorkspaceMergeDelivery{}, false, f.err
@@ -26,7 +59,11 @@ func (f *fakeMergeDeliveryPort) ConfirmWorkspaceMerge(_ context.Context, _ modap
 	if !f.found {
 		return modapi.WorkspaceMergeDelivery{}, false, nil
 	}
-	return f.delivery, true, nil
+	delivery := f.delivery
+	if f.echoProof {
+		delivery.Proof = proof
+	}
+	return delivery, true, nil
 }
 
 // mergeEventFixture arms the owned task with the separate event grant and a
@@ -54,6 +91,7 @@ func mergeEventFixture(t *testing.T) (*okrStore, *fakeSchedulePort, *fakeMergeDe
 	}
 	adapter := &fakeMergeDeliveryPort{found: true, delivery: delivery}
 	s.delivery = adapter
+	s.owned = &busyAwareEventPort{SchedulePort: port}
 	return s, port, adapter, b, proof
 }
 
@@ -304,4 +342,445 @@ func controlsPatch(b collectionBinding, authorized bool) okrwire.ControlsPatch {
 		TenureID:             okrwire.TenureID(b.Tenure),
 		CollectionAuthorized: &authorized,
 	}
+}
+
+// mergeEventKeyFor derives the stable admission key for one proof through the
+// same preparation path production uses.
+func mergeEventKeyFor(t *testing.T, s *okrStore, b collectionBinding, proof modapi.WorkspaceMergeProof) string {
+	t.Helper()
+	prepared, err := s.prepareMergeCollection(t.Context(), []mergeCollectionCandidate{{
+		direction: modapi.WorkspaceDirectionID(b.Direction),
+		tenure:    modapi.WorkspaceTenureID(b.Tenure),
+		proof:     proof,
+	}})
+	if err != nil {
+		t.Fatalf("prepare merge key: %v", err)
+	}
+	return prepared.key
+}
+
+// seedMergeAdmission writes a record in the chosen crash-interrupted state
+// without running the scheduler, simulating a manager exit after the CAS.
+func seedMergeAdmission(t *testing.T, s *okrStore, b collectionBinding, proof modapi.WorkspaceMergeProof, state, runID string) string {
+	t.Helper()
+	key := mergeEventKeyFor(t, s, b, proof)
+	admission := mergeEventAdmission{
+		DirectionID: b.Direction,
+		TenureID:    b.Tenure,
+		TodoID:      "todo-1",
+		EventKey:    key,
+		Proof:       proof,
+		State:       state,
+		RunID:       runID,
+		UpdatedAt:   s.now().UTC(),
+	}
+	if err := s.putMergeEvent(t.Context(), admission, 0); err != nil {
+		t.Fatalf("seed admission %q: %v", state, err)
+	}
+	return key
+}
+
+func distinctMergeProof(base modapi.WorkspaceMergeProof, number string, at time.Time) modapi.WorkspaceMergeProof {
+	other := base
+	other.PRURL = base.Repository.CanonicalURL + "/pull/" + number
+	// An untyped constant keeps the commit OID type inside modapi's aliases.
+	other.ResultOID = "3333333333333333333333333333333333333333"
+	other.MergedAt = at
+	return other
+}
+
+func loadMergeAdmission(t *testing.T, s *okrStore, b collectionBinding, key string) *mergeEventAdmission {
+	t.Helper()
+	admission, err := s.loadMergeEvent(t.Context(), b.Direction, b.Tenure, key)
+	if err != nil {
+		t.Fatalf("load admission: %v", err)
+	}
+	return admission
+}
+
+func committedObservations(t *testing.T, s *okrStore, b collectionBinding) int {
+	t.Helper()
+	rows, err := s.loadObservations(t.Context(), b.Direction, b.Tenure, "cycle")
+	if err != nil {
+		t.Fatalf("load observations: %v", err)
+	}
+	return len(rows)
+}
+
+// TestMergeEventResumesAcceptedAdmissionAfterInterruption covers the crash
+// window after the accepted CAS but before the node run started. A duplicate
+// event resumes the same key under its stable run id and commits once.
+func TestMergeEventResumesAcceptedAdmissionAfterInterruption(t *testing.T) {
+	ctx := t.Context()
+	s, port, _, b, proof := mergeEventFixture(t)
+	port.runPayload = manualPayload(t, s)
+	key := seedMergeAdmission(t, s, b, proof, modapi.ManualStateAccepted, "")
+
+	if err := s.HandleEvent(ctx, mergeEvent(t, proof)); err != nil {
+		t.Fatalf("resume accepted event: %v", err)
+	}
+	if len(port.eventCalls) != 1 || port.eventCalls[0].eventKey != key {
+		t.Fatalf("event calls = %+v, want one for %q", port.eventCalls, key)
+	}
+	admission := loadMergeAdmission(t, s, b, key)
+	if admission == nil || admission.State != modapi.ManualStateCommitted {
+		t.Fatalf("admission=%+v, want committed", admission)
+	}
+	if admission.RunID != "run-"+key {
+		t.Fatalf("run id = %q, want stable run-%q", admission.RunID, key)
+	}
+	if n := committedObservations(t, s, b); n != 1 {
+		t.Fatalf("observations = %d, want 1", n)
+	}
+
+	// Repeated delivery after commit never runs or ingests again.
+	if err := s.HandleEvent(ctx, mergeEvent(t, proof)); err != nil {
+		t.Fatalf("duplicate after commit: %v", err)
+	}
+	if len(port.eventCalls) != 1 {
+		t.Fatalf("committed key replayed: %+v", port.eventCalls)
+	}
+	if n := committedObservations(t, s, b); n != 1 {
+		t.Fatalf("observations after duplicate = %d, want 1", n)
+	}
+}
+
+// TestMergeEventResumesExecutionAdmissionAfterArtifactCrash covers the window
+// after the accepted->execution CAS but before the ledger batch committed.
+func TestMergeEventResumesExecutionAdmissionAfterArtifactCrash(t *testing.T) {
+	ctx := t.Context()
+	s, port, _, b, proof := mergeEventFixture(t)
+	port.runPayload = manualPayload(t, s)
+	key := mergeEventKeyFor(t, s, b, proof)
+	admission := mergeEventAdmission{
+		DirectionID: b.Direction,
+		TenureID:    b.Tenure,
+		TodoID:      "todo-1",
+		EventKey:    key,
+		Proof:       proof,
+		State:       modapi.ManualStateExecution,
+		RunID:       "run-" + key,
+		UpdatedAt:   s.now().UTC(),
+	}
+	if err := s.putMergeEvent(ctx, admission, 0); err != nil {
+		t.Fatalf("seed execution admission: %v", err)
+	}
+
+	if err := s.HandleEvent(ctx, mergeEvent(t, proof)); err != nil {
+		t.Fatalf("resume execution event: %v", err)
+	}
+	if len(port.eventCalls) != 1 {
+		t.Fatalf("event calls = %+v, want one resume", port.eventCalls)
+	}
+	got := loadMergeAdmission(t, s, b, key)
+	if got == nil || got.State != modapi.ManualStateCommitted || got.RunID != "run-"+key {
+		t.Fatalf("admission=%+v, want committed with stable run id", got)
+	}
+	if n := committedObservations(t, s, b); n != 1 {
+		t.Fatalf("observations = %d, want 1", n)
+	}
+}
+
+// TestMergeEventRecoversBlockerAndAdmitsLaterDelivery verifies a different
+// delivery is not permanently suppressed by an interrupted active row: the
+// blocker is resumed first, then the new delivery runs.
+func TestMergeEventRecoversBlockerAndAdmitsLaterDelivery(t *testing.T) {
+	ctx := t.Context()
+	s, port, adapter, b, proof1 := mergeEventFixture(t)
+	adapter.echoProof = true
+	port.runPayload = manualPayload(t, s)
+	key1 := seedMergeAdmission(t, s, b, proof1, modapi.ManualStateAccepted, "")
+
+	proof2 := distinctMergeProof(proof1, "43", proof1.MergedAt.Add(time.Minute))
+	key2 := mergeEventKeyFor(t, s, b, proof2)
+
+	if err := s.HandleEvent(ctx, mergeEvent(t, proof2)); err != nil {
+		t.Fatalf("later delivery after interrupted blocker: %v", err)
+	}
+	if len(port.eventCalls) != 2 {
+		t.Fatalf("event calls = %+v, want blocker resume and new run", port.eventCalls)
+	}
+	if port.eventCalls[0].eventKey != key1 || port.eventCalls[1].eventKey != key2 {
+		t.Fatalf("call order = %+v", port.eventCalls)
+	}
+	for _, key := range []string{key1, key2} {
+		admission := loadMergeAdmission(t, s, b, key)
+		if admission == nil || admission.State != modapi.ManualStateCommitted {
+			t.Fatalf("admission %s = %+v, want committed", key, admission)
+		}
+	}
+	if n := committedObservations(t, s, b); n != 2 {
+		t.Fatalf("observations = %d, want 2 distinct artifacts", n)
+	}
+}
+
+// TestMergeEventUnknownResumeUnblocksLaterDelivery closes an interrupted run
+// whose outcome is lost as unknown and confirms it no longer blocks others.
+func TestMergeEventUnknownResumeUnblocksLaterDelivery(t *testing.T) {
+	ctx := t.Context()
+	s, port, adapter, b, proof1 := mergeEventFixture(t)
+	adapter.echoProof = true
+	key1 := seedMergeAdmission(t, s, b, proof1, modapi.ManualStateAccepted, "")
+
+	port.runUnknown = true
+	port.runErr = errors.New("scheduled script completion unknown")
+	if err := s.HandleEvent(ctx, mergeEvent(t, proof1)); err != nil {
+		t.Fatalf("unknown resume: %v", err)
+	}
+	if got := loadMergeAdmission(t, s, b, key1); got == nil || got.State != modapi.ManualStateUnknown {
+		t.Fatalf("admission=%+v, want unknown", got)
+	}
+
+	port.runUnknown = false
+	port.runErr = nil
+	port.runPayload = manualPayload(t, s)
+	proof2 := distinctMergeProof(proof1, "43", proof1.MergedAt.Add(time.Minute))
+	if err := s.HandleEvent(ctx, mergeEvent(t, proof2)); err != nil {
+		t.Fatalf("delivery after unknown blocker: %v", err)
+	}
+	key2 := mergeEventKeyFor(t, s, b, proof2)
+	got := loadMergeAdmission(t, s, b, key2)
+	if got == nil || got.State != modapi.ManualStateCommitted {
+		t.Fatalf("later admission=%+v, want committed", got)
+	}
+	if len(port.eventCalls) != 2 {
+		t.Fatalf("unknown key was replayed or new key skipped: %+v", port.eventCalls)
+	}
+	if n := committedObservations(t, s, b); n != 1 {
+		t.Fatalf("observations = %d, want only the known delivery", n)
+	}
+}
+
+// TestMergeEventBusyOccurrenceIsNotTerminalized ensures a live in-process run
+// keeps ownership of its admission and a coalesced delivery creates no row.
+func TestMergeEventBusyOccurrenceIsNotTerminalized(t *testing.T) {
+	ctx := t.Context()
+	s, port, adapter, b, proof1 := mergeEventFixture(t)
+	adapter.echoProof = true
+	key1 := mergeEventKeyFor(t, s, b, proof1)
+	admission := mergeEventAdmission{
+		DirectionID: b.Direction,
+		TenureID:    b.Tenure,
+		TodoID:      "todo-1",
+		EventKey:    key1,
+		Proof:       proof1,
+		State:       modapi.ManualStateExecution,
+		RunID:       "run-" + key1,
+		UpdatedAt:   s.now().UTC(),
+	}
+	if err := s.putMergeEvent(ctx, admission, 0); err != nil {
+		t.Fatalf("seed execution admission: %v", err)
+	}
+
+	port.busy = true
+	proof2 := distinctMergeProof(proof1, "43", proof1.MergedAt.Add(time.Minute))
+	key2 := mergeEventKeyFor(t, s, b, proof2)
+	if err := s.HandleEvent(ctx, mergeEvent(t, proof2)); err != nil {
+		t.Fatalf("busy coalesce: %v", err)
+	}
+	if len(port.eventCalls) != 0 {
+		t.Fatalf("busy run was invoked: %+v", port.eventCalls)
+	}
+	if got := loadMergeAdmission(t, s, b, key1); got == nil || got.State != modapi.ManualStateExecution {
+		t.Fatalf("live admission terminalized: %+v", got)
+	}
+	if got := loadMergeAdmission(t, s, b, key2); got != nil {
+		t.Fatalf("coalesced delivery created admission: %+v", got)
+	}
+
+	// Once the occurrence is free, the duplicate resumes and commits.
+	port.busy = false
+	port.runPayload = manualPayload(t, s)
+	if err := s.HandleEvent(ctx, mergeEvent(t, proof1)); err != nil {
+		t.Fatalf("resume after busy: %v", err)
+	}
+	if got := loadMergeAdmission(t, s, b, key1); got == nil || got.State != modapi.ManualStateCommitted {
+		t.Fatalf("admission after resume = %+v", got)
+	}
+	if len(port.eventCalls) != 1 {
+		t.Fatalf("event calls = %+v", port.eventCalls)
+	}
+}
+
+// TestMergeEventFreshAdmissionBusyClosesInsteadOfBlocking preserves the busy
+// terminal failure for an admission this observation just created.
+func TestMergeEventFreshAdmissionBusyClosesInsteadOfBlocking(t *testing.T) {
+	ctx := t.Context()
+	s, port, _, b, proof := mergeEventFixture(t)
+	port.busy = true
+
+	if err := s.HandleEvent(ctx, mergeEvent(t, proof)); err != nil {
+		t.Fatalf("busy event: %v", err)
+	}
+	key := mergeEventKeyFor(t, s, b, proof)
+	got := loadMergeAdmission(t, s, b, key)
+	if got == nil || got.State != modapi.ManualStateFailed || got.Reason != mergeEventBusyReason {
+		t.Fatalf("admission=%+v, want failed/%s", got, mergeEventBusyReason)
+	}
+	if len(port.eventCalls) != 0 {
+		t.Fatalf("busy scheduler recorded a run: %+v", port.eventCalls)
+	}
+}
+
+// TestMergeEventTerminalAdmissionsNeverRunAgain seeds every terminal state and
+// checks duplicate events leave them untouched.
+func TestMergeEventTerminalAdmissionsNeverRunAgain(t *testing.T) {
+	ctx := t.Context()
+	for _, state := range []string{
+		modapi.ManualStateCommitted,
+		modapi.ManualStateFailed,
+		modapi.ManualStateUnknown,
+	} {
+		t.Run(state, func(t *testing.T) {
+			s, port, _, b, proof := mergeEventFixture(t)
+			key := seedMergeAdmission(t, s, b, proof, state, "")
+			before := loadMergeAdmission(t, s, b, key)
+			if err := s.HandleEvent(ctx, mergeEvent(t, proof)); err != nil {
+				t.Fatalf("duplicate %s: %v", state, err)
+			}
+			if len(port.eventCalls) != 0 {
+				t.Fatalf("%s admission was run: %+v", state, port.eventCalls)
+			}
+			after := loadMergeAdmission(t, s, b, key)
+			if after == nil || after.State != before.State || after.UpdatedAt != before.UpdatedAt {
+				t.Fatalf("terminal admission changed: before=%+v after=%+v", before, after)
+			}
+		})
+	}
+}
+
+// TestRapidMergeEventAdmissionRecovery drives a randomized sequence of
+// interrupted-state seeds, duplicate observations and distinct deliveries with
+// random run outcomes. It checks the recovery invariants: terminal records are
+// never re-run, every run keeps its stable id, no artifact is ingested twice,
+// and a non-busy recovery never leaves an active blocker behind.
+func TestRapidMergeEventAdmissionRecovery(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		ctx := context.Background()
+		s, port, adapter, b, proof1 := mergeEventFixture(t)
+		adapter.echoProof = true
+		port.runPayload = manualPayload(t, s)
+
+		proof2 := distinctMergeProof(proof1, "43", proof1.MergedAt.Add(time.Minute))
+		key1 := mergeEventKeyFor(t, s, b, proof1)
+		key2 := mergeEventKeyFor(t, s, b, proof2)
+
+		states := []string{
+			"", // absent
+			modapi.ManualStateAccepted,
+			modapi.ManualStateExecution,
+			modapi.ManualStateCommitted,
+			modapi.ManualStateFailed,
+			modapi.ManualStateUnknown,
+		}
+		initial := states[rapid.IntRange(0, len(states)-1).Draw(rt, "initial_state")]
+		if initial != "" {
+			runID := ""
+			if initial == modapi.ManualStateExecution {
+				runID = "run-" + key1
+			}
+			seedMergeAdmission(t, s, b, proof1, initial, runID)
+		}
+
+		stableRunIDs := map[string]string{}
+		arrivals := rapid.IntRange(1, 4).Draw(rt, "arrivals")
+		for i := 0; i < arrivals; i++ {
+			useSecond := rapid.IntRange(0, 1).Draw(rt, "delivery") == 1
+			event := mergeEvent(t, proof1)
+			key := key1
+			if useSecond {
+				event = mergeEvent(t, proof2)
+				key = key2
+			}
+
+			// 0 success, 1 unknown outcome, 2 ineligible, 3 busy live run.
+			mode := rapid.IntRange(0, 3).Draw(rt, "run_mode")
+			port.busy = mode == 3
+			port.runUnknown = mode == 1
+			switch mode {
+			case 0:
+				port.runErr = nil
+			case 1:
+				port.runErr = errors.New("completion unknown")
+			case 2:
+				port.runErr = modapi.ErrScheduleNotEligible
+			}
+
+			beforeCalls := len(port.eventCalls)
+			before, loadErr := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key)
+			if loadErr != nil {
+				rt.Fatalf("load before event: %v", loadErr)
+			}
+			beforeTerminal := before != nil && !mergeEventActive(before.State)
+
+			if err := s.HandleEvent(ctx, event); err != nil {
+				rt.Fatalf("event %d (%s mode=%d): %v", i, key, mode, err)
+			}
+
+			if beforeTerminal && len(port.eventCalls) != beforeCalls {
+				rt.Fatalf("terminal admission %s was re-run: %+v", key, port.eventCalls)
+			}
+			for _, call := range port.eventCalls[beforeCalls:] {
+				if prev, ok := stableRunIDs[call.eventKey]; ok && prev != call.runID {
+					rt.Fatalf("run id changed for %s: %q vs %q", call.eventKey, prev, call.runID)
+				}
+				stableRunIDs[call.eventKey] = call.runID
+			}
+
+			a1, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key1)
+			if err != nil {
+				rt.Fatalf("load key1: %v", err)
+			}
+			a2, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key2)
+			if err != nil {
+				rt.Fatalf("load key2: %v", err)
+			}
+			if mode != 3 {
+				// Every non-busy drive settles the records it touched.
+				for _, admission := range []*mergeEventAdmission{a1, a2} {
+					if admission != nil && mergeEventActive(admission.State) {
+						rt.Fatalf("active admission remained after non-busy mode %d: %+v", mode, admission)
+					}
+				}
+			} else if useSecond && a1 != nil && mergeEventActive(a1.State) {
+				// A live blocker coalesces the new delivery without a row.
+				if a2 != nil {
+					rt.Fatalf("coalesced second delivery created %+v while %+v active", a2, a1)
+				}
+			}
+		}
+
+		rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+		if err != nil {
+			rt.Fatalf("load observations: %v", err)
+		}
+		seenObservationIDs := map[string]bool{}
+		for _, row := range rows {
+			if seenObservationIDs[string(row.ID)] {
+				rt.Fatalf("duplicate observation %s", row.ID)
+			}
+			seenObservationIDs[string(row.ID)] = true
+		}
+		committed := 0
+		for _, key := range []string{key1, key2} {
+			admission, loadErr := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key)
+			if loadErr != nil {
+				rt.Fatalf("final load %s: %v", key, loadErr)
+			}
+			if admission != nil && admission.State == modapi.ManualStateCommitted {
+				committed++
+			}
+		}
+		// A committed record seeded directly simulates a prior process's
+		// finished batch; it carries no observation created by this iteration.
+		seededCommitted := initial == modapi.ManualStateCommitted
+		wantObservations := committed
+		if seededCommitted {
+			wantObservations--
+		}
+		if len(rows) != wantObservations {
+			rt.Fatalf("observations=%d, run-committed=%d (seeded committed=%v); calls=%+v",
+				len(rows), committed, seededCommitted, port.eventCalls)
+		}
+	})
 }

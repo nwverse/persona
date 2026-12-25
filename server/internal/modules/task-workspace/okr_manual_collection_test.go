@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -418,5 +419,93 @@ func TestManualBoardHidesExecutionUntilAuthorized(t *testing.T) {
 	}
 	if !board.CollectionBinding.ManualAllowed {
 		t.Fatalf("manual not advertised after authorization: %+v", board.CollectionBinding)
+	}
+}
+
+// evidenceOnlyCommitFailure fails exactly the follow-up evidence commit while
+// letting the atomic receipt/admission batch succeed, simulating a transient
+// storage error after the manual request is already committed.
+type evidenceOnlyCommitFailure struct {
+	modapi.RecordsPort
+	fail bool
+}
+
+func (f *evidenceOnlyCommitFailure) Commit(ctx context.Context, req modapi.RecordCommitRequest) (modapi.RecordCommitResult, error) {
+	if f.fail {
+		for _, op := range req.Ops {
+			if strings.HasPrefix(string(op.Key), "se/") {
+				return modapi.RecordCommitResult{}, modapi.ErrRecordBusy
+			}
+		}
+	}
+	return f.RecordsPort.Commit(ctx, req)
+}
+
+// TestManualEvidenceBackfillsAfterAtomicCommitFailure proves that a failure of
+// the separate source-evidence write does not strand the committed admission:
+// the same run redelivery idempotently backfills evidence without re-booking the
+// receipt or observations, and a foreign run identity stays rejected.
+func TestManualEvidenceBackfillsAfterAtomicCommitFailure(t *testing.T) {
+	ctx := t.Context()
+	s, port, b := manualFixture(t)
+	port.runPayload = manualPayload(t, s)
+	failing := &evidenceOnlyCommitFailure{RecordsPort: s.records, fail: true}
+	s.records = failing
+
+	// The artifact consumer commits receipt + request atomically; only the
+	// subsequent evidence index commit is injected to fail.
+	if _, err := s.runCollection(ctx, b.Direction, b.Tenure, "req-recover"); err != nil {
+		t.Fatalf("run should surface the terminal result, not a transport error: %v", err)
+	}
+	request, err := s.loadManualRequest(ctx, b.Direction, b.Tenure, "req-recover")
+	if err != nil || request == nil {
+		t.Fatalf("committed request missing after evidence failure: %v", err)
+	}
+	if request.State != modapi.ManualStateCommitted || request.RunID == "" {
+		t.Fatalf("admission should already be committed: %+v", request)
+	}
+	observations, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	if err != nil || len(observations) != 1 {
+		t.Fatalf("receipt batch should have committed once: %d obs err=%v", len(observations), err)
+	}
+	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 0 {
+		t.Fatalf("evidence should be absent after injected failure: %d", len(evidence))
+	}
+
+	failing.fail = false
+	occurrence := modapi.ScheduleOccurrence{
+		OwnerKey:  collectionKey(b.Direction, b.Tenure),
+		TaskID:    modapi.OwnedScheduleID(b.Task),
+		RunID:     modapi.ScheduleRunID(request.RunID),
+		RequestID: modapi.ManualRequestID("req-recover"),
+	}
+	payload := manualPayload(t, s)
+	if err := s.DispatchArtifact(ctx, occurrence, payload); err != nil {
+		t.Fatalf("committed-run evidence backfill failed: %v", err)
+	}
+	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 1 {
+		t.Fatalf("evidence after backfill = %d, want 1", len(evidence))
+	}
+	observations, err = s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	if err != nil || len(observations) != 1 {
+		t.Fatalf("backfill must not book observations twice: %d err=%v", len(observations), err)
+	}
+
+	// A further redelivery stays idempotent and does not duplicate evidence.
+	if err := s.DispatchArtifact(ctx, occurrence, payload); err != nil {
+		t.Fatalf("idempotent replay failed: %v", err)
+	}
+	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 1 {
+		t.Fatalf("evidence after replay = %d, want 1", len(evidence))
+	}
+
+	// The committed request must not accept an artifact under another run id.
+	foreign := occurrence
+	foreign.RunID = modapi.ScheduleRunID("run-other")
+	if err := s.DispatchArtifact(ctx, foreign, payload); !errors.Is(err, modapi.ErrScheduleNotEligible) {
+		t.Fatalf("foreign run on committed request = %v, want NotEligible", err)
+	}
+	if evidence := sourceEvidenceFor(t, s, b); len(evidence) != 1 {
+		t.Fatalf("foreign run changed evidence: %d", len(evidence))
 	}
 }

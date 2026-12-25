@@ -1,24 +1,38 @@
-//go:build !windows && (!node_shard || node_assistant)
+//go:build !windows
 
-package node
+package assistant
 
 import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
 )
 
+func waitForProfile(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for !ok() {
+		select {
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for %s", what)
+		case <-ticker.C:
+		}
+	}
+}
+
 // Two starts share one launcher profile. Hold the first start's source read
 // open until the second has a chance to run: it must not start before the seed
 // is complete, and a failed seed must remain retryable.
 func TestAssistantProfileSeedSerializesConcurrentStarts(t *testing.T) {
-	f := cliProfileTest(t)
-	n := f.n
-	n.home = os.Getenv("HOME")
-	source := filepath.Join(n.home, ".claude")
+	home := t.TempDir()
+	source := filepath.Join(home, ".claude")
 	if err := os.MkdirAll(source, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -51,49 +65,37 @@ func TestAssistantProfileSeedSerializesConcurrentStarts(t *testing.T) {
 		writerDone <- err
 	}()
 
-	type answer struct {
-		p   *assistantProc
-		err error
+	var mu sync.Mutex
+	profile := filepath.Join(t.TempDir(), "profiles", "claude")
+	start := func(ch chan<- error) {
+		ch <- PrepareProfile(&mu, profile, source, source, []string{source}, nil, nil, nil)
 	}
-	start := func(id string, ch chan<- answer) {
-		p, err := n.spawnClaude(id, t.TempDir(), "claude", false, false, cliExec())
-		ch <- answer{p: p, err: err}
-	}
-	profile := filepath.Join(n.dir, "profiles", "claude")
-	first := make(chan answer, 1)
-	go start("a5500000-0000-4000-8000-000000000561", first)
-	waitFor(t, "first start to create the profile", func() bool {
+	first := make(chan error, 1)
+	go start(first)
+	waitForProfile(t, "first start to create the profile", func() bool {
 		_, err := os.Stat(profile)
 		return err == nil
 	})
-	second := make(chan answer, 1)
-	go start("a5500000-0000-4000-8000-000000000562", second)
+	second := make(chan error, 1)
+	go start(second)
 	returnedEarly := false
 	select {
-	case got := <-second:
+	case err := <-second:
 		returnedEarly = true
-		if got.p != nil {
-			got.p.stop()
-		}
-		if got.err != nil {
-			t.Fatalf("second start failed before the source was released: %v", got.err)
+		if err != nil {
+			t.Fatalf("second start failed before the source was released: %v", err)
 		}
 	case <-time.After(400 * time.Millisecond):
 	}
 	close(release)
-	wait := func(ch chan answer) answer {
+	wait := func(ch chan error) {
 		select {
-		case got := <-ch:
-			if got.err != nil {
-				t.Fatal(got.err)
+		case err := <-ch:
+			if err != nil {
+				t.Fatal(err)
 			}
-			if got.p != nil {
-				got.p.stop()
-			}
-			return got
 		case <-time.After(10 * time.Second):
 			t.Fatal("a start remained blocked after the source was released")
-			return answer{}
 		}
 	}
 	wait(first)
