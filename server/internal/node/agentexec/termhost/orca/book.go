@@ -110,7 +110,10 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 	if old != nil {
 		e.Persona = old.Persona
 		e.Provider = firstOf(e.Provider, old.Provider)
-		e.Title = firstOf(e.Title, old.Title)
+		e.Title, e.Named = firstOf(e.Title, old.Title), firstOf(e.Named, old.Named)
+		if e.Bot == "" { // not told whose chat it is (the bots are not read yet): what is known stands
+			e.Bot, e.Home = old.Bot, old.Home
+		}
 		e.Updated = max(e.Updated, old.Updated)
 	} else {
 		e.Persona = PersonaID(e.Orca, e.Agent, e.Provider)
@@ -119,6 +122,13 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 		}
 	}
 	e.Seen = now.UnixMilli()
+	if e.Home { // a bot has one Home Chat: the one it had before a reset is a chat like any other from now on
+		for _, o := range b.byOrca {
+			if o.Home && o.Space == e.Space && o.Orca != e.Orca {
+				o.Home, b.dirty = false, true
+			}
+		}
+	}
 	if old == nil || *old != e {
 		// Seen alone moving is not worth a write: it only orders the closed chats, and an hour does not change that.
 		if old == nil || old.Seen < e.Seen-int64(time.Hour/time.Millisecond) || EntryChanged(*old, e) {
@@ -128,6 +138,16 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 		b.byOrca[e.Orca] = &c
 	}
 	return e
+}
+
+// Name records the name somebody gave a chat in Persona. It stays the chat's after Orca has its title from it, so a
+// title that reads like one Orca gives by itself is still known for a given one.
+func (b *Book) Name(orca, name string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if e := b.byOrca[orca]; e != nil && name != "" && (e.Title != name || e.Named != name) {
+		e.Title, e.Named, b.dirty = name, name, true
+	}
 }
 
 // EntryChanged reports whether a and b differ in more than when they were last seen.
