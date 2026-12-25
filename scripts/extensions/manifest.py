@@ -44,7 +44,7 @@ RESERVED_FEATURE, RESERVED_FEATURE_PREFIX = "modules", "module."
 # Anything merged to main is signed with the official key, so code owners review them: CODEOWNERS must own each one's
 # extensions/<id>/, and scripts/ and .github/ that hold this list and that file. No extension may take one over
 # through "replaces". Adding an id here is a change to scripts/, which its code owners review.
-RESERVED_IDS = ("imessage", "office", "voice", "volc", "github", "mail")
+RESERVED_IDS = ("imessage", "office", "voice", "volc", "github", "mail", "recording")
 CODEOWNED = (".github/", "scripts/extensions/") + tuple("extensions/%s/" % i for i in RESERVED_IDS)
 CODEOWNERS = os.path.join(ROOT, ".github", "CODEOWNERS")
 CODEOWNERS_NAME = ".github/CODEOWNERS"
