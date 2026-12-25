@@ -11,9 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/recordinghost"
 )
 
-// TestRecordingC5eHandoffSealedAndLegacyRollbackLinked pins the Wave C5e default-flip state (Tracking #36339): the
-// bundled recording standard extension is enabled by default as the candidate writer, while market handoff remains
-// sealed and the legacy recordinghost writer stays linked for an explicit same-directory rollback.
+// TestRecordingC5eHandoffSealedAndLegacyRollbackLinked pins the registration (Tracking #36339): the bundled recording
+// standard extension is on whenever the candidate writer is selected, market handoff remains sealed and the legacy
+// recordinghost writer, the default one, stays linked.
 func TestRecordingC5eHandoffSealedAndLegacyRollbackLinked(t *testing.T) {
 	set := moduleswitch.Set{} // zero set: every linked module on
 
@@ -30,7 +30,7 @@ func TestRecordingC5eHandoffSealedAndLegacyRollbackLinked(t *testing.T) {
 		t.Fatal("recording standard extension is not registered in the full build")
 	}
 	if !desc.EnabledByDefault {
-		t.Error("recording standard extension must be EnabledByDefault=true after the Wave C5e default flip")
+		t.Error("recording standard extension must be EnabledByDefault=true: selecting the candidate writer needs no second switch")
 	}
 	if !desc.DisableBuiltinHandoff {
 		t.Error("recording must keep DisableBuiltinHandoff=true so no market package can take the slot during rollback")
@@ -39,7 +39,7 @@ func TestRecordingC5eHandoffSealedAndLegacyRollbackLinked(t *testing.T) {
 		t.Error("recording must keep AutoHandoff=false")
 	}
 
-	// The old writer seam and module remain linked for explicit legacy mode. Candidate mode must not construct them.
+	// The old writer seam and module remain linked. Candidate mode must not construct them.
 	if !recordinghost.InBuild(set) {
 		t.Fatal("recordinghost.InBuild is false: the legacy rollback writer seam is no longer provided")
 	}

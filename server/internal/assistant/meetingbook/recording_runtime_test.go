@@ -223,42 +223,42 @@ func TestRecordingC5dNoLegacyConstruction(t *testing.T) {
 	}
 }
 
-func TestRecordingC5eSelectionDefaultsCandidateAndRejectsCorruption(t *testing.T) {
+func TestRecordingSelectionDefaultsLegacyAndRejectsCorruption(t *testing.T) {
 	mode, err := LoadWriterMode(context.Background(), nil)
-	if err != nil || mode != WriterCandidate {
+	if err != nil || mode != WriterLegacy {
 		t.Fatalf("default = %q, %v", mode, err)
 	}
-	store := &runtimeSettingReaderStub{found: true, value: `{"mode":""}`}
-	setting, err := LoadWriterSetting(context.Background(), store)
-	if err != nil || setting.Mode != WriterCandidate {
-		t.Fatalf("empty mode = %+v, %v; want candidate", setting, err)
+	for value, want := range map[string]WriterMode{`{"mode":""}`: WriterLegacy, `{"mode":"legacy"}`: WriterLegacy, `{"mode":"candidate"}`: WriterCandidate} {
+		setting, err := LoadWriterSetting(context.Background(), &runtimeSettingReaderStub{found: true, value: value})
+		if err != nil || setting.Mode != want {
+			t.Fatalf("%s = %+v, %v; want %s", value, setting, err, want)
+		}
 	}
-	store = &runtimeSettingReaderStub{found: true, value: `{"mode":"unknown"}`}
-	if _, err := LoadWriterSetting(context.Background(), store); err == nil {
+	if _, err := LoadWriterSetting(context.Background(), &runtimeSettingReaderStub{found: true, value: `{"mode":"unknown"}`}); err == nil {
 		t.Fatal("unknown mode was accepted")
 	}
 }
 
-func TestRecordingC5eImplicitCandidateCanRollBackToLegacy(t *testing.T) {
-	rt := NewRecordingRuntime(true, WriterCandidate, nil)
-	rt.ready = true
-	rt.directoryID = "dir-1"
-	control := &runtimeFakeControl{receipt: DrainReceipt{
-		Mode: WriterCandidate, RunID: "candidate", Supported: true, Drained: true, SafeToCutover: true,
-	}}
-	rt.control = control
-	// No assistant.recording_writer row: the running candidate is the implicit default. The rollback CAS must still
-	// accept revision 0 and persist an explicit legacy selection.
+// With no assistant.recording_writer row the previous writer runs as the implicit default: the switch to the candidate
+// must accept revision 0, and the way back from it the row that saved.
+func TestRecordingImplicitDefaultCanSwitchAndGoBack(t *testing.T) {
 	store := &runtimeSettingStore{revision: 0, found: false}
-	out, err := rt.SwitchWriter(context.Background(), WriterLegacy, store)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !out.RestartRequired || out.Mode != WriterLegacy || out.Previous != WriterCandidate || store.compare != 1 {
-		t.Fatalf("rollback = %+v compare=%d", out, store.compare)
-	}
-	if store.setting.Mode != WriterLegacy || store.setting.Previous != WriterCandidate {
-		t.Fatalf("saved rollback = %+v", store.setting)
+	for i, step := range [][2]WriterMode{{WriterLegacy, WriterCandidate}, {WriterCandidate, WriterLegacy}} {
+		from, to := step[0], step[1]
+		rt := NewRecordingRuntime(true, from, nil)
+		rt.ready = true
+		rt.directoryID = "dir-1"
+		rt.control = &runtimeFakeControl{receipt: DrainReceipt{Mode: from, RunID: "run", Supported: true, Drained: true, SafeToCutover: true}}
+		out, err := rt.SwitchWriter(context.Background(), to, store)
+		if err != nil {
+			t.Fatalf("%s to %s: %v", from, to, err)
+		}
+		if !out.RestartRequired || out.Mode != to || out.Previous != from || store.compare != i+1 {
+			t.Fatalf("%s to %s = %+v compare=%d", from, to, out, store.compare)
+		}
+		if store.setting.Mode != to || store.setting.Previous != from {
+			t.Fatalf("saved %+v", store.setting)
+		}
 	}
 }
 
