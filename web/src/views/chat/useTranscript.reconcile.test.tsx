@@ -310,7 +310,7 @@ describe("useTranscript prefix-preserving tail reconciliation", () => {
       expect([...shown.backgroundFoldCache!.keys()]).toEqual(["fold:b2"]);
     });
 
-    it("drops steps asked for before the change when they are past it, and takes those before it", async () => {
+    it("drops steps asked for before the change, and reads them when asked again", async () => {
       const work = (id: string, seq: number): Item => ({ ...timed(`fold:${id}`, seq), kind: "fold", text: undefined, fold: { items: 2, tools: 2, thoughts: 0, through_seq: seq + 1, through_id: `${id}-2#0` } } as Item);
       const steps = (id: string, seq: number, told = "") => [timed(`${id}${told}#0`, seq), timed(`${id}-2#0`, seq + 1)];
       const first = work("w3", 6), second = work("w4", 10);
@@ -327,7 +327,10 @@ describe("useTranscript prefix-preserving tail reconciliation", () => {
       expect(ids()).toContain("a4-2#0");
       await answer(["from_seq=10"], page("h1", steps("w4", 10, "-old")));
       await answer(["from_seq=2&"], page("h1", steps("w2", 2)));
-      expect(await below!).toBe(false);
+      expect([await above!, await below!]).toEqual([false, false]);
+      expect(ids()).toEqual(["u2#0", "fold:w2", "a2#0", "u3#0", "fold:w3", "a3#0", "u4#0", "fold:w4", "a4-2#0"]);
+      act(() => { above = shown.expandFold(shown.items[1]!); });
+      await answer(["from_seq=2&"], page("h2", steps("w2", 2)));
       expect(await above!).toBe(true);
       expect(ids()).toEqual(["u2#0", "w2#0", "w2-2#0", "a2#0", "u3#0", "fold:w3", "a3#0", "u4#0", "fold:w4", "a4-2#0"]);
     });
