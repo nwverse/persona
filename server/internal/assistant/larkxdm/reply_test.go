@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,10 +78,13 @@ type testHost struct {
 	reusableChecks  []string
 	lang            i18n.Lang
 	locale          string
-	unrestricted    bool
+	unrestricted    atomic.Bool
 }
 
-func (h *testHost) Store() Store                     { return h.store }
+func (h *testHost) Store() Store { return h.store }
+func (h *testHost) Unrestricted(context.Context) bool {
+	return h.unrestricted.Load()
+}
 func (h *testHost) MachineID(context.Context) string { return "mac" }
 func (h *testHost) KnowledgeDir() string             { return "" }
 func (h *testHost) MemoryContents(context.Context, []string) (map[string]string, error) {
@@ -107,7 +111,7 @@ func (h *testHost) allocSessionID() string {
 	return "sess_new"
 }
 func (h *testHost) StartGuest(_ context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
-	req := testStartCall{machine: machine, sessionID: id, key: key, prompt: prompt, tools: append([]string(nil), tools...), purpose: purpose, fullSession: fullSession, unrestricted: fullSession && h.unrestricted}
+	req := testStartCall{machine: machine, sessionID: id, key: key, prompt: prompt, tools: append([]string(nil), tools...), purpose: purpose, fullSession: fullSession, unrestricted: fullSession && h.unrestricted.Load()}
 	h.starts = append(h.starts, prompt)
 	h.startReqs = append(h.startReqs, req)
 	if !fullSession && (len(tools) > 1 || purpose != "") {
@@ -202,7 +206,6 @@ func newTestService(mode string) (*Service, *testHost, *record) {
 	h := &testHost{store: &testStore{}}
 	s := &Service{newID: h.allocSessionID}
 	s.Bind(h)
-	s.SetUnrestrictedPolicy(func(context.Context) bool { return h.unrestricted })
 	rec := &record{Key: "u_guest/oc_dm", ChatID: "oc_dm", SenderID: "u_guest", MachineID: "mac",
 		SessionID: "sess_dm", RequestID: "om_1", State: stateAsked, Mode: mode, Review: "rules",
 		At: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}

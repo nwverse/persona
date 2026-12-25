@@ -223,7 +223,6 @@ func (s *Service) handoffOf(ctx context.Context, machine, session string) (strin
 
 func larkxComponent(s *Service) *larkxdm.Service {
 	s.guests.dm.Bind(larkxDMHost{s: s})
-	s.guests.dm.SetUnrestrictedPolicy(larkxdm.BoolPolicy(s.settings(context.Background()).LarkxGuestFullSessionUnrestricted))
 	return &s.guests.dm
 }
 
@@ -250,7 +249,9 @@ func (h larkxDMHost) SendOnce(ctx context.Context, machine string, params map[st
 func (h larkxDMHost) AppCall(ctx context.Context, app, method string, p, out any) error {
 	return h.s.appCall(ctx, app, method, p, out)
 }
-
+func (h larkxDMHost) Unrestricted(ctx context.Context) bool {
+	return larkxdm.BoolOn(h.s.settings(ctx).LarkxGuestFullSessionUnrestricted)
+}
 func (h larkxDMHost) SessionReusable(ctx context.Context, machine, session string) bool {
 	s, eff := h.s, h.s.guestEffectiveSession(ctx, machine, session)
 	arch, ok, _ := s.archivedRow(ctx, machine, eff)
