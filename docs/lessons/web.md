@@ -17,8 +17,12 @@
   them the cut fell inside the exchange before: its card went (it is older than the first item left) while its answer
   stayed. The rest was often under 300 px above the view, so older pages loaded by themselves, and the next batch cut
   them off again. The two rules were right one by one and fought each other on the screen.
-- Cut only by whole exchanges, from a message at least a view's height and those 300 px above the view (`outOfView`).
-  When there is none, keep everything: a turn of 2,000 folded steps costs no more per batch than cutting did.
+- Cut only by whole exchanges, and leave a view's height and those 300 px of them above the newest one (`outOfView`).
+  When that cannot be, keep everything: a turn of 2,000 folded steps costs no more per batch than cutting did.
+- Do not measure from the scroll position or the end. The answer being written shows its latest words only: a long
+  progress note made everything above look far away, it was cut, and a short note a moment later left the chat short.
+- Release some at a time (64 items). One exchange out for each one in kept a tall chat at the 24 rows where it changes
+  between a window of rows and all of them, and every change draws the rows on the screen anew.
 - Test it by what the reader sees: the list of rows must not change at all while the answer goes on
   (`e2e/ui/chat-follow-window.spec.ts`).
 

@@ -897,7 +897,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const scrollMode = useRef<ScrollMode>("following");
   const previewInput = useRef<Sent>(undefined);
   const isFollowing = useCallback(() => atEnd.current && scrollMode.current === "following", []);
-  const turnOutOfView = useRef<(message: string) => boolean>(() => false);
+  const turnOutOfView = useRef<(message: string, running: string) => boolean>(() => false);
   const onMainNewestItemsRequested = useCallback(() => {
     onNewestItemsRequested?.();
     warmMarkdown();
@@ -950,7 +950,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     } : undefined,
     skipCacheSave: fullLog,
     idle: idle || state === "needs_you", pendingInput: () => previewInput.current,
-    onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing, outOfView: useCallback((message: string) => turnOutOfView.current(message), []),
+    onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing, outOfView: useCallback((message: string, running: string) => turnOutOfView.current(message, running), []),
   });
   const recoveryScope = useMemo<ChatRecoveryScope>(() => ({}), [mid, sid, shownManager, mainCache?.scope]);
   useLayoutEffect(() => {
@@ -1752,12 +1752,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const virtualRef = useRef<VirtualTranscriptController | null>(null);
   const widthBucket = useWidthBucket(scrollEl);
   const rowSwap = useRef<RowSwap>({});
-  // A view's height and what pages older turns in by itself (`canAutoLoadEarlier`) stay above the view.
-  turnOutOfView.current = (message) => {
-    const el = scroller.current, line = `seg:${message}`;
-    const top = el && (virtualRef.current?.offsetOfLine(line) ??
-      (chatLineRow(el, line)?.getBoundingClientRect().top ?? NaN) - el.getBoundingClientRect().top + el.scrollTop);
-    return el !== null && el.scrollTop - top! >= el.clientHeight + 300;
+  // A view's height and what pages older turns in by itself (`canAutoLoadEarlier`) stay above the turn being written,
+  // whose own height comes and goes with its progress words.
+  turnOutOfView.current = (message, running) => {
+    const el = scroller.current;
+    const [top, end] = [message, running].map((id) => virtualRef.current?.offsetOfLine(`seg:${id}`) ??
+      chatLineRow(el, `seg:${id}`)?.getBoundingClientRect().top ?? NaN);
+    return el !== null && end! - top! >= el.clientHeight + 300;
   };
   const semanticAnchor = useRef<SemanticAnchor | null>(null);
   const decisionScroll = useRef<DecisionScroll>(null);

@@ -24,12 +24,12 @@ const card = (id: string, at: number) => {
   return { id: `feed-${id}`, conversation: MAIN_ID, at: iso(at), kind: "plan", ref: id, body: { plan } };
 };
 
-async function openWorking(openApp: OpenAppFn, start: Row[], cards: ReturnType<typeof card>[]) {
+async function openWorking(openApp: OpenAppFn, start: Row[], cards: ReturnType<typeof card>[], height = 640) {
   const hub = { all: start.map((row, index) => ({ ...row, seq: index + 1 })), older: 0 };
   const session = { ...MAIN_SESSION, state: "working", status: "working" };
   let send: ((message: Record<string, unknown>) => void) | undefined;
   const page = await openApp({
-    path: `/persona/${MAIN_ID}`, viewport: { width: 1100, height: 640 },
+    path: `/persona/${MAIN_ID}`, viewport: { width: 1100, height },
     onSocketMessage: (_, reply) => { send = reply; },
     api: ({ path, search }) => {
       if (path.endsWith("/feed")) return { body: { items: cards, plans: {}, task_cards: [] } };
@@ -92,3 +92,30 @@ test("a chat that grows lets old exchanges go with their cards, and loads none o
   expect((await rowIds(page)).filter((id) => id !== "card").length).toBeLessThan(12);
   expect(hub.older).toBe(older);
 });
+
+for (const height of [900, 3000]) { // drawn whole, and as a window of rows
+  test(`${height} px: progress words that get long and short again take nothing away above them`, async ({ openApp }) => {
+    // Exchanges of many steps folded to a line: few of them are enough items, and little height.
+    const turns = height > 1000 ? 30 : 16, at = (turn: number) => turn * 200;
+    const { page, hub, push } = await openWorking(openApp, [1, 2, 3].flatMap((turn) => exchange(turn, at(turn), 15)), Array.from({ length: turns }, (_, index) => card(`${index + 1}`, at(index + 1) + 4)), height);
+    for (let turn = 4; turn <= turns; turn++) push(exchange(turn, at(turn), 15));
+    push(exchange(turns + 1, at(turns + 1), 1, { answer: false }));
+    await expect(page.locator("[data-user-bubble]").last()).toContainText(`Question ${turns + 1}:`);
+    await page.waitForTimeout(500);
+    if (height > 1000) await expect(page.locator("[data-virtual-transcript]")).toHaveCount(1);
+    const before = await rowIds(page), older = hub.older;
+    let step = 1;
+    const goOn = async (words?: string) => {
+      const [call, result] = exchange(turns + 1, at(turns + 1), ++step, { answer: false }).slice(-2);
+      push([...(words ? [{ id: `note-${step}#0`, seq: 0, ts: call!.ts, role: "assistant", kind: "text", text: words } as Row] : []), call!, result!]);
+      if (words) await expect(page.locator("[data-chat-scroll]")).toContainText(words.slice(0, 12));
+      await page.waitForTimeout(250);
+    };
+    for (let round = 1; round <= 4; round++) {
+      await goOn(Array.from({ length: height / 15 }, (_, line) => `Long note ${round}, line ${line + 1}.`).join("\n\n"));
+      if (round % 2) await goOn(); // more steps under the long words, or the short ones at once
+      await goOn(`Short note ${round}.`);
+      expect([hub.older, await rowIds(page)]).toEqual([older, before]);
+    }
+  });
+}

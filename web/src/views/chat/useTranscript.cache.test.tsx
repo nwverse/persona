@@ -42,7 +42,7 @@ const saved = (patch: Partial<FeedCache> = {}): FeedCache => ({
   machineID: "m", sessionID: "main", items: [item("question", 10, "Question", "user"), item("answer", 11, "Cached answer")], hasMore: true, history: "v1", ...patch,
 });
 function Probe({ sid = "main", main = true, manager = "", isFollowing, outOfView, readOnly, updatedAt, rev, clearFloorSeq, cachedAssistant, cacheMain, foldBackground, timeline, skipCacheSave }: {
-  sid?: string; main?: boolean; manager?: string; isFollowing?: () => boolean; outOfView?: (message: string) => boolean; readOnly?: boolean;
+  sid?: string; main?: boolean; manager?: string; isFollowing?: () => boolean; outOfView?: (message: string, running: string) => boolean; readOnly?: boolean;
   updatedAt?: string; rev?: number; clearFloorSeq?: number; cachedAssistant?: boolean; cacheMain?: boolean;
   foldBackground?: boolean; timeline?: TranscriptTimelineRead; skipCacheSave?: boolean;
 }) {
@@ -243,25 +243,29 @@ describe("main conversation first-screen cache", () => {
     expect(shown.hasMore).toBe(true);
   });
 
-  it("lets older turns go only whole, from the newest one that is out of view", async () => {
-    const out = new Set<string>(), asked: string[] = [];
-    render({ isFollowing: () => true, outOfView: (message) => { asked.push(message); return out.has(message); } });
+  it("lets older turns go only whole, from the newest one with enough after it, and not a few items at a time", async () => {
+    const out = new Set<string>(), asked: string[][] = [];
+    render({ isFollowing: () => true, outOfView: (message, running) => { asked.push([message, running]); return out.has(message); } });
     await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
     const turn = (n: number, steps: number, wake = false) => [{ ...item(`ask-${n}`, 0, "Question", "user"), ...(wake && { wake }) }, ...Array.from({ length: steps }, (_, step) => item(`step-${n}-${step}`, 0))];
-    const rows = [...turn(1, 30), ...turn(2, 60), ...turn(3, 20, true), ...turn(4, 90)].map((row, index) => ({ ...row, seq: index + 2 }));
-    push({ history: "v1", items: rows, from_seq: 1, to_seq: rows.at(-1)!.seq });
-    // No turn is out of view: nothing goes, and the scheduled check (3) is no place to start from.
+    const rows = [...turn(1, 30), ...turn(2, 60), ...turn(3, 60), ...turn(4, 20, true), ...turn(5, 90)].map((row, index) => ({ ...row, seq: index + 2 }));
+    let last = rows.at(-1)!.seq;
+    const next = () => { push({ history: "v1", items: [item(`note-${last}`, last + 1, "Noted", "system")], from_seq: last, to_seq: last + 1 }); last++; };
+    push({ history: "v1", items: rows, from_seq: 1, to_seq: last });
+    // No turn has enough after it: nothing goes, and the scheduled check (4) is no place to start from.
     expect(shown.items).toHaveLength(rows.length + 1);
-    expect(asked).toEqual(["ask-2", "ask-1"]);
+    expect(asked).toEqual([["ask-3", "ask-5"], ["ask-2", "ask-5"], ["ask-1", "ask-5"]]);
 
-    out.add("ask-1").add("ask-2");
-    const last = rows.at(-1)!.seq;
-    push({ history: "v1", items: [item("next", last + 1, "Next", "user")], from_seq: last, to_seq: last + 1 });
-    expect(shown.items[0]!.id).toBe("ask-2");
+    out.add("ask-1").add("ask-2"); // 32 items could go
+    next();
+    expect(shown.items[0]!.id).toBe("first");
+    out.add("ask-3"); // 93 can
+    next();
+    expect(shown.items[0]!.id).toBe("ask-3");
     expect(shown.hasMore).toBe(true);
   });
 
-  it("cuts inside a turn of more than 2,048 items, wherever it is", async () => {
+  it("cuts to the newest items past 2,048 when no turn can go", async () => {
     render({ isFollowing: () => true, outOfView: () => false });
     await answer({ history: "v1", items: [item("ask", 1, "Question", "user")], to_seq: 1, has_more: false });
     push({ history: "v1", items: Array.from({ length: 2047 }, (_, index) => item(`step-${index}`, index + 2)), from_seq: 1, to_seq: 2048 });

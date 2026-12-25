@@ -71,7 +71,7 @@ const MAX_OVERLAP_FRAMES = 64;
 const MAX_OVERLAP_ITEMS = 2048;
 const MAX_OVERLAP_BYTES = 256 * 1024;
 const FOLLOWING_WINDOW_ITEMS = 128;
-/** One turn this long is cut inside, wherever it is on the screen. */
+/** With this many and no turn to start from, a followed chat is cut to its newest items wherever that is. */
 const FOLLOWING_LIMIT_ITEMS = 2048;
 const MAX_BOUNDARY_FOLD_RECOVERIES = 8;
 
@@ -120,10 +120,11 @@ function overlapBytes(value: unknown, limit: number, depth = 0): number {
 /** Where a followed chat's window starts: about its newest 128 items, from the beginning of a turn. Nothing after an
  *  item that still needs its place is cut: a queued send, an open fold, a subagent that has not finished or whose
  *  report is in the window. The window then starts at that item's turn, so it stays one piece and an older page goes
- *  on from its start. `outOfView`: whether the turn of a message is well above what is on the screen. Only what is
- *  goes, by whole turns: a turn cut in two loses its cards, and a short rest pages the cut part in again. */
+ *  on from its start. `outOfView`: whether enough is drawn between a message and the newest turn's (`running`) to let go
+ *  of all before the first. Only whole turns go: one cut in two loses its cards, and a short rest pages the cut part in
+ *  again. They go some at a time, so a chat does not change between a window of rows and all of them at every turn. */
 function followingWindowStart(
-  rows: Item[], expanded: ReadonlyMap<string, { seq: number; through_seq: number } | undefined>, outOfView?: (message: string) => boolean,
+  rows: Item[], expanded: ReadonlyMap<string, { seq: number; through_seq: number } | undefined>, outOfView?: (message: string, running: string) => boolean,
 ): number {
   if (rows.length <= FOLLOWING_WINDOW_ITEMS) return 0;
   const startsTurn = (row: Item) => row.kind === "text" && isUserInput(row) && !row.queued && !row.wake && !injectedOf(row);
@@ -138,10 +139,12 @@ function followingWindowStart(
     }
     return false;
   };
-  let start = -1, turns = 0;
+  let start = -1, turns = 0, running = "";
   const last = outOfView ? 1 : rows.length - FOLLOWING_WINDOW_ITEMS;
   for (let at = rows.length - 1; start < 0 && at >= last; at--) {
-    if (startsTurn(rows[at]) && ++turns >= 2 && rows.length - at >= FOLLOWING_WINDOW_ITEMS / 2 && (outOfView?.(rows[at].id) ?? true)) start = lineStart(at);
+    if (!startsTurn(rows[at])) continue;
+    if (++turns < 2) running = rows[at].id;
+    else if (rows.length - at >= FOLLOWING_WINDOW_ITEMS / 2 && (outOfView?.(rows[at].id, running) ?? true)) start = lineStart(at);
   }
   if (start < 0 && outOfView && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
   if (start < 0) { // no safe turn boundary (for example one very long turn): a hard newest window
@@ -158,7 +161,7 @@ function followingWindowStart(
     const first = rows[start].seq;
     const needed = rows.findIndex((row, at) => at < start && (row.queued || (row.fold && row.fold.through_seq >= first) ||
       (startsSubagent(row) && (!row.tool_use_id || !finished!.has(row.tool_use_id) || reported.has(row.tool_use_id)))));
-    if (needed < 0) return start;
+    if (needed < 0) return outOfView && start < FOLLOWING_WINDOW_ITEMS / 2 ? 0 : start;
     for (start = needed; start > 0 && !startsTurn(rows[start]);) start--;
     start = lineStart(start);
   }
@@ -462,8 +465,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   onNewestItemsRequested?: () => void;
   onFirstItemsRead?: () => void;
   isFollowing?: () => boolean;
-  /** Whether the turn of a message is well above what is on the screen (`followingWindowStart`). */
-  outOfView?: (message: string) => boolean;
+  /** Whether all before a message can go while the turn of `running` is the newest (`followingWindowStart`). */
+  outOfView?: (message: string, running: string) => boolean;
 } = {}): Transcript {
   const foldBackground = Boolean(opts.foldBackground);
   const foldKey = transcriptFoldKey(foldBackground, opts.timeline);
