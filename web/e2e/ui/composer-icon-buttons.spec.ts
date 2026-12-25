@@ -4,17 +4,19 @@ import { AGENT_ID, AGENT_SESSION, expect, MACHINE, MAIN_ID, MAIN_SESSION, test, 
 // them stays inside the composer. Real layout only: jsdom has neither container queries nor a layout.
 
 const OWNER = { kind: "hub_public", hub_scope: "mock", manager_id: "mock" };
-const PERMISSION = "core/composer.permission-mode", METER = "core/composer.context-meter", WORKSPACE = "core/composer.status-workspace", FOLLOW_UP = "core/composer.follow-up-mode";
-const PLACED = ["core/composer.open-attachments", PERMISSION, "core/composer.attach-plan", "core/composer.reference-skill", METER, WORKSPACE, FOLLOW_UP, "module/voice/dictation", "core/composer.model"];
+const PERMISSION = "core/composer.permission-mode", METER = "core/composer.context-meter", WORKSPACE = "core/composer.status-workspace", FOLLOW_UP = "core/composer.follow-up-mode", DICTATION = "module/voice/dictation";
+const PLACED = ["core/composer.open-attachments", PERMISSION, "core/composer.attach-plan", "core/composer.reference-skill", METER, WORKSPACE, FOLLOW_UP, DICTATION, "core/composer.model"];
 
-/** Every one of the buttons in the toolbar's own row, on a wide page and on a phone. */
-function placements() {
+const FEW = ["core/composer.open-attachments", PERMISSION, FOLLOW_UP, "core/composer.model"];
+
+/** The buttons in the toolbar's own row, on a wide page and on a phone. */
+function placements(placed: string[]) {
   const bucket = (scope: string, entries: string[]) => ({
     scope, region_id: "core/composer.actions", limit: 12,
     entries: entries.map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] }, ...(id === METER || id === WORKSPACE ? { slot: "in-composer-right" } : {}) })),
   });
-  const chosen = [bucket("web:regular", PLACED), bucket("web:compact", PLACED)];
-  return { layout: { owner: OWNER, revision: "m1", baseline: [], overrides: chosen }, recommendation: { digest: "mock", baseline: [bucket("global", PLACED)] }, effective: chosen };
+  const chosen = [bucket("web:regular", placed), bucket("web:compact", placed)];
+  return { layout: { owner: OWNER, revision: "m1", baseline: [], overrides: chosen }, recommendation: { digest: "mock", baseline: [bucket("global", placed)] }, effective: chosen };
 }
 
 const session = {
@@ -23,12 +25,12 @@ const session = {
   context_tokens: 60_000, context_window: 200_000, cwd: "/demo/project", repo_root: "/demo/project",
 };
 
-/** The session's page with every button placed, a turn running and a draft written, its composer `width` px wide. */
-async function crowded(openApp: OpenAppFn, width: number, viewport = { width: 1280, height: 720 }) {
+/** The session's page with the buttons `placed`, a turn running and a draft written, its composer `width` px wide. */
+async function crowded(openApp: OpenAppFn, width: number, viewport = { width: 1280, height: 720 }, placed = PLACED) {
   const page = await openApp({
     path: "/settings?tab=appearance", viewport,
     features: ["voice_dictation", "ui_placements_v1", "ui_placements_entry_presentation_v1"], hello: { ui_placements_owner: OWNER },
-    api: ({ path }) => path === "/navigation/placements" ? { body: placements() }
+    api: ({ path }) => path === "/navigation/placements" ? { body: placements(placed) }
       // the account's own choice of queue or steer, which the follow-up button shows
       : path === "/assistant" ? { body: { machine_id: MACHINE.id, main: MAIN_ID, conversations: [MAIN_SESSION], tasks: [], memory: [], interject_background: false } }
       : path === "/sessions" ? { body: { sessions: [MAIN_SESSION, session] } }
@@ -43,7 +45,8 @@ async function crowded(openApp: OpenAppFn, width: number, viewport = { width: 12
   await input.click();
   await input.fill("Next");
   const toolbar = page.locator("[data-composer-toolbar]");
-  await expect(toolbar.locator(`[data-ui-placement="${FOLLOW_UP}"]`)).toBeVisible();
+  // some buttons' code loads after the row: with fewer of them it is laid out another way (a phone has no voice button)
+  for (const id of placed) if (id !== DICTATION) await expect(toolbar.locator(`[data-ui-placement="${id}"]`), id).toBeVisible();
   return toolbar;
 }
 
@@ -71,9 +74,10 @@ for (const { width, bare } of [{ width: 560, bare: [PERMISSION] }, { width: 400,
 for (const touch of [false, true]) {
   test.describe(touch ? "with a finger" : "with a mouse", () => {
     test.use({ hasTouch: touch, isMobile: touch });
-    for (const width of [340, 350, 360, 440]) {
-      test(`every composer button stays inside it, Stop and Send whole, when it is ${width} px wide`, async ({ openApp }) => {
-        const toolbar = await crowded(openApp, width, touch ? { width: 480, height: 720 } : undefined);
+    // every button placed, and a row with room, whose gaps are the widest
+    for (const { width, row, placed } of [...[340, 350, 360, 440].map((width) => ({ width, row: "crowded", placed: PLACED })), { width: 360, row: "ordinary", placed: FEW }]) {
+      test(`every button of ${row === "crowded" ? "a crowded" : "an ordinary"} composer stays inside it, Stop and Send whole, when it is ${width} px wide`, async ({ openApp }) => {
+        const toolbar = await crowded(openApp, width, touch ? { width: 480, height: 720 } : undefined, placed);
         await expect.poll(() => toolbar.evaluate((row) => {
           const edge = row.getBoundingClientRect().right;
           return [...row.children].filter((c) => c.getBoundingClientRect().right > edge + 0.5).map((c) => c.getAttribute("data-testid") ?? c.getAttribute("data-ui-placement"));

@@ -32,8 +32,47 @@ func TestListKeyQuietEnd(t *testing.T) {
 		t.Fatal("a quiet end must be told though the row's words stay")
 	}
 	row.SetQuietEnd(true, time.Unix(200, 0))
-	if listKey([]proto.Session{row}) == quiet {
+	later := listKey([]proto.Session{row})
+	if later == quiet {
 		t.Fatal("so must when the agent last said something")
+	}
+	row.Hierarchy.RuntimeReadAt = time.Unix(150, 0)
+	if read := listKey([]proto.Session{row}); read == later || read != listKeyFmt([]proto.Session{row}) {
+		t.Fatal("and how far the user read it in the runtime's own app, which decides whether it is unread")
+	}
+}
+
+// A runtime can change just the receipt target or reminder without a new transcript or status.
+func TestListKeyRuntimeReadReceipt(t *testing.T) {
+	row := proto.Session{SessionID: "chat", SourceKind: proto.SourceRuntime, Status: proto.StatusDone,
+		UpdatedAt: time.Unix(100, 0), Rev: 7}
+	for _, incomplete := range []bool{false, true} {
+		key := func(turn string, unread bool) string {
+			t.Helper()
+			row.Hierarchy = &proto.SessionHierarchy{RuntimeReadTurn: turn, RuntimeMarkedUnread: unread}
+			rows := []proto.Session{row}
+			got := ListKeyWithCompleteness(rows, 0, incomplete)
+			if !incomplete && got != listKeyFmt(rows) {
+				t.Fatal("receipt key differs from its formatting reference")
+			}
+			return got
+		}
+		legacy := key("", false)
+		first := key("first", false)
+		next := key("second", false)
+		reminder := key("second", true)
+		if legacy == first || first == next {
+			t.Error("a changed receipt target must publish even when the revision stays fixed")
+		}
+		if next == reminder {
+			t.Error("a manual unread mark alone must publish")
+		}
+		if key("second", true) != reminder || key("second", false) != next || key("", false) != legacy {
+			t.Error("identical polls must stay quiet and clearing a mark must restore the previous key")
+		}
+		if key("", true) != legacy {
+			t.Error("a reminder without a target has no effect")
+		}
 	}
 }
 
@@ -77,7 +116,7 @@ func listKeyFmt(list []proto.Session) string {
 				fmt.Fprintf(&b, "%t/%t/%t/", h.RuntimeFollowup, h.RuntimeDispatch, h.ScheduledRun)
 			}
 			if h.QuietEnd {
-				fmt.Fprintf(&b, "quiet:%d/", unixOf(&h.SaidAt))
+				fmt.Fprintf(&b, "quiet:%d/%d/", unixOf(&h.SaidAt), unixOf(&h.RuntimeReadAt))
 			}
 			fmt.Fprintf(&b, "%t\n", h.AgentIntroduced)
 		}
@@ -89,6 +128,9 @@ func listKeyFmt(list []proto.Session) string {
 		}
 		if s.SourceKind == "runtime" {
 			fmt.Fprintf(&b, "runtime-state:%q/%q/%v/%q\n", s.Cwd, s.Launcher, s.StartedByPersona, s.WorkspaceID)
+			if turn := s.RuntimeReadTurn(); turn != "" {
+				fmt.Fprintf(&b, "runtime-read:%q/%t\n", turn, s.RuntimeMarkedUnread())
+			}
 		}
 		fmt.Fprintf(&b, "attention:%q/%q/%s\n", s.AttentionReason, s.FailureReason, s.ExternalURL)
 		if s.Chat != "" || len(s.Dispatched) > 0 {

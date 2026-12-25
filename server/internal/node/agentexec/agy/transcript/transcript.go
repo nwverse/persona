@@ -658,6 +658,8 @@ func MapHistory(Steps []AgyStep, fallback time.Time, receipts map[string]bool) A
 				if !steered {
 					flushPendingNotice(lastSeq)
 					silentFinish.reset()
+				} else {
+					silentFinish.noteSteeredInput()
 				}
 				delivered, notified = "", false
 				if compact {
