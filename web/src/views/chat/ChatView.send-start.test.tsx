@@ -584,6 +584,106 @@ describe.each([
   });
 });
 
+describe("a message shown as unsure", () => {
+  /** Everything said by the owner, in the order drawn: the transcript's by its line id, this page's own as "unsure". */
+  const order = () => [...host.querySelectorAll("[data-user-bubble]")].map((el) => el.getAttribute("data-items") ?? "unsure");
+  const said = (seq: number, client_msg_id?: string): Item => ({ id: `later-${seq}#0`, seq, role: "user", kind: "text", text: `Something else ${seq}`, ts: new Date().toISOString(), ...(client_msg_id ? { client_msg_id } : {}) });
+  /** Sends the words again; the answer is lost and the receipt stays unsure. `seq`: its untied line. */
+  async function sendUnsure(seq: number) {
+    receipt = () => operation("unknown", sentId());
+    await send();
+    await write(copy(seq));
+    await unanswered();
+  }
+  const unanswered = async () => { await answer(502, { error: "no answer in time", delivered: "unknown" }); await settled(500); };
+
+  it("keeps the place it was sent at, below its line and above what came later, and so does the next one", async () => {
+    await open();
+    await sendUnsure(14);
+    expect(order().slice(-2)).toEqual(["copy-14#0", "unsure"]);
+    await settle(180_000);
+    await write(work(15), said(16));
+    expect(order().slice(-3)).toEqual(["copy-14#0", "unsure", "later-16#0"]);
+    await settle(180_000);
+    await sendUnsure(17);
+    await settle(180_000);
+    await write(work(18), said(19));
+    expect(order().slice(-6)).toEqual(["copy-14#0", "unsure", "later-16#0", "copy-17#0", "unsure", "later-19#0"]);
+  });
+
+  it.each(["the box", "a failed bubble's Retry"])("does not pile up at the end with others sent seconds apart from %s, also after a reload", async (from) => {
+    await open();
+    for (const seq of [14, 15, 16]) {
+      if (from === "the box") await sendUnsure(seq);
+      else {
+        receipt = () => operation("unknown", sentId());
+        await send();
+        await answer(400, refused);
+        await retry();
+        await write(copy(seq));
+        await unanswered();
+      }
+      await settle(20_000);
+    }
+    await write(work(17), said(18));
+    const placed = ["copy-14#0", "unsure", "copy-15#0", "unsure", "copy-16#0", "unsure", "later-18#0"];
+    expect(order().slice(-7)).toEqual(placed);
+    await reload();
+    await settled(40_000);
+    expect(order().slice(-placed.length)).toEqual(placed);
+  });
+
+  it("is not hidden while the link is down and nothing can be asked", async () => {
+    await open();
+    await send();
+    await write(copy());
+    receipt = () => new Promise(() => {});
+    await unanswered();
+    expect(own()).toHaveLength(0); // being asked
+    await act(async () => hub.drop());
+    await settle(5_000);
+    expect(own()).toHaveLength(1);
+    expect(host.querySelector("[data-outbox]")?.textContent).toContain(t("chat-outboxbubbles.confirming"));
+  });
+
+  it("can be deleted, and does not come back with a reload or its receipt", async () => {
+    await open();
+    await sendUnsure(14);
+    const remove = [...host.querySelectorAll<HTMLButtonElement>("[data-outbox] button")].find((b) => b.textContent === t("chat-outboxbubbles.delete"))!;
+    await act(async () => remove.click());
+    await settled();
+    expect(own()).toHaveLength(0);
+    expect(kept()).toEqual([]);
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    await settled(500);
+    await reload();
+    await write(work(15));
+    await settled(500);
+    expect(own()).toHaveLength(0);
+    expect(kept()).toEqual([]);
+  });
+
+  it.each(["is answered", "is lost"])("is never seen, not for a moment, where the hub ties the line and the answer %s", async (end) => {
+    const seen: string[] = [];
+    const watch = new MutationObserver(() => { for (const el of host.querySelectorAll("[data-outbox]")) seen.push(el.textContent ?? ""); });
+    watch.observe(host, { subtree: true, childList: true, characterData: true, attributes: true });
+    receipt = () => operation("unknown", sentId());
+    await open();
+    await send();
+    expect(own()).toHaveLength(1);
+    await write({ ...copy(), client_msg_id: "send" });
+    await works();
+    if (end === "is answered") await answer(200);
+    else await unanswered();
+    await write(work(15));
+    await settled(61_000);
+    watch.disconnect();
+    expect(seen).toEqual([]);
+    expect(own()).toHaveLength(0);
+    expect(kept()).toEqual([]);
+  });
+});
+
 describe("a message that only looks like the lost one does not end it when the receipt is unsure too", () => {
   it.each([
     ["before the chat's first page was read here", sendBeforeFirstPage],

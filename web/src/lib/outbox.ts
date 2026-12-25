@@ -84,6 +84,8 @@ export interface OutboxEntry {
   /** Its answer told nothing, and the chat shows its words, by a line the hub did not tie: this message, or another that
    *  says the same. So only the receipt can end it, and until it is read there is nothing to show (asksQuietly). */
   copied?: true;
+  /** When that line was written, by the clock that wrote the chat's other lines: the bubble stands right below it. */
+  copyAt?: string;
   /** Why the computer sent the owner's message through a Claude session's message inbox (relay_reason): an uncertain
    *  one whose session runs an older Persona plugin says what fixes it. */
   relay?: string;
@@ -240,11 +242,11 @@ export function placeFailed(lines: ChatLine[], list: OutboxEntry[], historyFrom?
   if (!ordered.some((e) => e.state === "failed")) return { before, rest: ordered };
   const after = lines.flatMap((line) => {
     const at = lineWritten(line, sentAt);
-    return at === undefined ? [] : [{ id: line.id, at, client: line.kind === "segment" ? line.seg.user?.client_msg_id : undefined }];
+    return at === undefined ? [] : [{ id: line.id, at, ts: line.kind === "segment" ? Date.parse(line.seg.user?.ts ?? "") : NaN, client: line.kind === "segment" ? line.seg.user?.client_msg_id : undefined }];
   });
   const rest: OutboxEntry[] = [];
   for (const e of ordered) {
-    const next = e.state === "failed" ? after.find((l) => l.at > e.at || (l.client !== undefined && e.before?.includes(l.client))) : undefined;
+    const next = e.state === "failed" ? after.find((l) => l.at > e.at || l.ts > Date.parse(e.copyAt ?? "") || (l.client !== undefined && e.before?.includes(l.client))) : undefined;
     if (next) before.set(next.id, [...(before.get(next.id) ?? []), e]);
     else rest.push(e);
   }
@@ -343,6 +345,9 @@ function update(key: string, id: string, patch: Partial<OutboxEntry>) {
 
 const claimedBy = new Map<string, Set<string>>();
 
+/** Of a send still on its way whose bubble went to a line with its words: when that line was written (`copyAt`). */
+const copyTimes = new Map<string, string | undefined>();
+
 /** A fresh page for the tests: which transcript lines answered a sent message is kept for as long as the page runs
  *  (one answers no later message with the same words), so cases with the same chat and line ids start without it. */
 export function resetOutboxClaimsForTests() {
@@ -361,7 +366,10 @@ export function settleOutbox(mid: string, sid: string, users: Seen[]) {
   if (changed) {
     const gone = before.filter((e) => !after.some((x) => x.id === e.id) && arrived(e, users));
     const byWords = (e: OutboxEntry) => !users.some((u) => u.client_msg_id === e.id);
-    for (const e of gone) settleMessageEcho(mid, sid, e.id, false, byWords(e));
+    for (const e of gone) {
+      settleMessageEcho(mid, sid, e.id, false, byWords(e));
+      if (e.state === "sending") copyTimes.set(e.id, users.findLast((u) => isEcho(outboxSent(e), u))?.ts);
+    }
     write(key, after);
   }
   for (const e of after) if (e.delivered && e.takenAt) {
@@ -473,7 +481,7 @@ export function keepFailed(mid: string, sid: string, sent: OwnSent, err: unknown
 }
 
 /** Its words are in the chat and its receipt is being asked: a bubble beside them would say the message twice. It shows
- *  when the message turns out not sent, or when the hub cannot be asked (Check). */
+ *  when the message turns out not sent, or when the hub cannot be asked (Check, or the link is down). */
 export const asksQuietly = (e: OutboxEntry): boolean => Boolean(e.copied && e.inDoubt && !e.checkFailed && !e.cancelled);
 
 /** A send that failed after a copy with only the same words came: that copy may be another message. An answer that says it
@@ -481,7 +489,7 @@ export const asksQuietly = (e: OutboxEntry): boolean => Boolean(e.copied && e.in
  *  server's own error) has the hub's receipt asked, as for a send a reload cut off: none brings the failure and Retry, a
  *  delivered one lets it go, and an unsure one leaves Check. The words never decide: they can be another message's, and
  *  this one would be lost without a word. False when it failed, so that nobody offers to send it again meanwhile. */
-export function keepOutcome(mid: string, sid: string, sent: OwnSent, err: unknown): boolean {
+export function keepOutcome(mid: string, sid: string, sent: OwnSent & Pick<OutboxEntry, "copyAt">, err: unknown): boolean {
   if (isEdgeAuthError(err) || err instanceof ApiError && !unknownMessageDelivery(err) && err.code !== "op_id_reused" && (err.body.delivered === "none" || err.status < 500)) {
     keepFailed(mid, sid, sent, err);
     return false;
@@ -571,7 +579,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
       error: e.error, code: e.code, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
       relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, rowAt: rowAt(e), wordsOnly: e.wordsOnly, clearable: e.clearable, images: imageCount,
       editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
-      known: e.known, copied: e.copied,
+      known: e.known, copied: e.copied, copyAt: e.copyAt,
     }));
     if (!hasImages && !e.lostImages) keptImages.delete(storageKey);
   } catch {
@@ -893,7 +901,7 @@ async function deliver(mid: string, sid: string, e: OutboxEntry, clearDraft?: st
     if (flight.current() && flight.tied()) return true;
     if (flight.current() && flight.echoed() && !(isEdgeAuthError(err) && outboxEntry(mid, sid, e.id))) {
       flight.finish("failed");
-      return keepOutcome(mid, sid, e, err);
+      return keepOutcome(mid, sid, { ...e, copyAt: copyTimes.get(e.id) }, err);
     }
     if (isEdgeAuthError(err)) {
       if (flight.current()) flight.finish("failed");
@@ -919,6 +927,7 @@ async function deliver(mid: string, sid: string, e: OutboxEntry, clearDraft?: st
     update(key, e.id, failedWith(err));
     return false;
   } finally {
+    copyTimes.delete(e.id);
     flight.finish();
   }
 }
@@ -1044,7 +1053,11 @@ export function startOutboxRechecks(): () => void {
       if (!active) return;
       unsubscribe();
       stopWatching = watchReceipts(readDelivery, refreshOutboxTranscript, awaitsReceipt, (entry) => checks.has(entry), asked);
-    }, () => { loading = false; });
+    }, () => {
+      loading = false;
+      // nothing can ask: what waits unseen (asksQuietly) shows, with Check
+      for (const [key, entries] of Object.entries(getState().outbox)) if (entries.some(asksQuietly)) setOutbox(key, entries.map((e) => asksQuietly(e) ? { ...e, checkFailed: true } : e));
+    });
   };
   const unsubscribe = subscribe(start);
   start();
@@ -1099,7 +1112,7 @@ export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraf
   if (e.inDoubt && !resend) return { id, sent: checkOutbox(mid, sid, id).then((result) => result === "applied" || result === "unread") };
   // A gap the hub never answered is retried with the same id (the hub does it at most once). A definite answer stays
   // on the old receipt, so this ordinary Retry is a new operation.
-  const next: OutboxEntry = { ...e, ...clearFailure, id: resend || e.newId ? uuid() : e.id, newId: false, inDoubt: undefined, delivered: undefined, cancelled: undefined, takenAt: undefined, rowAt: undefined, before: undefined, copied: undefined, unconfirmedEcho: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
+  const next: OutboxEntry = { ...e, ...clearFailure, id: resend || e.newId ? uuid() : e.id, newId: false, inDoubt: undefined, delivered: undefined, cancelled: undefined, takenAt: undefined, rowAt: undefined, before: undefined, copied: undefined, copyAt: undefined, unconfirmedEcho: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
   const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0 });
   noteWritten(next.id, next.at);
   write(key, list(key).map((x) => (x.id === id ? next : x)));

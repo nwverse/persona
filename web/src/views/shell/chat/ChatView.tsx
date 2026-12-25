@@ -1060,6 +1060,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const outbox = useStore((s) => s.outbox[outboxKey(mid, sid)] ?? []);
   const online = useStore((s) => s.conn === "online");
   const outboxConnected = useStore((s) => s.conn === "online" && s.link.networkUp && !s.link.nextTry);
+  const linkDown = useStore((s) => !s.link.networkUp || Boolean(s.link.nextTry));
   const cancelBeforePost = useRef(new Map<string, () => void>());
   const cancelQueued = useCallback((id: string) => {
     const cancel = cancelBeforePost.current.get(id);
@@ -1109,11 +1110,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const visibleOutbox = useMemo(() => {
     // the message itself, in the same render: never next to its own bubble, whatever the store settles after
     const shown = new Set(live.items.map((it) => it.client_msg_id));
-    const deduped = dedupeQueuedOutbox(outbox.filter((e) => !shown.has(e.id) && !asksQuietly(e)), session?.queued);
+    const deduped = dedupeQueuedOutbox(outbox.filter((e) => !shown.has(e.id) && !(asksQuietly(e) && !linkDown)), session?.queued);
     if (!withdrawnQueuedIds?.length) return deduped;
     const withdrawn = new Set(withdrawnQueuedIds.map((id) => id.trim().toLowerCase()).filter(Boolean));
     return withdrawn.size ? deduped.filter((entry) => !withdrawn.has(entry.id.toLowerCase())) : deduped;
-  }, [outbox, live.items, session?.queued, withdrawnQueuedIds]);
+  }, [outbox, linkDown, live.items, session?.queued, withdrawnQueuedIds]);
   const queueCandidates = useMemo(() => {
     const withdrawn = withdrawnQueuedIds?.length
       ? new Set(withdrawnQueuedIds.map((id) => id.trim().toLowerCase()).filter(Boolean))
@@ -3057,8 +3058,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // Are its words in the chat, whether or not they took its bubble? Not when the page had not caught up at the time
     // (behind); and the send feedback (`heard`), which knows them in a view left and opened again, stops looking once the
     // Agent works. Then the hub's receipt says what became of it.
-    const inChat = copied.current.delete(p.id) || heard || echoesNow.current().some((user) => isEcho({ ...pendingSent(p), idOnly: false }, user));
-    (inChat ? keepOutcome : keepFailed)(mid, sid, ownSent(out, p, meta), e);
+    const line = echoesNow.current().findLast((user) => isEcho({ ...pendingSent(p), idOnly: false }, user));
+    if (copied.current.delete(p.id) || heard || line) keepOutcome(mid, sid, { ...ownSent(out, p, meta), copyAt: line?.ts }, e);
+    else keepFailed(mid, sid, ownSent(out, p, meta), e);
     if (e instanceof ApiError && e.code === "input_draft") {
       setDraftRefusal({ id: p.id, draft: String(e.body.draft ?? ""), clearable: typeof e.body.clearable === "string" ? e.body.clearable : undefined });
     } else if (assistant && !(e instanceof ApiError && (e.code === "dialog_open" || e.body.delivered === "unknown" || isEdgeAuthError(e)))) {
