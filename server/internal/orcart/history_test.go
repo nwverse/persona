@@ -125,7 +125,7 @@ func TestJournalNamesAReset(t *testing.T) {
 func TestJournalRowIsWhole(t *testing.T) {
 	f, j := orcarttest.New(t), orcarttest.NewJournal("ep-1")
 	f.SetJournal(chat, j)
-	c := &orcart.Client{MetaPath: f.MetaPath}
+	c := &orcart.Client{MetaPath: f.MetaPath, ReadOnly: true} // a read: the client of the live checks may make it
 	output := strings.Repeat("a line\n", 5000)
 	j.Write("tool:c1", map[string]any{"kind": "tool-call", "callId": "c1", "name": "shell", "input": map[string]any{"command": "cat"}, "state": "completed", "output": output})
 	page, err := c.Journal(context.Background(), chat, "tail", nil, 20)

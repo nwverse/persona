@@ -552,9 +552,14 @@ func (s *okrStore) DispatchArtifact(ctx context.Context, occurrence modapi.Sched
 		if eventAdmission != nil &&
 			eventAdmission.State == modapi.ManualStateCommitted &&
 			eventAdmission.RunID == string(occurrence.RunID) {
+			if eventAdmission.CycleID != ticket.cycle {
+				// The committed observation belongs to the original cycle; a
+				// replay after rollover must not be ingested into the active one.
+				return modapi.ErrScheduleNotEligible
+			}
 			// Idempotent recovery: the event admission already committed.
 		} else {
-			admission, err = s.commitMergeEvent(ctx, binding, occurrence)
+			admission, err = s.commitMergeEvent(ctx, binding, occurrence, ticket)
 			if err != nil {
 				return err
 			}

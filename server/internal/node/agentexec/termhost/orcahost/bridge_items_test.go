@@ -2,6 +2,7 @@ package orcahost
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -697,6 +698,38 @@ func TestItemWhole(t *testing.T) {
 	c.fake.Lack("agentSession.item") // an Orca before 1.4.272
 	if got := item("1#1"); got.Text != long[:16<<10]+transcript.ClipNote(len(long)) {
 		t.Errorf("without agentSession.item: %d bytes, ending %q", len(got.Text), got.Text[len(got.Text)-60:])
+	}
+}
+
+// What a page cut stands for the whole only when Orca has no more of the row. When reading it fails, that is the answer
+// (#41523): shown as the whole text, the cut one would leave nobody a way to ask again.
+func TestItemWholeOrAnError(t *testing.T) {
+	c := newPagedChat(t)
+	long := strings.Repeat("a line of the output\n", 3000)
+	c.j.Write("tool:c1", called("c1", "shell", `{"command":"cat big"}`, "completed", ended(long, 0)))
+	c.j.Write("tool:c2", called("c2", "apply_edits", `{}`, "completed"))
+	c.j.Write(changeID("c2", "/w/new.go"), changed("/w/new.go", "@@ -0,0 +1,2000 @@"+strings.Repeat("\n+a new line", 2000)))
+	wedged := make(chan struct{})
+	t.Cleanup(func() { close(wedged) })
+	for what, answer := range map[string]func(timeUp func()) any{
+		"Orca fails":               func(func()) any { return orcarttest.Fail{Code: "runtime_error"} },
+		"Orca lets go of the chat": func(func()) any { return orcarttest.Fail{Code: "agent_session_identity_required"} },
+		"the connection ends":      func(func()) any { return orcarttest.Drop{} },
+		"no answer in time":        func(timeUp func()) any { timeUp(); <-wedged; return nil },
+	} {
+		for _, id := range []string{"1#1", "2#1"} { // an output, and the change of an edit
+			ctx, timeUp := context.WithCancel(t.Context())
+			c.fake.Handle("agentSession.item", func(body) any { return answer(timeUp) })
+			if got, err := c.b.item(ctx, pagedID, id); err == nil {
+				t.Errorf("%s: item %s is answered all the same, with %d bytes", what, id, len(got.(proto.Item).Text))
+			}
+			timeUp()
+		}
+	}
+	c.fake.Handle("agentSession.item", func(body) any { return body{"item": nil} }) // the row is gone since
+	got, err := c.b.item(t.Context(), pagedID, "1#1")
+	if err != nil || got.(proto.Item).Text != long[:16<<10]+transcript.ClipNote(len(long)) {
+		t.Errorf("a row Orca no longer has: %+v, %v", got, err)
 	}
 }
 
