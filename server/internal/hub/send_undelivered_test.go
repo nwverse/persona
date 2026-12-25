@@ -286,9 +286,7 @@ func TestHubOrdersOwnerInputAndStop(t *testing.T) {
 
 func TestHubKeepsOwnerInputTime(t *testing.T) {
 	h, m, k := undeliveredHub(t, func(context.Context) error { return nil })
-	k.mu.Lock()
-	k.ahead = true
-	k.mu.Unlock()
+	k.ahead.Store(true)
 	clientoptest.CheckKeptInputTime(t, func(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{Role: roleFull, ID: "owner"}))
 		h.sendMessage(w, r, m)
