@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/feishu"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/meeting"
+	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/proactive"
 	"github.com/nwverse/persona-extensions/extensions/feishu-bots/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -1888,16 +1889,28 @@ func (s *Service) renderMeetingsSection(sectionKey, title, botID string, include
 			if i >= 10 {
 				break
 			}
-			sub := fmt.Sprintf("状态: %s · 字幕行: %d", m.Status, m.LinesCount)
+			var parts []string
 			if botID == "" {
-				sub = fmt.Sprintf("Bot: %s · %s", m.BotID, sub)
+				parts = append(parts, "Bot: "+m.BotID)
 			}
+			parts = append(parts, "状态: "+m.Status)
+			parts = append(parts, fmt.Sprintf("字幕行: %d", m.LinesCount))
+			if strings.TrimSpace(m.Summary) != "" {
+				parts = append(parts, "纪要: 已生成")
+			} else {
+				parts = append(parts, "纪要: 无")
+			}
+			if errText := strings.TrimSpace(m.Error); errText != "" {
+				parts = append(parts, "异常: "+clipText(proactive.SanitizeOutbound(errText), 120))
+			}
+			badgeText, badgeTone := meetingBadge(m)
 			items = append(items, wire.Component{
 				Type:     wire.ComponentRow,
 				Key:      sectionKey + "-mt-" + m.ID,
 				Icon:     wire.NavIconCalendar,
 				Title:    firstNonEmpty(m.Topic, m.MeetingNo, m.MeetingID),
-				Subtitle: sub,
+				Subtitle: strings.Join(parts, " · "),
+				Badge:    &wire.Badge{Text: badgeText, Tone: badgeTone},
 			})
 		}
 	}
@@ -1915,6 +1928,30 @@ func (s *Service) renderMeetingsSection(sectionKey, title, botID string, include
 		Pane:  wire.PaneMain,
 		Title: title,
 		Items: items,
+	}
+}
+
+func meetingBadge(m store.MeetingRecord) (string, string) {
+	if strings.TrimSpace(m.Error) != "" {
+		if m.Status == "failed" {
+			return "失败", wire.ToneDanger
+		}
+		return "异常", wire.ToneDanger
+	}
+	switch m.Status {
+	case "active":
+		return "进行中", wire.TonePositive
+	case "joining":
+		return "加入中", wire.ToneCaution
+	case "failed":
+		return "失败", wire.ToneDanger
+	case "ended":
+		if strings.TrimSpace(m.Summary) != "" {
+			return "已纪要", wire.TonePositive
+		}
+		return "已结束", wire.ToneNeutral
+	default:
+		return firstNonEmpty(m.Status, "未知"), wire.ToneNeutral
 	}
 }
 
