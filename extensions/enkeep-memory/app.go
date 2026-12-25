@@ -353,6 +353,9 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 		a.serveLock = nil
 		return nil, err
 	}
+	// Merge consecutive out-of-band project-metadata cache refreshes into one
+	// bounded write; Close and explicit flush still persist the latest state.
+	st.EnableKBProjectsCoalescing(store.KBProjectsCoalesceWindow)
 	deferSplitMigration := false
 	if info.DataDir != "" && !a.readOnly {
 		need, reason := needsStateSplitMigration(st, dir)

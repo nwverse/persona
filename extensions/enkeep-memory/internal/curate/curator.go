@@ -120,6 +120,9 @@ type Curator struct {
 	// set them only when no pass is running.
 	DailyStageHook func(stage string)
 	DailyUnitHook  func(done int)
+	// CommitPhaseObserver records the S5 commit ordering (save, ledger release,
+	// publish, unlock, post-commit reclaim). For tests only; nil in production.
+	CommitPhaseObserver func(phase, detail string)
 
 	// runMu strictly serializes primary background write passes (RunDaily, RunWeekly, RunSynth, Forget, Revalidate,
 	// and LiveDelta drain commits) so releasing c.St.Lock() between weekly stages/batches never lets concurrent

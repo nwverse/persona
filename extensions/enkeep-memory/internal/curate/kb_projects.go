@@ -253,6 +253,24 @@ func (c *Curator) RefreshKBProjects(ctx context.Context) ([]entry.KBProject, err
 	return c.fetchKBProjects(ctx, true, false, "wire_places")
 }
 
+// RebuildKBProjects forces a full project-list reconciliation from the source
+// and restores both the cache and the authoritative project list in the ledger.
+// It is the recovery path for a missing, truncated, or stale ledger file after
+// a restart.
+func (c *Curator) RebuildKBProjects(ctx context.Context) ([]entry.KBProject, error) {
+	c.MarkKBProjectsDirty("")
+	projects, err := c.RefreshKBProjects(ctx)
+	if err != nil {
+		return projects, err
+	}
+	if c.St != nil && c.St.Dir != "" && len(projects) > 0 {
+		if _, werr := c.St.RebuildKBProjectsFile(projects, nil); werr != nil {
+			c.logf("exits: project ledger rebuild not saved: %v", werr)
+		}
+	}
+	return projects, nil
+}
+
 func kbCacheFullDue(fullAt string, now time.Time) bool {
 	if fullAt == "" {
 		return true

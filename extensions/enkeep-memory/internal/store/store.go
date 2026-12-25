@@ -532,14 +532,18 @@ type State struct {
 	// decoded with (cleared once its sidecars are loaded); evSidecar is the evidence sidecar the entries' complete
 	// evidence comes from; evLazy tracks externalized entries left on disk (count + ClaimsSeenDigest) so
 	// State.EntryEvidence reads them on demand and ClaimsReadable validates without disk I/O.
-	splitMark          *splitCoreMark
-	evSidecar          *evidenceSidecar
-	evLazy             map[string]lazyEvidenceMeta
-	hotSidecar         *hotEntriesSidecar
-	msSidecar          *memberSummarySidecar
-	msLazy             map[string]msLazyMeta
-	coldLazy           map[string]coldLazyMeta
-	transient          *serveTransientCache
+	splitMark  *splitCoreMark
+	evSidecar  *evidenceSidecar
+	evLazy     map[string]lazyEvidenceMeta
+	hotSidecar *hotEntriesSidecar
+	msSidecar  *memberSummarySidecar
+	msLazy     map[string]msLazyMeta
+	coldLazy   map[string]coldLazyMeta
+	transient  *serveTransientCache
+	// readCache is the shared byte-bounded read-through cache for sidecar
+	// values. All snapshots derived from one open store share the pointer so
+	// the 12 MiB budget counts once per store, not once per projection.
+	readCache          *serveReadCache
 	graphHot           *GraphHotIndex
 	latestFunnelDay    string
 	latestFunnelToks   map[string]int
@@ -561,6 +565,9 @@ func (s *State) AttachQuoteSidecar(path string) {
 		return
 	}
 	s.quotes = NewQuoteSidecar(path)
+	if s.readCache != nil {
+		s.quotes.attachReadCache(s.readCache)
+	}
 }
 
 // ShareQuoteSidecar shares src's attached QuoteSidecar with s (used by time-sliced state projections so QuoteOf
@@ -805,6 +812,18 @@ type Store struct {
 	// stagedKBCache is the daily pass's project-cache update, consumed once by the Stage 5 ledger write.
 	// Guarded by saveMu, like split.
 	stagedKBCache *KBProjectsCache
+	// Coalescing state for out-of-band ledger/kb-projects.json cache updates.
+	// kbMu guards the pending payload/timer; the actual file write and split
+	// manifest row update run under saveMu. kbWindow <= 0 means every accepted
+	// update is written immediately (default/test behaviour).
+	kbMu            sync.Mutex
+	kbWindow        time.Duration
+	kbDirty         bool
+	kbPending       []byte
+	kbPendingN      int
+	kbLastCanonical []byte
+	kbTimer         *time.Timer
+	kbWrites        atomic.Int64
 	// evidenceScrubSeq counts scrubs (forgotten sources, redacted secrets): the next split save compacts the evidence
 	// sidecar so no superseded record keeps what was removed.
 	evidenceScrubSeq atomic.Uint64
@@ -947,6 +966,8 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 	}
 	st.quoteSidecar = NewQuoteSidecar(st.quotesSidecarPath())
 	st.S.quotes = st.quoteSidecar
+	st.S.ensureReadCache()
+	st.S.wireReadCacheToSidecars()
 	if ld, _, lerr := OpenLiveDelta(dir); lerr == nil {
 		st.liveDelta = ld
 	}
@@ -1147,6 +1168,10 @@ func (s *State) init(now time.Time) {
 	if s.transient == nil {
 		s.transient = &serveTransientCache{}
 	}
+	if s.readCache == nil {
+		s.readCache = newServeReadCache()
+	}
+	s.wireReadCacheToSidecars()
 	if s.Exits.Files == nil {
 		s.Exits.Files = map[string]*entry.ExitFile{}
 	}
@@ -1221,6 +1246,7 @@ func (s *State) Clone(now time.Time) (*State, error) {
 		}
 	}
 	out.transient = &serveTransientCache{}
+	out.readCache = s.readCache
 	out.graphHot = s.graphHot
 	if s.Graph == nil && s.graphHot != nil {
 		out.Graph = nil
@@ -1245,6 +1271,10 @@ func (s *Store) Close() error {
 	}
 	var firstErr error
 	s.saveMu.Lock()
+	// Persist any coalesced project-cache update before releasing sidecars.
+	if err := s.flushKBProjectsLocked(); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	if s.split != nil {
 		if s.split.hot != nil {
 			_ = s.split.hot.Close()

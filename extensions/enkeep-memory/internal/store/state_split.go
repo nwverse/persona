@@ -1400,6 +1400,8 @@ func loadSplitIntoWith(dir string, st *State, opts splitLoadOptions) (*splitRunt
 	if st.transient == nil {
 		st.transient = &serveTransientCache{}
 	}
+	st.ensureReadCache()
+	st.wireReadCacheToSidecars()
 	st.MinReaderVersion = mark.BaseMinReaderVersion
 	st.splitMark = nil
 	return rt, nil
@@ -2672,6 +2674,8 @@ func (s *Store) MigrateToSplit(o SplitMigrateOptions) (*SplitMigrateReport, erro
 	if s.S.transient == nil {
 		s.S.transient = &serveTransientCache{}
 	}
+	s.S.ensureReadCache()
+	s.S.wireReadCacheToSidecars()
 	if !upgrading {
 		s.initLedgerSlotsLocked(rt, false)
 	} else {

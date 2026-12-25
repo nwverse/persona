@@ -841,6 +841,8 @@ func (s *Store) bindSplitSidecarsLocked() {
 	if (hot != nil || ms != nil) && s.S.transient == nil {
 		s.S.transient = &serveTransientCache{}
 	}
+	s.S.ensureReadCache()
+	s.S.wireReadCacheToSidecars()
 }
 
 // onLedgersSavedLocked clears dirty/inline flags for domains persisted in p (whose dirtySeq is
@@ -964,6 +966,12 @@ func (s *Store) totalLedgerRefs() int {
 		}
 	}
 	return total
+}
+
+// TotalLedgerRefs reports the sum of active lazy-ledger lease references.
+// It is intended for diagnostics and commit-order tests.
+func (s *Store) TotalLedgerRefs() int {
+	return s.totalLedgerRefs()
 }
 
 func (s *Store) refreshGraphHotIndexFromLoadedLocked() {

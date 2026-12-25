@@ -439,6 +439,20 @@ func (s *Store) ReadProjection(now time.Time) *State {
 	return out
 }
 
+// ReadServeProjection returns the immutable snapshot published to serving
+// readers. It enforces the heavy-ledger boundary: the full Graph, Items, and
+// Proposals ledgers are never pinned into a published snapshot even when a
+// write path still holds their leases. The resident graphHot index and the
+// sidecar read-through cache keep serving the same data. Call with the store
+// lock held.
+func (s *Store) ReadServeProjection(now time.Time) *State {
+	out := s.ReadProjection(now)
+	out.Graph = nil
+	out.Items = nil
+	out.Proposals = nil
+	return out
+}
+
 // MutateEntry returns a writable *entry.Entry for id under the Copy-on-Write contract:
 // if a snapshot has been published and the entry belongs to a published generation (e.Gen() <= publishedGen),
 // the entry is deep-cloned in memory, tagged with publishedGen+1, and installed into s.S.Entries[id] before returning.
@@ -650,6 +664,7 @@ func (s *State) ReadProjection(now time.Time) *State {
 		msLazy:                  s.msLazy,
 		coldLazy:                s.coldLazy,
 		transient:               &serveTransientCache{},
+		readCache:               s.ensureReadCache(),
 		graphHot:                s.graphHot,
 		latestFunnelDay:         s.latestFunnelDay,
 		latestFunnelToks:        maps.Clone(s.latestFunnelToks),

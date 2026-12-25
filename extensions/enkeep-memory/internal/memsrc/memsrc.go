@@ -3665,8 +3665,12 @@ func (be *poolBaseEntry) addFastKey(fk poolFastKey) {
 }
 
 const (
-	maxPoolCache     = 2
-	maxPoolBaseCache = 2
+	// maxPoolCache bounds per-base room views.
+	maxPoolCache = 2
+	// maxPoolBaseCache keeps a single live pool base per active snapshot. The
+	// 4K/16K views share that base; switching snapshots atomically drops the
+	// previous base and state pointers instead of keeping two large bases.
+	maxPoolBaseCache = 1
 )
 
 // pagePoolCache caches the shared compact non-standing base pool and per-room standing views for the active
