@@ -436,10 +436,12 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			p.ProtocolVersion = "2025-06-18"
 		}
 		var instructions string
-		if mcpScope() == nodeclient.MCPScopeDesktop {
+		switch {
+		case plain(): // the program tells its conversation what it needs to know
+		case mcpScope() == nodeclient.MCPScopeDesktop:
 			instructions = "Persona Desktop tools let this Antigravity Desktop conversation publish web pages (web_publish) " +
 				"through the user's Persona hub. First publishes create a draft that waits for the owner's confirmation before going live."
-		} else {
+		default:
 			instructions = "Persona tools reach the user's iPhone (phone_* tools: contacts, calendar, reminders, location, health, photos, " +
 				"clipboard, notifications) and email accounts (mail_* tools). phone_* tools need the Persona app to be open on the iPhone. " +
 				"mail_send asks the user to approve on the phone before sending. " +
@@ -464,6 +466,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if flag, ok := ctx.Value(opIDDedupKey{}).(*atomic.Bool); ok && flag != nil {
 			flag.Store(snapshot.OpIDDedup)
 		}
+		sayListed()
 		if listed, ok := ctx.Value(toolsListedKey{}).(func(toolSnapshot)); ok {
 			listed(snapshot)
 		}
@@ -928,7 +931,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 	}()
 	req := map[string]any{"kind": "mcp.tools", "away_ok": true, "assistant": isAssistant(), "session_id": sessionID(), "guest": isGuest(),
 		"pane": nodeclient.HookPane(os.Getenv), "input": map[string]string{"revision": previous.Revision, "session": previous.Session}}
-	if !foldAliasMode() && isAssistant() {
+	if !foldAliasMode() && isAssistant() && !plain() {
 		req["with_sota_surface"] = true
 		req["with_sota_surface_scene"] = true
 		if budget := sotaState(ctx).clientBudget(); budget != nil {
@@ -983,6 +986,9 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 		res.SOTAScene = ""
 		res.SOTALoading = nil
 		res.ReadHints = nil
+	}
+	if plain() {
+		res.Folding, res.HideWorkSearch, res.CodeMode, res.CodeModeLevel = false, true, false, ""
 	}
 	routine := codexReadonlyRoutine()
 	if routine {
@@ -1050,7 +1056,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			}
 			// Gemini rejects nonstring or empty enum values.
 			schema = toolschema.Portable(schema)
-			if t.Name == clipboardSetTool && !isGuest() {
+			if t.Name == clipboardSetTool && !isGuest() && !plain() {
 				schema, description = withClipboardFile(schema, description)
 			}
 		}
@@ -1177,6 +1183,19 @@ func isGuest() bool { return identity.Getenv("PERSONA_GUEST") == "1" }
 // toolSet is the narrower tool set the process was started with (PERSONA_TOOL_SET: "supervise", a background
 // supervisor's round, node/assistant_round.go); "" for the whole list.
 func toolSet() string { return identity.Getenv("PERSONA_TOOL_SET") }
+
+// plain: the program that started this server takes the tools as the node lists them, each under its own name, and results
+// whole (PERSONA_MCP_PLAIN, OpenCode's conversations): nothing is folded, added or cut here.
+func plain() bool { return identity.Getenv("PERSONA_MCP_PLAIN") != "" }
+
+// sayListed leaves this process's id and a newline in the file PERSONA_MCP_PLAIN names, while that file is there: whoever
+// made it reads that the tools are listed, plain, and by which process. It makes no file: nobody would read it.
+func sayListed() {
+	if f, err := os.OpenFile(identity.Getenv("PERSONA_MCP_PLAIN"), os.O_WRONLY|os.O_TRUNC, 0); err == nil {
+		_, _ = fmt.Fprintln(f, os.Getpid())
+		_ = f.Close()
+	}
+}
 
 // mcpScope names a scoped MCP server registration (PERSONA_MCP_SCOPE: "desktop" for Antigravity Desktop).
 func mcpScope() string { return strings.TrimSpace(identity.Getenv("PERSONA_MCP_SCOPE")) }

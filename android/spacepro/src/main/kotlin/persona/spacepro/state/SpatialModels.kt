@@ -474,6 +474,7 @@ enum class SpatialTerminalControlState {
     Unknown,
     Starting,
     Active,
+    Fitted,
     Busy,
     TakenOver,
     Unsupported,
@@ -491,6 +492,8 @@ data class TerminalSnapshot(
     val cursorCol: Int? = null,
     val controlState: SpatialTerminalControlState = SpatialTerminalControlState.Unknown,
     val controlError: String? = null,
+    // P2-03(R25): Unwrapped logical lines for clipboard export so visual wrapping never splits URL credentials.
+    val copyLines: List<String>? = null,
 )
 
 sealed interface PairingStatus {

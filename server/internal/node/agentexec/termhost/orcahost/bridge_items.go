@@ -542,8 +542,14 @@ func (b *Bridge) item(ctx context.Context, orca, id string) (any, error) {
 		if !row.Shortened || row.Sequence != seq && (call == "" || changeCall(row) != call) {
 			continue
 		}
-		// An Orca without agentSession.item has no more of the row than the page.
-		if whole, err := b.c.JournalRow(ctx, orca, row.ItemID); err == nil && whole != nil {
+		// What the page has of the row stands for it only when Orca has no more: one without agentSession.item, or a row
+		// that is gone since. The app is told of anything else, as it has no other way to know that a text is cut.
+		whole, err := b.c.JournalRow(ctx, orca, row.ItemID)
+		switch {
+		case orcart.IsCode(err, "method_not_found") || orcart.IsCode(err, "method_not_supported"):
+		case err != nil:
+			return nil, orcaWriteErr(err)
+		case whole != nil:
 			rows[i] = *whole
 		}
 	}

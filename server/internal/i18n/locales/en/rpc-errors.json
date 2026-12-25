@@ -269,6 +269,8 @@
   "terminal_unsupported": "This session doesn’t support terminal access. Open the chat instead.",
   "engine_unsupported": "{engine} on this computer can’t do this. Updating it may help.",
   "orca_unsupported": "This Orca chat can’t do that, so nothing was changed.",
+  "orca_queue_changed": "The waiting messages have changed in the meantime, so nothing was done. Look at them again, then retry.",
+  "orca_queue_taken": "The agent already has this message, so it can’t be taken back.",
   "launcher_incompatible": "This launcher can’t run this kind of conversation. Choose a compatible launcher in Settings › Model configuration.",
   "runtime_launcher_switch_unsupported": "This session can’t switch launchers. Start a new conversation to use a different launcher.",
   "assistant_agent_switch_new_conversation": "Switching to a different kind of agent requires a new conversation.",

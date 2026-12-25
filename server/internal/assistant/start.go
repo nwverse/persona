@@ -366,7 +366,7 @@ type preparedState struct {
 
 func skillDigests(raw json.RawMessage) (string, bool) { return instprep.SkillDigests(raw) }
 
-// instructionsEvery is how often refreshInstructions looks at the CLAUDE.md the assistant's machine should have.
+// instructionsEvery is how often refreshInstructions looks at the CLAUDE.md each computer should have.
 const instructionsEvery = time.Minute
 
 // instructionsLoop refreshes instructions at startup and while conversations stay open (#3235).
@@ -386,7 +386,8 @@ func (s *Service) instructionsLoop(ctx context.Context) {
 }
 
 // refreshInstructions writes the assistant's and the health space's CLAUDE.md on the assistant's machine when they
-// differ from the ones this hub last wrote there, or when the node build or plugin skills change.
+// differ from the ones this hub last wrote there, or when the node build or plugin skills change; on another computer
+// only the assistant's own, while an unarchived conversation runs in it there (a direction's lead, #41459).
 func (s *Service) refreshInstructions(ctx context.Context) {
 	if s.hello(ctx).Assistant.Standby {
 		return // a mesh member: the center's assistant is the one in use (docs/mesh.md)
@@ -397,10 +398,6 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 		return
 	}
 	ctx = withRequestDeviceMemo(ctx)
-	d, ok := s.device(ctx, machine)
-	if !ok || !d.Online || d.Home == "" {
-		return
-	}
 	spaces := []string{""}
 	if s.healthOn() {
 		spaces = append(spaces, SpaceHealth)
@@ -408,17 +405,19 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 	if s.trackSpaceNode(machine) {
 		spaces = append(spaces, s.spaceTracks(ctx)...) // a node that keeps no track directory gets none (prepareSpaceIf)
 	}
-	for _, space := range spaces {
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		_, wrote, err := s.prepareSpaceIf(cctx, machine, space, true)
-		cancel()
-		switch {
-		case err != nil:
-			s.logf("assistant: refresh instructions (space %q): %v", space, err)
-		case wrote:
-			s.logf("assistant: wrote the CLAUDE.md of space %q on %s", space, machine)
+	targets := map[string][]string{machine: spaces}
+	archived, known := s.archivedSet()
+	for _, m := range s.strictFleetMachines() {
+		if open, _ := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool {
+			return sessionauth.OpenInAssistantDir(c, m.assistantCwd(), m.manager, archived)
+		}); known && len(open) > 0 && !s.sameMachine(m.ID, machine) {
+			targets[m.ID] = []string{""}
 		}
 	}
+	instprep.Refresh(ctx, targets, func(ctx context.Context, id string) bool {
+		d, ok := s.device(ctx, id)
+		return ok && d.Online && d.Home != ""
+	}, s.prepareSpaceIf, s.logf)
 }
 
 // startOn starts a new conversation on machine: the directory prepared, the model configuration of p.Purpose ("" is

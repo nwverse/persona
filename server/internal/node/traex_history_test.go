@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -203,8 +204,8 @@ func TestTraexPaginatedOwnerReplacesStaleHostSession(t *testing.T) {
 	traexHistoryFixture(t, n, nil)
 	writeOwner(t, n, threadMain, time.Now().Add(-time.Minute))
 	writeOwner(t, n, threadGuardian, time.Now())
-	if got := n.traexOwners()[os.Getpid()]; got != threadMain {
-		t.Fatalf("picked guardian instead of paginated conversation: %q", got)
+	if owners := traex.ReadOwners(n.traexOwnerDeps(), traexThreadMap(n.traexThreads())).Direct[os.Getpid()]; len(owners) == 0 || owners[0] != threadMain {
+		t.Fatalf("picked guardian instead of paginated conversation: %v", owners)
 	}
 	const pane = "w1:p2"
 	traexCache.Lock()
@@ -221,7 +222,7 @@ func TestTraexPaginatedOwnerReplacesStaleHostSession(t *testing.T) {
 		}
 	})
 	agents := []host.Agent{{Agent: traexAgent, PaneID: pane, AgentSession: &host.AgentSession{Kind: "id", Value: threadOld}}}
-	if added := n.traexAgents(context.Background(), []host.Agent{{PaneID: pane}}, agents); len(added) != 0 {
+	if added := n.traexSnapshotAgents(context.Background(), []host.Agent{{PaneID: pane}}, agents); len(added) != 0 {
 		t.Fatalf("one pane became two agents: %+v", added)
 	}
 	if got := agents[0].SessionID(); got != threadMain {
