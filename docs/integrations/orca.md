@@ -340,7 +340,8 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
     before the cursor, any row of which may have changed. Orca reads rows only backwards from a place, so the bridge steps forward by asking for the rows before a place a step ahead. It takes no
     cursor past the journal's last event either: the newest rows are only in a `tail` page.
   - `from_seq` with `through_seq` is a stretch (a fold opened), about 1,000 items at a time (`more`). `session.item` is an item whole: Orca cuts an output or a change at 16 KiB on a page
-    and has the row whole in `agentSession.item` (1.4.272 and later).
+    and has the row whole in `agentSession.item` (1.4.272 and later). What the page has stands in only when Orca has no more: an older one, or a row that is gone. Any other failure is
+    the answer, so the app offers to try again (#41523).
 - **Tools** (`journal_tools.go`). A `tool-call` row is the call and, once it ended, its result: failed when Orca says so or the exit code is not 0, interrupted when its turn was stopped, and with the
   whole size where Orca cut the output. `chatTools` is the one table of each provider's tools that are something the apps draw (`Bash`, `Read`, `Edit`, `Write`, `Grep`, `WebSearch`, `TodoWrite`…),
   with their input under the keys the cards read; any other name and input stay as they are. Codex's commands lose the login shell around them. Codex's plan (a status row with Codex's own event) is

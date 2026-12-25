@@ -191,6 +191,7 @@ internal fun ChatMessageActions(
                     repository = repository,
                     resources = resources,
                     personaName = personaName,
+                    timeline = timeline,
                 )
             },
             photos = photoReader,
@@ -245,7 +246,10 @@ internal fun ChatMessageActions(
         })
 }
 
-/** Loads full text for any hub-cut targets and converts them into [ExportMessage]s for Copy or Export image. */
+/**
+ * Loads full text for any hub-cut targets and converts them into [ExportMessage]s for Copy or Export image. The pages a
+ * reply shows ([timeline]'s `visualization` items) are named after its words.
+ */
 internal suspend fun resolveExportMessages(
     targets: List<MessageTarget>,
     key: SessionKey,
@@ -255,8 +259,11 @@ internal suspend fun resolveExportMessages(
     repository: ChatRepository,
     resources: Resources,
     personaName: String,
+    timeline: List<Item>,
 ): List<ExportMessage> = targets.map { target ->
-    val raw = target.cut?.let { repository.fullText(key, it) } ?: target.raw
+    val words = target.cut?.let { repository.fullText(key, it) } ?: target.raw
+    val pages = target.starItem?.let { pageNames(it, timeline) { name -> resources.getString(R.string.chat_export_page, name) } }.orEmpty()
+    val raw = if (pages.isEmpty()) words else words.trimEnd() + "\n\n" + pages
     exportMessageOf(
         target = target,
         raw = raw,

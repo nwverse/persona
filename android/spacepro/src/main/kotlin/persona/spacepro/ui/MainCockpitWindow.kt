@@ -685,6 +685,39 @@ private fun CockpitContent(
             onDismissError = { machineId ->
                 controller.dismissTerminalPanesError(machineId, expectedHubGen = hubGen)
             },
+            onDismissGitReceipt = { machineId ->
+                controller.dismissTerminalGitReceipt(machineId, expectedHubGen = hubGen)
+            },
+            onGitAction = { machineId, op, pane, workspaceId, hostKind, expectedBranch, expectedCwd ->
+                controller.gitTerminalPaneAction(
+                    machineId,
+                    op,
+                    pane,
+                    workspaceId,
+                    hostKind,
+                    expectedBranch = expectedBranch,
+                    expectedCwd = expectedCwd,
+                    expectedHubGen = hubGen,
+                )
+            },
+            onRunAgentInPane = { machineId, pane, launcher, hostKind ->
+                controller.runAgentInTerminalPane(machineId, pane, launcher, hostKind, expectedHubGen = hubGen)
+            },
+            onUpdateFontZoom = { key, zoom ->
+                controller.updateTerminalFontZoom(key, zoom, expectedHubGen = hubGen)
+            },
+            onToggleSearch = { key ->
+                controller.toggleTerminalSearch(key, expectedHubGen = hubGen)
+            },
+            onSearchQueryChange = { key, query ->
+                controller.updateTerminalSearchQuery(key, query, expectedHubGen = hubGen)
+            },
+            onStepSearchMatch = { key, delta ->
+                controller.stepTerminalSearchMatch(key, delta, expectedHubGen = hubGen)
+            },
+            onSendTerminalKeys = { key, keys, text ->
+                controller.sendTerminalKeys(key, keys, text, expectedHubGen = hubGen)
+            },
             onTakeOverTerminal = { key -> val _ = controller.takeOverTerminal(key, expectedHubGen = hubGen) },
         )
     }
