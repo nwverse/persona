@@ -203,7 +203,7 @@ func TestOrcaChatQueueEdit(t *testing.T) {
 	for _, bad := range []struct {
 		keep []int
 		more map[string]any
-	}{{[]int{0, 0}, nil}, {[]int{5}, nil}, {[]int{-1}, nil}, {[]int{0}, map[string]any{"expected_queue": all[1:]}}} {
+	}{{nil, nil}, {[]int{0, 0}, nil}, {[]int{5}, nil}, {[]int{-1}, nil}, {[]int{0}, map[string]any{"expected_queue": all[1:]}}} {
 		if _, refused := edit(bad.keep, bad.more); refused != "queue_changed/orca_queue_changed" {
 			t.Fatalf("keep %v %v answers %q", bad.keep, bad.more, refused)
 		}
@@ -238,6 +238,28 @@ func TestOrcaChatQueueEdit(t *testing.T) {
 	r.shows(t, codexChat)
 	if _, refused = edit([]int{}, nil); refused != "nothing_queued/nothing_queued" {
 		t.Fatalf("an empty queue answers %q", refused)
+	}
+}
+
+// A queue that moves on while it is edited costs no message: the kept ones change places first, and when one of them is
+// gone by then, none is taken out.
+func TestOrcaChatQueueEditTakesNothingOutOfAQueueThatMovedOn(t *testing.T) {
+	o := orcaisotest.NewChats(t)
+	q := o.Queue(codexChat, orcart.SteerInject)
+	q.Run()
+	for _, id := range []string{"a", "b", "c"} {
+		q.Type(id, "message "+id)
+	}
+	o.Fake.Handle("agentSession.queuedMessageMove", func(p map[string]any) any {
+		return map[string]any{"ok": true, "value": map[string]any{"messageId": p["messageId"], "status": "stale"}}
+	})
+	r := runBridge(t, o, 20*time.Millisecond)
+	r.shows(t, codexChat, "message a", "message b", "message c")
+	if _, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{2, 1}}); refused != "queue_changed/orca_queue_changed" {
+		t.Fatalf("answers %q", refused)
+	}
+	if n := o.Fake.Count("agentSession.queuedMessageDelete"); n != 0 || len(q.Waiting()) != 3 {
+		t.Fatalf("%d taken out, %v wait", n, q.Waiting())
 	}
 }
 

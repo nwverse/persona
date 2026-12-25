@@ -55,7 +55,8 @@ type queueReply struct {
 }
 
 // queueDue reports whether chat c's queue is to be read with its head at this refresh: while the chat works, the first
-// time, after a change made here, and now and then while messages wait in a chat at rest. Never on an Orca without one.
+// time, after a change made here, once the chat at rest changed (stopped, say, right after a message went into its queue),
+// and now and then while messages wait there. Never on an Orca without one.
 func (b *Bridge) queueDue(c orcaChat, st *orcart.Status) bool {
 	if !st.Has(orcart.CapChatQueue) {
 		return false
@@ -74,7 +75,7 @@ func (b *Bridge) queueDue(c orcaChat, st *orcart.Status) bool {
 	}
 	moved := q.rev != c.rev
 	q.live, q.journal, q.rev = live, c.agent != "claude", c.rev
-	return q.readable() && (live || q.readAt.IsZero() || len(q.rows) > 0 && (moved || time.Since(q.readAt) >= orcaQueueRest))
+	return q.readable() && (live || moved || q.readAt.IsZero() || len(q.rows) > 0 && time.Since(q.readAt) >= orcaQueueRest)
 }
 
 // readable: the queue's last read did not just fail.
@@ -230,7 +231,8 @@ func (b *Bridge) intoTurn(ctx context.Context, orca string) (bool, error) {
 
 // editQueue is session.queue.edit: keep are the indexes of the waiting messages that stay, in the order they should have;
 // the others leave. It answers the queue as it was, with its pictures, so the app can put a message back in its box.
-// Nothing changes when the queue is not the one the row showed, or expected (what the app shows, when it says so).
+// Nothing changes when the queue is not the one the row showed, or expected (what the app shows, when it says so). The
+// messages change places before any leaves: when the queue moves on meanwhile, none is gone that the app did not get.
 func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expected []string) (any, error) {
 	if st := b.status(ctx); !st.Has(orcart.CapChatQueue) || !st.Has(orcart.CapChatQueueOrder) {
 		return nil, orcaQueueErr("queue_edit_unsupported", "queue_edit_unsupported")
@@ -253,7 +255,7 @@ func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expecte
 	}
 	was := proto.QueueEdit{}
 	stays := make([]bool, len(rows))
-	changed := !slices.EqualFunc(rows, shown, func(r orcaQueued, id string) bool { return r.id == id })
+	changed := keep == nil || !slices.EqualFunc(rows, shown, func(r orcaQueued, id string) bool { return r.id == id })
 	for i, r := range rows {
 		was.Queue = append(was.Queue, r.text)
 		changed = changed || expected != nil && (len(expected) != len(rows) || strings.TrimSpace(expected[i]) != strings.TrimSpace(r.text))
@@ -288,6 +290,13 @@ func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expecte
 			want = append(want, rows[i].id)
 		}
 	}
+	for _, move := range orcaQueueMoves(now, want) {
+		if moved, err := b.c.MoveQueued(ctx, b.write(orca, ""), move.id, move.before); err != nil {
+			return nil, orcaWriteErr(err)
+		} else if !moved {
+			return nil, orcaQueueErr("queue_changed", "orca_queue_changed")
+		}
+	}
 	for i, r := range rows {
 		if stays[i] {
 			continue
@@ -296,13 +305,6 @@ func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expecte
 			return nil, orcaWriteErr(err)
 		} else if !left {
 			return nil, orcaQueueErr("queue_taken", "orca_queue_taken")
-		}
-	}
-	for _, move := range orcaQueueMoves(now, want) {
-		if moved, err := b.c.MoveQueued(ctx, b.write(orca, ""), move.id, move.before); err != nil {
-			return nil, orcaWriteErr(err)
-		} else if !moved {
-			return nil, orcaQueueErr("queue_changed", "orca_queue_changed")
 		}
 	}
 	return was, nil
