@@ -258,6 +258,9 @@ func TestVoiceGetsTheDeepSeekUpstream(t *testing.T) {
 	if env["PERSONA_VOICE_DEEPSEEK_CONFIG"] != string(raw) {
 		t.Fatalf("voice env PERSONA_VOICE_DEEPSEEK_CONFIG = %q, want %q", env["PERSONA_VOICE_DEEPSEEK_CONFIG"], raw)
 	}
+	if !h.extensions.voiceStaysBuiltin(ctx, vp) {
+		t.Fatal("the voice extension would move to its package and lose the DeepSeek upstream")
+	}
 
 	if err := reg.SetEnabled(ctx, deepSeekSpeechID, false, "test"); err != nil {
 		t.Fatal(err)
@@ -267,5 +270,8 @@ func TestVoiceGetsTheDeepSeekUpstream(t *testing.T) {
 	}
 	if setup, _ := h.extensions.voiceState(ctx, vp); setup == "" {
 		t.Fatal("voice extension needs nothing after the DeepSeek upstream disappeared")
+	}
+	if h.extensions.voiceStaysBuiltin(ctx, vp) {
+		t.Fatal("kept built-in with nothing only it is given")
 	}
 }

@@ -659,10 +659,14 @@ extension package without its clients noticing. Only the host decides which: `mo
   per id (`builtinHandoffShape`): every other id keeps the historical hub HTTP-runtime rule (so volc and voice are
   unchanged), while `imessage` (#16271, T16271-8) requires a non-deno RPC hub runtime, a darwin-only node reader
   without node HTTP whose `node.machines` field is the `machines` configuration property and whose configuration
-  declares no other property. The built-in `voice` registers only in its form's shape (hub.json's takeover keeps its
-  id and upstreams), and is not offered while it has what the package cannot take: a quota gateway's upstream, or a
-  computer to archive calls on (`archive_machine`; the package's first version writes no archive, so such a hub keeps
-  the built-in). The iMessage hand-off is likewise withheld whenever the built-in's effective reader Mac still comes
+  declares no other property. The built-in `voice` registers `AllowBuiltinHandoff` only for its default form row with
+  no manager.json entry; a manager.json entry it took over keeps its id and upstreams and is refused by
+  `CanHandoffBuiltin`. It is also not offered while it has what the package cannot yet take: a derived upstream from a
+  quota gateway, Volcengine Speech or DeepSeek Speech (`voiceStaysBuiltin`, since only the built-in receives the
+  `PERSONA_VOICE_*_CONFIG` environment), or a computer to archive calls on (`archive_machine`; package 1.3.0 ships
+  the writer but the machine `files` routes stay closed to extension tokens until a bounded capability opens, so such
+  a hub keeps the built-in). A plain direct-upstream form row still hands off to official market 1.3.0. The iMessage
+  hand-off is likewise withheld whenever the built-in's effective reader Mac still comes
   from manager.json's `imessage.machine` (`imessageStaysBuiltin`, derived from the same resolution as
   `imessageMachine`): the row has no picked Mac, or the row is switched off even though a Mac is saved (the row's own
   Mac is used only while it is enabled). The package carries only the extension's `machines` config and inherits the

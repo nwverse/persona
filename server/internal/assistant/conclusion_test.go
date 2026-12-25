@@ -399,12 +399,10 @@ func TestCompletedTaskDirectMessageStillReachesAgent(t *testing.T) {
 // and the retry that goes through records it once.
 func TestRecommendationIsRecordedOnlyOnceItReachedTheAgent(t *testing.T) {
 	database := todoTestDB(t)
-	reachA, reachB, reachM := agentReachAttempts, agentReachBackoff, agentReachMax
-	agentReachAttempts, agentReachBackoff, agentReachMax = 2, time.Millisecond, 200*time.Millisecond
-	t.Cleanup(func() { agentReachAttempts, agentReachBackoff, agentReachMax = reachA, reachB, reachM })
 	f := newFakeHub().withMachine()
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Title: "上线", Cwd: "/code/app", Agent: "claude", Status: proto.StatusIdle})
 	s := newKBServiceOn(t, f, database)
+	shortAgentReach(s)
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "上线方式", "定上线方式", "conv1", "")
 	if err != nil {
