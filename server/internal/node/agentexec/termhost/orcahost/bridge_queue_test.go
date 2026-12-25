@@ -312,6 +312,37 @@ func TestOrcaChatQueueEditTakesNothingOutOfAQueueThatMovedOn(t *testing.T) {
 	}
 }
 
+// Once an edit has taken one message out it hands the queue over, whatever becomes of the others: here the agent gets the
+// second just then. When Orca's answer gets lost it asks again, as the same operation.
+func TestOrcaChatQueueEditHandsOverWhatItTookOut(t *testing.T) {
+	o := orcaisotest.NewChats(t)
+	q := o.Queue(codexChat, orcart.SteerInject)
+	q.Run()
+	for _, id := range []string{"a", "b", "c", "d"} {
+		q.Type(id, "message "+id)
+	}
+	r := runBridge(t, o, 20*time.Millisecond)
+	r.shows(t, codexChat, "message a", "message b", "message c", "message d")
+	q.Next(1, q.End, false) // the turn ends between the first message taken out and the second
+	if answer, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{2, 3}}); answer != `{"queue":["message a","message b","message c","message d"]}` {
+		t.Fatalf("answers %s %q", answer, refused)
+	}
+	if got, waits := q.Got(), q.Waiting(); !slices.Equal(got, []string{"message b"}) || !slices.Equal(waits, []string{"message c", "message d"}) {
+		t.Fatalf("the agent got %v, %v wait", got, waits)
+	}
+	r.shows(t, codexChat, "message c", "message d")
+	q.Next(0, nil, true)
+	if answer, refused := r.ask(t, "session.queue.edit", map[string]any{"session_id": codexChat, "keep": []int{1}}); answer != `{"queue":["message c","message d"]}` {
+		t.Fatalf("after a lost answer it says %s %q", answer, refused)
+	}
+	r.shows(t, codexChat, "message d")
+	drops := o.Fake.Params("agentSession.queuedMessageDelete")
+	last, before := drops[len(drops)-1]["envelope"].(map[string]any), drops[len(drops)-2]["envelope"].(map[string]any)
+	if len(drops) != 4 || last["clientOperationId"] != before["clientOperationId"] {
+		t.Fatalf("taken out by %v", drops)
+	}
+}
+
 // stop is Stop pressed in the Codex chat.
 func stop(t *testing.T, o *orcaisotest.Chats) {
 	t.Helper()
@@ -393,6 +424,43 @@ func TestOrcaChatStopsNothingForAMessageOnItsWay(t *testing.T) {
 	q.Arrive()
 	if got := q.Got(); !slices.Equal(got, []string{"one", "two"}) {
 		t.Fatalf("the agent got %v", got)
+	}
+}
+
+// A message sent to a chat at rest is on its way until the agent has it, and a stop would keep it from the agent for good
+// while the chat shows it. One meant for the running turn stops nothing then, and goes after it. The person's own stop does
+// that, and the message sent again does not answer as if it went.
+func TestOrcaChatSteerRightAfterAMessageAtRest(t *testing.T) {
+	o := orcaisotest.NewChats(t)
+	q := o.Queue(codexChat, orcart.SteerQueue)
+	q.Hold()
+	r := runBridge(t, o, 20*time.Millisecond)
+	r.shows(t, codexChat)
+	send := func(text string, steer bool, want string) {
+		t.Helper()
+		if answer, refused := r.ask(t, "session.send", map[string]any{"session_id": codexChat, "text": text, "client_msg_id": "m-" + text, "steer": steer}); answer+refused != want {
+			t.Fatalf("%q answers %s %q, want %s", text, answer, refused, want)
+		}
+	}
+	send("one", false, `{"ok":true}`)
+	send("two", true, `{"ok":true,"queued":true}`)
+	if n := o.Fake.Count("agentSession.cancel"); n != 0 {
+		t.Fatalf("%d stops", n)
+	}
+	q.Arrive()
+	q.End()
+	q.Arrive()
+	q.End()
+	if got := q.Got(); !slices.Equal(got, []string{"one", "two"}) {
+		t.Fatalf("the agent got %v", got)
+	}
+	send("three", false, `{"ok":true}`)
+	if _, refused := r.ask(t, "session.interrupt", map[string]any{"session_id": codexChat}); refused != "" {
+		t.Fatal(refused)
+	}
+	send("three", false, "unknown/orca_unknown")
+	if got, cut := q.Got(), q.Cut(); !slices.Equal(got, []string{"one", "two"}) || !slices.Equal(cut, []string{"three"}) {
+		t.Fatalf("the agent got %v, the stop kept %v", got, cut)
 	}
 }
 

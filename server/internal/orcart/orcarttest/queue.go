@@ -58,6 +58,7 @@ type card struct {
 	direct     bool // it was never in the queue
 	takenAt    int  // when it went on its way to the agent
 	held       bool // Orca still has it then
+	behind     bool // …until the turn that runs then ends
 	joins      bool // it was given to the turn that ran then
 }
 
@@ -219,6 +220,7 @@ func (q *Queue) stop(string, map[string]any) (any, string) {
 			case c.held && c.direct:
 				q.cut = append(q.cut, c)
 			case c.held:
+				c.behind = false
 				back = append(back, c)
 			default:
 				q.got = append(q.got, c)
@@ -283,6 +285,7 @@ func (q *Queue) sendNow(op string, p map[string]any) (any, string) {
 	c := q.cards[i]
 	q.cards = slices.Delete(slices.Clone(q.cards), i, i+1)
 	if q.working && q.steering != "inject" {
+		c.behind = true
 		q.hand(c, true)
 	} else {
 		q.working, q.paused = true, false
@@ -301,7 +304,7 @@ func (q *Queue) End() {
 	q.do(func() {
 		q.working, q.turn, q.prompt, q.rowAt = len(q.onTheWay) > 0, "completed", "", q.revision+1
 		for i := range q.onTheWay { // what Orca held for the turn's end, or the agent had not read by then
-			q.onTheWay[i].held, q.onTheWay[i].joins = q.holds, false
+			q.onTheWay[i].held, q.onTheWay[i].joins, q.onTheWay[i].behind = q.holds, false, false
 		}
 		switch {
 		case q.working && !q.slow:
@@ -398,7 +401,8 @@ func (q *Queue) RowAt() int {
 
 // Waiting are the words of the messages that wait, Got of those the agent got, Coming of those on their way to it, Cut of
 // those a stop kept from it, each in order. Unread are those of Coming the agent's own record cannot have: Orca holds them,
-// or the running turn has yet to read them. IDs are the ids of the waiting messages people typed.
+// or the running turn has yet to read them; Behind those Orca holds until the running turn ends. IDs are the ids of the
+// waiting messages people typed.
 func (q *Queue) Waiting() []string { return q.list(func() []card { return q.cards }, card.words) }
 func (q *Queue) Got() []string     { return q.list(func() []card { return q.got }, card.words) }
 func (q *Queue) Coming() []string  { return q.list(func() []card { return q.onTheWay }, card.words) }
@@ -406,6 +410,11 @@ func (q *Queue) Cut() []string     { return q.list(func() []card { return q.cut 
 func (q *Queue) Unread() []string {
 	return q.list(func() []card {
 		return slices.DeleteFunc(slices.Clone(q.onTheWay), func(c card) bool { return !c.held && !c.joins })
+	}, card.words)
+}
+func (q *Queue) Behind() []string {
+	return q.list(func() []card {
+		return slices.DeleteFunc(slices.Clone(q.onTheWay), func(c card) bool { return !c.behind })
 	}, card.words)
 }
 func (q *Queue) IDs() []string {

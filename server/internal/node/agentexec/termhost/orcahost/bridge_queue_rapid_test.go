@@ -33,9 +33,9 @@ import (
 //  5. After the next read the row lists what waits, in order, and nothing the chat shows already.
 //  6. The chat never reads finished, or as a turn to mark as read, while Orca works in it or is about to.
 func TestRapidOrcaChatQueue(t *testing.T) {
-	rest, steer := orcaQueueRest, orcaSteerPoll
-	orcaQueueRest, orcaSteerPoll = 0, 0 // the next refresh is the next read, and no send waits by the clock
-	t.Cleanup(func() { orcaQueueRest, orcaSteerPoll = rest, steer })
+	pause := orcaSteerPoll
+	orcaSteerPoll = 0 // no send waits by the clock
+	t.Cleanup(func() { orcaSteerPoll = pause })
 	for _, session := range []string{orcaisotest.CodexID, orcaisotest.ChatID} { // Orca's journal, and Claude's transcript
 		t.Run(session, func(t *testing.T) {
 			o := orcaisotest.NewChats(t)
@@ -81,6 +81,8 @@ type queueMachine struct {
 	app    *appRows
 	claude bool
 	takes  bool // Orca says that the agent takes a message into its turn
+	unseen bool // somebody changed the queue of the chat at rest in Orca's window, which nothing tells the bridge
+	orca   string
 	id     string
 
 	written  int
@@ -95,7 +97,7 @@ type queueMachine struct {
 func newQueueMachine(rt *rapid.T, t *testing.T, o *orcaisotest.Chats, session string) *queueMachine {
 	steering := rapid.SampledFrom([]string{orcart.SteerInject, orcart.SteerInject, orcart.SteerQueue, ""}).Draw(rt, "steering")
 	m := &queueMachine{T: t, q: o.Queue(session, steering), fake: o.Fake, app: &appRows{}, claude: session == orcaisotest.ChatID,
-		takes: steering == orcart.SteerInject, id: "p-" + session, accepted: map[string]bool{}, back: map[string]bool{}, stopped: map[string]bool{},
+		takes: steering == orcart.SteerInject, orca: session, id: "p-" + session, accepted: map[string]bool{}, back: map[string]bool{}, stopped: map[string]bool{},
 		pictures: map[string]string{}}
 	o.Fake.Reset()
 	o.ReadInOrca(rapid.Bool().Draw(rt, "read along in Orca"))
@@ -369,6 +371,7 @@ func (m *queueMachine) edit(t *rapid.T) {
 
 func (m *queueMachine) sendNow(t *rapid.T) {
 	before, coming, asking, stops := m.typed(), len(m.q.Coming()), m.q.Asking(), m.stops()
+	free := len(m.q.Unread()) == 0 // no message is on its way that a stop would keep from the agent
 	calm := m.meanwhile(t)
 	var answer queueReply
 	_, err := m.ask("session.queue.send_now", map[string]any{"session_id": m.id}, &answer)
@@ -382,6 +385,8 @@ func (m *queueMachine) sendNow(t *rapid.T) {
 		t.Fatalf("with %q waiting, the user being asked: %v, it answers %v", before, asking, err)
 	case err == nil && len(before) > 0 && (slices.Contains(m.typed(), before[0]) || !slices.Contains(m.reached(), before[0])):
 		t.Fatalf("%q was next, and did not go", before[0])
+	case err == nil && len(before) > 0 && free && slices.Contains(words(m.q.Behind()), before[0]):
+		t.Fatalf("%q still waits for the turn to end", before[0])
 	case err == nil && len(before) > 0 && !slices.Equal(m.typed(), before[1:]):
 		t.Fatalf("%q was behind the next, and became %q", before[1:], m.typed())
 	case m.stops() > stops && (m.takes || len(before) == 0):
@@ -435,11 +440,17 @@ func (m *queueMachine) atTheComputer(t *rapid.T) func() {
 	case act == 1 && len(ids) > 0:
 		i := rapid.IntRange(0, len(ids)-1).Draw(t, "takes out")
 		id, text := ids[i], m.typed()[i]
-		return func() { m.back[text] = m.q.Withdraw(id) || m.back[text] }
+		return func() {
+			m.unseen = m.unseen || !m.q.Working()
+			m.back[text] = m.q.Withdraw(id) || m.back[text]
+		}
 	case act == 2 && len(ids) > 1:
 		i := rapid.IntRange(1, len(ids)-1).Draw(t, "puts first")
 		id, first := ids[i], ids[0]
-		return func() { m.q.Move(id, first) }
+		return func() {
+			m.unseen = m.unseen || !m.q.Working()
+			m.q.Move(id, first)
+		}
 	}
 	return nil
 }
@@ -448,6 +459,9 @@ func (m *queueMachine) read(t *rapid.T) {
 	var was []string
 	if row := m.app.of(m.id); row != nil {
 		was = row.Queued
+	}
+	if q := m.b.queues[m.orca]; q != nil && m.unseen { // the next read of it is orcaQueueRest later
+		q.readAt = q.readAt.Add(-orcaQueueRest)
 	}
 	m.b.refresh(m.Context())
 	m.shows(t, was)
@@ -466,7 +480,9 @@ func (m *queueMachine) glance(t *rapid.T) {
 	}
 	if woken || m.b.queuesMoved(m.Context()) {
 		m.b.refresh(m.Context())
-		m.shows(t, was)
+		if !m.unseen {
+			m.shows(t, was)
+		}
 	} else if holds && !m.fits(row.Queued) {
 		t.Fatalf("it saw no change: the row lists %q, and %q wait", row.Queued, m.typed())
 	}
@@ -518,6 +534,7 @@ func (m *queueMachine) shows(t *rapid.T, was []string) {
 	if row == nil {
 		t.Fatal("the chat is not listed")
 	}
+	m.unseen = false
 	if !m.fits(row.Queued) {
 		t.Fatalf("the row lists %q; %q wait, %q are on their way, %q the agent has", row.Queued, m.typed(), m.q.Coming(), m.q.Got())
 	}
@@ -535,6 +552,12 @@ func (m *queueMachine) shows(t *rapid.T, was []string) {
 // messages are where they were.
 func (m *queueMachine) restart(t *rapid.T) {
 	m.fake.Stop()
+	back := false
+	defer func() {
+		if !back { // it failed meanwhile: the next check needs the fake again
+			_ = m.fake.Start()
+		}
+	}()
 	if rapid.Bool().Draw(t, "noticed") {
 		m.b.refresh(m.Context())
 		if m.app.of(m.id) != nil {
@@ -551,6 +574,7 @@ func (m *queueMachine) restart(t *rapid.T) {
 	m.sends = append(m.sends, p) // the app may send it again once Orca is back
 	m.q.Restart()
 	m.wasStopped()
+	back = true
 	if err := m.fake.Start(); err != nil {
 		t.Fatal(err)
 	}

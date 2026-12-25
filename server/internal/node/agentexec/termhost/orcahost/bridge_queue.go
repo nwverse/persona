@@ -36,8 +36,8 @@ type orcaQueue struct {
 	rows  []orcaQueued
 	shown []string // the ids behind the row's list as it was last made: what the apps' indexes count
 	moves int64    // how many times the list changed: the row's rev moves with it, so the apps read the chat again
-	// live: the chat works, so its queue moves by itself. starts: Orca starts a message, which the chat's row may not say
-	// yet. journal: the chat's content is Orca's journal, not Claude's transcript.
+	// live: the chat works, by its row or its page, so its queue moves by itself. starts: Orca starts a message, which the
+	// chat's row may not say yet. journal: the chat's content is Orca's journal, not Claude's transcript.
 	live, starts, journal bool
 	rev                   int64     // the chat's last change when its queue was asked for
 	readAt                time.Time // when what is kept here was asked for
@@ -100,7 +100,7 @@ func (b *Bridge) noteQueue(orca string, hd *orcart.Head, asked time.Time) bool {
 		q.failedAt, q.starts = time.Now(), false
 		return false
 	}
-	q.starts = hd.Working && len(hd.Taken) > 0
+	q.live, q.starts = q.live || hd.Working, hd.Working && len(hd.Taken) > 0
 	var rows []orcaQueued
 	for _, r := range q.rows {
 		if hd.Taken[r.id] && !q.journal {
@@ -157,7 +157,7 @@ func (b *Bridge) queuesMoved(ctx context.Context) bool {
 	b.mu.Lock()
 	var chats []string
 	for orca, q := range b.queues {
-		if (q.live || q.starts) && len(q.rows) > 0 && q.readable() {
+		if q.live && len(q.rows) > 0 && q.readable() {
 			chats = append(chats, orca)
 		}
 	}

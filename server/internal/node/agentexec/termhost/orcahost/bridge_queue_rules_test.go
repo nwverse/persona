@@ -86,6 +86,10 @@ func TestOrcaQueueDue(t *testing.T) {
 	due("…and only a read from before then came in", chat("done", 2), true)
 	b.noteQueue("chat", &orcart.Head{Working: true, Taken: map[string]bool{"a": false}}, time.Now())
 	due("Orca starts the next message", chat("done", 2), true)
+	b.noteQueue("chat", &orcart.Head{Working: true}, time.Now())
+	if !b.queues["chat"].live { // found by TestRapidOrcaChatQueue
+		t.Error("a chat that works by its page while its row is behind is not watched between two refreshes")
+	}
 	read()
 	due("it did", chat("done", 2), false)
 	b.noteQueue("chat", nil, time.Now())

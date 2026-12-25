@@ -20,7 +20,7 @@ func BenchmarkOrcaRefresh(b *testing.B) {
 		name, state string
 		caps        []string
 	}{
-		{"working/no queues", "working", orcaisotest.ControlsCaps},
+		{"working, no queues", "working", append([]string{orcart.CapActivityMarks}, orcaisotest.ControlsCaps...)},
 		{"working", "working", orcaisotest.QueueCaps},
 		{"at rest", "done", orcaisotest.QueueCaps},
 	} {
@@ -49,7 +49,8 @@ func BenchmarkOrcaRefresh(b *testing.B) {
 			for b.Loop() {
 				bridge.refresh(b.Context())
 			}
-			b.ReportMetric(float64(len(fake.Trace()))/float64(b.N), "calls/op")
+			calls := len(fake.Trace()) + fake.Count("worktree.ps") + fake.Count("status.get")
+			b.ReportMetric(float64(calls)/float64(b.N), "calls/op")
 		})
 	}
 }
