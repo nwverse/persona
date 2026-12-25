@@ -126,7 +126,7 @@ func (r *BotRoster) countItems(ctx context.Context, c *orcart.Client, b *proto.O
 		b.NeedsYou = waiting + settled
 	}
 	read := botItemsRead{at: now, waiting: b.NeedsYou, open: items.Open, home: b.HomeSessionID, changed: changed}
-	b.NeedsYou, b.Open = b.NeedsYou-settled, items.Open
+	b.NeedsYou, b.Open = max(0, b.NeedsYou-settled), items.Open
 	if b.NeedsYou > 0 {
 		b.Ask = textfmt.Cut(ask, botTextMax)
 	}

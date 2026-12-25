@@ -22,9 +22,12 @@ import (
 // listLocal lists the chats it was told of, the ones Orca no longer has as closed.
 type listLocal struct {
 	startLocal
-	mu   sync.Mutex
-	seen []string
+	mu     sync.Mutex
+	seen   []string
+	roster BotRoster
 }
+
+func (l *listLocal) Roster() *BotRoster { return &l.roster }
 
 func personaOf(orca string) string { return "persona-of-" + orca }
 
