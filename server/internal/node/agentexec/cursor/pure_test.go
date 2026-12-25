@@ -1,6 +1,7 @@
 package cursor
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -81,5 +82,16 @@ func TestCursorRowIdleWhenRecent(t *testing.T) {
 	}
 	if r := cursorRowAt(cursorChat{ID: cursorIDPrefix + conv, Modified: now.Add(-73 * time.Hour)}, now); r.Status != proto.StatusOffline {
 		t.Fatalf("73 hours: %s", r.Status)
+	}
+}
+
+func TestCursorStreamID(t *testing.T) {
+	for msg, want := range map[string]string{
+		"stream error: stream ID 429; INTERNAL_ERROR": proto.TurnErrorTransient,
+		"stream_id=403; HTTP 429":                     proto.TurnErrorUsageLimit,
+	} {
+		if _, got, _, _ := classifyCursorACPTurnError(errors.New(msg)); got != want {
+			t.Errorf("%q: %s, want %s", msg, got, want)
+		}
 	}
 }

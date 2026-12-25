@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,8 +16,8 @@ func withAgyBrainOpen(t *testing.T, open map[string][]int, ok bool) {
 	t.Helper()
 	old := agyBrainOpen
 	agyBrainOpen = func(context.Context) (map[string][]int, bool) { return open, ok }
-	agyBrainRead.Invalidate()
-	t.Cleanup(func() { agyBrainOpen = old; agyBrainRead.Invalidate() })
+	panebind.InvalidateBrainCache()
+	t.Cleanup(func() { agyBrainOpen = old; panebind.InvalidateBrainCache() })
 }
 
 // agyTerminalNode is a node whose companion lists agyTestID and would fail any call that reached it (no peer), with

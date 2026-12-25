@@ -1,6 +1,7 @@
 package runtimeextras
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -17,12 +18,23 @@ import (
 type TurnInput struct {
 	clientMsgID string
 	onceID      assistantwire.RelayOnceID
+	heldID      string // set until a held message is written once
+}
+
+// MessageID is the id a message goes into Claude Code under, fresh but for a held one's first write: that has its own, by which the
+// transcript tells whether it arrived when the node ended before it noted so. The input is what is left to write again.
+func (in TurnInput) MessageID(fresh string) (string, TurnInput) {
+	id := cmp.Or(in.heldID, fresh)
+	in.heldID = ""
+	return id, in
 }
 
 // InputOf is the message of a send whose ctx carries the relay once_id (WithOnceID) and whose client_msg_id is
 // clientMsgID.
 func InputOf(ctx context.Context, clientMsgID string) TurnInput {
-	return InputNamed(clientMsgID, OnceIDFrom(ctx))
+	in := InputNamed(clientMsgID, OnceIDFrom(ctx))
+	in.heldID = string(heldIDOf(ctx))
+	return in
 }
 
 // InputNamed is the message a send names clientMsgID and onceID.

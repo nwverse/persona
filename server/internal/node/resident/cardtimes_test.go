@@ -68,8 +68,9 @@ func TestCardTimesKeepsTimeWhenAnswerReplyFails(t *testing.T) {
 				return nil, err
 			}
 			ix.Resumable, ix.ExpiresAt = true, time.Now().Add(time.Hour)
-			ctx = times.Ask(ctx, "example", &ix, at, node.Done())
+			ctx, done := times.Ask(ctx, "example", &ix, at, node.Done())
 			res, _, err := auth.Authorize(ctx, link, ix, "")
+			done()
 			rpc.AfterReply(ctx, func() { replied <- struct{}{} })
 			returned <- struct{}{}
 			return res, err
@@ -101,7 +102,7 @@ func TestCardTimesKeepsTimeWhenAnswerReplyFails(t *testing.T) {
 	var probe proto.Interaction
 	probe.ID, probe.SessionID, probe.Kind, probe.ToolName, probe.ToolInput, probe.Resumable =
 		"ix-1", "s1", proto.IxPermission, "shell", json.RawMessage(`{"command":"make"}`), true
-	reloaded.Ask(context.Background(), "example", &probe, t1.Add(time.Minute), nil)
+	_, _ = reloaded.Ask(context.Background(), "example", &probe, t1.Add(time.Minute), nil)
 	if !probe.CreatedAt.Equal(t1) {
 		t.Fatalf("reloaded time after failed reply write = %s, want %s", probe.CreatedAt, t1)
 	}
@@ -149,7 +150,7 @@ func TestCardTimesDamagedFileStartsClean(t *testing.T) {
 	t1 := time.Unix(1_700_000_000, 0).UTC()
 	times := newCardTimes(dir, func() time.Time { return t1 })
 	ix := proto.Interaction{ID: "ix-1", SessionID: "s1", Kind: proto.IxPermission, Summary: "make", Resumable: true, ExpiresAt: time.Now().Add(time.Hour)}
-	ctx := times.Ask(context.Background(), "example", &ix, t1, nil)
+	ctx, done := times.Ask(context.Background(), "example", &ix, t1, nil)
 	if !ix.CreatedAt.Equal(t1) {
 		t.Fatalf("CreatedAt = %s, want %s", ix.CreatedAt, t1)
 	}
@@ -164,13 +165,14 @@ func TestCardTimesDamagedFileStartsClean(t *testing.T) {
 	wg.Go(func() { _ = hub.Serve(context.Background(), hubEnd) })
 	wg.Go(func() { _ = link.Serve(context.Background(), linkEnd) })
 	_, _, _ = (&hooks.Authorizer{}).Authorize(ctx, link, ix, "")
+	done()
 	_ = hubEnd.Close()
 	_ = linkEnd.Close()
 	wg.Wait()
 
 	reloaded := newCardTimes(dir, func() time.Time { return t1.Add(time.Minute) })
 	again := ix
-	reloaded.Ask(context.Background(), "example", &again, t1.Add(time.Minute), nil)
+	_, _ = reloaded.Ask(context.Background(), "example", &again, t1.Add(time.Minute), nil)
 	if !again.CreatedAt.Equal(t1) {
 		t.Fatalf("reloaded CreatedAt = %s, want %s", again.CreatedAt, t1)
 	}
@@ -209,14 +211,14 @@ func TestCardTimesBoundAndExpiry(t *testing.T) {
 		t.Fatalf("newest entry recall = (%s, %v), want (%s, true)", got, ok, newestAt)
 	}
 
-	// Just before 2 h, still recalled; at 2 h, expired and compacted out.
+	// Just before cardTimeKeep, still recalled; at cardTimeKeep, expired and compacted out.
 	clock = newestAt.Add(cardTimeKeep - time.Second)
 	if _, ok := times.first.recall(cardKey("example", newest)); !ok {
-		t.Fatal("entry expired before 2h retention")
+		t.Fatal("entry expired before retention window")
 	}
 	clock = newestAt.Add(cardTimeKeep)
 	if _, ok := times.first.recall(cardKey("example", newest)); ok {
-		t.Fatal("entry recalled at 2h retention boundary")
+		t.Fatal("entry recalled at retention boundary")
 	}
 	reloaded := newCardTimes(dir, func() time.Time { return clock })
 	if _, ok := reloaded.first.recall(cardKey("example", newest)); ok {
@@ -241,19 +243,21 @@ func TestCardTimesIgnoresNonResumableCard(t *testing.T) {
 	defer func() { _ = hubEnd.Close(); _ = linkEnd.Close(); wg.Wait() }()
 
 	ix := proto.Interaction{ID: "ix-ephemeral", SessionID: "s1", Kind: proto.IxPermission, Summary: "make", Resumable: false, ExpiresAt: time.Now().Add(time.Hour)}
-	ctx := times.Ask(context.Background(), "example", &ix, t1, nil)
+	ctx, done := times.Ask(context.Background(), "example", &ix, t1, nil)
 	if !ix.CreatedAt.Equal(t1) {
 		t.Fatalf("first CreatedAt = %s, want %s", ix.CreatedAt, t1)
 	}
 	if _, ok, err := (&hooks.Authorizer{}).Authorize(ctx, link, ix, ""); err != nil || !ok {
 		t.Fatalf("Authorize = (%v, %v), want (true, nil)", ok, err)
 	}
+	done()
 	if _, err := os.Stat(filepath.Join(dir, "run", "runtime-cards.json")); !os.IsNotExist(err) {
 		t.Fatalf("non-resumable card wrote hint file: %v", err)
 	}
 
 	ix2 := ix
-	times.Ask(context.Background(), "example", &ix2, t2, nil)
+	_, done2 := times.Ask(context.Background(), "example", &ix2, t2, nil)
+	done2()
 	if !ix2.CreatedAt.Equal(t2) {
 		t.Fatalf("second CreatedAt = %s, want %s", ix2.CreatedAt, t2)
 	}
@@ -272,5 +276,138 @@ func TestCardKeyDistinguishesContentAndNullToolInput(t *testing.T) {
 	otherInput.ToolInput = json.RawMessage(`{"command":"make deploy"}`)
 	if cardKey("example", withInput) == cardKey("example", otherInput) {
 		t.Fatal("different tool_input collided")
+	}
+}
+
+func TestCardKeyDistinguishesFieldSchema(t *testing.T) {
+	base := proto.Interaction{ID: "ix-1", SessionID: "s1", Kind: proto.IxPermission, ToolName: "shell", ToolInput: json.RawMessage(`{"command":"make"}`)}
+	emptySlice := base
+	emptySlice.Fields = []proto.Field{}
+	if cardKey("example", base) != cardKey("example", emptySlice) {
+		t.Fatal("nil and empty Fields produced different keys")
+	}
+
+	token := proto.Field{Key: "token", Label: "API token", Placeholder: "sk-...", Secret: true, Optional: false}
+	withField := base
+	withField.Fields = []proto.Field{token}
+	if cardKey("example", base) == cardKey("example", withField) {
+		t.Fatal("card with field collided with card without fields")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		fields []proto.Field
+	}{
+		{"key", []proto.Field{{Key: "passphrase", Label: token.Label, Placeholder: token.Placeholder, Secret: token.Secret, Optional: token.Optional}}},
+		{"label", []proto.Field{{Key: token.Key, Label: "Deploy token", Placeholder: token.Placeholder, Secret: token.Secret, Optional: token.Optional}}},
+		{"placeholder", []proto.Field{{Key: token.Key, Label: token.Label, Placeholder: "other", Secret: token.Secret, Optional: token.Optional}}},
+		{"secret", []proto.Field{{Key: token.Key, Label: token.Label, Placeholder: token.Placeholder, Secret: false, Optional: token.Optional}}},
+		{"optional", []proto.Field{{Key: token.Key, Label: token.Label, Placeholder: token.Placeholder, Secret: token.Secret, Optional: true}}},
+		{"extra field", []proto.Field{token, {Key: "note", Label: "Note", Optional: true}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := base
+			other.Fields = tc.fields
+			if cardKey("example", withField) == cardKey("example", other) {
+				t.Fatalf("fields differing only in %s collided", tc.name)
+			}
+		})
+	}
+}
+
+func TestCardTimesLocalExitForgetsAndKeepsOnReplyWriteFailure(t *testing.T) {
+	dir := t.TempDir()
+	times := NewCardTimes(dir)
+	t1 := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Millisecond)
+
+	// First attempt is cut off at the hub, leaving t1 persisted on disk.
+	ix := proto.Interaction{ID: "ix-local", SessionID: "s1", Kind: proto.IxPermission, ToolName: "shell", ToolInput: json.RawMessage(`{"command":"make"}`), Resumable: true, ExpiresAt: time.Now().Add(time.Hour)}
+	ctx, done := times.Ask(context.Background(), "example", &ix, t1, nil)
+	hubEnd, linkEnd := net.Pipe()
+	hub, link := rpc.New("h", hubEnd), rpc.New("l", linkEnd)
+	hub.OnRequest = func(context.Context, string, json.RawMessage) (any, error) {
+		_ = hubEnd.Close()
+		return nil, context.Canceled
+	}
+	var hubWG sync.WaitGroup
+	hubWG.Go(func() { _ = hub.Serve(context.Background(), hubEnd) })
+	hubWG.Go(func() { _ = link.Serve(context.Background(), linkEnd) })
+	_, _, _ = (&hooks.Authorizer{}).Authorize(ctx, link, ix, "")
+	done()
+	_ = hubEnd.Close()
+	_ = linkEnd.Close()
+	hubWG.Wait()
+
+	startLocalRuntime := func(times *CardTimes, at time.Time) (runtimeEnd net.Conn, returned, replied chan struct{}, stop func()) {
+		runtimeEnd, nodeEnd := net.Pipe()
+		node := rpc.New("n", nodeEnd)
+		node.TrackReplies = true
+		returned, replied = make(chan struct{}, 1), make(chan struct{}, 1)
+		node.OnRequest = func(ctx context.Context, _ string, params json.RawMessage) (any, error) {
+			var req proto.Interaction
+			if err := json.Unmarshal(params, &req); err != nil {
+				return nil, err
+			}
+			req.Resumable, req.ExpiresAt = true, time.Now().Add(time.Hour)
+			_, finish := times.Ask(ctx, "example", &req, at, node.Done())
+			// Settle locally without calling hooks.Authorize.
+			finish()
+			finish() // idempotent
+			rpc.AfterReply(ctx, func() { replied <- struct{}{} })
+			returned <- struct{}{}
+			return proto.Resolution{Allow: proto.Bool(true)}, nil
+		}
+		var wg sync.WaitGroup
+		wg.Go(func() { _ = node.Serve(context.Background(), nodeEnd) })
+		return runtimeEnd, returned, replied, func() { _ = runtimeEnd.Close(); _ = nodeEnd.Close(); wg.Wait() }
+	}
+
+	reqLine := []byte(`{"id":"r1","method":"interaction.create","params":{"id":"ix-local","session_id":"s1","kind":"permission","tool_name":"shell","tool_input":{"command":"make"}}}` + "\n")
+
+	// When the local outcome's reply write fails, t1 stays remembered.
+	rt1, returned1, replied1, stop1 := startLocalRuntime(times, t1.Add(time.Minute))
+	if _, err := rt1.Write(reqLine); err != nil {
+		stop1()
+		t.Fatalf("write request: %v", err)
+	}
+	<-returned1
+	_ = rt1.Close()
+	<-replied1
+	stop1()
+
+	reloaded := NewCardTimes(dir)
+	probe := ix
+	_, _ = reloaded.Ask(context.Background(), "example", &probe, t1.Add(2*time.Minute), nil)
+	if !probe.CreatedAt.Equal(t1) {
+		t.Fatalf("reloaded time after failed local reply write = %s, want %s", probe.CreatedAt, t1)
+	}
+
+	// Once the local outcome reaches the runtime, t1 is forgotten from memory and disk.
+	rt2, _, replied2, stop2 := startLocalRuntime(reloaded, t1.Add(3*time.Minute))
+	defer stop2()
+	rtPeer := rpc.New("rt", rt2)
+	var rtWG sync.WaitGroup
+	rtWG.Go(func() { _ = rtPeer.Serve(context.Background(), rt2) })
+	defer func() { _ = rt2.Close(); rtWG.Wait() }()
+
+	var got proto.Resolution
+	if err := rtPeer.Call(context.Background(), "interaction.create", map[string]any{
+		"id": "ix-local", "session_id": "s1", "kind": proto.IxPermission, "tool_name": "shell", "tool_input": map[string]any{"command": "make"},
+	}, &got); err != nil || got.Allow == nil || !*got.Allow {
+		t.Fatalf("local ask got %+v, %v", got, err)
+	}
+	<-replied2
+
+	var kept map[string]time.Time
+	raw, err := os.ReadFile(filepath.Join(dir, "run", "runtime-cards.json"))
+	if err != nil || json.Unmarshal(raw, &kept) != nil || len(kept) != 0 {
+		t.Fatalf("kept after delivered local outcome = %q (%v), want empty map", raw, err)
+	}
+	tNext := t1.Add(4 * time.Minute)
+	fresh := ix
+	_, doneFresh := reloaded.Ask(context.Background(), "example", &fresh, tNext, nil)
+	doneFresh()
+	if !fresh.CreatedAt.Equal(tNext) {
+		t.Fatalf("next ask CreatedAt = %s, want %s", fresh.CreatedAt, tNext)
 	}
 }

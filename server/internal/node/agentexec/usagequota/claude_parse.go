@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -40,7 +41,7 @@ const (
 var (
 	claudeUsageLineRE   = lazyre.New(`^Current (session|week(?: \(([^)]+)\))?):\s*([0-9.]+)% used(?:\s*·\s*resets (.+))?$`)
 	claudeUsageCountsRE = lazyre.New(`(?: · )?Last [0-9]+[a-z]+ · [0-9][0-9,]* requests? · [0-9][0-9,]* sessions?`)
-	claudeUsageDeniedRE = lazyre.New(`(?i)\b(401|403)\b|not (logged|signed) in|signed out|sign-in (has )?expired|unauthorized|forbidden|authentication (failed|required)|invalid (access )?token`)
+	claudeUsageDeniedRE = lazyre.New(`(?i)not (logged|signed) in|signed out|sign-in (has )?expired|unauthorized|forbidden|authentication (failed|required)|invalid (access )?token`)
 	terminalEscapesRE   = lazyre.New(`\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]`)
 )
 
@@ -406,7 +407,7 @@ func parseClaudeUsageText(text string, now time.Time) (proto.UsageAccount, bool)
 	lines := strings.Split(clean, "\n")
 	for _, line := range lines {
 		stripped := claudeUsageCountsRE.ReplaceAllString(line, "")
-		if claudeUsageDeniedRE.MatchString(stripped) {
+		if httpstatus.Has(stripped, "401", "403") || claudeUsageDeniedRE.MatchString(stripped) {
 			return proto.UsageAccount{}, false
 		}
 	}

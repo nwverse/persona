@@ -52,7 +52,8 @@ type fleetCache struct {
 	clients      assistantwire.Clients               // what fleet.clients said last
 	clientsSent  map[string]*busConn                 // the connections that received the current clients snapshot
 	// spaces: machine → its Agents list's spaces, as its manager ordered them (sessions_space_order.go).
-	spaces map[string][]assistantwire.FleetSpace
+	spaces         map[string][]assistantwire.FleetSpace
+	retainedSpaces sessioncache.RetainedSpaces
 	// places: the workspaces the listed sessions are in, whose pins, mutes and to-do links go by their names (pins.go);
 	// has a lock of its own. choosing: one change of the pins or the mutes at a time.
 	places   sessioncache.SpaceBook
@@ -889,6 +890,7 @@ func (h *Hub) pinsChanged() {
 	if !ok {
 		return
 	}
+	h.reconcilePinnedSpaces(p.Pins.Sessions)
 	for _, peer := range h.busRoster() {
 		if peer.Role == bus.RoleManager {
 			_ = h.notifyBus(peer.ID, assistantwire.EventPins, h.pinsFor(peer.ID, p))

@@ -4,16 +4,20 @@ package rewindtest_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // sourced is a conversation of four turns: the owner's, a task supervision message's, another conversation's and a schedule's.
@@ -173,7 +177,11 @@ func TestRewindOutOfARefusedFirstTurn(t *testing.T) {
 // running is sourced's conversation with a turn that does not end, and messages that wait behind it.
 func running(t *testing.T, waiting ...string) *computer {
 	t.Helper()
-	c := newComputer(t, sourced())
+	return runningOn(newComputer(t, sourced()), waiting...)
+}
+
+func runningOn(c *computer, waiting ...string) *computer {
+	c.t.Helper()
 	c.put("hold", "")
 	c.send("the running question")
 	c.until("the running turn", func() bool { return len(c.taken()) == 1 })
@@ -383,7 +391,7 @@ func TestAHeldMessageAndItsRewindSettleInOneWrite(t *testing.T) {
 }
 
 // A message that names a file goes in again with it. When the file is gone meanwhile, the conversation will never take it: the
-// manager gets it to show the owner, and only then the ones behind it go in, in their order and ahead of a newer one.
+// manager gets it to show the owner, as soon as it takes it, and the ones behind it go in, in their order and ahead of a newer one.
 func TestAHeldMessageRefusedForGoodIsKeptForTheOwner(t *testing.T) {
 	for _, gone := range []bool{false, true} {
 		t.Run(fmt.Sprintf("file gone %v", gone), func(t *testing.T) {
@@ -409,12 +417,12 @@ func TestAHeldMessageRefusedForGoodIsKeptForTheOwner(t *testing.T) {
 				}
 				return
 			}
-			c.stays("both while the manager does not take the refused one", func() bool { return len(c.taken()) == 1 && len(c.last().Held) == 2 })
-			c.mu.Lock()
-			c.deaf = false
-			c.mu.Unlock()
-			c.call("assistant.send", newer, nil)
+			c.call("assistant.send", newer, nil) // the refused one holds up nothing, and is kept until the manager has it
 			c.got("the running question", "the second one", "a newer one")
+			if held := c.last().Held; len(held) != 1 || !strings.Contains(held[0].Text, "read the notes") {
+				t.Fatalf("held %+v", held)
+			}
+			c.set(func() { c.deaf = false })
 			c.until("none to be held", func() bool { return len(c.last().Held) == 0 })
 			c.mu.Lock()
 			defer c.mu.Unlock()
@@ -465,19 +473,15 @@ func TestAHeldMessageKeepsItsSkill(t *testing.T) {
 // gets each right away, with the conversation they were for.
 func TestARetiredSegmentGivesUpItsHeldMessages(t *testing.T) {
 	c := running(t)
-	notes := c.sendNamingFile()
+	c.sendNamingFile()
 	c.send("the second one")
 	c.until("the messages to wait", func() bool { return c.preview("sch").Waiting == 2 })
-	if err := os.Remove(notes); err != nil { // refused for good, and with a deaf manager it stays, and the one behind it too
-		t.Fatal(err)
-	}
-	deaf := func(v bool) { c.mu.Lock(); defer c.mu.Unlock(); c.deaf = v }
-	deaf(true)
+	c.set(func() { c.noLauncher = true })
 	if _, err := c.rewind("sch", true, c.preview("sch").Boundary); err != nil {
 		t.Fatal(err)
 	}
 	c.stays("both held", func() bool { return len(c.taken()) == 1 && len(c.last().Held) == 2 })
-	deaf(false)
+	c.set(func() { c.noLauncher = false })
 	c.call("assistant.segment.retire", map[string]any{"session_id": conversation, "segment_epoch": 2}, nil)
 	c.until("none to be held", func() bool { return len(c.last().Held) == 0 })
 	if taken := c.taken(); len(taken) != 1 {
@@ -582,4 +586,187 @@ func TestRewindPreviewChangesNothing(t *testing.T) {
 		t.Fatalf("an unknown item: %v", err)
 	}
 	c.until("the row to say that any point can be chosen", func() bool { caps := c.row().Capabilities; return caps != nil && caps.RewindAnyPoint })
+}
+
+func (c *computer) set(change func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	change()
+}
+
+// stuck is running's conversation after a rewind, with two messages held that do not go in for now.
+func stuck(t *testing.T) *computer {
+	t.Helper()
+	c := running(t, "the first one", "the second one")
+	c.set(func() { c.noLauncher = true })
+	if _, err := c.rewind("sch", true, c.preview("sch").Boundary); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// While the held messages do not go in, a newer one does not go ahead of them: it is refused as busy with nothing sent, which the
+// manager keeps and sends again, and then it goes in behind them.
+func TestANewerMessageDoesNotPassAHeldOne(t *testing.T) {
+	c := stuck(t)
+	err := c.try("assistant.send", newer, nil)
+	var re *rpc.Error
+	if !errors.As(err, &re) || re.Code != "busy" || !strings.Contains(string(re.Data), `"delivered":"none"`) || len(c.taken()) != 1 || len(c.last().Held) != 2 {
+		t.Fatalf("the newer one: %v; the model got %v, held %+v", err, c.taken(), c.last().Held)
+	}
+	c.set(func() { c.noLauncher = false })
+	c.call("assistant.send", newer, nil)
+	c.got("the running question", "the first one", "the second one", "a newer one")
+}
+
+// Held messages end by themselves, each once, with nobody sending anything after them: they go in as soon as they can, also in the
+// node's next life, and one that cannot for five minutes is given to the manager, which lets the one behind it in.
+func TestHeldMessagesEndByThemselves(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		do   func(c *computer)
+		kept bool
+	}{
+		{"it can go in again", func(c *computer) { c.set(func() { c.noLauncher = false }) }, false},
+		{"and the node restarts", func(c *computer) { c.restart(); c.set(func() { c.noLauncher = false }) }, false},
+		{"the time is up", func(c *computer) { c.age(5*time.Minute - 2*time.Second) }, true},
+		{"and the manager does not take it at first", func(c *computer) {
+			c.set(func() { c.deaf = true })
+			c.age(5*time.Minute - 2*time.Second)
+			c.until("the refused one to be asked for", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.refusals > 0 })
+			c.restart()
+			c.set(func() { c.deaf = false })
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := stuck(t)
+			c.until("the first try to fail", func() bool { held := c.last().Held; return len(held) == 2 && held[0].FailedAt > 0 })
+			tc.do(c)
+			want := []string{"the running question", "the first one", "the second one"}
+			if tc.kept {
+				c.until("the manager to have the first one", func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.kept) > 0 })
+				c.set(func() { c.noLauncher = false })
+				want = slices.Delete(want, 1, 2)
+			}
+			c.got(want...)
+			c.until("none to be held", func() bool { return len(c.last().Held) == 0 })
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			ids := map[string]bool{}
+			for _, k := range c.kept {
+				ids[k.Message.ID] = true
+			}
+			if tc.kept && (len(ids) != 1 || c.kept[0].Message.Text != "the first one") || !tc.kept && len(c.kept) != 0 {
+				t.Fatalf("the manager was given %+v", c.kept)
+			}
+		})
+	}
+}
+
+// A message the node had given to Claude Code when it ended, before it could note that, is in the transcript under the id it was
+// held with. It is not sent again, and the ones behind it are.
+func TestAHeldMessageThatArrivedIsNotSentAgain(t *testing.T) {
+	const id = "0b5e6f0a-1c2d-4e3f-8a9b-0c1d2e3f4a5b"
+	c := newComputer(t, append(sourced(), line("user", id, "relA", "the first one"), line("assistant", "firstA", id, "ok")))
+	c.stop()
+	c.stored[conversation] = json.RawMessage(fmt.Sprintf(`{"launcher":"claude","cwd":%q,"origin_known":true,"pending_rewind_anchor":"relA","pending_rewind_cut_uuid":"sch",
+		"pending_rewind_cut":{"from":"sch","last":"schT","keep":true},"rewind_held":[{"id":%q,"text":"the first one"},{"text":"the second one"}]}`, identity.AssistantDir(c.home), id))
+	c.start()
+	c.got("the second one")
+	c.until("none to be held", func() bool { return len(c.last().Held) == 0 })
+	if starts := c.starts(); slices.Contains(starts[len(starts)-1], "--resume-session-at") {
+		t.Fatalf("it goes on from the rewind once more: %v", starts)
+	}
+	if shown := c.lines(); !slices.Contains(shown, id) || slices.Contains(shown, "sch") {
+		t.Fatalf("shows %v", shown)
+	}
+}
+
+// A message that arrives while the turn is being stopped waits for its turn before anything is held. It goes in behind what is then.
+func TestAMessageSentDuringTheStopStaysBehind(t *testing.T) {
+	c := running(t, "the first one", "the second one")
+	boundary := c.preview("sch").Boundary
+	c.put("deaf", "1") // Claude Code answers no cancel, so stopping it takes a while
+	rewound := make(chan error, 1)
+	go func() { _, err := c.rewind("sch", true, boundary); rewound <- err }()
+	c.until("the stop to begin", func() bool { _, err := os.Stat(filepath.Join(c.home, "cancelling")); return err == nil })
+	c.call("assistant.send", newer, nil)
+	if err := <-rewound; err != nil {
+		t.Fatal(err)
+	}
+	c.got("the running question", "the first one", "the second one", "a newer one")
+}
+
+// One that fails for a while for a reason that could pass is given to the manager too, so it never holds up the others for good.
+func TestAHeldMessageIsGivenUpAfterAWhile(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		since time.Duration
+		gone  bool
+	}{{"a moment", time.Minute, false}, {"a while", time.Hour, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newComputer(t, sourced())
+			c.stop()
+			c.noLauncher = true // what it runs is not known, and the stored state does not say either: a manager that is not ready
+			c.stored[conversation] = json.RawMessage(fmt.Sprintf(`{"launcher":"claude","cwd":%q,"rewind_held":[{"text":"the first one","client_msg_id":"m1","failed_at":%d}]}`,
+				identity.AssistantDir(c.home), time.Now().Add(-tc.since).Unix()))
+			c.start()
+			err := c.try("assistant.send", newer, nil)
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if gone, behind := len(c.kept) == 1, codeOf(err) == "busy"; gone != tc.gone || behind == tc.gone {
+				t.Fatalf("the newer one: %v; the manager was given %+v", err, c.kept)
+			}
+		})
+	}
+}
+
+// With a manager that would not store what a rewind leaves, nothing is offered that a restart would lose: only the owner's own
+// messages can be rewound to, and a running turn is not stopped, as before any point could be chosen.
+func TestAnOlderManagerIsOfferedOnlyWhatItKeeps(t *testing.T) {
+	c := running(t)
+	c.set(func() { c.old = true })
+	c.restart()
+	c.until("the row without any point", func() bool {
+		caps := c.row().Capabilities
+		return caps != nil && caps.Rewind != nil && *caps.Rewind && !caps.RewindAnyPoint
+	})
+	if err := c.try("session.rewind_preview", map[string]any{"session_id": conversation, "target_item_id": "sup#0"}, nil); codeOf(err) != "rewind_unsupported" {
+		t.Fatalf("a preview: %v", err)
+	}
+	if _, err := c.rewind("sup", false, ""); err == nil {
+		t.Fatal("it went back to a message nobody typed")
+	}
+	c.put("hold", "")
+	c.send("the next question")
+	c.until("the running turn", func() bool { return len(c.taken()) == 2 })
+	if _, err := c.rewind("own", true, ""); codeOf(err) != "rewind_busy" {
+		t.Fatalf("a running turn: %v", err)
+	}
+}
+
+// Until the manager has said that it stores what a rewind leaves, any point is not offered, only what was before. Once it has, the row
+// is published again with it.
+func TestAnyPointIsOfferedOnceTheManagerKeepsIt(t *testing.T) {
+	c := newComputer(t, sourced())
+	c.stop()
+	gate, asked := make(chan struct{}), make(chan struct{})
+	c.set(func() { c.loadGate, c.loadAsked, c.rows = gate, asked, map[string]proto.Session{} })
+	c.startAsync()
+	<-asked
+	c.call("node.info", map[string]any{}, nil) // as a manager begins: the node knows its Claude Code from then on
+	var list struct {
+		Sessions []proto.Session `json:"sessions"`
+	}
+	c.call("sessions.list", map[string]any{}, &list)
+	if len(list.Sessions) != 1 || list.Sessions[0].Capabilities == nil || !list.Sessions[0].Capabilities.EditInPlace {
+		t.Fatalf("it offers less than before: %d listed", len(list.Sessions))
+	}
+	if list.Sessions[0].Capabilities.RewindAnyPoint {
+		t.Fatal("any point is offered before the manager answered")
+	}
+	c.set(func() { c.loadGate = nil })
+	close(gate)
+	c.configure()
+	c.until("the row to offer any point", func() bool { caps := c.row().Capabilities; return caps != nil && caps.RewindAnyPoint })
 }
