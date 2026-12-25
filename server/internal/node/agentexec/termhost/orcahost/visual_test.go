@@ -120,7 +120,7 @@ func TestReadVisualFillsInThePagesPictures(t *testing.T) {
 	fake.SetVisual(orcaisotest.ChatID, "shots.html", strings.Join([]string{
 		`<img alt="1" src="small.png">`, `<IMG src='shots/large.png' alt="2">`, `<img src=small.png width=9>`, `<img src="gone.png">`,
 		`<img src="/home/example/private.png">`, `<img src="https://example.com/a.png">`, `<img src="data:image/gif;base64,AAAA">`,
-		`<img src="drawing.svg">`, `<p>src="small.png"</p>`}, "\n"))
+		`<img src="drawing.svg">`, `<p>src="small.png"</p>`, `<script>box.innerHTML = "<img src='small.png'>"</script>`}, "\n"))
 	var sizes []int
 	page, err := ReadVisual(t.Context(), &Runtime{MetaPath: fake.MetaPath}, orcaisotest.ChatID, "shots.html", smaller(t, &sizes))
 	if err != nil {
@@ -130,14 +130,15 @@ func TestReadVisualFillsInThePagesPictures(t *testing.T) {
 	lines := strings.Split(strings.TrimPrefix(page, orcaTheme), "\n")
 	want := map[int]string{0: `<img alt="1" src=` + inline + `>`, 2: `<img src=` + inline + ` width=9>`, 3: `<img src="gone.png">`,
 		4: `<img src="/home/example/private.png">`, 5: `<img src="https://example.com/a.png">`, 6: `<img src="data:image/gif;base64,AAAA">`,
-		7: `<img src="drawing.svg">`, 8: `<p>src="small.png"</p>`}
+		7: `<img src="drawing.svg">`, 8: `<p>src="small.png"</p>`,
+		9: `<script>box.innerHTML = "<img src='` + strings.Trim(inline, `"`) + `'>"</script>`}
 	for i, line := range want {
 		if lines[i] != line {
 			t.Errorf("picture %d: %.200s\nwant %.200s", i+1, lines[i], line)
 		}
 	}
 	// One too large to draw goes as the largest preview that fits.
-	if !strings.HasPrefix(lines[1], `<IMG src="data:image/jpeg;base64,`) || len(lines[1]) > visualPictureMost+50 || len(sizes) < 2 || sizes[0] != 1024 || sizes[1] != 768 {
+	if !strings.HasPrefix(lines[1], `<IMG src='data:image/jpeg;base64,`) || len(lines[1]) > visualPictureMost+50 || len(sizes) < 2 || sizes[0] != 1024 || sizes[1] != 768 {
 		t.Errorf("the large picture: %.60s (%d bytes), previews %v", lines[1], len(lines[1]), sizes)
 	}
 	// Each picture is asked for once, and a web address never is.

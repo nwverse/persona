@@ -119,7 +119,11 @@ func (p *visualPictures) fill(ctx context.Context, page string) string {
 			continue
 		}
 		p.room -= len(url)
-		b.WriteString(page[at:m[3]] + `"` + url + `"`)
+		quote := `"`
+		if m[6] >= 0 { // the page's own, as a script may write the tag in a string of the other kind
+			quote = "'"
+		}
+		b.WriteString(page[at:m[3]] + quote + url + quote)
 		at = m[1]
 	}
 	return b.String() + page[at:]
