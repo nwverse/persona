@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { cloudFailure } from "./cloud-hosts";
-import { currentCloud, nextAction, nextKey, powerOf, recoveryProgress, type Attempt } from "./cloud-recovery";
+import { currentCloud, liveAttempt, nextAction, nextKey, powerOf, recoveryProgress, type Attempt } from "./cloud-recovery";
 import { CLOUD_INSTANCE_STATES, cloudAccountID, cloudInstanceID, cloudProviderID, type CloudInstanceState, type CloudMachine, type CloudRecovery } from "./extension-wire";
 
 const AT = "2026-12-01T10:00:00Z";
@@ -36,6 +36,45 @@ describe("the next step of an offline cloud computer", () => {
     expect(nextAction(cm("stopped"), false, { kind: "start", state: "asking" })).toBe("wait");
     expect(nextKey(cm("stopping"), false)).toBe("stopping");
     expect(nextKey(cm("terminated"), false)).toBe("gone");
+  });
+});
+
+describe("a start that went another way than this page's press", () => {
+  const refused: Attempt = { kind: "start", state: "refused", failure: { ...cloudFailure(new Error("x")), error: "Not now." } };
+
+  it("drops the refusal once the server moves all the same: another window, or an answer that was lost", () => {
+    for (const s of ["starting", "rebooting", "stopping", "running", "terminated"] as const) expect(liveAttempt(cm(s), refused), s).toBeNull();
+    expect(liveAttempt(cm("stopped", { phase: "starting" }), refused)).toBeNull();
+    expect(liveAttempt(cm("stopped"), refused)).toBe(refused);
+    expect(liveAttempt(problem, refused), "nobody can say whether it moved").toBe(refused);
+    expect(liveAttempt(cm("stopped", { phase: "starting" }), refused, { fell: true }), "refused after it fell back").toBe(refused);
+    expect(recoveryProgress(cm("starting"), false, refused)).toEqual({ step: 1, outcome: "running" });
+    expect(nextAction(cm("running"), false, refused)).toBe("reconnect");
+  });
+
+  it("is never told to wait beside a failed step, whatever the state", () => {
+    const recs: (Partial<CloudRecovery> | undefined)[] = [undefined, { phase: "starting" }, { phase: "reconnecting" }, { phase: "failed", error: "x" }, { phase: "done" }];
+    for (const s of CLOUD_INSTANCE_STATES) for (const rec of recs) for (const a of [null, refused]) for (const fell of [false, true]) for (const overdue of [false, true]) {
+      const c = cm(s, rec), w = { fell, overdue };
+      if (nextAction(c, false, a, w) !== "wait" || nextKey(c, false, a, w) === "stopping") continue;
+      expect(recoveryProgress(c, false, a, w).outcome, JSON.stringify({ s, rec, a: !!a, w })).toBe("running");
+    }
+  });
+
+  it("calls a server that still starts after the hub stopped waiting slow, not failed", () => {
+    const slow = cm("starting", { phase: "failed", error: "Too slow." });
+    expect(nextKey(slow, false)).toBe("slow");
+    expect(recoveryProgress(slow, false)).toEqual({ step: 1, outcome: "running" });
+    expect(nextAction(slow, false, null, { overdue: true })).toBe("check");
+    expect(nextKey(slow, false, null, { overdue: true })).toBe("overdue");
+  });
+
+  it("fails an accepted start whose server is off again, with the provider's reason, and offers the start", () => {
+    const off = cm("stopped", { phase: "starting" });
+    off.host!.instance.state_detail = "No machine is free · Balance 1";
+    expect(nextAction(off, false)).toBe("wait");
+    expect(nextAction(off, false, null, { fell: true })).toBe("start");
+    expect(recoveryProgress(off, false, null, { fell: true })).toMatchObject({ step: 1, outcome: "failed", detail: "No machine is free" });
   });
 });
 

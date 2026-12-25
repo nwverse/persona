@@ -101,7 +101,7 @@
   "next_stopping": "云服务器正在关机，关好后才能重新开机。",
   "next_check": "云服务器的电源状态未知。重新检查，或到服务商控制台查看。",
   "next_problem": "目前问不到服务商。先解决下面的问题，再重新检查。",
-  "next_gone": "云服务器已被删除，无法开机。请把工作改派到其他电脑。",
+  "next_gone": "云服务器已删除，{machine} 不会再上线。请在可用的电脑上新建 Agent。",
   "check_again": "重新检查",
   "working": "正在恢复",
   "retry_start": "重试开机并连接",
@@ -115,6 +115,10 @@
   "load_unknown": "在线 · 负载未知",
   "new_agent_on": "在 {machine} 上新建 Agent",
   "reassign": "改派工作…",
-  "reassign_note": "改派的工作会等 {machine} 重连后才移交（最长 24 小时），避免同一件事跑两遍。想马上开工，可在上面的电脑新建 Agent。",
-  "reassign_none": "{machine} 上没有关联待办、可以改派的工作。"
+  "reassign_note": "改派的工作要等 {machine} 重连后才移交，避免同一件事跑两遍。24 小时内没有重连，改派会失败，工作留在原处。想马上开工，可在上面的电脑新建 Agent。",
+  "reassign_none": "{machine} 上没有关联待办、可以改派的工作。",
+  "next_slow": "云服务器还在启动，比平时慢。运行后 {machine} 会重新连上，也可以在这里手动重连。",
+  "next_overdue": "等待时间远超平时。请重新检查，或到服务商控制台查看。",
+  "start_fell": "服务商接受了开机请求，但云服务器没有启动。",
+  "reassign_gone": "{machine} 上的工作无法改派，因为改派要等它重连。请在上面的电脑新建 Agent，重新交代这项工作。"
 }

@@ -10,6 +10,8 @@ import machine_cloud_mock as mock  # noqa: E402
 
 
 class Handler:
+    headers = {"Accept-Language": "zh-Hans"}
+
     def __init__(self, path, body=None):
         self.path, self.last_body, self.answer = path, json.dumps(body or {}).encode(), None
 
@@ -43,6 +45,27 @@ class CloudMockTest(unittest.TestCase):
     def test_no_capacity_refuses_once(self):
         self.ask("GET", "/mock/machine_cloud?scenario=no_capacity&speed=9")
         self.assertEqual((self.start()[0], self.start()[0]), (503, 202))
+
+    def test_a_second_window_is_refused_in_the_readers_language(self):
+        self.ask("GET", "/mock/machine_cloud?scenario=ok&speed=9")
+        self.assertEqual(self.start()[0], 202)
+        status, body = self.start()
+        self.assertEqual((status, body["code"]), (422, "unsupported"))
+        self.assertEqual(body["error"], "这台服务器现在不能这样操作")
+        self.assertEqual(self.cloud()["recovery"]["phase"], "starting")
+
+    def test_starts_that_go_another_way(self):
+        seen = {}
+        for scenario in ("lost", "slow", "falls_back"):
+            self.ask("GET", "/mock/machine_cloud?scenario=%s&speed=9" % scenario)
+            status = self.start()[0]
+            mock._state["started"] -= 10
+            got = self.cloud()
+            seen[scenario] = (status, got["host"]["instance"]["state"], got.get("recovery", {}).get("phase"))
+        self.assertEqual(seen, {"lost": (504, "running", None), "slow": (202, "starting", "failed"), "falls_back": (202, "stopped", "starting")})
+        self.assertTrue(self.cloud()["host"]["instance"]["state_detail"].startswith("Lightning 报告：" + mock.ALERT))
+        self.ask("GET", "/mock/machine_cloud?scenario=gone")
+        self.assertEqual(self.cloud()["host"]["instance"]["state"], "terminated")
 
     def test_never_connects_and_unknown(self):
         self.ask("GET", "/mock/machine_cloud?scenario=never_connects&speed=0")

@@ -8,7 +8,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { resetCloudStore } from "../../lib/cloud-hosts";
-import { RECONNECT_WAIT_MS } from "../../lib/cloud-recovery";
+import { FOLLOW_LIMIT_MS, RECONNECT_WAIT_MS, START_HOLD_MS } from "../../lib/cloud-recovery";
 import type { CloudActionKind, CloudBinding, CloudHost, CloudInstanceState, CloudRecovery } from "../../lib/extension-wire";
 import { cloudAccountID, cloudInstanceID, cloudMachineID, cloudProviderID } from "../../lib/extension-wire";
 import type { Machine } from "../../lib/types";
@@ -167,6 +167,58 @@ describe("the offline sheet with a cloud host", () => {
     refused = false;
     await press();
     expect(steps()).toEqual(["done", "current", "todo"]);
+  });
+
+  it("follows a start past the hub's own 5 minutes, connects by itself once it runs, and never leaves a dead button", async () => {
+    let state: CloudInstanceState = "preempted";
+    let recovery: CloudRecovery | undefined;
+    bind();
+    routes["GET /api/v1/machines/spot/cloud"] = () => json({ bound: true, binding, host: host(state === "preempted" ? ["start"] : [], state), recovery });
+    routes["POST /api/v1/machines/spot/reconnect"] = () => json({ ok: true });
+    routes["POST /api/v1/machines/spot/cloud/actions"] = () => {
+      state = "starting";
+      recovery = { phase: "starting", started_at: new Date().toISOString() };
+      return json({ status: "accepted", recovery }, 202);
+    };
+    render();
+    await until(() => !!button());
+    await press();
+    await tick(5 * 60_000);
+    recovery = { ...recovery!, phase: "failed", error: "The server didn't start in time." };
+    await tick(RECOVERY_POLL_MS * 2);
+    expect(steps(), "slow, not failed").toEqual(["done", "current", "todo"]);
+    expect($("[data-testid=cloud-next-line]")?.textContent).toContain(t("machines-cloud.next_slow", { machine: spot.name }));
+    await tick(FOLLOW_LIMIT_MS);
+    expect(button()?.textContent, "past the limit there is something to press").toBe(t("machines-cloud.check_again"));
+    expect(button()?.disabled).toBe(false);
+    const before = reads();
+    await tick(60_000);
+    expect(reads(), "and nothing is asked meanwhile").toBe(before);
+    await press();
+    expect($("[data-testid=cloud-next]")?.dataset.next).toBe("wait");
+    state = "running";
+    await tick(RECOVERY_POLL_MS * 2);
+    expect(steps()).toEqual(["done", "done", "current"]);
+    expect(calls.filter((c) => c.path === "/api/v1/machines/spot/reconnect").length).toBe(1);
+  });
+
+  it("gives an accepted start a moment to show, then says that the server did not start", async () => {
+    bind();
+    let recovery: CloudRecovery | undefined;
+    routes["GET /api/v1/machines/spot/cloud"] = () => json({ bound: true, binding, host: host(["start"]), recovery });
+    routes["POST /api/v1/machines/spot/cloud/actions"] = () => {
+      recovery = { phase: "starting", started_at: new Date().toISOString() };
+      return json({ status: "accepted", recovery }, 202);
+    };
+    render();
+    await until(() => !!button());
+    await press();
+    await tick(START_HOLD_MS - 5_000);
+    expect(steps()).toEqual(["done", "current", "todo"]);
+    await tick(10_000);
+    expect(steps()).toEqual(["done", "failed", "todo"]);
+    expect($("[data-testid=cloud-why]")?.textContent).toContain(t("machines-cloud.start_fell"));
+    expect(button()?.disabled).toBe(false);
   });
 
   it("when the server runs but never connected, says so and retries only the connection", async () => {

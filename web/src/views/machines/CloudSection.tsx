@@ -42,7 +42,7 @@ import {
 } from "../../lib/cloud-hosts";
 import type { CloudBinding, CloudHost, CloudHostAction, CloudHosts, CloudMachine, CloudSnapshot } from "../../lib/extension-wire";
 import { isAbort } from "../../lib/api";
-import { currentCloud } from "../../lib/cloud-recovery";
+import { currentCloud, powerOf } from "../../lib/cloud-recovery";
 import { useScopedMachines, useScopedTodos } from "../../lib/current-assistant";
 import { offlineHandoffAgents } from "../../lib/machine-handoff";
 import { useMachineMetrics } from "../../lib/machine-metrics";
@@ -191,15 +191,6 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
 
   useEffect(() => documentPage.subscribe(() => setVisible(documentPage.visible())), []);
 
-  // follow the host while it is on its way or a recovery runs; hidden, unmounted or past the limit, it stops. A failed
-  // poll sets a new `failure` and so schedules the next one too, as a read sets a new `cm`
-  useEffect(() => {
-    if (!shouldPoll(cm) || !visible) return;
-    if (Date.now() - since.current > CLOUD_POLL_LIMIT_MS) return;
-    const timer = setTimeout(() => void read(transitional(cm?.host?.instance.state)), CLOUD_POLL_MS);
-    return () => clearTimeout(timer);
-  }, [cm, visible, read, failure]);
-
   const recovery = useCloudRecovery({
     mid, online: machine?.online ?? true, cm, read,
     onStarted: (next) => {
@@ -208,6 +199,16 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
     },
   });
   const away = !!machine && !machine.online;
+
+  // follow the host while it is on its way or a recovery runs; hidden, unmounted or past the limit, it stops
+  // (offline, the panel keeps the limit and then offers to check again). A failed
+  // poll sets a new `failure` and so schedules the next one too, as a read sets a new `cm`
+  useEffect(() => {
+    if (!shouldPoll(cm) || !visible) return;
+    if (away ? recovery.watched.overdue : Date.now() - since.current > CLOUD_POLL_LIMIT_MS) return;
+    const timer = setTimeout(() => void read(transitional(cm?.host?.instance.state)), CLOUD_POLL_MS);
+    return () => clearTimeout(timer);
+  }, [cm, visible, read, failure, away, recovery.watched.overdue]);
 
   const host = cm?.host;
   const instance = host?.instance;
@@ -354,7 +355,7 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
               )}
             </div>
           )}
-          {away && <AwayWork source={machine} />}
+          {away && <AwayWork source={machine} gone={powerOf(cm) === "terminated"} />}
         </div>
       </div>
       {menu.anchor && <Menu items={items} anchor={menu.anchor} onClose={menu.close} align="right" width={232} />}
@@ -388,7 +389,7 @@ function Bound({ mid, machineName, binding, heading }: { mid: string; machineNam
 // ── the work, while the computer is away ──
 
 /** The computers that can take work, and the hand-off of what this one still holds. Read only while it is offline. */
-function AwayWork({ source }: { source: Machine }) {
+function AwayWork({ source, gone }: { source: Machine; gone: boolean }) {
   const machines = useScopedMachines();
   const { metrics } = useMachineMetrics();
   const { sessions } = useFullAgentSessions();
@@ -398,7 +399,7 @@ function AwayWork({ source }: { source: Machine }) {
   const agents = useMemo(() => offlineHandoffAgents(source, sessions.filter((s) => s.machine_id === source.id && !s.assistant), todos), [source, sessions, todos]);
   return (
     <>
-      <CloudTargets source={source} machines={machines} metrics={metrics} onHandoff={canHandoff && agents.length ? () => setOpen(true) : undefined} />
+      <CloudTargets source={source} gone={gone} machines={machines} metrics={metrics} onHandoff={canHandoff && agents.length ? () => setOpen(true) : undefined} />
       {open && (
         <Dialog open onClose={() => setOpen(false)} width={600} title={t("machines-alerts.handoff")}>
           <HandoffStep source={source} agents={agents} machines={machines} metrics={metrics} launcherIssues={NO_ISSUES} onBack={() => setOpen(false)} onDone={() => setOpen(false)} />

@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { cloudFailure, fetchMachineCloud, shouldPoll, type CloudFailure } from "../../lib/cloud-hosts";
-import { currentCloud } from "../../lib/cloud-recovery";
+import { currentCloud, powerOf } from "../../lib/cloud-recovery";
 import { isAbort } from "../../lib/api";
 import type { CloudMachine } from "../../lib/extension-wire";
 import type { Machine, MachineMetrics } from "../../lib/types";
@@ -16,7 +16,6 @@ import { FailureLine } from "./CloudParts";
 import { CloudNext, CloudStatus, CloudTargets, useCloudRecovery } from "./CloudRecovery";
 
 export const RECOVERY_POLL_MS = 3_000;
-export const RECOVERY_POLL_LIMIT_MS = 8 * 60_000;
 
 export function OfflineCloud({ machine, machines, metrics, launcherIssues, onHandoff, more }: {
   machine: Machine;
@@ -31,7 +30,6 @@ export function OfflineCloud({ machine, machines, metrics, launcherIssues, onHan
   const [failure, setFailure] = useState<CloudFailure | null>(null);
   const [visible, setVisible] = useState(() => documentPage.visible());
   const live = useRef(true);
-  const since = useRef(Date.now());
   const cm = useMemo(() => currentCloud(raw, machine.last_seen), [raw, machine.last_seen]);
 
   const read = useCallback(async (refresh = false, signal?: AbortSignal) => {
@@ -58,24 +56,18 @@ export function OfflineCloud({ machine, machines, metrics, launcherIssues, onHan
 
   useEffect(() => documentPage.subscribe(() => setVisible(documentPage.visible())), []);
 
-  const following = shouldPoll(cm);
+  const recovery = useCloudRecovery({ mid, online: machine.online, cm, read, onStarted: (next) => setCm((c) => (c ? next(c) : c)) });
+
+  const following = shouldPoll(cm) && !recovery.watched.overdue;
   // every poll, read or failed, counts a tick that schedules the next one (a failed read leaves `cm` as it was)
   const [tick, setTick] = useState(0);
   useEffect(() => {
-    if (!following || !visible || Date.now() - since.current > RECOVERY_POLL_LIMIT_MS) return;
+    if (!following || !visible) return;
     const timer = setTimeout(() => void read().finally(() => {
       if (live.current) setTick((n) => n + 1);
     }), RECOVERY_POLL_MS);
     return () => clearTimeout(timer);
   }, [following, visible, cm, read, tick]);
-
-  const recovery = useCloudRecovery({
-    mid, online: machine.online, cm, read,
-    onStarted: (next) => {
-      since.current = Date.now();
-      setCm((c) => (c ? next(c) : c));
-    },
-  });
 
   if (!cm && !failure) return <Loading />;
   return (
@@ -84,7 +76,7 @@ export function OfflineCloud({ machine, machines, metrics, launcherIssues, onHan
       <CloudNext machine={machine} cm={cm} recovery={recovery} more={more} />
       {cm?.problem && <FailureLine failure={{ code: cm.problem.code, error: t("machines-cloud.problem_line", { provider: cm.problem.provider_name, error: cm.problem.error }) }} />}
       <FailureLine failure={failure} />
-      {!machine.online && <CloudTargets source={machine} machines={machines} metrics={metrics} launcherIssues={launcherIssues} onHandoff={onHandoff} />}
+      {!machine.online && <CloudTargets source={machine} machines={machines} metrics={metrics} launcherIssues={launcherIssues} onHandoff={onHandoff} gone={powerOf(cm) === "terminated"} />}
     </div>
   );
 }

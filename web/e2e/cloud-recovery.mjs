@@ -1,6 +1,7 @@
 // Bringing an offline cloud computer back from the browser (docs/design/machine-cloud-ops.md "The web"), at a desktop
 // width (1280) and a phone's (390), light and dark: the one button walks start, wait and reconnect to online; a refused
-// start says why and is tried again; a server that runs without connecting is retried by its connection only; an
+// start says why and is tried again; two windows, a lost answer, a slow start and one that fails after it was accepted
+// never show a failure beside a button that waits; a deleted server offers a new Agent, not a hand-off that cannot work; a server that runs without connecting is retried by its connection only; an
 // unknown state is written as unknown; the work is reassigned to another computer. Saves a screenshot of each state.
 //
 //   MOCK_MACHINE_ALERTS=1 MOCK_MACHINE_CLOUD=1 MOCK_MANAGERS=1 PORT=<port> python3 scripts/mock/mock_hub.py &
@@ -23,7 +24,7 @@ if (!base || !out || !hub || ![base, hub].every((u) => ["127.0.0.1", "localhost"
   process.exit(2);
 }
 mkdirSync(out, { recursive: true });
-const watchdog = setTimeout(() => { console.log("VERDICT TIMEOUT cloud recovery"); process.exit(2); }, 420_000);
+const watchdog = setTimeout(() => { console.log("VERDICT TIMEOUT cloud recovery"); process.exit(2); }, 900_000);
 const failures = [];
 const check = (ok, what, detail = "") => {
   console.log(`${ok ? "ok  " : "FAIL"} ${what}${detail ? `: ${detail}` : ""}`);
@@ -100,7 +101,7 @@ try {
         await page.locator("main button, button", { hasText: RECONNECT }).first().click({ timeout: 20_000 });
         await page.locator("[data-testid=cloud-recover]").click({ timeout: 20_000 });
         check(await reach(page, "failed todo todo"), `${tag}: a refused start fails its own step`);
-        check(/capacity|资源|リソース/i.test(await text(page, "cloud-why")), `${tag}: with the reason`);
+        check(/capacity|容量/i.test(await text(page, "cloud-why")), `${tag}: with the reason`);
         check(await page.locator("[data-step=request] [data-testid=cloud-why]").count() === 1, `${tag}: on that step`);
         await page.locator("[data-testid=cloud-section]").scrollIntoViewIfNeeded();
         await shot(page, "5-refused");
@@ -108,6 +109,78 @@ try {
         check(await reach(page, "done done done"), `${tag}: the same button tries again and gets there`, await steps(page));
         check(errors.length === 0, `${tag}: no page errors`, errors.join("; "));
         await context.close();
+      }
+      if (tag === "1280-light" || tag === "390-dark") {
+        // the states that contradict each other when a press and the server's own way differ
+        const consistent = (page) => page.evaluate(() => {
+          const wait = document.querySelector("[data-testid=cloud-next]")?.dataset.next === "wait";
+          return !(wait && document.querySelector("[data-testid=cloud-steps] [data-state=failed]"));
+        });
+        const cut = (page) => page.evaluate(() => [...document.querySelectorAll("[data-testid=cloud-status] *, [data-testid=cloud-next] *")]
+          .filter((e) => { const s = getComputedStyle(e); return s.overflow !== "visible" && (e.scrollWidth > e.clientWidth + 1 || e.scrollHeight > e.clientHeight + 1) && e.innerText?.trim(); }).length);
+        const panel = async (query) => {
+          await mock(query);
+          const opened = await open(theme, width, "/machines/nas/management");
+          await opened.page.waitForSelector("[data-testid=cloud-recover]", { timeout: 20_000 });
+          return opened;
+        };
+        const show = async (page, name) => {
+          await page.locator("[data-testid=cloud-section]").scrollIntoViewIfNeeded();
+          await shot(page, name);
+        };
+        {
+          const a = await panel("?scenario=ok&speed=6");
+          const b = await open(theme, width, "/machines/nas/management");
+          await b.page.waitForSelector("[data-testid=cloud-next][data-next=start]", { timeout: 20_000 });
+          check(await cut(a.page) === 0, `${tag}: no word of the panel is cut off`);
+          check(!/[a-z]{4,} [a-z]{3,} [a-z]{2,}/.test(lang === "zh-Hans" ? (await text(a.page, "cloud-section")).replace(/~\S+/g, "") : ""), `${tag}: no English sentence in the Chinese panel`);
+          await a.page.locator("[data-testid=cloud-recover]").click();
+          await reach(a.page, "done current todo");
+          await b.page.locator("[data-testid=cloud-recover]").click();
+          check(await reach(b.page, "done current todo"), `${tag}: two windows: the second one follows the first one's start`, await steps(b.page));
+          check(await consistent(b.page), `${tag}: two windows: no failure beside a waiting button`);
+          await show(b.page, "9-second-window");
+          check(await reach(b.page, "done done done") && await reach(a.page, "done done done"), `${tag}: two windows: both see it back`);
+          await a.context.close();
+          await b.context.close();
+        }
+        {
+          const { context, page } = await panel("?scenario=lost&speed=5");
+          await page.locator("[data-testid=cloud-recover]").click();
+          check(await reach(page, "done current todo"), `${tag}: a lost answer: the start that went through is followed`, await steps(page));
+          check(await reach(page, "done done done"), `${tag}: a lost answer: connects by itself once it runs`, await steps(page));
+          const seen = await mock();
+          check(seen.requests.length === 1 && seen.reconnects === 1, `${tag}: a lost answer: one start, one reconnect`, JSON.stringify(seen));
+          await context.close();
+        }
+        {
+          const { context, page } = await panel("?scenario=slow&speed=4");
+          await page.locator("[data-testid=cloud-recover]").click();
+          await page.waitForFunction(() => /还在启动|still starting|まだ起動中/.test(document.querySelector("[data-testid=cloud-next-line]")?.textContent ?? ""), null, { timeout: 20_000 });
+          check(await steps(page) === "done current todo" && await consistent(page), `${tag}: a slow start is slow, not failed`, await steps(page));
+          await show(page, "10-slow");
+          check(await reach(page, "done done done"), `${tag}: a slow start still ends online from one press`, await steps(page));
+          await context.close();
+        }
+        {
+          const { context, page } = await panel("?scenario=falls_back&speed=5");
+          await page.locator("[data-testid=cloud-recover]").click();
+          check(await reach(page, "done failed todo"), `${tag}: a start that fails after it was accepted fails its step`, await steps(page));
+          check(/No machines of this type/.test(await text(page, "cloud-why")), `${tag}: with the provider's reason`);
+          await show(page, "11-fell-back");
+          await page.locator("[data-testid=cloud-recover]").click();
+          check(await reach(page, "done done done"), `${tag}: and is started again on the same button`, await steps(page));
+          await context.close();
+        }
+        {
+          await mock("?scenario=gone");
+          const { context, page } = await open(theme, width, "/machines/nas/management");
+          await page.waitForSelector("[data-testid=cloud-next][data-next=none]", { timeout: 20_000 });
+          check(await page.locator("[data-testid=cloud-section] [data-testid=handoff]").count() === 0, `${tag}: a deleted server offers no hand-off that would fail`);
+          check(await page.locator("[data-testid=cloud-targets] [data-target] button").count() === 3, `${tag}: but a new Agent on the computers that are available`);
+          await show(page, "12-gone");
+          await context.close();
+        }
       }
       {
         // it runs but never connects: only the connection is retried

@@ -6,7 +6,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { api, enc } from "../../lib/api";
 import { cloudFailure, lifecycleNotes, recoveryRunning, reloadCloud, runCloudAction, startAndReconnectRequest } from "../../lib/cloud-hosts";
-import { nextAction, nextKey, powerOf, RECONNECT_WAIT_MS, RECOVERY_STEPS, recoveryProgress, type Attempt } from "../../lib/cloud-recovery";
+import { FOLLOW_LIMIT_MS, liveAttempt, nextAction, nextKey, powerOf, RECONNECT_WAIT_MS, RECOVERY_STEPS, recoveryProgress, START_HOLD_MS, type Attempt, type Watched } from "../../lib/cloud-recovery";
 import type { CloudMachine } from "../../lib/extension-wire";
 import { rankTargets } from "../../lib/machine-capabilities";
 import { openNewAgent } from "../../lib/new-agent";
@@ -29,10 +29,15 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
   read: (refresh?: boolean) => Promise<void>;
   onStarted: (next: (now: CloudMachine) => CloudMachine) => void;
 }) {
-  const [attempt, setAttempt] = useState<Attempt | null>(null);
+  const [made, setAttempt] = useState<Attempt | null>(null);
+  const [fell, setFell] = useState(false);
+  const [overdue, setOverdue] = useState(false);
+  const [round, setRound] = useState(0); // counts presses: each one watches anew
   const [checking, setChecking] = useState(false);
   // whether this page saw it come back: an online computer shows its steps only then
   const [followed, setFollowed] = useState(false);
+  const attempt = liveAttempt(cm, made, { fell });
+  const power = powerOf(cm);
   const going = !!attempt || recoveryRunning(cm?.recovery);
   useEffect(() => {
     if (going) setFollowed(true);
@@ -43,6 +48,47 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
     live.current = true;
     return () => void (live.current = false);
   }, []);
+
+  // an accepted start whose server is off: at once when it had begun to start, else after a moment, since a provider may
+  // need one before its answer changes
+  const off = cm?.recovery?.phase === "starting" && (power === "stopped" || power === "preempted");
+  const begun = useRef(false);
+  useEffect(() => {
+    if (cm?.recovery?.phase !== "starting") begun.current = false;
+    else if (power === "starting" || power === "rebooting") begun.current = true;
+  }, [cm?.recovery?.phase, power]);
+  useEffect(() => {
+    if (!off) return setFell(false);
+    const timer = setTimeout(() => setFell(true), begun.current ? 0 : START_HOLD_MS);
+    return () => clearTimeout(timer);
+  }, [off, round]);
+
+  // on its way, with nothing to press: not for ever
+  const onItsWay = !attempt && nextAction(cm, online, null, { fell }) === "wait";
+  useEffect(() => {
+    setOverdue(false);
+    if (!onItsWay) return;
+    const timer = setTimeout(() => setOverdue(true), FOLLOW_LIMIT_MS);
+    return () => clearTimeout(timer);
+  }, [onItsWay, round]);
+
+  // The hub reconnects once the server runs, but only while it follows the start. When it stopped waiting, or never heard
+  // that the start went through, this page keeps the promise of its one press: it connects once the server runs.
+  const promise = useRef<"none" | "pressed" | "left">("none");
+  useEffect(() => {
+    if (made && !attempt) {
+      if (promise.current === "pressed" && !recoveryRunning(cm?.recovery)) promise.current = "left";
+      setAttempt(null);
+      return;
+    }
+    if (online || cm?.recovery?.phase === "reconnecting") promise.current = "none";
+    if (promise.current === "none" || attempt || recoveryRunning(cm?.recovery)) return;
+    if (power === "starting" || power === "rebooting") promise.current = "left";
+    else if (power === "running" && promise.current === "left") {
+      promise.current = "none";
+      void connect();
+    }
+  });
 
   // a Reconnect pressed here has no phase at the hub: look at the computers until it is online or the wait is over
   const waiting = attempt?.kind === "reconnect" && attempt.state === "waiting" && !online;
@@ -66,8 +112,9 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
   };
 
   const press = async () => {
-    const next = nextAction(cm, online, attempt);
+    const next = nextAction(cm, online, attempt, { fell, overdue });
     if (next === "check") {
+      setRound((n) => n + 1);
       setChecking(true);
       await read(true);
       if (live.current) setChecking(false);
@@ -75,21 +122,26 @@ export function useCloudRecovery({ mid, online, cm, read, onStarted }: {
     }
     if (next === "start") {
       setAttempt({ kind: "start", state: "asking" });
+      promise.current = "pressed";
       try {
         const out = await runCloudAction(mid, startAndReconnectRequest());
         if (!live.current) return;
         onStarted((c) => ({ ...c, host: out.host ?? c.host, recovery: out.recovery ?? { phase: "starting", started_at: new Date().toISOString() } }));
         setAttempt(null); // from here the hub's recovery says where it is
+        begun.current = false;
+        setFell(false);
+        setRound((n) => n + 1);
         void reloadCloud();
       } catch (e) {
+        await read(); // it may have started all the same (another window, a lost answer): look before saying it failed
         if (live.current) setAttempt({ kind: "start", state: "refused", failure: cloudFailure(e) });
-        void read(); // it may have started all the same (a lost answer), or be in another state than shown
       }
       return;
     }
     if (next === "reconnect") await connect();
   };
-  return { attempt, checking, followed, press, connect };
+  const watched: Watched = { fell, overdue };
+  return { attempt, watched, checking, followed, press, connect };
 }
 
 export type Recovery = ReturnType<typeof useCloudRecovery>;
@@ -134,10 +186,11 @@ function Tile({ label, note, testId, className = "", children }: { label: string
 
 /** The next step in words, the one primary button, and the three steps. `more`: the surface's own secondary actions. */
 export function CloudNext({ machine, cm, recovery, more }: { machine: Machine; cm: CloudMachine | null; recovery: Recovery; more?: ReactNode }) {
-  const { attempt, checking, press, connect } = recovery;
+  const { attempt, watched, checking, press, connect } = recovery;
   const online = machine.online;
-  const next = nextAction(cm, online, attempt);
-  const progress = recoveryProgress(cm, online, attempt);
+  const next = nextAction(cm, online, attempt, watched);
+  const key = nextKey(cm, online, attempt, watched);
+  const progress = recoveryProgress(cm, online, attempt, watched);
   const failed = progress.outcome === "failed";
   // a Reconnect tried while nobody can say whether the server runs must not tick off a start nobody saw
   const blind = !online && attempt?.kind === "reconnect" && powerOf(cm) !== "running";
@@ -149,12 +202,12 @@ export function CloudNext({ machine, cm, recovery, more }: { machine: Machine; c
   );
   const label = next === "check" ? t("machines-cloud.check_again")
     : next === "reconnect" ? t(failed ? "machines-cloud.retry_connect" : "machines.reconnect")
-    : next === "wait" ? t("machines-cloud.working")
+    : next === "wait" ? (key === "stopping" ? t("machines-cloud.state_stopping") : t("machines-cloud.working"))
     : t(failed ? "machines-cloud.retry_start" : "machines-cloud.start_reconnect");
   return (
     <div data-testid="cloud-next" data-next={next}>
       <p className="text-meta leading-relaxed text-ink" data-testid="cloud-next-line">
-        <span className="font-medium">{t("machines-cloud.next")}</span> {t(`machines-cloud.next_${nextKey(cm, online, attempt)}`, { machine: machine.name })}
+        <span className="font-medium">{t("machines-cloud.next")}</span> {t(`machines-cloud.next_${key}`, { machine: machine.name })}
       </p>
       {(next !== "none" || more) && (
         <div className="mt-2.5 flex flex-wrap gap-2">
@@ -186,9 +239,10 @@ export function CloudNext({ machine, cm, recovery, more }: { machine: Machine; c
 }
 
 /** The computers that can take work while this one is away, best first; each starts a new Agent there, and `onHandoff`
- *  moves the work already on this one. */
-export function CloudTargets({ source, machines, metrics, launcherIssues, onHandoff }: {
+ *  moves the work already on this one once it reconnects. A computer whose server was deleted (`gone`) never will. */
+export function CloudTargets({ source, machines, metrics, launcherIssues, onHandoff, gone }: {
   source: Machine;
+  gone?: boolean;
   machines: readonly Machine[];
   metrics: readonly MachineMetrics[] | null;
   launcherIssues?: (mid: string) => number;
@@ -202,7 +256,7 @@ export function CloudTargets({ source, machines, metrics, launcherIssues, onHand
     <div data-testid="cloud-targets">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
         <h4 className="min-w-0 flex-1 text-label font-medium text-ink-3">{t("machines-cloud.targets_title", { count: ready.length })}</h4>
-        {onHandoff && <Button icon="forward" onClick={onHandoff} testId="handoff">{t("machines-cloud.reassign")}</Button>}
+        {onHandoff && !gone && <Button icon="forward" onClick={onHandoff} testId="handoff">{t("machines-cloud.reassign")}</Button>}
       </div>
       {ready.length > 0 && (
         <ul className="mt-1 divide-y divide-line">
@@ -220,7 +274,7 @@ export function CloudTargets({ source, machines, metrics, launcherIssues, onHand
           ))}
         </ul>
       )}
-      <p className="mt-1 text-submeta leading-relaxed text-ink-3">{onHandoff ? t("machines-cloud.reassign_note", { machine: source.name }) : t("machines-cloud.reassign_none", { machine: source.name })}</p>
+      <p className="mt-1 text-submeta leading-relaxed text-ink-3">{gone ? t("machines-cloud.reassign_gone", { machine: source.name }) : onHandoff ? t("machines-cloud.reassign_note", { machine: source.name }) : t("machines-cloud.reassign_none", { machine: source.name })}</p>
     </div>
   );
 }

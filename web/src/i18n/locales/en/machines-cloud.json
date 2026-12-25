@@ -101,7 +101,7 @@
   "next_stopping": "The server is shutting down. It can be started once it has stopped.",
   "next_check": "The server's power state is unknown. Check again, or look in the provider's console.",
   "next_problem": "The provider can't be asked now. Fix what is said below, then check again.",
-  "next_gone": "The server was deleted and can't be started. Give the work to another computer.",
+  "next_gone": "The server was deleted, so {machine} can't come back. Start a new Agent on a computer that is available.",
   "check_again": "Check again",
   "working": "Working on it",
   "retry_start": "Try again: start and reconnect",
@@ -116,6 +116,10 @@
   "load_unknown": "Online · load unknown",
   "new_agent_on": "New Agent on {machine}",
   "reassign": "Reassign work…",
-  "reassign_note": "Reassigned work waits until {machine} reconnects (up to 24 hours), so the same work never runs twice. To start right away, create a new Agent on a computer above.",
-  "reassign_none": "No work linked to a to-do on {machine} to reassign."
+  "reassign_note": "Reassigned work moves only after {machine} reconnects, so the same work never runs twice. If it doesn't within 24 hours, the reassignment fails and the work stays here. To start right away, create a new Agent on a computer above.",
+  "reassign_none": "No work linked to a to-do on {machine} to reassign.",
+  "next_slow": "The server is still starting, longer than usual. Once it runs, {machine} connects again, or you can reconnect it here.",
+  "next_overdue": "This takes much longer than usual. Check again, or look in the provider's console.",
+  "start_fell": "The provider took the request, but the server didn't start.",
+  "reassign_gone": "Work on {machine} can't be reassigned: that needs it to reconnect. Create a new Agent on a computer above and give it the work again."
 }

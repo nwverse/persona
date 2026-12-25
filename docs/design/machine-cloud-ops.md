@@ -290,12 +290,12 @@ The assistant cannot bind or unbind: which computer is which instance stays the 
   actions, Open console and Unlink in the menu. A `read` action runs at once; a `confirm` one opens a dialog naming the
   computer; a `destructive` one a dialog in the danger tone that says what may be lost and sends the instance's id
   back. The row shows progress and the outcome. The section reads the host again after a write and every 4 seconds
-  while the instance is on its way or a recovery runs, not while the page is hidden and for at most 8 minutes. With a
+  while the instance is on its way or a recovery runs, not while the page is hidden and for at most 8 minutes (offline, the panel's own limit below). With a
   `problem` (the provider off or failing) it shows the provider's words. While the computer is offline it shows
   the panel below in place of the row's Start, and the page's **Reconnect** leads to it from every view.
 - **The offline sheet** (`AlertOffline`, `CloudOffline`): for a bound computer it reads the computer's host when the
   sheet opens, puts the panel before the checklist, and reads again every 3 seconds while the server is on its way
-  (while the page is shown, for at most 8 minutes). Without a binding the sheet is as before.
+  (while the page is shown, up to the panel's limit below). Without a binding the sheet is as before.
 - **The panel** (`CloudRecovery`, shared by both; the rules are `cloud-recovery.ts`):
   - *Status*: **Power** (what the provider says of the server, and when it was read), **Connection to Persona** (online
     or offline, last seen) and **Credits and rules** (`state_detail` and the lifecycle notes) are three tiles. None
@@ -303,13 +303,24 @@ The assistant cannot bind or unbind: which computer is which instance stays the 
     the state the binding last had.
   - *Next step*: one sentence and one primary button. A server that offers `start`: **Start and reconnect** (the press
     is the confirmation). One that runs: **Reconnect** only, so the retry of a lost connection never starts anything.
-    One whose state is unknown: **Check again**, with a plain **Reconnect** beside it. On its way: the button waits. Deleted: no button.
+    One whose state is unknown: **Check again**, with a plain **Reconnect** beside it. On its way: the button waits, for at most 15 minutes; then
+    the page stops asking and the button becomes **Check again**, which follows it anew. Deleted: no button, and the
+    sentence leads to a new Agent on another computer.
   - *Steps*: ask the provider to start, wait for the server to run, connect to Persona again, from the recovery's phase
     and this page's own press. A failure stays on its step with the hub's or provider's reason, and the same button
-    tries again. A recovery that ended before the computer was last online is not shown.
+    tries again. A recovery that ended before the computer was last online is not shown. A failed step and a waiting
+    button never stand together:
+    - A refused start, or one whose answer was lost, is read back before it counts as failed, and is dropped once the
+      server moves all the same (another window or the lost request started it).
+    - The hub waits 5 minutes for a server to run. One that still starts after that is slow, not failed.
+    - A start that was accepted but whose server is off again fails its step with the first of the provider's notes: at
+      once when it had begun to start, else after 30 seconds.
+    - The hub reconnects only while it follows a start. When it stopped before the server ran, or never followed it, the
+      page that was pressed connects once the server runs, if it is still open.
   - *Other computers*: those that can take work now, best first (`rankTargets`), each with **New Agent**, and
     **Reassign work…** (the hand-off, `docs/web/web.md` "Machines") when this computer holds work linked to to-dos.
-    A hand-off from an offline computer waits for it to reconnect, up to 24 hours, and the panel says so. See
+    A hand-off from an offline computer waits for it to reconnect and fails after 24 hours without; the panel says so,
+    and offers none when the server was deleted. See
     "Not in this version" for what the core would need to move it at once.
 - **The computers' list** (`Machines`): a bound computer shows a small vendor badge with the state the binding last
   had, and offline its card's **Reconnect** opens the offline sheet (asking a server that is off to connect does nothing); while a provider is enabled, a quiet line under the cards (`CloudUnbound`, no count) opens the instances no
