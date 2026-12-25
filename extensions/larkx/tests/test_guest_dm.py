@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_agent
 from test_connector import ME, Backend, message
 
+from larkx_persona.guest_rules import GuestRules
 from larkx_persona.connector import AGENT_EMPTY, AGENT_PREFIX, AGENT_SUFFIX, AGENT_SUFFIX_MOST, Connector, HOOK_KEY
 from larkx_persona.store import Store
 from larkx_persona.wire import RpcError
@@ -53,6 +54,7 @@ class GuestDMTest(unittest.TestCase):
         self.c._ready.set()
         self.backend.poll = "done"
         self.assertTrue(self.c.login_step({"step": "scan"})["done"])
+        self.c.guest_rules = GuestRules({"guest_dm_mode": "all_confirm"})
         self.c.guest_dm_enabled = True
         self.c.guest_dm_allowed_senders = frozenset((GUEST,))
         self.addCleanup(self.c.close)
@@ -78,6 +80,51 @@ class GuestDMTest(unittest.TestCase):
         p = {"ref": ref, "text": "answer", "kind": "answer", "reply_to": "g1"}
         p.update(changes)
         return self.c.channel_send(p)
+
+    def test_personal_scope_and_group_intersection(self):
+        self.c.guest_dm_allowed_senders = {GUEST, OTHER, "third"}
+        self.c.guest_rules = GuestRules({
+            "guest_dm_mode": "all_confirm",
+            "guest_sender_rules": [
+                {"sender_id": GUEST, "dm_plain": "true", "mode": "auto",
+                 "group_scope": "all_except", "excluded_groups": "private, restricted"},
+                {"sender_id": OTHER, "group_scope": "off", "dm_plain": False}],
+            "guest_group_rules": [
+                {"chat_id": CHAT, "allowed_senders": [GUEST, OTHER], "mode": "shadow"},
+                {"chat_id": "other", "allowed_senders": OTHER},
+                {"chat_id": "closed", "mode": "off"}]})
+        group = dict(owner_mention(), chat_kind="group")
+        plain = guest_message(text="Question?")
+        for sender in (OTHER, "third", "outsider"):
+            self.assertIsNone(self.c._guest_request(dict(group, sender=sender), ME))
+            self.assertIsNone(self.c._guest_request(dict(plain, sender=sender), ME))
+        self.assertEqual(self.c._guest_request(plain, ME)[0], "plain")
+        self.assertEqual(self.c._guest_request(dict(group, chat="new"), ME)[0], "mention")
+        self.assertEqual(self.c.guest_rules.mode_for(GUEST, CHAT, True), "shadow")
+        self.assertEqual(self.c.guest_rules.mode_for(GUEST, CHAT, False), "auto")
+        for chat in ("private", "restricted", "other", "closed"):
+            self.assertIsNone(self.c._guest_request(dict(group, chat=chat), ME))
+        self.c.guest_excluded_groups = {"new"}
+        self.assertIsNone(self.c._guest_request(dict(group, chat="new"), ME))
+        self.c.guest_dm_plain = True
+        self.assertIsNone(self.c._guest_request(dict(plain, sender=OTHER), ME))
+        self.c._on_live(group)
+        self.assertEqual(self.handed()["guest"]["version"], 3)
+
+    def test_personal_restrictions_fail_closed(self):
+        self.c.guest_group_scope = "all_except"
+        group = dict(owner_mention(), chat_kind="group")
+        for fields in ({"group_scope": "off"}, {"mode": "off"}, {"mode": "bad"},
+                       {"group_scope": "allowlist", "groups": "another"},
+                       {"excluded_groups": "one,,two"}, {"dm_plain": None}, {"typo": "off"}):
+            self.c.guest_rules = GuestRules({"guest_dm_mode": "auto",
+                                             "guest_sender_rules": [dict(fields, sender_id=GUEST)]})
+            self.assertTrue(self.c._guarded_guest(group))
+            self.assertIsNone(self.c._guest_request(group, ME))
+        rule = {"sender_id": GUEST, "mode": "auto"}
+        for mode, rows in (("off", [rule]), ("auto", [rule, rule])):
+            self.c.guest_rules = GuestRules({"guest_dm_mode": mode, "guest_sender_rules": rows})
+            self.assertIsNone(self.c._guest_request(group, ME))
 
     def test_plain_is_opt_in_and_never_reacts_before_admission(self):
         m = guest_message(text="When is the next class?")
@@ -405,6 +452,16 @@ class GuestDMTest(unittest.TestCase):
                                       root="dm_root", parent="dm_root", in_topic=True))
         got = self.handed()
         self.assertEqual((got["guest"]["version"], got["guest"]["trigger"]), (2, "plain"))
+        self.assertEqual(got.get("topic_root"), "dm_root")
+
+    def test_sender_rule_dm_topic_keeps_guest_version_and_root(self):
+        self.c.guest_rules = GuestRules({"guest_dm_mode": "all_confirm",
+                                         "guest_sender_rules": [{"sender_id": GUEST, "mode": "auto"}]})
+        self.c.on_message(message("dm_root", CHAT, 10, sender=ME))
+        self.c._on_live(guest_message("g_rule", position=-3, root="dm_root",
+                                      parent="dm_root", in_topic=True))
+        got = self.handed()
+        self.assertEqual((got["guest"]["version"], got["guest"]["trigger"]), (3, "agent"))
         self.assertEqual(got.get("topic_root"), "dm_root")
 
     def test_non_allowlisted_topic_and_other_chat_topic_do_not_report(self):

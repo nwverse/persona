@@ -1,8 +1,12 @@
 # larkx changelog
 
-## 0.10.4 - 2026-12-25
+## 0.11.1 - 2026-12-25
 
 - Report the original topic root for guest requests inside a private chat topic when the root is stored in that chat. This lets the owner continue the same conversation after a visitor follows up. Main-stream quotes keep their own request IDs.
+
+## 0.11.0 - 2026-12-25
+
+- Set guest triggers, topics and replies per visitor and restrict them by group. Update the hub before adding rules. Both lists start empty.
 
 ## 0.10.3 - 2026-12-25
 

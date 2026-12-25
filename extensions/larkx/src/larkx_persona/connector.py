@@ -20,6 +20,7 @@ from .agent_trusted import (
     classify_trusted_chat_kind, format_trusted_requester_context,
     match_trusted_prefix, trusted_scope_rank,
 )
+from .guest_rules import GuestRules
 from .hooks import delivery_id
 from .real import (
     HistoryUnreadableError, RateLimitedError, SendPreparationError, SendRejectedError, UploadError,
@@ -422,6 +423,7 @@ class Connector:
         self.mention = True
         # Non-owner direct-chat requests are off by default. These lists only avoid reporting obviously inadmissible
         # messages; the hub still owns guest policy and must reject a sender or chat that is not currently allowed.
+        self.guest_rules = GuestRules({})
         self.guest_dm_enabled = False
         self.guest_dm_allowed_senders = frozenset()
         self.guest_dm_allowed_chats = frozenset()
@@ -1264,6 +1266,9 @@ class Connector:
     def _guarded_guest(self, m):
         if not self.guest_dm_enabled or m.get("sender") not in self.guest_dm_allowed_senders:
             return False
+        if self.guest_rules.active and (self.guest_rules.invalid or m.get("sender") in self.guest_rules.people
+                                        or m.get("chat_kind") != "dm" or m.get("chat_kind_unknown")):
+            return True
         if m.get("chat_kind_unknown") or m.get("chat_kind") not in ("dm", "group"):
             return (self.guest_dm_plain or self.guest_topic_filter
                     or self.guest_group_scope != "allowlist" or bool(self.guest_groups))
@@ -1283,11 +1288,12 @@ class Connector:
         chat = str(m.get("chat") or "")
         if not m.get("id") or not sender or not chat or sender not in self.guest_dm_allowed_senders:
             return None
+        rules = self.guest_rules
+        if rules.mode_for(sender, chat, kind == "group") == "off":
+            return None
         if kind == "group":
-            if self.guest_group_scope == "allowlist":
-                if chat not in self.guest_groups:
-                    return None
-            elif self.guest_group_scope != "all_except" or chat in self.guest_excluded_groups:
+            if not rules.allows_group(sender, chat, self.guest_group_scope, self.guest_groups,
+                                      self.guest_excluded_groups):
                 return None
         elif self.guest_dm_allowed_chats and chat not in self.guest_dm_allowed_chats:
             return None
@@ -1341,7 +1347,7 @@ class Connector:
             if request is not None:
                 trigger = "mention"
         if trigger is None:
-            if self.guest_dm_plain and not main_stream_quote and text.strip():
+            if rules.people.get(sender, {}).get("dm_plain", self.guest_dm_plain) and not main_stream_quote and text.strip():
                 return "plain", text.strip()
             return None
         if main_stream_quote and not self._guest_quote_chain_verified(root, parent, chat):
@@ -1418,7 +1424,7 @@ class Connector:
                       "trigger": trigger, "request_id": m["id"]},
         }
         if guarded:
-            message["guest"]["version"] = 2
+            message["guest"]["version"] = 3 if self.guest_rules.active else 2
         if m.get("chat_kind") == "group":
             message["chat_kind"] = "group"
             message["topic_root"] = m["root"] if m.get("in_topic") else m["id"]
