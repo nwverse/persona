@@ -65,14 +65,14 @@ func byOwner(it proto.Item) bool {
 }
 
 // lineKind is what a line is to StandingWords.
-type lineKind int
+type lineKind struct{ is string }
 
-const (
-	otherLine lineKind = iota
-	replyLine          // can hold a text of the agent's
-	inputLine          // a message to the agent
-	steerLine          // one taken in while a Claude turn ran
-	turnLine           // a Codex turn's start
+var (
+	otherLine = lineKind{}
+	replyLine = lineKind{"reply"} // can hold a text of the agent's
+	inputLine = lineKind{"input"} // a message to the agent
+	steerLine = lineKind{"steer"} // one taken in while a Claude turn ran
+	turnLine  = lineKind{"turn"}  // a Codex turn's start
 )
 
 func kindOf(line []byte) lineKind {

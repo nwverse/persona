@@ -451,15 +451,15 @@ func orcaUnmarked(text string) string {
 }
 
 // orcaKind is what a piece at the start of a line is.
-type orcaKind int
+type orcaKind struct{ is string }
 
-const (
-	orcaNone    orcaKind = iota // none of the pieces around a message: it starts here
-	orcaContext                 // context that ends where its marks say
-	orcaRun                     // a schedule or an event sent what follows
-	orcaUpdate                  // Orca itself sent what follows
-	orcaOpen                    // context with no end mark
-	orcaForeign                 // the same, in words of others (what a project says of its skills), who may have written any mark in it
+var (
+	orcaNone    = orcaKind{}          // none of the pieces around a message: it starts here
+	orcaContext = orcaKind{"context"} // context that ends where its marks say
+	orcaRun     = orcaKind{"run"}     // a schedule or an event sent what follows
+	orcaUpdate  = orcaKind{"update"}  // Orca itself sent what follows
+	orcaOpen    = orcaKind{"open"}    // context with no end mark
+	orcaForeign = orcaKind{"foreign"} // the same, in words of others (what a project says of its skills), who may have written any mark in it
 )
 
 // orcaPiece reads the piece at the start of s: what it is, and what comes after it.
