@@ -408,7 +408,7 @@ async function claimSteps(
   if (!open.length) return claims;
   // What had joined a running turn can be taken as late as the input itself.
   const records = (send: Sent, created: number, input: QueuedInput) =>
-    atOrAfter(created, send.at) && created <= (send.open ? input.dispatch! : send).at + CLAIM_WINDOW_MS;
+    send.open ? created >= send.at && created <= input.dispatch!.at + CLAIM_WINDOW_MS : atOrAfter(created, send.at) && created <= send.at + CLAIM_WINDOW_MS;
   const dated: { step: NativeStep; created: number; text: string }[] = [];
   for (const step of steps) {
     const created = Date.parse(step.created_at!);
@@ -1387,7 +1387,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
           const foundFull = await findValidatedFull(step, input.clientMsgId, seq, !!step.client_msg_id);
           if (!step.client_msg_id) {
             if (foundFull) {
-              if (claim ? seenText(foundFull.step.content) !== seenText(input.text) : !matchesCursor(input, foundFull.step)) {
+              if (!claim && !matchesCursor(input, foundFull.step)) {
                 current.reason = "mismatch";
                 pendingFull = true;
                 continue;

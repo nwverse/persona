@@ -110,9 +110,11 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho 
 
   // Change the markers of inputs already dispatched, and the receipts when given, in one write.
   function remark(id, markers, receipts) {
-    const inputs = restore(id)
+    const inputs = restore(id), state = sessions.get(id)
     for (const input of inputs) if (input.dispatch && markers.has(input)) input.dispatch = markers.get(input)
     save(id, inputs, receipts)
+    // With receipts only it stays the same state: what is being checked against it still counts.
+    if (state && !markers.size) sessions.set(id, Object.assign(state, sessions.get(id)))
   }
 
   function confirm(id, matches) {

@@ -895,6 +895,22 @@ test('the notes of what went out stay few and push no real receipt out', async t
   assert.ok(onceReceipts.length <= 8, `${onceReceipts.length} notes`)
 })
 
+test('a message that goes out while a delivery is being checked does not undo the check', async t => {
+  const { q, queue, recorded } = lostMessage(t), steps = [recorded(9, 'Earlier')]
+  queue('first', 2, 9)
+  steps.push(recorded(10))
+  const checking = q.reconcile(SESSION, steps, () => false)
+  q.sentDirectly(SESSION, 'Something else', [])
+  assert.deepEqual(await checking, [])
+  assert.equal(q.lookup(SESSION, 'first'), 'confirmed')
+  // It adds a note, which is nothing to check again.
+  assert.equal(await q.reconcile(SESSION, steps, () => false), undefined)
+  const checked = q.needsReconcile(SESSION, steps)
+  q.sentDirectly(SESSION, 'Another one', [])
+  assert.equal(q.needsReconcile(SESSION, steps), checked)
+  assert.equal(q.state(SESSION).receipts.filter(({ onceId }) => onceId?.startsWith('sent ')).length, 3)
+})
+
 test('what joined a long turn counts until a minute after the turn ended', async t => {
   let runs = true
   // Written directly, taken 90 s later, right before the turn ended. The queued one behind it is lost.
@@ -2489,6 +2505,7 @@ test('projection cache hits with promptNotices or promptRetries still reconcile 
       await until('turn 3 held for cancel', () => promptRequests().length === 3, SLOW)
       step4 = { step_index: 4, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date().toISOString(), content: `Trigger ${mode}` }
       atomicWrite(compactLog, `${JSON.stringify(step0)}\n${JSON.stringify(step1)}\n${JSON.stringify(badCompactStep2)}\n${JSON.stringify(replyStep3)}\n${JSON.stringify(step4)}\n`)
+      await call('session.items') // it has read this one before the full one is there: a read under way pairs the new full one with the old compact one
       atomicWrite(fullLog, `${JSON.stringify(step0)}\n${JSON.stringify(step1)}\n${JSON.stringify(fullStep2)}\n${JSON.stringify(replyStep3)}\n${JSON.stringify(step4)}\n`)
       await call('session.interrupt')
       await sendPromise.catch(() => {})
@@ -2502,6 +2519,7 @@ test('projection cache hits with promptNotices or promptRetries still reconcile 
       const step5 = { step_index: 5, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: new Date().toISOString(), content: `Trigger ${mode}` }
       const step6 = { step_index: 6, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: new Date().toISOString(), content: 'Retried ok' }
       atomicWrite(compactLog, `${JSON.stringify(step0)}\n${JSON.stringify(step1)}\n${JSON.stringify(badCompactStep2)}\n${JSON.stringify(replyStep3)}\n${JSON.stringify(step4)}\n${JSON.stringify(step5)}\n${JSON.stringify(step6)}\n`)
+      await call('session.items') // it has read this one before the full one is there: a read under way pairs the new full one with the old compact one
       atomicWrite(fullLog, `${JSON.stringify(step0)}\n${JSON.stringify(step1)}\n${JSON.stringify(fullStep2)}\n${JSON.stringify(replyStep3)}\n${JSON.stringify(step4)}\n${JSON.stringify(step5)}\n${JSON.stringify(step6)}\n`)
       respond(3)
       await sendPromise
