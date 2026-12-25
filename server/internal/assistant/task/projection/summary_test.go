@@ -287,6 +287,119 @@ func TestSummaryShowsTheRecordedExternalWait(t *testing.T) {
 	}
 }
 
+// Summary forwards TodoWait.Since onto CoreTaskWait.Since (UTC-normalized) for parked, runtime, usage-limit, and
+// run-wait rows, and omits "since" on the wire when the wait start is unknown.
+func TestSummaryProjectsWaitSince(t *testing.T) {
+	startedCST := time.Date(2026, 12, 24, 17, 15, 0, 0, time.FixedZone("CST", 8*3600))
+	startedUTC := startedCST.UTC()
+	now := startedUTC.Add(2 * time.Hour)
+	wakeAt := now.Add(time.Hour)
+	until := now.Add(24 * time.Hour)
+	linked := []todoview.Agent{{MachineID: "box", SessionID: "s1"}}
+
+	for _, tc := range []struct {
+		name      string
+		facts     todoview.Facts
+		wantKind  assistantwire.TaskWaitKind
+		wantSince time.Time
+	}{
+		{
+			name: "parked wait carries review start",
+			facts: todoview.Facts{
+				ID: "todo_parked", Title: "Wait on vendor", CreatedAt: startedUTC.Add(-time.Hour), UpdatedAt: now,
+				Supervision: &todoview.Supervision{
+					Supervisor: "main", State: "parked",
+					Parked:  &todoview.Parked{Reason: "Vendor review", WaitingOn: "external_event", Until: until},
+					Reviews: []todoview.Review{{At: startedCST, Verdict: "parked"}},
+				},
+			},
+			wantKind: assistantwire.TaskWaitKindExternal, wantSince: startedUTC,
+		},
+		{
+			name: "runtime wait carries normalized UTC start",
+			facts: todoview.Facts{
+				ID: "todo_runtime", Title: "Deploy check", CreatedAt: startedUTC.Add(-time.Hour), UpdatedAt: now,
+				Phase: assistantwire.TaskPhaseWaiting, RuntimeAt: startedCST,
+				WaitState: &assistantwire.TaskWaitState{
+					WaitingOn: assistantwire.WaitExternal,
+					Target:    assistantwire.TaskWaitTarget{Ref: "staging deploy"},
+					Reason:    "Waiting on deploy",
+					Until:     until,
+				},
+			},
+			wantKind: assistantwire.TaskWaitKindExternal, wantSince: startedUTC,
+		},
+		{
+			name: "usage limit wait carries session state start",
+			facts: todoview.Facts{
+				ID: "todo_limit", Title: "Batch job", CreatedAt: startedUTC.Add(-time.Hour), UpdatedAt: now,
+				Agents: linked,
+				Sessions: []proto.Session{{
+					MachineID: "box", SessionID: "s1", State: proto.StateIdle, Status: proto.StatusIdle,
+					StateSince: startedCST, UpdatedAt: startedCST,
+					TurnError: "usage limit reached", TurnErrorKind: proto.TurnErrorUsageLimit,
+					Work: &proto.WorkState{WakeAt: wakeAt},
+				}},
+			},
+			wantKind: assistantwire.TaskWaitKindUsageLimit, wantSince: startedUTC,
+		},
+		{
+			name: "run wait carries session state start",
+			facts: todoview.Facts{
+				ID: "todo_agent_wait", Title: "Cross-check", CreatedAt: startedUTC.Add(-time.Hour), UpdatedAt: now,
+				Agents: linked,
+				Sessions: []proto.Session{{
+					MachineID: "box", SessionID: "s1", State: proto.StateIdle, Status: proto.StatusIdle,
+					StateSince: startedCST, UpdatedAt: startedCST,
+					Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitAgent, Wait: "Waiting on peer agent"},
+				}},
+			},
+			wantKind: assistantwire.TaskWaitKindAgent, wantSince: startedUTC,
+		},
+		{
+			name: "wait without recorded start omits since",
+			facts: todoview.Facts{
+				ID: "todo_no_since", Title: "Release check", CreatedAt: startedUTC.Add(-time.Hour), UpdatedAt: now,
+				WaitingKind: "external", WaitingOn: "the deploy",
+			},
+			wantKind: assistantwire.TaskWaitKindExternal,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Summary("assistant", &tc.facts, todoview.View(tc.facts, now), todoview.Wait(tc.facts, now), false)
+			if got.Phase != assistantwire.CoreTaskPhaseWaiting || got.Wait == nil {
+				t.Fatalf("phase = %q wait = %+v, want waiting with non-nil wait", got.Phase, got.Wait)
+			}
+			if got.Wait.Kind != tc.wantKind {
+				t.Fatalf("wait.kind = %q, want %q", got.Wait.Kind, tc.wantKind)
+			}
+			raw, err := json.Marshal(got.Wait)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire map[string]any
+			if err := json.Unmarshal(raw, &wire); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantSince.IsZero() {
+				if !got.Wait.Since.IsZero() {
+					t.Fatalf("wait.since = %v, want zero", got.Wait.Since)
+				}
+				if _, ok := wire["since"]; ok {
+					t.Fatalf("wire wait should omit since when zero, got %s", raw)
+				}
+				return
+			}
+			if !got.Wait.Since.Equal(tc.wantSince) || got.Wait.Since.Location() != time.UTC {
+				t.Fatalf("wait.since = %v (%v), want %v UTC", got.Wait.Since, got.Wait.Since.Location(), tc.wantSince)
+			}
+			if wire["since"] != tc.wantSince.Format(time.RFC3339) {
+				t.Fatalf("wire wait.since = %v, want %s (raw %s)", wire["since"], tc.wantSince.Format(time.RFC3339), raw)
+			}
+		})
+	}
+}
+
 // The additive scalar fields carry the same objective facts the rich To-dos read exposes, so consumers can migrate
 // off /todos without a lossy projection (#34278, Plan C).
 func TestSummaryProjectsAdditiveFields(t *testing.T) {
@@ -625,6 +738,10 @@ func TestFingerprintCoversAdditiveFields(t *testing.T) {
 	withParent.PartOf = "todo_parent"
 	withWorking := base
 	withWorking.Working = &assistantwire.CoreTaskWorking{Reason: assistantwire.CoreTaskWorkingReasonStarting}
+	waitingBase := Summary("assistant", &todoview.Facts{ID: "todo_z", Title: "T"}, assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWaiting},
+		&assistantwire.TodoWait{Kind: assistantwire.TodoWaitKindExternalEvent}, false)
+	withWaitSince := waitingBase
+	withWaitSince.Wait = &assistantwire.CoreTaskWait{Kind: assistantwire.TaskWaitKindExternal, Since: time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)}
 	if Fingerprint(base) == Fingerprint(withProject) {
 		t.Error("fingerprint unchanged when project changes")
 	}
@@ -645,6 +762,9 @@ func TestFingerprintCoversAdditiveFields(t *testing.T) {
 	}
 	if Fingerprint(base) == Fingerprint(withWorking) {
 		t.Error("fingerprint unchanged when working changes")
+	}
+	if Fingerprint(waitingBase) == Fingerprint(withWaitSince) {
+		t.Error("fingerprint unchanged when wait.since changes")
 	}
 	if Fingerprint(base) != Fingerprint(base) {
 		t.Error("fingerprint is not deterministic")

@@ -231,6 +231,18 @@
       }
     },
     {
+      "name": "wait start with scheduled wake",
+      "schema": "task-wait",
+      "expected": {
+        "definition": "CoreTaskWait",
+        "value": {
+          "kind": "usage_limit",
+          "wake_at": "2026-01-12T09:00:00Z",
+          "since": "2026-01-12T08:15:00Z"
+        }
+      }
+    },
+    {
       "name": "external run addressed within its source",
       "schema": "task-external-run",
       "expected": {

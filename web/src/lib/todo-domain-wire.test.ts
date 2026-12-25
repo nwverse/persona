@@ -98,6 +98,11 @@ describe("taskSummaryToTodo", () => {
     expect(wait({ kind: "user" })).toEqual({ kind: "person_reply" });
     expect(wait({ kind: "date", wake_at: "2026-12-24T00:00:00Z", until: "2026-12-25T00:00:00Z" }))
       .toEqual({ kind: "date", wake_at: "2026-12-24T00:00:00Z", until: "2026-12-25T00:00:00Z" });
+    expect(wait({ kind: "usage_limit", since: "2026-12-23T08:00:00Z", wake_at: "2026-12-23T12:00:00Z" }))
+      .toEqual({ kind: "usage_limit", since: "2026-12-23T08:00:00Z", wake_at: "2026-12-23T12:00:00Z" });
+    expect(wait({ kind: "parked", reason: "Waiting on release window", since: "2026-12-23T07:30:00Z", until: "2026-12-24T07:30:00Z" }))
+      .toEqual({ kind: "parked", reason: "Waiting on release window", since: "2026-12-23T07:30:00Z", until: "2026-12-24T07:30:00Z" });
+    expect(wait({ kind: "external", reason: "CI check" })).not.toHaveProperty("since");
     expect(wait({ kind: "dependency", blocked_by: [{ id: "todo_p" as never, title: " Prepare the data " }] }))
       .toEqual({ kind: "todo_handoff", waiting_on: "Prepare the data", handoff_todo_id: "todo_p" });
     expect(wait({ kind: "someday_new" as never })).toEqual({ kind: "someday_new" });
