@@ -57,13 +57,21 @@ struct UnsentMessageTests {
         for _ in 0..<300 where !done() { try await Task.sleep(for: .milliseconds(10)) }
     }
 
-    /// The connection is back and the app caught up: what waits goes out, after the chat was read.
-    private func reconnect(_ model: AppModel) async throws {
-        let read = model.chat(key).items.count
+    /// The connection is back and the app caught up: what waits goes out, after the chat was read. Ends once the message was
+    /// sent or its bubble went, and a moment later: whatever else goes out goes by then.
+    private func reconnect(_ model: AppModel, _ hub: FakeHub) async throws {
+        let read = model.chat(key).items.count, sent = hub.sent("POST", messages).count
         model.linksUpForTests = true
         model.flushOutbox()
-        try await until { model.chat(key).items.count > read }
-        try await Task.sleep(for: .milliseconds(400)) // whatever goes out goes now
+        try await until { model.chat(key).items.count > read && (hub.sent("POST", messages).count > sent || model.chat(key).pending.isEmpty) }
+        try await until { model.chat(key).pending.allSatisfy { $0.state != .sending } }
+        try await Task.sleep(for: .milliseconds(200))
+    }
+
+    /// What the next launch finds is on disk now.
+    private func save(_ model: AppModel) async {
+        model.writeOutbox()
+        await CacheWrites.drain()
     }
 
     private func finish(_ models: AppModel...) {
@@ -82,7 +90,7 @@ struct UnsentMessageTests {
         try #require(written.state == .waiting && hub.sent("POST", messages).isEmpty, "written offline, nothing was sent")
 
         chat.say("继续")
-        try await reconnect(model)
+        try await reconnect(model, hub)
         let sent = hub.sent("POST", messages)
         #expect(sent.count == 1, "the message written offline was never sent; bubbles: \(model.chat(key).pending.count), notice: \(model.toast?.message ?? "none")")
         #expect(sent.first?.headers[OpRetry.header]?.caseInsensitiveCompare(written.id.uuidString) == .orderedSame)
@@ -101,15 +109,14 @@ struct UnsentMessageTests {
         #expect(first.sendNow(key, text: "继续"))
         try await until { first.chat(key).pending.first?.state == .waiting }
         let written = try #require(first.chat(key).pending.first)
-        first.saveOutbox()
-        try await Task.sleep(for: .milliseconds(600)) // the outbox is written 300 ms after a change
+        await save(first)
 
         let next = try app(hub)
         defer { finish(first, next) }
         next.restoreOutbox()
         try #require(next.chat(key).pending.map(\.id) == [written.id])
         chat.say("继续")
-        try await reconnect(next)
+        try await reconnect(next, hub)
         #expect(hub.sent("POST", messages).count == 1, "the message written offline was never sent after a relaunch")
         #expect(next.chat(key).pending.map(\.state) == [.sent])
     }
@@ -163,7 +170,7 @@ struct UnsentMessageTests {
         model.retry(key, refused)
         try await until { model.chat(key).pending.first?.state == .waiting }
         chat.say("继续")
-        try await reconnect(model)
+        try await reconnect(model, hub)
         let ids = hub.sent("POST", messages).compactMap { $0.headers[OpRetry.header]?.lowercased() }
         #expect(ids.count == 2 && Set(ids).count == 2 && ids.first == refused.id.uuidString.lowercased(), "\(ids)")
         #expect(model.chat(key).pending.map(\.state) == [.sent])
@@ -186,7 +193,7 @@ struct UnsentMessageTests {
         first.outboxRetry.values.forEach { $0.cancel() }
         var model = first
         if killed {
-            try await Task.sleep(for: .milliseconds(600))
+            await save(first)
             model = try app(hub)
             model.restoreOutbox()
             try #require(model.chat(key).pending.count == 1)
@@ -195,7 +202,7 @@ struct UnsentMessageTests {
 
         chat.say("继续") // it had arrived
         hub.on("POST", messages, json: #"{"ok":true}"#)
-        try await reconnect(model)
+        try await reconnect(model, hub)
         #expect(hub.sent("POST", messages).count == 1, "typed a second time")
         #expect(model.chat(key).pending.isEmpty)
     }
@@ -225,7 +232,7 @@ struct UnsentMessageTests {
         try #require(next.chat(key).pending.count == 1)
         chat.say("继续")
         hub.on("POST", messages, json: #"{"ok":true}"#)
-        try await reconnect(next)
+        try await reconnect(next, hub)
         #expect(hub.sent("POST", messages).count == 1, "typed a second time")
         #expect(next.chat(key).pending.isEmpty)
     }
@@ -252,7 +259,7 @@ struct UnsentMessageTests {
         let saved = #"{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","text":"继续","images":[],"state":{"waiting":{}}}"#
         model.chat(key).pending = [try JSONDecoder().decode(PendingMessage.self, from: Data(saved.utf8))]
         chat.say("继续")
-        try await reconnect(model)
+        try await reconnect(model, hub)
         #expect(hub.sent("POST", messages).isEmpty)
         #expect(model.chat(key).pending.isEmpty)
     }
