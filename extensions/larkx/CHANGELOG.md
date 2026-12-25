@@ -1,5 +1,9 @@
 # larkx changelog
 
+## 0.11.0 - 2026-12-25
+
+- Set guest triggers, topics and replies per visitor and restrict them by group. Update the hub before adding rules. Both lists start empty.
+
 ## 0.10.3 - 2026-12-25
 
 - Retry a visitor request whose first receipt was lost with idempotent success, so the answer target is still registered without starting a second turn.

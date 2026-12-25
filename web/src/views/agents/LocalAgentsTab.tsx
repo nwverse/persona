@@ -46,7 +46,7 @@ import { SESSIONS_SIDE_FOLD_FEATURE } from "../../lib/side-fold";
 import { useSpaceOrder } from "../../lib/space-order";
 import { markAllSeenLabel } from "../../lib/state-labels";
 import { getSession, getState, refresh, refreshTodos, useStore } from "../../lib/store";
-import { useSidebarLocateContext } from "../../lib/sidebar-locate";
+import { resolveAgentsLocateMiss, useSidebarLocateContext } from "../../lib/sidebar-locate";
 import { heldAsWorking, rowCards } from "../../lib/supervisor-held";
 import { usePanes } from "../../lib/terminal-panes";
 import { buildTerminalTree, filterTerminalTree, shellsOnly, type TermSpace } from "../../lib/terminals";
@@ -1164,25 +1164,26 @@ function LegacyAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate, 
     if (!locateReq?.session) return;
     const { machineId, sessionId } = locateReq.session;
     const match = (s: Session) => s.machine_id === machineId && s.session_id === sessionId;
+    const inLaunches = launches.some((l) => l.machineId === machineId && l.id === sessionId);
     const inVisible = pinnedAgents.some(match)
       || unpinned.some(match)
       || recent.some(match)
-      || launches.some((l) => l.machineId === machineId && l.id === sessionId);
+      || inLaunches;
     if (inVisible) return;
     const target = getSession(machineId, sessionId) ?? every.find(match);
-    if (botmuxHidden && target && isBotmux(target)) {
-      locateCtx.report(locateReq.id, "hidden-by-filter");
-      return;
-    }
-    const anyFilter = botmuxHidden || dimActive || filter !== "all" || !localOnly.includeDispatched;
-    if (target && (target.hidden_by_directory || target.hidden_in_agents || target.archived)) {
-      locateCtx.report(locateReq.id, anyFilter ? "hidden-by-filter" : "missing");
-      return;
-    }
-    if (!loaded && !snapshot) return;
-    if (listNote) return;
-    locateCtx.report(locateReq.id, anyFilter || all.some(match) || every.some(match) ? "hidden-by-filter" : "missing");
-  }, [locateReq, locateCtx, pinnedAgents, unpinned, recent, launches, every, all, botmuxHidden, loaded, snapshot, listNote, dimActive, filter, localOnly.includeDispatched]);
+    const status = resolveAgentsLocateMiss({
+      target,
+      botmuxExcluded: Boolean(botmuxHidden && target && isBotmux(target)),
+      machineExcluded: dimFilters.machines.length > 0 && !dimFilters.machines.includes(machineId) && !inLaunches,
+      anyFilter: botmuxHidden || dimActive || filter !== "all" || !localOnly.includeDispatched,
+      inRoster: all.some(match) || every.some(match),
+      loaded,
+      fromSnapshot: Boolean(snapshot),
+      listFailed: hubUnreachable || (!loaded && Boolean(listError)) || (shownGrouping === "repo" && !chatList && Boolean(agentRepos.error)),
+      listPending: Boolean(listNote),
+    });
+    if (status) locateCtx.report(locateReq.id, status);
+  }, [locateReq, locateCtx, shownGrouping, pinnedAgents, unpinned, recent, launches, every, all, botmuxHidden, loaded, snapshot, listNote, listError, hubUnreachable, chatList, agentRepos.error, dimActive, dimFilters.machines, filter, localOnly.includeDispatched]);
   const filterMenu = useAgentFilterMenu();
   const listButton = useRef<HTMLButtonElement>(null);
   const publicPlacements = usePublicUIPlacements();
