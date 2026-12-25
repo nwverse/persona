@@ -584,7 +584,7 @@ Apply a snapshot only when spawning that conversation's **dedicated Assistant wo
 Antigravity sends ordinary user text before the ACP embedded context resource. Native workflow commands also start
 with their text and put the resource after any images and the refused-image notice. Other slash-leading messages
 with context put the resource first to preserve their interpretation. The resource keeps snapshot text out of slash
-expansion. An explicit standalone command uses a single text block.
+expansion. An explicit standalone command uses a single text block, unless it joins a request on a borrowed model (below).
 Antigravity natively loads the generated flat `.agents/rules/` files with `trigger: always_on` on every turn. Other
 runtimes have no verified native rule-directory contract: when the complete instructions exceed the bounded entry,
 node includes the exact remainder in `context` on every non-command message, so later turns and post-compaction turns
@@ -1146,7 +1146,9 @@ enter `USER_REQUEST`, which agy copies into the checkpoint's user request list. 
 remove that pair. Durable user-request and provenance records (`forward`, `quote`, `quoted-message`,
 `message-source`, `owner-request`, `side-conversation`, `engine-switch`, `meeting-speech`, `selection`, `file`,
 `skill`, `workspace`) stay in `persona-context:///typed.txt` when passed through `context` so downstream history,
-pagination, and authorship readers see them in `USER_REQUEST`. The native trajectory owns existing requests. Editing
+pagination, and authorship readers see them in `USER_REQUEST`. One `skill-instructions` block goes there too: the mark of
+a message that joined a request on a model borrowed for supervision (`BORROWED_MODEL_CONTEXT`), because the transcript
+has to keep it (`docs/assistant/assistant.md`, "Background work holding Antigravity's request"). The native trajectory owns existing requests. Editing
 the exported logs cannot change them, so both readers still recognize historical
 `Content of persona-context:///typed.txt:` recovery/skill-instruction envelopes and the old
 `Content of persona-context:///snapshot.txt:` envelope (#12813, #32861, #35311). A complete trailing

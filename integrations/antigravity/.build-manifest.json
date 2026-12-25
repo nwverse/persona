@@ -65,7 +65,7 @@
       "outSha256": "765ac86fd227a6771c8a9123a8a9a8fa87228b147349d3f26860e468b7c32fff"
     },
     "src/map.js": {
-      "srcSha256": "8a336c3659f09a5a27bb7fa7914c10c460e484913a51993a73e4e13a84bd871a",
+      "srcSha256": "06d1f72146578e2954ed5333a4a95d40c852491c6645acc7fb85ef498a68b7f0",
       "out": "lib/map.js",
       "outSha256": "a218bb6546785e09c159e7a10557faaa0a76c244b4f7dba7e2f43c9d68782f95"
     },

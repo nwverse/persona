@@ -4612,7 +4612,9 @@ test('a message that joined a borrowed model keeps its text, its id and its rece
   })
   await written(3)
   assert.match(history.recorded(), /title="Borrowed model"/)
-  await answered(waiting, 'waiting', 'I will.')
+  history.input(history.recorded()) // Antigravity records no id: the receipt has to come from the text
+  history.reply('I will.', 'other-model')
+  await until('its reply is seen', () => fx.row()?.status === 'done' && !fx.row().queued, SLOW)
   await Promise.all([send(command, 'command'), written(4)])
   const blocks = fx.calls().filter(call => call.method === 'session/prompt').at(-1).params.prompt
   assert.deepEqual(blocks.filter(block => block.type === 'text').map(block => block.text), [command], 'a command starts its own block')
