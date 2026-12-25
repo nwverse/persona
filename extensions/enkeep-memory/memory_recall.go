@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -181,9 +183,11 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 	var liveExtras []memsrc.RecallItem
 	var corpusStats *memsrc.RecallCorpusStats
 	if req.Trigger != memsrc.RecallTriggerToolError && a.c != nil && a.c.Live != nil {
+		memGen := a.memCacheGeneration()
 		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
-			liveIn := a.recallProjectionInputs(a.effectiveState(snap.State))
-			liveExtras, corpusStats = QueryLiveRecallCandidatesFromInputsCtx(ctx, liveIn, req, memsrc.DefaultRecallIndexOptions())
+			liveIn, stancesGen := a.recallProjectionInputs(a.effectiveState(snap.State))
+			derived := a.recallDerivedFor(liveIn, stancesGen, memGen)
+			liveExtras, corpusStats = queryLiveRecallCandidatesWithDerived(ctx, liveIn, derived, req, memsrc.DefaultRecallIndexOptions())
 		}
 	}
 
@@ -275,25 +279,106 @@ type RecallProjectionInputs struct {
 	Tombstones []entry.LineageTombstone
 }
 
-func (a *app) recallProjectionInputs(st *store.State) RecallProjectionInputs {
+type recallSnapshotKey struct {
+	state          *store.State
+	overview       *overview.State
+	portrait       *portrait.Portrait
+	ledger         *ledger.State
+	stancesPtr     *entry.StanceExportView
+	stancesLen     int
+	stancesGen     uint64
+	memGen         uint64
+	tombstonesHash [32]byte
+}
+
+type recallSnapshotDerived struct {
+	key         recallSnapshotKey
+	excluded    excludedContactSet
+	entityNames map[string][]string
+	sidecars    []memsrc.RecallSource
+	sidecarCls  []memsrc.RecallPrivacyClass
+}
+
+func tombstonesDigest(ts []entry.LineageTombstone) [32]byte {
+	if len(ts) == 0 {
+		return [32]byte{}
+	}
+	h := sha256.New()
+	for _, t := range ts {
+		h.Write([]byte(t.LedgerRef + "\x00" + t.TextFingerprint + "\x00" + t.MarkedAt + "\x00"))
+		for _, id := range t.EvidenceIDs {
+			h.Write([]byte(id + "\x01"))
+		}
+	}
+	return sha256.Sum256(h.Sum(nil))
+}
+
+func buildRecallSnapshotDerived(in RecallProjectionInputs, key recallSnapshotKey) *recallSnapshotDerived {
+	excluded := excludedContactRefs(in.State)
+	entityNames := buildRecallEntityNameLookup(in.State, excluded)
+	sidecars := collectRecallSidecarSources(in, entityNames, excluded)
+	var sidecarCls []memsrc.RecallPrivacyClass
+	if len(sidecars) > 0 {
+		sidecarCls = make([]memsrc.RecallPrivacyClass, len(sidecars))
+		for i, s := range sidecars {
+			sidecarCls[i] = memsrc.ClassifyRecallSourcePrivacy(s)
+		}
+	}
+	return &recallSnapshotDerived{
+		key:         key,
+		excluded:    excluded,
+		entityNames: entityNames,
+		sidecars:    sidecars,
+		sidecarCls:  sidecarCls,
+	}
+}
+
+func (a *app) recallDerivedFor(in RecallProjectionInputs, stancesGen, memGen uint64) *recallSnapshotDerived {
+	key := recallSnapshotKey{
+		state:          in.State,
+		overview:       in.Overview,
+		portrait:       in.Portrait,
+		ledger:         in.Ledger,
+		stancesLen:     len(in.Stances),
+		stancesGen:     stancesGen,
+		memGen:         memGen,
+		tombstonesHash: tombstonesDigest(in.Tombstones),
+	}
+	if len(in.Stances) > 0 {
+		key.stancesPtr = &in.Stances[0]
+	}
+	if a != nil {
+		if cur := a.recallDerived.Load(); cur != nil && cur.key == key {
+			return cur
+		}
+	}
+	d := buildRecallSnapshotDerived(in, key)
+	if a != nil && a.memCacheGeneration() == memGen {
+		a.recallDerived.Store(d)
+	}
+	return d
+}
+
+func (a *app) recallProjectionInputs(st *store.State) (RecallProjectionInputs, uint64) {
 	in := RecallProjectionInputs{
 		State:      st,
 		Tombstones: a.sharedRejectedLineages(),
 	}
 	if a == nil {
-		return in
+		return in, 0
 	}
 	if a.ov != nil {
 		in.Overview = a.ov.Snapshot()
 	}
 	in.Portrait = a.portraitLoadedSnapshot()
 	in.Ledger = a.ledgerSnapshot()
+	var stancesGen uint64
 	if a.c != nil {
 		// Consume only the published immutable stance snapshot governed by
 		// stance_layer (off/shadow yield nil with zero disk IO).
-		in.Stances, _ = a.c.StancesSnapshot()
+		in.Stances, stancesGen = a.c.StancesSnapshot()
 	}
-	return in
+	return in, stancesGen
 }
 
 // buildRecallIndexFromSnapshot projects the current published state and
@@ -302,6 +387,7 @@ func (a *app) buildRecallIndexFromSnapshot() *memsrc.RecallIndex {
 	if a == nil || a.c == nil || a.c.Live == nil {
 		return nil
 	}
+	memGen := a.memCacheGeneration()
 	snap := a.c.Live.Snapshot()
 	if snap == nil || snap.State == nil {
 		return nil
@@ -309,7 +395,8 @@ func (a *app) buildRecallIndexFromSnapshot() *memsrc.RecallIndex {
 	st := a.effectiveState(snap.State)
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.IncludesSidecars = true
-	return BuildRecallIndexFromInputs(a.recallProjectionInputs(st), opts)
+	in, stancesGen := a.recallProjectionInputs(st)
+	return buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts)
 }
 
 // rebuildRecallIndexAfterPublish swaps a fresh bounded index. Called from the
@@ -318,9 +405,11 @@ func (a *app) rebuildRecallIndexAfterPublish(st *store.State) {
 	if st == nil {
 		return
 	}
+	memGen := a.memCacheGeneration()
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.IncludesSidecars = true
-	idx := BuildRecallIndexFromInputs(a.recallProjectionInputs(st), opts)
+	in, stancesGen := a.recallProjectionInputs(st)
+	idx := buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts)
 	if idx != nil {
 		a.recallIndex.Store(idx)
 	}
@@ -406,26 +495,18 @@ func BuildRecallIndexFromState(st *store.State, tombstones []entry.LineageTombst
 // ledger rules, and verified legacy stances through the single unified recall
 // pipeline.
 func BuildRecallIndexFromInputs(in RecallProjectionInputs, opts memsrc.RecallIndexOptions) *memsrc.RecallIndex {
-	capHint := 0
+	return buildRecallIndexWithDerived(in, buildRecallSnapshotDerived(in, recallSnapshotKey{}), opts)
+}
+
+func buildRecallIndexWithDerived(in RecallProjectionInputs, derived *recallSnapshotDerived, opts memsrc.RecallIndexOptions) *memsrc.RecallIndex {
+	capHint := len(derived.sidecars)
 	if in.State != nil {
-		capHint += len(in.State.Entries) + len(in.State.Contacts)
-	}
-	if in.Overview != nil {
-		capHint += len(in.Overview.Patterns)
-	}
-	if in.Ledger != nil {
-		capHint += len(in.Ledger.Rules)
-	}
-	if len(in.Stances) > 0 {
-		capHint += len(in.Stances)
+		capHint += len(in.State.Entries)
 	}
 	sources := make([]memsrc.RecallSource, 0, capHint)
-	excluded := excludedContactRefs(in.State)
-	entityNames := buildRecallEntityNameLookup(in.State, excluded)
-
 	if in.State != nil {
 		for _, e := range in.State.Entries {
-			if e == nil || excluded.matchEntry(e) {
+			if e == nil || derived.excluded.matchEntry(e) {
 				continue
 			}
 			// Preserve people-card privacy line: only objective facts and
@@ -434,18 +515,17 @@ func BuildRecallIndexFromInputs(in RecallProjectionInputs, opts memsrc.RecallInd
 				(e.Inferred || e.ReportedOnly || (e.Part != "" && e.Part != entry.PartFact && e.Part != entry.PartCommitment)) {
 				continue
 			}
-			src := recallSourceFromEntryWithLookup(in.State, e, entityNames, excluded)
+			src := recallSourceFromEntryWithLookup(in.State, e, derived.entityNames, derived.excluded)
 			if e.Deleted || e.MergedInto != "" {
 				src.Tombstoned = true
 			}
-			if len(in.Tombstones) > 0 && matchesAnyLineageTombstone(e.LedgerRef, evidenceIDs(in.State, e, excluded), entryTexts(e), in.Tombstones) {
+			if len(in.Tombstones) > 0 && matchesAnyLineageTombstone(e.LedgerRef, evidenceIDs(in.State, e, derived.excluded), entryTexts(e), in.Tombstones) {
 				src.Tombstoned = true
 			}
 			sources = append(sources, src)
 		}
 	}
-
-	sources = append(sources, collectRecallSidecarSources(in, entityNames, excluded)...)
+	sources = append(sources, derived.sidecars...)
 	return memsrc.BuildRecallIndex(sources, opts)
 }
 
@@ -468,7 +548,7 @@ func recallSourceFromEntry(st *store.State, e *entry.Entry) memsrc.RecallSource 
 
 // classifySingleEntryPrivacy delegates directly to memsrc.ClassifyRecallPrivacy
 // using stack-backed buffers so 60k-entry live scans allocate zero heap per entry.
-func classifySingleEntryPrivacy(e *entry.Entry) memsrc.RecallPrivacyClass {
+func classifySingleEntryPrivacy(e *entry.Entry, entityNames map[string][]string) memsrc.RecallPrivacyClass {
 	if e == nil {
 		return memsrc.RecallPrivacyPublicOrWork
 	}
@@ -489,6 +569,14 @@ func classifySingleEntryPrivacy(e *entry.Entry) memsrc.RecallPrivacyClass {
 			cats = append(cats, e.Sensitive)
 		}
 	}
+	var entBuf [16]string
+	ents := entBuf[:0]
+	for _, s := range [...]string{e.ID, e.Type, e.OriginVersion, e.WorkflowKind, e.LedgerRef, e.Updated, e.Last, e.Impact.Object} {
+		if s != "" {
+			ents = append(ents, s)
+		}
+	}
+	ents = memsrc.AppendEntryEntityAnchors(ents, e, entityNames)
 	textBuf := [8]string{e.Text, e.Situation, e.Choice, e.Object, e.TaskHint, e.Pitfall, e.Fix}
 	texts := textBuf[:7]
 	if e.User != nil && e.User.Text != "" {
@@ -501,13 +589,13 @@ func classifySingleEntryPrivacy(e *entry.Entry) memsrc.RecallPrivacyClass {
 	if len(e.AntiPatterns) > 0 {
 		texts = append(texts, e.AntiPatterns...)
 	}
-	return memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: e.Domain, Categories: cats, OriginSpaces: spaces, Texts: texts})
+	return memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: e.Domain, Categories: cats, OriginSpaces: spaces, Entities: ents, Texts: texts})
 }
 
 // classifyEntryPrivacy returns the strictest privacy tier across e and all live,
 // non-excluded-contact direct members.
-func classifyEntryPrivacy(st *store.State, e *entry.Entry, excluded excludedContactSet) memsrc.RecallPrivacyClass {
-	cls := classifySingleEntryPrivacy(e)
+func classifyEntryPrivacy(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet) memsrc.RecallPrivacyClass {
+	cls := classifySingleEntryPrivacy(e, entityNames)
 	if cls == memsrc.RecallPrivacyBlock || e == nil || len(e.Members) == 0 || st == nil {
 		return cls
 	}
@@ -516,7 +604,7 @@ func classifyEntryPrivacy(st *store.State, e *entry.Entry, excluded excludedCont
 		if me == nil || !me.Live() || excluded.matchEntry(me) {
 			continue
 		}
-		if mcls := classifySingleEntryPrivacy(me); mcls > cls {
+		if mcls := classifySingleEntryPrivacy(me, entityNames); mcls > cls {
 			cls = mcls
 			if cls == memsrc.RecallPrivacyBlock {
 				return cls
@@ -570,7 +658,7 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	if e.Sensitive != "" {
 		cats = append(cats, e.Sensitive)
 	}
-	cls := classifyEntryPrivacy(st, e, excluded)
+	cls := classifyEntryPrivacy(st, e, entityNames, excluded)
 	dom := memsrc.RecallPrivacyToWireDomain(e.Domain, cls)
 
 	src := memsrc.RecallSource{
@@ -684,23 +772,11 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	// Prose workflow principles without structured Steps or explicit step
 	// separators participate as scoped rules through the same six safety gates
 	// instead of being discarded for lacking arrow syntax.
-	if e.Facet == entry.Workflow && len(src.Steps) == 0 && !hasMultiStepSeparator(firstNonEmptyStr(src.Choice, src.Text)) {
+	if e.Facet == entry.Workflow && len(src.Steps) == 0 && !memsrc.HasMultiStepSeparator(firstNonEmptyStr(src.Choice, src.Text)) {
 		src.Kind = memsrc.RecallKindRuleScoped
 	}
 	src.Entities = deriveRecallEntitiesWithLookup(e, entityNames)
 	return src
-}
-
-func hasMultiStepSeparator(raw string) bool {
-	if raw == "" {
-		return false
-	}
-	for _, sep := range []string{" -> ", string(rune(0x2192)), string(rune(0xff1b)), "; ", "\n"} {
-		if strings.Contains(raw, sep) {
-			return true
-		}
-	}
-	return false
 }
 
 func isPersonaMCPEntry(e *entry.Entry) bool {
@@ -920,45 +996,19 @@ func (ex excludedContactSet) matchGraphNode(id string, n *store.Node) bool {
 }
 
 func deriveRecallEntitiesWithLookup(e *entry.Entry, entityNames map[string][]string) []string {
-	var out []string
-	seen := map[string]bool{}
-	add := func(v string) {
-		v = strings.ToLower(strings.TrimSpace(v))
-		if v == "" || seen[v] || isOpaqueRefToken(v) {
-			return
-		}
-		seen[v] = true
-		out = append(out, v)
-	}
-	addWithResolved := func(v string) {
-		add(v)
-		key := strings.ToLower(strings.TrimSpace(v))
-		for _, alias := range entityNames[key] {
-			add(alias)
-		}
-	}
-	addWithResolved(e.Object)
-	addWithResolved(e.Subject)
-	addWithResolved(e.Target)
-	addWithResolved(e.Person)
-	addWithResolved(e.Impact.Object)
-	for _, sc := range e.Scopes {
-		name := strings.TrimSpace(sc.Name)
-		if name == "" {
-			continue
-		}
-		kind := strings.ToLower(strings.TrimSpace(string(sc.Kind)))
-		if kind != "" && kind != "global" {
-			scoped := kind + ":" + name
-			addWithResolved(scoped)
-		}
-		addWithResolved(name)
-	}
-	for _, p := range e.ObservedSceneTypes {
-		add(p)
-	}
+	var rawBuf [16]string
+	raw := memsrc.AppendEntryEntityAnchors(rawBuf[:0], e, entityNames)
 	if sp := strings.TrimSpace(e.OriginSpace); sp != "" {
-		add("space:" + sp)
+		raw = append(raw, "space:"+sp)
+	}
+	var out []string
+	seen := make(map[string]bool, len(raw))
+	for _, v := range raw {
+		v = strings.ToLower(strings.TrimSpace(v))
+		if v != "" && !seen[v] && !memsrc.IsOpaqueRecallRef(v) {
+			seen[v] = true
+			out = append(out, v)
+		}
 	}
 	return out
 }
@@ -1069,11 +1119,11 @@ func recallSourcesFromContactsAndGraph(st *store.State, entityNames map[string][
 			}
 		}
 		for _, ref := range n.Refs {
-			if !isOpaqueRefToken(ref) {
+			if !memsrc.IsOpaqueRecallRef(ref) {
 				names = append(names, ref)
 			}
 			for _, extra := range entityNames[strings.ToLower(strings.TrimSpace(ref))] {
-				if !isOpaqueRefToken(extra) {
+				if !memsrc.IsOpaqueRecallRef(extra) {
 					names = append(names, extra)
 				}
 			}
@@ -1112,15 +1162,11 @@ func recallSourcesFromContactsAndGraph(st *store.State, entityNames map[string][
 		for k, v := range a.Attrs {
 			cats = append(cats, k, v)
 		}
-		rawDom := ""
-		if isPersonalRelationPredicate(pred) {
-			rawDom = memsrc.WireDomainLife
-		}
-		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Domain: rawDom, Categories: cats, Texts: []string{text}})
+		cls := memsrc.ClassifyRecallPrivacy(memsrc.RecallPrivacyInput{Categories: cats, Texts: []string{text}})
 		if cls == memsrc.RecallPrivacyBlock {
 			continue
 		}
-		dom := memsrc.RecallPrivacyToWireDomain(rawDom, cls)
+		dom := memsrc.RecallPrivacyToWireDomain("", cls)
 		taskType := ""
 		kind := memsrc.RecallKindEntityFact
 		if dom == memsrc.WireDomainLife {
@@ -1527,16 +1573,6 @@ func overviewPatternTaskType(p *overview.Pattern, dom string) string {
 	return ""
 }
 
-func isPersonalRelationPredicate(pred string) bool {
-	pl := strings.ToLower(strings.TrimSpace(pred))
-	for _, tok := range []string{"family", "spouse", "wife", "husband", "parent", "child", "sibling", "brother", "sister", "relative", "friend", "alumni", "personal"} {
-		if strings.Contains(pl, tok) {
-			return true
-		}
-	}
-	return false
-}
-
 func firstNonEmptyStr(vals ...string) string {
 	for _, v := range vals {
 		if strings.TrimSpace(v) != "" {
@@ -1546,34 +1582,18 @@ func firstNonEmptyStr(vals ...string) string {
 	return ""
 }
 
-// isOpaqueRefToken filters out machine-generated numeric reference identifiers
-// (such as "people/chat-<numeric-id>" or raw 8+-digit account IDs) so short
-// numeric tokens in queries never false-match opaque IDs.
-func isOpaqueRefToken(s string) bool {
-	s = strings.ToLower(strings.TrimSpace(s))
-	if s == "" {
-		return false
-	}
-	if strings.HasPrefix(s, "people/lark-") || strings.HasPrefix(s, "person:lark-") || strings.HasPrefix(s, "n-") {
-		return true
-	}
-	digits := 0
-	for i := 0; i < len(s); i++ {
-		if s[i] >= '0' && s[i] <= '9' {
-			digits++
-			if digits >= 8 {
-				return true
-			}
-		} else {
-			digits = 0
-		}
-	}
-	return false
-}
-
 type liveRecallHit struct {
 	e     *entry.Entry
 	score int
+}
+
+type liveScanCand struct {
+	e          *entry.Entry
+	sidecarIdx int
+	anchorMask uint64
+	bodyMask   uint64
+	entMask    uint16
+	projMask   uint16
 }
 
 // QueryLiveRecallCandidatesFromInputs is a context-free wrapper over
@@ -1583,14 +1603,16 @@ func QueryLiveRecallCandidatesFromInputs(in RecallProjectionInputs, req memsrc.R
 }
 
 // QueryLiveRecallCandidatesFromInputsCtx scans already-resident live state
-// entries and in-memory curated sidecars (overview, confirmed non-health
-// portrait, active/hard ledger, published stances, graph relations) using the
-// single shared privacy classifier, request allowlist, and matchable-text rules.
-// Checks ctx cancellation every ~1024 scanned entries.
+// entries and in-memory curated sidecars in a single full pass using the shared
+// privacy classifier, request allowlist, and unified matchable-text extractor.
 func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjectionInputs, req memsrc.RecallRequest, opts memsrc.RecallIndexOptions) ([]memsrc.RecallItem, *memsrc.RecallCorpusStats) {
 	if in.State == nil && in.Overview == nil && in.Portrait == nil && in.Ledger == nil && len(in.Stances) == 0 {
 		return nil, nil
 	}
+	return queryLiveRecallCandidatesWithDerived(ctx, in, buildRecallSnapshotDerived(in, recallSnapshotKey{}), req, opts)
+}
+
+func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjectionInputs, derived *recallSnapshotDerived, req memsrc.RecallRequest, opts memsrc.RecallIndexOptions) ([]memsrc.RecallItem, *memsrc.RecallCorpusStats) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, nil
 	}
@@ -1615,15 +1637,14 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 	if len(qTerms) > 64 {
 		qTerms = qTerms[:64]
 	}
-	var ents []string
+	var ents, projs []string
 	for _, e := range req.Entities {
-		if e = strings.ToLower(strings.TrimSpace(e)); len(e) >= 2 && !isOpaqueRefToken(e) {
+		if e = strings.ToLower(strings.TrimSpace(e)); len(e) >= 2 && !memsrc.IsOpaqueRecallRef(e) && len(ents) < 16 {
 			ents = append(ents, e)
 		}
 	}
-	var projs []string
 	for _, p := range req.Projects {
-		if p = strings.ToLower(strings.TrimSpace(p)); len(p) >= 2 && !isOpaqueRefToken(p) {
+		if p = strings.ToLower(strings.TrimSpace(p)); len(p) >= 2 && !memsrc.IsOpaqueRecallRef(p) && len(projs) < 16 {
 			dup := false
 			for _, e := range ents {
 				if e == p {
@@ -1640,41 +1661,50 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 		return nil, nil
 	}
 
-	excluded := excludedContactRefs(in.State)
-	entityNames := buildRecallEntityNameLookup(in.State, excluded)
-
-	// Collect sidecar sources once using the exact same adapters as the hot index.
-	sidecars := collectRecallSidecarSources(in, entityNames, excluded)
-	if len(sidecars) > 0 {
-		n := 0
-		for _, s := range sidecars {
-			cls := memsrc.ClassifyRecallSourcePrivacy(s)
-			if cls == memsrc.RecallPrivacyBlock || (cls == memsrc.RecallPrivacyOwnerPrivate && !allowLife) {
-				continue
-			}
-			sidecars[n] = s
-			n++
-		}
-		sidecars = sidecars[:n]
-	}
-
-	// Fast path: explicit miss_retry ID lookup with no query/entity/project search.
+	// Fast path: explicit miss_retry ID/lineage lookup with no search terms.
 	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 {
-		return projectExplicitLiveIDs(in, wantIDs, entityNames, excluded, sidecars, allowLife, opts, day), nil
+		return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), nil
 	}
 
+	matcher := memsrc.NewRecallTokenMatcher(qTerms, ents, projs)
 	var df [64]int
-	var entDF [16]int
-	var projDF [16]int
-	if len(ents) > len(entDF) {
-		ents = ents[:len(entDF)]
-	}
-	if len(projs) > len(projDF) {
-		projs = projs[:len(projDF)]
-	}
+	var entDF, projDF [16]int
 	totalDocs := 0
 
-	// ---- Pass 1: zero-allocation DF count across unfiltered live corpus ----
+	maxPossibleDocs := len(derived.sidecars)
+	if in.State != nil {
+		maxPossibleDocs += len(in.State.Entries)
+	}
+	cutoffDF := int(math.Ceil(memsrc.RecallTermDFCutoffRatio * float64(maxPossibleDocs)))
+	var liveTermMask uint64
+	if len(qTerms) == 64 {
+		liveTermMask = ^uint64(0)
+	} else {
+		liveTermMask = (uint64(1) << uint(len(qTerms))) - 1
+	}
+
+	// ---- Single full pass: count DF and record candidates with hit masks ----
+	cands := make([]liveScanCand, 0, 128)
+	var sidecarCands []liveScanCand
+	var aBuf, bBuf [16]string
+	recordMasks := func(aMask, bMask uint64, eMask, pMask uint16) bool {
+		hitMask := aMask | bMask
+		for m := hitMask; m != 0; m &= m - 1 {
+			i := bits.TrailingZeros64(m)
+			df[i]++
+			if totalDocs >= 500 && df[i] >= cutoffDF {
+				liveTermMask &^= uint64(1) << uint(i)
+			}
+		}
+		for m := eMask; m != 0; m &= m - 1 {
+			entDF[bits.TrailingZeros16(m)]++
+		}
+		for m := pMask; m != 0; m &= m - 1 {
+			projDF[bits.TrailingZeros16(m)]++
+		}
+		return (hitMask&liveTermMask) != 0 || eMask != 0 || pMask != 0
+	}
+
 	if in.State != nil {
 		scanned := 0
 		for _, e := range in.State.Entries {
@@ -1682,51 +1712,33 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 			if scanned&1023 == 0 && ctx != nil && ctx.Err() != nil {
 				return nil, nil
 			}
-			text, ok := liveEligibleEntryText(in.State, e, excluded, allowLife)
-			if !ok {
+			if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) {
 				continue
 			}
 			totalDocs++
-			for i, qt := range qTerms {
-				if entryMatchesAnyTerm(e, text, entityNames, qt.Token) {
-					df[i]++
-				}
-			}
-			for i, ent := range ents {
-				if entryMatchesAnyTerm(e, text, entityNames, ent) {
-					entDF[i]++
-				}
-			}
-			for i, pr := range projs {
-				if entryMatchesAnyTerm(e, text, entityNames, pr) {
-					projDF[i]++
-				}
+			mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], e, nil, nil, derived.entityNames)
+			aMask, bMask, eMask, pMask := matcher.Match(mt)
+			if recordMasks(aMask, bMask, eMask, pMask) {
+				cands = append(cands, liveScanCand{e: e, anchorMask: aMask, bodyMask: bMask, entMask: eMask, projMask: pMask})
 			}
 		}
 	}
-	for _, s := range sidecars {
+	for i := range derived.sidecars {
+		cls := derived.sidecarCls[i]
+		if cls == memsrc.RecallPrivacyBlock || (cls == memsrc.RecallPrivacyOwnerPrivate && !allowLife) {
+			continue
+		}
 		totalDocs++
-		for i, qt := range qTerms {
-			if memsrc.RecallSourceMatchesToken(s, qt.Token) {
-				df[i]++
-			}
-		}
-		for i, ent := range ents {
-			if memsrc.RecallSourceMatchesToken(s, ent) {
-				entDF[i]++
-			}
-		}
-		for i, pr := range projs {
-			if memsrc.RecallSourceMatchesToken(s, pr) {
-				projDF[i]++
-			}
+		mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], nil, &derived.sidecars[i], nil, nil)
+		aMask, bMask, eMask, pMask := matcher.Match(mt)
+		if recordMasks(aMask, bMask, eMask, pMask) {
+			sidecarCands = append(sidecarCands, liveScanCand{sidecarIdx: i, anchorMask: aMask, bodyMask: bMask, entMask: eMask, projMask: pMask})
 		}
 	}
 
 	stats := &memsrc.RecallCorpusStats{TotalDocs: totalDocs}
 	var allWeights [64]int
-	var activeIdx [64]int
-	activeN := 0
+	var activeMask uint64
 	if len(qTerms) > 0 {
 		stats.TermDF = make([]int, len(qTerms))
 		for i := range qTerms {
@@ -1738,13 +1750,12 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 		}
 		for i := range qTerms {
 			if allWeights[i] > 0 {
-				activeIdx[activeN] = i
-				activeN++
+				activeMask |= uint64(1) << uint(i)
 			}
 		}
 	}
-	var entWeights [16]int
-	var entSpecific [16]bool
+	var entWeights, projWeights [16]int
+	var entSpecific, projSpecific [16]bool
 	if len(ents) > 0 {
 		stats.EntityDF = make(map[string]int, len(ents))
 		for i, ent := range ents {
@@ -1752,8 +1763,6 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 			entWeights[i], entSpecific[i] = memsrc.RecallStructuredTermWeight(entDF[i], totalDocs, true)
 		}
 	}
-	var projWeights [16]int
-	var projSpecific [16]bool
 	if len(projs) > 0 {
 		stats.ProjectDF = make(map[string]int, len(projs))
 		for i, pr := range projs {
@@ -1761,9 +1770,9 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 			projWeights[i], projSpecific[i] = memsrc.RecallStructuredTermWeight(projDF[i], totalDocs, false)
 		}
 	}
-	if activeN == 0 && len(ents) == 0 && len(projs) == 0 {
+	if activeMask == 0 && len(ents) == 0 && len(projs) == 0 {
 		if len(wantIDs) > 0 {
-			return projectExplicitLiveIDs(in, wantIDs, entityNames, excluded, sidecars, allowLife, opts, day), stats
+			return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), stats
 		}
 		return nil, stats
 	}
@@ -1772,91 +1781,67 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 	minFloor := memsrc.RecallMinRelevanceFloor(totalDocs, queryBudget)
 	effSlots := memsrc.RecallQueryEffectiveTermCount(qTerms)
 
-	// ---- Pass 2: exact IDF relevance scoring into a fixed stack Top-32 ----
+	scoreCand := func(c liveScanCand) (int, bool) {
+		aMask := c.anchorMask & activeMask
+		bMask := c.bodyMask & activeMask &^ aMask
+		if aMask == 0 && bMask == 0 && c.entMask == 0 && c.projMask == 0 {
+			return 0, false
+		}
+		contentScore, specHits := 0, 0
+		for m := c.entMask; m != 0; m &= m - 1 {
+			i := bits.TrailingZeros16(m)
+			contentScore += entWeights[i]
+			if entSpecific[i] {
+				specHits++
+			}
+		}
+		for m := c.projMask; m != 0; m &= m - 1 {
+			i := bits.TrailingZeros16(m)
+			contentScore += projWeights[i]
+			if projSpecific[i] {
+				specHits++
+			}
+		}
+		termScore, distinctHits := memsrc.ScoreRecallTermMasks(qTerms, weightsSlice, bMask, aMask)
+		contentScore += termScore
+		if (specHits == 0 && effSlots >= 4 && distinctHits < 2) || contentScore < minFloor {
+			return 0, false
+		}
+		return contentScore, true
+	}
+
+	// ---- Pass 2: score recorded candidates only (zero string re-scanning) ----
 	const maxLiveCandidates = 32
 	var top [maxLiveCandidates]liveRecallHit
-	topN := 0
-	minIdx := 0
-	minScore := 0
-
-	if in.State != nil {
-		scanned := 0
-		for _, e := range in.State.Entries {
-			scanned++
-			if scanned&1023 == 0 && ctx != nil && ctx.Err() != nil {
-				return nil, nil
+	topN, minIdx, minScore := 0, 0, 0
+	recomputeMin := func() {
+		minIdx, minScore = 0, top[0].score
+		for i := 1; i < topN; i++ {
+			if top[i].score < minScore || (top[i].score == minScore && top[i].e.ID > top[minIdx].e.ID) {
+				minIdx, minScore = i, top[i].score
 			}
-			text, ok := liveEligibleEntryText(in.State, e, excluded, allowLife)
-			if !ok {
-				continue
+		}
+	}
+	for _, c := range cands {
+		score, ok := scoreCand(c)
+		if !ok {
+			continue
+		}
+		if c.e.Status == entry.Stable {
+			score += 10
+		}
+		if c.e.Pinned || c.e.User != nil {
+			score += 10
+		}
+		if topN < maxLiveCandidates {
+			top[topN] = liveRecallHit{e: c.e, score: score}
+			topN++
+			if topN == maxLiveCandidates {
+				recomputeMin()
 			}
-			contentScore := 0
-			specificStructuredHits := 0
-			for i, ent := range ents {
-				if entryMatchesAnyTerm(e, text, entityNames, ent) {
-					contentScore += entWeights[i]
-					if entSpecific[i] {
-						specificStructuredHits++
-					}
-				}
-			}
-			for i, pr := range projs {
-				if entryMatchesAnyTerm(e, text, entityNames, pr) {
-					contentScore += projWeights[i]
-					if projSpecific[i] {
-						specificStructuredHits++
-					}
-				}
-			}
-			var bodyMask, anchorMask uint64
-			for k := 0; k < activeN; k++ {
-				idx := activeIdx[k]
-				tok := qTerms[idx].Token
-				if entryMatchesAnchorTerm(e, entityNames, tok) {
-					anchorMask |= uint64(1) << uint(idx)
-				} else if entryMatchesBodyTerm(e, text, tok) {
-					bodyMask |= uint64(1) << uint(idx)
-				}
-			}
-			termScore, distinctHits := memsrc.ScoreRecallTermMasks(qTerms, weightsSlice, bodyMask, anchorMask)
-			contentScore += termScore
-			if specificStructuredHits == 0 && effSlots >= 4 && distinctHits < 2 {
-				continue
-			}
-			if contentScore < minFloor {
-				continue
-			}
-			score := contentScore
-			if e.Status == entry.Stable {
-				score += 10
-			}
-			if e.Pinned || e.User != nil {
-				score += 10
-			}
-			if topN < maxLiveCandidates {
-				top[topN] = liveRecallHit{e: e, score: score}
-				topN++
-				if topN == maxLiveCandidates {
-					minIdx = 0
-					minScore = top[0].score
-					for i := 1; i < topN; i++ {
-						if top[i].score < minScore || (top[i].score == minScore && top[i].e.ID > top[minIdx].e.ID) {
-							minIdx = i
-							minScore = top[i].score
-						}
-					}
-				}
-			} else if score > minScore || (score == minScore && e.ID < top[minIdx].e.ID) {
-				top[minIdx] = liveRecallHit{e: e, score: score}
-				minIdx = 0
-				minScore = top[0].score
-				for i := 1; i < topN; i++ {
-					if top[i].score < minScore || (top[i].score == minScore && top[i].e.ID > top[minIdx].e.ID) {
-						minIdx = i
-						minScore = top[i].score
-					}
-				}
-			}
+		} else if score > minScore || (score == minScore && c.e.ID < top[minIdx].e.ID) {
+			top[minIdx] = liveRecallHit{e: c.e, score: score}
+			recomputeMin()
 		}
 	}
 
@@ -1872,12 +1857,12 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 		return winSlice[i].e.ID < winSlice[j].e.ID
 	})
 
-	out := make([]memsrc.RecallItem, 0, topN+8)
+	out := make([]memsrc.RecallItem, 0, topN+len(sidecarCands))
 	seen := make(map[string]bool, topN+len(wantIDs))
 	if in.State != nil && topN > 0 {
 		for _, h := range winSlice {
-			src := recallSourceFromEntryWithLookup(in.State, h.e, entityNames, excluded)
-			if len(in.Tombstones) > 0 && matchesAnyLineageTombstone(h.e.LedgerRef, evidenceIDs(in.State, h.e, excluded), entryTexts(h.e), in.Tombstones) {
+			src := recallSourceFromEntryWithLookup(in.State, h.e, derived.entityNames, derived.excluded)
+			if len(in.Tombstones) > 0 && matchesAnyLineageTombstone(h.e.LedgerRef, evidenceIDs(in.State, h.e, derived.excluded), entryTexts(h.e), in.Tombstones) {
 				src.Tombstoned = true
 			}
 			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
@@ -1887,51 +1872,18 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 		}
 	}
 
-	for _, src := range sidecars {
-		sc := 0
-		sHits := 0
-		for i, ent := range ents {
-			if memsrc.RecallSourceMatchesToken(src, ent) {
-				sc += entWeights[i]
-				if entSpecific[i] {
-					sHits++
-				}
-			}
-		}
-		for i, pr := range projs {
-			if memsrc.RecallSourceMatchesToken(src, pr) {
-				sc += projWeights[i]
-				if projSpecific[i] {
-					sHits++
-				}
-			}
-		}
-		var bMask, aMask uint64
-		for k := 0; k < activeN; k++ {
-			idx := activeIdx[k]
-			tok := qTerms[idx].Token
-			if memsrc.RecallSourceMatchesAnchor(src, tok) {
-				aMask |= uint64(1) << uint(idx)
-			} else if memsrc.RecallSourceMatchesBody(src, tok) {
-				bMask |= uint64(1) << uint(idx)
-			}
-		}
-		tScore, tHits := memsrc.ScoreRecallTermMasks(qTerms, weightsSlice, bMask, aMask)
-		sc += tScore
-		if sHits == 0 && effSlots >= 4 && tHits < 2 {
+	for _, c := range sidecarCands {
+		if _, ok := scoreCand(c); !ok {
 			continue
 		}
-		if sc < minFloor {
-			continue
-		}
-		if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok && !seen[it.ID] {
+		if it, _, ok := memsrc.ProjectRecallSource(derived.sidecars[c.sidecarIdx], opts, day); ok && !seen[it.ID] {
 			out = append(out, it)
 			seen[it.ID] = true
 		}
 	}
 
 	if len(wantIDs) > 0 {
-		for _, it := range projectExplicitLiveIDs(in, wantIDs, entityNames, excluded, sidecars, allowLife, opts, day) {
+		for _, it := range projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day) {
 			if !seen[it.ID] {
 				out = append(out, it)
 				seen[it.ID] = true
@@ -1941,145 +1893,96 @@ func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjec
 	return out, stats
 }
 
-func projectExplicitLiveIDs(in RecallProjectionInputs, wantIDs map[string]bool, entityNames map[string][]string, excluded excludedContactSet, sidecars []memsrc.RecallSource, allowLife bool, opts memsrc.RecallIndexOptions, day string) []memsrc.RecallItem {
+func projectExplicitLiveIDs(in RecallProjectionInputs, wantIDs map[string]bool, derived *recallSnapshotDerived, allowLife bool, opts memsrc.RecallIndexOptions, day string) []memsrc.RecallItem {
 	if len(wantIDs) == 0 {
 		return nil
 	}
-	var out []memsrc.RecallItem
-	if in.State != nil {
-		for id := range wantIDs {
-			e := in.State.Entries[id]
-			if _, ok := liveEligibleEntryText(in.State, e, excluded, allowLife); !ok {
-				continue
-			}
-			src := recallSourceFromEntryWithLookup(in.State, e, entityNames, excluded)
-			if len(in.Tombstones) > 0 && matchesAnyLineageTombstone(e.LedgerRef, evidenceIDs(in.State, e, excluded), entryTexts(e), in.Tombstones) {
-				src.Tombstoned = true
-			}
-			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
-				out = append(out, it)
-			}
-		}
+	wantLower := make(map[string]bool, len(wantIDs))
+	for id := range wantIDs {
+		wantLower[strings.ToLower(id)] = true
 	}
-	for _, src := range sidecars {
-		if !wantIDs[src.ID] {
-			continue
+	var out []memsrc.RecallItem
+	seen := make(map[string]bool, len(wantIDs))
+	matchedWant := make(map[string]bool, len(wantIDs))
+	projectEntry := func(e *entry.Entry) bool {
+		if e == nil || seen[e.ID] || !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) {
+			return false
+		}
+		src := recallSourceFromEntryWithLookup(in.State, e, derived.entityNames, derived.excluded)
+		if len(in.Tombstones) > 0 && matchesAnyLineageTombstone(e.LedgerRef, evidenceIDs(in.State, e, derived.excluded), entryTexts(e), in.Tombstones) {
+			src.Tombstoned = true
 		}
 		if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
 			out = append(out, it)
+			seen[it.ID] = true
+			return true
+		}
+		return false
+	}
+
+	if in.State != nil {
+		for id := range wantIDs {
+			if e := in.State.Entries[id]; e != nil {
+				matchedWant[strings.ToLower(id)] = true
+				projectEntry(e)
+			}
+		}
+	}
+	for i, src := range derived.sidecars {
+		cls := derived.sidecarCls[i]
+		if cls == memsrc.RecallPrivacyBlock || (cls == memsrc.RecallPrivacyOwnerPrivate && !allowLife) {
+			continue
+		}
+		idKey := strings.ToLower(src.ID)
+		lkKey := strings.ToLower(strings.TrimSpace(src.LineageKey))
+		if !wantLower[idKey] && (lkKey == "" || !wantLower[lkKey]) {
+			continue
+		}
+		if !seen[src.ID] {
+			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
+				out = append(out, it)
+				seen[it.ID] = true
+				if wantLower[idKey] {
+					matchedWant[idKey] = true
+				}
+				if lkKey != "" && wantLower[lkKey] {
+					matchedWant[lkKey] = true
+				}
+			}
+		}
+	}
+	if in.State != nil && len(matchedWant) < len(wantLower) {
+		for _, e := range in.State.Entries {
+			if e == nil || e.LedgerRef == "" {
+				continue
+			}
+			lk := strings.ToLower(strings.TrimSpace(e.LedgerRef))
+			if wantLower[lk] && !matchedWant[lk] {
+				projectEntry(e)
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
-func liveEligibleEntryText(st *store.State, e *entry.Entry, excluded excludedContactSet, allowLife bool) (string, bool) {
+func liveEligibleEntry(st *store.State, e *entry.Entry, entityNames map[string][]string, excluded excludedContactSet, allowLife bool) bool {
 	if e == nil || !e.Live() || excluded.matchEntry(e) {
-		return "", false
+		return false
 	}
 	if e.Facet == entry.People && e.User == nil &&
 		(e.Inferred || e.ReportedOnly || (e.Part != "" && e.Part != entry.PartFact && e.Part != entry.PartCommitment)) {
-		return "", false
+		return false
 	}
-	cls := classifyEntryPrivacy(st, e, excluded)
-	if cls == memsrc.RecallPrivacyBlock || (cls == memsrc.RecallPrivacyOwnerPrivate && !allowLife) {
-		return "", false
+	// Fail-closed fast reject: when life is disallowed, any non-public domain
+	// classifies as either Block (health) or OwnerPrivate (life), so skip body scan.
+	if !allowLife && !memsrc.IsKnownPublicRecallDomain(e.Domain) {
+		return false
 	}
-	text := e.Text
-	if e.User != nil && e.User.Text != "" {
-		text = e.User.Text
+	if e.Text == "" && (e.User == nil || e.User.Text == "") &&
+		e.Fix == "" && e.Choice == "" && e.TaskHint == "" && e.Pitfall == "" && len(e.Steps) == 0 {
+		return false
 	}
-	if text == "" {
-		switch {
-		case e.Fix != "":
-			text = e.Fix
-		case e.Choice != "":
-			text = e.Choice
-		case e.TaskHint != "":
-			text = e.TaskHint
-		case len(e.Steps) > 0:
-			text = e.Steps[0]
-		default:
-			return "", false
-		}
-	}
-	return text, true
-}
-
-func lookupEntityNamesFold(entityNames map[string][]string, raw string) []string {
-	if len(entityNames) == 0 || raw == "" {
-		return nil
-	}
-	if names, ok := entityNames[raw]; ok {
-		return names
-	}
-	key := strings.ToLower(strings.TrimSpace(raw))
-	if key == raw {
-		return nil
-	}
-	return entityNames[key]
-}
-
-func entryMatchesAnchorTerm(e *entry.Entry, entityNames map[string][]string, tokLower string) bool {
-	if e.TaskHint != "" && memsrc.ContainsQueryTokenFold(e.TaskHint, tokLower) {
-		return true
-	}
-	if e.Object != "" && memsrc.ContainsQueryTokenFold(e.Object, tokLower) {
-		return true
-	}
-	if e.Person != "" {
-		if memsrc.ContainsQueryTokenFold(e.Person, tokLower) {
-			return true
-		}
-		for _, alias := range lookupEntityNamesFold(entityNames, e.Person) {
-			if memsrc.ContainsQueryTokenFold(alias, tokLower) {
-				return true
-			}
-		}
-	}
-	for i := range e.Scopes {
-		name := e.Scopes[i].Name
-		if name == "" {
-			continue
-		}
-		if memsrc.ContainsQueryTokenFold(name, tokLower) {
-			return true
-		}
-		for _, alias := range lookupEntityNamesFold(entityNames, name) {
-			if memsrc.ContainsQueryTokenFold(alias, tokLower) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func entryMatchesBodyTerm(e *entry.Entry, text, tokLower string) bool {
-	if memsrc.ContainsQueryTokenFold(text, tokLower) {
-		return true
-	}
-	if e.Situation != "" && memsrc.ContainsQueryTokenFold(e.Situation, tokLower) {
-		return true
-	}
-	if e.Choice != "" && memsrc.ContainsQueryTokenFold(e.Choice, tokLower) {
-		return true
-	}
-	if e.Fix != "" && memsrc.ContainsQueryTokenFold(e.Fix, tokLower) {
-		return true
-	}
-	for _, st := range e.Steps {
-		if st != "" && memsrc.ContainsQueryTokenFold(st, tokLower) {
-			return true
-		}
-	}
-	for _, ap := range e.AntiPatterns {
-		if ap != "" && memsrc.ContainsQueryTokenFold(ap, tokLower) {
-			return true
-		}
-	}
-	return false
-}
-
-func entryMatchesAnyTerm(e *entry.Entry, text string, entityNames map[string][]string, tokLower string) bool {
-	return entryMatchesBodyTerm(e, text, tokLower) || entryMatchesAnchorTerm(e, entityNames, tokLower)
+	cls := classifyEntryPrivacy(st, e, entityNames, excluded)
+	return cls != memsrc.RecallPrivacyBlock && (cls != memsrc.RecallPrivacyOwnerPrivate || allowLife)
 }

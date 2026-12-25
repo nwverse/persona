@@ -503,10 +503,6 @@ func (d w122Deps) ExecutionFingerprint(launcher string, e modelswitch.Execution)
 	return d.n.executionFingerprint(launcher, modelExecution{Execution: e})
 }
 
-func (d w122Deps) OriginToolPolicy(origin string) string {
-	return assistantOriginToolPolicy(origin)
-}
-
 func (d w122Deps) LocalSessionProc(id string) nodeassistant.Proc {
 	p := d.n.localSessionProc(id)
 	if p == nil {

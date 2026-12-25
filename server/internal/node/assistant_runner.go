@@ -631,6 +631,7 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 		busy: rec.Busy, finalMessage: rec.FinalMessage, context: rec.Context, tasks: slices.Clone(rec.Tasks), tasksObserved: rec.TasksObserved,
 		claudeVersion: rec.ClaudeVersion, replyModel: rec.ReplyModel, initSeen: rec.InitSeen, lifecycle: rec.Lifecycle,
 		pidStart: meta.ChildStartTime}
+	p.runnerAdopted.Store(true) // reattached to a CLI the previous Node generation started (#41396)
 	if p.born.IsZero() {
 		p.born = time.Now()
 	}

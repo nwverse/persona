@@ -23,6 +23,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
@@ -31,9 +37,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import persona.core.contracts.GroupKeys
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.Question
+import persona.core.contracts.Session
+import persona.core.contracts.SessionKey
 import persona.core.contracts.SettingsApprovalDiff
 import persona.core.designsystem.JButton
 import persona.core.designsystem.JButtonKind
@@ -56,7 +65,64 @@ import persona.core.domain.answer.normalizedPreview
 import persona.core.domain.answer.parseReadOnlyQuestions
 import persona.core.domain.answer.permissionSummary
 import persona.core.domain.answer.requestCommand
+import persona.core.domain.sort.canInterrupt
 import java.time.Instant
+
+/**
+ * Resolves the exact session a read-only card's Stop button interrupts ([Interaction.sessionKey]) and gates
+ * Stop on that session's own [Session.canInterrupt] and reachability (#41762).
+ *
+ * Returns null (hiding Stop) whenever the card is not `terminal_only`, the page is read-only or offline,
+ * the requesting session cannot be resolved by exact [Interaction.sessionKey], that session cannot be
+ * interrupted, or its owning manager is offline. Never falls back to [chatSession] for a child task or
+ * folded side-session request.
+ */
+internal fun cardStopSession(
+    request: Interaction,
+    chatSession: Session?,
+    sessionList: List<Session>,
+    childSessions: Map<SessionKey, Session> = emptyMap(),
+    sideSessions: List<Session> = emptyList(),
+    taskAgentSessions: Map<SessionKey, Session> = emptyMap(),
+    lookupSessions: List<Session> = emptyList(),
+    chatKey: SessionKey? = chatSession?.key,
+    readOnly: Boolean = false,
+    online: Boolean = true,
+    managerOffline: (Session) -> Boolean = { false },
+): Session? {
+    if (!request.isTerminalOnly || readOnly || !online) return null
+    val targetKey = request.sessionKey
+    if (targetKey.machineId.isBlank() || targetKey.sessionId.isBlank()) return null
+    val target = chatSession?.takeIf { it.key == targetKey }
+        ?: sessionList.firstOrNull { it.key == targetKey }
+        ?: childSessions[targetKey]
+        ?: sideSessions.firstOrNull { it.key == targetKey }
+        ?: lookupSessions.firstOrNull { it.key == targetKey }
+        ?: taskAgentSessions[GroupKeys.rawKey(targetKey)]
+            ?.takeIf {
+                chatKey == null || GroupKeys.namespaceOf(targetKey.machineId) == GroupKeys.namespaceOf(chatKey.machineId)
+            }
+            ?.let { if (it.machineId == targetKey.machineId) it else it.copy(machineId = targetKey.machineId) }
+        ?: return null
+    if (!target.canInterrupt || managerOffline(target)) return null
+    return target
+}
+
+/** Soft bottom fade for a scrollable read-only card body when more content remains below (#41220). */
+internal fun Modifier.cardToReadScrollFade(enabled: Boolean, ink: Color): Modifier = if (!enabled) this else this
+    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .drawWithContent {
+        drawContent()
+        val fadeStart = (size.height - Tokens.Space.xl.toPx()).coerceAtLeast(0f)
+        drawRect(
+            Brush.verticalGradient(
+                listOf(ink, Tokens.Android.RichText.transparent),
+                startY = fadeStart,
+                endY = size.height,
+            ),
+            blendMode = BlendMode.DstIn,
+        )
+    }
 
 /** Localized guidance saying where a `terminal_only` / `answer_in` card must be answered (#41220). */
 fun cardToReadMessage(res: Resources, interaction: Interaction): String =
@@ -268,7 +334,9 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
 @Composable
 internal fun CardToReadQuestionsBody(interaction: Interaction, full: Boolean) {
     val palette = PersonaTheme.palette
-    val blocks = remember(interaction.questions) { parseReadOnlyQuestions(interaction.questions) }
+    val blocks = remember(interaction.terminalOnly, interaction.answerIn, interaction.questions) {
+        parseReadOnlyQuestions(interaction)
+    }
     val recommendedTag = stringResource(persona.core.designsystem.R.string.designsystem_decision_recommended)
 
     SelectableOnItsOwn {

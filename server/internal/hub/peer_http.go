@@ -248,7 +248,7 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		h.serveTunnelOpen(w, r, compat.Header(r.Header, hdrPeerFrom))
+		h.peerComponent().ServeTunnelOpen(w, r, compat.Header(r.Header, hdrPeerFrom))
 		return
 	}
 	fs, ok := parseForwardedSource(compat.Header(r.Header, hdrPeerSource))
@@ -308,7 +308,7 @@ func parseForwardedSource(v string) (forwardedSource, bool) {
 
 // meshForwardTo passes the request on toward hub `to`; false (nothing written) when there is no way there.
 func (h *Hub) meshForwardTo(w http.ResponseWriter, r *http.Request, to string) bool {
-	l := h.nextLink(to)
+	l := h.peerComponent().NextLink(to)
 	if l == nil || l.Proxy == nil {
 		return false
 	}
@@ -700,7 +700,7 @@ func (h *Hub) meshSummary() map[string]any {
 	if g.Center != self {
 		role = "member"
 	}
-	center := map[string]any{"hub_id": g.Center, "name": h.hubNameOf(g.Center), "online": g.Center == self || h.meshView().reachable(g.Center)}
+	center := map[string]any{"hub_id": g.Center, "name": h.hubNameOf(g.Center), "online": g.Center == self || h.topologyView().Reachable(g.Center)}
 	hubs := []meshHubItem{}
 	for _, mh := range h.meshHubs() {
 		it := meshHubItem{HubID: mh.HubID, Name: mh.Name, Role: "member", Online: mh.Online, Self: mh.Self}
@@ -716,7 +716,7 @@ func (h *Hub) meshSummary() map[string]any {
 // inGroup: hub is paired with this one, or can be reached (through another hub of the group).
 func (h *Hub) inGroup(hub string) bool {
 	_, ok := h.pairedWith(hub)
-	return ok || h.meshView().reachable(hub)
+	return ok || h.topologyView().Reachable(hub)
 }
 
 // peerCLIRoutes serve the peers API to `personad hub pair --peer` and `personad hub peer …` on the hub's machine, under

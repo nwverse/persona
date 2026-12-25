@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryrpc"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -145,7 +146,7 @@ func TestMemoryTensionBriefUnknownMethodCachedPerProcessGeneration(t *testing.T)
 		t.Fatalf("first call count = %d, want 1", len(calls))
 	}
 	probe := calls[0].params.(wire.MemoryTensionBriefParams)
-	if probe.SessionID != "" || len(probe.Projects) != 0 || probe.CurrentFork != memoryBriefProbeFork || probe.Contribution != "contribution-a" {
+	if probe.SessionID != "" || len(probe.Projects) != 0 || probe.CurrentFork != memoryrpc.BriefProbeFork || probe.Contribution != "contribution-a" {
 		t.Fatalf("probe carried request data: %+v", probe)
 	}
 
@@ -169,7 +170,7 @@ func TestMemoryTensionBriefProbeConfirmsThenSendsActualRequest(t *testing.T) {
 	f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", "")})
 	caller := f.caller("provider-a")
 	caller.handle = func(_ context.Context, _ string, params any) (json.RawMessage, error) {
-		if p := params.(wire.MemoryTensionBriefParams); p.CurrentFork == memoryBriefProbeFork {
+		if p := params.(wire.MemoryTensionBriefParams); p.CurrentFork == memoryrpc.BriefProbeFork {
 			return briefResult("off"), nil
 		}
 		return briefResult("shadow"), nil
@@ -218,55 +219,57 @@ func TestMemoryMethodTimeoutIsIndependent(t *testing.T) {
 	}
 }
 
-func TestMemoryTensionBriefResponseValidationAndModeCompatibility(t *testing.T) {
-	cases := []struct {
-		name    string
-		raw     string
-		max     int
-		wantErr error
-		mode    string
-	}{
-		{name: "off", raw: `{"mode":"off","analogies":[]}`, mode: "off"},
-		{name: "unknown mode", raw: `{"mode":"future-mode","analogies":[]}`, mode: "future-mode"},
-		{name: "missing analogies", raw: `{"mode":"off"}`, wantErr: ErrMemoryResponseInvalid},
-		{name: "null analogies", raw: `{"mode":"off","analogies":null}`, wantErr: ErrMemoryResponseInvalid},
-		{name: "malformed", raw: `{"mode":`, wantErr: ErrMemoryResponseInvalid},
-		{name: "trailing value", raw: `{"analogies":[]} {}`, wantErr: ErrMemoryResponseInvalid},
-		{name: "not object", raw: `[]`, wantErr: ErrMemoryResponseInvalid},
-		{name: "too many refs", raw: `{"analogies":[{"source_refs":["a","b","c","d"]}]}`, wantErr: ErrMemoryResponseInvalid},
-		{name: "ref too many bytes", raw: `{"analogies":[{"source_refs":["` + strings.Repeat("x", 129) + `"]}]}`, wantErr: ErrMemoryResponseInvalid},
-		{name: "three refs at byte limit", raw: `{"mode":"off","analogies":[{"source_refs":["` + strings.Repeat("x", 128) + `","b","c"]}]}`, mode: "off"},
-		{name: "over final max bytes", raw: `{"mode":"off","analogies":[],"warnings":["` + strings.Repeat("x", 1600) + `"]}`, wantErr: ErrMemoryResponseTooLarge},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			max := tc.max
-			if max == 0 {
-				max = memoryBriefDefaultMaxBytes
+func TestMemoryRecallTransport(t *testing.T) {
+	t.Run("undeclared legacy provider returns undeclared without RPC", func(t *testing.T) {
+		f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", "")})
+		caller := f.caller("provider-a")
+		_, err := f.manager.MemoryRecall(t.Context(), "", wire.MemoryRecallParams{Trigger: wire.MemoryRecallTriggerTurnOpen, TaskType: "open_deliberation"})
+		if !errors.Is(err, ErrMemoryMethodUndeclared) {
+			t.Fatalf("got %v, want method_undeclared", err)
+		}
+		if len(caller.snapshot()) != 0 {
+			t.Fatalf("undeclared provider received %d calls", len(caller.snapshot()))
+		}
+	})
+	t.Run("declared provider forwards task_type and caches unknown per generation", func(t *testing.T) {
+		f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"recall"`)})
+		caller := f.caller("provider-a")
+		caller.handle = func(_ context.Context, _ string, params any) (json.RawMessage, error) {
+			p := params.(wire.MemoryRecallParams)
+			if p.Contribution != "contribution-a" || p.TaskType != "cross_party_coord" || p.IsOwnerPrivateSpace {
+				t.Fatalf("unexpected params: %+v", p)
 			}
-			result, err := parseMemoryTensionBrief(json.RawMessage(tc.raw), max)
-			if tc.wantErr != nil {
-				if !errors.Is(err, tc.wantErr) {
-					t.Fatalf("got %v, want %v", err, tc.wantErr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if result.Mode != tc.mode {
-				t.Fatalf("mode = %q, want %q", result.Mode, tc.mode)
-			}
-		})
-	}
-}
-
-func TestMemoryMethodRawResponseCap(t *testing.T) {
-	raw := json.RawMessage(`{"analogies":[],"warnings":["` + strings.Repeat("x", memoryMethodMaxResponseByte) + `"]}`)
-	_, err := parseMemoryTensionBrief(raw, memoryBriefMaxMaxBytes)
-	if !errors.Is(err, ErrMemoryResponseTooLarge) {
-		t.Fatalf("got %v, want response_too_large", err)
-	}
+			return json.RawMessage(`{"items":[{"id":"r-1","text":"Align owners first.","status":"active","kind":"workflow_card"}],"total_bytes":24}`), nil
+		}
+		got, err := f.manager.MemoryRecall(t.Context(), "", wire.MemoryRecallParams{Trigger: wire.MemoryRecallTriggerTurnOpen, TaskType: "cross_party_coord"})
+		if err != nil || len(got.Items) != 1 {
+			t.Fatalf("got %+v, %v", got, err)
+		}
+		caller.handle = func(context.Context, string, any) (json.RawMessage, error) {
+			return nil, &rpc.Error{Code: buswire.CodeUnknownMethod, Message: "unknown method"}
+		}
+		if _, err := f.manager.MemoryRecall(t.Context(), "", wire.MemoryRecallParams{Trigger: wire.MemoryRecallTriggerPhaseShift}); !errors.Is(err, ErrMemoryMethodUnknown) {
+			t.Fatalf("got %v, want unknown_method", err)
+		}
+		if _, err := f.manager.MemoryRecall(t.Context(), "", wire.MemoryRecallParams{Trigger: wire.MemoryRecallTriggerPhaseShift}); !errors.Is(err, ErrMemoryMethodUnknown) {
+			t.Fatalf("cached unknown: got %v", err)
+		}
+		if len(caller.snapshot()) != 2 {
+			t.Fatalf("negative cache failed: %d calls", len(caller.snapshot()))
+		}
+	})
+	t.Run("timeout is strictly bounded", func(t *testing.T) {
+		f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"recall"`)})
+		caller := f.caller("provider-a")
+		caller.handle = func(ctx context.Context, _ string, _ any) (json.RawMessage, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		_, err := f.manager.MemoryRecall(t.Context(), "", wire.MemoryRecallParams{Trigger: wire.MemoryRecallTriggerToolError, BudgetMs: 20})
+		if err == nil || !strings.Contains(err.Error(), "timeout") {
+			t.Fatalf("got %v, want timeout", err)
+		}
+	})
 }
 
 func TestMemoryLedgerFeedbackUndeclaredNeverSendsEvents(t *testing.T) {
@@ -489,7 +492,7 @@ func TestMemoryTensionBriefRuntimeReplacementAndRollbackProbe(t *testing.T) {
 
 	runtimeB := f.replaceRuntime("provider-a")
 	caller.handle = func(_ context.Context, _ string, params any) (json.RawMessage, error) {
-		if params.(wire.MemoryTensionBriefParams).CurrentFork == memoryBriefProbeFork {
+		if params.(wire.MemoryTensionBriefParams).CurrentFork == memoryrpc.BriefProbeFork {
 			return briefResult("off"), nil
 		}
 		return briefResult("shadow"), nil
@@ -501,7 +504,7 @@ func TestMemoryTensionBriefRuntimeReplacementAndRollbackProbe(t *testing.T) {
 	if len(calls) != 3 {
 		t.Fatalf("calls after replacement = %d, want probe and actual", len(calls))
 	}
-	if p := calls[1].params.(wire.MemoryTensionBriefParams); p.CurrentFork != memoryBriefProbeFork {
+	if p := calls[1].params.(wire.MemoryTensionBriefParams); p.CurrentFork != memoryrpc.BriefProbeFork {
 		t.Fatalf("replacement runtime first call was not a clean probe: %+v", p)
 	}
 
@@ -516,7 +519,7 @@ func TestMemoryTensionBriefRuntimeReplacementAndRollbackProbe(t *testing.T) {
 	if len(calls) != 4 {
 		t.Fatalf("rollback runtime calls = %d, want a fresh probe", len(calls))
 	}
-	if p := calls[3].params.(wire.MemoryTensionBriefParams); p.CurrentFork != memoryBriefProbeFork {
+	if p := calls[3].params.(wire.MemoryTensionBriefParams); p.CurrentFork != memoryrpc.BriefProbeFork {
 		t.Fatalf("rollback bypassed the clean probe: %+v", p)
 	}
 	_ = runtimeA
@@ -564,7 +567,7 @@ func TestMemoryTensionBriefProbeAndActualShareDeadline(t *testing.T) {
 }
 
 func TestMemoryMethodRawResponseCapThroughRPC(t *testing.T) {
-	oversized := json.RawMessage(`{"analogies":[],"warnings":["` + strings.Repeat("x", memoryMethodMaxResponseByte) + `"]}`)
+	oversized := json.RawMessage(`{"analogies":[],"warnings":["` + strings.Repeat("x", memoryrpc.MaxResponseBytes) + `"]}`)
 	t.Run("brief", func(t *testing.T) {
 		f := newMemoryMethodFixture(t, map[string]string{"provider-a": memorySourceManifest("provider-a", `"tension_brief"`)})
 		caller := f.caller("provider-a")

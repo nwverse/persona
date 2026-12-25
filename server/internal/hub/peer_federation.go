@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"maps"
-	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -27,7 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// Type aliases keep every root production and white-box call site compiling
+// Type aliases keep root production and white-box call sites compiling
 // against the federation concrete types. The federation definitions stay
 // unexported; these aliases introduce no app-exported-record.
 type (
@@ -35,20 +34,13 @@ type (
 	discoveredHub   = federation.DiscoveredHub
 	meshHubItem     = federation.MeshHubItem
 	peerLink        = federation.Link
-	peerDialer      = federation.Dialer
-	peerDialState   = federation.DialState
 	linkTunnelState = federation.TunnelState
-	tunnelConn      = federation.TunnelConn
 	peerHello       = federation.Hello
 	peerStreamOpen  = federation.StreamOpen
 	peerInfo        = federation.Info
-	peerCode        = federation.Code
-	parsedPeerCode  = federation.ParsedCode
 	meshRelayReq    = federation.RelayReq
-	peerHTTPError   = federation.HTTPError
-	peerTransport   = federation.Transport
-	peerBackoff     = federation.Backoff
 	peerOut         = federation.OutRecord
+	topologyViewHub = federation.ViewHub
 )
 
 // Wire/behavior constants and sentinels. Values are the same singletons the
@@ -57,13 +49,11 @@ const (
 	rolePeer     = federation.RolePeer
 	rolePeerPair = federation.RolePeerPair
 
-	peerPath       = federation.PeerPath
-	peerPairPath   = federation.PeerPairPath
-	peerQueueLimit = federation.PeerQueueLimit
+	peerPath     = federation.PeerPath
+	peerPairPath = federation.PeerPairPath
 
 	peerCloseDuplicate = federation.PeerCloseDuplicate
 	peerCloseUnpaired  = federation.PeerCloseUnpaired
-	peerCloseSlow      = federation.PeerCloseSlow
 
 	peerMethodHello  = federation.PeerMethodHello
 	peerMethodUnpair = federation.PeerMethodUnpair
@@ -72,32 +62,22 @@ const (
 )
 
 var (
-	errLinkStopping   = federation.ErrLinkStopping
 	errLinkUnpaired   = federation.ErrLinkUnpaired
 	errDuplicateLink  = federation.ErrDuplicateLink
 	errHubUnreachable = federation.ErrHubUnreachable
 	errNoTLS          = federation.ErrNoTLS
-	errPeerPin        = federation.ErrPeerPin
-
-	peerHelloMethod  = federation.PeerHelloMethod
-	peerUnpairMethod = federation.PeerUnpairMethod
-	peerStreamMethod = federation.PeerStreamMethod
-	peerRelayMethod  = federation.PeerRelayMethod
 )
 
-// Function aliases for the pure cores root tests/helpers call.
+// Function aliases for the pure cores root tests call.
 var (
 	rankEndpoints       = federation.RankEndpoints
 	samePairing         = federation.SamePairing
-	endpointKindOf      = federation.EndpointKindOf
-	parsePeerCode       = federation.ParsePeerCode
 	peerWSURL           = federation.PeerWSURL
-	peerCredName        = federation.PeerCredName
-	linkTunnelHost      = federation.LinkTunnelHost
 	linkTunnelAuthority = federation.LinkTunnelAuthority
-	isLinkTunnelRequest = federation.IsLinkTunnelRequest
-	joinTunnel          = federation.JoinTunnel
-	relayCall           = federation.RelayCall
+	newTopologyView     = federation.NewTopologyView
+	computeView         = federation.ComputeView
+	recordLists         = federation.RecordLists
+	newlyReachable      = federation.NewlyReachable
 )
 
 // federationPort adapts *Hub to federation.Host. The embedded *Hub promotes the
@@ -175,7 +155,7 @@ func (p federationPort) ApplyDRPeerHello(l *federation.Link) error {
 	return p.Hub.applyDRPeerHello(l)
 }
 
-func (p federationPort) View() federation.View                    { return p.Hub.mesh.view.Load() }
+func (p federationPort) View() *federation.TopologyView           { return p.Hub.mesh.view.Load() }
 func (p federationPort) IndexPeerMachines(idx *peercount.Index)   { p.Hub.indexPeerMachines(idx) }
 func (p federationPort) RouteMachines() []federation.RouteMachine { return p.Hub.routeMachines() }
 func (p federationPort) BuildRecord() *federation.Record          { return p.Hub.buildRecord() }
@@ -270,7 +250,6 @@ const peerCodeLife = federation.PeerCodeLife
 const (
 	maxLinkTunnelsPerMember = federation.MaxLinkTunnelsPerMember
 	maxLinkTunnelsPerIP     = federation.MaxLinkTunnelsPerIP
-	maxLinkTunnelsTotal     = federation.MaxLinkTunnelsTotal
 )
 
 func (p federationPort) StopHandoverRetry() {
@@ -285,13 +264,9 @@ func (p federationPort) WithPublicProxy(ctx context.Context) context.Context {
 	return context.WithValue(ctx, publicProxyKey{}, true)
 }
 
-// Thin root facades for the converged peer core. Each delegates to the lazily
-// constructed federation Peer; signatures stay identical so production and
-// white-box call sites compile unchanged.
+// Thin root facades for the converged peer core, retained for root white-box
+// tests and shared root-gateway call sites.
 
-func (h *Hub) meshCall(ctx context.Context, to, method string, params any, out any) error {
-	return h.peerComponent().MeshCall(ctx, to, method, params, out)
-}
 func (h *Hub) meshRelay(ctx context.Context, from *peerLink, req meshRelayReq) (any, error) {
 	return h.peerComponent().MeshRelay(ctx, from, req)
 }
@@ -299,44 +274,25 @@ func (h *Hub) meshLocalCall(ctx context.Context, from, method string, params []b
 	return h.peerComponent().MeshLocalCall(ctx, from, method, params)
 }
 func (h *Hub) recordOf(id string) *hubRecord { return h.peerComponent().RecordOf(id) }
-func (h *Hub) sendRevocations(to []string)   { h.peerComponent().SendRevocations(to) }
 func (h *Hub) linkTunnelURL() string         { return h.peerComponent().LinkTunnelURL() }
 
-func (h *Hub) startDialer(hubID string) { h.peerComponent().StartDialer(hubID) }
-func (h *Hub) confirmPeer(ctx context.Context, hubID string) {
-	h.peerComponent().ConfirmPeer(ctx, hubID)
-}
 func (h *Hub) startPairedDialer(p db.Peer) { h.peerComponent().StartPairedDialer(p) }
 func (h *Hub) stopDialer(hubID string)     { h.peerComponent().StopDialer(hubID) }
 func (h *Hub) storedPeer(ctx context.Context, id string) (db.Peer, bool, error) {
 	return h.peerComponent().StoredPeer(ctx, id)
 }
 
-func (h *Hub) servePeer(w http.ResponseWriter, r *http.Request) {
-	h.peerComponent().ServePeer(w, r)
-}
 func (h *Hub) servePeerPair(w http.ResponseWriter, r *http.Request) {
 	h.peerComponent().ServePeerPair(w, r)
 }
 func (h *Hub) joinPeer(ctx context.Context, raw string) (*db.Peer, error) {
 	return h.peerComponent().JoinPeer(ctx, raw)
 }
-func (h *Hub) newPeerCode(ctx context.Context) (*peerCode, error) {
+func (h *Hub) newPeerCode(ctx context.Context) (*federation.Code, error) {
 	return h.peerComponent().NewPeerCode(ctx)
 }
 func (h *Hub) unpairPeer(ctx context.Context, hubID string, tell bool) (bool, error) {
 	return h.peerComponent().UnpairPeer(ctx, hubID, tell)
-}
-func (h *Hub) peerUnpaired(hubID string) { h.peerComponent().PeerUnpaired(hubID) }
-func (h *Hub) peerForCredential(id string) string {
-	return h.peerComponent().PeerForCredential(id)
-}
-func (h *Hub) peerPairPrincipal(ctx context.Context, tok string) (principal, bool) {
-	p, ok := h.peerComponent().PeerPairPrincipal(ctx, tok)
-	if !ok {
-		return principal{}, false
-	}
-	return principal{ID: p.ID, Name: p.Name, Role: p.Role, Kind: p.Kind, PairHash: p.PairHash, Machine: p.Machine}, true
 }
 func (h *Hub) pairedWith(hubID string) (db.Peer, bool) { return h.peerComponent().PairedWith(hubID) }
 
@@ -346,31 +302,19 @@ func (h *Hub) runPeerLink(parent context.Context, conn *websocket.Conn, hubID, d
 func (h *Hub) registerLink(l *peerLink) error    { return h.peerComponent().RegisterLink(l) }
 func (h *Hub) unregisterLink(l *peerLink)        { h.peerComponent().UnregisterLink(l) }
 func (h *Hub) peerLinkTo(hubID string) *peerLink { return h.peerComponent().PeerLinkTo(hubID) }
-func (h *Hub) nextLink(hubID string) *peerLink   { return h.peerComponent().NextLink(hubID) }
 func (h *Hub) activePeer(l *peerLink) bool       { return h.peerComponent().ActivePeer(l) }
-func (h *Hub) activePeerLocked(l *peerLink) bool { return h.peerComponent().ActivePeerLocked(l) }
-func (h *Hub) peerCredentialLocked(id, credential string) bool {
-	return h.peerComponent().PeerCredentialLocked(id, credential)
-}
 func (h *Hub) unpairFromLink(l *peerLink) (func(), error) {
 	return h.peerComponent().UnpairFromLink(l)
 }
-func (h *Hub) receivePeerRecord(l *peerLink, raw []byte) {
-	h.peerComponent().ReceivePeerRecord(l, raw)
-}
 
 func (h *Hub) stopPeerLinks() { h.peerComponent().StopPeerLinks() }
-func (h *Hub) closePeerLinksOf(tokenID string) int {
-	return h.peerComponent().ClosePeerLinksOf(tokenID)
-}
 func (h *Hub) dropPeerGeneration(ctx context.Context, expected db.Peer) (bool, error) {
 	return h.peerComponent().DropPeerGeneration(ctx, expected)
 }
 func (h *Hub) savePeer(ctx context.Context, p db.Peer, group meshGroup) error {
 	return h.peerComponent().SavePeer(ctx, p, federation.Group{Center: group.Center, Term: group.Term})
 }
-func (h *Hub) peerSaved(p db.Peer)   { h.peerComponent().PeerSaved(p) }
-func (h *Hub) publishPeer(p db.Peer) { h.peerComponent().PublishPeer(p) }
+func (h *Hub) peerSaved(p db.Peer) { h.peerComponent().PeerSaved(p) }
 
 func (h *Hub) peerClient(fp string) *http.Client { return h.peerComponent().PeerClient(fp) }
 func (h *Hub) dialPeer(ctx context.Context, fp, token string, eps []string) (*websocket.Conn, string, error) {
@@ -378,64 +322,17 @@ func (h *Hub) dialPeer(ctx context.Context, fp, token string, eps []string) (*we
 }
 func (h *Hub) peerEndpoints(hubID string) []string { return h.peerComponent().PeerEndpoints(hubID) }
 
-func (h *Hub) startLinkTunnelServer(ctx context.Context) {
-	h.peerComponent().StartLinkTunnelServer(ctx)
-}
-func (h *Hub) closeLinkTunnelListener() { h.peerComponent().CloseLinkTunnelListener() }
-func (h *Hub) shutdownLinkTunnel(ctx context.Context) {
-	h.peerComponent().ShutdownLinkTunnel(ctx)
-}
-func (h *Hub) linkTunnelHandler() http.Handler { return h.peerComponent().LinkTunnelHandler() }
-func (h *Hub) matchPrimaryTunnelTarget(r *http.Request) (string, bool) {
-	return h.peerComponent().MatchPrimaryTunnelTarget(r)
-}
-func (h *Hub) acquirePrimaryTunnelSlot(member string) (func(), bool) {
-	return h.peerComponent().AcquirePrimaryTunnelSlot(member)
-}
 func (h *Hub) acquireEntryTunnelSlot(sourceKey string) (func(), int, bool) {
 	return h.peerComponent().AcquireEntryTunnelSlot(sourceKey)
 }
 func (h *Hub) openLinkTunnel(ctx context.Context, center string, clientIP netip.Addr) (*nodePipe, int, error) {
 	return h.peerComponent().OpenLinkTunnel(ctx, center, clientIP)
 }
-func (h *Hub) serveTunnelOpen(w http.ResponseWriter, r *http.Request, from string) {
-	h.peerComponent().ServeTunnelOpen(w, r, from)
-}
-func (h *Hub) serveLinkTunnelConnect(w http.ResponseWriter, r *http.Request) {
-	h.peerComponent().ServeLinkTunnelConnect(w, r)
-}
-func (h *Hub) linkTunnelDispatcher(next http.Handler) http.Handler {
-	return h.peerComponent().LinkTunnelDispatcher(next)
-}
 
 // AcceptPeerStream satisfies federation.Host via the root implementation in
 // peer_http.go.
 func (p federationPort) AcceptPeerStream(l *federation.Link, id string) error {
 	return p.Hub.acceptPeerStream(l, id)
-}
-
-func (h *Hub) hasMeshMembers() bool {
-	if !h.isCenter() {
-		return false
-	}
-	if h.peerComponent().HasPairedPeers() {
-		return true
-	}
-	self := h.hubID()
-	v := h.meshView()
-	if v == nil {
-		return false
-	}
-	for id, vh := range v.hubs {
-		if id != self && vh != nil && vh.rec != nil && vh.rec.Center == self {
-			return true
-		}
-	}
-	return false
-}
-
-func (h *Hub) setTunnelBaseHandler(handler http.Handler) {
-	h.tunnel.Handler.Store(&handler)
 }
 
 // revocationResendEvery keeps the mutable test override in the root while the
@@ -523,16 +420,12 @@ func (h *Hub) adoptGroup(center string, term int64, why string) bool {
 func (h *Hub) adoptPeerGroup(from *peerLink, proposal meshGroup, why string) bool {
 	return h.peerComponent().AdoptPeerGroup(from, proposal, why)
 }
-func (h *Hub) adoptPeerGroupInstance(from *peerLink, proposal meshGroup, proposalInstance, why string) bool {
-	return h.peerComponent().AdoptPeerGroupInstance(from, proposal, proposalInstance, why)
-}
 func (h *Hub) setGroup(center string, atLeast int64, why string) (meshGroup, error) {
 	return h.peerComponent().SetGroup(center, atLeast, why)
 }
 func (h *Hub) setCenter(ctx context.Context, target string, confirm bool) (meshGroup, error) {
 	return h.peerComponent().SetCenter(ctx, target, confirm)
 }
-func (h *Hub) leftGroup()  { h.peerComponent().LeftGroup() }
 func (h *Hub) retryGroup() { h.peerComponent().RetryGroup() }
 
 // Switch local responsibilities and redirect clients to the new center.
@@ -597,7 +490,7 @@ func (h *Hub) handOverCredentials() {
 	}
 	g, parent, running := h.peerComponent().HandoverTarget()
 	if !running || parent == nil || parent.Err() != nil || g.Center == "" ||
-		g.Center == h.hubID() || !h.mesh.view.Load().reachable(g.Center) {
+		g.Center == h.hubID() || !h.mesh.view.Load().Reachable(g.Center) {
 		return
 	}
 	ms := &h.mesh
@@ -618,7 +511,7 @@ func (h *Hub) handOverCredentials() {
 			var res struct {
 				Added int `json:"added"`
 			}
-			err = h.meshCall(ctx, g.Center, "creds.import", map[string]any{"tokens": list}, &res)
+			err = h.peerComponent().MeshCall(ctx, g.Center, "creds.import", map[string]any{"tokens": list}, &res)
 			if err == nil {
 				h.logf("mesh: handed %d device credentials to the center (%d new there)", len(list), res.Added)
 			}
@@ -757,7 +650,9 @@ func (h *Hub) discovered(e mdns.Entry) {
 		}
 		d.Addresses = append(d.Addresses, "https://"+net.JoinHostPort(a.Unmap().String(), strconv.Itoa(port)))
 	}
-	sort.Slice(d.Addresses, func(i, j int) bool { return endpointKindOf(d.Addresses[i]) < endpointKindOf(d.Addresses[j]) })
+	sort.Slice(d.Addresses, func(i, j int) bool {
+		return federation.EndpointKindOf(d.Addresses[i]) < federation.EndpointKindOf(d.Addresses[j])
+	})
 	meshPut(&ms.discovered, id, d)
 }
 
@@ -784,7 +679,9 @@ func (h *Hub) discoveredHubs() []discoveredHub {
 
 // peerRoutes are the mesh's routes on the API: the link and pairing between hubs.
 func (h *Hub) peerRoutes(api *http.ServeMux) {
-	api.HandleFunc("GET "+peerPath, h.servePeer)
+	api.HandleFunc("GET "+peerPath, func(w http.ResponseWriter, r *http.Request) {
+		h.peerComponent().ServePeer(w, r)
+	})
 	api.HandleFunc("POST "+peerPairPath, h.servePeerPair)
 }
 
@@ -797,198 +694,9 @@ type (
 	recMachine  = federation.RecMachine
 )
 
-func recordLists(r *hubRecord, hubID string) (recNeighbor, bool) {
-	for _, n := range r.Neighbors {
-		if n.HubID == hubID {
-			return n, true
-		}
-	}
-	return recNeighbor{}, false
-}
-
-type meshView struct {
-	self string
-	hubs map[string]*viewHub
-}
-
-type viewHub struct {
-	rec       *hubRecord
-	reachable bool
-	visit     int    // index in the route search queue
-	hops      int    // mesh links from here (0: this hub)
-	rtt       int    // ms over those links; -1 when a link's is unknown
-	next      string // the direct peer the way there starts with ("" for this hub)
-}
-
-func (v *meshView) online(id string) *viewHub {
-	if v != nil {
-		if hub := v.hubs[id]; hub != nil && hub.reachable {
-			return hub
-		}
-	}
-	return nil
-}
-
-func (v *meshView) reachable(id string) bool { return v.online(id) != nil }
-
-func (v *meshView) next(id string) string {
-	if hub := v.online(id); hub != nil && id != v.self {
-		return hub.next
-	}
-	return ""
-}
-
-func (v *meshView) rttTo(id string) int {
-	if hub := v.online(id); hub != nil {
-		return hub.rtt
-	}
-	return -1
-}
-
-// computeView works out from the records (self's own among them) how every hub can be reached.
-func computeView(own *hubRecord, recs map[string]*hubRecord) *meshView {
-	count := len(recs)
-	if recs[own.HubID] == nil {
-		count++
-	}
-	v := &meshView{self: own.HubID, hubs: make(map[string]*viewHub, count)}
-	hubs := make([]viewHub, 1, count)
-	hubs[0] = viewHub{rec: own, reachable: true}
-	root := &hubs[0]
-	v.hubs[v.self] = root
-	for id, r := range recs {
-		if id != v.self && r != nil {
-			hubs = append(hubs, viewHub{rec: r, hops: -1, rtt: -1})
-			v.hubs[id] = &hubs[len(hubs)-1]
-		}
-	}
-	v.routes(root)
-	return v
-}
-
-type meshPath struct {
-	rtt  int
-	next string
-}
-
-func (p meshPath) better(rtt int, next string) bool {
-	return p.rtt < rtt || p.rtt == rtt && p.next < next
-}
-
-// Search in hop order, retaining the cheapest prefix for unknown tails and the best measured prefix for known tails.
-func (v *meshView) routes(root *viewHub) {
-	type visit struct {
-		hub      *viewHub
-		cheapest meshPath
-	}
-	var small [8]visit
-	queue := small[:1]
-	if len(v.hubs) > len(small) {
-		queue = make([]visit, 1, len(v.hubs))
-	}
-	queue[0].hub = root
-	// On high-degree hubs, scanning the reverse edge for each neighbor is quadratic.
-	var indexed map[*viewHub]map[string]int
-	lookup := func(hub *viewHub, id string) (int, bool) {
-		if len(hub.rec.Neighbors) <= 8 {
-			n, found := recordLists(hub.rec, id)
-			return n.RTTMS, found
-		}
-		if indexed == nil {
-			indexed = make(map[*viewHub]map[string]int)
-		}
-		edges := indexed[hub]
-		if edges == nil {
-			edges = make(map[string]int, len(hub.rec.Neighbors))
-			for _, n := range slices.Backward(hub.rec.Neighbors) {
-				edges[n.HubID] = n.RTTMS // the first advertisement wins
-			}
-			indexed[hub] = edges
-		}
-		rtt, found := edges[id]
-		return rtt, found
-	}
-	for head := 0; head < len(queue); head++ {
-		cur, prefix := queue[head].hub, queue[head].cheapest
-		for _, edge := range cur.rec.Neighbors {
-			to := v.hubs[edge.HubID]
-			if to == nil || to.reachable && to.hops <= cur.hops {
-				continue
-			}
-			reverse, ok := lookup(to, cur.rec.HubID)
-			if !ok {
-				continue
-			}
-			forward, _ := lookup(cur, edge.HubID)
-			lo, hi := min(forward, reverse), max(forward, reverse)
-			weight := max(hi, 0) // one measurement suffices
-			if lo > 0 {
-				weight = lo + (hi-lo)/2
-			}
-			extend := func(rtt int, next string) meshPath {
-				if cur == root {
-					next = edge.HubID
-				}
-				return meshPath{min(rtt, math.MaxInt-weight) + weight, next}
-			}
-			path := extend(prefix.rtt, prefix.next)
-			if !to.reachable {
-				to.reachable, to.hops, to.visit = true, cur.hops+1, len(queue)
-				queue = append(queue, visit{to, path})
-			} else if old := queue[to.visit].cheapest; path.better(old.rtt, old.next) {
-				queue[to.visit].cheapest = path
-			}
-			if cur.rtt >= 0 && weight > 0 {
-				known := extend(cur.rtt, cur.next)
-				if to.rtt < 0 || known.better(to.rtt, to.next) {
-					to.rtt, to.next = known.rtt, known.next
-				}
-			}
-		}
-		if cur.rtt < 0 {
-			cur.next = prefix.next
-		}
-	}
-}
-
-func (v *meshView) onlineIDs(yield func(string) bool) {
-	if v != nil {
-		for id, hub := range v.hubs {
-			if hub.reachable && !yield(id) {
-				return
-			}
-		}
-	}
-}
-
-func (v *meshView) reachableIDs() []string { return slices.Sorted(v.onlineIDs) }
-
 func shortID(hubID string) string {
 	return hubID[:min(len(hubID), 6)]
 }
 
 // peer_node.go also formats the wire hop budget with this helper.
 func itoa(n int) string { return strconv.Itoa(n) }
-
-// Exported View boundary methods for the federation Host adapter.
-func (v *meshView) Available() bool { return v != nil }
-func (v *meshView) Name(id string) string {
-	if v != nil {
-		if vh := v.hubs[id]; vh != nil && vh.rec.Name != "" {
-			return vh.rec.Name
-		}
-	}
-	return ""
-}
-func (v *meshView) RouteHubs() []federation.RouteHub {
-	out := make([]federation.RouteHub, 0, len(v.hubs))
-	for id, vh := range v.hubs {
-		out = append(out, federation.RouteHub{
-			HubID: id, Name: vh.rec.Name, Reachable: vh.reachable, Hops: vh.hops, RTT: vh.rtt,
-			Next: vh.next, Self: id == v.self,
-		})
-	}
-	return out
-}
-func (v *meshView) Reachable(id string) bool { return v.reachable(id) }
-func (v *meshView) Next(id string) string    { return v.next(id) }

@@ -93,16 +93,17 @@ var errAssistantOriginBusy = errors.New("conversation origin changed while the p
 type assistantProc struct {
 	fixedEffort string // immutable launcher or settings override for this Claude process
 
-	cacheProxy assistantCacheProxy
-	runner     *runnerProcess
-	id         string
-	agent      string // "claude" (stream-json) or "codex" (app-server, assistant_codex.go)
-	cx         *codexConn
-	launcher   string
-	cwd        string
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	exited     chan struct{}
+	cacheProxy    assistantCacheProxy
+	runner        *runnerProcess
+	runnerAdopted atomic.Bool // hot takeover (keeper adoption / runner restore), not a fresh spawn (#41396)
+	id            string
+	agent         string // "claude" (stream-json) or "codex" (app-server, assistant_codex.go)
+	cx            *codexConn
+	launcher      string
+	cwd           string
+	cmd           *exec.Cmd
+	stdin         io.WriteCloser
+	exited        chan struct{}
 	// exitDone closes once the exit-watcher goroutine finishes post-exit notifications (recordAssistantExitError,
 	// emitDelta, notifySessions), after exited has already closed.
 	exitDone chan struct{}
@@ -2660,7 +2661,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 					if n.state != nil {
 						st, _ = n.state.get(p.id)
 					}
-					n.logf("assistant %s: request attribution %s", p.id[:8], runtimeextras.RequestAttributionFields(p.id, first, p.runner != nil, st.IsMain, st.IsLeader, identity.InSpace(p.cwd), background, p.agent, cmp.Or(p.pidStart, "unknown"), runtimeextras.CacheTotal(u.Input, u.CacheRead, u.CacheCreate), u.CacheRead, u.CacheCreate))
+					n.logf("assistant %s: request attribution %s", p.id[:8], runtimeextras.RequestAttributionFields(p.id, first, p.runnerAdopted.Load(), st.IsMain, st.IsLeader, identity.InSpace(p.cwd), background, p.agent, cmp.Or(p.pidStart, "unknown"), runtimeextras.CacheTotal(u.Input, u.CacheRead, u.CacheCreate), u.CacheRead, u.CacheCreate))
 				}
 				if resumed {
 					n.notifySessionsSoon()

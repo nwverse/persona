@@ -1,6 +1,7 @@
 #if os(iOS)
 import SwiftUI
 
+/// Host-owned offline daily health summary cache settings (#40946, relocated from HealthModule slot in #41753).
 struct HealthOfflineCacheSettings: View {
     @Environment(AppModel.self) private var model
     @State private var sync = HealthOfflineCacheSync.shared
@@ -24,24 +25,6 @@ struct HealthOfflineCacheSettings: View {
                     statusRow(devices: devices)
                         .font(Theme.Font.secondary)
                         .accessibilityIdentifier("health-offline-cache-status")
-                }
-
-                if sync.isEnabled(model: model) || !devices.isEmpty {
-                    Button(role: .destructive) {
-                        Task { await sync.clearCache(model: model) }
-                    } label: {
-                        HStack {
-                            Text(sync.clearing
-                                 ? String(localized: "Clearing cached summaries…")
-                                 : String(localized: "Clear cached summaries"))
-                            if sync.clearing {
-                                Spacer()
-                                ProgressView()
-                            }
-                        }
-                    }
-                    .disabled(sync.changing || sync.clearing || sync.scope(for: model) == nil)
-                    .accessibilityIdentifier("health-offline-cache-clear")
                 }
             } footer: {
                 Text("Off by default. When enabled on this iPhone, Persona caches up to 90 days of daily health summary metrics on your hub for 48 hours so your Health space can answer while your iPhone is unreachable. Turning this off clears all cached summaries immediately. Turning off Apple Health on this iPhone clears this device's cache.")

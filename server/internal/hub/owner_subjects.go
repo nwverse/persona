@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -241,7 +242,7 @@ func (h *Hub) ownerSubjectDeps() httpauth.OwnerSubjectDeps {
 		ShareHeaders: publicshare.ShareHeaders,
 		OnOwnerWithdrawn: func(id string) {
 			h.revoked(id)
-			h.sendRevocations(newlyReachable(nil, h.meshView()))
+			h.peerComponent().SendRevocations(federation.NewlyReachable(nil, h.topologyView()))
 		},
 	}
 }

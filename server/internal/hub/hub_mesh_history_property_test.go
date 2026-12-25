@@ -305,8 +305,8 @@ func TestMeshHistory(t *testing.T) {
 	t.Run("HUB-MESH-REVOCATION", func(t *testing.T) { // #1160 5af09ffd
 		rng := rand.New(rand.NewPCG(0x5b99ef0006734eb1, 1))
 		nodes := []*Hub{historyHub("a", newMeshStore()), historyHub("b", newMeshStore()), historyHub("c", newMeshStore())}
-		current := &meshView{self: "a", hubs: map[string]*viewHub{"a": {reachable: true}, "b": {reachable: true}}}
-		rejoined := &meshView{self: "a", hubs: map[string]*viewHub{"a": {reachable: true}, "b": {reachable: true}, "c": {reachable: true}}}
+		current := newTopologyView("a", map[string]*topologyViewHub{"a": {Reachable: true}, "b": {Reachable: true}})
+		rejoined := newTopologyView("a", map[string]*topologyViewHub{"a": {Reachable: true}, "b": {Reachable: true}, "c": {Reachable: true}})
 		if got := newlyReachable(current, rejoined); !reflect.DeepEqual(got, []string{"c"}) {
 			t.Fatalf("revocation catch-up targets %v", got)
 		}

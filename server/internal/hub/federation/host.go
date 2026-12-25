@@ -104,7 +104,7 @@ type Host interface {
 	MeshRebuild()
 	BeginMeshPersist(onDefer func()) (end func(), ok bool)
 	MaybeSyncCenterRevocations(from *Link, rec *Record)
-	View() View
+	View() *TopologyView
 	// IndexPeerMachines records this hub's current machines in the peer-count index for the admin peer list.
 	IndexPeerMachines(idx *peercount.Index)
 	// RouteMachines is the local-computer rows of the admin routing picture, with their reported paths.

@@ -1046,7 +1046,7 @@ func TestArtifactsMemberHubForwardingAndAdmin409(t *testing.T) {
 		return rw.Result(), nil
 	})
 	member.peerComponent().SetLink("center-hub", link)
-	member.mesh.view.Store(&meshView{self: "member-hub", hubs: map[string]*viewHub{"center-hub": {next: "center-hub", reachable: true}}})
+	member.mesh.view.Store(newTopologyView("member-hub", map[string]*topologyViewHub{"center-hub": {Next: "center-hub", Reachable: true}}))
 	memberHandler := member.routes()
 
 	// Member hub serves published site via mesh forward to center Hub.
