@@ -1,7 +1,7 @@
 // An HTML page an agent shows in an Orca chat (#41194), as the node serves it (spec/fixtures/orca-visual/served.html,
 // which the node's own test writes): in light and dark the page takes the app's colors, what its script draws too, and
-// every word on it can be read. A page that is gone says so under its title. Real Chromium: the page runs in the app's
-// own sandbox. ORCA_VISUAL_SHOTS=<dir> also writes the screenshots for review.
+// every word on it can be read. A page that can't be read says so under its title. Real Chromium: the page runs in the
+// app's own sandbox. ORCA_VISUAL_SHOTS=<dir> also writes the screenshots for review.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { AGENT_ID, AT, MACHINE, expect, test } from "./fixtures/mock-hub";
@@ -9,7 +9,7 @@ import { AGENT_ID, AT, MACHINE, expect, test } from "./fixtures/mock-hub";
 const served = readFileSync(join(import.meta.dirname, "../../../spec/fixtures/orca-visual/served.html"));
 const shots = process.env.ORCA_VISUAL_SHOTS;
 const items = `/sessions/${MACHINE.id}/${AGENT_ID}/items`;
-const page404 = `${items}/a1%231/visualization`;
+const pageOf = `${items}/a1%231/visualization`;
 
 const ITEMS = [
   { id: "u1#0", seq: 1, role: "user", kind: "text", text: "Which region is slow this week?", ts: AT },
@@ -17,16 +17,21 @@ const ITEMS = [
   { id: "a1#1", seq: 2, role: "assistant", kind: "visualization", visualization: { path: "latency-by-region.html", title: "Latency by region" }, ts: AT },
 ];
 
-const chat = (page?: Buffer) => ({ path }: { path: string }) => {
+// what the hub answers for a page that is gone, and while Orca is not running (server rpc-errors.orca_away_page)
+const REFUSALS = {
+  gone: { status: 404, body: { error: "Not found", code: "not_found" }, says: "This visualization couldn't be loaded" },
+  away: { status: 409, body: { error: "Orca isn’t running on that computer. Open Orca there to see this page.", code: "runtime_away", reason: "orca_away_page" }, says: "Open Orca there to see this page." },
+};
+
+const chat = (page: { status?: number; body: unknown; contentType?: string }) => ({ path }: { path: string }) => {
   if (path === items) return { body: { items: ITEMS, has_more: false } };
-  if (path === page404) return page ? { body: page, contentType: "text/html; charset=utf-8" } : { status: 404, body: { error: "not found", code: "not_found" } };
-  return undefined;
+  return path === pageOf ? page : undefined;
 };
 
 for (const theme of ["light", "dark"] as const) {
   for (const width of [1440, 390]) {
     test(`an Orca chat's page takes the app's colors, ${theme} at ${width}`, async ({ openApp }) => {
-      const page = await openApp({ path: `/s/${MACHINE.id}/${AGENT_ID}`, theme, viewport: { width, height: 1000 }, api: chat(served) });
+      const page = await openApp({ path: `/s/${MACHINE.id}/${AGENT_ID}`, theme, viewport: { width, height: 1000 }, api: chat({ body: served, contentType: "text/html; charset=utf-8" }) });
       const card = page.locator("[data-visualization]");
       await expect(card).toHaveAttribute("data-visualization-state", "running", { timeout: 15_000 });
       await expect(card).toContainText("Latency by region");
@@ -73,13 +78,16 @@ for (const theme of ["light", "dark"] as const) {
     });
   }
 
-  test(`a page that is gone keeps its title and offers Retry, ${theme}`, async ({ openApp, baseURL }) => {
-    test.info().annotations.push({ type: "expected-http-404", description: `${baseURL}/api/v1${page404}` });
-    const page = await openApp({ path: `/s/${MACHINE.id}/${AGENT_ID}`, theme, viewport: { width: 1440, height: 700 }, api: chat() });
-    const card = page.locator("[data-visualization]");
-    await expect(card).toHaveAttribute("data-visualization-state", "failed", { timeout: 15_000 });
-    await expect(card).toContainText("Latency by region");
-    await expect(card.getByRole("button", { name: "Retry" })).toBeVisible();
-    if (shots) await page.screenshot({ path: join(shots, `${theme}-gone.png`) });
-  });
+  for (const [why, { says, ...refusal }] of Object.entries(REFUSALS)) {
+    test(`a page that can't be read (${why}) keeps its title and offers Retry, ${theme}`, async ({ openApp, baseURL }) => {
+      test.info().annotations.push({ type: `expected-http-${refusal.status}`, description: `${baseURL}/api/v1${pageOf}` });
+      const page = await openApp({ path: `/s/${MACHINE.id}/${AGENT_ID}`, theme, viewport: { width: 1440, height: 700 }, api: chat(refusal) });
+      const card = page.locator("[data-visualization]");
+      await expect(card).toHaveAttribute("data-visualization-state", "failed", { timeout: 15_000 });
+      await expect(card).toContainText("Latency by region");
+      await expect(card).toContainText(says);
+      await expect(card.getByRole("button", { name: "Retry" })).toBeVisible();
+      if (shots) await page.screenshot({ path: join(shots, `${theme}-${why}.png`) });
+    });
+  }
 }

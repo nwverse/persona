@@ -168,7 +168,7 @@ describe("VisualizationCard", () => {
 
   it("says that Orca isn't running, when that is why the page can't be read", async () => {
     const words = "Orca isn’t running on that computer. Open Orca there to see this page.";
-    apiState.fail = new ApiError(503, words, { code: "runtime_away", reason: "orca_away_page", error: words });
+    apiState.fail = new ApiError(409, words, { code: "runtime_away", reason: "orca_away_page", error: words });
     await renderCard(item({ path: "latency-by-region.html", title: "Latency by region" }));
     await show();
     await flush();
