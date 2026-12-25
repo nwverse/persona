@@ -94,7 +94,6 @@ func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prom
 	return supervisequeue.RenderSuperviseDigest(level, list, leader, background, here.promptContextDedupOn(), fresh, to != here.Main && !leader, escalatedIn(list), askedIn(list), s.quietModeOn(ctx), int(askHoldFor.Minutes()), sigEscalated, sigLeaderStuck, sigOverdue, sigParkedDue, sigParkDecided, sigRecheck, sigUndecidable, sigOwnerCannot, sigCardlessWait, sigInbox)
 }
 
-// joinTurnReports delegates to supervisequeue.JoinTurnReports.
 func joinTurnReports(list []prompts.SuperviseEntry) []prompts.SuperviseEntry {
 	return supervisequeue.JoinTurnReports(list)
 }
