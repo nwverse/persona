@@ -634,14 +634,17 @@ final class AppModel {
     var computerActivities: [MachineRef: ComputerActivity] = [:]
     var openChat: SessionKey? {
         didSet {
-            if let k = openChat, k != oldValue { SDKOperations.chatSwitchBegan(k, kind: "agent") }
             // A side session lives in its parent's chat (#7944): a notification, a Needs You card or a link that names one
             // opens the parent with it shown (ChatView takes `sideLanding`).
+            var redirected = false
             if let k = openChat, !openingExactStar(k), let parent = sideFold.home[k] {
                 sideLanding = SideLanding(parent: parent, side: sideFold.chat[k] ?? k)
                 openChat = parent
+                redirected = true
             }
             if let oldValue, oldValue != openChat { releaseUnheldDetail(oldValue) }
+            // a switch counted once: the parent's own set counts a side session's (#40918)
+            if !redirected, let k = openChat, k != oldValue { SDKOperations.chatSwitchBegan(k, kind: "agent") }
             if openChat != nil { agentsNavigationRevision += 1 }
         }
     }

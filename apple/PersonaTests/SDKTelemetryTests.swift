@@ -289,6 +289,7 @@ struct SDKTelemetryTests {
                 "page": "agents", "input": "Plan the trip to Kyoto", "t.paint": 182.4, "title": "Plan the trip to Kyoto",
                 "session_id": "b2e4d6f8-0000-4000-8000-000000000001", "frames.total": 30, "frames.slow": 4, "thread.name": "main",
             ]]],
+            "extra": ["title": "Plan the trip to Kyoto", "page": "agents"],
             "spans": [["op": "push.land", "description": "Ann's message",
                        "data": ["source": "ws", "land": "todos", "main_ms": 12.0, "render_ms": 30.5, "changed.todos": true,
                                 "frames.total": 0, "path": "/Users/someone/x", "page": "/Users/someone/x"],
@@ -305,8 +306,22 @@ struct SDKTelemetryTests {
         let d = try #require(span["data"] as? [String: Any])
         #expect(d.keys.sorted() == ["changed.todos", "land", "main_ms", "page", "render_ms", "source"])
         #expect(d["page"] as? String == "other")
+        #expect(t["extra"] == nil, "the SDK's copy of the data goes; the trace's is the kept one")
         let raw = String(decoding: scrubbed, as: UTF8.self)
         for gone in ["Kyoto", "b2e4d6f8", "/Users/someone", "Ann", "hub.example.com"] { #expect(!raw.contains(gone), "\(gone)") }
+
+        // one made after the fact keeps none of the SDK's frame or thread data; a thread other than the main one is not named
+        func traceData(_ transaction: [String: Any]) throws -> [String: Any] {
+            let data = envelope(["event_id": "e"], [(["type": "transaction"], json(transaction), true)])
+            let t = try #require(try read(#require(SDKEnvelope.scrubbed(data, bundleID: bundleID))).items.first?.1)
+            return try #require(((t["contexts"] as? [String: Any])?["trace"] as? [String: Any])?["data"] as? [String: Any])
+        }
+        let window = try traceData(["type": "transaction", "transaction": "app.data", "contexts": ["trace": ["op": "app.data", "data": [
+            "landings": 4, "over_cap": 0, "frames.total": 1, "thread.name": "com.apple.root.utility-qos"]]]])
+        #expect(window.keys.sorted() == ["landings", "over_cap"] && window["over_cap"] as? Int == 0)
+        let scroll = try traceData(["type": "transaction", "transaction": "chat.scroll", "contexts": ["trace": ["op": "ui.action", "data": [
+            "older": true, "frames.delay": 0.4, "thread.name": "Ann's queue"]]]])
+        #expect(scroll.keys.sorted() == ["frames.delay", "older"])
     }
 
     /// The composer's menu from the text's shape only.

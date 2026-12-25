@@ -47,6 +47,8 @@ nonisolated enum SDKOperations {
     ]
 
     static let frameKeys: Set<String> = ["frames", "frame_p50", "frame_p95", "frame_max", "dropped"]
+    /// The operations the person does (live transactions, with the SDK's own frame data).
+    static let userOperations: Set<String> = ["chat.switch", "chat.scroll", "composer.input"]
     static let storeFlags: Set<String> = ["changed.sessions", "changed.todos", "changed.views", "changed.feed",
                                           "changed.interactions", "changed.inbox", "changed.counts"]
     static var landKinds: [String] { values["land"].map { Array($0).sorted() } ?? [] }

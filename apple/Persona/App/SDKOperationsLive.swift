@@ -53,7 +53,9 @@ nonisolated extension SDKOperations {
         #if os(iOS) && canImport(Sentry)
         #if DEBUG
         // `-telemetryOperations NO`: the same build without these, to measure what they cost (#40918).
-        if UserDefaults.standard.object(forKey: "telemetryOperations") as? Bool == false { return }
+        // (a launch argument's `NO` arrives as the string "NO": `bool(forKey:)` reads it, `as? Bool` does not)
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "telemetryOperations") != nil, !defaults.bool(forKey: "telemetryOperations") { return }
         #endif
         guard Live.shared == nil else { return }
         let live = Live()
@@ -86,9 +88,11 @@ nonisolated extension SDKOperations {
         #endif
     }
 
-    /// The conversation `key` is being opened (`kind`: `assistant` or `agent`).
+    /// The conversation `key` is being opened (`kind`: `assistant` or `agent`). The assistant's current conversation also
+    /// changes with the hub's refreshes on other tabs: only while its page is in front is that someone opening it.
     @MainActor static func chatSwitchBegan(_ key: SessionKey, kind: String) {
         #if os(iOS) && canImport(Sentry)
+        if kind == "assistant", currentPage != "assistant" { return }
         Live.shared?.switchBegan(key.sessionID, kind: kind)
         #endif
     }
@@ -209,10 +213,11 @@ extension SDKOperations {
 
         @objc private func textChanged(_ note: Notification) {
             guard let view = note.object as? ComposerTextView else { return }
-            // Constant work per key: the length in UTF-16 units and the last few characters, never the whole draft.
+            // Constant work per key: the length in UTF-16 units and the first and last few characters, never a copy of
+            // the draft (`mutableString` is the storage itself).
             let storage = view.textStorage
             let length = storage.length
-            let text = storage.string as NSString
+            let text: NSString = storage.mutableString
             let slash = length > 0 && text.character(at: 0) == 0x2F
             let tail = length > 0 ? text.substring(from: max(0, length - 32)) : ""
             key(length: length, slash: slash, tail: tail)
@@ -274,10 +279,10 @@ extension SDKOperations {
             inputHint = nil
             op.data["input"] = hinted ?? (now - startedAt < 10 ? "restore" : "tap")
             op.data["kind"] = kind
-            op.data["conv_bucket"] = SDKOperations.bucket(AppModel.shared.allSessions.count, SDKOperations.conversationEdges)
+            op.data["conv_bucket"] = SDKOperations.bucket(AppModel.shared.sessionsNow.count, SDKOperations.conversationEdges)
             switching = op
             switchingID = id
-            cap(op, 15, { $0.switching }, { $0.switching = nil })
+            cap(op, 10, { $0.switching }, { $0.switching = nil }) // a chat that never draws a row (an empty one) ends it
         }
 
         func linesReady(_ id: String, _ count: Int) {

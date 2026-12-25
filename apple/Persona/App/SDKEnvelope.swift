@@ -52,8 +52,7 @@ nonisolated enum SDKEnvelope {
 
     /// What the SDK adds to the app's own operations' data and they keep (#40918): the frames drawn while they ran and the
     /// thread they started on.
-    static let sdkOperationData: Set<String> = ["frames.total", "frames.slow", "frames.frozen", "frames.delay", "thread.id",
-                                                "thread.name"]
+    static let sdkOperationData: Set<String> = ["frames.total", "frames.slow", "frames.frozen", "frames.delay", "thread.id"]
 
     /// The headers a session replay keeps of a request to the app's own API and of its answer (the web app's lists,
     /// `web/src/lib/sentry/scrub.ts`): what kind of body it was and how big, how to cache it, when to ask again and the
@@ -167,16 +166,23 @@ nonisolated enum SDKEnvelope {
             if let response = contexts["response"] as? [String: Any] {
                 contexts["response"] = response.filter { ["status_code", "body_size"].contains($0.key) && $0.value is NSNumber }
             }
-            // The app's own operations (#40918) leave with their listed keys only, and the SDK's frame and thread data.
+            // The app's own operations (#40918) leave with their listed keys only; the three the person does also with the
+            // SDK's frame data and the thread they started on when it is the main one (the others are made after the fact,
+            // where the SDK's frame data is not theirs).
             if let name = e["transaction"] as? String, SDKOperations.allowed[name] != nil,
                var trace = contexts["trace"] as? [String: Any], let data = trace["data"] as? [String: Any] {
                 var kept = SDKOperations.sanitized(name, data)
-                for (k, v) in data where sdkOperationData.contains(k) && (v is NSNumber || v is String) { kept[k] = v }
+                if SDKOperations.userOperations.contains(name) {
+                    for (k, v) in data where sdkOperationData.contains(k) && v is NSNumber { kept[k] = v }
+                    if let thread = data["thread.name"] as? String, thread == "main" { kept["thread.name"] = thread }
+                }
                 trace["data"] = kept
                 contexts["trace"] = trace
             }
             e["contexts"] = contexts
         }
+        // the SDK may copy a transaction's data into `extra` too: the kept copy is the trace's (#40918)
+        if let name = e["transaction"] as? String, SDKOperations.allowed[name] != nil { e.removeValue(forKey: "extra") }
         if var exception = e["exception"] as? [String: Any], var values = exception["values"] as? [[String: Any]] {
             for i in values.indices {
                 if let value = values[i]["value"] as? String { values[i]["value"] = text(value, bundleID: bundleID) }
