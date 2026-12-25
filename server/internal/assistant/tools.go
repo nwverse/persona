@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -649,7 +648,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", fmt.Errorf("arguments: %w", err)
 		}
-		replyWakeOmitted := len(bytes.TrimSpace(a.ReplyWake)) == 0 || bytes.Equal(bytes.TrimSpace(a.ReplyWake), []byte("null"))
+		replyWakeOmitted := agentwait.ReplyWakeOmitted(a.ReplyWake)
 		replyWake, err := agentwait.ParseReplyWake(a.ReplyWake)
 		if err != nil {
 			return "", err
@@ -722,8 +721,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		var handoff *preparedHandoff
 		if replyWakeOmitted && a.Handoff == nil && self != "" {
-			if _, ok := s.senderSupervisedTask(ctx, self, am.ID, c.SessionID); ok {
-				replyWake = agentwait.DefaultPolicy(s.settings(ctx).AgentReplyWakeDefault)
+			if resolved, applied := s.resolveSendReplyWake(ctx, self, am.ID, c.SessionID, true, false, c); applied {
+				replyWake = resolved
 			}
 		}
 		if a.Handoff != nil {
@@ -1127,7 +1126,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			out, observed := agentwait.Wait(ctx, s, receipt, inputID, wait, agentWaitPoll, agentwait.FixedTarget(am.ID, c.SessionID), questionSummary)
 			if handoff == nil && self != "" && agentwait.ShouldTrackReplyWake(exitText(a.Text), len(atts), observed) {
 				s.trackAgentSendReplyWaitWithPolicy(sendCtx, self, am.ID, c, sentAt, replyWake, inputID)
-				if note := replyWakeReceiptNote(replyWake, replyWakeOmitted); note != "" {
+				if note := agentwait.ReceiptNote(replyWake, replyWakeOmitted); note != "" {
 					out += "\n" + note
 				}
 			} else if self != "" {

@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	approvalops "github.com/nwverse/persona/server/internal/approval"
-	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
@@ -475,9 +474,9 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.task_workspace_preference", getSet),
 			get: func(ctx context.Context) (string, error) { return s.taskWorkspacePreference(ctx), nil },
 			set: s.setTaskWorkspacePreference},
-		{Setting: settings.ManagerEntry("assistant.agent_reply_wake_default", getSet),
+		{Setting: settings.ManagerEntry(settings.AgentReplyWakeKey, getSet),
 			get: func(ctx context.Context) (string, error) {
-				return agentReplyWakeDefaultOf(s.settings(ctx)), nil
+				return settings.FormatAgentReplyWakeDefault(s.settings(ctx).AgentReplyWakeDefault), nil
 			},
 			set: s.setAgentReplyWakeDefault},
 		{Setting: settings.ManagerEntry("assistant.recording_audio_days", getSet),
@@ -1858,70 +1857,85 @@ func (s *Service) setStartRequestedTasks(ctx context.Context, v json.RawMessage)
 }
 
 func (s *Service) setTaskWorkspacePreference(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	var value string
-	if err := json.Unmarshal(raw, &value); err != nil || !validWorkspacePreference(value) {
-		return nil, fmt.Errorf("value must be prefer-existing or prefer-new")
-	}
 	before := s.taskWorkspacePreference(ctx)
-	if before == value {
-		return &ownChange{summary: "assistant.task_workspace_preference is unchanged"}, nil
+	after, summary, cardText, apply, err := settings.SetTaskWorkspacePreference(ctx, raw, s)
+	if err != nil {
+		return nil, err
 	}
-	if s.store() == nil {
-		return nil, fmt.Errorf("no database on this manager")
-	}
-	return &ownChange{
-		cardText: func(l i18n.Lang) string {
-			return i18n.T(l, "assistant-settings_tool.change_task_workspace_preference", i18n.Args{"before": before, "after": value})
-		},
-		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.TaskWorkspacePreference = value; return nil }); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			return "assistant.task_workspace_preference is " + value + " for new task plans", nil
-		},
-		reversible: s.settingsReversible(ctx, before, value, func(v Settings) any { return v.TaskWorkspacePreference },
-			func(v *Settings) error { v.TaskWorkspacePreference = value; return nil },
-			"assistant.task_workspace_preference is "+value+" for new task plans", nil),
-	}, nil
-}
-
-func (s *Service) setAgentReplyWakeDefault(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
-	var value string
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return nil, errors.New("value must be immediate, deferred or none")
-	}
-	mode, known := agentwait.ParseReplyWakeMode(value)
-	if !known || value == "" {
-		return nil, errors.New("value must be immediate, deferred or none")
-	}
-	before := agentReplyWakeDefaultOf(s.settings(ctx))
-	after := mode.String()
-	if before == after {
-		return &ownChange{summary: "assistant.agent_reply_wake_default is unchanged"}, nil
+	if apply == nil {
+		return &ownChange{summary: summary}, nil
 	}
 	if s.store() == nil {
 		return nil, errors.New("no database on this manager")
 	}
-	key := "assistant.agent_reply_wake_default"
-	summary := key + " is " + after + " for agent_send without reply_wake on supervised tasks"
 	return &ownChange{
-		cardText: func(l i18n.Lang) string {
-			return i18n.T(l, "assistant-settings_tool.change_agent_reply_wake_default", i18n.Args{"before": before, "after": after})
-		},
+		cardText: cardText,
 		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error {
-				v.AgentReplyWakeDefault = after
-				return nil
-			}); err != nil {
+			out, err := apply(ctx)
+			if err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)
-			return summary, nil
+			return out, nil
+		},
+		reversible: s.settingsReversible(ctx, before, after, func(v Settings) any { return v.TaskWorkspacePreference },
+			func(v *Settings) error { v.TaskWorkspacePreference = after; return nil }, summary, nil),
+	}, nil
+}
+
+// TaskWorkspacePreference implements settings.TaskWorkspacePreferenceHost.
+func (s *Service) TaskWorkspacePreference(ctx context.Context) string {
+	return s.taskWorkspacePreference(ctx)
+}
+
+// SaveTaskWorkspacePreference persists the workspace preference.
+func (s *Service) SaveTaskWorkspacePreference(ctx context.Context, value string) error {
+	_, err := s.updateSettings(ctx, func(v *Settings) error {
+		v.TaskWorkspacePreference = value
+		return nil
+	})
+	return err
+}
+
+func (s *Service) setAgentReplyWakeDefault(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	before := settings.FormatAgentReplyWakeDefault(s.settings(ctx).AgentReplyWakeDefault)
+	after, summary, cardText, apply, err := settings.SetAgentReplyWakeDefault(ctx, raw, s)
+	if err != nil {
+		return nil, err
+	}
+	if apply == nil {
+		return &ownChange{summary: summary}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this manager")
+	}
+	return &ownChange{
+		cardText: cardText,
+		apply: func(ctx context.Context) (string, error) {
+			out, err := apply(ctx)
+			if err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return out, nil
 		},
 		reversible: s.settingsReversible(ctx, before, after, func(v Settings) any { return v.AgentReplyWakeDefault },
 			func(v *Settings) error { v.AgentReplyWakeDefault = after; return nil }, summary, nil),
 	}, nil
+}
+
+// AgentReplyWakeDefault implements settings.AgentReplyWakeHost.
+func (s *Service) AgentReplyWakeDefault(ctx context.Context) string {
+	return settings.FormatAgentReplyWakeDefault(s.settings(ctx).AgentReplyWakeDefault)
+}
+
+// SaveAgentReplyWakeDefault persists the setting through the normal settings write.
+func (s *Service) SaveAgentReplyWakeDefault(ctx context.Context, after string) error {
+	_, err := s.updateSettings(ctx, func(v *Settings) error {
+		v.AgentReplyWakeDefault = after
+		return nil
+	})
+	return err
 }
 
 func (s *Service) setMainBackgroundFolded(ctx context.Context, v json.RawMessage) (*ownChange, error) {

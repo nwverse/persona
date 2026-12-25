@@ -664,16 +664,14 @@ struct AgentFollowUpView: View {
         if s.mainSupervisesOwnTasks != nil || s.agentTasks != nil || s.waitUntil != nil || s.agentReplyWakeDefault != nil {
             Section {
                 if s.agentReplyWakeDefault != nil {
-                    Picker(selection: Binding(get: { s.agentReplyWakeDefault ?? "immediate" }, set: { v in Task { await page.set(.replyWakeDefault(v)) } })) {
-                        Text("Wake Now (Default)").lineLimit(1).tag("immediate")
-                        Text("Combine Within 10 Min").lineLimit(1).tag("deferred")
-                        Text("Do Not Wake").lineLimit(1).tag("none")
-                    } label: {
-                        Label { Text("Wake Persona After Agent Replies").lineLimit(1) } icon: { ThemedIcon(Theme.Icon.supervised) }
-                    }
-                    .pickerStyle(.menu)
-                    .disabled(page.saving.contains(.replyWakeDefault))
-                    .accessibilityIdentifier("followup-reply-wake-default")
+                    SegmentedChoice(String(localized: "Wake Persona After Agent Replies"),
+                                    [("immediate", String(localized: "Wake Now (Default)")),
+                                     ("deferred", String(localized: "Combine Within 10 Min")),
+                                     ("none", String(localized: "Do Not Wake"))],
+                                    selection: Binding(get: { s.agentReplyWakeDefault ?? "immediate" },
+                                                      set: { v in Task { await page.set(.replyWakeDefault(v)) } }))
+                        .disabled(page.saving.contains(.replyWakeDefault))
+                        .accessibilityIdentifier("followup-reply-wake-default")
                 }
                 if let on = s.mainSupervisesOwnTasks {
                     SettingsSwitchRow(title: String(localized: "Main Chat Supervises Its Own Tasks"), symbol: Theme.Icon.supervised, titleLines: 2,
