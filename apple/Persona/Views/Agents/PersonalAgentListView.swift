@@ -323,7 +323,7 @@ private struct PersonalAgentRow: View {
                         }
                     }
                     if let line = bot.line(preview: session.previewText) {
-                        Text(line).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
+                        PersonalAgentBotLine(status: bot.status, text: line)
                     }
                 } else {
                     title
@@ -341,6 +341,31 @@ private struct PersonalAgentRow: View {
                            look: needsYou > 0 ? .needs : .tone(StatusPalette.unread),
                            label: needsYou > 0 ? StateName.count(.needsYou, needsYou) : nil)
             }
+        }
+    }
+}
+
+/// A bot's second line, after its state's mark: the Agents' own for their states, and for a paused bot the pause sign, since
+/// no Agent is ever that. At rest the words stand alone. VoiceOver skips the mark: the words say it.
+private struct PersonalAgentBotLine: View {
+    let status: PersonalAgentBot.Status
+    let text: String
+
+    var body: some View {
+        HStack(spacing: Theme.Space.xs) {
+            mark.accessibilityHidden(true)
+            Text(text).lineLimit(1)
+        }
+        .font(Theme.Font.label).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var mark: some View {
+        switch status {
+        case .needsYou: StatusDot(state: .needsYou, size: Theme.Size.dotXS)
+        case .working: StatusDot(state: .working, size: Theme.Size.dotXS)
+        case .unavailable: StatusDot(state: .offline, size: Theme.Size.dotXS)
+        case .paused: ThemedIcon(Theme.Icon.pause).imageScale(.small)
+        case .idle: EmptyView()
         }
     }
 }

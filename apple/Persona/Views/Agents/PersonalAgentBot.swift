@@ -15,6 +15,9 @@ nonisolated struct PersonalAgentBot: Codable, Hashable, Sendable {
     /// The computer it runs on, and the Agent session of its open Home Chat there: nil while no list has that chat.
     var machineId: String
     var sessionId: String?
+    /// The agent it runs, by `Session.agent`'s names; the label only for one the apps do not know.
+    var agent: String?
+    var agentLabel: String?
     /// What it is for, one line.
     var purpose: String?
     var status: Status
@@ -22,13 +25,15 @@ nonisolated struct PersonalAgentBot: Codable, Hashable, Sendable {
     var needsYou: Int
     var ask: String?
 
-    private enum CodingKeys: String, CodingKey { case machineId, sessionId, purpose, status, needsYou, ask }
+    private enum CodingKeys: String, CodingKey { case machineId, sessionId, agent, agentLabel, purpose, status, needsYou, ask }
 
     /// Field by field: one in another shape is left out, and never takes the row down with it.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         machineId = (try? c.decode(String.self, forKey: .machineId)) ?? ""
         sessionId = try? c.decode(String.self, forKey: .sessionId)
+        agent = try? c.decode(String.self, forKey: .agent)
+        agentLabel = try? c.decode(String.self, forKey: .agentLabel)
         purpose = try? c.decode(String.self, forKey: .purpose)
         status = (try? c.decode(Status.self, forKey: .status)) ?? .idle
         needsYou = (try? c.decode(Int.self, forKey: .needsYou)) ?? 0
@@ -44,6 +49,13 @@ nonisolated struct PersonalAgentBot: Codable, Hashable, Sendable {
         case .unavailable: String(localized: "Offline [Machine Entity be1b4f]")
         case .idle: Self.oneLine(preview) ?? Self.oneLine(purpose)
         }
+    }
+
+    /// The mark of the agent it runs, for its avatar's corner; nil while the hub names none.
+    var kind: AgentKind? {
+        guard let agent, let kind = AgentKind(usageAgent: agent) else { return nil }
+        guard kind.brand == nil, let label = Self.oneLine(agentLabel) else { return kind }
+        return AgentKind(brand: AgentKind.brand(named: label), name: label, surface: nil)
     }
 
     private static func oneLine(_ text: String?) -> String? {

@@ -32,6 +32,7 @@ import PersonaWire
         #expect(bot.machineId == "studio" && bot.sessionId == "6f1c")
         #expect(bot.status == .needsYou && bot.needsYou == 2)
         #expect(bot.ask == "Merge the fix today?" && bot.purpose == "Reviews pull requests")
+        #expect(bot.agent == "claude" && bot.agentLabel == nil)
     }
 
     @Test func aRowWithoutABotIsAsBefore() throws {
@@ -87,6 +88,15 @@ import PersonaWire
         let id = "bot_orca-0a1b2c3d4e5f:endpoint"
         #expect(Theme.Hue.avatarIndex(id) == 2709 % 5 && Theme.Hue.avatars.count == 5)
         #expect(AssistantSwitcherText.hue(HubManager(id: id, name: "x", online: true), defaultID: "assistant") == Theme.Hue.avatarIndex(id))
+    }
+
+    @Test func itsAvatarHasTheMarkOfItsAgent() throws {
+        func kind(_ bot: String) throws -> AgentKind? { try row(bot).bot?.kind }
+        #expect(try kind(Self.full) == AgentKind(brand: Theme.Brand.claude, name: "Claude Code", surface: nil))
+        #expect(try kind(#"{"agent":"some_new_agent","agentLabel":"Antigravity"}"#)?.brand == Theme.Brand.agy, "one the hub had to name")
+        let other = try kind(#"{"agent":"some_new_agent","agentLabel":"Hedgehog"}"#)
+        #expect(other?.brand == nil && other?.letter == "H")
+        for none in [#"{"status":"idle"}"#, #"{"agent":""}"#, #"{"agent":7}"#] { #expect(try kind(none) == nil, "\(none)") }
     }
 
     @Test func itsProviderReadsAsAWord() {
