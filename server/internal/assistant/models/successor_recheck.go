@@ -11,10 +11,13 @@ import (
 )
 
 // SuccessorRecheckWait bounds how long a stopped task's next agent waits for the recheck of the launcher it was
-// refused for, as it is right after a start there failed. It stays under the shortest client wait for the message that
-// asked for the agent (Android's 15 s read timeout for POST /api/v1/assistant/conversations/{id}/route); the recheck
-// itself runs on, so the next message has its result.
-const SuccessorRecheckWait = 10 * time.Second
+// refused for, as it is right after a start there failed. The shortest client wait for the message that asked for the
+// agent is Android's 15 s read timeout for POST /api/v1/assistant/conversations/{id}/route, and a recheck that passes
+// late is followed in the same request by a second resolve and the start itself, so the wait keeps about half of that
+// for them: a reply past the client's timeout would show the message as failed while the agent has it, and a resend
+// (the route has no dedup key) would send it twice. Past the wait the message is refused as being rechecked and the
+// recheck runs on, so the next message has its result.
+const SuccessorRecheckWait = 7 * time.Second
 
 // startRecheckable reports whether a probe can settle r. A terminal-shell failure clears only with a real start, and a
 // sign-in or a usage limit keeps its own check interval, so a start refused for one of those stays refused.

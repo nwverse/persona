@@ -100,6 +100,11 @@ func TestSuccessorAfterFailedStartJoinsTheRecheck(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- r.successor(t.Context()) }()
 		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("the message did not wait for the recheck: %v", err)
+		default:
+		}
 		r.open()
 		if err := <-done; err != nil {
 			t.Fatalf("the message after a failed start that rechecked well: %v", err)
@@ -215,11 +220,15 @@ func successorRecheckCase(t *testing.T, messages int, fail, late bool) string {
 	r.startFailed(t.Context())
 	errs := make([]error, messages)
 	var wg sync.WaitGroup
+	var answered atomic.Int32
 	for i := range errs {
-		wg.Go(func() { errs[i] = r.successor(t.Context()) })
+		wg.Go(func() { errs[i] = r.successor(t.Context()); answered.Add(1) })
 	}
 	if !late {
 		synctest.Wait() // every message waits on the held recheck, which answers before SuccessorRecheckWait
+		if n := answered.Load(); n != 0 {
+			return fmt.Sprintf("%d of %d messages did not wait for the recheck", n, messages)
+		}
 		r.open()
 	}
 	wg.Wait() // a late recheck is still held when the messages' wait runs out
