@@ -994,8 +994,6 @@ export interface Item {
   /** The model that wrote this assistant item, as its transcript records it (proto.Item.Model, #5034); absent when the
    *  transcript does not say and from older nodes. Named in the reply's footer, the id itself in its detail (#26534). */
   model?: string;
-  /** The runtime's whole-reply placeholder provenance (proto.Item.RuntimePlaceholder, #41371); absent from older hubs. */
-  runtime_placeholder?: boolean;
   /** On the notice Claude Code writes when it confirms a switch of the model ("Set model to …"): the model it went to,
    *  as the switch named it (proto.Item.ModelSwitch, #26534). Drawn as a marker on the next reply, never as a message;
    *  absent from older hubs, which reported a switch as a user message "/model <id>". */

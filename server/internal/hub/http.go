@@ -715,12 +715,51 @@ func (h *Hub) formatHTTPItems(r *http.Request, rows []proto.Item) []proto.Item {
 	return transcripttext.ClientItems(lang, h.requestDraws(r), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
 }
 
-func (h *Hub) refreshSettledReplyProjection(sid, ownerID string) {
+// markSettledReplyPlaceholders asks the owning manager's existing feed for the recovery notice. The manager remains
+// the source of the recovery state; the hub only changes the client projection after recovery has settled.
+func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid string, rows []proto.Item) []proto.Item {
+	if m == nil || sid == "" || len(rows) == 0 {
+		return rows
+	}
+	row, listed := m.session(sid)
+	if !listed || !m.isAssistant(row) {
+		return rows
+	}
+	owner := h.sessionOwner(m.cfg.ID, sid)
+	call := transcripttext.Caller(h.managerCaller(owner))
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return transcripttext.MarkSettled(callCtx, m.cfg.ID, sid, rows, call)
+}
+
+// refreshSettledReplyProjection publishes only the changed item after the manager's missing-reply notice settles a
+// placeholder. It runs only for an open subscriber and never sends or resumes a turn.
+func (h *Hub) refreshSettledReplyProjection(sid string) {
 	m, ok := h.assistantMachineForSession(sid)
-	if !ok || m.replyPending == nil {
+	if !ok {
 		return
 	}
-	m.replyPending.Refresh(context.Background(), sid, ownerID)
+	key := [2]string{m.cfg.ID, sid}
+	h.mu.Lock()
+	subscribed := h.audienceLocked().subs[key] != nil
+	h.mu.Unlock()
+	if !subscribed {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var raw json.RawMessage
+	if err := m.call(ctx, "session.items", map[string]any{
+		"session_id": sid, "turns": 1, "lazy_images": true,
+	}, &raw); err != nil {
+		return
+	}
+	owner := h.sessionOwner(m.cfg.ID, sid)
+	out, ok := transcripttext.RefreshPage(ctx, m.cfg.ID, sid, raw, transcripttext.Caller(h.managerCaller(owner)))
+	if !ok {
+		return
+	}
+	m.onEvent("session.items", out)
 }
 
 // sessionItems serves lazy images only when requested.
@@ -820,12 +859,10 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		hasNewer := res.MoreAfter() || res.More() || atoi(q.Get("before_seq")) > 0 || atoi(q.Get("through_seq")) > 0
 		h.noteInlineViewPage(m.cfg.ID, sid, res.Items(), res.History(), hasNewer)
 	}
-	latestPage := !q.Has("after_seq") && atoi(q.Get("before_seq")) == 0 && atoi(q.Get("through_seq")) == 0
+	latestPage := atoi(q.Get("before_seq")) == 0 && atoi(q.Get("through_seq")) == 0
 	rows := res.Items()
 	if latestPage {
-		rows = m.replyPending.MarkLatest(r.Context(), sid, rows)
-	} else if q.Has("after_seq") {
-		rows = m.replyPending.MarkIncremental(r.Context(), sid, rows, q.Get("pending_reply"))
+		rows = h.markSettledReplyPlaceholders(r.Context(), m, r.PathValue("sid"), rows)
 	}
 	res.SetItems(h.formatHTTPItems(r, rows))
 	// Allow binding a pending live Hub TTFT on latest-page / incremental reads while keeping historical pages read-only.
@@ -2555,7 +2592,6 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		InteractionID string          `json:"interaction_id"`
 		DeliveryID    string          `json:"delivery_id"`
 		SinceSeq      int             `json:"since_seq"`
-		PendingReply  string          `json:"pending_reply"`
 		LazyImages    bool            `json:"lazy_images"`
 		FoldWork      bool            `json:"fold_work"`
 		DeviceName    string          `json:"device_name"`
@@ -2704,7 +2740,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			if !already {
 				m.syncWatch(ctx, msg.SessionID)
 			}
-			h.sendBacklog(ctx, c, m, msg.SessionID, msg.SinceSeq, msg.PendingReply)
+			h.sendBacklog(ctx, c, m, msg.SessionID, msg.SinceSeq)
 		}()
 	case "unsubscribe":
 		m := h.localMachine(msg.MachineID)
@@ -2790,14 +2826,10 @@ func (m *Machine) cacheSession(sid string) (sessioncache.Key, sessioncache.Sessi
 		m.conversationDeleted(sid) || listed && row.IsDeleted(), row.Rev)
 }
 
-func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string, since int, pendingReplies ...string) {
+func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string, since int) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	defer h.enterForegroundRead(m)()
-	pendingReply := ""
-	if len(pendingReplies) > 0 {
-		pendingReply = pendingReplies[0]
-	}
 	c.mu.Lock()
 	lazy, fold, platform := c.lazy, c.fold, c.meta.Platform
 	c.mu.Unlock()
@@ -2821,9 +2853,7 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 		latestPage := page == 0 && since == 0
 		items := res.Items()
 		if latestPage {
-			items = m.replyPending.MarkLatest(ctx, sid, items)
-		} else if since > 0 {
-			items = m.replyPending.MarkIncremental(ctx, sid, items, pendingReply)
+			items = h.markSettledReplyPlaceholders(ctx, m, sid, items)
 		}
 		items = transcripttext.ClientItems(c.lang(), transcripttext.DrawsOf(platform, c.has), transcripttext.Items(c.lang(), h.withInjected(items)))
 		if lazy {

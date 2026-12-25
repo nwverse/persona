@@ -78,16 +78,6 @@ const MAX_BOUNDARY_FOLD_RECOVERIES = 8;
 type RetiredPreview = { text: string; prior?: Item };
 const entryIdOf = (i: Item) => i.id?.split("#")[0] ?? "";
 const isLiveUserInput = (i: Item) => !i.withdrawn && !viewFeedbackOnly(i) && isUserInput(i);
-const runtimePlaceholder = (i: Item) => i.role === "assistant" && i.kind === "text" && i.runtime_placeholder === true;
-const latestPendingReply = (rows: readonly Item[]): string | undefined => {
-  const from = rows.findLastIndex((i) => isLiveUserInput(i)) + 1;
-  for (let i = rows.length - 1; i >= from; i--) {
-    const it = rows[i];
-    if (it.kind === "fold" || (it.role === "assistant" && (it.kind === "tool_use" || it.kind === "thinking"))) return undefined;
-    if (runtimePlaceholder(it)) return it.id;
-  }
-  return undefined;
-};
 function pruneRetiredMap(m: Map<string, RetiredPreview>, rows: readonly Item[]): boolean {
   let changed = false;
   for (const [entry, info] of [...m]) {
@@ -1420,18 +1410,10 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (ended) onDelta("");
     };
 
-    const pendingReplyQuery = () => {
-      const id = latestPendingReply(latest);
-      return id ? `&pending_reply=${encodeURIComponent(id)}` : "";
-    };
     const subscribe = () => {
       if (readOnly || dead || conversationDeleted(mid, sid)) return;
       pendingResubscribe = false;
-      send({
-        type: "subscribe", machine_id: mid, session_id: sid,
-        since_seq: (!replacing.current && covered.current) || undefined,
-        pending_reply: latestPendingReply(latest), lazy_images: true, fold_work: true,
-      });
+      send({ type: "subscribe", machine_id: mid, session_id: sid, since_seq: (!replacing.current && covered.current) || undefined, lazy_images: true, fold_work: true });
       subscribed = true;
     };
 
@@ -1442,7 +1424,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       const sig = (pullCtl = new AbortController()).signal;
       let fresh = 0;
       for (let n = 0; n < 8 && !dead && !sig.aborted; n++) {
-        const p = await api<ItemsPage>(`${pageReadKey}/items?after_seq=${covered.current}&lazy_images=1${pendingReplyQuery()}`, { signal: sig, dedupe: false });
+        const p = await api<ItemsPage>(`${pageReadKey}/items?after_seq=${covered.current}&lazy_images=1`, { signal: sig, dedupe: false });
         if (dead || version !== pageRequest || sig.aborted) return fresh;
         const isFallback = Boolean(p.fallback);
         if (p.history && history.current && p.history !== history.current) {
@@ -2311,7 +2293,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         }) : cachedCursor ? (reconciling = true, (() => {
           sent = revs.sending();
           asked = updatedAt.current;
-          return api<ItemsPage>(`${pageReadKey}/items?after_seq=${cachedCursor.covered}&lazy_images=1${pendingReplyQuery()}`, { signal: pageCtl.signal, dedupe: false });
+          return api<ItemsPage>(`${pageReadKey}/items?after_seq=${cachedCursor.covered}&lazy_images=1`, { signal: pageCtl.signal, dedupe: false });
         })()) : read();
         const requested = onNewestItemsRequested;
         onNewestItemsRequested = undefined;

@@ -28,52 +28,25 @@ type NodeCall func(ctx context.Context, method string, params any, out any) erro
 // the nearest user input before that placeholder, so a two-turn page cannot attribute the current turn to the first
 // prompt on it. A page without that input is not eligible.
 func MarkSettled(ctx context.Context, machineID, sessionID string, items []proto.Item, call ManagerCall) []proto.Item {
-	marked, _ := MarkSettledChanged(ctx, machineID, sessionID, items, call)
-	return marked
-}
-
-// MarkSettledChanged is MarkSettled and reports whether the last placeholder changed.
-func MarkSettledChanged(ctx context.Context, machineID, sessionID string, items []proto.Item, call ManagerCall) ([]proto.Item, bool) {
 	if call == nil || machineID == "" || sessionID == "" || len(items) == 0 {
-		return items, false
+		return items
 	}
 	last := candidateIndex(items)
 	if last < 0 {
-		return items, false
+		return items
 	}
 	owner, ok := ownerBeforeCandidate(items, last)
 	if !ok {
-		return items, false
+		return items
 	}
 	settled, err := hasRecoveryNotice(ctx, machineID, sessionID, owner, call)
 	if err != nil || !settled {
-		return items, false
+		return items
 	}
 	out := slices.Clone(items)
 	out[last].Kind = proto.KindNotice
 	out[last].Text = transcript.InterruptedNotice
-	return out, true
-}
-
-// PlaceholderOwner returns the opening input of the exchange ending at placeholder index last. It is the same owner
-// rule used by the latest-page projection and by the hub's incremental pending index.
-func PlaceholderOwner(items []proto.Item, last int) (proto.Item, bool) {
-	return ownerBeforeCandidate(items, last)
-}
-
-// MarkItemWithOwner settles one known placeholder using its independently stored owner. It returns the item and whether
-// the recovery notice exists; an unknown owner leaves the item unchanged without querying the manager.
-func MarkItemWithOwner(ctx context.Context, machineID, sessionID string, item proto.Item, owner proto.Item, call ManagerCall) (proto.Item, bool) {
-	if item.Role != "assistant" || item.Kind != proto.KindText || !item.RuntimePlaceholder || !transcript.ReplyPlaceholder(item.Text) || call == nil || owner.ID == "" {
-		return item, false
-	}
-	settled, err := hasRecoveryNotice(ctx, machineID, sessionID, owner, call)
-	if err != nil || !settled {
-		return item, false
-	}
-	item.Kind = proto.KindNotice
-	item.Text = transcript.InterruptedNotice
-	return item, true
+	return out
 }
 
 // MarkItem handles a single-item response by checking the latest turn page. The full-item route has no page owner and
@@ -99,8 +72,8 @@ func MarkItem(ctx context.Context, machineID, sessionID string, item proto.Item,
 	return item
 }
 
-// RefreshPage reprojects a node page after a recovery feed event. It returns the raw session.items payload with the
-// item list replaced, or false when the event belongs to an exchange that is no longer the latest one.
+// RefreshPage emits only the placeholder changed by a recovery notice. Replaying the
+// node's entire turn would replace a subscriber's folded work with raw tool rows.
 func RefreshPage(ctx context.Context, machineID, sessionID string, raw []byte, call ManagerCall) ([]byte, bool) {
 	var payload map[string]json.RawMessage
 	if json.Unmarshal(raw, &payload) != nil {
@@ -113,10 +86,17 @@ func RefreshPage(ctx context.Context, machineID, sessionID string, raw []byte, c
 		return nil, false
 	}
 	items := MarkSettled(ctx, machineID, sessionID, page.Items, call)
-	if len(items) == 0 {
+	changed := -1
+	for i := range items {
+		if items[i].Kind != page.Items[i].Kind {
+			changed = i
+			break
+		}
+	}
+	if changed < 0 {
 		return nil, false
 	}
-	encoded, err := json.Marshal(items)
+	encoded, err := json.Marshal(items[changed : changed+1])
 	if err != nil {
 		return nil, false
 	}

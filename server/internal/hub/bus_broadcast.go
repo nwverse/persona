@@ -121,7 +121,7 @@ func (h *Hub) deliverManagerBroadcast(parent context.Context, from string, event
 		if json.Unmarshal(out, &feed) == nil && feed.Item.Kind == assistantwire.FeedNotice &&
 			strings.HasPrefix(feed.Item.ID, "assistant-reply-") {
 			// Recovery's notice does not change the node transcript. Republish the settled projection to an open chat.
-			go h.refreshSettledReplyProjection(feed.Conversation, feed.Item.Ref)
+			go h.refreshSettledReplyProjection(feed.Conversation)
 		}
 	}
 	var intake uint64 // the widget revision this event carries to the open apps (widget_wake.go)

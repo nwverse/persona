@@ -111,15 +111,6 @@ describe("a live batch (appendLive)", () => {
     same(have, mergeItems(have, batch), whole(have, batch));
   });
 
-  it("keeps the cached reply in order with its original time after an empty delta", () => {
-    const pending = item("a2", 4, { text: "No response requested.", runtime_placeholder: true });
-    const cached = [item("u1", 1, { role: "user" }), item("a1", 2, {}), item("u2", 3, { role: "user" }), pending];
-    const update: Item = { ...pending, kind: "notice", text: "Interrupted" };
-    const merged = mergeItems(cached, [update]);
-    expect(merged.map(({ id, seq, ts }) => [id, seq, ts])).toEqual(cached.map(({ id, seq, ts }) => [id, seq, ts]));
-    expect(merged[3].kind).toBe("notice");
-  });
-
   it("replaces one placeholder in place without dropping an existing work fold", () => {
     const have = mergeItems([], [
       ask(1), fold(2, 9), use(10), result(11, 10),
@@ -127,6 +118,7 @@ describe("a live batch (appendLive)", () => {
     ]);
     const settled = mergeItems(have, [{ ...have[4], kind: "notice", text: "Interrupted", runtime_placeholder: true }]);
     expect(settled.map((it) => it.kind)).toEqual(["text", "fold", "tool_use", "tool_result", "notice"]);
+    expect(settled.map((it) => it.id)).toEqual(have.map((it) => it.id));
     expect(settled[1]).toBe(have[1]);
   });
 
