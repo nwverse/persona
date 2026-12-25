@@ -7,6 +7,8 @@ import { useSessionInsightsLab } from "../../../lib/session-insights-lab";
 import { togglePanel as openGitPanel } from "../../../lib/panel";
 import { countdown, liveAccounts, resetLabel, useUsageWindows, windowKey, type UsageAccount } from "../../../lib/usage-windows";
 import type { Item, Session } from "../../../lib/types";
+import type { ChatLine } from "../../../lib/turns";
+import type { StretchesHost } from "../../chat/useEarlierStretches";
 import { copyText, cx, IconButton, Menu, useMenu, useNow, type MenuItem } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { ComposerBottomActionSlot, ComposerLayout, StandaloneLayout } from "./composer-layout/host";
@@ -31,6 +33,10 @@ export interface AgentStatusLineProps {
   showSource?: boolean;
   assistant?: boolean;
   items?: readonly Item[];
+  /** The raw transcript and switch boundary behind a filtered live stretch. */
+  stretch?: Pick<StretchesHost, "scope" | "live"> | null;
+  /** The chat's existing projection owns per-turn usage, including late subagent reports. */
+  lines?: readonly ChatLine[];
   onCompact?: () => boolean | void | Promise<boolean | void | unknown>;
   compactBlocked?: boolean;
   onJumpToItem?: (id: string) => void;

@@ -390,6 +390,15 @@ export function mergeItems(have: Item[], batch: Item[]): Item[] {
 /** The lists mergeItems made: in order, an id once, and no fold beside the work it stands for. */
 const mergedLists = new WeakSet<Item[]>();
 
+// A consumer may reuse a running total only across pure appends. Move the key rather
+// than copying it: two updates based on the same old list can have different tails.
+const appendKeys = new WeakMap<readonly Item[], object>();
+export function appendKey(items: readonly Item[]): object {
+  let key = appendKeys.get(items);
+  if (!key) appendKeys.set(items, key = {});
+  return key;
+}
+
 /** Where each item of a merged list is, by id (`from` more than its place now, as the oldest are cut), and the last line
  *  any of its folds reaches. It moves on to the list made from this one; a list merged into twice (React runs an updater
  *  again after an interrupted render) has it counted anew. */
@@ -414,6 +423,7 @@ function appendLive(have: Item[], batch: Item[]): Item[] | undefined {
   if (!mergedLists.has(have) || batch.some((it) => it.kind === "fold" || it.fold || isUserInput(it))) return undefined;
   const index = indexOfList(have);
   const added = new Map<string, number>();
+  let prefix = appendKeys.get(have);
   let next = have;
   for (const it of batch) {
     const place = index.at.get(it.id);
@@ -434,6 +444,7 @@ function appendLive(have: Item[], batch: Item[]): Item[] | undefined {
       continue;
     }
     if (next === have) next = have.slice();
+    if (at < have.length) prefix = undefined;
     next[at] = renewed;
   }
   if (!added.size && next.every((it, i) => it === have[i])) {
@@ -441,6 +452,10 @@ function appendLive(have: Item[], batch: Item[]): Item[] | undefined {
     return have;
   }
   for (const [id, at] of added) index.at.set(id, at + index.from);
+  if (prefix) {
+    appendKeys.delete(have);
+    appendKeys.set(next, prefix);
+  }
   listIndexes.delete(have);
   listIndexes.set(next, index);
   return next;
