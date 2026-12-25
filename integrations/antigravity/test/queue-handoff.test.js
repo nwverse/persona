@@ -632,7 +632,7 @@ for (const [what, change, before = []] of [
   test(`a long message is found in spite of ${what}, once the full record has it`, async t => {
     const text = `${'Check the build log. '.repeat(400)}Then report.`, omitted = Buffer.byteLength(text) - 400
     const short = { content: `${text.slice(0, 200)}<truncated ${omitted} bytes>${text.slice(-200)}`, truncated_fields: ['content'] }
-    for (const [full, found] of [[text, true], [text.replace('build log. Check', 'other log. Check'), false]]) {
+    for (const [full, found] of [[text, true], [`${text.slice(0, 400)}${'x'.repeat(5)}${text.slice(405)}`, false]]) {
       const { q, logs, step, check } = nativeQueue(t, text)
       const steps = [...before.map(other => ({ ...step, ...other })), { ...step, ...change, ...short }]
       assert.equal(await check(steps), undefined, 'the short export alone does not say')

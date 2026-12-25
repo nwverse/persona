@@ -404,16 +404,14 @@ async function claimSteps(
     return [{ input, sends: sendsNear(input, state) }];
   });
   if (!open.length) return claims;
-  const from = Math.min(...open.map(({ sends }) => sends[0]!.at)), until = Math.max(...open.map(({ sends }) => sends.at(-1)!.at)) + CLAIM_WINDOW_MS;
+  const records = (send: Sent, created: number) => atOrAfter(created, send.at) && created <= send.at + CLAIM_WINDOW_MS;
   const dated: { step: NativeStep; created: number; text: string }[] = [];
   for (const step of steps) {
-    if (!explicitInput(step)) continue;
     const created = Date.parse(step.created_at!);
-    if (!atOrAfter(created, from) || created > until) continue;
+    if (!explicitInput(step) || !open.some(({ sends }) => sends.some(send => records(send, created)))) continue;
     const whole = isTruncatedStep(step) ? await full(step) : step;
     if (whole) dated.push({ step, created, text: seenText(whole.content) });
   }
-  const records = (send: Sent, created: number) => atOrAfter(created, send.at) && created <= send.at + CLAIM_WINDOW_MS;
   for (const { input, sends } of open) {
     const text = seenText(input.text), images = input.images.length;
     const found = dated.filter(({ step, created, text: words }) => sends.some(send => records(send, created)) && !step.client_msg_id &&
