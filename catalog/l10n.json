@@ -107,6 +107,24 @@
       ]
     }
   },
+  "feishu-meeting-notes": {
+    "en": {
+      "name": "Feishu Meeting Notes",
+      "description": "Read existing notes and transcripts from meetings you attended. No bot joins.",
+      "tags": [
+        "Feishu",
+        "Meetings"
+      ]
+    },
+    "ja": {
+      "name": "Feishu 会議メモ",
+      "description": "会議に参加するボットを使わず、出席した会議の議事録と文字起こしを読み取ります。",
+      "tags": [
+        "Feishu",
+        "会議"
+      ]
+    }
+  },
   "feishu-sidebar": {
     "en": {
       "name": "Feishu Sidebar",
