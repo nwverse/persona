@@ -94,10 +94,10 @@ func WithWaiting(ctx context.Context, card Waiting) context.Context {
 
 type nodeLifeKey struct{}
 
-// WithNodeLife marks ctx as what ends when this node stops, or its hub connection does. An ask under it that ends then
-// was not given up by whoever asked: its card stays up, and the next node is asked with the same id.
-func WithNodeLife(ctx context.Context) context.Context {
-	return context.WithValue(ctx, nodeLifeKey{}, ctx)
+// WithNodeLife says that life, over ctx, ends when this node stops or its hub connection does. An ask under ctx that
+// ends then was not given up by whoever asked: its card stays up, and the next node is asked with the same id.
+func WithNodeLife(ctx, life context.Context) context.Context {
+	return context.WithValue(ctx, nodeLifeKey{}, life)
 }
 
 func nodeLifeOver(ctx context.Context) bool {

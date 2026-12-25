@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
@@ -28,17 +29,26 @@ const cardTimeKeep = 2 * time.Hour
 // something else under an old id gets a time of its own (#41354).
 type CardTimes struct{ first *occurrenceStore }
 
-// NewCardTimes keeps the times in the file at path; "" keeps them in memory
-// only.
-func NewCardTimes(path string) *CardTimes {
+// NewCardTimes keeps the times in the node's data directory, for the node that
+// starts after this one; "" keeps them in memory only.
+func NewCardTimes(dataDir string) *CardTimes {
+	path := ""
+	if dataDir != "" {
+		path = filepath.Join(dataDir, "run", "runtime-cards.json")
+	}
 	return &CardTimes{first: newOccurrenceStore(path, cardTimeKeep, time.Now)}
 }
 
 // Ask gives ix, a card a runtime asks for now, its creation time: when it was
-// first asked for if it still waits, else now. ctx is the runtime's request;
-// the one returned carries the card to where the hub is asked
-// (hooks.Authorize). gone is closed when the runtime's connection ends.
+// first asked for if it still waits, else now. A card without a lasting id (not
+// Resumable) is a new one each time. ctx is the runtime's request; the one
+// returned carries the card to where the hub is asked (hooks.Authorize). gone is
+// closed when the runtime's connection ends.
 func (c *CardTimes) Ask(ctx context.Context, runtime string, ix *proto.Interaction, now time.Time, gone <-chan struct{}) context.Context {
+	ix.CreatedAt = now
+	if !ix.Resumable {
+		return ctx
+	}
 	key := cardKey(runtime, *ix)
 	at, waits := c.first.recall(key)
 	if !waits {
