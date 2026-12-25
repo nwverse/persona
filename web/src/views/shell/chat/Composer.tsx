@@ -2149,7 +2149,7 @@ function ComposerBody({
 
 // The toolbar uses bare tools and a solid primary action (#5324).
 import { COMPOSER_ROUND_CLASS, COMPOSER_SAVED_PROMPT_CHIP_CLASS } from "../../chat/ChatControlAtoms";
-const TOOL = "touch-hit flex size-[30px] shrink-0 items-center justify-center rounded-full border border-transparent transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover";
+const TOOL = "touch-hit flex size-composer-tool shrink-0 items-center justify-center rounded-full border border-transparent transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover";
 const ROUND = COMPOSER_ROUND_CLASS;
 
 /** A quiet interrupt control that keeps Send visually primary. */

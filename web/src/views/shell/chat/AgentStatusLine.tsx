@@ -160,7 +160,7 @@ function LegacyAgentStatusLine({ session, showSource, assistant, items, hasUnloa
   const placeClass = inComposer
     ? cx(
         AGENT_STATUS_ITEM_CLASS,
-        "h-[30px] min-w-[30px]! max-w-44 shrink-[1000] rounded-full border border-transparent px-1.5 transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink @max-[600px]/composer:max-w-[108px] @max-md/composer:shrink-0",
+        "h-composer-tool min-w-composer-tool! max-w-44 shrink-[1000] rounded-full border border-transparent px-1.5 transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink @max-[600px]/composer:max-w-[108px] @max-md/composer:shrink-0",
         placeVariant === "compact" ? ICON_CHIP : ICON_CHIP_MD,
       )
     : AGENT_STATUS_ITEM_CLASS;

@@ -102,7 +102,7 @@ describe("the chip (#5324)", () => {
 
   it("is bare until hovered, renders Full access as a calm neutral badge with tooltip, and highlights red only when action is pending", () => {
     const cls = chip().className.split(/\s+/);
-    expect(cls).toEqual(expect.arrayContaining(["h-[30px]", "rounded-full", "border-transparent", "hover:border-line-strong", "hover:bg-hover", "min-w-0", "text-ink"]));
+    expect(cls).toEqual(expect.arrayContaining(["h-composer-tool", "rounded-full", "border-transparent", "hover:border-line-strong", "hover:bg-hover", "min-w-0", "text-ink"]));
     expect(cls).not.toContain("bg-field");
     const bypass = renderToStaticMarkup(<PermissionPicker session={{ ...session, permission_mode: "bypassPermissions" }} assistant />);
     expect(bypass).toMatch(/data-testid="permission-picker"[^>]*class="[^"]*bg-field/);
