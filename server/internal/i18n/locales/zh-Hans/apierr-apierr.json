@@ -69,6 +69,6 @@
   "agy_auth_mode_other": "其他登录方式",
   "agy_sign_in_changed": "此对话创建时 {machine} 上的 Antigravity 使用的是{saved_sign_in}，现在已切换为{current_sign_in}，消息尚未发出。请确认将此对话切换到当前登录方式，或在新对话里继续。",
   "agy_sign_in_changed_here": "此对话创建时这台电脑上的 Antigravity 使用的是{saved_sign_in}，现在已切换为{current_sign_in}，消息尚未发出。请确认将此对话切换到当前登录方式，或在新对话里继续。",
-  "agy_channel_required": "{machine} 上的这段 Antigravity 对话需要其原有账号或渠道才能恢复，消息尚未发出。请改用原启动器或在新对话里继续。",
-  "agy_channel_required_here": "这段 Antigravity 对话需要其原有账号或渠道才能恢复，消息尚未发出。请改用原启动器或在新对话里继续。"
+  "agy_channel_required": "{machine} 上的这段 Antigravity 对话需要其原有账号或渠道才能恢复，消息尚未发出。请改用原有账号或渠道，或在新对话里继续。",
+  "agy_channel_required_here": "这段 Antigravity 对话需要其原有账号或渠道才能恢复，消息尚未发出。请改用原有账号或渠道，或在新对话里继续。"
 }
