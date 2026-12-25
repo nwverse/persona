@@ -1498,6 +1498,7 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 			s.endTaskStart(todoID, st, proto.Session{})
 			return FeedItem{}, agentUnavailable("assistant-tasks.route_no_agent")
 		}
+		chosen := false // the owner chose the engine that goes on, and nothing of the stopped Agent came up again
 		if ownerAnswer && (relay != "" || guard != nil) {
 			owner, _ := ownerAnswerContext(ctx)
 			owner.relay, owner.answer = relay, answer
@@ -1514,10 +1515,12 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 			// A definite refusal started nothing. Record why before the original fallback: a decision answer goes to
 			// its supervisor; verification feedback may start a successor below.
 			s.noteAnswerTakeover(ctx, conversation, todoID, last, resumeErr)
+			runtime, _ := ctx.Value(successorRuntimeKey{}).(string)
+			chosen = runtime != "" && stoppedAgent(last) && agentdelivery.NothingResumed(resumeErr)
 		}
-		if relay != "" || agentdelivery.HasDecisionProbe(ctx) {
-			// A decision answer never starts a successor on its own. Without a handoff already starting, it is
-			// recorded for the supervisor instead.
+		if relay != "" || !chosen && agentdelivery.HasDecisionProbe(ctx) {
+			// A decision answer never starts a successor on its own, only the one the owner chose. Without a handoff
+			// already starting, it is recorded for the supervisor instead.
 			s.endTaskStart(todoID, st, proto.Session{})
 			return FeedItem{}, agentUnavailable("assistant-tasks.route_agents_stopped")
 		}
@@ -1537,7 +1540,7 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 		}
 		s.endTaskStart(todoID, st, started)
 		if err != nil {
-			return FeedItem{}, err
+			return FeedItem{}, agentdelivery.SuccessorStarted(ctx, err)
 		}
 		it, err := s.appendFeed(ctx, conversation, feedRouted, todoID, taskapp.RoutedSuccessorBody(text, started))
 		if err != nil { // the new agent has the text as its first message
