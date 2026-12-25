@@ -1397,3 +1397,104 @@ func TestParseDialogPreservesCommandBoxAndCutCommandRev(t *testing.T) {
 		t.Fatalf("distinct tall cut commands collided: a=(%s,%s) b=(%s,%s)", cutA.Rev, cutA.LegacyRev, cutB.Rev, cutB.LegacyRev)
 	}
 }
+
+func TestSameDialogRejectsCommandBodyCollisionsWithPickerAndDashedLines(t *testing.T) {
+	// Matches internal/node.sameDialog(d, rev): a hub from before #5538 may send LegacyRev.
+	sameDialog := func(d *Dialog, rev string) bool {
+		return d != nil && rev != "" && (d.Rev == rev || d.LegacyRev == rev)
+	}
+	tail := func(text string, n int) string {
+		lines := strings.Split(text, "\n")
+		if len(lines) <= n {
+			return text
+		}
+		return strings.Join(lines[len(lines)-n:], "\n")
+	}
+
+	// Counterexample A: boxed Claude command containing both ▔▔▔ and ASCII -------- in a 40-line window.
+	claudeBase := fixture(t, "claude-2.1.316-danger-rm-120.txt")
+	claudeAlpha := ParseDialog(tail(strings.Replace(claudeBase, "\n rm -f $LAB_SCRATCH/*\n",
+		"\n printf alpha; cat <<'EOF'\n ▔▔▔▔▔▔▔▔\n --------\n EOF\n", 1), DialogLines))
+	claudeBeta := ParseDialog(tail(strings.Replace(claudeBase, "\n rm -f $LAB_SCRATCH/*\n",
+		"\n printf beta; cat <<'EOF'\n ▔▔▔▔▔▔▔▔\n --------\n EOF\n", 1), DialogLines))
+	if claudeAlpha == nil || claudeBeta == nil {
+		t.Fatalf("boxed commands did not parse: alpha=%v beta=%v", claudeAlpha, claudeBeta)
+	}
+	if sameDialog(claudeBeta, claudeAlpha.Rev) || sameDialog(claudeBeta, claudeAlpha.LegacyRev) ||
+		sameDialog(claudeAlpha, claudeBeta.Rev) || sameDialog(claudeAlpha, claudeBeta.LegacyRev) {
+		t.Fatalf("sameDialog matched distinct boxed commands: alpha=(%s,%s) beta=(%s,%s)",
+			claudeAlpha.Rev, claudeAlpha.LegacyRev, claudeBeta.Rev, claudeBeta.LegacyRev)
+	}
+
+	// Counterexample B: borderless Codex exec approval containing ▔▔▔ in a 40-line window.
+	codexBase := fixture(t, "codex-0.163.0-exec-approval-120.txt")
+	codexAlpha := ParseDialog(tail(strings.Replace(codexBase, "  $ curl -sI https://example.com | head -1\n",
+		"  $ curl -sI https://example.com | head -1\n  printf alpha; cat <<'EOF'\n  ▔▔▔▔▔▔▔▔\n  EOF\n", 1), DialogLines))
+	codexBeta := ParseDialog(tail(strings.Replace(codexBase, "  $ curl -sI https://example.com | head -1\n",
+		"  $ curl -sI https://example.com | head -1\n  printf beta; cat <<'EOF'\n  ▔▔▔▔▔▔▔▔\n  EOF\n", 1), DialogLines))
+	if codexAlpha == nil || codexBeta == nil {
+		t.Fatalf("Codex exec approvals did not parse: alpha=%v beta=%v", codexAlpha, codexBeta)
+	}
+	if sameDialog(codexBeta, codexAlpha.Rev) || sameDialog(codexBeta, codexAlpha.LegacyRev) ||
+		sameDialog(codexAlpha, codexBeta.Rev) || sameDialog(codexAlpha, codexBeta.LegacyRev) {
+		t.Fatalf("sameDialog matched distinct Codex exec commands: alpha=(%s,%s) beta=(%s,%s)",
+			codexAlpha.Rev, codexAlpha.LegacyRev, codexBeta.Rev, codexBeta.LegacyRev)
+	}
+
+	// Counterexample C: unboxed long Codex command whose question scrolled off the 40-line DialogRead window and whose
+	// body contains dotted lines, block characters, or a column-0 dotted banner line.
+	rowPad := strings.Repeat("  Row\n", 30)
+	for name, marker := range map[string]string{
+		"indented_dots": "  ........",
+		"block_char":    "  █",
+		"col0_banner":   strings.Repeat(".", 44),
+	} {
+		build := func(tag string) *Dialog {
+			cmd := "  $ curl -sI https://example.com | head -1; printf " + tag + "; cat <<'EOF'\n" + marker + "\n" + rowPad + "  EOF\n"
+			read, _ := DialogRead(strings.Replace(codexBase, "  $ curl -sI https://example.com | head -1\n", cmd, 1))
+			return ParseDialog(read)
+		}
+		a, b := build("alpha"), build("beta")
+		if a == nil || b == nil {
+			t.Fatalf("%s: scrolled unboxed commands did not parse: a=%v b=%v", name, a, b)
+		}
+		if sameDialog(b, a.Rev) || sameDialog(b, a.LegacyRev) || sameDialog(a, b.Rev) || sameDialog(a, b.LegacyRev) {
+			t.Fatalf("%s: sameDialog matched distinct scrolled unboxed commands: a=(%s,%s) b=(%s,%s)",
+				name, a.Rev, a.LegacyRev, b.Rev, b.LegacyRev)
+		}
+	}
+
+	// Bidirectional cross-version LegacyRev compatibility when a historical question sits above a non-question heading:
+	// display Question drops the historical question, while LegacyRev matches the pre-#5538 formula so old/new nodes agree.
+	for name, tc := range map[string]struct {
+		text           string
+		baselineLegacy string
+	}{
+		"historical_hooks_question": {
+			text: "• Did you see Hooks need review?\n\n" +
+				"  Choose an action\n" +
+				"› 1. Review hooks\n" +
+				"  2. Trust all and continue\n" +
+				"  3. Continue without trusting (hooks won't run)\n\n" +
+				"  enter confirm · esc skip\n",
+			baselineLegacy: "88bd077e6ccc",
+		},
+		"ordinary_yes_no_after_history_question": {
+			text: "• Did you see this?\n\n" +
+				"  Choose an action\n" +
+				"› 1. Yes\n" +
+				"  2. No\n\n" +
+				"  enter confirm · esc skip\n",
+			baselineLegacy: "44309d74763e",
+		},
+	} {
+		parsed := ParseDialog(tc.text)
+		if parsed == nil || parsed.Question != "Choose an action" {
+			t.Fatalf("%s: parsed = %+v", name, parsed)
+		}
+		baseline := &Dialog{Rev: parsed.Rev, LegacyRev: tc.baselineLegacy}
+		if !sameDialog(parsed, tc.baselineLegacy) || !sameDialog(baseline, parsed.LegacyRev) {
+			t.Fatalf("%s: LegacyRev mismatch: got %s, want baseline %s", name, parsed.LegacyRev, tc.baselineLegacy)
+		}
+	}
+}
