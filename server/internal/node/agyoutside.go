@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -17,7 +18,6 @@ import (
 // knows runs it (agypresence.go). Holder discovery, language-server selection, and TTL caching live in
 // server/internal/node/agentexec/agy/agyinput/outside.go; this file adapts Node's process/listener hooks and RPC routing.
 
-type agyHolder = agyinput.OutsideHolder
 type agyOutsideCache = agyinput.OutsideCache
 
 // Variables so tests can stand in for the process table, environments, and listeners.
@@ -44,18 +44,18 @@ func agyOutsidePorts() agyinput.OutsideHoldersPorts {
 		},
 		ServerToken: agyServerToken,
 		PresenceOf:  agyPresenceOf,
-		BrainOpen:   func() (map[string][]int, bool) { return agyBrainRead.Get(agyBrainOpen) },
+		BrainOpen:   func() (map[string][]int, bool) { return panebind.CachedBrainOpen(agyBrainOpen) },
 	}
 }
 
-func agyOutsideHolders(ctx context.Context) map[string]agyHolder {
+func agyOutsideHolders(ctx context.Context) map[string]agyinput.OutsideHolder {
 	return agyinput.OutsideHolders(ctx, agyOutsidePorts())
 }
 
 // agyOutsideReachable says, for the session list, whether a message to conversation can go to the agy in a terminal
 // that holds it (a scan at most agyinput.OutsideListTTL old; the send checks again).
 func (n *Node) agyOutsideReachable(conversation string) bool {
-	return n.agyOutside.Reachable(conversation, time.Now(), agyinput.OutsideListTTL, agyPresenceProbeTimeout, agyOutsideHolders)
+	return n.agyOutside.Reachable(conversation, time.Now(), agyinput.OutsideListTTL, panebind.ProbeTimeout, agyOutsideHolders)
 }
 
 // agyOutsideLS is the language server of the agy in a terminal that holds conversation now, when it was started with a
@@ -68,7 +68,7 @@ func agyOutsideLS(ctx context.Context, conversation string) (agyLS, bool) {
 			out[i] = agyinput.OutsideListener{PID: l.pid, Addr: l.addr, Port: l.port}
 		}
 		return out
-	}, loopbackAddress, agyinput.ProbeLSHealth)
+	}, loopbackAddress, nil)
 }
 
 // agyOutsideCall sends a message to, or interrupts, a conversation an agy in a terminal no engine runs has open (above).

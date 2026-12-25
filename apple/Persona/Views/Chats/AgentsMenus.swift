@@ -592,7 +592,7 @@ struct AgentsGroupingMenu: View, Equatable {
     }
 }
 
-/// The personal agents page as one of the list's top-level groups (#140, #16769): on a phone the shell has no other way
+/// The Bots page as one of the list's top-level groups (#140, #16769): on a phone the shell has no other way
 /// there (the iPad and Mac use the toolbar's button). Drawn as a computer's heading is (`HostHeading`): the mark in a
 /// tile, the name a level above the headers under it, how many there are, and a forward chevron, since it opens a page
 /// rather than folding. A lone capsule under the quick filters read as left over once the grouping joined the filter bar.
@@ -614,7 +614,7 @@ struct AgentsPersonalHeading: View {
                         .foregroundStyle(Color.primary)
                         .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
                         .background(Theme.Fill.chip, in: .rect(cornerRadius: Theme.Radius.badge))
-                    Text("Personal Agents")
+                    Text("Bots")
                         .font(compact ? Theme.Font.title : Theme.Font.heading)
                         .foregroundStyle(Color.primary)
                         .lineLimit(1)
@@ -637,7 +637,7 @@ struct AgentsPersonalHeading: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(String(localized: "Personal Agents"))
+        .accessibilityLabel(String(localized: "Bots"))
         .accessibilityValue(count.map { String(localized: "\($0) agents") } ?? "")
         .accessibilityAddTraits(.isButton)
         .accessibilityIdentifier("agents.personal")

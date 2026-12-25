@@ -1131,7 +1131,6 @@ func TestIdleCompactorSweepCapsAndReleasesSlots(t *testing.T) {
 		case <-tick.C:
 		}
 	}
-	_ = startCount
 }
 
 // Migrated from server/internal/node/agy_idle_compact_test.go (TestAgyWarmCompactionRequiresRecentSafeIdle).

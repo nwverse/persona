@@ -3403,10 +3403,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         }
       }
       // Type-anywhere auto-focus into composer (inspired by Moshi-Web)
-      if (view !== "term" && !offlineLine && canCompose && isComposerTypingKey(e)) {
+      const box = composerBox.current;
+      if (view !== "term" && !offlineLine && canCompose && isComposerTypingKey(e, box)) {
         const target = e.target instanceof HTMLElement ? e.target : null;
         if (target && (target.closest(`input, textarea, select, [contenteditable='true'], ${COMPOSER_INPUT}`) || target.isContentEditable)) return;
-        const box = composerBox.current;
         if (!box || !keyTargetsThisPane(box, target)) return;
         const field = box.querySelector<HTMLElement>(COMPOSER_INPUT);
         if (field && !field.matches(":disabled,[aria-disabled=true]") && !field.closest("[hidden],[inert],[aria-hidden=true]")) {
@@ -4648,8 +4648,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // the last line (the injected nudge segments are). The exhaustion feed notice re-anchors Retry to that owner row.
   const exhaustedEmptyOwners = useMemo(() => exhaustedEmptyOwnerIds(taskFeed), [taskFeed]);
   const emptyRetryFor = useCallback((line: ChatLine) => (
-    !detached && !viewingHistory && retryEmptyAllowed(line, lastLine?.id, exhaustedEmptyOwners) ? emptyAction : undefined
-  ), [detached, viewingHistory, emptyAction, lastLine?.id, exhaustedEmptyOwners]);
+    !detached && !viewingHistory && retryEmptyAllowed(line, lastLine?.id, exhaustedEmptyOwners, lines) ? emptyAction : undefined
+  ), [detached, viewingHistory, emptyAction, lastLine?.id, exhaustedEmptyOwners, lines]);
   // the failure notice "Retry" was pressed on: kept here, not in the note, so it stays gone while the session goes through
   // needs-you and back before the hub clears it (iOS ChatView @State retried)
   const [retriedOn, setRetried] = useState<{ chat: string; reason?: string }>();

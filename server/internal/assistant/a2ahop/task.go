@@ -585,6 +585,14 @@ func (s *Engine) A2AStart(ctx context.Context, st a2aStore, cfg assistantwire.A2
 			if err := opts.PrepareLaunch(dev, launch); err != nil {
 				return nil, err
 			}
+			if _, err = ValidateLaunchTarget(s, ctx, cfg, c.Ref, to, contextID, launch); err != nil {
+				return nil, err
+			}
+			if launch.PermissionMode != "" {
+				if launch.PermissionMode, err = s.A2ALaunchPermissionMode(ctx, c.Ref, launch.PermissionMode); err != nil {
+					return nil, err
+				}
+			}
 		}
 		s.admit.Lock()
 		defer s.admit.Unlock()

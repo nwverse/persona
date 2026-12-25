@@ -100,9 +100,7 @@ func TestRecordedDecisionUnknownKeepsReceiptAndRetryIsIdempotent(t *testing.T) {
 		Sends:    func() int { return len(sentToAgent(f)) },
 		Retry: func() {
 			f.answerNode(proto.MethodSessionEchoStatus, deliverytest.DecisionUnseen)
-			f.mu.Lock()
-			f.hello.TodoAnswerDelivery = true
-			f.mu.Unlock()
+			f.setHello(func(h *Hello) { h.TodoAnswerDelivery = true })
 			s.scheduleDecisionAnswer(todo.ID, a.AskedAt)
 		},
 		Told: func() []assistantwire.TodoAnswerDelivery { return answerDeliveriesTold(f) },
@@ -324,41 +322,56 @@ func (st *interruptedDecisionResume) ReleaseTodoAgent(ctx context.Context, todoI
 	return deliverytest.ReleaseWithFault(&st.WakeFault, func() error { return st.database.ReleaseTodoAgent(ctx, todoID, mid, sid, at) })
 }
 func TestRecordedStoppedDecisionRestartHandsBackOnce(t *testing.T) {
-	deliverytest.CheckHandbackRestart(t, todoTestDB, waitFor, func(t *testing.T, database *db.DB, st Store, stop proto.StopCause) deliverytest.Handback {
-		s, f, todo := newDecisionAnswerServiceOn(t, st)
-		askRyokanDecision(t, s, f, todo.ID)
-		a, link := askOf(s, todo.ID), todo.Agents[0]
-		s.stopSuperviseTimers()
-		if stop != "" {
-			worker := stoppedBoxAgent(link.SessionID)
-			worker.Capabilities.StopCause = stop
-			f.setSessions(link.MachineID, worker)
-		} else {
+	deliverytest.CheckHandbackRestart(t, todoTestDB, waitFor, recordedHandback)
+}
+func TestUnconfirmedDecisionGoesToTheSupervisor(t *testing.T) {
+	deliverytest.CheckUnconfirmed(t, todoTestDB, recordedHandback)
+}
+func recordedHandback(t *testing.T, database *db.DB, st Store, stop proto.StopCause) deliverytest.Handback {
+	s, f, todo := newDecisionAnswerServiceOn(t, st)
+	askRyokanDecision(t, s, f, todo.ID)
+	a, link := askOf(s, todo.ID), todo.Agents[0]
+	s.stopSuperviseTimers()
+	f.setHello(func(h *Hello) { h.TodoAnswerDelivery = true })
+	if stop != "" {
+		worker := stoppedBoxAgent(link.SessionID)
+		worker.Capabilities.StopCause = stop
+		f.setSessions(link.MachineID, worker)
+	} else {
+		agentAtWork(f, todo)
+	}
+	replay := func(retell time.Duration) {
+		s.replayPendingDecisionAnswers(t.Context(), retell)
+		deliverytest.Swept(t, waitFor, &s.decisionSends, decisionAnswerSendKey(todo.ID, a.AskedAt))
+	}
+	return deliverytest.Handback{Task: todo.ID, Machine: link.MachineID, Session: link.SessionID, AskedAt: a.AskedAt, Choice: a.Recommend,
+		OnNode: func(method string, reply deliverytest.NodeReply) { f.answerNode(method, reply) },
+		List:   func(rows ...proto.Session) { f.setSessions(link.MachineID, rows...) },
+		Note:   func() string { return acceptedNote(en(), askOf(s, todo.ID)) },
+		Relay:  func() { deliveredSupervisorChoice(t, s, supervisorRef(), a.Recommend, "relayed-answer") },
+		End:    func() { s.supersedeDecision(t.Context(), todo.ID, "The supervisor took it back") },
+		Accept: func() *httptest.ResponseRecorder { return answerAsk(s, todo.ID, map[string]string{}) },
+		AskAgain: func() bool {
+			return s.askConclusion(t.Context(), todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Note: "Another decision"})
+		},
+		Pending: func() bool {
+			return slices.ContainsFunc(pendingFor(s, todo.ID), func(g superviseSignal) bool { return g.Handoff })
+		},
+		Restart: func() {
 			agentAtWork(f, todo)
-		}
-		return deliverytest.Handback{Task: todo.ID, Machine: link.MachineID, Session: link.SessionID, AskedAt: a.AskedAt, Choice: a.Recommend,
-			OnNode: func(method string, reply deliverytest.NodeReply) { f.answerNode(method, reply) },
-			Accept: func() *httptest.ResponseRecorder { return answerAsk(s, todo.ID, map[string]string{}) },
-			AskAgain: func() bool {
-				return s.askConclusion(t.Context(), todoNow(s, todo.ID), conclusionInput{Outcome: outcomeDecide, Note: "Another decision"})
-			},
-			Pending: func() bool {
-				return slices.ContainsFunc(pendingFor(s, todo.ID), func(g superviseSignal) bool { return g.Handoff })
-			},
-			Restart: func() {
-				agentAtWork(f, todo)
-				s = newServiceOn(t, f, database)
-				s.stopSuperviseTimers()
-				setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-				_, err := s.acceptAskLocked(todo.ID)
-				mustDo(t, err)
-			},
-			Replay:  func() { s.replayPendingDecisionAnswers(t.Context(), 0) },
-			Wake:    func() { wakeRound(s) },
-			Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
-			Sent:    func() []map[string]any { return assistantSendsTo(f, "conv1") },
-		}
-	})
+			s = newServiceOn(t, f, database)
+			s.stopSuperviseTimers()
+			setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+			_, err := s.acceptAskLocked(todo.ID)
+			mustDo(t, err)
+		},
+		Replay:    func() { replay(0) },
+		Reconnect: func() { replay(24 * time.Hour) },
+		Told:      func() []assistantwire.TodoAnswerDelivery { return answerDeliveriesTold(f) },
+		Wake:      func() { wakeRound(s) },
+		Receipt:   func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
+		Sent:      func() []map[string]any { return assistantSendsTo(f, "conv1") },
+	}
 }
 func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 	deliverytest.CheckAGYDecisionIdentity(t, func(t *testing.T, pane string) deliverytest.AGYDecisionFixture {
