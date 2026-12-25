@@ -709,10 +709,60 @@ func (h *Hub) proxy(method string, params func(*http.Request) any) http.HandlerF
 	})
 }
 
-func (h *Hub) formatHTTPItems(r *http.Request, rows []proto.Item) []proto.Item {
+func (h *Hub) formatHTTPItems(r *http.Request, m *Machine, rows []proto.Item, latestPage, latestComplete bool) []proto.Item {
 	lang := h.requestLang(r)
+	if latestPage {
+		rows = h.markSettledReplyPlaceholders(r.Context(), m, r.PathValue("sid"), rows, latestComplete)
+	}
 	return clientItemsCompat(lang, h.requestWants(r, featureCardRing), h.requestWants(r, featureMarkdownCloseout),
 		h.requestWants(r, proto.FeatureToolViews), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
+}
+
+// markSettledReplyPlaceholders asks the owning manager's existing feed for the recovery notice. The manager remains
+// the source of the recovery state; the hub only changes the client projection after recovery has settled.
+func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid string, rows []proto.Item, latestComplete bool) []proto.Item {
+	if m == nil || sid == "" || len(rows) == 0 {
+		return rows
+	}
+	row, listed := m.session(sid)
+	if !listed || !m.isAssistant(row) {
+		return rows
+	}
+	owner := h.sessionOwner(m.cfg.ID, sid)
+	call := transcripttext.Caller(h.managerCaller(owner))
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	return transcripttext.MarkSettled(callCtx, m.cfg.ID, sid, rows, latestComplete, call)
+}
+
+// refreshSettledReplyProjection republishes the latest page after the manager's missing-reply notice settles a
+// placeholder. It runs only for an open subscriber and never sends or resumes a turn.
+func (h *Hub) refreshSettledReplyProjection(sid string) {
+	m, ok := h.assistantMachineForSession(sid)
+	if !ok {
+		return
+	}
+	key := [2]string{m.cfg.ID, sid}
+	h.mu.Lock()
+	subscribed := h.audienceLocked().subs[key] != nil
+	h.mu.Unlock()
+	if !subscribed {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var raw json.RawMessage
+	if err := m.call(ctx, "session.items", map[string]any{
+		"session_id": sid, "turns": 1, "lazy_images": true,
+	}, &raw); err != nil {
+		return
+	}
+	owner := h.sessionOwner(m.cfg.ID, sid)
+	out, ok := transcripttext.RefreshPage(ctx, m.cfg.ID, sid, raw, transcripttext.Caller(h.managerCaller(owner)))
+	if !ok {
+		return
+	}
+	m.onEvent("session.items", out)
 }
 
 // sessionItems serves lazy images only when requested.
@@ -812,9 +862,11 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		hasNewer := res.MoreAfter() || res.More() || atoi(q.Get("before_seq")) > 0 || atoi(q.Get("through_seq")) > 0
 		h.noteInlineViewPage(m.cfg.ID, sid, res.Items(), res.History(), hasNewer)
 	}
-	res.SetItems(h.formatHTTPItems(r, res.Items()))
+	latestPage := atoi(q.Get("before_seq")) == 0 && atoi(q.Get("through_seq")) == 0
+	latestComplete := !res.HasMore() && !res.MoreAfter() && !res.More()
+	res.SetItems(h.formatHTTPItems(r, m, res.Items(), latestPage, latestComplete))
 	// Allow binding a pending live Hub TTFT on latest-page / incremental reads while keeping historical pages read-only.
-	allowBind := atoi(q.Get("before_seq")) == 0 && atoi(q.Get("through_seq")) == 0 && principalOf(r.Context()).Role != roleReadOnly && !res.Stale()
+	allowBind := latestPage && principalOf(r.Context()).Role != roleReadOnly && !res.Stale()
 	h.ttft.Annotate(m.cfg.ID, sid, res.Items(), allowBind)
 	if q.Get("lazy_images") == "1" {
 		res.SetItems(proto.WithoutImageData(res.Items()))
@@ -890,7 +942,14 @@ func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine
 		h.asstOf(h.sessionOwner(m.cfg.ID, r.PathValue("sid"))).notify(assistantwire.EventSessionItems, assistantwire.SessionItems{MachineID: m.cfg.ID, SessionID: r.PathValue("sid"),
 			Items: []proto.Item{it}})
 	}
-	full.Item = h.formatHTTPItems(r, []proto.Item{it})[0]
+	full.Item = h.formatHTTPItems(r, m, []proto.Item{it}, true, true)[0]
+	if it.RuntimePlaceholder && transcript.ReplyPlaceholder(it.Text) {
+		owner := h.sessionOwner(m.cfg.ID, r.PathValue("sid"))
+		callCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		full.Item = transcripttext.MarkItem(callCtx, m.cfg.ID, r.PathValue("sid"), it, m.call,
+			transcripttext.Caller(h.managerCaller(owner)))
+	}
 	writeItemsJSON(w, full)
 }
 
@@ -2785,7 +2844,10 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 		if !res.Stale() {
 			h.noteInlineViewPage(m.cfg.ID, sid, res.Items(), res.History(), res.MoreAfter())
 		}
-		items := clientItemsCompat(c.lang(), c.has(featureCardRing), c.has(featureMarkdownCloseout), c.has(proto.FeatureToolViews), transcripttext.Items(c.lang(), h.withInjected(res.Items())))
+		latestPage := page == 0 && since == 0
+		latestComplete := !res.HasMore() && !res.MoreAfter() && !res.More()
+		items := h.markSettledReplyPlaceholders(ctx, m, sid, res.Items(), latestPage && latestComplete)
+		items = clientItemsCompat(c.lang(), c.has(featureCardRing), c.has(featureMarkdownCloseout), c.has(proto.FeatureToolViews), transcripttext.Items(c.lang(), h.withInjected(items)))
 		if lazy {
 			items = proto.WithoutImageData(items)
 		}
