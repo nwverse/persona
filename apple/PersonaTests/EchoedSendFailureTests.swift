@@ -181,6 +181,7 @@ struct EchoedSendFailureTests {
         try await until { next.chat(key).pending.first?.state == .failed }
         #expect(hub.sent("GET", op(sent.id)).count > before, "the next launch did not ask")
         #expect(next.chat(key).pending.map(\.id) == [sent.id] && next.chat(key).pending.first?.mayHaveArrived == true)
+        #expect(next.toast?.message == AppModel.mayHaveArrived, "the bubble only has a mark: nothing says to look before sending again")
         #expect(hub.sent("POST", messages).count == posts, "typed a second time")
     }
 
@@ -199,6 +200,7 @@ struct EchoedSendFailureTests {
         model.flushOutbox()
         try await until { model.chat(key).pending.first?.state == .failed }
         #expect(model.chat(key).pending.first?.state == .failed && model.chat(key).pending.first?.mayHaveArrived == true)
+        #expect(model.toast?.message == AppModel.mayHaveArrived, "nothing says to look before sending again")
         #expect(hub.sent("POST", messages).isEmpty)
     }
 
@@ -510,10 +512,7 @@ extension EchoedSendFailureTests {
         defer { gate.open = true }
         answer(hub, receipts, fate, gate)
         let features = SyncHub.features.filter { fate != .noReceipts || $0 != "client_ops" } + (withSwitch ? ["engine_switch"] : [])
-        let row: [String: JSONValue] = withSwitch ? [
-            "agent": .string("claude"), "launcher": .string("claude"), "pane_id": .string("herdr:1"),
-            "capabilities": .object(["read": .bool(true), "send": .bool(true), "model": .bool(true)]),
-            "pending_switch": .object(["launcher": .string("codex"), "agent": .string("codex"), "at": .string("2026-11-12T10:00:00Z")])] : [:]
+        let row = withSwitch ? Self.switching : [:]
         var (model, socket) = try await connected(hub, gate, features: features, row: row)
         defer { finish(model) }
 
@@ -628,5 +627,161 @@ extension EchoedSendFailureTests {
         asked.open = true
         try await until { model.flushingOutbox.isEmpty }
         #expect(model.chat(key).pending.isEmpty && hub.sent("POST", messages).isEmpty)
+    }
+
+    // MARK: Beside the table
+
+    /// A chat whose row waits for a switch to another Agent engine.
+    private static let switching: [String: JSONValue] = [
+        "agent": .string("claude"), "launcher": .string("claude"), "pane_id": .string("herdr:1"),
+        "capabilities": .object(["read": .bool(true), "send": .bool(true), "model": .bool(true)]),
+        "pending_switch": .object(["launcher": .string("codex"), "agent": .string("codex"), "at": .string("2026-11-12T10:00:00Z")])]
+
+    /// A message that left a while ago and has had no answer.
+    private func unanswered(_ text: String, secondsAgo: TimeInterval = 30) -> PendingMessage {
+        var message = PendingMessage(text: text, images: [])
+        message.createdAt = Date.now.addingTimeInterval(-secondsAgo)
+        message.dispatched = true
+        message.state = .waiting
+        return message
+    }
+
+    /// Three times the same words, all without an answer, and two lines with them: each bubble goes by its own receipt.
+    @Test func theSameWordsThreeTimesEachGoByTheirOwnReceipt() async throws {
+        let hub = FakeHub(), gate = Gate(), receipts = Receipts()
+        gate.answers = false
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        let sent = [unanswered("继续", secondsAgo: 30), unanswered("继续", secondsAgo: 20), unanswered("继续", secondsAgo: 10)]
+        let ids = sent.map { $0.id.uuidString.lowercased() }
+        receipts.kept = [ids[0]: "done", ids[2]: "done"] // the second never arrived
+        for (message, id) in zip(sent, ids) {
+            hub.on("GET", op(message.id)) { _ in
+                guard let state = receipts.kept[id] else { throw APIError(status: 404, message: "no such op") }
+                return Data(#"{"state":"\#(state)"}"#.utf8)
+            }
+        }
+        hub.on("POST", messages) { request in
+            let id = (request.headers[OpRetry.header] ?? "").lowercased()
+            receipts.posted.append(id)
+            if receipts.kept[id] != "done" { receipts.typed.append(id) }
+            receipts.kept[id] = "done"
+            return Data(#"{"ok":true}"#.utf8)
+        }
+        model.chat(key).pending = sent
+        try await line(1, model, socket, gate)
+        try await line(2, model, socket, gate)
+        try await until {
+            model.flushOutbox()
+            return model.chat(key).pending.map(\.state) == [.sent, .sent]
+        }
+        #expect(model.chat(key).pending.map(\.id) == [sent[1].id, sent[2].id])
+        #expect(receipts.typed == [ids[1]], "\(receipts.typed)")
+        try await line(3, model, socket, gate, id: sent[2].id)
+        #expect(model.chat(key).pending.map(\.id) == [sent[1].id], "a line took another message's bubble")
+    }
+
+    /// Paired again with the same hub: it does not show the old receipt, and refuses the id. Nothing is typed, and it is said.
+    @Test func afterPairingAgainNothingIsTypedTwice() async throws {
+        let hub = FakeHub(), gate = Gate()
+        gate.open = true
+        gate.error = APIError(status: 409, message: "This id was used before", fields: ["code": "op_id_reused"])
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        let sent = unanswered("继续")
+        model.chat(key).pending = [sent]
+        try await line(1, model, socket, gate)
+        model.flushOutbox()
+        try await until { model.chat(key).pending.first?.state == .failed }
+        #expect(model.chat(key).pending.map(\.id) == [sent.id] && model.chat(key).pending.first?.mayHaveArrived == true)
+        #expect(model.toast?.message == AppModel.mayHaveArrived && hub.sent("POST", messages).count == 1)
+    }
+
+    /// The hub could not be asked when the words of a failed message came. It is asked again once the app has caught up.
+    @Test func aFailedBubbleIsAskedAboutAgainAfterACatchUp() async throws {
+        let hub = FakeHub(), gate = Gate()
+        gate.error = Self.unknown
+        gate.open = true
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        #expect(model.sendNow(key, text: "继续"))
+        try await until { model.chat(key).pending.first?.state == .failed }
+        let failed = try #require(model.chat(key).pending.first)
+        hub.on("GET", op(failed.id)) { _ in throw URLError(.notConnectedToInternet) }
+        try await line(1, model, socket, gate)
+        try await until { !hub.sent("GET", op(failed.id)).isEmpty }
+        #expect(model.chat(key).pending.map(\.id) == [failed.id])
+        hub.on("GET", op(failed.id), json: #"{"state":"done"}"#)
+        model.connection.onCaughtUp?()
+        try await until { model.chat(key).pending.isEmpty }
+        #expect(model.chat(key).pending.isEmpty, "it stays beside its own copy")
+        #expect(hub.sent("POST", messages).count == 1)
+    }
+
+    /// The words took the bubble, and the send ended with an error that says nothing of the message (a proxy's). The hub has it:
+    /// the bubble does not stay. It never saw it: the bubble is there, and Retry sends it once, under its id.
+    @Test(arguments: [true, false]) func anErrorThatProvesNothingIsCheckedToo(arrived: Bool) async throws {
+        let hub = FakeHub(), gate = Gate()
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        let sent = try await sendBehind(model, socket, hub, gate)
+        if arrived { hub.on("GET", op(sent.id), json: #"{"state":"done"}"#) }
+        gate.error = APIError(status: 520, message: "Web server returned an unknown error")
+        gate.open = true
+        try await until { !hub.sent("GET", op(sent.id)).isEmpty && model.chat(key).pending.isEmpty == arrived }
+        #expect(!hub.sent("GET", op(sent.id)).isEmpty, "nobody asked the hub")
+        #expect(model.chat(key).pending.map(\.state) == (arrived ? [] : [.failed]) && model.echoed.isEmpty)
+        #expect(hub.sent("POST", messages).count == 1)
+        guard !arrived else { return }
+        gate.error = nil
+        model.retry(key, try #require(model.chat(key).pending.first))
+        try await until { model.chat(key).pending.first?.state == .sent }
+        let posts = hub.sent("POST", messages).compactMap { $0.headers[OpRetry.header]?.lowercased() }
+        #expect(posts == [sent.id, sent.id].map { $0.uuidString.lowercased() })
+    }
+
+    /// Two without an answer: an ordinary one, whose words then came, and after it one with an Agent switch. The switch has to end
+    /// before anything else goes, so it goes first; neither holds up the other.
+    @Test(arguments: [true, false]) func anOlderMessageDoesNotHoldUpASwitch(olderArrived: Bool) async throws {
+        let hub = FakeHub(), gate = Gate()
+        gate.open = true
+        gate.error = Self.noAnswer
+        let (model, socket) = try await connected(hub, gate, features: SyncHub.features + ["engine_switch"], row: Self.switching)
+        defer { finish(model) }
+        #expect(model.sendNow(key, text: "And then the tests", isOwnerComposer: true))
+        try await until { model.chat(key).pending.first?.state == .waiting }
+        let switching = try #require(model.chat(key).pending.first), older = unanswered("继续")
+        try #require(switching.state == .waiting && switching.switchIntent != nil)
+        model.chat(key).pending.insert(older, at: 0)
+        if olderArrived { hub.on("GET", op(older.id), json: #"{"state":"done"}"#) }
+        try await line(1, model, socket, gate)
+        gate.error = nil
+        try await until {
+            model.flushOutbox()
+            return model.chat(key).pending.allSatisfy { $0.state == .sent }
+        }
+        #expect(model.chat(key).pending.map(\.state) == (olderArrived ? [.sent] : [.sent, .sent]), "one holds up the other")
+        let posts = hub.sent("POST", messages).compactMap { $0.headers[OpRetry.header]?.lowercased() }
+        #expect(posts == ([switching.id, switching.id] + (olderArrived ? [] : [older.id])).map { $0.uuidString.lowercased() }, "\(posts)")
+    }
+
+    /// Send in the hand-off sheet is a new message: when nobody knows whether the first one went, the sheet says to look first.
+    @Test(arguments: [true, false]) func aHandOffThatMayHaveGoneSaysSo(proxyError: Bool) async throws {
+        let hub = FakeHub(), gate = Gate()
+        gate.open = true
+        gate.error = proxyError ? APIError(status: 520, message: "Web server returned an unknown error") : Self.noAnswer
+        let (model, _) = try await connected(hub, gate)
+        defer { finish(model) }
+        var result: InboxHandOffModel.AgentSendResult?
+        let sending = Task { @MainActor in result = await model.sendForHandOff(key, text: "继续") }
+        defer { sending.cancel() }
+        try await until { model.chat(key).pending.first?.state == (proxyError ? .failed : .waiting) }
+        if !proxyError {
+            try #require(model.chat(key).pending.first?.state == .waiting)
+            model.chat(key).pending[0].stalledSince = Date.now.addingTimeInterval(-OutboxWait.connectedLimit)
+            model.flushOutbox()
+        }
+        try await until { result != nil }
+        #expect(try #require(result).delivered == false && result?.error == AppModel.mayHaveArrived, "\(result?.error ?? "nothing")")
     }
 }

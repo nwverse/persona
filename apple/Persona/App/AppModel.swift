@@ -1232,7 +1232,10 @@ final class AppModel {
             #endif
         }
         applyPersonaPalette()
-        connection.onCaughtUp = { [weak self] in self?.flushOutbox() }
+        connection.onCaughtUp = { [weak self] in
+            self?.flushOutbox()
+            self?.askAboutFailed()
+        }
         let leaving = [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification]
         for name in leaving {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { @Sendable [weak self] _ in
