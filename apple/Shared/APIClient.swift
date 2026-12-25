@@ -568,6 +568,10 @@ nonisolated struct APIClient: Sendable {
                 data = try await answer(LocalRequest(method: method, path: path, query: query.filter { !$0.value.isEmpty }, repeated: repeated,
                                                      body: try body.map { try JSON.encoder.encode(AnyEncodable($0)) }, headers: headers, timeout: timeout))
             } catch var error as APIError {
+                if let body = error.rawBody {
+                    error.fields.merge(APIError.fields(in: body)) { _, wire in wire }
+                    error.details = try? JSON.decoder.decode(JSONValue.self, from: body)
+                }
                 error.requestPath = path
                 notifyIfIncompatible(error)
                 throw error
@@ -2245,19 +2249,52 @@ nonisolated struct APIClient: Sendable {
                  startedAt = "started_at", lastActivity = "last_activity", usageUnknown = "usage_unknown"
         }
     }
-    func sessionInfo(_ k: SessionKey) async throws -> SessionInfo { try await get(sp(k) + "/info") }
+    private func infoPath(_ key: SessionKey) -> String {
+        "/api/v1/sessions/\(Self.pathPart(key.machineID))/\(Self.pathPart(key.sessionID))/info"
+    }
 
-    /// Older list endpoints omit archived rows. Some hubs can still serve the archived snapshot through /info.
-    func archivedSessionInfo(_ key: SessionKey) async throws -> Session? {
-        let path = "/api/v1/sessions/\(Self.pathPart(key.machineID))/\(Self.pathPart(key.sessionID))/info"
+    func sessionInfo(_ k: SessionKey) async throws -> SessionInfo {
+        let data = try await request("GET", infoPath(k))
+        return try await Task.detached(priority: .userInitiated) {
+            let body = try JSON.decoder.decode(JSONValue.self, from: data)
+            guard SessionInfoResolution.matches(body, machine: k.machineID, session: k.sessionID),
+                  body["deleted"] != .bool(true), body["status"] != .string("deleted") else {
+                throw URLError(.cannotParseResponse)
+            }
+            return try JSON.decoder.decode(SessionInfo.self, from: data)
+        }.value
+    }
+
+    /// This fallback belongs only to navigation. Delivery checks must use the list.
+    func sessionInfoDetail(_ key: SessionKey) async throws -> SessionDetailAnswer {
+        let data: Data
         do {
-            var row = try await getDecodedOffMain(path, as: Session.self)
-            guard row.isArchivedAgent, row.sessionID == key.sessionID, row.machineID.isEmpty || row.machineID == key.machineID else { return nil }
-            row.machineID = key.machineID
-            return stamp(row)
-        } catch let error as APIError where [404, 405, 501].contains(error.status) {
-            return nil
+            data = try await request("GET", infoPath(key))
+        } catch let error as APIError {
+            switch error.sessionFailure(for: key) {
+            case .notFound: return SessionDetailAnswer(confirmedMissing: true)
+            case .nonDetail:
+                return SessionDetailAnswer(hidden: error.status == 404 && error.code == "session_hidden",
+                                           unsupported: error.status == 405 || error.status == 501)
+            default: throw error
+            }
         }
+        let lookup = sessionLookup
+        let row = try await Task.detached(priority: .userInitiated) { () -> Session? in
+            let body = try JSON.decoder.decode(JSONValue.self, from: data)
+            let result = SessionInfoResolution.detail(body, machine: key.machineID, session: key.sessionID, lookup: lookup)
+            guard result == .archived || result == .unlisted else { return nil }
+            var row = try JSON.decoder.decode(Session.self, from: data)
+            row.machineID = key.machineID
+            if result == .unlisted {
+                row.unlisted = true
+                row.canFork = false
+                row.pendingSwitch = nil
+                row.capabilities = .history
+            }
+            return row
+        }.value
+        return SessionDetailAnswer(row: row.map { stamp($0) })
     }
 
     func archivedAgents(machine: String? = nil) async throws -> [Session] {
@@ -2276,7 +2313,7 @@ nonisolated struct APIClient: Sendable {
         var kind: String
         var from: String?
         var to: String?
-        /// For "set": "now", or "restart" for a restart into it that waits for the turn to end; empty from an older node.
+        /// For "set": "now", "restart" (waits for the turn to end), or "resume" (saved for next start); empty from an older node.
         var applied: String?
         /// Who asked: "device", "hub" (the hub's own token), "extension".
         var actorKind: String?
@@ -2316,16 +2353,45 @@ nonisolated struct APIClient: Sendable {
             case queueEffort = "queue_effort", cancelQueuedModel = "cancel_queued_model"
         }
     }
+    /// Decoded response from `POST …/modes` (`pending_effort` for queued live effort; `applied` such as `"resume"` or `"restart"`).
+    nonisolated struct ModesAnswer: Decodable, Equatable, Sendable {
+        var pendingEffort: String?
+        var applied: String?
+
+        init(pendingEffort: String? = nil, applied: String? = nil) {
+            self.pendingEffort = Self.trimmed(pendingEffort)
+            self.applied = Self.trimmed(applied)
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case pendingEffort = "pending_effort"
+            case applied
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            pendingEffort = Self.trimmed((try? c.decodeIfPresent(String.self, forKey: .pendingEffort)).flatMap { $0 })
+            applied = Self.trimmed((try? c.decodeIfPresent(String.self, forKey: .applied)).flatMap { $0 })
+        }
+
+        private static func trimmed(_ value: String?) -> String? {
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }
+    }
+
     /// Changes a session's permission mode, effort level and / or model (nil leaves it); a TUI agent takes a second or two.
     @discardableResult
-    func setModes(_ k: SessionKey, permissionMode: String? = nil, effort: String? = nil, model: String? = nil, queueEffort: Bool = false) async throws -> String? {
+    func setModes(_ k: SessionKey, permissionMode: String? = nil, effort: String? = nil, model: String? = nil, queueEffort: Bool = false) async throws -> ModesAnswer {
         let body = ModesBody(permissionMode: permissionMode, effort: effort, model: model, queueEffort: queueEffort ? true : nil)
         let data = try await post(sp(k) + "/modes", body: body, timeout: 30)
-        struct Answer: Decodable {
-            var pendingEffort: String?
-            enum CodingKeys: String, CodingKey { case pendingEffort = "pending_effort" }
-        }
-        return (try? JSON.decoder.decode(Answer.self, from: data))?.pendingEffort
+        return Self.modesAnswer(data)
+    }
+
+    nonisolated static func modesAnswer(_ data: Data) -> ModesAnswer {
+        (try? JSON.decoder.decode(ModesAnswer.self, from: data)) ?? ModesAnswer()
     }
 
     /// What the node did with a queued model or its cancellation (docs/protocol/protocol.md "Queuing a model change").
@@ -4042,7 +4108,7 @@ extension APIClient {
         do {
             // The shipped hub reads the JSON body, including when mirroring the manager's acknowledgement.
             data = try await request("DELETE", path, query: target, body: target)
-        } catch let error as APIError where error.code == "conversation_deleted" {
+        } catch let error as APIError where error.sessionFailure(for: key) == .deleted {
             return
         }
         struct Response: Decodable { let ok: Bool; let deleted: Bool }

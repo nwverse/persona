@@ -94,7 +94,8 @@ export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, 
   } catch (err) {
     // A gateway or an older hub can return its own 404. Only the operation lookup can prove there is no receipt.
     missing = err instanceof ApiError && err.status === 404 && err.isJson && err.code === "not_found" && err.body.error === "no such operation";
-    unavailable = !missing;
+    // For one whose words the chat shows, a hub that has no receipts to read is an answer: it would wait for good.
+    unavailable = !missing && !(entry.copied && err instanceof ApiError && err.status === 404);
   }
   const judged = judge(op, missing, entry, mid, sid);
   if (judged) return judged;

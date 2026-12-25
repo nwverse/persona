@@ -1959,7 +1959,7 @@ function ComposerBody({
             ))}
           </div>
         )}
-        <div data-composer-toolbar data-dictating={dictating || undefined} className={cx("flex min-w-0 flex-nowrap items-center gap-1 [@media(pointer:coarse)]:gap-2", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
+        <div data-composer-toolbar data-dictating={dictating || undefined} className={cx("flex min-w-0 flex-nowrap items-center", dictating && "[&>*:not([data-dictation-control])]:!hidden")}>
           <input
             ref={fileInput}
             type="file"

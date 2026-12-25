@@ -374,3 +374,21 @@ func ProbeBrainHolders(ctx context.Context, terminals []int, files func(context.
 	}
 	return open, ctx.Err() == nil
 }
+
+// ArchiveMethod reports whether method is a native archive or unarchive RPC call.
+func ArchiveMethod(method string) bool {
+	return method == "session.archive" || method == "session.archive_guarded" || method == "session.unarchive"
+}
+
+// OpenCallNeedsPresence reports whether method targeting an agy conversation drives agy
+// and must check terminal presence before forwarding. Reads, unwatch, seen, echo_status,
+// and archive/unarchive calls whose owning runtime does not advertise caps.archive never drive agy.
+func OpenCallNeedsPresence(method string, awayRead bool, runtimeArchives func() bool) bool {
+	if awayRead || method == "session.unwatch" || method == "session.seen" || method == "session.echo_status" {
+		return false
+	}
+	if ArchiveMethod(method) {
+		return runtimeArchives != nil && runtimeArchives()
+	}
+	return true
+}

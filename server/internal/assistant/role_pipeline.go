@@ -375,6 +375,16 @@ func (s *Service) resolveRoleWorker(ctx context.Context, t Todo, d assistantwire
 	if pick != nil && pick.QuotaBlocked {
 		return resolved, nil, errors.New(pick.QuotaNote)
 	}
+	if bc := s.todoBoundaryConstraints(t.ID, confirmed); bc.Active() {
+		resolved.BoundaryConstraints = bc
+		m, ok := s.machineByName(ctx, cmp.Or(string(resolved.Machine), d.Machine))
+		if !ok {
+			m = Device{ID: cmp.Or(string(resolved.Machine), d.Machine)}
+		}
+		if err := s.requireNodeBoundary(m, bc); err != nil {
+			return resolved, nil, err
+		}
+	}
 	return resolved, pick, nil
 }
 func (s *Service) startRoleWorker(ctx context.Context, t Todo, resolved assistantwire.ResolvedLaunchWire, pick *models.TierPick, confirmed *PlanTask, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
@@ -384,6 +394,9 @@ func (s *Service) startRoleWorker(ctx context.Context, t Todo, resolved assistan
 	}
 	if resolved.Capability == "readonly" {
 		params["readonly"] = true
+	}
+	if bc := proto.MergeBoundaryConstraints(resolved.BoundaryConstraints, s.todoBoundaryConstraints(t.ID, confirmed)); bc.Active() {
+		resolved.BoundaryConstraints, params[proto.ParamBoundaryConstraints] = bc, bc
 	}
 	if pick != nil && pick.Tier.Orchestrator != (proto.OrchestratorConfig{}) {
 		params["orchestrator"] = pick.Tier.Orchestrator
