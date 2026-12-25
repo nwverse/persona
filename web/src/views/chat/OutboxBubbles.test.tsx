@@ -152,6 +152,25 @@ describe("OutboxBubbles", () => {
     ]);
   });
 
+  it("hides ordinary Retry and Clear-and-send when a definite failed entry lost its images", async () => {
+    await initI18n("en");
+    const lost = entry({
+      id: "lost-definite",
+      text: "Check the attached image",
+      state: "failed",
+      newId: true,
+      lostImages: true,
+      clearable: "stale computer draft",
+      error: "refused",
+    });
+    act(() => root.render(<OutboxBubbles mid="m" sid="s" entries={[lost]} />));
+    const alert = host.querySelector('[role="alert"]');
+    expect(alert).not.toBeNull();
+    expect([...alert!.querySelectorAll("button")].map((button) => button.textContent)).toEqual([
+      t("chat-outboxbubbles.delete"),
+    ]);
+  });
+
   it("shows neutral waiting-echo copy without presetting Check for a delivered working degraded bubble", async () => {
     await initI18n("en");
     const delivered = entry({

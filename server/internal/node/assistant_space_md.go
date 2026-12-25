@@ -39,6 +39,11 @@ var spaceNow = time.Now
 // errSpaceMDTooLarge: the SPACE.md is over spaceMDLimit; it is edited on the computer, not here.
 var errSpaceMDTooLarge = errors.New("SPACE.md is larger than 64 KB")
 
+// digestOf is the hex SHA-256 of s.
+func digestOf(s string) string {
+	return spacedocadapt.Read(s).Digest
+}
+
 // assistantSpaceMD answers assistant.space_md for the track directory c names.
 func (n *Node) assistantSpaceMD(_ context.Context, c assistantwire.SpaceMDCall) (assistantwire.SpaceMD, error) {
 	if c.Dir == "" || strings.Contains(c.Dir, "..") {

@@ -371,6 +371,27 @@ def _reply_suffix(value, fallback):
     return suffix if len(suffix) >= AGENT_SUFFIX_LEAST else fallback
 
 
+def _append_reply_suffix(raw, suffix):
+    """Appends suffix once on a trailing line, deduplicating any trailing standalone suffix lines already present."""
+    raw = (raw or "").rstrip()
+    suffix = (suffix or "").strip()
+    if not suffix:
+        return raw
+    if not raw:
+        return "\n\n" + suffix
+    lines = raw.splitlines()
+    stripped_any = False
+    while lines and lines[-1].strip() == suffix:
+        lines.pop()
+        stripped_any = True
+        while lines and not lines[-1].strip():
+            lines.pop()
+    if stripped_any:
+        body = "\n".join(lines).rstrip()
+        return (body + "\n\n" + suffix) if body else suffix
+    return raw + "\n\n" + suffix
+
+
 class Connector:
     def __init__(self, backend, store, hub, rules="", suffix="", prefix="", retention_days=KEEP_DAYS, command_threads=(),
                  trusted_rules=(), *, guest_suffix=""):
@@ -1373,7 +1394,7 @@ class Connector:
         root = (m.get("root") or "").strip()
         in_topic = root not in ("", "0") and self._in_topic(m, root)
         try:
-            self._channel_out("guest-refusal:" + m["id"], m["chat"], reason + "\n\n" + self.guest_suffix,
+            self._channel_out("guest-refusal:" + m["id"], m["chat"], _append_reply_suffix(reason, self.guest_suffix),
                               root if in_topic else m["id"], reply_in_thread=in_topic, account=me)
         except (RpcError, sqlite3.Error) as error:
             self._log("telling a guest their request was refused failed: %s" % type(error).__name__)
@@ -1836,7 +1857,7 @@ class Connector:
         if not p.get("reply_to") and p.get("kind") == PUSH:
             if not signed_in:
                 raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
-            text = raw + "\n\n" + self.suffix
+            text = _append_reply_suffix(raw, self.suffix)
             return self._channel_out("channel:" + ref, None, text, None, account=me)
         guest = self.store.guest_request(p.get("reply_to") or "") if p.get("reply_to") else None
         if guest is not None:
@@ -1855,7 +1876,7 @@ class Connector:
         command_reply_in_thread = getattr(command_route, "reply_in_thread", None)
         target_root, reply_in_thread = self._reply_target(request, command_reply_in_thread)
         suffix = route.options.get("suffix", self.suffix).strip() if route else self.suffix
-        text = raw + ("\n\n" + suffix if suffix else "")
+        text = _append_reply_suffix(raw, suffix)
 
         def render():
             route.invalidate(self.store, request, raw)
@@ -2004,7 +2025,7 @@ class Connector:
         if request is not None and self._guest_quote_request(request) and self._guest_human_reply_exists(request, root, me):
             self._log("guest answer suppressed: owner replied in the same quote chain")
             return {"suppressed": True}
-        text = raw + "\n\n" + self.guest_suffix
+        text = _append_reply_suffix(raw, self.guest_suffix)
         out = self._channel_out("channel:" + ref, guest["chat"], text,
                                 root if in_topic else guest["id"], reply_in_thread=in_topic, account=me)
         self.store.mark_guest_answered(guest["id"])

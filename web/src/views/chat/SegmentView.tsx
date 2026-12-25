@@ -83,6 +83,7 @@ import {
 // a finished reply's Sources row (#9132): its chunk loads only for a turn that looked something up on the web
 const TurnSources = lazy(() => import("./TurnSources").then((m) => ({ default: m.TurnSources })));
 // Source messages load when the transcript contains an automatic or relayed input.
+const RewindSlot = lazy(() => import("./RewindSlot").then((m) => ({ default: m.RewindSlot })));
 const SourceMessage = lazy(() => import("./SourceMessage").then((m) => ({ default: m.SourceMessage })));
 // botmux sessions as in Lark: only a botmux session's chat needs them
 const BotmuxPart = lazy(() => import("./BotmuxMessages"));
@@ -557,7 +558,7 @@ export const SegmentView = memo(function SegmentView({
    *  it as a chip while the exchange runs, or once it was cut short (PlanCard.tsx PlanHead). */
   plan?: LatestPlan;
 }) {
-  const { preparingWindow, subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children } = useChatContext();
+  const { watchSegment, preparingWindow, subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children } = useChatContext();
   const processBlocks = useMessageProcessBlocks();
   const turnDone = !live && !seg.turnContinues;
   const showFinishedDetails = turnDone && !trace;
@@ -695,6 +696,7 @@ export const SegmentView = memo(function SegmentView({
   // short-lived owner. Reserve its collapsed height until the permanent row takes over.
   const mounted = !preparingWindow || !internalReview || live;
   const [reviewOpen, setReviewOpen] = useExpanded(`${scope}review:${seg.id}`);
+  const rewindsHere = Boolean(useChatActions()?.rewind?.open);
   useReveal(scope, internalReview ? revealIds : [], () => {
     if (reviewOpen) return;
     setReviewOpen(true);
@@ -706,6 +708,8 @@ export const SegmentView = memo(function SegmentView({
       {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} onContentChange={live ? setToolViewsPresent : undefined} /></Suspense>}
     </>
   );
+  // A message the owner did not type has no menu of its own: "Rewind to here" goes with it (RewindSlot).
+  const rewindHere = rewindsHere && !approvalResult && seg.user && !isOwnMessage(seg.user) && <Suspense fallback={null}><RewindSlot msg={seg.user} trace={trace} /></Suspense>;
   const segmentBody = (
     <Fragment>
       {/* the first message the conversation's new engine got (#5054): the switch divider above it, the user's words below */}
@@ -726,6 +730,7 @@ export const SegmentView = memo(function SegmentView({
           : seg.user.from ? <PeerMessage msg={seg.user} mid={mid} sid={sid} />
           : isLoopTick(seg.user) ? <LoopTick msg={seg.user} />
           : <UserBubble msg={seg.user} mid={mid} sid={sid} lineId={resolvedLineId} turnLive={(live || seg.turnWaiting === true) && !seg.steps.length && !seg.answer} />))}
+      {rewindHere}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {/* a Persona conversation's upstream refusal says why on this line, its notice drawing nothing (#23233) */}
       {seg.modelChange?.refusal && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} refusal={seg.modelChange.refusal} />}
@@ -778,7 +783,7 @@ export const SegmentView = memo(function SegmentView({
     </Fragment>
   );
   return (
-    <section className="flex flex-col gap-3.5" style={{ "--seg-est": `${estimate}px` } as CSSProperties} data-segment data-segment-identity={identity} data-comment-turn={seg.user?.id}>
+    <section ref={watchSegment} className="flex flex-col gap-3.5" style={{ "--seg-est": `${estimate}px` } as CSSProperties} data-segment data-segment-identity={identity} data-comment-turn={seg.user?.id}>
       {mounted ? (
         internalReview ? (
           <div data-internal-card-review={internalReview.source} className="rounded-control border border-line bg-inset/60 px-3 py-2">

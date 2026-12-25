@@ -23,6 +23,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -267,7 +268,8 @@ type runtimeConn struct {
 	// An assistant runtime vouches for descendants' MCP servers (mcpAssistantOf); hostPIDs records verified sibling desktop PIDs.
 	pid            int
 	procID         osproc.ProcIdentity
-	sameUser       bool // the process at the other end of the runtime socket runs as this node's user
+	proc           nodekit.RuntimeProcess // pid and its parents, as it connected
+	sameUser       bool                   // the process at the other end of the runtime socket runs as this node's user
 	hostPIDs       []int
 	hostProcIDs    map[int]osproc.ProcIdentity
 	sessionPIDs    map[int]string              // live worker PID -> session ID (reported via runtime.session_pids)
@@ -401,6 +403,13 @@ func (h *runtimeConn) supportsResolveCall() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.ready && h.daemon == "" && h.hello.Caps.ResolveCall
+}
+
+// closes says whether it can close a session.
+func (h *runtimeConn) closes() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.Close
 }
 
 // agent is the agent its sessions run.

@@ -265,8 +265,9 @@ var movedClusters = []struct {
 	// W8-2c (#33387) folded the flat node/transcripttail reader into sessionexec/transcripttail; W10-2g moved it to
 	// node/sessionexec/transcripttail.
 	{"node", "node/sessionexec/transcripttail", nil, nil},
-	// Assistant TUI submit (#33116) extracted from the retained assistant_tui_*.go family.
-	{"node", "node/tuisubmit", nil, nil},
+	// Assistant TUI submit (#33116) extracted from the retained assistant_tui_*.go family; W12-1 (#40559, Refs #33387)
+	// folded it into the coarse node/assistant domain as assistant/tuisubmit.
+	{"node", "node/assistant/tuisubmit", nil, nil},
 	// Scoped memory selection (#29628) moved into the coarse node/localext domain by W8-1b (#33387); the localext row
 	// above locks its List/File exports out of the root. The visualization guard (#33227) was folded into node/secgate
 	// by W8-1d #33387 (see the node/secgate row above).

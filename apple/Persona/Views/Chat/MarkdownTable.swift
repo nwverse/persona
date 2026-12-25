@@ -201,7 +201,10 @@ nonisolated enum MarkdownTableText {
     /// A cell's words styled as the cell draws them (`CellFonts`), so they are measured as wide as they are drawn: inline
     /// code measured in the body font made a column of code narrower than drawn, and a table planned to fit ran past
     /// the reply's right edge (#39801).
-    private static func styledCell(_ source: String, fonts: CellFonts) -> NSAttributedString {
+    /// A link whose words are a code span is measured without its address (brackets in it are escaped): in a link the parser does
+    /// not say that words are code, and in a chat every span is in one that copies it (`CodeCopyMarkdown`).
+    private static func styledCell(_ written: String, fonts: CellFonts) -> NSAttributedString {
+        let source = written.contains("`](") ? written.replacingOccurrences(of: #"\[(\u2007*(?:`[^`]{1,400}`|``.{1,400}?``))\]\((?:[^)\\\s]|\\.)*\)"#, with: "$1", options: .regularExpression) : written
         // Most cells need only the plain-text conversion. Parse possible strong and code runs with Markdown's escape and
         // nesting rules, including strong text inside links and literal asterisks inside code spans.
         if source.contains("**") || source.contains("__") || source.contains("`") || source.contains("\\"),
@@ -300,7 +303,8 @@ nonisolated enum MarkdownTableText {
         var wordStart = text.startIndex
         for index in text.indices {
             let character = text[index]
-            if character.isASCII && !character.isWhitespace { continue }
+            // A figure space breaks no line: a file's icon stays with its name (`PathMarkdown.mark`).
+            if character.isASCII && !character.isWhitespace || character == "\u{2007}" { continue }
             if wordStart < index { widest = max(widest, width(wordStart..<index)) }
             let next = text.index(after: index)
             if !character.isWhitespace { widest = max(widest, width(index..<next)) }
@@ -484,6 +488,8 @@ struct FittedTableCell: View {
             }
             .relativeLineSpacing(.em(0.15))
             .multilineTextAlignment(alignment)
+            // The cell's own words, not the translation under them.
+            .pressableLinks(config.content).formulaBaselines(config.content)
         let horizontal: HorizontalAlignment = switch alignment {
         case .leading: .leading
         case .center: .center

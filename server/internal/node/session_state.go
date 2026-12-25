@@ -29,6 +29,7 @@ type stateFile struct {
 	// and switchShare.drain releases switchShare.mu before adoptSwitch takes it.
 	persistMu             sync.Mutex
 	mu                    sync.Mutex
+	visitorNotes          sync.Mutex              // noteVisitorProcesses alone, before the others
 	Sessions              map[string]sessionState `json:"sessions"`
 	olderStarts           map[string]bool
 	startAliases          map[string]string
@@ -252,11 +253,16 @@ type sessionState struct {
 	InheritedTitle string `json:"inherited_title,omitempty"`
 	// PendingRewindAnchor, PendingRewindCutUUID, and PendingRewindReset persist an assistant conversation
 	// rewind until the next user message opens the replacement branch (assistant_rewind.go, #18238).
-	PendingRewindAnchor  string              `json:"pending_rewind_anchor,omitempty"`
-	PendingRewindCutUUID string              `json:"pending_rewind_cut_uuid,omitempty"`
-	PendingRewindReset   bool                `json:"pending_rewind_reset,omitempty"`
-	ContentTaint         *proto.ContentTaint `json:"content_taint,omitzero"`
-	contentTaintCleared  bool                `json:"-"`
+	PendingRewindAnchor  string `json:"pending_rewind_anchor,omitempty"`
+	PendingRewindCutUUID string `json:"pending_rewind_cut_uuid,omitempty"`
+	PendingRewindReset   bool   `json:"pending_rewind_reset,omitempty"`
+	// PendingRewindCut is what a rewind waiting for its next message left out; RewindCuts the ones already followed by one
+	// whose transcript does not show it by itself (transcript/rewind_point.go).
+	PendingRewindCut    *assistantwire.RewindCut   `json:"pending_rewind_cut,omitempty"`
+	RewindCuts          []assistantwire.RewindCut  `json:"rewind_cuts,omitempty"`
+	RewindHeld          []assistantwire.RewindHeld `json:"rewind_held,omitempty"` // go in again before anything newer (sendHeld)
+	ContentTaint        *proto.ContentTaint        `json:"content_taint,omitzero"`
+	contentTaintCleared bool                       `json:"-"`
 }
 
 func newState() *stateFile { return &stateFile{Sessions: map[string]sessionState{}} }

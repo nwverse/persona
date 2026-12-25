@@ -37,6 +37,15 @@ func (c *Component) finishFailure(result taskAttemptResult) (proto.Session, erro
 }
 
 func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool, transientAttempt int, dispatch *scheduledDispatchTracker) taskAttemptResult {
+	if t.owned() {
+		return c.runOwnedSlotOnce(t, due, now, manual, retried, dispatch)
+	}
+	if t.scriptMode() {
+		return c.runScriptTaskOnce(t, due, now, manual, retried, dispatch)
+	}
+	if !t.agentMode() {
+		return taskAttemptResult{task: t, err: errUnsupportedTaskMode, handled: true}
+	}
 	policy := taskExecutionPolicyOf(c.host.Hello(context.Background()))
 	ctx := devicewire.WithTaskExecutionWait(devicewire.WithTaskExecutionEvidence(dispatch.ctx))
 	workload := quotaroute.WorkloadBackgroundRoutine
@@ -112,6 +121,11 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	// A retry continues a run that was already admitted. A one-off follow-up must never be condition-skipped.
 	hasRunIf := !manual && !retried && t.Repeat != RepeatOnce && t.RunIf != nil
 	if hasRunIf {
+		if dispatch.definition != "" {
+			if err := dispatch.check(ctx); err != nil {
+				return taskAttemptResult{task: t, run: run, err: err, handled: true}
+			}
+		}
 		checkTask := t
 		if checkTask.startsFresh() || (checkTask.SessionID != "" && !checkTask.PushesOnlyAsked() && c.quietConversation(ctx, checkTask.SessionID)) {
 			checkTask.SessionID = ""
@@ -207,12 +221,6 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 			}
 			sc.Mu.Unlock()
 		}
-		t.StateRunKey = c.OpenTaskStateDraft()
-		defer func() {
-			if !draftHandedOff {
-				c.takeTaskStateDraft(t.StateRunKey)
-			}
-		}()
 	}
 	if kb {
 		t.kbDir = knowledgeDir // the hint names where the knowledge base is, not the default
@@ -228,6 +236,14 @@ func (c *Component) runTaskOnce(t Task, due, now time.Time, manual, retried bool
 	t.promptRunID = run.ID
 	if err != nil {
 		return taskAttemptResult{task: t, run: run, err: err}
+	}
+	if t.Repeat != RepeatOnce {
+		t.StateRunKey = c.OpenTaskStateDraftFor(t.ID, run.ID)
+		defer func() {
+			if !draftHandedOff {
+				c.takeTaskStateDraft(t.StateRunKey)
+			}
+		}()
 	}
 	isolateScheduledConversation(&t, c.mayBeMainNow(ctx))
 	c.host.RetargetFormerMainTask(ctx, &t, &run)

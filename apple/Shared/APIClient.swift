@@ -490,7 +490,7 @@ nonisolated struct APIClient: Sendable {
         guard path == base || path.hasPrefix(base + "/") || path.hasPrefix(base + "?"),
               query["space"]?.isEmpty != false, !path.contains("space=") else { return false }
         let parts = path.dropFirst(base.count).split(separator: "?", maxSplits: 1).first?.split(separator: "/") ?? []
-        if parts.count == 3 && parts[0] == "conversations" && parts[2] == "pin" { return true }
+        if parts.count == 3 && parts[0] == "conversations" && (parts[2] == "pin" || parts[2] == "project") { return true }
         return !(parts.count > 1 && parts[0] == "conversations")
     }
 
@@ -2642,6 +2642,16 @@ nonisolated struct APIClient: Sendable {
         /// conversation-backed direction leads can be pinned/unpinned independently without ending supervision.
         /// Missing or null decodes as `false`; clients gate the 2-section orthogonal UI strictly on `true`.
         @DefaultFalse var conversationPinsOrthogonal: Bool = false
+        /// The sidebar's groups of chats in the owner's order (#25940), each a tag and its color; `[]` is a saved choice of
+        /// none. Nil while none was ever saved and from an older hub: All chats' filter entries stand in
+        /// (`ConversationGroups.groups`).
+        @OddIsNil var conversationGroups: [ConversationGroup]?
+        /// Whether this hub and manager take group edits checked against the list acted on. Missing or null decodes as
+        /// `false`: the groups are drawn and not edited.
+        @DefaultFalse var conversationGroupsConditional: Bool = false
+        /// All chats' tag filter entries the owner chose, in order (#12018). Nil while they are automatic (every tag in
+        /// use) and from an older hub.
+        @OddIsNil var conversationTagFilters: [String]?
         var agentCardSupervision: String?
         var agentCardsToOwner: Bool?
         enum CodingKeys: String, CodingKey {
@@ -2694,14 +2704,19 @@ nonisolated struct APIClient: Sendable {
             case pinnedConversations = "pinned_conversations"
             case conversationPinsSupported = "conversation_pins_supported"
             case conversationPinsOrthogonal = "conversation_pins_orthogonal"
+            case conversationGroups = "conversation_groups"
+            case conversationGroupsConditional = "conversation_groups_conditional"
+            case conversationTagFilters = "conversation_tag_filters"
         }
 
-        /// Neither the live total nor the pin capabilities are confirmed by a disk snapshot after a restart or downgrade.
+        /// Neither the live total nor the pin and group capabilities are confirmed by a disk snapshot after a restart or
+        /// downgrade.
         func strippingLiveFields() -> AssistantState {
             var copy = self
             copy.sidebar = nil
             copy.conversationPinsSupported = false
             copy.conversationPinsOrthogonal = false
+            copy.conversationGroupsConditional = false
             return copy
         }
 
@@ -2753,15 +2768,19 @@ nonisolated struct APIClient: Sendable {
         var external: Bool?
         var machineID: String?
         var sessionID: String?
+        var notes: String?
+        var notesAt: String?
 
         init(id: String, name: String? = nil, ended: Bool? = nil, external: Bool? = nil,
-             machineID: String? = nil, sessionID: String? = nil) {
+             machineID: String? = nil, sessionID: String? = nil, notes: String? = nil, notesAt: String? = nil) {
             self.id = id
             self.name = name
             self.ended = ended
             self.external = external
             self.machineID = machineID
             self.sessionID = sessionID
+            self.notes = notes
+            self.notesAt = notesAt
         }
 
         init(from decoder: Decoder) throws {
@@ -2772,11 +2791,14 @@ nonisolated struct APIClient: Sendable {
             external = (try? c.decodeIfPresent(Bool.self, forKey: .external)) ?? nil
             machineID = (try? c.decodeIfPresent(String.self, forKey: .machineID)) ?? nil
             sessionID = (try? c.decodeIfPresent(String.self, forKey: .sessionID)) ?? nil
+            notes = (try? c.decodeIfPresent(String.self, forKey: .notes)) ?? nil
+            let rawNotesAt: String? = (try? c.decodeIfPresent(String.self, forKey: .notesAt)) ?? nil
+            notesAt = rawNotesAt?.isEmpty == false ? rawNotesAt : nil
         }
 
         private enum CodingKeys: String, CodingKey {
-            case id, name, ended, external
-            case machineID = "machine_id", sessionID = "session_id"
+            case id, name, ended, external, notes
+            case machineID = "machine_id", sessionID = "session_id", notesAt = "notes_at"
         }
     }
     /// Receipt returned by `POST` and `DELETE /api/v1/assistant/conversations/{id}/pin` (#31269).
@@ -4038,6 +4060,7 @@ extension APIClient {
         var sortByActivity: Bool? = nil
         var showFilter: Bool? = nil
         var hideAgentIntroducedUnread: Bool? = nil
+        var hideDispatchedAgents: Bool? = nil
         /// The Agents list's order every device follows (#18750): `priority`, `updated` or `structural`, "" while nobody
         /// chose one; nil from an older hub, where the app keeps its own (`AgentsDisplayStore.sort`, #21953).
         var sort: String? = nil
@@ -4049,6 +4072,7 @@ extension APIClient {
             case sortByActivity = "sort_by_activity"
             case showFilter = "show_filter"
             case hideAgentIntroducedUnread = "hide_agent_introduced_unread"
+            case hideDispatchedAgents = "hide_dispatched_agents"
             case sort
         }
     }
@@ -4068,6 +4092,8 @@ extension APIClient {
     }
 
     func setAgentsHideAgentIntroducedUnread(_ enabled: Bool) async throws -> AgentsDisplaySettings { try await putAgentsDisplay(["hide_agent_introduced_unread": enabled]) }
+
+    func setAgentsHideDispatchedAgents(_ enabled: Bool) async throws -> AgentsDisplaySettings { try await putAgentsDisplay(["hide_dispatched_agents": enabled]) }
 
     /// Saves the Agents list's order on the hub (`PUT {"sort": word}`, #18750), returning the acknowledged values.
     func setAgentsSort(_ word: String) async throws -> AgentsDisplaySettings {
@@ -4239,6 +4265,52 @@ nonisolated struct DefaultEmptyPins: Codable, Equatable, Sendable {
     }
 }
 
+/// One of the sidebar's groups of Persona chats (`conversation_groups`, #25940): the tag its chats carry, and the hub's
+/// word for its color, kept as sent. An edit names the exact list it was made on, so a color this app does not know is
+/// not changed on the way. An entry without one of the two reads as empty there, and never drops the settings.
+nonisolated struct ConversationGroup: Codable, Hashable, Sendable {
+    var tag: String
+    var color: String
+
+    init(tag: String, color: String) {
+        self.tag = tag
+        self.color = color
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tag = (try? c.decode(String.self, forKey: .tag)) ?? ""
+        color = (try? c.decode(String.self, forKey: .color)) ?? ""
+    }
+
+    static func == (a: Self, b: Self) -> Bool { ExactText(a.tag) == ExactText(b.tag) && a.color == b.color }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(ExactText(tag))
+        hasher.combine(color)
+    }
+}
+
+/// A name as the hub and the web compare it, byte by byte. Swift's own `==` takes "é" for "e" and an accent after it, so
+/// two tags the hub keeps apart would be one.
+nonisolated struct ExactText: Hashable, Sendable {
+    private let bytes: [UInt8]
+    init(_ text: String) { bytes = Array(text.utf8) }
+}
+
+/// A setting that reads as nil when it is missing, null or not what this app expects, so one odd value never drops every
+/// other setting with it. Nil is left out when written, so a snapshot tells a saved empty list from none.
+@propertyWrapper
+nonisolated struct OddIsNil<Value: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+    var wrappedValue: Value?
+
+    init(wrappedValue: Value? = nil) { self.wrappedValue = wrappedValue }
+    init(from decoder: Decoder) throws { wrappedValue = try? decoder.singleValueContainer().decode(Value.self) }
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(wrappedValue)
+    }
+}
+
 /// Decodes an optional/omitted/null `Bool` capability flag as `false` so legacy hubs and cached Codable snapshots
 /// decode without migration (#31269).
 @propertyWrapper
@@ -4269,8 +4341,18 @@ nonisolated extension KeyedDecodingContainer {
         try decodeIfPresent(type, forKey: key) ?? DefaultEmptyPins()
     }
 
+    func decode<Value>(_ type: OddIsNil<Value>.Type, forKey key: Key) throws -> OddIsNil<Value> {
+        try decodeIfPresent(type, forKey: key) ?? OddIsNil()
+    }
+
     func decode(_ type: DefaultFalse.Type, forKey key: Key) throws -> DefaultFalse {
         try decodeIfPresent(type, forKey: key) ?? DefaultFalse()
+    }
+}
+
+nonisolated extension KeyedEncodingContainer {
+    mutating func encode<Value>(_ value: OddIsNil<Value>, forKey key: Key) throws {
+        try encodeIfPresent(value.wrappedValue, forKey: key)
     }
 }
 

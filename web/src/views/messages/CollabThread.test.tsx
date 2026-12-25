@@ -7,10 +7,28 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import type { AgentSession } from "../../lib/agents";
 import type { CollabGroupDetail } from "../../lib/collab";
+import { getState } from "../../lib/store";
 import type { MessagingSourceProvider } from "../../lib/messaging-sources";
 import type { Interaction, Session } from "../../lib/types";
+import type { PublicPlacements } from "../../lib/ui-placements-client";
 import { seatCandidates, seatMember } from "./CollabGroupModal";
 import { CollabThread, mentionsIn, turnApproval } from "./CollabThread";
+import { MESSAGES_WORKSPACE_TOOLBAR_REGION } from "./messages-workspace-placements";
+import { MESSAGES_COLLABORATION_CHAIR_ADVICE, MESSAGES_COLLABORATION_NEXT_ROUND, MESSAGES_COLLABORATION_RESULT_LINKS } from "./roundtable-placements";
+
+const placements = vi.hoisted(() => ({ value: undefined as PublicPlacements | undefined }));
+vi.mock("../../lib/ui-placements-client", async (original) => ({
+  ...(await original<typeof import("../../lib/ui-placements-client")>()),
+  usePublicUIPlacements: () => placements.value,
+}));
+
+/** The owner's Interface layout with these message actions turned on. */
+const turnedOn = (...ids: string[]) => {
+  const bucket = { scope: "global", region_id: MESSAGES_WORKSPACE_TOOLBAR_REGION,
+    entries: ids.map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } })) };
+  return { layout: { owner: { kind: "hub_public", hub_scope: "hub", manager_id: "m" }, revision: "1", baseline: [bucket], overrides: [] },
+    recommendation: { digest: "d", baseline: [bucket] } } as unknown as PublicPlacements;
+};
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -93,6 +111,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  placements.value = undefined;
   act(() => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
@@ -237,6 +256,77 @@ describe("CollabThread", () => {
     expect(summary()).toBeUndefined();
     expect(host.querySelector('[data-testid="collab-active-run"]')?.textContent).toContain("Implementer · Codex");
     expect(provider.send).not.toHaveBeenCalled();
+  });
+
+  it("leaves another round to the owner and only asks the chair for a suggestion", async () => {
+    const d = groupDetail();
+    const run = d.active_run!;
+    run.policy = { mode: "roundtable", chair_id: "implementer" };
+    run.roundtable_phase = "feedback_window";
+    run.active_turn = undefined;
+    d.members[1].role = "chair";
+    d.next_round = { available: true };
+    stubCollabFetch(d);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const button = (key: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === t(key));
+    // Both actions start hidden: the page is as it was, with the summary alone.
+    expect(button("messages.collab_next_round")).toBeUndefined();
+    expect(button("messages.collab_advice")).toBeUndefined();
+    expect(host.textContent).toContain(t("messages.collab_summary_prompt"));
+    placements.value = turnedOn(MESSAGES_COLLABORATION_NEXT_ROUND, MESSAGES_COLLABORATION_CHAIR_ADVICE);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const posts = () => calls.filter((c) => c.method === "POST").map((c) => c.url.replace(/^.*\/collab/, ""));
+    await act(async () => button("messages.collab_advice")!.click());
+    expect(posts()).toEqual(["/groups/grp_1/runs/run_7/advice"]);
+    // The refusal comes from the server's limits, with the way forward; the summary stays possible.
+    d.next_round = { available: false, limit: "no_new_evidence" };
+    await act(async () => button("messages.collab_next_round")!.click());
+    expect(posts()).toEqual(["/groups/grp_1/runs/run_7/advice", "/groups/grp_1/runs/run_7/next-round"]);
+    expect(button("messages.collab_next_round")).toBeUndefined();
+    expect(button("messages.collab_advice")).toBeUndefined();
+    expect(host.textContent).toContain(t("messages.collab_round_no_evidence"));
+    expect(button("messages.collab_summary")).toBeDefined();
+    d.next_round = { available: false, limit: "timeout_guardrail" };
+    await act(async () => button("messages.collab_summary")!.click());
+    expect(host.textContent).toContain(t("messages.collab_round_spent"));
+  });
+
+  it("links the result only on the owner's click, the chair's suggestions included", async () => {
+    const d = groupDetail();
+    const run = d.active_run!;
+    d.active_run = undefined;
+    run.status = "converged";
+    run.active_turn = undefined;
+    run.resolution = { summary: "Two weeks.", linked_todo_ids: ["todo_old"], proposed_todo_ids: ["todo_1"], proposed_card_ref: "ix_9" };
+    d.runs = [run];
+    stubCollabFetch(d);
+    const before = getState().todos;
+    Object.assign(getState(), { todos: [{ id: "todo_1", title: "Release cadence" }, { id: "todo_2", title: "Done one", done_at: "2026-12-01T00:00:00Z" }] });
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    expect(host.querySelector('[data-testid="collab-links"]')).toBeNull(); // starts hidden
+    placements.value = turnedOn(MESSAGES_COLLABORATION_RESULT_LINKS);
+    await act(async () => root.render(<CollabThread provider={collabProvider()} conversationId="grp_1" />));
+    const links = host.querySelector('[data-testid="collab-links"]')!;
+    const select = links.querySelector("select")!;
+    const saved = () => calls.filter((c) => c.method === "PUT").map((c) => [c.url.replace(/^.*\/collab/, ""), JSON.parse(c.body!)]);
+    expect(links.textContent).toContain(t("messages.collab_links", { names: "todo_old" }));
+    expect([...select.options].map((o) => o.value)).toEqual(["", "todo:todo_1", "card:ix_9", "drop:todo_old"]);
+    expect(select.options[1].textContent).toBe(t("messages.collab_link_suggested", { name: "Release cadence" }));
+    expect(saved()).toEqual([]);
+    const pick = async (value: string) => act(async () => {
+      select.value = value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    const path = "/groups/grp_1/runs/run_7/links";
+    await pick("todo:todo_1");
+    await pick("drop:todo_old");
+    await pick("card:ix_9");
+    expect(saved()).toEqual([
+      [path, { todo_ids: ["todo_old", "todo_1"], decision_card_ref: "" }],
+      [path, { todo_ids: [], decision_card_ref: "" }],
+      [path, { todo_ids: ["todo_old"], decision_card_ref: "ix_9" }],
+    ]);
+    Object.assign(getState(), { todos: before });
   });
 
   it("shows no controls to a read-only viewer", async () => {

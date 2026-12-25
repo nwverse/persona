@@ -483,6 +483,13 @@ class GuestReplySuffixTest(unittest.TestCase):
             ("c_me", "update\n\nOwner AI", None),
         ])
 
+    def test_guest_answer_already_ending_with_guest_suffix_is_not_duplicated(self):
+        self.initialize({"agent_reply_suffix": "Owner AI", "guest_dm_reply_suffix": "Guest AI"})
+        self.c.on_message(guest_message())
+        self.c.store.register_guest_request("g1", CHAT, GUEST, time.time())
+        self.c.channel_send({"ref": "guest_dup", "reply_to": "g1", "text": "answer\n\nGuest AI", "kind": "answer"})
+        self.assertEqual(self.backend.sent, [(CHAT, "answer\n\nGuest AI", "g1")])
+
     def test_guest_suffix_inherits_or_trims_to_the_same_limits(self):
         long = "A" * AGENT_SUFFIX_MOST
         for owner, guest, expected in (

@@ -38,6 +38,7 @@ import { ago, sessionTitle, shortPath } from "./lib/format";
 import type { Session } from "./lib/types";
 import { useTabLookup } from "./lib/tab-lookup";
 import { ConnectionPill } from "./views/ConnectionPill";
+import { watchEdgeAuthPreservation } from "./lib/edge-auth-notice";
 import { NARROW, useKeyboardFrame, useMedia } from "./lib/viewport";
 import { usePhoneNavMode } from "./lib/phone-nav";
 import { connect, disconnect, getState, reset, subscribe, type State, useHubUnreachable, useStore } from "./lib/store";
@@ -149,9 +150,9 @@ const FileOpenPage = lazyPage(() => import("./views/FileOpenPage").then((m) => m
 const ReportPage = lazyPage(() => import("./views/ReportPage").then((m) => m.ReportPage));
 const Knowledge = lazyPage(() => import("./views/knowledge/Knowledge").then((m) => m.Knowledge), { routes: ["kb"] });
 const TasksBasicPage = lazyPage(() => import("./views/tasks/TasksBasicPage").then((m) => m.TasksBasicPage), { routes: ["tasks"] });
-const ScopedTasksPage = lazyPage(() => import("./views/TodosLinkPages").then((m) => m.ScopedTasksPage), { listed: false });
+const ScopedTasksPage = lazyPage(() => import("./views/TodosLinkPages").then((m) => m.ScopedTasksPage), { listed: false, page: true });
 // an address that is no page (lib/router.ts "not-found"): loaded only by one
-const NotFound = lazyPage(() => import("./views/NotFound").then((m) => m.NotFound));
+const NotFound = lazyPage(() => import("./views/NotFound").then((m) => m.NotFound), { page: true });
 
 // A closed side panel is not part of startup. Keep it mounted after first use so its hooks preserve focus and layout.
 function SidePanelHost() {
@@ -529,6 +530,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const route = useRoute();
   // an error report's breadcrumb: the kind of page only (its name), never the ids or the query in its address
   useEffect(() => navigationCrumb(route.name), [route.name]);
+  useEffect(() => watchEdgeAuthPreservation(), []);
   const conn = useStore((s) => s.conn);
   const readOnlySession = useStore((s) => s.readOnlySession);
   const readOnlyExpiresAt = useStore((s) => s.readOnlyExpiresAt);

@@ -230,8 +230,9 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
       setBusy(false);
     }
   };
-  const attentionFinding = attention ? (matchedSummary?.last_finding || lastRework?.findings[0] || currentAttempt?.summary || "") : "";
-  const attentionHead = matchedSummary?.last_head || lastRework?.head || currentAttempt?.head || "";
+  // Older managers put unrestricted diagnostic text in last_finding.
+  const attentionFinding = attention ? matchedSummary?.human_reason : undefined;
+  const attentionHead = attention ? shortHead(matchedSummary?.last_head || lastRework?.head || currentAttempt?.head) : "";
   const needsInput = workflow && !stopped && (state === "needs_user" || turn?.waiting ||
     (state === "pending_review" && workflow.userCheck));
   return (
@@ -322,9 +323,9 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
           onSelect: () => void swapTo(r.role),
         }))} />
       )}
-      {!workflow && ((rework && lastRework && (lastRework.findings.length > 0 || lastRework.head)) || attentionFinding) && (
+      {!workflow && (attentionFinding || attentionHead) && (
         <div data-role-pipeline-findings className="flex min-w-0 items-center gap-1.5 px-4 pb-1.5 text-xs text-orange">
-          {attentionHead && <span className="shrink-0 font-mono text-ink-3">{shortHead(attentionHead)}</span>}
+          {attentionHead && <span className="shrink-0 font-mono text-ink-3">{attentionHead}</span>}
           {attentionFinding && <span className="min-w-0 truncate">{attentionFinding}</span>}
         </div>
       )}

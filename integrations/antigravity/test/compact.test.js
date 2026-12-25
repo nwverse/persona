@@ -218,7 +218,7 @@ rl.on('line', (line) => {
   assert.deepEqual(cp.compact, { pre_tokens: 250000 })
 })
 
-async function setupCompactRuntime(t, { summaryStepCount = 2, promptHandler, runtimeOptions, initialEpoch }) {
+async function setupCompactRuntime(t, { summaryStepCount = 2, promptHandler, runtimeOptions, initialEpoch, prior = [], wakes = [] }) {
   const dir = mkdtempSync(join(tmpdir(), 'agy-compact-settle-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const agyDir = join(dir, 'agy')
@@ -235,6 +235,7 @@ async function setupCompactRuntime(t, { summaryStepCount = 2, promptHandler, run
     { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: AT, content: '<USER_REQUEST>\nhi\n</USER_REQUEST>' },
     { step_index: 1, type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', created_at: AT, content: 'Before compact.', input_tokens: 4000, cache_read_tokens: 246000, output_tokens: 100 },
   ]
+  for (const step of prior) initialSteps.push({ step_index: initialSteps.length, created_at: AT, ...step })
   writeFileSync(transcriptPath, initialSteps.map((s) => JSON.stringify(s)).join('\n') + '\n')
 
   const dbPath = join(agyDir, 'conversation_summaries.db')
@@ -258,6 +259,8 @@ if (process.argv.includes('models')) { console.log('test-model\\tTest Model'); p
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n')
 const rl = createInterface({ input: process.stdin })
 let promptIndex = 0, firstPrompt
+const wakes = ${JSON.stringify(wakes)}
+const initialCount = ${initialSteps.length}
 const ctx = { rawId: ${JSON.stringify(RAW)}, transcriptPath: ${JSON.stringify(transcriptPath)}, dbPath: ${JSON.stringify(dbPath)}, at2: ${JSON.stringify(AT2)}, at3: ${JSON.stringify(AT3)}, appendFileSync, DatabaseSync,
   waitForRelease: (reply) => {
     const check = setInterval(() => {
@@ -402,9 +405,10 @@ function compactThenKeepWorking({ msg, idx, text, send, ctx }) {
     }, 20)
   }
   if (idx === 0) {
-    globalThis.nextStep = 2
+    globalThis.nextStep = initialCount
     step({ step_index: globalThis.nextStep++, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` })
     if (existsSync(ctx.transcriptPath + '.wake')) step({ step_index: globalThis.nextStep++, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', content: 'Background task finished.' })
+    for (const wake of wakes) step({ step_index: globalThis.nextStep++, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', ...wake })
     once('.checkpoint', () => {
       step({ step_index: globalThis.nextStep++, type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE', content: '# Resuming from compaction', input_tokens: 3000, cache_read_tokens: 2000, output_tokens: 500 })
       const answer = () => {
@@ -458,8 +462,32 @@ function compactFlags({ transcriptPath: transcript }) {
   return { flag: (name) => writeFileSync(transcript + name, ''), prompts, answered }
 }
 
-for (const params of [{ text: '/compact' }, { text: '/compact keep decisions', compact_only: true },
-  { text: '/compact in brief', silent_compaction: true }]) {
+const restart = '[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.'
+const wrapped = (body, sender = 'system') => `<SYSTEM_MESSAGE>\n[Message] timestamp=${AT2} sender=${sender} priority=MESSAGE_PRIORITY_LOW content=${body}\n</SYSTEM_MESSAGE>`
+const child = '00000000-0000-4000-8000-000000000002'
+const maintenance = [{ text: '/compact' }, { text: '/compact keep decisions', compact_only: true },
+  { text: '/compact in brief', silent_compaction: true }]
+
+for (const params of maintenance) {
+  for (const content of [wrapped(restart), restart]) {
+    test(`${params.text} cancels after an idle ${content === restart ? 'bare' : 'wrapped'} restart and starts a fresh turn`, async t => {
+      const setup = await setupCompactRuntime(t, { promptHandler: compactThenKeepWorking, wakes: [{ content }] })
+      const { node, row, transcriptPath } = setup
+      const { flag, prompts } = compactFlags(setup)
+      flag('.ack-cancel')
+      flag('.checkpoint')
+      await node.peer.call('session.send', { session_id: SESSION, ...params })
+      await until('checkpoint cancellation', () => existsSync(transcriptPath + '.cancel'))
+      assert.equal(readFileSync(transcriptPath + '.cancel', 'utf8'), RAW + '\n')
+      await node.peer.call('session.send', { session_id: SESSION, text: 'next', client_msg_id: 'next' })
+      flag('.release')
+      await until('next reply', () => row()?.last_text === 'Noted.' && !row()?.compaction)
+      assert.deepEqual(prompts(), [{ text: 'next', compactOpen: false }])
+      const { items } = await node.peer.call('session.items', { session_id: SESSION, limit: 20 })
+      assert.deepEqual(items.filter(item => item.role === 'assistant' && item.text).map(item => item.text), ['Before compact.', 'Noted.'])
+    })
+  }
+
   test(`standalone ${params.text} cancels only after a durable checkpoint and keeps the next input`, async t => {
     const initialEpoch = '1234abcd'
     const setup = await setupCompactRuntime(t, { promptHandler: compactThenKeepWorking, summaryStepCount: 6, initialEpoch })
@@ -503,6 +531,38 @@ for (const params of [{ text: '/compact' }, { text: '/compact keep decisions', c
       assert.equal(items.filter(item => item.text === 'Noted.').length, 1)
     }
     assert.equal(page.items.some(item => item.text === '已中断'), false) // i18n-ignore
+  })
+}
+
+for (const [name, wakes, prior = [], childStatus] of [
+  ['a concurrent wake', [{ content: restart }, { content: 'Background task finished.' }]],
+  ['a timer', [{ type: 'CORTEX_STEP_TYPE_SYSTEM_MESSAGE', content: 'Timer fired.' }]],
+  ['a task sender', [{ content: wrapped(restart, `${RAW}/task-1`) }]],
+  ['an idle report', [{ content: wrapped(`Subagent ${child} has gone idle. ${restart}`) }]],
+  ['a truncated notice', [{ content: restart, truncated_fields: ['content'] }]],
+  ['a running task', [{ content: wrapped(restart) }], [
+    { type: 'GENERIC', status: 'RUNNING', content: `Tool is running as a background task with task id: ${RAW}/task-1` },
+  ]],
+  ['a working child', [{ content: wrapped('All your background tasks have been stopped due to server restart. Interrupted subagents are being resumed automatically.') }], [
+    { type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'invoke_subagent' }] },
+    { type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{"conversationId":"${child}"}` },
+  ], 'CASCADE_RUN_STATUS_RUNNING'],
+]) {
+  test(`maintenance keeps the prompt open for ${name}`, async t => {
+    const setup = await setupCompactRuntime(t, { promptHandler: compactThenKeepWorking, wakes, prior, summaryStepCount: 2 + prior.length })
+    const { node, dbPath, transcriptPath } = setup
+    if (childStatus) {
+      const db = new DatabaseSync(dbPath)
+      db.prepare('INSERT INTO conversation_summaries (conversation_id, status) VALUES (?, ?)').run(child, childStatus)
+      db.close()
+    }
+    const { flag, answered } = compactFlags(setup)
+    flag('.checkpoint')
+    await node.peer.call('session.send', { session_id: SESSION, text: '/compact keep decisions', compact_only: true })
+    await until('checkpoint settled', () => node.all('session.compaction.settled').length === 1)
+    flag('.release')
+    await answered()
+    assert.equal(existsSync(transcriptPath + '.cancel'), false)
   })
 }
 
@@ -580,7 +640,7 @@ test('silent /compact settles once when queued input reaches the open prompt aft
 })
 
 test('a /compact turn settles its compaction at the checkpoint while agy keeps the prompt open (#28400)', async (t) => {
-  const setup = await setupCompactRuntime(t, { promptHandler: compactThenKeepWorking })
+  const setup = await setupCompactRuntime(t, { promptHandler: compactThenKeepWorking, wakes: [{ content: wrapped(restart) }] })
   const { node, row } = setup
   const { flag, answered } = compactFlags(setup)
   await node.peer.call('session.send', { session_id: SESSION, text: '/compact keep the open questions' })

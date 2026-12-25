@@ -1,4 +1,5 @@
 import Foundation
+import PersonaKit
 import MarkdownUI
 import SwiftUI
 import Testing
@@ -140,6 +141,28 @@ struct TablePlanTests {
         #expect(broken.natural[0] == max(first.natural[0], second.natural[0]))
         #expect(broken.natural[0] < whole.natural[0])
         #expect(MarkdownTableText.rows("| a<br/>b | c<BR> |")[0] == ["a\nb", "c\n"])
+    }
+
+    /// A file's icon stays with its name (#40074): the narrowest column has room for both.
+    /// In a chat every code span is in a link that copies it, and one that is a path in a link to it: as wide as the code alone.
+    @Test func codeInALinkIsMeasuredAsCode() {
+        for cell in ["`make test-all`", "见 `arr[0]` 和 `x`", "**`make`** 之后", "``a`b`` 好"] {
+            func table(_ cell: String) -> String { "| 命令 | 说明 |\n| --- | --- |\n| \(cell) | 说明 |" }
+            let plain = MarkdownTableText.measure(table(cell), fontSize: 17)
+            let chat = MarkdownTableText.measure(MarkdownContent(CodeCopyMarkdown.linked(table(cell))).renderMarkdown(), fontSize: 17)
+            #expect(chat.natural == plain.natural && chat.minimum == plain.minimum, "\(cell)")
+        }
+        // A link the reply wrote around code, brackets in its address too.
+        func written(_ cell: String) -> CGFloat { MarkdownTableText.measure(MarkdownContent("| t |\n| --- |\n| \(cell) |").renderMarkdown(), fontSize: 17).natural[0] }
+        #expect(written("[`src/illi.md`](https://e.com/a_(b)_c)") == written("`src/illi.md`"))
+        let path = PathMarkdown("| 文件 |\n| --- |\n| `/work/iiii.md` |")
+        #expect(MarkdownTableText.measure(path.linked { _ in true }.markdown, fontSize: 17).natural == MarkdownTableText.measure(path.source, fontSize: 17).natural)
+    }
+
+    @Test func anIconsRoomCountsWithItsName() {
+        func least(_ cell: String) -> CGFloat { MarkdownTableText.measure("| t |\n| --- |\n| 看 \(cell) |", fontSize: 15).minimum[0] }
+        let name = least("[notes.md](persona-path:/w/notes.md)"), withIcon = least("[\(PathMarkdown.mark)notes.md](persona-path:/w/notes.md)")
+        #expect(withIcon > name + 12)
     }
 
     @Test func rowsOfMarkdown() {

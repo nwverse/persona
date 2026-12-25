@@ -1046,6 +1046,9 @@ final class AppModel {
     #endif
     /// A background wake can connect a socket without starting foreground route rechecks.
     @ObservationIgnored var routesInForeground = false
+    /// Active background wake leases (silent push, HealthKit workout wake); suspending links while
+    /// another lease is held would cut short an in-flight background tool call.
+    @ObservationIgnored var backgroundWakeLeases: Set<UUID> = []
     @ObservationIgnored let outboxWriter = Debouncer(.milliseconds(300))
     /// This device's own recent sends, and the withdrawn ones already handled (#24231, WithdrawnMessages.swift).
     @ObservationIgnored var ownSends = OwnSends()
@@ -2077,6 +2080,11 @@ final class AppModel {
         registry = HubRegistry()
         syncCountsPairings()
         #if os(iOS)
+        HealthBackgroundEligibility.shared.forgetAll()
+        HealthOfflineCacheSync.shared.forgetAll()
+        HealthSummaryObserver.shared.stop()
+        HealthSampleWatcher.shared.start()
+        Task { await HealthPendingRefreshStore.shared.clearAll() }
         workoutReports.forgetAll()
         refreshStarred(reset: true)
         refreshAssistantNotifications(reset: true)
@@ -2333,6 +2341,9 @@ final class AppModel {
                 st.pinnedConversations = current.pinnedConversations
                 st.conversationPinsSupported = current.conversationPinsSupported
                 st.conversationPinsOrthogonal = current.conversationPinsOrthogonal
+                st.conversationGroups = current.conversationGroups
+                st.conversationGroupsConditional = current.conversationGroupsConditional
+                st.conversationTagFilters = current.conversationTagFilters
             }
             // Unchanged settings tell no reader (and write no snapshot): the tree's pushes used to read them again.
             if st != assistantConfig { assistantConfig = st }
@@ -4644,6 +4655,9 @@ final class AppModel {
         toolResults.flush(group: group, on: link.live)
         // Items the Handle Notification shortcut kept while this hub could not be reached (#3848).
         if let api = api(group) { Task { await ShortcutItemFlow.flush(api) } }
+        #if os(iOS)
+        if group == hub?.group { Task { _ = await HealthOfflineCacheSync.shared.retryPending(model: self) } }
+        #endif
         // The hub resumed its broadcasts (docs/operations/hub-restart.md): what this app missed follows the hello, and the
         // connection's snapshot (machines, sessions, pending interactions) is whole: nothing to fetch again, no Updating….
         let plan = ReconnectPlan(resumed: link.live.resumed)
@@ -5316,13 +5330,24 @@ final class AppModel {
             agentSwitch.updateHubFeatures(group, features: Set(hello.features))
             if isHub { RecordingModule.tellSurfaces() } // the watch, the widgets and the control follow the recording module too (#15214)
             #if os(iOS)
+            if let link = link(group) {
+                HealthBackgroundEligibility.shared.recordHello(
+                    group: group,
+                    hubID: hello.hubID,
+                    features: Set(hello.features),
+                    isActiveHub: isHub,
+                    isDemo: link.isDemo
+                )
+            }
             if isHub {
+                HealthSummaryObserver.shared.sync()
                 HealthSampleWatcher.shared.start()
                 if loadsHealth, hadHealth != true {
                     Task { await HealthSampleWatcher.shared.foreground() }
                 }
                 workoutReports.handleHello(model: self)
                 Task { await HealthIntakeSync.shared.refresh(model: self) }
+                Task { _ = await HealthOfflineCacheSync.shared.retryPending(model: self) }
             }
             #endif
             refoldSides() // this hub may fold side sessions now, or no longer (#7944)
@@ -7818,6 +7843,10 @@ final class AppModel {
         TodoOutbox.forgetHubs(gone) // the To-dos list's writes on those hubs: never sent, and off the disk
         #if os(iOS)
         LarkMeetingJoinModel.shared.forget(groups: gone, in: stateFolder)
+        HealthBackgroundEligibility.shared.forgetGroups(gone)
+        HealthOfflineCacheSync.shared.forgetGroups(gone)
+        HealthSummaryObserver.shared.sync()
+        HealthSampleWatcher.shared.start()
         workoutReports.forgetGroups(gone, model: self)
         #endif
         if let k = openChat, gone.contains(k.group) { openChat = nil }
@@ -7872,6 +7901,15 @@ final class AppModel {
         SavedPromptStore.shared.forget()
         #if os(iOS)
         LarkMeetingJoinModel.shared.syncHubState()
+        let activeGroup = hub?.group ?? ""
+        let activeMembers = registry.members(activeGroup)
+        let activeHubID = hub?.hello.hubID ?? (activeMembers.count == 1 ? activeMembers.first?.hubID : nil)
+        HealthBackgroundEligibility.shared.selectActiveHub(
+            group: activeGroup,
+            hubID: activeHubID,
+            isDemo: hub?.isDemo == true
+        )
+        HealthSummaryObserver.shared.sync()
         HealthSampleWatcher.shared.start()
         workoutReports.handleHubChanged(model: self)
         refreshSavedPromptPlacements()
@@ -8387,7 +8425,12 @@ final class AppModel {
                     assistantConfig = updated
                 }
             }
-            toast = Toast(archived ? String(localized: "Archived") : String(localized: "Unarchived"), style: .success)
+            toast = archived
+                ? Toast(String(localized: "Archived"), style: .success,
+                        action: Toast.Action(title: String(localized: "Undo")) { [weak self] in
+                            Task { await self?.archiveConversation(k, false) }
+                        })
+                : Toast(String(localized: "Unarchived"), style: .success)
         } catch {
             guard !isDeletedConversation(k) else { return }
             if (error as? APIError)?.code == "conversation_deleted" {
@@ -8401,6 +8444,24 @@ final class AppModel {
 
     @ObservationIgnored private var deletingConversations: Set<SessionKey> = []
 
+    /// Resolves owner-scoped assistant identity (`mainID`, `backgroundSupervisor`, and active space-supervisor status)
+    /// for a conversation row so cross-manager / cross-hub views never evaluate eligibility against the wrong assistant's
+    /// main or background supervisor (`ConversationNotesProjectSection`).
+    func conversationNotesOwnerContext(for row: Session) -> (mainID: String?, backgroundSupervisor: String?, isSpaceSupervisor: Bool) {
+        let key = row.key
+        let defaultState = assistantByGroup[key.group]
+        let owner = row.manager ?? assistantItemManagers[key]
+        let ownedState = owner.flatMap { assistantByManager[Self.managerKey(key.group, $0)] }
+        let isShownScope = key.group == (hub?.group ?? "") && (owner == nil || assistantShows(owner))
+        let settings = ownedState ?? (isShownScope ? assistantConfig : nil) ?? heldAssistant(key.group) ?? defaultState
+        let mainID = settings?.main ?? defaultState?.main
+        let backgroundID = settings?.backgroundSupervisor ?? defaultState?.backgroundSupervisor
+        let isDefaultManager = owner == nil || sameManager(owner, nil)
+        let isSpaceSup = key.group == (hub?.group ?? "") && isDefaultManager &&
+            (directionTree?.isSpaceSupervisor(key.sessionID, space: row.assistantSpace) ?? false)
+        return (mainID, backgroundID, isSpaceSup)
+    }
+
     func canDeleteAssistantConversation(_ row: Session) -> Bool {
         let key = row.key
         guard !row.isHealth || link(key.group)?.loadsHealth == true else { return false }
@@ -8411,8 +8472,25 @@ final class AppModel {
         let settings = ownedState ?? heldAssistant(key.group) ?? defaultState
         // A conversation may have moved computers since the assistant settings were read.
         guard key.sessionID != defaultState?.main, key.sessionID != defaultState?.backgroundSupervisor else { return false }
+        let isShownScope = key.group == (hub?.group ?? "") && (owner == nil || owner == assistantManagerID)
+        var leaderIDs = Set((settings?.leaders ?? []).filter { !$0.isEmpty })
+        if isShownScope {
+            leaderIDs = Set(assistantLeaders)
+        } else if let defaultLeaders = defaultState?.leaders {
+            leaderIDs.formUnion(defaultLeaders.filter { !$0.isEmpty })
+        }
+        var pinnedIDs: Set<String>
+        if isShownScope {
+            pinnedIDs = Set(pinnedConversationIDs)
+        } else {
+            pinnedIDs = Set((settings?.pinnedConversations ?? []).map(\.conversationId).filter { !$0.isEmpty })
+            if let defaultPins = defaultState?.pinnedConversations {
+                pinnedIDs.formUnion(defaultPins.map(\.conversationId).filter { !$0.isEmpty })
+            }
+        }
         return RemovalRules.conversation(row, features: features(key.group), mainID: settings?.main,
-                                         backgroundSupervisor: settings?.backgroundSupervisor)
+                                         backgroundSupervisor: settings?.backgroundSupervisor,
+                                         pinnedIDs: pinnedIDs, leaderIDs: leaderIDs)
     }
 
     func deleteAssistantConversation(_ row: Session) async throws {
@@ -8825,7 +8903,8 @@ nonisolated struct AssistantLists: Equatable {
     init(_ sessions: [Session], group: String, shown: Shown? = nil) {
         self.group = group
         self.shown = shown
-        let all = sessions.filter { $0.assistant && $0.deleted != true && $0.group == group }
+        // A side chat is its conversation's, in no list of its own, as on the web (lib/side-chat.ts).
+        let all = sessions.filter { $0.assistant && !$0.isAsideChat && $0.deleted != true && $0.group == group }
             .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
         func owned(_ s: Session, by manager: (Shown) -> String) -> Bool { shown.map { $0.roster.owner(s.manager) == manager($0) } ?? true }
         let mine = all.filter { !$0.inSpace && owned($0, by: \.manager) }

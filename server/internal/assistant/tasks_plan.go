@@ -692,8 +692,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		conflictHints += "\n" + strings.Join(policyWarnings, "\n")
 	}
 	now := time.Now().UTC()
-	p := &TaskPlan{ID: "plan_" + randomHex(6), Conversation: sessionID, Tasks: a.Tasks, State: planOpen,
-		CreatedAt: now, UpdatedAt: now}
+	p := &TaskPlan{ID: "plan_" + randomHex(6), Conversation: sessionID, Tasks: a.Tasks, State: planOpen, CreatedAt: now, UpdatedAt: now}
 	var granted func() func(PlanTask) bool
 	if inRound {
 		granted = func() func(PlanTask) bool { return s.scheduleGrantCover(ctx, round, machine, sessionID) }
@@ -705,9 +704,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	step := planOwnerStep(p.Tasks)
 	hardGate := policy.ConfirmOutbound || step != "" || standingRevoked || requestedTerminalCleanup ||
 		(scope == nil && hasWritable && turnProv == schedule.TurnUnknown) ||
-		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
-			return task.RequestGate != "" || task.continuationNeedsOwner(orchestrates)
-		})
+		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool { return task.RequestGate != "" || task.continuationNeedsOwner(orchestrates) })
 	readonlyChange := slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange })
 	needsOwner := hardGate || readonlyChange
 	var autoStartReasons []string
@@ -745,6 +742,13 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if automatic && pending != nil {
 		p.ID, p.CreatedAt, p.UpdatedAt = pending.ID, pending.CreatedAt, pending.UpdatedAt
 		replacement = p
+	}
+	if automatic && replacement == nil { // #40773: strict start gate before save; p.ID keeps structured-plan approval
+		for i, task := range p.Tasks {
+			if err := s.checkDispatchReuseAt(ctx, p.Conversation, p.ID, i, task, task.Brief.Request, true, false); err != nil {
+				return "", err
+			}
+		}
 	}
 	if replacement == nil {
 		if err := s.savePlan(ctx, p); err != nil {
@@ -947,7 +951,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	return b.String() + quotaPreviewNotes(s.lang(ctx), started.Tasks, quotaPreviews) + links, nil
 }
-
 func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID string, tasks []PlanTask) (TrackPolicy, string) {
 	var out strings.Builder
 	for _, t := range tasks {
@@ -1078,7 +1081,6 @@ func applyTaskEdit(task *PlanTask, edit PlanTask) error {
 	}
 	return nil
 }
-
 func (s *Service) planSupervisor(ctx context.Context, self, lead string) (string, error) {
 	return permconfirm.CheckPlanSupervisor(self, lead, s.supervises(ctx, self),
 		func(id string) bool { return s.isMain(ctx, id) },
@@ -1146,7 +1148,6 @@ func (s *Service) writePlanStartErr(w http.ResponseWriter, r *http.Request, err 
 		return false
 	}, planErr)
 }
-
 func planErr(w http.ResponseWriter, err error) {
 	permconfirm.WritePlanErr(w, err,
 		func(w http.ResponseWriter, e error) bool {
@@ -1162,7 +1163,6 @@ func planErr(w http.ResponseWriter, err error) {
 			return inv.error, errors.As(e, &inv)
 		}, errPlanNotFound, errPlanNotOpen)
 }
-
 func hasDeferredPermissions(p *TaskPlan) bool {
 	return p.State == planStarted && slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.PermissionDeferred })
 }
@@ -1265,7 +1265,7 @@ func (s *Service) previewTaskPermission(ctx context.Context, t PlanTask, request
 	}
 	m, ok := s.machineByName(ctx, t.Machine)
 	if !ok || !m.Reachable {
-		return permconfirm.Unverified(p, permconfirm.CauseComputerOffline)
+		return permconfirm.Unverified(p, assistantwire.PlanUnverifiedCauseComputerOffline)
 	}
 	t.Machine, t.MachinePolicy = m.ID, machineFixed
 	if !skipDefaults {

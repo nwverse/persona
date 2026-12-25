@@ -1,4 +1,5 @@
 {
+  "title_ui_placements_usage": "Control usage counts",
   "title_ui_placements": "Interface Layout",
   "layout_conversation_header": "Conversation header",
   "layout_conversation_new_segment": "Start fresh session",
@@ -560,6 +561,8 @@
   "title_outbound_user_confirm": "Ask before each message sent as you",
   "change_outbound_user_confirm_off": "Stop asking before each message sent as you. With Full autonomy on, one message or reply whose full text can be shown goes out without a card, and each one is recorded. Scripts, commands that cannot be read in full, mentions of everyone, comments, mail and every other outward action still ask you.",
   "change_outbound_user_confirm_on": "Ask you before each message sent as you.",
+  "title_hide_dispatched_agents": "Show dispatched Agents only under their conversations",
+  "change_hide_dispatched_agents": "“Show dispatched Agents only under their conversations”: {before} → {after}. Conversation-dispatched Agents stay attached under their owning conversations and tasks, and are hidden from the Agents list when enabled; standalone manually opened Agents are unchanged.",
   "title_memory_entity_non_main": "Entity-mentioned memory in other conversations",
   "change_memory_entity_non_main": "“Entity-mentioned memory in other conversations”: {before} → {after}. Applies from the next message; the main chat stays unchanged.",
   "title_memory_applicability": "Memory applicability checks and delivery journal",
@@ -575,7 +578,7 @@
   "bad_supervision_prompt": "Enter a plain text string of up to {max} UTF-8 bytes. Use empty text to restore the built-in prompt.",
   "supervision_prompt_unchanged": "The prompt is unchanged.",
   "supervision_prompt_saved": "The prompt was saved.",
-  "change_orchestration_policy": "Task orchestration: {before} -> {after}. guided is the default and keeps step-by-step workflow rules and strict ceremony checks. Full autonomy (autonomous) keeps every safety, approval, ownership, delivery-gate and anti-runaway guardrail while replacing tactical scripts with concise principles and surfacing unstarted backlog after closeout; it also keeps shorter Assistant instructions and fewer repeated context on (both on by default) and turns on shorter task worker instructions, without changing their saved values. Switch back to guided to restore the default.",
+  "change_orchestration_policy": "Task orchestration: {before} -> {after}. guided is the default and keeps step-by-step workflow rules and strict ceremony checks. Full autonomy (autonomous) enables full autonomous execution (trusted non-sensitive actions run cardlessly with audit logging) while still keeping hard owner-only boundaries for passwords, login/2FA forms, privacy-space outbound checks, ownership, delivery gates and anti-runaway guardrails; it also keeps shorter Assistant instructions and fewer repeated context on (both on by default) and turns on shorter task worker instructions, without changing their saved values. You can switch back to guided anytime.",
   "model_led_retired_note": " The balanced tier (model_led) was retired: it is saved as guided (Default).",
   "title_max_rework_rounds": "Maximum rework rounds",
   "change_max_rework_rounds": "Maximum rework rounds: {before} -> {after} (overall safety cap remains {max}). Applies to subsequent task reviews.",

@@ -179,6 +179,31 @@ class ReportTests(unittest.TestCase):
                     manual = SUPERVISION.partition("\n\n")[2]
                     self.assertEqual(events["manual_bytes"], len(manual.encode()) + 6)
 
+    def test_distinguishes_known_sources_without_printing_unknown_metadata(self):
+        notice = rendered("assistant/testdata/prompts/push_delivery_failed.en.golden")
+        lines = [user(notice), reply("notice", output=1)]
+        kinds = ("extension", "scheduled_task", "side_conversation", "weekly_review", "owner_words_progress")
+        for i, kind in enumerate(kinds, 2):
+            lines.extend([user(source(kind) + "private content"), reply(kind, output=i)])
+        lines.extend([user(source("private-source") + "private content"), reply("unknown", output=7)])
+        summary = self.run_lines(lines)
+        for output, kind in enumerate(("notice", *kinds, "other"), 1):
+            with self.subTest(kind=kind):
+                row = summary["by_kind"][kind]
+                self.assertEqual((row["rounds"], row["model_calls"], row["output_tokens"]), (1, 1, output))
+        self.assertEqual(summary["total"]["output_tokens"], 28)
+        self.assertNotIn("private", json.dumps(summary))
+
+    def test_codex_scheduled_task_is_separate_from_continuations(self):
+        lines = [{"type": "session_meta", "payload": {"id": "test", "cwd": "/test"}}]
+        for i, kind in enumerate(("scheduled_task", "auto-continue"), 1):
+            lines.append({"type": "event_msg", "payload": {"type": "user_message", "message": source(kind)}})
+            lines.append({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"total_tokens": i * 10},
+                "last_token_usage": {"input_tokens": 10 - i, "cached_input_tokens": 0, "output_tokens": i}}}})
+        rows = self.run_lines(lines)["by_kind"]
+        self.assertEqual({k: v["output_tokens"] for k, v in rows.items()}, {"scheduled_task": 1, "followup": 2})
+
     def test_usage_per_round_kind_counted_once_per_response(self):
         s = self.run_lines([
             user(SNAPSHOT + "hello"),

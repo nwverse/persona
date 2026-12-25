@@ -234,6 +234,8 @@ export interface SessionCapabilities {
   rewind_code?: boolean;
   /** In-place bubble editing and read-only history branches (#18238). */
   edit_in_place?: boolean;
+  /** session.rewind takes any item of the conversation, stops a running turn when asked, and previews (lib/rewind-points.ts). */
+  rewind_any_point?: boolean;
   /** A Claude outside Persona's terminals with Persona's plugin: your own messages go in as your input while it rests
    *  (docs/integrations/claude-integration.md "Owner input through the Persona plugin"). Absent from older nodes. */
   plugin_input?: boolean;
@@ -627,6 +629,8 @@ export interface Session {
   opened_by?: string;
   /** Eligible Lark-originated assistant conversation moved from Persona chats into the Agents sidebar section (#37843). */
   listed_in_agents?: boolean;
+  /** Conversation-dispatched Agent hidden from the Agents list while remaining under its owning conversation and task (#40686). */
+  hidden_in_agents?: boolean;
   /** The channels messages came into it from, newest first (docs/extensions/channels.md "Source markers"). */
   channels?: string[];
   todo?: { id: string; title: string };
