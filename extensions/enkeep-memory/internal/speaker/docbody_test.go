@@ -1,428 +1,557 @@
 package speaker
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
 
-type bodySeg struct {
+type docSeg struct {
 	text string
-	want BodyLineKind
+	own  bool
 }
 
-func joinSegs(segs []bodySeg) (string, []BodyLineKind) {
+func joinDocSegs(segs []docSeg) (string, []bool) {
 	var parts []string
-	var want []BodyLineKind
+	var want []bool
 	for _, s := range segs {
 		parts = append(parts, s.text)
 		for _, raw := range strings.Split(s.text, "\n") {
 			if strings.TrimSpace(raw) != "" {
-				want = append(want, s.want)
+				want = append(want, s.own)
 			}
 		}
 	}
 	return strings.Join(parts, "\n"), want
 }
 
-func kindName(k BodyLineKind) string {
-	switch k {
-	case BodyOther:
-		return "other"
-	case BodyOwn:
-		return "own"
-	case BodyGhost:
-		return "ghost"
-	default:
-		return "unknown"
-	}
-}
-
-// TestClassifyBodyLinesTable is the single synthetic-document table covering region attribution (quotes, forwards,
-// unmarked replies, chat excerpts, code fences, YAML front matter) and ghostwriting detection (both positive and
-// negative cases across all review rounds).
-func TestClassifyBodyLinesTable(t *testing.T) {
+// TestAttributeDocBodyTable is the single synthetic-document table covering all review rounds under the
+// whole-document attribution rule: each row specifies whether the document is suspect (and why) and which lines
+// belong to the author when clean.
+func TestAttributeDocBodyTable(t *testing.T) {
 	cases := []struct {
-		name string
-		segs []bodySeg
+		name        string
+		wantSuspect string
+		segs        []docSeg
 	}{
-		// --- Plain author prose and structure (positive: must stay own) ---
+		// --- Clean author prose and common structures ---
 		{
-			name: "plain prose with blank lines and padding",
-			segs: []bodySeg{
-				{"\n\n  First paragraph about beds.  \r\n\r\n   \nSecond paragraph about paths.\n", BodyOwn},
+			name:        "plain prose with blank lines and padding",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"\n\n  First paragraph about beds.  \r\n\r\n   \nSecond paragraph about paths.\n", true},
 			},
 		},
 		{
-			name: "long user-authored document with heading and numbered list stays own",
-			segs: []bodySeg{
-				{"# Spring Garden Checklist\n1. Inspect soil beds and verify drainage.\n2. Check compost moisture across all trays.\n3. Label seed trays with planting dates.\n4. Log greenhouse temperature every morning.\n5. Rotate shade cloth before midday heat.\n6. Test drip line pressure along the south row.", BodyOwn},
+			name:        "long user-authored document with heading and numbered list stays own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"# Spring Garden Checklist\n1. Inspect soil beds and verify drainage.\n2. Check compost moisture across all trays.\n3. Label seed trays with planting dates.\n4. Log greenhouse temperature every morning.\n5. Rotate shade cloth before midday heat.\n6. Test drip line pressure along the south row.", true},
 			},
 		},
 		{
-			name: "lone horizontal rules are not yaml front matter",
-			segs: []bodySeg{
-				{"---\nOwn text under a rule.\n\nMore own text.\n---\nTail.", BodyOwn},
+			name:        "lone horizontal rules are not front matter",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"---\nOwn text under a rule.\n\nMore own text.\n---\nTail.", true},
 			},
 		},
 		{
-			name: "single label, repeated label, and separated labels stay own",
-			segs: []bodySeg{
-				{"Note: water the beds early.\nPlain line follows.\n\nTask: dig the bed\nTask: sow the seeds\n\nGoal: a fuller bed\n\nRisk: late frost", BodyOwn},
+			name:        "leading rule wrapping markdown heading and list is not front matter",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"---\n# 本周重点\n- 推进飞书文档归属改造\n- 复核性能压测结果\n---\n下面是详细排期。", true},
 			},
 		},
 		{
-			name: "bullet and numbered list items stay own",
-			segs: []bodySeg{
-				{"- First tip\n- Second tip\n1. Third tip", BodyOwn},
+			name:        "adjacent chinese structured field labels stay own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"背景：当前飞书文档没有区分本人正文与引用。\n目标：把本人正文归属到本人并升档。\n负责人：我来推进第一期实现。", true},
 			},
 		},
 		{
-			name: "standup time without date or brackets stays own",
-			segs: []bodySeg{
-				{"Standup 10:00\nDiscuss spring planting schedule.", BodyOwn},
+			name:        "adjacent english structured field labels stay own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"Goal: attribute authored doc prose to the user.\nOwner: platform team.\nStatus: ready for review.", true},
 			},
 		},
 		{
-			name: "plain chinese forward prefix without separator stays own",
-			segs: []bodySeg{
-				{"转发：请看一下我整理的灌溉计划。", BodyOwn},
-			},
-		},
-
-		// --- Quotes, code fences, and YAML front matter ---
-		{
-			name: "markdown quote block and lazy continuation end on blank line",
-			segs: []bodySeg{
-				{"Intro line.", BodyOwn},
-				{"> Quoted sentence from a handbook.\n> Another quoted sentence.\nlazy continuation without marker", BodyOther},
-				{"\nMy own reply.", BodyOwn},
+			name:        "adjacent numbered field labels stay own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"步骤 1：先停掉旧任务。\n步骤 2：切换新配置并观察。", true},
 			},
 		},
 		{
-			name: "heading or list item ends a quote lazy continuation",
-			segs: []bodySeg{
-				{"> Quoted line", BodyOther},
-				{"# Own heading", BodyOwn},
-				{"> Quoted again", BodyOther},
-				{"- own list item", BodyOwn},
+			name:        "timestamp field line is not a chat header",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"时间：2026-03-10 10:00\n背景：记录一次常规方案复盘。\n结论：保持现有分桶策略不变。", true},
 			},
 		},
 		{
-			name: "indented and fullwidth quote markers",
-			segs: []bodySeg{
-				{"   > indented quote\nline that follows", BodyOther},
-				{"\n＞ quoted with a fullwidth marker", BodyOther},
-				{"\nOwn line after.", BodyOwn},
+			name:        "repeated single label stays own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"Task: dig the bed\nTask: sow the seeds", true},
 			},
 		},
 		{
-			name: "backtick and tilde code fences with info strings and blank lines",
-			segs: []bodySeg{
-				{"Intro line.", BodyOwn},
-				{"```\nSam: pasted line\n\nlog output here\n```", BodyOther},
-				{"Middle own line.", BodyOwn},
-				{"~~~go\nfmt.Println(1)\n~~~", BodyOther},
-				{"Outro line.", BodyOwn},
+			name:        "two-line unrepeated name dialogue is indistinguishable from field labels and accepted",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"Sam: shall we plant?\nKim: yes, tomorrow\nWe agreed to plant tomorrow.", true},
 			},
 		},
 		{
-			name: "quote marker inside fence does not flip quote state",
-			segs: []bodySeg{
-				{"```\n> inside the fence\n```", BodyOther},
-				{"Own line right after.", BodyOwn},
+			name:        "bullet, task list, and markdown table stay own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"- [ ] First task\n- [x] Second task\n| Bed | Crop |\n| --- | --- |\n| North | Basil |", true},
 			},
 		},
 		{
-			name: "longer fence is not closed by shorter fence",
-			segs: []bodySeg{
-				{"````\n```\nstill code\n````", BodyOther},
-				{"Own line after.", BodyOwn},
+			name:        "ordinary at-mention prose stays own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"@张三 请确认本周发布清单。\n@Sam please confirm the checklist by Friday.", true},
 			},
 		},
 		{
-			name: "unclosed fence runs to end of body",
-			segs: []bodySeg{
-				{"Own intro.", BodyOwn},
-				{"```\ncode line one\ncode line two", BodyOther},
+			name:        "plain chinese forward prefix without separator stays own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"转发：请看一下我整理的灌溉计划。", true},
 			},
 		},
 		{
-			name: "yaml front matter excluded before own body",
-			segs: []bodySeg{
-				{"---\ntitle: Sample plan\ntags:\n  - beds\n---", BodyOther},
-				{"The body starts here.", BodyOwn},
-			},
-		},
-
-		// --- Forwarded messages, reply lead-ins, and chat excerpts ---
-		{
-			name: "english forwarded and original message separators exclude to end",
-			segs: []bodySeg{
-				{"My intro.", BodyOwn},
-				{"---------- Forwarded message ----------\nFrom a neighbour.\nSubject of the note.\n\nStill forwarded.", BodyOther},
+			name:        "human english and chinese openings stay own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"Here is a summary of our Q4 architecture decisions.\nBelow is the outline for the v2 migration.\n以下是我整理的本周架构评审结论：\n下面这份方案供下周评审讨论：", true},
 			},
 		},
 		{
-			name: "original message separator excludes to end",
-			segs: []bodySeg{
-				{"Short answer.", BodyOwn},
-				{"-----Original Message-----\nQuestion text.", BodyOther},
+			name:        "prose mentioning hyphenated ai-generated drafts stays own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"Opening notes on our garden handbook.\n\nWe reviewed AI-generated drafts during the trial and decided to write every section manually.\n\nClosing notes on spring planting.", true},
 			},
 		},
 		{
-			name: "dashed chinese original mail separator with headers and body excludes to end",
-			segs: []bodySeg{
-				{"我的批注：请参考下面原文。", BodyOwn},
-				{"------------------ 原始邮件 ------------------\n发件人：Sam Example\n主题：方案建议\n\n我觉得应该立刻调整灌溉方案。", BodyOther},
-			},
-		},
-		{
-			name: "dashed chinese forwarded mail separator excludes to end",
-			segs: []bodySeg{
-				{"Intro note.", BodyOwn},
-				{"--- 转发的邮件 ---\nForwarded line.\n\nMore forwarded text.", BodyOther},
-			},
-		},
-		{
-			name: "reply lead-in with marked quote only excludes the quote block",
-			segs: []bodySeg{
-				{"Thanks, agreed.", BodyOwn},
-				{"On Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\n> Is the bed ready?", BodyOther},
-				{"\nYes, it is.", BodyOwn},
-			},
-		},
-		{
-			name: "unmarked reply under lead-in runs to end when no heading follows",
-			segs: []bodySeg{
-				{"Thanks, agreed.", BodyOwn},
-				{"On Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\nIs the bed ready?\nIt was dug on Monday.\n\nSecond paragraph of the reply.", BodyOther},
-			},
-		},
-		{
-			name: "reply lead-in followed directly by list runs until next markdown heading",
-			segs: []bodySeg{
-				{"Thanks.", BodyOwn},
-				{"On Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\n- First item from Sam\n- Second item from Sam\n\nStill Sam's reply.", BodyOther},
-				{"# My Notes\nMy own takeaway.", BodyOwn},
-			},
-		},
-		{
-			name: "heading right after reply lead-in stays own",
-			segs: []bodySeg{
-				{"On Tue, Mar 3, 2026 at 10:00, Sam Example wrote:", BodyOther},
-				{"\n# My own heading\nOwn paragraph.", BodyOwn},
-			},
-		},
-		{
-			name: "chinese reply lead-ins with and without leading prefix",
-			segs: []bodySeg{
-				{"Agreed.", BodyOwn},
-				{"在 2026年3月3日 10:00, Sam Example 写道：\nIs the bed ready?", BodyOther},
-				{"# Second Review\nMy own note.", BodyOwn},
-				{"2026年3月3日 10:00，Kim Sample 写道：\n不同意这个方案。", BodyOther},
-			},
-		},
-		{
-			name: "stamped chat excerpt and continuations run until blank line",
-			segs: []bodySeg{
-				{"Pasted from the garden group:", BodyOwn},
-				{"10:02 Sam Example: the beds are ready\n10:03 Kim Sample: I will water them\nContinuation of Kim's message.", BodyOther},
-				{"\nMy takeaway is to water daily.", BodyOwn},
-			},
-		},
-		{
-			name: "dated chat line and multi-line continuations end on blank line or heading",
-			segs: []bodySeg{
-				{"Group excerpt:", BodyOwn},
-				{"2026-03-03 10:02 Sam Example: first line of message\nsecond line without a timestamp\nthird line of the same message", BodyOther},
-				{"\nMy own takeaway.", BodyOwn},
-				{"[2026/03/03 10:05:12] Kim Sample: another line\nwrapped detail", BodyOther},
-				{"# Next Steps\nMy own action.", BodyOwn},
-			},
-		},
-		{
-			name: "name with dated or bracketed timestamp header runs until blank line",
-			segs: []bodySeg{
-				{"Copied chat:", BodyOwn},
-				{"Sam Example 2026-03-03 10:02\nFirst line from Sam.\nSecond line from Sam.", BodyOther},
-				{"\nMy own follow-up.", BodyOwn},
-				{"[10:02] Sam Example: ready\nMore from Sam.", BodyOther},
-				{"\nOwn takeaway.", BodyOwn},
-			},
-		},
-		{
-			name: "adjacent pasted dialogue of two distinct names",
-			segs: []bodySeg{
-				{"Sam: shall we plant?\nKim: yes, tomorrow", BodyOther},
-				{"We agreed to plant tomorrow.", BodyOwn},
+			name:        "technical guide instructions like you-can-copy stay own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"Setup guide for the greenhouse sensor:\nYou can copy the sample config into the local directory and adjust the interval.", true},
 			},
 		},
 
-		// --- Ghostwriting: whole-document positive cases ---
+		// --- Line-by-line exclusions only: ">" quotes and code fences ---
 		{
-			name: "multi-line drafted body with trailing agent footer marks whole doc ghost",
-			segs: []bodySeg{
-				{"# Garden Plan\nFirst drafted paragraph explaining the layout.\nSecond drafted paragraph explaining watering.\n\nThird drafted paragraph with milestones.\nFourth drafted paragraph with budget notes.\nFifth drafted paragraph wrapping up.\n🤖 Generated with [Claude Code](https://claude.com/claude-code)", BodyGhost},
+			name:        "markdown quote block and lazy continuation excluded while prose stays own",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"Intro line.", true},
+				{"> Quoted sentence from a handbook.\n> Another quoted sentence.\nlazy continuation without marker", false},
+				{"\nMy own reply.", true},
 			},
 		},
 		{
-			name: "multi-line drafted body with co-authored-by trailer marks whole doc ghost",
-			segs: []bodySeg{
-				{"Drafted summary line one.\nDrafted summary line two.\nDrafted summary line three.\n\nCo-Authored-By: Claude <noreply@anthropic.com>", BodyGhost},
+			name:        "heading or list item ends a quote lazy continuation",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"> Quoted line", false},
+				{"# Own heading", true},
+				{"> Quoted again", false},
+				{"- own list item", true},
 			},
 		},
 		{
-			name: "chinese hand-over opening with structured list marks whole doc ghost",
-			segs: []bodySeg{
-				{"以下是帮你整理好的方案草稿：\n1. 核心原则一\n2. 核心原则二\n3. 核心原则三", BodyGhost},
+			name:        "indented, nested, and fullwidth quote markers excluded",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"   > indented quote\n> > nested quote\nline that follows", false},
+				{"\n＞ quoted with a fullwidth marker", false},
+				{"\nOwn line after.", true},
 			},
 		},
 		{
-			name: "chinese direct forward hand-over marks whole doc ghost",
-			segs: []bodySeg{
-				{"下面这份可以直接转给团队：\n\n- 先完成接口对齐。\n- 下周三开始灰度。", BodyGhost},
+			name:        "backtick and tilde fences excluded including blank lines and info strings",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"Intro line.", true},
+				{"```\nSam: pasted line\n\nlog output here\n```", false},
+				{"Middle own line.", true},
+				{"~~~go\nfmt.Println(1)\n~~~", false},
+				{"Outro line.", true},
 			},
 		},
 		{
-			name: "english hand-over with you-can-forward marks whole doc ghost",
-			segs: []bodySeg{
-				{"Here is the draft summary you can forward to the team:\n\nPoint one about the shed.\nPoint two about the trellis.", BodyGhost},
+			name:        "quote marker inside fence does not flip quote state",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"```\n> inside the fence\n```", false},
+				{"Own line right after.", true},
 			},
 		},
 		{
-			name: "english drafted-for-you opening marks whole doc ghost",
-			segs: []bodySeg{
-				{"I drafted this outline for you:\n\nSection one covers watering.\nSection two covers pruning.", BodyGhost},
+			name:        "longer fence is not closed by shorter fence",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"````\n```\nstill code\n````", false},
+				{"Own line after.", true},
+			},
+		},
+		{
+			name:        "unclosed fence runs to end of body",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"Own intro.", true},
+				{"```\ncode line one\ncode line two", false},
+			},
+		},
+		{
+			name:        "suspect markers inside quote block or code fence do not taint user prose",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"My opening thoughts on the release.", true},
+				{"> Quoted summary from another person.\n> Co-Authored-By: Claude <noreply@anthropic.com>", false},
+				{"\n```text\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n---------- Forwarded message ----------\n```", false},
+				{"My closing decision to ship on Friday.", true},
+			},
+		},
+		{
+			name:        "whole-body quote is not suspect but yields zero own lines",
+			wantSuspect: "",
+			segs: []docSeg{
+				{"> Quoted handbook paragraph one.\n> Quoted handbook paragraph two.", false},
 			},
 		},
 
-		// --- Ghostwriting: false-positive guards (human openings & middle prose) ---
+		// --- Whole-document suspect: frontmatter ---
 		{
-			name: "human english opening here-is-a-summary stays own",
-			segs: []bodySeg{
-				{"Here is a summary of our Q4 architecture decisions.\n\nWe will keep the storage layer simple and run weekly checks.", BodyOwn},
+			name:        "yaml front matter marks whole doc suspect",
+			wantSuspect: "frontmatter",
+			segs: []docSeg{
+				{"---\ntitle: Sample plan\ntags:\n  - beds\n---\nThe body starts here.", false},
 			},
 		},
 		{
-			name: "human english opening below-is-the-outline stays own",
-			segs: []bodySeg{
-				{"Below is the outline for the v2 migration.\n\n1. Freeze the old schema.\n2. Cut over after two clean dry runs.", BodyOwn},
-			},
-		},
-		{
-			name: "human chinese opening self-organized stays own",
-			segs: []bodySeg{
-				{"以下是我整理的本周架构评审结论：\n\n1. 先保稳定性，不急着加新特性。\n2. 灰度窗口保持两周。", BodyOwn},
-			},
-		},
-		{
-			name: "human chinese opening below-plan-for-review stays own",
-			segs: []bodySeg{
-				{"下面这份方案供下周评审讨论：\n\n我们先聚焦核心路径，把旧流程的冗余步骤砍掉。", BodyOwn},
-			},
-		},
-		{
-			name: "prose mentioning ai-generated drafts stays own",
-			segs: []bodySeg{
-				{"Opening notes on our garden handbook.\n\nWe reviewed AI-generated drafts during the trial and decided to write every section manually.\n\nClosing notes on spring planting.", BodyOwn},
-			},
-		},
-		{
-			name: "technical guide instructions like you-can-copy stay own",
-			segs: []bodySeg{
-				{"Setup guide for the greenhouse sensor:\nYou can copy the sample config into the local directory and adjust the interval.", BodyOwn},
-			},
-		},
-		{
-			name: "middle ghostwriting trace in long doc excludes only its paragraph",
-			segs: []bodySeg{
-				{"Opening line 1 of my own notes.\nOpening line 2 of my own notes.\nOpening line 3 of my own notes.\nOpening line 4 of my own notes.\nOpening line 5 of my own notes.", BodyOwn},
-				{"\nSample paragraph pasted from a test run.\nDrafted by Claude for comparison.", BodyGhost},
-				{"\nClosing line 1 of my own decision.\nClosing line 2 of my own decision.\nClosing line 3 of my own decision.\nClosing line 4 of my own decision.\nClosing line 5 of my own decision.", BodyOwn},
+			name:        "yaml front matter followed by drafted body marks whole doc suspect",
+			wantSuspect: "frontmatter",
+			segs: []docSeg{
+				{"---\ntitle: Weekly Update\nauthor: Sample\ndate: 2026-03-10\n---\n以下是帮你整理的周报草稿，可以直接发给团队：\n\n第一段代写正文。", false},
 			},
 		},
 
-		// --- Order of evaluation: region exclusion BEFORE ghostwriting & candidate-line window ---
+		// --- Whole-document suspect: forward ---
 		{
-			name: "agent footer inside forwarded mail does not taint user prose before separator",
-			segs: []bodySeg{
-				{"My review note line one.\nMy review note line two.\nMy review note line three.", BodyOwn},
-				{"----- 原始邮件 -----\n发件人：Sam Example\n\nHere is the forwarded PR summary.\n🤖 Generated with [Claude Code](https://claude.com/claude-code)", BodyOther},
+			name:        "english forwarded message separator marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"My intro.\n---------- Forwarded message ----------\nFrom a neighbour.\n\nStill forwarded.", false},
 			},
 		},
 		{
-			name: "agent signature inside quote block does not taint surrounding user prose",
-			segs: []bodySeg{
-				{"My opening thoughts on the release.", BodyOwn},
-				{"> Quoted summary from another person.\n> Co-Authored-By: Claude <noreply@anthropic.com>", BodyOther},
-				{"\nMy closing decision to ship on Friday.", BodyOwn},
+			name:        "original message separator marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"Short answer.\n-----Original Message-----\nQuestion text.", false},
 			},
 		},
 		{
-			name: "agent signature inside code fence does not taint user prose",
-			segs: []bodySeg{
-				{"How we detect trailers in tests:", BodyOwn},
-				{"```text\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n```", BodyOther},
-				{"This keeps our own notes attributed properly.", BodyOwn},
+			name:        "dashed chinese original mail separator with agent footer marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"我的批注：请参考下面原文。\n------------------ 原始邮件 ------------------\n发件人：Sam Example\n主题：方案建议\n\n我觉得应该立刻调整灌溉方案。\n🤖 Generated with [Claude Code](https://claude.com/claude-code)", false},
 			},
 		},
 		{
-			name: "agent signature inside dated chat excerpt does not taint user prose",
-			segs: []bodySeg{
-				{"My conclusion after reading the thread:", BodyOwn},
-				{"2026-03-03 10:02 Sam Example: pasted bot note\nDrafted by Claude for comparison.", BodyOther},
-				{"\nI prefer keeping the manual checklist.", BodyOwn},
+			name:        "dashed chinese forwarded mail separator marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"Intro note.\n--- 转发的邮件 ---\nForwarded line.", false},
 			},
 		},
 		{
-			name: "five-line yaml front matter does not push hand-over opening past candidate window",
-			segs: []bodySeg{
-				{"---\ntitle: Weekly Update\nauthor: Sample\ndate: 2026-03-10\n---", BodyOther},
-				{"以下是帮你整理的周报草稿，可以直接发给团队：\n\n第一段代写正文。\n第二段代写正文。", BodyGhost},
+			name:        "fullwidth dash chinese original mail separator marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"我的批注。\n—— 原始邮件 ——\n发件人：Sam Example\n\n我觉得应该推迟。", false},
 			},
 		},
 		{
-			name: "five-line yaml front matter does not push chinese signature opening past candidate window",
-			segs: []bodySeg{
-				{"---\ntitle: Release Notes\nauthor: Sample\ndate: 2026-03-10\n---", BodyOther},
-				{"由 Claude 起草：\n\n第一段代写说明。\n第二段代写说明。", BodyGhost},
+			name:        "chinese forwarded-from marker marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"转发自 张三\n\n第一段别人的观点。\n\n第二段别人的观点。", false},
 			},
 		},
 		{
-			name: "trailing six-line code fence does not push closing signature past candidate window",
-			segs: []bodySeg{
-				{"Drafted paragraph 1.\nDrafted paragraph 2.\nDrafted paragraph 3.\nDrafted paragraph 4.\nDrafted paragraph 5.\nDrafted paragraph 6.\n🤖 Generated with [Claude Code](https://claude.com/claude-code)", BodyGhost},
-				{"```go\nfunc a() {}\nfunc b() {}\nfunc c() {}\nfunc d() {}\n```", BodyOther},
+			name:        "bare mail header block marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"发件人：Sam Example\n收件人：Kim Sample\n主题：Q1 架构评审\n\n我觉得应该立刻推迟上线。", false},
 			},
 		},
 		{
-			name: "front matter plus drafted body plus forwarded section classifies each region accurately",
-			segs: []bodySeg{
-				{"---\ntitle: Mixed Draft\nauthor: Sample\ndate: 2026-03-10\n---", BodyOther},
-				{"I prepared this summary for you:\n\nDrafted point one.\nDrafted point two.", BodyGhost},
-				{"---------- Forwarded message ----------\nOriginal mail from Sam Example.", BodyOther},
+			name:        "english from header marks whole doc suspect",
+			wantSuspect: "forward",
+			segs: []docSeg{
+				{"My note.\nFrom: Sam Example <sam@example.com>\nSubject: Proposal\n\nTheir body.", false},
+			},
+		},
+
+		// --- Whole-document suspect: reply ---
+		{
+			name:        "english reply lead-in marks whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"Thanks, agreed.\nOn Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\n> Is the bed ready?\n\nYes, it is.", false},
+			},
+		},
+		{
+			name:        "unmarked reply list under lead-in marks whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"Thanks.\nOn Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\n- First item from Sam\n- Second item from Sam\n\n# My Notes\nMy own takeaway.", false},
+			},
+		},
+		{
+			name:        "chinese reply lead-ins with and without prefix mark whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"Agreed.\n2026年3月3日 10:00，Kim Sample 写道：\n不同意这个方案。", false},
+			},
+		},
+		{
+			name:        "pasted chinese at-reply lead marks whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"回复 @张三：不同意这个方案，建议立刻回滚。", false},
+			},
+		},
+		{
+			name:        "pasted chinese quote-reply lead marks whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"引用 @李四：先把接口限流调低再观察。", false},
+			},
+		},
+		{
+			name:        "pasted english reply-to lead marks whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"Reply to @Sam Example: agreed, let's roll back first.", false},
+			},
+		},
+		{
+			name:        "speaker at-mention reply lines mark whole doc suspect",
+			wantSuspect: "reply",
+			segs: []docSeg{
+				{"张三 @李四：这个接口超时太短了\n李四 @张三：我下午改到 30s", false},
+			},
+		},
+
+		// --- Whole-document suspect: chat ---
+		{
+			name:        "stamped chat excerpt marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"Pasted from the garden group:\n10:02 Sam Example: the beds are ready\n10:03 Kim Sample: I will water them\n\nMy takeaway is to water daily.", false},
+			},
+		},
+		{
+			name:        "dated chat excerpt marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"Group excerpt:\n2026-03-03 10:02 Sam Example: first line of message\nsecond line without a timestamp\n\nMy own takeaway.", false},
+			},
+		},
+		{
+			name:        "bracketed dated chat excerpt marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"[2026/03/03 10:05:12] Kim Sample: another line\nwrapped detail", false},
+			},
+		},
+		{
+			name:        "same-day chat without date or brackets marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"张三 14:23\n我觉得这个方案风险太大，先别上线。\n李四 14:25\n同意，等压测过了再看。", false},
+			},
+		},
+		{
+			name:        "relative-day chat header marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"张三 昨天 14:23\n我觉得先不要合并。", false},
+			},
+		},
+		{
+			name:        "parenthesized timestamp comment header marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"张三（2026-03-10 10:02）：\n@李四 这里需要补充回滚方案。", false},
+			},
+		},
+		{
+			name:        "name and dated timestamp header marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"Copied chat:\nSam Example 2026-03-03 10:02\nFirst line from Sam.\n\nMy own follow-up.", false},
+			},
+		},
+		{
+			name:        "name and bracketed clock header marks whole doc suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"Copied chat:\nSam Example [10:02]\nFirst line from Sam.", false},
+			},
+		},
+		{
+			name:        "schedule doc with clock ranges is accepted as chat suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"09:30 - 10:30 架构方案评审\n14:00 - 15:00 灰度发布复盘\n今天优先拍板缓存淘汰策略。", false},
+			},
+		},
+		{
+			name:        "time-prefixed url log line is accepted as chat suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"10:00 查看监控 https://status.example.com\n确认延迟恢复正常后再放量。", false},
+			},
+		},
+		{
+			name:        "agenda heading ending in timestamp is accepted as chat suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"架构评审会 2026-03-10 10:00\n结论是先保留双写一周。", false},
+			},
+		},
+		{
+			name:        "standup ending in clock time is accepted as chat suspect",
+			wantSuspect: "chat",
+			segs: []docSeg{
+				{"Standup 10:00\nDiscuss spring planting schedule.", false},
+			},
+		},
+
+		// --- Whole-document suspect: dialogue ---
+		{
+			name:        "multi-speaker dialogue with repeated name marks whole doc suspect",
+			wantSuspect: "dialogue",
+			segs: []docSeg{
+				{"Sam: shall we plant tomorrow?\nKim: yes, morning works best.\nSam: great, I will bring seeds.", false},
+			},
+		},
+
+		// --- Whole-document suspect: ghost ---
+		{
+			name:        "multi-line drafted body with trailing agent footer marks whole doc suspect",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"# Garden Plan\nFirst drafted paragraph explaining the layout.\n\nSecond drafted paragraph wrapping up.\n🤖 Generated with [Claude Code](https://claude.com/claude-code)", false},
+			},
+		},
+		{
+			name:        "multi-line drafted body with co-authored-by trailer marks whole doc suspect",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"Drafted summary line one.\nDrafted summary line two.\n\nCo-Authored-By: Claude <noreply@anthropic.com>", false},
+			},
+		},
+		{
+			name:        "chinese hand-over opening with list marks whole doc suspect",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"以下是帮你整理好的方案草稿：\n1. 核心原则一\n2. 核心原则二\n3. 核心原则三", false},
+			},
+		},
+		{
+			name:        "chinese direct forward hand-over marks whole doc suspect",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"下面这份可以直接转给团队：\n\n- 先完成接口对齐。\n- 下周三开始灰度。", false},
+			},
+		},
+		{
+			name:        "english hand-over with you-can-forward marks whole doc suspect",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"Here is the draft summary you can forward to the team:\n\nPoint one about the shed.\nPoint two about the trellis.", false},
+			},
+		},
+		{
+			name:        "english drafted-for-you opening marks whole doc suspect",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"I drafted this outline for you:\n\nSection one covers watering.\nSection two covers pruning.", false},
+			},
+		},
+		{
+			name:        "middle ghostwriting trace marks whole doc suspect",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"Opening line 1 of my own notes.\nOpening line 2 of my own notes.\n\nDrafted by Claude for comparison.\n\nClosing line 1 of my own decision.", false},
+			},
+		},
+		{
+			name:        "trailing code fence does not mask closing agent signature",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"Drafted paragraph 1.\nDrafted paragraph 2.\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n```go\nfunc a() {}\n```", false},
+			},
+		},
+		{
+			name:        "short doc discussing chinese ai generation is accepted as ghost suspect",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"今天复盘了文档归属的边界条件。\n\n如果正文中只是提到由 AI 生成的内容，不应该把整篇文档都排除。\n\n下一步按这个口径补充回归测试。", false},
+			},
+		},
+		{
+			name:        "short doc mentioning bare chinese ai ghostwriting is accepted as ghost suspect",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"# 归属规则备忘\n关于 AI 代写的判定，只认明确落款和转交话术。\n普通人自己写的开场白必须保留。", false},
+			},
+		},
+		{
+			name:        "short doc mentioning generated by an ai is accepted as ghost suspect",
+			wantSuspect: "ghost",
+			segs: []docSeg{
+				{"Notes on attribution policy:\nWe should exclude text generated by an AI, while keeping manual notes.\nLet's add synthetic cases for both directions.", false},
 			},
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			body, want := joinSegs(tc.segs)
-			got := ClassifyBodyLines(body)
-			if len(got) != len(want) {
-				t.Fatalf("len(got) = %d, want %d\nbody:\n%s", len(got), len(want), body)
+			body, wantOwn := joinDocSegs(tc.segs)
+			gotOwn, gotSuspect := AttributeDocBody(body)
+			if gotSuspect != tc.wantSuspect {
+				t.Fatalf("suspect = %q, want %q\nbody:\n%s", gotSuspect, tc.wantSuspect, body)
 			}
-			for i := range want {
-				if got[i] != want[i] {
-					t.Errorf("line %d: got %s, want %s\nbody:\n%s", i, kindName(got[i]), kindName(want[i]), body)
+			if tc.wantSuspect != "" {
+				if len(gotOwn) != 0 {
+					t.Errorf("suspect doc returned own=%v, want nil", gotOwn)
 				}
+				return
+			}
+			if !reflect.DeepEqual(gotOwn, wantOwn) {
+				t.Errorf("own = %v, want %v\nbody:\n%s", gotOwn, wantOwn, body)
 			}
 		})
 	}
 }
 
-func TestClassifyBodyLinesEmpty(t *testing.T) {
-	if got := ClassifyBodyLines("  \n\n "); len(got) != 0 {
-		t.Errorf("got %v for a blank body", got)
+func TestAttributeDocBodyEmpty(t *testing.T) {
+	if own, suspect := AttributeDocBody("  \n\n "); len(own) != 0 || suspect != "" {
+		t.Errorf("got own=%v suspect=%q for blank body", own, suspect)
 	}
 }

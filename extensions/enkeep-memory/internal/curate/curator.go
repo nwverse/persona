@@ -366,6 +366,8 @@ type Unit struct {
 	// ObsFP and ObsHash are, for a document or meeting unit, its entry's fingerprint and its content's hash: what the
 	// commit of the day's daily pass records (docobserved.go) so a later day's pickup of it can be told unchanged.
 	ObsFP, ObsHash string
+	// docSuspect is the whole-document suspect category that held back self-attribution for an authored doc.
+	docSuspect string
 }
 
 func (c *Curator) recordBodyStateSkip(ref, state string) {
@@ -847,6 +849,7 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	refusedSkipped := 0
 	seenRecs := map[string]bool{}
 	pickups, pickupReads, pickupsCapped, pickupsUnchanged, pickupsMentionsOnly := 0, 0, 0, 0, 0
+	authoredSuspect := map[string]int{}
 	for _, e := range entries {
 		kind := e.Kind
 		byDay := kind == "chats" || srcs.DayKind(kind) // read with Day: listed whenever active since the day began
@@ -919,11 +922,17 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			if pickup && rec == nil {
 				pickups++
 			}
+			if u.docSuspect != "" {
+				authoredSuspect[u.docSuspect]++
+			}
 			out = append(out, u)
 		}
 	}
 	if pickupsUnchanged > 0 || pickupsCapped > 0 || pickupsMentionsOnly > 0 {
 		c.logf("read %s: document pickups skipped: unchanged=%d over_cap=%d mentions_only=%d", day, pickupsUnchanged, pickupsCapped, pickupsMentionsOnly)
+	}
+	if len(authoredSuspect) > 0 {
+		c.logf("read %s: authored doc attribution held: %s", day, formatSuspectCounts(authoredSuspect))
 	}
 	if keep == nil || keep("recordings", "") {
 		extraRecs, err := c.scanRecordingUnitsWithResolutions(ctx, day, keep, seenRecs, resolutions)
@@ -1010,17 +1019,15 @@ func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.K
 		// A document, meeting, or event: render its summary/recent plus structured meta.json fields
 		// (title, at, where, url, projects, signals, note, content) so single-file KB items with empty
 		// d.Summary/d.Recent are never silently dropped.
-		rendered, kinds := renderMetaEntity(d, c.loc())
 		authored := kind == "docs" && triage.IsAuthoredDoc(u.Meta.Signals)
+		rendered, own, suspect := renderMetaEntity(d, c.loc(), authored)
+		if authored && suspect != "" {
+			u.docSuspect = suspect
+		}
 		for i, l := range rendered {
 			line := norm.Line{N: i + 1, Body: l}
-			if authored && i < len(kinds) {
-				switch kinds[i] {
-				case speaker.BodyOwn:
-					line.Speaker = norm.Me
-				case speaker.BodyGhost:
-					line.Speaker = voice.Ghost
-				}
+			if authored && i < len(own) && own[i] {
+				line.Speaker = norm.Me
 			}
 			u.Lines = append(u.Lines, line)
 		}
@@ -2161,15 +2168,23 @@ func decodeRecapPoints(raw json.RawMessage) []recapPointLine {
 	return nil
 }
 
-// extractMetaEntityLines renders docs, meetings, and events from d.Summary/d.Recent and/or d.Meta JSON fields
-// (title, at, where, url, projects, signals, note, content) with a 12,000-rune safety cap.
-func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
-	lines, _ := renderMetaEntity(d, loc)
-	return lines
+// formatSuspectCounts formats content-free category counts ("chat=1 forward=2") in deterministic key order.
+func formatSuspectCounts(counts map[string]int) string {
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, counts[k]))
+	}
+	return strings.Join(parts, " ")
 }
 
-// renderMetaEntity is extractMetaEntityLines plus per-line body attribution from speaker.ClassifyBodyLines.
-func renderMetaEntity(d wire.KBDetail, loc *time.Location) ([]string, []speaker.BodyLineKind) {
+// renderMetaEntity renders docs, meetings, and events from d.Summary/d.Recent and/or d.Meta JSON fields
+// with a 12,000-rune safety cap, and when attribute is true classifies body lines via speaker.AttributeDocBody.
+func renderMetaEntity(d wire.KBDetail, loc *time.Location, attribute bool) ([]string, []bool, string) {
 	var m struct {
 		Title    string   `json:"title"`
 		Name     string   `json:"name"`
@@ -2185,14 +2200,22 @@ func renderMetaEntity(d wire.KBDetail, loc *time.Location) ([]string, []speaker.
 
 	var lines []string
 	bodyAt := -1
-	finish := func() ([]string, []speaker.BodyLineKind) {
-		lines = clipRenderedLines(lines, maxMetaEntityRunes)
-		if bodyAt < 0 || bodyAt >= len(lines) {
-			return lines, nil
+	finish := func() ([]string, []bool, string) {
+		rawBodyCount := 0
+		if bodyAt >= 0 {
+			rawBodyCount = len(lines) - bodyAt
 		}
-		kinds := make([]speaker.BodyLineKind, len(lines))
-		copy(kinds[bodyAt:], speaker.ClassifyBodyLines(m.Content))
-		return lines, kinds
+		lines = clipRenderedLines(lines, maxMetaEntityRunes)
+		if !attribute || bodyAt < 0 || bodyAt >= len(lines) {
+			return lines, nil, ""
+		}
+		bodyOwn, suspect := speaker.AttributeDocBody(m.Content)
+		if suspect != "" || len(bodyOwn) != rawBodyCount {
+			return lines, nil, suspect
+		}
+		own := make([]bool, len(lines))
+		copy(own[bodyAt:], bodyOwn)
+		return lines, own, ""
 	}
 	hasBase := strings.TrimSpace(d.Summary) != "" || strings.TrimSpace(d.Recent) != ""
 	if hasBase {
