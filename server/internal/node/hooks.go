@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -569,8 +570,8 @@ func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallb
 			loaded = true
 		}
 		valid, literal := known && !n.assistantLarkInvalid(), func(int) bool { return true }
-		if i := gateOf(cfg.Gates, cmd); i >= 0 {
-			if gateUsageRequested(args) {
+		if i := larkgate.GateOf(cfg.Gates, cmd); i >= 0 {
+			if larkgate.GateUsageRequested(args) {
 				_, launch := n.assistantOriginCwd(sid)
 				fb := ""
 				if fallbackCwd != nil {
@@ -578,12 +579,12 @@ func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallb
 				}
 				return true, secgate.GateUsageAllowed(valid, larkgateport.LocalQuery(cfg.Gates[i].Command, args, nil, literal), launch, fb, func(dir string) bool { return n.hasGateUsageWrapper(dir, cfg.Gates[i]) })
 			}
-			return true, valid && proveGateReadOnlyArgs(cfg, i, args, cwd, literal)
+			return true, valid && larkgate.ProveGateReadOnlyArgs(cfg, i, args, cwd, literal)
 		}
 		if cmd != "lark-cli" {
 			return false, false
 		}
-		return true, valid && proveLarkCLIReadOnlyArgs(cfg, args, n.larkCLIRiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
+		return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.larkCLIRiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
 	}
 }
 
