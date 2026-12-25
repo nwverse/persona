@@ -710,7 +710,7 @@ func (c *Component) MachineLauncherRoutes() {
 			})
 		}
 		if err != nil {
-			if IsLauncherQueryReconnecting(err) {
+			if (!d.Online || apierr.NodeCode(err) != "timeout") && IsLauncherQueryReconnecting(err) {
 				apierr.Call(w, ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, mid), err))
 				return
 			}

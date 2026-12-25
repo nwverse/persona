@@ -219,17 +219,18 @@ func TestMainChatFitAndRefusalSeparateReconnectingFromMissing(t *testing.T) {
 func TestLauncherRoutesReturnReconnectingOnConnectivityFailure(t *testing.T) {
 	t.Run("GET /api/v1/machines/{mid}/launchers returns 503 node_reconnecting on disconnect", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			err  error
+			name   string
+			online bool
+			err    error
 		}{
-			{"node_closed", &rpc.Error{Code: devicewire.CodeNodeClosed, Message: "connection closed"}},
-			{"upstream_502", errors.New("HTTP 502 Bad Gateway")},
-			{"machine_offline", &rpc.Error{Code: devicewire.CodeMachineOffline, Message: "offline"}},
-			{"timeout", context.DeadlineExceeded},
+			{"node_closed", true, &rpc.Error{Code: devicewire.CodeNodeClosed, Message: "connection closed"}},
+			{"upstream_502", true, errors.New("HTTP 502 Bad Gateway")},
+			{"machine_offline", true, &rpc.Error{Code: devicewire.CodeMachineOffline, Message: "offline"}},
+			{"timeout_while_offline", false, context.DeadlineExceeded},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				f := newFakeHub().withMachine()
-				f.devices = []assistantwire.Device{{ID: "server", Name: "node-alpha", Online: true, Reachable: true}}
+				f.devices = []assistantwire.Device{{ID: "server", Name: "node-alpha", Online: tc.online, Reachable: true}}
 				f.nodes = map[string]nodeAnswer{
 					assistantwire.DeviceLaunchersList: func(string, json.RawMessage) (any, error) {
 						return nil, tc.err

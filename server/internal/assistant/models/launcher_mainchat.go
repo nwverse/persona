@@ -150,13 +150,6 @@ func (c *Component) MainChatFitState(ctx context.Context, machine, name string, 
 			}
 		}
 	}
-	if d, hasDev := c.host.Device(ctx, machine); hasDev && !d.Online {
-		reconnErr := ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting)
-		if refresh {
-			return MainChatFitResult{Fit: MainChatGone, Transient: true, DiscoveryErr: reconnErr}
-		}
-		return MainChatFitResult{Fit: MainChatFits, DiscoveryErr: reconnErr}
-	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if refresh {
@@ -244,6 +237,13 @@ func (c *Component) MainChatFitState(ctx context.Context, machine, name string, 
 			return MainChatFitResult{Fit: MainChatGone, Transient: true, Launchers: fits}
 		}
 		return MainChatFitResult{Fit: MainChatFits}
+	}
+	if d, hasDev := c.host.Device(ctx, machine); hasDev && !d.Online {
+		reconnErr := ReconnectingLauncherErrorOn(textfmt.FirstNonEmpty(d.Name, machine), apierr.ErrReconnecting)
+		if refresh {
+			return MainChatFitResult{Fit: MainChatGone, Transient: true, Launchers: fits, DiscoveryErr: reconnErr}
+		}
+		return MainChatFitResult{Fit: MainChatFits, DiscoveryErr: reconnErr}
 	}
 	return MainChatFitResult{Fit: MainChatGone, Transient: true, Launchers: fits}
 }

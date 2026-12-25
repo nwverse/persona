@@ -818,10 +818,6 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 			return nil
 		}
 	}
-	d, hasDev := c.host.Device(ctx, machine)
-	if hasDev && !d.Online {
-		return nil // never claim launcher_missing while the node is offline or reconnecting
-	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	picker, known, err := c.PickerLaunchersKnown(cctx, machine, "")
@@ -836,6 +832,10 @@ func (c *Component) explicitLauncherRefusal(ctx context.Context, machine, name s
 	}
 	if _, storedKnown := c.StoredLaunchersKnown(ctx); !storedKnown {
 		return nil
+	}
+	d, hasDev := c.host.Device(ctx, machine)
+	if hasDev && !d.Online {
+		return nil // never claim launcher_missing while the node is offline or reconnecting
 	}
 	avail := availablePickerLauncherNames(cctx, c, machine, picker, assistantOnly)
 	payload := map[string]any{
