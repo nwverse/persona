@@ -169,9 +169,8 @@ func TestCompletionOutlastsQuietTurns(t *testing.T) {
 	wantTurns(t, "the turn", oneEach, s, todo.ID, f)
 	done.SetQuietEnd(true, done.UpdatedAt)
 	for done.Rev = 5; done.Rev < 9; done.Rev += 2 {
-		before := workMark(s, todo.ID)
 		nodeListed(s, f, turnRow(proto.StatusWorking, done.Rev-1, ""))
-		startTaken(t, s, todo.ID, before)
+		waitFor(t, "the start to be taken", func() bool { return todoNow(s, todo.ID).Supervision.State != reviewPending })
 		page := turnPage(fmt.Sprintf("turn-%d", done.Rev), "没有新情况", true)
 		page[1].CodexHeartbeatQuiet, done.UpdatedAt = true, turnStamp()
 		f.setItems(page...)
