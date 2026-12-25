@@ -42,7 +42,7 @@ func TestBacklogReconcileHotCacheDeliversFinalReplyWithoutNodeRPC(t *testing.T) 
 	page, err := c.BacklogReconcile(
 		context.Background(), k, sess, "conv-reconcile-1",
 		3, 3, 0, true, true, false,
-		BacklogRetryPolicy{Delays: DefaultBacklogRetryPolicy.Delays, Wait: instantWait},
+		BacklogRetryPolicy{delays: DefaultBacklogRetryDelays, wait: instantWait},
 		func(_ map[string]any, _ *Page) error {
 			rpcCalls++
 			return context.DeadlineExceeded
@@ -70,8 +70,8 @@ func TestBacklogReconcileRetriesTransientFailureThenWarmsCache(t *testing.T) {
 	attempts := 0
 	var waited []time.Duration
 	policy := BacklogRetryPolicy{
-		Delays: []time.Duration{150 * time.Millisecond, 350 * time.Millisecond},
-		Wait: func(_ context.Context, d time.Duration) error {
+		delays: []time.Duration{150 * time.Millisecond, 350 * time.Millisecond},
+		wait: func(_ context.Context, d time.Duration) error {
 			waited = append(waited, d)
 			return nil
 		},
@@ -132,7 +132,7 @@ func TestBacklogReconcileSinceGtZeroStaleFallbackAndIncompleteTail(t *testing.T)
 		page, err := c.BacklogReconcile(
 			context.Background(), k, newerSess, "conv-stale-1",
 			10, 10, 0, true, false, false,
-			BacklogRetryPolicy{Delays: []time.Duration{time.Millisecond}, Wait: instantWait},
+			BacklogRetryPolicy{delays: []time.Duration{time.Millisecond}, wait: instantWait},
 			func(_ map[string]any, _ *Page) error { return context.DeadlineExceeded },
 		)
 		if err != nil {
@@ -228,16 +228,16 @@ func TestRunBacklogEmitsStructuredIncompleteErrorMetadataWhenCatchUpFails(t *tes
 
 	c.RunBacklog(
 		context.Background(), k, sess, "conv-err-1", 10, true, false, false, 30,
-		BacklogRetryPolicy{Delays: []time.Duration{time.Millisecond}, Wait: instantWait},
-		BacklogCallbacks{
-			Fetch: func(params map[string]any, out *Page) error {
+		BacklogRetryPolicy{delays: []time.Duration{time.Millisecond}, wait: instantWait},
+		NewBacklogCallbacks(
+			func(params map[string]any, out *Page) error {
 				if params["after_seq"] == 10 {
 					*out = reconcileAfterPage("hist-g", 10, 15, true, assistantItem(15, "mid-turn output"))
 					return nil
 				}
 				return context.DeadlineExceeded
 			},
-			Deliver: func(p Page, moreAfter, batchMore bool) bool {
+			func(p Page, moreAfter, batchMore bool) bool {
 				delivered = append(delivered, struct {
 					page      Page
 					moreAfter bool
@@ -245,10 +245,10 @@ func TestRunBacklogEmitsStructuredIncompleteErrorMetadataWhenCatchUpFails(t *tes
 				}{p, moreAfter, batchMore})
 				return true
 			},
-			OnError: func(after int, err error) {
+			func(after int, err error) {
 				errAfter, gotErr = after, err
 			},
-		},
+		),
 	)
 
 	if len(delivered) != 1 || !delivered[0].batchMore || delivered[0].moreAfter {
@@ -292,7 +292,7 @@ func TestBacklogReconcileOfflineServesStaleWithoutCallingNode(t *testing.T) {
 	page, err := c.BacklogReconcile(
 		context.Background(), k, sess, "conv-offline-1",
 		1, 1, 0, true, false, true,
-		BacklogRetryPolicy{Delays: []time.Duration{time.Second}, Wait: instantWait},
+		BacklogRetryPolicy{delays: []time.Duration{time.Second}, wait: instantWait},
 		func(_ map[string]any, _ *Page) error {
 			calls++
 			return errors.New("offline node must not be called")
@@ -309,22 +309,16 @@ func TestBacklogReconcileOfflineServesStaleWithoutCallingNode(t *testing.T) {
 func TestBuildItemsFrameMapPreservesReconciliationFields(t *testing.T) {
 	hasMore := true
 	committed := 12
-	m := BuildItemsFrameMap(ItemsFrameParams{
-		MachineID:        "node-alpha",
-		SessionID:        "conv-frame-1",
-		Items:            []proto.Item{assistantItem(13, "reply")},
-		Span:             NewSpan("hist-z", ptr(10), ptr(13), ptr(2)),
-		CommittedToSeq:   &committed,
-		Backlog:          true,
-		Partial:          true,
-		Fallback:         true,
-		Stale:            true,
-		HasMore:          &hasMore,
-		MoreAfter:        true,
-		IncludeHasMore:   true,
-		IncludeMoreAfter: true,
-		IncludeBatchMore: false,
-	})
+	m := BuildItemsFrameMap(NewItemsFrameParams(
+		"node-alpha",
+		"conv-frame-1",
+		[]proto.Item{assistantItem(13, "reply")},
+		NewSpan("hist-z", ptr(10), ptr(13), ptr(2)),
+		&committed,
+		true, true, true, true,
+		&hasMore,
+		true, true, true, false,
+	))
 	if m["type"] != "items" || m["backlog"] != true || m["partial"] != true || m["fallback"] != true || m["stale"] != true {
 		t.Fatalf("missing status flags: %+v", m)
 	}

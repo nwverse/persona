@@ -47,13 +47,13 @@ type itemsFrameOpts struct {
 }
 
 func buildItemsFrameMap(opts itemsFrameOpts, items []proto.Item, span itemSpan, includeHasMore, includeMoreAfter, includeBatchMore bool) map[string]any {
-	return sessioncache.BuildItemsFrameMap(sessioncache.ItemsFrameParams{
-		MachineID: opts.machineID, SessionID: opts.sessionID, Items: items,
-		Span: sessioncache.NewSpan(span.History, span.FromSeq, span.ToSeq, span.ClearFloorSeq), CommittedToSeq: span.CommittedToSeq,
-		Backlog: opts.backlog, Partial: opts.partial, Fallback: opts.fallback, Stale: opts.stale,
-		HasMore: opts.hasMore, MoreAfter: opts.moreAfter,
-		IncludeHasMore: includeHasMore, IncludeMoreAfter: includeMoreAfter, IncludeBatchMore: includeBatchMore,
-	})
+	return sessioncache.BuildItemsFrameMap(sessioncache.NewItemsFrameParams(
+		opts.machineID, opts.sessionID, items,
+		sessioncache.NewSpan(span.History, span.FromSeq, span.ToSeq, span.ClearFloorSeq), span.CommittedToSeq,
+		opts.backlog, opts.partial, opts.fallback, opts.stale,
+		opts.hasMore, opts.moreAfter,
+		includeHasMore, includeMoreAfter, includeBatchMore,
+	))
 }
 
 func splitChunkSpan(orig itemSpan, chunk []proto.Item, first, last bool, prevTo int) itemSpan {

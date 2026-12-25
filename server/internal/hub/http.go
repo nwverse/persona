@@ -2827,16 +2827,12 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 	c.mu.Unlock()
 	key, session := m.cacheSession(sid)
 	tip := m.backlogTip(&h.sessionCache, key, sid)
-	policy := sessioncache.BacklogRetryPolicy{Delays: sessioncache.DefaultBacklogRetryPolicy.Delays, Retryable: func(err error) bool { return !errors.Is(err, errOffline) }}
-	h.sessionCache.RunBacklog(ctx, key, session, sid, since, lazy, fold, !m.reachable(), tip.Seq, policy, sessioncache.BacklogCallbacks{
-		Fetch: func(params map[string]any, out *sessioncache.Page) error {
+	policy := sessioncache.NewBacklogRetryPolicy(sessioncache.DefaultBacklogRetryDelays, func(err error) bool { return !errors.Is(err, errOffline) })
+	h.sessionCache.RunBacklog(ctx, key, session, sid, since, lazy, fold, !m.reachable(), tip.Seq(), policy, sessioncache.NewBacklogCallbacks(
+		func(params map[string]any, out *sessioncache.Page) error {
 			return m.call(ctx, "session.items", params, out)
 		},
-		OnError: func(after int, err error) {
-			_, raw := callErrBytes(c.lang(), err)
-			c.sendJSON(sessioncache.BacklogErrorFrame(raw, m.cfg.ID, sid, since, after, err, tip))
-		},
-		Deliver: func(res sessioncache.Page, moreAfter, batchMore bool) bool {
+		func(res sessioncache.Page, moreAfter, batchMore bool) bool {
 			if !res.Stale() {
 				h.noteInlineViewPage(m.cfg.ID, sid, res.Items(), res.History(), res.MoreAfter())
 			}
@@ -2872,7 +2868,11 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			}
 			return true
 		},
-	})
+		func(after int, err error) {
+			_, raw := callErrBytes(c.lang(), err)
+			c.sendJSON(sessioncache.BacklogErrorFrame(raw, m.cfg.ID, sid, since, after, err, tip))
+		},
+	))
 }
 
 // itemSpan passes the node's transcript bounds through to clients.

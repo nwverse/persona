@@ -18,12 +18,15 @@ const (
 // BacklogTip carries the hub's known transcript watermark and session state for
 // reconciliation metadata on degraded or failed backlog frames.
 type BacklogTip struct {
-	Seq           int
-	History       string
-	SessionStatus string
-	SessionState  string
-	SessionRev    int64
+	seq           int
+	history       string
+	sessionStatus string
+	sessionState  string
+	sessionRev    int64
 }
+
+// Seq returns the hub's highest observed sequence for the conversation.
+func (t BacklogTip) Seq() int { return t.seq }
 
 // BuildBacklogTip combines a machine's last observed stream cursor with the hot
 // tail cache tip and listed session metadata.
@@ -33,32 +36,52 @@ func BuildBacklogTip(c *Cache, key Key, lastSeq int, lastHistory, status, state 
 		seq, hist = cSeq, cHist
 	}
 	return BacklogTip{
-		Seq:           seq,
-		History:       hist,
-		SessionStatus: status,
-		SessionState:  state,
-		SessionRev:    rev,
+		seq:           seq,
+		history:       hist,
+		sessionStatus: status,
+		sessionState:  state,
+		sessionRev:    rev,
 	}
+}
+
+// DefaultBacklogRetryDelays bounds transient retries for a single WebSocket backlog page.
+var DefaultBacklogRetryDelays = []time.Duration{
+	150 * time.Millisecond,
+	350 * time.Millisecond,
 }
 
 // BacklogRetryPolicy bounds transient retries for a single WebSocket backlog page.
 type BacklogRetryPolicy struct {
-	Delays    []time.Duration
-	Wait      func(context.Context, time.Duration) error
-	Retryable func(error) bool
+	delays    []time.Duration
+	wait      func(context.Context, time.Duration) error
+	retryable func(error) bool
+}
+
+// NewBacklogRetryPolicy builds a retry policy for WebSocket backlog reconciliation.
+func NewBacklogRetryPolicy(delays []time.Duration, retryable func(error) bool) BacklogRetryPolicy {
+	return BacklogRetryPolicy{delays: delays, retryable: retryable}
 }
 
 // DefaultBacklogRetryPolicy retries transient node errors twice with short bounded backoff.
 var DefaultBacklogRetryPolicy = BacklogRetryPolicy{
-	Delays: []time.Duration{150 * time.Millisecond, 350 * time.Millisecond},
+	delays: DefaultBacklogRetryDelays,
 }
 
 // BacklogCallbacks hooks one RunBacklog loop into the hub's RPC, frame delivery,
 // and error emission paths.
 type BacklogCallbacks struct {
-	Fetch   func(params map[string]any, out *Page) error
-	Deliver func(page Page, moreAfter, batchMore bool) (keepGoing bool)
-	OnError func(after int, err error)
+	fetch   func(params map[string]any, out *Page) error
+	deliver func(page Page, moreAfter, batchMore bool) (keepGoing bool)
+	onError func(after int, err error)
+}
+
+// NewBacklogCallbacks builds callbacks for RunBacklog.
+func NewBacklogCallbacks(
+	fetch func(params map[string]any, out *Page) error,
+	deliver func(page Page, moreAfter, batchMore bool) (keepGoing bool),
+	onError func(after int, err error),
+) BacklogCallbacks {
+	return BacklogCallbacks{fetch: fetch, deliver: deliver, onError: onError}
 }
 
 // BacklogQuery constructs the cache Query matching one WebSocket backlog page.
@@ -131,20 +154,20 @@ func BacklogErrorFrame(raw []byte, machineID, sid string, since, after int, err 
 	failure["retryable"] = NodeUnavailable(err)
 	failure["since_seq"] = since
 	failure["after_seq"] = after
-	if tip.Seq > 0 {
-		failure["latest_seq"] = tip.Seq
+	if tip.seq > 0 {
+		failure["latest_seq"] = tip.seq
 	}
-	if tip.History != "" {
-		failure["history"] = tip.History
+	if tip.history != "" {
+		failure["history"] = tip.history
 	}
-	if tip.SessionStatus != "" {
-		failure["session_status"] = tip.SessionStatus
+	if tip.sessionStatus != "" {
+		failure["session_status"] = tip.sessionStatus
 	}
-	if tip.SessionState != "" {
-		failure["session_state"] = tip.SessionState
+	if tip.sessionState != "" {
+		failure["session_state"] = tip.sessionState
 	}
-	if tip.SessionRev > 0 {
-		failure["session_rev"] = tip.SessionRev
+	if tip.sessionRev > 0 {
+		failure["session_rev"] = tip.sessionRev
 	}
 	return failure
 }
@@ -197,11 +220,11 @@ func (c *Cache) BacklogReconcile(
 	}
 	params := BacklogParams(sid, since, after, lazy, fold)
 	ticket := c.BeginRead(key)
-	wait := policy.Wait
+	wait := policy.wait
 	if wait == nil {
 		wait = waitContext
 	}
-	retryable := policy.Retryable
+	retryable := policy.retryable
 	if retryable == nil {
 		retryable = NodeUnavailable
 	}
@@ -214,10 +237,10 @@ func (c *Cache) BacklogReconcile(
 			c.StoreRead(key, ticket, session, q, res)
 			return res, nil
 		}
-		if attempt >= len(policy.Delays) || !NodeUnavailable(err) || !retryable(err) {
+		if attempt >= len(policy.delays) || !NodeUnavailable(err) || !retryable(err) {
 			break
 		}
-		if waitErr := wait(ctx, policy.Delays[attempt]); waitErr != nil {
+		if waitErr := wait(ctx, policy.delays[attempt]); waitErr != nil {
 			err = waitErr
 			break
 		}
@@ -251,15 +274,15 @@ func (c *Cache) RunBacklog(
 ) {
 	after := since
 	for page := 0; ; page++ {
-		res, err := c.BacklogReconcile(ctx, key, session, sid, since, after, page, lazy, fold, offline, policy, cb.Fetch)
+		res, err := c.BacklogReconcile(ctx, key, session, sid, since, after, page, lazy, fold, offline, policy, cb.fetch)
 		if err != nil {
-			if cb.OnError != nil {
-				cb.OnError(after, err)
+			if cb.onError != nil {
+				cb.onError(after, err)
 			}
 			return
 		}
 		nextAfter, more, moreAfter, batchMore := BacklogFrameState(since, page, BacklogMaxPages, res, tipSeq)
-		if cb.Deliver != nil && !cb.Deliver(res, moreAfter, batchMore) {
+		if cb.deliver != nil && !cb.deliver(res, moreAfter, batchMore) {
 			return
 		}
 		if !more {
@@ -272,65 +295,84 @@ func (c *Cache) RunBacklog(
 // ItemsFrameParams holds the fields serialized into an outbound WebSocket
 // type="items" frame.
 type ItemsFrameParams struct {
-	MachineID        string
-	SessionID        string
-	Items            []proto.Item
-	Span             Span
-	CommittedToSeq   *int
-	Backlog          bool
-	Partial          bool
-	Fallback         bool
-	Stale            bool
-	HasMore          *bool
-	MoreAfter        bool
-	IncludeHasMore   bool
-	IncludeMoreAfter bool
-	IncludeBatchMore bool
+	machineID        string
+	sessionID        string
+	items            []proto.Item
+	span             Span
+	committedToSeq   *int
+	backlog          bool
+	partial          bool
+	fallback         bool
+	stale            bool
+	hasMore          *bool
+	moreAfter        bool
+	includeHasMore   bool
+	includeMoreAfter bool
+	includeBatchMore bool
+}
+
+// NewItemsFrameParams constructs parameters for BuildItemsFrameMap.
+func NewItemsFrameParams(
+	machineID, sessionID string,
+	items []proto.Item,
+	span Span,
+	committedToSeq *int,
+	backlog, partial, fallback, stale bool,
+	hasMore *bool,
+	moreAfter, includeHasMore, includeMoreAfter, includeBatchMore bool,
+) ItemsFrameParams {
+	return ItemsFrameParams{
+		machineID: machineID, sessionID: sessionID, items: items, span: span,
+		committedToSeq: committedToSeq, backlog: backlog, partial: partial,
+		fallback: fallback, stale: stale, hasMore: hasMore, moreAfter: moreAfter,
+		includeHasMore: includeHasMore, includeMoreAfter: includeMoreAfter,
+		includeBatchMore: includeBatchMore,
+	}
 }
 
 // BuildItemsFrameMap builds the wire JSON map for one WebSocket type="items" frame.
 func BuildItemsFrameMap(p ItemsFrameParams) map[string]any {
-	items := p.Items
+	items := p.items
 	if items == nil {
 		items = []proto.Item{}
 	}
 	out := map[string]any{
-		"type": "items", "machine_id": p.MachineID, "session_id": p.SessionID, "items": items,
+		"type": "items", "machine_id": p.machineID, "session_id": p.sessionID, "items": items,
 	}
-	if p.Span.history != "" {
-		out["history"] = p.Span.history
+	if p.span.history != "" {
+		out["history"] = p.span.history
 	}
-	if p.Span.fromSeq != nil {
-		out["from_seq"] = *p.Span.fromSeq
+	if p.span.fromSeq != nil {
+		out["from_seq"] = *p.span.fromSeq
 	}
-	if p.Span.toSeq != nil {
-		out["to_seq"] = *p.Span.toSeq
+	if p.span.toSeq != nil {
+		out["to_seq"] = *p.span.toSeq
 	}
-	if p.Span.clearFloorSeq != nil {
-		out["clear_floor_seq"] = *p.Span.clearFloorSeq
+	if p.span.clearFloorSeq != nil {
+		out["clear_floor_seq"] = *p.span.clearFloorSeq
 	}
-	if p.CommittedToSeq != nil {
-		out["committed_to_seq"] = *p.CommittedToSeq
+	if p.committedToSeq != nil {
+		out["committed_to_seq"] = *p.committedToSeq
 	}
-	if p.Backlog {
+	if p.backlog {
 		out["backlog"] = true
 	}
-	if p.Partial {
+	if p.partial {
 		out["partial"] = true
 	}
-	if p.Fallback {
+	if p.fallback {
 		out["fallback"] = true
 	}
-	if p.Stale {
+	if p.stale {
 		out["stale"] = true
 	}
-	if p.IncludeHasMore && p.HasMore != nil {
-		out["has_more"] = *p.HasMore
+	if p.includeHasMore && p.hasMore != nil {
+		out["has_more"] = *p.hasMore
 	}
-	if p.IncludeMoreAfter && p.MoreAfter {
+	if p.includeMoreAfter && p.moreAfter {
 		out["more_after"] = true
 	}
-	if p.IncludeBatchMore {
+	if p.includeBatchMore {
 		out["batch_more"] = true
 	}
 	return out
