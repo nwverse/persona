@@ -745,6 +745,10 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	}
 	// Stage 2 no longer writes state.json as it goes: each finished unit is a line of the checkpoint, its answer is
 	// in raw/, and the state is written once, at the commit.
+	refOccurrences := make(map[string]int, len(admitted))
+	for _, d := range admitted {
+		refOccurrences[d.Chat]++
+	}
 	for ui, d := range admitted {
 		if err := ctx.Err(); err != nil {
 			closePrefetch()
@@ -869,8 +873,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 			cp.setRecordingByKind(run.RecordingByKind)
 			cp.unitDone(u.Ref, c.St.TakeDoneJournal()) // the unit's raw/ keys, for the audit and a forget
 			cp.progress(displayDone, displayTotal)
-			if pw == nil {
-				// No prefetch goroutine can still read this unit: release its body now.
+			if pw == nil && refOccurrences[d.Chat] == 1 {
+				// No prefetch goroutine can still read this unit, and no second
+				// occurrence shares its pointer: release its body now.
 				u.Lines = nil
 			}
 			if c.DailyUnitHook != nil {
