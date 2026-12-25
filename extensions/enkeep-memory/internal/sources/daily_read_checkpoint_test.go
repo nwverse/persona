@@ -19,7 +19,7 @@ func TestDailyReadStateRoundTripAndEndCommit(t *testing.T) {
 	}
 	const sessionID = "agent-synthetic-session"
 	first.listed[sessionID] = store.SeenSession{Last: day, ItemsRead: 2}
-	first.hist = &store.HistoryRead{Offered: false, Gaps: []string{"synthetic-gap"}}
+	first.hist = &store.HistoryRead{Offered: false, Gaps: []store.HistoryGap{{}}}
 
 	raw, err := first.ExportDailyReadState()
 	if err != nil {

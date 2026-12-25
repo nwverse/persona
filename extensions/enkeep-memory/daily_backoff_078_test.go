@@ -580,12 +580,16 @@ func TestDailyBackoffExclusionsResetAndWeeklyDeferral078(t *testing.T) {
 		a.SetPauseBackground(true)
 		a.mu.Lock()
 		a.recordDailyFailureLocked(day, monday6am, false)
+		a.tried = []string{day}
 		a.mu.Unlock()
 		if err := a.UpdateConfig(json.RawMessage(`{"daily_at":"04:00","pause_background":false}`)); err != nil {
 			t.Fatalf("UpdateConfig(unpause): %v", err)
 		}
 		if _, fails, ok := a.dailyBackoffUntil(day); ok || fails != 0 {
 			t.Fatalf("unpausing pause_background must clear dailyBackoff, got ok=%v fails=%d", ok, fails)
+		}
+		if a.attempted(day) {
+			t.Fatal("unpausing pause_background must clear the daily attempt marker")
 		}
 	})
 

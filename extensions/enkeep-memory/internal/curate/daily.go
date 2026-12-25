@@ -761,6 +761,8 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	// Stage 2 slices are released.
 	stanceMode := c.Config().StanceLayerMode()
 	stanceV2Mode := c.Config().EffectiveStanceV2Mode()
+	var stanceUnits []stance.Unit
+	var stanceV2Units []stancev2.Unit
 	buildStanceInputs := func() {
 		if dry || c.Model == nil || modelDown {
 			return
@@ -772,8 +774,6 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 			stanceV2Units = buildStanceV2UnitsFromAdmitted(day, admitted, byRef, c.dailyStanceV2MaxUnits(), cfg.Private)
 		}
 	}
-	var stanceUnits []stance.Unit
-	var stanceV2Units []stancev2.Unit
 	stanceInputsBuilt := false
 	if pw == nil {
 		buildStanceInputs()

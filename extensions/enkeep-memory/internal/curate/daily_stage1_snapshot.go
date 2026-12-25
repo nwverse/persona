@@ -438,7 +438,7 @@ func (c *Curator) recheckFrozenDailyAdmission(day string, units []Unit, decision
 	for i := range units {
 		u := units[i]
 		d := decisions[i]
-		if frozenUnitForgotten(u.Ref, forgotten) {
+		if frozenUnitForgotten(u.Ref, u.Meta.Source, forgotten) {
 			rep.ForgottenUnits++
 			droppedRefs = append(droppedRefs, u.Ref)
 			continue
@@ -496,7 +496,7 @@ func (c *Curator) recheckFrozenDailyAdmission(day string, units []Unit, decision
 	return keptUnits, keptDecisions, rep
 }
 
-func frozenUnitForgotten(ref string, forgotten map[string]uint64) bool {
+func frozenUnitForgotten(ref, source string, forgotten map[string]uint64) bool {
 	if len(forgotten) == 0 || ref == "" {
 		return false
 	}
@@ -506,7 +506,7 @@ func frozenUnitForgotten(ref string, forgotten map[string]uint64) bool {
 		if src == "" {
 			continue
 		}
-		if src == ref || src == id || strings.EqualFold(u.Meta.Source, src) || strings.HasPrefix(id, src+"-") {
+		if src == ref || src == id || strings.EqualFold(source, src) || strings.HasPrefix(id, src+"-") {
 			return true
 		}
 	}

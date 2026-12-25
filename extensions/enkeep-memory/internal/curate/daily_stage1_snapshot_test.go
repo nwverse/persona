@@ -489,8 +489,8 @@ func (s *countingDailySource) Owner(ctx context.Context) (wire.KBOwner, error) {
 }
 
 type recordingStepModel struct {
-	inner *ckptStepModel
-	mu    sync.Mutex
+	inner     *ckptStepModel
+	mu        sync.Mutex
 	steps     map[string]int
 	chats     []string
 	languages []string
