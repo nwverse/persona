@@ -45,6 +45,8 @@ let stopRechecks: () => void;
 let receipt: () => Response | Promise<Response>;
 /** Holds the reads of older pages until it resolves. */
 let olderPages: Promise<void> | undefined;
+/** Holds every read of the chat until it resolves. */
+let firstPage: Promise<void> | undefined;
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { "Content-Type": "application/json" } });
 const noOperation = () => json({ code: "not_found", error: "no such operation" }, 404);
@@ -72,6 +74,7 @@ async function open(lines: Item[] = chat, turns?: number, first?: () => Promise<
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     if (/\/ops\//.test(String(input))) return receipt();
     if (/[?&]before_seq=/.test(String(input))) await olderPages;
+    if (/\/items\?/.test(String(input))) await firstPage;
     return hub.fetch(input, init);
   });
   await act(async () => { store.connect(); });
@@ -142,7 +145,7 @@ beforeEach(() => {
   sessionStorage.clear();
   setToken("tok");
   receipt = noOperation;
-  olderPages = undefined;
+  olderPages = firstPage = undefined;
   stopRechecks = outbox.startOutboxRechecks();
   host = document.createElement("div");
   document.body.append(host);
@@ -477,13 +480,82 @@ describe.each(["composer", "Retry"])("a copy found by its words alone takes the 
   });
 });
 
-async function sendWhileAway() {
+async function sendWhileAway(text?: string) {
   await open([line(10, "user", "Summarize the logs", 60), line(11, "assistant", "All checks are green.", 50)]);
   await act(async () => hub.drop());
   await settle(5_000);
-  await send();
+  await send(text);
   await act(async () => hub.open(hub.waiting[0], false));
 }
+
+/** Sends `text` before anything of the chat was read here, and then lets its first page in. */
+async function sendBeforeFirstPage(text?: string) {
+  const read = holdReads();
+  await open(chat, undefined, async () => { hub.fromPage = () => {}; });
+  expect(drawn(older.id)).toBeNull();
+  await send(text);
+  await read();
+}
+/** Sends `text` right after the chat was opened again, on the copy of it the browser kept. */
+async function sendOnOpeningAgain(text?: string) {
+  await open();
+  await act(async () => root.unmount());
+  const read = holdReads();
+  hub.fromPage = () => {};
+  await show();
+  await send(text);
+  await read();
+}
+function holdReads() {
+  let done!: () => void;
+  firstPage = new Promise((ok) => { done = ok; });
+  return async () => { await act(async () => done()); await settled(500); };
+}
+/** The Agent starts on the message: the chat's row says so before its line is here. */
+async function works() {
+  hub.apply({ session: { state: "working" } });
+  await act(async () => hub.push({ type: "sessions", machine_id: MID, sessions: [hub.truth.row(hub.c.chat)] }));
+  await settled();
+}
+
+describe.each([
+  ["before the chat's first page was read here", sendBeforeFirstPage],
+  ["while the link was down", sendWhileAway],
+  ["right after the chat was opened again", sendOnOpeningAgain],
+])("sent %s, and the answer was lost", (_, sent) => {
+  const LONG = `${WORDS} with the list below.\n${"One more line of the list.\n".repeat(400)}The end.`;
+  const cut = (): Item => ({ ...copy(), text: `${LONG.slice(0, 2_000)}\n…（已截断，共 10000 字节）`, full_size: 10_000 }); // i18n-ignore: the hub's own note where it cut a long text
+
+  it.each([["its line", undefined, copy], ["its long line, cut for the page", LONG, cut]] as const)("goes when %s is there and the receipt says delivered", async (_line, text, line) => {
+    await sent(text);
+    await works();
+    await write(line());
+    receipt = () => operation("done", sentId(), { model_input: "unconfirmed" });
+    await noAnswer();
+    await settled(500);
+    expect(drawn("copy-14#0")).not.toBeNull();
+    expect(own()).toHaveLength(0);
+    expect(kept()).toEqual([]);
+  });
+
+  it("fails with Retry when its words are there and there is no receipt", async () => {
+    await sent();
+    await works();
+    await write(copy());
+    await noAnswer();
+    await settled(500);
+    expect(alert()?.textContent).toContain(t("lib-outbox.delivery_not_recorded"));
+    expect(buttons(alert())).toContain(t("chat-outboxbubbles.retry"));
+  });
+
+  it("fails with Retry at once when its words are nowhere in the chat", async () => {
+    await sent("Nobody wrote this before");
+    receipt = () => operation("unknown", sentId());
+    await noAnswer();
+    expect(host.querySelector("[data-outbox]")?.textContent).toContain("Nobody wrote this before");
+    expect(buttons(alert())).toContain(t("chat-outboxbubbles.retry"));
+  });
+});
 
 describe("sent while the page had not caught up with the chat, words count once the hub answered", () => {
   it("so an earlier message this page only now reads leaves the bubble and its failure", async () => {

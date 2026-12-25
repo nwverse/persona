@@ -52,7 +52,7 @@ import { buildSessionTaskIndex, loopCadence, loopNext, stableSubagents, subagent
 import { runStep, sameStep, turnDone, type RunStep } from "../../../lib/run-step";
 import { stabilizeLines, stableValue } from "../../../lib/stable-lines";
 import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
-import { echoed, knownCopies, taggedSeen, type Known, type Sent } from "../../../lib/echo";
+import { echoed, isEcho, knownCopies, taggedSeen, type Known, type Sent } from "../../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
 import { lazyPage } from "../../../lib/lazy-page";
 import { acceptOutgoing, asksQuietly, canRecoverEdgeAuthToDraft, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, keepOutcome, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../../lib/outbox";
@@ -3054,8 +3054,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
    *  repeats it; what needs you more gets more: the computer's draft (a dialog that can clear it), the main
    *  conversation's setup (a card above the composer with what to do). */
   function failed(e: unknown, out: Outgoing, p: Pending, meta?: Pending["meta"], echoed = false) {
-    // words that match are no failure's end, whether or not they took this view's bubble (one left and opened again)
-    (copied.current.delete(p.id) || echoed ? keepOutcome : keepFailed)(mid, sid, ownSent(out, p, meta), e);
+    // Its words may be in the chat without having taken its bubble: the page had not caught up when it was sent (behind),
+    // or the chat was left and opened again (echoed, by the send feedback, which stops looking once the Agent works).
+    const inChat = copied.current.delete(p.id) || echoed || echoesNow.current().some((user) => isEcho({ ...pendingSent(p), idOnly: false }, user));
+    (inChat ? keepOutcome : keepFailed)(mid, sid, ownSent(out, p, meta), e);
     if (e instanceof ApiError && e.code === "input_draft") {
       setDraftRefusal({ id: p.id, draft: String(e.body.draft ?? ""), clearable: typeof e.body.clearable === "string" ? e.body.clearable : undefined });
     } else if (assistant && !(e instanceof ApiError && (e.code === "dialog_open" || e.body.delivered === "unknown" || isEdgeAuthError(e)))) {
