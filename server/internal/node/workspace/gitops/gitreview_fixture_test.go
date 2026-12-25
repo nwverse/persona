@@ -1,8 +1,9 @@
-package node
+package gitops
 
 import (
 	"bytes"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -12,10 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+var updateReviewFixture = flag.Bool("update", false, "rewrite spec/fixtures/review/answers.json")
+
 // The answers git.review really sends, written to spec/fixtures/review for the clients to decode (#8733): a hunk with no
 // function context has no "header", a repository with no commit yet a base with no "hash". iOS required both and could
 // not read a real review while the mock, which always sent them, passed. Rewrite with
-// go test ./internal/node -run '^TestGitReviewWireFixture$' -update.
+// go test ./internal/node/workspace/gitops -run '^TestGitReviewWireFixture$' -update.
 func TestGitReviewWireFixture(t *testing.T) {
 	type fixtureCase struct {
 		Name   string          `json:"name"`
@@ -45,7 +48,7 @@ func TestGitReviewWireFixture(t *testing.T) {
 		}
 		return b.String()
 	}
-	r := newReviewRepo(t, map[string]string{"notes.txt": notes(nil)})
+	r := newTestReviewRepo(t, map[string]string{"notes.txt": notes(nil)})
 	r.git("switch", "-q", "-c", "feat/notes")
 	r.write("notes.txt", notes(map[int]string{1: "item one", 22: "item twenty-two"}))
 	r.write("plan.md", "# Plan\n\n- one\n")
@@ -68,10 +71,10 @@ func TestGitReviewWireFixture(t *testing.T) {
 	}
 
 	// No commit yet: the base is empty, every file new.
-	reviewGitEnv(t)
+	testGitEnv(t)
 	dir := t.TempDir()
-	runPullGit(t, dir, "init", "-q", "--initial-branch=main")
-	fresh := &reviewRepo{t: t, node: &Node{home: dir, state: newState()}, dir: dir}
+	runTestGit(t, dir, "init", "-q", "--initial-branch=main")
+	fresh := &testReviewRepo{t: t, svc: New(newTestDeps(dir)), home: dir, dir: dir}
 	fresh.write("hello.txt", "hello\n")
 	first := fresh.review(proto.ReviewUncommitted, "")
 	if !first.Base.Empty || first.Base.Hash != "" {
@@ -82,7 +85,7 @@ func TestGitReviewWireFixture(t *testing.T) {
 		Version int           `json:"version"`
 		Source  string        `json:"source"`
 		Cases   []fixtureCase `json:"cases"`
-	}{1, "server/internal/node/gitreview_fixture_test.go: TestGitReviewWireFixture", []fixtureCase{
+	}{1, "server/internal/node/workspace/gitops/gitreview_fixture_test.go: TestGitReviewWireFixture", []fixtureCase{
 		{"branch_hunks_without_header", "A hunk with no line above it to name, a new file and an untracked one have no header key.", answer(branch)},
 		{"no_commit_yet", "Before the first commit the base is {\"empty\":true}, with no hash, and there is no head.", answer(first)},
 	}}
@@ -91,8 +94,8 @@ func TestGitReviewWireFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	got = append(got, '\n')
-	path := filepath.Join("..", "..", "..", "spec", "fixtures", "review", "answers.json")
-	if *updateGolden {
+	path := filepath.Join("..", "..", "..", "..", "..", "spec", "fixtures", "review", "answers.json")
+	if *updateReviewFixture {
 		if err := os.WriteFile(path, got, 0o644); err != nil {
 			t.Fatal(err)
 		}
