@@ -806,25 +806,27 @@ type sceneMemoryReader struct {
 	fakeMemoryReader
 	asked []wire.MemoryEntriesParams
 	scene []extmgr.MemorySourceRead
+	delay time.Duration
 }
 
-func (r *sceneMemoryReader) MemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, p wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
+func (r *sceneMemoryReader) MemorySceneReads(ctx context.Context, _ extmgr.MemoryReadBounds, p wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
 	r.asked = append(r.asked, p)
-	if r.scene != nil {
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-time.After(r.delay):
 		return r.scene
 	}
-	no := false
-	return []extmgr.MemorySourceRead{{Extension: "qa", SceneMatched: true, Pages: qaMemoryPage(
-		wire.MemoryEntry{ID: "answer", Layer: "stance", Domain: "work", Text: "verify assumptions", Topic: "milestone", Status: "active", SpeakerVerified: &no},
-		wire.MemoryEntry{ID: "unrelated", Layer: "fact", Domain: "health", Text: "private example", Topic: "milestone", Status: "active"},
-		wire.MemoryEntry{ID: "elsewhere", Layer: "stance", Domain: "work", Text: "outside project", Topic: "milestone", Status: "active", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "other"}}}},
-	)}}
 }
 
 func TestMemorySceneProviderAndTool(t *testing.T) {
 	s, _, st, _ := memoryAssembleService(t)
 	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
-	r := &sceneMemoryReader{}
+	r := &sceneMemoryReader{scene: []extmgr.MemorySourceRead{{Extension: "qa", SceneMatched: true, Pages: qaMemoryPage(
+		wire.MemoryEntry{ID: "answer", Layer: "stance", Domain: "work", Text: "verify assumptions", Topic: "milestone", Status: "active", SpeakerVerified: proto.Bool(false)},
+		wire.MemoryEntry{ID: "unrelated", Layer: "fact", Domain: "health", Text: "private example", Topic: "milestone", Status: "active"},
+		wire.MemoryEntry{ID: "elsewhere", Layer: "stance", Domain: "work", Text: "outside project", Topic: "milestone", Status: "active", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "other"}}}},
+	)}}}
 	s.setMemorySources(r)
 	p := ContextParams{MachineID: "qa-machine", SessionID: "qa-plain-1", Query: "checkpoint"}
 	text := s.Context(t.Context(), p).Text
@@ -847,17 +849,15 @@ func TestMemorySceneProviderAndTool(t *testing.T) {
 }
 
 func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
-	s, src := memoryExtensionService(t, false)
-	pool := src.batch
-	pool.Names, pool.StandingBytes, pool.Drops = []string{"pool"}, 4096, map[string]int{"old": 2}
+	pool := memoryExtensionBatch{Entries: extQAEntries(), Names: []string{"pool"}, StandingBytes: 4096, Drops: map[string]int{"old": 2}}
 	r := &sceneMemoryReader{scene: []extmgr.MemorySourceRead{{Err: context.DeadlineExceeded}}}
-	s.setMemorySources(r)
-	read := func() memoryExtensionBatch { return s.sceneBatch(t.Context(), memoryapp.Scene{}, true, pool) }
-	if b := read(); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, pool.Names) || b.Drops["old"] != 2 || len(b.Entries) != len(pool.Entries) {
+	s := &Service{memoryExtension: &memoryExtensionCache{r: r}}
+	if b := s.sceneBatch(t.Context(), memoryapp.Scene{}, true, pool); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, pool.Names) || b.Drops["old"] != 2 || len(b.Entries) != len(pool.Entries) {
 		t.Fatal(b)
 	}
+	r.delay = 900 * time.Millisecond
 	r.scene = append(r.scene, extmgr.MemorySourceRead{Name: "new", Extension: "sample", Pages: qaMemoryPage(wire.MemoryEntry{ID: "added", Text: "sample", Status: "active"}), Drops: map[string]int{"where": 1}})
-	if b := read(); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, []string{"new", "pool"}) || b.Drops["old"] != 2 || b.Drops["sample/where"] != 1 || len(pool.Drops) != 1 {
+	if b := s.sceneBatch(t.Context(), memoryapp.Scene{}, true, pool); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, []string{"new", "pool"}) || b.Drops["old"] != 2 || b.Drops["sample/where"] != 1 || len(pool.Drops) != 1 {
 		t.Fatal(b)
 	}
 }

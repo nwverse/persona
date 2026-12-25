@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
-const mainFactTimeout = 700 * time.Millisecond
+const mainFactTimeout = 1500 * time.Millisecond
 
 func privateFactText(text string) bool {
 	return kb.PrivateProfileLine(text) || outboundtext.PrivacySignal(text)

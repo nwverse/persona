@@ -525,15 +525,28 @@ func TestMainFactsPrivateQueryAndLiveSource(t *testing.T) {
 	}
 }
 
-type lateFacts struct{ semanticReadFunc }
+type delayedFacts struct {
+	semanticReadFunc
+	delay time.Duration
+}
 
-func (lateFacts) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.MemoryReadBounds, _ wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
-	<-ctx.Done()
+func (r delayedFacts) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.MemoryReadBounds, _ wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
+	select {
+	case <-ctx.Done():
+	case <-time.After(r.delay):
+	}
 	return []extmgr.MemorySourceRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "late", Status: "active", Layer: "fact", Text: "warehouse delivery", SourceRef: "legacy-md:notes.md"}}}}}}
 }
 
+func TestMainFactsAcceptsSlowProvider(t *testing.T) {
+	c := NewWithSync(newHost(t), delayedFacts{delay: 900 * time.Millisecond})
+	if got := c.MainFacts(t.Context(), "warehouse delivery"); len(got) != 1 {
+		t.Fatalf("expected one fact within the read budget, got %d", len(got))
+	}
+}
+
 func TestMainFactsTimeout(t *testing.T) {
-	c := NewWithSync(newHost(t), lateFacts{})
+	c := NewWithSync(newHost(t), delayedFacts{delay: 3 * time.Second})
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	if len(c.MainFacts(ctx, "warehouse delivery")) != 0 || ctx.Err() != nil {

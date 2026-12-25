@@ -191,7 +191,7 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	if !ok {
 		return pool
 	}
-	ctx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	gen := c.r.MemorySourcesGeneration()
 	if pool.sourceGeneration != nil && *pool.sourceGeneration != gen {
