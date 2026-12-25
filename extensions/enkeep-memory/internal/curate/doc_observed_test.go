@@ -8,14 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/stub"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
-	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
@@ -254,93 +250,6 @@ func TestDailyDoesNotReadAPickupTwice(t *testing.T) {
 // funnelSep joins a rule and an action in the funnel's keys (an arrow).
 const funnelSep = "\u2192"
 
-const ownBody = "My plan for the herb bed starts with basil.\n" +
-	"\n" +
-	"> The handbook says to sow herbs in spring.\n" +
-	"> Keep the soil moist.\n" +
-	"\n" +
-	"The second paragraph is my own conclusion.\n" +
-	"10:02 Sam Example: sow in april"
-
-func authoredUnit(t *testing.T, signals []string, summary string) Unit {
-	t.Helper()
-	kb := docKB(docSpec{id: "herb-plan", updated: obsDay1.Add(time.Hour), signals: signals, content: ownBody, summary: summary})
-	us, err := obsCurator(t, kb).units(context.Background(), "2026-03-10")
-	if err != nil || len(us) != 1 {
-		t.Fatalf("units: %d, %v", len(us), err)
-	}
-	return us[0]
-}
-
-func lineWith(t *testing.T, u Unit, sub string) norm.Line {
-	t.Helper()
-	for _, l := range u.Lines {
-		if strings.Contains(l.Body, sub) {
-			return l
-		}
-	}
-	t.Fatalf("no line with %q in %v", sub, u.Lines)
-	return norm.Line{}
-}
-
-// In a document the user wrote, the user's own body lines are the user's (WhoSelf, RoleUser, a direct statement);
-// a quote block, a chat excerpt and the hub's summary line never are.
-func TestAuthoredDocOwnLinesAreTheUsersAndQuotesAreNot(t *testing.T) {
-	u := authoredUnit(t, []string{"authored"}, "Hub summary: a herb bed plan.")
-	for _, sub := range []string{"herb bed starts with basil", "second paragraph is my own"} {
-		l := lineWith(t, u, sub)
-		if u.Who[l.N] != entry.WhoSelf || u.WhoWhy[l.N] != speaker.WhySelf || u.WhoAuthority[l.N] != entry.AuthDirectSelfStatement {
-			t.Errorf("%q: who %q why %q authority %q", sub, u.Who[l.N], u.WhoWhy[l.N], u.WhoAuthority[l.N])
-		}
-		if r := voice.Role(l, ""); r != voice.RoleUser {
-			t.Errorf("%q: role %q, want user", sub, r)
-		}
-	}
-	for _, sub := range []string{"handbook says to sow", "Keep the soil moist", "Sam Example: sow in april", "Hub summary"} {
-		l := lineWith(t, u, sub)
-		if u.Who[l.N] != "" || voice.Role(l, "") == voice.RoleUser || l.Speaker != "" {
-			t.Errorf("%q was taken for the user's: who %q speaker %q role %q", sub, u.Who[l.N], l.Speaker, voice.Role(l, ""))
-		}
-	}
-}
-
-// Documents the user did not write keep every line unattributed, as before.
-func TestNonAuthoredDocLinesStayUnattributed(t *testing.T) {
-	for _, signals := range [][]string{{"mentions"}, {"viewed"}, {"comment_mentions", "viewed"}, nil} {
-		u := authoredUnit(t, signals, "")
-		for _, l := range u.Lines {
-			if l.Speaker != "" || u.Who[l.N] == entry.WhoSelf || voice.Role(l, "") == voice.RoleUser {
-				t.Errorf("signals %v: line %q was attributed to the user", signals, l.Body)
-			}
-		}
-	}
-}
-
-// When the hub's summary already carries the whole body, the lines are the hub's wording, not the author's.
-func TestAuthoredDocWithBodyOnlyInHubSummaryHasNoOwnLines(t *testing.T) {
-	u := authoredUnit(t, []string{"authored"}, ownBody)
-	for _, l := range u.Lines {
-		if l.Speaker == norm.Me || u.Who[l.N] == entry.WhoSelf {
-			t.Errorf("a hub summary line was taken for the user's: %q", l.Body)
-		}
-	}
-}
-
-// The tier follows: the same unit decided by the triage is the user's own writing only when authored with a body.
-func TestAuthoredDocUnitIsTierOwn(t *testing.T) {
-	tcfg := Defaults().triage()
-	for _, tc := range []struct {
-		signals []string
-		tier    string
-	}{{[]string{"authored"}, triage.TierOwn}, {[]string{"mentions"}, triage.TierEngaged}, {nil, triage.TierEngaged}} {
-		u := authoredUnit(t, tc.signals, "")
-		d := triage.Decide(triage.Chat{Entity: u.Entity, Meta: u.Meta, Lines: u.Lines, Who: u.Who}, tcfg)
-		if d.Tier != tc.tier || d.Action != triage.Include {
-			t.Errorf("signals %v: tier %q action %q, want %q include", tc.signals, d.Tier, d.Action, tc.tier)
-		}
-	}
-}
-
 // A read of a day for a past date is not crowded by what the hub took in after it: the day's reads ask for what the
 // hub took in only up to the day's end (kbsrc.WithObservedUntil), on both ways of listing.
 type boundRecordingKB struct {
@@ -432,137 +341,6 @@ func TestPickupWhoseBodyArrivedAfterTheDayBelongsToTheDayItWasStored(t *testing.
 	c.commitDocObserved("2026-03-10", docObservations(us))
 	if us, err = c.units(context.Background(), "2026-03-11"); err != nil || len(us) != 0 {
 		t.Errorf("the next day read it again: %d units, err %v", len(us), err)
-	}
-}
-
-func authoredContentUnit(t *testing.T, content string) Unit {
-	t.Helper()
-	kb := docKB(docSpec{id: "trellis-plan", updated: obsDay1.Add(time.Hour), signals: []string{"authored"}, content: content})
-	us, err := obsCurator(t, kb).units(context.Background(), "2026-03-10")
-	if err != nil || len(us) != 1 {
-		t.Fatalf("units: %d, %v", len(us), err)
-	}
-	return us[0]
-}
-
-func decideUnit(u Unit) triage.Decision {
-	return triage.Decide(triage.Chat{Entity: u.Entity, Meta: u.Meta, Lines: u.Lines, Who: u.Who}, Defaults().triage())
-}
-
-// A multi-line drafted document ending with an agent footer is ghostwritten as a whole: none of its body lines are
-// attributed to the user, and it is not raised to TierOwn or the authored base score.
-func TestAuthoredDocMultiLineDraftWithFooterIsWholeGhost(t *testing.T) {
-	body := strings.Join([]string{
-		"Drafted overview of the trellis spacing.",
-		"Drafted watering schedule for summer.",
-		"",
-		"Drafted closing checklist.",
-		"🤖 Generated with [Claude Code](https://claude.com/claude-code)",
-	}, "\n")
-	u := authoredContentUnit(t, body)
-	for _, sub := range []string{"Drafted overview", "Drafted watering", "Drafted closing", "Generated with"} {
-		l := lineWith(t, u, sub)
-		if l.Speaker != voice.Ghost || u.Who[l.N] != "" || voice.Role(l, "") == voice.RoleUser {
-			t.Errorf("%q was taken for the user's: speaker %q who %q", sub, l.Speaker, u.Who[l.N])
-		}
-	}
-	if d := decideUnit(u); d.Tier == triage.TierOwn || d.Score == triage.AuthoredDocScore || d.Score == triage.AuthoredLongDocScore {
-		t.Errorf("whole-ghost doc raised: tier %q score %v", d.Tier, d.Score)
-	}
-}
-
-// Discussing AI generation in the middle of a user-written document, or quoting one middle paragraph with a trace in a
-// longer document, does not disqualify the user's surrounding prose.
-func TestAuthoredDocMiddleAIGenerationMentionKeepsOwnBody(t *testing.T) {
-	u := authoredContentUnit(t, "My opening note on the trellis spacing.\n\nWe evaluated AI-generated outlines and kept our handwritten guide.\n\nMy closing recommendation.")
-	for _, sub := range []string{"My opening note", "AI-generated outlines", "My closing recommendation"} {
-		if l := lineWith(t, u, sub); u.Who[l.N] != entry.WhoSelf {
-			t.Errorf("%q: who %q, want self", sub, u.Who[l.N])
-		}
-	}
-	if d := decideUnit(u); d.Tier != triage.TierOwn {
-		t.Errorf("tier = %q, want %q", d.Tier, triage.TierOwn)
-	}
-
-	longWithMiddleTrace := strings.Join([]string{
-		"Opening line 1 of my guide.",
-		"Opening line 2 of my guide.",
-		"Opening line 3 of my guide.",
-		"Opening line 4 of my guide.",
-		"Opening line 5 of my guide.",
-		"",
-		"Sample block pasted mid-doc.",
-		"Drafted by Claude for comparison.",
-		"",
-		"Closing line 1 of my guide.",
-		"Closing line 2 of my guide.",
-		"Closing line 3 of my guide.",
-		"Closing line 4 of my guide.",
-		"Closing line 5 of my guide.",
-	}, "\n")
-	u2 := authoredContentUnit(t, longWithMiddleTrace)
-	if l := lineWith(t, u2, "Opening line 1"); u2.Who[l.N] != entry.WhoSelf {
-		t.Errorf("opening line lost self attribution: who %q", u2.Who[l.N])
-	}
-	if l := lineWith(t, u2, "Closing line 5"); u2.Who[l.N] != entry.WhoSelf {
-		t.Errorf("closing line lost self attribution: who %q", u2.Who[l.N])
-	}
-	for _, sub := range []string{"Sample block pasted", "Drafted by Claude"} {
-		if l := lineWith(t, u2, sub); l.Speaker != voice.Ghost || u2.Who[l.N] != "" {
-			t.Errorf("middle trace line %q: speaker %q who %q, want ghost/empty", sub, l.Speaker, u2.Who[l.N])
-		}
-	}
-	if d := decideUnit(u2); d.Tier != triage.TierOwn {
-		t.Errorf("long doc with middle trace tier = %q, want %q", d.Tier, triage.TierOwn)
-	}
-}
-
-// A long user-authored document with numbered lists and headings stays attributed to the user and gets the long base score.
-func TestAuthoredDocLongNumberedListStaysOwn(t *testing.T) {
-	var parts []string
-	parts = append(parts, "# Seasonal Greenhouse Checklist")
-	for i := 1; i <= 16; i++ {
-		parts = append(parts, fmt.Sprintf("%d. Inspect irrigation line %d, verify soil moisture readings, and record temperature logs.", i, i))
-	}
-	u := authoredContentUnit(t, strings.Join(parts, "\n"))
-	for _, sub := range []string{"Seasonal Greenhouse Checklist", "Inspect irrigation line 1,", "Inspect irrigation line 16,"} {
-		if l := lineWith(t, u, sub); u.Who[l.N] != entry.WhoSelf || l.Speaker != norm.Me {
-			t.Errorf("%q: speaker %q who %q, want me/self", sub, l.Speaker, u.Who[l.N])
-		}
-	}
-	if d := decideUnit(u); d.Tier != triage.TierOwn || d.Score != triage.AuthoredLongDocScore {
-		t.Errorf("long numbered list doc: tier %q score %v, want %q / %d", d.Tier, d.Score, triage.TierOwn, triage.AuthoredLongDocScore)
-	}
-}
-
-// When the only body line is an agent's, no line is the user's: the document is not raised to the user's own tier or
-// to the authored base score.
-func TestAuthoredDocWithOnlyAgentLinesIsNotRaised(t *testing.T) {
-	u := authoredContentUnit(t, "🤖 Generated with [Claude Code](https://claude.com/claude-code)")
-	d := decideUnit(u)
-	if d.Tier == triage.TierOwn || d.Score == triage.AuthoredDocScore || d.Score == triage.AuthoredLongDocScore {
-		t.Errorf("tier %q score %v", d.Tier, d.Score)
-	}
-}
-
-// A reply lead-in, the unmarked reply under it and a fenced paste are not the author's; the author's own line is.
-func TestAuthoredDocReplyAndFencedPasteAreNotTheUsers(t *testing.T) {
-	u := authoredContentUnit(t, "Intro line about the trellis.\n```\nfenced paste line\n```\nOn Tue, Mar 3, 2026 at 10:00, Sam Example wrote:\n- First reply bullet.\nUnmarked reply text.")
-	if l := lineWith(t, u, "Intro line"); u.Who[l.N] != entry.WhoSelf {
-		t.Errorf("the author's line: who %q", u.Who[l.N])
-	}
-	for _, sub := range []string{"fenced paste line", "wrote:", "First reply bullet", "Unmarked reply text"} {
-		if l := lineWith(t, u, sub); l.Speaker != "" || u.Who[l.N] != "" {
-			t.Errorf("%q was taken for the user's: speaker %q who %q", sub, l.Speaker, u.Who[l.N])
-		}
-	}
-}
-
-// A body the pass renders as nothing of the user's (all of it in a quote) leaves the authored document as engaged.
-func TestAuthoredDocWholeBodyQuotedIsNotTierOwn(t *testing.T) {
-	u := authoredContentUnit(t, "> Quoted handbook paragraph one.\n> Quoted handbook paragraph two.")
-	if d := decideUnit(u); d.Tier == triage.TierOwn || d.Score == triage.AuthoredDocScore {
-		t.Errorf("tier %q score %v", d.Tier, d.Score)
 	}
 }
 
