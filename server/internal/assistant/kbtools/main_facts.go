@@ -54,8 +54,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 2
-	// Assistant-only entries require an explicit KB search.
-	reads := reader.PrimaryMemorySceneReads(ctx, bounds, params, false)
+	reads := reader.PrimaryMemorySceneReads(ctx, bounds, params, true)
 	if ctx.Err() != nil {
 		return nil
 	}
