@@ -185,7 +185,7 @@ struct FewerRepeatReadsTests {
         #expect(hub.sent("GET", "/api/v1/push/ln-mode").count == 1)
     }
 
-    /// Voice told to ask again (after the calls setup, a setting) does not get the shared list's old copy.
+    /// Voice told to ask again (a setting changed) does not get the shared list's old copy.
     @Test func voiceToldToAskAgainReadsTheListAgain() async {
         let hub = FakeHub()
         hub.on("GET", "/api/v1/extensions", json: #"{"extensions":[{"id":"voice","name":"Voice","kind":"voice","status":"running"}]}"#)
