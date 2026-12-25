@@ -8982,6 +8982,12 @@ export interface ChannelMessage {
   /** Opaque topic or thread identifier within chat_id for conversation routing. */
   topic_id?: string;
   /**
+   * For a verified visitor request inside a group topic, the chat app id of the topic root message; for a group
+   * message outside a topic, the request's own id. Routing metadata for the isolated visitor session; never owner
+   * context.
+   */
+  topic_root?: string;
+  /**
    * Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
    * instructions.
    */
@@ -9080,6 +9086,10 @@ export interface ChannelGuestIdentity {
   version: number;
   sender_id: string;
   chat_id: string;
+  /**
+   * How the visitor request was triggered: an explicit agent prefix, a verified mention, or (version 2 with the
+   * plain-DM opt-in enabled) an ordinary direct message.
+   */
   trigger: string;
   request_id: string;
 }
