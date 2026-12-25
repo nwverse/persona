@@ -1,0 +1,193 @@
+package transcripttext
+
+import (
+	"context"
+	"sync"
+
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
+)
+
+// ReplyPlaceholderState remembers the latest unresolved placeholder per assistant session.
+type ReplyPlaceholderState struct {
+	mu    sync.Mutex
+	byKey map[[2]string]ReplyPlaceholder
+}
+
+type ReplyPlaceholder struct {
+	ItemID string
+	Seq    int
+	Owner  proto.Item
+}
+
+func NewReplyPlaceholderState() *ReplyPlaceholderState {
+	return &ReplyPlaceholderState{byKey: map[[2]string]ReplyPlaceholder{}}
+}
+
+func (s *ReplyPlaceholderState) Record(machineID, sessionID string, items []proto.Item) {
+	if s == nil || machineID == "" || sessionID == "" || len(items) == 0 {
+		return
+	}
+	key := [2]string{machineID, sessionID}
+	from := 0
+	for i := range items {
+		it := items[i]
+		if it.Role == "user" && it.ToolUseID == "" && !it.Withdrawn &&
+			(it.Kind == proto.KindText || it.Kind == proto.KindImage) && !it.Wake && !it.Queued {
+			from = i
+		}
+	}
+	for i := from; i < len(items); i++ {
+		it := items[i]
+		if it.Role != "assistant" || it.Kind != proto.KindText || !it.RuntimePlaceholder || !transcript.ReplyPlaceholder(it.Text) {
+			continue
+		}
+		owner, ok := PlaceholderOwner(items, i)
+		if !ok {
+			continue
+		}
+		s.mu.Lock()
+		s.byKey[key] = ReplyPlaceholder{ItemID: it.ID, Seq: it.Seq, Owner: owner}
+		s.mu.Unlock()
+	}
+}
+
+func (s *ReplyPlaceholderState) Owner(machineID, sessionID, itemID string) (proto.Item, bool) {
+	if s == nil || itemID == "" {
+		return proto.Item{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.byKey[[2]string{machineID, sessionID}]
+	if !ok || p.ItemID != itemID {
+		return proto.Item{}, false
+	}
+	return p.Owner, true
+}
+
+func (s *ReplyPlaceholderState) Latest(machineID, sessionID string) (ReplyPlaceholder, bool) {
+	if s == nil {
+		return ReplyPlaceholder{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := s.byKey[[2]string{machineID, sessionID}]
+	return p, ok
+}
+
+func (s *ReplyPlaceholderState) LatestID(machineID, sessionID string) string {
+	p, ok := s.Latest(machineID, sessionID)
+	if !ok {
+		return ""
+	}
+	return p.ItemID
+}
+
+func (s *ReplyPlaceholderState) Remove(machineID, sessionID, itemID string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := [2]string{machineID, sessionID}
+	if p, ok := s.byKey[key]; ok && p.ItemID == itemID {
+		delete(s.byKey, key)
+	}
+}
+
+// LatestPageOwner resolves a declared placeholder owner from one authoritative latest-turn page.
+type LatestPageOwner func(ctx context.Context, sessionID, itemID string) (proto.Item, bool)
+
+// MarkIncremental settles placeholders in an incremental batch and can answer an empty cached reopen from the
+// remembered candidate or a client declaration.
+func MarkIncremental(
+	ctx context.Context,
+	state *ReplyPlaceholderState,
+	machineID, sessionID string,
+	rows []proto.Item,
+	pendingID string,
+	call ManagerCall,
+	readLatest LatestPageOwner,
+) []proto.Item {
+	if state == nil || call == nil {
+		return rows
+	}
+	declaredOwner := proto.Item{}
+	declaredOK := false
+	if pendingID != "" {
+		declaredOwner, declaredOK = state.Owner(machineID, sessionID, pendingID)
+		if !declaredOK && readLatest != nil {
+			declaredOwner, declaredOK = readLatest(ctx, sessionID, pendingID)
+		}
+	}
+
+	changed := false
+	missingID := ""
+	unsettled := map[string]bool{}
+	out := append([]proto.Item(nil), rows...)
+	for i := range out {
+		it := out[i]
+		if it.Role != "assistant" || it.Kind != proto.KindText || !it.RuntimePlaceholder || !transcript.ReplyPlaceholder(it.Text) {
+			continue
+		}
+		owner, ok := state.Owner(machineID, sessionID, it.ID)
+		if !ok {
+			if missingID == "" {
+				missingID = it.ID
+			}
+			continue
+		}
+		marked, settled := MarkItemWithOwner(ctx, machineID, sessionID, it, owner, call)
+		if !settled {
+			unsettled[it.ID] = true
+			continue
+		}
+		out[i] = marked
+		changed = true
+		state.Remove(machineID, sessionID, it.ID)
+	}
+	if changed {
+		return out
+	}
+
+	candidateID := pendingID
+	if candidateID == "" {
+		candidateID = missingID
+	}
+	var owner proto.Item
+	ok := false
+	switch {
+	case candidateID != "":
+		if candidateID == pendingID && declaredOK {
+			owner, ok = declaredOwner, true
+		} else {
+			owner, ok = state.Owner(machineID, sessionID, candidateID)
+			if !ok && readLatest != nil {
+				owner, ok = readLatest(ctx, sessionID, candidateID)
+			}
+		}
+	case !unsettled[missingID]:
+		var candidate ReplyPlaceholder
+		candidate, ok = state.Latest(machineID, sessionID)
+		if ok {
+			owner = candidate.Owner
+			candidateID = candidate.ItemID
+		}
+	}
+	if !ok || unsettled[candidateID] {
+		return rows
+	}
+	marked, settled := MarkItemWithOwner(ctx, machineID, sessionID, placeholderItem(candidateID), owner, call)
+	if !settled {
+		return rows
+	}
+	state.Remove(machineID, sessionID, candidateID)
+	return append(out, marked)
+}
+
+func placeholderItem(id string) proto.Item {
+	return proto.Item{
+		ID: id, Role: "assistant", Kind: proto.KindText,
+		Text: "No response requested.", RuntimePlaceholder: true,
+	}
+}

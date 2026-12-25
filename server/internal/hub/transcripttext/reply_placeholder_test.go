@@ -1,0 +1,73 @@
+package transcripttext
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func pendingOwner() proto.Item {
+	return proto.Item{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "hello"}
+}
+
+func pendingPlaceholder() proto.Item {
+	return proto.Item{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText,
+		Text: "No response requested.", RuntimePlaceholder: true}
+}
+
+func pendingCall() ManagerCall {
+	return func(_ context.Context, req assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
+		_ = req
+		body, _ := json.Marshal(map[string]any{"items": []assistantwire.FeedItem{{
+			ID: replyNoticeID("box", "s1", "u1#0"), Conversation: "s1", Kind: assistantwire.FeedNotice,
+		}}})
+		return assistantwire.HTTPResponse{Status: 200, Body: body}, nil
+	}
+}
+
+func TestReplyPlaceholderStateIncrementalUpdatesPresentRow(t *testing.T) {
+	state := NewReplyPlaceholderState()
+	owner, placeholder := pendingOwner(), pendingPlaceholder()
+	state.Record("box", "s1", []proto.Item{owner, placeholder})
+	got := MarkIncremental(t.Context(), state, "box", "s1", []proto.Item{placeholder}, "", pendingCall(), nil)
+	if len(got) != 1 || got[0].Kind != proto.KindNotice || got[0].Text != "已中断" {
+		t.Fatalf("got=%+v, want the placeholder updated in place", got)
+	}
+}
+
+func TestReplyPlaceholderStateEmptyDeltaAppendsCachedUpdate(t *testing.T) {
+	state := NewReplyPlaceholderState()
+	state.Record("box", "s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
+	got := MarkIncremental(t.Context(), state, "box", "s1", nil, "", pendingCall(), nil)
+	if len(got) != 1 || got[0].ID != "a1#0" || got[0].Kind != proto.KindNotice {
+		t.Fatalf("got=%+v, want one cached placeholder update", got)
+	}
+}
+
+func TestReplyPlaceholderStateDeclaredIDResolvesOwner(t *testing.T) {
+	state := NewReplyPlaceholderState()
+	read := func(context.Context, string, string) (proto.Item, bool) {
+		state.Record("box", "s1", []proto.Item{pendingOwner(), pendingPlaceholder()})
+		return state.Owner("box", "s1", "a1#0")
+	}
+	got := MarkIncremental(t.Context(), state, "box", "s1", nil, "a1#0", pendingCall(), read)
+	if len(got) != 1 || got[0].Kind != proto.KindNotice {
+		t.Fatalf("got=%+v, want declared placeholder settled after owner resolution", got)
+	}
+}
+
+func TestReplyPlaceholderStateWithoutCandidateMakesNoCall(t *testing.T) {
+	called := false
+	call := func(context.Context, assistantwire.HTTPRequest) (assistantwire.HTTPResponse, error) {
+		called = true
+		return assistantwire.HTTPResponse{Status: 200}, nil
+	}
+	got := MarkIncremental(t.Context(), NewReplyPlaceholderState(), "box", "s1",
+		[]proto.Item{{ID: "a9#0", Role: "assistant", Kind: proto.KindText, Text: "ok"}}, "", call, nil)
+	if called || len(got) != 1 || got[0].Kind != proto.KindText {
+		t.Fatalf("called=%v got=%+v, want no manager call and unchanged row", called, got)
+	}
+}

@@ -17,7 +17,9 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/machinecards"
+	"github.com/nwverse/persona/server/internal/hub/replystatus"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
+	"github.com/nwverse/persona/server/internal/hub/transcripttext"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -112,7 +114,7 @@ type Machine struct {
 
 	lastSeq      map[string]int // session id -> latest cursor within its history
 	lastHistory  map[string]string
-	replyPending *replyPlaceholderState
+	replyPending *replystatus.Coordinator
 	readSched    readPriorityGate // per-machine foreground read/watch priority over bulk backfill
 	// derived: a computer only a member hub has in hub.json; the center reaches it through that hub.
 	derived bool
@@ -189,7 +191,23 @@ func (m *Machine) ownerOrCarrier() string {
 }
 
 func newMachine(h *Hub, cfg MachineConfig) *Machine {
-	m := &Machine{cfg: cfg, hub: h, watchers: map[string]int{}, lastSeq: map[string]int{}, lastHistory: map[string]string{}, replyPending: newReplyPlaceholderState()}
+	m := &Machine{cfg: cfg, hub: h, watchers: map[string]int{}, lastSeq: map[string]int{}, lastHistory: map[string]string{}}
+	m.replyPending = replystatus.New(cfg.ID,
+		func(mid, sid string) string { return h.sessionOwner(mid, sid) },
+		func(id string) transcripttext.ManagerCall { return transcripttext.Caller(h.managerCaller(id)) },
+		func(mid, sid string) bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.audienceLocked().subs[[2]string{mid, sid}] != nil
+		}, m.call,
+		func(raw json.RawMessage) { m.onEvent("session.items", raw) },
+		func(sid string, item proto.Item) (json.RawMessage, error) {
+			frames, err := marshalItemsFrames(itemsFrameOpts{machineID: cfg.ID, sessionID: sid, items: []proto.Item{item}})
+			if err != nil || len(frames) == 0 {
+				return nil, err
+			}
+			return frames[0], nil
+		})
 	m.setName(cfg.Name)
 	return m
 }
@@ -877,7 +895,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 		m.mu.Unlock()
 		row, listed := m.session(p.SessionID)
 		if listed && row.Assistant && row.PaneID == "" {
-			m.hub.recordReplyPlaceholders(m, p.SessionID, p.Items)
+			m.replyPending.Record(m.session, p.SessionID, p.Items)
 		}
 		m.hub.sessionCache.ApplyPushFrame(sessioncache.NewKey(m.cfg.ID, p.SessionID),
 			sessioncache.NewSession(listed, listed && row.Assistant && row.PaneID == "",

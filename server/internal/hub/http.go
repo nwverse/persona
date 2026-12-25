@@ -714,186 +714,16 @@ func (h *Hub) formatHTTPItems(r *http.Request, rows []proto.Item) []proto.Item {
 	return transcripttext.ClientItems(lang, h.requestDraws(r), transcripttext.Items(lang, h.toldTo(r).Items(h.withInjected(rows))))
 }
 
-// markSettledReplyPlaceholders asks the owning manager's existing feed for the recovery notice. The manager remains
-// the source of the recovery state; the hub only changes the client projection after recovery has settled.
-func (h *Hub) markSettledReplyPlaceholders(ctx context.Context, m *Machine, sid string, rows []proto.Item) []proto.Item {
-	rows, _ = h.markSettledReplyPlaceholdersChanged(ctx, m, sid, rows)
-	return rows
-}
-
-func (h *Hub) markSettledReplyPlaceholdersChanged(ctx context.Context, m *Machine, sid string, rows []proto.Item) ([]proto.Item, bool) {
-	if m == nil || sid == "" || len(rows) == 0 {
-		return rows, false
-	}
-	row, listed := m.session(sid)
-	if !listed || !m.isAssistant(row) {
-		return rows, false
-	}
-	owner := h.sessionOwner(m.cfg.ID, sid)
-	call := transcripttext.Caller(h.managerCaller(owner))
-	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	return transcripttext.MarkSettledChanged(callCtx, m.cfg.ID, sid, rows, call)
-}
-
-// markIncrementalReplyPlaceholders projects a placeholder whose owner is absent from an after_seq batch. The hub's
-// pending index was filled by the latest page or a node push; without a pending candidate it makes no manager or node
-// call. A cached reopen can return an empty delta, so an empty batch is still checked against the pending index.
-func (h *Hub) markIncrementalReplyPlaceholders(ctx context.Context, m *Machine, sid string, rows []proto.Item, pendingID string) []proto.Item {
-	if h == nil || m == nil || m.replyPending == nil {
-		return rows
-	}
-	row, listed := m.session(sid)
-	if !listed || !m.isAssistant(row) {
-		return rows
-	}
-	machineID := m.cfg.ID
-	owner := h.sessionOwner(machineID, sid)
-	call := transcripttext.Caller(h.managerCaller(owner))
-	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
-	// A client declaration survives a hub restart and names the item already in its cache. Resolve its owner before
-	// processing this delta so a non-empty delta updates that same row instead of appending a second copy.
-	declaredOwner := proto.Item{}
-	declaredOK := false
-	if pendingID != "" {
-		declaredOwner, declaredOK = m.replyPending.owner(machineID, sid, pendingID)
-		if !declaredOK {
-			declaredOwner, declaredOK = h.resolveReplyOwnerFromLatestPage(callCtx, m, sid, pendingID)
-		}
-	}
-
-	changed := false
-	missingID := ""
-	unsettled := map[string]bool{}
-	out := slices.Clone(rows)
-	for i := range out {
-		it := out[i]
-		if it.Role != "assistant" || it.Kind != proto.KindText || !it.RuntimePlaceholder || !transcript.ReplyPlaceholder(it.Text) {
-			continue
-		}
-		ownerItem, ok := m.replyPending.owner(machineID, sid, it.ID)
-		if !ok {
-			if missingID == "" {
-				missingID = it.ID
-			}
-			continue
-		}
-		marked, settled := transcripttext.MarkItemWithOwner(callCtx, machineID, sid, it, ownerItem, call)
-		if !settled {
-			unsettled[it.ID] = true
-			continue
-		}
-		out[i] = marked
-		changed = true
-		m.replyPending.remove(machineID, sid, it.ID)
-	}
-	if changed {
-		return out
-	}
-
-	// A cached reopen can have an empty delta after the recovery notice was written while the app was closed. The
-	// pending index was filled by the last latest-page read or live push. A client-declared ID also covers a hub restart,
-	// when the in-memory index is gone; resolve that owner from one latest-turn read. Without a candidate there is no
-	// pending placeholder, so neither a node nor a manager call is made.
-	candidateID := pendingID
-	if candidateID == "" {
-		candidateID = missingID
-	}
-	var pending proto.Item
-	ok := false
-	switch {
-	case candidateID != "":
-		if candidateID == pendingID && declaredOK {
-			pending, ok = declaredOwner, true
-		} else {
-			pending, ok = m.replyPending.owner(machineID, sid, candidateID)
-			if !ok {
-				pending, ok = h.resolveReplyOwnerFromLatestPage(callCtx, m, sid, candidateID)
-			}
-		}
-	case !unsettled[missingID]:
-		var candidate replyPlaceholder
-		candidate, ok = m.replyPending.latest(machineID, sid)
-		if ok {
-			pending = candidate.owner
-			candidateID = candidate.itemID
-		}
-	}
-	if !ok || unsettled[candidateID] {
-		return rows
-	}
-	marked, settled := transcripttext.MarkItemWithOwner(callCtx, machineID, sid, proto.Item{
-		ID: candidateID, Role: "assistant", Kind: proto.KindText,
-		Text: "No response requested.", RuntimePlaceholder: true,
-	}, pending, call)
-	if !settled {
-		return rows
-	}
-	m.replyPending.remove(machineID, sid, candidateID)
-	return append(out, marked)
-}
-
-func (h *Hub) resolveReplyOwnerFromLatestPage(ctx context.Context, m *Machine, sid, itemID string) (proto.Item, bool) {
-	var page struct {
-		Items []proto.Item `json:"items"`
-	}
-	if err := m.call(ctx, "session.items", map[string]any{
-		"session_id": sid, "turns": 2, "lazy_images": true,
-	}, &page); err != nil {
-		return proto.Item{}, false
-	}
-	h.recordReplyPlaceholders(m, sid, page.Items)
-	return m.replyPending.owner(m.cfg.ID, sid, itemID)
-}
-
-// refreshSettledReplyProjection republishes only the placeholder changed by the manager's missing-reply notice. It runs
-// only for an open subscriber and never sends or resumes a turn.
 func (h *Hub) refreshSettledReplyProjection(sid, ownerID string) {
 	m, ok := h.assistantMachineForSession(sid)
-	if !ok {
+	if !ok || m.replyPending == nil {
 		return
 	}
-	key := [2]string{m.cfg.ID, sid}
-	h.mu.Lock()
-	subscribers := h.audienceLocked().subs[key]
-	h.mu.Unlock()
-	if subscribers == nil {
-		return
-	}
-	pending, ok := m.replyPending.latest(m.cfg.ID, sid)
-	if !ok {
-		return
-	}
-	if ownerID != "" && pending.owner.ID != ownerID {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	owner := h.sessionOwner(m.cfg.ID, sid)
-	item, settled := transcripttext.MarkItemWithOwner(ctx, m.cfg.ID, sid, proto.Item{
-		ID: pending.itemID, Seq: pending.seq, Role: "assistant", Kind: proto.KindText,
-		Text: "No response requested.", RuntimePlaceholder: true,
-	}, pending.owner, transcripttext.Caller(h.managerCaller(owner)))
-	if !settled {
-		return
-	}
-	m.replyPending.remove(m.cfg.ID, sid, pending.itemID)
-	m.onEvent("session.items", mustMarshalItemsFrame(m.cfg.ID, sid, []proto.Item{item}, itemSpan{}))
-}
-
-func mustMarshalItemsFrame(machineID, sid string, items []proto.Item, span itemSpan) json.RawMessage {
-	frames, err := marshalItemsFrames(itemsFrameOpts{
-		machineID: machineID, sessionID: sid, items: items, span: span,
-	})
-	if err != nil || len(frames) == 0 {
-		return nil
-	}
-	return frames[0]
+	m.replyPending.Refresh(context.Background(), sid, ownerID)
 }
 
 // sessionItems serves lazy images only when requested.
+
 func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	q, queryErr := url.ParseQuery(r.URL.RawQuery)
 	if h.sessionNavigation(w, r, m, q, queryErr) {
@@ -993,18 +823,12 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	latestPage := !q.Has("after_seq") && atoi(q.Get("before_seq")) == 0 && atoi(q.Get("through_seq")) == 0
 	rows := res.Items()
 	if latestPage || q.Has("after_seq") {
-		h.recordReplyPlaceholders(m, sid, rows)
+		m.replyPending.Record(m.session, sid, rows)
 	}
 	if latestPage {
-		var changed bool
-		rows, changed = h.markSettledReplyPlaceholdersChanged(r.Context(), m, sid, rows)
-		if changed {
-			if p := m.replyPending.latestPlaceholderID(m.cfg.ID, sid); p != "" {
-				m.replyPending.remove(m.cfg.ID, sid, p)
-			}
-		}
+		rows = m.replyPending.MarkLatest(r.Context(), m.session, sid, rows)
 	} else if q.Has("after_seq") {
-		rows = h.markIncrementalReplyPlaceholders(r.Context(), m, sid, rows, q.Get("pending_reply"))
+		rows = m.replyPending.MarkIncremental(r.Context(), m.session, sid, rows, q.Get("pending_reply"))
 	}
 	res.SetItems(h.formatHTTPItems(r, rows))
 	// Allow binding a pending live Hub TTFT on latest-page / incremental reads while keeping historical pages read-only.
@@ -2995,12 +2819,12 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 		latestPage := page == 0 && since == 0
 		items := res.Items()
 		if latestPage || since > 0 {
-			h.recordReplyPlaceholders(m, sid, items)
+			m.replyPending.Record(m.session, sid, items)
 		}
 		if latestPage {
-			items = h.markSettledReplyPlaceholders(ctx, m, sid, items)
+			items = m.replyPending.MarkLatest(ctx, m.session, sid, items)
 		} else if since > 0 {
-			items = h.markIncrementalReplyPlaceholders(ctx, m, sid, items, pendingReply)
+			items = m.replyPending.MarkIncremental(ctx, m.session, sid, items, pendingReply)
 		}
 		items = transcripttext.ClientItems(c.lang(), transcripttext.DrawsOf(platform, c.has), transcripttext.Items(c.lang(), h.withInjected(items)))
 		if lazy {
