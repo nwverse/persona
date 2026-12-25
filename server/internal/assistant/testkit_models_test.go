@@ -821,6 +821,8 @@ func newMemLogicalFixture(t *testing.T, active logwire.Segment) (*Service, *fake
 	f.mu.Lock()
 	f.known["main"] = true
 	f.known[active.SessionID] = true
+	agent, source, _ := strings.Cut(active.Engine, "|runtime:") // the computer has the launcher the active segment runs
+	f.launcherList = append(f.launcherList, proto.Launcher{Name: active.Launcher, Source: source, Agent: agent, Assistant: true})
 	f.mu.Unlock()
 	return svc, f, st
 }

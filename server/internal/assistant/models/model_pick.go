@@ -723,38 +723,10 @@ func RemovedLauncherPrune(ctx context.Context) bool {
 	return v
 }
 
-// logicalLauncherGone reports whether curLauncher on execMachine is really gone: ctx says it was just removed or disabled
-// (RemovedLauncherPrune), and no managed launcher of the name is left. One the computer only doesn't list now is not
-// gone, and none is while the managed launchers can't be read: ManagedOn then says "not managed" of a configured one.
-func (c *Component) logicalLauncherGone(ctx context.Context, execMachine, curLauncher string) bool {
-	if curLauncher == "" || curLauncher == "claude" || proto.IsExternalLauncher(curLauncher) {
-		return false
-	}
-	if _, known := c.StoredLaunchersKnown(ctx); !known || !RemovedLauncherPrune(ctx) {
-		return false
-	}
-	_, managed := c.ManagedOn(ctx, execMachine, curLauncher)
-	return !managed // still configured: out of scope and own service stay explicit refusals
-}
-
-// removedSegmentDefault is the purpose default for t's segment when its launcher is really gone and the default can go on
-// with it (segmentRuns). With substitutes the owner configured for that launcher there is none: the next send takes
-// those, in their order (recoverSegmentLauncher).
-func (c *Component) removedSegmentDefault(ctx context.Context, t segmentTurn) (string, bool) {
-	if !c.logicalLauncherGone(ctx, t.exec, t.cur.Launcher) {
-		return "", false
-	}
-	if _, substitutes := c.LauncherRecovery(ctx, t.exec, t.cur.Launcher); len(substitutes) > 0 {
-		return "", false
-	}
-	return c.segmentDefault(ctx, t, c.DefaultOf(t.purpose))
-}
-
-// ApplyLogicalSegmentDefault handles an unpicked logical segment send when the computer doesn't list the active segment's
-// launcher (recoverSegmentLauncher: the owner's substitutes, or a refusal, never the purpose default) or the segment has
-// no pinned model. A conversation that follows the default (follows) and runs on it takes the default's backup while the
-// default can't run, for this send only (standInForDefault). It returns done=true when p has been completely resolved for
-// dispatch.
+// ApplyLogicalSegmentDefault handles an unpicked logical segment send when the active segment's launcher can't take it
+// (segmentInstead: what the conversation runs on instead, for this send only, or a refusal) or the segment has no pinned
+// model. follows: the conversation follows the purpose's default. It returns done=true when p has been completely resolved
+// for dispatch.
 func (c *Component) ApplyLogicalSegmentDefault(
 	ctx context.Context,
 	purpose, machine, sid, execMachine string,
@@ -767,22 +739,16 @@ func (c *Component) ApplyLogicalSegmentDefault(
 	launcher = askedLauncher
 	if launcher == "" {
 		if !inherited {
-			t := segmentTurn{machine: machine, sid: sid, exec: execMachine, purpose: purpose, engine: curEngine, checkEngine: checkEngine,
-				cur: ModelPick{Launcher: curLauncher, Runtime: curRuntime, Channel: curChannel}}
-			var next map[string]any
-			var swapped bool
-			if follows && askedModel == "" && curModel == "" {
-				next = segmentSend(p, "", "", "", "", curPermMode)
-				swapped, err = c.standInForDefault(ctx, t, next)
-			}
-			if !swapped && err == nil {
-				next = segmentSend(p, curLauncher, askedModel, curModel, curEffort, curPermMode)
-				swapped, err = c.recoverSegmentLauncher(ctx, t, next)
-			}
+			next, err := c.segmentInstead(ctx, segmentTurn{
+				machine: machine, sid: sid, exec: execMachine, purpose: purpose, engine: curEngine, checkEngine: checkEngine,
+				cur:     ModelPick{Launcher: curLauncher, Runtime: curRuntime, Channel: curChannel},
+				message: p, askedModel: askedModel, model: curModel, effort: curEffort, mode: curPermMode,
+				follows: follows && askedModel == "" && curModel == "",
+			})
 			if err != nil {
 				return curLauncher, true, err
 			}
-			if swapped {
+			if next != nil {
 				clear(p)
 				maps.Copy(p, next)
 				launcher, _ = p["launcher"].(string)
@@ -812,50 +778,40 @@ func (c *Component) ApplyLogicalSegmentDefault(
 }
 
 // ResetLogicalPick builds the segment pick written when DELETE /api/v1/assistant/conversations/{id}/model clears a
-// switched conversation's (epoch >= 2) pick. For conversations that follow a configured default (main, leaders,
-// background supervisor, tasks), if the default purpose resolves to a runnable launcher on the same execution engine,
-// the segment follows that launcher with no pinned model/effort so later turns track the default instead of remaining
-// locked to the previous launcher; cross-engine defaults and non-default conversations keep the current segment's
-// launcher and route while clearing pinned model/effort, unless the current launcher is confirmed gone and the default
-// can safely continue the same engine without crossing a managed private-profile or runtime-adapter boundary.
+// switched conversation's (epoch >= 2) pick, or its launcher is removed. For conversations that follow a configured
+// default (main, leaders, background supervisor, tasks), if the default purpose is set to a runnable launcher on the same
+// execution engine, the segment follows that launcher with no pinned model/effort so later turns track the default
+// instead of remaining locked to the previous launcher; cross-engine defaults and non-default conversations keep the
+// current segment's launcher and route while clearing pinned model/effort. It is the default as set, not the backup or
+// pool candidate a start would take right now: what is written here stays after the default comes back. When the
+// launcher was removed (segmentLauncherRemoved), a conversation that follows no default takes the default too, and one
+// that follows it takes what stands in for a default that won't do.
 func (c *Component) ResetLogicalPick(ctx context.Context, purpose string, followsDefault bool, machine, execMachine, curLauncher, curEngine, curRuntime, curChannel string, checkEngine func(string) (string, error)) ModelPick {
 	fallback := ModelPick{MachineID: machine, Launcher: curLauncher, Runtime: curRuntime, Channel: curChannel}
-	var defLauncher string
-	if !followsDefault {
-		var ok bool
-		defLauncher, ok = c.removedSegmentDefault(ctx, segmentTurn{machine: machine, exec: execMachine, purpose: purpose, engine: curEngine, cur: fallback, checkEngine: checkEngine})
-		if !ok {
-			return fallback
-		}
-	} else {
-		// The setting's own default, not the backup or pool candidate a start would take right now: what is written here
-		// stays after the default comes back. Only a removed launcher takes any that runs.
-		b, err := c.ResolveModel(ctx, purpose)
-		if RemovedLauncherPrune(ctx) {
-			b, err = c.DefaultOf(purpose).resolve(WithPoolMachine(ctx, execMachine))
-		}
-		if err != nil {
-			return fallback
-		}
-		var ok bool
-		defLauncher, ok = strings.CutPrefix(b.Provider, "launcher.")
-		if !ok || defLauncher == "" || proto.IsExternalLauncher(defLauncher) {
-			return fallback
-		}
-		if defLauncher != curLauncher {
-			if c.ModelPickRefusal(ctx, execMachine, defLauncher, c.host.Lang(ctx), false) != nil || checkEngine == nil {
-				return fallback
-			}
-			eng, err := checkEngine(defLauncher)
-			if err != nil || eng != curEngine || c.LeavesPrivateProfile(ctx, fallback, ModelPick{Launcher: defLauncher}) {
-				return fallback // another engine, or a profile the current transcript cannot be resumed out of
-			}
-		}
+	if _, known := c.StoredLaunchersKnown(ctx); !known {
+		return fallback // no telling which launcher is gone, nor which private profile the conversation is in
 	}
-	out := ModelPick{MachineID: machine, Launcher: defLauncher}
-	if proj, err := c.ProjectPick(ctx, "", execMachine, proto.ModelPick{Launcher: defLauncher}); err == nil && (proj.Runtime != "" || proj.Channel != "") {
+	t := segmentTurn{machine: machine, exec: execMachine, purpose: purpose, engine: curEngine, cur: fallback, checkEngine: checkEngine}
+	removed := RemovedLauncherPrune(ctx)
+	if !followsDefault && !c.segmentLauncherRemoved(ctx, t) {
+		return fallback
+	}
+	name, err := c.settingDefault(ctx, purpose, execMachine)
+	switch {
+	case err == nil && name == curLauncher && name != "" && !removed && !proto.IsExternalLauncher(name):
+	case err == nil && c.resetTakes(ctx, t, name, followsDefault):
+	case removed && followsDefault:
+		b, err := c.DefaultOf(purpose).resolve(WithPoolMachine(ctx, execMachine))
+		if name, _ = strings.CutPrefix(b.Provider, "launcher."); err != nil || !c.resetTakes(ctx, t, name, followsDefault) {
+			return fallback
+		}
+	default:
+		return fallback
+	}
+	out := ModelPick{MachineID: machine, Launcher: name}
+	if proj, err := c.ProjectPick(ctx, "", execMachine, proto.ModelPick{Launcher: name}); err == nil && (proj.Runtime != "" || proj.Channel != "") {
 		out.Runtime, out.Channel = proj.Runtime, proj.Channel
-	} else if defLauncher == curLauncher {
+	} else if name == curLauncher {
 		out.Runtime, out.Channel = curRuntime, curChannel
 	}
 	return out

@@ -12,9 +12,6 @@ import (
 func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T) {
 	t.Run("same launcher inherits shared and main-override models consistently across send and relay", func(t *testing.T) {
 		s, f, _ := newMemLogicalFixture(t, reloadSegment("two", 2, "target-agy", "agy|runtime:runtime-agy", "agy", "active"))
-		f.mu.Lock()
-		f.launcherList = append(f.launcherList, proto.Launcher{Name: "agy", Source: "runtime-agy", Agent: "agy", Assistant: true})
-		f.mu.Unlock()
 		f.setSessions("server", proto.Session{
 			SessionID: "main", Assistant: true, Agent: "agy", Launcher: "agy",
 			SourceKind: proto.SourceRuntime, SourceInstanceID: "runtime-agy",
@@ -51,10 +48,7 @@ func TestLogicalSegmentWithoutExplicitModelInheritsConfiguredModel(t *testing.T)
 	t.Run("segment explicit effort selects variant while inheriting global model", func(t *testing.T) {
 		seg := reloadSegment("two", 2, "target-agy", "agy|runtime:runtime-agy", "agy", "active")
 		seg.Effort = "low"
-		s, f, _ := newMemLogicalFixture(t, seg)
-		f.mu.Lock()
-		f.launcherList = append(f.launcherList, proto.Launcher{Name: "agy", Source: "runtime-agy", Agent: "agy", Assistant: true})
-		f.mu.Unlock()
+		s, _, _ := newMemLogicalFixture(t, seg)
 		setModel(t, s, "assistant", ModelBinding{Provider: "launcher.agy", Model: "gemini-4-neon-xhigh", Effort: "xhigh"})
 		p := map[string]any{}
 		if err := s.sendModel(t.Context(), "server", "main", p, s.lang(t.Context())); err != nil {

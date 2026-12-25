@@ -335,6 +335,7 @@ func TestApplyLogicalSegmentDefaultWithAManagedLauncherOutOfScope(t *testing.T) 
 	for want, substitutes := range map[string][]string{"gw-key": {"claude"}, "gw-b": {"claude", "gw-b"}} {
 		s, f := profileFixture(t)
 		f.hello.Models.LauncherRecovery = map[string]assistantwire.LauncherRecovery{"server": {Fallbacks: map[string][]string{"gw-key": substitutes}}}
+		s.host = segmentHost{resetHost: resetHost{profileHost{f}}} // no switch is on its way
 		setModel(t, s, "assistant", assistantwire.ModelBinding{Provider: "launcher.claude"})
 		p := map[string]any{"text": "continue"}
 		launcher, _, err := s.ApplyLogicalSegmentDefault(t.Context(), "assistant", "server", "side-own", "server",

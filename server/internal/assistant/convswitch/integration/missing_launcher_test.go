@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -12,6 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,13 +32,14 @@ func (h recoveryHub) Hello(ctx context.Context) (assistant.Hello, error) {
 	return v, err
 }
 
-// missingLauncherService has conversation "chat" on "server", whose second segment runs launcher. The default is claude,
-// and the computer lists claude, codex and agy only.
-func missingLauncherService(t *testing.T, launcher string, substitutes map[string][]string) (*assistant.Service, *handoffTestStore) {
+// missingLauncherService has conversation "chat" on "server", whose second segment runs launcher and last ran on ran. The
+// default is claude, the computer lists claude, codex and agy only, and gw and gw-b are managed. A missing launcher is
+// waited for as long as wait. setup changes the settings before the service reads them.
+func missingLauncherService(t *testing.T, launcher, ran string, wait time.Duration, substitutes map[string][]string, setup ...func(*handoffTestStore)) (*assistant.Service, *handoffTestStore) {
 	t.Helper()
 	poll, second := models.LauncherRecoveryWaits()
 	oldPoll, oldSecond := *poll, *second
-	*poll, *second = time.Millisecond, 10*time.Millisecond
+	*poll, *second = time.Millisecond, wait
 	t.Cleanup(func() { *poll, *second = oldPoll, oldSecond })
 	hub := newHandoffTestHub()
 	hub.launchers = slices.DeleteFunc(hub.launchers, func(l proto.Launcher) bool { return l.Name == "claude-work" })
@@ -44,16 +48,33 @@ func missingLauncherService(t *testing.T, launcher string, substitutes map[strin
 			hub.launchers[i].Source = "zshrc" // the computer's own list came
 		}
 	}
-	hub.engines["gw"] = "claude"
-	hub.sessions[[2]string{"server", "chat"}] = proto.Session{MachineID: "server", SessionID: "chat", Assistant: true, Agent: "claude", Launcher: "claude"}
-	hub.sessions[[2]string{"server", "active"}] = proto.Session{MachineID: "server", SessionID: "active", Assistant: true, Agent: "claude", Launcher: launcher}
+	root := "claude" // what the conversation's own session ran on, before it switched
+	hub.engines["gw"], hub.engines["gw-b"] = "claude", "claude"
 	st := newHandoffTestStore()
+	must(t, st.PutSetting(t.Context(), models.LaunchersManagedKey, []models.StoredLauncher{
+		{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Agent: "claude", BaseURL: "https://gw.example"}},
+		{ManagedLauncher: proto.ManagedLauncher{Name: "gw-b", Agent: "claude", BaseURL: "https://gw-b.example"}},
+	}))
 	must(t, st.PutSetting(t.Context(), settings.ProfileKey, map[string]any{"machine_id": "server", "main": "main-chat", "main_machine_id": "server"}))
 	must(t, st.PutSetting(t.Context(), models.ModelRecordKey("assistant"), models.ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.claude"}}))
 	conv := switchedAliasRoot("server")
 	conv.Segments[1].Launcher = launcher
 	st.putConv(conv)
-	return assistant.New(assistant.Options{Hub: recoveryHub{hub, substitutes}, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}, Logf: t.Logf}), st
+	for _, change := range setup {
+		change(st)
+	}
+	if c, err := st.LogicalConversation(t.Context(), "server", "chat"); err != nil || c.Epoch == 1 {
+		root = ran // it never switched
+	}
+	rows := []proto.Session{
+		{MachineID: "server", SessionID: "chat", Assistant: true, Agent: "claude", Launcher: root, Status: proto.StatusIdle},
+		{MachineID: "server", SessionID: "active", Assistant: true, Agent: "claude", Launcher: ran, Status: proto.StatusIdle},
+	}
+	for _, row := range rows {
+		hub.sessions[[2]string{"server", row.SessionID}] = row
+	}
+	devs := &switchAliasDevices{&lookupTestDevices{Devices: devices.New(devices.Options{}), rows: map[string][]proto.Session{"server": rows}}, hub, ""}
+	return assistant.New(assistant.Options{Hub: recoveryHub{hub, substitutes}, Devices: devs, Store: func() assistant.Store { return st }, Modules: []modapi.Module{}, Logf: t.Logf}), st
 }
 
 func segmentLauncher(t *testing.T, st *handoffTestStore) string {
@@ -68,17 +89,17 @@ func segmentLauncher(t *testing.T, st *handoffTestStore) string {
 // it is not sent, and says why: the default is another account, which nobody chose for it.
 func TestSwitchedConversationMissingLauncher(t *testing.T) {
 	for name, substitutes := range map[string]map[string][]string{
-		"a substitute":              {"claude-work": {"codex", "claude"}},
+		"a substitute":              {"claude-work": {"codex", "gw-b"}},
 		"one of another agent only": {"claude-work": {"codex"}},
 		"none":                      nil,
 	} {
 		t.Run(name, func(t *testing.T) {
-			svc, st := missingLauncherService(t, "claude-work", substitutes)
+			svc, st := missingLauncherService(t, "claude-work", "claude-work", 10*time.Millisecond, substitutes)
 			for range 2 { // the second message as the first
 				p, err := svc.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
 				if name == "a substitute" {
-					if err != nil || p["launcher"] != "claude" {
-						t.Fatalf("sent with %v (%v), want the substitute claude", p, err)
+					if err != nil || p["launcher"] != "gw-b" {
+						t.Fatalf("sent with %v (%v), want the substitute gw-b", p, err)
 					}
 					continue
 				}
@@ -93,21 +114,64 @@ func TestSwitchedConversationMissingLauncher(t *testing.T) {
 	}
 }
 
+// The second message does not wait again: the conversation already ran on the substitute.
+func TestSwitchedConversationWaitsForItsLauncherOnce(t *testing.T) {
+	svc, _ := missingLauncherService(t, "claude-work", "gw-b", time.Minute, map[string][]string{"claude-work": {"gw-b"}})
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second) // shorter than the wait
+	defer cancel()
+	p, err := svc.SendParams(ctx, assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
+	if err != nil || p["launcher"] != "gw-b" {
+		t.Fatalf("sent with %v (%v), want gw-b without a wait", p, err)
+	}
+}
+
+// A message sent while the conversation switches to another launcher waits in the queue for the switch. It is not refused
+// for the launcher the conversation leaves, on its first switch or a later one.
+func TestMessageDuringASwitchAwayFromAMissingLauncher(t *testing.T) {
+	for epoch, conv := range map[int64]*db.LogicalConversation{1: aliasRoot("server"), 2: switchedAliasRoot("server")} {
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		svc, _ := missingLauncherService(t, "claude-work", "claude-work", time.Minute, nil, func(st *handoffTestStore) {
+			a := &conv.Segments[len(conv.Segments)-1]
+			a.Launcher = "claude-work"
+			st.putConv(conv)
+			must(t, st.BeginConversationSwitch(ctx, "server", "chat", db.ConversationSwitch{OperationID: "change", ExpectedEpoch: epoch, SourceSegment: a.ID, Request: json.RawMessage(`{"launcher":"codex"}`)}))
+		})
+		p, err := svc.SendParams(ctx, assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
+		if err != nil {
+			t.Errorf("epoch %d: refused with %v (%v), want it queued behind the switch", epoch, p, err)
+		}
+		cancel()
+	}
+}
+
+// The same when this very message starts the switch: the conversation follows a default of another agent.
+func TestMessageThatHandsOffAMissingLauncher(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	svc, st := missingLauncherService(t, "claude-work", "claude-work", time.Minute, nil, func(st *handoffTestStore) {
+		must(t, st.PutSetting(ctx, settings.ProfileKey, map[string]any{"machine_id": "server", "main": "main-chat", "main_machine_id": "server", "leaders": []string{"chat"}, "follow_defaults_across_agents": true}))
+		must(t, st.PutSetting(ctx, "assistant.segments", map[string]bool{"enabled": true}))
+		must(t, st.PutSetting(ctx, models.ModelRecordKey("assistant"), models.ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher.codex"}}))
+	})
+	p, err := svc.SendParams(ctx, assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
+	if ops := st.startedSwitches(); err != nil || len(ops) != 1 {
+		t.Fatalf("sent with %v (%v), %d switches started, want one and no refusal", p, err, len(ops))
+	}
+}
+
 // Deleting a managed launcher moves its switched conversations to a default of the same agent, unless the owner
 // configured substitutes for it: their next message takes those.
 func TestSwitchedConversationAfterItsLauncherIsDeleted(t *testing.T) {
 	for name, tc := range map[string]struct {
 		substitutes map[string][]string
-		want        string
+		segment     string // the launcher the conversation is on then
+		next        string // and the one its next message goes to
 	}{
-		"no substitutes": {want: "claude"},
-		"substitutes":    {substitutes: map[string][]string{"gw": {"claude"}}, want: "gw"},
+		"no substitutes": {segment: "claude", next: "claude"},
+		"substitutes":    {substitutes: map[string][]string{"gw": {"gw-b"}}, segment: "gw", next: "gw-b"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			svc, st := missingLauncherService(t, "gw", tc.substitutes)
-			must(t, st.PutSetting(t.Context(), models.LaunchersManagedKey, []models.StoredLauncher{
-				{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Agent: "claude", BaseURL: "https://gw.example"}},
-			}))
+			svc, st := missingLauncherService(t, "gw", "gw", 10*time.Millisecond, tc.substitutes)
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest(http.MethodDelete, "/api/v1/launchers/gw", nil)
 			r.Header.Set(assistantwire.RoleHeader, "full")
@@ -115,12 +179,12 @@ func TestSwitchedConversationAfterItsLauncherIsDeleted(t *testing.T) {
 			if w.Code != http.StatusOK {
 				t.Fatalf("delete gw: %d %s", w.Code, w.Body)
 			}
-			if got := segmentLauncher(t, st); got != tc.want {
-				t.Fatalf("the conversation is on %s, want %s", got, tc.want)
+			if got := segmentLauncher(t, st); got != tc.segment {
+				t.Fatalf("the conversation is on %s, want %s", got, tc.segment)
 			}
 			p, err := svc.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
-			if err != nil || p["launcher"] != "claude" {
-				t.Fatalf("the next message is sent with %v (%v), want claude", p, err)
+			if err != nil || p["launcher"] != tc.next {
+				t.Fatalf("the next message is sent with %v (%v), want %s", p, err, tc.next)
 			}
 		})
 	}

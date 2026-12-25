@@ -16,8 +16,8 @@ func (resetHost) ConversationMachine(_ context.Context, _, machine string) strin
 
 // Clearing the pick of a switched conversation that follows the default never writes the default's backup: a backup
 // stands in while the default is away or over its limit, and written into the conversation it would stay after the
-// default comes back. A removed launcher does not come back: its conversations go to whatever the default runs on now.
-func TestResetLogicalPickNeverWritesABackupOfTheDefault(t *testing.T) {
+// default comes back. Only when its own launcher is removed and the default isn't there does it go to the backup.
+func TestResetLogicalPickWritesTheDefaultNotItsBackup(t *testing.T) {
 	for name, tc := range map[string]struct {
 		listed     []string
 		limited    bool // the default is over its limit
@@ -27,7 +27,7 @@ func TestResetLogicalPickNeverWritesABackupOfTheDefault(t *testing.T) {
 	}{
 		"the default it runs is not listed": {listed: []string{"shell-backup"}, segment: "shell-main", want: "shell-main", wantPruned: "shell-backup"},
 		"it runs another one":               {listed: []string{"shell-backup", "shell-other"}, segment: "shell-other", want: "shell-other", wantPruned: "shell-backup"},
-		"the default is over its limit":     {listed: []string{"shell-main", "shell-backup", "shell-other"}, limited: true, segment: "shell-other", want: "shell-main", wantPruned: "shell-backup"},
+		"the default is over its limit":     {listed: []string{"shell-main", "shell-backup", "shell-other"}, limited: true, segment: "shell-other", want: "shell-main", wantPruned: "shell-main"},
 		"the default runs":                  {listed: []string{"shell-main", "shell-backup", "shell-other"}, segment: "shell-other", want: "shell-main", wantPruned: "shell-main"},
 	} {
 		t.Run(name, func(t *testing.T) {
