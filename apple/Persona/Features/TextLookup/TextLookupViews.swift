@@ -62,6 +62,17 @@ enum LookupSource {
     case linked(AttributedString)
 }
 
+extension DrawnWords {
+    /// The word to look up at `at`, where it is in the words, and its sentence; nil in a link or code, or where no word is.
+    func word(at: Int) -> (word: String, range: NSRange, context: String)? {
+        let text = spaced
+        guard let found = TextLookupWords.word(in: text, at: inSpaced(at)) else { return nil }
+        let range = fromSpaced(found.range)
+        guard !taken.contains(where: { NSIntersectionRange($0, range).length > 0 }) else { return nil }
+        return (found.word, range, TextLookupWords.context(in: text, around: found.range))
+    }
+}
+
 #if os(iOS)
 /// One block's words, tappable (#10977). Off a lookup surface, or lifted, it adds nothing at all. On one, it reads where
 /// the block's `Text` laid out its glyphs (`Text.LayoutKey`, the real layout, no second one), and a quick tap (a
@@ -116,7 +127,7 @@ private struct LookUpTaps: ViewModifier {
         let rects: [CGRect]
         if scope.model.underlines {
             let drawn = words.drawn(as: new.items)
-            let ranges = TextLookupWords.occurrences(of: scope.model.saved, in: drawn.text)
+            let ranges = TextLookupWords.occurrences(of: scope.model.saved, in: drawn.spaced).map(drawn.fromSpaced)
             let glyphs = ranges.isEmpty ? [] : LookupGeometry.glyphs(in: new.items, words: drawn) ?? []
             rects = ranges.flatMap { LookupGeometry.lineRects(for: $0, in: glyphs) }
         } else {
@@ -127,16 +138,15 @@ private struct LookUpTaps: ViewModifier {
 
     /// `point` in the block, `window` the same touch in the window (which places the card).
     private func tap(at point: CGPoint, window inWindow: CGPoint) {
-        let drawn = words.drawn(as: glyphs.placed), text = drawn.text
+        let drawn = words.drawn(as: glyphs.placed)
         guard let glyphs = LookupGeometry.glyphs(in: glyphs.placed, words: drawn),
               let index = LookupGeometry.characterIndex(at: point, in: glyphs),
-              let found = TextLookupWords.word(in: text, at: index),
-              !drawn.taken.contains(where: { NSIntersectionRange($0, found.range).length > 0 }) else { return }
+              let found = drawn.word(at: index) else { return }
         let rect = LookupGeometry.lineRects(for: found.range, in: glyphs).first ?? CGRect(origin: point, size: .zero)
         Haptics.selection()
         // A UIKit popover over the word: it grows with the card as the lookup loads (SwiftUI's kept the loading size).
         guard let window = TextLookupMenu.pageWindow() else { return }
-        let card = TextLookupCard(model: scope.model, word: found.word, context: TextLookupWords.context(in: text, around: found.range),
+        let card = TextLookupCard(model: scope.model, word: found.word, context: found.context,
                                   source: scope.source)
         TextLookupMenu.present(card, from: window, rect: rect.offsetBy(dx: inWindow.x - point.x, dy: inWindow.y - point.y))
     }

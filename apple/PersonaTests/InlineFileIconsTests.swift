@@ -114,7 +114,7 @@ struct InlineFileIconsTests {
         return layout.indices.compactMap { n in
             guard let last = glyphs.last(where: { $0.line == n && $0.at.map { (drawn.text as NSString).character(at: $0) > 0x20 } ?? false }),
                   let at = LookupGeometry.characterIndex(at: CGPoint(x: last.box.midX, y: last.box.midY), in: glyphs) else { return nil }
-            return TextLookupWords.word(in: drawn.text, at: at)?.word
+            return drawn.word(at: at)?.word
         }
     }
 
@@ -123,7 +123,8 @@ struct InlineFileIconsTests {
         ("alpha beta\ngamma delta", false, ["beta", "delta"]),
         ("### alpha beta<br>gamma delta", false, ["beta", "delta"]),
         ("alpha **beta**<br>gamma `code` delta", false, ["beta", "delta"]),
-        ("see [web](https://example.com) beta\n`/work/a.md` and delta", false, ["beta", "delta"]),
+        ("see [web](https://example.com) beta\n`/work/a.md` delta", false, ["beta", "delta"]),
+        ("alpha\n**beta** gamma", false, ["alpha", "gamma"]), // MarkdownUI draws no space after what starts a line
         // A break drawn as a space, as in the knowledge base, keeps a wide indent after it; in a chat it is no part of the line.
         ("alpha beta\ngamma delta  \nepsilon zeta", true, ["delta", "zeta"]),
         ("alpha beta\n\u{3000}\u{3000}gamma delta  \nepsilon zeta", true, ["delta", "zeta"]),
@@ -139,6 +140,19 @@ struct InlineFileIconsTests {
     @Test func aTapFindsTheWordAfterAMark() {
         let text = Text(Image(systemName: Theme.Icon.success)) + Text(verbatim: " hello there\nsee you")
         #expect(Self.tapped(.plain("\u{FFFC} hello there\nsee you"), text) == ["there", "you"])
+    }
+
+    /// Where the renderer leaves a space out, the words are still two, and so is their sentence.
+    @Test func aSpaceThatIsNotDrawnStillPartsTheWords() throws {
+        let drawn = DrawnWords.of(MarkdownContent("alpha\n**beta** gamma\n[site](https://example.com) delta, *eta* theta."))
+        #expect(drawn.text == "alpha\nbetagamma\nsitedelta, eta theta.")
+        func at(_ word: String) -> Int { (drawn.text as NSString).range(of: word).location }
+        for word in ["alpha", "beta", "gamma", "delta", "eta", "theta"] {
+            let found = try #require(drawn.word(at: at(word) + 1))
+            #expect(found.word == word && (drawn.text as NSString).substring(with: found.range) == word)
+        }
+        #expect(drawn.word(at: at("gamma"))?.context == "beta gamma" && drawn.word(at: at("site")) == nil)
+        #expect(TextLookupWords.occurrences(of: ["gamma"], in: drawn.spaced).map(drawn.fromSpaced) == [(drawn.text as NSString).range(of: "gamma")])
     }
 
     @Test func aTapOnALinkOrCodeIsNoLookup() {

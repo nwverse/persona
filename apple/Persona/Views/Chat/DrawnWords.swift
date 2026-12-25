@@ -19,6 +19,23 @@ nonisolated struct DrawnWords: Sendable {
     private(set) var links: [Target] = []
     /// Where a tap has a meaning of its own, not the word's: links of every kind, and code.
     private(set) var taken: [NSRange] = []
+    /// Where a space of the source is not drawn: MarkdownUI leaves it out after bold, a link or code that starts a line, and the
+    /// words on both sides stand together (`**beta** gamma` as `betagamma`). In order.
+    private(set) var seams: [Int] = []
+
+    /// The words with those spaces, to tell one word from the next.
+    var spaced: String {
+        guard !seams.isEmpty else { return text }
+        let out = NSMutableString(string: text)
+        for at in seams.reversed() { out.insert(" ", at: at) }
+        return out as String
+    }
+
+    /// Where the character at `at` is in `spaced`, and where a range of `spaced` is in `text`.
+    func inSpaced(_ at: Int) -> Int { at + seams.count { $0 <= at } }
+    func fromSpaced(_ range: NSRange) -> NSRange {
+        NSRange(location: range.location - seams.enumerated().count { $0.element + $0.offset < range.location }, length: range.length)
+    }
 
     /// Where each line starts that a break ends, in UTF-16.
     var paragraphs: [Int] { [0] + text.utf16.enumerated().filter { $0.element == 0x0A }.map { $0.offset + 1 } }
@@ -78,13 +95,16 @@ nonisolated struct DrawnWords: Sendable {
                         let hard = n < lines.count - 1 && line.hasSuffix("  ")
                         if n < lines.count - 1 { while line.last == " " { line.removeLast() } }
                         if !line.isEmpty {
-                            if top ? skips : nestedSkips { line = line.drop { $0.isWhitespace } }
+                            if top ? skips : nestedSkips {
+                                if line.first?.isWhitespace == true { seam() }
+                                line = line.drop { $0.isWhitespace }
+                            }
                             if top { skips = false } else { nestedSkips = false }
                             add(String(line), link: run.link)
                         }
                         guard n < lines.count - 1 else { continue }
                         if spaces, !hard { // a `<br>` right before it has taken the space
-                            if top ? !skips : !nestedSkips { add(" ", link: run.link) }
+                            if top ? !skips : !nestedSkips { add(" ", link: run.link) } else { seam() }
                             if top { skips = false } else { nestedSkips = false }
                         } else {
                             add("\n", link: run.link)
@@ -118,6 +138,10 @@ nonisolated struct DrawnWords: Sendable {
         }
         if !rest.isEmpty { out.append((String(rest), false)) }
         return out
+    }
+
+    private mutating func seam() {
+        if !text.isEmpty, text.last != "\n" { seams.append(text.utf16.count) }
     }
 
     private mutating func add(_ words: String, link url: URL?, code: Bool = false) {
