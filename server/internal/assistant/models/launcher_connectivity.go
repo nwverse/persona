@@ -44,7 +44,6 @@ func IsLauncherQueryReconnecting(err error) bool {
 			devicewire.CodeDeadline,
 			"node_unreachable",
 			"timeout",
-			"deadline",
 			"node_restarting",
 			"assistant_offline",
 			"bad_gateway":
