@@ -144,6 +144,81 @@ class SpaceProWave50HubManagersTest {
     }
 
     @Test
+    fun wave50MaReviewFixesHandleCommitFencingRestartOkHideAndCreateSeq() = runBlocking {
+        val fake = FakeHubManagers()
+        fake.rosterHandler = {
+            ManagerRoster(
+                defaultId = "work",
+                managers = listOf(
+                    HubManager(id = "work", name = "Work", online = true, isDefault = true),
+                    HubManager(id = "assistant", name = "Main", online = true, builtin = true, hide = false),
+                    HubManager(id = "edge", name = "Edge", online = true),
+                ),
+            )
+        }
+        val coordinator = SpatialHubManagersCoordinator({ fake }, { 1L })
+        coordinator.refresh()
+
+        // 1. restart(ok = false) reports failure instead of success.
+        fake.restartHandler = { id -> ManagerRestartResult(ok = false, manager = id, mode = "denied") }
+        assertFalse(coordinator.restartManager("edge"))
+        assertEquals(SpatialHubManagersPolicy.ERROR_REQUEST_FAILED, coordinator.state.value.errorKey)
+        assertNull(coordinator.state.value.lastRestartResult)
+
+        // 2. HTTP 409 restart_unsupported maps to ERROR_RESTART_UNAVAILABLE.
+        fake.restartHandler = {
+            throw HubFailure(HubError.Server, message = "unsupported", status = 409, code = "restart_unsupported")
+        }
+        assertFalse(coordinator.restartManager("edge"))
+        assertEquals(SpatialHubManagersPolicy.ERROR_RESTART_UNAVAILABLE, coordinator.state.value.errorKey)
+
+        // 3. setHide updates local hide=true even when follow-up roster read throws.
+        fake.setHideHandler = { _, _ -> }
+        fake.rosterHandler = { throw HubFailure(HubError.Timeout, message = "timeout") }
+        assertTrue(coordinator.setHide("assistant", true))
+        assertTrue(coordinator.state.value.managers.first { it.id == "assistant" }.hide)
+        assertTrue(coordinator.state.value.busyManagerIds.isEmpty())
+
+        // 4. lastCreatedSeq increments on create, NOT on code rotation.
+        val beforeCreate = coordinator.state.value.lastCreatedSeq
+        assertTrue(coordinator.issueNewCode("edge"))
+        assertEquals(beforeCreate, coordinator.state.value.lastCreatedSeq)
+        assertTrue(coordinator.createManager("Worker"))
+        assertEquals(beforeCreate + 1L, coordinator.state.value.lastCreatedSeq)
+
+        // 5. Refresh started mid-mutation must NOT overwrite committed rename.
+        val renameStarted = CompletableDeferred<Unit>()
+        val renameGate = CompletableDeferred<Unit>()
+        val refreshStarted = CompletableDeferred<Unit>()
+        val refreshGate = CompletableDeferred<Unit>()
+        fake.renameHandler = { id, name ->
+            renameStarted.complete(Unit)
+            renameGate.await()
+            HubManager(id = id, name = name, online = true)
+        }
+        fake.rosterHandler = {
+            refreshStarted.complete(Unit)
+            refreshGate.await()
+            ManagerRoster(
+                defaultId = "work",
+                managers = listOf(
+                    HubManager(id = "work", name = "Work", online = true, isDefault = true),
+                    HubManager(id = "edge", name = "Edge Old", online = true),
+                ),
+            )
+        }
+        val renameJob = async { coordinator.renameManager("edge", "Edge New") }
+        renameStarted.await()
+        val refreshJob = async { coordinator.refresh() }
+        refreshStarted.await()
+        renameGate.complete(Unit)
+        assertTrue(renameJob.await())
+        refreshGate.complete(Unit)
+        refreshJob.await()
+        assertEquals("Edge New", coordinator.state.value.managers.first { it.id == "edge" }.name)
+    }
+
+    @Test
     fun setHideFollowUpRosterIsRefreshSeqFenced() = runBlocking {
         val setHideDone = CompletableDeferred<Unit>()
         val rosterGate = CompletableDeferred<Unit>()

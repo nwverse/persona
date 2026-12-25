@@ -32,10 +32,12 @@ class SpatialHubManagersCoordinator(
     val state: StateFlow<SpatialHubManagersState> = _state.asStateFlow()
 
     private var refreshSeq: Long = 0L
+    private var mutationCommitSeq: Long = 0L
 
     fun onHubChanged(newGeneration: Long) {
         synchronized(stateLock) {
             refreshSeq += 1L
+            mutationCommitSeq += 1L
             _state.value = SpatialHubManagersReducer.resetForHub(newGeneration)
         }
     }
@@ -70,18 +72,23 @@ class SpatialHubManagersCoordinator(
             }
             return
         }
-        val seq = synchronized(stateLock) {
+        val (seq, startCommitSeq) = synchronized(stateLock) {
             if (hubGen != hubGenerationProvider()) return
             syncHubGenerationLocked(hubGen)
             val nextSeq = refreshSeq + 1L
             refreshSeq = nextSeq
             _state.value = _state.value.copy(loading = true, errorKey = null, errorDetail = null)
-            nextSeq
+            nextSeq to mutationCommitSeq
         }
         try {
             val roster = withContext(ioDispatcher) { api.roster() }
             synchronized(stateLock) {
-                if (hubGen != hubGenerationProvider() || seq != refreshSeq) return
+                if (hubGen != hubGenerationProvider() || seq != refreshSeq || startCommitSeq != mutationCommitSeq) {
+                    if (hubGen == hubGenerationProvider() && seq == refreshSeq) {
+                        _state.value = _state.value.copy(loading = false)
+                    }
+                    return
+                }
                 _state.value = SpatialHubManagersReducer.applyRoster(_state.value, hubGen, roster)
             }
         } catch (ce: CancellationException) {
@@ -150,6 +157,8 @@ class SpatialHubManagersCoordinator(
             val code = withContext(ioDispatcher) { api.create(name) }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider()) return false
+                mutationCommitSeq += 1L
+                refreshSeq += 1L
                 _state.value = SpatialHubManagersReducer.applyCreated(_state.value, hubGen, code, name)
             }
             true
@@ -179,6 +188,8 @@ class SpatialHubManagersCoordinator(
             val code = withContext(ioDispatcher) { api.newCode(managerId) }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider()) return@runManagerMutation false
+                mutationCommitSeq += 1L
+                refreshSeq += 1L
                 _state.value = SpatialHubManagersReducer.applyNewCode(_state.value, hubGen, managerId, code)
             }
             true
@@ -210,6 +221,8 @@ class SpatialHubManagersCoordinator(
             val updated = withContext(ioDispatcher) { api.rename(managerId, name) }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider()) return@runManagerMutation false
+                mutationCommitSeq += 1L
+                refreshSeq += 1L
                 _state.value = SpatialHubManagersReducer.applyUpdated(_state.value, hubGen, updated)
             }
             true
@@ -230,6 +243,8 @@ class SpatialHubManagersCoordinator(
             val updated = withContext(ioDispatcher) { api.makeDefault(managerId) }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider()) return@runManagerMutation false
+                mutationCommitSeq += 1L
+                refreshSeq += 1L
                 _state.value = SpatialHubManagersReducer.applyUpdated(_state.value, hubGen, updated)
             }
             true
@@ -248,28 +263,24 @@ class SpatialHubManagersCoordinator(
         if (!allowed) return false
         return runManagerMutation(hubGen, managerId) { api, claimedSeq ->
             withContext(ioDispatcher) { api.setHide(managerId, hide) }
+            val commitSeq = synchronized(stateLock) {
+                if (hubGen != hubGenerationProvider()) return@runManagerMutation false
+                mutationCommitSeq += 1L
+                _state.value = SpatialHubManagersReducer.applyHideUpdated(_state.value, hubGen, managerId, hide)
+                mutationCommitSeq
+            }
             val refreshed = try {
                 withContext(ioDispatcher) { api.roster() }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
-                // setHide succeeded on the Hub; clear busy without misreporting the write as failed.
-                synchronized(stateLock) {
-                    if (hubGen == hubGenerationProvider()) {
-                        _state.value = _state.value.copy(
-                            busyManagerIds = _state.value.busyManagerIds - managerId,
-                        )
-                    }
-                }
+                // setHide already succeeded and local hide state is updated.
                 return@runManagerMutation true
             }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider()) return@runManagerMutation false
-                val clearedBusy = _state.value.copy(busyManagerIds = _state.value.busyManagerIds - managerId)
-                _state.value = if (claimedSeq == refreshSeq) {
-                    SpatialHubManagersReducer.applyRoster(clearedBusy, hubGen, refreshed)
-                } else {
-                    clearedBusy
+                if (claimedSeq == refreshSeq && commitSeq == mutationCommitSeq) {
+                    _state.value = SpatialHubManagersReducer.applyRoster(_state.value, hubGen, refreshed)
                 }
             }
             true
@@ -290,6 +301,8 @@ class SpatialHubManagersCoordinator(
             withContext(ioDispatcher) { api.delete(managerId) }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider()) return@runManagerMutation false
+                mutationCommitSeq += 1L
+                refreshSeq += 1L
                 _state.value = SpatialHubManagersReducer.applyDeleted(_state.value, hubGen, managerId)
             }
             true
@@ -305,10 +318,25 @@ class SpatialHubManagersCoordinator(
             _state.value.supported && row != null && SpatialHubManagersPolicy.canRestart(row)
         }
         if (!allowed) return false
-        return runManagerMutation(hubGen, managerId) { api, _ ->
+        return runManagerMutation(hubGen, managerId, fromRestart = true) { api, _ ->
             val result = withContext(ioDispatcher) { api.restart(managerId) }
+            if (!result.ok) {
+                synchronized(stateLock) {
+                    if (hubGen != hubGenerationProvider()) return@runManagerMutation false
+                    _state.value = SpatialHubManagersReducer.applyError(
+                        state = _state.value,
+                        hubGeneration = hubGen,
+                        errorKey = SpatialHubManagersPolicy.ERROR_REQUEST_FAILED,
+                        errorDetail = "restart_rejected",
+                        clearingManagerId = managerId,
+                    )
+                }
+                return@runManagerMutation false
+            }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider()) return@runManagerMutation false
+                mutationCommitSeq += 1L
+                refreshSeq += 1L
                 _state.value = SpatialHubManagersReducer.applyRestarted(_state.value, hubGen, managerId, result)
             }
             true
@@ -318,6 +346,7 @@ class SpatialHubManagersCoordinator(
     private suspend fun runManagerMutation(
         hubGen: Long,
         managerId: String,
+        fromRestart: Boolean = false,
         action: suspend (HubManagers, Long) -> Boolean,
     ): Boolean {
         val api = apiProvider() ?: run {
@@ -353,7 +382,7 @@ class SpatialHubManagersCoordinator(
             }
             throw ce
         } catch (error: Throwable) {
-            handleMutationFailure(hubGen, error, managerId = managerId)
+            handleMutationFailure(hubGen, error, managerId = managerId, fromRestart = fromRestart)
             false
         }
     }
@@ -363,11 +392,13 @@ class SpatialHubManagersCoordinator(
         error: Throwable,
         managerId: String? = null,
         clearCreating: Boolean = false,
+        fromRestart: Boolean = false,
     ) {
         val knownSecret = synchronized(stateLock) { _state.value.activeInstallCode?.code }
         val (key, detail) = SpatialHubManagersPolicy.mapFailure(
             error = error,
             fromRoster = false,
+            fromRestart = fromRestart,
             knownSecret = knownSecret,
         )
         synchronized(stateLock) {
@@ -399,6 +430,7 @@ class SpatialHubManagersCoordinator(
     private fun syncHubGenerationLocked(currentGen: Long) {
         if (_state.value.hubGeneration != currentGen) {
             refreshSeq += 1L
+            mutationCommitSeq += 1L
             _state.value = SpatialHubManagersReducer.resetForHub(currentGen)
         }
     }

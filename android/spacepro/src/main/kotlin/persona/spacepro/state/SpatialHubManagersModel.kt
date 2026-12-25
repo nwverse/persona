@@ -42,6 +42,7 @@ data class SpatialHubManagersState(
     val defaultId: String = "",
     val busyManagerIds: Set<String> = emptySet(),
     val nextInstallCodeSeq: Long = 1L,
+    val lastCreatedSeq: Long = 0L,
     val activeInstallCode: RedactedInstallCode? = null,
     val lastRestartResult: ManagerRestartResult? = null,
     val errorKey: String? = null,
@@ -68,6 +69,7 @@ data class SpatialHubManagersState(
 object SpatialHubManagersPolicy {
     const val ERROR_UNSUPPORTED = "unsupported"
     const val ERROR_RESTART_UNAVAILABLE = "restart_unavailable"
+    const val ERROR_RESTART_UNSUPPORTED_CODE = "restart_unsupported"
     const val ERROR_BUILTIN_IN_USE = "builtin_in_use"
     const val ERROR_INVALID_NAME = "invalid_name"
     const val ERROR_REQUEST_FAILED = "request_failed"
@@ -165,6 +167,7 @@ object SpatialHubManagersPolicy {
     fun mapFailure(
         error: Throwable,
         fromRoster: Boolean = false,
+        fromRestart: Boolean = false,
         knownSecret: String? = null,
     ): Pair<String, String?> = when (error) {
         is ManagersUnsupported -> if (fromRoster) {
@@ -175,6 +178,10 @@ object SpatialHubManagersPolicy {
         is UnsupportedOperationException -> ERROR_RESTART_UNAVAILABLE to null
         is HubFailure -> when {
             fromRoster && error.status == 404 && error.code == null -> ERROR_UNSUPPORTED to null
+            fromRestart && (
+                (error.status == 409 && error.code == ERROR_RESTART_UNSUPPORTED_CODE) ||
+                    (error.status == 404 && error.code == null)
+                ) -> ERROR_RESTART_UNAVAILABLE to null
             error.status == 409 && error.code == ERROR_BUILTIN_IN_USE -> ERROR_BUILTIN_IN_USE to null
             else -> ERROR_REQUEST_FAILED to redactMessage(
                 error.code ?: error.status?.let { "http_$it" } ?: error.message,
@@ -265,6 +272,7 @@ object SpatialHubManagersReducer {
             supported = true,
             managers = updatedList,
             nextInstallCodeSeq = if (redacted != null) state.nextInstallCodeSeq + 1L else state.nextInstallCodeSeq,
+            lastCreatedSeq = state.lastCreatedSeq + 1L,
             activeInstallCode = redacted,
             errorKey = null,
             errorDetail = null,
@@ -331,6 +339,24 @@ object SpatialHubManagersReducer {
             managers = SpatialHubManagersPolicy.sortedRows(nextManagers, nextDefaultId),
             defaultId = nextDefaultId,
             activeInstallCode = nextCode,
+            errorKey = null,
+            errorDetail = null,
+        )
+    }
+
+    fun applyHideUpdated(
+        state: SpatialHubManagersState,
+        hubGeneration: Long,
+        managerId: String,
+        hide: Boolean,
+    ): SpatialHubManagersState {
+        if (state.hubGeneration != hubGeneration) return state
+        val nextManagers = state.managers.map { row ->
+            if (row.id == managerId) row.copy(hide = hide) else row
+        }
+        return state.copy(
+            busyManagerIds = state.busyManagerIds - managerId,
+            managers = nextManagers,
             errorKey = null,
             errorDetail = null,
         )
