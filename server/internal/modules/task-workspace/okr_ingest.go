@@ -223,6 +223,13 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 	if err != nil {
 		return okrwire.ArtifactIngestResult{}, err
 	}
+	// Ordinary reports (the HTTP/tool entry point) cannot write into a protected tenure. Only the
+	// scheduler-bound admission path (ticket != nil) may proceed, and it explicitly enables protection.
+	if ticket == nil {
+		if err := s.requireOrdinaryWriteAllowed(ctx, direction, tenure); err != nil {
+			return okrwire.ArtifactIngestResult{}, err
+		}
+	}
 	in.MeasuredAt = in.MeasuredAt.UTC()
 	in.MainCommit = strings.ToLower(in.MainCommit)
 	in.BaseCommit = strings.ToLower(in.BaseCommit)
@@ -408,6 +415,13 @@ func (s *okrStore) ingestArtifactWithAdmission(ctx context.Context, in okrwire.A
 					SortKey:    okrManualSortKey(ticket.binding.Direction, ticket.binding.Tenure, manual.request.RequestID, committed.UpdatedAt),
 					Data:       requestData,
 				})
+			}
+			protectionOp, enableProtection, err := s.protectionEnableOp(ctx, direction, tenure, cycleID)
+			if err != nil {
+				return okrwire.ArtifactIngestResult{}, err
+			}
+			if enableProtection {
+				ops = append(ops, protectionOp)
 			}
 		}
 		req := modapi.RecordCommitRequest{RequestID: requestID, Ops: ops}

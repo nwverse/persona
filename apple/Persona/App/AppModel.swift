@@ -6939,10 +6939,30 @@ final class AppModel {
     /// the node has accepted the change.
     @ObservationIgnored var effortRequests: [SessionKey: String] = [:]
 
+    /// Gates `POST …/modes`: live/assistant sessions use `allowSend`; stopped Claude Code terminal sessions must be
+    /// resumable on an online trusted computer with a terminal engine and honor per-field capability flags (#28681).
+    private func allowModesEdit(_ key: SessionKey, permissionMode: String?, effort: String?, model claudeModel: String?) -> Bool {
+        guard let s = latest(key) else { return false }
+        if s.canSend { return allowSend(key) }
+        if resumingStoppedAgents.contains(key) { return false }
+        let wantsModes = permissionMode != nil || effort != nil
+        let wantsModel = claudeModel != nil
+        let fieldAllowed = (!wantsModes || s.canEditStoppedClaudeModes) && (!wantsModel || s.canEditStoppedClaudeModel)
+        if fieldAllowed && canEditStoppedClaudeModes(s) { return true }
+        if s.stoppedClaudeModes && fieldAllowed {
+            toast = Toast(stoppedAutoResumeRefusalReason(for: s), style: .error)
+        } else {
+            toast = Toast(s.sourceSubtitle ?? String(localized: "This session is view-only"), style: .error)
+        }
+        return false
+    }
+
     /// Changes a session's permission mode, effort or model (nil leaves it). Returns whether the node took it.
     @discardableResult
     func setModes(_ key: SessionKey, permissionMode: String? = nil, effort: String? = nil, model claudeModel: String? = nil) async -> Bool {
-        guard allowSend(key), let api = api(key.group) else { return false }
+        guard allowModesEdit(key, permissionMode: permissionMode, effort: effort, model: claudeModel),
+              let api = api(key.group) else { return false }
+        let isStoppedClaude = latest(key)?.stoppedClaudeModes == true
         if let effort {
             guard effortRequests[key] == nil else { return false }
             effortRequests[key] = effort
@@ -6954,30 +6974,44 @@ final class AppModel {
             }
         }
         do {
-            let pending = try await api.setModes(key, permissionMode: permissionMode, effort: effort, model: claudeModel, queueEffort: effort != nil)
+            let answer = try await api.setModes(
+                key,
+                permissionMode: permissionMode,
+                effort: effort,
+                model: claudeModel,
+                queueEffort: effort != nil && !isStoppedClaude
+            )
             landPendingSessions()
-            patchSession(key) { row in
-                if let permissionMode { SessionModes.applyOptimistic(&row, permissionMode: permissionMode) }
-                if let claudeModel {
-                    row.model = claudeModel // the node lists the pick until the transcript moves on
-                    if row.requestedModel != nil { row.requestedModel = claudeModel } // and names it as the one asked for
+            if answer.applied == "resume" {
+                patchSession(key) { row in
+                    SessionModes.reconcileResume(&row, permissionMode: permissionMode, effort: effort, model: claudeModel)
                 }
-                if let effort {
-                    if let pending {
-                        if row.pendingEffort != pending, row.pendingEffort != nil || row.effort != pending {
-                            row.pendingEffort = pending
+                toast = Toast(String(localized: "Saved. Takes effect on next start."))
+            } else {
+                let pending = answer.pendingEffort
+                patchSession(key) { row in
+                    if let permissionMode { SessionModes.applyOptimistic(&row, permissionMode: permissionMode) }
+                    if let claudeModel {
+                        row.model = claudeModel // the node lists the pick until the transcript moves on
+                        if row.requestedModel != nil { row.requestedModel = claudeModel } // and names it as the one asked for
+                    }
+                    if let effort {
+                        if let pending {
+                            if row.pendingEffort != pending, row.pendingEffort != nil || row.effort != pending {
+                                row.pendingEffort = pending
+                                row.effortChangeFailed = nil
+                            }
+                        } else {
+                            row.effort = effort
+                            row.pendingEffort = nil
                             row.effortChangeFailed = nil
                         }
-                    } else {
-                        row.effort = effort
-                        row.pendingEffort = nil
-                        row.effortChangeFailed = nil
                     }
                 }
-            }
-            if let effort { updateOutboxEffort(key, to: effort, includeFailed: true) }
-            if pending != nil, latest(key)?.effortChangeFailed != true {
-                toast = Toast(String(localized: "Thinking effort will change after this turn."))
+                if let effort { updateOutboxEffort(key, to: effort, includeFailed: true) }
+                if pending != nil, latest(key)?.effortChangeFailed != true {
+                    toast = Toast(String(localized: "Thinking effort will change after this turn."))
+                }
             }
             Haptics.success()
             return true

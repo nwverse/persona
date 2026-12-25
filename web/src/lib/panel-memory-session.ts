@@ -190,27 +190,51 @@ function moveOld() {
 }
 
 const places = new Map<string, Place>();
+let viewed: { mid: string; opened: string; file: string } | null = null;
 
-/** A Files panel says where it is now (its folder, the file open in it), so that is kept. */
-export function notePlace(panel: { mid: string; sid: string; cwd: string }, place: Place) {
+/** A Files panel says where it is now (its folder, the file open in it), so that is kept. `opened`: the file it was
+ *  opened at; a "file" panel is the same workbench, so the file picked in its tree since is the one it comes back at. */
+export function notePlace(panel: { mid: string; sid: string; cwd: string }, place: Place, opened?: string) {
   places.set(directoryPanelKey(panel), place);
+  viewed = opened && place.file ? { mid: panel.mid, opened, file: place.file } : null;
   keepHere();
 }
 
 let here: { key: string; pane: { mid: string; sid: string } | null } | null = null;
 let moving = false;
+/** The link open now that was opened elsewhere: in the conversation `key`, or on a page that is none (null). It stays
+ *  open where there is no other panel to show, and is never kept as that page's. */
+let carried: { key: string | null; panel: Panel } | null = null;
 
 function kept(p: Panel): Panel {
+  if (p.kind === "file" && viewed?.mid === p.mid && viewed.opened === p.path && viewed.file !== p.path) {
+    // the line, the heading and the click asked for were in the file it opened at
+    const { line: _l, to: _t, markdown: _m, navigationId: _n, ...rest } = p;
+    return { ...rest, path: viewed.file };
+  }
   return keptPanel(p, p.kind === "files" ? places.get(directoryPanelKey(p)) : undefined);
 }
 
-function keepHere() {
-  if (moving || !here) return;
-  const own = ownPanel(getPanel(), here.pane);
-  keepPanel(here.key, own && KINDS.has(own.kind) ? kept(own) : null);
+/** What a conversation keeps of the open panel: its own, or the link opened in it. */
+function toKeep(p: Panel | null, pane: { mid: string; sid: string } | null): Panel | null {
+  const own = p?.kind === "link" ? p : ownPanel(p, pane);
+  return own && KINDS.has(own.kind) ? kept(own) : null;
 }
 
-/** On each page: leaving a session or a Persona chat closes its panel, coming back opens what it kept. */
+function keepHere() {
+  if (moving) return;
+  const p = getPanel();
+  if (carried) {
+    if (p === carried.panel) return;
+    // closed, not replaced: the conversation it was opened in forgets it too
+    if (!p && carried.key) keepPanel(carried.key, null);
+    carried = null;
+  }
+  if (here) keepPanel(here.key, toKeep(p, here.pane));
+}
+
+/** On each page: leaving a session or a Persona chat closes its panel, coming back opens what it kept. A link stays open
+ *  on the way, until a conversation with a panel of its own; it comes back with the one it was opened in (#41275). */
 export function useSessionPanels(at: string, pane: { mid: string; sid: string } | null | undefined, chat?: string) {
   const was = useRef<{ at: string; key: string | null; pane: { mid: string; sid: string } | null } | null>(null);
   useEffect(() => {
@@ -219,6 +243,7 @@ export function useSessionPanels(at: string, pane: { mid: string; sid: string } 
     return () => {
       off();
       here = null;
+      carried = null;
     };
   }, []);
   useEffect(() => {
@@ -231,12 +256,20 @@ export function useSessionPanels(at: string, pane: { mid: string; sid: string } 
     try {
       if (left && left.at !== at) {
         clearPanelHistory();
-        if (left.key && left.key !== key) keepPanel(left.key, own && KINDS.has(own.kind) ? kept(own) : null);
+        if (left.key !== key) {
+          if (!carried || carried.panel !== p) {
+            if (left.key) keepPanel(left.key, toKeep(p, left.pane));
+            carried = p?.kind === "link" ? { key: left.key, panel: p } : null;
+          } else if (carried.key === key) carried = null; // back where it was opened
+        }
       }
       if (p && p.kind !== "inbox-chat" && p.kind !== "card-details" && p.kind !== "extension-conversation" && (own || (p.kind !== "link" && p.kind !== "usage" && p.kind !== "task" && p.kind !== "agent" && p.kind !== "screen" && p.kind !== "extension" && !(p.kind === "file" && pane && p.mid === pane.mid && p.sid === pane.sid)))) closePanel();
       if (key) {
-        const back = panelBack(key, getPanel());
-        if (back) openPanel(back, { push: false });
+        const back = panelBack(key, carried?.key ? null : getPanel());
+        if (back) {
+          openPanel(back, { push: false });
+          carried = null;
+        }
       }
     } finally {
       moving = false;

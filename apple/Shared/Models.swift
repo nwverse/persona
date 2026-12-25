@@ -2252,22 +2252,26 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     var canClose: Bool { capabilities?.close ?? canTerminal }
     /// Rename it: the node's `capabilities.rename` where it says, else a terminal's (its tab and Claude's /rename).
     var canRename: Bool { capabilities?.rename ?? canTerminal }
-    /// Its model can be switched while it runs (#3119; the web's `canSwitchModel`): where the node says so
-    /// (`capabilities.model`: a runtime's session takes a pick through POST …/modes, #6294), else Claude Code in a
-    /// terminal pane, which takes `/model`. Never an assistant conversation (its own chip) or one that cannot send.
+    /// Its model can be switched (#3119; the web's `canSwitchModel`): where the node says so
+    /// (`capabilities.model`: a runtime's session takes a pick through POST …/modes, #6294), for a stopped Claude
+    /// Code terminal session whose pick is saved for next start (#28681), or for live Claude Code in a terminal pane.
+    /// Never an assistant conversation (its own chip) or an uneditable read-only session.
     var switchesModel: Bool {
-        guard !assistant, canSend else { return false }
+        guard !assistant else { return false }
+        if canEditStoppedClaudeModel { return true }
+        guard canSend else { return false }
         if let said = capabilities?.model { return said }
         return canTerminal && paneID != nil && isClaude && !isTraex
     }
     /// A model pick goes through POST …/modes rather than a typed `/model` (#6294): the node said it takes one. Such a
     /// session's menus offer its launcher's list only, never Claude Code's fixed aliases.
     var picksModelByModes: Bool { capabilities?.model == true }
-    /// `/model` typed as a message switches its model: Claude Code in a terminal pane, which reads the command itself
+    /// Whether picking a model from the menu must call `POST …/modes` instead of sending `/model <id>` as a chat message.
+    var sendsModelViaModes: Bool { picksModelByModes || canEditStoppedClaudeModel }
+    /// `/model` typed as a message switches its model: live Claude Code in a terminal pane, which reads the command itself
     /// (the web's `paneClaude && canSwitchModel`). Only such a session gets `/model` in the composer's "/" list. A
-    /// runtime's session (Paseo's Grok, #8144) would get the words as a plain message; its model menus switch it
-    /// through POST …/modes instead.
-    var takesModelCommand: Bool { switchesModel && isClaude && !hasSource && paneID != nil && canTerminal }
+    /// runtime's session (Paseo's Grok, #8144) or a stopped session uses `POST …/modes` instead.
+    var takesModelCommand: Bool { canSend && status.isLive && switchesModel && isClaude && !hasSource && paneID != nil && canTerminal }
     /// Rewind Code and Chat is offered as well (the web's `rewind_code ?? !rewind`): the node's `rewind_code` where it
     /// declares rewind (#6294); a Claude terminal, which declares nothing, keeps both choices.
     var rewindsCode: Bool { capabilities?.rewindCode ?? (capabilities?.rewind != true) }
@@ -2426,9 +2430,26 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         if let declared = capabilities?.queueEdit { return declared }
         return assistant || (isClaude && !hasSource && paneID != nil)
     }
+    /// Whether this session is a stopped Claude Code terminal session whose permission mode, model,
+    /// and effort can be persisted now to take effect on its next start (#28681).
+    var stoppedClaudeModes: Bool {
+        guard isStopped, isClaude, !hasSource, canTerminal,
+              !isArchivedAgent, archived != true, deleted != true, guest != true, isSubagent != true,
+              starting != true, agentSurface != "desktop",
+              !(takeoverCapability?.isExecutable ?? false) else { return false }
+        return capabilities?.modes != false || capabilities?.model != false
+    }
+    /// Whether this stopped Claude Code terminal session can save permission mode or effort for its next start.
+    var canEditStoppedClaudeModes: Bool { stoppedClaudeModes && capabilities?.modes != false }
+    /// Whether this stopped Claude Code terminal session can save a model choice for its next start.
+    var canEditStoppedClaudeModel: Bool { stoppedClaudeModes && capabilities?.model != false }
     /// A declared modes capability wins, including a runtime such as Orca or agy; an older hub that omits it keeps the old rule.
-    /// As on the web, a non-assistant must be live, while an assistant can apply its modes to the next run even while offline.
-    var canChangeModes: Bool { canSend && (assistant || status.isLive) && (capabilities?.modes ?? (assistant || isClaude)) }
+    /// As on the web, a live non-assistant or an assistant can edit modes, and a stopped Claude terminal session persists
+    /// them for its next start (#28681).
+    var canChangeModes: Bool {
+        if canSend { return (assistant || status.isLive) && (capabilities?.modes ?? (assistant || isClaude)) }
+        return canEditStoppedClaudeModes
+    }
     /// The permission modes an agent that is not Claude Code's switches between (#8261, `capabilities.permission_modes`:
     /// Paseo's Grok, OpenCode or Codex): its own approval and Allow Everything. Only with two or more, never for a
     /// Persona conversation, nor where Claude Code's modes stand (`capabilities.modes`, or a Claude Code row from a node
@@ -2522,6 +2543,13 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         guard !isArchivedAgent, archived != true, deleted != true, guest != true, isSubagent != true else { return false }
         guard agentSurface != "desktop" else { return false }
         guard !(takeoverCapability?.isExecutable ?? false) else { return false }
+        guard let machine, machine.online, machine.trust != "pending" else { return false }
+        return terminalResume(on: machine) == .available
+    }
+    /// Whether this stopped Claude Code terminal session can save permission mode, model, or effort on `machine`
+    /// for its next start (#28681). Mirrors `canAutoResumeOnSend`'s host, trust, terminal-engine, and read-only gates.
+    func canEditStoppedModes(on machine: Machine?, managerOffline: Bool = false, readOnly: Bool = false) -> Bool {
+        guard stoppedClaudeModes, !managerOffline, !readOnly else { return false }
         guard let machine, machine.online, machine.trust != "pending" else { return false }
         return terminalResume(on: machine) == .available
     }
