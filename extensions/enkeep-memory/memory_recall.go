@@ -1590,8 +1590,7 @@ type liveRecallHit struct {
 type liveScanCand struct {
 	e          *entry.Entry
 	sidecarIdx int
-	anchorMask uint64
-	bodyMask   uint64
+	termMask   uint64
 	entMask    uint16
 	projMask   uint16
 }
@@ -1633,7 +1632,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 		}
 	}
 
-	qTerms := memsrc.TokenizeRecallQueryTerms(req.Query)
+	qTerms, occRuns := memsrc.TokenizeRecallQueryTerms(req.Query)
 	if len(qTerms) > 64 {
 		qTerms = qTerms[:64]
 	}
@@ -1686,10 +1685,9 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 	// ---- Single full pass: count DF and record candidates with hit masks ----
 	cands := make([]liveScanCand, 0, 128)
 	var sidecarCands []liveScanCand
-	var aBuf, bBuf [16]string
-	recordMasks := func(aMask, bMask uint64, eMask, pMask uint16) bool {
-		hitMask := aMask | bMask
-		for m := hitMask; m != 0; m &= m - 1 {
+	var tBuf [24]string
+	recordMasks := func(tMask uint64, eMask, pMask uint16) bool {
+		for m := tMask; m != 0; m &= m - 1 {
 			i := bits.TrailingZeros64(m)
 			df[i]++
 			if totalDocs >= 500 && df[i] >= cutoffDF {
@@ -1702,7 +1700,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 		for m := pMask; m != 0; m &= m - 1 {
 			projDF[bits.TrailingZeros16(m)]++
 		}
-		return (hitMask&liveTermMask) != 0 || eMask != 0 || pMask != 0
+		return (tMask&liveTermMask) != 0 || eMask != 0 || (len(qTerms) == 0 && pMask != 0)
 	}
 
 	if in.State != nil {
@@ -1716,10 +1714,10 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 				continue
 			}
 			totalDocs++
-			mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], e, nil, nil, derived.entityNames)
-			aMask, bMask, eMask, pMask := matcher.Match(mt)
-			if recordMasks(aMask, bMask, eMask, pMask) {
-				cands = append(cands, liveScanCand{e: e, anchorMask: aMask, bodyMask: bMask, entMask: eMask, projMask: pMask})
+			texts := memsrc.ExtractRecallMatchText(tBuf[:0], e, nil, nil, derived.entityNames)
+			tMask, eMask, pMask := matcher.Match(texts)
+			if recordMasks(tMask, eMask, pMask) {
+				cands = append(cands, liveScanCand{e: e, termMask: tMask, entMask: eMask, projMask: pMask})
 			}
 		}
 	}
@@ -1729,16 +1727,15 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 			continue
 		}
 		totalDocs++
-		mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], nil, &derived.sidecars[i], nil, nil)
-		aMask, bMask, eMask, pMask := matcher.Match(mt)
-		if recordMasks(aMask, bMask, eMask, pMask) {
-			sidecarCands = append(sidecarCands, liveScanCand{sidecarIdx: i, anchorMask: aMask, bodyMask: bMask, entMask: eMask, projMask: pMask})
+		texts := memsrc.ExtractRecallMatchText(tBuf[:0], nil, &derived.sidecars[i], nil, nil)
+		tMask, eMask, pMask := matcher.Match(texts)
+		if recordMasks(tMask, eMask, pMask) {
+			sidecarCands = append(sidecarCands, liveScanCand{sidecarIdx: i, termMask: tMask, entMask: eMask, projMask: pMask})
 		}
 	}
 
 	stats := &memsrc.RecallCorpusStats{TotalDocs: totalDocs}
 	var allWeights [64]int
-	var activeMask uint64
 	if len(qTerms) > 0 {
 		stats.TermDF = make([]int, len(qTerms))
 		for i := range qTerms {
@@ -1746,68 +1743,29 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 			allWeights[i] = memsrc.RecallTermIDFWeight(df[i], totalDocs)
 		}
 		if totalDocs >= 500 {
-			memsrc.SuppressRecallBigramValleys(qTerms, stats.TermDF, allWeights[:len(qTerms)])
-		}
-		for i := range qTerms {
-			if allWeights[i] > 0 {
-				activeMask |= uint64(1) << uint(i)
-			}
+			memsrc.SuppressRecallBigramValleys(qTerms, occRuns, stats.TermDF, allWeights[:len(qTerms)])
 		}
 	}
-	var entWeights, projWeights [16]int
-	var entSpecific, projSpecific [16]bool
 	if len(ents) > 0 {
 		stats.EntityDF = make(map[string]int, len(ents))
 		for i, ent := range ents {
 			stats.EntityDF[ent] = entDF[i]
-			entWeights[i], entSpecific[i] = memsrc.RecallStructuredTermWeight(entDF[i], totalDocs, true)
 		}
 	}
 	if len(projs) > 0 {
 		stats.ProjectDF = make(map[string]int, len(projs))
 		for i, pr := range projs {
 			stats.ProjectDF[pr] = projDF[i]
-			projWeights[i], projSpecific[i] = memsrc.RecallStructuredTermWeight(projDF[i], totalDocs, false)
 		}
 	}
-	if activeMask == 0 && len(ents) == 0 && len(projs) == 0 {
+	weightsSlice := allWeights[:len(qTerms)]
+	queryBudget := memsrc.RecallQueryIDFBudget(qTerms, weightsSlice, stats.TermDF)
+	scorer := memsrc.NewRecallContentScorer(qTerms, weightsSlice, totalDocs, queryBudget, entDF[:len(ents)], projDF[:len(projs)])
+	if scorer.ActiveMask == 0 && len(ents) == 0 && (len(qTerms) > 0 || len(projs) == 0) {
 		if len(wantIDs) > 0 {
 			return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), stats
 		}
 		return nil, stats
-	}
-	weightsSlice := allWeights[:len(qTerms)]
-	queryBudget := memsrc.RecallQueryIDFBudget(qTerms, weightsSlice, stats.TermDF)
-	minFloor := memsrc.RecallMinRelevanceFloor(totalDocs, queryBudget)
-	effSlots := memsrc.RecallQueryEffectiveTermCount(qTerms)
-
-	scoreCand := func(c liveScanCand) (int, bool) {
-		aMask := c.anchorMask & activeMask
-		bMask := c.bodyMask & activeMask &^ aMask
-		if aMask == 0 && bMask == 0 && c.entMask == 0 && c.projMask == 0 {
-			return 0, false
-		}
-		contentScore, specHits := 0, 0
-		for m := c.entMask; m != 0; m &= m - 1 {
-			i := bits.TrailingZeros16(m)
-			contentScore += entWeights[i]
-			if entSpecific[i] {
-				specHits++
-			}
-		}
-		for m := c.projMask; m != 0; m &= m - 1 {
-			i := bits.TrailingZeros16(m)
-			contentScore += projWeights[i]
-			if projSpecific[i] {
-				specHits++
-			}
-		}
-		termScore, distinctHits := memsrc.ScoreRecallTermMasks(qTerms, weightsSlice, bMask, aMask)
-		contentScore += termScore
-		if (specHits == 0 && effSlots >= 4 && distinctHits < 2) || contentScore < minFloor {
-			return 0, false
-		}
-		return contentScore, true
 	}
 
 	// ---- Pass 2: score recorded candidates only (zero string re-scanning) ----
@@ -1823,7 +1781,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 		}
 	}
 	for _, c := range cands {
-		score, ok := scoreCand(c)
+		score, ok := scorer.Score(c.termMask, c.entMask, c.projMask, 0, 0)
 		if !ok {
 			continue
 		}
@@ -1873,7 +1831,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 	}
 
 	for _, c := range sidecarCands {
-		if _, ok := scoreCand(c); !ok {
+		if _, ok := scorer.Score(c.termMask, c.entMask, c.projMask, 0, 0); !ok {
 			continue
 		}
 		if it, _, ok := memsrc.ProjectRecallSource(derived.sidecars[c.sidecarIdx], opts, day); ok && !seen[it.ID] {

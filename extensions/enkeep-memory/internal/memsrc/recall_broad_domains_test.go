@@ -486,11 +486,11 @@ func TestBroadDomains_IDFRarityOutranksCommonTermsAndBaseRank(t *testing.T) {
 		{Token: "cd", RunID: 1, Pos: 2},
 	}
 	weights := []int{200, 420, 300}
-	sc3, hits3 := ScoreRecallTermMasks(cjkTerms, weights, 0b011, 0) // pos 0 & 1 overlap
+	sc3, hits3 := ScoreRecallTermMask(cjkTerms, weights, 0b011) // pos 0 & 1 overlap
 	if sc3 != 420 || hits3 != 1 {
 		t.Fatalf("3-char overlap scored (%d, %d), want (420, 1)", sc3, hits3)
 	}
-	sc4, hits4 := ScoreRecallTermMasks(cjkTerms, weights, 0b111, 0) // pos 0 + pos 2 = 500 > 420
+	sc4, hits4 := ScoreRecallTermMask(cjkTerms, weights, 0b111) // pos 0 + pos 2 = 500 > 420
 	if sc4 != 500 || hits4 != 2 {
 		t.Fatalf("4-char match scored (%d, %d), want (500, 2)", sc4, hits4)
 	}
@@ -500,9 +500,87 @@ func TestBroadDomains_IDFRarityOutranksCommonTermsAndBaseRank(t *testing.T) {
 	// remain intact.
 	valleyDF := []int{600, 12, 800}
 	valleyW := []int{450, 900, 420}
-	SuppressRecallBigramValleys(cjkTerms, valleyDF, valleyW)
+	SuppressRecallBigramValleys(cjkTerms, [][]int{{0, 1, 2}}, valleyDF, valleyW)
 	if valleyW[0] != 450 || valleyW[1] != 0 || valleyW[2] != 420 {
 		t.Fatalf("valley suppression produced %v, want [450 0 420]", valleyW)
+	}
+
+	// Repeated-bigram valley suppression via occRuns: when a CJK bigram repeats
+	// earlier in the query (deduped out of the later run), pre-dedup occurrence
+	// indices still expose its true left/right neighbors so the adjacent seam is
+	// suppressed instead of losing adjacency.
+	// Synthetic CJK run: "A B X A B C D" -> bigrams AB(0), BX(1), XA(2), AB(0), BC(3), CD(4).
+	rA, rB, rC, rD, rX := rune(0x7532), rune(0x4e59), rune(0x4e19), rune(0x4e01), rune(0x620a)
+	repQuery := string([]rune{rA, rB, rX, rA, rB, rC, rD})
+	repTerms, repRuns := TokenizeRecallQueryTerms(repQuery)
+	if len(repTerms) != 5 || len(repRuns) != 1 || len(repRuns[0]) != 6 {
+		t.Fatalf("unexpected repeated-bigram tokenization: terms=%+v runs=%+v", repTerms, repRuns)
+	}
+	// Indices: 0=AB(df=600), 1=BX(df=100), 2=XA(df=100), 3=BC(df=10 seam flanked by AB=600 & CD=800), 4=CD(df=800).
+	repDF := []int{600, 100, 100, 10, 800}
+	repW := []int{450, 700, 700, 950, 420}
+	SuppressRecallBigramValleys(repTerms, repRuns, repDF, repW)
+	if repW[3] != 0 {
+		t.Fatalf("repeated-bigram seam BC was not suppressed: weights=%v", repW)
+	}
+	if repW[0] == 0 || repW[4] == 0 {
+		t.Fatalf("true words flanking repeated seam must remain active: weights=%v", repW)
+	}
+
+	// Uniform single-mask scoring: free-text match in SourceRef/TaskHint must not
+	// outrank an identical free-text match in Body text.
+	anchorItem := RecallItem{
+		ID: "anchor-match", Kind: RecallKindEntityFact, Domain: WireDomainWork,
+		TaskType: "solution_design", Rank: 720, SourceRef: "quorumlease",
+		Text: "Routine operations summary.",
+	}
+	bodyItem := RecallItem{
+		ID: "body-match", Kind: RecallKindEntityFact, Domain: WireDomainWork,
+		TaskType: "solution_design", Rank: 720, SourceRef: "ops/general",
+		Text: "Keep quorumlease timers under explicit database control.",
+	}
+	uniIdx := &RecallIndex{items: []RecallItem{anchorItem, bodyItem}}
+	uniResp := SelectRecallWithStats(RecallRequest{
+		Trigger: RecallTriggerTurnOpen, Domain: WireDomainWork,
+		TaskType: "solution_design", Query: "quorumlease",
+	}, uniIdx, nil, &RecallCorpusStats{TotalDocs: 600, TermDF: []int{1}}, nil, time.Now())
+	if len(uniResp.Items) != 2 || uniResp.Items[0].Score != uniResp.Items[1].Score {
+		t.Fatalf("expected equal scores without free-text anchor bonus, got %+v", uniResp.Items)
+	}
+
+	// Cosine query-length normalization: on a large corpus (>=500 docs) with query
+	// budget B > 4000, a weak two-term overlap gets scaled down by sqrt(4000/B)
+	// below the 820 floor, while a strong multi-term match clears the floor.
+	normTerms := []RecallQueryTerm{
+		{Token: "t0"}, {Token: "t1"}, {Token: "t2"}, {Token: "t3"},
+		{Token: "t4"}, {Token: "t5"}, {Token: "t6"}, {Token: "t7"},
+	}
+	normW := []int{600, 600, 600, 600, 600, 600, 600, 600}
+	normDF := []int{5, 5, 5, 5, 5, 5, 5, 5}
+	normBudget := RecallQueryIDFBudget(normTerms, normW, normDF) // 4800
+	// Scale up budget to 16000 (sqrt(4000/16000) = 0.5): 2 hits = 1200 -> 600 (<820), 4 hits = 2400 -> 1200 (>=820).
+	scorer := NewRecallContentScorer(normTerms, normW, 1000, 16000, nil, []int{5})
+	if normBudget != 4800 {
+		t.Fatalf("unexpected query IDF budget %d, want 4800", normBudget)
+	}
+	if sc, ok := scorer.Score(0b00000011, 0, 0, 0, 0); ok {
+		t.Fatalf("weak long-query overlap should fail cosine-normalized floor, got score=%d", sc)
+	}
+	if sc, ok := scorer.Score(0b00001111, 0, 0, 0, 0); !ok || sc != 1200 {
+		t.Fatalf("strong long-query overlap should pass with score 1200, got (%d, %v)", sc, ok)
+	}
+
+	// Pure-project single hit is rejected whenever free-text query terms are present,
+	// unless paired with an entity/scope or at least one active query term.
+	if sc, ok := scorer.Score(0, 0, 0b1, 0, 0); ok {
+		t.Fatalf("pure-project match without query-term hit must be rejected, got score=%d", sc)
+	}
+	if sc, ok := scorer.Score(0b1, 0, 0b1, 0, 0); !ok || sc < RecallMinContentRelevanceScore {
+		t.Fatalf("project + active query term must pass, got (%d, %v)", sc, ok)
+	}
+	projOnlyScorer := NewRecallContentScorer(nil, nil, 1000, 0, nil, []int{5})
+	if sc, ok := projOnlyScorer.Score(0, 0, 0b1, 0, 0); !ok || sc < RecallMinContentRelevanceScore {
+		t.Fatalf("project-only query without free-text terms must still pass, got (%d, %v)", sc, ok)
 	}
 
 	// Structured project weighting scales by IDF: a broad workspace project

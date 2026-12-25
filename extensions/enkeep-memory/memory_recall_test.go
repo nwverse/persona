@@ -649,6 +649,38 @@ func TestQueryLiveRecallCandidates_SharedIDFAndRelevanceFloor(t *testing.T) {
 	if len(mResp.Items) != 0 {
 		t.Fatalf("unrecorded topic with only high-DF filler must return empty, got %+v", mResp.Items)
 	}
+
+	// 4) Pure-project single hit is rejected when free-text query terms do not
+	// match the candidate, preventing project-wide noise on unrelated queries,
+	// whereas project + active query term still surfaces the target.
+	entries["e-proj-only"] = &entry.Entry{
+		ID: "e-proj-only", Facet: entry.World, Status: entry.Stable, Domain: memsrc.WireDomainWork,
+		Text:       "Unrelated release checklist for project hyperionvault.",
+		Scopes:     []entry.Scope{{Kind: "project", Name: "hyperionvault"}},
+		ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+		Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+	}
+	inProj := RecallProjectionInputs{State: &store.State{Entries: entries}}
+	reqProjMiss := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork,
+		Projects: []string{"hyperionvault"},
+		Query:    "commonphrase unrecorded alpine glacier geology",
+	}
+	pmExtras, pmStats := QueryLiveRecallCandidatesFromInputs(inProj, reqProjMiss, opts)
+	pmResp := memsrc.SelectRecallWithStats(reqProjMiss, idx, pmExtras, pmStats, nil, time.Now())
+	if len(pmResp.Items) != 0 {
+		t.Fatalf("pure-project hit with zero active query-term matches must return empty, got %+v", pmResp.Items)
+	}
+	reqProjHit := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork,
+		Projects: []string{"hyperionvault"},
+		Query:    "hyperionvault release checklist",
+	}
+	phExtras, phStats := QueryLiveRecallCandidatesFromInputs(inProj, reqProjHit, opts)
+	phResp := memsrc.SelectRecallWithStats(reqProjHit, idx, phExtras, phStats, nil, time.Now())
+	if len(phResp.Items) == 0 || phResp.Items[0].ID != "e-proj-only" {
+		t.Fatalf("project + matching query terms must recall e-proj-only, got %+v", phResp.Items)
+	}
 }
 
 func BenchmarkQueryLiveRecallCandidates60k(b *testing.B) {
