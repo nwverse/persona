@@ -1088,6 +1088,157 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 				}}
 			},
 		},
+		{
+			name: "entry_subject_health_phrase", targetID: "e-subj-health", queryTok: "trendreviewsubj",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{Entries: map[string]*entry.Entry{
+					"e-subj-health": {
+						ID: "e-subj-health", Facet: entry.World, Status: entry.Stable,
+						Domain: memsrc.WireDomainWork, Subject: "blood pressure log",
+						Text: "Weekly trendreviewsubj summary.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+					},
+				}}}
+			},
+		},
+		{
+			name: "entry_target_health_phrase", targetID: "e-tgt-health", queryTok: "trendreviewtgt",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				cjkHRMonitor := string([]rune{0x5fc3, 0x7387, 0x76d1, 0x6d4b})
+				return RecallProjectionInputs{State: &store.State{Entries: map[string]*entry.Entry{
+					"e-tgt-health": {
+						ID: "e-tgt-health", Facet: entry.World, Status: entry.Stable,
+						Domain: memsrc.WireDomainWork, Target: cjkHRMonitor,
+						Text: "Weekly trendreviewtgt summary.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+					},
+				}}}
+			},
+		},
+		{
+			name: "entry_contact_alias_health_phrase", targetID: "e-contact-alias-health", queryTok: "biweeklyfollow",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{
+					Contacts: map[string]*entry.Contact{
+						"person:d1": {Person: "person:d1", Name: "Dr. Lin", Aliases: []string{"blood pressure clinic"}},
+					},
+					Entries: map[string]*entry.Entry{
+						"e-contact-alias-health": {
+							ID: "e-contact-alias-health", Facet: entry.People, Part: entry.PartFact, Status: entry.Stable,
+							Domain: memsrc.WireDomainWork, Person: "person:d1",
+							Text: "biweeklyfollow schedule every two weeks.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+						},
+					},
+				}}
+			},
+		},
+		{
+			name: "entry_project_alias_health_phrase", targetID: "e-proj-alias-health", queryTok: "nightlysyncproj",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{
+					Exits: &entry.Exits{
+						Projects: []entry.KBProject{{ID: "bp", Name: "Blood Pressure Monitor"}},
+					},
+					Entries: map[string]*entry.Entry{
+						"e-proj-alias-health": {
+							ID: "e-proj-alias-health", Facet: entry.World, Status: entry.Stable,
+							Domain: memsrc.WireDomainWork, Scopes: []entry.Scope{{Kind: entry.ScopeProject, Name: "bp"}},
+							Text: "Keep nightlysyncproj metrics compact.", ActiveDays: days, Sessions: 2, Count: 2, Evidence: ev,
+						},
+					},
+				}}
+			},
+		},
+		{
+			name: "graph_node_alias_health_phrase", targetID: "graph:a-node-alias-health", queryTok: "novasyncrel",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{State: &store.State{
+					Graph: &store.Graph{
+						Nodes: map[string]*store.Node{
+							"n-nova": {
+								ID: "n-nova", Type: "project", Name: "Nova", Status: "active",
+								Aliases: []store.Alias{{Name: "Apple Health Sync"}},
+							},
+							"n-team": {ID: "n-team", Type: "org", Name: "novasyncrel", Status: "active"},
+						},
+						Assertions: map[string]*store.Assertion{
+							"a-node-alias-health": {
+								ID: "a-node-alias-health", S: "n-team", P: "maintains", O: "n-nova",
+								Status: "active", Source: "user", Confidence: "high",
+							},
+						},
+					},
+				}}
+			},
+		},
+		{
+			name: "sidecar_subjects_health_phrase_overview", targetID: "ov:ov-subj-bp", queryTok: "ovsubjcheck",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				cjkBP := string([]rune{0x8840, 0x538b})
+				return RecallProjectionInputs{
+					Overview: &overview.State{Patterns: map[string]*overview.Pattern{
+						"ov-subj-bp": {
+							ID: "ov-subj-bp", Facet: string(entry.Judgement), Kind: overview.KindPrinciple,
+							Lifecycle: overview.Core, Dimension: "decision",
+							Subjects: []string{cjkBP}, Text: "Keep ovsubjcheck cadence steady.",
+							SourcesCount: 3, ScenesCount: 2, LastEvidence: "2026-12-20",
+						},
+					}},
+				}
+			},
+		},
+		{
+			name: "sidecar_subjects_health_phrase_portrait", targetID: "pt:pt-subj-med", queryTok: "ptsubjcheck",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{
+					Portrait: &portrait.Portrait{Sections: []portrait.DimensionSection{{
+						Dimension: entry.PortraitDimThinkingDecision,
+						Claims: []portrait.PortraitClaim{{
+							ID: "pt-subj-med", Dimension: entry.PortraitDimThinkingDecision,
+							Status: entry.PortraitStatusConfirmed, Subjects: []string{"medication"},
+							Text: "Verify ptsubjcheck details before deciding.",
+						}},
+					}}},
+				}
+			},
+		},
+		{
+			name: "sidecar_subjects_health_phrase_stance", targetID: "st:st-subj-med", queryTok: "stsubjcheck",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				return RecallProjectionInputs{
+					Stances: []entry.StanceExportView{{
+						ID: "st-subj-med", Layer: "stance", Domain: memsrc.WireDomainWork,
+						Subjects: []string{"medication"}, Topic: "stsubjcheck",
+						Text:   "Keep stsubjcheck logs clear.",
+						Status: "active", RecordStatus: "active", SpeakerVerified: true, Confidence: "high",
+						UpdatedAt: "2026-12-20T00:00:00Z",
+					}},
+				}
+			},
+		},
+		{
+			name: "ledger_scope_health_phrase", targetID: "led:r-scope-hr", queryTok: "batchnightlyhr",
+			allowWork: false, allowPriv: false,
+			build: func() RecallProjectionInputs {
+				cjkHRSync := string([]rune{0x5fc3, 0x7387, 0x540c, 0x6b65})
+				return RecallProjectionInputs{
+					Ledger: &ledger.State{Rules: map[string]*ledger.LedgerRule{
+						"r-scope-hr": {
+							ID: "r-scope-hr", Kind: ledger.KindRule, Scope: "project:" + cjkHRSync,
+							Status: ledger.StatusHard, ConfirmedBy: "user",
+							Text:          "Always run batchnightlyhr in off-peak windows.",
+							EvidenceCount: 3, LastEvidenceAt: "2026-12-20",
+						},
+					}},
+				}
+			},
+		},
 	}
 
 	reqSpecs := []struct {
@@ -1129,9 +1280,21 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 			for _, ic := range items {
 				in := ic.build()
 				idx := BuildRecallIndexFromInputs(in, opts)
-				if !lifeOn && !ic.allowWork && ic.allowPriv {
+				if (!ic.allowWork && !ic.allowPriv) || (!lifeOn && !ic.allowWork && ic.allowPriv) {
 					if hasID(idx.Items(), ic.targetID) {
-						t.Fatalf("life_off: life item %s must not enter hot index", ic.targetID)
+						t.Fatalf("%s: blocked item %s must not enter hot index", modeName, ic.targetID)
+					}
+					if cat := idx.Catalog(); cat.ProjectCount != 0 {
+						t.Fatalf("%s: blocked item %s leaked into catalog projects: %+v", modeName, ic.targetID, cat)
+					}
+					missReq := memsrc.RecallRequest{
+						Trigger:             memsrc.RecallTriggerMissRetry,
+						Domain:              memsrc.WireDomainLife,
+						IsOwnerPrivateSpace: true,
+						ItemIDs:             []string{ic.targetID},
+					}
+					if ex, _ := QueryLiveRecallCandidatesFromInputs(in, missReq, opts); hasID(ex, ic.targetID) {
+						t.Fatalf("%s: blocked item %s leaked via explicit miss_retry ID lookup", modeName, ic.targetID)
 					}
 				}
 				for _, rc := range reqSpecs {

@@ -1397,12 +1397,13 @@ type RecallPrivacyInput struct {
 	Domain       string
 	Categories   []string // categories, subjects, tags, portrait dimensions, relation predicates
 	OriginSpaces []string // origin space slugs/IDs/names (including stance Where places/reincluded)
+	Entities     []string // returnable entity, scope, and ref identifiers (health phrase guard only)
 	Texts        []string // body text fields only (clinical/biometric phrase guard)
 }
 
 // ClassifyRecallPrivacy is the single source of truth for item-side privacy.
 // Precedence (fail-closed):
-//  1. Health in domain, origin spaces, categories, or any text -> RecallPrivacyBlock.
+//  1. Health in domain, origin spaces, categories, returnable entities, or text -> RecallPrivacyBlock.
 //  2. Non-public domain (life or unrecognized), life origin space, or sensitive life
 //     category (overrides work) -> RecallPrivacyOwnerPrivate.
 //  3. Empty or known work/general domain with no matches -> RecallPrivacyPublicOrWork.
@@ -1414,12 +1415,17 @@ func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
 		return RecallPrivacyBlock
 	}
 	for _, sp := range in.OriginSpaces {
-		if sp != "" && isHealthTag(sp) {
+		if sp != "" && (isHealthTag(sp) || (len(sp) >= 6 && matchesHealthText(sp))) {
 			return RecallPrivacyBlock
 		}
 	}
 	for _, c := range in.Categories {
-		if isHealthTag(c) {
+		if isHealthTag(c) || (len(c) >= 6 && matchesHealthText(c)) {
+			return RecallPrivacyBlock
+		}
+	}
+	for _, ent := range in.Entities {
+		if len(ent) >= 6 && matchesHealthText(ent) {
 			return RecallPrivacyBlock
 		}
 	}
@@ -1445,18 +1451,22 @@ func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
 }
 
 // ClassifyRecallSourcePrivacy applies ClassifyRecallPrivacy to s with named
-// fields (never passing entity names or tags as body text).
+// fields (never passing entity names or tags as body text or life tags).
 func ClassifyRecallSourcePrivacy(s RecallSource) RecallPrivacyClass {
 	spBuf := [1]string{s.OriginSpace}
 	var spaces []string
 	if s.OriginSpace != "" {
 		spaces = spBuf[:]
 	}
+	var entBuf [16]string
+	ents := append(entBuf[:0], s.SourceRef, s.ID, s.LineageKey, s.WorkflowKind, s.UpdatedAt, s.LastDay)
+	ents = append(ents, s.Entities...)
+	ents = append(ents, s.ErrorSigs...)
 	var buf [16]string
 	texts := append(buf[:0], s.Text, s.Situation, s.Choice, s.Object, s.TaskHint, s.Pitfall, s.Fix)
 	texts = append(texts, s.Steps...)
 	texts = append(texts, s.AntiPatterns...)
-	return ClassifyRecallPrivacy(RecallPrivacyInput{Domain: s.Domain, Categories: s.Categories, OriginSpaces: spaces, Texts: texts})
+	return ClassifyRecallPrivacy(RecallPrivacyInput{Domain: s.Domain, Categories: s.Categories, OriginSpaces: spaces, Entities: ents, Texts: texts})
 }
 
 // RecallPrivacyToWireDomain maps a raw domain and unified privacy verdict to

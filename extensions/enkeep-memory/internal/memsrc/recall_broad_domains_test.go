@@ -1,7 +1,9 @@
 package memsrc
 
 import (
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -702,5 +704,135 @@ func TestLifeSwitchDisabledExcludesProjectionAndCatalog(t *testing.T) {
 	}
 	if cat.ProjectCount != 1 || len(cat.TopProjects) != 1 || cat.TopProjects[0] != "broker" {
 		t.Fatalf("unexpected catalog projects: %+v", cat)
+	}
+}
+
+func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
+	cjkHeartRate := string([]rune{0x5fc3, 0x7387})
+	cjkBloodPressure := string([]rune{0x8840, 0x538b})
+
+	// Entities checks only clinical health phrases and must not misclassify
+	// engineering entities or person names as life or health.
+	if got := ClassifyRecallPrivacy(RecallPrivacyInput{
+		Domain:   WireDomainWork,
+		Entities: []string{"project:family-router", "personal-cli", "Alex Finance", "health-check-endpoint"},
+		Texts:    []string{"Routine service maintenance."},
+	}); got != RecallPrivacyPublicOrWork {
+		t.Fatalf("engineering entities misclassified: got=%v want=%v", got, RecallPrivacyPublicOrWork)
+	}
+	// Categories checks both health tags and clinical health phrases.
+	for _, cat := range []string{"medication", cjkBloodPressure, "blood pressure"} {
+		if got := ClassifyRecallPrivacy(RecallPrivacyInput{
+			Domain:     WireDomainWork,
+			Categories: []string{cat},
+			Texts:      []string{"Weekly note."},
+		}); got != RecallPrivacyBlock {
+			t.Fatalf("category %q not blocked: got=%v want=%v", cat, got, RecallPrivacyBlock)
+		}
+	}
+
+	templates := []struct {
+		name string
+		src  RecallSource
+	}{
+		{
+			name: "workflow",
+			src: RecallSource{
+				ID: "wf-base", Kind: RecallKindWorkflowCard, Facet: "workflow",
+				Domain: WireDomainWork, TaskType: "incident_debug", TaskHint: "queue recovery",
+				Steps:      []string{"collect logs", "verify checksum"},
+				ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2, LastDay: "2026-12-20",
+				Confirmed: true,
+			},
+		},
+		{
+			name: "tool",
+			src: RecallSource{
+				ID: "tool-base", Kind: RecallKindToolPitfall, Facet: "tools",
+				Domain: WireDomainWork, ToolScope: "git", Text: "merge conflict in lockfile",
+				Fix:        "regenerate lockfile after rebase",
+				ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2, LastDay: "2026-12-20",
+				Confirmed: true,
+			},
+		},
+		{
+			name: "other",
+			src: RecallSource{
+				ID: "other-base", Kind: RecallKindEntityFact, Facet: "world",
+				Domain: WireDomainWork, Text: "Weekly architecture review note.",
+				Entities:   []string{"project:broker"},
+				ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2, LastDay: "2026-12-20",
+				Confirmed: true,
+			},
+		},
+	}
+
+	phrases := []struct {
+		label  string
+		phrase string
+	}{
+		{"ascii_blood_pressure", "blood pressure"},
+		{"cjk_heart_rate", cjkHeartRate},
+	}
+
+	opts := recentOpts()
+	rt := reflect.TypeOf(RecallSource{})
+	var checkedFields int
+
+	for i := 0; i < rt.NumField(); i++ {
+		f := rt.Field(i)
+		isStr := f.Type.Kind() == reflect.String
+		isStrSlice := f.Type.Kind() == reflect.Slice && f.Type.Elem().Kind() == reflect.String
+		if !isStr && !isStrSlice {
+			continue
+		}
+		checkedFields++
+		for _, ph := range phrases {
+			vals := []string{ph.phrase}
+			if f.Name == "Entities" {
+				vals = append(vals, "project:"+ph.phrase)
+			}
+			for _, v := range vals {
+				for _, tmpl := range templates {
+					src := tmpl.src
+					rv := reflect.ValueOf(&src).Elem().Field(i)
+					if isStr {
+						rv.SetString(v)
+					} else {
+						rv.Set(reflect.ValueOf([]string{v}))
+					}
+
+					needle := strings.ToLower(ph.phrase)
+					if it, _, ok := ProjectRecallSource(src, opts, opts.NowDay); ok {
+						raw, err := json.Marshal(it)
+						if err != nil {
+							t.Fatalf("marshal item: %v", err)
+						}
+						if strings.Contains(strings.ToLower(string(raw)), needle) {
+							t.Fatalf("field %s (%s/%s) leaked phrase %q into projected item JSON: %s", f.Name, tmpl.name, ph.label, ph.phrase, string(raw))
+						}
+					}
+
+					idx := BuildRecallIndex([]RecallSource{src}, opts)
+					itemsRaw, err := json.Marshal(idx.Items())
+					if err != nil {
+						t.Fatalf("marshal index items: %v", err)
+					}
+					if strings.Contains(strings.ToLower(string(itemsRaw)), needle) {
+						t.Fatalf("field %s (%s/%s) leaked phrase %q into index JSON: %s", f.Name, tmpl.name, ph.label, ph.phrase, string(itemsRaw))
+					}
+					catRaw, err := json.Marshal(idx.Catalog())
+					if err != nil {
+						t.Fatalf("marshal catalog: %v", err)
+					}
+					if strings.Contains(strings.ToLower(string(catRaw)), needle) {
+						t.Fatalf("field %s (%s/%s) leaked phrase %q into catalog JSON: %s", f.Name, tmpl.name, ph.label, ph.phrase, string(catRaw))
+					}
+				}
+			}
+		}
+	}
+	if checkedFields < 20 {
+		t.Fatalf("reflection test unexpectedly checked too few RecallSource fields: %d", checkedFields)
 	}
 }
