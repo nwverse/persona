@@ -534,7 +534,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	// Codex or ACP card, which has no tool call id, for one the user handed back (#8128). Asked again, it also has the
 	// creation time of the first ask, by which the hub knows it for the same card (#41354).
 	ix.Resumable = ownID || ix.ToolUseID != ""
-	ctx, done := n.runtimes.cards.Ask(ctx, rt, &ix, time.Now().UTC(), h.peer.Done())
+	ctx, done := n.runtimes.cards.Ask(ctx, n.peer, rt, &ix, time.Now().UTC(), h.peer.Done())
 	defer done()
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return proto.Resolution{Dismiss: true}, nil
