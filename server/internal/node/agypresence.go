@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"os"
 	"reflect"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
@@ -55,15 +54,12 @@ const (
 var agyPresenceOf = panebind.PresenceLocks
 
 // agyPresenceLockProbe inspects presence/<conversation>.lock without taking flock, then whether an agy has the
-// conversation open without its lock (agyBrainState). A variable so tests can cover all lock states and fallback paths
+// conversation open without its lock (panebind.BrainState). A variable so tests can cover all lock states and fallback paths
 // deterministically.
 var agyPresenceLockProbe = func(path string) agyLockState {
-	state := agyPresenceLockState(path)
-	if state == agyLockHeld {
-		return state
-	}
-	open, ok := agyBrainRead.get()
-	return agyBrainState(state, path, open, ok)
+	return panebind.ResolveLockState(path, agyPresenceLockState, func() (map[string][]int, bool) {
+		return agyBrainRead.Get(agyBrainOpen)
+	})
 }
 
 // agyPresenceLockSweep is agyPresenceLockProbe for many conversations at once, one state per path, as the session
@@ -71,20 +67,9 @@ var agyPresenceLockProbe = func(path string) agyLockState {
 // not once per conversation, and the agy processes' open files are read once (agyBrainRead). A variable so tests can
 // stand in for it.
 var agyPresenceLockSweep = func(paths []string) []agyLockState {
-	states := agyPresenceLockStates(paths)
-	var open map[string][]int
-	ok, read := false, false
-	for i, state := range states {
-		if state == agyLockHeld {
-			continue
-		}
-		if !read {
-			open, ok = agyBrainRead.get()
-			read = true
-		}
-		states[i] = agyBrainState(state, paths[i], open, ok)
-	}
-	return states
+	return panebind.ResolveLockStates(paths, agyPresenceLockStates, func() (map[string][]int, bool) {
+		return agyBrainRead.Get(agyBrainOpen)
+	})
 }
 
 // An agy holds no presence lock on a conversation it opens while another process holds that lock, and does not take
@@ -102,48 +87,8 @@ var agyPresenceLockSweep = func(paths []string) []agyLockState {
 // A variable so tests stand in for the process table.
 var agyBrainOpen = agyBrainHolders
 
-// agyProcFiles are the paths a process has open (panebind.OpenFiles); a variable so tests stand in for it.
-var agyProcFiles = panebind.OpenFiles
-
-// agyBrainState is the lock state of path once the open brain directories are known: held when an agy has its
-// conversation open, or when that cannot be told of a lock the node could read (missing or free); else state. An
-// unknown lock stays unknown, as on systems with no open-file probe at all.
-func agyBrainState(state agyLockState, path string, open map[string][]int, ok bool) agyLockState {
-	return panebind.BrainState(state, path, open, ok)
-}
-
-// agyBrainTTL is how long a read of the agy processes' open files is reused: the session list and the checks on each
-// companion event read it at most this often. A call that drives a conversation reads afresh (agyOpenCall).
-const agyBrainTTL = 3 * time.Second
-
 // agyBrainRead is the last read of agyBrainOpen.
-var agyBrainRead agyBrainCache
-
-type agyBrainCache struct {
-	mu   sync.Mutex
-	at   time.Time
-	open map[string][]int
-	ok   bool
-}
-
-func (c *agyBrainCache) get() (map[string][]int, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if now := time.Now(); c.at.IsZero() || now.Sub(c.at) > agyBrainTTL {
-		ctx, cancel := context.WithTimeout(context.Background(), agyPresenceProbeTimeout)
-		c.open, c.ok = agyBrainOpen(ctx)
-		cancel()
-		c.at = now
-	}
-	return c.open, c.ok
-}
-
-// invalidate makes the next get read the processes again.
-func (c *agyBrainCache) invalidate() {
-	c.mu.Lock()
-	c.at = time.Time{}
-	c.mu.Unlock()
-}
+var agyBrainRead panebind.BrainCache
 
 // agyBrainHolders reads the open files of every agy process the node did not start (the companion's agy acp opens
 // brain directories too) for the conversations whose brain directory each has open.
@@ -159,7 +104,7 @@ func agyBrainHolders(ctx context.Context) (map[string][]int, bool) {
 			terminals = append(terminals, pid)
 		}
 	}
-	return panebind.ProbeBrainHolders(ctx, terminals, agyProcFiles, alive)
+	return panebind.ProbeBrainHolders(ctx, terminals, panebind.OpenFiles, alive)
 }
 
 // agyIsACP: pid is an `agy acp`, a companion's agy, under this node or not (including Inbox/Guest workers started
@@ -183,13 +128,6 @@ var agyPresenceNow = time.Now
 // agyConversationID extracts the UUID from the companion's agy-<conversation> session ID.
 func agyConversationID(id string) (string, bool) {
 	return panebind.ConversationID(id, agyAgent)
-}
-
-// agyPresenceConversation picks the conversation from a process's open files: exactly one presence/<uuid>.lock, else,
-// when it holds no presence lock at all, its only open brain/<uuid> (an agy that opened a conversation whose lock
-// another process held: agyBrainOpen above). Several of either leave it unknown.
-func agyPresenceConversation(files []string) string {
-	return panebind.PresenceConversation(files)
 }
 
 // agyPresenceSession is what a herdr-core terminal running agy reports about its conversation, nil when unknown.
@@ -442,7 +380,7 @@ func (n *Node) agyOpenCall(method, id string) (pane string, a host.Agent, held b
 		return "", host.Agent{}, false
 	}
 	if _, ok := agyConversationID(id); ok {
-		agyBrainRead.invalidate()
+		agyBrainRead.Invalidate()
 	}
 	return n.agyOpenIn(id)
 }

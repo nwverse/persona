@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	// PermissionTierKey is the persona_settings key for Persona's unified three-tier global permission setting.
+	// PermissionTierKey is the persona_settings key for Persona's unified four-tier global permission setting.
 	PermissionTierKey = dispatchcap.PermissionTierKey
 	// CodeFullAccessConfirmRequired is the stable HTTP 400 error code when escalating permission_tier to
 	// bypassPermissions without explicit owner confirmation.
@@ -20,7 +20,7 @@ const (
 
 // ValidatePermissionTierHTTP parses permission_tier on PUT/PATCH /api/v1/assistant and enforces
 // explicit owner confirmation (confirm_autonomous=true) whenever escalating to full access (bypassPermissions).
-// Downgrades to default or auto succeed immediately without confirmation; legacy modes (acceptEdits, plan,
+// Downgrades to default, acceptEdits, or auto succeed immediately without confirmation; legacy values (plan,
 // guided, model_led) normalize safely to default.
 func ValidatePermissionTierHTTP(raw json.RawMessage, confirmFullAccess *bool, out *string) (string, error) {
 	if raw == nil {
@@ -58,7 +58,7 @@ func PermissionTierCardText(l i18n.Lang, before, after string) string {
 func PermissionTierAppliedSummary(tier string, normalized bool) string {
 	msg := PermissionTierKey + " is " + dispatchcap.NormalizePermissionTier(tier) + " across Agents and Assistant"
 	if normalized {
-		msg += " (legacy value normalized to three-tier policy)"
+		msg += " (legacy value normalized to four-tier policy)"
 	}
 	return msg
 }

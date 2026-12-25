@@ -227,9 +227,14 @@ func AssistantProfileSelection(d ProfileDeps, ctx context.Context, id, launcher,
 		// rely on OAuth sign-in state in the profile directory. Reusing the transcript's configDir then lets
 		// `claude --resume` continue the full conversation across same-protocol managed channels with zero compaction
 		// or handoff while `personad launch` injects only the target channel's base URL and key in memory.
-		if l, managed := d.ManagedCatalog(owner); managed && !l.Local && owner != launcher &&
-			d.PrivateProfile(profile) && d.SameScopePath(profile, filepath.Join(d.AssistantProfilesRoot(), owner)) {
-			if !CanResumeAcrossManagedClaudeProfile(d, owner, launcher, profile) {
+		// When the owning launcher was deleted from the managed catalog, keep isolating any profile holding OAuth
+		// sign-in state on disk while allowing API-key transcripts to resume on the newly selected launcher.
+		if owner != launcher && d.PrivateProfile(profile) && d.SameScopePath(profile, filepath.Join(d.AssistantProfilesRoot(), owner)) {
+			if l, managed := d.ManagedCatalog(owner); managed && !l.Local {
+				if !CanResumeAcrossManagedClaudeProfile(d, owner, launcher, profile) {
+					return "", d.RefusalProfileSwitch(ctx)
+				}
+			} else if ProfileHasOAuthLogin(profile, d.FileExists) {
 				return "", d.RefusalProfileSwitch(ctx)
 			}
 		}

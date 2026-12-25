@@ -98,6 +98,11 @@ func (b *Book) BotQuestions() []orcawire.BotQuestion {
 	return kept
 }
 
+// KeptBotQuestions is BotQuestions for a reader without the bridge's book, which is at path.
+func KeptBotQuestions(path string) []orcawire.BotQuestion {
+	return (&Book{path: path}).BotQuestions()
+}
+
 // KeepBotQuestions keeps what the bridge knows of the bots' open questions for a node that starts after this one,
 // written at once: an answer of the owner's is in it before it is sent.
 func (b *Book) KeepBotQuestions(kept []orcawire.BotQuestion) {
