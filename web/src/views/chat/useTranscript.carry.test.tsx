@@ -148,7 +148,7 @@ describe("a history told anew while the reader is above the end", () => {
     act(() => push({ history: "h2", to_seq: 116 }));
     let seq = 116;
     const flood = () => act(() => { for (let i = 0; i < 65; i++) push({ history: "h2", from_seq: seq, to_seq: ++seq, items: [row(`more${seq}`, seq)] }); });
-    for (let round = 0; round < 2; round++) {
+    for (let round = 0; round < 3; round++) {
       await answer("turns=2", page("h2", told.slice(12)));
       expect(calls.some((c) => c.url.includes("before_seq"))).toBe(true);
       flood();
@@ -160,22 +160,50 @@ describe("a history told anew while the reader is above the end", () => {
     expect([shown.replacing, ids().slice(0, 4)]).toEqual([false, ["new-u7", "new-a7", "new-u8", "new-a8"]]);
   });
 
-  it("is not cut short by another view of the session, which leaves what is opened alone", async () => {
-    const drawer = document.createElement("div"), second = createRoot(drawer);
-    act(() => second.render(<Drawer />));
-    await answer("after_seq=16", page("h1", [], { to_seq: 16, has_more: false })); // it starts from the saved copy
-    reading = ["a2#0"];
-    openExpanded(["m/s:thinking:a2#0", "m/s:work-4.0"]);
-    act(() => push({ history: "h2", to_seq: 116 }));
-    await answer("turns=2", page("h2", told.slice(12))); // the chat's own
-    await answer("turns=2", page("h2", told.slice(12))); // the drawer's
-    expect(other.items.map((i) => i.id)[0]).toBe("new-u7#0");
-    expect(ids()[0]).toBe("u1");
-    await answer("before_seq=113", page("h2", told.slice(0, 12), { has_more: false }));
-    expect(ids()).toEqual(told.map((i) => i.id.replace("#0", "")));
-    expect(shown.carried?.reader).toEqual({ from: "a2#0", id: "new-a2#0", exact: true });
-    expect(expandedEntries("m/s:")).toEqual([["m/s:thinking:new-a2#0", true], ["m/s:work-104.0", true]]);
-    act(() => second.unmount());
+  describe("with another view of the session open", () => {
+    let second: Root;
+    beforeEach(async () => {
+      second = createRoot(document.createElement("div"));
+      act(() => second.render(<Drawer />));
+      await answer("after_seq=16", page("h1", [], { to_seq: 16, has_more: false })); // it starts from the saved copy
+      reading = ["a2#0"];
+      openExpanded(["m/s:thinking:a2#0", "m/s:work-4.0"]);
+      act(() => push({ history: "h2", to_seq: 116 }));
+      calls.splice(0).forEach((call, i) => { if (call.url.includes("turns=2")) reads[i ? "drawer" : "chat"] = call; });
+    });
+    afterEach(() => act(() => second.unmount()));
+    const reads = {} as Record<"chat" | "drawer", Call>;
+    const give = async (call: Call, answered: ItemsPage | Error) => act(async () => {
+      if (answered instanceof Error) call.reject(answered); else call.resolve(answered);
+      await vi.dynamicImportSettled();
+    });
+    /** The chat reads anew, back to its reader, and shows it with what is opened under its new name, once. */
+    const arrives = async () => {
+      expect([ids()[0], shown.replacing]).toEqual(["u1", true]);
+      act(() => push({ history: "h2", from_seq: 116, to_seq: 117, items: [row("late", 117)] }));
+      await answer("turns=2", page("h2", [...told.slice(12), row("late", 117)]));
+      while (calls.some((c) => c.url.includes("before_seq"))) await answer("before_seq", page("h2", told.slice(0, 12), { has_more: false }));
+      expect(ids()).toEqual([...told.map((i) => i.id.replace("#0", "")), "late"]);
+      expect(shown.replacing).toBe(false);
+      expect(shown.carried?.reader).toEqual({ from: "a2#0", id: "new-a2#0", exact: true });
+      expect(expandedEntries("m/s:")).toEqual([["m/s:thinking:new-a2#0", true], ["m/s:work-104.0", true]]);
+    };
+    it("is not cut short when the other one's page comes while it reads back", async () => {
+      await give(reads.chat, page("h2", told.slice(12)));
+      await give(reads.drawer, page("h2", told.slice(12)));
+      expect(other.items[0]!.id).toBe("new-u7#0");
+      await arrives();
+    });
+    it("is not cut short, nor stuck, when the other one's page comes first", async () => {
+      await give(reads.drawer, page("h2", told.slice(12)));
+      await give(reads.chat, page("h2", told.slice(12)));
+      await arrives();
+    });
+    it("is not stuck when the other one's page comes first and its own read fails", async () => {
+      await give(reads.drawer, page("h2", told.slice(12)));
+      await give(reads.chat, new Error("offline"));
+      await arrives();
+    });
   });
 
   it("shows what it has when an older page fails", async () => {

@@ -77,6 +77,12 @@ export function carryReader(prev: readonly Item[], next: readonly Item[], found:
   return { from, id: (last ?? next[0]!).id, exact: false };
 }
 
+/** The turn an item is in, by its message, and how many steps lead to it at most: a long summary opens with those drawn. */
+export function stepsTo(items: readonly Item[], id: string): { turn: string; steps: number } | undefined {
+  const at = items.findIndex((item) => item.id === id), message = turnOf(items, at);
+  return message && { turn: message.id, steps: at - items.indexOf(message) };
+}
+
 /** Whether the new items reach far enough back: they hold the reader's item or its message, or go past its time. */
 function reaches(prev: readonly Item[], items: readonly Item[], ids: readonly string[]): boolean {
   const at = prev.findIndex((item) => ids.includes(item.id));

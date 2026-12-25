@@ -75,6 +75,8 @@ const LARGE_ITEMS_BATCH_THRESHOLD = 100;
 const MAX_OVERLAP_FRAMES = 64;
 const MAX_OVERLAP_ITEMS = 2048;
 const MAX_OVERLAP_BYTES = 256 * 1024;
+/** How often one history is read back to the reader when it never gets to show (more came than is kept meanwhile). */
+const MAX_READ_BACKS = 3;
 const FOLLOWING_WINDOW_ITEMS = 128;
 const MAX_BOUNDARY_FOLD_RECOVERIES = 8;
 
@@ -1883,10 +1885,11 @@ export function useTranscript(mid: string, sid: string, opts: {
       carried.current = undefined;
       if (!cachedCarry || !reading.current || !prev.length || !next.length) return;
       const found = cachedCarry.matchItems(prev, next), ids = reading.current?.(), last = next[next.length - 1]!;
-      const names = cachedCarry.carriedNames(prev, found);
-      rekeyExpanded(`${mid}/${sid}:`, names.key, names.line);
+      const names = cachedCarry.carriedNames(prev, found), reader = ids && cachedCarry.carryReader(prev, next, found, ids);
+      rekeyExpanded(`${mid}/${sid}:`, names.key, names.line, reader && cachedCarry.stepsTo(next, reader.id));
+      backs.times = 0;
       carried.current = {
-        reader: ids && cachedCarry.carryReader(prev, next, found, ids),
+        reader,
         last: [...found.values()].includes(last) ? last.id : undefined,
       };
     };
@@ -1900,10 +1903,9 @@ export function useTranscript(mid: string, sid: string, opts: {
       prevItems: itemsRef.current, prevHistory: history.current, prevCommittedToSeq: committedWatermark.current,
       prevHasMore: hasMoreRef.current, expanded: expanded.current, page: p, pushes: [],
     }).reconciled);
-    let backs = { history: "", times: 0 }; // how often a history was read back: a busy chat can outrun it
+    let backs = { history: "", times: 0 }; // how often a history was read back and did not get to show: a busy chat can outrun it
     let stopBack: (() => void) | undefined;
     let broughtBack: ItemsPage | undefined;
-    let outrun = false; // another view of the session committed a newer page meanwhile
     /** The newest page, read back to what the reader looks at when it would take all rows' place. */
     async function readBack(p: ItemsPage, pageQuery: string, signal: AbortSignal): Promise<ItemsPage> {
       if (!awayFrom(p)) return p;
@@ -1911,7 +1913,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (signal.aborted || !cachedCarry || !unjoined(p)) return p;
       const told = p.history ?? "";
       backs = { history: told, times: backs.history === told ? backs.times + 1 : 1 };
-      if (backs.times > 2) return p;
+      if (backs.times > MAX_READ_BACKS) return p;
       if (!replacing.current) {
         pendingHistory = told;
         setReplacing(true);
@@ -2260,10 +2262,10 @@ export function useTranscript(mid: string, sid: string, opts: {
         rewritten(); // Take a fresh snapshot after both conflicting observations.
         return;
       }
-      if (p !== broughtBack && awayFrom(p) && unjoined(p)) {
-        // Another view of the session read it, and only the newest turns. This one's own read goes back to its reader.
-        if (replacing.current && !ready) outrun = true;
-        else rewritten(p.history);
+      if (p !== broughtBack && awayFrom(p) && unjoined(p) && !(backs.history === p.history && backs.times >= MAX_READ_BACKS)) {
+        // Another view of the session read it, and only the newest turns. This one reads anew, back to its reader: its
+        // own read is older now.
+        rewritten(p.history);
         return;
       }
       commitPage(p, false, ticket);
@@ -2400,15 +2402,10 @@ export function useTranscript(mid: string, sid: string, opts: {
         if (catchUpSignal && (pageCtl.signal.aborted || p.fallback || !p.items?.length)) return false;
         if (ticket <= pageHub.invalidThrough || pageReadSuperseded(pageReadHubKey, ticket)) return false;
         receivedItems = Boolean(p.items?.length);
-        outrun = false;
         p = await readBack(p, pageQuery, pageCtl.signal);
-        if (dead || version !== pageRequest || ticket <= pageHub.invalidThrough || (!outrun && pageReadSuperseded(pageReadHubKey, ticket))) return false;
+        if (dead || version !== pageRequest || ticket <= pageHub.invalidThrough || pageReadSuperseded(pageReadHubKey, ticket)) return false;
         broughtBack = p;
-        if (outrun) {
-          // The other view's page is newer than this one's end: this one goes in here only, and what came since is asked for.
-          commitPage(p, false, ticket);
-          queueGapFill();
-        } else publishPageRead(pageReadHubKey, ticket, p);
+        publishPageRead(pageReadHubKey, ticket, p);
         if (dead || version !== pageRequest) return false;
         if (p.fallback || emptyConfirmTimer !== undefined) {
           setNotLive(true);

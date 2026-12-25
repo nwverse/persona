@@ -168,7 +168,7 @@ for (const turns of [14, 40]) { // drawn whole, and as a window of rows
   });
 
   test(`${turns} turns: deep in a long opened summary, the step stays where it is`, async ({ openApp }) => {
-    const turn = turns - 5, { page, hub, rewrite } = await openChat(openApp, turns, false, items(turns, { turn, steps: 150 }));
+    const turn = turns - 5, { page, hub, rewrite, say } = await openChat(openApp, turns, false, items(turns, { turn, steps: 150 }));
     await readAt(page, turn);
     const step = () => page.evaluate((command) => {
       const view = document.querySelector("[data-chat-scroll]")!;
@@ -184,7 +184,11 @@ for (const turns of [14, 40]) { // drawn whole, and as a window of rows
     await page.waitForTimeout(400);
     const before = await step();
     await rewrite(renamed(hub.all));
-    await page.waitForTimeout(1500);
+    expect(Math.abs((await step())! - before!)).toBeLessThanOrEqual(2);
+    await page.waitForTimeout(2000); // the hold on the row has ended
+    say("Something new.");
+    await expect(page.locator("[data-jump-pill]")).toContainText("New messages");
+    await page.waitForTimeout(300);
     expect(Math.abs((await step())! - before!)).toBeLessThanOrEqual(2);
   });
 
