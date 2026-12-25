@@ -484,7 +484,8 @@ func (s *stateFile) visitors() map[string]sessionState {
 }
 
 // visitorOpen is what a request that may be one of these visitors' sessions, or the owner's, is answered: why it is
-// refused, and what ends that ("" none).
+// refused, and what ends that. It is "" where there is none, or where nothing names what runs it: those who ask say then, in
+// words of their own, that the request is refused.
 func (n *Node) visitorOpen(unsure []string) string {
 	if len(unsure) == 0 {
 		return ""
@@ -493,6 +494,9 @@ func (n *Node) visitorOpen(unsure []string) string {
 	name := cmp.Or(proto.EngineNames[st.EngineRuntime], st.Launcher)
 	if _, h, _ := n.runtimes.rowOf(unsure[0]); h != nil {
 		name = h.label()
+	}
+	if name == "" {
+		return ""
 	}
 	return i18n.T(i18n.Default, "assistant-tool_visibility.visitor_open", i18n.Args{"runtime": name})
 }
@@ -510,10 +514,10 @@ func (n *Node) cannotTell(c net.Conn) string {
 // the owner's).
 func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) string {
 	unsure, loaded := nodeassistant.W122GuestBindRequest(w122GuestDeps{n: n}, ctx, c, req)
-	if !loaded {
-		return i18n.T(i18n.Default, "assistant-tool_visibility.refused")
+	if loaded && len(unsure) == 0 {
+		return ""
 	}
-	return n.visitorOpen(unsure)
+	return cmp.Or(n.visitorOpen(unsure), i18n.T(i18n.Default, "assistant-tool_visibility.refused"))
 }
 func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string, unnamed bool) bool {
 	return nodeassistant.W122GuestRuntimeMayAsk(w122GuestDeps{n: n}, ctx, h, session, unnamed)

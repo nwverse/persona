@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -209,6 +211,28 @@ func TestACommandThatLeftAVisitorsTerminalPiIsAVisitors(t *testing.T) {
 		t.Errorf("after Pi ended a command that left asked as %q", as)
 	}
 	w.checkLocal(left, true, "after Pi ended")
+}
+
+// Where nothing names what runs a visitor's session, a command that may be that session's is refused in general words.
+func TestACommandOfAVisitorsUnnamedSessionIsRefusedInGeneralWords(t *testing.T) {
+	w, _, pi, _, _ := terminalPi(t)
+	command := pi.child("command")
+	refused := i18n.T(i18n.Default, "assistant-tool_visibility.refused")
+	for _, kind := range []string{"mcp.tools", "mcp.call", "cli.call"} {
+		line, _ := json.Marshal(map[string]any{"kind": kind, "name": "example_tool", "args": map[string]any{}, "session_id": piOwners})
+		if answer := w.ask(command, string(line)); !strings.Contains(answer, refused) {
+			t.Errorf("%s was answered %s", kind, answer)
+		}
+	}
+	for _, line := range localRequests(t) {
+		says := refusedLocally
+		if strings.Contains(line, nodeclient.LarkCLIReadonlyKind) {
+			says = i18n.T(i18n.Default, "node-larkgate.runtime_denied")
+		}
+		if answer := w.ask(command, line); !strings.Contains(answer, says) {
+			t.Errorf("%s was answered %s", line, answer)
+		}
+	}
 }
 
 // Whatever runtimes list, and whichever process below a visitor's program they run in, the program and all that it started
