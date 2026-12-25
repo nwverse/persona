@@ -7,6 +7,8 @@
   "no_hits": "未找到匹配记录",
   "scope": "支持搜索正文、引用、思考过程、工具名、工具输入与输出及系统事件。",
   "footnote": "仅搜索已加载的内容（含已折叠的步骤），被截断的全文不在搜索范围内。",
+  "footnote_whole": "已搜索整个会话，包括此处尚未加载的轮次。被截断的全文不在范围内。",
+  "searching_whole": "正在搜索会话的其余部分…",
   "category_text": "正文",
   "category_quoted": "引用",
   "category_thinking": "思考",
