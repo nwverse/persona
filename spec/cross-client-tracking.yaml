@@ -18,8 +18,8 @@ items:
         status: shipped
         note: The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
       ios:
-        status: gap
-        note: "In work: #41199."
+        status: shipped
+        note: The Bots page (#41199). A tap opens the bot's chat, also from the Messages page, Spotlight and the Open Personal Agent intent.
       android:
         status: shipped
         note: A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).

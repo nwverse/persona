@@ -83,6 +83,30 @@ import PersonaWire
         #expect(try line(#"{"status":"on_holiday","purpose":"Reviews"}"#, preview: "Done") == "Done")
     }
 
+    /// Every row the server sends for a bot (spec/fixtures/agent-bots/rows.json, #41188) reads as it is meant.
+    @Test func theServersRowsRead() throws {
+        let repo = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let file = try Data(contentsOf: repo.appending(path: "spec/fixtures/agent-bots/rows.json"))
+        let cases = try #require(try JSONSerialization.jsonObject(with: file) as? [[String: Any]])
+        let words = ["working": "工作中", "paused": "已暂停", "unavailable": "离线"]
+        var states: Set<String> = []
+        for one in cases {
+            let name = one["name"] as? String ?? ""
+            var row = try #require(one["row"] as? [String: Any])
+            let sent = try #require(row["bot"] as? [String: Any]), state = try #require(sent["status"] as? String)
+            states.insert(state)
+            row.merge(["id": "bot_orca-1:endpoint", "source": "bot_orca-1", "sessionKey": "endpoint", "provider": "bot", "unreadCount": 0]) { own, _ in own }
+            let s = try JSON.decoder.decode(PersonalAgentSession.self, from: JSONSerialization.data(withJSONObject: row))
+            let bot = try #require(s.bot, "\(name)")
+            #expect(bot.status.rawValue == state && bot.needsYou == sent["needsYou"] as? Int, "\(name)")
+            #expect((s.botChat(group: "") != nil) == (sent["sessionId"] != nil), "\(name)")
+            #expect(bot.kind?.brand != nil, "\(name)")
+            let said = state == "needs_you" ? sent["ask"] as? String ?? "需要你" : words[state] ?? row["previewText"] as? String ?? sent["purpose"] as? String
+            #expect(bot.line(preview: s.previewText) == said, "\(name)")
+        }
+        #expect(states == ["needs_you", "working", "paused", "idle", "unavailable"])
+    }
+
     @Test func itsHueFollowsTheAssistantsRule() {
         // The sum of the id's UTF-8 bytes modulo five, as on the web and Android (docs/design/DESIGN_SYSTEM.md 3.8).
         let id = "bot_orca-0a1b2c3d4e5f:endpoint"
