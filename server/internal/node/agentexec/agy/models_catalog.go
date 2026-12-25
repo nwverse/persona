@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelretry/httpstatus"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -186,11 +187,13 @@ var modelsSignOutRe = lazyre.New(
 		`(?:log|sign)[ -]?in\s+(?:expired|revoked|failed|again|first|before|needed|to\s+(?:continue|authenticate|access|use))|` +
 		`auth(?:entication)?[ _-](?:required|failed|expired|revoked|invalid|error)|` +
 		`unauthenticated|invalid_grant|re-?authenticat\w*|agy_not_logged_in|` +
-		`(?:http|status|code|error)\s*["']?\s*[:=]?\s*401\b|\b401\s*:?\s+(?:unauthorized|unauthenticated)|` +
 		`(?:refresh[ _-]?token|access[ _-]?token|oauth[ _-]?token|id[ _-]?token|token|credentials?|session|oauth|auth(?:entication)?|account|sign[ -]?in|log[ -]?in)\b[^;\n]{0,80}\b(?:expired|revoked|invalid)|` +
 		`(?:expired|revoked|invalid)\b[^;\n]{0,80}\b(?:refresh[ _-]?token|access[ _-]?token|oauth[ _-]?token|id[ _-]?token|token|credentials?|session|oauth|auth(?:entication)?|account|sign[ -]?in|log[ -]?in))\b|` +
-		`^\s*401\s*$|flowName=GlifWebSignIn|/auth_success_gemini\b)`,
+		`flowName=GlifWebSignIn|/auth_success_gemini\b)`,
 )
+
+var modelsAuthPrefix = lazyre.New(`(?i)\b(?:http|status|code|error)\s*["']?\s*[:=]?\s*$`)
+var modelsAuthSuffix = lazyre.New(`(?i)^\s*:?\s+(?:unauthorized|unauthenticated)\b`)
 
 var modelsSignInTimeoutRe = lazyre.New(`(?i)\b(?:agy_)?signin_timeout\b`)
 
@@ -274,6 +277,11 @@ func textIndicatesModelsSignOut(text string) bool {
 	norm := normalizeModelsDiag(text)
 	if norm == "" {
 		return false
+	}
+	for i, code := range httpstatus.Codes(norm) {
+		if code == "401" && (norm == code || modelsAuthPrefix.MatchString(norm[:i]) || modelsAuthSuffix.MatchString(norm[i+3:])) {
+			return true
+		}
 	}
 	if modelsSignOutRe.MatchString(norm) {
 		return true

@@ -115,8 +115,8 @@ export function isHeaderPlacementID(id: string): id is PlacementID {
  */
 function bundledHeaderVisibility(id: PlacementID, formFactor: UIPlacementFormFactor): UIPlacementVisibility {
   switch (id) {
-    case CONVERSATION_DIRECTION_HANDOFF:
     case CONVERSATION_REWIND_LIST:
+    case CONVERSATION_DIRECTION_HANDOFF:
     case CONVERSATION_CHAT_WIDTH:
     case CONVERSATION_EXTENSION_PANELS:
     case CONVERSATION_GROUP:
