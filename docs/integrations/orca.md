@@ -244,7 +244,9 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
     Later requests carry its epoch and revision. A null entry removes one mark and a reset replaces the snapshot.
     A read covering the pane's current `done` state (`stateStartedAt`, in milliseconds) lists it as `idle` in Persona.
     A manual unread for this turn can reopen it after a previous Persona read. Clearing an activity alone leaves its read
-    state alone. Neither workspace flags nor a missing activity tell whether a chat was read.
+    state alone. Neither workspace flags nor a missing activity tell whether a chat was read. A finished turn not read yet
+    is listed with how far the chat was ever read (`runtime_read_at`): Orca drops a pane's read mark when the user asks to
+    be reminded, and after a turn with nothing to say only the answer before it counts (below).
   - For a Persona read, the manager echoes the listed result's opaque `runtime_read_turn`. The bridge checks the
     pane and turn again and sends `agentActivity.setRead` for that pane only, bounded by its completion time.
     The separate `agentSession.acknowledgeAttention` (`agent-session.attention-ack.v1`) acknowledges notifications

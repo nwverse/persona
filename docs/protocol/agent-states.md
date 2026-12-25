@@ -366,9 +366,11 @@ List order (the same for all three groupings): Needs you → Unread → Awaiting
 - Rule: herdr `done` and `seen_at` earlier than the session's last conversational activity → `unread`, otherwise `idle`.
   Claude Code's trailing metadata (#5967) and a Codex command result recorded after its turn closed do not count as a new turn.
   So if it does another turn after you looked, it becomes Unread again.
-  A turn that ended with nothing to say (`quiet_end`, a bot's `NO_REPLY` in Orca, #41190) is nothing to look at: `seen_at` is compared
-  with `said_at`, when the agent said what still stands from before it, and with none known the session is `idle`. It gives no finished
-  push, whatever is unseen from before.
+  A turn that ended with nothing to say (`quiet_end`, a bot's `NO_REPLY` in Orca, #41190) is nothing to look at. `seen_at` is compared
+  with `said_at`, when the agent said what still stands from before it, and so is how far the user read the session in the runtime's own
+  app (`runtime_read_at`); with no such answer known the session is `idle`. Its own turn reference says nothing: neither that nobody has
+  read that turn nor a reminder set on it makes the session Unread. It gives no finished push, whatever is unseen from before, and work the
+  triage found done stays done.
 - **Archived sessions are at least read (#23113)**: a session archived in Persona or in its downstream harness never reads as `unread` (`agentState` resolves `done` to `idle`, clears `unseen_result`, `awaits_reply`, and `work.just_finished`, and suppresses finished-turn pushes). Archiving an Agent session, confirming native archive completion (`native: "done"`), or archiving an Assistant conversation records a durable `seen_at` receipt without changing Highlights engagement. On the node and runtimes, downstream-archived sessions (Codex `archived_sessions` / `state_*.sqlite` `archived != 0` / app-server `thread/archived`, TRAE `archived != 0`, Claude Desktop `isArchived: true`, Antigravity Desktop `annotations.archived`, OpenCode `time_archived`, or runtime rows marked `archived: true`) never leak back as `done` (`unread`).
 - Where a seen row is listed (#12514 on iPhone and iPad; #12585 on the web): the state is Seen at once, but the Agents list keeps every row it
   showed as Unread or Just finished during the visit in that place once seen, whether it was opened or marked there or
