@@ -632,6 +632,7 @@ type decisionSeed struct {
 	reversible bool
 	deadline   string
 	options    []map[string]any
+	reviews    string // the to-do's reviews before the decision, for one that already waits for the owner
 }
 
 func newLarkGrantEnv(t *testing.T, seed decisionSeed) (*larkGrantEnv, string, string) {
@@ -665,13 +666,11 @@ func newLarkGrantEnv(t *testing.T, seed decisionSeed) (*larkGrantEnv, string, st
 	if _, err := store.LinkTodoAgentWithSource(ctx, todoID, "box", "agent01", "Investigate and fix refresh race", "/code/app", "codex", "", "", "", linkedAt); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutTodoSupervision(ctx, db.TodoSupervisionRow{
-		TodoID:     todoID,
-		Supervisor: "m1",
-		State:      "pending_review",
-		Reviews:    json.RawMessage(`[]`),
-		UpdatedAt:  linkedAt,
-	}); err != nil {
+	supervision := db.TodoSupervisionRow{TodoID: todoID, Supervisor: "m1", State: "pending_review", Reviews: json.RawMessage(`[]`), UpdatedAt: linkedAt}
+	if seed.reviews != "" {
+		supervision.State, supervision.Reviews = "needs_user", json.RawMessage(seed.reviews)
+	}
+	if err := store.PutTodoSupervision(ctx, supervision); err != nil {
 		t.Fatal(err)
 	}
 	svc := newService(assistant.Options{

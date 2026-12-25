@@ -420,6 +420,22 @@ func (a AskTodo) IsOutward() bool {
 	return false
 }
 
+// WhyOwner restores the decision risk class the ask_user card carried before it expired into a question-to-do.
+// Hydration needs it for the overview digest's hard hints and the web's detail-review gate.
+func (a AskTodo) WhyOwner() string {
+	switch a.CardSource {
+	case cardSourceOutward:
+		return "visible_to_others"
+	case cardSourceIrreversible, cardSourcePlanMoney:
+		return "irreversible"
+	case "decision_owner_knows":
+		return "only_owner_knows"
+	case "decision_direction":
+		return "priority"
+	}
+	return ""
+}
+
 // HardProtected: the question closes only after the owner confirms. Irreversible, money, secret/form and
 // an irreversible deadline are hard; outward questions are soft and handled by IsOutward.
 func (a AskTodo) HardProtected() bool {

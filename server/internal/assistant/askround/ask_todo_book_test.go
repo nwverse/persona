@@ -101,3 +101,19 @@ func (h *askBookHost) AskTodoStillOpen(_ context.Context, id string) (bool, bool
 	return h.stillOpen(id)
 }
 func (h *askBookHost) Logf(string, ...any) {}
+
+func TestWhyOwnerOfTheCardSource(t *testing.T) {
+	for src, want := range map[string]string{
+		"decision_outward":      "visible_to_others",
+		"decision_irreversible": "irreversible",
+		"plan_money":            "irreversible",
+		"decision_owner_knows":  "only_owner_knows",
+		"decision_direction":    "priority",
+		"":                      "",
+		"other":                 "",
+	} {
+		if got := (AskTodo{CardSource: src}).WhyOwner(); got != want {
+			t.Errorf("WhyOwner of %q = %q, want %q", src, got, want)
+		}
+	}
+}

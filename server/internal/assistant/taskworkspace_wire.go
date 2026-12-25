@@ -83,6 +83,7 @@ func (s *Service) persistPreparedStory(ctx context.Context, t Todo, a *acceptAsk
 	if s.currentStore() == nil {
 		return nil // a storeless service has no durable ledger; keep its existing in-memory behavior
 	}
+	t = s.withReviewsNow(t)
 	b := &s.accept
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -101,6 +102,15 @@ func (s *Service) persistPreparedStory(ctx context.Context, t Todo, a *acceptAsk
 		return err
 	}
 	return nil
+}
+
+// withReviewsNow is t with its reviews as they stand. Who raises a decision read t before the review that raised it, and
+// by an old park still on top there the new question would be stale (acceptAskStale).
+func (s *Service) withReviewsNow(t Todo) Todo {
+	if cur, ok := s.todoNow(t.ID); ok {
+		t.Supervision = cur.Supervision
+	}
+	return t
 }
 
 // keepPrepared keeps on the ledger's ask what prepareAskCard readied on its copy, whether or not the card went out.
