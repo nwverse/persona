@@ -18,14 +18,11 @@
   },
   "node": {
     "command": {
-      "linux-amd64": "bin/feishu-meeting-notes",
-      "linux-arm64": "bin/feishu-meeting-notes",
-      "darwin-amd64": "bin/feishu-meeting-notes",
-      "darwin-arm64": "bin/feishu-meeting-notes"
+      "linux-amd64": "bin/collector-linux-amd64",
+      "linux-arm64": "bin/collector-linux-arm64",
+      "darwin-amd64": "bin/collector-darwin-amd64",
+      "darwin-arm64": "bin/collector-darwin-arm64"
     },
-    "args": [
-      "node"
-    ],
     "machines": "machines",
     "permissions": {
       "files": true,
