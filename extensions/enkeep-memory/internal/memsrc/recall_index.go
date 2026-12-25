@@ -1,6 +1,7 @@
 package memsrc
 
 import (
+	"math/bits"
 	"regexp"
 	"sort"
 	"strings"
@@ -502,6 +503,8 @@ var validTaskTypes = map[string]bool{
 }
 
 func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, string, bool) {
+	cls := ClassifyRecallSourcePrivacy(s)
+	dom := RecallPrivacyToWireDomain(s.Domain, cls)
 	// Gate 1: structural completeness — >=2 ordered steps and a closed task type.
 	steps := deriveWorkflowSteps(s)
 	if len(steps) < 2 {
@@ -509,7 +512,7 @@ func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, strin
 	}
 	tt := strings.ToLower(strings.TrimSpace(s.TaskType))
 	if tt == "" {
-		tt = inferTaskType(s)
+		tt = inferTaskType(s, dom)
 	}
 	if !validTaskTypes[tt] {
 		return RecallItem{}, "structure_task_type", false
@@ -527,10 +530,9 @@ func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, strin
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) || sourceHasHealthMarker(s) {
+	if cls == RecallPrivacyBlock {
 		return RecallItem{}, "domain_health", false
 	}
-	dom := normalizeDomain(s.Domain)
 	if dom == WireDomainLife && tt != "personal_affair" {
 		// Life workflow cards stay out of the work-focused first batch but are
 		// retained for private-space recall via a non-focus projection.
@@ -675,9 +677,11 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) || sourceHasHealthMarker(s) {
+	cls := ClassifyRecallSourcePrivacy(s)
+	if cls == RecallPrivacyBlock {
 		return RecallItem{}, "domain_health", false
 	}
+	dom := RecallPrivacyToWireDomain(s.Domain, cls)
 	if containsSecretPattern(blob) {
 		return RecallItem{}, "privacy_secret", false
 	}
@@ -712,7 +716,7 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 		Text:       text,
 		DoInstead:  do,
 		Status:     "active",
-		Domain:     normalizeDomain(s.Domain),
+		Domain:     dom,
 		Kind:       RecallKindToolPitfall,
 		LineageKey: firstNonEmpty(s.LineageKey, s.ID),
 		SourceRef:  s.SourceRef,
@@ -758,10 +762,11 @@ func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited && !s.Confirmed {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	dom := normalizeDomain(s.Domain)
-	if hasHealthCategory(s.Categories) || dom == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) || sourceHasHealthMarker(s) {
+	cls := ClassifyRecallSourcePrivacy(s)
+	if cls == RecallPrivacyBlock {
 		return RecallItem{}, "domain_health", false
 	}
+	dom := RecallPrivacyToWireDomain(s.Domain, cls)
 	if containsSecretPattern(strings.ToLower(s.Text + " " + s.Choice + " " + s.Fix)) {
 		return RecallItem{}, "privacy_secret", false
 	}
@@ -865,7 +870,7 @@ func inferOtherTaskType(s RecallSource, kind, dom string) string {
 	if k == RecallKindEntityFact {
 		return ""
 	}
-	if tt := inferTaskType(s); tt != "" && tt != "personal_affair" {
+	if tt := inferTaskType(s, dom); tt != "" && tt != "personal_affair" {
 		return tt
 	}
 	switch k {
@@ -953,7 +958,8 @@ func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource) Rec
 		if s.Tombstoned || s.Rejected {
 			continue
 		}
-		if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) {
+		cls := ClassifyRecallSourcePrivacy(s)
+		if cls == RecallPrivacyBlock {
 			continue
 		}
 		for _, e := range s.Entities {
@@ -962,9 +968,9 @@ func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource) Rec
 				continue
 			}
 			slug := sanitizeCatalogToken(strings.TrimPrefix(le, "project:"))
-			// Only work/general project slugs are advertised; life projects
-			// stay out of the work-facing catalog.
-			if slug == "" || normalizeDomain(s.Domain) == WireDomainLife {
+			// Only work/general project slugs are advertised; owner-private
+			// life/unrecognized projects stay out of the work-facing catalog.
+			if slug == "" || cls == RecallPrivacyOwnerPrivate {
 				continue
 			}
 			proj[slug] = true
@@ -1226,78 +1232,311 @@ func nonEmptyDays(in []string) []string {
 	return out
 }
 
-func normalizeDomain(d string) string {
-	switch strings.ToLower(strings.TrimSpace(d)) {
-	case "work", "workspace":
-		return WireDomainWork
-	case "life", "personal":
-		return WireDomainLife
-	case "health":
+// RecallPrivacyClass is the single closed three-tier privacy verdict shared by
+// hot indexing, live lookup, explicit ID expansion, catalog generation, and
+// every sidecar adapter.
+type RecallPrivacyClass uint8
+
+const (
+	RecallPrivacyPublicOrWork RecallPrivacyClass = iota
+	RecallPrivacyOwnerPrivate
+	RecallPrivacyBlock
+)
+
+// recallAllowLifeDomain is the single compile-time kill-switch for life-domain
+// recall (set to false to suppress all owner-private life items uniformly
+// without adding any runtime configuration key).
+const recallAllowLifeDomain = true
+
+var (
+	healthASCIIMarkers = []string{
+		"apple health", "biometric", "blood pressure", "heart rate", "resting heart",
+		"blood oxygen", "medication", "prescription", "diagnosis", "clinic visit",
+		"medical record", "sleep stage",
+	}
+	healthCJKTextMarkers = []string{
+		string([]rune{0x5fc3, 0x7387}), string([]rune{0x8840, 0x6c27}),
+		string([]rune{0x8840, 0x538b}), string([]rune{0x533b, 0x7597}),
+		string([]rune{0x533b, 0x9662}), string([]rune{0x5403, 0x836f}),
+		string([]rune{0x7761, 0x7720, 0x5206, 0x671f}), string([]rune{0x6162, 0x6027, 0x75c5}),
+	}
+	healthASCIITags       = []string{"health", "medical", "clinical", "symptom", "diagnos"}
+	healthCJKTags         = []string{string([]rune{0x5065, 0x5eb7}), string([]rune{0x533b, 0x7597})}
+	lifeCategoryASCIITags = []string{"finance", "relationship", "emotion", "legal_id", "legal", "family", "personal"}
+	lifeSpaceASCIITags    = []string{"life", "personal", "family", "visa", "private"}
+	lifeCJKTags           = []string{
+		string([]rune{0x8d22, 0x52a1}), string([]rune{0x91d1, 0x878d}),
+		string([]rune{0x5173, 0x7cfb}), string([]rune{0x60c5, 0x611f}),
+		string([]rune{0x60c5, 0x7eea}), string([]rune{0x8bc1, 0x4ef6}),
+		string([]rune{0x5bb6, 0x5ead}), string([]rune{0x751f, 0x6d3b}),
+		string([]rune{0x79c1, 0x4eba}),
+	}
+	healthTextFirstByte [256]uint32
+)
+
+func init() {
+	for i, kw := range healthASCIIMarkers {
+		b := kw[0]
+		bit := uint32(1) << uint(i)
+		healthTextFirstByte[b] |= bit
+		if b >= 'a' && b <= 'z' {
+			healthTextFirstByte[b-('a'-'A')] |= bit
+		}
+	}
+	base := uint(len(healthASCIIMarkers))
+	for i, kw := range healthCJKTextMarkers {
+		healthTextFirstByte[kw[0]] |= uint32(1) << (base + uint(i))
+	}
+}
+
+// matchesHealthText checks all ASCII and CJK health text markers in a single
+// zero-allocation pass using a precomputed first-byte bitmask and 2-byte guard.
+func matchesHealthText(hay string) bool {
+	n := len(hay)
+	if n < 6 {
+		return false
+	}
+	nASCII := len(healthASCIIMarkers)
+	for i := 0; i < n-5; i++ {
+		mask := healthTextFirstByte[hay[i]]
+		if mask == 0 {
+			continue
+		}
+		rem := n - i
+		b1 := hay[i+1]
+		b1Low := b1
+		if b1Low >= 'A' && b1Low <= 'Z' {
+			b1Low += 'a' - 'A'
+		}
+		for mask != 0 {
+			tz := bits.TrailingZeros32(mask)
+			mask &= mask - 1
+			if tz < nASCII {
+				kw := healthASCIIMarkers[tz]
+				if rem < len(kw) || b1Low != kw[1] {
+					continue
+				}
+				matched := true
+				for j := 2; j < len(kw); j++ {
+					hc := hay[i+j]
+					if hc >= 'A' && hc <= 'Z' {
+						hc += 'a' - 'A'
+					}
+					if hc != kw[j] {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					return true
+				}
+			} else {
+				kw := healthCJKTextMarkers[tz-nASCII]
+				if rem >= len(kw) && b1 == kw[1] && hay[i:i+len(kw)] == kw {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// containsASCIIFoldSubstr matches a pre-lowercased ASCII substring against hay
+// with zero heap allocations and without word-boundary restrictions.
+func containsASCIIFoldSubstr(hay, needleLower string) bool {
+	n := len(needleLower)
+	if n == 0 || n > len(hay) {
+		return false
+	}
+	first := needleLower[0]
+	firstUpper := first
+	if first >= 'a' && first <= 'z' {
+		firstUpper = first - ('a' - 'A')
+	}
+	for i, limit := 0, len(hay)-n; i <= limit; i++ {
+		if hay[i] != first && hay[i] != firstUpper {
+			continue
+		}
+		matched := true
+		for j := 1; j < n; j++ {
+			hc := hay[i+j]
+			if hc >= 'A' && hc <= 'Z' {
+				hc += 'a' - 'A'
+			}
+			if hc != needleLower[j] {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAnyFoldOrCJK(s string, ascii, cjk []string) bool {
+	if s == "" {
+		return false
+	}
+	for _, kw := range ascii {
+		if containsASCIIFoldSubstr(s, kw) {
+			return true
+		}
+	}
+	for _, kw := range cjk {
+		if strings.Contains(s, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHealthTag(s string) bool { return matchesAnyFoldOrCJK(s, healthASCIITags, healthCJKTags) }
+
+// ClassifyRecallPrivacy is the single source of truth for item-side privacy.
+// Precedence (fail-closed):
+//  1. Health in domain, categories, originSpace, or any text -> RecallPrivacyBlock.
+//  2. Life domain, sensitive life categories, or life originSpace (overrides work) -> RecallPrivacyOwnerPrivate.
+//  3. Non-empty unrecognized domain -> RecallPrivacyOwnerPrivate.
+//  4. Empty or known work/general domain with no matches -> RecallPrivacyPublicOrWork.
+func ClassifyRecallPrivacy(domain, originSpace string, categories []string, texts ...string) RecallPrivacyClass {
+	dom := strings.TrimSpace(domain)
+	knownPublic := dom == "" || dom == WireDomainWork || dom == WireDomainGeneral ||
+		strings.EqualFold(dom, WireDomainWork) || strings.EqualFold(dom, "workspace") || strings.EqualFold(dom, WireDomainGeneral)
+	if !knownPublic && isHealthTag(dom) {
+		return RecallPrivacyBlock
+	}
+	if originSpace != "" && isHealthTag(originSpace) {
+		return RecallPrivacyBlock
+	}
+	for _, c := range categories {
+		if isHealthTag(c) {
+			return RecallPrivacyBlock
+		}
+	}
+	for _, txt := range texts {
+		if matchesHealthText(txt) {
+			return RecallPrivacyBlock
+		}
+	}
+	if (!knownPublic && (strings.EqualFold(dom, WireDomainLife) || strings.EqualFold(dom, "personal") ||
+		strings.EqualFold(dom, "family") || strings.EqualFold(dom, "private"))) ||
+		(originSpace != "" && matchesAnyFoldOrCJK(originSpace, lifeSpaceASCIITags, lifeCJKTags)) {
+		return RecallPrivacyOwnerPrivate
+	}
+	for _, c := range categories {
+		if matchesAnyFoldOrCJK(c, lifeCategoryASCIITags, lifeCJKTags) {
+			return RecallPrivacyOwnerPrivate
+		}
+	}
+	if !knownPublic {
+		return RecallPrivacyOwnerPrivate
+	}
+	return RecallPrivacyPublicOrWork
+}
+
+// ClassifyRecallSourcePrivacy applies ClassifyRecallPrivacy to every field of s
+// that can be returned or matched (including Steps, AntiPatterns, Entities).
+func ClassifyRecallSourcePrivacy(s RecallSource) RecallPrivacyClass {
+	var buf [24]string
+	texts := buf[:0]
+	for _, f := range []string{s.Text, s.Situation, s.Choice, s.Object, s.TaskHint, s.Pitfall, s.Fix} {
+		if f != "" {
+			texts = append(texts, f)
+		}
+	}
+	texts = append(texts, s.Steps...)
+	texts = append(texts, s.AntiPatterns...)
+	texts = append(texts, s.Entities...)
+	return ClassifyRecallPrivacy(s.Domain, s.OriginSpace, s.Categories, texts...)
+}
+
+// RecallPrivacyToWireDomain maps a raw domain and unified privacy verdict to
+// the canonical closed wire domain ("health" | "life" | "work" | "general").
+func RecallPrivacyToWireDomain(rawDomain string, cls RecallPrivacyClass) string {
+	switch cls {
+	case RecallPrivacyBlock:
 		return WireDomainHealth
+	case RecallPrivacyOwnerPrivate:
+		return WireDomainLife
 	default:
+		d := strings.TrimSpace(rawDomain)
+		if strings.EqualFold(d, WireDomainWork) || strings.EqualFold(d, "workspace") {
+			return WireDomainWork
+		}
 		return WireDomainGeneral
 	}
 }
 
-func hasHealthCategory(cats []string) bool {
-	for _, c := range cats {
-		cl := strings.ToLower(c)
-		if strings.Contains(cl, "health") || strings.Contains(cl, "medical") {
+// RecallRequestAllowsLife applies the strict request-side allowlist: life items
+// are admitted only when recallAllowLifeDomain is enabled, IsOwnerPrivateSpace
+// is explicitly true, and the normalized request Domain is empty, general, or life.
+// Work, work aliases, health, and unrecognized domains are always rejected.
+func RecallRequestAllowsLife(req RecallRequest) bool {
+	if !recallAllowLifeDomain || !req.IsOwnerPrivateSpace {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Domain)) {
+	case "", WireDomainGeneral, WireDomainLife, "personal":
+		return true
+	default:
+		return false
+	}
+}
+
+// RecallSourceMatchesAnchor reports whether tokLower matches any structured
+// anchor field of s (SourceRef, TaskHint, Object, Entities). Shared between
+// hot-index projection and live sidecar lookup.
+func RecallSourceMatchesAnchor(s RecallSource, tokLower string) bool {
+	if tokLower == "" {
+		return false
+	}
+	if s.SourceRef != "" && ContainsQueryTokenFold(s.SourceRef, tokLower) {
+		return true
+	}
+	if s.TaskHint != "" && ContainsQueryTokenFold(s.TaskHint, tokLower) {
+		return true
+	}
+	if s.Object != "" && ContainsQueryTokenFold(s.Object, tokLower) {
+		return true
+	}
+	for _, e := range s.Entities {
+		if e != "" && ContainsQueryTokenFold(e, tokLower) {
 			return true
 		}
 	}
 	return false
 }
 
-func isHealthOriginSpace(space string) bool {
-	sl := strings.ToLower(strings.TrimSpace(space))
-	return strings.Contains(sl, "health") || strings.Contains(sl, "medical")
-}
-
-// sourceHasHealthMarker checks all structured text fields of a RecallSource
-// against containsHealthTextMarker so biometric or clinical metadata stored in
-// Situation/Object/Fix/TaskHint cannot bypass the health hard wall.
-func sourceHasHealthMarker(s RecallSource) bool {
-	for _, field := range []string{s.Text, s.Situation, s.Choice, s.Object, s.TaskHint, s.Pitfall, s.Fix} {
-		if field != "" && containsHealthTextMarker(field) {
+// RecallSourceMatchesBody reports whether tokLower matches any body field of s
+// (Text, Situation, Choice, Fix, Pitfall, Steps, AntiPatterns).
+func RecallSourceMatchesBody(s RecallSource, tokLower string) bool {
+	if tokLower == "" {
+		return false
+	}
+	for _, f := range []string{s.Text, s.Situation, s.Choice, s.Fix, s.Pitfall} {
+		if f != "" && ContainsQueryTokenFold(f, tokLower) {
+			return true
+		}
+	}
+	for _, st := range s.Steps {
+		if st != "" && ContainsQueryTokenFold(st, tokLower) {
+			return true
+		}
+	}
+	for _, ap := range s.AntiPatterns {
+		if ap != "" && ContainsQueryTokenFold(ap, tokLower) {
 			return true
 		}
 	}
 	return false
 }
 
-// containsHealthTextMarker provides defense-in-depth against untagged legacy
-// entries carrying health/medical biometrics or clinical records. Uses pure
-// ASCII words and Unicode code-point literals.
-func containsHealthTextMarker(text string) bool {
-	lower := strings.ToLower(text)
-	for _, kw := range []string{
-		"apple health", "biometric", "blood pressure", "heart rate", "resting heart",
-		"blood oxygen", "medication", "prescription", "diagnosis", "clinic visit",
-		"medical record", "sleep stage",
-	} {
-		if strings.Contains(lower, kw) {
-			return true
-		}
-	}
-	// CJK clinical/biometric terms written as Unicode rune strings to keep
-	// source ASCII-clean: heart-rate, blood-oxygen, blood-pressure, medical,
-	// hospital, medication, sleep-staging, chronic-illness.
-	for _, runes := range [][]rune{
-		{0x5fc3, 0x7387},                 // heart rate
-		{0x8840, 0x6c27},                 // blood oxygen
-		{0x8840, 0x538b},                 // blood pressure
-		{0x533b, 0x7597},                 // medical
-		{0x533b, 0x9662},                 // hospital
-		{0x5403, 0x836f},                 // medication
-		{0x7761, 0x7720, 0x5206, 0x671f}, // sleep staging
-		{0x6162, 0x6027, 0x75c5},         // chronic illness
-	} {
-		if strings.Contains(text, string(runes)) {
-			return true
-		}
-	}
-	return false
+// RecallSourceMatchesToken reports whether tokLower matches any anchor or body
+// field of s.
+func RecallSourceMatchesToken(s RecallSource, tokLower string) bool {
+	return RecallSourceMatchesAnchor(s, tokLower) || RecallSourceMatchesBody(s, tokLower)
 }
 
 func isBlacklistedOrigin(o string) bool {
@@ -1308,8 +1547,8 @@ func isBlacklistedOrigin(o string) bool {
 	return false
 }
 
-func inferTaskType(s RecallSource) string {
-	if normalizeDomain(s.Domain) == WireDomainLife {
+func inferTaskType(s RecallSource, dom string) string {
+	if dom == WireDomainLife {
 		return "personal_affair"
 	}
 	blob := strings.ToLower(s.Text + " " + s.Situation + " " + s.TaskHint)

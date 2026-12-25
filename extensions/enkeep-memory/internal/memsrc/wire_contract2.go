@@ -229,8 +229,7 @@ func deriveWireDomain(e *entry.Entry, x Entry) string {
 
 func hasHealthEntryCategories(cats []entry.Category) bool {
 	for _, c := range cats {
-		switch strings.ToLower(strings.TrimSpace(c.Name)) {
-		case "health", "medical", "健康", "医疗":
+		if isHealthTag(c.Name) {
 			return true
 		}
 	}
@@ -238,19 +237,8 @@ func hasHealthEntryCategories(cats []entry.Category) bool {
 }
 
 func hasHealthCategoryOrSubject(categories, subjects []string) bool {
-	for _, c := range categories {
-		switch strings.ToLower(strings.TrimSpace(c)) {
-		case "health", "medical", "健康", "医疗":
-			return true
-		}
-	}
-	for _, s := range subjects {
-		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "track:health", "domain:health", "cat:health", "health":
-			return true
-		}
-	}
-	return false
+	return ClassifyRecallPrivacy("", "", categories) == RecallPrivacyBlock ||
+		ClassifyRecallPrivacy("", "", subjects) == RecallPrivacyBlock
 }
 
 // formatSourceRef derives a compact canonical KB source reference from e's

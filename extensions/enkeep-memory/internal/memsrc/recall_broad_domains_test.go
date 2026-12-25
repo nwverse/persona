@@ -538,3 +538,107 @@ func TestBroadDomains_IDFRarityOutranksCommonTermsAndBaseRank(t *testing.T) {
 		t.Fatalf("global cap returned %d items, want %d", len(capResp.Items), RecallDefaultMaxItems)
 	}
 }
+
+func TestPrivacyClassifierAndRequestAllowlist(t *testing.T) {
+	cjkHealthCat := string([]rune{0x5065, 0x5eb7})
+	cjkFinanceCat := string([]rune{0x8d22, 0x52a1})
+	cjkHeartRate := string([]rune{0x5fc3, 0x7387})
+
+	itemCases := []struct {
+		name   string
+		domain string
+		space  string
+		cats   []string
+		texts  []string
+		want   RecallPrivacyClass
+	}{
+		{"work_clean", WireDomainWork, "eng/core", []string{"engineering"}, []string{"declarative broker config"}, RecallPrivacyPublicOrWork},
+		{"general_empty_clean", "", "", nil, []string{"keep deployment repeatable"}, RecallPrivacyPublicOrWork},
+		{"health_domain", WireDomainHealth, "", nil, []string{"routine note"}, RecallPrivacyBlock},
+		{"health_space", WireDomainWork, "apple-health", nil, []string{"routine note"}, RecallPrivacyBlock},
+		{"health_cjk_category", WireDomainWork, "", []string{cjkHealthCat}, []string{"routine note"}, RecallPrivacyBlock},
+		{"health_in_steps_text_ascii", WireDomainWork, "eng/core", nil, []string{"normal title", "check blood pressure logs"}, RecallPrivacyBlock},
+		{"health_in_steps_text_cjk", WireDomainWork, "eng/core", nil, []string{"normal title", "track " + cjkHeartRate}, RecallPrivacyBlock},
+		{"life_space_overrides_work", WireDomainWork, "personal/journal", nil, []string{"quarterly checklist"}, RecallPrivacyOwnerPrivate},
+		{"visa_space_overrides_work", WireDomainWork, "visa/h1b", nil, []string{"document packet"}, RecallPrivacyOwnerPrivate},
+		{"sensitive_category_overrides_work", WireDomainWork, "eng/core", []string{"legal_id"}, []string{"renewal checklist"}, RecallPrivacyOwnerPrivate},
+		{"cjk_finance_category_overrides_work", WireDomainWork, "eng/core", []string{cjkFinanceCat}, []string{"account note"}, RecallPrivacyOwnerPrivate},
+		{"unrecognized_domain_fail_closed", "secret_lab", "eng/core", nil, []string{"internal note"}, RecallPrivacyOwnerPrivate},
+		{"health_beats_life", WireDomainLife, "personal/notes", []string{"finance"}, []string{"prescription refill"}, RecallPrivacyBlock},
+	}
+	for _, tc := range itemCases {
+		t.Run("item/"+tc.name, func(t *testing.T) {
+			got := ClassifyRecallPrivacy(tc.domain, tc.space, tc.cats, tc.texts...)
+			if got != tc.want {
+				t.Fatalf("ClassifyRecallPrivacy(%q, %q, %v, %v) = %v, want %v", tc.domain, tc.space, tc.cats, tc.texts, got, tc.want)
+			}
+		})
+	}
+
+	reqCases := []struct {
+		name string
+		req  RecallRequest
+		want bool
+	}{
+		{"private_empty_domain", RecallRequest{IsOwnerPrivateSpace: true, Domain: ""}, true},
+		{"private_general_domain", RecallRequest{IsOwnerPrivateSpace: true, Domain: WireDomainGeneral}, true},
+		{"private_life_domain", RecallRequest{IsOwnerPrivateSpace: true, Domain: WireDomainLife}, true},
+		{"private_personal_alias", RecallRequest{IsOwnerPrivateSpace: true, Domain: "personal"}, true},
+		{"private_work_blocked", RecallRequest{IsOwnerPrivateSpace: true, Domain: WireDomainWork}, false},
+		{"private_workspace_alias_blocked", RecallRequest{IsOwnerPrivateSpace: true, Domain: "workspace"}, false},
+		{"private_health_blocked", RecallRequest{IsOwnerPrivateSpace: true, Domain: WireDomainHealth}, false},
+		{"private_unrecognized_domain_blocked", RecallRequest{IsOwnerPrivateSpace: true, Domain: "custom_org"}, false},
+		{"non_private_empty_domain_blocked", RecallRequest{IsOwnerPrivateSpace: false, Domain: ""}, false},
+		{"non_private_life_domain_blocked", RecallRequest{IsOwnerPrivateSpace: false, Domain: WireDomainLife}, false},
+	}
+	for _, tc := range reqCases {
+		t.Run("req/"+tc.name, func(t *testing.T) {
+			if got := RecallRequestAllowsLife(tc.req); got != tc.want {
+				t.Fatalf("RecallRequestAllowsLife(%+v) = %v, want %v", tc.req, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecallCorrectness_ExplicitMissRetryBypassesCapAndEmptyQueryTerms(t *testing.T) {
+	items := []RecallItem{
+		{ID: "id-1", Kind: RecallKindRuleScoped, Domain: WireDomainWork, Rank: 720, Text: "Rule alpha for service mesh routing."},
+		{ID: "id-2", Kind: RecallKindEntityFact, Domain: WireDomainWork, Rank: 710, Text: "Fact beta for broker failover queue."},
+		{ID: "id-3", Kind: RecallKindStanceTension, Domain: WireDomainGeneral, Rank: 705, Text: "Principle gamma for small staged rollouts."},
+		{ID: "id-4", Kind: RecallKindPersonProfile, Domain: WireDomainGeneral, Rank: 700, Text: "Profile delta for review cadence."},
+		{ID: "id-5", Kind: RecallKindRuleScoped, Domain: WireDomainWork, Rank: 695, Text: "Rule epsilon for schema compatibility."},
+		{ID: "id-life", Kind: RecallKindEntityFact, Domain: WireDomainLife, Rank: 750, Text: "Private life filing reminder."},
+	}
+	idx := &RecallIndex{items: items}
+
+	// Explicit miss_retry with 5 work/general IDs bypasses the 3-item cap while
+	// still blocking a life ID requested from a work domain.
+	resp := SelectRecall(RecallRequest{
+		Trigger:             RecallTriggerMissRetry,
+		Domain:              WireDomainWork,
+		IsOwnerPrivateSpace: true,
+		ItemIDs:             []string{"id-1", "id-2", "id-3", "id-4", "id-5", "id-life"},
+	}, idx, nil, time.Now())
+	if len(resp.Items) != 5 {
+		t.Fatalf("explicit miss_retry returned %d items (want 5, bypassing cap=3 and excluding life): %+v", len(resp.Items), resp.Items)
+	}
+	for _, it := range resp.Items {
+		if it.ID == "id-life" {
+			t.Fatalf("explicit miss_retry leaked life item into work request: %+v", it)
+		}
+	}
+
+	// Non-empty query that yields zero effective terms (only stopwords/punctuation)
+	// and has no entities/projects/tool scopes must return empty.
+	for _, q := range []string{"the and for with", "??? --- !!!", "a of to in"} {
+		emptyResp := SelectRecall(RecallRequest{
+			Trigger:  RecallTriggerTurnOpen,
+			Domain:   WireDomainWork,
+			TaskType: "solution_design",
+			Query:    q,
+		}, idx, nil, time.Now())
+		if len(emptyResp.Items) != 0 {
+			t.Fatalf("query %q with zero effective terms must return empty, got %+v", q, emptyResp.Items)
+		}
+	}
+}

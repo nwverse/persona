@@ -339,14 +339,6 @@ func SelectRecall(req RecallRequest, idx *RecallIndex, injected map[string]struc
 	return SelectRecallWithStats(req, idx, nil, nil, injected, now)
 }
 
-// SelectRecallWithExtras runs the same single unified recall pipeline over the
-// bounded hot index plus optional ephemeral query-matched live candidates
-// already validated through ProjectRecallSource. Every item passes the exact
-// same domain hard wall, IDF scoring, dedup, anti-repeat, and byte budget caps.
-func SelectRecallWithExtras(req RecallRequest, idx *RecallIndex, extras []RecallItem, injected map[string]struct{}, now time.Time) RecallResponse {
-	return SelectRecallWithStats(req, idx, extras, nil, injected, now)
-}
-
 // SelectRecallWithStats runs the unified recall pipeline using precomputed
 // unfiltered corpus DF statistics (when available from live lookup) so hot
 // index and live candidates share the exact same IDF weights.
@@ -392,13 +384,15 @@ func SelectRecallWithStats(req RecallRequest, idx *RecallIndex, extras []RecallI
 	// facts require the private owner space; work requests never pull life.
 	eligible := filterRecallDomain(pool, req)
 
-	// Explicit expansion path (miss_retry by ids / catalog handle). It still
-	// passes anti-repeat, dedup and the miss-retry byte cap.
+	// Explicit expansion path (miss_retry by ids / catalog handle). Still passes
+	// privacy wall, anti-repeat, dedup, per-kind quotas, and the miss-retry byte
+	// cap, while bypassing the global RecallDefaultMaxItems=3 cap so explicitly
+	// named IDs are not silently truncated.
 	if trigger == RecallTriggerMissRetry && (len(req.ItemIDs) > 0 || strings.TrimSpace(req.CatalogHandle) != "") {
 		candidates := expandRecallExplicit(req, eligible)
 		candidates = filterInjected(candidates, req, injected, tr)
 		candidates = dedupRecallItems(candidates, tr)
-		items := arbitrateRecallBudget(candidates, recallTotalCap(RecallTriggerMissRetry, req.MaxBytes), req.TensionActive, false, tr)
+		items := arbitrateRecallBudget(candidates, recallTotalCap(RecallTriggerMissRetry, req.MaxBytes), 0, req.TensionActive, false, tr)
 		resp.Items = items
 		resp.TotalBytes = sumRenderBytes(items)
 		tr.Selected = len(items)
@@ -433,9 +427,10 @@ func SelectRecallWithStats(req RecallRequest, idx *RecallIndex, extras []RecallI
 	// Gate 1: session anti-repeat (exclude_ids plus the book).
 	candidates = filterInjected(candidates, req, injected, tr)
 
-	// Budget arbitration with per-kind quotas and tension downgrade.
+	// Budget arbitration with per-kind quotas, global dynamic item cap, and
+	// tension downgrade.
 	totalCap := recallTotalCap(trigger, req.MaxBytes)
-	items := arbitrateRecallBudget(candidates, totalCap, req.TensionActive, trigger == RecallTriggerToolError, tr)
+	items := arbitrateRecallBudget(candidates, totalCap, RecallDefaultMaxItems, req.TensionActive, trigger == RecallTriggerToolError, tr)
 
 	// tool_error enforces the hard per-antidote 256 B ceiling unconditionally.
 	if trigger == RecallTriggerToolError {
@@ -477,17 +472,18 @@ func recallTotalCap(trigger string, override int) int {
 }
 
 func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
-	domain := strings.ToLower(strings.TrimSpace(req.Domain))
+	allowLife := RecallRequestAllowsLife(req)
 	out := make([]RecallItem, 0, len(items))
 	for _, it := range items {
-		d := strings.ToLower(strings.TrimSpace(it.Domain))
-		if d == WireDomainHealth {
+		var buf [12]string
+		texts := append(buf[:0], it.Text, it.DoInstead)
+		texts = append(texts, it.Steps...)
+		texts = append(texts, it.AntiPatterns...)
+		cls := ClassifyRecallPrivacy(it.Domain, it.OriginSpace, nil, texts...)
+		if cls == RecallPrivacyBlock {
 			continue
 		}
-		if d == WireDomainLife && !req.IsOwnerPrivateSpace {
-			continue
-		}
-		if domain == WireDomainWork && d == WireDomainLife {
+		if cls == RecallPrivacyOwnerPrivate && !allowLife {
 			continue
 		}
 		out = append(out, it)
@@ -548,6 +544,13 @@ func rankRecallCandidates(req RecallRequest, items, dfCorpus []RecallItem, stats
 	scopes := normalizeToolScopes(req.ToolScopes)
 	entities := normalizeEntities(req.Entities)
 	projects := normalizeEntities(req.Projects)
+	// Non-empty query text that yields zero valid terms (e.g. stopwords,
+	// punctuation, digits, or a single CJK rune) without any structured anchor
+	// must return empty rather than falling back to unranked base scores.
+	if strings.TrimSpace(req.Query) != "" && len(queryTerms) == 0 && len(scopes) == 0 && len(entities) == 0 && len(projects) == 0 {
+		tr.RejectReasons["empty_query_terms"]++
+		return nil
+	}
 	termWeights, effTotalDocs, queryBudget := computeRecallTermWeights(queryTerms, dfCorpus, stats)
 	minFloor := RecallMinRelevanceFloor(effTotalDocs, queryBudget)
 	effSlots := RecallQueryEffectiveTermCount(queryTerms)
@@ -666,11 +669,28 @@ func recallItemMatchesAnchor(it RecallItem, tokLower string) bool {
 	return false
 }
 
-func recallItemMatchesToken(it RecallItem, tokLower string) bool {
+func recallItemMatchesBody(it RecallItem, tokLower string) bool {
 	if ContainsQueryTokenFold(it.Text, tokLower) {
 		return true
 	}
-	return recallItemMatchesAnchor(it, tokLower)
+	if it.DoInstead != "" && ContainsQueryTokenFold(it.DoInstead, tokLower) {
+		return true
+	}
+	for _, st := range it.Steps {
+		if st != "" && ContainsQueryTokenFold(st, tokLower) {
+			return true
+		}
+	}
+	for _, ap := range it.AntiPatterns {
+		if ap != "" && ContainsQueryTokenFold(ap, tokLower) {
+			return true
+		}
+	}
+	return false
+}
+
+func recallItemMatchesToken(it RecallItem, tokLower string) bool {
+	return recallItemMatchesBody(it, tokLower) || recallItemMatchesAnchor(it, tokLower)
 }
 
 func ruleScore(it RecallItem, taskType string, queryTerms, scopes, entities, projects []string) int {
@@ -779,7 +799,7 @@ func ruleScoreWithWeights(it RecallItem, taskType string, queryTerms []RecallQue
 			}
 			if recallItemMatchesAnchor(it, t) {
 				anchorMask |= uint64(1) << uint(i)
-			} else if ContainsQueryTokenFold(it.Text, t) {
+			} else if recallItemMatchesBody(it, t) {
 				bodyMask |= uint64(1) << uint(i)
 			}
 		}
@@ -1107,8 +1127,9 @@ func filterInjected(items []RecallItem, req RecallRequest, injected map[string]s
 	return out
 }
 
-// arbitrateRecallBudget enforces per-kind quotas and the total byte ceiling.
-func arbitrateRecallBudget(items []RecallItem, totalCap int, tensionActive, toolError bool, tr *RecallTrace) []RecallItem {
+// arbitrateRecallBudget enforces per-kind quotas, optional global item cap,
+// and the total byte ceiling.
+func arbitrateRecallBudget(items []RecallItem, totalCap, maxItems int, tensionActive, toolError bool, tr *RecallTrace) []RecallItem {
 	if toolError {
 		return items // single precise item; hard cap applied separately
 	}
@@ -1133,9 +1154,13 @@ func arbitrateRecallBudget(items []RecallItem, totalCap int, tensionActive, tool
 	usedKindBytes := map[string]int{}
 	usedKindItems := map[string]int{}
 	totalUsed := 0
-	out := make([]RecallItem, 0, RecallDefaultMaxItems)
+	initCap := len(items)
+	if maxItems > 0 && initCap > maxItems {
+		initCap = maxItems
+	}
+	out := make([]RecallItem, 0, initCap)
 	for _, it := range items {
-		if len(out) >= RecallDefaultMaxItems {
+		if maxItems > 0 && len(out) >= maxItems {
 			tr.RejectReasons["total_item_cap"]++
 			break
 		}
@@ -1294,17 +1319,6 @@ func catalogHandleMatches(it RecallItem, handleLower string) bool {
 }
 
 // ---- byte / identity helpers ----
-
-func (t *RecallTriggers) Text() string {
-	if t == nil {
-		return ""
-	}
-	parts := append(append([]string{}, t.TaskTypes...), t.ToolScopes...)
-	parts = append(parts, t.ErrorSigs...)
-	parts = append(parts, t.Entities...)
-	parts = append(parts, t.TaskHint)
-	return strings.Join(parts, " ")
-}
 
 func renderBytes(it RecallItem) int {
 	// The compact one-line Text already carries the rendered steps/warning
