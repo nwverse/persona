@@ -50,8 +50,7 @@ func (n *Node) localMemoryOff(ctx context.Context, cwd string) bool {
 }
 
 func (n *Node) sharedMemoryOff(ctx context.Context) bool {
-	cfg := n.assistantLark(ctx)
-	return cfg.AutoMemoryOff || cfg.PrimaryMemoryWriter
+	return n.assistantLark(ctx).AutoMemoryOff
 }
 
 func (n *Node) primaryMemoryWriter(ctx context.Context) bool {
