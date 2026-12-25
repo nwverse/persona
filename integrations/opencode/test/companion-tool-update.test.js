@@ -54,7 +54,7 @@ class FakeAcpClient extends EventEmitter {
 test('live ACP tool_call_update preserves tool_input on empty rawInput and refines tool_name and normalized input on late kind/rawInput', async (t) => {
   const n = await startFakeNode(t)
   const acp = new FakeAcpClient()
-  const companion = createOpencodeCompanion({
+  const companion = createOpencodeCompanion({ personadBin: process.execPath,
     socketPath: n.path,
     retryMs: 20,
     pushDelayMs: 5,

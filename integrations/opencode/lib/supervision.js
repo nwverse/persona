@@ -38,23 +38,21 @@ export function policyVersion(output) {
 // 1.x `debug config` prints the resolved configuration. 2.x prints its configuration sources instead: one
 // `document` per file and one without a path for OPENCODE_CONFIG_CONTENT. The inline document is the one this store
 // writes, so it must be the only one, carry the policy file and the inherited inline instructions, and no other
-// source may name a different `persona` MCP server that could replace the conversation's own route.
+// source may name a `persona` MCP server that could replace the conversation's own (tools: it has one).
 // 2.x migrates the `mcp.<name>` map it is given to `mcp.servers.<name>` when it reads configuration.
 export function personaServer(mcp) {
   if (!isObject(mcp)) return undefined
   return isObject(mcp.servers) ? mcp.servers.persona : mcp.persona
 }
 
-export function effectiveConfig(output, route) {
+export function effectiveConfig(output, tools) {
   if (!Array.isArray(output)) return output
   if (!output.every(isObject)) throw refusal()
   const documents = output.filter((source) => source.type === 'document')
   const inline = documents.filter((source) => source.path === undefined)
   if (inline.length !== 1 || !isObject(inline[0].info)) throw refusal()
   for (const source of documents) {
-    if (source === inline[0] || !route) continue
-    const persona = personaServer(source.info?.mcp)
-    if (persona !== undefined && persona?.url !== route.remoteConfig.url) throw refusal()
+    if (source !== inline[0] && tools && personaServer(source.info?.mcp) !== undefined) throw refusal()
   }
   return inline[0].info
 }
@@ -89,15 +87,11 @@ export function supportsSystemPrompt(capabilities) {
   return isObject(capabilities?.sessionCapabilities?.systemPrompt)
 }
 
-export function policyEnvironment(env, file, route) {
+export function policyEnvironment(env, file) {
   const content = env.OPENCODE_CONFIG_CONTENT
   const config = content ? JSON.parse(stripJsonc(content)) : {}
   if (!isObject(config) || config.instructions !== undefined && (!Array.isArray(config.instructions) || config.instructions.some((p) => typeof p !== 'string'))) throw refusal()
   if (file) config.instructions = [...new Set([...(config.instructions ?? []), file])]
-  if (route) {
-    if (config.mcp !== undefined && !isObject(config.mcp)) throw refusal()
-    config.mcp = { ...config.mcp, persona: route.remoteConfig }
-  }
   return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) }
 }
 
@@ -260,17 +254,16 @@ export function createSupervisionStore({ home, bin, env, directory, run = runFil
       await saveNatives(next)
     })
   }
-  async function verify(record, route) {
+  async function verify(record, tools) {
     if (!record || await readFile(record.file, 'utf8') !== record.text) throw refusal()
-    const workerEnv = policyEnvironment(env, record.file, route)
+    const workerEnv = policyEnvironment(env, record.file)
     const args = major >= 2 ? ['debug', 'config', '--standalone'] : ['debug', 'config']
     const { stdout } = await run(bin, args, { env: workerEnv, cwd: home, timeout: 30_000, maxBuffer: 4 * 1024 * 1024 })
-    const config = effectiveConfig(JSON.parse(stdout), route)
+    const config = effectiveConfig(JSON.parse(stdout), tools)
     if (!isObject(config)) throw refusal()
     if (!Array.isArray(config.instructions) || !config.instructions.includes(record.file)) throw refusal()
     const prior = env.OPENCODE_CONFIG_CONTENT ? JSON.parse(stripJsonc(env.OPENCODE_CONFIG_CONTENT)).instructions ?? [] : []
     if (prior.some((file) => !config.instructions.includes(file))) throw refusal()
-    if (route && (personaServer(config.mcp)?.url !== route.remoteConfig.url)) throw refusal()
     return workerEnv
   }
   return {

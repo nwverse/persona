@@ -58,7 +58,7 @@ test('capability remains absent unless pinned version, resolved instructions and
   assert.deepEqual(await f.store.probe(), { version: '1.19.6', channel: 'append' })
 })
 
-test('policy and MCP configuration are private per worker and preserve user instructions; closing never deletes a sibling', async (t) => {
+test('policy configuration is private per worker and preserves user instructions and MCP servers; closing never deletes a sibling', async (t) => {
   const f = await fixture(t)
   const assistant = join(f.home, '.persona', 'assistant')
   await mkdir(assistant, { recursive: true })
@@ -70,12 +70,10 @@ test('policy and MCP configuration are private per worker and preserve user inst
     assert.equal((await stat(first.file)).mode & 0o777, 0o600)
     assert.equal((await stat(first.dir)).mode & 0o777, 0o700)
   }
-  const route = { remoteConfig: { type: 'remote', url: 'http://127.0.0.1:12345/private', headers: { Authorization: 'Bearer fake-only' } } }
-  const firstEnv = await f.store.verify(first, route)
+  const firstEnv = await f.store.verify(first, true)
   const firstConfig = JSON.parse(firstEnv.OPENCODE_CONFIG_CONTENT)
   assert.deepEqual(firstConfig.instructions, ['existing-policy.md', first.file])
-  assert.deepEqual(firstConfig.mcp.persona, route.remoteConfig)
-  assert.deepEqual(firstConfig.mcp.unrelated, JSON.parse(f.env.OPENCODE_CONFIG_CONTENT).mcp.unrelated)
+  assert.deepEqual(firstConfig.mcp, JSON.parse(f.env.OPENCODE_CONFIG_CONTENT).mcp)
   assert.equal(JSON.stringify(firstConfig).includes(second.file), false)
   assert.equal(await readFile(agents, 'utf8'), 'shared workspace instructions')
   await f.store.remove(first)
@@ -223,33 +221,30 @@ test('OpenCode 2.x passes only with a listed version, its source list and a matc
 })
 
 test('a 2.x source list fails closed on a missing, duplicated or overridden private configuration', async (t) => {
-  const route = { remoteConfig: { type: 'remote', url: 'http://127.0.0.1:12345/private' } }
-  const own = { type: 'document', info: { instructions: ['policy.md'], mcp: { persona: route.remoteConfig } } }
-  assert.deepEqual(effectiveConfig([{ type: 'directory', path: '/cfg' }, own], route), own.info)
-  assert.deepEqual(effectiveConfig({ instructions: ['policy.md'] }, route), { instructions: ['policy.md'] }, '1.x output is already resolved')
-  const refused = (output) => assert.throws(() => effectiveConfig(output, route), (error) => error.code === 'assistant_supervision_runtime')
+  const own = { type: 'document', info: { instructions: ['policy.md'] } }
+  assert.deepEqual(effectiveConfig([{ type: 'directory', path: '/cfg' }, own], true), own.info)
+  assert.deepEqual(effectiveConfig({ instructions: ['policy.md'] }, true), { instructions: ['policy.md'] }, '1.x output is already resolved')
+  const refused = (output) => assert.throws(() => effectiveConfig(output, true), (error) => error.code === 'assistant_supervision_runtime')
   refused([])
   refused([{ type: 'document', path: '/cfg/opencode.json', info: { instructions: ['policy.md'] } }])
   refused([own, { type: 'document', info: { instructions: [] } }])
   refused([own, { type: 'document', path: '/cfg/opencode.json', info: { mcp: { persona: { type: 'remote', url: 'http://elsewhere/' } } } }])
   refused([own, null])
-  assert.deepEqual(effectiveConfig([{ type: 'document', path: '/cfg/opencode.json', info: { mcp: { persona: route.remoteConfig, other: {} } } }, own], route), own.info)
+  assert.deepEqual(effectiveConfig([{ type: 'document', path: '/cfg/opencode.json', info: { mcp: { other: {} } } }, own], true), own.info)
   // The shape 2.x prints after migrating `mcp.<name>`.
-  const migrated = { type: 'document', info: { instructions: ['policy.md'], mcp: { servers: { persona: { ...route.remoteConfig, disabled: false } } } } }
-  assert.deepEqual(effectiveConfig([migrated], route), migrated.info)
-  refused([migrated, { type: 'document', path: '/cfg/opencode.json', info: { mcp: { servers: { persona: { type: 'remote', url: 'http://elsewhere/' } } } } }])
+  refused([own, { type: 'document', path: '/cfg/opencode.json', info: { mcp: { servers: { persona: { type: 'remote', url: 'http://elsewhere/' } } } } }])
 
   const f = await fixture(t)
   f.setVersion('opencode v2.5.1'); f.setAcpVersion('2.5.1')
   assert.deepEqual(await f.store.probe(), { version: '2.5.1', channel: 'rotate' })
   const record = await f.store.create('policy A')
-  const env = await f.store.verify(record, route)
+  const env = await f.store.verify(record, true)
   assert.deepEqual(JSON.parse(env.OPENCODE_CONFIG_CONTENT).instructions, ['existing-policy.md', record.file])
   f.setExtraSources([{ type: 'document', path: join(f.home, 'config', 'opencode', 'opencode.json'), info: { mcp: { persona: { type: 'remote', url: 'http://elsewhere/' } } } }])
-  await assert.rejects(f.store.verify(record, route), (error) => error.code === 'assistant_supervision_runtime')
+  await assert.rejects(f.store.verify(record, true), (error) => error.code === 'assistant_supervision_runtime')
   f.setExtraSources([])
   f.setConfigured(false)
-  await assert.rejects(f.store.verify(record, route), (error) => error.code === 'assistant_supervision_runtime')
+  await assert.rejects(f.store.verify(record, true), (error) => error.code === 'assistant_supervision_runtime')
 })
 
 test('concurrent setNative calls preserve every session update in memory and on disk', async (t) => {

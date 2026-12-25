@@ -167,7 +167,7 @@ class FakeAcpClient extends EventEmitter {
 // each assistant still receives a different ACP object and loaded-session set.
 function createTestCompanion(options) {
   const parent = options.acp
-  return createOpencodeCompanion({ ...options, assistantAcpFactory: () => {
+  return createOpencodeCompanion({ personadBin: process.execPath, ...options, assistantAcpFactory: () => {
     const child = new FakeAcpClient()
     child.calls = parent.calls
     for (const key of ['nextId', 'onPrompt', 'onNewSession', 'failModeSet', 'configModels']) {
@@ -347,7 +347,7 @@ test('the ACP companion exposes A2A tools and forwards calls from its own Agent 
   assert.deepEqual(n.toolCalls, [{ name: 'a2a_report', args, session_id: session.session_id }])
 })
 
-test('companion assistant mode wires HTTP MCP end-to-end, hides context, enforces memory_dir, plan readonly_unsupported, command gates, and rejects supervision_instructions', async (t) => {
+test('companion assistant mode runs its tools as the conversation, hides context, enforces memory_dir, plan readonly_unsupported, command gates, and rejects supervision_instructions', async (t) => {
   const n = await startFakeNode(t, {
     tools: [
       { name: 'kb_search', description: 'Search KB', input_schema: { type: 'object', properties: {} } },
@@ -356,18 +356,6 @@ test('companion assistant mode wires HTTP MCP end-to-end, hides context, enforce
   })
   const db = fakeV1Db()
   const acp = new FakeAcpClient()
-  let mcpEndpoint
-  acp.onNewSession = async ({ mcpServers }) => {
-    mcpEndpoint = mcpServers[0]
-    const hdrs = Object.fromEntries(mcpEndpoint.headers.map((h) => [h.name, h.value]))
-    // Simulate opencode acp connecting to our HTTP MCP server during session/new (before session.start returns).
-    const listRes = await fetch(mcpEndpoint.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...hdrs },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-    }).then((r) => r.json())
-    assert.deepEqual(listRes.result.tools.map((x) => x.name), ['kb_search', 'mail_send'])
-  }
 
   const companion = createTestCompanion({
     socketPath: n.path,
@@ -391,19 +379,13 @@ test('companion assistant mode wires HTTP MCP end-to-end, hides context, enforce
   // Start assistant session.
   const started = await n.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true })
   const sid = started.session.session_id
-  assert.ok(mcpEndpoint)
+  assert.deepEqual(acp.calls.filter((c) => c[0] === 'newSession').at(-1)[1].mcpServers, [])
+  const [tools] = acp.calls.filter((c) => c[0] === 'resumeSession').at(-1)[1].mcpServers
+  assert.deepEqual([tools.name, tools.command, tools.args], ['persona', process.execPath, ['mcp']])
+  assert.equal(tools.env.find((v) => v.name === 'PERSONA_SESSION_ID').value, sid)
 
-  // Now call a Persona MCP tool over the bound route during a turn.
-  const hdrs = Object.fromEntries(mcpEndpoint.headers.map((h) => [h.name, h.value]))
   acp.onPrompt = async (sessionId, blocks, client) => {
     assert.match(blocks[0].text, /^<persona-context>\nnow=2026\n<\/persona-context>\n\n帮我查笔记$/)
-    const callRes = await fetch(mcpEndpoint.url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...hdrs },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'kb_search', arguments: { q: 'plan' } } }),
-    }).then((r) => r.json())
-    assert.equal(callRes.result.content[0].text, 'kb_search ran')
-
     // Command gate must be rejected even under bypassPermissions.
     const gated = await client.onPermissionRequest({
       sessionId,
@@ -450,9 +432,6 @@ test('companion assistant mode wires HTTP MCP end-to-end, hides context, enforce
     client_msg_id: 'cm_asst_1',
   })
   await until('assistant done', () => n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === sid)?.status === 'done')
-  assert.equal(n.toolCalls.length, 1)
-  assert.equal(n.toolCalls[0].assistant, true)
-  assert.equal(n.toolCalls[0].session_id, sid)
   assert.equal(n.asked.length, 0)
 
   // Context snapshot is hidden from visible items.
@@ -838,7 +817,7 @@ test('companion does not spawn opencode acp on startup, stops idle acp child, an
   const n = await startFakeNode(t)
   const db = fakeV1Db()
   const acp = new FakeAcpClient()
-  const companion = createOpencodeCompanion({
+  const companion = createOpencodeCompanion({ personadBin: process.execPath,
     socketPath: n.path,
     retryMs: 20,
     pushDelayMs: 5,
@@ -1019,7 +998,7 @@ test('session.interrupt skips Turn 2 without waiting for an immediate Turn 3 and
     }
     throw new Error(`unexpected prompt ${text}`)
   }
-  const companion = createOpencodeCompanion({
+  const companion = createOpencodeCompanion({ personadBin: process.execPath,
     socketPath: n.path,
     retryMs: 20,
     pushDelayMs: 5,
@@ -1088,7 +1067,7 @@ test('session.interrupt and session.close during pre-prompt setup prevent acp.pr
   const n = await startFakeNode(t)
   const db = fakeV1Db()
   const acp = new FakeAcpClient()
-  const companion = createOpencodeCompanion({
+  const companion = createOpencodeCompanion({ personadBin: process.execPath,
     socketPath: n.path,
     retryMs: 20,
     pushDelayMs: 5,
@@ -1376,7 +1355,7 @@ test('session.interrupt and session.close during pre-prompt setup prevent acp.pr
   assert.equal(thoughtState.liveItems.length, thoughtItemsAtClose, 'liveItems must not grow after session.close')
 })
 
-test('assistant pre-prompt interrupt/close guards: ensureGateRules, mcpProxy.allocate, ensureLoaded applySessionConfig, and processFailure', async (t) => {
+test('assistant pre-prompt interrupt/close guards: ensureGateRules, mcpProxy.forSession, ensureLoaded applySessionConfig, and processFailure', async (t) => {
   // 1) Interrupt while turnDone awaits ensureGateRules() on a queued assistant turn:
   //    must append "已中断" and skip ensureLoaded and acp.prompt.
   {
@@ -1458,13 +1437,12 @@ test('assistant pre-prompt interrupt/close guards: ensureGateRules, mcpProxy.all
     assert.ok(items.items.some((it) => it.kind === 'notice' && it.text === '已中断'))
   }
 
-  // 2) Close while mcpProxy.allocate is pending inside ensureLoaded():
-  //    must release the allocated route immediately and skip resumeSession/prompt.
+  // 2) Close while an Agent's mcpProxy.forSession is pending inside ensureLoaded():
+  //    must release the allocated route immediately and skip loadSession/prompt.
   {
     const n = await startFakeNode(t)
     const db = fakeV1Db()
     const acp = new FakeAcpClient()
-    let allocCalls = 0
     let pauseNextAlloc = false
     let allocEnteredResolve
     const allocEntered = new Promise((r) => { allocEnteredResolve = r })
@@ -1472,12 +1450,10 @@ test('assistant pre-prompt interrupt/close guards: ensureGateRules, mcpProxy.all
     let pausedRouteReleased = 0
     const fakeMcpProxy = {
       async allocate() {
-        allocCalls++
-        const route = {
-          acpServer: { type: 'http', name: 'persona', url: `http://127.0.0.1:9999/mcp/${allocCalls}`, headers: [] },
-          bind() {},
-          release() {},
-        }
+        return { acpServer: { type: 'http', name: 'persona', url: 'http://127.0.0.1:9999/mcp/1', headers: [] }, bind() {}, release() {} }
+      },
+      async forSession() {
+        const route = { acpServer: { type: 'http', name: 'persona', url: 'http://127.0.0.1:9999/mcp/s', headers: [] }, release() {} }
         if (pauseNextAlloc) {
           pauseNextAlloc = false
           route.release = () => { pausedRouteReleased++ }
@@ -1485,9 +1461,6 @@ test('assistant pre-prompt interrupt/close guards: ensureGateRules, mcpProxy.all
           await new Promise((r) => { releaseAlloc = r })
         }
         return route
-      },
-      async forSession() {
-        return { acpServer: { type: 'http', name: 'persona', url: 'http://127.0.0.1:9999/mcp/s', headers: [] }, release() {} }
       },
       stop() {},
     }
@@ -1510,22 +1483,23 @@ test('assistant pre-prompt interrupt/close guards: ensureGateRules, mcpProxy.all
     await companion.start()
     await n.ready
 
-    const started = await n.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true })
+    const started = await n.peer.call('session.start', { cwd: '/w/app' })
     const sid = started.session.session_id
     const s = companion.live.get(sid)
     // Simulate a session whose worker exists but needs ensureLoaded to allocate a fresh mcpRoute.
     s.mcpRoute = null
     s.loadedGeneration = 0
+    acp.loadedSessions.delete(sid)
     pauseNextAlloc = true
     acp.calls.length = 0
 
-    await n.peer.call('session.send', { session_id: sid, text: 'close during allocate', assistant: true })
+    await n.peer.call('session.send', { session_id: sid, text: 'close during allocate' })
     await allocEntered
     await n.peer.call('session.close', { session_id: sid })
     releaseAlloc()
     await s.tail.catch(() => {})
     assert.equal(pausedRouteReleased, 1, 'allocated mcpRoute must be released when session closed during allocate')
-    assert.equal(acp.calls.filter((c) => c[0] === 'resumeSession').length, 0)
+    assert.equal(acp.calls.filter((c) => c[0] === 'loadSession').length, 0)
     assert.equal(acp.calls.filter((c) => c[0] === 'prompt').length, 0)
   }
 
@@ -1538,7 +1512,7 @@ test('assistant pre-prompt interrupt/close guards: ensureGateRules, mcpProxy.all
     const db = fakeV1Db()
     const acp = new FakeAcpClient()
     const workersBySession = new Map()
-    const companion = createOpencodeCompanion({
+    const companion = createOpencodeCompanion({ personadBin: process.execPath,
       socketPath: n.path,
       retryMs: 20,
       pushDelayMs: 5,
@@ -2383,7 +2357,7 @@ test('companion reconciles stale background shells on ACP exit, restart, and dea
   // 4. Dedicated assistant session worker: live worker surfaces running shell, retiring/exiting worker clears it.
   let asstWorker
   const n2 = await startFakeNode(t)
-  const asstCompanion = createOpencodeCompanion({
+  const asstCompanion = createOpencodeCompanion({ personadBin: process.execPath,
     socketPath: n2.path,
     retryMs: 20,
     pushDelayMs: 5,

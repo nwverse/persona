@@ -29,7 +29,7 @@ async function fixture(t, { append = false, probeFails = false, openDb } = {}) {
     },
     acpFactory: () => ({ ensureStarted: async () => ({ capabilities: { sessionCapabilities: append ? { systemPrompt: {} } : {} }, agentInfo: { version: '1.19.6' } }), stop: async () => {} }),
   })
-  const companion = createOpencodeCompanion({ home, env, bin: process.execPath, args: [fileURLToPath(new URL('./fake-acp-worker.mjs', import.meta.url))],
+  const companion = createOpencodeCompanion({ personadBin: process.execPath, home, env, bin: process.execPath, args: [fileURLToPath(new URL('./fake-acp-worker.mjs', import.meta.url))],
     socketPath: node.path, retryMs: 20, pushDelayMs: 5, policyStore: store,
     openDb: openDb || (async () => ({ all: () => [], close() {} })),
     discoverModels: async () => [{ providerID: 'mock', id: 'one', name: 'One' }, { providerID: 'mock', id: 'two', name: 'Two', variants: { high: {} } }],
@@ -355,7 +355,7 @@ test('dirty resumeSession configOptions after unrecoverable supervision turn can
     }
     return client
   }
-  const companion = createOpencodeCompanion({
+  const companion = createOpencodeCompanion({ personadBin: process.execPath,
     home,
     env: process.env,
     socketPath: node.path,
@@ -593,7 +593,7 @@ test('raw supervision alias, missing displayDefaultModel, effort-only modes, and
         async stop() {},
       }
     }
-    const companion = createOpencodeCompanion({
+    const companion = createOpencodeCompanion({ personadBin: process.execPath,
       home,
       env: process.env,
       socketPath: node.path,
@@ -753,7 +753,7 @@ test('applySessionConfig keeps dirtyTempEffort when setConfigOption(model) omits
         async stop() {},
       }
     }
-    const companion = createOpencodeCompanion({
+    const companion = createOpencodeCompanion({ personadBin: process.execPath,
       home,
       env: process.env,
       socketPath: node.path,
@@ -904,7 +904,7 @@ test('model-only switch via session.modes or session.send keeps residual dirtyTe
         async stop() {},
       }
     }
-    const companion = createOpencodeCompanion({
+    const companion = createOpencodeCompanion({ personadBin: process.execPath,
       home,
       env: process.env,
       socketPath: node.path,
@@ -1098,7 +1098,7 @@ test('cancelling applySessionConfig during ensureLoaded does not run stale final
         async stop() {},
       }
     }
-    const companion = createOpencodeCompanion({
+    const companion = createOpencodeCompanion({ personadBin: process.execPath,
       home,
       env: process.env,
       socketPath: node.path,
@@ -1236,7 +1236,7 @@ test('model switch with residual dirtyTempEffort refreshes new model effort meta
       async stop() {},
     }
   }
-  const companion = createOpencodeCompanion({
+  const companion = createOpencodeCompanion({ personadBin: process.execPath,
     home,
     env: process.env,
     socketPath: node.path,
@@ -1358,7 +1358,7 @@ test('model switch with unsupported or blank effort keeps residual dirtyTempEffo
         async stop() {},
       }
     }
-    const companion = createOpencodeCompanion({
+    const companion = createOpencodeCompanion({ personadBin: process.execPath,
       home,
       env: process.env,
       socketPath: node.path,
@@ -1513,7 +1513,7 @@ test('explicit owner effort differing from dirtyTempEffort stays shielded across
         async stop() {},
       }
     }
-    const companion = createOpencodeCompanion({
+    const companion = createOpencodeCompanion({ personadBin: process.execPath,
       home,
       env: process.env,
       socketPath: node.path,
@@ -1699,7 +1699,7 @@ test('default-model owner with explicit effort keeps dirtyTempEffort across reco
         async stop() {},
       }
     }
-    const companion = createOpencodeCompanion({
+    const companion = createOpencodeCompanion({ personadBin: process.execPath,
       home,
       env: process.env,
       socketPath: node.path,
@@ -1848,7 +1848,7 @@ test('recoverDirtyDefault clears dirtyTempModel when default matches dirtyTempMo
         async stop() {},
       }
     }
-    const companion = createOpencodeCompanion({
+    const companion = createOpencodeCompanion({ personadBin: process.execPath,
       home,
       env: process.env,
       socketPath: node.path,

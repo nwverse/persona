@@ -66,7 +66,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         }
         if (text === 'probe') {
           const server = directories.get(sessions.get(params.sessionId).cwd)[0]
-          const response = await fetch(server.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...Object.fromEntries(server.headers.map(({ name, value }) => [name, value])) }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'probe', arguments: {} } }) }).then((r) => r.json())
+          const response = server.command ? await new Promise((resolve) => {
+            const tools = spawn(server.command, server.args, { env: { ...process.env, ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) }, stdio: ['pipe', 'pipe', 'inherit'] })
+            createInterface({ input: tools.stdout }).once('line', (answer) => { tools.kill(); resolve(JSON.parse(answer)) })
+            tools.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'probe', arguments: {} } }) + '\n')
+          }) : await fetch(server.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...Object.fromEntries(server.headers.map(({ name, value }) => [name, value])) }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'probe', arguments: {} } }) }).then((r) => r.json())
           record({ toolResult: response, sessionId: params.sessionId })
         }
         if (text.startsWith('foreign:')) update(text.slice('foreign:'.length), 'must not cross sessions')

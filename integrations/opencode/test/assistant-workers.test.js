@@ -16,7 +16,7 @@ async function fixture(t, options = {}) {
   writeFileSync(record, '')
   const node = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running'], tools: [{ name: 'probe', description: 'Fake probe', input_schema: { type: 'object', properties: {} } }] })
   const companion = createOpencodeCompanion({
-    home, socketPath: node.path, bin: process.execPath,
+    home, socketPath: node.path, bin: process.execPath, personadBin: fileURLToPath(new URL('./fake-persona.mjs', import.meta.url)),
     args: [fileURLToPath(new URL('./fake-acp-worker.mjs', import.meta.url))],
     env: { ...process.env, FAKE_OPENCODE_RECORD: record, ...(options.workerEnv ?? {}) },
     retryMs: 20, pushDelayMs: 5, assistantReapMs: 10,
@@ -35,7 +35,7 @@ async function fixture(t, options = {}) {
   return { node, companion, calls, pids, start, call, row }
 }
 
-test('same-directory assistants have independent processes/MCP identities; ordinary Agents retain the shared process', async (t) => {
+test('same-directory assistants run their tools in their own processes, as themselves; ordinary Agents retain the shared process', async (t) => {
   const f = await fixture(t)
   const a = await f.start({ assistant: true })
   const b = await f.start({ assistant: true })
@@ -56,8 +56,16 @@ test('same-directory assistants have independent processes/MCP identities; ordin
   assert.equal(spawned[2].args.includes('--port'), false, 'ordinary shared-process arguments retain their prior behavior')
   assert.equal(f.node.hello.caps.supervision_policy, undefined)
   await Promise.all([f.call('send', a, { text: 'probe' }), f.call('send', b, { text: 'probe' })])
-  await until('both MCP calls', () => f.node.toolCalls.length === 2)
-  assert.deepEqual(f.node.toolCalls.map((r) => r.session_id).sort(), [a, b].sort())
+  const used = () => f.calls().filter((r) => r.tool)
+  await until('both tool calls', () => used().length === 2)
+  for (const id of [a, b]) {
+    const { above, worker, ...told } = used().find((r) => r.session === id)
+    assert.deepEqual(told, { tool: 'probe', session: id, assistant: '1', args: ['mcp'] })
+    assert.ok(above.includes(f.pids()[id]), 'the tools run below the conversation they act as')
+  }
+  await f.call('send', sibling, { text: 'probe' })
+  await until('the ordinary Agent call', () => f.node.toolCalls.length === 1)
+  assert.deepEqual([f.node.toolCalls[0].session_id, Boolean(f.node.toolCalls[0].assistant), used().length], [sibling, false, 2])
   const before = f.calls().filter((r) => r.ended === b).length
   await f.call('send', ordinary, { text: 'foreign:' + a })
   await f.call('send', b, { text: 'foreign:' + a })
@@ -100,18 +108,14 @@ test('idle reaping preserves active, queued and permission-held workers; resume 
   const idle = await f.start({ assistant: true, model: 'mock/two', effort: 'high', mode: 'plan' })
   await until('idle PID', () => f.pids()[idle])
   const first = f.pids()[idle]
-  const route = f.companion.live.get(idle).mcpRoute
   await until('only idle reaped', () => !f.pids()[idle] && f.pids()[busy] && f.pids()[asking])
   await until('idle process exited', () => { try { process.kill(first, 0); return false } catch (err) { assert.equal(err.code, 'ESRCH'); return true } })
-  const invokeOldRoute = () => fetch(route.url, { method: 'POST', headers: { 'Content-Type': 'application/json', ...route.headersObject }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'probe', arguments: {} } }) })
-  assert.equal((await invokeOldRoute()).status, 404)
-  await f.call('send', idle, { text: 'resume' })
+  await f.call('send', idle, { text: 'probe' })
   await until('replayed options and prompt', () => f.calls().some((r) => r.ended === idle))
   const sequence = f.calls().filter((r) => r.params?.sessionId === idle && r.worker !== first)
   assert.equal(sequence[0].method, 'session/resume')
   const prompt = sequence.findIndex((r) => r.method === 'session/prompt')
-  assert.notEqual(f.companion.live.get(idle).mcpRoute.url, route.url)
-  assert.equal((await invokeOldRoute()).status, 404, 'retired token never regains authority after resume')
+  assert.deepEqual(f.calls().filter((r) => r.tool).map((r) => [r.session, r.above.includes(f.pids()[idle])]), [[idle, true]], 'its tools resume with it')
   assert.ok(sequence.slice(0, prompt).some((r) => r.method === 'session/set_config_option' && r.params.configId === 'model' && r.params.value === 'mock/two'))
   assert.ok(sequence.slice(0, prompt).some((r) => r.params.configId === 'variant' && r.params.value === 'high'))
   assert.ok(sequence.slice(0, prompt).some((r) => r.params.configId === 'mode' && r.params.value === 'plan'))

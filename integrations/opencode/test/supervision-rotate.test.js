@@ -57,7 +57,7 @@ async function fixture(t, { home = mkdtempSync(join(tmpdir(), 'opencode-rotate-'
     },
     acpFactory: () => ({ ensureStarted: async () => ({ capabilities: { sessionCapabilities: {} }, agentInfo: { version: '2.5.1' } }), stop: async () => {} }),
   })
-  const companion = createOpencodeCompanion({ home, env, bin: process.execPath, args: [fileURLToPath(new URL('./fake-acp-worker.mjs', import.meta.url))],
+  const companion = createOpencodeCompanion({ personadBin: process.execPath, home, env, bin: process.execPath, args: [fileURLToPath(new URL('./fake-acp-worker.mjs', import.meta.url))],
     socketPath: node.path, retryMs: 20, pushDelayMs: 5, policyStore: store, openDb: db.openDb,
     discoverModels: async () => [{ providerID: 'mock', id: 'one', name: 'One' }],
   })

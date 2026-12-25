@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { mkdtempSync, mkdirSync, rmSync, chmodSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
 import { createOpencodeCompanion } from '../lib/companion.js'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
@@ -44,7 +45,7 @@ async function setup(t, mutateEnv = (env) => env) {
   const env = mutateEnv(environment(home, model.url))
   const node = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running'] })
   const policyDir = join(home, 'policies')
-  const companion = createOpencodeCompanion({ home, bin, env, socketPath: node.path, retryMs: 20, pushDelayMs: 5, policyDir,
+  const companion = createOpencodeCompanion({ home, bin, personadBin: fileURLToPath(new URL('./fake-persona.mjs', import.meta.url)), env, socketPath: node.path, retryMs: 20, pushDelayMs: 5, policyDir,
     log: () => {}, openDb: async () => ({ all: () => [], close() {} }),
     discoverModels: async () => [{ providerID: 'test', id: 'test-model', name: 'Test Model' }],
   })

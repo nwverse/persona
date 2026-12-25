@@ -1,0 +1,23 @@
+#!/usr/bin/env node
+// A stand-in for `personad mcp` with one tool, `probe`: a call records which conversation this process was started for and
+// the processes above it, and answers with the conversation.
+import { appendFileSync, readFileSync } from 'node:fs'
+import { createInterface } from 'node:readline'
+const session = process.env.PERSONA_SESSION_ID
+const above = []
+for (let pid = process.ppid; pid > 1; above.push(pid), pid = parentOf(pid));
+function parentOf(pid) {
+  try { return Number(readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ').at(-1).split(' ')[1]) } catch { return 0 }
+}
+const answers = {
+  initialize: (params) => ({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'persona', version: '0' } }),
+  'tools/list': () => ({ tools: [{ name: 'probe', description: 'Return the conversation', inputSchema: { type: 'object', properties: {} } }] }),
+  'tools/call': ({ name }) => {
+    appendFileSync(process.env.FAKE_OPENCODE_RECORD, JSON.stringify({ tool: name, session, assistant: process.env.PERSONA_ASSISTANT, args: process.argv.slice(2), above }) + '\n')
+    return { content: [{ type: 'text', text: session }] }
+  },
+}
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params } = JSON.parse(line)
+  if (id !== undefined) process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result: answers[method]?.(params ?? {}) ?? {} }) + '\n')
+}

@@ -4,6 +4,7 @@ import { test } from 'node:test'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createOpencodeCompanion } from '../lib/companion.js'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { fakeModel, environment } from './real-acp-fixture.mjs'
@@ -25,7 +26,7 @@ test('pinned process instructions preserve project/AGENTS instructions, survive 
   delete env.OPENCODE_DISABLE_PROJECT_CONFIG
   const node = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running'] })
   const logs = []
-  const companion = createOpencodeCompanion({ home, bin, env, socketPath: node.path, retryMs: 20, pushDelayMs: 5,
+  const companion = createOpencodeCompanion({ home, bin, personadBin: fileURLToPath(new URL('./fake-persona.mjs', import.meta.url)), env, socketPath: node.path, retryMs: 20, pushDelayMs: 5,
     log: (line) => logs.push(line), openDb: async () => ({ all: () => [], close() {} }),
     discoverModels: async () => [{ providerID: 'test', id: 'test-model', name: 'Test Model' }],
   })
