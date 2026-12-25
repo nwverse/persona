@@ -40,6 +40,14 @@ class SpatialHubOpsBackupsCoordinator(
         }
     }
 
+    fun onHubUpdateStatus(status: persona.core.contracts.api.HubUpdateStatus) {
+        val hubGen = hubGenerationProvider()
+        synchronized(stateLock) {
+            syncGenLocked(hubGen)
+            _state.value = SpatialHubOpsBackupsReducer.applyUpdateStatus(_state.value, hubGen, status)
+        }
+    }
+
     fun dismissError() {
         synchronized(stateLock) {
             _state.value = _state.value.copy(errorKey = null, errorDetail = null)

@@ -870,6 +870,17 @@ The bar uses one row, 13 px medium text, 8 px horizontal and 6 px vertical paddi
   two or more of them fold under one "N files" row that opens them in place, a header that names what it holds
   (3.10.1: web `DisclosureHeader`, the shared chevron turning down once open); one alone shows its card.
   No name under a thumbnail: it is on hover, on a long press and in the viewer.
+- HTML pages in replies (web `VisualizationCard`, #10321; Android `ReplyPageCard`, #41216; iOS `ReplyPageCard`, #41217): a
+  chart, a diagram or a table an agent shows as a page of its own, for people who read Agent chats. One card on every
+  client: a quiet line with the chart mark (iOS `Theme.Icon.replyPage`) and the page's title, else its file's name, and
+  under it the page. The page is part of the answer: the card stands after the reply's words, or before the last ones when
+  it was shown on the way, and never folds into the work (super rule 2). It runs in the assistant HTML cards' sandbox, on
+  their surface and with their colors (iOS `editorialCard`), and can ask the app for nothing. It is as tall as it draws
+  itself, up to 640 pt, and keeps that height when it is scrolled back to; it is at most 736 pt wide
+  (`Theme.Size.replyPage`), a wide one 1024 (`replyPageWide`). On the phones a tap on the title line shows it full screen.
+  While it is read the card is its title with a small spinner in the line; when it can't be read the title stays and the
+  card says so under it with Retry, and what the reader can do where there is something to do (Orca is not running on that
+  computer, the computer can't be reached). The card never leaves a gap in the reply.
 - Pictures in replies (#9474; web #9475, Android #9476; iOS `ReplyPictureRun`, rules in PersonaKit `ReplyImages` and
   `ReplyImageLayout`, tokens `Theme.Size.replyPicture` / `replyPictures` / `replyPictureFailed`): a web picture on a
   line of its own, however it sits in its paragraph, is a block picture; block pictures with only line breaks or blank

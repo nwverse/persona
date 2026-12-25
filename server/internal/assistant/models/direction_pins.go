@@ -35,21 +35,8 @@ const DirectionPinsKey = "assistant.direction_model_pins"
 // DirectionPinBodyMax bounds PUT /api/v1/model-config/direction-pins/{direction}.
 const DirectionPinBodyMax = 1024
 
-// DirectionLeadHost says whether a conversation is a direction lead (Service.isLeader). A host without it has no
-// direction leads, so no pin can be set or applied.
-type DirectionLeadHost interface {
-	IsDirectionLead(ctx context.Context, sid string) bool
-}
-
-// DirectionLeadsHost lists the direction leads, so GET /api/v1/model-config/direction-pins can name the ones a client
-// may pin. A host without it lists none (the pins are still listed).
-type DirectionLeadsHost interface {
-	DirectionLeads(ctx context.Context) []string
-}
-
 func (c *Component) isDirectionLead(ctx context.Context, sid string) bool {
-	h, ok := c.host.(DirectionLeadHost)
-	return ok && sid != "" && h.IsDirectionLead(ctx, sid)
+	return c.directions != nil && sid != "" && c.directions.IsDirectionLead(ctx, sid)
 }
 
 func (c *Component) readDirectionPins(ctx context.Context) (map[string]assistantwire.ModelDirectionPin, int64, error) {
@@ -231,9 +218,9 @@ func (c *Component) directionPinList(ctx context.Context) (assistantwire.ModelDi
 			out.Pins = append(out.Pins, pin)
 		}
 	}
-	if h, ok := c.host.(DirectionLeadsHost); ok {
+	if c.directions != nil {
 		out.Leads = []assistantwire.ModelDirectionLead{}
-		for _, id := range h.DirectionLeads(ctx) {
+		for _, id := range c.directions.DirectionLeads(ctx) {
 			title, _, _ := c.switchAllConversation(ctx, "", id)
 			out.Leads = append(out.Leads, assistantwire.ModelDirectionLead{DirectionID: wireids.SessionID(id), Title: cmp.Or(title, id),
 				Pinned: pins[id].Provider != ""})

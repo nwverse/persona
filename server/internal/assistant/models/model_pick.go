@@ -346,8 +346,8 @@ func (c *Component) CommitOriginalModelPick(ctx context.Context, sid string, cha
 		c.DropFollowMark(ctx, sid) // a model picked again: it no longer follows the defaults
 	}
 	c.host.Publish(ctx) // the apps get the conversation with its model_pick now
-	if r, ok := c.host.(interface{ ModelPickChanged(context.Context, string) }); ok {
-		r.ModelPickChanged(ctx, sid)
+	if c.policy != nil {
+		c.policy.ModelPickChanged(ctx, sid)
 	}
 	return nil
 }
@@ -644,9 +644,7 @@ func (c *Component) PlanModelPick(ctx context.Context, sid, machine string, in p
 	if !c.KeepsPickOn(ctx, sid, machine) {
 		return ModelPick{}, RefusePick(http.StatusBadRequest, i18n.Err("assistant-model_pick.err_not_assistant"))
 	}
-	if vh, ok := c.host.(interface {
-		IsVisitorConversation(context.Context, string, string) bool
-	}); ok && vh.IsVisitorConversation(ctx, machine, sid) {
+	if c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid) {
 		row, known := c.host.Session(ctx, machine, sid)
 		cur := strings.TrimSpace(row.Launcher)
 		if cur == "" {

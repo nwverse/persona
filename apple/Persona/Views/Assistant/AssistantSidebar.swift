@@ -1830,9 +1830,16 @@ extension AssistantSidebar {
 
     /// The extensions' pages on the main navigation (nav_page, docs/extensions/extensions.md「UI slots」): one row each, its icon,
     /// title and badge, in the hub's order. Nothing with a hub without slots.
+    private var visiblePhoneExtensionPages: [ExtensionUIPlace] {
+        let suppressHealthHome = openHealth != nil && hasHealth
+        return ExtensionSlots.shared.pages.filter { place in
+            !(suppressHealthHome && HealthPlaceRouteResolver.isHealthExtensionHomeSlot(place))
+        }
+    }
+
     @ViewBuilder private var extensionRows: some View {
         if let onOpenExtension, let scope = ExtensionSlots.shared.scope {
-            ForEach(ExtensionSlots.shared.pages, id: \.scopedID) { p in
+            ForEach(visiblePhoneExtensionPages, id: \.scopedID) { p in
                 if showsEntry("p:\(p.owner)/\(p.id)") {
                     let route = ExtensionNavRoute(p, scope: scope)
                     extensionRow(p, route: route) { onOpenExtension(route) }

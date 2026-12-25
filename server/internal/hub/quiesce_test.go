@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/webpush"
 )
@@ -501,7 +502,7 @@ func TestDevelopmentPauseDefersTimedBackgroundWriters(t *testing.T) {
 		go h.push.maintenanceLoop(ctx)
 		h.push.recordIntercept(heldPushRecord{At: time.Now(), Title: "held"})
 		// GET /api/v1/push/web must not persist a new VAPID key while paused.
-		if _, err := h.push.web.key(context.Background()); err == nil {
+		if _, err := h.push.web.Key(context.Background()); err == nil {
 			t.Fatal("webpush key creation succeeded while paused")
 		}
 		// Each pass of the loop tries reconcileDevices first, whose refusal marks maintenance deferred; the held-push
@@ -1704,18 +1705,18 @@ func TestWebPushDefersFirstKeyCreationAndDispatchUntilResume(t *testing.T) {
 
 			b := f.browser(t, "/push/first")
 			sub := webSub{Device: "web-first", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}
-			if err := w.subscribe(sub); err != nil {
+			if err := w.Subscribe(sub); err != nil {
 				t.Fatal(err)
 			}
-			sub, _ = w.get(sub.Device)
+			sub, _ = w.Get(sub.Device)
 
 			var sentMu sync.Mutex
 			var sentErrs []error
-			w.sent = func(_ string, _ int, err error) {
+			w.SetOnSent(func(_ string, _ int, err error) {
 				sentMu.Lock()
 				sentErrs = append(sentErrs, err)
 				sentMu.Unlock()
-			}
+			})
 
 			ctx := context.Background()
 			if err := h.quiesce.pause(ctx); err != nil {
@@ -1735,7 +1736,7 @@ func TestWebPushDefersFirstKeyCreationAndDispatchUntilResume(t *testing.T) {
 						<-release
 					})
 				}
-				w.dispatch(sub, payload, msg)
+				w.Dispatch(sub, payload, msg)
 				select {
 				case <-inDefer:
 				case <-time.After(time.Second):
@@ -1745,16 +1746,14 @@ func TestWebPushDefersFirstKeyCreationAndDispatchUntilResume(t *testing.T) {
 				close(release)
 				awaitDone(t, resumeDone, time.Second, "resumeDevelopmentWriters did not finish")
 			} else {
-				w.dispatch(sub, payload, msg)
+				w.Dispatch(sub, payload, msg)
 				waitFor(t, "first push queued while paused", func() bool {
-					w.mu.Lock()
-					defer w.mu.Unlock()
-					return len(w.pendingPushes) == 1
+					return w.PendingPushCount() == 1
 				})
 				if store.settingWrites(webPushKeysSetting) != 0 {
 					t.Fatal("VAPID key was written while paused")
 				}
-				if d := w.delivery(sub.Device); d.FailedAt != nil || d.Error != "" {
+				if d := w.Delivery(sub.Device); d.FailedAt != nil || d.Error != "" {
 					t.Fatalf("paused deferral noted a delivery failure: %+v", d)
 				}
 				sentMu.Lock()
@@ -1777,7 +1776,7 @@ func TestWebPushDefersFirstKeyCreationAndDispatchUntilResume(t *testing.T) {
 				t.Fatalf("VAPID key setting writes = %d, want 1", store.settingWrites(webPushKeysSetting))
 			}
 			waitFor(t, "delivery noted as OK and sent callback invoked after resume", func() bool {
-				d := w.delivery(sub.Device)
+				d := w.Delivery(sub.Device)
 				sentMu.Lock()
 				n := len(sentErrs)
 				sentMu.Unlock()
@@ -1807,26 +1806,24 @@ func TestWebPushDeferredPushNotOvertakenByPostResumeDispatch(t *testing.T) {
 
 	b := f.browser(t, "/push/order")
 	sub := webSub{Device: "web-order", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth}
-	if err := w.subscribe(sub); err != nil {
+	if err := w.Subscribe(sub); err != nil {
 		t.Fatal(err)
 	}
-	sub, _ = w.get(sub.Device)
+	sub, _ = w.Get(sub.Device)
 
 	if err := h.quiesce.pause(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	msg := webpush.Message{TTL: webPushTTL, Urgency: webpush.UrgencyHigh}
-	w.dispatch(sub, []byte(`{"v":1,"kind":"alert","title":"First deferred"}`), msg)
+	w.Dispatch(sub, []byte(`{"v":1,"kind":"alert","title":"First deferred"}`), msg)
 	waitFor(t, "first push deferred while paused", func() bool {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		return len(w.pendingPushes) == 1
+		return w.PendingPushCount() == 1
 	})
 
 	// Resume the quiescer (admitting new writes) before resumeWrites replays the
 	// deferred push, then dispatch a newer push to the same subscription.
 	h.quiesce.resume()
-	w.dispatch(sub, []byte(`{"v":1,"kind":"alert","title":"Second post-resume"}`), msg)
+	w.Dispatch(sub, []byte(`{"v":1,"kind":"alert","title":"Second post-resume"}`), msg)
 	// The newer push must remain queued behind the deferred push's open done channel.
 	f.none(t)
 
@@ -1838,9 +1835,7 @@ func TestWebPushDeferredPushNotOvertakenByPostResumeDispatch(t *testing.T) {
 		t.Fatalf("delivery order = [%v, %v], want [First deferred, Second post-resume]", first["title"], second["title"])
 	}
 	waitFor(t, "subscription queue tail cleaned up", func() bool {
-		w.queueMu.Lock()
-		defer w.queueMu.Unlock()
-		return len(w.tails) == 0
+		return w.ActiveQueueCount() == 0
 	})
 }
 
@@ -2197,52 +2192,49 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 	}
 	subscribe := func(t *testing.T, w *webPusher, s webSub) webSub {
 		t.Helper()
-		if err := w.subscribe(s); err != nil {
+		if err := w.Subscribe(s); err != nil {
 			t.Fatal(err)
 		}
-		got, _ := w.get(s.Device)
+		got, _ := w.Get(s.Device)
 		return got
 	}
 	waitTailsEmpty := func(t *testing.T, w *webPusher) {
 		t.Helper()
 		waitFor(t, "queue tail cleaned up", func() bool {
-			w.queueMu.Lock()
-			defer w.queueMu.Unlock()
-			return len(w.tails) == 0
+			return w.ActiveQueueCount() == 0
 		})
 	}
 	watchRetired := func(w *webPusher) <-chan struct{} {
 		retired := make(chan struct{}, 1)
-		w.sent = func(_ string, _ int, err error) {
-			if errors.Is(err, errWebPushRetired) {
+		w.SetOnSent(func(_ string, _ int, err error) {
+			if errors.Is(err, pushapp.ErrWebPushRetired) {
 				select {
 				case retired <- struct{}{}:
 				default:
 				}
 			}
-		}
+		})
 		return retired
 	}
 
 	t.Run("deferred forget does not clobber resubscribed browser", func(t *testing.T) {
 		f, h, _, w := setup(t)
 		fixed := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-		w.now = func() time.Time { return fixed }
+		w.SetClock(func() time.Time { return fixed })
 		b := f.browser(t, "/push/same-ep")
 		sub1 := subscribe(t, w, webSub{Device: "web-1", Credential: "cred-old", Endpoint: b.Sub.Endpoint, P256DH: b.Sub.P256DH, Auth: b.Sub.Auth, Key: "vapid"})
 		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		w.forgetIfCurrent(sub1)
+		w.ForgetIfCurrent(sub1)
 		h.quiesce.resume()
 		h.revokePushCredential("cred-old")
 		sub2 := sub1
 		sub2.Credential = "cred-new"
 		subscribe(t, w, sub2)
 		h.resumePushWriters()
-		w.saveMu.Lock()
-		w.saveMu.Unlock()
-		if got, ok := w.get("web-1"); !ok || got.Credential != "cred-new" {
+		w.WaitForgets()
+		if got, ok := w.Get("web-1"); !ok || got.Credential != "cred-new" {
 			t.Fatalf("web sub after replay = %+v (ok=%v), want cred-new", got, ok)
 		}
 	})
@@ -2255,11 +2247,9 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		w.dispatch(sub1, []byte(`{"v":1,"title":"stale"}`), webpush.Message{TTL: webPushTTL})
+		w.Dispatch(sub1, []byte(`{"v":1,"title":"stale"}`), webpush.Message{TTL: webPushTTL})
 		waitFor(t, "stale first-key push deferred", func() bool {
-			w.mu.Lock()
-			defer w.mu.Unlock()
-			return len(w.pendingPushes) == 1
+			return w.PendingPushCount() == 1
 		})
 		h.revokePushCredential("cred-1")
 		h.resumeDevelopmentWriters()
@@ -2271,7 +2261,7 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 		sub2 := sub1
 		sub2.Credential = "cred-2"
 		sub2 = subscribe(t, w, sub2)
-		w.dispatch(sub2, []byte(`{"v":1,"title":"fresh"}`), webpush.Message{TTL: webPushTTL})
+		w.Dispatch(sub2, []byte(`{"v":1,"title":"fresh"}`), webpush.Message{TTL: webPushTTL})
 		if got := webOpened(t, b, f.next(t)); got["title"] != "fresh" {
 			t.Fatalf("delivered = %v, want fresh", got)
 		}
@@ -2289,7 +2279,7 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 		if err := h.quiesce.pause(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		w.dispatch(sub1, []byte(`{"v":1,"title":"stale"}`), webpush.Message{TTL: webPushTTL})
+		w.Dispatch(sub1, []byte(`{"v":1,"title":"stale"}`), webpush.Message{TTL: webPushTTL})
 		awaitDone(t, inDefer, 2*time.Second, "stale dispatch did not enter pause callback")
 		h.revokePushCredential("cred-1")
 		sub2 := sub1
@@ -2298,7 +2288,7 @@ func TestWebPushDeferredForgetAndFirstKeyPushInvalidatedByRevokeAndResubscribe(t
 		close(releaseDefer)
 		awaitDone(t, retired, 2*time.Second, "dropped stale dispatch did not retire")
 		h.resumeDevelopmentWriters()
-		w.dispatch(sub2, []byte(`{"v":1,"title":"unblocked"}`), webpush.Message{TTL: webPushTTL})
+		w.Dispatch(sub2, []byte(`{"v":1,"title":"unblocked"}`), webpush.Message{TTL: webPushTTL})
 		if got := webOpened(t, b, f.next(t)); got["title"] != "unblocked" {
 			t.Fatalf("delivered = %v, want unblocked", got)
 		}

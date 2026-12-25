@@ -217,6 +217,25 @@ object SpatialHubOpsBackupsReducer {
         )
     }
 
+    fun applyUpdateStatus(
+        state: SpatialHubOpsBackupsState,
+        hubGeneration: Long,
+        status: HubUpdateStatus,
+    ): SpatialHubOpsBackupsState {
+        if (state.hubGeneration != hubGeneration) return state
+        if (status.working) return state.copy(lastApplyStatus = status)
+        // Clear pending restore only on terminal outcomes, not unrelated idle/checking/available broadcasts.
+        if (status.state !in setOf("updated", "rolled_back", "failed")) {
+            return state
+        }
+        val prevKey = state.restoreInProgressBackupId?.let { SpatialHubOpsBackupsPolicy.busyApplyBackup(it) }
+        return state.copy(
+            busyKeys = if (prevKey != null) state.busyKeys - prevKey else state.busyKeys,
+            lastApplyStatus = status,
+            restoreInProgressBackupId = null,
+        )
+    }
+
     fun applyError(
         state: SpatialHubOpsBackupsState,
         hubGeneration: Long,

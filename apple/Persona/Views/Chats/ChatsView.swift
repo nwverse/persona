@@ -845,9 +845,17 @@ struct ChatsView: View {
     }
 
     private func agentsList(rows: AnyView?) -> AgentsList {
-        AgentsList(path: listPushPath, spaceAt: $spaceAt, query: $query, searching: $searching,
-                   searchedBeforePush: $searchedBeforePush, showNew: newSession, menuActions: menuActions, ownsTop: ownsTop,
-                   showsPersonalEntry: showsPersonalEntry, personalCount: personalCount, beginSearch: beginSearch, sidebarRows: rows)
+        #if os(iOS)
+        let refreshPersonal: (() async -> Void)? = { [personalEntry, model] in
+            if let api = model.api { await personalEntry.refresh(api) }
+        }
+        #else
+        let refreshPersonal: (() async -> Void)? = nil
+        #endif
+        return AgentsList(path: listPushPath, spaceAt: $spaceAt, query: $query, searching: $searching,
+                          searchedBeforePush: $searchedBeforePush, showNew: newSession, menuActions: menuActions, ownsTop: ownsTop,
+                          showsPersonalEntry: showsPersonalEntry, personalCount: personalCount,
+                          refreshPersonalEntry: refreshPersonal, beginSearch: beginSearch, sidebarRows: rows)
     }
 
     /// The chat asked for from outside the list (a notification, a launch onto it): open, and the request taken.
@@ -1035,6 +1043,7 @@ private struct AgentsList: View {
     var showsPersonalEntry: Bool
     /// How many personal agent conversations there are, for their group's heading (nil while unknown).
     var personalCount: Int?
+    var refreshPersonalEntry: (() async -> Void)? = nil
     var beginSearch: () -> Void
     /// The Sidebar layout (#6332): the Persona sidebar's rows (the pages, Persona's chats), held above the Agents, which
     /// get a heading of their own with the list's ⋯, Bots and New Session (`UnifiedSidebarColumn`).
@@ -1752,6 +1761,7 @@ private struct AgentsList: View {
         .refreshable {
             releaseSeenRows()
             if showingHighlights { await highlights.refresh(force: true) }
+            if let refreshPersonalEntry { await refreshPersonalEntry() }
             await model.sessionLists.reload()
             await model.refresh()
         }

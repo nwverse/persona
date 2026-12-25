@@ -17,11 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
 
-type workflowBudgetHost interface {
-	WorkflowBudgetController() *workflowbudget.Controller
-	OnWorkflowBudgetResumed(ctx context.Context, workflowID assistantwire.WorkflowID)
-}
-
 // withCard tags a push's card-ledger source through the shared platform context key the assistant root reads.
 func withCard(ctx context.Context, source string) context.Context {
 	return platform.WithCardSource(ctx, source)
@@ -99,10 +94,10 @@ func (c *Component) SpendingCapRoutesWith(lim *spendcap.Limiter) {
 }
 
 func (c *Component) workflowBudgetWiring() (*workflowbudget.Controller, func(context.Context, assistantwire.WorkflowID)) {
+	if c != nil && c.workflowBudget != nil {
+		return c.workflowBudget.WorkflowBudgetController(), c.workflowBudget.OnWorkflowBudgetResumed
+	}
 	if c != nil && c.host != nil {
-		if h, ok := c.host.(workflowBudgetHost); ok {
-			return h.WorkflowBudgetController(), h.OnWorkflowBudgetResumed
-		}
 		var st workflowbudget.Store
 		if raw, ok := c.host.Store().(workflowbudget.Store); ok {
 			st = raw
