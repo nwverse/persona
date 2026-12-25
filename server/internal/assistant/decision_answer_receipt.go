@@ -139,6 +139,7 @@ func (s *Service) saveAnsweredDecision(ctx context.Context, at time.Time, row db
 	next := *cur
 	next.AcceptedAt, next.Chosen, next.OptionTaken = row.CreatedAt, row.Choice, receipt.Answer != ""
 	next.Response, next.TextDelivery, next.Answer, next.prepared = "", "", receipt, nil
+	next.Unsettled = b.replaced.Saving(row.TodoID, at, next.AcceptedAt, receipt)
 	row, first, err := agentdelivery.CommitAnswer(ctx, s.todoDB(), row, &next, func() error {
 		b.asks[row.TodoID] = &next
 		err := s.saveAcceptErrLocked(ctx)
@@ -146,6 +147,7 @@ func (s *Service) saveAnsweredDecision(ctx context.Context, at time.Time, row db
 		return err
 	}, errAcceptStore)
 	if mapped := agentdelivery.MapCommitError(err, row.TodoID, row.Choice, errRecordedChoice, errAskStale, errAcceptStore, s.logf); mapped != nil {
+		b.replaced.Saving(row.TodoID, at, cur.AcceptedAt, cur.Answer)
 		return acceptAsk{}, row, false, mapped
 	}
 	b.asks[row.TodoID] = &next
@@ -207,6 +209,9 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 		s.decisionsChanged(ctx, id, at)
 	}
 	result, err := s.deliverDecisionAnswerOnce(ctx, id, a.AskedAt)
+	if result.delivery == decisionAnswerPending {
+		s.redrawAskCards(ctx, id)
+	}
 	return result, row.ID, err
 }
 func (s *Service) takeRecordedRecommendation(ctx context.Context, id string, t Todo, a *acceptAsk, row db.TodoDecisionRow, msg string) (acceptResult, error) {
@@ -311,10 +316,57 @@ func (s *Service) deliverRecordedDecision(ctx context.Context, id string, askedA
 	}
 	if !a.Answer.Sweepable() {
 		s.cleanupTemporaryDecisionLink(ctx, id, *a)
+		if r := *a.Answer; r.Arrived(ctx, s.call) {
+			if err := s.updateDecisionAnswerDelivery(ctx, id, askedAt, r); err != nil {
+				return err
+			}
+			s.withdrawDecisionHandoff(ctx, id, askedAt, r.Choice)
+		}
 		return nil
 	}
-	_, err = s.reconcileDecisionAnswer(ctx, id, a)
+	if r := *a.Answer; r.HandbackPending() && r.Ended(a.AcceptedAt) {
+		r.Delivery = decisionAnswerNone // the round has no answer to finish, and must not hold up the next one
+		return s.updateDecisionAnswerDelivery(ctx, id, askedAt, r)
+	}
+	result, err := s.reconcileDecisionAnswer(ctx, id, a)
+	if err != nil || result.delivery != decisionAnswerPending {
+		return err
+	}
+	if t, ok := s.todoNow(id); !ok || t.DoneAt != nil {
+		return nil
+	}
+	if a, err = s.storedDecisionAnswer(ctx, id, askedAt.Format(timeKeyLayout)); err != nil || a == nil {
+		return err
+	}
+	if !a.Answer.Sweepable() || a.Answer.Ended(a.AcceptedAt) {
+		return nil
+	}
+	changed, err := a.Answer.Overdue(s.decisionRecipientSessions(ctx, a.Answer.ProbeMachine), time.Now(), s.botLang(ctx), s.decisionWriter(ctx, id, askedAt))
+	if err == nil && a.Answer.HandbackPending() {
+		_, err = s.reconcileDecisionAnswer(ctx, id, a)
+	} else if changed {
+		s.redrawAskCards(ctx, id)
+	}
 	return err
+}
+
+// followReplacedAnswer looks at r, the answer of a round of task id that a newer round replaced (agentdelivery.Follow).
+func (s *Service) followReplacedAnswer(ctx context.Context, id string, r decisionAnswerReceipt) {
+	if s.ensureTodosLoaded(ctx) != nil {
+		return // a task that cannot be read is not one that is gone
+	}
+	if t, ok := s.todoNow(id); !ok || t.DoneAt != nil {
+		r.Delivery, r.HandbackReason = decisionAnswerNone, "" // nobody needs it any more
+	} else if hand, late := r.Follow(ctx, s.call, s.decisionRecipientSessions(ctx, r.ProbeMachine), time.Now(), s.botLang(ctx)); late {
+		s.withdrawDecisionHandoff(ctx, id, r.DecisionAskedAt, r.Choice)
+	} else if hand != nil && !s.handUndeliveredDecision(ctx, id, r.DecisionAskedAt, r.Choice, hand) {
+		return // the next sweep tries again
+	}
+	s.accept.mu.Lock()
+	defer s.accept.mu.Unlock()
+	if s.accept.replaced.Set(id, r) {
+		s.saveAcceptLocked(ctx)
+	}
 }
 func (s *Service) cleanupTemporaryDecisionLink(ctx context.Context, id string, a acceptAsk) {
 	agentdelivery.CleanupTemporaryLink(a.Answer, func(mid, sid string, at time.Time) error {
@@ -421,17 +473,20 @@ func (s *Service) replayPendingDecisionAnswers(ctx context.Context, retell time.
 			}
 		}
 	}
+	for id, list := range b.replaced.Left() {
+		for _, r := range list {
+			s.decisionSends.Schedule(decisionAnswerSendKey(id, r.DecisionAskedAt), time.Minute, func(ctx context.Context) { s.followReplacedAnswer(ctx, id, r) })
+		}
+	}
 	b.mu.Unlock()
 	for id, ask := range eligible {
-		if ask.Answer.Sweepable() {
-			s.cleanupTemporaryDecisionLink(ctx, id, ask)
-			s.scheduleDecisionAnswer(id, ask.AskedAt)
-			continue
-		}
 		if time.Since(ask.Answer.UpdatedAt) < retell {
 			s.tellAnswerDelivery(id, ask.AskedAt, ask.Answer.Delivery)
 		}
 		s.cleanupTemporaryDecisionLink(ctx, id, ask)
+		if ask.Answer.Sweepable() || ask.Answer.HandedUnconfirmed() {
+			s.scheduleDecisionAnswer(id, ask.AskedAt)
+		}
 	}
 }
 func (s *Service) decisionWriter(ctx context.Context, id string, at time.Time) func(*decisionAnswerReceipt, *decisionAnswerReceipt) error {

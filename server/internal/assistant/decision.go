@@ -1080,23 +1080,6 @@ func (s *Service) undecidableSignal(ctx context.Context, t Todo, now time.Time) 
 
 // ---- counting ----
 
-// ownerCannotStats sums the owner_cannot_answer events by the supervisor conversation that asked, then by answer.
-func ownerCannotStats(events []db.WorkEvent) map[string]map[string]int {
-	out := map[string]map[string]int{}
-	for _, e := range events {
-		if e.Kind != workOwnerCannot {
-			continue
-		}
-		sup, _ := e.Detail["supervisor"].(string)
-		resp, _ := e.Detail["response"].(string)
-		if out[sup] == nil {
-			out[sup] = map[string]int{}
-		}
-		out[sup][resp]++
-	}
-	return out
-}
-
 // decisionLine is a decision as a line quotes it: the question and what was chosen.
 func decisionLine(d db.TodoDecisionRow) string {
 	q, c := clip(oneLine(d.Question), 40), clip(oneLine(d.Choice), 60)
