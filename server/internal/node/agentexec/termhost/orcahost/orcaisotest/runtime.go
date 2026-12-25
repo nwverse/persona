@@ -40,7 +40,7 @@ type Runtime struct {
 // Start starts the Orca server PERSONA_ORCA_ISO_SERVER names with a fresh HOME, profile and port, waits until
 // it is ready, checks it is the temporary one, and registers a throwaway repository (repo.add). Without the variable,
 // or off Linux, the test is skipped.
-func Start(t *testing.T) *Runtime {
+func Start(t *testing.T, prepare ...func(*testing.T, *Runtime)) *Runtime {
 	t.Helper()
 	server := os.Getenv("PERSONA_ORCA_ISO_SERVER")
 	if server == "" {
@@ -72,6 +72,9 @@ func Start(t *testing.T) *Runtime {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	for _, change := range prepare {
+		change(t, o)
 	}
 	logFile, err := os.Create(filepath.Join(root, "serve.log"))
 	if err != nil {

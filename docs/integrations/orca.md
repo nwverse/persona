@@ -10,9 +10,10 @@ runtime `server/internal/orcart/orcarttest`.
 
 ## Orca source
 
-First built against Orca 1.4.245's source; checked since against 1.4.277 and, on 2026-11-30, 1.4.284 (their runtime
-bundles and isolated headless runtimes, "Cautions" below; what changed in 1.4.284 is in
-[plan-orca-support.md](../plans/plan-orca-support.md), "Orca 1.4.284 re-check (2026-11-30)").
+First built against Orca 1.4.245's source; checked since against 1.4.277, on 2026-11-30 against 1.4.284, and on
+2026-12-25 against 1.4.322 (their runtime bundles and isolated headless runtimes, "Cautions" below; what changed is in
+[plan-orca-support.md](../plans/plan-orca-support.md), "Orca 1.4.322 re-check (2026-12-25)" and "Orca 1.4.284 re-check
+(2026-11-30)").
 
 ### Connection
 
@@ -75,7 +76,7 @@ Orca is an engine of its own (engine name `orca`, display name "Orca"), alone or
 | Recognize hook pane | With no `HERDR_PANE_ID` or `HC_TERMINAL_ID`, `personad hook` reads `ORCA_PANE_KEY` (fallback `ORCA_AGENT_PANE`) and reports `orca:<tabId>:<leafId>`. node records these only on Orca-engine machines (herdr machines continue ignoring Orca panes). claude launched in Orca usually lacks Persona hooks (only Persona's own launches add them through `--settings`) | ✅ |
 | New sessions, mode / thinking-effort changes | Implements `host.Launcher`; `terminal.create` supports creation in registered worktrees or their subdirectories and attempts to register unregistered Git repositories automatically. A directory in no worktree (`~/.persona`, say) gets its terminal in the worktree Orca is showing (`isActive`), else the first local one, and the start `cd`s there: Orca's UI does not adopt a terminal made in a worktree it is not showing, which about 2 s later becomes `orphaned` with its `tabId` / `leafId` rewritten to `pty:<worktreeId>@@…`, the same handle and incarnation (#5547). The node keeps the pane key creation gave, and the host finds a terminal it made (a start's, or the one Orca opens in a new worktree) by its handle and incarnation: one Orca orphaned and re-keyed stays listed under that key, its processes and agent row looked up under both keys, so the start's typing, readiness wait, tab rename and closing still reach it; one the user moved to another tab is listed where it is now. `Run` accepts an orphaned terminal only when it is that re-keyed one; a terminal whose handle changed is not ours (#972). A start whose pane is gone for 6 looks in a row (3 s) fails saying so. A start's terminal is created with the start environment as `terminal.create`'s `env` (`PERSONA_AGENT=1` and the startup switches, `host.EnvLauncher`; an Orca that refuses the field gets the create again without it, #17036). `terminal.create`'s `cwd` is not honoured for this create (Orca 1.4.277), so the start `cd`s through its launch grant, and New Terminal / Open Terminal Here for a folder asks for the terminal with `command: "cd <folder>"` and `startupCommandDelivery: "shell-ready"` (Orca types it into that new shell once it is ready; no launch grant for a user's shell). Mode and effort: the mode by shift+tab; effort, speed and the model by their slash commands once the input box is free, empty or showing only Claude's grey suggestion, which the box probe tells from a draft ("The box probe (#17042)" below; [engines.md](engines.md), "Capabilities by engine") | ✅ |
 | Live terminal, colored screen reads | Only over paired encrypted WebSocket; hub falls back to screen reads ([plan-orca-support.md](../plans/plan-orca-support.md), "Streaming transport (#17048)": no-go until Orca adds a method) | ❌ |
-| Takeover dimensions (the phone's size while it drives) | `host.Fitter` (#19324, `node/agentexec/termhost/orcahost/fit.go`, `node/terminal_fit.go`): an app that drives the terminal and can do so by reading its screen (`fit`) gets it fitted with `terminal.resizeForClient {mode: "mobile-fit", cols, rows, clientId: "persona"}` (looked up afresh: the call takes no incarnation fence), once per drive, and `{mode: "restore"}` on every way the drive ends, the fit recorded in the node's directory meanwhile so a restarted node gives it back. Taken back at the computer (`terminal.restoreFit`: the tty's size or a desktop Orca's display mode changes) ends the drive and is not fitted again; Orca's phone app having it (`terminal.getDisplayMode` `isPhoneFitted`) is `attach_busy`; `terminal.getAutoRestoreFit` is only read (it never applies to a socket fit). `method_not_found` keeps the plain view ([terminal.md](terminal.md), "32. Orca terminals at the phone's size") | ✅ Android, the web on a touch device (#19343; a desktop browser and iOS read at the computer's size) |
+| Takeover dimensions (the phone's size while it drives) | `host.Fitter` (#19324, `node/agentexec/termhost/orcahost/fit.go`, `node/agentexec/termhost/fitmgr.go`): an app that drives the terminal and can do so by reading its screen (`fit`) gets it fitted with `terminal.resizeForClient {mode: "mobile-fit", cols, rows, clientId: "persona"}` (looked up afresh: the call takes no incarnation fence), once per drive, and `{mode: "restore"}` on every way the drive ends, the fit recorded in the node's directory meanwhile so a restarted node gives it back. Taken back at the computer (`terminal.restoreFit`: the tty's size or a desktop Orca's display mode changes) ends the drive and is not fitted again; Orca's phone app having it (`terminal.getDisplayMode` `isPhoneFitted`) is `attach_busy`; `terminal.getAutoRestoreFit` is only read (it never applies to a socket fit). `method_not_found` keeps the plain view ([terminal.md](terminal.md), "32. Orca terminals at the phone's size") | ✅ Android, the web on a touch device (#19343; a desktop browser and iOS read at the computer's size) |
 | Push changes | Not on the socket (all `*.subscribe` methods are streaming) | — |
 
 ### Findings
@@ -181,8 +182,10 @@ shows no change).
   parameter schema (`src/shared/rpc-contract`), returning and recording `invalid_argument` for invalid requests; tests verify none occur. And against a real Orca
   that is not the user's: the `orcaiso` tests start a headless Orca server with a temporary HOME, profile and port and drive start, send, keys, close, split,
   close tab, rename, worktree create / remove and a folder project's worktree made with Git (#13363) through the host
-  (and, given a Claude Code binary, the box probe and the send check that uses it), refusing any profile but the temporary one (`node/hostorca_iso_test.go`,
-  [testing.md](../operations/testing.md), "Isolated Orca runtime (#17058)").
+  (and, given a Claude Code binary, the box probe and the send check that uses it), and real bots, chat queues, rewind
+  with files and inline visuals through the bridge (`node/hostorca_iso_test.go`,
+  `node/agentexec/termhost/orcahost/*_iso_test.go`, [testing.md](../operations/testing.md), "Isolated Orca runtime (#17058)"),
+  refusing any profile but the temporary one.
   node's test package points `ORCA_USER_DATA_PATH` at a nonexistent directory, preventing every test from touching real Orca.
 
 ## Structured sessions (#2072)
@@ -217,8 +220,8 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - A workspace (`SpaceName`: the terminals' spaces, `panes.list`, the chats' rows and the closed chats) is called by its branch when it is a Git worktree, as before; the workspace catalog
     shows the title it has in Orca. A **folder workspace** (`worktree.ps` `workspaceKind: folder-workspace`) has the name it has in Orca (`displayName`) in all of them: a bot's home folder
     is `bot-2` when the bot's name has no Latin letters, while its workspace has the bot's name. When a read of `worktree.ps` fails, or Orca is not running, the workspace keeps the name it
-    had. A start still finds a folder's workspace by the folder, never by such a name. Pins, mutes and to-do links of a workspace are kept by its name, as everywhere, so one made while a
-    folder workspace was listed under its folder's name has to be made again.
+    had. A start still finds a folder's workspace by the folder, never by such a name. Pins, mutes and to-do links of a workspace are kept by its name, as everywhere; when a
+    workspace gets another name at its computer, the hub carries them over automatically unless the new name is shared with another workspace (#41280).
   - A chat (`ChatTitle`) has its own title, with one exception. Orca calls every bot's Home Chat "Home" (in whatever language it runs) and names every chat of a bot after the bot in
     `worktree.ps`, so neither tells several bots, or one bot's chats, apart (#38557). A bot's **open Home Chat is therefore listed under the bot's name**, and no other chat of the bot is: its
     side chats and runs have their own titles, an earlier Home Chat is "Home" again once the bot has another one, and a chat Orca has no title for is called by its agent, as on its tab.
@@ -267,7 +270,7 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - The queue's methods are there with `agent-session.queued-messages.v2`, moving one with `agent-session.queued-message-reorder.v1`; `steering` is named since 1.4.290. On an Orca
     without them messages wait as before, unlisted, and the rows take the actions away (`capabilities.queue_edit`, `queue_send_now`: false). So does a closed chat's row; its
     waiting messages are listed again once a message opens the chat.
-- **Controls** (#17046, `orcabridge_controls.go`; the bridge declares `caps.modes`, `model`, `rename`, `rewind` and `seen`):
+- **Controls** (#17046, `orcahost/bridge_controls.go`; the bridge declares `caps.modes`, `model`, `rename`, `rewind` and `seen`):
   - Permission mode, effort and model are `agentSession.setOption`, in that order: model, then the effort chosen with it, then the mode. Persona's `default` /
     `acceptEdits` / `auto` / `bypassPermissions` are Orca's `ask` / `accept-edits` / `auto` / `full-access`. **Plan** is not a permission mode in Orca but its
     interaction mode (`setOption interactionMode plan`, Orca 1.4.277): a row in it reads `permission_mode: plan`, and any other mode picked on it sets
@@ -308,7 +311,7 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
     The separate `agentSession.acknowledgeAttention` (`agent-session.attention-ack.v1`) acknowledges notifications
     through the observed journal cursor. Older pairs without a turn reference retain only that notification call.
   - A closed chat (above) takes none of these until a message opens it again.
-- **Starting a chat** (#17047, `orcabridge_start.go`; `caps.start`):
+- **Starting a chat** (#17047, `orcahost/bridge_start.go`; `caps.start`):
   - Launchers: one per provider Orca runs as a chat (its structured agents; on Orca 1.4.277 the ones `agentSession.agents` names) and found installed
     (`preflight.installedAgents`; both read at most once a minute), on an Orca whose `agent.launch` takes the chat surface (`agent.launch.surface.v1`):
     `orca-<provider>` (`orca-claude`, `orca-codex`…), display name "Orca chat · <provider>", pushed with `runtime.launchers` as they change. A provider

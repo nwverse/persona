@@ -784,7 +784,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 
 func (n *Node) agyPlanModeAllowed(id, mode string) bool {
 	isGuest, _, _, _, _ := n.guestSessionInfo(id, "")
-	return nodekit.AgyPlanModeAllowed(id, mode, permissionModes, isGuest, n.state != nil && n.assistantOrigin(id) == originInbox)
+	return nodekit.AgyPlanModeAllowed(id, mode, proto.PermissionModes, isGuest, n.state != nil && n.assistantOrigin(id) == originInbox)
 }
 
 func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendingPlanMode, applied string) bool {
