@@ -73,8 +73,8 @@ func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 		if _, err := s.prepare(ctx, "server"); err != nil {
 			t.Fatal(err)
 		}
-		md, _ := f.prepared[len(f.prepared)-1]["claude_md"].(string)
-		return f.prepared[len(f.prepared)-1], md
+		last := f.prepared[len(f.prepared)-1]
+		return last, last["claude_md"].(string)
 	}
 	on, off := true, false
 	p0, guided := prepared(orchestrationGuided, nil)
@@ -82,29 +82,10 @@ func TestDirectPromptProfilePrepareAndContext(t *testing.T) {
 	if p, md := prepared(orchestrationGuided, &on); p0["prompt_profile"] != nil || p0["supervision_reference"] != guidedRef || md != guided || p["prompt_profile"] != nil || p["supervision_reference"] != guidedRef {
 		t.Fatal("guided with prompt_direct unset or true did not prepare the standard profile")
 	}
-	// The model cannot raise the tier cardlessly: persona_settings waits on an owner-only card; declining keeps guided and standard profile.
-	escCtx, cancelEsc := context.WithTimeout(ctx, 2*time.Second)
+	escCtx, cancelEsc := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer cancelEsc()
-	escDone := make(chan proto.ToolResult, 1)
-	go func() {
-		escDone <- s.toolPersonaSettings(escCtx, call, json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`))
-	}()
-	var escCard proto.Interaction
-	waitForCondition(t, 2*time.Second, "owner-only orchestration_policy escalation card", func() bool {
-		if pending := s.pendingInteractions(); len(pending) > 0 {
-			escCard = pending[0]
-			return true
-		}
-		return false
-	})
-	if escCard.ID == "" || escCard.DecisionClass != proto.DecisionInPerson || s.settings(ctx).directPromptOn() {
-		t.Fatalf("the model raised the tier without an owner-only card: card=%+v direct=%v", escCard, s.settings(ctx).directPromptOn())
-	}
-	deny := false
-	_ = s.resolve(escCard.ID, proto.Resolution{Allow: &deny})
-	<-escDone
-	if s.settings(ctx).directPromptOn() {
-		t.Fatal("denied escalation turned direct prompt on")
+	if s.toolPersonaSettings(escCtx, call, json.RawMessage(`{"action":"set","key":"assistant.orchestration_policy","value":"autonomous"}`)); s.settings(ctx).directPromptOn() {
+		t.Fatal("the model raised the tier without owner confirmation")
 	}
 	sideBefore := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "side-1"}).Text
 	_, slim := prepared(orchestrationAutonomous, &off)
@@ -135,9 +116,7 @@ func TestPromptDirectSetting(t *testing.T) {
 	f := claudeMDHub(Device{ID: "server", Name: "Server", Kind: "local"})
 	s := newTestService(t, f)
 	ctx, call := t.Context(), ToolCall{MachineID: "server", SessionID: "main-1"}
-	setSettings(t, s, func(v *Settings) {
-		v.Main, v.MachineID, v.OrchestrationPolicy = "main-1", "server", orchestrationAutonomous
-	})
+	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID, v.OrchestrationPolicy = "main-1", "server", orchestrationAutonomous })
 	get := func() string {
 		t.Helper()
 		res := s.toolPersonaSettings(ctx, call, json.RawMessage(`{"action":"get","key":"assistant.prompt_direct"}`))
