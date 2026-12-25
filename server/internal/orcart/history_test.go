@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/journalwire"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
 
@@ -112,7 +113,7 @@ func TestJournalNamesAReset(t *testing.T) {
 		want      orcart.JournalReset
 	}{
 		{"after", at("ep-1", 1), "cursor_compacted"}, {"after", at("ep-1", 4), "cursor_ahead"}, {"before", at("ep-1", 4), "cursor_ahead"},
-		{"after", at("ep-0", 1), orcart.ResetEpochChanged}, {"before", at("ep-0", 1), orcart.ResetEpochChanged},
+		{"after", at("ep-0", 1), journalwire.ResetEpochChanged}, {"before", at("ep-0", 1), journalwire.ResetEpochChanged},
 	} {
 		if _, err := c.Journal(context.Background(), chat, c2.direction, c2.cursor, 200); !errors.Is(err, c2.want) {
 			t.Errorf("%s %+v: %v, want %s", c2.direction, *c2.cursor, err, c2.want)

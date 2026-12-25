@@ -15,11 +15,13 @@ type HistoryCursor struct {
 	Sequence int64  `json:"sequence"`
 }
 
-// The journal's rows (journalwire): messages, tool calls, file changes and Orca's own notes.
+// The journal's rows (journalwire): messages, tool calls, file changes and Orca's own notes; and why it cannot go on
+// from a cursor.
 type (
 	JournalItem  = journalwire.JournalItem
 	JournalBody  = journalwire.JournalBody
 	JournalBlock = journalwire.JournalBlock
+	JournalReset = journalwire.JournalReset
 )
 
 // HistoryPage is agentSession.history's journal page, with the older-page cursor encoded for Persona's HTTP API.
@@ -85,17 +87,6 @@ func historyErr(r *historyRefusal) error {
 	}
 	return fmt.Errorf("orca history: unavailable")
 }
-
-// JournalReset is why Orca could not go on from a page's cursor, in its own word. ResetEpochChanged: the chat was
-// rewound or cleared, and no place of its old journal counts any more. Every other one says that the journal does not
-// know that place: past its end (cursor_ahead), or, for an "after" page, older than the events it keeps, a day's and at
-// most 4,096 (cursor_compacted, journal_gap, schema_unreadable). The rows themselves are all still there.
-type JournalReset string
-
-// ResetEpochChanged is the reset of a cursor from another epoch.
-const ResetEpochChanged JournalReset = "epoch_changed"
-
-func (r JournalReset) Error() string { return "orca history: " + string(r) }
 
 // Journal reads one page of agentSession.history: direction "tail" (the newest limit items, no cursor), "before" (the
 // items before cursor) or "after" (the items written or revised after cursor, a catch-up; each as it is now, in its

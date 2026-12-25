@@ -198,10 +198,10 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   (`method_not_found`) adds none. Checked on Orca 1.4.277.
 - **Content**: a Claude chat's is its Claude transcript (`transcript`, `providerSession.id` from `agentSession.history`), read by the node as usual. A Codex chat is its Codex thread
   (`codex_thread`, the same field), so the node does not list the thread a second time from Codex's history; its content, like every other provider's chat's and a Claude chat's
-  before its transcript is written, is Orca's own journal (`agentSession.history`, `orcabridge_items.go`): an item's `seq` is its journal sequence, a message's blocks its items
-  `<seq>#<index>` (the user's and the agent's words, reasoning as thinking, tool calls and their results, Orca's warnings and errors as notices; turns, prompts and Orca's
-  bookkeeping left out), `history` the journal's epoch (`orca:<epoch>`, which a rewind changes), `before_seq` / `after_seq` page with Orca's own `before` / `after` cursors.
+  before its transcript is written, is Orca's own journal ("What a journal's rows become" below).
   A provider the apps do not know is named in `agent_label` (Antigravity, Gemini, OpenCode…). Rows carry `host: "orca"`, so the apps ask the Orca engine about their worktree.
+- **Context use** (#41189): `context_tokens` and `context_window` are `contextUsage.current` of `agentSession.options`: the agent's own report (Claude Code, Codex), else the input
+  tokens of its last request (Antigravity, Grok), else a share of the window. A row that names a transcript leaves both out: they come from the transcript.
 - **Session IDs**:
   - A Claude chat whose Claude session the bridge knows when it first lists it: that Claude session id, the id the same conversation has in a terminal or "Not running"
     (as before this version, so every link, pin and read state stays).
@@ -297,17 +297,53 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
 - **Live checks** (2026-11-05, Orca 1.4.246, newly created test sessions closed afterward): `setOption`, `send` (same operation ID resend does not send twice),
   Bash approval card content and deny (file not created), answering an already answered approval, `cancel` (working → stopped), and `close` all matched the behavior above.
 
+### What a journal's rows become (#41189)
+
+`agentSession.history` gives a chat's journal in pages of at most 200 rows (`orcart/history.go`, the rows in `orcart/journalwire`). The bridge makes Persona's items of them in
+`server/internal/node/agentexec/termhost/orcahost`. The shapes were read from live chats of 1.4.322 and are the same in the bundles since 1.4.277. A field whose shape is new reads as empty.
+
+- **Pages** (`bridge_items.go`). A row's `sequence` is the journal event that first wrote it. Writing the row again (a call that ends, a reply that grows) is a later event and does not
+  move it. So an item is `<seq>#<index>` in its row's place, a call `n` and its result `n+1`, and `history` is the journal's epoch (`orca:<epoch>`), which a rewind or a cleared context changes.
+  - Back: `turns` goes back to whole questions, at most 2,000 rows; `limit` counts items. A page never starts inside a row, nor between a change and the call that made it.
+  - `after_seq` is Orca's `after` page: every row an event touched since, once and as it is now, rows from before `after_seq` among them. The apps replace items by id, so a running call
+    becomes the same call with its result. About 500 new items at a time (`more_after`). The page says `committed_to_seq` equal to `to_seq`: the hub then asks the bridge for every catch-up,
+    since its own copy of a chat's end is cut by the items' places and would leave out a row written again.
+  - Orca keeps events for a day, and at most 4,096. A cursor older than that is refused (`reset`), and the bridge reads the rows first written since instead, with the 100 rows before them.
+    Orca reads rows only backwards from a place, so the bridge steps forward by asking for the rows before a place a step ahead. It takes no cursor past the journal's last event either:
+    the newest rows are only in a `tail` page.
+  - `from_seq` with `through_seq` is a stretch (a fold opened), about 1,000 items at a time (`more`). `session.item` is an item whole: Orca cuts an output or a change at 16 KiB on a page
+    and has the row whole in `agentSession.item` (1.4.272 and later).
+- **Tools** (`journal_tools.go`). A `tool-call` row is the call and, once it ended, its result: failed when Orca says so or the exit code is not 0, interrupted when its turn was stopped, and with the
+  whole size where Orca cut the output. `chatTools` is the one table of each provider's tools that are something the apps draw (`Bash`, `Read`, `Edit`, `Write`, `Grep`, `WebSearch`, `TodoWrite`…),
+  with their input under the keys the cards read; any other name and input stay as they are. Codex's commands lose the login shell around them. Codex's plan (a status row with Codex's own event) is
+  a `TodoWrite`.
+- **File changes** (`journal_edits.go`). A `diff` row is drawn once. An agent that speaks ACP edits with a call, and the row's id ends in `diff:["<call id>","<path>"]` (percent-encoded once
+  for each id it is inside): the change goes on that call's result as its patch. When the call's input does not show what it changed, the call is drawn as an `Edit` with the change.
+  A command's change stays an edit beside the command. Codex's changes name no call: each file is an `Edit` of its own, as its rollout reads.
+- **Background work.** A `background-task` or `subagent` block of a system message is a task note, as in a Claude Code transcript, once the work ended. While it runs it makes no item, and
+  Orca leaves it `working` for good when the chat closed under it. A command's note holds what the command printed (Antigravity's call had returned before that).
+- **Orca's notes** (`journal_notes.go`). A person sees one-line notices for a bot's item that was made or changed status, a scheduled task saved, a run's result (opening to the whole of it) or a
+  run that could not start, memory updated, another agent or model, a request sent, work handed to an agent, a compaction, an interruption, and a part of the chat Orca cannot show. The node writes them
+  from the `node-orca` catalog in Chinese and the hub words them in the reader's language (`hub/transcripttext`). Warnings and errors stay in Orca's words. Everything else is bookkeeping
+  and makes no item: turns, what Orca told a bot, a tidy-up, an offer to connect an app, an item's comments and links.
+- **Who wrote a user row** (`journal_writers.go`). Orca marks a row nobody typed: `origin` and `automationRun` (a scheduled task: `source` with its name), `from` (another agent: `from` with its
+  name), `asker` (someone in a chat app). Only an unmarked row and the owner's own words from a chat app are the owner's. A mark nobody knows is not the owner's either, because words taken for the owner's
+  can settle a decision. A compaction Orca ran on its own is not a message.
+- A row with `agentId` is a subagent's own and is left out. Pictures (`image-ref`) are not shown yet.
+- The fake runtime answers from `orcarttest.Journal`, which keeps these rules. Tool calls as blocks of a message, an older form, are still read; Codex's `request_user_input_async` is one, and is left out because
+  the text beside it says the question.
+
 ## Registered bot endpoints (#12610)
 
 The bot list shows only explicit manager-owned registrations in **Agents → Bots**. It does not infer bots from structured sessions, create a second transcript store, or add a `/api/v1/bots` chat API. Registration is a `bots.endpoints` entry in the manager's 0600 `manager.json` (`docs/operations/config.md`, "manager.json"); there is deliberately no browser link/add form in this phase. A registration has a stable public endpoint ID and title plus an exact machine and Orca session binding. Its public session ID is `bot_<endpoint id>:endpoint`, never Orca's structured-session identity.
 
 Each registration is an independent `agents.Source`. The manager resolves the bound computer and uses `Machine.call`; the node alone calls Orca through `orcart.Client`. The internal `agentbot.describe`, `agentbot.history` and `agentbot.send` RPCs require an exact, unambiguous local structured-session binding. Missing, stale or duplicate bindings fail closed rather than falling back to a default bot or another session. Existing `/api/v1/agents...` routes, `agents.read` / `agents.control`, full / answer device rules, outbox, invalidation and polling are unchanged.
 
-History comes from `agentSession.history`: stable `itemId`, `sequence`, `observedAt` and message `role` / `blocks`, with `page.window.nextCursor {epoch, sequence}` encoded as the existing API's opaque older-page cursor. `rankTimeMs` is the bound row's update time or the newest history message, whichever is later. Assistant replies are read from this history, never synthesized from a send receipt; acceptance does not mean completion. Text and known tool blocks are projected without forwarding unknown raw block payloads.
+History comes from `agentSession.history`: stable `itemId`, `sequence`, `observedAt` and message `role` / `blocks`, with `page.window.nextCursor {epoch, sequence}` encoded as the existing API's opaque older-page cursor. `rankTimeMs` is the bound row's update time or the newest history message, whichever is later. Assistant replies are read from this history, never synthesized from a send receipt; acceptance does not mean completion. A page has the owner's and the bot's words, and each step of the bot's work as one `tool-call` block (`name` as the apps know the tool, `status`, `summary`) the apps keep closed (#41189). Thinking, Orca's own notes, a subagent's rows and what a schedule or another agent wrote to the bot stay in the chat itself. A page that would hold steps only goes on to older rows, at most five reads.
 
 For writes, the manager persists only idempotency metadata (endpoint binding, SHA-256 of the exact text, operation ID and creation time), not message text or a transcript. It does so before calling the node, and passes that operation ID as Orca's `clientOperationId`; `agentSession.send` computes the exact payload fingerprint. The same client ID and payload therefore replay after a manager/node restart, while a changed payload or binding conflicts before another write. `retryUnknown` is never set and unknown outcomes never auto-repost. A retry is always the user's explicit retry with the same client ID. The book keeps the newest 2,000 operations (four times the outbox's 500), so a client ID outlives its outbox row; only a retry after that many newer sends would get a fresh operation ID.
 
-Registering an endpoint makes it reachable by everything that already holds personal-Agent access: full devices, and extensions granted `agents.read` (history, including tool inputs and results) or `agents.control` (sending). An Orca session is usually a coding agent with tools on that computer, so register only a session you would let those extensions instruct.
+Registering an endpoint makes it reachable by everything that already holds personal-Agent access: full devices, and extensions granted `agents.read` (history, including what each tool call was about) or `agents.control` (sending). An Orca session is usually a coding agent with tools on that computer, so register only a session you would let those extensions instruct.
 
 ## Bots found on a computer (#16891)
 

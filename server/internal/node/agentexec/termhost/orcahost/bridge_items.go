@@ -67,7 +67,7 @@ type itemsPage struct {
 // a stretch of it (a fold opened).
 func (b *Bridge) items(ctx context.Context, orca string, p orcaItemsParams) (any, error) {
 	page, err := (&chatJournal{c: b.c, orca: orca}).page(ctx, p)
-	if errors.Is(err, orcart.ResetEpochChanged) { // the chat was rewound between two reads of it
+	if errors.Is(err, journalwire.ResetEpochChanged) { // the chat was rewound between two reads of it
 		page, err = (&chatJournal{c: b.c, orca: orca}).page(ctx, p)
 	}
 	if err != nil {
@@ -308,7 +308,7 @@ func (j *chatJournal) touched(ctx context.Context, after int64) (rows []orcart.J
 // lostPlace: Orca no longer knows what happened since an event; the rows it still has.
 func lostPlace(err error) bool {
 	var reset orcart.JournalReset
-	return errors.As(err, &reset) && reset != orcart.ResetEpochChanged
+	return errors.As(err, &reset) && reset != journalwire.ResetEpochChanged
 }
 
 // writtenSince is touched for an event Orca has forgotten: the rows first written after it, with the ones before it that
