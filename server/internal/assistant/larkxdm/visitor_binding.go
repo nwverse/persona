@@ -48,7 +48,7 @@ func (s *Service) beginBinding(ctx context.Context, p map[string]any, agentStart
 	if b.readOwners(s.host) != nil || b.load(ctx, s.host) != nil {
 		return ErrOwnershipUnavailable
 	}
-	if b.book[start.given] != "" && b.unsent[start.given] != start.root || b.ownerStartingOn(start.machine) {
+	if b.book[start.given] != "" || b.ownerStartingOn(start.machine) {
 		return unconfirmed("another start is using this session or has not answered yet")
 	}
 	if err := b.keep(ctx, s.host, start.root, start.given); err != nil {

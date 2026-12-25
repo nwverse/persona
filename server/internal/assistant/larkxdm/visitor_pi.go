@@ -27,7 +27,7 @@ func piLauncher(p map[string]any) bool {
 func (b *visitorStarts) reservePi(ctx context.Context, h Host, root, id string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.load(ctx, h) != nil || b.readOwners(h) != nil || b.book[id] != "" && b.unsent[id] != root ||
+	if b.load(ctx, h) != nil || b.readOwners(h) != nil || b.book[id] != "" ||
 		time.Since(b.Given[id]) <= givenFor || time.Since(b.Stopped[id]) <= givenFor {
 		return ErrOwnershipUnavailable
 	}

@@ -745,10 +745,9 @@ func TestVisitorRefusesDisallowedOperationsAndLogsUnisolatedRuntimes(t *testing.
 	}
 }
 
-// Verifies that a companion runtime WITHOUT caps.guest_isolation is NOT refused for visitor sessions:
-// it starts the visitor session anyway, persists visitor=true, logs one clear line naming the session
-// and runtime ("visitor session runs without isolation: runtime pac has none"), and still hides & refuses
-// memory_read / memory_write MCP tools for visitor sessions while keeping owner parity.
+// A visitor's start that does not name a companion runtime without caps.guest_isolation is refused, and the companion is not
+// asked. For a visitor's session that is there, memory_read / memory_write MCP tools stay hidden and refused, while the
+// owner's sessions keep theirs.
 func TestVisitorUnisolatedCompanionRefusesStartsAndBlocksMemoryTools(t *testing.T) {
 	const (
 		visSess   = "pac-vis-1"
