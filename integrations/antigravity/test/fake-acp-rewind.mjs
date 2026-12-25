@@ -391,6 +391,7 @@ input.on('line', (line) => {
         let index = readFileSync(transcript, 'utf8').trim().split('\n').length
         const now = new Date().toISOString()
         for (const step of [
+          ...plan.wakeCheckpoint ? [{ type: 'CHECKPOINT', content: 'Compacted.' }] : [],
           ...plan.wakeNotice ? [{ type: 'SYSTEM_MESSAGE', content: plan.wakeNotice }] : [],
           { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'run_command', args: { CommandLine: 'echo wake' } }] },
           { type: 'GENERIC', content: 'done', status: 'DONE' },
@@ -399,8 +400,11 @@ input.on('line', (line) => {
           appendFileSync(transcript, JSON.stringify({ ...step, step_index: index++, status: 'DONE', created_at: now }) + '\n')
         }
       }
+      let wakes = 0
+      const base = plan
       const waitWake = () => {
         if (existsSync(`${directory}/${plan.wakeOnFile}`)) {
+          plan = { ...base, ...base.wakes?.[wakes++] }
           // Antigravity can write steps of a wake before the runtime hears of it.
           const early = plan.wakeStepsFirst || 0
           if (early) appendWakeExport(plan.wakeReply, 0, early)
@@ -428,7 +432,7 @@ input.on('line', (line) => {
           if (plan.wakeReply) update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.wakeReply } })
           if (plan.wakeExport) appendWakeExport(plan.wakeReply, early)
           rmSync(`${directory}/${plan.wakeOnFile}`)
-          if (plan.wakeAgain) setTimeout(waitWake, 20)
+          if (wakes < (base.wakes?.length || 0)) setTimeout(waitWake, 20)
           return
         }
         setTimeout(waitWake, 20)

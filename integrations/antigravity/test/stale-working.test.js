@@ -867,7 +867,7 @@ test('a second wake ends with its reply too when its steps were written before i
   const fx = await setupSession(t, {
     triggerStale: 'none',
     summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
-    promptPlan: [{ ...wakePromptPlan[0], wakeReply: 'The build passed.', wakeExport: true, wakeStepsFirst: 4, wakeNotice: NOTICE, wakeAgain: true }],
+    promptPlan: [{ ...wakePromptPlan[0], wakeReply: 'The build passed.', wakeExport: true, wakeStepsFirst: 4, wakeNotice: NOTICE, wakes: [{}, {}] }],
     runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
   })
   await startAutonomousWake(fx)
@@ -881,6 +881,54 @@ test('a second wake ends with its reply too when its steps were written before i
   }
   const { items } = await fx.node.peer.call('session.items', { session_id: SESSION, limit: 50 })
   assert.equal(items.filter((item) => item.text === 'The build passed.').length, 2, 'each reply is there once')
+})
+
+test('a wake after one that never replied keeps the steps of that one and goes on working', async (t) => {
+  const idle = 700
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{ ...wakePromptPlan[0], wakeNotice: NOTICE, wakes: [
+      { wakeReply: 'The build passed.', wakeExport: true, wakeStepsFirst: 4 },
+      { wakeStepsFirst: 3 }, // the notice, a command and its output, and then nothing: the idle limit ends it
+      { wakeStepsFirst: 0 },
+    ] }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: idle },
+  })
+  const commands = async () => (await fx.node.peer.call('session.items', { session_id: SESSION, limit: 50 }))
+    .items.filter((item) => item.kind === 'tool_use' && item.tool_input?.command === 'echo wake').length
+  const wake = async () => {
+    writeFileSync(join(fx.home, 'trigger-wake'), '')
+    await until('the next wake works', () => !fx.runtime.idle() && fx.row()?.status === 'working', SLOW)
+  }
+  const ended = (what) => until(what, () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+  await startAutonomousWake(fx)
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 10)
+  await ended('the first wake ended')
+  await wake()
+  await ended('the second wake ran into its idle limit')
+  assert.equal(await commands(), 2, 'one command from each wake')
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 14)
+  await wake()
+  assert.ok(await commands() >= 2, 'the second wake is still there')
+  await new Promise((done) => setTimeout(done, idle / 2))
+  assert.equal(fx.row()?.status, 'working', 'and its steps do not end the third')
+  assert.ok(await commands() >= 2)
+})
+
+test('a checkpoint written with the notice before a wake stays in the history while the wake runs', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{ ...wakePromptPlan[0], wakeReply: 'The build passed.', wakeExport: true, wakeStepsFirst: 2, wakeCheckpoint: true, wakeNotice: NOTICE }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  await startAutonomousWake(fx)
+  const checkpoints = async () => (await fx.node.peer.call('session.items', { session_id: SESSION, limit: 50 })).items.filter((item) => item.kind === 'notice' && item.text === '上下文已压缩').length
+  assert.equal(await checkpoints(), 1, 'it shows while the wake runs')
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 11)
+  await until('the wake ended', () => fx.runtime.idle() && fx.row()?.status === 'done', 5_000)
+  assert.equal(await checkpoints(), 1)
 })
 
 test('stopping an autonomous wake clears the owner marker', async (t) => {
