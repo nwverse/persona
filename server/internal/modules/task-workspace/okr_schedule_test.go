@@ -30,11 +30,13 @@ type fakeSchedulePort struct {
 	runUnknown   bool
 	busy         bool
 	runCalls     []fakeManualRun
+	eventCalls   []fakeEventRun
+	inspects     int
 	authorizeErr error
 
 	// holdAfterDispatch is closed once the consumer has accepted admission;
-	// RunOwnedManual blocks until releaseArtifact is closed, letting tests
-	// observe the durable execution state without sleeping.
+	// RunOwnedManual/RunOwnedEvent block until releaseArtifact is closed,
+	// letting tests observe the durable execution state without sleeping.
 	holdAfterDispatch chan struct{}
 	releaseArtifact   chan struct{}
 }
@@ -42,6 +44,13 @@ type fakeSchedulePort struct {
 type fakeManualRun struct {
 	key       string
 	requestID string
+	runID     string
+}
+
+type fakeEventRun struct {
+	key       string
+	eventKey  string
+	eventName string
 	runID     string
 }
 
@@ -77,6 +86,7 @@ func (p *fakeSchedulePort) EnsureTask(_ context.Context, spec modapi.OwnedTaskSp
 }
 
 func (p *fakeSchedulePort) Inspect(_ context.Context, key string) (modapi.OwnedSchedule, error) {
+	p.inspects++
 	cur, ok := p.tasks[key]
 	if !ok {
 		return modapi.OwnedSchedule{}, modapi.ErrScheduleNotEligible
@@ -136,40 +146,65 @@ func (p *fakeSchedulePort) RunOwnedManual(ctx context.Context, key, requestID st
 	}
 	runID := "run-" + requestID
 	p.runCalls = append(p.runCalls, fakeManualRun{key: key, requestID: requestID, runID: runID})
-	consumer, ok := p.consumers[okrCollectionSlot]
-	if !ok {
-		return modapi.OwnedManualRun{}, modapi.ErrScheduleUnavailable
-	}
 	occurrence := modapi.ScheduleOccurrence{
 		OwnerKey:  key,
 		TaskID:    modapi.OwnedScheduleID(p.tasks[key].TaskID),
 		RunID:     modapi.ScheduleRunID(runID),
 		RequestID: modapi.ManualRequestID(requestID),
 	}
-	if err := consumer.DispatchSchedule(ctx, occurrence); err != nil {
+	if err := p.executeOccurrence(ctx, occurrence); err != nil {
 		return modapi.OwnedManualRun{RunID: occurrence.RunID}, err
+	}
+	return modapi.OwnedManualRun{RunID: occurrence.RunID, Unknown: p.runUnknown}, nil
+}
+
+func (p *fakeSchedulePort) RunOwnedEvent(ctx context.Context, key, eventKey, eventName string, _ time.Time) (modapi.OwnedEventRun, error) {
+	if p.busy {
+		return modapi.OwnedEventRun{RunID: modapi.ScheduleRunID("run-busy")}, modapi.ErrOwnedRunBusy
+	}
+	runID := "run-" + eventKey
+	p.eventCalls = append(p.eventCalls, fakeEventRun{key: key, eventKey: eventKey, eventName: eventName, runID: runID})
+	occurrence := modapi.ScheduleOccurrence{
+		OwnerKey: key,
+		TaskID:   modapi.OwnedScheduleID(p.tasks[key].TaskID),
+		RunID:    modapi.ScheduleRunID(runID),
+		EventKey: eventKey,
+	}
+	if err := p.executeOccurrence(ctx, occurrence); err != nil {
+		return modapi.OwnedEventRun{RunID: occurrence.RunID}, err
+	}
+	return modapi.OwnedEventRun{RunID: occurrence.RunID, Unknown: p.runUnknown}, nil
+}
+
+func (p *fakeSchedulePort) executeOccurrence(ctx context.Context, occurrence modapi.ScheduleOccurrence) error {
+	consumer, ok := p.consumers[okrCollectionSlot]
+	if !ok {
+		return modapi.ErrScheduleUnavailable
+	}
+	if err := consumer.DispatchSchedule(ctx, occurrence); err != nil {
+		return err
 	}
 	if p.holdAfterDispatch != nil {
 		close(p.holdAfterDispatch)
 		select {
 		case <-p.releaseArtifact:
 		case <-ctx.Done():
-			return modapi.OwnedManualRun{RunID: occurrence.RunID}, ctx.Err()
+			return ctx.Err()
 		}
 	}
 	if p.runErr != nil {
-		return modapi.OwnedManualRun{RunID: occurrence.RunID, Unknown: p.runUnknown}, p.runErr
+		return p.runErr
 	}
 	if p.runPayload != nil {
 		artifact, ok := consumer.(modapi.ScheduleArtifactConsumer)
 		if !ok {
-			return modapi.OwnedManualRun{}, modapi.ErrScheduleUnavailable
+			return modapi.ErrScheduleUnavailable
 		}
 		if err := artifact.DispatchArtifact(ctx, occurrence, p.runPayload); err != nil {
-			return modapi.OwnedManualRun{RunID: occurrence.RunID}, err
+			return err
 		}
 	}
-	return modapi.OwnedManualRun{RunID: occurrence.RunID}, nil
+	return nil
 }
 
 type reconcileDirectionLister struct {

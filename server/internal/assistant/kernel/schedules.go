@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -77,4 +78,11 @@ func (p scopedSchedulePort) RunOwnedManual(ctx context.Context, ownerKey, reques
 		return modapi.OwnedManualRun{}, modapi.ErrScheduleUnavailable
 	}
 	return p.backend.RunOwnedManual(ctx, p.moduleID, ownerKey, requestID)
+}
+
+func (p scopedSchedulePort) RunOwnedEvent(ctx context.Context, ownerKey, eventKey, eventName string, mergedAt time.Time) (modapi.OwnedEventRun, error) {
+	if p.backend == nil {
+		return modapi.OwnedEventRun{}, modapi.ErrScheduleUnavailable
+	}
+	return p.backend.RunOwnedEvent(ctx, p.moduleID, ownerKey, eventKey, eventName, mergedAt)
 }

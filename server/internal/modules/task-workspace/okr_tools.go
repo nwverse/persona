@@ -9,8 +9,10 @@ import (
 )
 
 // authorizeLeadCall verifies the tool call is the live lead seat of direction and pins the
-// authoritative tenure for a lead-class write. A request tenure that differs from the seat's current
-// tenure is rejected, so a former session or stale body cannot operate on an old term.
+// authoritative tenure for a lead-class write. A request tenure that names a different, non-legacy
+// tenure is rejected, so a former session or stale body cannot operate on an old term. The returned
+// tenure is the same storage scope the HTTP and read paths resolve (including the unbound legacy
+// "current" scope), so MCP and the web UI never split one direction across two tenure records.
 func (s *okrStore) authorizeLeadCall(ctx context.Context, call modapi.ToolCall, direction string, requestedTenure okrwire.TenureID) (okrwire.TenureID, error) {
 	if direction == "" {
 		return "", okrInvalidf("direction id is required")
@@ -18,14 +20,21 @@ func (s *okrStore) authorizeLeadCall(ctx context.Context, call modapi.ToolCall, 
 	if s.lead == nil {
 		return "", fmt.Errorf("%w: no authoritative direction seat is available", errOKRForbidden)
 	}
-	tenure, err := s.lead.AuthorizeDirectionLead(ctx, call, modapi.WorkspaceDirectionID(direction))
+	managerTenure, err := s.lead.AuthorizeDirectionLead(ctx, call, modapi.WorkspaceDirectionID(direction))
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errOKRForbidden, err)
 	}
-	if requestedTenure != "" && string(requestedTenure) != string(tenure) {
+	requested := string(requestedTenure)
+	if requested != "" && requested != okrInitialTenure && requested != string(managerTenure) {
 		return "", fmt.Errorf("%w: requested tenure %q is not the current lead tenure", errOKRForbidden, requestedTenure)
 	}
-	return okrwire.TenureID(tenure), nil
+	// Pass the manager tenure as the live hint; resolveTenure transparently stays on the unbound
+	// legacy scope until the manager tenure owns a binding or protection record.
+	storageTenure, err := s.resolveTenure(ctx, direction, string(managerTenure))
+	if err != nil {
+		return "", err
+	}
+	return okrwire.TenureID(storageTenure), nil
 }
 
 // confirmOwnerWrite runs the manager's owner approval card for a user-approval-class tool write.

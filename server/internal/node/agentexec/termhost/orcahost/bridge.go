@@ -1013,8 +1013,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		}
 		err = b.seen(ctx, orca, p.RuntimeReadTurn)
 	default:
-		// The words stay what they were; the hub words it by its reason (apierr's bridgeReasonKeys, #17057).
-		return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: " + method, Data: json.RawMessage(`{"reason":"orca_unsupported"}`)}
+		return nil, orcaUnsupported(method)
 	}
 	if err != nil {
 		return nil, orcaWriteErr(err)
@@ -1066,6 +1065,12 @@ func orcaChatErr(code, reason string, data *chatErrorData, detail string) *rpc.E
 		args["program"] = data.Program // the provider its words name (orca_chat_runtime_missing), as the hub's do
 	}
 	return &rpc.Error{Code: code, Message: i18n.T(i18n.Default, "rpc-errors."+reason, args), Data: raw}
+}
+
+// orcaUnsupported refuses what Orca, or this Orca, has no method for. The words stay what they were; the hub words it by
+// its reason (apierr's bridgeReasonKeys, #17057).
+func orcaUnsupported(method string) error {
+	return &rpc.Error{Code: "unsupported", Message: "unsupported: " + method, Data: json.RawMessage(`{"reason":"orca_unsupported"}`)}
 }
 
 // orcaWriteErr is a failed write in the user's words: Orca is not running, turned it down (nothing happened), or it is
