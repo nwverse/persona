@@ -71,6 +71,11 @@ func MergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 		if previous.AccountKey != "" && a.AccountKey == "" && !a.SampledAt.After(previous.SampledAt) {
 			continue
 		}
+		// Codex workspace readings omit AccountKey even when they came directly from the app-server.
+		if a.Provider == "codex" && a.ReadingSource == proto.UsageReadingRollout &&
+			previous.Provider == "codex" && previous.ReadingSource == "" && !a.SampledAt.After(previous.SampledAt) {
+			continue
+		}
 		// Only the wrapper's identity cache knows when the account was last confirmed.
 		if strings.HasPrefix(k, AgyUsagePrefix) && IsAgyUsageProvider(a.Provider) && IsAgyUsageProvider(previous.Provider) &&
 			a.Name == "Antigravity" && a.Plan == "" && a.AccountKey == "" {
@@ -102,7 +107,7 @@ func MergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) ma
 // clock used for freshness decisions so callers can inject a controlled time.
 func FormatSnapshot(view map[string]proto.UsageNodeAccount, at, now time.Time) proto.UsageSnapshot {
 	dedupeClaudeUsage(view, now)
-	DedupeAgyUsage(view)
+	dedupeAgyUsage(view)
 	keys := make([]string, 0, len(view))
 	for k := range view {
 		keys = append(keys, k)

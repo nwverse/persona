@@ -70,6 +70,7 @@ func (l *bookBridgeLocal) PicturePreview(img *proto.Image, _ int) (*proto.Image,
 }
 func (l *bookBridgeLocal) RealPath(p string) string { return p }
 func (l *bookBridgeLocal) LauncherModelLimit() int  { return 200 }
+func (l *bookBridgeLocal) Watched(string) bool      { return false }
 func (l *bookBridgeLocal) StartPrefix() string      { return orca.StartPrefix }
 func (l *bookBridgeLocal) StartID(id string) string { return id }
 

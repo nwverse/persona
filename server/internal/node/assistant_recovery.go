@@ -168,7 +168,6 @@ func (n *Node) noteAssistantRecoveryProcess(ctx context.Context, p *assistantPro
 var (
 	assistantModelRouteUnavailable = assistantrecovery.ModelRouteUnavailable
 	assistantRecoverable           = assistantrecovery.Recoverable
-	resolvedAssistantDefault       = assistantrecovery.ResolvedDefault
 	modelRecoveryIsOriginal        = assistantrecovery.IsOriginal
 	modelRecoveryTargetsModel      = assistantrecovery.TargetsModel
 )

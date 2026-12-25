@@ -159,13 +159,12 @@ func (local orcaBridgeLocal) ChatAgent(orca string) string {
 	return "claude"
 }
 
-func (local orcaBridgeLocal) Flush()                               { local.flush(time.Now(), true) }
-func (local orcaBridgeLocal) ForgetChat(orca string)               { local.forget(orca) }
-func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runtime.setOrcaChats(chats) }
-func (local orcaBridgeLocal) PublishBotHomes(homes *orcahost.BotHomes) {
-	local.runtime.setOrcaBotHomes(homes)
-}
+func (local orcaBridgeLocal) Flush()                                  { local.flush(time.Now(), true) }
+func (local orcaBridgeLocal) ForgetChat(orca string)                  { local.forget(orca) }
+func (local orcaBridgeLocal) PublishChats(chats map[string]string)    { local.runtime.setOrcaChats(chats) }
+func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes)    { local.runtime.setOrcaBotHomes(h) }
 func (local orcaBridgeLocal) BotsChanged()                            { local.runtime.tellOrcaBots() }
+func (local orcaBridgeLocal) Watched(id string) bool                  { return local.runtime.reg.isWatched(id) }
 func (orcaBridgeLocal) Preview(text string) string                    { return bridgePreview(text) }
 func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orca.Images(images) }
 func (orcaBridgeLocal) Pictures(paths []string) []proto.Image         { return orca.Pictures(paths) }
