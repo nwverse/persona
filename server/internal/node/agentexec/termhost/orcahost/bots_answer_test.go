@@ -190,23 +190,42 @@ func (h *itemHub) delivered(n int) {
 	}
 }
 
-// The answer goes into the chat the item was raised in as the owner's message, once, and the question is not asked
-// again.
+// The answer goes into the chat the item was raised in as the owner's message, once, with every decision answered, and
+// the question is not asked again.
 func TestOrcaItemAnswerGoesIntoTheChatThatAsked(t *testing.T) {
-	for _, chat := range []string{orcaisotest.BotHome, orcaisotest.BotNewHome} { // its Home Chat, another open chat
-		h := newItemHub(t, func(o *orcaisotest.Bots) { o.Raised = chat })
-		h.run()
-		h.delivered(1)
-		got := h.bots.Took()[0]
-		if got.Chat != chat || got.Text != "Item 1 “Find latency wins”:\nWhich first? → Front end" {
-			t.Fatalf("message %+v, want it in %s", got, chat)
-		}
-		if n := len(h.asked()); n != 1 {
-			t.Fatalf("%d cards, want 1", n)
-		}
-		if bad := h.bots.Fake.Invalid(); len(bad) > 0 {
-			t.Fatalf("Orca's schema refused %v", bad)
-		}
+	const home, other = orcaisotest.BotHome, orcaisotest.BotNewHome
+	for _, tc := range []struct {
+		name, chat string
+		answers    []string // to the card's questions, in order; two of them: the ask has two decisions
+		want       string
+	}{
+		{"one picked", home, []string{"Front end"}, "Which first? → Front end"},
+		{"several picked, in another open chat", other, []string{"Front end, Not now"}, "Which first? → Front end, Not now"},
+		{"own words", home, []string{"The back end, after lunch."}, "Which first? → The back end, after lunch."},
+		{"two decisions", home, []string{"Front end", "No"}, "Which first? → Front end\nShip it today? → No"},
+		{"one of two decisions", home, []string{"", "No"}, "Ship it today? → No"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newItemHub(t, func(o *orcaisotest.Bots) { o.Raised, o.TwoAsks = tc.chat, len(tc.answers) == 2 })
+			h.answer = func(_ int, ix proto.Interaction) proto.Resolution {
+				answers := map[string]string{}
+				for i, q := range ix.Questions {
+					answers[q.Question] = tc.answers[i]
+				}
+				return proto.Resolution{Answers: answers}
+			}
+			h.run()
+			h.delivered(1)
+			if got := h.bots.Took()[0]; got.Chat != tc.chat || got.Text != "Item 1 “Find latency wins”:\n"+tc.want {
+				t.Fatalf("message %+v, want %q in %s", got, tc.want, tc.chat)
+			}
+			if n := len(h.asked()); n != 1 {
+				t.Fatalf("%d cards, want 1", n)
+			}
+			if bad := h.bots.Fake.Invalid(); len(bad) > 0 {
+				t.Fatalf("Orca's schema refused %v", bad)
+			}
+		})
 	}
 }
 
