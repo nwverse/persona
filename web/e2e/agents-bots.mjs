@@ -138,15 +138,18 @@ async function bots(fixture) {
   await side.locator("a", { hasText: "Which page first?" }).waitFor({ state: "detached", timeout: 10_000 });
 
   // the row opens the chat, with the bot's question in it; the sidebar stays where it is, that row lit
-  const scroller = side.locator("[data-sidebar-rows]").first();
-  const top = await scroller.evaluate((el) => el.scrollTop);
+  const scrolled = () => side.locator("a:has([data-bot-line])").first().evaluate((row) => {
+    for (let box = row.parentElement; box; box = box.parentElement) if (/auto|scroll/.test(getComputedStyle(box).overflowY)) return box.scrollTop;
+    throw new Error("the sidebar does not scroll");
+  });
+  const top = await scrolled();
   await side.getByRole("link", { name: /Release bot/ }).first().click();
   await inChat("Release bot");
   await page.getByText("Wait for Monday", { exact: true }).first().waitFor({ timeout: 30_000 });
   await page.waitForTimeout(600);
   if (wide) {
     assert.equal((await readRows(side))["Release bot"].current, "page", "the bot whose chat is open is lit");
-    assert.equal(await scroller.evaluate((el) => el.scrollTop), top, "the sidebar did not jump to the chat's row in the Agents list");
+    assert.equal(await scrolled(), top, "the sidebar did not jump to the chat's row in the Agents list");
   }
   await shot("bots-chat");
   await page.goBack();
@@ -181,15 +184,16 @@ async function bots(fixture) {
     await main.getByRole("link", { name: /Docs helper/ }).click();
     await inChat("Docs helper");
     await botInView("Docs helper");
-    const own = side.locator(`a[href*="${chat("Release bot")}"]:not(:has([data-bot-line]))`).first();
-    await own.scrollIntoViewIfNeeded();
-    await page.waitForTimeout(400);
-    const place = await scroller.evaluate((el) => el.scrollTop);
-    assert.ok(place > 0, "the chat's own row is further down");
-    await own.click();
+    // down to the Agents list by hand: from then on the sidebar follows nothing until another page opens
+    await side.locator("a:has([data-bot-line])").first().hover();
+    await page.mouse.wheel(0, 5_000);
+    await page.waitForTimeout(600);
+    const place = await scrolled();
+    assert.ok(place > top, "the chats' own rows are further down");
+    await side.locator(`a[href*="${chat("Release bot")}"]:not(:has([data-bot-line]))`).first().click();
     await inChat("Release bot");
     await page.waitForTimeout(900);
-    assert.equal(await scroller.evaluate((el) => el.scrollTop), place, "the sidebar stays with the row that was pressed");
+    assert.equal(await scrolled(), place, "the sidebar stays with the row that was pressed");
   }
 
   // an older link to a bot is its chat now, with no step of its own in the history
