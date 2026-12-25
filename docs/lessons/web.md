@@ -28,6 +28,16 @@
   cut to 0 and stays there. Read it in a layout effect's cleanup, which runs before the rows go, and write it back in
   the layout effect of what replaces them (`views/chat/virtual/row-swap.ts`).
 
+## A chat's rows become a window without moving the reader (#41633)
+
+- React takes old rows out before it puts new ones in, and Safari's engine lays the page out in between: the scroll is
+  cut to 0 and stays there. Read it in a layout effect's cleanup, which runs before the rows go, and write it back in
+  the layout effect of what replaces them (`views/chat/virtual/row-swap.ts`).
+- A scroll written to keep a row in place is not the reader's. Whoever writes it also moves the baseline of the anchors,
+  or the next layout takes it for reading on and gives it back.
+- "Did not have to move" and "could not be placed" are different answers. Only the second may fall back to the
+  difference in height.
+
 ## Saving a chat copies what is new (#39469)
 
 - A chat at work is saved for switching back about once a second. The save sent all of it (up to 2,000 items) through

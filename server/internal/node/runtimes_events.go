@@ -627,8 +627,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 		}
 	}
 	rt := h.id()
-	// An id the runtime chose is the same when it asks again: the runtime SDK asks the next node with the same card
-	// after a hub link drop or a node restart (its interactionId helper derives it from the tool call).
+	// An id the runtime chose is the same when it asks again (the runtime SDK's interactionId derives it from the tool call).
 	ownID := ix.ID != "" && runtimeIDRe.MatchString(ix.ID)
 	if !ownID {
 		key := ix.ToolUseID
@@ -678,8 +677,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	ix.LintReport, ix.DraftSHA256 = nil, ""
 	ix.GatedCommand, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.MessagePreview = nil, false, false, nil
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
-	ix.PlanSelfEntered = false
-	ix.ContextView = nil
+	ix.PlanSelfEntered, ix.ContextView = false, nil
 	ix = ix.WithoutQuestionBodies()
 	if isAsstSession {
 		if sessionCwd != "" && execCwd != "" {
@@ -698,17 +696,14 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	inSpace := runtimeInSpace(h, ix) || identity.InSpace(sessionCwd) || identity.InSpace(execCwd) ||
 		(hasRow && (s.Space != "" || identity.InSpace(s.Cwd))) || n.isSpaceSession(assistantSid)
 	ix.AlwaysKeys = n.runtimeAlwaysKeys(h, rt, &ix, assistantSid, inSpace, isAsstSession)
-	ix.CreatedAt = now
-	timeout := nodeclient.HookTimeout
-	if p.TimeoutSeconds > 0 && time.Duration(p.TimeoutSeconds)*time.Second < timeout {
-		timeout = time.Duration(p.TimeoutSeconds) * time.Second
-	}
-	ix.ExpiresAt = now.Add(timeout)
+	ix.ExpiresAt = now.Add(runtimeextras.CardWait(p.TimeoutSeconds, nodeclient.HookTimeout))
 	// Its id is the same when the runtime asks again through the next node: one the runtime chose, or one made from
 	// its tool call. The hub then keeps the card through a hub link drop, and the drop answers node_gone (askOnce), not
 	// a dismiss: a dismiss reached the runtime before it heard the hub was gone (detach), and the Paseo bridge took a
-	// Codex or ACP card, which has no tool call id, for one the user handed back (#8128).
+	// Codex or ACP card, which has no tool call id, for one the user handed back (#8128). Asked again, it also has the
+	// creation time of the first ask, by which the hub knows it for the same card (#41354).
 	ix.Resumable = ownID || ix.ToolUseID != ""
+	ctx = n.runtimes.cards.Ask(ctx, rt, &ix, now, h.peer.Done())
 	if h.agent() == agyAgent && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
 		(ixMeta.EnforceReadonly || n.isDispatchReadonly(ix.SessionID) || (assistantSid != "" && n.isDispatchReadonly(assistantSid))) {
 		return n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, st.Cwd), st.Cwd, n.runtimeSupportsEnforcedReadonly(h))

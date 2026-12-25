@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -118,17 +119,30 @@ func (s *Store) UpdateKBProjectsFile(_ []entry.KBProject, cache *KBProjectsCache
 	}
 	path := splitPath(s.Dir, LedgerKBProjectsFile)
 	raw, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, err
-	}
 	existing := &KBProjectsFile{}
 	fileValid := false
-	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
-		if uerr := json.Unmarshal(raw, existing); uerr == nil {
-			fileValid = true
-		} else {
-			existing = &KBProjectsFile{}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if !s.kbProjectsLoaded {
+			return false, fmt.Errorf("store: %s is missing and in-memory projects are not loaded", LedgerKBProjectsFile)
 		}
+		if s.split != nil && len(s.kbProjects) == 0 {
+			if row, ok := s.split.files[LedgerKBProjectsFile]; ok && row.Records > 0 {
+				return false, fmt.Errorf("store: %s is missing and in-memory projects are empty (manifest expects %d)", LedgerKBProjectsFile, row.Records)
+			}
+		}
+		existing.Projects = s.kbProjects
+	case err != nil:
+		return false, err
+	default:
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || trimmed[0] != '{' {
+			return false, fmt.Errorf("store: %s is empty or invalid JSON", LedgerKBProjectsFile)
+		}
+		if uerr := json.Unmarshal(trimmed, existing); uerr != nil {
+			return false, fmt.Errorf("store: parse %s: %w", LedgerKBProjectsFile, uerr)
+		}
+		fileValid = true
 	}
 	if fileValid && kbProjectsCacheBusinessEqual(existing.Cache, cache) {
 		return false, nil
