@@ -1694,6 +1694,7 @@ An item marked `queued` is that copy: the owner's message, absorbed by the runni
 
 - **Mermaid has global state; concurrent diagrams interfere**: `initialize` is global, and `render` inserts temporary body nodes. Queue every render sequentially; reinitialize only when the theme changes.
 - **`parse` before `render`, with `suppressErrorRendering`**: otherwise syntax errors leave a "Syntax error" bomb diagram at the page bottom.
+- **The app's stylesheet must not reach the frame Mermaid measures in**: under Reduce Motion it gives every element a 1 ms transition, so Mermaid reads a size from before its own style change and spreads flowchart nodes about 1,000 px apart. The build's preload list for the lazy Mermaid import once named that stylesheet. `web/e2e/ui/mermaid-layout.spec.ts` checks the built app; the dev server does not show it. When drawn diagrams were wrong, bump `SCHEMA_VERSION` in `lib/mermaid-cache.ts` too, or browsers keep showing the stored ones.
 - **Default pie-chart themes are unusable**: dark sectors are nearly black; default is pastel, and `pieOpacity` 0.7 washes out on white. Set `pie1…pie8` in `themeVariables`, with `pieOpacity: "1"`.
 - **`ui/Markdown.tsx` must not import `views/` components**: `views/chat/Steps.tsx` imports Markdown, so a cycle returns undefined during initialization. Mermaid has its own zoom overlay.
 

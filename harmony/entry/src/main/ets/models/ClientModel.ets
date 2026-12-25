@@ -3312,7 +3312,9 @@ export class ClientModel {
     const heldIds = new Set(this.heldMessages().map((item: HeldAgentMessage): string => item.id)), scope = this.scope(), generation = this.generation, target = this.target();
     const repo = this.repository;
     const current = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo;
-    const matched = this.localMessages.filter((entry: ChatOutboxEntry): boolean => entry.target === target && (this.echoedMessages.has(entry.id) || heldIds.has(entry.id)));
+    const echoedLower = this.echoedMessageIdsLower();
+    const matched = this.localMessages.filter((entry: ChatOutboxEntry): boolean => entry.target === target &&
+      (this.echoedMessages.has(entry.id) || echoedLower.has(entry.id.trim().toLowerCase()) || heldIds.has(entry.id)));
     this.publishMessages();
     if (matched.length) {
       Promise.all(matched.map((entry: ChatOutboxEntry): Promise<void> => this.completeLocalDelivery(entry, scope, repo, generation))).then(async (): Promise<void> => {
@@ -4707,7 +4709,7 @@ export class ClientModel {
   offersHeldAction(message: ChatMessage, retry: boolean): boolean {
     const expected = message.held;
     if (!expected || message.ownerTarget !== this.target() || !this.connected || this.demo || !this.profile.id ||
-      this.echoedMessages.has(expected.id)) return false;
+      this.echoedMessages.has(expected.id) || this.echoedMessageIdsLower().has(expected.id.trim().toLowerCase())) return false;
     const selected = this.selected, row = this.heldSourceRow(selected), data = row.data(), capabilities = this.capabilities();
     if (selected.kind === 'conversation') {
       if (capabilities.readOnly || !(selected.session || selected.id) || (selected.group && selected.group !== this.profile.id) ||

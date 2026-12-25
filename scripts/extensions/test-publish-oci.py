@@ -762,6 +762,14 @@ class PublisherTests(CatalogFixture, unittest.TestCase):
             {"manifest": old_demo, "tags": ["synthetic"], "packages": [demo_package]},
             {"manifest": old_other, "tags": ["synthetic"], "packages": [other_package]},
         ]
+        self.body["generation"] = {
+            "repository": publisher.SOURCE_REPOSITORY,
+            "repository_id": publisher.SOURCE_REPOSITORY_ID,
+            "base_catalog_hash": "sha256:" + "0" * 64,
+            "source_commit": "1" * 40,
+            "source_inventory_hash": "sha256:" + "0" * 64,
+            "mode": "versions",
+        }
         raw, _ = self.write_signed(self.body)
         output = self.directory / "isolated-push"
         dist_dir = self.directory / "dist"

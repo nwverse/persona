@@ -451,7 +451,9 @@ func TestRapidTranscriptTurnResumeOwnerMatching(t *testing.T) {
 		switch exclusion {
 		case "withdrawn":
 			items[ownerIdx].Withdrawn = true
-			want = TurnResumeNoOwner
+			if want == TurnResumeEligible { // found, and taken back by the owner
+				want = TurnResumeStopped
+			}
 		case "from":
 			items[ownerIdx].From = "peer-session"
 			want = TurnResumeNoOwner
@@ -587,18 +589,25 @@ func TestRapidTranscriptTurnResumeStopAndAnswer(t *testing.T) {
 			}
 			tail := rapid.IntRange(0, 3).Draw(rt, "tail")
 			stopped := false
+			// A user line without a delivery id opens a round Persona inserted; a stop notice behind it is that
+			// round's, not the owner's.
+			inserted := answerKind == "wrongRole"
 			for i := range tail {
 				switch rapid.IntRange(0, 3).Draw(rt, fmt.Sprintf("tailKind%d", i)) {
 				case 0: // exact stop notice
 					items = append(items, proto.Item{ID: fmt.Sprintf("stop#%d", i), Seq: 12 + i, Role: "system", Kind: proto.KindNotice, Text: InterruptedNotice})
 					stopped = true
-					if !validFinal && want == TurnResumeEligible {
+					if !inserted && want == TurnResumeEligible {
 						want = TurnResumeStopped
 					}
-				case 1: // API error notice quoting interrupted is not the normalized stop
+				case 1: // API error notice quoting interrupted is not the normalized stop; it leaves the words before it unfinished
 					items = append(items, proto.Item{ID: fmt.Sprintf("api#%d", i), Seq: 12 + i, Role: "system", Kind: proto.KindNotice, Text: "API Error: interrupted by upstream"})
+					if !inserted && want == TurnResumeAlreadyAnswered {
+						want = TurnResumeEligible
+					}
 				default: // inserted persona text round
 					items = append(items, proto.Item{ID: fmt.Sprintf("ins#%d", i), Seq: 12 + i, Role: "user", Kind: proto.KindText, Text: "inserted note"})
+					inserted = true
 					if systemTurn && want != TurnResumeNewInput && !(stopped && want == TurnResumeStopped) {
 						want = TurnResumeNewInput
 					}
@@ -889,27 +898,27 @@ func TestRapidTranscriptTurnResumeMultipartAndContinuation(t *testing.T) {
 			rt.Fatalf("pre-dispatch continuation reason = %q, want NewInput", reason)
 		}
 		settledItems := append(slices.Clone(base), cont(13, "cont#0", promptText))
-		if _, reason := AssessTurnResumeSettled(settledItems, rapidTROwnerID, checkpoint, nil); reason != TurnResumeEligible {
+		if _, reason := AssessTurnResumeSettled(settledItems, rapidTROwnerID, checkpoint, nil, contID); reason != TurnResumeEligible {
 			rt.Fatalf("settled continuation without answer reason = %q, want Eligible", reason)
 		}
 		double := append(slices.Clone(settledItems), cont(14, "cont#1", promptText))
-		if _, reason := AssessTurnResumeSettled(double, rapidTROwnerID, checkpoint, nil); reason != TurnResumeNewInput {
+		if _, reason := AssessTurnResumeSettled(double, rapidTROwnerID, checkpoint, nil, contID); reason != TurnResumeNewInput {
 			rt.Fatalf("double continuation reason = %q, want NewInput", reason)
 		}
 		answered := append(slices.Clone(settledItems), proto.Item{ID: "ans#0", Seq: 14, Role: "assistant", Kind: proto.KindText, Text: "finished answer"})
-		boundary, reason = AssessTurnResumeSettled(answered, rapidTROwnerID, checkpoint, nil)
+		boundary, reason = AssessTurnResumeSettled(answered, rapidTROwnerID, checkpoint, nil, contID)
 		if reason != TurnResumeAlreadyAnswered || !boundary.HasFinalAnswer() {
 			rt.Fatalf("answered continuation = (%q, hasFinal=%v), want AlreadyAnswered/true", reason, boundary.HasFinalAnswer())
 		}
 		// A continuation with queued set is not the fenced continuation.
 		queuedCont := cont(13, "cont#0", promptText)
 		queuedCont.Queued = true
-		if _, reason := AssessTurnResumeSettled(append(slices.Clone(base), queuedCont), rapidTROwnerID, checkpoint, nil); reason != TurnResumeNewInput {
+		if _, reason := AssessTurnResumeSettled(append(slices.Clone(base), queuedCont), rapidTROwnerID, checkpoint, nil, contID); reason != TurnResumeNewInput {
 			rt.Fatalf("queued continuation reason = %q, want NewInput", reason)
 		}
 		// A continuation at or before the checkpoint does not qualify.
 		earlyCont := cont(checkpoint, "cont#0", promptText)
-		if _, reason := AssessTurnResumeSettled(append(slices.Clone(base), earlyCont), rapidTROwnerID, checkpoint, nil); reason != TurnResumeNewInput {
+		if _, reason := AssessTurnResumeSettled(append(slices.Clone(base), earlyCont), rapidTROwnerID, checkpoint, nil, contID); reason != TurnResumeNewInput {
 			rt.Fatalf("checkpoint continuation reason = %q, want NewInput", reason)
 		}
 	})
@@ -960,7 +969,9 @@ func TestRapidTranscriptTurnResumeInvariants(t *testing.T) {
 		}
 		checkpoint := rapid.IntRange(0, 12).Draw(rt, "checkpoint")
 		boundary, reason := AssessTurnResume(items, rapid.Bool().Draw(rt, "hasMore"), ownerID)
-		settledBoundary, settledReason := AssessTurnResumeSettled(items, ownerID, checkpoint, nil)
+		// The claimed continuation's id, or none: a turn whose continuation was not claimed.
+		continuationID := rapid.SampledFrom([]string{"", AutoResumeClientIDPrefix + "tok"}).Draw(rt, "continuationID")
+		settledBoundary, settledReason := AssessTurnResumeSettled(items, ownerID, checkpoint, nil, continuationID)
 		if !slices.Contains(reasons, reason) {
 			rt.Fatalf("unknown reason %q", reason)
 		}

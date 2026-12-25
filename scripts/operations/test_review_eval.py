@@ -11,7 +11,6 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import sys
 import tempfile
 import unittest
@@ -19,7 +18,9 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / "test"))
 
+import fake_exe  # noqa: E402
 import pr_watch_review as review_module  # noqa: E402
 import review_eval  # noqa: E402
 
@@ -404,8 +405,7 @@ class OfflinePipelineTests(unittest.TestCase):
             log = root / "calls.jsonl"
             state = root / "state.json"
             state.write_text(json.dumps({"stage2": 0}), encoding="utf-8")
-            script = root / "fake-reviewer"
-            script.write_text("#!" + sys.executable + "\n" + r'''
+            script = fake_exe.write(root / "fake-reviewer", fake_exe.PYTHON + r'''
 import json, os, re, sys
 from pathlib import Path
 prompt = sys.stdin.read()
@@ -433,8 +433,7 @@ print(json.dumps({
     "subtype": "success", "is_error": False, "permission_denials": [],
     "result": "", "structured_output": {"findings": findings},
 }))
-''', encoding="utf-8")
-            script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+''')
             env = {
                 "REVIEW_EVAL_FAKE_RESPONSES": str(responses),
                 "REVIEW_EVAL_FAKE_LOG": str(log),

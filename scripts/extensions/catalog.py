@@ -32,6 +32,16 @@ CATALOG_REPOSITORIES = (
     (DISTRIBUTION_REPOSITORY, DISTRIBUTION_REPOSITORY_ID),
 )
 BOOTSTRAP_ENTRY_COUNT = 14
+# Generation provenance fields; deferred_extensions is optional and omitted when every extension
+# published successfully so a healthy release payload stays byte-for-byte unchanged.
+GENERATION_FIELDS = frozenset({
+    "repository", "repository_id", "base_catalog_hash", "source_commit",
+    "source_inventory_hash", "mode",
+})
+DEFERRED_EXTENSIONS_FIELD = "deferred_extensions"
+# Baseline marker for an extension that has never been published (no prior catalog entry).
+DEFERRED_INITIAL_BASELINE = ""
+FULL_SHA_RE = re.compile(r"[0-9a-f]{40}")
 VERSION_MOST = 96
 PACKAGE_MOST = 200 * 1024 * 1024
 RELEASE_MOST = 16
@@ -340,21 +350,85 @@ def inventory_hash(inventory):
     return payload_hash(canonical_json(inventory))
 
 
+def validate_deferred_extensions(generation):
+    """Strictly validate the optional deferred_extensions map in a signed generation.
+
+    A deferred id maps to the earliest source commit at which its unpublished change was observed,
+    or the empty initial marker when the extension has never been in the catalog. Bootstrap is the
+    frozen migration and must never carry pending failures.
+    """
+    if DEFERRED_EXTENSIONS_FIELD not in generation:
+        return {}
+    value = generation[DEFERRED_EXTENSIONS_FIELD]
+    if generation.get("mode") == "bootstrap":
+        raise ValueError("bootstrap generation must not carry deferred_extensions")
+    if not isinstance(value, dict):
+        raise ValueError("deferred_extensions must be an object keyed by extension id")
+    for extension_id, baseline in value.items():
+        if not valid_extension_id(extension_id):
+            raise ValueError("deferred_extensions key is not a valid extension id")
+        if not isinstance(baseline, str) or (
+            baseline != DEFERRED_INITIAL_BASELINE and not FULL_SHA_RE.fullmatch(baseline)
+        ):
+            raise ValueError("deferred_extensions baseline must be a full commit SHA or the initial marker")
+    return value
+
+
+def deferred_extensions(generation):
+    """Return the validated deferred map of a generation, or an empty dict when absent."""
+    if not isinstance(generation, dict):
+        return {}
+    value = generation.get(DEFERRED_EXTENSIONS_FIELD)
+    return dict(value) if isinstance(value, dict) else {}
+
+
+def deferred_baseline(prior_generation, extension_id, previous_entry):
+    """Earliest baseline for an extension that failed this run.
+
+    A baseline already recorded by the signed predecessor is inherited unchanged so consecutive
+    partial publishes keep the original retry window. A newly failed, already published extension
+    anchors at the predecessor's source_commit; a never-published one uses the initial marker.
+    """
+    prior = prior_generation.get(DEFERRED_EXTENSIONS_FIELD) if isinstance(prior_generation, dict) else None
+    if isinstance(prior, dict) and extension_id in prior:
+        return prior[extension_id]
+    if previous_entry is None:
+        return DEFERRED_INITIAL_BASELINE
+    source_commit = prior_generation.get("source_commit") if isinstance(prior_generation, dict) else None
+    if not isinstance(source_commit, str) or not FULL_SHA_RE.fullmatch(source_commit):
+        raise ValueError("cannot derive a deferred baseline without the predecessor source_commit")
+    return source_commit
+
+
+def build_deferred_extensions(failed_ids, prior_entries, prior_generation):
+    """Resolve the generation.deferred_extensions map for exactly this run's failed extensions."""
+    result = {}
+    for extension_id in sorted(set(failed_ids)):
+        if not valid_extension_id(extension_id):
+            raise ValueError("failed extension id is not valid")
+        result[extension_id] = deferred_baseline(
+            prior_generation, extension_id, prior_entries.get(extension_id))
+    return result
+
+
 def validate_generation(generation):
-    fields = {"repository", "repository_id", "base_catalog_hash", "source_commit", "source_inventory_hash", "mode"}
-    if not isinstance(generation, dict) or set(generation) != fields:
+    allowed_fields = GENERATION_FIELDS | {DEFERRED_EXTENSIONS_FIELD}
+    if (not isinstance(generation, dict)
+            or not GENERATION_FIELDS <= set(generation)
+            or not set(generation) <= allowed_fields):
         raise ValueError("new catalog requires signed generation provenance")
     if not any(generation["repository"] == repository and
                generation["repository_id"] == repository_id
                for repository, repository_id in CATALOG_REPOSITORIES):
         raise ValueError("generation repository identity mismatch")
-    if not isinstance(generation["source_commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", generation["source_commit"]):
+    if not isinstance(generation["source_commit"], str) or not FULL_SHA_RE.fullmatch(generation["source_commit"]):
         raise ValueError("generation source_commit must be a full SHA")
     for name in ("base_catalog_hash", "source_inventory_hash"):
         if not isinstance(generation[name], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", generation[name]):
             raise ValueError("invalid generation hash")
     if generation["mode"] not in ("bootstrap", "versions"):
         raise ValueError("invalid generation mode")
+    validate_deferred_extensions(generation)
     return generation
 
 
