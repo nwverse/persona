@@ -10,8 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// handleKBCLI serves the three existing read RPCs and the existing owner write over the node's authenticated link.
-// The socket is 0600 and local_routes requires localOwner; calls are never spooled or retried.
 const kbCLICallTimeout = 5 * time.Minute
 
 type kbCLISockReply struct {
@@ -21,6 +19,8 @@ type kbCLISockReply struct {
 	Code   string          `json:"code,omitempty"`
 }
 
+// handleKBCLI forwards reads and the owner write over the authenticated link without spooling or retrying.
+// The local socket is 0600 and local_routes requires localOwner.
 func (n *Node) handleKBCLI(ctx context.Context, req sockRequest) kbCLISockReply {
 	switch req.Kind {
 	case assistantwire.MethodKBSearch, assistantwire.MethodKBList, assistantwire.MethodKBGet, assistantwire.MethodKBCLIPutDoc:

@@ -23,7 +23,6 @@ import (
 // the switch writes once the old Node's connection is gone; and the switches of sessions with no record (kept in
 // memory) survive the reconnect. A node that serves one connection has a share of its own.
 
-// switchShare is what a node's Nodes share of launcher switches. Its lock is never held while calling into a Node.
 type switchEndpoint interface {
 	notifySessions()
 	notifySessionsSoon() <-chan struct{}
@@ -34,6 +33,7 @@ type switchEndpoint interface {
 
 func (n *Node) adoptSwitch(id string, v sessionState) { n.state.adoptSwitch(id, v) }
 
+// switchShare carries launcher switches across reconnects. Never hold its lock while calling a Node.
 type switchShare struct {
 	sessions assistant.Sessions
 	mu       sync.Mutex

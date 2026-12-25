@@ -56,9 +56,6 @@ var errNoBuiltinMethod = computerport.ErrNoBuiltinMethod
 // iphoneBridgeFor returns the active phone-extra bridge; tests may override it.
 var iphoneBridgeFor = iphoneport.Get
 
-// builtinCall answers method of the built-in program id (cua: status, call, inspect, install, grant, cancel, clipboard, cursor,
-// nolock, lock; ego: status, install, open, cancel, call, cookies.list, cookies.import, cookies.clear; iphone: status,
-// call, pair, forget, cancel).
 // lcuCaller runs one computer.call on LCU, with the node's elicitations going to Persona's confirmation cards (lcu_mcp.go).
 type lcuCaller func(ctx context.Context, params json.RawMessage) (*proto.ComputerResult, error)
 

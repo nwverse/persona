@@ -89,8 +89,6 @@ func checkAgentSandbox(dir string, lang i18n.Lang, onOf func(string) (bool, stri
 	return c
 }
 
-// agentSandboxLimits is what the doctor reminds of while the sandbox is on (docs/server/agent-sandbox.md): what it does not
-// stop, which agents it does not cover, and platform-specific behavior that needs a restart or stops working.
 // SandboxEnv is the environment variable that overrides the sandbox switch.
 const SandboxEnv = "PERSONA_AGENT_SANDBOX"
 
@@ -129,6 +127,8 @@ func readSandboxStatus(dir string) map[string]SandboxStatus {
 // SandboxStatusFile keeps the last status of each kind of start.
 const SandboxStatusFile = "agent-sandbox-status.json"
 
+// agentSandboxLimits lists uncovered agents and platform limits, including restart requirements
+// (docs/server/agent-sandbox.md).
 func agentSandboxLimits(goos string) string {
 	return SandboxLimitsIn(goos, i18n.Default)
 }

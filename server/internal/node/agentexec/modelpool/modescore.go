@@ -289,8 +289,9 @@ func effortPicker(screenText string) string {
 	return ""
 }
 
-// effortStatusRe matches Claude's effort indicator above the input box, even if the result text scrolled off.
 var effortAckRe = lazyre.New(`effort level to (low|medium|high|xhigh|max)\b`)
+
+// effortStatusRe matches Claude's effort indicator above the input box, even if the result text scrolled off.
 var effortStatusRe = lazyre.New(`(?m)^[\t ]*[○◐●◉◈][\t ]+(low|medium|high|xhigh|max)[\t ]+·[\t ]+/effort[\t ]*\r?$`)
 
 // EffortOutcome reads what Claude Code printed once the picker closed. An effort set in the environment
