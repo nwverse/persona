@@ -36,6 +36,7 @@ object SpatialArtifactsPolicy {
     const val ERROR_HUB_UNAVAILABLE = "hub_unavailable"
     const val ERROR_UNSUPPORTED = "unsupported"
     const val ERROR_CONFLICT = "conflict"
+    const val ERROR_NOT_REVOKED = "not_revoked"
     const val ERROR_INVALID_ORIGIN = "invalid_origin"
     const val ERROR_SHARING_READ_ONLY = "sharing_read_only"
     const val ERROR_REQUEST_FAILED = "request_failed"
@@ -65,6 +66,8 @@ object SpatialArtifactsPolicy {
 
     fun canRevoke(artifact: Artifact): Boolean = artifact.status == ArtifactStatus.Active && !artifact.expired
     fun canRepublish(artifact: Artifact): Boolean = artifact.status == ArtifactStatus.Revoked || artifact.expired
+    // Hub permanent deletion accepts only revoked artifacts (docs/server/web-publishing.md:348).
+    fun canDelete(artifact: Artifact): Boolean = artifact.status == ArtifactStatus.Revoked
 
     fun sortedArtifacts(items: List<Artifact>): List<Artifact> =
         items

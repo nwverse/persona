@@ -232,9 +232,9 @@ func codexStartMethod(method string) bool {
 }
 
 // takesGivenID says whether what p asks for (startIDField), where its launcher runs as runtime, runs under the id it is
-// given: an Agent on one of those runtimes, or a conversation on the one of them that has any.
+// given: an Agent, but not on OpenCode, whose Agents share a process, or a conversation, but not on Hermes, which has none.
 func takesGivenID(key string, agent bool, runtime string, p map[string]any) bool {
-	return proto.RuntimeTakesSessionID(runtime) && stringField(p, "in_pane") == "" && (agent || key == "new_session_id" && runtime == "kiro")
+	return proto.RuntimeTakesSessionID(runtime) && stringField(p, "in_pane") == "" && (agent && runtime != "opencode" || key == "new_session_id" && runtime != "hermes")
 }
 
 // startIDField identifies the placeholder and whether the response carries
@@ -250,7 +250,7 @@ func startIDField(method string) (key string, agentStart bool) {
 // conversation), when root's tree makes it ("" none): it names the id the hub gives the session (session_id,
 // new_session_id), kept as root's before the computer is asked, and answers the root it is kept under ("" none: no
 // visitor's start). Claude Code takes that id. Pi starts empty and takes its first input
-// only after the id it returns is kept too. Hermes and Kiro take the id (visitor_runtime names the one asked, for
+// only after the id it returns is kept too. Hermes, Kiro and OpenCode take the id (visitor_runtime names the one asked, for
 // its node; the same start may be asked again under it), and a session they answer under another id is stopped, and the
 // start refused. Built-in Codex on a capable node uses the
 // assigned id for tools until KeepAnswer can also verify and keep the native thread.

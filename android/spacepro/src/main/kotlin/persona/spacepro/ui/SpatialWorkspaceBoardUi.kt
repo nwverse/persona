@@ -145,9 +145,15 @@ fun SpatialWorkspaceBoardSection(
                     style = spatialMetaStyle(),
                     color = palette.secondaryInk,
                 )
-            } else if (!state.supported || !state.isBoardEnabled) {
+            } else if (!state.supported) {
                 Text(
                     text = stringResource(R.string.spacepro_board_unsupported),
+                    style = spatialMetaStyle(),
+                    color = palette.secondaryInk,
+                )
+            } else if (!state.isBoardEnabled) {
+                Text(
+                    text = stringResource(R.string.spacepro_board_disabled),
                     style = spatialMetaStyle(),
                     color = palette.secondaryInk,
                 )

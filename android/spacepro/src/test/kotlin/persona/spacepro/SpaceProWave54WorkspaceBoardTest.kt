@@ -125,6 +125,12 @@ class SpaceProWave54WorkspaceBoardTest {
         assertEquals(0, boardReads)
         assertFalse(coordinator.state.value.isBoardEnabled)
         assertFalse(coordinator.state.value.canWrite)
+
+        // Re-enabling reloads the board automatically.
+        assertTrue(coordinator.toggleBoardEnabled(true))
+        assertEquals(1, boardReads)
+        assertTrue(coordinator.state.value.isBoardEnabled)
+        assertTrue(coordinator.state.value.canWrite)
     }
 
     @Test

@@ -83,6 +83,7 @@ export class OpencodeAcpClient extends EventEmitter {
     super()
     this.bin = options.bin || 'opencode'
     this.args = Array.isArray(options.args) ? options.args : ['acp']
+    this.before = options.before || [] // what the node puts in front (rt.visitorRun)
     this.cwd = options.cwd || homedir()
     this.env = options.env || process.env
     this.log = options.log || (() => {})
@@ -135,7 +136,8 @@ export class OpencodeAcpClient extends EventEmitter {
       if (this.stopped || seq !== this.stopSeq) throw new Error('opencode acp stopped')
     }
     const args = acpArgsFor(this.args, this.cwd, major)
-    const child = this._spawn(this.bin, args, {
+    const [program, ...argv] = [...this.before, this.bin, ...args]
+    const child = this._spawn(program, argv, {
       cwd: this.cwd,
       env: this.env,
       stdio: ['pipe', 'pipe', 'pipe'],

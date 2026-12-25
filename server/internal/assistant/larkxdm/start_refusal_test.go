@@ -145,7 +145,7 @@ func TestKeepStartsRefusalsAreToldApart(t *testing.T) {
 		before                      error
 		key                         string
 	}{
-		{"a launcher that picks its own id", "full", "opencode", "opencode", true, nil, "_launcher"},
+		{"a launcher that picks its own id", "full", "grok", "grok", true, nil, "_launcher"},
 		{"Pi with no route", "full", "pi", "", true, nil, "_launcher"},
 		{"a tree that cannot be told", Unsure, "claude", "claude", false, nil, "_records"},
 		{"Pi in a tree that cannot be told", Unsure, "pi-web", "pi", true, nil, "_records"},

@@ -178,6 +178,20 @@ class SpatialArtifactsCoordinator(
         return runKeyedMutation(hubGen, SpatialArtifactsPolicy.busyArtifact(artifactId)) {
             val current = synchronized(stateLock) { _state.value.artifacts.firstOrNull { it.artifactId == artifactId } }
                 ?: return@runKeyedMutation false
+            if (!SpatialArtifactsPolicy.canDelete(current)) {
+                synchronized(stateLock) {
+                    if (hubGen == hubGenerationProvider()) {
+                        _state.value = SpatialArtifactsReducer.applyError(
+                            _state.value,
+                            hubGen,
+                            SpatialArtifactsPolicy.ERROR_NOT_REVOKED,
+                            null,
+                            clearingBusyKey = SpatialArtifactsPolicy.busyArtifact(artifactId),
+                        )
+                    }
+                }
+                return@runKeyedMutation false
+            }
             withContext(ioDispatcher) { api.permanentDeleteArtifact(artifactId, current.revision) }
             synchronized(stateLock) {
                 if (hubGen != hubGenerationProvider()) return@runKeyedMutation false

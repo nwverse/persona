@@ -2,7 +2,6 @@ package assembly
 
 import (
 	"context"
-	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/notifylog"
@@ -25,10 +24,32 @@ type notifyLogPorts struct {
 	LockedSchedule       func(ctx context.Context) (*schedule.Schedule, error)
 }
 
-// NewNotifyLog constructs the notifications log on the root's narrow ports. mu and items are the Service's book lock
-// and records, shared with the root's delivery follow-ups, owner quotes and snapshot read.
-func NewNotifyLog(base platform.Base, routes platform.Routes, p NotifyLogPorts, mu *sync.Mutex, items *[]assistantwire.NotificationRecord) *notifylog.Component {
-	return notifylog.New(notifyLogHost{Base: base, Routes: routes, notifyLogPorts: p}, mu, items)
+// NewNotifyLog constructs the notifications log on the root's narrow ports. Required platform and collaborator ports
+// are verified at construction time so none can be silently dropped.
+func NewNotifyLog(base platform.Base, routes platform.Routes, p NotifyLogPorts) *notifylog.Component {
+	requireNotifyLogPorts(base, routes, p)
+	return notifylog.New(notifyLogHost{Base: base, Routes: routes, notifyLogPorts: p})
+}
+
+func requireNotifyLogPorts(base platform.Base, routes platform.Routes, p NotifyLogPorts) {
+	checks := []struct {
+		name string
+		ok   bool
+	}{
+		{"Base", base != nil},
+		{"Routes", routes != nil},
+		{"NotificationsChanged", p.NotificationsChanged != nil},
+		{"DeliveryFollowUp", p.DeliveryFollowUp != nil},
+		{"DeliveryFollowUpSoon", p.DeliveryFollowUpSoon != nil},
+		{"SessionTodo", p.SessionTodo != nil},
+		{"MainConversation", p.MainConversation != nil},
+		{"LockedSchedule", p.LockedSchedule != nil},
+	}
+	for _, check := range checks {
+		if !check.ok {
+			panic("assembly.NewNotifyLog: missing required port " + check.name)
+		}
+	}
 }
 
 type notifyLogHost struct {

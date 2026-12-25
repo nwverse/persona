@@ -2666,4 +2666,19 @@
     <string name="spacepro_artifacts_error_read_only">共有サイトアドレスは読み取り専用です。</string>
     <string name="spacepro_artifacts_error_unavailable">アーティファクトを管理する前に Hub に接続してください。</string>
     <string name="spacepro_artifacts_error_failed">アーティファクト操作に失敗しました: %1$s</string>
+    <string name="spacepro_artifacts_error_not_revoked">完全削除する前にこのアーティファクトを取り消してください。</string>
+    <string name="spacepro_artifacts_sharing_origin">共有サイト: %1$s</string>
+    <string name="spacepro_board_disabled">ワークスペースボードは Hub 設定でオフになっています。</string>
+    <string name="spacepro_archives_title">アーカイブ済みエージェント</string>
+    <string name="spacepro_archives_count">%1$d 件アーカイブ済み</string>
+    <string name="spacepro_archives_expand">表示</string>
+    <string name="spacepro_archives_collapse">閉じる</string>
+    <string name="spacepro_archives_refresh">更新</string>
+    <string name="spacepro_archives_dismiss">閉じる</string>
+    <string name="spacepro_archives_unloaded">更新してアーカイブ済みエージェントセッションを読み込んでください。</string>
+    <string name="spacepro_archives_unsupported">この Hub はエージェントアーカイブに対応していません。</string>
+    <string name="spacepro_archives_empty">アーカイブ済みのエージェントセッションはありません。</string>
+    <string name="spacepro_archives_restore">復元</string>
+    <string name="spacepro_archives_error_unavailable">アーカイブを表示する前に Hub に接続してください。</string>
+    <string name="spacepro_archives_error_failed">アーカイブ操作に失敗しました: %1$s</string>
 </resources>

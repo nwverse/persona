@@ -2698,4 +2698,19 @@
     <string name="spacepro_artifacts_error_read_only">Sharing site address is read-only on this Hub.</string>
     <string name="spacepro_artifacts_error_unavailable">Connect to a Hub before managing artifacts.</string>
     <string name="spacepro_artifacts_error_failed">Artifact action failed: %1$s</string>
+    <string name="spacepro_artifacts_error_not_revoked">Revoke this artifact before deleting it permanently.</string>
+    <string name="spacepro_artifacts_sharing_origin">Sharing site: %1$s</string>
+    <string name="spacepro_board_disabled">Workspace board is turned off in Hub settings.</string>
+    <string name="spacepro_archives_title">Archived Agents</string>
+    <string name="spacepro_archives_count">%1$d archived</string>
+    <string name="spacepro_archives_expand">Show</string>
+    <string name="spacepro_archives_collapse">Hide</string>
+    <string name="spacepro_archives_refresh">Refresh</string>
+    <string name="spacepro_archives_dismiss">Dismiss</string>
+    <string name="spacepro_archives_unloaded">Refresh to load archived Agent sessions.</string>
+    <string name="spacepro_archives_unsupported">This Hub does not support Agent session archives.</string>
+    <string name="spacepro_archives_empty">No archived Agent sessions.</string>
+    <string name="spacepro_archives_restore">Restore</string>
+    <string name="spacepro_archives_error_unavailable">Connect to a Hub before viewing archives.</string>
+    <string name="spacepro_archives_error_failed">Archive action failed: %1$s</string>
 </resources>

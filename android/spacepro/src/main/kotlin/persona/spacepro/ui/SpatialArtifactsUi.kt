@@ -110,6 +110,7 @@ fun SpatialArtifactsSection(
             state.errorKey?.let { key ->
                 val msg = when (key) {
                     SpatialArtifactsPolicy.ERROR_CONFLICT -> stringResource(R.string.spacepro_artifacts_error_conflict)
+                    SpatialArtifactsPolicy.ERROR_NOT_REVOKED -> stringResource(R.string.spacepro_artifacts_error_not_revoked)
                     SpatialArtifactsPolicy.ERROR_INVALID_ORIGIN -> stringResource(R.string.spacepro_artifacts_error_invalid_origin)
                     SpatialArtifactsPolicy.ERROR_SHARING_READ_ONLY -> stringResource(R.string.spacepro_artifacts_error_read_only)
                     SpatialArtifactsPolicy.ERROR_HUB_UNAVAILABLE -> stringResource(R.string.spacepro_artifacts_error_unavailable)
@@ -131,6 +132,18 @@ fun SpatialArtifactsSection(
                 }
             }
 
+            state.sharingSite?.let { site ->
+                Text(
+                    text = stringResource(
+                        R.string.spacepro_artifacts_sharing_origin,
+                        site.origin.ifBlank { site.defaultOrigin },
+                    ),
+                    style = spatialMetaStyle(),
+                    color = palette.secondaryInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             if (!state.loaded) {
                 Text(text = stringResource(R.string.spacepro_artifacts_unloaded), style = spatialMetaStyle(), color = palette.secondaryInk)
             } else if (!state.supported) {
@@ -228,8 +241,10 @@ private fun ArtifactRow(
                         Text(stringResource(R.string.spacepro_artifacts_republish))
                     }
                 }
-                Button(enabled = !isBusy, onClick = onRequestDelete) {
-                    Text(stringResource(R.string.spacepro_artifacts_delete))
+                if (SpatialArtifactsPolicy.canDelete(artifact)) {
+                    Button(enabled = !isBusy, onClick = onRequestDelete) {
+                        Text(stringResource(R.string.spacepro_artifacts_delete))
+                    }
                 }
             }
         }
