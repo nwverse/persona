@@ -277,6 +277,7 @@ func (s *Service) init(ctx context.Context, in *ext.Init, extHub *ext.Hub) (map[
 	hc := hub.New(hubURL, hubToken)
 
 	mgr := meeting.NewManager(st, hc, s.logf)
+	mgr.SetShutdownContext(ctx)
 	mgr.SetCalendarTokenRefresher(s.refreshBotCalendarToken)
 
 	s.mu.Lock()

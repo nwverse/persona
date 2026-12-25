@@ -54,18 +54,19 @@ func ValidateSendControls(p map[string]any, allowMigrate bool) (status int, code
 		if !ok {
 			return http.StatusBadRequest, "invalid_migrate_auth_mode", "hub-send.invalid_migrate_auth_mode"
 		}
-		trimmed := strings.ToLower(strings.TrimSpace(mode))
+		trimmed := strings.TrimSpace(mode)
 		if trimmed == "" {
 			delete(p, "migrate_auth_mode")
 			return 0, "", ""
 		}
-		if trimmed != proto.AgyAuthModeOAuth && trimmed != proto.AgyAuthModeGeminiAPIKey {
+		canonical, valid := proto.CanonicalAgyNativeAuthMode(trimmed)
+		if !valid {
 			return http.StatusBadRequest, "invalid_migrate_auth_mode", "hub-send.invalid_migrate_auth_mode"
 		}
 		if !allowMigrate {
 			return http.StatusForbidden, "forbidden", "hub-send.migrate_forbidden"
 		}
-		p["migrate_auth_mode"] = trimmed
+		p["migrate_auth_mode"] = canonical
 	}
 	return 0, "", ""
 }
@@ -231,6 +232,11 @@ func KeepableMessage(p map[string]any) map[string]any {
 	for _, k := range []string{"text", "images", "launcher", "model", "effort", "client_msg_id"} {
 		if v, ok := p[k]; ok {
 			out[k] = v
+		}
+	}
+	if raw, ok := p["migrate_auth_mode"].(string); ok {
+		if mode, valid := proto.CanonicalAgyNativeAuthMode(raw); valid {
+			out["migrate_auth_mode"] = mode
 		}
 	}
 	return out

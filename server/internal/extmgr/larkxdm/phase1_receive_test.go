@@ -77,6 +77,39 @@ func TestReceiveCarriesGuestPromptToTurn(t *testing.T) {
 	}
 }
 
+func TestReceiveCarriesVerifiedTopicRootToTurn(t *testing.T) {
+	raw := json.RawMessage(`{
+		"guest_dm_enabled": true, "guest_dm_mode": "auto",
+		"guest_dm_allowed_senders": ["u1"], "guest_dm_allowed_chats": ["oc1"]
+	}`)
+	msg := json.RawMessage(`{"id":"om_topic","text":"continue","chat_id":"oc1","chat_kind":"direct","owner":false,
+		"topic_root":"om_existing_root",
+		"guest":{"version":1,"sender_id":"u1","chat_id":"oc1","trigger":"mention","request_id":"om_topic"}}`)
+	h := &phase1Host{raw: raw}
+	var s Service
+	if _, err := s.Receive(context.Background(), h, msg); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.turns) != 1 || h.turns[0].TopicRoot != "om_existing_root" {
+		t.Fatalf("topic root not carried: %+v", h.turns)
+	}
+}
+
+func TestReceiveMissingTopicRootStaysEmpty(t *testing.T) {
+	raw := json.RawMessage(`{
+		"guest_dm_enabled": true, "guest_dm_mode": "auto",
+		"guest_dm_allowed_senders": ["u1"], "guest_dm_allowed_chats": ["oc1"]
+	}`)
+	h := &phase1Host{raw: raw}
+	var s Service
+	if _, err := s.Receive(context.Background(), h, phase1Message("om_root", "u1", "oc1")); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.turns) != 1 || h.turns[0].TopicRoot != "" {
+		t.Fatalf("missing topic root must stay empty, got %+v", h.turns)
+	}
+}
+
 func TestReceiveMissingGuestPromptStaysEmpty(t *testing.T) {
 	raw := json.RawMessage(`{
 		"guest_dm_enabled": true, "guest_dm_mode": "auto",

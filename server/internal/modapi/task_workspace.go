@@ -127,6 +127,27 @@ type WorkspaceConfigPort interface {
 
 var ErrWorkspaceConfigInvalid = errors.New("invalid workspace configuration")
 
+// ErrWorkspaceLeadUnauthorized means an assistant tool call did not come from the direction's
+// current live lead seat, or carried a tenure that is not authoritative for that seat. The module
+// maps it to a forbidden write; the manager never accepts a client-supplied tenure as proof of seat.
+var ErrWorkspaceLeadUnauthorized = errors.New("the calling session is not the current lead of the direction")
+
+// WorkspaceLeadAuthority verifies live lead-seat calls without changing the frozen WorkspaceConfigPort
+// method set. The manager implements it on its workspace port; modules discover it by interface.
+type WorkspaceLeadAuthority interface {
+	// AuthorizeDirectionLead returns the current tenure of direction after confirming call is the
+	// live lead seat. A direction unknown to this manager, an ended seat, a missing seat, a different
+	// session or an empty session fails with ErrWorkspaceLeadUnauthorized (or the lookup error).
+	AuthorizeDirectionLead(ctx context.Context, call ToolCall, direction WorkspaceDirectionID) (WorkspaceTenureID, error)
+}
+
+// WorkspaceWriteConfirmer is the owner-approval seam for a mutating assistant tool call. It has the
+// same contract as WorkspaceGovernancePort.ConfirmWrite and keeps the owner-approval class separate
+// from the lead-seat and machine-collection authorities.
+type WorkspaceWriteConfirmer interface {
+	ConfirmWrite(ctx context.Context, call ToolCall, tool string) error
+}
+
 type WorkspaceDirectionCreate struct {
 	Name      string             `json:"name"`
 	Project   string             `json:"project"`

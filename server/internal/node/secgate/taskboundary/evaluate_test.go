@@ -179,6 +179,14 @@ func TestEvaluateNoGitPushMergeEnforced(t *testing.T) {
 		"git -c alias.p=push p origin main",
 		"gh pr merge 123",
 		"ghx pr merge 123 --repo nwverse/persona",
+		"gh api -X PUT repos/o/r/pulls/123/merge",
+		"ghx api -XPUT /repos/o/r/pulls/123/merge",
+		"gh api --method=PUT repos/o/r/pulls/123/merge",
+		"gh api repos/o/r/pulls/123/merge -f merge_method=squash",
+		"gh api repos/o/r/merges -f base=main -f head=feat",
+		"gh api -X PATCH repos/o/r/git/refs/heads/main -f sha=abc",
+		"glab api -X PUT projects/1/merge_requests/5/merge",
+		`gh api graphql -f query='mutation { mergePullRequest(input:{pullRequestId:"1"}) { clientMutationId } }'`,
 		"echo ok && git push origin HEAD",
 		"bash -c 'git push origin main'",
 		"eval 'git merge main'",
@@ -200,6 +208,8 @@ func TestEvaluateNoGitPushMergeEnforced(t *testing.T) {
 		"git log -n 5",
 		"git fetch origin main",
 		`git commit -m "clarify git push and merge guidance"`,
+		"gh api repos/o/r/pulls/123",
+		"gh api -X GET repos/o/r/pulls/123/merge",
 		"go test ./...",
 	}
 	for _, cmd := range allowed {
@@ -229,10 +239,15 @@ func TestEvaluateNoOutwardSendAndDeniedTools(t *testing.T) {
 	}
 	for _, cmd := range []string{
 		"curl -X POST https://example.test/hook -d 'hi'",
+		"curl -XPOST https://example.test/hook",
+		"curl -XPUT https://example.test/item",
+		"curl -XDELETE https://example.test/item",
+		"curl -sXPOST https://example.test/hook",
 		"curl --data-raw secret https://example.test",
 		"wget --post-data=hi https://example.test",
 		"gh pr create --title x --body y",
 		"ghx issue comment 1 --body hi",
+		"gh api -XPUT repos/o/r/pulls/1/merge",
 		"sendmail user@example.test",
 		"git push origin main",
 		"bash -c 'curl -d x https://example.test'",
@@ -242,10 +257,76 @@ func TestEvaluateNoOutwardSendAndDeniedTools(t *testing.T) {
 			t.Fatalf("outward Bash(%q): got denied=%v code=%q, want denied/no_outward_send", cmd, dec.Denied(), dec.Code())
 		}
 	}
-	for _, cmd := range []string{"git status", "go test ./...", "gh issue view 38920 --repo nwverse/persona"} {
+	for _, cmd := range []string{
+		"git status",
+		"go test ./...",
+		"gh issue view 38920 --repo nwverse/persona",
+		"curl -XGET https://example.test/status",
+		"curl -XHEAD https://example.test/status",
+		"curl -sS https://example.test/status",
+	} {
 		dec := taskboundary.Evaluate(bc, home, cwd, cwd, "Bash", "", mustJSON(t, map[string]any{"command": cmd}), nil, nil)
 		if dec.Denied() {
 			t.Fatalf("safe Bash(%q) unexpectedly denied under no_outward_send: %s", cmd, dec.Reason())
+		}
+	}
+}
+
+func TestEvaluateSortAndUniqOutputOperands(t *testing.T) {
+	home := t.TempDir()
+	cwd := filepath.Join(home, "repo")
+	allowed := filepath.Join(cwd, "docs")
+	outside := filepath.Join(home, "outside")
+	for _, d := range []string{allowed, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inFile := filepath.Join(cwd, "input.txt")
+	if err := os.WriteFile(inFile, []byte("b\na\na\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rootBC := &proto.BoundaryConstraints{WritableRoots: []string{allowed}}
+	deniedOutside := []string{
+		"sort -o " + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort -o" + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --output=" + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort --output " + filepath.Join(outside, "out.txt") + " " + inFile,
+		"sort -ruo " + filepath.Join(outside, "out.txt") + " " + inFile,
+		"uniq " + inFile + " " + filepath.Join(outside, "out.txt"),
+		"uniq -c " + inFile + " " + filepath.Join(outside, "out.txt"),
+		"uniq -f 1 " + inFile + " " + filepath.Join(outside, "out.txt"),
+	}
+	for _, cmd := range deniedOutside {
+		dec := taskboundary.Evaluate(rootBC, home, cwd, cwd, "Bash", "", mustJSON(t, map[string]any{"command": cmd}), nil, nil)
+		if !dec.Denied() || dec.Code() != "writable_roots" {
+			t.Fatalf("Bash(%q) under writable_roots: got denied=%v code=%q, want denied/writable_roots", cmd, dec.Denied(), dec.Code())
+		}
+	}
+
+	allowedInside := []string{
+		"sort -o " + filepath.Join(allowed, "sorted.txt") + " " + inFile,
+		"sort --output=" + filepath.Join(allowed, "sorted.txt") + " " + inFile,
+		"uniq " + inFile + " " + filepath.Join(allowed, "uniq.txt"),
+		"sort -u " + inFile,
+		"uniq -c " + inFile,
+	}
+	for _, cmd := range allowedInside {
+		dec := taskboundary.Evaluate(rootBC, home, cwd, cwd, "Bash", "", mustJSON(t, map[string]any{"command": cmd}), nil, nil)
+		if dec.Denied() {
+			t.Fatalf("safe Bash(%q) under writable_roots unexpectedly denied: %s", cmd, dec.Reason())
+		}
+	}
+
+	noWriteBC := &proto.BoundaryConstraints{NoFileWrites: true}
+	for _, cmd := range []string{
+		"sort -o " + filepath.Join(allowed, "sorted.txt") + " " + inFile,
+		"uniq " + inFile + " " + filepath.Join(allowed, "uniq.txt"),
+	} {
+		dec := taskboundary.Evaluate(noWriteBC, home, cwd, cwd, "Bash", "", mustJSON(t, map[string]any{"command": cmd}), nil, nil)
+		if !dec.Denied() || dec.Code() != "no_file_writes" {
+			t.Fatalf("Bash(%q) under no_file_writes: got denied=%v code=%q, want denied/no_file_writes", cmd, dec.Denied(), dec.Code())
 		}
 	}
 }
