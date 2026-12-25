@@ -25,6 +25,7 @@ interface ExportedTurn {
 
 interface TurnActivity {
   exportedBaseMax?: number;
+  exportBaseInputs?: number;
   lastBgReplyIndex?: number;
   wakeCheckedMax?: number;
   bgSettledIndex?: number;
@@ -216,7 +217,8 @@ export function joinedTurnFailure(turn: TurnActivity & { inputCount: number; ini
   if (base === undefined || joined < 1 || !canSettle(turn) || exported.branch !== turn.exportBranch ||
       hasForegroundWork(turn, exported)) return;
   const steps = exported.steps.filter((step, i) => (step.step_index ?? i) > base && isRelevantTurnStep(step));
-  if (explicitInputs(steps) !== joined + 1) return;
+  // An input of an earlier turn can still be missing from the record, so count from what was in it at the start.
+  if (explicitInputs(steps) !== turn.inputCount - (turn.exportBaseInputs ?? NaN)) return;
   let end = steps.length - 1;
   while (explicitInput(steps[end])) end--;
   const failed = steps[end];

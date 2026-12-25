@@ -2022,11 +2022,16 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
     if (previous && previous.key !== key) rt.sessionsChanged(0);
   }
   function joinedTurnFailed(rawId, turn, exported, now) {
-    const failed = joinedTurnFailure(turn, exported);
-    if (!failed || !(now - Math.max(turn.foregroundAt, Date.parse(failed.created_at) - workEpoch) >= bgWaitGraceMs)) return false;
-    const native = readConversationStates().get(rawId);
-    return native?.status === "CASCADE_RUN_STATUS_IDLE" && !native.killed && !native.not_fully_idle &&
-      native.step_count > maxStepIndex(exported.steps);
+    const native = joinedTurnFailure(turn, exported) && readConversationStates().get(rawId), last = maxStepIndex(exported.steps);
+    if (native?.status !== "CASCADE_RUN_STATUS_IDLE" || native.killed || native.not_fully_idle || !(native.step_count > last) ||
+        activeTurns.get(toPersonaId(rawId))?.nativePrompt?.sending) {
+      turn.joinedFailure = undefined;
+      return false;
+    }
+    // agy can go on after an error. The turn is over when nothing more is written for a while.
+    const seen = `${last}|${native.step_count}|${native.last_modified_time || ""}`;
+    if (turn.joinedFailure?.seen !== seen) turn.joinedFailure = { seen, at: now };
+    return now - turn.joinedFailure.at >= bgWaitGraceMs;
   }
   function pollForegroundTurn(rawId, pid, turn, acp, exported, now) {
     const runner = activeTurns.get(pid), native = runner.nativePrompt;
@@ -2048,9 +2053,8 @@ function backgroundTasks(rawId,steps,now=Date.now()){let tasks=backgroundCache.g
       return;
     }
     if (joinedTurnFailed(rawId, turn, exported, now) && !ownedTasks(acp, rawId, backgroundTasks(rawId, exported.steps)).length) {
-      // agy owes nothing more: end the turn as if it had answered every request. A late answer finds nobody waiting.
       log(JSON.stringify({ event: "agy_joined_turn_failed", session: rawId }));
-      native.settle(false);
+      native.finish(); // a late answer finds nobody waiting
       return;
     }
     const verdict = work.foreground(acp, rawId, turn, exported, now, readConversationStates,

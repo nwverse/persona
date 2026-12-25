@@ -7045,12 +7045,16 @@ test('queued sandboxed turn and Send Now report write_sandboxed only once replac
 // of them unanswered for good (#41373).
 const STREAM_ERROR = 'API error (attempt 7): stream error: stream ID 431; INTERNAL_ERROR; received from peer'
 
-async function failedJoinedTurn(t, { options, error = STREAM_ERROR, native = {}, joinedAt = -60_000, before = () => {} } = {}) {
+async function failedJoinedTurn(t, { options, asks = false, error = STREAM_ERROR, native = {}, joinedAt = -60_000, before = () => {} } = {}) {
   const logs = []
   const held = await heldQueue(t, { bgWaitGraceMs: 150, log: line => logs.push(line), ...options })
   const { fx, history, call } = held
+  if (asks) {
+    fx.n.resolve = () => new Promise(() => {}) // the card stays open
+    fx.setControl({ askPermission: true })
+  }
   assert.deepEqual(await call('session.send', { assistant: true, text: 'Also check the tests.', client_msg_id: 'more', steer: true }), { ok: true })
-  await until('the message joins the turn', () => history.prompts().length === 2, SLOW)
+  await until('the message joins the turn', () => history.prompts().length === 2 && (!asks || fx.n.asked.length === 1), SLOW)
   const path = join(fx.agyDir, 'brain', SESSION, '.system_generated', 'logs', 'transcript_full.jsonl')
   const count = () => readFileSync(path, 'utf8').split('\n').filter(Boolean).length
   const step = value => appendJsonLine(path, { step_index: count(), source: 'MODEL', status: 'DONE', created_at: new Date().toISOString(), ...value })
@@ -7068,7 +7072,7 @@ async function failedJoinedTurn(t, { options, error = STREAM_ERROR, native = {},
   const ended = () => logs.filter(line => line.includes('"agy_joined_turn_failed"')).length
   const shown = () => (({ status, turn_error, turn_error_kind, turn_error_code, queued }) => ({ status, turn_error, turn_error_kind, turn_error_code, queued }))(fx.row())
   const cancels = () => fx.calls().filter(c => c.method === 'session/cancel').length
-  return { ...held, step, summary, ended, shown, cancels }
+  return { ...held, logs, step, summary, ended, shown, cancels }
 }
 
 for (const [what, error] of [
@@ -7076,24 +7080,24 @@ for (const [what, error] of [
   ['a used up quota', 'API error (attempt 1): RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. Your quota will reset after 3h.'],
   ['a lost sign-in', 'API error (attempt 1): 401 UNAUTHENTICATED: Request had invalid authentication credentials.'],
 ]) {
-  test(`${what} ends a turn that a message joined, whichever request agy leaves unanswered`, async t => {
-    const both = await failedJoinedTurn(t, { error })
-    both.history.respond(0)
-    both.history.respond(1)
-    await until('both requests answered', () => both.fx.runtime.idle() && both.fx.row()?.status !== 'working', SLOW)
-    const expected = both.shown()
-    assert.ok(expected.turn_error.includes(error.slice(0, 40)), expected.turn_error)
-    for (const answered of [[0], [1], []]) {
+  for (const [which, answered] of [['the first request', [0]], ['the second request', [1]], ['no request', []]]) {
+    test(`${what} ends a turn that a message joined when agy answers ${which}`, async t => {
+      const both = await failedJoinedTurn(t, { error })
+      both.history.respond(0)
+      both.history.respond(1)
+      await until('both requests answered', () => both.fx.runtime.idle() && both.fx.row()?.status !== 'working', SLOW)
+      const expected = both.shown()
+      assert.ok(expected.turn_error.includes(error.slice(0, 40)), expected.turn_error)
       const one = await failedJoinedTurn(t, { error })
       for (const index of answered) one.history.respond(index)
-      await until(`the turn ends with ${answered.length ? `only request ${answered[0]}` : 'no request'} answered`,
-        () => one.fx.runtime.idle() && one.fx.row()?.status !== 'working', SLOW)
+      await until('the turn ends', () => one.fx.runtime.idle() && one.fx.row()?.status !== 'working', SLOW)
       assert.deepEqual(one.shown(), expected)
       assert.equal(one.ended(), 1)
       assert.equal(one.cancels(), 0, 'agy is not told to stop')
-      assert.deepEqual(one.history.prompts(), ['Opening turn', 'Also check the tests.'], 'the runtime sends nothing by itself')
-    }
-  })
+      assert.deepEqual(one.logs.filter(line => line.includes('"agy_acp_error"')), [], 'giving a request up is no error of agy')
+      assert.deepEqual(one.history.prompts(), ['Opening turn', 'Also check the tests.'], 'nothing is sent again')
+    })
+  }
 }
 
 test('a message recorded before the error ends with the turn too, and a restart keeps the error', async t => {
@@ -7129,15 +7133,30 @@ for (const [what, options] of [
   })
 }
 
-test('a joined turn goes on when agy works again soon after the error', async t => {
-  const one = await failedJoinedTurn(t, { options: { bgWaitGraceMs: 1_000 } })
+for (const [what, value] of [
+  ['works again', { type: 'PLANNER_RESPONSE', content: 'Trying again.', tool_calls: [{ name: 'view_file', args: {} }] }],
+  ['still writes something down', { type: 'SYSTEM_MESSAGE', source: 'SYSTEM', content: 'Background command finished.' }],
+]) {
+  test(`a joined turn goes on while agy ${what} after the error`, async t => {
+    const one = await failedJoinedTurn(t, { options: { bgWaitGraceMs: 1_000 } })
+    one.history.respond(0)
+    for (let i = 0; i < 2; i++) {
+      await new Promise(r => setTimeout(r, 700)) // longer than the wait in all, shorter each time
+      one.step(value)
+      one.summary()
+    }
+    await new Promise(r => setTimeout(r, 500))
+    assert.equal(one.ended(), 0)
+    assert.equal(one.fx.row().status, 'working')
+  })
+}
+
+test('a joined turn goes on while agy waits for a permission', async t => {
+  const one = await failedJoinedTurn(t, { asks: true })
   one.history.respond(0)
-  await new Promise(r => setTimeout(r, 400))
-  one.step({ type: 'PLANNER_RESPONSE', content: 'Trying again.', tool_calls: [{ name: 'view_file', args: {} }] })
-  one.summary()
-  await new Promise(r => setTimeout(r, 1_200))
+  await new Promise(r => setTimeout(r, 900))
   assert.equal(one.ended(), 0)
-  assert.equal(one.fx.row().status, 'working')
+  assert.equal(one.fx.row().status, 'blocked')
 })
 
 test('stopping a joined turn that failed stays a stop', async t => {

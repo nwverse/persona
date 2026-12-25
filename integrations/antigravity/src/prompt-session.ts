@@ -42,6 +42,8 @@ export class PromptSession {
   #observer?: Request;
   #wake?: () => void;
   #settle?: (observe: boolean) => void;
+  #finish?: () => void;
+  #sending?: () => boolean;
 
   constructor(acp: PromptTransport, sessionId: string) {
     this.acp = acp;
@@ -53,8 +55,18 @@ export class PromptSession {
     return !!this.#observer && this.acp.proc === this.#child;
   }
 
+  /** A message is on its way into the turn: agy has not got its request yet. */
+  get sending() {
+    return !!this.#sending?.();
+  }
+
   wake() {
     this.#wake?.();
+  }
+
+  /** The turn is over though agy left a request of it unanswered: it goes on as if every request had been answered. */
+  finish() {
+    this.#finish?.();
   }
 
   settle(observe = true) {
@@ -120,6 +132,15 @@ export class PromptSession {
         onSent: () => { request.sent = true; latest = request; steer?.onSent(); },
       }).then(reply => completed(reply), failure => completed(undefined, failure));
     };
+    this.#sending = () => [...pending].some(request => !request.sent);
+    this.#finish = () => {
+      for (const request of pending) {
+        request.detached = true;
+        request.controller.abort();
+      }
+      pending.clear();
+      resolve({ result: { stopReason: "end_turn" } });
+    };
     this.#settle = observe => {
       // Keep one native receipt for the open session. Only this foreground owns the other requests.
       if (observe) this.#observer ??= [...pending].find(request => request.sent);
@@ -138,7 +159,7 @@ export class PromptSession {
       outcome = await promise;
       return outcome;
     } finally {
-      this.#settle = undefined;
+      this.#settle = this.#finish = this.#sending = undefined;
       options.stopSteering();
       // A cancelled turn owes its remaining prompts nothing: they belong to the turn that is over. Abort them at once
       // instead of draining them, which used to hold a Stop for up to 2 s after the reply had already ended.

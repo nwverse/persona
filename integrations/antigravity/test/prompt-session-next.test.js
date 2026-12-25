@@ -149,3 +149,27 @@ test('retryPrompt does not replay a turn whose exported step failed or cancelled
     assert.equal(sent, 0, `${status} must not trigger empty-prompt replay`)
   }
 })
+
+test('a finished session counts its open requests as answered and tells when a message is still on its way', async () => {
+  const requests = []
+  const acp = { proc: {}, prompt: (_id, _blocks, options) => new Promise(resolve => requests.push({ ...options, resolve })) }
+  const session = new PromptSession(acp, 's1')
+  let steer
+  const run = session.run([{ type: 'text', text: 'hold' }], {
+    cancelled: () => false, continuing: false, stopSteering: () => {}, startSteering: send => { steer = send },
+    drain: () => assert.fail('nothing is left to wait for'),
+  })
+  requests[0].onSent()
+  assert.equal(session.sending, false)
+  const sent = []
+  steer([{ type: 'text', text: 'more' }], { onSent: () => sent.push('more') })
+  assert.equal(session.sending, true, 'agy has not got the message yet')
+  requests[1].onSent()
+  assert.equal(session.sending, false)
+  session.finish()
+  assert.deepEqual(await run, { result: { stopReason: 'end_turn' } })
+  assert.deepEqual(requests.map(request => [request.detached(), request.signal.aborted]), [[true, true], [true, true]])
+  requests[1].resolve({ stopReason: 'cancelled' }) // too late to change anything
+  assert.deepEqual([session.open, session.sending, sent], [false, false, ['more']])
+  session.finish()
+})
