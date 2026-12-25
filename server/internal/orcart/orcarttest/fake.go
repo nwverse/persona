@@ -112,6 +112,12 @@ func Refuse(code, message string) any { return refusal{code: code, message: mess
 // refusal is Refuse's answer.
 type refusal struct{ code, message string }
 
+// Lose makes a handler's answer get lost: what it did stands, and the connection closes without a word of it.
+func Lose() any { return lost{} }
+
+// lost is Lose's answer.
+type lost struct{}
+
 // New starts a fake runtime in a fresh directory (TempDir).
 func New(t testing.TB) *Fake {
 	t.Helper()
@@ -237,6 +243,9 @@ func (f *Fake) serve(c net.Conn) {
 		}
 		if h != nil {
 			result = h(req.Params)
+		}
+		if _, gone := result.(lost); gone {
+			return
 		}
 		for range keepalive {
 			f.write(c, map[string]any{"_keepalive": true})

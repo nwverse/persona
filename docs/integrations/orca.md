@@ -245,6 +245,8 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
     `restoreFiles: true`; `filesRestored: true` answers `code_restored: true`. Orca puts the conversation back first and the files after it, so the files can
     fail alone: that is an error which says the conversation went back, `checkpoint_restore_failed` when the files are as before the rewind and `rewind_failed`
     when Orca put some back and could not undo it (`filesRollbackIncomplete`). A success without the files would read "no code changes after this message".
+    When an answer to either rewind gets lost, the bridge asks once more as the same operation, which Orca does once and answers as before. Without an answer then
+    either, and when Orca itself does not know (`outcome-unknown`), it is `rewind_failed`: nobody is told that nothing changed.
   - **Read receipts** (#41291, checked against Orca 1.4.322). The bridge polls `agentActivity.marks` once for all open chats
     on a host with `agent-activity.marks.v1`, including when `worktree.ps` is unchanged. The first reply is a snapshot.
     Later requests carry its epoch and revision. A null entry removes one mark and a reset replaces the snapshot.

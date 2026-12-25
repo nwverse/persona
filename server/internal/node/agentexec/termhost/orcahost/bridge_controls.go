@@ -3,6 +3,7 @@ package orcahost
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -210,7 +211,8 @@ const orcaRewindPages = 10
 // from the end and how many of the user's messages came after it (when given), and the chat goes back to before it
 // (agentSession.rewind, by its item and the journal's epoch). A message not where the app saw it, or a journal that
 // moved on meanwhile, is refused (rewind_mismatch) with nothing changed, and so are files (restore) Orca kept no
-// checkpoint of. Orca puts the files back after the conversation: when they do not follow, the error says so.
+// checkpoint of. Orca puts the files back after the conversation: when they do not follow, the error says so. When its
+// answer gets lost it is asked once more, as the same operation, which Orca does once.
 func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int, after *int, restore string) (any, error) {
 	st, files := b.status(ctx), restore == restoreCodeAndConversation
 	if !st.Has(orcart.CapChatRewind) {
@@ -270,7 +272,13 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 				return nil, err
 			}
 		}
-		done, err := b.c.Rewind(ctx, b.write(orca, ""), m.id, epoch, files)
+		w := b.write(orca, "")
+		done, err := b.c.Rewind(ctx, w, m.id, epoch, files)
+		if answerLost(err) {
+			if again, e := b.c.Rewind(ctx, w, m.id, epoch, files); !errors.Is(e, orcart.ErrNotRunning) {
+				done, err = again, e
+			}
+		}
 		switch reason := orcart.RewindRefusal(err); {
 		case err == nil:
 			b.reread(orca, true)
@@ -287,6 +295,9 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 				reply.Restore, reply.CodeRestored = restoreCodeAndConversation, true
 			}
 			return reply, nil
+		case answerLost(err): // also Orca's "outcome-unknown"
+			b.reread(orca, true)
+			return nil, rewindError(rewindFailed, "Orca did not say whether the chat went back. Reload it to see its history.")
 		case files && (reason == "workspace-busy" || reason == "checkpoint-unavailable"): // since it was asked for
 			return nil, orcaFilesRefusal(reason)
 		case reason == "stale-epoch":
@@ -299,6 +310,11 @@ func (b *Bridge) rewind(ctx context.Context, orca, prompt string, occurrence int
 		return nil, orcaWriteErr(err)
 	}
 	return nil, rewindError(rewindMismatch, "The message is not where the app saw it. Reload the chat and try again. Nothing was changed.")
+}
+
+// answerLost reports whether err leaves open what Orca did: the call got through, and no answer came back that says.
+func answerLost(err error) bool {
+	return err != nil && !orcart.Refused(err) && !errors.Is(err, orcart.ErrNotRunning)
 }
 
 // orcaFilesRefusal is why the files cannot go back with the conversation, from Orca's word for it

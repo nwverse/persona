@@ -532,6 +532,9 @@ func TestOrcaBridgeRewindFiles(t *testing.T) {
 		{"the checkpoint gone since", kept, refused("checkpoint-unavailable"), 1, "", "checkpoint_not_found", "orca_rewind_no_checkpoint"},
 		{"the files stayed", kept, went(map[string]any{"filesRestored": false}), 1, "", "checkpoint_restore_failed", "orca_rewind_files_failed"},
 		{"some of the files", kept, went(map[string]any{"filesRestored": false, "filesRollbackIncomplete": true}), 1, "", rewindFailed, "orca_rewind_files_partly"},
+		{"Orca's answer lost", kept, orcarttest.Lose(), 2, "", rewindFailed, ""},
+		{"Orca is not sure", kept, map[string]any{"ok": false, "refusal": map[string]any{"code": "agent_session_operation_unknown",
+			"message": "agent_session_rewind:outcome-unknown"}}, 2, "", rewindFailed, ""},
 	} {
 		o.Fake.Reset()
 		o.Fake.Handle("agentSession.rewindCheckpoint", func(map[string]any) any { return tc.checkpoint })
@@ -549,8 +552,8 @@ func TestOrcaBridgeRewindFiles(t *testing.T) {
 		asked, done := o.Fake.Params("agentSession.rewindCheckpoint"), o.Fake.Params("agentSession.rewind")
 		if len(asked) != 1 || asked[0]["sessionId"] != orcaisotest.CodexID || asked[0]["itemId"] != "u-1" || len(done) != tc.rewinds {
 			t.Errorf("%s: asked %v, rewound %v", tc.name, asked, done)
-		} else if tc.rewinds == 1 && (done[0]["itemId"] != "u-1" || done[0]["restoreFiles"] != true) {
-			t.Errorf("%s: rewound %v", tc.name, done)
+		} else if tc.rewinds > 0 && (done[0]["itemId"] != "u-1" || done[0]["restoreFiles"] != true || fmt.Sprint(done[0]) != fmt.Sprint(done[len(done)-1])) {
+			t.Errorf("%s: rewound %v", tc.name, done) // asked again, it is the same operation
 		}
 	}
 	o.Fake.Reset()
