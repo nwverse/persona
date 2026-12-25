@@ -58,6 +58,12 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			a.Limit = 40
 		}
 		messages, limit := a.Messages == nil || *a.Messages, min(a.Limit, 200)
+		if guestPartition(ctx) != "" && !scoped && !meetingtools.IsRoomScope(ctx) {
+			if reader, ok := c.memorySource.(memorySearchReader); ok && reader.PrimaryMemoryConfigured() {
+				hits := c.searchRecall(ctx, e, a.Query, a.Kind, messages, limit)
+				return c.formatSearchToolOutput(ctx, a.Query, "", 0, 0, nil, false, false, false, false, kbwire.SearchStopComplete, kbwire.SearchCauseNone, hits...)
+			}
+		}
 		var skipPath func(rel string) bool
 		var scrubText func(rel, raw string) string
 		if scoped {
@@ -134,7 +140,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			return "", parentErr
 		}
 		var semantic []assistantwire.KBSemanticMatch
-		if skipPath == nil {
+		if skipPath == nil || scoped && guestPartition(ctx) != "" && !meetingtools.IsRoomScope(ctx) {
 			semantic = c.searchRecall(ctx, e, a.Query, a.Kind, messages, limit)
 		}
 		return c.formatSearchToolOutput(ctx, a.Query, out, total, hitCount, ids, truncated, aliasExpanded, partial,

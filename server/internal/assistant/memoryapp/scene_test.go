@@ -305,9 +305,7 @@ func TestMainFactQueryBudgetAndDedup(t *testing.T) {
 	for i, text := range []string{strings.Repeat("x", 1600), "warehouse delivery today", "warehouse delivery today", "warehouse delivery later", "warehouse delivery tomorrow", "warehouse delivery next week"} {
 		entries = append(entries, Entry{record: wire.MemoryEntry{ID: strconv.Itoa(i), Status: "active", Layer: "fact", Text: text}}.AtSource("source", true, true))
 	}
-	matches := MainFactMatcher("Warehouse delivery")
-	if !matches(entries[1]) || matches(entries[1].AtSource("source", true, false)) || !MainFactMatcher("freight")(entries[1]) ||
-		!MainFactMatcher("warehouse delivery 1234567")(entries[1]) {
+	if !entries[1].AutoFact() || entries[1].AtSource("source", true, false).AutoFact() {
 		t.Fatal("query evidence")
 	}
 	d := memrecall.NewTurnDedup()
@@ -317,5 +315,21 @@ func TestMainFactQueryBudgetAndDedup(t *testing.T) {
 	}
 	if text, _ := MainFacts(entries[:5], "English", d, strings.ToLower); text != "" {
 		t.Fatal("repeated fact")
+	}
+}
+
+func TestAutoFactPolicy(t *testing.T) {
+	fact := Entry{sceneMatched: true, record: wire.MemoryEntry{Layer: "fact", Status: "active"}}
+	for _, change := range []func(*Entry){
+		func(e *Entry) { e.record.Subjects = []string{"track:health"} },
+		func(e *Entry) { e.record.Standing = true },
+		func(e *Entry) { e.where = &proto.AssistantEntryWhere{} },
+		func(e *Entry) { e.record.Layer = "stance" },
+	} {
+		e := fact
+		change(&e)
+		if e.AutoFact() {
+			t.Fatal("ineligible automatic fact")
+		}
 	}
 }

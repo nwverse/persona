@@ -174,18 +174,6 @@ func RecallCandidates(pool []Entry, visible []proto.AssistantEntry) []memrecall.
 	return candidates
 }
 
-// MainFactMatcher accepts semantically ranked results even without overlapping words.
-// The provider ranks semantic matches. Local policy decides eligibility.
-func MainFactMatcher(query string) func(Entry) bool {
-	if strings.TrimSpace(query) == "" {
-		return nil
-	}
-	return func(e Entry) bool {
-		r := e.record
-		return e.sceneMatched && r.Layer == "fact" && r.Domain != "health" && r.OriginSpace == "" && len(r.Categories) == 0 && !r.Standing && e.where == nil && e.who == nil && e.when == nil
-	}
-}
-
 // MainFacts renders only policy-selected facts, in provider order. Charge
 // the actual prompt including the heading and skip oversized lines whole.
 func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string) (string, []proto.AssistantEntry) {
@@ -200,14 +188,14 @@ func MainFacts(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm fu
 		line := textfmt.OneLine(prompts.ContextBody(e.Guarded(lang)))
 		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line})
 		next := prompts.RenderEntityMemory(d)
-		if len(next) > 1536 {
+		if len(next) > HandoffFactMax {
 			d.Entries = d.Entries[:len(d.Entries)-1]
 			continue
 		}
 		section = next
 		dedup.Add(id, key)
 		sent = append(sent, proto.AssistantEntry{ID: proto.AssistantEntryID(id), MemoryExtension: e.source})
-		if len(sent) == 3 {
+		if len(sent) == FactCount {
 			break
 		}
 	}

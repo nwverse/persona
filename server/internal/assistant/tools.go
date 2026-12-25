@@ -40,6 +40,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
@@ -389,6 +390,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		space, spaceKnown := s.selfSpace(ctx, self)
 		_, guest, guestErr := s.guestOf(ctx, machine, self)
 		policy := s.trackPolicy(ctx, space)
+		if guest && guestErr == nil && name == "kb_search" {
+			ctx = kbtools.WithGuestMemory(ctx, self)
+		} else if name == "kb_search" && guestErr == nil && !s.isMain(ctx, self) && memoryapp.SceneConfigured(s.memoryExtension) && s.isLeader(ctx, self) {
+			project, _ := s.leaderBoundProject(ctx, self)
+			ctx = kbtools.WithMemoryTopic(ctx, project)
+		}
 		ctx = kbrel.WithCaller(ctx, kbrel.Caller{Space: space, Known: spaceKnown && guestErr == nil, Guest: guest || guestErr != nil, NoKBWrite: policy.NoKBWrite,
 			SpaceDenyMainRead: func(target string) bool { return s.trackPolicy(ctx, target).DenyMainRead }})
 		// What kb_update writes is checked for plaintext credentials and track kb_write rules; known sensitive topic

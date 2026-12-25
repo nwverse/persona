@@ -93,7 +93,7 @@ func (c *memoryEngineConfig) validate() error {
 			return fmt.Errorf("memory engine %d: invalid byte budget or timeout", i+1)
 		}
 		for _, space := range b.Spaces {
-			if space != "" && !memoryEngineToken.MatchString(strings.TrimPrefix(space, "guest:")) {
+			if space != "" && !memoryEngineToken.MatchString(space) {
 				return fmt.Errorf("memory engine %d: invalid space", i+1)
 			}
 		}

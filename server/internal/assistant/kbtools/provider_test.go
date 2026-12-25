@@ -3,6 +3,7 @@ package kbtools_test
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,5 +27,21 @@ func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
 	r.Scene = append(r.Scene, extmgr.MemorySourceRead{Name: "new", Extension: "sample", Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "added", Text: "sample", Status: "active"}}}}, Drops: map[string]int{"where": 1}})
 	if b := read(); b.Tagged() || b.Budget() != 4096 || !slices.Equal(b.Names(), []string{"new", "pool"}) || b.Drops()["old"] != 2 || b.Drops()["sample/where"] != 1 || len(pool.Drops()) != 1 {
 		t.Fatal(b)
+	}
+}
+
+func TestSceneQueryPrivacyBeforeDispatch(t *testing.T) {
+	r := &kbtoolstest.SceneReader{Configured: true}
+	for _, query := range []string{"my API key", "my passphrase", "medical diagnosis"} {
+		kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}.WithQuery(query), false, memoryapp.Merged{})
+	}
+	if len(r.Asked) != 0 {
+		t.Fatal("private query reached an engine")
+	}
+	for _, query := range []string{"hi", strings.Repeat("x", 2049)} {
+		kbtools.ReadScene(t.Context(), r, memoryapp.Scene{}.WithQuery(query), false, memoryapp.Merged{})
+	}
+	if len(r.Asked) != 2 {
+		t.Fatal("automatic-only restrictions applied to explicit queries")
 	}
 }

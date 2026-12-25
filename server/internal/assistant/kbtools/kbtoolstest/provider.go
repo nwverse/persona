@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,4 +98,82 @@ func (r *SceneReader) MemorySceneReads(ctx context.Context, _ extmgr.MemoryReadB
 	deadline, _ := ctx.Deadline()
 	r.Budget = time.Until(deadline)
 	return r.Scene
+}
+
+type PoolReader struct {
+	Mu     sync.Mutex
+	Gen    uint64
+	Reads  int
+	Out    []extmgr.MemorySourceRead
+	OnRead func(n int)
+}
+
+func (f *PoolReader) MemorySourceReads(_ context.Context, b extmgr.MemoryReadBounds) []extmgr.MemorySourceRead {
+	f.Mu.Lock()
+	f.Reads++
+	n, out, onRead := f.Reads, f.Out, f.OnRead
+	f.Mu.Unlock()
+	if onRead != nil {
+		onRead(n)
+	}
+	if b.PageLimit != 200 || b.MaxPages != 250 || b.ReadTimeout != 2*time.Minute || b.TotalMost != 128<<20 ||
+		b.CallTimeout != 10*time.Second || b.AnswerMost != 1<<20 {
+		return []extmgr.MemorySourceRead{{Err: errors.New("unexpected bounds")}}
+	}
+	return out
+}
+
+func (f *PoolReader) MemorySourcesGeneration() uint64 {
+	f.Mu.Lock()
+	defer f.Mu.Unlock()
+	return f.Gen
+}
+
+// ReadsNow waits for the background cache refresh before checking the count.
+func (f *PoolReader) ReadsNow(t *testing.T, c interface{ Wait(context.Context) error }) int {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.Wait(waitCtx); err != nil {
+		t.Fatal("the background read did not finish in 5s")
+	}
+	f.Mu.Lock()
+	defer f.Mu.Unlock()
+	return f.Reads
+}
+
+// TurnReader counts only targeted engine calls. A legacy cache refresh
+// remains available even with no primary selected.
+type TurnReader struct {
+	platformtest.GuestExt
+	SceneReader
+	Block   bool
+	Primary int
+}
+
+func (r *TurnReader) PrimaryMemoryConfigured() bool { return r.Configured }
+func (r *TurnReader) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.MemoryReadBounds, _ wire.MemoryEntriesParams, _ bool) []extmgr.MemorySourceRead {
+	r.Primary++
+	if r.Block {
+		<-ctx.Done()
+	}
+	return nil
+}
+
+func (r *TurnReader) MemorySceneReads(ctx context.Context, b extmgr.MemoryReadBounds, p wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
+	rows := r.SceneReader.MemorySceneReads(ctx, b, p)
+	if r.Block {
+		<-ctx.Done()
+	}
+	return rows
+}
+
+func AssertTurnDeadline(t *testing.T, r *TurnReader, run func() string) {
+	t.Helper()
+	r.Configured, r.Block = true, true
+	start := time.Now()
+	got := run()
+	if elapsed := time.Since(start); got != "fixed snapshot" || elapsed < time.Second || elapsed > 1800*time.Millisecond || len(r.Asked) != 1 || r.Primary != 0 {
+		t.Fatalf("snapshot=%q elapsed=%s scene=%d primary=%d", got, elapsed, len(r.Asked), r.Primary)
+	}
 }

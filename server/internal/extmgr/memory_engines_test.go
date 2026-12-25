@@ -560,3 +560,29 @@ func TestSupplementalStandingGrant(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryAudienceAndTopic(t *testing.T) {
+	for _, tc := range []struct {
+		space, project, scope string
+		private               bool
+	}{
+		{"", "", "owner", true}, {"", "atlas", "worker", false}, {"team", "atlas", "space:team", false}, {"guest-abc", "", "guest:abc", false},
+	} {
+		p := wire.MemoryEntriesParams{Space: tc.space}
+		if tc.project != "" {
+			p.Projects = []string{tc.project}
+		}
+		client := memoryV2Caller{dataset: "example", includeAssistantOnly: tc.private, answerMost: 4096, memoryCaller: memoryEngineCaller(func(_ context.Context, _ string, params, out any) error {
+			req := params.(memoryEntriesV2)
+			if req.Scope != tc.scope || req.Topic != tc.project {
+				t.Fatal(req)
+			}
+			*out.(*json.RawMessage) = json.RawMessage(`{"contract_version":2,"dataset_id":"example","tagged":true,"entries":[]}`)
+			return nil
+		})}
+		var answer json.RawMessage
+		if err := client.Call(t.Context(), extwire.MethodMemoryEntries, p, &answer); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -3,20 +3,18 @@ package kbtools
 import (
 	"context"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
-	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
-const mainFactTimeout = 1200 * time.Millisecond
+const mainFactTimeout = memoryapp.MainReadTimeout
 
 // Match whole conversational turns only. A short name or a ticket number
 // remains useful even when it has no surrounding words.
@@ -24,9 +22,9 @@ const mainFactTimeout = 1200 * time.Millisecond
 var factFiller = lazyre.New(`^(嗯+|哦+|啊+|在吗|嗨|哈+|好的呢|可以|没问题|明白了?|知道了|对[的啊]?|进展呢?|有进展吗|有结果吗|说说|接着说|再说说|还有吗|好[的啊吧呀]?|行|是的|收到|谢谢|你好|继续[吧呢]?|然后呢?|[这那](个|事)?呢|[咋怎]么?样了?|如何了?|还有呢?|ok(ay)?|hi|hello|thanks|continue|goon|whatnext|howisitgoing)+$`)
 
 // i18n-ignore: matches credential requests in the original user query.
-var credentialTopic = lazyre.New(`密[码鑰钥碼]|秘钥|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access)key|accesstoken`)
+var credentialTopic = lazyre.New(`密[码鑰钥碼]|秘钥|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access)key|(access|refresh|bearer|api|auth)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
 
-func skipFactTurn(query string) bool {
+func compactQuery(query string) string {
 	compact := strings.Map(func(r rune) rune {
 		if r >= '！' && r <= '～' {
 			r -= '！' - '!'
@@ -36,7 +34,16 @@ func skipFactTurn(query string) bool {
 		}
 		return -1
 	}, query)
-	return compact == "" || factFiller.MatchString(compact) || credentialTopic.MatchString(compact)
+	return compact
+}
+
+func skipFactTurn(query string) bool {
+	compact := compactQuery(query)
+	return compact == "" || factFiller.MatchString(compact)
+}
+
+func memoryQueryAllowed(query string) bool {
+	return strings.TrimSpace(query) != "" && utf8.ValidString(query) && !strings.ContainsAny(query, "<\x00") && !credentialTopic.MatchString(compactQuery(query)) && !privateFactText(query)
 }
 
 func privateFactText(text string) bool {
@@ -51,11 +58,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	if !ok || !reader.PrimaryMemoryConfigured() || c.host.OutwardReader(ctx) || ctx.Err() != nil {
 		return nil
 	}
-	if len(query) > 2048 || !utf8.ValidString(query) || strings.ContainsAny(query, "<\x00") || skipFactTurn(query) || privateFactText(query) {
-		return nil
-	}
-	matches := memoryapp.MainFactMatcher(query)
-	if matches == nil {
+	if len(query) > 2048 || !memoryQueryAllowed(query) || skipFactTurn(query) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
@@ -69,20 +72,8 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 		return nil
 	}
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
-	bounds := extmgr.DefaultMemoryReadBounds()
-	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 2
-	reads := reader.PrimaryMemorySceneReads(ctx, bounds, params, true)
-	if ctx.Err() != nil {
-		return nil
-	}
-	var sources []memoryapp.SourceRead
-	for _, r := range reads {
-		if r.Err == nil && r.SceneMatched && len(r.Drops) == 0 {
-			sources = append(sources, memoryapp.ReadSource(r.Extension, r.Contribution, r.Dataset, r.Name, r.Pages, nil, true, false))
-		}
-	}
-	merged := memoryapp.MergeSearchSources(sources)
-	if !merged.Tagged() || len(merged.SemanticDrops()) != 0 {
+	merged, ok := recallPrimary(ctx, reader, params, true, mainRead)
+	if !ok {
 		return nil
 	}
 	var chats map[kbwire.SourceID]string
@@ -91,7 +82,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 		if ctx.Err() != nil {
 			return nil
 		}
-		if !matches(entry) {
+		if !entry.AutoFact() {
 			continue
 		}
 		text := entry.Assistant("").Text
@@ -107,7 +98,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 			return searchSourceMatches(src, "", "", true) && visibleRecallEntry(ctx, e, src, text, &chats)
 		}) {
 			out = append(out, entry)
-			if len(out) == 3 {
+			if len(out) == memoryapp.FactCandidates {
 				break
 			}
 		}

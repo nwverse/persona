@@ -65,7 +65,7 @@ type memoryEntriesV2 = ext.MemoryEntriesParams
 
 func memoryAudience(space string, private bool) string {
 	if space != "" && space != "main" {
-		if id, ok := strings.CutPrefix(space, "guest:"); ok {
+		if id, ok := strings.CutPrefix(space, "guest-"); ok {
 			return "guest:" + id
 		}
 		return "space:" + space

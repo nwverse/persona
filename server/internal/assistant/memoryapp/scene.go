@@ -59,6 +59,7 @@ func (e Entry) AllSources(allowed func(string) bool) bool {
 	return true
 }
 func (e Entry) SourceRef() string { return e.record.SourceRef }
+func (e Entry) Inferred() bool    { return e.record.Observation }
 func (e Entry) IsStanding() bool  { return e.record.Standing }
 
 // AtSource attaches the authenticated source and the page-level trust decision.
@@ -346,10 +347,10 @@ func Turn(ctx context.Context) (string, string) {
 	return facts[0], facts[1]
 }
 
-// WorkerFact excludes standing instructions and scoped entries whose
+// AutoFact excludes standing instructions and scoped entries whose
 // applicability a general worker lookup cannot establish.
-func (e Entry) WorkerFact() bool {
+func (e Entry) AutoFact() bool {
 	r := e.record
-	return e.sceneMatched && r.Layer == "fact" && e.domain() != "health" && r.OriginSpace == "" && len(r.Categories) == 0 &&
+	return e.sceneMatched && r.Status == "active" && r.Layer == "fact" && e.domain() != "health" && !slices.Contains(r.Subjects, "track:health") && r.OriginSpace == "" && len(r.Categories) == 0 &&
 		!r.Standing && e.where == nil && e.who == nil && e.when == nil
 }

@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -238,5 +239,108 @@ func TestExplicitWorkerShareRoundTrip(t *testing.T) {
 	}
 	if got := query(); strings.Contains(got, "metric") {
 		t.Fatal(got)
+	}
+}
+
+func TestHandoffSharedGrantAndRevocation(t *testing.T) {
+	h := newHost(t)
+	platformtest.ArchiveWriter(h.e.Store.Dir)(t, "projects/example/meta.json", `{"slug":"example"}`)
+	if _, err := h.e.PutUserDoc(kb.DocWrite{ID: retainedRememberID, Title: "Example", Body: "Example rule", Tags: []string{kb.RememberTag, kb.WorkerShareTag}}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	allowed := true
+	revoke := false
+	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		calls++
+		if private || len(p.Projects) != 1 || p.Projects[0] != "example" {
+			t.Fatal(p)
+		}
+		if revoke {
+			allowed = false
+		}
+		var rows []wire.MemoryEntry
+		for i, ref := range []string{"remember-" + retainedRememberID, "shared:" + retainedRememberID, "shared:" + strings.Repeat("0", 24) + ":" + retainedRememberID, "external:notes.md", "external:../unsafe.md", "shared:" + retainedRememberID} {
+			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", Text: fmt.Sprintf("result %d", i), SourceRef: ref})
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+	})
+	c := NewWithSync(h, reader)
+	run := func(q string) string {
+		rows := c.HandoffFacts(t.Context(), q, "example", "English", func(context.Context) bool { return allowed })
+		if len(rows) == 0 {
+			return ""
+		}
+		return memoryapp.RenderEntries(rows, "English")
+	}
+	if run("where is my API key") != "" || calls != 0 {
+		t.Fatal("query leaked")
+	}
+	got := run("deliver")
+	if len(got) > 1536 || strings.Count(got, "result") != 3 || strings.Contains(got, "result 0") || !strings.Contains(got, "result 3") {
+		t.Fatal(got)
+	}
+	revoke = true
+	if run("deliver") != "" || run("deliver") != "" || calls != 2 {
+		t.Fatal("lost authorization")
+	}
+}
+
+func TestGuestRecallIsBoundToAuthenticatedPartition(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "ordinary", kb.UserUpdate{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, space := range []string{"", "studio"} {
+		ctx := WithGuestMemory(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true, Guest: true, Space: space}), "session-one")
+		want := guestPartition(ctx)
+		if want == "" || want == "main" || space != "" && space != want {
+			t.Fatal(want)
+		}
+		c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+			if private || p.Space != want {
+				t.Fatal(p)
+			}
+			var rows []wire.MemoryEntry
+			for i, origin := range []string{"", "guest-other", "other", want, want} {
+				r := wire.MemoryEntry{OriginSpace: origin, SourceRef: "projects/ordinary/summary.md", ID: fmt.Sprint(i), Text: fmt.Sprintf("result %d", i), Status: "active", Layer: "fact"}
+				if i == 4 {
+					r.Categories = []string{"health"}
+				}
+				rows = append(rows, r)
+			}
+			return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+		}))
+		out, err := c.Tool(ctx, "kb_search", json.RawMessage(`{"query":"example"}`))
+		if err != nil || len(semanticResults(t, out)) != 1 || !strings.Contains(out, "result 3") {
+			t.Fatal(out, err)
+		}
+	}
+}
+
+func TestPrimaryQueryGateAndCandidateBudget(t *testing.T) {
+	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
+	calls := 0
+	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		calls++
+		var rows []wire.MemoryEntry
+		for i := range 8 {
+			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Text: fmt.Sprintf("delivery %d", i), Layer: "fact", SourceRef: ref, Status: "active"})
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+	})
+	c := NewWithSync(h, reader)
+	ctx := t.Context()
+	q := "show my API key"
+	c.MainFacts(ctx, q, nil)
+	c.searchRecall(ctx, h.e, q, "", true, 10)
+	c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { t.Fatal("private query admitted"); return "", "" }, t.Logf)(ctx, q)
+	c.HandoffFacts(ctx, q, "", "English", func(context.Context) bool { return true })
+	if calls != 0 {
+		t.Fatal(calls)
+	}
+	if facts := c.MainFacts(ctx, "delivery", nil); len(facts) != 6 || calls != 1 {
+		t.Fatal(len(facts), calls)
 	}
 }

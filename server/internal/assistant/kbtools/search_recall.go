@@ -2,9 +2,10 @@ package kbtools
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
@@ -15,8 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
-const semanticSearchTimeout = 1500 * time.Millisecond
-const semanticSearchMaxBytes = 6144
+const semanticSearchTimeout = memoryapp.SearchTimeout
+const semanticSearchMaxBytes = memoryapp.SearchBytes
 
 type memoryPersonalKey struct{}
 
@@ -34,12 +35,42 @@ type memorySearchReader interface {
 	PrimaryMemorySceneReads(ctx context.Context, bounds extmgr.MemoryReadBounds, scene wire.MemoryEntriesParams, includeAssistantOnly bool) []extmgr.MemorySourceRead
 }
 
-func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool, limit int) []assistantwire.KBSemanticMatch {
-	if c.host.OutwardReader(ctx) || !memoryPersonal(ctx) {
-		return nil
+type guestMemoryKey struct{}
+type memoryTopicKey struct{}
+
+// WithMemoryTopic binds an authenticated direction to its knowledge project.
+func WithMemoryTopic(ctx context.Context, project string) context.Context {
+	if project == "" {
+		return ctx
 	}
+	return context.WithValue(ctx, memoryTopicKey{}, project)
+}
+
+// WithGuestMemory binds the scope to a host-authenticated guest session,
+// never to a model argument. No raw session ID leaves the host.
+func WithGuestMemory(ctx context.Context, session string) context.Context {
+	if session == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, guestMemoryKey{}, fmt.Sprintf("guest-%.16x", sha256.Sum256([]byte(session))))
+}
+
+func guestPartition(ctx context.Context) string {
 	caller := kbrel.CallerFromContext(ctx)
-	if caller != nil && (!caller.Known || caller.Guest) {
+	id, _ := ctx.Value(guestMemoryKey{}).(string)
+	if caller == nil || !caller.Known || !caller.Guest || id == "" || strings.HasPrefix(caller.Space, "guest-") {
+		return ""
+	}
+	if caller.Space != "" && caller.Space != "main" {
+		return caller.Space
+	}
+	return id
+}
+
+func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool, limit int) []assistantwire.KBSemanticMatch {
+	caller := kbrel.CallerFromContext(ctx)
+	guest := guestPartition(ctx)
+	if guest == "" && (c.host.OutwardReader(ctx) || !memoryPersonal(ctx) || caller != nil && (!caller.Known || caller.Guest || strings.HasPrefix(caller.Space, "guest-"))) {
 		return nil
 	}
 	reader, ok := c.memorySource.(memorySearchReader)
@@ -51,7 +82,9 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		return nil
 	}
 	space := ""
-	if caller != nil {
+	if guest != "" {
+		space = guest
+	} else if caller != nil {
 		space = caller.Space
 	}
 	// The private read requires an explicit personal-memory grant and a known caller.
@@ -59,34 +92,42 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	includeAssistantOnly := personal && caller != nil && (space == "" || space == "main")
 	readCtx, cancel := context.WithTimeout(ctx, semanticSearchTimeout)
 	defer cancel()
-	reads := reader.PrimaryMemorySceneReads(readCtx, extmgr.DefaultMemoryReadBounds(), wire.MemoryEntriesParams{Query: query, Space: space}, includeAssistantOnly)
-	if readCtx.Err() != nil {
+	params := wire.MemoryEntriesParams{Query: query, Space: space}
+	if topic, _ := ctx.Value(memoryTopicKey{}).(string); guest == "" && topic != "" {
+		params.Projects = []string{topic}
+	}
+	merged, ok := recallPrimary(readCtx, reader, params, includeAssistantOnly, searchRead)
+	if !ok {
 		return nil
 	}
-	sources := make([]memoryapp.SourceRead, 0, len(reads))
-	for _, read := range reads {
-		sources = append(sources, memoryapp.ReadSource(read.Extension, read.Contribution, read.Dataset, read.Name, read.Pages, read.Drops, read.SceneMatched, read.Err != nil))
-	}
-	merged := memoryapp.MergeSearchSources(sources)
 	remaining := semanticSearchMaxBytes - 1 // brackets, with one separator charged per match below
 	seen := make(map[string]bool)
 	perSource := make(map[string]int)
+	inferred := make(map[string]bool)
 	var chatSources map[kbwire.SourceID]string
 	var out []assistantwire.KBSemanticMatch
 	for _, entry := range merged.RankedRecall(query) {
 		picked := entry.Assistant("")
 		ref := entry.SourceRef()
-		if picked.OriginSpace != space || len(picked.Category) != 0 || !searchSourceMatches(ref, kind, space, messages) {
+		if privateFactText(picked.Text) || picked.OriginSpace != space || len(picked.Category) != 0 || !searchSourceMatches(ref, kind, space, messages) {
 			continue
 		}
 		if !entry.AllSources(func(src string) bool {
+			if guest != "" {
+				if scope, scoped := ScopeOf(ctx); scoped && scope.SkipPath(e)(src) {
+					return false
+				}
+				if !kb.SearchPathMatches(src, kind, messages) {
+					return false
+				}
+			}
 			return searchSourceMatches(src, kind, space, messages) && visibleRecallEntry(readCtx, e, src, picked.Text, &chatSources)
 		}) {
 			continue
 		}
 		match := assistantwire.KBSemanticMatch{Engine: picked.MemoryExtension, ID: picked.ID, Text: picked.Text}
 		key := normalizeSearchText(match.Text)
-		if seen[key] || perSource[ref] >= 2 {
+		if seen[key] || entry.Inferred() && inferred[ref] || !entry.Inferred() && perSource[ref] >= 2 {
 			continue
 		}
 		size, clipped := fitSemanticMatch(&match, remaining-1)
@@ -94,7 +135,11 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 			break
 		}
 		remaining -= size + 1
-		perSource[ref]++
+		if entry.Inferred() {
+			inferred[ref] = true
+		} else {
+			perSource[ref]++
+		}
 		seen[key] = true
 		out = append(out, match)
 		if clipped || len(out) >= limit {
@@ -188,7 +233,10 @@ func retainedSourceEntity(ref string) (kind, id string, ok bool) {
 	}
 	if rest, shared := strings.CutPrefix(ref, "shared:"); shared {
 		digest, id, ok := strings.Cut(rest, ":")
-		return kb.KindDoc, id, ok && len(digest) == 24 && safeOpaqueSegment(id)
+		if !ok {
+			id = digest
+		}
+		return kb.KindDoc, id, safeOpaqueSegment(id) && !strings.Contains(id, ":") && (!ok || len(digest) == 24)
 	}
 	return "", "", false
 }
@@ -224,7 +272,7 @@ func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 	if kind, id, ok := retainedSourceEntity(ref); ok {
 		if kind == kb.KindDoc && !strings.HasPrefix(ref, "entity:") {
 			doc, found, err := e.Store.ItemStrict(kind, id)
-			return err == nil && found && kb.IsUserRemember(doc) && kb.RememberSource(doc) == ref && len(doc.SensitiveCategories) == 0 && !kb.DocSensitive(kb.SensitivityOfItem(doc))
+			return err == nil && found && !e.ArchiveHidden(kind, id) && kb.IsUserRemember(doc) && (kb.RememberSource(doc) == ref || workerSource(e, ref)) && len(doc.SensitiveCategories) == 0 && !kb.DocSensitive(kb.SensitivityOfItem(doc))
 		}
 		return searchEntityVisible(e, kind, id)
 	}
@@ -238,7 +286,7 @@ func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 // searchEntityVisible hides what the owner deleted or marked sensitive after the engine stored it.
 func searchEntityVisible(e *kb.Engine, kind, id string) bool {
 	sensitive, category, exists := e.EntitySensitivity(kind, id)
-	return exists && !kb.DocSensitive(sensitive, category)
+	return exists && !e.ArchiveHidden(kind, id) && !kb.DocSensitive(sensitive, category)
 }
 
 // visibleRecallEntry applies the same chat noise and source checks to search and automatic facts.
