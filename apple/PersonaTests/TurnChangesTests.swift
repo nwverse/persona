@@ -210,6 +210,28 @@ struct TurnChangesTests {
         #expect(rows.reversed().map(\.id) == [turn.id, "live", work.id])
     }
 
+    /// The HTML pages a reply shows (#41217) go where the answer goes, and so does the text still coming in after them.
+    @Test func processBlocksKeepAPageWithItsWords() throws {
+        func page(_ seq: Int) -> Item {
+            var page = item(seq, .visualization)
+            page.id = "\(seq)#1"
+            page.visualization = ReplyPage(path: "chart.html")
+            return page
+        }
+        var builder = ChatLines(openWork: [], includeTurnChanges: true, turnChangesCwd: "/workspace/app")
+        builder.processLayout = processLayout(order: [.answer, .thinking, .workSteps, .turnChanges])
+        let edit = sampleEditExchange()
+        let done = builder.build(blocks(edit + [page(4)]), live: nil)
+        #expect(Array(done.map(\.id).prefix(3)) == ["1#0", "4#0", "4#1"])
+        #expect(changeLines(done).first?.id == done.last?.id)
+
+        let shown = [edit[0], item(2, .text, text: "The first numbers:"), page(2), item(3, .toolUse, tool: "Bash", toolUseID: "b1")]
+        let running = builder.build(blocks(shown), live: "1#0", streaming: true)
+        let work = try #require(running.first(where: \.liveReplyBefore))
+        let rows = ChatLines.stackRows(lines: running, placed: ([:], []), kept: [], leading: [.live], liveBefore: work.id)
+        #expect(rows.reversed().map(\.id) == ["1#0", "2#1", "live", work.id])
+    }
+
     @Test func hiddenWorkStillAllowsTheExistingFoldRowToLoadThinking() {
         let fold = Fold(items: 3, tools: 1, thoughts: 1, until: nil, throughSeq: 4, throughID: "4#0")
         let items = [item(1, .text, role: "user", text: "An example"), item(2, .fold, fold: fold),
