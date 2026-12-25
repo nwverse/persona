@@ -61,6 +61,7 @@ import UniformTypeIdentifiers
     @ObservationIgnored private var datasetGenerations: [HealthHistory.Dataset: Int] = [:]
     @ObservationIgnored private var companionGeneration = 0
     @ObservationIgnored private var reportPreviewGenerations: [String: Int] = [:]
+    @ObservationIgnored private var scopeGeneration = 0
     @ObservationIgnored private var boundScope = ""
     @ObservationIgnored private let deps: Deps
     @ObservationIgnored let explicitManager: String?
@@ -81,9 +82,13 @@ import UniformTypeIdentifiers
     func currentScopeKey() -> String {
         let base = deps.api()?.config.url.absoluteString ?? ""
         let group = deps.hubGroup()
-        let manager = HealthHistory.effectiveManager(manager: explicitManager, defaultManager: deps.defaultManagerID()) ?? ""
+        let rawDefault = deps.defaultManagerID()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effective = HealthHistory.effectiveManager(
+            manager: explicitManager,
+            defaultManager: rawDefault.isEmpty ? nil : rawDefault
+        ) ?? ""
         let machine = deps.healthMachineID()
-        return "\(base)|\(group)|\(manager)|\(machine)|\(deps.isDemo())"
+        return "\(base)|\(group)|\(effective)|\(rawDefault)|\(machine)|\(deps.isDemo())"
     }
 
     func bindCurrentScopeIfNeeded() {
@@ -94,6 +99,7 @@ import UniformTypeIdentifiers
     }
 
     func resetAll() {
+        scopeGeneration += 1
         for ds in HealthHistory.Dataset.allCases {
             datasetGenerations[ds, default: 0] += 1
             states[ds] = DatasetState()
@@ -139,13 +145,14 @@ import UniformTypeIdentifiers
         await historyLoad
     }
 
-    func retry() async {
+    func retry(for target: HealthHistory.Dataset? = nil) async {
         bindCurrentScopeIfNeeded()
-        let st = currentState
+        let ds = target ?? dataset
+        let st = state(for: ds)
         if st.loadMoreError != nil && st.hasMore {
-            await loadDataset(dataset, append: true)
+            await loadDataset(ds, append: true)
         } else {
-            await loadDataset(dataset, append: false)
+            await loadDataset(ds, append: false)
         }
     }
 
@@ -168,6 +175,7 @@ import UniformTypeIdentifiers
             return
         }
 
+        let scopeGenAtStart = scopeGeneration
         let scopeAtStart = boundScope
         var st = state(for: ds)
         let afterCursor = append ? st.nextCursor : nil
@@ -185,6 +193,20 @@ import UniformTypeIdentifiers
         }
         states[ds] = st
 
+        defer {
+            if scopeGeneration == scopeGenAtStart,
+               boundScope == scopeAtStart,
+               datasetGenerations[ds] == gen {
+                var current = state(for: ds)
+                if append {
+                    current.loadingMore = false
+                } else {
+                    current.loading = false
+                }
+                states[ds] = current
+            }
+        }
+
         let query = HealthHistory.Query(
             after: afterCursor,
             limit: HealthHistory.defaultLimit,
@@ -196,7 +218,7 @@ import UniformTypeIdentifiers
             switch ds {
             case .intake:
                 let page = try await api.healthIntakeHistory(query: query)
-                guard !Task.isCancelled, datasetGenerations[ds] == gen, boundScope == scopeAtStart else { return }
+                guard !Task.isCancelled, scopeGeneration == scopeGenAtStart, datasetGenerations[ds] == gen, boundScope == scopeAtStart else { return }
                 var updated = state(for: ds)
                 updated.intakeRows = append
                     ? HealthHistory.appendUnique(existing: updated.intakeRows, incoming: page.changes, key: \.stableKey)
@@ -212,7 +234,7 @@ import UniformTypeIdentifiers
                 states[ds] = updated
             case .strength:
                 let page = try await api.healthStrengthHistory(query: query)
-                guard !Task.isCancelled, datasetGenerations[ds] == gen, boundScope == scopeAtStart else { return }
+                guard !Task.isCancelled, scopeGeneration == scopeGenAtStart, datasetGenerations[ds] == gen, boundScope == scopeAtStart else { return }
                 var updated = state(for: ds)
                 updated.strengthRows = append
                     ? HealthHistory.appendUnique(existing: updated.strengthRows, incoming: page.changes, key: \.stableKey)
@@ -228,7 +250,7 @@ import UniformTypeIdentifiers
                 states[ds] = updated
             case .samples:
                 let page = try await api.healthSamplesHistory(query: query)
-                guard !Task.isCancelled, datasetGenerations[ds] == gen, boundScope == scopeAtStart else { return }
+                guard !Task.isCancelled, scopeGeneration == scopeGenAtStart, datasetGenerations[ds] == gen, boundScope == scopeAtStart else { return }
                 var updated = state(for: ds)
                 updated.sampleRows = append
                     ? HealthHistory.appendUnique(existing: updated.sampleRows, incoming: page.changes, key: \.stableKey)
@@ -244,7 +266,7 @@ import UniformTypeIdentifiers
                 states[ds] = updated
             }
         } catch {
-            guard !Task.isCancelled, datasetGenerations[ds] == gen, boundScope == scopeAtStart else { return }
+            guard !Task.isCancelled, !error.isCancellation, scopeGeneration == scopeGenAtStart, datasetGenerations[ds] == gen, boundScope == scopeAtStart else { return }
             var updated = state(for: ds)
             updated.loaded = true
             updated.loading = false
@@ -267,6 +289,7 @@ import UniformTypeIdentifiers
             memoryLoaded = true
             return
         }
+        let scopeGenAtStart = scopeGeneration
         let scopeAtStart = boundScope
         companionGeneration += 1
         let gen = companionGeneration
@@ -284,7 +307,7 @@ import UniformTypeIdentifiers
         }()
 
         let (rRes, mRes) = await (reportsResult, memoryResult)
-        guard !Task.isCancelled, companionGeneration == gen, boundScope == scopeAtStart else { return }
+        guard !Task.isCancelled, scopeGeneration == scopeGenAtStart, companionGeneration == gen, boundScope == scopeAtStart else { return }
 
         switch rRes {
         case .success(let list):
@@ -314,17 +337,26 @@ import UniformTypeIdentifiers
         let machine = deps.healthMachineID()
         guard !machine.isEmpty else { return }
 
+        let scopeGenAtStart = scopeGeneration
         let scopeAtStart = boundScope
         reportPreviewGenerations[report.id, default: 0] += 1
         let gen = reportPreviewGenerations[report.id, default: 0]
         loadingReportPreviews.insert(report.id)
         reportPreviewErrors[report.id] = nil
 
+        defer {
+            if scopeGeneration == scopeGenAtStart,
+               boundScope == scopeAtStart,
+               reportPreviewGenerations[report.id] == gen {
+                loadingReportPreviews.remove(report.id)
+            }
+        }
+
         let defaultAPI = api.manager(HealthHistory.effectiveManager(manager: explicitManager, defaultManager: deps.defaultManagerID()))
         do {
             let content = try await defaultAPI.file(machine: machine, path: recordPath, cwd: nil)
             let decoded = await Self.decodeTextOffMain(content)
-            guard !Task.isCancelled, reportPreviewGenerations[report.id] == gen, boundScope == scopeAtStart else { return }
+            guard !Task.isCancelled, scopeGeneration == scopeGenAtStart, reportPreviewGenerations[report.id] == gen, boundScope == scopeAtStart else { return }
             loadingReportPreviews.remove(report.id)
             if let decoded, !decoded.isEmpty {
                 reportPreviews[report.id] = decoded
@@ -332,7 +364,7 @@ import UniformTypeIdentifiers
                 reportPreviewErrors[report.id] = String(localized: "No summary text available.")
             }
         } catch {
-            guard !Task.isCancelled, reportPreviewGenerations[report.id] == gen, boundScope == scopeAtStart else { return }
+            guard !Task.isCancelled, !error.isCancellation, scopeGeneration == scopeGenAtStart, reportPreviewGenerations[report.id] == gen, boundScope == scopeAtStart else { return }
             loadingReportPreviews.remove(report.id)
             reportPreviewErrors[report.id] = error.shown ?? error.localizedDescription
         }
@@ -369,7 +401,8 @@ import UniformTypeIdentifiers
 }
 
 /// Lazy `Transferable` NDJSON export payload for SwiftUI `ShareLink`.
-/// Downloads and writes the sanitized temporary NDJSON file off the main actor only when the user taps Export.
+/// Streams the sanitized NDJSON export directly to a bounded temporary file off the main actor
+/// only when the user taps Export, without buffering the full response in memory.
 nonisolated struct HealthHistoryExportFile: Transferable, Sendable {
     var dataset: HealthHistory.Dataset
     var api: APIClient
@@ -379,35 +412,13 @@ nonisolated struct HealthHistoryExportFile: Transferable, Sendable {
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .plainText) { item in
-            let exported = try await item.api.exportHealthHistory(item.dataset, query: item.query)
-            let url = try await Self.writeTempExport(data: exported.data, filename: exported.filename)
-            return SentTransferredFile(url, allowAccessingOriginalFile: true)
+            let exported = try await item.api.exportHealthHistory(
+                item.dataset,
+                query: item.query,
+                toDirectory: HealthHistory.defaultExportDirectory()
+            )
+            return SentTransferredFile(exported.fileURL, allowAccessingOriginalFile: true)
         }
         .suggestedFileName { $0.suggestedFilename }
-    }
-
-    /// Writes exported NDJSON into a bounded temporary folder off the main actor (Apple Perf P1 & P11).
-    @concurrent static func writeTempExport(data: Data, filename: String) async throws -> URL {
-        let dir = FileManager.default.temporaryDirectory
-            .appending(path: "persona-health-history-exports", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        // Prune stale temporary exports to keep disk usage bounded (P11).
-        if let existing = try? FileManager.default.contentsOfDirectory(
-            at: dir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ), existing.count >= 6 {
-            let sorted = existing.sorted { lhs, rhs in
-                let a = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                let b = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                return a < b
-            }
-            for old in sorted.prefix(max(0, sorted.count - 5)) {
-                try? FileManager.default.removeItem(at: old)
-            }
-        }
-        let target = dir.appending(path: filename)
-        try data.write(to: target, options: .atomic)
-        return target
     }
 }
