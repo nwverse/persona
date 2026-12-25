@@ -483,10 +483,10 @@ func TestMainFactsPrivateQueryAndLiveSource(t *testing.T) {
 	const query = "warehouse delivery"
 	calls := 0
 	tagged := true
-	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, includeAssistantOnly bool) []wire.MemoryEntriesResult {
 		calls++
-		if !private || p.Query != query || p.Space != "" || len(p.Layers) != 1 || p.Layers[0] != "fact" {
-			t.Fatalf("unexpected query %v", p)
+		if includeAssistantOnly || p.Query != query || p.Space != "" || len(p.Layers) != 1 || p.Layers[0] != "fact" {
+			t.Fatalf("unexpected automatic recall request %v, include assistant-only %t", p, includeAssistantOnly)
 		}
 		var rows []wire.MemoryEntry
 		for i, text := range []string{"warehouse delivery on Tuesday", "warehouse moved", "warehouse delivery health check bbb123456 failures=5", "warehouse delivery medical diagnosis", "warehouse delivery elsewhere", "warehouse delivery restricted", "warehouse delivery missing"} {
@@ -642,10 +642,10 @@ func TestSemanticResultsPreserveLexicalStop(t *testing.T) {
 func TestMainFactsScreensBeforeProvider(t *testing.T) {
 	h := newHost(t)
 	reads, checks := 0, 0
-	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, includeAssistantOnly bool) []wire.MemoryEntriesResult {
 		reads++
-		if !private || p.Query != "warehouse delivery" {
-			t.Fatal("unexpected shared query")
+		if includeAssistantOnly || p.Query != "warehouse delivery" {
+			t.Fatalf("unexpected screened recall request %v, include assistant-only %t", p, includeAssistantOnly)
 		}
 		return nil
 	}))
