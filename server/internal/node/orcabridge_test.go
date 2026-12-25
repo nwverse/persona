@@ -3,6 +3,7 @@ package node
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -121,7 +122,7 @@ func TestOrcaBridgeItemsBeforeTranscriptDecodeAsSpan(t *testing.T) {
 	if err := json.Unmarshal(raw, &page); err != nil {
 		t.Fatalf("hub can't read %s: %v", raw, err)
 	}
-	if len(page.Items) != 0 || page.History != "orca:ep-1" || page.ToSeq == nil || *page.ToSeq != 0 {
+	if len(page.Items) != 0 || page.History != "orca:ep-1.items2" || page.ToSeq == nil || *page.ToSeq != 0 {
 		t.Fatalf("page %s", raw)
 	}
 }
@@ -129,11 +130,11 @@ func TestOrcaBridgeItemsBeforeTranscriptDecodeAsSpan(t *testing.T) {
 // A Codex chat is listed once, as its Codex thread (the node lists no second row from Codex's history), named and placed
 // like a Claude chat, with how full its context is, which a Claude chat's transcript says instead. Its content is Orca's
 // journal: the work folds into one line that says what it did and opens into it, a long output is there whole. A message
-// goes to its Orca session.
+// goes to its Orca session. While the hub has it open, what the hub does not have comes to it unasked (#41424).
 func TestOrcaBridgeCodexChat(t *testing.T) {
 	o, long := orcaisotest.NewChats(t), strings.Repeat("ok  package\n", 4000)
 	o.CodexWorks(long)
-	n, _ := orcaBridgeNodeOn(t, o)
+	n, hub := orcaBridgeNodeOn(t, o)
 	waitFor(t, "the chat's context", func() bool { return listed(t, n)[orcaisotest.CodexID].ContextTokens == 52000 })
 	rows := listed(t, n)
 	s := rows[orcaisotest.CodexID]
@@ -166,7 +167,7 @@ func TestOrcaBridgeCodexChat(t *testing.T) {
 		More    *bool        `json:"more"`
 	}
 	call("session.items", `{"turns":2,"fold_work":true}`, &page)
-	if len(page.Items) != 3 || page.Items[1].Fold == nil || page.Items[2].Text != "The port is 8080 now." || page.History != "orca:ep-1" || page.ToSeq != 6 {
+	if len(page.Items) != 3 || page.Items[1].Fold == nil || page.Items[2].Text != "The port is 8080 now." || page.History != "orca:ep-1.items2" || page.ToSeq != 6 {
 		t.Fatalf("the chat %+v", page)
 	}
 	fold := page.Items[1].Fold
@@ -189,19 +190,18 @@ func TestOrcaBridgeCodexChat(t *testing.T) {
 	if sends := o.Fake.Params("agentSession.send"); len(sends) != 1 || sends[0]["envelope"].(map[string]any)["sessionId"] != orcaisotest.CodexID {
 		t.Fatalf("sends %v", sends)
 	}
+	call("session.watch", `{"since_seq":2,"history":"orca:ep-1.items2"}`, &struct{}{})
+	waitFor(t, "what the hub missed", func() bool { hub.mu.Lock(); defer hub.mu.Unlock(); return len(hub.items) > 0 })
+	if n.runtimes.resetWatches(); (orcaBridgeLocal{runtime: n.runtimeHost}).Watched(orcaisotest.CodexID) {
+		t.Fatal("the chat is open without a hub")
+	}
 	if bad := o.Fake.Invalid(); len(bad) > 0 {
 		t.Fatalf("Orca's schema refused %v", bad)
 	}
 }
 
 // orcaListedIDs are a map's keys, for a failure's message.
-func orcaListedIDs[V any](m map[string]V) []string {
-	var out []string
-	for k := range m {
-		out = append(out, k)
-	}
-	return out
-}
+func orcaListedIDs[V any](m map[string]V) []string { return slices.Collect(maps.Keys(m)) }
 
 // A chat with no turn yet is not in worktree.ps, only among Orca's chat tabs: it is listed at once, under Orca's own
 // session id (it has no Claude session yet), read from its journal. Its first message makes Claude's session and

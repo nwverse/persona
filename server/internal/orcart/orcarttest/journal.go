@@ -20,7 +20,8 @@ import (
 //   - a cursor of another epoch or past the last event is refused in either direction, and an after page also from an
 //     event Orca has forgotten (reset);
 //   - an output or a patch past 16 KiB is cut on a page (truncated, and the row shortened) and whole in
-//     agentSession.item.
+//     agentSession.item;
+//   - the row of a message somebody sends is the one that moves, once (journal_sent.go).
 //
 // A tool call and a file change are rows of their own (kind "tool-call", "diff"), never blocks of a message.
 type Journal struct {
@@ -30,6 +31,8 @@ type Journal struct {
 	rows   []*journalRow // in the order they were first written
 	forgot int           // the events up to this number are gone (Forget)
 	most   int           // the most rows of a page, whatever its limit (Short); 0: its limit
+
+	working bool // a turn runs (Work)
 }
 
 type journalRow struct {
@@ -38,6 +41,7 @@ type journalRow struct {
 	revision int
 	agent    string
 	body     Params
+	sent     *journalSent // of a message somebody sent (Submit)
 }
 
 const (
@@ -168,8 +172,8 @@ func (j *Journal) pageLocked(params Params, rows []*journalRow, older, newer boo
 	for i, row := range rows {
 		items[i] = row.wire(journalCut)
 	}
-	return Params{"sessionId": params["sessionId"], "epoch": j.epoch, "fence": 3, "working": false, "direction": params["direction"],
-		"items": items, "removedItemIds": []any{}, "hasOlder": older, "hasNewer": newer,
+	return Params{"sessionId": params["sessionId"], "epoch": j.epoch, "fence": 3, "working": j.working, "direction": params["direction"],
+		"items": items, "removedItemIds": []any{}, "submissions": submissions(rows), "hasOlder": older, "hasNewer": newer,
 		"window":     Params{"nextCursor": Params{"epoch": j.epoch, "sequence": next}},
 		"liveCursor": Params{"epoch": j.epoch, "sequence": len(j.events)}}
 }

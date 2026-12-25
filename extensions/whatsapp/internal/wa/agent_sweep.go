@@ -1326,7 +1326,7 @@ func (a *agentRunner) supersededSameChatLocked(r *AgentRun) (hasNewer, settled, 
 // without emitting a separate chat reply or failure notice.
 func (a *agentRunner) settleMergedRun(ctx context.Context, r *AgentRun, expectedState string, expectedReplies int, answered bool, mergedInto string, now time.Time) {
 	a.mu.Lock()
-	still := r.State == expectedState && r.Replies == expectedReplies
+	still := a.runActiveLocked(r) && r.State == expectedState && r.Replies == expectedReplies
 	if still {
 		end := now.UTC()
 		if answered {
@@ -1393,12 +1393,17 @@ func (a *agentRunner) sweep(ctx context.Context, now time.Time) {
 	allowed := running[:0]
 	for _, r := range running {
 		a.mu.Lock()
+		if !a.runActiveLocked(r) {
+			a.mu.Unlock()
+			continue
+		}
 		age := now.Sub(r.StartedAt)
 		hasFallback := r.PendingFallbackBody != ""
 		if age > agentKeep {
 			ended := now.UTC()
 			r.State = "failed"
 			r.EndedAt = &ended
+			r.StopPending = false
 			r.PendingFallbackBody, r.PendingFallbackError = "", ""
 		}
 		a.mu.Unlock()
@@ -1476,29 +1481,38 @@ func (a *agentRunner) sweep(ctx context.Context, now time.Time) {
 		if r.SessionID == "" {
 			return false
 		}
+		a.mu.Lock()
+		gen := a.accountGen
+		refresh := false
 		if !todosFetched {
 			age := now.Sub(a.todoReadAt)
-			refresh := a.todoReadAt.IsZero() || age < 0 || age >= agentTodoReadTTL
+			refresh = a.todoReadAt.IsZero() || age < 0 || age >= agentTodoReadTTL
 			if !refresh {
-				a.mu.Lock()
 				knownBaseline := r.WaitRev > 0 || r.WaitUpdatedAt != nil
 				unchangedTime := sess.UpdatedAt.IsZero() || (r.WaitUpdatedAt != nil && sess.UpdatedAt.Equal(*r.WaitUpdatedAt))
 				refresh = r.State != "waiting" || r.WaitBaselinePending || waitTurnAdvancedLocked(r, sess) ||
 					!unchangedTime || (!r.WaitOpenTodos && (!knownBaseline || a.todoCache[r.SessionID]))
-				a.mu.Unlock()
-			}
-			if refresh {
-				a.todoCache = a.openTodoSessions(ctx)
-				a.todoReadAt = now
-				todosFetched = true
 			}
 		}
-		return a.todoCache[r.SessionID]
+		cached := a.todoCache[r.SessionID]
+		a.mu.Unlock()
+		if refresh {
+			fetched := a.openTodoSessions(ctx)
+			a.mu.Lock()
+			if a.isAccountGenLocked(gen) {
+				a.todoCache = fetched
+				a.todoReadAt = now
+			}
+			a.mu.Unlock()
+			todosFetched = true
+			return fetched[r.SessionID]
+		}
+		return cached
 	}
 
 	for _, r := range running {
 		a.mu.Lock()
-		if !r.isOpen() {
+		if !a.runActiveLocked(r) || !r.isOpen() {
 			a.mu.Unlock()
 			continue
 		}
@@ -1517,6 +1531,7 @@ func (a *agentRunner) sweep(ctx context.Context, now time.Time) {
 			ended := now.UTC()
 			r.State = "failed"
 			r.EndedAt = &ended
+			r.StopPending = false
 			r.PendingFallbackBody, r.PendingFallbackError = "", ""
 		}
 		a.mu.Unlock()
@@ -1895,7 +1910,7 @@ func (a *agentRunner) sweep(ctx context.Context, now time.Time) {
 		}
 
 		a.mu.Lock()
-		still := r.State == state && r.Replies == replies && (tr.anchored || !a.supersededByNewerRunLocked(r))
+		still := a.runActiveLocked(r) && r.State == state && r.Replies == replies && (tr.anchored || !a.supersededByNewerRunLocked(r))
 		if still {
 			r.EmptySince = nil
 			r.BackgroundWaitSince = nil

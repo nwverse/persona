@@ -508,8 +508,10 @@ type Message struct {
 	ChatKind    ChatKind `json:"chat_kind,omitempty"`
 	ChatMembers int      `json:"chat_members,omitempty"` // the chat's members, the owner included; 0 unknown
 	TopicID     string   `json:"topic_id,omitempty"`
-	Context     string   `json:"context,omitempty"`
-	Owner       *bool    `json:"owner,omitempty"`
+	// TopicRoot is the verified group-topic root for a visitor request; routing metadata, never owner context.
+	TopicRoot string `json:"topic_root,omitempty"`
+	Context   string `json:"context,omitempty"`
+	Owner     *bool  `json:"owner,omitempty"`
 	// Guest is an opt-in private-DM visitor descriptor. The manager verifies it; it is not owner authority.
 	Guest          *wire.ChannelGuestIdentity `json:"guest,omitempty"`
 	Images         []Blob                     `json:"images,omitempty"`

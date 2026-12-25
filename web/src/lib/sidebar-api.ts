@@ -185,6 +185,9 @@ export function noteSidebarRow(row: Element, now = Date.now()) {
 /** Under what key a bot's row also stands for the chat it opens, whose own row has `key` (lib/child-sessions.ts sessionRowKey). */
 export const botRowKey = (key: string) => `bot:${key}`;
 
+/** The chat row key behind a `botRowKey`, or `null` for any other sidebar key. */
+export const botChatKey = (key: string): string | null => (key.startsWith("bot:") ? key.slice(4) : null);
+
 /** The key of the row that is brought into view for the page that has just opened (views/SidebarParts.tsx useSidebarGlide).
  *  A bot's chat has two: the bot's is the one, however the chat was opened, unless its own in the Agents list was pressed.
  *  `from`: the page before. A bot's address has just become its chat, and the bots' rows may still be on their way. */

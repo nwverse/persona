@@ -113,7 +113,6 @@ func NewWithDepsHub(backend Backend, store *Store, dataDir string, zone *time.Lo
 		sentReply: map[string]time.Time{},
 		avatars:   map[string]connector.Media{},
 	}
-	c.agent = newAgentRunner(c, dataDir, hub, rpc)
 	if backend != nil {
 		if acc, jid, lid := backend.AccountInfo(); jid != "" {
 			c.selfJID = jid
@@ -126,6 +125,7 @@ func NewWithDepsHub(backend Backend, store *Store, dataDir string, zone *time.Lo
 			}
 		}
 	}
+	c.agent = newAgentRunner(c, dataDir, hub, rpc)
 	return c
 }
 
@@ -205,20 +205,30 @@ func (c *Conn) switchAccount(jid, lid string) {
 	c.mu.Lock()
 	prev := NormalizeJID(c.selfJID)
 	c.mu.Unlock()
-	wiped := prev != "" && norm != "" && prev != norm
+	accountChanged := prev != "" && norm != "" && prev != norm
+	if accountChanged {
+		c.clearSessionCaches()
+		if c.agent != nil {
+			c.agent.resetForAccountChange()
+		}
+	}
+	storeWiped := false
 	if jid != "" && c.store != nil {
-		if storeWiped, _ := c.store.ResetForAccountWithReport(jid); storeWiped {
-			wiped = true
+		if wiped, _ := c.store.ResetForAccountWithReport(jid); wiped {
+			storeWiped = true
 		}
 		if lid != "" {
 			_ = c.store.PutLIDMapping(lid, jid)
 		}
 	}
-	if wiped {
+	if storeWiped && !accountChanged {
 		c.clearSessionCaches()
 		if c.agent != nil {
 			c.agent.resetForAccountChange()
 		}
+	}
+	if norm != "" && c.agent != nil {
+		c.agent.reconcileAccount(norm)
 	}
 }
 
@@ -342,12 +352,12 @@ func (c *Conn) callbacks() BackendCallbacks {
 			c.mu.Unlock()
 		},
 		OnLoggedOut: func(reason string) {
-			if c.store != nil {
-				_ = c.store.Wipe()
-			}
-			c.clearSessionCaches()
 			if c.agent != nil {
 				c.agent.resetForAccountChange()
+			}
+			c.clearSessionCaches()
+			if c.store != nil {
+				_ = c.store.Wipe()
 			}
 			c.mu.Lock()
 			c.selfJID, c.selfLID = "", ""

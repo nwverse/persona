@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -1169,7 +1170,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 			}
 		}
 		if text, err := n.readPane(wait, pane, "visible", screen.DialogLines); err == nil {
-			if codexSignInScreen(text) {
+			if codexstart.SignInScreen(text) {
 				return codexNotLoggedIn()
 			}
 			if reason := startupErrorLine(text, "Error: Failed to resume session", "Failed to resume session"); reason != "" {

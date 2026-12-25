@@ -47,6 +47,7 @@ type SaveSnapshot struct {
 	detached       bool   // true when written after releasing Store.mu
 	stagedOff      int64  // history staging log bytes the snapshot covers
 	frozen         uint64 // published copy-on-write generation: entries at or below it are not changed in place
+	kbProjects     []entry.KBProject
 	written        bool
 	committed      bool // true only when this snapshot actually wrote sidecars + state.json (not superseded)
 }
@@ -98,6 +99,10 @@ func (s *Store) prepareSaveLocked(detach bool) (*SaveSnapshot, error) {
 		recClearedSeq = maps.Clone(s.recClearedSeq)
 	}
 	s.recMu.Unlock()
+	var kbProjects []entry.KBProject
+	if s.S != nil && s.S.Exits != nil {
+		kbProjects = entry.SealKBProjects(s.S.Exits.Projects)
+	}
 	p := &SaveSnapshot{
 		st:             s,
 		seq:            s.saveSeq,
@@ -115,6 +120,7 @@ func (s *Store) prepareSaveLocked(detach bool) (*SaveSnapshot, error) {
 		msLazy:         s.S.msLazy,
 		coldLazy:       s.S.coldLazy,
 		frozen:         s.publishedGen,
+		kbProjects:     kbProjects,
 	}
 	if p.dirtyBase == nil {
 		p.dirtyBase = map[string]string{}
@@ -425,6 +431,8 @@ func (s *Store) writeSnapshotSaveMuLocked(p *SaveSnapshot) error {
 	p.written = true
 	p.committed = true
 	s.lastSavedSeq = p.seq
+	s.kbProjects = p.kbProjects
+	s.kbProjectsLoaded = true
 	s.stateSaveCount.Add(1)
 	if fi, serr := os.Stat(path); serr == nil {
 		s.stateFileBytes.Store(fi.Size())

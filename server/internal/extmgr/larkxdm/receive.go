@@ -221,7 +221,7 @@ func (s *Service) init() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.seen == nil {
-		s.seen = map[string]time.Time{}
+		s.seen = map[string]seenRequest{}
 	}
 	if s.hours == nil {
 		s.hours = map[string][]time.Time{}
@@ -234,17 +234,21 @@ func (s *Service) init() {
 	}
 }
 
-// Take reserves one request: "", duplicate, busy or rate_limited.
+// Take reserves one request: "", duplicate, ignored, busy or rate_limited. A duplicate of an admitted or still
+// pending request is an idempotent receipt; a duplicate of a topic-gate miss stays ignored.
 func (s *Service) Take(key, messageID string, now time.Time, hourly, daily int) string {
 	s.init()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, at := range s.seen {
-		if now.Sub(at) > 24*time.Hour {
+	for id, req := range s.seen {
+		if now.Sub(req.at) > 24*time.Hour {
 			delete(s.seen, id)
 		}
 	}
-	if _, ok := s.seen[messageID]; ok {
+	if req, ok := s.seen[messageID]; ok {
+		if req.outcome == seenIgnored {
+			return "ignored"
+		}
 		return "duplicate"
 	}
 	if s.running[key] {
@@ -262,11 +266,42 @@ func (s *Service) Take(key, messageID string, now time.Time, hourly, daily int) 
 		s.hours[key], s.days[key] = hour, day
 		return "rate_limited"
 	}
-	s.seen[messageID] = now
+	s.seen[messageID] = seenRequest{at: now, outcome: seenPending}
 	s.hours[key] = append(hour, now)
 	s.days[key] = append(day, now)
 	s.running[key] = true
 	return ""
+}
+
+// outcome reports the recorded state of a message id, or "" when it is unknown or expired.
+func (s *Service) outcome(messageID string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if req, ok := s.seen[messageID]; ok {
+		return req.outcome
+	}
+	return ""
+}
+
+// MarkAdmitted records that the assistant accepted the request. A later transport retry then receives the same
+// positive acknowledgement without starting another turn.
+func (s *Service) MarkAdmitted(messageID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if req, ok := s.seen[messageID]; ok {
+		req.outcome = seenAdmitted
+		s.seen[messageID] = req
+	}
+}
+
+// MarkIgnored records that the topic gate deliberately did not start a turn, so retries keep the silent semantics.
+func (s *Service) MarkIgnored(messageID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if req, ok := s.seen[messageID]; ok {
+		req.outcome = seenIgnored
+		s.seen[messageID] = req
+	}
 }
 
 // Release forgets an assistant rejection so a retry of the same id is not a duplicate and the failed hand-over does
@@ -274,7 +309,7 @@ func (s *Service) Take(key, messageID string, now time.Time, hourly, daily int) 
 func (s *Service) Release(key, messageID string, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.seen[messageID].Equal(at) {
+	if req, ok := s.seen[messageID]; ok && req.at.Equal(at) {
 		delete(s.seen, messageID)
 	}
 	s.hours[key] = dropTime(s.hours[key], at)
@@ -333,7 +368,15 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 	case "busy":
 		h.Audit("refused", guestBusy, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		return true, &rpc.Error{Code: assistantwire.CodeGuestBusy, Message: "another visitor request is being handed over"}
+	case "duplicate":
+		// The first hand-over already reserved this message id and may have started its turn; its receipt can be
+		// lost on the transport. Recover the same positive acknowledgement so the connector binds the answer target
+		// to this request, without calling the assistant a second time.
+		h.Audit("duplicate", "", map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
+		return true, nil
 	default:
+		// "ignored" repeats a topic-gate miss and "rate_limited" a throttled request: both stay silent to the
+		// connector's answer guard.
 		h.Audit("refused", why, map[string]any{"chat_id": m.ChatID, "request_id": m.ID})
 		return true, m.refused()
 	}
@@ -385,6 +428,7 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 				reason = "topic_miss"
 			}
 			h.Audit("ignored", reason, map[string]any{"request_id": m.ID})
+			s.MarkIgnored(m.ID)
 			return true, err
 		}
 		s.Release(key, m.ID, now)
@@ -394,8 +438,11 @@ func (s *Service) Receive(ctx context.Context, h Host, raw json.RawMessage) (boo
 			reason = re.Code
 		}
 		h.Audit("failed", reason, map[string]any{"request_id": m.ID})
+		return true, err
 	}
-	return true, err
+	// The assistant accepted the request. Keep the id as admitted so a retried receipt is idempotent.
+	s.MarkAdmitted(m.ID)
+	return true, nil
 }
 
 // Audit forwards assistant metadata with the fixed larkx_dm_ prefix. No question or draft is accepted.

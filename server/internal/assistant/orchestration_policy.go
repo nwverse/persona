@@ -467,23 +467,20 @@ func (s *Service) maxReworkRounds(ctx context.Context) int { return maxReworkRou
 func (s *Service) setMaxReworkRounds(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 	before := s.maxReworkRounds(ctx)
 	next, unchanged, savedMsg, cardFn, err := autonomy.MaxReworkRoundsChange(raw, before, maxTotalReworkRounds, maxReworkRoundsKey, s.store() != nil)
-	if err != nil {
-		return nil, err
+	if err != nil || unchanged {
+		return &ownChange{summary: savedMsg}, err
 	}
-	if unchanged {
-		return &ownChange{summary: savedMsg}, nil
-	}
+	assign := func(v *Settings) error { v.MaxReworkRounds = &next; return nil }
 	return &ownChange{
 		cardText: cardFn,
 		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.MaxReworkRounds = &next; return nil }); err != nil {
+			if _, err := s.updateSettings(ctx, assign); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)
 			return savedMsg, nil
 		},
-		reversible: s.settingsReversible(ctx, before, next, func(v Settings) any { return v.MaxReworkRounds },
-			func(v *Settings) error { v.MaxReworkRounds = &next; return nil }, savedMsg, nil),
+		reversible: s.settingsReversible(ctx, before, next, func(v Settings) any { return v.MaxReworkRounds }, assign, savedMsg, nil),
 	}, nil
 }
 

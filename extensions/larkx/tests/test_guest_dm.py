@@ -500,6 +500,31 @@ class GuestDMTest(unittest.TestCase):
         with self.assertRaises(RpcError):
             self.answer()
 
+    def test_retry_after_lost_receipt_registers_target_on_idempotent_ack(self):
+        # The first receive starts the turn but its response is lost; the hub answers the same id with an
+        # idempotent success. The retry must register the answer target exactly once.
+        calls = []
+
+        def lose_first_then_ack(method, params):
+            calls.append(params)
+            if len(calls) == 1:
+                raise OSError("response lost")
+            return {}
+
+        self.hub.call = lose_first_then_ack
+        m = guest_message()
+        self.store.add_message(m, "", False)
+        with mock.patch("larkx_persona.connector.AGENT_RETRY_SECONDS", [0, 0, 0]):
+            self.c._hand_over_guest(m, {"id": m["id"]})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([c["message"]["id"] for c in calls], ["g1", "g1"])
+        row = self.store.guest_request("g1")
+        self.assertIsNotNone(row)
+        self.assertEqual((row["chat"], row["sender"]), (CHAT, GUEST))
+        self.answer()
+        self.assertEqual(self.backend.sent_calls[-1]["root"], "g1")
+        self.assertFalse(self.backend.sent_calls[-1]["reply_in_thread"])
+
     def hand_over_refused(self, m, error):
         calls = []
 

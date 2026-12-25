@@ -9,10 +9,9 @@ import (
 
 type runtimeCacheExecutionKey struct{}
 
-func (n *Node) agyCacheWarmResources(h *runtimeConn, launcher string, c assistantCompaction, e modelExecution, excluded bool) (runnerproto.Resources, cacheWarmRoute, string, bool) {
-	resources, route, stamp, ok := nodeassistant.AgyCacheWarmResources(
+func (n *Node) agyCacheWarmResources(h *runtimeConn, launcher string, c assistantCompaction, e modelExecution, excluded bool) (runnerproto.Resources, nodeassistant.WarmRoute, string, bool) {
+	return nodeassistant.AgyCacheWarmResources(
 		w122Deps{n: n, exec: e}, w122WarmRuntime{h: h}, launcher, w122CompactionView(c), e.Execution, excluded)
-	return resources, cacheWarmRoute{launcher: route.Launcher(), upstream: route.Upstream()}, stamp, ok
 }
 
 // A lease starts before the runtime assigns its id and is bound only after a successful start.

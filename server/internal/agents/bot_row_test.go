@@ -20,7 +20,7 @@ import (
 func helperBot() proto.OrcaBot {
 	return proto.OrcaBot{BotID: "bot-1", Name: "Helper", Agent: "antigravity", AgentLabel: "Antigravity", Specialty: "Reviews **pull requests**",
 		HomeSessionID: "chat-home", SessionID: "6f1e2d3c-4b5a-4c69-8d7e-0a1b2c3d4e5f", LastActiveMs: 1795756238978, Folder: "/home/example/.orca/bots/helper",
-		NeedsYou: 1, Open: 3, State: proto.StatusIdle, LastSaid: "## Done\n\n- the **fix** is [ready](https://example.com/1)",
+		NeedsYou: 1, Open: 3, State: proto.OrcaBotStateIdle, LastSaid: "## Done\n\n- the **fix** is [ready](https://example.com/1)",
 		Ask: "Merge the *fix* today?"}
 }
 
@@ -115,18 +115,20 @@ func TestBotRowFixtures(t *testing.T) {
 
 // The status is the first that holds, in this order.
 func TestBotStatus(t *testing.T) {
-	const blocked, working, idle = proto.StatusBlocked, proto.StatusWorking, proto.StatusIdle
+	const blocked, working, idle = proto.OrcaBotStateBlocked, proto.OrcaBotStateWorking, proto.OrcaBotStateIdle
 	for _, c := range []struct {
 		name          string
 		away, noChat  bool
 		waiting       int
-		state         string
+		state         proto.OrcaBotState
 		paused        bool
 		want          proto.BotStatus
 		sends, asking bool
 	}{
 		{name: "nothing going on", state: idle, want: proto.BotIdle, sends: true},
 		{name: "an older node, which does not say what it does", want: proto.BotIdle, sends: true},
+		{name: "a newer node, with a state this build does not know", state: proto.OrcaBotState("future"), want: proto.BotIdle, sends: true},
+		{name: "a newer node's unknown state while paused", state: proto.OrcaBotState("future"), paused: true, want: proto.BotPaused, sends: true},
 		{name: "paused", state: idle, paused: true, want: proto.BotPaused, sends: true},
 		{name: "at work", state: working, want: proto.BotWorking, sends: true},
 		{name: "paused, finishing what it does", state: working, paused: true, want: proto.BotWorking, sends: true},
@@ -153,6 +155,30 @@ func TestBotStatus(t *testing.T) {
 		// Its source says whether it can be reached, and never an error: the apps take that for a source that lists nothing.
 		if st, err := src.Status(t.Context()); err != nil || st.Error != "" || st.Providers[0].Available == (c.want == proto.BotUnavailable) {
 			t.Errorf("%s: its source's status %+v %v", c.name, st, err)
+		}
+	}
+
+	// A newer node's unknown state on the wire decodes as nothing known and never becomes working or needs_you.
+	for _, tc := range []struct {
+		paused bool
+		want   proto.BotStatus
+	}{
+		{false, proto.BotIdle},
+		{true, proto.BotPaused},
+	} {
+		raw := `{"bot_id":"bot-1","name":"Helper","agent":"claude","home_session_id":"chat-home","folder":"/home/example/.orca/bots/helper","state":"future-state"}`
+		var bot proto.OrcaBot
+		if err := json.Unmarshal([]byte(raw), &bot); err != nil {
+			t.Fatalf("unmarshal future state: %v", err)
+		}
+		if bot.State != proto.OrcaBotStateUnknown {
+			t.Fatalf("decoded future state = %q, want %q", bot.State, proto.OrcaBotStateUnknown)
+		}
+		bot.Paused = tc.paused
+		src, _ := lastRead(t, bot, "Studio", true)
+		list, err := src.Sessions(t.Context())
+		if err != nil || len(list) != 1 || list[0].Bot.Status != tc.want {
+			t.Errorf("paused=%v: got %+v %v, want status %s", tc.paused, list, err, tc.want)
 		}
 	}
 }
