@@ -85,7 +85,8 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	opts.DispatchCollabTurn = assistant.DispatchCollabTurn
 	opts.Ask, opts.AskPrepared = assistant.AskCard, assistant.AskPreparedCard
 	opts.SecretFillReady, opts.ApproveSecretFill = assistant.SecretFillReady, assistant.ApproveSecretFill
-	opts.AssistantSocket, opts.RecordingCapture = assistant.ServeSocket, assistant.RecordingCapture
+	opts.AssistantSocket = assistant.ServeSocket
+	opts.RecordingCapture = func() any { return assistant.RecordingCapture() }
 	if bridge, ok := assistant.(interface{ RecordingBridge() any }); ok {
 		opts.RecordingBridge = bridge.RecordingBridge
 	}

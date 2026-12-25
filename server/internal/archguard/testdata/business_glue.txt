@@ -71,7 +71,7 @@ server/internal/extmgr/mailhost/client.go Client.SeenFlags Client.Send Client.Se
 server/internal/extmgr/mailhost/client.go codedError.Error codedError.HTTPStatus import:sdk/go/mailwire import:server/internal/mailwire
 server/internal/extmgr/mailhost/store.go StoreCall import:sdk/go/mailwire import:server/internal/mailwire mailstore.load mailstore.microsoft mailstore.microsoft.set
 server/internal/extmgr/mailhost/store.go mailstore.replace
-server/internal/extmgr/manager.go Manager.RecordingCapture import:server/internal/recordingwire
+server/internal/extmgr/manager.go Manager.RecordingCapture
 server/internal/extmgr/messaging_outbound.go import:server/internal/voicelint
 server/internal/extmgr/prepared_durable.go import:server/internal/mailwire
 server/internal/extmgr/self_settings.go import:server/internal/mailwire

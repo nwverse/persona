@@ -438,7 +438,7 @@ func TestRecordingBridgesStartAndCloseWithManager(t *testing.T) {
 	capture := &recordingStartupCapture{captureHostProvider: provider}
 	manager := New(Options{
 		Dir:              shortTempDir(t),
-		RecordingCapture: func() recordingwire.Capture { return capture },
+		RecordingCapture: func() any { return capture },
 	})
 	manager.startRecordingBridges()
 	if manager.audioBridge == nil || manager.transcriptionBridge == nil || manager.sessionBridge == nil {
