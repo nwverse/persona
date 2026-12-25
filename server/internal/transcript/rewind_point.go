@@ -641,3 +641,76 @@ func (t *branchTree) wentOnFrom(from, last string) bool {
 	}
 	return false
 }
+
+// WasSent says whether the transcript at path has the message that was sent with this id: one that started a turn, or one that was
+// taken into a running one.
+func WasSent(path, id string) bool {
+	if path == "" || id == "" {
+		return false
+	}
+	fh, err := openTranscript(path)
+	if err != nil {
+		return false
+	}
+	defer fh.Close()
+	r := bufio.NewReaderSize(fh, 64<<10)
+	for {
+		line, err := r.ReadBytes('\n')
+		if bytes.Contains(line, []byte(id)) {
+			var e struct {
+				Type       string `json:"type"`
+				UUID       string `json:"uuid"`
+				Attachment struct {
+					Source string `json:"source_uuid"`
+				} `json:"attachment"`
+			}
+			if json.Unmarshal(line, &e) == nil && (e.Type == "user" && e.UUID == id || e.Attachment.Source == id) {
+				return true
+			}
+		}
+		if err != nil {
+			return false
+		}
+	}
+}
+
+// Shown is the ids of the items the conversation shows, as far as f has read them (a rewind plan reads all).
+func (f *File) Shown() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, 0, len(f.items))
+	for _, it := range f.items {
+		if it.ID != "" {
+			out = append(out, it.ID)
+		}
+	}
+	return out
+}
+
+// CutItems is what a rewind really left out: the ids of its items, in order, and the item the conversation goes on after ("" for
+// none). It is the one record of the rewind for whoever keeps what went. The zero CutItems is no record.
+type CutItems struct {
+	ids   []string
+	after string
+}
+
+// CutOf compares what was shown before a rewind with what is after it.
+func CutOf(before, now []string) (out CutItems) {
+	left := setOf(now)
+	for _, id := range before {
+		if !left[id] {
+			out.ids = append(out.ids, id)
+		} else if len(out.ids) == 0 {
+			out.after = id
+		}
+	}
+	return out
+}
+
+// Report puts c into the answer to the rewind p when it was asked for, with the line under which BranchSubtree has the items.
+func (c CutItems) Report(asked bool, p RewindPlan, answer map[string]any) map[string]any {
+	if asked && len(c.ids) > 0 {
+		answer["cut_item_ids"], answer["cut_after_item_id"], answer["cut_root_uuid"] = c.ids, c.after, p.targetUUID
+	}
+	return answer
+}

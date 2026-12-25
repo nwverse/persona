@@ -84,6 +84,14 @@ func (c *computer) startManaged() {
 	d := devices.New(devices.Options{
 		Store: c.store, Hub: managerHub{}, ManagerID: "assistant",
 		Answer: func(ctx context.Context, _, method string, params json.RawMessage) (any, bool, error) {
+			c.mu.Lock()
+			own := c.manager
+			c.mu.Unlock()
+			if own != nil {
+				if out, handled, err := own(ctx, method, params); handled {
+					return out, true, err
+				}
+			}
 			out, err := c.answer(ctx, method, params)
 			return out, true, err
 		},

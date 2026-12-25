@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // branchHost is fakeHost with one machine, whose node reports these branches for every conversation.
@@ -108,7 +107,7 @@ func TestPublicRewindPreviewNamesTheActiveSegment(t *testing.T) {
 	}
 }
 
-// movingNode cuts a rewind to u3 at u2, as Claude Code's does out of a refused turn; old answers no preview.
+// movingNode cuts a rewind to u3 at u2, as Claude Code's does out of a refused turn, and says so; old does not move.
 type movingNode struct {
 	ports.Devices
 	old   bool
@@ -120,7 +119,10 @@ func (*movingNode) Request(context.Context, string, json.RawMessage) (any, bool,
 }
 
 func (n *movingNode) CallNode(_ context.Context, _, method string, raw json.RawMessage) (json.RawMessage, error) {
-	var p assistantwire.RewindPreviewParams
+	var p struct {
+		TargetItemID proto.ItemID       `json:"target_item_id"`
+		Reason       proto.RewindReason `json:"reason"`
+	}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, err
 	}
@@ -133,17 +135,12 @@ func (n *movingNode) CallNode(_ context.Context, _, method string, raw json.RawM
 			{"id":"a2#0","seq":4,"ts":"2026-01-02T10:01:01Z","role":"assistant","kind":"text","text":"Refused"},
 			{"id":"u3#0","seq":5,"ts":"2026-01-02T10:02:00Z","role":"user","kind":"text","text":"The next question"},
 			{"id":"a3#0","seq":6,"ts":"2026-01-02T10:02:01Z","role":"assistant","kind":"text","text":"Refused too"}]}`), nil
-	case assistantwire.DeviceSessionRewindPreview:
-		if n.old {
-			return nil, &rpc.Error{Message: "unknown method " + method}
-		}
-		if p.TargetItemID == "u3#0" {
-			p.TargetItemID = "u2#0"
-		}
-		return json.Marshal(p)
 	case assistantwire.DeviceSessionRewind:
 		n.asked = append(n.asked, p.TargetItemID)
-		return json.RawMessage(`{"prompt":""}`), nil
+		if n.old || p.Reason == proto.RewindReasonEdit {
+			return json.RawMessage(`{"prompt":""}`), nil
+		}
+		return json.RawMessage(`{"prompt":"","target_item_id":"u2#0","moved":true}`), nil
 	}
 	return json.RawMessage(`{}`), nil
 }
@@ -163,7 +160,7 @@ func (movingHost) RawFeed(context.Context, string, time.Time) ([]assistantwire.F
 }
 
 // A rewind the computer moves to an earlier item archives everything that goes, with its cards and quotes, not only what lies after
-// the item asked for, and says that it moved. An edit is not moved, nor is a rewind on a computer that answers no preview.
+// the item asked for, and says that it moved. An edit is not moved, nor is a rewind on a computer that says nothing of it.
 func TestRewindArchivesTheActualCut(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason, from, anchor string
@@ -194,7 +191,7 @@ func TestRewindArchivesTheActualCut(t *testing.T) {
 			if !slices.Equal(superseded, tc.gone) {
 				t.Errorf("superseded %v, want %v", superseded, tc.gone)
 			}
-			if string(node.asked[0]) != tc.from || bytes.Contains(out, []byte(`"moved":true`)) != moved {
+			if len(node.asked) != 1 || node.asked[0] != "u3#0" || bytes.Contains(out, []byte(`"moved":true`)) != moved {
 				t.Errorf("the computer was asked for %v; answer %s", node.asked, out)
 			}
 		})

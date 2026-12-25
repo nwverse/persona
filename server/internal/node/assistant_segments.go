@@ -368,8 +368,10 @@ func (d w122SegmentDeps) W122MarkRetired(ctx context.Context, id string, epoch i
 	}
 	return d.n.markAssistantSegmentRetired(ctx, id, epoch, p)
 }
-func (d w122SegmentDeps) W122CancelRecovery(id string)                { d.n.cancelAssistantRecovery(id) }
-func (d w122SegmentDeps) W122SendHeld(ctx context.Context, id string) { go d.n.sendHeld(ctx, id) }
+func (d w122SegmentDeps) W122CancelRecovery(id string) { d.n.cancelAssistantRecovery(id) }
+func (d w122SegmentDeps) W122SendHeld(ctx context.Context, id string) {
+	go d.n.sendHeld(context.WithoutCancel(ctx), id)
+}
 func (d w122SegmentDeps) W122SegmentClearRetired(ctx context.Context, id string, epoch int64) error {
 	var fenceErr error
 	d.n.state.update(id, func(st *sessionState) bool {

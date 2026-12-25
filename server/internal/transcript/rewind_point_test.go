@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -456,4 +457,42 @@ func ids(items []proto.Item) string {
 		out[i] = it.ID
 	}
 	return strings.Join(out, " ")
+}
+
+// What a rewind left out is told by what was shown before and after it: the ids in order, and what it goes on after.
+func TestCutOfIsWhatWent(t *testing.T) {
+	for _, tc := range []struct {
+		before, now []string
+		want        string
+	}{
+		{[]string{"a", "b", "c", "d"}, []string{"a", "b"}, `{"cut_after_item_id":"b","cut_item_ids":["c","d"],"cut_root_uuid":""}`},
+		{[]string{"a", "b"}, nil, `{"cut_after_item_id":"","cut_item_ids":["a","b"],"cut_root_uuid":""}`},
+		{[]string{"a", "b"}, []string{"a", "b", "c"}, `{}`},
+	} {
+		if got, _ := json.Marshal(CutOf(tc.before, tc.now).Report(true, RewindPlan{}, map[string]any{})); string(got) != tc.want {
+			t.Errorf("%v to %v: %s, want %s", tc.before, tc.now, got, tc.want)
+		}
+		if got := CutOf(tc.before, tc.now).Report(false, RewindPlan{}, map[string]any{}); len(got) != 0 {
+			t.Errorf("told unasked: %v", got)
+		}
+	}
+}
+
+// A message that was sent is in the transcript as the line that started a turn, or as one taken into a running turn. Its id in
+// somebody's words does not count.
+func TestWasSent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chat.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"user","uuid":"id-1","message":{"role":"user","content":"about id-3"}}
+{"type":"attachment","uuid":"x","attachment":{"type":"queued_command","source_uuid":"id-2"}}
+{"type":"assistant","uuid":"id-4","parentUuid":"id-1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]bool{"id-1": true, "id-2": true, "id-3": false, "id-4": false, "": false} {
+		if got := WasSent(path, id); got != want {
+			t.Errorf("%q: %v", id, got)
+		}
+	}
+	if WasSent(path+".gone", "id-1") {
+		t.Error("in a file that is not there")
+	}
 }

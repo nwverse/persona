@@ -2601,6 +2601,8 @@ operation then read as accepted and the bubble waited for the transcript and wen
   refuses for good, is kept as failed at once, with why (`assistant.held_refused` from the node; [protocol.md](../protocol/protocol.md)
   "Rewinding to any point"). It is never sent by itself. Retry sends the owner's own message under a new id; a task supervision message or
   one from another conversation offers Delete only, since a Retry would send it as the owner's.
+  The same goes for one that could not be sent for five minutes, or that may have arrived and nobody can tell. One too big to keep whole
+  (16 MB) is kept with its words, says so, and can only be deleted.
 - **Device signed out** (#10708). The hub gives the manager the sending device's credential ID when it keeps a
   message. Signing out that device fails its kept messages. Their rows say why and offer Delete. Messages kept
   before the hub recorded the sending credential have no device to match.

@@ -1138,7 +1138,6 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		n.logger.Printf("load state from hub: %v", err)
 		return false
 	}
-	n.execution().NoteKeepsRewinds(res.KeepsRewinds)
 	n.agyQuota.Restore(res.AgyIdleQuotas, n.peer, n.logger)
 	n.restoreBackendOrcaStarts(res.Sessions)
 	n.state.persistMu.Lock()
@@ -1170,6 +1169,9 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	n.mu.Unlock()
 	n.cursor.roots.SetAuthorityReady(true)
 	n.cursor.roots.Restore(n.cursorBridgeHost())
+	if n.execution().NoteKeepsRewinds(res.KeepsRewinds) {
+		n.notifySessionsSoon()
+	}
 	return true
 }
 

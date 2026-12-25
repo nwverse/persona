@@ -58,6 +58,25 @@ type rewindOpts struct {
 	Stop bool `json:"stop,omitempty"`
 	// ExpectedBoundary is the preview's Boundary: a rewind that would take more than was confirmed is refused.
 	ExpectedBoundary string `json:"expected_boundary,omitempty"`
+	// ReportCut asks for the ids of what went (transcript.CutItems), by which the manager keeps the branch.
+	ReportCut bool `json:"report_cut,omitempty"`
+}
+
+// runtimeParams is o as a runtime takes it.
+func (o rewindOpts) runtimeParams(id, restore string) map[string]any {
+	params := map[string]any{"session_id": id, "restore": restore}
+	if o.Prompt != "" {
+		params["prompt"], params["occurrence"] = o.Prompt, o.Occurrence
+	}
+	if o.PromptsAfter != nil {
+		params["prompts_after"] = *o.PromptsAfter
+	}
+	for key, value := range map[string]string{"target_item_id": o.TargetItemID, "expected_history": o.ExpectedHistory, "reason": string(o.Reason)} {
+		if value != "" {
+			params[key] = value
+		}
+	}
+	return params
 }
 
 // How long the steps wait for the TUI. Variables so the tests need not wait.
@@ -207,23 +226,7 @@ func (n *Node) rewind(ctx context.Context, id string, o rewindOpts) (map[string]
 		cctx, cancel := context.WithTimeout(ctx, rewindTotalLimit)
 		defer cancel()
 		var res map[string]any
-		params := map[string]any{"session_id": id, "restore": o.Restore}
-		if o.Prompt != "" {
-			params["prompt"] = o.Prompt
-			params["occurrence"] = o.Occurrence
-		}
-		if o.PromptsAfter != nil {
-			params["prompts_after"] = *o.PromptsAfter
-		}
-		if o.TargetItemID != "" {
-			params["target_item_id"] = o.TargetItemID
-		}
-		if o.ExpectedHistory != "" {
-			params["expected_history"] = o.ExpectedHistory
-		}
-		if o.Reason != "" {
-			params["reason"] = string(o.Reason)
-		}
+		params := o.runtimeParams(id, o.Restore)
 		launcher := ""
 		if n.state != nil {
 			if st, ok := n.state.get(id); ok {

@@ -10,10 +10,13 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -77,6 +80,7 @@ func argAfter(argv []string, flag string) string {
 // the ones after it wait, as they do in Claude Code's queue. While it runs, "late" has a line written just before the first cancel is
 // answered, which is then too late: that very message ("waiting") or one Claude Code started itself ("other"); and with "deaf" it
 // says nothing of a message that arrives and answers no cancel. A run that finds "slow" does not start before it is gone.
+// With "written" it writes one more reply of these words when it is stopped.
 func fakeClaude(home string, argv []string) int {
 	if slices.Contains(argv, "--version") {
 		fmt.Println(claudeVersion + " (Claude Code)")
@@ -118,6 +122,15 @@ func fakeClaude(home string, argv []string) int {
 	}
 	running := ""
 	knob := func(name string) string { raw, _ := os.ReadFile(filepath.Join(home, name)); return string(raw) }
+	var under atomic.Value // the running message, for the last words
+	lastWords := sync.OnceFunc(func() {
+		if text, of := knob("written"), under.Load(); text != "" && of != nil {
+			appendLine(path, line("assistant", "last", of.(string), text))
+		}
+	})
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	go func() { <-term; lastWords(); os.Exit(0) }()
 	texts := map[string]json.RawMessage{}
 	in := bufio.NewScanner(os.Stdin)
 	in.Buffer(nil, 16<<20)
@@ -168,6 +181,7 @@ func fakeClaude(home string, argv []string) int {
 			parent = m.UUID
 			if hold {
 				running = m.UUID
+				under.Store(running)
 				continue
 			}
 			appendLine(path, line("assistant", m.UUID+"A", parent, "answered"))
@@ -176,6 +190,7 @@ func fakeClaude(home string, argv []string) int {
 			_ = out.Encode(map[string]any{"type": "result", "subtype": "success", "is_error": false, "result": "answered", "session_id": id})
 		}
 	}
+	lastWords()
 	return 0
 }
 
@@ -202,7 +217,8 @@ func transcriptPath(home string) string {
 type storedRewind struct {
 	Anchor string `json:"pending_rewind_anchor"`
 	Held   []struct {
-		Text string `json:"text"`
+		Text     string `json:"text"`
+		FailedAt int64  `json:"failed_at"`
 	} `json:"rewind_held"`
 }
 
@@ -210,6 +226,7 @@ type storedRewind struct {
 type keptMessage struct {
 	SessionID string `json:"session_id"`
 	Message   struct {
+		ID          string `json:"id"`
 		Text        string `json:"text"`
 		ClientMsgID string `json:"client_msg_id"`
 	} `json:"message"`
@@ -229,15 +246,21 @@ type computer struct {
 	kept   []keptMessage // the messages the node said the conversation refused
 	deaf   bool          // the manager keeps none of them
 	old    bool          // the manager is one from before it stored rewinds
-	// noLauncher: the manager does not say what the conversation runs.
+	// noLauncher: what the manager says the conversation runs cannot be it, so a held message fails for now.
 	noLauncher bool
+	refusals   int           // how often it was asked to keep a message and did not
+	loadAsked  chan struct{} // closed when it was asked with loadGate set
+	loadGate   chan struct{} // when set, the hub answers state.load once it is closed, and has not configured the node yet
 
-	store *db.DB // when set, the hub is the real manager on this store (manager_test.go)
+	// manager answers a request in place of the harness when it says so (a computer with a store).
+	manager func(ctx context.Context, method string, params json.RawMessage) (out any, handled bool, err error)
+	store   *db.DB // when set, the hub is the real manager on this store (manager_test.go)
 
 	remote interface {
 		Call(ctx context.Context, method string, params, out any) error
 	}
-	stop func()
+	stop   func()
+	loaded chan struct{} // closed when the node was given its state
 }
 
 func newComputer(t *testing.T, lines []any) *computer {
@@ -283,6 +306,12 @@ func (c *computer) answer(ctx context.Context, method string, params json.RawMes
 	switch method {
 	case "state.load":
 		c.mu.Lock()
+		if gate := c.loadGate; gate != nil {
+			close(c.loadAsked)
+			c.mu.Unlock()
+			<-gate
+			c.mu.Lock()
+		}
 		defer c.mu.Unlock()
 		sessions := map[string]json.RawMessage{}
 		for id, st := range c.stored {
@@ -294,7 +323,7 @@ func (c *computer) answer(ctx context.Context, method string, params json.RawMes
 		gate, unready := c.gate, c.noLauncher
 		c.mu.Unlock()
 		if unready {
-			return nil, errors.New("not ready")
+			return map[string]any{"launcher": "claude", "origin": "user", "origin_known": true, "visitor": true}, nil
 		}
 		if gate != nil {
 			select {
@@ -310,6 +339,7 @@ func (c *computer) answer(ctx context.Context, method string, params json.RawMes
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.deaf {
+			c.refusals++
 			return nil, errors.New("not now")
 		}
 		c.kept = append(c.kept, q)
@@ -345,7 +375,7 @@ func (c *computer) saw(method string, params json.RawMessage) {
 	}
 }
 
-func (c *computer) start() {
+func (c *computer) startAsync() {
 	c.t.Helper()
 	if c.store != nil {
 		c.startManaged()
@@ -375,12 +405,41 @@ func (c *computer) start() {
 	c.stop = func() {
 		stopped.Do(func() { cancel(); _ = cHub.Close(); _ = cNode.Close(); <-served; <-hubDone })
 	}
-	c.call("node.configure", map[string]any{"machine_id": "test-box", "manager_id": "assistant", "engines": []string{}}, nil)
+	c.loaded = loaded
+	if c.loadGate == nil {
+		c.configure()
+	}
+}
+
+func (c *computer) start() {
+	c.t.Helper()
+	c.startAsync()
+	if c.store != nil {
+		return
+	}
 	select {
-	case <-loaded:
+	case <-c.loaded:
 	case <-time.After(10 * time.Second):
 		c.t.Fatal("the node did not ask for its state")
 	}
+}
+
+func (c *computer) configure() {
+	c.t.Helper()
+	c.call("node.configure", map[string]any{"machine_id": "test-box", "manager_id": "assistant", "engines": []string{}}, nil)
+}
+
+// age is a restart after the first held message has failed for this long.
+func (c *computer) age(failing time.Duration) {
+	c.t.Helper()
+	c.stop()
+	var st map[string]any
+	if err := json.Unmarshal(c.stored[conversation], &st); err != nil {
+		c.t.Fatal(err)
+	}
+	st["rewind_held"].([]any)[0].(map[string]any)["failed_at"] = time.Now().Add(-failing).Unix()
+	c.stored[conversation], _ = json.Marshal(st)
+	c.start()
 }
 
 // restart is the node's next life: the same home and what the hub kept, nothing in memory.

@@ -23,6 +23,7 @@ type fakeHost struct {
 	record  sync.Mutex
 	claims  []bool // per ClaimSupervisorSettleLocked: whether the book's lock was held
 	drained []string
+	gone    error // what ConversationAvailable says
 }
 
 func (h *fakeHost) AppLang(context.Context, string) i18n.Lang { return i18n.En }
@@ -40,7 +41,7 @@ func (h *fakeHost) ClaimSupervisorSettleLocked(KeptMessage) func(context.Context
 
 func (h *fakeHost) Computers() ports.Devices { return nil }
 
-func (h *fakeHost) ConversationAvailable(context.Context, string, string) error { return nil }
+func (h *fakeHost) ConversationAvailable(context.Context, string, string) error { return h.gone }
 
 func (h *fakeHost) DrainQueued(machine string, id string) {
 	h.record.Lock()

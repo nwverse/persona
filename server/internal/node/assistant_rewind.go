@@ -91,27 +91,8 @@ func (n *Node) rewindRuntimeAssistant(ctx context.Context, id string, o rewindOp
 		st, _ = n.state.get(id)
 	}
 	cwd := n.runtimeAssistantCwd(id, "", st)
-	params := map[string]any{
-		"session_id": id,
-		"restore":    RestoreConversation,
-		"assistant":  true,
-	}
-	if o.Prompt != "" {
-		params["prompt"] = o.Prompt
-		params["occurrence"] = o.Occurrence
-	}
-	if o.PromptsAfter != nil {
-		params["prompts_after"] = *o.PromptsAfter
-	}
-	if o.TargetItemID != "" {
-		params["target_item_id"] = o.TargetItemID
-	}
-	if o.ExpectedHistory != "" {
-		params["expected_history"] = o.ExpectedHistory
-	}
-	if o.Reason != "" {
-		params["reason"] = string(o.Reason)
-	}
+	params := o.runtimeParams(id, RestoreConversation)
+	params["assistant"] = true
 	if env := n.assistantEnvForRuntime(h, cwd, id); env != nil {
 		params["env"] = env
 	}
@@ -242,7 +223,7 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 		})
 		if err != nil {
 			n.state.update(id, func(st *sessionState) bool { return st.hold(held) })
-			go n.sendHeld(ctx, id)
+			go n.sendHeld(context.WithoutCancel(ctx), id)
 			return nil, err
 		}
 	}
@@ -252,6 +233,7 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 	n.mu.Unlock()
 
 	from, last, keep := plan.Cut()
+	shown := f.Shown()
 	if n.state != nil {
 		cwd := ""
 		if p != nil {
@@ -278,7 +260,7 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 			st.hold(held)
 			return true
 		})
-		go n.sendHeld(ctx, id)
+		go n.sendHeld(context.WithoutCancel(ctx), id)
 	}
 
 	mu := n.pushLock(id)
@@ -300,7 +282,7 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 	n.emitDelta(id, "")
 	n.notifySessionsSoon()
 
-	return map[string]any{
+	return transcript.CutOf(shown, f.Shown()).Report(o.ReportCut, plan, map[string]any{
 		"prompt":         plan.Prompt(),
 		"restore":        RestoreConversation,
 		"code_restored":  false,
@@ -310,7 +292,7 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 		"anchor_uuid":    plan.AnchorUUID(),
 		"first_message":  plan.FirstMessage(),
 		"moved":          plan.Moved(),
-	}, nil
+	}), nil
 }
 
 // claudeRewindPlan finds where to cut. Rewinding goes by the exact item, whoever wrote it. An edit replaces one of the owner's
@@ -618,7 +600,7 @@ func (n *Node) stopForRewind(ctx context.Context, id string, p *assistantProc) (
 		n.mu.Unlock()
 		waiting = slices.DeleteFunc(waiting, func(w assistantInput) bool { return !w.back })
 		n.state.update(id, func(st *sessionState) bool { return st.hold(waiting) })
-		go func() { <-p.exited; n.sendHeld(ctx, id) }()
+		go func() { <-p.exited; n.sendHeld(context.WithoutCancel(ctx), id) }()
 		return nil, refusal(rewindBusy, "The running turn did not stop in time. Try again.", map[string]any{"reason": "not_stopped"})
 	}
 	p.forgetTaskInventory()
@@ -637,13 +619,21 @@ func (st *sessionState) hold(held []assistantInput) bool {
 
 // sendHeld gives conversation id the messages a rewind took back, in order: the first starts it again from the rewind point, the
 // others wait in Claude Code's queue as before. Every send comes through here first (assistantSend), so a newer message waits for
-// them. It ends with n's connection, whatever ctx is; one that does not go in stays for the next send or connection, and err says so.
+// them. It ends with n's connection, whatever ctx is. While any is left it says so, and tries them again by itself.
 func (n *Node) sendHeld(ctx context.Context, id string) error {
 	if st, _ := n.state.get(id); len(st.RewindHeld) == 0 || runtimeextras.SendingHeld(ctx) {
 		return nil
 	}
-	defer n.execution().Held().Take(id)()
+	release, err := n.execution().Held().Enter(ctx, id)
+	if err != nil {
+		return err
+	}
+	defer release()
 	send := func(ctx context.Context, m assistantwire.RewindHeld) error {
+		if transcript.WasSent(n.transcriptPath(id), string(m.ID)) { // this node, or the one before it, ended before it noted so
+			n.inputAccepted(ctx, id, -1, true)
+			return nil
+		}
 		launcher, execution, err := n.recoveryExecution(ctx, id)
 		if err != nil {
 			return err
@@ -655,11 +645,12 @@ func (n *Node) sendHeld(ctx context.Context, id string) error {
 		_, err = n.assistantSend(withSkillOwner(ctx, m.SkillOwner), id, "", launcher, m.Text, m.Images, "", "", execution)
 		return err
 	}
-	err := runtimeextras.SendHeld(n.serveCtx, n.peer, id, func(change func(*[]assistantwire.RewindHeld) bool) {
+	err = runtimeextras.SendHeld(n.serveCtx, n.peer, id, func(change func(*[]assistantwire.RewindHeld) bool) {
 		n.state.update(id, func(st *sessionState) bool { return change(&st.RewindHeld) })
 	}, send)
 	if err != nil {
 		n.logf("assistant %s: messages held for a rewind did not go in again yet: %v", short(id), err)
+		n.execution().HeldAgain().Run(n.serveCtx, id, func() bool { return n.sendHeld(n.serveCtx, id) == nil })
 	}
 	return err
 }
@@ -668,7 +659,7 @@ func (n *Node) sendHeld(ctx context.Context, id string) error {
 func (n *Node) beginInput(ctx context.Context, id string) (func(), error) {
 	return runtimeextras.BeginBehindHeld(func() bool {
 		st, _ := n.state.get(id)
-		return len(st.RewindHeld) > 0 && !st.SegmentRetired && !runtimeextras.SendingHeld(ctx) && !n.execution().LosesRewinds()
+		return runtimeextras.HeldWaits(st.RewindHeld) && !st.SegmentRetired && !runtimeextras.SendingHeld(ctx) && !n.execution().LosesRewinds()
 	}, func() error { return n.sendHeld(ctx, id) }, func() (func(), error) {
 		return n.execution().Begin(ctx, id, admissionFrom(ctx), nil)
 	}, i18n.From(ctx))

@@ -23,7 +23,8 @@ type Directory struct {
 	writes     Queue
 	recovery   Queue
 	held       Queue
-	forgetful  atomic.Bool
+	heldAgain  Again
+	keptAt     atomic.Uint64
 	deliveries Deliveries
 	order      Queue
 	output     Output
@@ -49,10 +50,22 @@ func (d *Directory) Recovery() *Queue   { return &d.recovery }
 // Held sends the messages a rewind took back, one at a time.
 func (d *Directory) Held() *Queue { return &d.held }
 
-// NoteKeepsRewinds takes the manager's word that it stores what a rewind leaves (state.load, keeps_rewinds); one from before it
-// says nothing. LosesRewinds then says that a held message or a cut would not outlive this process.
-func (d *Directory) NoteKeepsRewinds(keeps bool) { d.forgetful.Store(!keeps) }
-func (d *Directory) LosesRewinds() bool          { return d.forgetful.Load() }
+// HeldAgain tries the ones again that did not go in.
+func (d *Directory) HeldAgain() *Again { return &d.heldAgain }
+
+// NoteKeepsRewinds takes the manager's word on this connection that it stores what a rewind leaves (state.load, keeps_rewinds). It
+// says whether that is news: each connection starts without the word, and a manager from before it never gives it.
+func (d *Directory) NoteKeepsRewinds(keeps bool) (changed bool) {
+	was := d.LosesRewinds()
+	if keeps {
+		d.keptAt.Store(d.Generation())
+	}
+	return was != d.LosesRewinds()
+}
+
+// LosesRewinds says that a held message or a cut may not outlive this process: the manager has not said that it stores them. A
+// node that never had a connection has nobody to ask.
+func (d *Directory) LosesRewinds() bool { return d.keptAt.Load() != d.Generation() }
 
 func (d *Directory) Deliveries() *Deliveries { return &d.deliveries }
 func (d *Directory) Output() *Output         { return &d.output }

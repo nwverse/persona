@@ -120,6 +120,7 @@ func (n *branchTestNode) dispatch(method string, params json.RawMessage) (json.R
 			return nil, n.rewindErr
 		}
 		targetID, _ := p["target_item_id"].(string)
+		_, moved := n.movedCut[targetID]
 		targetID = cmp.Or(n.movedCut[targetID], targetID)
 		cur := n.items[sid]
 		cut := slices.IndexFunc(cur, func(it proto.Item) bool { return targetID != "" && it.ID == targetID })
@@ -144,12 +145,11 @@ func (n *branchTestNode) dispatch(method string, params json.RawMessage) (json.R
 			"code_restored": false,
 			"input_cleared": true,
 			"history":       n.history[sid],
-			"first_message": cut == 0, "target_item_id": cur[cut].ID,
+			"first_message": cut == 0, "target_item_id": cur[cut].ID, "moved": moved,
 		})
 
 	case assistantwire.DeviceSessionRewindPreview:
-		targetID, _ := p["target_item_id"].(string)
-		return json.Marshal(map[string]any{"target_item_id": cmp.Or(n.movedCut[targetID], targetID), "turns": 1})
+		return json.Marshal(map[string]any{"target_item_id": p["target_item_id"], "turns": 1})
 
 	case assistantwire.DeviceSessionBranches:
 		n.branchCallCount++
@@ -961,7 +961,7 @@ func TestConversationBranchesLogicalRetiredSegmentAndBusyGuardsPostgres(t *testi
 	rewRaw, err = busNodeCall(t, bh, "server", assistantwire.DeviceSessionRewind, map[string]any{
 		"session_id": "main-chat", "target_item_id": proto.SegmentItemID("seg2", "u3#0"), "restore": "conversation", "reason": "rewind", "expected_boundary": "a3",
 	})
-	if err != nil || !strings.Contains(string(rewRaw), `"moved":true`) || node.rewindCalls[1]["target_item_id"] != "u2_v2#1" {
+	if err != nil || !strings.Contains(string(rewRaw), `"moved":true`) || node.rewindCalls[1]["target_item_id"] != "u3#0" {
 		t.Fatalf("a moved rewind: %s, %v; asked %v", rewRaw, err, node.rewindCalls)
 	}
 	_ = json.Unmarshal(rewRaw, &rewRes)

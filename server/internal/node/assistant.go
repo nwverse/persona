@@ -2904,7 +2904,7 @@ func (n *Node) recoverAssistantTaskBatch(ctx context.Context, send func(id, text
 			lost[id] = st
 		}
 		if len(st.RewindHeld) > 0 {
-			go n.sendHeld(ctx, id)
+			go n.sendHeld(context.WithoutCancel(ctx), id)
 		}
 	}
 	n.state.mu.Unlock()

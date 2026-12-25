@@ -78,9 +78,13 @@ type RewindCut struct {
 	Keep bool   `json:"keep,omitempty"`
 }
 
+// RewindHeldID names a message for as long as it is held, to the manager too. It is a UUID, the one Claude Code gets the message under.
+type RewindHeldID string
+
 // RewindHeld is a message a rewind took back from Claude Code before it had started: it goes in again after the rewind, ahead of
 // anything newer. The conversation's stored state keeps it until then, so neither a restart nor a lost connection drops it.
 type RewindHeld struct {
+	ID          RewindHeldID        `json:"id,omitempty"`
 	Text        string              `json:"text,omitempty"`
 	Images      []proto.Image       `json:"images,omitempty"`
 	Supervision bool                `json:"supervision,omitempty"`
@@ -88,8 +92,10 @@ type RewindHeld struct {
 	OnceID      RelayOnceID         `json:"once_id,omitempty"`
 	// SkillOwner: whose skills Text picks from. The manager says it with a send, and a picked skill is not found without it.
 	SkillOwner string `json:"skill_owner,omitempty"`
-	// FailedAt is when it first did not go in (Unix seconds), 0 before that.
+	// FailedAt is when the first try that did not go in began (Unix seconds), 0 before that.
 	FailedAt int64 `json:"failed_at,omitempty"`
+	// Refused is why it will never be sent: what is left is to give it to the manager.
+	Refused string `json:"refused,omitempty"`
 }
 
 // NodeHeldRefused: HeldRefused → {}. A node's word that a conversation refuses for good a message a rewind took back; the manager
