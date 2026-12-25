@@ -25,6 +25,18 @@ func (d *omissionGuardDevices) CallNode(ctx context.Context, machine, method str
 	return d.reconnectSyncDevices.CallNode(ctx, machine, method, params)
 }
 
+type omissionGuardHub struct {
+	*reconnectCaptureHub
+	devices []assistant.Device
+}
+
+func (h *omissionGuardHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
+	if call.Method == assistantwire.DeviceDevicesList {
+		return json.Marshal(map[string]any{"devices": h.devices})
+	}
+	return h.reconnectCaptureHub.DeviceCall(ctx, call)
+}
+
 func toolResultText(res proto.ToolResult) string {
 	var b strings.Builder
 	for _, block := range res.Content {
@@ -64,7 +76,10 @@ func TestAgentReadProbeFailsClosedOnIncompleteSessionsList(t *testing.T) {
 			return json.RawMessage(`{}`), nil
 		},
 	}
-	hub := &reconnectCaptureHub{epoch: new(byte), incompleteSessions: true}
+	hub := &omissionGuardHub{
+		reconnectCaptureHub: &reconnectCaptureHub{epoch: new(byte), incompleteSessions: true},
+		devices:             []assistant.Device{{ID: "box", Name: "box", Online: true, Reachable: true}},
+	}
 	st := &platformtest.MemStore{}
 	svc := assistant.New(assistant.Options{
 		Hub:     hub,
