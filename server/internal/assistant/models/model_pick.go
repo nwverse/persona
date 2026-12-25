@@ -276,11 +276,19 @@ func (c *Component) savePicks(ctx context.Context, st platform.Store, sid, machi
 }
 
 // UpdateModelPick changes conversation sid's pick to what change makes of it (its pick, and whether it had one): the
-// next pick (nil: none) and whether anything changed. A change is saved, then the apps are told.
+// next pick (nil: none) and whether anything changed. For a switched conversation (active segment ordinal > 1), the
+// conversation switch owner commits the segment pick; otherwise CommitOriginalModelPick updates the epoch-1 pick book.
 func (c *Component) UpdateModelPick(ctx context.Context, sid string, change func(p ModelPick, had bool) (*ModelPick, bool)) error {
 	if handled, err := c.host.LogicalUpdatePick(ctx, sid, change); handled {
 		return err
 	}
+	return c.CommitOriginalModelPick(ctx, sid, change)
+}
+
+// CommitOriginalModelPick updates conversation sid's epoch-1 pick book directly (assistant.model_picks) without calling
+// back into logical segment writers. Callers that already own the conversation switch boundary (convswitch
+// ConversationSwitch.Apply) use this directly for unswitched conversations after planning via PlanModelPick.
+func (c *Component) CommitOriginalModelPick(ctx context.Context, sid string, change func(p ModelPick, had bool) (*ModelPick, bool)) error {
 	st := c.host.Store()
 	if st == nil {
 		return i18n.Err("assistant-models.err_no_database")
@@ -399,12 +407,41 @@ func (c *Component) ApplyPickFor(ctx context.Context, purpose string, p map[stri
 	return c.ApplyPickedModel(ctx, p)
 }
 
+// ApplySendOnPick validates and applies conversation sid's pick onto p for purpose: its launcher, model and effort
+// (an effort already in p wins), checked and fingerprinted like a message's pick. A pick that cannot run on machine,
+// runs another agent kind, or leaves its managed private profile refuses the message.
+func (c *Component) ApplySendOnPick(ctx context.Context, machine, sid, purpose string, p map[string]any, pick ModelPick, lang i18n.Lang) error {
+	if proto.IsExternalLauncher(pick.Launcher) {
+		var err error
+		ctx, err = c.ExternalPickContext(ctx, machine, sid, pick)
+		if err != nil {
+			return err
+		}
+	} else {
+		if err := c.ModelPickRefusal(ctx, machine, pick.Launcher, lang, true); err != nil {
+			return err
+		}
+		pick.MachineID = machine
+	}
+	if err := errors.Join(c.OtherKindPick(ctx, machine, sid, pick.Launcher), c.StalePickRefusal(ctx, machine, sid, pick, lang)); err != nil {
+		return err // a pick of another kind, or one out of the session's managed profile: nothing is sent
+	}
+	return PreservePermissionMode(p, func() error {
+		return c.ApplyAndCheckPickFor(ctx, machine, cmp.Or(purpose, "assistant"), p, pick)
+	})
+}
+
 // RelayOnPick puts conversation sid's pick into params, a message the hub relays to it (supervision, notices, another
 // conversation's): it runs on the pick like one the user types, so the model the apps show is the next one's.
 // Ordinary legacy picks keep the previous fallback behavior; an external refusal never reaches the old connection.
 func (c *Component) RelayOnPick(ctx context.Context, machine, sid string, params map[string]any, pick ModelPick) error {
+	_, _, purpose := c.switchAllConversation(ctx, machine, sid)
+	return c.relayOnPickFor(ctx, machine, sid, purpose, params, pick)
+}
+
+func (c *Component) relayOnPickFor(ctx context.Context, machine, sid, purpose string, params map[string]any, pick ModelPick) error {
 	p := maps.Clone(params)
-	if err := c.host.SendOnPick(ctx, machine, sid, p, pick, c.host.Lang(ctx)); err != nil {
+	if err := c.ApplySendOnPick(ctx, machine, sid, purpose, p, pick, c.host.Lang(ctx)); err != nil {
 		if proto.IsExternalLauncher(pick.Launcher) {
 			return err
 		}
@@ -573,8 +610,10 @@ func (c *Component) PickModel(ctx context.Context, sid, machine string, in proto
 	return c.PickModelWithSource(ctx, sid, machine, in, lang, assistantwire.ModelPickSourceApp)
 }
 
-// PickModelWithSource is PickModel recording how the conversation's own model was set.
-func (c *Component) PickModelWithSource(ctx context.Context, sid, machine string, in proto.ModelPick, lang i18n.Lang, source assistantwire.ModelPickSource) (ModelPick, error) {
+// PlanModelPick validates and resolves a pick for conversation sid (on machine, "" to find it) without persisting any
+// mutation: it projects specs, checks assistant/visitor eligibility, launcher availability, agent kind, managed private
+// profile boundaries, and model/effort compatibility.
+func (c *Component) PlanModelPick(ctx context.Context, sid, machine string, in proto.ModelPick, lang i18n.Lang, source assistantwire.ModelPickSource) (ModelPick, error) {
 	in.Launcher, in.Model, in.Effort = strings.TrimSpace(in.Launcher), strings.TrimSpace(in.Model), strings.TrimSpace(in.Effort)
 	in.Runtime, in.Channel = strings.TrimSpace(in.Runtime), strings.TrimSpace(in.Channel)
 	if in.Launcher != "" || in.Runtime != "" || in.Channel != "" {
@@ -657,8 +696,16 @@ func (c *Component) PickModelWithSource(ctx context.Context, sid, machine string
 			return ModelPick{}, RefusePick(http.StatusBadRequest, err)
 		}
 	}
-	p := ModelPick{MachineID: machine, Launcher: in.Launcher, Model: in.Model, Effort: in.Effort, At: time.Now().UTC(),
-		Source: source, Runtime: in.Runtime, Channel: in.Channel}
+	return ModelPick{MachineID: machine, Launcher: in.Launcher, Model: in.Model, Effort: in.Effort, At: time.Now().UTC(),
+		Source: source, Runtime: in.Runtime, Channel: in.Channel}, nil
+}
+
+// PickModelWithSource is PickModel recording how the conversation's own model was set.
+func (c *Component) PickModelWithSource(ctx context.Context, sid, machine string, in proto.ModelPick, lang i18n.Lang, source assistantwire.ModelPickSource) (ModelPick, error) {
+	p, err := c.PlanModelPick(ctx, sid, machine, in, lang, source)
+	if err != nil {
+		return ModelPick{}, err
+	}
 	if err := c.SetModelPick(ctx, sid, &p); err != nil {
 		return ModelPick{}, err
 	}
@@ -1752,6 +1799,11 @@ func (c *Component) ModelPickRoutes() {
 	c.compactWindowRoutes()
 }
 
+// DropConversationPin releases any saved pin matching a dropped pick for conversation id.
+func (c *Component) DropConversationPin(ctx context.Context, id string, dropped ModelPick, had bool) {
+	c.pickDroppedUnpin(ctx, id, dropped, had)
+}
+
 // ResetConversationPick uses logicalUpdatePick for active segments and releases any pin on the old pick.
 func (c *Component) ResetConversationPick(ctx context.Context, id string) error {
 	var dropped ModelPick
@@ -1762,7 +1814,7 @@ func (c *Component) ResetConversationPick(ctx context.Context, id string) error 
 	}); err != nil {
 		return err
 	}
-	c.pickDroppedUnpin(ctx, id, dropped, had)
+	c.DropConversationPin(ctx, id, dropped, had)
 	return nil
 }
 

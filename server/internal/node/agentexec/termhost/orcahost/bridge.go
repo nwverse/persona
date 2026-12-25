@@ -177,6 +177,7 @@ type Bridge struct {
 	repush   bool
 	noChat   map[string]map[string]int64
 	openRevs map[string]map[string]int64
+	answers  orcaAnswers // who may answer the running Orca's requests (answers.go)
 
 	open map[string]*openChat // the chats somebody has open, by Persona session id (bridge_follow.go)
 	left map[string]bool      // the ones everybody has left since
@@ -210,7 +211,9 @@ type orcaAsk struct {
 	retryAt time.Time // the node could not take it, or Orca did not take its answer: offer it again then
 	// failed is why Orca did not take the last answer to it ("" when none failed): the card offered again says so.
 	failed  string
-	attempt int // how many times it was put on the phone; each time under its own card id
+	attempt int  // how many times it was put on the phone; each time under its own card id
+	toRead  bool // its card is one to read: this Orca takes the answer only in its own apps (answers.go)
+	atOnce  int  // how many times in a row its card to read ended at once
 }
 
 func NewBridge(c *orcart.Client, conn io.ReadWriteCloser, local BridgeLocal, logf func(string, ...any)) *Bridge {
@@ -314,6 +317,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	targets := make(map[string]readTarget)
 	agents = b.chatsOffered(running, agents, chats) // the providers it starts chats of: not one whose chat runtime it lacks
 	launches := st.Has(orcart.CapChatLaunch)
+	takes := !running || len(chats) == 0 || b.takesAnswers(ctx)
 
 	now := time.Now()
 	rows := []*orcawire.SessionRow{}
@@ -335,7 +339,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 			continue // two chats on one conversation (Orca opened it again): the first listed
 		}
 		row := b.orcaRow(c, h, entry)
-		orcaControls(row, c.agent, h.opts, st)
+		orcaControls(row, c.agent, h.opts, st, takes)
 		b.queueRow(row, c.orca, st) // before the read mark: a chat between two queued turns has not finished
 		if st.Has(orcart.CapActivityMarks) {
 			if target, ok := b.projectRead(c, row); ok {
@@ -411,7 +415,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 			b.pushed = string(raw)
 		}
 	}
-	b.prompts(ctx, waiting)
+	b.prompts(ctx, waiting, takes)
 	b.tellBots(chats, orcaOf)
 	b.botsTick(ctx, chats, orcaOf, closed)
 }
@@ -683,9 +687,9 @@ func orcaPromptKey(orca string, p orcart.Prompt) string {
 	return fmt.Sprintf("%s/%s/%d", orca, p.ItemID, p.Revision)
 }
 
-// prompts puts the pending prompts of the waiting sessions on the phone and takes the cards of those gone (answered
-// in Orca, withdrawn) off it.
-func (b *Bridge) prompts(ctx context.Context, waiting map[string]string) {
+// prompts puts the pending prompts of the waiting sessions on the phone, to read when Orca does not take an answer from
+// here (takes), and takes the cards of those gone (answered in Orca, withdrawn) off it.
+func (b *Bridge) prompts(ctx context.Context, waiting map[string]string, takes bool) {
 	live := map[string]bool{}
 	read := map[string]bool{}
 	for orca, persona := range waiting {
@@ -700,24 +704,42 @@ func (b *Bridge) prompts(ctx context.Context, waiting map[string]string) {
 		for _, p := range ps {
 			key := orcaPromptKey(orca, p)
 			live[key] = true
+			var next *orcaAsk
+			var withdraw string
 			b.mu.Lock()
+			// An in-flight ask goroutine may have just learned answersInOrca while read() was polling; never re-offer an
+			// answerable card after that.
+			if b.answers.inOrca {
+				takes = false
+			}
 			a := b.asks[key]
-			due := a == nil || !a.retryAt.IsZero() && !time.Now().Before(a.retryAt)
+			due := a == nil || !a.retryAt.IsZero() && !b.now().Before(a.retryAt)
+			if a != nil && a.toRead == takes { // who takes its answer was learned meanwhile: another card
+				if a.cancel != nil {
+					a.cancel()
+				} else if !a.retryAt.IsZero() {
+					withdraw = orcaPromptCardID(key, a.attempt, a.toRead)
+				}
+				a, due = &orcaAsk{attempt: a.attempt + 1}, true
+			}
 			if due {
-				next := &orcaAsk{orca: orca}
+				next = &orcaAsk{orca: orca, toRead: !takes}
 				if a != nil { // offered again: a new card, saying why when Orca did not take the last answer
-					next.failed, next.attempt = a.failed, a.attempt
+					next.failed, next.attempt, next.atOnce = a.failed, a.attempt, a.atOnce
 				}
 				b.asks[key] = next
 			}
 			b.mu.Unlock()
+			if withdraw != "" {
+				_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: withdraw})
+			}
 			if due {
-				b.ask(ctx, key, orca, persona, p)
+				b.ask(ctx, key, next, persona, p)
 			}
 		}
 	}
+	var gone []string
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	for key, a := range b.asks {
 		_, stillWaiting := waiting[a.orca]
 		if live[key] || stillWaiting && !read[a.orca] {
@@ -725,15 +747,21 @@ func (b *Bridge) prompts(ctx context.Context, waiting map[string]string) {
 		}
 		if a.cancel != nil {
 			a.cancel() // the goroutine takes the card off the phone
+		} else if !a.retryAt.IsZero() {
+			gone = append(gone, orcaPromptCardID(key, a.attempt, a.toRead))
 		}
 		delete(b.asks, key)
 	}
+	b.mu.Unlock()
+	for _, id := range gone {
+		_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: id})
+	}
 }
 
-// ask puts one prompt on the phone and answers Orca with what comes back. An answer Orca did not take (it refused it,
-// or it is not known whether it took it) is never dropped: the prompt, while Orca still waits on it, goes on the phone
-// again as a new card, a permission card saying in Orca's words why the last answer was not taken.
-func (b *Bridge) ask(ctx context.Context, key, orca, persona string, p orcart.Prompt) {
+// ask puts mine, one prompt, on the phone and answers Orca with what comes back. An answer Orca did not take (it refused
+// it, or it is not known whether it took it) is never dropped: the prompt, while Orca still waits on it, goes on the
+// phone again as a new card, a permission card saying in Orca's words why the last answer was not taken.
+func (b *Bridge) ask(ctx context.Context, key string, mine *orcaAsk, persona string, p orcart.Prompt) {
 	ix := b.orcaInteraction(persona, p)
 	if ix == nil {
 		b.logf("orca bridge: a %s request Persona cannot show (left to Orca)", p.Body.Kind)
@@ -741,18 +769,32 @@ func (b *Bridge) ask(ctx context.Context, key, orca, persona string, p orcart.Pr
 	}
 	askCtx, cancel := context.WithCancel(ctx)
 	b.mu.Lock()
-	attempt := 0
-	if a := b.asks[key]; a != nil {
-		a.cancel, a.retryAt = cancel, time.Time{}
-		attempt = a.attempt
-		if a.failed != "" && ix.Kind == proto.IxPermission {
-			ix.Reason = a.failed
-		}
+	mine.cancel, mine.retryAt = cancel, time.Time{}
+	orca, attempt, toRead := mine.orca, mine.attempt, mine.toRead
+	if mine.failed != "" && ix.Kind == proto.IxPermission {
+		ix.Reason = mine.failed
 	}
 	b.mu.Unlock()
-	ix.ID = orcaCardID(key, attempt)
+	if toRead {
+		orcaToRead(ix)
+	}
+	ix.ID = orcaPromptCardID(key, attempt, toRead)
+	// again has the prompt offered again as set by change, unless it is gone meanwhile (another card may stand for it now).
+	again := func(change func(a *orcaAsk)) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.asks[key] == mine {
+			change(mine)
+		}
+	}
+	up := b.now()
 	go func() {
-		defer cancel()
+		defer func() {
+			cancel()
+			b.mu.Lock()
+			mine.cancel = nil
+			b.mu.Unlock()
+		}()
 		var res proto.Resolution
 		err := b.peer.Call(askCtx, "interaction.create", interactionParams{Interaction: ix}, &res)
 		if askCtx.Err() != nil {
@@ -762,15 +804,15 @@ func (b *Bridge) ask(ctx context.Context, key, orca, persona string, p orcart.Pr
 			return
 		}
 		if err != nil {
-			b.mu.Lock()
-			if a := b.asks[key]; a != nil {
-				a.retryAt = time.Now().Add(orcaAskRetry)
-			}
-			b.mu.Unlock()
+			again(func(a *orcaAsk) { a.retryAt = b.now().Add(orcaAskRetry) })
 			return
 		}
-		if res.Dismiss {
-			return // handed back to the computer: Orca's own window answers it
+		if res.Dismiss || toRead {
+			if toRead { // nobody can answer or hand it back: it ran out, or the hub did not put it up
+				_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: ix.ID})
+				again(func(a *orcaAsk) { a.readAgain(b.now().Sub(up), b.now()) })
+			}
+			return // else handed back to the computer: Orca's own window answers it
 		}
 		from := ""
 		b.mu.Lock()
@@ -783,18 +825,26 @@ func (b *Bridge) ask(ctx context.Context, key, orca, persona string, p orcart.Pr
 			b.logf("orca bridge: answering %s in %s: %v (offered again while Orca waits on it)", p.Body.Kind, orca, err)
 			var oe *orcart.Error
 			why := ""
-			if errors.As(err, &oe) {
+			switch {
+			case orcart.PersonOnly(err):
+				b.answersInOrca() // the next card is one to read, which says so
+			case errors.As(err, &oe):
 				why = strings.TrimSpace(oe.Message)
 			}
-			b.mu.Lock()
-			if a := b.asks[key]; a != nil {
-				a.failed, a.attempt, a.retryAt = why, a.attempt+1, time.Now()
-			}
-			b.mu.Unlock()
+			again(func(a *orcaAsk) { a.failed, a.attempt, a.retryAt = why, a.attempt+1, b.now() })
 		} else if ix.Kind == proto.IxPlan && res.Approve != nil && *res.Approve && orcaModes[res.Mode] != "" && res.ModeActor != nil {
 			_ = b.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: persona, From: from, To: res.Mode, Actor: res.ModeActor})
 		}
 	}()
+}
+
+// orcaPromptCardID is a chat prompt's card id: a card to read gets its own id namespace so an Orca update during a node
+// restart never reattaches a card to read onto an earlier answerable card still in hub resumeGrace.
+func orcaPromptCardID(key string, attempt int, toRead bool) string {
+	if toRead {
+		key = "read/" + key
+	}
+	return orcaCardID(key, attempt)
 }
 
 // orcaCardID is the card id of a prompt's attempt-th time on the phone: the first one's is the prompt's alone (the

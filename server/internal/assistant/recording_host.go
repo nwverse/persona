@@ -13,7 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/transcribejob"
 )
@@ -67,7 +66,7 @@ type recordingHost struct {
 	Ports *meetingbook.Ports
 }
 
-var _ recordinghost.Host = recordingHost{}
+var _ meetingbook.C5c2Base = recordingHost{}
 
 func (h recordingHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
 func (h recordingHost) Handle(pattern string, fn http.HandlerFunc) {
@@ -117,7 +116,7 @@ func (h recordingHost) MeetingPolicy(ctx context.Context) recordingwire.MeetingP
 		PrivateAskMode:       settings.MeetingPrivateAskMode(v.MeetingCompanionSettings),
 	}
 }
-func (h recordingHost) RoomWorkTools() []recordinghost.RoomWorkTool {
+func (h recordingHost) RoomWorkTools() []recordingwire.RoomWorkTool {
 	return meetingtools.RoomWorkTools()
 }
 func (h recordingHost) MeetingStore(ctx context.Context) (recordingwire.MeetingStore, error) {
@@ -243,21 +242,21 @@ func (h recordingHost) IsMainOn(ctx context.Context, machine, session string) bo
 func (h recordingHost) LastSeq(ctx context.Context, machine, sid string) int {
 	return h.s.lastSeq(ctx, machine, sid)
 }
-func (h recordingHost) ConversationOrigins() (map[string]recordinghost.Origin, bool) {
+func (h recordingHost) ConversationOrigins() (map[string]recordingwire.ConversationOrigin, bool) {
 	m, ok := h.s.conversationOrigins()
 	if !ok {
 		return nil, false
 	}
-	out := make(map[string]recordinghost.Origin, len(m))
+	out := make(map[string]recordingwire.ConversationOrigin, len(m))
 	for id, o := range m {
-		out[id] = recordinghost.Origin{Origin: o.origin, Ref: o.ref, Machine: o.machine, Ext: o.ext}
+		out[id] = recordingwire.ConversationOrigin{Origin: o.origin, Ref: o.ref, Machine: o.machine, Ext: o.ext}
 	}
 	return out, true
 }
-func (h recordingHost) OriginsOf(ctx context.Context, origin string) []recordinghost.Origin {
-	var out []recordinghost.Origin
+func (h recordingHost) OriginsOf(ctx context.Context, origin string) []recordingwire.ConversationOrigin {
+	var out []recordingwire.ConversationOrigin
 	for _, o := range h.s.originsOf(ctx, origin) {
-		out = append(out, recordinghost.Origin{Origin: origin, Ref: o.ref, Machine: o.machine, Session: o.session})
+		out = append(out, recordingwire.ConversationOrigin{Origin: origin, Ref: o.ref, Machine: o.machine, Session: o.session})
 	}
 	return out
 }

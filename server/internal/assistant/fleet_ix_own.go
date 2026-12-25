@@ -299,22 +299,3 @@ func (s *Service) deliverAnswers() {
 		}
 	}
 }
-
-// notePreparedEndedLocked records that prepared approval p's card left the pending map (s.fleet.mu held), and forgets
-// records older than askAgainAfter.
-func (s *Service) notePreparedEndedLocked(p *pending) {
-	if p == nil || p.prepared == nil {
-		return
-	}
-	now := time.Now()
-	f := &s.fleet
-	if f.preparedEnded == nil {
-		f.preparedEnded = map[string]time.Time{}
-	}
-	for id, at := range f.preparedEnded {
-		if now.Sub(at) >= askAgainAfter {
-			delete(f.preparedEnded, id)
-		}
-	}
-	f.preparedEnded[p.ix.ID] = now
-}

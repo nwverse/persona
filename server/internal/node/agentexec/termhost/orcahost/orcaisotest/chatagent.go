@@ -72,6 +72,24 @@ func (a *ChatAgent) End(t *testing.T) {
 	a.touch(t, "end-"+strconv.Itoa(chatPrompts(a.dir)))
 }
 
+// AskPermission has the stand-in send one ACP session/request_permission during the newest prompt's turn.
+func (a *ChatAgent) AskPermission(t *testing.T) {
+	t.Helper()
+	a.touch(t, "ask-perm-"+strconv.Itoa(chatPrompts(a.dir)))
+}
+
+// PermissionOutcomes are the JSON results Orca replied to the stand-in's permission requests, in order.
+func (a *ChatAgent) PermissionOutcomes() []string {
+	b, _ := os.ReadFile(filepath.Join(a.dir, "perm-outcomes"))
+	var out []string
+	for line := range strings.Lines(string(b)) {
+		if s := strings.TrimSpace(line); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
 // Tool is a command the stand-in says it ran.
 type Tool struct{ Command, Output string }
 
@@ -184,6 +202,7 @@ func playChatAgent(dir string) {
 	say := func(id json.RawMessage, key string, value any) { put(orcarttest.Params{"id": id, key: value}) }
 	_, err := os.Stat(filepath.Join(dir, "steers"))
 	steering := orcarttest.Params{"steering": orcarttest.Params{"supported": err == nil}}
+	sessionID := "stand-in-" + strconv.Itoa(os.Getpid())
 	stop := func() {}
 	for in := bufio.NewReader(os.Stdin); ; {
 		line, err := in.ReadBytes('\n')
@@ -193,12 +212,22 @@ func playChatAgent(dir string) {
 		var m struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
+			Result json.RawMessage `json:"result"`
 			Params struct {
 				SessionID string                        `json:"sessionId"`
 				Prompt    []struct{ Type, Text string } `json:"prompt"`
 			} `json:"params"`
 		}
-		if json.Unmarshal(line, &m) != nil || m.Method == "" {
+		if json.Unmarshal(line, &m) != nil {
+			continue
+		}
+		if m.Method == "" {
+			if len(m.Result) > 0 {
+				if f, err := os.OpenFile(filepath.Join(dir, "perm-outcomes"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+					_, _ = f.Write(append(m.Result, '\n'))
+					_ = f.Close()
+				}
+			}
 			continue
 		}
 		got := func() {
@@ -221,7 +250,7 @@ func playChatAgent(dir string) {
 			say(m.ID, "result", orcarttest.Params{"protocolVersion": 1, "authMethods": []any{}, "agentInfo": orcarttest.Params{"name": "stand-in", "version": "99.0.0"},
 				"agentCapabilities": orcarttest.Params{"loadSession": true, "promptCapabilities": orcarttest.Params{"image": true}, "_meta": steering}, "_meta": steering})
 		case "session/new":
-			say(m.ID, "result", orcarttest.Params{"sessionId": "stand-in-" + strconv.Itoa(os.Getpid())})
+			say(m.ID, "result", orcarttest.Params{"sessionId": sessionID})
 		case "session/load", "session/resume":
 			say(m.ID, "result", orcarttest.Params{})
 		case "session/prompt":
@@ -252,11 +281,37 @@ func playChatAgent(dir string) {
 					}
 				}
 				reason := "end_turn"
+				askedPerm := false
 				for ended := false; !ended; {
 					select {
 					case <-ctx.Done():
 						reason, ended = "cancelled", true
 					case <-time.After(20 * time.Millisecond):
+						if !askedPerm {
+							if _, err := os.Stat(filepath.Join(dir, "ask-perm-"+strconv.Itoa(n))); err == nil {
+								askedPerm = true
+								req, _ := json.Marshal(orcarttest.Params{
+									"jsonrpc": "2.0",
+									"id":      "perm-" + strconv.Itoa(n),
+									"method":  "session/request_permission",
+									"params": orcarttest.Params{
+										"sessionId": sessionID,
+										"toolCall": orcarttest.Params{
+											"toolCallId": "call-" + strconv.Itoa(n),
+											"title":      "Allow Bash?",
+											"rawInput":   orcarttest.Params{"command": "echo hello"},
+										},
+										"options": []any{
+											orcarttest.Params{"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+											orcarttest.Params{"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+										},
+									},
+								})
+								mu.Lock()
+								_, _ = os.Stdout.Write(append(req, '\n'))
+								mu.Unlock()
+							}
+						}
 						flushChunks()
 						says, err := os.ReadFile(filepath.Join(dir, "end-"+strconv.Itoa(n)))
 						if err == nil {

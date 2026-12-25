@@ -43,11 +43,11 @@ import persona.core.domain.tasks.isPermissionPreviewChanged
  * Wave 1 B4c (#40625) Android U1 coverage: "What you see is what you approve."
  *
  * Every committed minimized counterexample in spec/fixtures/counterexamples/ is replayed against Android's real
- * PlanPermissionController + TasksStore path. Android has no owner-confirmation state (unlike Web/Apple/HarmonyOS),
- * so the fixture's `confirm` step is recorded as a no-op and the test proves that the displayed preview snapshot is
- * sent verbatim, that a missing/stale/unconfirmable preview revision is refused fail-closed by the server contract,
- * and that the controller clears its edits/overrides and rechecks once after 409 permission_preview_changed without
- * auto-retrying the start.
+ * PlanPermissionController + TasksStore path. Android records the owner's explicit confirmation for an
+ * owner-confirmable unverified row and sends it as permission-start `confirm_unverified` for the displayed revision;
+ * the test proves that the displayed preview snapshot is sent verbatim, that a missing/stale/unconfirmable preview
+ * revision is refused fail-closed by the server contract, and that the controller clears its edits, overrides and
+ * confirmations and rechecks once after 409 permission_preview_changed without auto-retrying the start.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class UxInvariantsU1PermissionTest {
@@ -195,8 +195,9 @@ class UxInvariantsU1PermissionTest {
 
     /**
      * Models the server's fail-closed permission-start contract: the submitted snapshot must equal the fresh preview
-     * row for row (revision, cause and every target field), and no row may carry a missing/blank revision. A stale,
-     * missing or unconfirmable row is refused with 409 permission_preview_changed.
+     * row for row (revision, cause and every target field), and no row may carry a missing/blank revision. A
+     * `confirm_unverified` index marks an unverified row as owner-confirmed and is accepted only when the fresh row is
+     * owner-confirmable at the same non-blank revision; any other row is refused with 409 permission_preview_changed.
      */
     private open class FailClosedPlanApi(
         initial: PlanPermissionReview,
@@ -205,6 +206,7 @@ class UxInvariantsU1PermissionTest {
         var fresh: PlanPermissionReview = initial
         val previewCalls = mutableListOf<PlanPermissionReview>()
         val submitted = mutableListOf<List<TaskPermissionPreview>>()
+        val confirmSubmitted = mutableListOf<List<Int>>()
         var startCalls = 0
         var legacyStartCalls = 0
         var startReadyOnlyCalls = 0
@@ -237,15 +239,31 @@ class UxInvariantsU1PermissionTest {
             tasks: List<PlanTask>?,
             permissions: List<TaskPermissionPreview>,
             startReadyOnly: Boolean,
+            confirmUnverified: List<Int>,
         ): TaskPlan {
             startCalls++
             submitted += permissions
+            confirmSubmitted += confirmUnverified
             lastEdits = tasks
             if (startReadyOnly) startReadyOnlyCalls++
             startGate?.await()
             val current = fresh.permissions
-            val same = permissions.size == current.size && permissions.zip(current).all { (sent, server) ->
-                sent == server && sent.revision.isNotBlank() && sent.ownerConfirmable != false
+            val marked = permissions.mapIndexed { index, row ->
+                if (index in confirmUnverified && row.reason == "unverified") row.copy(source = "owner_confirmed") else row
+            }
+            val same = marked.size == current.size && marked.zip(current).all { (sent, server) ->
+                val confirmed = sent.source == "owner_confirmed" && sent.reason == "unverified"
+                val confirmationOk = !confirmed || (
+                    server.reason == "unverified" &&
+                        server.ownerConfirmable == true &&
+                        sent.revision == server.revision &&
+                        sent.revision.isNotBlank() &&
+                        sent.requested.isNotBlank() &&
+                        sent.requested != "plan" &&
+                        (server.unverifiedCause == null || server.unverifiedCause == PlanUnverifiedCause.AgentUnknown)
+                    )
+                val comparable = if (confirmed) sent.copy(source = server.source) else sent
+                comparable == server && sent.revision.isNotBlank() && sent.ownerConfirmable != false && confirmationOk
             }
             if (!same) throw CodedError("Permissions changed", 409, CODE_PERMISSION_PREVIEW_CHANGED)
             return TaskPlan(
@@ -306,13 +324,15 @@ class UxInvariantsU1PermissionTest {
                         confirmedIndices += index
                         assertEquals(fixture.id, requireNotNull(displayed).let(::previewOf).permissions, controller.snapshotForStart())
                         assertTrue("${fixture.id}: confirmed row is a pending task", controller.isTaskPending(index))
-                        // Android exposes no owner-confirmation state on PlanPermissionController. Seed a one-time
-                        // mode override on the pending row so the 409 recheck clearing assertions cannot pass
-                        // vacuously: edits and overrides must be non-null before start and cleared only by recheck.
+                        // Seed a one-time mode override on the pending row so the 409 recheck clearing assertions
+                        // cannot pass vacuously: edits and overrides must be non-null before start and cleared only by
+                        // recheck. Then record the owner's explicit confirmation on the displayed preview revision.
                         controller.selectMode(index, "default")
                         assertNotNull("${fixture.id}: confirm step seeds non-null edits", controller.edits)
                         assertEquals("${fixture.id}: confirm step seeds an override", "default", controller.overrideFor(index))
                         assertEquals("${fixture.id}: effective edits mirror seeded edits", controller.edits, controller.effectiveEdits())
+                        controller.confirmOwner(index)
+                        assertTrue("${fixture.id}: owner-confirmable row records an owner confirmation", controller.isOwnerConfirmed(index))
                     }
                     "server_refresh" -> {
                         val next = requireNotNull(step.preview)
@@ -324,6 +344,7 @@ class UxInvariantsU1PermissionTest {
                         assertNotNull("${fixture.id}: edits persist until the 409 recheck", controller.edits)
                         for (index in confirmedIndices) {
                             assertEquals("${fixture.id}: override persists until the 409 recheck", "default", controller.overrideFor(index))
+                            assertTrue("${fixture.id}: owner confirmation persists until the 409 recheck", controller.isOwnerConfirmed(index))
                         }
                     }
                     "start" -> {
@@ -344,6 +365,11 @@ class UxInvariantsU1PermissionTest {
                             previewOf(requireNotNull(displayed)).permissions,
                             api.submitted.single(),
                         )
+                        assertEquals(
+                            "${fixture.id}: the owner's confirmation is sent as confirm_unverified",
+                            listOf(confirmedIndices.distinct().sorted()),
+                            api.confirmSubmitted,
+                        )
                         assertEquals("${fixture.id}: the seeded edits are sent to permission-start", editsBeforeStart, api.lastEdits)
                         assertTrue("${fixture.id}: stale start must not reach legacy /start", api.legacyStartCalls == 0)
                         assertTrue("${fixture.id}: 409 preview change is handled locally, not surfaced as an error", errors.isEmpty())
@@ -351,6 +377,7 @@ class UxInvariantsU1PermissionTest {
                         assertNull("${fixture.id}: recheck clears edits", controller.edits)
                         for (index in confirmedIndices) {
                             assertNull("${fixture.id}: recheck clears overrides", controller.overrideFor(index))
+                            assertFalse("${fixture.id}: recheck clears owner confirmation", controller.isOwnerConfirmed(index))
                         }
                         assertTrue("${fixture.id}: recheck bumps reload key", controller.key != keyBeforeStart)
                         assertEquals("${fixture.id}: recheck itself does not load the preview", previewCallsBeforeStart, api.previewCalls.size)
@@ -383,14 +410,38 @@ class UxInvariantsU1PermissionTest {
                         if (freshRows.single().ownerConfirmable == false) {
                             assertEquals("${fixture.id}: unconfirmable row", false, encoded["owner_confirmable"]?.jsonPrimitive?.boolean)
                         }
-                        // A later explicit start after recheck must not send the cleared edits or overrides.
+                        // A later explicit start after recheck must not send the cleared edits, overrides or earlier
+                        // confirmations. For a fresh missing-revision or unconfirmable row the server refuses it again.
                         val startCallsBeforeRetry = api.startCalls
                         val submittedBeforeRetry = api.submitted.size
+                        val confirmSubmissionsBeforeRetry = api.confirmSubmitted.size
                         controller.start(remember = false, startReadyOnly = false)
                         runCurrent()
                         assertEquals("${fixture.id}: explicit re-start is a new request", startCallsBeforeRetry + 1, api.startCalls)
                         assertEquals("${fixture.id}: explicit re-start submits the fresh snapshot", submittedBeforeRetry + 1, api.submitted.size)
+                        assertEquals(
+                            "${fixture.id}: explicit re-start sends no carried-over confirmation",
+                            confirmSubmissionsBeforeRetry + 1,
+                            api.confirmSubmitted.size,
+                        )
+                        assertEquals("${fixture.id}: cleared confirmation is not resent", emptyList<Int>(), api.confirmSubmitted.last())
                         assertNull("${fixture.id}: explicit re-start after recheck sends no stale edits", api.lastEdits)
+                        if (fixture.id == "u1-plan-permission-missing-revision-confirm" ||
+                            fixture.id == "u1-plan-permission-unconfirmable-row-confirm"
+                        ) {
+                            assertTrue(
+                                "${fixture.id}: second start on a missing/unconfirmable fresh row is refused with 409",
+                                controller.changedNotice,
+                            )
+                            assertTrue("${fixture.id}: the second 409 is handled locally", errors.isEmpty())
+                            assertEquals(
+                                "${fixture.id}: the second 409 does not auto-retry",
+                                startCallsBeforeRetry + 1,
+                                api.startCalls,
+                            )
+                            assertNull("${fixture.id}: the second recheck keeps edits cleared", controller.edits)
+                            assertFalse("${fixture.id}: the fresh missing/unconfirmable row stays unconfirmed", controller.isOwnerConfirmed(0))
+                        }
                     }
                     else -> error("Unexpected step ${step.kind}")
                 }
@@ -444,6 +495,7 @@ class UxInvariantsU1PermissionTest {
                 tasks: List<PlanTask>?,
                 permissions: List<TaskPermissionPreview>,
                 startReadyOnly: Boolean,
+                confirmUnverified: List<Int>,
             ): TaskPlan {
                 startCalls++
                 throw CodedError("Execution permission changed", 409, CODE_EXECUTION_PERMISSION_CHANGED)
@@ -485,5 +537,140 @@ class UxInvariantsU1PermissionTest {
         assertEquals(1, api.startCalls)
         assertEquals(1, api.submitted.size)
         assertEquals("rev-1", api.submitted.single().single().revision)
+    }
+
+    private fun rowPreview(
+        reason: String? = "unverified",
+        requested: String = "auto",
+        effective: String = "",
+        source: String = "launcher",
+        revision: String = "rev-1",
+        cause: PlanUnverifiedCause? = PlanUnverifiedCause.AgentUnknown,
+        ownerConfirmable: Boolean? = true,
+    ): PlanPermissionReview = PlanPermissionReview(
+        permissions = listOf(
+            TaskPermissionPreview(
+                requested = requested,
+                effective = effective,
+                source = source,
+                reason = reason,
+                unverifiedCause = cause,
+                ownerConfirmable = ownerConfirmable,
+                revision = revision,
+                allowedModes = listOf("default", "auto"),
+                machine = "mac",
+                workspace = "/project/a",
+                launcher = "cc-wrap",
+                host = "herdr",
+                agent = "claude",
+            ),
+        ),
+        readyCount = 0,
+        blockedCount = 1,
+    )
+
+    @Test fun ownerConfirmableRowCanBeConfirmedAndStartsWithConfirmUnverified() = runTest {
+        val review = rowPreview()
+        val errors = mutableListOf<Throwable>()
+        val api = FailClosedPlanApi(review)
+        val store = TasksStore(api, connection, backgroundScope)
+        val controller = PlanPermissionController(planFor(review), hostFor(store, errors))
+        controller.loadPreview()
+        assertEquals(review, controller.review)
+        assertTrue(controller.ownerConfirmable(0))
+        assertFalse(controller.isOwnerConfirmed(0))
+        assertTrue(requireNotNull(controller.choiceFor(0)).isBlocked)
+        assertEquals(0 to 1, controller.counts)
+
+        controller.confirmOwner(0)
+        assertTrue(controller.isOwnerConfirmed(0))
+        val confirmedChoice = requireNotNull(controller.choiceFor(0))
+        assertTrue(confirmedChoice.ownerConfirmable && confirmedChoice.ownerConfirmed)
+        assertFalse(confirmedChoice.isBlocked)
+        assertEquals(1 to 0, controller.counts)
+
+        controller.start(remember = false, startReadyOnly = false)
+        runCurrent()
+        assertEquals(1, api.startCalls)
+        assertEquals(review.permissions, api.submitted.single())
+        assertEquals(listOf(listOf(0)), api.confirmSubmitted)
+        assertFalse(controller.changedNotice)
+        assertTrue(errors.isEmpty())
+    }
+
+    @Test fun ownerConfirmationFailsClosedUnlessEveryProtocolConditionHolds() = runTest {
+        val cases = listOf(
+            "unconfirmable flag false" to rowPreview(ownerConfirmable = false, cause = PlanUnverifiedCause.ComputerOffline),
+            "unconfirmable flag absent" to rowPreview(ownerConfirmable = null),
+            "missing revision" to rowPreview(revision = ""),
+            "whitespace revision" to rowPreview(revision = "   "),
+            "blank requested mode" to rowPreview(requested = ""),
+            "plan requested mode" to rowPreview(requested = "plan"),
+            "offline cause" to rowPreview(cause = PlanUnverifiedCause.ComputerOffline, ownerConfirmable = true),
+            "target cause" to rowPreview(cause = PlanUnverifiedCause.TargetUnresolved, ownerConfirmable = true),
+            "unknown cause" to rowPreview(cause = PlanUnverifiedCause.Unknown("future_cause"), ownerConfirmable = true),
+            "non-unverified reason" to rowPreview(reason = "unsupported", ownerConfirmable = true),
+        )
+        for ((name, review) in cases) {
+            val api = FailClosedPlanApi(review)
+            val errors = mutableListOf<Throwable>()
+            val store = TasksStore(api, connection, backgroundScope)
+            val controller = PlanPermissionController(planFor(review), hostFor(store, errors))
+            controller.loadPreview()
+            assertEquals(name, review, controller.review)
+            assertFalse("$name: not owner-confirmable", controller.ownerConfirmable(0))
+            controller.confirmOwner(0)
+            assertFalse("$name: confirming cannot mark an ineligible row", controller.isOwnerConfirmed(0))
+            val choice = requireNotNull(controller.choiceFor(0))
+            assertFalse("$name: choice stays non-confirmable", choice.ownerConfirmable)
+            assertFalse("$name: choice stays unconfirmed", choice.ownerConfirmed)
+            assertTrue("$name: row stays blocked", choice.isBlocked)
+            assertEquals("$name: counts stay blocked", 0 to 1, controller.counts)
+        }
+        // A hub from before the cause field still allows confirmation of a fresh owner-confirmable row.
+        val legacy = rowPreview(cause = null)
+        val legacyApi = FailClosedPlanApi(legacy)
+        val legacyErrors = mutableListOf<Throwable>()
+        val legacyController = PlanPermissionController(
+            planFor(legacy),
+            hostFor(TasksStore(legacyApi, connection, backgroundScope), legacyErrors),
+        )
+        legacyController.loadPreview()
+        assertTrue(legacyController.ownerConfirmable(0))
+        legacyController.confirmOwner(0)
+        assertTrue(legacyController.isOwnerConfirmed(0))
+    }
+
+    @Test fun staleOwnerConfirmationIsClearedOn409AndFreshRevisionNeedsReconfirmation() = runTest {
+        val initial = rowPreview(revision = "rev-1")
+        val fresh = rowPreview(revision = "rev-2")
+        val api = FailClosedPlanApi(initial)
+        val errors = mutableListOf<Throwable>()
+        val store = TasksStore(api, connection, backgroundScope)
+        val controller = PlanPermissionController(planFor(initial), hostFor(store, errors))
+        controller.loadPreview()
+        controller.confirmOwner(0)
+        assertTrue(controller.isOwnerConfirmed(0))
+
+        api.fresh = fresh
+        controller.start(remember = false, startReadyOnly = false)
+        runCurrent()
+        assertEquals(listOf(listOf(0)), api.confirmSubmitted)
+        assertTrue(controller.changedNotice)
+        assertFalse("a stale confirmation is cleared on 409", controller.isOwnerConfirmed(0))
+        assertTrue(errors.isEmpty())
+
+        controller.loadPreview()
+        assertEquals(fresh, controller.review)
+        assertFalse("the fresh revision starts unconfirmed", controller.isOwnerConfirmed(0))
+        controller.confirmOwner(0)
+        assertTrue(controller.isOwnerConfirmed(0))
+        controller.start(remember = false, startReadyOnly = false)
+        runCurrent()
+        assertEquals(2, api.startCalls)
+        assertEquals(listOf("rev-1", "rev-2"), api.submitted.map { it.single().revision })
+        assertEquals(listOf(listOf(0), listOf(0)), api.confirmSubmitted)
+        assertFalse(controller.changedNotice)
+        assertTrue(errors.isEmpty())
     }
 }

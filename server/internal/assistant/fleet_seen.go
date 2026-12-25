@@ -56,6 +56,7 @@ func (s *Service) loadSeen(ctx context.Context) bool {
 	}
 	s.fleet.seen = m
 	s.fleet.seenLoaded = true
+	s.fleet.seenRev.Add(1)
 	return true
 }
 
@@ -125,6 +126,7 @@ func (s *Service) loadEngagement(ctx context.Context) bool {
 	}
 	s.fleet.engagement = m
 	s.fleet.engagementLoaded = true
+	s.fleet.seenRev.Add(1)
 	return true
 }
 
@@ -148,6 +150,7 @@ func (s *Service) recordSessionOpenedAt(ctx context.Context, machine, session st
 		rec.LastOpenedAt = now
 	}
 	s.fleet.engagement[key] = rec
+	s.fleet.seenRev.Add(1)
 	openEMA := rec.OpenEMA
 	s.fleet.mu.Unlock()
 	if st, ok := s.fleetStore().(sessionEngagementStore); ok {
@@ -180,6 +183,7 @@ func (s *Service) recordSessionUserMessageAt(ctx context.Context, machine, sessi
 		rec.LastUserMsgAt = now
 	}
 	s.fleet.engagement[key] = rec
+	s.fleet.seenRev.Add(1)
 	s.fleet.mu.Unlock()
 	if st, ok := s.fleetStore().(sessionEngagementStore); ok {
 		if err := st.RecordSessionUserMessage(context.WithoutCancel(ctx), machine, session, now); err != nil && !errors.Is(err, errNoTable) {
@@ -242,6 +246,7 @@ func recordSessionSeenAt(s *Service, ctx context.Context, machine, session strin
 	now, updated := archiveread.ReceiptTime(time.Now(), at, s.fleet.seen[key])
 	if updated {
 		s.fleet.seen[key] = now
+		s.fleet.seenRev.Add(1)
 	}
 	s.fleet.mu.Unlock()
 	if updated {

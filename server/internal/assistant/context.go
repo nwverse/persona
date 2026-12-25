@@ -655,17 +655,6 @@ func snapshotCalendar(live []connector.SnapshotData, now time.Time) *prompts.Sna
 	return livesnapshot.Calendar(live, now)
 }
 
-// followingInboxItems returns deep copies of open inbox matters waiting on follow-up without mutating state.
-func (s *Service) followingInboxItems(ctx context.Context) []InboxItem {
-	if s.inboxReady(ctx) != nil {
-		return nil
-	}
-	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.followingItemsLocked()
-}
-
 // followingViews maps listed following copies to the read package's pure view.
 func followingViews(items []InboxItem) []inboxread.FollowView {
 	views := make([]inboxread.FollowView, 0, len(items))

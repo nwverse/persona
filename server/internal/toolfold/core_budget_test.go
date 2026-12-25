@@ -109,56 +109,6 @@ func TestSceneCoreByteBudgets(t *testing.T) {
 	}
 }
 
-// The supervising supplement adds exactly the four supervision tools to the Ordinary and Space cores and nothing to
-// any other scene (#36518).
-func TestSupervisingCoreListsPinned(t *testing.T) {
-	for _, scene := range []Scene{SceneOrdinary, SceneSpace} {
-		got := CoreFor(scene, true)
-		want := slices.Sorted(slices.Values(append(Core(scene), SupervisingCoreTools...)))
-		if !slices.Equal(got, want) {
-			t.Errorf("%s supervising core = %v, want %v", scene.Name(), got, want)
-		}
-		if !slices.Equal(CoreFor(scene, false), Core(scene)) {
-			t.Errorf("%s core changed without supervision", scene.Name())
-		}
-	}
-	for _, scene := range []Scene{SceneMain, SceneLeader, SceneAgent, SceneAgentLeader, SceneBackground, SceneAside, SceneGuest} {
-		if !slices.Equal(CoreFor(scene, true), Core(scene)) {
-			t.Errorf("%s takes no supervising supplement", scene.Name())
-		}
-	}
-	for _, name := range SupervisingCoreTools {
-		if !slices.Contains(Core(SceneMain), name) || !slices.Contains(Core(SceneLeader), name) {
-			t.Errorf("%s is not in the Main and Leader cores the supplement copies", name)
-		}
-	}
-}
-
-// TestSupervisingCoreByteBudgets measures the supplement and the supplemented cores with the real definitions: the
-// supplement's budget is its four tools' declarations and no more (#36518).
-func TestSupervisingCoreByteBudgets(t *testing.T) {
-	supplement := 0
-	for _, name := range SupervisingCoreTools {
-		b := toolDefinitionBytes(t, name)
-		t.Logf("supervising supplement %s: %d compact JSON bytes", name, b)
-		supplement += b
-	}
-	t.Logf("supervising supplement: %d bytes (budget %d)", supplement, SupervisingSupplementBudget)
-	if supplement > SupervisingSupplementBudget {
-		t.Errorf("supervising supplement is %d bytes, over its budget %d", supplement, SupervisingSupplementBudget)
-	}
-	for _, scene := range []Scene{SceneOrdinary, SceneSpace} {
-		total := 0
-		for _, name := range CoreFor(scene, true) {
-			total += toolDefinitionBytes(t, name)
-		}
-		t.Logf("%s supervising core: %d bytes (budget %d)", scene.Name(), total, SupervisingCoreBudget(scene))
-		if total > SupervisingCoreBudget(scene) {
-			t.Errorf("%s supervising core is %d bytes, over budget %d", scene.Name(), total, SupervisingCoreBudget(scene))
-		}
-	}
-}
-
 // TestHighSensitivityNeverEntersCore asserts the hard safety contract: no built-in high-sensitivity tool is in any fixed
 // core set, and the high-sensitivity table is exactly the nine declared names (no heuristic expansion).
 func TestHighSensitivityNeverEntersCore(t *testing.T) {
@@ -206,5 +156,33 @@ func TestAgentCoreEqualsCardFreeSet(t *testing.T) {
 	slices.Sort(wantAgent)
 	if got := Core(SceneAgent); !slices.Equal(got, wantAgent) {
 		t.Errorf("Agent core %v != AgentOwnTools minus leader tools %v", got, wantAgent)
+	}
+}
+
+// TestSupervisionToolsStayFoldCallable pins the #41245 static-list contract: Ordinary and Space fixed cores never
+// carry the supervision supplement (the advertised list must not change when a conversation gains or loses an open
+// task), while every supervision operation remains reachable through persona_tool_call and real-time authorization.
+func TestSupervisionToolsStayFoldCallable(t *testing.T) {
+	supervisionTools := []string{
+		"agent_read", "agent_send", "agents_list", "ask_escalate", "interaction_answer", "supervision_finish",
+	}
+	for _, scene := range []Scene{SceneOrdinary, SceneSpace} {
+		core := Core(scene)
+		for _, name := range supervisionTools {
+			if slices.Contains(core, name) {
+				t.Errorf("%s core must not advertise %s (tools/list is static across task lifecycle)", scene.Name(), name)
+			}
+		}
+	}
+	for _, name := range supervisionTools {
+		if !FoldCallableCore(name) {
+			t.Errorf("%s must stay dispatchable through persona_tool_call", name)
+		}
+	}
+	if !FoldCallableCore("report_to_supervisor") {
+		t.Error("report_to_supervisor must stay fold-callable")
+	}
+	if FoldCallableCore("task_plan") {
+		t.Error("ordinary core tools are not fold-callable through the core bypass")
 	}
 }

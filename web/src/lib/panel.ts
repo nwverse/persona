@@ -377,6 +377,12 @@ export function panelOpener(): Element | null {
   return opener;
 }
 
+/** Hands an already-open panel the page control that opened the narrow overlay it replaced (the sidebar drawer), so
+ *  closing the panel gives focus back to that page control instead of the overlay that is closing. */
+export function adoptPanelOpener(el: Element | null): void {
+  if (el) opener = el;
+}
+
 /** Toggle a side panel from a trigger button: the same kind (and session, for session panels) closes it; another replaces it. */
 export function togglePanel(p: Panel) {
   const c = current;

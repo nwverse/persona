@@ -247,7 +247,7 @@ func replayFleet(t *testing.T, recs []recorded, gap time.Duration) (pushes, crit
 		}
 		truth = st
 		observe()
-		now, schedule := la.coal.offer(truth)
+		now, schedule := la.coal.Offer(truth)
 		switch {
 		case now:
 			critical++

@@ -33,6 +33,7 @@ import (
 	srcs "github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/sources"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/triage"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -365,6 +366,8 @@ type Unit struct {
 	// ObsFP and ObsHash are, for a document or meeting unit, its entry's fingerprint and its content's hash: what the
 	// commit of the day's daily pass records (docobserved.go) so a later day's pickup of it can be told unchanged.
 	ObsFP, ObsHash string
+	// docSuspect is the whole-document suspect category that held back self-attribution for an authored doc.
+	docSuspect string
 }
 
 func (c *Curator) recordBodyStateSkip(ref, state string) {
@@ -846,6 +849,7 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 	refusedSkipped := 0
 	seenRecs := map[string]bool{}
 	pickups, pickupReads, pickupsCapped, pickupsUnchanged, pickupsMentionsOnly := 0, 0, 0, 0, 0
+	authoredSuspect := map[string]int{}
 	for _, e := range entries {
 		kind := e.Kind
 		byDay := kind == "chats" || srcs.DayKind(kind) // read with Day: listed whenever active since the day began
@@ -918,11 +922,17 @@ func (c *Curator) unitsWhereForKindsWithStatsAndResolutions(ctx context.Context,
 			if pickup && rec == nil {
 				pickups++
 			}
+			if u.docSuspect != "" {
+				authoredSuspect[u.docSuspect]++
+			}
 			out = append(out, u)
 		}
 	}
 	if pickupsUnchanged > 0 || pickupsCapped > 0 || pickupsMentionsOnly > 0 {
 		c.logf("read %s: document pickups skipped: unchanged=%d over_cap=%d mentions_only=%d", day, pickupsUnchanged, pickupsCapped, pickupsMentionsOnly)
+	}
+	if len(authoredSuspect) > 0 {
+		c.logf("read %s: authored doc attribution held: %s", day, formatSuspectCounts(authoredSuspect))
 	}
 	if keep == nil || keep("recordings", "") {
 		extraRecs, err := c.scanRecordingUnitsWithResolutions(ctx, day, keep, seenRecs, resolutions)
@@ -1009,9 +1019,17 @@ func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.K
 		// A document, meeting, or event: render its summary/recent plus structured meta.json fields
 		// (title, at, where, url, projects, signals, note, content) so single-file KB items with empty
 		// d.Summary/d.Recent are never silently dropped.
-		rendered := extractMetaEntityLines(d, c.loc())
+		authored := kind == "docs" && triage.IsAuthoredDoc(u.Meta.Signals)
+		rendered, own, suspect := renderMetaEntity(d, c.loc(), authored)
+		if authored && suspect != "" {
+			u.docSuspect = suspect
+		}
 		for i, l := range rendered {
-			u.Lines = append(u.Lines, norm.Line{N: i + 1, Body: l})
+			line := norm.Line{N: i + 1, Body: l}
+			if authored && i < len(own) && own[i] {
+				line.Speaker = norm.Me
+			}
+			u.Lines = append(u.Lines, line)
 		}
 		if slices.Contains(kbsrc.ObservedKinds, kind) {
 			u.ObsHash = docContentHash(d, u.Meta)
@@ -2150,9 +2168,23 @@ func decodeRecapPoints(raw json.RawMessage) []recapPointLine {
 	return nil
 }
 
-// extractMetaEntityLines renders docs, meetings, and events from d.Summary/d.Recent and/or d.Meta JSON fields
-// (title, at, where, url, projects, signals, note, content) with a 12,000-rune safety cap.
-func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
+// formatSuspectCounts formats content-free category counts ("chat=1 forward=2") in deterministic key order.
+func formatSuspectCounts(counts map[string]int) string {
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, counts[k]))
+	}
+	return strings.Join(parts, " ")
+}
+
+// renderMetaEntity renders docs, meetings, and events from d.Summary/d.Recent and/or d.Meta JSON fields
+// with a 12,000-rune safety cap, and when attribute is true classifies body lines via speaker.AttributeDocBody.
+func renderMetaEntity(d wire.KBDetail, loc *time.Location, attribute bool) ([]string, []bool, string) {
 	var m struct {
 		Title    string   `json:"title"`
 		Name     string   `json:"name"`
@@ -2167,6 +2199,24 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 	_ = json.Unmarshal(d.Meta, &m)
 
 	var lines []string
+	bodyAt := -1
+	finish := func() ([]string, []bool, string) {
+		rawBodyCount := 0
+		if bodyAt >= 0 {
+			rawBodyCount = len(lines) - bodyAt
+		}
+		lines = clipRenderedLines(lines, maxMetaEntityRunes)
+		if !attribute || bodyAt < 0 || bodyAt >= len(lines) {
+			return lines, nil, ""
+		}
+		bodyOwn, suspect := speaker.AttributeDocBody(m.Content)
+		if suspect != "" || len(bodyOwn) != rawBodyCount {
+			return lines, nil, suspect
+		}
+		own := make([]bool, len(lines))
+		copy(own[bodyAt:], bodyOwn)
+		return lines, own, ""
+	}
 	hasBase := strings.TrimSpace(d.Summary) != "" || strings.TrimSpace(d.Recent) != ""
 	if hasBase {
 		lines = append(lines, splitNonEmpty(d.Summary)...)
@@ -2177,11 +2227,12 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 			}
 		}
 		if content := strings.TrimSpace(m.Content); content != "" && !strings.Contains(d.Summary, content) {
+			bodyAt = len(lines)
 			for _, l := range splitNonEmpty(content) {
 				lines = append(lines, "正文："+l)
 			}
 		}
-		return clipRenderedLines(lines, maxMetaEntityRunes)
+		return finish()
 	}
 
 	if title := firstNonEmptyStr(m.Title, m.Name); title != "" {
@@ -2208,10 +2259,13 @@ func extractMetaEntityLines(d wire.KBDetail, loc *time.Location) []string {
 	for _, l := range splitNonEmpty(m.Note) {
 		lines = append(lines, "备注："+l)
 	}
-	for _, l := range splitNonEmpty(m.Content) {
-		lines = append(lines, "正文："+l)
+	if strings.TrimSpace(m.Content) != "" {
+		bodyAt = len(lines)
+		for _, l := range splitNonEmpty(m.Content) {
+			lines = append(lines, "正文："+l)
+		}
 	}
-	return clipRenderedLines(lines, maxMetaEntityRunes)
+	return finish()
 }
 
 func (c *Curator) resolveAttendeePeople(ctx context.Context, attendees, existing []string) []string {

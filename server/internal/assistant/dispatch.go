@@ -67,7 +67,6 @@ type dispatchTask struct {
 
 // dispatchBook is the dispatched tasks, read from the settings on first use and saved on every change.
 type dispatchBook struct {
-	admit  sync.Mutex
 	mu     sync.Mutex
 	loaded bool
 	tasks  []dispatchTask
@@ -242,7 +241,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		return "", err
 	}
 	if existing {
-		return dispatchA2AResult(tracker.task, fmt.Sprintf("Task %s on %s: %s.", tracker.task.TargetSession, am.Name, dispatchA2AStatus(tracker.task))), nil
+		return dispatchA2AResult(tracker.Task, fmt.Sprintf("Task %s on %s: %s.", tracker.Task.TargetSession, am.Name, dispatchA2AStatus(tracker.Task))), nil
 	}
 	var started proto.Session
 	attempted := false
@@ -276,7 +275,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		dispatchAllowAll(sctx, s, am, cmp.Or(resolved.LegacyLauncher, a.Launcher), params)
 	}
 	if tracker != nil {
-		task := tracker.task
+		task := tracker.Task
 		first := task.Events[0]
 		first.Text = params["prompt"].(string)
 		params["prompt"] = a2aPrompt(task, &first, source, string(s.lang(sctx)), s.a2aLaunchExecutable(sctx, am, params))
@@ -285,8 +284,8 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 		params["message_source"] = a2aMessageSource(source)
 	}
 	ct := s.autonomyEngine().PropagateTaint(ctx, s.canonical(machine), session, nil, a.Prompt, nil, "", true, now)
-	if tracker != nil && tracker.task.ContentTaint.Active() {
-		ct = tracker.task.ContentTaint
+	if tracker != nil && tracker.Task.ContentTaint.Active() {
+		ct = tracker.Task.ContentTaint
 	}
 	s.autonomyEngine().PutContentTaint(params, ct)
 	note := ""
@@ -309,13 +308,13 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	s.setPlanThen(ctx, am.ID, params, resolved.Capability)
 	decision := newPlacement(am.ID, "report")
 	if tracker != nil {
-		decision.TaskID = tracker.task.ID
+		decision.TaskID = tracker.Task.ID
 	}
 	sctx = context.WithValue(sctx, placementBindKey{}, decision)
 	attempted = true
 	custody := launchCustodyMeta{ParentMachine: machine, ParentSession: session, Origin: proto.SubagentOriginDispatch}
 	if tracker != nil {
-		custody.A2ATaskID = tracker.task.ID
+		custody.A2ATaskID = tracker.Task.ID
 	}
 	started, startErr = s.startResolved(sctx, resolved, params, custody)
 	if startErr != nil {
@@ -324,7 +323,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 			return "", fmt.Errorf("%s is offline; nothing was started", am.Name)
 		case startResultUnknown(startErr) || sendUnknown(startErr):
 			if tracker != nil {
-				return "", fmt.Errorf("%s has not confirmed the start of A2A task %s. Check that task before starting another Agent", am.Name, tracker.task.ID)
+				return "", fmt.Errorf("%s has not confirmed the start of A2A task %s. Check that task before starting another Agent", am.Name, tracker.Task.ID)
 			}
 			return "", fmt.Errorf("%s did not answer the start in time: an agent may or may not have started there, and it is "+
 				"not recorded as yours. Tell the user instead of starting it again", am.Name)
@@ -350,7 +349,7 @@ func (s *Service) dispatchStart(ctx context.Context, machine, session string, ar
 	}
 	if tracker != nil {
 		return fmt.Sprintf("Started on %s in %s: session %s.%s A2A task %s. Questions and results will be delivered to this session. Read details with dispatch_read or a2a_get.",
-			am.Name, a.Cwd, started.SessionID, note, tracker.task.ID), nil
+			am.Name, a.Cwd, started.SessionID, note, tracker.Task.ID), nil
 	}
 	return fmt.Sprintf("Started on %s in %s: session %s.%s It works on its own and the user can watch it in the apps. "+
 		"Read its state and final reply with dispatch_read (session_id %s, wait_seconds up to 50).",
