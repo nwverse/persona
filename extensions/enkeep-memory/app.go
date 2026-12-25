@@ -4409,19 +4409,24 @@ func (a *app) readWithLedgers(domains ...store.LedgerDomain) (*store.State, func
 // readWithItems acquires a read projection populated with legacy v3 Items on
 // demand when lazy ledgers or the items sidecar omit Items from the published
 // serving snapshot. When items-v3.json exists, it reads the committed sidecar
-// directly via LoadReadOnlyItems without acquiring Store.mu or rewriting disk.
-func (a *app) readWithItems() (*store.State, func()) {
+// directly via LoadReadOnlyItems without acquiring Store.mu or rewriting disk,
+// logging and returning any load error so callers render a load failure rather
+// than a misleading empty list.
+func (a *app) readWithItems() (*store.State, func(), error) {
 	if a.c == nil || a.c.St == nil || (!a.c.St.LazyLedgersActive() && !a.c.St.HasItemsSidecar()) {
-		return a.read()
+		st, done := a.read()
+		return st, done, nil
 	}
 	if a.c.St.HasItemsSidecar() {
 		st, done := a.read()
-		if items, err := store.LoadReadOnlyItems(a.c.St.Dir); err == nil {
-			cp := *st
-			cp.Items = items
-			return &cp, done
+		items, err := store.LoadReadOnlyItems(a.c.St.Dir)
+		if err != nil {
+			log.Printf("enkeep-memory: read-only items load failed: %v", err)
+			return st, done, err
 		}
-		return st, done
+		cp := *st
+		cp.Items = items
+		return &cp, done, nil
 	}
 	deadline := time.Now().Add(readWithLedgersMaxWait)
 	locked := a.c.St.TryLock()
@@ -4430,9 +4435,10 @@ func (a *app) readWithItems() (*store.State, func()) {
 		locked = a.c.St.TryLock()
 	}
 	if !locked {
-		return a.read()
+		st, done := a.read()
+		return st, done, nil
 	}
 	st := a.c.St.ReadProjection(time.Now())
 	a.c.St.Unlock()
-	return st, func() {}
+	return st, func() {}, nil
 }

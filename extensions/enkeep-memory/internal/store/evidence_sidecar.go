@@ -994,10 +994,26 @@ func (es *evidenceSidecar) Close() error {
 }
 
 // lookup reads one entry's complete evidence from disk: the latest tail record when there is one, otherwise the
-// sorted region through the sparse index (at most evidenceSparseEvery records scanned). When a readCache is
-// attached, successful reads fill the cache while ioMu.RLock is still held (lock order: ioMu -> readCache.mu)
-// so a concurrent same-generation append or deletion can never be overwritten by a late fill.
+// sorted region through the sparse index (at most evidenceSparseEvery records scanned). It is a pure disk read
+// and never touches readCache, so writer hydration and diff paths never share mutable objects with online readers.
 func (es *evidenceSidecar) lookup(id string) ([]entry.Evidence, bool, error) {
+	if es == nil || id == "" {
+		return nil, false, nil
+	}
+	es.ioMu.RLock()
+	defer es.ioMu.RUnlock()
+	if es.gen <= 0 {
+		return nil, false, nil
+	}
+	es.reads.Add(1)
+	return es.lookupRLocked(id)
+}
+
+// lookupCached is the online read-only lookup path. It reads from disk and fills
+// readCache under the same ioMu.RLock (lock order: ioMu -> readCache.mu) so a
+// concurrent same-generation append or deletion can never be overwritten by a late fill.
+// Callers MUST treat the returned slice as read-only.
+func (es *evidenceSidecar) lookupCached(id string) ([]entry.Evidence, bool, error) {
 	if es == nil || id == "" {
 		return nil, false, nil
 	}
@@ -1303,9 +1319,8 @@ func (es *evidenceSidecar) readRecordFromFileAt(f *os.File, off int64) (*evidenc
 }
 
 // lookupBatch resolves a batch of entry IDs with a single file open, coalescing sorted-region
-// sparse blocks so multiple IDs sharing one block are scanned once. Successful lookups fill any
-// attached readCache while ioMu.RLock is still held (lock order: ioMu -> readCache.mu).
-// Safe for concurrent readers.
+// sparse blocks so multiple IDs sharing one block are scanned once. It is a pure disk read
+// and does not touch readCache. Safe for concurrent readers.
 func (es *evidenceSidecar) lookupBatch(ids []string) (map[string][]entry.Evidence, error) {
 	if es == nil || len(ids) == 0 {
 		return nil, nil
@@ -1315,6 +1330,38 @@ func (es *evidenceSidecar) lookupBatch(ids []string) (map[string][]entry.Evidenc
 	if es.gen <= 0 {
 		return nil, nil
 	}
+	return es.lookupBatchRLocked(ids)
+}
+
+// lookupBatchCached is the online read-only batch prefetch path. It resolves ids
+// and fills readCache under the same ioMu.RLock (lock order: ioMu -> readCache.mu)
+// so concurrent same-generation appends or deletions can never be overwritten by
+// a late prefetch fill.
+func (es *evidenceSidecar) lookupBatchCached(ids []string) (map[string][]entry.Evidence, error) {
+	if es == nil || len(ids) == 0 {
+		return nil, nil
+	}
+	es.ioMu.RLock()
+	defer es.ioMu.RUnlock()
+	if es.gen <= 0 {
+		return nil, nil
+	}
+	out, err := es.lookupBatchRLocked(ids)
+	if err == nil && len(out) > 0 {
+		rc := es.readCache.Load()
+		for id, ev := range out {
+			if es.testBeforeCachePut != nil {
+				es.testBeforeCachePut(id)
+			}
+			if rc != nil {
+				rc.put(ReadCacheEvidence, es.gen, id, ev)
+			}
+		}
+	}
+	return out, err
+}
+
+func (es *evidenceSidecar) lookupBatchRLocked(ids []string) (map[string][]entry.Evidence, error) {
 	if err := es.ensureLazy(); err != nil {
 		return nil, err
 	}
@@ -1361,11 +1408,6 @@ func (es *evidenceSidecar) lookupBatch(ids []string) (map[string][]entry.Evidenc
 		sortedIDs = append(sortedIDs, id)
 	}
 	if len(sortedIDs) == 0 || es.sortedBytes == 0 {
-		if rc := es.readCache.Load(); rc != nil && len(out) > 0 {
-			for id, ev := range out {
-				rc.put(ReadCacheEvidence, es.gen, id, ev)
-			}
-		}
 		return out, nil
 	}
 	if len(es.sparse) == 0 {
@@ -1428,11 +1470,6 @@ func (es *evidenceSidecar) lookupBatch(ids []string) (map[string][]entry.Evidenc
 			if pos >= len(want) || rec.ID > want[len(want)-1] || rerr != nil {
 				break
 			}
-		}
-	}
-	if rc := es.readCache.Load(); rc != nil && len(out) > 0 {
-		for id, ev := range out {
-			rc.put(ReadCacheEvidence, es.gen, id, ev)
 		}
 	}
 	return out, nil
@@ -1535,7 +1572,7 @@ func (s *State) EntryEvidence(e *entry.Entry) []entry.Evidence {
 			return ev
 		}
 	}
-	ev, ok, err := s.evSidecar.lookup(e.ID)
+	ev, ok, err := s.evSidecar.lookupCached(e.ID)
 	if err != nil {
 		log.Printf("enkeep-memory: evidence sidecar lookup %s failed: %v", e.ID, err)
 		return e.Evidence

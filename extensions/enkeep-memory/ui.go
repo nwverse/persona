@@ -212,6 +212,7 @@ func (a *app) listPage(t tr, s page) *wire.View {
 	var rows []wire.Component
 	sectionTitle := ""
 	var shown []string
+	var itemsErr error
 	func() {
 		var st *store.State
 		var done func()
@@ -223,7 +224,7 @@ func (a *app) listPage(t tr, s page) *wire.View {
 		case tabReports:
 			st, done = a.readWithLedgers(store.LedgerDomainApplied, store.LedgerDomainTelemetry)
 		case "fact", "practice", "knowledge":
-			st, done = a.readWithItems()
+			st, done, itemsErr = a.readWithItems()
 		default:
 			st, done = a.read()
 		}
@@ -249,6 +250,10 @@ func (a *app) listPage(t tr, s page) *wire.View {
 		const reviewPerPage = 100
 		switch s.Tab {
 		case "fact", "practice", "knowledge":
+			if itemsErr != nil {
+				rows = append(rows, wire.Component{Type: wire.ComponentText, Text: "Failed to load items", Tone: wire.ToneDanger})
+				break
+			}
 			class := s.Tab
 			if class == "knowledge" {
 				class = "" // knowledge and practices share a tab
@@ -425,8 +430,11 @@ func nodeName(g *store.Graph, id string) string {
 }
 
 func (a *app) itemPage(s page) *wire.View {
-	st, done := a.readWithItems()
+	st, done, itemsErr := a.readWithItems()
 	defer done()
+	if itemsErr != nil {
+		return &wire.View{Title: "Load failed", Sections: []wire.Section{{Items: []wire.Component{{Type: wire.ComponentText, Text: "Failed to load items", Tone: wire.ToneDanger}}}}}
+	}
 	it := st.Items[s.Open]
 	if it == nil && a.c != nil && a.c.St != nil && a.c.St.HasItemsSidecar() {
 		it, _, _ = a.c.St.LookupItem(s.Open)

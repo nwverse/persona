@@ -1183,6 +1183,8 @@ func (hs *hotEntriesSidecar) scanTailWindowLocked(f *os.File, start, end int64) 
 	return off, nil
 }
 
+// lookup performs a pure disk read of one hot entry without touching readCache.
+// Writers and diff paths use this so mutable decoded objects are never shared with online readers.
 func (hs *hotEntriesSidecar) lookup(id string) (*entry.Entry, bool, error) {
 	if hs == nil || id == "" {
 		return nil, false, nil
@@ -1193,16 +1195,35 @@ func (hs *hotEntriesSidecar) lookup(id string) (*entry.Entry, bool, error) {
 		return nil, false, nil
 	}
 	hs.reads.Add(1)
-	e, ok, err := hs.lookupRLocked(id)
-	if err == nil && ok && e != nil {
-		if hs.testBeforeCachePut != nil {
-			hs.testBeforeCachePut(id)
-		}
-		if rc := hs.readCache.Load(); rc != nil {
-			rc.put(ReadCacheColdFields, hs.gen, id, projectColdEntryFields(e))
-		}
+	return hs.lookupRLocked(id)
+}
+
+// lookupColdFieldsCached is the online read-only cold-fields projection path.
+// It decodes from disk and fills readCache under the same ioMu.RLock (lock order:
+// ioMu -> readCache.mu) so concurrent same-generation appends or deletions cannot
+// be overwritten by a late fill.
+func (hs *hotEntriesSidecar) lookupColdFieldsCached(id string) (coldEntryFields, bool, error) {
+	if hs == nil || id == "" {
+		return coldEntryFields{}, false, nil
 	}
-	return e, ok, err
+	hs.ioMu.RLock()
+	defer hs.ioMu.RUnlock()
+	if hs.gen <= 0 {
+		return coldEntryFields{}, false, nil
+	}
+	hs.reads.Add(1)
+	e, ok, err := hs.lookupRLocked(id)
+	if err != nil || !ok || e == nil {
+		return coldEntryFields{}, false, err
+	}
+	f := projectColdEntryFields(e)
+	if hs.testBeforeCachePut != nil {
+		hs.testBeforeCachePut(id)
+	}
+	if rc := hs.readCache.Load(); rc != nil {
+		rc.put(ReadCacheColdFields, hs.gen, id, f)
+	}
+	return f, true, nil
 }
 
 func (hs *hotEntriesSidecar) lookupNoCount(id string) (*entry.Entry, bool, error) {
@@ -2104,7 +2125,26 @@ func (ms *memberSummarySidecar) scanTailWindowLocked(f *os.File, start, end int6
 	return off, nil
 }
 
+// lookup performs a pure disk read of one MemberSummary without touching readCache.
+// Writers and diff paths use this so mutable decoded structs are never shared with online readers.
 func (ms *memberSummarySidecar) lookup(id string) (*entry.MemberSummary, bool, error) {
+	if ms == nil || id == "" {
+		return nil, false, nil
+	}
+	ms.ioMu.RLock()
+	defer ms.ioMu.RUnlock()
+	if ms.gen <= 0 {
+		return nil, false, nil
+	}
+	ms.reads.Add(1)
+	return ms.lookupRLocked(id)
+}
+
+// lookupCached is the online read-only MemberSummary lookup path. It reads from
+// disk and fills readCache under the same ioMu.RLock (lock order: ioMu -> readCache.mu)
+// so concurrent same-generation appends or deletions cannot be overwritten by a late fill.
+// Callers MUST treat the returned *entry.MemberSummary as read-only.
+func (ms *memberSummarySidecar) lookupCached(id string) (*entry.MemberSummary, bool, error) {
 	if ms == nil || id == "" {
 		return nil, false, nil
 	}

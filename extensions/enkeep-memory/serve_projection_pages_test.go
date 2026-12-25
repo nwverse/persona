@@ -373,3 +373,87 @@ func TestItemsSidecarReadOnlyPageNeverWritesOrLeaksTxn(t *testing.T) {
 		t.Fatalf("items-v3.json mtime changed during txn page reads: %v -> %v", beforeInfo.ModTime(), finalInfo.ModTime())
 	}
 }
+
+// TestItemsSidecarCorruptShowsLoadErrorNotEmpty verifies that when items-v3.json
+// is corrupt, fact/practice/knowledge list pages and item detail pages show a
+// load failure message rather than rendering an empty list or missing-item view.
+func TestItemsSidecarCorruptShowsLoadErrorNotEmpty(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Lock()
+	st.S.ActiveDays = []string{"2026-12-25"}
+	st.S.Items = map[string]*store.Item{
+		"it-fact-1": {
+			ID: "it-fact-1", Class: store.Fact, Claim: "Committed synthetic fact alpha",
+			Status: "confirmed", FirstSeen: "2026-12-20", LastSeen: "2026-12-25", Sources: 2,
+		},
+	}
+	if err := st.Save(); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	if _, err := st.CompactState("2026-12-25", false); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	if _, err := st.MigrateToSplit(store.SplitMigrateOptions{}); err != nil {
+		st.Unlock()
+		t.Fatal(err)
+	}
+	st.Unlock()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	lazySt, err := store.OpenWithOptions(dir, store.OpenOptions{
+		LazyEvidence:       true,
+		LazyLedgers:        true,
+		LazyMemberSummary:  true,
+		SlimServeEntries:   true,
+		BuildGraphHotIndex: buildServeGraphHotIndex,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lazySt.Close() })
+
+	a := newApp()
+	a.c = &curate.Curator{
+		St:   lazySt,
+		Cfg:  curate.Defaults(),
+		Loc:  time.UTC,
+		Live: &curate.Live{},
+	}
+	a.c.St.Lock()
+	a.c.Publish()
+	a.c.St.Unlock()
+
+	// Corrupt items-v3.json in place.
+	if err := os.WriteFile(filepath.Join(dir, store.ItemsSidecarFile), []byte("{corrupt items json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tab := range []string{"fact", "practice", "knowledge"} {
+		v := a.listPage(tr{en: true}, page{Tab: tab})
+		raw, _ := json.Marshal(v)
+		s := string(raw)
+		if !strings.Contains(s, "Failed to load items") {
+			t.Fatalf("tab %q missing load failure message on corrupt items-v3.json: %s", tab, s)
+		}
+		if strings.Contains(s, "Nothing here yet") || strings.Contains(s, `"type":"empty"`) {
+			t.Fatalf("tab %q rendered empty list instead of load failure: %s", tab, s)
+		}
+	}
+
+	iv := a.itemPage(page{Tab: "fact", Open: "it-fact-1"})
+	rawItem, _ := json.Marshal(iv)
+	if !strings.Contains(string(rawItem), "Failed to load items") {
+		t.Fatalf("itemPage missing load failure message on corrupt items-v3.json: %s", rawItem)
+	}
+	if strings.Contains(string(rawItem), `"type":"empty"`) {
+		t.Fatalf("itemPage rendered empty view instead of load failure: %s", rawItem)
+	}
+}

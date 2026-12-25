@@ -679,3 +679,199 @@ func TestConcurrentReadFillVsSameGenAppendAndDelete(t *testing.T) {
 		t.Fatalf("deleted member summary still present in sidecar: ok=%v err=%v", ok, err)
 	}
 }
+
+// TestWriterMutateEntryDoesNotShareOrPoisonReadCache verifies that when a lazy
+// entry is hydrated for writing via MutateEntry and mutated in place on both
+// MemberSummary and Evidence[0] while an online snapshot reads concurrently:
+//  1. -race detects no data race,
+//  2. online reads always see the old committed values, and
+//  3. abandoning the uncommitted mutation (without Save) leaves subsequent
+//     online reads seeing the old committed values.
+func TestWriterMutateEntryDoesNotShareOrPoisonReadCache(t *testing.T) {
+	dir, _ := buildEvidenceHeavySplitStore(t, 8)
+	st := openLazyServe(t, dir)
+
+	targetID := "synth-ev-1"
+	st.Lock()
+	snap := st.ReadServeProjection(time.Now())
+	st.Unlock()
+
+	wantQuote0 := "Synthetic evidence row 1/0"
+	wantResolved := 2
+	wantDead0 := "dead-1"
+
+	// Hydrate for writing via MutateEntry while readCache is cold.
+	st.Lock()
+	writable := st.MutateEntry(targetID)
+	if writable == nil || writable.MemberSummary == nil || len(writable.Evidence) < 3 {
+		st.Unlock()
+		t.Fatalf("MutateEntry did not hydrate target: %+v", writable)
+	}
+
+	// Mutate MemberSummary and Evidence[0] in place concurrently with online reads
+	// on the published snapshot (no Save; simulating an in-flight/aborted write).
+	var wg sync.WaitGroup
+	readErr := make(chan string, 1)
+	reportErr := func(msg string) {
+		select {
+		case readErr <- msg:
+		default:
+		}
+	}
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			writable.Evidence[0].Quote = "UNCOMMITTED-DIRTY-QUOTE-" + itoa(i)
+			writable.MemberSummary.Resolved = 9000 + i
+			writable.MemberSummary.DeadMembers[0] = "UNCOMMITTED-DEAD-" + itoa(i)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		ent := snap.Entries[targetID]
+		for i := 0; i < 200; i++ {
+			ev := snap.EntryEvidence(ent)
+			if len(ev) != 3 || ev[0].Quote != wantQuote0 {
+				reportErr("online EntryEvidence observed dirty quote: " + ev[0].Quote)
+				return
+			}
+			ms := snap.MemberSummaryOf(ent)
+			if ms == nil || ms.Resolved != wantResolved || len(ms.DeadMembers) == 0 || ms.DeadMembers[0] != wantDead0 {
+				reportErr("online MemberSummaryOf observed dirty member summary")
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	st.Unlock()
+
+	select {
+	case msg := <-readErr:
+		t.Fatal(msg)
+	default:
+	}
+
+	// Abandon the uncommitted mutation (never calling Save): subsequent online
+	// reads on the snapshot must still return the old committed values.
+	ent := snap.Entries[targetID]
+	if ev := snap.EntryEvidence(ent); len(ev) != 3 || ev[0].Quote != wantQuote0 {
+		t.Fatalf("after abandoning mutation, EntryEvidence returned %q, want %q", ev[0].Quote, wantQuote0)
+	}
+	if ms := snap.MemberSummaryOf(ent); ms == nil || ms.Resolved != wantResolved || len(ms.DeadMembers) == 0 || ms.DeadMembers[0] != wantDead0 {
+		t.Fatalf("after abandoning mutation, MemberSummaryOf returned %+v", ms)
+	}
+}
+
+// TestWriterHydrationDoesNotPopulateReadCache verifies that writer hydration
+// paths (MutateEntry, HydrateEntryFullLocked, HydrateEntryEvidenceLocked) leave
+// readCache entry count completely unchanged.
+func TestWriterHydrationDoesNotPopulateReadCache(t *testing.T) {
+	dir, _ := buildEvidenceHeavySplitStore(t, 8)
+	st := openLazyServe(t, dir)
+
+	st.Lock()
+	snap := st.ReadServeProjection(time.Now())
+	st.Unlock()
+
+	// Seed one unrelated entry via the online read path so we verify count is
+	// unchanged (not just zero-to-zero).
+	_ = snap.EntryEvidence(snap.Entries["synth-ev-0"])
+	before := snap.ServeReadCacheStats().Entries
+	if before != 1 {
+		t.Fatalf("expected 1 cached entry after online read, got %d", before)
+	}
+
+	st.Lock()
+	_ = st.MutateEntry("synth-ev-1")
+	st.HydrateEntryFullLocked("synth-ev-2")
+	st.HydrateEntryEvidenceLocked("synth-ev-3")
+	st.Unlock()
+
+	after := snap.ServeReadCacheStats().Entries
+	if after != before {
+		t.Fatalf("writer hydration changed readCache entries: %d -> %d", before, after)
+	}
+}
+
+// TestPrefetchEvidenceBatchConcurrentWithSameGenAppend deterministically
+// interleaves PrefetchEvidenceTransient (batch fill under ioMu.RLock) with a
+// real concurrent Store.Save() same-generation append updating one of the
+// prefetched IDs. Subsequent reads must observe the newly appended evidence.
+func TestPrefetchEvidenceBatchConcurrentWithSameGenAppend(t *testing.T) {
+	dir, _ := buildEvidenceHeavySplitStore(t, 12)
+	st := openLazyServe(t, dir)
+
+	idTarget := "synth-ev-5"
+	idPeer := "synth-ev-6"
+	evGenBefore := st.S.evSidecar.currentGen()
+
+	st.Lock()
+	snapBefore := st.ReadServeProjection(time.Now())
+	st.Unlock()
+	relTransient := snapBefore.AcquireServeTransient()
+	defer relTransient()
+
+	entered := make(chan struct{})
+	releasePrefetch := make(chan struct{})
+	var hit atomic.Bool
+	st.S.evSidecar.testBeforeCachePut = func(id string) {
+		if id == idTarget && hit.CompareAndSwap(false, true) {
+			close(entered)
+			<-releasePrefetch
+		}
+	}
+	defer func() { st.S.evSidecar.testBeforeCachePut = nil }()
+
+	prefetchDone := make(chan struct{})
+	go func() {
+		defer close(prefetchDone)
+		snapBefore.PrefetchEvidenceTransient([]string{idTarget, idPeer})
+	}()
+
+	// Wait until batch prefetch has decoded old rows and paused right before
+	// readCache.put inside ioMu.RLock.
+	<-entered
+
+	writerStarted := make(chan struct{})
+	writerErr := make(chan error, 1)
+	go func() {
+		st.Lock()
+		defer st.Unlock()
+		e := st.MutateEntry(idTarget)
+		e.Evidence = append(e.Evidence, entry.Evidence{
+			Source: entry.SrcChat, Ref: "chats/batch-race", Day: "2026-12-25", N: 12,
+			Who: entry.WhoSelf, Role: "user", Authority: entry.AuthDirectSelfStatement,
+			Quote: "Batch race updated quote",
+		})
+		close(writerStarted)
+		writerErr <- st.Save()
+	}()
+
+	<-writerStarted
+	time.Sleep(25 * time.Millisecond)
+
+	// Unblock batch prefetch so it fills old rows and releases ioMu.RLock; the
+	// writer then appends and evicts idTarget under ioMu.Lock.
+	close(releasePrefetch)
+	<-prefetchDone
+	if err := <-writerErr; err != nil {
+		t.Fatalf("concurrent Save(): %v", err)
+	}
+	if st.S.evSidecar.currentGen() != evGenBefore {
+		t.Fatalf("expected same-gen append; gen %d -> %d", evGenBefore, st.S.evSidecar.currentGen())
+	}
+
+	st.Lock()
+	snapAfter := st.ReadServeProjection(time.Now())
+	st.Unlock()
+
+	if _, ok := snapAfter.readCacheGet(ReadCacheEvidence, evGenBefore, idTarget); ok {
+		t.Fatal("stale evidence cache survived concurrent batch prefetch vs append")
+	}
+	gotEv := snapAfter.EntryEvidence(snapAfter.Entries[idTarget])
+	if len(gotEv) != 4 || gotEv[3].Quote != "Batch race updated quote" {
+		t.Fatalf("expected updated evidence after batch race, got %+v", gotEv)
+	}
+}

@@ -278,7 +278,7 @@ func (s *State) PrefetchEvidenceTransient(ids []string) {
 	if len(missing) == 0 {
 		return
 	}
-	if _, err := s.evSidecar.lookupBatch(missing); err != nil {
+	if _, err := s.evSidecar.lookupBatchCached(missing); err != nil {
 		log.Printf("enkeep-memory: evidence sidecar prefetch batch (%d ids) failed: %v", len(missing), err)
 	}
 }
@@ -333,7 +333,7 @@ func (s *State) MemberSummaryOf(e *entry.Entry) *entry.MemberSummary {
 			return ms
 		}
 	}
-	ms, ok, err := s.msSidecar.lookup(e.ID)
+	ms, ok, err := s.msSidecar.lookupCached(e.ID)
 	if err != nil || !ok {
 		return nil
 	}
@@ -426,11 +426,11 @@ func (s *State) lookupColdFields(e *entry.Entry) (coldEntryFields, bool) {
 			return f, true
 		}
 	}
-	diskE, ok, err := s.hotSidecar.lookup(e.ID)
-	if err != nil || !ok || diskE == nil {
+	f, ok, err := s.hotSidecar.lookupColdFieldsCached(e.ID)
+	if err != nil || !ok {
 		return coldEntryFields{}, false
 	}
-	return projectColdEntryFields(diskE), true
+	return f, true
 }
 
 func (s *State) lookupFullDiskEntry(e *entry.Entry) *entry.Entry {
@@ -590,10 +590,12 @@ func (s *State) HydrateEntryView(e *entry.Entry) *entry.Entry {
 		}
 	}
 	if msLazy {
-		cp.MemberSummary = s.MemberSummaryOf(e)
+		if ms := s.MemberSummaryOf(e); ms != nil {
+			cp.MemberSummary = ms.Clone()
+		}
 	}
 	if evLazy {
-		cp.Evidence = s.EntryEvidence(e)
+		cp.Evidence = slices.Clone(s.EntryEvidence(e))
 	}
 	return cp
 }
