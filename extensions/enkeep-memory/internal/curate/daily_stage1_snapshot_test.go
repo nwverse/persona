@@ -235,7 +235,8 @@ func TestLegacyUnitFramePreservesDocumentEditedAfterDayEnd(t *testing.T) {
 func TestUnfinishedCheckpointRetentionAndLimitReport(t *testing.T) {
 	day := "2026-12-23"
 	now := time.Date(2026, 12, 31, 4, 0, 0, 0, time.UTC)
-	root := filepath.Join(t.TempDir(), DailyCheckpointRoot)
+	dataDir := t.TempDir()
+	root := filepath.Join(dataDir, DailyCheckpointRoot)
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +257,20 @@ func TestUnfinishedCheckpointRetentionAndLimitReport(t *testing.T) {
 	completed := writeMeta("2026-12-20", true)
 	var logs []string
 	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
-	pruneDailyCheckpoints(root, now, logf)
+	cp, err := openDailyCheckpoint(dataDir, "2026-12-31", false, func() time.Time { return now }, logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.writeStage1Snapshot(dailyStage1Snapshot{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(snapshotPath(cp.dir)); err != nil {
+		t.Fatal(err)
+	}
+	cp.finish()
+	if _, err := os.Stat(cp.dir); !os.IsNotExist(err) {
+		t.Fatalf("completed checkpoint directory remains after finish: %v", err)
+	}
 	if _, err := os.Stat(unfinished); err != nil {
 		t.Fatalf("unfinished checkpoint was removed: %v", err)
 	}
@@ -341,7 +355,7 @@ func TestPendingUnfinishedDaysAreSortedAndExcludeFinished(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got := PendingUnfinishedDailyCheckpointDays(dataDir, 14, now)
+	got := PendingUnfinishedDailyCheckpointDaysAt(dataDir, 14, now)
 	want := []string{"2026-12-23", "2026-12-24"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("pending days = %v, want %v", got, want)

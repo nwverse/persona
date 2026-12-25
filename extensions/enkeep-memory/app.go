@@ -1463,7 +1463,7 @@ func (a *app) pendingUnfinishedDailyDays(now time.Time) []string {
 	if a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
 		return nil
 	}
-	return curate.PendingUnfinishedDailyCheckpointDays(a.c.St.Dir, 14, now)
+	return curate.PendingUnfinishedDailyCheckpointDaysAt(a.c.St.Dir, 14, now)
 }
 
 // unfinishedCheckpointReport is computed on demand for the status page and the

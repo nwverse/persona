@@ -923,6 +923,8 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	cfg = triage.Config{}
 	nUnits := unitsTotal
 	units = nil
+	frozen = nil
+	restoredDecisions = nil
 	byRef = nil
 	admitted = nil
 	decisions = nil

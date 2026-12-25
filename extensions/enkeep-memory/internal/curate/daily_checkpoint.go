@@ -1213,19 +1213,19 @@ func assessUnfinishedCheckpointRoot(root string, now time.Time, countLimit int, 
 }
 
 // PendingUnfinishedDailyCheckpointDays lists unfinished checkpoint days within
-// maxAgeDays, strictly oldest first. An unreadable meta.json is treated as
-// unfinished so a damaged directory is not silently forgotten. The optional
-// clock is for deterministic tests; production callers omit it.
-func PendingUnfinishedDailyCheckpointDays(dataDir string, maxAgeDays int, clock ...time.Time) []string {
+// maxAgeDays using the current local date.
+func PendingUnfinishedDailyCheckpointDays(dataDir string, maxAgeDays int) []string {
+	return PendingUnfinishedDailyCheckpointDaysAt(dataDir, maxAgeDays, time.Now())
+}
+
+// PendingUnfinishedDailyCheckpointDaysAt is the clock-injectable form used by
+// the scheduler and tests.
+func PendingUnfinishedDailyCheckpointDaysAt(dataDir string, maxAgeDays int, now time.Time) []string {
 	if dataDir == "" {
 		return nil
 	}
 	if maxAgeDays <= 0 {
 		maxAgeDays = dailyUnfinishedMaxAgeDays
-	}
-	now := time.Now()
-	if len(clock) > 0 {
-		now = clock[0]
 	}
 	today := now.Format("2006-01-02")
 	cut := now.AddDate(0, 0, -maxAgeDays).Format("2006-01-02")
