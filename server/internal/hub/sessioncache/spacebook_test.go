@@ -218,7 +218,9 @@ func TestSpaceBookCarriesOverInOrder(t *testing.T) {
 		var b SpaceBook
 		var done []string
 		fail := map[string]int{"b": 2, "c": 99} // how often each fails first
+		returned := make(chan struct{})         // once CarryOver has, each time: it would never on the caller's goroutine
 		carry := func(r assistantwire.TodoSpaceRenamed) bool {
+			<-returned
 			done = append(done, r.Old)
 			fail[r.Old]--
 			return fail[r.Old] < 0
@@ -234,9 +236,7 @@ func TestSpaceBookCarriesOverInOrder(t *testing.T) {
 		b.CarryOver(nil, carry, time.Second, 4)
 		b.CarryOver(rename("c"), carry, time.Second, 4)
 		b.CarryOver(rename("d"), carry, time.Second, 4)
-		if len(done) != 0 {
-			t.Fatalf("%v on the caller's goroutine", done)
-		}
+		close(returned)
 		<-b.carried
 		if got, want := strings.Join(done, ""), "a"+"bbb"+"cccc"+"d"; got != want || time.Since(start) != 5*time.Second {
 			t.Fatalf("carried %s in %v, want %s in 5s", got, time.Since(start), want)

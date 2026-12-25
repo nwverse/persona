@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	// PermissionTierKey is the persona_settings key for Persona's unified three-tier global permission setting.
+	// PermissionTierKey is the persona_settings key for Persona's unified four-tier global permission setting.
 	PermissionTierKey = dispatchcap.PermissionTierKey
 	// CodeFullAccessConfirmRequired is the stable HTTP 400 error code when escalating permission_tier to
 	// bypassPermissions without explicit owner confirmation.
@@ -20,7 +20,7 @@ const (
 
 // ValidatePermissionTierHTTP parses permission_tier on PUT/PATCH /api/v1/assistant and enforces
 // explicit owner confirmation (confirm_autonomous=true) whenever escalating to full access (bypassPermissions).
-// Downgrades to default or auto succeed immediately without confirmation; legacy modes (acceptEdits, plan,
+// Downgrades to default, acceptEdits, or auto succeed immediately without confirmation; legacy values (plan,
 // guided, model_led) normalize safely to default.
 func ValidatePermissionTierHTTP(raw json.RawMessage, confirmFullAccess *bool, out *string) (string, error) {
 	if raw == nil {
@@ -58,7 +58,7 @@ func PermissionTierCardText(l i18n.Lang, before, after string) string {
 func PermissionTierAppliedSummary(tier string, normalized bool) string {
 	msg := PermissionTierKey + " is " + dispatchcap.NormalizePermissionTier(tier) + " across Agents and Assistant"
 	if normalized {
-		msg += " (legacy value normalized to three-tier policy)"
+		msg += " (legacy value normalized to four-tier policy)"
 	}
 	return msg
 }
@@ -101,39 +101,76 @@ func PermissionTierChange(raw json.RawMessage, before string, hasStore bool) (
 	}, nil
 }
 
-var errNoManagerStore = errors.New("no database on this manager")
+var (
+	errNoManagerStore = errors.New("no database on this manager")
+	// ErrFullAccessConfirmRequired is returned when a legacy REST write would escalate an active
+	// explicit permission_tier to bypassPermissions without confirm_autonomous=true.
+	ErrFullAccessConfirmRequired = i18n.Err("assistant-profile.full_access_confirmation_required")
+)
 
 // ApplyPermissionTierPatch applies the unified permission_tier, legacy orchestration_policy, and legacy
 // default_permission_mode fields to a settings record in one place so assistant root wiring stays compact.
+//
+// Security and rollback invariants:
+//   - If an explicit permission_tier is already stored and a legacy default_permission_mode write would
+//     escalate it to bypassPermissions without confirmFullAccess=true, ApplyPermissionTierPatch refuses
+//     with ErrFullAccessConfirmRequired so no legacy client can silently escalate to Full access + autonomous.
+//   - Whenever an explicit permission_tier is set or transitioned (via either permission_tier or a legacy
+//     field), all derived persisted fields (default_permission_mode, orchestration_policy,
+//     auto_approve_reversible_settings, park_watch_auto_approve) are recomputed atomically so rolling back
+//     to an older manager never sees mixed raw state.
 func ApplyPermissionTierPatch(
 	hasTier, hasOrch bool,
 	inTier, inOrch, inDefaultMode string,
+	confirmFullAccess *bool,
 	dstTier, dstDefaultMode, dstOrch *string,
 	dstReversible, dstParkWatch **bool,
-) {
+) error {
+	if hasTier {
+		ApplyTierEffects(inTier, dstTier, dstDefaultMode, dstOrch, dstReversible, dstParkWatch)
+		return nil
+	}
 	if hasOrch {
 		*dstOrch = inOrch
-		if *dstTier != "" && !hasTier {
+		if *dstTier != "" {
 			if inOrch == OrchestrationAutonomous {
-				*dstTier = dispatchcap.TierFullAccess
+				ApplyTierEffects(dispatchcap.TierFullAccess, dstTier, dstDefaultMode, dstOrch, dstReversible, dstParkWatch)
 			} else if *dstTier == dispatchcap.TierFullAccess {
-				*dstTier = dispatchcap.TierDefault
+				ApplyTierEffects(dispatchcap.TierDefault, dstTier, dstDefaultMode, dstOrch, dstReversible, dstParkWatch)
 			}
 		}
 	}
-	if hasTier {
-		eff := dispatchcap.DeriveGlobalEffects(inTier)
-		*dstTier = eff.Tier()
-		*dstDefaultMode = eff.DefaultPermissionMode()
-		*dstOrch = eff.OrchestrationPolicy()
-		rev, watch := eff.AutoApproveReversibleSettings(), eff.ParkWatchAutoApprove()
-		*dstReversible, *dstParkWatch = &rev, &watch
-	}
-	if inDefaultMode != "" && !hasTier {
-		*dstDefaultMode = inDefaultMode
+	if inDefaultMode != "" {
 		if *dstTier != "" {
-			*dstTier = dispatchcap.NormalizePermissionTier(inDefaultMode)
+			nextTier := dispatchcap.NormalizePermissionTier(inDefaultMode)
+			if dispatchcap.RequiresOwnerConfirmation(nextTier) && *dstTier != dispatchcap.TierFullAccess &&
+				(confirmFullAccess == nil || !*confirmFullAccess) {
+				return ErrFullAccessConfirmRequired
+			}
+			ApplyTierEffects(nextTier, dstTier, dstDefaultMode, dstOrch, dstReversible, dstParkWatch)
+		} else {
+			*dstDefaultMode = inDefaultMode
 		}
+	}
+	return nil
+}
+
+// ReconcileOrchestrationPolicyWrite updates orchestration_policy and, when an explicit permission_tier
+// is active, transitions permission_tier and all derived persisted fields in lockstep so tool writes
+// to assistant.orchestration_policy never become silent no-ops or leave mixed rollback state.
+func ReconcileOrchestrationPolicyWrite(
+	policy string,
+	dstTier, dstDefaultMode, dstOrch *string,
+	dstReversible, dstParkWatch **bool,
+) {
+	*dstOrch = policy
+	if *dstTier == "" {
+		return
+	}
+	if policy == OrchestrationAutonomous {
+		ApplyTierEffects(dispatchcap.TierFullAccess, dstTier, dstDefaultMode, dstOrch, dstReversible, dstParkWatch)
+	} else if *dstTier == dispatchcap.TierFullAccess {
+		ApplyTierEffects(dispatchcap.TierDefault, dstTier, dstDefaultMode, dstOrch, dstReversible, dstParkWatch)
 	}
 }
 

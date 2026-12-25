@@ -250,7 +250,7 @@ type modelCall struct{ System, User string }
 func newFakeHub() *fakeHub {
 	// "Notify tasks from the main chat only in the main chat" is on by default (tasks from the main conversation are quiet, #1731).
 	return &fakeHub{sessions: map[string][]proto.Session{}, sessionsFail: map[string]int{}, known: map[string]bool{},
-		offline: map[string]bool{}, hello: Hello{UnverifiedP0Held: true},
+		offline: map[string]bool{}, hello: Hello{UnverifiedP0Held: true, IncompleteSessions: true},
 		tokens: map[string][]map[string]map[string]string{}, managed: map[string][]proto.ManagedLauncher{}}
 }
 

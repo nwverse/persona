@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	"github.com/nwverse/persona/server/internal/assistant/prwait"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -205,10 +206,9 @@ func readParkEvidence(input *ParkEvidence, waitingOn, until string, now time.Tim
 			e.WakeOn = w
 		}
 	}
-	if e.PREvent != "" && (!(e.Kind == parkExternalEvent && externalPREvent(e.PREvent) ||
-		e.Kind == "merge_review" && (e.PREvent == prEventMerged || e.PREvent == prEventTerminalOrReview && schedule.BareMergeRequestURL(e.URL))) ||
-		githubParkPRURL(e.URL) == "" && !schedule.BareMergeRequestURL(e.URL) && (!repository.OtherReviewLink(e.URL) || e.PREvent == prEventTerminalOrReview)) {
-		missing = append(missing, "evidence.pr_event (PR/MR URL: merged or terminal states; terminal_or_review requires GitHub, otherwise use watch)")
+	if msg := prwait.PREventIssue(e.Kind, e.PREvent, githubParkPRURL(e.URL) != "",
+		schedule.BareMergeRequestURL(e.URL), repository.OtherReviewLink(e.URL)); msg != "" {
+		missing = append(missing, msg)
 	}
 	if d := e.Deploy; d != nil {
 		d.Commit = strings.ToLower(strings.TrimSpace(d.Commit))
@@ -230,9 +230,9 @@ func parkEvidenceContract(kind string) string {
 	case "person_reply":
 		return `evidence contract for kind "person_reply": waiting_on="someone_else"; required: target, wake, next_actor="external", contact{channel,url,sender,sent_at,request,status="sent"}; optional: reply or wake_on (mutually exclusive); forbidden: url, ready, pr_event, deploy_contains, watch, interaction_id; minimal evidence: {"kind":"person_reply","next_actor":"external","target":"...","wake":"...","contact":{"channel":"...","url":"https://...","sender":"...","sent_at":"<RFC3339>","request":"...","status":"sent"}}`
 	case "merge_review":
-		return `evidence contract for kind "merge_review": waiting_on="someone_else"; required: target, wake, next_actor="external", contact{channel,url,sender,sent_at,request,status="sent"}, ready=true, url (the ready PR/MR link); optional: pr_event, wake_on; forbidden: deploy_contains, watch, reply, interaction_id; minimal evidence: {"kind":"merge_review","next_actor":"external","target":"...","wake":"...","ready":true,"url":"https://...","contact":{"channel":"...","url":"https://...","sender":"...","sent_at":"<RFC3339>","request":"...","status":"sent"}}`
+		return `evidence contract for kind "merge_review": waiting_on="someone_else"; required: target, wake, next_actor="external", contact{channel,url,sender,sent_at,request,status="sent"}, ready=true, url (the ready PR/MR link); optional: pr_event="merged" for any PR/MR, or "terminal_or_review" only for a bare /merge_requests/<n> link (GitHub review/terminal events use external_event); "terminal" is external_event-only, wake_on; forbidden: deploy_contains, watch, reply, interaction_id; minimal evidence: {"kind":"merge_review","next_actor":"external","target":"...","wake":"...","ready":true,"url":"https://...","contact":{"channel":"...","url":"https://...","sender":"...","sent_at":"<RFC3339>","request":"...","status":"sent"}}`
 	case "external_event":
-		return `evidence contract for kind "external_event": waiting_on="external_event"; required: target, wake, next_actor="external", and one observable binding: url OR deploy_contains (deploy_contains is the sole binding: no url, pr_event or interaction_id alongside it); optional: pr_event with the matching PR/MR url, interaction_id for an existing pending owner request; forbidden: watch, reply, wake_on, contact, ready; minimal evidence: {"kind":"external_event","next_actor":"external","target":"...","wake":"...","url":"https://..."}`
+		return `evidence contract for kind "external_event": waiting_on="external_event"; required: target, wake, next_actor="external", and one observable binding: url OR deploy_contains (deploy_contains is the sole binding: no url, pr_event or interaction_id alongside it); optional: pr_event="merged", "terminal" or "terminal_or_review" with the matching GitHub PR or bare /merge_requests/<n> url (other review hosts accept merged/terminal only; terminal_or_review on a GitHub PR belongs here), interaction_id for an existing pending owner request; forbidden: watch, reply, wake_on, contact, ready; minimal evidence: {"kind":"external_event","next_actor":"external","target":"...","wake":"...","url":"https://..."}`
 	case "watch":
 		return `evidence contract for kind "watch": waiting_on="external_event"; required: target, wake, next_actor="external", watch{machine,command,trigger}; trigger is exit_code, changed, match, match_any or match_regex; watch must be the sole external binding; forbidden: url, pr_event, deploy_contains, wake_on, reply, contact, ready, interaction_id; minimal evidence: {"kind":"watch","next_actor":"external","target":"...","wake":"...","watch":{"machine":"...","command":"...","trigger":"exit_code"}}`
 	case "date":

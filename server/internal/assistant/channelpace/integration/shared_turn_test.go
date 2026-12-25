@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -33,6 +34,10 @@ type conversationHub struct {
 	items []proto.Item
 	sent  map[string][]string // reply_to -> texts
 	asks  []map[string]any
+	cards []string // the progress cards of the built-in channel, as last written
+
+	sending func(n int) error // runs as the nth ask is sent, before it lands; nil: it lands at once
+	tries   int
 }
 
 func (*conversationHub) Hello(context.Context) (assistant.Hello, error) {
@@ -42,6 +47,16 @@ func (*conversationHub) Hello(context.Context) (assistant.Hello, error) {
 func (h *conversationHub) DeviceCall(_ context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if call.Method == assistantwire.DeviceSessionSendOnce && h.sending != nil {
+		h.tries++
+		n := h.tries
+		h.mu.Unlock()
+		err := h.sending(n)
+		h.mu.Lock()
+		if err != nil {
+			return nil, err
+		}
+	}
 	var p map[string]any
 	_ = json.Unmarshal(call.Params, &p)
 	switch call.Method {
@@ -70,6 +85,11 @@ func (h *conversationHub) AppCall(_ context.Context, call assistant.AppCall) (js
 		}
 		_ = json.Unmarshal(call.Params, &p)
 		h.sent[p.ReplyTo] = append(h.sent[p.ReplyTo], p.Text)
+	case call.AppID == assistant.AppFeishu && call.Method == assistantwire.FeishuStatusGet:
+		return json.Marshal(assistantwire.FeishuStatus{Ready: true, Features: assistantwire.FeishuFeatures{Cards: true}})
+	case call.AppID == assistant.AppFeishu && (call.Method == assistantwire.FeishuPost || call.Method == assistantwire.FeishuUpdateCard):
+		h.cards = append(h.cards, string(call.Params))
+		return json.RawMessage(`{"message_id":"om_1"}`), nil
 	}
 	return json.RawMessage(`{}`), nil
 }
@@ -110,6 +130,12 @@ func (h *conversationHub) seen() (asks []map[string]any, sent map[string][]strin
 func waiting(t *testing.T, messages ...string) (*assistant.Service, *conversationHub) {
 	t.Helper()
 	h := &conversationHub{sent: map[string][]string{}}
+	return waitingOn(t, h, messages...), h
+}
+
+// waitingOn is waiting on a hub made by the test.
+func waitingOn(t *testing.T, h *conversationHub, messages ...string) *assistant.Service {
+	t.Helper()
 	var runs []*channel.Run
 	for _, m := range messages {
 		chat, id, _ := strings.Cut(m, "/")
@@ -117,6 +143,12 @@ func waiting(t *testing.T, messages ...string) (*assistant.Service, *conversatio
 			MsgIDs: []string{"examplechat-" + id}, Started: time.Now().Add(-time.Minute), Seen: true,
 			Ext: map[string]string{"chat_id": chat, "chat_kind": "direct", "reply_scope": "message:" + id}})
 	}
+	return following(t, h, runs)
+}
+
+// following starts a service that takes runs up again.
+func following(t *testing.T, h *conversationHub, runs []*channel.Run) *assistant.Service {
+	t.Helper()
 	anchors := channelroute.Anchors{}.With(machine, session, assistantwire.ChannelAnchor{Contribution: "examplechat", ReplyTo: runs[0].ReplyTo, Sequence: 1})
 	raw, err := json.Marshal(map[string]any{"runs": runs, "channel_anchor": anchors})
 	if err != nil {
@@ -127,7 +159,7 @@ func waiting(t *testing.T, messages ...string) (*assistant.Service, *conversatio
 	s := assistant.New(assistant.Options{Hub: h, Store: func() assistant.Store { return store }, Logf: func(string, ...any) {}})
 	t.Cleanup(s.Close)
 	go s.Run(t.Context()) // its sweep takes the restored runs up again
-	return s, h
+	return s
 }
 
 // ended reports the turn's end until the channel shows what cond wants.
@@ -263,4 +295,111 @@ func TestFollowUpsInOneChatGetTheTurnsLastWords(t *testing.T) {
 	if len(asks) != 0 || len(sent["a1"]) != 1 || len(sent["a2"]) != 1 || sent["a1"][0] != "Both are healthy." || sent["a2"][0] != "Both are healthy." {
 		t.Fatalf("asked %d times, sent %v", len(asks), sent)
 	}
+}
+
+// Both runs of a shared turn are checked while the first ask is still being sent, with or without words to hold back:
+// one ask at a time, and each chat gets its own answer.
+func TestAsksOfOneConversationNeverOverlap(t *testing.T) {
+	t.Parallel()
+	for name, last := range map[string][]proto.Item{"mixed words": {says(mixedWords)}, "no answer": nil} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			entered, release := make(chan int, 8), make(chan struct{})
+			h := &conversationHub{sent: map[string][]string{}, sending: func(n int) error {
+				entered <- n
+				<-release
+				return nil
+			}}
+			h.add(append([]proto.Item{input("examplechat-a1", "request a1"), toolUse, toolResult, absorbed("examplechat-b1", "request b1"), toolUse, toolResult}, last...)...)
+			s := waitingOn(t, h, "a/a1", "b/b1")
+			<-entered
+			for range 4 { // the watch loop checks the other run too, every second
+				go s.TurnEnded(t.Context(), assistant.SessionRef{MachineID: machine, SessionID: session})
+			}
+			select {
+			case <-entered:
+				t.Error("a second ask was sent while the first was on its way")
+			case <-time.After(3 * time.Second):
+			}
+			close(release)
+			for turn := range 2 {
+				ended(t, s, h, asked(turn+1))
+				asks, _ := h.seen()
+				if len(asks) != turn+1 {
+					t.Fatalf("%d asks at once", len(asks)-turn)
+				}
+				id, _ := asks[turn]["client_msg_id"].(string)
+				h.add(input(id, "again"), says("answer to "+id))
+			}
+			ended(t, s, h, answered("a1", "b1"))
+			_, sent := h.seen()
+			for _, id := range []string{"a1", "b1"} {
+				if want := "answer to examplechat-examplechat_" + id + "-again"; len(sent[id]) != 1 || sent[id][0] != want {
+					t.Fatalf("%s got %q, want %q", id, sent[id], want)
+				}
+			}
+		})
+	}
+}
+
+// An ask that cannot be sent ends its own run with the neutral line and lets the next run ask.
+func TestAFailedAskLetsTheNextRunAsk(t *testing.T) {
+	t.Parallel()
+	h := &conversationHub{sent: map[string][]string{}, sending: func(n int) error {
+		if n == 1 {
+			return errors.New("offline")
+		}
+		return nil
+	}}
+	h.add(input("examplechat-a1", "request a1"), toolUse, toolResult, absorbed("examplechat-b1", "request b1"), says(mixedWords))
+	s := waitingOn(t, h, "a/a1", "b/b1")
+	ended(t, s, h, asked(1))
+	asks, _ := h.seen()
+	id, _ := asks[0]["client_msg_id"].(string)
+	h.add(input(id, "again"), says("answer to "+id))
+	ended(t, s, h, answered("a1", "b1"))
+	_, sent := h.seen()
+	neutral := i18n.T("en", "assistant-channels_runs.mixed_unanswered")
+	got := []string{strings.Join(sent["a1"], "|"), strings.Join(sent["b1"], "|")}
+	if want := "answer to " + id; !(got[0] == neutral && got[1] == want || got[1] == neutral && got[0] == want) {
+		t.Fatalf("sent %v", sent)
+	}
+}
+
+// A turn that took in the app's message ends without an answer. The turn that answers the ask is the run's own: its
+// steps show on the progress card, after those from before the app's message.
+func TestTheAskedTurnShowsItsSteps(t *testing.T) {
+	t.Parallel()
+	step := func(id, command string) []proto.Item {
+		return []proto.Item{{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: id, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"` + command + `"}`)},
+			{Role: "user", Kind: proto.KindToolResult, ToolUseID: id, Text: "ok"}}
+	}
+	h := &conversationHub{sent: map[string][]string{}}
+	h.add(input("feishu-a1", "How are the machines?"))
+	h.add(step("tu1", "uptime")...)
+	h.add(absorbed("app-7", "deploy the app"))
+	h.add(step("tu2", "deploy-app")...)
+	s := following(t, h, []*channel.Run{{ID: "feishu_a1", Channel: channel.Feishu, MachineID: machine, SessionID: session, ReplyTo: "a1",
+		MsgIDs: []string{"feishu-a1"}, Started: time.Now().Add(-time.Minute), Seen: true}})
+	shown := func(want string) func([]map[string]any, map[string][]string) bool {
+		return func([]map[string]any, map[string][]string) bool { return strings.Contains(h.lastCard(), want) }
+	}
+	ended(t, s, h, shown("uptime"))
+	ended(t, s, h, asked(1))
+	asks, _ := h.seen()
+	h.add(input(asks[0]["client_msg_id"].(string), "again"))
+	h.add(step("tu3", "df -h")...)
+	ended(t, s, h, shown("df -h"))
+	if card := h.lastCard(); !strings.Contains(card, "uptime") || strings.Contains(card, "deploy-app") {
+		t.Fatalf("the card shows %s", card)
+	}
+}
+
+func (h *conversationHub) lastCard() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.cards) == 0 {
+		return ""
+	}
+	return h.cards[len(h.cards)-1]
 }

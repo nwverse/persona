@@ -329,7 +329,6 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		recResolutions    []recordingDirtyResolution
 		err               error
 		restoredDecisions []triage.Decision
-		recheck           dailyResumeRecheck
 	)
 	if frozen != nil {
 		units = frozen.admittedUnits()
@@ -337,9 +336,6 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		refusedSkipped = frozen.RefusedSkipped
 		recResolutions = restoreRecordingResolutions(frozen.RecordingRes)
 		restoredDecisions = append([]triage.Decision(nil), frozen.Decisions...)
-		units, restoredDecisions, recheck = c.recheckFrozenDailyAdmission(day, units, restoredDecisions, c.Config().triage())
-		c.logf("daily %s resumed S1 from frozen snapshot: units=%d admitted=%d removed_forgotten=%d blocked_chats=%d filtered_sender_lines=%d private_lines=%d empty_units=%d",
-			day, frozen.UnitsTotal, len(units), recheck.ForgottenUnits, recheck.BlockedChats, recheck.BlockedSenders, recheck.PrivateLines, recheck.EmptyUnits)
 	} else {
 		var frameRefs map[string]int
 		if cp != nil {
@@ -437,7 +433,51 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	if err != nil {
 		return nil, err
 	}
-	defer releaseLedgers()
+	ledgerReleased := false
+	releaseLedgersOnce := func() {
+		if ledgerReleased {
+			return
+		}
+		ledgerReleased = true
+		releaseLedgers()
+		if c.CommitPhaseObserver != nil {
+			refs := c.St.TotalLedgerRefs()
+			held := true
+			if c.St.TryLock() {
+				held = false
+				c.St.Unlock()
+			}
+			c.CommitPhaseObserver("release_ledgers", fmt.Sprintf("refs=%d locked=%v", refs, held))
+		}
+	}
+	// Fallback only. The success path releases ledgers explicitly while
+	// holding St.Lock between Save and Publish (see the S5 commit below); this
+	// defer covers early returns and commit failures and reacquires the lock
+	// if the body already unlocked, because ledger release requires it.
+	defer func() {
+		if ledgerReleased {
+			return
+		}
+		if stLocked {
+			if c.CommitPhaseObserver != nil {
+				c.CommitPhaseObserver("fallback_release", "still_locked")
+			}
+			releaseLedgersOnce()
+			return
+		}
+		c.St.Lock()
+		if c.CommitPhaseObserver != nil {
+			c.CommitPhaseObserver("fallback_release", "reacquired_lock")
+		}
+		releaseLedgersOnce()
+		c.St.Unlock()
+	}()
+	if frozen != nil {
+		var recheck dailyResumeRecheck
+		units, restoredDecisions, recheck = c.recheckFrozenDailyAdmission(day, units, restoredDecisions, c.Config().triage())
+		c.logf("daily %s resumed S1 from frozen snapshot: units=%d admitted=%d removed_forgotten=%d blocked_chats=%d filtered_sender_lines=%d private_lines=%d empty_units=%d",
+			day, frozen.UnitsTotal, len(units), recheck.ForgottenUnits, recheck.BlockedChats, recheck.BlockedSenders, recheck.PrivateLines, recheck.EmptyUnits)
+	}
 	var preclean PrecleanStats
 	if !resumedS1 {
 		units, preclean = PrecleanUnits(units, c.St.S)
@@ -985,6 +1025,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	owner = nil
 	cfg = triage.Config{}
 	nUnits := unitsTotal
+	docObserved := docObservations(units) // recorded at the commit: what this pass read of the documents and meetings
 	units = nil
 	byRef = nil
 	admitted = nil
@@ -1126,6 +1167,9 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		// Commit source cursors and ActiveDays only after the whole day completed. In particular, the model-down return
 		// above leaves them untouched so a retry rereads everything the model could not summarize.
 		c.collectEnd(day, nUnits)
+		if m != nil && !modelDown && dayRead(metered, run) {
+			c.commitDocObserved(day, docObserved)
+		}
 	}
 	if metered != nil {
 		run.Counts["model_calls"] = metered.Calls
@@ -1223,7 +1267,16 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		return nil
 	}
 	if err == nil {
-		committed, err = c.commitTwoPhaseLocked(commitState, drainSeq)
+		// Ledger leases are released between Save and Publish while St.Lock
+		// is held: refs reach zero, pending served entries dehydrate, and the
+		// published projection is slim. The deferred release is only a fallback.
+		beforePublish := func() {
+			if c.CommitPhaseObserver != nil {
+				c.CommitPhaseObserver("save_done", "")
+			}
+			releaseLedgersOnce()
+		}
+		committed, err = c.commitTwoPhaseLockedWithHook(commitState, drainSeq, beforePublish)
 		if committed && err != nil {
 			c.logf("daily %s commit: state written, then: %v", day, err)
 			err = nil
@@ -1246,6 +1299,10 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	stage1 = nil
 	if err == nil {
 		cp.complete(DailyStageS5)
+		// The Done overlay flush inside releaseCommitDone succeeded; drop the
+		// in-memory offset index now so it is not pinned for the rest of the
+		// process. The next point query rebuilds it from the unchanged file.
+		c.St.InvalidateDoneIndex()
 		// After the commit the remaining stance pass needs stage1-triage.json,
 		// never the frozen read payload. Remove it now rather than waiting for S6.
 		cp.removeStage1Snapshot()
@@ -1258,13 +1315,25 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 		c.txf.reset()
 		c.St.AbortTxn()
 	}
+	// Idempotent fallback for the early-error paths: release ledger leases
+	// while the lock is still held (the success path already released before
+	// Publish). This keeps the acquire/release lock contract in every branch.
+	releaseLedgersOnce()
 	// Flush the event batch and release c.St.Lock() BEFORE memguard.Reclaim so
 	// transient batch/persistence buffers are collectible, serving readers are not
 	// stalled by GC/FreeOSMemory, and memguard headroom converges before stance runs.
 	_ = c.St.EndEventBatch()
 	c.St.Unlock()
 	stLocked = false
-	memguard.Reclaim("daily")
+	if c.CommitPhaseObserver != nil {
+		c.CommitPhaseObserver("unlocked", "")
+	}
+	// Post-commit convergence must not be swallowed by the ordinary reclaim
+	// cooldown; this critical phase also applies the tighter down-hysteresis.
+	memguard.ReclaimCritical("daily:post_commit")
+	if c.CommitPhaseObserver != nil {
+		c.CommitPhaseObserver("post_commit_reclaim", "")
+	}
 	if err != nil {
 		return run, err
 	}

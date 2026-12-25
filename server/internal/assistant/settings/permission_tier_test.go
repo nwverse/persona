@@ -36,8 +36,8 @@ func TestValidatePermissionTierHTTP(t *testing.T) {
 		want string
 	}{
 		{`"default"`, proto.ModeDefault},
+		{`"acceptEdits"`, dispatchcap.TierAcceptEdits},
 		{`"auto"`, "auto"},
-		{`"acceptEdits"`, proto.ModeDefault},
 		{`"plan"`, proto.ModeDefault},
 		{`"guided"`, proto.ModeDefault},
 		{`"model_led"`, proto.ModeDefault},
@@ -82,13 +82,79 @@ func TestPermissionTierToolChangeAndRiskTier(t *testing.T) {
 	}
 
 	// Unchanged legacy alias reports unchanged without store write.
-	tier, summary, unchanged, class, _, err = PermissionTierChange(json.RawMessage(`"acceptEdits"`), dispatchcap.TierDefault, false)
+	tier, summary, unchanged, class, _, err = PermissionTierChange(json.RawMessage(`"plan"`), dispatchcap.TierDefault, false)
 	if err != nil || !unchanged || tier != dispatchcap.TierDefault || class != "" || !strings.Contains(summary, "unchanged") {
 		t.Fatalf("unchanged legacy: tier=%q unchanged=%v class=%q summary=%q err=%v", tier, unchanged, class, summary, err)
+	}
+
+	// acceptEdits is a first-class canonical tier (not a legacy alias).
+	tier, summary, unchanged, class, _, err = PermissionTierChange(json.RawMessage(`"acceptEdits"`), dispatchcap.TierDefault, true)
+	if err != nil || unchanged || tier != dispatchcap.TierAcceptEdits || class != "" || strings.Contains(summary, "legacy") {
+		t.Fatalf("acceptEdits change: tier=%q unchanged=%v class=%q summary=%q err=%v", tier, unchanged, class, summary, err)
+	}
+
+	// permission_tier and orchestration_policy share a BatchConflictGroup so contradictory batch writes fail deterministically.
+	if BatchConflictGroup(PermissionTierKey) != BatchConflictGroup(OrchestrationPolicyKey) {
+		t.Fatalf("expected %q and %q to share BatchConflictGroup, got %q vs %q",
+			PermissionTierKey, OrchestrationPolicyKey, BatchConflictGroup(PermissionTierKey), BatchConflictGroup(OrchestrationPolicyKey))
 	}
 
 	// Missing store fails closed on actual change.
 	if _, _, _, _, _, err := PermissionTierChange(json.RawMessage(`"auto"`), dispatchcap.TierDefault, false); err == nil {
 		t.Fatal("expected error when store is absent")
+	}
+}
+
+func TestApplyPermissionTierPatchGuardsLegacyEscalationAndPersistsEffects(t *testing.T) {
+	yes := true
+	no := false
+
+	// When an explicit tier is active, a legacy default_permission_mode write to bypassPermissions
+	// must fail closed unless confirm_autonomous=true.
+	tier, defMode, orch := dispatchcap.TierDefault, proto.ModeDefault, OrchestrationGuided
+	rev, watch := false, false
+	revPtr, watchPtr := &rev, &watch
+	for _, confirm := range []*bool{nil, &no} {
+		err := ApplyPermissionTierPatch(false, false, "", "", proto.ModeBypass, confirm, &tier, &defMode, &orch, &revPtr, &watchPtr)
+		if err != ErrFullAccessConfirmRequired {
+			t.Fatalf("legacy bypass without confirm (%v): err=%v, want ErrFullAccessConfirmRequired", confirm, err)
+		}
+		if tier != dispatchcap.TierDefault || defMode != proto.ModeDefault || orch != OrchestrationGuided || *revPtr || *watchPtr {
+			t.Fatalf("state mutated on refused legacy escalation: tier=%q def=%q orch=%q rev=%v watch=%v", tier, defMode, orch, *revPtr, *watchPtr)
+		}
+	}
+
+	// With confirm_autonomous=true, legacy bypass escalates and updates all derived persisted fields.
+	if err := ApplyPermissionTierPatch(false, false, "", "", proto.ModeBypass, &yes, &tier, &defMode, &orch, &revPtr, &watchPtr); err != nil {
+		t.Fatalf("legacy bypass with confirm: %v", err)
+	}
+	if tier != dispatchcap.TierFullAccess || defMode != proto.ModeBypass || orch != OrchestrationAutonomous || !*revPtr || !*watchPtr {
+		t.Fatalf("after confirmed legacy bypass: tier=%q def=%q orch=%q rev=%v watch=%v", tier, defMode, orch, *revPtr, *watchPtr)
+	}
+
+	// Legacy orchestration_policy=guided downgrade recomputes ALL persisted fields (for safe rollback).
+	if err := ApplyPermissionTierPatch(false, true, "", OrchestrationGuided, "", nil, &tier, &defMode, &orch, &revPtr, &watchPtr); err != nil {
+		t.Fatalf("legacy guided downgrade: %v", err)
+	}
+	if tier != dispatchcap.TierDefault || defMode != proto.ModeDefault || orch != OrchestrationGuided || *revPtr || *watchPtr {
+		t.Fatalf("after legacy guided downgrade: tier=%q def=%q orch=%q rev=%v watch=%v", tier, defMode, orch, *revPtr, *watchPtr)
+	}
+
+	// Legacy default_permission_mode=auto updates tier and all derived persisted fields.
+	if err := ApplyPermissionTierPatch(false, false, "", "", "auto", nil, &tier, &defMode, &orch, &revPtr, &watchPtr); err != nil {
+		t.Fatalf("legacy auto write: %v", err)
+	}
+	if tier != dispatchcap.TierAuto || defMode != "auto" || orch != OrchestrationGuided || !*revPtr || *watchPtr {
+		t.Fatalf("after legacy auto: tier=%q def=%q orch=%q rev=%v watch=%v", tier, defMode, orch, *revPtr, *watchPtr)
+	}
+
+	// Tool write reconciliation for assistant.orchestration_policy keeps explicit tier and persisted fields in sync.
+	ReconcileOrchestrationPolicyWrite(OrchestrationAutonomous, &tier, &defMode, &orch, &revPtr, &watchPtr)
+	if tier != dispatchcap.TierFullAccess || defMode != proto.ModeBypass || orch != OrchestrationAutonomous || !*revPtr || !*watchPtr {
+		t.Fatalf("after ReconcileOrchestrationPolicyWrite(autonomous): tier=%q def=%q orch=%q rev=%v watch=%v", tier, defMode, orch, *revPtr, *watchPtr)
+	}
+	ReconcileOrchestrationPolicyWrite(OrchestrationGuided, &tier, &defMode, &orch, &revPtr, &watchPtr)
+	if tier != dispatchcap.TierDefault || defMode != proto.ModeDefault || orch != OrchestrationGuided || *revPtr || *watchPtr {
+		t.Fatalf("after ReconcileOrchestrationPolicyWrite(guided): tier=%q def=%q orch=%q rev=%v watch=%v", tier, defMode, orch, *revPtr, *watchPtr)
 	}
 }

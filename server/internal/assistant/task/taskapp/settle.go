@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -1172,6 +1173,13 @@ func SameUnnamedTurn(
 		began = items[0].TS
 	}
 	return !began.IsZero() && !entrySeen.IsZero() && !began.After(entrySeen)
+}
+
+// AnswerStands reports whether the answer a ledger entry was taken up with is still session c's latest: every turn
+// since, the one of items too, ended with nothing to say (proto.Session.QuietEnd). That end is then the entry's own: it
+// has no answer to receipt, judge or tell the supervisor of.
+func AnswerStands(entryMachine, entrySession string, entrySeen time.Time, c proto.Session, items []proto.Item) bool {
+	return turnread.Quiet(items) && entryMachine == c.MachineID && proto.SessionNamesID(c, entrySession) && !entrySeen.Before(c.SaidAt())
 }
 
 // TurnReceiptID computes the deterministic feed ID for a named turn receipt.

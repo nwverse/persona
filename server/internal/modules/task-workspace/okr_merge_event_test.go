@@ -363,12 +363,20 @@ func mergeEventKeyFor(t *testing.T, s *okrStore, b collectionBinding, proof moda
 // without running the scheduler, simulating a manager exit after the CAS.
 func seedMergeAdmission(t *testing.T, s *okrStore, b collectionBinding, proof modapi.WorkspaceMergeProof, state, runID string) string {
 	t.Helper()
-	key := mergeEventKeyFor(t, s, b, proof)
+	prepared, err := s.prepareMergeCollection(t.Context(), []mergeCollectionCandidate{{
+		direction: modapi.WorkspaceDirectionID(b.Direction),
+		tenure:    modapi.WorkspaceTenureID(b.Tenure),
+		proof:     proof,
+	}})
+	if err != nil {
+		t.Fatalf("prepare merge key: %v", err)
+	}
 	admission := mergeEventAdmission{
 		DirectionID: b.Direction,
 		TenureID:    b.Tenure,
+		CycleID:     prepared.ticket.cycle,
 		TodoID:      "todo-1",
-		EventKey:    key,
+		EventKey:    prepared.key,
 		Proof:       proof,
 		State:       state,
 		RunID:       runID,
@@ -377,7 +385,7 @@ func seedMergeAdmission(t *testing.T, s *okrStore, b collectionBinding, proof mo
 	if err := s.putMergeEvent(t.Context(), admission, 0); err != nil {
 		t.Fatalf("seed admission %q: %v", state, err)
 	}
-	return key
+	return prepared.key
 }
 
 func distinctMergeProof(base modapi.WorkspaceMergeProof, number string, at time.Time) modapi.WorkspaceMergeProof {
@@ -455,6 +463,7 @@ func TestMergeEventResumesExecutionAdmissionAfterArtifactCrash(t *testing.T) {
 	admission := mergeEventAdmission{
 		DirectionID: b.Direction,
 		TenureID:    b.Tenure,
+		CycleID:     "cycle",
 		TodoID:      "todo-1",
 		EventKey:    key,
 		Proof:       proof,
@@ -561,6 +570,7 @@ func TestMergeEventBusyOccurrenceIsNotTerminalized(t *testing.T) {
 	admission := mergeEventAdmission{
 		DirectionID: b.Direction,
 		TenureID:    b.Tenure,
+		CycleID:     "cycle",
 		TodoID:      "todo-1",
 		EventKey:    key1,
 		Proof:       proof1,
@@ -781,6 +791,424 @@ func TestRapidMergeEventAdmissionRecovery(t *testing.T) {
 		if len(rows) != wantObservations {
 			rt.Fatalf("observations=%d, run-committed=%d (seeded committed=%v); calls=%+v",
 				len(rows), committed, seededCommitted, port.eventCalls)
+		}
+	})
+}
+
+// rolloverCycleForTest moves the active cycle pointer to a new active cycle
+// while retaining the previous cycle record, mirroring a period rollover. The
+// collection proof is re-stamped for the new cycle exactly as the production
+// reconcile sweep does after rollover.
+func rolloverCycleForTest(t *testing.T, s *okrStore, b collectionBinding, id string, start, end time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	old, _, err := s.cycle(ctx, b.Direction, b.Tenure, "cycle")
+	if err != nil {
+		t.Fatalf("load original cycle: %v", err)
+	}
+	next := old
+	next.Cycle.ID = okrwire.CycleID(id)
+	next.Cycle.Status = okrwire.CycleStatusActive
+	next.Cycle.PeriodStart = start
+	next.Cycle.PeriodEnd = end
+	next.Revision = 1
+	cycleOp, err := okrPut(okrStateCollection, okrCycleKey(b.Direction, b.Tenure, id), 0,
+		okrCycleSortKey(b.Direction, b.Tenure, next), next)
+	if err != nil {
+		t.Fatalf("encode next cycle: %v", err)
+	}
+	pointerRecord, err := s.get(ctx, okrStateCollection, okrActiveKey(b.Direction, b.Tenure))
+	if err != nil || pointerRecord == nil {
+		t.Fatalf("active pointer missing: record=%v err=%v", pointerRecord, err)
+	}
+	pointer := okrActivePointer{
+		DirectionID: okrwire.DirectionID(b.Direction),
+		TenureID:    okrwire.TenureID(b.Tenure),
+		CycleID:     okrwire.CycleID(id),
+		UpdatedAt:   s.now().UTC(),
+	}
+	pointerOp, err := okrPut(okrStateCollection, okrActiveKey(b.Direction, b.Tenure),
+		revisionOf(pointerRecord), okrActiveSortKey(b.Direction, b.Tenure), pointer)
+	if err != nil {
+		t.Fatalf("encode pointer: %v", err)
+	}
+	if err := s.commit(ctx, []modapi.RecordOperation{cycleOp, pointerOp}); err != nil {
+		t.Fatalf("activate next cycle: %v", err)
+	}
+	view, err := s.activeCollectionCycle(ctx, b.Direction, b.Tenure)
+	if err != nil {
+		t.Fatalf("active cycle after rollover: %v", err)
+	}
+	// Re-stamp with the binding reconcile actually stored (its task identity
+	// may differ from the fixture seed), as the production authorization path
+	// does after a cycle change.
+	bindingRecord, err := s.get(ctx, okrStateCollection, collectionKey(b.Direction, b.Tenure))
+	if err != nil || bindingRecord == nil {
+		t.Fatalf("binding missing after rollover: record=%v err=%v", bindingRecord, err)
+	}
+	currentBinding, err := okrDecode[collectionBinding](bindingRecord)
+	if err != nil {
+		t.Fatalf("decode binding: %v", err)
+	}
+	if err := s.stampCollectionProof(ctx, currentBinding, view); err != nil {
+		t.Fatalf("restamp collection proof: %v", err)
+	}
+}
+
+// TestMergeEventRolledCycleSettlesBlockerAndAdmitsLaterDelivery verifies an
+// admission interrupted in the old cycle is settled without dispatching into
+// the new period, and the new period's delivery still runs.
+func TestMergeEventRolledCycleSettlesBlockerAndAdmitsLaterDelivery(t *testing.T) {
+	ctx := t.Context()
+	s, port, adapter, b, proof1 := mergeEventFixture(t)
+	adapter.echoProof = true
+	port.runPayload = manualPayload(t, s)
+	key1 := seedMergeAdmission(t, s, b, proof1, modapi.ManualStateAccepted, "")
+
+	proof2 := distinctMergeProof(proof1, "43", proof1.MergedAt.Add(time.Minute))
+	key2 := mergeEventKeyFor(t, s, b, proof2)
+	rolloverCycleForTest(t, s, b, "cycle-2",
+		proof1.MergedAt.Add(30*time.Second), proof1.MergedAt.Add(7*24*time.Hour))
+
+	if err := s.HandleEvent(ctx, mergeEvent(t, proof2)); err != nil {
+		t.Fatalf("new-cycle delivery after rollover: %v", err)
+	}
+	if len(port.eventCalls) != 1 || port.eventCalls[0].eventKey != key2 {
+		t.Fatalf("event calls = %+v, want only the new-cycle run %q", port.eventCalls, key2)
+	}
+	old := loadMergeAdmission(t, s, b, key1)
+	if old == nil || old.State != modapi.ManualStateFailed || old.Reason != mergeEventCycleClosedReason {
+		t.Fatalf("old admission = %+v, want failed/%s", old, mergeEventCycleClosedReason)
+	}
+	newAdmission := loadMergeAdmission(t, s, b, key2)
+	if newAdmission == nil || newAdmission.State != modapi.ManualStateCommitted || newAdmission.CycleID != "cycle-2" {
+		t.Fatalf("new admission = %+v, want committed in cycle-2", newAdmission)
+	}
+	if n := committedObservations(t, s, b); n != 0 {
+		t.Fatalf("old cycle observations = %d, want 0", n)
+	}
+	rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle-2")
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("new cycle observations=%d err=%v", len(rows), err)
+	}
+}
+
+// TestMergeEventLegacyAdmissionCycleRecovery verifies records written before
+// cycle binding are recovered against the active cycle when their proof time is
+// still in its window, and conservatively closed when it is not.
+func TestMergeEventLegacyAdmissionCycleRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		proof      func(modapi.WorkspaceMergeProof) modapi.WorkspaceMergeProof
+		wantRun    bool
+		wantState  string
+		wantReason string
+	}{
+		{
+			name:      "proof fits active cycle",
+			proof:     func(proof modapi.WorkspaceMergeProof) modapi.WorkspaceMergeProof { return proof },
+			wantRun:   true,
+			wantState: modapi.ManualStateCommitted,
+		},
+		{
+			name: "proof outside active window",
+			proof: func(proof modapi.WorkspaceMergeProof) modapi.WorkspaceMergeProof {
+				proof.MergedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+				return proof
+			},
+			wantState:  modapi.ManualStateFailed,
+			wantReason: mergeEventCycleClosedReason,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, port, _, b, proof := mergeEventFixture(t)
+			port.runPayload = manualPayload(t, s)
+			admissionProof := tc.proof(proof)
+			key := mergeEventKeyFor(t, s, b, proof)
+			legacy := mergeEventAdmission{
+				DirectionID: b.Direction,
+				TenureID:    b.Tenure,
+				TodoID:      "todo-1",
+				EventKey:    key,
+				Proof:       admissionProof,
+				State:       modapi.ManualStateAccepted,
+				UpdatedAt:   s.now().UTC(),
+			}
+			if err := s.putMergeEvent(ctx, legacy, 0); err != nil {
+				t.Fatalf("seed legacy admission: %v", err)
+			}
+
+			if err := s.HandleEvent(ctx, mergeEvent(t, proof)); err != nil {
+				t.Fatalf("legacy event: %v", err)
+			}
+			if tc.wantRun {
+				if len(port.eventCalls) != 1 {
+					t.Fatalf("event calls = %+v, want one recovery run", port.eventCalls)
+				}
+			} else if len(port.eventCalls) != 0 {
+				t.Fatalf("legacy admission was run: %+v", port.eventCalls)
+			}
+
+			got := loadMergeAdmission(t, s, b, key)
+			if got == nil || got.State != tc.wantState || got.Reason != tc.wantReason {
+				t.Fatalf("legacy admission=%+v, want state=%q reason=%q", got, tc.wantState, tc.wantReason)
+			}
+			if tc.wantRun && got.CycleID != "cycle" {
+				t.Fatalf("legacy admission cycle=%q, want cycle", got.CycleID)
+			}
+			if !tc.wantRun {
+				if n := committedObservations(t, s, b); n != 0 {
+					t.Fatalf("observations=%d, want 0", n)
+				}
+			} else {
+				rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+				if err != nil || len(rows) != 1 {
+					t.Fatalf("observations=%d err=%v, want 1", len(rows), err)
+				}
+			}
+		})
+	}
+}
+
+// TestMergeEventCycleWindowRejectsStaleProof checks the period window even
+// when the active cycle id is unchanged.
+func TestMergeEventCycleWindowRejectsStaleProof(t *testing.T) {
+	ctx := t.Context()
+	s, port, _, b, proof := mergeEventFixture(t)
+	key := mergeEventKeyFor(t, s, b, proof)
+	staleProof := proof
+	staleProof.MergedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	admission := mergeEventAdmission{
+		DirectionID: b.Direction,
+		TenureID:    b.Tenure,
+		CycleID:     "cycle",
+		TodoID:      "todo-1",
+		EventKey:    key,
+		Proof:       staleProof,
+		State:       modapi.ManualStateAccepted,
+		UpdatedAt:   s.now().UTC(),
+	}
+	if err := s.putMergeEvent(ctx, admission, 0); err != nil {
+		t.Fatalf("seed stale admission: %v", err)
+	}
+
+	busy, err := s.driveMergeEvent(ctx, admission)
+	if err != nil || busy {
+		t.Fatalf("driveMergeEvent = busy=%v err=%v, want settled without run", busy, err)
+	}
+	if len(port.eventCalls) != 0 {
+		t.Fatalf("stale-window admission was run: %+v", port.eventCalls)
+	}
+	got := loadMergeAdmission(t, s, b, key)
+	if got == nil || got.State != modapi.ManualStateFailed || got.Reason != mergeEventCycleClosedReason {
+		t.Fatalf("admission=%+v, want failed/%s", got, mergeEventCycleClosedReason)
+	}
+}
+
+// TestMergeEventCommitRejectsCycleRollover simulates the cycle rolling while
+// an execution occurrence is in flight: the artifact must not be stamped with
+// the new cycle and the admission is settled.
+func TestMergeEventCommitRejectsCycleRollover(t *testing.T) {
+	ctx := t.Context()
+	s, port, _, b, proof := mergeEventFixture(t)
+	port.runPayload = manualPayload(t, s)
+	key := mergeEventKeyFor(t, s, b, proof)
+	admission := mergeEventAdmission{
+		DirectionID: b.Direction,
+		TenureID:    b.Tenure,
+		CycleID:     "cycle",
+		TodoID:      "todo-1",
+		EventKey:    key,
+		Proof:       proof,
+		State:       modapi.ManualStateExecution,
+		RunID:       "run-" + key,
+		UpdatedAt:   s.now().UTC(),
+	}
+	if err := s.putMergeEvent(ctx, admission, 0); err != nil {
+		t.Fatalf("seed execution admission: %v", err)
+	}
+	rolloverCycleForTest(t, s, b, "cycle-2",
+		proof.MergedAt.Add(30*time.Second), proof.MergedAt.Add(7*24*time.Hour))
+
+	occurrence := modapi.ScheduleOccurrence{
+		OwnerKey: collectionKey(b.Direction, b.Tenure),
+		TaskID:   modapi.OwnedScheduleID(b.Task),
+		RunID:    modapi.ScheduleRunID("run-" + key),
+		EventKey: key,
+	}
+	err := s.DispatchArtifact(ctx, occurrence, port.runPayload)
+	if !errors.Is(err, modapi.ErrScheduleNotEligible) {
+		t.Fatalf("DispatchArtifact err=%v, want ErrScheduleNotEligible", err)
+	}
+	got := loadMergeAdmission(t, s, b, key)
+	if got == nil || got.State != modapi.ManualStateFailed || got.Reason != mergeEventCycleClosedReason {
+		t.Fatalf("admission=%+v, want failed/%s", got, mergeEventCycleClosedReason)
+	}
+	for _, cycle := range []string{"cycle", "cycle-2"} {
+		rows, loadErr := s.loadObservations(ctx, b.Direction, b.Tenure, cycle)
+		if loadErr != nil || len(rows) != 0 {
+			t.Fatalf("cycle %s observations=%d err=%v, want 0", cycle, len(rows), loadErr)
+		}
+	}
+}
+
+// TestRapidMergeEventCycleRecovery randomizes interrupted-state seeds, legacy
+// records and deliveries across a cycle rollover. It asserts no stale-cycle
+// admission is ever dispatched, every run keeps its stable id, artifacts land
+// only in the active cycle, and no observation id is duplicated.
+func TestRapidMergeEventCycleRecovery(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		ctx := context.Background()
+		s, port, adapter, b, proof1 := mergeEventFixture(t)
+		adapter.echoProof = true
+		port.runPayload = manualPayload(t, s)
+
+		proof2 := distinctMergeProof(proof1, "43", proof1.MergedAt.Add(time.Minute))
+		key1 := mergeEventKeyFor(t, s, b, proof1)
+		key2 := mergeEventKeyFor(t, s, b, proof2)
+
+		states := []string{
+			"",
+			modapi.ManualStateAccepted,
+			modapi.ManualStateExecution,
+			modapi.ManualStateCommitted,
+			modapi.ManualStateFailed,
+			modapi.ManualStateUnknown,
+		}
+		initial := states[rapid.IntRange(0, len(states)-1).Draw(rt, "initial_state")]
+		legacy := rapid.Bool().Draw(rt, "legacy_cycle_id")
+		if initial != "" {
+			runID := ""
+			if initial == modapi.ManualStateExecution {
+				runID = "run-" + key1
+			}
+			prepared, err := s.prepareMergeCollection(ctx, []mergeCollectionCandidate{{
+				direction: modapi.WorkspaceDirectionID(b.Direction),
+				tenure:    modapi.WorkspaceTenureID(b.Tenure),
+				proof:     proof1,
+			}})
+			if err != nil {
+				rt.Fatalf("prepare seed: %v", err)
+			}
+			cycleID := prepared.ticket.cycle
+			if legacy {
+				cycleID = ""
+			}
+			admission := mergeEventAdmission{
+				DirectionID: b.Direction,
+				TenureID:    b.Tenure,
+				CycleID:     cycleID,
+				TodoID:      "todo-1",
+				EventKey:    key1,
+				Proof:       proof1,
+				State:       initial,
+				RunID:       runID,
+				UpdatedAt:   s.now().UTC(),
+			}
+			if err := s.putMergeEvent(ctx, admission, 0); err != nil {
+				rt.Fatalf("seed admission: %v", err)
+			}
+		}
+
+		// Rollover before any arrival: the old cycle window excludes proof1.
+		rolloverCycleForTest(t, s, b, "cycle-2",
+			proof1.MergedAt.Add(30*time.Second), proof1.MergedAt.Add(7*24*time.Hour))
+
+		stableRunIDs := map[string]string{}
+		arrivals := rapid.IntRange(1, 4).Draw(rt, "arrivals")
+		for i := 0; i < arrivals; i++ {
+			useSecond := rapid.IntRange(0, 1).Draw(rt, "delivery") == 1
+			proof, key := proof1, key1
+			if useSecond {
+				proof, key = proof2, key2
+			}
+
+			// 0 success, 1 unknown outcome, 2 ineligible, 3 busy live run.
+			mode := rapid.IntRange(0, 3).Draw(rt, "run_mode")
+			port.busy = mode == 3
+			port.runUnknown = mode == 1
+			switch mode {
+			case 0:
+				port.runErr = nil
+			case 1:
+				port.runErr = errors.New("completion unknown")
+			case 2:
+				port.runErr = modapi.ErrScheduleNotEligible
+			}
+
+			beforeCalls := len(port.eventCalls)
+			before, loadErr := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key)
+			if loadErr != nil {
+				rt.Fatalf("load before event: %v", loadErr)
+			}
+			beforeTerminal := before != nil && !mergeEventActive(before.State)
+
+			if err := s.HandleEvent(ctx, mergeEvent(t, proof)); err != nil {
+				rt.Fatalf("event %d key=%s mode=%d: %v", i, key, mode, err)
+			}
+
+			// No run may dispatch an admission bound to the rolled-over cycle.
+			for _, call := range port.eventCalls[beforeCalls:] {
+				if call.eventKey == key1 {
+					rt.Fatalf("stale-cycle admission %s was run: %+v", key1, call)
+				}
+				if prev, ok := stableRunIDs[call.eventKey]; ok && prev != call.runID {
+					rt.Fatalf("run id changed for %s: %q vs %q", call.eventKey, prev, call.runID)
+				}
+				stableRunIDs[call.eventKey] = call.runID
+			}
+
+			if beforeTerminal && len(port.eventCalls) != beforeCalls {
+				rt.Fatalf("terminal admission %s was re-run", key)
+			}
+
+			a1, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key1)
+			if err != nil {
+				rt.Fatalf("load key1: %v", err)
+			}
+			a2, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key2)
+			if err != nil {
+				rt.Fatalf("load key2: %v", err)
+			}
+			if mode != 3 {
+				for _, admission := range []*mergeEventAdmission{a1, a2} {
+					if admission != nil && mergeEventActive(admission.State) {
+						rt.Fatalf("active admission remained after non-busy mode %d: %+v", mode, admission)
+					}
+				}
+			}
+		}
+
+		// The old cycle must never receive a write after the rollover.
+		oldRows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+		if err != nil {
+			rt.Fatalf("load old observations: %v", err)
+		}
+		if len(oldRows) != 0 {
+			rt.Fatalf("old cycle received %d observations after rollover", len(oldRows))
+		}
+		newRows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle-2")
+		if err != nil {
+			rt.Fatalf("load new observations: %v", err)
+		}
+		seenIDs := map[string]bool{}
+		for _, row := range newRows {
+			if seenIDs[string(row.ID)] {
+				rt.Fatalf("duplicate observation %s", row.ID)
+			}
+			seenIDs[string(row.ID)] = true
+		}
+		committed := 0
+		a2, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key2)
+		if err != nil {
+			rt.Fatalf("final load key2: %v", err)
+		}
+		if a2 != nil && a2.State == modapi.ManualStateCommitted {
+			committed++
+		}
+		if len(newRows) != committed {
+			rt.Fatalf("cycle-2 observations=%d, committed=%d", len(newRows), committed)
 		}
 	})
 }

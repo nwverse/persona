@@ -15,6 +15,7 @@ type ActivityMarks struct {
 	epoch        string
 	revision     int64
 	read, unread map[string]int64
+	through      map[string]int64 // how far each pane was ever read: a reminder takes its read mark away, not the reading
 }
 
 // Refresh reads one snapshot or delta for all panes. Keep the last good marks through a failed poll:
@@ -48,6 +49,14 @@ func (m *ActivityMarks) Refresh(ctx context.Context, c *Client) error {
 	}
 	applyMarks(m.read, r.Marks.Read)
 	applyMarks(m.unread, r.Marks.Unread)
+	if m.through == nil {
+		m.through = make(map[string]int64)
+	}
+	for key, stamp := range r.Marks.Read {
+		if stamp != nil {
+			m.through[key] = max(m.through[key], *stamp)
+		}
+	}
 	m.epoch, m.revision = r.Epoch, r.Revision
 	return nil
 }
@@ -66,6 +75,15 @@ func applyMarks(dst map[string]int64, delta map[string]*int64) {
 // updatedAt can move when a chat title changes without a new reply.
 func (m *ActivityMarks) Read(row AgentRow) bool {
 	return row.StateStartedAt > 0 && m.read[row.PaneKey] >= row.StateStartedAt
+}
+
+// ReadThrough is how far the user ever read the row's pane in Orca, as far as this cache has seen: an earlier result
+// stays read when the next turn is not, or when the user asks to be reminded of one. Zero when they have not.
+func (m *ActivityMarks) ReadThrough(row AgentRow) time.Time {
+	if at := m.through[row.PaneKey]; at > 0 {
+		return time.UnixMilli(at).UTC()
+	}
+	return time.Time{}
 }
 
 func (m *ActivityMarks) MarkedUnread(row AgentRow) bool {

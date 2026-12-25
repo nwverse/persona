@@ -620,6 +620,17 @@ after `/assistant/directions/tree` replaced the tree entry and intermittently re
 Merge newly announced fallback rows with the held tree rows, and let the tree win per direction. Test the inverted order
 with a gated FakeHub response: a fixed sleep makes this race look random and misses the actual state transition.
 
+## A message's words do not say whether it arrived (2026-12-25, #41383)
+
+The outbox took a line with the same words for a message's own copy. That lost messages: one written offline, one whose
+request failed after an older line had taken its bubble, one sent in the first seconds of an outage. Only the hub's receipt
+says what became of an id, and "no answer" is not "no such id". Retry read a failed check (`try?` gave nil) as "never seen",
+took a new id, and the message arrived twice. Keep the id until the hub has answered.
+
+Three reviews each found another such case. What found the rest was a table: what became of the request, by where the message
+was then or what the person did next, one test case per cell, against a fake hub that counts what it typed
+(`EchoedSendFailureTests.everyEndOfASend`). Write that table before the fix.
+
 ## State keyed by the hub's address must wait for the request's route (#25125)
 
 `HubLinks.api` starts from the paired address (`fallback`) until the socket is up, and sets `requestRoute`, which waits

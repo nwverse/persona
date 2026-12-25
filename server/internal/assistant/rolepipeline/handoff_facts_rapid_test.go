@@ -33,9 +33,9 @@ func (h *factsHost) ApplyReceipt(_ context.Context, _ string, in assistantwire.R
 	return nil, assistantwire.RolePipelineDecision{}, nil
 }
 
-// Whatever the task's facts, a stage handoff blocks the stage for the owner when the task cannot be read, stops
-// without a trace when the task is not to be continued (done, cancelled, taken over and the like), and otherwise goes
-// on to claim the stage's delivery.
+// Whatever the task's facts, a stage handoff blocks the stage for the owner when the task cannot be read (a keyed
+// recovery only reports it, and stays pending), stops without a trace when the task is not to be continued (done,
+// cancelled, taken over and the like), and otherwise goes on to claim the stage's delivery.
 func TestHandoffTaskFactsGateProperties(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		facts := TaskFacts{ReadFailed: true}
@@ -48,6 +48,10 @@ func TestHandoffTaskFactsGateProperties(t *testing.T) {
 				OwnerHeld: rapid.Bool().Draw(rt, "owner_held"),
 			}
 		}
+		key := ""
+		if rapid.Bool().Draw(rt, "keyed") {
+			key = "retry-key"
+		}
 		p := testPipeline(t, 2)
 		p.Current = 2
 		p.Stages[2].Runtime = "claude"
@@ -55,9 +59,13 @@ func TestHandoffTaskFactsGateProperties(t *testing.T) {
 		h := &factsHost{claimHost: &claimHost{dispatchTestHost: &dispatchTestHost{active: true, agent: "worker", session: "prior"},
 			latest: Clone(p), claims: claims}}
 		h.delivery = &factsDelivery{claimDelivery: claims, facts: facts}
-		err := HandoffStage(context.Background(), h, "t1", p, p.Current)
+		err := HandoffStageWithKey(context.Background(), h, "t1", p, p.Current, key)
 		claimed := len(claims.targets) > 0
 		switch {
+		case facts.ReadFailed && key != "":
+			if !errors.Is(err, ErrTaskFactsUnavailable) || claimed || len(h.receipts) != 0 {
+				rt.Fatalf("keyed recovery of an unreadable task: err %v, claimed %v, receipts %+v", err, claimed, h.receipts)
+			}
 		case facts.ReadFailed:
 			if !errors.Is(err, ErrTaskFactsUnavailable) || claimed || len(h.receipts) != 1 ||
 				h.receipts[0].Kind != assistantwire.RoleReceiptBlocked || h.receipts[0].StageIndex != p.Current {

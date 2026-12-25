@@ -8682,6 +8682,10 @@ type ChannelMessage struct {
 	ChatMembers int `json:"chat_members,omitempty"`
 	// Opaque topic or thread identifier within chat_id for conversation routing.
 	TopicID string `json:"topic_id,omitempty"`
+	// For a verified visitor request inside a group topic, the chat app id of the topic root message; for a group
+	// message outside a topic, the request's own id. Routing metadata for the isolated visitor session; never owner
+	// context.
+	TopicRoot string `json:"topic_root,omitempty"`
 	// Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
 	// instructions.
 	Context string `json:"context,omitempty"`
@@ -8749,9 +8753,11 @@ type ChannelTargetOverride struct {
 // ChannelGuestIdentity: an opt-in private-DM visitor identity reported by larkx. The manager verifies it against
 // saved policy; it grants no owner authority on the ordinary receive path.
 type ChannelGuestIdentity struct {
-	Version   int    `json:"version"`
-	SenderID  string `json:"sender_id"`
-	ChatID    string `json:"chat_id"`
+	Version  int    `json:"version"`
+	SenderID string `json:"sender_id"`
+	ChatID   string `json:"chat_id"`
+	// How the visitor request was triggered: an explicit agent prefix, a verified mention, or (version 2 with the
+	// plain-DM opt-in enabled) an ordinary direct message.
 	Trigger   string `json:"trigger"`
 	RequestID string `json:"request_id"`
 }

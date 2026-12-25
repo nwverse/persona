@@ -138,11 +138,15 @@ func TestBookKeepsBotQuestions(t *testing.T) {
 		{Key: "item-1/e4", Bot: "bot-1", Attempt: 2, Failed: "why",
 			Answer: &orcawire.BotAnswer{Card: "orcaitem_1", Lang: "en", Chat: "chat-1", Words: "Yes", Tries: 1}},
 		{Key: "item-2/e1", Bot: "bot-1", Done: true},
+		{Key: "item-3/e1", Bot: "bot-1", Done: true, Reached: true},
 	}
 	OpenBook(path).KeepBotQuestions(want)
 	next := OpenBook(path)
 	if got := next.BotQuestions(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("the next node has %+v, want %+v", got, want)
+	}
+	if got := KeptBotQuestions(path); !reflect.DeepEqual(got, want) || KeptBotQuestions("") != nil {
+		t.Fatalf("a reader without the book has %+v, want %+v", got, want)
 	}
 	if st, err := os.Stat(file); err != nil || runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Fatalf("the file: %v, %v", st, err)

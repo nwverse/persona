@@ -222,6 +222,9 @@ func (s *Submitter) submit(ctx context.Context, line []byte, index int, replay b
 		return err
 	}
 	if s.journal == nil {
+		if s.skipStopped(line) {
+			return nil
+		}
 		ReleaseInput(s.file, line) // nothing tracks it from here
 		return s.typeText(ctx, text)
 	}

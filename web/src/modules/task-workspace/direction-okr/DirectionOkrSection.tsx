@@ -37,6 +37,7 @@ import { OkrControlsPanel, type OkrControlKey } from "./OkrControlsPanel";
 import { OkrHistoryDisclosure } from "./OkrHistoryDisclosure";
 import { OkrMetricCard } from "./OkrMetricCard";
 import { formatOkrPercent, selectPrimarySeries, type OkrTimeWindow } from "./okr-model";
+import { OkrPresentationPanel } from "./OkrPresentationPanel";
 import { OkrProposalCard } from "./OkrProposalCard";
 
 export interface DirectionOkrSectionProps {
@@ -763,6 +764,19 @@ function DirectionOkrSectionInner({
           </TabPanel>
         </>
       ) : metricCard}
+
+      {/* Default-collapsed opt-in custom detail view (same-snapshot read-only ContextView) */}
+      {hasCycle && (
+        <OkrPresentationPanel
+          key={`${directionId}\u0000${tenureId}\u0000${cycleId}\u0000${manager ?? ""}\u0000${owner}`}
+          directionId={directionId}
+          tenureId={tenureId || undefined}
+          manager={manager}
+          owner={owner}
+          refreshTick={refreshTick + localReload}
+          initialPresentation={board.presentation}
+        />
+      )}
 
       {/* Collapsible recent changes & milestones */}
       {hasCycle && (
