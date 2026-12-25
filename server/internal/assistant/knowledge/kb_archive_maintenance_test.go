@@ -55,7 +55,7 @@ func TestKBArchiveLaneMaintenancePauseKeepsChatIngestion(t *testing.T) {
 	t.Setenv(kbArchiveMaintenanceEnv, "pause")
 
 	f := newFakeHub()
-	baseAt := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Minute)
+	baseAt := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Minute)
 	f.answerApp(assistantwire.AppConnectors, assistantwire.ConnectorsArchives, func(json.RawMessage) (any, error) {
 		return assistantwire.Archives{Archives: []assistantwire.ArchiveSource{{ID: "example", PollMS: time.Minute.Milliseconds()}}}, nil
 	})
@@ -68,7 +68,7 @@ func TestKBArchiveLaneMaintenancePauseKeepsChatIngestion(t *testing.T) {
 		case "":
 			return assistantwire.ChangesResult{
 				Batches: []connectorwire.ChatBatch{{
-					Chat: kbwire.SourceChat{ID: "room-alpha", Name: "Alpha Team", Kind: "group"},
+					Chat: kbwire.SourceChat{ID: "room-alpha", Name: "Alice", Kind: "dm"},
 					Messages: []kbwire.SourceMessage{{
 						ID: "msg-1", SenderID: "alice", SenderName: "Alice", Type: "TEXT",
 						Text: "First message while maintenance is paused", At: baseAt,
@@ -79,7 +79,7 @@ func TestKBArchiveLaneMaintenancePauseKeepsChatIngestion(t *testing.T) {
 		case "cur-1":
 			return assistantwire.ChangesResult{
 				Batches: []connectorwire.ChatBatch{{
-					Chat: kbwire.SourceChat{ID: "room-alpha", Name: "Alpha Team", Kind: "group"},
+					Chat: kbwire.SourceChat{ID: "room-alpha", Name: "Alice", Kind: "dm"},
 					Messages: []kbwire.SourceMessage{{
 						ID: "msg-2", SenderID: "bob", SenderName: "Bob", Type: "TEXT",
 						Text: "Second message while maintenance is paused", At: baseAt.Add(time.Minute),
@@ -160,7 +160,7 @@ func TestKBArchiveLaneMaintenanceThrottleIntervalKeepsChatIngestion(t *testing.T
 	t.Setenv(kbArchiveMaintenanceEnv, "15m")
 
 	f := newFakeHub()
-	baseAt := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Minute)
+	baseAt := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Minute)
 	f.answerApp(assistantwire.AppConnectors, assistantwire.ConnectorsArchives, func(json.RawMessage) (any, error) {
 		return assistantwire.Archives{Archives: []assistantwire.ArchiveSource{{ID: "example", PollMS: time.Minute.Milliseconds()}}}, nil
 	})
@@ -173,7 +173,7 @@ func TestKBArchiveLaneMaintenanceThrottleIntervalKeepsChatIngestion(t *testing.T
 		case "":
 			return assistantwire.ChangesResult{
 				Batches: []connectorwire.ChatBatch{{
-					Chat:     kbwire.SourceChat{ID: "room-beta", Name: "Beta Team", Kind: "group"},
+					Chat:     kbwire.SourceChat{ID: "room-beta", Name: "Bob", Kind: "dm"},
 					Messages: []kbwire.SourceMessage{{ID: "m1", SenderID: "alice", SenderName: "Alice", Type: "TEXT", Text: "Batch one", At: baseAt}},
 				}},
 				Next: "1",
@@ -181,7 +181,7 @@ func TestKBArchiveLaneMaintenanceThrottleIntervalKeepsChatIngestion(t *testing.T
 		case "1":
 			return assistantwire.ChangesResult{
 				Batches: []connectorwire.ChatBatch{{
-					Chat:     kbwire.SourceChat{ID: "room-beta", Name: "Beta Team", Kind: "group"},
+					Chat:     kbwire.SourceChat{ID: "room-beta", Name: "Bob", Kind: "dm"},
 					Messages: []kbwire.SourceMessage{{ID: "m2", SenderID: "bob", SenderName: "Bob", Type: "TEXT", Text: "Batch two", At: baseAt.Add(time.Minute)}},
 				}},
 				Next: "2",
@@ -189,7 +189,7 @@ func TestKBArchiveLaneMaintenanceThrottleIntervalKeepsChatIngestion(t *testing.T
 		case "2":
 			return assistantwire.ChangesResult{
 				Batches: []connectorwire.ChatBatch{{
-					Chat:     kbwire.SourceChat{ID: "room-beta", Name: "Beta Team", Kind: "group"},
+					Chat:     kbwire.SourceChat{ID: "room-beta", Name: "Bob", Kind: "dm"},
 					Messages: []kbwire.SourceMessage{{ID: "m3", SenderID: "carol", SenderName: "Carol", Type: "TEXT", Text: "Batch three", At: baseAt.Add(2 * time.Minute)}},
 				}},
 				Next: "3",
