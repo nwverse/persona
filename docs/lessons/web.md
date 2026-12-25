@@ -1583,18 +1583,6 @@ An item marked `queued` is that copy: the owner's message, absorbed by the runni
 - When the turn ends, a receipt read while it ran may be out of date. Resend waits for a read that began after the end
   (`OutboxEntry.asked`), or it shows for a moment next to a message the model already has.
 
-Where the hub ties no copy to the send (an older hub, words typed at the computer), only the words are left, and the same
-words are often in the chat already ("Continue"). Any update of the transcript then gave the bubble to the older message, and
-a send that failed after that said nothing. Two rules:
-
-- What the chat held when the message was sent is never its copy (`knownCopies` in `web/src/lib/echo.ts`, kept with the message
-  across a reload). It is named by its time, on the clock of the computer that wrote it, or else by its id. Its line number is
-  no help: a runtime need not change `history` when its chat moves to a transcript that counts from the start again.
-- A copy found by its words takes the bubble, not the outcome. If the hub then says the message did not go in, the failure
-  and Retry come back. If it says nothing, its receipt is asked without a word, the message being in the chat already: only a
-  missing or failed receipt brings the failure (`keepOutcome` in `web/src/lib/outbox.ts`). With any other the copy counts, or
-  a delivered message would stand twice for good.
-
 ## Composer cleared only after delivery (#1176)
 
 - Chat first shows a Sending bubble, then waits for `POST …/messages` (hub delivers to the Agent on that computer; cold start takes seconds). Previously the composer cleared only on success, leaving the same text in bubble and composer, looking unsent.
