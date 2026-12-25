@@ -280,8 +280,13 @@ func (m *endModel) says(t *rapid.T, words []string) {
 			m.voice = word
 			continue
 		}
+		if rapid.IntRange(0, 5).Draw(t, "page") == 0 { // a page alone, with or without NO_REPLY around it
+			m.said, m.voice = "Latency by region", word
+			m.saidAt = m.write(said("assistant", rapid.SampledFrom([]string{latencyLine, "NO_REPLY\n" + latencyLine, latencyLine + "\nNO_REPLY"}).Draw(t, "page lines")))
+			continue
+		}
 		m.said, m.voice = fmt.Sprintf("Words %d of row %d", i, m.rows), word
-		m.saidAt = m.write(said("assistant", m.said+rapid.SampledFrom([]string{"", "\nNO_REPLY"}).Draw(t, "under them")))
+		m.saidAt = m.write(said("assistant", m.said+rapid.SampledFrom([]string{"", "\nNO_REPLY", "\n" + latencyLine, "\nNO_REPLY\n" + latencyLine}).Draw(t, "under them")))
 	}
 	m.happens(t)
 }
