@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/cindy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -87,7 +88,7 @@ func TestBridgeReportedBotmuxPreview(t *testing.T) {
 	t.Run("Cindy", func(t *testing.T) {
 		h := &runtimeConn{}
 		for _, step := range steps {
-			result, _ := mapCindySessionRow(cindyDBRow{ID: "sample", ListPreview: step.reply}, false, false, nil)
+			result, _ := cindy.MapSessionRow(cindy.DBRow{ID: "sample", ListPreview: step.reply}, false, false, nil)
 			raw, err := json.Marshal(result)
 			if err != nil {
 				t.Fatal(err)
@@ -278,6 +279,34 @@ func TestOrcaBridgeKeepsClosedChatsAcrossRestarts(t *testing.T) {
 	waitFor(t, "the closed chat off the list", func() bool { _, ok := listed(t, n2)[orcaisotest.ChatUUID]; return !ok })
 	if c := o.Fake.Count("agentSession.close"); c != 0 {
 		t.Fatalf("closed in Orca %d times", c)
+	}
+}
+
+// A page an agent shows in an Orca chat comes from Orca, for the chat behind the session: the one the bridge lists, and
+// with the bridge gone the one its book has. What Orca does not have is not looked for on the disk.
+func TestOrcaChatPageComesFromOrca(t *testing.T) {
+	book, saved := filepath.Join(t.TempDir(), "chats.json"), orcaBookPath
+	orcaBookPath = func() string { return book }
+	t.Cleanup(func() { orcaBookPath = saved })
+	n, _, o := orcaBridgeNode(t)
+	o.Fake.SetVisual(orcaisotest.ChatID, "latency.html", "<h1>Latency</h1>")
+	page := func(id string) (html string) {
+		raw, err := nodeCall(t, n, "session.visualization", map[string]any{"session_id": orcaisotest.ChatUUID, "item_id": id})
+		_ = json.Unmarshal(raw, &html)
+		return fmt.Sprint(html[strings.LastIndex(html, "</style>")+1:], err)
+	}
+	t.Cleanup(freshOffline)
+	writeTranscript(t, n.home, "/w/app", orcaisotest.ChatUUID, time.Now().Add(-time.Minute),
+		`{"type":"user","uuid":"u1","timestamp":"2026-11-04T10:00:00Z","cwd":"/w/app","message":{"role":"user","content":"draw it"}}`,
+		`{"type":"assistant","uuid":"a1","entrypoint":"orca","timestamp":"2026-11-04T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"::orca-visual{file=\"latency.html\"}\n::orca-visual{file=\"gone.html\"}"}]}}`)
+	o.With(func(o *orcaisotest.Chats) { o.Title = "Latency" }) // the bridge names the transcript again
+	waitFor(t, "the page", func() bool { freshOffline(); return strings.HasSuffix(page("a1#1"), "<h1>Latency</h1><nil>") })
+	if got := page("a1#2"); !strings.Contains(got, "not_found") {
+		t.Errorf("a page that is gone: %s", got)
+	}
+	n.runtimeHost.setOrcaBridge(false) // the book is written when the bridge stops
+	if got := page("a1#1"); !strings.HasSuffix(got, "<h1>Latency</h1><nil>") {
+		t.Errorf("with the bridge gone: %s", got)
 	}
 }
 

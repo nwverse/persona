@@ -12,6 +12,7 @@ import {
   expectFocusStepsValid,
   expectLayoutInvariants,
   expectFocusSnapshotValid,
+  expectModalInitialFocus,
   expectTabCycle,
   expectTabReaches,
   focusSnapshotFailures,
@@ -442,4 +443,68 @@ test("focus ring requirement exempts only text-entry controls", async ({ page })
   </div>${trapScript}`);
   const error = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2, requireFocusRing: true }));
   expect(error).toContain("shows no focus ring");
+});
+
+test("initial focus helper accepts the first visible control or the empty dialog itself and rejects outside or later focus", async ({ page }) => {
+  await page.setContent(`${BUTTONS}<div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <button id="d1">One</button><button id="d2">Two</button>
+  </div><button id="outside">Outside</button>`);
+  await page.locator("#d1").focus();
+  const first = await expectModalInitialFocus(page, { scope: "#dialog" });
+  expect(first.id).toBe("d1");
+  // Focus left on the trigger outside the overlay fails closed.
+  await page.locator("#outside").focus();
+  const outside = await rejection(() => expectModalInitialFocus(page, { scope: "#dialog" }));
+  expect(outside).toContain("initial focus is on the first visible control");
+  // Focus on a later control fails closed too.
+  await page.locator("#d2").focus();
+  const later = await rejection(() => expectModalInitialFocus(page, { scope: "#dialog" }));
+  expect(later).toContain("initial focus is on the first visible control");
+  // An overlay with no controls takes focus itself as the container fallback.
+  await page.setContent(`${BUTTONS}<div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">No controls</div>`);
+  await page.locator("#dialog").focus();
+  const fallback = await expectModalInitialFocus(page, { scope: "#dialog" });
+  expect(fallback.tag).toBe("div");
+  expect(fallback.inRoot).toBe(true);
+});
+
+test("focus reveal wait applies only to an opt-in controlled opacity transition and keeps visibility strict", async ({ page }) => {
+  const trapScript = `<script>
+    (() => {
+      const dialog = document.querySelector("#dialog");
+      const buttons = [...dialog.querySelectorAll("button")];
+      dialog.addEventListener("keydown", (event) => {
+        if (event.key !== "Tab") return;
+        event.preventDefault();
+        const index = buttons.indexOf(document.activeElement);
+        const next = event.shiftKey ? (index <= 0 ? buttons.length - 1 : index - 1) : (index < 0 || index === buttons.length - 1 ? 0 : index + 1);
+        buttons[next].focus();
+      });
+    })();
+  </script>`;
+  // A control that fades in through :focus-within (the message-actions pattern) is accepted only when the caller opts in
+  // to the controlled reveal window; outside the opt-in the same step fails immediately.
+  await page.setContent(`<style>
+    button:focus-visible{outline:2px solid rgb(0,95,204)}
+    .reveal{opacity:0;transition:opacity 60ms linear}
+    .reveal:focus-within{opacity:1}
+  </style>
+  <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <div class="reveal"><button id="d1">One</button></div><button id="d2">Two</button>
+  </div>${trapScript}`);
+  const immediate = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2 }));
+  expect(immediate).toContain("focused control is visibly rendered");
+  const revealed = await expectTabCycle(page, { scope: "#dialog", minControls: 2, focusRevealMs: 500 });
+  expect(revealed.count).toBe(2);
+
+  // A permanently transparent control is not rescued by the opt-in: it is not a controlled opacity transition.
+  await page.setContent(`<style>
+    button:focus-visible{outline:2px solid rgb(0,95,204)}
+    .stuck{opacity:0}
+  </style>
+  <div role="dialog" id="dialog" tabindex="-1" style="width:300px;padding:12px">
+    <div class="stuck"><button id="d1">One</button></div><button id="d2">Two</button>
+  </div>${trapScript}`);
+  const stuck = await rejection(() => expectTabCycle(page, { scope: "#dialog", minControls: 2, focusRevealMs: 500 }));
+  expect(stuck).toContain("focused control is visibly rendered");
 });

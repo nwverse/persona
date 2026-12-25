@@ -256,20 +256,36 @@ describe("single-region grouped recommendation adoption planner (#35732)", () =>
     const display = uIPlacementID("core/navigation.conversation-display");
     const create = uIPlacementID("core/navigation.conversation-create");
     const globalScope = uIPlacementScope("global");
+    const familyScope = uIPlacementScope("regular");
+    const compactScope = uIPlacementScope("web:compact");
+    const nativeScope = uIPlacementScope("android:regular");
 
-    function legacyHiddenSnapshot(hiddenScope: UIPlacementScope) {
+    function legacyHiddenSnapshot(
+      hiddenScope: UIPlacementScope,
+      selectedBaselineVisibility?: "pinned" | "more" | "hidden",
+    ) {
       const owner = { kind: "hub_public" as const, hub_scope: "example-hub", manager_id: uIPlacementManagerID("shared-owner") };
       const webEntry = (id: UIPlacementID, visibility: "pinned" | "more" | "hidden"): UIPlacementEntry => ({
         id, visibility, binding: { hosts: ["web"] },
       });
+      const baseline: UIPlacementBucket[] = [{
+        region_id: sidebarRegion,
+        scope: globalScope,
+        entries: [webEntry(display, "pinned")],
+      }];
+      if (selectedBaselineVisibility !== undefined) {
+        // A legacy baseline entry can carry visibility without a binding. adoptLeaf keeps that value because the
+        // combined baseline already reports a visibility (server edit.go:393).
+        baseline.push({
+          region_id: sidebarRegion,
+          scope: from,
+          entries: [{ id: create, visibility: selectedBaselineVisibility }],
+        });
+      }
       const layout: UIPlacementLayout = {
         owner,
         revision: uIPlacementRevision("rev-legacy-1"),
-        baseline: [{
-          region_id: sidebarRegion,
-          scope: globalScope,
-          entries: [webEntry(display, "pinned")],
-        }],
+        baseline,
         overrides: [{
           region_id: sidebarRegion,
           scope: hiddenScope,
@@ -338,15 +354,56 @@ describe("single-region grouped recommendation adoption planner (#35732)", () =>
           }
         } else if (op.op === "clear_override" && op.target.scope && op.target.id && op.leaf === "visibility") {
           clearOverrideLeaf(next.overrides, op.target.scope, op.target.region_id, op.target.id, op.leaf);
+        } else if (op.op === "set_visibility" && op.target.scope && op.target.id) {
+          // Mirrors setPresentation.edit: writes an override leaf at the target scope. Override layers are applied
+          // after every baseline layer, and narrower scopes come last, so this masks an ancestor hidden record.
+          const bucket = next.overrides.find((item) =>
+            item.scope === op.target.scope && item.region_id === op.target.region_id)
+            ?? (() => {
+              const created: UIPlacementBucket = { scope: op.target!.scope!, region_id: op.target!.region_id, entries: [] };
+              next.overrides.push(created);
+              return created;
+            })();
+          bucket.entries ??= [];
+          const entry = bucket.entries.find((item) => item.id === op.target!.id)
+            ?? (() => {
+              const created: UIPlacementEntry = { id: op.target!.id! };
+              bucket.entries!.push(created);
+              return created;
+            })();
+          entry.visibility = op.visibility;
         }
       }
       return next;
     }
 
-    function projectedCreate(layout: UIPlacementLayout, recommendation: ReturnType<typeof legacyHiddenSnapshot>["recommendation"]) {
-      return projectUIPlacements(layout, recommendation, from)
+    function projectedCreate(
+      layout: UIPlacementLayout,
+      recommendation: ReturnType<typeof legacyHiddenSnapshot>["recommendation"],
+      scope: UIPlacementScope = from,
+      host = "web",
+    ) {
+      return projectUIPlacements(layout, recommendation, scope)
         .flatMap((bucket) => bucket.entries ?? [])
-        .find((entry) => entry.id === create);
+        .find((entry) => entry.id === create && entry.binding?.hosts.includes(host));
+    }
+
+    function scopedPayload(plan: ReturnType<typeof planRegionGroupedAdopt>, key: string) {
+      const batch = buildGroupedAdoptOperations(plan, new Set([key]));
+      return {
+        batch,
+        scoped: batch.operations.map((op) => scopePlacementEdit(op, from)),
+      };
+    }
+
+    function targetScopes(scoped: readonly UIPlacementOp[]): UIPlacementScope[] {
+      return scoped.flatMap((op) => {
+        if (op.op === "adopt_recommendation") {
+          return op.confirmed.map((row) => row.target.scope).filter((value): value is UIPlacementScope => Boolean(value));
+        }
+        if ("target" in op && op.target.scope) return [op.target.scope];
+        return [];
+      });
     }
 
     it("detects an exact-scope hidden override, leaves it unchecked, and clears it only on explicit adoption", () => {
@@ -406,7 +463,7 @@ describe("single-region grouped recommendation adoption planner (#35732)", () =>
       expect(restored.overrides.flatMap((bucket) => bucket.entries ?? []).some((entry) => entry.id === create)).toBe(false);
     });
 
-    it("detects an ancestor-scope hidden override and targets the clear at that ancestor scope", () => {
+    it("masks an ancestor hidden override with a selected-scope visibility write and never targets the ancestor layer", () => {
       const snap = legacyHiddenSnapshot(globalScope);
       expect(projectedCreate(snap.layout, snap.recommendation)).toBeUndefined();
 
@@ -415,33 +472,116 @@ describe("single-region grouped recommendation adoption planner (#35732)", () =>
       const change = plan.changes[0]!;
       expect(change).toMatchObject({
         currentValue: "hidden",
+        recommendedValue: "pinned",
         overwritesUserOverride: true,
         defaultSelected: false,
       });
 
-      const optedIn = buildGroupedAdoptOperations(plan, new Set([change.key]));
-      const scoped = optedIn.operations.map((op) => scopePlacementEdit(op, from));
-      expect(scoped[0]).toMatchObject({
-        op: "adopt_recommendation",
-        confirmed: [
-          { target: { scope: from, region_id: sidebarRegion, id: create }, leaf: "binding" },
-          { target: { scope: globalScope, region_id: sidebarRegion, id: create }, leaf: "binding" },
-          { target: { scope: globalScope, region_id: sidebarRegion, id: create }, leaf: "visibility" },
-        ],
-      });
-      expect(scoped[1]).toMatchObject({
-        op: "clear_override",
-        target: { scope: globalScope, region_id: sidebarRegion, id: create },
-        leaf: "visibility",
-      });
-      // A clear at the client scope alone would leave the global hidden record in place.
-      expect(scoped.some((op) => op.op === "clear_override" && op.target.scope === from)).toBe(false);
+      // Default selection must never silently override the inherited hidden intent.
+      expect(buildGroupedAdoptOperations(plan, new Set()).operations).toEqual([]);
+
+      const { batch, scoped } = scopedPayload(plan, change.key);
+      expect(batch.clearOverrideCount).toBe(0);
+      expect(batch.operations).toEqual([
+        {
+          op: "adopt_recommendation",
+          revision: "rev-legacy-1",
+          recommendation_digest: "digest-legacy",
+          confirmed: [{ target: { region_id: sidebarRegion, id: create }, leaf: "binding" }],
+        },
+        {
+          op: "set_visibility",
+          target: { region_id: sidebarRegion, id: create },
+          visibility: "pinned",
+        },
+      ]);
+      // Every target is injected with the selected scope; no global ancestor binding/visibility/clear is sent.
+      expect(targetScopes(scoped)).toEqual([from, from]);
 
       const restored = applyGroupedAdoption(snap.layout, scoped);
-      const visible = projectedCreate(restored, snap.recommendation);
-      expect(visible?.visibility).toBe("pinned");
-      expect(restored.overrides.flatMap((bucket) => bucket.entries ?? []).some((entry) => entry.id === create)).toBe(false);
+      expect(projectedCreate(restored, snap.recommendation, from)?.visibility).toBe("pinned");
+      // The shared global sheet is untouched: the legacy hidden override survives for other form factors.
+      const globalOverride = restored.overrides.find((bucket) => bucket.scope === globalScope && bucket.region_id === sidebarRegion);
+      expect(globalOverride?.entries?.find((entry) => entry.id === create)?.visibility).toBe("hidden");
+      expect(restored.baseline.some((bucket) => bucket.scope === globalScope && bucket.entries?.some((entry) => entry.id === create))).toBe(false);
+      expect(projectedCreate(restored, snap.recommendation, compactScope)).toBeUndefined();
+      expect(projectedCreate(restored, snap.recommendation, nativeScope, "android")).toBeUndefined();
     });
+
+    it("writes the advertised pinned value at the selected scope when its baseline already carries a different visibility", () => {
+      // Defect 1: selected baseline has `more` without binding. adoptLeaf only seeds visibility when the combined
+      // baseline has none (edit.go:393), so binding confirmation alone would leave `more` on disk.
+      const snap = legacyHiddenSnapshot(globalScope, "more");
+
+      const plan = planRegionGroupedAdopt(snap, sidebarRegion, from);
+      const change = plan.changes[0]!;
+      expect(change.recommendedValue).toBe("pinned");
+      expect(change.overwritesUserOverride).toBe(true);
+
+      const { batch, scoped } = scopedPayload(plan, change.key);
+      expect(batch.operations).toEqual([
+        {
+          op: "adopt_recommendation",
+          revision: "rev-legacy-1",
+          recommendation_digest: "digest-legacy",
+          confirmed: [{ target: { region_id: sidebarRegion, id: create }, leaf: "binding" }],
+        },
+        {
+          op: "set_visibility",
+          target: { region_id: sidebarRegion, id: create },
+          visibility: "pinned",
+        },
+      ]);
+      expect(targetScopes(scoped)).toEqual([from, from]);
+
+      const restored = applyGroupedAdoption(snap.layout, scoped);
+      expect(projectedCreate(restored, snap.recommendation, from)?.visibility).toBe("pinned");
+      // The stale baseline value is retained (binding adoption does not rewrite it); the selected-scope override
+      // is what guarantees the advertised value.
+      const selectedBaseline = restored.baseline.find((bucket) => bucket.scope === from && bucket.region_id === sidebarRegion);
+      expect(selectedBaseline?.entries?.find((entry) => entry.id === create)?.visibility).toBe("more");
+      // The inherited global hide and all shared ancestor layers remain untouched, so compact/native stay hidden.
+      expect(projectedCreate(restored, snap.recommendation, compactScope)).toBeUndefined();
+      expect(projectedCreate(restored, snap.recommendation, nativeScope, "android")).toBeUndefined();
+    });
+
+    it.each([globalScope, familyScope])(
+      "keeps adoption scoped to web:regular when the conflicting override lives at the %s ancestor layer",
+      (ancestorScope) => {
+        // Defect 2: confirming binding at global/regular would persist the web host into a shared baseline and
+        // expose the entry in web:compact / native clients that inherit it.
+        const snap = legacyHiddenSnapshot(ancestorScope);
+        const ancestorBaselineBefore = structuredClone(
+          snap.layout.baseline.filter((bucket) => bucket.scope === ancestorScope),
+        );
+        const ancestorOverridesBefore = structuredClone(
+          snap.layout.overrides.filter((bucket) => bucket.scope === ancestorScope),
+        );
+
+        const plan = planRegionGroupedAdopt(snap, sidebarRegion, from);
+        const change = plan.changes[0]!;
+        const { scoped } = scopedPayload(plan, change.key);
+
+        // No confirmation or standalone op addresses a shared ancestor scope.
+        expect(targetScopes(scoped).every((scope) => scope === from)).toBe(true);
+        expect(scoped.some((op) =>
+          op.op === "adopt_recommendation" &&
+          op.confirmed.some((row) => row.target.scope !== from))).toBe(false);
+        expect(scoped.some((op) => op.op === "clear_override")).toBe(false);
+
+        const restored = applyGroupedAdoption(snap.layout, scoped);
+        expect(
+          restored.baseline.filter((bucket) => bucket.scope === ancestorScope),
+        ).toEqual(ancestorBaselineBefore);
+        expect(
+          restored.overrides.filter((bucket) => bucket.scope === ancestorScope),
+        ).toEqual(ancestorOverridesBefore);
+        // Only web:regular projects the adopted entry; inheriting scopes keep their prior effective state.
+        expect(projectedCreate(restored, snap.recommendation, from)?.visibility).toBe("pinned");
+        expect(projectedCreate(restored, snap.recommendation, compactScope)).toBeUndefined();
+        expect(projectedCreate(restored, snap.recommendation, nativeScope, "android")).toBeUndefined();
+      },
+    );
 
     it("keeps a non-conflicting legacy visibility override on the safe default-selected path", () => {
       const snap = legacyHiddenSnapshot(from);
