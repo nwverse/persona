@@ -21,7 +21,7 @@ import (
 // override uses. An uncertain match leaves the catalog alone and supplies no profile metadata.
 func (n *Node) launcherSettingsModelDefault(ctx context.Context, launcher, cwd string, models []proto.AgentModel) ([]proto.AgentModel, *proto.LocalCLIDefault) {
 	own := n.launcherOwnSettings(ctx, launcher)
-	if own == "" {
+	if own == "" || n.localLauncher(launcher) { // a local launcher is never probed
 		return models, nil
 	}
 	settings, err := readLauncherSettings(own, cwd, n.home)

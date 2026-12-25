@@ -302,13 +302,8 @@ func (n *Node) expiredTemporaryClaudeDir(dir, real string, sources map[string]bo
 	if !scanComplete || len(sources) == 0 {
 		return false
 	}
-	for source := range sources {
-		if source != "found" && source != "known" {
-			return false // another source (default, profile, start, session) makes this root ambiguous
-		}
-	}
-	if sources["known"] && !explicitKnown {
-		return false // an older hub's mixed list cannot tell a configured root from a remembered one
+	if !claude.AutomaticOnlySources(sources, explicitKnown) {
+		return false // another source makes this root ambiguous, or an older hub's mixed known list
 	}
 	if n.claudeDirExplicit(dir, real, explicit) || !n.claudeDirTemporary(dir, real) ||
 		live.Live(dir, real) {
@@ -318,16 +313,7 @@ func (n *Node) expiredTemporaryClaudeDir(dir, real string, sources map[string]bo
 }
 
 func (n *Node) claudeDirExplicit(dir, real string, explicit []string) bool {
-	for _, candidate := range explicit {
-		candidate = n.expandClaudeDir(candidate)
-		if candidate == "" {
-			continue
-		}
-		if sameDir(candidate, dir) || (real != "" && sameDir(candidate, real)) {
-			return true
-		}
-	}
-	return false
+	return claude.DirExplicit(dir, real, explicit, n.expandClaudeDir)
 }
 
 func (n *Node) claudeDirTemporary(dir, real string) bool {
@@ -460,23 +446,9 @@ func (n *Node) globProjectsInDirs(dirs []string, pattern ...string) []string {
 // projects/*): it globs the directories and looks for that name in each with an Lstat, as Glob matches it, instead of
 // reading every directory's names the way Glob does. A row whose transcript is in no projects directory (another
 // runtime's session, a pane before its first line) looked for it twice a pass, reading all 419 project directories
-// each time (#19447). A pattern with a metacharacter in its last element goes to Glob as it is.
-func globLiteralLast(pattern string) []string {
-	dir, file := filepath.Split(pattern)
-	if file == "" || hasGlobMeta(file) || !hasGlobMeta(dir) {
-		m, _ := filepath.Glob(pattern)
-		return m
-	}
-	dirs, _ := filepath.Glob(filepath.Clean(dir))
-	var out []string
-	for _, d := range dirs {
-		p := filepath.Join(d, file)
-		if _, err := os.Lstat(p); err == nil {
-			out = append(out, p)
-		}
-	}
-	return out
-}
+// each time (#19447). A pattern with a metacharacter in its last element goes to Glob as it is. The filesystem core
+// lives in node/agentexec/claude; this wrapper keeps the node symbol and its project_glob_test coverage.
+func globLiteralLast(pattern string) []string { return claude.GlobLiteralLast(pattern) }
 
 // procConfigDirOf returns CLAUDE_CONFIG_DIR from pid's own environment when readable,
 // falling back to the cached byPID map. Isolated test nodes without cdirs or with a stubbed
@@ -789,47 +761,25 @@ func (n *Node) claudeDirBlocks(cwd string) bool {
 	return n.dirMatches(cwd, blocked)
 }
 
+// blockedBy delegates the pure blocking decision to node/agentexec/claude.DirBlocked; the node
+// supplies its home/real-home and the same ~ expansion the discovery paths use.
 func (n *Node) blockedBy(dir, real, def, defReal string, patterns []string) bool {
-	if len(patterns) == 0 {
-		return false
-	}
-	dir = n.expandClaudeDir(dir)
-	if dir == def || (real != "" && real == defReal) {
-		return false
-	}
-	if !claudeDirHasParent(dir) && !claudeDirHasParent(def) && filepath.Clean(dir) == filepath.Clean(def) {
-		return false
-	}
-	// Either name of a linked home (a resolved spelling names it by its real path), as dirMatches compares.
-	homeReal := realHome(n.home)
-	return proto.DirPatternMatchedOn(dir, n.home, homeReal, patterns) != "" ||
-		(real != "" && proto.DirPatternMatchedOn(real, n.home, homeReal, patterns) != "")
+	return claude.DirBlocked(dir, real, def, defReal, n.home, realHome(n.home), patterns, n.expandClaudeDir)
 }
 
+// claudeProfileExcluded delegates the blocked/foreign-profile decision to the sink core; the node
+// supplies the other-Persona profile lookup against its own persona ownership.
 func (n *Node) claudeProfileExcluded(dir, real, def, defReal string, blocked []string, own func() ownPersona, localProfile bool) bool {
-	if dir == def || (real != "" && real == defReal) {
-		return false
-	}
-	// Another Persona's private profile may be found through its claudes or remembered by the hub (#22961).
-	return n.blockedBy(dir, real, def, defReal, blocked) ||
-		!localProfile && (otherPersonaProfile(dir, own) || otherPersonaProfile(real, own))
+	return claude.ProfileExcluded(dir, real, def, defReal, n.home, realHome(n.home), blocked, localProfile,
+		func(p string) bool { return otherPersonaProfile(p, own) }, n.expandClaudeDir)
 }
 
-// reportableDirs: the found directories the hub may remember, those patterns do not block.
+// reportableDirs: the found directories the hub may remember, those patterns do not block. The
+// filtering/resolution loop lives in node/agentexec/claude.ReportableDirs; the node supplies the
+// default root, home and filesystem resolution.
 func (n *Node) reportableDirs(found, patterns []string) []string {
-	var out []string
-	def := n.expandClaudeDir(n.defaultClaudeDir())
-	var defReal string
-	if len(patterns) > 0 && len(found) > 0 {
-		defReal, _ = filepath.EvalSymlinks(def)
-	}
-	for _, dir := range found {
-		real, _ := filepath.EvalSymlinks(n.expandClaudeDir(dir))
-		if !n.blockedBy(dir, real, def, defReal, patterns) {
-			out = append(out, dir)
-		}
-	}
-	return out
+	return claude.ReportableDirs(found, patterns, n.defaultClaudeDir(), n.home, realHome(n.home),
+		n.expandClaudeDir, filepath.EvalSymlinks)
 }
 
 // setBlockedClaudeDirs takes the hub's blocked patterns (node.configure). The session list is rebuilt on its next
@@ -976,7 +926,7 @@ func (n *Node) refreshClaudeDirsOnce(force bool, afterGeneration *uint64) (scann
 	twice := map[string]bool{}
 	defDir := n.defaultClaudeDir()
 	for pid, e := range envs {
-		launcher := e.BaseURL != "" || e.Model != "" || e.ConfigDir != "" || e.Settings != "" || e.FastUnavailable || e.Vertex
+		launcher := e.IsLauncher()
 		if !launcher && !e.Cmd {
 			continue
 		}
@@ -1082,9 +1032,8 @@ func (n *Node) sessionRun(id string) (claudeRun, bool) {
 }
 
 // envVarRe matches NAME=value in a NUL- (/proc/<pid>/environ) or space-separated (ps -E) environment.
-func envVarRe(name string) *regexp.Regexp {
-	return regexp.MustCompile(`(?:^|[\x00\s])` + name + `=([^\x00\s]+)`)
-}
+// The regex builder lives in node/agentexec/claude; the node keeps the symbol for its callers.
+func envVarRe(name string) *regexp.Regexp { return claude.EnvVarRe(name) }
 
 func claudeEnvFlag(value string) bool { return mcpcatalog.EnvFlag(value) }
 

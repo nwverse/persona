@@ -239,6 +239,7 @@ type superviseSignal struct {
 	stalledShell string              // current stall identity, recomputed at final screening only
 	hold         supervisequeue.Hold // a put-back's wait before it is taken again; the same Key raised again keeps it
 	askOnly      bool                // signalAgain asks whether raising it would add it to the outbox; it is not added
+	queuedCopy   bool                // read from the queue: marked as told when that took it, which its own check looks past
 	// digestUrgency is the in-memory fail-open urgency verdict for an optional digest Notice. Empty means not judged;
 	// routine permits the window, immediate releases at once. It is deliberately not persisted or sent to briefings.
 	digestUrgency string
@@ -299,8 +300,7 @@ func (g superviseSignal) level() string {
 	return supervisionTriage
 }
 
-// userLevel reports whether a supervision signal in a side conversation needs user attention (a decision, a review to
-// accept, or an agent waiting for an answer) rather than info-level or routine monitoring updates.
+// userLevel reports whether a supervision signal is an action-level event rather than an info/monitoring update.
 func (g superviseSignal) userLevel() bool {
 	if g.level() == supervisionInfo {
 		return false
@@ -498,6 +498,7 @@ type superviseBook struct {
 	sent                map[string]string            // todo|kind → the key last told
 	taken               map[string]string            // todo|kind → the key a running digest took and has not marked sent yet (#17838)
 	heldBack            supervisequeue.HeldBack      // the to-dos signalAgain held a signal back for in this pass
+	unattended          truth.DryRun                 // how many of them sweepMatters would find unattended; only the watch uses it
 	asks                map[string]string            // todo → what its agent last asked (InteractionRaised)
 	last                time.Time                    // when the last supervision message went out
 	queued              map[string][]superviseSignal // conversation → the signals of the message still waiting in its queue
@@ -533,7 +534,6 @@ type superviseBook struct {
 	endedUncertainHolds                     map[string]supervisionHold
 	stallsHandled                           map[string]handledStall
 	stallsHandledLoaded, stallsHandledDirty bool
-	sideLinks                               map[string][]string // side conversation → task/conversation links to attach to its user-level supervision push
 	// failSeen: tasks whose failed start a supervision message carried, when, and for which conversation
 	// (start_remedy.go remedyTurnEnded)
 	failSeen map[string]failSeen
@@ -563,11 +563,7 @@ type investigationWakeRecord struct {
 func (b *superviseBook) init() {
 	if b.pending == nil {
 		b.pending, b.sent, b.asks = map[string]superviseSignal{}, map[string]string{}, map[string]string{}
-		b.sideLinks = map[string][]string{}
 		b.legacyBackground = map[string]bool{}
-	}
-	if b.sideLinks == nil {
-		b.sideLinks = map[string][]string{}
 	}
 	if b.failSeen == nil {
 		b.failSeen = map[string]failSeen{}
@@ -1830,31 +1826,22 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		}
 		t = s.reconcileContinuationPark(ctx, t) // heal post-park replacement binds an older build left stuck
 		if t.Supervision == nil && t.DoneAt == nil {
-			// A legacy completion judged while no main existed deliberately stayed unjudged. Once main is configured,
-			// recover that exact ledger turn instead of leaving it outside every future supervised sweep (#5732).
-			if _, reporting := s.reporterOf(ctx, t.Origin); reporting {
-				if e, ok := s.turnOf(ctx, t.ID); ok && e.State == turnDone && !e.settled() {
-					s.watchTurn(ctx, t, s.taskAgentsIn(ctx, t, lists))
-				}
-				continue
-			}
-			main := s.settings(ctx).Main
-			if main == "" {
-				continue
-			}
-			e, ok := s.turnOf(ctx, t.ID)
-			if !ok || e.State != turnDone || e.Judged != nil {
-				continue
-			}
-			if err := s.superviseTodo(ctx, t.ID, main, nil, 0); err != nil {
-				continue
-			}
-			current, ok := s.todoNow(t.ID)
-			if !ok || current.DoneAt != nil {
-				continue
-			}
-			t = current
-			s.watchTurn(ctx, t, s.taskAgentsIn(ctx, t, lists))
+			_, rep := s.reporterOf(ctx, t.Origin)
+			e, hasTurn, readable := s.turnLookup(ctx, t.ID)
+			cfg, dirLeader := s.settings(ctx), s.isLeader(ctx, t.DirectionID)
+			taskapp.RecoverUnsupervisedTask(ctx, t.Origin, t.DirectionID, t.Cancelled(), rep, dirLeader,
+				dirLeader && s.runtimeWithoutSupervisionPolicy(ctx, s.directionMachine(ctx, cfg, t.DirectionID), t.DirectionID),
+				cfg.Main, taskapp.CountActiveItems(t.Agents, func(a TodoAgent) bool { return a.active() }),
+				func() []proto.Session { return s.taskAgentsIn(ctx, t, lists) },
+				readable, hasTurn, hasTurn && e.State == turnDone, hasTurn && e.Judged != nil, hasTurn && e.settled(),
+				func(agents []proto.Session) { s.watchTurn(ctx, t, agents) },
+				func(sup string, agents []proto.Session) {
+					if attached, err := s.superviseTodoGuarded(ctx, t.ID, sup, nil, 0, true); err == nil && attached {
+						if cur, ok := s.todoNow(t.ID); ok && cur.DoneAt == nil {
+							s.watchTurn(ctx, cur, agents)
+						}
+					}
+				})
 			continue
 		}
 		if t.Supervision == nil || t.DoneAt != nil {
@@ -2038,13 +2025,13 @@ func (s *Service) sweepMatters(ctx context.Context, now time.Time, lists machine
 	if err != nil {
 		waits.Missing("schedule")
 	}
-	sweep := truth.NewSweep(waits, now, satisfiedDependencies).WithMatterRoots(truth.MatterRoots(parents))
+	sweep := truth.NewSweep(waits, now, satisfiedDependencies).WithMatterRoots(truth.MatterRoots(parents)).WithHeldBack(s.supervise.heldBack.Take())
 	for _, f := range scheduled {
 		if f.Repeat == schedule.RepeatOnce && f.Enabled && f.LastRun.IsZero() {
 			sweep.Follow(f.TodoID, f.At)
 		}
 	}
-	pendingWake := s.supervise.heldBack.Take()
+	pendingWake := map[string]bool{}
 	s.supervise.mu.Lock()
 	for _, g := range s.supervise.pending {
 		if g.Todo != "" && !g.matterWake() && g.level() != supervisionInfo {
@@ -2092,6 +2079,11 @@ taskLoop:
 	}); err != nil {
 		s.logf("matter watch: %v", err)
 	}
+	s.supervise.unattended.Log(ctx, sweep, st, s.logf, func(id string) (state string, waits, gone bool) {
+		t, _ := s.todoNow(id)
+		_, gone = s.orphanOf(id)
+		return t.Supervision.state(t), t.Supervision != nil && t.Supervision.Waits != nil, gone
+	})
 }
 func (s *Service) matterReviewActive(t Todo, now time.Time) bool {
 	v := t.Supervision

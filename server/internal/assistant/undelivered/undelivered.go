@@ -2,6 +2,9 @@ package undelivered
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net/http"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -136,7 +140,11 @@ type KeptMessage struct {
 	StoppedTasks []string `json:"stopped_tasks,omitempty"`
 	Error        string   `json:"error,omitempty"`
 	SignedOut    bool     `json:"signed_out,omitempty"`
+	// NotOwners: somebody else's message (another conversation's, task supervision's), which a Retry would send as the owner's.
+	NotOwners bool `json:"not_owners,omitempty"`
 }
+
+func (k KeptMessage) deleteOnly() bool { return k.SignedOut || k.NotOwners }
 
 // inDoubt: the latest try may have gone in and nobody said to send it again, so it is only looked for (undeliveredLook).
 func (k KeptMessage) inDoubt() bool {
@@ -307,6 +315,60 @@ func (c *Component) KeepUndelivered(ctx context.Context, p assistantwire.KeepUnd
 	return k.Shown(), nil
 }
 
+// KeepRefused is assistant.held_refused: a message that waited when its conversation was rewound and that the conversation refuses
+// for good. It is kept as failed at once, never sent again by itself; its new id lets a Retry through, which the old one, taken
+// once already, would not. The same message kept twice (the node did not hear the answer) is kept once.
+func (c *Component) KeepRefused(ctx context.Context, machine string, params json.RawMessage) error {
+	var q assistantwire.HeldRefused
+	if err := json.Unmarshal(params, &q); err != nil {
+		return err
+	}
+	sid, m := string(q.SessionID), q.Message
+	if err := c.host.ConversationAvailable(ctx, machine, sid); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	sum := sha256.Sum256(raw)
+	id := "rewind-held:" + hex.EncodeToString(sum[:16])
+	var kept map[string]any
+	if err := json.Unmarshal(raw, &kept); err != nil {
+		return err
+	}
+	kept["client_msg_id"] = id
+	if kept, err = undeliveredbg.FilterParams(kept, undeliveredMaxBytes, assistantwire.CodeBadRequest); err != nil {
+		return err
+	}
+	from := string(m.ClientMsgID)
+	owners := !m.Supervision && m.OnceID == "" && from != "" && !cardpolicy.IsHubDispatchedClientMsgID(from) && !strings.HasPrefix(from, proto.SegmentOnceIDPrefix)
+	lang := c.host.AppLang(ctx, "")
+	b := &c.undelivered
+	b.mu.Lock()
+	if !c.LoadLocked(ctx) {
+		b.mu.Unlock()
+		return errors.New("the undelivered messages could not be read")
+	}
+	if c.KeptLocked(sid, id) != nil {
+		b.mu.Unlock()
+		return nil
+	}
+	was := b.st[sid]
+	b.st[sid] = append(slices.Clip(was), KeptMessage{ID: id, Machine: machine, Session: sid, Params: kept, Lang: string(lang), At: time.Now().UTC(),
+		State: proto.UndeliveredFailed, Error: i18n.T(lang, "assistant-undelivered.after_rewind", i18n.Args{"reason": q.Reason}), NotOwners: !owners})
+	if err = c.saveUndeliveredLocked(); err != nil {
+		b.st[sid] = was
+	}
+	b.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	c.host.Logf("undelivered: kept a message for %s that it refused after a rewind", textfmt.Short(sid))
+	c.host.Publish(context.WithoutCancel(ctx))
+	return nil
+}
+
 func (k KeptMessage) queued() bool {
 	return k.State == proto.UndeliveredWaiting && !k.inDoubt() && (k.WaitIdle || k.WaitBackground || k.WaitCompaction || k.WaitBehind)
 }
@@ -317,7 +379,7 @@ func (k KeptMessage) Shown() proto.UndeliveredMessage {
 	if k.State == proto.UndeliveredWaiting && k.Blocker == proto.UndeliveredBlockerBackgroundTasks {
 		errText = undeliveredbg.BackgroundTasksReason(i18n.Lang(k.Lang), k.BackgroundTasks, k.BackgroundTasksCount, time.Now().UTC())
 	}
-	m := proto.UndeliveredMessage{ID: k.ID, Text: k.text(), Images: k.images(), At: k.At, State: k.State, Attempts: k.Attempts, Error: errText, DeleteOnly: k.SignedOut, Queued: k.queued(),
+	m := proto.UndeliveredMessage{ID: k.ID, Text: k.text(), Images: k.images(), At: k.At, State: k.State, Attempts: k.Attempts, Error: errText, DeleteOnly: k.deleteOnly(), Queued: k.queued(),
 		Blocker: k.Blocker, BackgroundTasks: slices.Clone(k.BackgroundTasks), BackgroundTasksCount: k.BackgroundTasksCount}
 	if k.State == proto.UndeliveredWaiting && !k.NextAt.IsZero() {
 		next := k.NextAt
@@ -1063,7 +1125,7 @@ func (c *Component) RoutesOn(routes platform.Routes) {
 			defer b.mu.Unlock()
 			if c.LoadLocked(ctx) {
 				if m := c.KeptLocked(sid, mid); m != nil {
-					found, signedOut = true, m.SignedOut
+					found, signedOut = true, m.deleteOnly()
 				}
 				if found && !signedOut {
 					now := time.Now().UTC()

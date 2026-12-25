@@ -686,7 +686,9 @@ func (m *Machine) open(ctx context.Context, via string) (*nodePipe, error) {
 	}, nil
 }
 
-func (m *Machine) callOnce(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) error {
+func (m *Machine) callOnce(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) (resultErr error) {
+	invoked := false
+	defer markNodePreflight(method, &invoked, &resultErr)
 	m.mu.Lock()
 	p := m.peer
 	info := m.info
@@ -949,7 +951,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		return err
 	}
 	// A peer is reported online for the handshake before it has received its managed launcher catalog.
-	if method == assistantwire.DeviceLaunchersModels && launchersReady != nil {
+	if runsLauncher(method) && launchersReady != nil && m.awaitsCatalog(ctx, method, launchersReady) {
 		select {
 		case <-launchersReady:
 		case <-p.Done():
@@ -1017,6 +1019,7 @@ func (m *Machine) callOnce(ctx context.Context, method string, params any, out a
 		}
 		defer releaseGate()
 	}
+	invoked = true
 	if dial, ok := params.(devicewire.PortDial); method == devicewire.MethodPortDial && ok && dial.ID != "" {
 		return m.callPortDial(ctx, p, dial, out)
 	}
@@ -1670,7 +1673,7 @@ func (m *Machine) passOn(ctx context.Context, method string, params json.RawMess
 // others wrote into the computer's Agent sessions (assistantwire.MethodOwnerLines, #22405). A node sends it only to a
 // manager that asked for it; should one come all the same, it stops here.
 func managerOnly(method string) bool {
-	return method == assistantwire.NodeVisitorBind || method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait || method == assistantwire.NodeTerminalReclaim
+	return method == assistantwire.NodeVisitorBind || method == assistantwire.MethodOwnerLines || method == assistantwire.NodeGoalWait || method == assistantwire.NodeTerminalReclaim || method == assistantwire.NodeHeldRefused
 }
 
 // machinePending: a question, plan or permission from this machine is waiting on the phone.
@@ -1734,4 +1737,38 @@ func legacyRunnerCount(info proto.NodeInfo, online bool) int {
 		}
 	}
 	return len(sessions)
+}
+
+// runsLauncher: method has the node run a launcher, or say what one is. A new node method that does either belongs
+// here, or in devicewire.LauncherParam when the node reads the name from `launcher` or `name`.
+func runsLauncher(method string) bool {
+	if devicewire.IsSessionStart(method) || devicewire.LauncherParam(method) != "" {
+		return true
+	}
+	switch method {
+	// These name a launcher too.
+	case "session.switch", "session.modes", "session.a2a.send", "panes.agent", "model.run", "launchers.show",
+		"launchers.repair", "assistant.content", "assistant.segment.check", "assistant.segment.prepare",
+		assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, assistantwire.DeviceChannelStart,
+		assistantwire.DeviceCLICapabilities, assistantwire.DeviceSkillInspect, "skills.list",
+		// These name none, and run or read the one on the session's record.
+		"session.a2a.wake", "session.fork", "session.skills", "assistant.compact", proto.ClaudeTakeoverPrepare, proto.ClaudeTakeoverCommit:
+		return true
+	}
+	return false
+}
+
+// awaitsCatalog: method waits until this connection has its launcher catalog (sent). Model discovery always does; the
+// others only where the computer has a launcher of its own CLI registered (#4406), which its node would run as its
+// shell launcher of the same name until told. That is asked only while the catalog is still on its way.
+func (m *Machine) awaitsCatalog(ctx context.Context, method string, sent <-chan struct{}) bool {
+	if method == assistantwire.DeviceLaunchersModels {
+		return true
+	}
+	select {
+	case <-sent:
+		return false
+	default:
+	}
+	return m.d.opts.LocalLaunchers != nil && m.d.opts.LocalLaunchers(ctx, m.cfg.ID)
 }

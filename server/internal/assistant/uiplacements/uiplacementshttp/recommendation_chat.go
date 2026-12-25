@@ -76,6 +76,7 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 				web("core/conversation.move-direction", more),
 				web("core/conversation.background-activity", more),
 				web("core/conversation.direction-handoff", hidden),
+				web("core/conversation.rewind-list", hidden),
 			},
 		},
 		{
@@ -150,6 +151,14 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			Entries: []assistantwire.UIPlacementEntry{
 				web("core/conversation.checkpoint-fork-adopt", hidden),
 				web("core/conversation.checkpoint-fork-discard", hidden),
+			},
+		},
+		{
+			// "Rewind to here" on messages drawn without a menu of their own (supervision, relayed and scheduled ones). The
+			// turns can be chosen from the list without it.
+			Scope: "global", RegionID: "core/conversation.rewind",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.rewind-turn", hidden),
 			},
 		},
 		{
@@ -356,7 +365,7 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation, 
 		call := assistantwire.UIPlacementBucket{Scope: scope, RegionID: "core/composer.trailing-actions"}
 		if composerSlots {
 			add(&composer, "core/composer.open-attachments", "in-composer-left", menu)
-			add(&composer, "core/composer.model", "in-composer-right", menu, "full", "compact")
+			add(&composer, "core/composer.model", "in-composer-right", menu, "full", "model", "compact")
 			add(&composer, "module/voice/dictation", "in-composer-right", menu)
 			add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
 			add(&composer, "core/composer.attach-local", "in-composer-right", menu)
@@ -372,7 +381,7 @@ func presentationRecommendation(public assistantwire.UIPlacementRecommendation, 
 			add(&call, "module/voice/call", "in-composer-right", menu)
 		} else {
 			add(&composer, "core/composer.context-meter", "bottom-bar", menu, "bar", "ring", "percent")
-			add(&composer, "core/composer.model", "in-composer", menu, "full", "compact")
+			add(&composer, "core/composer.model", "in-composer", menu, "full", "model", "compact")
 			add(&composer, "core/composer.status-quota", "bottom-bar", menu, "summary", "percent")
 			add(&composer, "core/composer.status-workspace", "bottom-bar", menu, "workspace-branch", "branch", "compact")
 			add(&composer, "core/composer.status-source", "bottom-bar", menu, "label", "icon")

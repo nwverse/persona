@@ -356,10 +356,11 @@ type Settings struct {
 	// The reminders while a meeting records (#22603, meeting_guard_settings.go): after MeetingQuietMinutes with no speech
 	// (nil: 20, 0: never), at MeetingLimitMinutes of recording (nil: 180, 0: never); MeetingQuietAutoEnd ends a quiet
 	// meeting whose reminder nobody answered (nil: off, the owner's default).
-	MeetingQuietMinutes           *int    `json:"meeting_quiet_minutes,omitempty"`
-	MeetingLimitMinutes           *int    `json:"meeting_limit_minutes,omitempty"`
-	MeetingQuietAutoEnd           *bool   `json:"meeting_quiet_auto_end,omitempty"`
-	MeetingRoomWebRead            *bool   `json:"meeting_room_web_read,omitempty"`
+	MeetingQuietMinutes *int  `json:"meeting_quiet_minutes,omitempty"`
+	MeetingLimitMinutes *int  `json:"meeting_limit_minutes,omitempty"`
+	MeetingQuietAutoEnd *bool `json:"meeting_quiet_auto_end,omitempty"`
+	MeetingRoomWebRead  *bool `json:"meeting_room_web_read,omitempty"`
+	assistantwire.MeetingCompanionSettings
 	MeetingTranscriptionExtension *string `json:"meeting_transcription_extension,omitempty"`
 	// MeetingTranscriptionInstall pins MeetingTranscriptionExtension to the installation the owner named
 	// (transcribers.TranscriptionInstall): set with it on every PUT, never by the apps, never shown. Nil for the
@@ -1337,6 +1338,7 @@ func (s *Service) settingsChanged(ctx context.Context) {
 	s.syncAgyIdleCompactionToNodes(ctx)
 	s.revalidateFailedStartDeferrals(ctx)
 	s.todos.workCache.Invalidate() // the Can wait SLA may have changed how long held decisions stay held (#39237)
+	s.syncInboxMainHandoff(ctx)
 	s.publish(ctx)
 }
 
@@ -1357,6 +1359,7 @@ type assistantView struct {
 	SystemDefaults            *workspacenaming.Rules  `json:"system_defaults,omitempty"`
 	Settings
 	Manager                       string `json:"manager"`
+	DirectionLimit                int    `json:"direction_limit,omitempty"`
 	ConversationGroupsConditional bool   `json:"conversation_groups_conditional"`
 	assistantwire.ConversationPinCapabilities
 	PermissionDefaults         permissionDefaults `json:"permission_defaults"`
@@ -1476,10 +1479,11 @@ type assistantView struct {
 	MeetingTranscriptionExtension string   `json:"meeting_transcription_extension"`
 	MeetingTranscriptionReady     bool     `json:"meeting_transcription_ready"`
 	// The meeting reminders in effect (#22603): minutes (0: never) and the auto-end.
-	MeetingQuietMinutes             int    `json:"meeting_quiet_minutes"`
-	MeetingLimitMinutes             int    `json:"meeting_limit_minutes"`
-	MeetingQuietAutoEnd             bool   `json:"meeting_quiet_auto_end"`
-	MeetingRoomWebRead              bool   `json:"meeting_room_web_read"`
+	MeetingQuietMinutes int  `json:"meeting_quiet_minutes"`
+	MeetingLimitMinutes int  `json:"meeting_limit_minutes"`
+	MeetingQuietAutoEnd bool `json:"meeting_quiet_auto_end"`
+	MeetingRoomWebRead  bool `json:"meeting_room_web_read"`
+	assistantwire.MeetingCompanionView
 	DictationTranscriptionMode      string `json:"dictation_transcription_mode"`
 	DictationTranscriptionExtension string `json:"dictation_transcription_extension"`
 	DictationTranscriptionReady     bool   `json:"dictation_transcription_ready"`
@@ -1620,7 +1624,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	rotation := idleAutoRotateOf(v)
 	policy := supervisionDigestPolicyOf(v)
 	staleThresholds := staleTodoThresholdsOf(v)
-	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
+	out := assistantView{MachineHandoffs: machineHandoffs && sp == "", WorkspaceNamingVersion: workspacenaming.Version, EffectiveWorkspaceRules: effectiveRules, SystemDefaults: new(workspacenaming.Defaults()), Settings: v, Manager: s.managerIdentity(), DirectionLimit: leadersMost, ConversationGroupsConditional: convtags.GroupWritesSupported(s.store()), PermissionDefaults: s.permissionDefaults(), Conversations: []proto.Session{}, NotesEffective: s.notes(ctx), MainTasksQuiet: quietOn(v.MainTasksQuiet), SupervisedTasksQuietUnread: v.supervisedTasksQuietUnreadOn(), FeatureChannels: featurechanneladapt.Channels(v.UILabs, v.Record, s.healthOn()),
 		InternalFleetAutonomy:         s.hello(ctx).Assistant.InternalFleetAutonomy,
 		TodoReadMetadata:              todoReadMetadataOf(v),
 		ApprovalPlainExplain:          v.ApprovalPlainExplain != nil && *v.ApprovalPlainExplain,
@@ -1645,6 +1649,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),
 		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyCached(),
 		MeetingQuietMinutes: meetingQuietMinutesOf(v), MeetingLimitMinutes: meetingLimitMinutesOf(v), MeetingQuietAutoEnd: meetingQuietAutoEndOf(v), MeetingRoomWebRead: meetingRoomWebReadOf(v),
+		MeetingCompanionView:       settings.MeetingCompanionProjection(v.MeetingCompanionSettings),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:         s.taskWorkspacePreference(ctx),
 		WorkspaceCleanupRetention:       s.managedWorkspace().Retention(ctx),
@@ -1990,6 +1995,7 @@ func (s *Service) profileRoutes() {
 	admissionapi.RegisterRoutes(s.handle, admissionAPIHost{s})
 	settings.CopyRoutes(s.handle, settingsHost{s, s})
 	settings.ModelLedBundleRoutes(s.handle)
+	settings.TemplateRoutes(s.handle, settingsHost{s, s})
 	s.autonomyRoutes()
 	s.approvalExplanationRoute()
 	// warm: the app opened the chat tab; get a process ready so the first message skips claude's startup, and say what

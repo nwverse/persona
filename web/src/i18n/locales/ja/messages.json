@@ -51,7 +51,7 @@
   "read_only_notice": "{name} は読み取り専用です",
   "edited": "編集済み",
   "recalled": "メッセージは取り消されました",
-  "thread_replies": "{count} 件の返信",
+  "thread_replies_other": "{count} 件の返信",
   "collab_loading": "グループを読み込んでいます",
   "collab_run_queued": "待機中",
   "collab_run_running": "進行中",

@@ -141,8 +141,9 @@ nonisolated enum AssistantEntries {
     }
 
     static func todoStatus(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?, view: TodoSummary? = nil) -> Status {
-        if todo.failedToStart(view: view) { return .failed }
-        if todo.effectiveDoneAt(view: view) != nil { return .done }
+        if todo.isSuperseded(view: view) { return .done }
+        if todo.failedToStart(view: view, lookup: lookup) { return .failed }
+        if todo.effectiveDoneAt(view: view, lookup: lookup) != nil { return .done }
         let active = todo.activeAgents
         if active.isEmpty {
             if !todo.isCancelled, let step = view?.activeStepTaskState {
@@ -315,7 +316,7 @@ nonisolated enum AssistantEntries {
     @MainActor static func split(conversation: String, main: String?, group: String = "", todos: [TodoItem], sessions: [Session],
                                  interactions: [Interaction], plans: [String: TaskPlan], feed: [FeedItem], now: Date = .now,
                                  restored: [String: Date] = [:], going: [DockAgent]? = nil,
-                                 views: [String: TodoSummary] = [:],
+                                 views: [String: TodoSummary] = [:], superseded: Set<String>? = nil,
                                  messageWaits: (FeedItem) -> Bool = AssistantEntries.messageWaits,
                                  decisionHidden: (TodoItem) -> Bool = { _ in false }, directUserOnly: Bool = false) -> Result {
         let lookup = TodosLogic.makeSessionLookup(sessions)
@@ -378,11 +379,11 @@ nonisolated enum AssistantEntries {
         var deciding: [Ranked] = [], verifying: [Ranked] = [], open: [Ranked] = [], shelved: [Ranked] = [], finished: [Finished] = []
         var starting: Set<String> = []
         // failed starts whose work is covered by a related active or finished to-do: closed, as the To-dos page has them (#3713, #21809)
-        let superseded = TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
+        let superseded = superseded ?? TodoTriageLogic.supersededFailedStarts(todos, now: now, views: views)
         let activeSubtasks = TodosLogic.activeSubtaskStatuses(in: todos, lookup: lookup, views: views)
         for todo in todos {
             guard let when = at[todo.id] else { continue }
-            let isSuperseded = superseded.contains(todo.id) || views[todo.id]?.isSuperseded == true
+            let isSuperseded = superseded.contains(todo.id) || todo.isSuperseded(view: views[todo.id])
             let active = (todo.effectiveDoneAt != nil || isSuperseded) ? [] : todo.activeAgents
             let own = active.filter { home[pair($0.machineID, $0.sessionID)] == todo.id }
             let all = isSuperseded ? .done : Self.status(todo, lookup: lookup, plans: plans, view: views[todo.id])
@@ -950,6 +951,7 @@ struct AssistantActionBar: View {
         let todosByID = store.todos
         let todos = todosByID.values.sorted { ($0.createdAt ?? .distantPast, $0.id) > ($1.createdAt ?? .distantPast, $1.id) }
         let views = TodoStore.shared.views
+        let now = Date.now
         // Only the tasks' own agents, which is all a task's status reads, and the agents going on as the dock had them: the
         // bar must not follow every agent's push (AllSessionsReadersTests, #3446).
         let entries = AssistantEntries.split(
@@ -958,8 +960,8 @@ struct AssistantActionBar: View {
                 $0.effectiveDoneAt(view: views[$0.id]) == nil || $0.failedToStart(view: views[$0.id])
             }.flatMap { store.sessions($0) },
             interactions: interactions, plans: store.plans,
-            feed: store.feed(conversation), restored: TodoRestores.load(), going: model.goingAgents,
-            views: views,
+            feed: store.feed(conversation), now: now, restored: TodoRestores.load(), going: model.goingAgents,
+            views: views, superseded: store.supersededFailedStarts(now: now),
             // the hub's fields, the inbox's word on the item, and Later
             messageWaits: { item in
                 guard item.kind == .message, let id = item.ref, !store.isLater(item) else { return false }

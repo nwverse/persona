@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -272,6 +273,17 @@ type Component struct {
 	// fleetAutonomyAllowed and fleetAutonomyAudit are wired by schedule_wire.go without widening Host.
 	fleetAutonomyAllowed func(ctx context.Context, callerMachine, callerSession, targetMachine string) bool
 	fleetAutonomyAudit   func(ctx context.Context, machine, session, toolName, op, setting, summary string, before, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, save func(context.Context) error) error
+
+	// scriptNodeCapable, scriptManagerID and scriptConsumers are wired without widening Host.
+	scriptNodeCapable func(machine string) bool
+	scriptManagerID   string
+	scriptConsumersMu sync.RWMutex
+	scriptConsumers   map[string]func(ctx context.Context, owner, taskID, runID string, payload json.RawMessage) (string, error)
+
+	// ownedSlotResolver resolves the live module consumer for an owned task at
+	// dispatch. It is wired by the assistant composition root without widening Host.
+	ownedSlotsMu      sync.RWMutex
+	ownedSlotResolver func(Task) (modapi.ScheduleConsumer, error)
 }
 
 // SetFleetAutonomy wires the fail-closed confirmed-fleet caller check and write-ahead audit recorder.
@@ -283,11 +295,48 @@ func (c *Component) SetFleetAutonomy(
 	c.fleetAutonomyAudit = audit
 }
 
+// SetScriptNodeCapable wires the fail-closed nodeproto.ScheduledScript capability check without widening Host.
+func (c *Component) SetScriptNodeCapable(fn func(machine string) bool) {
+	c.scriptNodeCapable = fn
+}
+
+// SetScriptManagerID sets the stable manager identity bound into scheduled script approval digests.
+func (c *Component) SetScriptManagerID(id string) {
+	c.scriptManagerID = id
+}
+
+// RegisterScriptConsumer binds a trusted internal artifact consumer for json_v1 scheduled scripts.
+func (c *Component) RegisterScriptConsumer(name string, fn func(ctx context.Context, owner, taskID, runID string, payload json.RawMessage) (string, error)) {
+	c.scriptConsumersMu.Lock()
+	defer c.scriptConsumersMu.Unlock()
+	if c.scriptConsumers == nil {
+		c.scriptConsumers = map[string]func(ctx context.Context, owner, taskID, runID string, payload json.RawMessage) (string, error){}
+	}
+	if fn == nil {
+		delete(c.scriptConsumers, name)
+		return
+	}
+	c.scriptConsumers[name] = fn
+}
+
 // New is the schedule component on h, its books empty as the Service's were.
 func New(h Host) *Component { return &Component{host: h} }
 
-func NewWithFeatures(host Host, briefing Briefing, pages PageRoutines, push RoutinePush) *Component {
-	return &Component{host: host, briefing: briefing, pages: pages, pushRoutine: push}
+func NewWithFeatures(host Host, briefing Briefing, pages PageRoutines, push RoutinePush, opts ...Option) *Component {
+	c := &Component{host: host, briefing: briefing, pages: pages, pushRoutine: push}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+// Option configures a schedule component at construction.
+type Option func(*Component)
+
+// WithOwnedSlotResolver wires the live module consumer resolver for owned
+// tasks at construction, avoiding a second composition-root call.
+func WithOwnedSlotResolver(fn func(Task) (modapi.ScheduleConsumer, error)) Option {
+	return func(c *Component) { c.ownedSlotResolver = fn }
 }
 
 // logf, lang, location and store are the Host's base under the names they had as the Service's methods, which

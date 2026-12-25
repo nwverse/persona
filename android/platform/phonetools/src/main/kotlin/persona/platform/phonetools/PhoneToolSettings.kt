@@ -10,12 +10,14 @@ import androidx.core.content.ContextCompat
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import persona.core.contracts.HubScope
+import persona.platform.phonetools.control.PhoneControlAccessibilityRecovery
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.io.File
 
 /** One instance per active HubScope; cancel the supplied scope when unpairing. */
 class PhoneToolSettings(context: Context, scope: HubScope, coroutineScope: CoroutineScope) {
+    private val appContext = context.applicationContext
     private val store = PreferenceDataStoreFactory.create(scope = coroutineScope) {
         File(context.filesDir, "hub-data/${scope.path}/phone-tools.preferences_pb")
     }
@@ -44,7 +46,16 @@ class PhoneToolSettings(context: Context, scope: HubScope, coroutineScope: Corou
 
     suspend fun setRemoteControlEnabled(enabled: Boolean) {
         store.edit { it[KEY_REMOTE_CONTROL] = enabled }
+        // Mirror the switch for the accessibility recovery path, which can run from the update receiver before this
+        // DataStore's first emission. Turning it off must also stop recovery/reminders immediately.
+        PhoneControlAccessibilityRecovery.setMasterSwitch(appContext, enabled)
     }
+
+    /**
+     * Reads the stored master switch for recovery and legacy migration. The [remoteControlEnabled] StateFlow starts
+     * with a false placeholder, so its first value can race the disk read.
+     */
+    suspend fun readStoredRemoteControlEnabled(): Boolean = store.data.first()[KEY_REMOTE_CONTROL] == true
 
     suspend fun setAllowNotificationOtpAutoLogin(allowed: Boolean) {
         store.edit { it[KEY_ALLOW_OTP] = allowed }

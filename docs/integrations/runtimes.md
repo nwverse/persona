@@ -42,6 +42,14 @@ that configures a provider's stdio MCP server can request a ticket with
 `PERSONA_SESSION_ID`, to a private `personad mcp` process. The ticket grants
 that provider A2A tools for its own session and should stay in its MCP environment.
 
+A runtime that runs each session in a process of its own, and does not isolate a
+visitor's, asks `await rt.visitorRun(sessionId)` each time before it starts such a
+process, and puts the answer in front of the program and its arguments. It is
+empty for a session that is not a visitor's. On Linux it is
+`personad visitor-run <session> --`: whatever leaves the program stays that
+session's for as long as it runs (`server/internal/node/nodekit/visitor_left.go`).
+Exit code, signals, input and output are the program's own. Hermes and Kiro do this.
+
 A runtime that releases idle sessions and can safely wake them with an
 ordinary send may set `capabilities.a2a_wake_on_send` on those rows. The
 node passes `a2a_wake_on_send: true` to `send` when delivering a task update
@@ -1225,7 +1233,7 @@ the ordinary probe. The foreground limit still applies. Open approval and questi
 
 At the limit a verified final export completes the turn. A coordinator explicitly parked in `swarm_wait` can return
 the foreground to idle while its rostered workers continue. A worker must be running in the native summary and
-have recent writes to its own conversation files. Otherwise an unresolved turn gives the user an unknown-result
+have recent writes to its own conversation files or background task logs. Otherwise an unresolved turn gives the user an unknown-result
 notice with a prompt to reconcile the conversation before retrying. The notice follows the companion's locale.
 An exported report becomes visible through the existing transcript cursor. Subsequent model work can open another
 foreground segment. Transport updates, a steer write, and background log growth leave the deadline in place.

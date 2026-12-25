@@ -889,7 +889,8 @@ func checkChannelRuns(c StoredChannel, r execChannelRecords, caps map[string]pro
 func (c *StoredChannel) foldLauncher(l StoredLauncher, slot proto.ChannelReplaceSlot, caps map[string]proto.RuntimeCapability, folded []ChannelAliasName) error {
 	slot.Runtime = strings.TrimSpace(slot.Runtime)
 	slot.API = strings.TrimSpace(slot.API)
-	if slot.Runtime != "" && slot.API != "" {
+	// A channel is a gateway: folding the computer's own CLI into one would drop that it is one.
+	if l.Local || slot.Runtime != "" && slot.API != "" {
 		return i18n.Err("assistant-execution.err_replace", i18n.Args{"launcher": l.Name, "channel": c.Name})
 	}
 	n := ChannelAliasName{Name: l.Name, Model: l.Model, Effort: l.Effort, SmallModel: l.SmallModel,

@@ -48,6 +48,8 @@ type LogicalDeviceState struct {
 	subagentWatches, subagentFollows map[[2]string]subagentBinding
 	// handoffs holds back, for a while, a handoff for the defaults that failed (follow_handoff.go).
 	handoffs convswitch.FollowHandoffs
+	// recentStarts keeps newly started assistant conversations visible until the node's full sessions.list catches up.
+	recentStarts fleetinventory.RecentStarts
 }
 
 // FollowHandoffs is the shared follow-handoff book the root follow path passes to the switch planner.
@@ -129,6 +131,11 @@ func (c *Component) ReadLogicalIndex(useLastGood bool, coalesce ...bool) ([]db.L
 func (c *Component) LogicalChanged() {
 	c.logical.index.Invalidate()
 	c.w.ForgetSearchRefusals()
+}
+
+// ForgetRecentStart clears any temporary started-session fallback for sid.
+func (c *Component) ForgetRecentStart(machine, sid string) {
+	c.logical.recentStarts.Forget(machine, sid)
 }
 
 // LogicalIndexCached returns the in-memory logical conversation projection without touching
@@ -606,7 +613,21 @@ func (d *logicalDevices) ReadSession(machine, session string, useLastGood bool) 
 		return row, ok, nil
 	}
 	row, ok := d.Devices.Session(machine, session)
-	return row, ok, nil
+	if ok {
+		d.s.logical.recentStarts.Forget("", session)
+		return row, true, nil
+	}
+	if started, found := d.s.logical.recentStarts.Lookup(machine, session, time.Now(), d.sameMachine); found {
+		return started, true, nil
+	}
+	return proto.Session{}, false, nil
+}
+
+func (d *logicalDevices) sameMachine(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return a == b || d.Devices.Canonical(a) == d.Devices.Canonical(b)
 }
 
 func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
@@ -686,6 +707,11 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 		}
 	}
 	d.s.FillPlaceholderSpaces(machine, out[start:], index)
+	beforeRecent := len(out)
+	out = d.s.logical.recentStarts.Merge(machine, out, time.Now(), d.sameMachine)
+	if len(out) > beforeRecent {
+		known = true
+	}
 	return out, known, complete, sourceComplete
 }
 
@@ -721,10 +747,83 @@ func (d *logicalDevices) Watched(machine, session string) bool {
 func (d *logicalDevices) CallNode(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, error) {
 	if ctx.Value(histguard.LogicalSourceKey{}) == nil {
 		if out, handled, err := d.s.logicalCall(ctx, machine, method, raw); handled {
+			if err == nil {
+				d.observeAssistantStart(machine, method, raw, out)
+			}
 			return out, err
 		}
 	}
-	return d.Devices.CallNode(ctx, machine, method, raw)
+	out, err := d.Devices.CallNode(ctx, machine, method, raw)
+	if err == nil {
+		d.observeAssistantStart(machine, method, raw, out)
+	}
+	return out, err
+}
+
+// observeAssistantStart retains a newly created assistant conversation from assistant.send until
+// the node's full sessions.list reports it, so GET /api/v1/assistant and fleet.sessions see it immediately.
+func (d *logicalDevices) observeAssistantStart(machine, method string, reqRaw, resRaw json.RawMessage) {
+	if method != "assistant.send" || len(reqRaw) == 0 || len(resRaw) == 0 {
+		return
+	}
+	var req struct {
+		SessionID      string `json:"session_id"`
+		Cwd            string `json:"cwd"`
+		Launcher       string `json:"launcher"`
+		Model          string `json:"model"`
+		PermissionMode string `json:"permission_mode"`
+		Effort         string `json:"effort"`
+		Text           string `json:"text"`
+		Images         []any  `json:"images"`
+		Space          string `json:"space"`
+		Origin         string `json:"origin"`
+		OriginRef      string `json:"origin_ref"`
+	}
+	if json.Unmarshal(reqRaw, &req) != nil || req.SessionID != "" {
+		return
+	}
+	var res struct {
+		SessionID      string `json:"session_id"`
+		PermissionMode string `json:"permission_mode"`
+		CodexTitle     bool   `json:"codex_title"`
+	}
+	if json.Unmarshal(resRaw, &res) != nil || res.SessionID == "" {
+		return
+	}
+	mode := res.PermissionMode
+	if mode == "" {
+		mode = req.PermissionMode
+	}
+	status, state := proto.StatusWorking, proto.StateWorking
+	if req.Text == "" && len(req.Images) == 0 {
+		status, state = proto.StatusIdle, proto.StateIdle
+	}
+	space := req.Space
+	if space == "" {
+		space = identity.SpaceOf(req.Cwd)
+	}
+	now := time.Now().UTC()
+	row := proto.Session{
+		MachineID:        d.Devices.Canonical(machine),
+		SessionID:        res.SessionID,
+		Assistant:        true,
+		Cwd:              req.Cwd,
+		Status:           status,
+		State:            state,
+		Launcher:         req.Launcher,
+		Model:            req.Model,
+		PermissionMode:   mode,
+		Effort:           req.Effort,
+		Space:            space,
+		Origin:           req.Origin,
+		OriginRef:        req.OriginRef,
+		StartedByPersona: true,
+		UpdatedAt:        now,
+	}
+	if res.CodexTitle {
+		row.Agent = "codex"
+	}
+	d.s.logical.recentStarts.Record(row.MachineID, row, now)
 }
 
 func (d *logicalDevices) Request(ctx context.Context, method string, raw json.RawMessage) (any, bool, error) {
@@ -881,7 +980,8 @@ func (s *Component) IdleSwitchTarget(ctx context.Context, c *db.LogicalConversat
 
 // CheckSwitchControl runs on the conversation read under the execution lease.
 // An idle mode change keeps the first-turn receipt and rollback path intact.
-func (s *Component) CheckSwitchControl(ctx context.Context, c *db.LogicalConversation, method string, book *convswitch.Component, busy func(string, string, proto.Session) bool) error {
+// overQueue: RewindOverQueue.
+func (s *Component) CheckSwitchControl(ctx context.Context, c *db.LogicalConversation, method string, overQueue bool, book *convswitch.Component, busy func(string, string, proto.Session) bool) error {
 	switch method {
 	case "session.switch", "session.resume", assistantwire.DeviceAssistantWarm:
 		if c.Switch != nil {
@@ -905,13 +1005,40 @@ func (s *Component) CheckSwitchControl(ctx context.Context, c *db.LogicalConvers
 		if c.Switch != nil && c.Switch.Phase != "active" {
 			return &rpc.Error{Code: "rewind_busy", Message: "Wait for the conversation switch to finish before rewinding."}
 		}
-		if queue, ok := s.host.Store().(LogicalSwitchStore); ok {
-			if pending, err := queue.ConversationInputPending(ctx, c.MachineID, c.SessionID); err != nil {
-				return err
-			} else if pending {
-				return &rpc.Error{Code: "rewind_busy", Message: "Wait for queued messages before rewinding."}
-			}
-		}
+		return s.rewindInputGate(ctx, c.MachineID, c.SessionID, overQueue)
+	}
+	return nil
+}
+
+// WaitingInputStore tells the messages that only wait for a conversation from one on its way to it, or that may have arrived.
+type WaitingInputStore interface {
+	ConversationInputUnsettled(ctx context.Context, machine, session string) (bool, error)
+	ConversationInputsWaiting(ctx context.Context, machine, session string) (int, error)
+}
+
+// RewindOverQueue says a rewind's parameters are those of a client that shows the messages that wait (a preview's boundary) or
+// stops the turn first.
+func RewindOverQueue(p map[string]any) bool {
+	boundary, _ := p["expected_boundary"].(string)
+	return boundary != "" || p["stop"] == true
+}
+
+// rewindInputGate refuses a rewind over a conversation's own input. With overQueue messages that only wait are no reason: they
+// stay queued behind the rewind, which holds the conversation's lease, and go in after it. One that may have arrived still is:
+// whether it did is read off the transcript, which the rewind would cut.
+func (s *Component) rewindInputGate(ctx context.Context, machine, session string, overQueue bool) error {
+	queue, ok := s.host.Store().(LogicalSwitchStore)
+	if !ok {
+		return nil
+	}
+	ask := queue.ConversationInputPending
+	if u, ok := s.host.Store().(WaitingInputStore); ok && overQueue {
+		ask = u.ConversationInputUnsettled
+	}
+	if waits, err := ask(ctx, machine, session); err != nil {
+		return err
+	} else if waits {
+		return &rpc.Error{Code: "rewind_busy", Message: "Wait for queued messages before rewinding."}
 	}
 	return nil
 }
