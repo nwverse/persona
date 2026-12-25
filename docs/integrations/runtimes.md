@@ -674,7 +674,7 @@ The descriptions of the two visitor model settings say so (`desc_larkx_guest`, `
 | Hermes Agent (`hermes`) | `integrations/hermes/companion.mjs` provides an opt-in workspace launcher via the official `hermes acp` transport | `integrations/hermes/README.md` |
 | Kiro CLI (`kiro`) | `integrations/kiro/companion.mjs`: embedded `persona-kiro-runtime` companion, supervised by the node when `kiro-cli` is installed and no external Kiro companion is connected (`server/internal/node/kirobridge.go`, `PERSONA_BUILTIN_KIRO=0` turns it off); workspace launcher over `kiro-cli acp --agent-engine v2`; lists saved v2 sessions through `kiro-cli chat --list-sessions`, models through `--list-models`, switches models in chat, and offers Launcher default / Allow all (Allow once, never Allow always); declares `caps.supervision_policy`: a supervised conversation runs on its own agent `~/.kiro/agents/persona-sup-<native id>.json` (a full copy of `chat.defaultAgent` with the policy appended to its prompt), started with `--agent` and moved there with `session/set_mode` when `session/load` restores the session's previously saved agent; declares `caps.readonly`: a plan start runs on its own read-only agent `~/.kiro/agents/persona-ro-<id>.json` (read, search and web tools only, no shell, no MCP); declares `caps.keep_always`: Kiro is only ever answered Allow once, and a write card carries its single absolute `path` as `file_path` too, for directory-scoped hub rules; declares `caps.assistant_environment`: the node's `env` goes to the conversation's dedicated worker, which runs on `~/.kiro/agents/persona-assistant.json`, a copy of `chat.defaultAgent` without local auto-approvals (an allowed-command prefix becomes a deny rule for every other command), so every write and command is asked of Persona; renames a conversation in the `title` of Kiro's session file (`caps.rename`) and closes one by ending its turn and worker and clearing its policy and read-only agent files (`caps.close`, not reversible); no message queue, fork or rewind | `integrations/kiro/README.md` |
 | Antigravity CLI (`antigravity`) | `integrations/antigravity/companion.mjs`: companion process; reads CLI transcripts and runs terminal-less Agent and assistant sessions through `agy acp` | "Antigravity CLI" below |
-| Antigravity Desktop (`antigravity-desktop`) | `integrations/antigravity/desktop.mjs`: embedded `persona-antigravity-runtime` desktop companion, auto-supervised on macOS by `personad` via `server/internal/node/agydesktopbridge.go` while Antigravity Desktop is running and no external desktop companion is connected | "Antigravity Desktop (macOS)" below |
+| Antigravity Desktop (`antigravity-desktop`) | `integrations/antigravity/desktop.mjs`: embedded `persona-antigravity-runtime` desktop companion, auto-supervised on macOS and Linux by `personad` via `server/internal/node/agydesktopbridge.go` while Antigravity Desktop is running and no external desktop companion is connected | "Antigravity Desktop (macOS and Linux)" below |
 | Managed Agents (`managed-agents`, configurable) | `integrations/managed-agents/companion.mjs`: standalone companion for Volcengine Ark Managed Agents and compatible endpoints (cloud or self-hosted, the user's own key); reads sessions over the REST API, sends, interrupts, starts, and answers tool confirmations and question / plan tools on the phone; `--listen` makes it a daemon | `docs/integrations/managed-agents.md` |
 | Cursor CLI (`cursor-cli`) | Built into the node (`server/internal/node/agentexec/cursor/cursor_history.go`) once Cursor is switched on for the computer; `integrations/cursor-cli/companion.mjs` remains the optional companion that adds Herdr Core follow-ups | [Cursor CLI history](#cursor-cli-history) |
 | Cursor ACP (`cursor-acp`) | Built into `RuntimeHost` (`server/internal/node/agentexec/cursor/cursoracp_bridge.go`) over `net.Pipe()`; default start path for Persona-started Cursor sessions via `cursor-agent acp`, with on-demand `session/load` recovery, hub-side `KeepAlways` approvals, plan cards, and question cards | [Cursor ACP](#cursor-acp) |
@@ -874,9 +874,9 @@ and unmanaged terminals remain read-only. A short deadline prevents stale queued
 Set `PERSONA_CURSOR_HOME` to use a different Cursor data directory (the node's built-in reader
 honors it too) or `PERSONA_RUNTIME_SOCKET` to use a different local Persona runtime socket.
 
-### Antigravity Desktop (macOS)
+### Antigravity Desktop (macOS and Linux)
 
-On macOS, when `personad node` runs (`--attach` or `--stdio`), Node.js 22.5+ (`node:sqlite`) is available,
+On macOS and Linux, when `personad node` runs (`--attach` or `--stdio`), Node.js 22.5+ (`node:sqlite`) is available,
 Antigravity Desktop is running (a live current-user `0600` hub descriptor under
 `~/.gemini/antigravity/daemon/hub_<port>.json`, or `$ANTIGRAVITY_APP_DATA_DIR/daemon/`), and no external
 `antigravity-desktop` runtime is connected on `runtime.sock`, the node automatically unpacks the embedded
@@ -885,7 +885,7 @@ and supervises `integrations/antigravity/desktop.mjs` (`--desktop-dir`, `--paren
 `server/internal/node/agydesktopbridge.go`). When Antigravity Desktop exits (two consecutive missing probes),
 the node stops the built-in companion cleanly; when Antigravity Desktop restarts on a new process or port,
 the node restarts the companion; and unexpected companion exits back off exponentially (capped at 1 minute
-after connecting, or 1 hour when exiting without connecting). On Linux, Windows, and macOS hosts without
+after connecting, or 1 hour when exiting without connecting). On Windows, and on macOS or Linux hosts without
 Antigravity Desktop running, the node does not start the desktop companion.
 
 To run the desktop companion manually from a checkout (for development or custom options), start it directly:
