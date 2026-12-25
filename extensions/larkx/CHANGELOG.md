@@ -1,5 +1,14 @@
 # larkx changelog
 
+## 0.10.1 - 2026-12-25
+
+- Include the indexed topic lookup and guarded inbox settlement from 0.9.8 in the visitor release.
+
+## 0.10.0 - 2026-12-25
+
+- Add optional plain direct messages, scoped group mentions and silent topic filtering for allowlisted guests. Update the hub before enabling the new triggers.
+- Require an explicit prefix or a real mention and a verified same-chat chain for direct-message quotes, even when ordinary direct messages are enabled. Keep replies under the visitor's message and suppress them if the owner has already replied in the same chain.
+
 ## 0.9.8 - 2026-12-25
 
 - Optimize `Store.topic_messages` to use the existing `messages_topic (chat, root)` and `messages(id)` indexes instead of scanning every message in a chat via `messages_chat`, eliminating multi-minute `connector.inbox.settle` timeouts and sustained worker-thread CPU/read-syscall storms on large chats with many topics.

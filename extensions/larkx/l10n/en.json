@@ -8,6 +8,45 @@
       "title": "/agent reply suffix",
       "description": "The AI disclosure added to replies to your own commands (default /agent) and self-mentions. Pushes and guest replies without a separate suffix also use it. Fewer than 4 characters after trimming restores the default. Messages ending with this line cannot trigger the assistant or command hooks."
     },
+    "guest_dm_plain": {
+      "title": "Check ordinary direct messages",
+      "description": "Allow listed visitors to ask without a prefix or mention. The topic check runs before a reply."
+    },
+    "guest_group_scope": {
+      "title": "Group mentions",
+      "description": "Allow listed visitors to mention you in selected groups (allowlist) or all groups except exclusions (all_except). Replies are visible to everyone in the group."
+    },
+    "guest_groups": {
+      "title": "Allowed groups",
+      "description": "Group IDs for allowlist mode. Empty disables group replies."
+    },
+    "guest_excluded_groups": {
+      "title": "Excluded groups",
+      "description": "Group IDs to skip in all_except mode. Empty includes every group."
+    },
+    "guest_topic_allow": {
+      "title": "Allowed topics",
+      "description": "Describe what visitors may ask about. Other topics are silently ignored."
+    },
+    "guest_topic_deny": {
+      "title": "Prohibited topics",
+      "description": "Describe topics to ignore, even when an allowed topic matches."
+    },
+    "guest_topic_overrides": {
+      "title": "Visitor topic rules",
+      "description": "One entry per sender ID. Blank fields inherit the global rule.",
+      "properties": {
+        "sender_id": {
+          "title": "Sender ID"
+        },
+        "allow": {
+          "title": "Allowed topics"
+        },
+        "deny": {
+          "title": "Prohibited topics"
+        }
+      }
+    },
     "guest_dm_reply_suffix": {
       "title": "Guest DM reply suffix",
       "description": "Use a separate AI disclosure for replies to private chat visitors. Up to 100 characters. Leave it blank or enter fewer than 4 characters after trimming to use the /agent reply suffix. Messages ending with this line cannot trigger the assistant or command hooks."

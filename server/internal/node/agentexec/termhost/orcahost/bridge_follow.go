@@ -248,8 +248,12 @@ func (b *Bridge) look(ctx context.Context, o *openChat, now time.Time) time.Dura
 	if o.closed = closed; orca == "" {
 		return followAsleep
 	}
+	asked := time.Now()
 	hd, err := b.c.Head(ctx, orca)
 	if err == nil {
+		if b.noteQueue(orca, hd, asked) { // a waiting message the chat shows from here on leaves its row's list with it
+			b.refreshNow()
+		}
 		var moved bool
 		if moved, err = b.bring(ctx, o, &chatJournal{c: b.c, orca: orca, epoch: hd.Epoch, live: hd.Live}); moved {
 			o.moved = now

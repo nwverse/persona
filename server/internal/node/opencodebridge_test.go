@@ -347,7 +347,7 @@ func TestOpencodeBridgeCommandExtractsAndPassesFlags(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(cmd.Dir, "opencode", "companion.mjs")); err != nil {
 		t.Fatalf("unpacked companion.mjs missing: %v", err)
 	}
-	for _, flag := range []string{"--socket", sock, "--bin", "/usr/local/bin/opencode", "--no-update", "--parent-stdin", "--instance", "builtin-opencode-1-1"} {
+	for _, flag := range []string{"--socket", sock, "--bin", "/usr/local/bin/opencode", "--personad-bin", ownProgram(), "--no-update", "--parent-stdin", "--instance", "builtin-opencode-1-1"} {
 		if !slices.Contains(cmd.Args, flag) {
 			t.Fatalf("cmd.Args %v missing %q", cmd.Args, flag)
 		}

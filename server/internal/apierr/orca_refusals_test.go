@@ -75,6 +75,8 @@ func TestOrcaPathRefusalsSpeakTheClientsLanguage(t *testing.T) {
 		{code: "unsupported", data: `{"reason":"engine_unsupported","engine":"orca"}`, key: "engine_unsupported", args: i18n.Args{"engine": "Orca"}},
 		{code: "unsupported", data: `{"reason":"engine_unsupported","engine":"botmux"}`, key: "engine_unsupported", args: i18n.Args{"engine": "botmux"}},
 		{code: "unsupported", data: `{"reason":"orca_unsupported"}`, key: "orca_unsupported"},
+		{code: "queue_changed", data: `{"delivered":"none","reason":"orca_queue_changed"}`, key: "orca_queue_changed"},
+		{code: "queue_taken", data: `{"delivered":"none","reason":"orca_queue_taken"}`, key: "orca_queue_taken"},
 	} {
 		var data json.RawMessage
 		if tc.data != "" {

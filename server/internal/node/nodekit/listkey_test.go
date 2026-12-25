@@ -211,6 +211,12 @@ func capsFmt(c *proto.SessionCapabilities) string {
 	if c.RewindCode != nil {
 		key += fmt.Sprintf(" rewind_code=%v", *c.RewindCode)
 	}
+	if c.QueueEdit != nil {
+		key += fmt.Sprintf(" queue_edit=%v", *c.QueueEdit)
+	}
+	if c.QueueSendNow != nil {
+		key += fmt.Sprintf(" queue_send_now=%v", *c.QueueSendNow)
+	}
 	if c.EditInPlace {
 		key += " edit_in_place=true"
 	}
@@ -304,6 +310,11 @@ func listKeyVariants() (proto.Session, map[string]proto.Session) {
 		"asking_parent":     func(s *proto.Session) { s.SetAskingParentSessionID("parent-public") },
 		"started_at":        func(s *proto.Session) { s.SetStartedAt(at.Add(-time.Hour)) },
 		"aliases":           func(s *proto.Session) { s.SetAliases([]string{"agy-w1-p1"}) }, // #14395
+
+		"caps_queue_edit": func(s *proto.Session) { s.Capabilities = &proto.SessionCapabilities{QueueEdit: proto.CanModes(false)} },
+		"caps_queue_send_now": func(s *proto.Session) {
+			s.Capabilities = &proto.SessionCapabilities{QueueSendNow: proto.CanModes(false)}
+		},
 
 		"session_id":              func(s *proto.Session) { s.SessionID = "s2" },
 		"status":                  func(s *proto.Session) { s.Status = proto.StatusDone },

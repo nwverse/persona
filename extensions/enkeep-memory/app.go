@@ -4489,6 +4489,28 @@ func buildServeGraphHotIndex(st *store.State) *store.GraphHotIndex {
 
 const readWithLedgersMaxWait = 250 * time.Millisecond
 
+func domainsContain(domains []store.LedgerDomain, want store.LedgerDomain) bool {
+	for _, d := range domains {
+		if d == want {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeDegradedProposalFallback strips slimmed proposal summaries when a
+// caller explicitly requested LedgerDomainProposals but ledger hydration failed,
+// so stripped proposals (Change == nil) are never fed to proposalDirection or
+// batchConfirmSections.
+func sanitizeDegradedProposalFallback(st *store.State, domains []store.LedgerDomain) *store.State {
+	if st == nil || !domainsContain(domains, store.LedgerDomainProposals) || !st.ProposalsSlimmed() {
+		return st
+	}
+	cp := *st
+	cp.Proposals = nil
+	return &cp
+}
+
 // readWithLedgersChecked acquires a read projection populated with domains, waiting briefly
 // for Store.mu so short lock contention never silently returns empty ledgers. When Store.mu
 // stays busy past the bounded deadline, it reports busy=true (and for read-only callers still
@@ -4508,12 +4530,12 @@ func (a *app) readWithLedgersChecked(domains ...store.LedgerDomain) (*store.Stat
 		st, done := a.read()
 		hydrated, err := store.LoadReadOnlyLedgers(a.c.St.Dir, st, domains...)
 		if err == nil && hydrated != nil {
-			return hydrated, done, true
+			return sanitizeDegradedProposalFallback(hydrated, domains), done, true
 		}
 		if err != nil {
 			a.logf("enkeep-memory: readWithLedgers(%v): disk fallback failed after lock timeout: %v", domains, err)
 		}
-		return st, done, true
+		return sanitizeDegradedProposalFallback(st, domains), done, true
 	}
 	rel, err := a.c.St.AcquireLedger(domains...)
 	if err != nil {
@@ -4521,14 +4543,14 @@ func (a *app) readWithLedgersChecked(domains ...store.LedgerDomain) (*store.Stat
 		st, done := a.read()
 		hydrated, rerr := store.LoadReadOnlyLedgers(a.c.St.Dir, st, domains...)
 		if rerr == nil && hydrated != nil {
-			return hydrated, done, true
+			return sanitizeDegradedProposalFallback(hydrated, domains), done, true
 		}
 		if rerr != nil {
 			a.logf("enkeep-memory: readWithLedgers(%v): acquire failed (%v) and disk fallback failed: %v", domains, err, rerr)
 		} else {
 			a.logf("enkeep-memory: readWithLedgers(%v): acquire failed: %v", domains, err)
 		}
-		return st, done, true
+		return sanitizeDegradedProposalFallback(st, domains), done, true
 	}
 	st := a.c.St.ReadProjection(time.Now())
 	rel()
@@ -4539,4 +4561,41 @@ func (a *app) readWithLedgersChecked(domains ...store.LedgerDomain) (*store.Stat
 func (a *app) readWithLedgers(domains ...store.LedgerDomain) (*store.State, func()) {
 	st, done, _ := a.readWithLedgersChecked(domains...)
 	return st, done
+}
+
+// readWithItems acquires a read projection populated with legacy v3 Items on
+// demand when lazy ledgers or the items sidecar omit Items from the published
+// serving snapshot. When items-v3.json exists, it reads the committed sidecar
+// directly via LoadReadOnlyItems without acquiring Store.mu or rewriting disk,
+// logging and returning any load error so callers render a load failure rather
+// than a misleading empty list.
+func (a *app) readWithItems() (*store.State, func(), error) {
+	if a.c == nil || a.c.St == nil || (!a.c.St.LazyLedgersActive() && !a.c.St.HasItemsSidecar()) {
+		st, done := a.read()
+		return st, done, nil
+	}
+	if a.c.St.HasItemsSidecar() {
+		st, done := a.read()
+		items, err := store.LoadReadOnlyItems(a.c.St.Dir)
+		if err != nil {
+			log.Printf("enkeep-memory: read-only items load failed: %v", err)
+			return st, done, err
+		}
+		cp := *st
+		cp.Items = items
+		return &cp, done, nil
+	}
+	deadline := time.Now().Add(readWithLedgersMaxWait)
+	locked := a.c.St.TryLock()
+	for !locked && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+		locked = a.c.St.TryLock()
+	}
+	if !locked {
+		st, done := a.read()
+		return st, done, nil
+	}
+	st := a.c.St.ReadProjection(time.Now())
+	a.c.St.Unlock()
+	return st, func() {}, nil
 }

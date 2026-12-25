@@ -242,8 +242,9 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 	homes := &BotHomes{keep: map[string]bool{}}
 	meta := &botChatMeta{names: map[string]string{}, titles: map[string]string{}, botIDs: map[string]proto.OrcaRef{},
 		homes: map[string]bool{}}
-	live := map[string]bool{} // the questions waiting now, and whether a chat Persona lists can hold their card
-	read := map[string]bool{} // the bots whose items were read
+	live := map[string]bool{}    // the questions waiting now, and whether a chat Persona lists can hold their card
+	waiting := map[string]bool{} // the items waiting on the owner, by the question they ask
+	read := map[string]bool{}    // the bots whose items were read
 	for i := range bots {
 		bot := &bots[i]
 		if open, chatTitles, err := b.c.BotChatTitles(ctx, bot); err == nil {
@@ -294,9 +295,13 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 		}
 		read[string(bot.BotID)] = true
 		for _, it := range items.Items {
+			if it.Status == proto.OrcaItemNeedsYou && it.Question == nil {
+				waiting[string(it.ItemID)] = true
+			}
 			if it.Status != proto.OrcaItemNeedsYou || it.Question == nil || it.Question.EventID == "" {
 				continue
 			}
+			waiting[orcaItemKey(it)] = true
 			persona := personaOf[string(it.ChatSessionID)]
 			if home := personaOf[string(bot.HomeSessionID)]; home != "" && (persona == "" || closed[persona]) {
 				persona = home // raised in a chat Persona does not list, or lists closed: the bot's open Home Chat
@@ -320,6 +325,7 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 	b.bots.setMeta(meta)
 	b.publishBotHomes(homes)
 	b.settleItemCards(live, read)
+	b.tellItems(bots, waiting)
 }
 
 // noteBotsFailure logs a failed read once until one works again.

@@ -69,6 +69,43 @@ func TestJournalLeavesOutAMessageOrcaHolds(t *testing.T) {
 	}
 }
 
+// A message that waited goes back to the queue when it is stopped before the agent has it, and has a row of its own once it
+// goes again. The one it left behind is on no page.
+func TestJournalLeavesOutAMessageThatWaitsAgain(t *testing.T) {
+	c, _, q := queueClient(t, orcart.SteerQueue)
+	is := func(what string, held, waits bool, rows int) {
+		t.Helper()
+		page, err := c.Journal(t.Context(), chat, "tail", nil, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hd, err := c.Head(t.Context(), chat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Items) != rows || hd.Held["a"] != held || (len(hd.Queue) == 1) != waits {
+			t.Fatalf("%s: %d rows, held %v, waiting %v", what, len(page.Items), hd.Held, hd.Queue)
+		}
+	}
+	send := func() {
+		t.Helper()
+		if err := c.SendQueued(t.Context(), queueWrite(""), "a"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	q.Run()
+	q.Type("a", "Move the port")
+	is("it waits", false, true, 0)
+	send()
+	is("Orca holds it until the turn ends", true, false, 0)
+	if err := c.CancelSession(t.Context(), queueWrite("")); err != nil {
+		t.Fatal(err)
+	}
+	is("stopped, it waits again", false, true, 0)
+	send()
+	is("the agent has it", false, false, 1)
+}
+
 // What a newer Orca says of its messages in another shape says nothing: the rows are read all the same.
 func TestJournalReadsPastUnknownSubmissions(t *testing.T) {
 	f := orcarttest.New(t)

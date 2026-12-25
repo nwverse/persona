@@ -17,11 +17,6 @@ import (
 // to the external runtime driver.
 const traexAgent = string(proto.DriverFamilyTraex)
 
-// traexHistoryStamp keeps the projection marker cache; the implementation lives in agentexec/codex/traex.
-func traexHistoryStamp(db, thread, stamp string) string {
-	return traex.HistoryStamp(db, thread, stamp, querySQLite)
-}
-
 // TRAE CLI 0.215 stores new conversations in state_<n>.sqlite and thread_history_<n>.sqlite, without a rollout.
 // Reuse the paginated Codex reader: both CLIs store the same ThreadItems. Writer locks still identify the exact
 // process and conversation. Subagent histories never become independent terminal conversations.
@@ -41,17 +36,13 @@ func (n *Node) traexThreadIn(id string, pass *codexListPass) (codexAppThread, bo
 		return codexAppThread{}, false
 	}
 	t.includeRunning = true
-	return t, traexConversation(t)
-}
-
-func traexConversation(t codexAppThread) bool {
-	return traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source})
+	return t, traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source})
 }
 
 func (n *Node) traexThread(id string) (codexAppThread, bool) {
 	t, ok := n.traexThreads()[id]
 	t.includeRunning = true
-	return t, ok && traexConversation(t)
+	return t, ok && traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source})
 }
 
 // traexRefreshHistory updates the projected transcript for a live or recently stopped paginated TRAE
@@ -72,7 +63,7 @@ func (n *Node) traexSessions(seen map[string]bool) []proto.Session {
 func (n *Node) traexSessionsIn(seen map[string]bool, pass *codexListPass) []proto.Session {
 	var out []proto.Session
 	for id, t := range n.traexThreads() {
-		if seen[id] || !traexConversation(t) {
+		if seen[id] || !traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source}) {
 			continue
 		}
 		s := proto.Session{SessionID: id, Agent: traexAgent, Title: t.Title, Cwd: t.Cwd, Model: t.Model, Effort: t.Effort,
@@ -107,7 +98,7 @@ func (n *Node) traexHistory(q historywire.Query, ownedOnly bool) []sessionhistor
 	keep := n.keptSessions()
 	var out []sessionhistory.Item[historywire.Row]
 	for id, t := range threads {
-		if !traexConversation(t) {
+		if !traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source}) {
 			continue // subagent histories never become independent terminal conversations
 		}
 		updated := t.updated()

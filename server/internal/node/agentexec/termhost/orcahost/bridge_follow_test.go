@@ -202,6 +202,25 @@ func TestAMessageShowsOnceWhileOrcaMovesIt(t *testing.T) {
 	step("the agent fails to start", c.j.Reject, "m2", "7#0")
 }
 
+// A message that waited in the chat's queue stays in its row's list while Orca holds it. The look that sends it to the apps
+// takes it off the list, and has the row read at once.
+func TestAWaitingMessageGoesFromTheListIntoTheChat(t *testing.T) {
+	c := watchedChat(t)
+	c.j.Write("a1", said("assistant", "What next?"))
+	c.opens(orcaWatchParams{})
+	q := &orcaQueue{journal: true, rows: []orcaQueued{{id: "m1", text: "Move the port"}}}
+	c.b.queues[pagedID] = q
+	c.j.Submit("m1", said("user", "Move the port"))
+	if pushes, _ := c.look(); len(idsOf(pushes...)) != 0 || len(q.rows) != 1 || !q.rows[0].taken || len(c.b.wake) != 0 {
+		t.Fatalf("while Orca holds it: pushed %v, listed %+v, the row asked for %d times", idsOf(pushes...), q.rows, len(c.b.wake))
+	}
+	c.j.HandOver("m1")
+	if pushes, _ := c.look(); len(idsOf(pushes...)) != 1 || len(q.rows) != 0 || len(c.b.wake) != 1 {
+		t.Fatalf("the agent has it: pushed %v, listed %+v, the row asked for %d times", idsOf(pushes...), q.rows, len(c.b.wake))
+	}
+	c.showsAsOpenedNow("the message went in")
+}
+
 // A push after a rewind or a cleared context names the new history and holds nothing: every app reads the chat anew then.
 // What happens next goes on from there.
 func TestARewoundChatIsReadAnew(t *testing.T) {

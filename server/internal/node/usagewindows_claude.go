@@ -1,12 +1,8 @@
 package node
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,25 +45,10 @@ import (
 // in succeed, and a round costs one process per directory. A fresh status-line file (`usage/claude*.json`) still wins
 // over a CLI reading for the same account.
 
-const (
-	claudeUsagePollParallel = 4
-	claudeUsagePollTimeout  = 45 * time.Second // each CLI invocation, covering slow login shells and launcher wrappers
-	claudeUsageExitGrace    = 5 * time.Second  // for the control probe's claude to exit on end of input (about 0.5 s)
-	claudeUsageMinInterval  = 5 * time.Minute  // minimum interval between probes for one config dir
-	claudeUsagePrefix       = "claude-cli:"
-	claudeUsageBeginMarker  = usagequota.ClaudeUsageBeginMarker
-	claudeUsageEndMarker    = usagequota.ClaudeUsageEndMarker
-)
+const claudeUsagePollParallel = 4
 
-var (
-	// claudeUsageCommand builds the subprocess that runs the built-in `claude` launcher for one probe; swapped in tests.
-	claudeUsageCommand = defaultClaudeUsageCommand
-
-	// claudeUsageNow provides the current time; swapped in tests.
-	claudeUsageNow = time.Now
-
-	errClaudeControlUnsupported = errors.New("claude control get_usage unsupported")
-)
+// claudeUsageCommand builds the subprocess that runs the built-in `claude` launcher for one probe; swapped in tests.
+var claudeUsageCommand = defaultClaudeUsageCommand
 
 type claudeUsageProbe struct {
 	at              time.Time
@@ -100,8 +81,8 @@ func (n *Node) collectClaudeCLIUsage(ctx context.Context, dirs []string, prevPro
 	if len(dirs) == 0 || ctx.Err() != nil {
 		return nil
 	}
-	now := claudeUsageNow().UTC()
-	singleDirStatusFresh := len(dirs) == 1 && hasFreshClaudeStatusFile(found, now)
+	now := n.usageNow().UTC()
+	singleDirStatusFresh := len(dirs) == 1 && usagequota.HasFreshClaudeStatusFile(found, now)
 
 	type target struct {
 		dir             string
@@ -113,7 +94,7 @@ func (n *Node) collectClaudeCLIUsage(ctx context.Context, dirs []string, prevPro
 		real := realPath(dir)
 		prev, seen := prevProbes[real]
 		active := seen && n.claudeDirActiveSince(dir, real, prev.at)
-		if !shouldProbeClaudeDir(now, prev, seen, active, singleDirStatusFresh) {
+		if !usagequota.ShouldProbeClaudeDir(now, prev.at, prev.hasWindows, prev.nextReset, seen, active, singleDirStatusFresh) {
 			continue
 		}
 		targets = append(targets, target{dir: dir, real: real, noPrintFallback: prev.noPrintFallback})
@@ -143,33 +124,33 @@ func (n *Node) collectClaudeCLIUsage(ctx context.Context, dirs []string, prevPro
 			if t.real != defaultUserDir || inheritedIsDefault {
 				configDir = t.dir
 			}
-			env := claudeUsageEnv(configDir)
+			env := usagequota.ClaudeUsageEnv(desktopSeedEnv(os.Environ()), configDir)
 			// The directory's own settings, not the env's: a default ~/.claude probed with CLAUDE_CONFIG_DIR unset is
 			// still read from its own settings.json.
 			settings := claudeUsageSettings(t.dir, n.home)
-			acct, ok, modelTurn := readClaudeCLIUsage(ctx, configDir, env, settings, !t.noPrintFallback)
+			acct, ok, modelTurn := orchestrator.ReadClaudeCLIUsage(n.claudeUsageDeps(), ctx, configDir, env, settings, !t.noPrintFallback)
 			if ctx.Err() != nil {
 				return nil // canceled by disable/shutdown; do not record a probe timestamp
 			}
 			// When it finished: the probe's own claude writes in the directory (its sessions/<pid>.json, removed again as
 			// it exits), and taken as activity since a start time that made every directory look active at the next
-			// round, so each was probed every claudeUsageMinInterval for good (#19447).
-			finishedAt := claudeUsageNow().UTC()
+			// round, so each was probed every usagequota.ClaudeMinInterval for good (#19447).
+			finishedAt := n.usageNow().UTC()
 			res := probeResult{
 				real: t.real,
 				ran:  true,
 				probe: claudeUsageProbe{
 					at:              finishedAt,
 					hasWindows:      ok && len(acct.Windows) > 0,
-					nextReset:       earliestWindowReset(acct.Windows),
+					nextReset:       usagequota.EarliestReset(acct.Windows),
 					noPrintFallback: t.noPrintFallback || modelTurn,
 				},
 			}
 			if ok && len(acct.Windows) > 0 {
-				local := readClaudeLocalPlan(claudeGlobalConfigPath(n.home, configDir))
-				applyClaudeLocalPlan(&acct, local)
-				source := claudeUsagePrefix + codexUsageKey(t.real)
-				res.account = proto.UsageNodeAccount{UsageAccount: acct, AccountKey: local.accountKey, SourceKey: source}
+				local := orchestrator.ReadClaudeLocalPlan(usagequota.ClaudeGlobalConfigPath(n.home, configDir))
+				usagequota.ApplyClaudeLocalPlan(&acct, local.Plan(), local.FromDisplayName(), local.AccountKey())
+				source := usagequota.ClaudeUsagePrefix + usagequota.HashKey(t.real)
+				res.account = proto.UsageNodeAccount{UsageAccount: acct, AccountKey: local.AccountKey(), SourceKey: source}
 			}
 			results[i] = res
 			return nil
@@ -188,18 +169,6 @@ func (n *Node) collectClaudeCLIUsage(ctx context.Context, dirs []string, prevPro
 		}
 	}
 	return updates
-}
-
-func shouldProbeClaudeDir(now time.Time, prev claudeUsageProbe, seen, active, singleDirStatusFresh bool) bool {
-	return usagequota.ShouldProbeClaudeDir(now, prev.at, prev.hasWindows, prev.nextReset, seen, active, singleDirStatusFresh)
-}
-
-func hasFreshClaudeStatusFile(found map[string]proto.UsageNodeAccount, now time.Time) bool {
-	return usagequota.HasFreshClaudeStatusFile(found, now)
-}
-
-func earliestWindowReset(wins []proto.UsageWindow) time.Time {
-	return usagequota.EarliestReset(wins)
 }
 
 var claudeActiveRealPath = realPath
@@ -246,17 +215,6 @@ func (n *Node) claudeDirActiveSince(dir, real string, since time.Time) bool {
 	return false
 }
 
-// claudeUsageEnv builds the subprocess environment for probing configDir ("" means the default ~/.claude directory).
-//
-// On macOS, Claude Code derives the Keychain service name from CLAUDE_CONFIG_DIR whenever that variable is set, so
-// explicitly setting CLAUDE_CONFIG_DIR=~/.claude misses the default Keychain login. Keep CLAUDE_CONFIG_DIR unset for
-// the default ~/.claude directory unless the node's own inherited CLAUDE_CONFIG_DIR points at that same directory.
-//
-// The pure filter lives in usagequota.ClaudeUsageEnv; the root supplies the desktop-seeded inherited environment.
-func claudeUsageEnv(configDir string) []string {
-	return usagequota.ClaudeUsageEnv(desktopSeedEnv(os.Environ()), configDir)
-}
-
 // claudeUsageSettings is the --settings JSON the probe's claude gets for the config directory dir: hooks off, since a
 // background poll runs none, plus the sign-in vocabulary of that directory's own settings.json (guestSettingsKeys: its
 // env, login keys and model, env merged by name). `--setting-sources ""` keeps the rest of that file out and always
@@ -278,24 +236,17 @@ func claudeUsageSettings(dir, home string) []byte {
 	return b
 }
 
-// claudeUsageShellScript builds the interactive login-shell command that runs the built-in `claude` launcher (matching
-// shell functions, aliases, and PATH wrappers) with explicit CLAUDE_CONFIG_DIR handling and output framing markers.
-// The pure builder lives in usagequota.ClaudeUsageShellScript; scriptPath is the root platform-aware quoting port.
-func claudeUsageShellScript(configDir string, withEndMarker bool) string {
-	return usagequota.ClaudeUsageShellScript(configDir, withEndMarker, scriptPath)
-}
-
 func defaultClaudeUsageCommand(ctx context.Context, configDir string, env []string, args []string, withEndMarker bool) (*exec.Cmd, error) {
 	shell, err := interactiveShell()
 	if err != nil {
 		return nil, err
 	}
-	script := claudeUsageShellScript(configDir, withEndMarker)
+	script := usagequota.ClaudeUsageShellScript(configDir, withEndMarker, scriptPath)
 	cmd := exec.CommandContext(ctx, shell, append([]string{"-ic", script, "persona"}, args...)...)
 	if runtime.GOOS == "windows" {
 		command := commandInProfile("& 'claude'", configDir, powerShellQuote) + localShellArgs(args)
 		if withEndMarker {
-			command += "; $personaUsageExit = $LASTEXITCODE; [Console]::Out.WriteLine(" + powerShellQuote("\n"+claudeUsageEndMarker+"\n") + "); $global:LASTEXITCODE = $personaUsageExit"
+			command += "; $personaUsageExit = $LASTEXITCODE; [Console]::Out.WriteLine(" + powerShellQuote("\n"+usagequota.ClaudeUsageEndMarker+"\n") + "); $global:LASTEXITCODE = $personaUsageExit"
 		}
 		cmd = loginShell(ctx, command)
 	}
@@ -303,12 +254,11 @@ func defaultClaudeUsageCommand(ctx context.Context, configDir string, env []stri
 	return cmd, nil
 }
 
-// claudeUsageDeps binds the orchestrator driver's narrow host ports to the root
-// seams. The closures dereference the package vars on every call so tests that
-// swap claudeUsageCommand/claudeUsageNow keep working.
-func claudeUsageDeps() orchestrator.ClaudeUsageDeps {
+// claudeUsageDeps binds the orchestrator driver's narrow host ports to the node
+// clock and process seams.
+func (n *Node) claudeUsageDeps() orchestrator.ClaudeUsageDeps {
 	return orchestrator.NewClaudeUsageDeps(
-		func() time.Time { return claudeUsageNow() },
+		n.usageNow,
 		func(ctx context.Context, configDir string, env []string, args []string, withEndMarker bool) (*exec.Cmd, error) {
 			return claudeUsageCommand(ctx, configDir, env, args, withEndMarker)
 		},
@@ -316,61 +266,6 @@ func claudeUsageDeps() orchestrator.ClaudeUsageDeps {
 		killGroupOnCancel,
 		msysCmdLine,
 	)
-}
-
-// readClaudeCLIUsage reads Claude Code's subscription windows from the structured stream-json `get_usage` control
-// request, falling back to `claude -p /usage --output-format json --verbose` when the CLI rejects `get_usage` as
-// unsupported or reports `rate_limits_available: true` with no windows (for example `rate_limits: null` in a fresh
-// process). Each subprocess step gets its own claudeUsagePollTimeout derived from ctx so slow wrappers can complete
-// both steps while disable/shutdown cancels immediately. settings is claudeUsageSettings of that directory.
-//
-// The process state machine lives in orchestrator.ReadClaudeCLIUsage behind the root-bound ports.
-func readClaudeCLIUsage(ctx context.Context, configDir string, env []string, settings []byte, allowPrintFallback bool) (proto.UsageAccount, bool, bool) {
-	return orchestrator.ReadClaudeCLIUsage(claudeUsageDeps(), ctx, configDir, env, settings, allowPrintFallback)
-}
-
-func readClaudeControlUsage(ctx context.Context, configDir string, env []string, settings []byte) (proto.UsageAccount, bool, error) {
-	return orchestrator.ReadClaudeControlUsage(claudeUsageDeps(), ctx, configDir, env, settings)
-}
-
-// sendClaudeControl is the retained root signature over the typed pure protocol
-// core. It keeps the historical root sentinel wrapping for any root caller.
-func sendClaudeControl(in io.Writer, reader *bufio.Reader, reqID string, req map[string]any) (json.RawMessage, error) {
-	subtype, _ := req["subtype"].(string)
-	skipBehaviors, _ := req["skip_behaviors"].(bool)
-	typed := usagequota.NewClaudeControlRequest(subtype, skipBehaviors)
-	raw, err := usagequota.SendClaudeControl(in, reader, reqID, typed)
-	if err != nil {
-		var unsupported *usagequota.ClaudeControlUnsupportedError
-		if errors.As(err, &unsupported) {
-			return nil, fmt.Errorf("%w: %s", errClaudeControlUnsupported, unsupported.Message())
-		}
-		return nil, err
-	}
-	return raw, nil
-}
-
-func parseClaudeGetUsage(data []byte, fallbackPlan string, now time.Time) (acct proto.UsageAccount, available, ok bool) {
-	return usagequota.ParseClaudeGetUsage(data, fallbackPlan, now)
-}
-
-// The .claude.json stat-sensitive read cache and size gate live in
-// node/agentexec/usagequota/orchestrator/claude_plan_file.go (W10-1b6, #33387).
-// This root record keeps the historical white-box fields for node call sites;
-// readClaudeLocalPlan maps the orchestrator record onto it.
-
-// claudeLocalPlan is the non-secret subscription tier and hashed account key read from Claude Code's local global
-// config (.claude.json).
-type claudeLocalPlan struct {
-	plan            string
-	fromDisplayName bool
-	accountKey      string
-}
-
-// claudeGlobalConfigPath returns the path to Claude Code's non-secret global config (.claude.json) for configDir
-// ("" means the default ~/.claude profile, whose global config lives at ~/.claude.json).
-func claudeGlobalConfigPath(home, configDir string) string {
-	return usagequota.ClaudeGlobalConfigPath(home, configDir)
 }
 
 // claudeConfigPathForDir resolves the .claude.json path for a discovered Claude config directory dir when enriching
@@ -389,10 +284,10 @@ func (n *Node) claudeConfigPathForDir(dir string) string {
 	}
 	defaultUserDir := realPath(filepath.Join(n.home, ".claude"))
 	if realPath(dir) != defaultUserDir {
-		return claudeGlobalConfigPath(n.home, dir)
+		return usagequota.ClaudeGlobalConfigPath(n.home, dir)
 	}
-	defaultFile := claudeGlobalConfigPath(n.home, "")
-	explicitFile := claudeGlobalConfigPath(n.home, dir)
+	defaultFile := usagequota.ClaudeGlobalConfigPath(n.home, "")
+	explicitFile := usagequota.ClaudeGlobalConfigPath(n.home, dir)
 	if n.explicitPlainClaudeDefaultDir(defaultUserDir) {
 		return explicitFile
 	}
@@ -483,52 +378,4 @@ func (n *Node) hasExplicitClaudeDefaultProfile(defaultUserDir string) bool {
 	}
 	n.managed.mu.Unlock()
 	return false
-}
-
-// readClaudeLocalPlan reads non-secret subscription tier and opaque account UUID metadata from Claude Code's local
-// .claude.json oauthAccount block without reading any credentials, tokens, or emails. The raw account UUID is hashed
-// immediately into an opaque SHA-256 AccountKey. Missing, unreadable, oversized, or malformed files degrade silently.
-// The stat-sensitive cache and size gate live in the orchestrator leaf; the root keeps the swappable cap and the
-// white-box record shape.
-func readClaudeLocalPlan(path string) claudeLocalPlan {
-	got := orchestrator.ReadClaudeLocalPlan(path)
-	return claudeLocalPlan{plan: got.Plan(), fromDisplayName: got.FromDisplayName(), accountKey: got.AccountKey()}
-}
-
-// parseClaudeLocalPlan extracts the non-secret subscription tier and opaque hashed account key from .claude.json bytes.
-func parseClaudeLocalPlan(data []byte) claudeLocalPlan {
-	p := usagequota.ParseClaudeLocalPlan(data)
-	return claudeLocalPlan{plan: p.Plan, fromDisplayName: p.FromDisplayName, accountKey: p.AccountKey}
-}
-
-// applyClaudeLocalPlan fills or refines a Claude UsageAccount's Plan and Name from non-secret local config metadata.
-// An explicit planDisplayName (e.g. "Ultra") or a more specific tier within the same family (e.g. "max 20x" over "max")
-// updates the account's plan and display name, without downgrading an already more specific same-family tier.
-func applyClaudeLocalPlan(acct *proto.UsageAccount, local claudeLocalPlan) {
-	usagequota.ApplyClaudeLocalPlan(acct, local.plan, local.fromDisplayName, local.accountKey)
-}
-
-func normalizeClaudePlan(raw string) string {
-	return usagequota.NormalizeClaudePlan(raw)
-}
-
-func claudeAccountName(plan string) string {
-	return usagequota.ClaudeAccountName(plan)
-}
-
-func readClaudePrintUsage(ctx context.Context, configDir string, env []string, settings []byte) (proto.UsageAccount, bool, bool) {
-	return orchestrator.ReadClaudePrintUsage(claudeUsageDeps(), ctx, configDir, env, settings)
-}
-
-// extractClaudeUsageOutput strips interactive login-shell rc banners and exit lines outside our framing markers.
-func extractClaudeUsageOutput(data []byte) []byte {
-	return usagequota.ExtractClaudeUsageOutput(data)
-}
-
-// parseClaudePrintUsage reads the output of `claude -p /usage --output-format json --verbose`: structured
-// `usage_report.rate_limits` first, then the `result` text, and finally plain stdout if not JSON.
-// If the output indicates a billed model turn ran (an assistant `message` or nonzero API cost/duration), it rejects
-// the response and reports modelTurn=true so the caller stops using the `-p /usage` fallback for that directory.
-func parseClaudePrintUsage(data []byte, now time.Time) (acct proto.UsageAccount, ok bool, modelTurn bool) {
-	return usagequota.ParseClaudePrintUsage(data, now)
 }
