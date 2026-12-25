@@ -109,7 +109,15 @@ func (n *Node) launcherModelEnvironment(p Probe, cwd string) (map[string]string,
 }
 
 func configuredClaudeModelDefault(settings map[string]any, inherited map[string]string, args []string, models []proto.AgentModel) ([]proto.AgentModel, int) {
-	return modelswitch.ConfiguredClaudeModelDefault(modelswitch.ClaudeDefaultSettingsFromMap(settings), inherited, args, models)
+	raw, err := json.Marshal(settings)
+	if err != nil {
+		return models, -1
+	}
+	parsed, err := modelswitch.ParseClaudeDefaultSettingsJSON(raw)
+	if err != nil {
+		return models, -1
+	}
+	return modelswitch.ConfiguredClaudeModelDefault(parsed, inherited, args, models)
 }
 
 // claudeSettingsModel finds a default declared by an explicit settings file, including env-only profiles.
