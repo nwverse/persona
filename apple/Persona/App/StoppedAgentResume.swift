@@ -70,6 +70,30 @@ extension AppModel {
         return canAutoResumeStoppedAgent(session, readOnly: readOnly)
     }
 
+    /// Whether `session` is a stopped Claude Code terminal session eligible to persist mode, model, or effort
+    /// changes for its next start (#28681). Short-circuits on live/ineligible rows so live chats never observe
+    /// machine heartbeats (P5).
+    func canEditStoppedClaudeModes(_ session: Session, readOnly: Bool = false) -> Bool {
+        guard session.stoppedClaudeModes, !readOnly else { return false }
+        guard offlineManager(of: session) == nil else { return false }
+        let computer = machine(session.machineRef)
+        if let computer, offlineManager(of: computer, group: session.group) != nil { return false }
+        return session.canEditStoppedModes(on: computer, managerOffline: false, readOnly: readOnly)
+    }
+
+    func canEditStoppedClaudeModes(_ key: SessionKey, readOnly: Bool = false) -> Bool {
+        guard let session = latest(key) else { return false }
+        return canEditStoppedClaudeModes(session, readOnly: readOnly)
+    }
+
+    func canEditStoppedClaudePermissionOrEffort(_ session: Session, readOnly: Bool = false) -> Bool {
+        session.canEditStoppedClaudeModes && canEditStoppedClaudeModes(session, readOnly: readOnly)
+    }
+
+    func canEditStoppedClaudeModel(_ session: Session, readOnly: Bool = false) -> Bool {
+        session.canEditStoppedClaudeModel && canEditStoppedClaudeModes(session, readOnly: readOnly)
+    }
+
     /// True while a stopped Agent is being resumed in the background before delivering a chat message.
     /// Short-circuits on live rows so ordinary chats never subscribe to `resumingStoppedAgents` (P5).
     func isResumingStoppedAgent(_ key: SessionKey) -> Bool {
@@ -298,7 +322,7 @@ extension AppModel {
         }
     }
 
-    private func stoppedAutoResumeRefusalReason(for session: Session) -> String {
+    func stoppedAutoResumeRefusalReason(for session: Session) -> String {
         if let manager = offlineManager(of: session) {
             return ManagerOfflineNote.text(manager)
         }
