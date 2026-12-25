@@ -8,11 +8,14 @@ import Foundation
 ///
 /// Only for pages that draw a line break as one (`markdownSoftBreakMode(.lineBreak)`): the others draw it as a space, and
 /// would break the line. The last step before the text is parsed: what is copied or searched is the text itself.
+///
+/// Where a line may be code or a block of tags, or cannot be told, it stays as it is, and so does a text with CRs.
 public nonisolated enum LineStartSpaces {
     public static func apply(_ markdown: String) -> String {
         guard !markdown.utf8.contains(13) else { return markdown }
-        let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false)
-        guard markdown.utf8.contains(UInt8(ascii: "<")) || lines.indices.dropFirst().contains(where: {
+        let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false), tagged = markdown.utf8.contains(UInt8(ascii: "<"))
+        guard !tagged || verbatim.firstMatch(in: markdown, range: NSRange(location: 0, length: markdown.utf16.count)) == nil else { return markdown }
+        guard tagged || lines.indices.dropFirst().contains(where: {
             !words(lines[$0 - 1]).isEmpty && startsFormatted(words(lines[$0]))
         }) else { return markdown }
         let prose = SingleTildeEscape.prose(lines)
@@ -30,33 +33,37 @@ public nonisolated enum LineStartSpaces {
 
     /// Lines of words with none between them that is not.
     private static func mend(_ lines: inout [Substring], _ block: Range<Int>) {
-        // Four spaces in, in a list or a quote, may be code in it, whose lines stay as they are.
-        let head = lines[block.lowerBound], start = words(head)
-        let indents = head[..<start.startIndex].split(separator: ">", omittingEmptySubsequences: false).map(SingleTildeEscape.leadingIndent)
-        guard indents.allSatisfy({ $0 < (indents.count > 1 ? 5 : 4) }) || indents.count == 1 && SingleTildeEscape.listContent(String(start)) != nil else { return }
+        // Six spaces in, in a list, may be code in it; four or five go on with an item (outside a list, `prose` has taken them for code).
+        let head = lines[block.lowerBound], indent = SingleTildeEscape.leadingIndent(head)
+        let quoted = head[..<words(head).startIndex].split(separator: ">", omittingEmptySubsequences: false).dropFirst()
+        guard indent < 6, quoted.allSatisfy({ SingleTildeEscape.leadingIndent($0) < 5 }) else { return }
         let text = lines[block].joined(separator: "\n")
         guard !text.contains("\\`"), codeItem.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) == nil else { return }
         let code = text.contains("`") ? PathMarkdown.codeSpans(Array(text.utf16)).map(\.whole) : []
-        var at = 0, span = 0 // where the line starts in `text`, and the code from there on
+        var at = 0, span = 0, inList = indent >= 4 // where the line starts in `text`, and the code from there on
         /// Asked from the start on.
         func inCode(_ at: Int) -> Bool {
             while span < code.count, NSMaxRange(code[span]) <= at { span += 1 }
             return span < code.count && NSLocationInRange(at, code[span])
         }
         for i in block {
-            let line = lines[i], end = at + line.utf16.count
+            let line = lines[i], end = at + line.utf16.count, deep = SingleTildeEscape.leadingIndent(line) >= 4
+            defer { at = end + 1 }
             if isTags(words(line)) { return } // a block of them is drawn as written
+            if !deep { inList = SingleTildeEscape.listContent(String(words(line))) != nil || inList && !words(line).hasPrefix("#") }
+            if deep, !inList { continue } // code under a heading, a rule or a table
             if line.utf8.contains(UInt8(ascii: "<")) { lines[i] = spaced(line) { inCode(at + $0) } }
             if i + 1 < block.upperBound, startsFormatted(words(lines[i + 1])), !line.hasSuffix("  "),
                line.utf8.reversed().prefix(while: { $0 == UInt8(ascii: "\\") }).count.isMultiple(of: 2), !inCode(end) {
                 lines[i] += "  "
             }
-            at = end + 1
         }
     }
 
-    /// An item whose words are code: five spaces or a tab behind its mark.
-    private static let codeItem = try! NSRegularExpression(pattern: #"^[ \t>]*(?:[-+*]|[0-9]{1,9}[.)])(?: {5}| *\t)"#, options: .anchorsMatchLines)
+    /// Tags whose blocks go on past blank lines, up to their end.
+    private static let verbatim = try! NSRegularExpression(pattern: #"^[ \t>]*<(?:pre|script|style|textarea|!--)"#, options: [.anchorsMatchLines, .caseInsensitive])
+    /// An item whose words are code: more than four spaces behind its mark.
+    private static let codeItem = try! NSRegularExpression(pattern: #"^[ \t>]*(?:[-+*]|[0-9]{1,9}[.)])(?: {5}| *\t[ \t])"#, options: .anchorsMatchLines)
     /// Marks before a sign or a space may be the end of what they opened before the tag.
     private static let breakTag = try! NSRegularExpression(pattern: #"(?<!\\)<br[ \t]*/?>(?=[*_~]+[\p{L}\p{N}]|`|!?\[|<https?:)"#, options: .caseInsensitive)
 
@@ -68,8 +75,11 @@ public nonisolated enum LineStartSpaces {
         return Substring(out as String)
     }
 
+    /// Whether a line starts a block of tags: with one that is no break or address, or is a break alone.
     private static func isTags(_ words: Substring) -> Bool {
-        words.first == "<" && !["<http", "<br", "<mailto"].contains { words.prefix($0.count).lowercased() == $0 }
+        guard words.utf8.first == UInt8(ascii: "<") else { return false }
+        guard words.prefix(3).lowercased() == "<br" else { return !["<http", "<mailto"].contains { words.prefix($0.count).lowercased() == $0 } }
+        return words.firstIndex(of: ">").map { words[$0...].dropFirst().allSatisfy(\.isWhitespace) } ?? false
     }
 
     /// A line past its indent and quote marks.
@@ -89,5 +99,8 @@ public nonisolated enum LineStartSpaces {
         return words.utf8.prefix { $0 != UInt8(ascii: " ") }.contains(UInt8(ascii: "@")) || ["www.", "http"].contains { words.prefix(4).lowercased() == $0 }
     }
 
-    private static let pictures = try! NSRegularExpression(pattern: #"^(?:\s++|\[(?=!\[)|(?:!\[[^\]]*+)?\]\([^)]*+\)|<[^>]*+>)*+$"#)
+    private static let pictures: NSRegularExpression = {
+        let address = #"\((?:[^()\\]|\\.|\([^()]*+\))*+\)"#, words = #"!\[(?:[^\[\]\\]|\\.|\[[^\[\]]*+\])*+\]"#
+        return try! NSRegularExpression(pattern: #"^(?:\s++|\[(?=!\[)|\#(words)\#(address)|\]\#(address)|<[^>]*+>)*+$"#)
+    }()
 }

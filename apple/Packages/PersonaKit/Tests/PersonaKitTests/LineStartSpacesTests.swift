@@ -15,10 +15,12 @@ struct LineStartSpacesTests {
         ("- one\n  **Check** landscape\n- two", "- one  \n  **Check** landscape\n- two"),
         ("1. one\n\n   more\n   `make` runs", "1. one\n\n   more  \n   `make` runs"),
         ("- one\n\n    - two\n      **Check** landscape", "- one\n\n    - two  \n      **Check** landscape"),
+        ("1. **Step**\n\n    more\n    **Check** landscape", "1. **Step**\n\n    more  \n    **Check** landscape"),
         ("> one\n> **Check** landscape\n**and** more", "> one  \n> **Check** landscape  \n**and** more"),
         // A tag's break, a table cell's only one.
         ("| a | b |\n|-|-|\n| one<br>**Check** landscape | `x`<br/>`y` z |", "| a | b |\n|-|-|\n| one<br> **Check** landscape | `x`<br/> `y` z |"),
         ("one<BR />[a](b) c", "one<BR /> [a](b) c"),
+        ("**Name:** Ada<br>\n**Age:** 36", "**Name:** Ada<br>  \n**Age:** 36"),
         ("ends in \\\\\n**Check** landscape", "ends in \\\\  \n**Check** landscape"),
     ])
     func keepsTheSpaceBehindWhatStartsALine(_ text: String, _ drawn: String) {
@@ -34,7 +36,8 @@ struct LineStartSpacesTests {
         // Marks that end what they opened before the tag, and a tag that is none.
         "**one<br>** two", "**one<br>**, two", "one\\<br>**two** three",
         // Pictures alone, side by side; formulas and tags in blocks.
-        "![a](b)\n![c](d)\n[![e](f)](g)", "$$\na\n[b]\n$$", "<div>\none\n**two** three\n</div>",
+        "![a](b)\n![c](d)\n[![e](f)](g)", "![a](b)\n![c [d]](e_(f).png)", "$$\na\n[b]\n$$", "<div>\none\n**two** three\n</div>", "<br>\n**two** three",
+        "<!-- one\n\ntwo\n**three** four -->", "- one\n\n      - two\n      *b = 1;", "***\n    - one\n    *b = 1;<br>**c**", "| a |\n|-|\n    one\n    *b = 1;", "- one\n# two\n    three\n    *b = 1;",
         "one\r\n**two** three", "",
     ])
     func leavesTheRest(_ text: String) {

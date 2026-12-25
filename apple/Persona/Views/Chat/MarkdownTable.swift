@@ -179,7 +179,7 @@ nonisolated enum MarkdownTableText {
     }
 
     private static func replacingLineBreaks(in text: String) -> String {
-        text.replacingOccurrences(of: #"<br\s*/?>\s*"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+        text.replacingOccurrences(of: #"<br\s*/?> *"#, with: "\n", options: [.regularExpression, .caseInsensitive])
     }
 
     /// The faces a cell's runs are drawn in, as the reply theme draws them: its words (semibold in the header), strong

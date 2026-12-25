@@ -402,14 +402,9 @@ public nonisolated enum SingleTildeEscape {
     }
 
     private static func trimBlockLine(_ line: Substring) -> String {
-        var slice = line
-        while let first = slice.first, first == " " || first == "\t" || first == "\r" {
-            slice = slice.dropFirst()
-        }
-        while let last = slice.last, last == " " || last == "\t" || last == "\r" {
-            slice = slice.dropLast()
-        }
-        return String(slice)
+        func isSpace(_ byte: UInt8) -> Bool { byte == UInt8(ascii: " ") || byte == UInt8(ascii: "\t") || byte == UInt8(ascii: "\r") }
+        guard let first = line.utf8.firstIndex(where: { !isSpace($0) }), let last = line.utf8.lastIndex(where: { !isSpace($0) }) else { return "" }
+        return String(line[first..<line.utf8.index(after: last)])
     }
 
     static func leadingIndent(_ line: Substring) -> Int {

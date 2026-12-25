@@ -10,7 +10,12 @@ import UIKit
 @MainActor
 struct InlineFileIconsTests {
     private static func content(_ source: String, names: [String: String] = [:]) -> MarkdownContent {
-        MarkdownContent(lines: PathMarkdown(source).linked(plainCode: true, names: names, marks: { _ in true }) { _ in true }.markdown)
+        MarkdownContent(PathMarkdown(source).linked(plainCode: true, names: names, marks: { _ in true }) { _ in true }.markdown)
+    }
+
+    /// The same as a chat parses it, with the space behind what starts a line (`LineStartSpaces`).
+    private static func chat(_ source: String) -> MarkdownContent {
+        MarkdownContent(lines: PathMarkdown(source).linked(plainCode: true, names: ["/work/a.md": "a.md", "/work/b.md": "b.md"], marks: { _ in true }) { _ in true }.markdown)
     }
 
     @Test func anIconStandsBeforeEachFileWhereItsPlaceIs() throws {
@@ -136,6 +141,17 @@ struct InlineFileIconsTests {
         #expect(Self.tapped(.markdown(content), Markdown(content).markdownSoftBreakMode(spaces ? .space : .lineBreak).markdownTheme(.persona)) == words)
     }
 
+    @Test(arguments: [
+        ("alpha\n**beta** gamma", ["alpha", "gamma"]),
+        ("**Name:** Ada<br>\n**Age:** seven<br>\n`/work/a.md` delta", ["Ada", "seven", "delta"]),
+        ("alpha<br>**beta** gamma<br>\n[web](https://example.com) delta", ["alpha", "gamma", "delta"]),
+    ])
+    func aTapFindsTheWordBehindWhatStartsALine(source: String, words: [String]) {
+        let content = Self.chat(source)
+        #expect(Self.tapped(.markdown(content), Markdown(content).markdownSoftBreakMode(.lineBreak).markdownTheme(.persona)) == words)
+        #expect(DrawnWords.of(content).spaced == DrawnWords.of(content).text, "no space is left out")
+    }
+
     /// The inbox's summary counts the mark before it as a character.
     @Test func aTapFindsTheWordAfterAMark() {
         let text = Text(Image(systemName: Theme.Icon.success)) + Text(verbatim: " hello there\nsee you")
@@ -182,10 +198,19 @@ struct InlineFileIconsTests {
     /// `#`s, a line break's two spaces, `<br>`, a picture that is not loaded are not characters of the words).
     @Test(arguments: blocks)
     func iconsAreDrawnInEveryKindOfBlock(_ source: String, _ places: [Int]) throws {
+        try drawsIcons(Self.content(source, names: ["/work/a.md": "a.md", "/work/b.md": "b.md"]), at: places, source)
+    }
+
+    @Test(arguments: [("**一** 二<br>\n**三** `/work/a.md`", [7]), ("x<br>`/work/a.md` 里<br>`/work/b.md` 外", [2, 11]), ("一\n`/work/a.md` 二\n**三** `/work/b.md`", [2, 13])])
+    func iconsAreDrawnBehindWhatStartsALine(_ source: String, _ places: [Int]) throws {
+        try drawsIcons(Self.chat(source), at: places, source)
+    }
+
+    private func drawsIcons(_ content: MarkdownContent, at places: [Int], _ source: String) throws {
         nonisolated(unsafe) var drawn: [Int] = []
         InlineFileIconRenderer.drew = { drawn.append($0) }
         defer { InlineFileIconRenderer.drew = nil }
-        let renderer = ImageRenderer(content: Markdown(Self.content(source, names: ["/work/a.md": "a.md", "/work/b.md": "b.md"]))
+        let renderer = ImageRenderer(content: Markdown(content)
             .markdownTheme(.persona).markdownSoftBreakMode(.lineBreak).environment(\.fileIconFolders, []).frame(width: 600))
         #expect(renderer.uiImage != nil)
         #expect(Set(drawn) == Set(places), "\(source): \(drawn)")
