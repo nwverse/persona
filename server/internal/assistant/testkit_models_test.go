@@ -967,20 +967,6 @@ func noCatalog(h http.HandlerFunc) http.Handler {
 	})
 }
 
-// withFreshGatewayCatalog models a gateway that has already reported its models. Configuration reads in tests
-// can then exercise the launcher view without starting discovery against their synthetic gateway addresses.
-func withFreshGatewayCatalog(t *testing.T, launcher models.StoredLauncher) models.StoredLauncher {
-	t.Helper()
-	raw, err := json.Marshal(map[string]any{"synced_at": time.Now(), "models": []proto.ProviderModel{{ID: launcher.Model}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := json.Unmarshal(raw, &launcher.GatewayCatalog); err != nil {
-		t.Fatal(err)
-	}
-	return launcher
-}
-
 func ptr[T any](v T) *T { return &v }
 
 // rawSetting is key's value as the store holds it.

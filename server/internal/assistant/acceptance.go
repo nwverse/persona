@@ -31,6 +31,7 @@ type acceptAsk struct {
 	// prepared is the complete conclusion behind an in-flight claim. Saves keep it instead of the empty claim,
 	// while this process still excludes the claim from retries and duplicate initial posts.
 	prepared  *acceptAsk
+	deciding  bool     // the claim is a decision's (questionStands)
 	MessageID string   `json:"message_id"`         // the first card ("" while none went out, see NoCard)
 	Messages  []string `json:"messages,omitempty"` // every card asking it (the first and the reminders)
 	// Earlier are the cards of the task's rounds before this one (#4853): dead, so a press or a reply on one is answered
@@ -421,6 +422,10 @@ func acceptAskEndedForPolicy(a *acceptAsk, t Todo, policy string) bool {
 func decisionOpen(a *acceptAsk, t Todo) bool {
 	return decideAsk(a) && !a.AskedAt.IsZero() && a.AcceptedAt.IsZero() && t.DoneAt == nil && !acceptAskStale(a, t)
 }
+
+// questionStands says that c, what the book has of t, is a decision being asked or still open: a "Please verify" that is
+// written or sent meanwhile gives way to it (#3804, #41890).
+func questionStands(c *acceptAsk, t Todo) bool { return c != nil && (c.deciding || decisionOpen(c, t)) }
 
 // acceptAskStale says an ask belongs to an earlier round: the todo was reopened (PATCH done:false, change feedback
 // on its card, or a failed start's retry) after the ask, so the old card is dead and the next deploy asks fresh.

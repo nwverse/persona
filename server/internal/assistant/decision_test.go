@@ -3,14 +3,19 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -253,42 +258,92 @@ func TestDeployedTurnDoesNotReplaceADecision(t *testing.T) {
 	}
 }
 
-// The other order: the review comes while a "Please verify" for the same task is still being written (its lines come
-// from a model call). The decision is kept all the same, and the "Please verify" gives way when it arrives, whether the
-// owner or the assistant was to pass it; it never accepts the decision.
-func TestDecisionAskedWhileAPleaseVerifyIsWritten(t *testing.T) {
-	for _, owner := range []bool{false, true} {
-		s, f, todo := newSupervisedService(t)
-		ctx := context.Background()
-		waitsForReview(t, s, f, todo.ID, "合并了，预发验证通过；生产发布等批准。")
+// verifyRace is a question and a "Please verify" of one task around the same moment. starts, ends: when the verification
+// is begun and done: 0 before the question is asked, 1 meanwhile, 2 after. owner: the owner verifies, not the assistant.
+// bot: there is a chat bot; early: moment 1 is the read of its state, not the send of the card. fails: the question's
+// first card does not go out. read: the reviews as the verification read them; nil for the task's own.
+type verifyRace struct {
+	starts, ends             int
+	owner, bot, early, fails bool
+	read                     *Supervision
+}
+
+// Whatever the order, the owner is left with the question, and with one live card of it where there is a bot (#3804, #41890).
+func (c verifyRace) check(t *testing.T, fatalf func(string, ...any)) {
+	s, f, todo, _, _ := conclusionServiceOn(t, planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}, true)
+	ctx := t.Context()
+	waitsForReview(t, s, f, todo.ID, "合并了，预发验证通过；生产发布等批准。")
+	read := todoNow(s, todo.ID)
+	read.Supervision = cmp.Or(c.read, read.Supervision)
+	if c.starts == 0 {
 		s.accept.mu.Lock()
-		if !s.loadAcceptLocked(ctx) {
-			t.Fatal("asks not loaded")
-		}
+		s.loadAcceptLocked(ctx)
 		s.accept.asks[todo.ID] = &acceptAsk{} // askAcceptanceRound's claim, its model call still running
 		s.accept.mu.Unlock()
-		if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil {
-			t.Fatal(err)
-		}
-		if ask := listedAsk(t, s, todo.ID); ask == nil || ask["outcome"] != "decide" {
-			t.Fatalf("owner=%v: the decision was not kept while a \"Please verify\" was in flight: %v", owner, ask)
-		}
-		sent := len(sentToAgent(f))
+	}
+	at := func(moment int) {
 		verify := acceptAsk{AskedAt: time.Now().UTC(), Changed: "登录页", How: "横屏打开登录页", MachineID: "box", SessionID: "s1"}
-		if owner {
-			old := todoNow(s, todo.ID) // read before the decision, when the to-do still had its old owner-priority park
-			old.Supervision = &Supervision{Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkOwnerPriority}}}
-			if s.postAsk(ctx, old, verify) || s.postAsk(ctx, todoNow(s, todo.ID), verify) {
-				t.Fatal("a card went out for the round that gave way")
-			}
-		} else {
-			s.assistantAccepts(ctx, todoNow(s, todo.ID), verify)
-		}
-		a := askOf(s, todo.ID)
-		if a == nil || !decideAsk(a) || !a.AcceptedAt.IsZero() || len(sentToAgent(f)) != sent {
-			t.Fatalf("owner=%v: the decision gave way or was taken: %+v, to the agent %q", owner, a, sentToAgent(f)[sent:])
+		switch {
+		case c.starts > 0 && moment == c.starts: // it finds the question, and gives up before it is written
+			s.askAcceptance(ctx, read, "box", "s1", "已上线")
+		case c.starts > 0 || moment != c.ends:
+		case c.owner:
+			s.postAsk(ctx, read, verify)
+		default:
+			s.assistantAccepts(ctx, read, verify)
 		}
 	}
+	var cards, failed, came atomic.Int32
+	during := func() { // others read the chat's state too: moment 1 is while the book holds the question's claim
+		if a := askOf(s, todo.ID); a != nil && a.deciding && came.Add(1) == 1 {
+			at(1)
+		}
+	}
+	f.answerAppBlocking(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
+		if c.early || !c.bot {
+			during()
+		}
+		return FeishuStatus{Ready: c.bot, Enabled: c.bot, Owner: "ou_me", Features: FeishuFeatures{Main: true, Cards: true, Reports: true, OnlyConclusions: true}}, nil
+	})
+	f.answerAppBlocking(AppFeishu, FeishuPost, func(p json.RawMessage) (any, error) {
+		if strings.Contains(string(p), "先灰度") { // the question's card, not the verification's
+			during()
+			if c.fails && failed.Add(1) == 1 {
+				return nil, errors.New("the chat is down")
+			}
+		}
+		return map[string]any{"message_id": fmt.Sprintf("om_%d", cards.Add(1))}, nil
+	})
+	at(0)
+	sent := len(sentToAgent(f))
+	if _, err := reviewErr(s, todo.ID, rolloutDecision()); err != nil || came.Load() == 0 {
+		fatalf("%+v: %v, moment 1 came %d times", c, err, came.Load())
+	}
+	at(2)
+	s.retryAcceptance(time.Now()) // the next tick: a card that failed goes out now
+	a, listed := askOf(s, todo.ID), listedAsk(t, s, todo.ID)
+	if a == nil || !decideAsk(a) || !a.AcceptedAt.IsZero() || len(a.Options) != 2 || listed["outcome"] != "decide" || len(sentToAgent(f)) != sent {
+		fatalf("%+v: the question gave way or was taken: %+v, listed %v", c, a, listed)
+	}
+	if c.bot && (a.MessageID == "" || len(a.Messages) != 1 || slices.Contains(a.Earlier, a.MessageID)) {
+		fatalf("%+v: the question has no live card of its own: %q, all %v, dead %v", c, a.MessageID, a.Messages, a.Earlier)
+	}
+}
+
+func TestAQuestionStandsWheneverAPleaseVerifyEnds(t *testing.T) {
+	needsLarkLayer(t)
+	park := &Supervision{Reviews: []TaskReview{{Verdict: reviewParked, WaitingOn: parkOwnerPriority}}} // #9564
+	check := &Supervision{State: reviewUserCheck, Reviews: []TaskReview{{Verdict: reviewAccepted, UserCheck: true}}}
+	for i, c := range []verifyRace{{ends: 1, bot: true}, {ends: 1, bot: true, owner: true}, {ends: 1, bot: true, fails: true}, {ends: 1, bot: true, owner: true, read: check},
+		{ends: 2, bot: true, read: park}, {starts: 2, ends: 2, bot: true, read: park}} { // each lost the question once
+		t.Run(fmt.Sprint(i), func(t *testing.T) { c.check(t, t.Fatalf) })
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		c := verifyRace{starts: rapid.IntRange(0, 2).Draw(rt, "starts"), owner: rapid.Bool().Draw(rt, "owner"), bot: rapid.Bool().Draw(rt, "bot"),
+			early: rapid.Bool().Draw(rt, "early"), fails: rapid.Bool().Draw(rt, "fails"), read: rapid.SampledFrom([]*Supervision{nil, park, check}).Draw(rt, "read")}
+		c.ends = rapid.IntRange(c.starts, 2).Draw(rt, "ends")
+		c.check(t, rt.Fatalf)
+	})
 }
 
 // A session list that keeps failing leaves the task's Agents unknown: the owner's choice is still made (#17431), recorded

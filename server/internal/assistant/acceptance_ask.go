@@ -24,6 +24,7 @@ func (s *Service) askAcceptance(ctx context.Context, t Todo, machine, session, r
 func (s *Service) askAcceptanceRound(ctx context.Context, t Todo, machine, session, reply string, again bool) {
 	ctx, cancel := s.tasks.turns.judging.Detach(ctx, 2*time.Minute)
 	defer cancel()
+	t = s.withReviewsNow(t)
 	b := &s.accept
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
@@ -94,13 +95,14 @@ func userCheckAsked(t Todo) bool {
 // assistantAccepts keeps ask a, which task t claimed in the book, card-less and accepted by the supervising assistant (ByAssistant): its stage moves to verified as when the owner passes it.
 func (s *Service) assistantAccepts(ctx context.Context, t Todo, a acceptAsk) {
 	a.NoCard, a.ByAssistant = true, true
+	t = s.withReviewsNow(t)
 	b := &s.accept
 	b.mu.Lock()
-	if c := b.asks[t.ID]; c != nil && c.AskedAt.IsZero() {
-		a.Earlier = c.Earlier
-	} else if c != nil && decisionOpen(c, t) {
-		b.mu.Unlock() // a decision was asked while this one was being written: it stands (#3804)
+	if c := b.asks[t.ID]; questionStands(c, t) {
+		b.mu.Unlock()
 		return
+	} else if c != nil && c.AskedAt.IsZero() {
+		a.Earlier = c.Earlier
 	}
 	// Accepted as it is kept, in one write: a decision asked a moment later must not be what a second look at the book
 	// accepts (acceptTry takes a decision's recommendation).
@@ -125,8 +127,12 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	b := &s.accept
 	if !a.ForBriefing && (a.Conclusion || t.Supervision.state(t) == reviewUserCheck) {
 		// Keep the complete ask and its key before a provider call so a restart can retry the same card (#10393).
+		now := s.withReviewsNow(t)
 		b.mu.Lock()
-		if c := b.asks[t.ID]; c != nil && c.AskedAt.IsZero() {
+		if c := b.asks[t.ID]; !a.Conclusion && questionStands(c, now) {
+			b.mu.Unlock()
+			return false
+		} else if c != nil && c.AskedAt.IsZero() {
 			a.Earlier = c.Earlier
 			prepared := copyAcceptAsk(&a)
 			c.prepared = &prepared
@@ -181,16 +187,15 @@ func (s *Service) postAsk(ctx context.Context, t Todo, a acceptAsk) bool {
 	defer cancel()
 	t = s.withReviewsNow(t)
 	b.mu.Lock()
-	if c := b.asks[t.ID]; c != nil && c.AskedAt.IsZero() {
-		a.Earlier = c.Earlier // the claim's: it also has a card of the round before that a retry posted meanwhile
-	} else if c != nil && !a.Conclusion && decisionOpen(c, t) {
-		// A decision was asked while this "Please verify" was being written: it stands, and this card is dead (#3804).
-		if a.MessageID != "" {
+	if c := b.asks[t.ID]; !a.Conclusion && questionStands(c, t) {
+		if a.MessageID != "" { // its card is dead
 			c.Earlier = lastOf(append(slices.Clone(c.Earlier), a.MessageID), acceptEarlierMost)
 			s.saveAcceptLocked(sctx)
 		}
 		b.mu.Unlock()
 		return false
+	} else if c != nil && c.AskedAt.IsZero() {
+		a.Earlier = c.Earlier // the claim's: it also has a card of the round before that a retry posted meanwhile
 	}
 	if decideAsk(&a) && s.currentStore() != nil {
 		c := b.asks[t.ID]

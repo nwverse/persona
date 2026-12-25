@@ -547,7 +547,7 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		}
 		earlier = lastOf(slices.Concat(old.Earlier, old.Messages), acceptEarlierMost)
 	}
-	b.asks[t.ID] = &acceptAsk{Earlier: earlier} // claimed, as askAcceptance does
+	b.asks[t.ID] = &acceptAsk{Earlier: earlier, deciding: in.Outcome == outcomeDecide} // claimed, as askAcceptance does
 	b.mu.Unlock()
 	if in.Outcome == outcomeDecide {
 		s.revokeCompositeOneShotsForTodo(t.ID)
