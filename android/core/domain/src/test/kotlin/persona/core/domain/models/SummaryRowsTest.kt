@@ -29,7 +29,7 @@ import persona.core.domain.sort.ownQueued
  */
 class SummaryRowsTest {
     private val full = Session(machineId = "mac", sessionId = "c1", assistant = true, launcher = "team", permissionMode = "plan",
-        bypassAvailable = true, bypassPending = true,
+        pendingPermissionMode = "default", bypassAvailable = true, bypassPending = true,
         effort = "high", model = "sonnet", compaction = SessionCompaction("done"), modelPick = ModelPick("team", "sonnet"),
         pendingSwitch = PendingSwitch("work"), runtime = "agentsdk")
 
@@ -39,8 +39,11 @@ class SummaryRowsTest {
         val merged = summary.keepingDetails(full)
         assertEquals("team", merged.launcher)
         assertEquals("plan", merged.permissionMode)
+        assertNull(merged.pendingPermissionMode)
         assertEquals(true, merged.bypassAvailable)
         assertEquals(false, merged.bypassPending)
+        val queuedSummary = summary.copy(pendingPermissionMode = "acceptEdits").keepingDetails(full)
+        assertEquals("acceptEdits", queuedSummary.pendingPermissionMode)
         assertEquals(SessionCompaction("done"), merged.compaction)
         assertEquals("agentsdk", merged.runtime)
         assertEquals(PendingSwitch("work"), merged.pendingSwitch)
@@ -298,7 +301,7 @@ class SummaryRowsTest {
             // Identity, ownership, host, and capabilities
             "machineId", "sessionId", "manager", "executionMachineId", "host", "driver",
             "capabilities", "attached", "canFork", "startedByPersona", "assistant",
-            "hiddenByDirectory", "archived", "archiveChangedAt", "archiveSource", "deleted",
+            "hiddenByDirectory", "hiddenInAgents", "archived", "archiveChangedAt", "archiveSource", "deleted",
             "space", "origin", "originRef", "openedBy", "readOnlyReason",
             // Display, workspace, and grouping
             "title", "cwd", "workspaceCwd", "repoRoot", "worktree", "branch",
@@ -315,7 +318,7 @@ class SummaryRowsTest {
             "status", "state", "view", "updatedAt", "stateSince", "seenAt",
             "lastText", "activity", "activityAt", "rev", "pendingInteractions",
             "awaitsReply", "backgroundWorking", "backgroundWaiting",
-            "starting", "awaitingFirstMessage", "quiet", "bypassPending", "autoDegraded",
+            "starting", "awaitingFirstMessage", "quiet", "pendingPermissionMode", "bypassPending", "autoDegraded",
             "startError",
             "turnError", "turnErrorKind", "turnErrorCode", "turnErrorResetsAt", "turnErrorResumes",
             // Model, context, and bounded task summaries

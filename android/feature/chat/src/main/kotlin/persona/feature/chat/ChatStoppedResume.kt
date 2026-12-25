@@ -44,12 +44,16 @@ internal data class ReconciledResume(
             session.status == base.status
 
     fun over(session: Session): Session =
-        if (matchesBase(session)) resumed else session
+        if (matchesBase(session)) mergedResumedSession(session, resumed) else session
 }
 
-/** Merges a minimal start/resume receipt onto the stopped row so title/model/mode stay steady before list refresh. */
-internal fun mergedResumedSession(base: Session, resumed: Session): Session =
-    resumed.copy(
+/**
+ * Merges a minimal start/resume receipt onto the stopped row so title, model, mode, and queue state
+ * (`undelivered`, `queued`/`queuedRelayed`, `withdrawnQueuedIds`) stay intact before authoritative list refresh.
+ */
+internal fun mergedResumedSession(base: Session, resumed: Session): Session {
+    val queuedSource = if (resumed.queued != null) resumed else base
+    return resumed.copy(
         machineId = resumed.machineId.ifBlank { base.machineId },
         sessionId = resumed.sessionId.ifBlank { base.sessionId },
         title = resumed.title.ifBlank { base.title },
@@ -66,11 +70,16 @@ internal fun mergedResumedSession(base: Session, resumed: Session): Session =
         spaceId = resumed.spaceId ?: base.spaceId,
         spaceName = resumed.spaceName ?: base.spaceName,
         slotName = resumed.slotName ?: base.slotName,
+        queued = queuedSource.queued,
+        queuedRelayed = queuedSource.queuedRelayed,
+        withdrawnQueuedIds = resumed.withdrawnQueuedIds ?: base.withdrawnQueuedIds,
+        undelivered = resumed.undelivered?.takeIf { it.isNotEmpty() } ?: base.undelivered,
         status = resumed.status.takeUnless { it == "unknown" || it == "offline" || it == "interrupted" } ?: "idle",
         capabilities = resumed.capabilities?.let { caps ->
             if (caps.send) caps else caps.copy(read = true, send = true)
         } ?: base.capabilities?.copy(read = true, send = true),
     )
+}
 
 @Stable
 internal class ChatStoppedResumeBridge(
@@ -97,9 +106,10 @@ internal fun ChatStoppedResumeBridgeState(
     return remember(key, coordinator, sessions, scope) {
         ChatStoppedResumeBridge { target ->
             val resumed = coordinator.resume(target)
-            val live = mergedResumedSession(target, resumed)
+            val base = latestRaw ?: target
+            val live = mergedResumedSession(base, resumed)
             if (live.key == key) {
-                latestReconcile(latestRaw ?: target, live)
+                latestReconcile(base, resumed)
             }
             sessions.adopt(live)
             scope.launch {
