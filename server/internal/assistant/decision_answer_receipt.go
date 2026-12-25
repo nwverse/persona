@@ -88,7 +88,6 @@ func (s *Service) storedDecisionAnswer(ctx context.Context, id, asked string) (*
 	a.Answer, err = agentdelivery.PrepareStoredReceipt(a.Answer, at, a.Chosen, a.Recommend, a.TextDelivery == decisionTextAgent, errAskStale, errAnswerRecorded(&a))
 	return &a, err
 }
-
 func (s *Service) replayDecisionAnswer(ctx context.Context, id, asked, choice string) (acceptResult, bool, error) {
 	a, err := s.storedDecisionAnswer(ctx, id, asked)
 	if err != nil || a == nil {
@@ -210,7 +209,6 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 	result, err := s.deliverDecisionAnswerOnce(ctx, id, a.AskedAt)
 	return result, row.ID, err
 }
-
 func (s *Service) takeRecordedRecommendation(ctx context.Context, id string, t Todo, a *acceptAsk, row db.TodoDecisionRow, msg string) (acceptResult, error) {
 	result, decisionID, err := s.takeRecordedDecisionAnswer(ctx, id, t, a, row, msg, a.Recommend)
 	if err == nil {
@@ -257,7 +255,6 @@ func (s *Service) deliverDecisionAnswerOnce(ctx context.Context, id string, aske
 	}
 	return s.submitDecision(ctx, t, a, receipt)
 }
-
 func (s *Service) confirmDecision(ctx context.Context, id string, a *acceptAsk, r decisionAnswerReceipt) (acceptResult, error) {
 	if err := r.Confirm(s.decisionWriter(ctx, id, a.AskedAt)); err != nil {
 		return acceptResult{}, err
@@ -374,7 +371,6 @@ func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acc
 	}
 	return decisionAnswerResult(a), nil
 }
-
 func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, askedAt time.Time, receipt decisionAnswerReceipt) error {
 	b := &s.accept
 	b.mu.Lock()
@@ -406,7 +402,6 @@ func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, a
 	}
 	return nil
 }
-
 func (s *Service) tellAnswerDelivery(id string, askedAt time.Time, delivery string) {
 	if d, handed, ok := agentdelivery.AnswerDelivered(delivery); ok && s.hello(context.Background()).TodoAnswerDelivery {
 		_ = s.hub.Tell(assistantwire.EventTodoAnswerDelivery, assistantwire.TodoAnswerDelivery{Ref: decisionAnswerSendKey(id, askedAt), Delivered: d, Handed: handed})
@@ -447,7 +442,6 @@ func (s *Service) decisionWriter(ctx context.Context, id string, at time.Time) f
 func (s *Service) bindDecision(ctx context.Context, id string, a *acceptAsk, r *decisionAnswerReceipt, retry bool) bool {
 	return r.MatchesAsk(a.AskedAt) && r.Bind(cmp.Or(r.DecisionBlock, "none"), s.decisionWriter(ctx, id, a.AskedAt))
 }
-
 func (s *Service) writeDecisionIntent(ctx context.Context, id string, at time.Time, previous, next *decisionAnswerReceipt) error {
 	b := &s.accept
 	b.mu.Lock()
@@ -499,13 +493,11 @@ func (s *Service) observeDecision(ctx context.Context, t Todo, a *acceptAsk, row
 	}
 	return s.finishObservedDecision(ctx, id, a, r, nil)
 }
-
 func (s *Service) decisionRecipient(ctx context.Context, id string, a *acceptAsk, r *decisionAnswerReceipt) (proto.Session, bool, error) {
 	t, ok := s.todoNow(id)
 	owned := !r.NeedsLinkCheck() || s.verifyDecisionEntityOwned(ctx, id, proto.Session{MachineID: r.ProbeMachine, SessionID: r.ProbeSession}, r.OriginalEntity(), r.ProbeLinkedAt, r.TemporaryLinkedAt)
 	return agentdelivery.ResolveDecisionRecipient(r, s.decisionRecipientSessions(ctx, r.ProbeMachine), ok && t.DoneAt == nil, owned, s.decisionWriter(ctx, id, a.AskedAt))
 }
-
 func (s *Service) decisionRecipientSessions(ctx context.Context, machine string) []proto.Session {
 	agents, _, complete, err := s.sessionsMutedWithCompleteness(ctx, machine)
 	if err != nil || !complete || s.devs != nil && !s.machineFresh(machine) {
@@ -513,7 +505,6 @@ func (s *Service) decisionRecipientSessions(ctx context.Context, machine string)
 	}
 	return s.deletionRows(ctx, machine, agents, false)
 }
-
 func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r decisionAnswerReceipt) (acceptResult, error) {
 	ctx = context.WithValue(ctx, successorRuntimeKey{}, r.SuccessorRuntime)
 	writer := s.decisionWriter(ctx, t.ID, a.AskedAt)

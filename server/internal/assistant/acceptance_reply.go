@@ -391,7 +391,6 @@ func (s *Service) finishUserCheckFeedbackRound(ctx context.Context, id string, a
 	}
 	return nil
 }
-
 func (s *Service) appendUserCheckFeedbackFeedOnce(ctx context.Context, conversation, todoID string, round acceptFeedbackRound, key string) (FeedItem, error) {
 	if conversation == "" {
 		return FeedItem{}, nil
@@ -475,17 +474,35 @@ func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt t
 func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice, reason string) bool {
 	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true,
 		Detail: i18n.T(s.botLang(ctx), "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200), "error": reason})}
-	// A prior digest may have acknowledged the outbox before the answer
-	// was saved. The in-memory sent map also includes in-flight digests.
-	st := s.store()
-	if st != nil {
-		var history map[string]superviseFingerprint
-		key, hash := supervisequeue.HandoffFingerprint(g.Todo, g.Kind, g.Key)
-		if ok, err := st.Setting(ctx, superviseDedupKey, &history); err == nil && ok && history[key].Key == "" && history[key].Hash == hash {
-			return true
-		}
+	if s.handoffSuppressedOrTold(ctx, g) {
+		return true
 	}
-	return s.signalReplacing(nil, g) || st != nil && s.supervisePendingDurably([]superviseSignal{g})
+	if s.signalReplacing(nil, g) || s.store() != nil && s.supervisePendingDurably([]superviseSignal{g}) {
+		return true
+	}
+	return s.handoffSuppressedOrTold(ctx, g)
+}
+
+func (s *Service) handoffSuppressedOrTold(ctx context.Context, g superviseSignal) bool {
+	t, known := s.todoNow(g.Todo)
+	if !s.supervisionAllowed(ctx, g) || known && s.reporterStopped(ctx, t.Origin) {
+		return true
+	}
+	b := &s.supervise
+	b.mu.Lock()
+	told := b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key
+	b.mu.Unlock()
+	if told {
+		return true
+	}
+	st := s.store()
+	if st == nil {
+		return false
+	}
+	var history map[string]superviseFingerprint
+	key, hash := supervisequeue.HandoffFingerprint(g.Todo, g.Kind, g.Key)
+	ok, err := st.Setting(ctx, superviseDedupKey, &history)
+	return err == nil && ok && history[key].Key == "" && history[key].Hash == hash
 }
 
 // acceptTry marks task id verified; result.taken is false when already handled, never asked, or asked before the latest
@@ -527,7 +544,6 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 	}
 	return result, err
 }
-
 func (s *Service) applyAcceptanceLocked(ctx context.Context, id, card string, askedAt time.Time, byDefault bool) (acceptResult, error) {
 	if !byDefault && !askedAt.IsZero() {
 		if asked := askedAt.Format(timeKeyLayout); asked != "" {

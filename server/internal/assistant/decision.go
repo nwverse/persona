@@ -84,7 +84,6 @@ func terminalResumeInstruction(label string, agents []TodoAgent) (bool, string) 
 		return slices.ContainsFunc(agents, func(a TodoAgent) bool { return taskapp.TerminalSessionMatches(a.SessionID, name) })
 	})
 }
-
 func terminalResumeLabel(label string, agents []TodoAgent) bool {
 	manual, _ := terminalResumeInstruction(label, agents)
 	return manual
@@ -159,7 +158,6 @@ const (
 func readDecision(why, reason, recommend, cost string, options []DecisionOption) (reviewDecision, error) {
 	return readDecisionForPolicy(why, reason, recommend, cost, options, false)
 }
-
 func readDecisionForPolicy(why, reason, recommend, cost string, options []DecisionOption, modelLed bool) (reviewDecision, error) {
 	return readDecisionSpec(decisionSpec{
 		WhyOwner:      why,

@@ -54,7 +54,6 @@ type inboxAgentResumeKey struct{}
 func withInboxAgentResume(ctx context.Context) context.Context {
 	return context.WithValue(ctx, inboxAgentResumeKey{}, true)
 }
-
 func inboxAgentResumeAuthorized(ctx context.Context) bool {
 	ok, _ := ctx.Value(inboxAgentResumeKey{}).(bool)
 	return ok
@@ -90,7 +89,6 @@ func (s *Service) resumeAllowed(ctx context.Context, self string, am Device, c p
 	}
 	return nil
 }
-
 func resumeTodoCandidates(t Todo) []taskapp.ResumeTodoCandidate {
 	out := make([]taskapp.ResumeTodoCandidate, 0, len(t.Agents))
 	for _, a := range t.Agents {
@@ -168,7 +166,6 @@ func (s *Service) activateResumeTodo(ctx context.Context, self string, am Device
 	s.logf("resume todo %s: re-linked agent %s/%s (reopened=%v)", t.ID, am.ID, short(c.SessionID), needsReopen)
 	return formatTodo(relinked), undo, nil
 }
-
 func (s *Service) rollbackResumeState(ctx context.Context, undo resumeTodoUndo) {
 	if undo.todoID == "" {
 		return
@@ -180,7 +177,6 @@ func (s *Service) rollbackResumeState(ctx context.Context, undo resumeTodoUndo) 
 		s.rollbackReopenTodo(ctx, *undo.reopened)
 	}
 }
-
 func (s *Service) rollbackReopenTodo(ctx context.Context, prev Todo) {
 	now := time.Now().UTC()
 	doneAt := *cmp.Or(prev.DoneAt, &now)
@@ -210,7 +206,6 @@ func (s *Service) rollbackReopenTodo(ctx context.Context, prev Todo) {
 	}
 	s.logf("resume todo %s: rolled back reopen", prev.ID)
 }
-
 func (s *Service) confirmReopenForResume(ctx context.Context, machine, self string, t Todo, am Device, c proto.Session, why, text string, approvalInput json.RawMessage) (string, error) {
 	reopenLine := i18n.T(s.lang(ctx), "assistant-todos.reopen_card", i18n.Args{"title": clip(t.Title, 80)})
 	summary := taskapp.BuildReopenResumeCardSummary(reopenLine, s.resumeNote(ctx, c, am, why), text)
@@ -283,7 +278,6 @@ func (s *Service) rollbackResumeTodo(ctx context.Context, todoID, mid, sid strin
 	s.logf("resume todo %s: rolled back the re-link of %s/%s", todoID, mid, short(sid))
 	return nil
 }
-
 func eventMayResume(c proto.Session) error { return taskapp.EventMayResume(c, agentLabel(c)) }
 
 func contextFull(c proto.Session) bool { return taskapp.ContextFull(c) }

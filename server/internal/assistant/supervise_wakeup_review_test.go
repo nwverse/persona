@@ -25,7 +25,6 @@ func idleDigestSends(f *fakeHub, conversation string) []string {
 	}
 	return out
 }
-
 func idleWakeSends(f *fakeHub, machine, session, detail string) []string {
 	var out []string
 	for _, text := range sendsTo(f, machine, session) {
@@ -35,12 +34,10 @@ func idleWakeSends(f *fakeHub, machine, session, detail string) []string {
 	}
 	return out
 }
-
 func queuedIdleWakeFixture(t *testing.T) (*Service, *fakeHub, Todo, superviseSignal, proto.Session) {
 	t.Helper()
 	return queuedIdleWakeFixtureOn(t, nil)
 }
-
 func queuedIdleWakeFixtureOn(t *testing.T, st Store) (*Service, *fakeHub, Todo, superviseSignal, proto.Session) {
 	t.Helper()
 	ctx := context.Background()
@@ -80,7 +77,6 @@ func queuedIdleWakeFixtureOn(t *testing.T, st Store) (*Service, *fakeHub, Todo, 
 	}
 	return s, f, todo, idle, agent
 }
-
 func TestQueuedWakeDrainReleasesDeliveryReservations(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(fmt.Sprintf("restart=%v", restart), func(t *testing.T) {
@@ -113,7 +109,6 @@ func TestQueuedWakeDrainReleasesDeliveryReservations(t *testing.T) {
 		})
 	}
 }
-
 func TestQueuedWakeDrainKeepOrTriedDoesNotRestore(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -147,7 +142,6 @@ func TestQueuedWakeDrainKeepOrTriedDoesNotRestore(t *testing.T) {
 		})
 	}
 }
-
 func TestQueuedWakeDrainPersistsDeferredIdleBeforeRestore(t *testing.T) {
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, _, _, idle, _ := queuedIdleWakeFixtureOn(t, st)
@@ -194,7 +188,6 @@ func TestQueuedWakeDrainPersistsDeferredIdleBeforeRestore(t *testing.T) {
 		}
 	})
 }
-
 func TestUndeliveredDecisionIdleIgnoresFutureWake(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	now := time.Now()
@@ -216,7 +209,6 @@ func TestUndeliveredDecisionIdleIgnoresFutureWake(t *testing.T) {
 		t.Fatalf("the handoff lost the owner's decision: %q", got)
 	}
 }
-
 func TestUndeliveredDecisionIdleSurvivesOrdinaryIdle(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
@@ -243,7 +235,6 @@ func TestUndeliveredDecisionIdleSurvivesOrdinaryIdle(t *testing.T) {
 		t.Fatalf("an ordinary idle replaced the undelivered decision: sends=%q merged=%+v", got, merged)
 	}
 }
-
 func TestMergeSignalsPreservesUndeliveredDecision(t *testing.T) {
 	handoff := superviseSignal{Todo: "todo_1", Kind: sigIdle, Key: "undelivered-1", Handoff: true, Detail: "use the safe option"}
 	ordinary := superviseSignal{Todo: "todo_1", Kind: sigIdle, Key: "wake-turn-2", Detail: "synthetic ordinary idle"}
@@ -252,7 +243,6 @@ func TestMergeSignalsPreservesUndeliveredDecision(t *testing.T) {
 		t.Fatalf("ordinary idle replaced handoff detail: %+v", got)
 	}
 }
-
 func TestForgetSupervisionKeepsNewerSignalKey(t *testing.T) {
 	s, _, todo := newSupervisedService(t)
 	old := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "old-turn", Detail: "synthetic idle"}
@@ -269,7 +259,6 @@ func TestForgetSupervisionKeepsNewerSignalKey(t *testing.T) {
 		t.Fatalf("releasing an old idle deleted a newer signal's fingerprint: %+v", got)
 	}
 }
-
 func TestUndeliveredDecisionQueuedDrainIgnoresFutureWake(t *testing.T) {
 	ctx := context.Background()
 	s, f, todo := newSupervisedService(t)
@@ -518,4 +507,36 @@ func TestUndeliveredDecisionOutboxIsolatesOriginalAsksAndOtherHandoffs(t *testin
 		Wake:    func() { wakeRound(s) },
 		Sent:    func() []string { return idleDigestSends(f, "conv1") },
 	})
+}
+
+func TestUndeliveredDecisionHandoffSuppressionSettles(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*testing.T, *Service, Todo)
+	}{
+		{"supervision off", func(t *testing.T, s *Service, _ Todo) {
+			setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeOff })
+		}},
+		{"reporting stopped", func(t *testing.T, s *Service, todo Todo) {
+			s.markReporter(t.Context(), "box", todo.Origin)
+			s.setReporterStopped(t.Context(), todo.Origin, "app")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f, todo := newSupervisedService(t)
+			tc.set(t, s, todo)
+			res, err := s.decisionNotDelivered(t.Context(), todo.ID, time.Now().Add(-time.Minute), "use the safe option", errors.New("no Agent"))
+			if err != nil || !res.taken || res.undelivered == nil || len(idleDigestSends(f, "conv1")) != 0 {
+				t.Fatalf("suppressed handoff: result=%+v err=%v sends=%q", res, err, idleDigestSends(f, "conv1"))
+			}
+		})
+	}
+	st := &memStore{}
+	s, _, todo := newSupervisedService(t)
+	s.stopSuperviseTimers()
+	s.setStore(func() Store { return st })
+	st.FailPuts(errors.New("outbox down"))
+	if s.handUndeliveredDecision(t.Context(), todo.ID, time.Now().Add(-time.Minute), "use the safe option", "no Agent") {
+		t.Fatal("outbox write failure treated as handled")
+	}
 }
