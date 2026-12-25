@@ -11,6 +11,8 @@ struct SourceMessage: View, Equatable {
     var hidesPrompt = false
     /// A visible background source on the main timeline starts as its heading, with its contents on demand.
     var compactLabel: String? = nil
+    /// The lifted copy: open, with all of its words there to select.
+    var whole = false
     @State private var open = false
     @State private var loadedText: (key: String, text: String)?
     private var renderKey: String { RowMemo.renderKey(memoScope, item) }
@@ -39,14 +41,14 @@ struct SourceMessage: View, Equatable {
     }
     private var text: String { ContextRef.parse(rawText).rest }
     private var folds: Bool {
-        guard !omitsPrompt else { return false }
+        guard !omitsPrompt, !whole else { return false }
         return item.fullSize != nil || text.count > Theme.MessageSource.foldCharacters || text.split(separator: "\n").count > Theme.MessageSource.previewLines
     }
 
     var body: some View {
-        card(whole: false)
+        content
             // Its menu holds Rewind, so it opens only where the conversation goes back to any turn.
-            .messageLongPress(id: item.id, opens: { menu?.rewindsToPoint(item.id, item) == nil }) { card(whole: true) }
+            .messageLongPress(id: item.id, opens: { menu?.rewindsToPoint(item.id, item) == nil }) { lifted.content }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, Theme.Space.xxl)
             .chatPinned(pinKey)
@@ -66,19 +68,20 @@ struct SourceMessage: View, Equatable {
             }
     }
 
-    /// whole: the lifted copy, with all of its words there to select.
-    private func card(whole: Bool) -> some View {
+    private var lifted: Self {
+        var copy = self
+        copy.whole = true
+        return copy
+    }
+
+    private var content: some View {
         Group {
             if let compactLabel {
                 VStack(alignment: .leading, spacing: 0) {
                     // A closure, not `set: setOpen`: Xcode 26.0 crashes emitting that method reference's thunk (#34060).
                     DisclosureSection(isExpanded: Binding(get: { open || whole }, set: { setOpen($0) })) {
-                        VStack(alignment: .leading, spacing: Theme.Space.s) { details(whole: whole) }
+                        VStack(alignment: .leading, spacing: Theme.Space.s) { details }
                             .padding(.bottom, Theme.Space.m)
-                            // Its own touches: the heading's button also takes those just under it, and a press on the
-                            // first line folded the card instead of lifting it.
-                            .contentShape(.rect)
-                            .onTapGesture {}
                     } label: {
                         Text(verbatim: compactLabel)
                             .font(Theme.Font.captionStrong)
@@ -91,7 +94,7 @@ struct SourceMessage: View, Equatable {
                 }
                 .padding(.horizontal, Theme.Space.m)
             } else {
-                regularContent(whole: whole)
+                regularContent
             }
         }
         .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
@@ -99,7 +102,7 @@ struct SourceMessage: View, Equatable {
         .background(whole ? Theme.pageBackground : .clear, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
-    private func regularContent(whole: Bool) -> some View {
+    private var regularContent: some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             if showsSource {
                 Text(verbatim: source.displayLabel)
@@ -110,8 +113,8 @@ struct SourceMessage: View, Equatable {
                     .accessibilityHint(source.origin ?? "")
                     .accessibilityIdentifier("message-source-label")
             }
-            details(whole: whole)
-            if folds, !whole {
+            details
+            if folds {
                 DisclosureButton(kind: .full, open: open, identifier: "message-source-toggle-" + item.id) {
                     setOpen(!open)
                 }
@@ -120,10 +123,10 @@ struct SourceMessage: View, Equatable {
         .padding(Theme.Space.m)
     }
 
-    @ViewBuilder private func details(whole: Bool) -> some View {
+    @ViewBuilder private var details: some View {
         let refs = ContextRef.parse(rawText).refs
         if !refs.isEmpty { ContextGroup(refs: refs, key: pinKey, alignment: .leading) }
-        if folds && !open && !whole {
+        if folds && !open {
             Text(text)
                 .font(source.automated ? Theme.Font.secondary : Theme.Font.body)
                 .foregroundStyle(.primary)
