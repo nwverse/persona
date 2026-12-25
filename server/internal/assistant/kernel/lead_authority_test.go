@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"pgregory.net/rapid"
 )
 
 // TestAuthorizeDirectionView pins the live-seat boundary: only the current lead conversation (or the bound external
@@ -124,4 +125,84 @@ func TestAuthorizeDirectionView(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRapidAuthorizeDirectionView generates arbitrary seat/tenure/machine combinations and checks the pure
+// predicate against a direct restatement of its rules. Every successful authorization returns the view's current
+// tenure; a missing seat, wrong session, ended direction, empty tenure or machine mismatch always fails closed.
+// The fixed table above remains the retained regression example for each rejection class.
+func TestRapidAuthorizeDirectionView(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		const directionID = "dir-property"
+		hasTenure := rapid.Bool().Draw(rt, "has_tenure")
+		tenure := ""
+		if hasTenure {
+			tenure = rapid.SampledFrom([]string{"tenure-a", "tenure-b", "tenure-uuid"}).Draw(rt, "tenure")
+		}
+		externalSeat := rapid.Bool().Draw(rt, "external_seat")
+		seatID := ""
+		if externalSeat {
+			seatID = rapid.StringMatching(`agent-[0-9]{1,3}`).Draw(rt, "seat_id")
+		}
+		hasMachine := rapid.Bool().Draw(rt, "has_machine")
+		machine := ""
+		if hasMachine {
+			machine = rapid.StringMatching(`mac-[0-9]{1,3}`).Draw(rt, "machine")
+		}
+		ended := rapid.Bool().Draw(rt, "ended")
+		session := rapid.SampledFrom([]string{"", directionID, seatID, "session-other", "agent-9"}).Draw(rt, "call_session")
+		callMachine := ""
+		if hasMachine {
+			callMachine = rapid.SampledFrom([]string{"", machine, "mac-9"}).Draw(rt, "call_machine")
+		}
+
+		view := modapi.WorkspaceDirection{
+			ID:       modapi.WorkspaceDirectionID(directionID),
+			TenureID: modapi.WorkspaceTenureID(tenure),
+		}
+		if hasMachine {
+			view.MachineID = wireids.MachineID(machine)
+		}
+		if externalSeat {
+			view.SessionID = modapi.WorkspaceSessionID(seatID)
+		}
+		if ended {
+			view.EndedAt = time.Date(2026, 12, 25, 9, 0, 0, 0, time.UTC)
+		}
+		call := modapi.ToolCall{Session: modapi.WorkspaceSessionID(session)}
+		if callMachine != "" {
+			call.Machine = wireids.MachineID(callMachine)
+		}
+		sameMachine := func(a, b string) bool { return a != "" && b != "" && a == b }
+
+		// Oracle restating the documented seat/tenure predicate.
+		wantUnauthorized := session == "" || ended || tenure == ""
+		if !wantUnauthorized {
+			if externalSeat {
+				wantUnauthorized = session != seatID
+			} else {
+				wantUnauthorized = session != directionID
+			}
+		}
+		if !wantUnauthorized && hasMachine {
+			wantUnauthorized = callMachine == "" || !sameMachine(callMachine, machine)
+		}
+
+		got, err := AuthorizeDirectionView(view, call, sameMachine)
+		if wantUnauthorized {
+			if err != modapi.ErrWorkspaceLeadUnauthorized {
+				rt.Fatalf("err = %v, want ErrWorkspaceLeadUnauthorized for view=%+v call=%+v", err, view, call)
+			}
+			if got != "" {
+				rt.Fatalf("unauthorized call returned tenure %q", got)
+			}
+			return
+		}
+		if err != nil {
+			rt.Fatalf("authorized call err = %v, view=%+v call=%+v", err, view, call)
+		}
+		if got != modapi.WorkspaceTenureID(tenure) {
+			rt.Fatalf("tenure = %q, want authoritative %q", got, tenure)
+		}
+	})
 }

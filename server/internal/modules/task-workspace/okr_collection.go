@@ -174,13 +174,15 @@ func okrStateCheck(key string, revision modapi.RecordRevision) modapi.RecordOper
 
 // Only the scheduler adapter supplies the occurrence and admission. A report
 // cannot select its own destination, receipt identity or mainline order.
+// ingestBoundArtifact commits an artifact without an admission record.
 func (s *okrStore) ingestBoundArtifact(ctx context.Context, ticket collectionAdmission, occurrence string, in okrwire.ArtifactIngestRequest) (okrwire.ArtifactIngestResult, error) {
-	return s.ingestBoundArtifactWithRequest(ctx, ticket, occurrence, in, nil)
+	return s.ingestBoundArtifactWithAdmission(ctx, ticket, occurrence, in, nil)
 }
 
-// ingestBoundArtifactWithRequest additionally commits the manual admission
-// state in the same atomic batch as the artifact receipt.
-func (s *okrStore) ingestBoundArtifactWithRequest(ctx context.Context, ticket collectionAdmission, occurrence string, in okrwire.ArtifactIngestRequest, manual *boundRequestCommit) (okrwire.ArtifactIngestResult, error) {
+// ingestBoundArtifactWithAdmission additionally commits the module admission
+// state (manual request or merge event) in the same atomic batch as the
+// artifact receipt.
+func (s *okrStore) ingestBoundArtifactWithAdmission(ctx context.Context, ticket collectionAdmission, occurrence string, in okrwire.ArtifactIngestRequest, admission *boundAdmissionCommit) (okrwire.ArtifactIngestResult, error) {
 	if strings.TrimSpace(occurrence) == "" || len(occurrence) > 256 || in.DirectionID != "" || in.TenureID != "" || in.CycleID != "" || in.MainlineOrder != nil || in.IdempotencyKey != "" || in.ArtifactID != "" {
 		return okrwire.ArtifactIngestResult{}, errOKRForbidden
 	}
@@ -192,5 +194,5 @@ func (s *okrStore) ingestBoundArtifactWithRequest(ctx context.Context, ticket co
 	in.TenureID = okrwire.TenureID(b.Tenure)
 	in.CycleID = okrwire.CycleID(ticket.cycle)
 	in.ArtifactID = okrwire.ArtifactID("bound-" + okrIDHash(ticket.cycle) + "-" + okrIDHash(b.Task) + "-" + okrIDHash(occurrence))
-	return s.ingestArtifactWithAdmission(ctx, in, &ticket, manual)
+	return s.ingestArtifactWithAdmission(ctx, in, &ticket, admission)
 }

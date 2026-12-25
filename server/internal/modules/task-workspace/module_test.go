@@ -60,9 +60,11 @@ type testHost struct {
 	routes    []string
 	records   modapi.RecordsPort
 	schedules modapi.SchedulePort
+	events    modapi.EventPort
 }
 
 func (h *testHost) Schedules() modapi.SchedulePort { return h.schedules }
+func (h *testHost) Events() modapi.EventPort       { return h.events }
 
 func (h *testHost) AddSetting(s modapi.Setting) error {
 	h.settings = append(h.settings, s)

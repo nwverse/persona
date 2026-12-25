@@ -511,6 +511,24 @@ describe("moving between Persona chats", () => {
     expect(getPanel()).toEqual({ ...map, path: "/work/other.md" });
   });
 
+  it("keeps a file picked in one chat out of another that opened the same file (#41361)", () => {
+    // with and without a session of its own: not every place that opens a file names one
+    for (const own of [(sid: string) => ({ sid }), () => ({})]) {
+      localStorage.clear();
+      const map = (sid: string): Panel => ({ kind: "file", mid: "m1", path: "/work/map.md", cwd: "/work", line: 3, ...own(sid) });
+      show("A");
+      act(() => openPanel(map("A")));
+      notePlace({ mid: "m1", sid: "", cwd: "/work" }, { file: "/work/page.html" }, "/work/map.md");
+      show("B");
+      act(() => openPanel(map("B")));
+      show("A"); // B is left before its panel said where it is
+      expect(getPanel()).toMatchObject({ path: "/work/page.html" });
+      show("B");
+      expect(getPanel()).toEqual(map("B"));
+      act(() => closePanel());
+    }
+  });
+
   describe("a link (#41275)", () => {
     const link: Panel = { kind: "link", url: "https://example.com/a" };
     const other: Panel = { kind: "link", url: "https://example.com/b" };
