@@ -228,10 +228,28 @@ final class ConnectionStatus {
     func received(_ signature: PathSignature, link: SDKLink.Path, up: Bool, transport: HubRoute.Transport) {
         let changed = signature != lastPath
         SDKLink.pathUpdated(changed: changed)
-        guard changed else { return }
+        guard changed else {
+            // The same path said again: no recheck and no redial, but the sockets are still pinged (one frame each), so
+            // a change the signature cannot see (a new cellular address, the network under a VPN) shows a dead socket
+            // within seconds, as every update did before.
+            if up { pingSockets() }
+            return
+        }
         lastPath = signature
         SDKLink.pathChanged(link)
         pathChanged(up, transport: transport)
+    }
+
+    #if DEBUG
+    /// Counts the pings of an unchanged path's update instead of sending them (tests).
+    @ObservationIgnored var pingSocketsForTests: (() -> Void)?
+    #endif
+
+    private func pingSockets() {
+        #if DEBUG
+        if let count = pingSocketsForTests { count(); return }
+        #endif
+        for live in lives() { live.probe() }
     }
 
     private func pathChanged(_ up: Bool, transport: HubRoute.Transport) {

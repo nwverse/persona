@@ -54,8 +54,9 @@ struct RouteBackoffTests {
     /// Synchronous on the main actor throughout, so the real monitor's own first update cannot land in between.
     @Test func theSamePathSaidAgainIsNotAChangeButAnotherNetworkIs() {
         let status = ConnectionStatus()
-        var changes = 0
+        var changes = 0, pings = 0
         status.onPathChange = { changes += 1 }
+        status.pingSocketsForTests = { pings += 1 }
         func say(_ signature: PathSignature, _ transport: HubRoute.Transport = .wifi) {
             let up = signature.status == "satisfied"
             status.received(signature, link: SDKLink.Path(up: up, transport: transport, expensive: signature.expensive,
@@ -67,6 +68,12 @@ struct RouteBackoffTests {
         let generation = status.pathGeneration
         for _ in 0..<100 { say(wifi) }
         #expect(changes == 0 && status.pathGeneration == generation)
+        #expect(pings == 100, "each update still pings the sockets: a change the signature cannot see")
+        let down = path([], gateways: [], status: "unsatisfied")
+        say(down)
+        pings = 0
+        say(down)
+        #expect(pings == 0, "nothing to ping while the network is down")
 
         let steps: [(PathSignature, HubRoute.Transport, String)] = [
             (path(["cellular:pdp-test"], gateways: [], expensive: true), .cellular, "Wi-Fi to cellular"),
