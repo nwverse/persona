@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -112,6 +115,36 @@ func assertNavigationPreviewParity(t *testing.T, d *DB, machine, session, histor
 	}
 }
 
+func TestConversationNavigationScanOwnsJSON(t *testing.T) {
+	d, _ := historyDB(t)
+	// Read past the driver's receive buffer. Both JSON columns must survive
+	// advancing through later rows and closing the reader in either format.
+	const count = 2048
+	for _, format := range []int16{pgx.TextFormatCode, pgx.BinaryFormatCode} {
+		rows, err := d.pool.Query(t.Context(), `SELECT n::text,n,0,'user','text',true,true,to_jsonb(n),to_jsonb(-n)
+			FROM generate_series(1,$1::int) AS src(n) ORDER BY src.n`,
+			pgx.QueryExecModeDescribeExec, pgx.QueryResultFormatsByOID{pgtype.JSONBOID: format}, count)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := rows.FieldDescriptions()
+		if len(fields) != 9 || fields[7].Format != format || fields[8].Format != format {
+			rows.Close()
+			t.Fatalf("expected JSONB format %d, got %v", format, fields)
+		}
+		got, err := scanNavigationRows(rows)
+		rows.Close()
+		if err != nil || len(got) != count {
+			t.Fatalf("format %d: got %d rows, error %v", format, len(got), err)
+		}
+		for i, row := range got {
+			if string(row.Highlight) != strconv.Itoa(i+1) || string(row.Meta) != strconv.Itoa(-i-1) {
+				t.Fatalf("format %d row %d: highlight %q, meta %q", format, i, row.Highlight, row.Meta)
+			}
+		}
+	}
+}
+
 func TestConversationNavigationProjectionIncrementalFullAndDelta(t *testing.T) {
 	d, _ := historyDB(t)
 	ctx := context.Background()
@@ -153,6 +186,8 @@ func TestConversationNavigationProjectionIncrementalFullAndDelta(t *testing.T) {
 	assertNavigationIndexParity(t, d, "box", "chat", "h1", 16, items, pending, starred)
 	previewReq := proto.InputPreviewRequest{SessionID: "chat", Highlights: true,
 		Positions: []proto.UserInputRef{{ID: "u1#0", Seq: 1}, {ID: "u2#0", Seq: 3}, {ID: "sched", Seq: 6}}}
+	assertNavigationPreviewParity(t, d, "box", "chat", "h1", items, previewReq)
+	previewReq.Highlights = false
 	assertNavigationPreviewParity(t, d, "box", "chat", "h1", items, previewReq)
 
 	// Delta write: only the new rows are added; existing projection rows stay intact.
