@@ -505,22 +505,22 @@ func TestMainFactsPrivateQueryAndLiveSource(t *testing.T) {
 	})
 	c := NewWithSync(h, reader)
 	for _, q := range []string{"", "warehouse", "medical diagnosis", "<context>private", strings.Repeat("x", 2049)} {
-		if len(c.MainFacts(t.Context(), q)) != 0 || calls != 0 {
+		if len(c.MainFacts(t.Context(), q, nil)) != 0 || calls != 0 {
 			t.Fatal("private or empty query was shared")
 		}
 	}
-	if got := c.MainFacts(t.Context(), query); len(got) != 1 || !strings.HasSuffix(got[0].ID(), "/a") {
+	if got := c.MainFacts(t.Context(), query, nil); len(got) != 1 || !strings.HasSuffix(got[0].ID(), "/a") {
 		t.Fatalf("expected one fact, got %d", len(got))
 	}
 	tagged = false
-	if len(c.MainFacts(t.Context(), query)) != 0 {
+	if len(c.MainFacts(t.Context(), query, nil)) != 0 {
 		t.Fatal("untagged result")
 	}
 	tagged = true
 	if _, err := h.e.ApplyUser(kb.KindChat, id, kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
 		t.Fatal(err)
 	}
-	if len(c.MainFacts(t.Context(), query)) != 0 {
+	if len(c.MainFacts(t.Context(), query, nil)) != 0 {
 		t.Fatal("reclassified source")
 	}
 }
@@ -540,7 +540,7 @@ func (r delayedFacts) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.Memo
 
 func TestMainFactsAcceptsSlowProvider(t *testing.T) {
 	c := NewWithSync(newHost(t), delayedFacts{delay: 900 * time.Millisecond})
-	if got := c.MainFacts(t.Context(), "warehouse delivery"); len(got) != 1 {
+	if got := c.MainFacts(t.Context(), "warehouse delivery", nil); len(got) != 1 {
 		t.Fatalf("expected one fact within the read budget, got %d", len(got))
 	}
 }
@@ -549,7 +549,7 @@ func TestMainFactsTimeout(t *testing.T) {
 	c := NewWithSync(newHost(t), delayedFacts{delay: 3 * time.Second})
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	if len(c.MainFacts(ctx, "warehouse delivery")) != 0 || ctx.Err() != nil {
+	if len(c.MainFacts(ctx, "warehouse delivery", nil)) != 0 || ctx.Err() != nil {
 		t.Fatal("late result delivered or caller deadline exhausted")
 	}
 }
@@ -592,7 +592,7 @@ func TestRepliedChatStatusKeepsLexicalSearch(t *testing.T) {
 			}}}
 		})
 		c := NewWithSync(h, reader)
-		facts := c.MainFacts(ctx, query)
+		facts := c.MainFacts(ctx, query, nil)
 		if len(facts) != 1 || facts[0].Assistant("").Text != decision {
 			t.Fatalf("%s: automatic facts lost the decision or kept a status", source)
 		}
@@ -636,5 +636,27 @@ func TestSemanticResultsPreserveLexicalStop(t *testing.T) {
 		if got := semanticResults(t, out); len(got) != 1 || got[0].Text != match.Text {
 			t.Fatalf("lost semantic result: %s", out)
 		}
+	}
+}
+
+func TestMainFactsScreensBeforeProvider(t *testing.T) {
+	h := newHost(t)
+	reads, checks := 0, 0
+	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		reads++
+		if !private || p.Query != "warehouse delivery" {
+			t.Fatal("unexpected shared query")
+		}
+		return nil
+	}))
+	screen := func(ctx context.Context, text string) bool {
+		checks++
+		return text == "warehouse delivery"
+	}
+	for _, q := range []string{"OK", "warehouse", "medical diagnosis", "<context>private", "warehouse pickup", "warehouse delivery"} {
+		c.MainFacts(t.Context(), q, screen)
+	}
+	if checks != 2 || reads != 1 {
+		t.Fatalf("checks=%d reads=%d", checks, reads)
 	}
 }

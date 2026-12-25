@@ -22,7 +22,7 @@ func privateFactText(text string) bool {
 
 // MainFacts is only for an authenticated owner turn in the main conversation.
 // Keep this read separate from shared scene reads and the standing cache.
-func (c *Component) MainFacts(ctx context.Context, query string) []memoryapp.Entry {
+func (c *Component) MainFacts(ctx context.Context, query string, screen func(context.Context, string) bool) []memoryapp.Entry {
 	reader, ok := c.memorySource.(memorySearchReader)
 	query = strings.TrimSpace(query)
 	if !ok || !reader.PrimaryMemoryConfigured() || c.host.OutwardReader(ctx) || ctx.Err() != nil {
@@ -34,6 +34,16 @@ func (c *Component) MainFacts(ctx context.Context, query string) []memoryapp.Ent
 	matches := memoryapp.MainFactMatcher(query)
 	if matches == nil {
 		return nil
+	}
+	// Leave time for the rest of the snapshot before the warm 2.5s fallback.
+	// Never send a rejected or low-signal query even to the classifier.
+	if screen != nil {
+		turn, stop := context.WithTimeout(ctx, 2100*time.Millisecond)
+		defer stop()
+		if !screen(turn, query) || turn.Err() != nil {
+			return nil
+		}
+		ctx = turn
 	}
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
 	defer cancel()

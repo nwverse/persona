@@ -130,8 +130,8 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			s.canReadPersonalMemory(ctx, p.MachineID, p.SessionID) &&
 			!s.meetingHooks().JustMeNow(p.MachineID, p.SessionID) && !s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID) {
 			f := s.assembleForConversation(ctx, p.SessionID, memoryapp.RoleRecall)
-			if f.MemoryMain && !f.Scene.InSpace() && f.TopicKnown && len(f.Topic) == 0 {
-				facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext).MainFacts(ctx, p.Query)
+			if f.MemoryMain && !f.Scene.InSpace() && f.TopicKnown {
+				facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext).MainFacts(ctx, p.Query, infoTagOf(s).MainQueryScreen(f.Topic, !s.noInfoTag))
 				if len(facts) > 0 {
 					visible := s.nonSensitiveExtensionEntries(ctx, p.SessionID, memoryExtensionBatch{Entries: facts, Tagged: true}, f)
 					section, sent := memoryapp.MainFacts(visible, f.MemoryLang, dedup, normalizeMemoryLine)
