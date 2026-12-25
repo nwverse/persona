@@ -27,15 +27,15 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// GateToolTimeout bounds one gated tool run.
-const GateToolTimeout = 6 * time.Minute
+// gateToolTimeout bounds one gated tool run.
+const gateToolTimeout = 6 * time.Minute
 
-// GateOutputCap is how much of a gated command's output returns to the
-// assistant before GateOutputNotice follows it.
-const GateOutputCap = 64 * 1024
+// gateOutputCap is how much of a gated command's output returns to the
+// assistant before gateOutputNotice follows it.
+const gateOutputCap = 64 * 1024
 
-// GateOutputNotice tells the model the output was truncated.
-const GateOutputNotice = "\n\u2026\uff08\u8f93\u51fa\u592a\u957f\uff0c\u540e\u9762\u7684\u6ca1\u6709\u653e\u8fdb\u6765\uff1b\u7528 -o \u5199\u5230\u6587\u4ef6\u91cc\u518d\u8bfb\uff09"
+// gateOutputNotice tells the model the output was truncated.
+const gateOutputNotice = "\n\u2026\uff08\u8f93\u51fa\u592a\u957f\uff0c\u540e\u9762\u7684\u6ca1\u6709\u653e\u8fdb\u6765\uff1b\u7528 -o \u5199\u5230\u6587\u4ef6\u91cc\u518d\u8bfb\uff09"
 
 // LarkGateOutcome is the node phone-approval result projected without the
 // root outcome type.
@@ -87,17 +87,17 @@ func (o LarkGateOutcome) Dismiss() bool { return o.dismiss }
 // UserDenied reports an explicit user deny.
 func (o LarkGateOutcome) UserDenied() bool { return o.userDenied }
 
-// GateScriptDeps is the process preparation runGateScript needs; the node
-// root implements it without a Node handle because it only touches package
+// gateScriptDeps is the process preparation runGateScript needs; the node
+// root implements it through GateDeps because it only touches package
 // environment and process-group helpers.
-type GateScriptDeps interface {
+type gateScriptDeps interface {
 	BaseEnv() []string
 	PrepareCommand(cmd *exec.Cmd)
 }
 
 // GateDeps is the node state the runtime gate/skills core needs.
 type GateDeps interface {
-	GateScriptDeps
+	gateScriptDeps
 	Lark(ctx context.Context) proto.AssistantLark
 	GateScript(cwd string, g *proto.CommandGate) string
 	StateCwd(session string) string
@@ -140,7 +140,7 @@ func AssistantRuntimeSkillsForSend(d GateDeps, cwd string) {
 		return
 	}
 	if d.InstructionPrepared(cwd) {
-		RestoreInstructionFallback(d, cwd)
+		restoreInstructionFallback(d, cwd)
 	}
 }
 
@@ -148,12 +148,12 @@ func AssistantRuntimeSkillsForSend(d GateDeps, cwd string) {
 // .agents/skills directory and restores the instruction fallback.
 func AssistantRuntimeSkills(d GateDeps, cwd string) {
 	d.SyncSkillDir(cwd, filepath.Join(cwd, ".agents", "skills"))
-	RestoreInstructionFallback(d, cwd)
+	restoreInstructionFallback(d, cwd)
 }
 
-// RestoreInstructionFallback restores the complete instruction files when the
+// restoreInstructionFallback restores the complete instruction files when the
 // views mode was selected and its guide is no longer prepared.
-func RestoreInstructionFallback(d GateDeps, cwd string) {
+func restoreInstructionFallback(d GateDeps, cwd string) {
 	d.LockSkills()
 	defer d.UnlockSkills()
 	if assistantskills.ViewsGuideReady(cwd) {
@@ -207,14 +207,14 @@ func GateTools(d GateDeps) []proto.Tool {
 		if d.GateScript(identity.AssistantDir(d.Home()), &g) == "" {
 			continue
 		}
-		out = append(out, proto.Tool{Name: g.Tool.Name, Description: g.Tool.Description, InputSchema: GateToolSchema(g),
+		out = append(out, proto.Tool{Name: g.Tool.Name, Description: g.Tool.Description, InputSchema: gateToolSchema(g),
 			Shell: []string{g.Command, g.Script}})
 	}
 	return out
 }
 
-// GateToolSchema builds the JSON input schema for a gate tool.
-func GateToolSchema(g proto.CommandGate) json.RawMessage {
+// gateToolSchema builds the JSON input schema for a gate tool.
+func gateToolSchema(g proto.CommandGate) json.RawMessage {
 	raw, _ := json.Marshal(map[string]any{"type": "object", "required": []string{"args"}, "properties": map[string]any{
 		"args": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 			"description": "The words after " + g.Command + ": METHOD PATH [JSON body] and its flags, one per item"}}})
@@ -271,7 +271,7 @@ func AssistantGateTool(ctx context.Context, d GateDeps, g *proto.CommandGate, se
 		return proto.TextResult("\u6ca1\u6709\u6267\u884c\uff1a"+err.Error(), true)
 	}
 	if out.Decision() != "allow" {
-		return GateToolDenyResult(out)
+		return gateToolDenyResult(out)
 	}
 	editedApplied := editable && out.EditedText() != "" && (out.EditedText() != original || out.EditedFrom() != "")
 	if editable && out.EditedText() != "" && out.EditedText() != original {
@@ -283,18 +283,18 @@ func AssistantGateTool(ctx context.Context, d GateDeps, g *proto.CommandGate, se
 			return proto.TextResult("\u6ca1\u6709\u6267\u884c\uff1a"+err.Error(), true)
 		}
 	}
-	rctx, cancel := context.WithTimeout(ctx, GateToolTimeout)
+	rctx, cancel := context.WithTimeout(ctx, gateToolTimeout)
 	defer cancel()
-	res := RunGateScript(rctx, d, g.Command, script, a.Args, cwd, env)
+	res := runGateScript(rctx, d, g.Command, script, a.Args, cwd, env)
 	if editedApplied {
-		res = AppendEditedExecutionErrorNotice(res, out.EditedText())
+		res = appendEditedExecutionErrorNotice(res, out.EditedText())
 	}
 	return res
 }
 
-// AppendEditedExecutionErrorNotice appends the edited-execution notice to an
+// appendEditedExecutionErrorNotice appends the edited-execution notice to an
 // error result when the tool failed after a user edit.
-func AppendEditedExecutionErrorNotice(res proto.ToolResult, editedText string) proto.ToolResult {
+func appendEditedExecutionErrorNotice(res proto.ToolResult, editedText string) proto.ToolResult {
 	if !res.IsError {
 		return res
 	}
@@ -321,9 +321,9 @@ func AppendEditedExecutionErrorNotice(res proto.ToolResult, editedText string) p
 	return res
 }
 
-// GateToolDenyResult maps a non-allow outcome to an MCP tool result, keeping
+// gateToolDenyResult maps a non-allow outcome to an MCP tool result, keeping
 // detached pending cards non-error and preserving owner deny notes.
-func GateToolDenyResult(out LarkGateOutcome) proto.ToolResult {
+func gateToolDenyResult(out LarkGateOutcome) proto.ToolResult {
 	switch {
 	case out.Pending():
 		msg := strings.TrimSpace(out.Reason())
@@ -355,13 +355,13 @@ func GateToolDenyResult(out LarkGateOutcome) proto.ToolResult {
 	}
 }
 
-// RunGateScript runs a gated command's skill script with bash in cwd and
+// runGateScript runs a gated command's skill script with bash in cwd and
 // returns its combined output as a tool result.
-func RunGateScript(ctx context.Context, d GateScriptDeps, name, script string, args []string, cwd string, env []string) proto.ToolResult {
+func runGateScript(ctx context.Context, d gateScriptDeps, name, script string, args []string, cwd string, env []string) proto.ToolResult {
 	cmd := osproc.BashCommand(ctx, append([]string{script}, args...)...) // Windows: Git Bash, never WSL's bash.exe
 	cmd.Dir, cmd.Env = cwd, append(d.BaseEnv(), env...)
 	d.PrepareCommand(cmd)
-	out := &cappedBuffer{max: GateOutputCap}
+	out := &cappedBuffer{max: gateOutputCap}
 	cmd.Stdout, cmd.Stderr = out, out // the same comparable writer: exec calls it from one goroutine at a time
 	if err := cmd.Start(); err != nil {
 		return proto.TextResult(name+": "+err.Error(), true)
@@ -377,7 +377,7 @@ func RunGateScript(ctx context.Context, d GateScriptDeps, name, script string, a
 	}
 	text := string(out.buf)
 	if out.dropped > 0 {
-		text += GateOutputNotice
+		text += gateOutputNotice
 	}
 	var exit *exec.ExitError
 	if err != nil && !errors.As(err, &exit) {

@@ -1,11 +1,12 @@
-//go:build !windows && (!node_shard || node_assistant)
+//go:build !windows
 
-package node
+package assistant
 
 import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -14,8 +15,44 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type testGateScriptDeps struct{}
+
+func (testGateScriptDeps) BaseEnv() []string { return os.Environ() }
+
+func (testGateScriptDeps) PrepareCommand(cmd *exec.Cmd) {
+	cmd.SysProcAttr = osproc.SessionGroupAttr()
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return osproc.StopGroup(cmd.Process.Pid, true)
+	}
+	cmd.WaitDelay = 2 * time.Second
+	osproc.MSYSCmdLine(cmd)
+}
+
+func gateResultText(r proto.ToolResult) string {
+	if len(r.Content) == 0 {
+		return ""
+	}
+	return r.Content[0].Text
+}
+
+// killPidFileAtCleanup kills the pid the script writes to pidFile when the test ends, even one that failed before
+// reading it.
+func killPidFileAtCleanup(t *testing.T, pidFile string) {
+	t.Cleanup(func() {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			if pid, _ := strconv.Atoi(strings.TrimSpace(string(b))); pid > 0 {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+}
 
 // writeGateScript writes body as a bash script in a fresh directory and returns its path.
 func writeGateScript(t *testing.T, body string) string {
@@ -33,7 +70,9 @@ func runGateScriptWithin(t *testing.T, ctx context.Context, script string, limit
 	t.Helper()
 	done := make(chan proto.ToolResult, 1)
 	start := time.Now()
-	go func() { done <- runGateScript(ctx, "gate", script, nil, filepath.Dir(script), nil) }()
+	go func() {
+		done <- runGateScript(ctx, testGateScriptDeps{}, "gate", script, nil, filepath.Dir(script), nil)
+	}()
 	select {
 	case res := <-done:
 		return res, time.Since(start)
@@ -47,12 +86,14 @@ func runGateScriptWithin(t *testing.T, ctx context.Context, script string, limit
 func leftoverPid(t *testing.T, pidFile string) int {
 	t.Helper()
 	var pid int
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
 	for i := 0; i < 100; i++ {
 		if b, err := os.ReadFile(pidFile); err == nil && strings.TrimSpace(string(b)) != "" {
 			pid, _ = strconv.Atoi(strings.TrimSpace(string(b)))
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		<-ticker.C
 	}
 	if pid <= 0 {
 		t.Fatal("the script did not write the background pid")
@@ -63,11 +104,13 @@ func leftoverPid(t *testing.T, pidFile string) int {
 // pidGone says whether pid has exited within a short grace (the kill is asynchronous; a zombie of a reparented child is
 // reaped by init soon after).
 func pidGone(pid int) bool {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
 	for i := 0; i < 50; i++ {
 		if errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) {
 			return true
 		}
-		time.Sleep(20 * time.Millisecond)
+		<-ticker.C
 	}
 	return false
 }
@@ -83,12 +126,12 @@ func TestGateScriptBackgroundChildExitsWithTheScript(t *testing.T) {
 	defer cancel()
 	res, took := runGateScriptWithin(t, ctx, script, 10*time.Second)
 	pid := leftoverPid(t, pidFile)
-	t.Logf("returned in %v: %q (error %v)", took, resultText(res), res.IsError)
+	t.Logf("returned in %v: %q (error %v)", took, gateResultText(res), res.IsError)
 	if took > 3*time.Second {
 		t.Errorf("returned in %v, want within ~3s", took)
 	}
-	if !strings.Contains(resultText(res), "started") {
-		t.Errorf("output %q lost the script's output", resultText(res))
+	if !strings.Contains(gateResultText(res), "started") {
+		t.Errorf("output %q lost the script's output", gateResultText(res))
 	}
 	if !pidGone(pid) {
 		t.Errorf("background child %d still running after the call", pid)
@@ -105,7 +148,7 @@ func TestGateScriptTimeoutStopsTheWholeGroup(t *testing.T) {
 	defer cancel()
 	res, took := runGateScriptWithin(t, ctx, script, 10*time.Second)
 	pid := leftoverPid(t, pidFile)
-	t.Logf("returned in %v: %q (error %v)", took, resultText(res), res.IsError)
+	t.Logf("returned in %v: %q (error %v)", took, gateResultText(res), res.IsError)
 	if took > 3*time.Second {
 		t.Errorf("returned in %v, want within ~3s", took)
 	}
@@ -123,10 +166,10 @@ func TestGateScriptOutputIsCappedWhileReading(t *testing.T) {
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	res := runGateScript(context.Background(), "gate", script, nil, filepath.Dir(script), nil)
+	res := runGateScript(context.Background(), testGateScriptDeps{}, "gate", script, nil, filepath.Dir(script), nil)
 	runtime.ReadMemStats(&after)
 	alloc := after.TotalAlloc - before.TotalAlloc
-	text := resultText(res)
+	text := gateResultText(res)
 	t.Logf("output %d bytes, allocated %.1f MiB while running", len(text), float64(alloc)/(1<<20))
 	if res.IsError {
 		t.Fatalf("error result: %q", text[:min(len(text), 200)])
@@ -144,16 +187,16 @@ func TestGateScriptOutputIsCappedWhileReading(t *testing.T) {
 
 // Exit codes keep their meaning: a failing script is an error result carrying its output, a short one is not cut.
 func TestGateScriptExitStatus(t *testing.T) {
-	ok := runGateScript(context.Background(), "gate", writeGateScript(t, "echo \"$1\" \"$PERSONA_GATE_T\"\n"), []string{"hi"}, t.TempDir(), []string{"PERSONA_GATE_T=env"})
-	if ok.IsError || resultText(ok) != "hi env\n" {
-		t.Errorf("success: %q (error %v)", resultText(ok), ok.IsError)
+	ok := runGateScript(context.Background(), testGateScriptDeps{}, "gate", writeGateScript(t, "echo \"$1\" \"$PERSONA_GATE_T\"\n"), []string{"hi"}, t.TempDir(), []string{"PERSONA_GATE_T=env"})
+	if ok.IsError || gateResultText(ok) != "hi env\n" {
+		t.Errorf("success: %q (error %v)", gateResultText(ok), ok.IsError)
 	}
-	bad := runGateScript(context.Background(), "gate", writeGateScript(t, "echo nope >&2\nexit 3\n"), nil, t.TempDir(), nil)
-	if !bad.IsError || resultText(bad) != "nope\n" {
-		t.Errorf("failure: %q (error %v)", resultText(bad), bad.IsError)
+	bad := runGateScript(context.Background(), testGateScriptDeps{}, "gate", writeGateScript(t, "echo nope >&2\nexit 3\n"), nil, t.TempDir(), nil)
+	if !bad.IsError || gateResultText(bad) != "nope\n" {
+		t.Errorf("failure: %q (error %v)", gateResultText(bad), bad.IsError)
 	}
-	missing := runGateScript(context.Background(), "gate", writeGateScript(t, "true\n"), nil, filepath.Join(t.TempDir(), "no-such-dir"), nil)
-	if !missing.IsError || !strings.HasPrefix(resultText(missing), "gate: ") {
-		t.Errorf("start failure: %q (error %v)", resultText(missing), missing.IsError)
+	missing := runGateScript(context.Background(), testGateScriptDeps{}, "gate", writeGateScript(t, "true\n"), nil, filepath.Join(t.TempDir(), "no-such-dir"), nil)
+	if !missing.IsError || !strings.HasPrefix(gateResultText(missing), "gate: ") {
+		t.Errorf("start failure: %q (error %v)", gateResultText(missing), missing.IsError)
 	}
 }

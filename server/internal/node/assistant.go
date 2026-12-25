@@ -1652,6 +1652,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// Defer just the catalog restart and keep the launch digest for the next idle send.
 			if mcpSchemaStale && st.AwaitingFirstMessage && p.agent == "codex" && p.cx != nil && p.alive() {
 				_, mcpSchemaStale = n.codexAssistantResumeSource(id, nil)
+			} else if mcpSchemaStale && n.keepUnpersistedTraexCatalog(ctx, p, id) {
+				mcpSchemaStale = false
 			}
 		}
 	}

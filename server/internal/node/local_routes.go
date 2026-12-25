@@ -293,7 +293,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					session = n.a2aAgentCallerCtx(ctx, peerLine[0], parentPID, req, "")
 				}
 				callerCwd := n.mcpCallerCwd(c, session)
-				params := mcpToolsParams(req.Input, session, false, false)
+				params := localext.Query(req.Input, session, false, false)
 				params.CallerCwd = callerCwd
 				params.ToolSet = assistantwire.ToolSetDesktop
 				res, err := n.discoverMCP(ctx, params)
@@ -345,7 +345,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if detectedGuest {
 				mcpSID = n.guestMCPSessionID(session)
 			}
-			params := mcpToolsParams(req.Input, mcpSID, assistant, guest)
+			params := localext.Query(req.Input, mcpSID, assistant, guest)
 			params.WithSOTASurface = req.WithSOTASurface
 			params.WithSOTASurfaceScene = req.WithSOTASurfaceScene
 			params.SOTAClient = req.SOTAClient

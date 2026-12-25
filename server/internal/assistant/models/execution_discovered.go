@@ -803,12 +803,52 @@ func (c *Component) updateDiscoveredOptIn(ctx context.Context, req putDiscovered
 	evictMemoSetting(ctx, discoveredOptInKey)
 	c.InvalidateLauncherListCache(invalidateMachine)
 	c.pruneDisallowedHealthRecords(ctx, invalidateMachine)
+	c.pruneDisallowedModelPicks(ctx, invalidateMachine)
 	c.host.ProfileChanged(ctx)
 	c.pushCursorHistory(ctx, invalidateMachine) // the computers' Cursor CLI history follows the opt-in
 
 	resp := c.DiscoveredToolsView(ctx, "")
 	resp.OK = true
 	return resp, nil
+}
+
+// pruneDisallowedModelPicks clears persisted conversation picks (and direction pins) pointing to discovered external
+// launchers that are no longer opted in, so disabling a discovered launcher does not leave conversations stuck on
+// launcher_missing. Only launchers seen in the machine's inventory as disallowed discovered tools are pruned; managed
+// and core launchers are untouched.
+func (c *Component) pruneDisallowedModelPicks(ctx context.Context, machineFilter string) int {
+	if c.discoveredAllowAll {
+		return 0
+	}
+	managed := map[string]bool{}
+	for _, m := range c.StoredLaunchers(ctx) {
+		managed[m.Name] = true
+	}
+	hidden := c.HiddenLaunchers(ctx)
+	cfg := c.discoveredOptIn(ctx)
+	seen := c.discoveredSeenSnapshot(ctx)
+	if len(seen) == 0 {
+		return 0
+	}
+	return c.pruneRemovedLauncherPicks(ctx, func(machine, launcher string) bool {
+		if managed[launcher] {
+			return false
+		}
+		if machineFilter != "" && machineFilter != "*" && machine != machineFilter && !c.host.SameMachine(machine, machineFilter) {
+			return false
+		}
+		for mid, list := range seen {
+			if mid != machine && !c.host.SameMachine(mid, machine) {
+				continue
+			}
+			for _, l := range list {
+				if l.Name == launcher {
+					return !c.isDiscoveredAllowedWith(machine, l, hidden, cfg)
+				}
+			}
+		}
+		return false
+	})
 }
 
 func applyDiscoveredUpdate(entries []discoveredOptInEntry, u discoveredOptInUpdate, now time.Time) []discoveredOptInEntry {

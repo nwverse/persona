@@ -821,7 +821,12 @@ type Store struct {
 	// stagedKBCache is the daily pass's project-cache update, consumed once by the Stage 5 ledger write.
 	// Guarded by saveMu, like split.
 	stagedKBCache *KBProjectsCache
-	kbWrites      atomic.Int64
+	// kbProjectsLoaded and kbProjects hold the last loaded or committed authoritative Exits.Projects list
+	// (sealed immutable), guarded by saveMu so out-of-band cache updates can restore a missing ledger file
+	// without taking mu or racing with State mutations.
+	kbProjectsLoaded bool
+	kbProjects       []entry.KBProject
+	kbWrites         atomic.Int64
 	// evidenceScrubSeq counts scrubs (forgotten sources, redacted secrets): the next split save compacts the evidence
 	// sidecar so no superseded record keeps what was removed.
 	evidenceScrubSeq atomic.Uint64
@@ -1085,6 +1090,12 @@ func (s *Store) loadStateLocked() error {
 	s.recBase = maps.Clone(s.S.DirtyRecordings)
 	s.loadFastSeenOnOpen()
 	s.S.InternStrings()
+	if s.S != nil && s.S.Exits != nil {
+		s.kbProjects = entry.SealKBProjects(s.S.Exits.Projects)
+	} else {
+		s.kbProjects = nil
+	}
+	s.kbProjectsLoaded = true
 	return nil
 }
 
@@ -1793,6 +1804,14 @@ func (s *Store) Replace(ns *State) {
 	if qs := s.ensureQuoteSidecar(); qs != nil {
 		s.S.quotes = qs
 	}
+	var kbProjects []entry.KBProject
+	if s.S != nil && s.S.Exits != nil {
+		kbProjects = entry.SealKBProjects(s.S.Exits.Projects)
+	}
+	s.saveMu.Lock()
+	s.kbProjects = kbProjects
+	s.kbProjectsLoaded = true
+	s.saveMu.Unlock()
 }
 
 // RecallDays is how many days of enkeep_recall counts are kept.
