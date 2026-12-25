@@ -251,9 +251,29 @@ func (edit HeldEdit) stored(conn context.Context, peer *rpc.Peer, session string
 	return ids, nil
 }
 
-// HeldRefused says whether the manager still has to be asked to list any of held (GiveBack).
-func HeldRefused(held []assistantwire.RewindHeld) bool {
-	return slices.ContainsFunc(held, func(m assistantwire.RewindHeld) bool { return m.Refused != "" })
+// Run is Send for one caller at a time, waiting for its turn while ctx lasts. What did not go in is tried again as long as conn lasts,
+// by itself, and so is having the manager list what is given up: that is apart (GiveBack), and Run does not wait for it.
+func (edit HeldEdit) Run(ctx, conn context.Context, peer *rpc.Peer, x *sessionexec.Directory, session string, logf func(string, ...any), send func(context.Context, assistantwire.RewindHeld) error) error {
+	release, err := x.Held().Enter(ctx, session)
+	if err != nil {
+		return err
+	}
+	err = edit.Send(conn, peer, session, send)
+	release()
+	if err != nil {
+		logf("assistant %s: messages held for a rewind did not go in again yet: %v", session, err)
+		x.HeldAgain().Run(conn, session, func() bool { return edit.Run(conn, conn, peer, x, session, logf, send) == nil })
+	}
+	if len(edit.refused()) > 0 {
+		x.HeldAgain().Now(conn, "given up: "+session, func() bool {
+			err := edit.GiveBack(conn, peer, session)
+			if err != nil {
+				logf("assistant %s: %v", session, err)
+			}
+			return err == nil
+		})
+	}
+	return err
 }
 
 // GiveBack has the manager on peer list every message that is given up, and forgets it. The manager knows one it has already by its id,

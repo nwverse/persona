@@ -282,11 +282,9 @@ func (n *Node) rewindClaudeAssistant(ctx context.Context, id string, o rewindOpt
 	n.emitDelta(id, "")
 	n.notifySessionsSoon()
 
-	asPage := func(items []proto.Item) { // as session.items has them
-		n.toolViews.attach(id, items, false, f)
-		n.ttft.annotate(id, items, false)
-	}
-	return transcript.CutOf(shown, f.Shown()).Report(o.ReportCut, asPage, map[string]any{
+	return transcript.CutOf(shown, f.Shown()).Report(o.ReportCut, func(items []proto.Item) { // as session.items has them
+		_, _ = n.toolViews.attach(id, items, false, f), n.ttft.annotate(id, items, false)
+	}, map[string]any{
 		"prompt":         plan.Prompt(),
 		"restore":        RestoreConversation,
 		"code_restored":  false,
@@ -623,26 +621,20 @@ func (st *sessionState) hold(held []assistantInput) bool {
 
 // sendHeld gives conversation id the messages a rewind took back, in order: the first starts it again from the rewind point, the
 // others wait in Claude Code's queue as before. Every send comes through here first (assistantSend), so a newer message waits for
-// them. It ends with n's connection, whatever ctx is. While any is left to send it says so, and tries them again by itself. The ones
-// it gave up are the manager's to list, which is asked on its own: nothing here waits for that.
+// them. It ends with n's connection, whatever ctx is. While any is left to send it says so, and tries them again by itself.
 func (n *Node) sendHeld(ctx context.Context, id string) error {
 	if st, _ := n.state.get(id); len(st.RewindHeld) == 0 || runtimeextras.SendingHeld(ctx) {
 		return nil
 	}
-	release, err := n.execution().Held().Enter(ctx, id)
-	if err != nil {
-		return err
-	}
-	err = n.heldOf(id).Send(n.serveCtx, n.peer, id, func(ctx context.Context, m assistantwire.RewindHeld) error {
+	return runtimeextras.HeldEdit(func(change func(*[]assistantwire.RewindHeld) bool) {
+		n.state.update(id, func(st *sessionState) bool { return change(&st.RewindHeld) })
+	}).Run(ctx, n.serveCtx, n.peer, n.execution(), id, n.logf, func(ctx context.Context, m assistantwire.RewindHeld) error {
 		if transcript.WasSent(n.transcriptPath(id), string(m.ID)) { // this node, or the one before it, ended before it noted so
 			n.inputAccepted(ctx, id, -1, true)
 			return nil
 		}
-		if ctx.Err() != nil { // its time is up
-			return ctx.Err()
-		}
 		launcher, execution, err := n.recoveryExecution(ctx, id)
-		if err != nil {
+		if err = cmp.Or(ctx.Err(), err); err != nil { // its time is up, or it cannot start now
 			return err
 		}
 		ctx = context.WithValue(runtimeextras.WithInput(ctx, runtimeextras.HeldTurnInput(m), withClientMsgID), taskInputKey{}, true) // it may name files, as it did
@@ -652,47 +644,22 @@ func (n *Node) sendHeld(ctx context.Context, id string) error {
 		_, err = n.assistantSend(withSkillOwner(ctx, m.SkillOwner), id, "", launcher, m.Text, m.Images, "", "", execution)
 		return err
 	})
-	release()
-	if err != nil {
-		n.logf("assistant %s: messages held for a rewind did not go in again yet: %v", short(id), err)
-		n.execution().HeldAgain().Run(n.serveCtx, id, func() bool { return n.sendHeld(n.serveCtx, id) == nil })
-	}
-	if st, _ := n.state.get(id); runtimeextras.HeldRefused(st.RewindHeld) {
-		n.execution().HeldAgain().Now(n.serveCtx, "given up: "+id, func() bool {
-			err := n.heldOf(id).GiveBack(n.serveCtx, n.peer, id)
-			if err != nil {
-				n.logf("assistant %s: %v", short(id), err)
-			}
-			return err == nil
-		})
-	}
-	return err
-}
-
-// heldOf edits conversation id's held messages.
-func (n *Node) heldOf(id string) runtimeextras.HeldEdit {
-	return func(change func(*[]assistantwire.RewindHeld) bool) {
-		n.state.update(id, func(st *sessionState) bool { return change(&st.RewindHeld) })
-	}
 }
 
 // beginInput is a message's turn at conversation id's input, behind the held ones (sendHeld).
 func (n *Node) beginInput(ctx context.Context, id string) (func(), error) {
-	behind := func() (st sessionState, ok bool) {
-		st, _ = n.state.get(id)
-		return st, !st.SegmentRetired && !runtimeextras.SendingHeld(ctx) && !n.execution().LosesRewinds()
+	ahead := func() (held []assistantwire.RewindHeld) {
+		if st, _ := n.state.get(id); !st.SegmentRetired && !runtimeextras.SendingHeld(ctx) && !n.execution().LosesRewinds() {
+			held = st.RewindHeld
+		}
+		return held
 	}
-	return runtimeextras.BeginBehindHeld(func() bool {
-		st, ok := behind()
-		return ok && runtimeextras.HeldWaits(st.RewindHeld)
-	}, func() error {
-		if _, ok := behind(); !ok {
+	return runtimeextras.BeginBehindHeld(func() bool { return runtimeextras.HeldWaits(ahead()) }, func() error {
+		if len(ahead()) == 0 {
 			return nil
 		}
 		return n.sendHeld(ctx, id)
-	}, func() (func(), error) {
-		return n.execution().Begin(ctx, id, admissionFrom(ctx), nil)
-	}, i18n.From(ctx))
+	}, func() (func(), error) { return n.execution().Begin(ctx, id, admissionFrom(ctx), nil) }, i18n.From(ctx))
 }
 
 // previewRewind answers session.rewind_preview. It is a method of its own, not a flag of session.rewind, so that a node

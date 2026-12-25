@@ -133,7 +133,7 @@ func (w *heldWorld) live() {
 
 	mine := w.held()
 	var state sync.Mutex
-	var queue sessionexec.Queue
+	var directory sessionexec.Directory
 	edit := func(ctx context.Context) runtimeextras.HeldEdit {
 		return func(change func(*[]assistantwire.RewindHeld) bool) {
 			state.Lock()
@@ -193,17 +193,8 @@ func (w *heldWorld) live() {
 		}
 		return nil
 	}
-	again := &sessionexec.Again{}
-	var replay func() error
-	replay = func() error {
-		release := queue.Take("conversation")
-		err := edit(conn).Send(conn, node, "conversation", send)
-		release()
-		if err != nil {
-			again.Run(conn, "conversation", func() bool { return replay() == nil })
-		}
-		again.Now(conn, "given up", func() bool { return edit(conn).GiveBack(conn, node, "conversation") == nil })
-		return err
+	replay := func() error {
+		return edit(conn).Run(conn, conn, node, &directory, "conversation", func(string, ...any) {}, send)
 	}
 	w.waits = func() bool { state.Lock(); defer state.Unlock(); return runtimeextras.HeldWaits(mine) }
 	w.send = func() error {
