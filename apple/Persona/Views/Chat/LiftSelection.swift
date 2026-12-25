@@ -1907,7 +1907,7 @@ enum ReplyText {
         let plan = TablePlan.fit(m, width: width)
         // The table's style inside the theme: the nearer one wins, and the theme's own table scrolls (a renderer draws no
         // scroll views at all).
-        let table = Markdown(SingleTildeEscape.apply(source))
+        let table = Markdown(MarkdownContent(lines: source))
             .markdownBlockStyle(\.table) { config in
                 FittedTable.framed(FittedTable.drawn(config.label))
                     .environment(\.tableColumns, plan)
