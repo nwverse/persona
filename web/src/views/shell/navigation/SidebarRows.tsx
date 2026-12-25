@@ -3,6 +3,7 @@ import { useRpgRoleIcons } from "../../../ui/RpgRoleIcon";
 // agents. Imports only SidebarParts among the sidebar's files.
 import { lazy, Suspense, createContext, memo, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type ComponentPropsWithRef, type ReactNode } from "react";
 import { formatList, t } from "../../../i18n";
+import { agentRoute, agentRowOpen, takeDraftAlong } from "../../../lib/agent-bot";
 import { awaitsReply, justFinished, sessionSource, sourceName } from "../../../lib/agent-groups";
 import { arrangeSessions, isDefaultView, refreshAgentSessions, removeSection, togglePin, totalUnread, updateAgentPrefs, useAgentList, useAgentPrefs, type AgentSession } from "../../../lib/agents";
 import { stateCount, stateName } from "../../../lib/state-labels";
@@ -57,14 +58,16 @@ import { rowDetail, useAgentDetails } from "../../../lib/context-usage";
 import { ContextUsageBar } from "../../../ui/ContextUsageBar";
 import { CodingAgentAvatar } from "../../../ui/CodingAgentAvatar";
 import { AgentAvatar } from "../../agents/AgentAvatar";
+import { BotRow } from "../../agents/BotRow";
 import { useFolded } from "../../../lib/use-folded";
 import { ariaKeyshortcuts, formatChord } from "../../../lib/shortcuts";
+import { botRowKey, holdSidebarScroll } from "../../../lib/sidebar-api";
 import { PagedSessionList, usePagedListChunk } from "../../agents/paged-list";
 import { useAccountGroups } from "../../agents/account-groups";
 import { runtimeIdentity } from "../../../lib/runtime-list";
 import { heldSeen } from "../../../lib/seen-outbox";
 import { heldLaunchWorking, launchForSession } from "../../../lib/launch-handoff";
-import { childRollup } from "../../../lib/child-sessions";
+import { childRollup, sessionRowKey } from "../../../lib/child-sessions";
 import { foldedRow, ownRow } from "../../../lib/folded-rows";
 import { rowCards } from "../../../lib/supervisor-held";
 import { countSides, foldedStateWith, hubSides, unreadSides } from "../../../lib/side-fold";
@@ -1394,7 +1397,7 @@ function BoundedPersonalAgents({ reg, hover, activeKey, go }: { reg: RegFn; hove
   if (!page.loaded || !page.rows.some((s) => !going.has(s.id))) return null;
   return <Section top title={t("sidebar.personal_agents")} folded={folded} onToggle={toggle} right={<GroupCount n={page.total} label={t("sidebar.agent_count", { count: page.total })} />}>
     {!folded && <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark}
-      renderRow={(s) => (going.has(s.id) ? null : <AgentRow s={s} reg={reg} hover={hover} active={activeKey === `a:${s.id}`} go={go} pinned={prefs.pins.includes(s.id)} onMenu={onMenu} />)} />}
+      renderRow={(s) => (going.has(s.id) ? null : <AgentRow s={s} reg={reg} hover={hover} active={agentRowOpen(s, activeKey)} go={go} pinned={prefs.pins.includes(s.id)} onMenu={onMenu} />)} />}
     {rowMenu && <Suspense fallback={null}><PersonalAgentMenu anchor={rowMenu.el} onClose={() => setRowMenu(null)} prefs={prefs} session={rowMenu.s} /></Suspense>}
   </Section>;
 }
@@ -1479,7 +1482,7 @@ const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, ac
       {loaded && !error && !groups.length && <p className={NOTE}>{t("sidebar.no_match")}</p>}
       {groups.map((g) => {
         const more = !q && !all[g.key] && g.key !== "pinned" && g.sessions.length > 5;
-        const isOpen = (s: AgentSession) => activeKey === `a:${s.id}`;
+        const isOpen = (s: AgentSession) => agentRowOpen(s, activeKey);
         const rows = more ? firstAndCurrent(g.sessions, 5, isOpen) : g.sessions;
         const sec = sectionOf(g.key);
         return (
@@ -1515,9 +1518,21 @@ const LegacyPersonalAgents = memo(function LegacyPersonalAgents({ reg, hover, ac
 // memoized (props by identity: `s` is kept while the agent is unchanged, the functions are stable)
 export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinned, onMenu }: { s: AgentSession; reg: RegFn; hover: (k: string | null) => void; active: boolean; go: GoFn; pinned: boolean; onMenu: (s: AgentSession, el: HTMLElement) => void }) {
   const k = `a:${s.id}`;
+  // a bot whose chat the hub names opens that chat (#41197), which may have a row of its own in the Agents list
+  const to = agentRoute(s);
+  const chat = to.name === "session" ? to : undefined;
+  const chatKey = chat && sessionRowKey(chat.mid, chat.sid);
   // one ref for the row's life, so a re-render does not let go of it and register it again (useGlide's reg)
-  const regRow = useMemo(() => reg(k), [reg, k]);
-  const to: Route = { name: "agents", id: s.id };
+  const regRow = useMemo(() => {
+    const row = reg(k), asChat = chatKey && reg(botRowKey(chatKey));
+    return asChat ? (el: HTMLElement | null) => { row(el); asChat(el); } : row;
+  }, [reg, k, chatKey]);
+  const alongToChat = () => {
+    if (chat) takeDraftAlong(s.id, chat);
+    if (chatKey) holdSidebarScroll(chatKey); // the sidebar stays as it is under the pointer
+    return false; // the row's route opens as any other's
+  };
+  const rowDisplay = useConversationRowDisplay();
   const unread = s.unreadCount > 0;
   const title = s.title || t("lib-format.untitled_session");
   return (
@@ -1528,7 +1543,10 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
       <a
         ref={regRow}
         href={href(to)}
-        onClick={go(to)}
+        onPointerDown={chat && ((e) => {
+          if (e.button === 0 && !active && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) prefetchSessionItems(chat.mid, chat.sid);
+        })}
+        onClick={go(to, alongToChat)}
         {...sidebarRowHover(() => ({ title, agent: s }))}
         onMouseEnter={() => hover(k)}
         onFocus={() => hover(k)}
@@ -1536,9 +1554,13 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
         aria-current={active ? "page" : undefined}
         className={cx(NAV_ROW_CLASS, "transition-transform duration-100 active:scale-[0.98] [@media(hover:none)]:pr-11", active && cx(CURRENT_ROW, "pr-7"))}
       >
-        <AgentAvatar s={s} size={16} />
-        <span className={cx("min-w-0 flex-1 truncate text-[13px]", active || unread ? "font-medium text-ink" : "text-ink-2")}>{title}</span>
-        {unread && <span className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10px] font-semibold text-ink-2 tabular-nums", !active && "group-hover/row:invisible")}>{s.unreadCount}</span>}
+        {s.bot ? <BotRow s={s} open={active} ring="canvas" line={rowDisplay.secondaryHints} time={rowDisplay.timestamp} placementId={NAV_CONVERSATION_ROW_SECONDARY_HINTS} timePlacementId={NAV_CONVERSATION_ROW_TIMESTAMP} /> : (
+          <>
+            <AgentAvatar s={s} size={16} />
+            <span className={cx("min-w-0 flex-1 truncate text-[13px]", active || unread ? "font-medium text-ink" : "text-ink-2")}>{title}</span>
+            {unread && <span className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10px] font-semibold text-ink-2 tabular-nums", !active && "group-hover/row:invisible")}>{s.unreadCount}</span>}
+          </>
+        )}
       </a>
       <button
         type="button"

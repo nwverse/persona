@@ -162,7 +162,7 @@ func (c *PaneStore) ProcessConversation(home, paneID string, fgPID int) string {
 		return p.Native()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cursorOpenFilesTimeout)
-	files, readable := ECursorOpenFiles(ctx, fgPID)
+	files, readable := cursorOpenFiles(ctx, fgPID)
 	cancel()
 	native := ""
 	if readable {

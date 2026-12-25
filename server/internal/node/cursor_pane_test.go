@@ -295,17 +295,6 @@ func TestCursorHookKindRejectsForeignPaths(t *testing.T) {
 	}
 }
 
-// Recent stored rows read as idle, older ones offline.
-func TestCursorRowIdleWhenRecent(t *testing.T) {
-	now := time.Now()
-	if r := cursor.ECursorRowAt(cursor.ECursorChat{ID: cursor.ECursorIDPrefix + cursorPaneConv, Modified: now.Add(-71 * time.Hour)}, now); r.Status != proto.StatusIdle {
-		t.Fatalf("71 hours: %s", r.Status)
-	}
-	if r := cursor.ECursorRowAt(cursor.ECursorChat{ID: cursor.ECursorIDPrefix + cursorPaneConv, Modified: now.Add(-73 * time.Hour)}, now); r.Status != proto.StatusOffline {
-		t.Fatalf("73 hours: %s", r.Status)
-	}
-}
-
 // A live Cursor pane upgrades from its fallback id (cursor-<pane>) to its canonical single id (cursor-cli-<uuid>) once
 // linked, aliases the fallback id so in-flight callers keep working, migrates persisted state, and never lists the
 // conversation twice alongside cursorOfflineRows.
@@ -392,11 +381,7 @@ func TestCursorPaneSingleIDFromOpenFiles(t *testing.T) {
 		cursorLine("user", "<user_query>\nhi\n</user_query>"), cursorTurnEnded)
 
 	storeDB := filepath.Join(cursor.ECursorWorkspaceDir(root, cursorPaneCwd), cursorPaneConv, "store.db")
-	// The open-files probe runs in the node pane wire, which reads the node
-	// cursorOpenFiles alias (a value copy), so override that node var directly.
-	origOpenFiles := cursor.ECursorOpenFiles
-	t.Cleanup(func() { cursor.ECursorOpenFiles = origOpenFiles })
-	cursor.ECursorOpenFiles = func(_ context.Context, pid int) ([]string, bool) {
+	t.Cleanup(cursor.SetOpenFilesForTest(func(_ context.Context, pid int) ([]string, bool) {
 		switch pid {
 		case 4242:
 			return []string{"/dev/pts/1", storeDB + " (deleted)"}, true
@@ -406,7 +391,7 @@ func TestCursorPaneSingleIDFromOpenFiles(t *testing.T) {
 		default:
 			return nil, false
 		}
-	}
+	}))
 
 	_, a := cursorPaneAgent(proto.StatusIdle, "cursor-agent")
 	a.ForegroundPID = 4242

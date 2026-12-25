@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/healthhost"
+	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 const (
@@ -789,5 +791,140 @@ func TestHealthMigrationPreflightRejectsInsufficientCapacity(t *testing.T) {
 	}
 	if report.OK || !slices.Contains(report.FailedChecks, "capacity") {
 		t.Fatalf("report = %+v", report)
+	}
+}
+
+type postgresHealthClaimStore struct {
+	*db.DB
+	target db.HealthMigrationTarget
+}
+
+func (s *postgresHealthClaimStore) ExtensionStorageSpaceID(
+	context.Context, string, time.Time) (string, bool, error) {
+	return s.target.SpaceID, true, nil
+}
+
+func (s *postgresHealthClaimStore) ReadMigrationTarget(_ context.Context, _, _, _, _ string,
+	_ time.Time) (db.HealthMigrationTarget, error) {
+	return s.target, nil
+}
+
+type rebuildingE2EConverter struct {
+	f       *e2eFixture
+	mu      sync.Mutex
+	process *OfflineMigrationProcess
+}
+
+func (c *rebuildingE2EConverter) ConvertHealthLegacy(ctx context.Context, domain string,
+	input json.RawMessage) (healthhost.MigrationDomainResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.process == nil {
+		c.process = c.f.startConverter()
+	}
+	process := c.process
+	result, err := process.ConvertMigrationDomain(ctx, domain, input)
+	if err != nil {
+		_ = process.Close()
+		c.process = nil
+	}
+	return result, err
+}
+
+func (c *rebuildingE2EConverter) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.process == nil {
+		return nil
+	}
+	err := c.process.Close()
+	c.process = nil
+	return err
+}
+
+func newPostgresClaimRouteManager(t *testing.T, f *e2eFixture) (*Manager, string) {
+	t.Helper()
+	h, _, _, token := newHealthClaimRouteTest(t, modapi.ModuleOwnershipLegacy, func(record *extension.Record) {
+		record.StorageID = f.target.StorageKey
+		record.InstalledAt = f.target.InstalledAt
+		record.UpdatedAt = f.target.InstalledAt
+		record.PackageDigest = f.target.PackageDigest
+	})
+	h.opts.ManagerID = "health-m4-e2e-manager"
+	h.opts.ClaimedModule = healthhost.ClaimedModule(f.database)
+	h.opts.Store = f.database
+	h.store = &postgresHealthClaimStore{DB: f.database, target: f.target}
+	h.healthClaimFreeBytes = func() (int64, error) { return 1 << 40, nil }
+	return h, token
+}
+
+func TestHealthClaimAPIResumesInterruptedFrozenRun(t *testing.T) {
+	f := newE2EFixture(t)
+	process1 := f.startConverter()
+	first := f.service(&e2eConverter{process: process1}, 1)
+	report := f.preflight(first)
+	migrationID, err := healthhost.NewMigrationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.FreezeAndBegin(f.ctx, report, e2eConfirmation(report), migrationID); err != nil {
+		t.Fatalf("freeze/begin: %v", err)
+	}
+	if err := first.Import(f.ctx, migrationID); !errors.Is(err, healthhost.ErrMigrationPaused) {
+		t.Fatalf("interrupted import = %v, want paused", err)
+	}
+	_ = process1.Close()
+
+	h, token := newPostgresClaimRouteManager(t, f)
+	h.opts.ClaimMigration = f.service(&rebuildingE2EConverter{f: f}, 0)
+	handler := h.routes()
+	path := healthClaimPath(healthhost.ProviderID, "/resume")
+
+	code, out := call(t, handler, http.MethodPost, path, token,
+		fmt.Sprintf(`{"migration_id":%q}`, migrationID))
+	if code != http.StatusOK || out["ok"] != true {
+		t.Fatalf("resume code=%d body=%v", code, out)
+	}
+	claim, ok := out["claim"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing claim body: %v", out)
+	}
+	if claim["state"] != db.HealthAuthorityClaimed || claim["claim_available"] != false {
+		t.Fatalf("resume claim state/availability = %v", claim)
+	}
+	run, ok := claim["run"].(map[string]any)
+	if !ok || run["phase"] != db.HealthMigrationClaimed || run["migration_id"] != migrationID {
+		t.Fatalf("latest run = %v", claim["run"])
+	}
+	authority, err := f.database.HealthAuthoritySnapshot(f.ctx)
+	if err != nil || authority.State != db.HealthAuthorityClaimed || authority.Epoch != 3 {
+		t.Fatalf("authority after API resume = %+v err=%v", authority, err)
+	}
+	if f.drain.started != 1 {
+		t.Fatalf("claimed runtime starts = %d, want 1", f.drain.started)
+	}
+}
+
+func TestHealthClaimAPIAbortsFrozenAuthorityWithoutRun(t *testing.T) {
+	f := newE2EFixture(t)
+	if _, _, err := f.database.FreezeHealthMigration(f.ctx, 1, f.target); err != nil {
+		t.Fatalf("freeze without begin: %v", err)
+	}
+
+	h, token := newPostgresClaimRouteManager(t, f)
+	h.opts.ClaimMigration = f.service(&rebuildingE2EConverter{f: f}, 0)
+	handler := h.routes()
+	path := healthClaimPath(healthhost.ProviderID, "/abort")
+
+	code, out := call(t, handler, http.MethodPost, path, token, `{}`)
+	if code != http.StatusOK || out["ok"] != true {
+		t.Fatalf("authority-only abort code=%d body=%v", code, out)
+	}
+	authority, err := f.database.HealthAuthoritySnapshot(f.ctx)
+	if err != nil || authority.State != db.HealthAuthorityLegacy || authority.Epoch != 2 {
+		t.Fatalf("authority after rollback = %+v err=%v", authority, err)
+	}
+	if f.drain.resumed != 1 {
+		t.Fatalf("legacy resume calls = %d, want 1", f.drain.resumed)
 	}
 }

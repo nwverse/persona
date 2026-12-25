@@ -217,4 +217,3 @@ func TestSettingsCopyRelayRequiresOwnerAdmission(t *testing.T) {
 	assertStatus("m-source", req, assistantwire.SettingsCopyUnknown) // Authorized, but the target has no identity.
 	assertStatus("m-source", req, assistantwire.SettingsCopyDenied)  // A callback can consume the admission only once.
 }
-
