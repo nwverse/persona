@@ -17,7 +17,7 @@ const answers = {
   initialize: (params) => ({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'persona', version: '0' } }),
   'tools/list': () => (listed(), { tools: [{ name: 'probe', description: 'Return the conversation', inputSchema: { type: 'object', properties: {} } }] }),
   'tools/call': ({ name }) => {
-    appendFileSync(process.env.FAKE_OPENCODE_RECORD, JSON.stringify({ tool: name, session, assistant: process.env.PERSONA_ASSISTANT, args: process.argv.slice(2), above }) + '\n')
+    appendFileSync(process.env.FAKE_OPENCODE_RECORD, JSON.stringify({ tool: name, pid: process.pid, session, assistant: process.env.PERSONA_ASSISTANT, args: process.argv.slice(2), above }) + '\n')
     return { content: [{ type: 'text', text: session }] }
   },
 }

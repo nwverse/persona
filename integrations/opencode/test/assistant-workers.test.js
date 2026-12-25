@@ -59,7 +59,7 @@ test('same-directory assistants run their tools in their own processes, as thems
   const used = () => f.calls().filter((r) => r.tool)
   await until('both tool calls', () => used().length === 2)
   for (const id of [a, b]) {
-    const { above, worker, ...told } = used().find((r) => r.session === id)
+    const { above, pid, ...told } = used().find((r) => r.session === id)
     assert.deepEqual(told, { tool: 'probe', session: id, assistant: '1', args: ['mcp'] })
     assert.ok(above.includes(f.pids()[id]), 'the tools run below the conversation they act as')
   }

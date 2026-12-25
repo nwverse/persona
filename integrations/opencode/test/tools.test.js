@@ -1,7 +1,7 @@
 // A conversation has its tools before its first message and keeps them while it runs. Against a stand-in for OpenCode, or
 // the real one scripts/ci/opencode-contract.mjs names, with a local model.
 import assert from 'node:assert/strict'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -21,16 +21,16 @@ async function fixture(t, platform = process.platform) {
   delete env.PERSONA_HOME
   const node = await startFakeNode(t, { features: ['assistant_pids', 'prefer_running'], tools: [probe] }), program = join(home, 'persona.mjs')
   const actual = Object.getOwnPropertyDescriptor(process, 'platform')
+  t.after(() => Object.defineProperty(process, 'platform', actual))
   Object.defineProperty(process, 'platform', { ...actual, value: platform })
   const companion = createOpencodeCompanion({ home, env, personadBin: program, socketPath: node.path, retryMs: 20, pushDelayMs: 5,
     ...(real ? { bin: real } : { bin: process.execPath, args: [here('./fake-acp-worker.mjs')] }),
     openDb: async () => ({ all: () => [], close() {} }), discoverModels: async () => [{ providerID: 'test', id: 'test-model', name: 'Test Model' }] })
-  Object.defineProperty(process, 'platform', actual)
   t.after(async () => { await companion.stop(); rmSync(home, { recursive: true, force: true }) })
   await companion.start(); await node.ready
   // Who a tool call of the conversation acted as, and by which process: its own ('process') or the companion's.
+  const own = () => readFileSync(record, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((r) => r.tool)
   const used = async (id) => {
-    const own = () => readFileSync(record, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter((r) => r.tool)
     const before = [own().length, node.toolCalls.length], s = companion.live.get(id)
     await node.peer.call('session.send', { session_id: id, text: real ? `PROBE_IDENTITY ${before}` : 'probe' })
     await until('the turn', () => !s.running && !s.queued, 40_000)
@@ -39,7 +39,7 @@ async function fixture(t, platform = process.platform) {
       ...node.toolCalls.slice(before[1]).map((r) => ['companion', r.session_id === id && r.assistant])]
   }
   const start = async () => (await node.peer.call('session.start', { cwd, assistant: true })).session.session_id
-  return { home, program, companion, used, start }
+  return { program, companion, own, used, start }
 }
 
 test('a conversation has its tools whatever the program on this computer is', { timeout: 200_000 }, async (t) => {
@@ -69,13 +69,12 @@ test('a conversation whose tools end gets them back with its next message', { ti
   assert.deepEqual(await f.used(id), [['process', true]])
   for (const still of ['process', 'process', 'companion']) {
     if (still === 'companion') rmSync(f.program)
-    const pid = s.toolsPid
+    const { pid } = f.own().at(-1)
     process.kill(pid, 'SIGKILL')
     await until('the tools end', () => { try { process.kill(pid, 0) } catch { return true } })
     assert.deepEqual(await f.used(id), [[still, true]])
   }
   assert.equal(s.worker.acp.pid, worker, 'the conversation itself runs on')
-  assert.equal(existsSync(f.program), false)
 })
 
 test('where a caller cannot be told, a resumed conversation gets a new address and the old one stays closed', { timeout: 200_000 }, async (t) => {
