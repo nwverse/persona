@@ -35,7 +35,7 @@ func TestHindsightLiveLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &engine{cfg: cfg, client: newClient(cfg, "", nil), dir: t.TempDir()}
+	e := &engine{cfg: cfg, client: newClient(t.Context(), cfg, "", nil), dir: t.TempDir()}
 	ctx := context.Background()
 	var health struct{ Status, Database string }
 	if err := e.client.request(ctx, http.MethodGet, "/health", nil, &health); err != nil || health.Status != "healthy" || health.Database != "connected" {

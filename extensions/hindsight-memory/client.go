@@ -95,7 +95,7 @@ type hindsightClient struct {
 	http      *http.Client
 }
 
-func newClient(c config, key string, client *http.Client) *hindsightClient {
+func newClient(ctx context.Context, c config, key string, client *http.Client) *hindsightClient {
 	if client == nil {
 		// ext.NoRedirectCheck is installed again below on the shallow copy; declaring it
 		// here satisfies the main repository's outbound-HTTP guard for client literals.
@@ -106,7 +106,7 @@ func newClient(c config, key string, client *http.Client) *hindsightClient {
 	copy.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	base := c.Endpoint
 	if u, err := url.Parse(base); err == nil {
-		base = dialURL(u, &copy).String()
+		base = dialURL(ctx, u, &copy).String()
 	}
 	return &hindsightClient{base: base, key: key, http: &copy}
 }
@@ -114,8 +114,8 @@ func newClient(c config, key string, client *http.Client) *hindsightClient {
 // dialURL routes a loopback HTTP endpoint through Persona's egress proxy when
 // the extension runs in a network sandbox. Go's ProxyFromEnvironment skips
 // loopback hosts, so the proxy needs its explicit host alias instead.
-func dialURL(u *url.URL, client *http.Client) *url.URL {
-	if u == nil || u.Scheme != "http" || !loopback(u.Hostname()) || !clientUsesProxy(client, u) {
+func dialURL(ctx context.Context, u *url.URL, client *http.Client) *url.URL {
+	if u == nil || u.Scheme != "http" || !loopback(u.Hostname()) || !clientUsesProxy(ctx, client, u) {
 		return u
 	}
 	cp := *u
@@ -127,7 +127,7 @@ func dialURL(u *url.URL, client *http.Client) *url.URL {
 	return &cp
 }
 
-func clientUsesProxy(client *http.Client, target *url.URL) bool {
+func clientUsesProxy(ctx context.Context, client *http.Client, target *url.URL) bool {
 	if client == nil {
 		return false
 	}
@@ -139,7 +139,7 @@ func clientUsesProxy(client *http.Client, target *url.URL) bool {
 	if !ok || tr.Proxy == nil {
 		return false
 	}
-	req, err := http.NewRequest(http.MethodGet, target.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return false
 	}

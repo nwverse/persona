@@ -26,16 +26,21 @@ func TestHindsightLoopbackProxyRewrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	noProxy := &http.Client{Transport: &http.Transport{Proxy: nil}}
-	if got := dialURL(u, noProxy).String(); got != u.String() {
+	if got := dialURL(t.Context(), u, noProxy).String(); got != u.String() {
 		t.Fatalf("without proxy: got %q, want %q", got, u)
 	}
-	proxyTransport := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: "proxy.example:3128"})}
+	proxyTransport := &http.Transport{Proxy: func(req *http.Request) (*url.URL, error) {
+		if req.Context() != t.Context() {
+			t.Fatal("proxy lookup lost the caller context")
+		}
+		return &url.URL{Scheme: "http", Host: "proxy.example:3128"}, nil
+	}}
 	withProxy := &http.Client{Transport: proxyTransport}
-	if got := dialURL(u, withProxy).String(); got != "http://host.persona.internal:18888" {
+	if got := dialURL(t.Context(), u, withProxy).String(); got != "http://host.persona.internal:18888" {
 		t.Fatalf("with proxy: got %q", got)
 	}
 	remote, _ := url.Parse("https://hindsight.example")
-	if got := dialURL(remote, withProxy).String(); got != remote.String() {
+	if got := dialURL(t.Context(), remote, withProxy).String(); got != remote.String() {
 		t.Fatalf("remote endpoint rewritten: got %q", got)
 	}
 }
@@ -84,7 +89,7 @@ func newFake(t *testing.T) (*fakeHindsight, *engine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return f, &engine{cfg: cfg, client: newClient(cfg, "", s.Client()), dir: t.TempDir()}
+	return f, &engine{cfg: cfg, client: newClient(t.Context(), cfg, "", s.Client()), dir: t.TempDir()}
 }
 
 func (f *fakeHindsight) serveHTTP(w http.ResponseWriter, r *http.Request) {

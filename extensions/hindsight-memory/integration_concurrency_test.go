@@ -55,10 +55,10 @@ func TestHindsightLiveEntriesDuringSlowRetain(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	fast := &engine{cfg: cfg, client: newClient(cfg, "", nil), dir: dir}
+	fast := &engine{cfg: cfg, client: newClient(t.Context(), cfg, "", nil), dir: dir}
 	transport := &delayedOperationTransport{base: http.DefaultTransport, started: make(chan struct{})}
 	slowConfigClient := &http.Client{Transport: transport}
-	slow := &engine{cfg: cfg, client: newClient(cfg, "", slowConfigClient), dir: dir}
+	slow := &engine{cfg: cfg, client: newClient(t.Context(), cfg, "", slowConfigClient), dir: dir}
 	partition := fixturePartition("live-concurrency")
 	bankID, err := fast.bankID(partition)
 	if err != nil {

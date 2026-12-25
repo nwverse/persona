@@ -86,7 +86,7 @@ func program(client *http.Client) ext.Program {
 				return nil, invalid("Hindsight requires the host's extension data directory.")
 			}
 			e.dir = in.Info().DataDir
-			e.client = newClient(cfg, key, client)
+			e.client = newClient(ctx, cfg, key, client)
 			var generation atomic.Uint64
 			e.changed = func(reason string) {
 				_ = hub.Notify("memory.changed", map[string]any{"contribution": "memory", "data_generation": generation.Add(1), "reason": reason})
@@ -127,7 +127,7 @@ func settingsCheck(ctx context.Context, method string, raw json.RawMessage) (any
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	c := newClient(cfg, key, ext.SettingsCheckClient(p))
+	c := newClient(ctx, cfg, key, ext.SettingsCheckClient(p))
 	// The bank list is authenticated, unlike the public health probe. The
 	// check does not create a bank or retain/query any memory.
 	var probe struct {
