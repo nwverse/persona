@@ -313,7 +313,8 @@ struct SDKTelemetryTests {
         // one made after the fact keeps none of the SDK's frame or thread data; a thread other than the main one is not named
         func traceData(_ transaction: [String: Any]) throws -> [String: Any] {
             let data = envelope(["event_id": "e"], [(["type": "transaction"], json(transaction), true)])
-            let t = try #require(try read(#require(SDKEnvelope.scrubbed(data, bundleID: bundleID))).items.first?.1)
+            let scrubbed = try #require(SDKEnvelope.scrubbed(data, bundleID: bundleID))
+            let t = try #require(try read(scrubbed).items.first?.1)
             return try #require(((t["contexts"] as? [String: Any])?["trace"] as? [String: Any])?["data"] as? [String: Any])
         }
         let window = try traceData(["type": "transaction", "transaction": "app.data", "contexts": ["trace": ["op": "app.data", "data": [
