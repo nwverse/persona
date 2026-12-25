@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
+	"github.com/nwverse/persona/server/internal/node/assistant/turnend"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/codexspare"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
@@ -2721,7 +2722,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				// A failed turn (is_error, or an answer that is only an auth / upstream error) is the session's turn
 				// error, as Codex's is: the apps show it failed and the push says so (#4669). The transcript may hold no
 				// line for it at all (a start refused before the model ran).
-				if text, kind := p.startNotice.Wrap(claudeTurnFailure(ev.IsError, ev.Result, kinds)); text != "" {
+				if text, kind := p.startNotice.Wrap(turnend.Failure(ev.IsError, ev.Result, kinds, redactCheck)); text != "" {
 					p.turnError, p.turnErrorKind = text, kind
 				}
 				if lost != "" {
