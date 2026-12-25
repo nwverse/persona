@@ -289,11 +289,11 @@ func TestCoreFlowOnboardingReadyAggregation(t *testing.T) {
 
 // TestCoreFlowMessageStrings pins the exact user-facing refusal wording anchors.
 func TestCoreFlowMessageStrings(t *testing.T) {
-	msg := NotSignedInMessage("claude-work")
+	msg := notSignedInMessage("claude-work")
 	if !strings.Contains(msg, `launcher "claude-work"`) || !strings.Contains(msg, "claude auth login") {
 		t.Fatalf("default message missing anchors: %q", msg)
 	}
-	guessed := GuessedLauncherSignInMessage("claude", []string{"claude-work"})
+	guessed := guessedLauncherSignInMessage("claude", []string{"claude-work"})
 	if !strings.Contains(guessed, "launchers here: claude-work") || !strings.Contains(guessed, "plain `claude`") {
 		t.Fatalf("guessed message missing anchors: %q", guessed)
 	}
