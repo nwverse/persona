@@ -13,6 +13,8 @@ import (
 )
 
 const (
+	rapidPageMost = 1 << 20 // as docs/protocol/protocol.md says it: at most 1 MiB
+
 	rapidThread = "01a20000-0000-7000-8000-000000000001"
 	rapidMain   = "01a20000-0000-7000-8000-000000000002"
 	rapidOther  = "01a20000-0000-7000-8000-000000000003"
@@ -71,7 +73,7 @@ func newRapidPageTree(t *testing.T) string {
 			for _, name := range []string{"a.html", "b.svg", "延 é.html", "secret.txt", "deep/c.htm", "%2e%2e/d.html", "．．/e.html", ".../f.html"} {
 				write(folder+"/"+name, 0)
 			}
-			write(folder+"/big.html", secgate.MaxBytes)
+			write(folder+"/big.html", rapidPageMost)
 			write(filepath.ToSlash(filepath.Dir(folder))+"/a.html", 0)
 		}
 		for _, folder := range r.own {
@@ -150,7 +152,7 @@ func TestRapidPagesAreServedFromTheirOwnFolderOnly(t *testing.T) {
 				rel, inside := strings.CutPrefix(place, folder+"/")
 				return inside && r.page(rel)
 			})
-			if !own || len(got) > secgate.MaxBytes || r.name == at.name && mine != "" && place != mine {
+			if !own || len(got) > rapidPageMost || r.name == at.name && mine != "" && place != mine {
 				t.Fatalf("%s: %q gave %d bytes of %q", r.name, written, len(got), place)
 			}
 		}

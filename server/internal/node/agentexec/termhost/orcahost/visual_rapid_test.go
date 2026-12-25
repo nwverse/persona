@@ -29,14 +29,18 @@ func rapidPage(t *rapid.T, fake *orcarttest.Fake, chat string) (parts []rapidPag
 		"<head data-a='>'>", "<html><body>", "<!-- <head> "})
 	parts = append(parts, rapidPagePart{text: head.Draw(t, "head")})
 	files := map[string][]byte{}
-	for i := range rapid.IntRange(0, 4).Draw(t, "pictures there") {
+	full := rapid.IntRange(0, 3).Draw(t, "full") == 0 // more pictures than the page may hold
+	sizes, there, count := rapid.SampledFrom([]int{1, 900, 120_000, 190_000, 400_000}), rapid.IntRange(0, 4), rapid.IntRange(0, 9)
+	if full {
+		sizes, there, count = rapid.SampledFrom([]int{170_000, 190_000}), rapid.Just(4), rapid.IntRange(8, 14)
+	}
+	for i := range there.Draw(t, "pictures there") {
 		name := fmt.Sprintf("p%d.png", i)
-		size := rapid.SampledFrom([]int{1, 900, 120_000, 190_000, 400_000}).Draw(t, "size")
-		files[name] = bytes.Repeat([]byte{byte('a' + i)}, size)
+		files[name] = bytes.Repeat([]byte{byte('a' + i)}, sizes.Draw(t, "size"))
 		fake.SetVisualImage(chat, name, "image/png", files[name])
 	}
-	for range rapid.IntRange(0, 9).Draw(t, "parts") {
-		if rapid.Bool().Draw(t, "words") {
+	for range count.Draw(t, "parts") {
+		if rapid.Bool().Draw(t, "words") && !full {
 			parts = append(parts, rapidPagePart{text: rapid.SampledFrom([]string{"<p>", "<script>x='", "<style>a{", "<h1>"}).Draw(t, "in") + words.Draw(t, "text")})
 			continue
 		}

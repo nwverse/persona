@@ -184,9 +184,18 @@ func TestRapidOrcaVisualIsOnlyWhatTheLineSays(t *testing.T) {
 	piece := rapid.SampledFrom([]string{"::orca-visual{", "::persona-visual{", "}", `file=`, `title=`, `mode=`, `"`, `'`, " ", "\t", "a.html", "b.HTML",
 		"..", ".", "/", `\`, "C:", "%2e", "．．", "con", "html", "é", "延", "\u202e", "\x00", "\x07", "\u2028", "🙂", "=", "x"})
 	rapid.Check(t, func(t *rapid.T) {
-		line := strings.Join(rapid.SliceOfN(piece, 0, 24).Draw(t, "line"), "")
-		if rapid.Bool().Draw(t, "framed") {
-			line = `::orca-visual{file="` + line + `"}`
+		var line string
+		if rapid.Bool().Draw(t, "good at first") { // with a few things put in or taken out
+			good, _ := rapidDirective(t)
+			runes := []rune(good)
+			for range rapid.IntRange(1, 3).Draw(t, "changes") {
+				at := rapid.IntRange(0, len(runes)).Draw(t, "at")
+				end := min(at+rapid.IntRange(0, 2).Draw(t, "less"), len(runes))
+				runes = slices.Concat(runes[:at], []rune(piece.Draw(t, "more")), runes[end:])
+			}
+			line = string(runes)
+		} else {
+			line = strings.Join(rapid.SliceOfN(piece, 0, 24).Draw(t, "line"), "")
 		}
 		ref, ok := orcaVisualOf(line)
 		if !ok {
@@ -210,9 +219,13 @@ func TestRapidOrcaVisualFileStaysInItsFolder(t *testing.T) {
 	piece := rapid.SampledFrom([]string{"a", "chart", "..", ".", "/", "//", `\`, "C:", "~", "%2e%2e%2f", "%", "．．", "／", "file://", "con", "nul", "com1", "lpt¹",
 		".html", ".HTML", ".htm", ".svg", " ", "\x00", "\n", "\u202e", "\u200b", "é", "e\u0301", "延迟", "-", "_", "?", "#", ":", "*"})
 	rapid.Check(t, func(t *rapid.T) {
-		raw := strings.Join(rapid.SliceOfN(piece, 0, 8).Draw(t, "raw"), "")
-		if rapid.Bool().Draw(t, "html") {
-			raw += ".html"
+		var raw string
+		if rapid.IntRange(0, 3).Draw(t, "how") > 0 { // a good name with one thing in it that may spoil it
+			good := []rune(rapidPageName(t))
+			at := rapid.IntRange(0, len(good)).Draw(t, "at")
+			raw = string(good[:at]) + piece.Draw(t, "thing") + string(good[at:])
+		} else {
+			raw = strings.Join(rapid.SliceOfN(piece, 0, 8).Draw(t, "raw"), "") + rapid.SampledFrom([]string{"", ".html"}).Draw(t, "ending")
 		}
 		name, ok := OrcaVisualFile(raw)
 		if !ok {
