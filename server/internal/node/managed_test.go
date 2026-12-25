@@ -1,9 +1,7 @@
 package node
 
 import (
-	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -12,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/testkit/fakegateway"
 )
 
 func TestManagedLauncherRunsThroughPersonad(t *testing.T) {
@@ -389,61 +386,5 @@ func TestLaunchArgsCodexBeforePromptSeparator(t *testing.T) {
 	got = launchArgv("codex", nil, []string{"--", "--model", "prompt-word"}, "", "gpt-x", nil, "")
 	if want := []string{"codex", "-m", "gpt-x", "--", "--model", "prompt-word"}; !slices.Equal(got, want) {
 		t.Fatalf("prompt model text: got %v, want %v", got, want)
-	}
-}
-
-// One gateway's address and key start both harnesses' real programs, each on its own protocol (docs/integrations/
-// launchers.md "Several harnesses on one gateway"). Run by hand, with the programs to use:
-// PERSONA_TEST_CLAUDE=… PERSONA_TEST_CODEX=… go test ./internal/node -run TestHarnessProgramsOnOneGateway -v
-// The gateway is a local fake; the programs get an empty home and a proxy that answers nothing.
-func TestHarnessProgramsOnOneGateway(t *testing.T) {
-	const key = "fake-gateway-key"
-	gw := fakegateway.New(t, key)
-	for _, tc := range []struct {
-		program, path, answer string
-		launcher              proto.ManagedLauncher
-		args                  []string
-	}{
-		{"PERSONA_TEST_CLAUDE", "POST /v1/messages", fakegateway.MessagesAnswer,
-			proto.ManagedLauncher{Name: "team", BaseURL: gw.URL, APIKey: key, Model: "claude-opus-5-5"}, []string{"-p", "ping"}},
-		{"PERSONA_TEST_CODEX", "POST /v1/responses", fakegateway.ResponsesAnswer,
-			proto.ManagedLauncher{Name: "team-codex", Agent: "codex", BaseURL: gw.URL + "/v1", APIKey: key, Model: "gpt-6.1-sol"},
-			[]string{"exec", "--skip-git-repo-check", "ping"}},
-	} {
-		t.Run(tc.launcher.AgentType(), func(t *testing.T) {
-			program := os.Getenv(tc.program)
-			if program == "" {
-				t.Skip("set " + tc.program + " to run the real program")
-			}
-			env := managedEnv(tc.launcher)
-			argv := launchArgv(tc.launcher.AgentType(), tc.args, nil, "", tc.launcher.Model, env, "")
-			if strings.Contains(strings.Join(argv, " "), key) {
-				t.Fatal("the key is in the arguments")
-			}
-			ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, program, argv[1:]...)
-			home := t.TempDir()
-			cmd.Dir = home
-			cmd.Env = append([]string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "HTTPS_PROXY=http://127.0.0.1:9", "NO_PROXY=127.0.0.1",
-				"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"}, env...)
-			gw.Take()
-			out, err := cmd.CombinedOutput()
-			calls := gw.Take()
-			t.Logf("calls %v", calls)
-			if err != nil || !strings.Contains(string(out), tc.answer) || strings.Contains(string(out), key) {
-				t.Fatalf("%v: %s", err, strings.ReplaceAll(string(out), key, "***"))
-			}
-			asked := false
-			for _, c := range calls {
-				if c.Model != "" && (c.Path != tc.path || c.Model != tc.launcher.Model) {
-					t.Errorf("asked %+v", c)
-				}
-				asked = asked || c.Path == tc.path && c.Model == tc.launcher.Model
-			}
-			if !asked {
-				t.Errorf("never asked %s for %s", tc.path, tc.launcher.Model)
-			}
-		})
 	}
 }

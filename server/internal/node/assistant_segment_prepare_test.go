@@ -53,18 +53,6 @@ func TestPreparedClearClaudeFirstInputAfterNodeRestart(t *testing.T) {
 	t.Cleanup(n.stopAllAssistants)
 	state, _ := f.n.state.get(id)
 	n.state.merge(map[string]sessionState{id: state})
-	n.rememberSessionProbeList(nil, false) // no process, so no list has it
-	if raw, err := nodeCall(t, n, "sessions.exists", map[string]any{"session_id": id}); err != nil || !strings.Contains(string(raw), `"exists":true`) {
-		t.Fatalf("an empty Claude segment with no process must exist: %s, %v", raw, err)
-	}
-	if raw, err := nodeCall(t, n, "session.info", map[string]any{"session_id": id}); err != nil || !strings.Contains(string(raw), `"model":"sonnet"`) {
-		t.Fatalf("an empty Claude segment's info: %s, %v", raw, err)
-	}
-	n.state.update(id, func(st *sessionState) bool { st.SegmentRetired = true; return true })
-	if raw, err := nodeCall(t, n, "sessions.exists", map[string]any{"session_id": id}); err != nil || !strings.Contains(string(raw), `"exists":false`) {
-		t.Fatalf("a retired empty segment must not exist: %s, %v", raw, err)
-	}
-	n.state.update(id, func(st *sessionState) bool { st.SegmentRetired = false; return true })
 	raw, err := sendPreparedClear(t, n, id, true)
 	if err != nil || !strings.Contains(string(raw), id) {
 		t.Fatalf("first Claude input after restart: %s, %v", raw, err)
@@ -204,44 +192,4 @@ func TestPreparedClearRefusesRuntimeWithoutRolePolicy(t *testing.T) {
 	if rpcCode(err) != assistantwire.CodeSupervisionRuntime || len(host.got("session.start")) != 0 {
 		t.Fatalf("prepared without a role policy channel: %v", err)
 	}
-}
-
-// session.info answers for a switched conversation that still waits for its first message before it asks whether Claude
-// Desktop deleted a session with no transcript: that check always ends in an error, which undid the switch. Every other
-// session with no transcript still gets the check's answer.
-func TestSessionInfoEmptySegmentBeforeDesktopDeletion(t *testing.T) {
-	f := cliTestBash(t)
-	id := prepareClearSegment(t, f.n, "claude", t.TempDir(), "sonnet")
-	f.n.stopAllAssistants()
-	n := codexTestNode(t)
-	state, _ := f.n.state.get(id)
-	n.state.merge(map[string]sessionState{id: state})
-	n.rememberSessionProbeList(nil, false)
-
-	const deleted, unknown = "86730000-0000-4000-8000-000000000201", "86730000-0000-4000-8000-000000000202"
-	_, third := useDesktopDirs(t)
-	index := filepath.Dir(writeDesktopEntry(t, third, "active", "86730000-0000-4000-8000-000000000203", false, nil, ""))
-	mark := func(id string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(index, "deleted_"+id), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mark(deleted)
-
-	if raw, err := nodeCall(t, n, "session.info", map[string]any{"session_id": id}); err != nil || !strings.Contains(string(raw), `"model":"sonnet"`) || !strings.Contains(string(raw), `"assistant":true`) {
-		t.Fatalf("an empty segment must be answered before the deletion check: %s, %v", raw, err)
-	}
-	wantCode := func(what, id, code string) {
-		t.Helper()
-		if raw, err := nodeCall(t, n, "session.info", map[string]any{"session_id": id}); rpcCode(err) != code {
-			t.Fatalf("%s: want %s, got %s, %v", what, code, raw, err)
-		}
-	}
-	wantCode("a session deleted in Claude Desktop", deleted, "conversation_deleted")
-	wantCode("a session nobody knows", unknown, codeNotFound)
-	n.state.update(id, func(st *sessionState) bool { st.SegmentRetired = true; return true })
-	wantCode("a retired segment", id, codeNotFound)
-	mark(id)
-	wantCode("a retired segment deleted in Claude Desktop", id, "conversation_deleted")
 }

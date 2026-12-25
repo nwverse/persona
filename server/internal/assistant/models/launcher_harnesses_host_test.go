@@ -362,13 +362,19 @@ func pickerGateway(t *testing.T, f *serviceHost, query string) assistantwire.Lau
 // a refresh asked for while another runs in the background is left to the next one.
 func syncedGateway(t *testing.T, s *Component, f *serviceHost, want func(assistantwire.LauncherGateway) bool) (g assistantwire.LauncherGateway) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	tick, deadline := time.NewTicker(10*time.Millisecond), time.After(10*time.Second)
+	defer tick.Stop()
+	for {
 		s.RefreshZshrcLaunchers(context.Background())
 		if g = pickerGateway(t, f, ""); want(g) {
-			break
+			return g
+		}
+		select {
+		case <-tick.C:
+		case <-deadline:
+			t.Fatalf("the picker did not show the synced launchers: %+v", g)
 		}
 	}
-	return g
 }
 
 func rowOf(g assistantwire.LauncherGateway, runtime string) assistantwire.GatewayHarness {
