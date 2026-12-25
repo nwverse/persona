@@ -26,13 +26,46 @@ type searchIndexPorts struct {
 	MachineID             func(ctx context.Context) string
 	OwnerLines            func(ctx context.Context, c proto.Session, rows []db.SearchItemRow, items []proto.Item)
 	PhysicalAliases       func(machine string) []string
+	PressureCheck         func(ctx context.Context) bool
 	StoreDurable          func() bool
 }
 
-// NewSearchIndex constructs the chat search index on the root's narrow ports.
-func NewSearchIndex(base platform.Base, routes platform.Routes, p SearchIndexPorts) *searchindex.Component {
+// NewSearchIndex constructs the chat search index on the root's narrow ports. Required platform, owner-lookup, and
+// collaborator ports are verified at construction time so none can be silently dropped.
+func NewSearchIndex(base platform.Base, routes platform.Routes, p SearchIndexPorts, opts ...searchindex.Option) *searchindex.Component {
+	requireSearchIndexPorts(base, routes, p)
+	allOpts := make([]searchindex.Option, 0, len(opts)+1)
+	if p.PressureCheck != nil {
+		allOpts = append(allOpts, searchindex.WithPressureCheck(p.PressureCheck))
+	}
+	allOpts = append(allOpts, opts...)
 	return searchindex.NewWithOwners(searchIndexHost{Base: base, Routes: routes, searchIndexPorts: p},
-		p.LogicalIndexCached, p.PhysicalAliases)
+		p.LogicalIndexCached, p.PhysicalAliases, allOpts...)
+}
+
+func requireSearchIndexPorts(base platform.Base, routes platform.Routes, p SearchIndexPorts) {
+	checks := []struct {
+		name string
+		ok   bool
+	}{
+		{"Base", base != nil},
+		{"Routes", routes != nil},
+		{"ConversationAvailable", p.ConversationAvailable != nil},
+		{"ConversationDeleted", p.ConversationDeleted != nil},
+		{"Conversations", p.Conversations != nil},
+		{"DeletionFence", p.DeletionFence != nil},
+		{"DeletionLedger", p.DeletionLedger != nil},
+		{"LogicalIndexCached", p.LogicalIndexCached != nil},
+		{"MachineID", p.MachineID != nil},
+		{"OwnerLines", p.OwnerLines != nil},
+		{"PhysicalAliases", p.PhysicalAliases != nil},
+		{"StoreDurable", p.StoreDurable != nil},
+	}
+	for _, check := range checks {
+		if !check.ok {
+			panic("assembly.NewSearchIndex: missing required port " + check.name)
+		}
+	}
 }
 
 type searchIndexHost struct {
@@ -40,6 +73,8 @@ type searchIndexHost struct {
 	platform.Routes
 	searchIndexPorts
 }
+
+var _ searchindex.Host = searchIndexHost{}
 
 func (h searchIndexHost) ConversationAvailable(ctx context.Context, machine, id string) error {
 	return h.searchIndexPorts.ConversationAvailable(ctx, machine, id)

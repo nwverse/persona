@@ -453,11 +453,10 @@ func (c *Component) retireMemory(ctx context.Context, e *kb.Engine, kind, id str
 	if project == nil {
 		return "", fmt.Errorf("%s: %w", id, kb.ErrNotFound)
 	}
-	authority, ok := c.host.(CallerAuthority)
-	if !ok {
+	if c.callerAuthority == nil {
 		return "", ErrRetireForbidden
 	}
-	facts, err := authority.RetireCallerFacts(ctx)
+	facts, err := c.callerAuthority.RetireCallerFacts(ctx)
 	if err != nil {
 		return "", err
 	}
