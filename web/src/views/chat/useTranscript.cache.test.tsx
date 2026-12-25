@@ -265,15 +265,18 @@ describe("main conversation first-screen cache", () => {
     expect(shown.hasMore).toBe(true);
   });
 
-  it("asks for a turn by its first block, a picture before the words", async () => {
+  const picture = (id: string, seq: number): Item => ({ ...item(id, seq, "", "user"), kind: "image", text: undefined });
+
+  it("asks for a turn by its first block drawn: a picture before the words, not view errors alone", async () => {
     const asked: string[][] = [];
-    render({ isFollowing: () => true, outOfView: (message, running) => { asked.push([message, running]); return message === "ask-2#0"; } });
+    render({ isFollowing: () => true, outOfView: (message, running) => { asked.push([message, running]); return message === "ask-1#0"; } });
     await answer({ history: "v1", items: [item("first", 1)], to_seq: 1, has_more: false });
-    const picture = (id: string, seq: number): Item => ({ ...item(id, seq, "", "user"), kind: "image", text: undefined });
-    const turn = (n: number, seq: number) => [picture(`ask-${n}#0`, seq), item(`ask-${n}#1`, seq, "Question", "user"), ...Array.from({ length: 80 }, (_, step) => item(`step-${n}-${step}`, seq + 1 + step))];
-    push({ history: "v1", items: [...turn(1, 2), ...turn(2, 100), ...turn(3, 200)], from_seq: 1, to_seq: 280 });
-    expect(asked).toEqual([["ask-2#0", "ask-3#0"]]);
-    expect(shown.items[0]!.id).toBe("ask-2#0");
+    const turn = (n: number, seq: number, before: Item) => [before, item(`ask-${n}#1`, seq, "Question", "user"), ...Array.from({ length: 80 }, (_, step) => item(`step-${n}-${step}`, seq + 1 + step))];
+    const errors = (id: string, seq: number) => item(id, seq, "<persona-view-errors>\nBroken\n</persona-view-errors>", "user");
+    push({ history: "v1", items: [...Array.from({ length: 70 }, (_, step) => item(`old-${step}`, step + 2)), ...turn(1, 100, picture("ask-1#0", 100)), ...turn(2, 200, errors("ask-2#0", 200)), ...turn(3, 300, picture("ask-3#0", 300))], from_seq: 1, to_seq: 380 });
+    expect(asked[0]).toEqual(["ask-2#1", "ask-3#0"]);
+    expect(asked.at(-1)).toEqual(["ask-1#0", "ask-3#0"]);
+    expect(shown.items[0]!.id).toBe("ask-1#0");
   });
 
   it("lets a few items go too once more than 2,048 are loaded", async () => {
@@ -287,12 +290,15 @@ describe("main conversation first-screen cache", () => {
     expect(shown.items).toHaveLength(2047);
   });
 
-  it("cuts to the newest items past 2,048 when no turn can go", async () => {
-    render({ isFollowing: () => true, outOfView: () => false });
-    await answer({ history: "v1", items: [item("ask", 1, "Question", "user")], to_seq: 1, has_more: false });
-    push({ history: "v1", items: Array.from({ length: 2047 }, (_, index) => item(`step-${index}`, index + 2)), from_seq: 1, to_seq: 2048 });
+  it.each([
+    ["when no turn can go", false, [item("ask", 1, "Question", "user"), item("say", 1)]],
+    ["when only the first loaded one could, a picture and its words", true, [picture("ask#0", 1), item("ask#1", 1, "Question", "user")]],
+  ])("cuts to the newest items past 2,048 %s", async (_when, out, first) => {
+    render({ isFollowing: () => true, outOfView: () => out });
+    await answer({ history: "v1", items: first, to_seq: 1, has_more: false });
+    push({ history: "v1", items: [item("next-ask", 2, "Question", "user"), ...Array.from({ length: 2045 }, (_, index) => item(`step-${index}`, index + 3))], from_seq: 1, to_seq: 2047 });
     expect(shown.items).toHaveLength(2048);
-    push({ history: "v1", items: [item("next", 2049, "Next", "user")], from_seq: 2048, to_seq: 2049 });
+    push({ history: "v1", items: [item("note", 2048, "Noted", "system")], from_seq: 2047, to_seq: 2048 });
     expect(shown.items).toHaveLength(128);
   });
 

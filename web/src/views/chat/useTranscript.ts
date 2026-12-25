@@ -132,7 +132,8 @@ function followingWindowStart(
     while (at > 0 && rows[at - 1].seq === rows[at].seq) at--;
     return at;
   };
-  const opener = (at: number) => rows.slice(lineStart(at), at + 1).find(isUserInput)!.id; // a picture before the words names the row
+  // The first block drawn names the row: a picture comes before the words, and view errors alone are not drawn.
+  const opener = (at: number) => (rows.slice(lineStart(at), at + 1).find((row) => isUserInput(row) && !viewFeedbackOnly(row)) ?? rows[at]).id;
   const cutsExpanded = (start: number) => {
     const first = rows[start].seq;
     for (const fold of expanded.values()) {
@@ -147,8 +148,8 @@ function followingWindowStart(
     if (++turns < 2) running = opener(at);
     else if (rows.length - at >= FOLLOWING_WINDOW_ITEMS / 2 && (outOfView?.(opener(at), running) ?? true)) start = lineStart(at);
   }
-  if (start < 0 && outOfView && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
-  if (start < 0) { // no safe turn boundary (for example one very long turn): a hard newest window
+  if (start <= 0 && outOfView && rows.length <= FOLLOWING_LIMIT_ITEMS) return 0;
+  if (start <= 0) { // no safe turn boundary (for example one very long turn): a hard newest window
     start = rows.length - FOLLOWING_WINDOW_ITEMS;
     if (cutsExpanded(start)) return 0;
   }
