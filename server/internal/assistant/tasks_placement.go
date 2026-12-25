@@ -947,6 +947,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved) {
 		params["enforce_readonly"] = true
 	}
+	if t.BoundaryConstraints.Active() {
+		params[proto.ParamBoundaryConstraints] = t.BoundaryConstraints.Clone()
+	}
 	deferredImages, _ := params["images"].([]proto.Image)
 	deferredText := agentprompt.DeferredTaskPrompt(prompt, params)
 	companionTarget := t.inPane == "" && !t.backendWorkspace() && params["host"] == proto.HostAgy
@@ -1071,7 +1074,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	finish := func(mid string, sess proto.Session, live bool) (string, string, error) {
 		t.NativePermission = sess.PermissionMode
 		resolved.Workdir = t.Cwd
-		resolved.DelegatedReadScopes = t.DelegatedReadScopes
+		resolved.DelegatedReadScopes, resolved.BoundaryConstraints = t.DelegatedReadScopes, t.BoundaryConstraints.Clone()
 		resolved.Agent, resolved.ActualModel = cmp.Or(sess.Agent, resolved.Agent), sess.Model
 		t.Resolved = &resolved
 		if dispatch := t.Dispatch; dispatch != nil {

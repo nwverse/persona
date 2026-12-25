@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
@@ -383,6 +384,11 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	}
 	if res, refused := s.inboxVisibility().ToolRefusal(ctx, machine, session, origin, name, args); refused {
 		return res
+	}
+	if !assistant {
+		if res, refused := s.boundaryConstraintRefusal(ctx, machine, session, name, args); refused {
+			return res
+		}
 	}
 	if name == "agent_communication" {
 		if assistant {
@@ -828,4 +834,30 @@ func (s *Service) externalSourceToolsNamed(ctx context.Context, names ...string)
 func (s *Service) externalSourceTrackTitle(ctx context.Context, slug string) (string, bool) {
 	entry, ok := s.trackEntryOf(ctx, slug)
 	return entry.Title, ok
+}
+
+func (s *Service) sessionBoundaryConstraints(ctx context.Context, machine, session string) *proto.BoundaryConstraints {
+	r, ok := s.resolvedLaunchFor(ctx, machine, session)
+	if !ok {
+		return nil
+	}
+	var briefBC *proto.BoundaryConstraints
+	if r.Todo != "" {
+		if brief, ok := s.briefOfTodo(r.Todo); ok {
+			briefBC = brief.BoundaryConstraints
+		}
+	}
+	return gates.ResolveSessionBoundary(r.BoundaryConstraints, briefBC)
+}
+
+func (s *Service) boundaryConstraintRefusal(ctx context.Context, machine, session, name string, args json.RawMessage) (proto.ToolResult, bool) {
+	var isConn, known, readOnly bool
+	if s.ext != nil {
+		isConn, known, readOnly = s.ext.ConnectorTool(name), false, false
+		known, readOnly = s.ext.ToolAccess(name)
+	}
+	if reason, refused := gates.RefuseHubTool(s.sessionBoundaryConstraints(ctx, machine, session), name, args, isConn, known, readOnly); refused {
+		return proto.TextResult(reason, true), true
+	}
+	return proto.ToolResult{}, false
 }
