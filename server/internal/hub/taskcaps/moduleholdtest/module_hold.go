@@ -328,6 +328,9 @@ func RunHubScenarios(t *testing.T, h HubHarness) {
 	h.ForgetManager(other)
 	WantFeatures(t, "forgotten manager clears hold", wsFeatures(), nil, []string{"modules", "module.recording"})
 
+	// Expire primary's earlier hold before testing revocation, because revoking the non-builtin default
+	// manager falls back to the built-in default manager.
+	h.AdvanceClock(taskcaps.DefaultModuleHoldWindow)
 	secondary = dialManager(t, h, other, []string{"modules", "module.recording"})
 	WantFeatures(t, "secondary default online before revoke", wsFeatures(), []string{"modules", "module.recording"}, nil)
 	if _, err := h.RevokeManager(t.Context(), other); err != nil {
@@ -335,5 +338,15 @@ func RunHubScenarios(t *testing.T, h HubHarness) {
 	}
 	secondary.disconnect(t, h.WaitOffline)
 	h.AdvanceClock(5 * time.Second)
-	WantFeatures(t, "revoked manager retains no hold", wsFeatures(), nil, []string{"modules", "module.recording"})
+	WantFeatures(t, "revoked secondary manager retains no hold", wsFeatures(), nil, []string{"modules", "module.recording"})
+
+	// With secondary deleted, default ownership falls back to primary; revoking primary itself must also retain no hold.
+	primary = dialManager(t, h, assistantwire.AssistantID, []string{"modules", "module.recording"})
+	WantFeatures(t, "primary default online before revoke", wsFeatures(), []string{"modules", "module.recording"}, nil)
+	if _, err := h.RevokeManager(t.Context(), assistantwire.AssistantID); err != nil {
+		t.Fatalf("revoke %s: %v", assistantwire.AssistantID, err)
+	}
+	primary.disconnect(t, h.WaitOffline)
+	h.AdvanceClock(5 * time.Second)
+	WantFeatures(t, "revoked primary manager retains no hold", wsFeatures(), nil, []string{"modules", "module.recording"})
 }
