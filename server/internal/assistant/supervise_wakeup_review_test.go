@@ -502,7 +502,6 @@ func TestLeaderAgentFinalWakeScreen(t *testing.T) {
 		t.Fatalf("the leader did not receive the idle after its wakeup expired: %q", got)
 	}
 }
-
 func TestUndeliveredDecisionOutboxIsolatesOriginalAsksAndOtherHandoffs(t *testing.T) {
 	t.Setenv("PERSONA_RELAY_ROW_WRITES", "0")
 	database := todoTestDB(t)

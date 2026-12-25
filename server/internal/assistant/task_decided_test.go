@@ -322,15 +322,13 @@ func TestTaskDecidedPreservesExecutionCard(t *testing.T) {
 		}
 	}
 }
-
 func TestTaskDecidedOldRoundDoesNotWriteReplacementAsk(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法")
 	reviewTask(t, s, todo.ID, rolloutDecision())
 	old := askOf(s, todo.ID)
-	if _, err := reviewErr(s, todo.ID, map[string]any{"verdict": "rework", "note": "Revise."}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := reviewErr(s, todo.ID, map[string]any{"verdict": "rework", "note": "Revise."})
+	mustDo(t, err)
 	waitsForReview(t, s, f, todo.ID, "重新考虑")
 	reviewTask(t, s, todo.ID, rolloutDecision())
 	round, sent := old.AskedAt.Format(timeKeyLayout), len(sentToAgent(f))

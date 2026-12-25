@@ -555,7 +555,6 @@ func BenchmarkDeletionRowsDurable(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(st.settingReads.Load())/float64(ops), "db-reads/op")
 }
-
 func TestKeyedResumeBlocksConversationDeletionWhileInFlight(t *testing.T) {
 	shorten(t, &conversationDeleteDrain, 500*time.Millisecond, 2*time.Second)
 	s := newTestService(t, healthHub())

@@ -353,6 +353,18 @@ func (r *decisionAnswerReceipt) Sweepable() bool {
 	return r.Unsettled() && (!r.Rejected() || r.HandbackPending())
 }
 
+// InitialBindMatches reports whether a nil previous intent may replace r: an
+// absent receipt, or the same unbound verifying receipt before its first target bind.
+func (r *decisionAnswerReceipt) InitialBindMatches(next *decisionAnswerReceipt) bool {
+	if r == nil {
+		return true
+	}
+	return r.Delivery == Verifying && r.ProbeID == "" && !r.HandbackPending() &&
+		next != nil && next.Delivery == Verifying && r.Observed != nil && next.Observed != nil &&
+		r.Observed.ID == next.Observed.ID && r.Observed.AskID == next.Observed.AskID &&
+		r.Choice == next.Choice && r.Answer == next.Answer && r.RelayText == next.RelayText && r.DecisionAskedAt.Equal(next.DecisionAskedAt)
+}
+
 // SameAttempt guards every intermediate write, including binding a previously
 // unreadable pipeline on a later scan of this exact ask.
 func (r *decisionAnswerReceipt) SameAttempt(prev *DecisionAnswerReceipt) bool {

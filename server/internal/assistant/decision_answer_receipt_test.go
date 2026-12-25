@@ -163,8 +163,6 @@ func TestRecordedFreeTextRecoveryStaysADirectOwnerMessage(t *testing.T) {
 		t.Fatalf("free-text receipt: %+v", intent)
 	}
 	failSends(f, nil)
-	// A network break alone cannot authorize a retry. Require both the echo
-	// and the guarded send to use the exact original recipient and key.
 	var methods []string
 	for _, method := range []string{proto.MethodSessionEchoStatus, proto.MethodSessionSendUnseen} {
 		f.answerNode(method, func(machine string, raw json.RawMessage) (any, error) {
@@ -179,9 +177,7 @@ func TestRecordedFreeTextRecoveryStaysADirectOwnerMessage(t *testing.T) {
 			return proto.SessionSendReceipt{OK: true}, nil
 		})
 	}
-	if err := s.deliverRecordedDecision(context.Background(), todo.ID, a.AskedAt); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.deliverRecordedDecision(context.Background(), todo.ID, a.AskedAt))
 	if !slices.Equal(methods, []string{proto.MethodSessionEchoStatus, proto.MethodSessionSendUnseen}) {
 		t.Fatalf("unexpected free-text recovery: %v", methods)
 	}
@@ -268,9 +264,7 @@ func TestRecordedDecisionConfirmedWriteNeverRedelivers(t *testing.T) {
 	f.answerNode(proto.MethodSessionEchoStatus, func(string, json.RawMessage) (any, error) {
 		return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
 	})
-	if err := s.deliverRecordedDecision(context.Background(), todo.ID, a.AskedAt); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.deliverRecordedDecision(context.Background(), todo.ID, a.AskedAt))
 	if sends := len(sentToAgent(f)); sends != 1 {
 		t.Fatalf("recovery resent confirmed answer: %d sends", sends)
 	}
@@ -334,11 +328,9 @@ func (st *interruptedDecisionResume) PutAcceptanceSettings(ctx context.Context, 
 		func(a *acceptAsk) *decisionAnswerReceipt { return a.Answer },
 		func() error { return st.database.PutAcceptanceSettings(ctx, asks, outside) })
 }
-
 func (st *interruptedDecisionResume) ReleaseTodoAgent(ctx context.Context, todoID, mid, sid string, at time.Time) error {
 	return deliverytest.ReleaseWithFault(&st.WakeFault, func() error { return st.database.ReleaseTodoAgent(ctx, todoID, mid, sid, at) })
 }
-
 func TestRecordedStoppedDecisionRestartHandsBackOnce(t *testing.T) {
 	deliverytest.CheckHandbackRestart(t, todoTestDB, waitFor, func(t *testing.T, database *db.DB, st Store, stop proto.StopCause) deliverytest.Handback {
 		s, f, todo := newDecisionAnswerServiceOn(t, st)
@@ -366,9 +358,8 @@ func TestRecordedStoppedDecisionRestartHandsBackOnce(t *testing.T) {
 				s = newServiceOn(t, f, database)
 				s.stopSuperviseTimers()
 				setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
-				if _, err := s.acceptAskLocked(todo.ID); err != nil {
-					t.Fatal(err)
-				}
+				_, err := s.acceptAskLocked(todo.ID)
+				mustDo(t, err)
 			},
 			Replay:  func() { s.replayPendingDecisionAnswers(t.Context(), 0) },
 			Wake:    func() { wakeRound(s) },
@@ -377,7 +368,6 @@ func TestRecordedStoppedDecisionRestartHandsBackOnce(t *testing.T) {
 		}
 	})
 }
-
 func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 	deliverytest.CheckAGYDecisionIdentity(t, func(t *testing.T, pane string) deliverytest.AGYDecisionFixture {
 		database := todoTestDB(t)
@@ -459,4 +449,22 @@ func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
 			Sweep: func() { s.replayPendingDecisionAnswers(t.Context(), 0) },
 		}
 	})
+}
+func TestWriteDecisionIntentBindsInitialVerifyingReceipt(t *testing.T) {
+	s, id, at := newTestService(t, healthHub()), "work-0000-0000", time.Now().UTC()
+	s.accept.asks = map[string]*acceptAsk{id: {AskedAt: at}}
+	row := db.TodoDecisionRow{ID: "dec_initial", TodoID: id, AskID: decisionReceiptKey(at), Choice: "A", CreatedAt: at}
+	r := decisionAnswerReceipt{Delivery: "verifying", Choice: row.Choice, Answer: row.Choice, RelayText: "relay", Observed: &row, DecisionAskedAt: at}
+	mustDo(t, s.writeDecisionIntent(context.Background(), id, at, nil, &r))
+	other := r
+	other.Choice = "other"
+	if err := s.writeDecisionIntent(context.Background(), id, at, nil, &other); !errors.Is(err, errAskStale) {
+		t.Fatalf("different receipt allowed: %v", err)
+	}
+	bound := r
+	bound.ProbeMachine, bound.ProbeSession, bound.ProbeID = "box", "s1", "msg-1"
+	mustDo(t, s.writeDecisionIntent(context.Background(), id, at, nil, &bound))
+	if got := s.accept.asks[id].Answer; got == nil || got.ProbeID != "msg-1" {
+		t.Fatalf("bound receipt = %+v", got)
+	}
 }

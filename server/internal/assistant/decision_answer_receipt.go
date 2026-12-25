@@ -453,7 +453,7 @@ func (s *Service) writeDecisionIntent(ctx context.Context, id string, at time.Ti
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	cur := b.asks[id]
-	if cur == nil || !cur.AskedAt.Equal(at) || previous == nil && !cur.AcceptedAt.IsZero() || !cur.Answer.SameAttempt(previous) {
+	if cur == nil || !cur.AskedAt.Equal(at) || previous == nil && !cur.AcceptedAt.IsZero() || previous == nil && !cur.Answer.InitialBindMatches(next) || previous != nil && !cur.Answer.SameAttempt(previous) {
 		return errAskStale
 	}
 	prior := cur.Answer
