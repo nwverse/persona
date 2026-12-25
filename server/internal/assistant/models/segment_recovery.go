@@ -26,7 +26,7 @@ type segmentTurn struct {
 	message             map[string]any // the call's params, never changed here
 	askedModel          string         // the model the message names
 	model, effort, mode string         // the segment's
-	follows             bool           // the conversation follows purpose's default: neither it nor the message has a model of its own
+	follows             bool           // the conversation follows purpose's default: its segment has no model of its own
 }
 
 // params are t's message for another launcher: on the segment's model and effort where the message names none, an effort
@@ -67,7 +67,7 @@ func (c *Component) segmentInstead(ctx context.Context, t segmentTurn) (map[stri
 		_, pinned := c.DirectionModelPin(ctx, t.sid)
 		t.follows = !pinned // a pinned direction lead follows no default
 	}
-	if t.follows && c.runsDefault(ctx, t) {
+	if t.follows && t.askedModel == "" && c.runsDefault(ctx, t) {
 		if next, err := c.defaultInstead(ctx, t, c.DefaultOf(t.purpose)); next != nil || err != nil {
 			return next, err
 		}
@@ -117,7 +117,8 @@ func (c *Component) resetTakes(ctx context.Context, t segmentTurn, name string, 
 	return err == nil && e == t.engine && !c.LeavesPrivateProfile(ctx, t.cur, ModelPick{Launcher: name}) // else a transcript name can't resume
 }
 
-// settingDefault is the launcher purpose is set to on machine, a composite's (kind "fallback") as the member it runs now.
+// settingDefault is the launcher purpose is set to on machine: a composite's (kind "fallback") as the member it runs now,
+// an execution pool's as its candidate.
 func (c *Component) settingDefault(ctx context.Context, purpose, machine string) (string, error) {
 	b, err := c.ResolveModel(ctx, purpose)
 	if err != nil {
@@ -127,6 +128,11 @@ func (c *Component) settingDefault(ctx context.Context, purpose, machine string)
 		return "", err
 	} else if composite {
 		b = member
+	} else if p, err := c.ModelPurposeDef(ctx, purpose); err == nil {
+		p.MachineID = cmp.Or(machine, p.MachineID)
+		if candidate, ok := c.purposePoolBinding(ctx, p); ok {
+			b = candidate
+		}
 	}
 	name, _ := strings.CutPrefix(b.Provider, "launcher.")
 	return name, nil
@@ -153,14 +159,14 @@ func (c *Component) runsDefault(ctx context.Context, t segmentTurn) bool {
 }
 
 // defaultInstead is t's message on what def runs on right now, nil when that is the segment's own launcher or can't go on
-// with the segment.
+// with the segment. A backup may be another model of the same launcher.
 func (c *Component) defaultInstead(ctx context.Context, t segmentTurn, def *Default) (map[string]any, error) {
 	b, err := def.resolve(WithPoolMachine(ctx, t.exec))
 	if err != nil {
 		return nil, nil
 	}
 	name, _ := strings.CutPrefix(b.Provider, "launcher.")
-	if ok, _ := c.segmentRuns(ctx, t, name); !ok || c.ModelPickRefusal(ctx, t.exec, name, c.host.Lang(ctx), false) != nil {
+	if ok, _ := c.segmentRuns(ctx, t, name); !ok && (name != t.cur.Launcher || def.sel.fallbackLabel == "") || c.ModelPickRefusal(ctx, t.exec, name, c.host.Lang(ctx), false) != nil {
 		return nil, nil
 	}
 	next := t.params(false)
@@ -172,10 +178,11 @@ func (c *Component) defaultInstead(ctx context.Context, t segmentTurn, def *Defa
 
 // recoverSegmentLauncher is finishConversationModel for t: when the computer doesn't list the segment's launcher, it looks
 // again for the recovery time, then takes the first of the substitutes the owner configured that can go on with the
-// segment, or else the default the conversation follows. With none, nothing is sent and the error says why. Neither, when
-// the launcher is there, or nothing proves that it is not (the computer's list can't be read), or it is a managed one that
-// can't run there, which the send itself refuses in its own words, or the conversation is on its way to another launcher.
-// Only the first message waits, when the conversation then runs on another launcher.
+// segment, or else the default the conversation follows. With none, nothing is sent and the error says why. One that is
+// there but can't run the assistant, or a managed one that can't run on the computer, gives way to a substitute at once;
+// without one the send itself refuses it in its own words. Neither, when the launcher runs, or nothing proves that it does
+// not (the computer's list can't be read), or the conversation is on its way to another launcher. Only the first message
+// waits, when the conversation then runs on another launcher.
 func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (map[string]any, error) {
 	name, machine := t.cur.Launcher, t.exec
 	wait, substitutes := c.LauncherRecovery(ctx, machine, name)
@@ -183,15 +190,18 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		return nil, nil
 	}
 	r := c.MainChatFitState(ctx, machine, name, false)
-	if r.Fit != MainChatGone {
-		return nil, nil
+	if r.Fit == MainChatFits || LocalNodeRefused(r.refusal) {
+		return nil, nil // it runs, or the user updates that computer
 	}
 	if switching, _ := c.conversationMoving(t.machine, t.sid); switching {
 		return nil, nil
 	}
-	def := c.DefaultOf(t.purpose)
-	missing := r.Transient // else out of scope
-	if missing && wait > 0 && !c.ranInstead(ctx, t, def, substitutes) {
+	missing := r.Fit == MainChatGone && r.Transient
+	if missing && ctx.Value(recoveryWaitedKey{}) == true {
+		if r = c.MainChatFitState(ctx, machine, name, true); r.Fit != MainChatGone || r.DiscoveryErr != nil {
+			return nil, nil
+		}
+	} else if missing && wait > 0 && !c.ranInstead(ctx, t, substitutes) {
 		c.host.Logf("[%s] switched conversation's launcher %s is missing; refreshing discovery for up to %s", machine, name, wait)
 		r = c.WaitMainChatLauncher(ctx, machine, name, wait)
 		if err := ctx.Err(); err != nil {
@@ -217,28 +227,17 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		return nil, err
 	}
 	if to != "" {
-		next := t.params(true)
-		if err := PreservePermissionMode(next, func() error {
-			_, err := c.runInstead(ctx, machine, t.purpose, name, to, true, next)
-			return err
-		}); err != nil {
-			return nil, err
-		}
-		return next, nil
+		return c.substituteInstead(ctx, t, to)
 	}
 	d, _ := c.host.Device(ctx, machine)
 	args := i18n.Args{"launcher": name, "machine": textfmt.FirstNonEmpty(d.Name, machine)}
-	if t.follows {
-		if next, err := c.defaultInstead(ctx, t, def); err != nil {
-			return nil, err
-		} else if next != nil {
-			args["to"] = next["launcher"]
-			LeaveLauncherNote(ctx, i18n.T(c.host.Lang(ctx), "assistant-start.launcher_swapped", args))
-			return next, nil
-		}
-	}
 	if !missing {
 		return nil, nil
+	}
+	if t.follows {
+		if next, err := c.followedInstead(ctx, t, args); next != nil || err != nil {
+			return next, err
+		}
 	}
 	if left != "" {
 		args["to"] = left
@@ -247,9 +246,67 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 	return nil, i18n.Err("assistant-start.launcher_no_substitute", args)
 }
 
-// ranInstead reports whether t's conversation last ran on one of substitutes, or on the default def it follows, in place
-// of the segment's launcher: an earlier message waited for that already.
-func (c *Component) ranInstead(ctx context.Context, t segmentTurn, def *Default, substitutes []string) bool {
+// substituteInstead is t's message on launcher to in place of the segment's: with the message's or the segment's model
+// where to has it, and the note that says so.
+func (c *Component) substituteInstead(ctx context.Context, t segmentTurn, to string) (map[string]any, error) {
+	next := t.params(true)
+	if err := PreservePermissionMode(next, func() error {
+		_, err := c.runInstead(ctx, t.exec, t.purpose, t.cur.Launcher, to, true, next)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
+
+// followedInstead is t's message on the default its conversation follows, nil when that can't go on with the segment: on
+// the default's model, or on the one the message names. args are the note's.
+func (c *Component) followedInstead(ctx context.Context, t segmentTurn, args i18n.Args) (map[string]any, error) {
+	def := c.DefaultOf(t.purpose)
+	next, err := c.defaultInstead(ctx, t, def)
+	if next == nil || err != nil {
+		return nil, err
+	}
+	to, _ := next["launcher"].(string)
+	if t.askedModel != "" {
+		def.ReleaseProbe()
+		return c.substituteInstead(ctx, t, to)
+	}
+	args["to"] = to
+	LeaveLauncherNote(ctx, i18n.T(c.host.Lang(ctx), "assistant-start.launcher_swapped", args))
+	return next, nil
+}
+
+type recoveryWaitedKey struct{}
+
+// QueuedSegmentSend finishes p, a queued message, for the active segment of switched conversation sid that takes it. What
+// was resolved when it was queued no longer counts: only its content travels, and it runs on the segment's launcher and
+// settings, or, while that launcher can't take it, on what a message sent now would run on (segmentInstead), but without
+// its wait: the message waited when it was sent, or for the switch. own reports a segment with a model or an external
+// launcher of its own, whose execution the caller puts on p. A choice that no longer checks goes on as before rather than
+// holding the queue.
+func (c *Component) QueuedSegmentSend(ctx context.Context, purpose, machine, sid, execMachine string, cur ModelPick, engine, mode string, follows bool, p map[string]any, checkEngine func(string) (string, error)) (own bool) {
+	for _, key := range []string{"launcher", "model", "effort", "permission_mode", "config_dir", "model_fingerprint", "proc_fingerprint", "runtime", "external", "exec"} {
+		delete(p, key)
+	}
+	_, done, err := c.ApplyLogicalSegmentDefault(context.WithValue(ctx, recoveryWaitedKey{}, true), purpose, machine, sid, execMachine,
+		cur.Launcher, engine, cur.Runtime, cur.Channel, cur.Model, cur.Effort, mode, "", "", false, follows, p, checkEngine)
+	if err != nil {
+		c.host.Logf("[%s] %s: queued input's segment model: %v", machine, textfmt.Short(sid), err)
+	}
+	if done && err == nil {
+		if _, set := p["model"]; !set {
+			p["model"] = "" // the launcher's own default, sent as before
+		}
+		return false
+	}
+	p["launcher"], p["model"], p["effort"], p["permission_mode"] = cur.Launcher, cur.Model, cur.Effort, mode
+	return true
+}
+
+// ranInstead reports whether t's conversation last ran on one of substitutes, or on the default it follows, in place of
+// the segment's launcher: an earlier message waited for that already.
+func (c *Component) ranInstead(ctx context.Context, t segmentTurn, substitutes []string) bool {
 	row, known := c.host.Session(ctx, t.machine, t.sid)
 	if !known || row.Launcher == "" || row.Launcher == t.cur.Launcher {
 		return false
@@ -260,7 +317,7 @@ func (c *Component) ranInstead(ctx context.Context, t segmentTurn, def *Default,
 	if !t.follows {
 		return false
 	}
-	b, err := def.resolve(WithPoolMachine(ctx, t.exec))
+	b, err := c.DefaultOf(t.purpose).resolve(WithPoolMachine(ctx, t.exec))
 	return err == nil && b.Provider == LauncherProvider(row.Launcher)
 }
 

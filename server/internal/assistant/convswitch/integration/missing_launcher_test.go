@@ -159,6 +159,49 @@ func TestMessageThatHandsOffAMissingLauncher(t *testing.T) {
 	}
 }
 
+// The first message after a switch goes through the queue, which puts the segment's own launcher on it again. When the
+// computer doesn't list that one any more, the queue delivers the message on the substitute too.
+func TestQueuedMessageGoesToTheSubstitute(t *testing.T) {
+	ctx := t.Context()
+	poll, second := models.LauncherRecoveryWaits()
+	oldPoll, oldSecond := *poll, *second
+	*poll, *second = time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { *poll, *second = oldPoll, oldSecond })
+	hub := newSwitchHealthTestHub(proto.LauncherCheck{OK: true}, "chat", "active")
+	hub.launchers = slices.DeleteFunc(hub.launchers, func(l proto.Launcher) bool { return l.Name == "claude-work" })
+	hub.launchers = append(hub.launchers, proto.Launcher{Name: "codex", Source: "zshrc", Agent: "codex"}) // the computer's own list came
+	hub.engines["work-gateway"] = "claude"
+	hub.recovery = map[string]assistantwire.LauncherRecovery{"server": {WaitSeconds: 1, Fallbacks: map[string][]string{"claude-work": {"work-gateway"}}}}
+	svc, st := setupSwitchHealthService(t, hub, nil, nil)
+	conv := switchedAliasRoot("server")
+	conv.Segments[1].Launcher = "claude-work"
+	conv.Switch = &db.ConversationSwitch{OperationID: "change", ExpectedEpoch: 1, SourceSegment: "first", TargetSegment: "second", Phase: "active", Request: json.RawMessage(`{"launcher":"claude-work"}`), CreatedAt: time.Now()}
+	st.putConv(conv)
+	must(t, st.PutConversationHandoff(ctx, "server", "chat", "change", json.RawMessage(`{}`)))
+
+	p, err := svc.SendParams(ctx, assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
+	must(t, err)
+	p["session_id"], p["client_msg_id"] = "chat", "message"
+	var reply struct {
+		Queued bool `json:"queued"`
+	}
+	if err := svc.Call(ctx, "server", assistant.DeviceAssistantSend, p, &reply); err != nil || !reply.Queued {
+		t.Fatalf("send: queued %v (%v), want it queued", reply.Queued, err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); svc.Run(runCtx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	select {
+	case sent := <-hub.sendCh:
+		if sent.SessionID != "active" || sent.ClientMsgID != "message" || sent.Launcher != "work-gateway" {
+			t.Fatalf("delivered %+v, want the message on work-gateway", sent)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the queued message was not delivered")
+	}
+}
+
 // Deleting a managed launcher moves its switched conversations to a default of the same agent, unless the owner
 // configured substitutes for it: their next message takes those.
 func TestSwitchedConversationAfterItsLauncherIsDeleted(t *testing.T) {

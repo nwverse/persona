@@ -75,6 +75,7 @@ type segmentCase struct {
 	unread      bool   // the managed launchers can't be read
 	pinned      bool   // it is a direction lead with a pin
 	failing     bool   // own fails its health check
+	unfit       bool   // own is there, and can't run the assistant
 	moving      string // the phase of a switch under way
 }
 
@@ -83,7 +84,11 @@ func (tc segmentCase) component(t *testing.T) *Component {
 	f := newFakeHub().withMachine()
 	f.launcherList = []proto.Launcher{{Name: "claude"}}
 	for _, n := range tc.listed {
-		f.launcherList = append(f.launcherList, segmentLaunchers[n])
+		l := segmentLaunchers[n]
+		if tc.unfit && n == "own" {
+			l = proto.Launcher{Name: "own", Agent: "claude", Source: "adapter"} // a runtime without the capability
+		}
+		f.launcherList = append(f.launcherList, l)
 	}
 	f.agentModels = map[string][]proto.AgentModel{"same": {{ID: "m-kept"}}, "same2": {{ID: "m-kept"}}}
 	if tc.substitutes != nil {
@@ -162,21 +167,23 @@ func TestSwitchedConversationWithoutItsLauncher(t *testing.T) {
 		note    string // what the note names, "" for none
 		refusal string
 	}{
-		"listed":                            {segmentCase: segmentCase{listed: []string{"own", "same"}, def: "same", model: "m", substitutes: []string{"same"}}, want: "own"},
-		"hidden":                            {segmentCase: segmentCase{listed: []string{"own", "same"}, hidden: []string{"own"}, def: "same", model: "m", substitutes: []string{"same"}}, want: "own"},
-		"the first substitute":              {segmentCase: segmentCase{listed: []string{"same", "same2"}, def: "same", model: "m-kept", substitutes: []string{"same2", "same"}}, want: "same2", model: "m-kept", note: "same2"},
-		"a substitute without its model":    {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m-gone", substitutes: []string{"same"}}, want: "same", note: "m-gone"},
-		"a substitute has the asked model":  {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m-gone", asked: "m-kept", substitutes: []string{"same"}}, want: "same", model: "m-kept", note: "same"},
-		"the default is another agent":      {segmentCase: segmentCase{listed: []string{"other", "same"}, def: "other", model: "m-kept", substitutes: []string{"same"}}, want: "same", model: "m-kept", note: "same"},
-		"substitutes that can't go on":      {segmentCase: segmentCase{listed: []string{"other", "adapter", "same"}, def: "same", model: "m-kept", substitutes: []string{"own", "missing", "other", "adapter", "same"}}, want: "same", model: "m-kept", note: "same"},
-		"only substitutes that can't go on": {segmentCase: segmentCase{listed: []string{"other", "adapter", "same"}, def: "same", model: "m", substitutes: []string{"other", "adapter"}}, refusal: "assistant-start.launcher_no_substitute"},
-		"none configured":                   {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m"}, refusal: "assistant-start.launcher_no_substitute"},
-		"none configured, a model asked":    {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", asked: "m-kept"}, refusal: "assistant-start.launcher_no_substitute"},
-		"none configured, no model pinned":  {segmentCase: segmentCase{listed: []string{"same"}, def: "same"}, refusal: "assistant-start.launcher_no_substitute"},
-		"none, the default another agent":   {segmentCase: segmentCase{listed: []string{"other"}, def: "other", model: "m"}, refusal: "assistant-start.launcher_no_substitute"},
-		"the managed launchers unread":      {segmentCase: segmentCase{listed: []string{"same"}, managed: []string{"own"}, def: "same", model: "m", substitutes: []string{"same"}, unread: true}, want: "own"},
-		"a switch is on its way":            {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", moving: "preparing"}, want: "own"}, // it waits in the queue
-		"a switch is done":                  {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", moving: "active"}, refusal: "assistant-start.launcher_no_substitute"},
+		"listed":                             {segmentCase: segmentCase{listed: []string{"own", "same"}, def: "same", model: "m", substitutes: []string{"same"}}, want: "own"},
+		"hidden":                             {segmentCase: segmentCase{listed: []string{"own", "same"}, hidden: []string{"own"}, def: "same", model: "m", substitutes: []string{"same"}}, want: "own"},
+		"the first substitute":               {segmentCase: segmentCase{listed: []string{"same", "same2"}, def: "same", model: "m-kept", substitutes: []string{"same2", "same"}}, want: "same2", model: "m-kept", note: "same2"},
+		"a substitute without its model":     {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m-gone", substitutes: []string{"same"}}, want: "same", note: "m-gone"},
+		"a substitute has the asked model":   {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m-gone", asked: "m-kept", substitutes: []string{"same"}}, want: "same", model: "m-kept", note: "same"},
+		"the default is another agent":       {segmentCase: segmentCase{listed: []string{"other", "same"}, def: "other", model: "m-kept", substitutes: []string{"same"}}, want: "same", model: "m-kept", note: "same"},
+		"substitutes that can't go on":       {segmentCase: segmentCase{listed: []string{"other", "adapter", "same"}, def: "same", model: "m-kept", substitutes: []string{"own", "missing", "other", "adapter", "same"}}, want: "same", model: "m-kept", note: "same"},
+		"only substitutes that can't go on":  {segmentCase: segmentCase{listed: []string{"other", "adapter", "same"}, def: "same", model: "m", substitutes: []string{"other", "adapter"}}, refusal: "assistant-start.launcher_no_substitute"},
+		"none configured":                    {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m"}, refusal: "assistant-start.launcher_no_substitute"},
+		"none configured, a model asked":     {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", asked: "m-kept"}, refusal: "assistant-start.launcher_no_substitute"},
+		"none configured, no model pinned":   {segmentCase: segmentCase{listed: []string{"same"}, def: "same"}, refusal: "assistant-start.launcher_no_substitute"},
+		"none, the default another agent":    {segmentCase: segmentCase{listed: []string{"other"}, def: "other", model: "m"}, refusal: "assistant-start.launcher_no_substitute"},
+		"the managed launchers unread":       {segmentCase: segmentCase{listed: []string{"same"}, managed: []string{"own"}, def: "same", model: "m", substitutes: []string{"same"}, unread: true}, want: "own"},
+		"there, but can't run the assistant": {segmentCase: segmentCase{listed: []string{"own", "same"}, def: "other", model: "m-kept", substitutes: []string{"same"}, unfit: true}, want: "same", model: "m-kept", note: "same"},
+		"the same without a substitute":      {segmentCase: segmentCase{listed: []string{"own", "same"}, def: "same", model: "m", unfit: true}, want: "own"},  // the send refuses it itself
+		"a switch is on its way":             {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", moving: "preparing"}, want: "own"}, // it waits in the queue
+		"a switch is done":                   {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m", moving: "active"}, refusal: "assistant-start.launcher_no_substitute"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, note := WithLauncherNote(t.Context())
@@ -250,11 +257,12 @@ func TestSwitchedConversationTakesWhatStandsInForTheDefault(t *testing.T) {
 		"no backup but a substitute":    {segmentCase: segmentCase{listed: []string{"same2"}, def: "own", backup: "same", follows: true, substitutes: []string{"same2"}}, want: "same2", note: "same2"},
 		"the managed launchers unread":  {segmentCase: segmentCase{listed: []string{"same"}, managed: []string{"own"}, def: "own", backup: "same", follows: true, unread: true}, want: "own"},
 
-		"on another one, the default runs":         {segmentCase: segmentCase{listed: []string{"same", "same2"}, def: "same2", backup: "same", follows: true}, want: "same2", note: "same2"},
-		"on another one, the default's backup":     {segmentCase: segmentCase{listed: []string{"same"}, def: "same2", backup: "same", follows: true}, want: "same", note: "same"},
-		"on another one with a substitute":         {segmentCase: segmentCase{listed: []string{"same", "same2"}, def: "same2", follows: true, substitutes: []string{"same"}}, want: "same", note: "same"},
-		"on another one that is there":             {segmentCase: segmentCase{listed: []string{"own", "same2"}, def: "same2", follows: true}, want: "own"},
-		"on another one, a default of other agent": {segmentCase: segmentCase{listed: []string{"other"}, def: "other", follows: true}},
+		"on another one, the default runs":          {segmentCase: segmentCase{listed: []string{"same", "same2"}, def: "same2", backup: "same", follows: true}, want: "same2", note: "same2"},
+		"on another one, the default's backup":      {segmentCase: segmentCase{listed: []string{"same"}, def: "same2", backup: "same", follows: true}, want: "same", note: "same"},
+		"on another one with a substitute":          {segmentCase: segmentCase{listed: []string{"same", "same2"}, def: "same2", follows: true, substitutes: []string{"same"}}, want: "same", note: "same"},
+		"on another one that is there":              {segmentCase: segmentCase{listed: []string{"own", "same2"}, def: "same2", follows: true}, want: "own"},
+		"on another one, the message names a model": {segmentCase: segmentCase{listed: []string{"same"}, def: "same", follows: true, asked: "m-kept"}, want: "same", note: "same"},
+		"on another one, a default of other agent":  {segmentCase: segmentCase{listed: []string{"other"}, def: "other", follows: true}},
 
 		"a composite's member runs":       {segmentCase: segmentCase{listed: []string{"own", "same"}, def: "combo", members: []string{"own", "same"}, follows: true}, want: "own"},
 		"a later member runs, and stays":  {segmentCase: segmentCase{listed: []string{"own", "same"}, def: "combo", members: []string{"same", "own"}, follows: true}, want: "own"},
@@ -391,12 +399,12 @@ func TestSwitchedConversationRunsOnlyOnWhatTheOwnerChose(t *testing.T) {
 		if !slices.Contains(tc.listed, tc.def) && slices.Contains(tc.listed, tc.backup) {
 			standIn = tc.backup
 		}
-		follows := tc.follows && !tc.pinned && tc.model == "" && tc.asked == ""
+		follows := tc.follows && !tc.pinned && tc.model == ""
 		want := "" // refused
 		switch i := slices.IndexFunc(tc.substitutes, canGoOn); {
 		case tc.unread || slices.Contains(tc.listed, "own"):
 			want = "own"
-		case follows && tc.def == "own" && canGoOn(standIn):
+		case follows && tc.asked == "" && tc.def == "own" && canGoOn(standIn):
 			want = standIn
 		case i >= 0:
 			want = tc.substitutes[i]
@@ -405,8 +413,9 @@ func TestSwitchedConversationRunsOnlyOnWhatTheOwnerChose(t *testing.T) {
 		}
 		got, p, err := tc.send(t.Context(), tc.component(t))
 		if want == "" {
-			if err == nil {
-				rt.Fatalf("%+v: on %q with %v, want a refusal", tc, got, p)
+			var refusal *i18n.Message
+			if !errors.As(err, &refusal) || refusal.Key != "assistant-start.launcher_no_substitute" {
+				rt.Fatalf("%+v: on %q with %v (%v), want a refusal", tc, got, p, err)
 			}
 		} else if err != nil || got != want || p["launcher"] != want {
 			rt.Fatalf("%+v: on %q with %v (%v), want %s", tc, got, p, err, want)
@@ -487,6 +496,85 @@ func TestSubstituteForADeletedLauncherOfTheSameAgent(t *testing.T) {
 		err := c.FinishAndCheckSendModel(t.Context(), "server", "side", "assistant", p, true, false)
 		if got := p["launcher"]; want != "" && (err != nil || got != want) || want == "" && err == nil {
 			t.Errorf("a %q conversation: on %v (%v), want %q", agent, got, err, want)
+		}
+	}
+}
+
+// The default's backup may be another model of the same launcher: a switched conversation takes it as well.
+func TestSwitchedConversationTakesABackupModelOfItsLauncher(t *testing.T) {
+	for limited, want := range map[bool]string{false: "m-main", true: "m-backup"} {
+		tc := segmentCase{listed: []string{"own"}, def: "own", follows: true}
+		c := tc.component(t)
+		if err := c.PutSetting(t.Context(), ModelRecordKey("assistant"), ModelRecord{
+			Revision: 2, Binding: assistantwire.ModelBinding{Provider: "launcher.own", Model: "m-main"},
+			Fallbacks: &[]assistantwire.PurposeFallbackBinding{{Provider: "launcher.own", Model: "m-backup"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if limited {
+			for i, reply := range []string{"reply-1", "reply-2"} { // one alone does not count
+				c.PurposeHealthState().RecordObservedFailure(PurposeHealthKey{Purpose: "assistant", Provider: "launcher.own", Model: "m-main"},
+					assistantwire.PurposeFailureRateLimit, "upstream rate limited (429)", reply, time.Now().Add(time.Duration(i-1)*5*time.Second), nil)
+			}
+		}
+		if got, p, err := tc.send(t.Context(), c); err != nil || got != "own" || p["model"] != want {
+			t.Errorf("over its limit %v: on %q with %v (%v), want own with %s", limited, got, p, err, want)
+		}
+	}
+}
+
+// Clearing the pick of a conversation whose default is an execution pool writes the pool's candidate, not the model record
+// under it.
+func TestResetLogicalPickWritesThePoolsCandidate(t *testing.T) {
+	tc := segmentCase{listed: []string{"own", "same", "same2"}, def: "same", follows: true}
+	c := tc.component(t)
+	c.poolPort = &fakePurposePoolPort{results: map[string]proto.ExecutionPoolResolveResult{
+		"chat": {PoolID: "chat", Kind: proto.ExecutionPoolNode, Launcher: "same2", Verdict: proto.CombinationVerdict{Level: proto.CombinationAllowed}},
+	}}
+	if err := c.PutSetting(t.Context(), ModelRecordKey(PurposeMain), ModelRecord{Revision: 1, Pool: "chat"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.ResetLogicalPick(t.Context(), PurposeMain, true, "server", "server", "own", "claude", "claude", "shell:own", segmentEngine); got.Launcher != "same2" {
+		t.Fatalf("wrote %+v, want the pool's candidate same2", got)
+	}
+}
+
+// A message the queue delivers runs on what one sent now would, without the wait: it waited before it was queued. Refused,
+// it goes to its own launcher as before, and the node says what is wrong.
+func TestQueuedSegmentSend(t *testing.T) {
+	shortenM7(t, &launcherRecoverySecond, time.Minute) // a wait would outlast the test
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	for name, tc := range map[string]struct {
+		segmentCase
+		want  string
+		model string
+		own   bool // the caller puts the segment's execution on it
+	}{
+		"its launcher runs":          {segmentCase: segmentCase{listed: []string{"own"}, def: "same"}, want: "own"},
+		"with a model of its own":    {segmentCase: segmentCase{listed: []string{"own"}, def: "same", model: "m"}, want: "own", model: "m", own: true},
+		"a substitute":               {segmentCase: segmentCase{listed: []string{"same"}, def: "other", model: "m-kept", substitutes: []string{"same"}}, want: "same", model: "m-kept"},
+		"no substitute":              {segmentCase: segmentCase{listed: []string{"same"}, def: "same", model: "m"}, want: "own", model: "m", own: true},
+		"the default's backup":       {segmentCase: segmentCase{listed: []string{"same"}, def: "own", backup: "same", follows: true}, want: "same"},
+		"it follows, on another one": {segmentCase: segmentCase{listed: []string{"same"}, def: "same", follows: true}, want: "same"},
+	} {
+		c := tc.component(t)
+		p := map[string]any{"text": "continue", "launcher": "queued-with", "model": "queued-model", "exec": "queued", "model_fingerprint": "queued"}
+		own := c.QueuedSegmentSend(ctx, "assistant", "server", "chat", "server",
+			ModelPick{Launcher: "own", Runtime: "claude", Channel: "shell:own", Model: tc.model, Effort: "high"}, "claude", "plan", tc.follows, p, segmentEngine)
+		if p["launcher"] != tc.want || p["model"] != tc.model && !(tc.model == "" && p["model"] == "") || own != tc.own || p["permission_mode"] != "plan" || p["model_fingerprint"] == "queued" {
+			t.Errorf("%s: delivered with %v, own %v; want %s with the model %q, own %v", name, p, own, tc.want, tc.model, tc.own)
+		}
+	}
+}
+
+// A message on a pick whose launcher is gone waits in the queue once the conversation switches away from it.
+func TestPickedLauncherGoneDuringASwitch(t *testing.T) {
+	for phase, refused := range map[string]bool{"": true, "preparing": false} {
+		tc := segmentCase{listed: []string{"same"}, def: "same", moving: phase}
+		err := tc.component(t).ApplySendOnPick(t.Context(), "server", "chat", "assistant", map[string]any{"text": "continue"}, ModelPick{MachineID: "server", Launcher: "own"}, i18n.En)
+		if (err != nil) != refused {
+			t.Errorf("switch %q: %v, want refused %v", phase, err, refused)
 		}
 	}
 }

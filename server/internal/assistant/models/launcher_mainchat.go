@@ -372,7 +372,7 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	r := c.MainChatFitState(ctx, machine, name, false)
 	wait, fallbacks := c.LauncherRecovery(ctx, machine, name)
 	recovered := r.Fit == MainChatGone && r.Transient && wait > 0
-	if recovered && sid != "" {
+	if r.Fit != MainChatFits && sid != "" {
 		if switching, _ := c.conversationMoving(machine, sid); switching {
 			return "", nil // the message waits for the switch in the queue
 		}

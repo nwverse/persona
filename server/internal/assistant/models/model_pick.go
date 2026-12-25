@@ -419,6 +419,9 @@ func (c *Component) ApplySendOnPick(ctx context.Context, machine, sid, purpose s
 		}
 	} else {
 		if err := c.ModelPickRefusal(ctx, machine, pick.Launcher, lang, true); err != nil {
+			if switching, _ := c.conversationMoving(machine, sid); switching {
+				return nil // the message waits in the queue for the switch away from it, and runs on that one's launcher
+			}
 			return err
 		}
 		pick.MachineID = machine
@@ -743,7 +746,7 @@ func (c *Component) ApplyLogicalSegmentDefault(
 				machine: machine, sid: sid, exec: execMachine, purpose: purpose, engine: curEngine, checkEngine: checkEngine,
 				cur:     ModelPick{Launcher: curLauncher, Runtime: curRuntime, Channel: curChannel},
 				message: p, askedModel: askedModel, model: curModel, effort: curEffort, mode: curPermMode,
-				follows: follows && askedModel == "" && curModel == "",
+				follows: follows && curModel == "",
 			})
 			if err != nil {
 				return curLauncher, true, err
