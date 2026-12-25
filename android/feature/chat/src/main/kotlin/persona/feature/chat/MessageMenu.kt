@@ -319,8 +319,9 @@ internal fun MessageMenuSheet(
                 MessageAction.SelectMessages -> onSelectMessages?.invoke(at)
                 MessageAction.Quote -> onQuote(at)
                 MessageAction.Share -> {
-                    if (pictures != null) { sharing = messagePicture(at, pictures) }
-                    else if (!shareText(context, withPages(at.text, at))) { onNotice(resources.getString(R.string.chat_menu_no_share)) }
+                    val words = withPages(at.text, at)
+                    if (pictures != null) { sharing = messagePicture(at, pictures, sharedText = words) }
+                    else if (!shareText(context, words)) { onNotice(resources.getString(R.string.chat_menu_no_share)) }
                 }
                 MessageAction.Star -> onStar?.invoke(at, false)
                 MessageAction.Unstar -> onStar?.invoke(at, true)
@@ -389,9 +390,9 @@ internal fun MessageMenuSheet(
     sharing?.let { MessageSharePage(it, onDismiss = { sharing = null }) }
 }
 
-/** The message [target] as its picture says it, from [source]'s conversation. */
-internal fun messagePicture(target: MessageTarget, source: ShareCardSource): MessagePicture =
-    MessagePicture(target.text, target.user, source.source, persona.core.contracts.parseTime(target.time), source.agent, source.mark)
+/** The message [target] as its picture says it, from [source]'s conversation; [sharedText] is what Share Text sends. */
+internal fun messagePicture(target: MessageTarget, source: ShareCardSource, sharedText: String = target.text): MessagePicture =
+    MessagePicture(target.text, target.user, source.source, persona.core.contracts.parseTime(target.time), source.agent, source.mark, sharedText)
 
 internal enum class MessageAction(@StringRes val label: Int, val placement: PlacementAction) {
     Copy(R.string.chat_menu_copy, MessageFooterAction.Copy),

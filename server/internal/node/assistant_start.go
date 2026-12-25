@@ -244,12 +244,12 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 		}
 		extensions := n.assistantLark(context.Background()).MCPServers
 		var extra map[string]any
-		extra, allow, deny = assistantMCPServers(extensionMCPMounts(extensions, mounts.ExtensionPins))
+		extra, allow, deny = nodeassistant.MCPServers(nodeassistant.ExtensionMCPMounts(extensions, mounts.ExtensionPins))
 		for name, s := range extra {
 			servers[name] = s
 		}
 		if !inbox {
-			privateConfig = addCustomMCPMounts(servers, mounts.Servers, extensions)
+			privateConfig = nodeassistant.AddCustomMCPMounts(servers, mounts.Servers, extensions)
 		}
 	} else {
 		builtins = roundBuiltinTools
@@ -608,9 +608,9 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		return nil, err
 	}
 	if privateMCP {
-		args, cleanupMCP, err = privateAssistantMCPFlags(args)
+		args, cleanupMCP, err = nodeassistant.PrivateAssistantMCPFlags(args)
 	} else {
-		args, cleanupMCP, err = assistantCLIMCPFlags(args)
+		args, cleanupMCP, err = nodeassistant.CLIMCPFlags(args)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("prepare assistant MCP config: %w", err)
