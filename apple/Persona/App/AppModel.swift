@@ -641,7 +641,8 @@ final class AppModel {
             var redirected = false
             if let k = openChat, !openingExactStar(k), let parent = sideFold.home[k] {
                 sideLanding = SideLanding(parent: parent, side: sideFold.chat[k] ?? k)
-                switchingFrom = .some(oldValue)
+                // the list re-setting the same side session (`redirectFoldedOpenChat`) counted its open already
+                switchingFrom = .some(oldValue == k ? parent : oldValue)
                 openChat = parent
                 switchingFrom = nil
                 redirected = true
