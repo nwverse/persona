@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
@@ -291,7 +292,7 @@ func claudeShellBuiltins(goos, tools string) string { return nodekit.ClaudeShell
 func (n *Node) assistantCLICommand(shell, launcher, cwd string, itself bool, args, env []string) *exec.Cmd {
 	if runtime.GOOS == "windows" {
 		env = osproc.PowerShellEnvironment(shell, env)
-		env = append(withoutEnv(env, []string{claudePowerShellToolEnv}), claudePowerShellToolEnv+"=1")
+		env = append(withoutEnv(env, []string{claude.PowerShellToolEnv}), claude.PowerShellToolEnv+"=1")
 	}
 	command := n.launcherCommandIn(launcher, envValue(env, "CLAUDE_CONFIG_DIR"), scriptPath)
 	if itself {
