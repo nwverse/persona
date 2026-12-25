@@ -595,5 +595,6 @@ it("lets the owner correct an inaccessible folder without forgetting its locatio
   const id = launchAgent(input);
   await advanceDelivery(0);
   expect(getState().launches[id]).toMatchObject({ phase: "failed", text: input.text, correctFolder: true });
-  expect(removeItem).not.toHaveBeenCalled();
+  // the folder's own key: any answer also lets go of the sign-in reload lock, which this storage says is there
+  expect(removeItem).not.toHaveBeenCalledWith("new.cwd.desktop");
 });
