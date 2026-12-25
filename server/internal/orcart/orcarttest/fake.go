@@ -57,6 +57,8 @@ type Fake struct {
 	customTitles map[string]string
 	// unknown: params each method's schema does not have and refuses (Unknown), as an older, strict Orca's would.
 	unknown map[string][]string
+	// held is what the next answer to a method waits for (Hold).
+	held map[string]heldAnswer
 	// fits are terminal.resizeForClient's fits by handle; sizes the terminals' sizes (fakeSize until one is set,
 	// fitted or given back); modes and phones terminal.getDisplayMode's answers; autoRestore
 	// terminal.getAutoRestoreFit's ms (nil: off).
@@ -109,6 +111,47 @@ func Refuse(code, message string) any { return refusal{code: code, message: mess
 
 // refusal is Refuse's answer.
 type refusal struct{ code, message string }
+
+// Lose makes a handler's answer get lost: what it did stands, and the connection closes without a word of it.
+func Lose() any { return lost{} }
+
+// lost is Lose's answer.
+type lost struct{}
+
+// heldAnswer is an answer that is on its way: ready says that it was made, sent lets it go.
+type heldAnswer struct{ ready, sent chan struct{} }
+
+// Hold keeps the next answer to method, once it was made, on its way until release is called: what it says may be old by
+// then. ready is closed as it was made.
+func (f *Fake) Hold(method string) (ready <-chan struct{}, release func()) {
+	h := heldAnswer{ready: make(chan struct{}), sent: make(chan struct{})}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.held == nil {
+		f.held = map[string]heldAnswer{}
+	}
+	f.held[method] = h
+	return h.ready, func() {
+		f.mu.Lock()
+		if f.held[method] == h {
+			delete(f.held, method) // nobody asked
+		}
+		f.mu.Unlock()
+		close(h.sent)
+	}
+}
+
+// onItsWay keeps an answer that was made back while Hold says so.
+func (f *Fake) onItsWay(method string) {
+	f.mu.Lock()
+	h, held := f.held[method]
+	delete(f.held, method)
+	f.mu.Unlock()
+	if held {
+		close(h.ready)
+		<-h.sent
+	}
+}
 
 // New starts a fake runtime in a fresh directory (TempDir).
 func New(t testing.TB) *Fake {
@@ -236,6 +279,10 @@ func (f *Fake) serve(c net.Conn) {
 		if h != nil {
 			result = h(req.Params)
 		}
+		if _, gone := result.(lost); gone {
+			return
+		}
+		f.onItsWay(req.Method)
 		for range keepalive {
 			f.write(c, map[string]any{"_keepalive": true})
 		}

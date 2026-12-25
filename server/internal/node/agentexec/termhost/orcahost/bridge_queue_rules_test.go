@@ -55,7 +55,7 @@ func TestOrcaQueueDue(t *testing.T) {
 		return orcaChat{orca: "chat", agent: "codex", row: &orcart.AgentRow{State: state}, rev: rev}
 	}
 	st := &orcart.Status{Capabilities: []string{orcart.CapChatQueue}}
-	read := func(waiting ...orcart.JournalItem) { b.noteQueue("chat", &orcart.Head{Queue: waiting}) }
+	read := func(waiting ...orcart.JournalItem) { b.noteQueue("chat", &orcart.Head{Queue: waiting}, time.Now()) }
 	due := func(what string, c orcaChat, want bool) {
 		t.Helper()
 		if got := b.queueDue(c, st); got != want {
@@ -79,12 +79,15 @@ func TestOrcaQueueDue(t *testing.T) {
 	due("…for a while", chat("done", 2), true)
 	read()
 	due("nothing waits any more", chat("done", 2), false)
+	underWay := time.Now()
 	b.queueChanged("chat")
 	due("changed here", chat("done", 2), true)
-	b.noteQueue("chat", &orcart.Head{Working: true, Taken: map[string]bool{"a": false}})
+	b.noteQueue("chat", &orcart.Head{}, underWay)
+	due("…and only a read from before then came in", chat("done", 2), true)
+	b.noteQueue("chat", &orcart.Head{Working: true, Taken: map[string]bool{"a": false}}, time.Now())
 	due("Orca starts the next message", chat("done", 2), true)
 	read()
 	due("it did", chat("done", 2), false)
-	b.noteQueue("chat", nil)
+	b.noteQueue("chat", nil, time.Now())
 	due("it could not be read", chat("working", 3), false)
 }

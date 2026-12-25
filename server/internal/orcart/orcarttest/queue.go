@@ -15,7 +15,10 @@ import (
 //   - a stop pauses the queue; any message that goes in after it has the rest go on;
 //   - a message on its way to the agent is a pending submission, and in the journal the moment it leaves the queue. Orca
 //     holds it until the agent is ready for it (a running turn that takes none, an agent that starts), and a stop then
-//     puts it back in the queue. A turn that ends before the agent read it leaves it to start the next.
+//     puts it back in the queue; one that never waited there is cut off with its turn, in the journal and never with the
+//     agent. A turn that ends before the agent read it leaves it to start the next;
+//   - an operation sent again is not done again: it gets the answer it had, and a send says where its message is now;
+//   - the chat's row changes with its turns, not with its queue.
 type Queue struct {
 	mu       sync.Mutex
 	steering string
@@ -31,7 +34,20 @@ type Queue struct {
 	cards    []card
 	onTheWay []card
 	got      []card
-	revision int // how many changes there were: the time, as far as this goes
+	cut      []card            // stopped before the agent had them
+	gone     map[string]bool   // the messages taken out of the queue, by id
+	done     map[string]record // the operations done, by id
+	skip     int               // how many changes go by first (Next)
+	between  func()            // happens right before the change after them
+	loses    bool              // the answer to that change gets lost
+	revision int               // how many changes there were: the time, as far as this goes
+	rowAt    int               // when the chat's row last changed
+}
+
+// record is an operation that was done: its payload, and its answer.
+type record struct {
+	payload string
+	value   any
 }
 
 type card struct {
@@ -42,6 +58,7 @@ type card struct {
 	direct     bool // it was never in the queue
 	takenAt    int  // when it went on its way to the agent
 	held       bool // Orca still has it then
+	joins      bool // it was given to the turn that ran then
 }
 
 // words are the card's text, a picture as its path.
@@ -61,7 +78,7 @@ func (c card) words() string {
 // NewQueue is a chat at rest whose options report steering ("inject" or "queue"; "" says nothing, as an Orca before
 // 1.4.290). changed runs after each change.
 func NewQueue(steering string, changed func()) *Queue {
-	return &Queue{steering: steering, changed: changed}
+	return &Queue{steering: steering, changed: changed, gone: map[string]bool{}, done: map[string]record{}}
 }
 
 // AnswerQueues has the fake answer sends, stops and queue changes for the chats of queues, by session id.
@@ -76,15 +93,54 @@ func (f *Fake) AnswerQueues(queues map[string]*Queue) {
 			if q == nil {
 				return Fail{"agent_session_identity_required"}
 			}
+			between, loses := q.takeNext()
+			if between != nil {
+				between()
+			}
 			var value any
 			refused := ""
-			q.do(func() { value, refused = do(q, env["clientOperationId"].(string), p) })
+			op, payload := env["clientOperationId"].(string), env["payloadFingerprint"].(string)
+			q.do(func() {
+				before, again := q.done[op]
+				switch {
+				case again && before.payload != payload:
+					refused = "This operation id was already used for another change."
+				case again && method != "agentSession.send":
+					value = before.value
+				default:
+					if value, refused = do(q, op, p); refused == "" {
+						q.done[op] = record{payload, value}
+					}
+				}
+			})
+			if loses {
+				return Lose()
+			}
 			if refused != "" {
 				return map[string]any{"ok": false, "refusal": map[string]any{"code": "agent_session_operation_invalid", "message": refused}}
 			}
 			return map[string]any{"ok": true, "replayed": false, "value": value}
 		})
 	}
+}
+
+// Next is what goes with a change Orca is asked for, once skip others were made: between happens right before it, because
+// something at the computer was faster (nil: nothing), and with loses its answer gets lost.
+func (q *Queue) Next(skip int, between func(), loses bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.skip, q.between, q.loses = skip, between, loses
+}
+
+func (q *Queue) takeNext() (between func(), loses bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.skip--; q.skip >= 0 {
+		return nil, false
+	}
+	between, loses = q.between, q.loses
+	q.between, q.loses = nil, false
+	return between, loses
 }
 
 // do makes a change and tells the test's side of it.
@@ -108,7 +164,7 @@ func submission(op string, c card) any {
 
 // hand gives a card to the agent: at once, or on its way until Arrive (held: until the running turn ends).
 func (q *Queue) hand(c card, held bool) {
-	c.takenAt, c.held = q.revision, held || q.holds
+	c.takenAt, c.held, c.joins, q.rowAt = q.revision, held || q.holds, q.turn == "running", q.revision+1
 	q.onTheWay = append(q.onTheWay, c)
 	if !c.held && !q.slow {
 		q.arrive()
@@ -118,7 +174,7 @@ func (q *Queue) hand(c card, held bool) {
 // arrive has the agent read what is on its way: in the running turn, or as the next one's first message.
 func (q *Queue) arrive() {
 	if len(q.onTheWay) > 0 && q.turn != "running" {
-		q.turn, q.began = "running", q.revision
+		q.turn, q.began, q.rowAt = "running", q.revision, q.revision+1
 	}
 	q.got, q.onTheWay = append(q.got, q.onTheWay...), nil
 }
@@ -126,6 +182,13 @@ func (q *Queue) arrive() {
 func (q *Queue) send(op string, p map[string]any) (any, string) {
 	if find(q.got, op) >= 0 || find(q.onTheWay, op) >= 0 {
 		return submission(op, card{}), ""
+	}
+	if find(q.cut, op) >= 0 {
+		return map[string]any{"clientMessageId": op, "submission": map[string]any{"clientMessageId": op, "dispatchState": "unknown",
+			"reason": "provider_exited_before_acknowledgement"}}, ""
+	}
+	if q.gone[op] {
+		return map[string]any{"clientMessageId": op, "queued": map[string]any{"messageId": op, "position": 1, "state": "withdrawn"}}, ""
 	}
 	i := find(q.cards, op)
 	if i < 0 {
@@ -149,12 +212,15 @@ func (q *Queue) send(op string, p map[string]any) (any, string) {
 func (q *Queue) stop(string, map[string]any) (any, string) {
 	was := q.working
 	if was {
-		q.working, q.turn, q.prompt, q.paused = false, "interrupted", "", true
+		q.working, q.turn, q.prompt, q.paused, q.rowAt = false, "interrupted", "", true, q.revision+1
 		var back []card
 		for _, c := range q.onTheWay {
-			if c.held {
+			switch {
+			case c.held && c.direct:
+				q.cut = append(q.cut, c)
+			case c.held:
 				back = append(back, c)
-			} else {
+			default:
 				q.got = append(q.got, c)
 			}
 		}
@@ -166,12 +232,15 @@ func (q *Queue) stop(string, map[string]any) (any, string) {
 func (q *Queue) drop(_ string, p map[string]any) (any, string) {
 	id := p["messageId"].(string)
 	if i := find(q.cards, id); i >= 0 {
-		q.cards = slices.Delete(slices.Clone(q.cards), i, i+1)
+		q.cards, q.gone[id] = slices.Delete(slices.Clone(q.cards), i, i+1), true
 		return map[string]any{"deleted": true, "messageId": id}, ""
 	}
 	disposition := "missing"
-	if find(q.got, id) >= 0 || find(q.onTheWay, id) >= 0 {
+	switch {
+	case find(q.got, id) >= 0 || find(q.onTheWay, id) >= 0:
 		disposition = "dispatched"
+	case q.gone[id]:
+		disposition = "withdrawn"
 	}
 	return map[string]any{"deleted": false, "messageId": id, "disposition": disposition}, ""
 }
@@ -213,7 +282,7 @@ func (q *Queue) sendNow(op string, p map[string]any) (any, string) {
 	}
 	c := q.cards[i]
 	q.cards = slices.Delete(slices.Clone(q.cards), i, i+1)
-	if q.working && q.steering == "queue" {
+	if q.working && q.steering != "inject" {
 		q.hand(c, true)
 	} else {
 		q.working, q.paused = true, false
@@ -223,14 +292,16 @@ func (q *Queue) sendNow(op string, p map[string]any) (any, string) {
 }
 
 // Run starts a turn, as a prompt written in Orca's own window does.
-func (q *Queue) Run() { q.do(func() { q.working, q.turn, q.began = true, "running", q.revision }) }
+func (q *Queue) Run() {
+	q.do(func() { q.working, q.turn, q.began, q.rowAt = true, "running", q.revision, q.revision+1 })
+}
 
 // End ends the running turn: the first waiting message starts the next one, unless the queue is paused.
 func (q *Queue) End() {
 	q.do(func() {
-		q.working, q.turn, q.prompt = len(q.onTheWay) > 0, "completed", ""
-		for i := range q.onTheWay { // what Orca held for the turn's end
-			q.onTheWay[i].held = q.holds
+		q.working, q.turn, q.prompt, q.rowAt = len(q.onTheWay) > 0, "completed", "", q.revision+1
+		for i := range q.onTheWay { // what Orca held for the turn's end, or the agent had not read by then
+			q.onTheWay[i].held, q.onTheWay[i].joins = q.holds, false
 		}
 		switch {
 		case q.working && !q.slow:
@@ -254,15 +325,34 @@ func (q *Queue) Arrive() { q.do(q.arrive) }
 
 // Ask starts a turn that waits on a request the user has to answer.
 func (q *Queue) Ask(id string) {
-	q.do(func() { q.working, q.turn, q.began, q.prompt = true, "running", q.revision, id })
+	q.do(func() { q.working, q.turn, q.began, q.prompt, q.rowAt = true, "running", q.revision, id, q.revision+1 })
 }
 
-// Type is a message a person queues in Orca's own window, under id; Mail one no person typed (another agent's).
+// Restart is Orca started again: the turn is cut off as by a stop, and what waits is held until something goes in.
+func (q *Queue) Restart() { q.do(func() { q.stop("", nil) }) }
+
+// Type is a message a person sends in Orca's own window while a turn runs, under id; Mail one no person typed (another
+// agent's).
 func (q *Queue) Type(id, text string, pictures ...string) { q.file(id, text, pictures, false) }
 func (q *Queue) Mail(id, text string)                     { q.file(id, text, nil, true) }
 
-// Withdraw is a waiting message a person takes out in Orca's own window.
-func (q *Queue) Withdraw(id string) { q.do(func() { q.drop("", map[string]any{"messageId": id}) }) }
+// Withdraw is a waiting message a person takes out in Orca's own window (false: it waits no more), Move one they put
+// before another ("": last).
+func (q *Queue) Withdraw(id string) (out bool) {
+	q.do(func() {
+		out = find(q.cards, id) >= 0
+		q.drop("", map[string]any{"messageId": id})
+	})
+	return out
+}
+
+func (q *Queue) Move(id, before string) {
+	p := map[string]any{"messageId": id, "beforeMessageId": nil}
+	if before != "" {
+		p["beforeMessageId"] = before
+	}
+	q.do(func() { q.move("", p) })
+}
 
 func (q *Queue) file(id, text string, pictures []string, unattended bool) {
 	var blocks []any
@@ -280,11 +370,18 @@ func (q *Queue) file(id, text string, pictures []string, unattended bool) {
 	q.do(func() { q.cards = append(q.cards, card{id: id, body: body, unattended: unattended}) })
 }
 
-// Working reports whether a turn runs, RowWorks whether the chat's row says so, Revision how often the chat changed.
+// Working reports whether a turn runs, Asking whether it waits on the user, RowWorks whether the chat's row says that it
+// runs, RowAt when that row last changed.
 func (q *Queue) Working() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return q.working
+}
+
+func (q *Queue) Asking() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.prompt != ""
 }
 
 func (q *Queue) RowWorks() bool {
@@ -293,22 +390,36 @@ func (q *Queue) RowWorks() bool {
 	return q.working && !(q.lags && len(q.onTheWay) > 0)
 }
 
-func (q *Queue) Revision() int {
+func (q *Queue) RowAt() int {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.revision
+	return q.rowAt
 }
 
-// Waiting are the words of the messages that wait, Got of those the agent got, each in order.
-func (q *Queue) Waiting() []string { return q.words(func() []card { return q.cards }) }
-func (q *Queue) Got() []string     { return q.words(func() []card { return q.got }) }
+// Waiting are the words of the messages that wait, Got of those the agent got, Coming of those on their way to it, Cut of
+// those a stop kept from it, each in order. Unread are those of Coming the agent's own record cannot have: Orca holds them,
+// or the running turn has yet to read them. IDs are the ids of the waiting messages people typed.
+func (q *Queue) Waiting() []string { return q.list(func() []card { return q.cards }, card.words) }
+func (q *Queue) Got() []string     { return q.list(func() []card { return q.got }, card.words) }
+func (q *Queue) Coming() []string  { return q.list(func() []card { return q.onTheWay }, card.words) }
+func (q *Queue) Cut() []string     { return q.list(func() []card { return q.cut }, card.words) }
+func (q *Queue) Unread() []string {
+	return q.list(func() []card {
+		return slices.DeleteFunc(slices.Clone(q.onTheWay), func(c card) bool { return !c.held && !c.joins })
+	}, card.words)
+}
+func (q *Queue) IDs() []string {
+	return q.list(func() []card {
+		return slices.DeleteFunc(slices.Clone(q.cards), func(c card) bool { return c.unattended })
+	}, func(c card) string { return c.id })
+}
 
-func (q *Queue) words(of func() []card) []string {
+func (q *Queue) list(of func() []card, say func(card) string) []string {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	out := []string{}
 	for _, c := range of() {
-		out = append(out, c.words())
+		out = append(out, say(c))
 	}
 	return out
 }
@@ -357,7 +468,7 @@ func (q *Queue) Page(page map[string]any) map[string]any {
 	if q.prompt != "" {
 		prompts = append(prompts, q.prompt)
 	}
-	for i, c := range slices.Concat(q.got, q.onTheWay) {
+	for i, c := range slices.Concat(q.cut, q.got, q.onTheWay) {
 		items = append(items, map[string]any{"itemId": "orca:" + c.id, "revision": 1, "sequence": i + 1, "observedAt": at(i), "body": c.body})
 	}
 	page["working"], page["actionablePromptIds"], page["submissions"] = q.working, prompts, pending

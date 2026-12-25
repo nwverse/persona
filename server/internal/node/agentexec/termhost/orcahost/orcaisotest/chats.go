@@ -211,9 +211,9 @@ func (o *Chats) trees() {
 			now = "working"
 		}
 		if session == CodexID {
-			codexState, codexAt = now, codexAt+q.Revision()*1000
+			codexState, codexAt = now, codexAt+q.RowAt()*1000
 		} else {
-			state, claudeAt = now, claudeAt+q.Revision()*1000
+			state, claudeAt = now, claudeAt+q.RowAt()*1000
 		}
 	}
 	o.mu.Unlock()

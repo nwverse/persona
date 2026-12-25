@@ -2,6 +2,7 @@ package orcahost
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -35,11 +36,12 @@ type orcaQueue struct {
 	rows  []orcaQueued
 	shown []string // the ids behind the row's list as it was last made: what the apps' indexes count
 	moves int64    // how many times the list changed: the row's rev moves with it, so the apps read the chat again
-	// live: the chat works, so its queue moves by itself. starts: Orca starts a waiting message, which the chat's row may
-	// not say yet. journal: the chat's content is Orca's journal, not Claude's transcript.
+	// live: the chat works, so its queue moves by itself. starts: Orca starts a message, which the chat's row may not say
+	// yet. journal: the chat's content is Orca's journal, not Claude's transcript.
 	live, starts, journal bool
 	rev                   int64     // the chat's last change when its queue was asked for
-	readAt                time.Time // zero: read it at the next refresh
+	readAt                time.Time // when what is kept here was asked for
+	changedAt             time.Time // when it was last changed here: what was asked for before does not count
 	failedAt              time.Time // when it last could not be read: again after orcaHeadRetry
 }
 
@@ -76,17 +78,18 @@ func (b *Bridge) queueDue(c orcaChat, st *orcart.Status) bool {
 	}
 	moved := q.rev != c.rev
 	q.live, q.journal, q.rev = live, c.agent != "claude", c.rev
-	return q.readable() && (live || q.starts || moved || q.readAt.IsZero() || len(q.rows) > 0 && time.Since(q.readAt) >= orcaQueueRest)
+	return q.readable() && (live || q.starts || moved || !q.readAt.After(q.changedAt) || len(q.rows) > 0 && time.Since(q.readAt) >= orcaQueueRest)
 }
 
 // readable: the queue's last read did not just fail.
 func (q *orcaQueue) readable() bool { return time.Since(q.failedAt) >= orcaHeadRetry }
 
-// noteQueue keeps what a chat's head (nil: it could not be read) says waits in it, and reports whether the list changed.
+// noteQueue keeps what a chat's head (nil: it could not be read), asked for at that time, says waits in it, and reports
+// whether the list changed.
 // A message leaves the list when the chat shows it. Orca's journal does the moment it leaves the queue. Claude's
 // transcript, a Claude chat's content, does when Claude starts a turn with it, but one given to the running turn only once
 // Claude gets to it: until then it stays listed, as taken.
-func (b *Bridge) noteQueue(orca string, hd *orcart.Head) bool {
+func (b *Bridge) noteQueue(orca string, hd *orcart.Head, asked time.Time) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	q := b.queues[orca]
@@ -115,7 +118,7 @@ func (b *Bridge) noteQueue(orca string, hd *orcart.Head) bool {
 		rows = append(rows, r)
 	}
 	same := slices.EqualFunc(q.rows, rows, func(a, b orcaQueued) bool { return a.id == b.id && a.text == b.text })
-	q.rows, q.readAt = rows, time.Now()
+	q.rows, q.readAt = rows, asked
 	if !same {
 		q.moves++
 	}
@@ -161,8 +164,9 @@ func (b *Bridge) queuesMoved(ctx context.Context) bool {
 	b.mu.Unlock()
 	moved := false
 	for _, orca := range chats {
+		asked := time.Now()
 		hd, _ := b.c.Head(ctx, orca)
-		moved = b.noteQueue(orca, hd) || moved
+		moved = b.noteQueue(orca, hd, asked) || moved
 	}
 	return moved
 }
@@ -171,7 +175,7 @@ func (b *Bridge) queuesMoved(ctx context.Context) bool {
 func (b *Bridge) queueChanged(orca string) {
 	b.mu.Lock()
 	if q := b.queues[orca]; q != nil {
-		q.readAt = time.Time{}
+		q.changedAt = time.Now()
 	}
 	b.mu.Unlock()
 	select {
@@ -239,8 +243,9 @@ func (b *Bridge) intoTurn(ctx context.Context, orca string) (bool, error) {
 	return false, b.c.CancelSession(ctx, b.write(orca, ""))
 }
 
-// onItsWay reports whether Orca took a waiting message out that the agent has not begun with. A stop then would put it
-// back in the queue, and Orca's journal, which has it already, would show it a second time once it goes again.
+// onItsWay reports whether Orca took a message up that the agent has not begun with. The chat, Orca's journal, shows it
+// already, and a stop would keep it from the agent: one that waited goes back in the queue, and shows a second time once
+// it goes again, and one that did not is never given to the agent at all.
 func onItsWay(hd *orcart.Head) bool {
 	for _, held := range hd.Taken {
 		if held {
@@ -253,16 +258,18 @@ func onItsWay(hd *orcart.Head) bool {
 // editQueue is session.queue.edit: keep are the indexes of the waiting messages that stay, in the order they should have;
 // the others leave. It answers the queue as it was, with its pictures, so the app can put a message back in its box.
 // Nothing changes when the queue is not the one the row showed, or expected (what the app shows, when it says so). The
-// messages change places before any leaves: when the queue moves on meanwhile, none is gone that the app did not get.
+// messages change places before any leaves: when the queue moves on meanwhile, none is gone that the app did not get. For
+// the same reason the edit has worked once one has left, also when the agent was faster with another.
 func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expected []string) (any, error) {
 	if st := b.status(ctx); !st.Has(orcart.CapChatQueue) || !st.Has(orcart.CapChatQueueOrder) {
 		return nil, orcaQueueErr("queue_edit_unsupported", "queue_edit_unsupported")
 	}
+	asked := time.Now()
 	hd, err := b.c.Head(ctx, orca)
 	if err != nil {
 		return nil, orcaWriteErr(err)
 	}
-	b.noteQueue(orca, hd)
+	b.noteQueue(orca, hd, asked)
 	defer b.queueChanged(orca)
 	var rows []orcaQueued
 	var shown []string
@@ -318,17 +325,34 @@ func (b *Bridge) editQueue(ctx context.Context, orca string, keep []int, expecte
 			return nil, orcaQueueErr("queue_changed", "orca_queue_changed")
 		}
 	}
+	out := false
 	for i, r := range rows {
 		if stays[i] {
 			continue
 		}
-		if left, err := b.c.DropQueued(ctx, b.write(orca, ""), r.id); err != nil {
+		left, err := b.takeOut(ctx, orca, r.id)
+		switch {
+		case left:
+			out = true
+		case out:
+		case err != nil:
 			return nil, orcaWriteErr(err)
-		} else if !left {
+		default:
 			return nil, orcaQueueErr("queue_taken", "orca_queue_taken")
 		}
 	}
 	return was, nil
+}
+
+// takeOut takes the waiting message id out of the queue; false: the agent has it. When Orca's answer got lost it asks once
+// more, as the same operation, which Orca does once: else the message could be gone and nobody told.
+func (b *Bridge) takeOut(ctx context.Context, orca, id string) (bool, error) {
+	w := b.write(orca, "")
+	left, err := b.c.DropQueued(ctx, w, id)
+	if err != nil && !orcart.Refused(err) && !errors.Is(err, orcart.ErrNotRunning) {
+		left, err = b.c.DropQueued(ctx, w, id)
+	}
+	return left, err
 }
 
 // orcaQueueMove puts the waiting message id right before another ("": at the end).

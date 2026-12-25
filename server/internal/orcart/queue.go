@@ -1,6 +1,7 @@
 package orcart
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strings"
@@ -39,9 +40,10 @@ type queuePage struct {
 		} `json:"body"`
 	} `json:"queuedMessages"`
 	Submissions []struct {
-		QueuedMessageID string  `json:"queuedMessageId"`
+		ClientMessageID string  `json:"clientMessageId"`
+		QueuedMessageID string  `json:"queuedMessageId"` // the waiting message it was
 		DispatchState   string  `json:"dispatchState"`
-		SubmittedAt     float64 `json:"submittedAt"` // when Orca took it out
+		SubmittedAt     float64 `json:"submittedAt"` // when Orca took it up
 		// HandedOverAt is when the agent got it, on an Orca that keeps note of that (HandoverRecorded).
 		HandoverRecorded bool    `json:"handoverRecorded"`
 		HandedOverAt     float64 `json:"handedOverAt"`
@@ -65,16 +67,17 @@ func (p queuePage) waiting() []JournalItem {
 	return out
 }
 
-// taken are the messages Orca took out of the queue that the agent has not answered to yet, by id. Orca's journal has them
-// already. True: the agent's own record cannot, because Orca still holds the message (the turn ends first, or the agent
-// starts) or gave it to the turn that runs, which reads it when it gets there. False: the agent starts a turn with it.
+// taken are the messages on their way to the agent, which has not answered to them yet, by the id they waited under (one
+// that never waited, by its own). Orca's journal has them already. True: the agent's own record cannot, because Orca still
+// holds the message (the turn ends first, or the agent starts) or gave it to the turn that runs, which reads it when it
+// gets there. False: the agent starts a turn with it.
 func (p queuePage) taken() map[string]bool {
 	out := map[string]bool{}
 	for _, s := range p.Submissions {
-		if s.QueuedMessageID != "" && s.DispatchState == "pending" {
+		if s.DispatchState == "pending" {
 			held := s.HandoverRecorded && s.HandedOverAt == 0
 			joins := p.LatestTurn != nil && p.LatestTurn.Turn.State == "running" && p.LatestTurn.Turn.StartedAt < s.SubmittedAt
-			out[s.QueuedMessageID] = held || joins
+			out[cmp.Or(s.QueuedMessageID, s.ClientMessageID)] = held || joins
 		}
 	}
 	return out
@@ -82,7 +85,8 @@ func (p queuePage) taken() map[string]bool {
 
 // SendChat is agentSession.send: text and images (files on this machine) as the user's next message. While a turn runs it
 // waits in the chat's queue, or, with steer, goes into that turn when the agent can take it there (SteerInject). queued:
-// Orca put it in the queue, where w.OperationID names it. Orca answers once it took the message, before the agent does.
+// Orca put it in the queue, where w.OperationID names it. Orca answers once it took the message, before the agent does; a
+// message sent again answers what became of it, an error when the agent may never have got it (stopped while it started).
 func (c *Client) SendChat(ctx context.Context, w Write, text string, images []string, steer bool) (queued bool, err error) {
 	var blocks []any
 	if t := strings.TrimRight(text, " \t\r\n"); t != "" {
@@ -102,10 +106,22 @@ func (c *Client) SendChat(ctx context.Context, w Write, text string, images []st
 		Queued *struct {
 			State string `json:"state"`
 		} `json:"queued"`
+		Submission struct {
+			DispatchState string `json:"dispatchState"`
+			Reason        string `json:"reason"`
+		} `json:"submission"`
 	}
-	err = c.mutate(ctx, "agentSession.send", "agentSession.send", w, fields, &sent)
+	if err = c.mutate(ctx, "agentSession.send", "agentSession.send", w, fields, &sent); err != nil {
+		return false, err
+	}
+	switch sent.Submission.DispatchState {
+	case "unknown":
+		return false, &Error{Method: "agentSession.send", Code: "agent_session_operation_unknown", Message: sent.Submission.Reason}
+	case "rejected":
+		return false, &Error{Method: "agentSession.send", Code: "agent_session_refused", Message: sent.Submission.Reason}
+	}
 	// A message sent again after it was taken out of the queue answers as withdrawn: it waits no more.
-	return err == nil && sent.Queued != nil && sent.Queued.State != "withdrawn", err
+	return sent.Queued != nil && sent.Queued.State != "withdrawn", nil
 }
 
 // SendSession is SendChat behind the running turn, for a caller that does not ask whether the message waits.

@@ -477,8 +477,9 @@ func (b *Bridge) head(ctx context.Context, orca string, rev int64, fresh bool) *
 		return nil
 	}
 	if read {
+		asked := time.Now()
 		hd, err := b.c.Head(ctx, orca)
-		b.noteQueue(orca, hd)
+		b.noteQueue(orca, hd, asked)
 		switch {
 		case err != nil && !known:
 			if ctx.Err() == nil {
