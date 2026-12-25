@@ -74,6 +74,7 @@ func (s *Service) handOverMainAlways(ctx context.Context, from, to string) int {
 	if s.isInboxSession(ctx, from) {
 		return 0
 	}
+	_ = s.models().InheritCompactWindowOverrides(ctx, from, to)
 	st, ok := s.store().(alwaysCopyStore)
 	if !ok {
 		return 0

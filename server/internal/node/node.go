@@ -1495,6 +1495,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		BoundDirectories        []string                       `json:"bound_directories"`
 		ContentTaint            *proto.ContentTaint            `json:"content_taint,omitzero"`
 		ClearContentTaint       bool                           `json:"clear_content_taint,omitempty"`
+		BoundaryConstraints     *proto.BoundaryConstraints     `json:"boundary_constraints,omitempty"`
 		// HTTP is a quota plugin's request to send to a launcher's gateway (launchers.http); nil asks for the gateway.
 		HTTP             *quota.Request                `json:"http,omitempty"`
 		Async            bool                          `json:"async"`
@@ -2773,33 +2774,37 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				}
 			}
 		}
+		if p.BoundaryConstraints != nil {
+			normBC, err := p.BoundaryConstraints.Normalize()
+			if err != nil {
+				return nil, refusal("invalid_params", err.Error(), nil)
+			}
+			if normBC.Active() {
+				n.applySessionBoundaryConstraints(cmp.Or(p.SessionID, p.ResumeSessionID), normBC)
+				defer func() {
+					if sess := nodekit.StartResultSession(result, resultErr); sess != nil {
+						n.applySessionBoundaryConstraints(sess.SessionID, normBC)
+					}
+				}()
+			}
+		}
 		if p.ContentTaint.Active() || p.ClearContentTaint {
 			ct, clr := p.ContentTaint.Clone(), p.ClearContentTaint && nodekit.ClearContentTaintExact(params)
 			if pre := cmp.Or(p.SessionID, p.ResumeSessionID); pre != "" {
 				n.applySessionContentTaint(pre, ct, clr)
 			}
 			defer func() {
-				if resultErr == nil {
-					if out, ok := result.(map[string]any); ok {
-						if sess, ok := out["session"].(*proto.Session); ok && sess != nil {
-							n.applySessionContentTaint(sess.SessionID, ct, clr)
-						}
-					}
+				if sess := nodekit.StartResultSession(result, resultErr); sess != nil {
+					n.applySessionContentTaint(sess.SessionID, ct, clr)
 				}
 			}()
 		}
 		if subagentStart {
-			parentSID := strings.TrimSpace(p.ParentSessionID)
-			parentMID := strings.TrimSpace(p.ParentMachineID)
+			parentSID, parentMID := strings.TrimSpace(p.ParentSessionID), strings.TrimSpace(p.ParentMachineID)
 			origin := cmp.Or(strings.TrimSpace(p.SubagentOrigin), proto.SubagentOriginDispatch)
 			defer func() {
-				if resultErr != nil {
-					return
-				}
-				if out, ok := result.(map[string]any); ok {
-					if sess, ok := out["session"].(*proto.Session); ok && sess != nil {
-						n.recordStartSubagent(sess, parentSID, parentMID, origin)
-					}
+				if sess := nodekit.StartResultSession(result, resultErr); sess != nil {
+					n.recordStartSubagent(sess, parentSID, parentMID, origin)
 				}
 			}()
 		}
@@ -4798,6 +4803,22 @@ func claudeProbeResult(out []byte, err error, timedOut bool) (string, bool) {
 }
 func parseClaudeVersion(out string) string { return nodekit.ParseClaudeVersion(out) }
 
+func (n *Node) sessionBoundaryConstraints(id string) *proto.BoundaryConstraints {
+	if n == nil || n.state == nil {
+		return nil
+	}
+	return n.state.boundaryConstraints(n.canonicalAssistantSession(id))
+}
+func (n *Node) hasSessionBoundaryConstraints(id string) bool {
+	return n.sessionBoundaryConstraints(id).Active()
+}
+func (n *Node) applySessionBoundaryConstraints(id string, bc *proto.BoundaryConstraints) {
+	if n != nil && n.state != nil && bc.Active() {
+		if sid := n.canonicalAssistantSession(id); sid != "" {
+			n.state.setBoundaryConstraints(sid, bc)
+		}
+	}
+}
 func (n *Node) sessionContentTaint(id string) *proto.ContentTaint {
 	if n == nil || n.state == nil {
 		return nil

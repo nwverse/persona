@@ -1503,6 +1503,22 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     ],
   },
   {
+    id: "core/conversation.compact-window",
+    domain: "chat",
+    scene: "chat",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_compact_window",
+    descKey: "settings-ui-layout.slot_compact_window_desc",
+    icon: "layers",
+    clients: ["web"],
+    variants: [],
+    items: [
+      { id: "core/conversation.compact-window-override", titleKey: "settings-ui-layout.item_compact_window_override", descKey: "settings-ui-layout.item_compact_window_override_desc", icon: "layers", defaultVisibility: "hidden" },
+      { id: "core/conversation.compact-window-apply-global", titleKey: "settings-ui-layout.item_compact_window_apply_global", descKey: "settings-ui-layout.item_compact_window_apply_global_desc", icon: "sliders", defaultVisibility: "hidden" },
+    ],
+  },
+  {
     id: "core/conversation.background-drawer",
     domain: "chat",
     scene: "chat",

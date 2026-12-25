@@ -1,7 +1,6 @@
 package rolepipeline
 
 import (
-	"context"
 	"errors"
 	"slices"
 	"strings"
@@ -372,7 +371,7 @@ func ReconcileProjectedSummaryIn(sum *assistantwire.RolePipelineSummary, view as
 		sum.Handler = &assistantwire.RolePipelineHandler{Kind: assistantwire.RolePipelineHandlerKindExternalWait}
 		sum.SuggestedActions = nil
 		sum.HumanReason = i18n.T(i18n.Lang(lang), "assistant-role_pipeline.reason_task_waiting")
-		sum.LastFinding = sum.HumanReason
+		sum.LastFinding = ""
 		NormalizeSummarySeats(sum)
 	}
 }
@@ -666,21 +665,4 @@ func TaskReviewVerdict(accepted bool) string {
 		return TaskReviewAccepted
 	}
 	return TaskReviewCancelled
-}
-
-// SyncTaskLifecycle persists a task-side transition under the caller's task writer fence.
-func SyncTaskLifecycle(ctx context.Context, h ManagerHost, id, verdict string, now time.Time) {
-	if !h.On(ctx) {
-		return
-	}
-	_, _, err := Update(
-		func() (*assistantwire.RolePipeline, error) { return h.LoadReadOnly(ctx, id) },
-		func(p *assistantwire.RolePipeline, expected int64, at time.Time) (*assistantwire.RolePipeline, error) {
-			return h.Save(ctx, p, expected, at)
-		}, now, func(p *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-			return assistantwire.RolePipelineDecision{}, SyncTaskReviewDetailed(p, verdict, "", now).Changed, nil
-		})
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		h.Logf("task %s: synchronize collaboration pipeline lifecycle: %v", id, err)
-	}
 }

@@ -162,6 +162,14 @@ func globalChatBuckets() []assistantwire.UIPlacementBucket {
 			},
 		},
 		{
+			// Per-conversation auto-compact window controls inside SessionInsightsPopover (#41052).
+			Scope: "global", RegionID: "core/conversation.compact-window",
+			Entries: []assistantwire.UIPlacementEntry{
+				web("core/conversation.compact-window-override", hidden),
+				web("core/conversation.compact-window-apply-global", hidden),
+			},
+		},
+		{
 			// Detached background-activity drawer controls (#24004): opt-in behind
 			// assistant.main_background_to_notifications and registered hidden by default.
 			Scope: "global", RegionID: "core/conversation.background-drawer",

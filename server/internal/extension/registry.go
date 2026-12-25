@@ -198,6 +198,9 @@ type Change struct {
 	Kind string // installed | upgraded | rolled_back | removed | enabled | disabled | config | secret | attached | detached
 	// Old is the plugin before the change (removed, upgraded, rolled back).
 	Old *Extension
+	// Actor is the audited operator for the plan-driven install/upgrade change ("admin UI", an automatic
+	// upgrade actor, …); empty for changes not started by a plan.
+	Actor string
 }
 
 // Registry is every plugin the hub knows: built-in, from hub.json and installed.

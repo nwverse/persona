@@ -198,7 +198,7 @@ func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, 
 		r.dropStaging(plan.preview)
 		r.audit(ctx, plan.row.ID, action, actor, detail)
 		plan.oldMutation.finish()
-		plan.mutation.changed(Change{ID: plan.row.ID, Kind: kind, Old: plan.old})
+		plan.mutation.changed(Change{ID: plan.row.ID, Kind: kind, Old: plan.old, Actor: actor})
 	}
 	return main, nil
 }

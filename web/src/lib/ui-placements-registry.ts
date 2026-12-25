@@ -157,6 +157,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
     {
       ...items(
+        "core/conversation.compact-window",
+        "core/conversation.compact-window-override",
+        "core/conversation.compact-window-apply-global",
+      ),
+      migratedHosts: ["web/src/views/chat/SessionInsightsPopover.tsx"],
+    },
+    {
+      ...items(
         "core/conversation.background-drawer",
         "core/conversation.background-mark-seen",
         "core/conversation.background-open-routines",

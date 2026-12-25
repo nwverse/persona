@@ -751,7 +751,7 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	sameUser := false
 	var procID osproc.ProcIdentity
 	if nc, ok := c.(net.Conn); ok {
-		pid, _ = peerPID(nc) // 0 for a pipe, or where the system does not tell
+		pid, _ = peerPID(nc) // 0 where the system does not tell
 		sameUser = peerSameUser(nc)
 	}
 	// This node or an ancestor of it is a relay, not the runtime's own process: the manager's egress proxy leads an

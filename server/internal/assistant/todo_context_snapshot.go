@@ -90,7 +90,7 @@ func (s *Service) buildTodoContextHandoff(ctx context.Context, in todoHandoffBui
 	goal := in.todo.Title
 	if brief := in.brief; brief != nil {
 		goal = brief.Goal
-		data.OutOfBounds = brief.OutOfBounds
+		data.OutOfBounds, data.BoundaryConstraints = brief.OutOfBounds, brief.BoundaryConstraints.SummaryLines()
 		if !in.refresh {
 			// A same-profile refresh keeps the same to-do and brief, and the target task prompt already carries
 			// the current criteria, so repeating them here would duplicate the contract. Bounds are not in that
