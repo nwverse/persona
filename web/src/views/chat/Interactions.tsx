@@ -1909,8 +1909,8 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, viewSource: undefined, position: undefined, onCollapse: undefined } : decision}>
               <fieldset disabled={disabled} className={canApprove || toRead ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
-            {!supHeld && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1" />}
-            {!supHeld && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
+            {!held && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1" />}
+            {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
             {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
             {blockedReason && <Suspense fallback={null}><CardBlockedLine ix={ix} block={blockedReason} /></Suspense>}
             {/* Closing the agent is separate from answering the card, so it stays outside the disabled fieldset. */}
