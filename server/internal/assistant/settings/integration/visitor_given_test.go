@@ -87,6 +87,19 @@ func TestAVisitorsConversationOnOpenCode(t *testing.T) {
 	w.hub.on(func(method, id string) { t.Errorf("%s of %s reached a computer that is too old", method, id) }, nil)
 	peer = overBusWithDevices(w, noOpencodeDevices{devices})
 	told("a computer that is too old", "_outdated", turn("ou_old", "req_old"))
+
+	// The user's own OpenCode server: a runtime of its own, which no update of the computer lets a visitor on.
+	w.hub.fleetTestHub.mu.Lock()
+	for i := range w.hub.launchers["server"] {
+		if l := &w.hub.launchers["server"][i]; l.Name == "opencode" {
+			l.Source, l.Agent = "opencode-4242", "opencode"
+		}
+	}
+	w.hub.fleetTestHub.mu.Unlock()
+	for name, d := range map[string]assistant.Devices{"new": piVisitorDevices{devices}, "old": noOpencodeDevices{devices}} {
+		peer = overBusWithDevices(w, d)
+		told("the user's own OpenCode server on a computer that is "+name, "_launcher", turn("ou_own_"+name, "req_own_"+name))
+	}
 }
 
 // A visitor's conversation on Kiro, and the Agents it starts on Hermes and Kiro, run under the ids they are

@@ -171,7 +171,11 @@ func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, eng
 		if capability := proto.VisitorRuntimeCapability(source); capability != "" {
 			return source, engine, old || !announced(capability)
 		}
-		return agent, engine, old || name == ClaudeDesktopLauncher || proto.IsExternalLauncher(name) || source != ""
+		own := name == ClaudeDesktopLauncher || proto.IsExternalLauncher(name) || source != ""
+		if own && proto.RuntimeTakesSessionID(agent) {
+			agent = "" // another runtime of that agent (a user's own server): it takes no id, whatever the computer can do
+		}
+		return agent, engine, old || own
 	}
 	if !old && binding && !proto.IsExternalLauncher(name) {
 		list, _, known, err := c.MachineLaunchersOn(ctx, machine, "")
