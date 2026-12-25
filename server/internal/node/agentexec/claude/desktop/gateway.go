@@ -152,9 +152,9 @@ func ActiveAppConfig(dirs []string) (cfg AppConfig, fingerprint string, ok bool)
 	return cfg, fingerprint, ok
 }
 
-// StaticProfileModels maps the profile's configured inferenceModels to the
+// staticProfileModels maps the profile's configured inferenceModels to the
 // launcher model catalog when the gateway is unreachable.
-func StaticProfileModels(cfg AppConfig) []proto.AgentModel {
+func staticProfileModels(cfg AppConfig) []proto.AgentModel {
 	out := make([]proto.AgentModel, 0, len(cfg.models))
 	seen := map[string]bool{}
 	for _, m := range cfg.models {

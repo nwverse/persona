@@ -125,8 +125,9 @@ func (queueLocal) Preview(s string) string        { return s }
 func (queueLocal) LauncherModelLimit() int        { return 10 }
 func (queueLocal) PublishChats(map[string]string) {}
 func (queueLocal) PublishBotHomes(*BotHomes)      {}
-func (queueLocal) NoteChat(orca, _, _, title string, _ Worktree, updated int64, _ time.Time) (string, string, int64) {
-	return "p-" + orca, title, updated
+func (queueLocal) NoteChat(e orcawire.BookEntry, _ time.Time) orcawire.BookEntry {
+	e.Persona = "p-" + e.Orca
+	return e
 }
 func (queueLocal) AppendClosed(rows []*orcawire.SessionRow, _ map[string]bool, _ map[string]string, _ map[string]bool, _ time.Time) []*orcawire.SessionRow {
 	return rows
