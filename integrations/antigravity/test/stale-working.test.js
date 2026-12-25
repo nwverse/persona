@@ -844,6 +844,193 @@ test('autonomous wake clears its owner after the complete export, before the idl
     fx.runtime.idle() && fx.row()?.status !== 'working' && ownerMark(fx) === '', SLOW)
 })
 
+// What Antigravity can already have written when the runtime receives the first update about a wake.
+const FINISHED_NOTICE = 'Background command finished.'
+const WAKE_REPLY = 'The build passed.'
+const wakeItemPage = async (fx) =>
+  (await fx.node.peer.call('session.items', { session_id: SESSION, limit: 50 })).items
+
+for (const [label, early, extra] of [
+  ['its command was written', 1, {}],
+  ['its command and output were written', 2, {}],
+  ['all its steps were written', 3, {}],
+  ['only the finish notice was written', 1, { wakeNotice: FINISHED_NOTICE }],
+  ['the finish notice and command were written', 2, { wakeNotice: FINISHED_NOTICE }],
+  ['the finish notice and all answer steps were written', 4, { wakeNotice: FINISHED_NOTICE }],
+]) {
+  test(`a wake ends with its reply when ${label} before the runtime notices it`, async (t) => {
+    const fx = await setupSession(t, {
+      triggerStale: 'none',
+      summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+      promptPlan: [{
+        ...wakePromptPlan[0], wakeReply: WAKE_REPLY, wakeExport: true,
+        wakeStepsFirst: early, ...extra,
+      }],
+      runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+    })
+    await startAutonomousWake(fx)
+    fx.setSummary('CASCADE_RUN_STATUS_IDLE', extra.wakeNotice ? 10 : 9)
+
+    await until('the wake ended with its reply before the idle window', () =>
+      fx.runtime.idle() && fx.row()?.status !== 'working' && ownerMark(fx) === '', 5_000)
+
+    const items = await wakeItemPage(fx)
+    assert.equal(items.filter((item) => item.text === WAKE_REPLY).length, 1, 'the reply is shown once')
+    assert.equal(
+      items.filter((item) => item.kind === 'tool_use' && item.tool_input?.command === 'echo wake').length,
+      1,
+      'the wake command is shown once',
+    )
+  })
+}
+
+test('a second consecutive wake ends with its reply when its steps were written early too', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{
+      ...wakePromptPlan[0], wakeReply: WAKE_REPLY, wakeExport: true,
+      wakeStepsFirst: 4, wakeNotice: FINISHED_NOTICE, wakes: [{}, {}],
+    }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  await startAutonomousWake(fx)
+  for (const stepCount of [10, 14]) {
+    if (stepCount > 10) {
+      writeFileSync(join(fx.home, 'trigger-wake'), '')
+      await until('the second wake is working', () => !fx.runtime.idle() && fx.row()?.status === 'working', SLOW)
+    }
+    fx.setSummary('CASCADE_RUN_STATUS_IDLE', stepCount)
+    await until(`the wake ended at native step count ${stepCount}`, () =>
+      fx.runtime.idle() && fx.row()?.status !== 'working' && ownerMark(fx) === '', 5_000)
+  }
+
+  const items = await wakeItemPage(fx)
+  assert.equal(items.filter((item) => item.text === WAKE_REPLY).length, 2, 'each wake reply is shown once')
+  assert.equal(
+    items.filter((item) => item.kind === 'tool_use' && item.tool_input?.command === 'echo wake').length,
+    2,
+    'each wake command is shown once',
+  )
+})
+
+test('the finish notice and a compaction checkpoint written before a wake stay in history while it runs', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{
+      ...wakePromptPlan[0], wakeReply: WAKE_REPLY, wakeExport: true,
+      wakeStepsFirst: 2, wakeCheckpoint: true, wakeNotice: FINISHED_NOTICE,
+    }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  await startAutonomousWake(fx)
+  const checkpointNotices = async () =>
+    (await wakeItemPage(fx)).filter((item) => item.kind === 'notice' && item.text === '上下文已压缩').length
+  assert.equal(await checkpointNotices(), 1, 'the checkpoint stays visible while the wake runs')
+
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 11)
+  await until('the wake ended with its reply', () =>
+    fx.runtime.idle() && fx.row()?.status !== 'working', 5_000)
+
+  assert.equal(await checkpointNotices(), 1, 'the checkpoint remains in history after the wake ends')
+  const items = await wakeItemPage(fx)
+  assert.equal(items.filter((item) => item.text === WAKE_REPLY).length, 1)
+})
+
+test('a watched client shows early wake steps once when the wake is noticed late', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{
+      ...wakePromptPlan[0], wakeReply: WAKE_REPLY, wakeExport: true,
+      wakeStepsFirst: 2, wakeNotice: FINISHED_NOTICE, wakeNoticedOnFile: 'noticed',
+    }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  await fx.node.peer.call('session.watch', { session_id: SESSION })
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Go' })
+  await until('foreground finished before the wake', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+
+  const toolUseIdsByHistory = () => {
+    const byHistory = new Map()
+    for (const batch of fx.node.all('session.items')) {
+      for (const item of batch.items ?? []) {
+        if (item.kind === 'tool_use') {
+          if (!byHistory.has(batch.history)) byHistory.set(batch.history, new Set())
+          byHistory.get(batch.history).add(item.id)
+        }
+      }
+    }
+    return [...byHistory.values()].map((ids) => [...ids])
+  }
+
+  writeFileSync(join(fx.home, 'trigger-wake'), '')
+  await until('the command was pushed as history', () => toolUseIdsByHistory().length === 1, SLOW)
+  writeFileSync(join(fx.home, 'noticed'), '')
+  await until('the wake is working after the late notice', () =>
+    !fx.runtime.idle() && fx.row()?.status === 'working', SLOW)
+  await until('the command is pushed again as the wake own row', () =>
+    toolUseIdsByHistory().reduce((total, ids) => total + ids.length, 0) > 1, SLOW)
+
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 10)
+  await until('the wake ended', () => fx.runtime.idle() && fx.row()?.status !== 'working', 5_000)
+
+  for (const ids of toolUseIdsByHistory()) assert.equal(ids.length, 1, 'one tool row id per history')
+  const items = await wakeItemPage(fx)
+  assert.equal(
+    items.filter((item) => item.kind === 'tool_use' && item.tool_input?.command === 'echo wake').length,
+    1,
+    'the current page shows the command once',
+  )
+})
+
+test('a client that read early wake steps as history reads the replacement page, also after a restart', async (t) => {
+  const fx = await setupSession(t, {
+    triggerStale: 'none',
+    summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
+    promptPlan: [{
+      ...wakePromptPlan[0], wakeReply: WAKE_REPLY, wakeExport: true,
+      wakeStepsFirst: 2, wakeNotice: FINISHED_NOTICE, wakeNoticedOnFile: 'noticed',
+    }],
+    runtimeOpts: { exportPollMs: 40, autonomousIdleMs: 60_000 },
+  })
+  await fx.node.peer.call('session.send', { session_id: SESSION, text: 'Go' })
+  await until('foreground finished before the wake', () => fx.runtime.idle() && fx.row()?.status !== 'working', SLOW)
+
+  writeFileSync(join(fx.home, 'trigger-wake'), '')
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 8)
+  const commandIds = (page) => page.items
+    .filter((item) => item.kind === 'tool_use' && item.tool_input?.command === 'echo wake')
+    .map((item) => item.id)
+  let readPage
+  await until('the command is on the page as history', async () => {
+    readPage = await fx.node.peer.call('session.items', { session_id: SESSION, limit: 50 })
+    return commandIds(readPage).length === 1
+  }, SLOW)
+
+  writeFileSync(join(fx.home, 'noticed'), '')
+  await until('the wake is working after the late notice', () =>
+    !fx.runtime.idle() && fx.row()?.status === 'working', SLOW)
+  const duringWake = await fx.node.peer.call('session.items', { session_id: SESSION, limit: 50 })
+  assert.notEqual(duringWake.history, readPage.history, 'the wake rows use a replacement history')
+  assert.equal(duringWake.items.filter((item) => item.kind === 'tool_use').length, 1, 'the command row is carried as the wake own row')
+  const epochFile = join(fx.brainDir, '.persona-history-epoch')
+  assert.notEqual(readFileSync(epochFile, 'utf8').trim(), readPage.history.split(':').at(-1),
+    'the old history epoch is replaced on disk')
+
+  fx.setSummary('CASCADE_RUN_STATUS_IDLE', 10)
+  await until('the wake ended', () => fx.runtime.idle() && fx.row()?.status !== 'working', 5_000)
+  await fx.restart()
+  const afterRestart = await fx.node.peer.call('session.items', { session_id: SESSION, limit: 50 })
+  assert.notEqual(afterRestart.history, readPage.history, 'the replacement history survives the restart')
+  assert.equal(
+    afterRestart.items.filter((item) => item.kind === 'tool_use' && item.tool_input?.command === 'echo wake').length,
+    1,
+    'the command stays shown once after restart',
+  )
+})
+
 test('stopping an autonomous wake clears the owner marker', async (t) => {
   const fx = await setupSession(t, {
     triggerStale: 'none',

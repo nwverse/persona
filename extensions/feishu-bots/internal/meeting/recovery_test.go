@@ -788,3 +788,484 @@ func TestRecoverDoesNotLeaveOrEndLiveMeetingAndFlushesFirstRecoveredActivityWith
 	cancel()
 	time.Sleep(60 * time.Millisecond)
 }
+
+func TestShutdownDetachesRecoveredMeetingWithoutLeavingOrEndingAndFlushesState(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC)
+	rec := store.MeetingRecord{
+		ID:            "mt_shutdown_rec",
+		BotID:         "bot1",
+		MeetingID:     "vc_shutdown_rec",
+		MeetingNo:     "123456789",
+		Topic:         "Hot Upgrade Live Sync",
+		Status:        "active",
+		JoinedAt:      now.Add(-20 * time.Minute),
+		LinesCount:    1,
+		PollPageToken: "tok_before",
+	}
+	if err := st.SaveMeeting(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.AppendMeetingTranscript(rec.ID, store.TranscriptEntry{
+		Speaker: "Alice",
+		Text:    "Line before upgrade",
+		At:      now.Add(-5 * time.Minute),
+		EventID: "ev_pre",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var leaveCalls atomic.Int32
+	var summaryCalls atomic.Int32
+	var pollCalls atomic.Int32
+	inFlightPollStarted := make(chan struct{}, 1)
+	unblockInFlightPoll := make(chan struct{})
+
+	fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+		case "/open-apis/vc/v1/bots/events":
+			n := pollCalls.Add(1)
+			if n == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"page_token": "tok_after_poll1",
+						"items": []map[string]any{
+							{"event_id": "ev_post_1", "speaker_name": "Bob", "content": "Line after first recovery", "event_type": "transcript"},
+						},
+					},
+				})
+				return
+			}
+			// Second poll stays in-flight until process shutdown cancels it, verifying
+			// pollOnce treats shutdown context cancellation as a clean detach (no finalize, no poll error).
+			select {
+			case inFlightPollStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+			case <-unblockInFlightPoll:
+			}
+		case "/open-apis/vc/v1/bots/leave":
+			leaveCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		}
+	}))
+	defer func() {
+		close(unblockInFlightPoll)
+		fakeFeishu.Close()
+	}()
+
+	fakeHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		summaryCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"machine_id": "m1", "session_id": "sum-unexpected"})
+	}))
+	defer fakeHub.Close()
+
+	var logMu sync.Mutex
+	var logs []string
+	logf := func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	}
+
+	mgr := NewManager(st, hub.New(fakeHub.URL, "hub-tok"), logf)
+	curNow := now
+	var nowMu sync.Mutex
+	mgr.now = func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return curNow
+	}
+	mgr.pollInterval = 25 * time.Millisecond
+	mgr.statePersistEveryN = 100 // force throttled in-memory LinesCount/LastActivityAt so detach must flush
+	mgr.statePersistWindow = time.Hour
+
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	mgr.SetShutdownContext(shutdownCtx)
+
+	bot := store.BotConfig{ID: "bot1", Name: "Bot 1", Enabled: true, AppID: "cli_1", AppSecret: "sec_1"}
+	client := feishu.NewClient("cli_1", "sec_1", "feishu").WithBaseURL(fakeFeishu.URL)
+
+	resumed := mgr.RecoverActiveMeetings(shutdownCtx, []store.BotConfig{bot}, func(store.BotConfig) *feishu.Client { return client })
+	if resumed != 1 {
+		t.Fatalf("RecoverActiveMeetings resumed = %d, want 1", resumed)
+	}
+
+	// Wait until the first poll finishes and the second poll is actively blocked in-flight.
+	select {
+	case <-inFlightPollStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for in-flight poll (pollCalls=%d)", pollCalls.Load())
+	}
+
+	// Ingest two more captions inside the throttle window so LinesCount (4) and LastActivityAt
+	// are ahead of what was last flushed to meetings.json (LinesCount=2 from initial recovery flush).
+	nowMu.Lock()
+	curNow = now.Add(3 * time.Second)
+	expectedLastAct := curNow.UTC()
+	nowMu.Unlock()
+	mgr.OnMeetingActivity("bot1", "", "", feishu.MeetingActivityEvent{
+		MeetingID:   "vc_shutdown_rec",
+		EventID:     "ev_push_2",
+		SpeakerName: "Carol",
+		Text:        "Throttled line 1",
+		Source:      "push",
+	})
+	mgr.OnMeetingActivity("bot1", "", "", feishu.MeetingActivityEvent{
+		MeetingID:   "vc_shutdown_rec",
+		EventID:     "ev_push_3",
+		SpeakerName: "Dave",
+		Text:        "Throttled line 2",
+		Source:      "push",
+	})
+
+	// Simulate Hub hot-upgrade / graceful extension process shutdown.
+	shutdownCancel()
+
+	// watchLoop must exit cleanly and release active maps.
+	waitUntil(t, 2*time.Second, func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		return mgr.activeByBot["bot1"] == nil && mgr.activeByMeeting["vc_shutdown_rec"] == nil && mgr.activeByMeeting["123456789"] == nil
+	})
+
+	if leaveCalls.Load() != 0 {
+		t.Fatalf("expected 0 BotLeaveMeeting calls on process shutdown, got %d", leaveCalls.Load())
+	}
+	if summaryCalls.Load() != 0 {
+		t.Fatalf("expected 0 Hub summary calls on process shutdown, got %d", summaryCalls.Load())
+	}
+
+	// Reload store from disk to verify detached record is still active with flushed metadata and no poll error.
+	stReload, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := stReload.FindMeeting("bot1", rec.ID)
+	if !ok {
+		t.Fatalf("expected meeting record %s on disk after shutdown", rec.ID)
+	}
+	if got.Status != "active" {
+		t.Fatalf("expected status=active after process shutdown, got %q (%+v)", got.Status, got)
+	}
+	if !got.EndedAt.IsZero() {
+		t.Fatalf("expected EndedAt zero after detach, got %v", got.EndedAt)
+	}
+	if got.Error != "" {
+		t.Fatalf("expected empty Error after shutdown detach (no 'poll: context canceled'), got %q", got.Error)
+	}
+	if got.Summary != "" {
+		t.Fatalf("expected empty Summary after shutdown detach, got %q", got.Summary)
+	}
+	if got.LinesCount != 4 {
+		t.Fatalf("expected flushed LinesCount=4 after shutdown detach, got %d", got.LinesCount)
+	}
+	if got.PollPageToken != "tok_after_poll1" {
+		t.Fatalf("expected PollPageToken=tok_after_poll1 preserved, got %q", got.PollPageToken)
+	}
+	if !got.LastActivityAt.Equal(expectedLastAct) {
+		t.Fatalf("expected flushed LastActivityAt=%v, got %v", expectedLastAct, got.LastActivityAt)
+	}
+
+	entries, err := stReload.LoadAllMeetingTranscript(rec.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 persisted transcript entries preserved, got %d", len(entries))
+	}
+
+	// Verify a freshly started Manager (new plugin process) seamlessly recovers and resumes the meeting.
+	mgr2 := NewManager(stReload, nil, nil)
+	mgr2.now = func() time.Time { return now.Add(10 * time.Second) }
+	mgr2.pollInterval = time.Hour
+	nextCtx, nextCancel := context.WithCancel(context.Background())
+	defer nextCancel()
+	mgr2.SetShutdownContext(nextCtx)
+	if resumed2 := mgr2.RecoverActiveMeetings(nextCtx, []store.BotConfig{bot}, func(store.BotConfig) *feishu.Client { return client }); resumed2 != 1 {
+		t.Fatalf("expected restarted process to recover 1 active meeting, got %d", resumed2)
+	}
+	nextCancel()
+	waitUntil(t, 2*time.Second, func() bool {
+		mgr2.mu.Lock()
+		defer mgr2.mu.Unlock()
+		return mgr2.activeByBot["bot1"] == nil
+	})
+}
+
+func TestShutdownDetachesFreshlyJoinedMeetingWithoutLeavingOrEnding(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var leaveCalls atomic.Int32
+	var summaryCalls atomic.Int32
+	fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open-apis/auth/v3/tenant_access_token/internal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+		case "/open-apis/vc/v1/bots/join":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"meeting_id": "vc_fresh_1"}})
+		case "/open-apis/vc/v1/bots/events":
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"page_token": "tok_fresh_1", "items": []any{}}})
+		case "/open-apis/vc/v1/bots/leave":
+			leaveCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+		}
+	}))
+	defer fakeFeishu.Close()
+
+	fakeHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		summaryCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"machine_id": "m1", "session_id": "sum-unexpected"})
+	}))
+	defer fakeHub.Close()
+
+	mgr := NewManager(st, hub.New(fakeHub.URL, "hub-tok"), nil)
+	mgr.pollInterval = 20 * time.Millisecond
+	mgr.statePersistEveryN = 100
+	mgr.statePersistWindow = time.Hour
+
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	mgr.SetShutdownContext(shutdownCtx)
+
+	bot := store.BotConfig{ID: "bot-fresh", Name: "Fresh Bot", Enabled: true, AppID: "cli_f", AppSecret: "sec_f"}
+	client := feishu.NewClient("cli_f", "sec_f", "feishu").WithBaseURL(fakeFeishu.URL)
+
+	rec, err := mgr.JoinByNumber(context.Background(), bot, client, "222333444", "", "Fresh Live Meeting")
+	if err != nil {
+		t.Fatalf("JoinByNumber failed: %v", err)
+	}
+
+	// Wait for at least one poll cursor update, then ingest captions (2nd caption stays throttled until detach).
+	waitUntil(t, 2*time.Second, func() bool {
+		cur, ok := st.FindMeeting(bot.ID, rec.ID)
+		return ok && cur.PollPageToken == "tok_fresh_1"
+	})
+	mgr.OnMeetingActivity(bot.ID, "", "", feishu.MeetingActivityEvent{
+		MeetingID:   rec.MeetingID,
+		EventID:     "ev_f1",
+		SpeakerName: "Alice",
+		Text:        "First live line",
+		Source:      "push",
+	})
+	mgr.OnMeetingActivity(bot.ID, "", "", feishu.MeetingActivityEvent{
+		MeetingID:   rec.MeetingID,
+		EventID:     "ev_f2",
+		SpeakerName: "Bob",
+		Text:        "Second live line (throttled)",
+		Source:      "push",
+	})
+
+	// Cancel process shutdown context -> must detach cleanly without leaving or ending.
+	shutdownCancel()
+	waitUntil(t, 2*time.Second, func() bool {
+		mgr.mu.Lock()
+		defer mgr.mu.Unlock()
+		return mgr.activeByBot[bot.ID] == nil && mgr.activeByMeeting[rec.MeetingID] == nil
+	})
+
+	if leaveCalls.Load() != 0 {
+		t.Fatalf("expected 0 BotLeaveMeeting calls for freshly joined meeting on shutdown, got %d", leaveCalls.Load())
+	}
+	if summaryCalls.Load() != 0 {
+		t.Fatalf("expected 0 summary calls for freshly joined meeting on shutdown, got %d", summaryCalls.Load())
+	}
+
+	got, ok := st.FindMeeting(bot.ID, rec.ID)
+	if !ok {
+		t.Fatalf("meeting record %s missing after shutdown", rec.ID)
+	}
+	if got.Status != "active" || got.Error != "" || !got.EndedAt.IsZero() {
+		t.Fatalf("expected clean active record after shutdown, got %+v", got)
+	}
+	if got.LinesCount != 2 || got.PollPageToken != "tok_fresh_1" {
+		t.Fatalf("expected flushed LinesCount=2 and PollPageToken=tok_fresh_1, got %+v", got)
+	}
+}
+
+func TestRecoverActiveMeetingsSkipsConvergenceWhenContextAlreadyCanceled(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	// Store an expired active record that would normally be converged to ended via convergeStaleRecord.
+	if err := st.SaveMeeting(store.MeetingRecord{
+		ID:        "mt_pre_canceled",
+		BotID:     "bot1",
+		MeetingID: "vc_pre_canceled",
+		Status:    "active",
+		JoinedAt:  now.Add(-5 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var leaveCalls atomic.Int32
+	fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/open-apis/vc/v1/bots/leave" {
+			leaveCalls.Add(1)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+	}))
+	defer fakeFeishu.Close()
+
+	mgr := NewManager(st, nil, nil)
+	mgr.now = func() time.Time { return now }
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	bot := store.BotConfig{ID: "bot1", Name: "Bot 1", Enabled: true, AppID: "cli_1", AppSecret: "sec_1"}
+	client := feishu.NewClient("cli_1", "sec_1", "feishu").WithBaseURL(fakeFeishu.URL)
+
+	resumed := mgr.RecoverActiveMeetings(canceledCtx, []store.BotConfig{bot}, func(store.BotConfig) *feishu.Client { return client })
+	if resumed != 0 {
+		t.Fatalf("expected 0 resumed when ctx already canceled, got %d", resumed)
+	}
+	if leaveCalls.Load() != 0 {
+		t.Fatalf("expected 0 BotLeaveMeeting calls when ctx already canceled, got %d", leaveCalls.Load())
+	}
+	got, ok := st.FindMeeting("bot1", "mt_pre_canceled")
+	if !ok || got.Status != "active" {
+		t.Fatalf("expected record untouched (status=active) when ctx already canceled, got %+v", got)
+	}
+}
+
+func TestRecoveredMeetingStillFinalizesOnExplicitLeaveOnMeetingEndedAndMaxDeadline(t *testing.T) {
+	runCase := func(t *testing.T, name string, trigger func(mgr *Manager, rec store.MeetingRecord)) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			st, err := store.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC)
+			joinedAt := now.Add(-15 * time.Minute)
+			if name == "maxDeadline" {
+				// Leave only 40ms remaining in the 4-hour meeting window.
+				joinedAt = now.Add(-(maxMeetingDuration - 40*time.Millisecond))
+			}
+			rec := store.MeetingRecord{
+				ID:         "mt_fin_" + name,
+				BotID:      "bot1",
+				MeetingID:  "vc_fin_" + name,
+				MeetingNo:  "666777888",
+				Topic:      "Finalize Case " + name,
+				Status:     "active",
+				JoinedAt:   joinedAt,
+				LinesCount: 1,
+			}
+			if err := st.SaveMeeting(rec); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.AppendMeetingTranscript(rec.ID, store.TranscriptEntry{
+				Speaker: "Alice",
+				Text:    "Conclusion line",
+				At:      now.Add(-2 * time.Minute),
+				EventID: "ev_" + name,
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			var leaveCalls atomic.Int32
+			var summaryCalls atomic.Int32
+			fakeFeishu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/open-apis/auth/v3/tenant_access_token/internal":
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "tenant_access_token": "tok", "expire": 7200})
+				case "/open-apis/vc/v1/bots/events":
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{"items": []any{}}})
+				case "/open-apis/vc/v1/bots/leave":
+					leaveCalls.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+				default:
+					_ = json.NewEncoder(w).Encode(map[string]any{"code": 0})
+				}
+			}))
+			defer fakeFeishu.Close()
+
+			fakeHub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/api/v1/assistant/conversations":
+					summaryCalls.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"machine_id": "m1", "session_id": "sum-" + name})
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/info"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": "done"})
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/items"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"items": []map[string]any{
+							{"role": "assistant", "kind": "text", "text": "Summary for " + name},
+						},
+					})
+				}
+			}))
+			defer fakeHub.Close()
+
+			mgr := NewManager(st, hub.New(fakeHub.URL, "hub-tok"), nil)
+			mgr.now = func() time.Time { return now }
+			mgr.pollInterval = 5 * time.Second
+			mgr.summaryPollEvery = 10 * time.Millisecond
+
+			shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+			defer shutdownCancel()
+			mgr.SetShutdownContext(shutdownCtx)
+
+			bot := store.BotConfig{ID: "bot1", Name: "Bot 1", Enabled: true, AppID: "cli_1", AppSecret: "sec_1"}
+			client := feishu.NewClient("cli_1", "sec_1", "feishu").WithBaseURL(fakeFeishu.URL)
+
+			if resumed := mgr.RecoverActiveMeetings(shutdownCtx, []store.BotConfig{bot}, func(store.BotConfig) *feishu.Client { return client }); resumed != 1 {
+				t.Fatalf("expected 1 resumed, got %d", resumed)
+			}
+
+			trigger(mgr, rec)
+
+			waitUntil(t, 2*time.Second, func() bool {
+				cur, ok := st.FindMeeting("bot1", rec.ID)
+				return ok && cur.Status == "ended"
+			})
+			waitUntil(t, 2*time.Second, func() bool {
+				mgr.mu.Lock()
+				defer mgr.mu.Unlock()
+				return mgr.activeByBot["bot1"] == nil
+			})
+
+			if leaveCalls.Load() == 0 {
+				t.Fatalf("expected BotLeaveMeeting called on %s", name)
+			}
+			if summaryCalls.Load() != 1 {
+				t.Fatalf("expected 1 summary generation on %s, got %d", name, summaryCalls.Load())
+			}
+			got, _ := st.FindMeeting("bot1", rec.ID)
+			if got.Summary != "Summary for "+name {
+				t.Fatalf("unexpected summary for %s: %q", name, got.Summary)
+			}
+		})
+	}
+
+	runCase(t, "Leave", func(mgr *Manager, rec store.MeetingRecord) {
+		if err := mgr.Leave(context.Background(), rec.BotID, rec.MeetingID); err != nil {
+			t.Fatalf("Leave failed: %v", err)
+		}
+	})
+	runCase(t, "OnMeetingEnded", func(mgr *Manager, rec store.MeetingRecord) {
+		mgr.OnMeetingEnded(rec.MeetingID)
+	})
+	runCase(t, "maxDeadline", func(mgr *Manager, rec store.MeetingRecord) {
+		// Driven purely by remaining maxMeetingDuration timer (~40ms).
+	})
+}
