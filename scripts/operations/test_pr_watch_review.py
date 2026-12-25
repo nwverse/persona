@@ -1509,6 +1509,18 @@ class ScanLensRoutingTests(unittest.TestCase):
             self.assertNotIn("HEAD ROOT GUIDE", guide_section)
             self.assertNotIn("HEAD WEB GUIDE", guide_section)
 
+    def test_stage1_prompt_explains_root_cause_merges_at_publication_anchor(self):
+        prompt = r.build_scan_prompt(
+            "example/repository", _pr(), "a" * 40, BASE_OID, "a.py",
+            "diff --git a/a.py b/a.py\n", "", "", 1, 1, "chunk", "correctness")
+        self.assertIn(
+            "so distinct root causes at the same path and line are verified independently in "
+            "Stage 1, Stage 2 and dedupe", prompt)
+        self.assertIn(
+            "findings that still share one publication anchor (path, line, severity) are merged in the "
+            "final ranking step with every distinct analysis kept", prompt)
+        self.assertNotIn("so distinct root causes at the same path and line are not merged", prompt)
+
 
 class AdversarialVerifierTests(unittest.TestCase):
     def test_clean_pr_makes_zero_verifier_calls(self):

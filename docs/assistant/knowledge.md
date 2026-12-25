@@ -1828,6 +1828,16 @@ and a disabled knowledge base (`kb.enabled: false`) returns 503 as before.
 | `GET /api/v1/kb/chats/{id}/days/{day}` | All messages for a chat day (`messages[].n` is the file line number), and neighboring days with messages (`prev` / `next`) |
 | `GET /api/v1/kb/stats` | The knowledge base at a glance, for the Overview (hub feature `kb_stats`, full credentials only, `assistant/knowledge/kb_stats.go`): see "Stats" below |
 
+Search responses carry an additive `stop_reason` (`complete`, `queue_timeout`, `scan_truncated`, `partial_results`,
+`result_limit`, `canceled`, or `incomplete`) and usually `stop_cause` (`none`, `deadline`, `canceled`,
+`result_limit`, or `unknown`). Only `complete` may be rendered as "no matches". If an interrupted search has no
+displayable result, the HTTP route answers `503` with code `kb_search_incomplete`, `retryable: true` and the same
+stop fields instead of `{"results":[]}` or `{"hits":[]}`. A partial search with displayable results keeps them and
+sets `partial: true`. Scope and permission filtering still produces an ordinary `complete` empty response, so it
+does not reveal that out-of-scope material exists. The `kb_search` tool puts the same fields in its JSON header and
+does not use its ordinary no-match sentence for an incomplete stop. Slow-search logs contain only phase
+milliseconds, file/read/hit counters and the two enums, never the query, paths or document text.
+
 ### Stats
 
 `GET /api/v1/kb/stats` answers `{entries, counts_ready, counts_pending, disk, search_index}` (`assistantwire.KBStats`),

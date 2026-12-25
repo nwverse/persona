@@ -701,6 +701,20 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	// them (extension/mcp_tools.go), so an extension cannot declare ask_more beside ask_user or kb_newthing beside
 	// kb_search.
 	reg.Reserve("mcp_tools", prompts.ToolNames()...)
+	// The host-managed offer seam owns a reserved name for its implementing
+	// extension; that same extension may carry the declaration for older
+	// managers, while every other package stays refused by the reservation above.
+	reg.HostManagedTool = func(extensionID, toolID string) bool {
+		if h.opts.HostTools == nil {
+			return false
+		}
+		for _, decl := range h.opts.HostTools(extensionID) {
+			if string(decl.ID) == toolID {
+				return true
+			}
+		}
+		return false
+	}
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
 	if err := reg.AddBuiltinTranslated(cuaManifest(h), "", false, cuaTranslations()); err != nil { // off until the user turns it on (computer.go)
 		h.logf("plugin cua: %v", err)
@@ -1909,6 +1923,11 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 				return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "host CLI: no declared integration"}
 			}
 			return ps.h.extensionHostCLICall(ctx, id, p.Manifest.HostIntegrations[0], params)
+		}
+		if rest, ok := strings.CutPrefix(method, hostCallNamespace+"."); ok {
+			// Generic, domain-neutral host-action namespace. The extension manager only authenticates the exact active
+			// claimed runtime and forwards the method; each domain keeps its own method names and policy on the assistant.
+			return ps.hostCall(ctx, p, rest, params)
 		}
 		if rest, ok := strings.CutPrefix(method, serve.Namespace+"."); ok {
 			c := byID[contributionOf(params)]

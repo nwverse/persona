@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/extension/hostmodule"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,7 +40,15 @@ type offeredTool struct {
 	ext    *extension.Extension
 	item   extension.MCPToolItem
 	agents bool
+	// hostManaged marks a tool the assistant owns by name and definition but routes execution to this runtime.
+	// Such a name is never a manifest contribution, so its assistant definition conflict is expected and its
+	// schema is not emitted by AgentTools.
+	hostManaged bool
 }
+
+// HostToolDecl is the host-managed tool declaration contract; the pure shape lives in the hostmodule contract
+// package so the application layer does not own another exported record.
+type HostToolDecl = hostmodule.HostToolDecl
 
 // offeredTools walks the registry in its order and returns every switched-on mcp_tools item of an enabled,
 // problem-free package whose effective manifest carries the point and that does not declare memory_sources (those
@@ -87,6 +96,31 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 		return assistantNames[name]
 	}
 	taken := map[string]bool{}
+	// Host-managed declarations win over a same-named manifest contribution: the
+	// composition owns the definition and the shared claim/space authorization,
+	// while the manifest copy exists only so older managers without HostTools can
+	// still discover the tool. Compute the host names once so the manifest walk
+	// suppresses them and a listing never exposes a duplicate or a manifest-only
+	// entry that could bypass the host gate.
+	hostEligible := func(p *extension.Extension) bool {
+		return p != nil && p.Record.Enabled && p.Problem == "" && p.Record.Remote == nil &&
+			p.Record.UsesPublicRuntime() && h.claimedModuleContributes(p.Record.ID)
+	}
+	hostNames := map[string]bool{}
+	if h.opts.HostTools != nil {
+		for _, p := range ps.reg.List() {
+			if !hostEligible(p) {
+				continue
+			}
+			for _, decl := range h.opts.HostTools(p.Record.ID) {
+				name := string(decl.ID)
+				if name == "" || (h.connectors != nil && h.connectors.Offers(name)) {
+					continue
+				}
+				hostNames[name] = true
+			}
+		}
+	}
 	// MCPToolOffers (not List) yields enabled, problem-free, memory-free entries as Records snapshotted under the
 	// registry lock that share the immutable effective Manifest, so a concurrent contribution switch (SetContribution
 	// writes the record and replaces Manifest under that lock) cannot race this walk's reads. The snapshots and items are
@@ -107,6 +141,9 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 			case assistantOffers(name):
 				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: an assistant tool with that name wins", p.Record.ID, name))
 				continue
+			case hostNames[name]:
+				ps.dataLog("mcp_tools/"+name, fmt.Sprintf("plugin %s: tool %s not offered: the host-managed offer wins", p.Record.ID, name))
+				continue
 			}
 			taken[name] = true
 			agents := item.Agents && agentSkillsAllowed(p, cachedSpec)
@@ -126,11 +163,57 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 			out = append(out, offeredTool{ext: p, item: item, agents: agents})
 		}
 	}
+	if h.opts.HostTools != nil {
+		for _, p := range ps.reg.List() {
+			if !hostEligible(p) {
+				continue
+			}
+			for _, decl := range h.opts.HostTools(p.Record.ID) {
+				name := string(decl.ID)
+				if name == "" || taken[name] || (h.connectors != nil && h.connectors.Offers(name)) {
+					continue
+				}
+				access := decl.Access
+				if access != wire.MCPToolAccessRead {
+					access = wire.MCPToolAccessWrite
+				}
+				taken[name] = true
+				out = append(out, offeredTool{
+					ext:         p,
+					item:        extension.MCPToolItem{ID: wire.MCPToolName(name), Access: access},
+					hostManaged: true,
+				})
+			}
+		}
+	}
 	return out
+}
+
+// hostManagedToolName reports whether extensionID's HostTools declaration owns name. It is the same domain-neutral
+// predicate the registry uses to admit the implementation's legacy manifest declaration and the direct manifest
+// read path uses to avoid serving a host-owned name without its authorization gate.
+func (h *Manager) hostManagedToolName(extensionID, name string) bool {
+	if h.opts.HostTools == nil {
+		return false
+	}
+	for _, decl := range h.opts.HostTools(extensionID) {
+		if string(decl.ID) == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (slot Installation) readTool(name string) (offeredTool, *hubExtension) {
 	if slot.provider == nil || slot.provider.Manifest == nil || extension.DeclaresMemorySources(slot.provider) || !slot.provider.Record.UsesPublicRuntime() || slot.provider.Record.Remote != nil {
+		return offeredTool{}, nil
+	}
+	// A host-managed name executes behind the shared claim/space gate through
+	// CallTool; never serve its legacy manifest copy through the direct read
+	// path (extension review, adapters), where that gate is not applied. Check
+	// ownership before runtime readiness so the name is withheld even while the
+	// slot is not fully reconciled.
+	if slot.host != nil && slot.host.hostManagedToolName(slot.provider.Record.ID, name) {
 		return offeredTool{}, nil
 	}
 	runtime := slot.activeRuntime()
@@ -319,6 +402,7 @@ type mcpCallScope struct {
 	main    bool
 	space   string
 	known   bool
+	session string
 	binding connector.SpaceBinding
 	guest   bool
 	marked  bool
@@ -327,7 +411,8 @@ type mcpCallScope struct {
 func mcpCallScopeOf(ctx context.Context) mcpCallScope {
 	main, _, _ := connector.ToolCallScopeOf(ctx)
 	space, known, binding, guest, marked := connector.ToolCallSpaceOf(ctx)
-	return mcpCallScope{main: main, space: space, known: known, binding: binding, guest: guest, marked: marked}
+	session, _ := connector.ToolCallSessionOf(ctx)
+	return mcpCallScope{main: main, space: space, known: known, session: session, binding: binding, guest: guest, marked: marked}
 }
 
 func (scope mcpCallScope) allows(t offeredTool, assistant bool) bool {
@@ -353,12 +438,46 @@ func (scope mcpCallScope) allows(t offeredTool, assistant bool) bool {
 	return spaceOfferAllows(t, exttools.SpaceBinding(scope.binding))
 }
 
+// scopeAllows additionally admits host-managed builtin-space tools through the composition's neutral policy. The
+// policy only supplements the declarative track-kind rule; it can never widen an ordinary tool's space access.
+func (h *Manager) scopeAllows(ctx context.Context, scope mcpCallScope, t offeredTool, assistant bool) bool {
+	if !scope.marked {
+		return true
+	}
+	if scope.guest {
+		return false
+	}
+	manifestBound := t.ext != nil && len(t.ext.Manifest.TrackKinds()) > 0
+	hostBound := h.hostSpaceTool(t)
+	bound := manifestBound || hostBound
+	if !assistant {
+		return !bound
+	}
+	if !scope.known {
+		return false
+	}
+	if scope.main {
+		return !bound
+	}
+	if scope.binding.Space() != "" && scope.binding.Space() != scope.space {
+		return false
+	}
+	if manifestBound && spaceOfferAllows(t, exttools.SpaceBinding(scope.binding)) {
+		return true
+	}
+	if !hostBound {
+		return false
+	}
+	call := exttools.NewSpaceCall(true, scope.space, scope.known, scope.session, scope.guest, false)
+	return h.hostSpaceAllows(ctx, t, call, exttools.SpaceBinding(scope.binding))
+}
+
 // mcpToolCallAllowed is the atomic dispatch-side half of exttools.SpaceCallAllowed. t is the exact offer resolved for
 // this call, so a registry/rebind race between discovery and execution cannot substitute another installation. A
 // space-kind tool is never a main or coding-Agent tool; in a non-main assistant space the pinned generation, grant,
 // kind and current offer must all match.
 func (h *Manager) mcpToolCallAllowed(ctx context.Context, assistant bool, t offeredTool) bool {
-	return mcpCallScopeOf(ctx).allows(t, assistant)
+	return h.scopeAllows(ctx, mcpCallScopeOf(ctx), t, assistant)
 }
 
 // assistantToolsKey is the identity of the offered set the assistant lists: each tool's extension id and version,

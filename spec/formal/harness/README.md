@@ -41,7 +41,14 @@ production code. Every gate fails closed.
 
 Gate 2 replays every TLC probe witness over the parsed graph. It never trusts TLC's verdict alone:
 an empty witness, a replay that cannot cross legal edges, a replay that misses the target, or a
-witness whose length differs from the BFS minimum all fail closed.
+witness whose length differs from the BFS minimum all fail closed. The graph parser accepts both
+multi-variable `/\ var = value` state lines and TLC's bare single-variable leading assignment
+(`state = "idle"`), while ignoring non-assignment and continuation lines. Initial states are
+recognized only from the node's `style` attribute tokens (for example `style=filled`,
+`style="filled"`, or `style="filled,rounded"`), never from `label` or `tooltip` text. Nested
+collections compare recursively with booleans and integers kept distinct at every depth; TLA sets
+use the immutable `TlaSet` container so `{TRUE, 1}` keeps both elements, and quoted commas split
+only at the top level.
 
 Gate 4 verifies the exact single-line diff before running TLC: the `old` anchor has no newline and
 occurs exactly once, `old` and `new` differ, the mutated source has the same line count, exactly
@@ -61,7 +68,7 @@ isolated copies under `build/mutants/<id>/`; the canonical spec is never modifie
 
 Explicit parse/runtime error markers take priority over any invariant-looking text, and success
 requires both the success line and exit 0 with no error lines. A syntax or parse error can therefore
-never be counted as a mutant kill or an ablation witness. Observed TLC 1.8.0 exit codes are 0 for
+never be counted as a mutant kill or an ablation witness. Observed TLC 1.7.4 exit codes are 0 for
 success, 11 for deadlock, 12 for invariant violation, and 150/151 for parse/config errors, but the
 classifier decides from the explicit output text and requires matching exit codes.
 
@@ -92,8 +99,8 @@ Rules:
 
 | Tamper class | Mutation |
 | --- | --- |
-| illegal initial action | Valid modeled action that has no edge from any initial node |
-| skipped transition | Clears the action delta of a state-changing checkpoint |
+| illegal initial action | Valid modeled action that has no edge from any initial node; fails closed when every modeled action is enabled from an initial state |
+| skipped transition | Clears the action delta of a checkpoint whose observed state changed and cannot match any node reached by staying in the previous state; fails closed when no such checkpoint exists |
 | forged state | Replaces a state field with a value absent from the graph |
 | unknown action | Uses an action name absent from the graph |
 | seq gap | Sets the last `seq` past the contiguous `0..N-1` run |
@@ -102,7 +109,9 @@ Rules:
 | tampered second append segment | Appends a second stream with an unknown initial action |
 
 The self-test also proves that genuine single traces, same-scenario repeated appends, and
-multi-scenario appends are accepted.
+multi-scenario appends are accepted. `tlc.run_tlc` resolves `--jar` and the optional CDS archive
+against the caller's current directory before running Java under the module working directory, so a
+relative `--jar` path works when `--module` lives in another directory.
 
 ## Shell helper API (`common.sh`)
 
@@ -122,8 +131,8 @@ JAR="$HARNESS_TLA2TOOLS_JAR"
 - `require_java` requires JDK 17+ (OpenJDK 21 tested). Missing `java`, a failing `java -version`,
   an empty major version, a non-numeric major version, or major below 17 all fail closed with exit 1.
   It never installs Java.
-- `ensure_tla2tools` resolves `tla2tools.jar` v1.8.0 with pinned SHA-256
-  `146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89`. It checks an explicit
+- `ensure_tla2tools` resolves `tla2tools.jar` v1.7.4 with pinned SHA-256
+  `936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88`. It checks an explicit
   `TLA2TOOLS_JAR` override (which must match the pinned digest), the destination path, and shared
   caches; otherwise it downloads to a temporary file, verifies SHA-256, and only then performs an
   atomic `mv` into place. Any mismatch fails closed.

@@ -2750,6 +2750,7 @@ func (s *Service) failTodoWithPlan(ctx context.Context, planID, id, reason strin
 	}
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
+	s.syncRolePipelineLifecycle(ctx, after, rolepipeline.TaskReviewStartFailed, after.UpdatedAt)
 	s.onTodoWorkspaceReleased(ctx, before, false)
 	if becameFailed {
 		s.evaluateTodoAfterDependents(ctx, id)
@@ -2839,7 +2840,7 @@ func (s *Service) autoDoneTodoWithGuard(ctx context.Context, id, reason string, 
 	}
 	var before Todo
 	var activityErr error
-	_, doneKeys, ok := s.setTodoRow(id, row, func(t *Todo) bool {
+	completed, doneKeys, ok := s.setTodoRow(id, row, func(t *Todo) bool {
 		if st == nil {
 			if activityErr = s.taskCloseSnapshotError(*t, s.taskActivityNow()); activityErr != nil {
 				return false
@@ -2860,6 +2861,7 @@ func (s *Service) autoDoneTodoWithGuard(ctx context.Context, id, reason string, 
 		return false, nil
 	}
 	s.todoRowSet(ctx, doneKeys)
+	s.syncRolePipelineLifecycle(ctx, completed, rolepipeline.TaskReviewCompleted, now)
 	if row.DoneAt != nil {
 		s.goRecordTaskOutcome(before, *row.DoneAt) // what the task came to (todo_outcome.go, #2820)
 		s.onTodoWorkspaceReleased(ctx, before, true)
@@ -2939,6 +2941,7 @@ func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...
 	s.todos.writing.Unlock()
 	if applied {
 		s.todoRowSet(ctx, doneKeys)
+		s.syncRolePipelineLifecycle(ctx, out, rolepipeline.TaskReviewReopened, now)
 	}
 	s.resetTodoReadyWake(ctx, id)
 	s.resetParentCloseoutWake(ctx, id)

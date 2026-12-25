@@ -447,6 +447,15 @@ func TestPluginRunReplyDestinations(t *testing.T) {
 		{"shared thread", true, Message{Thread: "root"}, Message{Thread: "root"}, true},
 		{"different threads", true, Message{Thread: "first"}, Message{Thread: "second"}, false},
 		{"shared structured topic", true, Message{ChatID: "chat", TopicID: "topic"}, Message{ChatID: "chat", TopicID: "topic"}, true},
+		{"same structured group top-level without thread", true, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup}, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup}, true},
+		{"same structured group top-level with per-message legacy thread", true, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "oc_g1:message-1"}, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "oc_g1:message-2"}, true},
+		{"different structured groups top-level", true, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "oc_g1:message-1"}, Message{ChatID: "oc_g2", ChatKind: ChatKindGroup, Thread: "oc_g2:message-2"}, false},
+		{"same structured direct top-level without thread", true, Message{ChatID: "oc_dm1", ChatKind: ChatKindDirect}, Message{ChatID: "oc_dm1", ChatKind: ChatKindDirect}, true},
+		{"same structured direct top-level with per-message legacy thread", true, Message{ChatID: "oc_dm1", ChatKind: ChatKindDirect, Thread: "oc_dm1:message-1"}, Message{ChatID: "oc_dm1", ChatKind: ChatKindDirect, Thread: "oc_dm1:message-2"}, true},
+		{"different structured directs top-level", true, Message{ChatID: "oc_dm1", ChatKind: ChatKindDirect, Thread: "oc_dm1:message-1"}, Message{ChatID: "oc_dm2", ChatKind: ChatKindDirect, Thread: "oc_dm2:message-2"}, false},
+		{"structured group top-level vs topic", true, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "oc_g1:message-1"}, Message{ChatID: "oc_g1", ChatKind: ChatKindTopic, TopicID: "omt_1", Thread: "oc_g1:omt_1"}, false},
+		{"structured group top-level vs custom thread", true, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "oc_g1:message-1"}, Message{ChatID: "oc_g1", ChatKind: ChatKindGroup, Thread: "cmd:shared:oc_g1:first"}, false},
+		{"same chat id across group and direct", true, Message{ChatID: "oc_1", ChatKind: ChatKindGroup}, Message{ChatID: "oc_1", ChatKind: ChatKindDirect}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := View{Kind: KindIM, Capabilities: Capabilities{Threads: tc.threads}}
