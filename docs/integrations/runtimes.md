@@ -1267,6 +1267,13 @@ notice with a prompt to reconcile the conversation before retrying. The notice f
 An exported report becomes visible through the existing transcript cursor. Subsequent model work can open another
 foreground segment. Transport updates, a steer write, and background log growth leave the deadline in place.
 
+A message that joins a turn is an ACP request of its own, and agy can leave one of the requests unanswered when a model
+error ends the turn (#41373). The companion does not wait for the limit then. It ends the turn about five seconds after
+the error when the record shows an error, nothing but older messages behind it and every message of the turn, and when
+agy's own summary is idle with all steps written. A background command, an open card, a stop or a newer message leaves
+the turn as it is. The conversation shows the recorded error, and the hub's automatic continue follows its usual rules
+(`docs/assistant/agent-work.md`). The companion sends nothing, and drops an answer that still arrives.
+
 Process protection uses the complete inventory of tasks owned by the worker. The foreground decision uses the
 current input and the task it is waiting for. A silent automatically backgrounded shell can protect its process
 without retaining the foreground. The compatible queue head can continue on the same worker after the handoff.

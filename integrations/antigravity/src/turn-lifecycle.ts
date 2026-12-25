@@ -203,6 +203,28 @@ export function completionDue(turn: TurnActivity, elapsed: number, grace: number
     !hasForegroundWork(turn);
 }
 
+/**
+ * The error that ended a turn which messages had joined, by what agy recorded: every message of the turn is there, and
+ * nothing but messages older than the error comes after it. Each joined message is a request of its own, and agy can
+ * leave one unanswered when an error ends the turn (#41373). Only an idle agy makes this final: a retry records its
+ * errors too.
+ */
+export function joinedTurnFailure(turn: TurnActivity & { inputCount: number; initialInputOrdinal?: number; exportBranch: string },
+  exported: ExportedTurn): TurnStep | undefined {
+  const base = turn.exportedBaseMax;
+  const joined = turn.inputCount - (turn.initialInputOrdinal ?? turn.inputCount);
+  if (base === undefined || joined < 1 || !canSettle(turn) || exported.branch !== turn.exportBranch ||
+      hasForegroundWork(turn, exported)) return;
+  const steps = exported.steps.filter((step, i) => (step.step_index ?? i) > base && isRelevantTurnStep(step));
+  if (explicitInputs(steps) !== joined + 1) return;
+  let end = steps.length - 1;
+  while (explicitInput(steps[end])) end--;
+  const failed = steps[end];
+  if (failed?.type !== "ERROR_MESSAGE") return;
+  const at = Date.parse(failed.created_at ?? "");
+  return steps.slice(end + 1).every(input => Date.parse(input.created_at ?? "") < at) ? failed : undefined;
+}
+
 interface BackgroundTasks {
   runningAll: readonly { started_at?: string }[];
 }
