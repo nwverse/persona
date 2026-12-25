@@ -529,6 +529,7 @@ export const SegmentView = memo(function SegmentView({
   dockTurnClock,
   liveLabel,
   plan,
+  planSegs,
   launcher,
 }: {
   seg: Segment;
@@ -557,6 +558,8 @@ export const SegmentView = memo(function SegmentView({
   /** The chat's newest plan (latest-plan.ts, the pill's), passed to its last exchange only: its outermost header shows
    *  it as a chip while the exchange runs, or once it was cut short (PlanCard.tsx PlanHead). */
   plan?: LatestPlan;
+  /** Loaded chat segments forwarded only to the exchange showing `plan` so PlanReveal can anchor earlier-exchange steps. */
+  planSegs?: readonly Segment[];
 }) {
   const { watchSegment, preparingWindow, subagents, tasks, scope, workflowCalls = NO_WORKFLOW_CALLS, lineStyle, collaborationRoles: rolesOn, manager, closeoutSegment, children } = useChatContext();
   const processBlocks = useMessageProcessBlocks();
@@ -581,11 +584,13 @@ export const SegmentView = memo(function SegmentView({
     [own, nesting, placed, collaborationRoles, mid],
   );
   const turnStart = seg.user?.ts ?? seg.start;
+  const ownPlanSegs = useMemo(() => (plan ? planSegs ?? [seg] : undefined), [plan, planSegs, seg]);
   const p = useMemo<WorkProps>(() => {
     const agent = (s: ToolStep) =>
       isNestedSubagentStep(s) ? nestedSubagentStatus(subagentFor(subagents, s.use)) : agentStatus(s.result, subagentFor(subagents, s.use), !turnDone, s.use.tool_use_id ? tasks.notes.get(s.use.tool_use_id) : undefined);
-    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles: rolesOn, manager, turnLive: live, plan: live || seg.cut ? plan : undefined, cut: seg.cut, liveLabel: live ? liveLabel : undefined };
-  }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, rolesOn, manager, plan, seg.cut, liveLabel]);
+    const activePlan = live || seg.cut ? plan : undefined;
+    return { mid, sid, scope, expandFold, agentStatus: agent, segment: seg.id, workflowCalls, trace, lineStyle, collaborationRoles: rolesOn, manager, turnLive: live, plan: activePlan, planSegs: activePlan ? ownPlanSegs : undefined, cut: seg.cut, liveLabel: live ? liveLabel : undefined };
+  }, [mid, sid, scope, expandFold, subagents, tasks, live, turnDone, seg.id, workflowCalls, trace, lineStyle, rolesOn, manager, plan, ownPlanSegs, seg.cut, liveLabel]);
   const identity = segmentIdentity(seg);
   const resolvedLineId = lineId ?? identity;
   const workIdentity = processBlocks.combineThinkingAndWork ? identity : `${identity}:work`;
@@ -627,7 +632,7 @@ export const SegmentView = memo(function SegmentView({
   }, [processBlocks.combineThinkingAndWork, processBlocks.showWorkSteps, steps, live, turnStart, newWords, identity, seg.cut, collaborationRoles, workOpen, scope]);
   const thinkingProps = useMemo<WorkProps>(() => ({ ...p, thinkingBlock: true }), [p]);
   const workOnlyProps = useMemo<WorkProps>(() => ({ ...p, hideThinking: true }), [p]);
-  useCallSeeker(scope, nodes);
+  useCallSeeker(scope, processBlocks.combineThinkingAndWork ? nodes : workOnlyNodes);
   // the pictures the agent looked at this turn, between its work and its last words
   const images = useMemo(() => turnImages(seg, getState().machines.find((m) => m.id === mid)?.name), [seg, mid]);
   // The same text slot serves the preview, trailing live narration, and final reply.
