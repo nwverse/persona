@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -487,6 +488,36 @@ func (c *Client) CancelSession(ctx context.Context, w Write) error {
 func (c *Client) Approve(ctx context.Context, w Write, p Prompt, optionID string) error {
 	fields := map[string]any{"itemId": p.ItemID, "expectedRevision": p.Revision, "optionId": optionID}
 	return c.mutate(ctx, "agentSession.respondToApproval", "agentSession.respondTo:approval", w, fields, nil)
+}
+
+// personOnly starts the refusal Orca gives a caller that is not one of its own apps for what it lets only a person do
+// there (since 1.4.321: answer a chat's requests, change its permission mode). The local socket is such a caller. The
+// words are matched because the code, invalid_argument, is also that of malformed parameters.
+const personOnly = "Only a person using Orca"
+
+// PersonOnly reports whether err is Orca saying that only a person in one of its own apps may do this.
+func PersonOnly(err error) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == "invalid_argument" && strings.HasPrefix(e.Message, personOnly)
+}
+
+// NoSession is the session TakesAnswers names: no runtime has one of that id.
+const NoSession = "persona-asks-who-may-answer"
+
+// TakesAnswers asks the runtime whether it takes an answer to a chat's request from this client, by answering a request
+// that does not exist in a chat that does not exist: Orca looks at who calls before it looks for either, so the reply
+// tells, and nothing can come of it. An error leaves it open.
+func (c *Client) TakesAnswers(ctx context.Context) (bool, error) {
+	err := c.Approve(ctx, Write{SessionID: NoSession, OperationID: OperationID(time.Now(), "")}, Prompt{ItemID: "none", Revision: 1}, "deny")
+	var oe *Error
+	switch {
+	case PersonOnly(err):
+		return false, nil
+	case err == nil || Refused(err),
+		errors.As(err, &oe) && (oe.Code == "structured_agent_session_unsupported" || oe.Code == "runtime_error" && oe.Message == "structured_agent_session_unsupported"):
+		return true, nil
+	}
+	return false, err
 }
 
 // Answer is one question's answer: the options picked and any text written instead.

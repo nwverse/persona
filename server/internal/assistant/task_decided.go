@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -101,7 +102,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 			return "", err
 		}
 	}
-	if ok && asked.Check == "" && terminationWords(a.Option) && terminationWords(a.Said) &&
+	if ok && asked.Check == "" && decisionformat.EndsTask(a.Option) && decisionformat.EndsTask(a.Said) &&
 		slices.ContainsFunc(asked.Options, func(option DecisionOption) bool { return option.Label == a.Option }) {
 		return s.cancelFromChatDecision(ctx, t, asked, machine, self, a.Option, a.Said)
 	}

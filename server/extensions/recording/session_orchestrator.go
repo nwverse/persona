@@ -1,6 +1,7 @@
 package recordingext
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -386,7 +387,7 @@ func (n summaryNotifier) OnDayRecapWritten(ctx context.Context, ev summarywriter
 	if len(destinations) == 0 {
 		return nil, nil
 	}
-	occurrence := fmt.Sprintf("day_recap_%s_%d", id, ev.Version)
+	occurrence := "day_recap_" + cmp.Or(day, id) // one notice a day, whichever part or version it goes with
 	res, err := n.app.deliver(ctx, sessionport.DeliverRequest{
 		Kind:          sessionport.DeliverDayRecap,
 		OccurrenceKey: occurrence,
@@ -539,34 +540,37 @@ func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user stri
 	return []byte(res.Text), nil
 }
 
-// classifyModelError says by the host's error code whether the model itself failed on this input (it refused, ran out
-// of time or answered no JSON) or there is none to call now. Everything else (the provider's error, no connection, the
-// host's settings or database out of reach) says nothing about the recording. The words of a message are never read: a
-// database's "connection refused" counted as the model refusing, and three of those failed the minutes for good.
+// classifyModelError says what a failed call means for the recording (sessionport.ModelFailureOf): the model itself
+// failed on this input, there is none to call now, or neither. A database's "connection refused" once counted as the
+// model refusing, and three of those failed the minutes for good.
 func classifyModelError(err error) error {
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, context.Canceled) {
+		return err
 	}
 	class := summarywriter.ErrModelFailed
-	var se *sessionport.Error
-	switch {
-	case errors.As(err, &se):
-		switch se.Code() {
-		case "model_unavailable", "unsupported":
-			class = summarywriter.ErrModelUnavailable
-		case "model_paused":
-			class = summarywriter.ErrModelPaused
-		case "model_refused":
-			class = summarywriter.ErrModelRefused
-		case "timeout":
-			class = summarywriter.ErrModelTimeout
-		case "invalid_output":
-			class = summarywriter.ErrModelNoObject
-		}
-	case errors.Is(err, context.Canceled):
-		return err
-	case errors.Is(err, context.DeadlineExceeded):
+	switch sessionport.ModelFailureOf(err) {
+	case sessionport.ModelNone:
+		class = summarywriter.ErrModelUnavailable
+	case sessionport.ModelPaused:
+		class = summarywriter.ErrModelPaused
+	case sessionport.ModelRefused:
+		class = summarywriter.ErrModelRefused
+	case sessionport.ModelTimedOut:
 		class = summarywriter.ErrModelTimeout
+	case sessionport.ModelNoJSON:
+		class = summarywriter.ErrModelNoObject
 	}
 	return fmt.Errorf("%w: %w", class, err)
+}
+
+// askErrorOf is what the asker is told about a question the model did not answer.
+func askErrorOf(ctx context.Context, err error) string {
+	failure := sessionport.ModelFailureOf(err)
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded), failure == sessionport.ModelTimedOut:
+		return meetingroom.AskErrorModelTimeout
+	case failure == sessionport.ModelNone, failure == sessionport.ModelPaused:
+		return meetingroom.AskErrorModelUnavailable
+	}
+	return meetingroom.AskErrorModelError
 }

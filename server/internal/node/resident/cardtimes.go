@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +19,10 @@ import (
 )
 
 // cardTimeKeep is how long a waiting card's time is kept while nobody asks for
-// the card again: longer than any card waits (nodeclient.HookTimeout), so what
-// is left is of a runtime that never came back.
-const cardTimeKeep = 2 * time.Hour
+// the card again: longer than any card waits (nodeclient.HookTimeout, and
+// runtimeextras.ReadCardWait — 24 h — for a card to read, #41220), so what is
+// left is of a runtime that never came back.
+const cardTimeKeep = 25 * time.Hour
 
 // CardTimes keeps when each waiting card of the runtimes was first asked for.
 // A runtime whose ask was cut off, because the hub link dropped or the node
@@ -136,6 +138,6 @@ func cardKey(runtime string, ix proto.Interaction) string {
 		}
 		fields, _ = json.Marshal(schema)
 	}
-	sum := sha256.Sum256(fmt.Appendf(nil, "%q", []string{runtime, ix.SessionID, ix.ID, ix.Kind, ix.ToolName, input, ix.Plan, string(questions), string(form), string(fields)}))
+	sum := sha256.Sum256(fmt.Appendf(nil, "%q", []string{runtime, ix.SessionID, ix.ID, ix.Kind, ix.ToolName, input, ix.Plan, string(questions), string(form), string(fields), strconv.FormatBool(ix.TerminalOnly), string(ix.AnswerIn)}))
 	return hex.EncodeToString(sum[:])
 }

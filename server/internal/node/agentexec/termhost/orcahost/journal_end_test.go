@@ -40,6 +40,15 @@ func replied() body {
 	return body{"kind": "status", "text": "orca · reply-boundary", "providerFrame": body{"provider": "orca", "kind": "reply-boundary", "payload": body{"head": ""}}}
 }
 
+// blockCall and blockResult are a tool call and what it gave back as older rows hold them: in the agent's and the user's.
+func blockCall() body {
+	return body{"kind": "message", "role": "assistant", "blocks": []any{body{"type": "tool-call", "callId": "b", "name": "execute", "input": body{"command": "ls"}}}}
+}
+
+func blockResult() body {
+	return body{"kind": "message", "role": "user", "blocks": []any{body{"type": "tool-result", "callId": "b", "output": "clean"}}}
+}
+
 // observed is when a journal's nth event was.
 func observed(n int) time.Time { return time.UnixMilli(1_793_850_000_000 + int64(1000*n)).UTC() }
 
@@ -62,6 +71,7 @@ func TestHowAChatEnded(t *testing.T) {
 		{"words", []body{said("user", "Go"), turn("completed"), said("assistant", "Done.")}, false, "", 0, false},
 		{"a run with nothing to say", []body{said("user", "Go"), turn("completed"), said("assistant", "Ship it?"), byRun("Look"), turn("completed"), said("assistant", none)}, true, "Ship it?", 3, false},
 		{"what it said on the way counts for nothing", []body{said("user", "Go"), turn("completed"), said("assistant", "Done."), byRun("Look"), turn("completed"), said("assistant", "Looking."), step, said("assistant", none)}, true, "Done.", 3, false},
+		{"nor does what its tools gave back, in a user row", []body{said("user", "Go"), turn("completed"), said("assistant", "Ship it?"), byRun("Look"), turn("completed"), said("assistant", "Looking."), blockCall(), blockResult(), said("assistant", none)}, true, "Ship it?", 3, false},
 		{"several such turns", []body{said("user", "Go"), turn("completed"), said("assistant", "Done."), byRun("Look"), turn("completed"), said("assistant", "Looking."), said("assistant", none), byRun("Look"), turn("completed"), said("assistant", none)}, true, "Done.", 3, false},
 		{"the owner wrote since", []body{said("user", "Go"), turn("completed"), said("assistant", "Ship it?"), said("user", "Yes"), turn("completed"), said("assistant", none)}, true, "Ship it?", 3, true},
 		{"the first turn", []body{byRun("Look"), turn("completed"), said("assistant", none)}, true, "", 0, false},
@@ -266,7 +276,7 @@ func (m *endModel) write(b body) time.Time {
 func (m *endModel) happens(t *rapid.T) {
 	for range rapid.IntRange(0, 3).Draw(t, "steps") {
 		m.write(rapid.SampledFrom([]body{called("c", "shell", `{"command":"ls"}`, "completed"), said("reasoning", "NO_REPLY"), status("bot-memory-updated", nil),
-			status("automation-result", nil), system(body{"type": "text", "text": "NO_REPLY"}), {"kind": "bot-item-note", "entries": []any{}}, said("assistant", " \n")}).Draw(t, "row"))
+			status("automation-result", nil), system(body{"type": "text", "text": "NO_REPLY"}), {"kind": "bot-item-note", "entries": []any{}}, said("assistant", " \n"), blockCall(), blockResult()}).Draw(t, "row"))
 	}
 }
 

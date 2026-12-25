@@ -278,8 +278,10 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
 export const FeedLineView = memo(function FeedLineView({ item, simplified = false }: { item: FeedItem; simplified?: boolean }) {
   const plan = useFeed((s) => (item.kind === "plan" && item.ref ? s.plans[item.ref] : undefined));
   const isLater = useFeed((s) => !!s.later[item.id]);
-  const title = useStore((s) => s.todos.find((todo) => todo.id === item.ref)?.title) ?? t("assistant-tasks.task_fallback");
-  const known = useStore((s) => s.todos.some((t) => t.id === item.ref));
+  const emptyNudgeExhausted = item.kind === "notice" && item.body?.empty_nudge_exhausted === true;
+  // An exhaustion notice may carry the conversation owner id in ref for older web readers; it is not a to-do id.
+  const title = useStore((s) => (emptyNudgeExhausted ? undefined : s.todos.find((todo) => todo.id === item.ref)?.title)) ?? t("assistant-tasks.task_fallback");
+  const known = useStore((s) => !emptyNudgeExhausted && s.todos.some((todo) => todo.id === item.ref));
   // the computer of the Agent a message started for its task (#4754): from the hub's line, else (a hub before it said) the to-do's
   const newAgent = item.kind === "routed" ? field(item, "new_agent") : undefined;
   const newAgentMachine = useStore((s) => (newAgent ? s.todos.find((x) => x.id === item.ref)?.agents?.find((a) => a.session_id === newAgent)?.machine_id : undefined));
