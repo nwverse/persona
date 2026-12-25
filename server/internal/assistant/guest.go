@@ -217,11 +217,11 @@ func (h larkxDMHost) SessionReusable(ctx context.Context, machine, session strin
 func (h larkxDMHost) MemoryContents(ctx context.Context, names []string) (map[string]string, error) {
 	return larkxdm.DecodeMemoryList(func(out any) error { return h.s.memory(ctx, map[string]any{"op": "list", "names": names}, out) })
 }
-func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
+func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession, unrestricted bool) (string, error) {
 	s, run := h.s, func(p StartParams) (string, error) { sess, err := h.s.Start(ctx, p); return sess.SessionID, err }
 	return larkxdm.RunStartGuest(fullSession, tools,
 		func() (string, error) {
-			visitor, dmVisitor := larkxdm.FullStartVisitor(s.guests.dm.UnrestrictedEnabled(ctx), id)
+			visitor, dmVisitor := larkxdm.FullStartVisitor(unrestricted, id)
 			return run(StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: visitor, Purpose: purpose, DMVisitor: dmVisitor})
 		},
 		func(t []string) error { return larkxdm.RegisterGuest(ctx, s.meetingSession(), machine, id, key, t) },

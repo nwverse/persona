@@ -170,9 +170,11 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		k = "group:" + hash(string(tuple))
 	}
 	// Explicit workspace research grants keep their isolated research guest path even when FullSession is on. The
-	// owner's switch is read before the book's lock: the read may wait on the settings store.
+	// owner's switch is read once for the turn: its record and every start it makes use this one decision. The switch
+	// and this computer's name are read before the book's lock: either read may wait on the settings store.
 	fullSession := turn.FullSession && turn.WorkspaceRevision == ""
-	unrestricted := fullSession && s.UnrestrictedEnabled(ctx)
+	unrestricted := fullSession && s.unrestrictedEnabled(ctx)
+	machine := h.MachineID(ctx)
 	b := s.larkxDMBook()
 	b.mu.Lock()
 	if err := b.load(ctx, h); err != nil {
@@ -190,7 +192,6 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		}
 		return nil
 	}
-	machine := h.MachineID(ctx)
 	idleHours := turn.IdleHours
 	if idleHours <= 0 {
 		idleHours = 24
@@ -324,7 +325,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 				purpose = models.PurposeLarkxGuest
 			}
 		}
-		actualSession, err = h.StartGuest(ctx, machine, session, k, prompt, tools, purpose, fullSession)
+		actualSession, err = h.StartGuest(ctx, machine, session, k, prompt, tools, purpose, fullSession, unrestricted)
 	} else {
 		err = h.SendOnce(ctx, machine, map[string]any{"session_id": session, "text": prompt, "client_msg_id": "larkxdm:" + requestID})
 		var mismatch *rpc.Error
@@ -343,7 +344,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			b.mu.Unlock()
 			session = freshID
 			rotated = true
-			actualSession, err = h.StartGuest(ctx, machine, freshID, k, renderFullPrompt(false), nil, models.PurposeLarkxGuest, true)
+			actualSession, err = h.StartGuest(ctx, machine, freshID, k, renderFullPrompt(false), nil, models.PurposeLarkxGuest, true, unrestricted)
 		}
 	}
 	if err != nil {
@@ -459,9 +460,9 @@ func (r *record) unrestricted(id string) bool {
 	return r.fullSession(id) && r.Unrestricted
 }
 
-// UnrestrictedEnabled reports the owner's switch for full DM sessions through the installed policy, under ctx; no
-// policy means off.
-func (s *Service) UnrestrictedEnabled(ctx context.Context) bool {
+// unrestrictedEnabled reports the owner's switch for full DM sessions through the installed policy, under ctx; no
+// policy means off. Start reads it once for a turn.
+func (s *Service) unrestrictedEnabled(ctx context.Context) bool {
 	s.policyMu.RLock()
 	policy := s.unrestricted
 	s.policyMu.RUnlock()

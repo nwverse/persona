@@ -2,9 +2,13 @@ package larkxdm
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type policyCtxKey struct{}
@@ -97,9 +101,132 @@ func TestUnrestrictedPolicyInstallAndReadConcurrently(t *testing.T) {
 		wg.Go(func() {
 			for range 100 {
 				s.SetUnrestrictedPolicy(func(context.Context) bool { return on })
-				_ = s.UnrestrictedEnabled(context.Background())
+				_ = s.unrestrictedEnabled(context.Background())
 			}
 		})
 	}
 	wg.Wait()
+}
+
+// slowMachineHost waits in its first MachineID call until released, as a cold settings read would.
+type slowMachineHost struct {
+	*testHost
+	calls            atomic.Int32
+	entered, release chan struct{}
+}
+
+func (h *slowMachineHost) MachineID(ctx context.Context) string {
+	if h.calls.Add(1) == 1 {
+		close(h.entered)
+		<-h.release
+	}
+	return h.testHost.MachineID(ctx)
+}
+
+// This computer's name may wait on the settings store too. A visitor's turn waiting there must not hold the book's
+// lock: another visitor's turn goes ahead meanwhile.
+func TestMachineIDReadHoldsNoBookLock(t *testing.T) {
+	ctx := context.Background()
+	h := &slowMachineHost{testHost: &testHost{store: &testStore{}}, entered: make(chan struct{}), release: make(chan struct{})}
+	s := &Service{newID: h.allocSessionID}
+	s.Bind(h)
+	b := s.larkxDMBook()
+	b.records, b.loaded = map[string]*record{}, true
+	first := basePhase1Turn()
+	first.RequestID, first.SenderID, first.ChatID = "om_first", "u_first", "oc_first"
+	firstDone := make(chan error, 1)
+	go func() { firstDone <- s.Start(ctx, first) }()
+	select {
+	case <-h.entered:
+	case err := <-firstDone:
+		t.Fatalf("the turn did not read the computer's name: %v", err)
+	}
+
+	second := basePhase1Turn()
+	second.RequestID, second.SenderID, second.ChatID = "om_second", "u_second", "oc_second"
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- s.Start(ctx, second) }()
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second turn: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(h.release)
+		t.Fatal("another visitor's turn waited for the computer's name: the read holds the book's lock")
+	}
+	close(h.release)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first turn: %v", err)
+	}
+	if len(h.startReqs) != 2 {
+		t.Fatalf("starts = %d, want both turns", len(h.startReqs))
+	}
+}
+
+// flipAfterFirstRead installs a switch that says first on its first read and the opposite on every later one, and
+// returns how many times it was read.
+func flipAfterFirstRead(s *Service, first bool) *int {
+	reads := new(int)
+	s.SetUnrestrictedPolicy(func(context.Context) bool {
+		*reads++
+		return first != (*reads > 1)
+	})
+	return reads
+}
+
+// A turn reads the owner's switch once: the session it starts and the record it keeps carry that one decision,
+// whatever a later read would say.
+func TestATurnStartsWithTheDecisionItsRecordKeeps(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		s, h, _ := newTestService("auto")
+		delete(s.book.records, "u_guest/oc_dm")
+		reads := flipAfterFirstRead(s, first)
+		turn := basePhase1Turn()
+		turn.RequestID, turn.FullSession = "om_full", true
+		if err := s.Start(t.Context(), turn); err != nil {
+			t.Fatal(err)
+		}
+		rec := s.book.records[key(string(turn.SenderID), string(turn.ChatID))]
+		if *reads != 1 || len(h.startReqs) != 1 || rec == nil {
+			t.Fatalf("first=%v: %d reads, %d starts, record %+v; want one read, one start, a record", first, *reads, len(h.startReqs), rec)
+		}
+		if req := h.startReqs[0]; !req.fullSession || req.unrestricted != first || rec.Unrestricted != first {
+			t.Fatalf("first=%v: started %+v, record unrestricted=%v; both want %v", first, req, rec.Unrestricted, first)
+		}
+	}
+}
+
+// The fresh session that replaces a full session from before visitor isolation is part of the same turn: it starts
+// with the turn's decision, not a second read of the switch.
+func TestARotatedStartKeepsTheTurnsDecision(t *testing.T) {
+	ctx := t.Context()
+	s, h, _ := newTestService("auto")
+	delete(s.book.records, "u_guest/oc_dm")
+	ids := []string{"sess_old", "sess_fresh"}
+	h.nextSessionID = func() string { id := ids[0]; ids = ids[min(1, len(ids)-1):]; return id }
+	turn1 := basePhase1Turn()
+	turn1.RequestID, turn1.FullSession = "om_turn1", true
+	if err := s.Start(ctx, turn1); err != nil {
+		t.Fatal(err)
+	}
+	args, _ := json.Marshal(map[string]string{"request_id": "om_turn1", "text": "Done."})
+	if res := s.ReplyCallBySession(ctx, "sess_old", ReplyTool, args); res.IsError {
+		t.Fatalf("turn1 reply: %+v", res)
+	}
+
+	reads := flipAfterFirstRead(s, false)
+	h.sendErr = &rpc.Error{Code: "visitor_session_mismatch", Message: "predates visitor isolation"}
+	turn2 := turn1
+	turn2.RequestID = "om_turn2"
+	if err := s.Start(ctx, turn2); err != nil {
+		t.Fatal(err)
+	}
+	rec := s.book.records[key(string(turn2.SenderID), string(turn2.ChatID))]
+	if *reads != 1 || len(h.startReqs) != 2 || rec == nil || rec.SessionID != "sess_fresh" {
+		t.Fatalf("%d reads, %d starts, record %+v; want one read and a rotation to sess_fresh", *reads, len(h.startReqs), rec)
+	}
+	if req := h.startReqs[1]; req.sessionID != "sess_fresh" || !req.fullSession || req.unrestricted || rec.Unrestricted {
+		t.Fatalf("rotated start %+v, record unrestricted=%v; want the turn's decision, restricted", req, rec.Unrestricted)
+	}
 }
