@@ -271,6 +271,13 @@ func TestCompactWindowSegmentSwitchAndHandoffInheritance(t *testing.T) {
 	if got := s.CompactWindowOverride(ctx, "main-2", "codex-gw", "gpt"); got == nil || *got != 600_000 {
 		t.Fatalf("inherited codex-gw:gpt on main-2 = %v, want 600000", got)
 	}
+	// The replacement's very first send resolves the inherited override: startMainLocked copies it before the
+	// first assistant.send, so the node never launches on the global window and restarts on turn two (#41213).
+	firstSend := map[string]any{"launcher": "gw", "model": "m1", "is_main": true}
+	s.PutMainCompactWindow(ctx, 400_000, "server", "main-2", firstSend, true)
+	if firstSend["main_compact_window"] != 200_000 {
+		t.Fatalf("replacement first send window = %v, want inherited 200000", firstSend["main_compact_window"])
+	}
 	// Verify persistence under OverridesSettingKey in the settings store.
 	var stored map[string]maincompact.ConversationOverrides
 	if _, err := s.host.Store().Setting(ctx, maincompact.OverridesSettingKey, &stored); err != nil {

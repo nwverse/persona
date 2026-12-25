@@ -154,6 +154,8 @@ type collabLarkOut struct {
 	followup collabwire.GroupRunID
 	binding  collabLarkBinding
 	message  collabwire.GroupMessageID
+	round    int                       // the round a feedback receipt is about, or
+	ended    collabwire.GroupMessageID // the statement that ended it
 	status   int
 }
 

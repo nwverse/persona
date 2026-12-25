@@ -279,8 +279,10 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 		if in.Status == "" {
 			verdicts[i].read, verdicts[i].cancelled, verdicts[i].queued = in.inspect()
 		}
-		if (in.Status == tuiInputRead || verdicts[i].read != "") && in.Sent.After(lastRead) {
-			lastRead = in.Sent
+		if in.Status == tuiInputRead || verdicts[i].read != "" {
+			if sent := in.readSent(); sent.After(lastRead) {
+				lastRead = sent
+			}
 		}
 	}
 	// A message never goes in after a newer one that was read.
@@ -378,13 +380,31 @@ func (in tuiPendingInput) modelLine(row tuiDeliveryRow) string {
 
 // inspect looks for the attempt in, and for a read of the ones before it.
 func (in tuiPendingInput) inspect() (read string, cancelled, queued bool) {
-	read, cancelled, queued = in.inspectAttempt()
+	read, cancelled, queued, _ = in.inspectAttempt()
 	for _, e := range in.Earlier {
 		if read == "" {
-			read, _, _ = e.inspectAttempt()
+			read, _, _, _ = e.inspectAttempt()
 		}
 	}
 	return read, cancelled, queued
+}
+
+// readSent is when the newest attempt of the read in that has a model input row was sent. It is the last send when the
+// transcript does not tell, also of a newer attempt only.
+func (in tuiPendingInput) readSent() time.Time {
+	if len(in.Earlier) == 0 {
+		return in.Sent
+	}
+	for _, attempt := range slices.Insert(slices.Clone(in.Earlier), 0, in) { // newest first
+		read, _, _, checked := attempt.inspectAttempt()
+		if read != "" {
+			return attempt.Sent
+		}
+		if !checked && !attempt.Waiting { // it can have been read; one never typed cannot
+			break
+		}
+	}
+	return in.Sent
 }
 
 type inputEvidence struct {
@@ -504,21 +524,22 @@ func tuiModelTextHasMarker(raw json.RawMessage, marker string) bool {
 
 // inspectAttempt requires a complete transcript tail from before the paste. Enqueue
 // is evidence of waiting only until a queue mutation or a model input takes it.
-func (in tuiPendingInput) inspectAttempt() (read string, cancelled, queued bool) {
+// checked is false when the tail could not be read, so nothing is known.
+func (in tuiPendingInput) inspectAttempt() (read string, cancelled, queued, checked bool) {
 	if in.Offset < 0 {
-		return "", false, false
+		return "", false, false, false
 	}
 	f, err := os.Open(in.Path)
 	if err != nil {
-		return "", false, false
+		return "", false, false, false
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil || st.Size() < in.Offset || st.Size()-in.Offset > 64<<20 {
-		return "", false, false
+		return "", false, false, false
 	}
 	if digest, ok := tuiAnchorAt(f, in.Offset); !ok || digest != in.Anchor {
-		return "", false, false
+		return "", false, false, false
 	}
 	tail := bufio.NewReader(io.NewSectionReader(f, in.Offset, st.Size()-in.Offset))
 	marker := "Persona delivery reference: " + in.Token
@@ -527,10 +548,10 @@ func (in tuiPendingInput) inspectAttempt() (read string, cancelled, queued bool)
 	for {
 		line, err := tail.ReadBytes('\n')
 		if errors.Is(err, io.EOF) && len(line) == 0 {
-			return "", cancelled, queued && !ambiguous && !dequeue.open
+			return "", cancelled, queued && !ambiguous && !dequeue.open, true
 		}
 		if err != nil {
-			return "", false, false
+			return "", false, false, false
 		}
 		ours := bytes.Contains(line, []byte(marker))
 		evidence := ours || bytes.Contains(line, []byte("queue-operation"))
@@ -542,10 +563,10 @@ func (in tuiPendingInput) inspectAttempt() (read string, cancelled, queued bool)
 			if !evidence {
 				continue // another kind of row; the dequeue stays open
 			}
-			return "", false, false
+			return "", false, false, false
 		}
 		if id := row.modelLine(marker); id != "" {
-			return id, false, false
+			return id, false, false, true
 		}
 		if row.Type != "queue-operation" {
 			if (row.Type == "user" || row.Type == "attachment") && ours {

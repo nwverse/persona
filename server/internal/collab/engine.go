@@ -1095,7 +1095,7 @@ func (e *Engine) submitTurnLocked(ctx context.Context, req collabwire.SubmitTurn
 			return collabwire.SubmitTurnResult{}, err
 		}
 	case collabwire.RunPolicyModeRoundtable:
-		if err := e.advanceRoundtableAfterStatementLocked(ctx, &g, &run, now); err != nil {
+		if err := e.advanceRoundtableAfterStatementLocked(ctx, &g, &run, storedMsg.ID, now); err != nil {
 			return collabwire.SubmitTurnResult{}, err
 		}
 	default:
@@ -1491,7 +1491,9 @@ func (e *Engine) confirmRoundtableLocked(ctx context.Context, g *collabwire.Grou
 	return nil
 }
 
-func (e *Engine) advanceRoundtableAfterStatementLocked(ctx context.Context, g *collabwire.Group, run *collabwire.GroupRun, now time.Time) error {
+// advanceRoundtableAfterStatementLocked goes on after statement. The event that ends a round names the statement that
+// ended it, so a listener that reads it late still learns which round it was.
+func (e *Engine) advanceRoundtableAfterStatementLocked(ctx context.Context, g *collabwire.Group, run *collabwire.GroupRun, statement collabwire.GroupMessageID, now time.Time) error {
 	if len(run.PendingQueue) > 0 {
 		nxt := run.PendingQueue[0]
 		run.PendingQueue = slices.Clone(run.PendingQueue[1:])
@@ -1528,12 +1530,13 @@ func (e *Engine) advanceRoundtableAfterStatementLocked(ctx context.Context, g *c
 		return err
 	}
 	e.emit(collabwire.CollabEvent{
-		Kind:    collabwire.CollabEventKindPhaseChanged,
-		GroupID: g.ID,
-		RunID:   run.ID,
-		Epoch:   run.Epoch,
-		Detail:  string(collabwire.RoundtablePhaseFeedbackWindow),
-		At:      now,
+		Kind:      collabwire.CollabEventKindPhaseChanged,
+		GroupID:   g.ID,
+		RunID:     run.ID,
+		MessageID: statement,
+		Epoch:     run.Epoch,
+		Detail:    string(collabwire.RoundtablePhaseFeedbackWindow),
+		At:        now,
 	})
 	return nil
 }

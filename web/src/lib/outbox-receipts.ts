@@ -62,7 +62,8 @@ export async function readReceipt(mid: string, sid: string, entry: OutboxEntry, 
   } catch (err) {
     // A gateway or an older hub can return its own 404. Only the operation lookup can prove there is no receipt.
     missing = err instanceof ApiError && err.status === 404 && err.isJson && err.code === "not_found" && err.body.error === "no such operation";
-    unavailable = !missing;
+    // For one whose words the chat shows, a hub that has no receipts to read is an answer: it would wait for good.
+    unavailable = !missing && !(entry.copied && err instanceof ApiError && err.status === 404);
   }
   return judge(op, missing, entry, mid, sid) ?? { result: unavailable ? "unavailable" : "unknown" };
 }
@@ -123,6 +124,13 @@ export async function runReceiptAction(mid: string, sid: string, entry: OutboxEn
 }
 
 const RECHECK_DELAY_MS = 250;
+/** How long after its send a cancelled message can still turn out read: the computer looks for 24 hours, and its report
+ *  can come a little later. */
+const LATE_READ_MS = 25 * 60 * 60 * 1000;
+/** Whether the hub's "cancelled" can still change: until an answer that was asked for after that time. */
+const cancelledForGood = (entry: OutboxEntry) =>
+  Boolean(entry.cancelled && entry.asked?.ok && entry.asked.at >= entry.at + LATE_READ_MS);
+
 /** Coalesce recovery signals across conversations, including ones whose bubbles are off screen. */
 export function watchReceipts(
   read: (mid: string, sid: string, id: string, refresh: boolean) => Promise<OutboxCheck>,
@@ -132,7 +140,7 @@ export function watchReceipts(
   asked: Set<string>,
 ): () => void {
   const firstAsk = (entry: OutboxEntry) => Boolean(entry.restored) && !asked.has(entry.id);
-  const awaitsRead = (entry: OutboxEntry) => Boolean(entry.delivered && !entry.cancelled && entry.state === "failed");
+  const awaitsRead = (entry: OutboxEntry) => Boolean(entry.delivered && !cancelledForGood(entry) && entry.state === "failed");
   let timer: ReturnType<typeof setTimeout> | undefined;
   let scanAll = false;
   let previous = getState().outbox;
@@ -150,7 +158,7 @@ export function watchReceipts(
         if (split <= 0) continue;
         const mid = key.slice(0, split), sid = key.slice(split + 1);
         const jobs = entries
-          .filter((entry) => eligible(entry) && !entry.cancelled && !inFlight(entry)
+          .filter((entry) => eligible(entry) && !cancelledForGood(entry) && !inFlight(entry)
             && (firstAsk(entry) || (entry.state === "failed" && (includeChecked || (!entry.checkFailed && !entry.delivered)))))
           .map((entry) => {
             if (entry.restored) asked.add(entry.id);

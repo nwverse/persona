@@ -3,6 +3,7 @@ import json
 import os
 from collections import Counter
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -965,23 +966,31 @@ function projectTurnDisplay(opts) {
         chrome_p, web_p = guard.CHROME, guard.parity.WEB
         chrome = (ROOT / chrome_p).read_text(encoding="utf-8")
         web = (ROOT / web_p).read_text(encoding="utf-8")
-        chrome = chrome.replace(
+
+        def insert(text, anchor, replacement):
+            # Every anchor must still match the real file, so the fixture never silently stops adding the banner.
+            self.assertEqual(text.count(anchor), 1, anchor)
+            return text.replace(anchor, replacement)
+
+        chrome = insert(chrome,
             'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];',
             'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];\n'
             'export const CONVERSATION_DEMO_BANNER = "core/conversation.demo-banner" satisfies Banner["id"];')
-        chrome = chrome.replace(
+        chrome = insert(chrome,
             '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },',
             '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },\n'
             '    [CONVERSATION_DEMO_BANNER]: { defaultVisibility: "hidden" as UIPlacementVisibility },')
-        chrome = chrome.replace("  showQueueStrip: boolean;",
-                                "  showQueueStrip: boolean;\n  showDemoBanner: boolean;")
-        chrome = chrome.replace("  showQueueStrip: true,\n}",
-                              "  showQueueStrip: true,\n  showDemoBanner: false,\n}")
-        chrome = chrome.replace("    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
-                                "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
-                                "    showDemoBanner: shown(CONVERSATION_DEMO_BANNER),")
-        web = web.replace('      "core/conversation.queue-strip",\n    ),',
-                          '      "core/conversation.queue-strip",\n      "core/conversation.demo-banner",\n    ),')
+        chrome = insert(chrome, "  showQueueStrip: boolean;",
+                        "  showQueueStrip: boolean;\n  showDemoBanner: boolean;")
+        chrome = insert(chrome, "  showQueueStrip: true,\n}",
+                        "  showQueueStrip: true,\n  showDemoBanner: false,\n}")
+        chrome = insert(chrome, "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
+                        "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
+                        "    showDemoBanner: shown(CONVERSATION_DEMO_BANNER),")
+        # The chrome region's entry list, at whatever indentation its declaration has.
+        queue = re.search(r'\n( +)"core/conversation\.queue-strip",\n', web)
+        self.assertIsNotNone(queue)
+        web = insert(web, queue.group(0), queue.group(0) + queue.group(1) + '"core/conversation.demo-banner",\n')
         return {chrome_p: chrome, web_p: web}
 
     def test_banner_registration_needs_the_registry_and_both_hidden_defaults(self):
