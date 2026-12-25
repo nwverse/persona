@@ -134,7 +134,8 @@ internal fun SessionReviewCard(
             !linkVisible &&
             blockedReason == null &&
             !interaction.answerLocked &&
-            !interaction.isSupervisorHeld
+            !interaction.isSupervisorHeld &&
+            !interaction.isTerminalOnly
 
         fun submit(label: String) {
             if (!canAct || RequestExpiry.expired(interaction.expiresAt, Instant.now())) return
@@ -257,7 +258,7 @@ internal fun SessionReviewCard(
                 }
             }
 
-            if (!readOnly) {
+            if (!readOnly && !interaction.isTerminalOnly) {
                 Spacer(Modifier.height(Tokens.Space.s))
                 JDivider()
                 Spacer(Modifier.height(Tokens.Space.xs))
@@ -269,7 +270,7 @@ internal fun SessionReviewCard(
                 )
             }
             val canInterrupt = !expired && !readOnly && !linkVisible && blockedReason == null &&
-                !interaction.isSupervisorHeld && interaction.canInterruptQueuedAnswer
+                !interaction.isSupervisorHeld && !interaction.isTerminalOnly && interaction.canInterruptQueuedAnswer
             AnswerDeliveryLine(
                 interaction,
                 Modifier.padding(top = Tokens.Space.xs),

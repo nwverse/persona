@@ -102,6 +102,9 @@ internal fun InteractionPanel(
     /** Drawn under a card that is not folded: the rule a question a supervisor passed up suggests (#4929); null: nothing. */
     suggestion: (@Composable (Interaction) -> Unit)? = null,
     commandInputErrors: Map<String, String> = emptyMap(),
+    /** Interrupts the chat turn from a read-only card when the chat offers Stop (#41220); null hides Stop. */
+    onStop: ((Interaction) -> Unit)? = null,
+    stopping: Boolean = false,
 ) {
     // The card open on its full page, by its id: cards come and go around it (answered on another device, expired).
     var full by rememberSaveable { mutableStateOf<String?>(null) }
@@ -115,7 +118,7 @@ internal fun InteractionPanel(
         while (true) { value = Instant.now(); delay(1_000) }
     }
     fun blockFor(request: Interaction): String? =
-        blockedReason.takeUnless { answerSession?.canAnswerInteraction(request) == true }
+        if (request.isTerminalOnly) null else blockedReason.takeUnless { answerSession?.canAnswerInteraction(request) == true }
     val body: @Composable (Interaction, Boolean) -> Unit = { request, complete ->
         val reviewModel = remember(request) { SessionReviewPresentation.cardOf(request) }
         val webPublishPayload = remember(request) {
@@ -150,7 +153,8 @@ internal fun InteractionPanel(
                 }) else null
                 RequestEditor(request, machine, busyId != null, request.id in uncertainIds, complete,
                     onTerminal = onTerminal, onExpand = { full = request.id }, linkVisible = linkVisible, blockedReason = blockFor(request),
-                    terminalHelp = terminalHelp, refusal = commandInputErrors[request.id], onInterrupt = onInterrupt) { action, value, planRead ->
+                    terminalHelp = terminalHelp, refusal = commandInputErrors[request.id], onInterrupt = onInterrupt,
+                    onStop = onStop?.let { stop -> { stop(request) } }, stopping = stopping) { action, value, planRead ->
                     AnswerBuilder.build(request, action, value, AnswerContext(fullPlanRead = planRead)).resolution?.let {
                         onResolve(request, it)
                     }
@@ -162,7 +166,7 @@ internal fun InteractionPanel(
         val requestBlock = resolveRequestApprovalBlockedReason(request, blockFor(request))
         val stoppedWork = requestBlock != null && request.isManagerWorkCard
         val localOnly = request.isLocalDiscard(requestBlock)
-        if (!request.isSupervisorHeld && ((localOnly && onDiscardLocal != null) || stoppedWork || (request.kind == "question" && request.canCancel == true))) {
+        if (!request.isSupervisorHeld && !request.isTerminalOnly && ((localOnly && onDiscardLocal != null) || stoppedWork || (request.kind == "question" && request.canCancel == true))) {
             val canClose = !request.answerLocked && busyId == null && !linkVisible && if (localOnly) onDiscardLocal != null else
                 (request.answerDeliveryState != null || request.id !in uncertainIds) && !RequestExpiry.expired(request.expiresAt, now)
             val cancellationGuard = if (!localOnly && !stoppedWork) rememberQuestionCancellationTapGuard(request.id) else null
@@ -276,6 +280,8 @@ internal fun Interaction.isLocalDiscard(blocked: String?): Boolean =
 private fun Interaction.cardTitle(): String = when {
     isCommandInputPermission -> stringResource(R.string.chat_command_input_waiting)
     dialog?.commandAsk != null -> stringResource(R.string.chat_command_ask_title, agentDisplayName ?: "Claude")
+    isTerminalOnly && kind == "question" && parseReadOnlyQuestions(questions).size > 1 ->
+        stringResource(R.string.chat_card_questions_title)
     kind == "permission" && !isSecretRun && !isSecretHandoff -> semanticPermissionTitle(this)
     kind == "question" && format == "markdown" -> headline.text().let { title -> remember(title) { plainQuestion(title) } }
     else -> headline.text()
@@ -313,6 +319,8 @@ internal fun InteractionForm(
     showTerminalHelp: Boolean = true,
     refusal: String? = null,
     onInterrupt: (() -> Unit)? = null,
+    onStop: (() -> Unit)? = null,
+    stopping: Boolean = false,
 ) {
     val scroll = rememberScrollState()
     var planRead by rememberSaveable(interaction.id, interaction.plan) { mutableStateOf(false) }
@@ -338,15 +346,16 @@ internal fun InteractionForm(
     // A stopped Agent cannot receive a message, but its manager can still settle explicit defer choices and dismiss
     // its own work card. Other blocked cards, including permissions, keep the original read-only behavior (#6839).
     val supervisorHeld = interaction.isSupervisorHeld
-    val effectiveReadOnly = readOnly || supervisorHeld
-    val blocked = blockedReason != null
+    val terminalOnly = interaction.isTerminalOnly
+    val effectiveReadOnly = readOnly || supervisorHeld || terminalOnly
+    val blocked = blockedReason != null && !terminalOnly
     val stoppedWork = blocked && interaction.isManagerWorkCard
     val unavailable = expired || deliveryUncertain || effectiveReadOnly || linkVisible || interaction.answerLocked
     val context = AnswerContext(state = if (unavailable || (blocked && !stoppedWork)) "unknown" else "pending", sending = busy,
         fullPlanRead = planRead)
     val editable = !busy && !unavailable && (!blocked || stoppedWork)
     fun act(action: AnswerAction, value: AnswerDraft = draft) {
-        if (supervisorHeld || RequestExpiry.expired(interaction.expiresAt, Instant.now())) return
+        if (supervisorHeld || terminalOnly || RequestExpiry.expired(interaction.expiresAt, Instant.now())) return
         // A stopped card's page turn is navigation only, as on Web. AnswerBuilder may resolve Advance when every
         // question is answered, so only the last page's Submit may produce that Resolution (#6839).
         if (stoppedWork && action == AnswerAction.Advance) {
@@ -361,7 +370,7 @@ internal fun InteractionForm(
         else { password = ""; fieldValues = emptyMap(); onAnswer(action, result.draft, planRead) }
     }
     fun enabled(action: AnswerAction): Boolean {
-        if (supervisorHeld) return false
+        if (supervisorHeld || terminalOnly) return false
         if (stoppedWork && action == AnswerAction.Advance) {
             return editable && draft.page < interaction.questions.orEmpty().lastIndex
         }
@@ -505,13 +514,13 @@ internal fun InteractionForm(
     val content: @Composable () -> Unit = {
         val sourceLabel = interaction.requestSourceLabel()
         val hasStatus = deliveryUncertain || (!effectiveReadOnly && !interaction.answerLocked && busy) || (delivery == null && refusal != null)
-        val hasExpiryLine = readOnly || (full && !supervisorHeld && delivery == null && !uncertain && !busy)
-        if (interaction.kind == "question") DelegateNotes(interaction, recommendationOnOptions)
+        val hasExpiryLine = readOnly || (full && !supervisorHeld && !terminalOnly && delivery == null && !uncertain && !busy)
+        if (interaction.kind == "question" && !terminalOnly) DelegateNotes(interaction, recommendationOnOptions)
         TodoCardLinks(interaction.delegate?.links)
         // In the conversation's dock the session is the page itself and the countdown is in the dock's header.
         if (full) Text(interactionSource(interaction, machine), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         sourceLabel?.let { Text(it.text(), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2) }
-        blockedReason?.takeUnless { supervisorHeld }?.let { Text(it, style = PersonaTheme.type.callout, color = PersonaTheme.palette.cautionText) }
+        blockedReason?.takeUnless { supervisorHeld || terminalOnly }?.let { Text(it, style = PersonaTheme.type.callout, color = PersonaTheme.palette.cautionText) }
         // Always present (empty and sizeless when idle) so a screen reader announces "Sending" / "Delivery not confirmed" after an answer;
         // the countdown stays outside, or it would be read out every minute.
         Column(Modifier.testTag("request-status").semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
@@ -526,9 +535,10 @@ internal fun InteractionForm(
             if (readOnly) stringResource(R.string.chat_request_read_only)
             else RequestExpiry.label(interaction.expiresAt, now)?.text() ?: stringResource(R.string.chat_request_waiting),
             style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
-        if (full || sourceLabel != null || (blockedReason != null && !supervisorHeld) || hasStatus || hasExpiryLine) Spacer(Modifier.height(Tokens.Space.s))
+        if (full || sourceLabel != null || (blockedReason != null && !supervisorHeld && !terminalOnly) || hasStatus || hasExpiryLine) Spacer(Modifier.height(Tokens.Space.s))
         when (interaction.kind) {
-            "permission" -> if (interaction.isSecretRun) SecretRunSummary(interaction)
+            "permission" -> if (terminalOnly) CardToReadPermissionBody(interaction, full)
+            else if (interaction.isSecretRun) SecretRunSummary(interaction)
             else if (command != null) {
                 CommandInputSummary(command)
                 if (!effectiveReadOnly) {
@@ -579,11 +589,13 @@ internal fun InteractionForm(
                     }
                     JTextButton(stringResource(R.string.chat_plan_show_full), onExpand)
                 }
-                if (!supervisorHeld) JTextField(draft.feedback, { update(draft.copy(feedback = it)) }, label = stringResource(R.string.chat_plan_feedback),
+                if (!supervisorHeld && !terminalOnly) JTextField(draft.feedback, { update(draft.copy(feedback = it)) }, label = stringResource(R.string.chat_plan_feedback),
                     modifier = Modifier.fillMaxWidth(), enabled = editable)
-                if (!supervisorHeld && draft.feedback.isNotEmpty()) Text(stringResource(R.string.chat_plan_clear_feedback), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+                if (!supervisorHeld && !terminalOnly && draft.feedback.isNotEmpty()) Text(stringResource(R.string.chat_plan_clear_feedback), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
             }
-            "question" -> if (readOnly) {
+            "question" -> if (terminalOnly) {
+                CardToReadQuestionsBody(interaction, full)
+            } else if (readOnly) {
                 questions.forEachIndexed { index, past ->
                     key(interaction.id, interaction.createdAt, index) { QuestionText(past, interaction.format) }
                     if (index == 0) QuestionEvidence(interaction.contextView)
@@ -605,9 +617,13 @@ internal fun InteractionForm(
                     }, label = stringResource(R.string.chat_question_other), modifier = Modifier.fillMaxWidth(), enabled = editable && !stoppedWork)
                 } else JTextButton(stringResource(R.string.chat_question_other_open), { otherOpen = true }, enabled = editable && !stoppedWork)
             }
-            "elicitation" -> if (supervisorHeld) interaction.elicitation?.message?.takeIf(String::isNotBlank)?.let { CardLinkText(it) }
+            "elicitation" -> if (supervisorHeld || terminalOnly) SelectableOnItsOwn {
+                interaction.elicitation?.message?.takeIf(String::isNotBlank)?.let { CardLinkText(it) }
+            }
             else ElicitationFields(interaction, draft, update, editable)
-            "screen" -> if (secret) {
+            "screen" -> if (terminalOnly) {
+                CardToReadScreenBody(interaction, items, fallback, options, now)
+            } else if (secret) {
                 Text(stringResource(R.string.chat_screen_password_needed))
                 if (!supervisorHeld) {
                     JTextField(password, { password = it }, label = stringResource(R.string.chat_screen_password),
@@ -640,8 +656,8 @@ internal fun InteractionForm(
             else -> Text(stringResource(R.string.chat_request_unsupported))
         }
         // The assistant's own secret cards have no terminal to go to and nothing to hand back (#1137, #3962).
-        // A supervisor-held card is read-only: no hand back or answer path until escalated (#17453).
-        if (!supervisorHeld && !interaction.isSecretRun && !interaction.isSecretHandoff) {
+        // Supervisor-held and terminal-only cards are read-only: no hand back or answer path (#17453, #41220).
+        if (!supervisorHeld && !terminalOnly && !interaction.isSecretRun && !interaction.isSecretHandoff) {
             @OptIn(ExperimentalLayoutApi::class)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
@@ -671,7 +687,31 @@ internal fun InteractionForm(
     val scrollableOptionActions = interaction.kind == "screen" && !secret && commandPair == null && options.isNotEmpty()
     Column(if (full) Modifier.fillMaxHeight() else Modifier) {
         if (largeText || effectiveReadOnly) {
-            Column(Modifier.weight(1f, fill = full).verticalScroll(scroll).testTag("interaction-card-body")) {
+            val fadeInk = PersonaTheme.palette.ink
+            val fadeBottom = terminalOnly && !readOnly && scroll.canScrollForward
+            val bodyScrollMod = Modifier
+                .weight(1f, fill = full)
+                .then(
+                    if (fadeBottom) {
+                        Modifier
+                            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                            .drawWithContent {
+                                drawContent()
+                                val fadeStart = (size.height - Tokens.Space.xl.toPx()).coerceAtLeast(0f)
+                                drawRect(
+                                    Brush.verticalGradient(
+                                        listOf(fadeInk, Tokens.Android.RichText.transparent),
+                                        startY = fadeStart,
+                                        endY = size.height,
+                                    ),
+                                    blendMode = BlendMode.DstIn,
+                                )
+                            }
+                    } else Modifier,
+                )
+                .verticalScroll(scroll)
+                .testTag("interaction-card-body")
+            Column(bodyScrollMod) {
                 content()
                 if (supervisorHeld && !readOnly) { Spacer(Modifier.height(Tokens.Space.s)); SupervisorHeldNote() }
                 if (largeText && !effectiveReadOnly) {
@@ -680,6 +720,12 @@ internal fun InteractionForm(
                     Spacer(Modifier.height(Tokens.Space.s))
                     Column(Modifier.fillMaxWidth().testTag("interaction-card-actions")) { actions() }
                 }
+            }
+            if (terminalOnly && !readOnly) {
+                Spacer(Modifier.height(Tokens.Space.s))
+                JDivider()
+                Spacer(Modifier.height(Tokens.Space.s))
+                CardToReadNote(interaction, onStop = onStop, stopping = stopping)
             }
         } else {
             // Footer first: the action buttons are measured at their full height before the body takes what is left, so
@@ -727,7 +773,7 @@ internal fun InteractionForm(
 }
 
 @Composable
-private fun QuestionText(question: Question, format: String?) {
+internal fun QuestionText(question: Question, format: String?) {
     if (format == "markdown") QuestionMarkdown(question.question)
     else CardLinkText(question.question, style = PersonaTheme.type.body.copy(color = PersonaTheme.palette.ink), inlineCodeStyle = true)
     val body = question.body?.takeIf(String::isNotBlank) ?: return
@@ -969,7 +1015,7 @@ internal fun ScreenDialog.commandAllowDeny(): Pair<DialogOption, DialogOption>? 
 }
 
 @Composable
-private fun CommandAskContent(ask: CommandAsk, now: Instant) {
+internal fun CommandAskContent(ask: CommandAsk, now: Instant) {
     var showAll by rememberSaveable(ask.command) { mutableStateOf(false) }
     var showOriginal by rememberSaveable(ask.command) { mutableStateOf(false) }
     ask.description?.let { CardLinkText(it, style = PersonaTheme.type.body.copy(color = PersonaTheme.palette.ink)) }

@@ -49,6 +49,7 @@ import persona.core.domain.answer.RequestExpiry
 import persona.core.domain.answer.ScreenAnswers
 import persona.core.domain.answer.ScreenOptionKind
 import persona.core.domain.answer.hasFieldsForm
+import persona.core.domain.answer.parseReadOnlyQuestions
 import persona.core.domain.tasks.SessionReviewCardModel
 import persona.core.domain.tasks.SessionReviewPresentation
 import persona.core.designsystem.AssistantTrayEntry
@@ -97,9 +98,10 @@ internal fun ToDecidePanel(
     val kind = request.toDecisionKind()
     val direction = LocalLayoutDirection.current
     val select = { step: Int -> state.select(ids, index + step) }
-    val noSkip = request.toDecideSkipReason()
-    val requestBlock = resolveRequestApprovalBlockedReason(request, blocked)
-    val canAnswer = requestBlock == null && !busy && !request.answerLocked && !request.isSupervisorHeld &&
+    val terminalOnly = request.isTerminalOnly
+    val noSkip = if (terminalOnly) null else request.toDecideSkipReason()
+    val requestBlock = if (terminalOnly) null else resolveRequestApprovalBlockedReason(request, blocked)
+    val canAnswer = requestBlock == null && !busy && !request.answerLocked && !request.isSupervisorHeld && !terminalOnly &&
         (!uncertain || request.answerDeliveryState != null) && !linkVisible && !RequestExpiry.expired(request.expiresAt, now)
     val skip = if (canAnswer && noSkip == null) AnswerBuilder.build(request, AnswerAction.CancelQuestion, AnswerDraft()).resolution else null
     val reviewModel = remember(request) { SessionReviewPresentation.cardOf(request) }
@@ -129,11 +131,11 @@ internal fun ToDecidePanel(
     val actions: @Composable (() -> Unit) -> Unit = { collapse ->
         FlowRow(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
             if (onViewSource != null) JTextButton(stringResource(R.string.chat_to_decide_view_source), onViewSource)
-            if (skip != null || noSkip != null || request.canCancel == true) JTextButton(
+            if (!terminalOnly && (skip != null || noSkip != null || request.canCancel == true)) JTextButton(
                 stringResource(R.string.chat_to_decide_skip), { skip?.let(currentAnswer) },
                 modifier = Modifier.questionCancellationTapGuard(cancellationGuard), enabled = skip != null,
             )
-            if (onDiscardLocal != null && !request.isSupervisorHeld && request.isLocalDiscard(requestBlock)) JTextButton(
+            if (onDiscardLocal != null && !request.isSupervisorHeld && !terminalOnly && request.isLocalDiscard(requestBlock)) JTextButton(
                 stringResource(R.string.chat_card_discard_local), onDiscardLocal, enabled = !busy && !linkVisible && !request.answerLocked,
             )
             JTextButton(stringResource(R.string.chat_request_collapse_full), collapse)
@@ -171,7 +173,12 @@ internal fun ToDecidePanel(
         }
     ) {
         val reviewKicker = reviewModel?.let { sessionReviewKicker(it) }
-        val fallbackTitle = if (request.kind == "permission") semanticPermissionTitle(request) else request.headline.text()
+        val fallbackTitle = when {
+            terminalOnly && request.kind == "question" && parseReadOnlyQuestions(request.questions).size > 1 ->
+                stringResource(R.string.chat_card_questions_title)
+            request.kind == "permission" -> semanticPermissionTitle(request)
+            else -> request.headline.text()
+        }
         val dockHeadline = toDecideReviewHeadline(reviewModel, fallbackTitle)
         val dockKicker = if (compactDock) null else toDecideReviewKicker(card.title, reviewKicker)
         if (ids.size > 1 && !compactDock) ToDecidePosition(ids.size, index, select)
@@ -187,7 +194,12 @@ internal fun ToDecidePanel(
         }
     }
     if (full) {
-        val fullFallbackTitle = if (request.kind == "permission") semanticPermissionTitle(request) else request.headline.text()
+        val fullFallbackTitle = when {
+            terminalOnly && request.kind == "question" && parseReadOnlyQuestions(request.questions).size > 1 ->
+                stringResource(R.string.chat_card_questions_title)
+            request.kind == "permission" -> semanticPermissionTitle(request)
+            else -> request.headline.text()
+        }
         val fullTitle = toDecideReviewHeadline(reviewModel, fullFallbackTitle)
         JSheet(onDismiss = { full = false }, title = fullTitle) {
             Column(Modifier.fillMaxHeight().imePadding()) {
