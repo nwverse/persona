@@ -13,7 +13,7 @@ import Foundation
 public nonisolated enum LineStartSpaces {
     public static func apply(_ markdown: String) -> String {
         guard !markdown.utf8.contains(13) else { return markdown }
-        let lines = markdown.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = markdown.utf8.split(separator: 10, omittingEmptySubsequences: false).map(Substring.init) // by bytes: it runs at every redraw of a streaming reply
         guard markdown.utf8.contains(UInt8(ascii: "<")) || lines.indices.dropFirst().contains(where: {
             !words(lines[$0 - 1]).isEmpty && startsFormatted(words(lines[$0]))
         }) else { return markdown }
@@ -37,8 +37,8 @@ public nonisolated enum LineStartSpaces {
         let quoted = head[..<words(head).startIndex].split(separator: ">", omittingEmptySubsequences: false).dropFirst()
         guard indent < 6, quoted.allSatisfy({ SingleTildeEscape.leadingIndent($0) < 5 }) else { return true }
         let text = lines[block].joined(separator: "\n")
-        guard !text.contains("\\`"), codeItem.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) == nil else { return true }
-        let code = text.contains("`") ? PathMarkdown.codeSpans(Array(text.utf16)).map(\.whole) : []
+        guard !text.utf8.contains(UInt8(ascii: "\\")) || !text.contains("\\`"), codeItem.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) == nil else { return true }
+        let code = text.utf8.contains(UInt8(ascii: "`")) ? PathMarkdown.codeSpans(Array(text.utf16)).map(\.whole) : []
         var at = 0, span = 0 // where the line starts in `text`, and the code from there on
         var inList = indent >= 4, afterWords = false
         /// Asked from the start on.
@@ -57,7 +57,7 @@ public nonisolated enum LineStartSpaces {
             }
             if !deep {
                 inList = SingleTildeEscape.listContent(String(words)) != nil || inList && !words.hasPrefix("#")
-                afterWords = !words.hasPrefix("#") && !words.contains("|") && !words.allSatisfy { "-*_= \t".contains($0) }
+                afterWords = !words.hasPrefix("#") && !words.utf8.contains(UInt8(ascii: "|")) && !words.utf8.allSatisfy("-*_= \t".utf8.contains)
             }
             if deep, !inList, !afterWords { continue } // code under a heading, a rule or a table
             if line.utf8.contains(UInt8(ascii: "<")) { lines[i] = spaced(line) { inCode(at + $0) } }
