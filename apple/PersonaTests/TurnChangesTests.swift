@@ -227,7 +227,8 @@ struct TurnChangesTests {
 
         let shown = [edit[0], item(2, .text, text: "The first numbers:"), page(2), item(3, .toolUse, tool: "Bash", toolUseID: "b1")]
         let running = builder.build(blocks(shown), live: "1#0", streaming: true)
-        let work = try #require(running.first(where: \.liveReplyBefore))
+        let anchor = running.first(where: \.liveReplyBefore)
+        let work = try #require(anchor)
         let rows = ChatLines.stackRows(lines: running, placed: ([:], []), kept: [], leading: [.live], liveBefore: work.id)
         #expect(rows.reversed().map(\.id) == ["1#0", "2#1", "live", work.id])
     }
