@@ -17,6 +17,7 @@ import { navigate } from "./router";
 import { pickAttachment } from "./attachments";
 import { MAX_PICTURE_SOURCE } from "./image-limits";
 import { OP_RETRY_MS } from "./ops";
+import { CROSS_TAB_RELOAD_LOCK_KEY } from "./edge-auth";
 import { platformOf } from "./shortcuts";
 import { t } from "../i18n";
 
@@ -595,6 +596,6 @@ it("lets the owner correct an inaccessible folder without forgetting its locatio
   const id = launchAgent(input);
   await advanceDelivery(0);
   expect(getState().launches[id]).toMatchObject({ phase: "failed", text: input.text, correctFolder: true });
-  // the folder's own key: any answer also lets go of the sign-in reload lock, which this storage says is there
-  expect(removeItem).not.toHaveBeenCalledWith("new.cwd.desktop");
+  // nothing but the sign-in reload lock, which any answer from the hub lets go of (this storage says it is there)
+  expect(removeItem.mock.calls.filter(([key]) => key !== CROSS_TAB_RELOAD_LOCK_KEY)).toEqual([]);
 });
