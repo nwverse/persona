@@ -70,6 +70,29 @@ func TestRapidRuntimeCardsOverRestarts(t *testing.T) {
 	})
 }
 
+// Regression for the shrunk sequence that caught leaked hub waiters in the harness:
+// asks -> both (hub link drops, then node stops, no answer meanwhile) -> back -> runtime reconnects.
+func TestRuntimeCardReconnectAfterBothRestarts(t *testing.T) {
+	w := &cardWorld{TB: t, dir: t.TempDir(), clock: time.Unix(1_700_000_000, 0).UTC(), cards: map[string]*worldCard{}}
+	defer w.end()
+	w.nodeStarts()
+	w.runtimeConnects()
+	w.asks("b", "make")
+	w.check()
+	w.linkDrops()
+	w.nodeStops()
+	w.back()
+	w.check()
+	w.runtimeDrops()
+	w.back()
+	w.check()
+}
+
+type worldWaiter struct {
+	over chan struct{}
+	hub  *rpc.Peer
+}
+
 // worldCard is a card as the hub keeps it.
 type worldCard struct {
 	id      string
@@ -77,7 +100,7 @@ type worldCard struct {
 	request *worldRequest // whose it is
 	over    bool
 	answer  proto.Resolution
-	waiting []chan struct{} // the asks that wait for it to be over
+	waiting []worldWaiter // the asks that wait for it to be over
 }
 
 // worldRequest is one thing the runtime wants to know.
@@ -97,13 +120,13 @@ type cardWorld struct {
 	dir      string
 	requests []*worldRequest
 
-	mu      sync.Mutex // guards what the peers' goroutines see too
-	clock   time.Time
-	cards   map[string]*worldCard
-	ups     []*worldRequest // whose card went up, each time one did
-	kept    int             // the cards the node remembers
-	open    int             // the requests that wait
-	running int             // the runtime's asks under way
+	mu         sync.Mutex // guards what the peers' goroutines see too
+	clock      time.Time
+	cards      map[string]*worldCard
+	ups        []*worldRequest // whose card went up, each time one did
+	running    int             // the runtime's asks under way
+	nodeActive int             // the node's in-flight request handlers, through AfterReply
+	fault      string          // first invariant failure observed on a handler goroutine
 
 	times       *CardTimes
 	life        context.Context
@@ -141,18 +164,21 @@ const worldWait = 30 * time.Minute
 
 func (w *cardWorld) nodeStarts() {
 	w.life, w.stopNode = context.WithCancel(context.Background())
-	w.times = &CardTimes{first: newOccurrenceStore(filepath.Join(w.dir, "run", "runtime-cards.json"), cardTimeKeep, func() time.Time {
+	w.times = newCardTimes(w.dir, func() time.Time {
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		return w.clock
-	})}
+	})
 	w.linkUp()
 }
 
 func (w *cardWorld) linkUp() {
 	hubEnd, nodeEnd := net.Pipe()
 	hub, link := rpc.New("h", hubEnd), rpc.New("n", nodeEnd)
-	hub.OnRequest = w.hub
+	hubCtx, cancelHub := context.WithCancel(context.Background())
+	hub.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		return w.hub(ctx, hub, method, params)
+	}
 	hub.OnEvent = func(_ string, params json.RawMessage) { // interaction.cancel
 		var p struct {
 			ID        string    `json:"id"`
@@ -166,16 +192,30 @@ func (w *cardWorld) linkUp() {
 		}
 	}
 	var served sync.WaitGroup
-	served.Go(func() { _ = hub.Serve(context.Background(), hubEnd) })
+	served.Go(func() { _ = hub.Serve(hubCtx, hubEnd) })
 	served.Go(func() { _ = link.Serve(context.Background(), nodeEnd); link.Close(errors.New("the hub link dropped")) })
 	w.mu.Lock()
 	w.link = link
 	w.mu.Unlock()
-	w.cutLink = func() { _ = hubEnd.Close(); _ = nodeEnd.Close(); served.Wait() }
+	w.cutLink = func() {
+		// Close the pipes before cancelling hubCtx so hub handlers cannot send a context.Canceled RPC reply to link.
+		_ = hubEnd.Close()
+		_ = nodeEnd.Close()
+		served.Wait()
+		cancelHub()
+		w.rest(func() bool {
+			for _, c := range w.cards {
+				if slices.ContainsFunc(c.waiting, func(wt worldWaiter) bool { return wt.hub == hub }) {
+					return false
+				}
+			}
+			return true
+		})
+	}
 }
 
 // hub is interaction.create as the manager answers it.
-func (w *cardWorld) hub(ctx context.Context, _ string, params json.RawMessage) (any, error) {
+func (w *cardWorld) hub(ctx context.Context, hub *rpc.Peer, _ string, params json.RawMessage) (any, error) {
 	var p struct {
 		Interaction proto.Interaction `json:"interaction"`
 	}
@@ -184,6 +224,10 @@ func (w *cardWorld) hub(ctx context.Context, _ string, params json.RawMessage) (
 	}
 	ix := p.Interaction
 	w.mu.Lock()
+	if ctx.Err() != nil {
+		w.mu.Unlock()
+		return nil, ctx.Err()
+	}
 	r := w.requests[len(w.requests)-1]
 	for _, q := range slices.Backward(w.requests) { // the request that asks: the last open one like it
 		if !q.done && q.id == ix.ID && q.command == ix.Summary {
@@ -194,8 +238,10 @@ func (w *cardWorld) hub(ctx context.Context, _ string, params json.RawMessage) (
 	if r.at.IsZero() || r.withdrawn {
 		r.at = ix.CreatedAt
 	} else if !r.at.Equal(ix.CreatedAt) {
+		if w.fault == "" {
+			w.fault = fmt.Sprintf("request %d (%s, %s) of %s came again as one of %s", r.n, r.id, r.command, r.at, ix.CreatedAt)
+		}
 		w.mu.Unlock()
-		w.Errorf("request %d (%s, %s) of %s came again as one of %s", r.n, r.id, r.command, r.at, ix.CreatedAt)
 		return nil, errors.New("another time")
 	}
 	c := w.cards[ix.ID]
@@ -211,14 +257,14 @@ func (w *cardWorld) hub(ctx context.Context, _ string, params json.RawMessage) (
 	}
 	if !c.over {
 		over := make(chan struct{})
-		c.waiting = append(c.waiting, over)
+		c.waiting = append(c.waiting, worldWaiter{over: over, hub: hub})
 		w.mu.Unlock()
 		select {
 		case <-over:
 			w.mu.Lock()
 		case <-ctx.Done():
 			w.mu.Lock()
-			c.waiting = slices.DeleteFunc(c.waiting, func(other chan struct{}) bool { return other == over })
+			c.waiting = slices.DeleteFunc(c.waiting, func(other worldWaiter) bool { return other.over == over })
 			w.mu.Unlock()
 			return nil, ctx.Err()
 		}
@@ -233,8 +279,8 @@ func (w *cardWorld) ends(c *worldCard, answer proto.Resolution) {
 		return
 	}
 	c.over, c.answer = true, answer
-	for _, over := range c.waiting {
-		close(over)
+	for _, wt := range c.waiting {
+		close(wt.over)
 	}
 	c.waiting = nil
 }
@@ -245,6 +291,20 @@ func (w *cardWorld) runtimeConnects() {
 	times, life := w.times, w.life
 	node.TrackReplies = true
 	node.OnRequest = func(ctx context.Context, _ string, params json.RawMessage) (any, error) { // as the node's runtimeAsk
+		w.mu.Lock()
+		w.nodeActive++
+		w.mu.Unlock()
+		released := false
+		release := func() {
+			w.mu.Lock()
+			w.nodeActive--
+			w.mu.Unlock()
+		}
+		defer func() {
+			if !released {
+				release()
+			}
+		}()
 		var ix proto.Interaction
 		if err := json.Unmarshal(params, &ix); err != nil {
 			return nil, err
@@ -256,6 +316,10 @@ func (w *cardWorld) runtimeConnects() {
 		link := w.link
 		w.mu.Unlock()
 		res, _, err := w.auth.Authorize(ctx, link, ix, "")
+		// Registered after Authorize so it runs after CardTimes's AfterReply forget hook.
+		if rpc.AfterReply(ctx, release) {
+			released = true
+		}
 		return res, err
 	}
 	ctx, cancel := context.WithCancel(hooks.WithNodeLife(life, life))
@@ -263,7 +327,13 @@ func (w *cardWorld) runtimeConnects() {
 	served.Go(func() { _ = rt.Serve(context.Background(), runtimeEnd); rt.Close(errors.New("the node is gone")) })
 	served.Go(func() { _ = node.Serve(ctx, nodeEnd); node.Close(errors.New("the runtime is gone")) })
 	w.runtime = rt
-	w.dropRuntime = func() { cancel(); _ = runtimeEnd.Close(); _ = nodeEnd.Close(); served.Wait() }
+	w.dropRuntime = func() {
+		cancel()
+		_ = runtimeEnd.Close()
+		_ = nodeEnd.Close()
+		served.Wait()
+		w.rest(func() bool { return w.nodeActive == 0 })
+	}
 	for _, r := range w.requests {
 		if !r.done {
 			w.ask(r)
@@ -327,7 +397,7 @@ func (w *cardWorld) linkDrops() {
 	if had {
 		w.cutLink()
 	}
-	w.rest(func() bool { return w.running == 0 })
+	w.rest(func() bool { return w.running == 0 && w.nodeActive == 0 })
 }
 
 // nodeStops stops the node with its hub link still up, as a node that is restarted: it must withdraw nothing.
@@ -342,7 +412,7 @@ func (w *cardWorld) runtimeGone() {
 		w.dropRuntime()
 		w.runtime = nil
 	}
-	w.rest(func() bool { return w.running == 0 })
+	w.rest(func() bool { return w.running == 0 && w.nodeActive == 0 })
 }
 
 // runtimeDrops ends the runtime's own connection: the node takes its cards down.
@@ -383,25 +453,14 @@ func (w *cardWorld) back() {
 	w.settle()
 }
 
-// settle waits until every ask under way waits at the hub or has ended, and the node remembers the requests that wait
-// and no other: invariant 4.
+// settle waits until every ask under way waits at the hub or has finished its AfterReply hook.
 func (w *cardWorld) settle() {
 	w.rest(func() bool {
-		waiting, open := 0, 0
+		waiting := 0
 		for _, c := range w.cards {
 			waiting += len(c.waiting)
 		}
-		for _, r := range w.requests {
-			if !r.done {
-				open++
-			}
-		}
-		var kept map[string]time.Time
-		if raw, err := os.ReadFile(w.times.first.path); err == nil {
-			_ = json.Unmarshal(raw, &kept)
-		}
-		w.kept, w.open = len(kept), open
-		return waiting == w.running && w.kept == w.open
+		return waiting == w.running && w.nodeActive == w.running
 	})
 }
 
@@ -420,7 +479,10 @@ func (w *cardWorld) rest(ok func() bool) {
 			runtime.Gosched()
 		default:
 			if <-tick.C; time.Now().After(late) {
-				w.Fatalf("timed out waiting for %d asks to come to rest: %d cards are remembered for %d requests that wait", w.running, w.kept, w.open)
+				w.mu.Lock()
+				running, active := w.running, w.nodeActive
+				w.mu.Unlock()
+				w.Fatalf("timed out waiting for %d asks (%d node handlers) to come to rest", running, active)
 			}
 		}
 	}
@@ -435,6 +497,22 @@ func (w *cardWorld) end() {
 func (w *cardWorld) check() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.fault != "" {
+		w.Fatalf("%s", w.fault)
+	}
+	open := 0
+	for _, r := range w.requests {
+		if !r.done {
+			open++
+		}
+	}
+	var kept map[string]time.Time
+	if raw, err := os.ReadFile(w.times.first.path); err == nil {
+		_ = json.Unmarshal(raw, &kept)
+	}
+	if len(kept) != open {
+		w.Fatalf("%d cards are remembered for %d requests that wait", len(kept), open)
+	}
 	for _, r := range w.requests {
 		ups := 0
 		for _, up := range w.ups {

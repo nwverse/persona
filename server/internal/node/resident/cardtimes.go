@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/hooks"
@@ -32,11 +33,15 @@ type CardTimes struct{ first *occurrenceStore }
 // NewCardTimes keeps the times in the node's data directory, for the node that
 // starts after this one; "" keeps them in memory only.
 func NewCardTimes(dataDir string) *CardTimes {
+	return newCardTimes(dataDir, time.Now)
+}
+
+func newCardTimes(dataDir string, now func() time.Time) *CardTimes {
 	path := ""
 	if dataDir != "" {
 		path = filepath.Join(dataDir, "run", "runtime-cards.json")
 	}
-	return &CardTimes{first: newOccurrenceStore(path, cardTimeKeep, time.Now)}
+	return &CardTimes{first: newOccurrenceStore(path, cardTimeKeep, now)}
 }
 
 // Ask gives ix, a card a runtime asks for now, its creation time: when it was
@@ -58,18 +63,21 @@ func (c *CardTimes) Ask(ctx context.Context, runtime string, ix *proto.Interacti
 	return hooks.WithWaiting(ctx, hooks.Waiting{
 		Up: func() { c.first.remember(key, at) },
 		Over: func(answered bool) {
-			forget := func() {
-				select {
-				case <-gone:
-					if answered {
+			forget := func(writeErr error) {
+				if answered {
+					if writeErr != nil {
 						return // the answer did not get to the runtime: it asks again, and the hub has it
 					}
-				default:
+					select {
+					case <-gone:
+						return
+					default:
+					}
 				}
 				c.first.forget(key)
 			}
-			if !rpc.AfterReply(ctx, forget) {
-				forget()
+			if !rpc.AfterReplyErr(ctx, forget) {
+				forget(nil)
 			}
 		},
 	})
@@ -79,8 +87,8 @@ func (c *CardTimes) Ask(ctx context.Context, runtime string, ix *proto.Interacti
 // that another request under an old id is not taken for it. A tool call without
 // its input is known by its summary.
 func cardKey(runtime string, ix proto.Interaction) string {
-	input := string(ix.ToolInput)
-	if input == "" {
+	input := strings.TrimSpace(string(ix.ToolInput))
+	if input == "" || input == "null" {
 		input = ix.Summary
 	}
 	questions, _ := json.Marshal(ix.Questions)

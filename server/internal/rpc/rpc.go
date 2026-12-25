@@ -434,10 +434,11 @@ func (p *Peer) finishRequest(id string, req *incomingRequest) {
 
 func (p *Peer) handle(ctx context.Context, m message) {
 	req, _ := ctx.(*incomingRequest)
+	var writeErr error
 	if p.TrackReplies {
 		hooks := &replyHooks{}
 		ctx = context.WithValue(ctx, replyKey{}, hooks)
-		defer hooks.run()
+		defer func() { hooks.finish(writeErr) }()
 	}
 	if req != nil {
 		defer p.finishRequest(string(m.ID), req)
@@ -458,7 +459,7 @@ func (p *Peer) handle(ctx context.Context, m message) {
 		_, writeErr := p.sendPrepared(context.Background(), p.replyRoute(m.Method), frameLabel{kind: FrameReply, name: m.Method}, false, makeLine)
 		return writeErr
 	}
-	writeErr := send(func() ([]byte, error) {
+	writeErr = send(func() ([]byte, error) {
 		reply := message{ID: m.ID}
 		if err == nil {
 			raw, marshalErr := Marshal(res)
@@ -1146,12 +1147,18 @@ func afterDispatchedOf(ctx context.Context) func() {
 
 type replyHooks struct {
 	mu        sync.Mutex
-	callbacks []func()
+	callbacks []func(error)
 	finished  bool
 }
 
 // AfterReply registers work after the reply write. It returns false for an untracked or completed reply.
 func AfterReply(ctx context.Context, done func()) bool {
+	return AfterReplyErr(ctx, func(error) { done() })
+}
+
+// AfterReplyErr registers work after the reply write, receiving any write error.
+// It returns false for an untracked or completed reply.
+func AfterReplyErr(ctx context.Context, done func(error)) bool {
 	hooks, ok := ctx.Value(replyKey{}).(*replyHooks)
 	if !ok {
 		return false
@@ -1165,14 +1172,16 @@ func AfterReply(ctx context.Context, done func()) bool {
 	return true
 }
 
-func (h *replyHooks) run() {
+func (h *replyHooks) run() { h.finish(nil) }
+
+func (h *replyHooks) finish(err error) {
 	h.mu.Lock()
 	callbacks := h.callbacks
 	h.callbacks = nil
 	h.finished = true
 	h.mu.Unlock()
 	for _, done := range callbacks {
-		done()
+		done(err)
 	}
 }
 
