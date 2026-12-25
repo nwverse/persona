@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -191,6 +192,77 @@ func TestOrcaBridgeCodexChat(t *testing.T) {
 	sends := o.Fake.Params("agentSession.send")
 	if len(sends) != 1 || sends[0]["envelope"].(map[string]any)["sessionId"] != orcaisotest.CodexID {
 		t.Fatalf("sends %v", sends)
+	}
+	if bad := o.Fake.Invalid(); len(bad) > 0 {
+		t.Fatalf("Orca's schema refused %v", bad)
+	}
+}
+
+// A Codex chat as Orca writes its journal (tool calls and file changes are rows of their own): its work folds into one
+// line that says what it did and opens into it, a long output is there whole, and the row says how full the context is.
+// The Claude chat's row leaves that to its transcript.
+func TestOrcaBridgeCodexChatShowsItsWork(t *testing.T) {
+	o, j := orcaisotest.NewChats(t), orcarttest.NewJournal("ep-1")
+	words := func(role, text string) orcarttest.Params {
+		return orcarttest.Params{"kind": "message", "role": role, "blocks": []any{orcarttest.Params{"type": "text", "text": text}}}
+	}
+	command := func(id, line, output string, code int) {
+		j.Write("item-"+id, orcarttest.Params{"kind": "tool-call", "callId": id, "name": "shell", "input": orcarttest.Params{"command": "/bin/bash -lc '" + line + "'", "cwd": "/w/app"},
+			"state": "completed", "exitCode": code, "durationMs": 1200, "output": output})
+	}
+	long := strings.Repeat("ok  package\n", 4000)
+	j.Write("u-1", words("user", "Move the port to 8080"))
+	command("c-1", "grep -rn 80 .", "main.go:3:const Port = 80", 0)
+	j.Write("item-d-1", orcarttest.Params{"kind": "diff", "path": "/w/app/main.go", "patch": "@@ -3 +3 @@\n-const Port = 80\n+const Port = 8080\n"})
+	command("c-2", "go vet ./...", "no such flag", 1)
+	command("c-3", "go test ./...", long, 0)
+	j.Write("a-1", words("assistant", "The port is 8080 now."))
+	o.With(func(o *orcaisotest.Chats) { o.Rows = j })
+	o.Fake.SetJournal(orcaisotest.CodexID, j)
+	o.Fake.Handle("agentSession.options", func(orcarttest.Params) any {
+		return orcarttest.Params{"current": orcarttest.Params{"model": "gpt-6.2-sol"}, "contextUsage": orcarttest.Params{"current": orcarttest.Params{
+			"used": orcarttest.Params{"kind": "report", "usedTokens": 52000, "windowTokens": 258400}}}}
+	})
+	n, _ := orcaBridgeNodeOn(t, o)
+	waitFor(t, "the chat's row with its context", func() bool { return listed(t, n)[orcaisotest.CodexID].ContextTokens == 52000 })
+	rows := listed(t, n)
+	if rows[orcaisotest.CodexID].ContextWindow != 258400 || rows[orcaisotest.ChatUUID].ContextTokens != 0 || rows[orcaisotest.ChatUUID].ContextWindow != 0 {
+		t.Errorf("context of the Codex chat %d, of the Claude chat %d of %d", rows[orcaisotest.CodexID].ContextWindow, rows[orcaisotest.ChatUUID].ContextTokens, rows[orcaisotest.ChatUUID].ContextWindow)
+	}
+	call := func(method, params string, out any) {
+		t.Helper()
+		var p map[string]any
+		_ = json.Unmarshal([]byte(params), &p)
+		p["session_id"] = orcaisotest.CodexID
+		raw, err := nodeCall(t, n, method, p)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, params, err)
+		}
+		if err := json.Unmarshal(raw, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var page struct {
+		Items []proto.Item `json:"items"`
+		More  *bool        `json:"more"`
+	}
+	call("session.items", `{"turns":2,"fold_work":true}`, &page)
+	if len(page.Items) != 3 || page.Items[0].Text != "Move the port to 8080" || page.Items[1].Fold == nil || page.Items[2].Text != "The port is 8080 now." {
+		t.Fatalf("the chat %+v", page.Items)
+	}
+	fold := page.Items[1].Fold
+	if fold.Tools != 4 || fold.Errors != 1 || !slices.Equal(fold.ToolNames, []string{"Bash", "Edit"}) || len(fold.Changes) != 1 ||
+		fold.Changes[0] != (proto.FoldChange{Path: "/w/app/main.go", Add: 1, Del: 1, Exact: true}) {
+		t.Fatalf("its work %+v", fold)
+	}
+	call("session.items", fmt.Sprintf(`{"from_seq":%d,"through_seq":%d}`, page.Items[1].Seq, fold.ThroughSeq), &page)
+	if page.More == nil || *page.More || len(page.Items) != 8 || !strings.Contains(string(page.Items[0].ToolInput), `"grep -rn 80 ."`) || page.Items[7].FullSize != len(long) {
+		t.Fatalf("the work opened: more %v, %+v", page.More, page.Items)
+	}
+	var whole proto.Item
+	call("session.item", fmt.Sprintf(`{"item_id":%q}`, page.Items[7].ID), &whole)
+	if whole.Text != long || whole.ID != page.Items[7].ID {
+		t.Fatalf("the long output has %d bytes as %s", len(whole.Text), whole.ID)
 	}
 	if bad := o.Fake.Invalid(); len(bad) > 0 {
 		t.Fatalf("Orca's schema refused %v", bad)

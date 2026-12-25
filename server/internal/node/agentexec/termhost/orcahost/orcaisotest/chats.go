@@ -29,7 +29,9 @@ type Chats struct {
 	Title, Preview string
 	Provider       string // the Claude chat's Claude session ("" before its first message)
 	Tabs           []any  // chat tabs beyond the listed chats' (session.tabs.listAll)
-	Journal        []any  // the Codex chat's journal rows
+	Journal        []any  // the Codex chat's journal rows, raw: every page has them all
+	// Rows is the Codex chat's journal when a test writes it as Orca does; Journal then is not used.
+	Rows *orcarttest.Journal
 }
 
 // fakeCursor is the history page's liveCursor.
@@ -127,6 +129,11 @@ func NewChats(t *testing.T) *Chats {
 			}
 			return fakeHistoryReply{OK: true, Page: page, ProviderSession: &fakeProviderSession{Key: "session_id", ID: o.Provider}}
 		case CodexID:
+			if o.Rows != nil {
+				reply := o.Rows.History(p)
+				reply["providerSession"] = &fakeProviderSession{Key: "session_id", ID: CodexThread}
+				return reply
+			}
 			page.Items = o.Journal
 			page.LiveCursor = &fakeCursor{Epoch: "ep-1", Sequence: int64(len(o.Journal) * 2)}
 			return fakeHistoryReply{OK: true, Page: page, ProviderSession: &fakeProviderSession{Key: "session_id", ID: CodexThread}}

@@ -1,7 +1,7 @@
 // Package journalwire holds the rows of an Orca chat's journal as Orca writes them (agentSession.history and
 // agentSession.item; docs/integrations/orca.md "Structured sessions", Content). The journal grows with every Orca
 // version, so kinds, roles and block types not named here stay readable, and a field of another shape than the one
-// here is left out of its row, never the row out of its page (JournalItem.UnmarshalJSON).
+// here reads as empty: it never costs the row, nor the row its page (JournalItem.UnmarshalJSON).
 //
 //persona:layer contract
 package journalwire
@@ -96,7 +96,7 @@ type JournalItem struct {
 	Shortened bool `json:"shortened,omitempty"`
 }
 
-// UnmarshalJSON reads a row and leaves out a field whose shape is not the one known here (a newer Orca's).
+// UnmarshalJSON reads a row, a field whose shape is not the one known here (a newer Orca's) as empty.
 func (it *JournalItem) UnmarshalJSON(b []byte) error {
 	type plain JournalItem
 	var shape *json.UnmarshalTypeError

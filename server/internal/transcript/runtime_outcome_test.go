@@ -54,3 +54,19 @@ func TestLightOutputNamesTheWholeSize(t *testing.T) {
 		t.Errorf("a page's own cut: full size %d, want %d", light.FullSize, len(head))
 	}
 }
+
+// A task a runtime keeps in its own record reads as a transcript's: a title of one line, the whole of it as the detail,
+// and the line the hub knows in every language.
+func TestTaskNoticeIsATranscriptsNotice(t *testing.T) {
+	code := 2
+	it := TaskNotice(proto.TaskNote{Kind: "shell", Status: "failed", ExitCode: &code, Title: "make \\\n  install"})
+	if it.Role != "system" || it.Kind != proto.KindNotice || it.Text != "后台命令失败（退出码 2） · make \\" || it.Task.Title != "make \\" || it.Task.Detail != "make \\\n  install" {
+		t.Errorf("a command of two lines: %+v %+v", it, it.Task)
+	}
+	if it := TaskNotice(proto.TaskNote{Kind: "agent", Status: "completed", Title: "Review", Detail: "Two problems."}); it.Text != "子 Agent 完成 · Review" || it.Task.Detail != "Two problems." {
+		t.Errorf("a subagent: %+v %+v", it, it.Task)
+	}
+	if it := TaskNotice(proto.TaskNote{Kind: "task", Status: "completed", Title: "Digest"}); it.Text != "Digest" || it.Task.Detail != "" {
+		t.Errorf("anything else: %+v %+v", it, it.Task)
+	}
+}
