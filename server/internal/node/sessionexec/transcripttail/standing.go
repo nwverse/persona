@@ -35,7 +35,7 @@ type Standing struct {
 func StandingWords(f io.ReaderAt, end int64, from transcript.Meta) Standing {
 	var s Standing
 	quiet := false // inside a quiet turn, whose words are passed over up to its start
-	linesBack(f, end, max(end-StandingReach, 0), func(line []byte) bool {
+	linesBack(f, end, max(end-StandingReach, 0), standingBlock, func(line []byte) bool {
 		m := from
 		switch kind := kindOf(line); {
 		case kind == turnLine:
@@ -103,14 +103,15 @@ func kindOf(line []byte) lineKind {
 	return otherLine
 }
 
-// linesBack gives visit the lines of f that end between floor and end, the last first, until it returns false. A line
-// is good until the next call. One longer than standingLineMost is passed over.
-func linesBack(f io.ReaderAt, end, floor int64, visit func(line []byte) bool) {
-	buf := make([]byte, standingBlock)
+// linesBack gives visit the lines of f that end between floor and end, the last first, until it returns false, reading
+// a block at a time. A line is good until the next call. An empty one, and one longer than standingLineMost, is passed
+// over.
+func linesBack(f io.ReaderAt, end, floor, size int64, visit func(line []byte) bool) {
+	buf := make([]byte, size)
 	var rest []byte // the end of the line the block before starts in
 	passing := false
 	for end > floor {
-		start := max(end-standingBlock, floor)
+		start := max(end-size, floor)
 		block := buf[:end-start]
 		if n, _ := f.ReadAt(block, start); n < len(block) {
 			return

@@ -156,7 +156,7 @@ func TestStandingWordsNone(t *testing.T) {
 		t.Fatalf("%+v", s)
 	}
 	read := 0
-	linesBack(strings.NewReader(strings.Repeat("line\n", 1000)), 5000, 2500, func([]byte) bool { read++; return true })
+	linesBack(strings.NewReader(strings.Repeat("line\n", 1000)), 5000, 2500, standingBlock, func([]byte) bool { read++; return true })
 	if read != 499 { // the line at the floor may start before it
 		t.Fatalf("%d lines read back to the floor", read)
 	}

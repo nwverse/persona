@@ -231,8 +231,8 @@ func TestOrcaBridgeActivityReadBothWays(t *testing.T) {
 		t.Fatalf("expected one pane, bounded to its completion, plus notification ack: %v", writes)
 	}
 	list("done", end+1000)
-	if next := poll(proto.StatusDone); !next.RuntimeReadAt().Equal(time.UnixMilli(end)) || manual.RuntimeReadAt() != (time.Time{}) {
-		t.Fatalf("a turn not read says how far the chat was: %v, want the reply before it", next.RuntimeReadAt())
+	if next := poll(proto.StatusDone); !next.RuntimeReadAt().Equal(time.UnixMilli(end)) || !manual.RuntimeReadAt().Equal(time.UnixMilli(end)) {
+		t.Fatalf("a turn not read says how far the chat was: %v, and with a reminder %v; want the reply before it", next.RuntimeReadAt(), manual.RuntimeReadAt())
 	}
 	see(manual)
 	if len(o.Fake.Params("agentActivity.setRead")) != 1 {

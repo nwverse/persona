@@ -208,10 +208,8 @@ func (e taskTurn) of(c proto.Session, end turnClose) bool {
 	return end.Key != "" && e.Key == end.Key && e.Machine == c.MachineID && proto.SessionNamesID(c, e.Session)
 }
 
-// stands: e's answer is still session c's latest: every turn since, the one of items too, ended with nothing to say
-// (proto.Session.QuietEnd). Its end is then e's own: no answer to receipt, judge or tell the supervisor of.
 func (e taskTurn) stands(c proto.Session, items []proto.Item) bool {
-	return turnread.Quiet(items) && e.Machine == c.MachineID && proto.SessionNamesID(c, e.Session) && !e.Seen.Before(c.SaidAt())
+	return taskapp.AnswerStands(e.Machine, e.Session, e.Seen, c, items)
 }
 
 func turnOpen(items []proto.Item) string { return taskapp.TurnOpenItemID(items) }

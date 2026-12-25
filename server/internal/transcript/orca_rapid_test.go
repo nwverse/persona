@@ -340,10 +340,12 @@ func TestRapidOrcaReply(t *testing.T) {
 				if text == "" {
 					continue
 				}
-				last := items[len(items)-1]
-				if quiet := by == r.by && silent; m.QuietEnd != quiet || last.CodexHeartbeatQuiet != quiet || last.Kind != proto.KindText ||
-					!quiet && by == r.by && last.Text != strings.TrimSpace(want) || by != r.by && last.Text != strings.TrimSpace(text) {
-					t.Fatalf("run by %q, %q: quiet %v, item %+v", by, text, m.QuietEnd, last)
+				last, quiet, shown := items[len(items)-1], by == r.by && silent, text
+				if by == r.by {
+					shown = want
+				}
+				if m.QuietEnd != quiet || last.CodexHeartbeatQuiet != quiet || last.Kind != proto.KindText || !quiet && strings.TrimSpace(last.Text) != strings.TrimSpace(shown) {
+					t.Fatalf("run by %q, %q: quiet %v, item %q quiet %v", by, text, m.QuietEnd, last.Text, last.CodexHeartbeatQuiet)
 				}
 			}
 		}
