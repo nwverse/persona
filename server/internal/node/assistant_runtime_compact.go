@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -415,7 +416,7 @@ func (c *runtimeCompaction) observe(row proto.Session) {
 }
 
 func (n *Node) awaitRuntimeCompaction(id string, c *runtimeCompaction, lang i18n.Lang) {
-	n.finishRuntimeCompaction(id, c, c.proof.Await(c.runtime.peer.Done(), assistantCompactTimeout, lang))
+	n.finishRuntimeCompaction(id, c, c.proof.Await(c.runtime.peer.Done(), nodeassistant.CompactTimeout, lang))
 }
 
 func (n *Node) finishRuntimeCompaction(id string, compaction *runtimeCompaction, failure error) {

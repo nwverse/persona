@@ -128,6 +128,33 @@ func testStateOp() HealthMigrationSeedOp {
 	}
 }
 
+func TestAbortHealthAuthorityRejectsActiveMigrationRun(t *testing.T) {
+	f := newHealthMigrationFixture(t)
+	epoch := f.freeze(t)
+	migrationID := "health-abort-active-run-0001"
+	run := f.begin(t, migrationID)
+	if run.Epoch != epoch || run.Phase != HealthMigrationFrozen {
+		t.Fatalf("begin run = %+v", run)
+	}
+
+	if _, err := f.db.AbortHealthAuthority(f.ctx, epoch); !errors.Is(err, ErrHealthMigrationConflict) {
+		t.Fatalf("abort with active run error = %v, want %v", err, ErrHealthMigrationConflict)
+	}
+
+	authority, err := f.db.HealthAuthoritySnapshot(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if authority.State != HealthAuthorityFrozen || authority.Epoch != epoch ||
+		authority.Migration.MigrationID != migrationID {
+		t.Fatalf("authority changed after rejected abort: %+v", authority)
+	}
+	current, err := f.db.HealthMigrationRun(f.ctx, migrationID)
+	if err != nil || current.Phase != HealthMigrationFrozen {
+		t.Fatalf("active run changed after rejected abort: %+v err=%v", current, err)
+	}
+}
+
 func TestHealthMigrationSeedCrashResumeVerifyAndClaim(t *testing.T) {
 	f := newHealthMigrationFixture(t)
 	var sourceSeq int64

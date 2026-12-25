@@ -2,14 +2,14 @@
   "manifest_version": 1,
   "id": "whatsapp",
   "name": "WhatsApp",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "icon": "assets/icon.png",
-  "description": "用你自己的 WhatsApp 账号（多设备协议，纯 Go 实现，支持 HTTPS_PROXY / ALL_PROXY）：支持二维码扫码和手机号 8 位配对码登录，默认静默在线、本地实时索引与全文检索、按需向主设备回填历史、收件箱（私聊未读、群 @我 / 回复我，支持收件箱直接回复）、知识库归档、App 内会话页和助手工具。发消息、回复、表态和标为已读都先在手机上确认。登录设备状态与密钥加密存在 hub 的数据库里，不以明文落盘在扩展目录。",
+  "description": "用你自己的 WhatsApp 账号（多设备协议，纯 Go 实现，支持 HTTPS_PROXY / ALL_PROXY）：支持二维码扫码和手机号 8 位配对码登录，默认静默在线、本地实时索引与全文检索、按需向主设备回填历史、收件箱（私聊未读、群 @我 / 回复我，支持收件箱直接回复）、知识库归档、App 内会话页、助手工具以及可选的 /agent 模式（在任意会话里发 /agent 或 @自己 交给助手，以本人身份引用回复并附带 AI 代答标识）。发消息、回复、表态和标为已读都先在手机上确认。登录设备状态与密钥加密存在 hub 的数据库里，不以明文落盘在扩展目录。",
   "publisher": "nwverse",
   "homepage": "https://github.com/nwverse/persona-extensions/blob/main/extensions/whatsapp/README.md",
   "tags": ["聊天", "收件箱", "知识库", "WhatsApp"],
   "engines": {
-    "persona": ">=202611041602",
+    "persona": ">=202611250000",
     "plugin_protocol": 1
   },
   "runtime": {
@@ -20,11 +20,13 @@
       "darwin-amd64": "bin/whatsapp-darwin-amd64"
     }
   },
+  "settings_check": true,
   "contributes": {
     "connectors": [
       {
         "id": "whatsapp",
         "name": "WhatsApp",
+        "sends_as_user": true,
         "capabilities": [
           "status",
           "tools",
@@ -67,26 +69,227 @@
       "triage_rules": {
         "type": "string",
         "title": "分拣规则",
+        "section": "inbox",
         "maxLength": 4000,
         "description": "WhatsApp 的条目按什么分「需要你 / 知悉即可 / 噪音」，用你自己的话写；填了就只用它（只管 WhatsApp）。一般不在这里改：和助手说（比如「WhatsApp 里陌生人的私聊都算噪音」），它来改。写 \\n 换行；空着时私聊和 @你 都算「需要你」"
       },
       "quiet_presence": {
         "type": "boolean",
         "title": "静默在线状态",
+        "section": "connection",
         "default": true,
         "description": "默认开启。连上 WhatsApp 后保持离线状态（unavailable），避免联系人看到账号 24 小时在线。"
       },
       "max_storage_mb": {
         "type": "integer",
         "title": "本地消息索引上限（MB）",
+        "section": "advanced",
         "minimum": 16,
         "maximum": 1024,
         "default": 128,
         "description": "本地 SQLite 消息索引库的空间上限；超出后自动按时间清理最旧消息缓存，不影响登录状态和已归档到知识库的内容。"
+      },
+      "agent": {
+        "type": "boolean",
+        "title": "WhatsApp 里的 Agent",
+        "section": "channel",
+        "default": false,
+        "description": "默认关闭。开启后，在任意 WhatsApp 会话（含「给自己发消息」）用下方开启的方式交给助手处理，并以你的身份引用回复"
+      },
+      "agent_trigger_prefix": {
+        "type": "boolean",
+        "title": "触发方式：触发前缀",
+        "section": "channel",
+        "default": true,
+        "description": "本人发的聊天消息以配置的触发前缀（主前缀或附加触发前缀）开头时触发"
+      },
+      "agent_trigger_self_mention": {
+        "type": "boolean",
+        "title": "触发方式：@自己",
+        "section": "channel",
+        "default": true,
+        "description": "本人发的群消息里用 WhatsApp 结构化 @ 自己时触发；去掉自我 @ 后的文字交给助手，也可以只发 @自己（纯文本 @名字 不算）"
+      },
+      "agent_prefix": {
+        "type": "string",
+        "title": "触发前缀",
+        "section": "channel",
+        "default": "/agent",
+        "minLength": 2,
+        "maxLength": 100,
+        "pattern": "^[^@＠\\s]\\S+$",
+        "description": "触发 Agent 的主前缀，不要求以 / 开头（如 /agent、>>、!a）；默认 /agent。至少 2 个字符、不含空白、不以 @ 开头，不能使用 /stop、/停止 或 /停，也不能与回复后缀或其他触发前缀冲突。以字母或数字结尾的前缀后须接空白、冒号或结尾，以符号结尾的可直接接正文（如 >>帮我看看）；前缀后可不写要求，让助手看上下文和引用"
+      },
+      "agent_prefix_aliases": {
+        "type": "array",
+        "title": "附加触发前缀",
+        "section": "channel",
+        "default": [],
+        "items": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100,
+          "pattern": "^[^@＠\\s]\\S+$"
+        },
+        "maxItems": 20,
+        "uniqueItems": true,
+        "description": "与「触发前缀」等价的其他触发前缀，每行一个（如 >>），走相同的默认启动器和默认路由。留空时行为不变；填入 >> 后，/agent 和 >> 可同时生效。每个前缀须至少 2 个字符、不含空白、不以 @ 开头，不能与 /stop 类命令、回复后缀或其他触发前缀冲突"
+      },
+      "agent_launcher": {
+        "type": "string",
+        "format": "launcher",
+        "title": "/agent 用的启动器",
+        "section": "channel",
+        "description": "空着用助手的"
+      },
+      "agent_machine": {
+        "type": "string",
+        "format": "machine",
+        "title": "/agent 在哪台电脑上跑",
+        "section": "channel",
+        "description": "空着用助手那台"
+      },
+      "agent_launchers": {
+        "type": "array",
+        "title": "可以在 /agent 里点名的启动器",
+        "section": "advanced",
+        "default": [],
+        "items": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "uniqueItems": true,
+        "maxItems": 50,
+        "description": "填启动器的名字（和「/agent 用的启动器」里列出的一样）。之后在请求开头写上它，这一条就用它跑，比如「/agent <启动器> 看看这个报错」；不写还用上面选的。空着就不能点名"
+      },
+      "agent_machines": {
+        "type": "array",
+        "title": "可以在 /agent 里点名的电脑",
+        "section": "advanced",
+        "default": [],
+        "items": {
+          "type": "string",
+          "format": "machine"
+        },
+        "uniqueItems": true,
+        "description": "打开的电脑可以在请求开头点名（写它在 hub 机器列表里的标识），这一条就在那台电脑上跑，比如「/agent <电脑> <启动器> 看看这个报错」，电脑和启动器谁先谁后都行；不写还用上面选的。都不开就不能点名"
+      },
+      "agent_permission_mode": {
+        "type": "string",
+        "title": "/agent 执行权限",
+        "section": "channel",
+        "oneOf": [
+          {
+            "const": "",
+            "title": "保持默认或会话现值"
+          },
+          {
+            "const": "default",
+            "title": "默认确认"
+          },
+          {
+            "const": "bypassPermissions",
+            "title": "Bypass（普通执行无需确认）"
+          }
+        ],
+        "default": "",
+        "description": "只影响 /agent 新建和续用的会话；Bypass 不取消对外发消息等操作的独立确认。空着时，新会话使用默认权限，续聊保留原权限"
+      },
+      "agent_live_progress": {
+        "type": "string",
+        "title": "/agent 实时进度",
+        "section": "channel",
+        "oneOf": [
+          {
+            "const": "off",
+            "title": "关闭"
+          },
+          {
+            "const": "direct",
+            "title": "仅私聊"
+          },
+          {
+            "const": "all",
+            "title": "私聊和群聊"
+          }
+        ],
+        "default": "off",
+        "description": "处理 /agent 时，通过编辑同一条进度消息展示固定阶段进度；最终答复会原地覆盖这条消息（超出 WhatsApp 编辑时限时改为新引用回复）。只显示固定阶段状态，不显示命令参数、文件路径或工具结果"
+      },
+      "agent_continue": {
+        "type": "string",
+        "title": "新的 /agent 接着哪段对话",
+        "section": "channel",
+        "oneOf": [
+          {
+            "const": "quote",
+            "title": "仅引用续聊"
+          },
+          {
+            "const": "chat",
+            "title": "同一聊天"
+          },
+          {
+            "const": "never",
+            "title": "每次新开"
+          }
+        ],
+        "default": "chat",
+        "description": "仅引用续聊：引用之前的 /agent 或它的回答再发时接着那段对话，其余新开。同一聊天：另外同一个聊天里在下面时间内都接着最近那段对话。每次新开：都不接。3 天前的不再接"
+      },
+      "agent_continue_hours": {
+        "type": "integer",
+        "title": "「同一聊天」接着多久",
+        "section": "channel",
+        "minimum": 1,
+        "maximum": 72,
+        "default": 4,
+        "description": "选了「同一聊天」时，距上一条 /agent 多少小时内接着那段对话（1–72）"
+      },
+      "agent_continue_gate": {
+        "type": "boolean",
+        "title": "闲置或过大的对话不再接着（实验性）",
+        "section": "advanced",
+        "default": false,
+        "description": "默认关闭。打开后，本该接着的对话如果闲置超过下面的小时数、或上下文超过下面的 token 数，就新开一段，原聊天近期消息仍作为上下文带上"
+      },
+      "agent_continue_idle_hours": {
+        "type": "integer",
+        "title": "（实验性）闲置多久后不再接着",
+        "section": "advanced",
+        "minimum": 1,
+        "maximum": 72,
+        "default": 12,
+        "description": "打开上面的实验开关才生效。那段对话超过这么多小时没动静就新开一段（1–72；72 等于不限）"
+      },
+      "agent_continue_max_tokens": {
+        "type": "integer",
+        "title": "（实验性）上下文多大后不再接着",
+        "section": "advanced",
+        "minimum": 10000,
+        "maximum": 10000000,
+        "default": 150000,
+        "description": "打开上面的实验开关才生效。那段对话的上下文超过这么多 token（或超过模型窗口的 40%）就新开一段"
+      },
+      "agent_reply_suffix": {
+        "type": "string",
+        "title": "/agent 回复的后缀",
+        "section": "channel",
+        "default": "🤖 AI 代答，仅供参考",
+        "maxLength": 500,
+        "description": "加在每条 /agent 回复的末尾（隔一个空行），说明是 AI 代答、仅供参考。写 \\n 换行；只填一个空格就不加后缀，清空恢复默认"
       }
     }
   },
   "permissions": {
+    "hub": [
+      "agents.control",
+      "agents.permission_mode",
+      "agents.read",
+      "assistant.ask",
+      "kb.read",
+      "todos.read"
+    ],
     "network": [
       "web.whatsapp.com",
       "*.whatsapp.net",

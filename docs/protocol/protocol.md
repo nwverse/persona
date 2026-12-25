@@ -6325,6 +6325,10 @@ Every batch of items (WebSocket `items` events, HTTP `/items` responses, the nod
   After more than 8 pages, fetch the latest page instead. A reconnect subscription carries `since_seq=covered`.
   A catch-up read covers the gaps and `rev` moves heard when it was sent, not when it came back: one heard while it was on its way
   reads once more after it (web `RevWatch`, Android `ContinuitySync.behind`, #3601).
+  A catch-up can bring an item from before `from_seq` again, under its id, when its line was written again where it stands: in an
+  Orca chat, a command that ran for long and has ended. It replaces the one the App has. While older pages are not loaded, one from
+  before the App's first item is left to its own page, or the next older page would start there and leave out what lies between
+  (web `fromLoaded`, iOS / Mac `ChatStore.applyNative`, #41364). The hub's copy of a chat keeps none from before the place it covers.
 - **Pushes never silently drop one message** (#3036): when a subscriber's send queue (512 messages) fills up, the hub disconnects it (`too slow`) rather than dropping just that message. Dropping it would keep the tail of a long output (thousands of items) from reaching a page that fell behind,
   with the Agent already stopped and no next batch to reveal the gap. After reconnecting, the client subscribes again with `since_seq=covered`, and resends continue from there (web `useTranscript`, iOS `AppModel`, Android `ContinuitySync` all do this).
   The same applies to non-persisted pushes such as `delta` / `live` / `screen`. Subscriptions are recorded under the computer's own id; subscribing with an absorbed old id (an entry merged away in `hub.json`) still receives pushes.

@@ -394,7 +394,7 @@ export function visibleWaitingParent(step: Todo, slotIds: ReadonlySet<string | u
 
 /** The to-dos a conversation's own records name: its plans' tasks, the hub's task cards for it and its feed's task
  *  items. A Core summary row, which carries no origin, counts as handed out here when one of them names it. */
-function handedOutHere(conversation: string, cards: readonly TaskCardMetadata[], feed: readonly FeedItem[], plans: Record<string, TaskPlan>): Set<string> {
+export function conversationHandedOutIds(conversation: string, cards: readonly TaskCardMetadata[], feed: readonly FeedItem[], plans: Record<string, TaskPlan>): Set<string> {
   const ids = new Set<string>();
   for (const card of cards) if (card.todo_id) ids.add(card.todo_id);
   for (const item of feed) if (item.ref && (item.kind === "task" || item.kind === "receipt" || item.kind === "review" || item.kind === "report")) ids.add(item.ref);
@@ -434,7 +434,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
   const finished: FinishedItem[] = [];
   const folded = new Set<string>();
   const slots = taskCardSlots(conversation, input.cards ?? [], feed, plans, todos, isMain);
-  const handedOut = handedOutHere(conversation, input.cards ?? [], feed, plans);
+  const handedOut = conversationHandedOutIds(conversation, input.cards ?? [], feed, plans);
   const openOf = openByView(todos);
   // The hub counts the parent once. Include its waiting steps even if a different conversation dispatched them.
   const carried = new Map<string, RankedTask[]>();

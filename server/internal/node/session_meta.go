@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -564,12 +565,11 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 	m.contextTokens, m.contextWindow, m.contextAt, m.cacheTTL = tm.ContextTokens, tm.ContextWindow, tm.ContextAt, tm.CacheTTL
 	m.codexContextTotal = tm.CodexContextTotal
 	if tm.Codex && covered && !rewound && prev.codexContextTotal > 0 {
-		// A bounded tail can start at a quota replay whose original request is outside it.
-		// Do not date that same request again or revive context already compacted away.
-		if tm.CodexContextTotal > 0 && tm.CodexContextTotal <= prev.codexContextTotal && !tm.ContextCompacted {
-			m.contextTokens, m.contextAt = prev.contextTokens, prev.contextAt
-		}
-		m.codexContextTotal = max(m.codexContextTotal, prev.codexContextTotal)
+		m.contextTokens, m.contextAt, m.codexContextTotal = codexhistory.CarryContextSample(
+			prev.contextTokens, prev.contextAt, prev.codexContextTotal,
+			m.contextTokens, m.contextAt, m.codexContextTotal,
+			tm.ContextCompacted,
+		)
 	}
 
 	m.contextStats = tm.ContextStats

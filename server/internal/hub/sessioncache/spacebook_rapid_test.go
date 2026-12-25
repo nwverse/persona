@@ -3,7 +3,6 @@ package sessioncache
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -35,14 +34,16 @@ type modelSpace struct {
 }
 
 // asListed is what a list said of a workspace: its name (while part of its rows were behind the old one, and also the
-// new) and the sessions that lists have had in it under that name.
+// new) and the sessions that lists have had in it under that name. silent is since when its host says nothing.
 type asListed struct {
 	name, also string
 	sessions   []string
+	silent     time.Time
 }
 
 // modelComputer is a computer with its workspaces. known is what the lists say is there: each host's as the last list
-// with anything of that host showed them, while a session listed in it has not turned up elsewhere.
+// with anything of that host showed them, while a session listed in it has not turned up elsewhere, for as long as the
+// code remembers them.
 type modelComputer struct {
 	name   string
 	spaces []*modelSpace
@@ -134,6 +135,7 @@ func (c *modelComputer) list(t *rapid.T, h *modelHub, answered []string, behind 
 	var rows []proto.Session
 	is := map[*modelSpace]asListed{}
 	c.lists++
+	maps.DeleteFunc(c.known, func(_ *modelSpace, l asListed) bool { return !l.silent.IsZero() && h.now.Sub(l.silent) > placeMemory })
 	for _, s := range rapid.Permutation(c.spaces).Draw(t, "order") {
 		if !slices.Contains(answered, s.host) || len(s.sessions) == 0 {
 			continue
@@ -161,6 +163,9 @@ func (c *modelComputer) list(t *rapid.T, h *modelHub, answered []string, behind 
 	for s, l := range c.known {
 		silent := !slices.ContainsFunc(rows, func(row proto.Session) bool { return row.SpaceKind == s.host })
 		if silent && slices.ContainsFunc(l.sessions, func(id string) bool { return c.last[id].space == s }) {
+			if l.silent.IsZero() {
+				l.silent = h.now
+			}
 			is[s] = l // its host may not have answered
 		}
 	}
@@ -323,21 +328,9 @@ func TestRapidSpaceBookKeepsWhatPeopleChose(t *testing.T) {
 				c.list(t, h, modelHosts, true)
 				c.list(t, h, modelHosts, false)
 			},
-			"restart": func(t *rapid.T) {
-				raw, err := json.Marshal(h.book)
-				if err != nil {
-					t.Fatal(err)
-				}
-				h.book = new(SpaceBook)
-				if err := json.Unmarshal(raw, h.book); err != nil {
-					t.Fatal(err)
-				}
-			},
+			"restart": func(t *rapid.T) { h.book = restarted(t, h.book) },
 			"time goes by": func(t *rapid.T) {
-				h.now = h.now.Add(time.Duration(rapid.IntRange(1, 600).Draw(t, "minutes")) * time.Minute)
-				if h.now.Sub(bookedAt) > placeMemory {
-					h.now = bookedAt.Add(placeMemory) // what is forgotten then is TestSpaceBookForgetsWhatIsGone's
-				}
+				h.now = h.now.Add(time.Duration(rapid.IntRange(1, 40*24).Draw(t, "hours")) * time.Hour)
 			},
 		})
 	})
