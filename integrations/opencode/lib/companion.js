@@ -1066,6 +1066,7 @@ export function createOpencodeCompanion(options = {}) {
       abort: null,
       mcpRoute: null,
       toolsPid: 0,
+      loading: Promise.resolve(),
       liveItems: [],
       liveSeq: 0,
       pushedSeq: 0,
@@ -1939,21 +1940,24 @@ export function createOpencodeCompanion(options = {}) {
 
   // Loads an Assistant conversation with its tools: a process of its own below it, by which the node knows whose they
   // are. OpenCode answers once they are listed, or without a word when they could not be, so the process leaves its pid
-  // in a file when it has listed them. One that does not (missing, broken or older than this) leaves them to the proxy.
+  // and a newline in a file when it has listed them. Where none does (the program is missing, broken or older than this,
+  // or the file cannot be made) the proxy serves them.
   async function withTools(s, acp) {
     const load = (server) => acp.resumeSession({ sessionId: s.native, cwd: s.cwd, mcpServers: [server], ...nativePolicy(s) })
     if (!s.mcpRoute) {
       await gates.refresh()
-      const root = stateDir(home, env), file = join(tmpdir(), `persona-${randomUUID()}`)
+      const root = stateDir(home, env), file = join(env.TMPDIR || tmpdir(), `persona-${randomUUID()}`)
       const command = [options.personadBin, join(root, 'bin', 'persona-node'), join(root, 'bin', 'personad')].find((path) => path && existsSync(path)) || root
       const variables = { SESSION_ID: s.id, ASSISTANT: '1', HOME: root, MCP_PLAIN: file }
-      try {
-        await writeFile(file, '', { mode: 0o600, flag: 'wx' })
+      let why = await writeFile(file, '', { mode: 0o600, flag: 'wx' }).then(() => '', (err) => err.message)
+      if (!why) try {
         const res = await load({ name: 'persona', command, args: ['mcp'], env: Object.entries(variables).map(([name, value]) => ({ name: 'PERSONA_' + name, value })) })
-        s.toolsPid = Number(await readFile(file))
-        if (isPidAlive(s.toolsPid)) return res
-      } finally { await rm(file, { force: true }) }
-      log(`persona: opencode: ${command} does not run a conversation's tools; the companion does`)
+        const said = await readFile(file, 'utf8').catch(() => '')
+        s.toolsPid = /^\d+\n$/.test(said) ? Number(said) : 0
+        if (toolsRun(s)) return res
+        why = `${command} did not list them`
+      } finally { await rm(file, { force: true }).catch(() => {}) }
+      log(`persona: opencode: the companion serves a conversation's tools: ${why}`)
       const route = await mcpProxy.allocate({ session: s, sessionId: s.id, assistant: true })
       if (stopped || closedSessions.has(s.id)) {
         route.release()
@@ -1964,7 +1968,18 @@ export function createOpencodeCompanion(options = {}) {
     return load(s.mcpRoute.acpServer)
   }
 
-  async function ensureLoaded(s, acp, { isCancelled } = {}) {
+  // The tools' process runs, and is this user's: one that may not be signalled is another's.
+  function toolsRun(s) {
+    try { return s.toolsPid > 0 && process.kill(s.toolsPid, 0) } catch { return false }
+  }
+
+  // Loads of one conversation follow one another, so each sees what the one before it left.
+  function ensureLoaded(s, acp, options) {
+    if (!s.assistant || !ownTools) return loadOnce(s, acp, options)
+    return s.loading = s.loading.catch(() => {}).then(() => loadOnce(s, acp, options))
+  }
+
+  async function loadOnce(s, acp, { isCancelled } = {}) {
     if (acp === sharedAcp) cancelAcpIdleStop()
     const initialized = await acp.ensureStarted()
     assertSessionOpen(s.id)
@@ -2676,7 +2691,7 @@ export function createOpencodeCompanion(options = {}) {
             finishPrePromptCancel()
             return
           }
-          if (isAsst && !s.mcpRoute && !isPidAlive(s.toolsPid)) s.loadedGeneration = 0 // its tools have ended
+          if (isAsst && !s.mcpRoute && !toolsRun(s)) s.loadedGeneration = 0 // its tools have ended
           await ensureLoaded(s, turnAcp, { isCancelled: cancelledBeforePrompt })
           if (cancelledBeforePrompt()) {
             finishPrePromptCancel()

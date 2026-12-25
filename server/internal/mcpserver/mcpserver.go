@@ -1188,11 +1188,11 @@ func toolSet() string { return identity.Getenv("PERSONA_TOOL_SET") }
 // whole (PERSONA_MCP_PLAIN, OpenCode's conversations): nothing is folded, added or cut here.
 func plain() bool { return identity.Getenv("PERSONA_MCP_PLAIN") != "" }
 
-// sayListed leaves this process's id in the file PERSONA_MCP_PLAIN names, while that file is there: whoever made it reads
-// that the tools are listed, plain, and by which process. It makes no file: nobody would read it.
+// sayListed leaves this process's id and a newline in the file PERSONA_MCP_PLAIN names, while that file is there: whoever
+// made it reads that the tools are listed, plain, and by which process. It makes no file: nobody would read it.
 func sayListed() {
 	if f, err := os.OpenFile(identity.Getenv("PERSONA_MCP_PLAIN"), os.O_WRONLY|os.O_TRUNC, 0); err == nil {
-		_, _ = fmt.Fprint(f, os.Getpid())
+		_, _ = fmt.Fprintln(f, os.Getpid())
 		_ = f.Close()
 	}
 }

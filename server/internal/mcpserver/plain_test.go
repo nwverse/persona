@@ -45,7 +45,7 @@ func TestPlainListsEveryToolAsItIs(t *testing.T) {
 	if rerr != nil {
 		t.Fatal(rerr)
 	}
-	if says() != strconv.Itoa(os.Getpid()) {
+	if says() != strconv.Itoa(os.Getpid())+"\n" {
 		t.Errorf("the tools are listed, and it says %q", says())
 	}
 	if err := os.Remove(listed); err != nil {

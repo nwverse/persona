@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // A stand-in for `personad mcp` with one tool, `probe`: a call records which conversation this process was started for and
-// the processes above it, and answers with the conversation. FAKE_PERSONA=old is one that does not know the plain list.
+// the processes above it, and answers with the conversation. FAKE_PERSONA is what it says once it has listed the tools, instead of its pid.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 const session = process.env.PERSONA_SESSION_ID
@@ -11,7 +11,7 @@ function parentOf(pid) {
 }
 function listed() {
   const file = process.env.PERSONA_MCP_PLAIN
-  if (process.env.FAKE_PERSONA !== 'old' && existsSync(file)) writeFileSync(file, String(process.pid))
+  if (existsSync(file)) writeFileSync(file, process.env.FAKE_PERSONA ?? `${process.pid}\n`)
 }
 const answers = {
   initialize: (params) => ({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'persona', version: '0' } }),

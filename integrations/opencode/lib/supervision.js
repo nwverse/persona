@@ -97,6 +97,7 @@ export function policyEnvironment(env, file, route) {
   if (route) {
     if (config.mcp !== undefined && !isObject(config.mcp)) throw refusal()
     config.mcp = { ...config.mcp, persona: route.remoteConfig }
+    if (!route.remoteConfig && isObject(config.mcp.servers)) config.mcp.servers = { ...config.mcp.servers, persona: undefined }
   }
   return { ...env, OPENCODE_CONFIG_CONTENT: JSON.stringify(config) }
 }
