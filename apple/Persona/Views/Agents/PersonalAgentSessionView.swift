@@ -71,6 +71,7 @@ struct PersonalAgentSessionView: View {
                 withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
             }
         }
+        .modifier(PersonalAgentReplyLinks())
         .safeAreaInset(edge: .bottom) { composer }
         .navigationTitle(session.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -319,9 +320,32 @@ struct PersonalAgentReply: View {
     }
 }
 
+/// A link in a reply opens inside the app, as in the other chats: one of Persona's own pages as the app's root opens it, a web
+/// page in the link sheet. A modifier of its own, so typing in the page's box does not hand every reply a new action.
+private struct PersonalAgentReplyLinks: ViewModifier {
+    @Environment(AppModel.self) private var model
+    @State private var link: LinkTarget?
+
+    func body(content: Content) -> some View {
+        content
+            .environment(\.openURL, OpenURLAction { url in follow(url) })
+            .sheet(item: $link) { LinkSheet(target: $0, key: model.assistantMain ?? model.assistantCurrent) }
+    }
+
+    private func follow(_ url: URL) -> OpenURLAction.Result {
+        if let opened = model.openOwnLink(url) {
+            if case .sheet(let page) = opened { model.linkSheet = page }
+            return .handled
+        }
+        guard ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return .systemAction }
+        link = LinkTarget(url: url)
+        return .handled
+    }
+}
+
 /// An attachment block (#31778): a picture with a safe https:// address is a reply picture (`ReplyPictureRun`: loaded
 /// through the hub's remote image route, its box its final size, a tap opens the viewer); anything else is a chip with
-/// its file name only, and a safe address it has opens in the browser.
+/// its file name only, and a safe address it has opens in the app's link sheet.
 struct PersonalAgentAttachmentView: View {
     let attachment: PersonalAgentAttachment
 
