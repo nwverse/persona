@@ -159,6 +159,8 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 		{name: "passing error, seen live", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true, state: db.TurnNeedsManual},
 		{name: "used up quota, seen live", words: "You've hit your session limit", kind: proto.TurnErrorUsageLimit, live: true, queued: true, state: db.TurnNeedsManual},
 		{name: "left open by an older hub", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true, state: db.TurnNeedsManual},
+		{name: "a node that says the error only as the last words", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", queued: true,
+			row: proto.Session{LastText: "API Error: stream error: stream ID 7; INTERNAL_ERROR; received from peer"}, state: db.TurnNeedsManual},
 		{name: "the runtime reports that it died with the restart", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true,
 			row: proto.Session{TurnErrorKind: proto.TurnErrorStopped, TurnError: "the runtime exited (SIGTERM)"}, state: db.TurnResuming, sends: 1},
 		{name: "the restart stopped it", words: "stream error: stream ID 7; INTERNAL_ERROR; received from peer", live: true, queued: true,
@@ -172,8 +174,8 @@ func TestJoinedMessageOfAFailedTurnDoesNotRecoverOnRestart(t *testing.T) {
 			h.fs.rows[rapidOwnerID].UpdatedAt = now.Add(-2 * time.Minute)
 			h.fh.historyOK = true
 			h.fh.historyRow = proto.Session{SessionID: "s1", Status: proto.StatusIdle, TurnError: tc.words, TurnErrorKind: tc.kind, Capabilities: tc.row.Capabilities}
-			if tc.row.TurnError != "" {
-				h.fh.historyRow.TurnError, h.fh.historyRow.TurnErrorKind = tc.row.TurnError, tc.row.TurnErrorKind
+			if tc.row.TurnError != "" || tc.row.LastText != "" {
+				h.fh.historyRow.TurnError, h.fh.historyRow.TurnErrorKind, h.fh.historyRow.LastText = tc.row.TurnError, tc.row.TurnErrorKind, tc.row.LastText
 			}
 			h.fh.items = []proto.Item{
 				{ID: "u0#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check the build", ClientMsgID: "earlier", TS: now.Add(-10 * time.Minute)},

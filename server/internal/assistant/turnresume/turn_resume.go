@@ -235,7 +235,7 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 			return
 		}
 		if row.Capabilities == nil || row.Capabilities.StopCause != proto.StopRestart {
-			failure = row.TurnError
+			failure, _ = turnerr.LatestTurnError(row)
 		}
 		if row.Capabilities != nil && (row.Capabilities.StopCause == proto.StopUser || row.Capabilities.StopCause == proto.StopExit) {
 			c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
