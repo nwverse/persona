@@ -1531,9 +1531,7 @@ struct PlanTextSheet: View {
                 SheetClose { done() }
                 #if canImport(UIKit)
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        UIPasteboard.general.string = plan
-                    } label: {
+                    Button(action: copy) {
                         Label("Copy All [Tool Views 1c5144]", systemImage: Theme.Icon.copy)
                     }
                 }
@@ -1541,6 +1539,12 @@ struct PlanTextSheet: View {
             }
         }
     }
+
+    #if canImport(UIKit)
+    private func copy() {
+        UIPasteboard.general.string = plan
+    }
+    #endif
 }
 
 struct QuestionBodyPreview: View {

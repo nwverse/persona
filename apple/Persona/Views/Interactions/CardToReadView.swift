@@ -156,16 +156,18 @@ private struct CardToReadQuestionsBody: View {
             .scrollBounceBehavior(.basedOnSize)
             .frame(height: cap.isFinite ? min(contentHeight == 0 ? cap : contentHeight, cap) : nil)
             if offersDetails {
-                DisclosureButton(kind: .details, open: false, identifier: "card-to-read.details") {
-                    Haptics.tap()
-                    showDetails = true
-                }
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { detailsHeight = $0 }
+                DisclosureButton(kind: .details, open: false, identifier: "card-to-read.details", action: expand)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { detailsHeight = $0 }
             }
         }
         .sheet(isPresented: $showDetails) {
             ReadQuestionsSheet(title: sheetTitle, blocks: items, markdown: isMarkdown) { showDetails = false }
         }
+    }
+
+    private func expand() {
+        Haptics.tap()
+        showDetails = true
     }
 }
 
@@ -297,9 +299,7 @@ struct ReadQuestionsSheet: View {
                 SheetClose { done() }
                 #if canImport(UIKit)
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        UIPasteboard.general.string = ReadQuestions.plainText(blocks)
-                    } label: {
+                    Button(action: copy) {
                         Label("Copy All [Tool Views 1c5144]", systemImage: Theme.Icon.copy)
                     }
                 }
@@ -307,6 +307,12 @@ struct ReadQuestionsSheet: View {
             }
         }
     }
+
+    #if canImport(UIKit)
+    private func copy() {
+        UIPasteboard.general.string = ReadQuestions.plainText(blocks)
+    }
+    #endif
 }
 
 /// Read-only screen body when a terminal dialog is marked `answer_in`.
