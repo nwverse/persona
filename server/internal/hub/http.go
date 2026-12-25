@@ -1096,7 +1096,7 @@ func (h *Hub) interruptSession(w http.ResponseWriter, r *http.Request, m *Machin
 		return
 	}
 	clientop.InterruptParams(p, sid, received)
-	r = h.sharing().CaptureHumanSubmission(r, "")
+	r = h.captureHumanSubmission(r, "")
 	out, ok := h.callNode(w, r, m, "session.interrupt", p, 90*time.Second, "", nil)
 	if !ok {
 		return
@@ -1262,7 +1262,7 @@ func (h *Hub) startSessionWith(w http.ResponseWriter, r *http.Request, p session
 		return
 	}
 	if !handoff && !hasSubagent && replay == nil {
-		r = h.sharing().CaptureHumanSubmission(r, p.Prompt)
+		r = h.captureHumanSubmission(r, p.Prompt)
 	}
 	// Taken before the to-do handoff adds its own words and images: only the owner's own input counts.
 	firstInput := p.ResumeSessionID == "" && (strings.TrimSpace(p.Prompt) != "" || len(p.Images) > 0)

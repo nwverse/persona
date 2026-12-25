@@ -302,7 +302,7 @@ func (s *Service) leaderPolicy(ctx context.Context, id, policy string, idle bool
 		if !ok {
 			return "", fmt.Errorf("unknown supervision role %q", inEffect)
 		}
-		policy = cfg.supervisionPolicyFor(held)
+		policy = s.supervisionPolicyOf().PolicyForRole(held, cfg.supervisionPolicyFor(held))
 	}
 	if block != "" {
 		policy += "\n\n" + block

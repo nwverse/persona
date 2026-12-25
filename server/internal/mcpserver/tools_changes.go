@@ -27,9 +27,8 @@ type toolSnapshot struct {
 	// advertised list (core + meta-tools); Fold.entries holds every permitted folded tool for persona_tools_search
 	// and the call validation. It is intentionally excluded from fingerprint: a change inside the folded set must not
 	// refresh the client's tools/list (prompt-cache prefix stability, #23568).
-	Fold     *foldState
-	SOTA     *sotaCatalogState
-	Promoted []string
+	Fold *foldState
+	SOTA *sotaCatalogState
 	// Space marks a Space conversation's list for the runtimes that check its tools (persona/space).
 	Space bool
 	// CodeMode is the manager's owner/non-guest/full-tool-set projection for assistant.code_mode.

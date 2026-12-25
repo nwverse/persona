@@ -68,7 +68,7 @@ func TestCardTimesKeepsTimeWhenAnswerReplyFails(t *testing.T) {
 				return nil, err
 			}
 			ix.Resumable, ix.ExpiresAt = true, time.Now().Add(time.Hour)
-			ctx, done := times.Ask(ctx, "example", &ix, at, node.Done())
+			ctx, done := times.Ask(ctx, link, "example", &ix, at, node.Done())
 			res, _, err := auth.Authorize(ctx, link, ix, "")
 			done()
 			rpc.AfterReply(ctx, func() { replied <- struct{}{} })
@@ -102,7 +102,7 @@ func TestCardTimesKeepsTimeWhenAnswerReplyFails(t *testing.T) {
 	var probe proto.Interaction
 	probe.ID, probe.SessionID, probe.Kind, probe.ToolName, probe.ToolInput, probe.Resumable =
 		"ix-1", "s1", proto.IxPermission, "shell", json.RawMessage(`{"command":"make"}`), true
-	_, _ = reloaded.Ask(context.Background(), "example", &probe, t1.Add(time.Minute), nil)
+	_, _ = reloaded.Ask(context.Background(), link, "example", &probe, t1.Add(time.Minute), nil)
 	if !probe.CreatedAt.Equal(t1) {
 		t.Fatalf("reloaded time after failed reply write = %s, want %s", probe.CreatedAt, t1)
 	}
@@ -150,7 +150,7 @@ func TestCardTimesDamagedFileStartsClean(t *testing.T) {
 	t1 := time.Unix(1_700_000_000, 0).UTC()
 	times := newCardTimes(dir, func() time.Time { return t1 })
 	ix := proto.Interaction{ID: "ix-1", SessionID: "s1", Kind: proto.IxPermission, Summary: "make", Resumable: true, ExpiresAt: time.Now().Add(time.Hour)}
-	ctx, done := times.Ask(context.Background(), "example", &ix, t1, nil)
+	ctx, done := times.Ask(context.Background(), nil, "example", &ix, t1, nil)
 	if !ix.CreatedAt.Equal(t1) {
 		t.Fatalf("CreatedAt = %s, want %s", ix.CreatedAt, t1)
 	}
@@ -172,7 +172,7 @@ func TestCardTimesDamagedFileStartsClean(t *testing.T) {
 
 	reloaded := newCardTimes(dir, func() time.Time { return t1.Add(time.Minute) })
 	again := ix
-	_, _ = reloaded.Ask(context.Background(), "example", &again, t1.Add(time.Minute), nil)
+	_, _ = reloaded.Ask(context.Background(), nil, "example", &again, t1.Add(time.Minute), nil)
 	if !again.CreatedAt.Equal(t1) {
 		t.Fatalf("reloaded CreatedAt = %s, want %s", again.CreatedAt, t1)
 	}
@@ -243,7 +243,7 @@ func TestCardTimesIgnoresNonResumableCard(t *testing.T) {
 	defer func() { _ = hubEnd.Close(); _ = linkEnd.Close(); wg.Wait() }()
 
 	ix := proto.Interaction{ID: "ix-ephemeral", SessionID: "s1", Kind: proto.IxPermission, Summary: "make", Resumable: false, ExpiresAt: time.Now().Add(time.Hour)}
-	ctx, done := times.Ask(context.Background(), "example", &ix, t1, nil)
+	ctx, done := times.Ask(context.Background(), link, "example", &ix, t1, nil)
 	if !ix.CreatedAt.Equal(t1) {
 		t.Fatalf("first CreatedAt = %s, want %s", ix.CreatedAt, t1)
 	}
@@ -256,7 +256,7 @@ func TestCardTimesIgnoresNonResumableCard(t *testing.T) {
 	}
 
 	ix2 := ix
-	_, done2 := times.Ask(context.Background(), "example", &ix2, t2, nil)
+	_, done2 := times.Ask(context.Background(), link, "example", &ix2, t2, nil)
 	done2()
 	if !ix2.CreatedAt.Equal(t2) {
 		t.Fatalf("second CreatedAt = %s, want %s", ix2.CreatedAt, t2)
@@ -276,6 +276,28 @@ func TestCardKeyDistinguishesContentAndNullToolInput(t *testing.T) {
 	otherInput.ToolInput = json.RawMessage(`{"command":"make deploy"}`)
 	if cardKey("example", withInput) == cardKey("example", otherInput) {
 		t.Fatal("different tool_input collided")
+	}
+}
+
+func TestCardKeyWithoutFieldsMatchesPre41683Constant(t *testing.T) {
+	// Pre-#41683 sha256 of %q over the 9-part slice without input fields:
+	// ["example" "s1" "ix-1" "permission" "shell" "{\"command\":\"make\"}" "" "null" "null"].
+	const wantPre41683 = "ad7e25fbf0b675dbafb7eeb97ab2e2442b902b235137120bbe5bcf45e6f10a2e"
+
+	base := proto.Interaction{
+		ID:        "ix-1",
+		SessionID: "s1",
+		Kind:      proto.IxPermission,
+		ToolName:  "shell",
+		ToolInput: json.RawMessage(`{"command":"make"}`),
+	}
+	if got := cardKey("example", base); got != wantPre41683 {
+		t.Fatalf("cardKey without fields = %s, want pre-#41683 constant %s", got, wantPre41683)
+	}
+	empty := base
+	empty.Fields = []proto.Field{}
+	if got := cardKey("example", empty); got != wantPre41683 {
+		t.Fatalf("cardKey with empty fields = %s, want pre-#41683 constant %s", got, wantPre41683)
 	}
 }
 
@@ -322,7 +344,6 @@ func TestCardTimesLocalExitForgetsAndKeepsOnReplyWriteFailure(t *testing.T) {
 
 	// First attempt is cut off at the hub, leaving t1 persisted on disk.
 	ix := proto.Interaction{ID: "ix-local", SessionID: "s1", Kind: proto.IxPermission, ToolName: "shell", ToolInput: json.RawMessage(`{"command":"make"}`), Resumable: true, ExpiresAt: time.Now().Add(time.Hour)}
-	ctx, done := times.Ask(context.Background(), "example", &ix, t1, nil)
 	hubEnd, linkEnd := net.Pipe()
 	hub, link := rpc.New("h", hubEnd), rpc.New("l", linkEnd)
 	hub.OnRequest = func(context.Context, string, json.RawMessage) (any, error) {
@@ -332,13 +353,40 @@ func TestCardTimesLocalExitForgetsAndKeepsOnReplyWriteFailure(t *testing.T) {
 	var hubWG sync.WaitGroup
 	hubWG.Go(func() { _ = hub.Serve(context.Background(), hubEnd) })
 	hubWG.Go(func() { _ = link.Serve(context.Background(), linkEnd) })
+	ctx, done := times.Ask(context.Background(), link, "example", &ix, t1, nil)
 	_, _, _ = (&hooks.Authorizer{}).Authorize(ctx, link, ix, "")
 	done()
 	_ = hubEnd.Close()
 	_ = linkEnd.Close()
 	hubWG.Wait()
 
-	startLocalRuntime := func(times *CardTimes, at time.Time) (runtimeEnd net.Conn, returned, replied chan struct{}, stop func()) {
+	// Bring a live hub link up to observe interaction.cancel notices.
+	type cancelNotice struct {
+		ID        string    `json:"id"`
+		CreatedAt time.Time `json:"created_at"`
+	}
+	hub2End, link2End := net.Pipe()
+	hub2, link2 := rpc.New("h2", hub2End), rpc.New("l2", link2End)
+	var cancelMu sync.Mutex
+	var cancels []cancelNotice
+	hub2.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil }
+	hub2.OnEvent = func(event string, params json.RawMessage) {
+		if event != "interaction.cancel" {
+			return
+		}
+		var n cancelNotice
+		if json.Unmarshal(params, &n) == nil {
+			cancelMu.Lock()
+			cancels = append(cancels, n)
+			cancelMu.Unlock()
+		}
+	}
+	var hub2WG sync.WaitGroup
+	hub2WG.Go(func() { _ = hub2.Serve(context.Background(), hub2End) })
+	hub2WG.Go(func() { _ = link2.Serve(context.Background(), link2End) })
+	defer func() { _ = hub2End.Close(); _ = link2End.Close(); hub2WG.Wait() }()
+
+	startLocalRuntime := func(times *CardTimes, peer *rpc.Peer, at time.Time) (runtimeEnd net.Conn, returned, replied chan struct{}, stop func()) {
 		runtimeEnd, nodeEnd := net.Pipe()
 		node := rpc.New("n", nodeEnd)
 		node.TrackReplies = true
@@ -349,7 +397,7 @@ func TestCardTimesLocalExitForgetsAndKeepsOnReplyWriteFailure(t *testing.T) {
 				return nil, err
 			}
 			req.Resumable, req.ExpiresAt = true, time.Now().Add(time.Hour)
-			_, finish := times.Ask(ctx, "example", &req, at, node.Done())
+			_, finish := times.Ask(ctx, peer, "example", &req, at, node.Done())
 			// Settle locally without calling hooks.Authorize.
 			finish()
 			finish() // idempotent
@@ -364,8 +412,8 @@ func TestCardTimesLocalExitForgetsAndKeepsOnReplyWriteFailure(t *testing.T) {
 
 	reqLine := []byte(`{"id":"r1","method":"interaction.create","params":{"id":"ix-local","session_id":"s1","kind":"permission","tool_name":"shell","tool_input":{"command":"make"}}}` + "\n")
 
-	// When the local outcome's reply write fails, t1 stays remembered.
-	rt1, returned1, replied1, stop1 := startLocalRuntime(times, t1.Add(time.Minute))
+	// When the local outcome's reply write fails, t1 stays remembered and no cancel is sent yet.
+	rt1, returned1, replied1, stop1 := startLocalRuntime(times, link2, t1.Add(time.Minute))
 	if _, err := rt1.Write(reqLine); err != nil {
 		stop1()
 		t.Fatalf("write request: %v", err)
@@ -374,16 +422,23 @@ func TestCardTimesLocalExitForgetsAndKeepsOnReplyWriteFailure(t *testing.T) {
 	_ = rt1.Close()
 	<-replied1
 	stop1()
+	_ = link2.Call(context.Background(), "ping", nil, nil)
+	cancelMu.Lock()
+	gotBefore := len(cancels)
+	cancelMu.Unlock()
+	if gotBefore != 0 {
+		t.Fatalf("sent %d interaction.cancel notices after failed local reply write, want 0", gotBefore)
+	}
 
 	reloaded := NewCardTimes(dir)
 	probe := ix
-	_, _ = reloaded.Ask(context.Background(), "example", &probe, t1.Add(2*time.Minute), nil)
+	_, _ = reloaded.Ask(context.Background(), link2, "example", &probe, t1.Add(2*time.Minute), nil)
 	if !probe.CreatedAt.Equal(t1) {
 		t.Fatalf("reloaded time after failed local reply write = %s, want %s", probe.CreatedAt, t1)
 	}
 
-	// Once the local outcome reaches the runtime, t1 is forgotten from memory and disk.
-	rt2, _, replied2, stop2 := startLocalRuntime(reloaded, t1.Add(3*time.Minute))
+	// Once the local outcome reaches the runtime, the waiting hub card is withdrawn with (id, t1) and t1 is forgotten.
+	rt2, _, replied2, stop2 := startLocalRuntime(reloaded, link2, t1.Add(3*time.Minute))
 	defer stop2()
 	rtPeer := rpc.New("rt", rt2)
 	var rtWG sync.WaitGroup
@@ -397,6 +452,14 @@ func TestCardTimesLocalExitForgetsAndKeepsOnReplyWriteFailure(t *testing.T) {
 		t.Fatalf("local ask got %+v, %v", got, err)
 	}
 	<-replied2
+	_ = link2.Call(context.Background(), "ping", nil, nil)
+
+	cancelMu.Lock()
+	gotCancels := append([]cancelNotice(nil), cancels...)
+	cancelMu.Unlock()
+	if len(gotCancels) != 1 || gotCancels[0].ID != "ix-local" || !gotCancels[0].CreatedAt.Equal(t1) {
+		t.Fatalf("interaction.cancel notices = %+v, want [{ID:ix-local CreatedAt:%s}]", gotCancels, t1)
+	}
 
 	var kept map[string]time.Time
 	raw, err := os.ReadFile(filepath.Join(dir, "run", "runtime-cards.json"))
@@ -405,9 +468,237 @@ func TestCardTimesLocalExitForgetsAndKeepsOnReplyWriteFailure(t *testing.T) {
 	}
 	tNext := t1.Add(4 * time.Minute)
 	fresh := ix
-	_, doneFresh := reloaded.Ask(context.Background(), "example", &fresh, tNext, nil)
+	_, doneFresh := reloaded.Ask(context.Background(), link2, "example", &fresh, tNext, nil)
 	doneFresh()
 	if !fresh.CreatedAt.Equal(tNext) {
 		t.Fatalf("next ask CreatedAt = %s, want %s", fresh.CreatedAt, tNext)
+	}
+}
+
+func TestCardTimesLocalSettlementWhileHubAwayFlushesAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	t1 := time.Unix(1_700_000_000, 123_000_000).UTC()
+	clock := t1
+	times := newCardTimes(dir, func() time.Time { return clock })
+
+	ix := proto.Interaction{
+		ID:        "ix-away",
+		SessionID: "s1",
+		Kind:      proto.IxPermission,
+		ToolName:  "shell",
+		ToolInput: json.RawMessage(`{"command":"make"}`),
+		Resumable: true,
+		ExpiresAt: time.Now().Add(time.Hour),
+	}
+
+	// 1. First ask reaches hub and is cut off.
+	hub1End, link1End := net.Pipe()
+	hub1, link1 := rpc.New("h1", hub1End), rpc.New("l1", link1End)
+	hub1.OnRequest = func(context.Context, string, json.RawMessage) (any, error) {
+		_ = hub1End.Close()
+		return nil, context.Canceled
+	}
+	var wg1 sync.WaitGroup
+	wg1.Go(func() { _ = hub1.Serve(context.Background(), hub1End) })
+	wg1.Go(func() { _ = link1.Serve(context.Background(), link1End) })
+	ctx, done := times.Ask(context.Background(), link1, "example", &ix, t1, nil)
+	_, _, _ = (&hooks.Authorizer{}).Authorize(ctx, link1, ix, "")
+	done()
+	_ = hub1End.Close()
+	_ = link1End.Close()
+	wg1.Wait()
+
+	var kept map[string]time.Time
+	rawCards, err := os.ReadFile(filepath.Join(dir, "run", "runtime-cards.json"))
+	if err != nil || json.Unmarshal(rawCards, &kept) != nil || len(kept) != 1 {
+		t.Fatalf("after cut-off ask, runtime-cards.json = %q (%v), want 1 kept card", rawCards, err)
+	}
+
+	// 2. Retry settles locally while the hub is away (peer == nil) and also when a hub peer fails mid-write.
+	clock = t1.Add(time.Minute)
+	retry := ix
+	_, finish := times.Ask(context.Background(), nil, "example", &retry, clock, nil)
+	finish()
+
+	kept = nil
+	rawCards, err = os.ReadFile(filepath.Join(dir, "run", "runtime-cards.json"))
+	if err != nil || json.Unmarshal(rawCards, &kept) != nil || len(kept) != 0 {
+		t.Fatalf("runtime-cards.json = %q (%v), want empty map", rawCards, err)
+	}
+	var pending map[string]time.Time
+	rawCancels, err := os.ReadFile(filepath.Join(dir, "run", "runtime-card-cancels.json"))
+	if err != nil || json.Unmarshal(rawCancels, &pending) != nil || len(pending) != 1 {
+		t.Fatalf("runtime-card-cancels.json = %q (%v), want 1 pending cancel", rawCancels, err)
+	}
+
+	// Also verify a second card settled locally against an already-closed hub peer queues its cancel durably.
+	t2 := t1.Add(30 * time.Second)
+	ix2 := proto.Interaction{
+		ID:        "ix-closed-peer",
+		SessionID: "s1",
+		Kind:      proto.IxPermission,
+		ToolName:  "shell",
+		ToolInput: json.RawMessage(`{"command":"make deploy"}`),
+		Resumable: true,
+	}
+	times.first.remember(cardKey("example", ix2), t2)
+	closedA, closedB := net.Pipe()
+	closedPeer := rpc.New("closed", closedB)
+	closedPeer.Close(rpc.ErrClosed)
+	_ = closedA.Close()
+	_ = closedB.Close()
+	retry2 := ix2
+	_, finish2 := times.Ask(context.Background(), closedPeer, "example", &retry2, clock, nil)
+	finish2()
+
+	// 3. Node restarts over the same dataDir; a Flush on a closed peer preserves both entries.
+	clock = t1.Add(2 * time.Minute)
+	reloaded := newCardTimes(dir, func() time.Time { return clock })
+	reloaded.Flush(closedPeer)
+	pending = nil
+	rawCancels, err = os.ReadFile(filepath.Join(dir, "run", "runtime-card-cancels.json"))
+	if err != nil || json.Unmarshal(rawCancels, &pending) != nil || len(pending) != 2 {
+		t.Fatalf("after failed flush, runtime-card-cancels.json = %q (%v), want 2 pending cancels", rawCancels, err)
+	}
+
+	// 4. Returning hub connects; SetPeer + Flush delivers both interaction.cancel notices in creation order and clears disk.
+	type cancelNotice struct {
+		ID        string    `json:"id"`
+		CreatedAt time.Time `json:"created_at"`
+	}
+	hub2End, link2End := net.Pipe()
+	hub2, link2 := rpc.New("h2", hub2End), rpc.New("l2", link2End)
+	var mu sync.Mutex
+	var got []cancelNotice
+	hub2.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil }
+	hub2.OnEvent = func(event string, params json.RawMessage) {
+		if event != "interaction.cancel" {
+			return
+		}
+		var n cancelNotice
+		if json.Unmarshal(params, &n) == nil {
+			mu.Lock()
+			got = append(got, n)
+			mu.Unlock()
+		}
+	}
+	var wg2 sync.WaitGroup
+	wg2.Go(func() { _ = hub2.Serve(context.Background(), hub2End) })
+	wg2.Go(func() { _ = link2.Serve(context.Background(), link2End) })
+	defer func() { _ = hub2End.Close(); _ = link2End.Close(); wg2.Wait() }()
+
+	reloaded.SetPeer(link2)
+	reloaded.Flush(link2)
+	_ = link2.Call(context.Background(), "ping", nil, nil)
+
+	mu.Lock()
+	notices := append([]cancelNotice(nil), got...)
+	mu.Unlock()
+	if len(notices) != 2 ||
+		notices[0].ID != "ix-away" || !notices[0].CreatedAt.Equal(t1) ||
+		notices[1].ID != "ix-closed-peer" || !notices[1].CreatedAt.Equal(t2) {
+		t.Fatalf("flushed notices = %+v, want [{ID:ix-away CreatedAt:%s} {ID:ix-closed-peer CreatedAt:%s}]", notices, t1, t2)
+	}
+	pending = nil
+	rawCancels, err = os.ReadFile(filepath.Join(dir, "run", "runtime-card-cancels.json"))
+	if err != nil || json.Unmarshal(rawCancels, &pending) != nil || len(pending) != 0 {
+		t.Fatalf("after flush, runtime-card-cancels.json = %q (%v), want empty map", rawCancels, err)
+	}
+}
+
+func TestCardTimesFirstAskLocalSettlementSendsNoCancel(t *testing.T) {
+	dir := t.TempDir()
+	times := NewCardTimes(dir)
+
+	hubEnd, linkEnd := net.Pipe()
+	hub, link := rpc.New("h", hubEnd), rpc.New("l", linkEnd)
+	var mu sync.Mutex
+	cancels := 0
+	hub.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil }
+	hub.OnEvent = func(event string, _ json.RawMessage) {
+		if event == "interaction.cancel" {
+			mu.Lock()
+			cancels++
+			mu.Unlock()
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { _ = hub.Serve(context.Background(), hubEnd) })
+	wg.Go(func() { _ = link.Serve(context.Background(), linkEnd) })
+	defer func() { _ = hubEnd.Close(); _ = linkEnd.Close(); wg.Wait() }()
+
+	ix := proto.Interaction{
+		ID:        "ix-first-local",
+		SessionID: "s1",
+		Kind:      proto.IxPermission,
+		ToolName:  "shell",
+		ToolInput: json.RawMessage(`{"command":"make"}`),
+		Resumable: true,
+	}
+	_, finish := times.Ask(context.Background(), link, "example", &ix, time.Now().UTC(), nil)
+	finish()
+	_ = link.Call(context.Background(), "ping", nil, nil)
+
+	mu.Lock()
+	got := cancels
+	mu.Unlock()
+	if got != 0 {
+		t.Fatalf("first-ask local settlement sent %d interaction.cancel notices, want 0", got)
+	}
+	for _, name := range []string{"runtime-cards.json", "runtime-card-cancels.json"} {
+		if _, err := os.Stat(filepath.Join(dir, "run", name)); !os.IsNotExist(err) {
+			t.Fatalf("first-ask local settlement created %s: %v", name, err)
+		}
+	}
+}
+
+func TestCardTimesDamagedCancelsFileAndExpiry(t *testing.T) {
+	dir := t.TempDir()
+	cancelPath := filepath.Join(dir, "run", "runtime-card-cancels.json")
+	if err := os.MkdirAll(filepath.Dir(cancelPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cancelPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t1 := time.Unix(1_700_000_000, 0).UTC()
+	clock := t1
+	times := newCardTimes(dir, func() time.Time { return clock })
+
+	// Queue an entry while hub is away, then advance past cardTimeKeep: Flush drops it without sending.
+	times.withdraw(nil, "ix-old", t1)
+	clock = t1.Add(cardTimeKeep)
+
+	hubEnd, linkEnd := net.Pipe()
+	hub, link := rpc.New("h", hubEnd), rpc.New("l", linkEnd)
+	var mu sync.Mutex
+	cancels := 0
+	hub.OnRequest = func(context.Context, string, json.RawMessage) (any, error) { return map[string]any{}, nil }
+	hub.OnEvent = func(event string, _ json.RawMessage) {
+		if event == "interaction.cancel" {
+			mu.Lock()
+			cancels++
+			mu.Unlock()
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { _ = hub.Serve(context.Background(), hubEnd) })
+	wg.Go(func() { _ = link.Serve(context.Background(), linkEnd) })
+	defer func() { _ = hubEnd.Close(); _ = linkEnd.Close(); wg.Wait() }()
+
+	times.Flush(link)
+	_ = link.Call(context.Background(), "ping", nil, nil)
+
+	mu.Lock()
+	got := cancels
+	mu.Unlock()
+	if got != 0 {
+		t.Fatalf("expired pending cancel sent %d notices, want 0", got)
+	}
+	var kept map[string]time.Time
+	raw, err := os.ReadFile(cancelPath)
+	if err != nil || json.Unmarshal(raw, &kept) != nil || len(kept) != 0 {
+		t.Fatalf("after expiry compaction, runtime-card-cancels.json = %q (%v), want empty map", raw, err)
 	}
 }

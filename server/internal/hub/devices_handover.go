@@ -399,7 +399,7 @@ func (h *Hub) addMachineLive(mc MachineConfig) {
 // is not running (tests) does not read it again.
 func (h *Hub) removeMachineLive(id string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	_ = h.sharing().RetireShareMachine(ctx, id)
+	_ = h.retireShareMachine(ctx, id)
 	cancel()
 	d := &h.devices
 	d.mu.Lock()

@@ -73,8 +73,11 @@ type occurrence struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-func Withdraw(peer *rpc.Peer, ix proto.Interaction) {
-	_ = peer.Notify("interaction.cancel", occurrence{ix.ID, ix.CreatedAt})
+func Withdraw(peer *rpc.Peer, ix proto.Interaction) error {
+	if peer == nil {
+		return rpc.ErrClosed
+	}
+	return peer.Notify("interaction.cancel", occurrence{ix.ID, ix.CreatedAt})
 }
 
 // waiting is a card whose ask can go on under the next hub connection or the next node (resident.CardTimes). up is
