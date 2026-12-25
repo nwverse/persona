@@ -360,19 +360,35 @@ func (k *Keeper) Sweep(ctx context.Context) {
 // underWay are the phases in which a copy still has an end to come to.
 var underWay = []wire.CodeHandoffPhase{wire.CodeHandoffActive, wire.CodeHandoffFrozen}
 
-// NextEnd ticks when the next open copy's time is over, so that its session is stopped then and not at the next look
-// around. It is nil when none is open.
-func (k *Keeper) NextEnd() <-chan time.Time {
-	var next time.Duration
+// Watch closes copies when their time is over and finishes what was left, until ctx ends. A copy whose time ran out
+// while another was closed is next at once; one that could not be closed waits for the minute.
+func (k *Keeper) Watch(ctx context.Context) {
+	minute := time.NewTicker(time.Minute)
+	defer minute.Stop()
+	for looked := k.now(); ; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-k.nextEnd(looked):
+		case <-minute.C:
+		}
+		looked = k.now()
+		k.Sweep(ctx)
+	}
+}
+
+// nextEnd ticks when the first copy that ends after since is over, nil when there is none.
+func (k *Keeper) nextEnd(since time.Time) <-chan time.Time {
+	var next time.Time
 	for _, r := range k.records(sideWork) {
-		if left := r.Grant.ExpiresAt.Sub(k.now()); slices.Contains(underWay, r.Phase) && r.Reason == "" && left > 0 && (next == 0 || left < next) {
-			next = left
+		if end := r.Grant.ExpiresAt; slices.Contains(underWay, r.Phase) && r.Reason == "" && end.After(since) && (next.IsZero() || end.Before(next)) {
+			next = end
 		}
 	}
-	if next == 0 {
+	if next.IsZero() {
 		return nil
 	}
-	return time.After(next)
+	return time.After(next.Sub(k.now()))
 }
 
 func (k *Keeper) sweepOne(ctx context.Context, r *record) error {

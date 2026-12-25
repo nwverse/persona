@@ -759,6 +759,9 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		if w := c.Work; w != nil && w.Phase == proto.WorkBlocked && w.On == proto.WaitTransient && !w.WakeAt.IsZero() {
 			return settleLater // "Continue" goes by itself (agents_work.go): the receipt waits for how that ends
 		}
+		if !c.Assistant && s.workTurn1FailoverPending(ctx, t, c) {
+			return settleLater // Turn-1 zero-progress 503/529 auto-failover is pending or in flight
+		}
 		if now := time.Now(); limitTakenUp(c, now) {
 			// A usage limit stopped it until the reset, and its CLI or the manager goes on then (limitwait): the
 			// receipt waits for how that ends. Looked at again once the wait is over, so a turn that did not go on after
@@ -1171,7 +1174,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		s.tasks.turns.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, t, last.MachineID, last.SessionID, text) }) // verified, by the supervising assistant or the user (acceptance.go)
 	}
 	s.taskReport(t, reportDone, name, [2]string{last.MachineID, last.SessionID}, text, nil)
-	s.autoFinishTask(t, since, worked) // the work may be finished: then the todo is done (done.go)
+	s.autoFinishTaskMode(ctx, t, since, worked, true, nil) // the work may be finished: then the todo is done (done.go)
 	return settleTaken
 }
 

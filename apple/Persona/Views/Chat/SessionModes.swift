@@ -869,7 +869,6 @@ struct SessionModesMenu: View, Equatable {
         s.activityOriginal = nil
         s.contextTokens = nil
         s.contextWindow = nil
-        s.promptCache = nil
         s.checklist = nil
         s.work = nil
         s.compaction = nil

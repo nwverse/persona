@@ -257,8 +257,13 @@ only the prompt and the answer travel.
   CLI, `~/.zshrc` / `PATH` launcher, built-in Antigravity companion launcher, or a managed launcher that does not speak
   Messages — on that computer and in its scope. A managed launcher that speaks Messages keeps being called over HTTP with
   its own address and key, as before; direct API connections are unchanged. Other CLIs/runtimes without a verified
-  zero-tool contract (such as `omp` or external runtimes) are not offered. A launcher deleted since it was picked fails
-  with "can't call this provider", never a run.
+  zero-tool contract (such as `omp` or external runtimes) are not offered, except the verified dynamic drivers below. A
+  launcher deleted since it was picked fails with "can't call this provider", never a run.
+- **A verified dynamic driver**: a connected runtime may advertise the driver SPI with both `uses.model_invocation` and
+  `behaviors.model_run`. The node admits it only while a dynamic `ModelInvoker` is registered at the same adapter key,
+  marks its launcher `model_run: true`, and sends the run over `driver.invoke`; a non-empty effort must be in that
+  descriptor's effort vocabulary. The manager additionally requires the descriptor facts and rejects remote-agent
+  launchers. Disconnecting the runtime revokes both registry entries, so later requests fail closed.
 - **An external Antigravity companion on the node's own sign-in** (#28936): the node yields to an external `agy`
   companion (`docs/integrations/runtimes.md`, "Antigravity CLI"), and its `agy` launcher is then offered here too when the
   node verified, as the companion said hello, that the run would be the same account: the companion's own process
@@ -1079,7 +1084,9 @@ model is chosen and scanned by a name for people; the name a gateway or runtime 
   (`Item.model`); a click or tap shows the name exactly as reported, with a copy button. On the web a reply with a
   cost card names it there instead, with the id and its copy button (#28697). When that model is not the one
   picked for the reply (`Same` is false: a fallback, a gateway re-route, a swap) the reply says so plainly in the
-  warning colour, "Answered by X (you picked Y)". Which model was picked for a reply is known after a switch (its
+  warning colour, "Answered by X (you picked Y)". A dedicated supervision request travels with its input source and
+  is projected as `turn_model` on that turn's assistant items. It takes precedence for that reply alone. Without it,
+  the pick is known after a switch (its
   notice) and, for the replies since the model last changed, from `requested_model` (never `model_pick`, the next
   message's); before a change nothing explains, nothing is compared. `Same` compares what the two name, never their
   text: in any case and with any separators, by id or by the name an id reads as ("seed Lite" and `seed-lite`, "Opus

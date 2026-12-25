@@ -286,3 +286,39 @@ func TestTaskDecidedTakesTheOwnersOwnWords(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskDecidedPreservesExecutionCard(t *testing.T) {
+	for _, told := range []bool{false, true} {
+		s, f, todo := newSupervisedService(t)
+		waitsForReview(t, s, f, todo.ID, "Choose the next step.")
+		review := rolloutDecision()
+		review["reason"], review["recommend"] = "Apply the fix?", "Keep read-only"
+		review["options"] = []map[string]any{
+			{"label": "Keep read-only", "leads_to": "Inspect only"},
+			{"label": "Execute fix", "leads_to": "Apply the fix", "grants_execute": true},
+		}
+		reviewTask(t, s, todo.ID, review)
+		sent := len(sentToAgent(f))
+		msg := ownerItem("m-execute", "Execute fix")
+		msg.TS = time.Now().UTC()
+		f.setItems(msg)
+		for _, label := range []string{"Execute fix", ""} {
+			args := map[string]any{"todo_id": todo.ID, "option": label, "said": "Execute fix", "told_agent": told}
+			if label == "" {
+				args["quote"] = msg.ID
+			}
+			if got, failed := tool(t, s, "task_decided", args); !failed || !strings.Contains(got, "owner") || !strings.Contains(got, "Start") {
+				t.Fatalf("told=%v label=%q: %s", told, label, got)
+			}
+			if taken, err := s.decisionTold(t.Context(), todo.ID, label, "server", "conv1", "Execute fix"); taken || err == nil || !strings.Contains(err.Error(), "Start") {
+				t.Fatalf("decisionTold(%q): taken=%v err=%v", label, taken, err)
+			}
+		}
+		if listedAsk(t, s, todo.ID) == nil || todoNow(s, todo.ID).Supervision.State != reviewNeedsUser || len(sentToAgent(f)) != sent {
+			t.Fatal("refused answer changed the card or reached the agent")
+		}
+		if got, failed := tool(t, s, "task_decided", map[string]any{"todo_id": todo.ID, "option": "Keep read-only", "said": "Inspect only", "told_agent": told}); failed || listedAsk(t, s, todo.ID) != nil {
+			t.Fatalf("decline told=%v: %s", told, got)
+		}
+	}
+}

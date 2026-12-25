@@ -596,10 +596,7 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 	cfg := c.discoveredOptIn(ctx)
 	hidden := c.HiddenLaunchers(ctx)
 	refs := c.discoveredActiveReferences(ctx)
-	managed := map[string]bool{}
-	for _, m := range c.StoredLaunchers(ctx) {
-		managed[m.Name] = true
-	}
+	managed := c.storedOn(ctx)
 
 	_, devByID, seenMap, machineIDs := c.discoveredInventory(ctx)
 
@@ -620,7 +617,7 @@ func (c *Component) DiscoveredToolsView(ctx context.Context, machineFilter strin
 		}
 		dedupe := map[string]bool{}
 		for _, l := range seenMap[mid] {
-			if l.Name == "" || managed[l.Name] || isExternalAdapterLauncher(l) {
+			if l.Name == "" || managed(mid, l.Name) || isExternalAdapterLauncher(l) {
 				continue
 			}
 			if classifyDiscoveredEntry(l) == entryClassCore {

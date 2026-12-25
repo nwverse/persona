@@ -552,9 +552,9 @@ func TestCCPluginWaitsForARestartedNodesPlugin(t *testing.T) {
 				return present
 			}
 			t.Cleanup(func() { ccPluginRejoinWait, ccPluginInstalledFor = oldWait, oldInstalled })
-			n.bootAt = time.Now()
+			n.boot.node = time.Now()
 			if !c.fresh {
-				n.bootAt = time.Now().Add(-time.Hour)
+				n.boot.node = time.Now().Add(-time.Hour)
 			}
 			p := bgTranscript(t, home, home, sidA, "plan")
 			inbox := newFakeInbox(t, p)

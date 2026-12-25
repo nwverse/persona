@@ -885,7 +885,11 @@ type RunResolution struct {
 	MinorityObjections []string         `json:"minority_objections,omitempty"`
 	LinkedTodoIds      []wireids.TodoID `json:"linked_todo_ids,omitempty"`
 	DecisionCardRef    string           `json:"decision_card_ref,omitempty"`
-	CreatedAt          time.Time        `json:"created_at"`
+	// Todos the chair suggests linking. A suggestion only: the owner confirms it into linked_todo_ids.
+	ProposedTodoIds []wireids.TodoID `json:"proposed_todo_ids,omitempty"`
+	// Decision card the chair suggests linking. A suggestion only: the owner confirms it into decision_card_ref.
+	ProposedCardRef string    `json:"proposed_card_ref,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
 }
 
 // GroupRun: bounded collaboration execution state machine inside a Group.

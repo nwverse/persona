@@ -607,6 +607,9 @@ func (f *BgFlow) SessionsIn(procs []BgProc, rows []proto.Session, seen map[strin
 				s.AttentionReason = f.h.DialogOn(id, pane)
 			}
 		}
+		if source == proto.SourceClaudeTerminal && s.Capabilities != nil && f.h.CanStopOutsideClaude(c) {
+			s.Capabilities.Close = proto.Bool(true)
+		}
 		if endAsk != "" && s.AttentionReason == "" {
 			s.AttentionReason = endAsk
 		}

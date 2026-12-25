@@ -357,7 +357,7 @@ func TestDecisionWithoutRecommendationIsNotPushedForOK(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
 	legacyDecision(t, s, todo.ID, "先灰度还是直接全量")
-	if s.pushDecision(context.Background(), todo.ID) {
+	if sent, _ := s.pushDecisionErr(context.Background(), todo.ID); sent {
 		t.Fatal("a decision that recommends nothing was pushed")
 	}
 	if pushes := decidePushes(t, f); len(pushes) != 0 {
@@ -434,17 +434,27 @@ func TestDecisionWithTheBotIsCardedAndPushedOnce(t *testing.T) {
 	}
 }
 
-// A task from a muted conversation gets no decision push (its ask is still on the to-do).
+// A task from a muted conversation gets no decision push (its ask is still on the to-do), and none when its supervisor
+// let the decision lie and it is the owner's again; it is pushed once the conversation is no longer muted.
 func TestDecisionOfAMutedConversationIsNotPushed(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	setMutes(s, Pins{Sessions: []string{"server/" + todo.Origin}})
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%", "deadline": "96h", "reversible": true})
+	raised := askOf(s, todo.ID).AskedAt
+	for h := range 50 {
+		s.sweepDecisionDeadlines(raised.Add(time.Duration(h) * time.Hour))
+	}
 	if pushes := decidePushes(t, f); len(pushes) != 0 {
 		t.Fatalf("decide pushes for a muted conversation: %v", pushes)
 	}
-	if listedAsk(t, s, todo.ID) == nil {
+	if listedAsk(t, s, todo.ID) == nil || askOf(s, todo.ID).RaisedAt.IsZero() {
 		t.Fatal("no ask on the to-do")
+	}
+	setMutes(s, Pins{})
+	s.sweepDecisionDeadlines(raised.Add(50 * time.Hour))
+	if n := len(decidePushes(t, f)); n != 1 {
+		t.Fatalf("%d pushes after the mute, want 1", n)
 	}
 }
 

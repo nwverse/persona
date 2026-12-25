@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -66,27 +67,8 @@ func (n *Node) nameAgyAliases(list []proto.Session, panes map[string]string) {
 				continue // the conversation is not listed
 			}
 		}
-		var names []string
-		if !ownListed {
-			names = append(names, own)
-		}
-		for _, id := range before {
-			if _, ok := listed[id]; !ok && len(names) < agyAliasesMost {
-				names = append(names, id)
-			}
-		}
-		if len(names) == 0 {
-			continue
-		}
 		s := &list[row]
-		have := s.Aliases()
-		all := slices.Clip(have) // shared with the row's other copies: appended to, never written
-		for _, id := range names {
-			if !slices.Contains(have, id) {
-				all = append(all, id)
-			}
-		}
-		s.SetAliases(all)
+		s.SetAliases(panebind.ConversationAliases(s.Aliases(), own, before, listed, agyAliasesMost))
 	}
 }
 

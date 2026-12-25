@@ -478,7 +478,7 @@ func (n *Node) launcherClaudeDir(ctx context.Context, launcher string) (string, 
 		in.SessionScopeDir, in.SessionScopeOK = n.sessionScope.claude, true
 	}
 	if l, managed := n.managedLauncher(launcher); managed {
-		in.Managed = true
+		in.Managed, in.Local = true, l.Local
 		if d, set := providerEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"]; set {
 			in.ManagedConfigDir, in.ManagedConfigSet = d, true
 		}
@@ -503,7 +503,7 @@ func (n *Node) switchModel(launcher, cwd, dir string, dirKnown bool) (string, bo
 				return "", true
 			}
 		}
-		return "", false
+		return "", modelswitch.LocalNamesModel(l)
 	}
 	if !dirKnown {
 		dir = n.defaultClaudeDir()

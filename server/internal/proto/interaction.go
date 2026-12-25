@@ -407,6 +407,10 @@ type Interaction struct {
 	// ReadPathsVerified is set only by the executing node when every path a Bash
 	// inspection names stays in its workspace once links resolve. Older nodes leave it false.
 	ReadPathsVerified bool `json:"read_paths_verified,omitempty"`
+	// ExternalReadVerified is the executing node's proof that a native read-only dispatch
+	// contains a configured external command and every segment is read-only on this exact input.
+	// Older nodes and untrusted runtime-originated cards leave it false.
+	ExternalReadVerified bool `json:"external_read_verified,omitempty"`
 	// ReadOnlyCommand is the manager's proof that the shell command a permission card asks to run only reads
 	// (shellread): clients title it as an inspection and allow it in one step. Only the manager sets it, on a node's
 	// or Codex's permission card; values from nodes, runtimes and extensions are discarded.
@@ -416,6 +420,9 @@ type Interaction struct {
 	ReadPathsUnconfirmed bool `json:"read_paths_unconfirmed,omitempty"`
 	// PlanThen is the permission mode recorded at a plan-mode start to use after approval; empty on legacy cards.
 	PlanThen string `json:"plan_then,omitempty"`
+	// PlanSelfEntered is set by the executing node when an ExitPlanMode card came from an agent-initiated
+	// EnterPlanMode transition rather than an owner or launch plan-mode selection.
+	PlanSelfEntered bool `json:"plan_self_entered,omitempty"`
 	// EditableText is the outgoing body text an eligible Lark send/reply approval card (Claude Code Bash PreToolUse,
 	// a local assistant_environment runtime command gate, or the node's MCP command-gate tool) may let the user edit
 	// before allowing. Only those command gates set it; untrusted runtimes and other cards cannot declare it.

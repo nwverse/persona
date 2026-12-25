@@ -5,7 +5,7 @@ import { formatDate, t } from "../i18n";
 import { acceptanceStands, decisionDismissed, linkedParkInteraction, linkedParkOwnerAsk, parkInteractionID, reviewState, type Supervision } from "./supervision";
 import type { LineageStep, TaskBrief } from "./brief";
 import type { TodoPrimaryWait, TodoWait } from "./todo-wait-wire";
-import { TODO_LIST_SECTIONS, TODO_PHASES, TODO_REASONS, type TodoSummary } from "./todo-view-wire";
+import { TODO_LIST_SECTIONS, TODO_PHASES, TODO_REASONS, type TodoCloseGuard, type TodoSummary } from "./todo-view-wire";
 import type {
   RepoGate as TodoRepoGate,
   TodoActiveBlocker,
@@ -17,8 +17,8 @@ import type {
 import { ApiError, enc } from "./api";
 import { parseAPIError, retryable, unrecoverableError } from "./api-errors";
 import { activityOf, stateOf } from "./format";
-import { foldedState } from "./child-sessions";
-import { foldRows, homeKey } from "./folded-rows";
+import { foldedState, homeSessionKey, sessionKey } from "./child-sessions";
+import { foldRows } from "./folded-rows";
 import { todoSessionOrder, splitAgentSessions, type AgentGroup, type AgentMutes } from "./agent-groups";
 import { supervisorHeld } from "./supervisor-held";
 import type { AgentState, Interaction, Machine, Question, Session } from "./types";
@@ -317,6 +317,10 @@ export interface Todo {
   /** The hub's view of the row (#10226, docs/assistant/todo-status-sop.md "The hub's view"): read only behind
    *  Developing Persona's switches for now (features/tasks/todo-view-gates.ts). Unset from managers without `todo_view`. */
   view?: TodoSummary;
+  /** Server close blocker carried on Core Task summaries and details (schema/wire/task-core.schema.json). */
+  close_guard?: TodoCloseGuard;
+  /** Whether this list row came from a server/hub that authoritatively projects `close_guard`. Never on the wire. */
+  close_guard_known?: boolean;
   /** Server-computed weakest-link Target Repo delivery gate summary, populated only when todos_v2 === true (#15699). */
   repo_gate?: TodoRepoGate;
   /** Active persistent blocker edges blocking this to-do, populated only when todos_v2 === true (#16135, #16138). */
@@ -789,8 +793,8 @@ function runCardIndex(interactions: readonly Interaction[]): Map<string, Interac
   };
   for (const ix of interactions) {
     if (ix.mirror_of) continue;
-    const origin = `${ix.machine_id}/${ix.session_id}`;
-    const home = homeKey(ix);
+    const origin = sessionKey(ix.machine_id, ix.session_id);
+    const home = homeSessionKey(ix);
     add(origin, ix);
     if (home !== origin) add(home, ix);
   }
@@ -802,7 +806,7 @@ export function withInteractionLookup(base: SessionLookup, interactions: readonl
   const lookup: SessionLookup = (mid: string, sid: string) => base(mid, sid);
   // Resolve an explicit park by ID. Share the run index across lookups of the same pending list.
   lookup.interaction = (id) => interactions.find((ix) => ix.id === id);
-  lookup.pendingCards = (mid, sid) => runCardIndex(interactions).get(`${mid}/${sid}`);
+  lookup.pendingCards = (mid, sid) => runCardIndex(interactions).get(sessionKey(mid, sid));
   return lookup;
 }
 
@@ -810,8 +814,8 @@ export function makeSessionLookup(sessions: Session[] | Record<string, Session[]
   let base: SessionLookup;
   if (Array.isArray(sessions)) {
     const map = new Map<string, Session>();
-    for (const s of sessions) map.set(`${s.machine_id}/${s.session_id}`, s);
-    base = (mid, sid) => map.get(`${mid}/${sid}`);
+    for (const s of sessions) map.set(sessionKey(s.machine_id, s.session_id), s);
+    base = (mid, sid) => map.get(sessionKey(mid, sid));
   } else {
     base = (mid, sid) => (sessions[mid] ?? []).find((s) => s.session_id === sid);
   }
@@ -1175,7 +1179,7 @@ export function buildTodoAgentGroups(
   // map each todo to its live sessions
   const liveByKey = new Map<string, Session>();
   for (const s of live) {
-    liveByKey.set(`${s.machine_id}/${s.session_id}`, s);
+    liveByKey.set(sessionKey(s.machine_id, s.session_id), s);
   }
 
   // Each agent sits under one todo: the session's own open todo first (pushed with the session, so newer than a
@@ -1186,7 +1190,7 @@ export function buildTodoAgentGroups(
   for (const [key, s] of liveByKey) {
     const own = s.todo?.id;
     const home = own && openIds.has(own) ? own
-      : openTodos.find((t) => (t.agents ?? []).some((a) => !a.released_at && `${a.machine_id}/${a.session_id}` === key))?.id;
+      : openTodos.find((t) => (t.agents ?? []).some((a) => !a.released_at && sessionKey(a.machine_id, a.session_id) === key))?.id;
     if (home) homeOf.set(key, home);
   }
   const assignedSessionKeys = new Set(homeOf.keys());
@@ -1195,7 +1199,7 @@ export function buildTodoAgentGroups(
 
   for (const todo of openTodos) {
     // in the todo's agents order, then the sessions on it by their own todo only
-    const listed = (todo.agents ?? []).filter((a) => !a.released_at).map((a) => `${a.machine_id}/${a.session_id}`);
+    const listed = (todo.agents ?? []).filter((a) => !a.released_at).map((a) => sessionKey(a.machine_id, a.session_id));
     const keys = [...new Set([...listed, ...liveByKey.keys()])].filter((key) => homeOf.get(key) === todo.id);
     const todoSessions = keys.map((key) => liveByKey.get(key)!);
 
@@ -1215,7 +1219,7 @@ export function buildTodoAgentGroups(
   }
 
   // agents on no todo go last in one "Unassigned" segment, folded by default; opened by hand in a terminal or not (#6591)
-  const unassigned = live.filter((s) => !assignedSessionKeys.has(`${s.machine_id}/${s.session_id}`));
+  const unassigned = live.filter((s) => !assignedSessionKeys.has(sessionKey(s.machine_id, s.session_id)));
   if (unassigned.length > 0) {
     unassigned.sort(byRank);
     groups.push({
@@ -1466,14 +1470,14 @@ export function dockAgents(sessions: Session[], todos: Todo[], conversation: str
   for (const t of todos) {
     // a Core summary row carries no origin: it is a task all the same, and its Agents fold under its row
     if (!t.origin && t.phase === undefined) manual.add(t.id);
-    else if (!t.done_at) for (const a of t.agents ?? []) if (!a.released_at) taskAgents.add(`${a.machine_id}/${a.session_id}`);
+    else if (!t.done_at) for (const a of t.agents ?? []) if (!a.released_at) taskAgents.add(sessionKey(a.machine_id, a.session_id));
   }
   const out: DockAgent[] = [];
   for (const s of sessions) {
     if (s.assistant) continue;
     const state = activityOf(s);
     if (state !== "needs_you" && state !== "working") continue;
-    if (taskAgents.has(`${s.machine_id}/${s.session_id}`)) continue;
+    if (taskAgents.has(sessionKey(s.machine_id, s.session_id))) continue;
     if (s.todo && !manual.has(s.todo.id)) continue;
     out.push({ session: s, state });
   }
@@ -1481,7 +1485,7 @@ export function dockAgents(sessions: Session[], todos: Todo[], conversation: str
     (a, b) =>
       (a.state === "needs_you" ? 0 : 1) - (b.state === "needs_you" ? 0 : 1) ||
       byTime(b.session.state_since, a.session.state_since) ||
-      `${a.session.machine_id}/${a.session.session_id}`.localeCompare(`${b.session.machine_id}/${b.session.session_id}`),
+      sessionKey(a.session.machine_id, a.session.session_id).localeCompare(sessionKey(b.session.machine_id, b.session.session_id)),
   );
 }
 

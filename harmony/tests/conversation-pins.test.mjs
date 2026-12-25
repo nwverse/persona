@@ -633,4 +633,6 @@ test('conversation_pins_orthogonal decouples directions from pins, strips capabi
   assert.match(readEts('components/SidebarConversationGroups.ets'), /orthogonalSidebarChats/);
   assert.match(readEts('components/SidebarConversationGroups.ets'), /isDirectionRow/);
   assert.match(readEts('components/RemovalActions.ets'), /conversationPinsOrthogonal/);
+  assert.match(readEts('components/RemovalActions.ets'), /matchesConversationPin\(effectiveConversationPins\(cfg\)/);
+  assert.match(readEts('components/RemovalActions.ets'), /isPinned,/);
 });

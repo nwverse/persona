@@ -1489,7 +1489,7 @@ func TestAReturnUnderWayEndsWithItsTime(t *testing.T) {
 	_, done, _ := r.admit("session.start", map[string]any{"cwd": tree})
 	done("s1", false)
 	must[*wire.CodeHandoffPackage](t)(r.collect())
-	if r.work.Ended("s1") || r.work.NextEnd() == nil {
+	if r.work.Ended("s1") || r.work.nextEnd(r.clock) == nil {
 		t.Error("a return under way counts as ended, or its end is not waited for")
 	}
 	r.clock = r.grant.ExpiresAt
@@ -1521,19 +1521,36 @@ func TestAnIDThatComesAgainElsewhereIsAnother(t *testing.T) {
 
 func TestTheEndIsNotWaitedOutByTheMinute(t *testing.T) {
 	r := newRig(t, sample())
-	if r.work.NextEnd() != nil {
+	if r.work.nextEnd(r.clock) != nil {
 		t.Error("an end with no copy")
 	}
-	r.send("app")
-	r.clock = r.grant.ExpiresAt.Add(-20 * time.Millisecond)
-	select {
-	case <-r.work.NextEnd():
-	case <-time.After(5 * time.Second):
-		t.Error("the end of the copy did not come")
+	tree, _ := r.send("app")
+	r.workDeps.live["s1"] = tree
+	r.work.now = time.Now
+	rec := must[*record](t)(r.work.load(sideWork, testID))
+	rec.Grant.ExpiresAt = time.Now().Add(100 * time.Millisecond)
+	if err := r.work.save(rec); err != nil {
+		t.Fatal(err)
 	}
-	r.clock = r.grant.ExpiresAt
-	r.work.Sweep(t.Context())
-	if r.work.NextEnd() != nil {
-		t.Error("a closed copy still has an end")
+	if r.work.nextEnd(rec.Grant.ExpiresAt) != nil {
+		t.Error("an end already looked at comes again")
+	}
+	if r.work.nextEnd(rec.Grant.ExpiresAt.Add(-time.Hour)) == nil {
+		t.Error("an end that passed during another look is lost")
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 20*time.Second)
+	defer stop()
+	done := make(chan struct{})
+	go func() { defer close(done); r.work.Watch(ctx) }()
+	for ctx.Err() == nil && must[*record](t)(r.work.load(sideWork, testID)).Phase != wire.CodeHandoffSealed {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if ctx.Err() != nil {
+		t.Error("the copy was not closed when its time was over")
+	}
+	stop()
+	<-done
+	if !slices.Equal(r.workDeps.stopped, []string{"s1"}) {
+		t.Errorf("stopped %v", r.workDeps.stopped)
 	}
 }

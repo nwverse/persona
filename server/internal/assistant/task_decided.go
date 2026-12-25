@@ -30,6 +30,19 @@ func relayedDecisionRef(ctx context.Context) SessionRef {
 // without sending it again (decisionTold). A recurring check's decision goes to the task's supervisor either way
 // (checkDecided), and the tool's reply says so. Option "" is the owner's own words, with a verified quote (#33302).
 
+func manualDecisionError(a *acceptAsk, label string) error {
+	if findingDropCard(a.Reason, a.Options) {
+		return errFindingDropOwnerRequired
+	}
+	// Free text cannot distinguish a decline from an attempt to grant execution.
+	for _, option := range a.Options {
+		if option.GrantsExecute && (label == "" || label == option.Label) {
+			return i18n.ErrEnglish("assistant-reports.execution_owner_required")
+		}
+	}
+	return nil
+}
+
 // toolTaskDecided is task_decided: the main conversation, or task todo_id's supervisor, records the option the owner
 // chose of its waiting decision, or their own words, in conversation self on machine.
 func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
@@ -82,8 +95,10 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	if t.DoneAt == nil && t.Supervision.state(t) == reviewUserCheck || ok && t.DoneAt != nil && !decideAsk(&asked) && asked.AcceptedAt.IsZero() {
 		return s.toolTaskDecidedUserCheck(ctx, machine, self, t.ID, a.Option, a.Said)
 	}
-	if ok && decideAsk(&asked) && findingDropCard(asked.Reason, asked.Options) {
-		return "", errFindingDropOwnerRequired
+	if ok && decideAsk(&asked) && asked.AcceptedAt.IsZero() {
+		if err := manualDecisionError(&asked, a.Option); err != nil {
+			return "", err
+		}
 	}
 	if ok && asked.Check == "" && terminationWords(a.Option) && terminationWords(a.Said) &&
 		slices.ContainsFunc(asked.Options, func(option DecisionOption) bool { return option.Label == a.Option }) {
@@ -97,9 +112,9 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	case a.ToldAgent:
 		result.taken, err = s.decisionTold(ctx, t.ID, a.Option, machine, self, a.Said)
 	case a.Option == "":
-		result, err = s.answerDecisionWords(relayed, t.ID, a.Said)
+		result, err = s.answerDecisionWords(relayed, t.ID, asked.AskedAt.Format(timeKeyLayout), a.Said)
 	default:
-		result, err = s.chooseOption(relayed, t.ID, "", a.Option)
+		result, err = s.chooseOption(relayed, t.ID, asked.AskedAt.Format(timeKeyLayout), a.Option)
 	}
 	if ask, ok := s.askCopy(t.ID); errors.Is(err, errDecisionOption) && ok {
 		labels := make([]string, 0, len(ask.Options))
@@ -191,10 +206,10 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 	if err != nil || a == nil {
 		return false, err
 	}
-	if findingDropCard(a.Reason, a.Options) {
-		return false, errFindingDropOwnerRequired
-	}
 	label = strings.TrimSpace(label)
+	if err := manualDecisionError(a, label); err != nil {
+		return false, err
+	}
 	if label != "" && !slices.ContainsFunc(a.Options, func(o DecisionOption) bool { return o.Label == label }) {
 		return false, errDecisionOption
 	}
@@ -234,12 +249,12 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 
 // answerDecisionWords takes the owner's own words, said, for task id's waiting decision as their words on the card are
 // taken, without the owner-answer marker: a conversation's relay does not resume a stopped Agent (#24559).
-func (s *Service) answerDecisionWords(ctx context.Context, id, said string) (acceptResult, error) {
+func (s *Service) answerDecisionWords(ctx context.Context, id, asked, said string) (acceptResult, error) {
 	s.reviewDismissals.actions.acquire(id)
 	defer s.reviewDismissals.actions.release(id)
 	st := s.todoDB()
 	if t, ok := s.todoNow(id); st != nil && ok {
-		_, result, err := s.answerDecisionTextLocked(ctx, st, t, "", said, true)
+		_, result, err := s.answerDecisionTextLocked(ctx, st, t, asked, said, true)
 		return result, err
 	}
 	return acceptResult{}, errAcceptStore

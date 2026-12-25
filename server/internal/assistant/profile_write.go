@@ -76,6 +76,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		TranscriptionMode             json.RawMessage `json:"meeting_transcription_default"`
 		Glossary                      json.RawMessage `json:"meeting_glossary"`
 		TranscriptionExtension        json.RawMessage `json:"meeting_transcription_extension"`
+		MeetingLiveExplainerRaw       json.RawMessage `json:"meeting_live_explainer"`
+		MeetingLiveExplainerCtxRaw    json.RawMessage `json:"meeting_live_explainer_context"`
+		MeetingPrivateAskEnabledRaw   json.RawMessage `json:"meeting_private_ask_enabled"`
+		MeetingPrivateAskModeRaw      json.RawMessage `json:"meeting_private_ask_mode"`
 		DictationMode                 json.RawMessage `json:"dictation_transcription_mode"`
 		DictationExtension            json.RawMessage `json:"dictation_transcription_extension"`
 		TodosV2QuietHoursPatch        json.RawMessage `json:"todos_v2_quiet_hours"`
@@ -481,6 +485,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteCode(w, http.StatusBadRequest, code, i18n.Err("assistant-meeting."+code))
 		return
 	}
+	if code, err := settings.DecodeMeetingCompanionPatch(&in.Settings.MeetingCompanionSettings, in.MeetingLiveExplainerRaw, in.MeetingLiveExplainerCtxRaw, in.MeetingPrivateAskEnabledRaw, in.MeetingPrivateAskModeRaw); code != "" {
+		apierr.WriteCode(w, http.StatusBadRequest, code, err)
+		return
+	}
 	if code := s.readDictationSettings(&in.Settings, in.DictationMode, in.DictationExtension); code != "" {
 		apierr.WriteCode(w, http.StatusBadRequest, code, errors.New(code))
 		return
@@ -845,6 +853,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.MeetingGlossary = in.MeetingGlossary
 		}
 		putMeetingGuard(v, in.Settings)
+		settings.ApplyMeetingCompanionPatch(&v.MeetingCompanionSettings, in.Settings.MeetingCompanionSettings)
 		if in.MeetingTranscriptionExtension != nil {
 			v.MeetingTranscriptionExtension = in.MeetingTranscriptionExtension
 			v.MeetingTranscriptionInstall = in.MeetingTranscriptionInstall // readMeetingTranscriptionSettings's, never the body's
@@ -1095,7 +1104,8 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	if strengthAtlasChanged {
 		s.healthStrengthAtlasChanged(ctx)
 	}
-	if in.OutboundVoiceGate != nil || in.ApprovalInlinePreview != nil || in.ApprovalInlinePreviewMaxChars != nil {
+	if in.OutboundVoiceGate != nil || in.OutboundDocBriefMode != nil || in.ApprovalInlinePreview != nil || in.ApprovalInlinePreviewMaxChars != nil {
+		s.mcpChanges.Notify()
 		_, _ = s.invalidateAssistantLark(ctx)
 	}
 	if leadersReordered {

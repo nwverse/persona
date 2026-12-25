@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"path/filepath"
 	"strings"
@@ -11,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
-	cdxdesktop "github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
@@ -73,22 +71,15 @@ func (t codexAppThread) origin() codexOrigin {
 }
 
 func (t codexAppThread) computeOrigin() codexOrigin {
-	ts := strings.TrimSpace(t.ThreadSource)
-	source := strings.TrimSpace(t.Source)
-	o := codexOrigin{
-		desktop:      true,
-		agentCreated: ts == "agent_created_thread",
-		exec:         source == "exec" || t.Originator == "codex_exec" || strings.HasPrefix(t.Originator, "codex_sdk"),
-		sub:          ts == "subagent",
+	o := codexdesktop.AppThreadOriginParts(t.ThreadSource, t.Source, t.Originator)
+	return codexOrigin{
+		desktop:      o.Desktop(),
+		agentCreated: o.AgentCreated(),
+		exec:         o.Exec(),
+		sub:          o.Sub(),
+		parent:       o.Parent(),
+		guardian:     o.Guardian(),
 	}
-	if !strings.HasPrefix(source, "{") {
-		o.sub = o.sub || source == "subagent"
-		return o
-	}
-	var sub bool
-	o.parent, o.guardian, sub = codexSourceObject(json.RawMessage(source))
-	o.sub = o.sub || sub
-	return o
 }
 
 type codexAppDB struct {
@@ -209,25 +200,14 @@ func cachedCodexArchivedInDBMaps(home string) [2]map[string]bool {
 			real = realPath(home)
 			realResolved = true
 		}
-		var merged map[string]bool
+		entries := make([]appdb.ArchivedEntry, 0, len(byHome))
 		for _, c := range byHome {
-			if c == nil || c.realHome != real || len(c.archived) == 0 {
+			if c == nil {
 				continue
 			}
-			if merged == nil {
-				merged = c.archived
-				continue
-			}
-			cp := make(map[string]bool, len(merged)+len(c.archived))
-			for k, v := range merged {
-				cp[k] = v
-			}
-			for k, v := range c.archived {
-				cp[k] = v
-			}
-			merged = cp
+			entries = append(entries, appdb.NewArchivedEntry(c.realHome, c.archived))
 		}
-		return merged
+		return appdb.MergeArchivedForRealHome(real, entries)
 	}
 	codexAppDBs.Lock()
 	appArch := lookup(codexAppDBs.byHome)
@@ -261,7 +241,7 @@ func readCodexAppThreads(ctx context.Context, db string, ids []string) (map[stri
 	// The discovery filter and source classification live in
 	// codexdesktop.ReadDiscoverableAppThreads (W10-1a2); the node keeps its
 	// registry DTO and the injectable sqlite program seam.
-	rows, err := cdxdesktop.ReadDiscoverableAppThreads(ctx, db, ids, codexSQLiteProgram)
+	rows, err := codexdesktop.ReadDiscoverableAppThreads(ctx, db, ids, codexSQLiteProgram)
 	if err != nil {
 		return nil, err
 	}

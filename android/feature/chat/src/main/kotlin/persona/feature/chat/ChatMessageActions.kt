@@ -28,6 +28,7 @@ import persona.core.designsystem.LocalAppFeedback
 import persona.core.designsystem.LocalHubImageLimits
 import persona.core.designsystem.LocalPersonaName
 import persona.core.domain.lines.ChatTurn
+import persona.core.domain.sort.canSend
 
 /**
  * Intent-only message actions and the forward sheet. Keeping these out of the already-large ChatPage composable lets
@@ -58,6 +59,7 @@ internal fun ChatMessageActions(
     turns: List<ChatTurn> = emptyList(),
     textUpdates: Map<String, ChatTextUpdate> = emptyMap(),
     canonicalIds: Map<String, String> = emptyMap(),
+    canCompose: Boolean = session?.canSend != false,
 ) {
     val resources = LocalResources.current
     val context = LocalContext.current
@@ -130,7 +132,7 @@ internal fun ChatMessageActions(
     LaunchedEffect(pick, turns, timeline) {
         pick.updateQuestions(PickQuestions.map(turns, timeline))
     }
-    val menuWrites = messageMenuWrites(readOnly, session)
+    val menuWrites = messageMenuWrites(readOnly, session, canCompose)
     val currentComposer by rememberUpdatedState(composer)
     val currentFork by rememberUpdatedState(onFork)
     val currentEditTarget by rememberUpdatedState(onEditTarget)

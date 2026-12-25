@@ -5,12 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
 	"os"
-	"os/exec"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -34,11 +31,6 @@ import (
 // The token never leaves the computer, is never stored, logged or sent to the hub, and goes only to a loopback port
 // of the process that holds the conversation.
 
-// agyServerTokenEnv is the variable agy's language server reads the CSRF token it asks for from.
-const agyServerTokenEnv = "ANTIGRAVITY_SERVER_CSRF_TOKEN"
-
-var agyServerTokenRe = envVarRe(agyServerTokenEnv)
-
 // agyOutsideListTTL is how long the session list reuses a scan of the agy processes (a send always scans afresh).
 const agyOutsideListTTL = 5 * time.Second
 
@@ -57,10 +49,10 @@ type agyOutsideCache struct {
 
 // Variables so tests can stand in for the process table, environments, listeners and the health probe.
 var (
-	agyServerToken = readAgyServerToken
+	agyServerToken = agyinput.ReadServerToken
 	agyListProcs   = listProcs
 	agyListeners   = agyProcListeners
-	agyLSHealthy   = probeAgyLSHealth
+	agyLSHealthy   = agyinput.ProbeLSHealth
 )
 
 // agyOutsideHolders scans the agy processes started with a token of their own, by the conversation whose presence lock
@@ -155,12 +147,20 @@ func agyOutsideLS(ctx context.Context, conversation string) (agyLS, bool) {
 // when its line is seen, else unconfirmed, for the person to decide; it never goes twice. Without a token it is refused
 // as a first send is, with the way to make the terminal reachable.
 func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params json.RawMessage, msg paneMessage) (any, error, bool) {
-	if method != "session.send" && method != proto.MethodSessionSendUnseen && method != "session.interrupt" {
+	if method != "session.send" && method != proto.MethodSessionSendUnseen && method != "session.interrupt" && method != "session.modes" {
 		return nil, nil, false
 	}
 	conversation, ok := agyConversationID(id)
 	if !ok {
 		return nil, nil, false
+	}
+	if method == "session.modes" { // reaches its language server but has no remote mode switch (#40108)
+		ctx, cancel := context.WithTimeout(ctx, agyInputSendWait)
+		defer cancel()
+		if _, ok := agyOutsideHolders(ctx)[conversation]; !ok {
+			return nil, nil, false
+		}
+		return nil, refusal(proto.CodeAgyModelInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_model_in_terminal"), nil), true
 	}
 	if method == "session.send" {
 		unlock := n.execution().Writes().Take(id)
@@ -239,27 +239,6 @@ func agyOutsideError(err error) error {
 	}
 }
 
-// readAgyServerToken reads ANTIGRAVITY_SERVER_CSRF_TOKEN from pid's environment as it was started.
-func readAgyServerToken(ctx context.Context, pid int) string {
-	if m := agyServerTokenRe.FindSubmatch(procEnviron(ctx, pid)); m != nil {
-		return string(m[1])
-	}
-	return ""
-}
-
-// procEnviron is pid's environment as it was started: /proc/<pid>/environ on Linux, ps -E on macOS (the command line
-// comes first there). Only the same user's processes answer.
-func procEnviron(ctx context.Context, pid int) []byte {
-	if runtime.GOOS == "linux" {
-		env, _ := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/environ")
-		return env
-	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	env, _ := exec.CommandContext(ctx, "ps", "-E", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
-	return env
-}
-
 // agyProcListeners are the TCP ports pid listens on.
 func agyProcListeners(ctx context.Context, pid int) []listener {
 	if runtime.GOOS == "linux" {
@@ -267,47 +246,4 @@ func agyProcListeners(ctx context.Context, pid int) []listener {
 	}
 	ls, _ := lsofListeners(ctx, []int{pid})
 	return ls
-}
-
-// probeAgyLSHealth: addr answers agy's language server health check over plain HTTP (its other port speaks HTTPS).
-// No token goes with it.
-func probeAgyLSHealth(ctx context.Context, addr string) bool {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/healthz", nil)
-	if err != nil {
-		return false
-	}
-	client := &http.Client{
-		Transport:     &http.Transport{Proxy: nil, DisableKeepAlives: true},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
-}
-
-// AgyTerminalEnv is env for `personad agy`: agy started with a fresh random token for its language server, unless env
-// names a non-empty one already (an agy started from another one's terminal keeps it). Empty or whitespace-only entries
-// are stripped so an exported blank variable does not leave agy unreachable from the phone.
-func AgyTerminalEnv(env []string, token string) []string {
-	prefix := agyServerTokenEnv + "="
-	out := make([]string, 0, len(env)+1)
-	kept := false
-	for _, kv := range env {
-		if val, ok := strings.CutPrefix(kv, prefix); ok {
-			if strings.TrimSpace(val) == "" {
-				continue
-			}
-			kept = true
-		}
-		out = append(out, kv)
-	}
-	if !kept && token != "" {
-		out = append(out, prefix+token)
-	}
-	return out
 }

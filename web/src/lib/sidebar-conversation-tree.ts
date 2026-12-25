@@ -1,11 +1,61 @@
 import { useSyncExternalStore } from "react";
+import { storedValue } from "./compatibility";
 
 const KEY = "persona.sidebar-conversation-tree";
+// Records that this browser profile has already settled the default-on upgrade (#40317), so a pre-upgrade
+// profile where the old default-off setter removed KEY keeps its legacy off choice instead of flipping on.
+const MIGRATED_KEY = "persona.sidebar-conversation-tree.v2";
+const LEGACY_PROFILE_KEYS = [
+  "persona.token",
+  "persona.tokenId",
+  "persona.lastSignOut",
+  "persona.theme",
+  "persona.accent",
+  "persona.uiPreset",
+  "persona.sidebar-icons",
+  "persona.sidebar-recent",
+  "persona.sidebar-usage",
+  "persona.agentGrouping",
+  "persona.agentFilter",
+] as const;
 const listeners = new Set<() => void>();
+
+function hasLegacyBrowserProfile(): boolean {
+  for (const probe of LEGACY_PROFILE_KEYS) {
+    if (storedValue(probe) !== null) return true;
+  }
+  return false;
+}
+
+function resolveStoredValue(): boolean {
+  const raw = localStorage.getItem(KEY);
+  if (raw === "0") return false;
+  if (raw === "1") return true;
+  if (localStorage.getItem(MIGRATED_KEY) === "1") return true;
+  if (hasLegacyBrowserProfile()) {
+    // Pre-upgrade profile with no explicit "1" (either untouched default-off or explicitly disabled via removeItem).
+    localStorage.setItem(KEY, "0");
+    localStorage.setItem(MIGRATED_KEY, "1");
+    return false;
+  }
+  // Pin fresh profiles as migrated right away so subsequent sign-in (writing persona.token) or theme edits
+  // never reclassify this new profile as a pre-upgrade browser.
+  localStorage.setItem(MIGRATED_KEY, "1");
+  return true;
+}
+
+/** Settles the v2 profile migration before sign-in writes new credentials (safe no-op if already migrated). */
+export function settleSidebarConversationTreeMigration(): void {
+  try {
+    resolveStoredValue();
+  } catch {
+    // Storage may be unavailable.
+  }
+}
 
 export function readSidebarConversationTreeEnabled(): boolean {
   try {
-    return localStorage.getItem(KEY) !== "0";
+    return resolveStoredValue();
   } catch {
     return true;
   }
@@ -14,12 +64,14 @@ export function readSidebarConversationTreeEnabled(): boolean {
 export function writeSidebarConversationTreeEnabled(enabled: boolean): boolean {
   let changed = false;
   try {
+    const before = resolveStoredValue();
     const current = localStorage.getItem(KEY);
     const value = enabled ? null : "0";
-    if (current === value) return true;
-    changed = (current !== "0") !== enabled;
+    if (current === value && localStorage.getItem(MIGRATED_KEY) === "1") return true;
+    changed = before !== enabled;
     if (enabled) localStorage.removeItem(KEY);
     else localStorage.setItem(KEY, "0");
+    localStorage.setItem(MIGRATED_KEY, "1");
   } catch {
     return false;
   }
@@ -30,7 +82,7 @@ export function writeSidebarConversationTreeEnabled(enabled: boolean): boolean {
 export function subscribeSidebarConversationTree(listener: () => void): () => void {
   listeners.add(listener);
   const storageChanged = ({ key }: StorageEvent) => {
-    if (key === KEY || key === null) listener();
+    if (key === KEY || key === MIGRATED_KEY || key === null) listener();
   };
   if (typeof window !== "undefined") window.addEventListener("storage", storageChanged);
   return () => {

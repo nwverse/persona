@@ -1,5 +1,9 @@
 {
   "configuration": {
+    "agent_command_threads": {
+      "title": "Custom command conversations",
+      "description": "One entry per command such as /work, or a single-line JSON rule, for example {\"command\":\"/work\",\"mode\":\"per_chat_ttl\",\"ttl_hours\":72,\"group\":\"work\",\"reset_flag\":\"--new\",\"ack_text\":\"Got it\",\"reply_in_thread\":true}. The optional reply_in_thread must be a native boolean: true opens a thread under the request for this command's acknowledgement and final answer, false quotes the current request in the main chat stream, and omitting it follows the global agent_reply_in_thread setting. A request already inside a topic always stays in that topic regardless of this value. Plain commands and global rules share history across chats; per_chat_ttl isolates by chat for a fixed lifetime; per_message starts a fresh conversation per message. Commands are case-insensitive, enabled command hooks take precedence, and reserved commands cannot be configured. Leave the list empty to disable custom commands."
+    },
     "agent_reply_suffix": {
       "title": "/agent reply suffix",
       "description": "The AI disclosure added to replies to your own commands (default /agent) and self-mentions. Pushes and guest replies without a separate suffix also use it. Fewer than 4 characters after trimming restores the default. Messages ending with this line cannot trigger the assistant or command hooks."

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
@@ -54,6 +55,18 @@ type deps struct {
 	// Request localization / restart projection.
 	RequestLang    func(*http.Request) i18n.Lang
 	PendingRestart func(i18n.Lang) RestartView
+
+	// Hub overview, hub name, doctor and restart routes.
+	ConfiguredName    func() string
+	DefaultName       func() string
+	StartedAt         func() time.Time
+	Supervised        func() bool
+	Restart           func()
+	ApplyHubName      func(name string)
+	SendLinkEndpoints func()
+	AdminManagers     func(ctx context.Context) (defaultID string, managers []AdminManager, err error)
+	DoctorDir         func() string
+	Doctor            func(ctx context.Context, dir string, lang i18n.Lang) DoctorReport
 
 	// Scope seams (test-overridable). The root binds these to the live adminState seam fields.
 	Prefixes   func() []InterfacePrefix
@@ -115,6 +128,8 @@ type Admin struct {
 	fail     *LoginLimiter
 	public   *LoginLimiter
 	webauthn *webAuthnCeremonyBook
+	// doctorMu serializes POST /api/v1/admin/doctor runs; the CLI runs in another process.
+	doctorMu sync.Mutex
 }
 
 // New builds the component.

@@ -2,11 +2,10 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"sort"
-	"sync"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionhistory"
 	"github.com/nwverse/persona/server/internal/sessionhistory/historywire"
@@ -18,47 +17,9 @@ import (
 // to the external runtime driver.
 const traexAgent = string(proto.DriverFamilyTraex)
 
-type traexHistoryRevisionCache struct {
-	stamp    string
-	byThread map[string]string
-}
-
-var traexHistoryRevisions = struct {
-	sync.Mutex
-	byDB map[string]traexHistoryRevisionCache
-}{byDB: map[string]traexHistoryRevisionCache{}}
-
-// Read all threads' small projection markers once per DB/WAL change, including changes to active turn state.
-// A missing revision or failed read keeps the whole database stamp so older schemas still refresh their history.
+// traexHistoryStamp keeps the projection marker cache; the implementation lives in agentexec/codex/traex.
 func traexHistoryStamp(db, thread, stamp string) string {
-	traexHistoryRevisions.Lock()
-	defer traexHistoryRevisions.Unlock()
-	c, ok := traexHistoryRevisions.byDB[db]
-	if !ok || c.stamp != stamp {
-		c = traexHistoryRevisionCache{stamp: stamp, byThread: map[string]string{}}
-		var rows []struct {
-			ThreadID           string  `json:"thread_id"`
-			NextRolloutOrdinal *int64  `json:"next_rollout_ordinal"`
-			ActiveTurnID       *string `json:"active_turn_id"`
-		}
-		if err := querySQLite(context.Background(), db,
-			`SELECT thread_id, next_rollout_ordinal, active_turn_id FROM thread_history_projection_state`, &rows); err == nil {
-			for _, row := range rows {
-				if row.ThreadID == "" || row.NextRolloutOrdinal == nil || *row.NextRolloutOrdinal < 0 {
-					continue
-				}
-				// Include active state even when the ordinal has not advanced, without reading projection context.
-				if revision, err := json.Marshal(row); err == nil {
-					c.byThread[row.ThreadID] = "projection:" + db + ":" + string(revision)
-				}
-			}
-		}
-		traexHistoryRevisions.byDB[db] = c
-	}
-	if revision, ok := c.byThread[thread]; ok {
-		return revision
-	}
-	return stamp
+	return traex.HistoryStamp(db, thread, stamp, querySQLite)
 }
 
 // TRAE CLI 0.215 stores new conversations in state_<n>.sqlite and thread_history_<n>.sqlite, without a rollout.
@@ -84,9 +45,7 @@ func (n *Node) traexThreadIn(id string, pass *codexListPass) (codexAppThread, bo
 }
 
 func traexConversation(t codexAppThread) bool {
-	var source map[string]json.RawMessage
-	return validID(t.ID) && t.Source != "subagent" &&
-		!(json.Unmarshal([]byte(t.Source), &source) == nil && source["subagent"] != nil)
+	return traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source})
 }
 
 func (n *Node) traexThread(id string) (codexAppThread, bool) {

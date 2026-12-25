@@ -112,6 +112,15 @@ func TriageRules(c proto.Session, loc *time.Location, l i18n.Lang, now time.Time
 		if proto.SilentTurnKind(c.TurnErrorKind) || CleanWorkerProcessExit(c) {
 			return nil, "", true
 		}
+		// An unconfirmed foreground result (#39600) is not a model service failure: with background work left it waits on
+		// that work (below), and with none it waits for the owner with no model-error card.
+		if c.TurnErrorCode == proto.TurnErrorForegroundUnconfirmed && c.TurnErrorKind == proto.TurnErrorUser {
+			if n := RunningInBackground(c); n > 0 {
+				return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Line: workText(l, "background_running", i18n.Args{"n": n})},
+					"rule", false
+			}
+			return nil, "", true
+		}
 		if errorCode == proto.TurnErrorModelFallbackUnavailable {
 			return &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser,
 				Line: i18n.T(l, "assistant-readiness.model_fallback_unavailable_title"),

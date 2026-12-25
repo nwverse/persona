@@ -658,7 +658,9 @@ func (c *Component) LauncherOn(ctx context.Context, machine, launcher string) bo
 	if c.LauncherScopeErr(ctx, machine, launcher) != nil {
 		return false
 	}
-	if launcher == "claude" || slices.ContainsFunc(c.StoredLaunchers(ctx), func(l StoredLauncher) bool { return l.Name == launcher && l.Kind != "api" }) {
+	if launcher == "claude" || slices.ContainsFunc(c.StoredLaunchers(ctx), func(l StoredLauncher) bool {
+		return l.Name == launcher && l.Kind != "api" && c.RegisteredOn(l, machine)
+	}) {
 		return true
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)

@@ -437,6 +437,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				rt        *runtimeConn
 				sid       string
 			)
+			var readScopeSession string
 			if desktopAuth.isDesktop {
 				session = desktopAuth.sessionID
 				sid = desktopAuth.sessionID
@@ -493,6 +494,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 						break
 					}
 				}
+				if sid == "" && !assistant && !req.Guest && len(peerLine) > 0 {
+					// Dynamic tool names are outside callerTools. Attest the worker for read scopes
+					// without changing the session used by ordinary connector calls.
+					readScopeSession = n.a2aAgentCallerCtx(ctx, peerLine[0], parentPID, req, "")
+				}
 			}
 			viewSession := sid
 			if viewSession == "" && !assistant && req.Pane != "" {
@@ -542,6 +548,10 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				params["visibility_session_id"] = viewSession
 			}
 			n.putMCPCallerCwd(c, params, sid)
+			if readScopeSession != "" && !guest {
+				params["read_scope_session_id"] = readScopeSession
+				n.putMCPCallerCwd(c, params, readScopeSession)
+			}
 			// Only attach live source_permission when the caller is not making a mismatched session claim.
 			if assistant || req.SessionID == "" || n.canonicalAssistantSession(req.SessionID) == sid {
 				n.putSourcePermission(c, params, sid, req.Name, req.Args)
