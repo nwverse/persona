@@ -58,7 +58,9 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			a.Limit = 40
 		}
 		messages, limit := a.Messages == nil || *a.Messages, min(a.Limit, 200)
-		if guestPartition(ctx) != "" && !scoped && !meetingtools.IsRoomScope(ctx) {
+		// An unscoped guest must never fall through to the owner's lexical
+		// index when the session partition is missing or cannot be resolved.
+		if caller := kbrel.CallerFromContext(ctx); caller != nil && caller.Guest && !scoped && !meetingtools.IsRoomScope(ctx) {
 			if reader, ok := c.memorySource.(memorySearchReader); ok && reader.PrimaryMemoryConfigured() {
 				hits := c.searchRecall(ctx, e, a.Query, a.Kind, messages, limit)
 				return c.formatSearchToolOutput(ctx, a.Query, "", 0, 0, nil, false, false, false, false, kbwire.SearchStopComplete, kbwire.SearchCauseNone, hits...)

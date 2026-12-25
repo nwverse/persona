@@ -344,3 +344,82 @@ func TestPrimaryQueryGateAndCandidateBudget(t *testing.T) {
 		t.Fatal(len(facts), calls)
 	}
 }
+
+func TestGroupGuestMemoryIntersection(t *testing.T) {
+	h := newHost(t)
+	h.outward = true
+	for _, id := range []string{"approved", "private"} {
+		if err := h.e.Store.PutProject(&kb.Project{Slug: id, Name: id, Status: "active"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := h.e.Store.PutSummary(kb.KindProject, "private", "owner-canary"); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		calls++
+		if private || p.Space != "studio" {
+			t.Fatal(p)
+		}
+		var rows []wire.MemoryEntry
+		for i, id := range []string{"approved", "private", "approved", "approved", "approved"} {
+			row := wire.MemoryEntry{ID: fmt.Sprint(i), Status: "active", OriginSpace: p.Space, SourceRef: "projects/" + id + "/summary.md", Text: fmt.Sprintf("marker-%d", i)}
+			switch i {
+			case 2:
+				row.Status = "retired"
+			case 3:
+				row.Subjects = []string{"track:health"}
+			case 4:
+				row.OriginSpace = ""
+			}
+			rows = append(rows, row)
+		}
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
+	}))
+	ctx := WithGuestMemory(kbrel.WithCaller(t.Context(), kbrel.Caller{Guest: true, Known: true, Space: "studio"}), "visitor")
+	args := json.RawMessage(`{"query":"owner-canary"}`)
+	result := DispatchGroupKB(ctx, "kb_search", args, NewScope([]string{"approved"}, nil, nil), requestrole.WithOutward, c.Tool, nil)
+	if result.IsError || len(result.Content) != 1 {
+		t.Fatal(result)
+	}
+	got := result.Content[0].Text
+	if calls != 1 || strings.Count(got, "marker-") != 1 || !strings.Contains(got, "marker-0") {
+		t.Fatal(calls, got)
+	}
+	unknown := kbrel.WithCaller(ctx, kbrel.Caller{Guest: true})
+	got, err := c.Tool(unknown, "kb_search", args)
+	if err != nil || calls != 1 || len(semanticResults(t, got)) != 0 || strings.Contains(got, "projects/private/") {
+		t.Fatal(calls, got, err)
+	}
+}
+
+func TestDirectionMemoryTopicAndGlobalMain(t *testing.T) {
+	h := newHost(t)
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	topic := "atlas"
+	calls := 0
+	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		calls++
+		if !private || strings.Join(p.Projects, ",") != topic {
+			t.Fatal(p)
+		}
+		return nil
+	}))
+	c.searchRecall(WithMemoryTopic(ctx, topic), h.e, "delivery", "", true, 10)
+	topic = ""
+	c.searchRecall(ctx, h.e, "delivery", "", true, 10)
+	if calls != 2 {
+		t.Fatal(calls)
+	}
+}
+
+func TestSlowHandoffSkipsMemory(t *testing.T) {
+	h := newHost(t)
+	c := NewWithSync(h, delayedFacts{delay: 3 * time.Second})
+	start := time.Now()
+	rows := c.HandoffFacts(t.Context(), "delivery", "", "English", func(context.Context) bool { return true })
+	if elapsed := time.Since(start); len(rows) != 0 || elapsed < 300*time.Millisecond || elapsed > time.Second {
+		t.Fatal(elapsed, rows)
+	}
+}

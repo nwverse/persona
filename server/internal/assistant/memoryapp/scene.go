@@ -347,10 +347,17 @@ func Turn(ctx context.Context) (string, string) {
 	return facts[0], facts[1]
 }
 
+// Searchable requires live, tagged query results. A provider fallback pool
+// carries no evidence that it was selected for this audience.
+func (e Entry) Searchable() bool {
+	r := e.record
+	return e.sceneMatched && r.Status == "active" && e.domain() != "health" && !slices.Contains(r.Subjects, "track:health") && len(r.Categories) == 0
+}
+
 // AutoFact excludes standing instructions and scoped entries whose
 // applicability a general worker lookup cannot establish.
 func (e Entry) AutoFact() bool {
 	r := e.record
-	return e.sceneMatched && r.Status == "active" && r.Layer == "fact" && e.domain() != "health" && !slices.Contains(r.Subjects, "track:health") && r.OriginSpace == "" && len(r.Categories) == 0 &&
+	return e.Searchable() && r.Layer == "fact" && r.OriginSpace == "" &&
 		!r.Standing && e.where == nil && e.who == nil && e.when == nil
 }

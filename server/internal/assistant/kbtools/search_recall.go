@@ -109,7 +109,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	for _, entry := range merged.RankedRecall(query) {
 		picked := entry.Assistant("")
 		ref := entry.SourceRef()
-		if privateFactText(picked.Text) || picked.OriginSpace != space || len(picked.Category) != 0 || !searchSourceMatches(ref, kind, space, messages) {
+		if !entry.Searchable() || privateFactText(picked.Text) || picked.OriginSpace != space || !searchSourceMatches(ref, kind, space, messages) {
 			continue
 		}
 		if !entry.AllSources(func(src string) bool {
@@ -286,7 +286,7 @@ func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 // searchEntityVisible hides what the owner deleted or marked sensitive after the engine stored it.
 func searchEntityVisible(e *kb.Engine, kind, id string) bool {
 	sensitive, category, exists := e.EntitySensitivity(kind, id)
-	return exists && !e.ArchiveHidden(kind, id) && !kb.DocSensitive(sensitive, category)
+	return exists && !kb.DocSensitive(sensitive, category)
 }
 
 // visibleRecallEntry applies the same chat noise and source checks to search and automatic facts.
