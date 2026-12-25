@@ -18,6 +18,10 @@
   comes before the first difference, and join only at a message that is the same in id, line number, time and words.
 - Test a join against what the new history says, row by row, over random histories
   (`transcript-reconcile.tail.test.ts`): a line twice or a line lost hides easily in hand-written cases.
+- Reading the new history back to the reader belongs inside the read of its newest page, before the page is handed on:
+  what the socket brings meanwhile is still collected, and another change of the history drops the whole read.
+- Names of opened rows are built from ids and line numbers (`work-turn-seg:<id>:work`, `work-<line>.<block>`). A key made
+  of a line number that found no place has to go, or it opens whatever has that number now.
 
 ## Saving a chat copies what is new (#39469)
 

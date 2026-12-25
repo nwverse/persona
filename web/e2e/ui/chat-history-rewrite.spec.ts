@@ -7,10 +7,10 @@ import { AT, MACHINE, MAIN_ID, expect, test, type OpenAppFn } from "./fixtures/m
 // that has it: PERSONA_UI_E2E_BROWSER=webkit npx playwright test e2e/ui/chat-history-rewrite.spec.ts
 
 type Row = Item & { ts: string };
-const items = (turns: number, after = 0): Row[] => {
+const items = (turns: number): Row[] => {
   const out: Row[] = [];
   for (let turn = 1; turn <= turns; turn++) {
-    const add = (second: number, item: Omit<Item, "seq" | "ts">) => out.push({ ...item, seq: after + out.length + 1, ts: new Date(Date.parse(AT) + (turn * 60 + second) * 1000).toISOString() });
+    const add = (second: number, item: Omit<Item, "seq" | "ts">) => out.push({ ...item, seq: out.length + 1, ts: new Date(Date.parse(AT) + (turn * 60 + second) * 1000).toISOString() });
     add(0, { id: `u${turn}#0`, role: "user", kind: "text", text: `Question ${turn}: what does this step do?` });
     add(2, { id: `t${turn}#0`, role: "assistant", kind: "thinking", text: `Thinking about step ${turn}. `.repeat(12) });
     for (const part of [1, 2]) {
@@ -22,9 +22,17 @@ const items = (turns: number, after = 0): Row[] => {
   return out;
 };
 
+/** A finished turn's steps as one placeholder, as the hub sends them until they are opened. */
+const folded = (all: Row[]): Row[] => all.flatMap((item): Row[] => {
+  if (!/(^|-)[tcr]\d/.test(item.id)) return [item];
+  if (!/(^|-)t\d/.test(item.id)) return [];
+  const turn = /\d+/.exec(item.id)![0], steps = all.filter((step) => new RegExp(`(^|-)[tcr]${turn}(-|#)`).test(step.id)), last = steps.at(-1)!;
+  return [{ id: `fold:${item.id}`, seq: item.seq, ts: item.ts, role: "assistant", kind: "fold", fold: { items: steps.length, tools: 2, thoughts: 1, through_seq: last.seq, through_id: last.id } } as Row];
+});
+
 /** The chat over a hub that pages as the real one does: the newest two turns, then ten at a time. */
-async function openChat(openApp: OpenAppFn, turns: number) {
-  const hub = { all: items(turns), history: "first", reads: [] as string[] };
+async function openChat(openApp: OpenAppFn, turns: number, folds = false) {
+  const hub = { all: items(turns), history: "first", reads: [] as string[], answer: undefined as undefined | (() => Promise<void>) };
   let send: ((message: Record<string, unknown>) => void) | undefined;
   const page = await openApp({
     path: `/persona/${MAIN_ID}`, viewport: { width: 1000, height: 760 },
@@ -33,15 +41,21 @@ async function openChat(openApp: OpenAppFn, turns: number) {
       if (path !== `/sessions/${MACHINE.id}/${MAIN_ID}/items`) return undefined;
       const query = new URLSearchParams(search);
       if (query.get("user_inputs") === "1") return undefined;
+      if (query.get("from_seq")) {
+        const steps = hub.all.filter((item) => item.seq >= Number(query.get("from_seq")) && item.seq <= Number(query.get("through_seq")));
+        hub.reads.push("steps");
+        return { body: { items: steps, history: hub.history } };
+      }
       const before = Number(query.get("before_seq") ?? Infinity);
       hub.reads.push(Number.isFinite(before) ? "older" : "newest");
-      const range = hub.all.filter((item) => item.seq < before);
+      const range = (folds ? folded(hub.all) : hub.all).filter((item) => item.seq < before);
       const starts = range.filter((item) => item.kind === "text" && item.role === "user");
       const first = starts.at(Number.isFinite(before) ? -10 : -2)?.seq ?? range[0]?.seq ?? 0;
       const shown = range.filter((item) => item.seq >= first);
       return { body: { items: shown, history: hub.history, from_seq: first - 1, to_seq: shown.at(-1)?.seq ?? 0, has_more: shown.length < range.length } };
     },
   });
+  await page.route(`**/sessions/${MACHINE.id}/${MAIN_ID}/items?**before_seq=**`, async (route) => { await hub.answer?.(); await route.fallback(); });
   await expect(page.locator("[data-chat-scroll]")).toContainText(`Answer ${turns}.`);
   await expect.poll(() => Boolean(send)).toBe(true);
   // A short chat pages up by itself first: wait until it asks for nothing more. Safari's engine sometimes rests a few
@@ -104,7 +118,81 @@ const toEnd = (page: Page) => page.evaluate(() => { const v = document.querySele
 const again = (all: Row[], turn: number) => all.map((item) => (new RegExp(`^[cra]${turn}(-|#)`).test(item.id)
   ? { ...item, id: `again-${item.id}`, ...(item.id === `a${turn}#0` ? { text: `Answer ${turn}, written again. Done.` } : {}) } : item));
 
+/** The same history under other ids and line numbers, as when a runtime's own items give way to its transcript. */
+const renamed = (all: Row[]): Row[] => all.map((item) => ({ ...item, id: `new-${item.id}`, seq: item.seq + 1000, ...(item.tool_use_id ? { tool_use_id: `new-${item.tool_use_id}` } : {}) }));
+const without = (all: Row[], turn: number) => all.filter((item) => !new RegExp(`^[utcra]${turn}(-|#)`).test(item.id));
+
 for (const turns of [14, 40]) { // drawn whole, and as a window of rows
+  test(`${turns} turns: a history told under other ids and lines keeps the reader's place and what they opened`, async ({ openApp }) => {
+    const { page, hub, rewrite, say } = await openChat(openApp, turns);
+    await readAt(page, turns - 10);
+    const before = await place(page, turns - 10);
+    await rewrite(renamed(hub.all));
+    await expect.poll(async () => (await place(page, turns - 10)).open).toEqual(before.open);
+    expect(Math.abs((await place(page, turns - 10)).top! - before.top!)).toBeLessThanOrEqual(2);
+    await page.waitForTimeout(1500); // the hold on the row has ended
+    expect(Math.abs((await place(page, turns - 10)).top! - before.top!)).toBeLessThanOrEqual(2);
+    // nothing new came in, and then something does
+    await expect(page.locator("[data-jump-pill]")).not.toContainText("New messages");
+    say("Something new.");
+    await expect(page.locator("[data-jump-pill]")).toContainText("New messages");
+    expect(Math.abs((await place(page, turns - 10)).top! - before.top!)).toBeLessThanOrEqual(2);
+    await page.locator("[data-jump-pill]").click();
+    await expect(page.locator("[data-answer]", { hasText: "Something new." })).toBeInViewport();
+  });
+
+  test(`${turns} turns: steps the hub folds stay open too, and are there when the new history shows`, async ({ openApp }) => {
+    const { page, hub, rewrite } = await openChat(openApp, turns, true);
+    await readAt(page, turns - 10);
+    const before = await place(page, turns - 10);
+    expect(before.open.length).toBeGreaterThanOrEqual(2);
+    await rewrite(renamed(hub.all));
+    await expect.poll(async () => (await place(page, turns - 10)).open).toEqual(before.open);
+    expect(Math.abs((await place(page, turns - 10)).top! - before.top!)).toBeLessThanOrEqual(2);
+    expect(hub.reads.filter((read) => read === "steps")).toHaveLength(1);
+    await expect(page.locator("[data-line]", { hasText: `Question ${turns - 10}:` }).locator("[data-action-row]")).toHaveCount(2);
+  });
+
+  test(`${turns} turns: the old rows stay and scroll while the new history is read, and the place is where the reader is then`, async ({ openApp }) => {
+    const { page, hub, rewrite } = await openChat(openApp, turns, true);
+    await readAt(page, turns - 10);
+    let go!: () => void;
+    const held = new Promise<void>((open) => { go = open; });
+    hub.answer = () => held;
+    await rewrite(renamed(hub.all));
+    await expect(page.locator("[data-user-bubble]", { hasText: `Question ${turns - 10}:` })).toBeInViewport();
+    await page.mouse.move(500, 300);
+    await page.mouse.wheel(0, 700);
+    await page.waitForTimeout(300);
+    const seen = await page.evaluate(() => {
+      const view = document.querySelector("[data-chat-scroll]")!, top = view.getBoundingClientRect().top;
+      const row = [...view.querySelectorAll("[data-user-bubble]")].find((el) => el.getBoundingClientRect().top > top)!;
+      return { turn: Number(/Question (\d+):/.exec(row.textContent!)![1]), top: row.getBoundingClientRect().top - top };
+    });
+    expect(seen.turn).toBeGreaterThan(turns - 10);
+    // steps opened meanwhile come with the new history, not from the old one's line numbers
+    await page.locator("[data-line]", { hasText: `Question ${seen.turn}:` }).locator("[data-work-group] > button").first().click();
+    await page.waitForTimeout(400);
+    expect(hub.reads).not.toContain("steps");
+    go();
+    await expect.poll(() => hub.reads.filter((read) => read === "older").length).toBeGreaterThan(0);
+    await expect(page.locator("[data-line]", { hasText: `Question ${seen.turn}:` }).locator("[data-action-row]")).toHaveCount(2);
+    await page.waitForTimeout(500);
+    expect(Math.abs((await place(page, seen.turn)).top! - seen.top)).toBeLessThanOrEqual(2);
+  });
+
+  test(`${turns} turns: when the message is gone from the new history, the nearest one before it takes its place`, async ({ openApp }) => {
+    const { page, hub, rewrite } = await openChat(openApp, turns);
+    await readAt(page, turns - 9);
+    await rewrite(renamed(without(hub.all, turns - 9)));
+    await expect(page.locator("[data-answer]", { hasText: `Answer ${turns - 10}.` })).toBeInViewport();
+    expect(await toEnd(page)).toBeGreaterThan(300);
+    // and nothing pages on to the chat's start by itself
+    const asked = hub.reads.length;
+    await page.waitForTimeout(800);
+    expect(hub.reads.length).toBe(asked);
+  });
+
   test(`${turns} turns: a history whose last turn changed keeps the reader's place and what they opened`, async ({ openApp }) => {
     const { page, hub, rewrite } = await openChat(openApp, turns);
     await readAt(page, turns - 10);

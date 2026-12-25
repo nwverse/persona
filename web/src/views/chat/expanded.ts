@@ -49,6 +49,24 @@ function setCapped<K, V>(map: Map<K, V>, key: K, value: V, limit = MAX_EXPANDED_
   }
 }
 
+/** A history told anew names its rows otherwise (history-carry.ts): each kept choice under a chat's scope moves to the
+ *  name `rename` gives its key, and goes when it gives none; opened ranges by their line numbers. */
+export function rekeyExpanded(scope: string, rename: (key: string) => string | undefined, renumber: (seq: number) => number | undefined) {
+  for (const map of [opened, liveOverrides]) {
+    const mine = [...map].filter(([key]) => key.startsWith(scope));
+    for (const [key] of mine) map.delete(key);
+    for (const [key, open] of mine) {
+      const to = rename(key.slice(scope.length));
+      if (to !== undefined) map.set(scope + to, open);
+    }
+  }
+  const ranges = foldRanges.get(scope)?.flatMap(([from, through]): [number, number][] => {
+    const [a, b] = [renumber(from), renumber(through)];
+    return a === undefined || b === undefined ? [] : [[a, b]];
+  });
+  if (ranges) foldRanges.set(scope, ranges);
+}
+
 export function openFoldRange(scope: string, from: number, through: number) {
   const prev = foldRanges.get(scope) ?? [];
   setCapped(foldRanges, scope, [...prev, [from, through]]);
