@@ -1,8 +1,10 @@
 package extmgr
 
-// Property tests for the rows of Agents → Bots (orcabots_rows.go). An app that pulls again only what it is told of shows
-// what the rows say, whatever happens to the bots and their computer, and is told of nothing that did not change. A
-// computer is read once at a time, and what is said of it during a read is read after it.
+// Property tests for the rows of Agents → Bots (orcabots_rows.go), driven through the manager's own reads and lists:
+//   - a computer's last answer has one row for each of its bots, whatever order it lists them in;
+//   - an app that pulls again only what it is told of shows what the rows say, whatever happens to the bots and their
+//     computer, and is told of nothing that did not change;
+//   - a computer is read once at a time, and what is said of it during a read is read after it.
 
 import (
 	"fmt"
@@ -90,6 +92,9 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 		}
 		rows := map[string]string{}
 		for _, s := range list {
+			if rows[s.ID] != "" {
+				rt.Fatalf("two rows of %s", s.ID)
+			}
 			rows[s.ID] = row(rt, s, nil)
 		}
 		return rows
@@ -107,9 +112,23 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 		h.agents.Updated("bot_mine", []string{agents.BotSessionKey})
 		told()
 		app := pull(rt)
+		shown := map[string]bool{"bot_mine:endpoint": true} // the bot registered by hand always has its row
+		read := func() {                                    // a read that is answered shows the bots of the roster
+			peer.set(func(p *orcaBotsPeer) {
+				if p.fail || !m.isOnline() {
+					return
+				}
+				shown = map[string]bool{"bot_mine:endpoint": true}
+				for _, b := range p.roster.Bots {
+					if b.BotID != "bot-1" {
+						shown[botSource(string(b.BotID), b.Name)+":endpoint"] = true
+					}
+				}
+			})
+		}
 		for range rapid.IntRange(1, 30).Draw(rt, "steps") {
 			before := said(rt)
-			step := rapid.SampledFrom([]string{"change", "change", "change", "look", "look", "told", "online", "answers", "Orca", "rename the computer", "poll"}).Draw(rt, "step")
+			step := rapid.SampledFrom([]string{"change", "change", "change", "another order", "look", "look", "told", "online", "answers", "Orca", "rename the computer", "poll"}).Draw(rt, "step")
 			switch step {
 			case "change":
 				var roster proto.OrcaBotRoster
@@ -118,11 +137,18 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 					roster.Bots = changeOrcaBot(rt, slices.Clone(roster.Bots))
 					peer.set(func(p *orcaBotsPeer) { p.roster = roster })
 				}
+			case "another order":
+				var roster proto.OrcaBotRoster
+				peer.set(func(p *orcaBotsPeer) { roster = p.roster })
+				roster.Bots = rapid.Permutation(roster.Bots).Draw(rt, "order")
+				peer.set(func(p *orcaBotsPeer) { p.roster = roster })
 			case "look":
 				h.discoverOrcaBots(ctx)
+				read()
 			case "told":
 				if h.readsOrcaBots(m) {
 					h.readOrcaBots(ctx, m)
+					read()
 				}
 			case "online":
 				online(!m.isOnline())
@@ -140,6 +166,9 @@ func TestRapidOrcaBotRowsReachTheApps(t *testing.T) {
 				h.agents.PollOnce(ctx)
 			}
 			now := said(rt)
+			if ids := slices.Collect(maps.Keys(now)); len(ids) != len(shown) || slices.ContainsFunc(ids, func(id string) bool { return !shown[id] }) {
+				rt.Fatalf("%s: rows of %v, the computer's last answer has %v", step, ids, shown)
+			}
 			for _, e := range told() {
 				ids := e["session_ids"].([]any)
 				if len(ids) == 0 { // the list itself: a bot came, went or has another name

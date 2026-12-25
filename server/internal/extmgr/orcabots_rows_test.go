@@ -135,6 +135,25 @@ func TestOrcaBotsTellOnlyWhatChanged(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Bot.Status != proto.BotIdle || list[0].PreviewText != "Nothing broke." || list[0].RankTimeMs != 3000 {
 		t.Fatalf("after its turn: %+v %v", list, err)
 	}
+
+	// What no row shows is no news: Markdown marks, the title of a chat, another order of the bots. A computer's new name
+	// is: it stands in the row of each of its bots.
+	peer.set(func(p *orcaBotsPeer) {
+		b := &p.roster.Bots[0]
+		b.LastSaid, b.HomeTitle = "The **fix** is ready.", "Another title"
+		slices.Reverse(p.roster.Bots)
+	})
+	h.discoverOrcaBots(t.Context())
+	if ids := toldOf(h, &seen); len(ids) != 0 {
+		t.Fatalf("no row says anything else, told of %v", ids)
+	}
+	h.machineByID("machine-b").listed.Store(&MachineConfig{ID: "machine-b", Name: "Studio"})
+	h.discoverOrcaBots(t.Context())
+	both := []string{botSource("bot-1", "Helper") + ":endpoint", botSource("bot-2", "Nightly") + ":endpoint"}
+	slices.Sort(both)
+	if ids := toldOf(h, &seen); !slices.Equal(ids, both) {
+		t.Fatalf("the computer has another name: told of %v, want %v", ids, both)
+	}
 }
 
 // A computer that goes offline keeps its bots, which say they cannot be reached, and are read again as soon as it is
