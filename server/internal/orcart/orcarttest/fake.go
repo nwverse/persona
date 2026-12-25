@@ -66,6 +66,8 @@ type Fake struct {
 	phones      map[string]bool
 	autoRestore any
 	journals    map[string]*Journal // the chats' journals by Orca session id (SetJournal)
+	// visuals are the files in the chats' own folders, by chat and name (SetVisual, SetVisualImage).
+	visuals map[string]map[string]fakeVisual
 }
 
 // fakeFit is a fit on a terminal: the client that made it and the size the terminal had before the first one.
@@ -271,6 +273,8 @@ func (f *Fake) answerLocked(method string, p map[string]any) any {
 			return j.Item(p)
 		}
 		return j.History(p)
+	case "agentSession.readVisual", "agentSession.readVisualImage":
+		return f.visualLocked(method, p)
 	case "terminal.getAutoRestoreFit":
 		return map[string]any{"ms": f.autoRestore}
 	case "terminal.resizeForClient", "terminal.restoreFit":
@@ -867,6 +871,8 @@ func validate(method string, p map[string]any) string {
 		return str("sessionId", true)
 	case "agentSession.cancel":
 		return envelopeOf(p)
+	case "agentSession.readVisual", "agentSession.readVisualImage":
+		return visualInvalid(method, p)
 	case "preflight.installedAgents":
 		return ""
 	case "agentSession.createSupport":
