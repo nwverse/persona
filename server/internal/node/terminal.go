@@ -132,6 +132,9 @@ func (n *Node) canFit() bool { return n.termManager().CanFit() }
 
 // onTerminalEvent forwards a phone-driven terminal event to the Manager.
 func (n *Node) onTerminalEvent(event string, params json.RawMessage) {
+	if n.codeHandoffs().AdmitEvent(context.Background(), event, params) != nil {
+		return // typed into a copy that is closed, or where no Agent runs
+	}
 	n.termManager().OnEvent(event, params)
 }
 

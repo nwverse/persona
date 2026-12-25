@@ -668,6 +668,11 @@ var TransferRoutes = []string{
 	"DELETE /api/v1/files/transfer/{id}",
 	// The audit of the Agents' file_transfer calls (internal/devices agent_transfer.go), full devices only.
 	"GET /api/v1/files/transfer-audit",
+	// Code handoffs (internal/devices code_handoff.go), full devices only; they go to the manager ?manager= names.
+	"GET /api/v1/code-handoffs",
+	"POST /api/v1/code-handoffs/{id}/return",
+	"POST /api/v1/code-handoffs/{id}/revoke",
+	"POST /api/v1/code-handoffs/{id}/discard",
 	// The audit of tunnels between computers (#18406, internal/devices net_audit.go), full devices only.
 	"GET /api/v1/net/audit",
 }

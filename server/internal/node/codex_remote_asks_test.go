@@ -4,10 +4,14 @@ package node
 
 import (
 	"encoding/json"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/workspace/codehandoff/handofftest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -598,4 +602,98 @@ func TestCodexRemotePlanExitOmitsReasoningEffortForNoEffortModel(t *testing.T) {
 	if _, hasEffort := settings["reasoning_effort"]; hasEffort {
 		t.Fatalf("plan continuation attached stale reasoning_effort for no-effort model: %v", settings)
 	}
+}
+
+// What a session in a lent copy may still get: the cases are in handofftest.
+
+func lentNode(t *testing.T, session string, end time.Time) (*Node, *runtimeHub, string) {
+	n, hub := runtimeNode(t)
+	tree := handofftest.Lend(t, n.dir, session, end)
+	n.agents["s1"] = host.Agent{PaneID: "w1:p1", Cwd: tree}
+	return n, hub, tree
+}
+
+func TestAnExpiredCopyTakesNoSessionCall(t *testing.T) {
+	n, _, tree := lentNode(t, "s1", time.Now().Add(-time.Second))
+	handofftest.NoCall(t, tree, n.home, n.handleMethod, n.sendLocked(t.Context(), "s1", "go on", nil, sendOpts{}), n.answerReaches)
+}
+
+func TestALateYesAllowsNothing(t *testing.T) {
+	handofftest.OpenAndExpired(t, func(t *testing.T, end time.Time, open bool) {
+		n, hub, tree := lentNode(t, "s1", end)
+		hub.resolve = handofftest.Yes
+		if res, ok, err := n.ask(t.Context(), handofftest.Card("s1", tree)); err != nil || ok != open || (res.Allow != nil) != open {
+			t.Errorf("%+v, %v, %v", res, ok, err)
+		}
+	})
+}
+
+func TestKeysTypedInAWatchedTerminalStopAtTheEnd(t *testing.T) {
+	handofftest.OpenAndExpired(t, func(t *testing.T, end time.Time, open bool) {
+		n, _, _ := lentNode(t, "s1", end)
+		c, s := &handofftest.Terminal{Control: &fakeTermControl{done: make(chan struct{})}}, newTestStream(func() {}, nil)
+		s.SetControl(c)
+		n.setTermStream("s1", s)
+		if n.onTerminalEvent("terminal.input", json.RawMessage(`{"session_id":"s1","text":"ls"}`)); (c.Got == "ls") != open {
+			t.Errorf("the terminal got %q", c.Got)
+		}
+	})
+}
+
+func TestAWaitingCodexKeepsItsEarlierID(t *testing.T) {
+	handofftest.OpenAndExpired(t, func(t *testing.T, end time.Time, open bool) {
+		wait, other := codexWaitID(), codexWaitID()
+		n, _, tree := lentNode(t, wait, end)
+		n.agents = map[string]host.Agent{"thread": {PaneID: "w1:p1", Cwd: tree}, "outside": {PaneID: "w1:p2", Cwd: n.home}}
+		n.codexAttached = map[string]codexAttach{wait: {thread: "thread", at: time.Now()}, other: {thread: "outside", at: time.Now()}}
+		handofftest.EarlierID(t, open, func(id string) error {
+			_, _, _, err := n.codeHandoffs().Admit(t.Context(), "session.send", json.RawMessage(`{"session_id":"`+id+`"}`))
+			return err
+		}, wait, other, func() { n.codexAttached[wait] = n.codexAttached[other]; delete(n.agents, "outside") })
+	})
+}
+
+func TestNothingIsTypedIntoAClosedCopy(t *testing.T) {
+	handofftest.OpenAndExpired(t, func(t *testing.T, end time.Time, open bool) {
+		n, _, tree := lentNode(t, "s1", end)
+		n.layouts = map[string]layout{host.Herdr: {panes: []host.Agent{{PaneID: "w1:p2", Cwd: tree}, {PaneID: "w1:p3", Cwd: n.home}}}}
+		handofftest.Typing{Prompt: n.hostPrompt, Text: n.sendText, Keys: n.sendKeys, Told: deliveryRefusal}.Check(t, open, []string{"w1:p1", "w1:p2"}, "w1:p3")
+	})
+}
+
+func TestACodexInAClosedCopyGetsNoTurn(t *testing.T) {
+	handofftest.OpenAndExpired(t, func(t *testing.T, end time.Time, open bool) {
+		n, hub, f, c, id := codexRemoteAskFixture(t)
+		tree := handofftest.Lend(t, n.dir, id, end)
+		if err := n.sendCodex(t.Context(), id, "go on", nil); (err == nil) != open || (f.count("turn/start") == 1) != open {
+			t.Errorf("%v, %d turns", err, f.count("turn/start"))
+		}
+		hub.answer = handofftest.Yes
+		if _, ok := c.askRemote(t.Context(), handofftest.Card(id, tree), ""); ok != open {
+			t.Errorf("the owner's yes counted: %v", ok)
+		}
+	})
+}
+
+func TestAnApprovedPlanStaysWithinTheGrant(t *testing.T) {
+	n, _, tree := lentNode(t, "s1", time.Now().Add(time.Hour))
+	n.state.put("reader", sessionState{DispatchReadonly: true})
+	handofftest.Plans(t, tree, "reader", n.planAfter)
+}
+
+func TestNoPreviewServerInACopy(t *testing.T) {
+	n, _, tree := lentNode(t, "s1", time.Now().Add(time.Hour))
+	for folder, refused := range map[string]bool{tree: true, n.home: false} {
+		if _, _, err := n.previewTerminal(t.Context(), "", "w1", folder, "web"); (handofftest.Code(err) == "code_handoff_denied") != refused {
+			t.Errorf("a preview server in %s got %v", folder, err)
+		}
+	}
+}
+
+func TestALateToolAnswerIsKept(t *testing.T) {
+	handofftest.LateTool(t, func(t *testing.T) (string, func(net.Conn)) {
+		n, hub := runtimeNode(t)
+		hub.answer = handofftest.Answer
+		return n.dir, func(c net.Conn) { n.serveSock(t.Context(), c) }
+	})
 }

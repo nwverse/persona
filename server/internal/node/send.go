@@ -228,6 +228,9 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 	if err := n.a2aSendReady(ctx, id); err != nil {
 		return err
 	}
+	if err := n.codeHandoffs().CheckSession(id, ""); err != nil { // it may have waited since it was let through
+		return err
+	}
 	if opts.WaitForEffort {
 		if err := n.terminalEdits().EffortBarrier(ctx, id); err != nil {
 			return err

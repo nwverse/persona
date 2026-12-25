@@ -192,7 +192,7 @@ func (c *codexRemote) askRemote(ctx context.Context, ix proto.Interaction, paren
 	res := reply.Resolution
 	fromSupervisor := reply.SupervisorDecision && parentSession != "" && ix.Kind == proto.IxPermission &&
 		res.AnsweredBy == proto.AnsweredByAssistant && res.Allow != nil && !res.Always && !res.Cancel
-	return res, codexask.ValidRemoteResolution(err, ctx.Err(), res, fromSupervisor, ix)
+	return res, codexask.ValidRemoteResolution(err, ctx.Err(), res, fromSupervisor, ix) && n.answerReaches(ix)
 }
 
 // confirmPlan waits off the app-server read loop.

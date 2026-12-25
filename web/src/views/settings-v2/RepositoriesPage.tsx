@@ -10,6 +10,7 @@ import { PageBoundary } from "../PageBoundary";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { Group, SettingsHint } from "../settings/SettingsParts";
 
+const CodeHandoffs = lazyPage(() => import("../../pages/code-handoffs/CodeHandoffs").then((m) => m.CodeHandoffs));
 const Repositories = lazyPage(() => import("../settings/Repositories").then((m) => m.Repositories));
 
 export interface RepositoriesPageProps {
@@ -38,6 +39,9 @@ export function RepositoriesPage({ manager }: RepositoriesPageProps) {
               }
             >
               <Repositories key={`${target}:${owner}`} manager={target} owner={owner} defaultExpanded />
+            </Suspense>
+            <Suspense fallback={null}>
+              <CodeHandoffs key={`${target}:${owner}`} manager={target} />
             </Suspense>
           </PageBoundary>
         )}

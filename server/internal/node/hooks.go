@@ -678,10 +678,35 @@ func (n *Node) watchAgent(ctx context.Context, req sockRequest) (context.Context
 // It fails with errNodeGone when the hub connection ends first: a resumable hook then asks the next node.
 func (n *Node) ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 	hooks.AfterEvent(ctx)
+	ask := n.askOnce
 	if c, ok := ctx.Value(codexApprovalOwner{}).(*codexConn); ok {
-		return c.askResumable(ctx, ix)
+		ask = c.askResumable
 	}
-	return n.askOnce(ctx, ix)
+	res, ok, err := ask(ctx, ix)
+	if ok && !n.answerReaches(ix) {
+		return proto.Resolution{}, false, nil
+	}
+	return res, ok, err
+}
+
+// planAfter is the mode a session goes on in after its plan was approved; in a lent copy it stays within the grant.
+func (n *Node) planAfter(ix proto.Interaction, res proto.Resolution, session string) string {
+	readonly := n.isDispatchReadonly(session)
+	mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, readonly)
+	if readonly {
+		return mode // held read-only by the hooks, also in a copy
+	}
+	return n.codeHandoffs().ModeWithin(session, ix.Cwd, mode)
+}
+
+// answerReaches reports whether an answer to ix still goes to its session: a yes that comes after a lent copy closed
+// allows nothing there.
+func (n *Node) answerReaches(ix proto.Interaction) bool {
+	err := n.codeHandoffs().CheckSession(ix.SessionID, ix.Cwd)
+	if err != nil {
+		n.logf("session %s: an answer was dropped: %v", short(ix.SessionID), err)
+	}
+	return err == nil
 }
 
 func (n *Node) askOnce(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
@@ -728,7 +753,7 @@ func isOnePasswordReadTool(name string) bool { return slices.Contains(onePasswor
 
 var callerTools = slices.Concat(assistantwire.AgentToolNames, assistantwire.A2AToolNames, onePasswordReadTools, []string{
 	"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel", assistantwire.ResourceLaneTool, assistantwire.ResourceLaneControlTool,
-	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer", larkgateport.OutboundDocPrepareToolName,
+	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer", "code_handoff", larkgateport.OutboundDocPrepareToolName,
 	assistantwire.KBAgentSearch, assistantwire.KBAgentRead, assistantwire.ExpandEventTool, assistantwire.AgentCommunicationTool, assistantwire.ArtifactToolName,
 })
 

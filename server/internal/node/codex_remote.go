@@ -1341,6 +1341,9 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 		}
 		return refusal("codex_read_only", err.Error(), nil)
 	}
+	if err := n.codeHandoffs().CheckSession(id, ""); err != nil {
+		return err
+	}
 	if codexCompactCommand(text, images) { // Codex's own command, not words for the model (codex_remote_compact.go)
 		return n.compactCodex(ctx, id)
 	}
@@ -1382,6 +1385,9 @@ func (n *Node) sendCodexInput(ctx context.Context, id, text string, images []pro
 	}
 	if c != previous || t.permissions.Uncertain() {
 		return codexSettingsUnknown(ctx)
+	}
+	if err := n.codeHandoffs().CheckSession(id, ""); err != nil { // after every wait above
+		return err
 	}
 
 	params := map[string]any{"threadId": t.id, "input": input}

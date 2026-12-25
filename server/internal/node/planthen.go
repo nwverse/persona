@@ -79,7 +79,7 @@ func (n *Node) clearPlanSelfEntered(id string) {
 }
 func (n *Node) resolvePlanApproval(id, from string, ix proto.Interaction, res proto.Resolution, desktop bool) string {
 	n.clearPlanSelfEntered(id)
-	mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(id))
+	mode := n.planAfter(ix, res, id)
 	if desktop {
 		mode = desktopStartMode(mode) // Desktop drops bypassPermissions, including a saved plan_then choice.
 	}

@@ -340,6 +340,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 // connection did) a resident node hands its conversations over; any other node stops them and returns once they have
 // exited (stopAtConnectionEnd).
 func (n *Node) reapAssistants(ctx context.Context) {
+	go n.codeHandoffs().Watch(ctx)
 	nodeassistant.ReapAssistants(w122Deps{n: n}, ctx)
 }
 

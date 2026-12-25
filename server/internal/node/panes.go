@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
+	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -273,6 +274,9 @@ func (n *Node) newShell(ctx context.Context, kind, ws, dir string) (proto.NewShe
 	cwd := cmp.Or(start, space.Cwd)
 	if cwd == "" { // a workspace the host reports no directory for: the home directory, like a new terminal window
 		cwd, _ = os.UserHomeDir()
+	}
+	if n.codeHandoffs().Contains(cwd) {
+		return proto.NewShellResult{}, refusal(repository.CodeHandoffDenied, "only an Agent session can be opened in a handed-off copy", nil)
 	}
 	target := ws
 	if _, places := launch.(shellOpener); places && picked {

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
+	repository "github.com/nwverse/persona/server/internal/repositorywire"
 )
 
 // What the terminal browser's and the sidebar's context menus change on a computer (docs/integrations/terminal.md "Node menus"):
@@ -200,6 +201,9 @@ func (n *Node) splitPane(ctx context.Context, pane, direction string) (proto.Pan
 	sp, ref, err := paneCap[host.Splitter](n, pane)
 	if err != nil {
 		return proto.PaneSplitResult{}, err
+	}
+	if n.codeHandoffs().Contains(paneDir(p)) {
+		return proto.PaneSplitResult{}, refusal(repository.CodeHandoffDenied, "only an Agent session can be opened in a handed-off copy", nil)
 	}
 	created, err := sp.Split(ctx, ref, direction, paneDir(p))
 	if err != nil {
