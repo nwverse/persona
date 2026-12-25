@@ -14,9 +14,11 @@ import { agentsChanged, personalAgentDraftKey, refreshAgentSessions, resetAgents
 import { storedPageDraft, storePageDraft } from "../lib/drafts";
 import type { Route } from "../lib/router";
 import { sidebarScrollHeld, stepSidebarRow } from "../lib/sidebar-api";
-import { stateName } from "../lib/state-labels";
+import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display";
+import { stateCount, stateName } from "../lib/state-labels";
 import { refresh, reset } from "../lib/store";
 import { Sidebar } from "./shell/navigation/Sidebar";
+import { NAV_CONVERSATION_ROW_SECONDARY_HINTS, NAV_CONVERSATION_ROW_TIMESTAMP } from "./sidebar-placements";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -113,6 +115,21 @@ describe("a bot in the sidebar", () => {
     expect(rowOf("Research bot").getAttribute("aria-current")).toBe("page");
     expect(rowOf("Nightly notes").getAttribute("aria-current")).toBe("page");
     expect(rowOf("Review bot").getAttribute("aria-current")).toBeNull();
+  });
+
+  it("keeps to the sidebar's row display: no line without its hints, no time without its timestamps, always the count", async () => {
+    listed = [bot("research", "Research bot", { status: "needs_you", needsYou: 2, ask: "Merge the fix today?" }), { ...bot("review", "Review bot"), previewText: "All green.", rankTimeMs: Date.now() - 300_000 }];
+    await act(async () => { await refreshAgentSessions(); });
+    await draw({ name: "home" });
+    const placed = (id: string) => rows().filter((a) => a.querySelector(`[data-ui-placement="${id}"]`)).map((a) => a.getAttribute("href"));
+    expect(placed(NAV_CONVERSATION_ROW_SECONDARY_HINTS)).toEqual(["/s/studio/chat-research", "/s/studio/chat-review"]);
+    expect(placed(NAV_CONVERSATION_ROW_TIMESTAMP)).toEqual(["/s/studio/chat-review"]);
+    act(() => { setSidebarRowDisplayOption("secondaryHints", false); setSidebarRowDisplayOption("timestamp", false); });
+    expect(rowOf("Research bot").querySelector("[data-bot-line], time")).toBeNull();
+    expect(rowOf("Review bot").querySelector("[data-bot-line], time")).toBeNull();
+    expect(rowOf("Research bot").querySelector(`[title="${stateCount("needs_you", 2)}"]`)).toBeTruthy();
+    act(() => resetSidebarRowDisplay());
+    expect(rowOf("Review bot").querySelector("[data-bot-line]")?.textContent).toBe("All green.");
   });
 
   it("lets the previous / next row shortcut walk past a chat that has two rows", async () => {

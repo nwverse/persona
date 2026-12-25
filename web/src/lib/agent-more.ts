@@ -201,34 +201,31 @@ export function blockView(b: AgentBlock, role = "assistant"): SaidBlock | WorkSt
   return stepOf(b, STEP_OF[type] ?? "other");
 }
 
-/** A row of the page: what one message says, or everything an agent did on the way in one turn. A step's `key` is its
- *  message and its place there: by it an opened line stays open while its turn grows, at either end. */
-export type PageRow =
-  | { kind: "said"; key: string; message: AgentMessage; blocks: SaidBlock[] }
-  | { kind: "work"; key: string; steps: { key: string; step: WorkStep }[] };
+/** Everything an agent did on the way in one turn. A step's `key` is its message and its place there: by it an opened
+ *  line stays open while its turn grows, at either end. */
+export type TurnWork = { kind: "tool"; steps: { key: string; step: WorkStep }[] };
+/** A row of the page: a message and what it draws, in order: its own words, and its turn's work if that began in it. */
+export type PageRow = { m: AgentMessage; parts: (SaidBlock | TurnWork)[] };
 
-/** The page's rows, in order. A turn runs from one message of the user's to the next, and its steps are one row, where the
- *  first of them came (super rule 2); every message keeps its own words. */
+/** The page's rows, in order. A turn runs from one message of the user's to the next, and all its steps are one part, where
+ *  the first of them came (super rule 2); every message keeps its own words. A message with neither has no row. */
 export function pageRows(messages: readonly AgentMessage[]): PageRow[] {
-  const rows: PageRow[] = [];
-  let work: Extract<PageRow, { kind: "work" }> | undefined;
-  for (const message of messages) {
-    if (message.role === "user") work = undefined;
-    let said: SaidBlock[] | undefined;
-    for (const [i, b] of (message.blocks ?? []).entries()) {
-      const v = blockView(b, message.role);
+  let work: TurnWork | undefined;
+  return messages.map((m) => {
+    if (m.role === "user") work = undefined;
+    const parts: PageRow["parts"] = [];
+    for (const [i, b] of (m.blocks ?? []).entries()) {
+      const v = blockView(b, m.role);
       if ((v.kind === "text" || (v.kind === "step" && v.of === "thinking")) && !v.text.trim()) continue; // no words: nothing said, no thought
       if (v.kind !== "step") {
-        if (!said) rows.push({ kind: "said", key: message.externalId, message, blocks: (said = []) });
-        said.push(v);
+        parts.push(v);
         continue;
       }
-      const key = `${message.externalId}/${i}`;
-      if (!work) rows.push((work = { kind: "work", key: `work:${key}`, steps: [] }));
-      work.steps.push({ key, step: v });
+      if (!work) parts.push((work = { kind: "tool", steps: [] }));
+      work.steps.push({ key: `${m.externalId}/${i}`, step: v });
     }
-  }
-  return rows;
+    return { m, parts };
+  }).filter((row) => row.parts.length);
 }
 
 export function onAgentsChanged(l: (ids: string[]) => void) {

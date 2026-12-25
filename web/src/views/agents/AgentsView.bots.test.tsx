@@ -109,6 +109,19 @@ describe.each([["paged", ["sessions_list"]], ["legacy", []]])("bots in the %s li
     await act(async () => link("Research bot").click());
     expect(location.pathname).toBe("/s/studio/6f1c");
   });
+
+  it("have the words left on a bot's own page in its chat's box once there is one", async () => {
+    state.features = features;
+    history.replaceState(null, "", "/a");
+    storePageDraft(personalAgentDraftKey("bot_orca-1:endpoint"), "Also check the changelog");
+    state.list.sessions = [bot()];
+    await open(<AgentsView onToggleSidebar={() => {}} />);
+    expect(storedPageDraft(personalAgentDraftKey("bot_orca-1:endpoint"))).toBe("Also check the changelog");
+    state.list = { ...state.list, sessions: [bot({ sessionId: "6f1c" })] };
+    await open(<AgentsView onToggleSidebar={() => {}} />);
+    expect(storedPageDraft("studio/6f1c")).toBe("Also check the changelog");
+    expect(storedPageDraft(personalAgentDraftKey("bot_orca-1:endpoint"))).toBe("");
+  });
 });
 
 describe("the address of a bot whose chat the hub names", () => {

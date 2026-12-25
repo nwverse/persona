@@ -69,9 +69,10 @@ describe("pageRows", () => {
   const msg = (id: string, role: string, ...blocks: AgentMessage["blocks"]): AgentMessage => ({ externalId: id, role, blocks, createTimeMs: 1, position: 1 });
   const text = (x: string) => ({ type: "text", text: x });
   const tool = (name: string) => ({ type: "tool-call", name });
-  const shape = (messages: AgentMessage[]) => pageRows(messages).map((r) => (r.kind === "said" ? `${r.key}: ${r.blocks.map((b) => (b.kind === "text" ? b.text : b.kind)).join(" + ")}` : `[${r.steps.map(({ step }) => step.name || step.of).join(" ")}]`));
+  // a row as "message: its words | [its turn's steps]", in the order it draws them
+  const shape = (messages: AgentMessage[]) => pageRows(messages).map((r) => `${r.m.externalId}: ${r.parts.map((p) => (p.kind === "tool" ? `[${p.steps.map(({ step }) => step.name || step.of).join(" ")}]` : p.kind === "text" ? p.text : p.kind)).join(" | ")}`);
 
-  it("keeps one row of steps a turn, where the first of them came, and every message's own words", () => {
+  it("keeps a turn's steps together, where the first of them came, and every message's own words", () => {
     expect(shape([
       msg("u1", "user", text("Fix it")),
       msg("r1", "reasoning", text("Look at the diff first.")),
@@ -80,15 +81,15 @@ describe("pageRows", () => {
       msg("s1", "system", { type: "background-task", state: "completed", summary: "Built" }),
       msg("u2", "user", text("Thanks")),
       msg("a3", "assistant", tool("notes"), text("Any time.")),
-    ])).toEqual(["u1: Fix it", "[thinking shell result background]", "a1: On it.", "a2: Fixed.", "u2: Thanks", "[notes]", "a3: Any time."]);
+    ])).toEqual(["u1: Fix it", "r1: [thinking shell result background]", "a1: On it.", "a2: Fixed.", "u2: Thanks", "a3: [notes] | Any time."]);
   });
 
   it("puts words said before the first step before it", () => {
-    expect(shape([msg("a1", "assistant", text("Let me look."), tool("shell")), msg("a2", "assistant", text("Done."))])).toEqual(["a1: Let me look.", "[shell]", "a2: Done."]);
+    expect(shape([msg("a1", "assistant", text("Let me look."), tool("shell")), msg("a2", "assistant", text("Done."))])).toEqual(["a1: Let me look. | [shell]", "a2: Done."]);
   });
 
   it("knows each step by its message and its place there, however its turn grows at either end", () => {
-    const keys = (messages: AgentMessage[]) => pageRows(messages).flatMap((r) => (r.kind === "work" ? r.steps.map((s) => `${s.key} ${s.step.name}`) : []));
+    const keys = (messages: AgentMessage[]) => pageRows(messages).flatMap((r) => r.parts.flatMap((p) => (p.kind === "tool" ? p.steps.map((s) => `${s.key} ${s.step.name}`) : [])));
     const tail = [msg("a2", "assistant", tool("read")), msg("a3", "assistant", text("Next."), tool("shell"), tool("shell"))];
     expect(keys(tail)).toEqual(["a2/0 read", "a3/1 shell", "a3/2 shell"]);
     expect(keys([msg("u1", "user", text("Fix it")), msg("a1", "assistant", tool("list")), ...tail, msg("a4", "assistant", tool("write"))])).toEqual(["a1/0 list", ...keys(tail), "a4/0 write"]);

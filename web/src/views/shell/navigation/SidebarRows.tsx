@@ -1523,6 +1523,15 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
   // a bot whose chat the hub names opens that chat (#41197)
   const to = agentRoute(s);
   const chat = to.name === "session" ? to : undefined;
+  const alongToChat = () => {
+    if (chat) {
+      takeDraftAlong(s.id, chat);
+      // the chat may have a row of its own in the Agents list: the sidebar stays at this one
+      holdSidebarScroll(sessionRowKey(chat.mid, chat.sid));
+    }
+    return false; // the row's route opens as any other's
+  };
+  const rowDisplay = useConversationRowDisplay();
   const unread = s.unreadCount > 0;
   const title = s.title || t("lib-format.untitled_session");
   return (
@@ -1536,14 +1545,7 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
         onPointerDown={chat && ((e) => {
           if (e.button === 0 && !active && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) prefetchSessionItems(chat.mid, chat.sid);
         })}
-        onClick={(e) => {
-          if (chat) {
-            takeDraftAlong(s.id, chat);
-            // the chat may have a row of its own in the Agents list: the sidebar stays at this one
-            holdSidebarScroll(sessionRowKey(chat.mid, chat.sid));
-          }
-          go(to)(e);
-        }}
+        onClick={go(to, alongToChat)}
         {...sidebarRowHover(() => ({ title, agent: s }))}
         onMouseEnter={() => hover(k)}
         onFocus={() => hover(k)}
@@ -1551,7 +1553,7 @@ export const AgentRow = memo(function AgentRow({ s, reg, hover, active, go, pinn
         aria-current={active ? "page" : undefined}
         className={cx(NAV_ROW_CLASS, "transition-transform duration-100 active:scale-[0.98] [@media(hover:none)]:pr-11", active && cx(CURRENT_ROW, "pr-7"))}
       >
-        {s.bot ? <BotRow s={s} open={active} ring="canvas" /> : (
+        {s.bot ? <BotRow s={s} open={active} ring="canvas" line={rowDisplay.secondaryHints} time={rowDisplay.timestamp} placementId={NAV_CONVERSATION_ROW_SECONDARY_HINTS} timePlacementId={NAV_CONVERSATION_ROW_TIMESTAMP} /> : (
           <>
             <AgentAvatar s={s} size={16} />
             <span className={cx("min-w-0 flex-1 truncate text-[13px]", active || unread ? "font-medium text-ink" : "text-ink-2")}>{title}</span>
