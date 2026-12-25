@@ -3,6 +3,7 @@ package orcahost
 import (
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -230,25 +231,35 @@ func TestBotRosterCountsWhatWaitsItself(t *testing.T) {
 	}
 }
 
-// A question whose answer the bot has waits on the owner no more, although Orca goes on counting it, and so while the
-// bot's items cannot be read. One that was handed back waits as before.
+// A question whose answer the bot has waits on the owner no more, although Orca goes on listing and counting it. The bot's
+// other questions do, and so does one that was handed back; one put off waits neither way.
 func TestBotRosterLeavesOutAnsweredQuestions(t *testing.T) {
 	f := newRosterFake(t)
+	notes := map[string]any{"uid": "notes", "status": "needs_you", "question": map[string]any{"eventId": "e7", "gist": "Publish the notes?", "text": "Publish the notes?"}}
+	f.items["asks"]["items"] = append([]any{notes}, f.items["asks"]["items"].([]any)...) // then "later", put off, and "fix"
+	items, needs := f.items, map[string]any{"asks": 2}
 	var r BotRoster
-	f.kept = []orcawire.BotQuestion{{Key: "fix/e4", Bot: "asks", Done: true}, {Key: "watch/e1", Bot: "runs", Done: true, Reached: true}}
-	items := f.items
 	for _, step := range []struct {
-		name             string
-		answered, unread bool
-		needs            int
-		ask              string
+		name, answered    string // answered: the keys of the questions whose answer the bot has
+		uncounted, unread bool   // Orca does not say how many wait; the items cannot be read
+		needs             int
+		ask               string
 	}{
-		{"handed back", false, false, 1, "Merge it today?"},
-		{"handed back, and its items cannot be read", false, true, 1, ""},
-		{"answered", true, false, 0, ""},
-		{"answered, and its items cannot be read", true, true, 0, ""},
+		{"all handed back", "", false, false, 2, "Publish the notes?"},
+		{"the newest is answered", "notes/e7", false, false, 1, "Merge it today?"},
+		{"the newest is answered, and Orca counts nothing", "notes/e7", true, false, 1, "Merge it today?"},
+		{"the newest is answered, and the items cannot be read", "notes/e7", false, true, 1, ""},
+		{"the one put off is answered", "later/e9", false, false, 2, "Publish the notes?"},
+		{"all are answered", "notes/e7 fix/e4", false, false, 0, ""},
+		{"all are answered, and the items cannot be read", "notes/e7 fix/e4", false, true, 0, ""},
 	} {
-		f.kept[0].Reached, f.items = step.answered, items
+		f.items, f.needs, f.kept = items, needs, []orcawire.BotQuestion{{Key: "watch/e1", Bot: "runs", Done: true, Reached: true}}
+		for _, key := range []string{"notes/e7", "later/e9", "fix/e4"} {
+			f.kept = append(f.kept, orcawire.BotQuestion{Key: key, Bot: "asks", Done: true, Reached: strings.Contains(step.answered, key)})
+		}
+		if step.uncounted {
+			f.needs = nil
+		}
 		if step.unread {
 			f.items = nil
 		}

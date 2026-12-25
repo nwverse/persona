@@ -37,7 +37,7 @@ func TestRapidOrcaItemOptions(t *testing.T) {
 				// The words a client shows of an option, and whether it tags it "Recommended" (web optionDisplay, iOS
 				// QuestionOption.display).
 				words, tagged := strings.CutSuffix(q.Options[j].Label, " (Recommended)")
-				if tagged != (r.Recommended || strings.HasSuffix(r.Label, "(Recommended)")) || !strings.HasPrefix(r.Label, words) {
+				if tagged != (r.Recommended || strings.HasSuffix(r.Label, "(Recommended)")) || !strings.HasPrefix(r.Label, words) || strings.Count(q.Options[j].Label, "(Recommended)") > 1 {
 					t.Fatalf("option %q for the reply %+v", q.Options[j].Label, r)
 				}
 				if (d.Multi || len(own) == 0) && rapid.Bool().Draw(t, "picked") {
