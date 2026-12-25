@@ -76,6 +76,22 @@ func TestQuickMetaTailWithoutAnExchange(t *testing.T) {
 	}
 }
 
+// The quiet end of an Orca chat's turn stands when a line that fills the tail comes after it, read for the first time or
+// again: what is shown is still what the Agent said before that turn, and what it asked.
+func TestQuickMetaQuietEndBeforeTheTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.jsonl")
+	lines := append(twoTurns[:len(twoTurns):len(twoTurns)],
+		`{"type":"user","entrypoint":"orca","uuid":"u3","timestamp":"2026-11-04T02:00:00Z","message":{"role":"user","content":"[Orca sent this automation run. No person sent a new message.]\n\nLook at the inbox."}}`,
+		`{"type":"assistant","entrypoint":"orca","uuid":"a3","timestamp":"2026-11-04T02:00:05Z","message":{"id":"m3","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"NO_REPLY"}]}}`)
+	before := readQuickMeta(path, writeLines(t, path, lines))
+	st := writeLines(t, path, append(lines, requestBlob()))
+	for name, m := range map[string]quickMeta{"at the end": before, "first read": readQuickMeta(path, st), "read again": readQuickMetaSince(path, st, before)} {
+		if !m.quietEnd || m.lastText != "Both are done.\n\nWhich one should ship first?" || m.asks != "Which one should ship first?" || !m.saidAt.Equal(secondAnswer) {
+			t.Errorf("%s: quiet %v, %q said at %v, asks %q", name, m.quietEnd, m.lastText, m.saidAt, m.asks)
+		}
+	}
+}
+
 // The transcript's last exchange is a line bigger than the tail (a screenshot's result), which the tail's start
 // cuts: it is the last exchange, and its turn is still open. With a hook's summary after it, as Claude Code writes
 // when the turn stops there, the same.
