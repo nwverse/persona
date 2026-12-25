@@ -761,9 +761,9 @@ func TestWriteMinutesBackfillBatchCapAndEventGranularity(t *testing.T) {
 	e.Changed = func(c kb.Change) { changes = append(changes, c) }
 	e.ObserveChanges()
 
-	// Round 1: fresh due recording emits "metadata"; backfill caps at BackfillBatchLimit and emits "link_backfill".
+	// First pass: fresh due recording emits "metadata"; backfill caps at BackfillBatchLimit and emits "link_backfill".
 	e.WriteMinutes(t.Context(), 0)
-	var dueEvents, backfillEventsRound1 []kb.Change
+	var dueEvents, backfillEventsFirst []kb.Change
 	for _, c := range changes {
 		if c.ID == alreadyID {
 			t.Fatalf("already-linked recording emitted unexpected event: %+v", c)
@@ -772,37 +772,37 @@ func TestWriteMinutesBackfillBatchCapAndEventGranularity(t *testing.T) {
 			dueEvents = append(dueEvents, c)
 			continue
 		}
-		backfillEventsRound1 = append(backfillEventsRound1, c)
+		backfillEventsFirst = append(backfillEventsFirst, c)
 	}
 	if len(dueEvents) != 1 || dueEvents[0].What != string(recordingwire.ChangeMetadata) {
 		t.Fatalf("due recording events = %+v, want single metadata event", dueEvents)
 	}
-	if len(backfillEventsRound1) != recordingwire.BackfillBatchLimit {
-		t.Fatalf("round 1 backfill events = %d, want %d", len(backfillEventsRound1), recordingwire.BackfillBatchLimit)
+	if len(backfillEventsFirst) != recordingwire.BackfillBatchLimit {
+		t.Fatalf("first pass backfill events = %d, want %d", len(backfillEventsFirst), recordingwire.BackfillBatchLimit)
 	}
-	for _, c := range backfillEventsRound1 {
+	for _, c := range backfillEventsFirst {
 		if c.Kind != recordingwire.KindRecording || c.What != string(recordingwire.ChangeLinkBackfill) {
-			t.Fatalf("round 1 backfill event = %+v, want recordings/link_backfill", c)
+			t.Fatalf("first pass backfill event = %+v, want recordings/link_backfill", c)
 		}
 	}
 
-	// Round 2: remaining 5 historical recordings are backfilled.
+	// Second pass: remaining 5 historical recordings are backfilled.
 	changes = nil
 	e.WriteMinutes(t.Context(), 0)
 	if len(changes) != 5 {
-		t.Fatalf("round 2 backfill events = %d, want 5", len(changes))
+		t.Fatalf("second pass backfill events = %d, want 5", len(changes))
 	}
 	for _, c := range changes {
 		if c.Kind != recordingwire.KindRecording || c.What != string(recordingwire.ChangeLinkBackfill) {
-			t.Fatalf("round 2 backfill event = %+v, want recordings/link_backfill", c)
+			t.Fatalf("second pass backfill event = %+v, want recordings/link_backfill", c)
 		}
 	}
 
-	// Round 3: idempotent no-op, zero writes and zero events.
+	// Third pass: idempotent no-op, zero writes and zero events.
 	changes = nil
 	e.WriteMinutes(t.Context(), 0)
 	if len(changes) != 0 {
-		t.Fatalf("round 3 emitted unexpected events: %+v", changes)
+		t.Fatalf("third pass emitted unexpected events: %+v", changes)
 	}
 
 	// Every historical recording is now linked with MatchVersionSpanOverlap.

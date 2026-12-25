@@ -300,7 +300,11 @@ func (e *engine) matchRecordings(ctx context.Context, now time.Time) {
 	for _, id := range due {
 		st.recMu.Lock()
 		if r, ok := st.Recording(id); ok && r.CanMatchCalendar() && r.MatchedRev < r.Revision {
-			recordingwire.DetachCalendarLinks(r)
+			for _, old := range []*MeetingRef{r.Meeting, r.ImportedMeeting} {
+				if old != nil {
+					r.Items = removeStrings(r.Items, []string{string(old.Kind) + "/" + string(old.ID)})
+				}
+			}
 			it := matchCalendar(r, events, meetings)
 			if it == nil && r.Meeting == nil && now.Sub(recordingEnd(r)) < minutesMatchWait {
 				st.recMu.Unlock()
@@ -321,24 +325,19 @@ func (e *engine) matchRecordings(ctx context.Context, now time.Time) {
 		}
 		st.recMu.Unlock()
 	}
+	// Historical backfill is capped and paced per round so large libraries never burst disk I/O.
+	matchBackfill := func(r *Recording) (recordingwire.CalendarKind, recordingwire.ItemID, string, bool) {
+		it := matchCalendar(r, events, meetings)
+		if it == nil {
+			return "", "", "", false
+		}
+		return recordingwire.CalendarKind(it.Kind), recordingwire.ItemID(it.ID), oneLine(it.Title), true
+	}
 	e.backfill.Run(ctx, backfill, func(id string) bool {
 		r, ok := st.Recording(id)
 		return ok && recordingwire.CanBackfillCalendarMatch(r) && matchCalendar(r, events, meetings) != nil
 	}, func(id string) bool {
-		st.recMu.Lock()
-		defer st.recMu.Unlock()
-		if r, ok := st.Recording(id); ok && recordingwire.CanBackfillCalendarMatch(r) {
-			if it := matchCalendar(r, events, meetings); it != nil {
-				if recordingwire.ApplyBackfillCalendarMatch(r, recordingwire.CalendarKind(it.Kind), recordingwire.ItemID(it.ID), oneLine(it.Title)) {
-					r.Name = st.recordingName(r)
-				}
-				if st.core.PutMetaChange(r, recordingwire.ChangeLinkBackfill) == nil {
-					e.index(KindRecording, string(r.ID), r.Name, r.Tagging, r.OneLine, r.StartedAt)
-				}
-				return true
-			}
-		}
-		return false
+		return recordingwire.BackfillCalendarMatch(st.core, recordingwire.ID(id), matchBackfill)
 	})
 	for _, id := range late {
 		st.recMu.Lock()

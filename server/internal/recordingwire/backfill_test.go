@@ -103,30 +103,30 @@ func TestBackfillPacerBatchLimitMultiRoundAndSkipNonMatching(t *testing.T) {
 		return round
 	}
 
-	// Round 1: 3 writes, 2 waits (no wait before first write, no wait for skipped items, no trailing wait).
+	// First pass: 3 writes, 2 waits (no wait before first write, no wait for skipped items, no trailing wait).
 	r1 := runRound()
 	if !slices.Equal(r1, []string{"m-1", "m-2", "m-3"}) {
-		t.Fatalf("round 1 = %v, want [m-1 m-2 m-3]", r1)
+		t.Fatalf("first pass = %v, want [m-1 m-2 m-3]", r1)
 	}
 	if len(waitCalls) != 2 {
-		t.Fatalf("round 1 waits = %d, want 2", len(waitCalls))
+		t.Fatalf("first pass waits = %d, want 2", len(waitCalls))
 	}
 
-	// Round 2: remaining 2 writes, 1 wait.
+	// Second pass: remaining 2 writes, 1 wait.
 	waitCalls = nil
 	r2 := runRound()
 	if !slices.Equal(r2, []string{"m-4", "m-5"}) {
-		t.Fatalf("round 2 = %v, want [m-4 m-5]", r2)
+		t.Fatalf("second pass = %v, want [m-4 m-5]", r2)
 	}
 	if len(waitCalls) != 1 {
-		t.Fatalf("round 2 waits = %d, want 1", len(waitCalls))
+		t.Fatalf("second pass waits = %d, want 1", len(waitCalls))
 	}
 
-	// Round 3: idempotent no-op, 0 writes and 0 waits.
+	// Third pass: idempotent no-op, 0 writes and 0 waits.
 	waitCalls = nil
 	r3 := runRound()
 	if len(r3) != 0 || len(waitCalls) != 0 {
-		t.Fatalf("round 3 wrote=%v waits=%d, want empty/0", r3, len(waitCalls))
+		t.Fatalf("third pass wrote=%v waits=%d, want empty/0", r3, len(waitCalls))
 	}
 }
 

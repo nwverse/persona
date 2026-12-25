@@ -423,25 +423,25 @@ func TestMatchRecordingsBackfillBatchLimitAndMultiRoundResume(t *testing.T) {
 		},
 	}
 
-	// Round 1: 3 newest matched entries, 2 inter-write waits.
+	// First pass: 3 newest matched entries, 2 inter-write waits.
 	eng.matchRecordings(t.Context(), core.now)
 	if core.puts != 3 || waits != 2 {
-		t.Fatalf("round 1: puts=%d waits=%d, want 3/2", core.puts, waits)
+		t.Fatalf("first pass: puts=%d waits=%d, want 3/2", core.puts, waits)
 	}
-	// Round 2: next 3 matched entries, 2 more waits (total 6 puts, 4 waits).
+	// Second pass: next 3 matched entries, 2 more waits (total 6 puts, 4 waits).
 	eng.matchRecordings(t.Context(), core.now)
 	if core.puts != 6 || waits != 4 {
-		t.Fatalf("round 2: puts=%d waits=%d, want 6/4", core.puts, waits)
+		t.Fatalf("second pass: puts=%d waits=%d, want 6/4", core.puts, waits)
 	}
-	// Round 3: final 2 matched entries, 1 more wait (total 8 puts, 5 waits).
+	// Third pass: final 2 matched entries, 1 more wait (total 8 puts, 5 waits).
 	eng.matchRecordings(t.Context(), core.now)
 	if core.puts != 8 || waits != 5 {
-		t.Fatalf("round 3: puts=%d waits=%d, want 8/5", core.puts, waits)
+		t.Fatalf("third pass: puts=%d waits=%d, want 8/5", core.puts, waits)
 	}
-	// Round 4: idempotent no-op, zero extra writes or waits.
+	// Fourth pass: idempotent no-op, zero extra writes or waits.
 	eng.matchRecordings(t.Context(), core.now)
 	if core.puts != 8 || waits != 5 {
-		t.Fatalf("round 4: puts=%d waits=%d, want 8/5", core.puts, waits)
+		t.Fatalf("fourth pass: puts=%d waits=%d, want 8/5", core.puts, waits)
 	}
 
 	gotOrder := make([]recordingwire.ID, 0, len(core.changes))

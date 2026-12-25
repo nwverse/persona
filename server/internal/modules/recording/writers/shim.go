@@ -62,7 +62,9 @@ type engine struct {
 	// minutesCall and minutesPart are the runes of transcript one minutes call and one part read (tests); 0:
 	// minutesOneCall and minutesChunk.
 	minutesCall, minutesPart int
-	backfill                 recordingwire.BackfillPacer
+	// backfill bounds and paces historical calendar-link backfill writes per matchRecordings round (tests may
+	// override; zero uses recordingwire defaults).
+	backfill recordingwire.BackfillPacer
 }
 
 // store is the knowledge base's store as the writers see it: the port, the store's locks under their names, and the
@@ -365,6 +367,9 @@ func fold(s string) string                  { return norm.NFC.String(strings.ToL
 func seconds(sec float64) time.Duration     { return time.Duration(sec * float64(time.Second)) }
 func oneLine(s string) string               { return clip(strings.Join(strings.Fields(s), " "), 200) }
 func clipRunes(s string, n int) string      { return clip(strings.Join(strings.Fields(s), " "), n) }
+func removeStrings(list, remove []string) []string {
+	return slices.DeleteFunc(slices.Clone(list), func(v string) bool { return slices.Contains(remove, v) })
+}
 
 func addUnique(list []string, v ...string) []string {
 	for _, x := range v {

@@ -168,14 +168,29 @@ func ApplyBackfillCalendarMatch(r *Recording, kind CalendarKind, id ItemID, name
 	return ShouldUpdateBackfillName(r)
 }
 
-// DetachCalendarLinks removes r's current Meeting and ImportedMeeting references from r.Items.
-func DetachCalendarLinks(r *Recording) {
-	for _, old := range []*MeetingRef{r.Meeting, r.ImportedMeeting} {
-		if old != nil {
-			ref := string(old.Kind) + "/" + string(old.ID)
-			r.Items = slices.DeleteFunc(slices.Clone(r.Items), func(s string) bool { return s == ref })
-		}
+// BackfillCalendarMatch runs the locked single-recording historical calendar-link backfill step: it re-checks
+// eligibility under Locks().Recordings, matches via match, applies the link without altering existing titles or
+// minutes, persists via PutMetaChange(ChangeLinkBackfill), and indexes on success. Returns true when a write was
+// attempted.
+func BackfillCalendarMatch(core Core, id ID, match func(*Recording) (CalendarKind, ItemID, string, bool)) bool {
+	locks := core.Locks()
+	locks.Recordings.Lock()
+	defer locks.Recordings.Unlock()
+	r, ok := core.Recording(id)
+	if !ok || !CanBackfillCalendarMatch(r) {
+		return false
 	}
+	kind, itemID, title, found := match(r)
+	if !found {
+		return false
+	}
+	if ApplyBackfillCalendarMatch(r, kind, itemID, title) {
+		r.Name = core.RecordingName(r)
+	}
+	if core.PutMetaChange(r, ChangeLinkBackfill) == nil {
+		core.Index(IndexEntry{ID: r.ID, Name: r.Name, Tagging: r.Tagging, OneLine: r.OneLine, Updated: r.StartedAt})
+	}
+	return true
 }
 
 // ClassifyMatchCandidates partitions complete recordings into due, backfill, and late-import queues.
