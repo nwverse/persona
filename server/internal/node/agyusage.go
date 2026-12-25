@@ -66,7 +66,7 @@ func probeAgyMetaFiles(dir, conversation, preferred string) agyMetaFiles {
 
 type agySessionMeta struct {
 	agyTranscriptUsage
-	background   agyBackgroundTasks
+	background   agy.BackgroundTasks
 	subagents    []proto.Subagent
 	completeRead bool
 }
