@@ -101,9 +101,9 @@ func (e *pgOkrEnv) evidenceKeys() map[string]bool {
 	return keys
 }
 
-// addedEvidence counts the keys in after and not in before by prefix: attribution evidence, fact snapshots and
-// fact indexes.
-func addedEvidence(before, after map[string]bool) (attribution, facts, indexes int) {
+// addedEvidence counts the keys in after and not in before by prefix: attribution evidence, fact snapshots, fact
+// indexes and any other key.
+func addedEvidence(before, after map[string]bool) (attribution, facts, indexes, other int) {
 	for key := range after {
 		if before[key] {
 			continue
@@ -115,9 +115,11 @@ func addedEvidence(before, after map[string]bool) (attribution, facts, indexes i
 			indexes++
 		case strings.HasPrefix(key, "f/"):
 			facts++
+		default:
+			other++
 		}
 	}
-	return attribution, facts, indexes
+	return attribution, facts, indexes, other
 }
 
 // sendMergeEventWith delivers a raw delivery payload so tests can craft
@@ -171,8 +173,8 @@ func TestPostgresOkrMergeEventCommitDedupAndNoAttributionEvidence(t *testing.T) 
 	// A merge never proves a contribution: no attribution evidence. The collection's artifact keeps one fact
 	// snapshot and one fact index per reading, as every ingested artifact does since #41398.
 	afterMerge := env.evidenceKeys()
-	if attribution, facts, indexes := addedEvidence(beforeEvidence, afterMerge); attribution != 0 || facts != 1 || indexes != readings {
-		t.Fatalf("merge wrote %d attribution evidence, %d fact snapshots and %d fact indexes; want 0, 1 and %d", attribution, facts, indexes, readings)
+	if attribution, facts, indexes, other := addedEvidence(beforeEvidence, afterMerge); attribution != 0 || facts != 1 || indexes != readings || other != 0 {
+		t.Fatalf("merge wrote %d attribution evidence, %d fact snapshots, %d fact indexes and %d other keys; want 0, 1, %d and 0", attribution, facts, indexes, other, readings)
 	}
 	admissions := env.mergeAdmissions()
 	if len(admissions) != 1 || admissions[0].State != modapi.ManualStateCommitted || admissions[0].RunID == "" {
@@ -192,8 +194,8 @@ func TestPostgresOkrMergeEventCommitDedupAndNoAttributionEvidence(t *testing.T) 
 	if got := len(env.mergeAdmissions()); got != 1 {
 		t.Fatalf("duplicate created %d admissions", got)
 	}
-	if attribution, facts, indexes := addedEvidence(afterMerge, env.evidenceKeys()); attribution+facts+indexes != 0 {
-		t.Fatalf("duplicate wrote %d attribution evidence, %d fact snapshots and %d fact indexes", attribution, facts, indexes)
+	if attribution, facts, indexes, other := addedEvidence(afterMerge, env.evidenceKeys()); attribution+facts+indexes+other != 0 {
+		t.Fatalf("duplicate wrote %d attribution evidence, %d fact snapshots, %d fact indexes and %d other keys", attribution, facts, indexes, other)
 	}
 }
 

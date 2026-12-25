@@ -1037,8 +1037,8 @@ func TestSupervisionRelayKeepsMainChatsPick(t *testing.T) {
 	}
 	setModel(t, s, models.PurposeSupervise, ModelBinding{Provider: "launcher.claude", Model: "haiku"})
 	for i, tool := range []string{superviseTool, noticeTool, superviseTool} {
-		if _, _, err := s.sendRelay(t.Context(), "server", "main", relayMsg{Tool: tool, Text: "review"}); err != nil || f.lastSend(t)["model"] != "opus" {
-			t.Fatalf("turn %d (%s) to Main chat: err=%v model=%v, want its own opus", i, tool, err, f.lastSend(t)["model"])
+		if _, _, err := s.sendRelay(t.Context(), "server", "main", relayMsg{Tool: tool, Text: "review"}); err != nil || f.sent() != i+1 || f.lastSend(t)["model"] != "opus" {
+			t.Fatalf("turn %d (%s) to Main chat: err=%v sends=%d model=%v, want send %d with its own opus", i, tool, err, f.sent(), f.lastSend(t)["model"], i+1)
 		}
 	}
 }

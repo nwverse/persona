@@ -29,7 +29,7 @@ func Inventory(machine string, ids ...string) *Node {
 	return n
 }
 func (n *Node) Hello(context.Context) (w.Hello, error) {
-	// IncompleteSessions: the hub merges incomplete machine lists, as every hub of this build does (#41687).
+	// IncompleteSessions: the hub merges incomplete machine lists, as every hub has announced since #41555.
 	return w.Hello{Locale: "en", IncompleteSessions: true, Assistant: w.Placement{MachineID: n.Machine, Machines: []string{n.Machine}}}, nil
 }
 func (n *Node) DeviceCall(_ context.Context, p w.DeviceCall) (json.RawMessage, error) {
