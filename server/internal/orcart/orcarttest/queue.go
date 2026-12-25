@@ -2,6 +2,7 @@ package orcarttest
 
 import (
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -15,8 +16,9 @@ import (
 //   - a stop pauses the queue; any message that goes in after it has the rest go on;
 //   - a message on its way to the agent is a pending submission, and in the journal the moment it leaves the queue. Orca
 //     holds it until the agent is ready for it (a running turn that takes none, an agent that starts), and a stop then
-//     puts it back in the queue; one that never waited there is cut off with its turn, in the journal and never with the
-//     agent. A turn that ends before the agent read it leaves it to start the next;
+//     puts it back in the queue, for a submission and a row of its own the next time, and leaves the rejected ones behind
+//     (#41424); one that never waited there is cut off with its turn, in the journal and never with the agent. A turn that
+//     ends before the agent read it leaves it to start the next;
 //   - an operation sent again is not done again: it gets the answer it had, and a send says where its message is now;
 //   - the chat's row changes with its turns, not with its queue.
 type Queue struct {
@@ -35,6 +37,7 @@ type Queue struct {
 	onTheWay []card
 	got      []card
 	cut      []card            // stopped before the agent had them
+	left     []card            // …and put back in the queue: what they left behind in the journal
 	gone     map[string]bool   // the messages taken out of the queue, by id
 	done     map[string]record // the operations done, by id
 	skip     int               // how many changes go by first (Next)
@@ -56,10 +59,19 @@ type card struct {
 	steers     bool
 	unattended bool
 	direct     bool // it was never in the queue
+	tries      int  // how often it went on its way to the agent
 	takenAt    int  // when it went on its way to the agent
 	held       bool // Orca still has it then
 	behind     bool // …until the turn that runs then ends
 	joins      bool // it was given to the turn that ran then
+}
+
+// sent is the id of the card's submission, which its journal row is named by: a waiting message has another each time.
+func (c card) sent() string {
+	if c.direct {
+		return c.id
+	}
+	return fmt.Sprintf("sent-%s-%d", c.id, c.tries)
 }
 
 // words are the card's text, a picture as its path.
@@ -165,7 +177,7 @@ func submission(op string, c card) any {
 
 // hand gives a card to the agent: at once, or on its way until Arrive (held: until the running turn ends).
 func (q *Queue) hand(c card, held bool) {
-	c.takenAt, c.held, c.joins, q.rowAt = q.revision, held || q.holds, q.turn == "running", q.revision+1
+	c.takenAt, c.held, c.joins, c.tries, q.rowAt = q.revision, held || q.holds, q.turn == "running", c.tries+1, q.revision+1
 	q.onTheWay = append(q.onTheWay, c)
 	if !c.held && !q.slow {
 		q.arrive()
@@ -221,7 +233,7 @@ func (q *Queue) stop(string, map[string]any) (any, string) {
 				q.cut = append(q.cut, c)
 			case c.held:
 				c.behind = false
-				back = append(back, c)
+				back, q.left = append(back, c), append(q.left, c)
 			default:
 				q.got = append(q.got, c)
 			}
@@ -400,9 +412,9 @@ func (q *Queue) RowAt() int {
 }
 
 // Waiting are the words of the messages that wait, Got of those the agent got, Coming of those on their way to it, Cut of
-// those a stop kept from it, each in order. Unread are those of Coming the agent's own record cannot have: Orca holds them,
-// or the running turn has yet to read them; Behind those Orca holds until the running turn ends. IDs are the ids of the
-// waiting messages people typed.
+// those a stop kept from it, each in order. Unread are those of Coming the agent's own record cannot have: Orca holds them
+// (Held), or the running turn has yet to read them; Behind those Orca holds until the running turn ends. IDs are the ids of
+// the waiting messages people typed.
 func (q *Queue) Waiting() []string { return q.list(func() []card { return q.cards }, card.words) }
 func (q *Queue) Got() []string     { return q.list(func() []card { return q.got }, card.words) }
 func (q *Queue) Coming() []string  { return q.list(func() []card { return q.onTheWay }, card.words) }
@@ -410,6 +422,11 @@ func (q *Queue) Cut() []string     { return q.list(func() []card { return q.cut 
 func (q *Queue) Unread() []string {
 	return q.list(func() []card {
 		return slices.DeleteFunc(slices.Clone(q.onTheWay), func(c card) bool { return !c.held && !c.joins })
+	}, card.words)
+}
+func (q *Queue) Held() []string {
+	return q.list(func() []card {
+		return slices.DeleteFunc(slices.Clone(q.onTheWay), func(c card) bool { return !c.held })
 	}, card.words)
 }
 func (q *Queue) Behind() []string {
@@ -449,7 +466,7 @@ func (q *Queue) Page(page map[string]any) map[string]any {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	at := func(change int) int { return 1793850000000 + change }
-	cards, pending, prompts, items := []any{}, []any{}, []any{}, []any{}
+	cards, submissions, prompts, items := []any{}, []any{}, []any{}, []any{}
 	for i, c := range q.cards {
 		m := map[string]any{"messageId": c.id, "position": i + 1, "body": c.body, "state": "waiting", "queuePaused": q.paused}
 		if c.unattended {
@@ -463,24 +480,29 @@ func (q *Queue) Page(page map[string]any) map[string]any {
 		}
 		cards = append(cards, m)
 	}
-	for _, c := range q.onTheWay {
-		s := map[string]any{"clientMessageId": "sent-" + c.id, "queuedMessageId": c.id, "dispatchState": "pending",
-			"submittedAt": at(c.takenAt), "handoverRecorded": true, "handedOverAt": at(c.takenAt), "origin": "client"}
-		if c.held {
-			delete(s, "handedOverAt")
+	submitted := func(state string, cards []card) {
+		for _, c := range cards {
+			s := map[string]any{"clientMessageId": c.sent(), "queuedMessageId": c.id, "dispatchState": state,
+				"submittedAt": at(c.takenAt), "handoverRecorded": true, "handedOverAt": at(c.takenAt), "origin": "client"}
+			if c.held {
+				delete(s, "handedOverAt")
+			}
+			if c.direct {
+				delete(s, "queuedMessageId")
+			}
+			submissions = append(submissions, s)
 		}
-		if c.direct {
-			delete(s, "queuedMessageId")
-		}
-		pending = append(pending, s)
 	}
+	submitted("rejected", q.cut)
+	submitted("rejected", q.left)
+	submitted("pending", q.onTheWay)
 	if q.prompt != "" {
 		prompts = append(prompts, q.prompt)
 	}
-	for i, c := range slices.Concat(q.cut, q.got, q.onTheWay) {
-		items = append(items, map[string]any{"itemId": "orca:" + c.id, "revision": 1, "sequence": i + 1, "observedAt": at(i), "body": c.body})
+	for i, c := range slices.Concat(q.cut, q.left, q.got, q.onTheWay) {
+		items = append(items, map[string]any{"itemId": "orca:" + url.PathEscape(c.sent()), "revision": 1, "sequence": i + 1, "observedAt": at(i), "body": c.body})
 	}
-	page["working"], page["actionablePromptIds"], page["submissions"] = q.working, prompts, pending
+	page["working"], page["actionablePromptIds"], page["submissions"] = q.working, prompts, submissions
 	page["queuedMessages"], page["queuePause"], page["nextQueuedMessageId"], page["latestTurn"] = cards, nil, nil, nil
 	if q.turn != "" {
 		page["latestTurn"] = map[string]any{"itemId": "turn", "observedAt": at(q.began), "turn": map[string]any{"turnId": "turn", "state": q.turn, "startedAt": at(q.began)}}
