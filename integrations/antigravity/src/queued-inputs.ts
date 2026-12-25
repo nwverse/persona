@@ -1356,9 +1356,10 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       return state.receipts.some(receipt => hasEchoDigest(receipt.echo, echo));
     };
     const claims = await claimSteps(state, steps, owned, async step => {
-      const found = await findValidatedFull(step, undefined, stepNativeSeq(step));
+      // By its words. The photos of a claimed input are checked below.
+      const found = (await loadFullSteps())?.find(candidate => compatibleFullRecord(step, candidate));
       if (!found) pendingFull = true;
-      return found?.step;
+      return found;
     }), claimed = new Set(claims.values());
     for (const step of steps) {
       if (!explicitInput(step)) continue;
@@ -1387,7 +1388,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
           const foundFull = await findValidatedFull(step, input.clientMsgId, seq, !!step.client_msg_id);
           if (!step.client_msg_id) {
             if (foundFull) {
-              if (!claim && !matchesCursor(input, foundFull.step)) {
+              if (claim ? seenText(foundFull.step.content) !== seenText(input.text) : !matchesCursor(input, foundFull.step)) {
                 current.reason = "mismatch";
                 pendingFull = true;
                 continue;
