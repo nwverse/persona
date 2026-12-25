@@ -160,6 +160,7 @@ type intent struct {
 }
 
 type bankState struct {
+	RuleSync   map[string]ruleCheckpoint `json:"rule_sync,omitempty"`
 	Created    bool                      `json:"created"`
 	Creating   bool                      `json:"creating,omitempty"`
 	Generation uint64                    `json:"generation"`
@@ -171,6 +172,8 @@ type bankState struct {
 }
 
 type engine struct {
+	canSync bool
+	ledger  ledgerCall
 	cfg     config
 	client  *hindsightClient
 	dir     string

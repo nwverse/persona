@@ -71,3 +71,37 @@ HINDSIGHT_TEST_URL=http://127.0.0.1:18888 \
 ```
 
 The remaining repository-wide checks are left to CI.
+
+## Confirmed rules and optional summaries
+
+The Hindsight connector uses the main bank of the configured dataset after
+its first successful retain. Grant the ledger read and write scopes and
+enable experimental writes to edit. Configure the managed books and their
+writer roles in Persona first. Use `main-work` for the main conversation,
+`shared-work` for main and leaders, `leader-work` for leaders, and
+`project-<slug>` for the corresponding project leader. The hub controls
+audiences. No rulebook or audience is created by the extension.
+
+1. Call `hindsight_rule_preview` with `rulebook` to inspect native directives
+   and differences. Source text is untrusted. Include `key`, `content` and
+   `priority` (0–100) to propose one change, or `key` and `disable: true`
+   to retire one rule. Review the proposal and combined main-book byte count.
+2. After approval, repeat those arguments in the same conversation with
+   `hindsight_rule_apply` and the returned `confirm` value. A staged edit is
+   inactive until the ledger confirms it. Retirement withdraws the ledger
+   entry first. Retry interruptions with identical arguments. On a conflict,
+   preview again. A missing directive is a rebuild suggestion only.
+
+The ledger remains authoritative during outages. The bank lock serializes
+local edits. Hindsight has no conditional PATCH, so a concurrent external
+edit can still race a provider write. Only the confirmed content is sent
+to the hub. The combined 6 KiB check is a preflight across two books,
+not an atomic reservation against other ledger writers.
+
+For synthesis guidance only, use `shared-work` with `model` set to
+`worker-pitfalls` or `project-status:<slug>`. These directives use just
+the model tags and never enter the ledger. The host-only v2 methods
+`memory.models.refresh` and `memory.models.read` use the same partition
+and access constraints as memory operations. Reads require
+`include_background: true`. Summaries expire after seven days and never
+supply permissions or appear on ordinary fact pages.
