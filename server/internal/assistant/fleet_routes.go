@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -307,12 +308,11 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 		err := s.follow(ctx, m.ID, a.SessionID, p.Method == DeviceSessionFollow)
 		return json.RawMessage(`{}`), true, err
 	case p.Method == DeviceSessionsList:
-		m, ok := s.fleetMachine(p.Device)
-		if !ok {
-			return nil, true, ErrNoDevice
+		list, muted, complete, _, err := s.localSessionsComplete(p.Device)
+		if err != nil {
+			return nil, true, err
 		}
-		list := s.decorated(m.ID)
-		out, err := json.Marshal(map[string]any{"sessions": list, "muted": s.mutedSessions(m.ID, list)})
+		out, err := fleetinventory.MarshalSessionsListReply(list, muted, complete)
 		return out, true, err
 	case p.Method == DeviceSessionGet:
 		m, ok := s.fleetMachine(p.Device)

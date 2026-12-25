@@ -838,10 +838,42 @@ func (d *logicalDevices) CallNode(ctx context.Context, machine, method string, r
 	return out, err
 }
 
-// observeAssistantStart retains a newly created assistant conversation from assistant.send until
-// the node's full sessions.list reports it, so GET /api/v1/assistant and fleet.sessions see it immediately.
+// observeAssistantStart retains newly started assistant conversations (assistant.send)
+// and coding Agents (session.start / work_session.start) until the node's sessions.list
+// reports them, and clears entries when session.close or conversation.delete succeeds.
 func (d *logicalDevices) observeAssistantStart(machine, method string, reqRaw, resRaw json.RawMessage) {
-	if method != "assistant.send" || len(reqRaw) == 0 || len(resRaw) == 0 {
+	switch method {
+	case "session.close", "conversation.delete":
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		if len(reqRaw) > 0 && json.Unmarshal(reqRaw, &req) == nil && req.SessionID != "" {
+			d.s.logical.recentStarts.Forget(d.Devices.Canonical(machine), req.SessionID)
+		}
+		return
+	case "session.start", devicewire.MethodStartWorkSession:
+		if len(resRaw) == 0 {
+			return
+		}
+		var res struct {
+			Session proto.Session `json:"session"`
+		}
+		if json.Unmarshal(resRaw, &res) != nil || res.Session.SessionID == "" || res.Session.IsDeleted() {
+			return
+		}
+		now := time.Now().UTC()
+		row := res.Session
+		row.MachineID = d.Devices.Canonical(machine)
+		if row.UpdatedAt.IsZero() {
+			row.UpdatedAt = now
+		}
+		d.s.logical.recentStarts.RecordSession(row.MachineID, row, now)
+		return
+	case "assistant.send":
+		if len(reqRaw) == 0 || len(resRaw) == 0 {
+			return
+		}
+	default:
 		return
 	}
 	var req struct {
@@ -1208,13 +1240,50 @@ func (s *Component) IsUnwrittenSegmentReadable(ctx context.Context, c *db.Logica
 }
 
 // PhysicalSessionUnlisted reports that a live machine's current-connection
-// inventory is known and contains neither session nor one of its aliases. Any
-// match, including ambiguous alias forks, makes the worker live and fail-closed.
-// It performs no I/O, so a transaction guard can use it to reject a session that
-// has reappeared or a machine whose replacement connection has not supplied a list yet.
+// inventory is known, complete, and contains neither session nor one of its aliases.
+// Any match, including ambiguous alias forks, or any incomplete snapshot makes the
+// worker live and fail-closed. It performs no I/O, so a transaction guard can use it
+// to reject a session that has reappeared or a machine whose replacement connection
+// has not supplied a complete list yet.
 func PhysicalSessionUnlisted(physical ports.Devices, machine, session string) bool {
 	if physical == nil {
 		return false
+	}
+	if _, isReal := physical.(*devices.Devices); isReal {
+		list, known, listed, complete := fleetinventory.SnapshotDeviceSessionsState(physical, nil, machine)
+		if !known || !listed || !complete {
+			return false
+		}
+		for _, row := range list {
+			if proto.SessionNamesID(row, session) {
+				return false
+			}
+		}
+		return true
+	}
+	if _, ok := physical.(fleetinventory.AtomicSessionStateSnapshotter); ok {
+		list, known, listed, complete := fleetinventory.SnapshotDeviceSessionsState(physical, nil, machine)
+		if !known || !listed || !complete {
+			return false
+		}
+		for _, row := range list {
+			if proto.SessionNamesID(row, session) {
+				return false
+			}
+		}
+		return true
+	}
+	if _, ok := physical.(fleetinventory.AtomicSessionSnapshotter); ok {
+		list, known, complete := fleetinventory.SnapshotDeviceSessions(physical, nil, machine)
+		if !known || !complete {
+			return false
+		}
+		for _, row := range list {
+			if proto.SessionNamesID(row, session) {
+				return false
+			}
+		}
+		return true
 	}
 	list, known := physical.Sessions(machine)
 	if !known {

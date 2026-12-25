@@ -26,20 +26,31 @@ type recentStartEntry struct {
 	expiresAt time.Time
 }
 
-// RecentStarts retains newly started assistant conversations in memory for a short
-// TTL so GET /api/v1/assistant and fleet.sessions publication include them even while
-// a node's initial sessions.list is delayed. Real node rows always take precedence
-// and clear the temporary entry.
+// RecentStarts retains newly started conversations and coding Agent sessions in memory
+// for a short TTL so GET /api/v1/assistant, agents_list, agent_read, and fleet.sessions
+// include them even while a node's sessions.list lags or is incomplete. Real node rows
+// always take precedence and clear the temporary entry.
 type RecentStarts struct {
 	mu  sync.Mutex
 	by  map[recentStartKey]recentStartEntry
 	ttl time.Duration
 }
 
-// Record stores a newly started conversation for machine until ttl elapses or the
-// node lists it.
+// Record stores a newly started assistant conversation for machine until ttl elapses
+// or the node lists it. Non-assistant rows are ignored; callers recording work Agent
+// starts use RecordSession.
 func (r *RecentStarts) Record(machine string, row proto.Session, now time.Time) {
-	if r == nil || machine == "" || row.SessionID == "" || !row.Assistant || row.IsDeleted() {
+	if !row.Assistant {
+		return
+	}
+	r.RecordSession(machine, row, now)
+}
+
+// RecordSession stores any newly started non-deleted session (assistant conversation
+// or coding Agent) for machine until ttl elapses, the node lists it (including by
+// alias), or it is explicitly forgotten.
+func (r *RecentStarts) RecordSession(machine string, row proto.Session, now time.Time) {
+	if r == nil || machine == "" || row.SessionID == "" || row.IsDeleted() {
 		return
 	}
 	row.MachineID = machine
@@ -121,6 +132,11 @@ func (r *RecentStarts) Merge(machine string, list []proto.Session, now time.Time
 	listed := make(map[string]bool, len(list))
 	for i := range list {
 		listed[list[i].SessionID] = true
+		for _, alias := range list[i].Aliases() {
+			if alias != "" {
+				listed[alias] = true
+			}
+		}
 	}
 	var add []proto.Session
 	for k, e := range r.by {

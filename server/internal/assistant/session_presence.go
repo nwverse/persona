@@ -7,11 +7,11 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // sessionPresence distinguishes a cached live row from an authoritatively confirmed
@@ -177,24 +177,9 @@ func (s *Service) probeUnlistedSession(ctx context.Context, machine, id string, 
 	if err != nil || probeCtx.Err() != nil {
 		return sessionPresenceUnknown
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	listed, incomplete, valid := fleetinventory.ParseSessionsListProbe(raw, id, matchPrefix)
+	if !valid || listed || incomplete {
 		return sessionPresenceUnknown
-	}
-	rawSessions, ok := fields["sessions"]
-	if !ok {
-		return sessionPresenceUnknown
-	}
-	var sessions []proto.Session
-	if len(rawSessions) > 0 && string(rawSessions) != "null" {
-		if err := json.Unmarshal(rawSessions, &sessions); err != nil {
-			return sessionPresenceUnknown
-		}
-	}
-	for _, row := range sessions {
-		if sessionNamesID(row, id) || (matchPrefix && strings.HasPrefix(row.SessionID, id)) {
-			return sessionPresenceUnknown
-		}
 	}
 	return sessionPresenceMissing
 }
