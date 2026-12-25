@@ -27,10 +27,18 @@ type RecallTrace struct {
 // item ids (and "lineage:<key>" markers) already delivered to this session
 // (gate 1).
 func SelectRecall(req RecallRequest, idx *RecallIndex, injected map[string]struct{}, now time.Time) RecallResponse {
+	return SelectRecallWithExtras(req, idx, nil, injected, now)
+}
+
+// SelectRecallWithExtras runs the same single unified recall pipeline over the
+// bounded hot index plus optional ephemeral query-matched live candidates
+// already validated through ProjectRecallSource. Every item passes the exact
+// same domain hard wall, scoring, dedup, anti-repeat, and byte budget caps.
+func SelectRecallWithExtras(req RecallRequest, idx *RecallIndex, extras []RecallItem, injected map[string]struct{}, now time.Time) RecallResponse {
 	start := time.Now()
 	resp := RecallResponse{Items: []RecallItem{}, Warnings: []string{}}
 	tr := &RecallTrace{Trigger: req.Trigger, RuleOnly: true, RejectReasons: map[string]int{}}
-	if idx == nil {
+	if idx == nil && len(extras) == 0 {
 		resp.Warnings = append(resp.Warnings, "recall_index_unavailable")
 		tr.ElapsedUS = time.Since(start).Microseconds()
 		resp.TraceID = recallTraceID(req, tr)
@@ -43,9 +51,29 @@ func SelectRecall(req RecallRequest, idx *RecallIndex, injected map[string]struc
 	}
 	req.Trigger = trigger
 
+	var pool []RecallItem
+	if idx != nil {
+		pool = idx.ItemsView()
+	}
+	if len(extras) > 0 {
+		merged := make([]RecallItem, 0, len(pool)+len(extras))
+		seenID := make(map[string]bool, len(pool))
+		for _, it := range pool {
+			seenID[it.ID] = true
+			merged = append(merged, it)
+		}
+		for _, it := range extras {
+			if !seenID[it.ID] {
+				seenID[it.ID] = true
+				merged = append(merged, it)
+			}
+		}
+		pool = merged
+	}
+
 	// Gate 0: domain hard wall. Health never enters automatic recall; life
 	// facts require the private owner space; work requests never pull life.
-	eligible := filterRecallDomain(idx.ItemsView(), req)
+	eligible := filterRecallDomain(pool, req)
 
 	// Explicit expansion path (miss_retry by ids / catalog handle). It still
 	// passes anti-repeat, dedup and the miss-retry byte cap.
@@ -213,6 +241,7 @@ func rankRecallCandidates(req RecallRequest, items []RecallItem, injected map[st
 		}
 		s := ruleScore(it, taskType, queryTerms, scopes, entities, projects)
 		if s <= 0 {
+			tr.RejectReasons["no_signal_match"]++
 			continue
 		}
 		rows = append(rows, scored{it: it, score: s})
@@ -238,25 +267,35 @@ func rankRecallCandidates(req RecallRequest, items []RecallItem, injected map[st
 }
 
 func ruleScore(it RecallItem, taskType string, queryTerms, scopes, entities, projects []string) int {
-	s := it.Rank
-	if it.Verified {
-		s += 20
+	hasExplicitSignal := taskType != "" || len(queryTerms) > 0 || len(scopes) > 0 || len(entities) > 0 || len(projects) > 0
+
+	taskSignal := 0
+	contentSignal := 0
+	exactTaskMatch := false
+	if taskType != "" {
+		if strings.EqualFold(it.TaskType, taskType) ||
+			(it.Triggers != nil && containsString(normalizeList(it.Triggers.TaskTypes), taskType)) {
+			exactTaskMatch = true
+			taskSignal += 45
+		} else if aff := taskTypeAffinityScore(it, taskType); aff > 0 {
+			taskSignal += aff
+		}
 	}
 	if it.Triggers != nil {
-		if taskType != "" && containsString(normalizeList(it.Triggers.TaskTypes), taskType) {
-			s += 60
-		}
-		if taskType != "" && strings.EqualFold(it.TaskType, taskType) {
-			s += 50
-		}
 		for _, sc := range scopes {
 			if scopeMatches(it, sc) {
-				s += 55
+				contentSignal += 70
 			}
 		}
 		for _, ent := range entities {
-			if triggerContains(it.Triggers.Entities, ent) || strings.Contains(strings.ToLower(it.Text), ent) {
-				s += 35
+			if triggerContains(it.Triggers.Entities, ent) || containsQueryToken(strings.ToLower(it.Text), ent) {
+				contentSignal += 90
+			}
+		}
+	} else {
+		for _, ent := range entities {
+			if containsQueryToken(strings.ToLower(it.Text), ent) {
+				contentSignal += 90
 			}
 		}
 	}
@@ -264,33 +303,204 @@ func ruleScore(it RecallItem, taskType string, queryTerms, scopes, entities, pro
 	// a nil Triggers pointer.
 	for _, p := range projects {
 		if (it.Triggers != nil && triggerContains(it.Triggers.Entities, p)) ||
-			strings.Contains(strings.ToLower(it.SourceRef), p) {
-			s += 25
+			containsQueryToken(strings.ToLower(it.SourceRef), p) ||
+			containsQueryToken(strings.ToLower(it.Text), p) {
+			contentSignal += 50
 		}
 	}
+
 	if len(queryTerms) > 0 {
-		triggerText := ""
+		anchorHay := strings.ToLower(it.SourceRef)
 		if it.Triggers != nil {
-			triggerText = it.Triggers.Text()
+			anchorHay += " " + strings.ToLower(strings.Join(it.Triggers.Entities, " ")+" "+it.Triggers.TaskHint)
 		}
-		hay := strings.ToLower(it.Text + " " + triggerText)
-		hits := 0
+		bodyHay := strings.ToLower(it.Text)
+		anchorHits := 0
+		bodyHits := 0
+		hasSpecificASCIIBodyHit := false
 		for _, t := range queryTerms {
-			if len(t) >= 2 && strings.Contains(hay, t) {
-				hits++
+			if len(t) < 2 {
+				continue
+			}
+			if anchorHay != "" && containsQueryToken(anchorHay, t) {
+				anchorHits++
+				continue
+			}
+			if containsQueryToken(bodyHay, t) {
+				bodyHits++
+				if isSpecificASCIITerm(t) {
+					hasSpecificASCIIBodyHit = true
+				}
 			}
 		}
-		s += hits * 8
+		if anchorHits > 4 {
+			anchorHits = 4
+		}
+		if bodyHits > 6 {
+			bodyHits = 6
+		}
+		contentSignal += anchorHits * 55
+		// Guard against single-word incidental collisions on long free-text
+		// queries when there is no structured anchor, entity, project, or scope
+		// match.
+		if bodyHits > 0 {
+			if contentSignal > 0 || len(queryTerms) < 5 || bodyHits >= 2 || hasSpecificASCIIBodyHit {
+				contentSignal += bodyHits * 35
+			}
+		}
 	}
-	switch NormalizeRecallKind(it.Kind) {
-	case RecallKindWorkflowCard:
-		s += 12
-	case RecallKindToolPitfall:
+
+	k := NormalizeRecallKind(it.Kind)
+	// Entity facts and life-domain personal profiles are strictly content-bound:
+	// when the request supplies explicit signals, never return them on a bare
+	// task_type match with zero query/entity/project overlap.
+	if hasExplicitSignal && contentSignal == 0 {
+		if k == RecallKindEntityFact || (k == RecallKindPersonProfile && strings.EqualFold(it.Domain, WireDomainLife)) {
+			return 0
+		}
+	}
+
+	signal := taskSignal + contentSignal
+	if hasExplicitSignal && signal == 0 {
+		return 0
+	}
+
+	s := it.Rank + signal
+	if it.Verified {
+		s += 20
+	}
+	if exactTaskMatch {
 		s += 10
-	case RecallKindStanceTension:
-		s += 6
 	}
+	s += recallKindTaskBonus(k, taskType)
 	return s
+}
+
+func taskTypeAffinityScore(it RecallItem, taskType string) int {
+	k := NormalizeRecallKind(it.Kind)
+	itTT := strings.ToLower(strings.TrimSpace(it.TaskType))
+	switch taskType {
+	case "open_deliberation":
+		if k == RecallKindStanceTension && (itTT == "solution_design" || itTT == "problem_discovery") {
+			return 25
+		}
+	case "solution_design":
+		if k == RecallKindStanceTension && itTT == "open_deliberation" {
+			return 25
+		}
+	case "incident_debug":
+		if k == RecallKindStanceTension && itTT == "problem_discovery" {
+			return 25
+		}
+	}
+	return 0
+}
+
+func recallKindTaskBonus(kind, taskType string) int {
+	switch taskType {
+	case "open_deliberation":
+		switch kind {
+		case RecallKindStanceTension:
+			return 16
+		case RecallKindPersonProfile:
+			return 12
+		case RecallKindRuleScoped, RecallKindWorkflowCard:
+			return 10
+		}
+	case "personal_affair":
+		switch kind {
+		case RecallKindEntityFact, RecallKindPersonProfile:
+			return 14
+		case RecallKindWorkflowCard:
+			return 12
+		case RecallKindStanceTension:
+			return 10
+		}
+	case "cross_party_coord":
+		switch kind {
+		case RecallKindPersonProfile:
+			return 14
+		case RecallKindWorkflowCard, RecallKindRuleScoped:
+			return 12
+		case RecallKindEntityFact:
+			return 10
+		}
+	default:
+		switch kind {
+		case RecallKindWorkflowCard:
+			return 12
+		case RecallKindToolPitfall:
+			return 10
+		case RecallKindStanceTension:
+			return 8
+		case RecallKindRuleScoped:
+			return 6
+		}
+	}
+	return 0
+}
+
+// ContainsQueryToken matches a lower-cased query token against lower-cased
+// haystack text. Short pure-ASCII tokens (<=3 bytes, e.g. "uu", "ci") require
+// ASCII word boundaries so they do not false-match inside longer words like
+// "uuid" or "decision".
+func ContainsQueryToken(hay, tok string) bool {
+	return containsQueryToken(hay, tok)
+}
+
+func containsQueryToken(hay, tok string) bool {
+	if hay == "" || tok == "" {
+		return false
+	}
+	if len(tok) <= 3 && isPureASCIIWord(tok) {
+		start := 0
+		for start <= len(hay)-len(tok) {
+			idx := strings.Index(hay[start:], tok)
+			if idx < 0 {
+				return false
+			}
+			pos := start + idx
+			leftOK := pos == 0 || !isRecallASCIIAlphaNum(hay[pos-1])
+			rightPos := pos + len(tok)
+			rightOK := rightPos >= len(hay) || !isRecallASCIIAlphaNum(hay[rightPos])
+			if leftOK && rightOK {
+				return true
+			}
+			start = pos + 1
+		}
+		return false
+	}
+	return strings.Contains(hay, tok)
+}
+
+func isPureASCIIWord(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if !isRecallASCIIAlphaNum(s[i]) {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func isRecallASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isSpecificASCIITerm(t string) bool {
+	if len(t) < 3 {
+		return false
+	}
+	hasSpecial := false
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		if c >= 0x80 {
+			return false
+		}
+		if (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':' {
+			hasSpecial = true
+		}
+	}
+	return hasSpecial
 }
 
 // dedupRecallItems applies lineage equality first, then bigram Jaccard. When a
@@ -587,6 +797,11 @@ func catalogHandleMatches(it RecallItem, handleLower string) bool {
 				}
 			}
 		}
+	case RecallKindRuleScoped:
+		switch handleLower {
+		case "rule", "rules", "rule_scoped", "guardrail", "guardrails":
+			return true
+		}
 	case RecallKindPersonProfile:
 		switch handleLower {
 		case "people", "person", "key-people", "self-profile", "profile", "person_profile":
@@ -649,24 +864,82 @@ func recallTraceID(req RecallRequest, tr *RecallTrace) string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
+var recallQueryStopwords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "without": true,
+	"that": true, "this": true, "these": true, "those": true, "from": true,
+	"are": true, "was": true, "were": true, "not": true, "but": true,
+	"have": true, "has": true, "had": true, "can": true, "will": true,
+	"would": true, "should": true, "could": true, "into": true, "about": true,
+	"your": true, "our": true, "they": true, "them": true, "their": true,
+	"there": true, "what": true, "when": true, "where": true, "which": true,
+	"who": true, "how": true, "why": true, "before": true, "after": true,
+	"between": true, "through": true, "during": true, "instead": true,
+	"rather": true, "using": true, "being": true, "other": true, "every": true,
+	"still": true, "just": true, "only": true, "also": true, "more": true,
+	"most": true, "some": true, "very": true, "much": true, "many": true,
+	"such": true, "even": true, "both": true, "each": true, "than": true,
+	"then": true,
+}
+
+// TokenizeRecallQuery splits a recall query into deduplicated lower-case ASCII
+// words, hyphenated identifiers, and CJK bigrams, dropping common stopwords and
+// bare numeric literals so numbers do not false-match opaque identifiers.
+func TokenizeRecallQuery(q string) []string {
+	return tokenizeRecallQuery(q)
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func tokenizeRecallQuery(q string) []string {
 	q = strings.ToLower(strings.TrimSpace(q))
 	if q == "" {
 		return nil
 	}
 	var terms []string
+	seen := map[string]bool{}
+	add := func(tok string) {
+		if len(tok) < 2 || recallQueryStopwords[tok] || isAllDigits(tok) || seen[tok] || len(terms) >= 64 {
+			return
+		}
+		seen[tok] = true
+		terms = append(terms, tok)
+	}
 	var ascii strings.Builder
-	flush := func() {
+	var compact strings.Builder
+	flushASCII := func() {
 		if ascii.Len() >= 2 {
-			terms = append(terms, ascii.String())
+			add(ascii.String())
 		}
 		ascii.Reset()
+	}
+	flushCompact := func() {
+		if compact.Len() >= 2 {
+			raw := strings.Trim(compact.String(), "-_:")
+			if len(raw) >= 2 {
+				add(raw)
+				stripped := strings.NewReplacer("-", "", "_", "", ":", "").Replace(raw)
+				if len(stripped) >= 2 && stripped != raw {
+					add(stripped)
+				}
+			}
+		}
+		compact.Reset()
 	}
 	var cjk []rune
 	flushCJK := func() {
 		if len(cjk) >= 2 {
-			for i := 0; i+1 < len(cjk) && i < 24; i++ {
-				terms = append(terms, string(cjk[i:i+2]))
+			for i := 0; i+1 < len(cjk) && i < 48; i++ {
+				add(string(cjk[i : i+2]))
 			}
 		}
 		cjk = nil
@@ -678,19 +951,23 @@ func tokenizeRecallQuery(q string) []string {
 				flushCJK()
 			}
 			ascii.WriteRune(r)
+			compact.WriteRune(r)
+		case (r == '-' || r == '_' || r == ':') && compact.Len() > 0:
+			flushASCII()
+			compact.WriteRune(r)
 		case r >= 0x4e00 && r <= 0x9fff:
-			flush()
+			flushASCII()
+			flushCompact()
 			cjk = append(cjk, r)
 		default:
-			flush()
+			flushASCII()
+			flushCompact()
 			flushCJK()
 		}
 	}
-	flush()
+	flushASCII()
+	flushCompact()
 	flushCJK()
-	if len(terms) > 32 {
-		terms = terms[:32]
-	}
 	return terms
 }
 

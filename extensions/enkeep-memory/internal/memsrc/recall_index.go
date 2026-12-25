@@ -49,6 +49,7 @@ type RecallSource struct {
 	UserCorrected  bool
 	UserEdited     bool
 	Confirmed      bool
+	Durable        bool // curator-promoted stable status
 	SpeakerUser    bool
 	AssistantOnly  bool
 	SessionClasses []string
@@ -64,24 +65,31 @@ type RecallSource struct {
 
 // RecallIndexOptions tunes the bounded projection.
 type RecallIndexOptions struct {
-	// FocusOnly keeps the first-batch scope: incident_debug / solution_design
-	// workflow cards and the narrowed CLI/host/shell/runtime pitfalls.
+	// FocusOnly optionally narrows projection to incident_debug / solution_design
+	// workflow cards and the tighter focus caps. Defaults to false so unified
+	// recall covers engineering, non-engineering deliberation, coordination, and
+	// private life domains under the same bounded pipeline.
 	FocusOnly bool
 	// WorkflowHardCap / ToolHardCap are the absolute index ceilings.
 	WorkflowHardCap int
 	ToolHardCap     int
-	// FocusWorkflowCap / FocusToolCap are the first-batch curated caps.
+	// FocusWorkflowCap / FocusToolCap are the opt-in focus caps when FocusOnly is true.
 	FocusWorkflowCap int
 	FocusToolCap     int
+	// IncludesSidecars records whether the index already incorporates sidecar
+	// sources (overview, portrait, ledger, verified stances) in addition to
+	// state.Entries so lazy startup caches can upgrade once without changing
+	// unrelated callers.
+	IncludesSidecars bool
 	NowDay           string
 	HardRedlines     []string
 }
 
-// DefaultRecallIndexOptions returns the default caps (60/40 hard, 20/15
-// first-batch focus).
+// DefaultRecallIndexOptions returns the default broad-domain caps (60/40 hard
+// for workflow/tool, with opt-in 20/15 focus ceilings preserved).
 func DefaultRecallIndexOptions() RecallIndexOptions {
 	return RecallIndexOptions{
-		FocusOnly:        true,
+		FocusOnly:        false,
 		WorkflowHardCap:  60,
 		ToolHardCap:      40,
 		FocusWorkflowCap: 20,
@@ -101,13 +109,17 @@ type RecallIndexStats struct {
 }
 
 // Per-kind absolute hot-index ceilings for the four non-workflow/tool kinds.
-// Together with 60 workflow + 40 tool cards they keep the retained index well
-// under the 200 KB heap budget even when every kind is populated.
+// Together with 60 workflow + 40 tool cards and the strict 200 KB heap guard,
+// they cover engineering judgment, open deliberation, key people, and private
+// life facts while keeping retained heap well under 200 KB even under -race.
 const (
-	RecallStanceHardCap     = 12
-	RecallRuleScopedHardCap = 12
-	RecallEntityHardCap     = 24
-	RecallPersonHardCap     = 12
+	RecallStanceHardCap     = 32
+	RecallRuleScopedHardCap = 24
+	RecallEntityHardCap     = 40
+	RecallPersonHardCap     = 32
+
+	// RecallIndexHeapBudgetBytes is the hard structural heap ceiling (200 KB).
+	RecallIndexHeapBudgetBytes = 200 * 1024
 )
 
 func otherKindHardCap(kind string) int {
@@ -127,13 +139,42 @@ func otherKindHardCap(kind string) int {
 // RecallIndex is the bounded, read-mostly hot projection. Build once after
 // Publish; replace atomically. It is safe for concurrent reads.
 type RecallIndex struct {
-	mu         sync.RWMutex
-	items      []RecallItem
-	errorIndex map[string][]int
-	catalog    RecallCatalogData
-	stats      RecallIndexStats
-	builtAt    time.Time
-	day        string
+	mu               sync.RWMutex
+	items            []RecallItem
+	errorIndex       map[string][]int
+	catalog          RecallCatalogData
+	stats            RecallIndexStats
+	builtAt          time.Time
+	day              string
+	includesSidecars bool
+}
+
+// ProjectRecallSource projects a single RecallSource through the exact same
+// six read-only safety gates used by BuildRecallIndex. Callers that evaluate
+// ephemeral query-matched live candidates use this helper so every candidate
+// obeys identical tombstone, health-wall, secret, noise, and conflict gates.
+func ProjectRecallSource(src RecallSource, opts RecallIndexOptions, day string) (RecallItem, string, bool) {
+	if day == "" {
+		day = opts.NowDay
+	}
+	if day == "" {
+		day = time.Now().Format("2006-01-02")
+	}
+	kind := deriveSourceKind(src)
+	if kind == "" {
+		return RecallItem{}, "unknown_kind", false
+	}
+	if src.Tombstoned || src.Rejected {
+		return RecallItem{}, "tombstone", false
+	}
+	switch kind {
+	case RecallKindWorkflowCard:
+		return projectWorkflow(src, opts)
+	case RecallKindToolPitfall:
+		return projectTool(src, opts, day)
+	default:
+		return projectOther(src, kind)
+	}
 }
 
 // BuildRecallIndex projects sources through all six hard gates. It never
@@ -163,8 +204,9 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 			ToolRejected:     map[string]int{},
 			OtherRejected:    map[string]int{},
 		},
-		day:     day,
-		builtAt: time.Now(),
+		day:              day,
+		builtAt:          time.Now(),
+		includesSidecars: opts.IncludesSidecars,
 	}
 
 	var workflows, tools []RecallItem
@@ -230,19 +272,41 @@ func BuildRecallIndex(sources []RecallSource, opts RecallIndexOptions) *RecallIn
 		tools = tools[:tCap]
 	}
 
-	// Gate 6 for the other four kinds: rank then apply each explicit hard cap.
+	// Gate 6 for the other four kinds: rank, deduplicate shared lineages so
+	// multi-source ingestion (state entries, overview, portrait, ledger,
+	// verified stances) never wastes index slots on duplicates, then apply each
+	// explicit hard cap.
 	otherOrder := []string{
 		RecallKindStanceTension, RecallKindRuleScoped, RecallKindEntityFact, RecallKindPersonProfile,
 	}
 	var others []RecallItem
 	for _, k := range otherOrder {
 		arr := rankProjection(othersByKind[k])
+		arr, droppedDup := dedupProjectionByLineage(arr)
+		if droppedDup > 0 {
+			idx.stats.OtherRejected["duplicate_lineage"] += droppedDup
+		}
 		cap := otherKindHardCap(k)
 		if len(arr) > cap {
 			idx.stats.OtherRejected["capacity"] += len(arr) - cap
 			arr = arr[:cap]
 		}
 		others = append(others, arr...)
+	}
+
+	// Enforce the structural 200 KB heap ceiling unconditionally with allocator
+	// and -race headroom by trimming the lowest-ranked tail of non-workflow/tool
+	// items first if a worst-case full corpus ever approaches the budget.
+	const heapSoftCeiling = RecallIndexHeapBudgetBytes - 24*1024
+	combinedBytes := estimateIndexBytes(workflows) + estimateIndexBytes(tools) + estimateIndexBytes(others)
+	if combinedBytes > heapSoftCeiling && len(others) > 0 {
+		others = rankProjection(others)
+		for len(others) > 0 && combinedBytes > heapSoftCeiling {
+			last := others[len(others)-1]
+			others = others[:len(others)-1]
+			combinedBytes -= estimateItemBytes(last)
+			idx.stats.OtherRejected["heap_budget"]++
+		}
 	}
 
 	// items is built once and treated as immutable after this point; SelectRecall
@@ -333,6 +397,17 @@ func (i *RecallIndex) Catalog() RecallCatalogData {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.catalog
+}
+
+// IncludesSidecars reports whether the index was built with sidecar sources
+// (overview, portrait, ledger, verified stances) in addition to state.Entries.
+func (i *RecallIndex) IncludesSidecars() bool {
+	if i == nil {
+		return false
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.includesSidecars
 }
 
 // LookupToolErrorCandidates performs bounded O(1) hash lookups and returns all
@@ -428,7 +503,7 @@ var validTaskTypes = map[string]bool{
 
 func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, string, bool) {
 	// Gate 1: structural completeness — >=2 ordered steps and a closed task type.
-	steps := cleanSteps(s.Steps)
+	steps := deriveWorkflowSteps(s)
 	if len(steps) < 2 {
 		return RecallItem{}, "structure_steps", false
 	}
@@ -452,7 +527,7 @@ func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, strin
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth {
+	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) {
 		return RecallItem{}, "domain_health", false
 	}
 	dom := normalizeDomain(s.Domain)
@@ -600,7 +675,7 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth {
+	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) {
 		return RecallItem{}, "domain_health", false
 	}
 	if containsSecretPattern(blob) {
@@ -672,6 +747,9 @@ func againstRatio(s RecallSource) float64 {
 func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 	text := strings.TrimSpace(s.Text)
 	if text == "" {
+		text = strings.TrimSpace(s.Choice)
+	}
+	if text == "" {
 		return RecallItem{}, "empty_text", false
 	}
 	if s.Tombstoned || s.Rejected {
@@ -680,7 +758,8 @@ func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited && !s.Confirmed {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth {
+	dom := normalizeDomain(s.Domain)
+	if hasHealthCategory(s.Categories) || dom == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) || containsHealthTextMarker(text) {
 		return RecallItem{}, "domain_health", false
 	}
 	if containsSecretPattern(strings.ToLower(s.Text + " " + s.Choice + " " + s.Fix)) {
@@ -692,24 +771,110 @@ func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 	if againstRatio(s) >= 0.3 {
 		return RecallItem{}, "conflict_ratio", false
 	}
+
+	confirmed := s.UserCorrected || s.UserEdited || s.Confirmed
+	multiScene := len(nonEmptyDays(s.ActiveDays)) >= 2 || s.Sessions >= 2 || s.Count >= 2 || s.Durable
+	entities := normalizeEntities(s.Entities)
+	switch NormalizeRecallKind(kind) {
+	case RecallKindStanceTension, RecallKindRuleScoped:
+		if !confirmed && !multiScene {
+			return RecallItem{}, "evidence_weak", false
+		}
+	case RecallKindEntityFact, RecallKindPersonProfile:
+		if !confirmed && !multiScene && len(entities) == 0 {
+			return RecallItem{}, "evidence_weak", false
+		}
+	}
+
+	tt := strings.ToLower(strings.TrimSpace(s.TaskType))
+	if tt != "" && !validTaskTypes[tt] {
+		tt = ""
+	}
+	if tt == "" {
+		tt = inferOtherTaskType(s, kind, dom)
+	}
+	var taskTypes []string
+	if tt != "" {
+		taskTypes = []string{tt}
+	}
+
 	it := RecallItem{
 		ID:         s.ID,
 		Text:       truncateBytes(text, RecallMaxItemTextBytes),
 		Status:     "active",
-		Domain:     normalizeDomain(s.Domain),
+		Domain:     dom,
 		Kind:       kind,
 		SubKind:    s.WorkflowKind,
+		TaskType:   tt,
 		LineageKey: firstNonEmpty(s.LineageKey, s.ID),
 		SourceRef:  s.SourceRef,
 		UpdatedAt:  firstNonEmpty(s.UpdatedAt, s.LastDay),
-		Verified:   s.UserCorrected || s.UserEdited || s.Confirmed,
-		Rank:       720,
+		Verified:   confirmed,
+		Rank:       otherProjectionRank(s, kind, confirmed, multiScene),
 		Triggers: &RecallTriggers{
-			Entities: normalizeEntities(s.Entities),
-			TaskHint: truncateBytes(strings.TrimSpace(s.TaskHint), RecallMaxHintBytes),
+			TaskTypes: taskTypes,
+			Entities:  entities,
+			TaskHint:  truncateBytes(strings.TrimSpace(s.TaskHint), RecallMaxHintBytes),
 		},
 	}
 	return it, "", true
+}
+
+func otherProjectionRank(s RecallSource, kind string, confirmed, multiScene bool) int {
+	rank := 700
+	if confirmed {
+		rank += 20
+	}
+	if multiScene {
+		rank += 10
+	}
+	if s.Sessions >= 4 || s.Count >= 4 {
+		rank += 5
+	}
+	if isCuratedAuthorityRef(s.SourceRef) {
+		rank += 15
+	}
+	if len(s.Entities) > 0 {
+		rank += 5
+	}
+	return rank
+}
+
+func isCuratedAuthorityRef(ref string) bool {
+	ref = strings.ToLower(strings.TrimSpace(ref))
+	for _, prefix := range []string{"overview:", "portrait:", "ledger:", "stance:", "contact:"} {
+		if strings.HasPrefix(ref, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func inferOtherTaskType(s RecallSource, kind, dom string) string {
+	// Life-domain facts and private profiles are strictly query/entity-driven;
+	// never tag them with a blanket task_type that would drag unrelated
+	// personal facts into every personal_affair turn.
+	if dom == WireDomainLife {
+		return ""
+	}
+	k := NormalizeRecallKind(kind)
+	if k == RecallKindEntityFact {
+		return ""
+	}
+	if tt := inferTaskType(s); tt != "" && tt != "personal_affair" {
+		return tt
+	}
+	switch k {
+	case RecallKindStanceTension:
+		if isCuratedAuthorityRef(s.SourceRef) {
+			return "open_deliberation"
+		}
+	case RecallKindPersonProfile:
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.SourceRef)), "portrait:") {
+			return "open_deliberation"
+		}
+	}
+	return ""
 }
 
 // ---- catalog summary (value-free) ----
@@ -784,7 +949,7 @@ func buildCatalogData(workflows, tools []RecallItem, sources []RecallSource) Rec
 		if s.Tombstoned || s.Rejected {
 			continue
 		}
-		if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth {
+		if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) {
 			continue
 		}
 		for _, e := range s.Entities {
@@ -876,30 +1041,101 @@ func rankProjection(items []RecallItem) []RecallItem {
 	return items
 }
 
+func dedupProjectionByLineage(items []RecallItem) ([]RecallItem, int) {
+	if len(items) <= 1 {
+		return items, 0
+	}
+	seenLineage := make(map[string]bool, len(items))
+	seenText := make(map[string]bool, len(items))
+	out := make([]RecallItem, 0, len(items))
+	dropped := 0
+	for _, it := range items {
+		lk := strings.ToLower(strings.TrimSpace(it.LineageKey))
+		tk := strings.ToLower(strings.TrimSpace(it.Text))
+		if (lk != "" && seenLineage[lk]) || (tk != "" && seenText[tk]) {
+			dropped++
+			continue
+		}
+		if lk != "" {
+			seenLineage[lk] = true
+		}
+		if tk != "" {
+			seenText[tk] = true
+		}
+		out = append(out, it)
+	}
+	return out, dropped
+}
+
 func estimateIndexBytes(items []RecallItem) int {
 	total := 0
 	for _, it := range items {
-		// Conservative per-item overhead (struct + slice/map headers) plus the
-		// owned string bytes that actually retain heap.
+		total += estimateItemBytes(it)
+	}
+	return total
+}
+
+func estimateItemBytes(it RecallItem) int {
+	// Conservative per-item retained heap overhead (RecallItem struct, allocator
+	// size-class rounding, slice headers, and inverted-index buckets) plus owned
+	// string bytes.
+	total := 320
+	total += len(it.ID) + len(it.Text) + len(it.DoInstead) + len(it.LineageKey) + len(it.SourceRef)
+	for _, s := range it.Steps {
+		total += len(s) + 32
+	}
+	if it.Triggers != nil {
 		total += 192
-		total += len(it.ID) + len(it.Text) + len(it.DoInstead) + len(it.LineageKey) + len(it.SourceRef)
-		for _, s := range it.Steps {
-			total += len(s) + 24
-		}
-		if it.Triggers != nil {
-			total += 128
-			for _, group := range [][]string{it.Triggers.TaskTypes, it.Triggers.ToolScopes, it.Triggers.ErrorSigs, it.Triggers.Entities} {
-				for _, s := range group {
-					total += len(s) + 16
-				}
+		for _, group := range [][]string{it.Triggers.TaskTypes, it.Triggers.ToolScopes, it.Triggers.ErrorSigs, it.Triggers.Entities} {
+			for _, s := range group {
+				total += len(s) + 24
 			}
-			total += len(it.Triggers.TaskHint)
 		}
+		total += len(it.Triggers.ErrorSigs) * 96
+		total += len(it.Triggers.TaskHint)
 	}
 	return total
 }
 
 // ---- small deterministic helpers ----
+
+// deriveWorkflowSteps prefers explicit structured Steps; only when Steps is
+// empty does it deterministically split an ordered Choice or Text sequence so
+// legacy multi-step workflow entries are not silently dropped.
+func deriveWorkflowSteps(s RecallSource) []string {
+	if len(s.Steps) > 0 {
+		return cleanSteps(s.Steps)
+	}
+	raw := strings.TrimSpace(firstNonEmpty(s.Choice, s.Text))
+	if raw == "" {
+		return nil
+	}
+	var parts []string
+	for _, sep := range []string{" -> ", string(rune(0x2192)), string(rune(0xff1b)), "; ", "\n"} {
+		if strings.Contains(raw, sep) {
+			parts = strings.Split(raw, sep)
+			break
+		}
+	}
+	if len(parts) < 2 {
+		return nil
+	}
+	out := make([]string, 0, min(len(parts), 5))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if len([]rune(p)) < 4 {
+			continue
+		}
+		out = append(out, truncateBytes(p, 160))
+		if len(out) >= 5 {
+			break
+		}
+	}
+	if len(out) < 2 {
+		return nil
+	}
+	return out
+}
 
 func cleanSteps(in []string) []string {
 	out := make([]string, 0, len(in))
@@ -1009,6 +1245,45 @@ func hasHealthCategory(cats []string) bool {
 	return false
 }
 
+func isHealthOriginSpace(space string) bool {
+	sl := strings.ToLower(strings.TrimSpace(space))
+	return strings.Contains(sl, "health") || strings.Contains(sl, "medical")
+}
+
+// containsHealthTextMarker provides defense-in-depth against untagged legacy
+// entries carrying health/medical biometrics or clinical records. Uses pure
+// ASCII words and Unicode code-point literals.
+func containsHealthTextMarker(text string) bool {
+	lower := strings.ToLower(text)
+	for _, kw := range []string{
+		"apple health", "biometric", "blood pressure", "heart rate", "resting heart",
+		"blood oxygen", "medication", "prescription", "diagnosis", "clinic visit",
+		"medical record", "sleep stage",
+	} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	// CJK clinical/biometric terms written as Unicode rune strings to keep
+	// source ASCII-clean: heart-rate, blood-oxygen, blood-pressure, medical,
+	// hospital, medication, sleep-staging, chronic-illness.
+	for _, runes := range [][]rune{
+		{0x5fc3, 0x7387},                 // heart rate
+		{0x8840, 0x6c27},                 // blood oxygen
+		{0x8840, 0x538b},                 // blood pressure
+		{0x533b, 0x7597},                 // medical
+		{0x533b, 0x9662},                 // hospital
+		{0x5403, 0x836f},                 // medication
+		{0x7761, 0x7720, 0x5206, 0x671f}, // sleep staging
+		{0x6162, 0x6027, 0x75c5},         // chronic illness
+	} {
+		if strings.Contains(text, string(runes)) {
+			return true
+		}
+	}
+	return false
+}
+
 func isBlacklistedOrigin(o string) bool {
 	switch strings.ToLower(strings.TrimSpace(o)) {
 	case "dispatched_task", "meta_dev", "scheduled", "cron", "v04_cron_prompt":
@@ -1018,6 +1293,9 @@ func isBlacklistedOrigin(o string) bool {
 }
 
 func inferTaskType(s RecallSource) string {
+	if normalizeDomain(s.Domain) == WireDomainLife {
+		return "personal_affair"
+	}
 	blob := strings.ToLower(s.Text + " " + s.Situation + " " + s.TaskHint)
 	switch {
 	case containsAny(blob, "debug", "root cause", "root-cause", "incident", "troubleshoot", "fail", "error"):
@@ -1026,10 +1304,16 @@ func inferTaskType(s RecallSource) string {
 		return "solution_design"
 	case containsAny(blob, "review", "retro", "postmortem", "retrospective"):
 		return "review_and_retro"
-	case containsAny(blob, "coord", "align", "stakeholder", "handoff"):
+	case containsAny(blob, "coord", "align", "stakeholder", "handoff", "delegate", "meeting", "1:1"):
 		return "cross_party_coord"
 	case containsAny(blob, "build", "ship", "release", "deploy", "implement"):
 		return "build_and_ship"
+	case containsAny(blob, "discover", "diagnos", "investigat", "audit", "verify", "first-hand", "source of truth"):
+		return "problem_discovery"
+	case containsAny(blob, "deliberat", "brainstorm", "open-ended", "framing", "strategy", "thesis", "principle", "pragmatic", "editorial"):
+		return "open_deliberation"
+	case containsAny(blob, "travel", "visa", "dining", "restaurant", "family", "personal", "trip", "appointment", "subscription", "immigration"):
+		return "personal_affair"
 	}
 	return ""
 }

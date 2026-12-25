@@ -11,7 +11,11 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/stance"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -189,4 +193,365 @@ func containsChineseOrSecret(s string) bool {
 		}
 	}
 	return false
+}
+
+func TestBuildRecallIndexFromInputs_MultiSourceAndPrivacyWalls(t *testing.T) {
+	st := &store.State{
+		Entries: map[string]*entry.Entry{
+			"p-fact": {
+				ID: "p-fact", Facet: entry.People, Part: entry.PartFact, Status: entry.Stable,
+				Person: "person:jordan", Domain: "life",
+				Text:       "leads the overseas craft studio partnership with Riley",
+				ActiveDays: []string{"2026-12-10", "2026-12-12"}, Count: 2,
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			},
+			"p-inferred-drop": {
+				ID: "p-inferred-drop", Facet: entry.People, Part: entry.PartInferred, Inferred: true, Status: entry.Stable,
+				Person: "person:jordan", Domain: "life",
+				Text:       "inferred personality reading must not enter recall",
+				ActiveDays: []string{"2026-12-10", "2026-12-12"}, Count: 2,
+			},
+			"w-scoped": {
+				ID: "w-scoped", Facet: entry.Interaction, Status: entry.Stable, Domain: "work",
+				Text:       "Keep host routing rules managed in declarative config rather than one-off manual edits.",
+				Scopes:     []entry.Scope{{Kind: entry.ScopeProject, Name: "router-ops"}},
+				ActiveDays: []string{"2026-12-10", "2026-12-14"}, Count: 2,
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			},
+		},
+		Contacts: map[string]*entry.Contact{
+			"person:jordan": {
+				Person: "person:jordan", Name: "Jordan Lin", Aliases: []string{"JLin"}, Score: 10,
+			},
+		},
+		Graph: &store.Graph{
+			Nodes: map[string]*store.Node{
+				"n-person-1": {ID: "n-person-1", Type: "person", Name: "Jordan Lin", Status: "active", Refs: []string{"person:jordan"}},
+				"n-person-2": {ID: "n-person-2", Type: "person", Name: "Riley Chen", Status: "active"},
+			},
+			Assertions: map[string]*store.Assertion{
+				"a-family": {
+					ID: "a-family", S: "n-person-1", P: "alumni_mentor_of", O: "n-person-2",
+					Status: "active", Confidence: "high", Source: "user", Observed: "2026-12-18",
+				},
+				"a-health-drop": {
+					ID: "a-health-drop", S: "n-person-1", P: "medical_clinic", O: "n-person-2",
+					Status: "active", Confidence: "high", Source: "user", Observed: "2026-12-18",
+				},
+			},
+		},
+	}
+
+	ov := &overview.State{
+		Patterns: map[string]*overview.Pattern{
+			"ov-pragmatic": {
+				ID: "ov-pragmatic", Facet: string(entry.Judgement), Kind: overview.KindPrinciple,
+				Lifecycle: overview.Core, Dimension: "decision",
+				Text:         "Evaluate engineering and product proposals by concrete ROI; avoid over-engineered multi-platform builds.",
+				Subjects:     []string{"roi", "architecture"},
+				SourcesCount: 4, ScenesCount: 3, LastEvidence: "2026-12-20",
+			},
+			"ov-health-drop": {
+				ID: "ov-health-drop", Facet: string(entry.Judgement), Kind: overview.KindPrinciple,
+				Lifecycle: overview.Core, Categories: []string{entry.CatHealth},
+				Text: "Synthetic health pattern must never enter recall.",
+			},
+		},
+	}
+
+	pt := portrait.New("en")
+	for i := range pt.Sections {
+		switch pt.Sections[i].Dimension {
+		case entry.PortraitDimThinkingDecision:
+			pt.Sections[i].Claims = []portrait.PortraitClaim{
+				{
+					ID: "cl-think-1", Dimension: entry.PortraitDimThinkingDecision,
+					Status: entry.PortraitStatusConfirmed,
+					Text:   "Dislikes abstract preaching and grand narratives; prefers direct problem-focused reasoning.",
+				},
+				{
+					ID: "cl-think-proposed", Dimension: entry.PortraitDimThinkingDecision,
+					Status: entry.PortraitStatusProposed,
+					Text:   "Unconfirmed proposed claim must not enter recall.",
+				},
+			}
+		case entry.PortraitDimFinanceLegal:
+			pt.Sections[i].Claims = []portrait.PortraitClaim{
+				{
+					ID: "cl-visa-1", Dimension: entry.PortraitDimFinanceLegal,
+					Status:   entry.PortraitStatusConfirmed,
+					Text:     "Keeps H-1B consular paperwork copies inside the local legal archive.",
+					Subjects: []string{"h-1b", "visa"},
+				},
+			}
+		case entry.PortraitDimHealthLifestyle:
+			pt.Sections[i].Claims = []portrait.PortraitClaim{
+				{
+					ID: "cl-health-drop", Dimension: entry.PortraitDimHealthLifestyle,
+					Status: entry.PortraitStatusConfirmed,
+					Text:   "Synthetic health lifestyle claim must never enter recall.",
+				},
+			}
+		}
+	}
+
+	led := &ledger.State{
+		Rules: map[string]*ledger.LedgerRule{
+			"lr-cfg": {
+				ID: "lr-cfg", Kind: ledger.KindRule, Scope: "global",
+				Status: ledger.StatusHard, ConfirmedBy: "user",
+				Text:          "Keep runtime limits configurable instead of hardcoding magic caps.",
+				Subjects:      []string{"config", "hardcode"},
+				EvidenceCount: 3, LastEvidenceAt: "2026-12-20",
+			},
+		},
+	}
+
+	stState := stance.NewState()
+	stState.Records["st-verified"] = &stance.Record{
+		ID: "st-verified", Layer: stance.LayerDomainPrinciple, Domain: stance.DomainGeneral,
+		Topic: "recommendation framing", StanceSummary: "Ground recommendations in explicit user intent instead of guessing personality labels.",
+		Confidence: stance.ConfidenceHigh, Status: stance.StatusActive, UpdatedAt: "2026-12-20T00:00:00Z",
+		SourceRefs: []stance.SourceRef{{Source: "S1", Ref: "chat/1", Day: "2026-12-20", Quote: "ground in intent", SpeakerStatus: stance.SpeakerVerifiedSelf, SpeakerVerified: true}},
+	}
+	stState.Records["st-unverified"] = &stance.Record{
+		ID: "st-unverified", Layer: stance.LayerStance, Domain: stance.DomainGeneral,
+		Topic: "unverified recap", StanceSummary: "Should never enter recall.",
+		Confidence: stance.ConfidenceTentative, Status: stance.StatusActive, UpdatedAt: "2026-12-20T00:00:00Z",
+		SourceRefs: []stance.SourceRef{{Source: "S2", Ref: "recap/1", Day: "2026-12-20", Quote: "recap", SpeakerStatus: stance.SpeakerUnverifiedRecap, SpeakerVerified: false}},
+	}
+	stState.Records["st-health"] = &stance.Record{
+		ID: "st-health", Layer: stance.LayerStance, Domain: stance.DomainHealth,
+		Topic: "health topic", StanceSummary: "Health stance must never enter recall.",
+		Confidence: stance.ConfidenceHigh, Status: stance.StatusActive, UpdatedAt: "2026-12-20T00:00:00Z",
+		SourceRefs: []stance.SourceRef{{Source: "S1", Ref: "chat/2", Day: "2026-12-20", Quote: "health", SpeakerStatus: stance.SpeakerVerifiedSelf, SpeakerVerified: true}},
+	}
+
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-24"
+	opts.IncludesSidecars = true
+	idx := BuildRecallIndexFromInputs(RecallProjectionInputs{
+		State: st, Overview: ov, Portrait: pt, Ledger: led, Stances: stState,
+	}, opts)
+
+	// Verify forbidden items never entered the index.
+	forbidden := map[string]bool{
+		"p-inferred-drop": true, "graph:a-health-drop": true, "ov:ov-health-drop": true,
+		"pt:cl-think-proposed": true, "pt:cl-health-drop": true,
+		"st:st-unverified": true, "st:st-health": true,
+	}
+	for _, it := range idx.Items() {
+		if forbidden[it.ID] || it.Domain == memsrc.WireDomainHealth {
+			t.Fatalf("forbidden item entered unified recall index: %+v", it)
+		}
+	}
+
+	// Non-engineering deliberation query recalls verified stance + portrait/overview principles.
+	delib := memsrc.SelectRecall(memsrc.RecallRequest{
+		Trigger:  memsrc.RecallTriggerTurnOpen,
+		Domain:   memsrc.WireDomainGeneral,
+		TaskType: "open_deliberation",
+		Query:    "recommendation framing without grand narratives",
+	}, idx, nil, time.Now())
+	var gotStance, gotPortrait bool
+	for _, it := range delib.Items {
+		if it.ID == "st:st-verified" {
+			gotStance = true
+		}
+		if it.ID == "pt:cl-think-1" {
+			gotPortrait = true
+		}
+		if it.Domain == memsrc.WireDomainLife || it.Domain == memsrc.WireDomainHealth {
+			t.Fatalf("life/health item leaked into general non-private recall: %+v", it)
+		}
+	}
+	if !gotStance || !gotPortrait {
+		t.Fatalf("expected verified stance and portrait thinking principle, got %+v", delib.Items)
+	}
+
+	// Engineering query recalls ledger hard rule and scoped router-ops rule.
+	eng := memsrc.SelectRecall(memsrc.RecallRequest{
+		Trigger:  memsrc.RecallTriggerTurnOpen,
+		Domain:   memsrc.WireDomainWork,
+		TaskType: "solution_design",
+		Projects: []string{"router-ops"},
+		Query:    "configurable limits vs hardcode in router-ops",
+	}, idx, nil, time.Now())
+	var gotLedger, gotScoped bool
+	for _, it := range eng.Items {
+		if it.ID == "led:lr-cfg" {
+			gotLedger = true
+		}
+		if it.ID == "w-scoped" {
+			gotScoped = true
+		}
+		if it.Domain == memsrc.WireDomainLife {
+			t.Fatalf("life item leaked into work query: %+v", it)
+		}
+	}
+	if !gotLedger || !gotScoped {
+		t.Fatalf("expected ledger rule and scoped project rule, got %+v", eng.Items)
+	}
+
+	// Owner private life space query recalls H-1B finance_legal claim and Jordan Lin contact fact.
+	lifeResp := memsrc.SelectRecall(memsrc.RecallRequest{
+		Trigger:             memsrc.RecallTriggerTurnOpen,
+		Domain:              memsrc.WireDomainLife,
+		IsOwnerPrivateSpace: true,
+		TaskType:            "personal_affair",
+		Query:               "Jordan Lin partnership and H-1B visa paperwork",
+	}, idx, nil, time.Now())
+	var gotVisa, gotJordan bool
+	for _, it := range lifeResp.Items {
+		if it.ID == "pt:cl-visa-1" {
+			gotVisa = true
+		}
+		if it.ID == "p-fact" || it.ID == "graph:a-family" {
+			gotJordan = true
+		}
+	}
+	if !gotVisa || !gotJordan {
+		t.Fatalf("expected life visa claim and contact relation in owner private space, got %+v", lifeResp.Items)
+	}
+}
+
+func TestMemoryRPC_RecallUpgradesStateOnlyCacheWithSidecars(t *testing.T) {
+	dir := t.TempDir()
+	_, c := seedRecallState(t, dir)
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+
+	// Seed a verified legacy stance on disk to verify read-only loading.
+	stState := stance.NewState()
+	stState.Records["st-rpc-1"] = &stance.Record{
+		ID: "st-rpc-1", Layer: stance.LayerDomainPrinciple, Domain: stance.DomainGeneral,
+		Topic: "pragmatic delivery", StanceSummary: "Prefer smallest reversible change backed by direct measurements.",
+		Confidence: stance.ConfidenceHigh, Status: stance.StatusActive, UpdatedAt: "2026-12-20T00:00:00Z",
+		SourceRefs: []stance.SourceRef{{Source: "S1", Ref: "chat/1", Day: "2026-12-20", Quote: "smallest reversible", SpeakerStatus: stance.SpeakerVerifiedSelf, SpeakerVerified: true}},
+	}
+	if err := stance.SaveAtomic(dir, stState); err != nil {
+		t.Fatalf("save stance: %v", err)
+	}
+
+	// Pre-populate a startup state-only index (IncludesSidecars == false), matching
+	// what recallCatalogDataForState builds if it races Publish.
+	snap := c.Live.Snapshot()
+	stateOnlyIdx := BuildRecallIndexFromState(snap.State, nil, memsrc.DefaultRecallIndexOptions())
+	if stateOnlyIdx.IncludesSidecars() {
+		t.Fatal("state-only index must report IncludesSidecars=false")
+	}
+	a.recallIndex.Store(stateOnlyIdx)
+
+	raw, _ := json.Marshal(memsrc.RecallRequest{
+		Contribution: memorySourceID, SessionID: "sess-upgrade-1", Trigger: "turn_open",
+		Domain: "general", TaskType: "open_deliberation", Query: "pragmatic delivery reversible measurements",
+	})
+	out, err := a.memory(context.Background(), "recall", raw)
+	if err != nil {
+		t.Fatalf("memory.recall error: %v", err)
+	}
+	resp := out.(*memsrc.RecallResponse)
+	var found bool
+	for _, it := range resp.Items {
+		if it.ID == "st:st-rpc-1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected RPC to upgrade state-only cache and return st:st-rpc-1, got %+v", resp.Items)
+	}
+	if cur := a.recallIndex.Load(); cur == nil || !cur.IncludesSidecars() {
+		t.Fatal("cached index should now report IncludesSidecars=true")
+	}
+}
+
+func TestMemoryRPC_LiveQueryLookupFindsOverflowEntriesWithPrivacyWall(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := map[string]*entry.Entry{}
+	// Seed > RecallEntityHardCap higher-ID work entries so the target entity
+	// overflows the static hot index capacity.
+	for i := 0; i < memsrc.RecallEntityHardCap+20; i++ {
+		id := "e-fill-" + itoaRoot(i)
+		entries[id] = &entry.Entry{
+			ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work", Pinned: true,
+			Text:       "Synthetic filler work record number " + itoaRoot(i),
+			ActiveDays: []string{"2026-12-10", "2026-12-12"}, Count: 3,
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		}
+	}
+	// Target life person/project entry that overflows the static cap.
+	entries["z-target-person"] = &entry.Entry{
+		ID: "z-target-person", Facet: entry.World, Status: entry.Stable, Domain: "life",
+		Text:       "Morgan Rivera collaborates on the overseas porcelain craft venture.",
+		ActiveDays: []string{"2026-12-10", "2026-12-12"}, Count: 2,
+		Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+	}
+	// Health entry with matching keywords must still be hard-blocked.
+	entries["z-target-health"] = &entry.Entry{
+		ID: "z-target-health", Facet: entry.World, Status: entry.Stable, Domain: "health",
+		Text:       "Morgan Rivera clinic blood pressure summary.",
+		ActiveDays: []string{"2026-12-10", "2026-12-12"}, Count: 2,
+		Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+	}
+	st.Replace(&store.State{Entries: entries})
+	if err := st.Save(); err != nil {
+		t.Fatal(err)
+	}
+	c := &curate.Curator{St: st, Cfg: curate.Defaults(), Loc: time.UTC, Live: &curate.Live{}, Now: func() time.Time { return time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC) }}
+	c.Publish()
+
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+
+	// Work query must never see the life entry or health entry.
+	rawWork, _ := json.Marshal(memsrc.RecallRequest{
+		Contribution: memorySourceID, SessionID: "sess-ovf-work", Trigger: "turn_open",
+		Domain: "work", IsOwnerPrivateSpace: true, Query: "Morgan Rivera porcelain craft",
+		Entities: []string{"Morgan Rivera"},
+	})
+	outWork, err := a.memory(context.Background(), "recall", rawWork)
+	if err != nil {
+		t.Fatalf("work recall: %v", err)
+	}
+	for _, it := range outWork.(*memsrc.RecallResponse).Items {
+		if it.ID == "z-target-person" || it.ID == "z-target-health" {
+			t.Fatalf("work query leaked %s", it.ID)
+		}
+	}
+
+	// Owner private life query surfaces z-target-person through the same single
+	// pipeline while keeping z-target-health blocked.
+	rawLife, _ := json.Marshal(memsrc.RecallRequest{
+		Contribution: memorySourceID, SessionID: "sess-ovf-life", Trigger: "turn_open",
+		Domain: "life", IsOwnerPrivateSpace: true, Query: "Morgan Rivera porcelain craft",
+		Entities: []string{"Morgan Rivera"},
+	})
+	outLife, err := a.memory(context.Background(), "recall", rawLife)
+	if err != nil {
+		t.Fatalf("life recall: %v", err)
+	}
+	respLife := outLife.(*memsrc.RecallResponse)
+	var gotTarget bool
+	for _, it := range respLife.Items {
+		if it.ID == "z-target-health" || it.Domain == memsrc.WireDomainHealth {
+			t.Fatalf("health entry leaked: %+v", it)
+		}
+		if it.ID == "z-target-person" {
+			gotTarget = true
+		}
+	}
+	if !gotTarget {
+		t.Fatalf("expected overflow live entry z-target-person in owner private space, got %+v", respLife.Items)
+	}
+	if respLife.TotalBytes > memsrc.RecallDefaultTotalBytes {
+		t.Fatalf("total bytes %d > cap %d", respLife.TotalBytes, memsrc.RecallDefaultTotalBytes)
+	}
 }

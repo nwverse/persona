@@ -7,12 +7,17 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/stance"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
 )
@@ -152,16 +157,29 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 	}
 
 	idx := a.recallIndex.Load()
-	if idx == nil {
-		// Lazy bounded build from the current published snapshot so the method
-		// works before the first Publish worker run.
-		idx = a.buildRecallIndexFromSnapshot()
-		if idx != nil {
+	if idx == nil || !idx.IncludesSidecars() {
+		// Lazy bounded build (or one-time upgrade of a startup state-only cache)
+		// from the current published snapshot and read-only sidecars so the
+		// method works consistently before or after the first Publish worker run.
+		if built := a.buildRecallIndexFromSnapshot(); built != nil {
+			idx = built
 			a.recallIndex.Store(idx)
 		}
 	}
 	if idx == nil {
 		return &memsrc.RecallResponse{Items: []memsrc.RecallItem{}, Warnings: []string{"recall_not_ready"}}, nil
+	}
+
+	// Ephemeral query-scoped lookup over already-resident live state entries so
+	// specific entities, people, and scoped rules that did not fit the bounded
+	// <200 KB hot index still participate in the same single recall pipeline
+	// (same six gates, domain hard wall, dedup, anti-repeat, and 1400 B cap).
+	// Runs outside the session lock with zero disk IO and zero retained heap.
+	var liveExtras []memsrc.RecallItem
+	if req.Trigger != memsrc.RecallTriggerToolError && a.c != nil && a.c.Live != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
+			liveExtras = QueryLiveRecallCandidates(a.effectiveState(snap.State), req, a.sharedRejectedLineages(), memsrc.DefaultRecallIndexOptions())
+		}
 	}
 
 	book := a.recallSessionFor(req.SessionID)
@@ -175,7 +193,7 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 	if req.Trigger == memsrc.RecallTriggerToolError && book.toolErrorBytes >= memsrc.RecallToolErrorSessionMaxBytes {
 		capBlocked = true
 	} else {
-		resp = memsrc.SelectRecall(req, idx, book.injected, time.Now())
+		resp = memsrc.SelectRecallWithExtras(req, idx, liveExtras, book.injected, time.Now())
 		if req.Trigger == memsrc.RecallTriggerToolError && resp.TotalBytes > 0 &&
 			book.toolErrorBytes+resp.TotalBytes > memsrc.RecallToolErrorSessionMaxBytes {
 			resp.Items = []memsrc.RecallItem{}
@@ -228,8 +246,42 @@ func (a *app) newRecallFeedback(req memsrc.RecallRequest, resp memsrc.RecallResp
 	}
 }
 
-// buildRecallIndexFromSnapshot projects the current published state through the
-// six read-only gates. It never mutates the state or cold layer.
+// RecallProjectionInputs bundles the read-only state and sidecar snapshots
+// projected into the single unified recall index.
+type RecallProjectionInputs struct {
+	State      *store.State
+	Overview   *overview.State
+	Portrait   *portrait.Portrait
+	Ledger     *ledger.State
+	Stances    *stance.State
+	Tombstones []entry.LineageTombstone
+}
+
+func (a *app) recallProjectionInputs(st *store.State) RecallProjectionInputs {
+	in := RecallProjectionInputs{
+		State:      st,
+		Tombstones: a.sharedRejectedLineages(),
+	}
+	if a == nil {
+		return in
+	}
+	if a.ov != nil {
+		in.Overview = a.ov.Snapshot()
+	}
+	in.Portrait = a.portraitLoadedSnapshot()
+	in.Ledger = a.ledgerSnapshot()
+	if dir := strings.TrimSpace(a.dataDir); dir != "" {
+		// Read-only load of legacy stances-state.json only; never writes disk
+		// and never touches shadow stance v2 or analogy directories.
+		if stState, err := stance.Load(dir); err == nil && stState != nil && len(stState.Records) > 0 {
+			in.Stances = stState
+		}
+	}
+	return in
+}
+
+// buildRecallIndexFromSnapshot projects the current published state and
+// read-only sidecars through the six gates. It never mutates state or cold data.
 func (a *app) buildRecallIndexFromSnapshot() *memsrc.RecallIndex {
 	if a == nil || a.c == nil || a.c.Live == nil {
 		return nil
@@ -239,7 +291,9 @@ func (a *app) buildRecallIndexFromSnapshot() *memsrc.RecallIndex {
 		return nil
 	}
 	st := a.effectiveState(snap.State)
-	return BuildRecallIndexFromState(st, a.sharedRejectedLineages(), memsrc.DefaultRecallIndexOptions())
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.IncludesSidecars = true
+	return BuildRecallIndexFromInputs(a.recallProjectionInputs(st), opts)
 }
 
 // rebuildRecallIndexAfterPublish swaps a fresh bounded index. Called from the
@@ -248,7 +302,9 @@ func (a *app) rebuildRecallIndexAfterPublish(st *store.State) {
 	if st == nil {
 		return
 	}
-	idx := BuildRecallIndexFromState(st, a.sharedRejectedLineages(), memsrc.DefaultRecallIndexOptions())
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.IncludesSidecars = true
+	idx := BuildRecallIndexFromInputs(a.recallProjectionInputs(st), opts)
 	if idx != nil {
 		a.recallIndex.Store(idx)
 	}
@@ -323,38 +379,112 @@ func (s *recallFeedbackSink) append(fb memsrc.RecallFeedback) {
 // BuildRecallIndexFromState is the thin adapter from the curated store state to
 // the gate-driven projection. It is exported for tests and the publish worker.
 func BuildRecallIndexFromState(st *store.State, tombstones []entry.LineageTombstone, opts memsrc.RecallIndexOptions) *memsrc.RecallIndex {
-	if st == nil {
-		return memsrc.BuildRecallIndex(nil, opts)
+	return BuildRecallIndexFromInputs(RecallProjectionInputs{
+		State:      st,
+		Tombstones: tombstones,
+	}, opts)
+}
+
+// BuildRecallIndexFromInputs projects state entries, contacts/graph relations,
+// overview patterns, confirmed portrait claims (excluding health), active
+// ledger rules, and verified legacy stances through the single unified recall
+// pipeline.
+func BuildRecallIndexFromInputs(in RecallProjectionInputs, opts memsrc.RecallIndexOptions) *memsrc.RecallIndex {
+	capHint := 0
+	if in.State != nil {
+		capHint += len(in.State.Entries) + len(in.State.Contacts)
 	}
-	sources := make([]memsrc.RecallSource, 0, len(st.Entries))
-	for _, e := range st.Entries {
-		if e == nil {
-			continue
-		}
-		src := recallSourceFromEntry(st, e)
-		if e.Deleted || e.MergedInto != "" {
-			src.Tombstoned = true
-		}
-		if len(tombstones) > 0 && matchesAnyLineageTombstone(e.LedgerRef, evidenceIDs(st, e), entryTexts(e), tombstones) {
-			src.Tombstoned = true
-		}
-		sources = append(sources, src)
+	if in.Overview != nil {
+		capHint += len(in.Overview.Patterns)
 	}
+	if in.Ledger != nil {
+		capHint += len(in.Ledger.Rules)
+	}
+	if in.Stances != nil {
+		capHint += len(in.Stances.Records)
+	}
+	sources := make([]memsrc.RecallSource, 0, capHint)
+	entityNames := buildRecallEntityNameLookup(in.State)
+
+	if in.State != nil {
+		for _, e := range in.State.Entries {
+			if e == nil {
+				continue
+			}
+			// Preserve people-card privacy line: only objective facts and
+			// commitments enter recall unless user-authored.
+			if e.Facet == entry.People && e.User == nil &&
+				(e.Inferred || e.ReportedOnly || (e.Part != "" && e.Part != entry.PartFact && e.Part != entry.PartCommitment)) {
+				continue
+			}
+			src := recallSourceFromEntryWithLookup(in.State, e, entityNames)
+			if e.Deleted || e.MergedInto != "" {
+				src.Tombstoned = true
+			}
+			if len(in.Tombstones) > 0 && matchesAnyLineageTombstone(e.LedgerRef, evidenceIDs(in.State, e), entryTexts(e), in.Tombstones) {
+				src.Tombstoned = true
+			}
+			sources = append(sources, src)
+		}
+		sources = append(sources, recallSourcesFromContactsAndGraph(in.State, entityNames, in.Tombstones)...)
+	}
+
+	sources = append(sources, recallSourcesFromOverview(in.Overview, in.Tombstones)...)
+	sources = append(sources, recallSourcesFromPortrait(in.Portrait, in.Tombstones)...)
+	sources = append(sources, recallSourcesFromLedger(in.Ledger, in.Tombstones)...)
+	sources = append(sources, recallSourcesFromStances(in.Stances, in.Tombstones)...)
+
 	return memsrc.BuildRecallIndex(sources, opts)
 }
 
 func recallSourceFromEntry(st *store.State, e *entry.Entry) memsrc.RecallSource {
+	return recallSourceFromEntryWithLookup(st, e, buildRecallEntityNameLookup(st))
+}
+
+func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityNames map[string][]string) memsrc.RecallSource {
+	bodyText := strings.TrimSpace(e.Text)
+	if e.User != nil && strings.TrimSpace(e.User.Text) != "" {
+		bodyText = strings.TrimSpace(e.User.Text)
+	}
+	if e.Facet == entry.People && e.Person != "" && bodyText != "" {
+		if names := entityNames[strings.ToLower(strings.TrimSpace(e.Person))]; len(names) > 0 {
+			primary := names[0]
+			if primary != "" && !strings.Contains(strings.ToLower(bodyText), strings.ToLower(primary)) {
+				bodyText = primary + ": " + bodyText
+			}
+		}
+	}
+	var cats []string
+	for _, c := range e.Categories {
+		if c.Name != "" {
+			cats = append(cats, c.Name)
+		}
+	}
+	if e.Sensitive != "" {
+		cats = append(cats, e.Sensitive)
+	}
+	dom := strings.TrimSpace(e.Domain)
+	switch {
+	case hasHealthCategorySlice(cats) || isHealthSpaceSlug(e.OriginSpace):
+		dom = memsrc.WireDomainHealth
+	case hasSensitiveLifeCategorySlice(cats) || (dom == "" && isLifeSpaceSlug(e.OriginSpace)):
+		// Sensitive personal categories (legal_id, finance, relationships, emotion)
+		// belong strictly to the owner-private life domain even if legacy data
+		// tagged Domain="work".
+		dom = memsrc.WireDomainLife
+	}
+
 	src := memsrc.RecallSource{
 		ID:           e.ID,
 		Facet:        string(e.Facet),
 		MemoryClass:  string(e.MemoryClassV06),
-		Text:         e.Text,
+		Text:         bodyText,
 		Situation:    e.Situation,
 		Choice:       e.Choice,
 		Fix:          e.Fix,
 		Pitfall:      e.Pitfall,
 		Object:       e.Object,
-		Domain:       e.Domain,
+		Domain:       dom,
 		OriginSpace:  e.OriginSpace,
 		TaskType:     e.TaskType,
 		TaskHint:     e.TaskHint,
@@ -372,6 +502,7 @@ func recallSourceFromEntry(st *store.State, e *entry.Entry) memsrc.RecallSource 
 		Origin:       string(e.Origin),
 		Flags:        e.Flags,
 		Rejected:     !e.Live(),
+		Durable:      e.Status == entry.Stable && !e.Inferred && !e.ReportedOnly,
 		CounterCount: len(e.Counters),
 	}
 	// Prefer the v0.6 class; fall back to the legacy MemoryClass only when the
@@ -396,15 +527,6 @@ func recallSourceFromEntry(st *store.State, e *entry.Entry) memsrc.RecallSource 
 			src.AgainstCount++
 		}
 	}
-	var cats []string
-	for _, c := range e.Categories {
-		if c.Name != "" {
-			cats = append(cats, c.Name)
-		}
-	}
-	if e.Sensitive != "" {
-		cats = append(cats, e.Sensitive)
-	}
 	src.Categories = cats
 
 	userEvidence, hasAgentEvidence := false, false
@@ -413,7 +535,7 @@ func recallSourceFromEntry(st *store.State, e *entry.Entry) memsrc.RecallSource 
 		if ev.Role == "user" || ev.Who == entry.WhoSelf {
 			userEvidence = true
 		}
-		if ev.Role == "assistant" || ev.Role == "agent" || ev.Role == "agent_draft" {
+		if ev.Role == "assistant" || ev.Role == "agent" || ev.Role == "agent_draft" || strings.EqualFold(strings.TrimSpace(ev.Speaker), "agent") {
 			hasAgentEvidence = true
 		}
 		if sc := string(ev.SessionClass); sc != "" {
@@ -431,7 +553,7 @@ func recallSourceFromEntry(st *store.State, e *entry.Entry) memsrc.RecallSource 
 		src.ToolScope = scope
 		src.ErrorSigs = deriveRecallErrorSigs(e)
 	}
-	src.Entities = deriveRecallEntities(e)
+	src.Entities = deriveRecallEntitiesWithLookup(e, entityNames)
 	return src
 }
 
@@ -551,21 +673,875 @@ func deriveRecallErrorSigs(e *entry.Entry) []string {
 }
 
 func deriveRecallEntities(e *entry.Entry) []string {
+	return deriveRecallEntitiesWithLookup(e, nil)
+}
+
+func deriveRecallEntitiesWithLookup(e *entry.Entry, entityNames map[string][]string) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(v string) {
 		v = strings.ToLower(strings.TrimSpace(v))
-		if v == "" || seen[v] {
+		if v == "" || seen[v] || isOpaqueRefToken(v) {
 			return
 		}
 		seen[v] = true
 		out = append(out, v)
 	}
-	add(e.Object)
-	add(e.Subject)
-	add(e.Target)
+	addWithResolved := func(v string) {
+		add(v)
+		key := strings.ToLower(strings.TrimSpace(v))
+		for _, alias := range entityNames[key] {
+			add(alias)
+		}
+	}
+	addWithResolved(e.Object)
+	addWithResolved(e.Subject)
+	addWithResolved(e.Target)
+	addWithResolved(e.Person)
+	addWithResolved(e.Impact.Object)
+	for _, sc := range e.Scopes {
+		name := strings.TrimSpace(sc.Name)
+		if name == "" {
+			continue
+		}
+		kind := strings.ToLower(strings.TrimSpace(string(sc.Kind)))
+		if kind != "" && kind != "global" {
+			scoped := kind + ":" + name
+			addWithResolved(scoped)
+		}
+		addWithResolved(name)
+	}
 	for _, p := range e.ObservedSceneTypes {
 		add(p)
+	}
+	if sp := strings.TrimSpace(e.OriginSpace); sp != "" {
+		add("space:" + sp)
+	}
+	return out
+}
+
+// buildRecallEntityNameLookup builds a read-only map from canonical entity keys
+// (e.g. "person:<id>", "project:<id>", graph node IDs) to display names and
+// aliases so name-based queries resolve against structured references.
+func buildRecallEntityNameLookup(st *store.State) map[string][]string {
+	if st == nil {
+		return nil
+	}
+	out := map[string][]string{}
+	addNames := func(key string, names ...string) {
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			return
+		}
+		cur := out[key]
+		for _, n := range names {
+			n = strings.TrimSpace(n)
+			if n == "" {
+				continue
+			}
+			dup := false
+			for _, existing := range cur {
+				if strings.EqualFold(existing, n) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				cur = append(cur, n)
+			}
+		}
+		if len(cur) > 0 {
+			out[key] = cur
+		}
+	}
+	for k, c := range st.Contacts {
+		if c == nil || c.Manual == "removed" || c.PortraitTier == "excluded" {
+			continue
+		}
+		names := append([]string{c.Name}, c.Aliases...)
+		addNames(k, names...)
+		if c.Person != "" {
+			addNames(c.Person, names...)
+		}
+	}
+	if st.Exits != nil {
+		for _, pr := range st.Exits.Projects {
+			names := append([]string{pr.Name}, pr.Aliases...)
+			if pr.ID != "" {
+				addNames("project:"+pr.ID, names...)
+				addNames(pr.ID, names...)
+			}
+		}
+	}
+	if st.Graph != nil {
+		for id, n := range st.Graph.Nodes {
+			if n == nil || n.MergedInto != "" || n.Status == "not_entity" {
+				continue
+			}
+			names := make([]string, 0, 1+len(n.Aliases))
+			if n.Name != "" {
+				names = append(names, n.Name)
+			}
+			for _, al := range n.Aliases {
+				if al.Name != "" {
+					names = append(names, al.Name)
+				}
+			}
+			addNames(id, names...)
+			for _, ref := range n.Refs {
+				addNames(ref, names...)
+			}
+		}
+	}
+	return out
+}
+
+// recallSourcesFromContactsAndGraph projects active non-health graph relations
+// and contact summaries into the shared entity_fact / person_profile pools.
+func recallSourcesFromContactsAndGraph(st *store.State, entityNames map[string][]string, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
+	if st == nil || st.Graph == nil || len(st.Graph.Assertions) == 0 {
+		return nil
+	}
+	g := st.Graph
+	ids := make([]string, 0, len(g.Assertions))
+	for id := range g.Assertions {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	nodeLabel := func(nodeID string) (string, []string) {
+		resID := g.Resolve(nodeID)
+		n := g.Nodes[resID]
+		if n == nil || n.Status == "not_entity" {
+			return "", nil
+		}
+		names := make([]string, 0, 2+len(n.Aliases))
+		if n.Name != "" {
+			names = append(names, n.Name)
+		}
+		for _, al := range n.Aliases {
+			if al.Name != "" {
+				names = append(names, al.Name)
+			}
+		}
+		for _, ref := range n.Refs {
+			if !isOpaqueRefToken(ref) {
+				names = append(names, ref)
+			}
+			for _, extra := range entityNames[strings.ToLower(strings.TrimSpace(ref))] {
+				if !isOpaqueRefToken(extra) {
+					names = append(names, extra)
+				}
+			}
+		}
+		label := strings.TrimSpace(n.Name)
+		if label == "" && len(names) > 0 {
+			label = names[0]
+		}
+		return label, names
+	}
+
+	var out []memsrc.RecallSource
+	for _, id := range ids {
+		a := g.Assertions[id]
+		if a == nil || a.Status != "active" {
+			continue
+		}
+		pred := strings.TrimSpace(a.P)
+		if pred == "" || strings.EqualFold(pred, "collaborates_with") || isHealthPredicateOrAttrs(pred, a.Attrs) {
+			continue
+		}
+		sLabel, sNames := nodeLabel(a.S)
+		oLabel, oNames := nodeLabel(a.O)
+		if sLabel == "" || oLabel == "" {
+			continue
+		}
+		text := sLabel + " " + pred + " " + oLabel
+		if role := strings.TrimSpace(a.Attrs["role"]); role != "" {
+			text += " (" + role + ")"
+		}
+		if len(tombstones) > 0 && matchesAnyLineageTombstone(a.ID, nil, []string{text}, tombstones) {
+			continue
+		}
+		dom := memsrc.WireDomainGeneral
+		taskType := ""
+		if isPersonalRelationPredicate(pred) {
+			dom = memsrc.WireDomainLife
+			taskType = "personal_affair"
+		}
+		kind := memsrc.RecallKindEntityFact
+		sNode := g.Nodes[g.Resolve(a.S)]
+		oNode := g.Nodes[g.Resolve(a.O)]
+		if (sNode != nil && sNode.Type == "person") || (oNode != nil && oNode.Type == "person") {
+			if isPersonalRelationPredicate(pred) {
+				kind = memsrc.RecallKindPersonProfile
+			}
+		}
+		ents := make([]string, 0, len(sNames)+len(oNames)+1)
+		ents = append(ents, sNames...)
+		ents = append(ents, oNames...)
+		ents = append(ents, pred)
+		confirmed := a.Source == "user" || a.Source == "kb_import" || a.Confidence == "high"
+		count := len(a.Evidence)
+		if count == 0 {
+			count = 1
+		}
+		out = append(out, memsrc.RecallSource{
+			ID:         "graph:" + a.ID,
+			Kind:       kind,
+			Facet:      "world",
+			Text:       text,
+			Domain:     dom,
+			TaskType:   taskType,
+			LineageKey: a.ID,
+			SourceRef:  "contact:graph",
+			UpdatedAt:  firstNonEmptyStr(a.Observed, a.ValidFrom),
+			LastDay:    firstNonEmptyStr(a.Observed, a.ValidFrom),
+			Count:      count,
+			Confirmed:  confirmed,
+			Entities:   ents,
+		})
+	}
+	return out
+}
+
+func recallSourcesFromOverview(ov *overview.State, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
+	if ov == nil || len(ov.Patterns) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(ov.Patterns))
+	for id := range ov.Patterns {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	out := make([]memsrc.RecallSource, 0, len(ids))
+	for _, id := range ids {
+		p := ov.Patterns[id]
+		if p == nil || !p.Used() || p.Withdrawn != "" {
+			continue
+		}
+		if hasHealthCategorySlice(p.Categories) || isHealthSpaceSlug(p.OriginSpace) {
+			continue
+		}
+		text := overviewPatternText(p)
+		if text == "" {
+			continue
+		}
+		if len(tombstones) > 0 && matchesAnyLineageTombstone(p.ID, p.EvidenceIDs, []string{text, p.Choice}, tombstones) {
+			continue
+		}
+		kind := memsrc.RecallKindStanceTension
+		switch p.KindOf() {
+		case overview.KindContract:
+			kind = memsrc.RecallKindRuleScoped
+		case overview.KindProfileCore:
+			kind = memsrc.RecallKindPersonProfile
+		case overview.KindOpsRunbook:
+			kind = memsrc.RecallKindRuleScoped
+		default:
+			kind = memsrc.RecallKindStanceTension
+		}
+		dom := inferBroadDomainFromMeta(p.OriginSpace, p.Categories, "")
+		if dom == memsrc.WireDomainHealth {
+			continue
+		}
+		ents := make([]string, 0, len(p.Subjects)+3)
+		ents = append(ents, p.Subjects...)
+		if p.Dimension != "" {
+			ents = append(ents, "dim:"+p.Dimension)
+		}
+		if p.OriginSpace != "" {
+			ents = append(ents, "space:"+p.OriginSpace)
+		}
+		count := p.SourcesCount
+		if p.ScenesCount > count {
+			count = p.ScenesCount
+		}
+		if count < 2 {
+			count = 2
+		}
+		out = append(out, memsrc.RecallSource{
+			ID:           "ov:" + p.ID,
+			Kind:         kind,
+			Facet:        p.Facet,
+			Text:         text,
+			Situation:    p.Situation,
+			Choice:       p.Choice,
+			Domain:       dom,
+			OriginSpace:  p.OriginSpace,
+			Categories:   p.Categories,
+			TaskType:     overviewPatternTaskType(p, dom),
+			TaskHint:     firstNonEmptyStr(p.Situation, p.Dimension, p.RuleType),
+			LineageKey:   p.ID,
+			SourceRef:    "overview:" + p.KindOf(),
+			UpdatedAt:    firstNonEmptyStr(p.UpdatedAt, p.LastEvidence),
+			LastDay:      p.LastEvidence,
+			ActiveDays:   p.ActiveWeeks,
+			Sessions:     count,
+			Count:        count,
+			CounterCount: len(p.CounterIDs),
+			Confirmed:    p.Lifecycle == overview.Core || p.Rooted || p.Hard,
+			Entities:     ents,
+		})
+	}
+	return out
+}
+
+func recallSourcesFromPortrait(pt *portrait.Portrait, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
+	if pt == nil || len(pt.Sections) == 0 {
+		return nil
+	}
+	var out []memsrc.RecallSource
+	for _, sec := range pt.Sections {
+		dim := strings.ToLower(strings.TrimSpace(sec.Dimension))
+		// Hard wall: health_lifestyle never enters recall index.
+		if dim == entry.PortraitDimHealthLifestyle || strings.Contains(dim, "health") {
+			continue
+		}
+		kind, defaultDom, defaultTaskType := portraitDimensionMapping(dim)
+		if kind == "" {
+			continue
+		}
+		for _, cl := range sec.Claims {
+			if cl.Status != entry.PortraitStatusConfirmed {
+				continue
+			}
+			if hasHealthCategorySlice(cl.Categories) || isHealthSpaceSlug(cl.OriginSpace) {
+				continue
+			}
+			text := cl.Shown()
+			if text == "" {
+				continue
+			}
+			lineage := firstNonEmptyStr(cl.LedgerRef, cl.ID)
+			if len(tombstones) > 0 && matchesAnyLineageTombstone(lineage, cl.EvidenceIDs, []string{text}, tombstones) {
+				continue
+			}
+			dom := defaultDom
+			if isLifeSpaceSlug(cl.OriginSpace) {
+				dom = memsrc.WireDomainLife
+			}
+			ents := make([]string, 0, len(cl.Subjects)+2)
+			ents = append(ents, cl.Subjects...)
+			ents = append(ents, "dim:"+dim)
+			if cl.OriginSpace != "" {
+				ents = append(ents, "space:"+cl.OriginSpace)
+			}
+			out = append(out, memsrc.RecallSource{
+				ID:          "pt:" + cl.ID,
+				Kind:        kind,
+				Facet:       "persona",
+				Text:        text,
+				Domain:      dom,
+				OriginSpace: cl.OriginSpace,
+				Categories:  cl.Categories,
+				TaskType:    defaultTaskType,
+				TaskHint:    dim,
+				LineageKey:  lineage,
+				SourceRef:   "portrait:" + dim,
+				UpdatedAt:   cl.UpdatedAt,
+				LastDay:     cl.UpdatedAt,
+				Count:       2,
+				Sessions:    2,
+				Confirmed:   true,
+				UserEdited:  cl.UserEdit != nil,
+				Entities:    ents,
+			})
+		}
+	}
+	return out
+}
+
+func recallSourcesFromLedger(led *ledger.State, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
+	if led == nil || len(led.Rules) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(led.Rules))
+	for id := range led.Rules {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	out := make([]memsrc.RecallSource, 0, len(ids))
+	for _, id := range ids {
+		r := led.Rules[id]
+		if r == nil || r.MergedInto != "" || !r.Status.StandingEligible() {
+			continue
+		}
+		if hasHealthCategorySlice(r.Categories) || isHealthSpaceSlug(r.OriginSpace) {
+			continue
+		}
+		text := r.EffectiveText()
+		if text == "" {
+			continue
+		}
+		if sit := strings.TrimSpace(r.Situation); sit != "" && !strings.Contains(strings.ToLower(text), strings.ToLower(sit)) {
+			text = sit + ": " + text
+		}
+		if len(tombstones) > 0 && matchesAnyLineageTombstone(r.ID, r.EvidenceIDs, []string{text, r.Text}, tombstones) {
+			continue
+		}
+		kind := memsrc.RecallKindRuleScoped
+		if r.Kind == ledger.KindPrinciple {
+			kind = memsrc.RecallKindStanceTension
+		}
+		dom := inferBroadDomainFromMeta(r.OriginSpace, r.Categories, r.Scope)
+		if dom == memsrc.WireDomainHealth {
+			continue
+		}
+		ents := make([]string, 0, len(r.Subjects)+len(r.ScenarioTags)+2)
+		ents = append(ents, r.Subjects...)
+		ents = append(ents, r.ScenarioTags...)
+		if sc := strings.TrimSpace(r.Scope); sc != "" && sc != "global" {
+			ents = append(ents, sc)
+			if _, rest, ok := strings.Cut(sc, ":"); ok && rest != "" {
+				ents = append(ents, rest)
+			}
+		}
+		if r.OriginSpace != "" {
+			ents = append(ents, "space:"+r.OriginSpace)
+		}
+		count := r.EvidenceCount
+		if count < 2 {
+			count = 2
+		}
+		confirmed := r.Status == ledger.StatusHard || r.ConfirmedBy == "user" || r.ConfirmedBy == "seed" || r.UserEdited
+		out = append(out, memsrc.RecallSource{
+			ID:           "led:" + r.ID,
+			Kind:         kind,
+			Facet:        "interaction",
+			Text:         text,
+			Situation:    r.Situation,
+			Domain:       dom,
+			OriginSpace:  r.OriginSpace,
+			Categories:   r.Categories,
+			TaskHint:     firstNonEmptyStr(r.Situation, string(r.Kind)),
+			LineageKey:   r.ID,
+			SourceRef:    "ledger:" + firstNonEmptyStr(r.Scope, "global"),
+			UpdatedAt:    r.LastEvidenceAt,
+			LastDay:      r.LastEvidenceAt,
+			ActiveDays:   r.DistinctDays,
+			Sessions:     count,
+			Count:        count,
+			CounterCount: r.CounterCount,
+			Confirmed:    confirmed,
+			UserEdited:   r.UserEdited,
+			Entities:     ents,
+		})
+	}
+	return out
+}
+
+func recallSourcesFromStances(st *stance.State, tombstones []entry.LineageTombstone) []memsrc.RecallSource {
+	if st == nil || len(st.Records) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(st.Records))
+	for id := range st.Records {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	var out []memsrc.RecallSource
+	for _, id := range ids {
+		rec := st.Records[id]
+		if rec == nil || rec.Status != stance.StatusActive {
+			continue
+		}
+		if !rec.HasVerifiedSelfSource() || rec.IsStaleOnly() {
+			continue
+		}
+		if strings.EqualFold(rec.Domain, stance.DomainHealth) || isHealthSpaceSlug(rec.OriginSpace) {
+			continue
+		}
+		summary := strings.TrimSpace(rec.StanceSummary)
+		if summary == "" {
+			continue
+		}
+		text := summary
+		if topic := strings.TrimSpace(rec.Topic); topic != "" && !strings.Contains(strings.ToLower(summary), strings.ToLower(topic)) {
+			text = topic + ": " + summary
+		}
+		if rp := strings.TrimSpace(rec.ReasoningPrinciple); rp != "" && len(text)+len(rp)+3 <= memsrc.RecallMaxItemTextBytes {
+			text += " | " + rp
+		}
+		if len(tombstones) > 0 && matchesAnyLineageTombstone(rec.ID, nil, []string{text, summary}, tombstones) {
+			continue
+		}
+		dom := strings.ToLower(strings.TrimSpace(rec.Domain))
+		if dom == "" {
+			dom = memsrc.WireDomainGeneral
+		}
+		tt := "open_deliberation"
+		if dom == memsrc.WireDomainLife {
+			tt = "personal_affair"
+		}
+		ents := make([]string, 0, 1+len(rec.TopicAliases)+len(rec.Projects)+len(rec.Entities))
+		if rec.Topic != "" {
+			ents = append(ents, rec.Topic)
+		}
+		ents = append(ents, rec.TopicAliases...)
+		for _, pr := range rec.Projects {
+			if pr != "" {
+				ents = append(ents, "project:"+pr, pr)
+			}
+		}
+		ents = append(ents, rec.Entities...)
+		out = append(out, memsrc.RecallSource{
+			ID:          "st:" + rec.ID,
+			Kind:        memsrc.RecallKindStanceTension,
+			Facet:       "judgement",
+			Text:        text,
+			Domain:      dom,
+			OriginSpace: rec.OriginSpace,
+			TaskType:    tt,
+			TaskHint:    rec.Topic,
+			LineageKey:  rec.ID,
+			SourceRef:   "stance:" + firstNonEmptyStr(rec.Layer, stance.LayerStance),
+			UpdatedAt:   rec.UpdatedAt,
+			LastDay:     rec.UpdatedAt,
+			Count:       max(len(rec.SourceRefs), 2),
+			Sessions:    max(len(rec.SourceRefs), 2),
+			Confirmed:   rec.Confidence == stance.ConfidenceHigh || rec.Confidence == stance.ConfidenceMedium,
+			SpeakerUser: true,
+			Entities:    ents,
+		})
+	}
+	return out
+}
+
+func portraitDimensionMapping(dim string) (kind, domain, taskType string) {
+	switch dim {
+	case entry.PortraitDimThinkingDecision, entry.PortraitDimValuesBeliefs:
+		return memsrc.RecallKindStanceTension, memsrc.WireDomainGeneral, "open_deliberation"
+	case entry.PortraitDimGuardrails:
+		return memsrc.RecallKindRuleScoped, memsrc.WireDomainGeneral, ""
+	case entry.PortraitDimCommunicationCognition:
+		return memsrc.RecallKindPersonProfile, memsrc.WireDomainGeneral, "open_deliberation"
+	case entry.PortraitDimIdentityStage:
+		return memsrc.RecallKindPersonProfile, memsrc.WireDomainGeneral, ""
+	case entry.PortraitDimNonWorkInterests, entry.PortraitDimRelationshipsFamily, entry.PortraitDimEmotionStress:
+		// Private life profiles are strictly query/entity-driven; never stamp
+		// a blanket task_type that would drag unrelated personal items in.
+		return memsrc.RecallKindPersonProfile, memsrc.WireDomainLife, ""
+	case entry.PortraitDimFinanceLegal:
+		return memsrc.RecallKindEntityFact, memsrc.WireDomainLife, ""
+	default:
+		return "", "", ""
+	}
+}
+
+func overviewPatternText(p *overview.Pattern) string {
+	if t := strings.TrimSpace(p.Text); t != "" {
+		return t
+	}
+	if c := strings.TrimSpace(p.Choice); c != "" {
+		if s := strings.TrimSpace(p.Situation); s != "" {
+			return s + ": " + c
+		}
+		return c
+	}
+	if len(p.Poles) > 0 {
+		var parts []string
+		for _, pole := range p.Poles {
+			if w := strings.TrimSpace(pole.When); w != "" && strings.TrimSpace(pole.Choice) != "" {
+				parts = append(parts, w+" -> "+strings.TrimSpace(pole.Choice))
+			}
+		}
+		return strings.Join(parts, "; ")
+	}
+	return ""
+}
+
+func overviewPatternTaskType(p *overview.Pattern, dom string) string {
+	if dom == memsrc.WireDomainLife {
+		return "personal_affair"
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Dimension)) {
+	case "decision", "thinking", "communication", "attention", "reaction":
+		return "open_deliberation"
+	}
+	switch strings.ToLower(strings.TrimSpace(p.RuleType)) {
+	case "dispatch", "report":
+		return "cross_party_coord"
+	case "correction":
+		return "problem_discovery"
+	}
+	if p.IsPrinciple() {
+		return "open_deliberation"
+	}
+	return ""
+}
+
+func inferBroadDomainFromMeta(originSpace string, cats []string, scope string) string {
+	if hasHealthCategorySlice(cats) || isHealthSpaceSlug(originSpace) {
+		return memsrc.WireDomainHealth
+	}
+	if isLifeSpaceSlug(originSpace) {
+		return memsrc.WireDomainLife
+	}
+	for _, c := range cats {
+		cl := strings.ToLower(strings.TrimSpace(c))
+		switch cl {
+		case entry.CatFinance, entry.CatRelationships, entry.CatEmotion, entry.CatLegalID:
+			return memsrc.WireDomainLife
+		}
+	}
+	sc := strings.ToLower(strings.TrimSpace(scope))
+	if strings.HasPrefix(sc, "project:") || strings.HasPrefix(sc, "runtime:") {
+		return memsrc.WireDomainWork
+	}
+	return memsrc.WireDomainGeneral
+}
+
+func hasHealthCategorySlice(cats []string) bool {
+	for _, c := range cats {
+		cl := strings.ToLower(strings.TrimSpace(c))
+		if strings.Contains(cl, "health") || strings.Contains(cl, "medical") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSensitiveLifeCategorySlice(cats []string) bool {
+	for _, c := range cats {
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case entry.CatFinance, entry.CatRelationships, entry.CatEmotion, entry.CatLegalID:
+			return true
+		}
+	}
+	return false
+}
+
+func isHealthSpaceSlug(space string) bool {
+	sl := strings.ToLower(strings.TrimSpace(space))
+	return strings.Contains(sl, "health") || strings.Contains(sl, "medical")
+}
+
+func isLifeSpaceSlug(space string) bool {
+	sl := strings.ToLower(strings.TrimSpace(space))
+	return strings.Contains(sl, "life") || strings.Contains(sl, "personal") || strings.Contains(sl, "family")
+}
+
+func isHealthPredicateOrAttrs(pred string, attrs map[string]string) bool {
+	pl := strings.ToLower(pred)
+	if strings.Contains(pl, "health") || strings.Contains(pl, "medical") || strings.Contains(pl, "symptom") || strings.Contains(pl, "diagnos") {
+		return true
+	}
+	for k, v := range attrs {
+		kl := strings.ToLower(k)
+		vl := strings.ToLower(v)
+		if strings.Contains(kl, "health") || strings.Contains(vl, "health") || strings.Contains(vl, "medical") {
+			return true
+		}
+	}
+	return false
+}
+
+func isPersonalRelationPredicate(pred string) bool {
+	pl := strings.ToLower(strings.TrimSpace(pred))
+	for _, tok := range []string{"family", "spouse", "wife", "husband", "parent", "child", "sibling", "brother", "sister", "relative", "friend", "alumni", "personal"} {
+		if strings.Contains(pl, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// isOpaqueRefToken filters out machine-generated numeric reference identifiers
+// (such as "people/chat-<numeric-id>" or raw 8+-digit account IDs) so short
+// numeric tokens in queries never false-match opaque IDs.
+func isOpaqueRefToken(s string) bool {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "people/lark-") || strings.HasPrefix(s, "person:lark-") || strings.HasPrefix(s, "n-") {
+		return true
+	}
+	digits := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			digits++
+			if digits >= 8 {
+				return true
+			}
+		} else {
+			digits = 0
+		}
+	}
+	return false
+}
+
+// QueryLiveRecallCandidates performs a bounded, read-only, zero-disk-IO lookup
+// over already-resident live state entries matching the request's explicit
+// query terms, entities, or projects. Every candidate is projected through
+// memsrc.ProjectRecallSource so all six safety gates, privacy walls, and
+// tombstones apply identically to the hot index.
+func QueryLiveRecallCandidates(st *store.State, req memsrc.RecallRequest, tombstones []entry.LineageTombstone, opts memsrc.RecallIndexOptions) []memsrc.RecallItem {
+	if st == nil || len(st.Entries) == 0 {
+		return nil
+	}
+	qTerms := memsrc.TokenizeRecallQuery(req.Query)
+	var ents []string
+	for _, e := range req.Entities {
+		if e = strings.ToLower(strings.TrimSpace(e)); len(e) >= 2 && !isOpaqueRefToken(e) {
+			ents = append(ents, e)
+		}
+	}
+	var projs []string
+	for _, p := range req.Projects {
+		if p = strings.ToLower(strings.TrimSpace(p)); len(p) >= 2 && !isOpaqueRefToken(p) {
+			projs = append(projs, p)
+		}
+	}
+	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 {
+		return nil
+	}
+
+	reqDom := strings.ToLower(strings.TrimSpace(req.Domain))
+	type hit struct {
+		e     *entry.Entry
+		score int
+	}
+	var hits []hit
+	for _, e := range st.Entries {
+		if e == nil || !e.Live() || e.Deleted || e.MergedInto != "" {
+			continue
+		}
+		// Skip dormant/stale entries in live query lookup; only stable and
+		// active candidate entries participate.
+		if e.Status != entry.Stable && e.Status != entry.Candidate {
+			continue
+		}
+		if e.Facet == entry.Tools && req.Trigger != memsrc.RecallTriggerToolError {
+			// Tool pitfalls are already indexed in the bounded hot index.
+			continue
+		}
+		// Enforce people privacy line early.
+		if e.Facet == entry.People && e.User == nil &&
+			(e.Inferred || e.ReportedOnly || (e.Part != "" && e.Part != entry.PartFact && e.Part != entry.PartCommitment)) {
+			continue
+		}
+		// Fast domain pre-filter (full Gate 0 still runs in SelectRecallWithExtras).
+		entryCats := make([]string, 0, len(e.Categories)+1)
+		for _, c := range e.Categories {
+			if c.Name != "" {
+				entryCats = append(entryCats, c.Name)
+			}
+		}
+		if e.Sensitive != "" {
+			entryCats = append(entryCats, e.Sensitive)
+		}
+		if strings.EqualFold(e.Domain, memsrc.WireDomainHealth) || hasHealthCategorySlice(entryCats) || isHealthSpaceSlug(e.OriginSpace) {
+			continue
+		}
+		isLife := strings.EqualFold(e.Domain, memsrc.WireDomainLife) || hasSensitiveLifeCategorySlice(entryCats) || isLifeSpaceSlug(e.OriginSpace)
+		if isLife && (!req.IsOwnerPrivateSpace || reqDom == memsrc.WireDomainWork) {
+			continue
+		}
+
+		text := e.Text
+		if e.User != nil && strings.TrimSpace(e.User.Text) != "" {
+			text = e.User.Text
+		}
+		if text == "" {
+			continue
+		}
+		hay := strings.ToLower(text)
+		var scopeHay string
+		if e.Object != "" || len(e.Scopes) > 0 || e.Person != "" {
+			var sb strings.Builder
+			sb.WriteString(strings.ToLower(e.Object))
+			for _, sc := range e.Scopes {
+				sb.WriteByte(' ')
+				sb.WriteString(strings.ToLower(sc.Name))
+			}
+			if e.Person != "" {
+				sb.WriteByte(' ')
+				sb.WriteString(strings.ToLower(e.Person))
+			}
+			scopeHay = sb.String()
+		}
+
+		entScore := 0
+		for _, ent := range ents {
+			if memsrc.ContainsQueryToken(hay, ent) || (scopeHay != "" && memsrc.ContainsQueryToken(scopeHay, ent)) {
+				entScore += 3
+			}
+		}
+		for _, pr := range projs {
+			if memsrc.ContainsQueryToken(hay, pr) || (scopeHay != "" && memsrc.ContainsQueryToken(scopeHay, pr)) {
+				entScore += 2
+			}
+		}
+		termHits := 0
+		for _, t := range qTerms {
+			if memsrc.ContainsQueryToken(hay, t) || (scopeHay != "" && memsrc.ContainsQueryToken(scopeHay, t)) {
+				termHits++
+			}
+		}
+		// Same false-positive guard as ruleScore: require strong entity match
+		// or >=2 query term hits on long queries so single filler overlaps skip.
+		if entScore == 0 {
+			if len(qTerms) >= 5 && termHits < 2 {
+				continue
+			}
+			if termHits == 0 {
+				continue
+			}
+		}
+		sc := entScore*10 + termHits*4
+		if e.Status == entry.Stable {
+			sc += 6
+		}
+		if e.Pinned || e.User != nil {
+			sc += 8
+		}
+		if e.Count >= 2 || e.Sessions >= 2 {
+			sc += 4
+		}
+		hits = append(hits, hit{e: e, score: sc})
+	}
+	if len(hits) == 0 {
+		return nil
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return hits[i].e.ID < hits[j].e.ID
+	})
+	const maxLiveCandidates = 32
+	if len(hits) > maxLiveCandidates {
+		hits = hits[:maxLiveCandidates]
+	}
+
+	entityNames := buildRecallEntityNameLookup(st)
+	day := opts.NowDay
+	if day == "" {
+		day = time.Now().Format("2006-01-02")
+	}
+	out := make([]memsrc.RecallItem, 0, len(hits))
+	for _, h := range hits {
+		src := recallSourceFromEntryWithLookup(st, h.e, entityNames)
+		if len(tombstones) > 0 && matchesAnyLineageTombstone(h.e.LedgerRef, evidenceIDs(st, h.e), entryTexts(h.e), tombstones) {
+			src.Tombstoned = true
+		}
+		if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
+			out = append(out, it)
+		}
 	}
 	return out
 }
