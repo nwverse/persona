@@ -13,7 +13,7 @@ import (
 )
 
 // readonlyElsewhereMost is how long the search for a stand-in goes on to another launcher. It is not a hard limit: the
-// launcher being tried is seen through on its own limits (about 16 seconds at worst), because the reads it shares with
+// launcher being tried is seen through on its own limits (about 26 seconds at worst), because the reads it shares with
 // others take a cancelled request for "nothing there" and keep that. In rare cases the search therefore still outlasts the
 // claim behind the owner's retry (rolepipeline's recoveryClaimLease), as a role with several refused Agents does: the next
 // sweep claims the retry again, and only one of the two can start an Agent.
