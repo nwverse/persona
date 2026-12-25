@@ -224,7 +224,7 @@ func TestS6YieldWaitsFirstTierWithoutFailureCount(t *testing.T) {
 	}
 	stage1 := map[string]any{
 		"version": 1, "day": day, "complete": true, "stance_units_set": true,
-		"stance_units": []stance.Unit{{Ref: "chats/synthetic-01", Day: day, Kind: "dm"}},
+		"stance_units": []stance.Unit{{Ref: "chats/synthetic-01", Day: day}},
 	}
 	b, _ = json.Marshal(stage1)
 	if err := os.WriteFile(filepath.Join(dir, "stage1-triage.json"), b, 0o600); err != nil {
