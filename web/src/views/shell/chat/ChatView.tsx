@@ -6637,7 +6637,7 @@ export const Header = memo(function Header({
   const projected = projectedPlacements?.[compactHeaderWidth ? "compact" : "regular"];
   const conversationPanel = useConversationPanel(
     !chrome && swarmSid && !session?.unlisted && session?.space !== "health"
-      ? assistant ? { kind: "assistant", id: swarmSid } : { kind: "agent", id: swarmSid, machine_id: swarmMid }
+      ? assistant ? { kind: "assistant", sid: swarmSid } : { kind: "agent", sid: swarmSid, mid: swarmMid }
       : null,
     swarmManager,
   );

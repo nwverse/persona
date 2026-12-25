@@ -3,18 +3,18 @@
 // sidebar already read, so drawing the entry asks nothing and starts no extension; the panel asks once it is opened.
 import { useEffect } from "react";
 import { useLoadedExtensionSlot } from "../../lib/extension-slots";
-import type { UIConversation } from "../../lib/extension-wire";
+import { uIConversationID, uIConversationMachineID, type UIConversationKind } from "../../lib/extension-wire";
 import { otherManager } from "../../lib/manager-choice";
 import { isExtensionPanel, toggleExtensionPanel, usePanel } from "../../lib/panel";
 import { setShownConversation } from "../../lib/shown-conversation";
 import { navIcon } from "../extensions/ExtensionSlots";
 
-/** `conversation`: the one the header names; null when extensions are not told of it (not found, unlisted, Health). */
-export function useConversationPanel(conversation: UIConversation | null, owner?: string) {
-  const { kind = "", id = "", machine_id = "" } = conversation ?? {};
+/** `at`: the conversation the header names (`mid` for an Agent session); null when extensions are not told of it (not found, unlisted, Health). */
+export function useConversationPanel(at: { kind: UIConversationKind; sid: string; mid?: string } | null, owner?: string) {
+  const { kind, sid = "", mid = "" } = at ?? {};
   useEffect(() => {
-    setShownConversation(kind && id ? { kind, id, ...(machine_id ? { machine_id } : {}) } : null);
-  }, [kind, id, machine_id]);
+    setShownConversation(kind && sid ? { kind, id: uIConversationID(sid), ...(mid ? { machine_id: uIConversationMachineID(mid) } : {}) } : null);
+  }, [kind, sid, mid]);
   const manager = otherManager(owner);
   const panel = usePanel();
   const places = useLoadedExtensionSlot("side_panel", manager).filter((place) => kind && place.conversations?.includes(kind));

@@ -8,7 +8,7 @@ import { initI18n } from "../../i18n";
 import { loadPages } from "../../lib/lazy-page";
 import { closePanel, getPanel, openPanel, usePanel } from "../../lib/panel";
 import type { UIPlace } from "../../lib/extension-ui-slots";
-import type { UIConversation } from "../../lib/extension-wire";
+import { uIConversationID, uIConversationMachineID, type UIConversation } from "../../lib/extension-wire";
 
 const state = vi.hoisted(() => ({ places: [] as UIPlace[] }));
 
@@ -27,8 +27,8 @@ import { useConversationPanel } from "./conversation-panel";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const files: UIPlace = { extension: "example-files", id: "panel", placement: "side_panel", title: "Files made", icon: "doc", conversations: ["assistant", "agent"] };
-const A: UIConversation = { kind: "assistant", id: "a" };
-const B: UIConversation = { kind: "agent", id: "b", machine_id: "m1" };
+const A: UIConversation = { kind: "assistant", id: uIConversationID("a") };
+const B: UIConversation = { kind: "agent", id: uIConversationID("b"), machine_id: uIConversationMachineID("m1") };
 
 type Ask = { context: { conversation?: UIConversation }; answer: (title: string) => void };
 let asked: Ask[] = [];
@@ -45,7 +45,7 @@ function Page({ at, ...head }: Partial<HeadProps>) {
   return <>{at !== undefined && <Head at={at} {...head} />}<PanelHost /></>;
 }
 function Head({ at, width = 1000, shipped }: HeadProps) {
-  const panel = useConversationPanel(at);
+  const panel = useConversationPanel(at && { kind: at.kind, sid: at.id, mid: at.machine_id });
   const offered = panel && { id: CONVERSATION_EXTENSION_PANELS, label: panel.title, icon: panel.glyph, pressed: panel.shown, onSelect: panel.toggle } as const;
   const { toolbar, overflow } = resolveConversationHeaderPlacements(width, offered ? [offered] : [], shipped ? undefined : turnedOn);
   return <header><ChatHeaderActions actions={toolbar} />{overflow.map((r) => <i key={r.key} data-row onClick={r.onSelect}>{r.label}</i>)}</header>;
