@@ -264,7 +264,6 @@ describe("HealthClaimSection", () => {
   it.each([
     { label: "non-health extension", ext: { ...OFFICIAL_HEALTH, id: "example-extension", name: "Example", origin: "market:official/example-extension" } },
     { label: "built-in health", ext: { ...OFFICIAL_HEALTH, source: "builtin", origin: undefined } },
-    { label: "disabled official health", ext: { ...OFFICIAL_HEALTH, enabled: false } },
     { label: "third-party market health", ext: { ...OFFICIAL_HEALTH, origin: "market:thirdparty/health" } },
     { label: "local file health", ext: { ...OFFICIAL_HEALTH, origin: "file:/tmp/health.tar.gz" } },
     { label: "attached health", ext: { ...OFFICIAL_HEALTH, attached: { online: true } } },
@@ -273,6 +272,49 @@ describe("HealthClaimSection", () => {
     await flush();
     expect(claimDisclosureButton()).toBeNull();
     expect(claimRequests()).toEqual([]);
+  });
+
+  it("hides takeover UI for disabled official health in LEGACY state without issuing POST", async () => {
+    statusResponse = { status: 200, body: BASE_LEGACY_VIEW };
+    renderDetail({ ...OFFICIAL_HEALTH, enabled: false });
+    await flush();
+    expect(claimDisclosureButton()).toBeNull();
+    expect(claimRequests()).toHaveLength(1);
+    expect(claimRequests()[0].method).toBe("GET");
+  });
+
+  it("surfaces FROZEN recovery guidance, resume, and abort even when official health is disabled", async () => {
+    statusResponse = { status: 200, body: FROZEN_VIEW };
+    renderDetail({ ...OFFICIAL_HEALTH, enabled: false });
+    await flush();
+
+    expect(claimDisclosureButton()!.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelector("[data-health-claim-frozen]")).not.toBeNull();
+    expect(host.querySelector("[data-health-claim-guidance]")?.textContent).toContain("数据校验已通过");
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="health-claim-resume-btn"]')!.disabled).toBe(false);
+    expect(host.querySelector<HTMLButtonElement>('[data-testid="health-claim-abort-open-btn"]')!.disabled).toBe(false);
+
+    // Owner can safely abort back to LEGACY from disabled FROZEN state, after which the section hides again.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="health-claim-abort-open-btn"]')!.click());
+    await flush();
+    statusResponse = { status: 200, body: { ...BASE_LEGACY_VIEW, epoch: 5 } };
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-testid="health-claim-abort-confirm-btn"]')!.click());
+    await flush();
+
+    expect(claimRequests().some((r) => r.method === "POST" && r.url.includes("/abort"))).toBe(true);
+    expect(claimDisclosureButton()).toBeNull();
+  });
+
+  it("allows resuming a FROZEN migration while official health is disabled", async () => {
+    statusResponse = { status: 200, body: FROZEN_VIEW };
+    renderDetail({ ...OFFICIAL_HEALTH, enabled: false });
+    await flush();
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="health-claim-resume-btn"]')!.click());
+    await flush();
+    const resumeReq = claimRequests().find((r) => r.method === "POST" && r.url.includes("/resume"))!;
+    expect(resumeReq.body).toEqual({ migration_id: "hm4_paused_run_99" });
+    expect(claimDisclosureButton()).toBeNull();
   });
 
   it.each([
@@ -347,6 +389,39 @@ describe("HealthClaimSection", () => {
     // UI transitions to CLAIMED.
     expect(host.querySelector('[data-health-claim-state="CLAIMED"]')).not.toBeNull();
     expect(host.textContent).toContain("已由官方 Health 扩展接管");
+  });
+
+  it("uses settings-and-related-data copy instead of 0 records when empty_source is false and source_rows is 0", async () => {
+    preflightResponse = {
+      status: 200,
+      body: {
+        ...BASE_LEGACY_VIEW,
+        claim_available: true,
+        preflight: makePreflight({
+          ok: true,
+          empty_source: false,
+          source_rows: 0,
+          source_relation_bytes: 16384,
+        }),
+      },
+    };
+
+    renderDetail(OFFICIAL_HEALTH);
+    await flush();
+    act(() => claimDisclosureButton()!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="health-claim-preflight-btn"]')!.click());
+    await flush();
+
+    const inventory = host.querySelector("[data-health-claim-inventory]")!;
+    expect(inventory.textContent).toContain("设置与关联数据");
+    expect(inventory.textContent).not.toContain("0 条记录");
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="health-claim-open-confirm-btn"]')!.click());
+    await flush();
+    const dialog = document.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain("已有的 Health 设置与关联数据");
+    expect(dialog.textContent).not.toContain("0 条");
   });
 
   it("shows inventory, blockers, and backup inputs when preflight fails on non-empty legacy data", async () => {
