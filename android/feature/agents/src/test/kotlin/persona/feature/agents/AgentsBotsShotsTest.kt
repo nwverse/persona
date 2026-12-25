@@ -2,15 +2,19 @@ package persona.feature.agents
 
 import android.graphics.Bitmap
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.File
 import java.time.Clock
@@ -24,17 +28,30 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import persona.core.contracts.Item
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.Machine
 import persona.core.contracts.Session
+import persona.core.contracts.SessionKey
 import persona.core.contracts.UIPlacementEditorState
 import persona.core.contracts.api.AgentBot
+import persona.core.contracts.api.ChatRepository
+import persona.core.contracts.api.ChatSnapshot
 import persona.core.designsystem.AppStyle
+import persona.core.designsystem.JSidebarColumn
+import persona.core.designsystem.JSidebarSectionHeading
 import persona.core.designsystem.LocalHomeChrome
+import persona.core.designsystem.LocalWindowLayout
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.Tokens
+import persona.core.designsystem.WindowLayout
 import persona.core.domain.sort.AgentGrouping
 import persona.core.moduleapi.LocalUIPlacementState
 import persona.core.moduleapi.SecondaryAction
+import persona.core.moduleapi.UIPlacementFormFactor
+import persona.core.navigation.ChatRoute
+import persona.core.navigation.LocalDetailKey
+import persona.feature.chat.ChatScreen
 
 /**
  * The Bots section at the top of Agents (#41195): every state, long names and names in other scripts, one bot, twelve,
@@ -105,6 +122,48 @@ class AgentsBotsShotsTest {
         everyLook("bots-folded")
         rule.runOnIdle { model.foldBots(); service.bots.value = service.bots.value.take(1) }
         everyLook("bots-one")
+    }
+
+    /** A wide window with the bot's chat open: the list in the merged sidebar, then a list of its own beside the chat. */
+    @Test @Config(qualifiers = "en-w1000dp-h820dp-land-xhdpi") fun wideWindow() {
+        val bots = botsInEveryState(now)
+        val chat = requireNotNull(bots.first().chat)
+        val open = Session(chat.machineId, chat.sessionId, agent = "claude", title = "Compare the sources", state = "needs_you", cwd = repo,
+            repoRoot = repo, worktree = repo, branch = "main", updatedAt = now.toString())
+        val dependencies = agentsDependencies(sessions + open, machines)
+        val model = dependencies.let { AgentsViewModel(it.sessions(), it.interactions(), it.connection(), it.sender(), it.preferences(), botService = FakeBots(bots)) }
+        val placement = MutableStateFlow(agentPlacement(SecondaryAction.DirectoryBots, form = UIPlacementFormFactor.Regular))
+        val chats = object : ChatRepository {
+            override fun observe(session: SessionKey) = MutableStateFlow(ChatSnapshot(loading = false, items = listOf(
+                Item("asked", 1, role = "user", kind = "text", text = "Compare the two papers and write me a summary.", ts = ago(9)),
+                Item("answer", 2, role = "assistant", kind = "text", text = "Two sources disagree. Which one should the summary follow?", ts = ago(1)))))
+            override suspend fun loadOlder(session: SessionKey) = Unit
+            override suspend fun expandFold(session: SessionKey, fromSeq: Int, toSeq: Int) = emptyList<Item>()
+        }
+        var merged by mutableStateOf(true)
+        rule.setContent {
+            PersonaTheme(style = style, darkTheme = dark, reduceMotion = true) {
+                CompositionLocalProvider(LocalUIPlacementState provides placement, LocalWindowLayout provides WindowLayout(expanded = true, regular = true),
+                    LocalDetailKey provides ChatRoute(chat.machineId, chat.sessionId)) {
+                    key(style, merged) {
+                        JSidebarColumn(sidebar = {
+                            Box(Modifier.padding(horizontal = if (merged) Tokens.Space.m else Tokens.Space.flush)) {
+                                AgentsScreen(model, NoNavigation, AgentsMetadata(), clock = Clock.fixed(now, ZoneOffset.UTC), sidebar = if (!merged) null else AgentsSidebarLayout(
+                                    prefix = { item("chats") { JSidebarSectionHeading("Persona Chats") } }, footer = {}, waiting = emptyList(), onSearch = {},
+                                    searchPick = null, onSearchPicked = {}))
+                            }
+                        }, width = if (merged) 340.dp else 400.dp, pageStart = if (merged) 340.dp else 400.dp, shown = true) {
+                            ChatScreen(chat, chats, dependencies.sender(), dependencies.interactions(), dependencies.sessions(), onBack = {})
+                        }
+                    }
+                }
+            }
+        }
+        rule.waitUntil(5_000) { model.page.value.loaded }
+        rule.runOnIdle { model.openBot(bots.first(), null) }
+        everyLook("bots-wide-merged")
+        rule.runOnIdle { merged = false }
+        everyLook("bots-wide-list")
     }
 
     @Test @Config(qualifiers = "en-w400dp-h1300dp-xhdpi") fun twelveBots() {

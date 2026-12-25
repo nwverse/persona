@@ -913,7 +913,7 @@ private fun PlacementSettingsSection(
     }
     fun save(change: UIPlacementEdit?) = save(listOfNotNull(change))
 
-    val movable = rows.filter { it.target != null && it.choice != UIPlacementVisibility.Hidden }
+    val movable = rows.filter { it.target != null && it.choice != UIPlacementVisibility.Hidden && it.id !in inlineOnlyPlacements }
     fun moves(row: PlacementRow): PlacementMoves? {
         if (moveBefore == null || row !in movable) return null
         val peers = if (sharedMenu) movable else movable.filter { it.choice == row.choice }

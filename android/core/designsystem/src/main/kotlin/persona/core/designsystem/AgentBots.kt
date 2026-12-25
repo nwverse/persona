@@ -86,7 +86,8 @@ fun AgentBotRow(
 ) {
     val palette = PersonaTheme.palette
     val tone = palette.status(status)
-    val click = Modifier.selectedRow(selected).combinedClickable(role = Role.Button, onClick = onClick)
+    val reach = if (PersonaTheme.style == AppStyle.Glass) Tokens.Space.s else Tokens.Space.flush
+    val click = Modifier.selectedRow(selected, reach = reach).combinedClickable(role = Role.Button, onClick = onClick)
         .clearAndSetSemantics { contentDescription = spoken }
     val words: @Composable (Modifier) -> Unit = { place -> BotWords(name, status, statusText, preview, waiting, time, place) }
     when (PersonaTheme.style) {
