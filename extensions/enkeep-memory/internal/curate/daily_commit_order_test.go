@@ -79,7 +79,11 @@ func TestDailyS5CommitOrderAndSlimPublish(t *testing.T) {
 		t.Fatal("published snapshot carries Items")
 	}
 	if len(st.Proposals) != 0 {
-		t.Fatalf("published snapshot carries %d proposals", len(st.Proposals))
+		for _, p := range st.Proposals {
+			if len(p.Change) != 0 {
+				t.Fatal("published proposal summary carried the heavy change payload")
+			}
+		}
 	}
 }
 

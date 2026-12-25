@@ -440,17 +440,39 @@ func (s *Store) ReadProjection(now time.Time) *State {
 }
 
 // ReadServeProjection returns the immutable snapshot published to serving
-// readers. It enforces the heavy-ledger boundary: the full Graph, Items, and
-// Proposals ledgers are never pinned into a published snapshot even when a
-// write path still holds their leases. The resident graphHot index and the
+// readers. It enforces the heavy-ledger boundary: the full graph and items
+// table are never pinned, and proposals are reduced to lightweight display
+// summaries (the large change payloads stay on the proposal ledger, loaded
+// on demand by the review pages). The resident graphHot index and the
 // sidecar read-through cache keep serving the same data. Call with the store
 // lock held.
 func (s *Store) ReadServeProjection(now time.Time) *State {
 	out := s.ReadProjection(now)
 	out.Graph = nil
 	out.Items = nil
-	out.Proposals = nil
+	if len(out.Proposals) > 0 {
+		summaries := make([]*Proposal, len(out.Proposals))
+		for i, p := range out.Proposals {
+			summaries[i] = proposalSummary(p)
+		}
+		out.Proposals = summaries
+	}
 	return out
+}
+
+// proposalSummary copies the display metadata of a proposal while dropping
+// the large payloads (change parameters, evidence, free-form detail and apply
+// logs) that belong to the lazily loaded proposal ledger.
+func proposalSummary(p *Proposal) *Proposal {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Change = nil
+	cp.Detail = ""
+	cp.Evidence = nil
+	cp.ApplyLog = ""
+	return &cp
 }
 
 // MutateEntry returns a writable *entry.Entry for id under the Copy-on-Write contract:
