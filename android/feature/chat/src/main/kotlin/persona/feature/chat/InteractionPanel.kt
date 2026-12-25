@@ -162,11 +162,12 @@ internal fun InteractionPanel(
             }
         }
     }
-    val closeCard: @Composable (Interaction) -> Unit = { request ->
+    val closeCard: @Composable (Interaction) -> Unit = closeCard@{ request ->
+        if (request.isTerminalOnly) return@closeCard
         val requestBlock = resolveRequestApprovalBlockedReason(request, blockFor(request))
         val stoppedWork = requestBlock != null && request.isManagerWorkCard
         val localOnly = request.isLocalDiscard(requestBlock)
-        if (!request.isSupervisorHeld && !request.isTerminalOnly && ((localOnly && onDiscardLocal != null) || stoppedWork || (request.kind == "question" && request.canCancel == true))) {
+        if (!request.isSupervisorHeld && ((localOnly && onDiscardLocal != null) || stoppedWork || (request.kind == "question" && request.canCancel == true))) {
             val canClose = !request.answerLocked && busyId == null && !linkVisible && if (localOnly) onDiscardLocal != null else
                 (request.answerDeliveryState != null || request.id !in uncertainIds) && !RequestExpiry.expired(request.expiresAt, now)
             val cancellationGuard = if (!localOnly && !stoppedWork) rememberQuestionCancellationTapGuard(request.id) else null
@@ -511,7 +512,7 @@ internal fun InteractionForm(
             }
         }
     }
-    val content: @Composable () -> Unit = {
+    val content: @Composable () -> Unit = content@{
         val sourceLabel = interaction.requestSourceLabel()
         val hasStatus = deliveryUncertain || (!effectiveReadOnly && !interaction.answerLocked && busy) || (delivery == null && refusal != null)
         val hasExpiryLine = readOnly || (full && !supervisorHeld && !terminalOnly && delivery == null && !uncertain && !busy)
@@ -657,7 +658,8 @@ internal fun InteractionForm(
         }
         // The assistant's own secret cards have no terminal to go to and nothing to hand back (#1137, #3962).
         // Supervisor-held and terminal-only cards are read-only: no hand back or answer path (#17453, #41220).
-        if (!supervisorHeld && !terminalOnly && !interaction.isSecretRun && !interaction.isSecretHandoff) {
+        if (terminalOnly) return@content
+        if (!supervisorHeld && !interaction.isSecretRun && !interaction.isSecretHandoff) {
             @OptIn(ExperimentalLayoutApi::class)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),

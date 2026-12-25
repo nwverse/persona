@@ -229,22 +229,24 @@ internal fun CardToReadPermissionBody(interaction: Interaction, full: Boolean) {
                         verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
                     ) {
                         if (folds) {
+                            val toggleExpanded = { expanded = !expanded }
                             JTextButton(
-                                stringResource(
+                                text = stringResource(
                                     if (expanded) R.string.chat_command_ask_collapse
                                     else R.string.chat_command_ask_show_all,
                                 ),
-                                { expanded = !expanded },
+                                onClick = toggleExpanded,
                                 modifier = Modifier.testTag("card-to-read-command-toggle"),
                             )
                         }
                         if (interaction.toolInput != null) {
+                            val toggleExpanded = { showInput = !showInput }
                             JTextButton(
-                                stringResource(
+                                text = stringResource(
                                     if (showInput) R.string.chat_permission_hide_input
                                     else R.string.chat_permission_show_input,
                                 ),
-                                { showInput = !showInput },
+                                onClick = toggleExpanded,
                                 modifier = Modifier.testTag("card-to-read-input-toggle"),
                             )
                         }

@@ -258,7 +258,8 @@ internal fun SessionReviewCard(
                 }
             }
 
-            if (!readOnly && !interaction.isTerminalOnly) {
+            if (interaction.isTerminalOnly) return@Column
+            if (!readOnly) {
                 Spacer(Modifier.height(Tokens.Space.s))
                 JDivider()
                 Spacer(Modifier.height(Tokens.Space.xs))
