@@ -3334,7 +3334,7 @@ final class AppModel {
         ChatTrace.shared.note(key, "store made items=\(c.items.count) covered=\(c.covered)")
         #endif
         c.onArrived = { [weak self] in self?.saveOutbox() }
-        c.hubKeepsReceipts = { [weak self] in self?.features(key.group).contains("client_ops") == true }
+        c.hubKeepsReceipts = { [weak self] in self?.hubKeepsNoReceipts(key.group) == false }
         c.onArrivedMessages = { [weak self] messages in
             for message in messages { self?.agentSwitch.noteSendEchoed(key, id: message.id) }
             self?.recordOwnSends(messages)
@@ -6550,6 +6550,12 @@ final class AppModel {
         guard allowSend(key, forMessage: true) else { return }
         let store = chat(key)
         guard let i = store.pending.firstIndex(where: { $0.id == msg.id }) else { return }
+        if store.pending[i].wordsSeen == true { // the hub is asked first, now
+            store.pending[i].state = .waiting
+            store.pending[i].stalledSince = nil
+            flushOutbox()
+            return
+        }
         guard store.pending[i].mayHaveArrived == true else {
             let retryingEffort = store.pending[i].state == .failed && store.pending[i].requiredEffort != nil
             if retryingEffort {

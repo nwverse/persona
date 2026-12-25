@@ -178,18 +178,51 @@ struct EchoedSendFailureTests {
         #expect(hub.sent("POST", messages).count == posts, "typed a second time")
     }
 
+    /// The link is up and the hub does not say, for a minute: the bubble says that it may have gone, and never that it did not.
+    @Test func aMinuteWithoutAnAnswerSaysItMayHaveGone() async throws {
+        let hub = FakeHub(), gate = Gate()
+        let (model, socket) = try await connected(hub, gate)
+        defer { finish(model) }
+        var waiting = PendingMessage(text: "继续", images: [])
+        waiting.dispatched = true
+        waiting.state = .waiting
+        waiting.stalledSince = Date.now.addingTimeInterval(-OutboxWait.connectedLimit)
+        model.chat(key).pending = [waiting]
+        hub.on("GET", op(waiting.id), json: #"{"state":"pending"}"#)
+        try await line(1, model, socket, gate)
+        model.flushOutbox()
+        try await until { model.chat(key).pending.first?.state == .failed }
+        #expect(model.chat(key).pending.first?.state == .failed && model.chat(key).pending.first?.mayHaveArrived == true)
+        #expect(hub.sent("POST", messages).isEmpty)
+    }
+
+    /// Items can be read before the hub's first hello of a run, when nobody knows yet whether it keeps receipts: asked later.
+    @Test func beforeTheFirstHelloTheWordsDoNotTakeIt() throws {
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "echoed-\(UUID().uuidString)"))
+        var waiting = PendingMessage(text: "继续", images: [])
+        waiting.dispatched = true
+        waiting.state = .waiting
+        model.chat(key).pending = [waiting]
+        model.chat(key).merge([Item(id: "l1#0", seq: 1, ts: .now, role: "user", kind: .text, text: "继续", toolUseID: nil, toolName: nil,
+                                    toolInput: nil, isError: nil, image: nil)])
+        #expect(model.chat(key).pending.map(\.wordsSeen) == [true])
+    }
+
     /// Killed while the request was out and its words had come in: the bubble is back, and the hub is asked first.
     @Test func aRequestOutWhenTheAppWasKilledIsAskedAbout() async throws {
         let hub = FakeHub(), gate = Gate()
         let (model, socket) = try await connected(hub, gate)
         let sent = try await sendBehind(model, socket, hub, gate)
         #expect(model.chat(key).pending.isEmpty)
+        var later = PendingMessage(text: "And then the tests", images: [])
+        later.state = .waiting
+        model.chat(key).pending = [later]
         model.writeOutbox()
         await CacheWrites.drain()
         let next = AppModel(stateFolder: model.stateFolder)
         next.restoreOutbox()
-        #expect(next.chat(key).pending.map(\.id) == [sent.id])
-        #expect(next.chat(key).pending.first?.state == .waiting && next.chat(key).pending.first?.wordsSeen == true)
+        #expect(next.chat(key).pending.map(\.id) == [sent.id, later.id], "in the order they were written")
+        #expect(next.chat(key).pending.first?.state == .waiting && next.chat(key).pending.map(\.wordsSeen) == [true, nil])
         gate.open = true
         finish(model)
         finish(next)

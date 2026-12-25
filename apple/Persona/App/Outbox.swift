@@ -86,11 +86,18 @@ extension AppModel {
         return wait.outcome
     }
 
+    /// Whether the group's hub is known to keep no operation receipts. Not before its first hello of this run: asked then.
+    func hubKeepsNoReceipts(_ group: String) -> Bool {
+        let offers = features(group)
+        return !offers.isEmpty && !offers.contains("client_ops")
+    }
+
     /// The words of a waiting message came into the chat, and nobody knows whether they are its own
     /// (`PendingMessage.wordsSeen`): the hub's receipt says (`GET /api/v1/ops/{id}`). It has it: the bubble goes. It never saw
-    /// it: it goes as any other, under the same id. It failed there, or its end is not known: the bubble says so, and sending it
-    /// again is the user's call (`retry`). No answer, or still running: it waits, neither gone nor sent, and is asked about
-    /// again. Returns whether the outbox can go on.
+    /// it: it goes as any other, under the same id, unless the hub had said that it may have been typed. It failed there, or its
+    /// end is not known: the bubble says so, and sending it again is the user's call (`retry`). No answer, or still running: it
+    /// waits, neither gone nor sent, and is asked about again, for a minute on a link that is up (`OutboxWait`): the messages
+    /// after it wait too. Returns whether the outbox can go on.
     private func askAboutSeen(_ key: SessionKey, _ id: UUID) async -> Bool {
         let store = chat(key)
         guard features(key.group).contains("client_ops") else { // it keeps no receipts: its words settle it
@@ -99,25 +106,30 @@ extension AppModel {
         }
         let state: String?
         do { state = try await api(key.group)?.opRecord(id) } catch { state = nil }
-        guard let i = store.pending.firstIndex(where: { $0.id == id }) else { return true } // its own copy came meanwhile
-        switch state {
-        case nil, "pending":
-            settleSend(key, id, .waiting)
-            return false
-        case "done":
-            if let message = store.settleSeen(id) { _ = completeInboxHandOff(key, message) }
-        case "none":
+        // Its own copy came meanwhile, or the user sent or deleted it.
+        guard let i = store.pending.firstIndex(where: { $0.id == id }), store.pending[i].state == .waiting else { return true }
+        if state == nil || state == "pending" {
+            guard settleSend(key, id, .waiting) == .failed else { return false }
+        } else if state == "done" {
+            store.settleSeen(id)
+            return true
+        } else if state == "none", store.pending[i].mayHaveArrived != true {
             store.pending[i].wordsSeen = nil
-        default:
-            store.pending[i].wordsSeen = nil
-            store.pending[i].state = .failed
+            saveOutbox()
+            return true
+        }
+        store.change(id) {
+            $0.wordsSeen = nil
+            $0.state = .failed
             if state == "failed" {
-                store.pending[i].refused = true // the hub answers this id with that failure from now on
+                $0.refused = true // the hub answers this id with that failure from now on
+                $0.mayHaveArrived = nil
             } else {
-                store.pending[i].mayHaveArrived = true
-                store.pending[i].failure = String(localized: "It may have reached the computer already. Check the chat before sending it again.")
+                $0.mayHaveArrived = true
+                $0.failure = String(localized: "It may have reached the computer already. Check the chat before sending it again.")
             }
         }
+        if state == "failed" { agentSwitch.clearUncertainSending(key, id: id) }
         saveOutbox()
         return true
     }
@@ -131,23 +143,24 @@ extension AppModel {
         guard let message = store.echoed.first(where: { $0.id == id }) else { return nil }
         defer { saveOutbox() }
         let unknown = outcome == .waiting || outcome == .failed && message.mayHaveArrived == true
-        if outcome == .sent || outcome == .kept || unknown && !features(key.group).contains("client_ops") {
+        if outcome == .sent || outcome == .kept || unknown && hubKeepsNoReceipts(key.group) {
             store.forgetEchoed(id)
             return nil
         }
-        guard unknown else {
-            store.bringBackEchoed(id) { $0.state = outcome.state }
-            if outcome == .effortWaiting, outboxLinkUp(key.group) { retryOutboxSoon(key.group) }
-            return outcome
-        }
         store.bringBackEchoed(id) {
-            $0.state = .waiting
-            $0.wordsSeen = true
-            $0.mayHaveArrived = nil
-            $0.failure = nil
+            $0.state = unknown ? .waiting : outcome.state
+            $0.stalledSince = nil
+            if unknown {
+                $0.wordsSeen = true
+                $0.failure = nil
+            }
         }
-        flushOutbox() // asks at once when it can; a pass already running takes it, or tries again shortly
-        return nil
+        if unknown {
+            flushOutbox() // asks at once when it can; a pass already running takes it, or tries again shortly
+            return nil
+        }
+        if outcome == .effortWaiting, outboxLinkUp(key.group) { retryOutboxSoon(key.group) }
+        return outcome
     }
 
     /// Files a delivered Agent hand-off once, including one restored from disk. `filed` means the Done write was
@@ -335,11 +348,7 @@ extension AppModel {
     /// The first dispatch and debounced saves must reach disk in order, even for a large outbox.
     func writeOutbox() {
         let list = chats.flatMap { key, store in
-            store.pending.map { OutboxEntry(key: key, message: $0) } + store.echoed.map { message in
-                var message = message // killed before its send ended: the next launch asks the hub first
-                message.wordsSeen = true
-                return OutboxEntry(key: key, message: message)
-            }
+            store.pendingWithEchoed.map { OutboxEntry(key: key, message: $0) }
         }
         StateCache.saveIfChanged(Self.outboxName, list, in: stateFolder)
     }

@@ -23,7 +23,21 @@ extension ChatStore {
         guard var message = forgetEchoed(id) else { return }
         edit(&message)
         forgetWritten(id)
-        let at = message.createdAt.flatMap { written in pending.firstIndex { $0.createdAt.map { $0 > written } == true } } ?? pending.endIndex
-        pending.insert(message, at: at)
+        pending.insert(message, at: Self.place(of: message, in: pending))
+    }
+
+    /// Before what was written after it, or in the same second: what waits behind a message was written later.
+    private static func place(of message: PendingMessage, in list: [PendingMessage]) -> Int {
+        message.createdAt.flatMap { written in list.firstIndex { $0.createdAt.map { $0 >= written } == true } } ?? list.endIndex
+    }
+
+    /// What the outbox keeps: the echoed ones too, where they were written. Killed before such a send ends, the next launch
+    /// finds a waiting message that the hub is asked about first.
+    var pendingWithEchoed: [PendingMessage] {
+        echoed.reduce(into: pending) { list, message in
+            var message = message
+            message.wordsSeen = true
+            list.insert(message, at: Self.place(of: message, in: list))
+        }
     }
 }

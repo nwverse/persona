@@ -734,7 +734,7 @@ final class ChatStore {
     /// is written when the agent takes it in, minutes later; its clock may differ) (#6023). This run's only.
     @ObservationIgnored private(set) var writtenAt: [String: Date] = [:]
     func forgetWritten(_ id: UUID) { writtenAt[id.uuidString] = nil }
-    /// Whether the chat's hub can say what became of a message (`client_ops`); set by the app.
+    /// Whether the chat's hub can say what became of a message (`client_ops`), or has not said yet; set by the app.
     @ObservationIgnored var hubKeepsReceipts: (() -> Bool)?
 
     /// The hub has it: the line with its words was its copy (`PendingMessage.wordsSeen`).
