@@ -913,7 +913,8 @@ private fun PlacementSettingsSection(
     }
     fun save(change: UIPlacementEdit?) = save(listOfNotNull(change))
 
-    val movable = rows.filter { it.target != null && it.choice != UIPlacementVisibility.Hidden }.filterNot { it.id in inlineOnlyPlacements }
+    // Bots has a place of its own on top of the Agents list: there is no order to move it in.
+    val movable = rows.filter { it.target != null && it.choice != UIPlacementVisibility.Hidden && it.id != SecondaryAction.DirectoryBots.id }
     fun moves(row: PlacementRow): PlacementMoves? {
         if (moveBefore == null || row !in movable) return null
         val peers = if (sharedMenu) movable else movable.filter { it.choice == row.choice }

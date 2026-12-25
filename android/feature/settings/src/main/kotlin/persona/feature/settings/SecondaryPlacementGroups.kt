@@ -50,7 +50,7 @@ val secondaryPlacementGroups = listOf(
     )),
 )
 
-/** Drawn at their own place in the page or not at all: there is no menu for More to move them to, nor a bar to order them in. */
+/** Drawn at their own place in the page or not at all: there is no menu for More to move them to. */
 internal val inlineOnlyPlacements = setOf(SecondaryAction.ConversationDirectionMark.id, SecondaryAction.DirectoryBots.id)
 
 val SecondaryAction.layoutLabel: Int get() = when (this) {
