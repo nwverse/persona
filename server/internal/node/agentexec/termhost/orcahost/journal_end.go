@@ -115,17 +115,24 @@ func endOf(rows []orcart.JournalItem) (end chatEnd, sure bool) {
 	return end, false
 }
 
-// end reads how the chat came to rest back from the journal's end, as far as it takes to tell.
+// end reads how the chat came to rest back from the journal's end, as far as it takes to tell. Unlike back, it skips
+// building items for tool calls and diffs along the way.
 func (j *chatJournal) end(ctx context.Context) (chatEnd, error) {
-	past, err := j.before(ctx, 0, journalNear, func(p *past) bool {
-		_, sure := endOf(p.rows)
-		return sure
-	})
-	if err != nil {
-		return chatEnd{}, err
+	var rows []orcart.JournalItem
+	direction, place, size := "tail", int64(0), journalNear
+	for {
+		page, err := j.read(ctx, direction, place, size)
+		if err != nil {
+			return chatEnd{}, err
+		}
+		rows = append(ownRows(page.Items), rows...)
+		end, sure := endOf(rows)
+		first := firstPlace(page)
+		if sure || !page.HasOlder || first == 0 || place > 0 && first >= place || len(rows) >= backRows {
+			return end, nil
+		}
+		direction, place, size = "before", first, min(2*size, journalRows)
 	}
-	end, _ := endOf(past.rows)
-	return end, nil
 }
 
 // restEnd is what the bridge read of a chat at rest: at which revision of its row, and whether the journal could be read.
