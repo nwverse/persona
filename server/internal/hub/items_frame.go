@@ -57,53 +57,12 @@ func buildItemsFrameMap(opts itemsFrameOpts, items []proto.Item, span itemSpan, 
 }
 
 func splitChunkSpan(orig itemSpan, chunk []proto.Item, first, last bool, prevTo int) itemSpan {
-	sp := itemSpan{History: orig.History, ClearFloorSeq: orig.ClearFloorSeq, CommittedToSeq: orig.CommittedToSeq}
-	if first {
-		sp.FromSeq = orig.FromSeq
-	} else if orig.ToSeq != nil {
-		from := prevTo
-		sp.FromSeq = &from
-	}
-	if orig.ToSeq == nil {
-		return sp
-	}
-	if last {
-		sp.ToSeq = orig.ToSeq
-		return sp
-	}
-	chunkTo := prevTo
-	if first && orig.FromSeq != nil && *orig.FromSeq > chunkTo {
-		chunkTo = *orig.FromSeq
-	}
-	for _, it := range chunk {
-		if it.Seq > chunkTo {
-			chunkTo = it.Seq
-		}
-	}
-	if chunkTo > *orig.ToSeq {
-		chunkTo = *orig.ToSeq
-	}
-	sp.ToSeq = &chunkTo
-	return sp
+	sp := sessioncache.SplitChunkSpan(sessioncache.NewSpan(orig.History, orig.FromSeq, orig.ToSeq, orig.ClearFloorSeq), chunk, first, last, prevTo)
+	return itemSpan{History: sp.History(), FromSeq: sp.FromSeq(), ToSeq: sp.ToSeq(), ClearFloorSeq: sp.ClearFloorSeq(), CommittedToSeq: orig.CommittedToSeq}
 }
 
 func canDowngradeRewriteBroadcast(opts itemsFrameOpts, items []proto.Item) (int, bool) {
-	if opts.backlog || opts.span.History == "" || opts.span.FromSeq == nil || *opts.span.FromSeq != 0 || len(items) == 0 {
-		return 0, false
-	}
-	resetSeq := 0
-	if opts.span.ToSeq != nil && *opts.span.ToSeq > resetSeq {
-		resetSeq = *opts.span.ToSeq
-	}
-	for _, it := range items {
-		if it.Seq > resetSeq {
-			resetSeq = it.Seq
-		}
-	}
-	if resetSeq <= 0 {
-		return 0, false
-	}
-	return resetSeq, true
+	return sessioncache.CanDowngradeRewriteBroadcast(opts.backlog, sessioncache.NewSpan(opts.span.History, opts.span.FromSeq, opts.span.ToSeq, opts.span.ClearFloorSeq), items)
 }
 
 func marshalRewriteResetFrame(opts itemsFrameOpts, resetSeq int) ([][]byte, error) {

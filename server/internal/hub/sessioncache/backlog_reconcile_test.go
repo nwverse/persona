@@ -43,7 +43,7 @@ func TestBacklogReconcileHotCacheDeliversFinalReplyWithoutNodeRPC(t *testing.T) 
 		context.Background(), k, sess, "conv-reconcile-1",
 		3, 3, 0, true, true, false,
 		BacklogRetryPolicy{delays: DefaultBacklogRetryDelays, wait: instantWait},
-		func(_ map[string]any, _ *Page) error {
+		func(_ context.Context, _ map[string]any, _ *Page) error {
 			rpcCalls++
 			return context.DeadlineExceeded
 		},
@@ -80,7 +80,7 @@ func TestBacklogReconcileRetriesTransientFailureThenWarmsCache(t *testing.T) {
 	page, err := c.BacklogReconcile(
 		context.Background(), k, sess, "conv-reconcile-2",
 		10, 10, 0, true, false, false, policy,
-		func(params map[string]any, out *Page) error {
+		func(_ context.Context, params map[string]any, out *Page) error {
 			attempts++
 			if params["after_seq"] != 10 {
 				return errors.New("unexpected after_seq")
@@ -133,22 +133,66 @@ func TestBacklogReconcileSinceGtZeroStaleFallbackAndIncompleteTail(t *testing.T)
 			context.Background(), k, newerSess, "conv-stale-1",
 			10, 10, 0, true, false, false,
 			BacklogRetryPolicy{delays: []time.Duration{time.Millisecond}, wait: instantWait},
-			func(_ map[string]any, _ *Page) error { return context.DeadlineExceeded },
+			func(_ context.Context, _ map[string]any, _ *Page) error { return context.DeadlineExceeded },
 		)
 		if err != nil {
 			t.Fatalf("expected fenced stale fallback for since>0, got err: %v", err)
 		}
-		if !page.Stale() || !page.Fallback() || !page.Partial() {
-			t.Fatalf("expected stale+fallback+partial flags, got %+v", page)
+		if !page.Stale() || !page.Fallback() || !page.Partial() || !page.MoreAfter() {
+			t.Fatalf("expected stale+fallback+partial+more_after flags, got %+v", page)
 		}
 		if len(page.Items()) != 3 || page.Items()[2].Seq != 13 {
 			t.Fatalf("unexpected stale catch-up items: %+v", page.Items())
 		}
 
-		// When hub knows a higher tipSeq than the stale page's to_seq, BacklogFrameState must flag more_after.
-		nextAfter, more, moreAfter, batchMore := BacklogFrameState(10, 0, BacklogMaxPages, page, 20)
+		// Even when tipSeq matches coveredTo (13), stale atEnd fallback must keep more_after=true
+		// because the unreachable node's newer rev may hold items beyond seq 13.
+		nextAfter, more, moreAfter, batchMore := BacklogFrameState(10, 0, BacklogMaxPages, page, 13)
 		if nextAfter != 0 || more || !moreAfter || batchMore {
-			t.Fatalf("BacklogFrameState(behind tip) = (%d,%v,%v,%v), want (0,false,true,false)", nextAfter, more, moreAfter, batchMore)
+			t.Fatalf("BacklogFrameState(atEnd stale) = (%d,%v,%v,%v), want (0,false,true,false)", nextAfter, more, moreAfter, batchMore)
+		}
+	})
+
+	t.Run("at_end_zero_progress_when_rev_lags_fails_and_emits_error_frame", func(t *testing.T) {
+		var c Cache
+		k := NewKey("node-alpha", "conv-stale-at-end-zero")
+		oldSess := NewSession(true, false, false, 4)
+		newerSess := NewSession(true, false, false, 5)
+
+		// e.atEnd == true, coveredTo == 13, e.rev == 4 != newerSess.rev == 5.
+		c.ApplyPush(k, oldSess, NewSpan("hist-c2", ptr(10), ptr(13), nil), false, []proto.Item{
+			assistantItem(11, "step a"),
+			assistantItem(13, "cached tail"),
+		})
+
+		var delivered int
+		var errAfter int
+		var gotErr error
+		c.RunBacklog(
+			context.Background(), k, newerSess, "conv-stale-at-end-zero", 13, true, false, false, 13,
+			BacklogRetryPolicy{delays: []time.Duration{time.Millisecond}, wait: instantWait},
+			NewBacklogCallbacks(
+				func(_ context.Context, _ map[string]any, _ *Page) error { return context.DeadlineExceeded },
+				func(_ Page, _, _ bool) bool {
+					delivered++
+					return true
+				},
+				func(after int, err error) {
+					errAfter, gotErr = after, err
+				},
+			),
+		)
+		if delivered != 0 {
+			t.Fatalf("zero-progress stale atEnd tail must not deliver empty items, delivered=%d", delivered)
+		}
+		if errAfter != 13 || !errors.Is(gotErr, context.DeadlineExceeded) {
+			t.Fatalf("OnError = (after=%d, err=%v), want (13, DeadlineExceeded)", errAfter, gotErr)
+		}
+		tip := BuildBacklogTip(&c, k, 13, "hist-c2", "done", "idle", 5)
+		raw, _ := json.Marshal(map[string]any{"error": "request timed out", "code": "timeout"})
+		frame := BacklogErrorFrame(raw, "node-alpha", "conv-stale-at-end-zero", 13, errAfter, gotErr, tip)
+		if frame["type"] != "error" || frame["backlog"] != true || frame["incomplete"] != true || frame["retryable"] != true {
+			t.Fatalf("unexpected zero-progress error frame: %+v", frame)
 		}
 	})
 
@@ -167,7 +211,7 @@ func TestBacklogReconcileSinceGtZeroStaleFallbackAndIncompleteTail(t *testing.T)
 			context.Background(), k, sess, "conv-stale-2",
 			20, 20, 0, true, false, false,
 			BacklogRetryPolicy{},
-			func(_ map[string]any, _ *Page) error { return context.DeadlineExceeded },
+			func(_ context.Context, _ map[string]any, _ *Page) error { return context.DeadlineExceeded },
 		)
 		if err != nil {
 			t.Fatalf("expected contiguous incomplete stale fallback, got err: %v", err)
@@ -199,7 +243,7 @@ func TestBacklogReconcileSinceGtZeroStaleFallbackAndIncompleteTail(t *testing.T)
 			context.Background(), k, newerSess, "conv-stale-3",
 			5, 5, 0, true, false, false,
 			BacklogRetryPolicy{},
-			func(_ map[string]any, _ *Page) error {
+			func(_ context.Context, _ map[string]any, _ *Page) error {
 				c.Invalidate("node-alpha", "conv-stale-3")
 				c.ApplyPush(k, newerSess, NewSpan("hist-f", ptr(5), ptr(8), nil), false, []proto.Item{
 					assistantItem(6, "post-clear item"),
@@ -231,7 +275,7 @@ func TestRunBacklogEmitsStructuredIncompleteErrorMetadataWhenCatchUpFails(t *tes
 		context.Background(), k, sess, "conv-err-1", 10, true, false, false, 30,
 		BacklogRetryPolicy{delays: []time.Duration{time.Millisecond}, wait: instantWait},
 		NewBacklogCallbacks(
-			func(params map[string]any, out *Page) error {
+			func(_ context.Context, params map[string]any, out *Page) error {
 				if params["after_seq"] == 10 {
 					*out = reconcileAfterPage("hist-g", 10, 15, true, assistantItem(15, "mid-turn output"))
 					return nil
@@ -294,7 +338,7 @@ func TestBacklogReconcileOfflineServesStaleWithoutCallingNode(t *testing.T) {
 		context.Background(), k, sess, "conv-offline-1",
 		1, 1, 0, true, false, true,
 		BacklogRetryPolicy{delays: []time.Duration{time.Second}, wait: instantWait},
-		func(_ map[string]any, _ *Page) error {
+		func(_ context.Context, _ map[string]any, _ *Page) error {
 			calls++
 			return errors.New("offline node must not be called")
 		},
@@ -328,5 +372,69 @@ func TestBuildItemsFrameMapPreservesReconciliationFields(t *testing.T) {
 	}
 	if _, hasBatch := m["batch_more"]; hasBatch {
 		t.Fatalf("batch_more must be omitted when IncludeBatchMore=false: %+v", m)
+	}
+}
+
+func TestBacklogReconcileAttemptTimeoutAndOuterBudget(t *testing.T) {
+	var c Cache
+	k := NewKey("node-alpha", "conv-timeout-1")
+	sess := NewSession(true, false, false, 11)
+
+	outerCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var attemptDeadlines []time.Duration
+	policy := BacklogRetryPolicy{
+		delays:         []time.Duration{time.Millisecond, time.Millisecond},
+		attemptTimeout: 2 * time.Second,
+		wait:           instantWait,
+	}
+	attempts := 0
+	page, err := c.BacklogReconcile(
+		outerCtx, k, sess, "conv-timeout-1",
+		5, 5, 0, true, false, false, policy,
+		func(callCtx context.Context, _ map[string]any, out *Page) error {
+			attempts++
+			deadline, ok := callCtx.Deadline()
+			if !ok {
+				return errors.New("expected bounded attempt deadline")
+			}
+			attemptDeadlines = append(attemptDeadlines, time.Until(deadline))
+			if attempts == 1 {
+				return context.DeadlineExceeded
+			}
+			*out = reconcileAfterPage("hist-t", 5, 6, false, assistantItem(6, "recovered"))
+			return nil
+		},
+	)
+	if err != nil || len(page.Items()) != 1 {
+		t.Fatalf("expected recovery within bounded attempt timeout, got page=%+v err=%v", page, err)
+	}
+	if len(attemptDeadlines) != 2 {
+		t.Fatalf("attempt count = %d, want 2", len(attemptDeadlines))
+	}
+	for i, rem := range attemptDeadlines {
+		if rem <= 0 || rem > 3*time.Second {
+			t.Fatalf("attempt %d remaining deadline = %v, want bounded <= ~2s", i, rem)
+		}
+	}
+
+	// When outer ctx is already expired after attempt 0, BacklogReconcile must not retry.
+	expiredCtx, expiredCancel := context.WithCancel(context.Background())
+	expiredAttempts := 0
+	_, err = c.BacklogReconcile(
+		expiredCtx, k, NewSession(true, false, false, 12), "conv-timeout-1",
+		6, 6, 0, true, false, false, policy,
+		func(_ context.Context, _ map[string]any, _ *Page) error {
+			expiredAttempts++
+			expiredCancel()
+			return context.DeadlineExceeded
+		},
+	)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if expiredAttempts != 1 {
+		t.Fatalf("expired outer ctx retried %d times, want 1 attempt only", expiredAttempts)
 	}
 }

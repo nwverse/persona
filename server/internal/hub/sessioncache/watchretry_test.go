@@ -27,7 +27,7 @@ func TestWatchRetryRecoversAfterTransientFailureAndDeduplicates(t *testing.T) {
 
 	var attempts atomic.Int32
 	recovered := make(chan struct{})
-	if !r.Schedule("conv-watch-1", nil, func(_ context.Context) bool {
+	if !r.Schedule(context.Background(), "conv-watch-1", nil, func(_ context.Context) bool {
 		if attempts.Add(1) < 2 {
 			return false
 		}
@@ -38,7 +38,7 @@ func TestWatchRetryRecoversAfterTransientFailureAndDeduplicates(t *testing.T) {
 	}
 
 	// Duplicate schedule for the same session must be deduplicated while active.
-	if r.Schedule("conv-watch-1", nil, func(_ context.Context) bool { return true }) {
+	if r.Schedule(context.Background(), "conv-watch-1", nil, func(_ context.Context) bool { return true }) {
 		t.Fatal("duplicate Schedule must return false while retry is active")
 	}
 
@@ -58,7 +58,7 @@ func TestWatchRetryRecoversAfterTransientFailureAndDeduplicates(t *testing.T) {
 	done := make(chan struct{})
 	secondRun := make(chan struct{})
 	for {
-		if r.Schedule("conv-watch-1", done, func(_ context.Context) bool {
+		if r.Schedule(context.Background(), "conv-watch-1", done, func(_ context.Context) bool {
 			close(secondRun)
 			return true
 		}) {
@@ -97,7 +97,7 @@ func TestWatchRetryCancelsImmediatelyWhenDoneCloses(t *testing.T) {
 
 	done := make(chan struct{})
 	var called atomic.Int32
-	if !r.Schedule("conv-watch-cancel", done, func(_ context.Context) bool {
+	if !r.Schedule(context.Background(), "conv-watch-cancel", done, func(_ context.Context) bool {
 		called.Add(1)
 		return true
 	}) {
@@ -116,7 +116,7 @@ func TestWatchRetryCancelsImmediatelyWhenDoneCloses(t *testing.T) {
 	r.Configure([]time.Duration{0}, func(_ context.Context, _ <-chan struct{}, _ time.Duration) error { return nil })
 	deadline := time.After(5 * time.Second)
 	for {
-		if r.Schedule("conv-watch-cancel", nil, func(_ context.Context) bool {
+		if r.Schedule(context.Background(), "conv-watch-cancel", nil, func(_ context.Context) bool {
 			close(restarted)
 			return true
 		}) {
@@ -148,7 +148,7 @@ func TestWatchRetryStopsAfterBoundedExhaustion(t *testing.T) {
 
 	var attempts atomic.Int32
 	allTried := make(chan struct{})
-	if !r.Schedule("conv-watch-exhaust", nil, func(_ context.Context) bool {
+	if !r.Schedule(context.Background(), "conv-watch-exhaust", nil, func(_ context.Context) bool {
 		if attempts.Add(1) == 3 {
 			close(allTried)
 		}
@@ -169,7 +169,7 @@ func TestWatchRetryStopsAfterBoundedExhaustion(t *testing.T) {
 	reused := make(chan struct{})
 	deadline := time.After(5 * time.Second)
 	for {
-		if r.Schedule("conv-watch-exhaust", nil, func(_ context.Context) bool {
+		if r.Schedule(context.Background(), "conv-watch-exhaust", nil, func(_ context.Context) bool {
 			close(reused)
 			return true
 		}) {
@@ -187,4 +187,120 @@ func TestWatchRetryStopsAfterBoundedExhaustion(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("post-exhaustion retry did not run")
 	}
+}
+
+func TestWatchRetryCancelCancelAllAndParentContext(t *testing.T) {
+	t.Run("cancel_releases_slot_and_cancels_inflight_attempt", func(t *testing.T) {
+		var r WatchRetry
+		r.Configure([]time.Duration{0}, func(_ context.Context, _ <-chan struct{}, _ time.Duration) error { return nil })
+		inAttempt := make(chan struct{})
+		attemptCanceled := make(chan struct{})
+		if !r.Schedule(context.Background(), "conv-cancel-1", nil, func(ctx context.Context) bool {
+			close(inAttempt)
+			<-ctx.Done()
+			close(attemptCanceled)
+			return true
+		}) {
+			t.Fatal("Schedule must return true")
+		}
+		select {
+		case <-inAttempt:
+		case <-time.After(5 * time.Second):
+			t.Fatal("attempt did not start")
+		}
+		r.Cancel("conv-cancel-1")
+		select {
+		case <-attemptCanceled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Cancel did not cancel in-flight attempt context")
+		}
+		// Immediate re-schedule after Cancel must succeed without racing old goroutine cleanup.
+		restarted := make(chan struct{})
+		if !r.Schedule(context.Background(), "conv-cancel-1", nil, func(_ context.Context) bool {
+			close(restarted)
+			return true
+		}) {
+			t.Fatal("Schedule immediately after Cancel must succeed")
+		}
+		select {
+		case <-restarted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("rescheduled attempt did not run")
+		}
+	})
+
+	t.Run("cancel_all_stops_all_active_sessions", func(t *testing.T) {
+		var r WatchRetry
+		entered := make(chan string, 2)
+		r.Configure([]time.Duration{time.Hour}, func(ctx context.Context, _ <-chan struct{}, _ time.Duration) error {
+			entered <- "wait"
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		var called atomic.Int32
+		for _, id := range []string{"s-a", "s-b"} {
+			if !r.Schedule(context.Background(), id, nil, func(_ context.Context) bool {
+				called.Add(1)
+				return true
+			}) {
+				t.Fatalf("Schedule(%s) failed", id)
+			}
+		}
+		for range 2 {
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("retry did not enter wait")
+			}
+		}
+		r.CancelAll()
+		r.Configure([]time.Duration{0}, func(_ context.Context, _ <-chan struct{}, _ time.Duration) error { return nil })
+		for _, id := range []string{"s-a", "s-b"} {
+			done := make(chan struct{})
+			if !r.Schedule(context.Background(), id, nil, func(_ context.Context) bool {
+				close(done)
+				return true
+			}) {
+				t.Fatalf("Schedule(%s) after CancelAll must succeed immediately", id)
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("restarted %s did not finish", id)
+			}
+		}
+		if got := called.Load(); got != 0 {
+			t.Fatalf("cancelled loops ran attempt %d times, want 0", got)
+		}
+	})
+
+	t.Run("parent_context_cancellation_stops_and_refuses_schedule", func(t *testing.T) {
+		var r WatchRetry
+		parent, cancelParent := context.WithCancel(context.Background())
+		entered := make(chan struct{})
+		r.Configure([]time.Duration{time.Hour}, func(ctx context.Context, _ <-chan struct{}, _ time.Duration) error {
+			close(entered)
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		var called atomic.Int32
+		if !r.Schedule(parent, "s-parent", nil, func(_ context.Context) bool {
+			called.Add(1)
+			return true
+		}) {
+			t.Fatal("Schedule failed")
+		}
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("did not enter wait")
+		}
+		cancelParent()
+		if r.Schedule(parent, "s-after-cancel", nil, func(_ context.Context) bool { return true }) {
+			t.Fatal("Schedule with already-cancelled parent context must return false")
+		}
+		if got := called.Load(); got != 0 {
+			t.Fatalf("parent-cancelled retry ran attempt %d times, want 0", got)
+		}
+	})
 }

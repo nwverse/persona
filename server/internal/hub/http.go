@@ -2827,10 +2827,10 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 	c.mu.Unlock()
 	key, session := m.cacheSession(sid)
 	tip := m.backlogTip(&h.sessionCache, key, sid)
-	policy := sessioncache.NewBacklogRetryPolicy(sessioncache.DefaultBacklogRetryDelays, func(err error) bool { return !errors.Is(err, errOffline) })
+	policy := sessioncache.NewBacklogRetryPolicy(sessioncache.DefaultBacklogRetryDelays, sessioncache.DefaultBacklogAttemptTimeout, func(err error) bool { return !errors.Is(err, errOffline) })
 	h.sessionCache.RunBacklog(ctx, key, session, sid, since, lazy, fold, !m.reachable(), tip.Seq(), policy, sessioncache.NewBacklogCallbacks(
-		func(params map[string]any, out *sessioncache.Page) error {
-			return m.call(ctx, "session.items", params, out)
+		func(callCtx context.Context, params map[string]any, out *sessioncache.Page) error {
+			return m.call(callCtx, "session.items", params, out)
 		},
 		func(res sessioncache.Page, moreAfter, batchMore bool) bool {
 			if !res.Stale() {
@@ -2844,7 +2844,6 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			if lazy {
 				items = proto.WithoutImageData(items)
 			}
-			res.SetItems(items)
 			opts := itemsFrameOpts{
 				machineID: m.cfg.ID, sessionID: sid, items: items, backlog: true, moreAfter: moreAfter, batchMore: batchMore,
 				span:    itemSpan{History: res.History(), FromSeq: res.FromSeq(), ToSeq: res.ToSeq(), ClearFloorSeq: res.ClearFloorSeq(), CommittedToSeq: res.CommittedToSeq()},

@@ -1418,14 +1418,17 @@ func entryPage(e *entry, items []proto.Item, hasMore bool, to int) Page {
 }
 
 func serveStaleLocked(e *entry, q Query) (Page, bool) {
+	if q.after {
+		if q.foldBackground || e.folded || e.foldBackground || !q.lazyImages && e.imagesLazy {
+			return Page{}, false
+		}
+		return serveStaleAfterLocked(e, q)
+	}
 	if p, ok := serveLocked(e, q); ok {
 		return p, true
 	}
 	if q.foldBackground || e.folded || e.foldBackground || !q.lazyImages && e.imagesLazy {
 		return Page{}, false
-	}
-	if q.after {
-		return serveStaleAfterLocked(e, q)
 	}
 	if q.foldWork {
 		if q.beforeSeq > 0 {
@@ -1479,11 +1482,11 @@ func sliceTailItems(all []proto.Item, q Query) ([]proto.Item, bool) {
 }
 
 // serveStaleAfterLocked serves contiguous cached items after q.afterSeq when the node is
-// unavailable and the cached tail's end is not proven (!e.atEnd). It preserves strict
+// unavailable, regardless of whether e.atEnd was true when cached. It preserves strict
 // contiguity (coveredFrom <= afterSeq < coveredTo), requires forward progress (at least
-// one cached item after afterSeq so zero-progress incomplete tails still surface an error),
-// preserves live-projection watermarks, and sets moreAfter=true so clients know newer items
-// may still exist on the node.
+// one cached item after afterSeq so zero-progress tails still surface an error when the
+// session revision may have advanced), preserves live-projection watermarks, and always
+// sets moreAfter=true because a stale cache cannot prove an unreachable node has no newer items.
 func serveStaleAfterLocked(e *entry, q Query) (Page, bool) {
 	n := q.afterSeq
 	if e.committedToSeq != nil {

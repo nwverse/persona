@@ -50,34 +50,41 @@ var DefaultBacklogRetryDelays = []time.Duration{
 	350 * time.Millisecond,
 }
 
+// DefaultBacklogAttemptTimeout bounds a single session.items RPC attempt within
+// the overall WebSocket backlog budget so one stalled call cannot monopolize
+// the entire backlog window or multiply full timeouts across retries.
+const DefaultBacklogAttemptTimeout = 10 * time.Second
+
 // BacklogRetryPolicy bounds transient retries for a single WebSocket backlog page.
 type BacklogRetryPolicy struct {
-	delays    []time.Duration
-	wait      func(context.Context, time.Duration) error
-	retryable func(error) bool
+	delays         []time.Duration
+	attemptTimeout time.Duration
+	wait           func(context.Context, time.Duration) error
+	retryable      func(error) bool
 }
 
 // NewBacklogRetryPolicy builds a retry policy for WebSocket backlog reconciliation.
-func NewBacklogRetryPolicy(delays []time.Duration, retryable func(error) bool) BacklogRetryPolicy {
-	return BacklogRetryPolicy{delays: delays, retryable: retryable}
+func NewBacklogRetryPolicy(delays []time.Duration, attemptTimeout time.Duration, retryable func(error) bool) BacklogRetryPolicy {
+	return BacklogRetryPolicy{delays: delays, attemptTimeout: attemptTimeout, retryable: retryable}
 }
 
 // DefaultBacklogRetryPolicy retries transient node errors twice with short bounded backoff.
 var DefaultBacklogRetryPolicy = BacklogRetryPolicy{
-	delays: DefaultBacklogRetryDelays,
+	delays:         DefaultBacklogRetryDelays,
+	attemptTimeout: DefaultBacklogAttemptTimeout,
 }
 
 // BacklogCallbacks hooks one RunBacklog loop into the hub's RPC, frame delivery,
 // and error emission paths.
 type BacklogCallbacks struct {
-	fetch   func(params map[string]any, out *Page) error
+	fetch   func(ctx context.Context, params map[string]any, out *Page) error
 	deliver func(page Page, moreAfter, batchMore bool) (keepGoing bool)
 	onError func(after int, err error)
 }
 
 // NewBacklogCallbacks builds callbacks for RunBacklog.
 func NewBacklogCallbacks(
-	fetch func(params map[string]any, out *Page) error,
+	fetch func(ctx context.Context, params map[string]any, out *Page) error,
 	deliver func(page Page, moreAfter, batchMore bool) (keepGoing bool),
 	onError func(after int, err error),
 ) BacklogCallbacks {
@@ -189,7 +196,8 @@ func (c *Cache) BacklogFetch(
 ) (Page, error) {
 	return c.BacklogReconcile(
 		context.Background(), key, session, sid, since, after, page,
-		lazy, fold, false, BacklogRetryPolicy{}, fetch,
+		lazy, fold, false, BacklogRetryPolicy{},
+		func(_ context.Context, params map[string]any, out *Page) error { return fetch(params, out) },
 	)
 }
 
@@ -205,7 +213,7 @@ func (c *Cache) BacklogReconcile(
 	since, after, page int,
 	lazy, fold, offline bool,
 	policy BacklogRetryPolicy,
-	fetch func(params map[string]any, out *Page) error,
+	fetch func(ctx context.Context, params map[string]any, out *Page) error,
 ) (Page, error) {
 	q := BacklogQuery(since, after, lazy, fold)
 	if c != nil && offline {
@@ -232,12 +240,20 @@ func (c *Cache) BacklogReconcile(
 	var err error
 	for attempt := 0; ; attempt++ {
 		res = Page{}
-		err = fetch(params, &res)
+		callCtx := ctx
+		var cancelAttempt context.CancelFunc
+		if policy.attemptTimeout > 0 {
+			callCtx, cancelAttempt = context.WithTimeout(ctx, policy.attemptTimeout)
+		}
+		err = fetch(callCtx, params, &res)
+		if cancelAttempt != nil {
+			cancelAttempt()
+		}
 		if err == nil {
 			c.StoreRead(key, ticket, session, q, res)
 			return res, nil
 		}
-		if attempt >= len(policy.delays) || !NodeUnavailable(err) || !retryable(err) {
+		if ctx.Err() != nil || attempt >= len(policy.delays) || !NodeUnavailable(err) || !retryable(err) {
 			break
 		}
 		if waitErr := wait(ctx, policy.delays[attempt]); waitErr != nil {
@@ -376,4 +392,69 @@ func BuildItemsFrameMap(p ItemsFrameParams) map[string]any {
 		out["batch_more"] = true
 	}
 	return out
+}
+
+// History returns the span's transcript generation token.
+func (s Span) History() string { return s.history }
+
+// FromSeq returns the span's exclusive lower sequence bound, when present.
+func (s Span) FromSeq() *int { return s.fromSeq }
+
+// ToSeq returns the span's inclusive upper sequence bound, when present.
+func (s Span) ToSeq() *int { return s.toSeq }
+
+// ClearFloorSeq returns the span's exclusive clear-floor bound, when present.
+func (s Span) ClearFloorSeq() *int { return s.clearFloorSeq }
+
+// SplitChunkSpan computes the contiguous span of one chunk split from orig.
+func SplitChunkSpan(orig Span, chunk []proto.Item, first, last bool, prevTo int) Span {
+	sp := Span{history: orig.history, clearFloorSeq: orig.clearFloorSeq}
+	if first {
+		sp.fromSeq = orig.fromSeq
+	} else if orig.toSeq != nil {
+		from := prevTo
+		sp.fromSeq = &from
+	}
+	if orig.toSeq == nil {
+		return sp
+	}
+	if last {
+		sp.toSeq = orig.toSeq
+		return sp
+	}
+	chunkTo := prevTo
+	if first && orig.fromSeq != nil && *orig.fromSeq > chunkTo {
+		chunkTo = *orig.fromSeq
+	}
+	for _, it := range chunk {
+		if it.Seq > chunkTo {
+			chunkTo = it.Seq
+		}
+	}
+	if chunkTo > *orig.toSeq {
+		chunkTo = *orig.toSeq
+	}
+	sp.toSeq = &chunkTo
+	return sp
+}
+
+// CanDowngradeRewriteBroadcast reports whether an oversized from_seq=0 rewrite
+// broadcast can be downgraded to a lightweight history-reset frame.
+func CanDowngradeRewriteBroadcast(backlog bool, span Span, items []proto.Item) (int, bool) {
+	if backlog || span.history == "" || span.fromSeq == nil || *span.fromSeq != 0 || len(items) == 0 {
+		return 0, false
+	}
+	resetSeq := 0
+	if span.toSeq != nil && *span.toSeq > resetSeq {
+		resetSeq = *span.toSeq
+	}
+	for _, it := range items {
+		if it.Seq > resetSeq {
+			resetSeq = it.Seq
+		}
+	}
+	if resetSeq <= 0 {
+		return 0, false
+	}
+	return resetSeq, true
 }
