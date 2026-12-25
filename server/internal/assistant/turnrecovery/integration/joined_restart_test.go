@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,10 +22,13 @@ import (
 type joinedHub struct {
 	*recoveryHub
 	items []proto.Item
+	lists atomic.Int32 // how often a process looked at the conversations
 }
 
 func (h *joinedHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
 	switch call.Method {
+	case assistant.DeviceSessionsList:
+		h.lists.Add(1)
 	case "assistant.execution":
 		return json.Marshal(proto.AssistantExecution{State: proto.ExecutionStopped, Source: "native"})
 	case assistant.DeviceSessionItems:
@@ -136,8 +140,13 @@ func TestJoinedMessageOfABrokenTurnIsContinuedOnceAcrossRestarts(t *testing.T) {
 			run("the first restart", nil, settled)
 			exec("UPDATE session_work SET wake_at = now() - interval '1 second'")
 			run("the second restart", nil, func() bool { return hub.sendCount() > 0 && !due() })
-			quiet := time.Now().Add(500 * time.Millisecond)
-			run("the third restart", nil, func() bool { return time.Now().After(quiet) })
+			before, quiet := hub.lists.Load(), time.Time{}
+			run("the third restart", nil, func() bool {
+				if quiet.IsZero() && hub.lists.Load() > before {
+					quiet = time.Now().Add(300 * time.Millisecond) // it has started its scan
+				}
+				return !quiet.IsZero() && time.Now().After(quiet)
+			})
 			if sends := hub.takeSends(); len(sends) != 1 || !strings.Contains(fmt.Sprint(sends[0]["text"]), "auto-continue") || ledger() != db.TurnNeedsManual {
 				t.Errorf("%d messages went out: %v, and the ledger keeps the message %q; want one Continue", len(sends), sends, ledger())
 			}
