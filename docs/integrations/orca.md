@@ -250,7 +250,10 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - Editing (`session.queue.edit`) is `agentSession.queuedMessageMove`, as few as it takes, for the messages that change places, then `queuedMessageDelete` for those that leave: a
     queue that moves on in between costs no message. It answers the queue as it was, long messages whole and pictures read back from their files, so an app can put one back in its box; once
     one message has left it answers so whatever became of the others, or the words of that one would be lost.
-    Nothing changes when the queue is no longer the one the row listed, or the one the app says it shows (`expected_queue`): `queue_changed`.
+    Nothing changes when the queue is no longer the one the row listed, or the one the app says it shows (`expected_queue`),
+    or when an edit without `expected_queue` arrives within three seconds of a row change that could move an older row's
+    indexes or omit a newly appended message: `queue_changed`. Taking back the newest message alone is never held up: on an
+    older row it would be no change.
   - Send now is `agentSession.queuedMessageSend` of the first waiting message, as the apps say of it; the rest follow in order, also a queue Orca paused after a stop or while the
     chat was closed. Orca's `queuedMessagesSendAll` is not used: it makes one message of the queue in words of its own, in which an app cannot find the ones it sent.
   - A message sent with `steer` goes into the running turn where the agent takes one there (`steering: inject` in `agentSession.options`; it is sent with no `delivery`). Elsewhere,
