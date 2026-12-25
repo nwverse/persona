@@ -21,7 +21,7 @@ Read the local `CLAUDE.md` when present. For reviews, apply [review guidance](..
 | ↳ [`devices/`](../server/internal/devices/), [`node/`](../server/internal/node/), [`host/`](../server/internal/host/) | Computers, sessions and local execution | [Agents and runtimes](#agents-and-runtimes) |
 | ↳ [`extmgr/`](../server/internal/extmgr/), [`modules/`](../server/internal/modules/) | Extension host and feature modules | [Extensions](#extensions) |
 | ↳ [`db/migrations/`](../server/internal/db/migrations/), [`upgrade/`](../server/internal/upgrade/) | Storage, version gates and rollback | [Upgrades](#upgrades) |
-| [`extensions/`](../extensions/) | Standalone extensions, the default for new vertical features | [Extension admission](extensions/extensions.md#extension-admission) |
+| [`extensions/`](../extensions/) | Standalone extensions, the default for new vertical features | [Individual guides](#standalone-extensions) |
 | [`server/extensions/`](../server/extensions/) | Approved bundled extensions | [Sources and channels](#sources-and-channels) |
 | [`sdk/`](../sdk/), [`pluginkit/`](../pluginkit/), [`catalog/`](../catalog/) | Extension SDKs, Go helpers and marketplace metadata | [SDK guide](../sdk/README.md) |
 | [`schema/`](../schema/), [`spec/`](../spec/) | Schemas, shared behavior, fixtures and UI governance | [Architecture](#architecture) |
@@ -186,7 +186,8 @@ For optional remote desktop integration, see [Guacamole deployment and verificat
 
 ### Extensions
 
-Start with the [extension schema](../schema/extension/README.md) and [SDK](../sdk/README.md).
+Start with [extension admission](extensions/extensions.md#extension-admission), the [extension schema](../schema/extension/README.md) and [SDK](../sdk/README.md).
+See also [individual extension guides](#standalone-extensions).
 
 - [`docs/installation.md`](installation.md) Install an extension
 - [`docs/development.md`](development.md) Develop an extension
@@ -201,6 +202,73 @@ Start with the [extension schema](../schema/extension/README.md) and [SDK](../sd
 - [`docs/extensions/hostmodule/jobrunner.md`](extensions/hostmodule/jobrunner.md) Storage queue job runner
 - [`docs/extensions/hostmodule/nodecallback.md`](extensions/hostmodule/nodecallback.md) Call the hub from a node extension
 - [`docs/extensions/hostmodule/xcall.md`](extensions/hostmodule/xcall.md) Versioned cross-extension services
+
+### Standalone extensions
+
+Find the extension under [`extensions/`](../extensions/) by its folder name. For shared setup and version checks,
+see [Extensions](#extensions).
+
+#### Connect accounts and manage approvals
+
+- [`docs/extensions/agent-bypass-allow.md`](extensions/agent-bypass-allow.md) Claude Code confirmation rules
+- [`docs/extensions/chatgpt-apps.md`](extensions/chatgpt-apps.md) Connected apps and actions
+- [`docs/extensions/onepassword.md`](extensions/onepassword.md) Vault access and write approvals
+- [`docs/extensions/persona-phone.md`](extensions/persona-phone.md) Target phone and handoffs
+- [`docs/extensions/personal-profile.md`](extensions/personal-profile.md) When profile details are shared
+
+#### Receive messages and route replies
+
+- [`docs/extensions/discord.md`](extensions/discord.md) Initial history import
+- [`docs/extensions/feishu-sidebar.md`](extensions/feishu-sidebar.md) Sidebar link destinations
+- [`docs/extensions/hpc-mail.md`](extensions/hpc-mail.md) Mailbox selection
+- [`docs/extensions/larkx.md`](extensions/larkx.md) Message formats, attachments and triggers
+- [`docs/extensions/telegram.md`](extensions/telegram.md) Personal Telegram account and Inbox
+- [`docs/extensions/telegram-bot.md`](extensions/telegram-bot.md) Chat through a Telegram bot
+- [`docs/extensions/whatsapp.md`](extensions/whatsapp.md) Message sync and assistant triggers
+
+#### Follow feeds and events
+
+- [`docs/extensions/hackernews.md`](extensions/hackernews.md) Post filters
+- [`docs/extensions/linuxdo.md`](extensions/linuxdo.md) Pinned topics
+- [`docs/extensions/macro-radar.md`](extensions/macro-radar.md) Event reminders
+- [`docs/extensions/markets.md`](extensions/markets.md) Gain and loss display
+- [`docs/extensions/rsshub.md`](extensions/rsshub.md) Feed URLs and routes
+- [`docs/extensions/v2ex.md`](extensions/v2ex.md) Nodes and keywords
+- [`docs/extensions/x.md`](extensions/x.md) Digest sources
+
+#### Run services and review changes
+
+- [`docs/extensions/cloud-hosts.md`](extensions/cloud-hosts.md) Cloud regions and service coverage
+- [`docs/extensions/cursor-cloud.md`](extensions/cursor-cloud.md) Automated pull requests
+- [`docs/extensions/disklessly.md`](extensions/disklessly.md) Cache cleanup and session offload
+- [`docs/extensions/github.md`](extensions/github.md) Pull requests outside the Inbox
+- [`docs/extensions/magpie-usage.md`](extensions/magpie-usage.md) Sidebar allowances
+- [`docs/extensions/sentry.md`](extensions/sentry.md) Log collection
+
+#### Organize conversations and knowledge
+
+- [`docs/extensions/enkeep-memory.md`](extensions/enkeep-memory.md) Background memory updates
+- [`docs/extensions/relingo.md`](extensions/relingo.md) Saved words
+- [`docs/extensions/search-as-code.md`](extensions/search-as-code.md) Archived conversation search
+- [`docs/extensions/space-conversations.md`](extensions/space-conversations.md) Conversations by topic
+- [`docs/extensions/spaces.md`](extensions/spaces.md) Boards for structured records
+- [`docs/extensions/study.md`](extensions/study.md) Note sources and review limits
+
+#### Personalize the interface
+
+- [`docs/extensions/avatar2d.md`](extensions/avatar2d.md) Listening motions
+- [`docs/extensions/custom-looks.md`](extensions/custom-looks.md) Avatar sources
+- [`docs/extensions/showcase.md`](extensions/showcase.md) Components across client versions
+- [`docs/extensions/starter-kit.md`](extensions/starter-kit.md) Skills and themes
+
+#### Plan daily activities
+
+- [`docs/extensions/amap.md`](extensions/amap.md) Map request limits
+- [`docs/extensions/household.md`](extensions/household.md) Household reminders
+- [`docs/extensions/opengym.md`](extensions/opengym.md) Missing workouts
+- [`docs/extensions/steam.md`](extensions/steam.md) Steam connection options
+- [`docs/extensions/water.md`](extensions/water.md) Move tracking to Health
+- [`docs/extensions/weather.md`](extensions/weather.md) Pollen data
 
 ### Sources and channels
 
