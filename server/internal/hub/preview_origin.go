@@ -2,14 +2,13 @@ package hub
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
-	"io"
 	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/previeworigin"
+	"github.com/nwverse/persona/server/internal/streams"
 )
 
 // The isolated wildcard-subdomain preview-origin runtime (codes, sessions, device cache, Host/Origin
@@ -118,8 +117,8 @@ func (h *Hub) originMachine(m *Machine) previeworigin.OriginMachine {
 		Name:        m.name,
 		PortAllowed: func(port int) bool { return h.portAllowed(m, port) },
 		PortStreams: m.portStreams,
-		DialPortStream: func(ctx context.Context, streamID string, port int) error {
-			_, err := m.dialPortStream(ctx, m.portStreams(), devicewire.PortDial{ID: streamID, Port: port}, nil)
+		DialPortStream: func(ctx context.Context, mux *streams.Mux, streamID string, port int) error {
+			_, err := m.dialPortStream(ctx, mux, devicewire.PortDial{ID: streamID, Port: port}, nil)
 			return err
 		},
 	}
@@ -139,11 +138,7 @@ func (h *Hub) previewLegacySeed() ([]byte, error) {
 	if h.cfg != nil && h.cfg.Token != "" {
 		return []byte(h.cfg.Token), nil
 	}
-	seed := make([]byte, 32)
-	if _, err := io.ReadFull(rand.Reader, seed); err != nil {
-		return nil, err
-	}
-	return seed, nil
+	return previeworigin.EphemeralSeed()
 }
 
 // previewCheckDeviceActive reads the store with the root activity predicate; hasStore reports a nil
@@ -175,8 +170,13 @@ func (h *Hub) previewCheckMasterHash(hash string) bool {
 	return subtle.ConstantTimeCompare([]byte(hash), []byte(previeworigin.MasterHash(h.cfg.Token))) == 1
 }
 
+// previewOriginFeatures returns featurePreviewOrigin when preview.domain is validly configured.
+// Read statically by scripts/test/test_doc_wire.py: returns must stay []string{…} or nil.
 func (h *Hub) previewOriginFeatures() []string {
-	return h.previewOrigin.rt.Features(h.previewOriginDeps())
+	if !h.previewOrigin.rt.Enabled(h.previewOriginDeps()) {
+		return nil
+	}
+	return []string{featurePreviewOrigin}
 }
 
 func (h *Hub) previewSNIMatch(serverName string) bool {

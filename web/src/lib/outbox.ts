@@ -365,11 +365,13 @@ export function settleOutbox(mid: string, sid: string, users: Seen[]) {
 }
 
 /** Promotes an accepted ChatView pending bubble that went past SENT_GRACE_MS without a transcript echo into an
- *  unconfirmed outbox entry (Check / Copy / Resend / Delete) instead of hard-deleting it. */
+ *  unconfirmed outbox entry (Check / Copy / Resend / Delete) instead of hard-deleting it. `verdict`: what its receipt
+ *  already said (use-cancelled-sends.ts). */
 export function degradePendingToUnconfirmed(
   mid: string,
   sid: string,
   sent: Pick<OutboxEntry, "id" | "text" | "images" | "at" | "acceptedAt" | "launcher" | "model" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind">,
+  verdict?: Partial<OutboxEntry>,
 ) {
   const key = outboxKey(mid, sid);
   const existing = list(key);
@@ -390,7 +392,7 @@ export function degradePendingToUnconfirmed(
     lostImages: sent.images.length ? undefined : stored?.lostImages,
     state: "sent",
   };
-  const degraded = degradeUnconfirmed(merged, isDeliveredWhileWorking(mid, sid, sent.id));
+  const degraded = { ...degradeUnconfirmed(merged, isDeliveredWhileWorking(mid, sid, sent.id)), ...verdict };
   write(key, [...existing.filter((e) => e.id !== sent.id), degraded]);
 }
 

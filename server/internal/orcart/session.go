@@ -170,6 +170,7 @@ type Write struct {
 	SessionID   string
 	Fence       int64
 	OperationID string
+	timeout     time.Duration // how long Orca may take to answer (0: WriteTimeout)
 }
 
 // mutate sends a write: fields (hashed under hashMethod, Orca's name for it) next to the envelope. A refusal in the
@@ -201,7 +202,7 @@ func (c *Client) write(ctx context.Context, method, hashMethod string, w Write, 
 			Message string `json:"message"`
 		} `json:"refusal"`
 	}
-	if err := c.Call(ctx, WriteTimeout, method, params, &res); err != nil {
+	if err := c.Call(ctx, cmp.Or(w.timeout, WriteTimeout), method, params, &res); err != nil {
 		return err
 	}
 	if !res.OK {

@@ -1084,7 +1084,7 @@ func (b *Bridge) request(ctx context.Context, method string, params json.RawMess
 		if closed {
 			return nil, rewindError(rewindBusy, "Send this chat a message to open it in Orca again before rewinding it.")
 		}
-		return b.rewind(ctx, orca, p.Prompt, p.Occurrence, p.PromptsAfter, p.Restore)
+		return b.rewind(ctx, orca, p.orcaControlParams)
 	case "session.seen":
 		if closed {
 			return ok, nil

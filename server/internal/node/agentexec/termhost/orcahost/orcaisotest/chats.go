@@ -296,8 +296,12 @@ func (o *Chats) With(change func(o *Chats)) {
 	o.trees()
 }
 
-// ControlsCaps are the status.get capabilities of an Orca whose chats take every control (1.4.277).
-var ControlsCaps = []string{"terminal.prompt-delivery.v1", orcart.CapChatRename, orcart.CapChatRewind, orcart.CapAttentionAck}
+// ControlsCaps are the status.get capabilities of an Orca whose chats take every control (1.4.277); FilesCaps of one
+// whose rewinds can put the files back too (1.4.292).
+var (
+	ControlsCaps = []string{"terminal.prompt-delivery.v1", orcart.CapChatRename, orcart.CapChatRewind, orcart.CapAttentionAck}
+	FilesCaps    = append([]string{orcart.CapChatRewindFiles}, ControlsCaps...)
+)
 
 // fakeControlsModels is one model in the options reply.
 type fakeControlsModel struct {
