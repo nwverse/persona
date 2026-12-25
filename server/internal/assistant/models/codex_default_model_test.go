@@ -269,6 +269,74 @@ func TestFinishModelManagedCodexDefaultFallback(t *testing.T) {
 		}
 	})
 
+	t.Run("existing conversation follow-up and resume stay isolated from default fallback", func(t *testing.T) {
+		c := newComponent(t)
+		ctx := context.Background()
+		putLaunchers(t, c,
+			StoredLauncher{
+				ManagedLauncher: proto.ManagedLauncher{
+					Name:    "relay-existing-populated",
+					Agent:   "codex",
+					BaseURL: "https://relay.example.com/v1",
+					Models:  []proto.ProviderModel{{ID: "vendor/relay-codex-alpha"}},
+				},
+			},
+			StoredLauncher{
+				ManagedLauncher: proto.ManagedLauncher{
+					Name:    "relay-existing-empty",
+					Agent:   "codex",
+					BaseURL: "https://relay.example.com/v1",
+				},
+			},
+		)
+
+		for _, tc := range []struct {
+			name     string
+			launcher string
+			params   map[string]any
+		}{
+			{
+				name:     "existing session with populated catalog does not inject model",
+				launcher: "relay-existing-populated",
+				params: map[string]any{
+					"machine_id": "server",
+					"session_id": "conv-existing-1",
+					"exec":       proto.ExecTurn{Spec: proto.ExecutionSpec{Runtime: "codex"}},
+				},
+			},
+			{
+				name:     "existing session with empty catalog does not block follow-up",
+				launcher: "relay-existing-empty",
+				params: map[string]any{
+					"machine_id": "server",
+					"session_id": "conv-existing-2",
+				},
+			},
+			{
+				name:     "resumed session with empty catalog does not block resume",
+				launcher: "relay-existing-empty",
+				params: map[string]any{
+					"machine_id":        "server",
+					"resume_session_id": "conv-resume-1",
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := c.FinishModel(ctx, "assistant", tc.params, assistantwire.ModelBinding{
+					Provider: "launcher." + tc.launcher,
+				}); err != nil {
+					t.Fatalf("FinishModel: %v", err)
+				}
+				if got, _ := tc.params["model"].(string); got != "" {
+					t.Fatalf("params[model] = %q, want empty on existing/resumed session", got)
+				}
+				if turn, ok := tc.params["exec"].(proto.ExecTurn); ok && (turn.WireModel != "" || turn.Spec.Model != "") {
+					t.Fatalf("params[exec] = %+v, want WireModel and Spec.Model untouched", turn)
+				}
+			})
+		}
+	})
+
 	t.Run("official openai, configured default, arg overrides, and non-codex launchers stay unchanged", func(t *testing.T) {
 		c := newComponent(t)
 		ctx := context.Background()

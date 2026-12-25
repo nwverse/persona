@@ -8,9 +8,11 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
@@ -19,6 +21,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// liveCodexCatalogTimeout bounds live app-server model/list probing so a slow
+// or stalled gateway cannot exhaust the full startup handshake budget.
+const liveCodexCatalogTimeout = 12 * time.Second
 
 var codexModelValueFlags = map[string]bool{
 	"-m": true, "--model": true,
@@ -102,12 +108,22 @@ func PickManagedCodexCatalogModel(models []proto.ProviderModel) string {
 }
 
 // PickLiveCodexCatalogModel queries Codex app-server model/list (when backed by
-// a gateway model_catalog_url) and selects the gateway's default usable chat
-// model, or the first usable visible chat model if none is marked default.
+// a gateway model_catalog_url) with a bounded sub-timeout and selects the
+// gateway's default usable chat model, or the first usable visible chat model
+// if none is marked default.
 func PickLiveCodexCatalogModel(ctx context.Context, call codex.ModelCall) (string, error) {
+	return pickLiveCodexCatalogModel(ctx, call, liveCodexCatalogTimeout)
+}
+
+func pickLiveCodexCatalogModel(ctx context.Context, call codex.ModelCall, timeout time.Duration) (string, error) {
+	listCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	first := ""
 	cursor := ""
 	for page := 0; page < 20; page++ {
+		if err := listCtx.Err(); err != nil {
+			return "", err
+		}
 		params := map[string]any{}
 		if cursor != "" {
 			params["cursor"] = cursor
@@ -121,7 +137,7 @@ func PickLiveCodexCatalogModel(ctx context.Context, call codex.ModelCall) (strin
 			} `json:"data"`
 			NextCursor *string `json:"nextCursor"`
 		}
-		if err := call(ctx, "model/list", params, &res); err != nil {
+		if err := call(listCtx, "model/list", params, &res); err != nil {
 			return "", err
 		}
 		for _, m := range res.Data {
@@ -203,15 +219,29 @@ func ResolveCodexStartModel(
 	if !NeedsManagedCodexCatalogModel(provider, env) {
 		return "", nil
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var liveErr error
 	if call != nil && codexCmdHasCatalogURL(cmd) {
-		if picked, err := PickLiveCodexCatalogModel(ctx, call); err == nil && picked != "" {
+		picked, err := PickLiveCodexCatalogModel(ctx, call)
+		if err == nil && picked != "" {
 			return picked, nil
+		}
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
+			liveErr = err
 		}
 	}
 	if picked := PickManagedCodexCatalogModel(provider.Models); picked != "" {
 		return picked, nil
 	}
-	data, _ := json.Marshal(map[string]any{"launcher": provider.Name, "retryable": false})
+	if liveErr != nil {
+		return "", fmt.Errorf("codex model/list: %w", liveErr)
+	}
+	data, _ := json.Marshal(map[string]any{"launcher": provider.Name, "retryable": false, "delivered": "none"})
 	return "", &rpc.Error{
 		Code:    "codex_default_model_unavailable",
 		Message: i18n.T(i18n.From(ctx), "rpc-errors.codex_default_model_unavailable", i18n.Args{"launcher": provider.Name}),

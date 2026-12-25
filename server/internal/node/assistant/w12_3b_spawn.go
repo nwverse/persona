@@ -38,7 +38,7 @@ type W123BCodexCommandDeps interface {
 
 // CodexAssistantCommand is the command that runs the Codex assistant's
 // app-server with launcher in shell.
-func CodexAssistantCommand(d W123BCodexCommandDeps, shell, launcher string, args []string) *exec.Cmd {
+func CodexAssistantCommand(d W123BCodexCommandDeps, shell, launcher string, args []string, resume bool) *exec.Cmd {
 	env := identity.Environment(d.BaseEnv(), "PERSONA_ASSISTANT=1")
 	if runtime.GOOS == "windows" {
 		command := d.LauncherForScript(launcher) + " app-server"
@@ -47,7 +47,7 @@ func CodexAssistantCommand(d W123BCodexCommandDeps, shell, launcher string, args
 			catalog := d.CodexCatalog(provider)
 			managed := d.ManagedEnv(provider)
 			model := provider.Model
-			if model == "" && NeedsManagedCodexCatalogModel(provider, managed) {
+			if model == "" && !resume && NeedsManagedCodexCatalogModel(provider, managed) {
 				model = PickManagedCodexCatalogModel(provider.Models)
 			}
 			prefix := d.LaunchArgv("codex", nil, provider.Args, d.LauncherDefaultEffort(provider), model, managed, catalog)
@@ -66,7 +66,7 @@ func CodexAssistantCommand(d W123BCodexCommandDeps, shell, launcher string, args
 		catalog := d.CodexCatalog(provider)
 		managed := d.ManagedEnv(provider)
 		model := provider.Model
-		if model == "" && NeedsManagedCodexCatalogModel(provider, managed) {
+		if model == "" && !resume && NeedsManagedCodexCatalogModel(provider, managed) {
 			model = PickManagedCodexCatalogModel(provider.Models)
 		}
 		prefix := d.LaunchArgv("codex", nil, provider.Args, d.LauncherDefaultEffort(provider), model, managed, catalog)

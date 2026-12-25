@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -180,8 +181,151 @@ func TestResolveCodexStartModel(t *testing.T) {
 				if retryable, ok := data["retryable"].(bool); !ok || retryable {
 					t.Fatalf("data[retryable] = %v (ok=%v), want false", data["retryable"], ok)
 				}
+				if data["delivered"] != "none" {
+					t.Fatalf("data[delivered] = %v, want %q", data["delivered"], "none")
+				}
 			})
 		}
+	})
+
+	t.Run("live model/list bounds sub-timeout and distinguishes context or RPC failures from empty catalog", func(t *testing.T) {
+		catalogCmd := exec.Command("codex", "-c", `model_providers.persona-launcher={model_catalog_url="https://relay.example.com/v1/models"}`, "app-server")
+
+		t.Run("PickLiveCodexCatalogModel applies bounded sub-timeout shorter than parent", func(t *testing.T) {
+			parentCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			got, err := PickLiveCodexCatalogModel(parentCtx, func(callCtx context.Context, _ string, _ any, result any) error {
+				deadline, ok := callCtx.Deadline()
+				if !ok {
+					t.Fatal("expected bounded deadline on live model/list context")
+				}
+				remaining := time.Until(deadline)
+				if remaining <= 0 || remaining > liveCodexCatalogTimeout {
+					t.Fatalf("sub-timeout remaining = %v, want in (0, %v]", remaining, liveCodexCatalogTimeout)
+				}
+				return json.Unmarshal([]byte(`{"data":[{"model":"vendor/bounded-model"}]}`), result)
+			})
+			if err != nil || got != "vendor/bounded-model" {
+				t.Fatalf("got = %q, err = %v; want vendor/bounded-model, nil", got, err)
+			}
+		})
+
+		t.Run("sub-timeout expires while parent context stays live", func(t *testing.T) {
+			parentCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := pickLiveCodexCatalogModel(parentCtx, func(callCtx context.Context, _ string, _ any, _ any) error {
+				<-callCtx.Done()
+				return callCtx.Err()
+			}, 20*time.Millisecond)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+			}
+			if parentCtx.Err() != nil {
+				t.Fatalf("parent context unexpectedly done: %v", parentCtx.Err())
+			}
+		})
+
+		t.Run("parent context cancellation propagates instead of returning catalog fallback or refusal", func(t *testing.T) {
+			canceledCtx, cancel := context.WithCancel(context.Background())
+			cancel()
+			provider := proto.ManagedLauncher{
+				Name:    "relay-canceled",
+				Agent:   "codex",
+				BaseURL: "https://relay.example.com/v1",
+				Models:  []proto.ProviderModel{{ID: "vendor/static-fallback"}},
+			}
+			got, err := ResolveCodexStartModel(
+				canceledCtx,
+				"codex", provider.Name, "", false, "",
+				catalogCmd, nil,
+				func(name string) (proto.ManagedLauncher, bool) { return provider, name == provider.Name },
+				managedEnvFn,
+				func(context.Context, string, any, any) error {
+					t.Fatal("should not invoke model/list when parent context is already canceled")
+					return nil
+				},
+			)
+			if got != "" || !errors.Is(err, context.Canceled) {
+				t.Fatalf("got = %q, err = %v; want empty, context.Canceled", got, err)
+			}
+		})
+
+		t.Run("parent context canceled during model/list propagates ctx.Err", func(t *testing.T) {
+			parentCtx, cancel := context.WithCancel(context.Background())
+			provider := proto.ManagedLauncher{
+				Name:    "relay-cancel-mid",
+				Agent:   "codex",
+				BaseURL: "https://relay.example.com/v1",
+				Models:  []proto.ProviderModel{{ID: "vendor/static-fallback"}},
+			}
+			got, err := ResolveCodexStartModel(
+				parentCtx,
+				"codex", provider.Name, "", false, "",
+				catalogCmd, nil,
+				func(name string) (proto.ManagedLauncher, bool) { return provider, name == provider.Name },
+				managedEnvFn,
+				func(context.Context, string, any, any) error {
+					cancel()
+					return errors.New("broken pipe")
+				},
+			)
+			if got != "" || !errors.Is(err, context.Canceled) {
+				t.Fatalf("got = %q, err = %v; want empty, context.Canceled", got, err)
+			}
+		})
+
+		t.Run("live RPC or sub-timeout error without static catalog returns transport error, not empty-catalog refusal", func(t *testing.T) {
+			provider := proto.ManagedLauncher{
+				Name:    "relay-rpc-err",
+				Agent:   "codex",
+				BaseURL: "https://relay.example.com/v1",
+			}
+			for _, tc := range []struct {
+				name string
+				err  error
+			}{
+				{name: "transport closed", err: rpc.ErrClosed},
+				{name: "sub-timeout deadline exceeded", err: context.DeadlineExceeded},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					got, err := ResolveCodexStartModel(
+						context.Background(),
+						"codex", provider.Name, "", false, "",
+						catalogCmd, nil,
+						func(name string) (proto.ManagedLauncher, bool) { return provider, name == provider.Name },
+						managedEnvFn,
+						func(context.Context, string, any, any) error { return tc.err },
+					)
+					if got != "" || !errors.Is(err, tc.err) {
+						t.Fatalf("got = %q, err = %v; want empty wrapping %v", got, err, tc.err)
+					}
+					var re *rpc.Error
+					if errors.As(err, &re) && re.Code == "codex_default_model_unavailable" {
+						t.Fatalf("transport/timeout error misclassified as codex_default_model_unavailable: %v", err)
+					}
+				})
+			}
+		})
+
+		t.Run("live RPC error with static catalog falls back to static model", func(t *testing.T) {
+			provider := proto.ManagedLauncher{
+				Name:    "relay-rpc-fallback",
+				Agent:   "codex",
+				BaseURL: "https://relay.example.com/v1",
+				Models:  []proto.ProviderModel{{ID: "vendor/static-fallback"}},
+			}
+			got, err := ResolveCodexStartModel(
+				context.Background(),
+				"codex", provider.Name, "", false, "",
+				catalogCmd, nil,
+				func(name string) (proto.ManagedLauncher, bool) { return provider, name == provider.Name },
+				managedEnvFn,
+				func(context.Context, string, any, any) error { return rpc.ErrClosed },
+			)
+			if err != nil || got != "vendor/static-fallback" {
+				t.Fatalf("got = %q, err = %v; want vendor/static-fallback, nil", got, err)
+			}
+		})
 	})
 
 	t.Run("explicit model preserves existing behavior without touching catalog", func(t *testing.T) {
@@ -293,22 +437,35 @@ func (f *fakeCodexCommandDeps) PowerShellManagedEnvironment([]string) string    
 func (f *fakeCodexCommandDeps) AppServerScript(name string) string                         { return name }
 
 func TestCodexAssistantCommandPicksCatalogDefault(t *testing.T) {
-	deps := &fakeCodexCommandDeps{
-		provider: proto.ManagedLauncher{
-			Name:    "relay-codex",
-			Agent:   "codex",
-			BaseURL: "https://relay.example.com/v1",
-			Models: []proto.ProviderModel{
-				{ID: "text-embedding-3-small"},
-				{ID: "vendor/relay-codex-default"},
-			},
+	provider := proto.ManagedLauncher{
+		Name:    "relay-codex",
+		Agent:   "codex",
+		BaseURL: "https://relay.example.com/v1",
+		Models: []proto.ProviderModel{
+			{ID: "text-embedding-3-small"},
+			{ID: "vendor/relay-codex-default"},
 		},
 	}
-	cmd := CodexAssistantCommand(deps, "/bin/sh", "relay-codex", []string{"--disable", "memories"})
-	if deps.gotModel != "vendor/relay-codex-default" {
-		t.Fatalf("LaunchArgv respModel = %q, want %q", deps.gotModel, "vendor/relay-codex-default")
-	}
-	if !slices.Contains(cmd.Args, "-m") || !slices.Contains(cmd.Args, "vendor/relay-codex-default") {
-		t.Fatalf("cmd.Args = %q, want -m vendor/relay-codex-default", strings.Join(cmd.Args, " "))
-	}
+
+	t.Run("new start injects catalog default", func(t *testing.T) {
+		deps := &fakeCodexCommandDeps{provider: provider}
+		cmd := CodexAssistantCommand(deps, "/bin/sh", "relay-codex", []string{"--disable", "memories"}, false)
+		if deps.gotModel != "vendor/relay-codex-default" {
+			t.Fatalf("LaunchArgv respModel = %q, want %q", deps.gotModel, "vendor/relay-codex-default")
+		}
+		if !slices.Contains(cmd.Args, "-m") || !slices.Contains(cmd.Args, "vendor/relay-codex-default") {
+			t.Fatalf("cmd.Args = %q, want -m vendor/relay-codex-default", strings.Join(cmd.Args, " "))
+		}
+	})
+
+	t.Run("thread resume does not inject fallback model flag", func(t *testing.T) {
+		deps := &fakeCodexCommandDeps{provider: provider}
+		cmd := CodexAssistantCommand(deps, "/bin/sh", "relay-codex", []string{"--disable", "memories"}, true)
+		if deps.gotModel != "" {
+			t.Fatalf("LaunchArgv respModel on resume = %q, want empty", deps.gotModel)
+		}
+		if slices.Contains(cmd.Args, "-m") || slices.Contains(cmd.Args, "vendor/relay-codex-default") {
+			t.Fatalf("cmd.Args on resume = %q, must not inject -m fallback", strings.Join(cmd.Args, " "))
+		}
+	})
 }

@@ -438,10 +438,12 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 					return i18n.Err("assistant-model_profiles.err_tier_model_not_listed", i18n.Args{"launcher": provider.Name, "model": model})
 				}
 			}
-			if picked, err := c.resolveManagedCodexDefaultModel(ctx, provider); err != nil {
-				return err
-			} else if picked != "" {
-				b.Model = picked
+			if params["session_id"] == nil && paramString(params, "resume_session_id") == "" {
+				if picked, err := c.resolveManagedCodexDefaultModel(ctx, provider); err != nil {
+					return err
+				} else if picked != "" {
+					b.Model = picked
+				}
 			}
 		}
 		// A direct API provider speaking Messages starts Claude on its gateway (node, contract #2455 §2);
