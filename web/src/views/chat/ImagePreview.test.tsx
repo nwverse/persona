@@ -139,6 +139,17 @@ it("gives a lone turn picture its own shape up to 3:1 and 1:2, and keeps a strip
   expect(await widths([1100, 400], [1170, 2532])).toEqual(["107px x 60px", "60px x 60px"]);
 });
 
+it("asks for a larger thumbnail of a lone picture known only by its path", async () => {
+  const file = (path: string) => ({ key: path, path, label: "shot.png", source: "read" as const, width: 1100, height: 400 });
+  const sizes = async (...paths: string[]) => {
+    act(() => root.render(<TurnImages images={paths.map(file)} mid="main" sid="chat" />));
+    await flush();
+    return sources().map((src) => new URL(src!, "http://hub").searchParams.get("size"));
+  };
+  expect(await sizes("/demo/a.png")).toEqual(["512"]);
+  expect(await sizes("/demo/a.png", "/demo/b.png")).toEqual(["256", "256"]);
+});
+
 it("keeps several message photos in the compact grid after they load", async () => {
   const second = { ...inlineItem, id: "two#1" };
   act(() => root.render(<MessagePictures items={[inlineItem, second]} mid="main" sid="chat" />));
