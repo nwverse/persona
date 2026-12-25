@@ -67,8 +67,8 @@ func missingLauncherService(t *testing.T, launcher, ran string, wait time.Durati
 		root = ran // it never switched
 	}
 	rows := []proto.Session{
-		{MachineID: "server", SessionID: "chat", Assistant: true, Agent: "claude", Launcher: root, Status: proto.StatusIdle},
-		{MachineID: "server", SessionID: "active", Assistant: true, Agent: "claude", Launcher: ran, Status: proto.StatusIdle},
+		{MachineID: "server", SessionID: "chat", Cwd: "/home/user/.persona/assistant", Assistant: true, Agent: "claude", Launcher: root, Status: proto.StatusIdle},
+		{MachineID: "server", SessionID: "active", Cwd: "/home/user/.persona/assistant", Assistant: true, Agent: "claude", Launcher: ran, Status: proto.StatusIdle},
 	}
 	for _, row := range rows {
 		hub.sessions[[2]string{"server", row.SessionID}] = row
