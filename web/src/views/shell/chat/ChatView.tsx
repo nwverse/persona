@@ -55,7 +55,7 @@ import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
 import { echoed, isEcho, knownCopies, taggedSeen, type Known, type Sent } from "../../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
 import { lazyPage } from "../../../lib/lazy-page";
-import { acceptOutgoing, asksQuietly, canRecoverEdgeAuthToDraft, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, keepOutcome, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../../lib/outbox";
+import { acceptOutgoing, asksQuietly, canRecoverEdgeAuthToDraft, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, keepOutcome, noteWritten, outboxClaims, outboxEntry, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../../lib/outbox";
 import { effectiveRequestedModel } from "../../../lib/model-change";
 import { apiOp } from "../../../lib/ops";
 import { beginMessageSend, markMessageQueued, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered, useMessageFeedbackFlightId } from "../../../lib/message-send";
@@ -1605,13 +1605,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const echoesNow = useRef(deliveryEchoes);
   echoesNow.current = deliveryEchoes;
   // Sends still without an answer whose bubble went to a copy with only the same words: their outcome is still to come.
-  const copied = useRef(new Set<string>());
+  // `true`: written after them, by the rule for a send in doubt (five seconds for the clocks), so their own.
+  const copied = useRef(new Map<string, boolean>());
   const caughtUp = useRef(false);
   caughtUp.current = live.firstRead && !live.replacing && outboxConnected;
   useEffect(() => {
     // what a reload interrupted, once the hub's first page can tell what went in (a cached page cannot),
     // and not before this chat is known: a restored bubble's Retry posts without passing through deliver
-    if (live.firstRead && !refusedNoRow) restoreOutbox(mid, sid, [...pending.map((p) => p.id), ...copied.current]);
+    if (live.firstRead && !refusedNoRow) restoreOutbox(mid, sid, [...pending.map((p) => p.id), ...copied.current.keys()]);
     observeMessageItems(mid, sid, live.items);
     const users = deliveryEchoes();
     users.forEach((user) => acknowledgeLaunch(mid, sid, user));
@@ -1628,7 +1629,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   useLayoutEffect(() => {
     if (!pending.length) return;
     const shown = echoed(pending, deliveryEchoes(), pendingSent, claimed.current, (p, user) => {
-      if (p.posting && user.client_msg_id !== p.id) copied.current.add(p.id);
+      if (p.posting && user.client_msg_id !== p.id) copied.current.set(p.id, isEcho({ ...pendingSent(p), inDoubt: true }, user));
       if (!user.id) return;
       if (p.recovery) {
         p.recovery.inputId = user.id;
@@ -3053,11 +3054,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
    *  (lib/outbox.ts keepFailed; as in the apps, #1122). The bubble says why (lib/outbox.ts failureText), so no toast
    *  repeats it; what needs you more gets more: the computer's draft (a dialog that can clear it), the main
    *  conversation's setup (a card above the composer with what to do). */
-  function failed(e: unknown, out: Outgoing, p: Pending, meta?: Pending["meta"], echoed = false) {
-    // Its words may be in the chat without having taken its bubble: the page had not caught up when it was sent (behind),
-    // or the chat was left and opened again (echoed, by the send feedback, which stops looking once the Agent works).
-    const inChat = copied.current.delete(p.id) || echoed || echoesNow.current().some((user) => isEcho({ ...pendingSent(p), idOnly: false }, user));
-    (inChat ? keepOutcome : keepFailed)(mid, sid, ownSent(out, p, meta), e);
+  function failed(e: unknown, out: Outgoing, p: Pending, meta?: Pending["meta"], heard = false) {
+    // Sent while the page had not caught up, its words count only now: by the same two rules, one send to a copy.
+    const taken = new Set([...claimed.current, ...outboxClaims(outboxKey(mid, sid))]);
+    const finds = (inDoubt: boolean) => Boolean(p.behind && echoed([p], echoesNow.current(), () => ({ ...pendingSent(p), idOnly: false, inDoubt }), taken,
+      (_, user) => { if (user.id) claimed.current.add(user.id); }).size);
+    // `heard`: the send feedback saw the words, for a view that was left and opened again. It keeps no such account.
+    const took = copied.current.get(p.id);
+    copied.current.delete(p.id);
+    const copy = took || finds(true) ? "own" : took === false || heard || finds(false) ? "like" : undefined;
+    if (copy) keepOutcome(mid, sid, ownSent(out, p, meta), e, copy);
+    else keepFailed(mid, sid, ownSent(out, p, meta), e);
     if (e instanceof ApiError && e.code === "input_draft") {
       setDraftRefusal({ id: p.id, draft: String(e.body.draft ?? ""), clearable: typeof e.body.clearable === "string" ? e.body.clearable : undefined });
     } else if (assistant && !(e instanceof ApiError && (e.code === "dialog_open" || e.body.delivered === "unknown" || isEdgeAuthError(e)))) {

@@ -146,6 +146,7 @@ beforeEach(() => {
   setToken("tok");
   receipt = noOperation;
   olderPages = firstPage = undefined;
+  olderLate = false;
   stopRechecks = outbox.startOutboxRechecks();
   host = document.createElement("div");
   document.body.append(host);
@@ -496,9 +497,15 @@ async function sendBeforeFirstPage(text?: string) {
   await send(text);
   await read();
 }
+/** The older message comes only with the read after the chat was opened again. */
+const hubHeldOlder = () => { olderLate = true; };
+let olderLate = false;
 /** Sends `text` right after the chat was opened again, on the copy of it the browser kept. */
 async function sendOnOpeningAgain(text?: string) {
-  await open();
+  if (olderLate) {
+    await open(chat.slice(0, 2));
+    hub.apply({ append: chat.slice(2) });
+  } else await open();
   await act(async () => root.unmount());
   const read = holdReads();
   hub.fromPage = () => {};
@@ -554,6 +561,67 @@ describe.each([
     await noAnswer();
     expect(host.querySelector("[data-outbox]")?.textContent).toContain("Nobody wrote this before");
     expect(buttons(alert())).toContain(t("chat-outboxbubbles.retry"));
+  });
+});
+
+describe("a message that only looks like the lost one does not end it when the receipt is unsure too", () => {
+  /** The bubble says it is not sure, with Check: neither gone nor a failure. */
+  const unsure = () => {
+    expect(own()).toHaveLength(1);
+    expect(alert()).toBeNull();
+    expect(buttons(host.querySelector("[data-outbox]"))).toContain(t("chat-outboxbubbles.check"));
+  };
+
+  it.each([
+    ["before the chat's first page was read here", sendBeforeFirstPage],
+    ["right after the chat was opened again", sendOnOpeningAgain],
+    ["while the link was down", async () => { await sendWhileAway(); await write(older); }],
+  ])("the same words from before the send, which was made %s", async (_, sent) => {
+    if (sent === sendOnOpeningAgain) hubHeldOlder();
+    await sent();
+    receipt = () => operation("unknown", sentId());
+    await noAnswer();
+    await settled(500);
+    expect(drawn(older.id)).not.toBeNull();
+    unsure();
+  });
+
+  it.each(["here, before the lines missed meanwhile were read", "on another page"])("the same words from before a send made %s", async (from) => {
+    await open(chat.slice(0, 2));
+    await act(async () => hub.drop());
+    await settle(5_000);
+    await act(async () => hub.open(hub.waiting.at(-1)!, false));
+    if (from === "on another page") {
+      hub.expectSend("send", WORDS);
+      await act(async () => { void outbox.sendToSession(MID, SID, { text: WORDS }); });
+      await settle();
+    } else await send();
+    await write(older);
+    expect(own()).toHaveLength(0); // it takes the bubble, as it did
+    receipt = () => operation("unknown", sentId());
+    await noAnswer();
+    await settled(500);
+    unsure();
+  });
+
+  it.each(["taken by the hub just before", "waiting in the outbox"])("the copy of an equal send, %s", async (first) => {
+    await open([line(10, "user", "Summarize the logs", 60), line(11, "assistant", "All checks are green.", 50)]);
+    await send();
+    receipt = () => operation("done", sentId(), { model_input: "unconfirmed" });
+    await answer(200);
+    if (first === "waiting in the outbox") await settled(61_000);
+    await act(async () => hub.drop());
+    await settle(5_000);
+    await send();
+    await act(async () => hub.open(hub.waiting.at(-1)!, false));
+    await works();
+    await write(copy(14)); // the first one's
+    expect(own()).toHaveLength(1);
+    receipt = () => operation("unknown", sentId());
+    await noAnswer();
+    await settled(500);
+    expect(own()).toHaveLength(1);
+    expect(kept()).toHaveLength(1);
   });
 });
 

@@ -81,9 +81,10 @@ export interface OutboxEntry {
   /** The messages with its words that the chat held when it was sent (lib/echo.ts knownCopies). None for one another page
    *  sent, or kept by an earlier version. */
   known?: Known[];
-  /** The chat shows its words already, by a copy the hub did not tie, and only then did its answer tell nothing: any
-   *  receipt but a failed or a missing one lets it go, and until it is read there is nothing to show (asksQuietly). */
-  copied?: true;
+  /** Its answer told nothing, and the chat shows its words by a copy the hub did not tie. A receipt that says delivered
+   *  lets it go. "own": no other send's copy, nor one from before it, so a receipt as unsure lets it go too, and until it
+   *  is read there is nothing to show (asksQuietly). "like": it may be another message, so an unsure receipt leaves Check. */
+  copied?: "own" | "like";
   /** Why the computer sent the owner's message through a Claude session's message inbox (relay_reason): an uncertain
    *  one whose session runs an older Persona plugin says what fixes it. */
   relay?: string;
@@ -129,7 +130,7 @@ export const outboxSent = (e: Described & Partial<OutboxEntry>): Sent => ({
 });
 
 /** The transcript has this message: one of its latest user messages, or an item the hub tied to it, is its copy (lib/echo.ts). */
-export function arrived(e: Described, users: Seen[]): boolean {
+export function arrived(e: Described & Partial<OutboxEntry>, users: Seen[]): boolean {
   return users.some((u) => isEcho(outboxSent(e), u));
 }
 
@@ -343,10 +344,17 @@ function update(key: string, id: string, patch: Partial<OutboxEntry>) {
 
 const claimedBy = new Map<string, Set<string>>();
 
+/** Sends still on their way whose bubble went to a line written before them: it may be another message (`copied`). */
+const lookalikes = new Set<string>();
+
+/** The transcript lines that answered a message of the chat's outbox. */
+export const outboxClaims = (key: string): ReadonlySet<string> => claimedBy.get(key) ?? new Set();
+
 /** A fresh page for the tests: which transcript lines answered a sent message is kept for as long as the page runs
  *  (one answers no later message with the same words), so cases with the same chat and line ids start without it. */
 export function resetOutboxClaimsForTests() {
   claimedBy.clear();
+  lookalikes.clear();
 }
 
 /** Drops what the transcript now has and degrades un-echoed accepted sends past SENT_GRACE_MS into unconfirmed bubbles. */
@@ -356,12 +364,16 @@ export function settleOutbox(mid: string, sid: string, users: Seen[]) {
   if (!before.length) return;
   const claimed = claimedBy.get(key) ?? new Set<string>();
   claimedBy.set(key, claimed);
+  const free = users.filter((u) => !u.id || !claimed.has(u.id));
   const after = settle(before, users, Date.now(), claimed, (e) => isDeliveredWhileWorking(mid, sid, e.id));
   const changed = after.length !== before.length || after.some((e, i) => e !== before[i]);
   if (changed) {
     const gone = before.filter((e) => !after.some((x) => x.id === e.id) && arrived(e, users));
     const byWords = (e: OutboxEntry) => !users.some((u) => u.client_msg_id === e.id);
-    for (const e of gone) settleMessageEcho(mid, sid, e.id, false, byWords(e));
+    for (const e of gone) {
+      settleMessageEcho(mid, sid, e.id, false, byWords(e));
+      if (e.state === "sending" && !arrived({ ...e, inDoubt: true }, free)) lookalikes.add(e.id);
+    }
     write(key, after);
   }
   for (const e of after) if (e.delivered && e.takenAt) {
@@ -474,20 +486,21 @@ export function keepFailed(mid: string, sid: string, sent: OwnSent, err: unknown
 
 /** Its words are in the chat and its receipt is being asked: a bubble beside them would say the message twice. It shows
  *  when the message turns out not sent, or when the hub cannot be asked (Check). */
-export const asksQuietly = (e: OutboxEntry): boolean => Boolean(e.copied && e.inDoubt && !e.checkFailed && !e.cancelled);
+export const asksQuietly = (e: OutboxEntry): boolean => Boolean(e.copied === "own" && e.inDoubt && !e.checkFailed && !e.cancelled);
 
 /** A send that failed after a copy with only the same words came: that copy may be another message. An answer that says it
  *  did not go in brings the failure and Retry (keepFailed). One that tells nothing (a dropped link, a timeout, the
  *  server's own error) has the hub's receipt asked, as for a send a reload cut off: none brings the failure and Retry, and
- *  with any other the copy counts and it goes. False when it failed, so that nobody offers to send it again meanwhile. */
-export function keepOutcome(mid: string, sid: string, sent: OwnSent, err: unknown): boolean {
+ *  what else it says counts by how sure the copy is (`copied`). False when it failed, so that nobody offers to send it
+ *  again meanwhile. */
+export function keepOutcome(mid: string, sid: string, sent: OwnSent, err: unknown, copied: OutboxEntry["copied"]): boolean {
   if (isEdgeAuthError(err) || err instanceof ApiError && !unknownMessageDelivery(err) && err.code !== "op_id_reused" && (err.body.delivered === "none" || err.status < 500)) {
     keepFailed(mid, sid, sent, err);
     return false;
   }
   const key = outboxKey(mid, sid);
   const [entry] = restoredEntries([{ ...sent, state: undefined, lostImages: false }], Date.now());
-  write(key, [...list(key).filter((e) => e.id !== sent.id), { ...entry, copied: true }]);
+  write(key, [...list(key).filter((e) => e.id !== sent.id), { ...entry, copied }]);
   return true;
 }
 
@@ -892,7 +905,7 @@ async function deliver(mid: string, sid: string, e: OutboxEntry, clearDraft?: st
     if (flight.current() && flight.tied()) return true;
     if (flight.current() && flight.echoed() && !(isEdgeAuthError(err) && outboxEntry(mid, sid, e.id))) {
       flight.finish("failed");
-      return keepOutcome(mid, sid, e, err);
+      return keepOutcome(mid, sid, e, err, lookalikes.delete(e.id) || outboxEntry(mid, sid, e.id) ? "like" : "own");
     }
     if (isEdgeAuthError(err)) {
       if (flight.current()) flight.finish("failed");
@@ -918,6 +931,7 @@ async function deliver(mid: string, sid: string, e: OutboxEntry, clearDraft?: st
     update(key, e.id, failedWith(err));
     return false;
   } finally {
+    lookalikes.delete(e.id);
     flight.finish();
   }
 }
@@ -1009,7 +1023,7 @@ function readDelivery(mid: string, sid: string, id: string, refreshTranscript: b
     if (!current()) return "stale";
     if (refreshTranscript) refreshOutboxTranscript(key);
     if (!current()) return "stale";
-    if (verdict && (verdict.gone || entry.copied && (verdict.result === "unknown" || verdict.patch?.delivered && !verdict.patch.cancelled))) {
+    if (verdict && (verdict.gone || entry.copied && (entry.copied === "own" && verdict.result === "unknown" || verdict.patch?.delivered && !verdict.patch.cancelled))) {
       settleMessageEcho(mid, sid, id);
       write(key, list(key).filter((e) => e.id !== id));
       return "applied";
