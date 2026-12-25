@@ -1,12 +1,15 @@
 package memoryapp_test
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestSceneDynamicWithRecallMergesAndDedupsWithinBudget(t *testing.T) {
@@ -52,4 +55,68 @@ func TestFormatStyleHitsDeterministicOrderAndCap(t *testing.T) {
 	if !strings.Contains(lines[0], "Ops Room") || !strings.Contains(lines[1], "Alex") {
 		t.Fatalf("unexpected hit ordering: %+v", lines)
 	}
+}
+
+type stubRecallCaller struct {
+	calls []wire.MemoryRecallParams
+}
+
+func (s *stubRecallCaller) MemoryRecall(_ context.Context, _ string, p wire.MemoryRecallParams) (wire.MemoryRecallResult, error) {
+	s.calls = append(s.calls, p)
+	return wire.MemoryRecallResult{Items: []wire.MemoryRecallItem{}}, nil
+}
+
+func TestApplyTurnProvenanceSkipsSupervisionScheduledAndAutomatedTurns(t *testing.T) {
+	ownerPrivate := memrecall.NewSpaceOwnership("", "").WithOwnerPersonal(true).WithSpaceKnown(true).WithRole("main")
+
+	skipped := []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "supervision relay",
+			query: prompts.RelayMessageText("Review the pending task check", &proto.MessageSource{Kind: proto.SourceSupervision}, "relay-sup-1"),
+		},
+		{
+			name:  "scheduled patrol",
+			query: prompts.MessageSourceText("Run the morning check", &proto.MessageSource{Kind: proto.SourcePatrol, Title: "Morning"}),
+		},
+		{
+			name:  "scheduled followup",
+			query: prompts.MessageSourceText("Check the reminder", &proto.MessageSource{Kind: proto.SourceFollowup, Title: "Reminder"}),
+		},
+		{
+			name:  "external scheduled task",
+			query: prompts.MessageSourceText("Heartbeat tick", &proto.MessageSource{Kind: proto.SourceScheduledTask}),
+		},
+		{
+			name:  "automated inbox notification",
+			query: "<persona-untrusted-inbox-event>\nnew message\n</persona-untrusted-inbox-event>",
+		},
+	}
+	for _, tc := range skipped {
+		t.Run(tc.name, func(t *testing.T) {
+			own, q := memoryapp.ApplyTurnProvenance(ownerPrivate, tc.query)
+			if q != "" {
+				t.Fatalf("expected stripped query for %s, got %q", tc.name, q)
+			}
+			caller := &stubRecallCaller{}
+			in := memrecall.NewUnifiedRecallInput(true, "sess-main", q, own)
+			out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+			if out.Called() || len(caller.calls) != 0 {
+				t.Fatalf("%s must make zero memory.recall calls: out=%+v calls=%d", tc.name, out, len(caller.calls))
+			}
+		})
+	}
+
+	t.Run("owner protected message still unwraps and triggers recall", func(t *testing.T) {
+		protected := prompts.ProtectUserMessage("<persona-untrusted-inbox-event>quoted example</persona-untrusted-inbox-event>")
+		own, q := memoryapp.ApplyTurnProvenance(ownerPrivate, protected)
+		caller := &stubRecallCaller{}
+		in := memrecall.NewUnifiedRecallInput(true, "sess-main-user", q, own)
+		out := memrecall.ExecuteUnifiedRecall(t.Context(), caller, memrecall.NewTurnRecallLedger(8), memrecall.NewTurnDedup(), in, nil, nil)
+		if !out.Called() || len(caller.calls) != 1 || caller.calls[0].Query != "<persona-untrusted-inbox-event>quoted example</persona-untrusted-inbox-event>" {
+			t.Fatalf("owner protected turn failed: out=%+v calls=%+v", out, caller.calls)
+		}
+	})
 }

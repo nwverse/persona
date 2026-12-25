@@ -95,7 +95,6 @@ const maxUnifiedSessionIDs = 64
 
 type unifiedSessionState struct {
 	opened        bool
-	lastTaskType  wire.MemoryRecallTaskType
 	injectedOrder []wire.MemoryRecallItemID
 	injectedSet   map[wire.MemoryRecallItemID]bool
 	toolErrOrder  []wire.MemoryRecallItemID
@@ -103,29 +102,26 @@ type unifiedSessionState struct {
 }
 
 // PlanUnifiedRecall selects the unified recall trigger (turn_open on the first
-// substantive turn of session, phase_shift when the inferred task type changes)
-// and returns a bounded snapshot of previously injected item IDs.
-func (l *TurnRecallLedger) PlanUnifiedRecall(session string, taskType wire.MemoryRecallTaskType) (wire.MemoryRecallTrigger, []wire.MemoryRecallItemID, bool) {
+// substantive user turn of session, phase_shift on every subsequent substantive
+// user turn) and returns a bounded snapshot of previously injected item IDs.
+func (l *TurnRecallLedger) PlanUnifiedRecall(session string) (wire.MemoryRecallTrigger, []wire.MemoryRecallItemID) {
 	session = strings.TrimSpace(session)
 	if l == nil || session == "" {
-		return wire.MemoryRecallTriggerTurnOpen, nil, true
+		return wire.MemoryRecallTriggerTurnOpen, nil
 	}
 	slot := l.getOrCreateSlot(session)
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 	exclude := slices.Clone(slot.unified.injectedOrder)
 	if !slot.unified.opened {
-		return wire.MemoryRecallTriggerTurnOpen, exclude, true
+		return wire.MemoryRecallTriggerTurnOpen, exclude
 	}
-	if taskType != "" && taskType != slot.unified.lastTaskType {
-		return wire.MemoryRecallTriggerPhaseShift, exclude, true
-	}
-	return "", exclude, false
+	return wire.MemoryRecallTriggerPhaseShift, exclude
 }
 
-// CommitUnifiedRecall records the last task type and injected item IDs for
-// session inside a bounded FIFO ring (at most 64 IDs).
-func (l *TurnRecallLedger) CommitUnifiedRecall(session string, taskType wire.MemoryRecallTaskType, ids []wire.MemoryRecallItemID) {
+// CommitUnifiedRecall marks session as opened and records injected item IDs
+// inside a bounded FIFO ring (at most 64 IDs).
+func (l *TurnRecallLedger) CommitUnifiedRecall(session string, ids []wire.MemoryRecallItemID) {
 	session = strings.TrimSpace(session)
 	if l == nil || session == "" {
 		return
@@ -134,9 +130,6 @@ func (l *TurnRecallLedger) CommitUnifiedRecall(session string, taskType wire.Mem
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 	slot.unified.opened = true
-	if taskType != "" {
-		slot.unified.lastTaskType = taskType
-	}
 	if len(ids) == 0 {
 		return
 	}

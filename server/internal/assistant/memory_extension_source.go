@@ -223,12 +223,14 @@ func (s *Service) recallOwnership(ctx context.Context, machine, session string, 
 		WithSpaceKnown(f.SpaceKnown).
 		WithRole(f.MemoryRole).
 		WithVisitor(s.visitor(ctx, machine, session) != "").
-		WithBackground(s.isBackgroundSession(ctx, session)).
+		WithBackground(s.isBackgroundSession(ctx, session) || s.isInboxSession(ctx, session)).
+		WithScheduled(s.runsScheduledTask(ctx, session) || s.schedule().CleanRoundSession(session)).
 		WithOutward(isOutwardReader(ctx) || s.outwardReader(ctx, machine, session))
 }
 
 func (s *Service) unifiedRecallForTurn(ctx context.Context, machine, session, query string, f assembleFor, dedup *memrecall.TurnDedup) []string {
-	in := memrecall.NewUnifiedRecallInput(memrecall.MemoryRecallEnabled(os.Getenv), wire.MemoryBriefSessionID(session), query, s.recallOwnership(ctx, machine, session, f)).
+	own, turnQuery := memoryapp.ApplyTurnProvenance(s.recallOwnership(ctx, machine, session, f), query)
+	in := memrecall.NewUnifiedRecallInput(memrecall.MemoryRecallEnabled(os.Getenv), wire.MemoryBriefSessionID(session), turnQuery, own).
 		WithProjects(f.Scene.Projects())
 	out := memrecall.ExecuteUnifiedRecall(ctx, s.memoryRecallCaller(), &s.live.turnRecall, dedup, in, func(err error) bool {
 		return errors.Is(err, extmgr.ErrMemoryMethodUndeclared) || errors.Is(err, extmgr.ErrMemoryMethodUnknown)
