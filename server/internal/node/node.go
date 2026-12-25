@@ -4605,6 +4605,10 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 			}
 			return nodekit.CodexUnavailableSessionInfo(id, src.thread, model, effort, n.effectiveStopCause(id)), nil
 		}
+		if st, ok := n.reopenableSegment(ctx, id); ok {
+			mode, effort := n.modesOf(id)
+			return nodekit.SessionInfoMap(id, "", st.Cwd, st.Model, st.Launcher, "", "", mode, effort, 0, 0, 0, 0, st.StartedAt, st.StartedAt, n.effectiveStopCause(id), st.TaskID, st.WorkspaceID, st.WorkspaceLabel), nil
+		}
 		return nil, n.readErr(id, err)
 	}
 	n.refresh(id, f)

@@ -53,6 +53,18 @@ func TestPreparedClearClaudeFirstInputAfterNodeRestart(t *testing.T) {
 	t.Cleanup(n.stopAllAssistants)
 	state, _ := f.n.state.get(id)
 	n.state.merge(map[string]sessionState{id: state})
+	n.rememberSessionProbeList(nil, false) // no process, so no list has it
+	if raw, err := nodeCall(t, n, "sessions.exists", map[string]any{"session_id": id}); err != nil || !strings.Contains(string(raw), `"exists":true`) {
+		t.Fatalf("an empty Claude segment with no process must exist: %s, %v", raw, err)
+	}
+	if raw, err := nodeCall(t, n, "session.info", map[string]any{"session_id": id}); err != nil || !strings.Contains(string(raw), `"model":"sonnet"`) {
+		t.Fatalf("an empty Claude segment's info: %s, %v", raw, err)
+	}
+	n.state.update(id, func(st *sessionState) bool { st.SegmentRetired = true; return true })
+	if raw, err := nodeCall(t, n, "sessions.exists", map[string]any{"session_id": id}); err != nil || !strings.Contains(string(raw), `"exists":false`) {
+		t.Fatalf("a retired empty segment must not exist: %s, %v", raw, err)
+	}
+	n.state.update(id, func(st *sessionState) bool { st.SegmentRetired = false; return true })
 	raw, err := sendPreparedClear(t, n, id, true)
 	if err != nil || !strings.Contains(string(raw), id) {
 		t.Fatalf("first Claude input after restart: %s, %v", raw, err)

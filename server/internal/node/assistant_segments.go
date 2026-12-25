@@ -250,6 +250,26 @@ func (n *Node) assistantSegment(ctx context.Context, method string, raw json.Raw
 	return map[string]any{"session_id": reply.SessionID, "prepared": true}, nil
 }
 
+// emptySegmentAgent is the agent of a prepared local segment that has had no message ("" for any other conversation).
+func (n *Node) emptySegmentAgent(ctx context.Context, id string, st sessionState) string {
+	if st.SegmentOperation == "" || !st.AwaitingFirstMessage || !validID(id) || st.RuntimeAssistant || n.assistantRuntime(st.Launcher) != nil {
+		return ""
+	}
+	agent, _ := n.assistantAgent(ctx, st.Launcher)
+	return agent
+}
+
+// reopenableSegment reports whether id is a prepared Claude segment that still waits for its first message. It has no
+// transcript, and is in no list once its process ends, but it is not gone: the first message opens its reserved ID
+// again with --session-id. Calling it missing undid the switch and gave that message to the engine switched from.
+func (n *Node) reopenableSegment(ctx context.Context, id string) (sessionState, bool) {
+	if n.state == nil {
+		return sessionState{}, false
+	}
+	st, ok := n.state.get(id)
+	return st, ok && !st.SegmentRetired && n.emptySegmentAgent(ctx, id, st) == "claude"
+}
+
 func missingSegmentGeneration(ctx context.Context) error {
 	return refusal("missing_generation", i18n.T(i18n.From(ctx), "assistant-conversation_segments.missing_generation"), nil)
 }
