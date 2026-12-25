@@ -480,29 +480,19 @@ const (
 // CodeCannotSend: there is nowhere to send to yet (WeChat before the owner's first message).
 const CodeCannotSend = "cannot_send"
 
-// ModelOverride carries an optional per-message execution override (launcher, runtime, model, reasoning effort,
-// execution channel) for a channel message.
-type ModelOverride struct {
-	Launcher string `json:"launcher,omitempty"`
-	Runtime  string `json:"runtime,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Effort   string `json:"effort,omitempty"`
-	Channel  string `json:"channel,omitempty"`
-}
-
-// Normalized returns a trimmed copy of o, or nil when every field is empty.
-func (o *ModelOverride) Normalized() *ModelOverride {
+// NormalizedModelOverride is a trimmed copy of o, or nil when o names nothing.
+func NormalizedModelOverride(o *wire.ChannelModelOverride) *wire.ChannelModelOverride {
 	if o == nil {
 		return nil
 	}
-	n := ModelOverride{
+	n := wire.ChannelModelOverride{
 		Launcher: strings.TrimSpace(o.Launcher),
 		Runtime:  strings.TrimSpace(o.Runtime),
 		Model:    strings.TrimSpace(o.Model),
 		Effort:   strings.TrimSpace(o.Effort),
 		Channel:  strings.TrimSpace(o.Channel),
 	}
-	if n.Launcher == "" && n.Runtime == "" && n.Model == "" && n.Effort == "" && n.Channel == "" {
+	if n == (wire.ChannelModelOverride{}) {
 		return nil
 	}
 	return &n
@@ -531,7 +521,7 @@ type Message struct {
 	DefaultTags    []string                   `json:"default_tags,omitempty"`
 	Tier           string                     `json:"tier,omitempty"`
 	Purpose        string                     `json:"purpose,omitempty"`
-	ModelOverride  *ModelOverride             `json:"model_override,omitempty"`
+	ModelOverride  *wire.ChannelModelOverride `json:"model_override,omitempty"`
 	TargetOverride *Target                    `json:"target_override,omitempty"`
 	Unsupported    []string                   `json:"unsupported,omitempty"`
 

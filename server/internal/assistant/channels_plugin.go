@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"maps"
 	"strings"
 	"time"
 )
@@ -248,23 +249,7 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 	if len(spec.Images()) > 0 {
 		p["images"] = spec.Images()
 	}
-	if ov := spec.ModelOverride(); ov != nil {
-		if ov.Launcher != "" {
-			p["launcher"] = ov.Launcher
-		}
-		if ov.Runtime != "" {
-			p["runtime"] = ov.Runtime
-		}
-		if ov.Model != "" {
-			p["model"] = ov.Model
-		}
-		if ov.Effort != "" {
-			p["effort"] = ov.Effort
-		}
-		if ov.Channel != "" {
-			p["channel"] = ov.Channel
-		}
-	}
+	maps.Copy(p, spec.ModelParams())
 	params, err := s.SendParams(ctx, SendParams{MachineID: run.MachineID, SessionID: run.SessionID, Params: p, ChannelOwner: m.Owner == nil || *m.Owner})
 	if err != nil {
 		return nil, err

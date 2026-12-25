@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -117,11 +118,11 @@ func TestDeclarativeMentionMetadataValidate(t *testing.T) {
 	if !legacy.IsOwnerReply() || legacy.EffectiveDefaultPurpose() != "lark.agent" {
 		t.Fatalf("legacy larkx compatibility broken: ownerReply=%v purpose=%q", legacy.IsOwnerReply(), legacy.EffectiveDefaultPurpose())
 	}
-	if got := (&ModelOverride{Launcher: " claude ", Model: " opus ", Effort: " high "}).Normalized(); got == nil || got.Launcher != "claude" || got.Model != "opus" || got.Effort != "high" {
-		t.Fatalf("ModelOverride.Normalized() = %#v", got)
+	if got := NormalizedModelOverride(&wire.ChannelModelOverride{Launcher: " claude ", Model: " opus ", Effort: " high "}); got == nil || got.Launcher != "claude" || got.Model != "opus" || got.Effort != "high" {
+		t.Fatalf("NormalizedModelOverride = %#v", got)
 	}
-	if got := (&ModelOverride{Model: "   "}).Normalized(); got != nil {
-		t.Fatalf("empty ModelOverride.Normalized() = %#v, want nil", got)
+	if got := NormalizedModelOverride(&wire.ChannelModelOverride{Model: "   "}); got != nil {
+		t.Fatalf("empty NormalizedModelOverride = %#v, want nil", got)
 	}
 }
 
