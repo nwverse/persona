@@ -196,6 +196,9 @@ func (h *Manager) stopExtensions() {
 	}
 	wg.Wait()
 	h.extTokens.flush()
+	if ps.root != "" && !hasUnconfirmedUpgrade(ps.dir, h.build) && !hasHubRollbackMarker(ps.dir) {
+		extension.MigrateReusedToolsInDir(ps.root)
+	}
 }
 
 // Started is closed once Run has started everything.
