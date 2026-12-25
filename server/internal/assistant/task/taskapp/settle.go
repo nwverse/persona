@@ -219,6 +219,33 @@ func IsLateNativeAbortAfterTurnEnd(items []proto.Item) bool {
 	return false
 }
 
+const nativeArchivePendingState = "pending"
+
+// archivedUnknownHasWork reports work or interactive state that an archived unknown row must not hide.
+func archivedUnknownHasWork(c proto.Session) bool {
+	if todoruntime.SessionActive(c) || logicalrow.HasPendingInput(&c) || c.ExternalTurn() {
+		return true
+	}
+	if c.Work != nil && (c.Work.Running > 0 || c.Work.NeedsYou > 0 || !c.Work.ResetsAt.IsZero()) {
+		return true
+	}
+	if c.Children().NeedsYou > 0 || c.TurnErrorResetsAt != nil && !c.TurnErrorResetsAt.IsZero() {
+		return true
+	}
+	if c.NativeArchive != nil && c.NativeArchive.State == nativeArchivePendingState {
+		return true
+	}
+	for _, w := range c.Workflows {
+		if w.Running || w.Status == proto.WorkflowRunning {
+			return true
+		}
+	}
+	caps := c.Capabilities
+	return caps != nil && (caps.Attach || caps.PluginInput || caps.A2AWakeOnSend ||
+		caps.Takeover != nil && caps.Takeover.Running ||
+		caps.ClaudeTakeover != nil && caps.ClaudeTakeover.Running)
+}
+
 // ProvenStoppedRow reports whether c carries positive node/runtime evidence that the session is
 // stopped, history-only, or archived and not running, waiting, or stopped for a recoverable cause.
 // An archived row may report unknown after its terminal is gone; the archive mark supplies the missing
@@ -228,9 +255,8 @@ func IsLateNativeAbortAfterTurnEnd(items []proto.Item) bool {
 // rows return false. Callers still verify that its last transcript turn closed cleanly.
 func ProvenStoppedRow(c proto.Session) bool {
 	archivedUnknown := c.Archived && c.Status == proto.StatusUnknown
-	archivedWork := archivedUnknown && (todoruntime.SessionActive(c) || logicalrow.HasPendingInput(&c) ||
-		c.Work != nil && c.Work.Running > 0)
-	if (c.Status != proto.StatusOffline && !archivedUnknown) || archivedWork ||
+	if (c.Status != proto.StatusOffline && !archivedUnknown) ||
+		archivedUnknown && archivedUnknownHasWork(c) ||
 		SessionSettleVeto(c, time.Time{}) || SessionPendingWorkVeto(c) ||
 		c.TurnErrorResumes || (c.Capabilities != nil && RecoverableStopCause(c.Capabilities.StopCause)) ||
 		c.AwaitsReply || c.Loop != nil || c.PaneID != "" ||
@@ -632,12 +658,8 @@ func AllStoppedBackground(c proto.Session, now time.Time) (latest time.Time, wai
 
 // AgentSettled checks the turn and any remaining background work. Only a
 // verified wait can waive the background check independently of a report.
-// An archived unknown row with no active or recoverable-work evidence is settled
-// too: its missing runtime status must not hold the task forever.
 func AgentSettled(c proto.Session, reportedDone bool, reportAt time.Time, waiting bool) bool {
-	archivedUnknown := c.Archived && c.Status == proto.StatusUnknown && ProvenStoppedRow(c)
-	if SessionSettleVeto(c, time.Now()) || SessionPendingWorkVeto(c) ||
-		c.Status != proto.StatusDone && c.Status != proto.StatusIdle && !archivedUnknown {
+	if SessionSettleVeto(c, time.Now()) || SessionPendingWorkVeto(c) || c.Status != proto.StatusDone && c.Status != proto.StatusIdle {
 		return false
 	}
 	if (c.State == proto.StateWorking || todoruntime.BackgroundRunning(c)) &&
@@ -692,7 +714,8 @@ func SupersededAgents(
 			continue
 		}
 		c, ok := listed[[2]string{machine, session}]
-		if ok && c.Status != proto.StatusOffline && c.State != proto.StateOffline && !StaleUnknownSession(c) {
+		stoppedUnknown := c.Status == proto.StatusUnknown && ProvenStoppedRow(c)
+		if ok && c.Status != proto.StatusOffline && c.State != proto.StateOffline && !StaleUnknownSession(c) && !stoppedUnknown {
 			latest = linkedAt
 		}
 	}
@@ -704,8 +727,8 @@ func SupersededAgents(
 		}
 		key := [2]string{machine, session}
 		c, ok := listed[key]
-		if !ok || c.Status == proto.StatusOffline || c.State == proto.StateOffline ||
-			c.Archived && ProvenStoppedRow(c) ||
+		archivedStopped := c.Archived && ProvenStoppedRow(c) && !c.UpdatedAt.After(latest)
+		if !ok || c.Status == proto.StatusOffline || c.State == proto.StateOffline || archivedStopped ||
 			StaleUnknownSession(c) && !c.UpdatedAt.After(latest) {
 			if gone == nil {
 				gone = map[[2]string]bool{}

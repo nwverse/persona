@@ -85,6 +85,78 @@ func TestProvenStoppedRow(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "archived unknown session with terminal attach",
+			row: proto.Session{
+				SessionID: "arch8", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{Attach: true},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with plugin input",
+			row: proto.Session{
+				SessionID: "arch9", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{PluginInput: true},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with A2A wake",
+			row: proto.Session{
+				SessionID: "arch10", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{A2AWakeOnSend: true},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a running takeover",
+			row: proto.Session{
+				SessionID: "arch11", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Capabilities: &proto.SessionCapabilities{Takeover: &proto.CodexTakeover{Running: true}},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with needs-you child work",
+			row: proto.Session{
+				SessionID: "arch12", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Work: &proto.WorkState{NeedsYou: 1},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a running workflow status",
+			row: proto.Session{
+				SessionID: "arch13", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Workflows: []proto.Workflow{{Status: proto.WorkflowRunning}},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a pending native archive",
+			row: proto.Session{
+				SessionID: "arch14", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, NativeArchive: &proto.NativeArchive{State: "pending"},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a usage-limit reset time",
+			row: proto.Session{
+				SessionID: "arch15", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, Work: &proto.WorkState{ResetsAt: now},
+			},
+			want: false,
+		},
+		{
+			name: "archived unknown session with a turn-error reset time",
+			row: proto.Session{
+				SessionID: "arch16", Status: proto.StatusUnknown, State: proto.StateUnknown,
+				Archived: true, TurnErrorResetsAt: &now,
+			},
+			want: false,
+		},
+		{
 			name: "node stopped terminal agent",
 			row: proto.Session{
 				SessionID: "stop1", Status: proto.StatusOffline, State: proto.StateOffline,
@@ -207,6 +279,11 @@ func TestProvenStoppedRow(t *testing.T) {
 				t.Fatalf("ProvenStoppedRow() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+	external := proto.Session{SessionID: "arch-external", Status: proto.StatusUnknown, Archived: true}
+	external.SetExternalTurn(true)
+	if ProvenStoppedRow(external) {
+		t.Fatal("an external active turn must keep an archived unknown row unproven")
 	}
 }
 

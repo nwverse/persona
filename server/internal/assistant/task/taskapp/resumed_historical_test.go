@@ -35,9 +35,19 @@ func TestStaleHistoricalPeerReleasedForResumedRecovery(t *testing.T) {
 			wantGone: true,
 		},
 		{
-			name:     "archived unknown old row released after a later archive update",
-			oldRow:   proto.Session{MachineID: "box", SessionID: "old-hist", Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: now},
+			name:     "archived unknown old row released",
+			oldRow:   proto.Session{MachineID: "box", SessionID: "old-hist", Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: oldAt},
 			wantGone: true,
+		},
+		{
+			name:     "archived unknown post-successor update stays even with an archive mark",
+			oldRow:   proto.Session{MachineID: "box", SessionID: "old-hist", Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: now, ArchiveChangedAt: &now},
+			wantGone: false,
+		},
+		{
+			name:     "archived unknown post-successor update without an archive mark stays",
+			oldRow:   proto.Session{MachineID: "box", SessionID: "old-hist", Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: now},
+			wantGone: false,
 		},
 		{
 			name:     "recent unarchived unknown old row stays",
@@ -81,6 +91,20 @@ func TestStaleHistoricalPeerReleasedForResumedRecovery(t *testing.T) {
 	}
 }
 
+func TestArchivedUnknownCannotElectItselfSupersessionLatest(t *testing.T) {
+	t0 := time.Now().UTC().Add(-time.Hour)
+	rows := []proto.Session{
+		{MachineID: "box", SessionID: "first", Status: proto.StatusOffline, State: proto.StateOffline, UpdatedAt: t0},
+		{MachineID: "box", SessionID: "archived", Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, Host: "runtime-host", UpdatedAt: t0.Add(time.Minute)},
+	}
+	gone := SupersededAgents(2, func(i int) (string, string, bool, time.Time) {
+		return "box", rows[i].SessionID, true, t0.Add(time.Duration(i) * time.Minute)
+	}, rows)
+	if len(gone) != 0 {
+		t.Fatalf("an archived unknown row became the live successor: %v", gone)
+	}
+}
+
 func TestArchivedHistoricalPeerDoesNotHoldSettlement(t *testing.T) {
 	now := time.Now().UTC()
 	oldAt := now.Add(-2 * time.Hour)
@@ -94,9 +118,17 @@ func TestArchivedHistoricalPeerDoesNotHoldSettlement(t *testing.T) {
 			name: "archived unknown previous session",
 			oldRow: proto.Session{
 				MachineID: "box", SessionID: "old-hist", Title: "Previous worker",
-				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: now,
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: oldAt,
 			},
 			wantSettled: true,
+		},
+		{
+			name: "archived unknown previous session with post-successor update",
+			oldRow: proto.Session{
+				MachineID: "box", SessionID: "old-hist", Title: "Previous worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: now,
+			},
+			wantSettled: false,
 		},
 		{
 			name: "unarchived unknown previous session",
@@ -170,26 +202,62 @@ func TestArchivedHistoricalPeerDoesNotHoldSettlement(t *testing.T) {
 	}
 }
 
-func TestSingleUnarchivedUnknownRemainsASettleHolder(t *testing.T) {
-	row := proto.Session{
-		MachineID: "box", SessionID: "only", Title: "Only worker",
-		Status: proto.StatusUnknown, State: proto.StateUnknown,
+func TestLatestArchivedUnknownRemainsASettleHolder(t *testing.T) {
+	now := time.Now().UTC()
+	rows := []proto.Session{
+		{MachineID: "box", SessionID: "earlier", Title: "Earlier worker", Status: proto.StatusDone, State: proto.StateIdle, UpdatedAt: now.Add(-time.Hour)},
+		{MachineID: "box", SessionID: "latest", Title: "Latest worker", Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: true, UpdatedAt: now},
 	}
-	gone := SupersededAgents(1, func(int) (string, string, bool, time.Time) {
-		return "box", "only", true, time.Now().UTC()
-	}, []proto.Session{row})
-	if len(gone) != 0 {
-		t.Fatalf("a lone unknown row must not be superseded: %v", gone)
+	gone := SupersededAgents(2, func(i int) (string, string, bool, time.Time) {
+		return "box", rows[i].SessionID, true, now.Add(time.Duration(i) * time.Minute)
+	}, rows)
+	if gone[[2]string{"box", "latest"}] {
+		t.Fatalf("the latest archived unknown link must not be superseded: %v", gone)
 	}
-	if AgentSettled(row, false, time.Time{}, false) {
-		t.Fatal("a lone unarchived unknown row must not settle")
+	settledIn := func(_ []proto.Session, c proto.Session) bool {
+		return AgentSettled(c, true, now, false)
 	}
-	holders := FormatTaskSettleHolders(1, func(int) (string, string, string) {
-		return "box", "only", row.Title
-	}, []proto.Session{row}, nil, nil, func(_ []proto.Session, c proto.Session) bool {
-		return AgentSettled(c, false, time.Time{}, false)
-	})
-	if !strings.Contains(holders, "Only worker") || !strings.Contains(holders, "(unknown)") {
-		t.Fatalf("unknown row must remain visible as the settle holder, got %q", holders)
+	if TaskAgentsSettledCurrent(2, func(i int) (string, string, bool) {
+		return "box", rows[i].SessionID, true
+	}, rows, gone, settledIn) {
+		t.Fatal("a latest archived unknown row must keep the task unsettled")
+	}
+	holders := FormatTaskSettleHolders(2, func(i int) (string, string, string) {
+		return "box", rows[i].SessionID, rows[i].Title
+	}, rows, nil, nil, settledIn)
+	if !strings.Contains(holders, "Latest worker") {
+		t.Fatalf("latest archived unknown row is not named as a holder: %q", holders)
+	}
+}
+
+func TestSingleUnknownRemainsASettleHolder(t *testing.T) {
+	for _, archived := range []bool{false, true} {
+		name := "unarchived"
+		if archived {
+			name = "archived"
+		}
+		t.Run(name, func(t *testing.T) {
+			row := proto.Session{
+				MachineID: "box", SessionID: "only", Title: "Only worker",
+				Status: proto.StatusUnknown, State: proto.StateUnknown, Archived: archived,
+			}
+			gone := SupersededAgents(1, func(int) (string, string, bool, time.Time) {
+				return "box", "only", true, time.Now().UTC()
+			}, []proto.Session{row})
+			if len(gone) != 0 {
+				t.Fatalf("a lone unknown row must not be superseded: %v", gone)
+			}
+			if AgentSettled(row, false, time.Time{}, false) {
+				t.Fatal("a lone unknown row must not settle without proof")
+			}
+			holders := FormatTaskSettleHolders(1, func(int) (string, string, string) {
+				return "box", "only", row.Title
+			}, []proto.Session{row}, nil, nil, func(_ []proto.Session, c proto.Session) bool {
+				return AgentSettled(c, false, time.Time{}, false)
+			})
+			if !strings.Contains(holders, "Only worker") || !strings.Contains(holders, "(unknown)") {
+				t.Fatalf("unknown row must remain visible as the settle holder, got %q", holders)
+			}
+		})
 	}
 }
