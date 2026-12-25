@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -221,9 +220,7 @@ func TestDailyFailureBackoffAndNonStarvation078(t *testing.T) {
 		t.Fatalf("unexpected memory.entries during backoff: %+v", res.Entries)
 	}
 
-	// While the failed day's checkpoint remains unfinished, history_lane defers
-	// even during the daily failure backoff. Once the checkpoint is gone, the
-	// lane is not starved.
+	// While the daily failure is in backoff, history_lane is not blocked.
 	hl := curate.DefaultHistoryLane()
 	hl.Enabled = true
 	hl.Mode = curate.HistoryModeShadow
@@ -240,7 +237,7 @@ func TestDailyFailureBackoffAndNonStarvation078(t *testing.T) {
 		MemorySample: func() int64 { return 64 },
 		AfterRound: func(_ *history.ExecReport, rerr error) {
 			if rerr != nil {
-				t.Errorf("history round after checkpoint cleanup errored: %v", rerr)
+				t.Errorf("history round during daily backoff errored: %v", rerr)
 			}
 			histOnce.Do(func() { close(histDone) })
 		},
@@ -249,20 +246,10 @@ func TestDailyFailureBackoffAndNonStarvation078(t *testing.T) {
 	a.histLastDiscover = time.Now()
 	a.histMu.Unlock()
 	a.maybeRunHistory(t.Context())
-	a.histMu.Lock()
-	historyRunning := a.histRunning
-	a.histMu.Unlock()
-	if historyRunning {
-		t.Fatal("history_lane started while an unfinished daily checkpoint remained")
-	}
-	if err := os.RemoveAll(curate.DailyCheckpointDir(st.Dir, day)); err != nil {
-		t.Fatal(err)
-	}
-	a.maybeRunHistory(t.Context())
 	select {
 	case <-histDone:
 	case <-time.After(10 * time.Second):
-		t.Fatal("history_lane was starved after the unfinished checkpoint was removed")
+		t.Fatal("history_lane was starved while daily was in backoff")
 	}
 
 	// enkeep_rerun_status surfaces both daily failure backoff and read-refused skip counts.

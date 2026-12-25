@@ -83,7 +83,7 @@ func TestTickRunsUnfinishedDaysOldestFirstSingleFlight(t *testing.T) {
 	}
 }
 
-func TestTickDoesNotOvertakeBlockedOldestDay(t *testing.T) {
+func TestTickSkipsBlockedOldestDayAndStartsNext(t *testing.T) {
 	a, st := toolApp(t)
 	a.c.Live = &curate.Live{}
 	now := time.Date(2026, 12, 25, 4, 0, 0, 0, time.UTC)
@@ -104,13 +104,8 @@ func TestTickDoesNotOvertakeBlockedOldestDay(t *testing.T) {
 	}
 	a.dailyBackoff = map[string]dailyBackoffState{"2026-12-23": {nextTry: now.Add(time.Hour)}}
 	a.tick(context.Background())
-	if len(started) != 0 {
-		t.Fatalf("newer daily overtook a blocked oldest day: %v", started)
-	}
-	delete(a.dailyBackoff, "2026-12-23")
-	a.tick(context.Background())
-	if !slices.Equal(started, []string{"2026-12-23"}) {
-		t.Fatalf("after the block cleared, starts = %v, want only 2026-12-23", started)
+	if !slices.Equal(started, []string{"2026-12-24"}) {
+		t.Fatalf("starts = %v, want the unblocked newer day", started)
 	}
 }
 

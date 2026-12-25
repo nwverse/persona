@@ -1484,6 +1484,9 @@ func (a *app) unfinishedCheckpointReport() curate.UnfinishedCheckpointReport {
 	if a.c.Now != nil {
 		now = a.c.Now()
 	}
+	if a.c.Loc != nil {
+		now = now.In(a.c.Loc)
+	}
 	return curate.AssessUnfinishedDailyCheckpointsAt(a.c.St.Dir, now,
 		curate.DefaultUnfinishedCheckpointCountLimit, curate.DefaultUnfinishedCheckpointBytesLimit)
 }
@@ -1516,14 +1519,19 @@ func (a *app) maybeLogUnfinishedCheckpointWarning(now time.Time) {
 		strings.Join(report.Days, ","), strings.Join(report.Reasons, ","))
 }
 
-// historyYieldsForDailyResume reports whether an unfinished daily checkpoint
-// exists. The history lane defers while it does, including a failure backoff:
-// the daily queue owns the background slot until the checkpoint is finished.
+// historyYieldsForDailyResume reports whether a daily pass is running or an
+// unfinished day is currently eligible to run. A day in failure backoff does not
+// block the history lane; it yields again when the backoff expires.
 func (a *app) historyYieldsForDailyResume(now time.Time) bool {
 	if a.runningNow() != "" {
 		return true
 	}
-	return len(a.pendingUnfinishedDailyDays(now)) > 0
+	for _, day := range a.pendingUnfinishedDailyDays(now) {
+		if !a.dailyInBackoff(day, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // DrainBackground is the graceful drain helper shared by tests and legacy callers: no new
@@ -1712,19 +1720,12 @@ func (a *app) tick(ctx context.Context) {
 		dailyDays = append(dailyDays, day)
 	}
 	slices.Sort(dailyDays)
-	forcedDays := a.forcedDailyReruns()
 	for _, day := range dailyDays {
-		// Only an explicit forced reread keeps the old one-attempt-per-process
-		// guard. Durable unfinished and pressure-owed formal days are rate-limited
-		// by backoff/pressure below, not permanently blocked by a.tried.
-		if day != yesterday && forcedDays[day] && a.attempted(day) {
-			return
-		}
-		if a.dailyInBackoff(day, nowFn()) {
-			return
-		}
-		if a.pressureHeld(tickCtx, day, nowFn()) {
-			return
+		// A day that is temporarily waiting never blocks another date. The
+		// queue is revisited on the next tick, and yesterday's due slot keeps
+		// its old priority for weekly work only while it remains runnable.
+		if a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+			continue
 		}
 		a.startPass(ctx, "daily", day)
 		return
@@ -1794,20 +1795,21 @@ func (a *app) tick(ctx context.Context) {
 	}
 	// Days queued with force (enkeep_rerun force) run first, although they carry the current prompt's marker.
 	for _, day := range forced {
-		if day < today && !a.attempted(day) {
-			if !a.pressureHeld(tickCtx, day, nowFn()) {
-				a.startPass(ctx, "daily", day)
-			}
-			return
+		if day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+			continue
 		}
+		a.startPass(ctx, "daily", day)
+		return
 	}
 	for _, day := range days {
-		if !a.reran(day) && !a.attempted(day) {
-			if !a.pressureHeld(tickCtx, day, nowFn()) {
-				a.startPass(ctx, "daily", day)
-			}
-			return
+		if a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
+			continue
 		}
+		if a.pressureHeld(tickCtx, day, nowFn()) {
+			continue
+		}
+		a.startPass(ctx, "daily", day)
+		return
 	}
 	// After the days of rerun_range are digested with the current prompt, their judgements are filed once.
 	if len(days) > 0 && a.reran(days[len(days)-1]) && !a.synthAfterDaily(days[len(days)-1]) && !a.attempted("synth@"+days[len(days)-1]) {
@@ -2057,8 +2059,10 @@ func (a *app) recordDailyFailureLocked(day string, now time.Time, refusalRetry b
 	if a.dailyBackoff == nil {
 		a.dailyBackoff = map[string]dailyBackoffState{}
 	}
-	for k, v := range a.dailyBackoff {
-		if k != day && !now.Before(v.nextTry) {
+	now = now.In(a.c.Loc)
+	cutoff := now.AddDate(0, 0, -curate.DefaultUnfinishedDailyMaxAgeDays).Format("2006-01-02")
+	for k := range a.dailyBackoff {
+		if k < cutoff {
 			delete(a.dailyBackoff, k)
 		}
 	}
@@ -2076,6 +2080,19 @@ func (a *app) recordDailyFailureLocked(day string, now time.Time, refusalRetry b
 // clearDailyBackoffLocked resets daily failure backoff for day under a.mu.
 func (a *app) clearDailyBackoffLocked(day string) {
 	delete(a.dailyBackoff, day)
+}
+
+// holdDailyBackoffLocked waits the first tier without counting a failure. It
+// is used when a pass made progress but left its checkpoint unfinished, such as
+// a graceful Stage 6 yield. Existing failure counts are preserved.
+func (a *app) holdDailyBackoffLocked(day string, now time.Time) time.Time {
+	if a.dailyBackoff == nil {
+		a.dailyBackoff = map[string]dailyBackoffState{}
+	}
+	st := a.dailyBackoff[day]
+	st.nextTry = now.Add(dailyBackoffSchedule[0])
+	a.dailyBackoff[day] = st
+	return st.nextTry
 }
 
 func (a *app) dailyBackoffStatus(now time.Time) string {
@@ -2256,7 +2273,7 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 	}
 	yesterday := nowFn().In(loc).AddDate(0, 0, -1).Format("2006-01-02")
 	forced := a.forcedDailyReruns()[period]
-	unfinished := slices.Contains(a.pendingUnfinishedDailyDays(nowFn()), period) || slices.Contains(a.owedDays(), period)
+	unfinished := slices.Contains(a.pendingUnfinishedDailyDays(nowFn().In(loc)), period) || slices.Contains(a.owedDays(), period)
 	scheduledDaily := kind == "daily" && !a.ran("daily", period) && !forced && (period == yesterday || unfinished)
 	rerun := kind == "backfill" || kind == "synth" || kind == "daily" && !scheduledDaily
 	if rerun {
@@ -2329,6 +2346,8 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 			_, err = a.c.RunWeekly(runCtx, period, false)
 		}
 		rawErr := err
+		checkpointPending := kind == "daily" && a.hasPendingDailyCheckpoint(period)
+		finishNow := nowFn().In(loc)
 		a.finishRun(func() {
 			a.lastErr = ""
 			if errors.Is(rawErr, context.Canceled) || errors.Is(rawErr, curate.ErrBackgroundPaused) ||
@@ -2359,15 +2378,31 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 				log.Printf("enkeep-memory %s %s: waits for the hub's hold: %v", kind, period, err)
 				err = nil
 			}
-			if scheduledDaily {
+			if kind == "daily" {
+				interrupted := errors.Is(rawErr, context.Canceled) ||
+					errors.Is(rawErr, curate.ErrBackgroundPaused) ||
+					errors.Is(rawErr, model.ErrPaused) ||
+					errors.Is(rawErr, curate.ErrModelDown) ||
+					errors.Is(rawErr, model.ErrUnavailable) ||
+					errors.Is(rawErr, convsrc.ErrAway) ||
+					errors.Is(rawErr, pressure.ErrSuspended)
 				switch {
-				case rawErr == nil:
-					a.clearDailyBackoffLocked(period)
-				case err != nil && !errors.Is(rawErr, curate.ErrModelDown) && !errors.Is(rawErr, context.Canceled):
-					attempts, wait, nextTry := a.recordDailyFailureLocked(period, nowFn(), errors.Is(rawErr, curate.ErrDailyReadRefusedRetry))
+				case interrupted:
+					// Interruption, pause, model unavailability and host pressure
+					// keep their existing retry handling and never add a failure.
+				case rawErr != nil && (scheduledDaily || checkpointPending):
+					attempts, wait, nextTry := a.recordDailyFailureLocked(period, finishNow, errors.Is(rawErr, curate.ErrDailyReadRefusedRetry))
 					a.lastErr = fmt.Sprintf("%s %s：%v（第 %d 次失败，%s 后重试）", kind, period, err, attempts, wait)
 					log.Printf("enkeep-memory %s %s: %v (backoff %s, failure #%d, next try %s)", kind, period, err, wait, attempts, nextTry.In(loc).Format("15:04:05"))
 					return
+				case rawErr == nil && checkpointPending:
+					// A graceful stop (for example the Stage 6 yield) left work
+					// pending. Wait the first tier without counting a failure.
+					nextTry := a.holdDailyBackoffLocked(period, finishNow)
+					log.Printf("enkeep-memory %s %s: checkpoint unfinished after a clean stop; retry at %s without increasing failures",
+						kind, period, nextTry.In(loc).Format("15:04:05"))
+				case rawErr == nil:
+					a.clearDailyBackoffLocked(period)
 				}
 			}
 			if err != nil {
