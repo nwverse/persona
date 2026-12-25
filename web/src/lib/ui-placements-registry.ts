@@ -775,7 +775,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ],
     },
     {
-      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr"),
+      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr",
+        "module/task-workspace/direction-okr-collection"),
       migratedHosts: ["web/src/modules/task-workspace/direction-okr/DirectionOkrSlot.tsx"],
     },
     surface("core/tasks.board-content"),
