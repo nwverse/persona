@@ -111,6 +111,7 @@ function stubAssistantFetch(opts: { tasks_kernel?: boolean; manager?: string } =
           tasks_kernel: opts.tasks_kernel,
           workspace_naming_version: "workspace-naming/v1",
           task_workspace_preference: body.task_workspace_preference ?? "prefer-existing",
+          agent_reply_wake_default: body.agent_reply_wake_default ?? "immediate",
           default_permission_mode: "plan",
           main_tasks_quiet: true,
           main_background_folded: true,
@@ -123,6 +124,7 @@ function stubAssistantFetch(opts: { tasks_kernel?: boolean; manager?: string } =
         tasks_kernel: opts.tasks_kernel,
         workspace_naming_version: "workspace-naming/v1",
         task_workspace_preference: "prefer-existing",
+        agent_reply_wake_default: "immediate",
         default_permission_mode: "plan",
         main_tasks_quiet: true,
         main_background_folded: true,
@@ -207,6 +209,18 @@ describe("AssistantSettings transitional convergence for task-workspace", () => 
     expect(writes).toContainEqual({
       path: "/api/v1/assistant",
       body: { task_workspace_preference: "prefer-new" },
+    });
+    const wakeSelect = host.querySelector<HTMLSelectElement>(
+      `select[aria-label="${t("settings-assistantsettings.reply_wake_default")}"]`,
+    )!;
+    act(() => {
+      wakeSelect.value = "deferred";
+      wakeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(writes).toContainEqual({
+      path: "/api/v1/assistant",
+      body: { agent_reply_wake_default: "deferred" },
     });
   });
 

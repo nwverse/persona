@@ -196,8 +196,13 @@ func clearMinutesFailures(m *Meta) {
 }
 
 // minutesDue reports whether a meeting is waiting for minutes.
+// Plain voice notes (kind "note" without a manual ask or matched calendar meeting)
+// do not trigger automatic minutes generation (parity with legacy Recording.IsMeeting).
 func minutesDue(m *Meta, now time.Time) bool {
 	if m.Kind == KindDay || m.Trimmed() {
+		return false
+	}
+	if m.Kind != KindMeeting && !m.MinutesAsked && m.Meeting == nil {
 		return false
 	}
 	if !m.Complete || m.Chars == 0 {

@@ -16,12 +16,50 @@ import (
 
 	"github.com/nwverse/persona/server/extensions/recording/docwriter"
 	"github.com/nwverse/persona/server/extensions/recording/kbport"
+	"github.com/nwverse/persona/server/extensions/recording/materialalgo"
 	"github.com/nwverse/persona/server/extensions/recording/summarywriter"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbdocadapt"
+	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
+
+const cutoverReplayID = "6f1c2a3b-0000-4000-8000-000000005e01"
+
+func openCutoverEngine(tb testing.TB, dir string) *kb.Engine {
+	tb.Helper()
+	st, err := kb.NewStore(dir)
+	if err != nil {
+		tb.Fatalf("open KB %s: %v", dir, err)
+	}
+	return &kb.Engine{Store: st, Owner: "Cutover Test Owner", Logf: func(string, ...any) {}}
+}
+
+func cutoverUpload(rev int64, now time.Time, texts ...string) recordingwire.RecordingUpload {
+	u := recordingwire.RecordingUpload{
+		Revision: rev, StartedAt: now, Duration: float64(10 * len(texts)), Language: "en-US",
+		Device: "phone", Title: "Cutover replay", Complete: false, Kind: recordingwire.RecordingMeeting,
+		Attendance: recordingwire.AttendanceParticipant,
+	}
+	for i, text := range texts {
+		u.Segments = append(u.Segments, kbwire.RecordingSegment{Start: float64(10 * i), End: float64(10*i + 9), Text: text})
+	}
+	return u
+}
+
+func candidateUpload(u recordingwire.RecordingUpload) materialalgo.Upload {
+	out := materialalgo.Upload{
+		Revision: u.Revision, StartedAt: u.StartedAt, Device: u.Device,
+		Kind: materialalgo.UploadKind(u.Kind), Title: u.Title, Language: u.Language,
+	}
+	for _, segment := range u.Segments {
+		out.Segments = append(out.Segments, materialalgo.Segment{
+			Start: segment.Start, End: segment.End, Text: segment.Text,
+		})
+	}
+	return out
+}
 
 // countingModel answers every minutes call with the same made-up minutes and counts the calls; during runs within one.
 type countingModel struct {

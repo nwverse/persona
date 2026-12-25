@@ -78,19 +78,18 @@ func (p *peer) ClosePeerLinksOf(id string) int { return p.closePeerLinksOf(id) }
 
 // FencePeerLinks closes all active peer links and cancels all peer dialers during STONITH self-fencing.
 func (p *peer) FencePeerLinks() {
-	ms := p.Mesh
-	ms.Mu.Lock()
-	links := make([]*peerLink, 0, len(*ms.Links))
-	for id, l := range *ms.Links {
+	p.mu.Lock()
+	links := make([]*peerLink, 0, len(p.links))
+	for id, l := range p.links {
 		links = append(links, l)
-		delete(*ms.Links, id)
+		delete(p.links, id)
 	}
-	dialers := make([]*peerDialer, 0, len(*ms.Dialers))
-	for id, d := range *ms.Dialers {
+	dialers := make([]*peerDialer, 0, len(p.dialers))
+	for id, d := range p.dialers {
 		dialers = append(dialers, d)
-		delete(*ms.Dialers, id)
+		delete(p.dialers, id)
 	}
-	ms.Mu.Unlock()
+	p.mu.Unlock()
 	for _, d := range dialers {
 		if d != nil {
 			d.cancel()
@@ -108,17 +107,16 @@ func (p *peer) ResumePeerDialers() {
 	if p.Host.DRSelfFenced() {
 		return
 	}
-	ms := p.Mesh
-	ms.Mu.Lock()
-	if !(*ms.Running) {
-		ms.Mu.Unlock()
+	p.mu.Lock()
+	if !p.running {
+		p.mu.Unlock()
 		return
 	}
-	peers := make([]db.Peer, 0, len(*ms.Peers))
-	for _, pr := range *ms.Peers {
+	peers := make([]db.Peer, 0, len(p.peers))
+	for _, pr := range p.peers {
 		peers = append(peers, pr)
 	}
-	ms.Mu.Unlock()
+	p.mu.Unlock()
 	for _, pr := range peers {
 		p.startPairedDialer(pr)
 	}
@@ -133,8 +131,7 @@ func (p *peer) PeerSaved(pr db.Peer)   { p.peerSaved(pr) }
 func (p *peer) PublishPeer(pr db.Peer) { p.publishPeer(pr) }
 
 func (p *peer) LoadGroup(ctx context.Context) { p.loadGroup(ctx) }
-func (p *peer) Group() Group                  { return p.group() }
-func (p *peer) GroupUnreadLocked() bool       { return p.groupUnreadLocked() }
+func (p *peer) Group() Group                  { return p.groupState() }
 func (p *peer) CenterID() string              { return p.centerID() }
 func (p *peer) IsCenter() bool                { return p.isCenter() }
 func (p *peer) IsMember() bool                { return p.isMember() }
@@ -164,7 +161,6 @@ func (p *peer) DialPeer(ctx context.Context, fp, token string, eps []string) (*w
 }
 func (p *peer) PeerEndpoints(hubID string) []string { return p.peerEndpoints(hubID) }
 
-func (p *peer) HasMeshMembers() bool { return p.hasMeshMembers() }
 func (p *peer) StartLinkTunnelServer(ctx context.Context) {
 	p.startLinkTunnelServer(ctx)
 }
@@ -201,9 +197,6 @@ func (l *Link) Close(code websocket.StatusCode, reason string) {
 
 func (p *peer) ForgetToken(id string)           { p.forgetToken(id) }
 func (p *peer) ForgetUnknownTokens(hs []string) { p.forgetUnknownTokens(hs) }
-
-// PeerMesh returns the live mesh handle for link back-references.
-func (p *peer) PeerMesh() *Mesh { return p.Mesh }
 
 // CheckIdentity is the exported hello identity gate for root white-box tests.
 func (h Hello) CheckIdentity(expected string) error { return h.checkIdentity(expected) }

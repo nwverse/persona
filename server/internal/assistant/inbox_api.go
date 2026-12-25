@@ -489,44 +489,17 @@ func (s *Service) setInboxDone(ctx context.Context, id string, done, dismiss boo
 		s.restoreInbox(ctx, []string{id}) // done past inboxForget: its row comes back to be reopened (inbox_history.go)
 	}
 	b := &s.inbox
-	b.mu.Lock()
-	it, ok := b.items[id]
-	if !ok {
-		b.mu.Unlock()
-		return InboxItem{}, errNoInboxItem
+	w, err := b.stageDone(id, done, dismiss, time.Now())
+	if err != nil {
+		return InboxItem{}, err
 	}
-	w := b.beginFiling(it, time.Now(), doneByOf(dismiss))
-	if done {
-		if it.open() {
-			b.file(it, w.now, w.why)
-			w.close = true
-		} else {
-			// Another filing may still be waiting on storage. Taking over its marker also takes over the closure;
-			// an item already durably filed keeps its handling as before.
-			if w.previousWrite != nil && w.previousWrite.close {
-				// This is another attempt while the earlier filing is uncommitted, with its own chain entry.
-				b.file(it, w.now, w.why)
-				w.close = true
-			} else {
-				it.done(w.now, w.why)
-			}
-		}
-	} else {
-		it.DoneAt, it.DoneBy = nil, ""
-	}
-	b.settleFiling(w)
-	b.mu.Unlock()
-	failed := s.saveInboxFilings(ctx, []*inboxFiling{w})
-	if failed[id] {
+	if failed := s.saveInboxFilings(ctx, []*inboxFiling{w}); failed[id] {
 		return InboxItem{}, errInboxNotPersisted
 	}
 	if done {
 		settleInboxSpawnedTodos(ctx, s, id, inboxcontext.TriggerArchived)
 	}
-	b.mu.Lock()
-	out := it.listed()
-	b.mu.Unlock()
-	return out, nil
+	return b.snapshotListedOf(w.it), nil
 }
 
 // ---- what the hub asks of the inbox ----

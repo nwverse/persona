@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -37,7 +36,7 @@ type C5c2Base interface {
 	MainSession(ctx context.Context) (machine, session string)
 	SameMachine(a, b string) bool
 	InSpaceRecording(ctx context.Context, rawID string) bool
-	ConversationOrigins() (map[string]recordinghost.Origin, bool)
+	ConversationOrigins() (map[string]recordingwire.ConversationOrigin, bool)
 	Notify(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error)
 	NoteCard(ctx context.Context, source string, n assistantwire.Notification, res assistantwire.NotifyResult)
 	FeishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error

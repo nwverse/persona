@@ -6,11 +6,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
 	"github.com/nwverse/persona/server/internal/meetingsessionwire"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
-// ProjectCapture wraps a recordinghost.Capture with a one-way projection of its successful lifecycle events into the
+// ProjectCapture wraps a recordingwire.Capture with a one-way projection of its successful lifecycle events into the
 // resident meetingsession read model. The embedded interface passes every other method through unchanged, so the
 // capture call shape (including the Lark meeting bot and extmgr host) is untouched. Projection is best-effort and
 // in-memory only: it runs after the underlying call succeeds, never blocks on IO and never changes the returned
@@ -19,7 +18,7 @@ import (
 // The production capture also carries two optional capabilities the Lark bot asserts (AskFromCaptions and
 // MarkCaptureOwnerAsked). A plain embed of the base interface would hide them, so the returned decorator implements
 // them only when inner does; see the capability wrappers below.
-func ProjectCapture(inner recordinghost.Capture, sessionFn func() *meetingsessionapp.Service) recordinghost.Capture {
+func ProjectCapture(inner recordingwire.Capture, sessionFn func() *meetingsessionapp.Service) recordingwire.Capture {
 	if inner == nil {
 		// Keep the no-recording-module contract: a nil capture stays a nil interface.
 		return nil
@@ -44,10 +43,10 @@ func ProjectCapture(inner recordinghost.Capture, sessionFn func() *meetingsessio
 
 // ProjectCaptureWithBridge composes lifecycle projection with the current-knowledge and resident-session providers
 // used by the Manager's recording transports.
-func ProjectCaptureWithBridge(inner recordinghost.Capture, sessions func() *meetingsessionapp.Service,
+func ProjectCaptureWithBridge(inner recordingwire.Capture, sessions func() *meetingsessionapp.Service,
 	knowledge Knowledge, runCtx func() context.Context, roomTools func() []string,
 	target func(context.Context) (string, string, error), transcribers Transcriptions,
-	audioAdmission ...func() (func(), bool)) recordinghost.Capture {
+	audioAdmission ...func() (func(), bool)) recordingwire.Capture {
 	ports := NewRecordingBridgeProvider(sessions, knowledge, runCtx, roomTools, target, transcribers, audioAdmission...)
 	return wrapRecordingCapture(ProjectCapture(inner, sessions), ports)
 }
@@ -77,7 +76,7 @@ type captureOwnerMarker interface {
 // captureProjector is the thin decorator. It embeds the capture port so methods not overridden here delegate
 // directly.
 type captureProjector struct {
-	recordinghost.Capture
+	recordingwire.Capture
 	sessions func() *meetingsessionapp.Service
 }
 

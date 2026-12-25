@@ -312,6 +312,7 @@ func (h *stubPeerHost) Store() TokenStore                   { return h.store }
 func (h *stubPeerHost) StoreDB() *db.DB                     { return nil }
 func (h *stubPeerHost) PeerStore() PeerStore                { return h.store }
 func (h *stubPeerHost) CenterStore() CenterStore            { return h.store }
+func (h *stubPeerHost) RecordStore() RecordStore            { return nil }
 func (h *stubPeerHost) DRSelfFenced() bool                  { return false }
 func (h *stubPeerHost) DRInstance() string                  { return "" }
 func (h *stubPeerHost) DRCenterInstance() string            { return "" }
@@ -320,40 +321,15 @@ func (h *stubPeerHost) EnterDRSelfFence(context.Context, int64, int64, string, s
 func (h *stubPeerHost) RememberDRCenterInstance(string, string) {}
 func (h *stubPeerHost) GroupChanged(string, string)             {}
 func (h *stubPeerHost) ForgetToken(string)                      {}
-func (h *stubPeerHost) MeshTouch()                              {}
+func (h *stubPeerHost) BuildRecord() *Record                    { return &Record{HubID: h.id} }
+func (h *stubPeerHost) MeshRebuild()                            {}
 func (h *stubPeerHost) PrincipalOf(context.Context) Principal   { return h.principal }
-func (h *stubPeerHost) DecodeJSONBody(_ http.ResponseWriter, r *http.Request, v any, _ int64) error {
-	return json.NewDecoder(r.Body).Decode(v)
-}
-func (h *stubPeerHost) WriteBodyErr(w http.ResponseWriter, err, bad error) {
-	if err == nil {
-		err = bad
-	}
-	http.Error(w, err.Error(), http.StatusBadRequest)
-}
 
-func newTestMeshHandle() *Mesh {
-	var mu sync.Mutex
-	var running, dirty bool
-	var epoch int64
-	var serial uint64
-	var group Group
-	peers := map[string]db.Peer{}
-	links := map[string]*Link{}
-	records := map[string]*Record{}
-	seenAt := map[string]time.Time{}
-	dialers := map[string]*Dialer{}
-	seenPending := map[string]db.Peer{}
-	dialErr := map[string]DialState{}
-	committed := map[string]string{}
-	retry := map[string]struct{}{}
-	seenWake := make(chan struct{}, 1)
-	ctx := context.Background()
-	return &Mesh{
-		Mu: &mu, Running: &running, Ctx: &ctx, Dirty: &dirty, Epoch: &epoch, Group: &group, LinkSerial: &serial,
-		Peers: &peers, Links: &links, Records: &records, SeenAt: &seenAt, Dialers: &dialers,
-		SeenWake: &seenWake, SeenPending: &seenPending, DialErr: &dialErr, CommittedPeers: &committed, PeerReadRetry: &retry,
-	}
+func newTestPeer(host Host) *peer {
+	p := NewPeer(host, &TunnelState{}, nil)
+	p.StartState(context.Background())
+	p.running = false
+	return p
 }
 
 func TestServePeerPairAdversarialPinContinuity(t *testing.T) {
@@ -368,16 +344,13 @@ func TestServePeerPairAdversarialPinContinuity(t *testing.T) {
 	st.codes["pair-hash-2"] = true
 	st.codes["pair-hash-3"] = true
 
-	ms := newTestMeshHandle()
-	*ms.Running = true
-	*ms.Group = Group{Center: "hub-b", Term: 1}
-	(*ms.Peers)["hub-a"] = db.Peer{HubID: "hub-a", Name: "A", FP: fpA1, FPNext: fpA2, CredentialID: "dev_old", Token: "sealed:old"}
-
 	host := &stubPeerHost{
 		id: "hub-b", name: "B", port: 18662, fp: fpSelf, store: st,
 		principal: Principal{ID: "peerpair_1", Role: rolePeerPair, PairHash: "pair-hash-1"},
 	}
-	p := NewPeer(host, ms, &TunnelState{}, nil)
+	p := newTestPeer(host)
+	p.SetRunningGroup(true, Group{Center: "hub-b", Term: 1})
+	p.SetPeer(db.Peer{HubID: "hub-a", Name: "A", FP: fpA1, FPNext: fpA2, CredentialID: "dev_old", Token: "sealed:old"})
 
 	postPair := func(pairHash string, body peerInfo) *httptest.ResponseRecorder {
 		host.principal.PairHash = pairHash
@@ -467,20 +440,18 @@ func TestJoinPeerAdversarialAndRotationResponseMerge(t *testing.T) {
 	}
 
 	st := newTestPeerMemStore()
-	ms := newTestMeshHandle()
-	*ms.Running = true
-	*ms.Group = Group{Center: "hub-a", Term: 1}
 	host := &stubPeerHost{id: "hub-a", name: "A", port: 18662, fp: fpSelf, store: st}
-	p := NewPeer(host, ms, &TunnelState{}, nil)
+	p := newTestPeer(host)
+	p.SetRunningGroup(true, Group{Center: "hub-a", Term: 1})
 
 	// 1. P0 hijack: already paired with hub-b@fpB1, incoming code {fp: fpEvil, fp_next: fpB1} MUST fail!
-	(*ms.Peers)["hub-b"] = db.Peer{HubID: "hub-b", Name: "B", FP: fpB1, CredentialID: "dev_old", Token: "sealed:old"}
+	p.SetPeer(db.Peer{HubID: "hub-b", Name: "B", FP: fpB1, CredentialID: "dev_old", Token: "sealed:old"})
 	if _, err := p.JoinPeer(context.Background(), makeCode(fpEvil, fpB1)); err == nil {
 		t.Fatal("joinPeer allowed asymmetric hijack {fp: fpEvil, fp_next: oldFP}")
 	}
 
 	// 2. Abort during code lifetime: code carries {fpB1, fpB2}, remote replies {fpB1, ""} -> stale fpB2 cleared!
-	delete(*ms.Peers, "hub-b")
+	p.DeletePeer("hub-b")
 	mu.Lock()
 	activeCert = &cB1
 	reply = peerInfo{HubID: "hub-b", Name: "B", FP: fpB1, FPNext: "", Token: "jd_from_b_1", Center: "hub-b", Term: 2}
@@ -549,15 +520,15 @@ func TestMeshGossipCannotHijackPeerPinsAndResolvedMemberPins(t *testing.T) {
 		t.Fatalf("nil-sender record mutated peerB: %+v", afterNil)
 	}
 
-	// reconcilePeerRecord must NOT mutate pins from persisted gossiped ms.Records!
-	ms := newTestMeshHandle()
-	(*ms.Peers)["hub-b"] = peerB
-	(*ms.Records)["hub-b"] = &Record{HubID: "hub-b", Name: "B-renamed", FP: fpB1, FPNext: fpEvil}
-	ms.Mu.Lock()
-	ms.reconcilePeerRecord(peerB)
-	ms.Mu.Unlock()
-	if (*ms.Peers)["hub-b"].FPNext != "" {
-		t.Fatalf("reconcilePeerRecord leaked gossiped fp_next: %+v", (*ms.Peers)["hub-b"])
+	// reconcilePeerRecordLocked must NOT mutate pins from persisted gossiped records!
+	p := newTestPeer(&stubPeerHost{id: "hub-a", name: "A"})
+	p.SetPeer(peerB)
+	p.SetRecord("hub-b", &Record{HubID: "hub-b", Name: "B-renamed", FP: fpB1, FPNext: fpEvil}, time.Time{})
+	p.mu.Lock()
+	p.reconcilePeerRecordLocked(peerB)
+	p.mu.Unlock()
+	if got, _ := p.PairedWith("hub-b"); got.FPNext != "" {
+		t.Fatalf("reconcilePeerRecordLocked leaked gossiped fp_next: %+v", got)
 	}
 
 	// Direct authenticated record from Hub B itself DOES apply prepare -> commit.
@@ -594,15 +565,15 @@ func TestFlushPeerSeenRaceDoesNotRevertConcurrentPrepareCommit(t *testing.T) {
 	basePeer := db.Peer{HubID: "hub-b", Name: "B", FP: fpB1, CredentialID: "dev_b", Token: "sealed:b"}
 	st.peers["hub-b"] = basePeer
 
-	ms := newTestMeshHandle()
-	(*ms.Peers)["hub-b"] = basePeer
+	p := newTestPeer(&stubPeerHost{id: "hub-a", name: "A", store: st})
+	p.SetPeer(basePeer)
 	// Queue an initial metadata flush (with fpB1, fpNext="") before prepare arrives.
-	(*ms.SeenPending)["hub-b"] = db.Peer{HubID: "hub-b", Name: "B-1", FP: fpB1, FPNext: "", CredentialID: "dev_b", Token: "sealed:b"}
+	p.QueueSeenPending(db.Peer{HubID: "hub-b", Name: "B-1", FP: fpB1, FPNext: "", CredentialID: "dev_b", Token: "sealed:b"})
 
 	inWrite := make(chan struct{})
 	releaseWrite := make(chan struct{})
-	st.onWriteStart = func(p db.Peer) {
-		if p.Name == "B-1" {
+	st.onWriteStart = func(row db.Peer) {
+		if row.Name == "B-1" {
 			close(inWrite)
 			<-releaseWrite
 		}
@@ -610,49 +581,47 @@ func TestFlushPeerSeenRaceDoesNotRevertConcurrentPrepareCommit(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		FlushPeerSeen(context.Background(), ms, st)
+		p.FlushPeerSeen(context.Background())
 		close(done)
 	}()
 
 	// Wait until the first flush is mid-flight in the DB write.
 	<-inWrite
 
-	// Concurrently, direct peer announces prepare (fp_next=fpB2) -> mutates ms.Peers and queues newer seenPending!
-	ms.Mu.Lock()
-	cur := (*ms.Peers)["hub-b"]
+	// Concurrently, direct peer announces prepare (fp_next=fpB2) -> mutates p.peers and queues newer seenPending!
+	p.mu.Lock()
+	cur := p.peers["hub-b"]
 	cur, ok := ApplyDirectPeerRecordPins("hub-b", "hub-b", cur, fpB1, fpB2)
 	if !ok {
-		ms.Mu.Unlock()
+		p.mu.Unlock()
 		t.Fatal("prepare announcement failed")
 	}
-	(*ms.Peers)["hub-b"] = cur
-	(*ms.SeenPending)["hub-b"] = cur
-	ms.Mu.Unlock()
+	p.peers["hub-b"] = cur
+	p.seenPending["hub-b"] = cur
+	p.mu.Unlock()
 
 	// Let the stale flush complete.
 	close(releaseWrite)
 	<-done
 
-	// Verify the stale flush did NOT revert ms.Peers["hub-b"].FPNext back to ""!
-	ms.Mu.Lock()
-	afterStaleFlush := (*ms.Peers)["hub-b"]
-	ms.Mu.Unlock()
+	// Verify the stale flush did NOT revert p.peers["hub-b"].FPNext back to ""!
+	afterStaleFlush, _ := p.PairedWith("hub-b")
 	if afterStaleFlush.FP != fpB1 || afterStaleFlush.FPNext != fpB2 {
 		t.Fatalf("stale flush reverted concurrent prepare: %+v", afterStaleFlush)
 	}
 
 	// Subsequent commit must succeed cleanly against preserved fpB2, and second flush persists it.
-	ms.Mu.Lock()
-	committed, ok := ApplyDirectPeerRecordPins("hub-b", "hub-b", (*ms.Peers)["hub-b"], fpB2, "")
+	p.mu.Lock()
+	committed, ok := ApplyDirectPeerRecordPins("hub-b", "hub-b", p.peers["hub-b"], fpB2, "")
 	if !ok {
-		ms.Mu.Unlock()
+		p.mu.Unlock()
 		t.Fatal("commit after concurrent flush failed")
 	}
-	(*ms.Peers)["hub-b"] = committed
-	(*ms.SeenPending)["hub-b"] = committed
-	ms.Mu.Unlock()
+	p.peers["hub-b"] = committed
+	p.seenPending["hub-b"] = committed
+	p.mu.Unlock()
 
-	FlushPeerSeen(context.Background(), ms, st)
+	p.FlushPeerSeen(context.Background())
 	if st.peers["hub-b"].FP != fpB2 || st.peers["hub-b"].FPNext != "" {
 		t.Fatalf("persisted peer after commit flush = %+v, want fp=%s fp_next=\"\"", st.peers["hub-b"], fpB2)
 	}
@@ -667,79 +636,79 @@ func TestDirectDuplicatePeerRecordAppliesPinsAfterRelayAndIgnoresStale(t *testin
 	peerB := db.Peer{HubID: "hub-b", Name: "B", FP: fpB1, CredentialID: "dev_b", Token: "sealed:b"}
 	st.peers["hub-b"] = peerB
 
-	ms := newTestMeshHandle()
-	(*ms.Peers)["hub-b"] = peerB
+	p := newTestPeer(&stubPeerHost{id: "hub-a", name: "A", store: st})
+	p.SetPeer(peerB)
 
 	// Step 1 (B-C-A triangle race): C relays B's prepare record {epoch:1, rev:2, fp:fpB1, fp_next:fpB2} first.
 	relayedPrep := &Record{HubID: "hub-b", Name: "B", Epoch: 1, Rev: 2, FP: fpB1, FPNext: fpB2}
-	ms.Mu.Lock()
-	(*ms.Records)["hub-b"] = relayedPrep
-	ms.ApplyPeerRecordUpdate("hub-c", nil, relayedPrep)
-	ms.Mu.Unlock()
-	if (*ms.Peers)["hub-b"].FP != fpB1 || (*ms.Peers)["hub-b"].FPNext != "" {
-		t.Fatalf("relayed record from hub-c must not stage pins: %+v", (*ms.Peers)["hub-b"])
+	p.mu.Lock()
+	p.records["hub-b"] = relayedPrep
+	p.applyPeerRecordUpdateLocked("hub-c", nil, relayedPrep)
+	p.mu.Unlock()
+	if got, _ := p.PairedWith("hub-b"); got.FP != fpB1 || got.FPNext != "" {
+		t.Fatalf("relayed record from hub-c must not stage pins: %+v", got)
 	}
 
 	// Step 2: B delivers the identical {epoch:1, rev:2, fp:fpB1, fp_next:fpB2} directly over B's pinned link.
-	// Even though !rec.Newer(cur), ApplyDirectDuplicatePeerPins MUST stage fpB2 and queue persistence.
+	// Even though !rec.Newer(cur), applyDirectDuplicatePeerPinsLocked MUST stage fpB2 and queue persistence.
 	directPrep := &Record{HubID: "hub-b", Name: "B", Epoch: 1, Rev: 2, FP: fpB1, FPNext: fpB2}
-	ms.Mu.Lock()
-	cur := (*ms.Records)["hub-b"]
+	p.mu.Lock()
+	cur := p.records["hub-b"]
 	if directPrep.Newer(cur) {
-		ms.Mu.Unlock()
+		p.mu.Unlock()
 		t.Fatal("expected duplicate record to satisfy !rec.Newer(cur)")
 	}
-	pinChanged := ms.ApplyDirectDuplicatePeerPins("hub-b", cur, directPrep)
-	ms.Mu.Unlock()
+	pinChanged := p.applyDirectDuplicatePeerPinsLocked("hub-b", cur, directPrep)
+	p.mu.Unlock()
 	if !pinChanged {
-		t.Fatal("ApplyDirectDuplicatePeerPins failed to apply direct duplicate prepare record")
+		t.Fatal("applyDirectDuplicatePeerPinsLocked failed to apply direct duplicate prepare record")
 	}
-	if (*ms.Peers)["hub-b"].FP != fpB1 || (*ms.Peers)["hub-b"].FPNext != fpB2 {
-		t.Fatalf("peer after direct duplicate prepare = %+v, want fp=%s fp_next=%s", (*ms.Peers)["hub-b"], fpB1, fpB2)
+	if got, _ := p.PairedWith("hub-b"); got.FP != fpB1 || got.FPNext != fpB2 {
+		t.Fatalf("peer after direct duplicate prepare = %+v, want fp=%s fp_next=%s", got, fpB1, fpB2)
 	}
-	FlushPeerSeen(context.Background(), ms, st)
+	p.FlushPeerSeen(context.Background())
 	if st.peers["hub-b"].FP != fpB1 || st.peers["hub-b"].FPNext != fpB2 {
 		t.Fatalf("persisted peer after direct duplicate prepare = %+v", st.peers["hub-b"])
 	}
 
 	// Step 3: Even if C relayed a tampered copy of {epoch:1, rev:2} with fpEvil, B's direct copy never trusts C,
 	// and a second relayed duplicate from C cannot change pins.
-	ms.Mu.Lock()
-	if ms.ApplyDirectDuplicatePeerPins("hub-c", cur, &Record{HubID: "hub-b", Epoch: 1, Rev: 2, FP: fpB1, FPNext: fpEvil}) {
-		ms.Mu.Unlock()
+	p.mu.Lock()
+	if p.applyDirectDuplicatePeerPinsLocked("hub-c", cur, &Record{HubID: "hub-b", Epoch: 1, Rev: 2, FP: fpB1, FPNext: fpEvil}) {
+		p.mu.Unlock()
 		t.Fatal("relayed duplicate from hub-c must be rejected")
 	}
-	ms.Mu.Unlock()
+	p.mu.Unlock()
 
 	// Step 4: B commits {epoch:1, rev:3, fp:fpB2, fp_next:""} directly -> promotes cleanly to fpB2.
 	directCommit := &Record{HubID: "hub-b", Name: "B", Epoch: 1, Rev: 3, FP: fpB2, FPNext: ""}
-	ms.Mu.Lock()
-	prev := (*ms.Records)["hub-b"]
-	(*ms.Records)["hub-b"] = directCommit
-	ms.ApplyPeerRecordUpdate("hub-b", prev, directCommit)
-	ms.Mu.Unlock()
-	if (*ms.Peers)["hub-b"].FP != fpB2 || (*ms.Peers)["hub-b"].FPNext != "" {
-		t.Fatalf("peer after commit = %+v, want fp=%s fp_next=\"\"", (*ms.Peers)["hub-b"], fpB2)
+	p.mu.Lock()
+	prev := p.records["hub-b"]
+	p.records["hub-b"] = directCommit
+	p.applyPeerRecordUpdateLocked("hub-b", prev, directCommit)
+	p.mu.Unlock()
+	if got, _ := p.PairedWith("hub-b"); got.FP != fpB2 || got.FPNext != "" {
+		t.Fatalf("peer after commit = %+v, want fp=%s fp_next=\"\"", got, fpB2)
 	}
-	FlushPeerSeen(context.Background(), ms, st)
+	p.FlushPeerSeen(context.Background())
 	if st.peers["hub-b"].FP != fpB2 || st.peers["hub-b"].FPNext != "" {
 		t.Fatalf("persisted peer after commit = %+v", st.peers["hub-b"])
 	}
 
 	// Step 5: Stale older record from B ({epoch:1, rev:1} or {epoch:0, rev:99}) MUST NOT mutate or revert pins!
-	ms.Mu.Lock()
-	cur = (*ms.Records)["hub-b"]
-	if ms.ApplyDirectDuplicatePeerPins("hub-b", cur, &Record{HubID: "hub-b", Epoch: 1, Rev: 1, FP: fpB2, FPNext: fpB1}) {
-		ms.Mu.Unlock()
+	p.mu.Lock()
+	cur = p.records["hub-b"]
+	if p.applyDirectDuplicatePeerPinsLocked("hub-b", cur, &Record{HubID: "hub-b", Epoch: 1, Rev: 1, FP: fpB2, FPNext: fpB1}) {
+		p.mu.Unlock()
 		t.Fatal("stale rev<cur.Rev direct record must be ignored")
 	}
-	if ms.ApplyDirectDuplicatePeerPins("hub-b", cur, &Record{HubID: "hub-b", Epoch: 0, Rev: 99, FP: fpB2, FPNext: fpB1}) {
-		ms.Mu.Unlock()
+	if p.applyDirectDuplicatePeerPinsLocked("hub-b", cur, &Record{HubID: "hub-b", Epoch: 0, Rev: 99, FP: fpB2, FPNext: fpB1}) {
+		p.mu.Unlock()
 		t.Fatal("stale epoch<cur.Epoch direct record must be ignored")
 	}
-	ms.Mu.Unlock()
-	if (*ms.Peers)["hub-b"].FP != fpB2 || (*ms.Peers)["hub-b"].FPNext != "" {
-		t.Fatalf("stale records mutated peer: %+v", (*ms.Peers)["hub-b"])
+	p.mu.Unlock()
+	if got, _ := p.PairedWith("hub-b"); got.FP != fpB2 || got.FPNext != "" {
+		t.Fatalf("stale records mutated peer: %+v", got)
 	}
 }
 
@@ -763,17 +732,20 @@ func TestFlushPeerSeenFallbackReturnsErrorOnPeersFailureAndScrubsOfflinePins(t *
 	// Nit #1: When ps.Peers(ctx) errors on fallback store, FlushPeerSeen must NOT drop pin updates via UpdatePeerSeen;
 	// it must return the error and requeue the pending pin update for retry.
 	ps := &failingFallbackPeerStore{peersErr: errors.New("db unavailable")}
-	ms := newTestMeshHandle()
-	p := db.Peer{HubID: "hub-b", Name: "B", FP: fpB1, FPNext: fpB2, CredentialID: "dev_b", Token: "sealed:b"}
-	(*ms.Peers)["hub-b"] = p
-	(*ms.SeenPending)["hub-b"] = p
+	p := newTestPeer(&stubPeerHost{id: "hub-a", name: "A"})
+	row := db.Peer{HubID: "hub-b", Name: "B", FP: fpB1, FPNext: fpB2, CredentialID: "dev_b", Token: "sealed:b"}
+	p.SetPeer(row)
+	p.QueueSeenPending(row)
 
-	FlushPeerSeen(context.Background(), ms, ps)
+	p.flushPeerSeenWithStore(context.Background(), ps)
 	if ps.updateSeenCalls != 0 {
 		t.Fatalf("fallback called UpdatePeerSeen (%d times) after Peers() error", ps.updateSeenCalls)
 	}
-	if _, requeued := (*ms.SeenPending)["hub-b"]; !requeued {
-		t.Fatal("failed fallback pin flush was not requeued in SeenPending")
+	p.mu.Lock()
+	_, requeued := p.seenPending["hub-b"]
+	p.mu.Unlock()
+	if !requeued {
+		t.Fatal("failed fallback pin flush was not requeued in seenPending")
 	}
 
 	// Nit #3: Offline paired peer pins scrubbed uniformly by ResolvedMemberPins.

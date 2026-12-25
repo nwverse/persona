@@ -46,14 +46,9 @@ type LogicalDeviceState struct {
 	watches    map[[2]string]json.RawMessage
 	// subagentWatches and subagentFollows are bound by public id (logical_subagents.go).
 	subagentWatches, subagentFollows map[[2]string]subagentBinding
-	// handoffs holds back, for a while, a handoff for the defaults that failed (follow_handoff.go).
-	handoffs convswitch.FollowHandoffs
 	// recentStarts keeps newly started assistant conversations visible until the node's full sessions.list catches up.
 	recentStarts fleetinventory.RecentStarts
 }
-
-// FollowHandoffs is the shared follow-handoff book the root follow path passes to the switch planner.
-func (c *Component) FollowHandoffs() *convswitch.FollowHandoffs { return &c.logical.handoffs }
 
 // SetSessionWatch records (watch) or clears (unwatch) one session.watch payload under the state lock.
 func (c *Component) SetSessionWatch(machine, id string, raw json.RawMessage, watch bool) {
@@ -980,18 +975,8 @@ func (s *Component) IdleSwitchTarget(ctx context.Context, c *db.LogicalConversat
 	}
 	// A batch owns its own settlement. In particular a usage-limit fallback
 	// must wait for the first real input, even on a pristine target.
-	state, _, err := book.Load(ctx)
-	if err != nil {
-		return false
-	}
-	for _, batch := range state.Batches {
-		for _, item := range batch.Items {
-			if item.Machine == c.MachineID && item.ConversationID == c.SessionID && item.OperationID == op.OperationID {
-				return false
-			}
-		}
-	}
-	return true
+	owned, err := book.BatchOwnsOperation(ctx, c.MachineID, c.SessionID, op.OperationID)
+	return err == nil && !owned
 }
 
 // CheckSwitchControl runs on the conversation read under the execution lease.

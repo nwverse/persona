@@ -62,6 +62,20 @@ func (s *Service) waitAgentReply(ctx context.Context, receipt, inputID string, w
 	text, _ := agentwait.Wait(ctx, s, receipt, inputID, wait, agentWaitPoll, target, questionSummary)
 	return text
 }
+
+// resolveSendReplyWake is the root's fact gathering for an omitted reply_wake;
+// the decision itself lives in agentwait.ResolveDefaultReplyWake.
+func (s *Service) resolveSendReplyWake(ctx context.Context, self, machine, session string, omitted, handoff bool, target proto.Session) (agentwait.ReplyWakePolicy, bool) {
+	cfg := s.settings(ctx)
+	facts := agentwait.NewDefaultReplyWakeFacts(
+		omitted, handoff, false, cfg.AgentReplyWakeDefault, s.supervisionMode(ctx), false, target.Loop != nil)
+	if t, ok := s.taskOf(ctx, machine, session); ok {
+		facts = facts.WithSupervisedTask(s.effectiveSupervisor(ctx, cfg, t) == self, t.Supervision.parking() != nil)
+	}
+	policy, applied := agentwait.ResolveDefaultReplyWake(facts)
+	return policy, applied
+}
+
 func (s *Service) trackAgentSendReplyWait(ctx context.Context, self, machine string, pre proto.Session, sentAt time.Time, inputIDs ...string) {
 	s.trackAgentSendReplyWaitWithPolicy(ctx, self, machine, pre, sentAt, agentwait.NewReplyWakePolicy(agentwait.ReplyWakeImmediate), inputIDs...)
 }
