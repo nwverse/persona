@@ -2,10 +2,12 @@ package hooks
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -60,6 +62,60 @@ func TestAskOnceWithoutHubKeepsResumableCardAlive(t *testing.T) {
 			if got := errors.Is(err, ErrDisconnected); got != tc.wantGone {
 				t.Fatalf("ErrDisconnected = %v (%v), want %v", got, err, tc.wantGone)
 			}
+		})
+	}
+}
+
+// An ask that ends because the node stops is not given up: its card is not withdrawn, and whoever asked asks the next
+// node. One its own caller ends is withdrawn. A card that cannot be asked for again is, in both cases.
+func TestAskOfAStoppingNodeKeepsItsCard(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		resumable, stopped bool
+		kept               bool
+	}{
+		{"the node stops", true, true, true},
+		{"the caller goes", true, false, false},
+		{"the node stops, no stable id", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hubEnd, nodeEnd := net.Pipe()
+			hub, node := rpc.New("h", hubEnd), rpc.New("n", nodeEnd)
+			asked, withdrawn := make(chan struct{}), make(chan struct{}, 1)
+			hub.OnRequest = func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
+				close(asked)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			hub.OnEvent = func(string, json.RawMessage) { withdrawn <- struct{}{} }
+			go func() { _ = hub.Serve(t.Context(), hubEnd) }()
+			go func() { _ = node.Serve(t.Context(), nodeEnd) }()
+			life, stop := context.WithCancel(t.Context())
+			ctx, end := context.WithCancel(WithNodeLife(life, life))
+			defer end()
+			go func() {
+				<-asked
+				if tc.stopped {
+					stop()
+				} else {
+					end()
+				}
+			}()
+			_, ok, err := (&Authorizer{}).Authorize(ctx, node, proto.Interaction{ID: "ix", Resumable: tc.resumable, ExpiresAt: time.Now().Add(time.Hour)}, "")
+			if ok || errors.Is(err, ErrDisconnected) != tc.kept {
+				t.Fatalf("the ask ended with %v, %v", ok, err)
+			}
+			select {
+			case <-withdrawn: // written before Authorize returned
+				if tc.kept {
+					t.Fatal("the card was withdrawn")
+				}
+			case <-time.After(map[bool]time.Duration{true: 50 * time.Millisecond, false: 10 * time.Second}[tc.kept]):
+				if !tc.kept {
+					t.Fatal("the card was not withdrawn")
+				}
+			}
+			stop()
 		})
 	}
 }

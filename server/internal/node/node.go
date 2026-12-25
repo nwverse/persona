@@ -876,7 +876,7 @@ func (n *Node) prepareAgentFiles() {
 func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *localServices) error {
 	ctx, cancel := context.WithCancel(tuisubmit.WithInputReportWake(ctx))
 	defer cancel()
-	n.serveCtx = ctx
+	n.serveCtx = hooks.WithNodeLife(ctx, ctx)
 	defer n.releaseReadonlyReports() // standalone ends grants; resident shares them through carry
 	if n.keeper() != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
@@ -991,7 +991,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	if local == nil {
 		startLocalSession()
 	} else {
-		retire := local.hooks.activate(ctx, n, startLocalSession)
+		retire := local.hooks.activate(n.serveCtx, n, startLocalSession)
 		defer retire()
 	}
 	if detachRuntime != nil {
