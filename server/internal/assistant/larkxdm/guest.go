@@ -211,9 +211,10 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		return nil
 	}
 	rec := b.records[k]
-	if rec != nil && rec.RequestID == requestID && (rec != seen || rec.RequestID != seenRequest || rec.State != seenState || !rec.At.Equal(seenAt)) {
-		// Another hand-over of this same request took it while the lock was released and is starting it: this one
-		// must not start it twice.
+	if rec != nil && rec.RequestID == requestID && rec.State != "failed" &&
+		(rec != seen || rec.RequestID != seenRequest || rec.State != seenState || !rec.At.Equal(seenAt)) {
+		// While the lock was released, this same request moved on in another hand-over of it (taken and being started,
+		// or already further): this one must not start it twice. A start of it that failed meanwhile is retried here.
 		b.mu.Unlock()
 		return nil
 	}

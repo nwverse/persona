@@ -259,8 +259,8 @@ func TestARepeatedHandOverReadsNoSettings(t *testing.T) {
 	}
 }
 
-// While one hand-over reads the switch and this computer's name outside the book's lock, another hand-over of the
-// same request takes it and starts it. The first sees that when it locks again and does not start the request twice.
+// While one hand-over reads this computer's name outside the book's lock, another hand-over of the same request
+// takes it and starts it. The first sees that when it locks again and does not start the request twice.
 func TestAHandOverTakenMeanwhileStartsOnce(t *testing.T) {
 	ctx := context.Background()
 	h := &slowMachineHost{testHost: &testHost{store: &testStore{}}, entered: make(chan struct{}), release: make(chan struct{})}
@@ -318,5 +318,39 @@ func TestAHandOverTakenMeanwhileStartsOnce(t *testing.T) {
 	if len(h.startReqs) != 1 || len(h.starts) != 1 || rec == nil || !rec.Started || rec.RequestID != "om_twice" {
 		t.Fatalf("starts %d, prompts and sends %d, record %+v; want the request started once and nothing else sent",
 			len(h.startReqs), len(h.starts), rec)
+	}
+}
+
+// A start of the same request that fails while this hand-over reads outside the lock is retried by this hand-over,
+// not taken for one that goes on.
+func TestAHandOverRetriesAStartThatFailedMeanwhile(t *testing.T) {
+	ctx := context.Background()
+	h := &slowMachineHost{testHost: &testHost{store: &testStore{}}, entered: make(chan struct{}), release: make(chan struct{})}
+	s := &Service{newID: h.allocSessionID}
+	s.Bind(h)
+	b := s.larkxDMBook()
+	turn := basePhase1Turn()
+	turn.RequestID = "om_retry"
+	k := key(string(turn.SenderID), string(turn.ChatID))
+	b.records = map[string]*record{k: {Key: k, ChatID: string(turn.ChatID), SenderID: string(turn.SenderID),
+		SessionID: "sess_old", RequestID: "om_retry", State: stateAsked, Mode: "auto", At: time.Now()}}
+	b.loaded = true
+
+	done := make(chan error, 1)
+	go func() { done <- s.Start(ctx, turn) }()
+	select {
+	case <-h.entered:
+	case err := <-done:
+		t.Fatalf("the hand-over did not read the computer's name: %v", err)
+	}
+	b.mu.Lock()
+	b.records[k].State = "failed" // the earlier start of this request failed meanwhile
+	b.mu.Unlock()
+	close(h.release)
+	if err := <-done; err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if len(h.startReqs) != 1 || !b.records[k].Started {
+		t.Fatalf("starts %d, record %+v; want the request started by the retry", len(h.startReqs), b.records[k])
 	}
 }
