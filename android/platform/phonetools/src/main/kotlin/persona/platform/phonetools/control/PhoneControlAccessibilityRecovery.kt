@@ -94,10 +94,24 @@ object PhoneControlAccessibilityRecovery {
     @Volatile
     var onStateChanged: (() -> Unit)? = null
 
+    /**
+     * Test-only interleaving point invoked inside [setMasterSwitch] after the owner check and before the mirror
+     * write, while the same monitor is held. It lets a test run a teardown between the check and the write
+     * deterministically; production leaves it null.
+     */
+    @Volatile
+    var ownerCheckPassedForTest: (() -> Unit)? = null
+
     private var processStartWallMillis: Long = System.currentTimeMillis()
 
-    /** Scopes erased in this process; a late write from their closing runtime must not resurrect the mirror. */
+    /** Scopes whose storage was erased in this process; late writes to them must never resurrect the mirror. */
     private val erasedScopes = mutableSetOf<String>()
+
+    /** Runtime token currently bound to each storage scope; reopening a retained scope registers a fresh token. */
+    private val activeRuntimeTokens = mutableMapOf<String, Any>()
+
+    /** Tokens of runtimes closed while their storage scope was retained; their late writes are rejected. */
+    private val retiredRuntimeTokens = mutableSetOf<Any>()
 
     /** True after the active pairing was erased until a new pairing binds; a system service rebind must not recreate intent. */
     @Volatile
@@ -118,7 +132,9 @@ object PhoneControlAccessibilityRecovery {
     }
 
     /**
-     * Binds the process-wide mirror to the pairing scope whose runtime is live.
+     * Binds the process-wide mirror to the pairing scope whose runtime is live. [runtimeToken] identifies the exact
+     * runtime instance: closing and reopening a group with the same persistent storage scope (for example replacing
+     * its home hub) retires only the old token, so the reopened runtime can bind again.
      *
      * - Same scope (process restart, update): keep the persisted record so recovery survives.
      * - Same hub, new generation: re-pairing. Drop the inherited intent so the new pairing needs its own system
@@ -128,7 +144,11 @@ object PhoneControlAccessibilityRecovery {
      * - No owner yet (first bind after upgrading from a build without owner tracking): adopt the existing record.
      */
     @Synchronized
-    fun bindPairing(context: Context, scope: HubScope) {
+    fun bindPairing(context: Context, scope: HubScope, runtimeToken: Any? = null) {
+        if (runtimeToken != null) {
+            activeRuntimeTokens[scope.path] = runtimeToken
+            retiredRuntimeTokens.remove(runtimeToken)
+        }
         val preferences = prefs(context)
         val current = ownerScope(preferences)
         if (current == scope) {
@@ -153,62 +173,95 @@ object PhoneControlAccessibilityRecovery {
      * gate recovery before DataStore loads. A switch change also refreshes any reminder already on screen. Writes
      * from an erased pairing or a runtime replaced by a newer pairing are ignored, so a closing runtime cannot
      * resurrect the mirror after unpairing.
+     *
+     * Owner validation and the mirror write share one monitor section: a teardown cannot run between the check and
+     * the write. The state callback is invoked after the lock is released, so it cannot re-enter this object while
+     * the teardown lock is held.
      */
-    fun setMasterSwitch(context: Context, enabled: Boolean, owner: HubScope? = null) {
-        if (!acceptsOwner(context, owner)) return
-        if (mirrorMasterSwitch(context, enabled, editedInApp = true, owner = owner)) onStateChanged?.invoke()
+    fun setMasterSwitch(
+        context: Context,
+        enabled: Boolean,
+        owner: HubScope? = null,
+        runtimeToken: Any? = null,
+    ) {
+        val changed = synchronized(this) {
+            if (!acceptsOwnerLocked(context, owner, runtimeToken)) return
+            ownerCheckPassedForTest?.invoke()
+            mirrorMasterSwitch(context, enabled, editedInApp = true, owner = owner)
+        }
+        if (changed) onStateChanged?.invoke()
     }
 
     /**
-     * Explicit pairing erasure. [scope] null means every pairing was removed (disconnect, last group deleted,
-     * credential revocation of the last group, or replacing the pairing): the switch mirror, the device-level intent
-     * and the reminder are all dropped. A non-null [scope] removes one group/hub while other pairings may remain:
-     * only its late writes are rejected and, when it owned the live mirror, the stale master value is cleared; the
-     * intent stays because the system service is a device-level grant and a surviving pairing may own it.
+     * Explicit pairing erasure or group teardown. [scope] null means every pairing was removed (disconnect, last group
+     * deleted, credential revocation of the last group, or replacing the pairing): the switch mirror, the
+     * device-level intent and the reminder are all dropped. A non-null [scope] closes one group/hub while other
+     * pairings may remain: the closing runtime's token is retired and, when it owned the live mirror, the stale master
+     * value is cleared; the intent stays because the system service is a device-level grant and a surviving pairing
+     * may own it.
+     *
+     * [storageRetained] describes the close in [persona.android.di.ConnectionRuntime.applyLocked]: true when the
+     * group is closing but its persistent storage may reopen (replacing the home hub); the scope is then not put on
+     * the permanent erase list, and only the retired runtime instance's late writes are rejected. False (the default)
+     * means the scope's storage was erased for good, matching `Erase.All`.
      *
      * Runtime close alone (hub switch, process death, update) never calls this, so update/restart recovery survives.
      */
-    @Synchronized
-    fun onPairingClosed(context: Context, scope: HubScope?) {
-        val preferences = prefs(context)
-        val owner = ownerScope(preferences)
-        if (scope == null) {
-            if (owner != null) erasedScopes += owner.path
-            preferences.edit()
-                .remove(KEY_OWNER_HUB)
-                .remove(KEY_OWNER_GENERATION)
-                .remove(KEY_MASTER_KNOWN)
-                .remove(KEY_MASTER_ENABLED)
-                .remove(KEY_INTENT)
-                .putBoolean(KEY_UNPAIRED, true)
-                .apply()
-            unpairedInProcess = true
-            onStateChanged?.invoke()
-            return
+    fun onPairingClosed(context: Context, scope: HubScope?, storageRetained: Boolean = false) {
+        val notify = synchronized(this) {
+            val preferences = prefs(context)
+            val owner = ownerScope(preferences)
+            if (scope == null) {
+                if (owner != null) erasedScopes += owner.path
+                activeRuntimeTokens.values.forEach { retiredRuntimeTokens += it }
+                activeRuntimeTokens.clear()
+                preferences.edit()
+                    .remove(KEY_OWNER_HUB)
+                    .remove(KEY_OWNER_GENERATION)
+                    .remove(KEY_MASTER_KNOWN)
+                    .remove(KEY_MASTER_ENABLED)
+                    .remove(KEY_INTENT)
+                    .putBoolean(KEY_UNPAIRED, true)
+                    .apply()
+                unpairedInProcess = true
+                true
+            } else {
+                activeRuntimeTokens.remove(scope.path)?.let { retiredRuntimeTokens += it }
+                if (!storageRetained) erasedScopes += scope.path
+                if (owner != null && owner != scope) {
+                    // Another group owns the live mirror; only retire this runtime's token.
+                    false
+                } else {
+                    // The current owner went away (for example its group was deleted or its home hub replaced and the
+                    // group is about to reopen with the same storage). Clear only the master mirror; the next live
+                    // runtime writes its own value. Do not mark unpaired: other pairings can still own the grant.
+                    preferences.edit()
+                        .remove(KEY_OWNER_HUB)
+                        .remove(KEY_OWNER_GENERATION)
+                        .remove(KEY_MASTER_KNOWN)
+                        .remove(KEY_MASTER_ENABLED)
+                        .apply()
+                    true
+                }
+            }
         }
-
-        if (owner != null && owner != scope) {
-            erasedScopes += scope.path
-            return
-        }
-        erasedScopes += scope.path
-        // The current owner went away (for example its group was deleted and another group is about to bind).
-        // Clear only the master mirror; the next live runtime writes its own value. Do not mark unpaired: other
-        // pairings can still own the device-level service grant.
-        preferences.edit()
-            .remove(KEY_OWNER_HUB)
-            .remove(KEY_OWNER_GENERATION)
-            .remove(KEY_MASTER_KNOWN)
-            .remove(KEY_MASTER_ENABLED)
-            .apply()
-        onStateChanged?.invoke()
+        if (notify) onStateChanged?.invoke()
     }
 
-    @Synchronized
-    private fun acceptsOwner(context: Context, owner: HubScope?): Boolean {
+    private fun acceptsOwnerLocked(
+        context: Context,
+        owner: HubScope?,
+        runtimeToken: Any? = null,
+    ): Boolean {
         if (isUnpaired(context)) return false
         if (owner == null) return true
+        // A scope whose storage was erased for good is rejected for every runtime, including a late token.
         if (erasedScopes.contains(owner.path)) return false
+        if (runtimeToken != null) {
+            if (retiredRuntimeTokens.contains(runtimeToken)) return false
+            val active = activeRuntimeTokens[owner.path]
+            if (active != null && active != runtimeToken) return false
+        }
         val current = ownerScope(prefs(context))
         return current == null || current == owner
     }
@@ -260,13 +313,15 @@ object PhoneControlAccessibilityRecovery {
      * wants it. The system service has no pairing scope; after an explicit unpair its rebind must not recreate the
      * intent until a new pairing's runtime binds and enables the master switch.
      */
-    @Synchronized
     fun onServiceConnected(context: Context) {
-        wasListed = true
-        if (PrivacySafePauseStore.isPaused(context)) return
-        if (!acceptsOwner(context, null)) return
-        setIntent(context, Intent.Wanted)
-        onStateChanged?.invoke()
+        val changed = synchronized(this) {
+            wasListed = true
+            if (PrivacySafePauseStore.isPaused(context)) return@synchronized false
+            if (!acceptsOwnerLocked(context, null)) return@synchronized false
+            setIntent(context, Intent.Wanted)
+            true
+        }
+        if (changed) onStateChanged?.invoke()
     }
 
     /**
@@ -301,21 +356,23 @@ object PhoneControlAccessibilityRecovery {
     }
 
     /** Handles an actual transition of our component. Other services can edit this list independently. */
-    @Synchronized
     fun onSystemListChanged(context: Context) {
-        val listed = isListed(context) ?: return
-        if (listed == wasListed) return
-        wasListed = listed
-        if (!listed && !PrivacySafePauseStore.isPaused(context) && intent(context) == Intent.Wanted) {
-            onComponentRemoved(context)
+        val changed = synchronized(this) {
+            val listed = isListed(context) ?: return@synchronized false
+            if (listed == wasListed) return@synchronized false
+            wasListed = listed
+            if (!listed && !PrivacySafePauseStore.isPaused(context) && intent(context) == Intent.Wanted) {
+                onComponentRemovedLocked(context)
+            }
+            true
         }
-        onStateChanged?.invoke()
+        if (changed) onStateChanged?.invoke()
     }
 
-    private fun onComponentRemoved(context: Context) {
+    private fun onComponentRemovedLocked(context: Context) {
         val windowStart = recoveryWindowStart(context)
         if (withinRecentChangeWindow(windowStart)) {
-            restore(context, windowStart = windowStart)
+            restoreLocked(context, windowStart = windowStart)
         } else {
             setIntent(context, Intent.DisabledByUser)
         }
@@ -369,9 +426,9 @@ object PhoneControlAccessibilityRecovery {
     /**
      * Brings the service back when the person wanted it, the master switch is on and it is currently off. Writes the
      * whole enabled-services list back with only this component added, preserving every other app's services.
+     * Caller holds this object's monitor.
      */
-    @Synchronized
-    private fun restore(
+    private fun restoreLocked(
         context: Context,
         masterEnabled: Boolean? = null,
         windowStart: Long = recoveryWindowStart(context),
@@ -419,8 +476,9 @@ object PhoneControlAccessibilityRecovery {
         masterEnabled: Boolean? = null,
         legacyMasterEnabled: Boolean? = null,
         owner: HubScope? = null,
+        runtimeToken: Any? = null,
     ): Outcome {
-        if (!acceptsOwner(context, owner)) return Outcome.NotWanted
+        if (!acceptsOwnerLocked(context, owner, runtimeToken)) return Outcome.NotWanted
         // The caller refreshes after recovery, so loading an enabled switch does not flash a reminder first.
         if (masterEnabled != null) mirrorMasterSwitch(context, masterEnabled, owner = owner)
         if (PrivacySafePauseStore.isPaused(context)) return Outcome.Paused
@@ -449,7 +507,7 @@ object PhoneControlAccessibilityRecovery {
             if (legacyMasterEnabled == null) return Outcome.NotWanted
             if (!migrateFromLegacy(context, legacyMasterEnabled)) return Outcome.NotWanted
         }
-        return if (restore(context, master)) Outcome.Restored else Outcome.RestoreFailed
+        return if (restoreLocked(context, master)) Outcome.Restored else Outcome.RestoreFailed
     }
 
     /** True when the shared reminder should currently mention remote control. */
@@ -492,6 +550,9 @@ object PhoneControlAccessibilityRecovery {
         onStateChanged = null
         processStartWallMillis = System.currentTimeMillis()
         erasedScopes.clear()
+        activeRuntimeTokens.clear()
+        retiredRuntimeTokens.clear()
+        ownerCheckPassedForTest = null
         unpairedInProcess = false
     }
 }
