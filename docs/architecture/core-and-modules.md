@@ -590,8 +590,9 @@ including an official market replacement. The old module is not registered along
 
 The [Volcengine speech extension](../extensions/volcengine-speech.md) owns its manifest, form, voices, models, status
 page and service client in `server/extensions/volc`. `server/cmd/volc` runs that same program independently. The host
-binds the standard speech provider's meeting switch to Recording settings. Only the setup offer (`hub-volc_extension.setup_*`)
-stays in the hub's catalogs. Voice remains a separate extension. `volc` is also the first id of `modapi.ExtensionModules` ("Modules from extensions" below): once the
+binds the standard speech provider's meeting switch to Recording settings. The hub keeps only the read-only
+`GET /api/v1/extensions/-/speech-setup` readiness route for rolling-upgrade clients; no vendor wording stays in its catalogs
+(#41174). Voice remains a separate extension. `volc` is also the first id of `modapi.ExtensionModules` ("Modules from extensions" below): once the
 official market's `volc` package is installed (handed off from the built-in, or on a build without the module), that
 package decides `module.volc`, on while it is enabled with both `transcription/volc` and `speech/volc` on; until
 then the built-in module's flag stands as before.

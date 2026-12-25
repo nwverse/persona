@@ -11,7 +11,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PlanSnapshot } from "../../lib/plan-snapshot-wire";
 import type { Item, PlanInfo } from "../../lib/types";
-import type { Segment, UserMessage } from "../../lib/turns";
+import { segments, type Segment, type UserMessage } from "../../lib/turns";
 import type { Todo } from "../../lib/work-groups";
 import { emptyTaskIndex } from "../../lib/tasks";
 import { ChatContext, type ChatContextValue } from "./chat-context";
@@ -89,6 +89,34 @@ const enter = (el: Element) => act(() => el.dispatchEvent(new MouseEvent("mouseo
 const leave = (el: Element) => act(() => el.dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })));
 const press = (el: Element) => act(() => el.dispatchEvent(new Event("pointerdown", { bubbles: true })));
 const key = (k: string, at: Element = document.body) => act(() => at.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })));
+
+const PROCESS_BLOCKS_REGION = "core/message.process-blocks";
+const WORK_STEPS_BLOCK = "core/message.work-steps";
+const PROCESS_BLOCK_IDS = [
+  "core/message.thinking-block",
+  WORK_STEPS_BLOCK,
+  "core/message.answer-body",
+  "core/message.turn-sources",
+  "core/message.turn-changes",
+];
+/** Governs `core/message.work-steps` hidden while the other blocks keep their default pinned visibility. */
+const setWorkStepsHiddenPlacements = () => {
+  const baselineEntries = PROCESS_BLOCK_IDS.map((id) => ({ id, visibility: "pinned" as const, binding: { hosts: ["web"] } }));
+  placementState.value = {
+    layout: {
+      owner: { kind: "hub_public", hub_scope: "test", manager_id: "assistant" },
+      revision: "rev-test",
+      baseline: [{ scope: "global", region_id: PROCESS_BLOCKS_REGION, entries: baselineEntries }],
+      overrides: [{
+        scope: "web:regular",
+        region_id: PROCESS_BLOCKS_REGION,
+        entries: [{ id: WORK_STEPS_BLOCK, visibility: "hidden" as const, binding: { hosts: ["web"] } }],
+        order: PROCESS_BLOCK_IDS,
+      }],
+    },
+    recommendation: { digest: "digest-test", baseline: [{ scope: "global", region_id: PROCESS_BLOCKS_REGION, entries: baselineEntries }] },
+  };
+};
 
 describe("the plan chip", () => {
   const plan = { todos, done: 2, total: 5 };
@@ -1111,34 +1139,8 @@ describe("PlanReveal step jumping", () => {
     expect(rows.map((r) => r.tagName)).toEqual(["DIV", "DIV"]);
   });
 
-  it("renders neither call nor planId steps as jump buttons while work steps are hidden", async () => {
-    const region = "core/message.process-blocks";
-    const work = "core/message.work-steps";
-    const blockIds = [
-      "core/message.thinking-block",
-      work,
-      "core/message.answer-body",
-      "core/message.turn-sources",
-      "core/message.turn-changes",
-    ];
-    const baselineEntries = blockIds.map((id) => ({ id, visibility: "pinned", binding: { hosts: ["web"] } }));
-    placementState.value = {
-      layout: {
-        owner: { kind: "hub_public", hub_scope: "test", manager_id: "assistant" },
-        revision: "rev-test",
-        baseline: [{ scope: "global", region_id: region, entries: baselineEntries }],
-        overrides: [{
-          scope: "web:regular",
-          region_id: region,
-          entries: [{ id: work, visibility: "hidden", binding: { hosts: ["web"] } }],
-          order: blockIds,
-        }],
-      },
-      recommendation: {
-        digest: "digest-test",
-        baseline: [{ scope: "global", region_id: region, entries: baselineEntries }],
-      },
-    };
+  it("keeps call steps static on PlanPill when work steps are hidden but the plan chip is still present", async () => {
+    setWorkStepsHiddenPlacements();
     const onJumpCall = vi.fn();
     const onJumpPlan = vi.fn();
     const hiddenTodos: Todo[] = [
@@ -1157,6 +1159,36 @@ describe("PlanReveal step jumping", () => {
     );
     await click(pill()!);
     const rows = [...flyout()!.querySelectorAll("[data-todo]")];
+    // The call target is not rendered when work steps are hidden, but the chip itself exists in the thinking block.
+    expect(rows.map((r) => r.tagName)).toEqual(["DIV", "BUTTON", "DIV"]);
+    expect(flyout()!.querySelectorAll("[data-plan-step-jump]")).toHaveLength(1);
+
+    await click(rows[0]);
+    expect(onJumpCall).not.toHaveBeenCalled();
+    await click(rows[1]);
+    expect(onJumpPlan).toHaveBeenCalledWith("p-hidden");
+  });
+
+  it("disables both PlanPill jumps when no plan chip surface exists under hidden work steps", async () => {
+    setWorkStepsHiddenPlacements();
+    const onJumpCall = vi.fn();
+    const onJumpPlan = vi.fn();
+    const hiddenTodos: Todo[] = [
+      { content: "打开工具调用", status: "completed", anchor: { call: "c-hidden" } },
+      { content: "回到计划", status: "in_progress", anchor: { planId: "p-hidden" } },
+      { content: "还没开始", status: "pending" },
+    ];
+    await render(
+      <PlanPill
+        todos={hiddenTodos}
+        planId="p-hidden"
+        hasPlanChip={false}
+        onJumpCall={onJumpCall}
+        onJumpPlan={onJumpPlan}
+      />,
+    );
+    await click(pill()!);
+    const rows = [...flyout()!.querySelectorAll("[data-todo]")];
     expect(rows.map((r) => r.tagName)).toEqual(["DIV", "DIV", "DIV"]);
     expect(flyout()!.querySelectorAll("[data-plan-step-jump]")).toHaveLength(0);
 
@@ -1164,6 +1196,55 @@ describe("PlanReveal step jumping", () => {
     await click(rows[1]);
     expect(onJumpCall).not.toHaveBeenCalled();
     expect(onJumpPlan).not.toHaveBeenCalled();
+  });
+
+  it("gates call jumps on PlanChip but keeps planId jumps reachable when work steps hide under a thinking block", async () => {
+    setWorkStepsHiddenPlacements();
+    const items: Item[] = [
+      { id: "u1#0", seq: 1, role: "user", kind: "text", text: "按计划改", ts: "2026-12-25T00:00:00Z" },
+      { id: "th#0", seq: 2, role: "assistant", kind: "thinking", text: "先理清步骤", ts: "2026-12-25T00:00:01Z" },
+      {
+        id: "tw#0", seq: 3, role: "assistant", kind: "tool_use", tool_name: "TodoWrite", tool_use_id: "c-tw",
+        tool_input: { todos }, ts: "2026-12-25T00:00:02Z",
+      },
+      { id: "tw-r#0", seq: 4, role: "user", kind: "tool_result", tool_use_id: "c-tw", text: "ok", ts: "2026-12-25T00:00:03Z" },
+    ];
+    const seg = segments(items)[0]!;
+    const derived = latestPlan([seg])!;
+    const plan = {
+      ...derived,
+      todos: derived.todos.map((todo, i) => {
+        if (i === 0) return { ...todo, anchor: { call: "c-tw" } };
+        if (i === 1) return { ...todo, anchor: { planId: derived.id } };
+        return todo;
+      }),
+    };
+    const ctx: ChatContextValue = { tasks: emptyTaskIndex(), subagents: [], scope: "plan-think-gate:", lineStyle: "agents" };
+    await render(
+      <div data-chat-scroll>
+        <ChatContext.Provider value={ctx}>
+          <SegmentView seg={seg} live mid="m" sid="s" expandFold={async () => {}} plan={plan} />
+        </ChatContext.Provider>
+      </div>,
+    );
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    // The chip is still rendered inside the visible thinking block (SegmentView thinkingProps).
+    expect(chip()).not.toBeNull();
+    await click(chip()!);
+    const rows = [...flyout()!.querySelectorAll("[data-todo]")];
+    expect(rows).toHaveLength(derived.todos.length);
+    // call target absent (work nodes hidden) → static; planId target is the chip itself → jumpable.
+    expect(rows[0]!.tagName).toBe("DIV");
+    expect(rows[1]!.tagName).toBe("BUTTON");
+    expect(rows[2]!.tagName).toBe("DIV");
+    const jumpButtons = [...flyout()!.querySelectorAll<HTMLElement>("[data-plan-step-jump]")];
+    expect(jumpButtons).toHaveLength(1);
+    expect(jumpButtons[0]!.dataset.planAnchor).toBe(derived.id);
+
+    await click(rows[1]!);
+    // The planId jump is accepted by the chip surface; focus stays on the trigger as the target is the chip itself.
+    expect(flyout()).toBeNull();
   });
 
   it("provides concise jump_step copy in en, zh-Hans, and ja without touching startup-namespaces.json", async () => {

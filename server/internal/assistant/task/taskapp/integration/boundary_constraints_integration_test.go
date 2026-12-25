@@ -16,8 +16,31 @@ func TestTaskPlanBoundaryConstraintsFlowAndHubGate(t *testing.T) {
 	h.setSessions("server",
 		proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, Cwd: "/home/server/.persona/assistant"},
 	)
-	s := newService(assistant.Options{Hub: h, Devices: devices.New(devices.Options{}), Logf: func(string, ...any) {}})
+	st := newDecisionOnlyStore()
+	s := newService(assistant.Options{Hub: h, Devices: devices.New(devices.Options{}), Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}})
 	requireCleanupHTTP(t, s, http.MethodPut, "/api/v1/assistant", map[string]string{"machine_id": "server", "main": "conv1"})
+
+	// 0. Legacy node without BoundaryConstraints capability must fail closed for constrained tasks
+	// while still allowing unconstrained tasks (plain-text out_of_bounds only).
+	if _, err := runToolJSON(t, s, "conv1", "task_plan", map[string]any{"tasks": []map[string]any{{
+		"title": "Constrained on legacy node", "readonly": false, "role": "worker",
+		"machine": "box", "cwd": "/code/app", "workspace": "none",
+		"why": "box has the repo", "user_requested": true,
+		"prompt": "Check files.", "done_when": []string{"Checked"},
+		"boundary_constraints": map[string]any{"no_git_push_merge": true},
+	}}}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "boundary_constraints") {
+		t.Fatalf("expected legacy node refusal for constrained task, got %v", err)
+	}
+	if h.cleanupStarts() != 0 {
+		t.Fatalf("legacy node must not receive session.start for constrained task, got %d starts", h.cleanupStarts())
+	}
+
+	// Enable boundary_constraints capability on box for the full enforcement flow.
+	for i := range h.devices {
+		if h.devices[i].ID == "box" {
+			h.devices[i].BoundaryConstraints = true
+		}
+	}
 
 	// 1. Contradictory boundary_constraints fails closed before creating any plan.
 	if _, err := runToolJSON(t, s, "conv1", "task_plan", map[string]any{"tasks": []map[string]any{{
@@ -130,27 +153,83 @@ func TestTaskPlanBoundaryConstraintsFlowAndHubGate(t *testing.T) {
 		}
 	}
 
+	// Hub gate enforces writable_roots on file_transfer even when no_file_writes is false.
+	for _, badTransfer := range []map[string]any{
+		{"direction": "fetch", "machine": "server", "path": "/tmp/a.txt", "dest": "/code/app/other/a.txt"},
+		{"direction": "fetch", "machine": "server", "path": "/tmp/a.txt", "dest": "/code/app/docs/../secret.txt"},
+		{"direction": "fetch", "machine": "server", "path": "/tmp/a.txt"},
+		{"direction": "send", "machine": "server", "path": "/code/app/docs/a.txt", "dest": "/tmp/a.txt"},
+	} {
+		tr := callWorkerMCP("file_transfer", badTransfer)
+		if !tr.IsError || !strings.Contains(toolText(tr), "writable_roots") {
+			t.Fatalf("hub gate should deny file_transfer %+v with writable_roots, got isError=%v text=%q", badTransfer, tr.IsError, toolText(tr))
+		}
+	}
+	trInRoot := callWorkerMCP("file_transfer", map[string]any{
+		"direction": "fetch", "machine": "server", "path": "/tmp/a.txt", "dest": "/code/app/docs/report.md",
+	})
+	if strings.Contains(toolText(trInRoot), "boundary_constraints") {
+		t.Fatalf("in-root file_transfer should pass boundary_constraints gate, got %q", toolText(trInRoot))
+	}
+
 	// Hub gate allows internal supervision reporting (todo_decisions).
 	trAllow := callWorkerMCP("todo_decisions", map[string]any{})
 	if trAllow.IsError && strings.Contains(toolText(trAllow), "boundary_constraints") {
 		t.Fatalf("hub gate unexpectedly blocked todo_decisions: %q", toolText(trAllow))
 	}
 
-	// 5. Legacy plain-text out_of_bounds without boundary_constraints remains 100% compatible.
+	// 5. Owner todo handoff preserves boundary_constraints and refuses legacy target machines fail-closed.
+	h.devices = append(h.devices,
+		assistant.Device{ID: "legacy-box", Name: "LegacyBox", Home: "/example/home", Online: true, Reachable: true, ClaudeVersion: "2.1.0", BoundaryConstraints: false},
+		assistant.Device{ID: "box2", Name: "Box2", Home: "/example/home", Online: true, Reachable: true, ClaudeVersion: "2.1.0", BoundaryConstraints: true},
+	)
+	h.setSessions("box", proto.Session{
+		SessionID: workerSession, MachineID: "box", Status: proto.StatusIdle, Cwd: "/code/app", Launcher: "claude", PermissionMode: "bypassPermissions",
+	})
+	legacyHandoffCode, legacyHandoffBody := resumeHTTPJSON(t, s, http.MethodPost, "/api/v1/todos/"+todoID+"/handoff", map[string]any{
+		"machine": "legacy-box", "launcher": "claude",
+	})
+	if legacyHandoffCode == http.StatusOK {
+		t.Fatalf("handoff of constrained todo onto legacy node must fail closed, got 200 %s", legacyHandoffBody)
+	}
+	if h.cleanupStarts() != 1 {
+		t.Fatalf("rejected handoff to legacy node must not start replacement session, got %d starts", h.cleanupStarts())
+	}
+
+	handoffCode, handoffBody := resumeHTTPJSON(t, s, http.MethodPost, "/api/v1/todos/"+todoID+"/handoff", map[string]any{
+		"machine": "box2", "launcher": "claude",
+	})
+	if handoffCode != http.StatusOK {
+		t.Fatalf("handoff of constrained todo onto capable node failed (%d): %s", handoffCode, handoffBody)
+	}
+	waitWorkspaceCond(t, "handoff replacement started", func() bool { return h.cleanupStarts() == 2 })
+	h.wsMu.Lock()
+	handoffStart := h.backendStarts[1]
+	h.wsMu.Unlock()
+	rawHandoffBC, err := json.Marshal(handoffStart[proto.ParamBoundaryConstraints])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var handoffBC proto.BoundaryConstraints
+	if err := json.Unmarshal(rawHandoffBC, &handoffBC); err != nil || !handoffBC.NoGitPushMerge || !handoffBC.NoOutwardSend || len(handoffBC.WritableRoots) != 1 || handoffBC.WritableRoots[0] != "/code/app/docs" {
+		t.Fatalf("owner todo handoff dropped boundary_constraints: %s (%v)", rawHandoffBC, err)
+	}
+
+	// 6. Legacy plain-text out_of_bounds without boundary_constraints remains 100% compatible even on a legacy node.
 	legacyOut, err := runToolJSON(t, s, "conv1", "task_plan", map[string]any{"tasks": []map[string]any{{
 		"title": "Legacy bounds task", "readonly": false, "role": "worker",
-		"machine": "box", "cwd": "/code/app", "workspace": "none", "permission": "bypassPermissions",
-		"why": "box has the repo", "user_requested": true,
+		"machine": "legacy-box", "cwd": "/code/app", "workspace": "none", "permission": "bypassPermissions",
+		"why": "legacy-box has the repo", "user_requested": true,
 		"prompt":        "Update README.",
 		"done_when":     []string{"README updated"},
 		"out_of_bounds": []string{"Leave other files untouched"},
 	}}})
 	if err != nil {
-		t.Fatalf("legacy out_of_bounds task_plan failed: %v (%s)", err, legacyOut)
+		t.Fatalf("legacy out_of_bounds task_plan on legacy node failed: %v (%s)", err, legacyOut)
 	}
-	waitWorkspaceCond(t, "legacy task to start", func() bool { return h.cleanupStarts() == 2 })
+	waitWorkspaceCond(t, "legacy task to start", func() bool { return h.cleanupStarts() == 3 })
 	h.wsMu.Lock()
-	legacyStart := h.backendStarts[1]
+	legacyStart := h.backendStarts[2]
 	h.wsMu.Unlock()
 	if _, hasBC := legacyStart[proto.ParamBoundaryConstraints]; hasBC {
 		t.Fatalf("legacy task without boundary_constraints should omit %s from start params: %+v", proto.ParamBoundaryConstraints, legacyStart)

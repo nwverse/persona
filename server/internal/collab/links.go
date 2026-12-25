@@ -28,7 +28,7 @@ func (e *Engine) LinkResolution(ctx context.Context, req collabwire.LinkResoluti
 			todos = append(todos, id)
 		}
 	}
-	if len(todos) > collabwire.MaxLinkedTodos || utf8.RuneCountInString(req.DecisionCardRef) > collabwire.MaxCardRefRunes {
+	if len(todos) > collabwire.MaxLinkedTodos || utf8.RuneCountInString(string(req.DecisionCardRef)) > collabwire.MaxCardRefRunes {
 		return collabwire.GroupRun{}, fmt.Errorf("%w: too many links", ErrInvalidInput)
 	}
 	actor, ok, err := e.store.GetMember(ctx, req.GroupID, req.ActorID)
@@ -66,7 +66,7 @@ var proposalLine = lazyre.New("^[-*\\s]*(?i:link (todo|card))\\**\\s*[:\\x{FF1A}
 // linkProposals takes the chair's proposals off the end of its summary: lines of the form "Link todo: <id>" and
 // "Link card: <id>", as its prompt asks for. Lines elsewhere in the text, and more proposals than a resolution holds,
 // are the chair's words and stay.
-func linkProposals(text string) (summary string, todos []wireids.TodoID, card string) {
+func linkProposals(text string) (summary string, todos []wireids.TodoID, card wireids.InteractionID) {
 	lines := strings.Split(strings.TrimSpace(text), "\n")
 	end := len(lines)
 	for ; end > 0; end-- {
@@ -79,10 +79,11 @@ func linkProposals(text string) (summary string, todos []wireids.TodoID, card st
 			break
 		}
 		if strings.EqualFold(m[1], "card") {
-			if card != "" && card != m[2] {
+			id := wireids.InteractionID(m[2])
+			if card != "" && card != id {
 				break
 			}
-			card = m[2]
+			card = id
 			continue
 		}
 		if id := wireids.TodoID(m[2]); !slices.Contains(todos, id) {

@@ -108,10 +108,6 @@ func hasFindingDropOption(options []DecisionOption) bool {
 	return slices.ContainsFunc(options, func(o DecisionOption) bool { return len(o.DropsFindings) > 0 })
 }
 
-func findingDropNotice(l i18n.Lang, i int, o DecisionOption) string {
-	return i18n.T(l, "assistant-reports.finding_drop_option", i18n.Args{"n": i + 1, "label": o.Label, "ids": strings.Join(o.DropsFindings, ", ")})
-}
-
 // Treat every answer on a drop card (including Keep) as owner-only.
 func findingDropCard(question string, options []DecisionOption) bool {
 	_, legacy := taskapp.FindingDropIDs(question)
