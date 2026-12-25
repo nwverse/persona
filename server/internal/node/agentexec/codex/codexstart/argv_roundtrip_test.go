@@ -1,6 +1,4 @@
-//go:build !node_shard || node_codex
-
-package node
+package codexstart
 
 import (
 	"bytes"
@@ -18,6 +16,7 @@ import (
 	"time"
 )
 
+// Migrated verbatim from node/codex_start_argv_test.go (Refs #41307, W13-5F).
 // Unlike a fake pane, this builds a real receiver and runs the production helper
 // through the OS process boundary. On WSL it also executes a Windows PE receiver:
 // CreateProcessW/UTF-16 decoding, not a Linux imitation of Windows quoting.
@@ -44,7 +43,7 @@ func TestCodexStartNativeArgvRoundTrip(t *testing.T) {
 				bin += ".exe"
 			}
 			build := exec.CommandContext(ctx, "go", "build", "-o", bin, "./testdata/codexargv")
-			build.Env = append(withoutEnv(os.Environ(), []string{"GOOS", "GOARCH", "CGO_ENABLED"}), "GOOS="+target, "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
+			build.Env = append(withoutEnvKeys(os.Environ(), []string{"GOOS", "GOARCH", "CGO_ENABLED"}), "GOOS="+target, "GOARCH="+runtime.GOARCH, "CGO_ENABLED=0")
 			if out, err := build.CombinedOutput(); err != nil {
 				t.Fatalf("build native boundary fixture: %v\n%s", err, out)
 			}
