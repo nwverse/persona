@@ -192,7 +192,7 @@ func TestSidebarDerivedNavSettingsHTTPAndTool(t *testing.T) {
 	wBeta := httptest.NewRecorder()
 	betaSvc.ServeHTTP(wBeta, rBeta)
 	var betaState struct {
-		SidebarDerivedNav bool                           `json:"sidebar_derived_nav"`
+		SidebarDerivedNav bool                            `json:"sidebar_derived_nav"`
 		Features          []assistantwire.FeatureDecision `json:"features"`
 	}
 	_ = json.Unmarshal(wBeta.Body.Bytes(), &betaState)

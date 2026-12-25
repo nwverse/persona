@@ -2671,6 +2671,12 @@ func (s *Store) MigrateToSplit(o SplitMigrateOptions) (*SplitMigrateReport, erro
 	rt.ms.finishCommit()
 	s.split = rt
 	s.splitOn.Store(true)
+	if s.S != nil && s.S.Exits != nil {
+		s.kbProjects = entry.SealKBProjects(s.S.Exits.Projects)
+	} else {
+		s.kbProjects = nil
+	}
+	s.kbProjectsLoaded = true
 	s.S.evSidecar = rt.ev
 	s.S.hotSidecar = rt.hot
 	s.S.msSidecar = rt.ms

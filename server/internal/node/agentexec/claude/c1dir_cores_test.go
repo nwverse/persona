@@ -76,15 +76,15 @@ func TestC1AutomaticOnlySources(t *testing.T) {
 }
 
 func TestC1JSONNamesAndSettled(t *testing.T) {
-	got := JSONNames([]string{"b.json", "a.txt", "a.json", "c.JSON"})
+	got := jsonNames([]string{"b.json", "a.txt", "a.json", "c.JSON"})
 	if len(got) != 2 || got[0] != "a.json" || got[1] != "b.json" {
-		t.Fatalf("JSONNames = %v", got)
+		t.Fatalf("jsonNames = %v", got)
 	}
 	now := time.Now()
-	if ListingSettled(now.Add(-time.Hour), now) != true {
+	if listingSettled(now.Add(-time.Hour), now) != true {
 		t.Fatal("old listing is settled")
 	}
-	if ListingSettled(now, now) != false {
+	if listingSettled(now, now) != false {
 		t.Fatal("listing at now is racy")
 	}
 }
@@ -108,10 +108,10 @@ func TestC1SessionFileCacheable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !SessionFileCacheable(st, info) {
+	if !sessionFileCacheable(st, info) {
 		t.Fatal("matching handle identity is cacheable")
 	}
-	if SessionFileCacheable(st, nil) {
+	if sessionFileCacheable(st, nil) {
 		t.Fatal("missing handle identity is not cacheable")
 	}
 }
@@ -121,16 +121,16 @@ func TestC1SettingMapValue(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"model":"m","env":{"ANTHROPIC_MODEL":"claude-x"}}`), &raw); err != nil {
 		t.Fatal(err)
 	}
-	if RawSettingValue(raw, "model") != "m" {
+	if rawSettingValue(raw, "model") != "m" {
 		t.Fatal("flat key")
 	}
-	if RawSettingValue(raw, "env.ANTHROPIC_MODEL") != "claude-x" {
+	if rawSettingValue(raw, "env.ANTHROPIC_MODEL") != "claude-x" {
 		t.Fatal("dotted key")
 	}
-	if RawSettingValue(raw, "env.MISSING") != nil {
+	if rawSettingValue(raw, "env.MISSING") != nil {
 		t.Fatal("missing nested key is nil")
 	}
-	if RawSettingValue(raw, "missing") != nil {
+	if rawSettingValue(raw, "missing") != nil {
 		t.Fatal("missing flat key is nil")
 	}
 }

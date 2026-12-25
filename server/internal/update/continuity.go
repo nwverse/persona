@@ -31,6 +31,43 @@ func (b Build) stableReleasePrefix() (version, bool) {
 	return v, true
 }
 
+// SupersedesMatchesPlan requires every pin declared in the release plan to
+// appear in the manifest with the same commit and semantic version. Extra
+// manifest pins are allowed as explicit additions. The compare normalizes the
+// optional leading "v" and commit hex case.
+func (m *Manifest) SupersedesMatchesPlan(specs []string) error {
+	if len(specs) == 0 {
+		return nil
+	}
+	expected, err := ParseReleasePins(specs)
+	if err != nil {
+		return err
+	}
+	actual := make(map[string]releasePin, len(m.Supersedes))
+	for _, pin := range m.Supersedes {
+		actual[strings.ToLower(pin.Commit)] = pin
+	}
+	for _, want := range expected {
+		got, ok := actual[strings.ToLower(want.Commit)]
+		if !ok {
+			return fmt.Errorf("plan supersedes pin %s is missing from the manifest", want.Commit[:8])
+		}
+		wantVersion, err := parseStableReleaseVersion(want.Version)
+		if err != nil {
+			return fmt.Errorf("plan supersedes version %q: %w", want.Version, err)
+		}
+		gotVersion, err := parseStableReleaseVersion(got.Version)
+		if err != nil {
+			return fmt.Errorf("manifest supersedes version %q: %w", got.Version, err)
+		}
+		if !stableVersionEqual(wantVersion, gotVersion) {
+			return fmt.Errorf("plan supersedes pin %s version %s differs from manifest %s",
+				want.Commit[:8], want.Version, got.Version)
+		}
+	}
+	return nil
+}
+
 func checkNext(served *Manifest, build int64, commit string, isAncestor func(older, newer string) (bool, error),
 	specs []string, candidateVersion, candidateChannel string) error {
 	if served == nil {
@@ -82,14 +119,22 @@ func verifyReleaseContinuity(served *Manifest, build int64, commit, candidateVer
 	if !fullCommitID(served.Commit) {
 		return fmt.Errorf("the served release commit %q must be a full 40-hex id", served.Commit)
 	}
-	if _, err := served.Contains(served.Commit); err != nil {
+	listed, err := served.Contains(served.Commit)
+	if err != nil {
 		return fmt.Errorf("the served manifest's ancestors are missing or unreadable (%w); it cannot attest continuity", err)
+	}
+	if !listed {
+		return fmt.Errorf("the served manifest's ancestors do not contain its own commit %.12s", served.Commit)
 	}
 	for _, pin := range pins {
 		if !strings.EqualFold(pin.Commit, served.Commit) {
 			continue
 		}
-		if pin.Version != served.Version {
+		pinVersion, err := parseStableReleaseVersion(pin.Version)
+		if err != nil {
+			return fmt.Errorf("supersedes pin version %q is invalid: %w", pin.Version, err)
+		}
+		if !stableVersionEqual(pinVersion, servedVersion) {
 			return fmt.Errorf("supersedes pin %.8s version %s does not match served version %s",
 				pin.Commit, pin.Version, served.Version)
 		}

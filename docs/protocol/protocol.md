@@ -6088,6 +6088,10 @@ becomes the next turn).
   attachments back into its composer, once, when it is still the newest message of the chat; other devices only stop
   drawing it. A device that cannot tell it sent it puts nothing back: the words are still in the terminal's input box
   (a message typed on the computer has no sending device), and two composers holding them could send them twice.
+- **An item of the agent's** can be taken back the same way (#41424): the item under the id it had, with `withdrawn: true`
+  and no text. The Orca bridge does so in a catch-up or a push when the first words of a reply turn out to be the line
+  that asks for a page (`docs/integrations/orca.md` "An open chat"): the row then has the page and no words. An app puts
+  the item in the place of the one with its id, as any other, and draws nothing for it.
 - **Sending again**: a send already holds the session input lock. If the background checks ran too early or
   missed that lock, the send can establish the withdrawal itself. Host activity and an explicit Stop also
   allow a new set of checks on the next rest. The node never resubmits a withdrawn message.
