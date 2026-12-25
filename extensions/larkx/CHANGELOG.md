@@ -1,5 +1,14 @@
 # larkx changelog
 
+## 0.11.0 - 2026-12-25
+
+- Set guest triggers, topics and replies per visitor and restrict them by group. Update the hub before adding rules. Both lists start empty.
+
+## 0.10.3 - 2026-12-25
+
+- Retry a visitor request whose first receipt was lost with idempotent success, so the answer target is still registered without starting a second turn.
+- Declare the `plain` guest trigger and `topic_root` field in the public channel contract.
+
 ## 0.10.2 - 2026-12-25
 
 - Catch up on what came in while disconnected instead of only the newest message of each chat (#41600). The feed sync kept the newest message of every chat before it looked for gaps, and the newest kept position is what tells a gap, so only that one message came in and the ones before it were lost for good, also in chats heard from before. Gaps are now closed first, and a chat whose gap could not be fetched keeps it for the next connection.

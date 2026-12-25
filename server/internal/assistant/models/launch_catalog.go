@@ -1901,6 +1901,10 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 	}
 	resolved, pick, err := c.ResolveLaunch(sctx, req)
 	if err != nil {
+		resolved, pick, err = c.successorAfterRefusal(sctx, m, req.Draft.Launcher, err,
+			func() (assistantwire.ResolvedLaunchWire, *TierPick, error) { return c.ResolveLaunch(sctx, req) })
+	}
+	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, nil, err
 	}
 	if req.Draft.Runtime != "" && resolved.Runtime != req.Draft.Runtime {

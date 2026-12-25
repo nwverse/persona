@@ -21,31 +21,38 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// A runtime's requests on their way to the owner and back, over a hub link that drops, a node that restarts and a
-// runtime that reconnects, in random order. The runtime asks as the runtime SDK does, again under the same id whenever
-// its ask was cut off, and now and then for something else under a used id. The hub knows its cards as the manager does
+// A runtime's requests on their way to the owner and back, over a hub link that drops, a node that restarts, a
+// runtime that reconnects and local rules that settle a request on the computer, in random order. The runtime asks as
+// the runtime SDK does, again under the same id whenever its ask was cut off, and now and then for something else under
+// a used id (including requests that differ only in their input fields). The hub knows its cards as the manager does
 // (askround.SameOccurrence): by id and creation time. What must hold:
 //
 //  1. However often a request's ask was cut off by the hub link or the node, it reaches the hub with one creation time,
 //     and the hub never refuses it.
-//  2. A request gets the answer that was given to its own card, and no other: not one given to an earlier request under
-//     its id.
-//  3. A request that was answered was asked of the owner once: its card went up once.
+//  2. A request gets the answer that was given to its own card (or its own local decision), and no other: not one given
+//     to an earlier request under its id.
+//  3. A request that was answered by the owner was asked of the owner once: its card went up once.
 //  4. What is remembered are the requests that wait, and it is gone with them.
 func TestRapidRuntimeCardsOverRestarts(t *testing.T) {
 	dir := t.TempDir()
 	run := 0
 	rapid.Check(t, func(rt *rapid.T) {
 		run++
-		w := &cardWorld{TB: rt, dir: filepath.Join(dir, fmt.Sprint(run)), clock: time.Unix(1_700_000_000, 0).UTC(), cards: map[string]*worldCard{}}
+		w := newCardWorld(rt, filepath.Join(dir, fmt.Sprint(run)))
 		defer w.end()
 		w.nodeStarts()
 		w.runtimeConnects()
+		drawCommand := func() string { return rapid.SampledFrom([]string{"make", "make deploy"}).Draw(rt, "command") }
+		drawFields := func() []proto.Field { return rapid.SampledFrom(worldFieldSchemas).Draw(rt, "fields") }
+		drawLocal := func() localDecision { return rapid.SampledFrom(worldLocalDecisions).Draw(rt, "local decision") }
 		cut := func(happens func()) func(*rapid.T) {
 			return func(*rapid.T) {
 				happens()
 				if rapid.IntRange(0, 2).Draw(rt, "the owner answers meanwhile") == 0 {
 					w.owner(rapid.IntRange(0, 5).Draw(rt, "card"), rapid.Bool().Draw(rt, "allows"))
+				}
+				if rapid.IntRange(0, 2).Draw(rt, "a local rule changes meanwhile") == 0 {
+					w.setLocal(drawCommand(), drawLocal())
 				}
 				w.back()
 			}
@@ -53,10 +60,13 @@ func TestRapidRuntimeCardsOverRestarts(t *testing.T) {
 		rt.Repeat(map[string]func(*rapid.T){
 			"": func(*rapid.T) { w.check() },
 			"the runtime asks": func(*rapid.T) {
-				w.asks(rapid.SampledFrom([]string{"a", "b"}).Draw(rt, "id"), rapid.SampledFrom([]string{"make", "make deploy"}).Draw(rt, "command"))
+				w.asks(rapid.SampledFrom([]string{"a", "b"}).Draw(rt, "id"), drawCommand(), drawFields())
 			},
 			"the owner answers": func(*rapid.T) {
 				w.owner(rapid.IntRange(0, 5).Draw(rt, "card"), rapid.Bool().Draw(rt, "allows"))
+			},
+			"a local rule changes": func(*rapid.T) {
+				w.setLocal(drawCommand(), drawLocal())
 			},
 			"the hub link drops": cut(func() { w.linkDrops() }),
 			"the node restarts":  cut(func() { w.nodeStops() }),
@@ -70,14 +80,28 @@ func TestRapidRuntimeCardsOverRestarts(t *testing.T) {
 	})
 }
 
+var worldFieldSchemas = [][]proto.Field{
+	nil,
+	{{Key: "token", Label: "API token", Secret: true}},
+	{{Key: "token", Label: "API token", Secret: false}},
+	{{Key: "token", Label: "Deploy token", Placeholder: "tok", Secret: true, Optional: true}},
+}
+
+var worldLocalDecisions = []localDecision{
+	{},
+	{active: true, allow: proto.Bool(true)},
+	{active: true, allow: proto.Bool(false)},
+	{active: true, dismiss: true},
+}
+
 // Regression for the shrunk sequence that caught leaked hub waiters in the harness:
 // asks -> both (hub link drops, then node stops, no answer meanwhile) -> back -> runtime reconnects.
 func TestRuntimeCardReconnectAfterBothRestarts(t *testing.T) {
-	w := &cardWorld{TB: t, dir: t.TempDir(), clock: time.Unix(1_700_000_000, 0).UTC(), cards: map[string]*worldCard{}}
+	w := newCardWorld(t, t.TempDir())
 	defer w.end()
 	w.nodeStarts()
 	w.runtimeConnects()
-	w.asks("b", "make")
+	w.asks("b", "make", nil)
 	w.check()
 	w.linkDrops()
 	w.nodeStops()
@@ -86,6 +110,60 @@ func TestRuntimeCardReconnectAfterBothRestarts(t *testing.T) {
 	w.runtimeDrops()
 	w.back()
 	w.check()
+}
+
+// Regression (#41623 case 1): a cut-off request that is then settled locally on the computer must drop its kept time
+// so a later request under the same id is not attached to or answered by the old hub card.
+func TestRuntimeCardLocalSettlementForgetsKeptTime(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dec  localDecision
+	}{
+		{"local allow", localDecision{active: true, allow: proto.Bool(true)}},
+		{"local deny", localDecision{active: true, allow: proto.Bool(false)}},
+		{"local dismiss", localDecision{active: true, dismiss: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newCardWorld(t, t.TempDir())
+			defer w.end()
+			w.nodeStarts()
+			w.runtimeConnects()
+			w.asks("a", "make", nil)
+			w.check()
+			w.linkDrops()
+			w.owner(0, true) // owner answers the old card while the hub link is down
+			w.setLocal("make", tc.dec)
+			w.back() // retry settles locally on the computer
+			w.check()
+			w.setLocal("make", localDecision{})
+			w.asks("a", "make", nil) // a new request under the same id must not receive the old hub answer
+			w.check()
+		})
+	}
+}
+
+// Regression (#41623 case 2): two requests under the same id that differ only in Interaction.Fields must get distinct
+// creation times so the hub does not attach the second request to the first card or replay its answer.
+func TestRuntimeCardFieldsOnlyDifferenceIsAnotherRequest(t *testing.T) {
+	w := newCardWorld(t, t.TempDir())
+	defer w.end()
+	w.nodeStarts()
+	w.runtimeConnects()
+	w.asks("a", "make", []proto.Field{{Key: "token", Label: "API token", Secret: true}})
+	w.check()
+	w.asks("a", "make", []proto.Field{{Key: "token", Label: "API token", Secret: false}})
+	w.owner(0, true)
+	w.check()
+}
+
+func newCardWorld(tb rapid.TB, dir string) *cardWorld {
+	return &cardWorld{
+		TB:    tb,
+		dir:   dir,
+		clock: time.Unix(1_700_000_000, 0).UTC(),
+		cards: map[string]*worldCard{},
+		local: map[string]localDecision{},
+	}
 }
 
 type worldWaiter struct {
@@ -107,12 +185,20 @@ type worldCard struct {
 type worldRequest struct {
 	n           int
 	id, command string
+	fields      []proto.Field
 	at          time.Time // the creation time it reached the hub with first
 	withdrawn   bool      // the runtime's own connection dropped under it: the node took its card down
 	refused     bool      // the hub took it for another request under a used id
 	expired     bool      // nobody answered in time
+	local       bool      // settled locally on the computer without reaching the hub
 	done        bool
 	got         proto.Resolution
+}
+
+type localDecision struct {
+	active  bool
+	allow   *bool
+	dismiss bool
 }
 
 type cardWorld struct {
@@ -123,10 +209,11 @@ type cardWorld struct {
 	mu         sync.Mutex // guards what the peers' goroutines see too
 	clock      time.Time
 	cards      map[string]*worldCard
-	ups        []*worldRequest // whose card went up, each time one did
-	running    int             // the runtime's asks under way
-	nodeActive int             // the node's in-flight request handlers, through AfterReply
-	fault      string          // first invariant failure observed on a handler goroutine
+	local      map[string]localDecision // command -> local decision made on the computer
+	ups        []*worldRequest          // whose card went up, each time one did
+	running    int                      // the runtime's asks under way
+	nodeActive int                      // the node's in-flight request handlers, through AfterReply
+	fault      string                   // first invariant failure observed on a handler goroutine
 
 	times       *CardTimes
 	life        context.Context
@@ -228,12 +315,9 @@ func (w *cardWorld) hub(ctx context.Context, hub *rpc.Peer, _ string, params jso
 		w.mu.Unlock()
 		return nil, ctx.Err()
 	}
-	r := w.requests[len(w.requests)-1]
-	for _, q := range slices.Backward(w.requests) { // the request that asks: the last open one like it
-		if !q.done && q.id == ix.ID && q.command == ix.Summary {
-			r = q
-			break
-		}
+	r := w.openRequestLocked(ix)
+	if r == nil {
+		r = w.requests[len(w.requests)-1]
 	}
 	if r.at.IsZero() || r.withdrawn {
 		r.at = ix.CreatedAt
@@ -294,14 +378,14 @@ func (w *cardWorld) runtimeConnects() {
 		w.mu.Lock()
 		w.nodeActive++
 		w.mu.Unlock()
-		released := false
 		release := func() {
 			w.mu.Lock()
 			w.nodeActive--
 			w.mu.Unlock()
 		}
+		// Deferred before CardTimes's done so LIFO registers CardTimes's AfterReplyErr forget hook first.
 		defer func() {
-			if !released {
+			if !rpc.AfterReply(ctx, release) {
 				release()
 			}
 		}()
@@ -311,15 +395,25 @@ func (w *cardWorld) runtimeConnects() {
 		}
 		now := w.now()
 		ix.Resumable, ix.ExpiresAt = true, time.Now().Add(time.Hour)
-		ctx = times.Ask(ctx, "example", &ix, now, node.Done())
+		ctx, done := times.Ask(ctx, "example", &ix, now, node.Done())
+		defer done()
 		w.mu.Lock()
+		dec := w.local[ix.Summary]
+		var localRes proto.Resolution
+		if dec.active {
+			if r := w.openRequestLocked(ix); r != nil {
+				r.local = true
+				localRes = proto.Resolution{Allow: dec.allow, Dismiss: dec.dismiss, Message: fmt.Sprint("local ", r.n)}
+			} else {
+				localRes = proto.Resolution{Allow: dec.allow, Dismiss: dec.dismiss, Message: "local"}
+			}
+		}
 		link := w.link
 		w.mu.Unlock()
-		res, _, err := w.auth.Authorize(ctx, link, ix, "")
-		// Registered after Authorize so it runs after CardTimes's AfterReply forget hook.
-		if rpc.AfterReply(ctx, release) {
-			released = true
+		if dec.active {
+			return localRes, nil
 		}
+		res, _, err := w.auth.Authorize(ctx, link, ix, "")
 		return res, err
 	}
 	ctx, cancel := context.WithCancel(hooks.WithNodeLife(life, life))
@@ -342,11 +436,32 @@ func (w *cardWorld) runtimeConnects() {
 	w.settle()
 }
 
-func (w *cardWorld) asks(id, command string) {
-	if slices.ContainsFunc(w.requests, func(r *worldRequest) bool { return !r.done && r.id == id && r.command == command }) {
+func (w *cardWorld) openRequestLocked(ix proto.Interaction) *worldRequest {
+	for _, q := range slices.Backward(w.requests) { // the request that asks: the last open one like it
+		if !q.done && q.id == ix.ID && q.command == ix.Summary && slices.Equal(q.fields, ix.Fields) {
+			return q
+		}
+	}
+	return nil
+}
+
+func (w *cardWorld) setLocal(command string, dec localDecision) {
+	w.mu.Lock()
+	if dec.active {
+		w.local[command] = dec
+	} else {
+		delete(w.local, command)
+	}
+	w.mu.Unlock()
+}
+
+func (w *cardWorld) asks(id, command string, fields []proto.Field) {
+	if slices.ContainsFunc(w.requests, func(r *worldRequest) bool {
+		return !r.done && r.id == id && r.command == command && slices.Equal(r.fields, fields)
+	}) {
 		w.Skip("it asks that already")
 	}
-	r := &worldRequest{n: len(w.requests), id: id, command: command}
+	r := &worldRequest{n: len(w.requests), id: id, command: command, fields: slices.Clone(fields)}
 	w.mu.Lock()
 	w.requests = append(w.requests, r)
 	w.mu.Unlock()
@@ -362,7 +477,11 @@ func (w *cardWorld) ask(r *worldRequest) {
 	rt := w.runtime
 	go func() {
 		var res proto.Resolution
-		err := rt.Call(context.Background(), "interaction.create", map[string]any{"id": r.id, "session_id": "s", "kind": proto.IxPermission, "summary": r.command}, &res)
+		params := map[string]any{"id": r.id, "session_id": "s", "kind": proto.IxPermission, "summary": r.command}
+		if len(r.fields) > 0 {
+			params["fields"] = r.fields
+		}
+		err := rt.Call(context.Background(), "interaction.create", params, &res)
 		w.mu.Lock()
 		defer w.mu.Unlock()
 		w.running--
@@ -418,13 +537,19 @@ func (w *cardWorld) runtimeGone() {
 // runtimeDrops ends the runtime's own connection: the node takes its cards down.
 func (w *cardWorld) runtimeDrops() {
 	w.mu.Lock()
+	var active []*worldCard
 	for _, r := range w.requests {
 		r.withdrawn = r.withdrawn || !r.done
+	}
+	for _, c := range w.cards {
+		if !c.over && !c.request.done {
+			active = append(active, c)
+		}
 	}
 	w.mu.Unlock()
 	w.runtimeGone()
 	w.rest(func() bool {
-		for _, c := range w.cards {
+		for _, c := range active {
 			if !c.over {
 				return false
 			}
@@ -522,6 +647,10 @@ func (w *cardWorld) check() {
 		}
 		switch {
 		case !r.done:
+		case r.local:
+			if r.got.Message != fmt.Sprint("local ", r.n) {
+				w.Fatalf("request %d (%s, %s) settled locally but got %q", r.n, r.id, r.command, r.got.Message)
+			}
 		case r.got.Allow != nil && r.got.Message != fmt.Sprint("answer to ", r.n):
 			w.Fatalf("request %d (%s, %s) got %q", r.n, r.id, r.command, r.got.Message)
 		case r.got.Allow != nil && ups != 1:
