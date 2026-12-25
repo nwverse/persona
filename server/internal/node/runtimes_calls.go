@@ -542,6 +542,7 @@ func runtimeModesUnsupported(ctx context.Context) error {
 }
 
 type runtimeCallParams struct {
+	RuntimeReadTurn   string                    `json:"runtime_read_turn"`
 	MessageSource     *proto.MessageSource      `json:"message_source"`
 	A2AWakeOnSend     bool                      `json:"a2a_wake_on_send"`
 	Force             bool                      `json:"force"`
@@ -1076,7 +1077,17 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		if !caps.Seen || strings.Contains(p.SessionID, subagentSep) {
 			return okResult(nil), nil, true
 		}
-		_, err := call("session.seen", map[string]any{"session_id": p.SessionID})
+		args := map[string]any{"session_id": p.SessionID}
+		if p.RuntimeReadTurn != "" {
+			h.mu.Lock()
+			current, listed := h.rowLocked(p.SessionID)
+			h.mu.Unlock()
+			if !listed || current.RuntimeReadTurn() != p.RuntimeReadTurn {
+				return okResult(nil), nil, true
+			}
+			args["runtime_read_turn"] = p.RuntimeReadTurn
+		}
+		_, err := call("session.seen", args)
 		return okResult(err), err, true
 	case "session.rename":
 		if p.Title == nil {

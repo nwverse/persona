@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcaisotest"
 	"github.com/nwverse/persona/server/internal/orcart"
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -40,6 +41,78 @@ func orcaBridgeNodeOn(t *testing.T, o *orcaisotest.Chats) (*Node, *runtimeHub) {
 		orcaClient, orcaBridgePoll, orcaTabsPoll = saved, savedPoll, savedTabs
 	})
 	return n, hub
+}
+
+// An Orca chat can be read, then marked unread again without another turn or worktree snapshot.
+func TestOrcaBridgeActivityReadBothWays(t *testing.T) {
+	o := orcaisotest.NewChats(t)
+	o.Fake.SetStatus(map[string]any{"capabilities": []string{orcart.CapActivityMarks, orcart.CapAttentionAck}})
+	const key = "structured-agent-session-" + orcaisotest.ChatID + ":leaf"
+	const end = int64(1793850000000)
+	list := func(state string, stamp int64) {
+		o.Fake.SetWorktrees(orcarttest.Params{"worktreeId": "repo::/w/app", "path": "/w/app", "hostId": "local",
+			"agents": []any{orcarttest.Params{"paneKey": key, "agentType": "claude", "state": state,
+				"stateStartedAt": stamp, "updatedAt": stamp + 100, "activity": orcarttest.Params{"listed": false}}}})
+	}
+	marks := func(revision int, read, unread any) {
+		o.Fake.Handle("agentActivity.marks", func(map[string]any) any {
+			return orcarttest.Params{"epoch": "test", "revision": revision, "reset": true, "marks": orcarttest.Params{
+				"acknowledgedAgentsByPaneKey":  orcarttest.Params{key: read},
+				"manuallyUnreadTurnsByPaneKey": orcarttest.Params{key: unread},
+				"activityClearedAtByPaneKey":   orcarttest.Params{key: end + 200},
+			}}
+		})
+	}
+	list("done", end)
+	marks(1, end, nil)
+	n, _ := orcaBridgeNodeOn(t, o)
+	row := func() proto.Session { return listed(t, n)[orcaisotest.ChatUUID] }
+	waitFor(t, "native read on first list", func() bool { return row().Status == proto.StatusIdle })
+	marks(2, nil, nil)
+	waitFor(t, "cleared alone stays unread", func() bool { return row().Status == proto.StatusDone })
+	before := row()
+	marks(3, nil, end)
+	waitFor(t, "manual unread", func() bool { s := row(); return s.RuntimeMarkedUnread() })
+	manual := row()
+	if manual.RuntimeReadTurn() == before.RuntimeReadTurn() || !manual.UpdatedAt.Equal(before.UpdatedAt) || manual.Rev != before.Rev {
+		t.Fatal("changing a reminder must change the receipt target alone")
+	}
+	o.Fake.Handle("agentSession.acknowledgeAttention", func(map[string]any) any { return orcarttest.Params{"acknowledged": true} })
+	o.Fake.Handle("agentActivity.setRead", func(map[string]any) any {
+		marks(4, end, nil)
+		return orcarttest.Params{"applied": true}
+	})
+	see := func(s proto.Session) {
+		t.Helper()
+		if _, err := nodeCall(t, n, "session.seen", map[string]any{"session_id": s.SessionID, "runtime_read_turn": s.RuntimeReadTurn()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	see(before)
+	if len(o.Fake.Params("agentActivity.setRead")) != 0 {
+		t.Fatal("an old receipt cleared a manual reminder")
+	}
+	see(manual)
+	waitFor(t, "read acknowledged by Orca", func() bool { return row().Status == proto.StatusIdle })
+	writes := o.Fake.Params("agentActivity.setRead")
+	if len(writes) != 1 || writes[0]["read"] != true || writes[0]["upToTimestamp"] != float64(end) ||
+		fmt.Sprint(writes[0]["paneKeys"]) != "["+key+"]" || len(o.Fake.Params("agentSession.acknowledgeAttention")) != 1 {
+		t.Fatalf("expected one pane, bounded to its completion, plus notification ack: %v", writes)
+	}
+	list("done", end+1000)
+	waitFor(t, "next reply", func() bool { return row().Status == proto.StatusDone })
+	see(manual)
+	if len(o.Fake.Params("agentActivity.setRead")) != 1 {
+		t.Fatal("previous read covered a later reply")
+	}
+	marks(5, end+5000, nil)
+	list("working", end+2000)
+	waitFor(t, "working", func() bool { return row().Status == proto.StatusWorking })
+	list("waiting", end+3000)
+	waitFor(t, "question", func() bool { return row().Status == proto.StatusBlocked })
+	if bad := o.Fake.Invalid(); len(bad) > 0 {
+		t.Fatal(bad)
+	}
 }
 
 // A Claude chat is listed under its Claude session (its transcript), in its worktree's space, with Orca's title,

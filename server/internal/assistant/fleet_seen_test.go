@@ -107,6 +107,35 @@ func TestSeenTimesRetryKeepsMarkedMeanwhile(t *testing.T) {
 	}
 }
 
+func TestSeenEchoesObservedRuntimeTurn(t *testing.T) {
+	ft := newFleetTest(t)
+	at := time.Now().UTC().Add(-time.Minute)
+	row := proto.Session{SessionID: "chat", SourceKind: proto.SourceRuntime, Status: proto.StatusDone, UpdatedAt: at,
+		Hierarchy: &proto.SessionHierarchy{RuntimeReadTurn: "turn-2", RuntimeMarkedUnread: true}}
+	ft.d.setSessions("mac", []proto.Session{row})
+	ft.st.seen[[2]string{"mac", "chat"}] = at.Add(time.Second)
+	ft.s.FleetUp(t.Context())
+	if state := ft.stateOf("mac", "chat"); state != proto.StateUnread {
+		t.Fatalf("manual reminder after earlier read: %s", state)
+	}
+	if ft.s.markSeen(t.Context(), "mac", "chat", at.Add(-time.Second)) {
+		t.Fatal("stale read accepted")
+	}
+	if !ft.s.markSeen(t.Context(), "mac", "chat", at) {
+		t.Fatal("matching read rejected")
+	}
+	waitFor(t, "receipt", func() bool { return len(ft.d.callsTo("mac", deviceSessionSeen)) == 1 })
+	if got := string(ft.d.callsTo("mac", deviceSessionSeen)[0]); got != `{"runtime_read_turn":"turn-2","session_id":"chat"}` {
+		t.Fatal(got)
+	}
+	row.Status, row.Hierarchy = proto.StatusIdle, nil
+	ft.d.setSessions("mac", []proto.Session{row})
+	ft.s.publishSessions("mac")
+	if state := ft.stateOf("mac", "chat"); state != proto.StateIdle {
+		t.Fatalf("native read: %s", state)
+	}
+}
+
 // A runtime's session the user saw is told to its node (#6299), so a runtime keeping an unread mark of its own (Paseo)
 // clears it: only while its node lists it as unread (done), and only a runtime's.
 func TestSeenToldToTheRuntimesNode(t *testing.T) {

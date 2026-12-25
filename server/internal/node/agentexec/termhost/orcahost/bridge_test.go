@@ -74,6 +74,32 @@ func TestOrcaChatSubagentWaitingNeedsYou(t *testing.T) {
 	}
 }
 
+// A new completion can reach Orca before the bridge's next poll, even while a receipt reads the journal.
+func TestOrcaBridgeReadOvertakenDuringJournalRead(t *testing.T) {
+	fake := orcaisotest.NewChats(t).Fake
+	fake.SetStatus(map[string]any{"capabilities": []string{orcart.CapActivityMarks, orcart.CapAttentionAck}})
+	client := &orcart.Client{MetaPath: fake.MetaPath}
+	b := NewBridge(client, nil, startLocal{}, t.Logf)
+	_, snapshot, _, err := client.Worktrees(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.readSnapshot = snapshot
+	key := "structured-agent-session-" + orcaisotest.ChatID + ":aa"
+	b.readTargets = map[string]readTarget{orcaisotest.ChatID: {turn: "first", host: client.RuntimeID(), pane: key, at: 100}}
+	fake.Handle("agentSession.history", func(map[string]any) any {
+		fake.SetWorktrees(map[string]any{"worktreeId": "app", "agents": []any{map[string]any{
+			"paneKey": key, "state": "done", "stateStartedAt": 200}}})
+		return map[string]any{"ok": true, "page": map[string]any{"epoch": "ep", "items": []any{}}}
+	})
+	if err := b.seen(t.Context(), orcaisotest.ChatID, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.Params("agentSession.history")) != 1 || len(fake.Params("agentActivity.setRead")) != 0 || len(fake.Params("agentSession.acknowledgeAttention")) != 0 {
+		t.Fatal("a delayed receipt reached the next result")
+	}
+}
+
 func TestOrcaBridgeWriteErrors(t *testing.T) {
 	for _, tc := range []struct {
 		err          error
