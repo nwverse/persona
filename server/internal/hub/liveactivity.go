@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/push"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -226,36 +227,43 @@ type liveActivities struct {
 	answerMu  sync.Mutex
 	answers   []phoneAnswer
 	answering bool
-	// quiescedStart, deferredHolds and deferredSaves hold writes refused while
-	// a development snapshot pauses hub writers (quiesce.go). holdReplayMu
-	// serializes deferred hold replay ahead of newer holds/lifts and start
-	// claims, and saveMu serializes SaveLiveActivity per device so resumed
-	// saves cannot overwrite newer state.
-	holdReplayMu  sync.Mutex
-	holdReplaying bool
-	quiescedStart bool
-	deferredHolds []deferredLiveHold
-	deferredSaves map[string]bool
-	rowGen        map[string]uint64
-	saveMu        map[string]*sync.Mutex
-	saveWaiters   map[string][]*liveSaveWaiter
+	// holds and saves own Live Activity pause/resume ordering and per-device
+	// serialized persistence with revocation invalidation (push/app).
+	holds pushapp.DeferredHolds
+	saves pushapp.DeviceSaves[db.LiveActivity]
 }
 
-type liveSaveWaiter struct {
-	wantGen uint64
-	done    bool
-	err     error
+func (la *liveActivities) writeGate() pushapp.WriteGate {
+	if la == nil || la.h == nil {
+		return pushapp.WriteGate{}
+	}
+	return la.h.quiesce.writeGate()
+}
+
+func (la *liveActivities) isDeviceRevoked(device string) bool {
+	if la == nil || la.h == nil || la.h.push == nil {
+		return false
+	}
+	d, ok := la.h.push.device(device)
+	if !ok {
+		return false
+	}
+	return la.h.push.isRevoked(d.Credential) || la.h.push.isRevoked(d.CredentialID)
+}
+
+func (la *liveActivities) persistRow(ctx context.Context, v db.LiveActivity) error {
+	sctx, cancel := context.WithTimeout(ctx, la.storeTimeout)
+	defer cancel()
+	err := la.h.store.SaveLiveActivity(sctx, v)
+	if err != nil {
+		la.h.logf("save live activity: %v", err)
+	}
+	return err
 }
 
 type liveStartAttempt struct {
 	claimedAt, cooldownUntil time.Time
 	refused                  bool
-}
-
-type deferredLiveHold struct {
-	device string
-	asOf   time.Time
-	hold   time.Duration
 }
 
 // phoneAnswer is one register_phone: the push id it named, its connection's credential, and when it arrived.
@@ -746,27 +754,18 @@ func (la *liveActivities) claimStart(r db.LiveActivity, now time.Time) (time.Tim
 		la.h.logf("live activity start deferred: reason=store_unavailable device=%s due=%s", trafficIdentity(r.DeviceID), retry.UTC().Format(time.RFC3339))
 		return retry, false
 	}
-	for !la.drainDeferredHolds() {
-		if !la.h.quiesce.beginOrDefer(func() {
-			la.mu.Lock()
-			la.quiescedStart = true
-			la.mu.Unlock()
-		}) {
-			return retry, false
-		}
-		la.h.quiesce.end()
-	}
-	if !la.h.quiesce.beginOrDefer(func() {
-		la.mu.Lock()
-		la.quiescedStart = true
-		la.mu.Unlock()
+	var (
+		due     time.Time
+		claimed bool
+		err     error
+	)
+	if !la.holds.RunClaim(la.writeGate(), la.applyHold, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), la.storeTimeout)
+		defer cancel()
+		due, claimed, err = la.h.store.ClaimLiveActivityStart(ctx, r.DeviceID, r.PushToStartToken, now, fleetRefresh, fleetMaxAge)
 	}) {
 		return retry, false
 	}
-	defer la.h.quiesce.end()
-	ctx, cancel := context.WithTimeout(context.Background(), la.storeTimeout)
-	defer cancel()
-	due, claimed, err := la.h.store.ClaimLiveActivityStart(ctx, r.DeviceID, r.PushToStartToken, now, fleetRefresh, fleetMaxAge)
 	if err != nil {
 		la.h.logf("live activity start deferred: reason=claim_failed device=%s due=%s error=%v", trafficIdentity(r.DeviceID), retry.UTC().Format(time.RFC3339), err)
 		return retry, false
@@ -810,114 +809,25 @@ func (la *liveActivities) claimStart(r db.LiveActivity, now time.Time) (time.Tim
 //
 // Either blue-green slot can lift the unanswered hold down to the rolling cooldown. A local claim gives us that
 // earliest possible retry time. After it, the store determines eligibility (claimStart).
-func (la *liveActivities) holdStart(ctx context.Context, device string, asOf time.Time, hold time.Duration) {
+func (la *liveActivities) applyHold(ctx context.Context, device string, asOf time.Time, hold time.Duration) {
 	if la.h.store == nil {
 		return
 	}
-	held := quiesceHeld(ctx)
-	if !la.drainDeferredHoldsFor(held, deferredLiveHold{device: device, asOf: asOf, hold: hold}) {
-		return
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if !held {
-		if !la.h.quiesce.beginOrDefer(func() {
-			la.mu.Lock()
-			la.deferredHolds = append(la.deferredHolds, deferredLiveHold{device: device, asOf: asOf, hold: hold})
-			la.mu.Unlock()
-		}) {
-			return
-		}
-		defer la.h.quiesce.end()
-	}
-	ctx, cancel := context.WithTimeout(ctx, la.storeTimeout)
+	sctx, cancel := context.WithTimeout(ctx, la.storeTimeout)
 	defer cancel()
-	if _, err := la.h.store.HoldLiveActivityStart(ctx, device, asOf, hold); err != nil {
+	if _, err := la.h.store.HoldLiveActivityStart(sctx, device, asOf, hold); err != nil {
 		la.h.logf("live activity start hold: device=%s hold=%s error=%v", trafficIdentity(device), hold, err)
 	}
 }
 
-// drainDeferredHoldsFor drains any holds queued during a pause before a new
-// holdStart/liftHold writes to the store, without holding holdReplayMu across
-// the caller's own HoldLiveActivityStart call. Returns false if writes paused
-// again and incoming was appended behind the remaining deferred holds.
-func (la *liveActivities) drainDeferredHoldsFor(held bool, incoming deferredLiveHold) bool {
-	la.mu.Lock()
-	if len(la.deferredHolds) == 0 && !la.holdReplaying {
-		la.mu.Unlock()
-		return true
-	}
-	la.mu.Unlock()
-
-	la.holdReplayMu.Lock()
-	defer la.holdReplayMu.Unlock()
-	if !la.drainDeferredHoldsLocked(held) {
-		la.mu.Lock()
-		la.deferredHolds = append(la.deferredHolds, incoming)
-		la.mu.Unlock()
-		return false
-	}
-	return true
-}
-
-func (la *liveActivities) replayHold(h deferredLiveHold, held bool) bool {
+func (la *liveActivities) holdStart(ctx context.Context, device string, asOf time.Time, hold time.Duration) {
 	if la.h.store == nil {
-		return true
+		return
 	}
-	if !held {
-		if !la.h.quiesce.beginOrDefer(func() {
-			la.mu.Lock()
-			la.deferredHolds = append([]deferredLiveHold{h}, la.deferredHolds...)
-			la.mu.Unlock()
-		}) {
-			return false
-		}
-		defer la.h.quiesce.end()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), la.storeTimeout)
-	defer cancel()
-	if _, err := la.h.store.HoldLiveActivityStart(ctx, h.device, h.asOf, h.hold); err != nil {
-		la.h.logf("live activity start hold: device=%s hold=%s error=%v", trafficIdentity(h.device), h.hold, err)
-	}
-	return true
-}
-
-// drainDeferredHolds persists holds deferred during a quiesce pause in FIFO
-// order before any newer hold/lift or start claim can touch the store budget.
-// Returns false if writes were paused again before all deferred holds drained.
-func (la *liveActivities) drainDeferredHolds() bool {
-	if la.h.store == nil {
-		return true
-	}
-	la.holdReplayMu.Lock()
-	defer la.holdReplayMu.Unlock()
-	return la.drainDeferredHoldsLocked(false)
-}
-
-func (la *liveActivities) drainDeferredHoldsLocked(held bool) bool {
-	la.mu.Lock()
-	if len(la.deferredHolds) == 0 {
-		la.mu.Unlock()
-		return true
-	}
-	la.holdReplaying = true
-	la.mu.Unlock()
-	defer func() {
-		la.mu.Lock()
-		la.holdReplaying = false
-		la.mu.Unlock()
-	}()
-	for {
-		la.mu.Lock()
-		if len(la.deferredHolds) == 0 {
-			la.mu.Unlock()
-			return true
-		}
-		h := la.deferredHolds[0]
-		la.deferredHolds = la.deferredHolds[1:]
-		la.mu.Unlock()
-		if !la.replayHold(h, held) {
-			return false
-		}
-	}
+	la.holds.ApplyOrDefer(ctx, la.writeGate(), device, asOf, hold, la.applyHold)
 }
 
 // phoneAnswered: the phone reached the hub (it reported an activity's update token; its app connecting is
@@ -1042,13 +952,16 @@ func (la *liveActivities) liftHold(ctx context.Context, device string, asOf time
 func (la *liveActivities) endAll() { la.end(nil) }
 
 // endCredential withdraws only this credential's activities before signedOut forgets their push routes.
+// It also invalidates deferred holds/saves, bumps per-device row generations, and drains any in-flight
+// per-device SaveLiveActivity so a paused/resumed save cannot resurrect a revoked row.
 func (la *liveActivities) endCredential(credential string) {
 	if la == nil || la.h.push == nil || credential == "" {
 		return
 	}
 	var pending []<-chan struct{}
+	var devMus []*sync.Mutex
 	for _, d := range la.h.push.list() {
-		if d.Credential != credential {
+		if d.Credential != credential && d.CredentialID != credential {
 			continue
 		}
 		la.mu.Lock()
@@ -1061,11 +974,11 @@ func (la *liveActivities) endCredential(credential string) {
 		delete(la.deferred, d.DeviceID)
 		delete(la.startAttempts, d.DeviceID)
 		delete(la.resend, d.DeviceID)
-		delete(la.deferredSaves, d.DeviceID)
-		if la.rowGen != nil {
-			la.rowGen[d.DeviceID]++
+		if m := la.saves.Invalidate(d.DeviceID); m != nil {
+			devMus = append(devMus, m)
 		}
 		la.mu.Unlock()
+		la.holds.Invalidate(d.DeviceID)
 		if r.PushToken != "" {
 			// No agent details in the final state, even if dismissal is delayed by the phone.
 			pending = append(pending, la.h.push.sendLiveActivity(d, r.PushToken,
@@ -1075,6 +988,11 @@ func (la *liveActivities) endCredential(credential string) {
 	// Dispatch every device concurrently, but keep registrations until the transports finish checking them.
 	for _, done := range pending {
 		<-done
+	}
+	// Wait for any in-flight per-device SaveLiveActivity started before revocation to finish.
+	for _, m := range devMus {
+		m.Lock()
+		m.Unlock()
 	}
 }
 
@@ -1108,7 +1026,13 @@ func (la *liveActivities) end(keep func(NotifyPrefs) bool) {
 		delete(la.sent, r.DeviceID)
 		delete(la.sentAt, r.DeviceID)
 		la.mu.Unlock()
-		la.update(r.DeviceID, func(v *db.LiveActivity) { v.PushToken, v.ActivityID = "", "" })
+		la.updateIfPresent(r.DeviceID, func(v *db.LiveActivity) bool {
+			if v.PushToken != r.PushToken {
+				return false
+			}
+			v.PushToken, v.ActivityID = "", ""
+			return true
+		})
 	}
 }
 
@@ -1182,10 +1106,12 @@ func (la *liveActivities) retire(now time.Time) {
 		delete(la.sentAt, r.DeviceID)
 		delete(la.started, r.DeviceID)
 		la.mu.Unlock()
-		la.update(r.DeviceID, func(v *db.LiveActivity) {
-			if v.PushToken == r.PushToken {
-				v.PushToken, v.ActivityID = "", ""
+		la.updateIfPresent(r.DeviceID, func(v *db.LiveActivity) bool {
+			if v.PushToken != r.PushToken {
+				return false
 			}
+			v.PushToken, v.ActivityID = "", ""
+			return true
 		})
 	}
 }
@@ -1214,10 +1140,12 @@ func (la *liveActivities) send(d Device, r db.LiveActivity, payload map[string]a
 		prio = "10"
 	}
 	la.h.push.sendLiveActivity(d, r.PushToken, payload, prio, func() {
-		la.update(r.DeviceID, func(v *db.LiveActivity) {
-			if v.PushToken == r.PushToken {
-				v.PushToken, v.ActivityID = "", ""
+		la.updateIfPresent(r.DeviceID, func(v *db.LiveActivity) bool {
+			if v.PushToken != r.PushToken {
+				return false
 			}
+			v.PushToken, v.ActivityID = "", ""
+			return true
 		})
 	})
 }
@@ -1226,10 +1154,12 @@ func (la *liveActivities) send(d Device, r db.LiveActivity, payload map[string]a
 func (la *liveActivities) sendStart(d Device, r db.LiveActivity, claimed time.Time, payload map[string]any) {
 	la.h.logf("live activity: push-start on %s", d.Name)
 	la.h.push.sendLiveActivityThen(d, r.PushToStartToken, compatibleStartPayload(d, payload), "10", func() {
-		la.update(r.DeviceID, func(v *db.LiveActivity) {
-			if v.PushToStartToken == r.PushToStartToken {
-				v.PushToStartToken = ""
+		la.updateIfPresent(r.DeviceID, func(v *db.LiveActivity) bool {
+			if v.PushToStartToken != r.PushToStartToken {
+				return false
 			}
+			v.PushToStartToken = ""
+			return true
 		})
 	}, func(o pushResult) {
 		la.startResult(r.DeviceID, claimed, o)
@@ -1241,16 +1171,32 @@ func (la *liveActivities) update(device string, fn func(*db.LiveActivity)) {
 	_ = la.updateContext(context.Background(), device, fn)
 }
 
-func (la *liveActivities) deviceSaveMuLocked(device string) *sync.Mutex {
-	if la.saveMu == nil {
-		la.saveMu = map[string]*sync.Mutex{}
+// updateIfPresent mutates device's row only when it is still present and fn
+// reports a change, so late APNs 410 Gone callbacks or endings cannot resurrect
+// a revoked or replaced row.
+func (la *liveActivities) updateIfPresent(device string, fn func(*db.LiveActivity) bool) {
+	la.mu.Lock()
+	v, ok := la.rows[device]
+	if !ok {
+		la.mu.Unlock()
+		return
 	}
-	m := la.saveMu[device]
-	if m == nil {
-		m = &sync.Mutex{}
-		la.saveMu[device] = m
+	v.DeviceID = device
+	if !fn(&v) {
+		la.mu.Unlock()
+		return
 	}
-	return m
+	la.rows[device] = v
+	var ticket pushapp.SaveTicket
+	hasStore := la.h.store != nil
+	if hasStore {
+		ticket = la.saves.Enqueue(device, v)
+	}
+	la.mu.Unlock()
+	defer la.changed()
+	if hasStore {
+		_ = la.saves.Flush(context.Background(), la.writeGate(), ticket, la.isDeviceRevoked, la.persistRow)
+	}
 }
 
 // updateContext changes one device's row and bounds persistence by the caller's context and the store timeout.
@@ -1261,125 +1207,20 @@ func (la *liveActivities) updateContext(ctx context.Context, device string, fn f
 	v.DeviceID = device
 	fn(&v)
 	la.rows[device] = v
-	var devMu *sync.Mutex
-	var waiter *liveSaveWaiter
-	if la.h.store != nil {
-		if la.rowGen == nil {
-			la.rowGen = map[string]uint64{}
-		}
-		la.rowGen[device]++
-		wantGen := la.rowGen[device]
-		if la.deferredSaves == nil {
-			la.deferredSaves = map[string]bool{}
-		}
-		la.deferredSaves[device] = true
-		waiter = &liveSaveWaiter{wantGen: wantGen}
-		if la.saveWaiters == nil {
-			la.saveWaiters = map[string][]*liveSaveWaiter{}
-		}
-		la.saveWaiters[device] = append(la.saveWaiters[device], waiter)
-		devMu = la.deviceSaveMuLocked(device)
+	var ticket pushapp.SaveTicket
+	hasStore := la.h.store != nil
+	if hasStore {
+		ticket = la.saves.Enqueue(device, v)
 	}
 	la.mu.Unlock()
 	defer la.changed() // a new token gets the current state even if persistence needs a retry
 	if v.PushToken != "" && v.PushToken != was {
 		la.phoneAnswered(ctx, device) // only the phone reports an update token
 	}
-	if waiter != nil {
-		return la.flushDeviceSave(ctx, device, devMu, waiter)
+	if hasStore {
+		return la.saves.Flush(ctx, la.writeGate(), ticket, la.isDeviceRevoked, la.persistRow)
 	}
 	return nil
-}
-
-func (la *liveActivities) removeSaveWaiter(device string, waiter *liveSaveWaiter) {
-	la.mu.Lock()
-	list := la.saveWaiters[device]
-	if i := slices.Index(list, waiter); i >= 0 {
-		list = slices.Delete(list, i, i+1)
-		if len(list) == 0 {
-			delete(la.saveWaiters, device)
-		} else {
-			la.saveWaiters[device] = list
-		}
-	}
-	la.mu.Unlock()
-}
-
-func (la *liveActivities) waiterResultLocked(waiter *liveSaveWaiter) error {
-	if waiter != nil && waiter.done {
-		return waiter.err
-	}
-	return nil
-}
-
-func (la *liveActivities) flushDeviceSave(ctx context.Context, device string, devMu *sync.Mutex, waiter *liveSaveWaiter) error {
-	if waiter != nil {
-		defer la.removeSaveWaiter(device, waiter)
-	}
-	if la.h.store == nil {
-		return nil
-	}
-	devMu.Lock()
-	defer devMu.Unlock()
-	held := quiesceHeld(ctx)
-	first := true
-	for {
-		la.mu.Lock()
-		if !la.deferredSaves[device] {
-			err := la.waiterResultLocked(waiter)
-			la.mu.Unlock()
-			return err
-		}
-		v, ok := la.rows[device]
-		gen := la.rowGen[device]
-		delete(la.deferredSaves, device)
-		la.mu.Unlock()
-		if !ok {
-			la.mu.Lock()
-			err := la.waiterResultLocked(waiter)
-			la.mu.Unlock()
-			return err
-		}
-		if !held {
-			if !la.h.quiesce.beginOrDefer(func() {
-				la.mu.Lock()
-				if la.rowGen[device] == gen {
-					if la.deferredSaves == nil {
-						la.deferredSaves = map[string]bool{}
-					}
-					la.deferredSaves[device] = true
-				}
-				la.mu.Unlock()
-			}) {
-				la.mu.Lock()
-				err := la.waiterResultLocked(waiter)
-				la.mu.Unlock()
-				return err
-			}
-		}
-		baseCtx := context.Background()
-		if first && ctx != nil {
-			baseCtx = ctx
-		}
-		first = false
-		sctx, cancel := context.WithTimeout(baseCtx, la.storeTimeout)
-		err := la.h.store.SaveLiveActivity(sctx, v)
-		cancel()
-		if !held {
-			la.h.quiesce.end()
-		}
-		if err != nil {
-			la.h.logf("save live activity: %v", err)
-		}
-		la.mu.Lock()
-		for _, w := range la.saveWaiters[device] {
-			if !w.done && gen >= w.wantGen {
-				w.done = true
-				w.err = err
-			}
-		}
-		la.mu.Unlock()
-	}
 }
 
 // resumeWrites flushes Live Activity holds, saves and start claims deferred
@@ -1390,22 +1231,7 @@ func (la *liveActivities) resumeWrites() {
 	if la == nil {
 		return
 	}
-	type saveItem struct {
-		device string
-		mu     *sync.Mutex
-	}
-	la.mu.Lock()
-	quiescedStart := la.quiescedStart
-	la.quiescedStart = false
-	hasHolds := len(la.deferredHolds) > 0
-	var saves []saveItem
-	for device := range la.deferredSaves {
-		saves = append(saves, saveItem{device: device, mu: la.deviceSaveMuLocked(device)})
-	}
-	if quiescedStart && !hasHolds {
-		la.repair = true
-	}
-	la.mu.Unlock()
+	saves := la.saves.Pending()
 	signalRepair := func() {
 		la.mu.Lock()
 		la.repair = true
@@ -1415,35 +1241,25 @@ func (la *liveActivities) resumeWrites() {
 		default:
 		}
 	}
-	if quiescedStart && !hasHolds {
-		select {
-		case la.signal <- struct{}{}:
-		default:
-		}
-	}
-	if !hasHolds && len(saves) == 0 {
+	var holdsWork func()
+	la.holds.Resume(la.writeGate(), la.applyHold, signalRepair, func(work func()) {
+		holdsWork = work
+	})
+	if holdsWork == nil && len(saves) == 0 {
 		return
 	}
 	la.h.nodeWorkers.Add(1)
 	go func() {
 		defer la.h.nodeWorkers.Done()
-		if hasHolds {
-			replayed := la.drainDeferredHolds()
-			if quiescedStart {
-				if replayed {
-					signalRepair()
-				} else if la.h.quiesce.beginOrDefer(func() {
-					la.mu.Lock()
-					la.quiescedStart = true
-					la.mu.Unlock()
-				}) {
-					la.h.quiesce.end()
-					signalRepair()
-				}
-			}
+		if holdsWork != nil {
+			holdsWork()
 		}
-		for _, s := range saves {
-			_ = la.flushDeviceSave(nil, s.device, s.mu, nil)
+		if la.h.store == nil {
+			return
+		}
+		gate := la.writeGate()
+		for _, ticket := range saves {
+			_ = la.saves.Flush(nil, gate, ticket, la.isDeviceRevoked, la.persistRow)
 		}
 	}()
 }
