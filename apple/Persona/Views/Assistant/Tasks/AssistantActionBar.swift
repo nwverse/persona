@@ -940,6 +940,8 @@ struct AssistantActionBar: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("action-bar")
+        .onAppear { SDKOperations.barShown(1) } // whether a data landing came with the bar on screen (#40918)
+        .onDisappear { SDKOperations.barShown(-1) }
     }
 
     static func content(_ conversation: String, key: SessionKey? = nil, includeVerificationBatch: Bool = false) -> ActionTrayContent {

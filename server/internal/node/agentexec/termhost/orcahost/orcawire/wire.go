@@ -98,6 +98,7 @@ type BotQuestion struct {
 	Bot     string     `json:"bot"`
 	Attempt int        `json:"attempt,omitempty"`
 	Done    bool       `json:"done,omitempty"`
+	Reached bool       `json:"reached,omitempty"` // settled as the bot has the owner's answer, not handed back or expired
 	Failed  string     `json:"failed,omitempty"`
 	Answer  *BotAnswer `json:"answer,omitempty"`
 }

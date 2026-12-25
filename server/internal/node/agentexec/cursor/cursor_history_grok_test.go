@@ -233,8 +233,8 @@ func TestGrokHistoryScanMappingFallbackAndSubagents(t *testing.T) {
 		t.Fatal("archived grok session must be excluded")
 	}
 
-	if !IsHistoryID(grokIDPrefix + idFallback) {
-		t.Fatal("IsHistoryID should return true for grok-<uuid>")
+	if !isCursorHistoryID(grokIDPrefix + idFallback) {
+		t.Fatal("isCursorHistoryID should return true for grok-<uuid>")
 	}
 	ch, ok := store.Chat(home, grokIDPrefix+idFallback)
 	if !ok {
@@ -346,14 +346,14 @@ func TestGrokHistoryWindowAndMaxTruncation(t *testing.T) {
 		"sessionId":      oldGrok,
 		"title":          "Too Old Grok",
 		"workspacePaths": []string{"/work/old"},
-		"updatedAtMs":    now.Add(-(RecentDays + 2) * 24 * time.Hour).UnixMilli(),
+		"updatedAtMs":    now.Add(-(cursorRecentDays + 2) * 24 * time.Hour).UnixMilli(),
 		"isArchived":     false,
 	}, testCursorLine("user", "ancient"))
 
 	var store HistoryStore
 	list := OfflineRows(store.Chats(home), nil, now)
-	if len(list) != RecentMax {
-		t.Fatalf("expected %d rows (truncated), got %d", RecentMax, len(list))
+	if len(list) != cursorRecentMax {
+		t.Fatalf("expected %d rows (truncated), got %d", cursorRecentMax, len(list))
 	}
 	for i := 1; i < len(list); i++ {
 		if list[i].UpdatedAt.After(list[i-1].UpdatedAt) {
