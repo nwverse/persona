@@ -1,4 +1,3 @@
-import './fast-timing.mjs'
 import assert from 'node:assert/strict'
 import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
@@ -10,7 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { AgyAcpClient } from '../lib/acp.js'
 import { toAgyId } from '../lib/map.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 
 const FAKE_ACP_SOURCE = `
 import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'

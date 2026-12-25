@@ -134,7 +134,7 @@ func (n *Node) signInCandidates(ctx context.Context, launcher, selected string) 
 // ClaudeNotLoggedIn or ClaudeAuthUnknown), kept for a while (resumeSignedInKeep, resumeOtherKeep).
 func (n *Node) profileSignIn(ctx context.Context, launcher, selected string) string {
 	key := [2]string{launcher, n.assistantConfigPath(selected)}
-	c := &n.resumeSignIn
+	c := &n.assistantState.resumeSignIn
 	c.mu.Lock()
 	if a, ok := c.seen[key]; ok {
 		keep := resumeOtherKeep

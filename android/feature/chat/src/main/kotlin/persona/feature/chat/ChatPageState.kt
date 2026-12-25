@@ -761,6 +761,7 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
     val readOnly = historyOnly || child != null || workflowAgent != null || key.sessionId.contains('@')
     var lastSession by remember(key) { mutableStateOf<Session?>(null) }
     var detailInfo by remember(key) { mutableStateOf<SessionInfo?>(null) }
+    var reconciledResume by remember(key) { mutableStateOf<ReconciledResume?>(null) }
     val adopted = remember(adoptedSessions, key) { adoptedSessions.lastOrNull { it.key == key } }
     val row = remember(sessionRow, adopted) {
         sessionRow?.let {
@@ -875,8 +876,13 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
         ?: optimisticUndelivered.takeIf { it.isNotEmpty() && !readOnly }?.let {
             Session(key.machineId, key.sessionId, assistant = renderStyle == ChatRenderStyle.Assistant, undelivered = it)
         }
-    val session = rawSession?.let { reconciledModes?.over(it) ?: it }
-    return ChatPageSession(child, workflowAgent, historyOnly, footer, readOnly, row, session, switch?.version ?: 0L, refreshDetail, ownerOffline != null, rawSession = rawSession)
+    LaunchedEffect(rawSession) {
+        val active = reconciledResume ?: return@LaunchedEffect
+        if (rawSession == null || !active.matchesBase(rawSession)) reconciledResume = null
+    }
+    val resumedSession = rawSession?.let { reconciledResume?.over(it) ?: it }
+    val session = resumedSession?.let { reconciledModes?.over(it) ?: it }
+    return ChatPageSession(child, workflowAgent, historyOnly, footer, readOnly, row, session, switch?.version ?: 0L, refreshDetail, ownerOffline != null, rawSession = rawSession, onReconcileResumed = { base, resumed -> reconciledResume = ReconciledResume(key, base, resumed) })
 }
 
 private data class SessionLookup(
@@ -900,6 +906,7 @@ internal class ChatPageSession(
     val refreshDetail: suspend () -> Unit,
     val managerOffline: Boolean = false,
     val rawSession: Session? = session,
+    val onReconcileResumed: (base: Session, resumed: Session) -> Unit = { _, _ -> },
 )
 
 /** ChatPage's launcher switch and closeout: the switch drawn here, the closeout card's detail (moved as is). */

@@ -111,7 +111,11 @@ async function fixture(t, options = {}) {
   const runtime = createAgyRuntime({ home, agyDir, agyBin: bin, checkTimeoutMs: options.checkTimeoutMs, personadBin: '/missing', socketPath: n.path, log: options.log ?? (() => {}),
     modelsTimeoutMs: options.modelsTimeoutMs, catalogEveryMs: options.catalogEveryMs, catalogTtlMs: options.catalogTtlMs, catalogMaxMs: options.catalogMaxMs,
     catalogIdleMs: options.catalogIdleMs,
-    catalogNow: catalogClock?.now, catalogSetTimeout: catalogClock?.setTimer, catalogClearTimeout: catalogClock?.clearTimer })
+    workClock: catalogClock ? () => catalogClock.now() : undefined,
+    watchTimer: catalogClock ? {
+      set: (fn, ms) => catalogClock.setTimer(fn, ms),
+      clear: (id) => catalogClock.clearTimer(id),
+    } : undefined })
   t.after(async () => { await runtime.stop(); rmSync(home, { recursive: true, force: true }) })
   runtime.start()
   await n.ready
