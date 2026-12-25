@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -592,6 +593,109 @@ func TestRoutedApprovalOfUnlistedSourceAnswersFromCard(t *testing.T) {
 			t.Errorf("the %s card's answer error = %v, want %v", what, err, want)
 		} else if want != nil {
 			unansweredCard(t, e.s, ix.ID, p.done)
+		}
+	}
+}
+
+// A cancellation can be recorded while the routed pending entry and its route are
+// still visible. The answer path must report the terminal outcome, not the
+// route-authority refusal, so it agrees with the post-delete lookup path.
+func TestRoutedApprovalCancelledBeforeAnswerReportsCancelled(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	ix := askPermission("ix_cancel_race", "worker-1")
+	done := e.raise(ix)
+	e.noticeWith("lead1", "interaction_id="+ix.ID)
+
+	cancel := proto.Resolution{Cancel: true}
+	if err := e.s.recordEndStrict(ix.ID, "cancelled", &cancel); err != nil {
+		t.Fatal(err)
+	}
+	e.s.fleet.mu.Lock()
+	p := e.s.fleet.interactions[ix.ID]
+	if p == nil {
+		e.s.fleet.mu.Unlock()
+		t.Fatal("the race fixture lost the pending entry")
+	}
+	p.route = nil
+	e.s.fleet.mu.Unlock()
+
+	_, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{
+		"machine": "mac", "session_id": "worker-1", "interaction_id": ix.ID,
+		"allow": false, "reason": "too late",
+	})
+	if err == nil || !strings.Contains(err.Error(), "was cancelled") {
+		t.Fatalf("answer error = %v, want the cancelled outcome", err)
+	}
+	e.raiseCancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the cancelled card's waiter did not finish")
+	}
+}
+
+// Retries with new runtime IDs but the same command join the first card. They do
+// not register another interaction or send another owner push.
+func TestCommandRetriesReuseOnePendingCard(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	setSettings(t, e.s, func(v *Settings) { v.AgentCardSupervision = agentCardSupervisionOff })
+	ix := askPermission("ix_fp_command_1", "worker-1")
+	first := e.raise(ix)
+
+	type waiter struct {
+		ready chan struct{}
+		done  chan proto.Resolution
+	}
+	var duplicates []waiter
+	for _, id := range []string{"ix_fp_command_2", "ix_fp_command_3"} {
+		dup := ix
+		dup.ID = id
+		w := waiter{ready: make(chan struct{}), done: make(chan proto.Resolution, 1)}
+		go func() {
+			res, err := e.s.waitInteractionReady(context.Background(), dup, nil, w.ready)
+			if err != nil {
+				w.done <- proto.Resolution{Message: err.Error()}
+				return
+			}
+			w.done <- res
+		}()
+		select {
+		case <-w.ready:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("retry %s did not join the pending card", id)
+		}
+		duplicates = append(duplicates, w)
+	}
+
+	var ids []string
+	for _, pending := range e.s.pendingInteractions() {
+		if strings.HasPrefix(pending.ID, "ix_fp_command_") {
+			ids = append(ids, pending.ID)
+		}
+	}
+	if len(ids) != 1 || ids[0] != ix.ID {
+		t.Fatalf("command cards = %v, want only %s", ids, ix.ID)
+	}
+	if got := e.pushesOf("ix_fp_command_1", "ix_fp_command_2", "ix_fp_command_3"); got != 1 {
+		t.Fatalf("pushes = %d, want one for the original card", got)
+	}
+
+	allow := true
+	if err := e.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
+		t.Fatal(err)
+	}
+	channels := []<-chan proto.Resolution{first}
+	for _, w := range duplicates {
+		channels = append(channels, w.done)
+	}
+	for _, ch := range channels {
+		select {
+		case res := <-ch:
+			if res.Allow == nil || !*res.Allow {
+				t.Fatalf("retry received resolution %+v, want the shared allow", res)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a retry waiter did not receive the shared answer")
 		}
 	}
 }

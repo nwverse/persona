@@ -113,6 +113,8 @@ type pending struct {
 	handedToOwner bool
 	// route: on its way up to the user through its task's supervisors (ask_route.go); nil once it is the user's.
 	route *askRoute
+	// admissionKey identifies the command/question call across runtime IDs and retries.
+	admissionKey string
 	// seenTTL and deadlineChanged govern owner-only timed cards whose short countdown starts only
 	// when the user views the card in an app (owner_card_expiry.go).
 	seenTTL         time.Duration
@@ -703,6 +705,23 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	if s.fleetOn() {
 		s.restoreInteractions(ctx)
 	}
+	admissionKey := ""
+	fingerprintAdmissionHeld := false
+	unlockFingerprintGate := func() {}
+	releaseFingerprintAdmission := func() {
+		if fingerprintAdmissionHeld {
+			fingerprintAdmissionHeld = false
+			unlockFingerprintGate()
+		}
+	}
+	if prepared == nil && !ownerActionProposal(ix) {
+		admissionKey = s.admissionKey(ix)
+		if admissionKey != "" {
+			unlockFingerprintGate = s.lockInteractionAdmission("fingerprint:" + admissionKey)
+			fingerprintAdmissionHeld = true
+			defer releaseFingerprintAdmission()
+		}
+	}
 	unlockAdmission := s.lockInteractionAdmission(ix.ID)
 	admissionHeld := true
 	releaseAdmission := func() {
@@ -752,6 +771,28 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		ix.NoExpiry = false
 	}
 	ix = s.bindInteractionTodo(ctx, ix)
+	if admissionKey != "" {
+		s.fleet.mu.Lock()
+		current := s.fleet.interactions[ix.ID]
+		var duplicate *pending
+		if current == nil {
+			for _, old := range s.fleet.interactions {
+				if old.admissionKey == admissionKey && !old.claimed && !old.graceEnded && old.prepared == nil {
+					duplicate = old
+					break
+				}
+			}
+		}
+		s.fleet.mu.Unlock()
+		if duplicate != nil {
+			if registered != nil {
+				registered(duplicate)
+			}
+			releaseFingerprintAdmission()
+			releaseAdmission()
+			return s.await(ctx, duplicate)
+		}
+	}
 	freshLogical, err := s.logicalHistory().LogicalPublishInteraction(ctx, ix)
 	if err != nil {
 		return proto.Resolution{}, err
@@ -785,6 +826,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 				// occurrence before its replay can attach an ordinary waiter and
 				// before an owner answer can turn recovery into an execution Allow.
 				s.fleet.mu.Unlock()
+				releaseFingerprintAdmission()
 				releaseAdmission()
 				if err := s.approvals.FinishRecoveredEntry(resolvePortFor(s), *recovered); err != nil {
 					return proto.Resolution{}, err
@@ -849,6 +891,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 				updatedIx = p.ix
 			}
 			s.fleet.mu.Unlock()
+			releaseFingerprintAdmission()
 			releaseAdmission()
 			if upgradedNoHandBack {
 				s.show(updatedIx)
@@ -906,7 +949,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		}
 	}
 	nativeCodex, _ := ctx.Value(nativeCodexCardKey{}).(*nativeCodexCard)
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: prepared, seenTTL: seenTTL, deadlineChanged: make(chan struct{}, 1), nativeCodex: nativeCodex, receivedAt: time.Now().UTC()}
+	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: prepared, seenTTL: seenTTL, deadlineChanged: make(chan struct{}, 1), nativeCodex: nativeCodex, receivedAt: time.Now().UTC(), admissionKey: admissionKey}
 	if restoredHandoff != nil {
 		p.restoreStandaloneHandoff(*restoredHandoff)
 		ix = p.ix
@@ -949,6 +992,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 		}
 		m[ix.ID] = p
 		s.fleet.mu.Unlock()
+		releaseFingerprintAdmission()
 		releaseAdmission()
 		break
 	}
@@ -2752,7 +2796,7 @@ func (s *Service) restoreInteractionSnapshots(ctx context.Context, store Store, 
 				}
 				continue
 			}
-			p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
+			p := &pending{ix: ix, done: make(chan proto.Resolution, 1), admissionKey: s.admissionKey(ix)}
 			p.restoreStandaloneHandoff(rec.Interaction)
 			if !s.prepareRestoredDetached(p, rec.Interaction, entry) {
 				s.fleet.mu.Unlock()

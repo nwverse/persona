@@ -140,6 +140,12 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		return "", err
 	}
 	if ix, ok := s.pendingIx(strings.TrimSpace(a.InteractionID)); ok {
+		// A cancellation or user resolution can land while the answer RPC is in flight.
+		// Read the durable outcome before route/live classification so a card still in
+		// the pending map reports the same terminal result as the post-delete path.
+		if endedErr := s.reviewerClosedCard(ix.ID); endedErr != nil {
+			return "", endedErr
+		}
 		if in, watch := parkWatchReviewInput(ix); watch {
 			return s.answerParkWatchCard(ctx, self, ix, in, a.Machine, a.SessionID, a.Allow, a.Reason)
 		}
