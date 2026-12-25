@@ -475,8 +475,12 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 	purgeRevision := memorypurge.Revision()
 	cfg, targets := ps.memoryEngineTargets(primaryOnly)
 	if cfg != nil && scene == nil {
-		// An explicitly scoped grant cannot populate the shared standing pool.
-		return nil
+		// Only explicitly pinned supplemental legacy pools may feed standing and Inbox.
+		// Never promote a primary or a scoped query response to a shared cache.
+		targets = slices.DeleteFunc(targets, func(t memoryEngineTarget) bool {
+			b := t.binding
+			return b == nil || !b.AllowLegacyPool || !slices.Contains(b.Spaces, "") || cfg.Primary != nil && b.Extension == cfg.Primary.Extension && b.Contribution == cfg.Primary.Contribution
+		})
 	}
 	targeted := scene != nil || ps.memory.takeTargeted()
 	results := make([]memoryReadResult, len(targets))
@@ -518,7 +522,11 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *me
 				}
 			}
 		} else if cfg != nil {
-			budget -= trimMemoryEngineRead(&r, scene.Space, min(budget, targets[i].binding.MaxBytes), !primaryOnly)
+			space := ""
+			if scene != nil {
+				space = scene.Space
+			}
+			budget -= trimMemoryEngineRead(&r, space, min(budget, targets[i].binding.MaxBytes), !primaryOnly)
 		}
 		if len(r.Drops) > 0 {
 			ps.logf("plugin %s: memory.entries: ignored undecodable applicability dimensions (entries kept): %s",
@@ -586,7 +594,7 @@ func (ps *extensions) readMemorySource(ctx context.Context, b MemoryReadBounds, 
 	}
 	if binding != nil {
 		r.Dataset = binding.Dataset
-		if !binding.allows(p, scene) {
+		if scene == nil && (!legacyAllowed || !binding.matches(p)) || scene != nil && !binding.allows(p, scene) {
 			r.Err = errMemoryReadNotGranted
 			return out
 		}
@@ -634,7 +642,7 @@ func (ps *extensions) readMemorySource(ctx context.Context, b MemoryReadBounds, 
 	caller = fencedMemoryCaller{caller, func() bool { return ps.validMemoryRead(out) }}
 	tried, legacy := false, false
 	switch {
-	case binding != nil:
+	case binding != nil && scene != nil:
 		policy := *binding
 		policy.AllowLegacyPool = policy.AllowLegacyPool && legacyAllowed
 		tried, legacy = readMemoryEngine(readCtx, caller, capabilities, lease.legacy, b, policy, *scene, r)

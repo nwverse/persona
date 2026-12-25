@@ -3,9 +3,31 @@ package ext
 import "github.com/nwverse/persona/sdk/go/wire"
 
 const (
-	MemoryRetainMethod = "memory.retain"
-	MemoryForgetMethod = "memory.forget"
+	MemoryEntriesMethod = "memory.entries"
+	MemoryScopeOwner    = "owner"
+	MemoryScopeWorker   = "worker"
+	MemoryRetainMethod  = "memory.retain"
+	MemoryForgetMethod  = "memory.forget"
 )
+
+// MemoryEntriesParams extends the wire request after version 2 negotiation.
+// Scope is the authenticated audience (owner, worker, space:<id> or guest:<id>).
+// Topic is an optional knowledge project or topic slug. It never grants access.
+type MemoryEntriesParams struct {
+	wire.MemoryEntriesParams
+	ContractVersion      int    `json:"contract_version"`
+	Dataset              string `json:"dataset_id"`
+	Scope                string `json:"scope,omitempty"`
+	Topic                string `json:"topic,omitempty"`
+	IncludeAssistantOnly bool   `json:"include_assistant_only,omitempty"`
+}
+
+// MemoryEntriesResult acknowledges the dataset on every page.
+type MemoryEntriesResult struct {
+	wire.MemoryEntriesResult
+	ContractVersion int    `json:"contract_version"`
+	Dataset         string `json:"dataset_id"`
+}
 
 type MemoryCapabilityMethod struct {
 	Contribution string `json:"contribution"`
@@ -50,6 +72,7 @@ type MemoryRetainScope struct {
 }
 
 type MemoryRetainParams struct {
+	Topic           string                `json:"topic,omitempty"`
 	Async           bool                  `json:"async,omitempty"`
 	Contribution    string                `json:"contribution"`
 	ContractVersion int                   `json:"contract_version"`

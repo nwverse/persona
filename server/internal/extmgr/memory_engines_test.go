@@ -535,3 +535,28 @@ func TestMemoryEngineRejectsUnexpectedDataset(t *testing.T) {
 		t.Fatalf("wrong dataset admitted or downgraded: %+v, calls=%d", read, calls)
 	}
 }
+
+func TestSupplementalStandingGrant(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	for _, id := range []string{"qa-primary", "qa-secondary"} {
+		installForTest(t, h, memoryEnginePackage(t, id, "v1"))
+		if err := h.extensions.get(id).proc.Wait(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	primary := memoryTestBinding(t, h, "qa-primary")
+	other := memoryTestBinding(t, h, "qa-secondary")
+	for _, grant := range []bool{false, true} {
+		other.AllowLegacyPool = grant
+		h.extensions.memory.replaceEngines(&memoryEngineConfig{Primary: &primary, Supplemental: []memoryEngineBinding{other}, MaxBytes: 256})
+		rows := h.MemorySourceReads(t.Context(), memoryTestBounds())
+		if grant {
+			assertMemoryText(t, rows, "legacy pool")
+			if rows[0].Extension != other.Extension {
+				t.Fatal("primary in standing pool")
+			}
+		} else if len(rows) != 0 {
+			t.Fatal(rows)
+		}
+	}
+}

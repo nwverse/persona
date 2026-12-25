@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
@@ -60,13 +61,19 @@ func (t *memorySourcesTracker) processCaller(hp *hubExtension, id string, ctx co
 	return memoryProcessCaller{proc: p, generation: gen}, gen, res.HostCapabilities, nil
 }
 
-// These optional fields ride the existing memory.entries RPC. They are
-// private to the host experiment pending public contract admission.
-type memoryEntriesV2 struct {
-	wire.MemoryEntriesParams
-	ContractVersion      int    `json:"contract_version"`
-	Dataset              string `json:"dataset_id"`
-	IncludeAssistantOnly bool   `json:"include_assistant_only,omitempty"`
+type memoryEntriesV2 = ext.MemoryEntriesParams
+
+func memoryAudience(space string, private bool) string {
+	if space != "" && space != "main" {
+		if id, ok := strings.CutPrefix(space, "guest:"); ok {
+			return "guest:" + id
+		}
+		return "space:" + space
+	}
+	if private {
+		return ext.MemoryScopeOwner
+	}
+	return ext.MemoryScopeWorker
 }
 
 type memoryV2Caller struct {
@@ -78,7 +85,12 @@ type memoryV2Caller struct {
 
 func (c memoryV2Caller) Call(ctx context.Context, method string, params, out any) error {
 	p := params.(wire.MemoryEntriesParams)
+	topic := ""
+	if len(p.Projects) == 1 {
+		topic = p.Projects[0]
+	}
 	err := c.memoryCaller.Call(ctx, method, memoryEntriesV2{
+		Scope: memoryAudience(p.Space, c.includeAssistantOnly), Topic: topic,
 		MemoryEntriesParams: p, ContractVersion: memoryContractVersion, Dataset: c.dataset,
 		IncludeAssistantOnly: c.includeAssistantOnly,
 	}, out)

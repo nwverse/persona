@@ -148,8 +148,15 @@ func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material k
 	if material.SharedWithWorkers {
 		visibility = kbwire.RetainWorkerVisibility
 	}
+	var topic string
+	for _, prefix := range []string{"project:", "entity:projects:", "entity:topics:"} {
+		if id, ok := strings.CutPrefix(string(ref.SourceID), prefix); ok {
+			topic = id
+			break
+		}
+	}
 	return memoryRetainParams{
-		Async: true, Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset,
+		Topic: topic, Async: true, Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset,
 		OperationID: "retain-" + retainIdentity(string(grant.consumer), string(event.StreamID), string(event.EventID), ref.Day),
 		SourceRef:   retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position),
 		Scope:       memoryRetainScope{Kind: "global", ID: "main"}, Visibility: visibility,
