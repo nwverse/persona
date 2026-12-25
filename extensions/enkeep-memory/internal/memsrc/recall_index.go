@@ -1263,20 +1263,13 @@ func recallPrivacyRejected(cls RecallPrivacyClass) (string, bool) {
 	return "", false
 }
 
-const healthEntityASCIICount = 10 // indices 0..9 block unconditionally on Entities too
-
 var (
 	healthASCIIMarkers = []string{
 		"apple health", "blood pressure", "heart rate", "resting heart",
 		"blood oxygen", "medication", "prescription", "clinic visit",
-		"medical record", "sleep stage",
-		// Indices 10..11 block unconditionally in body/categories/spaces; on
-		// entity/scope/signature identifiers they require a clinical qualifier so
-		// engineering names like "network-diagnosis" or "biometric-auth" pass.
-		"biometric", "diagnosis",
+		"medical record", "sleep stage", "biometric", "diagnosis",
 	}
-	healthEntityQualifiers = []string{"medical", "clinical", "patient", "symptom", "clinic", "hospital", "health"}
-	healthCJKTextMarkers   = []string{
+	healthCJKTextMarkers = []string{
 		string([]rune{0x5fc3, 0x7387}), string([]rune{0x8840, 0x6c27}),
 		string([]rune{0x8840, 0x538b}), string([]rune{0x533b, 0x7597}),
 		string([]rune{0x533b, 0x9662}), string([]rune{0x5403, 0x836f}),
@@ -1337,7 +1330,29 @@ func hasPrefixASCIIFold(s, lower string) bool {
 	return true
 }
 
-func matchesHealthText(hay string, entityMode bool) bool {
+func hasPrefixHealthMarkerFold(s, lower string) bool {
+	if len(s) < len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		c := s[i]
+		if lower[i] == ' ' {
+			if c != ' ' && c != '-' && c != '_' {
+				return false
+			}
+			continue
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func matchesHealthText(hay string) bool {
 	n := len(hay)
 	if n < 6 {
 		return false
@@ -1352,10 +1367,8 @@ func matchesHealthText(hay string, entityMode bool) bool {
 			tz := bits.TrailingZeros32(mask)
 			mask &= mask - 1
 			if tz < nASCII {
-				if hasPrefixASCIIFold(hay[i+2:], healthASCIIMarkers[tz][2:]) {
-					if !entityMode || tz < healthEntityASCIICount || matchesAnyFoldOrCJK(hay, healthEntityQualifiers, healthCJKTags) {
-						return true
-					}
+				if hasPrefixHealthMarkerFold(hay[i+2:], healthASCIIMarkers[tz][2:]) {
+					return true
 				}
 			} else if strings.HasPrefix(hay[i+2:], healthCJKTextMarkers[tz-nASCII][2:]) {
 				return true
@@ -1416,7 +1429,7 @@ type RecallPrivacyInput struct {
 	Domain       string
 	Categories   []string // categories, subjects, tags, portrait dimensions, relation predicates
 	OriginSpaces []string // origin space slugs/IDs/names (including stance Where places/reincluded)
-	Entities     []string // returnable entity, scope, and ref identifiers (narrowed health phrase guard)
+	Entities     []string // returnable entity, scope, and ref identifiers (clinical health phrase guard)
 	Texts        []string // body text fields only (clinical/biometric phrase guard)
 }
 
@@ -1428,26 +1441,28 @@ type RecallPrivacyInput struct {
 //  3. Empty or known work/general domain with no matches -> RecallPrivacyPublicOrWork.
 func ClassifyRecallPrivacy(in RecallPrivacyInput) RecallPrivacyClass {
 	knownPublic := IsKnownPublicRecallDomain(in.Domain)
-	if !knownPublic && isHealthTag(strings.TrimSpace(in.Domain)) {
-		return RecallPrivacyBlock
+	if !knownPublic {
+		if d := strings.TrimSpace(in.Domain); isHealthTag(d) || (len(d) >= 6 && matchesHealthText(d)) {
+			return RecallPrivacyBlock
+		}
 	}
 	for _, sp := range in.OriginSpaces {
-		if sp != "" && (isHealthTag(sp) || (len(sp) >= 6 && matchesHealthText(sp, false))) {
+		if sp != "" && (isHealthTag(sp) || (len(sp) >= 6 && matchesHealthText(sp))) {
 			return RecallPrivacyBlock
 		}
 	}
 	for _, c := range in.Categories {
-		if isHealthTag(c) || (len(c) >= 6 && matchesHealthText(c, false)) {
+		if isHealthTag(c) || (len(c) >= 6 && matchesHealthText(c)) {
 			return RecallPrivacyBlock
 		}
 	}
 	for _, ent := range in.Entities {
-		if len(ent) >= 6 && matchesHealthText(ent, true) {
+		if len(ent) >= 6 && matchesHealthText(ent) {
 			return RecallPrivacyBlock
 		}
 	}
 	for _, txt := range in.Texts {
-		if len(txt) >= 6 && matchesHealthText(txt, false) {
+		if len(txt) >= 6 && matchesHealthText(txt) {
 			return RecallPrivacyBlock
 		}
 	}

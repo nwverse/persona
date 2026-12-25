@@ -711,27 +711,38 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 	cjkHeartRate := string([]rune{0x5fc3, 0x7387})
 	cjkBloodPressure := string([]rune{0x8840, 0x538b})
 
-	// Entities checks narrowed clinical health phrases and must not misclassify
-	// engineering entities, error signatures, or person names as life or health.
+	// Entities checks clinical health phrases unconditionally and must not
+	// misclassify unrelated engineering entities or person names as life or health.
 	if got := ClassifyRecallPrivacy(RecallPrivacyInput{
 		Domain:   WireDomainWork,
-		Entities: []string{"project:family-router", "personal-cli", "Alex Finance", "health-check-endpoint", "network-diagnosis", "biometric-auth", "network_diagnosis_failed", "cli:biometric-auth"},
+		Entities: []string{"project:family-router", "personal-cli", "Alex Finance", "health-check-endpoint"},
 		Texts:    []string{"Routine service maintenance."},
 	}); got != RecallPrivacyPublicOrWork {
 		t.Fatalf("engineering entities misclassified: got=%v want=%v", got, RecallPrivacyPublicOrWork)
 	}
-	// Clinical compounds with diagnosis/biometric on Entities remain blocked,
-	// and bare diagnosis/biometric in body text remain unconditionally blocked.
-	for _, ent := range []string{"medical-diagnosis", "clinical diagnosis", "health-biometric", "patient_diagnosis"} {
+	// Every health phrase (including hyphen/underscore separators and bare
+	// diagnosis/biometric) is unconditionally blocked on Entities and body text.
+	for _, ent := range []string{
+		"blood pressure", "blood-pressure", "blood_pressure",
+		"heart rate", "heart-rate", "heart_rate",
+		"sleep-stage", "apple_health",
+		"cancer-diagnosis", "wearable-biometric",
+		"network-diagnosis", "biometric-auth",
+		"medical-diagnosis", "clinical diagnosis", "health-biometric", "patient_diagnosis",
+	} {
 		if got := ClassifyRecallPrivacy(RecallPrivacyInput{
 			Domain:   WireDomainWork,
 			Entities: []string{ent},
 			Texts:    []string{"Routine note."},
 		}); got != RecallPrivacyBlock {
-			t.Fatalf("clinical entity %q not blocked: got=%v want=%v", ent, got, RecallPrivacyBlock)
+			t.Fatalf("health entity %q not blocked: got=%v want=%v", ent, got, RecallPrivacyBlock)
 		}
 	}
-	for _, body := range []string{"Received a diagnosis last week.", "Wearable biometric sync failed."} {
+	for _, body := range []string{
+		"Received a diagnosis last week.",
+		"Wearable biometric sync failed.",
+		"Logged blood-pressure and heart_rate metrics.",
+	} {
 		if got := ClassifyRecallPrivacy(RecallPrivacyInput{
 			Domain: WireDomainWork,
 			Texts:  []string{body},
@@ -739,21 +750,27 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 			t.Fatalf("body text %q not blocked: got=%v want=%v", body, got, RecallPrivacyBlock)
 		}
 	}
-	// ToolScope with engineering biometric/diagnosis passes; ToolScope with clinical health phrase blocks.
-	if it, reason, ok := ProjectRecallSource(RecallSource{
-		ID: "tool-eng-diag", Kind: RecallKindToolPitfall, Facet: "tools", Domain: WireDomainWork,
-		ToolScope: "cli:biometric-auth", ErrorSigs: []string{"network_diagnosis_failed", "biometric_auth_timeout"},
-		Text: "token refresh failed on cli", Fix: "re-run login helper",
-		ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2, LastDay: "2026-12-20", Confirmed: true,
-	}, recentOpts(), "2026-12-25"); !ok || it.ID != "tool-eng-diag" {
-		t.Fatalf("engineering ToolScope/ErrorSig falsely blocked: ok=%v reason=%q", ok, reason)
-	}
-	if _, _, ok := ProjectRecallSource(RecallSource{
-		ID: "tool-health-scope", Kind: RecallKindToolPitfall, Facet: "tools", Domain: WireDomainWork,
-		ToolScope: "cli:blood pressure", Text: "sync failed", Fix: "retry command",
-		ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2, LastDay: "2026-12-20", Confirmed: true,
-	}, recentOpts(), "2026-12-25"); ok {
-		t.Fatal("ToolScope carrying clinical health phrase must be blocked")
+	// ToolScope / ErrorSigs carrying health phrases (space, hyphen, underscore,
+	// diagnosis, or biometric) are unconditionally blocked.
+	for _, tc := range []struct {
+		name  string
+		scope string
+		sigs  []string
+	}{
+		{"space_scope", "cli:blood pressure", nil},
+		{"hyphen_scope", "cli:blood-pressure", nil},
+		{"underscore_scope", "cli:heart_rate", nil},
+		{"biometric_scope", "cli:biometric-auth", nil},
+		{"diagnosis_sig", "cli:netcheck", []string{"network_diagnosis_failed"}},
+		{"hyphen_sig", "cli:netcheck", []string{"blood-pressure-sync"}},
+	} {
+		if _, _, ok := ProjectRecallSource(RecallSource{
+			ID: "tool-health-" + tc.name, Kind: RecallKindToolPitfall, Facet: "tools", Domain: WireDomainWork,
+			ToolScope: tc.scope, ErrorSigs: tc.sigs, Text: "sync failed", Fix: "retry command",
+			ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2, LastDay: "2026-12-20", Confirmed: true,
+		}, recentOpts(), "2026-12-25"); ok {
+			t.Fatalf("ToolScope/ErrorSigs case %s must be blocked", tc.name)
+		}
 	}
 	// All 13 English kinship/personal relation predicates classify as owner-private via unified privacy.
 	for _, pred := range []string{"family", "spouse", "wife", "husband", "parent", "child", "sibling", "brother", "sister", "relative", "friend", "alumni", "personal"} {
@@ -816,7 +833,11 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		label  string
 		phrase string
 	}{
-		{"ascii_blood_pressure", "blood pressure"},
+		{"ascii_blood_pressure_space", "blood pressure"},
+		{"ascii_blood_pressure_hyphen", "blood-pressure"},
+		{"ascii_heart_rate_underscore", "heart_rate"},
+		{"ascii_diagnosis", "diagnosis"},
+		{"ascii_biometric", "biometric"},
 		{"cjk_heart_rate", cjkHeartRate},
 	}
 
