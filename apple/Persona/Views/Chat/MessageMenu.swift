@@ -40,6 +40,8 @@ final class MessageMenu {
     @ObservationIgnored var source: () -> String = { "" }
     /// The answering session, read when making a share card because it may arrive after the menu is bound.
     @ObservationIgnored var session: () -> Session? = { nil }
+    /// The chat's transcript items, read on demand when an action fires so message rows never observe `store.items` (P5).
+    @ObservationIgnored var items: () -> [Item] = { [] }
     /// Quote: the text, the message's id, whether it is the user's own, and the part quoted (nil: the whole message;
     /// `ContextRef.selectionPart`: words picked in Select Text).
     @ObservationIgnored var quote: ((String, String, Bool, String?) -> Void)?
@@ -125,11 +127,20 @@ final class MessageMenu {
     }
     #endif
 
-    func shareMessage(text: String, isUser: Bool, date: Date?) -> ShareMessage {
+    /// `words` with companion HTML pages of `bar`'s reply appended (`ReplyPage.withPageNames`, #41874).
+    func textWithPages(_ words: String, for bar: MessageBarInfo) -> String {
+        guard !bar.isUser else { return words }
+        let transcript = items()
+        let reply = bar.starItem ?? transcript.first { $0.id == bar.id }
+        return ReplyPage.withPageNames(words, reply: reply, in: transcript)
+    }
+
+    func shareMessage(text: String, isUser: Bool, date: Date?, sharedText: String? = nil) -> ShareMessage {
         let session = session()
         return ShareMessage(text: text, isUser: isUser, source: source(), date: date,
                             agent: session?.agentLabel ?? "Claude", showsTerminalMark: session?.isTraex == true,
-                            prefersLetterMark: AgentKind.prefersLetterMark(for: session))    }
+                            prefersLetterMark: AgentKind.prefersLetterMark(for: session), sharedText: sharedText)
+    }
 
     func pressChanged(_ state: UIGestureRecognizer.State) {
         switch state {
@@ -575,7 +586,7 @@ private struct MessageActionBarHost: ViewModifier {
                     }
                 }
                 .gesture(LeftDrag(moved: moved, ended: ended))
-                .accessibilityAction(named: "Quote") { menu.quote?(bar.text, bar.id, bar.isUser, nil) }
+                .accessibilityAction(named: "Quote") { menu.quote?(menu.textWithPages(bar.text, for: bar), bar.id, bar.isUser, nil) }
         } else {
             content
         }
@@ -595,7 +606,7 @@ private struct MessageActionBarHost: ViewModifier {
     }
 
     private func ended(_ x: CGFloat) {
-        if armed { menu?.quote?(bar.text, bar.id, bar.isUser, nil) }
+        if armed, let menu { menu.quote?(menu.textWithPages(bar.text, for: bar), bar.id, bar.isUser, nil) }
         armed = false
         withAnimation(reduceMotion ? nil : Theme.Motion.springBack) { drag = 0 }
     }
@@ -718,7 +729,8 @@ struct MessageActionBar: View {
 
     static func actions(for bar: MessageBarInfo, menu: MessageMenu, placement: UIPlacementProjection?,
                         memoScope: String = "", pinned: Bool = false, translate: (() -> Void)? = nil,
-                        usage: ReplyUsageView? = nil, star: StarredMenuAction? = nil) -> [Action] {
+                        usage: ReplyUsageView? = nil, star: StarredMenuAction? = nil,
+                        pasteboard: UIPasteboard = .general) -> [Action] {
         func choice(_ action: MessageFooterPlacement) -> UIPlacementVisibility? { placement?.deviceVisibility(of: action.id) }
         func shows(_ action: MessageFooterPlacement) -> Bool {
             (choice(action) ?? action.nativeVisibility) == (pinned ? .pinned : .more)
@@ -732,7 +744,7 @@ struct MessageActionBar: View {
             all.append(Action(placement: .copy, title: String(localized: "Copy [Message Menu 63d90d]"), symbol: Theme.Icon.copy) {
                 let reply = isUser ? nil : bar.starItem
                 let copied = reply.map { ReplyTranslations.shared.copied(row: RowMemo.renderKey(memoScope, $0), text: text) }
-                menu.copy(copied ?? text, asMarkdown: !isUser)
+                menu.copy(menu.textWithPages(copied ?? text, for: bar), asMarkdown: !isUser, to: pasteboard)
             })
         }
         if shows(.selectText) {
@@ -751,7 +763,7 @@ struct MessageActionBar: View {
         }
         if shows(.quote), !pending {
             all.append(Action(placement: .quote, title: String(localized: "Quote"), symbol: "quote.opening") {
-                menu.quote?(text, id, isUser, nil)
+                menu.quote?(menu.textWithPages(text, for: bar), id, isUser, nil)
             })
         }
         let forwards = Self.forwards(menu: menu, pending: pending)
@@ -763,8 +775,10 @@ struct MessageActionBar: View {
         if shows(.shareImage), choice(.shareImage) != nil || !forwards || choice(.forward) == .hidden {
             let title = choice(.shareImage) == nil && !forwards ? String(localized: "Share") : String(localized: "Share as Image…")
             all.append(Action(placement: .shareImage, title: title, symbol: Theme.Icon.share) {
-                let shareText = forwards && (isUser || bar.from != nil) ? ForwardMessage.body(text, limit: .max) : text
-                menu.sharing = menu.shareMessage(text: shareText, isUser: isUser, date: bar.date)
+                let base = forwards && (isUser || bar.from != nil) ? ForwardMessage.body(text, limit: .max) : text
+                let shared = menu.textWithPages(base, for: bar)
+                menu.sharing = menu.shareMessage(text: base, isUser: isUser, date: bar.date,
+                                                 sharedText: shared == base ? nil : shared)
             })
         }
         if shows(.translate), let translate {

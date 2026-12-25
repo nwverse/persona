@@ -3870,6 +3870,10 @@ nonisolated enum ItemKind: String, Codable, Sendable {
     case visualization
     case unknown
 
+    /// Kinds of assistant item that count as an answer (text and HTML pages, #41874).
+    /// Shared by turn building, folding, read marks, summaries, child results and actions so new answer kinds land once.
+    static let answerKinds: Set<ItemKind> = [.text, .visualization]
+
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = ItemKind(rawValue: raw) ?? .unknown
@@ -3910,6 +3914,56 @@ nonisolated struct ReplyPage: Codable, Hashable, Sendable {
     var name: String {
         let words = (title ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
         return words.isEmpty ? path.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? "" : words
+    }
+
+    /// What the page is called on screen: its title or file name, else the localized "Page".
+    var displayName: String {
+        let label = name
+        return label.isEmpty ? String(localized: "Page [Reply Page]") : label
+    }
+
+    /// Plain-text placeholder (`[Page: <name>]`) for copy, share, forward, quote and watch.
+    var plainLabel: String { Self.label(name) }
+
+    /// Plain-text placeholder for a page with `name` (empty falls back to the localized "Page").
+    static func label(_ name: String) -> String {
+        let shown = name.isEmpty ? String(localized: "Page [Reply Page]") : name
+        return String(localized: "[Page: \(shown)]", comment: "Plain-text placeholder for an HTML page a reply shows; its title")
+    }
+
+    /// Every HTML page shown by `reply` (same role and sequence number), each on its own line (`[Page: <name>]`),
+    /// matching Android `ReplyPageCard.kt` (`pageNames`).
+    static func pageNames(for reply: Item, in items: [Item], format: (String) -> String = { Self.label($0) }) -> String {
+        items.compactMap { item -> String? in
+            guard item.kind == .visualization, item.role == reply.role, item.seq == reply.seq else { return nil }
+            return format(item.pageDisplayName)
+        }.joined(separator: "\n")
+    }
+
+    /// `words` of `reply` followed by its companion HTML pages after a blank line (Android `withPageNames`, #41602).
+    /// Leaves replies without companion pages untouched, trims only trailing whitespace when appending pages (keeping
+    /// leading indentation), and never duplicates a page-only item's own label.
+    static func withPageNames(_ words: String, reply: Item?, in items: [Item],
+                              format: (String) -> String = { Self.label($0) }) -> String {
+        guard let reply else { return words }
+        if reply.kind == .visualization {
+            let trimmed = trimTrailingWhitespace(words)
+            return trimmed.isEmpty ? format(reply.pageDisplayName) : trimmed
+        }
+        let pages = pageNames(for: reply, in: items, format: format)
+        guard !pages.isEmpty else { return words }
+        let body = trimTrailingWhitespace(words)
+        return body.isEmpty ? pages : body + "\n\n" + pages
+    }
+
+    private static func trimTrailingWhitespace(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            guard text[prev].isWhitespace else { break }
+            end = prev
+        }
+        return String(text[..<end])
     }
 }
 
@@ -4457,6 +4511,43 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var cutText: String {
         guard fullSize != nil, let text, let r = text.range(of: "\n…（已截断", options: .backwards) else { return text ?? "" } // i18n-ignore: matches the hub's text
         return String(text[..<r.lowerBound])
+    }
+
+    /// Whether this item is an assistant answer (`ItemKind.answerKinds`: text or HTML page, #41874).
+    var isAnswer: Bool { role == "assistant" && ItemKind.answerKinds.contains(kind) }
+
+    /// Whether this item carries answer content: non-blank assistant text, or an assistant HTML page.
+    var hasAnswerContent: Bool {
+        guard isAnswer else { return false }
+        switch kind {
+        case .text: return !(text ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .visualization: return true
+        default: return false
+        }
+    }
+
+    /// Display title of a visualization item (its title or file name, else the localized "Page").
+    var pageDisplayName: String {
+        visualization?.displayName ?? String(localized: "Page [Reply Page]")
+    }
+
+    /// Plain-text placeholder of a visualization item (`[Page: <name>]` in the interface language).
+    var pageLabel: String {
+        ReplyPage.label(visualization?.name ?? "")
+    }
+
+    /// Short plain summary of an answer item: trimmed words for text, display title for an HTML page.
+    var answerSummaryText: String {
+        switch kind {
+        case .visualization: return pageDisplayName
+        default: return (text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    /// Non-blank text written by the same reply (`role` and `seq`) when this item is an HTML page.
+    func companionAnswerText(in items: [Item]) -> Item? {
+        guard kind == .visualization else { return nil }
+        return items.last { $0.kind == .text && $0.role == role && $0.seq == seq && $0.hasAnswerContent }
     }
 }
 

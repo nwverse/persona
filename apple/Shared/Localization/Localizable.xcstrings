@@ -174352,7 +174352,7 @@
       }
     },
     "[Page: %@]": {
-      "comment": "Watch: stands in for an HTML page a reply shows; its title",
+      "comment": "Plain-text placeholder for an HTML page a reply shows; its title",
       "extractionState": "manual",
       "localizations": {
         "en": {
