@@ -12,7 +12,7 @@ import (
 )
 
 func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
-	for _, sibling := range []string{"none", "settled", "working", "missing", "late recovery", "already serving", "read idle", "artifact head", "long wait", "new native turn"} {
+	for _, sibling := range []string{"none", "settled", "working", "missing", "late recovery", "already serving", "read idle", "artifact head", "long wait", "new native turn", "new native turn before the park"} {
 		t.Run(sibling, func(t *testing.T) {
 			s, f, task, c, now := runtimeWaitFixture(t)
 			stopped := now.Add(-time.Minute)
@@ -26,8 +26,7 @@ func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
 			if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, report, stopped.Add(-time.Minute)); err != nil {
 				t.Fatal(err)
 			}
-			pr := "https://github.com/nwverse/persona/pull/42"
-			commit := "aabbccdd11" + strings.Repeat("a", 30)
+			pr, commit := "https://github.com/nwverse/persona/pull/42", "aabbccdd11"+strings.Repeat("a", 30)
 			if _, err := s.updateTaskRuntime(t.Context(), task.ID, func(_ Todo, st *todoStage) (bool, error) {
 				st.bindPR(pr)
 				if sibling == "already serving" {
@@ -40,7 +39,7 @@ func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
 			s.todos.mu.Lock()
 			row := s.todos.todos[task.ID]
 			row.PRStatus = &TodoPRStatus{URL: pr, State: "open", HeadOID: commit, CheckedAt: now}
-			if sibling != "none" && sibling != "late recovery" && sibling != "already serving" && sibling != "read idle" && sibling != "artifact head" && sibling != "long wait" && sibling != "new native turn" {
+			if sibling != "none" && sibling != "late recovery" && sibling != "already serving" && sibling != "read idle" && sibling != "artifact head" && sibling != "long wait" && !strings.HasPrefix(sibling, "new native turn") {
 				row.Agents = append(row.Agents, TodoAgent{MachineID: c.MachineID, SessionID: "settled-helper", Source: "spawned", Via: c.MachineID + "/" + c.SessionID, LinkedAt: stopped.Add(-time.Hour)})
 			}
 			s.todos.mu.Unlock()
@@ -86,13 +85,15 @@ func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
 			if !ok || d.Commit != commit || cur.Phase != assistantwire.TaskPhaseWaiting || cur.WaitState == nil {
 				t.Fatalf("short head closeout never became a deployment wait: park=%+v wait=%+v", p, cur.WaitState)
 			}
-			if sibling == "new native turn" {
+			if strings.HasPrefix(sibling, "new native turn") {
 				c.UpdatedAt = c.UpdatedAt.Add(time.Minute)
+				if sibling != "new native turn" { // it ended at its stop, before the closeout's automatic park was written
+					items[len(items)-1].TS = c.UpdatedAt
+				}
 				if !s.taskStartMissed(t.Context(), task.ID, false, items, c) {
 					t.Fatal("failed to repair a new native turn")
 				}
-				fresh := todoNow(s, task.ID)
-				if fresh.WaitState != nil || fresh.Supervision.parking() != nil {
+				if fresh := todoNow(s, task.ID); fresh.WaitState != nil || fresh.Supervision.parking() != nil {
 					t.Fatal("a new native stop retained the old closeout wait")
 				}
 				return
@@ -106,8 +107,7 @@ func TestProgressThenShortDeploymentCloseoutParks(t *testing.T) {
 				}
 			}
 			hub := &runningHub{commit: strings.Repeat("b", 40)}
-			s.deploy.hubBuild = hub.build
-			s.deploy.forge = &fakeForge{sha: commit, contains: map[string]bool{strings.Repeat("b", 40): false, strings.Repeat("c", 40): true}}
+			s.deploy.hubBuild, s.deploy.forge = hub.build, &fakeForge{sha: commit, contains: map[string]bool{strings.Repeat("b", 40): false, strings.Repeat("c", 40): true}}
 			if sibling == "already serving" {
 				hub.deploy(strings.Repeat("c", 40))
 				s.sweepParkDeployments(now, strings.Repeat("c", 40))
