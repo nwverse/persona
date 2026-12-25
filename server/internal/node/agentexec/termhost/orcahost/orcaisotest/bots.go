@@ -1,8 +1,10 @@
 package orcaisotest
 
 import (
+	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
@@ -32,15 +34,25 @@ type Bots struct {
 	Fake *orcarttest.Fake
 
 	mu        sync.Mutex
-	Home      string // the open Home Chat's Orca session
-	Status    string // the item's status
-	Question  string // the item question's event ("": none)
-	TwoAsks   bool   // the question has two decisions
-	Closed    bool   // Orca closed the first Home Chat (a reset): worktree.ps no longer lists it
-	Tabs      []any  // the chats among the tabs (session.tabs.listAll) beyond worktree.ps's
-	Refuse    int    // how many answers Orca refuses before it takes one
-	OwnerOnly bool   // every answer is the owner-only invalid_argument (the local CLI cannot change items)
+	Home      string            // the open Home Chat's Orca session
+	Status    string            // the item's status
+	Question  string            // the item question's event ("": none)
+	TwoAsks   bool              // the question has two decisions
+	Closed    bool              // Orca closed the first Home Chat (a reset): worktree.ps no longer lists it
+	Tabs      []any             // the chats among the tabs (session.tabs.listAll) beyond worktree.ps's
+	Refuse    int               // how many answers Orca refuses before it takes one
+	OwnerOnly bool              // every answer is the owner-only invalid_argument (the local CLI cannot change items)
+	Raised    string            // the Orca session the item was raised in
+	NoHome    bool              // the bot has no open Home Chat
+	SendCodes []string          // the refusal codes of the next messages Orca turns down, before it takes one
+	LostSends int               // how many messages Orca takes without its answer getting back
+	Messages  []BotMessage      // the messages the chats took, each operation once
+	Now       func() time.Time  // Orca's clock (nil: time.Now)
+	ops       map[string]string // the operations taken: id → payload fingerprint
 }
+
+// BotMessage is one message a chat took (agentSession.send).
+type BotMessage struct{ Chat, Text, OperationID string }
 
 // botBlock is one history content block.
 type botBlock struct {
@@ -90,9 +102,16 @@ type botEmptyOptionsReply struct {
 
 // botSendReply is agentSession.send's answer.
 type botSendReply struct {
-	OK       bool     `json:"ok"`
-	Replayed bool     `json:"replayed"`
-	Value    struct{} `json:"value"`
+	OK       bool        `json:"ok"`
+	Replayed bool        `json:"replayed"`
+	Value    struct{}    `json:"value"`
+	Refusal  *botRefusal `json:"refusal,omitempty"`
+}
+
+// botRefusal is why Orca turned a message down.
+type botRefusal struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 // botRosterEntry is one bots.roster bot.
@@ -180,7 +199,8 @@ type botCommentReply struct {
 func NewBots(t *testing.T) *Bots {
 	t.Helper()
 	t.Setenv("ORCA_USER_DATA_PATH", t.TempDir())
-	o := &Bots{Fake: orcarttest.New(t), Home: BotHome, Status: "needs_you", Question: "e4", Tabs: []any{}}
+	o := &Bots{Fake: orcarttest.New(t), Home: BotHome, Raised: BotHome, Status: "needs_you", Question: "e4", Tabs: []any{},
+		ops: map[string]string{}}
 	o.trees()
 	providers := map[string]string{BotHome: BotHomeUUID, BotRun: BotRunUUID, BotNewHome: BotNewHomeUUID,
 		BotTabHome: BotTabHomeUUID}
@@ -199,9 +219,7 @@ func NewBots(t *testing.T) *Bots {
 	o.Fake.Handle("agentSession.currentRequests", func(orcarttest.Params) any {
 		return fakeRequestsReply{Marker: fakeMarker{Version: "v1"}, JSON: "[]", NextCursor: nil}
 	})
-	o.Fake.Handle("agentSession.send", func(orcarttest.Params) any {
-		return botSendReply{OK: true}
-	})
+	o.Fake.Handle("agentSession.send", o.send)
 	o.Fake.Handle("session.tabs.listAll", func(orcarttest.Params) any {
 		o.mu.Lock()
 		defer o.mu.Unlock()
@@ -217,7 +235,7 @@ func NewBots(t *testing.T) *Bots {
 		}
 		o.mu.Lock()
 		defer o.mu.Unlock()
-		chats := []botChat{{ID: o.Home, Title: "Home", LastActivityAt: 1795756238978, Home: true, Closed: false}}
+		chats := []botChat{{ID: o.Home, Title: "Home", LastActivityAt: 1795756238978, Home: true, Closed: o.NoHome}}
 		if o.Home != BotHome {
 			chats = append(chats, botChat{ID: BotHome, Title: "Home", LastActivityAt: 1795756000000, Home: true, Closed: true})
 		}
@@ -227,7 +245,7 @@ func NewBots(t *testing.T) *Bots {
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		item := botItem{UID: BotItemUID, Number: 1, Title: "Find latency wins", Status: o.Status,
-			Chat: botItemChat{ID: BotHome, Kind: "home", Title: "Home"}, LastActivityAt: 1795756224333}
+			Chat: botItemChat{ID: o.Raised, Kind: "home", Title: "Home"}, LastActivityAt: 1795756224333}
 		if o.Question != "" {
 			decisions := []botDecision{{Question: BotQuestion, Multi: true, Replies: []botDecisionOption{
 				{Label: "Front end", Detail: "items 1, 2 and 4", Recommended: true},
@@ -259,6 +277,59 @@ func NewBots(t *testing.T) *Bots {
 		return botCommentReply{EventID: "e5"}
 	})
 	return o
+}
+
+// send is agentSession.send by the rules of Orca's operation ids (the same in every version that refuses an owner's
+// comment, 1.4.272 to 1.4.322): an id already taken replays for the same payload and conflicts for another one, in any
+// chat; an id not taken whose time is over 24 hours old is refused as expired, with nothing done.
+func (o *Bots) send(p orcarttest.Params) any {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	envelope, _ := p["envelope"].(map[string]any)
+	chat, _ := envelope["sessionId"].(string)
+	id, _ := envelope["clientOperationId"].(string)
+	fingerprint, _ := envelope["payloadFingerprint"].(string)
+	refuse := func(code string) any {
+		return botSendReply{Refusal: &botRefusal{Code: code, Message: "Orca's words for " + code}}
+	}
+	if taken, ok := o.ops[id]; ok {
+		if taken != fingerprint {
+			return refuse("agent_session_operation_conflict")
+		}
+		return botSendReply{OK: true, Replayed: true}
+	}
+	now := time.Now
+	if o.Now != nil {
+		now = o.Now
+	}
+	if ms, err := strconv.ParseInt(id[:min(len(id), 13)], 10, 64); err != nil {
+		return refuse("agent_session_operation_invalid")
+	} else if now().Sub(time.UnixMilli(ms)) > 24*time.Hour {
+		return refuse("agent_session_operation_expired")
+	}
+	if len(o.SendCodes) > 0 {
+		code := o.SendCodes[0]
+		o.SendCodes = o.SendCodes[1:]
+		return refuse(code)
+	}
+	body, _ := p["body"].(map[string]any)
+	blocks, _ := body["blocks"].([]any)
+	first, _ := blocks[0].(map[string]any)
+	text, _ := first["text"].(string)
+	o.ops[id] = fingerprint
+	o.Messages = append(o.Messages, BotMessage{Chat: chat, Text: text, OperationID: id})
+	if o.LostSends > 0 {
+		o.LostSends--
+		return orcarttest.Fail{Code: "runtime_error"} // taken, but the answer says nothing of it
+	}
+	return botSendReply{OK: true}
+}
+
+// Took are the messages the chats took so far.
+func (o *Bots) Took() []BotMessage {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]BotMessage(nil), o.Messages...)
 }
 
 // trees lists the chats in the bot's folder in worktree.ps: its first Home Chat (until Orca closed it), its own run and

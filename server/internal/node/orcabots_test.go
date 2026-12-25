@@ -133,19 +133,203 @@ func TestOrcaBotItemAnswerOrcaRefusedIsAskedAgain(t *testing.T) {
 	}
 }
 
-// Orca's owner-only refusal does not change: the same question is not offered again, and the comment is posted once.
-func TestOrcaBotItemOwnerOnlyRefusalIsNotAskedAgain(t *testing.T) {
-	_, hub, o := orcaBotsBridge(t, func(ix proto.Interaction) proto.Resolution {
-		return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Front end"}}
-	}, func(o *orcaisotest.Bots) { o.OwnerOnly = true })
-	waitFor(t, "the refused answer", func() bool { return o.Fake.Count("bots.items.owner.comment") >= 1 })
+// answerFrontEnd answers every card with its first option.
+func answerFrontEnd(ix proto.Interaction) proto.Resolution {
+	return proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "Front end"}}
+}
+
+// orcaItemCards are the cards the hub was asked so far.
+func orcaItemCards(hub *runtimeHub) []proto.Interaction {
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	return append([]proto.Interaction(nil), hub.asked...)
+}
+
+// settledReads waits until the bridge has read the items twice more, so whatever it would do next it has done.
+func settledReads(t *testing.T, o *orcaisotest.Bots) {
+	t.Helper()
 	reads := o.Fake.Count("bots.items.list")
 	waitFor(t, "two more reads of the items", func() bool { return o.Fake.Count("bots.items.list") >= reads+2 })
-	hub.mu.Lock()
-	asked := len(hub.asked)
-	hub.mu.Unlock()
-	if asked != 1 || o.Fake.Count("bots.items.owner.comment") != 1 {
-		t.Fatalf("%d cards and %d answers, want 1 and 1", asked, o.Fake.Count("bots.items.owner.comment"))
+}
+
+// Orca takes no owner's comment from the local socket (1.4.272 and later): the answer goes into the chat the item was
+// raised in as the owner's message, once, and the question is not asked again (#41191). Until then the card was marked
+// done and the answer dropped, which this test used to pin (#19487).
+func TestOrcaBotItemAnswerGoesIntoTheChatWhenOrcaTakesNoComment(t *testing.T) {
+	_, hub, o := orcaBotsBridge(t, answerFrontEnd, func(o *orcaisotest.Bots) { o.OwnerOnly = true })
+	waitFor(t, "the answer in the chat", func() bool { return len(o.Took()) > 0 })
+	settledReads(t, o)
+	if cards, comments := len(orcaItemCards(hub)), o.Fake.Count("bots.items.owner.comment"); cards != 1 || comments != 1 {
+		t.Fatalf("%d cards and %d comments, want 1 and 1", cards, comments)
+	}
+	got := o.Took()
+	if len(got) != 1 || got[0].Chat != orcaisotest.BotHome || got[0].Text != "Item 1 “Find latency wins”:\nWhich first? → Front end" {
+		t.Fatalf("messages %+v", got)
+	}
+	if bad := o.Fake.Invalid(); len(bad) > 0 {
+		t.Fatalf("Orca's schema refused %v", bad)
+	}
+}
+
+// The answer goes to the chat that asked while it is open, not to the Home Chat; once that chat is closed, to the
+// bot's open Home Chat.
+func TestOrcaBotItemAnswerGoesToTheChatThatAsked(t *testing.T) {
+	_, _, o := orcaBotsBridge(t, answerFrontEnd, func(o *orcaisotest.Bots) { o.OwnerOnly, o.Raised = true, orcaisotest.BotNewHome })
+	waitFor(t, "the answer in the chat", func() bool { return len(o.Took()) > 0 })
+	if got := o.Took(); got[0].Chat != orcaisotest.BotNewHome {
+		t.Fatalf("sent to %q, want the chat that asked", got[0].Chat)
+	}
+}
+
+func TestOrcaBotItemAnswerFollowsTheHomeChat(t *testing.T) {
+	answer := make(chan struct{})
+	n, hub, o := orcaBotsBridge(t, func(ix proto.Interaction) proto.Resolution { <-answer; return answerFrontEnd(ix) },
+		func(o *orcaisotest.Bots) { o.OwnerOnly = true })
+	waitFor(t, "the card", func() bool { return len(orcaItemCards(hub)) == 1 })
+	o.Set(func(o *orcaisotest.Bots) { o.Home, o.Closed = orcaisotest.BotNewHome, true }) // a reset while the card is up
+	waitFor(t, "the first Home Chat listed closed", func() bool {
+		s, ok := listed(t, n)[orcaisotest.BotHomeUUID]
+		return ok && s.Status == proto.StatusOffline
+	})
+	close(answer)
+	waitFor(t, "the answer in a chat", func() bool { return len(o.Took()) > 0 })
+	if got := o.Took(); got[0].Chat != orcaisotest.BotNewHome {
+		t.Fatalf("sent to %q, want the open Home Chat", got[0].Chat)
+	}
+}
+
+// Orca said once that it takes no comment from here: the next answers go straight to the chat, until Orca was started
+// again.
+func TestOrcaBotItemCommentIsTriedOncePerRuntime(t *testing.T) {
+	_, _, o := orcaBotsBridge(t, answerFrontEnd, func(o *orcaisotest.Bots) { o.OwnerOnly = true })
+	waitFor(t, "the first answer", func() bool { return len(o.Took()) == 1 })
+	o.Set(func(o *orcaisotest.Bots) { o.Question = "e5" }) // the bot asks something else
+	waitFor(t, "the second answer", func() bool { return len(o.Took()) == 2 })
+	if n := o.Fake.Count("bots.items.owner.comment"); n != 1 {
+		t.Fatalf("%d comments tried on one runtime, want 1", n)
+	}
+	if err := o.Fake.Restart("test-token-2"); err != nil {
+		t.Fatal(err)
+	}
+	o.Set(func(o *orcaisotest.Bots) { o.Question, o.OwnerOnly = "e6", false }) // this one takes comments
+	waitFor(t, "the comment tried again", func() bool { return o.Fake.Count("bots.items.owner.comment") == 2 })
+	settledReads(t, o)
+	if n := len(o.Took()); n != 2 {
+		t.Fatalf("%d messages, want 2: the last answer was a comment", n)
+	}
+}
+
+// The bridge starts again before the bot dealt with the answer, and the hub hands it the same answer: Orca replays the
+// operation, and the chat gets the message once.
+func TestOrcaBotItemAnswerIsSentOnceAcrossARestart(t *testing.T) {
+	n, hub, o := orcaBotsBridge(t, answerFrontEnd, func(o *orcaisotest.Bots) { o.OwnerOnly = true })
+	waitFor(t, "the answer in the chat", func() bool { return len(o.Took()) > 0 })
+	n.runtimeHost.setOrcaBridge(false)
+	n.runtimeHost.setOrcaBridge(true)
+	waitFor(t, "the card asked again", func() bool { return len(orcaItemCards(hub)) == 2 })
+	settledReads(t, o)
+	if cards := orcaItemCards(hub); cards[0].ID != cards[1].ID {
+		t.Fatalf("card ids %q, %q", cards[0].ID, cards[1].ID)
+	}
+	if got := o.Took(); len(got) != 1 {
+		t.Fatalf("messages %+v, want one", got)
+	}
+}
+
+// Orca took the message but its answer got lost: it is sent again under the same operation, never asked again, and the
+// chat has it once.
+func TestOrcaBotItemAnswerWithALostReplyIsNotSentTwice(t *testing.T) {
+	_, hub, o := orcaBotsBridge(t, answerFrontEnd, func(o *orcaisotest.Bots) { o.OwnerOnly, o.LostSends = true, 1 })
+	waitFor(t, "the answer in the chat", func() bool { return len(o.Took()) > 0 })
+	settledReads(t, o)
+	settledReads(t, o)
+	if cards, got := orcaItemCards(hub), o.Took(); len(cards) != 1 || len(got) != 1 {
+		t.Fatalf("%d cards and messages %+v, want one of each", len(cards), got)
+	}
+}
+
+// An answer that cannot be delivered is never dropped: the question comes back as a card of its own that says why, and
+// the answer to that one is delivered.
+func TestOrcaBotItemAnswerNotDeliveredComesBackSayingWhy(t *testing.T) {
+	const unknown = "agent_session_operation_unknown"
+	for _, tc := range []struct {
+		name string
+		// meanwhile happens while the first card is up, mended while the second one is.
+		meanwhile, mended func(o *orcaisotest.Bots)
+		why               string
+	}{
+		{"refused", func(o *orcaisotest.Bots) { o.SendCodes = []string{"agent_session_conflict"} }, nil,
+			"Orca turned it down: Orca's words for agent_session_conflict"},
+		{"outcome unknown", func(o *orcaisotest.Bots) { o.SendCodes = []string{unknown, unknown, unknown} }, nil,
+			"It’s not clear whether the bot got your last answer."},
+		{"no open chat", func(o *orcaisotest.Bots) { o.Closed, o.NoHome = true, true },
+			func(o *orcaisotest.Bots) { o.Home, o.NoHome = orcaisotest.BotNewHome, false }, "couldn’t find an open chat of the bot"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, second := make(chan struct{}), make(chan struct{})
+			n, hub, o := orcaBotsBridge(t, func(ix proto.Interaction) proto.Resolution {
+				if strings.Contains(ix.Questions[0].Question, "last answer") {
+					<-second
+				} else {
+					<-first
+				}
+				return answerFrontEnd(ix)
+			}, func(o *orcaisotest.Bots) { o.OwnerOnly = true })
+			waitFor(t, "the card", func() bool { return len(orcaItemCards(hub)) == 1 })
+			o.Set(tc.meanwhile)
+			if tc.mended != nil {
+				waitFor(t, "the chat listed closed", func() bool {
+					s, ok := listed(t, n)[orcaisotest.BotHomeUUID]
+					return ok && s.Status == proto.StatusOffline
+				})
+			}
+			close(first)
+			waitFor(t, "the card back", func() bool { return len(orcaItemCards(hub)) == 2 })
+			cards := orcaItemCards(hub)
+			if q := cards[1].Questions[0].Question; !strings.Contains(q, tc.why) || !strings.Contains(q, "**Find latency wins**") || cards[1].ID == cards[0].ID {
+				t.Fatalf("the card back (%s, after %s) asks %q, want why: %q", cards[1].ID, cards[0].ID, q, tc.why)
+			}
+			if got := o.Took(); len(got) != 0 {
+				t.Fatalf("messages %+v before the second answer", got)
+			}
+			if tc.mended != nil {
+				o.Set(tc.mended)
+			}
+			close(second)
+			waitFor(t, "the second answer in the chat", func() bool { return len(o.Took()) == 1 })
+			settledReads(t, o)
+			if n := len(orcaItemCards(hub)); n != 2 {
+				t.Fatalf("%d cards, want 2", n)
+			}
+		})
+	}
+}
+
+// Orca stops as the owner answers: once it runs again and the item still waits, the question is back as a new card (the
+// hub refuses an id used before), and the answer to that one is delivered.
+func TestOrcaBotItemAnswerWhileOrcaIsStoppedComesBack(t *testing.T) {
+	var fake *orcaisotest.Bots
+	stopped := make(chan struct{})
+	n, hub, o := orcaBotsBridge(t, func(ix proto.Interaction) proto.Resolution {
+		select {
+		case <-stopped:
+		default:
+			fake.Fake.Stop()
+			close(stopped)
+		}
+		return answerFrontEnd(ix)
+	}, func(o *orcaisotest.Bots) { fake, o.OwnerOnly = o, true })
+	<-stopped
+	waitFor(t, "Orca's chats listed closed", func() bool {
+		s, ok := listed(t, n)[orcaisotest.BotHomeUUID]
+		return ok && s.Status == proto.StatusOffline
+	})
+	if err := o.Fake.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the answer in the chat", func() bool { return len(o.Took()) == 1 })
+	if cards := orcaItemCards(hub); len(cards) != 2 || cards[1].ID == cards[0].ID {
+		t.Fatalf("cards %+v, want a second one under its own id", cards)
 	}
 }
 
