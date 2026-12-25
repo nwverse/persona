@@ -7,7 +7,7 @@ import type { Interaction, Session } from "./types";
 type AnswerTarget = Pick<Interaction, "session_id"> & Partial<Pick<Interaction,
   "machine_id" | "kind" | "agent" | "tool_name" | "questions" | "terminal_only" | "answer_in" | "question_source_unavailable">>;
 
-/** The app that alone takes a card's answer, where this page knows it and draws the card to read (CardToRead.tsx);
+/** The app that alone takes a card's answer, where this page knows it and draws the card to read (Interactions.tsx);
  *  undefined for every other card, one of an app a later hub names among them (locked, "answer it on the computer"). */
 export function cardToRead(ix: Pick<Interaction, "terminal_only" | "answer_in">): "orca" | undefined {
   return ix.terminal_only && ix.answer_in === "orca" ? "orca" : undefined;

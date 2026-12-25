@@ -37,6 +37,9 @@ const show = async (ix: Interaction, row = session()) => {
   await vi.waitFor(async () => {
     await act(async () => {});
     expect(line() ?? host.querySelector("[data-card-blocked]")).not.toBeNull();
+    if (ix.kind === "permission" && line()) {
+      expect(card().textContent).toContain(String((ix.tool_input as { command?: string } | undefined)?.command ?? ""));
+    }
   });
 };
 

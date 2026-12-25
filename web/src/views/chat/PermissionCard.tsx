@@ -2,10 +2,6 @@
 // as CommandScreenCard does. Its optional question editor is a further chunk loaded only when that action opens.
 import { Suspense, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { formatList, t } from "../../i18n";
-import { cardToRead } from "../../lib/answer-target";
-import { errorText } from "../../lib/api";
-import { sessionCan } from "../../lib/format";
-import { getSession, useStore } from "../../lib/store";
 import { useApprovalReview } from "./ApprovalReview";
 import { offersHandBack } from "../../lib/card-actions";
 import { approvalAction, approvalCommand, isDangerousConfirmImpact, sentenceCaseActions } from "../../lib/approval-action";
@@ -42,119 +38,10 @@ import { VoiceLintBanner } from "./VoiceLintBanner";
 
 const ApprovalQuestion = lazyPage(() => import("./ApprovalQuestion").then((m) => m.ApprovalQuestion));
 
-/** A permission card: a card only another app answers (cardToRead, #41220) and a command waiting for a line (#14527)
- *  share this lazy chunk so the chat's first screen carries none of them; any other is a tool approval. */
+/** A permission card: a command waiting for a line (#14527) has a card of its own, in this chunk so the chat's first
+ *  screen carries none of it; any other is a tool approval. */
 export function PermissionCard({ ix, sourceLabel, sourceHref, onOpenSource }: { ix: Interaction } & SourceLink) {
-  if (cardToRead(ix)) return <CardToRead ix={ix} />;
   return isCommandInput(ix) ? <CommandInputCard ix={ix} /> : <ToolPermissionCard ix={ix} sourceLabel={sourceLabel} sourceHref={sourceHref} onOpenSource={onOpenSource} />;
-}
-
-interface ReadQuestionBlock {
-  header?: string;
-  question: string;
-  options: { label: string; description?: string }[];
-}
-
-/** Splits either multiple structured questions or the flattened multi-question text orcahost sends for locked apps
- *  ("1. Q\n• Choice — desc\n\n2. Q2\n• Choice") into structured blocks so the web card lays them out cleanly. */
-function readQuestions(questions: Interaction["questions"]): ReadQuestionBlock[] {
-  const qs = questions ?? [];
-  if (qs.length > 1) {
-    return qs.map((q) => ({ header: q.header, question: q.question, options: q.options ?? [] }));
-  }
-  if (qs.length === 1 && !(qs[0].options?.length) && qs[0].question.includes("\n")) {
-    const blocks = qs[0].question.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean);
-    const parsed = blocks.map((block) => {
-      const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
-      const options: { label: string; description?: string }[] = [];
-      const qLines: string[] = [];
-      for (const line of lines) {
-        if (line.startsWith("• ")) {
-          const rest = line.slice(2);
-          const sep = rest.indexOf(" — ");
-          options.push(sep >= 0 ? { label: rest.slice(0, sep), description: rest.slice(sep + 3) } : { label: rest });
-        } else {
-          qLines.push(line);
-        }
-      }
-      return { question: qLines.join("\n"), options };
-    });
-    if (parsed.length > 1 || parsed.some((p) => p.options.length > 0)) return parsed;
-  }
-  return qs.map((q) => ({ header: q.header, question: q.question, options: q.options ?? [] }));
-}
-
-/** A request only another app takes the answer to (`answer_in`, #41220): what it asks as text to read, with every choice
- *  and the whole plan or command, one line on where to answer it, and Stop, which still works from here. Nothing in it
- *  answers, so nothing is greyed out and its Details open. */
-function CardToRead({ ix }: { ix: Interaction }) {
-  const canStop = useStore((s) => s.conn !== "offline" && sessionCan(getSession(ix.machine_id, ix.session_id), "interrupt"));
-  const [stopping, setStopping] = useState(false);
-  const stop = () => {
-    setStopping(true);
-    void import("../../lib/interrupt-agent")
-      .then(({ interruptAgent }) => interruptAgent(ix.machine_id, ix.session_id))
-      .then(() => { toast(t("chat-chatview.interrupted")); })
-      .catch((e) => { toast(t("chat-chatview.interrupt_failed", { error: errorText(e) }), "error"); })
-      .finally(() => { setStopping(false); });
-  };
-  const plan = ix.kind === "plan";
-  const permission = ix.kind === "permission";
-  const blocks = plan || permission ? [] : readQuestions(ix.questions);
-  const multi = blocks.length > 1;
-  const single = blocks.length === 1 ? blocks[0] : null;
-  const renderChoices = (options: { label: string; description?: string }[]) => (
-    <ul className="flex min-w-0 list-disc flex-col gap-1 pl-4 text-meta leading-snug text-ink">
-      {options.map((o) => (
-        <li key={o.label} className="[overflow-wrap:anywhere]">
-          <span className="font-medium text-ink">{o.label}</span>
-          {o.description && <span className="text-ink-2"> — {o.description}</span>}
-        </li>
-      ))}
-    </ul>
-  );
-  const multiList = multi ? (
-    <div className="flex min-w-0 flex-col gap-3">
-      {blocks.map((b, i) => (
-        <div key={i} className="flex min-w-0 flex-col gap-1">
-          <p className="text-meta font-medium leading-snug text-ink whitespace-pre-wrap [overflow-wrap:anywhere]">{b.question}</p>
-          {b.options.length > 0 && renderChoices(b.options)}
-        </div>
-      ))}
-    </div>
-  ) : null;
-  return (
-    <Card
-      kicker={plan ? t("chat-interactions.plan_kicker") : permission ? t("chat-interactions.permission_kicker") : (single?.header || t("chat-interactions.question"))}
-      title={plan ? t("chat-interactions.plan_title")
-        : permission ? t("chat-delegate.supervisor_held_permission", { tool: cardToolName(ix) || ix.tool_name || "" })
-        : multi ? t("chat-cardblocked.questions_title")
-        : (single?.question ?? "")}
-      footer={
-        <>
-          <p data-card-to-read={cardToRead(ix)} role="status" className="flex min-w-0 flex-1 basis-56 items-start gap-1.5 text-label leading-snug text-ink-2">
-            <Icon name="monitor" size={13} stroke={2.2} className="mt-px shrink-0 text-ink-3" />
-            <span className="min-w-0 [overflow-wrap:anywhere]">{t("chat-cardblocked.orca")}</span>
-          </p>
-          {canStop && (
-            <Button size="sm" className="touch-hit shrink-0" busy={stopping} disabled={stopping} onClick={stop}>
-              {t("chat-cardblocked.stop")}
-            </Button>
-          )}
-        </>
-      }
-    >
-      {plan && <CardText id={`${ix.id}:plan`} title={t("chat-interactions.plan_title")} text={ix.plan ?? ""} look="markdown" lines={6}
-        className="rounded-control bg-inset px-3 py-2.5 shadow-hairline" />}
-      {permission && <PermissionBody ix={ix} />}
-      {multi && multiList && (
-        <div className="rounded-control bg-inset px-3 py-2.5 shadow-hairline">
-          <CardFold id={`${ix.id}:questions`} title={t("chat-cardblocked.questions_title")} whole={multiList}>{multiList}</CardFold>
-        </div>
-      )}
-      {single && single.options.length > 0 && renderChoices(single.options)}
-    </Card>
-  );
 }
 
 /** Where the "which subagent asks" line leads: with `sourceHref` it is a link; `onOpenSource` takes a plain click or
