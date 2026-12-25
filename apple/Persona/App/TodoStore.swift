@@ -143,6 +143,8 @@ final class TodoStore {
     /// after that is at least as new, when its answer names none of its own.
     @ObservationIgnored private var revisionAsked: (tag: String, readsBefore: Int)?
     @ObservationIgnored private var mutationRevision = 0
+    /// Reads whose answer was thrown away for a change made here while they were out (`pushedRead` reads its push again).
+    @ObservationIgnored private var readsThrownByChange = 0
     @ObservationIgnored private var activeReadRevision: Int?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var lastPushed: [String: TodoItem]
@@ -794,7 +796,14 @@ final class TodoStore {
             default: break
             }
         }
+        let thrown = readsThrownByChange
         await automaticReload(api: injected).value // a push's read: no owner window
+        // Its answer thrown away for a change made here meanwhile (a rename, a tick): the push is still unread, so it is
+        // read again at once. Openings used to cover it by reading the list each time (#41256).
+        if generation == requested, readsThrownByChange != thrown {
+            pushDirty = true
+            pushUrgent = true
+        }
     }
 
     /// Manual refresh shares an eligible read; `afterCurrent` starts another read when an older one is in flight.
@@ -873,6 +882,7 @@ final class TodoStore {
         // this read took over: it goes again (`coveredPushSettled`).
         func discarded() {
             if generation == requestedGeneration { coveredPushSettled(by: readNumber, succeeded: false) }
+            if generation == requestedGeneration, mutationRevision != requestedRevision { readsThrownByChange += 1 }
         }
         activeReadRevision = requestedRevision
         loading = true

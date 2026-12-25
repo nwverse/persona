@@ -767,6 +767,29 @@ struct TaskListOpenReadTests {
         #expect(hub.listReads == 2, "31 s after the last read")
     }
 
+    /// A push whose read is still out when a change is made here (a rename: the store takes the write's reply and reads
+    /// nothing after it) has that read's answer thrown away: the push is read again, so what it said is not lost.
+    @Test func aPushedReadThrownAwayByAChangeHereIsReadAgain() async throws {
+        let hub = PushedHub(), fake = FakeHub()
+        fake.on("PATCH", "/api/v1/todos/v1", json: #"{"todo":{"id":"v1","title":"renamed"}}"#)
+        let todos = TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {}, read: { try await hub.read($0, $1) },
+                              pushes: .immediate)
+        defer { todos.forget() }
+        hub.version = 1
+        todos.pushed(api: fake.client)
+        await todos.pushesSettled()
+        #expect(todos.todos.map(\.id) == ["v1"])
+        hub.version = 2
+        hub.holdNext = true
+        todos.pushed(api: fake.client)
+        try await waitForRefreshTest { todos.loading }
+        _ = try await todos.update(id: "v1", title: "renamed", api: fake.client)
+        hub.release()
+        await todos.pushesSettled()
+        #expect(hub.listReads == 3, "the push's read again")
+        #expect(todos.todos.map(\.id) == ["v2"], "what the push said landed")
+    }
+
     /// Switching conversations, most answers are 304: one counts as answered as much as a list does.
     @Test func anOpeningWithinThirtySecondsOfA304DoesNotRead() async throws {
         let hub = PushedHub(), clock = PushClock(), socket = Socket(), open = Opener()
