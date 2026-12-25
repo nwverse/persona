@@ -26,28 +26,30 @@ type SessionCaps struct {
 // SessionRow is one runtime.sessions row the bridge pushes. Its JSON tags and presence match the historical untyped
 // map row exactly; the node decodes it into proto.Session plus its own extras.
 type SessionRow struct {
-	Agent            string       `json:"agent"`
-	AgentLabel       string       `json:"agent_label,omitempty"`
-	BypassAvailable  bool         `json:"bypass_available,omitempty"`
-	Capabilities     *SessionCaps `json:"capabilities,omitempty"`
-	CodexThread      string       `json:"codex_thread,omitempty"`
-	Cwd              string       `json:"cwd"`
-	Effort           string       `json:"effort,omitempty"`
-	Efforts          []string     `json:"efforts,omitempty"`
-	Launcher         string       `json:"launcher,omitempty"`
-	LastText         string       `json:"last_text,omitempty"`
-	Model            string       `json:"model,omitempty"`
-	ParentSpaceID    SpaceID      `json:"parent_space_id,omitempty"`
-	PermissionMode   string       `json:"permission_mode,omitempty"`
-	Rev              int64        `json:"rev"`
-	SessionID        SessionID    `json:"session_id"`
-	SpaceID          SpaceID      `json:"space_id"`
-	SpaceName        string       `json:"space_name"`
-	StartedByPersona bool         `json:"started_by_persona,omitempty"`
-	Status           string       `json:"status"`
-	Title            string       `json:"title"`
-	Transcript       string       `json:"transcript,omitempty"`
-	UpdatedAt        time.Time    `json:"updated_at"`
+	Agent               string       `json:"agent"`
+	AgentLabel          string       `json:"agent_label,omitempty"`
+	BypassAvailable     bool         `json:"bypass_available,omitempty"`
+	Capabilities        *SessionCaps `json:"capabilities,omitempty"`
+	CodexThread         string       `json:"codex_thread,omitempty"`
+	Cwd                 string       `json:"cwd"`
+	Effort              string       `json:"effort,omitempty"`
+	Efforts             []string     `json:"efforts,omitempty"`
+	Launcher            string       `json:"launcher,omitempty"`
+	LastText            string       `json:"last_text,omitempty"`
+	Model               string       `json:"model,omitempty"`
+	ParentSpaceID       SpaceID      `json:"parent_space_id,omitempty"`
+	PermissionMode      string       `json:"permission_mode,omitempty"`
+	Rev                 int64        `json:"rev"`
+	RuntimeReadTurn     string       `json:"runtime_read_turn,omitempty"`
+	RuntimeMarkedUnread bool         `json:"runtime_marked_unread,omitempty"`
+	SessionID           SessionID    `json:"session_id"`
+	SpaceID             SpaceID      `json:"space_id"`
+	SpaceName           string       `json:"space_name"`
+	StartedByPersona    bool         `json:"started_by_persona,omitempty"`
+	Status              string       `json:"status"`
+	Title               string       `json:"title"`
+	Transcript          string       `json:"transcript,omitempty"`
+	UpdatedAt           time.Time    `json:"updated_at"`
 }
 
 // RefusalData is the structured data attached to a host Local.Refusal. The node's refusal constructor stamps the
@@ -65,12 +67,46 @@ type BookEntry struct {
 	Provider string `json:"provider,omitempty"`
 	Cwd      string `json:"cwd,omitempty"`
 	Space    string `json:"space,omitempty"`
-	Branch   string `json:"branch,omitempty"`
-	Parent   string `json:"parent,omitempty"`
-	Title    string `json:"title,omitempty"`
+	// SpaceName is what the chat's workspace is called; "" in an entry an earlier node wrote.
+	SpaceName string `json:"space_name,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	Parent    string `json:"parent,omitempty"`
+	// Title is the chat's own title in Orca. What the chat is listed as follows from it and the next three
+	// (orcahost.ChatTitle): Bot is the bot whose chat it is, Home whether it is that bot's open Home Chat, and Named the
+	// name somebody last gave the chat, as far as Persona was told.
+	Title string `json:"title,omitempty"`
+	Bot   string `json:"bot,omitempty"`
+	Home  bool   `json:"home,omitempty"`
+	Named string `json:"named,omitempty"`
 	// Updated is the chat's last change (epoch ms), Seen when the bridge last saw it open in Orca.
 	Updated int64 `json:"updated,omitempty"`
 	Seen    int64 `json:"seen"`
+}
+
+// BotQuestion is what the Orca bridge keeps of a bot's open question over a restart of the node, next to its chat book:
+// how often it was put on the phone before (each time is another card, and the hub refuses the id of one that has
+// ended), whether it is settled, why the bot did not get the last answer, and an answer not known to have arrived.
+type BotQuestion struct {
+	Key     string     `json:"key"` // the item and its question's event
+	Bot     string     `json:"bot"`
+	Attempt int        `json:"attempt,omitempty"`
+	Done    bool       `json:"done,omitempty"`
+	Failed  string     `json:"failed,omitempty"`
+	Answer  *BotAnswer `json:"answer,omitempty"`
+}
+
+// BotAnswer is the owner's answer to a bot's question on its way to the bot.
+type BotAnswer struct {
+	// Card is the id of the card it answers, which the ids Orca knows it by are made from.
+	Card string `json:"card"`
+	// Lang is the item's language, for what the owner is told when it did not arrive.
+	Lang string `json:"lang,omitempty"`
+	// Chat is the Orca session Words go to as the owner's message, the same one each time; "" while no chat was chosen
+	// (Orca may have taken it as the owner's comment).
+	Chat  string `json:"chat,omitempty"`
+	Words string `json:"words,omitempty"`
+	// Tries is how often it was sent without Orca saying whether it took it.
+	Tries int `json:"tries,omitempty"`
 }
 
 // EngineMissingData is the rpc.Error.Data of an engine_missing refusal: the engine id, the machine-facing reason and

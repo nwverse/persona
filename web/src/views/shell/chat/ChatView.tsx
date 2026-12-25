@@ -65,7 +65,7 @@ import { splitSkillDraft } from "../../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../../lib/todos";
 import { recoverUnsentDraft, sendDraft, type CommentImagePicker } from "../../../lib/drafts";
 import { isComposerDraftRecovery, markEdgeAuthRejected } from "../../../lib/composer-outgoing";
-import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
+import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, exhaustedEmptyOwnerIds, freshWords, isUserInput, openRecap, parseUserText, retryEmptyAllowed, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
 import { foregroundToolPending, foregroundTurnOf } from "../../../lib/turns";
@@ -74,7 +74,7 @@ import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } 
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../../lib/types";
 import { orcaChatRenamesSpace } from "../../../lib/host-abilities";
 import { homeSession, spaceLabel } from "../../../lib/space-name";
-import { anchoredScroll, followsAgain, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel, followsAfterUnfold, TOUCH_INTENT, UNFOLD_PAUSE, type ScrollAnchor } from "../../../lib/disclosure";
+import { REPIN_AT_BOTTOM, anchoredScroll, followsAgain, isScrollbarPress, jumpLabel, leavesOnKey, leavesOnScrollbarDrag, leavesOnTouch, leavesOnWheel, followsAfterUnfold, TOUCH_INTENT, UNFOLD_PAUSE, type ScrollAnchor } from "../../../lib/disclosure";
 import {
   canAutoLoadEarlier,
   canPinEndInLayout,
@@ -234,6 +234,7 @@ import {
 } from "../../chat/follow-up-delivery";
 import type { QueueCandidate, QueueSnapshot } from "../../chat/queue-entries";
 import type { KeptWork } from "../../chat/UndeliveredBubbles";
+import { messagesInQueue } from "../../chat/queue-dedupe";
 import { acceptQueuedIds, ownQueuedSlice, partitionPendingForRender, promoteDequeuedToHandoff, removeWithdrawnQueuedIds, setQueuedRemoving } from "../../chat/queue-handoff";
 import type { LoadOutcome } from "../../chat/ChatSearch";
 import { forgetReveals, undoReveals, useRevealTarget } from "../../chat/search-reveal";
@@ -3960,6 +3961,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       } else if (savedAnchor && anchorRow) {
         if (!historyRewritten && (assistant || savedAnchor.block)) keepReadingRow(el, anchorRow, savedAnchor, el.getBoundingClientRect().top);
         else if (alignRow(anchorRow, savedAnchor.offset) || historyRewritten) land(anchorRow, savedAnchor.offset);
+      } else if (tailReconciled && savedAnchor && virtualRef.current?.offsetOfLine(savedAnchor.line) === undefined && height - el.clientHeight - el.scrollTop <= REPIN_AT_BOTTOM) {
+        // The reader's own row went with the changed end, and the last one left is in view: follow from there.
+        follow(true);
+        pinEnd();
       } else if (!historyRewritten && (prepended || (rowsChanged && savedAnchor && virtualRef.current))) {
         const anchorNow = semanticAnchor.current;
         const restored = anchorNow?.sessionKey === sessionKey && restoreSemanticAnchor(el, anchorNow, {
@@ -4312,8 +4317,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // can use that feedback without adding an empty row to the transcript.
   const dockTurnClock = Boolean(chromePlacements.showRunningStatusBar && session && dockBarShown && runningWorking && !backgroundOnly && !wait && !subtasks && !command);
   const ctx = useMemo<ChatContextValue>(
-    () => ({ ownQueued, watchSegment, tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
-    [ownQueued, watchSegment, tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
+    () => ({ watchSegment, tasks, subagents: assistant ? NO_SUBAGENTS : (subagents ?? NO_SUBAGENTS), scope: `${mid}/${sid}:`, jumpToCall: jump, workflowCalls: wfCalls, lineStyle, collaborationRoles, manager: skillManager, harness, opening: openingId && openingOrigin ? { id: openingId, origin: openingOrigin, opened_by: openingBy, manager: openingManager } : undefined, closeoutSegment: closeoutSegment?.id, children: places, embedded }),
+    [watchSegment, tasks, subagents, assistant, mid, sid, jump, wfCalls, lineStyle, collaborationRoles, skillManager, harness, openingId, openingOrigin, openingBy, openingManager, closeoutSegment, places, embedded],
   );
   // ── "Search in chat" (ChatSearch.tsx, Android ChatSearchState): where the reader was when it opened, going to a hit (the
   // rows that hold it open, search-reveal.ts), lit for HIT_MS, and "Back to where you were" ──
@@ -4611,6 +4616,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [deliver, mid, sid]);
   const emptyExplained = lastLine?.kind === "segment" && Boolean(lastLine.seg.emptyResponse) && hasRestartNotice(feed, lastLine.seg.user);
   const emptyAction = canDirectSend && !working && !waitingOnUser && !stateUnknown && !gate.blocked ? retryEmpty : undefined;
+  // After the hub's bounded auto-nudges are spent, the original owner segment keeps emptyResponse but is no longer
+  // the last line (the injected nudge segments are). The exhaustion feed notice re-anchors Retry to that owner row.
+  const exhaustedEmptyOwners = useMemo(() => exhaustedEmptyOwnerIds(taskFeed), [taskFeed]);
+  const emptyRetryFor = useCallback((line: ChatLine) => (
+    !detached && !viewingHistory && retryEmptyAllowed(line, lastLine?.id, exhaustedEmptyOwners) ? emptyAction : undefined
+  ), [detached, viewingHistory, emptyAction, lastLine?.id, exhaustedEmptyOwners]);
   // the failure notice "Retry" was pressed on: kept here, not in the note, so it stays gone while the session goes through
   // needs-you and back before the hub clears it (iOS ChatView @State retried)
   const [retriedOn, setRetried] = useState<{ chat: string; reason?: string }>();
@@ -5467,6 +5478,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       showRuntime={chromePlacements.showRunningStatusBar} runtimePortal={runtimeSlot} />
   );
 
+  // The strip is drawn above the composer, so a read-only footer has none (a phone on its side keeps it by the status).
+  const queueShown = Boolean(queue) && (short || (showComposerControls && !readOnlyTakeover));
+  // Kept as one string, so new words in the transcript do not redraw every line.
+  const inQueueKey = useMemo(() => (queueShown ? messagesInQueue(ownQueued, lines).join("\n") : ""), [queueShown, ownQueued, lines]);
+  const linesCtx = useMemo<ChatContextValue>(() => (inQueueKey ? { ...ctx, inQueue: inQueueKey.split("\n") } : ctx), [ctx, inQueueKey]);
   const queueAcceptance = !chromePlacements.showQueueStrip && session?.queued?.length ? (
     <Suspense fallback={null}>
       <QueueAcceptance key={draftKey} session={session} pending={queueCandidates} memory={queueMemory} onAccepted={queuedAccepted} />
@@ -5741,7 +5757,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                 </button>
               </div>
             )}
-            <ChatContext.Provider value={ctx}>
+            <ChatContext.Provider value={linesCtx}>
               <HandoffGroupStateContext.Provider value={handoffGroupState}>
               <CardConversation.Provider value={assistant ? sid : ""}>
               <CardReplyPlaces.Provider value={cardPlaces}>
@@ -5801,7 +5817,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                           bare
                           latestReplyId={!viewingHistory && d.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
                           busy={!viewingHistory && d.line.id === busySegment || undefined}
-                          retryEmpty={!detached && !viewingHistory && d.line.kind === "segment" && d.line.seg.emptyResponse && d.line.id === lastLine?.id ? emptyAction : undefined}
+                          retryEmpty={emptyRetryFor(d.line)}
                           dockTurnClock={!viewingHistory && ("live" in d.line && d.line.live && dockTurnClock) || undefined}
                           liveLabel={!viewingHistory && ("live" in d.line && d.line.live && liveLabel) || undefined}
                           plan={!viewingHistory && d.line.id === planLine ? headPlan : undefined}
@@ -5836,7 +5852,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                             bare
                             latestReplyId={!viewingHistory && row.line.id === latestReplyLine?.id ? latestReply?.id : undefined}
                             busy={!viewingHistory && row.line.id === busySegment || undefined}
-                            retryEmpty={!detached && !viewingHistory && row.line.kind === "segment" && row.line.seg.emptyResponse && row.line.id === lastLine?.id ? emptyAction : undefined}
+                            retryEmpty={emptyRetryFor(row.line)}
                             dockTurnClock={!viewingHistory && ("live" in row.line && row.line.live && dockTurnClock) || undefined}
                             liveLabel={!viewingHistory && ("live" in row.line && row.line.live && liveLabel) || undefined}
                             plan={!viewingHistory && row.line.id === planLine ? headPlan : undefined}
@@ -5851,7 +5867,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                     : -1;
                   const flow = { scrollEl, preview, virtualRef };
                   return transcriptRows.length >= VIRTUAL_TRANSCRIPT_MIN_ROWS ? (
-                    <Suspense fallback={<ChatContext.Provider value={{ ...ctx, preparingWindow: true }}><TranscriptRowsFlow {...flow} rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
+                    <Suspense fallback={<ChatContext.Provider value={{ ...linesCtx, preparingWindow: true }}><TranscriptRowsFlow {...flow} rows={transcriptRows.slice(-VIRTUAL_TRANSCRIPT_MIN_ROWS)} /></ChatContext.Provider>}>
                       <VirtualTranscriptRows
                         rows={transcriptRows}
                         scroller={scrollEl}

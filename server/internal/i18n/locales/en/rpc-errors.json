@@ -205,6 +205,7 @@
   "engine_not_installed": "{engine} isn’t installed on this computer, so nothing was started. Install and open {engine} on it and try again, or choose another engine in Settings › Machines › Engine.",
   "engine_incompatible": "The version of {engine} on this computer doesn’t work with Persona, so nothing was started. Update {engine} and Persona to the latest version and try again.",
   "orca_away": "Orca isn’t running on that computer, so nothing was sent. Open Orca there and try again.",
+  "orca_away_page": "Orca isn’t running on that computer. Open Orca there to see this page.",
   "orca_refused": "Orca turned this down, and nothing was changed: {detail}",
   "orca_unknown": "It’s not clear whether Orca did this. Check the chat in Orca on that computer before you try again.",
   "orca_session_gone": "This chat is no longer in Orca.",

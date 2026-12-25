@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
@@ -296,7 +297,7 @@ const codexHeaderBindingsEnv = "PERSONA_CODEX_HEADER_BINDINGS"
 // withCodexHeaders carries provider header values in generated environment variables. The separate bindings value
 // contains only header and variable names; codexProviderArgs turns it into Codex's env_http_headers configuration.
 func withCodexHeaders(env []string, raw string) []string {
-	headers := piHeaders(raw)
+	headers := light.Headers(raw)
 	if len(headers) == 0 {
 		return env
 	}

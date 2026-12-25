@@ -751,10 +751,9 @@ func TestRapidCASConflictsAndReloadErrors(t *testing.T) {
 	}
 
 	// Conflict retry then success for Flush, parameterized by failures k.
-	// A successful compare is observed on the following iteration, so the
-	// largest success count is attempts-2; the attempts-1 boundary is pinned
-	// separately below.
-	for _, k := range []int{0, 1, 3, attempts - 2} {
+	// A commit on the final allowed attempt returns nil directly, so the
+	// largest success count is attempts-1.
+	for _, k := range []int{0, 1, 3, attempts - 1} {
 		st := newRapidRRStore()
 		book, live := rapidRROpenReady(t, st, initial)
 		persisted := rapidRRClone(live)
@@ -2049,30 +2048,25 @@ func TestRapidRetrySchedulePaths(t *testing.T) {
 	}
 }
 
-// TestRapidFlushFinalAttemptCommitReproPin pins a discovered off-by-one in
-// flushLocked (book.go:536-581) and flushScopedLocked (book.go:585-671): when
-// the compare-and-set succeeds on the final allowed attempt (attempt 16 of 16),
-// the row(s) are committed and cached in b.rows, but the retry loop then ends
-// and returns ErrConflict instead of observing the match or returning nil.
-//
-// Minimized counterexample: attempts-1 (15) conflicting attempts followed by a
-// successful compare on attempt 16. The store holds the new value, yet Flush
-// (and flushScopedLocked) report ErrConflict. This pin records the current
-// behavior fail-closed; a fix that reports nil on a committed final attempt
-// must flip this test.
-func TestRapidFlushFinalAttemptCommitReproPin(t *testing.T) {
+// TestRapidFlushFinalAttemptCommitRegression covers the off-by-one in
+// flushLocked and flushScopedLocked: a compare-and-set that commits on the
+// final allowed attempt (attempt 16 of 16) must update the store and cached
+// rows and return nil, while conflicts on every attempt must return
+// ErrConflict without mutating the store or cached rows.
+func TestRapidFlushFinalAttemptCommitRegression(t *testing.T) {
 	ctx := context.Background()
 	initial := rapidRRDoc{
 		Pending: map[string]testMsg{"p0": {OnceID: "p0", Text: "pending"}},
 		Queue:   map[string][]testMsg{"c0": {{OnceID: "a0", Text: "base"}}},
 	}
+	headKey := rapidRRHeadKey
+	convKey := headKey + rowInfix + "c0"
 
-	t.Run("flushLocked", func(t *testing.T) {
+	t.Run("flushLocked/commit_on_final_attempt", func(t *testing.T) {
 		st := newRapidRRStore()
 		book, live := rapidRROpenReady(t, st, initial)
-		var mu sync.Mutex
-		convKey := rapidRRHeadKey + rowInfix + "c0"
 		live.Queue["c0"] = append(live.Queue["c0"], testMsg{OnceID: "final", Text: "committed on attempt 16"})
+		want := canonical(rapidRRSection(&live, "c0"))
 		calls := 0
 		st.single = func(string, int64, any) (bool, int64, bool, error) {
 			calls++
@@ -2082,25 +2076,20 @@ func TestRapidFlushFinalAttemptCommitReproPin(t *testing.T) {
 			return false, 0, false, nil
 		}
 		err := book.Flush(ctx, "c0", func() (json.RawMessage, bool) {
-			mu.Lock()
-			defer mu.Unlock()
 			return rapidRRSection(&live, "c0"), true
 		})
+		if err != nil {
+			t.Fatalf("Flush committed on the final attempt: err = %v, want nil", err)
+		}
 		if calls != attempts {
 			t.Fatalf("compare attempts = %d, want %d", calls, attempts)
-		}
-		if err == nil {
-			t.Fatal("flushLocked now reports success on a committed final attempt; flip this pin to expect nil")
-		}
-		if !errors.Is(err, ErrConflict) {
-			t.Fatalf("flushLocked error = %v, want pinned ErrConflict", err)
 		}
 		st.mu.Lock()
 		raw := slices.Clone(st.entries[convKey].raw)
 		storeRev := st.entries[convKey].rev
 		st.mu.Unlock()
-		if string(canonical(raw)) != string(canonical(rapidRRSection(&live, "c0"))) {
-			t.Fatalf("final attempt did not commit: row = %s, want %s", canonical(raw), rapidRRSection(&live, "c0"))
+		if string(canonical(raw)) != string(want) {
+			t.Fatalf("final attempt did not commit: row = %s, want %s", canonical(raw), want)
 		}
 		book.mu.Lock()
 		cached, cachedOK := book.rows[convKey]
@@ -2108,21 +2097,54 @@ func TestRapidFlushFinalAttemptCommitReproPin(t *testing.T) {
 		if !cachedOK {
 			t.Fatal("final attempt did not cache the committed conversation row")
 		}
-		if !cached.matches(canonical(rapidRRSection(&live, "c0"))) {
-			t.Fatalf("cached conversation row hash does not match the committed value %s", canonical(rapidRRSection(&live, "c0")))
+		if !cached.matches(want) {
+			t.Fatalf("cached conversation row hash does not match the committed value %s", want)
 		}
 		if cached.rev != storeRev {
 			t.Fatalf("cached conversation row rev = %d, want committed rev %d", cached.rev, storeRev)
 		}
 	})
 
-	t.Run("flushScopedLocked", func(t *testing.T) {
+	t.Run("flushLocked/exhausted_conflicts", func(t *testing.T) {
+		st := newRapidRRStore()
+		book, live := rapidRROpenReady(t, st, initial)
+		live.Queue["c0"] = append(live.Queue["c0"], testMsg{OnceID: "conflict", Text: "never"})
+		beforeStore := rapidRRStoreSnapshot(st)
+		book.mu.Lock()
+		beforeCached := book.rows[convKey]
+		book.mu.Unlock()
+		calls := 0
+		st.single = func(string, int64, any) (bool, int64, bool, error) {
+			calls++
+			return true, 0, false, nil
+		}
+		err := book.Flush(ctx, "c0", func() (json.RawMessage, bool) {
+			return rapidRRSection(&live, "c0"), true
+		})
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("exhausted Flush error = %v, want ErrConflict", err)
+		}
+		if calls != attempts {
+			t.Fatalf("compare attempts = %d, want %d", calls, attempts)
+		}
+		if string(canonicalMust(rapidRRStoreSnapshot(st))) != string(canonicalMust(beforeStore)) {
+			t.Fatal("exhausted Flush mutated store")
+		}
+		book.mu.Lock()
+		cached, cachedOK := book.rows[convKey]
+		book.mu.Unlock()
+		if !cachedOK || cached != beforeCached {
+			t.Fatalf("exhausted Flush mutated cached row: cached=%+v ok=%v before=%+v", cached, cachedOK, beforeCached)
+		}
+	})
+
+	t.Run("flushScopedLocked/commit_on_final_attempt", func(t *testing.T) {
 		st := newRapidRRStore()
 		book, live := rapidRROpenReady(t, st, initial)
 		live.Pending["p1"] = testMsg{OnceID: "p1", Text: "head final"}
 		live.Queue["c0"] = append(live.Queue["c0"], testMsg{OnceID: "final", Text: "scoped final"})
-		headKey := rapidRRHeadKey
-		convKey := headKey + rowInfix + "c0"
+		wantHead := canonical(rapidRRHead(&live))
+		wantConv := canonical(rapidRRSection(&live, "c0"))
 		multiCalls := 0
 		st.multi = func(expected map[string]int64, values map[string]any) (bool, map[string]int64, bool, error) {
 			multiCalls++
@@ -2134,14 +2156,11 @@ func TestRapidFlushFinalAttemptCommitReproPin(t *testing.T) {
 		err := book.flushScopedLocked(ctx, headKey, convKey, func() (json.RawMessage, json.RawMessage, bool) {
 			return rapidRRHead(&live), rapidRRSection(&live, "c0"), true
 		})
+		if err != nil {
+			t.Fatalf("flushScopedLocked committed on the final attempt: err = %v, want nil", err)
+		}
 		if multiCalls != attempts {
 			t.Fatalf("multi compare attempts = %d, want %d", multiCalls, attempts)
-		}
-		if err == nil {
-			t.Fatal("flushScopedLocked now reports success on a committed final attempt; flip this pin to expect nil")
-		}
-		if !errors.Is(err, ErrConflict) {
-			t.Fatalf("flushScopedLocked error = %v, want pinned ErrConflict", err)
 		}
 		st.mu.Lock()
 		rawHead := slices.Clone(st.entries[headKey].raw)
@@ -2149,8 +2168,7 @@ func TestRapidFlushFinalAttemptCommitReproPin(t *testing.T) {
 		headStoreRev := st.entries[headKey].rev
 		convStoreRev := st.entries[convKey].rev
 		st.mu.Unlock()
-		if string(canonical(rawHead)) != string(canonical(rapidRRHead(&live))) ||
-			string(canonical(rawConv)) != string(canonical(rapidRRSection(&live, "c0"))) {
+		if string(canonical(rawHead)) != string(wantHead) || string(canonical(rawConv)) != string(wantConv) {
 			t.Fatalf("final attempt did not commit both rows: head=%s conv=%s", canonical(rawHead), canonical(rawConv))
 		}
 		book.mu.Lock()
@@ -2160,11 +2178,48 @@ func TestRapidFlushFinalAttemptCommitReproPin(t *testing.T) {
 		if !cachedHeadOK || !cachedConvOK {
 			t.Fatalf("final attempt did not cache both rows: head=%v conv=%v", cachedHeadOK, cachedConvOK)
 		}
-		if !cachedHead.matches(canonical(rapidRRHead(&live))) || !cachedConv.matches(canonical(rapidRRSection(&live, "c0"))) {
+		if !cachedHead.matches(wantHead) || !cachedConv.matches(wantConv) {
 			t.Fatal("cached scoped rows do not match the committed values")
 		}
 		if cachedHead.rev != headStoreRev || cachedConv.rev != convStoreRev {
 			t.Fatalf("cached scoped revs = %d/%d, want committed %d/%d", cachedHead.rev, cachedConv.rev, headStoreRev, convStoreRev)
+		}
+	})
+
+	t.Run("flushScopedLocked/exhausted_conflicts", func(t *testing.T) {
+		st := newRapidRRStore()
+		book, live := rapidRROpenReady(t, st, initial)
+		live.Pending["p1"] = testMsg{OnceID: "p1", Text: "head conflict"}
+		live.Queue["c0"] = append(live.Queue["c0"], testMsg{OnceID: "conflict", Text: "never"})
+		beforeStore := rapidRRStoreSnapshot(st)
+		book.mu.Lock()
+		beforeHead := book.rows[headKey]
+		beforeConv := book.rows[convKey]
+		book.mu.Unlock()
+		multiCalls := 0
+		st.multi = func(map[string]int64, map[string]any) (bool, map[string]int64, bool, error) {
+			multiCalls++
+			return true, nil, false, nil
+		}
+		err := book.flushScopedLocked(ctx, headKey, convKey, func() (json.RawMessage, json.RawMessage, bool) {
+			return rapidRRHead(&live), rapidRRSection(&live, "c0"), true
+		})
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("exhausted flushScopedLocked error = %v, want ErrConflict", err)
+		}
+		if multiCalls != attempts {
+			t.Fatalf("multi compare attempts = %d, want %d", multiCalls, attempts)
+		}
+		if string(canonicalMust(rapidRRStoreSnapshot(st))) != string(canonicalMust(beforeStore)) {
+			t.Fatal("exhausted flushScopedLocked mutated store")
+		}
+		book.mu.Lock()
+		cachedHead, cachedHeadOK := book.rows[headKey]
+		cachedConv, cachedConvOK := book.rows[convKey]
+		book.mu.Unlock()
+		if !cachedHeadOK || !cachedConvOK || cachedHead != beforeHead || cachedConv != beforeConv {
+			t.Fatalf("exhausted flushScopedLocked mutated cached rows: head=%+v/%v conv=%+v/%v",
+				cachedHead, cachedHeadOK, cachedConv, cachedConvOK)
 		}
 	})
 }

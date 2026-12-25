@@ -75,14 +75,29 @@ func (m Module) Register(h modapi.Host) error {
 	okr.directionsRequired = true
 	if config != nil {
 		okr.directions = config
+		if delivery, ok := config.(mergeDeliveryPort); ok {
+			okr.delivery = delivery
+		}
 		if lister, ok := config.(okrDirectionLister); ok {
 			okr.directionLister = lister
 		}
+		// The frozen WorkspaceConfigPort keeps its method set; the live-seat verifier is an
+		// optional narrow capability the manager implements on the same workspace port.
+		if authority, ok := config.(modapi.WorkspaceLeadAuthority); ok {
+			okr.lead = authority
+		}
 	}
+	// Owner approval for proposal decisions uses the governance confirmation seam when present.
+	okr.confirmer = governance
 	if schedules := h.Schedules(); schedules != nil {
 		okr.schedules = schedules
 		okr.owned = schedules
 		if err := schedules.RegisterSlot(okrCollectionSlot, okr); err != nil {
+			return err
+		}
+	}
+	if events := h.Events(); events != nil {
+		if err := events.RegisterEventConsumer(modapi.WorkspaceDeliveryMergedEvent, okr); err != nil {
 			return err
 		}
 	}

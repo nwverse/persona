@@ -420,6 +420,16 @@ data class TaskSummary(
      */
     @SerialName("effective_direction_name") val effectiveDirectionName: String? = null,
     /**
+     * The conversation that started the task, when it has one. Absent for a task started outside a conversation and
+     * from an older manager.
+     */
+    val origin: ConversationID? = null,
+    /**
+     * The conversation supervising the task, when one is set. Absent for an unsupervised task and from an older
+     * manager.
+     */
+    val supervisor: ConversationID? = null,
+    /**
      * Whether the task currently has an open ask awaiting the owner.
      */
     @SerialName("ask_pending") val askPending: Boolean? = null,

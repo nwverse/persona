@@ -177,3 +177,35 @@ it("never keeps showing running verify seats once the pipeline is closed", () =>
   expect(pills.map((p) => p.getAttribute("data-verify-seat-state"))).toEqual(["pending", "passed"]);
   expect(host.querySelector('[data-mini-stage="1"]')?.textContent).toContain("✓");
 });
+
+
+it("distinguishes auto-processing with handler and progress from owner action required, with suggested recovery actions", () => {
+  Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: true, conversations: [] } });
+  const auto = summary({
+    state: "running", effective_state: "receipt_missing", rework_rounds: 0, last_finding: undefined,
+    attention_state: "auto_processing", owner_action_required: false, visible_in_dock: true, revision: 5,
+    handler: { kind: "stage_agent", role: collaborationRoleSlug("@dev"), retry_count: 1, max_retries: 2 },
+    human_reason: "Stage 1 stopped without sending its result.",
+    suggested_actions: ["nudge_receipt", "retry_stage"],
+  });
+  act(() => root.render(<RolePipelineMiniRail todo={todo(auto)} />));
+  expect(host.querySelector("[data-role-pipeline-mini]")?.getAttribute("data-role-pipeline-attention")).toBe("auto_processing");
+  expect(host.textContent).toContain("自动处理中");
+  expect(host.querySelector("[data-pipeline-handler-label]")?.textContent).toContain("@dev");
+  expect(host.querySelector("[data-pipeline-handler-label]")?.textContent).toContain("1/2");
+  expect(host.querySelector('[data-recovery-action="nudge_receipt"]')).not.toBeNull();
+
+  const owner = summary({
+    state: "needs_user", effective_state: "blocked", rework_rounds: 0, last_finding: undefined, current: 1,
+    attention_state: "owner_action_required", owner_action_required: true, visible_in_dock: true,
+    handler: { kind: "owner" }, human_reason: "Stage 2 is blocked and needs your decision.",
+    suggested_actions: ["unblock", "skip_review"],
+    technical_detail: "internal /usr/local/bin/check",
+  });
+  act(() => root.render(<RolePipelineMiniRail todo={todo(owner)} />));
+  expect(host.querySelector("[data-role-pipeline-mini]")?.getAttribute("data-role-pipeline-attention")).toBe("owner_action_required");
+  expect(host.textContent).toContain("需你手动处理");
+  expect(host.querySelector("[data-role-pipeline-mini-finding]")?.textContent).toContain("needs your decision");
+  expect(host.querySelector('[data-recovery-action="unblock"]')).not.toBeNull();
+  expect(host.textContent).not.toContain("/usr/local/bin/check");
+});
