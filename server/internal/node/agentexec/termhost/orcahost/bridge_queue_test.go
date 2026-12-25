@@ -319,7 +319,7 @@ func TestOrcaChatSendsTheNextNow(t *testing.T) {
 		name, steering string
 		paused         bool
 		stops          int
-	}{{"into the turn", orcart.SteerInject, false, 0}, {"after a stop", orcart.SteerQueue, false, 1}, {"an Orca that does not say", "", false, 0},
+	}{{"into the turn", orcart.SteerInject, false, 0}, {"after a stop", orcart.SteerQueue, false, 1}, {"an Orca that does not say", "", false, 1},
 		{"paused", orcart.SteerQueue, true, 0}} {
 		t.Run(tc.name, func(t *testing.T) {
 			o := orcaisotest.NewChats(t)

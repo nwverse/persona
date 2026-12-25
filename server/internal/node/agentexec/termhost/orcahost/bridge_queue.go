@@ -365,8 +365,8 @@ func orcaQueueMoves(now, want []string) []orcaQueueMove {
 }
 
 // sendQueuedNow is session.queue.send_now: the first waiting message goes to the agent now and the rest follow in order,
-// as the apps say of it; a queue Orca had paused goes on so. A chat whose agent takes no message into its turn has the
-// turn stopped first, or Orca would hold the message until the turn ends; not while the message before it is on its way
+// as the apps say of it; a queue Orca had paused goes on so. Unless the chat's agent takes a message into its turn, that
+// is stopped first, or Orca would hold the message until the turn ends; not while the message before it is on its way
 // (onItsWay), which pressing twice asks for. Orca can also send the whole queue as one message (queuedMessagesSendAll);
 // that rewrites the words, and the apps could not tell their own messages in it.
 func (b *Bridge) sendQueuedNow(ctx context.Context, orca string) (any, error) {
@@ -385,7 +385,7 @@ func (b *Bridge) sendQueuedNow(ctx context.Context, orca string) (any, error) {
 		return queueReply{Sent: true}, nil
 	}
 	if hd.Working && len(hd.Prompts) == 0 && !onItsWay(hd) {
-		if o, err := b.c.Options(ctx, orca); err == nil && o.Steering == orcart.SteerQueue {
+		if o, err := b.c.Options(ctx, orca); err == nil && o.Steering != orcart.SteerInject {
 			if err := b.c.CancelSession(ctx, b.write(orca, "")); err != nil {
 				return nil, orcaWriteErr(err)
 			}

@@ -239,8 +239,8 @@ runtime protocol (`docs/integrations/runtimes.md`), like the Paseo bridge but in
   - Send now is `agentSession.queuedMessageSend` of the first waiting message, as the apps say of it; the rest follow in order, also a queue Orca paused after a stop or while the
     chat was closed. Orca's `queuedMessagesSendAll` is not used: it makes one message of the queue in words of its own, in which an app cannot find the ones it sent.
   - A message sent with `steer` goes into the running turn where the agent takes one there (`steering: inject` in `agentSession.options`; it is sent with no `delivery`). Elsewhere,
-    and on an Orca that does not say, the bridge stops the turn and the message starts the next. Send now does the same where Orca says the agent takes none (`steering: queue`):
-    Orca would hold the message until the turn ends. While a turn waits on the user's answer nothing is stopped: a steered message waits, and Orca refuses a Send now in its words.
+    and on an Orca that does not say (before 1.4.290), the bridge stops the turn and the message starts the next. So does Send now, or Orca would hold the message until the turn
+    ends. While a turn waits on the user's answer nothing is stopped: a steered message waits, and Orca refuses a Send now in its words.
     Nor is anything stopped while the message before is on its way (Send now pressed twice): a stop puts that one back in the queue but leaves its journal row, and the chat would
     show it twice.
   - The queue's methods are there with `agent-session.queued-messages.v2`, moving one with `agent-session.queued-message-reorder.v1`; `steering` is named since 1.4.290. On an Orca
