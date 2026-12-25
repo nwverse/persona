@@ -71,12 +71,14 @@ struct ActionBarModelTests {
         model.appeared()
         _ = model.current()
         try await settle(model)
-        let worked = model.worked, revision = model.revision
+        let worked = model.worked, revision = model.revision, refreshed = model.refreshed
         for _ in 0..<100 {
-            source.todos = source.todos
-            await Task.yield()
+            // An assignment through the subscript notifies the observers even with the same value (a whole equal array
+            // assigned notifies no one): the push reaches the model, with the same data.
+            source.todos[0] = source.todos[0]
+            try await settle(model)
         }
-        try await settle(model)
+        #expect(model.refreshed >= refreshed + 100, "each push read the inputs again")
         #expect(model.worked == worked, "no work")
         #expect(model.revision == revision, "no redraw")
 
@@ -158,6 +160,53 @@ struct ActionBarModelTests {
         #expect(modelB.content != shownB)
         #expect(modelA.content == AssistantActionBar.work(inputs("main", a)))
         #expect(modelA.content != modelB.content)
+    }
+
+    /// The bar covered by a pushed page while its data changes: coming back asks for a draw, which works it out at once.
+    @Test func aChangeWhileAwayRedrawsOnReturn() async throws {
+        let source = Source()
+        source.todos = (0..<5).map { todo("t\($0)", at: Double($0)) }
+        let model = ActionBarModel { [self] in inputs("main", source) }
+        model.appeared()
+        _ = model.current()
+        try await settle(model)
+        model.disappeared()
+        source.todos[0] = todo("t0", at: 0, done: true)
+        try await settle(model)
+        let revision = model.revision, worked = model.worked
+        model.appeared()
+        #expect(model.revision == revision + 1, "a draw is asked for")
+        #expect(model.current() == AssistantActionBar.work(inputs("main", source)))
+        #expect(model.worked == worked, "worked out in that draw, not waited for")
+    }
+
+    /// A background result still under way while the bar went away and came back with newer data does not replace what
+    /// that return worked out.
+    @Test func aLateResultDoesNotReplaceANewerDraw() async throws {
+        let source = Source()
+        source.todos = (0..<5).map { todo("t\($0)", at: Double($0)) }
+        let gate = Gate()
+        let model = ActionBarModel(gather: { [self] in inputs("main", source) }, work: { inputs in
+            await gate.wait()
+            return AssistantActionBar.work(inputs)
+        })
+        model.appeared()
+        _ = model.current()
+        try await waitForRefreshTest { model.idle }
+        source.todos[1] = todo("t1", at: 1, done: true)
+        for _ in 0..<500 {
+            if await gate.arrived > 0 { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        model.disappeared()
+        source.todos[2] = todo("t2", at: 2, done: true)
+        for _ in 0..<20 { await Task.yield() }
+        model.appeared()
+        let drawn = model.current()
+        #expect(drawn == AssistantActionBar.work(inputs("main", source)))
+        await gate.release()
+        try await settle(model)
+        #expect(model.content == AssistantActionBar.work(inputs("main", source)), "the late result did not replace it")
     }
 
     @Test func eachConversationHasItsOwnModel() {

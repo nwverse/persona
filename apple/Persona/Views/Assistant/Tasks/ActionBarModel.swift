@@ -70,11 +70,16 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     @ObservationIgnored private var changedWhileAway = false
     /// An observation of the inputs is waiting for their next change: a read for the clock or a return does not add one.
     @ObservationIgnored private var watching = false
+    /// Bumped whenever the content is set from inputs: a background result applies only if nothing newer was set since
+    /// its inputs were read (the first draw after a return, worked out at once, is newer than a late result).
+    @ObservationIgnored private var stamp = 0
     #if DEBUG
     /// Each result taken, with the inputs it was worked out from (tests).
     @ObservationIgnored var taken: ((ActionBarInputs, ActionTrayContent) -> Void)?
     /// How many times the work ran in the background (tests).
     @ObservationIgnored private(set) var worked = 0
+    /// How many times the inputs were read again (tests).
+    @ObservationIgnored private(set) var refreshed = 0
     /// Nothing queued or under way (tests).
     var idle: Bool { state == .idle }
     #endif
@@ -96,6 +101,7 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
         let made = AssistantActionBar.work(inputs)
         content = made
         lastInputs = inputs
+        stamp &+= 1
         changedWhileAway = false
         // Watched from the next turn, not from inside a draw: the bar's body would follow every input itself.
         Task { @MainActor [weak self] in self?.schedule() }
@@ -104,7 +110,9 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
 
     func appeared() {
         shown += 1
-        if shown == 1, content != nil, !changedWhileAway { schedule() }
+        guard shown == 1, content != nil else { return }
+        // Changed while away: the next draw works it out at once, so ask for that draw.
+        if changedWhileAway { revision &+= 1 } else { schedule() }
     }
 
     func disappeared() { shown = max(0, shown - 1) }
@@ -144,16 +152,21 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
                 }
             }
         }
+        #if DEBUG
+        refreshed += 1
+        #endif
         let previous = lastInputs, clock = clockMoved
         clockMoved = false
         lastInputs = inputs
+        stamp &+= 1
+        let mine = stamp
         if clock || !(previous.map { inputs.sameData(as: $0) } ?? false) {
             let work = work
             let result = await Task.detached(priority: .userInitiated) { await work(inputs) }.value
             #if DEBUG
             worked += 1
             #endif
-            if result != content {
+            if mine == stamp, result != content {
                 content = result
                 revision &+= 1
             }
