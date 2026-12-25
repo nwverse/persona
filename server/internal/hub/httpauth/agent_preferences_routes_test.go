@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -113,9 +114,12 @@ func TestRenamePreferenceSpaceBesideAnApp(t *testing.T) {
 	d := b.deps()
 	saving, goOn := make(chan struct{}), make(chan struct{})
 	save := d.SavePins
-	var once sync.Once
+	var held atomic.Bool
 	d.SavePins = func(ctx context.Context, p PreferencePins) error {
-		once.Do(func() { close(saving); <-goOn })
+		if held.CompareAndSwap(false, true) { // the rename's; not a sync.Once, whose second caller would wait as well
+			close(saving)
+			<-goOn
+		}
 		return save(ctx, p)
 	}
 	mux := http.NewServeMux()

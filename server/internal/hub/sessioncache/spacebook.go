@@ -10,7 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// placeMemory is how long a session is remembered in a workspace that no list shows any more.
+// placeMemory is how long a session is remembered where it was once no list has it there.
 const placeMemory = 30 * 24 * time.Hour
 
 // SpaceBook knows which workspace each computer's sessions are in, and what that was called, as the last list that showed
@@ -27,7 +27,7 @@ type SpaceBook struct {
 // placedSessions are one computer's, by id.
 type placedSessions struct {
 	at     map[string]place
-	listed int // how many of them the last list has in a workspace; the others' workspaces are not in it
+	listed int // how many of them the last list had in a workspace; the others are remembered
 }
 
 // place is a session's workspace. Kind is what the session runs in: a workspace (an ID) can hold sessions of several
@@ -37,7 +37,8 @@ type place struct {
 	ID   string    `json:"id"`
 	Name string    `json:"name"`
 	Home bool      `json:"home,omitempty"` // the computer's home space, which has no name people chose
-	Gone time.Time `json:"gone,omitzero"`  // since when no list shows the workspace; zero while the last one did
+	Gone time.Time `json:"gone,omitzero"`  // since when no list has the session there; zero while the last one did
+	Left bool      `json:"left,omitempty"` // and one with others of its Kind did not: not only a host that says nothing
 }
 
 // placeOf is false for a row that names no workspace, and for an archived one, which says where its session was then.
@@ -49,10 +50,10 @@ func placeOf(row *proto.Session) (place, bool) {
 // Take keeps machine's new list and says which of its workspaces were renamed since the last list that showed them, in
 // the list's order.
 //
-// A workspace was renamed when a session is in it, by its id, now as then but under another name, and no workspace of the
-// list has the old name. The id alone proves nothing, as a host may give it to another workspace. When another workspace
-// has the new name as well it is not said to be renamed: what people chose for this one would be the other one's too. A
-// list that does not show the workspace changes nothing: its host may not have answered since the node started.
+// A workspace was renamed when a session is in it, by its id, now as then but under another name, and no other workspace
+// goes by the old name or the new one. The id alone proves nothing, as a host may give it to another workspace. While
+// another one has the old name, that is whose people chose it is; with the new one it would get what they chose for this
+// one. A list may lack a host that has not answered since the node started: its workspaces still have their names.
 func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (renamed []assistantwire.TodoSpaceRenamed) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -63,40 +64,53 @@ func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (r
 		return nil // as nearly every list
 	}
 	next := placedSessions{at: make(map[string]place, len(list))}
+	answered := map[string]bool{}                                 // the kinds the list has a session of
 	names, spaces := map[string][]string{}, map[string][]string{} // the names of each workspace, the workspaces of each name
-	shown := map[place]bool{}                                     // the workspaces by Kind and ID alone
 	for i := range list {                                         // by index: a range value copies every (large) session it passes
 		p, ok := placeOf(&list[i])
 		if !ok {
 			continue
 		}
-		shown[place{Kind: p.Kind, ID: p.ID}] = true
+		answered[p.Kind] = true
 		if !slices.Contains(names[p.ID], p.Name) {
 			names[p.ID], spaces[p.Name] = append(names[p.ID], p.Name), append(spaces[p.Name], p.ID)
 		}
 	}
+	for _, was := range last.at {
+		if !was.Left && !answered[was.Kind] && names[was.ID] == nil && !slices.Contains(spaces[was.Name], was.ID) {
+			spaces[was.Name] = append(spaces[was.Name], was.ID)
+		}
+	}
+	alone := func(id, name string) bool {
+		return !slices.ContainsFunc(spaces[name], func(other string) bool { return other != id })
+	}
+	called := map[place]string{} // what the workspace of a session that is still in it is called now, by its ID and Name then
 	for i := range list {
 		id := list[i].SessionID
 		p, ok := placeOf(&list[i])
 		if !ok {
 			continue
 		}
-		if was := last.at[id]; was.ID == p.ID && was.Kind == p.Kind && was.Name != p.Name && !was.Home && !p.Home {
+		if was := last.at[id]; was.ID == p.ID && was.Kind == p.Kind && !was.Home && !p.Home {
 			r := assistantwire.TodoSpaceRenamed{MachineID: machine, Old: was.Name, New: p.Name}
 			if slices.Contains(names[p.ID], was.Name) {
-				p.Name = was.Name // part of what the node lists is behind: not renamed until nothing in it has the old name
-			} else if len(spaces[r.Old]) == 0 && len(spaces[r.New]) == 1 && !slices.Contains(renamed, r) {
+				p.Name = was.Name // as it was, or a part of what the node lists is behind: not renamed until nothing in it has the old name
+			} else if alone(p.ID, r.Old) && alone(p.ID, r.New) && !slices.Contains(renamed, r) {
 				renamed = append(renamed, r)
 			}
+			called[place{ID: was.ID, Name: was.Name}] = p.Name
 		}
 		next.at[id] = p
 	}
 	next.listed = len(next.at)
 	for id, was := range last.at {
-		if _, listed := next.at[id]; listed || shown[place{Kind: was.Kind, ID: was.ID}] {
+		if _, listed := next.at[id]; listed || answered[was.Kind] && names[was.ID] != nil {
 			continue // the list says where it is, or that it is not where it was
 		}
-		if was.Gone.IsZero() {
+		if name, ok := called[place{ID: was.ID, Name: was.Name}]; ok {
+			was.Name = name
+		}
+		if was.Left = was.Left || answered[was.Kind]; was.Gone.IsZero() {
 			was.Gone = now
 		}
 		if now.Sub(was.Gone) <= placeMemory {
@@ -110,7 +124,7 @@ func (b *SpaceBook) Take(machine string, list []proto.Session, now time.Time) (r
 	return renamed
 }
 
-// holds: list has the sessions of the last one that are in a workspace, each where it was.
+// holds: list has the sessions in a workspace that the last one had, each where it was, and no other.
 func (s *placedSessions) holds(list []proto.Session) bool {
 	n := 0
 	for i := range list {
