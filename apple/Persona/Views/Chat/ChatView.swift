@@ -4520,6 +4520,7 @@ struct ChatView: View {
         Haptics.tap()
         if viewing != nil { model.unsubscribe(shownKey, by: owner) }
         withAnimation(Theme.Motion.standard) { viewing = agent }
+        menu.shows(key, viewing: agent, readOnly: backgroundActivity)
         if agent != nil { model.subscribe(shownKey, by: owner) }
         setFollow { $0.follow() }
         frozen = nil
@@ -4548,7 +4549,7 @@ struct ChatView: View {
                 .flippedBack()
                 .id("rewound-tail-disclosure")
             }
-            if !editBranches.viewingHistory, viewing == nil, pending.isEmpty {
+            if !editBranches.viewingHistory, viewing == nil, !backgroundActivity, pending.isEmpty {
                 RewindStuckTurn(key: key, menu: menu)
             }
             // A voice call's captions, the thread's last rows while it is bound here (docs/assistant/voice.md 6.2): they read the
@@ -5048,7 +5049,7 @@ struct ChatView: View {
             }
         }
         .rewindDialogs(menu: menu)
-        .sheet(item: $menu.rewindPoint) { start in RewindPointSheet(key: key, start: start.id, menu: menu) }
+        .sheet(item: $menu.rewindPoint) { start in RewindPointSheet(key: start.key, start: start.id, menu: menu) }
         // Stage the onChange/task modifier tail as its own expression. Written as a dot-continuation of
         // `return presented` it was one ~18-level generic chain that Xcode 26.0 could not type-check in
         // reasonable time (ChatView.swift:3757 error, #21353; the same split as #2971). Runtime unchanged.
@@ -7191,6 +7192,7 @@ struct ChatView: View {
     /// Quote puts the message over the box as a quote that goes with the next message (#986); Edit replaces the draft
     /// with your old message.
     private func bindMenu() {
+        menu.shows(key, viewing: viewing, readOnly: backgroundActivity)
         menu.quote = { [model, key] text, id, isUser, part in
             let from = isUser ? String(localized: "Me") : (model.session(key)?.agentLabel ?? "Claude")
             let quote = ContextRef.quote(text, from: from, msg: id, part: part)

@@ -20,10 +20,10 @@ struct RewindStuckTurn: View {
         }
     }
 
-    private func recover(_ id: String) { menu.rewindPoint = RewindStart(id: id) }
+    private func recover(_ id: String) { menu.askRewind(to: id) }
 
     private var target: String? {
-        guard let s = app.session(key), s.capabilities?.rewindAnyPoint == true, s.state != .working, s.starting != true,
+        guard menu.offersRewind, let s = app.session(key), s.capabilities?.rewindAnyPoint == true, s.state != .working, s.starting != true,
               s.unlisted != true, !app.rewinding.contains(key) else { return nil }
         let failed = [s.turnError, s.turnErrorKind, s.turnErrorCode].contains { $0?.isEmpty == false }
         let entry = RewindTurn.stuck(app.chat(key).items, failed: failed) { APIErrorInfo.parse($0) != nil }

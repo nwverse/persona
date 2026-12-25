@@ -106,8 +106,10 @@ final class RewindPointModel {
     var stops: Bool { preview?.working == true }
     var error: String? { failure ?? (checked == check ? checkError : nil) }
 
+    /// A turn picked again is asked about again: what the hub said before may be what it has just refused.
     func choose(_ id: String?) {
         failure = nil
+        attempt += 1
         point = id
         chosenMark = mark
     }

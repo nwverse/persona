@@ -44,9 +44,9 @@ struct SourceMessage: View, Equatable {
     }
 
     var body: some View {
-        content
+        card(whole: false)
             // Its menu holds Rewind, so it opens only where the conversation goes back to any turn.
-            .messageLongPress(id: item.id, opens: { menu?.rewindsToPoint(item.id, item) == nil }) { content }
+            .messageLongPress(id: item.id, opens: { menu?.rewindsToPoint(item.id, item) == nil }) { card(whole: true) }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.trailing, Theme.Space.xxl)
             .chatPinned(pinKey)
@@ -66,14 +66,19 @@ struct SourceMessage: View, Equatable {
             }
     }
 
-    private var content: some View {
+    /// whole: the lifted copy, with all of its words there to select.
+    private func card(whole: Bool) -> some View {
         Group {
             if let compactLabel {
                 VStack(alignment: .leading, spacing: 0) {
                     // A closure, not `set: setOpen`: Xcode 26.0 crashes emitting that method reference's thunk (#34060).
-                    DisclosureSection(isExpanded: Binding(get: { open }, set: { setOpen($0) })) {
-                        VStack(alignment: .leading, spacing: Theme.Space.s) { details }
+                    DisclosureSection(isExpanded: Binding(get: { open || whole }, set: { setOpen($0) })) {
+                        VStack(alignment: .leading, spacing: Theme.Space.s) { details(whole: whole) }
                             .padding(.bottom, Theme.Space.m)
+                            // Its own touches: the heading's button also takes those just under it, and a press on the
+                            // first line folded the card instead of lifting it.
+                            .contentShape(.rect)
+                            .onTapGesture {}
                     } label: {
                         Text(verbatim: compactLabel)
                             .font(Theme.Font.captionStrong)
@@ -86,13 +91,15 @@ struct SourceMessage: View, Equatable {
                 }
                 .padding(.horizontal, Theme.Space.m)
             } else {
-                regularContent
+                regularContent(whole: whole)
             }
         }
         .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+        // Taller than the row it was lifted from when that was folded: the chat behind does not show through its words.
+        .background(whole ? Theme.pageBackground : .clear, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
     }
 
-    private var regularContent: some View {
+    private func regularContent(whole: Bool) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             if showsSource {
                 Text(verbatim: source.displayLabel)
@@ -103,8 +110,8 @@ struct SourceMessage: View, Equatable {
                     .accessibilityHint(source.origin ?? "")
                     .accessibilityIdentifier("message-source-label")
             }
-            details
-            if folds {
+            details(whole: whole)
+            if folds, !whole {
                 DisclosureButton(kind: .full, open: open, identifier: "message-source-toggle-" + item.id) {
                     setOpen(!open)
                 }
@@ -113,10 +120,10 @@ struct SourceMessage: View, Equatable {
         .padding(Theme.Space.m)
     }
 
-    @ViewBuilder private var details: some View {
+    @ViewBuilder private func details(whole: Bool) -> some View {
         let refs = ContextRef.parse(rawText).refs
         if !refs.isEmpty { ContextGroup(refs: refs, key: pinKey, alignment: .leading) }
-        if folds && !open {
+        if folds && !open && !whole {
             Text(text)
                 .font(source.automated ? Theme.Font.secondary : Theme.Font.body)
                 .foregroundStyle(.primary)
@@ -131,6 +138,7 @@ struct SourceMessage: View, Equatable {
                 .markdownSoftBreakMode(.lineBreak)
                 .markdownTheme(.persona)
                 .readingContent()
+                .selectableInLift(words, as: .reply(quiet: false))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier("message-source-body")
         }

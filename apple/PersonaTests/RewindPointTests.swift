@@ -79,6 +79,8 @@ struct RewindPointTests {
     @MainActor private final class World {
         var chat: RewindPointModel.Chat
         var answer: RewindPreview
+        /// Asked in turn before `answer`.
+        var answers: [Result<RewindPreview, Error>] = []
         var asked: [String] = []
         var sent: [APIClient.RewindPointBody] = []
         var composed: [String] = []
@@ -95,7 +97,7 @@ struct RewindPointTests {
                 chat: { self.chat },
                 page: { self.before.append($0); return self.pages.removeFirst() },
                 item: { _ in throw URLError(.fileDoesNotExist) },
-                preview: { self.asked.append($0); self.onPreview(); return self.answer },
+                preview: { self.asked.append($0); self.onPreview(); return try self.answers.isEmpty ? self.answer : self.answers.removeFirst().get() },
                 rewind: { body in
                     self.sent.append(body)
                     if let refusal = self.refusal { throw refusal }
@@ -277,6 +279,38 @@ struct RewindPointTests {
         #expect(model.ready && world.asked.count == 2)
     }
 
+    /// The hub refused it before this phone heard of the change: the same turn, picked again from the list, is asked about again.
+    @Test func reselectingSameTurnAfterRefusalOrPreviewErrorRechecksServer() async throws {
+        let world = try world("sup#0")
+        let answer = { (turns: Int, boundary: String) in Result<RewindPreview, Error>.success(RewindPreview(targetItemID: "sup#0", turns: turns, boundary: boundary)) }
+        world.answers = [answer(1, "b1"), answer(2, "b2")]
+        world.refusal = APIError(status: 409, message: "changed", fields: ["code": "rewind_mismatch"])
+        let model = RewindPointModel(start: "sup#0", hub: world.hub)
+        await model.runCheck()
+        #expect(model.ready && model.preview?.boundary == "b1")
+        let done = await model.confirm()
+        #expect(!done && model.error != nil)
+        model.choose(nil)
+        model.choose("sup#0")
+        #expect(model.error == nil && !model.ready)
+        await model.runCheck()
+        #expect(world.asked.count == 2)
+        #expect(model.preview?.boundary == "b2" && model.preview?.turns == 2)
+    }
+
+    @Test func reselectingSameTurnAfterTransientPreviewFailureRetries() async throws {
+        let world = try world("sup#0")
+        world.answers = [.failure(URLError(.timedOut))]
+        let model = RewindPointModel(start: "sup#0", hub: world.hub)
+        await model.runCheck()
+        #expect(!model.ready && model.error != nil)
+        model.choose(nil)
+        model.choose("sup#0")
+        await model.runCheck()
+        #expect(world.asked.count == 2)
+        #expect(model.ready && model.error == nil)
+    }
+
     // MARK: The list
 
     @Test func theListIsNewestFirstAndSaysWhyARowIsOutOfReach() async throws {
@@ -317,5 +351,57 @@ struct RewindPointTests {
         #expect(!MessageActionBar.rewinds(id: "trip#0", isUser: true, menu: menu))
         menu.viewingHistory = { true }
         #expect(!MessageActionBar.rewinds(id: "supA#0", isUser: false, menu: menu))
+    }
+
+    /// A sub-Agent's messages are not in the conversation behind them, and Background activity only shows it.
+    @Test func nothingRewindsWhileASubAgentOrBackgroundActivityIsShown() throws {
+        let agent = Subagent(id: "a1", sessionID: "conv@a1", running: true)
+        for legacy in [false, true] {
+            let menu = MessageMenu()
+            menu.rewind = { _, _, _ in }
+            menu.rewindBlock = { "" }
+            if !legacy { menu.rewindsToPoint = { _, _ in true } }
+            let id = legacy ? UUID().uuidString + "#0" : "sub#0"
+            let bar = MessageBarInfo(id: id, text: "Compare", isUser: true, pending: false)
+            func offers() -> Bool {
+                let actions = MessageActionBar.actions(for: bar, menu: menu, placement: nil).map(\.placement)
+                #expect(actions.contains(.rewindConversation) == MessageActionBar.rewinds(id: id, isUser: true, menu: menu))
+                return actions.contains(.rewindConversation)
+            }
+            menu.shows(Self.key, viewing: nil, readOnly: false)
+            #expect(offers())
+            menu.shows(Self.key, viewing: agent, readOnly: false)
+            #expect(!offers())
+            menu.askRewind(to: id)
+            #expect(menu.rewindPoint == nil)
+            menu.shows(Self.key, viewing: nil, readOnly: true)
+            #expect(!offers())
+        }
+    }
+
+    @Test func aRewindAskedForClosesWhenTheChatShowsSomethingElse() {
+        let other = SessionKey(machineID: "box", sessionID: "other")
+        let agent = Subagent(id: "a1", sessionID: "conv@a1", running: true)
+        for (key, viewing) in [(other, nil), (Self.key, agent)] as [(SessionKey, Subagent?)] {
+            let menu = MessageMenu()
+            menu.shows(Self.key, viewing: nil, readOnly: false)
+            menu.askRewind(to: "sup#0")
+            menu.rewinding = RewindAsk(id: "sup#0", text: "")
+            menu.shows(Self.key, viewing: nil, readOnly: false) // the page appeared again
+            #expect(menu.rewindPoint == RewindStart(key: Self.key, id: "sup#0"))
+            menu.shows(key, viewing: viewing, readOnly: false)
+            #expect(menu.rewindPoint == nil && menu.rewinding == nil)
+        }
+    }
+
+    /// The bar is as wide as its actions, for a message the chat's own list does not hold too.
+    @Test func theBarCountsTheActionsItShows() throws {
+        let menu = MessageMenu()
+        menu.rewindsToPoint = { _, item in item != nil }
+        for item in [try conversation()[7], nil] {
+            let bar = MessageBarInfo(id: "supA#0", text: "Sent it back", isUser: false, pending: false, starItem: item)
+            #expect(MessageActionBar.count(id: bar.id, isUser: false, menu: menu, item: bar.starItem)
+                == MessageActionBar.actions(for: bar, menu: menu, placement: nil).count)
+        }
     }
 }
