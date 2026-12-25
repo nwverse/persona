@@ -527,7 +527,7 @@ func projectWorkflow(s RecallSource, opts RecallIndexOptions) (RecallItem, strin
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) {
+	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) || sourceHasHealthMarker(s) {
 		return RecallItem{}, "domain_health", false
 	}
 	dom := normalizeDomain(s.Domain)
@@ -675,7 +675,7 @@ func projectTool(s RecallSource, opts RecallIndexOptions, day string) (RecallIte
 	if s.AssistantOnly && !s.UserCorrected && !s.UserEdited {
 		return RecallItem{}, "speaker_ai_only", false
 	}
-	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) {
+	if hasHealthCategory(s.Categories) || normalizeDomain(s.Domain) == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) || sourceHasHealthMarker(s) {
 		return RecallItem{}, "domain_health", false
 	}
 	if containsSecretPattern(blob) {
@@ -759,7 +759,7 @@ func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 		return RecallItem{}, "speaker_ai_only", false
 	}
 	dom := normalizeDomain(s.Domain)
-	if hasHealthCategory(s.Categories) || dom == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) || containsHealthTextMarker(text) {
+	if hasHealthCategory(s.Categories) || dom == WireDomainHealth || isHealthOriginSpace(s.OriginSpace) || sourceHasHealthMarker(s) {
 		return RecallItem{}, "domain_health", false
 	}
 	if containsSecretPattern(strings.ToLower(s.Text + " " + s.Choice + " " + s.Fix)) {
@@ -798,6 +798,10 @@ func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 		taskTypes = []string{tt}
 	}
 
+	hint := strings.TrimSpace(s.TaskHint)
+	if hint == "" {
+		hint = strings.TrimSpace(firstNonEmpty(s.Choice, s.Situation))
+	}
 	it := RecallItem{
 		ID:         s.ID,
 		Text:       truncateBytes(text, RecallMaxItemTextBytes),
@@ -814,7 +818,7 @@ func projectOther(s RecallSource, kind string) (RecallItem, string, bool) {
 		Triggers: &RecallTriggers{
 			TaskTypes: taskTypes,
 			Entities:  entities,
-			TaskHint:  truncateBytes(strings.TrimSpace(s.TaskHint), RecallMaxHintBytes),
+			TaskHint:  truncateBytes(hint, RecallMaxHintBytes),
 		},
 	}
 	return it, "", true
@@ -1248,6 +1252,18 @@ func hasHealthCategory(cats []string) bool {
 func isHealthOriginSpace(space string) bool {
 	sl := strings.ToLower(strings.TrimSpace(space))
 	return strings.Contains(sl, "health") || strings.Contains(sl, "medical")
+}
+
+// sourceHasHealthMarker checks all structured text fields of a RecallSource
+// against containsHealthTextMarker so biometric or clinical metadata stored in
+// Situation/Object/Fix/TaskHint cannot bypass the health hard wall.
+func sourceHasHealthMarker(s RecallSource) bool {
+	for _, field := range []string{s.Text, s.Situation, s.Choice, s.Object, s.TaskHint, s.Pitfall, s.Fix} {
+		if field != "" && containsHealthTextMarker(field) {
+			return true
+		}
+	}
+	return false
 }
 
 // containsHealthTextMarker provides defense-in-depth against untagged legacy

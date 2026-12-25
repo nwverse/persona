@@ -170,15 +170,26 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 		return &memsrc.RecallResponse{Items: []memsrc.RecallItem{}, Warnings: []string{"recall_not_ready"}}, nil
 	}
 
-	// Ephemeral query-scoped lookup over already-resident live state entries so
-	// specific entities, people, and scoped rules that did not fit the bounded
-	// <200 KB hot index still participate in the same single recall pipeline
-	// (same six gates, domain hard wall, dedup, anti-repeat, and 1400 B cap).
-	// Runs outside the session lock with zero disk IO and zero retained heap.
+	// Ephemeral query-scoped lookup over already-resident live state entries and
+	// in-memory sidecars so specific entities, people, confirmed portrait claims,
+	// and scoped rules that did not fit the bounded <200 KB hot index still
+	// participate in the same single recall pipeline (same six gates, shared IDF
+	// weights, domain hard wall, dedup, anti-repeat, and 1400 B cap). Runs
+	// outside the session lock with zero disk IO and zero retained heap.
 	var liveExtras []memsrc.RecallItem
+	var corpusStats *memsrc.RecallCorpusStats
 	if req.Trigger != memsrc.RecallTriggerToolError && a.c != nil && a.c.Live != nil {
 		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
-			liveExtras = QueryLiveRecallCandidates(a.effectiveState(snap.State), req, a.sharedRejectedLineages(), memsrc.DefaultRecallIndexOptions())
+			liveIn := RecallProjectionInputs{
+				State:      a.effectiveState(snap.State),
+				Tombstones: a.sharedRejectedLineages(),
+			}
+			if a.ov != nil {
+				liveIn.Overview = a.ov.Snapshot()
+			}
+			liveIn.Portrait = a.portraitLoadedSnapshot()
+			liveIn.Ledger = a.ledgerSnapshot()
+			liveExtras, corpusStats = QueryLiveRecallCandidatesFromInputs(liveIn, req, memsrc.DefaultRecallIndexOptions())
 		}
 	}
 
@@ -193,7 +204,7 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 	if req.Trigger == memsrc.RecallTriggerToolError && book.toolErrorBytes >= memsrc.RecallToolErrorSessionMaxBytes {
 		capBlocked = true
 	} else {
-		resp = memsrc.SelectRecallWithExtras(req, idx, liveExtras, book.injected, time.Now())
+		resp = memsrc.SelectRecallWithStats(req, idx, liveExtras, corpusStats, book.injected, time.Now())
 		if req.Trigger == memsrc.RecallTriggerToolError && resp.TotalBytes > 0 &&
 			book.toolErrorBytes+resp.TotalBytes > memsrc.RecallToolErrorSessionMaxBytes {
 			resp.Items = []memsrc.RecallItem{}
@@ -531,7 +542,22 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 
 	userEvidence, hasAgentEvidence := false, false
 	var sessionClasses []string
-	for _, ev := range st.EntryEvidence(e) {
+	evs := st.EntryEvidence(e)
+	if len(evs) == 0 && len(e.Members) > 0 && st != nil {
+		// Class/cluster entries store their evidence on direct member entries;
+		// resolve direct members so evidence count, speaker checks, and session
+		// class blacklists apply accurately.
+		for _, mid := range e.Members {
+			if me := st.Entries[mid]; me != nil {
+				evs = append(evs, st.EntryEvidence(me)...)
+			}
+		}
+	}
+	if len(evs) > src.Count {
+		src.Count = len(evs)
+	}
+	var extraDays []string
+	for _, ev := range evs {
 		if ev.Role == "user" || ev.Who == entry.WhoSelf {
 			userEvidence = true
 		}
@@ -541,6 +567,15 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 		if sc := string(ev.SessionClass); sc != "" {
 			sessionClasses = append(sessionClasses, sc)
 		}
+		if ev.Day != "" && len(src.ActiveDays) < 2 {
+			extraDays = append(extraDays, ev.Day)
+		}
+	}
+	if len(extraDays) > 0 {
+		mergedDays := make([]string, 0, len(src.ActiveDays)+len(extraDays))
+		mergedDays = append(mergedDays, src.ActiveDays...)
+		mergedDays = append(mergedDays, extraDays...)
+		src.ActiveDays = mergedDays
 	}
 	src.SpeakerUser = userEvidence
 	src.AssistantOnly = hasAgentEvidence && !userEvidence && e.User == nil
@@ -552,9 +587,57 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	if scope := deriveRecallToolScope(e); scope != "" {
 		src.ToolScope = scope
 		src.ErrorSigs = deriveRecallErrorSigs(e)
+	} else if e.Facet == entry.Tools && !isPersonaMCPEntry(e) && (strings.TrimSpace(src.Text) != "" || strings.TrimSpace(src.Fix) != "") {
+		// Operational environment procedures without a narrow cli:/host:/shell:/runtime:
+		// O(1) tool-error scope participate in turn_open recall as rule_scoped
+		// through the same six safety gates (without entering the O(1) error index).
+		src.Kind = memsrc.RecallKindRuleScoped
+		if strings.TrimSpace(src.Text) == "" {
+			src.Text = strings.TrimSpace(src.Fix)
+		}
+	}
+	// Prose workflow principles without structured Steps or explicit step
+	// separators participate as scoped rules through the same six safety gates
+	// instead of being discarded for lacking arrow syntax.
+	if e.Facet == entry.Workflow && len(src.Steps) == 0 && !hasMultiStepSeparator(firstNonEmptyStr(src.Choice, src.Text)) {
+		src.Kind = memsrc.RecallKindRuleScoped
 	}
 	src.Entities = deriveRecallEntitiesWithLookup(e, entityNames)
 	return src
+}
+
+func hasMultiStepSeparator(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	for _, sep := range []string{" -> ", string(rune(0x2192)), string(rune(0xff1b)), "; ", "\n"} {
+		if strings.Contains(raw, sep) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPersonaMCPEntry(e *entry.Entry) bool {
+	if e == nil {
+		return false
+	}
+	for _, s := range []string{e.Object, e.Type, e.Impact.Object, e.Pitfall, e.Text} {
+		if s == "" {
+			continue
+		}
+		if memsrc.ContainsQueryTokenFold(s, "mcp:persona") ||
+			memsrc.ContainsQueryTokenFold(s, "persona_tool") ||
+			memsrc.ContainsQueryTokenFold(s, "report_to_supervisor") {
+			return true
+		}
+	}
+	for _, sc := range e.Scopes {
+		if memsrc.ContainsQueryTokenFold(sc.Name, "mcp:persona") {
+			return true
+		}
+	}
+	return false
 }
 
 func evidenceIDs(st *store.State, e *entry.Entry) []string {
@@ -1386,14 +1469,41 @@ func isOpaqueRefToken(s string) bool {
 
 // QueryLiveRecallCandidates performs a bounded, read-only, zero-disk-IO lookup
 // over already-resident live state entries matching the request's explicit
-// query terms, entities, or projects. Every candidate is projected through
-// memsrc.ProjectRecallSource so all six safety gates, privacy walls, and
-// tombstones apply identically to the hot index.
+// query terms, entities, or projects using shared IDF rarity scoring. Every
+// candidate is projected through memsrc.ProjectRecallSource so all six safety
+// gates, privacy walls, and tombstones apply identically to the hot index.
 func QueryLiveRecallCandidates(st *store.State, req memsrc.RecallRequest, tombstones []entry.LineageTombstone, opts memsrc.RecallIndexOptions) []memsrc.RecallItem {
-	if st == nil || len(st.Entries) == 0 {
-		return nil
+	items, _ := QueryLiveRecallCandidatesFromInputs(RecallProjectionInputs{
+		State:      st,
+		Tombstones: tombstones,
+	}, req, opts)
+	return items
+}
+
+type liveRecallHit struct {
+	e     *entry.Entry
+	score int
+}
+
+// QueryLiveRecallCandidatesFromInputs scans already-resident live state entries
+// and in-memory curated sidecars (overview, confirmed non-health portrait,
+// active/hard ledger) in two allocation-minimal linear passes:
+//   - Pass 1 counts exact unfiltered document frequencies (DF) per query term on
+//     the stack (zero per-entry heap allocations) and computes shared IDF weights.
+//   - Pass 2 scores only non-zero-weight terms against the same minimum content
+//     relevance threshold used by SelectRecallWithStats and retains only Top-32
+//     entries in a fixed stack buffer before projecting through the six gates.
+//
+// Returns both the projected live candidates and the unfiltered RecallCorpusStats
+// so SelectRecallWithStats scores hot-index and live items with identical IDF weights.
+func QueryLiveRecallCandidatesFromInputs(in RecallProjectionInputs, req memsrc.RecallRequest, opts memsrc.RecallIndexOptions) ([]memsrc.RecallItem, *memsrc.RecallCorpusStats) {
+	if in.State == nil && in.Overview == nil && in.Portrait == nil && in.Ledger == nil {
+		return nil, nil
 	}
-	qTerms := memsrc.TokenizeRecallQuery(req.Query)
+	qTerms := memsrc.TokenizeRecallQueryTerms(req.Query)
+	if len(qTerms) > 64 {
+		qTerms = qTerms[:64]
+	}
 	var ents []string
 	for _, e := range req.Entities {
 		if e = strings.ToLower(strings.TrimSpace(e)); len(e) >= 2 && !isOpaqueRefToken(e) {
@@ -1403,144 +1513,587 @@ func QueryLiveRecallCandidates(st *store.State, req memsrc.RecallRequest, tombst
 	var projs []string
 	for _, p := range req.Projects {
 		if p = strings.ToLower(strings.TrimSpace(p)); len(p) >= 2 && !isOpaqueRefToken(p) {
-			projs = append(projs, p)
+			dup := false
+			for _, e := range ents {
+				if e == p {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				projs = append(projs, p)
+			}
 		}
 	}
 	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	reqDom := strings.ToLower(strings.TrimSpace(req.Domain))
-	type hit struct {
-		e     *entry.Entry
-		score int
+	allowLife := req.IsOwnerPrivateSpace && reqDom != memsrc.WireDomainWork
+
+	var df [64]int
+	var entDF [16]int
+	var projDF [16]int
+	if len(ents) > len(entDF) {
+		ents = ents[:len(entDF)]
 	}
-	var hits []hit
-	for _, e := range st.Entries {
-		if e == nil || !e.Live() || e.Deleted || e.MergedInto != "" {
-			continue
-		}
-		// Skip dormant/stale entries in live query lookup; only stable and
-		// active candidate entries participate.
-		if e.Status != entry.Stable && e.Status != entry.Candidate {
-			continue
-		}
-		if e.Facet == entry.Tools && req.Trigger != memsrc.RecallTriggerToolError {
-			// Tool pitfalls are already indexed in the bounded hot index.
-			continue
-		}
-		// Enforce people privacy line early.
-		if e.Facet == entry.People && e.User == nil &&
-			(e.Inferred || e.ReportedOnly || (e.Part != "" && e.Part != entry.PartFact && e.Part != entry.PartCommitment)) {
-			continue
-		}
-		// Fast domain pre-filter (full Gate 0 still runs in SelectRecallWithExtras).
-		entryCats := make([]string, 0, len(e.Categories)+1)
-		for _, c := range e.Categories {
-			if c.Name != "" {
-				entryCats = append(entryCats, c.Name)
-			}
-		}
-		if e.Sensitive != "" {
-			entryCats = append(entryCats, e.Sensitive)
-		}
-		if strings.EqualFold(e.Domain, memsrc.WireDomainHealth) || hasHealthCategorySlice(entryCats) || isHealthSpaceSlug(e.OriginSpace) {
-			continue
-		}
-		isLife := strings.EqualFold(e.Domain, memsrc.WireDomainLife) || hasSensitiveLifeCategorySlice(entryCats) || isLifeSpaceSlug(e.OriginSpace)
-		if isLife && (!req.IsOwnerPrivateSpace || reqDom == memsrc.WireDomainWork) {
-			continue
-		}
+	if len(projs) > len(projDF) {
+		projs = projs[:len(projDF)]
+	}
+	totalDocs := 0
 
-		text := e.Text
-		if e.User != nil && strings.TrimSpace(e.User.Text) != "" {
-			text = e.User.Text
-		}
-		if text == "" {
-			continue
-		}
-		hay := strings.ToLower(text)
-		var scopeHay string
-		if e.Object != "" || len(e.Scopes) > 0 || e.Person != "" {
-			var sb strings.Builder
-			sb.WriteString(strings.ToLower(e.Object))
-			for _, sc := range e.Scopes {
-				sb.WriteByte(' ')
-				sb.WriteString(strings.ToLower(sc.Name))
-			}
-			if e.Person != "" {
-				sb.WriteByte(' ')
-				sb.WriteString(strings.ToLower(e.Person))
-			}
-			scopeHay = sb.String()
-		}
-
-		entScore := 0
-		for _, ent := range ents {
-			if memsrc.ContainsQueryToken(hay, ent) || (scopeHay != "" && memsrc.ContainsQueryToken(scopeHay, ent)) {
-				entScore += 3
-			}
-		}
-		for _, pr := range projs {
-			if memsrc.ContainsQueryToken(hay, pr) || (scopeHay != "" && memsrc.ContainsQueryToken(scopeHay, pr)) {
-				entScore += 2
-			}
-		}
-		termHits := 0
-		for _, t := range qTerms {
-			if memsrc.ContainsQueryToken(hay, t) || (scopeHay != "" && memsrc.ContainsQueryToken(scopeHay, t)) {
-				termHits++
-			}
-		}
-		// Same false-positive guard as ruleScore: require strong entity match
-		// or >=2 query term hits on long queries so single filler overlaps skip.
-		if entScore == 0 {
-			if len(qTerms) >= 5 && termHits < 2 {
+	// ---- Pass 1: zero-allocation DF count across unfiltered live corpus ----
+	if in.State != nil {
+		for _, e := range in.State.Entries {
+			text, ok := liveEligibleEntryText(e, allowLife)
+			if !ok {
 				continue
 			}
-			if termHits == 0 {
-				continue
+			totalDocs++
+			for i, qt := range qTerms {
+				if entryMatchesAnyTerm(e, text, qt.Token) {
+					df[i]++
+				}
+			}
+			for i, ent := range ents {
+				if entryMatchesAnyTerm(e, text, ent) {
+					entDF[i]++
+				}
+			}
+			for i, pr := range projs {
+				if entryMatchesAnyTerm(e, text, pr) {
+					projDF[i]++
+				}
 			}
 		}
-		sc := entScore*10 + termHits*4
-		if e.Status == entry.Stable {
-			sc += 6
-		}
-		if e.Pinned || e.User != nil {
-			sc += 8
-		}
-		if e.Count >= 2 || e.Sessions >= 2 {
-			sc += 4
-		}
-		hits = append(hits, hit{e: e, score: sc})
 	}
-	if len(hits) == 0 {
-		return nil
-	}
-	sort.Slice(hits, func(i, j int) bool {
-		if hits[i].score != hits[j].score {
-			return hits[i].score > hits[j].score
+	if in.Overview != nil {
+		for _, p := range in.Overview.Patterns {
+			text, ok := overviewPatternLiveText(p, allowLife)
+			if !ok {
+				continue
+			}
+			totalDocs++
+			for i, qt := range qTerms {
+				if memsrc.ContainsQueryTokenFold(text, qt.Token) || (p.Situation != "" && memsrc.ContainsQueryTokenFold(p.Situation, qt.Token)) {
+					df[i]++
+				}
+			}
+			for i, ent := range ents {
+				if memsrc.ContainsQueryTokenFold(text, ent) || (p.Situation != "" && memsrc.ContainsQueryTokenFold(p.Situation, ent)) {
+					entDF[i]++
+				}
+			}
+			for i, pr := range projs {
+				if memsrc.ContainsQueryTokenFold(text, pr) || (p.Situation != "" && memsrc.ContainsQueryTokenFold(p.Situation, pr)) {
+					projDF[i]++
+				}
+			}
 		}
-		return hits[i].e.ID < hits[j].e.ID
-	})
+	}
+	if in.Portrait != nil {
+		for i := range in.Portrait.Sections {
+			sec := &in.Portrait.Sections[i]
+			dim := strings.ToLower(strings.TrimSpace(sec.Dimension))
+			if dim == entry.PortraitDimHealthLifestyle || strings.Contains(dim, "health") {
+				continue
+			}
+			_, defaultDom, _ := portraitDimensionMapping(dim)
+			for j := range sec.Claims {
+				cl := &sec.Claims[j]
+				if cl.Status != entry.PortraitStatusConfirmed {
+					continue
+				}
+				if hasHealthCategorySlice(cl.Categories) || isHealthSpaceSlugFast(cl.OriginSpace) {
+					continue
+				}
+				if (defaultDom == memsrc.WireDomainLife || isLifeSpaceSlugFast(cl.OriginSpace)) && !allowLife {
+					continue
+				}
+				text := cl.Shown()
+				if text == "" {
+					continue
+				}
+				totalDocs++
+				for k, qt := range qTerms {
+					if memsrc.ContainsQueryTokenFold(text, qt.Token) {
+						df[k]++
+					}
+				}
+				for k, ent := range ents {
+					if memsrc.ContainsQueryTokenFold(text, ent) {
+						entDF[k]++
+					}
+				}
+				for k, pr := range projs {
+					if memsrc.ContainsQueryTokenFold(text, pr) {
+						projDF[k]++
+					}
+				}
+			}
+		}
+	}
+	if in.Ledger != nil {
+		for _, r := range in.Ledger.Rules {
+			text, ok := ledgerRuleLiveText(r, allowLife)
+			if !ok {
+				continue
+			}
+			totalDocs++
+			for i, qt := range qTerms {
+				if memsrc.ContainsQueryTokenFold(text, qt.Token) || (r.Situation != "" && memsrc.ContainsQueryTokenFold(r.Situation, qt.Token)) {
+					df[i]++
+				}
+			}
+			for i, ent := range ents {
+				if memsrc.ContainsQueryTokenFold(text, ent) || (r.Situation != "" && memsrc.ContainsQueryTokenFold(r.Situation, ent)) {
+					entDF[i]++
+				}
+			}
+			for i, pr := range projs {
+				if memsrc.ContainsQueryTokenFold(text, pr) || (r.Situation != "" && memsrc.ContainsQueryTokenFold(r.Situation, pr)) {
+					projDF[i]++
+				}
+			}
+		}
+	}
+
+	stats := &memsrc.RecallCorpusStats{TotalDocs: totalDocs}
+	var allWeights [64]int
+	var activeIdx [64]int
+	activeN := 0
+	if len(qTerms) > 0 {
+		stats.TermDF = make([]int, len(qTerms))
+		for i := range qTerms {
+			stats.TermDF[i] = df[i]
+			allWeights[i] = memsrc.RecallTermIDFWeight(df[i], totalDocs)
+		}
+		if totalDocs >= 500 {
+			memsrc.SuppressRecallBigramValleys(qTerms, stats.TermDF, allWeights[:len(qTerms)])
+		}
+		for i := range qTerms {
+			if allWeights[i] > 0 {
+				activeIdx[activeN] = i
+				activeN++
+			}
+		}
+	}
+	var entWeights [16]int
+	var entSpecific [16]bool
+	if len(ents) > 0 {
+		stats.EntityDF = make(map[string]int, len(ents))
+		for i, ent := range ents {
+			stats.EntityDF[ent] = entDF[i]
+			entWeights[i], entSpecific[i] = memsrc.RecallStructuredTermWeight(entDF[i], totalDocs, true)
+		}
+	}
+	var projWeights [16]int
+	var projSpecific [16]bool
+	if len(projs) > 0 {
+		stats.ProjectDF = make(map[string]int, len(projs))
+		for i, pr := range projs {
+			stats.ProjectDF[pr] = projDF[i]
+			projWeights[i], projSpecific[i] = memsrc.RecallStructuredTermWeight(projDF[i], totalDocs, false)
+		}
+	}
+	if activeN == 0 && len(ents) == 0 && len(projs) == 0 {
+		return nil, stats
+	}
+	weightsSlice := allWeights[:len(qTerms)]
+	queryBudget := memsrc.RecallQueryIDFBudget(qTerms, weightsSlice, stats.TermDF)
+	minFloor := memsrc.RecallMinRelevanceFloor(totalDocs, queryBudget)
+	effSlots := memsrc.RecallQueryEffectiveTermCount(qTerms)
+
+	// ---- Pass 2: exact IDF relevance scoring into a fixed stack Top-32 ----
 	const maxLiveCandidates = 32
-	if len(hits) > maxLiveCandidates {
-		hits = hits[:maxLiveCandidates]
+	var top [maxLiveCandidates]liveRecallHit
+	topN := 0
+	minIdx := 0
+	minScore := 0
+
+	if in.State != nil {
+		for _, e := range in.State.Entries {
+			text, ok := liveEligibleEntryText(e, allowLife)
+			if !ok {
+				continue
+			}
+			contentScore := 0
+			specificStructuredHits := 0
+			for i, ent := range ents {
+				if entryMatchesAnyTerm(e, text, ent) {
+					contentScore += entWeights[i]
+					if entSpecific[i] {
+						specificStructuredHits++
+					}
+				}
+			}
+			for i, pr := range projs {
+				if entryMatchesAnyTerm(e, text, pr) {
+					contentScore += projWeights[i]
+					if projSpecific[i] {
+						specificStructuredHits++
+					}
+				}
+			}
+			var bodyMask, anchorMask uint64
+			for k := 0; k < activeN; k++ {
+				idx := activeIdx[k]
+				tok := qTerms[idx].Token
+				if entryMatchesAnchorTerm(e, tok) {
+					anchorMask |= uint64(1) << uint(idx)
+				} else if entryMatchesBodyTerm(e, text, tok) {
+					bodyMask |= uint64(1) << uint(idx)
+				}
+			}
+			termScore, distinctHits := memsrc.ScoreRecallTermMasks(qTerms, weightsSlice, bodyMask, anchorMask)
+			contentScore += termScore
+			if specificStructuredHits == 0 && effSlots >= 4 && distinctHits < 2 {
+				continue
+			}
+			if contentScore < minFloor {
+				continue
+			}
+			// Tiny durability tiebreaker (0..20) that only breaks near-ties.
+			score := contentScore
+			if e.Status == entry.Stable {
+				score += 10
+			}
+			if e.Pinned || e.User != nil {
+				score += 10
+			}
+			if topN < maxLiveCandidates {
+				top[topN] = liveRecallHit{e: e, score: score}
+				topN++
+				if topN == maxLiveCandidates {
+					minIdx = 0
+					minScore = top[0].score
+					for i := 1; i < topN; i++ {
+						if top[i].score < minScore || (top[i].score == minScore && top[i].e.ID > top[minIdx].e.ID) {
+							minIdx = i
+							minScore = top[i].score
+						}
+					}
+				}
+			} else if score > minScore || (score == minScore && e.ID < top[minIdx].e.ID) {
+				top[minIdx] = liveRecallHit{e: e, score: score}
+				minIdx = 0
+				minScore = top[0].score
+				for i := 1; i < topN; i++ {
+					if top[i].score < minScore || (top[i].score == minScore && top[i].e.ID > top[minIdx].e.ID) {
+						minIdx = i
+						minScore = top[i].score
+					}
+				}
+			}
+		}
 	}
 
-	entityNames := buildRecallEntityNameLookup(st)
+	// Sort the <=32 winning entries deterministically.
+	winSlice := top[:topN]
+	sort.Slice(winSlice, func(i, j int) bool {
+		if winSlice[i].score != winSlice[j].score {
+			return winSlice[i].score > winSlice[j].score
+		}
+		return winSlice[i].e.ID < winSlice[j].e.ID
+	})
+
 	day := opts.NowDay
 	if day == "" {
 		day = time.Now().Format("2006-01-02")
 	}
-	out := make([]memsrc.RecallItem, 0, len(hits))
-	for _, h := range hits {
-		src := recallSourceFromEntryWithLookup(st, h.e, entityNames)
-		if len(tombstones) > 0 && matchesAnyLineageTombstone(h.e.LedgerRef, evidenceIDs(st, h.e), entryTexts(h.e), tombstones) {
-			src.Tombstoned = true
+
+	out := make([]memsrc.RecallItem, 0, topN+8)
+	// Build a minimal entity-name lookup ONLY for the <=32 winners (no full-contacts map alloc).
+	if in.State != nil && topN > 0 {
+		winnerNames := buildRecallEntityNameLookupForEntries(in.State, winSlice)
+		for _, h := range winSlice {
+			src := recallSourceFromEntryWithLookup(in.State, h.e, winnerNames)
+			if len(in.Tombstones) > 0 && matchesAnyLineageTombstone(h.e.LedgerRef, evidenceIDs(in.State, h.e), entryTexts(h.e), in.Tombstones) {
+				src.Tombstoned = true
+			}
+			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
+				out = append(out, it)
+			}
 		}
-		if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
-			out = append(out, it)
+	}
+
+	// Score the tiny in-memory sidecars (overview, confirmed non-health portrait,
+	// active/hard ledger) with the exact same IDF weights and relevance floor so
+	// high-value sidecar claims are never lost to the hot-index 32-item cap.
+	scoreTextOK := func(text, anchor string) bool {
+		sc := 0
+		sHits := 0
+		for i, ent := range ents {
+			if memsrc.ContainsQueryTokenFold(text, ent) || (anchor != "" && memsrc.ContainsQueryTokenFold(anchor, ent)) {
+				sc += entWeights[i]
+				if entSpecific[i] {
+					sHits++
+				}
+			}
+		}
+		for i, pr := range projs {
+			if memsrc.ContainsQueryTokenFold(text, pr) || (anchor != "" && memsrc.ContainsQueryTokenFold(anchor, pr)) {
+				sc += projWeights[i]
+				if projSpecific[i] {
+					sHits++
+				}
+			}
+		}
+		var bMask, aMask uint64
+		for k := 0; k < activeN; k++ {
+			idx := activeIdx[k]
+			tok := qTerms[idx].Token
+			if anchor != "" && memsrc.ContainsQueryTokenFold(anchor, tok) {
+				aMask |= uint64(1) << uint(idx)
+			} else if memsrc.ContainsQueryTokenFold(text, tok) {
+				bMask |= uint64(1) << uint(idx)
+			}
+		}
+		tScore, tHits := memsrc.ScoreRecallTermMasks(qTerms, weightsSlice, bMask, aMask)
+		sc += tScore
+		if sHits == 0 && effSlots >= 4 && tHits < 2 {
+			return false
+		}
+		return sc >= minFloor
+	}
+
+	if in.Overview != nil {
+		for _, src := range recallSourcesFromOverview(in.Overview, in.Tombstones) {
+			if !scoreTextOK(src.Text, src.TaskHint) {
+				continue
+			}
+			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
+				out = append(out, it)
+			}
+		}
+	}
+	if in.Portrait != nil {
+		for _, src := range recallSourcesFromPortrait(in.Portrait, in.Tombstones) {
+			if !scoreTextOK(src.Text, src.TaskHint) {
+				continue
+			}
+			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
+				out = append(out, it)
+			}
+		}
+	}
+	if in.Ledger != nil {
+		for _, src := range recallSourcesFromLedger(in.Ledger, in.Tombstones) {
+			if !scoreTextOK(src.Text, src.TaskHint) {
+				continue
+			}
+			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
+				out = append(out, it)
+			}
+		}
+	}
+	return out, stats
+}
+
+func liveEligibleEntryText(e *entry.Entry, allowLife bool) (string, bool) {
+	if e == nil || !e.Live() {
+		return "", false
+	}
+	if e.Facet == entry.People && e.User == nil &&
+		(e.Inferred || e.ReportedOnly || (e.Part != "" && e.Part != entry.PartFact && e.Part != entry.PartCommitment)) {
+		return "", false
+	}
+	isHealth, isLife := entryHealthOrLifeFast(e)
+	if isHealth || (isLife && !allowLife) {
+		return "", false
+	}
+	text := e.Text
+	if e.User != nil && e.User.Text != "" {
+		text = e.User.Text
+	}
+	if text == "" {
+		switch {
+		case e.Fix != "":
+			text = e.Fix
+		case e.Choice != "":
+			text = e.Choice
+		case e.TaskHint != "":
+			text = e.TaskHint
+		case len(e.Steps) > 0:
+			text = e.Steps[0]
+		default:
+			return "", false
+		}
+	}
+	return text, true
+}
+
+func entryHealthOrLifeFast(e *entry.Entry) (isHealth, isLife bool) {
+	if strings.EqualFold(e.Domain, memsrc.WireDomainHealth) || isHealthSpaceSlugFast(e.OriginSpace) {
+		return true, false
+	}
+	if e.Sensitive != "" {
+		if isHealthCatFast(e.Sensitive) {
+			return true, false
+		}
+		if isSensitiveLifeCatFast(e.Sensitive) {
+			isLife = true
+		}
+	}
+	for i := range e.Categories {
+		name := e.Categories[i].Name
+		if name == "" {
+			continue
+		}
+		if isHealthCatFast(name) {
+			return true, false
+		}
+		if isSensitiveLifeCatFast(name) {
+			isLife = true
+		}
+	}
+	if !isLife && (strings.EqualFold(e.Domain, memsrc.WireDomainLife) || isLifeSpaceSlugFast(e.OriginSpace)) {
+		isLife = true
+	}
+	return false, isLife
+}
+
+func isHealthCatFast(s string) bool {
+	return memsrc.ContainsQueryTokenFold(s, "health") || memsrc.ContainsQueryTokenFold(s, "medical")
+}
+
+func isHealthSpaceSlugFast(s string) bool {
+	if s == "" {
+		return false
+	}
+	return memsrc.ContainsQueryTokenFold(s, "health") || memsrc.ContainsQueryTokenFold(s, "medical")
+}
+
+func isLifeSpaceSlugFast(s string) bool {
+	if s == "" {
+		return false
+	}
+	return memsrc.ContainsQueryTokenFold(s, "life") ||
+		memsrc.ContainsQueryTokenFold(s, "personal") ||
+		memsrc.ContainsQueryTokenFold(s, "visa") ||
+		memsrc.ContainsQueryTokenFold(s, "family")
+}
+
+func isSensitiveLifeCatFast(s string) bool {
+	return strings.EqualFold(s, "legal_id") ||
+		strings.EqualFold(s, "finance") ||
+		strings.EqualFold(s, "relationships") ||
+		strings.EqualFold(s, "family") ||
+		strings.EqualFold(s, "emotion") ||
+		memsrc.ContainsQueryTokenFold(s, "legal") ||
+		memsrc.ContainsQueryTokenFold(s, "finance") ||
+		memsrc.ContainsQueryTokenFold(s, "relationship")
+}
+
+func entryMatchesAnchorTerm(e *entry.Entry, tokLower string) bool {
+	if e.TaskHint != "" && memsrc.ContainsQueryTokenFold(e.TaskHint, tokLower) {
+		return true
+	}
+	if e.Object != "" && memsrc.ContainsQueryTokenFold(e.Object, tokLower) {
+		return true
+	}
+	if e.Person != "" && memsrc.ContainsQueryTokenFold(e.Person, tokLower) {
+		return true
+	}
+	for i := range e.Scopes {
+		if e.Scopes[i].Name != "" && memsrc.ContainsQueryTokenFold(e.Scopes[i].Name, tokLower) {
+			return true
+		}
+	}
+	return false
+}
+
+func entryMatchesBodyTerm(e *entry.Entry, text, tokLower string) bool {
+	if memsrc.ContainsQueryTokenFold(text, tokLower) {
+		return true
+	}
+	if e.Situation != "" && memsrc.ContainsQueryTokenFold(e.Situation, tokLower) {
+		return true
+	}
+	if e.Choice != "" && memsrc.ContainsQueryTokenFold(e.Choice, tokLower) {
+		return true
+	}
+	if e.Fix != "" && memsrc.ContainsQueryTokenFold(e.Fix, tokLower) {
+		return true
+	}
+	return false
+}
+
+func entryMatchesAnyTerm(e *entry.Entry, text, tokLower string) bool {
+	return entryMatchesBodyTerm(e, text, tokLower) || entryMatchesAnchorTerm(e, tokLower)
+}
+
+func overviewPatternLiveText(p *overview.Pattern, allowLife bool) (string, bool) {
+	if p == nil || !p.Used() || p.Withdrawn != "" {
+		return "", false
+	}
+	if hasHealthCategorySlice(p.Categories) || isHealthSpaceSlugFast(p.OriginSpace) {
+		return "", false
+	}
+	dom := inferBroadDomainFromMeta(p.OriginSpace, p.Categories, "")
+	if dom == memsrc.WireDomainHealth || (dom == memsrc.WireDomainLife && !allowLife) {
+		return "", false
+	}
+	text := overviewPatternText(p)
+	if text == "" {
+		return "", false
+	}
+	return text, true
+}
+
+func ledgerRuleLiveText(r *ledger.LedgerRule, allowLife bool) (string, bool) {
+	if r == nil || r.MergedInto != "" || !r.Status.StandingEligible() {
+		return "", false
+	}
+	if hasHealthCategorySlice(r.Categories) || isHealthSpaceSlugFast(r.OriginSpace) {
+		return "", false
+	}
+	dom := inferBroadDomainFromMeta(r.OriginSpace, r.Categories, r.Scope)
+	if dom == memsrc.WireDomainHealth || (dom == memsrc.WireDomainLife && !allowLife) {
+		return "", false
+	}
+	text := r.EffectiveText()
+	if text == "" {
+		return "", false
+	}
+	return text, true
+}
+
+func buildRecallEntityNameLookupForEntries(st *store.State, winners []liveRecallHit) map[string][]string {
+	if st == nil || len(winners) == 0 || len(st.Contacts) == 0 {
+		return nil
+	}
+	var out map[string][]string
+	for _, w := range winners {
+		if w.e == nil || w.e.Person == "" {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(w.e.Person))
+		if key == "" {
+			continue
+		}
+		if out != nil {
+			if _, exists := out[key]; exists {
+				continue
+			}
+		}
+		if c := st.Contacts[w.e.Person]; c != nil {
+			if out == nil {
+				out = make(map[string][]string, 4)
+			}
+			names := make([]string, 0, 1+len(c.Aliases))
+			if c.Name != "" && !isOpaqueRefToken(c.Name) {
+				names = append(names, c.Name)
+			}
+			for _, al := range c.Aliases {
+				if al != "" && !isOpaqueRefToken(al) {
+					names = append(names, al)
+				}
+			}
+			if len(names) > 0 {
+				out[key] = names
+			}
 		}
 	}
 	return out

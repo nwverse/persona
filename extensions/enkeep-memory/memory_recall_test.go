@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -553,5 +554,140 @@ func TestMemoryRPC_LiveQueryLookupFindsOverflowEntriesWithPrivacyWall(t *testing
 	}
 	if respLife.TotalBytes > memsrc.RecallDefaultTotalBytes {
 		t.Fatalf("total bytes %d > cap %d", respLife.TotalBytes, memsrc.RecallDefaultTotalBytes)
+	}
+}
+
+func TestQueryLiveRecallCandidates_SharedIDFAndRelevanceFloor(t *testing.T) {
+	entries := make(map[string]*entry.Entry, 620)
+	for i := 0; i < 600; i++ {
+		id := fmt.Sprintf("bg-%04d", i)
+		entries[id] = &entry.Entry{
+			ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+			Text:       fmt.Sprintf("General background note %d about routine planning and commonphrase status updates.", i),
+			ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2,
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		}
+	}
+	entries["j-rare-config"] = &entry.Entry{
+		ID: "j-rare-config", Facet: entry.Judgement, Status: entry.Dormant, Domain: "work",
+		Text:       "Keep quota ceiling configurable rather than hardcoding a static constant in release binaries.",
+		Situation:  "When quota ceiling values are uncertain",
+		Choice:     "Expose configurable quota ceiling",
+		ActiveDays: []string{"2026-08-01"}, Sessions: 1, Count: 1,
+		Evidence: []entry.Evidence{
+			{Role: "user", Who: entry.WhoSelf, Day: "2026-08-01"},
+			{Role: "user", Who: entry.WhoSelf, Day: "2026-08-05"},
+		},
+	}
+
+	pt := &portrait.Portrait{
+		Sections: []portrait.DimensionSection{
+			{
+				Dimension: entry.PortraitDimThinkingDecision,
+				Claims: []portrait.PortraitClaim{
+					{
+						ID:        "pt-rootcause",
+						Dimension: entry.PortraitDimThinkingDecision,
+						Status:    entry.PortraitStatusConfirmed,
+						Text:      "After isolating a production failure rootcause, state the system invariant before picking a fix.",
+						UpdatedAt: "2026-12-15",
+					},
+				},
+			},
+		},
+	}
+
+	in := RecallProjectionInputs{
+		State:    &store.State{Entries: entries},
+		Portrait: pt,
+	}
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+	idx := BuildRecallIndexFromInputs(in, opts)
+
+	// 1) Rare domain query surfaces dormant multi-evidence judgement despite 600
+	// background entries sharing "commonphrase".
+	reqRare := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork,
+		TaskType: "solution_design", Query: "commonphrase configurable quota ceiling hardcoding",
+	}
+	extras, stats := QueryLiveRecallCandidatesFromInputs(in, reqRare, opts)
+	resp := memsrc.SelectRecallWithStats(reqRare, idx, extras, stats, nil, time.Now())
+	if len(resp.Items) == 0 || resp.Items[0].ID != "j-rare-config" {
+		t.Fatalf("expected j-rare-config ranked first, got %+v", resp.Items)
+	}
+
+	// 2) Confirmed sidecar portrait claim surfaces even when hot-index cap is full.
+	reqPortrait := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork,
+		TaskType: "incident_debug", Query: "production failure rootcause invariant",
+	}
+	pExtras, pStats := QueryLiveRecallCandidatesFromInputs(in, reqPortrait, opts)
+	pResp := memsrc.SelectRecallWithStats(reqPortrait, idx, pExtras, pStats, nil, time.Now())
+	var gotPortrait bool
+	for _, it := range pResp.Items {
+		if it.ID == "pt:pt-rootcause" {
+			gotPortrait = true
+		}
+	}
+	if !gotPortrait {
+		t.Fatalf("expected confirmed portrait claim pt:pt-rootcause, got %+v", pResp.Items)
+	}
+
+	// 3) Unrecorded topic sharing only common high-DF filler returns empty.
+	reqMiss := memsrc.RecallRequest{
+		Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork,
+		TaskType: "solution_design", Query: "commonphrase unrecorded quantum telescope calibration",
+	}
+	mExtras, mStats := QueryLiveRecallCandidatesFromInputs(in, reqMiss, opts)
+	mResp := memsrc.SelectRecallWithStats(reqMiss, idx, mExtras, mStats, nil, time.Now())
+	if len(mResp.Items) != 0 {
+		t.Fatalf("unrecorded topic with only high-DF filler must return empty, got %+v", mResp.Items)
+	}
+}
+
+func BenchmarkQueryLiveRecallCandidates60k(b *testing.B) {
+	const totalEntries = 60000
+	entries := make(map[string]*entry.Entry, totalEntries)
+	domains := []string{"work", "work", "work", "life"}
+	facets := []entry.Facet{entry.World, entry.Judgement, entry.Interaction, entry.People, entry.Persona}
+	statuses := []entry.Status{entry.Stable, entry.Candidate, entry.Dormant}
+	for i := 0; i < totalEntries; i++ {
+		id := fmt.Sprintf("e-%05d", i)
+		text := fmt.Sprintf("Synthetic operational note %d covering routine workflow planning, general team review, and standard status tracking.", i)
+		if i%2 == 0 {
+			text += " User requires clear status updates."
+		}
+		if i%5 == 0 {
+			text += " Verify deployment config before rollout."
+		}
+		if i < 12 {
+			text = fmt.Sprintf("Target policy %d: keep tailnet gateway policy managed via declarative broker and verify readback after edits.", i)
+		}
+		entries[id] = &entry.Entry{
+			ID: id, Facet: facets[i%len(facets)], Status: statuses[i%len(statuses)],
+			Domain: domains[i%len(domains)], Text: text,
+			ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2,
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		}
+	}
+	in := RecallProjectionInputs{State: &store.State{Entries: entries}}
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+	req := memsrc.RecallRequest{
+		Trigger:             memsrc.RecallTriggerTurnOpen,
+		Domain:              memsrc.WireDomainWork,
+		IsOwnerPrivateSpace: true,
+		TaskType:            "solution_design",
+		Query:               "routine workflow planning tailnet gateway declarative broker readback deployment config",
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		items, stats := QueryLiveRecallCandidatesFromInputs(in, req, opts)
+		if len(items) == 0 || stats == nil || stats.TotalDocs == 0 {
+			b.Fatalf("expected non-empty matches and corpus stats, got items=%d stats=%+v", len(items), stats)
+		}
 	}
 }

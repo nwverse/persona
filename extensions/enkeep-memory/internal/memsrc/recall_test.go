@@ -150,7 +150,9 @@ func TestSelectRecall_WorkflowBudgetAndTensionDowngrade(t *testing.T) {
 	}
 	idx := BuildRecallIndex(sameTask, recentOpts())
 
-	resp := SelectRecall(RecallRequest{Trigger: RecallTriggerTurnOpen, TaskType: "incident_debug", Query: "production incident", SessionID: "s"}, idx, nil, time.Now())
+	// Pure task_type recall tests the workflow budget cap (3 regular vs 1 under
+	// tension) without free-text query filtering narrowing the 5 dissimilar cards.
+	resp := SelectRecall(RecallRequest{Trigger: RecallTriggerTurnOpen, TaskType: "incident_debug", SessionID: "s"}, idx, nil, time.Now())
 	if len(resp.Items) != RecallWorkflowMaxItems {
 		t.Fatalf("regular workflow items = %d, want exactly %d: %+v", len(resp.Items), RecallWorkflowMaxItems, resp.Items)
 	}

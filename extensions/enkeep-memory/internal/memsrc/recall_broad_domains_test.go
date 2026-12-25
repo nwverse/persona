@@ -1,6 +1,7 @@
 package memsrc
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -417,5 +418,123 @@ func TestBroadDomains_ShortASCIIWordBoundaryAndUntaggedHealthGuard(t *testing.T)
 	}
 	if !gotNormal {
 		t.Fatal("normal engineering service health-check entry should not be over-blocked")
+	}
+}
+
+func TestBroadDomains_IDFRarityOutranksCommonTermsAndBaseRank(t *testing.T) {
+	// Monotonicity and high-DF cutoff checks on a 60,000-doc corpus.
+	wRare := RecallTermIDFWeight(5, 60000)
+	wMid := RecallTermIDFWeight(200, 60000)
+	wCommon := RecallTermIDFWeight(1500, 60000)
+	wCutoff := RecallTermIDFWeight(2100, 60000) // 3.5% >= cutoff
+	if !(wRare > wMid && wMid > wCommon && wCommon > 0 && wCutoff == 0) {
+		t.Fatalf("unexpected IDF weights: rare=%d mid=%d common=%d cutoff=%d", wRare, wMid, wCommon, wCutoff)
+	}
+
+	// Build a large synthetic corpus (600 docs in stats) where a common term
+	// appears in >=5% of documents (weight 0), a mid-frequency term appears in
+	// 120 docs (below threshold on its own), and a rare term appears in 1 doc.
+	highRankCommon := RecallItem{
+		ID: "high-rank-common", Kind: RecallKindStanceTension, Domain: WireDomainWork,
+		TaskType: "solution_design", Verified: true, Rank: 760,
+		Text: "General workflow note about commonphrase and routinecheck across teams.",
+	}
+	lowRankRare := RecallItem{
+		ID: "low-rank-rare", Kind: RecallKindStanceTension, Domain: WireDomainWork,
+		TaskType: "solution_design", Verified: false, Rank: 700,
+		Text: "Never hardcode quorumlease timeouts; expose them as declarative configuration.",
+	}
+	idx := &RecallIndex{items: []RecallItem{highRankCommon, lowRankRare}}
+
+	req := RecallRequest{
+		Trigger:  RecallTriggerTurnOpen,
+		Domain:   WireDomainWork,
+		TaskType: "solution_design",
+		Query:    "commonphrase routinecheck quorumlease",
+	}
+	// Align stats with TokenizeRecallQuery(req.Query) = ["commonphrase", "routinecheck", "quorumlease"].
+	stats := &RecallCorpusStats{
+		TotalDocs: 600,
+		TermDF:    []int{60, 20, 1}, // 10% (zeroed), 3.3% (low), 0.17% (rare)
+	}
+	resp := SelectRecallWithStats(req, idx, nil, stats, nil, time.Now())
+	if len(resp.Items) != 1 || resp.Items[0].ID != "low-rank-rare" {
+		t.Fatalf("expected only low-rank-rare to pass relevance floor and outrank high-rank-common, got %+v", resp.Items)
+	}
+
+	// A query whose tokens only hit overly common terms (>=3.5% DF) must return empty.
+	onlyCommonReq := RecallRequest{
+		Trigger:  RecallTriggerTurnOpen,
+		Domain:   WireDomainWork,
+		TaskType: "solution_design",
+		Query:    "commonphrase",
+	}
+	onlyCommonStats := &RecallCorpusStats{TotalDocs: 600, TermDF: []int{60}}
+	emptyResp := SelectRecallWithStats(onlyCommonReq, idx, nil, onlyCommonStats, nil, time.Now())
+	if len(emptyResp.Items) != 0 {
+		t.Fatalf("query with only high-DF common term must return empty, got %+v", emptyResp.Items)
+	}
+
+	// Non-overlapping CJK bigram resolution: two adjacent overlapping bigrams
+	// (3-char overlap) count as 1 independent hit (max weight, no double-count),
+	// whereas a 4-char match yields 2 non-overlapping hits.
+	cjkTerms := []RecallQueryTerm{
+		{Token: "ab", RunID: 1, Pos: 0},
+		{Token: "bc", RunID: 1, Pos: 1},
+		{Token: "cd", RunID: 1, Pos: 2},
+	}
+	weights := []int{200, 420, 300}
+	sc3, hits3 := ScoreRecallTermMasks(cjkTerms, weights, 0b011, 0) // pos 0 & 1 overlap
+	if sc3 != 420 || hits3 != 1 {
+		t.Fatalf("3-char overlap scored (%d, %d), want (420, 1)", sc3, hits3)
+	}
+	sc4, hits4 := ScoreRecallTermMasks(cjkTerms, weights, 0b111, 0) // pos 0 + pos 2 = 500 > 420
+	if sc4 != 500 || hits4 != 2 {
+		t.Fatalf("4-char match scored (%d, %d), want (500, 2)", sc4, hits4)
+	}
+
+	// DF-valley suppression: a low-DF cross-word seam flanked by >=3x higher-DF
+	// neighbors in the same CJK run is zeroed out, while true compound neighbors
+	// remain intact.
+	valleyDF := []int{600, 12, 800}
+	valleyW := []int{450, 900, 420}
+	SuppressRecallBigramValleys(cjkTerms, valleyDF, valleyW)
+	if valleyW[0] != 450 || valleyW[1] != 0 || valleyW[2] != 420 {
+		t.Fatalf("valley suppression produced %v, want [450 0 420]", valleyW)
+	}
+
+	// Structured project weighting scales by IDF: a broad workspace project
+	// (>1.5% DF) is non-specific and gets a lower boost than a specific project.
+	wBroad, specBroad := RecallStructuredTermWeight(2000, 60000, false)
+	wSpec, specSpec := RecallStructuredTermWeight(120, 60000, false)
+	if specBroad || !specSpec || wBroad >= wSpec {
+		t.Fatalf("unexpected structured weights: broad=(%d,%v) spec=(%d,%v)", wBroad, specBroad, wSpec, specSpec)
+	}
+
+	// Global dynamic item cap enforces RecallDefaultMaxItems uniformly across kinds.
+	capTexts := []string{
+		"Alpha shard keeps quorumlease timers under explicit database control.",
+		"Beta worker validates quorumlease ownership before mutating broker state.",
+		"Gamma audit records every quorumlease renewal inside immutable logs.",
+		"Delta router isolates quorumlease traffic from external gateway pools.",
+		"Epsilon backup verifies quorumlease snapshots prior to cold archival.",
+		"Zeta monitor alerts when quorumlease drift exceeds configured bounds.",
+	}
+	var many []RecallItem
+	kinds := []string{RecallKindStanceTension, RecallKindRuleScoped, RecallKindEntityFact, RecallKindPersonProfile}
+	for i, txt := range capTexts {
+		many = append(many, RecallItem{
+			ID: fmt.Sprintf("cap-%d", i), Kind: kinds[i%len(kinds)], Domain: WireDomainWork,
+			TaskType: "solution_design", Rank: 720,
+			Text: txt,
+		})
+	}
+	capIdx := &RecallIndex{items: many}
+	capResp := SelectRecall(RecallRequest{
+		Trigger: RecallTriggerTurnOpen, Domain: WireDomainWork,
+		TaskType: "solution_design", Query: "quorumlease",
+	}, capIdx, nil, time.Now())
+	if len(capResp.Items) != RecallDefaultMaxItems {
+		t.Fatalf("global cap returned %d items, want %d", len(capResp.Items), RecallDefaultMaxItems)
 	}
 }
