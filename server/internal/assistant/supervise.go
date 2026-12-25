@@ -113,6 +113,7 @@ type Supervision struct {
 	// attaches them only while the latest review is still the one they were prepared for.
 	decisionAskKey string
 	decisionImages []db.DecisionImageInput
+	hasDoneWhen    bool
 }
 
 // assigned records a current ownership decision, rather than a pre-policy legacy ledger.
@@ -270,7 +271,7 @@ func (v *Supervision) header() *Supervision {
 	if v == nil {
 		return nil
 	}
-	out := &Supervision{Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt, ExpectMinutes: v.ExpectMinutes}
+	out := &Supervision{Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt, ExpectMinutes: v.ExpectMinutes, hasDoneWhen: len(v.DoneWhen) > 0}
 	if n := len(v.Reviews); n > 0 {
 		r := v.Reviews[n-1]
 		out.Reviews = []TaskReview{{At: r.At, Verdict: r.Verdict, By: r.By, UserCheck: r.UserCheck, Note: r.Note}}
