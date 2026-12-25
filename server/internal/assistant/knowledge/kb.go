@@ -574,7 +574,7 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 		return
 	}
 	defer session.End()
-	for step := c.kb.startupStep; step < 8; step++ {
+	for step := c.kb.startupStep; step < 9; step++ {
 		if ctx.Err() != nil {
 			return
 		}
@@ -621,6 +621,13 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 		case 7:
 			if n := e.ClearStaleCompressBackoff(); n > 0 {
 				c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
+			}
+		case 8:
+			if rep, err := e.ReconcileLegacyItemMetadata(ctx); err != nil {
+				c.host.Logf("kb: legacy item metadata reconciliation: %v", err)
+			} else if rep.Writes > 0 {
+				c.host.Logf("kb: reconciled legacy item metadata on %d item(s) (complete body %d, authored %d)",
+					rep.Writes, rep.BodyStatesSet, rep.AuthoredAdded)
 			}
 		}
 	}

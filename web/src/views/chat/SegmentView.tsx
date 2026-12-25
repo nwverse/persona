@@ -56,7 +56,6 @@ import { QuoteStack } from "./Quote";
 import { PathTextOnDemand } from "../../ui/PathTextOnDemand";
 import { MessagePictures } from "./Steps";
 import { useFoldScroll } from "./fold-scroll";
-import { queuedRowMatchesMessage } from "./queue-dedupe";
 import { useChatContext } from "./chat-context";
 import { useFreshWords } from "./fresh-words";
 import { Icon } from "../../ui/icons";
@@ -205,10 +204,8 @@ export function UserBubble({ msg, mid, sid, lineId, pending, sendState, dimmed, 
   const feedback = useMessageFeedback(mid, sid, msg.client_msg_id ?? msg.id?.replace(/^(pending:|outbox:)/, "") ?? "");
   // A transcript echo confirms delivery. A short-lived send receipt cannot tell how long this turn is running.
   const waiting = confirmed && turnLive && msg.queued;
-  const { opening, ownQueued } = useChatContext();
-  // Queue strings have no send IDs. Keep every action available and defer only the conflicting note.
-  const inQueue = waiting && own && ownQueued?.some((raw) => queuedRowMatchesMessage(raw, msg));
-  const delivery = waiting && !inQueue && <span className="text-label text-right text-ink-2">{t("chat-segmentview.queued")}</span>;
+  const { opening, inQueue } = useChatContext();
+  const delivery = waiting && !inQueue?.includes(msg.id) && <span className="text-label text-right text-ink-2">{t("chat-segmentview.queued")}</span>;
   // the chat's last message keeps its time on screen under the bubble (#5285); a hover shows the others' beside it
   const pinned = useIsLatestMessage(msg.ts) && !local && !waiting;
   const editNode = confirmed && chat?.inPlaceEdit?.targetId === msg.id ? chat.inPlaceEdit.node : undefined;

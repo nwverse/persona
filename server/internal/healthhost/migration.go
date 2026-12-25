@@ -264,6 +264,11 @@ func (s *MigrationService) Preflight(ctx context.Context, in MigrationPreflightI
 	}
 	report.SourceDigest = hex.EncodeToString(source.Digest[:])
 	report.SourceRows = source.Manifest.TotalRows
+	// A new user can legitimately own no legacy Health records or settings. There is no source dataset to restore,
+	// so the protected-backup gate must not force a fabricated backup or fake twelve-table history. Any row, setting
+	// or pending watermark keeps the recoverable-backup requirement.
+	report.EmptySource = source.Manifest.TotalRows == 0 && source.Manifest.Settings.Rows == 0 &&
+		!source.Manifest.Settings.WaterPending
 	facts, err := s.cfg.store.HealthLegacyPreflight(ctx, installation.Target.StorageKey)
 	if err != nil {
 		return report, err
@@ -273,8 +278,9 @@ func (s *MigrationService) Preflight(ctx context.Context, in MigrationPreflightI
 	report.UnknownTells = facts.UnknownTellStatuses
 	report.HeldArchiveReconcile = facts.HeldArchiveReconcile
 	report.ActiveTargetSpaces = facts.ActiveTargetSpaces
-	migrationReportCheck(&report, "recoverable_protected_backup", in.Backup.ID != "" && in.Backup.Digest != "" &&
+	backupReady := report.EmptySource || (in.Backup.ID != "" && in.Backup.Digest != "" &&
 		in.Backup.Verified && in.Backup.Protected)
+	migrationReportCheck(&report, "recoverable_protected_backup", backupReady)
 	required := facts.SourceRelationBytes*3 + 64<<20
 	if required < facts.SourceRelationBytes { // overflow
 		required = 1<<62 - 1
@@ -673,6 +679,11 @@ func (s *MigrationService) Abort(ctx context.Context, migrationID string) (db.He
 
 func (s *MigrationService) Recovery(ctx context.Context, migrationID string) (db.HealthMigrationRecoveryManifest, error) {
 	return s.cfg.store.HealthMigrationRecovery(ctx, migrationID)
+}
+
+// CurrentRun exposes the durable active or interrupted run for owner diagnostics and recovery.
+func (s *MigrationService) CurrentRun(ctx context.Context) (*db.HealthMigrationRun, error) {
+	return s.cfg.store.CurrentHealthMigrationRun(ctx)
 }
 
 func migrationErrorClass(err error) string {
