@@ -2833,7 +2833,7 @@ Existing historical successor chains are still guarded against duplicate continu
 
 ## Known limitations
 
-1. **Renames at the computer without a session to tell by**: a workspace renamed in herdr, Orca or another host keeps its link when a session that was in it still is ([protocol.md](../protocol/protocol.md) ("Renamed workspaces")). Otherwise, or when another workspace has the new name too, it acts as a new project; previously linked Agents remain, but later Agents in that workspace will not auto-link.
+1. **Renames at the computer without a session to tell by**: a workspace renamed in herdr, Orca or another host keeps its link when a session that was in it still is ([protocol.md](../protocol/protocol.md) ("Renamed workspaces")). Otherwise, or when another workspace has the new name too, it acts as a new project; previously linked Agents remain, but later Agents in that workspace will not auto-link until it is linked again.
 2. **Marker overwrite across multi-hub groups**: a computer's persistent node serves only one long-lived connection at a time. If independent hubs in different linked-hub groups connect alternately to one node, later hub's expected markers overwrite earlier hub's.
 3. **Empty-workspace rename does not migrate**: when renaming through hub with no active sessions, hub cannot resolve old workspace name; `todo_spaces` does not automatically migrate, like pin/mute.
 4. **`/clear` recreates session**: Agent `/clear` creates a new session uuid underneath; new session does not auto-link to old to-do, and original session row stays listed.
