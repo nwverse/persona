@@ -11,6 +11,14 @@
   differently, the number and the rows disagree, so add the case to `spec/fixtures/entries/tray/cases.json`, which both
   sides replay.
 
+## Take only what changed when a chat's history gets a new token (#41375)
+
+- The newest page was compared with the loaded rows as a whole, and one differing step in its last turn threw all of them
+  away: someone reading far above was put at the end, with everything they had opened gone. Compare line by line, keep what
+  comes before the first difference, and join only at a message that is the same in id, line number, time and words.
+- Test a join against what the new history says, row by row, over random histories
+  (`transcript-reconcile.tail.test.ts`): a line twice or a line lost hides easily in hand-written cases.
+
 ## Saving a chat copies what is new (#39469)
 
 - A chat at work is saved for switching back about once a second. The save sent all of it (up to 2,000 items) through
@@ -1582,18 +1590,6 @@ An item marked `queued` is that copy: the owner's message, absorbed by the runni
   is known, equal words do not settle it: the copy may be of another message that said the same.
 - When the turn ends, a receipt read while it ran may be out of date. Resend waits for a read that began after the end
   (`OutboxEntry.asked`), or it shows for a moment next to a message the model already has.
-
-Where the hub ties no copy to the send (an older hub, words typed at the computer), only the words are left, and the same
-words are often in the chat already ("Continue"). Any update of the transcript then gave the bubble to the older message, and
-a send that failed after that said nothing. Two rules:
-
-- What the chat held when the message was sent is never its copy (`knownCopies` in `web/src/lib/echo.ts`, kept with the message
-  across a reload). It is named by its time, on the clock of the computer that wrote it, or else by its id. Its line number is
-  no help: a runtime need not change `history` when its chat moves to a transcript that counts from the start again.
-- A copy found by its words takes the bubble, not the outcome. If the hub then says the message did not go in, the failure
-  and Retry come back. If it says nothing, its receipt is asked without a word, the message being in the chat already: only a
-  missing or failed receipt brings the failure (`keepOutcome` in `web/src/lib/outbox.ts`). With any other the copy counts, or
-  a delivered message would stand twice for good.
 
 ## Composer cleared only after delivery (#1176)
 

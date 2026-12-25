@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
+	"sync"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -27,6 +29,8 @@ type preferencePins struct {
 type PreferenceDeps = preferenceDeps
 
 type preferenceDeps struct {
+	// Writing is held over a save, and from the read to the save by what changes only a part: neither undoes the other.
+	Writing sync.Locker
 	// ReadMutes returns the cached or stored mutes and whether they could be read.
 	ReadMutes func(ctx context.Context) (PreferencePins, bool)
 	// SaveMutes persists the normalized mutes, updates the cache, signals the manager and broadcasts.
@@ -55,7 +59,7 @@ func RegisterPreferenceRoutes(mux *http.ServeMux, d PreferenceDeps) {
 			return
 		}
 		normalizePreference(&p)
-		if err := d.SaveMutes(r.Context(), p); err != nil {
+		if err := d.write(r.Context(), d.SaveMutes, p); err != nil {
 			writePreferenceSaveErr(w, err)
 			return
 		}
@@ -76,12 +80,46 @@ func RegisterPreferenceRoutes(mux *http.ServeMux, d PreferenceDeps) {
 			return
 		}
 		normalizePreference(&p)
-		if err := d.SavePins(r.Context(), p); err != nil {
+		if err := d.write(r.Context(), d.SavePins, p); err != nil {
 			writePreferenceSaveErr(w, err)
 			return
 		}
 		writeJSON(w, p)
 	})
+}
+
+func (d preferenceDeps) write(ctx context.Context, save func(context.Context, PreferencePins) error, p PreferencePins) error {
+	d.Writing.Lock()
+	defer d.Writing.Unlock()
+	return save(ctx, p)
+}
+
+var errPreferenceUnread = errors.New("the pins or mutes could not be read")
+
+// RenamePreferenceSpace has the pins and the mutes that name a space by the key from ("machine/space name") name it by
+// to, in the same place. A space that is pinned or muted under to already stays so, once. The sessions turned back on
+// inside a muted space (Allowed) are named by their own ids and stay. Only what changes is saved. After an error, which
+// says that one of the two could not be read or saved, it can be called again: what went over stays there.
+func RenamePreferenceSpace(ctx context.Context, d PreferenceDeps, from, to string) error {
+	d.Writing.Lock()
+	defer d.Writing.Unlock()
+	move := func(read func(context.Context) (PreferencePins, bool), save func(context.Context, PreferencePins) error) error {
+		p, ok := read(ctx)
+		if !ok {
+			return errPreferenceUnread
+		}
+		at := slices.Index(p.Spaces, from)
+		if at < 0 {
+			return nil
+		}
+		spaces := slices.Clone(p.Spaces) // the ones read are the hub's own
+		if !slices.Contains(spaces, to) {
+			spaces[at] = to
+		}
+		p.Spaces = slices.DeleteFunc(spaces, func(key string) bool { return key == from })
+		return save(ctx, p)
+	}
+	return errors.Join(move(d.ReadPins, d.SavePins), move(d.ReadMutes, d.SaveMutes))
 }
 
 // normalizePreference makes omitted spaces/sessions explicit empty arrays, exactly as the old
