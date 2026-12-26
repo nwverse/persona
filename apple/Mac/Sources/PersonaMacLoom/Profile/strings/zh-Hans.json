@@ -145,6 +145,7 @@
   "Layout.pinned": "工具栏",
   "Layout.readOnly": "此布局为只读。",
   "Layout.saveFailed": "无法确认更改是否保存。请重试。",
+  "Layout.tooLarge": "本次布局更改超出服务端大小限制，请减少勾选项后重试。",
   "Layout.saving": "正在保存布局…",
   "Layout.unavailable": "暂时无法编辑布局。",
   "Link.AppTooOld": "请更新 Mac App",

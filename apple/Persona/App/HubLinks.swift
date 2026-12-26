@@ -432,16 +432,9 @@ extension APIClient {
                              resolvedHost: UIPlacementHost? = nil) async throws -> Data {
         do {
             let path = try privateManager.map(UIPlacementHello.privatePath) ?? UIPlacementHello.path
-            var query: [String: String] = [:]
-            if privateManager == nil {
-                if let view = hello?.publicView { query["view"] = view }
-                if patch == nil, hello?.advertisesResolved == true, let resolvedHost {
-                    query["resolved"] = resolvedHost.rawValue
-                }
-                if patch == nil, hello?.advertisesTimeline == true {
-                    query["timeline"] = "1"
-                }
-            }
+            let query = privateManager == nil
+                ? UIPlacementHello.publicQuery(hello: hello, resolvedHost: resolvedHost, isPatch: patch != nil)
+                : [:]
             return try await request(patch == nil ? "GET" : "PATCH", path, query: query,
                                      body: patch, followRedirects: false)
         } catch let error as APIError {

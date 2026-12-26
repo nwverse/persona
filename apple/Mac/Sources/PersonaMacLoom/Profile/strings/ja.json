@@ -145,6 +145,7 @@
   "Layout.pinned": "ツールバー",
   "Layout.readOnly": "このレイアウトは読み取り専用です。",
   "Layout.saveFailed": "変更を確認できませんでした。もう一度お試しください。",
+  "Layout.tooLarge": "変更内容がサーバーの上限を超えています。選択を減らしてもう一度お試しください。",
   "Layout.saving": "レイアウトを保存中…",
   "Layout.unavailable": "現在、レイアウト設定を利用できません。",
   "Link.AppTooOld": "Mac アプリを更新",

@@ -672,6 +672,7 @@ final class AppController {
             switch editor.feedback {
             case .conflict: return "Layout.conflict"
             case .saveFailed: return "Layout.saveFailed"
+            case .tooLarge: return "Layout.tooLarge"
             case nil: return ""
             }
         }

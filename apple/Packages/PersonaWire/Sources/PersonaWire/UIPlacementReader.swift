@@ -14,6 +14,21 @@ public struct UIPlacementHello: Decodable, Sendable {
     public static let path = "/api/v1/navigation/placements"
     public static let planPath = "/api/v1/navigation/placements/plan"
 
+    public static func publicQuery(hello: UIPlacementHello?, resolvedHost: UIPlacementHost? = nil,
+                                   isPatch: Bool = false) -> [String: String] {
+        var query: [String: String] = [:]
+        if let view = hello?.publicView {
+            query["view"] = view
+        }
+        if !isPatch, hello?.advertisesResolved == true, let resolvedHost {
+            query["resolved"] = resolvedHost.rawValue
+        }
+        if hello?.advertisesTimelineV1 == true {
+            query["timeline"] = "1"
+        }
+        return query
+    }
+
     public static func planQuery(scope: AppleUIPlacementScope, source: UIPlacementPlanSource,
                                  hello: UIPlacementHello?) -> [String: String] {
         var query = [
@@ -25,6 +40,9 @@ public struct UIPlacementHello: Decodable, Sendable {
         }
         if let view = hello?.publicView {
             query["view"] = view
+        }
+        if hello?.advertisesTimelineV1 == true {
+            query["timeline"] = "1"
         }
         return query
     }
@@ -45,6 +63,7 @@ public struct UIPlacementHello: Decodable, Sendable {
     /// (`?resolved=<host>` may only be sent alongside `?view=ui_placements_entry_presentation_v1`).
     public let advertisesResolved: Bool
     public let advertisesPlan: Bool
+    public let advertisesTimelineV1: Bool
     public let advertisesTimeline: Bool
     public let advertisesTimelineV2: Bool
     public var canRead: Bool { owner != nil && advertisesPlacements }
@@ -57,8 +76,9 @@ public struct UIPlacementHello: Decodable, Sendable {
         publicView = advertisesPlacements && features.contains(Self.entryPresentationFeature) ? Self.entryPresentationFeature : nil
         advertisesResolved = publicView != nil && features.contains(Self.resolvedFeature)
         advertisesPlan = advertisesPlacements && features.contains(Self.planFeature)
+        advertisesTimelineV1 = advertisesPlacements && features.contains(Self.timelineV1Feature)
         advertisesTimelineV2 = advertisesPlacements && features.contains(Self.timelineV2Feature)
-        advertisesTimeline = advertisesPlacements && (advertisesTimelineV2 || features.contains(Self.timelineV1Feature))
+        advertisesTimeline = advertisesPlacements && (advertisesTimelineV2 || advertisesTimelineV1)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -86,7 +106,7 @@ public final class UIPlacementReader {
     }
 
     public enum Feedback: String, Sendable {
-        case conflict, saveFailed
+        case conflict, saveFailed, tooLarge
     }
 
     public enum Edit: Sendable {
@@ -169,6 +189,10 @@ public final class UIPlacementReader {
         var requiresReread: Bool {
             status == 409 || [.revisionConflict, .recommendationConflict, .anchorUnavailable, .planConflict].contains(code)
         }
+
+        var isTooLarge: Bool {
+            status == 413 || code == .unknown("too_large")
+        }
     }
 
     public var projection: UIPlacementProjection? { projection(in: defaultRegion) }
@@ -222,6 +246,7 @@ public final class UIPlacementReader {
     @ObservationIgnored private var timelineNegotiated = false
     @ObservationIgnored private var refresh: Task<Void, Never>?
     @ObservationIgnored private var planRefresh: Task<Void, Never>?
+    @ObservationIgnored private var planRevisionRereadFrom: UIPlacementRevision?
     @ObservationIgnored private var save: Task<CommitOutcome, Never>?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var readSequence = 0
@@ -314,6 +339,7 @@ public final class UIPlacementReader {
         generation += 1
         pendingRevisions.removeAll()
         readAfterSave = false
+        planRevisionRereadFrom = nil
         feedback = nil
         if canRead { return reread() }
         status = owner != nil ? .unavailable : hello.advertisesPlacements ? .readOnly : .legacyHub
@@ -355,6 +381,7 @@ public final class UIPlacementReader {
         if timelineV2Supported { timelineV2Supported = false }
         pendingRevisions.removeAll()
         readAfterSave = false
+        planRevisionRereadFrom = nil
         feedback = nil
         install(nil)
         if hasCurrentProjection { hasCurrentProjection = false }
@@ -427,13 +454,18 @@ public final class UIPlacementReader {
     public func fetchPresetPlan(_ presetId: UIPlacementPresetID = .compactFocus) async -> UIPlacementPlan? {
         guard planSupported, let readPlan, let document, !presetId.rawValue.isEmpty else { return nil }
         let generation = self.generation
+        let expectedRevision = document.layout.revision
         let source = UIPlacementPlanSource(kind: .preset, presetId: presetId)
         do {
             let data = try await readPlan(scope, source)
             guard generation == self.generation, !Task.isCancelled else { return nil }
             return try await Self.decodePlan(data, expectedOwner: document.layout.owner,
-                                             expectedRevision: document.layout.revision,
+                                             expectedRevision: expectedRevision,
                                              expectedScope: scope, expectedSource: source)
+        } catch PlanDecodeError.revisionMismatch {
+            guard generation == self.generation, !Task.isCancelled else { return nil }
+            await rereadForPlanRevisionMismatch(from: expectedRevision)?.value
+            return nil
         } catch {
             return nil
         }
@@ -450,12 +482,13 @@ public final class UIPlacementReader {
             return nil
         }
         let generation = self.generation
+        let expectedRevision = document.layout.revision
         let source = UIPlacementPlanSource(kind: .recommendation)
         do {
             let data = try await readPlan(scope, source)
             guard generation == self.generation, !Task.isCancelled else { return nil }
             let plan = try await Self.decodePlan(data, expectedOwner: document.layout.owner,
-                                                 expectedRevision: document.layout.revision,
+                                                 expectedRevision: expectedRevision,
                                                  expectedScope: scope, expectedSource: source)
             guard generation == self.generation, !Task.isCancelled else { return nil }
             if recommendationPlan != plan {
@@ -463,6 +496,14 @@ public final class UIPlacementReader {
                 onEditorChanged?()
             }
             return plan
+        } catch PlanDecodeError.revisionMismatch {
+            guard generation == self.generation, !Task.isCancelled else { return nil }
+            if recommendationPlan != nil {
+                recommendationPlan = nil
+                onEditorChanged?()
+            }
+            await rereadForPlanRevisionMismatch(from: expectedRevision)?.value
+            return nil
         } catch {
             guard generation == self.generation, !Task.isCancelled else { return nil }
             if recommendationPlan != nil {
@@ -473,6 +514,13 @@ public final class UIPlacementReader {
         }
     }
 
+    @discardableResult
+    private func rereadForPlanRevisionMismatch(from currentRevision: UIPlacementRevision) -> Task<Void, Never>? {
+        guard planRevisionRereadFrom != currentRevision, status != .saving else { return nil }
+        planRevisionRereadFrom = currentRevision
+        return reread()
+    }
+
     /// Apply a server-computed preset plan as one batch-exclusive `apply_plan` PATCH.
     /// Hidden/unavailable on older Hubs without `ui_placements_plan_v1`.
     @discardableResult
@@ -480,10 +528,21 @@ public final class UIPlacementReader {
                             plan suppliedPlan: UIPlacementPlan? = nil,
                             selecting keys: Set<String>? = nil) async -> PresetApplyOutcome {
         if status == .readOnly { return .readOnly }
-        guard planSupported, document != nil, status == .ready else { return .unavailable }
+        guard planSupported, let document, status == .ready else { return .unavailable }
         guard write != nil else { return .readOnly }
         let plan: UIPlacementPlan?
         if let suppliedPlan {
+            guard suppliedPlan.owner == document.layout.owner,
+                  suppliedPlan.scope.rawValue == scope.rawValue,
+                  suppliedPlan.source.kind == .preset,
+                  suppliedPlan.source.presetId == presetId,
+                  !suppliedPlan.planDigest.isEmpty else { return .unavailable }
+            if suppliedPlan.revision != document.layout.revision {
+                let task = reread()
+                await task?.value
+                if status == .ready { feedback = .conflict }
+                return .conflict
+            }
             plan = suppliedPlan
         } else {
             plan = await fetchPresetPlan(presetId)
@@ -492,6 +551,13 @@ public final class UIPlacementReader {
         guard plan.hasAnyChanges else { return .noChange }
         let selected = plan.selectedKeys(from: keys ?? plan.defaultSelection)
         guard !selected.isEmpty else { return .unavailable }
+        guard let liveDocument = self.document else { return .unavailable }
+        if plan.revision != liveDocument.layout.revision {
+            let task = reread()
+            await task?.value
+            if status == .ready { feedback = .conflict }
+            return .conflict
+        }
         let op = UIPlacementOp.applyPlan(UIPlacementApplyPlan(
             revision: plan.revision, planDigest: plan.planDigest,
             scope: plan.scope, source: plan.source, selected: selected
@@ -510,9 +576,17 @@ public final class UIPlacementReader {
     @discardableResult
     public func applyRecommendationUpdate(selecting keys: Set<String>) async -> RecommendationUpdateOutcome {
         if status == .readOnly { return .readOnly }
-        guard planSupported, document != nil, status == .ready else { return .unavailable }
+        guard planSupported, let document, status == .ready else { return .unavailable }
         guard write != nil else { return .readOnly }
         guard let plan = recommendationPlan else { return .unavailable }
+        if plan.revision != document.layout.revision {
+            recommendationPlan = nil
+            onEditorChanged?()
+            let task = reread()
+            await task?.value
+            if status == .ready { feedback = .conflict }
+            return .conflict
+        }
         guard plan.hasAnyChanges else { return .noChange }
         let selected = plan.selectedKeys(from: keys)
         guard !selected.isEmpty else { return .unavailable }
@@ -596,6 +670,7 @@ public final class UIPlacementReader {
         refresh = nil
         pendingRevisions.removeAll()
         readAfterSave = false
+        planRevisionRereadFrom = nil
         feedback = nil
         status = .saving
         let task = Task { () -> CommitOutcome in
@@ -690,6 +765,10 @@ public final class UIPlacementReader {
             } else if let failure = error as? HTTPFailure, [403, 404, 405, 503].contains(failure.status) {
                 status = Self.readFailure(failure)
                 outcome = failure.status == 403 ? .readOnly : .unavailable
+            } else if let failure = error as? HTTPFailure, failure.isTooLarge {
+                status = .ready
+                feedback = .tooLarge
+                outcome = .failed
             } else {
                 status = .ready
                 feedback = .saveFailed
@@ -750,6 +829,9 @@ public final class UIPlacementReader {
     }
 
     private func install(_ answer: Snapshot?) {
+        if answer?.document.layout.revision != document?.layout.revision {
+            planRevisionRereadFrom = nil
+        }
         document = answer?.document
         entries = answer?.entries ?? [:]
         let presets = planSupported ? (answer?.document.recommendation.presets ?? []) : []
@@ -791,18 +873,34 @@ public final class UIPlacementReader {
         }
     }
 
+    private enum PlanDecodeError: Error, Sendable {
+        case invalid
+        case revisionMismatch
+    }
+
     @concurrent private static func decodePlan(_ data: Data, expectedOwner: UIPlacementOwnerRef,
                                                expectedRevision: UIPlacementRevision,
                                                expectedScope: AppleUIPlacementScope,
                                                expectedSource: UIPlacementPlanSource) async throws -> UIPlacementPlan {
         let plan = try JSON.decoder.decode(UIPlacementPlan.self, from: data)
+        let sourceMatches: Bool
+        switch expectedSource.kind {
+        case .recommendation:
+            sourceMatches = plan.source.kind == .recommendation
+                && (plan.source.presetId == nil || plan.source.presetId?.rawValue.isEmpty == true)
+        case .preset:
+            sourceMatches = plan.source.kind == .preset && plan.source.presetId == expectedSource.presetId
+        case .unknown:
+            sourceMatches = false
+        }
         guard plan.owner == expectedOwner,
-              plan.revision == expectedRevision,
               plan.scope.rawValue == expectedScope.rawValue,
-              plan.source.kind == expectedSource.kind,
-              (expectedSource.kind != .preset || plan.source.presetId == expectedSource.presetId),
+              sourceMatches,
               !plan.planDigest.isEmpty else {
-            throw CocoaError(.coderInvalidValue)
+            throw PlanDecodeError.invalid
+        }
+        guard plan.revision == expectedRevision else {
+            throw PlanDecodeError.revisionMismatch
         }
         return plan
     }

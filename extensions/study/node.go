@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/pluginkit"
 	"github.com/nwverse/persona/sdk/go/ext"
 )
 
@@ -292,11 +293,36 @@ func (w *nodeWorker) vaultRead(rel string) (noteText, error) {
 	return noteText{Path: filepath.ToSlash(clean), Title: noteTitle(clean), Text: text}, nil
 }
 
+// normalizeNoteRel canonicalizes a user-supplied note path so validation sees
+// the same path pluginkit.JoinUnder will open. Backslashes are treated as
+// separators on every host (JoinUnder does the same); without this, a name such
+// as "notes\.hidden.md" is one segment on Linux/macOS and slips past the
+// dot-prefix and ".." checks, while JoinUnder splits it into directories.
+func normalizeNoteRel(rel string) string {
+	return filepath.Clean(filepath.FromSlash(strings.ReplaceAll(rel, `\`, `/`)))
+}
+
+// isAbsoluteNotePath reports an absolute path on either the host or a Windows
+// drive label written with slash separators.
+func isAbsoluteNotePath(p string) bool {
+	if filepath.IsAbs(p) {
+		return true
+	}
+	return len(p) >= 2 && p[1] == ':' &&
+		((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))
+}
+
 // readInside reads one Markdown note by its path relative to root, refusing absolute paths, "..", hidden folders and
 // files, and any symlink on the way.
 func readInside(root, rel string) (string, string, error) {
-	clean := filepath.Clean(filepath.FromSlash(rel))
-	if rel == "" || filepath.IsAbs(clean) || clean == "." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || clean == ".." ||
+	clean := normalizeNoteRel(rel)
+	// Reject lexical escape before any symlink resolution. This keeps a
+	// "../outside.md" or absolute path mapped to "bad path" even when the root
+	// itself is reached through a symlinked prefix (for example /var ->
+	// /private/var on macOS), where EvalSymlinks could otherwise report a
+	// misleading "unreadable note".
+	if clean == "" || clean == "." || clean == ".." || isAbsoluteNotePath(clean) ||
+		strings.HasPrefix(clean, ".."+string(filepath.Separator)) ||
 		!strings.EqualFold(filepath.Ext(clean), ".md") {
 		return "", "", errors.New("笔记路径不对")
 	}
@@ -305,7 +331,16 @@ func readInside(root, rel string) (string, string, error) {
 			return "", "", errors.New("笔记路径不对")
 		}
 	}
-	full := filepath.Join(root, clean)
+	full, err := pluginkit.JoinUnder(root, clean)
+	if err != nil {
+		// Lexical escape was rejected above, so a failure here is a symlink
+		// that leaves the vault: preserve the "unreadable note" mapping.
+		lexical := filepath.Join(root, clean)
+		if real, evalErr := filepath.EvalSymlinks(lexical); evalErr == nil && real != lexical {
+			return "", "", errors.New("读不了这条笔记")
+		}
+		return "", "", errors.New("笔记路径不对")
+	}
 	real, err := filepath.EvalSymlinks(full)
 	if err != nil || real != full {
 		return "", "", errors.New("读不了这条笔记")
@@ -354,8 +389,11 @@ func walkGraph(root string, fn func(rel string, d fs.DirEntry) bool) (int, bool)
 }
 
 func inGraph(rel string) bool {
+	// Normalize backslashes first so "pages/..\\logseq/x.md" cannot satisfy
+	// the pages/ prefix before JoinUnder resolves it into logseq/.
+	clean := filepath.ToSlash(normalizeNoteRel(rel))
 	for _, d := range logseqDirs {
-		if strings.HasPrefix(filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel))), d+"/") {
+		if strings.HasPrefix(clean, d+"/") {
 			return true
 		}
 	}

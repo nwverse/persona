@@ -145,6 +145,7 @@
   "Layout.pinned": "Toolbar",
   "Layout.readOnly": "This layout is read-only.",
   "Layout.saveFailed": "Your change could not be confirmed. Try again.",
+  "Layout.tooLarge": "Too many layout changes to save at once. Select fewer changes and try again.",
   "Layout.saving": "Saving layout…",
   "Layout.unavailable": "Layout settings are temporarily unavailable.",
   "Link.AppTooOld": "Update Mac App",

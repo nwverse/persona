@@ -228,8 +228,19 @@ public final class HubClient {
                            privateManager: UIPlacementManagerID? = nil) async throws -> Data {
         do {
             let body = try patch.map { try JSON.encoder.encode($0) }
-            let query = hello?.publicView.map { "?view=\($0)" } ?? ""
-            let path = try privateManager.map(UIPlacementHello.privatePath) ?? (UIPlacementHello.path + query)
+            let path: String
+            if let privateManager {
+                path = try UIPlacementHello.privatePath(privateManager)
+            } else {
+                var comps = URLComponents()
+                comps.path = UIPlacementHello.path
+                let items = UIPlacementHello.publicQuery(hello: hello, resolvedHost: .macos, isPatch: patch != nil)
+                    .sorted { $0.key < $1.key }
+                    .map { URLQueryItem(name: $0.key, value: $0.value) }
+                if !items.isEmpty { comps.queryItems = items }
+                guard let built = comps.string else { throw CocoaError(.coderInvalidValue) }
+                path = built
+            }
             return try await call(patch == nil ? .get : .patch, path, body: body)
         } catch let HubError.http(status, code, _) {
             throw UIPlacementReader.HTTPFailure(status: status, code: code)
