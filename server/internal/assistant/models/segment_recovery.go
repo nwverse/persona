@@ -79,7 +79,7 @@ func (c *Component) segmentInstead(ctx context.Context, t segmentTurn) (map[stri
 // segmentRuns reports whether launcher name can go on with t's segment: another launcher of the same engine, no runtime
 // adapter's (another process's transcript), and in the same private profile. leaves says only the profile is against it.
 func (c *Component) segmentRuns(ctx context.Context, t segmentTurn, name string) (ok, leaves bool) {
-	if name == "" || name == t.cur.Launcher || proto.IsExternalLauncher(name) || t.checkEngine == nil || c.LauncherRuntimeSource(ctx, t.exec, name) != "" {
+	if name == "" || name == t.cur.Launcher || proto.IsExternalLauncher(name) || t.checkEngine == nil || c.LauncherRuntimeSource(WithUnhidden(ctx, name), t.exec, name) != "" {
 		return false, false
 	}
 	if e, err := t.checkEngine(name); err != nil || e != t.engine {

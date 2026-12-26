@@ -424,8 +424,10 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	}
 	d, _ := c.host.Device(ctx, machine)
 	where := textfmt.FirstNonEmpty(d.Name, machine)
-	if from, known := c.host.Session(ctx, machine, sid); removed && r.refusal == nil && known && from.Launcher == name && !(c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid)) {
-		if t := c.sideTurn(ctx, machine, purpose, from, params); t.byDefault || len(fallbacks) == 0 {
+	follows := !picked
+	if from, known := c.host.Session(ctx, machine, sid); removed && known && from.Launcher == name && !(c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid)) {
+		t := c.sideTurn(ctx, machine, purpose, from, params)
+		if follows = follows || t.byDefault; t.byDefault || len(fallbacks) == 0 {
 			next, left, err := c.removedInstead(ctx, t, i18n.Args{"launcher": name, "machine": where})
 			if err != nil {
 				return "", err
@@ -475,7 +477,7 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 			kind = AssistantKind(proto.SessionEngineAgent(from)) // a deleted launcher left nothing else to tell it by
 		}
 	}
-	to, left := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, fallbacks, from.Launcher, !picked)
+	to, left := c.mainChatInsteadFrom(ctx, d, name, kind, launchers, fallbacks, from.Launcher, follows)
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

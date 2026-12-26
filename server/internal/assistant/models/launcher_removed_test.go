@@ -472,17 +472,24 @@ func TestDeletedDefaultGivesWayToItsSubstitute(t *testing.T) {
 // A follow-up that keeps its task's model comes on the launcher the conversation ran. It goes where the task's other
 // messages go all the same: to the default, before any substitute, also to one that is hidden from the pickers.
 func TestTaskFollowupAfterRemoval(t *testing.T) {
-	for _, substitutes := range [][]string{nil, {"gw-key"}} {
-		for task, want := range map[bool]string{true: "shell", false: strings.Join(substitutes, "")} {
-			tc := afterRemoval{profile: "key", def: "shell", substitutes: substitutes, task: task}
-			c := tc.sideFixture(t)
-			if err := c.PutSetting(t.Context(), LaunchersHiddenKey, []string{"shell"}); err != nil {
+	for _, tc := range []struct {
+		def         string
+		substitutes []string
+		want, other string // and one in a conversation that is no task's
+	}{
+		{def: "shell", want: "shell"},
+		{def: "shell", substitutes: []string{"gw-key"}, want: "shell", other: "gw-key"},
+		{def: "cx", substitutes: []string{"shell"}, want: "shell"}, // the default is of another agent
+	} {
+		for task, want := range map[bool]string{true: tc.want, false: tc.other} {
+			c := afterRemoval{profile: "key", def: tc.def, substitutes: tc.substitutes, task: task}.sideFixture(t)
+			if err := c.PutSetting(t.Context(), LaunchersHiddenKey, []string{tc.def}); err != nil {
 				t.Fatal(err)
 			}
 			p := map[string]any{"text": "continue", "launcher": "own", "model": "m-old", "effort": "max"}
 			err := c.FinishAndCheckSendModel(t.Context(), "server", "side", "assistant", p, true, false)
 			if want != "" && (err != nil || p["launcher"] != want) || want == "" && err == nil {
-				t.Errorf("task %v, substitutes %v: on %v (%v), want %q", task, substitutes, p["launcher"], err, want)
+				t.Errorf("task %v, default %s, substitutes %v: on %v (%v), want %q", task, tc.def, tc.substitutes, p["launcher"], err, want)
 			}
 		}
 	}
