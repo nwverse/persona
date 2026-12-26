@@ -682,6 +682,8 @@ func BenchmarkQueryLiveRecallCandidates60k(b *testing.B) {
 		}
 	}
 	in := RecallProjectionInputs{State: &store.State{Entries: entries}}
+	derived := buildRecallSnapshotDerived(in, recallSnapshotKey{state: in.State})
+	inv := buildRecallLiveIndexCtx(context.Background(), in.State, derived.entityNames, derived.excluded, 1, 0, 1)
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.NowDay = "2026-12-25"
 	req := memsrc.RecallRequest{
@@ -695,7 +697,7 @@ func BenchmarkQueryLiveRecallCandidates60k(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
-		items, stats := QueryLiveRecallCandidatesFromInputs(in, req, opts)
+		items, stats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, derived, req, opts)
 		if len(items) == 0 || stats == nil || stats.TotalDocs == 0 {
 			b.Fatalf("expected non-empty matches and corpus stats, got items=%d stats=%+v", len(items), stats)
 		}

@@ -236,9 +236,11 @@ type app struct {
 	exitQuarantineDir string
 	exitQuarantine    *entry.ExitQuarantineLoader
 	// recallIndex is the bounded value-free hot projection backing memory.recall.
-	// It is built exclusively on a single-flight background worker (started
-	// proactively on startup/Publish) and swapped atomically; nil before the first build.
+	// recallLiveIndex is the compact pointer-free inverted index over eligible live
+	// entries built alongside recallIndex in the single-flight background worker
+	// (never inside recallDerivedFor). Both are swapped atomically; nil before the first build.
 	recallIndex           atomic.Pointer[memsrc.RecallIndex]
+	recallLiveIndex       atomic.Pointer[recallLiveInvertedIndex]
 	recallIndexSnapSeq    uint64 // guarded by memCacheMu; monotonic snapshot seq of stored recallIndex
 	recallIndexDeltaGen   uint64 // guarded by memCacheMu; monotonic LiveDelta gen of stored recallIndex
 	recallIndexBuildGen   uint64 // guarded by memCacheMu; monotonic memCache.gen captured before build

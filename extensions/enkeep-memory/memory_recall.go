@@ -5,8 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"math"
-	"math/bits"
 	"os"
 	"path/filepath"
 	"sort"
@@ -197,7 +195,7 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 			if req.Trigger == memsrc.RecallTriggerToolError {
 				liveExtras = a.restoredLiveToolErrorCandidates(snap.State, liveIn, derived, allowLife, memsrc.DefaultRecallIndexOptions())
 			} else {
-				liveExtras, corpusStats = queryLiveRecallCandidatesWithDerived(ctx, liveIn, derived, req, memsrc.DefaultRecallIndexOptions())
+				liveExtras, corpusStats = queryLiveRecallCandidatesWithIndex(ctx, a.recallLiveIndex.Load(), liveIn, derived, req, memsrc.DefaultRecallIndexOptions())
 			}
 		} else {
 			return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
@@ -375,7 +373,7 @@ func (a *app) storeRecallDerived(d *recallSnapshotDerived, memGen uint64) {
 // hot index while still blocking any older in-flight rebuild from overwriting
 // a newer index. Immediate withdrawal is enforced independently by per-request
 // live validation in validateHotRecallItem.
-func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, snapSeq, deltaGen, buildGen uint64) {
+func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInvertedIndex, snapSeq, deltaGen, buildGen uint64) {
 	if a == nil || idx == nil {
 		return
 	}
@@ -407,6 +405,9 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, snapSeq, deltaGen, build
 		nextCat := idx.Catalog()
 		nextFP = memsrc.RecallCatalogFingerprint(&nextCat)
 		a.recallIndex.Store(idx)
+		if liveIdx != nil {
+			a.recallLiveIndex.Store(liveIdx)
+		}
 		a.recallIndexSnapSeq = snapSeq
 		a.recallIndexDeltaGen = deltaGen
 		a.recallIndexBuildGen = buildGen
@@ -544,22 +545,22 @@ func (a *app) recallProjectionInputs(st *store.State) (RecallProjectionInputs, u
 // buildRecallIndexFromSnapshot projects the current published state and
 // read-only sidecars through the six gates. It never mutates state or cold data.
 func (a *app) buildRecallIndexFromSnapshot() *memsrc.RecallIndex {
-	idx, _, _, _ := a.buildRecallIndexFromSnapshotWithVersion()
+	idx, _, _, _, _ := a.buildRecallIndexFromSnapshotWithVersion()
 	return idx
 }
 
-func (a *app) buildRecallIndexFromSnapshotWithVersion() (idx *memsrc.RecallIndex, snapSeq, deltaGen, memGen uint64) {
+func (a *app) buildRecallIndexFromSnapshotWithVersion() (idx *memsrc.RecallIndex, liveIdx *recallLiveInvertedIndex, snapSeq, deltaGen, memGen uint64) {
 	return a.buildRecallIndexFromSnapshotWithVersionCtx(nil)
 }
 
-func (a *app) buildRecallIndexFromSnapshotWithVersionCtx(ctx context.Context) (idx *memsrc.RecallIndex, snapSeq, deltaGen, memGen uint64) {
+func (a *app) buildRecallIndexFromSnapshotWithVersionCtx(ctx context.Context) (idx *memsrc.RecallIndex, liveIdx *recallLiveInvertedIndex, snapSeq, deltaGen, memGen uint64) {
 	if a == nil || a.c == nil || a.c.Live == nil || (ctx != nil && ctx.Err() != nil) {
-		return nil, 0, 0, 0
+		return nil, nil, 0, 0, 0
 	}
 	memGen = a.memCacheGeneration()
 	snap := a.c.Live.Snapshot()
 	if snap == nil || snap.State == nil {
-		return nil, 0, 0, memGen
+		return nil, nil, 0, 0, memGen
 	}
 	snapSeq = snap.Seq
 	deltaGen = a.liveDeltaGen()
@@ -574,9 +575,18 @@ func (a *app) buildRecallIndexFromSnapshotWithVersionCtx(ctx context.Context) (i
 		hookCtx(ctx)
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return nil, snapSeq, deltaGen, memGen
+		return nil, nil, snapSeq, deltaGen, memGen
 	}
-	return buildRecallIndexWithDerivedCtx(ctx, in, a.recallDerivedFor(in, stancesGen, memGen), opts), snapSeq, deltaGen, memGen
+	derived := a.recallDerivedFor(in, stancesGen, memGen)
+	idx = buildRecallIndexWithDerivedCtx(ctx, in, derived, opts)
+	if idx == nil || (ctx != nil && ctx.Err() != nil) {
+		return nil, nil, snapSeq, deltaGen, memGen
+	}
+	liveIdx = buildRecallLiveIndexCtx(ctx, in.State, derived.entityNames, derived.excluded, snapSeq, deltaGen, memGen)
+	if liveIdx == nil || (ctx != nil && ctx.Err() != nil) {
+		return nil, nil, snapSeq, deltaGen, memGen
+	}
+	return idx, liveIdx, snapSeq, deltaGen, memGen
 }
 
 func (a *app) currentRecallBuildVersion() (snapSeq, deltaGen, memGen uint64, ok bool) {
@@ -710,9 +720,9 @@ func (a *app) runRecallIndexBuilder(ctx context.Context, cancel context.CancelFu
 			a.recallBuildHasVer = true
 			a.recallBuildMu.Unlock()
 		}
-		if built, snapSeq, deltaGen, builtGen := a.buildRecallIndexFromSnapshotWithVersionCtx(ctx); built != nil {
+		if built, liveBuilt, snapSeq, deltaGen, builtGen := a.buildRecallIndexFromSnapshotWithVersionCtx(ctx); built != nil {
 			if ctx.Err() == nil && !a.isClosed() {
-				a.storeRecallIndex(built, snapSeq, deltaGen, builtGen)
+				a.storeRecallIndex(built, liveBuilt, snapSeq, deltaGen, builtGen)
 			}
 		} else if ctx.Err() == nil && !a.isClosed() && fallback != nil {
 			a.rebuildRecallIndexAfterPublishCtx(ctx, fallback)
@@ -789,9 +799,14 @@ func (a *app) rebuildRecallIndexAfterPublishCtx(ctx context.Context, st *store.S
 	if ctx != nil && ctx.Err() != nil {
 		return
 	}
-	idx := buildRecallIndexWithDerivedCtx(ctx, in, a.recallDerivedFor(in, stancesGen, memGen), opts)
-	if idx != nil && (ctx == nil || ctx.Err() == nil) && !a.isClosed() {
-		a.storeRecallIndex(idx, snapSeq, deltaGen, memGen)
+	derived := a.recallDerivedFor(in, stancesGen, memGen)
+	idx := buildRecallIndexWithDerivedCtx(ctx, in, derived, opts)
+	if idx == nil || (ctx != nil && ctx.Err() != nil) || a.isClosed() {
+		return
+	}
+	liveIdx := buildRecallLiveIndexCtx(ctx, in.State, derived.entityNames, derived.excluded, snapSeq, deltaGen, memGen)
+	if liveIdx != nil && (ctx == nil || ctx.Err() == nil) && !a.isClosed() {
+		a.storeRecallIndex(idx, liveIdx, snapSeq, deltaGen, memGen)
 	}
 }
 
@@ -2042,278 +2057,23 @@ func QueryLiveRecallCandidatesFromInputs(in RecallProjectionInputs, req memsrc.R
 	return QueryLiveRecallCandidatesFromInputsCtx(context.Background(), in, req, opts)
 }
 
-// QueryLiveRecallCandidatesFromInputsCtx scans already-resident live state
-// entries and in-memory curated sidecars in a single full pass using the shared
-// privacy classifier, request allowlist, and unified matchable-text extractor.
+// QueryLiveRecallCandidatesFromInputsCtx builds a compact live inverted index
+// for in and evaluates req through the single production inverted-index path.
 // Live lookup intentionally does not support ToolScopes; tool-scope matching
 // runs on the hot index only.
 func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjectionInputs, req memsrc.RecallRequest, opts memsrc.RecallIndexOptions) ([]memsrc.RecallItem, *memsrc.RecallCorpusStats) {
 	if in.State == nil && in.Overview == nil && in.Portrait == nil && in.Ledger == nil && len(in.Stances) == 0 {
 		return nil, nil
 	}
-	return queryLiveRecallCandidatesWithDerived(ctx, in, buildRecallSnapshotDerived(in, recallSnapshotKey{}), req, opts)
-}
-
-func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjectionInputs, derived *recallSnapshotDerived, req memsrc.RecallRequest, opts memsrc.RecallIndexOptions) ([]memsrc.RecallItem, *memsrc.RecallCorpusStats) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, nil
 	}
-
-	allowLife := memsrc.RecallRequestAllowsLife(req)
-	day := opts.NowDay
-	if day == "" {
-		day = time.Now().Format("2006-01-02")
-	}
-
-	var wantIDs map[string]bool
-	if req.Trigger == memsrc.RecallTriggerMissRetry && len(req.ItemIDs) > 0 {
-		wantIDs = make(map[string]bool, len(req.ItemIDs))
-		for _, id := range req.ItemIDs {
-			if id = strings.TrimSpace(id); id != "" {
-				wantIDs[id] = true
-			}
-		}
-	}
-
-	qTerms := memsrc.TokenizeRecallQueryTerms(req.Query)
-	if len(qTerms) > 64 {
-		qTerms = qTerms[:64]
-	}
-	ents, projs := memsrc.NormalizeRecallRequestAnchors(req.Entities, req.Projects)
-	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 && len(wantIDs) == 0 {
+	derived := buildRecallSnapshotDerived(in, recallSnapshotKey{})
+	inv := buildRecallLiveIndexCtx(ctx, in.State, derived.entityNames, derived.excluded, 0, 0, 0)
+	if inv == nil && ctx != nil && ctx.Err() != nil {
 		return nil, nil
 	}
-
-	// Fast path: explicit miss_retry ID/lineage lookup with no search terms.
-	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 {
-		return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), nil
-	}
-
-	matcher := memsrc.NewRecallTokenMatcher(qTerms, ents, projs)
-	var df [64]int
-	var entDF, projDF [16]int
-	totalDocs := 0
-
-	maxPossibleDocs := len(derived.sidecars)
-	if in.State != nil {
-		maxPossibleDocs += len(in.State.Entries)
-	}
-	cutoffDF := int(math.Ceil(memsrc.RecallTermDFCutoffRatio * float64(maxPossibleDocs)))
-	var liveTermMask uint64
-	if len(qTerms) == 64 {
-		liveTermMask = ^uint64(0)
-	} else {
-		liveTermMask = (uint64(1) << uint(len(qTerms))) - 1
-	}
-
-	// ---- Single full pass: count DF and record candidates with hit masks ----
-	cands := make([]liveScanCand, 0, 128)
-	var sidecarCands []liveScanCand
-	var aBuf, bBuf [16]string
-	recordMasks := func(aMask, bMask uint64, eMask, pMask uint16) bool {
-		hitMask := aMask | bMask
-		for m := hitMask; m != 0; m &= m - 1 {
-			i := bits.TrailingZeros64(m)
-			df[i]++
-			if totalDocs >= 500 && df[i] >= cutoffDF {
-				liveTermMask &^= uint64(1) << uint(i)
-			}
-		}
-		for m := eMask; m != 0; m &= m - 1 {
-			entDF[bits.TrailingZeros16(m)]++
-		}
-		for m := pMask; m != 0; m &= m - 1 {
-			projDF[bits.TrailingZeros16(m)]++
-		}
-		return (hitMask&liveTermMask) != 0 || eMask != 0 || pMask != 0
-	}
-
-	if in.State != nil {
-		scanned := 0
-		for _, e := range in.State.Entries {
-			scanned++
-			if scanned&1023 == 0 && ctx != nil && ctx.Err() != nil {
-				return nil, nil
-			}
-			if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) || req.ExitQuarantine.Has(e.ID) {
-				continue
-			}
-			totalDocs++
-			mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], e, nil, nil, derived.entityNames)
-			aMask, bMask, eMask, pMask := matcher.Match(mt)
-			if recordMasks(aMask, bMask, eMask, pMask) {
-				cands = append(cands, liveScanCand{e: e, anchorMask: aMask, bodyMask: bMask, entMask: eMask, projMask: pMask})
-			}
-		}
-	}
-	for i := range derived.sidecars {
-		cls := derived.sidecarCls[i]
-		if cls == memsrc.RecallPrivacyBlock || (cls == memsrc.RecallPrivacyOwnerPrivate && !allowLife) || req.ExitQuarantine.Has(derived.sidecars[i].ID) {
-			continue
-		}
-		totalDocs++
-		mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], nil, &derived.sidecars[i], nil, nil)
-		aMask, bMask, eMask, pMask := matcher.Match(mt)
-		if recordMasks(aMask, bMask, eMask, pMask) {
-			sidecarCands = append(sidecarCands, liveScanCand{sidecarIdx: i, anchorMask: aMask, bodyMask: bMask, entMask: eMask, projMask: pMask})
-		}
-	}
-
-	stats := &memsrc.RecallCorpusStats{TotalDocs: totalDocs}
-	var allWeights [64]int
-	var activeMask uint64
-	if len(qTerms) > 0 {
-		stats.TermDF = make([]int, len(qTerms))
-		for i := range qTerms {
-			stats.TermDF[i] = df[i]
-			allWeights[i] = memsrc.RecallTermIDFWeight(df[i], totalDocs)
-		}
-		if totalDocs >= 500 {
-			memsrc.SuppressRecallBigramValleys(qTerms, stats.TermDF, allWeights[:len(qTerms)])
-		}
-		for i := range qTerms {
-			if allWeights[i] > 0 {
-				activeMask |= uint64(1) << uint(i)
-			}
-		}
-	}
-	var entWeights, projWeights [16]int
-	var entSpecific, projSpecific [16]bool
-	if len(ents) > 0 {
-		stats.EntityDF = make(map[string]int, len(ents))
-		for i, ent := range ents {
-			stats.EntityDF[ent] = entDF[i]
-			entWeights[i], entSpecific[i] = memsrc.RecallStructuredTermWeight(entDF[i], totalDocs, true)
-		}
-	}
-	if len(projs) > 0 {
-		stats.ProjectDF = make(map[string]int, len(projs))
-		for i, pr := range projs {
-			stats.ProjectDF[pr] = projDF[i]
-			projWeights[i], projSpecific[i] = memsrc.RecallStructuredTermWeight(projDF[i], totalDocs, false)
-		}
-	}
-	if activeMask == 0 && len(ents) == 0 && len(projs) == 0 {
-		if len(wantIDs) > 0 {
-			return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), stats
-		}
-		return nil, stats
-	}
-	weightsSlice := allWeights[:len(qTerms)]
-	queryBudget := memsrc.RecallQueryIDFBudget(qTerms, weightsSlice, stats.TermDF)
-	minFloor := memsrc.RecallMinRelevanceFloor(totalDocs, queryBudget)
-	effSlots := memsrc.RecallQueryEffectiveTermCount(qTerms)
-
-	scoreCand := func(c liveScanCand) (int, bool) {
-		aMask := c.anchorMask & activeMask
-		bMask := c.bodyMask & activeMask &^ aMask
-		if aMask == 0 && bMask == 0 && c.entMask == 0 && c.projMask == 0 {
-			return 0, false
-		}
-		contentScore, specHits := 0, 0
-		for m := c.entMask; m != 0; m &= m - 1 {
-			i := bits.TrailingZeros16(m)
-			contentScore += entWeights[i]
-			if entSpecific[i] {
-				specHits++
-			}
-		}
-		for m := c.projMask; m != 0; m &= m - 1 {
-			i := bits.TrailingZeros16(m)
-			contentScore += projWeights[i]
-			if projSpecific[i] {
-				specHits++
-			}
-		}
-		termScore, distinctHits := memsrc.ScoreRecallTermMasks(qTerms, weightsSlice, bMask, aMask)
-		contentScore += termScore
-		if (specHits == 0 && effSlots >= 4 && distinctHits < 2) || contentScore < minFloor {
-			return 0, false
-		}
-		return contentScore, true
-	}
-
-	// ---- Pass 2: score recorded candidates only (zero string re-scanning) ----
-	const maxLiveCandidates = 32
-	var top [maxLiveCandidates]liveRecallHit
-	topN, minIdx, minScore := 0, 0, 0
-	recomputeMin := func() {
-		minIdx, minScore = 0, top[0].score
-		for i := 1; i < topN; i++ {
-			if top[i].score < minScore || (top[i].score == minScore && top[i].e.ID > top[minIdx].e.ID) {
-				minIdx, minScore = i, top[i].score
-			}
-		}
-	}
-	for _, c := range cands {
-		score, ok := scoreCand(c)
-		if !ok {
-			continue
-		}
-		if c.e.Status == entry.Stable {
-			score += 10
-		}
-		if c.e.Pinned || c.e.User != nil {
-			score += 10
-		}
-		if topN < maxLiveCandidates {
-			top[topN] = liveRecallHit{e: c.e, score: score}
-			topN++
-			if topN == maxLiveCandidates {
-				recomputeMin()
-			}
-		} else if score > minScore || (score == minScore && c.e.ID < top[minIdx].e.ID) {
-			top[minIdx] = liveRecallHit{e: c.e, score: score}
-			recomputeMin()
-		}
-	}
-
-	if ctx != nil && ctx.Err() != nil {
-		return nil, nil
-	}
-
-	winSlice := top[:topN]
-	sort.Slice(winSlice, func(i, j int) bool {
-		if winSlice[i].score != winSlice[j].score {
-			return winSlice[i].score > winSlice[j].score
-		}
-		return winSlice[i].e.ID < winSlice[j].e.ID
-	})
-
-	out := make([]memsrc.RecallItem, 0, topN+len(sidecarCands))
-	seen := make(map[string]bool, topN+len(wantIDs))
-	if in.State != nil && topN > 0 {
-		for _, h := range winSlice {
-			src := recallSourceFromEntryWithLookup(in.State, h.e, derived.entityNames, derived.excluded)
-			if entryTombstoned(in.State, h.e, derived.excluded, in.Tombstones) {
-				src.Tombstoned = true
-			}
-			if it, _, ok := memsrc.ProjectRecallSource(src, opts, day); ok {
-				out = append(out, it)
-				seen[it.ID] = true
-			}
-		}
-	}
-
-	for _, c := range sidecarCands {
-		if _, ok := scoreCand(c); !ok {
-			continue
-		}
-		if it, _, ok := memsrc.ProjectRecallSource(derived.sidecars[c.sidecarIdx], opts, day); ok && !seen[it.ID] {
-			out = append(out, it)
-			seen[it.ID] = true
-		}
-	}
-
-	if len(wantIDs) > 0 {
-		for _, it := range projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day) {
-			if !seen[it.ID] {
-				out = append(out, it)
-				seen[it.ID] = true
-			}
-		}
-	}
-	return out, stats
+	return queryLiveRecallCandidatesWithIndex(ctx, inv, in, derived, req, opts)
 }
 
 func projectExplicitLiveIDs(in RecallProjectionInputs, wantIDs map[string]bool, derived *recallSnapshotDerived, allowLife bool, opts memsrc.RecallIndexOptions, day string) []memsrc.RecallItem {

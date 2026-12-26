@@ -561,18 +561,25 @@ func TestMemoryRecallAsyncWarmup_CloseCancelsInFlightBuildAndRejectsNew(t *testi
 	})
 
 	t.Run("batch_ctx_cancellation_aborts_mid_loop", func(t *testing.T) {
-		entries := make(map[string]*entry.Entry, 1024)
-		sources := make([]memsrc.RecallSource, 0, 1024)
-		for i := 0; i < 1024; i++ {
+		const n = 1536 // 6 batches of 256 per loop
+		entries := make(map[string]*entry.Entry, n)
+		excludedEntries := make(map[string]*entry.Entry, n)
+		sources := make([]memsrc.RecallSource, 0, n)
+		for i := 0; i < n; i++ {
 			id := fmt.Sprintf("wf-cancel-%04d", i)
-			entries[id] = &entry.Entry{
+			e := &entry.Entry{
 				ID: id, Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work,
 				TaskType: "incident_debug", TaskHint: "cancel check", WorkflowKind: "action_flow",
+				Text:       synthCJKWord(rune(0x4e00+(i%40)*7), 6) + " routine cancel check workflow v2",
 				Steps:      []string{"step one", "step two"},
 				ActiveDays: []string{"2026-12-10", "2026-12-24"}, Sessions: 2, Count: 2,
 				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
 				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
 			}
+			entries[id] = e
+			ex := e.Clone()
+			ex.Deleted = true
+			excludedEntries[id] = ex
 			sources = append(sources, memsrc.RecallSource{
 				ID: id, Facet: string(entry.Workflow), TaskType: "incident_debug",
 				Text: "cancel check workflow", Steps: []string{"step one", "step two"},
@@ -580,16 +587,83 @@ func TestMemoryRecallAsyncWarmup_CloseCancelsInFlightBuildAndRejectsNew(t *testi
 				ActiveDays: []string{"2026-12-10", "2026-12-24"}, LastDay: "2026-12-24",
 			})
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
 
-		in := RecallProjectionInputs{State: &store.State{Entries: entries}}
-		derived := buildRecallSnapshotDerived(in, recallSnapshotKey{})
-		if idx := buildRecallIndexWithDerivedCtx(ctx, in, derived, memsrc.DefaultRecallIndexOptions()); idx != nil {
-			t.Fatal("expected nil RecallIndex when buildRecallIndexWithDerivedCtx receives canceled ctx")
+		// 1. memsrc.BuildRecallIndexCtx must cancel mid-loop (entry check passes,
+		// then in-loop batch check #4 triggers cancellation). Removing the in-loop
+		// check leaves only entry+post (2 calls < 4), which would return non-nil.
+		srcCtx := newCountdownCancelCtx(4)
+		if idx := memsrc.BuildRecallIndexCtx(srcCtx, sources, memsrc.DefaultRecallIndexOptions()); idx != nil {
+			t.Fatal("expected nil RecallIndex when memsrc.BuildRecallIndexCtx cancels mid-loop")
 		}
-		if idx := memsrc.BuildRecallIndexCtx(ctx, sources, memsrc.DefaultRecallIndexOptions()); idx != nil {
-			t.Fatal("expected nil RecallIndex when memsrc.BuildRecallIndexCtx receives canceled ctx")
+		if got := srcCtx.calls.Load(); got != 4 {
+			t.Fatalf("memsrc.BuildRecallIndexCtx ctx.Err calls=%d, want 4 (mid-loop abort)", got)
+		}
+
+		// 2. buildRecallIndexWithDerivedCtx must cancel mid-loop while scanning
+		// in.State.Entries (all entries deleted -> BuildRecallIndexCtx receives 0
+		// sources and makes only 2 checks, so without the Entries loop check total
+		// calls would be 4 < 5 and return non-nil).
+		inEmpty := RecallProjectionInputs{State: &store.State{Entries: excludedEntries}}
+		derivedEmpty := buildRecallSnapshotDerived(inEmpty, recallSnapshotKey{})
+		// Give excluded contact so entries are skipped inside Entries loop (0 sources built).
+		inSkip := RecallProjectionInputs{State: &store.State{
+			Entries: entries,
+			Contacts: map[string]*entry.Contact{
+				"person:all": {Person: "person:all", Name: "Muted", PortraitTier: "excluded"},
+			},
+		}}
+		for _, e := range inSkip.State.Entries {
+			e.Person = "person:all"
+		}
+		derivedSkip := buildRecallSnapshotDerived(inSkip, recallSnapshotKey{})
+		entryCtx := newCountdownCancelCtx(5)
+		if idx := buildRecallIndexWithDerivedCtx(entryCtx, inSkip, derivedSkip, memsrc.DefaultRecallIndexOptions()); idx != nil {
+			t.Fatal("expected nil RecallIndex when buildRecallIndexWithDerivedCtx cancels mid Entries loop")
+		}
+		if got := entryCtx.calls.Load(); got != 5 {
+			t.Fatalf("buildRecallIndexWithDerivedCtx ctx.Err calls=%d, want 5 (mid-loop abort)", got)
+		}
+		// Reset person field for live-index tests below.
+		for _, e := range entries {
+			e.Person = ""
+		}
+
+		// 3. buildRecallLiveIndexCtx collection loop mid-loop cancellation (all
+		// entries deleted -> if collection loop check were removed, only entry+post=2
+		// calls would run, returning non-nil).
+		liveCollectCtx := newCountdownCancelCtx(4)
+		if inv := buildRecallLiveIndexCtx(liveCollectCtx, inEmpty.State, derivedEmpty.entityNames, derivedEmpty.excluded, 1, 0, 1); inv != nil {
+			t.Fatal("expected nil inverted index when buildRecallLiveIndexCtx cancels mid collection loop")
+		}
+		if got := liveCollectCtx.calls.Load(); got != 4 {
+			t.Fatalf("buildRecallLiveIndexCtx collection loop ctx.Err calls=%d, want 4", got)
+		}
+
+		// 4. buildRecallLiveIndexCtx full pipeline mid-loop cancellation: measure
+		// exact batch check count across collection + 3 posting tables (Pass 0 &
+		// Pass 1) + frequent word table (3 passes) = 10 loops * 6 batches = >= 60
+		// loop checks, then verify canceling at early, middle, and late (total-2)
+		// points all abort promptly and return nil.
+		inFull := RecallProjectionInputs{State: &store.State{Entries: entries}}
+		derivedFull := buildRecallSnapshotDerived(inFull, recallSnapshotKey{})
+		probeCtx := newCountdownCancelCtx(0) // never cancels; counts calls
+		fullInv := buildRecallLiveIndexCtx(probeCtx, inFull.State, derivedFull.entityNames, derivedFull.excluded, 1, 0, 1)
+		if fullInv == nil || fullInv.totalDocs != n {
+			t.Fatalf("expected complete live index on non-canceled ctx, got %+v", fullInv)
+		}
+		totalCalls := probeCtx.calls.Load()
+		// 10 loops * 6 batches (1536/256) + entry/boundary checks >= 68.
+		if totalCalls < 68 {
+			t.Fatalf("expected >= 68 batch ctx.Err checks across buildRecallLiveIndexCtx loops, got %d", totalCalls)
+		}
+		for _, cancelAt := range []int32{4, totalCalls / 3, (2 * totalCalls) / 3, totalCalls - 2} {
+			c := newCountdownCancelCtx(cancelAt)
+			if inv := buildRecallLiveIndexCtx(c, inFull.State, derivedFull.entityNames, derivedFull.excluded, 1, 0, 1); inv != nil {
+				t.Fatalf("expected nil live index when canceling at call %d/%d", cancelAt, totalCalls)
+			}
+			if got := c.calls.Load(); got != cancelAt {
+				t.Fatalf("cancelAt=%d: ctx.Err calls=%d, want %d", cancelAt, got, cancelAt)
+			}
 		}
 	})
 }
@@ -1001,4 +1075,28 @@ func TestMemoryRecallAsyncWarmup_InitProactivelyBuildsRecallIndex(t *testing.T) 
 	if got := notified.Load(); got != 1 {
 		t.Fatalf("expected startup build to emit 1 memory.changed(recall_index_ready) after memoryNotify.enable, got %d", got)
 	}
+}
+
+// countdownCancelCtx is a deterministic test context that remains live on entry
+// and cancels on the Nth Err() check (or never cancels when cancelAt <= 0),
+// proving that in-loop batch cancellation checks actually execute and abort.
+type countdownCancelCtx struct {
+	context.Context
+	cancelAt int32
+	calls    atomic.Int32
+}
+
+func newCountdownCancelCtx(cancelAt int32) *countdownCancelCtx {
+	return &countdownCancelCtx{
+		Context:  context.Background(),
+		cancelAt: cancelAt,
+	}
+}
+
+func (c *countdownCancelCtx) Err() error {
+	n := c.calls.Add(1)
+	if c.cancelAt > 0 && n >= c.cancelAt {
+		return context.Canceled
+	}
+	return nil
 }
