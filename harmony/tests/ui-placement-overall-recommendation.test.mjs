@@ -18,7 +18,6 @@ const {
   defaultSelectedPlanKeys,
   formatPlanValue,
   groupPlanChangesByRegion,
-  isOverallRecommendationDismissed,
   overallRecommendationDismissKey,
 } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
 const {
@@ -130,14 +129,29 @@ test('server plan default selection checks new and update across changes and tim
   assert.equal(formatPlanValue({ indent: { heading_units: 1, row_units: 2, anchor: 'dot' } }, 'indent'), '1:2:dot');
 });
 
-test('dismissal keys bind the owner scope, form factor and exact plan digest', () => {
-  const key = overallRecommendationDismissKey('hub-a/manager', 'compact', 'plan-digest-1');
-  assert.equal(key, JSON.stringify(['hub-a/manager', 'compact', 'plan-digest-1']));
-  assert.notEqual(key, overallRecommendationDismissKey('hub-b/manager', 'compact', 'plan-digest-1'));
-  assert.notEqual(key, overallRecommendationDismissKey('hub-a/manager', 'regular', 'plan-digest-1'));
-  assert.notEqual(key, overallRecommendationDismissKey('hub-a/manager', 'compact', 'plan-digest-2'));
-  assert.equal(isOverallRecommendationDismissed([key], key), true);
-  assert.equal(isOverallRecommendationDismissed([key], overallRecommendationDismissKey('hub-a/manager', 'compact', 'plan-digest-2')), false);
+test('dismissal keys bind owner scope, form factor and recommendation digest so editing another layout keeps dismissal', () => {
+  const recDigest = 'rec-digest-1';
+  const key = overallRecommendationDismissKey('hub-a/manager', 'compact', recDigest);
+  assert.equal(key, JSON.stringify(['hub-a/manager', 'compact', recDigest]));
+  assert.notEqual(key, overallRecommendationDismissKey('hub-b/manager', 'compact', recDigest));
+  assert.notEqual(key, overallRecommendationDismissKey('hub-a/manager', 'regular', recDigest));
+  assert.notEqual(key, overallRecommendationDismissKey('hub-a/manager', 'compact', 'rec-digest-2'));
+
+  // Simulating an unrelated layout edit: layout revision and server plan_digest both change,
+  // while read.recommendation.digest stays identical -> recommendation remains dismissed.
+  const dismissed = [key];
+  const beforeEditRead = { layout: { revision: 'rev-1' }, recommendation: { digest: recDigest } };
+  const afterEditRead = { layout: { revision: 'rev-2' }, recommendation: { digest: recDigest } };
+  const beforePlan = recommendationPlan({ revision: 'rev-1', plan_digest: 'plan-digest-rev-1' });
+  const afterPlan = recommendationPlan({ revision: 'rev-2', plan_digest: 'plan-digest-rev-2' });
+  assert.notEqual(beforePlan.plan_digest, afterPlan.plan_digest);
+  const keyBefore = overallRecommendationDismissKey('hub-a/manager', 'compact', beforeEditRead.recommendation.digest);
+  const keyAfter = overallRecommendationDismissKey('hub-a/manager', 'compact', afterEditRead.recommendation.digest);
+  assert.equal(dismissed.includes(keyBefore), true);
+  assert.equal(dismissed.includes(keyAfter), true, 'editing another layout must not resurrect a dismissed recommendation');
+  // A genuinely new recommendation digest surfaces again.
+  const keyNewRec = overallRecommendationDismissKey('hub-a/manager', 'compact', 'rec-digest-2');
+  assert.equal(dismissed.includes(keyNewRec), false);
 });
 
 test('applyRecommendationAdoption sends one batch-exclusive apply_plan with opaque keys and rereads protected_undo', async () => {
@@ -232,15 +246,18 @@ test('local planning algorithms are removed from UIPlacementProjection.ts and se
   assert.equal(projection.includes('planPresetApply'), false, 'local preset planning algorithm must be deleted');
   assert.equal(projection.includes('planOverallLayoutAdoption'), false, 'local overall recommendation planning algorithm must be deleted');
   assert.equal(projection.includes('buildOverallAdoptionPatch'), false, 'local overall adoption patch builder must be deleted');
+  assert.equal(projection.includes('isOverallRecommendationDismissed'), false, 'unused dismissal helper must be deleted');
 
   const component = readFileSync(new URL('../entry/src/main/ets/components/ConversationLayoutSettings.ets', import.meta.url), 'utf8');
   assert.match(component, /read\.planSupported !== true/);
   assert.match(component, /fetchUIPlacementPlan/);
   assert.match(component, /applyServerPlanPatch/);
   assert.match(component, /defaultSelectedPlanKeys/);
-  assert.match(component, /overallRecommendationDismissKey/);
+  assert.match(component, /overallRecommendationDismissKey\(this\.overallScopeKey\(\), this\.formFactor, read\.recommendation\.digest\)/);
+  assert.equal(component.includes('plan.plan_digest)\n'), false);
   assert.match(component, /overallTimelineGroup/);
   assert.match(component, /timeline_changes/);
+  assert.equal(component.includes('classId.replace('), false, 'raw English classId must never be shown directly');
 
   assert.equal(layoutSectionTitleKey('header'), 'conversation_layout_header');
   assert.equal(layoutSectionTitleKey('messages'), 'conversation_layout_messages');

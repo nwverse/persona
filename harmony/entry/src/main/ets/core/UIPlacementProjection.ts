@@ -396,6 +396,23 @@ export function planAllKeys(plan: UIPlacementPlan): string[] {
   return keys;
 }
 
+/** Return opaque keys eligible for one-click preset application: excludes `dormant` items. */
+export function presetApplicableKeys(plan: UIPlacementPlan): string[] {
+  const keys: string[] = [];
+  for (const change of plan.changes) {
+    if (change.state !== 'dormant') keys.push(change.key);
+  }
+  for (const timelineChange of plan.timeline_changes ?? []) {
+    if (timelineChange.state !== 'dormant') keys.push(timelineChange.key);
+  }
+  return keys;
+}
+
+/** Number of changes a preset will actually submit (excluding `dormant` items). */
+export function presetChangeCount(plan: UIPlacementPlan): number {
+  return presetApplicableKeys(plan).length;
+}
+
 /** Total number of selectable changes in a server plan (`changes` + `timeline_changes`). */
 export function planTotalChangeCount(plan: UIPlacementPlan): number {
   return plan.changes.length + (plan.timeline_changes?.length ?? 0);
@@ -443,13 +460,14 @@ export function planOverrideCount(plan: UIPlacementPlan): number {
   return count;
 }
 
-export function planGlobalChangeCount(plan: UIPlacementPlan): number {
+/** Number of global-scope changes a preset will actually submit (excluding `dormant` items). */
+export function presetGlobalChangeCount(plan: UIPlacementPlan): number {
   let count = 0;
   for (const change of plan.changes) {
-    if (change.write_scope === 'global') count++;
+    if (change.write_scope === 'global' && change.state !== 'dormant') count++;
   }
   for (const timelineChange of plan.timeline_changes ?? []) {
-    if (timelineChange.write_scope === 'global') count++;
+    if (timelineChange.write_scope === 'global' && timelineChange.state !== 'dormant') count++;
   }
   return count;
 }
@@ -512,12 +530,8 @@ export function applyServerPlanPatch(
   return { owner: read.layout.owner, revision: plan.revision, operations: [op] };
 }
 
-/** Owner + form-factor + digest key used to dismiss a recommendation notice until a new digest arrives. */
+/** Owner + form-factor + recommendation digest key used to dismiss a recommendation notice until a new recommendation arrives. */
 export function overallRecommendationDismissKey(scopeKey: string, formFactor: UIPlacementFormFactor,
   recommendationDigest: string): string {
   return JSON.stringify([scopeKey, formFactor, recommendationDigest]);
-}
-
-export function isOverallRecommendationDismissed(dismissedKeys: readonly string[], key: string): boolean {
-  return dismissedKeys.includes(key);
 }

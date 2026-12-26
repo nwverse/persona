@@ -91,7 +91,7 @@ import type { ComposerModelChoice, ConversationHeaderAction, ConversationPlaceme
 import { savedPromptPlacementPatch, savedPromptPlacementReset } from '../core/SavedPromptPlacements';
 import type { UIPlacementChoice, UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import { UIPlacementReads } from '../core/UIPlacementReads';
-import type { UIPlacementEditorStatus, UIPlacementOverallOutcome, UIPlacementPresetOutcome, UIPlacementUndoOutcome } from '../core/UIPlacementReads';
+import type { UIPlacementEditorStatus, UIPlacementOverallOutcome, UIPlacementUndoOutcome } from '../core/UIPlacementReads';
 import { publicPlacementAccess, UI_PLACEMENTS_FEATURE } from '../core/UIPlacementsLegacyCompat';
 import { isSidebarThreeColumnActive, secondaryPlacementPatch, secondaryPlacementReset, sidebarConversationsVariantPatch } from '../core/SecondaryPlacements';
 import type { SecondaryPlacementGroup, SecondaryPlacementSection, SidebarConversationVariantChoice } from '../core/SecondaryPlacements';
@@ -1866,11 +1866,6 @@ export class ClientModel {
     selectedKeys: readonly string[]): Promise<UIPlacementOverallOutcome> {
     if (!this.connected || this.viewerRole !== 'full') return 'unavailable';
     return this.placementReads.applyRecommendationAdoption(plan, selectedKeys);
-  }
-
-  async applyUIPlacementPresetPlan(plan: UIPlacementPlan | undefined): Promise<UIPlacementPresetOutcome> {
-    if (!this.connected || this.viewerRole !== 'full') return 'unavailable';
-    return this.placementReads.applyPresetPlan(plan);
   }
 
   async undoPublicProtectedPlacement(): Promise<UIPlacementUndoOutcome> {

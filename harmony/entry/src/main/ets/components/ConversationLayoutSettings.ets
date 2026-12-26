@@ -18,10 +18,11 @@ import {
   overallRecommendationDismissKey,
   placementEditorWritable,
   placementMovePatch,
-  planAllKeys,
-  planGlobalChangeCount,
   planOverrideCount,
   planTotalChangeCount,
+  presetApplicableKeys,
+  presetChangeCount,
+  presetGlobalChangeCount,
   protectedUndoPatch,
 } from '../core/UIPlacementProjection';
 import type {
@@ -242,9 +243,10 @@ export struct ConversationLayoutSettings {
   }
 
   @Computed get showOverallRecommendation(): boolean {
+    const read = this.model.publicPlacementRead;
     const plan = this.overallRecommendationPlan;
-    if (!this.overallWritable() || !plan || planTotalChangeCount(plan) === 0) return false;
-    const key = overallRecommendationDismissKey(this.overallScopeKey(), this.formFactor, plan.plan_digest);
+    if (!this.overallWritable() || !read?.recommendation.digest || !plan || planTotalChangeCount(plan) === 0) return false;
+    const key = overallRecommendationDismissKey(this.overallScopeKey(), this.formFactor, read.recommendation.digest);
     return !this.dismissedRecommendationKeys.includes(key);
   }
 
@@ -281,10 +283,10 @@ export struct ConversationLayoutSettings {
   }
 
   private onDismiss(): void {
-    const plan = this.overallRecommendationPlan;
-    if (!plan) return;
+    const digest = this.model.publicPlacementRead?.recommendation.digest;
+    if (!digest) return;
     overallRecommendationPreference.dismiss(
-      overallRecommendationDismissKey(this.overallScopeKey(), this.formFactor, plan.plan_digest));
+      overallRecommendationDismissKey(this.overallScopeKey(), this.formFactor, digest));
     this.dismissedRecommendationKeys = overallRecommendationPreference.snapshot();
     this.overallOpen = false;
   }
@@ -366,7 +368,8 @@ export struct ConversationLayoutSettings {
       case 'extension_info': return tr('bg_cat_extension');
       case 'task_done_notice': return tr('bg_cat_notice');
       case 'auto_rollover': return tr('bg_cat_auto_section');
-      default: return classId.replace(/_/g, ' ');
+      // Temporary localized fallback until #42278 merges; reuse timelineClassLabelKey from TimelineEdits once #42278 lands.
+      default: return tr('background_activity');
     }
   }
 
@@ -678,7 +681,7 @@ export struct ConversationLayoutSettings {
     if (!read || !this.canEditStyle() || key !== this.editorKey() || plan !== this.compactFocus || undo !== this.undoFocus) return;
     const patch = undo
       ? protectedUndoPatch(read)
-      : (plan ? applyServerPlanPatch(read, plan, planAllKeys(plan)) : undefined);
+      : (plan ? applyServerPlanPatch(read, plan, presetApplicableKeys(plan)) : undefined);
     if (patch) void this.model.movePlacement(patch);
   }
 
@@ -689,12 +692,12 @@ export struct ConversationLayoutSettings {
       } else if (plan) {
         Text(tr(isSingularCount(planOverrideCount(plan))
           ? 'conversation_layout_compact_preview_one' : 'conversation_layout_compact_preview')
-          .replace('{count}', String(planTotalChangeCount(plan)))
+          .replace('{count}', String(presetChangeCount(plan)))
           .replace('{custom}', String(planOverrideCount(plan))))
           .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.secondary).width('100%')
-        if (planGlobalChangeCount(plan) > 0) this.detail('conversation_layout_compact_global')
+        if (presetGlobalChangeCount(plan) > 0) this.detail('conversation_layout_compact_global')
       }
       PhoneSettingsRow({ label: tr(undo ? 'conversation_layout_compact_undo' : 'conversation_layout_compact_apply'),
         symbol: undo ? Symbols.refresh : Symbols.appearance, tint: Colors.link, last: true,
@@ -991,7 +994,7 @@ export struct ConversationLayoutSettings {
             .onClick(() => { if (this.active) void this.model.retryPublicPlacements(); })
             .id('settings.conversation-layout.retry')
         }
-        if (this.canEditStyle() && (this.undoFocus || (this.compactFocus !== undefined && planTotalChangeCount(this.compactFocus) > 0))) {
+        if (this.canEditStyle() && (this.undoFocus || (this.compactFocus !== undefined && presetChangeCount(this.compactFocus) > 0))) {
           this.focusSection(this.compactFocus, this.undoFocus, this.editorKey())
         }
         this.publicSection('composer', 'conversation_layout_composer')

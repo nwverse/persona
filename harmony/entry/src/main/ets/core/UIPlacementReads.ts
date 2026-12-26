@@ -1,11 +1,11 @@
 import { decodePlacementLayout, decodePlacementPlan, decodePlacementProtectedUndo, decodePlacementRead, placementOwner,
   publicPlacementAccess, samePlacementOwner } from './UIPlacementsLegacyCompat';
 import type { UIPlacementAccess, UIPlacementRead } from './UIPlacementsLegacyCompat';
-import { applyServerPlanPatch, COMPACT_FOCUS_PRESET_ID, harmonyPlacementScope, planAllKeys, planTotalChangeCount,
+import { applyServerPlanPatch, harmonyPlacementScope, planTotalChangeCount,
   protectedUndoPatch } from './UIPlacementProjection';
 import type { UIPlacementFormFactor } from './UIPlacementProjection';
 import type { UIPlacementConfirmation, UIPlacementLayout, UIPlacementOp, UIPlacementPatch, UIPlacementPlan, UIPlacementPlanSource,
-  UIPlacementPresetID, UIPlacementRecommendation } from '../models/UIPlacementsWire';
+  UIPlacementRecommendation } from '../models/UIPlacementsWire';
 
 type FetchPlacement = (view: string, resolvedHost?: string) => Promise<Record<string, Object> | undefined>;
 type PatchPlacement = (patch: UIPlacementPatch, view: string) => Promise<Record<string, Object> | undefined>;
@@ -15,7 +15,6 @@ type PlacementWriteOutcome = 'ready' | 'conflict' | 'failed';
 // legacy/offline Hubs and 503/404/405/501 replies. Both stay fail-closed without replaying the batch.
 type PlacementSubmitOutcome = PlacementWriteOutcome | 'blocked' | 'unavailable';
 export type UIPlacementEditorStatus = PlacementWriteOutcome | 'legacy' | 'offline' | 'loading' | 'unavailable' | 'saving';
-export type UIPlacementPresetOutcome = 'applied' | 'noop' | 'conflict' | 'unavailable' | 'failed';
 export type UIPlacementOverallOutcome = 'applied' | 'noop' | 'invalid' | 'conflict' | 'unavailable' | 'failed';
 export type UIPlacementUndoOutcome = 'undone' | 'noop' | 'conflict' | 'unavailable' | 'failed';
 
@@ -151,32 +150,6 @@ export class UIPlacementReads {
     } catch {
       return undefined;
     }
-  }
-
-  /** Apply all changes (including timeline_changes) of a server-computed preset plan via batch-exclusive `apply_plan`. */
-  async applyPresetPlan(plan: UIPlacementPlan | undefined): Promise<UIPlacementPresetOutcome> {
-    const connection = this.active;
-    const read = connection?.current;
-    if (!connection?.available || !connection.planSupported || !connection.write || !read ||
-      connection.reading || connection.writing || !plan || plan.source.kind !== 'preset') {
-      return 'unavailable';
-    }
-    if (plan.revision !== read.layout.revision) {
-      await this.refresh(connection, 'conflict');
-      return 'conflict';
-    }
-    if (planTotalChangeCount(plan) === 0) return 'noop';
-    const request = applyServerPlanPatch(read, plan, planAllKeys(plan));
-    if (!request) return 'unavailable';
-    return this.mapSubmitOutcome(await this.submit(request), 'applied');
-  }
-
-  /** Fetch and apply a server-computed preset plan (default `compact_focus`). Unavailable on older Hubs. */
-  async applyPreset(formFactor: UIPlacementFormFactor,
-    presetId: UIPlacementPresetID = COMPACT_FOCUS_PRESET_ID): Promise<UIPlacementPresetOutcome> {
-    const plan = await this.fetchPlan(formFactor, { kind: 'preset', preset_id: presetId });
-    if (!plan) return 'unavailable';
-    return this.applyPresetPlan(plan);
   }
 
   /** Apply user-selected opaque keys (from `changes` and `timeline_changes`) via batch-exclusive `apply_plan`. */

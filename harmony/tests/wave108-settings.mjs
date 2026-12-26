@@ -24,7 +24,7 @@ const hooks = registerHooks({
 const { HttpFailure } = await import('client-boundary:../platform/HubTransport');
 const { ModelSwitchAllModel } = await import('../entry/src/main/ets/models/ModelSwitchAllModel.ets');
 const { UIPlacementReads } = await import('../entry/src/main/ets/core/UIPlacementReads.ts');
-const { projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
+const { applyServerPlanPatch, COMPACT_FOCUS_PRESET_ID, presetApplicableKeys, projectUIPlacements } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
 hooks.deregister();
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
@@ -391,7 +391,10 @@ for (const form of ['compact', 'regular']) {
     const visibility = factor => projectUIPlacements(current.layout, current.recommendation,
       { id: region_id, entries: [id], variants: [] }, factor).entries[0].visibility;
     assert.equal(visibility(form), 'pinned');
-    assert.equal(await reads.applyPreset(form), 'applied');
+    const firstPlan = await reads.fetchPlan(form, { kind: 'preset', preset_id: COMPACT_FOCUS_PRESET_ID });
+    const firstPatch = applyServerPlanPatch(current, firstPlan, presetApplicableKeys(firstPlan));
+    assert.ok(firstPatch);
+    assert.equal(await reads.patch(firstPatch), true);
     assert.deepEqual(writes[0], {
       owner,
       revision: 'first',
@@ -406,7 +409,8 @@ for (const form of ['compact', 'regular']) {
     });
     assert.equal(visibility(form), 'hidden');
     assert.equal(visibility(sibling), 'pinned');
-    assert.equal(await reads.applyPreset(form), 'noop');
+    const secondPlan = await reads.fetchPlan(form, { kind: 'preset', preset_id: COMPACT_FOCUS_PRESET_ID });
+    assert.equal(applyServerPlanPatch(current, secondPlan, presetApplicableKeys(secondPlan)), undefined);
     assert.equal(current.protectedUndo.revision, 'second');
     assert.equal(await reads.undoProtected(), 'undone');
     assert.deepEqual(writes[1].operations, [{ op: 'undo_grouped_adoption', revision: 'second' }]);

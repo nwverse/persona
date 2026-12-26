@@ -16,10 +16,10 @@ registerHooks({
 const {
   applyServerPlanPatch,
   COMPACT_FOCUS_PRESET_ID,
-  planAllKeys,
-  planGlobalChangeCount,
   planOverrideCount,
-  planTotalChangeCount,
+  presetApplicableKeys,
+  presetChangeCount,
+  presetGlobalChangeCount,
   protectedUndoPatch,
 } = await import('../entry/src/main/ets/core/UIPlacementProjection.ts');
 const {
@@ -63,6 +63,16 @@ function presetPlan(options = {}) {
         target: { visibility: 'more' },
         state: 'overrides',
       },
+      {
+        key: 'opaque-preset-dormant',
+        region_id: 'core/composer.actions',
+        id: 'core/composer.expand',
+        leaf: 'visibility',
+        write_scope: 'global',
+        current: { visibility: 'hidden' },
+        target: { visibility: 'pinned' },
+        state: 'dormant',
+      },
     ],
   };
   const timelineChanges = options.timeline_changes !== undefined ? options.timeline_changes : [
@@ -73,6 +83,14 @@ function presetPlan(options = {}) {
       current: 'outside',
       target: 'inside',
       state: 'update',
+    },
+    {
+      key: 'opaque-timeline-dormant',
+      class_id: 'patrol_followup',
+      write_scope: 'global',
+      current: 'outside',
+      target: 'inside',
+      state: 'dormant',
     },
   ];
   if (timelineChanges !== null) plan.timeline_changes = timelineChanges;
@@ -123,7 +141,7 @@ test('decode retains protected_undo only while its revision matches', () => {
   assert.equal(decodePlacementProtectedUndo({ revision: '' }, 'rev-7'), undefined);
 });
 
-test('older Hub without ui_placements_plan_v1 hides presets and refuses applyPreset while keeping single-item editing', async () => {
+test('older Hub without ui_placements_plan_v1 hides presets and refuses plan fetch while keeping single-item editing', async () => {
   assert.equal(publicPlacementAccess(hello([UI_PLACEMENTS_FEATURE]), OWNER.hub_scope)?.planSupported, undefined);
   assert.equal(publicPlacementAccess(hello(), OWNER.hub_scope)?.planSupported, true);
 
@@ -140,7 +158,6 @@ test('older Hub without ui_placements_plan_v1 hides presets and refuses applyPre
   );
   assert.equal(current.planSupported, undefined, 'legacy Hub read does not advertise planSupported');
   assert.equal(await reads.fetchPlan('compact', { kind: 'preset', preset_id: COMPACT_FOCUS_PRESET_ID }), undefined);
-  assert.equal(await reads.applyPreset('compact'), 'unavailable');
   assert.equal(planFetches, 0, 'older Hub never probes /placements/plan');
   assert.equal(writes.length, 0);
 
@@ -154,7 +171,7 @@ test('older Hub without ui_placements_plan_v1 hides presets and refuses applyPre
   assert.equal(writes.length, 1);
 });
 
-test('applyPreset fetches server preset plan, submits batch-exclusive apply_plan, and rereads protected_undo', async () => {
+test('preset submission excludes dormant items from preview count, global notice, and apply_plan while retaining overrides', async () => {
   let current, status;
   let serverState = makeRead();
   let gets = 0;
@@ -181,13 +198,19 @@ test('applyPreset fetches server preset plan, submits batch-exclusive apply_plan
     },
   );
 
+  // Same submission path used by ConversationLayoutSettings.changeFocus -> model.movePlacement -> reads.patch.
   const plan = await reads.fetchPlan('compact', { kind: 'preset', preset_id: COMPACT_FOCUS_PRESET_ID });
-  assert.equal(planTotalChangeCount(plan), 2);
-  assert.deepEqual(planAllKeys(plan), ['opaque-preset-key-1', 'opaque-timeline-key-2']);
+  assert.equal(planCalls.length, 1);
+  // Dormant items (both region and timeline, including global dormant) are excluded from counts and submission;
+  // overrides remain counted and submitted.
+  assert.equal(presetChangeCount(plan), 2);
+  assert.deepEqual(presetApplicableKeys(plan), ['opaque-preset-key-1', 'opaque-timeline-key-2']);
   assert.equal(planOverrideCount(plan), 1);
-  assert.equal(planGlobalChangeCount(plan), 1);
-  assert.equal(await reads.applyPreset('compact'), 'applied');
-  assert.equal(planCalls.length, 2);
+  assert.equal(presetGlobalChangeCount(plan), 1);
+
+  const patch = applyServerPlanPatch(current, plan, presetApplicableKeys(plan));
+  assert.ok(patch);
+  assert.equal(await reads.patch(patch), true);
   assert.equal(gets, 2);
   assert.equal(writes.length, 1);
   assert.deepEqual(writes[0], {
@@ -216,18 +239,24 @@ test('applyPreset fetches server preset plan, submits batch-exclusive apply_plan
   assert.equal(current.protectedUndo, undefined);
 });
 
-test('applyPreset treats empty server plan as noop and handles plan_conflict with reread without replay', async () => {
-  const writes = [];
-  const reads = new UIPlacementReads(() => {});
-  await reads.connect(
-    hello(),
-    OWNER.hub_scope,
-    async () => makeRead(),
-    async req => { writes.push(req); return receipt('rev-2'); },
-    async () => presetPlan({ changes: [], timeline_changes: [] }),
-  );
-  assert.equal(await reads.applyPreset('compact'), 'noop');
-  assert.equal(writes.length, 0);
+test('dormant-only preset plan hides preset entry and sends no PATCH; plan_conflict rereads once without replay', async () => {
+  const dormantOnly = presetPlan({
+    changes: [{
+      key: 'dormant-only-global',
+      region_id: 'core/composer.actions',
+      id: 'core/composer.expand',
+      leaf: 'visibility',
+      write_scope: 'global',
+      current: { visibility: 'hidden' },
+      target: { visibility: 'pinned' },
+      state: 'dormant',
+    }],
+    timeline_changes: [],
+  });
+  assert.equal(presetChangeCount(dormantOnly), 0);
+  assert.equal(presetGlobalChangeCount(dormantOnly), 0);
+  assert.deepEqual(presetApplicableKeys(dormantOnly), []);
+  assert.equal(applyServerPlanPatch({ ...makeRead(), planSupported: true }, dormantOnly, presetApplicableKeys(dormantOnly)), undefined);
 
   let current, status, gets = 0;
   const conflictWrites = [];
@@ -242,7 +271,9 @@ test('applyPreset treats empty server plan as noop and handles plan_conflict wit
     },
     async () => presetPlan(),
   );
-  assert.equal(await conflictReads.applyPreset('compact'), 'conflict');
+  const plan = await conflictReads.fetchPlan('compact', { kind: 'preset', preset_id: COMPACT_FOCUS_PRESET_ID });
+  const patch = applyServerPlanPatch(current, plan, presetApplicableKeys(plan));
+  assert.equal(await conflictReads.patch(patch), false);
   assert.equal(status, 'conflict');
   assert.equal(conflictWrites.length, 1);
   assert.equal(gets, 2);
@@ -263,4 +294,11 @@ test('applyServerPlanPatch and protectedUndoPatch fail closed on stale revisions
     revision: 'rev-2',
     operations: [{ op: 'undo_grouped_adoption', revision: 'rev-2' }],
   });
+
+  // Unused duplicate preset helpers must stay deleted.
+  const readsSource = readFileSync(new URL('../entry/src/main/ets/core/UIPlacementReads.ts', import.meta.url), 'utf8');
+  assert.equal(readsSource.includes('applyPreset('), false);
+  assert.equal(readsSource.includes('applyPresetPlan('), false);
+  const modelSource = readFileSync(new URL('../entry/src/main/ets/models/ClientModel.ets', import.meta.url), 'utf8');
+  assert.equal(modelSource.includes('applyUIPlacementPresetPlan'), false);
 });
