@@ -405,14 +405,17 @@ test('normal turn completion while DB stays RUNNING persists stale mark across r
   await until('follow-up completed after stale RUNNING', () => fx.runtime.idle() && fx.row()?.last_text === 'Follow-up delivered.', SLOW)
 })
 
-// The record of a reply can be read before the stream has brought it. The turn settles by the record, the late words make it
-// look at work again, and then the request ends: nothing else comes that could settle it.
-async function answeredTurn(t, { late = true, background = false, end = {}, resolve } = {}) {
+// A turn that settled goes on, and its request ends without another reply in the record: nothing else comes that could
+// settle it. Here the record of the reply is read before the stream has brought it, so its late words are what goes on. That
+// takes the short waits of these tests. shipped: with those of a real companion the stream has brought the reply, the turn
+// settles behind the command some seconds later, and a tool call goes on.
+async function answeredTurn(t, { late = true, background = false, shipped = false, end = {}, resolve } = {}) {
   const fx = await setupSession(t, {
+    ...shipped && { runtimeOpts: { quietSettleMs: undefined, bgWaitGraceMs: undefined } },
     triggerStale: 'none',
     summaryStatus: 'CASCADE_RUN_STATUS_IDLE',
     promptPlan: [
-      { exportOnly: true, reply: 'Read it.', lateReplyOn: 'late', holdUntil: 'release', stopReason: 'end_turn', ...end },
+      { exportOnly: true, reply: 'Read it.', lateReplyOn: 'late', moreOn: 'more', holdUntil: 'release', stopReason: 'end_turn', ...end },
       { export: true, reply: 'And the next.', stopReason: 'end_turn' },
     ],
   })
@@ -429,11 +432,12 @@ async function answeredTurn(t, { late = true, background = false, end = {}, reso
     ] : [],
     step('PLANNER_RESPONSE', { content: 'Read it.' }),
   ].map((s, n) => JSON.stringify({ ...s, step_index: baseRecords.length + n })).join('\n') + '\n')
-  await until('the record settles the turn', () => fx.row()?.last_text === 'Read it.' && fx.row()?.status !== 'working', SLOW)
+  if (shipped) writeFileSync(join(fx.home, 'late'), '')
+  await until('the turn settles', () => fx.row()?.last_text === 'Read it.' && fx.row()?.status !== 'working', SLOW)
   assert.equal(fx.runtime.idle(), false, 'the request is still open')
   if (late) {
-    writeFileSync(join(fx.home, 'late'), '')
-    await until('the late words make it look at work again', () => fx.row()?.status === 'working', SLOW)
+    writeFileSync(join(fx.home, shipped ? 'more' : 'late'), '')
+    await until('it looks at work again', () => fx.row()?.status === 'working', SLOW)
   }
   return { fx, prompts, release: () => writeFileSync(join(fx.home, 'release'), '') }
 }
@@ -456,6 +460,14 @@ for (const background of [false, true]) {
     assert.deepEqual(rows, [row, row])
   })
 }
+
+test('with the waits of a real companion, a turn that settled behind a command and then used a tool ends with its request', async (t) => {
+  const { fx, prompts, release } = await answeredTurn(t, { shipped: true, background: true })
+  assert.equal((await fx.node.peer.call('session.send', { session_id: SESSION, text: 'And the next one' }))?.queued, true)
+  release()
+  await until('the message goes out', () => prompts().length === 2, 5_000)
+  await until('it is answered, and the command goes on', () => fx.row()?.last_text === 'And the next.' && fx.row().background?.length === 1, SLOW)
+})
 
 test('a message that waits for such a turn goes out when the request ends', async (t) => {
   const { fx, prompts, release } = await answeredTurn(t)

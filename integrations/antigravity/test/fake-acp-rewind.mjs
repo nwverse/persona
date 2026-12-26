@@ -512,7 +512,7 @@ input.on('line', (line) => {
     else if (plan.holdUntil) {
       // a reply that runs until the test lets it end (or cancels it)
       heldPrompt = finish
-      let late = plan.lateReplyOn
+      let late = plan.lateReplyOn, more = plan.moreOn
       const wait = () => {
         if (heldPrompt !== finish) return
         if (late && existsSync(`${directory}/${late}`)) { // the stream brings the reply after the record
@@ -525,6 +525,11 @@ input.on('line', (line) => {
               options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }, { optionId: 'reject', name: 'Reject', kind: 'reject_once' }],
             } })
           }
+        }
+        if (more && existsSync(`${directory}/${more}`)) { // it goes on after its reply
+          more = undefined
+          update({ sessionUpdate: 'tool_call', toolCallId: 'one-more', title: 'view_file', rawInput: { AbsolutePath: '/tmp/a' } })
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'one-more', status: 'completed' })
         }
         if (existsSync(`${directory}/${plan.holdUntil}`)) {
           heldPrompt = undefined
