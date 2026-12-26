@@ -250,9 +250,6 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 		c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
 		return
 	}
-	if listed && cause != proto.StopRestart {
-		failure, failureKind = turnerr.LatestTurnError(row)
-	}
 	var execution proto.AssistantExecution
 	if !endEvent {
 		raw, err := c.host.ReadOnlyPhysical(ctx, active.MachineID, "assistant.execution", map[string]any{"session_id": active.SessionID})
@@ -263,6 +260,17 @@ func (c *Component) reconcile(ctx context.Context, t db.TurnExecution, end *prot
 			execution.Source == "runtime" && !execution.RuntimeConnected) {
 			return
 		}
+		// The startup sweep can run before the first refreshed history list.
+		if execution.StopCause.UserStopped() {
+			c.finish(ctx, t, db.TurnCancelled, db.TurnClaimStop)
+			return
+		}
+		if execution.StopCause != proto.StopUnknown {
+			cause = execution.StopCause
+		}
+	}
+	if listed && cause != proto.StopRestart {
+		failure, failureKind = turnerr.LatestTurnError(row)
 	}
 	pageItems, _, pageOK := c.fetchScope(ctx, active.MachineID, active.SessionID, strings.TrimPrefix(t.ClientMsgID, transcript.SystemTurnClientIDPrefix))
 	if !pageOK {

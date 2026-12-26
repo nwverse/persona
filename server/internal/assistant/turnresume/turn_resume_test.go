@@ -1246,3 +1246,39 @@ func TestRestartInterruptedNoticeRecovery(t *testing.T) {
 		})
 	}
 }
+
+func TestSweepNativeRestartBeforeHistoryRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		listed, probe proto.StopCause
+		state         string
+		sends         int
+	}{
+		{"abort before list", proto.StopUnknown, proto.StopRestart, db.TurnResuming, 1},
+		{"maintenance tail", proto.StopUnknown, proto.StopRestart, db.TurnResuming, 1},
+		{"hard stop without abort", proto.StopRestart, proto.StopRestart, db.TurnResuming, 1},
+		{"late user stop", proto.StopRestart, proto.StopUser, db.TurnCancelled, 0},
+		{"late exit", proto.StopRestart, proto.StopExit, db.TurnCancelled, 0},
+		{"user stop in list", proto.StopUser, proto.StopRestart, db.TurnCancelled, 0},
+		{"ordinary interruption", proto.StopUnknown, proto.StopUnknown, db.TurnCancelled, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newResumeHarness()
+			h.fh.execution.StopCause = tc.probe
+			h.fh.historyOK = tc.listed != proto.StopUnknown
+			h.fh.historyRow = proto.Session{SessionID: "s1", Capabilities: &proto.SessionCapabilities{StopCause: tc.listed}}
+			if tc.name != "hard stop without abort" {
+				h.fh.items = append(h.fh.items, proto.Item{ID: "abort", Seq: 13, Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice})
+			}
+			if tc.name == "maintenance tail" {
+				h.fh.items = append(h.fh.items, proto.Item{ID: "meta", Seq: 14, Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice})
+			}
+			for range 2 {
+				h.comp.Sweep(t.Context(), time.Now())
+			}
+			if row := h.row(); row.State != tc.state || h.sends() != tc.sends || tc.name == "maintenance tail" && row.CheckpointSeq != 13 {
+				t.Fatalf("state=%s reason=%s checkpoint=%d sends=%d", row.State, row.Reason, row.CheckpointSeq, h.sends())
+			}
+		})
+	}
+}

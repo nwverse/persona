@@ -324,12 +324,15 @@ func assessTurnResume(items []proto.Item, ownerID string, wantHash []byte, cause
 			// A runtime can report the restart itself as an interrupt. Only the
 			// trailing notice can belong to this stop. Keep it as the checkpoint
 			// so settlement recognizes it after the process clears its stop cause.
-			atRestart := cause == proto.StopRestart && ownerIndex+1+offset == len(items)-1
+			atRestart := cause == proto.StopRestart && restartTail(items[ownerIndex+offset+2:])
 			atClaim := continuationID != "" && checkpointSeq > 0 && it.Seq == checkpointSeq
 			if phase != phaseOwner || (!atClaim && !atRestart) {
 				return out, TurnResumeStopped
 			}
 			out.lastSeq, out.lastItemID = it.Seq, it.ID
+			if atRestart {
+				break
+			} // maintenance after the abort is not another checkpoint
 			continue
 		}
 		if it.Role == "user" && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage) {
@@ -690,4 +693,15 @@ func isPlainHumanFollowup(it proto.Item) bool {
 		return true
 	}
 	return strings.TrimSpace(compat.StripSnapshotBlocks(it.Text)) != ""
+}
+
+// A restart may leave bookkeeping after the interruption. A second stop,
+// new work or an unrecognized notice cannot attest the same interruption.
+func restartTail(items []proto.Item) bool {
+	for _, it := range items {
+		if meta, _ := IsCompactionMetaItem(it); !meta && !IsServerRestartNotice(it) {
+			return false
+		}
+	}
+	return true
 }

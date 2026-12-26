@@ -118,6 +118,10 @@ func TestCurrentRestartNoticeCheckpoint(t *testing.T) {
 	if err := Current(t.Context(), d, "s", req); err != nil {
 		t.Fatal(err)
 	}
+	d.echo = append(d.echo, proto.Item{ID: "meta", Seq: 3, Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice})
+	if err := Current(t.Context(), d, "s", req); err != nil {
+		t.Fatalf("maintenance moved the restart checkpoint: %v", err)
+	}
 	for _, cause := range []proto.StopCause{proto.StopUser, proto.StopExit, proto.StopUnknown, proto.StopIdle} {
 		d.cause = cause
 		if Current(t.Context(), d, "s", req) == nil {

@@ -577,3 +577,25 @@ func TestCodexRestartNoticeBoundary(t *testing.T) {
 		t.Fatalf("continuation stop: %q", why)
 	}
 }
+
+func TestRestartNoticeMaintenanceTail(t *testing.T) {
+	items := append(resumeOwnerItems(), proto.Item{ID: "abort", Seq: 11, Role: "system", Kind: proto.KindNotice, Text: InterruptedNotice})
+	for _, tc := range []struct {
+		tail proto.Item
+		want TurnResumeReason
+	}{
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: CompactedNotice}, TurnResumeEligible},
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: serverRestartFullPrefix}, TurnResumeEligible},
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: InterruptedNotice}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindNotice, Role: "system", Text: CompactedNotice, Wake: true}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindText, Role: "assistant", Text: "Done."}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindToolUse, Role: "assistant", ToolUseID: "x"}, TurnResumeStopped},
+		{proto.Item{Kind: proto.KindText, Role: "user", ClientMsgID: "next"}, TurnResumeStopped},
+	} {
+		tc.tail.ID, tc.tail.Seq = "after", 12
+		b, why := AssessTurnResumeWithCause(append(items, tc.tail), "owner-1", nil, proto.StopRestart, false)
+		if why != tc.want || why == TurnResumeEligible && b.LastItemID() != "abort" {
+			t.Fatalf("tail=%+v reason=%q checkpoint=%q", tc.tail, why, b.LastItemID())
+		}
+	}
+}
