@@ -1,4 +1,4 @@
-// The terminals a page keeps attached behind the one on screen (lib/terminals.ts keepRecent): going back to one is
+// The terminals a page keeps attached behind the one on screen (lib/open-terminals.ts keepRecent): going back to one is
 // instant, and they are let go when the page is hidden. The standalone terminal (/terminal/<mid>/<id>) and the Terminal
 // page (/shell) keep theirs the same way.
 import { useCallback, useEffect, useRef, useState } from "react";
