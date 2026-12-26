@@ -52,9 +52,9 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function draw(middle: React.ReactNode = <p>card</p>, keys = ["a", "b", "c"]) {
+function draw(middle: React.ReactNode = <p>card</p>, keys = ["a", "b", "c"], heights?: ReadonlyMap<string, number>) {
   const rows: VirtualTranscriptRow[] = keys.map((key) => ({ key, kind: "feed", estimate: ESTIMATE, node: key === "b" ? middle : <p>{key}</p> }));
-  act(() => root.render(<VirtualTranscriptRows rows={rows} scroller={scroller} measurements={{ sessionKey: "mac/s1", widthBucket: bucket }} holdRows={() => finger}
+  act(() => root.render(<VirtualTranscriptRows rows={rows} scroller={scroller} measurements={{ sessionKey: "mac/s1", widthBucket: bucket, heights }} holdRows={() => finger}
     onRowSizeChange={({ was, now }) => changes.push({ was, now })} />));
 }
 
@@ -138,6 +138,21 @@ describe("a row that draws nothing", () => {
     expect(between()).toBe(TRANSCRIPT_ROW_GAP);
   });
 
+  it("has its place at once when it got its content while the chat was drawn whole", () => {
+    size.b = 0;
+    draw(null);
+    wait(1_100);
+    act(() => root.unmount());
+    root = createRoot(scroller.firstElementChild!);
+    size.b = TALL;
+    width = 0; // not measured yet: only what the whole chat measured tells
+    draw(<p>card</p>, ["a", "b", "c"], new Map([["b", TALL]]));
+    expect(between()).toBe(place(TALL));
+    width = WIDTH;
+    draw(<p>card</p>);
+    expect(between()).toBe(place(TALL));
+  });
+
   it("is the row it was when rows came before it meanwhile", () => {
     size.b = 0;
     draw(null);
@@ -151,14 +166,17 @@ describe("a row that draws nothing", () => {
 
   it("does not use up the rows kept ready beyond the view", () => {
     const keys = Array.from({ length: 40 }, (_, i) => `r${i}`);
-    for (const key of ["r11", "r12", "r13"]) size[key] = 0;
-    draw(null, keys);
-    wait(1_100);
+    for (const key of ["r9", "r10", "r11"]) size[key] = 0;
+    // an empty row is known once it was mounted, and the window is worked out anew with each change of the chat
+    for (let i = 0; i < 4; i++) {
+      draw(null, keys);
+      wait(1_100);
+    }
     // what the window mounts after the last row in view: two rows that draw something, past the three that do not
     const mounted = [...scroller.querySelectorAll<HTMLElement>("[data-virtual-key]")].map((el) => el.dataset.virtualKey!);
     const drawn = mounted.filter((key) => size[key] !== 0);
     size = {};
-    const all = keys.filter((key) => !["r11", "r12", "r13"].includes(key));
+    const all = keys.filter((key) => !["r9", "r10", "r11"].includes(key));
     forgetMeasuredHeights();
     act(() => root.unmount());
     root = createRoot(scroller.firstElementChild!);
@@ -187,6 +205,11 @@ describe("a row that draws nothing", () => {
     resize(CARD);
     expect(between()).toBe(place(CARD));
     wait(5_000);
+    expect(between()).toBe(place(CARD));
+    act(() => root.unmount());
+    root = createRoot(scroller.firstElementChild!);
+    width = 0; // what is remembered, before anything is measured
+    draw();
     expect(between()).toBe(place(CARD));
   });
 });

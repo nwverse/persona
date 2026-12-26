@@ -126,17 +126,16 @@ function carryAnchors({ reading: { current: reading }, semantic: { current: sema
   }
 }
 
-function rowHeightKey(row: VirtualTranscriptRow, { sessionKey, widthBucket, scope }: Props["measurements"]) {
+/** Where a row's height is kept: its own at this width, and that it was found empty, which it is at every width. */
+function rowHeightKeys(row: VirtualTranscriptRow, { sessionKey, widthBucket, scope }: Props["measurements"]): { height: string; empty: string } {
   const segment = row.segment;
-  return heightCacheKey({
-    sessionKey, widthBucket,
+  const parts = {
+    sessionKey,
     segmentIdentity: segment?.identity ?? `row:${row.key}`,
     foldState: segment ? segmentFoldState(scope ?? `${sessionKey}:`, segment.seg, segment.identity) : "",
-  });
+  };
+  return { height: heightCacheKey({ ...parts, widthBucket }), empty: heightCacheKey({ ...parts, widthBucket: -1 }) };
 }
-
-/** Where a row found empty is remembered: it is so at every width. */
-const emptyRowKey = (row: VirtualTranscriptRow, measurements: Props["measurements"]) => rowHeightKey(row, { ...measurements, widthBucket: -1 });
 
 function itemKeyFor(row: VirtualTranscriptRow | undefined, heightKey: string | undefined): string {
   return row ? `${row.key}\u001f${heightKey}` : "row";
@@ -179,9 +178,14 @@ export function VirtualTranscriptRows({
   scrollToRef.current = scrollToOffset;
   // Resolve keys once per row list. A fold can change locally before the next parent render,
   // so a resize must read its live fold state again before saving the new measurement.
-  const keys = useMemo(() => rows.map((row) => rowHeightKey(row, measurements)), [rows, measurements]);
+  const { keys, emptyKeys } = useMemo(() => {
+    const both = rows.map((row) => rowHeightKeys(row, measurements));
+    return { keys: both.map((key) => key.height), emptyKeys: both.map((key) => key.empty) };
+  }, [rows, measurements]);
   const keysRef = useRef(keys);
   keysRef.current = keys;
+  const emptyKeysRef = useRef(emptyKeys);
+  emptyKeysRef.current = emptyKeys;
   const measurementRef = useRef(measurements);
   measurementRef.current = measurements;
   const [preview] = useState(() => new Map(measurements.heights));
@@ -270,8 +274,8 @@ export function VirtualTranscriptRows({
   const estimateSize = useCallback((index: number) => {
     const row = rowsRef.current[index];
     if (!row) return 0;
-    if (getMeasuredHeight(emptyRowKey(row, measurementRef.current)) === 0) return slotOf(0); // before what it measured at another width
-    const cached = preview.get(row.key) ?? getMeasuredHeight(keysRef.current[index]!);
+    // What it has now, while the chat was drawn whole; then that it was found empty, which wins over an older height here.
+    const cached = preview.get(row.key) ?? getMeasuredHeight(emptyKeysRef.current[index]!) ?? getMeasuredHeight(keysRef.current[index]!);
     if (cached !== undefined) return slotOf(cached);
     if (row.segment) {
       // Short chats and measured rows never need to rebuild a segment's work groups for an estimate.
@@ -338,9 +342,10 @@ export function VirtualTranscriptRows({
     lastHeightRef.current.set(el, slot);
     measuredKeyRef.current.set(el, key);
     if (row) {
-      setMeasuredHeight(rowHeightKey(row, measurementRef.current), height);
-      if (height > 0) forgetMeasuredHeight(emptyRowKey(row, measurementRef.current));
-      else setMeasuredHeight(emptyRowKey(row, measurementRef.current), 0);
+      const keep = rowHeightKeys(row, measurementRef.current);
+      setMeasuredHeight(keep.height, height);
+      if (height > 0) forgetMeasuredHeight(keep.empty);
+      else setMeasuredHeight(keep.empty, 0);
     }
     let was: number | undefined;
     if (previousSlot === undefined) {
@@ -504,7 +509,9 @@ export function VirtualTranscriptRows({
     if (preview.size) {
       rows.forEach((row, index) => {
         const height = preview.get(row.key);
-        if (height !== undefined) setMeasuredHeight(keys[index]!, height);
+        if (height === undefined) return;
+        setMeasuredHeight(keys[index]!, height);
+        forgetMeasuredHeight(emptyKeys[index]!);
       });
       preview.clear();
     }
