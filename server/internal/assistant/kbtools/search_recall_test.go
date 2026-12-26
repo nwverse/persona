@@ -498,8 +498,8 @@ func TestMainFactsPrivateQueryAndLiveSource(t *testing.T) {
 	tagged := true
 	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 		calls++
-		if !private || p.Query != query || p.Space != "" || len(p.Layers) != 1 || p.Layers[0] != "fact" {
-			t.Fatalf("unexpected query %v", p)
+		if private || p.Query != query || p.Space != "" || len(p.Layers) != 1 || p.Layers[0] != "fact" {
+			t.Errorf("unexpected query %v, assistant-only %t", p, private)
 		}
 		var rows []wire.MemoryEntry
 		for i, text := range []string{"warehouse delivery on Tuesday", "warehouse moved", "warehouse delivery health check bbb123456 failures=5", "warehouse delivery medical diagnosis", "warehouse delivery elsewhere", "warehouse delivery restricted", "warehouse delivery missing"} {
@@ -657,8 +657,8 @@ func TestMainFactsScreensBeforeProvider(t *testing.T) {
 	reads, checks := 0, 0
 	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 		reads++
-		if !private || p.Query != "warehouse delivery" {
-			t.Fatal("unexpected shared query")
+		if private || p.Query != "warehouse delivery" {
+			t.Errorf("unexpected query %q, assistant-only %t", p.Query, private)
 		}
 		return nil
 	}))
@@ -689,7 +689,10 @@ func TestMainFactsLocalSemanticInferenceChecksAllSources(t *testing.T) {
 		}
 		rows = append(rows, row)
 	}
-	local := workerWriter{func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+	local := workerWriter{func(_ wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		if private {
+			t.Error("automatic recall requested assistant-only memory")
+		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}, true}
 	got := NewWithSync(h, local).MainFacts(t.Context(), "Vacation", func(context.Context, string) bool { t.Fatal("local query sent to remote screen"); return false })
