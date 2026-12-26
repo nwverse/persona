@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"context"
 	"net/http"
 	"slices"
 	"strings"

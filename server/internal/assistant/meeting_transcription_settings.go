@@ -132,9 +132,7 @@ func (s *Service) transcriptionSettingsChanged(ctx context.Context) {
 // readTranscriptionReady is meeting_transcription_ready and dictation_transcription_ready for a client that reads the
 // assistant, whose settings are v. Clients are told when what they read is no longer so.
 func (s *Service) readTranscriptionReady(v Settings) (meeting, dictation bool) {
-	src := s.transcriptionSource()
-	return s.transcriptionReady.ReadMeeting(s.runCtx(), src),
-		s.transcriptionReady.ReadDictation(s.runCtx(), src, s.transcriptionChoices(v))
+	return s.transcriptionReady.Read(s.runCtx(), s.transcriptionSource(), s.transcriptionChoices(v))
 }
 
 // transcriptionReadyNow is meeting_transcription_ready, asked first when the answer is not fresh.

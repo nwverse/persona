@@ -85,7 +85,7 @@ func (f *readinessFixture) refresh(ctx context.Context) bool {
 func (f *readinessFixture) read(ctx context.Context) (meeting, dictation bool) {
 	src := f.source()
 	now, _ := src.Choices(ctx)
-	return f.r.ReadMeeting(ctx, src), f.r.ReadDictation(ctx, src, now)
+	return f.r.Read(ctx, src, now)
 }
 
 func (f *readinessFixture) set(info extwire.TranscriptionInfo, err error) {
@@ -232,6 +232,25 @@ func TestReadinessAnswerStands(t *testing.T) {
 	})
 }
 
+// Dictation that names the meetings' contribution shares its answer. When the meetings' choice moves on, dictation's own is
+// asked at once.
+func TestReadinessWhenTheTwoChoicesPart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newReadinessFixture()
+		f.choices = Choices{another, another}
+		ctx, stop := f.loop(t)
+		defer stop()
+		if f.asks() != 1 {
+			t.Fatalf("one contribution was asked %d times", f.asks())
+		}
+		f.choose(Choices{builtIn, another})
+		synctest.Wait()
+		if _, dictation := f.read(ctx); !dictation || f.asks() != 3 {
+			t.Fatalf("dictation %v after %d asks", dictation, f.asks())
+		}
+	})
+}
+
 // An ask of the choice before never answers for the one after.
 func TestReadinessDiscardsTheOldChoicesAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -308,6 +327,7 @@ func TestReadinessPublishesNothingOnceItsContextEnds(t *testing.T) {
 func TestReadinessReadsOfManyPagesAskOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newReadinessFixture()
+		f.choices.Dictation = another
 		release := make(chan struct{})
 		f.trans.answer = func(string) (extwire.TranscriptionInfo, error) {
 			<-release
@@ -325,13 +345,13 @@ func TestReadinessReadsOfManyPagesAskOnce(t *testing.T) {
 				t.Fatalf("%s: %d asks in %v, want %d in %v", when, f.asks(), took, asks, atMost)
 			}
 		}
-		read("together, the contribution hangs", 1, 2*readinessWait) // each answer waits once
-		read("while the ask is in flight", 1, 0)
+		read("together, both contributions hang", 2, readinessWait) // one ask of each
+		read("while the asks are in flight", 2, 0)
 		close(release)
 		synctest.Wait()
-		read("once it is answered", 1, 0)
+		read("once they are answered", 2, 0)
 		pass(readinessFresh - time.Second)
-		read("within 30 seconds", 1, 0)
+		read("within 30 seconds", 2, 0)
 		f.trans.mu.Lock()
 		f.trans.answer, f.trans.infoErr = nil, errOffline
 		f.trans.mu.Unlock()
@@ -339,7 +359,7 @@ func TestReadinessReadsOfManyPagesAskOnce(t *testing.T) {
 		if meeting, dictation := f.read(t.Context()); meeting || dictation {
 			t.Fatal("the read after 30 seconds has the old answer")
 		}
-		read("after 30 seconds", 2, 0)
+		read("after 30 seconds", 4, 0)
 	})
 }
 

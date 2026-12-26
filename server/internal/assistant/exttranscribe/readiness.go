@@ -34,6 +34,15 @@ type Choices struct{ Meetings, Dictation Choice }
 
 func (c Choices) dictationFollows() bool { return c.Dictation.Key == c.Meetings.Key }
 
+// dictationAlone is dictation's contribution, or while it follows the meetings' choice none, with a key no choice has: when
+// the two part, what was cached meanwhile is of another choice.
+func (c Choices) dictationAlone() Choice {
+	if c.dictationFollows() {
+		return Choice{Key: "follows"}
+	}
+	return c.Dictation
+}
+
 // Source is what Ready takes from the assistant. Each func is called at each use.
 type Source struct {
 	Transcribers func() Transcribers
@@ -81,7 +90,7 @@ func (r *Ready) Reset() {
 // Choose: the owner's choices are now. Another one than an answer's drops the answer.
 func (r *Ready) Choose(now Choices) {
 	r.meetings.choose(now.Meetings.Key)
-	r.dictation.choose(now.Dictation.Key)
+	r.dictation.choose(now.dictationAlone().Key)
 }
 
 // Loop asks when something changed and when an answer has stood long enough, until ctx ends.
@@ -98,22 +107,23 @@ func (r *Ready) Loop(ctx context.Context, src Source) {
 // ReadMeeting is the meeting answer for a page. The page is told when it is no longer so.
 func (r *Ready) ReadMeeting(ctx context.Context, src Source) bool {
 	if src.Recording() {
-		r.meetings.look(ctx, r.meetingAsker(src))
+		waitFor(r.meetings.look(ctx, r.meetingAsker(src)))
 	}
 	return r.shownMeeting.read(func() bool { return r.CachedMeeting(src) })
 }
 
-// ReadDictation is the dictation answer for a page whose settings hold choices now. The page is told when it is no
-// longer so.
-func (r *Ready) ReadDictation(ctx context.Context, src Source, now Choices) bool {
-	switch {
-	case !now.Dictation.Chosen:
-	case now.dictationFollows():
-		r.meetings.look(ctx, r.meetingAsker(src))
-	default:
-		r.dictation.look(ctx, r.dictationAsker(src))
+// Read is both answers for a page whose settings hold the choices now. The page is told when one is no longer so.
+func (r *Ready) Read(ctx context.Context, src Source, now Choices) (meeting, dictation bool) {
+	var asks []<-chan struct{}
+	if src.Recording() || now.dictationFollows() {
+		asks = append(asks, r.meetings.look(ctx, r.meetingAsker(src)))
 	}
-	return r.shownDictation.read(func() bool { return r.cachedDictation(now) })
+	if !now.dictationFollows() {
+		asks = append(asks, r.dictation.look(ctx, r.dictationAsker(src)))
+	}
+	waitFor(asks...)
+	return r.shownMeeting.read(func() bool { return r.CachedMeeting(src) }),
+		r.shownDictation.read(func() bool { return r.cachedDictation(now) })
 }
 
 // CachedMeeting is the meeting answer as it stands. Nothing is asked.
@@ -149,12 +159,7 @@ func (r *Ready) meetingAsker(src Source) asker {
 
 // dictationAsker asks nothing while dictation follows the meetings' choice.
 func (r *Ready) dictationAsker(src Source) asker {
-	return r.asker(src, func(now Choices) Choice {
-		if now.dictationFollows() {
-			return Choice{Key: now.Dictation.Key}
-		}
-		return now.Dictation
-	})
+	return r.asker(src, Choices.dictationAlone)
 }
 
 func (r *Ready) asker(src Source, pick func(Choices) Choice) asker {
@@ -291,24 +296,35 @@ func (c *readiness) wakeChanLocked() chan struct{} {
 	return c.wake
 }
 
-// look asks for a page when the answer is not fresh. It waits readinessWait at most; the ask goes on behind it.
-func (c *readiness) look(ctx context.Context, by asker) {
+// look begins an ask for a page when the answer is not fresh; the channel closes when it is over (nil: none was begun).
+func (c *readiness) look(ctx context.Context, by asker) <-chan struct{} {
 	c.mu.Lock()
 	due := c.stale || c.at.IsZero() || time.Since(c.at) >= readinessFresh
 	c.mu.Unlock()
 	if !due || by.transcribers() == nil {
-		return
+		return nil
 	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		c.ask(ctx, by, readinessFresh)
 	}()
+	return done
+}
+
+// waitFor waits for the asks, readinessWait at most for all of them. They go on behind it.
+func waitFor(asks ...<-chan struct{}) {
 	timer := time.NewTimer(readinessWait)
 	defer timer.Stop()
-	select {
-	case <-done:
-	case <-timer.C:
+	for _, done := range asks {
+		if done == nil {
+			continue
+		}
+		select {
+		case <-done:
+		case <-timer.C:
+			return
+		}
 	}
 }
 

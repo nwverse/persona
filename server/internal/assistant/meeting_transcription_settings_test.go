@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"slices"
@@ -237,6 +238,26 @@ func TestTranscriptionReadinessWithAndWithoutRecording(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The reads an event leads to never join one begun before it.
+func TestTranscriptionReadinessEventDetachesReadsInFlight(t *testing.T) {
+	s := newTestService(t, newFakeHub().withMachine())
+	builds, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	read := func() {
+		s.prefs.profileFlight.Serve(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/v1/assistant", nil), "", false, "", "", true, true, "en",
+			func(http.ResponseWriter, *http.Request) { builds <- struct{}{}; <-release })
+	}
+	go read()
+	<-builds
+	s.transcriptionSource().Tell()
+	go read()
+	select {
+	case <-builds:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the read after the event joined the one before")
 	}
 }
 
