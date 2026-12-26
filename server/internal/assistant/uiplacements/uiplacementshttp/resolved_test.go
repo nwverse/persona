@@ -161,6 +161,16 @@ func TestResolvedReadHTTPValidationAndLiveEdits(t *testing.T) {
 	if slices.Contains(caps, assistantwire.CapabilityUIPlacementsTimelineV2) {
 		t.Fatalf("unimplemented convergence capability advertised in %v", caps)
 	}
+	// WithCapabilities advertises ui_placements_resolved_v1 only when store and a non-nil released catalog are wired.
+	if got := WithCapabilities(nil, nil, uiplacementscatalog.DefaultReleasedSource()); len(got) != 0 {
+		t.Fatalf("WithCapabilities(nil store) = %v, want empty", got)
+	}
+	if got := WithCapabilities(nil, store, nil); slices.Contains(got, assistantwire.CapabilityUIPlacementsResolvedV1) {
+		t.Fatalf("WithCapabilities(nil released) unexpectedly advertised resolved: %v", got)
+	}
+	if got := WithCapabilities(nil, store, uiplacementscatalog.DefaultReleasedSource()); !slices.Contains(got, assistantwire.CapabilityUIPlacementsResolvedV1) {
+		t.Fatalf("WithCapabilities(injected released) missing resolved: %v", got)
+	}
 }
 
 func findEffectiveEntry(buckets []assistantwire.UIPlacementBucket, scope assistantwire.UIPlacementScope, region assistantwire.UIPlacementRegionID, id assistantwire.UIPlacementID) (assistantwire.UIPlacementEntry, bool) {

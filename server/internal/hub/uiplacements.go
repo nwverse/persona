@@ -63,7 +63,7 @@ func (h *Hub) forwardUIPlacements(w http.ResponseWriter, r *http.Request) {
 		}
 		id = target
 	}
-	if !assistantwire.ValidUIPlacementTimelineQuery(r.URL.Query()) || !assistantwire.ValidUIPlacementComposerSlotsQuery(r.URL.Query()) || !assistantwire.ValidUIPlacementResolvedQuery(r.URL.Query()) {
+	if !assistantwire.ValidUIPlacementQueries(r.URL.Query()) {
 		w.WriteHeader(http.StatusBadRequest)
 		writeJSON(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
 		return

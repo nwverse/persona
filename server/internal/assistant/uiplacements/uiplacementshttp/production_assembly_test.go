@@ -23,11 +23,11 @@ func (releasedWithoutPlanCatalog) ReleasedForHost(host assistantwire.UIPlacement
 
 // TestProductionAssemblyUIPlacementPlanCapabilityMatchesCatalog guards the production Manager assembly:
 //   - Production assistant.New(...) injects uiplacementscatalog.DefaultReleasedSource() once via
-//     Service.uiPlacementsReleased, satisfying both ReleasedSource and PlanCatalogSource, and serving both
+//     WithReleasedCatalog, satisfying both ReleasedSource and PlanCatalogSource, and serving both
 //     ?resolved=<host> and GET /plan end-to-end.
 //   - All five hosts have non-empty released buckets, and VisibilityLockedEntries, LegacyFoldTarget, and
 //     PresetGlobalTargets(compact_focus) are non-empty and consistent with uiplacementscatalog.
-//   - AppendCapabilities announces ui_placements_plan_v1 only when both store and a PlanCatalogSource-capable
+//   - WithCapabilities announces ui_placements_plan_v1 only when both store and a PlanCatalogSource-capable
 //     ReleasedSource are wired.
 func TestProductionAssemblyUIPlacementPlanCapabilityMatchesCatalog(t *testing.T) {
 	store := &platformtest.MemStore{}
@@ -87,23 +87,23 @@ func TestProductionAssemblyUIPlacementPlanCapabilityMatchesCatalog(t *testing.T)
 	}
 
 	// 3. Capability announcement gating: ui_placements_plan_v1 is advertised only when real catalog is injected.
-	withCatalog := uiplacementshttp.AppendCapabilities(nil, store, catalog)
+	withCatalog := uiplacementshttp.WithCapabilities(nil, store, catalog)
 	if !slices.Contains(withCatalog, assistantwire.CapabilityUIPlacementsResolvedV1) ||
 		!slices.Contains(withCatalog, assistantwire.CapabilityUIPlacementsPlanV1) {
-		t.Fatalf("AppendCapabilities with real catalog = %v, want resolved_v1 and plan_v1", withCatalog)
+		t.Fatalf("WithCapabilities with real catalog = %v, want resolved_v1 and plan_v1", withCatalog)
 	}
-	withoutCatalog := uiplacementshttp.AppendCapabilities(nil, store, nil)
+	withoutCatalog := uiplacementshttp.WithCapabilities(nil, store, nil)
 	if slices.Contains(withoutCatalog, assistantwire.CapabilityUIPlacementsResolvedV1) ||
 		slices.Contains(withoutCatalog, assistantwire.CapabilityUIPlacementsPlanV1) {
-		t.Fatalf("AppendCapabilities with nil catalog = %v, must not announce resolved_v1 or plan_v1", withoutCatalog)
+		t.Fatalf("WithCapabilities with nil catalog = %v, must not announce resolved_v1 or plan_v1", withoutCatalog)
 	}
-	releasedOnly := uiplacementshttp.AppendCapabilities(nil, store, releasedWithoutPlanCatalog{})
+	releasedOnly := uiplacementshttp.WithCapabilities(nil, store, releasedWithoutPlanCatalog{})
 	if !slices.Contains(releasedOnly, assistantwire.CapabilityUIPlacementsResolvedV1) ||
 		slices.Contains(releasedOnly, assistantwire.CapabilityUIPlacementsPlanV1) {
-		t.Fatalf("AppendCapabilities with released-only source = %v, want resolved_v1 only", releasedOnly)
+		t.Fatalf("WithCapabilities with released-only source = %v, want resolved_v1 only", releasedOnly)
 	}
-	withoutStore := uiplacementshttp.AppendCapabilities(nil, nil, catalog)
+	withoutStore := uiplacementshttp.WithCapabilities(nil, nil, catalog)
 	if len(withoutStore) != 0 {
-		t.Fatalf("AppendCapabilities with nil store = %v, want empty", withoutStore)
+		t.Fatalf("WithCapabilities with nil store = %v, want empty", withoutStore)
 	}
 }

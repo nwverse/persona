@@ -95,7 +95,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistant/turnchanges"
-	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
@@ -641,9 +640,6 @@ type Service struct {
 	// topicsComponent is the conversation topics component (topics() below reads it, and makes it for a Service a test
 	// builds as a literal).
 	topicsComponent atomic.Pointer[topics.Component]
-	// uiPlacementsReleased holds the released-behavior catalog injected into uiplacementshttp.Routes.
-	// Nil when not injected: ui_placements_resolved_v1 is not advertised and ?resolved=<host> returns unavailable.
-	uiPlacementsReleased uiplacementsadapt.ReleasedSource
 }
 
 // topics returns the conversation topics component, making it on first use. The component keeps its workers and book
@@ -935,8 +931,7 @@ func New(o Options) *Service {
 	s.sessionReviewComp().Routes()
 	s.workspaceBoardRoutes()
 	s.navigationRoutes()
-	s.uiPlacementsReleased = uiplacementscatalog.DefaultReleasedSource()
-	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)), uiplacementshttp.WithReleasedCatalog(s.uiPlacementsReleased))
+	uiplacementshttp.Routes(s.handle, s.managerIdentity(), s.uiPlacementsStore, s.publishPlacements, uiplacementshttp.UpgradeBaseline, uiplacementshttp.WithUsagePool(db.Background), uiplacementshttp.WithBackgroundActivityBridge(uiplacementshttp.NewStoreBackgroundActivityBridge(s.uiPlacementsStore, s.settingsChanged)), uiplacementshttp.WithReleasedCatalog(uiPlacementsReleased()))
 	webfonts.Routes(s.handle, func() webfonts.Store { return s.store() })
 	s.channelRoutes()
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
@@ -1035,6 +1030,9 @@ func (s *Service) publishPlacements(ctx context.Context, event assistantwire.UIP
 func (s *Service) uiPlacementsStore() uiplacementshttp.Store {
 	st, _ := s.store().(uiplacementshttp.Store)
 	return st
+}
+func uiPlacementsReleased() uiplacementscatalog.ReleasedSource {
+	return uiplacementscatalog.DefaultReleasedSource()
 }
 
 // storeInstalled: a store accessor is installed (New installs one; a bare Service has none).

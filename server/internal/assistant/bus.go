@@ -318,7 +318,7 @@ func NewBusHub(o BusOptions) *BusHub {
 			caps = append(caps, assistantwire.CapabilitySessionHandoff, assistantwire.CapabilityAgentStartResults)
 		}
 		caps = navprefshttp.WithSidebarVisibility(caps, svc.store())
-		caps = uiplacementshttp.AppendCapabilities(caps, svc.uiPlacementsStore(), svc.uiPlacementsReleased)
+		caps = uiplacementshttp.WithCapabilities(caps, svc.uiPlacementsStore(), uiPlacementsReleased())
 		return views.WithPages(caps, id, svc.viewsComp()), svc.moduleFeatures()
 	})
 	return b

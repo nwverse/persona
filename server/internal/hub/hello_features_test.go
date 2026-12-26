@@ -128,10 +128,7 @@ func TestOptionalPlacementCapabilitiesFollowPublicOwner(t *testing.T) {
 		hub.keepExtReport("extension", &extwire.Report{Features: []string{tc.feature}})
 		owner := &busConn{presence: busPresence{ID: "layouts"}}
 		owner.ident.Role = bus.RoleManager
-		hub.bus.current = map[string]*busConn{
-			"layouts":                 owner,
-			assistantwire.AssistantID: {presence: busPresence{ID: assistantwire.AssistantID, Capabilities: []string{assistantwire.CapabilityUIPlacementsV1, tc.feature}, Features: []string{tc.feature}}},
-		}
+		hub.bus.current = map[string]*busConn{"layouts": owner, assistantwire.AssistantID: {presence: busPresence{ID: assistantwire.AssistantID, Capabilities: []string{assistantwire.CapabilityUIPlacementsV1, tc.feature}, Features: []string{tc.feature}}}}
 		owner.presence.Capabilities = []string{assistantwire.CapabilityUIPlacementsV1, tc.feature}
 		requireThat(t, slices.Contains(hub.hello().Features, tc.feature), "public owner did not advertise %s", tc.feature)
 		owner.presence.Capabilities = []string{assistantwire.CapabilityUIPlacementsV1}
@@ -140,12 +137,10 @@ func TestOptionalPlacementCapabilitiesFollowPublicOwner(t *testing.T) {
 			code, body := call(t, hub.routes(), method, assistantwire.UIPlacementsPath+tc.query, hub.cfg.Token, "{}")
 			requireThat(t, code == http.StatusServiceUnavailable && body["code"] == assistantwire.CodeUIPlacementsUnavailable, "%s %s silently fell back to a downgraded Manager: %d %v", tc.feature, method, code, body)
 		}
-		code, body := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+"?timeline=0", hub.cfg.Token, "")
-		requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "malformed timeline query reached capability gating: %d %v", code, body)
-		code, body = call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+"?composer_slots=0", hub.cfg.Token, "")
-		requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "malformed composer_slots query reached capability gating: %d %v", code, body)
-		code, body = call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+"?resolved=desktop", hub.cfg.Token, "")
-		requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "malformed resolved query reached capability gating: %d %v", code, body)
+		for _, q := range []string{"?timeline=0", "?composer_slots=0", "?resolved=desktop"} {
+			code, body := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+q, hub.cfg.Token, "")
+			requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "malformed %s reached capability gating: %d %v", q, code, body)
+		}
 	}
 }
 
@@ -153,7 +148,7 @@ func TestComposerSlotsRequireEntryPresentationViewAtHub(t *testing.T) {
 	hub := newTestHub(t)
 	connectAssistant(t, hub, &platformtest.MemStore{})
 	requireThat(t, slices.Contains(hub.hello().Features, assistantwire.CapabilityUIPlacementsComposerSlotsV1), "connected placement owner did not offer composer slots")
-	for _, query := range []string{"?composer_slots=1", "?composer_slots=0"} {
+	for _, query := range []string{"?composer_slots=1", "?composer_slots=0", "?resolved=web"} {
 		code, body := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+query, hub.cfg.Token, "")
 		requireThat(t, code == http.StatusBadRequest && body["code"] == string(assistantwire.UIPlacementRejectCodeInvalidOperation), "%s was not rejected: %d %v", query, code, body)
 	}
@@ -164,6 +159,7 @@ func TestOptionalPlacementManagerRelay(t *testing.T) {
 		{assistantwire.CapabilityUIPlacementsEntryPresentationV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1, "entry_choices"},
 		{assistantwire.CapabilityUIPlacementsTimelineV1, "?timeline=1", "timeline"},
 		{assistantwire.CapabilityUIPlacementsComposerSlotsV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1", "entry_choices"},
+		{assistantwire.CapabilityUIPlacementsResolvedV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&resolved=web", "resolved"},
 	} {
 		hub := newTestHub(t)
 		connectAssistant(t, hub, &platformtest.MemStore{})
@@ -171,19 +167,9 @@ func TestOptionalPlacementManagerRelay(t *testing.T) {
 		for _, query := range []string{"", tc.query} {
 			code, out := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+query, hub.cfg.Token, "")
 			rec, _ := out["recommendation"].(map[string]any)
-			_, present := rec[tc.member]
+			present := rec[tc.member] != nil || (tc.member == "resolved" && out[tc.member] != nil)
 			requireThat(t, code == http.StatusOK && present == (query != ""), "GET %q: status %d, %s present %t", query, code, tc.member, present)
 		}
-	}
-	// Resolved layout capability is offered by the connected public owner and populates top-level "resolved" only when negotiated.
-	hub := newTestHub(t)
-	connectAssistant(t, hub, &platformtest.MemStore{})
-	requireThat(t, slices.Contains(hub.hello().Features, assistantwire.CapabilityUIPlacementsResolvedV1), "connected placement owner did not offer resolved layouts")
-	for _, query := range []string{"", "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1, "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&resolved=web"} {
-		code, out := call(t, hub.routes(), http.MethodGet, assistantwire.UIPlacementsPath+query, hub.cfg.Token, "")
-		_, present := out["resolved"]
-		want := strings.Contains(query, "resolved=")
-		requireThat(t, code == http.StatusOK && present == want, "GET %q: status %d, resolved present %t", query, code, present)
 	}
 }
 

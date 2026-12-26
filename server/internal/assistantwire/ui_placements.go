@@ -101,19 +101,7 @@ func UIPlacementCapabilitiesMet(pattern string, query url.Values, capabilities [
 	if pattern == RouteUIPlacementsPlanGet && !slices.Contains(capabilities, CapabilityUIPlacementsPlanV1) {
 		return false
 	}
-	if query.Has("view") && !slices.Contains(capabilities, CapabilityUIPlacementsEntryPresentationV1) {
-		return false
-	}
-	if query.Has(UIPlacementTimelineQuery) && !slices.Contains(capabilities, CapabilityUIPlacementsTimelineV1) {
-		return false
-	}
-	if query.Has(UIPlacementComposerSlotsQuery) && !slices.Contains(capabilities, CapabilityUIPlacementsComposerSlotsV1) {
-		return false
-	}
-	if query.Has(UIPlacementResolvedQuery) && !slices.Contains(capabilities, CapabilityUIPlacementsResolvedV1) {
-		return false
-	}
-	return true
+	return UIPlacementQueriesSupported(query, capabilities)
 }
 
 // ValidUIPlacementTimelineQuery accepts omission or exactly ?timeline=1.
@@ -130,6 +118,19 @@ func ValidUIPlacementComposerSlotsQuery(query url.Values) bool {
 func ValidUIPlacementResolvedQuery(query url.Values) bool {
 	values, requested := query[UIPlacementResolvedQuery]
 	return !requested || len(values) == 1 && UIPlacementHost(values[0]).Valid()
+}
+
+// ValidUIPlacementQueries validates every optional query parameter on the placement routes.
+func ValidUIPlacementQueries(query url.Values) bool {
+	return ValidUIPlacementTimelineQuery(query) && ValidUIPlacementComposerSlotsQuery(query) && ValidUIPlacementResolvedQuery(query)
+}
+
+// UIPlacementQueriesSupported reports whether capabilities cover every optional query parameter in query.
+func UIPlacementQueriesSupported(query url.Values, capabilities []string) bool {
+	return (!query.Has("view") || slices.Contains(capabilities, CapabilityUIPlacementsEntryPresentationV1)) &&
+		(!query.Has(UIPlacementTimelineQuery) || slices.Contains(capabilities, CapabilityUIPlacementsTimelineV1)) &&
+		(!query.Has(UIPlacementComposerSlotsQuery) || slices.Contains(capabilities, CapabilityUIPlacementsComposerSlotsV1)) &&
+		(!query.Has(UIPlacementResolvedQuery) || slices.Contains(capabilities, CapabilityUIPlacementsResolvedV1))
 }
 
 func validOptionalOneQuery(query url.Values, key string) bool {
