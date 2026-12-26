@@ -210,10 +210,6 @@ function QueuePanelBody({
   const [busy, setBusy] = useState<string | typeof DELIVER_RELAYS | null>(null);
   // Send now can finish before the first snapshot. The local id follows the row through projection.
   const [sentNow, setSentNow] = useState<Set<string>>(() => new Set());
-  // An interactive Claude Code gives back only what it was not given yet, by message id. A message still being sent can
-  // be asked for: the node answers once it has it. The rest have no Edit or Delete.
-  const byId = canEdit ? session.capabilities?.queue_withdraw : undefined;
-  const withdrawable = (row: Row) => row.i < 0 && byId !== undefined && (row.posting === true || byId.some((q) => q.client_msg_id === row.id));
   const [withdraw, setWithdraw] = useState<{ id: string; del: boolean } | null>(null);
   const mounted = useRef(true);
   const nextToken = useRef(0);
@@ -236,6 +232,10 @@ function QueuePanelBody({
   const [held, setHeld] = useState<{ order: number[]; queue: string } | null>(null);
   // the handle a keyboard reorder came from: it gets the focus back when its row is drawn again
   const refocus = useRef<{ id: string; until: number } | null>(null);
+  // An interactive Claude Code gives back only what it was not given yet, by message id. A message still being sent can
+  // be asked for: the node answers once it has it. The rest have no Edit or Delete.
+  const byId = canEdit ? session.capabilities?.queue_withdraw : undefined;
+  const withdrawable = (row: Row) => row.i < 0 && byId !== undefined && (row.posting === true || byId.some((q) => q.client_msg_id === row.id));
 
   const rows = useMemo(() => {
     const seen = new Map<string, number>();
@@ -464,7 +464,32 @@ function QueuePanelBody({
       if (!removed && !local && keep) targetQueueRemoving?.(row.id, false);
     });
   };
+  const act = (row: Row, del: boolean) => {
+    if (row.i < 0 && !cancelQueued?.(row.id)) setWithdraw({ id: row.id, del });
+    else remove(row, del);
+  };
+  const localWithdraw = withdraw && optimistic.find((p) => p.id === withdraw.id);
+  const confirmedWithdraw = withdraw && ownRows.find((row) => row.id === withdraw.id);
+  // A confirmed edit still needs a stable server queue for its keep indexes.
+  const withdrawBlocked = Boolean(localWithdraw?.posting || (confirmedWithdraw && optimistic.length > 0));
+  const waitForProjection = Boolean(localWithdraw && activityOf(session) === "working");
+  const finishWithdraw = useEffectEvent(() => {
+    if (!withdraw || withdrawBlocked) return;
+    setWithdraw(null);
+    const row = confirmedWithdraw ?? (localWithdraw && { ...localWithdraw, i: -1, own: true });
+    if (row && editable) remove(row, withdraw.del);
+  });
+  useEffect(() => {
+    if (!withdraw || withdrawBlocked) return;
+    // The queue push can follow the HTTP reply. Use the normal edit if it arrives during the settle window.
+    if (waitForProjection) {
+      const timer = setTimeout(() => finishWithdraw(), HOLD_MS);
+      return () => clearTimeout(timer);
+    }
+    finishWithdraw();
+  }, [withdraw, withdrawBlocked, waitForProjection]);
   const withdrawById = (row: Row, del: boolean) => {
+    if (cancelQueued?.(row.id)) return void remove(row, del);
     const target = session;
     const targetDraftKey = draftKey;
     const targetRestore = onRestoreQueued ?? restoreQueued;
@@ -489,31 +514,6 @@ function QueuePanelBody({
       return ctx.isMountedRun();
     }).then((ok) => { if (ok) toBox(!del); });
   };
-  const act = (row: Row, del: boolean) => {
-    if (row.i >= 0 || cancelQueued?.(row.id)) remove(row, del);
-    else if (byId) withdrawById(row, del);
-    else setWithdraw({ id: row.id, del });
-  };
-  const localWithdraw = withdraw && optimistic.find((p) => p.id === withdraw.id);
-  const confirmedWithdraw = withdraw && ownRows.find((row) => row.id === withdraw.id);
-  // A confirmed edit still needs a stable server queue for its keep indexes.
-  const withdrawBlocked = Boolean(localWithdraw?.posting || (confirmedWithdraw && optimistic.length > 0));
-  const waitForProjection = Boolean(localWithdraw && activityOf(session) === "working");
-  const finishWithdraw = useEffectEvent(() => {
-    if (!withdraw || withdrawBlocked) return;
-    setWithdraw(null);
-    const row = confirmedWithdraw ?? (localWithdraw && { ...localWithdraw, i: -1, own: true });
-    if (row && editable) remove(row, withdraw.del);
-  });
-  useEffect(() => {
-    if (!withdraw || withdrawBlocked) return;
-    // The queue push can follow the HTTP reply. Use the normal edit if it arrives during the settle window.
-    if (waitForProjection) {
-      const timer = setTimeout(() => finishWithdraw(), HOLD_MS);
-      return () => clearTimeout(timer);
-    }
-    finishWithdraw();
-  }, [withdraw, withdrawBlocked, waitForProjection]);
   const reorder = (keep: number[] | null, id: string) => {
     if (!keep) return;
     const mine = { order: keep, queue: queueKey };
@@ -670,8 +670,8 @@ function QueuePanelBody({
       onKey={(e) => keyMove(e, row)}
       onPointerDown={(e) => startDrag(e, row)}
       onSendNow={() => sendNow(row)}
-      onEdit={() => act(row, false)}
-      onDelete={() => act(row, true)}
+      onEdit={() => (byId ? withdrawById : act)(row, false)}
+      onDelete={() => (byId ? withdrawById : act)(row, true)}
     />
   );
   // The messages other conversations sent in: one line while collapsed, their read-only rows when opened (#6394).
