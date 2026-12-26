@@ -397,6 +397,192 @@ class HubChatRepositoryBackgroundFoldTest {
         }
     }
 
+    @Test
+    fun olderPagePublishesItemsAndTimelineMetadataAtomicallyWithoutFlicker() = runBlocking {
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.Default)
+        val initialMeta = persona.core.contracts.generated.TimelineEntryMeta(
+            id = persona.core.contracts.generated.TimelineEntryID("transcript:round:init-20"),
+            classId = persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup,
+            eligibility = persona.core.contracts.generated.TimelineEligibility.Movable,
+            anchor = persona.core.contracts.generated.TimelineAnchor(
+                sourceKind = persona.core.contracts.generated.TimelineSourceKind.Transcript,
+                seq = 20L, throughSeq = 21L,
+            ),
+        )
+        val olderMeta = persona.core.contracts.generated.TimelineEntryMeta(
+            id = persona.core.contracts.generated.TimelineEntryID("transcript:round:older-5"),
+            classId = persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup,
+            eligibility = persona.core.contracts.generated.TimelineEligibility.Movable,
+            anchor = persona.core.contracts.generated.TimelineAnchor(
+                sourceKind = persona.core.contracts.generated.TimelineSourceKind.Transcript,
+                seq = 5L, throughSeq = 6L,
+            ),
+        )
+        val transport = FakeChatTransport().apply {
+            fetch = { query ->
+                when {
+                    query.afterSeq != null -> ItemsResponse(
+                        items = emptyList(),
+                        fromSeq = query.afterSeq, toSeq = query.afterSeq, history = "hist-1", moreAfter = false,
+                    )
+                    query.beforeSeq != null -> ItemsResponse(
+                        items = listOf(Item("older-5", 5, role = "user", kind = "text", text = "older")),
+                        hasMore = false, fromSeq = 5, toSeq = 5, history = "hist-1",
+                        timelineEntries = listOf(olderMeta),
+                    )
+                    else -> ItemsResponse(
+                        items = listOf(Item("init-20", 20, role = "user", kind = "text", text = "initial")),
+                        hasMore = true, fromSeq = 20, toSeq = 20, history = "hist-1",
+                        timelineEntries = listOf(initialMeta),
+                    )
+                }
+            }
+        }
+        val repo = HubChatRepository(
+            transport = transport,
+            connection = FakeConnection(),
+            cache = FakeItemsCache(CachedChat()),
+            sessions = FakeSessions(),
+            scope = scope,
+            continuityFactory = { chat, applied -> AsyncTestContinuityAdapter(chat, applied) },
+        )
+        repo.setBackgroundFoldPolicy(
+            key,
+            persona.core.contracts.api.BackgroundFoldRequest.Timeline(
+                setOf(persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup),
+            ),
+        )
+        val snapshots = CopyOnWriteArrayList<ChatSnapshot>()
+        val observer: Job = scope.launch(Dispatchers.Unconfined) { repo.observe(key).collect { snapshots += it } }
+        try {
+            awaitUntil { snapshots.any { it.items.any { item -> item.id == "init-20" } } }
+            val epochBeforeOlder = snapshots.last().pageEpoch
+
+            repo.loadOlder(key)
+            awaitUntil { snapshots.any { it.items.any { item -> item.id == "older-5" } } }
+
+            assertTrue(
+                "expected at least one snapshot containing older-5",
+                snapshots.any { it.items.any { item -> item.id == "older-5" } },
+            )
+            snapshots.forEachIndexed { index, snapshot ->
+                val hasOlderItem = snapshot.items.any { it.id == "older-5" }
+                val metaIds = snapshot.timelineEntries.map { it.id.raw }.toSet()
+                val hasOlderMeta = "transcript:round:older-5" in metaIds
+                assertEquals(
+                    "snapshot[$index] must pair older-5 item and timeline metadata atomically: items=${snapshot.items.map { it.id }}, meta=$metaIds",
+                    hasOlderItem,
+                    hasOlderMeta,
+                )
+                if (hasOlderItem) {
+                    assertTrue(
+                        "snapshot[$index] must preserve initial metadata when older page merges: meta=$metaIds",
+                        "transcript:round:init-20" in metaIds,
+                    )
+                }
+            }
+            val finalSnapshot = snapshots.last()
+            assertEquals("loadOlder must not advance pageEpoch", epochBeforeOlder, finalSnapshot.pageEpoch)
+            assertFalse("loadOlder must not flip liveUpdatedAfterPage", finalSnapshot.liveUpdatedAfterPage)
+        } finally {
+            observer.cancelAndJoin()
+            job.cancel()
+        }
+    }
+
+    @Test
+    fun initialAndRefreshPublishItemsAndTimelineMetadataAtomicallyWithoutFlicker() = runBlocking {
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.Default)
+        var latestFetchCount = 0
+        val initialMeta = persona.core.contracts.generated.TimelineEntryMeta(
+            id = persona.core.contracts.generated.TimelineEntryID("transcript:round:init-20"),
+            classId = persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup,
+            eligibility = persona.core.contracts.generated.TimelineEligibility.Movable,
+            anchor = persona.core.contracts.generated.TimelineAnchor(
+                sourceKind = persona.core.contracts.generated.TimelineSourceKind.Transcript,
+                seq = 20L, throughSeq = 21L,
+            ),
+        )
+        val refreshedMeta = persona.core.contracts.generated.TimelineEntryMeta(
+            id = persona.core.contracts.generated.TimelineEntryID("transcript:round:refresh-30"),
+            classId = persona.core.contracts.generated.TimelineEntryClass.Supervision,
+            eligibility = persona.core.contracts.generated.TimelineEligibility.Movable,
+            anchor = persona.core.contracts.generated.TimelineAnchor(
+                sourceKind = persona.core.contracts.generated.TimelineSourceKind.Transcript,
+                seq = 30L, throughSeq = 31L,
+            ),
+        )
+        val transport = FakeChatTransport().apply {
+            fetch = { query ->
+                if (query.afterSeq != null) {
+                    val hist = if (latestFetchCount <= 1) "hist-1" else "hist-2"
+                    ItemsResponse(
+                        items = emptyList(),
+                        fromSeq = query.afterSeq, toSeq = query.afterSeq, history = hist, moreAfter = false,
+                    )
+                } else {
+                    latestFetchCount++
+                    if (latestFetchCount == 1) {
+                        ItemsResponse(
+                            items = listOf(Item("init-20", 20, role = "user", kind = "text", text = "v1")),
+                            hasMore = false, fromSeq = 20, toSeq = 20, history = "hist-1",
+                            timelineEntries = listOf(initialMeta),
+                        )
+                    } else {
+                        ItemsResponse(
+                            items = listOf(Item("refresh-30", 30, role = "user", kind = "text", text = "v2")),
+                            hasMore = false, fromSeq = 30, toSeq = 30, history = "hist-2",
+                            timelineEntries = listOf(refreshedMeta),
+                        )
+                    }
+                }
+            }
+        }
+        val repo = HubChatRepository(
+            transport = transport,
+            connection = FakeConnection(),
+            cache = FakeItemsCache(CachedChat()),
+            sessions = FakeSessions(),
+            scope = scope,
+            continuityFactory = { chat, applied -> AsyncTestContinuityAdapter(chat, applied) },
+        )
+        repo.setBackgroundFoldPolicy(
+            key,
+            persona.core.contracts.api.BackgroundFoldRequest.Timeline(
+                setOf(persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup),
+            ),
+        )
+        val snapshots = CopyOnWriteArrayList<ChatSnapshot>()
+        val observer: Job = scope.launch(Dispatchers.Unconfined) { repo.observe(key).collect { snapshots += it } }
+        try {
+            awaitUntil { snapshots.any { it.items.any { item -> item.id == "init-20" } } }
+            repo.retryLatest(key)
+            awaitUntil { snapshots.any { it.items.any { item -> item.id == "refresh-30" } } }
+
+            assertTrue(snapshots.any { it.items.any { item -> item.id == "init-20" } })
+            assertTrue(snapshots.any { it.items.any { item -> item.id == "refresh-30" } })
+            snapshots.forEachIndexed { index, snapshot ->
+                val itemIds = snapshot.items.map { it.id }.toSet()
+                val metaIds = snapshot.timelineEntries.map { it.id.raw }.toSet()
+                assertEquals(
+                    "snapshot[$index] must pair init-20 item and metadata atomically: items=$itemIds, meta=$metaIds",
+                    "init-20" in itemIds,
+                    "transcript:round:init-20" in metaIds,
+                )
+                assertEquals(
+                    "snapshot[$index] must pair refresh-30 item and metadata atomically: items=$itemIds, meta=$metaIds",
+                    "refresh-30" in itemIds,
+                    "transcript:round:refresh-30" in metaIds,
+                )
+            }
+        } finally {
+            observer.cancelAndJoin()
+            job.cancel()
+        }
+    }
+
     private class AsyncTestContinuityAdapter(
         chat: String,
         private val onApplied: (ContinuityAdapter.Applied) -> Unit,
