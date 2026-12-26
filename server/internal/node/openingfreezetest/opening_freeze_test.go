@@ -43,6 +43,9 @@ func TestMain(tests *testing.M) {
 	if len(os.Args) > 2 && os.Args[1] == "mcp-list" {
 		os.Exit(listToolsOverMCP(os.Args[2]))
 	}
+	if len(os.Args) > 2 && os.Args[1] == "relay" {
+		os.Exit(relay(os.Args[2:]))
+	}
 	os.Exit(tests.Run())
 }
 
