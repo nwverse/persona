@@ -217,9 +217,7 @@ func (f *feedConn) handleEnd(frame feedFrame) bool {
 			return false
 		}
 	}
-	closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(f.ctx), 5*time.Second)
-	_ = f.s.CloseLiveTranscription(closeCtx, f.id)
-	closeCancel()
+	_ = f.s.CloseLiveTranscription(context.WithoutCancel(f.ctx), f.id)
 	// Terminal end ack carries the end timestamp (Wave C1a ordering).
 	if err := f.writeEvent(feedEvent{Type: "ack", At: at}); err != nil {
 		return false
@@ -267,7 +265,7 @@ func (s *Service) acceptFeedAudio(f *feedConn, pcm []byte) bool {
 	pos := f.pos
 	f.mu.Unlock()
 	s.bumpAudioPos(f.id, pos)
-	s.writeLiveAudio(f.ctx, f.id, pcm)
+	s.writeLiveAudio(f.ctx, f.id, from, pcm)
 	_ = f.writeEvent(feedEvent{Type: "ack", At: float64(pos) / audioRate})
 	return true
 }
@@ -311,6 +309,23 @@ func (f *feedConn) writeEvent(ev feedEvent) error {
 func (s *Service) emitEventSink(id string, ev feedEvent) {
 	if s.eventSink != nil {
 		s.eventSink(id, ev)
+	}
+}
+
+// EndFeeds tells recording id's open feeds that they are over for code (recording_stopped: the hub ended it, so the
+// bot leaves) and closes them. No audio is taken from them after it.
+func (s *Service) EndFeeds(id, code string) {
+	s.feedMu.Lock()
+	var feeds []*feedConn
+	for f := range s.feeds {
+		if f.id == id {
+			feeds = append(feeds, f)
+		}
+	}
+	s.feedMu.Unlock()
+	for _, f := range feeds {
+		_ = f.writeEvent(feedEvent{Type: "error", Code: code, Fatal: true})
+		go func() { _ = f.conn.Close(websocket.StatusNormalClosure, code) }() // waits for the peer's close
 	}
 }
 

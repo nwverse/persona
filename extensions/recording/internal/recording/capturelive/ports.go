@@ -44,6 +44,7 @@ type AudioStore interface {
 // directly; tests inject fakes.
 type DocWriter interface {
 	PutRecording(ctx context.Context, req docwriter.PutRecordingRequest) (*docwriter.WriteOutcome, error)
+	MergeTranscriptionTimeline(ctx context.Context, id string, t *docwriter.MeetingTimeline) error
 	AddArtifact(ctx context.Context, id string, in docwriter.ArtifactInput) (*docwriter.ArtifactOutcome, error)
 }
 
@@ -85,6 +86,7 @@ type config struct {
 	ownerAsked      OwnerAskedHandler
 	eventSink       LiveEventSink
 	hubSegments     HubSegmentsLoader
+	liveHints       LiveHints
 	maxRequestBytes int64
 }
 
@@ -152,6 +154,11 @@ type HubSegmentsLoader func(ctx context.Context, id string) ([]livealgo.Transcri
 // offset-aware final replay from durable PCM.
 func WithHubSegments(loader HubSegmentsLoader) Option {
 	return func(c *config) { c.hubSegments = loader }
+}
+
+// WithLiveHints supplies the language and spellings a live job starts with.
+func WithLiveHints(hints LiveHints) Option {
+	return func(c *config) { c.liveHints = hints }
 }
 
 // WithMaxRequestBytes overrides the request body cap (tests).
