@@ -223,7 +223,8 @@ func (m *Machine) handleSpooledNotify(ctx context.Context, id, method string, pa
 		}
 	}
 	out, err := m.passOn(ctx, method, params)
-	dropped := errors.Is(err, rpc.ErrDropped)
+	// The hub may have it: the link to it dropped, or the node's connection (ctx is its) ended before the answer.
+	dropped := errors.Is(err, rpc.ErrDropped) || err != nil && ctx.Err() != nil && !errors.Is(err, rpc.ErrNotSent)
 	delivered := err == nil || dropped
 	if delivered && st != nil {
 		record := func() {

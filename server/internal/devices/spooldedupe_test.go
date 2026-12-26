@@ -582,6 +582,30 @@ func TestLiveNotifyThatMayHaveGoneOutIsWrittenFirst(t *testing.T) {
 	}
 }
 
+// So may one whose node's connection ended while the hub was asked: the hub alerts all the same. Its replay is a repeat.
+func TestNotifyWhoseConnectionEndedMeanwhileIsNotSentTwice(t *testing.T) {
+	for name, tc := range map[string]struct {
+		err  error
+		sent int
+	}{"the hub was asked": {context.Canceled, 1}, "nothing went out": {rpc.ErrNotSent, 2}} {
+		d := newTestDevices(t)
+		connection, end := context.WithCancel(t.Context())
+		asked := 0
+		d.opts.Hub.(*fakeHost).request = func(context.Context, devicewire.NodeCall) (json.RawMessage, error) {
+			if asked++; asked == 1 {
+				end()
+				return nil, tc.err
+			}
+			return json.RawMessage(`{"sent":true}`), nil
+		}
+		m := newMachine(d, MachineConfig{ID: "box", Name: "Box", Kind: "ssh", SSHHost: "box.invalid"})
+		_, _ = m.onRequest(connection, "notify", json.RawMessage(`{"title":"t","spool_live":true,"spool_id":"n1"}`))
+		if _, err := m.onRequest(t.Context(), "notify", json.RawMessage(`{"title":"t","spool_id":"n1"}`)); err != nil || asked != tc.sent {
+			t.Errorf("%s: %v, the hub asked %d times, want %d", name, err, asked, tc.sent)
+		}
+	}
+}
+
 // Only an id that still counts and had to go makes the manager ask the database again.
 func TestExpiredSpoolIDsLeaveQuietly(t *testing.T) {
 	var s spoolSeen

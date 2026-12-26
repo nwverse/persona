@@ -1069,7 +1069,11 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 		n.replayed = make(chan struct{})
 		go func() {
 			n.replaySpool(ctx, n.spool)
-			n.replay().RetryNotifications(ctx, n.spool) // what the manager did not take, or the last connection kept late
+			select {
+			case <-n.stateReady: // what the manager did not take, or the last connection kept late
+				n.replay().RetryNotifications(ctx, n.spool)
+			case <-ctx.Done():
+			}
 		}()
 	}
 }
