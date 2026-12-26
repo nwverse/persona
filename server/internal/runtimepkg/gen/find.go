@@ -9,17 +9,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
 
 // commitsLooked is how many commits that touched integrations/ find goes back.
 const commitsLooked = 300
 
-var frame = regexp.MustCompile(`([^\s(]+):(\d+):(\d+)\)?$`)
+var frame = lazyre.New(`([^\s(]+):(\d+):(\d+)\)?$`)
 
 // find writes where in integrations/ the places in a runtime package are that a stack trace names, each
 // <file>:<line>:<column>. The package is the one with this hash (or these first digits of it): of the sources in src, or
