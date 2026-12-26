@@ -413,22 +413,23 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if (startedNew || refreshed) && isAgy && !remote && origin != originInbox && h.openingRecord() { // a remote agent cannot read local skill files
 		nextOpening = nodeassistant.WithRuntimeSkills(nextOpening, cwd, n.logf)
 	}
-	// Only the policy's wording changed for the role the runtime already runs (legacy sessions or post-compaction):
-	// deliver on the running policy while working and apply the new text once idle.
-	revision := supportsPolicy && id != "" && known && roleKnown && prompts.SameRolePolicyRevision(prevPolicy, policy, st.SupervisionRole, role)
-	revisionDeferred := false
-	if supportsPolicy && id != "" && known && (refreshed || prevFixed != effFixed || prevPolicy != policy || st.StyleInstructions != style || st.SystemPrompt != customPrompt) && n.runtimeStatus(h, id) == proto.StatusWorking {
-		if prevPolicy != policy && !revision && !(roleKnown && policy != "" && nodeassistant.FirstRegistrationBaseline(st.SupervisionRole, prevPolicy)) {
+	openingPending := supportsPolicy && !noOwnerData && id != "" && known && (refreshed || prevFixed != effFixed || prevPolicy != policy || st.StyleInstructions != style || st.SystemPrompt != customPrompt)
+	revision := roleKnown && prompts.SameRolePolicyRevision(prevPolicy, policy, st.SupervisionRole, role)
+	canDefer := prevPolicy == policy || revision || (roleKnown && policy != "" && nodeassistant.FirstRegistrationBaseline(st.SupervisionRole, prevPolicy))
+	deferOpening := func() {
+		if prevPolicy != policy {
+			n.logf("assistant %s: %s", short(id), nodeassistant.DeferredPolicyNotice(revision, role))
+		}
+		effFixed, policy, style, customPrompt = prevFixed, prevPolicy, st.StyleInstructions, st.SystemPrompt
+		nextOpening, openingPending, roleKnown = nil, false, false
+	}
+	if openingPending && n.runtimeStatus(h, id) == proto.StatusWorking {
+		if !canDefer {
 			n.logf("assistant %s: refused a message: its task follow-up role changed (%q to %q) while the runtime works", short(id), st.SupervisionRole, role)
 			return "", refusal(assistantwire.CodeConversationBusy, i18n.T(i18n.From(ctx), "rpc-errors.assistant_supervision_busy"), nil)
 		}
-		if prevPolicy != policy {
-			revisionDeferred = true
-			n.logf("assistant %s: %s", short(id), nodeassistant.DeferredPolicyNotice(revision, role))
-		}
-		effFixed, policy, style, customPrompt, nextOpening = prevFixed, prevPolicy, st.StyleInstructions, st.SystemPrompt, nil
+		deferOpening()
 	}
-	// Fold the effective opening (deferred revisions included) into the execution the warm circuit binds.
 	execMeta.Execution = nodeassistant.EffectiveCacheWarmExecution(execMeta.Execution, policy, style, customPrompt)
 	execMeta.Execution.FixedInstructions = effFixed
 	opening := cmp.Or(nextOpening, st.Opening) // the stored one: no record, or a refresh put off until the runtime is idle
@@ -1046,17 +1047,18 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if main && isAgy && !writeProfile.Sandboxed() {
 		h.writeSandboxed.Delete(id)
 	}
+	restoreTools := func() {}
 	if refreshed && nextOpening != nil {
-		h.toolLists.Drop(id) // the runtime loads the session again (runtimeOpening): its MCP servers list the current tools
+		restoreTools = h.toolLists.Drop(id) // the runtime loads the session again (runtimeOpening): its MCP servers list the current tools
 	}
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.send", id)
 	err := telemetry.NodeSendOf(ctx).Runtime(&said, func() error { return h.peer.Call(cctx, "session.send", params, &said) })
-	if err != nil && revision && !revisionDeferred && supportsPolicy && !noOwnerData && rpcCode(err) == assistantwire.CodeConversationBusy {
-		// The runtime still works although its row did not say so: send on the running policy without advancing opening.
-		policy, style, customPrompt, revisionDeferred, nextOpening = prevPolicy, st.StyleInstructions, st.SystemPrompt, true, nil
-		params["supervision_instructions"] = nodeassistant.JoinOpeningSystemLayer(prevFixed, policy, style, customPrompt, st.Opening.SkillList())
+	if err != nil && openingPending && canDefer && rpcCode(err) == assistantwire.CodeConversationBusy &&
+		sessionexec.ConfirmedNotDelivered(runtimeextras.NormalizeAgyPreExecError(isAgy, err, cmp.Or(launcher, agyAgent))) {
+		deferOpening()
+		restoreTools()
+		params["supervision_instructions"] = nodeassistant.JoinOpeningSystemLayer(effFixed, policy, style, customPrompt, st.Opening.SkillList())
 		nodeassistant.ApplyRuntimeOpening(tellOpening, params, st.Opening, cwd)
-		n.logf("assistant %s: the runtime refused a revised supervision policy text for the same role (%s) while it works: sent again on the current text", short(id), role)
 		if cerr := checkAssistantSendRO(requestedSendMode); cerr != nil {
 			finishAgy(cerr, false)
 			if !command {
@@ -1144,6 +1146,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	if err = runtimeextras.NormalizeAgyPreExecError(isAgy, err, cmp.Or(launcher, agyAgent)); err != nil {
 		n.logRuntimeSendErr(h, "session.send", id, err)
+		if sessionexec.ConfirmedNotDelivered(err) {
+			restoreTools() // it still runs on the stored opening
+		}
 		if origin == originInbox && !startedNew && originChanged && resumePendingOrigin != nil {
 			if attestedID, attested := n.runtimes.abortOriginStartIfUnattested(resumePendingOrigin); attested && attestedID == id {
 				n.closeUnattestedRuntimeSession(ctx, h, id)

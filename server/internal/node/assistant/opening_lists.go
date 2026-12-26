@@ -123,11 +123,20 @@ func (l *ListedTools) List(id string) string {
 	return l.lists[id].list
 }
 
-// Drop forgets conversation id's list: its process lists the tools again.
-func (l *ListedTools) Drop(id string) {
+// Drop forgets conversation id's list: its process lists the tools again. restore puts it back when the process was
+// refused that and keeps running with it.
+func (l *ListedTools) Drop(id string) (restore func()) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	kept, listed := l.lists[id]
 	delete(l.lists, id)
+	return func() {
+		if listed {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.lists[id] = kept
+		}
+	}
 }
 
 // runtimeOpening is what a runtime with caps.opening_record is told of a conversation's opening record beside
