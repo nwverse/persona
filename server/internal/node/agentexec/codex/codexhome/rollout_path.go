@@ -99,6 +99,9 @@ func resolveScopePath(raw string) (string, bool) {
 			done = filepath.Dir(done)
 			continue
 		}
+		if runtime.GOOS == "windows" && strings.TrimRight(c, ". ") != c {
+			return "", false
+		}
 		if unresolved {
 			done = filepath.Join(done, c)
 			continue
