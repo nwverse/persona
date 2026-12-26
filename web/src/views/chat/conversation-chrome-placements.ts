@@ -6,6 +6,8 @@
 import { shellProjection, type ShellContribution } from "../../core/ui-contracts";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
 import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { releasedConversationChromeSpec } from "../../lib/ui-placements-released";
+import { resolveRegionPlacements } from "../../lib/ui-placements-resolve";
 import type { UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
 type Banner = Extract<ShellContribution, { role: "banner" }>;
@@ -65,25 +67,17 @@ export function projectConversationChrome(
   placements: PublicPlacements | undefined,
   formFactor: UIPlacementFormFactor,
 ): ProjectedConversationChrome {
+  if (!placements) return DEFAULT_CONVERSATION_CHROME;
   const bucket = shellProjection(placements, formFactor, CONVERSATION_CHROME_REGION);
-  if (!bucket?.entries?.length) return DEFAULT_CONVERSATION_CHROME;
-
-  const hidden = new Set<string>();
-  // The entries the owner pinned, with their visibility (a hidden-by-default entry shows only once pinned).
-  const pinned = new Map<string, UIPlacementVisibility>();
-  for (const entry of bucket.entries) {
-    if (entry.binding?.hosts.includes("web") && entry.visibility === "hidden") {
-      hidden.add(entry.id);
-    } else if (entry.binding?.hosts.includes("web") && entry.visibility === "pinned") {
-      pinned.set(entry.id, entry.visibility);
-    }
-  }
-  if (!hidden.size && !pinned.size) return DEFAULT_CONVERSATION_CHROME;
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedConversationChromeSpec(), {
+    bucket,
+  });
+  if (!resolved.live) return DEFAULT_CONVERSATION_CHROME;
 
   const shown = (id: ConversationChromeEntryID): boolean =>
     conversationChromePlacementBinding.entries[id].defaultVisibility === "hidden"
-      ? pinned.has(id)
-      : !hidden.has(id);
+      ? resolved.visibility[id] === "pinned"
+      : resolved.visibility[id] !== "hidden";
 
   return {
     showNavRail: shown(CONVERSATION_NAV_RAIL),
@@ -93,7 +87,6 @@ export function projectConversationChrome(
     showGoalBar: shown(CONVERSATION_GOAL_BAR),
     showRunningStatusBar: shown(CONVERSATION_RUNNING_STATUS_BAR),
     showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),
-    // Hidden by default: shown only once the owner pins it.
-    showQuestionOutline: pinned.get(CONVERSATION_QUESTION_OUTLINE) === "pinned",
+    showQuestionOutline: resolved.visibility[CONVERSATION_QUESTION_OUTLINE] === "pinned",
   };
 }

@@ -608,6 +608,8 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 		meta.observeUserText(rawText, false)
 		number := func(n int, role, kind string) proto.Item { return mk(n, it.ID, role, kind) }
 		items, read := paseoInput(number, 0, rawText)
+		var imgFrom string
+		var imgSource *proto.MessageSource
 		if !read {
 			items, read = meta.orcaItems(number, 0, rawText, func(n int, words string) []proto.Item {
 				if words = strings.TrimSpace(StripAutomaticPromptContext(words)); words == "" {
@@ -618,7 +620,10 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 				return []proto.Item{u}
 			})
 			if read && len(items) == 0 {
-				rawText = "" // nothing but Orca's context: only pictures are left to show
+				if in, ok := ReadOrcaInput(rawText); ok {
+					imgFrom, imgSource = in.From, in.Source
+				}
+				rawText = "" // nothing but Orca's context or an empty-body envelope: only pictures are left to show
 			}
 		}
 		if read && (len(images) == 0 || attachImages(items, images)) {
@@ -647,6 +652,7 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 			meta.ContextStats.ConversationBytes += int64(len(images)) * imageTokenBytesEstimate
 		}
 		u := mk(0, it.ID, "user", proto.KindText)
+		u.From, u.Source = imgFrom, imgSource
 		u.Queued = midTurn
 		clipUserText(&u, fullText)
 		if visibleParts == 1 {
@@ -655,7 +661,7 @@ func codexItemLines(seq int, ts time.Time, turnID string, it *codexItem, meta *M
 		if meta.codexUserID == "" {
 			meta.codexUserID = u.ID
 		}
-		if meta.FirstUser == "" {
+		if meta.FirstUser == "" && (u.Source == nil || u.Source.Kind != proto.SourceNotice) {
 			meta.FirstUser = u.Text
 		}
 		return []proto.Item{u}
