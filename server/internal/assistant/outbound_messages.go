@@ -106,7 +106,7 @@ func (s *Service) outboundComposers() *outboundcomposeadapt.Component {
 	if c := s.backgroundComponents.outboundCompose.Load(); c != nil {
 		return c
 	}
-	s.backgroundComponents.outboundCompose.CompareAndSwap(nil, outboundcomposeadapt.New(outboundComposeHost{Base: s, s: s}, outboundcomposeadapt.WithHookProviders(s.ext), outboundcomposeadapt.WithModuleSwitchOn(func(id string) bool { return s.moduleRuntime.Current().Switch().On(id) }), outboundcomposeadapt.WithOwnerStyleSamples(func(ctx context.Context, ch, tgt, acct string, grp, bf bool, n int) ([]string, bool) {
+	s.backgroundComponents.outboundCompose.CompareAndSwap(nil, outboundcomposeadapt.New(outboundComposeHost{Base: s, s: s}, outboundcomposeadapt.WithDocPolicy(outboundComposeHost{Base: s, s: s}), outboundcomposeadapt.WithHookProviders(s.ext), outboundcomposeadapt.WithModuleSwitchOn(func(id string) bool { return s.moduleRuntime.Current().Switch().On(id) }), outboundcomposeadapt.WithOwnerStyleSamples(func(ctx context.Context, ch, tgt, acct string, grp, bf bool, n int) ([]string, bool) {
 		if s.knowledge == nil {
 			return nil, false
 		}

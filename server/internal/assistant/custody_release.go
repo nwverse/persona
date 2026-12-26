@@ -61,7 +61,7 @@ func (s *Service) custodyReleaseStop(ctx context.Context, req custodyReleaseRequ
 	am, c := req.Target, req.Session
 	if !authorized {
 		summary := i18n.T(s.lang(ctx), "assistant-tasks.interrupt_summary", i18n.Args{"agent": agentLabel(c), "machine": am.Name})
-		ok, outcome, err := s.confirmOutbound(ctx, req.CallerMachine, req.CallerSession, firstNonEmpty(req.Tool, "agent_interrupt"), "", summary, req.Args)
+		ok, outcome, err := s.confirmOutboundTo(ctx, req.CallerMachine, req.CallerSession, am.ID, c.SessionID, false, firstNonEmpty(req.Tool, "agent_interrupt"), "", summary, req.Args)
 		if err != nil {
 			return custodyReleaseResult{}, err
 		}

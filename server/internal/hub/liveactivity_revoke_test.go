@@ -20,11 +20,9 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				h := newTestHub(t)
-				la := h.live
+				la, t0 := h.live, time.Now()
 				state := FleetState{Phase: "needsYou", NeedsYou: 1, Items: []FleetItem{{ID: "computer/session", Title: "Review changes"}}}
-				la.flush(FleetState{Phase: "working", Working: 1, Assistant: true}, false, false)
-				la.flush(state, false, false)
-				wantLast, wantEpisode, wantEmptyAt, wantDoneSince, wantAnsweredAt := la.SharedState()
+				la.SeedSharedStateForTest(state, 3, t0, t0.Add(time.Second), t0.Add(2*time.Second))
 				for _, id := range []string{"phone", "tablet", "idle", "unreachable", "other"} {
 					credential := "dev_revoked"
 					if id == "other" {
@@ -39,12 +37,12 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 						t.Fatal(err)
 					}
 					la.update(id, func(v *db.LiveActivity) {
-						v.PushToStartToken, v.StartedAt = id+"-start", time.Now()
+						v.PushToStartToken, v.StartedAt = id+"-start", t0
 						if id != "idle" {
 							v.ActivityID, v.PushToken = id+"-activity", id+"-update"
 						}
 					})
-					la.MarkSent(id, state, time.Now(), true)
+					la.SeedDeviceDeliveryForTest(id, []byte("previous state"), t0, 3)
 				}
 				// Revocation must dismiss a running activity even if its preference has since been disabled.
 				if err := h.push.setPrefs("tablet", NotifyPrefs{LiveActivity: false}); err != nil {
@@ -111,17 +109,19 @@ func TestRevokedCredentialEndsOnlyItsLiveActivities(t *testing.T) {
 					t.Fatalf("revocation did not forget exactly its devices: %+v", got)
 				}
 				gotLast, gotEpisode, gotEmptyAt, gotDoneSince, gotAnsweredAt := la.SharedState()
-				gotOther, _ := la.Row("other")
-				if !reflect.DeepEqual(gotLast, wantLast) || gotEpisode != wantEpisode ||
-					!gotEmptyAt.Equal(wantEmptyAt) || !gotDoneSince.Equal(wantDoneSince) || !gotAnsweredAt.Equal(wantAnsweredAt) ||
-					gotOther != other || la.SentCount() != 1 {
+				gotSent, gotSentAt, okSent := la.SentState("other")
+				gotStarted, okStarted := la.StartedEpisode("other")
+				if gotOther, okRow := la.Row("other"); !reflect.DeepEqual(gotLast, state) || gotEpisode != 3 ||
+					gotEmptyAt.IsZero() || !gotEmptyAt.Equal(t0) || gotDoneSince.IsZero() || !gotDoneSince.Equal(t0.Add(time.Second)) ||
+					gotAnsweredAt.IsZero() || !gotAnsweredAt.Equal(t0.Add(2*time.Second)) || !okRow || gotOther != other ||
+					!okSent || string(gotSent) != "previous state" || !gotSentAt.Equal(t0) || !okStarted || gotStarted != 3 ||
+					la.RowCount() != 1 || la.SentCount() != 1 || la.SentAtCount() != 1 || la.StartedCount() != 1 {
 					t.Fatal("revocation changed shared fleet state or retained revoked device state")
 				}
 				h.revoked("dev_revoked")
 				h.revoked("")
 				synctest.Wait()
-				gotOther, _ = la.Row("other")
-				if len(requests) != 2 || gotOther != other {
+				if gotOther, _ := la.Row("other"); len(requests) != 2 || gotOther != other {
 					t.Fatal("repeated or empty revocation sent more pushes or changed another activity")
 				}
 			})

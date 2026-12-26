@@ -31,6 +31,20 @@ type notifyGatePorts struct {
 // NewNotifyGate constructs the decision-rights gate on the root's narrow ports. quiet is the Service's low-distraction
 // override, and the two card sources and run lead stay the root's existing push policy values.
 func NewNotifyGate(base platform.Base, p NotifyGatePorts, quiet *notifygate.Quiet, scheduledCard, ownerAskedCard string, runLead time.Duration) *notifygate.Component {
+	requirePorts("NewNotifyGate",
+		portCheck{"Base", base != nil},
+		portCheck{"Quiet", quiet != nil},
+		portCheck{"AttentionNow", p.AttentionNow != nil},
+		portCheck{"ConversationSpace", p.ConversationSpace != nil},
+		portCheck{"InboxOrigin", p.InboxOrigin != nil},
+		portCheck{"IsMain", p.IsMain != nil},
+		portCheck{"MainAndSupervisor", p.MainAndSupervisor != nil},
+		portCheck{"OwnerSubscribedExternalWatch", p.OwnerSubscribedExternalWatch != nil},
+		portCheck{"Quotes", p.Quotes != nil},
+		portCheck{"Schedule", p.Schedule != nil},
+		portCheck{"TaskOrigin", p.TaskOrigin != nil},
+		portCheck{"Tracks", p.Tracks != nil},
+	)
 	return notifygate.New(notifyGateHost{Base: base, notifyGatePorts: p}, quiet, scheduledCard, ownerAskedCard, runLead)
 }
 

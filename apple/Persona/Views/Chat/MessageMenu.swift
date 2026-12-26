@@ -40,6 +40,8 @@ final class MessageMenu {
     @ObservationIgnored var source: () -> String = { "" }
     /// The answering session, read when making a share card because it may arrive after the menu is bound.
     @ObservationIgnored var session: () -> Session? = { nil }
+    /// The chat's transcript items, read on demand when an action fires so message rows never observe `store.items` (P5).
+    @ObservationIgnored var items: () -> [Item] = { [] }
     /// Quote: the text, the message's id, whether it is the user's own, and the part quoted (nil: the whole message;
     /// `ContextRef.selectionPart`: words picked in Select Text).
     @ObservationIgnored var quote: ((String, String, Bool, String?) -> Void)?
@@ -65,6 +67,35 @@ final class MessageMenu {
     @ObservationIgnored var rewindItemBlock: ((String) -> String?)?
     /// What the chat's session offers once it is tapped (#6294, #18238, `Rewind.offer`): its own lines, the files too.
     @ObservationIgnored var rewindOffer: () -> Rewind.Offer = { .init() }
+    /// Rewind to any point (`rewind_any_point`), whoever wrote the message: whether this one can be, or nil where the
+    /// conversation does not offer it and only the rules above apply. The item is looked up by its id when it is not given.
+    @ObservationIgnored var rewindsToPoint: (String, Item?) -> Bool? = { _, _ in nil }
+    /// The point whose Rewind was tapped: the chat shows the confirmation (`RewindPointSheet`).
+    var rewindPoint: RewindStart?
+    /// The conversation Rewind takes back. nil: a sub-Agent's transcript or the read-only Background activity is on screen,
+    /// whose messages are no place to rewind the conversation behind them from.
+    private(set) var rewindKey: SessionKey?
+    private(set) var offersRewind = true
+
+    /// What the chat shows now. A rewind asked about for another conversation closes, and so does a message lifted there:
+    /// its bar would act on this one.
+    func shows(_ key: SessionKey, viewing: Subagent?, readOnly: Bool) {
+        let target = viewing == nil && !readOnly ? key : nil
+        if target != rewindKey { (rewindPoint, rewinding) = (nil, nil) }
+        let shown = [key.group, key.machineID, key.sessionID, viewing?.id ?? ""]
+        if shown != self.shown {
+            stopReading() // what waited for the rest of a message was asked for in the last one
+            more = nil
+            close()
+        }
+        self.shown = shown
+        (rewindKey, offersRewind) = (target, target != nil)
+    }
+
+    /// Branch, for after a sheet about `key` has gone: the chat may show another conversation by then, whose `fork` it is.
+    func branching(from key: SessionKey) -> ((String) -> Void)? { rewindKey == key ? fork : nil }
+
+    func askRewind(to id: String) { rewindPoint = rewindKey.map { RewindStart(key: $0, id: id) } }
     /// The message of yours whose Rewind was tapped: the chat asks what to restore (a dialog of the page, like `more`).
     var rewinding: RewindAsk?
     /// The reply whose ⋯ was tapped: the chat shows its menu (a dialog of the page, not of the bar, which the list's
@@ -81,6 +112,11 @@ final class MessageMenu {
     /// A message row's coordinate space (`messageActionBar`): the press is reported in it, where the bar is placed, not
     /// in the pressed bubble's, which sits at the right of the row for your own messages (#501).
     static let row = "message-menu-row"
+    @ObservationIgnored private var shown: [String] = []
+    /// A shortcut's or a swipe's read of a cut message, with nothing lifted.
+    @ObservationIgnored private var reading: Task<Void, Never>?
+    /// What was tapped in a lifted message's bar before the rest of the message was read; the last tap counts.
+    @ObservationIgnored private var waiting: ((MessageBarInfo) -> Void)?
     @ObservationIgnored private var pressing = false
     @ObservationIgnored private var pressEnded = Date.distantPast
     #if os(iOS)
@@ -103,9 +139,15 @@ final class MessageMenu {
     }
 
     private func confirmCopy() {
+        stopReading()
         Haptics.success()
         #if os(iOS)
-        let toast = Toast(String(localized: "Copied to clipboard"), style: .success, duration: .milliseconds(1_200))
+        say(Toast(String(localized: "Copied to clipboard"), style: .success, duration: .milliseconds(1_200)))
+        #endif
+    }
+
+    #if os(iOS)
+    private func say(_ toast: Toast) {
         copyToastTask?.cancel()
         copyToast = toast
         AccessibilityNotification.Announcement(toast.message).post()
@@ -114,10 +156,8 @@ final class MessageMenu {
             guard !Task.isCancelled else { return }
             self?.clearCopyToast()
         }
-        #endif
     }
 
-    #if os(iOS)
     func clearCopyToast() {
         copyToastTask?.cancel()
         copyToastTask = nil
@@ -125,11 +165,20 @@ final class MessageMenu {
     }
     #endif
 
-    func shareMessage(text: String, isUser: Bool, date: Date?) -> ShareMessage {
+    /// `words` with companion HTML pages of `bar`'s reply appended (`ReplyPage.withPageNames`, #41874).
+    func textWithPages(_ words: String, for bar: MessageBarInfo) -> String {
+        guard !bar.isUser else { return words }
+        let transcript = items()
+        let reply = bar.starItem ?? transcript.first { $0.id == bar.id }
+        return ReplyPage.withPageNames(words, reply: reply, in: transcript)
+    }
+
+    func shareMessage(text: String, isUser: Bool, date: Date?, sharedText: String? = nil) -> ShareMessage {
         let session = session()
         return ShareMessage(text: text, isUser: isUser, source: source(), date: date,
                             agent: session?.agentLabel ?? "Claude", showsTerminalMark: session?.isTraex == true,
-                            prefersLetterMark: AgentKind.prefersLetterMark(for: session))    }
+                            prefersLetterMark: AgentKind.prefersLetterMark(for: session), sharedText: sharedText)
+    }
 
     func pressChanged(_ state: UIGestureRecognizer.State) {
         switch state {
@@ -153,6 +202,7 @@ final class MessageMenu {
 
     func close() {
         selectAfterLift = nil
+        waiting = nil
         if selected != nil || lift != nil || inPlace != nil || link != nil {
             withAnimation(Theme.Motion.conceal) {
                 selected = nil
@@ -167,9 +217,78 @@ final class MessageMenu {
     /// message drawn in parts stays as it is, its parts near the screen laid out (#5291): the text view over them holds
     /// all of its words.
     func selectInPlace(at point: CGPoint?) {
-        guard lift != nil else { return }
+        guard let lift else { return }
+        // All of them then: the words move as the rest comes in.
+        guard lift.bar.rest == nil else { return readLift { [weak self] _ in self?.selectInPlace(at: nil) } }
         Haptics.tap()
         withAnimation(Theme.Motion.state) { inPlace = InPlaceSelect(at: point) }
+    }
+
+    /// Runs `act` with all of a message's words, never with the start of one the page cut: at once, or once the rest is
+    /// read. Until then the lifted message's bar says so, or a toast where nothing is lifted, and why when it can't be.
+    /// Only the last thing asked for runs.
+    func withWhole(_ bar: MessageBarInfo, then act: @escaping (MessageBarInfo) -> Void) {
+        stopReading()
+        guard let rest = bar.rest else { return act(bar) }
+        if lift?.bar.id == bar.id { return readLift(then: act) }
+        #if os(iOS)
+        say(Toast(String(localized: "Loading the whole message…"), duration: .seconds(60)))
+        #endif
+        reading = Task { [weak self] in
+            let result: Result<String, Error>
+            do { result = .success(try await rest.read()) } catch { result = .failure(error) }
+            guard !Task.isCancelled, let self else { return }
+            reading = nil
+            #if os(iOS)
+            clearCopyToast()
+            #endif
+            switch result {
+            case .success(let raw): act(bar.whole(raw))
+            case .failure(let error):
+                Haptics.error()
+                #if os(iOS)
+                say(Toast(String(localized: "Couldn't load the whole message: \(MessageRest.failure(error))"), style: .error))
+                #endif
+            }
+        }
+    }
+
+    /// Reads the rest of the lifted message, and again after a failure; then runs what was tapped meanwhile.
+    func readLift(then act: ((MessageBarInfo) -> Void)? = nil) {
+        guard let id = lift?.id, let rest = lift?.bar.rest else { return }
+        if let act { waiting = act }
+        guard lift?.reading != .reading else { return }
+        lift?.reading = .reading
+        Task { [weak self] in
+            do {
+                let raw = try await rest.read()
+                guard let self, lift?.id == id, let bar = lift?.bar.whole(raw) else { return }
+                withAnimation(Theme.Motion.state) {
+                    lift?.bar = bar
+                    lift?.reading = .read(raw)
+                }
+                let act = waiting
+                waiting = nil
+                act?(bar)
+            } catch {
+                guard let self, lift?.id == id else { return }
+                waiting = nil
+                let why = MessageRest.failure(error)
+                lift?.reading = .failed(why)
+                AccessibilityNotification.Announcement(why).post()
+            }
+        }
+    }
+
+    /// Something else was asked for: what waits for the rest of a message does not run any more.
+    func stopReading() {
+        waiting = nil
+        guard let reading else { return }
+        reading.cancel()
+        self.reading = nil
+        #if os(iOS)
+        clearCopyToast()
+        #endif
     }
 
     /// Back to the lifted message with its bar.
@@ -208,6 +327,12 @@ struct RewindAsk: Identifiable, Equatable {
     var id: String
     var text: String
     var restore: Rewind.Restore? = nil
+}
+
+/// Where a rewind to any point starts: the item its confirmation is about, in the conversation it was asked for.
+struct RewindStart: Identifiable, Equatable {
+    var key: SessionKey
+    var id: String
 }
 
 struct SelectableText: Identifiable {
@@ -376,9 +501,9 @@ extension View {
     /// delete: one only on this phone ends in Delete (#4626), on the bar and in the plain context menu alike.
     func messageActionBar(id: String, text: String, isUser: Bool, date: Date? = nil, pending: Bool = false, from: String? = nil,
                           delete: MessageBarDelete? = nil, starItem: Item? = nil, showsStar: Bool = true,
-                          showsShortcuts: Bool = true) -> some View {
+                          showsShortcuts: Bool = true, rest: MessageRest? = nil) -> some View {
         let bar = MessageBarInfo(id: id, text: text, isUser: isUser, date: date, pending: pending, from: from,
-                                 delete: delete, starItem: starItem, showsShortcuts: showsShortcuts)
+                                 delete: delete, starItem: starItem, showsShortcuts: showsShortcuts, rest: rest)
         return modifier(MessageActionBarHost(bar: bar, showsStar: showsStar))
     }
 }
@@ -436,6 +561,7 @@ private struct MessageLongPress<P: View>: ViewModifier {
 
     private func lift(_ menu: MessageMenu) {
         guard let bar else { return }
+        menu.stopReading()
         let f = place.frames
         let press = CGPoint(x: menu.anchor.x - f.row.minX, y: menu.anchor.y - f.row.minY)
         // Drawn over the page, outside the chat, in the environment it had in the chat (`MessageLift.environment`).
@@ -455,6 +581,7 @@ private struct MessageLongPress<P: View>: ViewModifier {
             menu.lift = MessageLift(bar: bar, frame: f.global, press: press, preview: AnyView(shown), card: card,
                                     offer: offer, environment: place.environment, part: part)
         }
+        menu.readLift()
         if menu.selectAfterLift == id {
             menu.selectAfterLift = nil
             menu.selectInPlace(at: nil)
@@ -575,7 +702,7 @@ private struct MessageActionBarHost: ViewModifier {
                     }
                 }
                 .gesture(LeftDrag(moved: moved, ended: ended))
-                .accessibilityAction(named: "Quote") { menu.quote?(bar.text, bar.id, bar.isUser, nil) }
+                .accessibilityAction(named: "Quote") { quote(menu) }
         } else {
             content
         }
@@ -595,9 +722,13 @@ private struct MessageActionBarHost: ViewModifier {
     }
 
     private func ended(_ x: CGFloat) {
-        if armed { menu?.quote?(bar.text, bar.id, bar.isUser, nil) }
+        if armed, let menu { quote(menu) }
         armed = false
         withAnimation(reduceMotion ? nil : Theme.Motion.springBack) { drag = 0 }
+    }
+
+    private func quote(_ menu: MessageMenu) {
+        menu.withWhole(bar) { menu.quote?(menu.textWithPages($0.text, for: $0), $0.id, $0.isUser, nil) }
     }
 }
 
@@ -615,6 +746,8 @@ struct MessageActionBar: View {
     let actions: [Action]
     let starredAction: StarredMenuAction?
     let selects: Bool
+    /// The rest of the message is on its way, or could not be read.
+    var reading: MessageLift.Reading? = nil
 
     static let height: CGFloat = 62
     static let item: CGFloat = 58
@@ -649,17 +782,19 @@ struct MessageActionBar: View {
     }
 
     /// How many actions the bar has for this message.
-    static func count(id: String, isUser: Bool, menu: MessageMenu, pending: Bool = false, deletes: Bool = false) -> Int {
+    static func count(id: String, isUser: Bool, menu: MessageMenu, pending: Bool = false, deletes: Bool = false, item: Item? = nil) -> Int {
         if pending { return 3 + (deletes ? 1 : 0) }
         return 4
             + (editAction(id: id, isUser: isUser, menu: menu, pending: pending) != nil ? 1 : 0)
             + (forks(id: id, isUser: isUser, menu: menu) ? 1 : 0)
-            + (rewinds(id: id, isUser: isUser, menu: menu) ? 1 : 0)
+            + (rewinds(id: id, isUser: isUser, menu: menu, item: item) ? 1 : 0)
     }
     /// Your own message offers Rewind when the session supports it (including assistant conversations with
     /// `capabilities.rewind == true`, #18238) and the message is eligible (or only transiently blocked so the dialog explains why).
-    static func rewinds(id: String, isUser: Bool, menu: MessageMenu) -> Bool {
-        guard isUser, menu.rewind != nil, !menu.viewingHistory() else { return false }
+    static func rewinds(id: String, isUser: Bool, menu: MessageMenu, item: Item? = nil) -> Bool {
+        guard menu.offersRewind, !menu.viewingHistory() else { return false }
+        if let point = menu.rewindsToPoint(id, item) { return point }
+        guard isUser, menu.rewind != nil else { return false }
         return rewinds(id: id, menu: menu, eligibility: menu.editEligibility(id))
     }
 
@@ -691,8 +826,8 @@ struct MessageActionBar: View {
     }
 
     /// The bar's height, with the Select Messages row when it has one.
-    static func height(selects: Bool, stars: Bool = false, rows: Int = 1) -> CGFloat {
-        CGFloat(rows) * height + CGFloat((selects ? 1 : 0) + (stars ? 1 : 0)) * (selectRow + Theme.Size.hairline)
+    static func height(selects: Bool, stars: Bool = false, reading: Bool = false, rows: Int = 1) -> CGFloat {
+        CGFloat(rows) * height + CGFloat((selects ? 1 : 0) + (stars ? 1 : 0) + (reading ? 1 : 0)) * (selectRow + Theme.Size.hairline)
     }
     /// The Select Messages row's height: a list row's.
     static let selectRow: CGFloat = 44
@@ -718,7 +853,8 @@ struct MessageActionBar: View {
 
     static func actions(for bar: MessageBarInfo, menu: MessageMenu, placement: UIPlacementProjection?,
                         memoScope: String = "", pinned: Bool = false, translate: (() -> Void)? = nil,
-                        usage: ReplyUsageView? = nil, star: StarredMenuAction? = nil) -> [Action] {
+                        usage: ReplyUsageView? = nil, star: StarredMenuAction? = nil,
+                        pasteboard: UIPasteboard = .general) -> [Action] {
         func choice(_ action: MessageFooterPlacement) -> UIPlacementVisibility? { placement?.deviceVisibility(of: action.id) }
         func shows(_ action: MessageFooterPlacement) -> Bool {
             (choice(action) ?? action.nativeVisibility) == (pinned ? .pinned : .more)
@@ -732,7 +868,7 @@ struct MessageActionBar: View {
             all.append(Action(placement: .copy, title: String(localized: "Copy [Message Menu 63d90d]"), symbol: Theme.Icon.copy) {
                 let reply = isUser ? nil : bar.starItem
                 let copied = reply.map { ReplyTranslations.shared.copied(row: RowMemo.renderKey(memoScope, $0), text: text) }
-                menu.copy(copied ?? text, asMarkdown: !isUser)
+                menu.copy(menu.textWithPages(copied ?? text, for: bar), asMarkdown: !isUser, to: pasteboard)
             })
         }
         if shows(.selectText) {
@@ -751,7 +887,7 @@ struct MessageActionBar: View {
         }
         if shows(.quote), !pending {
             all.append(Action(placement: .quote, title: String(localized: "Quote"), symbol: "quote.opening") {
-                menu.quote?(text, id, isUser, nil)
+                menu.quote?(menu.textWithPages(text, for: bar), id, isUser, nil)
             })
         }
         let forwards = Self.forwards(menu: menu, pending: pending)
@@ -763,8 +899,10 @@ struct MessageActionBar: View {
         if shows(.shareImage), choice(.shareImage) != nil || !forwards || choice(.forward) == .hidden {
             let title = choice(.shareImage) == nil && !forwards ? String(localized: "Share") : String(localized: "Share as Image…")
             all.append(Action(placement: .shareImage, title: title, symbol: Theme.Icon.share) {
-                let shareText = forwards && (isUser || bar.from != nil) ? ForwardMessage.body(text, limit: .max) : text
-                menu.sharing = menu.shareMessage(text: shareText, isUser: isUser, date: bar.date)
+                let base = forwards && (isUser || bar.from != nil) ? ForwardMessage.body(text, limit: .max) : text
+                let shared = menu.textWithPages(base, for: bar)
+                menu.sharing = menu.shareMessage(text: base, isUser: isUser, date: bar.date,
+                                                 sharedText: shared == base ? nil : shared)
             })
         }
         if shows(.translate), let translate {
@@ -780,7 +918,9 @@ struct MessageActionBar: View {
         }
         let allowsEdit = isUser && !pending && !menu.viewingHistory()
         let showsEdit = allowsEdit && shows(.edit)
-        let showsRewind = allowsEdit && menu.rewind != nil && (shows(.rewindConversation) || shows(.rewindCode))
+        // Any turn or reply where the conversation takes it, whoever wrote it; its confirmation says what goes.
+        let point = pending || !menu.offersRewind || menu.viewingHistory() || !shows(.rewindConversation) ? nil : menu.rewindsToPoint(id, bar.starItem)
+        let showsRewind = point == nil && allowsEdit && menu.offersRewind && menu.rewind != nil && (shows(.rewindConversation) || shows(.rewindCode))
         // The lift resolves one message on demand. The shortcut reads just that transcript entry.
         let eligibility: RewindEditEligibility? = if showsEdit || showsRewind {
             if pinned { bar.starItem.flatMap { menu.shortcutEligibility?($0) } }
@@ -792,19 +932,19 @@ struct MessageActionBar: View {
                 if let editByID = menu.editByID { editByID(id, text) } else { menu.edit?(text) }
             })
         }
-        if showsRewind, mayEdit, rewinds(id: id, menu: menu, eligibility: eligibility) {
-            let custom = choice(.rewindConversation) != nil || choice(.rewindCode) != nil
-            if shows(.rewindConversation) {
-                let title = custom ? Rewind.Restore.conversation.title : String(localized: "Rewind")
-                all.append(Action(placement: .rewindConversation, title: title, symbol: Theme.Icon.rewindChat) {
-                    menu.rewinding = RewindAsk(id: id, text: text, restore: custom ? .conversation : nil)
-                })
-            }
-            if custom, shows(.rewindCode), menu.rewindOffer().code {
-                all.append(Action(placement: .rewindCode, title: Rewind.Restore.codeAndConversation.title, symbol: Theme.Icon.rewindChat) {
-                    menu.rewinding = RewindAsk(id: id, text: text, restore: .codeAndConversation)
-                })
-            }
+        let asks = showsRewind && mayEdit && rewinds(id: id, menu: menu, eligibility: eligibility)
+        let custom = asks && (choice(.rewindConversation) != nil || choice(.rewindCode) != nil)
+        if point == true || (asks && shows(.rewindConversation)) {
+            let title = custom ? Rewind.Restore.conversation.title : String(localized: "Rewind")
+            all.append(Action(placement: .rewindConversation, title: title, symbol: Theme.Icon.rewindChat) {
+                if point == true { menu.askRewind(to: id) }
+                else { menu.rewinding = RewindAsk(id: id, text: text, restore: custom ? .conversation : nil) }
+            })
+        }
+        if custom, shows(.rewindCode), menu.rewindOffer().code {
+            all.append(Action(placement: .rewindCode, title: Rewind.Restore.codeAndConversation.title, symbol: Theme.Icon.rewindChat) {
+                menu.rewinding = RewindAsk(id: id, text: text, restore: .codeAndConversation)
+            })
         }
         if shows(.fork), forks(id: id, isUser: isUser, menu: menu) {
             let custom = choice(.fork) != nil
@@ -817,6 +957,39 @@ struct MessageActionBar: View {
         if shows(.delete), let delete = bar.delete {
             all.append(Action(placement: .delete, title: delete.title, symbol: Theme.Icon.delete, tint: Theme.danger, perform: delete.run))
         }
+        // Only the start of the message is here: what takes its words waits for the rest, dimmed while it is read.
+        if bar.rest != nil {
+            let dimmed = !pinned && menu.lift?.reading == .reading
+            all = all.map { action in
+                var action = action
+                switch action.placement {
+                case .copy, .quote, .forward, .shareImage:
+                    let place = action.placement
+                    action.closes = false
+                    action.dimmed = dimmed
+                    action.perform = {
+                        menu.withWhole(bar) { whole in
+                            actions(for: whole, menu: menu, placement: placement, memoScope: memoScope, pinned: pinned,
+                                    pasteboard: pasteboard)
+                                .first { $0.placement == place }?.perform()
+                            if !pinned { menu.close() }
+                        }
+                    }
+                case .selectText: action.dimmed = dimmed
+                default: break
+                }
+                return action
+            }
+        }
+        // A shortcut tapped while an earlier one still reads its message takes its place, whatever it does.
+        if pinned {
+            all = all.map { action in
+                var action = action
+                let perform = action.perform
+                action.perform = { menu.stopReading(); perform() }
+                return action
+            }
+        }
         if pinned, let placement {
             let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.placement.id, $0) })
             return placement.pinnedDeviceEntries.compactMap { byID[$0] }
@@ -828,6 +1001,10 @@ struct MessageActionBar: View {
 
     var body: some View {
         VStack(spacing: Theme.Space.flush) {
+            if let reading {
+                readingRow(reading)
+                Divider().frame(width: width)
+            }
             ForEach(Array(stride(from: 0, to: actions.count, by: columns)), id: \.self) { start in
                 HStack(spacing: Theme.Space.flush) {
                     ForEach(actions[start..<min(start + columns, actions.count)]) { action($0) }
@@ -861,6 +1038,25 @@ struct MessageActionBar: View {
         }
         .dynamicTypeSize(...Self.barTypeSize)
         .liftBarSurface()
+    }
+
+    /// A message the page cut: the rest is on its way, or why it is not (an action that needs it asks again).
+    @ViewBuilder private func readingRow(_ reading: MessageLift.Reading) -> some View {
+        HStack(spacing: Theme.Space.s) {
+            if case .failed(let why) = reading {
+                Text("Couldn't load the whole message: \(why)").foregroundStyle(Theme.danger).minimumScaleFactor(0.8)
+                    .accessibilityIdentifier("message-rest-failed")
+            } else {
+                ProgressView().controlSize(.small)
+                Text("Loading the whole message…").foregroundStyle(.secondary)
+                    .accessibilityIdentifier("message-rest-loading")
+            }
+            Spacer(minLength: Theme.Space.flush)
+        }
+        .font(Theme.Font.label)
+        .lineLimit(2)
+        .padding(.horizontal, Theme.Space.l)
+        .frame(width: width, height: Self.selectRow)
     }
 
     /// Select Messages (#9468): the chat starts selecting with this message picked. As wide as the actions above it.

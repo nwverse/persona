@@ -11,17 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Claude Desktop send-through-the-app open-and-wait orchestration is sunk behind
-// desktop.DesktopOpenPort in node/agentexec/claude/desktop/openflow.go. This file keeps
-// the timing knobs, the context markers and the node adapter; the index/peer
-// readiness decision and the deadline loop live in the sink.
-
-// desktopOpenWait bounds the wait for the app to start the session's claude and its input route; desktopInboxGrace is how
-// long a claude seen without an inbox is given to name one before it is taken for one that has none.
-var (
-	desktopOpenWait   = 30 * time.Second
-	desktopInboxGrace = 3 * time.Second
-)
+// Claude Desktop send-through-the-app open-and-wait orchestration, timing
+// knobs and platform link openers live in node/agentexec/claude/desktop. This
+// file keeps the context markers and the node adapter.
 
 // sendThroughDesktopApp sends text to session id through the desktop app when its index or persisted launcher owns it
 // and nothing runs it: pending imports retain the same transcript, then the app opens its inbox. Desktop failures are
@@ -39,7 +31,7 @@ func (n *Node) desktopWentOn(ctx context.Context, id string) string {
 	if n.sessionScope != nil || !claudeDesktopOpens || !validID(id) || ctx.Value(wentOnKey{}) != nil {
 		return ""
 	}
-	return desktop.DesktopOpenWentOnTranscript(readClaudeDesktopIndex(n.home), id, false, func(x string) bool {
+	return desktop.DesktopOpenWentOnTranscript(desktop.ReadIndex(n.home), id, false, func(x string) bool {
 		_, _, open := n.claudeOpenElsewhere(x)
 		return open
 	})
@@ -79,15 +71,15 @@ func (n *Node) transferDesktopSettings(oldID, newID string) {
 type desktopOpenDeps struct{ desktopBaseDeps }
 
 func (d *desktopOpenDeps) Logf(format string, args ...any)        { log.Printf(format, args...) }
-func (d *desktopOpenDeps) OpenTimeout() time.Duration             { return desktopOpenWait }
-func (d *desktopOpenDeps) InboxGrace() time.Duration              { return desktopInboxGrace }
+func (d *desktopOpenDeps) OpenTimeout() time.Duration             { return desktop.DefaultOpenWait() }
+func (d *desktopOpenDeps) InboxGrace() time.Duration              { return desktop.DefaultInboxGrace() }
 func (d *desktopOpenDeps) OwnerDelivery(ctx context.Context) bool { return ownerDeliveryOf(ctx) != nil }
 func (d *desktopOpenDeps) SafeSlash(text string) bool             { return claude.CCPluginSafeSlash(text) }
 func (d *desktopOpenDeps) EnsureImport(ctx context.Context, id string) error {
 	return d.n.ensureDesktopImport(ctx, id)
 }
 func (d *desktopOpenDeps) OpenLink(ctx context.Context, link string) error {
-	return openDesktopLink(ctx, link)
+	return desktop.OpenLink(ctx, link)
 }
 func (d *desktopOpenDeps) TransferSettings(oldID, newID string) {
 	d.n.transferDesktopSettings(oldID, newID)

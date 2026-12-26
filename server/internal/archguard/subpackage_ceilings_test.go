@@ -27,13 +27,15 @@ import (
 // an existing bounded context instead (tracking issue #34788).
 const (
 	// assistantChildPackageCeiling is the admission direct-child count of
-	// internal/assistant on origin/main when this guard landed (344). The raw directory
-	// count is a little higher because grouping dirs such as todo/ and matter/ nest
-	// packages without holding a root .go file, and those are not packages themselves.
-	assistantChildPackageCeiling = 344
+	// internal/assistant. It landed at 344 and came down to 338 after W2-W4 convergence
+	// (#34788). The raw directory count is a little higher because grouping dirs such as
+	// todo/ and matter/ nest packages without holding a root .go file, and those are not
+	// packages themselves.
+	assistantChildPackageCeiling = 338
 	// hubChildPackageCeiling is the admission direct-child count of internal/hub. It landed
-	// at 31 and came down to 30 when the raw-JSON count merge joined todoids (#34745).
-	hubChildPackageCeiling = 30
+	// at 31, came down to 30 when the raw-JSON count merge joined todoids (#34745), and
+	// came down to 28 after W2-W4 convergence (#34788).
+	hubChildPackageCeiling = 28
 )
 
 // convergenceChildRoots are the subtrees Guard 1 protects beyond internal/node, which

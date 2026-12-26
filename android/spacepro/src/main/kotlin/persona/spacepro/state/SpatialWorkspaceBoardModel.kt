@@ -55,7 +55,7 @@ object SpatialWorkspaceBoardPolicy {
 
     private val CONTROL_CHARS_REGEX = Regex("[\\u0000-\\u001F\\u007F-\\u009F]")
     private val SECRET_REGEX = Regex(
-        "(?i)(bearer\\s+\\S+|basic\\s+\\S+|(?:authorization|cookie|set-cookie)[\"']?\\s*[:=]\\s*[^\\r\\n,;]+|(?:token|secret|password|code|api[_-]?key)[\"']?\\s*[=:]\\s*[\"']?[^\"'\\s,;&]+)",
+        "(?i)(bearer\\s+\\S+|basic\\s+\\S+|(?:authorization|cookie|set-cookie)[\"']?\\s*[:=]\\s*[^\\r\\n]+|(?:token|secret|password|code|api[_-]?key|apikey)[\"']?\\s*[=:]\\s*[\"']?[^\"'\\s,;&]+)",
     )
 
     /** Rejects control characters and trims; limits to [MAX_TITLE_CODE_POINTS] Unicode code points without splitting surrogates. */

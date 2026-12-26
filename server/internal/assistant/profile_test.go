@@ -332,9 +332,9 @@ func TestSendParams(t *testing.T) {
 	if err == nil || p["launcher"] != nil {
 		t.Fatalf("a gone launcher used an implicit substitute: %v %v", p, err)
 	}
-	p, err = s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "side2", Params: map[string]any{"text": "hi"}})
-	if err != nil || p["launcher"] != "side-l" || p["model"] != nil {
-		t.Fatalf("a dropped model: %v %v", p, err)
+	p, err = s.SendParams(ctx, SendParams{MachineID: "server", SessionID: "side2", Lang: "ja", Params: map[string]any{"text": "hi", "lang": "en"}})
+	if err != nil || p["launcher"] != "side-l" || p["model"] != nil || p["lang"] != "ja" {
+		t.Fatalf("a dropped model, or not the app's language: %v %v", p, err)
 	}
 
 	// The main conversation put away, the next one started empty: its first message carries the old one's summary.

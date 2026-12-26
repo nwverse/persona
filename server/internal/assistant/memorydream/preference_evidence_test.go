@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -282,4 +283,55 @@ func TestMemoryDreamEvidencePromptRequiresVerbatimSourceEvidence(t *testing.T) {
 	if prompt == prompts.RenderMemoryDream() || strings.HasSuffix(prompt, "\n") {
 		t.Fatal("evidence prompt must be independent and trim its file's final newline")
 	}
+}
+
+// TestPreferenceEvidenceExplicitContract verifies that generateEvidence uses the explicit evidenceGen callback
+// captured at construction time (never an implicit host type assertion) and handles nil safely under -race.
+func TestPreferenceEvidenceExplicitContract(t *testing.T) {
+	batch := preferenceMessageBatch{
+		messages: []string{"I prefer tea."},
+		ids:      []string{"m1"},
+		sources:  []preferenceSourceMessage{{ID: "m1", Text: "I prefer tea.", original: "I prefer tea."}},
+		seq:      1,
+	}
+	snapshot := Snapshot{Body: "- Existing", Index: "index"}
+
+	t.Run("PreferencesOn without evidence generator fails closed", func(t *testing.T) {
+		h := newPreferenceEvidenceHost(preferenceOwnerMessage(1, "m1", "I prefer tea."))
+		h.recorded = preferenceEvidenceResult{Claims: []preferenceEvidenceClaim{{
+			Preference: "- I prefer tea.", SourceMessageIDs: []string{"m1"},
+			Evidence: []preferenceEvidenceQuote{{MessageID: "m1", Quote: "I prefer tea."}},
+		}}}
+		p := PreferencesOn(make(preferencesTestStore), h)
+		body, ids, err := p.generateEvidence(t.Context(), batch, snapshot)
+		if err != nil || body != "" || len(ids) != 0 || len(h.evidenceInputs) != 0 {
+			t.Fatalf("without explicit evidence wiring, got body=%q ids=%v err=%v calls=%d", body, ids, err, len(h.evidenceInputs))
+		}
+	})
+
+	t.Run("concurrent evidence generation under race", func(t *testing.T) {
+		t.Setenv("PERSONA_MEMORYLAB", "1")
+		t.Setenv("PERSONA_MEMORYLAB_PREFERENCE_EVIDENCE", "1")
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for range 4 {
+			wg.Go(func() {
+				h := newPreferenceEvidenceHost(preferenceOwnerMessage(1, "m1", "I prefer tea."))
+				h.recorded = preferenceEvidenceResult{Claims: []preferenceEvidenceClaim{{
+					Preference: "- I prefer tea.", SourceMessageIDs: []string{"m1"},
+					Evidence: []preferenceEvidenceQuote{{MessageID: "m1", Quote: "I prefer tea."}},
+				}}}
+				p := preferencesWithEvidenceGate(make(preferencesTestStore), h)
+				body, ids, err := p.generateEvidence(t.Context(), batch, snapshot)
+				if err != nil || body != "- Existing\n- I prefer tea." || len(ids) != 1 {
+					errs <- err
+				}
+			})
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent generateEvidence error: %v", err)
+		}
+	})
 }

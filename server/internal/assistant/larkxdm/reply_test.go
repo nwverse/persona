@@ -106,8 +106,8 @@ func (h *testHost) allocSessionID() string {
 	}
 	return "sess_new"
 }
-func (h *testHost) StartGuest(_ context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
-	req := testStartCall{machine: machine, sessionID: id, key: key, prompt: prompt, tools: append([]string(nil), tools...), purpose: purpose, fullSession: fullSession, unrestricted: fullSession && h.unrestricted}
+func (h *testHost) StartGuest(_ context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession, unrestricted bool) (string, error) {
+	req := testStartCall{machine: machine, sessionID: id, key: key, prompt: prompt, tools: append([]string(nil), tools...), purpose: purpose, fullSession: fullSession, unrestricted: unrestricted}
 	h.starts = append(h.starts, prompt)
 	h.startReqs = append(h.startReqs, req)
 	if !fullSession && (len(tools) > 1 || purpose != "") {
@@ -201,7 +201,7 @@ func (h *testHost) ReviewModel(_ context.Context, system, _, _ string) (string, 
 func newTestService(mode string) (*Service, *testHost, *record) {
 	h := &testHost{store: &testStore{}}
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithThreadBinder(h))
 	s.SetUnrestrictedPolicy(func(context.Context) bool { return h.unrestricted })
 	rec := &record{Key: "u_guest/oc_dm", ChatID: "oc_dm", SenderID: "u_guest", MachineID: "mac",
 		SessionID: "sess_dm", RequestID: "om_1", State: stateAsked, Mode: mode, Review: "rules",

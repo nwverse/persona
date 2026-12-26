@@ -29,6 +29,7 @@ READING_FILES = {
     "Views/Inbox/Lark/LarkMessageContent.swift": "a Lark message's text",
     "Views/Inbox/InboxEventViews.swift": "an assistant Inbox row's Markdown text in its detail (#9041)",
     "Views/Interactions/InteractionViews.swift": "a plan awaiting approval",
+    "Views/Interactions/CardToReadView.swift": "all questions and choices of a read-only card in its Details sheet (#41220)",
     "Views/Interactions/CardFold.swift": "a plan's first lines in its approval card (CardPlan, #6605)",
     "Views/Agents/PersonalAgentSessionView.swift": "a personal Agent's replies and the user's own words (#41199)",
     "Views/Mail/MailViews.swift": "an email's body",

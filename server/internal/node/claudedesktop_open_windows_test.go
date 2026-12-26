@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 )
 
 // Exercise the Windows directory discovery, app opener and authenticated pipe as one send to the original session.
@@ -29,17 +31,15 @@ func TestSendThroughClaudeDesktopWindows(t *testing.T) {
 	}
 	n.paths[id] = path
 	inbox := newFakeInbox(t, path)
-	old := openDesktopLink
-	defer func() { openDesktopLink = old }()
 	opened := 0
-	openDesktopLink = func(_ context.Context, link string) error {
+	t.Cleanup(desktop.OverrideOpenLinkForTest(func(_ context.Context, link string) error {
 		if link != "claude://claude.ai/epitaxy/local_"+id {
 			t.Fatalf("opened %q", link)
 		}
 		opened++
 		writeOutsideClaude(t, home, id, "claude-desktop-3p", "idle", inbox, nil)
 		return nil
-	}
+	}))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	handled, err := n.sendThroughDesktopApp(ctx, id, "continue this conversation", nil)

@@ -31,11 +31,14 @@ type ParkedJob struct {
 	name      string
 }
 
-// SessionID is the background job's session id.
-func (j ParkedJob) SessionID() string { return j.sessionID }
-
-// Name is the background job's display name (the pane title).
-func (j ParkedJob) Name() string { return j.name }
+// ShownIn reports the job's session id when the pane title shows it, else "".
+// validID is consulted only once the id is non-empty.
+func (j ParkedJob) ShownIn(title string, validID func(string) bool) string {
+	if j.sessionID == "" || !validID(j.sessionID) || j.name == "" || title != j.name {
+		return ""
+	}
+	return j.sessionID
+}
 
 // ParkedSessions returns the sessions only parked claudes have open, each with
 // the background job it went to. A background job (kind "bg") is indexed by its

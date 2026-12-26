@@ -379,4 +379,55 @@ describe("supervision rounds", () => {
     const lines = chatLines(items, fullFold);
     expect(lines.some((l) => l.kind === "apiError")).toBe(true);
   });
+
+  it("keeps stream-interrupted errors and real interrupt notices fail-visible after silent supervision_finish", () => {
+    const detachOpts = { background: true, main: true, pushGrading: true, detachBackground: true } as const;
+    const silent = call(2, "mcp__persona__supervision_finish", { visibility: "silent", summary: "All clear." });
+    const streamInterrupted: Item = {
+      id: "e4#0", seq: 4, role: "assistant", kind: "text", ts: "2026-12-21T11:20:09Z",
+      text: "API Error: the stream was interrupted", is_error: true,
+    };
+    const interruptedNotice: Item = {
+      id: "n5#0", seq: 5, role: "system", kind: "notice", ts: "2026-12-21T11:20:10Z",
+      text: "已中断", // i18n-ignore: fixed transcript interrupt notice
+    };
+
+    const errLines = chatLines([user(1), silent, result(3, silent, receipt("silent")), streamInterrupted], detachOpts);
+    expect(errLines.some((l) => l.kind === "apiError")).toBe(true);
+    expect(errLines.some((l) => l.kind === "supervision")).toBe(false);
+
+    const noticeLines = chatLines([user(1), silent, result(3, silent, receipt("silent")), interruptedNotice], detachOpts);
+    expect(noticeLines.some((l) => l.kind === "notice" && l.item.id === interruptedNotice.id)).toBe(true);
+    expect(noticeLines.some((l) => l.kind === "supervision")).toBe(false);
+
+    // A synthetic session turn_error of "the stream was interrupted" must not be swallowed either.
+    const cleanSilent = chatLines([user(1), silent, result(3, silent, receipt("silent"))], detachOpts);
+    const withStreamErr = withSessionTurnError(cleanSilent, {
+      turn_error: "the stream was interrupted",
+      turn_error_kind: "transient",
+    });
+    expect(withStreamErr.some((l) => l.kind === "apiError")).toBe(true);
+  });
+
+  it("keeps generation errors fail-visible when ordinary tool work follows silent supervision_finish", () => {
+    const detachOpts = { background: true, main: true, pushGrading: true, detachBackground: true } as const;
+    const silent = call(2, "mcp__persona__supervision_finish", { visibility: "silent", summary: "All clear." });
+    const laterWork = call(4, "mcp__persona__agent_send", { text: "continue" });
+    const genErr: Item = {
+      id: "e6#0", seq: 6, role: "assistant", kind: "text", ts: "2026-12-21T11:20:11Z",
+      text: "API Error: response encountered a generation error", is_error: true,
+    };
+
+    const items = [user(1), silent, result(3, silent, receipt("silent")), laterWork, result(5, laterWork, '{"ok":true}'), genErr];
+    const lines = chatLines(items, detachOpts);
+    expect(lines.some((l) => l.kind === "apiError")).toBe(true);
+    expect(lines.some((l) => l.kind === "supervision")).toBe(false);
+
+    const withoutErr = chatLines(items.slice(0, -1), detachOpts);
+    const withErr = withSessionTurnError(withoutErr, {
+      turn_error: "response encountered a generation error",
+      turn_error_kind: "transient",
+    });
+    expect(withErr.some((l) => l.kind === "apiError")).toBe(true);
+  });
 });

@@ -505,7 +505,7 @@ func (s *Service) KeepAnswer(ctx context.Context, root, machine, method string, 
 		}
 	}
 	if err != nil {
-		if wh, ok := s.host.(WorkspaceHost); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, id) {
+		if wh, ok := s.workspaceHost(); !ok || !wh.StopGuestSession(context.WithoutCancel(ctx), machine, id) {
 			s.host.Logf("larkx dm: could not stop a failed visitor start on %s: %v", machine, err)
 		}
 		if pi {

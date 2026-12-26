@@ -71,17 +71,26 @@ nonisolated enum SessionModes {
     /// it runs (`bypass_available`, as the web offers it, #1379), for one the node restarts in it (`bypassRestarts`,
     /// #6513), and for a stopped Claude Code terminal session (`canEditStoppedClaudeModes`, #28681), `switchableModes`
     /// otherwise. Allow Everything (and every mode on a stopped session) says under its name when it does not take
-    /// effect at once (`bypassNote`).
+    /// effect at once (`bypassNote`). When the row declares `capabilities.permission_modes` alongside `modes: true`
+    /// (#41220, #17239), the offered modes narrow to that list, matching web and Android.
     static func switchableModes(_ session: Session?) -> [Option] {
-        guard let s = session,
-              s.assistant || s.isAgy || s.bypassAvailable || bypassRestarts(s) || s.canEditStoppedClaudeModes else {
-            return switchableModes
+        let base: [Option]
+        if let s = session,
+           s.assistant || s.isAgy || s.bypassAvailable || bypassRestarts(s) || s.canEditStoppedClaudeModes {
+            if let note = bypassNote(s) {
+                if s.canEditStoppedClaudeModes {
+                    base = assistantModes.map { o in Option(id: o.id, title: o.title, detail: note, symbol: o.symbol) }
+                } else {
+                    base = assistantModes.map { o in o.id == ModeID.bypass ? Option(id: o.id, title: o.title, detail: note, symbol: o.symbol) : o }
+                }
+            } else {
+                base = assistantModes
+            }
+        } else {
+            base = switchableModes
         }
-        guard let note = bypassNote(s) else { return assistantModes }
-        if s.canEditStoppedClaudeModes {
-            return assistantModes.map { o in Option(id: o.id, title: o.title, detail: note, symbol: o.symbol) }
-        }
-        return assistantModes.map { o in o.id == ModeID.bypass ? Option(id: o.id, title: o.title, detail: note, symbol: o.symbol) : o }
+        guard let allowed = session?.capabilities?.permissionModes, !allowed.isEmpty else { return base }
+        return base.filter { allowed.contains($0.id) }
     }
 
     /// Maps known permission modes from a driver descriptor into display options (unrecognized newer-peer tokens skipped).
@@ -135,6 +144,7 @@ nonisolated enum SessionModes {
     static let permissionsCommand = "/permissions"
     static func offersPermissionsCommand(_ s: Session?) -> Bool {
         guard let s else { return false }
+        if let allowed = s.capabilities?.permissionModes, !allowed.isEmpty, allowed.count < 2 { return false }
         return s.canChangeModes && (s.assistant || !s.setsEffortOnly)
     }
 
@@ -159,14 +169,17 @@ nonisolated enum SessionModes {
     /// The mode list `/permissions` opens: every mode the session can switch to, the current one too when it is not
     /// among them, then Allow Everything disabled with its reason where the agent cannot take it while it runs.
     static func commandRows(_ s: Session) -> [CommandRow] {
-        var rows = listed(switchableModes(s), current: s.permissionMode).map { CommandRow(option: $0, enabled: true) }
+        var rows = listed(switchableModes(s), current: s.permissionMode, allowed: s.capabilities?.permissionModes)
+            .map { CommandRow(option: $0, enabled: true) }
         if let o = bypassUnavailable(s) { rows.append(CommandRow(option: o, enabled: false)) }
         return rows
     }
 
-    /// The switchable options plus the current one when it is not among them (bypassPermissions, an unknown mode).
-    static func listed(_ list: [Option], current: String?) -> [Option] {
-        guard let current, !list.contains(where: { $0.id == current }) else { return list }
+    /// The switchable options plus the current one when it is not among them (bypassPermissions, an unknown mode),
+    /// unless `allowed` explicitly narrows the session's permitted modes and excludes `current`.
+    static func listed(_ list: [Option], current: String?, allowed: [String]? = nil) -> [Option] {
+        guard let current, !current.isEmpty, !list.contains(where: { $0.id == current }) else { return list }
+        if let allowed, !allowed.isEmpty, !allowed.contains(current) { return list }
         return list + [mode(current) ?? .init(id: current, title: current, detail: "", symbol: Theme.Icon.help)]
     }
 
@@ -207,7 +220,7 @@ nonisolated enum SessionModes {
     /// switch to plus the current one (`switchableModes`, `listed`).
     static func menuOptions(_ s: Session?) -> [Option] {
         if let ids = s?.listedModes { return ids.map { listedOption($0) } }
-        return listed(switchableModes(s), current: s?.permissionMode)
+        return listed(switchableModes(s), current: s?.permissionMode, allowed: s?.capabilities?.permissionModes)
     }
 
     /// A mode can be picked now: Claude Code's (`canChangeModes`), or one of those the session lists.
@@ -296,6 +309,9 @@ nonisolated enum SessionModes {
     static func bypassUnavailable(_ s: Session) -> Option? {
         guard !s.assistant, !s.isAgy, s.canChangeModes, !s.bypassAvailable, s.permissionMode != ModeID.bypass,
               !bypassRestarts(s), !s.canEditStoppedClaudeModes else { return nil }
+        if let allowed = s.capabilities?.permissionModes, !allowed.isEmpty, !allowed.contains(ModeID.bypass) {
+            return nil
+        }
         return mode(ModeID.bypass)
     }
 
@@ -1161,8 +1177,7 @@ struct SessionModesMenu: View, Equatable {
             // mode it runs in.
             if let pending = SessionModes.pending(session) { Text(pending) }
             Menu {
-                let list = SessionModes.switchableModes(session)
-                ForEach(list + (mode.flatMap { m in list.contains { $0.id == m } ? nil : SessionModes.mode(m) }.map { [$0] } ?? [])) { o in
+                ForEach(SessionModes.menuOptions(session)) { o in
                     MenuChoice(id: o.id, selected: mode, reselect: session?.bypassPending == true, pick: { change(mode: $0) }) {
                         Label { Text(o.title); Text(o.detail) } icon: { ThemedIcon(o.symbol) }
                     }
@@ -1315,6 +1330,7 @@ struct HeaderModeButton: View, Equatable {
             && a.session.assistant == b.session.assistant && a.session.status.isLive == b.session.status.isLive
             && a.session.bypassPending == b.session.bypassPending
             && SessionModes.bypassRestarts(a.session) == SessionModes.bypassRestarts(b.session)
+            && a.session.capabilities?.permissionModes == b.session.capabilities?.permissionModes
             && a.session.listedModes == b.session.listedModes && a.session.canSwitchListedModes == b.session.canSwitchListedModes
     }
 

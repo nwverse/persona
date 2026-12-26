@@ -4,10 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
-
-	"mvdan.cc/sh/v3/syntax"
 
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	larkgate "github.com/nwverse/persona/server/internal/node/larkgate"
@@ -54,71 +51,23 @@ func (n *Node) larkGateWithEdit(ctx context.Context, in hookInput, ix proto.Inte
 	if err := json.Unmarshal(in.ToolInput, &input); err != nil {
 		return preToolDecision("deny", "edited command input could not be read"), nil
 	}
-	input["command"] = wrapEditedCommandWithErrorNotice(updated, out.editedText)
+	input["command"] = larkgate.WrapEditedCommandWithErrorNotice(updated, out.editedText)
 	hookOut := preToolDecision("allow", out.reason).(map[string]any)
 	hookOut["hookSpecificOutput"].(map[string]any)["updatedInput"] = input
 	return hookOut, nil
 }
 
-const (
-	editedCommandWrapPrefix = larkgate.EditedCommandWrapPrefix
-	editedCommandWrapMiddle = larkgate.EditedCommandWrapMiddle
-	editedCommandWrapSuffix = larkgate.EditedCommandWrapSuffix
-)
-
-// wrapEditedCommandWithErrorNotice wraps an already-validated rewritten Bash command so that
-// exit 0 leaves stdout/stderr completely unchanged, while any non-zero exit prints the owner's
-// approved edited_text notice to stderr and preserves the exact exit code without exiting a
-// persistent shell session.
-func wrapEditedCommandWithErrorNotice(command, editedText string) string {
-	return larkgate.WrapEditedCommandWithErrorNotice(command, editedText)
-}
-
-func shellSingleQuote(s string) string { return larkgate.ShellSingleQuote(s) }
-
 type larkBodySpan struct{ start, end int }
 
 func (n *Node) editableLarkCall(cfg proto.AssistantLark, command, cwd string) (larkCall, larkBodySpan, string, bool) {
-	if !larkgate.LarkLoneGateCall(command, cfg.Gates) {
-		return larkCall{}, larkBodySpan{}, "", false
-	}
-	v := larkgate.ClassifyLarkWith(command, cfg.Gates, cwd, n.larkCLIRisk(cfg), n.larkTrustedPATH(cfg))
-	if v.Deny != "" || v.Other || v.Unparsed || v.Unknown || v.Unsure || len(v.Calls) != 1 {
-		return larkCall{}, larkBodySpan{}, "", false
-	}
-	c := v.Calls[0]
-	if c.CLI || c.Gate < 0 || c.Gate >= len(cfg.Gates) || cfg.Gates[c.Gate].Auth == nil || c.RelFile || c.FileBody || c.DataInQuery || c.QueryUnknown {
-		return larkCall{}, larkBodySpan{}, "", false
-	}
-	if kind, _, _ := larkgate.LarkMessageTarget(c); kind == "" {
-		return larkCall{}, larkBodySpan{}, "", false
-	}
-	_, original, ok := editableTextFields(c.Body)
+	c, start, end, original, ok := larkgate.EditableLarkCall(cfg, command, cwd, n.larkCLIRisk(cfg), n.larkTrustedPATH(cfg))
 	if !ok {
 		return larkCall{}, larkBodySpan{}, "", false
 	}
-	tree, err := syntax.NewParser().Parse(strings.NewReader(command), "")
-	if err != nil || len(tree.Stmts) != 1 {
-		return larkCall{}, larkBodySpan{}, "", false
-	}
-	var spans []larkBodySpan
-	syntax.Walk(tree.Stmts[0], func(node syntax.Node) bool {
-		if w, ok := node.(*syntax.Word); ok {
-			value, dynamic := executionWord(w)
-			if !dynamic && value == c.Body {
-				spans = append(spans, larkBodySpan{int(w.Pos().Offset()), int(w.End().Offset())})
-			}
-		}
-		return true
-	})
-	if len(spans) != 1 {
-		return larkCall{}, larkBodySpan{}, "", false
-	}
-	return c, spans[0], original, true
+	return c, larkBodySpan{start: start, end: end}, original, true
 }
 
-// editableTextFields accepts only a JSON object with one top-level text field. Every other field stays as raw JSON so
-// mentions and ids are not reserialized or converted through float64. Duplicate keys are not an editable object.
+// editableTextFields stays as a minimal compat wrapper for runtime_command_gate_test.go.
 func editableTextFields(body string) (map[string]json.RawMessage, string, bool) {
 	return larkgate.EditableTextFields(body)
 }
@@ -127,13 +76,13 @@ func (n *Node) applyLarkEdit(ctx context.Context, oldCfg proto.AssistantLark, se
 	if old.Gate < 0 || old.Gate >= len(oldCfg.Gates) || oldCfg.Gates[old.Gate].Auth == nil {
 		return "", fmt.Errorf("the original command has no authenticated gate")
 	}
-	oldFields, originalText, rewrittenBody, err := buildEditedLarkBody(old.Body, edited)
+	oldFields, originalText, rewrittenBody, err := larkgate.BuildEditedLarkBody(old.Body, edited)
 	if err != nil {
 		return "", err
 	}
 	// Replace the one literal body word, never the route, query, mentions or another occurrence of the same text.
 	// larkCheckOutcome skipped granting the original call once edited_text differed, so any failure leaves zero grants.
-	updated, ok := editableSplice(command, old, span, string(rewrittenBody))
+	updated, ok := larkgate.EditableSplice(command, old, span.start, span.end, string(rewrittenBody))
 	if !ok {
 		return "", fmt.Errorf("the edited command could not be rebuilt")
 	}
@@ -152,10 +101,10 @@ func (n *Node) applyLarkEdit(ctx context.Context, oldCfg proto.AssistantLark, se
 	if c.Gate != freshGate || c.Method != old.Method || c.Path != old.Path || c.Query != old.Query || c.CLI || c.RelFile {
 		return "", fmt.Errorf("the edited command changed its tool, method, path or query")
 	}
-	if kind, _, _ := larkgate.LarkMessageTarget(c); larkDecision(freshCfg, c) == "deny" || kind == "" {
+	if kind, _, _ := larkgate.LarkMessageTarget(c); larkgate.LarkDecision(freshCfg, c) == "deny" || kind == "" {
 		return "", fmt.Errorf("the edited text is denied by the same gate")
 	}
-	if err := verifyEditedLarkBody(oldFields, c.Body, edited); err != nil {
+	if err := larkgate.VerifyEditedLarkBody(oldFields, c.Body, edited); err != nil {
 		return "", err
 	}
 	through := card
@@ -175,11 +124,11 @@ func (n *Node) applyLarkProxyEdit(ctx context.Context, oldCfg proto.AssistantLar
 	if old.Gate < 0 || old.Gate >= len(oldCfg.Gates) || oldCfg.Gates[old.Gate].Auth == nil {
 		return fmt.Errorf("the original command has no authenticated gate")
 	}
-	oldFields, originalText, rewrittenBody, err := buildEditedLarkBody(old.Body, edited)
+	oldFields, originalText, rewrittenBody, err := larkgate.BuildEditedLarkBody(old.Body, edited)
 	if err != nil {
 		return err
 	}
-	if err := verifyEditedLarkBody(oldFields, string(rewrittenBody), edited); err != nil {
+	if err := larkgate.VerifyEditedLarkBody(oldFields, string(rewrittenBody), edited); err != nil {
 		return err
 	}
 	fresh := n.policySnapshot(ctx)
@@ -191,7 +140,7 @@ func (n *Node) applyLarkProxyEdit(ctx context.Context, oldCfg proto.AssistantLar
 	editedCall := old
 	editedCall.Gate = freshGate
 	editedCall.Body = string(rewrittenBody)
-	if kind, _, _ := larkgate.LarkMessageTarget(editedCall); larkDecision(freshCfg, editedCall) == "deny" || kind == "" {
+	if kind, _, _ := larkgate.LarkMessageTarget(editedCall); larkgate.LarkDecision(freshCfg, editedCall) == "deny" || kind == "" {
 		return fmt.Errorf("the edited text is denied by the same gate")
 	}
 	pinnedOriginal := old
@@ -200,22 +149,6 @@ func (n *Node) applyLarkProxyEdit(ctx context.Context, oldCfg proto.AssistantLar
 	through.Kind = proto.LarkThroughCard
 	through.EditedFrom = originalText
 	return n.grantEdited(fresh, freshCfg, session, pinnedOriginal, rewrittenBody, through)
-}
-
-func buildEditedLarkBody(oldBody, edited string) (map[string]json.RawMessage, string, []byte, error) {
-	return larkgate.BuildEditedLarkBody(oldBody, edited)
-}
-
-func verifyEditedLarkBody(oldFields map[string]json.RawMessage, newBody, edited string) error {
-	return larkgate.VerifyEditedLarkBody(oldFields, newBody, edited)
-}
-
-func compactJSONEqual(a, b json.RawMessage) bool {
-	return larkgate.CompactJSONEqual(a, b)
-}
-
-func editableSplice(command string, old larkCall, span larkBodySpan, body string) (string, bool) {
-	return larkgate.EditableSplice(command, old, span.start, span.end, body)
 }
 
 // grantEdited always pins the exact JSON body, including when the edited text contains '$'. The ordinary grant path's

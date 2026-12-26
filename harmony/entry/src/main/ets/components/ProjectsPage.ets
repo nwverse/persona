@@ -997,7 +997,7 @@ export struct ProjectsPage {
             this.message(tr(this.catalog.browser.query || this.catalog.browser.machine ? 'no_results' :
               this.catalog.partial ? 'project_catalog_unavailable' : 'project_empty'))
           }
-        }.layoutWeight(1).width('100%').scrollBar(BarState.Auto).maintainVisibleContentPosition(true)
+        }.layoutWeight(1).width('100%').scrollBar(BarState.Off).maintainVisibleContentPosition(true)
           .onAreaChange(() => this.restorePosition())
           .contentStartOffset(this.compact && this.page === 'projects' && !this.searchMode ? this.topContentInset : 0)
           .onScrollIndex((start:number) => this.rememberPosition(start)).id(this.page === 'projects' ? 'projects.list' : 'projects.worktrees')
