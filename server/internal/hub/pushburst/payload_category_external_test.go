@@ -62,3 +62,14 @@ func TestPayloadOfACardToRead(t *testing.T) {
 		}
 	}
 }
+
+// The push of a plan whose words were left out says where the plan is, names the task, and has no button to approve it.
+func TestPayloadOfAPlanThatIsNotShown(t *testing.T) {
+	for l, body := range map[i18n.Lang]string{i18n.En: "Open Persona to read the plan and decide.", i18n.ZhHans: "打开 Persona 看计划，再决定。", i18n.Ja: "Persona を開いてプランを読み、判断してください。"} {
+		aps := pushburst.InteractionPayloadIn(l, proto.Interaction{ID: "ix1", Kind: proto.IxPlan, SessionTitle: "Clean up the notes", TerminalOnly: true}, "box")["aps"].(map[string]any)
+		alert := aps["alert"].(map[string]any)
+		if alert["body"] != body || !strings.Contains(alert["subtitle"].(string), "Clean up the notes") || aps["category"] != "INTERACTION_INPUT" {
+			t.Errorf("%s: %v", l, aps)
+		}
+	}
+}

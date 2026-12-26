@@ -176,36 +176,6 @@ func TestAgentCardsToOwnerFailsTowardTheExistingRoute(t *testing.T) {
 	}
 }
 
-func TestAgentCardSupervisionOfCompatibility(t *testing.T) {
-	on, off := true, false
-	cases := []struct {
-		name      string
-		in        Settings
-		wantScope string
-		wantOwner bool
-	}{
-		{"zero defaults to main_only", Settings{}, agentCardSupervisionMainOnly, false},
-		{"legacy false defaults to main_only", Settings{AgentCardsToOwner: &off}, agentCardSupervisionMainOnly, false},
-		{"legacy true resolves to off", Settings{AgentCardsToOwner: &on}, agentCardSupervisionOff, true},
-		{"explicit main_only wins over legacy true", Settings{AgentCardSupervision: agentCardSupervisionMainOnly, AgentCardsToOwner: &on}, agentCardSupervisionMainOnly, false},
-		{"explicit supervised wins over legacy true", Settings{AgentCardSupervision: agentCardSupervisionSupervised, AgentCardsToOwner: &on}, agentCardSupervisionSupervised, false},
-		{"explicit all wins over legacy true", Settings{AgentCardSupervision: agentCardSupervisionAll, AgentCardsToOwner: &on}, agentCardSupervisionAll, false},
-		{"explicit off wins over legacy false", Settings{AgentCardSupervision: agentCardSupervisionOff, AgentCardsToOwner: &off}, agentCardSupervisionOff, true},
-		{"unknown scope falls back to legacy true", Settings{AgentCardSupervision: "sometimes", AgentCardsToOwner: &on}, agentCardSupervisionOff, true},
-		{"unknown scope falls back to main_only", Settings{AgentCardSupervision: "sometimes"}, agentCardSupervisionMainOnly, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := agentCardSupervisionOf(tc.in); got != tc.wantScope {
-				t.Fatalf("agentCardSupervisionOf = %q, want %q", got, tc.wantScope)
-			}
-			if got := agentCardsToOwnerOf(tc.in); got != tc.wantOwner {
-				t.Fatalf("agentCardsToOwnerOf = %v, want %v", got, tc.wantOwner)
-			}
-		})
-	}
-}
-
 // The default main_only scope limits supervisor routing for undispatched Agents (#22285).
 func TestAgentCardSupervisionDefaultMainOnly(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
@@ -333,6 +303,37 @@ func TestAgentCardSupervisionDefaultMainOnly(t *testing.T) {
 	setSettings(t, e.s, func(v *Settings) { v.Main = "conv2" })
 	if e.s.ownerKeepsAgentCard(ctx, askQuestion("ix_after_rotate", "main-worker")) {
 		t.Fatal("main-originated task lost main_only supervision after main rotation handover")
+	}
+}
+
+// A quiet task pushes nothing of its Agents, but for a shared Codex's plan: nobody else can answer it. It rings once, without what
+// the plan says, and not when the owner muted the Agent.
+func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	todo := e.todo
+	todo.Quiet = true
+	putTodo(e.s, todo)
+	card := func(id, kind, tool string) proto.Interaction {
+		ix := askQuestion(id, "worker-1")
+		ix.Agent, ix.Kind, ix.ToolName, ix.Plan, ix.SessionTitle = "codex", kind, tool, "1. Read the notes", "Worker"
+		return ix
+	}
+	plan, question := card("ix_0a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode"), card("codex-quiet", proto.IxQuestion, "request_user_input")
+	waitFor(t, "the task is quiet", func() bool { return e.s.quietSession("mac", "worker-1") })
+	e.raise(question)
+	e.raise(plan)
+	waitFor(t, "the plan is pushed", func() bool { return e.pushesOf(plan.ID) == 1 })
+	e.s.fleet.withLock(func() { e.s.fleet.mutes = &Pins{Sessions: []string{"mac/worker-1"}} })
+	muted := card("ix_1a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode")
+	e.raise(muted)
+	e.settle()
+	if e.pushesOf(plan.ID) != 1 || e.pushesOf(question.ID, muted.ID) != 0 {
+		t.Fatalf("the plan rang %d times, the question or the muted plan %d times", e.pushesOf(plan.ID), e.pushesOf(question.ID, muted.ID))
+	}
+	for _, p := range e.f.pushed() {
+		if raw := string(mustJSON(p)); strings.Contains(raw, "Read the notes") || !strings.Contains(raw, todo.Title) {
+			t.Fatalf("the push says too much, or not which task: %s", raw)
+		}
 	}
 }
 

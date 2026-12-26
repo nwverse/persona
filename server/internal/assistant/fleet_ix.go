@@ -419,6 +419,11 @@ func (s *Service) tell(ix proto.Interaction) {
 		return
 	}
 	if s.quietSession(ix.MachineID, ix.SessionID) {
+		_, hushed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID)
+		if plan, ok := cardpolicy.QuietPlan(ix); ok && !hushed && !s.muted(ix.MachineID, ix.SessionID) { // the one exception, with no reminder
+			s.notifyInteraction(plan, s.machineName(ix.MachineID), s.fleetLive().LinkCovers(ix))
+			return
+		}
 		// A quiet task's question is no push, bot card or channel message: the main conversation is told (#1731).
 		go s.InteractionRaised(context.Background(), InteractionRaised{Interaction: ix})
 		return
@@ -1657,8 +1662,12 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		}
 
 		// A custody-chain denial can bypass routing. Reject it before claiming an owner-only observer request.
-		if cur != nil && r.AnsweredBy == proto.AnsweredByAssistant && (cur.handedToOwner || cur.nativeCodex == nil && screencard.NativePermission(cur.ix) || cardpolicy.CodexObserverCard(cur.ix) && cur.ix.Kind != proto.IxPermission && !r.Dismiss || expected != nil && expected.supervisorDecision && cur.nativeCodex != nil && !r.ValidSupervisorPermissionDecision(cur.nativeCodex.declineOkay)) {
+		if cur != nil && r.AnsweredBy == proto.AnsweredByAssistant && (cur.handedToOwner || cur.nativeCodex == nil && screencard.NativePermission(cur.ix) || expected != nil && expected.supervisorDecision && cur.nativeCodex != nil && !r.ValidSupervisorPermissionDecision(cur.nativeCodex.declineOkay)) {
 			earlyErr = errCardHandedToOwner
+			return
+		}
+		if cur != nil && r.AnsweredBy == proto.AnsweredByAssistant && !r.Dismiss && cur.ix.Kind != proto.IxPermission && cardpolicy.CodexObserverCard(cur.ix) {
+			earlyErr = cardpolicy.ErrOnlyTheirAnswer
 			return
 		}
 		if cur != nil && cur.prepared != nil {

@@ -76,7 +76,9 @@ func InteractionPayloadAt(l i18n.Lang, ix proto.Interaction, machine, level stri
 			body = questionAlertBody(l, ix.Questions)
 		}
 	case proto.IxPlan:
-		body = textfmt.PlanTitle(ix.Plan)
+		if body = textfmt.PlanTitle(ix.Plan); ix.Plan == "" { // a push that does not say what is planned (assistant/cardpolicy.QuietPlan)
+			body = i18n.T(l, "push.plan_unread")
+		}
 	case proto.IxScreen:
 		body = screenAlertBody(l, ix)
 	case proto.IxElicitation:

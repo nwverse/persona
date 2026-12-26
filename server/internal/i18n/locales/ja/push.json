@@ -4,6 +4,7 @@
   "elicitation_body": "Personaを開いて対応してください",
   "question_title": "質問があります",
   "plan_title": "プランの承認待ち",
+  "plan_unread": "Persona を開いてプランを読み、判断してください。",
   "permission_title": "許可が必要です",
   "screen_title": "ターミナルで対応が必要です",
   "assistant_asks": "Personaから質問があります",
