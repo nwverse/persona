@@ -1,4 +1,4 @@
-package node
+package local
 
 import (
 	"encoding/base64"
@@ -10,24 +10,59 @@ import (
 	"testing"
 )
 
+type testFileReadHost struct {
+	home string
+}
+
+func (h testFileReadHost) ResolvePath(path, cwd string) string {
+	if strings.HasPrefix(path, "~/") {
+		return filepath.Join(h.home, strings.TrimPrefix(path, "~/"))
+	}
+	if path == "~" {
+		return h.home
+	}
+	if filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	if cwd == "" {
+		return ""
+	}
+	return filepath.Clean(filepath.Join(cwd, path))
+}
+
+func (h testFileReadHost) StatSafe(path string) (string, os.FileInfo, error) {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", nil, err
+	}
+	st, err := os.Stat(real)
+	if err != nil {
+		return "", nil, err
+	}
+	return real, st, nil
+}
+
+func (h testFileReadHost) ExplainDenied(_ string, err error) error { return err }
+func (h testFileReadHost) FileChangedError() error                 { return errFileChangedLeaf }
+
 // The underlying file is real; its reported size models a virtual filesystem's stable, overstated size.
-func overreportedFileNode(t *testing.T, contents []byte, size int64) (*Node, string) {
+func overreportedFileHost(t *testing.T, contents []byte, size int64) (testFileReadHost, *FileReadDeps, string) {
 	t.Helper()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "virtual.txt")
 	if err := os.WriteFile(path, contents, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{home: dir}
-	n.fileReadDeps = &fileReadDependencies{
-		size:    func(os.FileInfo) int64 { return size },
-		isSysfs: func(fileReadHandle) (bool, error) { return true, nil },
+	host := testFileReadHost{home: dir}
+	deps := &FileReadDeps{
+		Size:    func(os.FileInfo) int64 { return size },
+		IsSysfs: func(FileReadHandle) (bool, error) { return true, nil },
 	}
-	return n, path
+	return host, deps, path
 }
 
 func TestReadFileOverreportedEOF(t *testing.T) {
-	n, path := overreportedFileNode(t, []byte("up\n"), 4096)
+	host, deps, path := overreportedFileHost(t, []byte("up\n"), 4096)
 	for _, tc := range []struct {
 		name   string
 		offset int64
@@ -37,7 +72,7 @@ func TestReadFileOverreportedEOF(t *testing.T) {
 		{"at EOF", 3, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc, err := n.readFile(path, "", tc.offset, false)
+			fc, err := ReadFile(host, deps, path, "", tc.offset, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -47,7 +82,7 @@ func TestReadFileOverreportedEOF(t *testing.T) {
 		})
 	}
 	for _, offset := range []int64{4, 4096} {
-		if fc, err := n.readFile(path, "", offset, false); err == nil {
+		if fc, err := ReadFile(host, deps, path, "", offset, false); err == nil {
 			t.Fatalf("offset %d past the actual end: %+v", offset, fc)
 		}
 	}
@@ -55,16 +90,16 @@ func TestReadFileOverreportedEOF(t *testing.T) {
 
 func TestReadFileOverreportedPages(t *testing.T) {
 	// The first page cuts a multi-byte rune in a line longer than a page.
-	content := strings.Repeat("x", maxFileBytes-2) + "界\n" + strings.Repeat("y", 200)
-	n, path := overreportedFileNode(t, []byte(content), int64(len(content)+4096))
-	first, err := n.readFile(path, "", 0, false)
+	content := strings.Repeat("x", MaxFileBytes-2) + "界\n" + strings.Repeat("y", 200)
+	host, deps, path := overreportedFileHost(t, []byte(content), int64(len(content)+4096))
+	first, err := ReadFile(host, deps, path, "", 0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !first.Truncated || first.Next != int64(maxFileBytes-2) || first.Text != content[:maxFileBytes-2] {
+	if !first.Truncated || first.Next != int64(MaxFileBytes-2) || first.Text != content[:MaxFileBytes-2] {
 		t.Fatalf("first page: size=%d next=%d truncated=%v text bytes=%d", first.Size, first.Next, first.Truncated, len(first.Text))
 	}
-	last, err := n.readFile(path, "", first.Next, false)
+	last, err := ReadFile(host, deps, path, "", first.Next, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,9 +109,9 @@ func TestReadFileOverreportedPages(t *testing.T) {
 }
 
 func TestReadFileShortOrdinaryReadIsNotComplete(t *testing.T) {
-	n, path := overreportedFileNode(t, []byte("up\n"), 4096)
-	n.fileReadDeps.isSysfs = func(fileReadHandle) (bool, error) { return false, nil }
-	if fc, err := n.readFile(path, "", 0, false); !errors.Is(err, io.ErrUnexpectedEOF) {
+	host, deps, path := overreportedFileHost(t, []byte("up\n"), 4096)
+	deps.IsSysfs = func(FileReadHandle) (bool, error) { return false, nil }
+	if fc, err := ReadFile(host, deps, path, "", 0, false); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("ordinary short read = %+v, %v", fc, err)
 	}
 }
@@ -87,8 +122,8 @@ func TestReadFileEmptyRegular(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n := &Node{home: dir}
-	fc, err := n.readFile(path, "", 0, false)
+	host := testFileReadHost{home: dir}
+	fc, err := ReadFile(host, nil, path, "", 0, false)
 	if err != nil || fc == nil || fc.Size != 0 || fc.Text != "" || fc.Data != "" || fc.Truncated || fc.Next != 0 {
 		t.Fatalf("empty regular file = %+v, %v", fc, err)
 	}
@@ -96,12 +131,12 @@ func TestReadFileEmptyRegular(t *testing.T) {
 
 func TestReadFileVirtualBinaryAndStream(t *testing.T) {
 	data := []byte{0xff, 0, 0x80, 0x42}
-	n, path := overreportedFileNode(t, data, 4096)
-	fc, err := n.readFile(path, "", 0, false)
+	host, deps, path := overreportedFileHost(t, data, 4096)
+	fc, err := ReadFile(host, deps, path, "", 0, false)
 	if err != nil || fc == nil || fc.Data != base64.StdEncoding.EncodeToString(data) || fc.Size != int64(len(data)) || fc.Truncated {
 		t.Fatalf("binary page = %+v, %v", fc, err)
 	}
-	fc, err = n.readFile(path, "", 0, true)
+	fc, err = ReadFile(host, deps, path, "", 0, true)
 	if err != nil || fc == nil || !fc.Stream || fc.Data != "" || fc.Size != 4096 || fc.Revision == "" {
 		t.Fatalf("binary stream descriptor = %+v, %v", fc, err)
 	}
@@ -109,9 +144,9 @@ func TestReadFileVirtualBinaryAndStream(t *testing.T) {
 
 func TestReadFileSysfsIdentificationFailure(t *testing.T) {
 	want := errors.New("synthetic filesystem identification failure")
-	n, path := overreportedFileNode(t, []byte("up\n"), 4096)
-	n.fileReadDeps.isSysfs = func(fileReadHandle) (bool, error) { return false, want }
-	if fc, err := n.readFile(path, "", 0, false); !errors.Is(err, want) {
+	host, deps, path := overreportedFileHost(t, []byte("up\n"), 4096)
+	deps.IsSysfs = func(FileReadHandle) (bool, error) { return false, want }
+	if fc, err := ReadFile(host, deps, path, "", 0, false); !errors.Is(err, want) {
 		t.Fatalf("filesystem identification failure = %+v, %v", fc, err)
 	}
 }
@@ -162,8 +197,9 @@ func TestReadFilePropagatesReadErrors(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			n := &Node{home: dir, fileReadDeps: &fileReadDependencies{}}
-			n.fileReadDeps.open = func(path string) (fileReadHandle, error) {
+			host := testFileReadHost{home: dir}
+			deps := &FileReadDeps{}
+			deps.Open = func(path string) (FileReadHandle, error) {
 				f, err := os.Open(path)
 				if err != nil {
 					return nil, err
@@ -176,7 +212,7 @@ func TestReadFilePropagatesReadErrors(t *testing.T) {
 				}
 				return wrapped, nil
 			}
-			if fc, err := n.readFile(path, "", 0, tc.stream); !errors.Is(err, want) {
+			if fc, err := ReadFile(host, deps, path, "", 0, tc.stream); !errors.Is(err, want) {
 				t.Fatalf("read = %+v, %v", fc, err)
 			}
 		})
@@ -218,9 +254,9 @@ func TestReadFileDetectsFileChanges(t *testing.T) {
 			if err := os.WriteFile(path, []byte("content"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			n := &Node{home: dir, fileReadDeps: &fileReadDependencies{}}
-			n.fileReadDeps.open = func(path string) (fileReadHandle, error) {
-				// This hook runs after the guarded stat and before the open.
+			host := testFileReadHost{home: dir}
+			deps := &FileReadDeps{}
+			deps.Open = func(path string) (FileReadHandle, error) {
 				before, after := tc.prepare(t, path, nil)
 				f, err := os.Open(path)
 				if err != nil {
@@ -231,7 +267,7 @@ func TestReadFileDetectsFileChanges(t *testing.T) {
 				}
 				return &interceptedReadFile{File: f, afterRead: after}, nil
 			}
-			if fc, err := n.readFile(path, "", 0, false); !errors.Is(err, errFileChanged) {
+			if fc, err := ReadFile(host, deps, path, "", 0, false); !errors.Is(err, errFileChangedLeaf) {
 				t.Fatalf("changed read = %+v, %v", fc, err)
 			}
 		})
@@ -239,8 +275,8 @@ func TestReadFileDetectsFileChanges(t *testing.T) {
 }
 
 func TestReadFileRejectsChangedVirtualFile(t *testing.T) {
-	n, path := overreportedFileNode(t, []byte("up\n"), 4096)
-	n.fileReadDeps.open = func(path string) (fileReadHandle, error) {
+	host, deps, path := overreportedFileHost(t, []byte("up\n"), 4096)
+	deps.Open = func(path string) (FileReadHandle, error) {
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, err
@@ -251,7 +287,7 @@ func TestReadFileRejectsChangedVirtualFile(t *testing.T) {
 			}
 		}}, nil
 	}
-	if fc, err := n.readFile(path, "", 0, false); !errors.Is(err, errFileChanged) {
+	if fc, err := ReadFile(host, deps, path, "", 0, false); !errors.Is(err, errFileChangedLeaf) {
 		t.Fatalf("changed virtual read = %+v, %v", fc, err)
 	}
 }
@@ -267,8 +303,9 @@ func TestReadFileDetectsSymlinkRetarget(t *testing.T) {
 	if err := os.Symlink(first, link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	n := &Node{home: dir, fileReadDeps: &fileReadDependencies{}}
-	n.fileReadDeps.open = func(path string) (fileReadHandle, error) {
+	host := testFileReadHost{home: dir}
+	deps := &FileReadDeps{}
+	deps.Open = func(path string) (FileReadHandle, error) {
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, err
@@ -282,7 +319,7 @@ func TestReadFileDetectsSymlinkRetarget(t *testing.T) {
 			}
 		}}, nil
 	}
-	if fc, err := n.readFile(link, "", 0, false); !errors.Is(err, errFileChanged) {
+	if fc, err := ReadFile(host, deps, link, "", 0, false); !errors.Is(err, errFileChangedLeaf) {
 		t.Fatalf("retargeted read = %+v, %v", fc, err)
 	}
 }
