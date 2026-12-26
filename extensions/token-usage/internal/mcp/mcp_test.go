@@ -202,3 +202,26 @@ func TestReadToolsRejectUnsupportedFilters(t *testing.T) {
 		t.Fatalf("budget_status without arguments: %v", res)
 	}
 }
+
+func TestUsageOptionsOnlyDefaultWhenOmitted(t *testing.T) {
+	st, bf := fixture(t)
+	for _, tc := range []struct {
+		tool, args string
+		fail       bool
+	}{
+		{"usage_summary", `"group_by":""`, true},
+		{"usage_summary", `"group_by":null`, true},
+		{"usage_summary", `"group_by":"day"`, false},
+		{"usage_top", `"dim":"model","n":0`, true},
+		{"usage_top", `"dim":"model","n":-1`, true},
+		{"usage_top", `"dim":"model","n":51`, true},
+		{"usage_top", `"dim":"model","n":null`, true},
+		{"usage_top", `"dim":"model","n":50`, false},
+		{"usage_top", `"dim":"model"`, false},
+	} {
+		res := call(t, st, bf, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+tc.tool+`","arguments":{"range":"today",`+tc.args+`}}}`+"\n")
+		if failed := res["result"].(map[string]any)["isError"] == true; failed != tc.fail {
+			t.Errorf("%s with %s: %v", tc.tool, tc.args, res)
+		}
+	}
+}

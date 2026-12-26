@@ -26,8 +26,8 @@ func daysOf(name string) (int, error) {
 // summary answers usage_summary.
 func (s *server) summary(args json.RawMessage) (any, error) {
 	var p struct {
-		Range   string `json:"range"`
-		GroupBy string `json:"group_by"`
+		Range   string  `json:"range"`
+		GroupBy *string `json:"group_by"`
 	}
 	if err := json.Unmarshal(args, &p); err != nil {
 		return nil, fmt.Errorf("参数不是合法的 JSON")
@@ -35,6 +35,13 @@ func (s *server) summary(args json.RawMessage) (any, error) {
 	days, err := daysOf(p.Range)
 	if err != nil {
 		return nil, err
+	}
+	if p.GroupBy != nil {
+		switch *p.GroupBy {
+		case "model", "machine", "launcher", "day":
+		default:
+			return nil, fmt.Errorf("group_by 只能是 model、machine、launcher 或 day")
+		}
 	}
 	var r usage.Range
 	if err := s.st.View(func(st *store.State) error {
@@ -44,12 +51,7 @@ func (s *server) summary(args json.RawMessage) (any, error) {
 		return nil, err
 	}
 	out := map[string]any{"range": p.Range, "total": r.Total, "before": r.Before}
-	want := func(dim string) bool { return p.GroupBy == "" || p.GroupBy == dim }
-	switch p.GroupBy {
-	case "", "model", "machine", "launcher", "day":
-	default:
-		return nil, fmt.Errorf("group_by 只能是 model、machine、launcher 或 day")
-	}
+	want := func(dim string) bool { return p.GroupBy == nil || *p.GroupBy == dim }
 	if want("model") {
 		out["by_model"] = r.Models
 	}
@@ -72,6 +74,7 @@ func (s *server) top(args json.RawMessage) (any, error) {
 		Dim   string `json:"dim"`
 		N     int    `json:"n"`
 	}
+	p.N = 8
 	if err := json.Unmarshal(args, &p); err != nil {
 		return nil, fmt.Errorf("参数不是合法的 JSON")
 	}
@@ -79,11 +82,8 @@ func (s *server) top(args json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	if p.N <= 0 {
-		p.N = 8
-	}
-	if p.N > 50 {
-		p.N = 50
+	if p.N < 1 || p.N > 50 {
+		return nil, fmt.Errorf("n must be between 1 and 50")
 	}
 	var shares []usage.Share
 	if err := s.st.View(func(st *store.State) error {
