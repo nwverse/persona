@@ -71,10 +71,10 @@ it.each<[string, boolean, FeedItem, { plans?: Record<string, TaskPlan>; later?: 
 });
 
 it("names a day only over a line that draws something", () => {
-  const draft = (id: string, at: string) => ({ id, conversation: "c", kind: "message", ref: id, at } as FeedItem); // not sent: its card is elsewhere
-  const wake = (id: string, at: string) => ({ id, conversation: "c", kind: "wake", at, text: "Good morning" } as FeedItem);
+  const draft = (id: string, at: string): FeedItem => ({ id, conversation: "c", kind: "message", ref: id, at }); // not sent: its card is elsewhere
+  const notice = (id: string, at: string): FeedItem => ({ id, conversation: "c", kind: "notice", at, body: { text: "Good morning" } });
   const days = (items: FeedItem[], drawn?: object, lines: ChatLine[] = []) => displayLines(lines, items, undefined, { drawn }).map((l) => (l.kind === "day" ? l.id.slice(4) : l.id));
-  const feedOf = [draft("r1", "2026-12-01T08:00:00Z"), draft("r2", "2026-12-02T08:00:00Z"), wake("w", "2026-12-02T09:00:00Z"), draft("r3", "2026-12-03T08:00:00Z")];
+  const feedOf = [draft("r1", "2026-12-01T08:00:00Z"), draft("r2", "2026-12-02T08:00:00Z"), notice("w", "2026-12-02T09:00:00Z"), draft("r3", "2026-12-03T08:00:00Z")];
   expect(days(feedOf, {}).filter((id) => id.startsWith("2026"))).toEqual(["2026-12-02"]);
   expect(days(feedOf, {}).indexOf("2026-12-02")).toBe(days(feedOf, {}).findIndex((id) => id.includes("w")) - 1);
   expect(days(feedOf).filter((id) => id.startsWith("2026"))).toHaveLength(3); // nobody said what is drawn
