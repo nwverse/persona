@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -145,6 +146,23 @@ func (c *Component) checkSupervisionQuota(ctx context.Context, machine, sid stri
 // (Service.resolveLogicalSendModel); handled is false for a conversation that never switched.
 type TypedSend func(ctx context.Context, machine, sid string, params map[string]any, lang i18n.Lang, supervisor, follows bool) (handled bool, err error)
 
+// relaying marks a context in which TypedSend is asked for a relayed message, and keeps why the computer could not be asked.
+type relaying struct{ unreachable error }
+
+type relayingKey struct{}
+
+// Relaying reports whether the message is a relayed one: its owner is not there to hand the conversation to another agent.
+func Relaying(ctx context.Context) bool {
+	_, ok := ctx.Value(relayingKey{}).(*relaying)
+	return ok
+}
+
+// definiteRefusal reports whether err is an answer: of the hub, or of a computer that was reached.
+func definiteRefusal(err error) bool {
+	re, ok := errors.AsType[*rpc.Error](err)
+	return ok && !slices.Contains([]string{"", "internal", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed, devicewire.CodeNodeReconnecting, devicewire.CodeDeadline, "node_restarting"}, re.Code)
+}
+
 // Relay is ApplyRelay for a message relayed to a conversation, except where the launcher the conversation was switched to
 // was deleted: there it runs on what a typed message would.
 func (c *Component) Relay(ctx context.Context, machine, sid, purpose string, supervision, followsDefault bool, params map[string]any, typed TypedSend) error {
@@ -153,7 +171,11 @@ func (c *Component) Relay(ctx context.Context, machine, sid, purpose string, sup
 		if _, removed := c.launcherRemoved(ctx, pick.Launcher); removed {
 			next := maps.Clone(params)
 			follows := purpose == PurposeMain || purpose == PurposeSupervise || followsDefault || c.FollowsDefaults(ctx, machine, sid)
-			handled, err := typed(WithLauncherPurpose(ctx, "assistant"), machine, sid, next, c.host.Lang(ctx), true, follows)
+			look := &relaying{}
+			handled, err := typed(context.WithValue(WithLauncherPurpose(ctx, "assistant"), relayingKey{}, look), machine, sid, next, c.host.Lang(ctx), true, follows)
+			if err != nil && look.unreachable != nil {
+				return rpc.NotSent(look.unreachable) // nothing is known of the launchers there
+			}
 			if err != nil {
 				return c.relayHeld(ctx, pick.Launcher, err)
 			}
@@ -177,7 +199,7 @@ func (c *Component) relayHeld(ctx context.Context, launcher string, err error) e
 	refusal, worded := errors.AsType[*i18n.Message](err)
 	coded, ok := errors.AsType[*rpc.Error](err)
 	switch {
-	case ok && slices.Contains([]string{proto.CodeLauncherMissing, proto.CodeLauncherOutOfScope, proto.CodeLauncherOwnService, assistantwire.CodeLauncherOtherKind}, coded.Code):
+	case ok && slices.Contains([]string{proto.CodeLauncherMissing, proto.CodeLauncherOutOfScope, proto.CodeLauncherOwnService, proto.CodeNodeOutdated, assistantwire.CodeLauncherOtherKind}, coded.Code):
 		return err
 	case worded && slices.Contains([]string{"assistant-model_pick.err_unreadable", "assistant-start.model_quota_unavailable", "assistant-models.err_no_database", "assistant-models.err_read_config"}, refusal.Key),
 		!worded && !(ok && coded.Code == proto.CodeModelNotOffered):

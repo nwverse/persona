@@ -294,7 +294,8 @@ func (msg relayMsg) fromPerson() bool {
 	return msg.Quote != nil || msg.Tool == askAnswerTool && safetyrefusal.FromPerson(msg.ApprovalResultMarker, msg.Text)
 }
 
-func (msg relayMsg) sentBy() (from, tool string) { return msg.From, msg.Tool }
+func (m relayMsg) mayBeThere() bool               { return m.DeliveryQueued || !m.DoubtedAt.IsZero() }
+func (m relayMsg) sentBy() (string, string, bool) { return m.From, m.Tool, m.mayBeThere() }
 
 // relayRefusedTool marks the line that tells a conversation its message was refused for good (relayMsg.Tool);
 const relayRefusedTool = "relay_refused"

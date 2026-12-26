@@ -1089,7 +1089,7 @@ func (s *Service) recordSetupFailureLocked(machine, id string, err error, now ti
 			s.reportRelaySetupHeld(ctx, machine, id, code, err)
 		}
 		for _, msg := range senders {
-			s.tellRelayRefused(ctx, machine, id, msg, code, true)
+			go s.tellRelayRefused(ctx, machine, id, msg, code, true) // each may be a send of its own
 		}
 	}
 }

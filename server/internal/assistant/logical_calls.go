@@ -976,7 +976,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 				}
 			}
 		}
-		if follows && !hasLeadPin && (strings.TrimSpace(a.Model) == "" || s.models().FollowsDefaults(ctx, machine, session)) {
+		if follows && !hasLeadPin && !models.Relaying(ctx) && (strings.TrimSpace(a.Model) == "" || s.models().FollowsDefaults(ctx, machine, session)) {
 			_ = s.followHandoff(ctx, machine, session, p)
 		}
 	}

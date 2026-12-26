@@ -7,9 +7,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -25,6 +27,7 @@ import (
 // relaySendHub is the handoff tests' hub, which keeps the messages its computer was sent and what the owner was told.
 type relaySendHub struct {
 	*handoffTestHub
+	away   atomic.Bool // its computer can't be reached
 	mu     sync.Mutex
 	sends  []sentRelay
 	pushes []assistantwire.Notification
@@ -38,6 +41,9 @@ type sentRelay struct {
 }
 
 func (h *relaySendHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if h.away.Load() && (p.Method == assistant.DeviceAssistantSend || p.Method == "assistant.segment.check") {
+		return nil, apierr.ErrOffline
+	}
 	if p.Method != assistant.DeviceAssistantSend {
 		return h.handoffTestHub.DeviceCall(ctx, p)
 	}
@@ -85,7 +91,7 @@ func (d relaySendDevices) CallNode(ctx context.Context, machine, method string, 
 }
 
 // relayRig has conversation "chat" on "server", switched to gateway gw, which was deleted since, and "main-chat", which
-// writes to it. The conversation is a direction lead, so it follows the default; profile is the gateway's private one.
+// writes to it. The conversation is a direction lead, so it follows the default. Another gateway on a key, gw-key, is there.
 type relayRig struct {
 	*assistant.Service
 	st   *db.DB
@@ -97,18 +103,20 @@ type relayRig struct {
 	tries int // refused tries of a message to chat
 }
 
-func newRelayRig(t *testing.T, engine, profile, def string, substitutes []string, pin *assistantwire.ModelDirectionPin) *relayRig {
+func newRelayRig(t *testing.T, engine, def string, substitutes []string, pin string) *relayRig {
 	t.Helper()
 	ctx := t.Context()
 	r := &relayRig{hub: &relaySendHub{handoffTestHub: newHandoffTestHub()}}
+	r.hub.engines["gw-key"] = "claude"
 	r.st, _, _ = pooltest.OpenObserved(t, pooltest.Migrated(t, db.ManagerSet, true))
 	must(t, r.st.PutSetting(ctx, settings.ProfileKey, map[string]any{"machine_id": "server", "main": "main-chat", "main_machine_id": "server", "leaders": []string{"chat"}}))
 	r.setDefault(t, def, 1)
-	must(t, r.st.PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{}))
-	must(t, r.st.PutSetting(ctx, "launchers.removed", []map[string]any{{"name": "gw", "at": time.Now(), "profile": profile}}))
-	if pin != nil {
-		pin.DirectionID = "chat"
-		must(t, r.st.PutSetting(ctx, models.DirectionPinsKey, map[string]assistantwire.ModelDirectionPin{"chat": *pin}))
+	must(t, r.st.PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{
+		{ManagedLauncher: proto.ManagedLauncher{Name: "gw-key", Agent: "claude", BaseURL: "https://gw-key.example"}, KeySealed: "sealed"},
+	}))
+	must(t, r.st.PutSetting(ctx, "launchers.removed", []map[string]any{{"name": "gw", "at": time.Now(), "profile": "key"}}))
+	if pin != "" {
+		must(t, r.st.PutSetting(ctx, models.DirectionPinsKey, map[string]assistantwire.ModelDirectionPin{"chat": {DirectionID: "chat", Provider: "launcher." + pin}}))
 	}
 	must(t, r.st.AdoptConversation(ctx, "server", "chat", "first", "claude", "h-one"))
 	must(t, r.st.BeginConversationSwitch(ctx, "server", "chat", db.ConversationSwitch{OperationID: "op", ExpectedEpoch: 1, SourceSegment: "first", Request: json.RawMessage(`{}`)}))
@@ -199,21 +207,21 @@ func (r *relayRig) settle(t *testing.T, what string, ok func() bool) {
 // What another conversation sends there runs on what the owner's own message would run on, or is refused as that one is.
 func TestRelayAfterItsGatewayIsDeletedGoesWhereATypedMessageGoes(t *testing.T) {
 	for name, tc := range map[string]struct {
-		engine, profile, def string
-		substitutes          []string
-		pin                  *assistantwire.ModelDirectionPin
-		want                 string // "" for a refusal
+		engine, def string
+		substitutes []string
+		pin         string
+		want        string // "" for a refusal
 	}{
-		"the default":                     {engine: "claude", profile: "key", def: "claude", want: "claude"},
-		"the default before a substitute": {engine: "claude", profile: "key", def: "claude", substitutes: []string{"claude-work"}, want: "claude"},
-		"a substitute":                    {engine: "claude", def: "codex", substitutes: []string{"claude-work"}, want: "claude-work"},
+		"the default":                     {engine: "claude", def: "claude", want: "claude"},
+		"the default before a substitute": {engine: "claude", def: "claude", substitutes: []string{"gw-key"}, want: "claude"},
+		"a substitute":                    {engine: "claude", def: "codex", substitutes: []string{"gw-key"}, want: "gw-key"},
 		"an engine of a runtime":          {engine: "agy|runtime:agy", def: "agy", want: "agy"},
-		"its pin":                         {engine: "claude", def: "codex", pin: &assistantwire.ModelDirectionPin{Provider: "launcher.claude-work"}, want: "claude-work"},
-		"the default, its pin is another agent's": {engine: "claude", profile: "key", def: "claude", pin: &assistantwire.ModelDirectionPin{Provider: "launcher.codex"}, want: "claude"},
-		"nothing": {engine: "claude", profile: "key", def: "codex", substitutes: []string{"codex"}},
+		"its pin":                         {engine: "claude", def: "codex", pin: "gw-key", want: "gw-key"},
+		"the default, its pin is another agent's": {engine: "claude", def: "claude", pin: "codex", want: "claude"},
+		"nothing": {engine: "claude", def: "codex", substitutes: []string{"codex"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			r := newRelayRig(t, tc.engine, tc.profile, tc.def, tc.substitutes, tc.pin)
+			r := newRelayRig(t, tc.engine, tc.def, tc.substitutes, tc.pin)
 			typed, err := r.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "typed"}})
 			if launcher, _ := typed["launcher"].(string); err == nil && launcher != tc.want || err != nil && tc.want != "" {
 				t.Fatalf("a typed message goes to %v (%v), want %q", typed["launcher"], err, tc.want)
@@ -235,11 +243,32 @@ func TestRelayAfterItsGatewayIsDeletedGoesWhereATypedMessageGoes(t *testing.T) {
 	}
 }
 
+// While the computer can't be reached nothing is known of its launchers: the message waits for the computer, and nobody is told
+// that a launcher is missing. Then it goes to the default.
+func TestRelayAfterItsGatewayIsDeletedWhileTheComputerIsAway(t *testing.T) {
+	r := newRelayRig(t, "claude", "claude", nil, "")
+	r.status(proto.StatusIdle)
+	r.hub.away.Store(true)
+	if res := r.relay(t, "words"); res.IsError {
+		t.Fatalf("conversation_send: %+v, want it queued", res)
+	}
+	r.idle(t)
+	r.hub.away.Store(false)
+	r.settle(t, "the message goes in", func() bool {
+		r.idle(t)
+		sent, _ := r.hub.sentTo("active")
+		return len(sent) == 1 && sent[0].Launcher == "claude"
+	})
+	if toSender, told := r.hub.sentTo("main-chat"); told != 0 || len(toSender) != 0 {
+		t.Fatalf("the owner is told %d times, the sender %+v", told, toSender)
+	}
+}
+
 // A message from another conversation waits there while nothing can go on with the conversation: the owner and the sender are
 // told, once each, however many messages wait and however often they are tried. When the default can take the conversation,
 // they go in on the default.
 func TestRelayToAConversationWhoseGatewayWasDeleted(t *testing.T) {
-	r := newRelayRig(t, "claude", "key", "codex", nil, nil) // the default is another agent's
+	r := newRelayRig(t, "claude", "codex", nil, "") // the default is another agent's
 	for _, text := range []string{"first words", "second words"} {
 		if res := r.relay(t, text); res.IsError {
 			t.Fatalf("conversation_send: %+v", res)

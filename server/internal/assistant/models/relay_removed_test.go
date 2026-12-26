@@ -75,6 +75,7 @@ func TestRelayAfterRemovalRefused(t *testing.T) {
 		"a pinned model is gone":    {coded(proto.CodeModelNotOffered), proto.CodeLauncherMissing},
 		"a launcher sets its model": {i18n.Err("assistant-model_pick.err_locked", i18n.Args{"launcher": "shell"}), proto.CodeLauncherMissing},
 		"the pin's launcher":        {coded(proto.CodeLauncherOutOfScope), proto.CodeLauncherOutOfScope},
+		"an outdated computer":      {coded(proto.CodeNodeOutdated), proto.CodeNodeOutdated},
 		"the picks can't be read":   {i18n.Err("assistant-model_pick.err_unreadable"), ""},
 		"the model's limit":         {i18n.Err("assistant-start.model_quota_unavailable", i18n.Args{"model": "m"}), ""},
 		"the conversation moves":    {coded(assistantwire.CodeConversationBusy), ""},
