@@ -18,7 +18,8 @@ state recommendation = ["available": false, "summary": "", "reviewing": false, "
 state timelineLayout = ["available": false, "adopted": false, "scope": "macos:regular", "revision": "", "digest": "",
                         "status": "loading", "feedback": "",
                         "canEdit": false, "canRetry": false, "hasAnyOverride": false, "hasInactiveChoices": false,
-                        "inactiveCount": 0, "inactiveChoices": [], "disclosure": "collapsed", "grouping": "single",
+                        "inactiveCount": 0, "unknownInactiveCount": 0, "unknownInactiveLabel": "", "inactiveChoices": [],
+                        "disclosure": "collapsed", "grouping": "single",
                         "entryIDs": [], "entries": []]
 state pendingTimelineKind = ""
 state pendingTimelineID = ""
@@ -27,7 +28,7 @@ state pendingTimelineScope = ""
 state pendingTimelineRevision = ""
 state pendingTimelineDigest = ""
 state pendingTimelineNotice = ""
-state keepInactiveTimeline = true
+state keepInactiveTimeline = false
 let placementChoices = ["pinned", "more", "hidden"]
 let timelinePositionChoices = ["inside", "outside"]
 let dictationKeys = ["rightOption", "rightCommand", "function"]
@@ -102,7 +103,7 @@ exclusive on setTimelinePosition(id, position) {
             pendingTimelineRevision = timelineLayout.revision ?? ""
             pendingTimelineDigest = timelineLayout.digest ?? ""
             pendingTimelineNotice = ""
-            keepInactiveTimeline = true
+            keepInactiveTimeline = false
         }
     }
 }
@@ -344,10 +345,14 @@ ZStack {
                                         .id("timeline-keep-inactive")
                                     for choice in slice(timelineLayout.inactiveChoices, 0, 20) key choice.id {
                                         HStack(spacing: 8) {
-                                            Text(l10n("Layout.Timeline.Class.\(choice.classId)")).font(.caption).grow()
+                                            Text(choice.title).font(.caption).grow()
                                             Text(choice.scopeTitle).font(.caption).color(.secondary)
-                                            Text(choice.position == "inside" ? l10n("Layout.Timeline.Fold") : l10n("Layout.Timeline.Show")).font(.caption).color(.secondary)
+                                            Text(choice.value).font(.caption).color(.secondary)
                                         }.padding(h: 8, v: 2)
+                                    }
+                                    if (timelineLayout.unknownInactiveCount ?? 0) > 0 {
+                                        Text(timelineLayout.unknownInactiveLabel ?? "").font(.caption).color(.secondary).padding(h: 8, v: 2)
+                                            .id("timeline-takeover-unknown-inactive")
                                     }
                                 }
                                 HStack(spacing: 8) {

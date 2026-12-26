@@ -120,7 +120,7 @@ import Testing
         #expect(reader.timelineEditor.entries.map(\.classId) == [.supervision, .patrolFollowup, .modeChange])
         #expect(reader.timelineEditor.hasInactiveChoices)
         #expect(reader.timelineEditor.inactiveChoices.count == 1)
-        #expect(reader.timelineEditor.inactiveChoices.first?.classId == .modeChange)
+        #expect(reader.timelineEditor.inactiveChoices.first?.kind == .position(.modeChange, .inside))
 
         // First edit prepends take_over_timeline as operations[0], followed by the requested edits in one batch.
         let outcome = await reader.editTimeline([
@@ -365,5 +365,64 @@ import Testing
         #expect(Session.notice(for: .unavailable, outcome: .unavailable) == .unavailable)
         #expect(Session.notice(for: .ready, outcome: .conflict) == .conflict)
         #expect(Session.notice(for: .ready, outcome: .failed) == .saveFailed)
+    }
+
+    @Test func inactiveChoicesIncludeSceneStyleAndUnknownOverridesWithoutSilentLoss() async throws {
+        let reader = UIPlacementReader(scope: .iPhone, region: UIPlacementRegion(id: regionID, entries: [tasks]))
+        let hello = UIPlacementHello(features: [UIPlacementHello.feature, UIPlacementHello.timelineV2Feature], owner: owner)
+
+        // 1. Only initial_disclosure override -> MUST surface hasInactiveChoices == true (no silent drop).
+        let disclosureOnly = [
+            UIPlacementTimelineBucket(scope: UIPlacementScope("ios:compact"), initialDisclosure: .expanded),
+        ]
+        await reader.hello(hello, write: { _ in Data() }, read: {
+            try stateData(revision: "r1", adopted: false, overrides: disclosureOnly)
+        })?.value
+        #expect(reader.timelineEditor.hasInactiveChoices)
+        #expect(reader.timelineEditor.inactiveChoices.count == 1)
+        #expect(reader.timelineEditor.inactiveChoices.first?.kind == .initialDisclosure(.expanded))
+
+        // 2. Only grouping override -> MUST surface hasInactiveChoices == true.
+        let groupingOnly = [
+            UIPlacementTimelineBucket(scope: UIPlacementScope("global"), grouping: .adjacent),
+        ]
+        await reader.hello(hello, write: { _ in Data() }, read: {
+            try stateData(revision: "r2", adopted: false, overrides: groupingOnly)
+        })?.value
+        #expect(reader.timelineEditor.hasInactiveChoices)
+        #expect(reader.timelineEditor.inactiveChoices.count == 1)
+        #expect(reader.timelineEditor.inactiveChoices.first?.kind == .grouping(.adjacent))
+
+        // 3. Only style override -> MUST surface hasInactiveChoices == true (display-only, never silently dropped).
+        let styleOnly = [
+            UIPlacementTimelineBucket(scope: UIPlacementScope("global"), style: .card),
+        ]
+        await reader.hello(hello, write: { _ in Data() }, read: {
+            try stateData(revision: "r3", adopted: false, overrides: styleOnly)
+        })?.value
+        #expect(reader.timelineEditor.hasInactiveChoices)
+        #expect(reader.timelineEditor.inactiveChoices.count == 1)
+        #expect(reader.timelineEditor.inactiveChoices.first?.kind == .style(.card))
+
+        // 4. Only unknown class / unknown enum values -> MUST surface hasInactiveChoices == true without leaking raw IDs.
+        let unknownOnly = [
+            UIPlacementTimelineBucket(
+                scope: UIPlacementScope("global"),
+                entries: [
+                    UIPlacementTimelineEntry(classId: .unknown("future_class"), position: .inside),
+                    UIPlacementTimelineEntry(classId: .supervision, position: .unknown("future_pos")),
+                ],
+                initialDisclosure: .unknown("future_disc"),
+                grouping: .unknown("future_group"),
+                style: .unknown("future_style")
+            ),
+        ]
+        await reader.hello(hello, write: { _ in Data() }, read: {
+            try stateData(revision: "r4", adopted: false, overrides: unknownOnly)
+        })?.value
+        #expect(reader.timelineEditor.hasInactiveChoices)
+        #expect(reader.timelineEditor.inactiveChoices.isEmpty)
+        #expect(reader.timelineEditor.unknownInactiveChoiceCount == 5)
+        #expect(UIPlacementReader.TimelineTakeoverSession.defaultKeepInactiveChoices == false)
     }
 }

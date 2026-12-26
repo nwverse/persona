@@ -362,5 +362,16 @@
   "Layout.Timeline.Scope.android:compact": "Android（窄屏）",
   "Layout.Timeline.Scope.android:regular": "Android（宽屏）",
   "Layout.Timeline.Scope.harmony:compact": "鸿蒙（窄屏）",
-  "Layout.Timeline.Scope.harmony:regular": "鸿蒙（宽屏）"
+  "Layout.Timeline.Scope.harmony:regular": "鸿蒙（宽屏）",
+  "Layout.Timeline.InitialState": "默认展开方式",
+  "Layout.Timeline.Grouping": "分组方式",
+  "Layout.Timeline.Style": "展示样式",
+  "Layout.Timeline.Disclosure.collapsed": "默认折叠",
+  "Layout.Timeline.Disclosure.expanded": "默认展开",
+  "Layout.Timeline.Grouping.adjacent": "相邻消息合并",
+  "Layout.Timeline.Grouping.same_class": "同类型合并",
+  "Layout.Timeline.Grouping.single": "每条单独折叠",
+  "Layout.Timeline.Style.compact": "紧凑",
+  "Layout.Timeline.Style.card": "卡片",
+  "Layout.Timeline.OtherSettings": "其他设置（%@ 项）"
 }

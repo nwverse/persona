@@ -362,5 +362,16 @@
   "Layout.Timeline.Scope.android:compact": "Android (Compact)",
   "Layout.Timeline.Scope.android:regular": "Android (Regular)",
   "Layout.Timeline.Scope.harmony:compact": "HarmonyOS (Compact)",
-  "Layout.Timeline.Scope.harmony:regular": "HarmonyOS (Regular)"
+  "Layout.Timeline.Scope.harmony:regular": "HarmonyOS (Regular)",
+  "Layout.Timeline.InitialState": "Initial State",
+  "Layout.Timeline.Grouping": "Grouping",
+  "Layout.Timeline.Style": "Style",
+  "Layout.Timeline.Disclosure.collapsed": "Collapsed",
+  "Layout.Timeline.Disclosure.expanded": "Expanded",
+  "Layout.Timeline.Grouping.adjacent": "Adjacent Entries",
+  "Layout.Timeline.Grouping.same_class": "Same Type",
+  "Layout.Timeline.Grouping.single": "One Per Group",
+  "Layout.Timeline.Style.compact": "Compact",
+  "Layout.Timeline.Style.card": "Card",
+  "Layout.Timeline.OtherSettings": "Other settings (%@)"
 }

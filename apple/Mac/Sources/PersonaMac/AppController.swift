@@ -935,14 +935,17 @@ final class AppController {
             "canRetry": .bool(state.canRetry),
             "hasAnyOverride": .bool(state.hasAnyOverride),
             "hasInactiveChoices": .bool(state.hasInactiveChoices),
-            "inactiveCount": .int(state.inactiveChoices.count),
+            "inactiveCount": .int(state.inactiveChoices.count + state.unknownInactiveChoiceCount),
+            "unknownInactiveCount": .int(state.unknownInactiveChoiceCount),
+            "unknownInactiveLabel": .string(state.unknownInactiveChoiceCount > 0
+                ? l10n("Layout.Timeline.OtherSettings", String(state.unknownInactiveChoiceCount)) : ""),
             "inactiveChoices": .list(state.inactiveChoices.map { choice in
                 .record([
                     "id": .string(choice.id),
-                    "classId": .string(choice.classId.rawValue),
+                    "title": .string(timelineInactiveChoiceTitle(choice.kind)),
                     "scope": .string(choice.scope.rawValue),
                     "scopeTitle": .string(timelineScopeTitle(choice.scope)),
-                    "position": .string(choice.position.rawValue),
+                    "value": .string(timelineInactiveChoiceValue(choice.kind)),
                 ])
             }),
             "disclosure": .string(state.disclosure.rawValue),
@@ -956,6 +959,28 @@ final class AppController {
                 ])
             }),
         ])
+    }
+
+    private func timelineInactiveChoiceTitle(_ kind: UIPlacementReader.TimelineInactiveChoice.Kind) -> String {
+        switch kind {
+        case .position(let classId, _): l10n("Layout.Timeline.Class.\(classId.rawValue)")
+        case .initialDisclosure: l10n("Layout.Timeline.InitialState")
+        case .grouping: l10n("Layout.Timeline.Grouping")
+        case .style: l10n("Layout.Timeline.Style")
+        }
+    }
+
+    private func timelineInactiveChoiceValue(_ kind: UIPlacementReader.TimelineInactiveChoice.Kind) -> String {
+        switch kind {
+        case .position(_, let position):
+            position == .inside ? l10n("Layout.Timeline.Fold") : l10n("Layout.Timeline.Show")
+        case .initialDisclosure(let disclosure):
+            disclosure == .expanded ? l10n("Layout.Timeline.Disclosure.expanded") : l10n("Layout.Timeline.Disclosure.collapsed")
+        case .grouping(let grouping):
+            l10n("Layout.Timeline.Grouping.\(grouping.rawValue)")
+        case .style(let style):
+            style == .card ? l10n("Layout.Timeline.Style.card") : l10n("Layout.Timeline.Style.compact")
+        }
     }
 
     private func timelineScopeTitle(_ scope: UIPlacementScope) -> String {

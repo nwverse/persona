@@ -362,5 +362,16 @@
   "Layout.Timeline.Scope.android:compact": "Android（コンパクト）",
   "Layout.Timeline.Scope.android:regular": "Android（ワイド）",
   "Layout.Timeline.Scope.harmony:compact": "HarmonyOS（コンパクト）",
-  "Layout.Timeline.Scope.harmony:regular": "HarmonyOS（ワイド）"
+  "Layout.Timeline.Scope.harmony:regular": "HarmonyOS（ワイド）",
+  "Layout.Timeline.InitialState": "初期状態",
+  "Layout.Timeline.Grouping": "グループ化",
+  "Layout.Timeline.Style": "スタイル",
+  "Layout.Timeline.Disclosure.collapsed": "折りたたむ",
+  "Layout.Timeline.Disclosure.expanded": "展開",
+  "Layout.Timeline.Grouping.adjacent": "隣接項目をまとめる",
+  "Layout.Timeline.Grouping.same_class": "同じ種類をまとめる",
+  "Layout.Timeline.Grouping.single": "1件ごとにグループ化",
+  "Layout.Timeline.Style.compact": "コンパクト",
+  "Layout.Timeline.Style.card": "カード",
+  "Layout.Timeline.OtherSettings": "その他の設定（%@ 件）"
 }

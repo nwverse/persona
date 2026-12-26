@@ -54,6 +54,32 @@ enum TimelineLayoutText {
         }
     }
 
+    static func styleTitle(_ style: UIPlacementTimelineStyle) -> String {
+        switch style {
+        case .compact: String(localized: "Compact [Timeline Layout]")
+        case .card: String(localized: "Card [Timeline Layout]")
+        case .unknown(let raw): raw
+        }
+    }
+
+    static func inactiveChoiceTitle(_ kind: UIPlacementReader.TimelineInactiveChoice.Kind) -> String {
+        switch kind {
+        case .position(let classId, _): classTitle(classId)
+        case .initialDisclosure: String(localized: "Initial State [Timeline Layout]")
+        case .grouping: String(localized: "Grouping [Timeline Layout]")
+        case .style: String(localized: "Style [Timeline Layout]")
+        }
+    }
+
+    static func inactiveChoiceValue(_ kind: UIPlacementReader.TimelineInactiveChoice.Kind) -> String {
+        switch kind {
+        case .position(_, let position): positionTitle(position)
+        case .initialDisclosure(let disclosure): disclosureTitle(disclosure)
+        case .grouping(let grouping): groupingTitle(grouping)
+        case .style(let style): styleTitle(style)
+        }
+    }
+
     static func scopeTitle(_ scope: UIPlacementScope) -> String {
         switch scope.rawValue {
         case "global": String(localized: "All Devices [Timeline Layout]")
@@ -157,7 +183,7 @@ struct TimelineLayoutSettingsSheet: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let reader: UIPlacementReader
     @State private var pendingTakeover: UIPlacementReader.TimelineTakeoverSession?
-    @State private var keepInactiveChoices = true
+    @State private var keepInactiveChoices = UIPlacementReader.TimelineTakeoverSession.defaultKeepInactiveChoices
     @State private var submittingTakeover = false
     @State private var takeoverNotice: UIPlacementReader.TimelineTakeoverSession.Notice?
 
@@ -402,7 +428,7 @@ struct TimelineLayoutSettingsSheet: View {
                         state: UIPlacementReader.TimelineEditorState) {
         guard model.hub?.uiPlacementEditor === reader, state.canEdit else { return }
         if !state.adopted {
-            keepInactiveChoices = true
+            keepInactiveChoices = UIPlacementReader.TimelineTakeoverSession.defaultKeepInactiveChoices
             takeoverNotice = nil
             pendingTakeover = UIPlacementReader.TimelineTakeoverSession.open(
                 from: state, edits: edits, scope: activeTakeoverScope
@@ -463,7 +489,7 @@ private struct TimelineTakeoverSheet: View {
                         ForEach(state.inactiveChoices) { choice in
                             HStack(spacing: Theme.Space.s) {
                                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                                    Text(verbatim: TimelineLayoutText.classTitle(choice.classId))
+                                    Text(verbatim: TimelineLayoutText.inactiveChoiceTitle(choice.kind))
                                         .fixedSize(horizontal: false, vertical: true)
                                     Text(verbatim: TimelineLayoutText.scopeTitle(choice.scope))
                                         .font(Theme.Font.caption)
@@ -471,15 +497,21 @@ private struct TimelineTakeoverSheet: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer(minLength: Theme.Space.s)
-                                Text(verbatim: TimelineLayoutText.positionTitle(choice.position))
+                                Text(verbatim: TimelineLayoutText.inactiveChoiceValue(choice.kind))
                                     .font(Theme.Font.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
+                        if state.unknownInactiveChoiceCount > 0 {
+                            Text(String(localized: "Other settings (\(state.unknownInactiveChoiceCount)) [Timeline Layout]"))
+                                .font(Theme.Font.caption)
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("timeline-takeover-unknown-inactive")
+                        }
                     } header: {
                         Text("Previous Inactive Choices [Timeline Layout]")
                     } footer: {
-                        Text("These choices were saved earlier before shared timeline folding was active. Turn off to discard them. [Timeline Layout]")
+                        Text("These choices were saved earlier before shared timeline folding was active. Turn on to keep them. [Timeline Layout]")
                     }
                 }
                 Section {

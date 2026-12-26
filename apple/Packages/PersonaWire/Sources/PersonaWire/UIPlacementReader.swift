@@ -157,10 +157,28 @@ public final class UIPlacementReader {
 
     /// One previously written but inactive timeline override present before first takeover (`!adopted`).
     public struct TimelineInactiveChoice: Equatable, Hashable, Identifiable, Sendable {
-        public var id: String { "\(scope.rawValue):\(classId.rawValue)" }
+        public enum Kind: Equatable, Hashable, Sendable {
+            case position(UIPlacementTimelineClassID, UIPlacementTimelinePosition)
+            case initialDisclosure(UIPlacementTimelineDisclosure)
+            case grouping(UIPlacementTimelineGrouping)
+            case style(UIPlacementTimelineStyle)
+        }
+
+        public var id: String {
+            switch kind {
+            case .position(let classId, _): "\(scope.rawValue):position:\(classId.rawValue)"
+            case .initialDisclosure: "\(scope.rawValue):initial_disclosure"
+            case .grouping: "\(scope.rawValue):grouping"
+            case .style: "\(scope.rawValue):style"
+            }
+        }
         public let scope: UIPlacementScope
-        public let classId: UIPlacementTimelineClassID
-        public let position: UIPlacementTimelinePosition
+        public let kind: Kind
+
+        public init(scope: UIPlacementScope, kind: Kind) {
+            self.scope = scope
+            self.kind = kind
+        }
     }
 
     /// Native timeline editing state derived from `ui_placements_timeline_v2`, `layout.timeline`,
@@ -182,7 +200,8 @@ public final class UIPlacementReader {
         public let groupings: [UIPlacementTimelineGrouping]
         public let hasAnyOverride: Bool
         public let inactiveChoices: [TimelineInactiveChoice]
-        public var hasInactiveChoices: Bool { !inactiveChoices.isEmpty }
+        public let unknownInactiveChoiceCount: Int
+        public var hasInactiveChoices: Bool { !inactiveChoices.isEmpty || unknownInactiveChoiceCount > 0 }
 
         public static let unavailable = TimelineEditorState(
             available: false, adopted: false, scope: UIPlacementScope("global"),
@@ -191,13 +210,16 @@ public final class UIPlacementReader {
             canEdit: false, canRetry: false, entries: [],
             disclosure: .collapsed, grouping: .single,
             disclosures: [], groupings: [],
-            hasAnyOverride: false, inactiveChoices: []
+            hasAnyOverride: false, inactiveChoices: [], unknownInactiveChoiceCount: 0
         )
     }
 
     /// Pending first-edit timeline takeover confirmation bound to the scope, revision, and recommendation digest
     /// captured when the confirmation opened.
     public struct TimelineTakeoverSession: Equatable, Sendable {
+        /// Default choice for keeping historical inactive overrides on takeover (matches Web, Android, and Harmony).
+        public static let defaultKeepInactiveChoices = false
+
         public enum Notice: String, Equatable, Sendable {
             case loading
             case saving
@@ -1013,7 +1035,7 @@ public final class UIPlacementReader {
                 canEdit: false, canRetry: status == .unavailable && canRead, entries: [],
                 disclosure: .collapsed, grouping: .single,
                 disclosures: [], groupings: [],
-                hasAnyOverride: false, inactiveChoices: []
+                hasAnyOverride: false, inactiveChoices: [], unknownInactiveChoiceCount: 0
             )
         }
         let host = scope.wireHost.rawValue
@@ -1047,15 +1069,49 @@ public final class UIPlacementReader {
         }
         let adopted = document.layout.timeline?.adopted == true
         var inactiveChoices: [TimelineInactiveChoice] = []
+        var unknownInactiveChoiceCount = 0
         if !adopted {
             for bucket in document.layout.timeline?.overrides ?? [] {
                 for entry in bucket.entries ?? [] {
                     guard let position = entry.position else { continue }
-                    if case .unknown = entry.classId { continue }
-                    if case .unknown = position { continue }
+                    if case .unknown = entry.classId {
+                        unknownInactiveChoiceCount += 1
+                        continue
+                    }
+                    if case .unknown = position {
+                        unknownInactiveChoiceCount += 1
+                        continue
+                    }
                     inactiveChoices.append(TimelineInactiveChoice(
-                        scope: bucket.scope, classId: entry.classId, position: position
+                        scope: bucket.scope, kind: .position(entry.classId, position)
                     ))
+                }
+                if let disclosure = bucket.initialDisclosure {
+                    if case .unknown = disclosure {
+                        unknownInactiveChoiceCount += 1
+                    } else {
+                        inactiveChoices.append(TimelineInactiveChoice(
+                            scope: bucket.scope, kind: .initialDisclosure(disclosure)
+                        ))
+                    }
+                }
+                if let grouping = bucket.grouping {
+                    if case .unknown = grouping {
+                        unknownInactiveChoiceCount += 1
+                    } else {
+                        inactiveChoices.append(TimelineInactiveChoice(
+                            scope: bucket.scope, kind: .grouping(grouping)
+                        ))
+                    }
+                }
+                if let style = bucket.style {
+                    if case .unknown = style {
+                        unknownInactiveChoiceCount += 1
+                    } else {
+                        inactiveChoices.append(TimelineInactiveChoice(
+                            scope: bucket.scope, kind: .style(style)
+                        ))
+                    }
                 }
             }
         }
@@ -1080,7 +1136,8 @@ public final class UIPlacementReader {
             disclosures: disclosures,
             groupings: groupings,
             hasAnyOverride: !overriddenClasses.isEmpty || hasSceneOverride,
-            inactiveChoices: inactiveChoices
+            inactiveChoices: inactiveChoices,
+            unknownInactiveChoiceCount: unknownInactiveChoiceCount
         )
     }
 
