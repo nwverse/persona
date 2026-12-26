@@ -21,7 +21,6 @@ export type OverviewHeaderEntryID = keyof typeof overviewHeaderPlacementBinding.
 
 export interface ProjectedOverviewHeader {
   showFollowAll: boolean;
-  limit?: number;
 }
 
 const BUNDLED_FALLBACK: ProjectedOverviewHeader = {
@@ -45,7 +44,6 @@ export function projectOverviewHeader(
   );
   if (!entry) return BUNDLED_FALLBACK;
 
-  const cap = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
-  const showFollowAll = entry.visibility === "pinned" && (cap === undefined || cap > 0);
-  return { showFollowAll, limit: bucket.limit };
+  // Overview header has no "More" menu (`count_rule: "none"`), so a region limit never removes Follow all.
+  return { showFollowAll: entry.visibility === "pinned" };
 }

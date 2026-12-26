@@ -95694,6 +95694,28 @@
         }
       }
     },
+    "Every meeting starts with Persona in it, answering out loud. Turn this off and on again to switch to answering on screen only, or remove it from a meeting on the Meetings page.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every meeting starts with Persona in it, answering out loud. Turn this off and on again to switch to answering on screen only, or remove it from a meeting on the Meetings page."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "どの会議も Persona が参加した状態で始まり、声で回答します。画面での回答のみに切り替えるには一度オフにして再度オンにします。会議から外すには会議ページで操作します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每场会议开始时 Persona 都在会里，会出声回答。关闭后再打开可改为仅在屏幕上回答；要在某场会里移出它，去会议页。"
+          }
+        }
+      }
+    },
     "Every message in this conversation was hidden by the privacy filter (such as forwarded content, relayed turns, or tool output). No empty link can be created. [Agent Sharing]": {
       "extractionState": "manual",
       "localizations": {
@@ -288452,6 +288474,28 @@
         }
       }
     },
+    "Will be handed to %@ automatically · not marked done": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Will be handed to %1$@ automatically · not marked done"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あとで自動的に%1$@に任せます · 完了にはしていません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稍后自动交给%1$@ · 还没标完成"
+          }
+        }
+      }
+    },
     "Will be offloaded": {
       "extractionState": "manual",
       "localizations": {
@@ -310520,6 +310564,160 @@
           "stringUnit": {
             "state": "translated",
             "value": "[已隐藏]"
+          }
+        }
+      }
+    },
+    "Couldn't finish scanning message %lld (%@) for private details, so it wasn't shared unscanned. Close this sheet and deselect this message, then try again. [Share Export]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't finish scanning message %1$lld (%2$@) for private details, so it wasn't shared unscanned. Close this sheet and deselect this message, then try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld 件目のメッセージ（%2$@）のプライバシー検出を完了できなかったため、未検査のまま共有しませんでした。この画面を閉じて選択を外してから再試行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能完成第 %1$lld 条消息（%2$@）的隐私扫描，为保护隐私未直接分享原文。可关闭此页取消勾选该消息后再试一次。"
+          }
+        }
+      }
+    },
+    "Couldn't finish scanning message %lld of %lld (%@) for private details, so it wasn't shared unscanned. Close this sheet and deselect that message, then try again. [Share Export]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't finish scanning message %1$lld of %2$lld (%3$@) for private details, so it wasn't shared unscanned. Close this sheet and deselect that message, then try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$lld 件中 %1$lld 件目のメッセージ（%3$@）のプライバシー検出を完了できなかったため、未検査のまま共有しませんでした。この画面を閉じてそのメッセージの選択を外してから再試行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能完成第 %1$lld/%2$lld 条消息（%3$@）的隐私扫描，为保护隐私未直接分享原文。可关闭此页取消勾选该消息后再试一次。"
+          }
+        }
+      }
+    },
+    "Couldn't finish scanning the conversation title for private details, so it wasn't shared unscanned. Turn off Title and Date, then try again. [Share Export]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't finish scanning the conversation title for private details, so it wasn't shared unscanned. Turn off Title and Date, then try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話タイトルのプライバシー検出を完了できなかったため、未検査のまま共有しませんでした。「タイトルと日付」をオフにしてから再試行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能完成对话标题的隐私扫描，为保护隐私未直接分享原文。可关闭「标题和日期」后再试一次。"
+          }
+        }
+      }
+    },
+    "Message %lld (%@) took too long to scan for private details, so it wasn't shared unscanned. Close this sheet and deselect this message, or split it into shorter messages, then try again. [Share Export]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message %1$lld (%2$@) took too long to scan for private details, so it wasn't shared unscanned. Close this sheet and deselect this message, or split it into shorter messages, then try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld 件目のメッセージ（%2$@）のプライバシー検出に時間がかかりすぎたため、未検査のまま共有しませんでした。この画面を閉じて選択を外すか、短いメッセージに分けて再試行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %1$lld 条消息（%2$@）的隐私扫描超时，为保护隐私未直接分享原文。可关闭此页取消勾选该消息，或拆分为更短消息后再试一次。"
+          }
+        }
+      }
+    },
+    "Message %lld of %lld (%@) took too long to scan for private details, so it wasn't shared unscanned. Close this sheet and deselect that message, or remove blocked terms, then try again. [Share Export]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message %1$lld of %2$lld (%3$@) took too long to scan for private details, so it wasn't shared unscanned. Close this sheet and deselect that message, or remove blocked terms, then try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%2$lld 件中 %1$lld 件目のメッセージ（%3$@）のプライバシー検出に時間がかかりすぎたため、未検査のまま共有しませんでした。この画面を閉じてそのメッセージの選択を外すか、非表示語を減らして再試行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %1$lld/%2$lld 条消息（%3$@）的隐私扫描超时，为保护隐私未直接分享原文。可关闭此页取消勾选该消息，或减少屏蔽词后再试一次。"
+          }
+        }
+      }
+    },
+    "Scanning for private details timed out before it could finish.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Scanning for private details timed out before it could finish."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プライバシー情報の検出がタイムアウトし、完了できませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐私脱敏扫描超时，未能完成检查。"
+          }
+        }
+      }
+    },
+    "The conversation title took too long to scan for private details, so it wasn't shared unscanned. Turn off Title and Date or remove blocked terms, then try again. [Share Export]": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The conversation title took too long to scan for private details, so it wasn't shared unscanned. Turn off Title and Date or remove blocked terms, then try again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会話タイトルのプライバシー検出に時間がかかりすぎたため、未検査のまま共有しませんでした。「タイトルと日付」をオフにするか、非表示語を減らして再試行してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "对话标题的隐私扫描超时，为保护隐私未直接分享原文。可关闭「标题和日期」或减少屏蔽词后再试一次。"
           }
         }
       }

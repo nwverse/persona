@@ -27,12 +27,13 @@ describe("measured segment heights", () => {
     expect(widthBucket(384)).not.toBe(widthBucket(448));
   });
 
-  it("preserves fractional heights, ignores empty values and evicts the least recently used", () => {
+  it("preserves fractional heights, keeps an empty row's 0, ignores the rest and evicts the least recently used", () => {
     setMeasuredHeight("a", 100.26);
     expect(getMeasuredHeight("a")).toBe(100.26);
-    setMeasuredHeight("b", 0);
     setMeasuredHeight("b", -3);
     expect(getMeasuredHeight("b")).toBeUndefined();
+    setMeasuredHeight("b", 0);
+    expect(getMeasuredHeight("b")).toBe(0);
     // touch `a` so `c` is the oldest after the cache exceeds its bound
     getMeasuredHeight("a");
     for (let i = 0; i < 4_100; i++) setMeasuredHeight(`k${i}`, 10 + i);

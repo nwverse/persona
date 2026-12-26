@@ -293,7 +293,7 @@ type ContextResult struct {
 	RecoveryID string `json:"recovery_id,omitempty"`
 	Recovery   string `json:"recovery,omitempty"`
 	// CompactInstructions is non-nil whenever the hub intentionally supplies an instruction, including the empty
-	// string of "none" mode. Recovery-only answers leave it nil so an older node keeps its cached instruction (#32648).
+	// string of "default" and "none" modes. Recovery-only answers leave it nil so an older node keeps its cached instruction (#32648, #42266).
 	CompactProfile      CompactionProfile  `json:"compact_profile,omitzero"`
 	CompactInstructions *string            `json:"compact_instructions,omitempty"`
 	Text                string             `json:"text"`

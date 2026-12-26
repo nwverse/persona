@@ -248,7 +248,7 @@ func (r *Run) resource(program, version, instance string, s settings) *resource.
 	var attrs []attribute.KeyValue
 	for _, kv := range [][2]string{{keyServiceName.name, program}, {keyServiceVersion.name, version},
 		{keyEnvironment.name, s.resource()[keyEnvironment.name]}, {keyInstance.name, instance}} {
-		if e.String(kv[0], kv[1]) {
+		if e.String(kv[0], kv[1]) || kv[0] == keyServiceVersion.name && errreport.BuiltVersion(version) {
 			attrs = append(attrs, attribute.String(kv[0], kv[1]))
 		}
 	}

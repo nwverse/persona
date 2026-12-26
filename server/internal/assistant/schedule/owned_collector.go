@@ -49,6 +49,7 @@ func (c *Component) collectorGrant(t Task) modapi.CollectorGrant {
 		MachineID:   scope.Program.MachineID,
 		Consumer:    consumer,
 		Generation:  scope.Generation,
+		Manifest:    scope.Manifest,
 	}
 }
 
@@ -64,6 +65,12 @@ func (c *Component) AuthorizeOwnedScript(ctx context.Context, moduleID, ownerKey
 	}
 	if spec.EventSource != "" && !proto.ValidScriptEventSource(spec.EventSource) {
 		return Task{}, errScriptApprovalRequired
+	}
+	if !proto.ValidScriptManifest(spec.Manifest) {
+		return Task{}, errScriptApprovalRequired
+	}
+	if spec.EveryMinutes < 0 || (spec.EveryMinutes > 0 && (spec.EveryMinutes < minEvery || spec.EveryMinutes > MaxEvery)) {
+		return Task{}, i18n.Err("assistant-schedule.interval_range", i18n.Args{"min": minEvery})
 	}
 	program := spec.Program
 	program.Args = slices.Clone(program.Args)
@@ -111,12 +118,20 @@ func (c *Component) AuthorizeOwnedScript(ctx context.Context, moduleID, ownerKey
 	draft.Mode = proto.TaskModeScript
 	draft.ExecutionMachineID = machine
 	draft.Cwd = directory
+	if spec.EveryMinutes > 0 {
+		draft.Repeat = RepeatInterval
+		draft.EveryMinutes = spec.EveryMinutes
+		draft.Time = ""
+		draft.Weekdays = nil
+		draft.Cron = ""
+	}
 	draft.Script = &proto.ScheduledScriptSpec{
 		Program:     program,
 		Owner:       ownerKey,
 		Consumer:    ownedConsumerName(moduleID, prev.Owner.Slot),
 		AllowManual: spec.AllowManual,
 		EventSource: spec.EventSource,
+		Manifest:    spec.Manifest,
 		Generation:  prev.Owner.Generation,
 	}
 	if err := checkScriptTask(&draft); err != nil {
@@ -147,12 +162,8 @@ func (c *Component) AuthorizeOwnedScript(ctx context.Context, moduleID, ownerKey
 	if !ok {
 		return Task{}, errScriptApprovalRequired
 	}
-	summary := i18n.T(c.host.Lang(ctx), "assistant-schedule.script_review_summary", i18n.Args{
-		"title":     draft.LabelIn(c.host.Lang(ctx)),
-		"machine":   machine,
-		"directory": directory,
-		"output":    program.Output,
-	})
+	lang := c.host.Lang(ctx)
+	summary := formatOwnedScriptReviewSummary(lang, draft.LabelIn(lang), machine, directory, program.Output, spec.Manifest, program.Source)
 	answer, err := c.host.Ask(ctx, proto.Interaction{
 		ID:            cardID,
 		MachineID:     spec.CallerMachine,
@@ -191,6 +202,9 @@ func (c *Component) AuthorizeOwnedScript(ctx context.Context, moduleID, ownerKey
 		owner.EventsFrom = decisionAt
 		draft.Owner = &owner
 	}
+	if draft.Enabled && spec.EveryMinutes > 0 && (draft.Repeat != prev.Repeat || draft.EveryMinutes != prev.EveryMinutes) {
+		draft.At = decisionAt.Add(time.Duration(draft.EveryMinutes) * time.Minute)
+	}
 
 	sc, err = c.LockedSchedule(ctx)
 	if err != nil {
@@ -215,6 +229,29 @@ func (c *Component) AuthorizeOwnedScript(ctx context.Context, moduleID, ownerKey
 	sc.Mu.Unlock()
 	c.BroadcastSchedule()
 	return draft, nil
+}
+
+// formatOwnedScriptReviewSummary renders the owner-facing permission card text
+// with the headline, optional opaque Manifest, and complete script source so
+// generic permission cards on every client display the full scope without loss.
+func formatOwnedScriptReviewSummary(lang i18n.Lang, title, machine, directory, output, manifest, source string) string {
+	headline := i18n.T(lang, "assistant-schedule.script_review_summary", i18n.Args{
+		"title":     title,
+		"machine":   machine,
+		"directory": directory,
+		"output":    output,
+	})
+	var b strings.Builder
+	b.WriteString(headline)
+	if trimmed := strings.TrimSpace(manifest); trimmed != "" {
+		b.WriteString("\n\n")
+		b.WriteString(trimmed)
+	}
+	b.WriteString("\n\n")
+	b.WriteString(i18n.T(lang, "assistant-schedule.script_review_source_label", nil))
+	b.WriteString("\n")
+	b.WriteString(source)
+	return b.String()
 }
 
 // validManualRequestID bounds the module-supplied admission identity. It is

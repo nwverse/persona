@@ -125,8 +125,14 @@ func TestAssistantStyleInstructionsStartupResumeAndClear(t *testing.T) {
 		t.Fatal("a node-local send lost the stored card")
 	}
 
-	// "" clears it: an idle conversation resumes in a new process on the policy alone.
+	// Before compaction, "" keeps the frozen card without restarting.
+	send(id, "Card removed before compaction", map[string]any{"supervision_instructions": policy, "style_instructions": ""})
+	if f.proc(id) != first || f.proc(id).model.StyleInstructions != testToneCard {
+		t.Fatal("frozen conversation altered or restarted its tone card before compaction")
+	}
+	// After compaction, "" clears it: an idle conversation resumes in a new process on the policy alone.
 	resumable(id)
+	f.n.contextCompacted(id)
 	_ = os.Remove(filepath.Join(f.dir, "cli-argv"))
 	send(id, "Card removed", map[string]any{"supervision_instructions": policy, "style_instructions": ""})
 	cleared := f.proc(id)

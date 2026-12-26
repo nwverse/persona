@@ -1932,6 +1932,8 @@ export struct FoldInspectorPanel {
                         Haptics.selection();
                         this.onPopOutScreenWindow(machine);
                       })
+                      .visibility(this.model.screenShareAllowedFor(machine) || this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id
+                        ? Visibility.Visible : Visibility.None)
                       .id('fold.workbench.machine.popout.' + machine.id)
                     }
                   }.width('100%').alignItems(VerticalAlign.Center)

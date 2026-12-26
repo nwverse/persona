@@ -246,6 +246,8 @@ export interface TranscriptSnapshot {
   readonly history: string | null;
   readonly hasMore: boolean | null;
   readonly loadedOnce: boolean;
+  /** Fold/timeline query fingerprint under which this snapshot was fetched. Absent on legacy snapshots. */
+  readonly foldMode?: string;
 }
 
 function cloneJson(value: JsonValue): JsonValue {
