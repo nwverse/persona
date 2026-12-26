@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/noderunner"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
@@ -1462,5 +1463,192 @@ func TestAntigravityOpeningFrozenAcrossChangesAndRestarts(t *testing.T) {
 	})
 	if _, err := os.Stat(filepath.Join(pDirA, "p2")); !os.IsNotExist(err) {
 		t.Fatalf("expected stale overflow p2 dir to be removed after shrinking to v2, err=%v", err)
+	}
+}
+
+// TestGuidedSlimMainReferenceSurvivesSlimOffPrepareAndRestart verifies P1 (#42159 follow-up):
+// a guided slim main conversation freezes the short pointer to .persona-supervision.md, and
+// turning slim instructions off, re-preparing (with either "standard" profile + updated
+// reference or an older hub omitting supervision_reference), and restarting the node keeps
+// .persona-supervision.md readable on disk while preserving the frozen opening bytes and giving
+// newly created main conversations the full inline policy.
+func TestGuidedSlimMainReferenceSurvivesSlimOffPrepareAndRestart(t *testing.T) {
+	home, err := os.MkdirTemp("/tmp", "of-guided-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	setupIsolatedEnv(t, home)
+
+	binDir := filepath.Join(home, "bin")
+	captureDir := filepath.Join(home, "captures")
+	cwd := identity.AssistantDir(home)
+	for _, d := range []string{binDir, captureDir, cwd} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+	t.Setenv("CAPTURE_DIR", captureDir)
+	fakeexe.Write(t, filepath.Join(binDir, "claude"), `#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "--version" ] || [ "$arg" = "-v" ]; then
+    printf '2.1.0 (Claude Code)\n'
+    exit 0
+  fi
+done
+sid=""
+sys=""
+sysfile=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    --session-id|--resume) sid="$arg"; prev="" ;;
+    --append-system-prompt) sys="$arg"; prev="" ;;
+    --append-system-prompt-file) sysfile="$arg"; prev="" ;;
+    *)
+      case "$arg" in
+        --session-id|--resume|--append-system-prompt|--append-system-prompt-file) prev="$arg" ;;
+      esac ;;
+  esac
+done
+if [ -z "$sid" ]; then
+  exit 0
+fi
+seq=$(date +%s%N)-$$
+printf '%s\t%s\n' "$sid" "$$" > "$CAPTURE_DIR/$seq.meta"
+if [ -n "$sysfile" ] && [ -f "$sysfile" ]; then
+  cp "$sysfile" "$CAPTURE_DIR/$seq.sys"
+else
+  printf '%s' "$sys" > "$CAPTURE_DIR/$seq.sys"
+fi
+printf '{"type":"system","subtype":"init","session_id":"%s","model":"claude-test"}\n' "$sid"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"control_request"'*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$req_id"
+      ;;
+    *'"type":"user"'*)
+      printf '{"type":"result","subtype":"success","session_id":"%s","result":"ok"}\n' "$sid"
+      ;;
+  esac
+done
+`)
+
+	store := newHubStore()
+	h := startNodeHarness(t, store, false, map[string]any{"codex": map[string]any{"discovery": false, "homes": []string{home}}})
+
+	promptV1 := "# Assistant Prompt v1\nGuided slim instructions.\n"
+	promptV2 := "# Assistant Prompt v2\nStandard full instructions.\n"
+	fullPolicyV1 := "<!-- persona-supervision-policy: v1 -->\n## Full Main Policy V1\nCheck all task evidence.\n"
+	fullPolicyV2 := "<!-- persona-supervision-policy: v2 -->\n## Full Main Policy V2\nCheck all task evidence with updated rules.\n"
+
+	// 1. Prepare under guided slim (prompt_profile omitted, supervision_reference populated).
+	h.mustCall("assistant.prepare", map[string]any{
+		"dir":                   ".persona/assistant",
+		"claude_md":             promptV1,
+		"supervision_reference": fullPolicyV1,
+	}, nil)
+	refPath := filepath.Join(cwd, prompts.SupervisionReferenceFile)
+	if got, err := os.ReadFile(refPath); err != nil || string(got) != fullPolicyV1 {
+		t.Fatalf("initial reference file = %q err=%v, want fullPolicyV1", string(got), err)
+	}
+
+	// 2. Start main conversation A while guided slim is ON; capture its frozen opening.
+	var startA struct {
+		SessionID string `json:"session_id"`
+	}
+	h.mustCall("assistant.send", map[string]any{
+		"cwd":                      cwd,
+		"launcher":                 "claude",
+		"text":                     "hello main A",
+		"is_main":                  true,
+		"supervision_instructions": fullPolicyV1,
+		"supervision_role":         string(assistantwire.SupervisionRoleMain),
+	}, &startA)
+	h.waitIdle(startA.SessionID)
+	capturesA := capturesForSession(readClaudeCaptures(t, captureDir), startA.SessionID)
+	if len(capturesA) != 1 {
+		t.Fatalf("expected 1 Claude capture for main A, got %d", len(capturesA))
+	}
+	wantA := capturesA[0].System
+	if !strings.Contains(wantA, prompts.SupervisionReferenceFile) || strings.Contains(wantA, "Full Main Policy V1") {
+		t.Fatalf("guided slim main A did not freeze the short pointer: %q", wantA)
+	}
+
+	// 3. Turn slim instructions OFF: hub sends prompt_profile="standard" with current reference.
+	h.mustCall("assistant.prepare", map[string]any{
+		"dir":                   ".persona/assistant",
+		"claude_md":             promptV2,
+		"prompt_profile":        "standard",
+		"supervision_reference": fullPolicyV2,
+	}, nil)
+	if got, err := os.ReadFile(refPath); err != nil || string(got) != fullPolicyV2 {
+		t.Fatalf("after turning slim off (standard profile), %s = %q err=%v, want fullPolicyV2", prompts.SupervisionReferenceFile, string(got), err)
+	}
+
+	// 4. An older hub omitting supervision_reference must also leave .persona-supervision.md readable.
+	h.mustCall("assistant.prepare", map[string]any{
+		"dir":       ".persona/assistant",
+		"claude_md": promptV2,
+	}, nil)
+	if got, err := os.ReadFile(refPath); err != nil || string(got) != fullPolicyV2 {
+		t.Fatalf("after prepare without supervision_reference, %s = %q err=%v, want fullPolicyV2 preserved", prompts.SupervisionReferenceFile, string(got), err)
+	}
+
+	// 5. Full node restart -> prepare again with slim OFF -> send to frozen A and new main B.
+	h.stop()
+	h = startNodeHarness(t, store, false, map[string]any{"codex": map[string]any{"discovery": false, "homes": []string{home}}})
+	h.mustCall("assistant.prepare", map[string]any{
+		"dir":                   ".persona/assistant",
+		"claude_md":             promptV2,
+		"prompt_profile":        "standard",
+		"supervision_reference": fullPolicyV2,
+	}, nil)
+	if got, err := os.ReadFile(refPath); err != nil || string(got) != fullPolicyV2 {
+		t.Fatalf("after restart + slim-off prepare, %s = %q err=%v, want fullPolicyV2", prompts.SupervisionReferenceFile, string(got), err)
+	}
+
+	h.mustCall("assistant.send", map[string]any{
+		"session_id":               startA.SessionID,
+		"cwd":                      cwd,
+		"launcher":                 "claude",
+		"text":                     "after slim off and restart",
+		"is_main":                  true,
+		"supervision_instructions": fullPolicyV2,
+		"supervision_role":         string(assistantwire.SupervisionRoleMain),
+	}, nil)
+	h.waitIdle(startA.SessionID)
+	capturesA = capturesForSession(readClaudeCaptures(t, captureDir), startA.SessionID)
+	if len(capturesA) < 2 {
+		t.Fatalf("expected >= 2 Claude captures for main A after restart, got %d", len(capturesA))
+	}
+	if got := capturesA[len(capturesA)-1].System; got != wantA {
+		t.Fatalf("frozen main A opening drifted after slim-off + restart:\ngot:\n%s\nwant:\n%s", got, wantA)
+	}
+	if got, err := os.ReadFile(refPath); err != nil || string(got) != fullPolicyV2 {
+		t.Fatalf("reference file unreadable after sending to frozen A: %q err=%v", string(got), err)
+	}
+
+	// 6. A new main conversation B created while slim is OFF gets fullPolicyV2 inline (not the pointer).
+	var startB struct {
+		SessionID string `json:"session_id"`
+	}
+	h.mustCall("assistant.send", map[string]any{
+		"cwd":                      cwd,
+		"launcher":                 "claude",
+		"text":                     "hello new main B",
+		"is_main":                  true,
+		"supervision_instructions": fullPolicyV2,
+		"supervision_role":         string(assistantwire.SupervisionRoleMain),
+	}, &startB)
+	h.waitIdle(startB.SessionID)
+	capturesB := capturesForSession(readClaudeCaptures(t, captureDir), startB.SessionID)
+	if len(capturesB) != 1 {
+		t.Fatalf("expected 1 Claude capture for new main B, got %d", len(capturesB))
+	}
+	if !strings.Contains(capturesB[0].System, fullPolicyV2) || strings.Contains(capturesB[0].System, prompts.SupervisionReferenceFile) {
+		t.Fatalf("new main B with slim OFF should receive full inline policy, got:\n%s", capturesB[0].System)
 	}
 }

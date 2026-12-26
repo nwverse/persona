@@ -956,16 +956,14 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 	t.Run("NewConvAttention", func(t *testing.T) {
 		var published string
 		full := ConvAttentionPorts{
-			NodeLayer:         func() bool { return true },
-			PublishSessions:   func(m string) { published = m },
-			SettingsMainRoute: func(context.Context) (string, string) { return "s1", "m1" },
+			NodeLayer:       func() bool { return true },
+			PublishSessions: func(m string) { published = m },
 		}
 		assertMissingPortPanic(t, "Base", func() { NewConvAttention(nil, nonNilSessions, full) })
 		assertMissingPortPanic(t, "SessionLookup", func() { NewConvAttention(nonNilBase, nil, full) })
 		assertRequiredPorts(t, full, []portDrop[ConvAttentionPorts]{
 			{"NodeLayer", func(p *ConvAttentionPorts) { p.NodeLayer = nil }},
 			{"PublishSessions", func(p *ConvAttentionPorts) { p.PublishSessions = nil }},
-			{"SettingsMainRoute", func(p *ConvAttentionPorts) { p.SettingsMainRoute = nil }},
 		}, func(p ConvAttentionPorts) { NewConvAttention(nonNilBase, nonNilSessions, p) })
 		if NewConvAttention(nonNilBase, nonNilSessions, full) == nil {
 			t.Fatal("NewConvAttention returned nil")

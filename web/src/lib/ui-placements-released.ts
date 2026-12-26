@@ -1,7 +1,8 @@
 // Centralized released-default specs for Web runtime placement resolution (#28869).
 // Temporarily references each region's existing constants until catalog task C lands generated constants.
 // Only regions the first screen draws: a region file that imports this one shares its chunk with every region named here,
-// used or not. The selection toolbar, Agents history and the phone tab bar load on demand, so each keeps its own spec.
+// used or not. On-demand regions (selection toolbar, Agents history, phone tab bar, sidebar conversation menu,
+// sidebar hover card) each keep their own spec.
 import type { UIPlacementFormFactor } from "./ui-placements-projection";
 import {
   releasedSpecFromDefaults,
@@ -52,6 +53,27 @@ import {
   messageProcessBlocksPlacementBinding,
   type MessageProcessBlockID,
 } from "../views/chat/message-process-blocks-placements";
+import {
+  CONVERSATION_ACTION_IDS,
+  CONVERSATION_SECTION_IDS,
+  NAV_FULLSCREEN,
+  NAV_OPEN_SPLIT,
+  NAV_SEARCH_CHATS,
+  NAV_SIDEBAR_SPACES,
+  NAV_SIDEBAR_USAGE,
+  NAV_THEME,
+  SIDEBAR_AGENTS_REGION,
+  SIDEBAR_CONVERSATIONS_REGION,
+  SIDEBAR_FOOTER_REGION,
+  SIDEBAR_HEADER_REGION,
+  sidebarAgentsPlacementBinding,
+  sidebarConversationsPlacementBinding,
+  sidebarHeaderPlacementBinding,
+  type SidebarAgentsEntryID,
+  type SidebarConversationsEntryID,
+  type SidebarFooterEntryID,
+  type SidebarHeaderEntryID,
+} from "../views/sidebar-placements";
 
 export type MessageMoreEntryID = keyof typeof messageMorePlacementBinding.entries;
 export type MessageMoreMount = "desktop" | "context" | "side";
@@ -177,5 +199,54 @@ export function releasedBackgroundActivitySpec(): ReleasedRegionSpec<typeof MESS
       id: MESSAGE_BACKGROUND_ACTIVITY,
       visibility: messageProcessBlocksPlacementBinding.entries[MESSAGE_BACKGROUND_ACTIVITY].defaultVisibility,
     }],
+  };
+}
+export function releasedSidebarHeaderSpec(): ReleasedRegionSpec<SidebarHeaderEntryID> {
+  return {
+    regionId: SIDEBAR_HEADER_REGION,
+    countRule: "overflow",
+    entries: [
+      { id: NAV_SEARCH_CHATS, visibility: sidebarHeaderPlacementBinding.entries[NAV_SEARCH_CHATS].defaultVisibility, variant: "icon" },
+      { id: NAV_OPEN_SPLIT, visibility: sidebarHeaderPlacementBinding.entries[NAV_OPEN_SPLIT].defaultVisibility, variant: "icon" },
+      { id: NAV_THEME, visibility: sidebarHeaderPlacementBinding.entries[NAV_THEME].defaultVisibility, variant: "icon" },
+      { id: NAV_FULLSCREEN, visibility: sidebarHeaderPlacementBinding.entries[NAV_FULLSCREEN].defaultVisibility, variant: "icon" },
+    ],
+  };
+}
+
+export function releasedSidebarConversationsSpec(): ReleasedRegionSpec<SidebarConversationsEntryID> {
+  const entries = (Object.entries(sidebarConversationsPlacementBinding.entries) as [
+    SidebarConversationsEntryID,
+    { readonly defaultVisibility: UIPlacementVisibility },
+  ][]).map(([id, spec]): ReleasedEntrySpec<SidebarConversationsEntryID> => ({
+    id,
+    visibility: spec.defaultVisibility,
+  }));
+  return {
+    regionId: SIDEBAR_CONVERSATIONS_REGION,
+    countRule: "content",
+    entries,
+    orderGroups: [CONVERSATION_ACTION_IDS, CONVERSATION_SECTION_IDS],
+  };
+}
+
+export function releasedSidebarAgentsSpec(): ReleasedRegionSpec<SidebarAgentsEntryID> {
+  // On Web, all 9 sidebar-agents entries shipped visible before adoption (including mark-all-seen & archives).
+  const ids = Object.keys(sidebarAgentsPlacementBinding.entries) as readonly SidebarAgentsEntryID[];
+  return {
+    regionId: SIDEBAR_AGENTS_REGION,
+    countRule: "none",
+    entries: ids.map((id) => ({ id, visibility: "pinned" })),
+  };
+}
+
+export function releasedSidebarFooterSpec(): ReleasedRegionSpec<SidebarFooterEntryID> {
+  return {
+    regionId: SIDEBAR_FOOTER_REGION,
+    countRule: "none",
+    entries: [
+      { id: NAV_SIDEBAR_SPACES, visibility: "pinned", variant: "icon-label" },
+      { id: NAV_SIDEBAR_USAGE, visibility: "pinned", variant: "summary" },
+    ],
   };
 }

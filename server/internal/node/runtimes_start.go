@@ -340,7 +340,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if h.agent() == agyAgent && p.Model != "" && p.Effort != "" {
 		p.Model, p.Effort = n.agyRuntimeModelEffort(p.Launcher, p.Model, p.Effort)
 	}
-	params := runtimeextras.BuildRuntimeStartParams(p.Cwd, p.Prompt, p.Launcher, p.Model, p.PermissionMode, p.Effort, p.WorkspaceID, p.Resume, p.SessionID, p.AgentType, p.ClientMsgID, p.Images, p.Shell, p.OpenElsewhere, p.DeferMCP, p.EnforceReadonly || enforceRO)
+	params := runtimeextras.BuildRuntimeStartParams(p.Cwd, p.Prompt, p.Launcher, p.Model, p.PermissionMode, p.Effort, p.Title, p.WorkspaceID, p.Resume, p.SessionID, p.AgentType, p.ClientMsgID, p.Images, p.Shell, p.OpenElsewhere, p.DeferMCP, p.EnforceReadonly || enforceRO)
 	inputSession := p.SessionID
 	if p.Resume == "" && h.reportsInput() && inputSession == "" {
 		inputSession = newUUID()

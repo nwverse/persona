@@ -88,6 +88,7 @@ func SupervisorHandoffSignal(todoID, key, note string, p *assistantwire.RolePipe
 	detail := prompts.RenderRoleSupervisorHandoff(prompts.RoleSupervisorHandoffPrompt{
 		Language: answerlang.Of(lang), TaskID: todoID, Title: cmpOr(prompts.CleanPromptTitle(title), prompts.CleanPromptTitle(p.Title)),
 		Index: p.Current, Number: p.Current + 1, Total: len(p.Stages), StageID: string(stage.ID), Role: string(stage.Role), Note: note,
+		Round: p.ReworkRounds + 1, Verdict: stage.Contract.Verdict, Commit: stage.Contract.Commit, Artifact: stage.Contract.Artifact, Head: reviewHead(p, stage),
 	})
 	return fmt.Sprintf("%s%s:%s", supervisorHandoffPrefix, todoID, key), detail
 }

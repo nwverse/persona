@@ -533,6 +533,9 @@
           "items": {
             "type": "object"
           }
+        },
+        "measurement": {
+          "type": "object"
         }
       }
     }
@@ -597,6 +600,9 @@
           "items": {
             "type": "object"
           }
+        },
+        "measurement": {
+          "type": "object"
         }
       }
     }
@@ -661,6 +667,9 @@
           "items": {
             "type": "object"
           }
+        },
+        "measurement": {
+          "type": "object"
         }
       }
     }

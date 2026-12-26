@@ -227,6 +227,7 @@
   "title_compact_instructions_custom": "Custom compact instructions",
   "change_compact_instructions_custom": "Custom compact instructions changed (preview: {before} → {after}).",
   "bad_compact_instructions_custom": "custom compact instructions must be at most 16384 bytes",
+  "retired_compact_summary_max_bytes": "assistant.compact_summary_max_bytes was retired and is ignored: Persona now uses each runtime's native compaction by default.",
   "title_conversation_topics_context": "Conversation topics in context",
   "change_conversation_topics_context": "Conversation topics in context: {before} → {after}",
   "title_conversation_topics_auto": "Organize conversation topics automatically",

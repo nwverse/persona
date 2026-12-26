@@ -556,7 +556,7 @@ describe("captureSelectionSnapshot (#26108)", () => {
             </div>
             <pre><code>plain snippet</code></pre>
           </div>
-          <div class="md-table group/table relative">
+          <div class="md-table relative">
             <table>
               <thead><tr><th>Name</th><th>Status</th></tr></thead>
               <tbody><tr><td>Sync</td><td>Ready</td></tr></tbody>

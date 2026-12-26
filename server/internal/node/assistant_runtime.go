@@ -402,7 +402,8 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	if !supportsPolicy {
 		style = ""
 	}
-	resolvedPolicy := runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, n.preparedPrompt(cwd).guidedReference, role, policy)
+	prep := n.preparedPrompt(cwd)
+	resolvedPolicy := runtimeextras.RuntimeMainPolicy(main && isAgy && supportsPolicy, cmp.Or(prep.supervisionReference, prep.guidedReference), role, policy)
 	if !noOwnerData {
 		n.assistantRuntimeSkillsForSend(cwd) // before the opening record lists them
 	}

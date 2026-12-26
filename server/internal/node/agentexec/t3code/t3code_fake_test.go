@@ -96,7 +96,8 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 
 // bridgeHost drives a real t3codeBridge over an in-process net.Pipe RPC peer without *Node or RuntimeHost.
 type bridgeHost struct {
-	peer *rpc.Peer
+	peer   *rpc.Peer
+	bridge *t3codeBridge
 
 	mu        sync.Mutex
 	helloCaps map[string]bool
@@ -184,6 +185,7 @@ func startBridgeHost(t *testing.T, f *fakeT3Code, resolve func(context.Context, 
 	}()
 
 	b := newT3CodeBridge(newT3CodeMCP(st.mcpEndpoint, f.token), bridgeEnd, t.Logf)
+	h.bridge = b
 	b.settings = st.settings
 	b.stateDB = st.stateDB
 	bridgeDone := make(chan struct{})
