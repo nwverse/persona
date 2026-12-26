@@ -1,4 +1,4 @@
-package node
+package sessionexec
 
 import (
 	"encoding/json"
@@ -8,21 +8,22 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Once native creation has happened, a failed import or send must never make a caller retry session.start.
+// DesktopCreatedError is the refusal of a desktop start whose session s exists. Once native creation has happened, a
+// failed import or send must never make a caller retry session.start.
 // Include the session in the error because the RPC transport discards a result returned alongside an error.
-func desktopCreatedError(s *proto.Session, err error, firstMessageAttempted bool) error {
-	delivery := deliveredNone
+func DesktopCreatedError(s *proto.Session, err error, firstMessageAttempted bool) error {
+	delivery := DeliveredNone
 	if firstMessageAttempted {
-		delivery = deliveredUnknown
+		delivery = DeliveredUnknown
 	}
 	data := map[string]any{
-		"delivered": deliveredUnknown, "created": true, "session_id": s.SessionID, "session": s,
+		"delivered": DeliveredUnknown, "created": true, "session_id": s.SessionID, "session": s,
 		"first_message_delivered": delivery,
 	}
 	var cause *rpc.Error
 	if errors.As(err, &cause) {
 		data["cause_code"] = cause.Code
-		if delivery := deliveredOf(cause); firstMessageAttempted && delivery != "" {
+		if delivery := DeliveredOf(cause); firstMessageAttempted && delivery != "" {
 			data["first_message_delivered"] = delivery
 		}
 	}

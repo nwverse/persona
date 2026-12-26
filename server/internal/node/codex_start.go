@@ -538,7 +538,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 		}
 		if prompt != "" {
-			if err := n.sendCodex(ctx, id, prompt, nil); err != nil {
+			if err := prepared.sendFirst(ctx, prompt); err != nil {
 				return nil, err
 			}
 		}

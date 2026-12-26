@@ -182,6 +182,18 @@ func (t *codexPreparedThread) attachArgs(argv []string) []string {
 	return codexstart.AttachArgs(argv, t.server.spec.Endpoint, t.raw)
 }
 
+// codexFirstSendWait is how long a new thread's first message waits for the connection that made the thread, when it is
+// gone. A var so tests shorten it.
+var codexFirstSendWait = 30 * time.Second
+
+// sendFirst sends a new thread its first message over the connection that made it, whichever others list the thread by
+// now. That connection lost, it waits for it to be back.
+func (t *codexPreparedThread) sendFirst(ctx context.Context, text string) error {
+	ctx = withSessionRoute(ctx, proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: remoteRouteID(t.server)})
+	return codexstart.SendOnceBack(ctx, codexFirstSendWait, func() error { return t.server.n.sendCodex(ctx, t.public, text, nil) },
+		func(err error) bool { return rpcCode(err) == codeRouteUnavailable })
+}
+
 func (t *codexPreparedThread) discard() {
 	c := t.server
 	c.mu.Lock()

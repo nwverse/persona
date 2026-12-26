@@ -5,6 +5,7 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -1107,4 +1109,69 @@ func TestCodexPreparedBackendLaunchFailureRecoveryAndFailClosed(t *testing.T) {
 			t.Fatalf("adopted pane cleared Launch receipt: %+v", e.RecordedLaunch())
 		}
 	})
+}
+
+// A new thread's first message goes over the connection that made the thread, whatever else happens to the shared
+// app-server's connections meanwhile, and once.
+func TestCodexFirstMessageGoesOverItsOwnConnection(t *testing.T) {
+	loseOwn := func(n *Node, own proto.CodexServer) {
+		n.codices.mu.Lock()
+		c := n.codices.remotes[own.ID]
+		n.codices.mu.Unlock()
+		c.close()
+	}
+	for _, tc := range []struct {
+		name      string
+		refused   bool
+		meanwhile func(t *testing.T, n *Node, own proto.CodexServer) // once the thread is made, before its terminal is up
+	}{
+		{"another connection lists the thread too", false, func(t *testing.T, n *Node, own proto.CodexServer) {
+			alias := filepath.Join(n.home, "alias")
+			if err := os.Symlink(n.codexHome(), alias); err != nil {
+				t.Error(err)
+			}
+			other := connectFixtureEndpoint(t, n, n.codexHome(), "other", codexhome.ControlEndpoint(alias))
+			if err := other.refresh(); err != nil {
+				t.Error(err)
+			}
+			if _, _, err := n.codexOwner(remoteRaw); !errors.Is(err, errCodexMultipleOwners) {
+				t.Errorf("the thread has one owner: %v", err)
+			}
+		}},
+		{"its connection is lost and back", false, func(t *testing.T, n *Node, own proto.CodexServer) {
+			loseOwn(n, own)
+			time.AfterFunc(300*time.Millisecond, func() { n.ensureCodexRemote(t.Context(), own) })
+		}},
+		{"its connection stays lost", true, func(_ *testing.T, n *Node, own proto.CodexServer) { loseOwn(n, own) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			was := codexFirstSendWait
+			codexFirstSendWait = 3 * time.Second
+			t.Cleanup(func() { codexFirstSendWait = was })
+			n, f, cwd, rf, endpoint := codexStartSettingsFixture(t)
+			own := proto.CodexServer{ID: "local", Home: canonicalCodexHome(n.codexHome(), n.home), Endpoint: endpoint}
+			rf.mu.Lock()
+			rf.threads = []string{remoteRaw}
+			rf.mu.Unlock()
+			f.after(func(c herdrCall) {
+				if c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start") {
+					tc.meanwhile(t, n, own)
+				}
+			})
+			s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{Model: "example"}, "Review the change.", "w1", "", "")
+			sent := 0
+			for _, turn := range rf.sent("turn/start") {
+				if turn["input"].([]any)[0].(map[string]any)["text"] == "Review the change." {
+					sent++
+				}
+			}
+			if tc.refused {
+				if rpcCode(err) != codeRouteUnavailable || sent != 0 {
+					t.Fatalf("refused with %v; the message went in %d times", err, sent)
+				}
+			} else if err != nil || s.SessionID != remoteRaw || sent != 1 {
+				t.Fatalf("started = %+v, %v; the message went in %d times", s, err, sent)
+			}
+		})
+	}
 }
