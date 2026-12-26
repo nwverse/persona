@@ -1,6 +1,7 @@
 package assistantwire
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -221,8 +222,8 @@ type RolePipelineReceipt struct {
 	SeatRole CollaborationRoleSlug `json:"seat_role,omitempty"`
 	// NotStarted: why the manager could not start the stage at all. Never read from a request.
 	NotStarted string `json:"-"`
-	// AgentNotReadonly goes with NotStarted (RolePipelineAttempt.AgentNotReadonly). Never read from a request.
-	AgentNotReadonly bool `json:"-"`
+	// StartRefusal goes with NotStarted (RolePipelineAttempt.StartRefusal). Never read from a request.
+	StartRefusal RolePipelineStartRefusal `json:"-"`
 	// Supervisor: the task's supervising conversation, when it hands in the result instead of the stage's Agent. Never
 	// read from a request.
 	Supervisor RolePipelineSessionID `json:"-"`
@@ -250,6 +251,33 @@ const (
 	// RolePipelineAgentNotTaken: an Agent is there, but failed its check after it started or did not get the message.
 	RolePipelineAgentNotTaken = "agent_not_taken"
 )
+
+// RolePipelineStartRefusal says more about a RolePipelineStartRefused. It has a field of its own because an older manager
+// would not know another value of NotStarted, and refuse the supervisor's result; this it leaves out.
+type RolePipelineStartRefusal string
+
+const (
+	// RolePipelineStartRefusalUnset: nobody said more.
+	RolePipelineStartRefusalUnset RolePipelineStartRefusal = ""
+	// RolePipelineStartRefusalAgentNotReadonly: the Agent chosen for a read-only stage cannot be held to it on that computer.
+	RolePipelineStartRefusalAgentNotReadonly RolePipelineStartRefusal = "agent_not_readonly"
+	// RolePipelineStartRefusalUnknown: a value of a newer manager.
+	RolePipelineStartRefusalUnknown RolePipelineStartRefusal = "unknown"
+)
+
+// UnmarshalJSON reads a value this version does not know as RolePipelineStartRefusalUnknown.
+func (r *RolePipelineStartRefusal) UnmarshalJSON(data []byte) error {
+	*r = RolePipelineStartRefusalUnknown
+	var value string
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	switch known := RolePipelineStartRefusal(value); known {
+	case RolePipelineStartRefusalUnset, RolePipelineStartRefusalAgentNotReadonly:
+		*r = known
+	}
+	return nil
+}
 
 // NoReadonlyAgentError is the refusal of read-only work that was tried on every Agent of its computer.
 type NoReadonlyAgentError struct {
@@ -285,9 +313,8 @@ type RolePipelineAttempt struct {
 	// NotStarted: why the manager could not start the stage at all (RolePipelineNoReadonlyAgent and the ones after it), on
 	// a blocked one.
 	NotStarted string `json:"not_started,omitempty"`
-	// AgentNotReadonly: a RolePipelineStartRefused because the Agent chosen for a read-only stage cannot be held to it there.
-	// It is no value of its own: an older manager would not know that one, and refuse the supervisor's result.
-	AgentNotReadonly bool `json:"agent_not_readonly,omitempty"`
+	// StartRefusal: what refused a RolePipelineStartRefused, when that is known.
+	StartRefusal RolePipelineStartRefusal `json:"start_refusal,omitempty"`
 	// Supervisor: the supervising conversation that handed in this result; empty when the stage's own Agent did.
 	Supervisor RolePipelineSessionID `json:"supervisor,omitempty"`
 	At         time.Time             `json:"at"`

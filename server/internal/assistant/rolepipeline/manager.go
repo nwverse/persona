@@ -301,7 +301,7 @@ func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assista
 func BlockStage(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, err error) error {
 	h.Logf("task %s: stage %d handoff: %v", todoID, stageIndex+1, err)
 	in := assistantwire.RolePipelineReceipt{StageIndex: stageIndex, Kind: assistantwire.RoleReceiptBlocked, Summary: textfmt.Clip(textfmt.OneLine(err.Error()), 300)}
-	in.NotStarted, in.AgentNotReadonly = notStartedKind(err)
+	in.NotStarted, in.StartRefusal = notStartedKind(err)
 	_, _, saveErr := h.ApplyReceipt(ctx, todoID, in, p.Revision, time.Now())
 	return saveErr
 }

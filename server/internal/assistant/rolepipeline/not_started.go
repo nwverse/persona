@@ -13,24 +13,29 @@ import (
 // held to that. Its words say whether asking again can help.
 var errStageNotStarted = errors.New("the stage did not start")
 
-// notStartedKind is what err, a refusal to start a stage, is recorded as, and whether it is that the Agent chosen for the
-// stage cannot be held to read-only.
-func notStartedKind(err error) (kind string, notReadonly bool) {
+// notStartedKind is what err, a refusal to start a stage, is recorded as, and what refused it when that is known.
+func notStartedKind(err error) (kind string, refusal assistantwire.RolePipelineStartRefusal) {
 	var none *assistantwire.NoReadonlyAgentError
-	if errors.As(err, &none) {
-		return assistantwire.RolePipelineNoReadonlyAgent, false
-	}
-	var cut *assistantwire.ReadonlySearchCutError // trying again may find another Agent
+	var cut *assistantwire.ReadonlySearchCutError
 	var node *rpc.Error
-	return assistantwire.RolePipelineStartRefused, !errors.As(err, &cut) && errors.As(err, &node) && node.Code == "readonly_unsupported"
+	switch {
+	case errors.As(err, &none):
+		return assistantwire.RolePipelineNoReadonlyAgent, assistantwire.RolePipelineStartRefusalUnset
+	case errors.As(err, &cut): // trying again may find another Agent
+		return assistantwire.RolePipelineStartRefused, assistantwire.RolePipelineStartRefusalUnset
+	case errors.As(err, &node) && node.Code == "readonly_unsupported":
+		return assistantwire.RolePipelineStartRefused, assistantwire.RolePipelineStartRefusalAgentNotReadonly
+	}
+	return assistantwire.RolePipelineStartRefused, assistantwire.RolePipelineStartRefusalUnset
 }
 
-// notStartedReason is the i18n key of what the owner reads for that; empty for a refusal nobody worded for them.
-func notStartedReason(kind string, notReadonly bool) string {
+// notStartedReason is the i18n key of what the owner reads for that; empty for a refusal nobody worded for them, and for one
+// this version does not know.
+func notStartedReason(kind string, refusal assistantwire.RolePipelineStartRefusal) string {
 	switch {
 	case kind == assistantwire.RolePipelineNoReadonlyAgent:
 		return "assistant-role_pipeline.reason_no_readonly_agent"
-	case notReadonly:
+	case kind == assistantwire.RolePipelineStartRefused && refusal == assistantwire.RolePipelineStartRefusalAgentNotReadonly:
 		return "assistant-role_pipeline.reason_agent_not_readonly"
 	}
 	return ""

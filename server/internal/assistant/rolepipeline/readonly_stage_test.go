@@ -153,7 +153,7 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 			}
 			last := p.Attempts[len(p.Attempts)-1]
 			got := reason(p)
-			if !strings.Contains(got, tc.want) || strings.Contains(got, again) != tc.lasting || strings.Contains(got, "readonly false") || last.Reason != "blocked" || last.NotStarted != tc.kind || last.AgentNotReadonly != tc.lasting {
+			if !strings.Contains(got, tc.want) || strings.Contains(got, again) != tc.lasting || strings.Contains(got, "readonly false") || last.Reason != "blocked" || last.NotStarted != tc.kind || (last.StartRefusal == assistantwire.RolePipelineStartRefusalAgentNotReadonly) != tc.lasting {
 				t.Fatalf("reason = %q (%s), want %q (%s)", got, last.NotStarted, tc.want, tc.kind)
 			}
 			if tc.status != 0 {
@@ -174,6 +174,21 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 				if zh := rec.Body.String(); strings.Contains(zh, "阶段 3 没有开始") != (tc.status == 409) || strings.Contains(zh, "再试还会一样") != tc.lasting {
 					t.Fatalf("answered %s", zh)
 				}
+			}
+			raw, _ := json.Marshal(p) // as a newer manager may write it
+			newer := strings.ReplaceAll(string(raw), `"start_refusal":"agent_not_readonly"`, `"start_refusal":"a_reason_of_tomorrow"`)
+			if !tc.lasting {
+				newer = strings.ReplaceAll(newer, `"not_started":"`, `"start_refusal":"a_reason_of_tomorrow","not_started":"`)
+			}
+			unknown := new(assistantwire.RolePipeline)
+			if err := json.Unmarshal([]byte(newer), unknown); err != nil {
+				t.Fatal(err)
+			}
+			if got := unknown.Attempts[len(unknown.Attempts)-1].StartRefusal; tc.kind != "" && got != assistantwire.RolePipelineStartRefusalUnknown {
+				t.Fatalf("a refusal this version does not know is read as %q", got)
+			}
+			if got := reason(unknown); tc.kind != "no_readonly_agent" && !strings.Contains(got, needsYou) || tc.status != 0 && !stageNotStarted(unknown) {
+				t.Fatalf("a refusal this version does not know reads %q", got)
 			}
 			// Blocked again without an attempt of its own: a start that nothing answered.
 			later := Clone(p)
