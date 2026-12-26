@@ -152,6 +152,15 @@ func (d documentRecord) canRelink(next documentRecord) bool {
 	return valid(d) && valid(next)
 }
 
+// The open bank already fixes owner, space and dataset. Older hosts omitted
+// context or encoded visibility differently. Never rewrite the original
+// provider tags or digest when acknowledging an already committed revision.
+func (d documentRecord) equivalentRevision(next documentRecord) bool {
+	return d.committed() && d.Source == next.Source && d.ContentHash == next.ContentHash &&
+		d.Scope == next.Scope && d.projectID() == next.projectID() && d.Topic == next.Topic &&
+		canonicalVisibility(d.Visibility) == canonicalVisibility(next.Visibility) && slices.Equal(d.Categories, next.Categories)
+}
+
 func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	if err := p.validate(); err != nil {
 		return receipt{}, err
@@ -221,6 +230,13 @@ func (e *engine) retain(ctx context.Context, p retainRequest) (receipt, error) {
 	}
 	d := documentRecord{Project: p.Project, Topic: p.Topic, Source: p.Source, Scope: p.Scope, Visibility: p.Visibility, Categories: p.Categories, Digest: fingerprint, ContentHash: fmt.Sprintf("%x", sha256.Sum256([]byte(p.Content)))}
 	old, exists := b.state.Documents[id]
+	if exists && p.fromRPC && old.Digest != fingerprint && old.equivalentRevision(d) {
+		// Use the original identity even for a new operation key. A key bound
+		// to another operation still fails the normal receipt check below.
+		fingerprint = old.Digest
+		d = old
+		p.Visibility = old.Visibility
+	}
 	moved := old.Scope != p.Scope || old.projectID() != d.projectID()
 	if exists && (old.Purged || old.Source.Revision > p.Source.Revision ||
 		canonicalVisibility(old.Visibility) != canonicalVisibility(p.Visibility) || !slices.Equal(old.Categories, p.Categories) ||

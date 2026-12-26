@@ -404,3 +404,45 @@ func TestSharedSummaryRetiresPrivateAfterCommit(t *testing.T) {
 	retainComplete(t, e, old)
 	check(next.Content)
 }
+
+func TestCommittedRetainSemanticReplay(t *testing.T) {
+	f, e := newFake(t)
+	old := fixtureGlobalRetain("chat:sample", "unchanged text", "assistant_only")
+	old.Source.Revision = 813
+	old.Source.Segment = "day"
+	old.Timestamp = "2026-12-01T00:00:00Z"
+	first := retainComplete(t, e, old)
+	p := old
+	p.Visibility, p.Context, p.fromRPC, p.Async = "private", "Chat segment", true, true
+	f.mu.Lock()
+	calls := len(f.calls)
+	f.mu.Unlock()
+	for _, key := range []string{old.OperationID, "current", "current"} {
+		p.OperationID = key
+		r, err := e.retain(t.Context(), p)
+		mustComplete(t, r, err)
+		if r.OperationID != key || r.DocumentID != first.DocumentID || r.Revision != 813 {
+			t.Fatal(r)
+		}
+	}
+	for name, change := range map[string]func(*retainRequest){
+		"content":    func(q *retainRequest) { q.Content += "!" },
+		"project":    func(q *retainRequest) { q.Project = "other" },
+		"topic":      func(q *retainRequest) { q.Topic = "other" },
+		"visibility": func(q *retainRequest) { q.Visibility = "shared" },
+		"categories": func(q *retainRequest) { q.Categories = []string{"health"} },
+		"scope":      func(q *retainRequest) { q.Scope = scope{"project", "other"} },
+	} {
+		q := p
+		q.OperationID = "reject-" + name
+		change(&q)
+		if _, err := e.retain(t.Context(), q); err != errConflict {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.calls) != calls || f.submissions != 1 {
+		t.Fatal("replay reached provider")
+	}
+}
