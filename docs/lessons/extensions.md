@@ -5,6 +5,12 @@
   files. Test a force push with a convincing patch, a renamed path reused by
   another file and a credential refresh between the review and the comparison.
 
+- Tool text and client views have separate privacy boundaries (#42467). Check the
+  serialized `no_cache` field and the generic fallback on every view with private
+  labels. Test both an explicit request and the same call on a text-only host.
+  For a capped effort page, generate more projects than bars and compare the
+  result to the original tasks. A grouped project must never become a false zero.
+
 - Checking alerts can rewrite the budget file even when nobody edits a limit (#42279).
   Reject unknown fields and duplicate model and span pairs before selecting reminders.
   Verify the original bytes survive a failed check and a corrected file works on the next read.

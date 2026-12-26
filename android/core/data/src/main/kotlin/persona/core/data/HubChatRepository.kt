@@ -157,10 +157,13 @@ class HubChatRepository(
     }
 
     private data class PendingPageMeta(
-        val fallback: Boolean,
+        val fallback: Boolean = false,
         val moreAfter: Boolean = false,
         val reloadOrLatest: Boolean = false,
+        val after: Boolean = false,
         val hasItems: Boolean = false,
+        val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta>? = null,
+        val replaceTimelineEntries: Boolean = false,
     )
 
     private val entries = LinkedHashMap<SessionKey, Entry>(64, 0.75f, true)
@@ -823,8 +826,12 @@ class HubChatRepository(
                 currentCoroutineContext().ensureActive()
                 val stale = page.history != null && history != null && page.history != history
                 if (!stale) {
-                    entry.lock.withLock { page.timelineEntries.forEach { entry.timelineEntries[it.id.raw] = it } }
-                    awaitActionsAsync(entry, Input.Older(page.items, page.hasMore), generation)
+                    awaitActionsAsync(
+                        entry,
+                        Input.Older(page.items, page.hasMore),
+                        generation,
+                        pageMeta = PendingPageMeta(timelineEntries = page.timelineEntries),
+                    )
                 }
                 entry.lock.withLock { publish(entry) }
                 persist(entry)
@@ -1187,6 +1194,8 @@ class HubChatRepository(
                 var hasLivePushItems = false
                 var hasMoreAfterPage = false
                 var hasFallbackPage = false
+                var timelineEntriesChanged = false
+                var timelineUpdates: MutableList<PendingPageMeta>? = null
                 val unanchoredOpIds = mutableSetOf<Long>()
                 synchronized(entry.operations) {
                     result.operations.forEach { op ->
@@ -1196,10 +1205,13 @@ class HubChatRepository(
                             } else {
                                 if (meta.moreAfter) hasMoreAfterPage = true
                                 if (meta.reloadOrLatest) hasAuthoritativeReload = true
-                                else {
+                                else if (meta.after) {
                                     hasNonFallbackAfter = true
                                     if (meta.hasItems) hasNonFallbackAfterItems = true
                                 }
+                            }
+                            if (meta.timelineEntries != null) {
+                                (timelineUpdates ?: mutableListOf<PendingPageMeta>().also { timelineUpdates = it }).add(meta)
                             }
                         }
                         entry.pendingBacklogFallbacks.remove(op.id)?.let { fb ->
@@ -1210,6 +1222,18 @@ class HubChatRepository(
                         }
                         if (entry.pendingUnanchoredIncremental.remove(op.id)) {
                             unanchoredOpIds.add(op.id)
+                        }
+                    }
+                }
+                timelineUpdates?.forEach { meta ->
+                    val entries = meta.timelineEntries ?: return@forEach
+                    if (meta.replaceTimelineEntries) {
+                        if (entry.timelineEntries.values.toList() != entries) timelineEntriesChanged = true
+                        entry.timelineEntries.clear()
+                        entries.forEach { entry.timelineEntries[it.id.raw] = it }
+                    } else {
+                        entries.forEach {
+                            if (entry.timelineEntries.put(it.id.raw, it) != it) timelineEntriesChanged = true
                         }
                     }
                 }
@@ -1250,7 +1274,7 @@ class HubChatRepository(
                     contentApplied = result.contentApplied && !hasFallbackPage,
                     gap = result.gap, follow = follow,
                     zeroOriginComplete = result.afterApplied && result.verified)
-                if (result.stateChanged || result.contentApplied || hasAuthoritativePage || hasFallbackPage)
+                if (result.stateChanged || result.contentApplied || hasAuthoritativePage || hasFallbackPage || timelineEntriesChanged)
                     publish(entry, verified = entry.anchored && !entry.partial && result.verified && entry.eventError == null && entry.pageError == null)
                 if (!settled) return@withLock false
                 if (follow) { entry.followupPages++; entry.followupCoverage = result.state.covered }
@@ -1358,7 +1382,12 @@ class HubChatRepository(
         return result
     }
 
-    private suspend fun awaitActionsAsync(entry: Entry, input: Input, generation: Long? = null): List<Action>? {
+    private suspend fun awaitActionsAsync(
+        entry: Entry,
+        input: Input,
+        generation: Long? = null,
+        pageMeta: PendingPageMeta? = null,
+    ): List<Action>? {
         val ready = CompletableDeferred<List<Action>>()
         val id = synchronized(entry.operations) { (++entry.nextOperation).also { entry.operations[it] = ready } }
         return try {
@@ -1366,7 +1395,7 @@ class HubChatRepository(
                 var stale = false
                 val result = entry.inputs.withLock {
                     if (generation != null && generation != entry.historyGeneration) { stale = true; null }
-                    else acceptAsyncLocked(entry, input, id)
+                    else acceptAsyncLocked(entry, input, id, pageMeta = pageMeta)
                 }
                 if (stale) null else result?.requests ?: ready.await()
             }
@@ -1421,7 +1450,10 @@ class HubChatRepository(
             fallback = page.fallback,
             moreAfter = page.moreAfter,
             reloadOrLatest = reloadOrLatest,
+            after = !reloadOrLatest,
             hasItems = page.items.isNotEmpty(),
+            timelineEntries = if (reloadOrLatest) page.timelineEntries else null,
+            replaceTimelineEntries = reloadOrLatest,
         )
         val result = acceptAsyncLocked(entry, input, null, handedOff, pageMeta = meta)
         PageApplication(true, result?.requests)
@@ -1542,12 +1574,9 @@ class HubChatRepository(
             } else {
                 queued = true
                 entry.lock.withLock {
-                    val changed = entry.tailBranches != page.tailBranches ||
-                        entry.timelineEntries.values.toList() != page.timelineEntries
+                    val changed = entry.tailBranches != page.tailBranches
                     entry.tailBranches = page.tailBranches
                     entry.tailBranchesHistory = page.history
-                    entry.timelineEntries.clear()
-                    page.timelineEntries.forEach { entry.timelineEntries[it.id.raw] = it }
                     if (changed) publish(entry)
                 }
                 if (result.actions != null) {
@@ -1887,15 +1916,9 @@ class HubChatRepository(
                 if (!result.accepted) { actions = listOf(Action.FetchLatest()); continue }
                 if (action is Action.FetchLatest || page.tailBranches.isNotEmpty() || (page.history != null && page.history != entry.tailBranchesHistory)) {
                     entry.lock.withLock {
-                        val timelineChanged = action is Action.FetchLatest &&
-                            entry.timelineEntries.values.toList() != page.timelineEntries
-                        val changed = entry.tailBranches != page.tailBranches || timelineChanged
+                        val changed = entry.tailBranches != page.tailBranches
                         entry.tailBranches = page.tailBranches
                         entry.tailBranchesHistory = page.history
-                        if (action is Action.FetchLatest) {
-                            entry.timelineEntries.clear()
-                            page.timelineEntries.forEach { entry.timelineEntries[it.id.raw] = it }
-                        }
                         if (changed) publish(entry)
                     }
                 }
