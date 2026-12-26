@@ -648,7 +648,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		"assistant.fold_routine_relay_replies": {
 			Title: "Fold routine relay replies",
-			About: "off by default. Keep routine replies from other conversations in their expandable round in the main chat and skip their ordinary finished notification, independently of background folding. Explicit owner notifications and errors retain their normal behavior.",
+			About: "off by default. Skip ordinary finished notifications for routine replies from other conversations in the main chat, independently of background folding; the replies themselves stay on the timeline. Explicit owner notifications and errors retain their normal behavior.",
 			Value: "true or false",
 		},
 		"assistant.main_background_holds_turn": {
