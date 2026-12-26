@@ -17,6 +17,8 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/stance"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
+	"github.com/nwverse/persona/sdk/go/ext"
+	"github.com/nwverse/persona/sdk/go/wire"
 )
 
 func callMemoryRecallTest(t *testing.T, a *app, req memsrc.RecallRequest) *memsrc.RecallResponse {
@@ -87,7 +89,7 @@ func TestRecallWithdrawal_MarkWrongAndRestoreWhileDailyHoldsLock_AllFourTriggers
 				Text:         "Canary rollout triage workflow for staging latency regressions",
 				Steps:        []string{"inspect canary latency metrics first", "capture failing trace samples", "roll back before patching"},
 				AntiPatterns: []string{"restart nodes blindly"},
-				ActiveDays:   []string{"2026-12-10", "2026-12-15"}, Sessions: 3, Count: 4, Pinned: true,
+				ActiveDays:   []string{"2026-12-10", "2026-12-15"}, Sessions: 2, Count: 2, Pinned: true,
 				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
 				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
 			},
@@ -105,7 +107,7 @@ func TestRecallWithdrawal_MarkWrongAndRestoreWhileDailyHoldsLock_AllFourTriggers
 				Object:  "cli:git",
 				Pitfall: "not a git repository in nested submodule directory",
 				Fix:     "pass -C pointing at the repository root directory",
-				Pinned:  true, ActiveDays: []string{"2026-12-11", "2026-12-18"}, Sessions: 3, Count: 4,
+				Pinned:  true, ActiveDays: []string{"2026-12-11", "2026-12-18"}, Sessions: 2, Count: 2,
 				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
 				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-11"}},
 			},
@@ -154,16 +156,23 @@ func TestRecallWithdrawal_MarkWrongAndRestoreWhileDailyHoldsLock_AllFourTriggers
 		t.Fatalf("baseline miss_retry(item_ids) missing primary items: %+v", resp.Items)
 	}
 
-	// Simulate daily curation holding the primary lock: writes can only go to LiveDelta.
+	// Simulate a real daily curation transaction holding the primary lock with DailyInFlight() == true.
 	unlockPrimary, ok := c.TryLockPrimary()
 	if !ok {
 		t.Fatal("failed to acquire primary lock")
 	}
+	c.St.BeginTxn()
 	defer func() {
+		if c.St.TxnActive() {
+			c.St.AbortTxn()
+		}
 		if unlockPrimary != nil {
 			unlockPrimary()
 		}
 	}()
+	if !c.DailyInFlight() {
+		t.Fatal("expected DailyInFlight() to be true during simulated daily pass")
+	}
 	if _, ok := c.TryLockPrimary(); ok {
 		t.Fatal("expected primary lock to be contended while daily curation holds it")
 	}
@@ -873,6 +882,349 @@ func TestRecallWithdrawal_ConcurrentRebuildAndInvalidationRace(t *testing.T) {
 		Domain: "work", ItemIDs: []string{"wf-race-target", "tp-race-target"},
 	}); recallHasID(resp, "wf-race-target") || recallHasID(resp, "tp-race-target") {
 		t.Fatalf("final miss_retry returned withdrawn items: %+v", resp.Items)
+	}
+}
+
+// MF-1 regression: unrelated concurrent invalidateMemoryCaches (such as async
+// wirePlaces refresh or post-Publish invalidations) during hot-index build must
+// NOT drop the built index or leave a.recallIndex nil.
+func TestRecallWithdrawal_UnrelatedInvalidationDoesNotDropHotIndex(t *testing.T) {
+	state := &store.State{
+		Entries: map[string]*entry.Entry{
+			"wf-mf1": {
+				ID: "wf-mf1", Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work,
+				TaskType: "incident_debug", TaskHint: "hot index persistence check", WorkflowKind: "action_flow",
+				Steps:      []string{"check startup publish", "retain hot index"},
+				ActiveDays: []string{"2026-12-10", "2026-12-15"}, Sessions: 2, Count: 2, Pinned: true,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			},
+		},
+	}
+	a, _, c, _ := newWithdrawalTestApp(t, state)
+	snapState := c.Live.Snapshot().State
+	if a.recallIndex.Load() != nil {
+		t.Fatal("expected recallIndex to start nil before rebuild")
+	}
+
+	// Simulate an unrelated invalidation (e.g. async wirePlaces refresh) landing
+	// right before storeRecallIndex commits the initial startup build.
+	var invalidated atomic.Bool
+	a.onBeforeStoreRecallIndex = func() {
+		if invalidated.CompareAndSwap(false, true) {
+			a.invalidateMemoryCaches("wire_places")
+		}
+	}
+	a.rebuildRecallIndexAfterPublish(snapState)
+	a.onBeforeStoreRecallIndex = nil
+
+	if a.recallIndex.Load() == nil {
+		t.Fatal("MF-1: unrelated cache invalidation during build must not leave recallIndex nil")
+	}
+	if resp := callMemoryRecallTest(t, a, memsrc.RecallRequest{
+		SessionID: "mf1-after-startup", Trigger: memsrc.RecallTriggerTurnOpen,
+		Domain: "work", TaskType: "incident_debug", Query: "hot index persistence check",
+	}); !recallHasID(resp, "wf-mf1") {
+		t.Fatalf("expected wf-mf1 from retained hot index: %+v", resp.Items)
+	}
+
+	// Also verify fail-closed behavior when derived is nil.
+	if _, ok := validateHotRecallItem(RecallProjectionInputs{State: snapState}, nil, false, memsrc.RecallItem{ID: "wf-mf1"}); ok {
+		t.Fatal("validateHotRecallItem must fail closed when derived is nil")
+	}
+}
+
+// MF-2 regression: when idle (daily curation NOT running), restoring or marking
+// right a previously withdrawn tool_pitfall via act:restore, mark->right, or
+// mem:confirm must immediately make tool_error recall it BEFORE any async
+// hot-index rebuild runs.
+func TestRecallWithdrawal_IdleToolErrorRestoreBeforeIndexRebuild(t *testing.T) {
+	makeState := func(deleted, wrong bool) *store.State {
+		var verdicts []entry.Verdict
+		if wrong {
+			verdicts = []entry.Verdict{{Mark: "wrong", At: "2026-12-24T10:00:00Z", By: "user", Note: "temp"}}
+		}
+		return &store.State{
+			Entries: map[string]*entry.Entry{
+				"tp-idle": {
+					ID: "tp-idle", Facet: entry.Tools, Status: entry.Stable, Domain: entry.Work,
+					Object:     "cli:git",
+					Pitfall:    "lock file exists in git directory",
+					Fix:        "confirm no active git process and remove index.lock",
+					Pinned:     true,
+					Deleted:    deleted,
+					ActiveDays: []string{"2026-12-11", "2026-12-18"},
+					Sessions:   2,
+					Count:      2, // count=2 so 1 wrong verdict would hit 1/3=0.33 >= 0.3 if AgainstCount were not reset
+					Last:       "2026-12-24",
+					Updated:    "2026-12-24T09:00:00Z",
+					Verdicts:   verdicts,
+					Evidence:   []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-11"}},
+				},
+			},
+		}
+	}
+
+	runCase := func(t *testing.T, name string, deleted, wrong bool, restoreFn func(a *app, c *curate.Curator)) {
+		t.Helper()
+		a, _, c, _ := newWithdrawalTestApp(t, makeState(deleted, wrong))
+		// Build hot index while tp-idle is withdrawn so tp-idle is absent from hot index.
+		a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
+		staleIdx := a.recallIndex.Load()
+		if staleIdx == nil {
+			t.Fatal("expected hot index")
+		}
+		for _, it := range staleIdx.ItemsView() {
+			if it.ID == "tp-idle" {
+				t.Fatalf("[%s] tp-idle should not be in withdrawn hot index", name)
+			}
+		}
+
+		// Suppress async warm/rebuild workers so we deterministically exercise the window
+		// BEFORE hot-index rebuild completes.
+		a.pubMu.Lock()
+		a.pubClosed = true
+		a.pubMu.Unlock()
+
+		// Perform idle restore/confirm WITHOUT running async hot-index rebuild.
+		restoreFn(a, c)
+		if a.recallIndex.Load() != staleIdx {
+			t.Fatalf("[%s] hot index should still be the pre-rebuild index", name)
+		}
+
+		resp := callMemoryRecallTest(t, a, memsrc.RecallRequest{
+			SessionID: "idle-restore-" + name, Trigger: memsrc.RecallTriggerToolError,
+			Domain: "work", ToolScopes: []string{"cli:git"}, ErrorSig: "lock_file_exists_in_git_directory",
+		})
+		if !recallHasID(resp, "tp-idle") {
+			t.Fatalf("[%s] MF-2: tool_error must immediately recall tp-idle after idle restore before hot-index rebuild, got %+v", name, resp.Items)
+		}
+	}
+
+	t.Run("act_restore_idle", func(t *testing.T) {
+		runCase(t, "act_restore_idle", true, false, func(a *app, _ *curate.Curator) {
+			pg := page{}
+			if _, handled, err := a.v4Action(context.Background(), &pg, "act:restore:tp-idle", nil, tr{}); err != nil || !handled {
+				t.Fatalf("act:restore: handled=%v err=%v", handled, err)
+			}
+		})
+	})
+
+	t.Run("mark_right_idle", func(t *testing.T) {
+		runCase(t, "mark_right_idle", false, true, func(a *app, _ *curate.Curator) {
+			pg := page{}
+			if _, handled, err := a.v4Action(context.Background(), &pg, "mark", map[string]string{"m:tp-idle": curate.ActRight}, tr{}); err != nil || !handled {
+				t.Fatalf("mark right: handled=%v err=%v", handled, err)
+			}
+		})
+	})
+
+	t.Run("mem_confirm_idle", func(t *testing.T) {
+		runCase(t, "mem_confirm_idle", false, true, func(a *app, _ *curate.Curator) {
+			res, err := a.homeAction(context.Background(), &ext.UIRequest{
+				UIParams: wire.UIParams{
+					Action:    "mem:confirm",
+					State:     ext.EncodeState(page{Open: "e:tp-idle"}),
+					UIVersion: 6,
+				},
+			})
+			if err != nil {
+				t.Fatalf("mem:confirm homeAction: %v", err)
+			}
+			if res == nil {
+				t.Fatal("mem:confirm returned nil ActionResult")
+			}
+		})
+	})
+}
+
+// PRE-1 regression: calling enkeep_mark_wrong while idle with prefixed sidecar
+// recall IDs (pt:, led:, st:, ov:, graph:) must persist tombstones so they stay
+// withdrawn after Publish/Truncate, and unsupported/unknown IDs must return an
+// error instead of silently succeeding and truncating LiveDelta.
+func TestRecallWithdrawal_MarkWrongTool_IdleSidecarsAndUnknownIDs(t *testing.T) {
+	state := &store.State{
+		Contacts: map[string]*entry.Contact{
+			"person:dana": {Person: "person:dana", Name: "Dana Brooks"},
+		},
+		Graph: &store.Graph{
+			Nodes: map[string]*store.Node{
+				"n-dana":  {ID: "n-dana", Type: "person", Name: "Dana Brooks", Refs: []string{"person:dana"}},
+				"n-orion": {ID: "n-orion", Type: "project", Name: "Orion Mesh"},
+			},
+			Assertions: map[string]*store.Assertion{
+				"ga-dana-orion": {
+					ID: "ga-dana-orion", S: "n-dana", P: "maintains", O: "n-orion",
+					Status: "active", Source: "user", Confidence: "high", Observed: "2026-12-20",
+				},
+			},
+		},
+		Entries: map[string]*entry.Entry{},
+	}
+	a, _, c, dir := newWithdrawalTestApp(t, state)
+
+	// Portrait claim.
+	pt := portrait.New("en")
+	for i := range pt.Sections {
+		if pt.Sections[i].Dimension == entry.PortraitDimThinkingDecision {
+			pt.Sections[i].Claims = []portrait.PortraitClaim{{
+				ID: "pt-idle-1", Dimension: entry.PortraitDimThinkingDecision,
+				Text: "Verify canary rollback duration before expanding rollout scope", Status: entry.PortraitStatusConfirmed,
+				UpdatedAt: "2026-12-24T00:00:00Z",
+			}}
+		}
+	}
+	if _, _, _, err := portrait.SaveBytes(dir, pt); err != nil {
+		t.Fatalf("portrait.SaveBytes: %v", err)
+	}
+	a.setPortraitLocal(pt)
+
+	// Ledger rule.
+	ledHolder, err := ledger.Open(dir)
+	if err != nil {
+		t.Fatalf("ledger.Open: %v", err)
+	}
+	a.ledMu.Lock()
+	a.led = ledHolder
+	a.ledMu.Unlock()
+	if err := ledHolder.Update(func(ls *ledger.State) (bool, error) {
+		if ls.Rules == nil {
+			ls.Rules = map[string]*ledger.LedgerRule{}
+		}
+		ls.Rules["lr-idle-1"] = &ledger.LedgerRule{
+			ID: "lr-idle-1", Kind: ledger.KindRule, Status: ledger.StatusActive,
+			Scope: "project:orion", Situation: "schema rollout",
+			Text: "Run staging backfill dry-run before applying migration", EvidenceCount: 3,
+			DistinctDays: []string{"2026-12-10", "2026-12-15"}, LastEvidenceAt: "2026-12-24", ConfirmedBy: "user",
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("ledger update: %v", err)
+	}
+
+	// Stance.
+	c.Cfg.StanceLayer = curate.StanceLayerOn
+	stState := stance.NewState()
+	stState.Records["st-idle-1"] = &stance.Record{
+		ID: "st-idle-1", Layer: stance.LayerDomainPrinciple, Domain: stance.DomainGeneral,
+		Topic: "release gating", StanceSummary: "Prefer staged feature flags over irreversible cutovers.",
+		Confidence: stance.ConfidenceHigh, Status: stance.StatusActive, UpdatedAt: "2026-12-24T00:00:00Z",
+		SourceRefs: []stance.SourceRef{{
+			Source: "S1", Ref: "chat/1", Day: "2026-12-20",
+			Quote: "staged feature flags", SpeakerStatus: stance.SpeakerVerifiedSelf, SpeakerVerified: true,
+		}},
+	}
+	if err := stance.SaveAtomic(dir, stState); err != nil {
+		t.Fatalf("stance.SaveAtomic: %v", err)
+	}
+	c.Publish()
+
+	// Overview pattern.
+	ovHolder, err := overview.Open(dir)
+	if err != nil {
+		t.Fatalf("overview.Open: %v", err)
+	}
+	a.ov = ovHolder
+	if err := ovHolder.Update(func(ov *overview.State) (bool, error) {
+		if ov.Patterns == nil {
+			ov.Patterns = map[string]*overview.Pattern{}
+		}
+		ov.Patterns["ov-idle-1"] = &overview.Pattern{
+			ID: "ov-idle-1", Kind: overview.KindContract, Lifecycle: overview.Core, Dimension: "decision",
+			Situation: "incident review", Choice: "Record root cause timeline before closing tickets",
+			SourcesCount: 3, ScenesCount: 3, UpdatedAt: "2026-12-24T00:00:00Z", LastEvidence: "2026-12-24",
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("overview update: %v", err)
+	}
+	a.invalidateMemoryCaches("seed_pre1")
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
+	staleIdx := a.recallIndex.Load()
+
+	// Baseline: all five prefixed sidecar IDs are recallable via miss_retry(item_ids).
+	allSidecarIDs := []string{"pt:pt-idle-1", "led:lr-idle-1", "st:st-idle-1", "ov:ov-idle-1", "graph:ga-dana-orion"}
+	for _, sid := range allSidecarIDs {
+		resp := callMemoryRecallTest(t, a, memsrc.RecallRequest{
+			SessionID: "pre1-base-" + sid, Trigger: memsrc.RecallTriggerMissRetry,
+			Domain: "general", ItemIDs: []string{sid},
+		})
+		if !recallHasID(resp, sid) {
+			t.Fatalf("baseline missing sidecar %s: %+v", sid, resp.Items)
+		}
+	}
+
+	// Mark all five sidecar IDs wrong via enkeep_mark_wrong while idle (no hot-index rebuild).
+	rawArgs, _ := json.Marshal(map[string]any{"ids": allSidecarIDs, "reason": "stale sidecar fact"})
+	outText, err := a.markWrongTool(context.Background(), rawArgs)
+	if err != nil {
+		t.Fatalf("markWrongTool idle sidecars failed: %v (out=%q)", err, outText)
+	}
+	if a.recallIndex.Load() != staleIdx {
+		t.Fatal("hot index should remain unchanged while verifying immediate withdrawal")
+	}
+	for _, sid := range allSidecarIDs {
+		resp := callMemoryRecallTest(t, a, memsrc.RecallRequest{
+			SessionID: "pre1-after-" + sid, Trigger: memsrc.RecallTriggerMissRetry,
+			Domain: "general", ItemIDs: []string{sid},
+		})
+		if recallHasID(resp, sid) {
+			t.Fatalf("PRE-1: idle markWrongTool must keep sidecar %s withdrawn after publish/truncate, got %+v", sid, resp.Items)
+		}
+	}
+
+	// Unsupported / unknown ID must return an explicit error and must NOT be marked applied or truncated.
+	rawUnknown, _ := json.Marshal(map[string]any{"ids": []string{"unknown-item-xyz"}, "reason": "does not exist"})
+	if text, err := a.markWrongTool(context.Background(), rawUnknown); err == nil {
+		t.Fatalf("PRE-1: unsupported/unknown ID must return error, got text=%q", text)
+	}
+	pending, _ := c.St.LiveDelta().PendingUpTo()
+	foundPending := false
+	for _, ev := range pending {
+		for _, tid := range ev.TargetIDs {
+			if tid == "unknown-item-xyz" {
+				foundPending = true
+				if c.St.S.AppliedLiveDelta[ev.EventID] != "" {
+					t.Fatalf("PRE-1: unpersisted event %s must not be marked applied in AppliedLiveDelta", ev.EventID)
+				}
+			}
+		}
+	}
+	if !foundPending {
+		t.Fatal("PRE-1: unpersisted LiveDelta event must not be truncated")
+	}
+}
+
+// Guard against regression of storeRecallDerived generation check.
+func TestRecallWithdrawal_StaleDerivedDoesNotOverwriteAfterInvalidation(t *testing.T) {
+	state := &store.State{
+		Entries: map[string]*entry.Entry{
+			"wf-der": {
+				ID: "wf-der", Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work,
+				TaskType: "incident_debug", TaskHint: "derived cache race", WorkflowKind: "action_flow",
+				Steps:      []string{"check cache gen", "drop stale derived"},
+				ActiveDays: []string{"2026-12-10", "2026-12-15"}, Sessions: 2, Count: 2, Pinned: true,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			},
+		},
+	}
+	a, _, c, _ := newWithdrawalTestApp(t, state)
+	snap := c.Live.Snapshot()
+	in, stancesGen := a.recallProjectionInputs(a.effectiveState(snap.State))
+	oldGen := a.memCacheGeneration()
+
+	var invalidated atomic.Bool
+	a.onBeforeStoreRecallDerived = func() {
+		if invalidated.CompareAndSwap(false, true) {
+			a.invalidateMemoryCaches("derived_race")
+		}
+	}
+	_ = a.recallDerivedFor(in, stancesGen, oldGen)
+	a.onBeforeStoreRecallDerived = nil
+
+	if a.recallDerived.Load() != nil {
+		t.Fatal("stale recallDerived must not be stored after memCache.gen advanced")
 	}
 }
 

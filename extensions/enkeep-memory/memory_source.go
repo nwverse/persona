@@ -1588,11 +1588,18 @@ func (a *app) recallCatalogDataForState(st *store.State) *memsrc.RecallCatalogDa
 		return nil
 	}
 	memGen := a.memCacheGeneration()
+	var snapSeq uint64
+	if a.c != nil && a.c.Live != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil {
+			snapSeq = snap.Seq
+		}
+	}
+	deltaGen := a.liveDeltaGen()
 	idx := a.recallIndex.Load()
 	if idx == nil {
 		idx = BuildRecallIndexFromState(st, a.sharedRejectedLineages(), memsrc.DefaultRecallIndexOptions())
 		if idx != nil {
-			a.storeRecallIndex(idx, memGen)
+			a.storeRecallIndex(idx, snapSeq, deltaGen, memGen)
 		}
 	}
 	if idx == nil {

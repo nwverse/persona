@@ -165,9 +165,9 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 		// Lazy bounded build (or one-time upgrade of a startup state-only cache)
 		// from the current published snapshot and read-only sidecars so the
 		// method works consistently before or after the first Publish worker run.
-		if built, builtGen := a.buildRecallIndexFromSnapshotWithGen(); built != nil {
+		if built, snapSeq, deltaGen, builtGen := a.buildRecallIndexFromSnapshotWithVersion(); built != nil {
 			idx = built
-			a.storeRecallIndex(built, builtGen)
+			a.storeRecallIndex(built, snapSeq, deltaGen, builtGen)
 		}
 	}
 	if idx == nil {
@@ -177,7 +177,7 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 	// Validate hot-index candidates against the current effective state and
 	// sidecar snapshots for every trigger (including tool_error) before ranking,
 	// explicit expansion, or O(1) error selection. Also run ephemeral
-	// query-scoped lookup on non-tool_error triggers and O(k) restored-delta
+	// query-scoped lookup on non-tool_error triggers and O(k) restored-entry
 	// lookup on tool_error so withdrawn items disappear immediately and restored
 	// items return without full hot-index rebuilds.
 	var liveExtras []memsrc.RecallItem
@@ -197,7 +197,11 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 			} else {
 				liveExtras, corpusStats = queryLiveRecallCandidatesWithDerived(ctx, liveIn, derived, req, memsrc.DefaultRecallIndexOptions())
 			}
+		} else {
+			return &memsrc.RecallResponse{Items: []memsrc.RecallItem{}, Warnings: []string{"recall_not_ready"}}, nil
 		}
+	} else {
+		return &memsrc.RecallResponse{Items: []memsrc.RecallItem{}, Warnings: []string{"recall_not_ready"}}, nil
 	}
 
 	if ctx != nil {
@@ -351,6 +355,9 @@ func (a *app) storeRecallDerived(d *recallSnapshotDerived, memGen uint64) {
 	if a == nil || d == nil {
 		return
 	}
+	if fn := a.onBeforeStoreRecallDerived; fn != nil {
+		fn()
+	}
 	a.memCacheMu.Lock()
 	if a.memCache.gen == memGen {
 		a.recallDerived.Store(d)
@@ -358,7 +365,15 @@ func (a *app) storeRecallDerived(d *recallSnapshotDerived, memGen uint64) {
 	a.memCacheMu.Unlock()
 }
 
-func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, memGen uint64) {
+// storeRecallIndex installs idx atomically unless an already-stored index was
+// built from a strictly newer snapshot version (snapSeq, deltaGen, buildGen).
+// Ordering by snapshot version rather than requiring exact memCache.gen
+// equality prevents unrelated concurrent cache invalidations (e.g. async
+// wirePlaces refresh or post-Publish invalidations) from dropping the fresh
+// hot index while still blocking any older in-flight rebuild from overwriting
+// a newer index. Immediate withdrawal is enforced independently by per-request
+// live validation in validateHotRecallItem.
+func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, snapSeq, deltaGen, buildGen uint64) {
 	if a == nil || idx == nil {
 		return
 	}
@@ -366,12 +381,101 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, memGen uint64) {
 		fn()
 	}
 	a.memCacheMu.Lock()
-	if a.memCache.gen == memGen {
-		if cur := a.recallIndex.Load(); cur == nil || !cur.IncludesSidecars() || idx.IncludesSidecars() {
-			a.recallIndex.Store(idx)
-		}
+	cur := a.recallIndex.Load()
+	shouldStore := false
+	if cur == nil {
+		shouldStore = true
+	} else if cur.IncludesSidecars() && !idx.IncludesSidecars() {
+		shouldStore = false
+	} else if !cur.IncludesSidecars() && idx.IncludesSidecars() {
+		shouldStore = true
+	} else if snapSeq != a.recallIndexSnapSeq {
+		shouldStore = snapSeq > a.recallIndexSnapSeq
+	} else if deltaGen != a.recallIndexDeltaGen {
+		shouldStore = deltaGen > a.recallIndexDeltaGen
+	} else {
+		shouldStore = buildGen >= a.recallIndexBuildGen
+	}
+	if shouldStore {
+		a.recallIndex.Store(idx)
+		a.recallIndexSnapSeq = snapSeq
+		a.recallIndexDeltaGen = deltaGen
+		a.recallIndexBuildGen = buildGen
 	}
 	a.memCacheMu.Unlock()
+	if shouldStore && idx.IncludesSidecars() {
+		a.pruneRestoredToolErrorIDs(snapSeq)
+	}
+}
+
+const maxRecentRestoredToolIDs = 32
+
+// noteRecallRestoredToolIDs records entry IDs explicitly restored or confirmed
+// on the idle primary-commit path (when LiveDelta is truncated or bypassed) so
+// tool_error can immediately recall them in O(k) time before the async hot
+// index rebuild finishes.
+func (a *app) noteRecallRestoredToolIDs(ids ...string) {
+	if a == nil || len(ids) == 0 {
+		return
+	}
+	var snapSeq uint64
+	if a.c != nil && a.c.Live != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil {
+			snapSeq = snap.Seq
+		}
+	}
+	a.recallRestoredToolMu.Lock()
+	defer a.recallRestoredToolMu.Unlock()
+	for _, raw := range ids {
+		id := stripMemoryIDPrefix(raw)
+		if id == "" {
+			continue
+		}
+		found := false
+		for i, existing := range a.recallRestoredToolIDs {
+			if existing == id {
+				// Move to back as most recently restored.
+				copy(a.recallRestoredToolIDs[i:], a.recallRestoredToolIDs[i+1:])
+				a.recallRestoredToolIDs[len(a.recallRestoredToolIDs)-1] = id
+				found = true
+				break
+			}
+		}
+		if !found {
+			a.recallRestoredToolIDs = append(a.recallRestoredToolIDs, id)
+		}
+	}
+	if len(a.recallRestoredToolIDs) > maxRecentRestoredToolIDs {
+		a.recallRestoredToolIDs = a.recallRestoredToolIDs[len(a.recallRestoredToolIDs)-maxRecentRestoredToolIDs:]
+	}
+	if snapSeq > a.recallRestoredToolSeq {
+		a.recallRestoredToolSeq = snapSeq
+	}
+}
+
+func (a *app) pruneRestoredToolErrorIDs(rebuiltSnapSeq uint64) {
+	if a == nil {
+		return
+	}
+	a.recallRestoredToolMu.Lock()
+	if rebuiltSnapSeq >= a.recallRestoredToolSeq {
+		a.recallRestoredToolIDs = nil
+	}
+	a.recallRestoredToolMu.Unlock()
+}
+
+func (a *app) recentRestoredToolIDs() []string {
+	if a == nil {
+		return nil
+	}
+	a.recallRestoredToolMu.Lock()
+	defer a.recallRestoredToolMu.Unlock()
+	if len(a.recallRestoredToolIDs) == 0 {
+		return nil
+	}
+	out := make([]string, len(a.recallRestoredToolIDs))
+	copy(out, a.recallRestoredToolIDs)
+	return out
 }
 
 func (a *app) recallDerivedFor(in RecallProjectionInputs, stancesGen, memGen uint64) *recallSnapshotDerived {
@@ -423,47 +527,52 @@ func (a *app) recallProjectionInputs(st *store.State) (RecallProjectionInputs, u
 // buildRecallIndexFromSnapshot projects the current published state and
 // read-only sidecars through the six gates. It never mutates state or cold data.
 func (a *app) buildRecallIndexFromSnapshot() *memsrc.RecallIndex {
-	idx, _ := a.buildRecallIndexFromSnapshotWithGen()
+	idx, _, _, _ := a.buildRecallIndexFromSnapshotWithVersion()
 	return idx
 }
 
-func (a *app) buildRecallIndexFromSnapshotWithGen() (*memsrc.RecallIndex, uint64) {
+func (a *app) buildRecallIndexFromSnapshotWithVersion() (idx *memsrc.RecallIndex, snapSeq, deltaGen, memGen uint64) {
 	if a == nil || a.c == nil || a.c.Live == nil {
-		return nil, 0
+		return nil, 0, 0, 0
 	}
-	memGen := a.memCacheGeneration()
+	memGen = a.memCacheGeneration()
 	snap := a.c.Live.Snapshot()
 	if snap == nil || snap.State == nil {
-		return nil, memGen
+		return nil, 0, 0, memGen
 	}
+	snapSeq = snap.Seq
+	deltaGen = a.liveDeltaGen()
 	st := a.effectiveState(snap.State)
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.IncludesSidecars = true
 	in, stancesGen := a.recallProjectionInputs(st)
-	return buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts), memGen
+	return buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts), snapSeq, deltaGen, memGen
 }
 
 // rebuildRecallIndexAfterPublish swaps a fresh bounded index. Called from the
-// publish worker (off the store lock); failures or concurrent cache
-// invalidations leave the previous index untouched.
+// publish worker (off the store lock); older in-flight builds never overwrite
+// a newer stored index.
 func (a *app) rebuildRecallIndexAfterPublish(st *store.State) {
 	if a == nil || st == nil {
 		return
 	}
 	memGen := a.memCacheGeneration()
 	base := st
+	var snapSeq uint64
 	if a.c != nil && a.c.Live != nil {
 		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
 			base = snap.State
+			snapSeq = snap.Seq
 		}
 	}
+	deltaGen := a.liveDeltaGen()
 	eff := a.effectiveState(base)
 	opts := memsrc.DefaultRecallIndexOptions()
 	opts.IncludesSidecars = true
 	in, stancesGen := a.recallProjectionInputs(eff)
 	idx := buildRecallIndexWithDerived(in, a.recallDerivedFor(in, stancesGen, memGen), opts)
 	if idx != nil {
-		a.storeRecallIndex(idx, memGen)
+		a.storeRecallIndex(idx, snapSeq, deltaGen, memGen)
 	}
 }
 
@@ -2076,9 +2185,10 @@ func isRecallSidecarID(id string) bool {
 // validateHotRecallItem verifies a single hot-index candidate against the
 // current effective state, shared tombstones, excluded contacts, privacy wall,
 // and live sidecar snapshots in O(1) without scanning the full store.
+// Fails closed when derived is nil so stale candidates can never bypass checks.
 func validateHotRecallItem(in RecallProjectionInputs, derived *recallSnapshotDerived, allowLife bool, it memsrc.RecallItem) (memsrc.RecallItem, bool) {
 	if derived == nil {
-		return it, true
+		return it, false
 	}
 	if isRecallSidecarID(it.ID) {
 		si, ok := derived.sidecarByID[it.ID]
@@ -2117,40 +2227,48 @@ func validateHotRecallItem(in RecallProjectionInputs, derived *recallSnapshotDer
 	return it, true
 }
 
-// restoredLiveToolErrorCandidates projects only un-drained LiveDeltaRestore
-// target IDs into tool_pitfall extras for tool_error triggers in O(k) time so
-// restored pitfalls remain immediately recallable even if a prior publish had
-// removed them from the hot index.
+// restoredLiveToolErrorCandidates projects un-drained LiveDeltaRestore target
+// and evidence IDs plus recently restored/confirmed entry IDs on the idle path
+// into tool_pitfall extras for tool_error triggers in O(k) time (never scanning
+// the full store) so restored pitfalls are immediately recallable even before
+// the async hot-index rebuild finishes.
 func (a *app) restoredLiveToolErrorCandidates(base *store.State, in RecallProjectionInputs, derived *recallSnapshotDerived, allowLife bool, opts memsrc.RecallIndexOptions) []memsrc.RecallItem {
 	if a == nil || a.c == nil || a.c.St == nil || in.State == nil {
 		return nil
 	}
-	ldSnap := a.c.St.LiveDelta().Snapshot()
-	if ldSnap == nil || len(ldSnap.Events) == 0 {
-		return nil
-	}
 	var ids []string
 	var seenID map[string]bool
-	for _, ev := range ldSnap.Events {
-		if ev.Kind != store.LiveDeltaRestore {
-			continue
+	addID := func(raw string) {
+		id := stripMemoryIDPrefix(raw)
+		if id == "" {
+			return
 		}
-		if base != nil && base.AppliedLiveDelta != nil && base.AppliedLiveDelta[ev.EventID] != "" {
-			continue
+		if seenID == nil {
+			seenID = make(map[string]bool, 4)
 		}
-		for _, raw := range ev.TargetIDs {
-			id := stripMemoryIDPrefix(raw)
-			if id == "" {
+		if !seenID[id] {
+			seenID[id] = true
+			ids = append(ids, id)
+		}
+	}
+	if ldSnap := a.c.St.LiveDelta().Snapshot(); ldSnap != nil && len(ldSnap.Events) > 0 {
+		for _, ev := range ldSnap.Events {
+			if ev.Kind != store.LiveDeltaRestore {
 				continue
 			}
-			if seenID == nil {
-				seenID = make(map[string]bool, 4)
+			if base != nil && base.AppliedLiveDelta != nil && base.AppliedLiveDelta[ev.EventID] != "" {
+				continue
 			}
-			if !seenID[id] {
-				seenID[id] = true
-				ids = append(ids, id)
+			for _, raw := range ev.TargetIDs {
+				addID(raw)
+			}
+			for _, raw := range ev.EvidenceIDs {
+				addID(raw)
 			}
 		}
+	}
+	for _, id := range a.recentRestoredToolIDs() {
+		addID(id)
 	}
 	if len(ids) == 0 {
 		return nil
