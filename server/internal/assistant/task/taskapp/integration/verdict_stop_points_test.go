@@ -113,6 +113,9 @@ type cutTask struct {
 
 const cutTaskID, cutAgentID = "todo_cutstop", "01a27901-cutstop-agent"
 
+// verdictHeld is the verdict of a judge whose connection is held for a while: it is not asked.
+const verdictHeld = "held"
+
 // newVerdictTask has a judge that says verdict ("": no judge is set up), which calls for a message of kind.
 func newVerdictTask(t *testing.T, verdict, kind string) *cutTask {
 	t.Helper()
@@ -122,8 +125,11 @@ func newVerdictTask(t *testing.T, verdict, kind string) *cutTask {
 		t.Fatal(err)
 	}
 	c := &cutTask{t: t, database: database, url: url, kind: kind, hub: newRRHub(t, `{"verdict":"`+verdict+`","reason":"what the judge saw"}`)}
-	if verdict == "" {
+	switch verdict {
+	case "":
 		c.hub.hello.Models.AI = ai.Config{}
+	case verdictHeld:
+		c.hub.setJudgeStatus(http.StatusTooManyRequests)
 	}
 	c.hub.setSessions("server", proto.Session{SessionID: "main0001", MachineID: "server", Assistant: true,
 		Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/u/.persona/assistant"})
@@ -313,6 +319,51 @@ func TestVerdictSurvivesAManagerThatEnds(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestHeldJudgmentStaysHeld: a judge that could not be asked because its connection is held is no news until that time.
+// The manager after the one that kept so, which has not asked itself, knows the time from the ledger.
+func TestHeldJudgmentStaysHeld(t *testing.T) {
+	fastSupervision(t)
+	ai.SetBusyPauseForTest(t, time.Hour)
+	c := newCutTask(t, verdictHeld, "unjudged", cutAtVerdict, false)
+	c.hub.resumeFakeHub.mu.Lock()
+	c.hub.hello.Models.AI.Model = "asked-by-nobody-yet" // another process holds nothing
+	c.hub.resumeFakeHub.mu.Unlock()
+	c.next(nil)
+	if !pollUntil(5*time.Second, func() bool { return !c.owed() }) {
+		t.Fatal("still owed")
+	}
+	if c.toldMoreThan(0, 500*time.Millisecond) {
+		t.Fatalf("told at once: %q", c.messages()[0])
+	}
+	var relay json.RawMessage
+	if _, err := c.database.Setting(t.Context(), "assistant.relay", &relay); err != nil || !strings.Contains(string(relay), cutTaskID+"|outage_recovery") {
+		t.Fatalf("no message waits for that time (%v): %s", err, relay)
+	}
+}
+
+// TestVerdictOfAnOlderManager: a manager before this one kept its verdict on an Antigravity pane without noting that the
+// supervisor was still to be told, and its successor told it when no message was noted. Such a ledger is read the same way.
+func TestVerdictOfAnOlderManager(t *testing.T) {
+	fastSupervision(t)
+	c := newCutTask(t, "unsure", "unjudged", cutAtVerdict, false)
+	var ledger map[string]any
+	if _, err := c.database.Setting(t.Context(), "assistant.task_turns", &ledger); err != nil {
+		t.Fatal(err)
+	}
+	judged := ledger["turns"].(map[string]any)[cutTaskID].(map[string]any)["judged"].(map[string]any)
+	delete(judged, "owed")
+	delete(judged, "work")
+	judged["agy_unlinked"] = []any{map[string]any{"machine_id": "box", "session_id": cutAgentID, "linked_at": time.Now().UTC()}}
+	if err := c.database.PutSetting(t.Context(), "assistant.task_turns", ledger); err != nil {
+		t.Fatal(err)
+	}
+	_, stop := c.next(nil)
+	c.told()
+	stop()
+	c.next(nil)
+	c.told()
 }
 
 // TestKeptVerdictOvertaken: what happened to the task while no manager ran, or before the new one looked, counts for more

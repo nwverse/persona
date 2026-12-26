@@ -1,8 +1,6 @@
 package roundbind
 
 import (
-	"errors"
-	"fmt"
 	"testing"
 	"time"
 
@@ -58,15 +56,4 @@ func TestVerdictOvertakenByWhatCameSince(t *testing.T) {
 			t.Fatal("still stands")
 		}
 	})
-}
-
-func TestKeptErrorKeepsItsKind(t *testing.T) {
-	down, away := errors.New("the service is down"), errors.New("no model")
-	if err := KeptError("", down); err != nil {
-		t.Fatalf("no text gave %v", err)
-	}
-	text := fmt.Sprintf("%v after 4 tries: HTTP 502", down)
-	if err := KeptError(text, down, away); err.Error() != text || !errors.Is(err, down) || errors.Is(err, away) {
-		t.Fatalf("kept %v: down %v, away %v", err, errors.Is(err, down), errors.Is(err, away))
-	}
 }

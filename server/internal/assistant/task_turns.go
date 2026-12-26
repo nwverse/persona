@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
@@ -138,12 +139,20 @@ type turnJudged struct {
 	Err       string              `json:"err,omitempty"`
 	Skip      string              `json:"skip,omitempty"`
 	At        time.Time           `json:"at"`
+	// Outage and Paused are kept of the error beside its words (models.KeepJudgeError).
+	Outage *bool     `json:"outage,omitempty"`
+	Paused *ai.Pause `json:"paused,omitempty"`
 	// Sentinel and Work are the check's sentinelTurn and work.
 	Sentinel bool      `json:"sentinel,omitempty"`
 	Work     time.Time `json:"work,omitzero"`
 	// Owed: what follows the judgment (the task waits for review, its supervisor is told) was not done yet when it was
 	// saved. A manager that finds it does that much (followJudgment).
 	Owed bool `json:"owed,omitempty"`
+}
+
+// cause is the error that Err was kept from.
+func (j *turnJudged) cause() error {
+	return models.JudgeError(j.Err, j.Outage, j.Paused, aiwire.ErrNotConfigured, errTaskDoneJudgeExhausted)
 }
 
 func (e taskTurn) owed() bool { return e.State == turnDone && e.Judged != nil && e.Judged.Owed }
@@ -459,6 +468,11 @@ func (s *Service) turnsLoadLocked(ctx context.Context, persistFresh bool) bool {
 	if doc.Since.IsZero() {
 		doc.Since = time.Now().UTC()
 	}
+	for _, e := range doc.Turns {
+		if j := e.Judged; j != nil && j.Work.IsZero() && len(j.Unlinked) > 0 && j.Err == "" && j.Skip == "" && e.State == turnDone && e.Signal == nil {
+			j.Owed, j.Work = true, e.Work // an older manager kept it, without noting what it owed, and ended before its message
+		}
+	}
 	b.doc, b.loaded, b.rev = doc, true, rev
 	s.restoreQuietTurns(doc.Turns)
 	if fresh && persistFresh && st != nil { // since when it is kept must outlive this manager
@@ -737,9 +751,9 @@ func (s *Service) turnJudged(ctx context.Context, todo string, c taskDoneCheck, 
 	}
 	at, closes := time.Now().UTC(), err == nil && skip == "" && !c.WouldClose
 	if e, ok := b.doc.Turns[todo]; ok && e.State == turnDone {
-		j := &turnJudged{Check: c, Run: c.run, ReasonKey: c.reasonKey, Unlinked: c.unlinked, Skip: skip, At: at, Sentinel: c.sentinelTurn, Work: c.work, Owed: skip == "" && !c.WouldClose && t.Supervision != nil}
+		j := &turnJudged{Check: c, Run: c.run, ReasonKey: c.reasonKey, Unlinked: c.unlinked, Skip: skip, At: at, Sentinel: c.sentinelTurn, Work: cmp.Or(c.work, e.Work), Owed: skip == "" && !c.WouldClose && t.Supervision != nil}
 		if err != nil {
-			j.Err = clip(oneLine(err.Error()), 300) // only that it failed is used again; a model service's error can be a page
+			j.Err, j.Outage, j.Paused = models.KeepJudgeError(err)
 			if c.Verdict != verdictNeedsUser && skip == "" {
 				j.RetryAt = j.At.Add(taskDoneRecoveryInterval)
 			}
@@ -1046,10 +1060,7 @@ func (s *Service) turnAgain(ctx context.Context, t Todo, e taskTurn, last proto.
 	}
 	c := j.Check
 	c.run, c.reasonKey, c.unlinked = j.Run, j.ReasonKey, j.Unlinked
-	var err error
-	if j.Err != "" {
-		err = errors.New(j.Err)
-	}
+	err := j.cause()
 	if v := current.Supervision; v != nil && slices.ContainsFunc(v.Reviews, func(r TaskReview) bool { return r.At.After(j.At) }) {
 		// reviewed since: only the check goes back, the ledger is the supervisor's
 		if err == nil {
@@ -1848,7 +1859,7 @@ func (s *Service) followJudgment(ctx context.Context, t Todo, e taskTurn) (looke
 		return false // stopped for good while the nodes were asked: the next service goes on with it
 	}
 	if !overtaken {
-		check, judged := e.Judged.Check, roundbind.KeptError(e.Judged.Err, aiwire.ErrNotConfigured, errTaskDoneJudgeExhausted)
+		check, judged := e.Judged.Check, e.Judged.cause()
 		check.run, check.reasonKey, check.unlinked, check.sentinelTurn = e.Judged.Run, e.Judged.ReasonKey, e.Judged.Unlinked, e.Judged.Sentinel
 		if !s.tellJudged(ctx, current, e.judgedWork(), check, judged) {
 			return false
