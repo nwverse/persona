@@ -17,6 +17,7 @@ import (
 	"time"
 
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -482,7 +483,7 @@ func TestResumeInTerminalPreLaunchFailureClosesTabAndLeavesNoBinding(t *testing.
 		},
 		{
 			name:         "windowsPaneShellError",
-			defaultShell: windowsCmdPane,
+			defaultShell: hostproc.WindowsCmdPane,
 			wantErr:      "PowerShell 7",
 			wantNoSend:   true,
 		},

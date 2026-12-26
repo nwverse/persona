@@ -110501,6 +110501,52 @@
         }
       }
     },
+    "Hide Paste Button in Chat": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide Paste Button in Chat"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットのペーストボタンを隠す"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "隐藏输入框粘贴按钮"
+          }
+        }
+      }
+    },
+    "Hide the Paste button when you tap an empty message field. You can still touch and hold to paste.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hide the Paste button when you tap an empty message field. You can still touch and hold to paste."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "空の入力欄をタップしてもペーストボタンを表示しません。長押しでのペーストは引き続き使えます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点按空白输入框时不显示「粘贴」按钮。仍可长按输入框粘贴。"
+          }
+        }
+      }
+    },
     "Hold to Transcribe Input Box": {
       "extractionState": "manual",
       "localizations": {

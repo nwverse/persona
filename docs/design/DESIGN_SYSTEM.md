@@ -546,6 +546,8 @@ on-demand model panel, not the everyday Assistant home (#6887).
   clipboard" for text/URLs, or a miniature photo badge + "Paste image" for images — with no background bar or close button,
   across `ShellComposerBar`, `ComposerRow`, and `PromptComposer` (all styles including BeautifulUI). Tapping fills the text
   or attaches the image(s) and consumes that copy; typing dismisses it immediately.
+  On iOS, Settings → Appearance & Navigation → Hide Paste Button in Chat is off by default. Turning it on stops
+  clipboard observation for this shortcut on this device. The placeholder, expand control and system paste menu stay available.
   On Android, while the clipboard holds a picture not yet offered, the focused composer offers **Paste** (a Secondary button)
   and ✕ **Don't paste** at its top, once per copy, and hardware `Ctrl+V` / `Meta+V` pastes a clipboard picture when present
   and otherwise passes through to text paste (`ComposerPaste.kt`).

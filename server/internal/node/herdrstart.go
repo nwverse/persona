@@ -137,10 +137,8 @@ func init() {
 	herdr.ToolDirsFn = herdrToolDirs
 	// Quote a program for the clean login shell (osproc.ShellQuote).
 	herdr.ShellQuoteFn = shellQuote
-	// Windows PowerShell 7 verification before writing a restore script. The
-	// indirection reads the node var at call time so tests that swap
-	// powerShellStartShell are seen by the core (a direct value copy would not).
-	herdr.PowerShellStartShell = func() (string, error) { return powerShellStartShell() }
+	// Windows PowerShell 7 verification before writing a restore script.
+	herdr.PowerShellStartShell = interactiveShell
 }
 
 // herdrBinaryDeps adapts the node's login-shell/path resolution to the binary

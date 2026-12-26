@@ -1347,22 +1347,30 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
             # merged Web registry: a PR cannot invent a hidden default for itself.
             base_registry = read([parity.WEB]).get(parity.WEB, "")
             merged_registry = merged([parity.WEB]).get(parity.WEB, base_registry)
-            tree = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.CATALOG])
-            catalog_paths = {p for p in tree.decode("utf-8", "surrogateescape").split("\0")
-                             if parity.catalog_source(p)}
-            # A feature PR adds its own region to an existing catalog file; include
-            # touched catalog sources so the merged tree carries the new entry.
-            catalog_paths |= {p for p in change.touched if parity.catalog_source(p)}
-            go_base = change.repo.blobs(change.base, sorted(catalog_paths))
-            go_merged = merged(sorted(catalog_paths))
+            gen_merged = merged([parity.CATALOG_GEN]).get(parity.CATALOG_GEN)
+            gen_base = read([parity.CATALOG_GEN]).get(parity.CATALOG_GEN)
+            gen_data = gen_merged if parity.CATALOG_GEN in change.touched else (gen_merged or gen_base)
             go_sources = {}
-            for path in catalog_paths:
-                data = go_merged.get(path) or go_base.get(path)
-                if data is None:
-                    continue
-                if isinstance(data, bytes):
-                    data = data.decode("utf-8", "replace")
-                go_sources[path] = source_without_comments(data)
+            if gen_data is not None:
+                if isinstance(gen_data, bytes):
+                    gen_data = gen_data.decode("utf-8", "replace")
+                go_sources[parity.CATALOG_GEN] = gen_data
+            else:
+                tree = change.repo.run(["ls-tree", "-r", "--name-only", "-z", change.base, "--", parity.CATALOG])
+                catalog_paths = {p for p in tree.decode("utf-8", "surrogateescape").split("\0")
+                                 if parity.catalog_source(p)}
+                # A feature PR adds its own region to an existing catalog file; include
+                # touched catalog sources so the merged tree carries the new entry.
+                catalog_paths |= {p for p in change.touched if parity.catalog_source(p)}
+                go_base = change.repo.blobs(change.base, sorted(catalog_paths))
+                go_merged = merged(sorted(catalog_paths))
+                for path in catalog_paths:
+                    data = go_merged.get(path) if path in change.touched else (go_merged.get(path) or go_base.get(path))
+                    if data is None:
+                        continue
+                    if isinstance(data, bytes):
+                        data = data.decode("utf-8", "replace")
+                    go_sources[path] = source_without_comments(data)
             # The hidden-by-default policy is enforced independently by the parity
             # snapshot/policy check that runs before this guard; here we only read
             # the effective Go defaults to corroborate the typed binding.

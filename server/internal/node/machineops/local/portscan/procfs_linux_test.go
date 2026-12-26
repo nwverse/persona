@@ -1,4 +1,4 @@
-package node
+package portscan
 
 import (
 	"fmt"
@@ -67,7 +67,7 @@ func TestProcfsProcs(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "4003"), 0o755); err != nil { // exited: no stat
 		t.Fatal(err)
 	}
-	want := map[int]proc{}
+	want := map[int]Proc{}
 	for i := range 300 {
 		p, ok := parseStatFields(fakeStatLine(100 + i))
 		if !ok {
@@ -75,7 +75,7 @@ func TestProcfsProcs(t *testing.T) {
 		}
 		want[100+i] = p
 	}
-	want[4000] = proc{ppid: 1, tty: "34820", cmd: long}
+	want[4000] = Proc{ppid: 1, tty: "34820", cmd: long}
 	got, err := procfsProcs(root)
 	if err != nil || !maps.Equal(got, want) {
 		t.Fatalf("procfsProcs = %d processes %v, want %d; 100 %+v, 4000 ok %v", len(got), err, len(want), got[100], got[4000] == want[4000])
