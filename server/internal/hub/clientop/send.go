@@ -2,12 +2,14 @@ package clientop
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // KeepableConflictCode reports whether a 409 send refusal should be handed to assistant.keep_undelivered so the
@@ -131,4 +133,97 @@ func ensureDeliveredUnknown(body []byte) []byte {
 		return body
 	}
 	return []byte(`{"code":"delivery_unknown","delivered":"unknown","error":"delivery outcome unknown"}` + "\n")
+}
+
+var reservedSendFields = []string{
+	"creation_id",
+	"incarnation",
+	"caller",
+	"submission",
+	"share_authority",
+	"skill_owner",
+	"owner_subject",
+	"owner_approval_handled",
+	"launcher_note",
+	"todo_creation_id",
+	"share_mode",
+	"share_delegation",
+	"relay_from", // who wrote a relayed message, which only a manager names (node/claudepeer.go peerVoice, #25790)
+	"relay_from_machine", "relay_from_runtime", "clear_content_taint", "content_taint",
+	"relay_from_session", // the conversation a held message's card tells when the owner declines it (#25941)
+}
+
+// StripReservedSendFields removes internal hub/manager/share metadata fields case-insensitively so
+// neither HTTP callers nor direct internal callers can spoof them into downstream Go struct unmarshals.
+func StripReservedSendFields(p map[string]any) {
+	for k := range p {
+		for _, reserved := range reservedSendFields {
+			if strings.EqualFold(k, reserved) {
+				delete(p, k)
+				break
+			}
+		}
+	}
+}
+
+var timedOutSendParamsBlockingFields = []string{
+	"via",
+	"approval_reply_to",
+	"approval_reply_created_at",
+	"owner_approval_handled",
+	"permission_mode",
+	"permission_mode_explicit",
+	"inbox_permission_mode",
+	"share_delegation",
+	"share_authority",
+	"share_mode",
+	"content_taint",
+	"clear_content_taint",
+	"owner_clear",
+	"submission",
+	"caller",
+	"apply_switch",
+	"clear_draft",
+	"todo_id",
+}
+
+// CanBypassTimedOutSendParams reports whether message payload p contains no routing, approval,
+// permission, sharing, taint, switch, draft, or todo field that requires manager validation before
+// falling back past a timed-out synchronous assistant.send_params call.
+func CanBypassTimedOutSendParams(p map[string]any) bool {
+	for k, v := range p {
+		if v == nil {
+			continue
+		}
+		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+			continue
+		}
+		if b, ok := v.(bool); ok && !b {
+			continue
+		}
+		for _, blocked := range timedOutSendParamsBlockingFields {
+			if strings.EqualFold(k, blocked) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// RPCCodeOf returns the JSON-RPC error code carried by err, or "" when err is not an *rpc.Error.
+func RPCCodeOf(err error) string {
+	var re *rpc.Error
+	if errors.As(err, &re) {
+		return re.Code
+	}
+	return ""
+}
+
+// ErrorCodeOf returns the JSON "code" field of an error response body, or "" when absent.
+func ErrorCodeOf(body []byte) string {
+	var e struct {
+		Code string `json:"code"`
+	}
+	_ = json.Unmarshal(body, &e)
+	return e.Code
 }

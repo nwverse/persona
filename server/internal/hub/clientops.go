@@ -84,7 +84,7 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 		var timing *hubttft.Timing
 		timing, r = hubttft.Admitted(r, h.logger, kind == "message", id, started)
 		caller := principalOf(r.Context()).ID
-		op, claimed, err := h.store.BeginClientOp(r.Context(), db.ClientOp{
+		op, claimed, err := h.store.BeginClientOp(opDBCtx(r.Context(), kind), db.ClientOp{
 			ID: id, DeviceID: caller, Kind: kind, Target: target, Digest: digest,
 		})
 		timing.Mark("admission_done", err == nil && op != nil)
@@ -107,14 +107,17 @@ func (h *Hub) withClientOp(kind string, next http.HandlerFunc) http.HandlerFunc 
 			return
 		}
 		var original *clientOpResult
+		var release func()
 		if !claimed && !h.rerunClientOp(op) && !h.reopenMessageOp(op) {
-			original = h.reopenAssistantStart(r, op)
-			if original == nil {
-				h.waitClientOp(w, r, op)
-				return
+			if release = h.recoverOrphanMessageOp(op); release == nil {
+				original = h.reopenAssistantStart(r, op)
+				if original == nil {
+					h.waitClientOp(w, r, op)
+					return
+				}
 			}
 		}
-		h.executeClientOp(w, r, kind, id, next, original)
+		h.executeClientOp(w, r, kind, id, next, original, release)
 	}
 }
 
@@ -164,43 +167,49 @@ type clientOpForgetter interface {
 	ForgetClientOp(ctx context.Context, id string) error
 }
 
-// Forget only safe retries. Keep uncertain starts bound and message refusals available until the next POST.
-func clientOpRetry(kind string, body []byte) bool {
-	var res struct {
-		Code      string `json:"code"`
-		Delivered string `json:"delivered"`
-		Retryable bool   `json:"retryable"`
+// orphanClientOpStaleAfter is how long an unowned pending message receipt must remain quiet before
+// another request may take it over, protecting active in-flight sends on a peer slot during blue-green overlap.
+const orphanClientOpStaleAfter = 15 * time.Second
+
+func opDBCtx(ctx context.Context, kind string) context.Context {
+	if kind == "message" {
+		return db.Send(ctx)
 	}
-	_ = json.Unmarshal(body, &res)
-	offline, inDoubt := res.Code == assistantwire.CodeAssistantOffline, res.Code == assistantwire.CodeAssistantInDoubt
-	gotNothing := res.Delivered == "none" && res.Retryable
-	switch kind {
-	case todoAnswerOp, todoCreateOp:
-		return offline || res.Code == assistantwire.CodeTaskContractsUnavailable
-	case "choose", "message", meetingJustMeOp, meetingFollowupOp, todoRouteOp:
-		return offline
-	case "modes":
-		return offline || gotNothing
-	case "assistant_start":
-		return gotNothing && !inDoubt
-	case "clarify", "inbox_handoff":
-		return offline || inDoubt || gotNothing
-	case "inbox_reply":
-		return offline || inDoubt
-	}
-	return false
+	return ctx
 }
+
+type clientOpOrphanClaimer interface {
+	ClaimOrphanClientOp(ctx context.Context, id string, expectedUpdatedAt, staleBefore time.Time) (bool, error)
+}
+
+// Forget only safe retries. Keep uncertain starts bound and message refusals available until the next POST.
+func clientOpRetry(kind string, body []byte) bool { return clientop.Retry(kind, body) }
 
 // Match messageSendState: explicit none and legacy bodies without unknown/yes may retry; unknown stays ambiguous.
 func messageTypedNothing(status int, body []byte) bool {
-	if status >= 200 && status < 300 {
-		return false
+	return clientop.MessageTypedNothing(status, body)
+}
+
+func (h *Hub) recoverOrphanMessageOp(op *db.ClientOp) func() {
+	if op.Kind != "message" || op.State != "pending" || len(op.Result) != 0 {
+		return nil
 	}
-	var reply struct {
-		Delivered string `json:"delivered"`
+	claimer, ok := h.store.(clientOpOrphanClaimer)
+	if !ok {
+		return nil
 	}
-	_ = json.Unmarshal(body, &reply)
-	return reply.Delivered != sendUnknown && reply.Delivered != "yes"
+	promote, abort, ok := h.clientOps.active.EnterAdmit(op.ID)
+	if !ok {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(db.Send(context.Background()), 5*time.Second)
+	defer cancel()
+	taken, err := claimer.ClaimOrphanClientOp(ctx, op.ID, op.UpdatedAt, time.Now().Add(-orphanClientOpStaleAfter))
+	if err != nil || !taken {
+		abort()
+		return nil
+	}
+	return promote()
 }
 
 type assistantStartOpIDKey struct{}
@@ -236,7 +245,7 @@ func (h *Hub) reopenClientOp(op *db.ClientOp) bool {
 	if !ok {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(opDBCtx(context.Background(), op.Kind), 5*time.Second)
 	defer cancel()
 	taken, err := re.ReopenClientOp(ctx, op.ID, op.State)
 	return err == nil && taken
@@ -253,13 +262,17 @@ func clientOpRetryFor(kind string, capture *clientOpWriter) bool {
 // go, for the same op id to run again): a wrapper outside withClientOp says a final state only then (todo_receipts.go).
 type clientOpStoredKey struct{}
 
-func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id string, next http.HandlerFunc, original *clientOpResult) {
+func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id string, next http.HandlerFunc, original *clientOpResult, release func()) {
+	if release == nil {
+		release = h.clientOps.active.Acquire(id)
+	}
+	defer release()
 	state := "unknown"
 	var result json.RawMessage
 	finished := false
 	persist := func() error {
 		// A disconnected caller must not prevent the operation's outcome from being recorded.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(opDBCtx(context.Background(), kind), 5*time.Second)
 		defer cancel()
 		return h.store.FinishClientOp(ctx, id, state, result)
 	}
@@ -288,7 +301,7 @@ func (h *Hub) executeClientOp(w http.ResponseWriter, r *http.Request, kind, id s
 	result, _ = json.Marshal(saved)
 	var err error
 	if f, ok := h.store.(clientOpForgetter); ok && forget {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(opDBCtx(context.Background(), kind), 5*time.Second)
 		err = f.ForgetClientOp(ctx, id)
 		cancel()
 		if err != nil { // kept, then: the stored answer comes back
@@ -369,7 +382,7 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 			writeErrorBody(w, http.StatusAccepted, map[string]any{"state": "pending"})
 			return
 		case <-ticker.C:
-			fresh, err := h.store.ClientOp(ctx, op.ID)
+			fresh, err := h.store.ClientOp(opDBCtx(ctx, op.Kind), op.ID)
 			if ctx.Err() != nil {
 				writeErrorBody(w, http.StatusAccepted, map[string]any{"state": "pending"})
 				return
@@ -397,7 +410,7 @@ func (h *Hub) getClientOp(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("no database"))
 		return
 	}
-	op, err := h.store.ClientOp(r.Context(), strings.ToLower(id))
+	op, err := h.store.ClientOp(db.Send(r.Context()), strings.ToLower(id))
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, err)
 		return
@@ -422,6 +435,7 @@ type clientOpsWake struct {
 	mu       sync.Mutex
 	wake     chan struct{}
 	deferred bool
+	active   clientop.ActiveOps
 }
 
 func (c *clientOpsWake) channel() chan struct{} {

@@ -257,35 +257,20 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	writeRaw(w, f.status, f.body)
 }
 
-var reservedSendFields = []string{
-	"creation_id",
-	"incarnation",
-	"caller",
-	"submission",
-	"share_authority",
-	"skill_owner",
-	"owner_subject",
-	"owner_approval_handled",
-	"launcher_note",
-	"todo_creation_id",
-	"share_mode",
-	"share_delegation",
-	"relay_from", // who wrote a relayed message, which only a manager names (node/claudepeer.go peerVoice, #25790)
-	"relay_from_machine", "relay_from_runtime", "clear_content_taint", "content_taint",
-	"relay_from_session", // the conversation a held message's card tells when the owner declines it (#25941)
-}
+// syncSendParamsTimeout bounds synchronous assistant.send_params preparation on the user-message hot path.
+const syncSendParamsTimeout = 1500 * time.Millisecond
 
 // stripReservedSendFields removes internal hub/manager/share metadata fields case-insensitively so
 // neither HTTP callers nor direct internal callers can spoof them into downstream Go struct unmarshals.
-func stripReservedSendFields(p map[string]any) {
-	for k := range p {
-		for _, reserved := range reservedSendFields {
-			if strings.EqualFold(k, reserved) {
-				delete(p, k)
-				break
-			}
-		}
+func stripReservedSendFields(p map[string]any) { clientop.StripReservedSendFields(p) }
+
+func (h *Hub) canBypassTimedOutSendParams(r *http.Request, s proto.Session, strict, terminal, indirect, fresh, hasTodo bool, p map[string]any) bool {
+	if h.isMember() || strict || terminal || indirect || fresh || hasTodo || answerOnly(r) ||
+		isMeetingRoomCwd(s.Cwd) || s.Origin != "" || s.SourceKind != "" {
+		return false
 	}
+	caller := principalOf(r.Context())
+	return caller.Role == roleFull && caller.Extension == "" && caller.PairHash == "" && clientop.CanBypassTimedOutSendParams(p)
 }
 
 func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine, p map[string]any) {
@@ -323,6 +308,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	if !terminal && !indirect && (isText && strings.TrimSpace(text) != "" || p["images"] != nil) {
 		r = h.captureHumanSubmission(r, text)
 	}
+	canBypassInput := clientop.CanBypassTimedOutSendParams(p)
 	stripReservedSendFields(p)
 	var start freshStart
 	fresh := false
@@ -401,6 +387,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	}
 	picked := "" // a model picked in the chat's chip that the message runs on (#1644)
 	assistantConv := false
+	sendParamsDegraded := false
 	var asSent map[string]any // the app's message as it came, kept when it cannot go in (keepUndelivered)
 	note := ""                // the main chat runs on another launcher than configured (#4659): told in a delivered send's answer
 	shareTurnDelivered := false
@@ -421,7 +408,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 				caller.OwnerSubject != "" && caller.CredentialID != "" && caller.BindingRevision >= 1 && caller.AdmissionID != "" {
 				if delStore := h.shareDelegationStore(); delStore != nil {
 					shareTurnTok := rand.Text() + rand.Text()
-					if putErr := delStore.PutShareDelegationTurn(sendCtx, shareTurnTok, db.ShareDelegationTurn{
+					if putErr := delStore.PutShareDelegationTurn(db.Send(sendCtx), shareTurnTok, db.ShareDelegationTurn{
 						ManagerID:           h.sessionOwner(m.cfg.ID, sid),
 						ConversationMachine: m.cfg.ID,
 						ConversationSession: sid,
@@ -437,7 +424,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 						tokToRevoke := shareTurnTok
 						defer func() {
 							if !shareTurnDelivered {
-								revCtx, revCancel := context.WithTimeout(context.Background(), 5*time.Second)
+								revCtx, revCancel := context.WithTimeout(db.Send(context.Background()), 5*time.Second)
 								defer revCancel()
 								_ = delStore.RevokeShareDelegationTurn(revCtx, tokToRevoke)
 							}
@@ -447,8 +434,11 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 				}
 			}
 		}
+		sendParamsCtx, cancelSendParams := context.WithTimeout(sendCtx, syncSendParamsTimeout)
 		var err error
-		if note, err = h.assistantSend(sendCtx, m, sid, p); err != nil {
+		note, err = h.assistantSend(sendParamsCtx, m, sid, p)
+		cancelSendParams()
+		if err != nil {
 			// Older owner messages to it are kept undelivered: this one is kept behind them, never sent first.
 			if id, _ := asSent["client_msg_id"].(string); !strict && id != "" && rpcCodeOf(err) == assistantwire.CodeUndeliveredAhead {
 				if status, body, ok := h.keepUndelivered(r.Context(), m, sid, asSent, assistantwire.CodeUndeliveredAhead, ""); ok {
@@ -457,8 +447,14 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 					return
 				}
 			}
-			writeSendAssistantErr(w, r, err)
-			return
+			if errors.Is(err, context.DeadlineExceeded) && sendParamsCtx.Err() == context.DeadlineExceeded && r.Context().Err() == nil &&
+				canBypassInput && h.canBypassTimedOutSendParams(r, s, strict, terminal, indirect, fresh, todoID != "", p) {
+				sendParamsDegraded = true
+				h.logf("send to %s/%s: assistant.send_params timed out after %s; proceeding without manager params", m.cfg.ID, sid, syncSendParamsTimeout)
+			} else {
+				writeSendAssistantErr(w, r, err)
+				return
+			}
 		}
 		if target, _ := p["owner_approval_handled"].(string); target != "" {
 			// The manager verified and resolved this exact owner-action reply. It is
@@ -494,7 +490,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), clientop.SendWait(p, row))
 	defer cancel()
-	if assistantConv {
+	if assistantConv && !sendParamsDegraded {
 		ctx = context.WithValue(ctx, contentTaintAttestedKey{}, true)
 	}
 	id, _ := p["client_msg_id"].(string)
@@ -581,7 +577,7 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 	state := ""
 	if h.store != nil {
 		var err error
-		if state, err = h.store.ClaimSend(ctx, id, m.cfg.ID, sid); err != nil {
+		if state, err = h.store.ClaimSend(db.Send(ctx), id, m.cfg.ID, sid); err != nil {
 			h.logf("send %s: %v", id, err)
 			if external && !strict {
 				f.status, f.body = callErrBytes(l, &rpc.Error{Code: "codex_send_guard", Message: i18n.T(l, "hub-send.guard_no_record"), Data: json.RawMessage(`{"delivered":"none"}`)})
@@ -639,11 +635,11 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			// A busy or compacting refusal goes back to the app as an error: say why it was not kept (#25317).
 			h.logf("send to %s/%s: %s refusal not kept (strict=%v assistant=%v message=%v)", m.cfg.ID, sid, keepCode, strict, assistantConv, asSent != nil)
 		}
-		if f.status == http.StatusOK && outcome == sendDelivered {
+		if f.status == http.StatusOK && outcome == sendDelivered && !sendParamsDegraded {
 			shareTurnDelivered = true
 		}
 		if h.store != nil {
-			commit := context.WithoutCancel(ctx)
+			commit := db.Send(context.WithoutCancel(ctx))
 			recorded, err := h.settleProjectReviewOwner(commit, r, m.cfg.ID, sid, id, outcome, indirect)
 			if recorded && err != nil {
 				// The receipt outranks the review notice: left in "sending", a retry of this id would be answered
@@ -1030,19 +1026,7 @@ func writeSendAssistantErr(w http.ResponseWriter, r *http.Request, err error) {
 	writeAssistantErr(w, r, err)
 }
 
-func rpcCodeOf(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
-}
+func rpcCodeOf(err error) string { return clientop.RPCCodeOf(err) }
 
 // errorCodeOf is an error answer's code ("" for none).
-func errorCodeOf(body []byte) string {
-	var e struct {
-		Code string `json:"code"`
-	}
-	_ = json.Unmarshal(body, &e)
-	return e.Code
-}
+func errorCodeOf(body []byte) string { return clientop.ErrorCodeOf(body) }
