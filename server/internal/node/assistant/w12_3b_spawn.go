@@ -38,7 +38,7 @@ type W123BCodexCommandDeps interface {
 
 // CodexAssistantCommand is the command that runs the Codex assistant's
 // app-server with launcher in shell.
-func CodexAssistantCommand(d W123BCodexCommandDeps, shell, launcher string, args []string) *exec.Cmd {
+func CodexAssistantCommand(d W123BCodexCommandDeps, shell, launcher string, args []string, resume bool) *exec.Cmd {
 	env := identity.Environment(d.BaseEnv(), "PERSONA_ASSISTANT=1")
 	if runtime.GOOS == "windows" {
 		command := d.LauncherForScript(launcher) + " app-server"
@@ -46,7 +46,11 @@ func CodexAssistantCommand(d W123BCodexCommandDeps, shell, launcher string, args
 		if provider, ok := d.ManagedLauncher(launcher); ok && provider.AgentType() == "codex" {
 			catalog := d.CodexCatalog(provider)
 			managed := d.ManagedEnv(provider)
-			prefix := d.LaunchArgv("codex", nil, provider.Args, d.LauncherDefaultEffort(provider), provider.Model, managed, catalog)
+			model := provider.Model
+			if model == "" && !resume && NeedsManagedCodexCatalogModel(provider, managed) {
+				model = PickManagedCodexCatalogModel(provider.Models)
+			}
+			prefix := d.LaunchArgv("codex", nil, provider.Args, d.LauncherDefaultEffort(provider), model, managed, catalog)
 			args = append(append(prefix[1:], args...), "app-server")
 			env = identity.Environment(d.ClearEnv(env, d.EnvClearFor(provider)), managed...)
 			command, routeCodex = "& 'codex'", true
@@ -61,7 +65,11 @@ func CodexAssistantCommand(d W123BCodexCommandDeps, shell, launcher string, args
 	if provider, ok := d.ManagedLauncher(launcher); ok && provider.AgentType() == "codex" {
 		catalog := d.CodexCatalog(provider)
 		managed := d.ManagedEnv(provider)
-		prefix := d.LaunchArgv("codex", nil, provider.Args, d.LauncherDefaultEffort(provider), provider.Model, managed, catalog)
+		model := provider.Model
+		if model == "" && !resume && NeedsManagedCodexCatalogModel(provider, managed) {
+			model = PickManagedCodexCatalogModel(provider.Models)
+		}
+		prefix := d.LaunchArgv("codex", nil, provider.Args, d.LauncherDefaultEffort(provider), model, managed, catalog)
 		// Keep the assistant's process and provider flags before app-server. Running
 		// personad launch here bypasses the shell's codex wrapper and starts a TUI.
 		args = append(append(prefix[1:], args...), "app-server")

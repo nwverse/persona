@@ -149,7 +149,7 @@ func TestTaskListCardsAreForWaitingTasksAlone(t *testing.T) {
 	}
 	var row struct {
 		w.TaskSummary
-		Origin       string
+		Origin       string `json:"origin"` // TaskSummary has its own origin since #41489; this one is the card's
 		Notes        *string
 		NotesPreview string `json:"notes_preview"`
 		Supervision  struct {

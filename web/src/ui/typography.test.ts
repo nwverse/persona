@@ -1,10 +1,24 @@
 // @vitest-environment jsdom
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { parse } from "postcss";
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { FONT_FALLBACKS } from "./font-preference";
 
-const css = parse(readFileSync("src/styles.css", "utf8"));
+const initial = readFileSync("src/styles.css", "utf8");
+const deferred = readFileSync("src/ui/font-assets/faces.css", "utf8");
+const css = parse(initial);
 const mono = [".font-mono", "code", "pre", "kbd", "samp", ".state-tally > span"];
+const latin = "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD";
+
+function faces(source: string) {
+  const result: Record<string, string>[] = [];
+  parse(source).walkAtRules("font-face", (rule) => {
+    const face: Record<string, string> = {};
+    rule.walkDecls(({ prop, value }) => { face[prop] = value; });
+    result.push(face);
+  });
+  return result;
+}
 
 function properties(selector: string) {
   const values: Record<string, string> = {};
@@ -91,4 +105,55 @@ it("keeps the more specific first-child reset and later compact overrides", () =
 it("sizes only inline code optically", () => {
   expect(properties(".prose-j code")["font-size"]).toBe(".88em");
   expect(properties(".prose-j pre code")["font-size"]).toBe("inherit");
+});
+
+describe("font loading", () => {
+  it("matches local Latin metrics to the shipped fonts at first paint", () => {
+    const local = faces(initial);
+    expect(local).toHaveLength(7);
+    expect(local.map((f) => f["font-family"])).toEqual(expect.arrayContaining(['"Inter Fallback"', '"Inter Fallback DejaVu"', '"JetBrains Mono Fallback"']));
+    for (const face of local) {
+      const isMono = face["font-family"] === '"JetBrains Mono Fallback"';
+      const isBold = face["font-weight"] === "600 900";
+      const dejavu = face["font-family"] === '"Inter Fallback DejaVu"';
+      expect(face.src).toMatch(/^local\("[^"]+"\)(, local\("[^"]+"\))*$/);
+      expect(face["unicode-range"]).toBe(latin);
+      expect(face["font-weight"]).toBe(isMono ? "100 800" : face["font-style"] === "italic" ? "100 900" : isBold ? "600 900" : "100 500");
+      expect(face["line-gap-override"]).toBe("0%");
+      const expectedAdjust = isMono ? "99.7%" : dejavu ? (isBold ? "89%" : "94%") : (isBold ? "101%" : "107%");
+      expect(face["size-adjust"]).toBe(expectedAdjust);
+      const scale = parseFloat(face["size-adjust"]) / 100;
+      expect(parseFloat(face["ascent-override"]) * scale).toBeCloseTo(isMono ? 102 : 96.88, 1);
+      expect(parseFloat(face["descent-override"]) * scale).toBeCloseTo(isMono ? 30 : 24.12, 1);
+    }
+  });
+
+  it("keeps the default and inline code stacks stable through deferred registration", () => {
+    for (const kind of ["sans", "mono"] as const) {
+      expect(initial).toContain(`--font-${kind}: ${FONT_FALLBACKS[kind]};`);
+    }
+    const inline = deferred.match(/--font-inline-code: ([^;]+);/)![1];
+    expect(inline).toMatch(/^"JetBrains Mono", "JetBrains Mono Fallback", /);
+    expect(initial).toContain(`var(--font-inline-code, ${inline})`);
+  });
+
+  it("keeps the native language name utility independent of the webfont stack", () => {
+    expect(initial).toMatch(/\.font-system\s*\{\s*font-family:\s*system-ui, sans-serif;\s*\}/);
+  });
+
+  it("defers the Latin variable faces including real Inter italic", () => {
+    const shipped = faces(deferred);
+    expect(shipped).toHaveLength(3);
+    for (const style of ["normal", "italic"]) {
+      expect(shipped).toContainEqual(expect.objectContaining({
+        "font-family": "Inter", "font-style": style, "font-weight": "100 900",
+        src: `url("./inter-latin-wght-${style}.woff2") format("woff2")`,
+      }));
+      expect(existsSync(`src/ui/font-assets/inter-latin-wght-${style}.woff2`)).toBe(true);
+    }
+    for (const face of shipped) {
+      expect(face["font-display"]).toBe("swap");
+      expect(face["unicode-range"]).toBe(latin);
+    }
+  });
 });

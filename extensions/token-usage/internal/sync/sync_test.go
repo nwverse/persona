@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/budget"
 	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/hub"
 	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/usage"
 )
 
 // served records what the fake hub was asked and the notifications it got.
@@ -161,8 +162,8 @@ func TestPullAppliesUpstreamZeroCorrection(t *testing.T) {
 		return total, requests
 	}
 
-	backfilled := map[string]bool{"m-a": true}
-	pull(context.Background(), client, st, bf, time.UTC, backfilled)
+	lastSuccess := map[string]time.Time{"m-a": time.Now().UTC()}
+	pull(context.Background(), client, st, bf, time.UTC, lastSuccess)
 	if total, requests := readTotals(); total != 100 || requests != 3 {
 		t.Fatalf("first pull stored total %d and requests %d, want 100 and 3", total, requests)
 	}
@@ -170,7 +171,7 @@ func TestPullAppliesUpstreamZeroCorrection(t *testing.T) {
 	mu.Lock()
 	point = hub.Point{T: minute}
 	mu.Unlock()
-	pull(context.Background(), client, st, bf, time.UTC, backfilled)
+	pull(context.Background(), client, st, bf, time.UTC, lastSuccess)
 	if total, requests := readTotals(); total != 0 || requests != 0 {
 		t.Fatalf("zero correction left total %d and requests %d, want zero", total, requests)
 	}
@@ -221,18 +222,18 @@ func TestBackfillZerosDeleteOnlyWhenTheHubStoresTheWeek(t *testing.T) {
 		return n
 	}
 
-	pull(context.Background(), client, st, bf, time.UTC, map[string]bool{"m-a": true})
+	pull(context.Background(), client, st, bf, time.UTC, map[string]time.Time{"m-a": time.Now().UTC()})
 	mu.Lock()
 	point = hub.Point{T: minute}
 	mu.Unlock()
-	pull(context.Background(), client, st, bf, time.UTC, map[string]bool{})
+	pull(context.Background(), client, st, bf, time.UTC, map[string]time.Time{})
 	if n := total(); n != 100 {
 		t.Fatalf("a 7d zero from a hub that keeps only memory left total %d, want 100 kept", n)
 	}
 	mu.Lock()
 	stored = true
 	mu.Unlock()
-	pull(context.Background(), client, st, bf, time.UTC, map[string]bool{})
+	pull(context.Background(), client, st, bf, time.UTC, map[string]time.Time{})
 	if n := total(); n != 0 {
 		t.Fatalf("a 7d zero from a hub that stores the week left total %d, want 0", n)
 	}
@@ -291,6 +292,23 @@ func TestLoopRetriesInitialBackfillAfterRosterOutage(t *testing.T) {
 	}
 }
 
+func TestPullRangeKeepsOverlapWithTheOldestCompleteStep(t *testing.T) {
+	now := time.Date(2026, time.January, 2, 3, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		gap  time.Duration
+		want string
+	}{
+		{-time.Minute, "7d"},
+		{23*time.Hour + 49*time.Minute, "24h"},
+		{23*time.Hour + 50*time.Minute, "7d"},
+		{24 * time.Hour, "7d"},
+	} {
+		if got := pullRange(now.Add(-tc.gap), now); got != tc.want {
+			t.Errorf("gap %v: range %q, want %q", tc.gap, got, tc.want)
+		}
+	}
+}
+
 func TestPullBackfillsPerMachineIndependently(t *testing.T) {
 	minute := time.Date(2026, time.January, 2, 3, 4, 0, 0, time.UTC).Unix()
 	var mu sync.Mutex
@@ -322,7 +340,7 @@ func TestPullBackfillsPerMachineIndependently(t *testing.T) {
 				http.Error(w, "temporary usage outage", http.StatusServiceUnavailable)
 				return
 			}
-			if id == "m-b" && cur == 2 && model != "" {
+			if id == "m-b" && (cur == 2 || cur == 5) && model != "" {
 				http.Error(w, "partial usage outage", http.StatusServiceUnavailable)
 				return
 			}
@@ -333,7 +351,11 @@ func TestPullBackfillsPerMachineIndependently(t *testing.T) {
 				return
 			}
 			tokens := map[string]int64{"m-a": 100, "m-b": 200, "m-c": 300}[id]
-			write(w, map[string]any{"usage": hub.Series{Step: 60, Points: []hub.Point{{T: minute, In: tokens, Req: 1}}}})
+			points := []hub.Point{{T: minute, In: tokens, Req: 1}}
+			if id == "m-b" && cur >= 5 && rng == "7d" {
+				points = append(points, hub.Point{T: minute - 36*3600, In: 6000, Req: 1})
+			}
+			write(w, map[string]any{"usage": hub.Series{Step: 60, Points: points}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -343,14 +365,14 @@ func TestPullBackfillsPerMachineIndependently(t *testing.T) {
 	st := store.Open("")
 	bf := budget.Open("")
 	client := hub.New(srv.URL, "tok", nil)
-	backfilled := map[string]bool{}
+	lastSuccess := map[string]time.Time{}
 
 	runRound := func(n int) []string {
 		mu.Lock()
 		round = n
 		requests = nil
 		mu.Unlock()
-		pull(context.Background(), client, st, bf, time.UTC, backfilled)
+		pull(context.Background(), client, st, bf, time.UTC, lastSuccess)
 		mu.Lock()
 		defer mu.Unlock()
 		return slices.Clone(requests)
@@ -387,6 +409,26 @@ func TestPullBackfillsPerMachineIndependently(t *testing.T) {
 	if totals["m-a"] != 100 || totals["m-b"] != 200 || totals["m-c"] != 300 {
 		t.Fatalf("stored totals %v, want m-a=100 m-b=200 m-c=300", totals)
 	}
+
+	// Only m-b has been out of sync for two days. Its first recovery read fails.
+	lastSuccess["m-b"] = time.Now().UTC().Add(-48 * time.Hour)
+	for _, round := range []int{5, 6} {
+		if got, want := runRound(round), []string{"m-a:24h", "m-b:7d", "m-c:24h"}; !slices.Equal(got, want) {
+			t.Fatalf("round %d requests %v, want %v", round, got, want)
+		}
+	}
+	if got, want := runRound(7), []string{"m-a:24h", "m-b:24h", "m-c:24h"}; !slices.Equal(got, want) {
+		t.Fatalf("round 7 requests %v, want %v", got, want)
+	}
+	if err := st.View(func(state *store.State) error {
+		week := usage.Summarize(state, time.Unix(minute, 0), 7, time.UTC, usage.Filter{Machine: "m-b"})
+		if got := week.Total.Total(); got != 6200 {
+			t.Errorf("recovered weekly usage %d, want 6200", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestPullRetriesBackfillAfterEmptyRoster(t *testing.T) {
@@ -419,14 +461,14 @@ func TestPullRetriesBackfillAfterEmptyRoster(t *testing.T) {
 	st := store.Open("")
 	bf := budget.Open("")
 	client := hub.New(srv.URL, "tok", nil)
-	backfilled := map[string]bool{}
+	lastSuccess := map[string]time.Time{}
 
-	pull(context.Background(), client, st, bf, time.UTC, backfilled)
+	pull(context.Background(), client, st, bf, time.UTC, lastSuccess)
 	mu.Lock()
 	showMachine = true
 	mu.Unlock()
-	pull(context.Background(), client, st, bf, time.UTC, backfilled)
-	pull(context.Background(), client, st, bf, time.UTC, backfilled)
+	pull(context.Background(), client, st, bf, time.UTC, lastSuccess)
+	pull(context.Background(), client, st, bf, time.UTC, lastSuccess)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -470,17 +512,17 @@ func TestPullRetriesBackfillWhenMergeFails(t *testing.T) {
 	st := store.Open(dir)
 	bf := budget.Open(dir)
 	client := hub.New(srv.URL, "tok", nil)
-	backfilled := map[string]bool{}
+	lastSuccess := map[string]time.Time{}
 
 	// Round 1: pull succeeds with 7d, but Merge refuses the corrupt file, so backfill is not marked complete.
-	pull(context.Background(), client, st, bf, time.UTC, backfilled)
+	pull(context.Background(), client, st, bf, time.UTC, lastSuccess)
 	if err := os.Remove(usageFile); err != nil {
 		t.Fatal(err)
 	}
 	// Round 2: retries 7d and persists.
-	pull(context.Background(), client, st, bf, time.UTC, backfilled)
+	pull(context.Background(), client, st, bf, time.UTC, lastSuccess)
 	// Round 3: advances to 24h.
-	pull(context.Background(), client, st, bf, time.UTC, backfilled)
+	pull(context.Background(), client, st, bf, time.UTC, lastSuccess)
 
 	mu.Lock()
 	gotRanges := slices.Clone(ranges)
@@ -539,13 +581,13 @@ func TestARoundReportsHowItEnded(t *testing.T) {
 	if r := client.LastPull(); !r.At.IsZero() || r.Err != nil || len(r.Failed) > 0 {
 		t.Fatalf("before any round: %+v", r)
 	}
-	pull(context.Background(), client, st, bf, time.UTC, map[string]bool{})
+	pull(context.Background(), client, st, bf, time.UTC, map[string]time.Time{})
 	r := client.LastPull()
 	if r.At.IsZero() || r.Err == nil || !strings.Contains(r.Err.Error(), "自动再试") {
 		t.Fatalf("after a failed round: %+v", r)
 	}
 	fail.Store(false)
-	pull(context.Background(), client, st, bf, time.UTC, map[string]bool{})
+	pull(context.Background(), client, st, bf, time.UTC, map[string]time.Time{})
 	if r := client.LastPull(); r.Err != nil || len(r.Failed) > 0 {
 		t.Fatalf("after a good round: %+v", r)
 	}
@@ -570,8 +612,8 @@ func TestOneComputerFailingIsReportedByName(t *testing.T) {
 			}))
 			defer srv.Close()
 			client := hub.New(srv.URL, "tok", nil)
-			backfilled := map[string]bool{}
-			pull(context.Background(), client, store.Open(""), budget.Open(""), time.UTC, backfilled)
+			lastSuccess := map[string]time.Time{}
+			pull(context.Background(), client, store.Open(""), budget.Open(""), time.UTC, lastSuccess)
 			r := client.LastPull()
 			if r.Err != nil || r.Total != 3 || len(r.Failed) != 1 || r.Failed[0].Name != "旧笔记本" {
 				t.Fatalf("report %+v", r)
@@ -579,8 +621,8 @@ func TestOneComputerFailingIsReportedByName(t *testing.T) {
 			if hub.NotFound(r.Failed[0].Err) != (status == http.StatusNotFound) {
 				t.Fatalf("not found %v for %d", hub.NotFound(r.Failed[0].Err), status)
 			}
-			if !backfilled["m-a"] || !backfilled["m-c"] || backfilled["m-b"] {
-				t.Fatalf("the other computers were not read: %v", backfilled)
+			if lastSuccess["m-a"].IsZero() || lastSuccess["m-c"].IsZero() || !lastSuccess["m-b"].IsZero() {
+				t.Fatalf("the other computers were not read: %v", lastSuccess)
 			}
 		})
 	}

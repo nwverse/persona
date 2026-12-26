@@ -238,6 +238,14 @@ export interface TaskSummary {
    * managers: a client then shows the phase alone.
    */
   needs?: CoreTaskNeeds;
+  /**
+   * Server-owned decision freshness group for an open owner decision: current or recheck
+   * (assistantwire.DecisionFreshness). Absent on closed or non-decision rows and from older managers; clients fall
+   * back to their local rule.
+   */
+  freshness?: string;
+  /** Stable reason code behind freshness (needs_recheck_age, source_expired, lifecycle_state, aged). */
+  freshness_reason?: string;
   /** The collaboration-role pipeline projection while that Labs switch is on; absent while it is off. */
   role_pipeline?: RolePipelineSummary;
   /** When the task was created. Absent when the stored row does not carry a creation time. */

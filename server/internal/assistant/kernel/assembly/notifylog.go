@@ -32,24 +32,16 @@ func NewNotifyLog(base platform.Base, routes platform.Routes, p NotifyLogPorts) 
 }
 
 func requireNotifyLogPorts(base platform.Base, routes platform.Routes, p NotifyLogPorts) {
-	checks := []struct {
-		name string
-		ok   bool
-	}{
-		{"Base", base != nil},
-		{"Routes", routes != nil},
-		{"NotificationsChanged", p.NotificationsChanged != nil},
-		{"DeliveryFollowUp", p.DeliveryFollowUp != nil},
-		{"DeliveryFollowUpSoon", p.DeliveryFollowUpSoon != nil},
-		{"SessionTodo", p.SessionTodo != nil},
-		{"MainConversation", p.MainConversation != nil},
-		{"LockedSchedule", p.LockedSchedule != nil},
-	}
-	for _, check := range checks {
-		if !check.ok {
-			panic("assembly.NewNotifyLog: missing required port " + check.name)
-		}
-	}
+	requirePorts("NewNotifyLog",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"NotificationsChanged", p.NotificationsChanged != nil},
+		portCheck{"DeliveryFollowUp", p.DeliveryFollowUp != nil},
+		portCheck{"DeliveryFollowUpSoon", p.DeliveryFollowUpSoon != nil},
+		portCheck{"SessionTodo", p.SessionTodo != nil},
+		portCheck{"MainConversation", p.MainConversation != nil},
+		portCheck{"LockedSchedule", p.LockedSchedule != nil},
+	)
 }
 
 type notifyLogHost struct {

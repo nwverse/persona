@@ -38,3 +38,26 @@ func DecisionFreshness(state OverviewLifecycleState, expiresAt, waitingSince tim
 	}
 	return TodoFreshnessCurrent, ""
 }
+
+// DecisionFreshnessNextChange is the earliest future moment at which DecisionFreshness's group or
+// reason can change for the same row, or the zero time when nothing time-based changes it. Cached
+// list replies and revisions use it so an aging decision flips from current to recheck on time.
+func DecisionFreshnessNextChange(state OverviewLifecycleState, expiresAt, waitingSince time.Time, now time.Time, waiting bool) time.Time {
+	if !waiting || state == OverviewLifecycleExpired || state == OverviewLifecycleRecipientInvalid {
+		return time.Time{}
+	}
+	var next time.Time
+	add := func(at time.Time) {
+		if at.After(now) && (next.IsZero() || at.Before(next)) {
+			next = at
+		}
+	}
+	add(expiresAt)
+	if !waitingSince.IsZero() {
+		if state == OverviewLifecycleNeedsRecheck {
+			add(waitingSince.Add(DecisionNeedsRecheckAfter))
+		}
+		add(waitingSince.Add(OverviewRecheckAfter))
+	}
+	return next
+}

@@ -79,7 +79,7 @@ nonisolated struct ChatSendFeedback: Equatable, Sendable {
     /// Sequence order avoids comparing the phone's clock with the hub's clock.
     func answered(by item: Item) -> Bool {
         guard let echoedSequence else { return false }
-        return item.seq > echoedSequence && item.role == "assistant" && (item.kind == .text || item.kind == .visualization)
+        return item.seq > echoedSequence && item.isAnswer
     }
 
     func visible(now: Date) -> Phase? {

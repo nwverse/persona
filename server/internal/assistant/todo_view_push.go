@@ -168,6 +168,7 @@ func (s *Service) todoViewsSeen(gen, writes uint64, p todoProjection, ids map[st
 			pipeline = task.summary.RolePipeline
 			if task.listed || task.own {
 				row.task = taskview.Fingerprint(task.summary)
+				task.fingerprint = row.task
 				row.taskNextChangeAt = task.nextChangeAt
 			}
 		}
