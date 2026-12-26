@@ -340,7 +340,7 @@ func TestReadResolvedDormantUnboundChoicesUnknownAndOrderStability(t *testing.T)
 	}
 }
 
-func TestReadResolvedLaterScopedAdoptionAndOverrideChronologyDoNotReorder(t *testing.T) {
+func TestReadResolvedLaterScopedAdoptionMatchesEffectiveAndOverrideChronologyPreservesOrder(t *testing.T) {
 	owner := assistantwire.UIPlacementOwnerRef{Kind: assistantwire.UIPlacementOwnerKindHubPublic, HubScope: "hub-1", ManagerID: "mgr-1"}
 	region := assistantwire.UIPlacementRegionID("core/conversation.header")
 	a := assistantwire.UIPlacementID("core/conversation.a")
@@ -372,8 +372,11 @@ func TestReadResolvedLaterScopedAdoptionAndOverrideChronologyDoNotReorder(t *tes
 		}},
 	}
 
-	// Global baseline adopted A and C; web:regular later adopted B without reordering.
-	// Overrides edited C before A (chronology only) and included an unknown future visibility on A.
+	// Global baseline adopted A and C; web:regular baseline later adopted B without an explicit order.
+	// Cross-layer first-seen accumulation yields [A, C, B], matching effective and all four clients'
+	// offline merge (Web orderPlacementGroup, Android/Harmony/Apple mergeReleasedWithEffective).
+	// Overrides edited C before A (chronology only, no order) and included an unknown future visibility
+	// on A: override chronology must not reorder A and C, and unknown visibility falls back to adopted.
 	rec := storedRecord(t, assistantwire.UIPlacementLayout{
 		Owner:    owner,
 		Revision: "r1",
@@ -410,8 +413,8 @@ func TestReadResolvedLaterScopedAdoptionAndOverrideChronologyDoNotReorder(t *tes
 	}
 	want := []assistantwire.UIPlacementResolvedEntry{
 		{ID: a, Visibility: assistantwire.UIPlacementVisibilityPinned, Source: assistantwire.UIPlacementResolvedSourceAdopted},
-		{ID: b, Visibility: assistantwire.UIPlacementVisibilityMore, Source: assistantwire.UIPlacementResolvedSourceAdopted},
 		{ID: c, Visibility: assistantwire.UIPlacementVisibilityHidden, Source: assistantwire.UIPlacementResolvedSourceOverride},
+		{ID: b, Visibility: assistantwire.UIPlacementVisibilityMore, Source: assistantwire.UIPlacementResolvedSourceAdopted},
 	}
 	if !slices.Equal(state.Resolved[0].Entries, want) {
 		t.Fatalf("entries =\n%+v\nwant\n%+v", state.Resolved[0].Entries, want)
