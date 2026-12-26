@@ -315,6 +315,28 @@ func f() {
 		_ = t
 	}
 }`},
+		{"cross-case stop does not cover another case timer", `package p
+import (
+	"context"
+	"time"
+)
+func f(ctx context.Context, notify chan struct{}) {
+	var timer *time.Timer
+	for {
+		select {
+		case <-ctx.Done():
+			if timer != nil {
+				timer.Stop()
+			}
+			return
+		case <-notify:
+			if timer == nil {
+				timer = time.NewTimer(time.Second)
+				_ = timer.C
+			}
+		}
+	}
+}`},
 	}
 	for _, tc := range leakCases {
 		t.Run("leak/"+tc.name, func(t *testing.T) {
@@ -358,28 +380,6 @@ import "time"
 func f() {
 	t := time.NewTicker(time.Second)
 	defer func() { t.Stop() }()
-}`},
-		{"stop before branch assignment", `package p
-import (
-	"context"
-	"time"
-)
-func f(ctx context.Context, notify chan struct{}) {
-	var timer *time.Timer
-	for {
-		select {
-		case <-ctx.Done():
-			if timer != nil {
-				timer.Stop()
-			}
-			return
-		case <-notify:
-			if timer == nil {
-				timer = time.NewTimer(time.Second)
-				_ = timer.C
-			}
-		}
-	}
 }`},
 		{"stop helper closure defined before assignment", `package p
 import "time"
@@ -447,13 +447,6 @@ func f() {
 		defer u.Stop()
 	}
 }`},
-		{"reassignment followed by stop", `package p
-import "time"
-func f() {
-	t := time.NewTicker(time.Second)
-	t = time.NewTicker(time.Second)
-	defer t.Stop()
-}`},
 	}
 	for _, tc := range safeCases {
 		t.Run("safe/"+tc.name, func(t *testing.T) {
@@ -462,6 +455,572 @@ func f() {
 				t.Fatalf("expected no findings, got %v", findings)
 			}
 		})
+	}
+}
+
+// TestTimerGuardVarInitializerTraversal ensures var/const initializers are
+// walked at the current loop depth: time.After and time.Tick inside a loop are
+// detected even when bound to a local var, and constructors in nested calls are
+// observed too.
+func TestTimerGuardVarInitializerTraversal(t *testing.T) {
+	inLoop := `package p
+import "time"
+func f() {
+	for {
+		var ch = time.After(time.Second)
+		<-ch
+		var tk = time.Tick(time.Second)
+		_ = tk
+		var wrapped = wrap(time.After(time.Second))
+		_ = wrapped
+	}
+}
+func wrap(v <-chan time.Time) <-chan time.Time { return v }
+`
+	findings := timerGuardScan(t, inLoop)
+	if got := timerGuardCountKind(findings, TimerGuardKindTimerAfterInLoop); got != 2 {
+		t.Fatalf("wanted 2 loop After findings from var initializers, got %d: %v", got, findings)
+	}
+	if got := timerGuardCountKind(findings, TimerGuardKindTimerTick); got != 1 {
+		t.Fatalf("wanted 1 Tick finding from var initializer, got %d: %v", got, findings)
+	}
+
+	outsideLoop := `package p
+import "time"
+func f() {
+	var ch = time.After(time.Second)
+	<-ch
+}
+`
+	if findings := timerGuardScan(t, outsideLoop); timerGuardCountKind(findings, TimerGuardKindTimerAfterInLoop) != 0 {
+		t.Fatalf("time.After in a var initializer outside a loop must not be flagged: %v", findings)
+	}
+
+	// A timer constructor in a var initializer is still bound and tracked.
+	stopped := `package p
+import "time"
+func f() {
+	var t = time.NewTicker(time.Second)
+	t.Stop()
+}
+`
+	if findings := timerGuardScan(t, stopped); len(findings) != 0 {
+		t.Fatalf("var-bound ticker stopped explicitly must be clean: %v", findings)
+	}
+	leaked := `package p
+import "time"
+func f() {
+	var t = time.NewTimer(time.Second)
+	_ = t
+}
+`
+	if findings := timerGuardScan(t, leaked); timerGuardCountKind(findings, TimerGuardKindTimerUnstopped) != 1 {
+		t.Fatalf("wanted 1 unstopped var-bound timer, got %v", findings)
+	}
+}
+
+// TestTimerGuardCompositeLiteralOwnership verifies timers nested in struct,
+// slice and map composite literals are associated with the host variable so
+// returning the host transfers ownership, while a local host that never leaves
+// the function and is never stopped still leaks.
+func TestTimerGuardCompositeLiteralOwnership(t *testing.T) {
+	returnStruct := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	h := &H{timer: time.NewTimer(time.Second)}
+	return h
+}
+`
+	if findings := timerGuardScan(t, returnStruct); len(findings) != 0 {
+		t.Fatalf("returning the struct host must transfer the embedded timer: %v", findings)
+	}
+
+	returnSlice := `package p
+import "time"
+func f() []*time.Ticker {
+	t := time.NewTicker(time.Second)
+	host := []*time.Ticker{t}
+	return host
+}
+`
+	if findings := timerGuardScan(t, returnSlice); len(findings) != 0 {
+		t.Fatalf("returning the slice host must transfer the embedded ticker: %v", findings)
+	}
+
+	returnMap := `package p
+import "time"
+func f() map[string]*time.Timer {
+	host := map[string]*time.Timer{"k": time.NewTimer(time.Second)}
+	return host
+}
+`
+	if findings := timerGuardScan(t, returnMap); len(findings) != 0 {
+		t.Fatalf("returning the map host must transfer the embedded timer: %v", findings)
+	}
+
+	localLeak := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() {
+	h := &H{timer: time.NewTimer(time.Second)}
+	_ = h
+}
+`
+	findings := timerGuardScan(t, localLeak)
+	if got := timerGuardCountKind(findings, TimerGuardKindTimerUnstopped); got != 1 {
+		t.Fatalf("wanted 1 unstopped embedded timer in a local host, got %d: %v", got, findings)
+	}
+}
+
+// TestTimerGuardReassignmentReplacesBinding ensures a sequential reassignment
+// detaches the overwritten allocation: stopping the current value must not
+// whitewash the earlier timer, which leaks.
+func TestTimerGuardReassignmentReplacesBinding(t *testing.T) {
+	src := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	t = time.NewTimer(time.Second)
+	t.Stop()
+}
+`
+	findings := timerGuardScan(t, src)
+	if len(findings) != 1 {
+		t.Fatalf("wanted exactly 1 finding for the overwritten timer, got %v", findings)
+	}
+	if findings[0].Line != 4 {
+		t.Fatalf("the overwritten first timer at line 4 must be reported, got line %d", findings[0].Line)
+	}
+
+	// The deferred-stop form behaves the same.
+	deferred := `package p
+import "time"
+func f() {
+	t := time.NewTicker(time.Second)
+	t = time.NewTicker(time.Second)
+	defer t.Stop()
+}
+`
+	findings = timerGuardScan(t, deferred)
+	if len(findings) != 1 || findings[0].Line != 4 {
+		t.Fatalf("wanted the first ticker at line 4 reported, got %v", findings)
+	}
+
+	// An alias keeps the old allocation reachable and stoppable independently.
+	alias := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	u := t
+	t = time.NewTimer(time.Second)
+	u.Stop()
+}
+`
+	findings = timerGuardScan(t, alias)
+	if len(findings) != 1 {
+		t.Fatalf("only the orphaned second timer should be reported, got %v", findings)
+	}
+}
+
+// TestTimerGuardReassignmentClearsDirectStop ensures a direct Stop (plain or
+// deferred method call) applies only to the value present at that moment and
+// must not whitewash a timer assigned afterwards. A closure-captured Stop
+// (defer func(){ t.Stop() }()) still applies to the final value.
+func TestTimerGuardReassignmentClearsDirectStop(t *testing.T) {
+	direct := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	t.Stop()
+	t = time.NewTimer(time.Second)
+}
+`
+	findings := timerGuardScan(t, direct)
+	if len(findings) != 1 || findings[0].Line != 6 {
+		t.Fatalf("the timer assigned after direct Stop must be reported, got %v", findings)
+	}
+
+	deferredMethod := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	defer t.Stop()
+	t = time.NewTimer(time.Second)
+}
+`
+	findings = timerGuardScan(t, deferredMethod)
+	if len(findings) != 1 || findings[0].Line != 6 {
+		t.Fatalf("the timer assigned after deferred method Stop must be reported, got %v", findings)
+	}
+
+	// Closure-captured deferred Stop reads the variable at return time and
+	// therefore covers the reassigned value.
+	closure := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	defer func() { t.Stop() }()
+	t = time.NewTimer(time.Second)
+}
+`
+	if findings := timerGuardScan(t, closure); len(findings) != 0 {
+		t.Fatalf("closure-captured deferred Stop must cover the reassigned timer: %v", findings)
+	}
+}
+
+// TestTimerGuardBranchUnion keeps timers created in mutually exclusive
+// branches reachable through the shared variable. A Stop after the branch
+// stops the union; without one every branch timer leaks.
+func TestTimerGuardBranchUnion(t *testing.T) {
+	stopCases := map[string]string{
+		"if/else": `package p
+import "time"
+func f(cond bool) {
+	var t *time.Timer
+	if cond {
+		t = time.NewTimer(time.Second)
+	} else {
+		t = time.NewTimer(time.Second)
+	}
+	t.Stop()
+}
+`,
+		"switch": `package p
+import "time"
+func f(n int) {
+	var t *time.Timer
+	switch n {
+	case 1:
+		t = time.NewTimer(time.Second)
+	case 2:
+		t = time.NewTimer(time.Second)
+	}
+	t.Stop()
+}
+`,
+		"select": `package p
+import (
+	"context"
+	"time"
+)
+func f(ctx context.Context, ch chan struct{}) {
+	var t *time.Timer
+	select {
+	case <-ch:
+		t = time.NewTimer(time.Second)
+	default:
+		t = time.NewTimer(time.Second)
+	}
+	t.Stop()
+}
+`,
+	}
+	for name, src := range stopCases {
+		t.Run(name+" stopped after branches", func(t *testing.T) {
+			if findings := timerGuardScan(t, src); len(findings) != 0 {
+				t.Fatalf("post-branch Stop must cover both branch timers: %v", findings)
+			}
+		})
+	}
+
+	leakCases := map[string]string{
+		"if/else": `package p
+import "time"
+func f(cond bool) {
+	var t *time.Timer
+	if cond {
+		t = time.NewTimer(time.Second)
+	} else {
+		t = time.NewTimer(time.Second)
+	}
+	_ = t
+}
+`,
+		"switch": `package p
+import "time"
+func f(n int) {
+	var t *time.Timer
+	switch n {
+	case 1:
+		t = time.NewTimer(time.Second)
+	case 2:
+		t = time.NewTimer(time.Second)
+	}
+	_ = t
+}
+`,
+	}
+	for name, src := range leakCases {
+		t.Run(name+" no stop leaks both", func(t *testing.T) {
+			findings := timerGuardScan(t, src)
+			if got := timerGuardCountKind(findings, TimerGuardKindTimerUnstopped); got != 2 {
+				t.Fatalf("wanted both mutually-exclusive branch timers reported, got %d: %v", got, findings)
+			}
+		})
+	}
+}
+
+// TestTimerGuardMultiAssignSnapshot verifies all RHS values are snapshotted
+// before any LHS is updated, so a swap of two timers keeps both bindings
+// distinct and stopping each current value is recognized.
+func TestTimerGuardMultiAssignSnapshot(t *testing.T) {
+	swapBothStopped := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	u := time.NewTimer(time.Second)
+	t, u = u, t
+	t.Stop()
+	u.Stop()
+}
+`
+	if findings := timerGuardScan(t, swapBothStopped); len(findings) != 0 {
+		t.Fatalf("swapped timers both stopped must not be reported: %v", findings)
+	}
+
+	// Stopping only one side leaves the other swapped allocation unstopped.
+	swapOneStopped := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	u := time.NewTimer(time.Second)
+	t, u = u, t
+	t.Stop()
+}
+`
+	findings := timerGuardScan(t, swapOneStopped)
+	if len(findings) != 1 {
+		t.Fatalf("wanted exactly one unstopped timer after partial swap stop, got %v", findings)
+	}
+}
+
+// TestTimerGuardHostSlotOverwrite ensures overwriting a host field or element
+// detaches the timer previously owned by that slot; the old timer is reported
+// unless independently stopped/escaped, while surviving slots still transfer
+// with the host.
+func TestTimerGuardHostSlotOverwrite(t *testing.T) {
+	fieldNil := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	h := &H{timer: time.NewTimer(time.Second)}
+	h.timer = nil
+	return h
+}
+`
+	if findings := timerGuardScan(t, fieldNil); timerGuardCountKind(findings, TimerGuardKindTimerUnstopped) != 1 {
+		t.Fatalf("overwritten field timer must be reported after return h: %v", findings)
+	}
+
+	fieldReplace := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	h := &H{timer: time.NewTimer(time.Second)}
+	h.timer = time.NewTimer(time.Second)
+	return h
+}
+`
+	findings := timerGuardScan(t, fieldReplace)
+	if len(findings) != 1 || findings[0].Line != 5 {
+		t.Fatalf("only the old field timer (line 5) must be reported, got %v", findings)
+	}
+
+	siblingPreserved := `package p
+import "time"
+type H struct{ a, b *time.Timer }
+func f() *H {
+	t1 := time.NewTimer(time.Second)
+	t2 := time.NewTimer(time.Second)
+	h := &H{a: t1, b: t2}
+	h.a = nil
+	return h
+}
+`
+	findings = timerGuardScan(t, siblingPreserved)
+	if len(findings) != 1 {
+		t.Fatalf("only the overwritten slot timer t1 must be reported, got %v", findings)
+	}
+
+	sliceElement := `package p
+import "time"
+func f() []*time.Timer {
+	a := []*time.Timer{time.NewTimer(time.Second)}
+	a[0] = nil
+	return a
+}
+`
+	if findings := timerGuardScan(t, sliceElement); timerGuardCountKind(findings, TimerGuardKindTimerUnstopped) != 1 {
+		t.Fatalf("overwritten slice element timer must be reported: %v", findings)
+	}
+
+	mapElement := `package p
+import "time"
+func f() map[string]*time.Timer {
+	m := map[string]*time.Timer{"k": time.NewTimer(time.Second)}
+	m["k"] = nil
+	return m
+}
+`
+	if findings := timerGuardScan(t, mapElement); timerGuardCountKind(findings, TimerGuardKindTimerUnstopped) != 1 {
+		t.Fatalf("overwritten map element timer must be reported: %v", findings)
+	}
+}
+
+// TestTimerGuardBranchDoesNotWhitewashOtherBranch ensures a Stop on one
+// mutually exclusive branch (or a Stop before the branch) cannot mark a new
+// timer created on another branch as stopped.
+func TestTimerGuardBranchDoesNotWhitewashOtherBranch(t *testing.T) {
+	stopOneBranch := `package p
+import "time"
+func f(cond bool) {
+	var t *time.Timer
+	if cond {
+		t = time.NewTimer(time.Second)
+		t.Stop()
+	} else {
+		t = time.NewTimer(time.Second)
+	}
+	_ = t
+}
+`
+	findings := timerGuardScan(t, stopOneBranch)
+	if len(findings) != 1 {
+		t.Fatalf("the else-branch timer must remain unstopped, got %v", findings)
+	}
+	if findings[0].Line != 9 {
+		t.Fatalf("expected the else-branch allocation at line 9, got %d", findings[0].Line)
+	}
+
+	beforeStop := `package p
+import "time"
+func f(cond bool) {
+	t := time.NewTimer(time.Second)
+	t.Stop()
+	if cond {
+		t = time.NewTimer(time.Second)
+	} else {
+		t = time.NewTimer(time.Second)
+	}
+	_ = t
+}
+`
+	findings = timerGuardScan(t, beforeStop)
+	if got := timerGuardCountKind(findings, TimerGuardKindTimerUnstopped); got != 2 {
+		t.Fatalf("the pre-branch Stop must not cover fresh branch timers, got %d: %v", got, findings)
+	}
+}
+
+// TestTimerGuardHostSlotsAliasAndReuse covers copying host slots through
+// aliases/swaps and clearing old slots when a short declaration reuses a name.
+func TestTimerGuardHostSlotsAliasAndReuse(t *testing.T) {
+	copyAlias := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	h1 := &H{timer: time.NewTimer(time.Second)}
+	h2 := h1
+	return h2
+}
+`
+	if findings := timerGuardScan(t, copyAlias); len(findings) != 0 {
+		t.Fatalf("returning the alias must preserve nested ownership: %v", findings)
+	}
+
+	swapHosts := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	h1 := &H{timer: time.NewTimer(time.Second)}
+	h2 := &H{timer: time.NewTimer(time.Second)}
+	h1, h2 = h2, h1
+	return h1
+}
+`
+	findings := timerGuardScan(t, swapHosts)
+	if len(findings) != 1 {
+		t.Fatalf("after swap, only the host not returned must leak, got %v", findings)
+	}
+
+	defReuse := `package p
+import "time"
+type H struct{ timer *time.Timer }
+func f() *H {
+	h := &H{timer: time.NewTimer(time.Second)}
+	h, x := &H{timer: time.NewTimer(time.Second)}, 1
+	_ = x
+	return h
+}
+`
+	findings = timerGuardScan(t, defReuse)
+	if len(findings) != 1 {
+		t.Fatalf("reused short-declaration name must drop the old slot timer, got %v", findings)
+	}
+}
+
+// TestTimerGuardClosureLocalReassignment distinguishes a closure-local
+// variable (direct stop/reassignment semantics) from an outer captured one.
+func TestTimerGuardClosureLocalReassignment(t *testing.T) {
+	local := `package p
+import "time"
+func f() {
+	func() {
+		t := time.NewTimer(time.Second)
+		t.Stop()
+		t = time.NewTimer(time.Second)
+		_ = t
+	}()
+}
+`
+	findings := timerGuardScan(t, local)
+	if len(findings) != 1 {
+		t.Fatalf("the closure-local timer assigned after Stop must be reported, got %v", findings)
+	}
+
+	captured := `package p
+import "time"
+func f() {
+	t := time.NewTimer(time.Second)
+	defer func() { t.Stop() }()
+	t = time.NewTimer(time.Second)
+}
+`
+	if findings := timerGuardScan(t, captured); len(findings) != 0 {
+		t.Fatalf("captured closure Stop must still cover the reassigned value: %v", findings)
+	}
+}
+
+// TestTimerGuardParentSlotOverwrite ensures replacing a parent field drops
+// all nested child slots and mounts the new RHS slots under the parent path.
+func TestTimerGuardParentSlotOverwrite(t *testing.T) {
+	dropChildren := `package p
+import "time"
+type Sub struct{ timer *time.Timer }
+type H struct{ sub Sub }
+func f() *H {
+	h := &H{sub: Sub{timer: time.NewTimer(time.Second)}}
+	h.sub = Sub{}
+	return h
+}
+`
+	if findings := timerGuardScan(t, dropChildren); len(findings) != 1 {
+		t.Fatalf("overwriting h.sub must detach h.sub.timer, got %v", findings)
+	}
+
+	mountChildren := `package p
+import "time"
+type Sub struct{ timer *time.Timer }
+type H struct{ sub Sub }
+func f() *H {
+	h := &H{sub: Sub{timer: time.NewTimer(time.Second)}}
+	h.sub = Sub{timer: time.NewTimer(time.Second)}
+	return h
+}
+`
+	findings := timerGuardScan(t, mountChildren)
+	if len(findings) != 1 || findings[0].Line != 6 {
+		t.Fatalf("only the old nested timer at line 6 must be reported, got %v", findings)
 	}
 }
 
