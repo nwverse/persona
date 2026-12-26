@@ -200,6 +200,29 @@ test("a copy saved with a hole before gives way when the hub is back", async ({ 
   await expect.poll(() => shown(page)).toEqual(all(8));
 });
 
+test("going to the top while the newest page is read again as the connection comes back", async ({ page, openApp }) => {
+  const { back } = await openAndLeave(page, openApp);
+  await page.goto("/app-icon-64.png");
+  expect(await breakSavedCopy(page, true)).toBe(4); // only the last two turns come from it
+  await page.addInitScript(() => {
+    const Socket = window.WebSocket;
+    window.WebSocket = class extends Socket { constructor(url: string | URL, protocols?: string | string[]) { super(url, protocols); addEventListener("test-drop", () => this.close(), { once: true }); } };
+  });
+  const read = page.waitForResponse((response) => response.url().includes("after_seq="));
+  await back();
+  await read;
+  await expect(page.locator("[data-chat-scroll]")).toContainText("Answer 8.");
+  await page.waitForTimeout(1000); // whatever came with the first connection is over
+  let answer = () => {}, asked = false;
+  const held = new Promise<void>((resolve) => { answer = resolve; });
+  await page.route(/\/items\?(?!.*(before_seq|after_seq|user_inputs))/, async (route) => { asked = true; await held; await route.fallback(); });
+  await page.evaluate(() => dispatchEvent(new Event("test-drop")));
+  await expect.poll(() => asked, { timeout: 15_000 }).toBe(true);
+  expect(await shown(page)).toEqual([7, 8]);
+  answer();
+  await expect(question(page, 6)).toBeAttached();
+});
+
 test("at the top while the hub is away for a moment", async ({ page, openApp }) => {
   const { hub, back } = await openAndLeave(page, openApp);
   await page.goto("/app-icon-64.png");

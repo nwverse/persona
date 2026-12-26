@@ -202,7 +202,8 @@ export async function hydrateCachedFeedPage(
       if (!valid) void idb.deleteFeedCachePage(idbScope, mid, sid).catch(() => {});
       return null;
     }
-    rememberMemoryPage(scope, valid);
+    // A Persona chat's copy (it names its manager) that may miss turns is there to read once, not to start from again.
+    if (valid.whole || valid.manager === undefined) rememberMemoryPage(scope, valid);
     return valid;
   } catch {
     return null;

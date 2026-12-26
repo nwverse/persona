@@ -68,9 +68,12 @@
   over the hole with background rounds between, which the hub counts and the page does not. Read such a copy, and build
   nothing on it.
 - A mark that is only written when true is lost when it is false. Let a copy without the mark be the one not trusted.
+- "The first row" has two answers while a replacement is not drawn yet. A page asked for before the old one was put in
+  front of the new rows, with a hole between. The hook knows the new first row before React shows it; ask for that.
 - A request held back needs someone to make it again, and at the right time. Going to the top before the newest page was in
   asked for nothing. Asking as soon as the first read had failed was wrong too: it failed as well, and its pause then
-  covered the moment the hub was back.
+  covered the moment the hub was back. The newest page is also read again as the connection comes, which fell on the same
+  moment one time in two on a busy computer: a link tried three times in a row at once, and gave up.
 
 ## With reduced motion, a new height counts only from the next frame (#42002)
 

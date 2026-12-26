@@ -189,6 +189,57 @@ it("is not taken for a whole one when the view starts over with its rows kept on
   await savesOnly(names(14, 15, 16));
 });
 
+it("is not what the chat starts from when its view is put up again a moment later", async () => {
+  await leave();
+  writeFeedCache(scope, { machineID: "m", sessionID: "main", manager: "", items: turns(13, 14), hasMore: true, history: "h", coveredSeq: 141, updatedAt: Date.now(), timelineKey: "r", whole: true }); // saved since
+  await open();
+  await until(() => calls.length === 1);
+  await answer({ history: "h", items: [], from_seq: 141, to_seq: 141 });
+  await tick(60); // the old copy has been read
+  await act(async () => root.unmount());
+  calls.length = 0;
+  root = createRoot(document.createElement("div"));
+  await open();
+  expect([ids(), shown.hasMore]).toEqual([names(13, 14), true]);
+  await until(() => calls.length === 1);
+  expect(calls[0].path).toContain("after_seq=141");
+  await answer({ history: "h", items: [], from_seq: 141, to_seq: 141 });
+  expect(await older()).toContain("before_seq=130");
+});
+
+it("older messages asked for before the newest page is drawn are the ones before it, not before what it replaced", async () => {
+  await leave(turns(1, 2, 3, 4), "agent");
+  await open("agent");
+  await until(() => calls.length === 1 && ids() === names(1, 2, 3, 4));
+  await answer({ history: "h", items: turns(13, 14), to_seq: 141 }); // an older hub: from where, it does not say
+  await until(() => calls.length === 1 && !calls[0].path.includes("after_seq"));
+  await act(async () => {
+    calls.pop()!.resolve(newest(13, 14));
+    for (let i = 0; i < 20 && !calls.length; i++) { await new Promise((done) => setTimeout(done)); void shown.loadEarlier({ afterNewest: true }); }
+  });
+  expect(calls.at(-1)?.path).toContain("before_seq=130");
+  await answer({ history: "h", items: turns(11, 12), to_seq: 121, has_more: true });
+  expect(ids()).toBe(names(11, 12, 13, 14));
+});
+
+it("older messages asked for while the newest page is read again come after it, for a caller that waits", async () => {
+  await leave();
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(13, 14));
+  calls.length = 0;
+  act(() => { void shown.refresh!(); }); // as the connection coming back does
+  let waited: unknown, passed: unknown = "asked";
+  await act(async () => { passed = await shown.loadEarlier(); void shown.loadEarlier({ afterNewest: true }).then((page) => { waited = page; }); });
+  expect([passed, calls.length]).toEqual([undefined, 1]);
+  await answer(newest(14, 15));
+  await until(() => calls.length === 1);
+  expect(calls[0].path).toContain("before_seq=130");
+  await answer({ history: "h", items: turns(11, 12), to_seq: 121, has_more: true });
+  await until(() => waited !== undefined);
+  expect(ids()).toBe(names(11, 12, 13, 14, 15));
+});
+
 it("is not taken for a whole one by another view of the chat, such as a split pane", async () => {
   await leave();
   await open("main", undefined, true);

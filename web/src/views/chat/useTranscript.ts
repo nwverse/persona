@@ -348,8 +348,9 @@ export interface Transcript {
   loadingEarlier: boolean;
   /** Identifies the last older page applied to items. */
   earlierPage?: symbol;
-  /** Returns the page's identity if older items were queued. Navigation may wait out a failed read's backoff. */
-  loadEarlier: (options?: { waitForRetry?: boolean; beforeClear?: boolean }) => Promise<symbol | undefined>;
+  /** Returns the page's identity if older items were queued. Nothing is asked while the newest page is read, or during a
+   *  failed read's backoff, unless the caller waits: a search and a link do for the first, navigation for the second. */
+  loadEarlier: (options?: { waitForRetry?: boolean; afterNewest?: boolean; beforeClear?: boolean }) => Promise<symbol | undefined>;
   expandFold: (fold: Item) => Promise<boolean | void>;
   /** Lazily fetch raw details of a server-side KindFold(scope="background") with fold_work=1 and cache in session memory. */
   expandBackgroundFold?: (fold: Item, options?: { continueFrom?: number }) => Promise<ExpandedBackgroundFold | null>;
@@ -499,6 +500,8 @@ export function useTranscript(mid: string, sid: string, opts: {
   // The latest page's read is unanswered or said its computer can't find this history (#11450): no older page is read,
   // which would answer an empty one, end paging and take the error away.
   const historyMissing = useRef(false);
+  /** The read of the newest page under way, and whether that page is in. */
+  const newestRead = useRef<{ over?: Promise<void>; anchored: boolean }>({ anchored: false }).current;
   const [hasMore, setHasMore] = useState(initial?.hasMore ?? false);
   const hasMoreRef = useRef(hasMore);
   const updateHasMore = useCallback((next: boolean) => {
@@ -567,6 +570,10 @@ export function useTranscript(mid: string, sid: string, opts: {
   const applyClear = useCallback((history: string, floor: number) => acceptClear.current(history, floor), []);
   const itemsRef = useRef<Item[]>([]);
   itemsRef.current = items;
+  // The first of the rows that take the place of these. Until they are drawn, itemsRef has the old ones: a page asked for
+  // before those would be put in front of the new ones, with a hole between.
+  const nextFirst = useRef<number | undefined>(undefined);
+  if (items[0]?.seq === nextFirst.current) nextFirst.current = undefined;
   const following = useRef(opts.isFollowing);
   following.current = opts.isFollowing;
   const viewsDown = useRef(opts.viewsDown);
@@ -916,7 +923,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     let authoritative = false; // a newest page was actually received for this history
     const setAuthoritative = (next: boolean) => {
       authoritative = next;
-      if (!dead) setAnchored(next);
+      if (!dead) setAnchored(newestRead.anchored = next);
     };
     const needsTailRecovery = () => !dead && (itemsRef.current.length === 0 || !authoritative);
     const isPageHidden = () =>
@@ -1794,7 +1801,10 @@ export function useTranscript(mid: string, sid: string, opts: {
         replacedCache = skips;
         if (skips) itemCoalescer.cancel();
         else itemCoalescer.flush();
-        if (skips) disownReads();
+        if (skips) {
+          disownReads();
+          nextFirst.current = visible[0]?.seq;
+        }
         latest = skips || mends ? [] : withoutFolded(latest, batch);
         if (skips || mends) holed = false;
         if (skips || mends === "covers") shownHoled = false;
@@ -2050,6 +2060,7 @@ export function useTranscript(mid: string, sid: string, opts: {
             backgroundFoldCacheRef.current = new Map(kept);
             setBackgroundFoldCache(new Map(kept));
           }
+          nextFirst.current = reconciled.items[0]?.seq;
           setItems(() => reconciled.items);
           if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
           else applyTailBranches(NO_TAIL_BRANCHES);
@@ -2146,6 +2157,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       }
       const refreshed = (have: Item[], page: Item[]) => mergeItems(mergeItems(replace ? [] : withoutFolded(have, page), page), withoutFolded(pushes, page));
       const visible = active ? keepExpanded(batch) : batch;
+      if (replace) nextFirst.current = refreshed([], visible)[0]?.seq;
       setItems(have => refreshed(buffered.length ? mergeItems(have, buffered) : have, visible));
       if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
       else if (replace) applyTailBranches(NO_TAIL_BRANCHES);
@@ -2266,6 +2278,8 @@ export function useTranscript(mid: string, sid: string, opts: {
         }
       }
       const pageCtl = new AbortController();
+      let isOver = () => {};
+      const over = new Promise<void>((resolve) => { isOver = resolve; });
       const prevPageCtl = activePageCtl;
       activePageCtl = pageCtl;
       if (prevPageCtl && !prevPageCtl.signal.aborted) prevPageCtl.abort();
@@ -2281,11 +2295,13 @@ export function useTranscript(mid: string, sid: string, opts: {
         clearTimeout(gapTimer.current);
         gapTimer.current = undefined;
         historyMissing.current = true;
+        newestRead.over = over;
         if (!options?.autoRetry && !itemsRef.current.length && !seedItems.length && !liveRaw.current) setLoading(true);
         clearTimeout(refused);
         refused = undefined;
       }
       if (dead) {
+        isOver();
         ownerSignal.removeEventListener("abort", onOuterAbort);
         if (activePageCtl === pageCtl) activePageCtl = undefined;
         if (autoRetryCtl === pageCtl) autoRetryCtl = undefined;
@@ -2423,6 +2439,8 @@ export function useTranscript(mid: string, sid: string, opts: {
           }
         }
       } finally {
+        if (newestRead.over === over) newestRead.over = undefined;
+        isOver();
         ownerSignal.removeEventListener("abort", onOuterAbort);
         if (activePageCtl === pageCtl) activePageCtl = undefined;
         if (autoRetryCtl === pageCtl) autoRetryCtl = undefined;
@@ -2682,14 +2700,15 @@ export function useTranscript(mid: string, sid: string, opts: {
   }, [opts.rev]);
 
   const loadEarlier = useCallback<Transcript["loadEarlier"]>((options) => {
-    if (replacing.current || conversationDeleted(mid, sid)) return Promise.resolve(undefined);
+    const waits = options?.afterNewest && Boolean(newestRead.over);
+    if ((replacing.current && !waits) || conversationDeleted(mid, sid)) return Promise.resolve(undefined);
     if (earlierInFlight.current) return earlierInFlight.current.promise;
     const delay = earlierRetryAt.current - Date.now();
     const floor = clearFloor.current;
     const crossingClear = options?.beforeClear === true && floor !== undefined && !expandedClear.current && !hasMoreRef.current;
-    const before = crossingClear ? floor + 1 : expandedClear.current ? beforeClearCursor.current : itemsRef.current[0]?.seq;
-    const recoverSequence = !crossingClear && !expandedClear.current && trimmedSequence.current === before;
-    if (before === undefined || (!crossingClear && !hasMoreRef.current) || historyMissing.current || (delay > 0 && !options?.waitForRetry)) return Promise.resolve(undefined);
+    const cursor = () => crossingClear ? floor + 1 : expandedClear.current ? beforeClearCursor.current : nextFirst.current ?? itemsRef.current[0]?.seq;
+    let before = cursor();
+    if (before === undefined || (!crossingClear && !hasMoreRef.current) || (historyMissing.current && !waits) || (delay > 0 && !options?.waitForRetry)) return Promise.resolve(undefined);
     const stallKey = JSON.stringify([mid, sid, history.current, replaceEpochNow.current, before]);
     if (!crossingClear && !expandedClear.current && stalledEarlier.current === stallKey) return Promise.resolve(undefined);
     const read: EarlierRead = { controller: new AbortController(), promise: Promise.resolve(undefined) };
@@ -2700,7 +2719,13 @@ export function useTranscript(mid: string, sid: string, opts: {
       const current = () => earlierInFlight.current === read && !signal.aborted && !historyMissing.current;
       try {
         if (delay > 0) await waitForEarlierRetry(delay, signal);
-        if (!current() || (!crossingClear && !hasMoreRef.current)) return;
+        if (waits) { // the newest page is being read and can change what is there: ask for what comes before it
+          while (newestRead.over) await newestRead.over;
+          if (!newestRead.anchored) return;
+          before = cursor();
+        }
+        if (before === undefined || !current() || (!crossingClear && !hasMoreRef.current)) return;
+        const recoverSequence = !crossingClear && !expandedClear.current && trimmedSequence.current === before;
         const include = crossingClear || expandedClear.current ? "include_before_clear=1&" : "";
         const pageQuery = pageQueryRef.current;
         const p = await api<ItemsPage>(`${sessionPath(mid, sid)}/items?${pageQuery}&${include}before_seq=${recoverSequence ? before + 1 : before}`, { signal });
