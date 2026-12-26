@@ -406,9 +406,9 @@ test('normal turn completion while DB stays RUNNING persists stale mark across r
 })
 
 // A turn that settled goes on, and its request ends without another reply in the record: nothing else comes that could
-// settle it. Here the record of the reply is read before the stream has brought it, so its late words are what goes on. That
-// takes the short waits of these tests. shipped: with those of a real companion the stream has brought the reply, the turn
-// settles behind the command some seconds later, and a tool call goes on.
+// settle it. With the short waits of these tests, the record of the reply settles it before the stream has brought the words,
+// and those are what goes on. shipped: with the waits that a real companion has before it settles a turn (seconds after the
+// reply was streamed, ten minutes without it), it settles behind the command, and a tool call goes on.
 async function answeredTurn(t, { late = true, background = false, shipped = false, end = {}, resolve } = {}) {
   const fx = await setupSession(t, {
     ...shipped && { runtimeOpts: { quietSettleMs: undefined, bgWaitGraceMs: undefined } },
@@ -461,11 +461,11 @@ for (const background of [false, true]) {
   })
 }
 
-test('with the waits of a real companion, a turn that settled behind a command and then used a tool ends with its request', async (t) => {
+test('with the settle waits of a real companion, a turn that settled behind a command and then used a tool ends with its request', async (t) => {
   const { fx, prompts, release } = await answeredTurn(t, { shipped: true, background: true })
   assert.equal((await fx.node.peer.call('session.send', { session_id: SESSION, text: 'And the next one' }))?.queued, true)
   release()
-  await until('the message goes out', () => prompts().length === 2, 5_000)
+  await until('the message goes out', () => prompts().length === 2, SLOW)
   await until('it is answered, and the command goes on', () => fx.row()?.last_text === 'And the next.' && fx.row().background?.length === 1, SLOW)
 })
 
