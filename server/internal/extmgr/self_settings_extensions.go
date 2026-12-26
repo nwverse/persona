@@ -406,8 +406,8 @@ func (h *Manager) setExtensionWriteApproval(ctx context.Context, id, title strin
 		proposalDigest: settingProposalDigest(
 			key,
 			"set",
-			expectedGeneration+"\x00"+strconv.FormatBool(before),
-			expectedGeneration+"\x00"+strconv.FormatBool(skip),
+			expectedGeneration+"|"+strconv.FormatBool(before),
+			expectedGeneration+"|"+strconv.FormatBool(skip),
 		),
 		apply: func(ctx context.Context, _ map[string]string) (string, error) {
 			if err := h.extensions.setWriteApprovalForGeneration(ctx, id, expectedGeneration, before, skip, actorAssistant, key); err != nil {

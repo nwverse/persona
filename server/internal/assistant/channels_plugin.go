@@ -391,13 +391,9 @@ func (s *Service) channelInteractionBack(ix proto.Interaction) {
 	s.larkModule().AskBack(ix)
 }
 
-// resolveInteraction answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
-// hub handed over with that message or press there (the hub refuses one without it, or one of another channel):
-// false when it is no longer pending.
-func (s *Service) resolveInteraction(ctx context.Context, ch, id string, r proto.Resolution, action string) (bool, error) {
-	receipt, err := s.resolveInteractionAt(ctx, ch, id, r, action, nil)
-	return receipt.OK, err
-}
+// resolveInteractionAt answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
+// hub handed over with that message or press there (the hub refuses one without it, or one of another channel): not OK
+// when it is no longer pending. expected, when set, is the asking it must still be.
 func (s *Service) resolveInteractionAt(ctx context.Context, ch, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error) {
 	var res assistantwire.InteractionResolveReceipt
 	params := map[string]any{"interaction_id": id, "resolution": r, "action": action, "channel": ch}
@@ -408,12 +404,9 @@ func (s *Service) resolveInteractionAt(ctx context.Context, ch, id string, r pro
 	return res, err
 }
 
-// clarifyInteraction sends a question through the channel's owner-action
+// clarifyInteractionAt sends a question through the channel's owner-action
 // verification without resolving the card. The explicit reply target is the
 // card's own chat/message, never the bot's currently selected conversation.
-func (s *Service) clarifyInteraction(ctx context.Context, ch, id, text, clientMsgID, action, chatID, messageID string) (bool, error) {
-	return s.clarifyInteractionAt(ctx, ch, id, text, clientMsgID, action, chatID, messageID, nil)
-}
 func (s *Service) clarifyInteractionAt(ctx context.Context, ch, id, text, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error) {
 	var res struct {
 		OK bool `json:"ok"`

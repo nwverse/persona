@@ -121,3 +121,18 @@ it("orders fresh cards by nanoseconds, breaks ties by ID and puts unknown times 
   receiveFeedItems([tied, first]);
   expect(list("ordering")).toEqual([first, tied, later, unknown]);
 });
+
+it("admits a same-ID replacement when an aligned clear fence drops the buffered copy", () => {
+  const c = "aligned";
+  const buffered = { ...message(c, "a"), causal_seq: 3, causal_epoch: 2 };
+  const next = { ...buffered, causal_epoch: 3 };
+  const later = { ...message(c, "b", "later", 1), causal_seq: 4, causal_epoch: 4 };
+  setFeedClearFloor(c, buffered.at);
+  // Seed the provisional window before the first eligible batch fixes its generation.
+  getFeedState().feeds[c] = [buffered];
+  receiveFeedItems([later, next, { ...buffered, causal_epoch: 1 }]);
+  expect(list(c)).toEqual([next, later]);
+  expect(list(c)[0]).toBe(next);
+  receiveFeedItems([buffered]);
+  expect(list(c)[0]).toBe(next);
+});
