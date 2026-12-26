@@ -76,7 +76,9 @@ func t3codeLaunchTitle(text string) string {
 // background, past the start's request; a failure is logged and the thread keeps its launch title.
 func (b *t3codeBridge) nameLater(ctx context.Context, th t3codeThreadListed) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), t3codeNameWait)
+	b.nameWG.Add(1)
 	go func() {
+		defer b.nameWG.Done()
 		defer cancel()
 		args := agentjson.Object{"threadId": th.ThreadID, "action": "regenerate_title"}
 		if err := b.actInMode(ctx, th.RuntimeMode, "title", "t3_thread_update", args, nil); err != nil {

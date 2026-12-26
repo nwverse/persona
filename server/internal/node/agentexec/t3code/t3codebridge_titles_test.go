@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -280,8 +279,9 @@ func TestT3CodeOlderServerExplicitTitleSkipsRegenerate(t *testing.T) {
 	if s.Title != "Keep Explicit Title" {
 		t.Errorf("started session title = %q, want Keep Explicit Title", s.Title)
 	}
-	// Give any mistakenly spawned background nameLater goroutine a chance to run.
-	time.Sleep(100 * time.Millisecond)
+	// Wait for any background nameLater goroutine spawned during session.start to finish; if explicit title
+	// mistakenly triggered nameLater, nameWG.Wait() deterministically waits for its RPC/sign-in before asserting.
+	h.bridge.nameWG.Wait()
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
