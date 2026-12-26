@@ -767,7 +767,7 @@ struct ChatView: View {
             let reloadKey = shownKey
             Task { await model.reload(reloadKey) }
             if activeTimelinePolicy != nil {
-                tasks.refreshTimelineMeta(reloadKey.sessionID, api: model.api(reloadKey.group))
+                TasksStore.shared.refreshTimelineMeta(reloadKey.sessionID, api: model.api(reloadKey.group))
             }
         }
         .stackSegment()
