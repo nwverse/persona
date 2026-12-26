@@ -172,6 +172,29 @@ func TestWatchSlotRemembersBothChecks(t *testing.T) {
 	}
 }
 
+// An update's switch that is refused says which computer, not only that one was busy.
+func TestHandoverSaysWhatRefused(t *testing.T) {
+	refusal, busy := IdleRefusal("m1", "native_idle_rpc_failed"), errors.New("busy")
+	w := NewFrontWait(nil, t.Logf)
+	_ = w.Watch(func() error { return refusal })() // an older question's answer is not this switch's
+	for name, tc := range map[string]struct{ answer, err, want error }{
+		"a computer refused":  {refusal, busy, refusal},
+		"no check was asked":  {nil, busy, nil},
+		"a check without one": {errors.New("closed"), busy, nil},
+		"it switched":         {refusal, nil, nil},
+	} {
+		got, err := w.Handover(func() error {
+			if tc.answer != nil {
+				_ = w.Watch(func() error { return tc.answer })()
+			}
+			return tc.err
+		})
+		if err != tc.err || got != tc.want {
+			t.Errorf("%s: %v, %v", name, got, err)
+		}
+	}
+}
+
 func TestWaitedText(t *testing.T) {
 	for d, want := range map[time.Duration]string{-time.Second: "0s", 59900 * time.Millisecond: "59s", 5 * time.Minute: "5m",
 		2*time.Hour + 5*time.Minute + 20*time.Second: "2h 5m", 50 * time.Hour: "2d 2h"} {

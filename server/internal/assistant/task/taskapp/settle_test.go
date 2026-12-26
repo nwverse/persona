@@ -832,3 +832,28 @@ func TestTaskAgentSettledWithLeftOverShells(t *testing.T) {
 		})
 	}
 }
+
+func TestTaskTurnSourcePictures(t *testing.T) {
+	own := func(proto.Item, *proto.MessageSource) bool { return false }
+	pic := func(from string, src *proto.MessageSource, inj *proto.Injected) proto.Item {
+		return proto.Item{ID: "p1#0", Seq: 1, Role: "user", Kind: proto.KindImage, From: from, Source: src, Injected: inj,
+			Image: &proto.Image{Mime: "image/png", Lazy: true}}
+	}
+	if from, src := TaskTurnSource("Lead", []proto.Item{pic("", nil, nil)}, own); from != "" || src != "" {
+		t.Fatalf("owner picture = (%q, %q), want empty", from, src)
+	}
+	if from, src := TaskTurnSource("Lead", []proto.Item{pic("OtherAgent", nil, nil)}, own); from != "OtherAgent" || src != "peer" {
+		t.Fatalf("peer picture = (%q, %q), want (OtherAgent, peer)", from, src)
+	}
+	if from, src := TaskTurnSource("Lead", []proto.Item{pic("", &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: "conv-side"}, nil)}, own); from != "conv-side" || src != "side-conversation" {
+		t.Fatalf("side-conversation picture = (%q, %q), want (conv-side, side-conversation)", from, src)
+	}
+	if _, src := TaskTurnSource("Lead", []proto.Item{pic("", nil, &proto.Injected{Kind: proto.InjectedSystem})}, own); src != "injected" {
+		t.Fatalf("injected picture source = %q, want injected", src)
+	}
+	toolImg := pic("OtherAgent", nil, nil)
+	toolImg.ToolUseID = "call-1"
+	if from, src := TaskTurnSource("Lead", []proto.Item{toolImg}, own); from != "" || src != "" {
+		t.Fatalf("tool-result image = (%q, %q), want empty", from, src)
+	}
+}

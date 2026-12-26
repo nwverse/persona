@@ -281,7 +281,7 @@ type orcaShell struct {
 }
 
 func inspectOrcaCloseShell(ctx context.Context, owner orcaTerminalOwner, agentPID int) (orcaShell, bool) {
-	inspector := orca.NewCloseInspector(hostproc.ListFunc(func(ctx context.Context) (map[int]hostproc.Proc, error) {
+	inspector := orca.NewCloseInspector(hostproc.Lister(func(ctx context.Context) (map[int]hostproc.Proc, error) {
 		procs, err := listProcs(ctx)
 		if err != nil {
 			return nil, err

@@ -77,4 +77,47 @@ class ItemsQueryParametersTest {
         } catch (_: IllegalArgumentException) {
         }
     }
+
+    @Test fun timelineFoldClassesCarriesTimelineMetaAndOmitsLegacyFoldBackground() {
+        assertEquals(
+            listOf(
+                "lazy_images" to "1", "turns" to "2", "fold_work" to "1",
+                "timeline_meta" to "1", "fold_classes" to "patrol_followup,supervision",
+            ),
+            params(ItemsQuery(timelineMeta = true, foldClasses = "patrol_followup,supervision")),
+        )
+        assertEquals(
+            listOf(
+                "lazy_images" to "1", "turns" to "2", "fold_work" to "1",
+                "timeline_meta" to "1", "fold_classes" to "patrol_followup",
+                "before_seq" to "88",
+            ),
+            params(ItemsQuery(beforeSeq = 88, timelineMeta = true, foldClasses = "patrol_followup")),
+        )
+    }
+
+    @Test fun adoptedTimelineWithAllClassesOutsideOmitsBothFoldClassesAndFoldBackground() {
+        assertEquals(
+            listOf("lazy_images" to "1", "turns" to "2", "fold_work" to "1", "timeline_meta" to "1"),
+            params(ItemsQuery(timelineMeta = true, foldClasses = "")),
+        )
+    }
+
+    @Test fun timelineFoldClassesCannotCombineWithLegacyIncrementalOrRangeReads() {
+        try {
+            ItemsQuery(foldBackground = true, timelineMeta = true, foldClasses = "patrol_followup")
+            throw AssertionError("expected require failure")
+        } catch (_: IllegalArgumentException) {
+        }
+        try {
+            ItemsQuery(afterSeq = 10, timelineMeta = true, foldClasses = "patrol_followup")
+            throw AssertionError("expected require failure")
+        } catch (_: IllegalArgumentException) {
+        }
+        try {
+            ItemsQuery(fromSeq = 1, throughSeq = 5, timelineMeta = true, foldClasses = "patrol_followup")
+            throw AssertionError("expected require failure")
+        } catch (_: IllegalArgumentException) {
+        }
+    }
 }

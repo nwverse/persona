@@ -4,6 +4,13 @@ import { t } from "../../i18n";
 import { onDemand } from "../../lib/on-demand";
 import { bundledConversationTasks } from "../../lib/ui-placements-legacy-compat";
 import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { releasedConversationHeaderSpec } from "../../lib/ui-placements-released";
+import {
+  findResolvedRegion,
+  resolveRegionPlacements,
+  type PlacementsWithResolved,
+  type ResolvedUIPlacementRegion,
+} from "../../lib/ui-placements-resolve";
 import type { WebUIPlacementEntryID } from "../../lib/ui-placements-registry";
 import type { UIPlacementBucket, UIPlacementLayout, UIPlacementRecommendation, UIPlacementVisibility } from "../../lib/ui-placements-wire";
 import { fixedChatKeys, headerActionsPlacementBinding, headerOverflowPlacementBinding } from "./fixed-chat-placements";
@@ -241,6 +248,7 @@ export interface ProjectedHeaderEntry {
 export interface ProjectedHeaderFormFactor {
   entries: ProjectedHeaderEntry[];
   limit?: number;
+  resolved?: ResolvedUIPlacementRegion;
 }
 
 export type ProjectedConversationHeader = Record<UIPlacementFormFactor, ProjectedHeaderFormFactor>;
@@ -257,10 +265,24 @@ export function projectHeaderBucket(bucket: UIPlacementBucket | undefined): Proj
   return { entries, limit: bucket?.limit };
 }
 
-function fixedHeader(sheet: readonly UIPlacementBucket[]) {
+function projectResolvedHeaderRegion(resolved: ResolvedUIPlacementRegion): ProjectedHeaderFormFactor {
+  const entries: ProjectedHeaderEntry[] = [];
+  for (const entry of resolved.entries ?? []) {
+    if (entry.source === "released" || !isHeaderPlacementID(entry.id)) continue;
+    const variant = normalizeConversationHeaderVariant(entry.id, entry.variant);
+    entries.push(variant === "icon-label" ? { id: entry.id, visibility: entry.visibility, variant } : { id: entry.id, visibility: entry.visibility });
+  }
+  return { entries, limit: resolved.limit, resolved };
+}
+
+function fixedHeader(
+  sheet: readonly UIPlacementBucket[],
+  resolved?: readonly ResolvedUIPlacementRegion[],
+  formFactor: UIPlacementFormFactor = "regular",
+) {
   return {
-    controls: fixedChatKeys(sheet, headerActionsPlacementBinding),
-    menu: fixedChatKeys(sheet, headerOverflowPlacementBinding),
+    controls: fixedChatKeys(sheet, headerActionsPlacementBinding, resolved, formFactor),
+    menu: fixedChatKeys(sheet, headerOverflowPlacementBinding, resolved, formFactor),
   };
 }
 
@@ -270,13 +292,18 @@ export function projectConversationHeaderPlacements(
   layout: UIPlacementLayout,
   recommendation: UIPlacementRecommendation,
   effective?: readonly UIPlacementBucket[],
+  resolved?: readonly ResolvedUIPlacementRegion[],
 ) {
   const forFormFactor = (formFactor: UIPlacementFormFactor) => {
     const scope = webUIPlacementScope(formFactor);
+    const resolvedRegion = findResolvedRegion(resolved, scope, region);
     const sheet = effective
       ? effective.filter((item) => item.scope === scope)
       : projectUIPlacements(layout, recommendation, scope);
-    return { ...projectHeaderBucket(sheet.find((item) => item.region_id === region)), fixed: fixedHeader(sheet) };
+    const header = resolvedRegion
+      ? projectResolvedHeaderRegion(resolvedRegion)
+      : projectHeaderBucket(sheet.find((item) => item.region_id === region));
+    return { ...header, fixed: fixedHeader(sheet, resolved, formFactor) };
   };
   return { compact: forFormFactor("compact"), regular: forFormFactor("regular") };
 }
@@ -284,13 +311,23 @@ export function projectConversationHeaderPlacements(
 export function projectConversationTasks(
   layout: UIPlacementLayout,
   recommendation: UIPlacementRecommendation,
+  effective?: readonly UIPlacementBucket[],
+  resolved?: readonly ResolvedUIPlacementRegion[],
 ): ConversationTasksPlacements {
-  const projected = projectConversationHeaderPlacements(layout, recommendation);
+  const snapshot: PlacementsWithResolved = {
+    layout,
+    recommendation,
+    ...(effective ? { effective: [...effective] } : {}),
+    ...(resolved ? { resolved } : {}),
+  };
   const visibilityOf = (formFactor: UIPlacementFormFactor): UIPlacementVisibility => {
-    const bucket = projected[formFactor];
-    const tasks = bucket.entries.find((entry) => entry.id === CONVERSATION_TASKS);
-    if (tasks?.visibility === "pinned" && bucket.limit === 0) return "more";
-    return tasks?.visibility ?? "hidden";
+    const applied = resolveRegionPlacements(
+      snapshot,
+      formFactor,
+      releasedConversationHeaderSpec(BUNDLED_HEADER_ORDER, bundledHeaderVisibility, formFactor),
+      { isAvailable: (id) => id === CONVERSATION_TASKS },
+    );
+    return applied.visibility[CONVERSATION_TASKS];
   };
   return { compact: visibilityOf("compact"), regular: visibilityOf("regular") };
 }
@@ -328,58 +365,28 @@ export function resolveConversationHeaderPlacements(
     offeredById.set(item.id, toHeaderAction(item));
   }
   const bucket = projected?.[formFactor];
-  const projectedEntries = bucket?.entries ?? [];
-  const projectedIds = new Set<PlacementID>(projectedEntries.map((entry) => entry.id));
+  const applied = resolveRegionPlacements(
+    undefined,
+    formFactor,
+    releasedConversationHeaderSpec(BUNDLED_HEADER_ORDER, bundledHeaderVisibility, formFactor),
+    {
+      resolvedRegion: bucket?.resolved,
+      bucket: bucket ? { region_id: region, entries: bucket.entries, limit: bucket.limit } : undefined,
+      entriesPreFiltered: true,
+      isAvailable: (id) => offeredById.has(id),
+    },
+  );
 
-  const projectedPinned: ChatHeaderAction[] = [];
-  const projectedMore: ChatHeaderAction[] = [];
-  const hiddenIds = new Set<PlacementID>();
+  const toolbar: ChatHeaderAction[] = applied.pinned.map((id) => {
+    const action = offeredById.get(id)!;
+    const variant = normalizeConversationHeaderVariant(id, applied.byId.get(id)?.variant);
+    return variant === "icon-label" ? { ...action, variant: "icon-label" } : action;
+  });
+  const overflow: ChatHeaderAction[] = applied.more.map((id) => offeredById.get(id)!);
+  const overflowIds = new Set<PlacementID>(applied.more);
+  const hiddenIds = new Set<PlacementID>(applied.hidden);
 
-  for (const entry of projectedEntries) {
-    const action = offeredById.get(entry.id);
-    if (!action) continue;
-    if (entry.visibility === "hidden") {
-      hiddenIds.add(entry.id);
-    } else if (entry.visibility === "pinned") {
-      projectedPinned.push(entry.variant === "icon-label" ? { ...action, variant: "icon-label" } : action);
-    } else {
-      projectedMore.push(action);
-    }
-  }
-
-  const limit = bucket?.limit;
-  const toolbarLimit = limit !== undefined ? Math.max(0, limit) : undefined;
-  const toolbar: ChatHeaderAction[] = toolbarLimit !== undefined
-    ? projectedPinned.slice(0, toolbarLimit)
-    : [...projectedPinned];
-  const spilled = toolbarLimit !== undefined
-    ? projectedPinned.slice(toolbarLimit).map(({ variant: _v, ...rest }) => rest)
-    : [];
-  const overflow: ChatHeaderAction[] = [...spilled, ...projectedMore];
-
-  // Unadopted entries (no Hub layout, old Hub, or frozen pre-Phase-3 baseline) retain their shipped online defaults.
-  const bundledToolbar: ChatHeaderAction[] = [];
-  const bundledOverflow: ChatHeaderAction[] = [];
-  for (const id of BUNDLED_HEADER_ORDER) {
-    if (projectedIds.has(id)) continue;
-    const action = offeredById.get(id);
-    if (!action) continue;
-    const fallback = bundledHeaderVisibility(id, formFactor);
-    if (fallback === "hidden") {
-      hiddenIds.add(id);
-    } else if (fallback === "pinned") {
-      bundledToolbar.push(action);
-    } else {
-      bundledOverflow.push(action);
-    }
-  }
-
-  // Keep bundled defaults in their shipped relative order while preserving projected order for adopted entries.
-  const finalToolbar = [...bundledToolbar, ...toolbar];
-  const finalOverflow = [...overflow, ...bundledOverflow];
-  const overflowIds = new Set<PlacementID>(finalOverflow.map((action) => action.key));
-
-  return { compact, toolbar: finalToolbar, overflow: finalOverflow, overflowIds, hiddenIds };
+  return { compact, toolbar, overflow, overflowIds, hiddenIds };
 }
 
 /** Resolve a single registered action for hosts that only need one header command. */

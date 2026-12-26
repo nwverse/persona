@@ -30,19 +30,17 @@ func TestExplicitCurrentTenureStaysAddressableAfterBinding(t *testing.T) {
 	if _, err := s.saveCycle(ctx, okrCycleRequest(factTestDirection, okrInitialTenure, factTestCycle, okrwire.CycleStatusActive)); err != nil {
 		t.Fatal(err)
 	}
+	// Create a newer active cycle under managerTenure so both tenures hold real cycles.
+	s.now = func() time.Time { return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC) }
+	okrAuthorize(t, s, factTestDirection, managerTenure)
+	if _, err := s.saveCycle(ctx, okrCycleRequest(factTestDirection, managerTenure, "cycle-manager", okrwire.CycleStatusActive)); err != nil {
+		t.Fatal(err)
+	}
 	reader := &tenureFake{tenure: managerTenure}
 	s.directions = reader
 	s.lead = reader
 
-	op, enabled, err := s.protectionEnableOp(ctx, factTestDirection, managerTenure, factTestCycle)
-	if err != nil || !enabled {
-		t.Fatalf("enable protection: enabled=%v err=%v", enabled, err)
-	}
-	if err := s.commit(ctx, []modapi.RecordOperation{op}); err != nil {
-		t.Fatal(err)
-	}
-
-	// Omitted request converges to the live manager scope.
+	// Omitted request deterministically selects the newer manager cycle.
 	got, err := s.resolveTenure(ctx, factTestDirection, "")
 	if err != nil || got != managerTenure {
 		t.Fatalf("empty resolve = %q err=%v, want %q", got, err, managerTenure)

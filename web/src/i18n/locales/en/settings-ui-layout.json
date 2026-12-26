@@ -239,7 +239,7 @@
   "item_agents_hist_resume_desc": "Resume a historical terminal agent session.",
   "item_agents_launch_compare_runs": "Compare Runs",
   "item_agents_launch_compare_runs_desc": "Choose how many parallel runs to launch for comparison.",
-  "item_agents_launch_empty_start": "Open Empty",
+  "item_agents_launch_empty_start": "Open Without a Message",
   "item_agents_launch_empty_start_desc": "Start an empty agent session immediately without typing a first message.",
   "item_agents_launch_engine_host": "Engine Host",
   "item_agents_launch_engine_host_desc": "Pick which runtime host on the computer starts the session.",

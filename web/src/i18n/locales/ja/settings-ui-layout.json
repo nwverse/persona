@@ -233,7 +233,7 @@
   "item_agents_hist_resume_desc": "履歴のターミナルエージェントセッションを再開。",
   "item_agents_launch_compare_runs": "比較実行",
   "item_agents_launch_compare_runs_desc": "比較用に並列起動する実行回数を選択します。",
-  "item_agents_launch_empty_start": "空のまま開く",
+  "item_agents_launch_empty_start": "メッセージなしで開く",
   "item_agents_launch_empty_start_desc": "最初のメッセージを入力せずに空のエージェントセッションをすぐ開始します。",
   "item_agents_launch_engine_host": "エンジンホスト",
   "item_agents_launch_engine_host_desc": "セッションを起動するコンピューター上のランタイムホストを選択します。",

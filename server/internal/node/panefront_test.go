@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -89,9 +90,9 @@ func TestWindowsRunAgentHereReadsBelowHerdrsShell(t *testing.T) {
 		pwsh = `C:\Users\u\pwsh7\pwsh.exe`
 		bash = `C:/Program Files/Git/bin/bash.exe`
 	)
-	old := powerShellStartShell
-	powerShellStartShell = func() (string, error) { return pwsh, nil }
-	t.Cleanup(func() { powerShellStartShell = old })
+	old := termherdr.PowerShellStartShell
+	termherdr.PowerShellStartShell = func() (string, error) { return pwsh, nil }
+	t.Cleanup(func() { termherdr.PowerShellStartShell = old })
 	gitBash := map[int]proc{100: {ppid: 1, cmd: "bash.exe"}, 101: {ppid: 100, cmd: "bash.exe"}}
 	for _, tc := range []struct {
 		name  string

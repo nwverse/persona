@@ -429,160 +429,199 @@ func (s *okrStore) managerTenure(ctx context.Context, direction string) (string,
 	return string(view.TenureID), nil
 }
 
-// tenureInUse reports whether the manager tenure already owns authoritative state (an active pointer,
-// controls, a collection binding or an explicit protection boundary). The scheduler binds under that tenure,
-// so once any of these records exists the whole direction is read and written there.
-func (s *okrStore) tenureInUse(ctx context.Context, direction, tenure string) (bool, error) {
-	if tenure == "" {
-		return false, nil
-	}
-	keys := []modapi.RecordLogicalKey{
-		okrKey(okrActiveKey(direction, tenure)),
-		okrKey(okrControlsKey(direction, tenure)),
-		okrKey(collectionKey(direction, tenure)),
-		okrKey(okrProtectionKey(direction, tenure)),
-	}
-	result, err := s.records.Get(ctx, modapi.RecordGetQuery{
-		Collection: modapi.RecordCollection(okrStateCollection),
-		Keys:       keys,
-	})
-	if err != nil {
-		return false, classifyOKRRecordError(err)
-	}
-	for i := range result.Results {
-		if result.Results[i].Found {
-			return true, nil
-		}
-	}
-	return false, nil
+// Scope tiers rank existing OKR ownership records for a direction. Collection
+// bindings (b/) and protection records (pr/) never enter this ranking so an
+// empty binding can never shadow a direction's existing cycle, controls or history.
+const (
+	okrScopeMetadata     = 1 // explicit controls (p/) or guidance (g/)
+	okrScopeCycleHistory = 2 // stored cycle snapshot (c/)
+	okrScopeOpenCycle    = 3 // non-active open pointer (a/ -> draft or paused)
+	okrScopeActiveCycle  = 4 // active cycle pointer (a/ -> active)
+)
+
+type okrScopeCandidate struct {
+	tenure    string
+	tier      int
+	updatedAt time.Time
+	revision  uint64
 }
 
-// resolveTenure is the single authority every read, HTTP route, scheduler-facing call and MCP write goes
-// through. The manager tenure is canonical once it owns state; before that the module stays on the legacy
-// discovered scope (the historical "current" fallback) so unbound data remains readable and both HTTP/UI and
-// MCP converge on one record. Only an omitted request means "the live tenure". An explicit "current" is the
-// literal legacy tenure ID and stays addressable as a historical scope even after the manager tenure owns
-// state; any other explicit tenure that is not the live manager tenure names a historical term and is honored
-// for reads and term-scoped writes. A manager lookup failure fails closed instead of downgrading the manager
-// tenure to a historical scope.
+// pickDirectionScope chooses the single deterministic default OKR storage scope
+// for a direction from its persisted OKR records, without dropping or merging
+// records from other tenures. Precedence is a strict total order:
+//  1. Highest tier (active cycle > open cycle > stored cycle history > controls/guidance)
+//  2. Latest UpdatedAt
+//  3. Highest Revision
+//  4. Live manager tenure (when non-empty)
+//  5. Lexicographically smallest tenure ID
+//
+// When no OKR state exists yet, the live manager tenure is used (or "current" in
+// record-only deployments with no direction reader).
+func pickDirectionScope(candidates []okrScopeCandidate, manager string) string {
+	var best *okrScopeCandidate
+	for i := range candidates {
+		c := candidates[i]
+		if c.tenure == "" {
+			continue
+		}
+		if best == nil || scopeCandidateBeats(c, *best, manager) {
+			copy := c
+			best = &copy
+		}
+	}
+	if best != nil {
+		return best.tenure
+	}
+	if manager != "" {
+		return manager
+	}
+	return okrInitialTenure
+}
+
+func scopeCandidateBeats(a, b okrScopeCandidate, manager string) bool {
+	if a.tier != b.tier {
+		return a.tier > b.tier
+	}
+	if !a.updatedAt.Equal(b.updatedAt) {
+		return a.updatedAt.After(b.updatedAt)
+	}
+	if a.revision != b.revision {
+		return a.revision > b.revision
+	}
+	if manager != "" && (a.tenure == manager) != (b.tenure == manager) {
+		return a.tenure == manager
+	}
+	return a.tenure < b.tenure
+}
+
+// resolveTenure is the single authority every read, HTTP route and MCP write goes
+// through. OKRs belong to the direction, not a tenure: an omitted request (or a
+// request naming the live manager tenure) resolves to the direction's single
+// deterministic default scope, whichever tenure created its existing cycle,
+// controls or history. An explicit non-live tenure (including the literal
+// historical "current" when the live manager tenure is a UUID) stays directly
+// addressable for reads without dropping or merging records. A manager lookup
+// failure fails closed.
 func (s *okrStore) resolveTenure(ctx context.Context, direction, requested string) (string, error) {
 	requested = strings.TrimSpace(requested)
 	manager, err := s.managerTenure(ctx, direction)
 	if err != nil {
 		return "", err
 	}
-
-	if requested != "" {
-		if manager == "" || requested != manager {
-			// A client- or term-supplied scope different from the live manager tenure is an explicit
-			// historical/other-term scope. "current" is the legacy stored ID itself and is never rewritten
-			// into the omitted path, so Web board/history can still select it after migration.
-			return requested, nil
-		}
-		// The request names the live manager tenure. Still converge to an unbound legacy scope until the
-		// manager tenure owns state, so HTTP/UI and MCP do not split the same direction across two records.
-		inUse, err := s.tenureInUse(ctx, direction, manager)
-		if err != nil {
-			return "", err
-		}
-		if inUse {
-			return manager, nil
-		}
-		if legacy, err := s.discoverTenure(ctx, direction); err != nil {
-			return "", err
-		} else if legacy != "" {
-			return legacy, nil
-		}
-		return manager, nil
+	if requested != "" && requested != manager {
+		return requested, nil
 	}
-
-	if manager != "" {
-		inUse, err := s.tenureInUse(ctx, direction, manager)
-		if err != nil {
-			return "", err
-		}
-		if inUse {
-			return manager, nil
-		}
-	}
-	return s.discoverTenureOrDefault(ctx, direction)
+	return s.resolveDirectionScope(ctx, direction, manager)
 }
 
-// discoverTenure finds the tenure already present in the OKR records without creating anything. It returns ""
-// when no tenure can be inferred.
-func (s *okrStore) discoverTenure(ctx context.Context, direction string) (string, error) {
-	records, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, okrActivePrefix(direction), okrPrefixEnd(okrActivePrefix(direction)))
+// resolveDirectionScope scans the direction's persisted OKR records (pointers,
+// cycles, controls and guidance — never collection bindings) and applies
+// pickDirectionScope.
+func (s *okrStore) resolveDirectionScope(ctx context.Context, direction, manager string) (string, error) {
+	var candidates []okrScopeCandidate
+
+	pointers, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, okrActivePrefix(direction), okrPrefixEnd(okrActivePrefix(direction)))
 	if err != nil {
 		return "", err
 	}
-	var latest *okrActivePointer
-	for i := range records {
-		pointer, err := okrDecode[okrActivePointer](&records[i])
+	for i := range pointers {
+		pointer, err := okrDecode[okrActivePointer](&pointers[i])
 		if err != nil {
 			return "", err
 		}
 		if pointer.TenureID == "" {
 			continue
 		}
-		if latest == nil || pointer.UpdatedAt.After(latest.UpdatedAt) {
-			copy := pointer
-			latest = &copy
+		tier := okrScopeOpenCycle
+		if pointer.CycleID != "" {
+			snapshot, _, err := s.cycle(ctx, direction, string(pointer.TenureID), string(pointer.CycleID))
+			if err != nil {
+				return "", err
+			}
+			if snapshot.Cycle.Status == okr.CycleStatusActive {
+				tier = okrScopeActiveCycle
+			}
 		}
+		candidates = append(candidates, okrScopeCandidate{
+			tenure:    string(pointer.TenureID),
+			tier:      tier,
+			updatedAt: pointer.UpdatedAt,
+		})
 	}
-	if latest != nil {
-		return string(latest.TenureID), nil
+	if len(candidates) > 0 {
+		return pickDirectionScope(candidates, manager), nil
 	}
-	// Before the first cycle there may already be an explicit controls record. When it is unambiguous, keep using
-	// that tenure for subsequent writes that omit tenure_id.
+
+	cycles, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, okrDirectionCyclePrefix(direction), okrPrefixEnd(okrDirectionCyclePrefix(direction)))
+	if err != nil {
+		return "", err
+	}
+	for i := range cycles {
+		snapshot, err := okrDecode[okrwire.CycleSnapshot](&cycles[i])
+		if err != nil {
+			return "", err
+		}
+		if snapshot.Cycle.TenureID == "" {
+			continue
+		}
+		updatedAt := snapshot.UpdatedAt
+		if updatedAt.IsZero() {
+			updatedAt = snapshot.Cycle.PeriodEnd
+		}
+		if updatedAt.IsZero() {
+			updatedAt = snapshot.Cycle.PeriodStart
+		}
+		candidates = append(candidates, okrScopeCandidate{
+			tenure:    string(snapshot.Cycle.TenureID),
+			tier:      okrScopeCycleHistory,
+			updatedAt: updatedAt,
+			revision:  snapshot.Revision,
+		})
+	}
+	if len(candidates) > 0 {
+		return pickDirectionScope(candidates, manager), nil
+	}
+
 	controlRecords, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, okrControlsPrefix(direction), okrPrefixEnd(okrControlsPrefix(direction)))
 	if err != nil {
 		return "", err
 	}
-	tenures := map[okrwire.TenureID]struct{}{}
 	for i := range controlRecords {
 		controls, err := okrDecode[okrwire.ControlsState](&controlRecords[i])
 		if err != nil {
 			return "", err
 		}
-		if controls.TenureID != "" {
-			tenures[controls.TenureID] = struct{}{}
+		if controls.TenureID == "" {
+			continue
 		}
+		candidates = append(candidates, okrScopeCandidate{
+			tenure:   string(controls.TenureID),
+			tier:     okrScopeMetadata,
+			revision: controls.Revision,
+		})
 	}
-	if len(tenures) == 1 {
-		for tenure := range tenures {
-			return string(tenure), nil
-		}
-	}
-	cycleRecords, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, okrDirectionCyclePrefix(direction), okrPrefixEnd(okrDirectionCyclePrefix(direction)))
+
+	guidanceRecords, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, okrGuidancePrefix(direction), okrPrefixEnd(okrGuidancePrefix(direction)))
 	if err != nil {
 		return "", err
 	}
-	for i := range cycleRecords {
-		cycle, err := okrDecode[okrwire.CycleSnapshot](&cycleRecords[i])
+	for i := range guidanceRecords {
+		guidance, err := okrDecode[okrwire.GuidanceRecord](&guidanceRecords[i])
 		if err != nil {
 			return "", err
 		}
-		if cycle.Cycle.TenureID != "" {
-			tenures[cycle.Cycle.TenureID] = struct{}{}
+		if guidance.TenureID == "" {
+			continue
 		}
+		candidates = append(candidates, okrScopeCandidate{
+			tenure:    string(guidance.TenureID),
+			tier:      okrScopeMetadata,
+			updatedAt: guidance.UpdatedAt,
+			revision:  guidance.Revision,
+		})
 	}
-	if len(tenures) == 1 {
-		for tenure := range tenures {
-			return string(tenure), nil
-		}
-	}
-	return "", nil
-}
 
-func (s *okrStore) discoverTenureOrDefault(ctx context.Context, direction string) (string, error) {
-	tenure, err := s.discoverTenure(ctx, direction)
-	if err != nil {
-		return "", err
-	}
-	if tenure != "" {
-		return tenure, nil
-	}
-	return okrInitialTenure, nil
+	return pickDirectionScope(candidates, manager), nil
 }
 
 func (s *okrStore) controls(ctx context.Context, direction, tenure string) (okrwire.ControlsState, modapi.RecordRevision, error) {
@@ -747,6 +786,9 @@ type okrCyclePrepareOptions struct {
 	acceptTarget bool
 	// skipPointer lets rollover prepare the old and new cycles before writing one explicitly checked pointer op.
 	skipPointer bool
+	// preserveLegacySeries allows lifecycle-only rollover transitions on an already-stored cycle whose series
+	// predate the required ExpectedCadence rule.
+	preserveLegacySeries bool
 }
 
 type okrCyclePreparation struct {
@@ -788,7 +830,15 @@ func (s *okrStore) prepareCycleSave(ctx context.Context, in okrwire.CycleSaveReq
 		return okrCyclePreparation{}, okrInvalidf("cycle direction does not match the path direction")
 	}
 	if cycle.TenureID != "" && string(cycle.TenureID) != tenure {
-		return okrCyclePreparation{}, okrInvalidf("cycle tenure does not match the requested tenure")
+		manager, managerErr := s.managerTenure(ctx, direction)
+		if managerErr != nil {
+			return okrCyclePreparation{}, managerErr
+		}
+		requested := strings.TrimSpace(string(in.TenureID))
+		liveRequest := requested == "" || (manager != "" && requested == manager)
+		if !liveRequest || manager == "" || string(cycle.TenureID) != manager {
+			return okrCyclePreparation{}, okrInvalidf("cycle tenure does not match the requested tenure")
+		}
 	}
 	cycle.DirectionID = okrwire.DirectionID(direction)
 	cycle.TenureID = okrwire.TenureID(tenure)
@@ -833,8 +883,14 @@ func (s *okrStore) prepareCycleSave(ctx context.Context, in okrwire.CycleSaveReq
 	}
 	seriesIDs := make(map[okrwire.SeriesID]struct{}, len(series))
 	for i := range series {
-		if err := series[i].Validate(); err != nil {
-			return okrCyclePreparation{}, okrInvalidf("%v", err)
+		var validateErr error
+		if opts.preserveLegacySeries {
+			validateErr = series[i].ValidateStored()
+		} else {
+			validateErr = series[i].Validate()
+		}
+		if validateErr != nil {
+			return okrCyclePreparation{}, okrInvalidf("%v", validateErr)
 		}
 		if _, ok := metricIDs[series[i].MetricID]; !ok {
 			return okrCyclePreparation{}, okrInvalidf("series %s refers to unknown metric %s", series[i].ID, series[i].MetricID)

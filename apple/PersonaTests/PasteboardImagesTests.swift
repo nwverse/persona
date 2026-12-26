@@ -9,6 +9,51 @@ import XCTest
 /// main actor, returning to the app looks again, and take/dismiss handle only the copy the user acted on. Readers are
 /// gated to pin ordering without timing sleeps.
 @MainActor final class PasteboardImagesTests: XCTestCase {
+    func testHiddenShortcutSkipsInitialCopyAndForegroundReadsUntilEnabled() async {
+        let board = FakePasteboard()
+        let center = NotificationCenter()
+        board.set(hasText: true, changeCount: 1)
+        let model = PasteboardImages(center: center, read: board.read, observing: false)
+        center.post(name: UIPasteboard.changedNotification, object: nil)
+        center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        await model.idle()
+        XCTAssertEqual(board.readCount, 0)
+        XCTAssertNil(model.offer)
+
+        model.setObserving(true)
+        await model.idle()
+        XCTAssertEqual(model.offer, .text)
+        model.setObserving(false)
+        XCTAssertNil(model.offer)
+        XCTAssertNil(model.offerCount)
+        board.set(hasImages: true, changeCount: 2)
+        center.post(name: UIPasteboard.changedNotification, object: nil)
+        center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        await model.idle()
+        XCTAssertEqual(board.readCount, 1)
+        model.setObserving(true)
+        await model.idle()
+        XCTAssertEqual(model.offer, .image)
+        XCTAssertEqual(model.offerCount, 2)
+    }
+
+    func testHidingDuringReadDropsSnapshotAndPendingRefresh() async {
+        let (model, board, center) = makeModel()
+        await model.idle()
+        board.set(hasImages: true, changeCount: 1)
+        let gate = board.gateNextRead()
+        center.post(name: UIPasteboard.changedNotification, object: nil)
+        await fulfillment(of: [gate.started], timeout: 2)
+        center.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        let reads = board.readCount
+        model.setObserving(false)
+        gate.proceed.signal()
+        await model.idle()
+        XCTAssertEqual(board.readCount, reads)
+        XCTAssertNil(model.offer)
+        XCTAssertFalse(board.gateTimedOut)
+    }
+
     func testPictureCopiedElsewhereIsOfferedWithoutReadingOnMain() async {
         let (model, board, center) = makeModel()
         await model.idle()
@@ -336,6 +381,18 @@ import XCTest
         XCTAssertEqual(board.readCount, reads + 1)
         XCTAssertTrue(model.offered)
         XCTAssertFalse(board.gateTimedOut)
+    }
+
+    func testUnfocusedPlaceholderDoesNotAccessTheClipboardObserver() {
+        var reads = 0
+        func offer() -> PasteboardImages.Offer? {
+            reads += 1
+            return .text
+        }
+        XCTAssertNil(ComposerPastePlaceholder.activeOffer(focused: false, offer: offer(), supportsImage: true))
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(ComposerPastePlaceholder.activeOffer(focused: true, offer: offer(), supportsImage: true), .text)
+        XCTAssertEqual(reads, 1)
     }
 
     func testPastePlaceholderOfferEligibilityAndMetadata() {
