@@ -2,7 +2,10 @@ package rolepipeline
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -107,28 +110,30 @@ func TestOnlyAStageOfItsOwnRunsElsewhere(t *testing.T) {
 	}
 }
 
-// A review that nothing on the computer can run read-only is blocked with that said, not as a decision to make. What an
-// Agent reports as blocked, or any other failure to start, reads as before.
-func TestReviewWithoutAReadonlyAgentSaysSo(t *testing.T) {
-	refused := &rpc.Error{Code: "readonly_unsupported", Message: "Antigravity cannot enforce read-only access on box."}
-	none := &assistantwire.NoReadonlyAgentError{Refusal: refused}
+// A review that was refused before it started says so on the card and to whoever asked for it: why, that trying again gives
+// the same answer, and never the refusal's own words, which are for an Agent that plans tasks. What an Agent reports as
+// blocked, and a failure that may pass by itself, read as before.
+func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
+	refused := &rpc.Error{Code: "readonly_unsupported", Message: "Antigravity cannot enforce read-only access on box. Plan the task writable (readonly false)."}
+	model := &assistantwire.LaunchRefusalError{Code: assistantwire.LaunchFailModelNotFound, Message: "The model review-large is not available here."}
+	const needsYou, again = "is blocked and needs your decision", "Trying again gives the same answer"
+	start := func(refusal error) func(h *reviewStartHost, p *assistantwire.RolePipeline) error {
+		return func(h *reviewStartHost, p *assistantwire.RolePipeline) error {
+			h.refusal = refusal
+			return HandoffStage(t.Context(), h, "t1", p, 2)
+		}
+	}
 	for _, tc := range []struct {
-		name, want string
-		stop       func(h *reviewStartHost, p *assistantwire.RolePipeline) error
+		name, want, kind string
+		status           int
+		stop             func(h *reviewStartHost, p *assistantwire.RolePipeline) error
 	}{
-		{"no Agent can", "@review needs an Agent that can be held to read-only", func(h *reviewStartHost, p *assistantwire.RolePipeline) error {
-			h.refusal = none
-			return HandoffStage(t.Context(), h, "t1", p, 2)
-		}},
-		{"the Agent chosen for it cannot", "is blocked and needs your decision", func(h *reviewStartHost, p *assistantwire.RolePipeline) error {
-			h.refusal = refused
-			return HandoffStage(t.Context(), h, "t1", p, 2)
-		}},
-		{"another failure", "is blocked and needs your decision", func(h *reviewStartHost, p *assistantwire.RolePipeline) error {
-			h.refusal = errors.New("the computer is offline")
-			return HandoffStage(t.Context(), h, "t1", p, 2)
-		}},
-		{"the reviewer reports it", "is blocked and needs your decision", func(h *reviewStartHost, _ *assistantwire.RolePipeline) error {
+		{"no Agent can", "@review needs an Agent that can be held to read-only", "no_readonly_agent", 409, start(&assistantwire.NoReadonlyAgentError{Refusal: refused})},
+		{"the Agent chosen for it cannot", "the Agent chosen for @review cannot be held to read-only", "agent_not_readonly", 409, start(fmt.Errorf("choose the Agent: %w", refused))},
+		{"its model is not there", "Stage 3 (@review) did not start: The model review-large is not available here. Trying", "launch_refused", 409, start(model)},
+		{"a failure that may pass", needsYou, "start_refused", 503, start(errors.New("dial /secret/path: timeout"))},
+		{"another Agent refusal", needsYou, "start_refused", 503, start(&rpc.Error{Code: "adapter_busy", Message: "busy"})},
+		{"the reviewer reports it", needsYou, "", 0, func(h *reviewStartHost, _ *assistantwire.RolePipeline) error {
 			_, _, err := h.ApplyReceipt(t.Context(), "t1", assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptBlocked, Summary: refused.Message}, 0, time.Now())
 			return errors.Join(err, errors.New("reported"))
 		}},
@@ -136,20 +141,42 @@ func TestReviewWithoutAReadonlyAgentSaysSo(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := atReview(t)
 			p, _ := h.snapshot()
-			if err := tc.stop(h, p); err == nil {
+			err := tc.stop(h, p)
+			if err == nil {
 				t.Fatal("the stage went on")
 			}
 			p, _ = h.snapshot()
 			if p.State != assistantwire.RolePipelineNeedsUser || h.startCalls != 0 {
 				t.Fatalf("state %s, %d started", p.State, h.startCalls)
 			}
-			if got := reason(p); !strings.Contains(got, tc.want) || p.Attempts[len(p.Attempts)-1].Reason != "blocked" {
-				t.Fatalf("reason = %q, want %q", got, tc.want)
+			last := p.Attempts[len(p.Attempts)-1]
+			got := reason(p)
+			if !strings.Contains(got, tc.want) || strings.Contains(got, again) != (tc.status == 409) || strings.Contains(got, "readonly false") || last.Reason != "blocked" || last.NotStarted != tc.kind {
+				t.Fatalf("reason = %q (%s), want %q (%s)", got, last.NotStarted, tc.want, tc.kind)
+			}
+			if tc.status != 0 {
+				if !stageNotStarted(p) {
+					t.Fatal("its supervisor cannot hand in the result")
+				}
+				rec := httptest.NewRecorder()
+				WriteHTTPError(rec, err, "en")
+				var body struct{ Code, Error string }
+				if e := json.Unmarshal(rec.Body.Bytes(), &body); e != nil || rec.Code != tc.status {
+					t.Fatalf("answered %d %s, %v", rec.Code, rec.Body, e)
+				}
+				if told := body.Code == "pipeline_stage_not_started" && body.Error == got; told != (tc.status == 409) || strings.Contains(body.Error, "/secret/path") {
+					t.Fatalf("answered %+v, the card says %q", body, got)
+				}
+				rec = httptest.NewRecorder()
+				WriteHTTPError(rec, err, "zh-Hans")
+				if tc.status == 409 && (!strings.Contains(rec.Body.String(), "阶段 3") || !strings.Contains(rec.Body.String(), "再试还会一样")) {
+					t.Fatalf("answered %s", rec.Body)
+				}
 			}
 			// Blocked again without an attempt of its own: a start that nothing answered.
 			later := Clone(p)
 			later.BlockedAt = later.BlockedAt.Add(time.Minute)
-			if got := reason(later); !strings.Contains(got, "is blocked and needs your decision") {
+			if got := reason(later); !strings.Contains(got, needsYou) {
 				t.Fatalf("the reason outlived its attempt: %q", got)
 			}
 			if _, err := PrepareResume(p, time.Now()); err != nil {

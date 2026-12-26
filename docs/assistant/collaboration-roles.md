@@ -195,7 +195,11 @@ The same transitions are available over REST for apps and tests:
 | `POST /api/v1/todos/{id}/pipeline/cancel` | stop it |
 
 Every write is compare-and-set on the row's revision, so a receipt based on a stale view is refused (`pipeline_conflict`)
-and retried once. The document survives a Manager restart because the row is the state. Pipeline summaries include a `revision` field
+and retried once. A stage whose Agent is refused before anything starts, for a reason that stays until somebody changes
+something (no Agent there can be held to read-only, the role's own Agent cannot, or its launch cannot run there), answers
+409 `pipeline_stage_not_started` with that reason and that trying again gives the same answer. The blocked card
+(`human_reason`) says the same; the refusal's own words stay in the technical details. A failure that may pass by itself
+stays a 503. The document survives a Manager restart because the row is the state. Pipeline summaries include a `revision` field
 additive to the Task wire contract (N-1 compatible: older managers omit it and clients fall back to `updated_at` and
 field comparison); `effective_state` also includes the additive `blocked` value.
 
