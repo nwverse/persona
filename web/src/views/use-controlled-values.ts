@@ -1,7 +1,7 @@
 import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { sameValue } from "../lib/stable-lines";
 
-const noopSubscribe = () => () => {};
+export const noopSubscribe = () => () => {};
 
 // Version each observed scope change so a callback from the first A cannot act on a later A after A → B → A.
 export function useTrackedScope(

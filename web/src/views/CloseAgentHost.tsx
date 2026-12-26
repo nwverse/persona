@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { onOpenCloseAgent } from "../lib/close-agent";
 import { machineWithHub } from "../lib/mesh";
-import { useCachedExternalValue, useTrackedScope } from "./use-controlled-values";
+import { noopSubscribe, useCachedExternalValue, useTrackedScope } from "./use-controlled-values";
 import { useStore } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
 import type { CloseAgentDialogProps } from "./chat/CloseAgentDialog";
@@ -67,7 +67,6 @@ export interface CloseAgentHostProps {
   deps?: CloseAgentHostDeps;
 }
 
-const noopSubscribe = () => () => {};
 const EMPTY_MACHINES: readonly Machine[] = [];
 
 function DefaultMachinesBridge({ render }: { render: (machines: readonly Machine[]) => ReactNode }) {

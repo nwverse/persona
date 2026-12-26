@@ -15,7 +15,7 @@ import { CLEAR_MAIN_FEATURE, clearMainContext, useMainClearing } from "../lib/ma
 import { formerMainMenuItems, useFormerMainChats } from "../lib/former-main";
 import { leaderOrderAfterStep, saveLeaderOrder } from "../lib/leader-order-save";
 import { navigate, routeAt, type Route } from "../lib/router";
-import { useCachedExternalValue, useTrackedScope } from "./use-controlled-values";
+import { noopSubscribe, useCachedExternalValue, useTrackedScope } from "./use-controlled-values";
 import { channelChoice } from "../lib/labs-catalog";
 import { getState, hubHas, useStore } from "../lib/store";
 import { hue } from "../lib/extension-ui-colors";
@@ -178,8 +178,6 @@ export interface ConversationRowMenuProps {
   onNavigate?: () => void;
   deps?: ConversationRowMenuDeps;
 }
-
-const noopSubscribe = () => () => {};
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return value !== null && (typeof value === "object" || typeof value === "function") && typeof (value as PromiseLike<unknown>).then === "function";
