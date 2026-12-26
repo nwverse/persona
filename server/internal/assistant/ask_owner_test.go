@@ -306,19 +306,19 @@ func TestAgentCardSupervisionDefaultMainOnly(t *testing.T) {
 	}
 }
 
-// A quiet task pushes nothing of its Agents, but for a shared Codex's plan: nobody else can answer it. It rings once, without what
-// the plan says, and not when the owner muted the Agent.
+// A quiet task pushes nothing of its Agents, but for a shared Codex's plan: nobody else can answer it. It rings once, for the main
+// conversation and without what the plan says, and not when the owner muted the Agent. The supervisor is told either way.
 func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	todo := e.todo
 	todo.Quiet = true
 	putTodo(e.s, todo)
-	card := func(id, kind, tool string) proto.Interaction {
+	card := func(id, kind, tool, plan string) proto.Interaction {
 		ix := askQuestion(id, "worker-1")
-		ix.Agent, ix.Kind, ix.ToolName, ix.Plan, ix.SessionTitle = "codex", kind, tool, "1. Read the notes", "Worker"
+		ix.Agent, ix.Kind, ix.ToolName, ix.Plan, ix.SessionTitle = "codex", kind, tool, plan, "Worker"
 		return ix
 	}
-	plan, question := card("ix_0a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode"), card("codex-quiet", proto.IxQuestion, "request_user_input")
+	plan, question := card("ix_0a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode", "1. Read the notes"), card("codex-quiet", proto.IxQuestion, "request_user_input", "")
 	rang := func(id string) []Notification {
 		return slices.DeleteFunc(e.f.pushed(), func(p Notification) bool { return p.CardID != id && (p.Interaction == nil || p.Interaction.ID != id) })
 	}
@@ -327,11 +327,11 @@ func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	e.raise(plan)
 	waitFor(t, "the plan is pushed", func() bool { return len(rang(plan.ID)) == 1 })
 	setMutes(e.s, Pins{Sessions: []string{"mac/worker-1"}})
-	muted := card("ix_1a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode")
-	muted.Plan = "1. Sort the pages"
+	muted := card("ix_1a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode", "1. Sort the pages")
 	e.raise(muted)
-	e.noticeWith("lead1", "Sort the pages") // nobody rang: its supervisor is told, as of any card of a quiet task
-	if got := rang(plan.ID); len(got) != 1 || len(rang(question.ID))+len(rang(muted.ID)) != 0 || got[0].Interaction != nil ||
+	e.noticeWith("lead1", "Read the notes")
+	e.noticeWith("lead1", "Sort the pages")
+	if got := rang(plan.ID); len(got) != 1 || len(rang(question.ID))+len(rang(muted.ID)) != 0 || got[0].Interaction != nil || got[0].DeviceID != "server" || got[0].SessionID != "conv1" ||
 		!strings.Contains(got[0].Body, todo.Title) || strings.Contains(string(mustJSON(got)), "Read the notes") {
 		t.Fatalf("pushed for the plan %+v, for the question %+v, for the muted plan %+v", got, rang(question.ID), rang(muted.ID))
 	}

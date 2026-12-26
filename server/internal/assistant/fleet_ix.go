@@ -421,27 +421,28 @@ func (s *Service) tell(ix proto.Interaction) {
 	if s.quietSession(ix.MachineID, ix.SessionID) {
 		// A quiet task's question is no push, bot card or channel message: the main conversation is told (#1731).
 		go func() {
-			if !s.quietPlanRang(ix) {
-				s.InteractionRaised(context.Background(), InteractionRaised{Interaction: ix})
-			}
+			s.InteractionRaised(context.Background(), InteractionRaised{Interaction: ix})
+			s.pushQuietPlan(ix)
 		}()
 		return
 	}
 	s.tellUser(ix, true)
 }
 
-// quietPlanRang is the one push of a quiet task's card (cardpolicy.QuietPlan): once, with no button and no reminder, and taken back
-// with the card. False when there is none, or no device took it: the main conversation is told then. Without this function
-// and its call every card of a quiet task is quiet.
-func (s *Service) quietPlanRang(ix proto.Interaction) bool {
+// pushQuietPlan is the one push of a quiet task's card, a plan that only the owner can answer (cardpolicy.QuietPlan), and says whether
+// ix is one. It names the main conversation: the apps show no push about a quiet task's own, and what the owner sends back from
+// one there would take the plan back. Once for a card, whoever asks again, and taken back with it. Without its calls every
+// card of a quiet task is quiet.
+func (s *Service) pushQuietPlan(ix proto.Interaction) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	title, body, ok := cardpolicy.QuietPlan(s.lang(ctx), ix)
-	if _, hushed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID); !ok || hushed || s.muted(ix.MachineID, ix.SessionID) {
-		return false
+	_, hushed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID)
+	if _, waits := s.pendingUnroutedIx(ix.ID); ok && waits && !hushed && !s.muted(ix.MachineID, ix.SessionID) {
+		machine, main := s.mainChat(ctx)
+		s.push(withCard(ctx, cardAgentCardsToOwner), Notification{CardID: ix.ID, DeviceID: machine, SessionID: main, Subtitle: s.machineName(ix.MachineID), Title: title, Body: body})
 	}
-	res, err := s.pushResult(withCard(ctx, cardAgentCardsToOwner), Notification{CardID: ix.ID, DeviceID: ix.MachineID, SessionID: ix.SessionID, Subtitle: s.machineName(ix.MachineID), Title: title, Body: body})
-	return err == nil && !res.Held && (res.Devices == nil || *res.Devices+res.Kept > 0)
+	return ok
 }
 
 // tellApps makes card ix the user's on the apps (pending.told), named with its task; the card as told.
