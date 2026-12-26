@@ -10,10 +10,21 @@ export interface AutoComputer {
   state: PlacementLoadState<PlacementRecommendResponse>;
   /** The last answer's while the next is read, so Auto and its name don't come and go. */
   recommendations: PlacementRecommendation[] | undefined;
+  /** The launcher that answer is about. */
+  answeredFor: string;
   /** The hub's best computer, "" for none. */
   best: string;
   /** The one Auto runs on: `stayOn` while it is online, else the best. */
   target: string;
+}
+
+/** Whether a computer was ruled out because the launcher asked about was not found there. */
+export const lacksLauncher = (rec: PlacementRecommendation | undefined) => Boolean(rec?.exclusions?.some((x) => x.key === "launcher_missing"));
+
+/** Whether none of the online computers has the launcher that was asked about. */
+export function foundNowhere(recs: readonly PlacementRecommendation[] | undefined): boolean {
+  const online = (recs ?? []).filter((r) => !r.exclusions?.some((x) => x.key === "offline"));
+  return online.length > 0 && online.every(lacksLauncher);
 }
 
 export function useAutoComputer({ enabled, launcher, headers, scope, online, stayOn }: {
@@ -30,12 +41,12 @@ export function useAutoComputer({ enabled, launcher, headers, scope, online, sta
 }): AutoComputer {
   const request = useMemo(() => (launcher === undefined ? null : { launcher }), [launcher]);
   const read = usePlacementRecommend(request, { enabled, headers });
-  const last = useRef<{ scope: string; data: PlacementRecommendResponse } | null>(null);
-  if (read.data) last.current = { scope, data: read.data };
+  const last = useRef<{ scope: string; launcher: string; data: PlacementRecommendResponse } | null>(null);
+  if (read.data) last.current = { scope, launcher: launcher ?? "", data: read.data };
   else if (!enabled || read.status !== "loading" || last.current?.scope !== scope) last.current = null;
   const data = last.current?.data;
   const recommendations = data?.recommendations;
   const known = (id: string | undefined) => (id && online.some((m) => m.id === id) ? id : "");
   const best = known(data?.auto_machine_id);
-  return { state: read, recommendations, best, target: known(stayOn) || best };
+  return { state: read, recommendations, answeredFor: last.current?.launcher ?? "", best, target: known(stayOn) || best };
 }

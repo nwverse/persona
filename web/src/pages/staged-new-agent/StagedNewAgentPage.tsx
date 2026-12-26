@@ -15,7 +15,7 @@ import { useScopedMachines } from "../../lib/current-assistant";
 import { CODEX_APP_SOURCE, projectsFolder, startsInDesktopApp } from "../../lib/desktop-start";
 import type { DraftImage } from "../../lib/drafts";
 import { currentHosts, engineName, startHosts } from "../../lib/engines";
-import { plainEngine, runtimeLabel } from "../../lib/execution";
+import { pickOfSpec, plainEngine, routeLauncher, runtimeLabel, type CombinationVerdict, type ExecutionSpec } from "../../lib/execution";
 import { isWindowsDriveRoot, normalizeWindowsFolder, orderRecentFolders, pathBreadcrumbs } from "../../lib/folder-picker";
 import { baseName, shortPath } from "../../lib/format";
 import { MAX_PICTURE_SOURCE } from "../../lib/image-limits";
@@ -29,6 +29,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import type { ContextRef } from "../../lib/links";
 import { machinePath } from "../../lib/machine-route";
 import { defaultManager, otherManager, stampedHeaders, useKnownDefault } from "../../lib/manager-choice";
+import type { PlacementRecommendation } from "../../lib/machine-resources";
 import { modelPurpose, modelSummary, type ModelBinding } from "../../lib/model-config";
 import type { ModelPickerIntent } from "../../lib/model-switch";
 import { browserStartKeys, launchAgent, type NewAgentPreset } from "../../lib/new-agent";
@@ -79,6 +80,8 @@ import { ForwardBar } from "../../views/chat/ForwardBar";
 import { UltracodeStartRow } from "../../views/chat/UltracodeControls";
 import { resolveComposerLayout } from "../../views/chat/composer-layout/resolve";
 import { ExecutionCheck } from "../../views/execution/ExecutionCheck";
+import { useExecutionCatalog } from "../../views/execution/hooks";
+import { blockedText, specText } from "../../views/execution/VerdictNote";
 import { LauncherBlockedHelp } from "../../views/LauncherBlockedHelp";
 import { useAddComputer } from "../../views/machines/AddComputerEntry";
 import { NewAgentModel, useModelList } from "../../views/NewAgentModel";
@@ -99,7 +102,8 @@ import { MachineRecommendationStrip, MachineSelector, type MachineChipOption } f
 import { MoreOptionsSelector } from "./MoreOptionsPopover";
 import { PermissionModeControl } from "./PermissionModeControl";
 import { RecentSetupsGrid } from "./RecentSetupsGrid";
-import { useAutoComputer } from "./useAutoComputer";
+import { StartProblem } from "./StartProblem";
+import { foundNowhere, lacksLauncher, useAutoComputer } from "./useAutoComputer";
 import { useFirstMessageDraft } from "./useFirstMessageDraft";
 
 const ForwardGroupBar = lazyPage(() => import("../../views/chat/ForwardGroup").then((m) => m.ForwardGroupBar));
@@ -209,6 +213,7 @@ export function StagedNewAgentPage({
   const [tiers, setTiers] = useState<PickerTier[]>([]);
   const [tier, setTier] = useState<PickerTier | null>(null);
   const [execBlocked, setExecBlocked] = useState(false);
+  const [execBlock, setExecBlock] = useState<CombinationVerdict | null>(null);
   const [dropped, setDropped] = useState<{ name: string; computer: string; engine?: string } | null>(null);
   const hostCarry = useRef<(ModelChoice & { tier: PickerTier | null }) | null>(null);
   const readThisTime = useRef(new Set<string>());
@@ -316,17 +321,20 @@ export function StagedNewAgentPage({
   const [newAgentLauncher, setNewAgentLauncher] = useState<string>();
   const askedLauncher = useRef<string | undefined>(undefined);
   if (askedLauncher.current === undefined || (launchersOf === mid && !loadingModels)) {
-    askedLauncher.current = (explicitRoute ? agySpecAccount(executionRoute) : unified && launcher) || newAgentLauncher;
+    askedLauncher.current = (explicitRoute ? agySpecAccount(executionRoute) || routeLauncher(executionRoute) : unified && launcher) || newAgentLauncher;
   }
+  // A gateway's route names no launcher the hub could be asked about: its answer is then about another engine.
+  const askedForThis = !explicitRoute || Boolean(agySpecAccount(executionRoute) || routeLauncher(executionRoute));
   const [autoStaysOn, setAutoStaysOn] = useState("");
   /** The computer was changed by the person, not by Auto (choosing Auto, or the link to its computer, is the person's). */
   const changedByHand = useRef(false);
   /** Something was chosen for this computer: Auto, whose answer can take seconds, no longer leaves it. */
   const holdAuto = () => { if (autoMachine) setAutoStaysOn(mid); };
-  const { state: dispatchState, recommendations: dispatchRecs, best: bestMachineId, target: autoTargetId } = useAutoComputer({
+  const { state: dispatchState, recommendations: dispatchRecs, answeredFor, best: bestMachineId, target: autoTargetId } = useAutoComputer({
     enabled: active && !none, launcher: askedLauncher.current, headers: dispatchHeaders, scope: `${credential}|${purposeManager ?? ""}`,
     online, stayOn: autoMachine && autoStaysOn === mid ? mid : "",
   });
+  const answeredEngine = askedForThis && plainEngine(answeredFor) ? runtimeLabel(answeredFor) : "";
 
   const setMid = (next: string) => {
     changedByHand.current = true;
@@ -1309,6 +1317,9 @@ export function StagedNewAgentPage({
     [machines, dispatchRecs],
   );
   const autoTargetName = resolveAutoMachineName(autoTargetId, undefined, dispatchRecs, machines);
+  /** What the hub says of a computer, a missing engine by its product name; nothing of an engine this start doesn't run. */
+  const recommendationText = (rec: PlacementRecommendation | undefined) => !lacksLauncher(rec) ? formatRecommendationSummary(rec)
+    : !askedForThis ? "" : answeredEngine ? t("newagent.machine_lacks", { engine: answeredEngine }) : formatRecommendationSummary(rec);
   const showAutoChoice = Boolean(autoTargetId && !(workspace && !workspacePicked) && !preset?.machineId && !preset?.workspace);
   const machineChips: MachineChipOption[] = [
     ...(showAutoChoice
@@ -1325,16 +1336,34 @@ export function StagedNewAgentPage({
       const rec = dispatchRecs?.find((r) => r.machine_id === m.id);
       return {
         ...m,
-        headroom: formatRecommendationSummary(rec),
-        eligible: rec ? rec.eligible : m.online,
+        headroom: recommendationText(rec),
+        eligible: rec && (askedForThis || !lacksLauncher(rec)) ? rec.eligible : m.online,
       };
     }),
   ];
   const activeAutoRec = autoTargetId ? dispatchRecs?.find((r) => r.machine_id === autoTargetId) : undefined;
   const activeAutoSummary = formatRecommendationSummary(activeAutoRec);
   const selectedRec = dispatchRecs?.find((r) => r.machine_id === mid);
-  const selectedRecSummary = formatRecommendationSummary(selectedRec);
+  const selectedRecSummary = recommendationText(selectedRec);
   const showMachineRecommendation = !(workspace && !workspacePicked);
+  // This start can't run on this computer: said once, right under the send button (StartProblem), in place of the notes
+  // each part of the page has of it.
+  const { catalog: executionCatalog } = useExecutionCatalog(mid || undefined, active);
+  const cannotRun = !presetUnavailable && (startBlocker?.code === "machine_offline" || startBlocker?.code === "execution_blocked" && execBlock !== null);
+  const waysHere = startBlocker?.code === "execution_blocked" ? execBlock?.alternatives ?? [] : [];
+  const blockReason = execBlock ? blockedText(executionCatalog, { ...execBlock, spec: { ...execBlock.spec, model: execBlock.spec.model || startEffectiveModel } }, mid) : "";
+  const nowhere = Boolean(answeredEngine) && dispatchState.status === "ready" && foundNowhere(dispatchRecs);
+  const problemReason = startBlocker?.code !== "execution_blocked" ? startBlockerText : nowhere ? t("newagent.found_nowhere_else", { reason: blockReason }) : blockReason;
+  const canMove = Boolean(showMachineRecommendation && askedForThis && dispatchState.status === "ready" && bestMachineId && bestMachineId !== mid);
+  const pickExecution = (spec: ExecutionSpec) => {
+    const p = pickOfSpec(spec);
+    pickModel({ ...p, model: p.model ?? "", effort: p.effort ?? "" });
+  };
+  const useBestComputer = () => {
+    if (workspacePicked) clearWorkspace();
+    resetDriveChoices();
+    setMid(AUTO_MACHINE);
+  };
 
   const start = (opts?: { empty?: boolean }) => {
     const emptyLaunch = Boolean(opts?.empty);
@@ -1986,6 +2015,7 @@ export function StagedNewAgentPage({
                         dismiss();
                         navigate(settingsHref("models", null, false, null, "providers"));
                       }}
+                      quiet={cannotRun}
                       onOpenChange={handleModelPanelOpenChange}
                     />
                   </span>
@@ -2022,6 +2052,21 @@ export function StagedNewAgentPage({
               </div>
             </div>
           </div>
+
+          {cannotRun && startBlocker && (
+            <StartProblem
+              code={startBlocker.code}
+              reason={problemReason}
+              moveTo={canMove ? resolveAutoMachineName(bestMachineId, undefined, dispatchRecs, machines) : ""}
+              onMove={() => {
+                useBestComputer();
+                changedByHand.current = false; // the page's own offer, as when Auto moves: no account was left behind here, unless one was picked
+                firstMessage.current?.focus({ preventScroll: true });
+              }}
+              ways={waysHere.map((spec) => specText(executionCatalog, spec) || t("execution.model_default"))}
+              onWay={(i) => { pickExecution({ ...waysHere[i]!, model: waysHere[i]!.model ?? model, effort: waysHere[i]!.effort ?? effort }); firstMessage.current?.focus({ preventScroll: true }); }}
+            />
+          )}
 
           {/* Pre-session Config Strip governed by core/agents.launch-bar */}
           <div
@@ -2085,7 +2130,7 @@ export function StagedNewAgentPage({
             )}
           </div>
 
-          {showMachineRecommendation && (
+          {showMachineRecommendation && !cannotRun && (
             <MachineRecommendationStrip
               dispatchState={dispatchState}
               showAutoChoice={showAutoChoice}
@@ -2096,17 +2141,13 @@ export function StagedNewAgentPage({
               selectedRec={selectedRec}
               selectedRecSummary={selectedRecSummary}
               workspaceLocked={workspaceLocked}
-              engine={!explicitRoute && plainEngine(askedLauncher.current) ? runtimeLabel(askedLauncher.current) : ""}
-              onSelectAuto={() => {
-                if (workspacePicked) clearWorkspace();
-                resetDriveChoices();
-                setMid(AUTO_MACHINE);
-              }}
+              engine={answeredEngine}
+              onSelectAuto={useBestComputer}
             />
           )}
 
           {/* Below-composer status, notes, orchestrator pickers, and execution checks */}
-          {(startBlocker || desktopScratch || presetUnavailable || (presetProject && !desktopProjectId)) && (
+          {(startBlocker && !cannotRun || desktopScratch || presetUnavailable || (presetProject && !desktopProjectId)) && (
             <div className="flex flex-col gap-1 px-1">
               {presetUnavailable ? (
                 <p
@@ -2121,7 +2162,7 @@ export function StagedNewAgentPage({
                     {t("newagent.desktop_unavailable", { app: presetSource === "codex_app" ? "Codex" : "Claude" })}
                   </span>
                 </p>
-              ) : startBlocker ? (
+              ) : startBlocker && !cannotRun ? (
                 <span
                   id="new-agent-start-reason"
                   data-testid="new-agent-start-reason"
@@ -2185,7 +2226,7 @@ export function StagedNewAgentPage({
                 </button>
               </Note>
             )}
-            {runs && models.list === undefined && models.error && !models.loading && (
+            {runs && models.list === undefined && models.error && !models.loading && !cannotRun && (
               <Note data-testid="new-agent-models-failed" icon="warning" tone="orange">{t("newagent.models_failed")}</Note>
             )}
             {presetNeedsModels && (
@@ -2230,6 +2271,7 @@ export function StagedNewAgentPage({
               model={model}
               effort={startIsOrchestrator ? "" : effort}
               onBlocked={setExecBlocked}
+              onBlock={setExecBlock}
               onPick={(p) => pickModel({ ...p, model: p.model ?? "", effort: p.effort ?? "" })}
             />
           </div>
