@@ -290,4 +290,24 @@ describe("ChatView assistant displayLines memoization", () => {
     expect(host.querySelectorAll("[data-virtual-row]").length).toBeGreaterThan(0);
     expect(host.querySelectorAll("[data-virtual-row]").length).toBeLessThan(24);
   });
+
+  it("keeps assistantLines memoized across streaming frames while a turn failure is active", async () => {
+    upsertSession({
+      machine_id: "m", session_id: "main", title: "Persona", status: "working", state: "working", assistant: true,
+      failure_reason: "provider failure",
+    } as Session);
+    await act(async () => {
+      root.render(<ChatView mid="m" sid="main" assistant />);
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(feedSpies.displayLines).toHaveBeenCalledTimes(1);
+    feedSpies.displayLines.mockClear();
+    for (let i = 1; i <= 6; i++) {
+      await act(async () => {
+        transcriptState.update({ streaming: `Failure frame ${i}` });
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(feedSpies.displayLines).not.toHaveBeenCalled();
+    }
+  });
 });
