@@ -1,4 +1,4 @@
-package node
+package doctor
 
 import (
 	"fmt"
@@ -7,7 +7,8 @@ import (
 	"strings"
 )
 
-func updateProcessArgv(pid int) ([]string, error) {
+// ProcessArgv reads pid's kernel argv from /proc/<pid>/cmdline.
+func ProcessArgv(pid int) ([]string, error) {
 	data, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
 	if err != nil {
 		return nil, err
@@ -18,9 +19,9 @@ func updateProcessArgv(pid int) ([]string, error) {
 	return strings.Split(string(data[:len(data)-1]), "\x00"), nil
 }
 
-// processExecPath is the executable the kernel ran for pid: /proc/<pid>/exe (a file replaced on disk since keeps
-// its path, without the kernel's " (deleted)").
-func processExecPath(pid int) (string, error) {
+// ProcessExecPath is the executable the kernel ran for pid: /proc/<pid>/exe
+// (a file replaced on disk since keeps its path, without " (deleted)").
+func ProcessExecPath(pid int) (string, error) {
 	p, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
 	if err != nil {
 		return "", err

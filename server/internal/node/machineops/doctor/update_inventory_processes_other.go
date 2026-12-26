@@ -1,6 +1,6 @@
 //go:build !darwin
 
-package node
+package doctor
 
 import (
 	"context"
@@ -11,11 +11,15 @@ import (
 	"strings"
 )
 
-func ownerProcessArgv(ctx context.Context) (map[int][]string, error) {
+func ownerProcessArgv(ctx context.Context, _ func(int) ([]string, error)) (map[int][]string, error) {
 	data, err := exec.CommandContext(ctx, "/bin/ps", "-ww", "-o", "pid=,command=", "-U", strconv.Itoa(os.Getuid())).Output()
 	if err != nil {
 		return nil, fmt.Errorf("complete owner process inventory unavailable")
 	}
+	return parseOwnerProcessPS(data)
+}
+
+func parseOwnerProcessPS(data []byte) (map[int][]string, error) {
 	out := map[int][]string{}
 	for _, line := range strings.Split(string(data), "\n") {
 		fields := strings.Fields(line)

@@ -294,7 +294,6 @@ var nodeIDMints = map[string]string{
 	"scriptInteractionID":          "an interaction's id",
 	"standby.keep":                 "a spooled hook entry's id",
 	"var processIdentity":          "this node process's instance",
-	"var updateInventoryInstance":  "this node process's update inventory instance",
 }
 
 // TestEveryIDTheNodeMakesIsListed: see nodeIDMints.
