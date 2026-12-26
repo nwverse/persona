@@ -322,14 +322,14 @@ func TestQuietTaskPushesOnlyASharedCodexPlan(t *testing.T) {
 	rang := func(id string) []Notification {
 		return slices.DeleteFunc(e.f.pushed(), func(p Notification) bool { return p.CardID != id && (p.Interaction == nil || p.Interaction.ID != id) })
 	}
-	waitFor(t, "the task is quiet", func() bool { return e.s.quietSession("mac", "worker-1") })
+	e.s.fleet.rep.quiet = map[[2]string]bool{{"mac", "worker-1"}: true} // as a snapshot has it
 	e.raise(question)
 	e.raise(plan)
 	waitFor(t, "the plan is pushed", func() bool { return len(rang(plan.ID)) == 1 })
 	setMutes(e.s, Pins{Sessions: []string{"mac/worker-1"}})
 	muted := card("ix_1a1b2c3d4e5f6071", proto.IxPlan, "ExitPlanMode", "1. Sort the pages")
 	e.raise(muted)
-	e.noticeWith("lead1", "Do not alert them again.")
+	e.noticeWith("lead1", "without a push of your own")
 	e.noticeWith("lead1", "Sort the pages")
 	if got := rang(plan.ID); len(got) != 1 || len(rang(question.ID))+len(rang(muted.ID)) != 0 || got[0].Interaction != nil || got[0].DeviceID != "server" || got[0].SessionID != "conv1" ||
 		!strings.Contains(got[0].Body, todo.Title) || strings.Contains(string(mustJSON(got)), "Read the notes") {

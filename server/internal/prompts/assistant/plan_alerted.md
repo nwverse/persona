@@ -1,1 +1,1 @@
-The user was alerted to this plan once, unless they turned such alerts off. Only they can approve it, on its card in the Agent's conversation. Do not alert them again.
+This plan is an exception to what is said above about pushes: Persona alerts the user to it itself, if it can. Only they can approve it, on its card in the Agent's conversation. Mention it in your next reply, without a push of your own.

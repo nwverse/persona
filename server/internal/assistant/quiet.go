@@ -394,7 +394,7 @@ const (
 	startToldMain = "the main conversation supervises it and is told when it is done or waits for the user, nothing else notifies the user"
 )
 
-// InteractionRaised: an agent of a quiet task asks the user something; the hub pushed nothing.
+// InteractionRaised: an agent of a quiet task asks the user something; the hub pushed nothing of it, but for a plan (pushQuietPlan).
 func (s *Service) InteractionRaised(ctx context.Context, r InteractionRaised) {
 	ix := r.Interaction
 	s.taskPlanApproval()

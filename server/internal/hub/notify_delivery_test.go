@@ -183,18 +183,21 @@ func TestNotifyPushRecipientCounts(t *testing.T) {
 	}
 }
 
-// A push that stands for an Agent's plan is taken as its card would be: a phone that wants no cards gets none. Any other still comes.
-func TestPlanPushFollowsTheSettingForCards(t *testing.T) {
+// A push in the place of an Agent's card is taken as that would be: a phone that wants no cards gets none, and nobody does once it is
+// over. Any other still comes.
+func TestPushForACardFollowsItsSettings(t *testing.T) {
 	h, _ := testLive(t)
 	disablePushGradingForTest(t, h.push)
-	h.reported.interactions = map[string]proto.Interaction{"codex-plan": {ID: "codex-plan", Kind: proto.IxPlan}}
-	for _, cards := range []bool{true, false} {
-		requireNoError(t, h.push.setPrefs("phone", NotifyPrefs{Input: cards}))
-		for card, want := range map[string]bool{"codex-plan": cards, "own-plan": true} {
-			n := assistantwire.Notification{Kind: assistantwire.NotifyPush, ID: card + map[bool]string{true: "-on", false: "-off"}[cards], CardID: card, Title: "Plan awaiting approval"}
-			if out, err := h.deliverPushFrom(assistantwire.AssistantID, n); err != nil || (out.devices > 0) != want {
-				t.Errorf("%s, cards %v: %+v, %v", card, cards, out, err)
-			}
+	h.reported.interactions = map[string]proto.Interaction{"plan": {ID: "plan", Kind: proto.IxPlan}}
+	for i, tc := range []struct {
+		cards, forCard bool
+		card           string
+		devices        int
+	}{{true, true, "plan", 1}, {false, true, "plan", 0}, {true, true, "over", -1}, {false, false, "own", 1}} {
+		requireNoError(t, h.push.setPrefs("phone", NotifyPrefs{Input: tc.cards}))
+		out, err := h.deliverPushFrom(assistantwire.AssistantID, assistantwire.Notification{Kind: assistantwire.NotifyPush, ID: string(rune('a' + i)), CardID: tc.card, ForCard: tc.forCard, Title: "Plan"})
+		if (err != nil) != (tc.devices < 0) || err == nil && out.devices != tc.devices {
+			t.Errorf("%+v: %+v, %v", tc, out, err)
 		}
 	}
 }

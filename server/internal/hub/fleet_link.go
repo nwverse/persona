@@ -1181,15 +1181,7 @@ func (h *Hub) fleetAppCall(ctx context.Context, from string, p assistantwire.App
 
 // ---- the pushes the manager decided on ----
 
-// pushRecordingID is the recording id a manager's push names (assistantwire.Notification.RecordingID), lowercased, or
-// "" when it is not a recording id (a UUID): the push carries it as it is and an app opens it.
-func pushRecordingID(id string) string {
-	id = strings.ToLower(strings.TrimSpace(id))
-	if !clientOpUUID.MatchString(id) {
-		return ""
-	}
-	return id
-}
+var errNoPendingCard = &rpc.Error{Code: devicewire.CodeNoDevice, Message: "an input push is for a pending card the manager reported"}
 
 // deliverPush is deliverPushFrom the assistant the hub starts.
 func (h *Hub) deliverPush(n assistantwire.Notification) error {
@@ -1245,7 +1237,7 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		ix, ok := h.pendingInteraction(n.Interaction.ID)
 		if !ok || cmp.Or(ix.Manager, assistantwire.AssistantID) != from ||
 			ix.Kind == proto.IxScreen && !n.Interaction.CreatedAt.IsZero() && !ix.CreatedAt.Equal(n.Interaction.CreatedAt) {
-			return nil, &rpc.Error{Code: devicewire.CodeNoDevice, Message: "an input push is for a pending card the manager reported"}
+			return nil, errNoPendingCard
 		}
 		o := h.notifyInteractionFor(from, n.ID, ix, n.Subtitle, n.LinkCovered, n.Level, n.RelatedKey, n.Depth, n.Track, n.GateClass)
 		return &o, nil
@@ -1257,6 +1249,13 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 	}
 	switch n.Kind {
 	case assistantwire.NotifyPush: // one with an id shows once, sent again however late (a day recap's push)
+		wants := pushWants{}
+		if n.ForCard { // in the place of a card's own push, which the devices' settings for cards take, and nothing once it is over
+			if _, pending := h.pendingInteraction(n.CardID); !pending {
+				return nil, errNoPendingCard
+			}
+			wants.Kind = "input"
+		}
 		if n.SessionID != "" && h.mutedPushRef(from, n.DeviceID, n.SessionID) {
 			// Match POST /api/v1/notify's mute answer. This is not a grading intercept and spends
 			// no dedup reservation, so notify_user must not describe it as entering Held pushes.
@@ -1291,12 +1290,8 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		if assistantwire.PushLinkOK(n.Link) {
 			policy.link = n.Link // anything else is dropped: the push opens what it would without one
 		}
-		wants := pushWants{}
-		if ix, ok := h.pendingInteraction(n.CardID); ok && ix.Kind == proto.IxPlan {
-			wants.Kind = "input" // it stands for an Agent's plan: a device's settings for cards hold, and so do its quiet hours
-		}
 		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, wants, managerPushCollapseID(from, n.ID),
-			pushRecordingID(n.RecordingID), policy)
+			pushburst.RecordingID(n.RecordingID), policy)
 		out = &o
 	case assistantwire.NotifyDone:
 		o := h.notifyDoneUnder(from, "done", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body,
