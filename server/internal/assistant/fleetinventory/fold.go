@@ -73,6 +73,7 @@ type Entry struct {
 	sessionID             string
 	state                 string
 	isSubagent            bool
+	agentIntroduced       bool
 	parentMachineID       string
 	parentSessionID       string
 	askingParentSessionID string
@@ -117,6 +118,7 @@ func EntriesWithTodos(list []proto.Session, hidden map[string]bool, todoOrigins 
 			sessionID:             s.SessionID,
 			state:                 s.State,
 			isSubagent:            s.IsSubagent,
+			agentIntroduced:       s.IsAgentIntroduced(),
 			parentMachineID:       s.ParentMachineID(),
 			parentSessionID:       s.ParentSessionID,
 			askingParentSessionID: s.AskingParentSessionID(),
@@ -516,7 +518,7 @@ func tabLeadsEntries(list []Entry, counted func(int) bool) map[int]int {
 	var out map[int]int
 	for i := range list {
 		k, ok := member(i)
-		if !ok {
+		if !ok || !list[i].agentIntroduced {
 			continue
 		}
 		if j, has := leads[k]; has && j >= 0 && j != i {
@@ -600,8 +602,10 @@ func sideParents(list []proto.Session, at map[string]int, counted func(int) bool
 // tabLeads finds the tab teams of a machine's list (#5180): for each worker, by its index, its lead's index. A tab is
 // the rows of one space kind, space and slot, both named; a row of the assistant's is in none. Its lead is the one row
 // counted (the listed rows, each id once) in its first pane (pane_index 0) that is no child and not offline; a tab with
-// none or more than one such row has no lead, its Agents peers. Every other counted row of a tab with a lead that is
-// no child (a child folds by its own parent) and not offline (a stopped pane has left the team) is its worker.
+// none or more than one such row has no lead, its Agents peers. Every other counted row of a tab with a lead that an
+// Agent or Persona introduced (proto.Session.IsAgentIntroduced), is no child (a child folds by its own parent) and is
+// not offline (a stopped pane has left the team) is its worker. An Agent the user opened in a split pane is no one's
+// worker: it stays a row of its own (#42305).
 func tabLeads(list []proto.Session, counted func(int) bool) map[int]int {
 	member := func(i int) (tabKey, bool) {
 		s := &list[i]
@@ -629,7 +633,7 @@ func tabLeads(list []proto.Session, counted func(int) bool) map[int]int {
 	var out map[int]int
 	for i := range list {
 		k, ok := member(i)
-		if !ok {
+		if !ok || !list[i].IsAgentIntroduced() {
 			continue
 		}
 		if j, has := leads[k]; has && j >= 0 && j != i {
