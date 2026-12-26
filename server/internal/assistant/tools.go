@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/askvalidation"
@@ -1519,9 +1520,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		sctx, cancel := startContext()
 		defer cancel()
-		// Start with a local placeholder; the model names the returned session in the background.
+		// Start with a local placeholder; when targeting an existing to-do, pass its explicit title instead.
 		title := localTabName(a.Prompt)
 		params := map[string]any{"cwd": a.Cwd, "tab_name": title, "title": title}
+		agentnaming.SetStartTitleOrPlaceholder(params, map[bool]string{true: targetTodo.Title}[targetTodo.ID != ""])
 		if len(a.ModelAliases) != 0 {
 			params["model_aliases"] = a.ModelAliases
 		}
@@ -1538,16 +1540,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		picked := gated
 		launcher := s.models().StartLauncher(ctx, picked)
-		s.models().ApplyResolvedToParams(sctx, resolved, params)
+		s.models().ApplyResolvedToParams(sctx, resolved, params, fit)
 		companion := confirmed == nil && resolved.Host == "companion" && strings.TrimSpace(a.Host) == ""
 		prompt = agentprompt.ApplyAgyMode(fit.Agent, a.AgyMode, prompt)
 		if !a.SkipProjectMemory {
 			prompt = s.withProjectContextForAgent(sctx, am.ID, a.Cwd, self, fit.Agent, prompt)
 		}
 		params["prompt"] = s.withCloseoutBrief(sctx, am.ID, prompt, false)
-		if !models.StartTakesModes(fit.Agent) {
-			delete(params, "permission_mode")
-		} else if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() {
+		if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() && fit.StartMode(proto.ModeBypass) != "" {
 			params["permission_mode"] = "bypassPermissions"
 		}
 		if !models.StartTakesEffort(fit.Agent) {
@@ -1829,7 +1829,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt, task.ID) // an inbox event's conversation: its chain
 		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), startRun)
 		warning := startfailure.AgentStartTaskWarning(closedDuringStart, linkErr)
-		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, resolved.LegacyMode)
+		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, fit.StartMode(resolved.LegacyMode))
 		if rolePipeline != nil && linkErr == nil {
 			// The Agent already runs on the first stage's prompt (a.Prompt above), so write the document without
 			// sending it again and bind this session to Stage 0. Every later receipt advances the same production

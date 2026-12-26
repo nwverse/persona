@@ -8,13 +8,15 @@ import { scopeLayers, webUIPlacementScope, type UIPlacementFormFactor } from "./
 import {
   parseUIPlacementVisibility,
   type UIPlacementBucket,
+  type UIPlacementCountRule,
   type UIPlacementEntry,
   type UIPlacementIndent,
+  type UIPlacementResolvedSource,
   type UIPlacementVisibility,
 } from "./ui-placements-wire";
 
-export type UIPlacementCountRule = "overflow" | "content" | "truncate" | "protected_total" | "none";
-export type UIPlacementEntrySource = "override" | "adopted" | "released";
+export type { UIPlacementCountRule };
+export type UIPlacementEntrySource = UIPlacementResolvedSource;
 
 export interface ResolvedUIPlacementEntry<ID extends string = string> {
   readonly id: ID;
@@ -48,6 +50,8 @@ export interface ReleasedRegionSpec<ID extends string = string> {
   readonly countRule: UIPlacementCountRule;
   readonly limit?: number;
   readonly entries: readonly ReleasedEntrySpec<ID>[];
+  /** Optional disjoint co-orderable groups permuted independently when merging offline effective entries. */
+  readonly orderGroups?: readonly (readonly ID[])[];
   /** True for regions with user-defined dynamic entry IDs (e.g. saved-prompt/fill_draft/<id>). */
   readonly allowDynamicIds?: boolean;
 }
@@ -247,9 +251,25 @@ function resolveRawEntries<ID extends string>(
   }
 
   const overrides = overriddenEntryIds(placements, scope, spec.regionId);
-  const orderedIds: ID[] = spec.allowDynamicIds
-    ? [...liveById.keys()]
-    : orderPlacementGroup(spec.entries.map((item) => item.id), liveById);
+  let orderedIds: ID[];
+  if (spec.allowDynamicIds) {
+    orderedIds = [...liveById.keys()];
+  } else if (spec.orderGroups?.length) {
+    orderedIds = spec.entries.map((item) => item.id);
+    for (const group of spec.orderGroups) {
+      const groupSet = new Set<string>(group);
+      const slots: number[] = [];
+      for (let i = 0; i < orderedIds.length; i++) {
+        if (groupSet.has(orderedIds[i]!)) slots.push(i);
+      }
+      const permuted = orderPlacementGroup(group, liveById);
+      for (let k = 0; k < slots.length && k < permuted.length; k++) {
+        orderedIds[slots[k]!] = permuted[k]!;
+      }
+    }
+  } else {
+    orderedIds = orderPlacementGroup(spec.entries.map((item) => item.id), liveById);
+  }
 
   const entries: ResolvedUIPlacementEntry<ID>[] = orderedIds.map((id) => {
     const live = liveById.get(id);
