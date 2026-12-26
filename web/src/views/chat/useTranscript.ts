@@ -742,6 +742,7 @@ export function useTranscript(mid: string, sid: string, opts: {
     /** Goes with the setItems that puts rows from `first` on in the place of the ones there. */
     const comes = (first?: number) => {
       landed.current = undefined;
+      unread = [];
       setDrawn(coming.current = { first });
     };
     const disownReads = (clearExpanded = true, waiting = false) => {
@@ -2113,6 +2114,7 @@ export function useTranscript(mid: string, sid: string, opts: {
           clearPending("", ticket);
           setNotLive(true);
           setReplacing(false);
+          if (!latest.length) saveShown();
           clearTimeout(emptyConfirmTimer);
           emptyConfirmTimer = window.setTimeout(() => {
             emptyConfirmTimer = undefined;
@@ -2256,8 +2258,12 @@ export function useTranscript(mid: string, sid: string, opts: {
         }
       }
       const pageCtl = new AbortController();
-      let isOver = () => {};
-      const over = new Promise<void>((resolve) => { isOver = resolve; });
+      let over: Promise<void> | undefined;
+      /** Whoever needs the newest page waits from here on, until it has come or this read is over. */
+      const expectNewest = () => {
+        newestRead.came?.();
+        over = newestRead.over = new Promise<void>((resolve) => { newestRead.came = resolve; });
+      };
       const prevPageCtl = activePageCtl;
       activePageCtl = pageCtl;
       if (prevPageCtl && !prevPageCtl.signal.aborted) prevPageCtl.abort();
@@ -2278,16 +2284,12 @@ export function useTranscript(mid: string, sid: string, opts: {
         refused = undefined;
       }
       if (dead) {
-        isOver();
         ownerSignal.removeEventListener("abort", onOuterAbort);
         if (activePageCtl === pageCtl) activePageCtl = undefined;
         if (autoRetryCtl === pageCtl) autoRetryCtl = undefined;
         return false;
       }
-      if (!catchUpSignal) {
-        newestRead.over = over;
-        newestRead.came = isOver;
-      }
+      if (!catchUpSignal) expectNewest();
       if (replacing.current || history.current) void preloadReconcile();
       let autoAborted = false;
       let receivedItems = false;
@@ -2345,6 +2347,7 @@ export function useTranscript(mid: string, sid: string, opts: {
               comes();
               setItems([]); updateHasMore(false);
               setAuthoritative(false); // a page that came over the socket meanwhile is gone with it
+              if (over) expectNewest();
             } else {
               // Untrusted range, same-generation shrink, impossible cursor or a failed lazy module: keep the rendered
               // frame visible and replace it once the authoritative newest page commits.
@@ -2423,8 +2426,10 @@ export function useTranscript(mid: string, sid: string, opts: {
           }
         }
       } finally {
-        if (newestRead.over === over) newestRead.over = undefined;
-        isOver();
+        if (over && newestRead.over === over) {
+          newestRead.over = undefined;
+          newestRead.came?.();
+        }
         ownerSignal.removeEventListener("abort", onOuterAbort);
         if (activePageCtl === pageCtl) activePageCtl = undefined;
         if (autoRetryCtl === pageCtl) autoRetryCtl = undefined;

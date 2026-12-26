@@ -612,6 +612,43 @@ it("what a new history replaced does not come back when the page is read another
   expect(ids()).toBe(row(after));
 });
 
+it("rows of a history before do not come back with those from before a clear", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(13, 14));
+  await act(async () => listener!.items!({ history: "h2", items: [], from_seq: 1, to_seq: 1 } as never));
+  await until(() => calls.length === 1);
+  const after = [item("n13", 135, "user"), item("n14", 145)];
+  await answer({ history: "h2", items: after, to_seq: 145, has_more: true });
+  await act(async () => listener!.items!({ history: "h3", items: [], clear_floor_seq: 150 } as never));
+  await until(() => calls.length === 1);
+  await answer({ history: "h3", items: [], to_seq: 150, has_more: false, clear_floor_seq: 150 });
+  expect(ids()).toBe("");
+  await act(async () => { void shown.loadEarlier({ beforeClear: true }); });
+  await answer({ history: "h3", items: after, to_seq: 150, has_more: false });
+  expect(ids()).toBe(row(after));
+  folded = true;
+  await open();
+  await until(() => calls.length === 1);
+  await fail();
+  expect(ids()).toBe(row(after));
+});
+
+it("what is saved keeps its earlier turns when an empty page cannot be read a second time", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(13, 14));
+  folded = true;
+  await open();
+  await until(() => calls.length === 1);
+  await answer({ history: "h", items: [], to_seq: 141, has_more: false });
+  await until(() => calls.length === 1); // it is asked for again a moment later
+  await fail();
+  await push(15);
+  expect(ids()).toBe(names(13, 14, 15));
+  expect((await savesOnly(names(13, 14, 15))).hasMore).toBe(true);
+});
+
 it("a long chat stays as short as it is drawn when a new history cannot be read", async () => {
   await open();
   await until(() => calls.length === 1);
@@ -665,6 +702,33 @@ it("a caller that waits does not wait again for the next page while that read st
     await answer({ history: "h2", items: page, to_seq: page.at(-1)!.seq, has_more: true });
   }
   expect(ids()).toBe(names(16, 17, 18, 19, 20, 21));
+});
+
+it("a caller that waits is not kept by a read that hangs once another one has brought the page", async () => {
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(8, 9));
+  act(() => { void shown.refresh!(); });
+  calls.pop(); // never answered
+  act(() => { void shown.loadEarlier({ afterNewest: true }); });
+  await act(async () => listener!.items!({ history: "h2", items: [], from_seq: 1, to_seq: 1 } as never));
+  await until(() => calls.length === 1);
+  await answer({ ...newest(10, 11), history: "h2" });
+  await until(() => calls.length === 1);
+  expect(calls[0].path).toContain("before_seq=100");
+});
+
+it("a caller that waits does so for the page that is read after the history has started over", async () => {
+  await leave(turns(7, 8), "agent");
+  await open("agent");
+  await until(() => calls.length === 1 && ids() === names(7, 8));
+  await act(async () => listener!.items!({ ...newest(14, 15), history: "h2" } as never));
+  await answer({ history: "h2", items: turns(9), from_seq: 81, to_seq: 91 });
+  await until(() => calls.length === 1);
+  act(() => { void shown.loadEarlier({ afterNewest: true }); });
+  await answer({ ...newest(16, 17), history: "h2" });
+  await until(() => calls.length === 1);
+  expect(calls[0].path).toContain("before_seq=160");
 });
 
 it("older messages that were asked for before the rows were replaced do not come in", async () => {
