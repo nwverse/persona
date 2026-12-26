@@ -6,6 +6,8 @@ import (
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
 	"math"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -676,5 +678,97 @@ func TestSessionBotWireRoundTrip(t *testing.T) {
 	decoded.SetBot(nil)
 	if decoded.IsBot() || decoded.Hierarchy != nil {
 		t.Fatalf("clearing bot should release empty Hierarchy: %+v", decoded.Hierarchy)
+	}
+}
+
+// TestBotSessionsWireFixtures replays spec/fixtures/bot-sessions/cases.json through appendSession and the reflect
+// reference encoder (checkWire), ensuring every bot and non-bot session row encodes bot, state, awaits_reply,
+// unseen_result, and asks identically on the wire.
+func TestBotSessionsWireFixtures(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "spec", "fixtures", "bot-sessions", "cases.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	var doc struct {
+		Version int `json:"version"`
+		Cases   []struct {
+			Name  string `json:"name"`
+			Input struct {
+				Row    json.RawMessage `json:"row"`
+				SeenAt string          `json:"seen_at"`
+			} `json:"input"`
+			Expected struct {
+				State        string  `json:"state"`
+				AwaitsReply  bool    `json:"awaits_reply"`
+				UnseenResult bool    `json:"unseen_result"`
+				Asks         string  `json:"asks"`
+				Bot          *BotRef `json:"bot"`
+			} `json:"expected"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal %s: %v", path, err)
+	}
+	if doc.Version != 1 || len(doc.Cases) == 0 {
+		t.Fatalf("unexpected fixture header: version=%d cases=%d", doc.Version, len(doc.Cases))
+	}
+	for _, tc := range doc.Cases {
+		t.Run(tc.Name, func(t *testing.T) {
+			var s Session
+			if err := json.Unmarshal(tc.Input.Row, &s); err != nil {
+				t.Fatalf("unmarshal input.row: %v", err)
+			}
+			if tc.Input.SeenAt != "" {
+				seenAt, err := time.Parse(time.RFC3339Nano, tc.Input.SeenAt)
+				if err != nil {
+					t.Fatalf("parse seen_at: %v", err)
+				}
+				s.SeenAt = seenAt
+			}
+			s.State = tc.Expected.State
+			s.AwaitsReply = tc.Expected.AwaitsReply
+			s.UnseenResult = tc.Expected.UnseenResult
+			s.Asks = tc.Expected.Asks
+			if tc.Expected.Bot != nil {
+				s.AsksRead = true
+			}
+			checkWire(t, tc.Name, s)
+
+			wireBytes, ok := appendSession(nil, &s)
+			if !ok {
+				t.Fatalf("appendSession fell back to reflect encoder")
+			}
+			var wire map[string]any
+			if err := json.Unmarshal(wireBytes, &wire); err != nil {
+				t.Fatalf("unmarshal wire: %v", err)
+			}
+			if wire["state"] != tc.Expected.State {
+				t.Errorf("wire state = %#v, want %q", wire["state"], tc.Expected.State)
+			}
+			if got, has := wire["awaits_reply"]; has != tc.Expected.AwaitsReply || (has && got != true) {
+				t.Errorf("wire awaits_reply = (%#v, %v), want %v", got, has, tc.Expected.AwaitsReply)
+			}
+			if got, has := wire["unseen_result"]; has != tc.Expected.UnseenResult || (has && got != true) {
+				t.Errorf("wire unseen_result = (%#v, %v), want %v", got, has, tc.Expected.UnseenResult)
+			}
+			if got, has := wire["asks"]; has != (tc.Expected.Asks != "") || (has && got != tc.Expected.Asks) {
+				t.Errorf("wire asks = (%#v, %v), want %q", got, has, tc.Expected.Asks)
+			}
+			rawBot, hasBot := wire["bot"]
+			if tc.Expected.Bot == nil {
+				if hasBot {
+					t.Errorf("wire emitted bot = %#v, want omitted", rawBot)
+				}
+			} else {
+				botObj, ok := rawBot.(map[string]any)
+				if !ok || len(botObj) != 3 ||
+					botObj["id"] != string(tc.Expected.Bot.ID) ||
+					botObj["name"] != tc.Expected.Bot.Name ||
+					botObj["home"] != tc.Expected.Bot.Home {
+					t.Errorf("wire bot = %#v, want %+v", rawBot, tc.Expected.Bot)
+				}
+			}
+		})
 	}
 }
