@@ -1,4 +1,5 @@
 import { useLayoutEffect, useState, type RefObject } from "react";
+import { ownQueuedSlice } from "./queue-handoff";
 import { matchesQueuedEntry } from "./queue-match";
 import type { Session } from "../../lib/types";
 
@@ -104,9 +105,17 @@ export function useQueueEntries(session: Session, pending: QueueCandidate[], mem
     if (accepted.length) onAccepted?.(accepted);
   }, [accepted, onAccepted]);
 
+  // Preview a complete read without publishing it over a newer push. Use the same occurrence
+  // ownership as rendering, including the queue that was present when each send started.
+  const preview = (fresh: Session, local: QueueCandidate[]) => {
+    const before = rows.map(row => row.raw);
+    const extra = local.filter(p => !pending.some(c => c.id === p.id)).map(p => ({ before, ...p }));
+    return reconcile(snapshot, fresh.queued, ownQueuedSlice(fresh).length, [...pending, ...extra]).rows;
+  };
+
   // A local edit tells us exactly which occurrence survived, even if equal strings changed places.
-  const planEdit = (keep: number[]) => {
-    const edit = { before: rows, kept: keep.map((i) => rows[i]) };
+  const planEdit = (keep: number[], before = rows) => {
+    const edit = { before, kept: keep.map((i) => before[i]) };
     setPrevious((s) => ({ ...s, edit }));
     return (ok: boolean) => setPrevious((s) => {
       if (s.edit !== edit) return s;
@@ -115,7 +124,7 @@ export function useQueueEntries(session: Session, pending: QueueCandidate[], mem
       return s; // the successful edit's push is still on the way
     });
   };
-  return { rows, accepted, planEdit };
+  return { rows, accepted, planEdit, preview };
 }
 
 /** Keep local sends tied to the server's queue when the queue strip is hidden. */

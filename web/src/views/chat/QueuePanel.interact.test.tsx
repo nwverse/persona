@@ -7,7 +7,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
-import { api, setToken } from "../../lib/api";
+import { api, ApiError, setToken } from "../../lib/api";
 import { getQuotes, onDraftEvent, setQuotes, withQuoteBlock, type DraftEvent } from "../../lib/drafts";
 import type { Session } from "../../lib/types";
 import { resetSignedURLCache } from "../../lib/url-sign";
@@ -1194,5 +1194,182 @@ describe("QueuePanel quotes and comments (#27291)", () => {
       unsub();
       setQuotes("qp-quotes-edit", []);
     }
+  });
+});
+
+describe("receipt withdrawal", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+  const advance = (ms = 4001) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const page = (queued: string[], state: Session["state"] = "working", relayed = 0) => ({
+    sessions: [{ ...session, state, queued, queued_relayed: relayed }], remove: [], total: 1, has_more: false, revision: "fresh",
+  });
+  function start(action: string, index = 0, raw = ["A"], state: Session["state"] = "working", local = false) {
+    const entries = raw.map((text, i) => ({ id: "send-" + i, raw: text, before: [], queued: !local, posting: false }));
+    const removed = vi.fn(), notify = vi.fn(), restore = vi.fn();
+    const draw = (queued: string[]) => render(
+      <QueuePanel session={{ ...session, state, queued }} draftKey="receipt" canEdit pending={entries}
+        optimistic={entries} cancelQueued={() => false} onQueueRemoved={removed} onNotify={notify} onRestoreQueued={restore} />,
+    );
+    draw([]);
+    click(within(index, '[data-queue-' + action + ']'));
+    return { removed, notify, restore, draw };
+  }
+
+  for (const action of ["delete", "edit"]) {
+    it.each([0, 1].flatMap(index => [true, false].map(same => ({ index, same }))))(
+      action + " checks the queue before withdrawing index=$index same=$same", async ({ index, same }) => {
+        const raw = ["A", same ? "A" : "B"];
+        const queue = [...raw, "C"];
+        let confirm!: (answer: unknown) => void;
+        vi.mocked(api).mockResolvedValueOnce(page([...queue, "relay"], "working", 1))
+          .mockReturnValueOnce(new Promise(resolve => { confirm = resolve; }));
+        const { removed, notify, restore } = start(action, index, raw);
+        await advance();
+        expect(calls()).toEqual([
+          ["/sessions?summary=0&limit=50&machine_id=m&session_id=s", undefined],
+          ["/sessions/m/s/queue", { keep: [1 - index, 2], expected_queue: queue }],
+        ]);
+        expect(removed).not.toHaveBeenCalled();
+        expect(notify).not.toHaveBeenCalled();
+        expect(restore).not.toHaveBeenCalled();
+        confirm({ queue });
+        await advance(0);
+        expect(removed).toHaveBeenCalledExactlyOnceWith(["send-" + index]);
+        expect(notify).toHaveBeenCalledExactlyOnceWith(t(action === "delete" ? "chat-queuepanel.deleted" : "chat-queuepanel.pulled_back"), "ok");
+        expect(restore).toHaveBeenCalledTimes(action === "edit" ? 1 : 0);
+        if (action === "edit") expect(restore.mock.calls[0][2].text).toBe(raw[index]);
+      },
+    );
+
+    it.each(["unknown", "working"] as const)(action + " preserves a missing %s row until retry", async (state) => {
+      vi.mocked(api).mockResolvedValueOnce(page([], state));
+      const { removed, notify, restore } = start(action, 0, ["A"], state);
+      await advance(1);
+      expect(removed).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalled();
+      await advance();
+      expect(texts()).toEqual(["A"]);
+      expect(removed).not.toHaveBeenCalled();
+      expect(restore).not.toHaveBeenCalled();
+      expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
+    });
+
+    it(action + " reports an already sent message after a complete idle lookup", async () => {
+      vi.mocked(api).mockResolvedValueOnce(page([], "idle"));
+      const { removed, notify, restore } = start(action, 0, ["A"], "idle");
+      await advance();
+      expect(removed).toHaveBeenCalledExactlyOnceWith(["send-0"]);
+      expect(restore).not.toHaveBeenCalled();
+      expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.already_sent"), "error");
+    });
+
+    it(action + " keeps the row on lookup failure", async () => {
+      vi.mocked(api).mockRejectedValueOnce(new Error("offline"));
+      const { removed, notify, restore } = start(action);
+      await advance();
+      expect(removed).not.toHaveBeenCalled();
+      expect(restore).not.toHaveBeenCalled();
+      expect(texts()).toEqual(["A"]);
+      expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
+    });
+
+    it(action + " keeps the local fallback for an unaccepted send", async () => {
+      const { removed, restore } = start(action, 0, ["A"], "idle", true);
+      await advance();
+      expect(api).not.toHaveBeenCalled();
+      expect(removed).toHaveBeenCalledExactlyOnceWith(["send-0"]);
+      expect(restore).toHaveBeenCalledTimes(action === "edit" ? 1 : 0);
+    });
+  }
+
+  it("reports a queue_taken refusal between the check and edit without restoring a draft", async () => {
+    vi.mocked(api).mockResolvedValueOnce(page(["A"]))
+      .mockRejectedValueOnce(new ApiError(409, "taken", { code: "queue_taken" }));
+    const { removed, notify, restore } = start("edit");
+    await advance();
+    expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.already_sent"), "error");
+    expect(removed).toHaveBeenCalledExactlyOnceWith(["send-0"]);
+    expect(restore).not.toHaveBeenCalled();
+  });
+
+  it("does not assume an acknowledged write without a queue flag is still local", async () => {
+    const notify = vi.fn(), removed = vi.fn();
+    const entry = { id: "write", raw: "A", posting: false, acceptedAt: Date.now() };
+    vi.mocked(api).mockResolvedValueOnce(page([]));
+    render(<QueuePanel session={{ ...session, queued: [] }} draftKey="write" canEdit
+      optimistic={[entry]} onQueueRemoved={removed} onNotify={notify} />);
+    click(within(0, "[data-queue-delete]"));
+    await advance();
+    expect(removed).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
+  });
+
+  it("lets a push during the lookup win exactly once", async () => {
+    let answer!: (value: unknown) => void;
+    vi.mocked(api).mockReturnValueOnce(new Promise(resolve => { answer = resolve; })).mockResolvedValueOnce({ queue: ["A"] });
+    const { draw, removed, notify } = start("delete");
+    await advance(1);
+    draw(["A"]);
+    await advance(1);
+    answer(page([], "idle"));
+    await advance();
+    expect(calls().filter(([path]) => path === "/sessions/m/s/queue")).toHaveLength(1);
+    expect(removed).toHaveBeenCalledExactlyOnceWith(["send-0"]);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.deleted"), "ok");
+  });
+
+  it("ignores a lookup that finishes after the retry deadline", async () => {
+    let answer!: (value: unknown) => void;
+    vi.mocked(api).mockReturnValueOnce(new Promise(resolve => { answer = resolve; }));
+    const { removed, notify } = start("delete");
+    await advance();
+    answer(page(["A"]));
+    await advance(1);
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(removed).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
+  });
+
+  it("never reuses a lookup started before the receipt", async () => {
+    vi.mocked(api).mockResolvedValueOnce(page([]));
+    start("delete");
+    await advance();
+    expect(api).toHaveBeenCalledWith(expect.stringContaining("summary=0"), expect.objectContaining({ dedupe: false }));
+  });
+
+  it("rejects an older lookup missing a newer queue push", async () => {
+    let answer!: (value: unknown) => void;
+    vi.mocked(api).mockReturnValueOnce(new Promise(resolve => { answer = resolve; }));
+    const { draw, removed, notify } = start("delete");
+    await advance(1);
+    draw(["New"]);
+    answer(page(["A"]));
+    await advance();
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(removed).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
+  });
+
+  it("does not guess which identical send survived", async () => {
+    vi.mocked(api).mockResolvedValueOnce(page(["A"]));
+    const { removed, notify } = start("delete", 0, ["A", "A"]);
+    await advance();
+    expect(removed).not.toHaveBeenCalled();
+    expect(api).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(t("chat-queuepanel.withdraw_retry"), "error");
+  });
+
+  it("uses the legacy list and refuses a changed edit response", async () => {
+    vi.mocked(api).mockResolvedValueOnce({}).mockResolvedValueOnce({ sessions: page(["A"]).sessions })
+      .mockResolvedValueOnce({ queue: ["B"] });
+    const { removed, notify, restore } = start("edit");
+    await advance();
+    expect(calls().map(([path]) => path)).toEqual([
+      "/sessions?summary=0&limit=50&machine_id=m&session_id=s", "/sessions", "/sessions/m/s/queue",
+    ]);
+    expect(removed).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith(expect.any(String), "error");
   });
 });

@@ -14,7 +14,7 @@
 // (QueueStrip.tsx loads it).
 import { COMPOSER_INPUT, focusComposerInput } from "../../../lib/dock-focus";
 import { useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { api, enc, errorText, fileDownloadURL, fileThumbURL, sessionPath } from "../../../lib/api";
+import { api, ApiError, enc, errorText, fileDownloadURL, fileThumbURL, sessionPath } from "../../../lib/api";
 import { activityOf } from "../../../lib/format";
 import { agentLabel } from "../../../lib/mentions";
 import { useMessageFeedback, type SendFeedback } from "../../../lib/message-send";
@@ -32,7 +32,7 @@ import { t } from "../../../i18n";
 import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector, ResolveOffline } from "../../chat/QueueBackgroundWait";
 import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "../../chat/queue-entries";
 import { restoreQueued, type QueuedImage } from "../../chat/queue-restore";
-import { sendQueuedNow } from "../../chat/queue-send-now";
+import { readQueueSession, sendQueuedNow } from "../../chat/queue-send-now";
 import { previewExcerpt, QuotePreview } from "../../chat/QuotePreview";
 import "./QueuePanel.css";
 
@@ -43,6 +43,7 @@ export interface QueueEditResult {
 
 interface LocalEntry extends QueueEntry {
   posting?: boolean;
+  acceptedAt?: number;
   /** A queue receipt can precede the session snapshot. It does not give the row an edit index. */
   queued?: boolean;
 }
@@ -116,6 +117,11 @@ interface Row extends LocalEntry {
   unconfirmed?: boolean;
 }
 
+interface CheckedQueue {
+  session: Session;
+  rows: QueueEntry[];
+}
+
 interface Drag {
   id: string;
   from: number;
@@ -184,7 +190,7 @@ function QueuePanelBody({
   sessionGen,
 }: QueuePanelProps & { sessionGen: RefObject<number> }) {
   const queued = useMemo(() => session.queued ?? [], [session.queued]);
-  const { rows: confirmed, accepted, planEdit } = useQueueEntries(session, pending, memory, onAccepted);
+  const { rows: confirmed, accepted, planEdit, preview } = useQueueEntries(session, pending, memory, onAccepted);
   const optimistic = local.filter((p) => !accepted.includes(p.id));
   // the user's own come first; the rest came from other conversations and are only shown (#4342)
   const own = confirmed.length;
@@ -364,7 +370,7 @@ function QueuePanelBody({
       if (mounted.current) setHeld((h) => (h === mine ? null : h));
     }, HOLD_MS);
   };
-  const editQueue = (keep: number[], isMountedRun: () => boolean): Promise<QueueEditOutcome> => {
+  const editQueue = (keep: number[], isMountedRun: () => boolean, checked?: CheckedQueue): Promise<QueueEditOutcome> => {
     const targetMid = session.machine_id;
     const targetSid = session.session_id;
     const targetEdit = onEditQueue;
@@ -375,7 +381,9 @@ function QueuePanelBody({
       if (current.current.length !== own || ownRows.some((r, i) => r.id !== current.current[i].id)) {
         throw new Error(t("chat-queuepanel.changed"));
       }
-      const finish = planEdit(keep);
+      const before = checked?.rows ?? ownRows;
+      const source = checked?.session ?? session;
+      const finish = planEdit(keep, before);
       let matched = false;
       try {
         const result = targetEdit
@@ -384,14 +392,15 @@ function QueuePanelBody({
               method: "POST",
               json: {
                 keep,
-                ...(session.agent === "codex" || session.queued_unconfirmed?.length ? { expected_queue: ownRows.map((row) => row.raw) } : {}),
-                ...(session.queued_unconfirmed?.length ? { expected_unconfirmed: session.queued_unconfirmed } : {}),
+                ...(checked || source.agent === "codex" || source.queued_unconfirmed?.length ? { expected_queue: before.map((row) => row.raw) } : {}),
+                ...(source.queued_unconfirmed?.length ? { expected_unconfirmed: source.queued_unconfirmed } : {}),
               },
             });
         // Return the accepted edit result even if a queue-emptying push unmounted QueuePanel before HTTP resolved.
         matched = result?.queue !== undefined
-          ? result.queue.length === own && result.queue.every((raw, i) => raw === ownRows[i].raw)
+          ? result.queue.length === before.length && result.queue.every((raw, i) => raw === before[i].raw)
           : Boolean(targetEdit);
+        if (checked && !matched) throw new Error(t("chat-queuepanel.changed"));
         return { sent: true, result };
       } finally {
         if (mounted.current) finish(matched);
@@ -400,7 +409,7 @@ function QueuePanelBody({
     if (targetEdit) return execute();
     return inSendOrder(outboxKey(targetMid, targetSid), execute);
   };
-  const remove = (row: Row, del: boolean) => {
+  const remove = (row: Row, del: boolean, checked?: CheckedQueue) => {
     const local = row.i < 0;
     if (!local && inFlight.current !== null) return;
     // Snapshot the target session, draft key, row, and handlers when the action starts so pull-back
@@ -414,15 +423,24 @@ function QueuePanelBody({
     const targetIndex = row.i;
     const targetRaw = row.raw;
     const targetImages = row.images;
-    const keep = !local ? keepAllBut(own, targetIndex) : null;
-    const mine = keep ? { order: keep, queue: queueKey } : null;
+    const keep = !local ? keepAllBut(checked?.rows.length ?? own, targetIndex) : null;
+    const mine = keep && !checked ? { order: keep, queue: queueKey } : null;
     if (del && mine) setHeld(mine);
     let removed = false;
     if (!local && keep) targetQueueRemoving?.(row.id, true);
     void run(row.id, async (ctx) => {
       let r: QueueEditResult | undefined;
       if (!local && keep) {
-        const edited = await editQueue(keep, ctx.isMountedRun);
+        let edited: QueueEditOutcome;
+        try {
+          edited = await editQueue(keep, ctx.isMountedRun, checked);
+        } catch (error) {
+          if (!(error instanceof ApiError) || error.code !== "queue_taken") throw error;
+          removed = true;
+          targetQueueRemoved?.([row.id]);
+          ctx.notifyIfSameSession(t("chat-queuepanel.already_sent"), "error");
+          return false;
+        }
         if (!edited.sent) return false;
         removed = true;
         targetQueueRemoved?.([row.id]);
@@ -466,24 +484,70 @@ function QueuePanelBody({
   };
   const localWithdraw = withdraw && optimistic.find((p) => p.id === withdraw.id);
   const confirmedWithdraw = withdraw && ownRows.find((row) => row.id === withdraw.id);
-  // A confirmed edit still needs a stable server queue for its keep indexes.
-  const withdrawBlocked = Boolean(localWithdraw?.posting || (confirmedWithdraw && optimistic.length > 0));
-  const waitForProjection = Boolean(localWithdraw && activityOf(session) === "working");
-  const finishWithdraw = useEffectEvent(() => {
-    if (!withdraw || withdrawBlocked) return;
+  // A write receipt can precede the runtime queue flag as well as the queue itself.
+  const checking = localWithdraw?.queued === true || localWithdraw?.acceptedAt !== undefined;
+  const waitingForPeers = Boolean(confirmedWithdraw && optimistic.length);
+  const posting = localWithdraw?.posting;
+  const activity = activityOf(session);
+  const waitForProjection = Boolean(!checking && localWithdraw && (activity === "working" || activity === "unknown"));
+  const finishWithdraw = useEffectEvent((fresh?: Session, originalQueue?: string) => {
+    if (!withdraw || !mounted.current) return;
+    const { id, del } = withdraw;
+    const retry = () => {
+      setWithdraw(null);
+      (onNotify ?? toast)(t("chat-queuepanel.withdraw_retry"), "error");
+    };
+    if (waitingForPeers || !editable) return retry();
+    if (confirmedWithdraw) {
+      setWithdraw(null);
+      remove(confirmedWithdraw, del);
+      return;
+    }
+    if (!localWithdraw) return retry();
+    if (!checking) {
+      setWithdraw(null);
+      remove({ ...localWithdraw, i: -1, own: true }, del);
+      return;
+    }
+    if (!fresh || originalQueue !== queueKey) return retry();
+    const rows = preview(fresh, optimistic);
+    const i = rows.findIndex(row => row.id === id);
+    if (i >= 0) {
+      // A partial snapshot can give one of two identical sends the other's place.
+      if (optimistic.some(p => !rows.some(row => row.id === p.id))) return "wait";
+      setWithdraw(null);
+      remove({ ...rows[i], i, own: true }, del, { session: fresh, rows });
+      return;
+    }
+    const state = activityOf(fresh);
+    if (state !== "idle" && state !== "unread") return "wait";
     setWithdraw(null);
-    const row = confirmedWithdraw ?? (localWithdraw && { ...localWithdraw, i: -1, own: true });
-    if (row && editable) remove(row, withdraw.del);
+    onQueueRemoved?.([id]);
+    (onNotify ?? toast)(t("chat-queuepanel.already_sent"), "error");
   });
+  const queueAtLookup = useEffectEvent(() => queueKey);
   useEffect(() => {
-    if (!withdraw || withdrawBlocked) return;
-    // The queue push can follow the HTTP reply. Use the normal edit if it arrives during the settle window.
+    if (!withdraw || posting) return;
+    if (checking || waitingForPeers) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => {
+        controller.abort();
+        finishWithdraw();
+      }, HOLD_MS);
+      if (checking) {
+        const originalQueue = queueAtLookup();
+        void readQueueSession(session.machine_id, session.session_id, session.manager, controller.signal).then(fresh => {
+          if (!controller.signal.aborted && finishWithdraw(fresh, originalQueue) !== "wait") clearTimeout(timer);
+        });
+      }
+      return () => { clearTimeout(timer); controller.abort(); };
+    }
     if (waitForProjection) {
       const timer = setTimeout(() => finishWithdraw(), HOLD_MS);
       return () => clearTimeout(timer);
     }
     finishWithdraw();
-  }, [withdraw, withdrawBlocked, waitForProjection]);
+  }, [withdraw, posting, checking, waitingForPeers, waitForProjection, session.machine_id, session.session_id, session.manager]);
   const reorder = (keep: number[] | null, id: string) => {
     if (!keep) return;
     const mine = { order: keep, queue: queueKey };
