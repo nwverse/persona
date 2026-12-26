@@ -11,7 +11,7 @@ import type { RefusedTurn } from "./RefusalNotice";
 import type { RecoveryExhaustedView } from "../../lib/model-fallback";
 import { runAction, turnErrorFix, type TurnFix } from "../../lib/readiness";
 import { wakeSummary } from "../../lib/tasks";
-import { isInterruptNotice, isSaidOnDivider, type ChatLine, type OpenRecap, type Segment, type UserMessage } from "../../lib/turns";
+import { isInterruptNotice, type ChatLine, type OpenRecap, type Segment, type UserMessage } from "../../lib/turns";
 import { quotaLimitLabel } from "../../lib/usage-limit";
 import { sourceLabel } from "../../lib/message-source";
 import type { Item, Session } from "../../lib/types";
@@ -124,7 +124,7 @@ function LineBody({ line, mid, sid, streaming, expandFold, assistant, launcher, 
         />
       );
     case "notice":
-      return isSaidOnDivider(line) ? null : <LineNotice item={line.item} />;
+      return <LineNotice item={line.item} onDivider={line.onDivider} />;
     case "compact":
       return <CompactDivider item={line.item} />;
     case "recaps":
@@ -194,9 +194,13 @@ function SupervisionLine({ line, ...props }: LineProps & { line: Extract<ChatLin
 }
 
 /** A notice on a line of its own: a wake opening new work (a hairline divider), "Interrupted", or a long local command's output. */
-function LineNotice({ item }: { item: Item }) {
+function LineNotice({ item, onDivider }: { item: Item; onDivider?: boolean }) {
   const [open, setOpen] = useState(false);
+  // a switch of the model is said by the next reply's model label, never as a line of its own (#26534)
+  if (onDivider && typeof item.model_switch === "string") return null;
   if (item.model_refusal) {
+    // a refusal whose switch the exchange's model divider already says, with its reason (#23233, #24276)
+    if (onDivider) return null;
     return <Suspense fallback={null}><RefusalNotice item={item} /></Suspense>;
   }
   if (item.wake) {
