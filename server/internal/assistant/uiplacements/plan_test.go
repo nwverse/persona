@@ -1312,3 +1312,105 @@ func TestPlanCompactFocusTimelineChangesPreAndPostTakeover(t *testing.T) {
 		t.Fatalf("timeline-only apply scopes = %+v, want [global]", res2.scopes)
 	}
 }
+
+func TestPlanReleasedNoLimitAndMultiMountMessageMoreSingleChange(t *testing.T) {
+	owner := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub", "mgr"))
+	rev := domaintest.Ok(t, uiplacements.ParseRevision("rev-1"))
+	recDigest := domaintest.Ok(t, uiplacements.ParseDigest("rec-1"))
+	globalScope := uiplacements.ParseScope("global")
+	webRegular := uiplacements.ParseScope("web:regular")
+	headerRegion := domaintest.Ok(t, uiplacements.ParseKey("core/conversation.header"))
+	moreRegion := domaintest.Ok(t, uiplacements.ParseKey("core/message.more"))
+	tasksID := domaintest.Ok(t, uiplacements.ParseKey("core/conversation.tasks"))
+	sendToParentID := domaintest.Ok(t, uiplacements.ParseKey("core/message.send-to-parent"))
+	pickForwardID := domaintest.Ok(t, uiplacements.ParseKey("core/message.pick-for-forward"))
+	hosts := []uiplacements.Label{uiplacements.ParseLabel("web")}
+	var emptyIndent uiplacements.Indent
+	var emptyStyle uiplacements.Style
+	var emptyChoices uiplacements.Choices
+	var emptySheet uiplacements.Sheet
+
+	recLimit := domaintest.Ok(t, uiplacements.ParseLimit(4))
+	recHeader := domaintest.Ok(t, uiplacements.RestoreBucket(
+		uiplacements.NewLocation(globalScope, headerRegion),
+		[]uiplacements.Entry{uiplacements.NewEntry(tasksID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("pinned")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]()))},
+		nil,
+		uiplacements.NewStyle(opt.Some(recLimit), opt.None[uiplacements.Label](), emptyIndent),
+	))
+	recMore := domaintest.Ok(t, uiplacements.RestoreBucket(
+		uiplacements.NewLocation(globalScope, moreRegion),
+		[]uiplacements.Entry{
+			uiplacements.NewEntry(sendToParentID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("hidden")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]())),
+			uiplacements.NewEntry(pickForwardID, opt.Some(uiplacements.NewBinding(uiplacements.ParseLabel("g1"), hosts)), uiplacements.NewEntryPresentation(opt.Some(uiplacements.ParseVisibility("more")), opt.None[uiplacements.Slot](), opt.None[uiplacements.EntryVariant]())),
+		},
+		nil,
+		emptyStyle,
+	))
+	recSheet := domaintest.Ok(t, uiplacements.RestoreSheet([]uiplacements.Bucket{recHeader, recMore}))
+	rec := uiplacements.NewRecommendation(recDigest, recSheet, emptyChoices)
+
+	// Released catalog per Section 3:
+	// - header has no default limit (emptyStyle), so current.limit must be None when unadopted.
+	// - core/message.more has ONLY explicit mount buckets (context, desktop, side) and NO unmounted bucket.
+	overflow := domaintest.Ok(t, uiplacements.ParseCountRule("overflow"))
+	noneRule := domaintest.Ok(t, uiplacements.ParseCountRule("none"))
+	relHeader := domaintest.Ok(t, uiplacements.RestoreReleasedRegion(
+		domaintest.Ok(t, uiplacements.NewReleasedTarget(uiplacements.NewLocation(webRegular, headerRegion), opt.None[uiplacements.Label](), overflow)),
+		emptyStyle,
+		[]uiplacements.ReleasedEntry{
+			mustReleasedEntry(t, "core/conversation.tasks", "pinned"),
+		},
+	))
+	mkMoreMount := func(mount string, sendVis, pickVis string) uiplacements.ReleasedRegion {
+		return domaintest.Ok(t, uiplacements.RestoreReleasedRegion(
+			domaintest.Ok(t, uiplacements.NewReleasedTarget(uiplacements.NewLocation(webRegular, moreRegion), opt.Some(uiplacements.ParseLabel(mount)), noneRule)),
+			emptyStyle,
+			[]uiplacements.ReleasedEntry{
+				mustReleasedEntry(t, "core/message.send-to-parent", sendVis),
+				mustReleasedEntry(t, "core/message.pick-for-forward", pickVis),
+			},
+		))
+	}
+	released := domaintest.Ok(t, uiplacements.RestoreReleasedCatalog([]uiplacements.ReleasedRegion{
+		relHeader,
+		mkMoreMount("context", "more", "more"),
+		mkMoreMount("desktop", "pinned", "hidden"),
+		mkMoreMount("side", "more", "hidden"),
+	}))
+
+	layout := uiplacements.NewLayout(owner, rev, emptySheet, emptySheet)
+	input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithEntryPresentation(), opt.None[uiplacements.TimelinePosition]())
+	plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, released, input)))
+
+	// 1. Header limit change has current.limit == None (no released default limit) -> target 4.
+	limChange, ok := plan.find(t, "core/conversation.header::limit")
+	if !ok {
+		t.Fatalf("expected header limit change when released has no limit")
+	}
+	if !limChange.current.limit.IsNone() || limChange.target.limit != opt.Some(recLimit) {
+		t.Fatalf("header limit change current=%+v target=%+v, want None -> %+v", limChange.current.limit, limChange.target.limit, recLimit)
+	}
+
+	// 2. core/message.more emits exactly ONE change per entry (not 3 per mount), using desktop canonical current.
+	sendCount, pickCount := 0, 0
+	for _, change := range plan.changes {
+		if change.region != moreRegion {
+			continue
+		}
+		if change.entry == opt.Some(sendToParentID) {
+			sendCount++
+			if change.current.vis != opt.Some(uiplacements.ParseVisibility("pinned")) || change.target.vis != opt.Some(uiplacements.ParseVisibility("hidden")) {
+				t.Fatalf("send-to-parent change current=%+v target=%+v, want desktop pinned -> hidden", change.current.vis, change.target.vis)
+			}
+		}
+		if change.entry == opt.Some(pickForwardID) {
+			pickCount++
+			if change.current.vis != opt.Some(uiplacements.ParseVisibility("hidden")) || change.target.vis != opt.Some(uiplacements.ParseVisibility("more")) {
+				t.Fatalf("pick-for-forward change current=%+v target=%+v, want desktop hidden -> more", change.current.vis, change.target.vis)
+			}
+		}
+	}
+	if sendCount != 1 || pickCount != 1 {
+		t.Fatalf("multi-mount core/message.more must emit 1 change per entry (not per mount), got sendCount=%d pickCount=%d", sendCount, pickCount)
+	}
+}
