@@ -265,6 +265,24 @@ describe("why an unverified row can't start", () => {
     expect(previewPlanPermissions).toHaveBeenCalledTimes(2);
   });
 
+  it("drops a late answer to an earlier choice", async () => {
+    let late: (value: PlanPermissionPreview) => void = () => {};
+    const row = (launcher: string, revision: string) => makePreview({ requested: "default", effective: "default", machine: "mac", launcher, revision });
+    const single = { ...plan, tasks: plan.tasks.slice(0, 1) };
+    previewPlanPermissions.mockResolvedValueOnce({ permissions: [row("claude", "one")], ready_count: 1, blocked_count: 0, unsettled: true });
+    previewPlanPermissions.mockReturnValueOnce(new Promise((resolve) => { late = resolve; }));
+    await render(single);
+    const signal = previewPlanPermissions.mock.calls[1]![3] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    const other = { permissions: [row("claude", "three")], ready_count: 1, blocked_count: 0 };
+    previewPlanPermissions.mockResolvedValue(other);
+    await render({ ...single, id: "another plan" });
+    expect(signal.aborted).toBe(true);
+    await act(async () => late({ permissions: [row("codex", "two")], ready_count: 1, blocked_count: 0 }));
+    await clickStart();
+    expect(startPlan.mock.calls[0]![4]).toEqual({ permissions: other.permissions, startReadyOnly: false });
+  });
+
   it("keeps the card when the rest does not come", async () => {
     previewPlanPermissions.mockResolvedValueOnce({ ...mixed, unsettled: true });
     previewPlanPermissions.mockRejectedValueOnce(new ApiError(503, "offline"));

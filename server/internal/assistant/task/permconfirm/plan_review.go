@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // PlanReview is the internal review result including stage zero snapshots for pipelines.
@@ -73,6 +74,7 @@ func BuildPlanReview[T any](
 			continue
 		}
 		reviews.Go(func() error {
+			defer rpc.CatchHandlerPanic("the review of a task", &errs[i])
 			preview, stage, err := reviewOne(i, task)
 			if preview.AllowedModes == nil {
 				preview.AllowedModes = []string{}

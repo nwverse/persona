@@ -7,16 +7,20 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const (
-	// checkTime is how long one check of a Start card waits for computers in all. What has not come by then is as if the
-	// computer did not answer: such a row is never better or worse than it was after every single wait had run out.
-	checkTime = 10 * time.Second
+	// checkTime is how long one check of a Start card waits for computers, ten seconds with the last moment that each later
+	// question gets (platform.InTime). What has not come by then is as if the computer did not answer: such a row is never
+	// better or worse than it was after every single wait had run out.
+	checkTime = 9 * time.Second
 	// extraTime is how long a card waits for what it can do without: a launcher's models and the usage, which change it
 	// only when they say something else than what is known. The card is shown as it is by then and says that it is not
-	// settled; whoever shows it asks once more with settle, which waits for them, and so does a start (Checks.Start).
-	extraTime = 2 * time.Second
+	// settled; whoever shows it asks once more with settle, which waits for them as long as there is time left for the
+	// rest, and so does a start (Checks.Start).
+	extraTime  = 2 * time.Second
+	settleTime = 6 * time.Second
 	// cardKept is how long a card's answers are kept for its next check.
 	cardKept = time.Minute
 )
@@ -74,18 +78,14 @@ func (c *Checks) Preview(ctx context.Context, choices string, settle bool, name 
 		card.running[settle] = run
 		extra := extraTime
 		if settle {
-			extra = checkTime
+			extra = settleTime
 		}
 		var checking context.Context
 		checking, run.cancel = context.WithCancel(context.WithoutCancel(ctx))
 		go func() {
 			defer run.cancel()
-			checking := platform.WithQuestions(checking, &card.questions, checkTime, extra)
-			review, err := check(checking)
-			review.Unsettled = !settle && platform.Owed(checking)
-			for _, machine := range card.questions.Unanswered() {
-				review.Unanswered = append(review.Unanswered, name(checking, machine))
-			}
+			review, err := card.check(platform.WithQuestions(checking, &card.questions, checkTime, extra), name, check)
+			review.Unsettled = review.Unsettled && !settle
 			c.mu.Lock()
 			if run.review, run.err = review, err; card.running[settle] == run {
 				delete(card.running, settle)
@@ -113,10 +113,47 @@ func (c *Checks) Preview(ctx context.Context, choices string, settle bool, name 
 	return assistantwire.PlanPermissionReview{}, ctx.Err()
 }
 
-// Start is ctx for the check that a start makes of its card, and for what it settles before the plan is saved: the same
-// questions and as much time in all, with nothing done without early.
+// check is one review, and what it went without.
+func (card *checkedCard) check(ctx context.Context, name func(context.Context, string) string, check func(context.Context) (assistantwire.PlanPermissionReview, error)) (review assistantwire.PlanPermissionReview, err error) {
+	defer rpc.CatchHandlerPanic("the check of a Start card", &err)
+	if review, err = check(ctx); err != nil {
+		return review, err
+	}
+	review.Unsettled = platform.Owed(ctx)
+	for _, machine := range card.questions.Unanswered(ctx) {
+		review.Unanswered = append(review.Unanswered, name(ctx, machine))
+	}
+	return review, nil
+}
+
+// placeTime is how long a check waits for the computers it may choose from: they are asked at the same time, and one that
+// does not answer by then is passed over (platform.Silent), so that it does not take the time of the others.
+const placeTime = 5 * time.Second
+
+// AskComputersAhead asks every one of machines what choosing among them needs, before they are looked at one by one.
+// Outside a check they are asked when their turn comes.
+func AskComputersAhead(ctx context.Context, machines []string, ask func(ctx context.Context, machine string)) {
+	if !platform.InCheck(ctx) || len(machines) < 2 {
+		return
+	}
+	ahead, cancel := context.WithTimeout(ctx, placeTime)
+	defer cancel()
+	var asked sync.WaitGroup
+	for _, machine := range machines {
+		asked.Go(func() {
+			defer rpc.CatchHandlerPanic("choosing "+machine, new(error))
+			if ask(ahead, machine); platform.WaitsFor(ctx, machine) {
+				platform.Silent(ctx, machine)
+			}
+		})
+	}
+	asked.Wait()
+}
+
+// Start is ctx for the check that a start makes of its card, and for the targets and folders that it settles before the
+// plan is saved: the same questions and as much time in all.
 func (c *Checks) Start(ctx context.Context, choices string) context.Context {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return platform.WithQuestions(ctx, &c.card(choices).questions, checkTime, checkTime)
+	return platform.WithQuestions(ctx, &c.card(choices).questions, checkTime, settleTime)
 }

@@ -283,7 +283,7 @@ func fetchTimeout(ctx context.Context, syncTimeout time.Duration) time.Duration 
 // Read shares node reads by machine and host into out. Ordinary reads can serve a stale answer
 // while a refresh runs or a recent failure delays retrying. Explicit refreshes and bypass reads ask the node directly.
 func (c *Cache) Read(ctx context.Context, h Host, machine string, opts ReadOpts, out any) error {
-	ctx, stop := platform.InTime(ctx)
+	ctx, stop := platform.InTime(ctx, machine)
 	defer stop()
 	if err := ctx.Err(); err != nil {
 		return err

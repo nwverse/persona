@@ -2141,6 +2141,14 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   with an error instead of what it knows.
 - Keep the short limit out of a read that others may join (`platform.Unhurried`): a start that joined a list on its way
   would fail with the card's time.
+- Name the questions that are on the clock; do not put every call on it. The first version did, and one computer that said
+  everything but its models took the time of all the rest: the hub's own list of computers was refused, and Start failed
+  where it had worked. What can be done without gets a part of the time, a late question still gets a moment, and a
+  probe that others may join goes on without the check.
+- Computers to choose from are asked at the same time. One after the other, the silent one takes the time of those that
+  would have answered.
+- An answer that is kept needs the revision of what it depends on in its key. Without it, a list that was dropped came
+  back from the check that had read it before, as a fresh one and for everyone.
 - Before leaving out an answer, look at what it changes when it does come, not only at what is missing without it. With no
   model list a card looked the same as with one, until a computer answered that it does not have the model: another
   launcher starts then. The card shows what is known and corrects itself (`unsettled`, `settle`).

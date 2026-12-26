@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -1319,6 +1320,22 @@ func (s *Service) previewPlanPermissions(w http.ResponseWriter, r *http.Request)
 	}, s.writePlanStartErr)
 }
 
+// askAheadOfPlacing asks the computers that cand may be placed on at the same time, as pl then asks them one by one.
+func (s *Service) askAheadOfPlacing(ctx context.Context, cand PlanTask, requested string, pl *placement) {
+	devices := map[string]Device{}
+	for _, d := range s.devices(ctx) {
+		if d.Reachable {
+			devices[d.ID] = d
+		}
+	}
+	permconfirm.AskComputersAhead(ctx, slices.Sorted(maps.Keys(devices)), func(ctx context.Context, id string) {
+		ahead := newPlacement("auto", "enforce")
+		ahead.ID = pl.ID // finds the folder's answer kept (taskDirectoryStatus)
+		s.devicePassesPlacementHardConstraints(ctx, cand, devices[id], true, ahead)
+		s.previewTaskPermission(ctx, cand.on(id), requested, true, false)
+	})
+}
+
 // cardChoices names what a check of p's Start card is about: its tasks, what was changed on it, and the settings it is checked by.
 func (s *Service) cardChoices(ctx context.Context, p *TaskPlan, edits []PlanTask, opts planStartOptions) string {
 	cfg := s.settings(ctx)
@@ -1377,6 +1394,7 @@ func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits 
 				reason := func(id string) string {
 					return s.previewTaskPermission(ctx, cand.on(id), requested, true, false).Reason
 				}
+				s.askAheadOfPlacing(ctx, cand, requested, starts)
 				starts.startable = func(id string) bool { return reason(id) != "unsupported" }
 				for _, pl := range []*placement{starts, plain} {
 					if m, ok := s.recommendPlanMachine(ctx, cand, pl); ok {

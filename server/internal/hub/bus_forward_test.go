@@ -580,11 +580,12 @@ func withoutSeq(b []byte) json.RawMessage {
 // A canceled read returns 499; an uncertain send retains its 502 delivery state (#22224).
 func TestBusForwardClientCancelIs499AndSendStays502(t *testing.T) {
 	h := newTestHub(t)
-	reached, release := make(chan struct{}, 2), make(chan struct{})
+	reached, release, ended := make(chan struct{}, 2), make(chan struct{}), make(chan struct{}, 4)
 	hp, _ := testRPCPair(t, nil, func(ctx context.Context, _ string, _ json.RawMessage) (any, error) {
 		reached <- struct{}{}
 		select {
 		case <-ctx.Done():
+			ended <- struct{}{}
 			return nil, ctx.Err()
 		case <-release:
 			return assistantwire.HTTPResponse{Status: http.StatusOK, Body: []byte(`{"ok":true}`)}, nil
@@ -599,6 +600,7 @@ func TestBusForwardClientCancelIs499AndSendStays502(t *testing.T) {
 		drop                     bool
 	}{
 		{"cancel read", "GET", "/api/v1/assistant/runs", "", h.forwardHTTP, statusClientClosedRequest, false},
+		{"leave a Start card", "POST", "/api/v1/task-plans/{id}/permission-preview", "{}", h.forwardHTTP, statusClientClosedRequest, false},
 		{"cancel send", "POST", "/api/v1/inbox/m1/reply", `{"text":"hi"}`, h.forwardSend, http.StatusBadGateway, false},
 		{"drop send", "POST", "/api/v1/inbox/m1/reply", `{"text":"hi"}`, h.forwardSend, http.StatusBadGateway, true},
 	} {
@@ -606,24 +608,20 @@ func TestBusForwardClientCancelIs499AndSendStays502(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			r := httptest.NewRequestWithContext(ctx, tc.method, tc.path, strings.NewReader(tc.body))
+			r.Pattern = tc.method + " " + tc.path
 			w, done := httptest.NewRecorder(), make(chan struct{})
 			go func() { defer close(done); tc.handle(w, r, busAssistant) }()
 			soon(t, reached, "request to reach manager")
-			if tc.drop {
-				hp.Close(io.EOF)
-			} else {
-				cancel()
-			}
+			map[bool]func(){true: func() { hp.Close(io.EOF) }, false: cancel}[tc.drop]()
 			soon(t, done, "response after interruption")
 			requireEqual(t, w.Code, tc.status, "HTTP status")
-			if tc.status == statusClientClosedRequest {
-				requireEqual(t, w.Body.Len(), 0, "canceled response bytes")
+			body := w.Body.String()
+			requireThat(t, tc.status != statusClientClosedRequest || body == "", "canceled response %q", body)
+			requireThat(t, !tc.drop || strings.Contains(body, `"code":"`+assistantwire.CodeAssistantInDoubt+`"`) && strings.Contains(body, `"delivered":"unknown"`), "dropped send response %s", body)
+			if r.Pattern == assistantwire.RoutePlanPermissionPreview { // the one request that the assistant hears the end of
+				soon(t, ended, "the check to end")
 			}
-			if tc.drop {
-				var body map[string]any
-				requireNoError(t, json.Unmarshal(w.Body.Bytes(), &body))
-				requireThat(t, body["code"] == assistantwire.CodeAssistantInDoubt && body["delivered"] == "unknown", "dropped send response %v", body)
-			}
+			requireEqual(t, len(ended), 0, "other requests that ended at the assistant")
 		})
 	}
 }

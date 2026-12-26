@@ -175,7 +175,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		}
 	}
 	supervisors := make([]string, len(p.Tasks))
-	checking := ctx // for what is asked before the plan is saved: with the owner's review, all of it within one check's time
+	checking := ctx // for settling where and with what each task runs: with the owner's review, all within one check's time
 	if opts.permissions != nil {
 		if !ownerStarts(ctx) || automatic != nil {
 			return nil, planInvalid{i18n.Err("assistant-tasks.review_permissions")}
@@ -202,7 +202,6 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 		if opts.excluded[i] || p.Tasks[i].Skipped {
 			continue
 		}
-		ctx := checking
 		task := &p.Tasks[i]
 		task.CloseTabOnAccept = ownerStarts(ctx) && i < len(edits) && edits[i].CloseTabOnAccept
 		task.TerminalTarget, task.TerminalCleanup = taskTerminalTarget{}, ""
@@ -276,7 +275,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 			needPreResolve := proto.FasterSpeed(strings.TrimSpace(task.Speed)) || strings.TrimSpace(task.Tier) != "" || task.Continues != ""
 			if (needPreResolve || ownerStarts(ctx) || preview.Resolved == nil) && (task.TodoID == "" || !s.taskStartOnWay(task.TodoID)) {
-				resolved, _, _, _, rerr := s.resolvePlanTask(ctx, &preview, launchadapt.DraftFromTaskPlan, s.taskKeep(ctx, &preview))
+				resolved, _, _, _, rerr := s.resolvePlanTask(checking, &preview, launchadapt.DraftFromTaskPlan, s.taskKeep(ctx, &preview))
 				if rerr == nil && needPreResolve {
 					preview.Launcher = cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
 					p.Tasks[i].Resolved = preview.Resolved
@@ -316,17 +315,17 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				return nil, planInvalid{err}
 			}
 		}
-		if err := s.normalizeDispatchWorkspace(ctx, "", p.Conversation, task); err != nil {
+		if err := s.normalizeDispatchWorkspace(checking, "", p.Conversation, task); err != nil {
 			return nil, planInvalid{err}
 		}
 		if strings.TrimSpace(task.Cwd) == "" && !task.backendWorkspace() && !s.canInferContainerWorkspace(ctx, *task) && !task.scratchWorkspace() && !task.spaceWorkspace() {
 			return nil, planInvalid{errors.New("title, prompt and cwd are required")}
 		}
 		if p.Tasks[i].Machine != "" {
-			if err := s.resolveTaskWorkspace(ctx, &p.Tasks[i]); err != nil {
+			if err := s.resolveTaskWorkspace(checking, &p.Tasks[i]); err != nil {
 				return nil, planInvalid{err}
 			}
-			s.resolveTaskRepo(ctx, &p.Tasks[i]) // where it runs after the card's edits (its workspace, not the plan's cwd)
+			s.resolveTaskRepo(checking, &p.Tasks[i]) // where it runs after the card's edits (its workspace, not the plan's cwd)
 		} else if p.Tasks[i].ReservedTodoID == "" {
 			p.Tasks[i].ReservedTodoID = firstNonEmpty(p.Tasks[i].ReuseTodo, p.Tasks[i].TodoID, "todo_"+randomHex(8))
 		}

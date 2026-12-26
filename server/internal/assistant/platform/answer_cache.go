@@ -2,6 +2,7 @@ package platform
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
@@ -68,7 +69,7 @@ func (c *AnswerCache[T]) putAtLocked(now, exp time.Time, key string, val T, alia
 }
 
 // GetOrFetch is cacheKey's answer: the kept one, that of the fetch under flightKey on its way, or a new fetch's, which
-// takes at most timeout. aliases are more keys that an answer stands for. A check of a Start card waits for it no longer
+// takes at most timeout. flightKey starts with the computer, then a NUL. aliases are more keys that an answer stands for. A check of a Start card waits for it no longer
 // than its time (InTime).
 func (c *AnswerCache[T]) GetOrFetch(
 	ctx context.Context,
@@ -80,7 +81,8 @@ func (c *AnswerCache[T]) GetOrFetch(
 	fetch func(context.Context) (T, error),
 ) (T, error) {
 	var zero T
-	ctx, stop := InTime(ctx)
+	machine, _, _ := strings.Cut(flightKey, "\x00")
+	ctx, stop := InTime(ctx, machine)
 	defer stop()
 	if err := ctx.Err(); err != nil {
 		return zero, err

@@ -152,22 +152,43 @@ func WithCachedUsage(ctx context.Context) context.Context {
 
 type briefUsageKey struct{}
 
-// WithBriefUsage makes UsageAccounts wait no longer for slow computers than the usage page does (usageWindowsHub.read):
-// they finish behind, for the next reader. behind is called when some have still to answer.
-func WithBriefUsage(ctx context.Context, behind func()) context.Context {
-	return context.WithValue(ctx, briefUsageKey{}, behind)
+type briefUsage struct {
+	wait   time.Duration
+	behind func()
+}
+
+// WithBriefUsage makes UsageAccounts read as the usage page does (usageWindowsHub.read), and then wait at most wait for
+// the computers that have still to answer. They finish behind, for the next reader, and behind says that they do.
+func WithBriefUsage(ctx context.Context, wait time.Duration, behind func()) context.Context {
+	return context.WithValue(ctx, briefUsageKey{}, briefUsage{wait, behind})
+}
+
+// briefly is WithBriefUsage's read.
+func (u *usageWindowsHub) briefly(ctx context.Context, sources []usageSource, now time.Time, brief briefUsage) []proto.UsageAccount {
+	ctx, cancel := context.WithTimeout(ctx, brief.wait)
+	defer cancel()
+	accounts := u.read(context.WithoutCancel(ctx), sources, now)
+	u.mu.Lock()
+	round := u.loading
+	u.mu.Unlock()
+	if round == nil {
+		return accounts
+	}
+	select {
+	case <-round:
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		return u.merged
+	case <-ctx.Done():
+		brief.behind()
+		return accounts
+	}
 }
 
 func (d *Devices) usageAccounts(ctx context.Context, now time.Time) []proto.UsageAccount {
 	read, _ := ctx.Value(cachedUsageKey{}).(*cachedUsageRead)
-	if behind, brief := ctx.Value(briefUsageKey{}).(func()); read == nil && brief {
-		accounts := d.usageWin.read(ctx, d.usageSources(), now)
-		d.usageWin.mu.Lock()
-		defer d.usageWin.mu.Unlock()
-		if d.usageWin.loading != nil {
-			behind()
-		}
-		return accounts
+	if brief, ok := ctx.Value(briefUsageKey{}).(briefUsage); read == nil && ok {
+		return d.usageWin.briefly(ctx, d.usageSources(), now, brief)
 	}
 	if read == nil {
 		return d.usageWin.poll(ctx, d.usageSources(), now)

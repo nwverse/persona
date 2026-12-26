@@ -2,11 +2,13 @@ package models
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // askAhead asks for several launchers' models at once, for a check of a Start card: one after the other, a slow computer
@@ -18,7 +20,10 @@ func askAhead(ctx context.Context, launchers []string, ask func(launcher string)
 	}
 	var asked sync.WaitGroup
 	for _, name := range launchers {
-		asked.Go(func() { ask(name) })
+		asked.Go(func() {
+			defer rpc.CatchHandlerPanic("models of "+name, new(error))
+			ask(name)
+		})
 	}
 	asked.Wait()
 }
@@ -46,8 +51,13 @@ func withModelHost(ctx context.Context, host string) context.Context {
 func (c *Component) CardRevision(ctx context.Context) []any {
 	profiles, _, _ := c.ReadModelProfiles(ctx)
 	state, _ := c.ReadModelProfileState(ctx)
+	return []any{profiles, state.Active, c.StoredLaunchers(ctx), c.launchersRevision()}
+}
+
+// launchersRevision changes when what is kept of the computers' launchers or models is dropped. A check's question about
+// them is asked as of it (platform.AsOf): an answer from before does not come back as a new one.
+func (c *Component) launchersRevision() string {
 	c.models.CacheMu.Lock()
-	rows := c.models.modelRowsChanged
-	c.models.CacheMu.Unlock()
-	return []any{profiles, state.Active, c.StoredLaunchers(ctx), c.models.LauncherLists.Generation(), rows}
+	defer c.models.CacheMu.Unlock()
+	return fmt.Sprint(c.models.LauncherLists.Generation(), " ", c.models.modelRowsChanged.UnixNano())
 }

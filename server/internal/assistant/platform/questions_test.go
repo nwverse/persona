@@ -54,10 +54,19 @@ func (c *computers) question(ctx context.Context, machine, method string) (strin
 	return got, err
 }
 
-func TestAskOutsideACheckAsksNothing(t *testing.T) {
+// Outside a check nothing is bounded, and in one only the questions to the task's computer about how it is set up: a
+// question to the hub or a real request to a model keeps its own limit, also when the check's time is over.
+func TestAskLeavesOtherQuestionsAlone(t *testing.T) {
 	var c computers
-	if asked, err := Ask(t.Context(), "box", listed, nil, nil, c.ask); asked || err != nil || c.asked.Load() != 0 {
-		t.Fatalf("asked %t, %v", asked, err)
+	var q Questions
+	check := WithQuestions(t.Context(), &q, 0, 0)
+	for _, tc := range []struct {
+		ctx    context.Context
+		method string
+	}{{t.Context(), listed}, {check, "devices.list"}, {check, assistantwire.DeviceSessionGet}, {check, assistantwire.DeviceLaunchersCheck}, {check, "workspaces.list"}} {
+		if asked, err := Ask(tc.ctx, "box", tc.method, nil, nil, c.ask); asked || err != nil || c.asked.Load() != 0 {
+			t.Errorf("%s: asked %t, %v", tc.method, asked, err)
+		}
 	}
 }
 
@@ -70,27 +79,27 @@ func TestAQuestionIsAskedOnce(t *testing.T) {
 		start := time.Now()
 		first := make(chan string, 1)
 		go func() { got, _ := c.question(ctx, "box", listed); first <- got }()
-		time.Sleep(time.Second)
+		synctest.Sleep(time.Second)
 		if got, err := c.question(ctx, "box", listed); got != "box "+listed || err != nil || <-first != got || time.Since(start) != 4*time.Second || c.asked.Load() != 1 {
 			t.Fatalf("%q, %v after %s, asked %d times", got, err, time.Since(start), c.asked.Load())
 		}
-		if len(q.Unanswered()) != 0 {
-			t.Errorf("unanswered: %v", q.Unanswered())
+		if len(q.Unanswered(ctx)) != 0 {
+			t.Errorf("unanswered: %v", q.Unanswered(ctx))
 		}
-		time.Sleep(answerKept - time.Second)
+		synctest.Sleep(answerKept - time.Second)
 		next := WithQuestions(t.Context(), &q, 10*time.Second, time.Second)
 		if got, err := c.question(next, "box", listed); got != "box "+listed || err != nil || c.asked.Load() != 1 {
 			t.Fatalf("kept: %q, %v, asked %d times", got, err, c.asked.Load())
 		}
-		time.Sleep(time.Second)
+		synctest.Sleep(time.Second)
 		if _, err := c.question(WithQuestions(t.Context(), &q, 10*time.Second, 0), "box", listed); err != nil || c.asked.Load() != 2 {
 			t.Fatalf("after a minute: %v, asked %d times", err, c.asked.Load())
 		}
 	})
 }
 
-// A computer that does not answer takes the check's time and no more, whatever is asked, and is named. What it answers
-// after that is there for the next check.
+// A computer that does not answer takes the check's time, whatever is asked, and is named. After that every other
+// computer still gets a moment, so one that is well does not look silent. What comes later is there for the next check.
 func TestTheCheckEndsInItsTime(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := &computers{after: map[string]time.Duration{"slow": 12 * time.Second, "dead": -1, "box": 0}}
@@ -99,24 +108,28 @@ func TestTheCheckEndsInItsTime(t *testing.T) {
 		start := time.Now()
 		for _, machine := range []string{"slow", "dead", "slow", "box"} {
 			for _, method := range []string{listed, folder} {
-				if _, err := c.question(ctx, machine, method); !errors.Is(err, context.DeadlineExceeded) {
+				if _, err := c.question(ctx, machine, method); (err == nil) != (machine == "box") || err != nil && !errors.Is(err, context.DeadlineExceeded) {
 					t.Errorf("%s %s: %v", machine, method, err)
 				}
 			}
 		}
-		if time.Since(start) != 10*time.Second || c.asked.Load() != 1 {
+		if time.Since(start) != 10*time.Second+lastMoment || c.asked.Load() != 4 { // the one that took the time, one more, and two that are answered
 			t.Errorf("took %s, asked %d questions", time.Since(start), c.asked.Load())
 		}
-		if got := q.Unanswered(); !slices.Equal(got, []string{"slow"}) {
+		if got := q.Unanswered(ctx); !slices.Equal(got, []string{"dead", "slow"}) {
 			t.Errorf("unanswered: %v", got)
 		}
 		if ctx.Err() != nil {
 			t.Error("the check itself ended too: what it reads from the database would fail")
 		}
-		time.Sleep(3 * time.Second)
-		if got, err := c.question(WithQuestions(t.Context(), &q, 10*time.Second, time.Second), "slow", listed); got != "slow "+listed || err != nil || c.asked.Load() != 1 {
+		synctest.Sleep(3 * time.Second)
+		if len(q.Unanswered(t.Context())) != 1 {
+			t.Errorf("still waiting for %v", q.Unanswered(t.Context()))
+		}
+		if got, err := c.question(WithQuestions(t.Context(), &q, 10*time.Second, time.Second), "slow", listed); got != "slow "+listed || err != nil || c.asked.Load() != 4 {
 			t.Errorf("the late answer: %q, %v, asked %d questions", got, err, c.asked.Load())
 		}
+		synctest.Sleep(questionLimit) // nobody waits for the dead one, and it ends
 	})
 }
 
@@ -136,11 +149,11 @@ func TestExtraQuestionsShareALittleTime(t *testing.T) {
 		if err := extra("box", offered); err != nil {
 			t.Error(err)
 		}
-		if a, b := extra("slow", offered), extra("slow", "usage"); !errors.Is(a, context.DeadlineExceeded) || !errors.Is(b, context.DeadlineExceeded) {
+		if a, b := extra("slow", offered), extra("slow", assistantwire.DeviceClaudeSettings); !errors.Is(a, context.DeadlineExceeded) || !errors.Is(b, context.DeadlineExceeded) {
 			t.Errorf("%v, %v", a, b)
 		}
-		if time.Since(start) != 2*time.Second || len(q.Unanswered()) != 0 {
-			t.Errorf("took %s, unanswered %v", time.Since(start), q.Unanswered())
+		if time.Since(start) != 2*time.Second || len(q.Unanswered(ctx)) != 0 {
+			t.Errorf("took %s, unanswered %v", time.Since(start), q.Unanswered(ctx))
 		}
 		// Something the check needs is waited for all the same, also when it asks what was extra before.
 		if _, err := c.question(ctx, "slow", offered); err != nil || time.Since(start) != 5*time.Second {
@@ -178,13 +191,13 @@ func TestACancelledCheckAsksNothingMore(t *testing.T) {
 func TestUnhurriedHasNoClock(t *testing.T) {
 	var q Questions
 	ctx := WithQuestions(t.Context(), &q, 0, 0)
-	in, cancel := InTime(ctx)
+	in, cancel := InTime(ctx, "box")
 	defer cancel()
-	if in.Err() == nil || !InCheck(ctx) {
+	if at, ok := in.Deadline(); !ok || time.Until(at) > lastMoment || !InCheck(ctx) {
 		t.Error("the check's time is not up")
 	}
 	calm := Unhurried(ctx)
-	if in, cancel := InTime(calm); in.Err() != nil || InCheck(calm) {
+	if in, cancel := InTime(calm, "box"); in != calm || InCheck(calm) {
 		t.Error("it still has the check's clock")
 	} else {
 		cancel()
@@ -203,19 +216,68 @@ func TestWhatChangesIsAskedEachTime(t *testing.T) {
 		ctx := WithQuestions(t.Context(), &q, 10*time.Second, time.Second)
 		start := time.Now()
 		for range 2 {
-			if _, err := c.question(ctx, "box", assistantwire.DeviceSessionGet); err != nil {
+			if _, err := c.question(ctx, "box", assistantwire.DeviceClaudeSettings); err != nil {
 				t.Error(err)
 			}
 		}
 		if c.asked.Load() != 2 || time.Since(start) != 2*time.Second {
 			t.Errorf("asked %d times in %s", c.asked.Load(), time.Since(start))
 		}
-		if _, err := c.question(ctx, "dead", assistantwire.DeviceSessionGet); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 10*time.Second || !slices.Equal(q.Unanswered(), []string{"dead"}) {
-			t.Errorf("%v after %s, unanswered %v", err, time.Since(start), q.Unanswered())
+		if _, err := c.question(ctx, "dead", assistantwire.DeviceClaudeSettings); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 10*time.Second || !slices.Equal(q.Unanswered(ctx), []string{"dead"}) {
+			t.Errorf("%v after %s, unanswered %v", err, time.Since(start), q.Unanswered(ctx))
 		}
-		time.Sleep(questionLimit) // nobody waits for it, and it ends
-		if left := q.Unanswered(); len(left) != 0 {
+		synctest.Sleep(questionLimit) // nobody waits for it, and it ends
+		if left := q.Unanswered(ctx); len(left) != 0 {
 			t.Errorf("still waiting for %v", left)
 		}
 	})
+}
+
+// An answer from before a computer's launchers changed does not answer for the time after it.
+func TestAnswersHoldForTheirRevision(t *testing.T) {
+	var q Questions
+	c := &computers{after: map[string]time.Duration{"box": 0}}
+	ctx := WithQuestions(t.Context(), &q, time.Minute, time.Second)
+	for i, revision := range []string{"1", "1", "2", "2", "1"} {
+		if _, err := c.question(AsOf(ctx, revision), "box", listed); err != nil {
+			t.Fatal(err)
+		}
+		if want := []int64{1, 1, 2, 2, 2}[i]; c.asked.Load() != want {
+			t.Errorf("after %d questions: asked %d times, want %d", i+1, c.asked.Load(), want)
+		}
+	}
+}
+
+// A computer that was passed over gets no more of the check's time, and is named.
+func TestASilentComputerIsNotWaitedForAgain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &computers{after: map[string]time.Duration{"dead": -1, "box": time.Second}}
+		var q Questions
+		ctx := WithQuestions(t.Context(), &q, 10*time.Second, time.Second)
+		short, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if _, err := c.question(short, "dead", listed); err == nil || !WaitsFor(ctx, "dead") || WaitsFor(ctx, "box") {
+			t.Errorf("%v", err)
+		}
+		Silent(ctx, "dead")
+		start := time.Now()
+		_, dead := c.question(ctx, "dead", listed)
+		if _, err := c.question(ctx, "box", listed); dead == nil || err != nil || time.Since(start) != lastMoment+time.Second {
+			t.Errorf("%v, %v after %s", dead, err, time.Since(start))
+		}
+		if got := q.Unanswered(ctx); !slices.Equal(got, []string{"dead"}) {
+			t.Errorf("unanswered: %v", got)
+		}
+		synctest.Sleep(questionLimit)
+	})
+}
+
+// A panic while asking is an error of that question, not the end of the program.
+func TestAPanicIsAnAnswer(t *testing.T) {
+	var q Questions
+	ctx := WithQuestions(t.Context(), &q, time.Minute, time.Second)
+	asked, err := Ask(ctx, "box", listed, nil, nil, func(context.Context, string, string, any, any) error { panic("broken") })
+	if !asked || err == nil {
+		t.Errorf("asked %t, %v", asked, err)
+	}
 }

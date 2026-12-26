@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -25,16 +27,23 @@ const (
 	aBitMore  = 3 * time.Second  // for the test machine
 )
 
-// slowBox is the plan's computer: each question is answered after a while, or never.
+// slowBox is the plan's computer: each question is answered after a while, or never. The computer "attic", where a test
+// adds it, never answers.
 type slowBox struct {
 	*permTestHub
 	mu     sync.Mutex
 	after  func(method string) time.Duration
 	models []proto.AgentModel // what launchers.models answers
 	asked  []string           // "<method> <launcher>" of every question to it, in order
+	open   int                // questions on their way
+	change chan struct{}      // closed when the answers change: what was never answered fails then
 }
 
 func (h *slowBox) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if p.Device == "attic" {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if p.Device != "box" || p.Method == w.DeviceSessionStart || p.Method == w.DeviceSessionGet {
 		return h.permTestHub.DeviceCall(ctx, p)
 	}
@@ -44,8 +53,10 @@ func (h *slowBox) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.
 	_ = json.Unmarshal(p.Params, &in)
 	h.mu.Lock()
 	h.asked = append(h.asked, strings.TrimSpace(p.Method+" "+in.Name))
-	after, list := h.after, h.models
+	after, list, change := h.after, h.models, h.change
+	h.open++
 	h.mu.Unlock()
+	defer func() { h.mu.Lock(); h.open--; h.mu.Unlock() }()
 	wait := time.Duration(0)
 	if after != nil {
 		wait = after(p.Method)
@@ -53,9 +64,13 @@ func (h *slowBox) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.
 	answered := time.After(wait)
 	if wait == never {
 		answered = nil
+	} else {
+		change = nil
 	}
 	select {
 	case <-answered:
+	case <-change:
+		return nil, errors.New("the connection broke off")
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -69,7 +84,10 @@ func (h *slowBox) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.
 func (h *slowBox) answers(after func(method string) time.Duration, offered ...string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.after, h.asked, h.models = after, nil, nil
+	if h.change != nil {
+		close(h.change)
+	}
+	h.after, h.asked, h.models, h.change = after, nil, nil, make(chan struct{})
 	for _, id := range offered {
 		h.models = append(h.models, proto.AgentModel{ID: id})
 	}
@@ -79,6 +97,12 @@ func (h *slowBox) questions() []string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return slices.Clone(h.asked)
+}
+
+// quiet waits until no question is on its way.
+func (h *slowBox) quiet(t *testing.T) {
+	t.Helper()
+	waitWorkspaceCond(t, "the questions to end", func() bool { h.mu.Lock(); defer h.mu.Unlock(); return h.open == 0 })
 }
 
 func all(wait time.Duration) func(string) time.Duration {
@@ -98,6 +122,7 @@ func only(method string, wait time.Duration) func(string) time.Duration {
 var slowCards = map[string]map[string]any{
 	"in place, by role":   {"cwd": "/code/app", "workspace": "none", "tier": "dev"},
 	"scratch, a launcher": {"workspace": "scratch", "launcher": "codex"},
+	"scratch, by role":    {"workspace": "scratch", "tier": "dev"},
 	"a folder to look at": {"cwd": "/code/app", "launcher": "claude"},
 	"a shell wrapper":     {"cwd": "/code/app", "workspace": "none", "tier": "wrap"},
 	"wrapper in scratch":  {"workspace": "scratch", "tier": "wrap"},
@@ -185,6 +210,7 @@ func TestASilentComputerHoldsACardForTenSeconds(t *testing.T) {
 		"scratch, a launcher": {"codex/ ready=0 reason=unverified cause=target_unresolved confirmable=false", http.StatusConflict},
 		"a folder to look at": {"claude/ ready=0 reason=unverified cause=target_unresolved confirmable=false", http.StatusConflict},
 		"a shell wrapper":     {"cc-wrap/ ready=0 reason=unverified cause=agent_unknown confirmable=false", http.StatusConflict},
+		"scratch, by role":    {"/ ready=0 reason=unverified cause=target_unresolved confirmable=false", http.StatusConflict},
 		"wrapper in scratch":  {"/ ready=0 reason=unverified cause=target_unresolved confirmable=false", http.StatusConflict},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -240,8 +266,8 @@ func TestRetryAsksOnlyWhatIsMissing(t *testing.T) {
 		if review := look(t.Context(), svc, id, nil); review.ReadyCount != 0 || review.Permissions[0].OwnerConfirmable || !slices.Equal(review.Unanswered, []string{"Box"}) {
 			t.Fatalf("%s, unanswered %v", review.row(), review.Unanswered)
 		}
-		time.Sleep(6 * time.Second) // the question that nobody waits for any more is over
 		h.answers(nil)
+		h.quiet(t)
 		review := look(t.Context(), svc, id, nil)
 		if !review.Permissions[0].OwnerConfirmable || len(review.Unanswered) > 0 || !slices.Equal(h.questions(), []string{w.DeviceLaunchersList}) {
 			t.Errorf("%s, unanswered %v, asked %v", review.row(), review.Unanswered, h.questions())
@@ -271,14 +297,10 @@ func TestLeavingTheCardAndComingBack(t *testing.T) {
 	if left := look(page, svc, id, nil); left.took > 2*time.Second {
 		t.Errorf("the page was held for %s", left.took)
 	}
-	time.Sleep(5 * time.Second)
+	h.quiet(t) // with nobody there, what was asked is answered and nothing more is asked
 	before := h.questions()
-	time.Sleep(5 * time.Second)
-	if after := h.questions(); len(after) != len(before) {
-		t.Errorf("still asking with nobody there: %v", after[len(before):])
-	}
 	review := look(t.Context(), svc, id, nil)
-	if asked := h.questions(); review.ReadyCount != 2 || review.took > checkTime || slices.ContainsFunc(asked[len(before):], func(q string) bool { return slices.Contains(before, q) }) {
+	if asked := h.questions(); len(before) > 2 || review.ReadyCount != 2 || review.took > checkTime || slices.ContainsFunc(asked[len(before):], func(q string) bool { return slices.Contains(before, q) }) {
 		t.Errorf("back after %s: %s, asked first %v, then %v", review.took, review.row(), before, asked[len(before):])
 	}
 }
@@ -294,7 +316,7 @@ func TestTwoPagesShareACheck(t *testing.T) {
 	reviews := make([]cardReview, 3)
 	for i, ctx := range []context.Context{page, t.Context(), t.Context()} {
 		pages.Go(func() { reviews[i] = look(ctx, svc, id, nil) })
-		time.Sleep(200 * time.Millisecond)
+		waitWorkspaceCond(t, "the first question", func() bool { return len(h.questions()) > 0 })
 	}
 	pages.Wait()
 	for _, review := range reviews[1:] {
@@ -352,10 +374,66 @@ func TestADispatchStillWaitsForTheModels(t *testing.T) {
 		t.Fatalf("Start after %s: %d", started.took, started.code)
 	}
 	h.answers(only(w.DeviceLaunchersModels, time.Second), "haiku", "gpt-6")
-	time.Sleep(40 * time.Second)
-	for _, got := range h.startedList() {
-		if got["launcher"] != "claude" {
-			t.Errorf("the card said claude, and %v started", got["launcher"])
+	var todo struct {
+		Todos []struct {
+			StartError string `json:"start_error"`
+		} `json:"todos"`
+	}
+	for end := time.Now().Add(time.Minute); time.Now().Before(end) && len(h.startedList()) == 0; <-time.After(200 * time.Millisecond) {
+		if _ = json.Unmarshal(permHTTP(t, svc, http.MethodGet, "/api/v1/todos", nil, "", http.StatusOK), &todo); len(todo.Todos) == 1 && todo.Todos[0].StartError != "" {
+			break
 		}
+	}
+	if len(h.startedList()) > 0 || len(todo.Todos) != 1 || todo.Todos[0].StartError == "" {
+		t.Errorf("the card said claude: started %v, the task says %+v", h.startedList(), todo.Todos)
+	}
+}
+
+// A computer that says everything but its models does not make Start fail: what else there is to settle has its time.
+func TestStartGoesOnWithoutTheModels(t *testing.T) {
+	t.Parallel()
+	h, svc, id := slowCard(t, slowCards["scratch, by role"], slowCards["in place, by role"])
+	h.answers(only(w.DeviceLaunchersModels, never))
+	review := look(t.Context(), svc, id, nil)
+	if review.ReadyCount != 2 || review.took > aBitMore+time.Second || len(review.Unanswered) > 0 {
+		t.Errorf("after %s: %s, unanswered %v", review.took, review.row(), review.Unanswered)
+	}
+	if started := start(t.Context(), svc, id, review); started.code != http.StatusOK || started.took > checkTime {
+		t.Errorf("Start after %s: %d", started.took, started.code)
+	}
+}
+
+// A task that may run on any computer goes to one that answers. The silent one is asked at the same time, passed over and
+// named.
+func TestASilentComputerAmongSeveral(t *testing.T) {
+	t.Parallel()
+	h, svc, id := slowCard(t, map[string]any{"machine": "", "workspace": "scratch", "launcher": "codex"})
+	h.answers(all(300 * time.Millisecond))
+	h.devices = append(h.devices, assistant.Device{ID: "attic", Name: "Attic", Home: "/home/me", Online: true, Reachable: true, ScratchWorkspace: true, Engine: proto.EngineHerdr})
+	review := look(t.Context(), svc, id, nil)
+	if review.ReadyCount != 1 || review.Permissions[0].Machine != "box" || review.took > checkTime || !slices.Equal(review.Unanswered, []string{"Attic"}) {
+		t.Errorf("after %s: %s on %q, unanswered %v", review.took, review.row(), review.Permissions[0].Machine, review.Unanswered)
+	}
+}
+
+// What was answered serves only the same card with the same choices and settings.
+func TestAChangeStartsAfresh(t *testing.T) {
+	t.Parallel()
+	h, svc, id := slowCard(t, slowCards["scratch, a launcher"])
+	prepared := func(body map[string]any) bool {
+		h.answers(nil, "opus", "gpt-6")
+		look(t.Context(), svc, id, body)
+		return slices.Contains(h.questions(), nodeproto.MethodWorkspaceScratchPrepare)
+	}
+	if !prepared(nil) || prepared(nil) {
+		t.Fatal("the folder is asked for once")
+	}
+	edit := map[string]any{"tasks": []map[string]any{{"permission": proto.ModeDefault}}}
+	if !prepared(edit) || prepared(edit) || prepared(nil) {
+		t.Error("another permission on the card is another check")
+	}
+	permHTTP(t, svc, http.MethodPut, "/api/v1/assistant", map[string]any{"default_permission_mode": "acceptEdits"}, "", http.StatusOK)
+	if !prepared(nil) {
+		t.Error("the default permission changed")
 	}
 }
