@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -171,7 +172,7 @@ func (n *nodeResources) of(own *resource.Resource, version string) *resource.Res
 		version = ""
 	}
 	attrs := []attribute.KeyValue{attribute.String(keyServiceName.name, nodeProgram)}
-	if NewEgress(baseNames()...).String(keyServiceVersion.name, version) {
+	if NewEgress(baseNames()...).String(keyServiceVersion.name, version) || errreport.BuiltVersion(version) {
 		attrs = append(attrs, attribute.String(keyServiceVersion.name, version))
 	}
 	if env, ok := own.Set().Value(attribute.Key(keyEnvironment.name)); ok {

@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A start with no first message on T3 Code (docs/integrations/engines.md "T3 Code"). The apps' New Agent starts a
@@ -27,33 +26,39 @@ import (
 
 // t3codeWaiting is a session opened with no first message.
 type t3codeWaiting struct {
-	project t3codeProject
-	asked   t3codeAsked // what its start asked the thread to run with (t3codebridge_models.go)
-	planned t3codeStart // what the thread would start with when the session opened, shown on its row until then
-	since   time.Time
-	thread  t3codeThreadListed // the thread its first message started; ThreadID "" until then
-	listed  bool               // T3 Code has listed that thread
+	project      t3codeProject
+	worktreePath string      // external Git linked worktree root when opened outside project.WorkspaceRoot
+	asked        t3codeAsked // what its start asked the thread to run with (t3codebridge_models.go)
+	planned      t3codeStart // what the thread would start with when the session opened, shown on its row until then
+	since        time.Time
+	thread       t3codeThreadListed // the thread its first message started; ThreadID "" until then
+	listed       bool               // T3 Code has listed that thread
 }
 
 // t3codeWaitingPrefix starts a waiting session's id: "t3code-" as every session of the bridge, then "new-" and a
 // UUID, which no T3 thread id takes.
 const t3codeWaitingPrefix = "t3code-new-"
 
-// openWaiting opens a waiting session in the T3 project that holds cwd; a folder outside every project is refused as
-// a start with a message is, and so are a launcher T3 Code has no usable provider for and a permission mode it would
-// run only broader (startFor), which would refuse the first message. Its row shows the agent, model, effort and mode
-// the thread would start with now; they are picked again when that message comes, as T3 Code's may change meanwhile.
+// openWaiting opens a waiting session in the T3 project that holds cwd (directly or via a Git linked worktree); a
+// folder outside every project is refused as a start with a message is, and so are a launcher T3 Code has no usable
+// provider for, a permission mode it would run only broader (startFor), and a linked worktree when T3 Code does not
+// accept workspaceStrategy on t3_thread_launch, which would refuse the first message. Its row shows the agent, model,
+// effort and mode the thread would start with now; they are picked again when that message comes, as T3 Code's may
+// change meanwhile.
 func (b *t3codeBridge) openWaiting(ctx context.Context, cwd string, asked t3codeAsked) (any, error) {
-	p, found := b.projectFor(cwd)
+	p, wtPath, found := b.resolveWorkspace(ctx, cwd)
 	if !found {
 		return nil, errT3CodeOutsideProjects()
+	}
+	if wtPath != "" && !b.workspaceAtLaunch {
+		return nil, errT3CodeWorktreeUnsupported()
 	}
 	planned, err := b.startFor(ctx, p, asked)
 	if err != nil && isT3CodeRefusal(err) {
 		return nil, err
 	}
 	sid := t3codeWaitingPrefix + agentutil.NewUUID()
-	w := &t3codeWaiting{project: p, asked: asked, planned: planned, since: time.Now().UTC()}
+	w := &t3codeWaiting{project: p, worktreePath: wtPath, asked: asked, planned: planned, since: time.Now().UTC()}
 	b.mu.Lock()
 	b.waiting[sid] = w
 	row := w.rowLocked(sid)
@@ -91,7 +96,7 @@ func (b *t3codeBridge) waitingRequest(ctx context.Context, method, sid, text str
 		b.wakeSoon()
 		return ok, nil
 	}
-	return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: " + method}
+	return nil, refusal("unsupported", "unsupported: "+method, nil)
 }
 
 // firstMessage starts the waiting session sid's thread with text and pics. One at a time: a message sent while the
@@ -102,19 +107,20 @@ func (b *t3codeBridge) firstMessage(ctx context.Context, sid, text string, pics 
 	b.mu.Lock()
 	w := b.waiting[sid]
 	var project t3codeProject
+	var worktreePath string
 	var asked t3codeAsked
 	threadID := ""
 	if w != nil {
-		project, asked, threadID = w.project, w.asked, w.thread.ThreadID
+		project, worktreePath, asked, threadID = w.project, w.worktreePath, w.asked, w.thread.ThreadID
 	}
 	b.mu.Unlock()
 	switch {
 	case w == nil:
-		return false, &rpc.Error{Code: "session_gone", Message: "这个会话已经不在 T3 Code 里了"}
+		return false, refusal("session_gone", "这个会话已经不在 T3 Code 里了", nil)
 	case threadID != "":
 		return b.send(ctx, threadID, text, pics, steer)
 	}
-	th, err := b.launch(ctx, project, text, pics, asked)
+	th, err := b.launch(ctx, project, worktreePath, text, pics, asked)
 	if err != nil {
 		return false, err
 	}
@@ -125,6 +131,7 @@ func (b *t3codeBridge) firstMessage(ctx context.Context, sid, text string, pics 
 		b.threads[th.ThreadID] = th
 	}
 	b.rememberEffortLocked(th)
+	b.rememberWorktreeLocked(th)
 	b.mu.Unlock()
 	b.keepWaiting()
 	b.wakeSoon()
@@ -177,9 +184,9 @@ func (w *t3codeWaiting) rowLocked(sid string) agentjson.Object {
 	th := w.thread
 	if th.ThreadID == "" {
 		pl := w.planned
-		th = t3codeThreadListed{ThreadID: "waiting", ProjectID: w.project.ID, UpdatedAt: w.since.Format(time.RFC3339Nano),
+		th = t3codeThreadListed{ThreadID: "waiting", ProjectID: w.project.ID, Title: w.asked.title, UpdatedAt: w.since.Format(time.RFC3339Nano),
 			ProviderInstanceID: pl.instance, Model: pl.model, RuntimeMode: pl.runtimeMode, InteractionMode: pl.interactionMode,
-			effort: pl.effort}
+			effort: pl.effort, worktreePath: w.worktreePath}
 		if th.ProviderInstanceID == "" && (w.asked.kind != "" || w.asked.launcher != "") {
 			th.ProviderInstanceID = t3codeDrivers[agentutil.FirstNonEmpty(w.asked.kind, launcherAgentType(w.asked.launcher))]
 		}

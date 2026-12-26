@@ -458,7 +458,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	}
 	s.invalidateSpaceCatalog()
 	s.clearConversationOriginDevice(id)
-	s.logicalHistory().LogicalChanged()
+	s.logicalHistory().ConversationDeleted(machine, id)
 	s.historyWake()
 	if err := errors.Join(s.searchIndex().Drop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id), s.startingAssistants.Profiles().ForgetSession(ctx, s.store(), id, s.canonical(machine))); err != nil {
 		return err

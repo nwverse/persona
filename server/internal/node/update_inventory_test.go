@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
 )
@@ -27,7 +28,9 @@ func updateInventoryFixture(t *testing.T) (*Node, nodeclient.UpdateInventoryTarg
 	n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}})
 	return n, nodeclient.UpdateInventoryTarget{Manager: "m-fixture", Main: remoteRaw, Machine: n.machineID, MachineUID: n.uid, AuthorityRevision: strings.Repeat("a", 64)}
 }
-func emptyUpdateCensus(context.Context) ([]updateProcess, error) { return []updateProcess{}, nil }
+func emptyUpdateCensus(context.Context) ([]doctor.UpdateProcess, error) {
+	return []doctor.UpdateProcess{}, nil
+}
 
 func TestUpdateInventoryProducerCoversUnloadedMainWithoutDisplayHistory(t *testing.T) {
 	n, target := updateInventoryFixture(t)
@@ -66,8 +69,8 @@ func TestUpdateInventoryProducerRejectsIdentityUnknownAndPartialSources(t *testi
 			case "host":
 				n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}, snapshotErr: errors.New("unavailable")})
 			case "process":
-				census = func(context.Context) ([]updateProcess, error) {
-					return []updateProcess{{PID: 123, Signature: "foreign"}}, nil
+				census = func(context.Context) ([]doctor.UpdateProcess, error) {
+					return []doctor.UpdateProcess{{PID: 123, Signature: "foreign"}}, nil
 				}
 			case "cancel":
 				var cancel context.CancelFunc
@@ -84,14 +87,14 @@ func TestUpdateInventoryProducerRejectsIdentityUnknownAndPartialSources(t *testi
 func TestUpdateInventoryProducerRechecksSourceIdentity(t *testing.T) {
 	n, target := updateInventoryFixture(t)
 	calls := 0
-	census := func(context.Context) ([]updateProcess, error) {
+	census := func(context.Context) ([]doctor.UpdateProcess, error) {
 		calls++
 		if calls == 2 {
 			n.mu.Lock()
 			n.machineID = "changed"
 			n.mu.Unlock()
 		}
-		return []updateProcess{}, nil
+		return []doctor.UpdateProcess{}, nil
 	}
 	out, err := n.collectUpdateInventory(context.Background(), target, census)
 	if err == nil || out.Complete {

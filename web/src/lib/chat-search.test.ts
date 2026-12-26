@@ -317,6 +317,11 @@ describe("loadEarlierForSearch", () => {
     expect(await run(h)).toEqual(["no_progress", [1]]);
   });
 
+  it("goes on when the newest page took the place of the rows while it waited", async () => {
+    const h = history(2, { empty: (p) => p === 0 });
+    expect(await run(h, { load: async () => { await h.load(); if (h.loads === 1) h.state.items = [item("y", 120, "text")]; } })).toEqual(["start", [2, 3]]);
+  });
+
   it("says a failed page, even with the same error as an earlier failure", async () => {
     expect(await run(history(5, { fail: (p) => p === 0 }))).toEqual(["load_failed", []]);
     expect(await run(history(5, { fail: () => true, error: "network down" }))).toEqual(["load_failed", []]);

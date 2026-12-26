@@ -5,10 +5,13 @@ import json
 import re
 from typing import NamedTuple
 
+from . import catalog
 from .lexical import source_without_comments
 
 
 CATALOG = "server/internal/assistant/uiplacements/uiplacementshttp/"
+CATALOG_NEW_DIR = catalog.NEW_CATALOG_DIR
+CATALOG_GEN = catalog.GENERATED_PATH
 BEHAVIOR = "spec/fixtures/ui-placements/behavior.json"
 WEB = "web/src/lib/ui-placements-registry.ts"
 WEB_LEGACY = "web/src/lib/ui-placements-legacy-compat.ts"
@@ -33,6 +36,7 @@ SOURCES = {BEHAVIOR, WEB, WEB_LEGACY, WEB_SIDEBAR, NAV_PREFS,
            ANDROID_HEADER, ANDROID_ACTIONS, ANDROID_SECONDARY, HARMONY_CHAT, HARMONY_SECONDARY}
 VISIBILITIES = ("hidden", "more", "pinned")
 STRING = r'''["']([^"']+)["']'''
+LITERAL_VIS = STRING + r'''(?:\s+(?:as|satisfies)\s+[\w.]+)?(?=\s*(?:[,}]|$))'''
 VALUE = r'''(?:["'][\w./-]+["']|\w+)'''
 DELIMITERS = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[{}()\[\],;\n]''')
 
@@ -55,6 +59,7 @@ class Default(NamedTuple):
     supported: bool
     default_visibility: str | None
     protected: bool = False
+    declares_default: bool = True
 
 
 UNSUPPORTED = Default(False, None)
@@ -63,6 +68,8 @@ UNSUPPORTED = Default(False, None)
 class Snapshot(NamedTuple):
     defaults: dict[Key, Default]
     problems: list[str]
+    released: dict[Key, Default] | None = None
+    released_meta: tuple | None = None
 
 
 def web_binding(path):
@@ -70,8 +77,37 @@ def web_binding(path):
 
 
 def catalog_source(path):
+    if path == CATALOG_GEN:
+        return True
+    if (path.startswith(CATALOG_NEW_DIR) and "/" not in path[len(CATALOG_NEW_DIR):]
+            and path.endswith(".go") and not path.endswith("_test.go")):
+        return True
     return (path.startswith(CATALOG + "recommendation") and "/" not in path[len(CATALOG):]
             and path.endswith(".go") and not path.endswith("_test.go"))
+
+
+def has_generated_catalog(sources):
+    return CATALOG_GEN in sources and sources[CATALOG_GEN] is not None
+
+
+def _parse_generated(sources):
+    try:
+        return catalog.parse(
+            sources[CATALOG_GEN],
+            CATALOG_GEN,
+            key_type=Key,
+            default_type=Default,
+            unsupported=UNSUPPORTED,
+            scopes=SCOPES,
+        )
+    except ValueError as error:
+        raise PlacementError(str(error)) from error
+
+
+def catalog_pairs(sources):
+    if has_generated_catalog(sources):
+        return _parse_generated(sources).pairs
+    return {(region, entry) for _, region, entries in public_catalog(sources) for entry, *_ in entries}
 
 
 def required(pattern, text):
@@ -236,6 +272,8 @@ def public_catalog(sources):
 
 def server_projection(sources):
     """Scope.layers and combine overlay bindings and visibility independently, never union host lists."""
+    if has_generated_catalog(sources):
+        return _parse_generated(sources).recommended
     bindings, defaults = defaultdict(dict), defaultdict(dict)
     pairs = set()
     clients = {host for host, _ in SCOPES}
@@ -299,7 +337,7 @@ def header_defaults(text, legacy, size):
     return defaults
 
 
-def web_runtime(sources, size):
+def web_runtime(sources, size, *, allow_generated_defaults=False):
     """Typed bindings also identify live regions in otherwise pending Web inventory areas."""
     for path, text in sources.items():
         if not web_binding(path):
@@ -316,23 +354,46 @@ def web_runtime(sources, size):
             entries = (body(r"\bconst\s+" + named[1] + r"\b[^=]*=\s*\{", text) if named
                        else body(r"\bentries\s*:\s*\{", binding))
             header = region == "core/conversation.header"
-            defaults = header_defaults(text, sources[WEB_LEGACY], size) if header else {}
+            defaults = header_defaults(text, sources[WEB_LEGACY], size) if header and not allow_generated_defaults else {}
+            if header and allow_generated_defaults and re.search(r"function\s+bundledHeaderVisibility\b", text):
+                defaults = header_defaults(text, sources[WEB_LEGACY], size)
             excluded = set(re.findall(r"if\s*\(\s*compact\s*&&\s*item\.id\s*===\s*(\w+)\s*\)\s*continue", text))
             if size == "compact":
                 for _, overlay in blocks(r"const\s+\w+_COMPACT_DEFAULTS\b[^=]*=\s*\{", text):
-                    defaults.update(re.findall(r"\[(\w+)\]\s*:\s*" + STRING, overlay))
+                    seen_override = False
+                    for item in parts(overlay):
+                        if item.startswith("..."):
+                            source = item[3:].strip()
+                            if not named or source != named[1] or seen_override:
+                                raise PlacementError(
+                                    f"{path}: unsupported compact defaults spread {item!r} for {region}"
+                                )
+                            continue
+                        seen_override = True
+                        overlay_key = required(r"^\[?(" + VALUE + r")\]?\s*:", item)
+                        overlay_match = re.search(r"^\s*" + LITERAL_VIS, item.partition(":")[2])
+                        defaults[overlay_key] = overlay_match[1] if overlay_match is not None else None
             for field in parts(entries):
                 key = required(r"^\[?(" + VALUE + r")\]?\s*:", field)
                 entry = resolve(key, constants)
                 if size == "compact" and key in excluded:
                     continue
+                default_declared = key in defaults
                 default = defaults.get(key)
-                if size == "compact" and (compact := re.search(r"\bcompactVisibility\s*:\s*" + STRING, field)):
-                    default = compact[1]
-                if default is None:
-                    default = required(r"(?:^\s*|\bdefaultVisibility\s*:\s*)" + STRING, field.partition(":")[2])
+                if size == "compact" and re.search(r"\bcompactVisibility\s*:", field):
+                    default_declared = True
+                    compact = re.search(r"\bcompactVisibility\s*:\s*" + LITERAL_VIS, field)
+                    default = compact[1] if compact is not None else None
+                if not default_declared:
+                    match = re.search(r"(?:^\s*|\bdefaultVisibility\s*:\s*)" + LITERAL_VIS, field.partition(":")[2])
+                    if match is not None:
+                        default = match[1]
+                if default is None and not allow_generated_defaults:
+                    raise PlacementError(
+                        r"UI placement parity: cannot read declaration matching (?:^\s*|\bdefaultVisibility\s*:\s*)" + STRING
+                    )
                 protected = bool(re.search(r"\bnonHideable\s*:\s*true\b", field))
-                yield region, entry, Default(True, visibility(default), protected)
+                yield region, entry, Default(True, visibility(default) if default is not None else None, protected)
 
 
 def web_registry(text, live):
@@ -411,7 +472,12 @@ def apple_registry(sources, host, size):
                 cases = dict(re.findall(r"let\s+(\w+)\s*=\s*UIPlacementID\(\s*" + STRING, enum))
                 names = parts(body(r"entries\s*:\s*\[", enum))
             for name in names:
-                yield region, cases[name], Default(True, defaults[name] if defaults is not None else None, name in protected)
+                yield region, cases[name], Default(
+                    True,
+                    defaults[name] if defaults is not None else None,
+                    name in protected,
+                    declares_defaults,
+                )
     if not re.search(r"SecondaryPlacementRegion\.registrations\s*\(", reader):
         return
     enums = {match[1]: enum for match, enum in blocks(r"\benum\s+(\w+)[^{]*\{", sources[APPLE_SECONDARY])}
@@ -638,10 +704,13 @@ SCOPES = {
 }
 
 
-def client_projection(sources, problems):
+def client_projection(sources, problems, *, allow_generated_defaults=False):
     clients = {}
     for (host, size), reader in SCOPES.items():
-        declarations = reader(sources, host, size)
+        if host == "web" and allow_generated_defaults:
+            declarations = web_runtime(sources, size, allow_generated_defaults=True)
+        else:
+            declarations = reader(sources, host, size)
         for region, entry, default in declarations:
             if region.startswith("core/"):
                 clients[Key(region, entry, host, size)] = default
@@ -682,11 +751,21 @@ def shipped_header_fallback(key, recommended, fallback):
 
 def snapshot(files, *, include_legacy=True):
     """Incremental callers include historical mismatches so they cannot return after being fixed."""
-    sources = {path: text if path == BEHAVIOR else source_without_comments(text) for path, text in files.items()}
+    sources = {path: text if path in (BEHAVIOR, CATALOG_GEN) else source_without_comments(text)
+               for path, text in files.items()}
     problems = []
-    projection = server_projection(sources)
+    using_generated = has_generated_catalog(sources)
+    if using_generated:
+        parsed = _parse_generated(sources)
+        projection = dict(parsed.recommended)
+        released = dict(parsed.released)
+        released_meta = (parsed.released_entries, parsed.released_regions)
+    else:
+        projection = server_projection(sources)
+        released = {}
+        released_meta = None
     scopes = supported_scopes(projection)
-    clients = client_projection(sources, problems)
+    clients = client_projection(sources, problems, allow_generated_defaults=using_generated)
     for key in sorted(projection.keys() | clients.keys()):
         server = projection.get(key, UNSUPPORTED)
         client = clients.get(key, UNSUPPORTED)
@@ -695,21 +774,59 @@ def snapshot(files, *, include_legacy=True):
             problems.append(f"{key.host}: {reason} for {key.region}: {key.entry_id} ({key.host}:{key.form_factor})")
         if not server.supported:
             continue
-        if client.protected:
+        if using_generated:
+            if server.protected != client.protected:
+                problems.append(
+                    f"{key} protection mismatch: catalog protected={server.protected} but client protected={client.protected}"
+                )
+            if server.protected or client.protected:
+                projection[key] = server._replace(protected=True)
+                if key in released:
+                    released[key] = released[key]._replace(protected=True)
+        elif client.protected:
             projection[key] = server._replace(protected=True)
-        if key.entry_id == "core/message.answer-body" and (not client.protected or server.default_visibility != "pinned"):
-            problems.append(f"{key} must stay protected and pinned")
-        recommended, fallback = server.default_visibility, client.default_visibility
-        if fallback and recommended != fallback and (include_legacy or not shipped_header_fallback(key, recommended, fallback)):
-            problems.append(f"{key} recommends {recommended} but the client defaults to {fallback}")
+        if using_generated:
+            shipped = released[key]
+            if not client.supported or not client.declares_default:
+                released[key] = shipped._replace(declares_default=False)
+                shipped = released[key]
+            if key.entry_id == "core/message.answer-body" and (
+                not client.protected or server.default_visibility != "pinned" or shipped.default_visibility != "pinned"
+            ):
+                problems.append(f"{key} must stay protected and pinned")
+            fallback = client.default_visibility
+            if client.supported and client.declares_default and fallback is None:
+                problems.append(
+                    f"{key} releases {shipped.default_visibility} but the client default cannot be verified"
+                )
+            elif fallback and shipped.default_visibility != fallback:
+                problems.append(f"{key} releases {shipped.default_visibility} but the client defaults to {fallback}")
+        else:
+            if key.entry_id == "core/message.answer-body" and (not client.protected or server.default_visibility != "pinned"):
+                problems.append(f"{key} must stay protected and pinned")
+            recommended, fallback = server.default_visibility, client.default_visibility
+            if fallback and recommended != fallback and (include_legacy or not shipped_header_fallback(key, recommended, fallback)):
+                problems.append(f"{key} recommends {recommended} but the client defaults to {fallback}")
+    if not using_generated:
+        for key, server in projection.items():
+            if not server.supported:
+                released[key] = server
+            else:
+                client = clients.get(key, UNSUPPORTED)
+                vis = client.default_visibility if (client.supported and client.default_visibility) else server.default_visibility
+                declares = client.supported and client.declares_default
+                released[key] = Default(True, vis, server.protected, declares)
     host_protections(sources, projection, problems)
+    for key, value in projection.items():
+        if key not in released and value.protected:
+            released[key] = value
     try:
         check_behavior(json.loads(sources[BEHAVIOR]), scopes)
     except PlacementError as error:
         problems.append(f"{BEHAVIOR}: {error}")
     except (KeyError, TypeError, ValueError, AttributeError, IndexError) as error:
         raise PlacementError(f"{BEHAVIOR}: cannot read behavior fixture: {error}") from error
-    return Snapshot(projection, problems)
+    return Snapshot(projection, problems, released, released_meta)
 
 
 def failures(sources):

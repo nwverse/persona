@@ -130,8 +130,9 @@ func (s *okrStore) prepareRollover(ctx context.Context, in okrwire.RolloverReque
 	oldRequest := okrwire.CycleSaveRequest{
 		DirectionID: okrwire.DirectionID(direction), TenureID: okrwire.TenureID(tenure),
 		ExpectedRevision: old.Revision, Cycle: oldCycle, Metrics: old.Metrics, Series: old.Series,
+		Measurement: old.Measurement,
 	}
-	oldPrepared, err := s.prepareCycleSave(ctx, oldRequest, now, okrCyclePrepareOptions{skipPointer: true})
+	oldPrepared, err := s.prepareCycleSave(ctx, oldRequest, now, okrCyclePrepareOptions{skipPointer: true, preserveLegacySeries: true})
 	if err != nil {
 		return okrRolloverPreparation{}, err
 	}
@@ -148,6 +149,11 @@ func (s *okrStore) prepareRollover(ctx context.Context, in okrwire.RolloverReque
 		if nextInput == nil {
 			return okrRolloverPreparation{}, guidanceProblem(okrwire.ReasonNextCycleRequired, "next_cycle is required for archive_and_start_next")
 		}
+		// Legacy cycles created before expected_cadence became required may have
+		// zero cadence on stored series. When copied into next_cycle during
+		// rollover, normalize only those carried-over legacy series to PR 1's
+		// documented default; newly added series must still specify a cadence.
+		normalizeLegacyRolloverCadence(old.Series, nextInput.Series)
 		if problem := okr.ValidateProposalDraft(okrwire.ProposalNextCycle, *nextInput); problem != nil {
 			return okrRolloverPreparation{}, problem
 		}
@@ -159,6 +165,7 @@ func (s *okrStore) prepareRollover(ctx context.Context, in okrwire.RolloverReque
 		nextRequest := okrwire.CycleSaveRequest{
 			DirectionID: okrwire.DirectionID(direction), TenureID: okrwire.TenureID(tenure),
 			Cycle: nextInput.Cycle, Metrics: nextInput.Metrics, Series: nextInput.Series,
+			Measurement: nextInput.Measurement,
 		}
 		nextRequest.Cycle.Status = okrwire.CycleStatusActive
 		nextRequest.Cycle.Phase = okrwire.CyclePhaseTracking
@@ -284,4 +291,25 @@ func (s *okrStore) replayedRollover(ctx context.Context, in okrwire.RolloverRequ
 	}
 	result.Next = &next
 	return result, true
+}
+
+// normalizeLegacyRolloverCadence applies PR 1's documented default expected
+// cadence solely to zero-cadence series carried forward from a legacy archived
+// cycle. Newly created series with zero cadence stay untouched so validation
+// rejects them.
+func normalizeLegacyRolloverCadence(oldSeries, nextSeries []okrwire.MetricSeries) {
+	legacyZero := make(map[okrwire.SeriesID]bool, len(oldSeries))
+	for _, s := range oldSeries {
+		if s.ExpectedCadence == 0 {
+			legacyZero[s.ID] = true
+		}
+	}
+	if len(legacyZero) == 0 {
+		return
+	}
+	for i := range nextSeries {
+		if nextSeries[i].ExpectedCadence == 0 && legacyZero[nextSeries[i].ID] {
+			nextSeries[i].ExpectedCadence = okrwire.DefaultExpectedCadence
+		}
+	}
 }

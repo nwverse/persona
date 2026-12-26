@@ -73,6 +73,23 @@ func TestRecordingC5dOldExitCannotRevokeNewRun(t *testing.T) {
 	}
 }
 
+// The process ends after it was checked and before it is watched: there is no run to bind, and recording closes again.
+func TestRecordingClosesWhenTheRunEndedBeforeItWasWatched(t *testing.T) {
+	runtime := meetingbook.NewRecordingRuntime(true, meetingbook.WriterCandidate, nil)
+	runtime.BindCandidateRun("run", 1)
+	runtime.SetCandidateReady("run", 1, true)
+	if !runtime.Ready() {
+		t.Fatal("recording did not open")
+	}
+	told, transcription := 0, 0
+	h := &Manager{opts: Options{RecordingRuntime: runtime, ModuleAliasesChanged: func() { told++ },
+		TranscriptionChanged: func() { transcription++ }}} // a meeting can be transcribed only while recording runs
+	h.closeRecordingWithRun(new(host.Proc), runtime, "run", 1) // a process without a run
+	if runtime.Ready() || told != 1 || transcription != 1 {
+		t.Fatalf("recording open %v with no process behind it, told %d and %d times", runtime.Ready(), told, transcription)
+	}
+}
+
 func TestRecordingC5dTrialCLIRequiresExplicitManagerAndRecording(t *testing.T) {
 	if _, err := checkExtensionArgs([]string{"drain", "--recording-writer", "candidate", "--id", "recording", "--manager", "m1"}); err != nil {
 		t.Fatalf("valid trial arguments: %v", err)

@@ -10,14 +10,23 @@ import Observation
         init(_ api: APIClient) { configuration = api.config; group = api.group }
     }
 
+    private struct KnownSession: Equatable {
+        var source: String
+        var botChat: SessionKey?
+    }
+
     private var connection: Connection?
     private var available = false
     private var sessions: Int?
+    /// Open Home Chat keys (`botChat(group:)`) of configured bots currently listed in Bots (#42034).
+    /// Empty until both `/api/v1/agents` and `/api/v1/agents/sessions` succeed, and cleared on error or hub switch.
+    private var listedBots: Set<SessionKey> = []
     @ObservationIgnored private var revision: UInt64 = 0
     @ObservationIgnored private var configuredSources: Set<String> = []
+    @ObservationIgnored private var configuredBotSources: Set<String> = []
     @ObservationIgnored private var sourcesReadAt: ContinuousClock.Instant?
     @ObservationIgnored private var listRevision: String?
-    @ObservationIgnored private var knownSessionSources: [String: String] = [:]
+    @ObservationIgnored private var knownSessions: [String: KnownSession] = [:]
     @ObservationIgnored private var listHasMore = false
     @ObservationIgnored private var listTotal: Int?
     @ObservationIgnored private let sync: PersonalAgentSync?
@@ -37,6 +46,12 @@ import Observation
     func count(for api: APIClient?) -> Int? {
         guard isAvailable(for: api) else { return nil }
         return sessions
+    }
+
+    /// Open Home Chats of bots that currently have a visible row in Bots for `api`; empty until loaded or when Bots is hidden.
+    func botChats(for api: APIClient?) -> Set<SessionKey> {
+        guard isAvailable(for: api) else { return [] }
+        return listedBots
     }
 
     /// Subscribe before loading so an account/session created during the first request is not missed.
@@ -72,18 +87,25 @@ import Observation
         return readAt.duration(to: time) >= PersonalAgentSync.sourcesFreshness
     }
 
+    private func publish(available nextAvailable: Bool, sessions nextSessions: Int?, botChats nextBots: Set<SessionKey>) {
+        let resolvedBots = nextAvailable ? nextBots : []
+        if available != nextAvailable { available = nextAvailable }
+        if sessions != nextSessions { sessions = nextSessions }
+        if listedBots != resolvedBots { listedBots = resolvedBots }
+    }
+
     private func reset(for key: Connection?) {
         connection = key
-        available = false
-        sessions = nil
         configuredSources = []
+        configuredBotSources = []
         sourcesReadAt = nil
         clearListBaseline()
+        publish(available: false, sessions: nil, botChats: [])
     }
 
     private func clearListBaseline() {
         listRevision = nil
-        knownSessionSources = [:]
+        knownSessions = [:]
         listHasMore = false
         listTotal = nil
     }
@@ -95,6 +117,47 @@ import Observation
         }.map(\.source))
     }
 
+    private static func configuredBots(from sources: [PersonalAgentSourceStatus]) -> Set<String> {
+        Set(sources.filter {
+            $0.enabled && !["missing", "disabled", "no_accounts"].contains($0.setup ?? "")
+                && !($0.accounts ?? []).isEmpty
+                && (($0.providers ?? []).contains { $0.provider == "bot" }
+                    || ($0.accounts ?? []).contains { $0.provider == "bot" })
+        }.map(\.source))
+    }
+
+    private static func botChats(in known: [String: KnownSession], configured: Set<String>) -> Set<SessionKey> {
+        var out: Set<SessionKey> = []
+        for item in known.values where configured.contains(item.source) {
+            if let chat = item.botChat { out.insert(chat) }
+        }
+        return out
+    }
+
+    /// Reads the `provider=bot` subset only when the main list has more pages and a configured bot source exists,
+    /// so bots beyond page 1 are still recognized without adding network traffic to non-bot or single-page lists.
+    private func fetchPagedBotChats(_ api: APIClient, configured: Set<String>, group: String) async -> Set<SessionKey> {
+        var out: Set<SessionKey> = []
+        var next: String?
+        var cursors = Set<String>()
+        var pages = 0
+        do {
+            repeat {
+                let page = try await api.personalAgentListPage(SessionListQuery(provider: "bot"), cursor: next)
+                pages += 1
+                for row in page.sessions where configured.contains(row.source) {
+                    if let chat = row.botChat(group: group) { out.insert(chat) }
+                }
+                if page.hasMore == true, pages < 5, let cursor = page.nextCursor, cursors.insert(cursor).inserted {
+                    next = cursor
+                } else {
+                    next = nil
+                }
+            } while next != nil
+        } catch {}
+        return out
+    }
+
     private func performRefresh(_ api: APIClient, includeSources: Bool, incremental: Bool) async {
         let key = Connection(api)
         let sameConnection = connection == key
@@ -103,48 +166,59 @@ import Observation
         let request = revision
         do {
             let configured: Set<String>
+            let botSources: Set<String>
             if includeSources || !sameConnection || sourcesAreStale(at: now()) {
                 let sources = try await api.personalAgentSources()
                 let readAt = now()
                 let nextConfigured = Self.configured(from: sources)
+                let nextBotSources = Self.configuredBots(from: sources)
                 guard !Task.isCancelled, connection == key, revision == request else { return }
                 configuredSources = nextConfigured
+                configuredBotSources = nextBotSources
                 sourcesReadAt = readAt
                 configured = nextConfigured
+                botSources = nextBotSources
             } else {
                 configured = configuredSources
+                botSources = configuredBotSources
             }
             if configured.isEmpty {
                 guard !Task.isCancelled, connection == key, revision == request else { return }
                 clearListBaseline()
-                available = false
-                sessions = 0
+                publish(available: false, sessions: 0, botChats: [])
                 return
             }
             if incremental && sameConnection, let since = listRevision {
-                if try await refreshIncremental(api, since: since, configured: configured, key: key, request: request) {
+                if try await refreshIncremental(api, since: since, configured: configured, botSources: botSources,
+                                                key: key, request: request) {
                     return
                 }
             }
             let page = try await api.personalAgentListPage(SessionListQuery())
             guard !Task.isCancelled, connection == key, revision == request else { return }
-            applyBasePage(page, configured: configured)
+            let extra: Set<SessionKey>
+            if page.hasMore == true && !botSources.isEmpty {
+                extra = await fetchPagedBotChats(api, configured: configured, group: key.group)
+                guard !Task.isCancelled, connection == key, revision == request else { return }
+            } else {
+                extra = []
+            }
+            applyBasePage(page, configured: configured, group: key.group, extraBotChats: extra)
         } catch {
             guard !Task.isCancelled, connection == key, revision == request else { return }
             clearListBaseline()
-            available = false
-            sessions = nil
+            publish(available: false, sessions: nil, botChats: [])
         }
     }
 
     /// Fetches `since` delta pages and merges every upserted/removed row (including previously unknown new sessions)
-    /// into `knownSessionSources`. Returns `false` when a fresh base page read is needed (e.g., 409 expired revision
+    /// into `knownSessions`. Returns `false` when a fresh base page read is needed (e.g., 409 expired revision
     /// or all page-1 rows were removed while `total > 0`).
-    private func refreshIncremental(_ api: APIClient, since: String, configured: Set<String>,
+    private func refreshIncremental(_ api: APIClient, since: String, configured: Set<String>, botSources: Set<String>,
                                     key: Connection, request: UInt64) async throws -> Bool {
         var next: String?
         var cursors = Set<String>()
-        var upserts: [String: String] = [:]
+        var upserts: [String: KnownSession] = [:]
         var removals = Set<String>()
         var target: String?
         var deltaTotal: Int?
@@ -153,12 +227,21 @@ import Observation
                 let page = try await api.personalAgentListPage(SessionListQuery(), cursor: next, since: since)
                 guard !Task.isCancelled, connection == key, revision == request else { return true }
                 if !page.isPaged {
-                    applyBasePage(page, configured: configured)
+                    let extra: Set<SessionKey>
+                    if page.hasMore == true && !botSources.isEmpty {
+                        extra = await fetchPagedBotChats(api, configured: configured, group: key.group)
+                        guard !Task.isCancelled, connection == key, revision == request else { return true }
+                    } else {
+                        extra = []
+                    }
+                    applyBasePage(page, configured: configured, group: key.group, extraBotChats: extra)
                     return true
                 }
                 if let target, target != page.revision { throw APIError(status: 409, message: "List delta changed") }
                 target = page.revision
-                for row in page.sessions { upserts[row.id] = row.source }
+                for row in page.sessions {
+                    upserts[row.id] = KnownSession(source: row.source, botChat: row.botChat(group: key.group))
+                }
                 removals.formUnion(page.remove ?? [])
                 deltaTotal = page.total ?? deltaTotal
                 if page.hasMore == true {
@@ -174,36 +257,51 @@ import Observation
             return false
         }
         guard !Task.isCancelled, connection == key, revision == request else { return true }
-        var updatedKnown = knownSessionSources
+        var updatedKnown = knownSessions
         for id in removals { updatedKnown.removeValue(forKey: id) }
-        for (id, source) in upserts where !removals.contains(id) { updatedKnown[id] = source }
+        for (id, item) in upserts where !removals.contains(id) { updatedKnown[id] = item }
         let updatedTotal = deltaTotal ?? listTotal
-        let shown = updatedKnown.values.filter { configured.contains($0) }.count
+        let shown = updatedKnown.values.filter { configured.contains($0.source) }.count
         if shown == 0, let updatedTotal, updatedTotal > 0 {
             return false
         }
         let unconfigured = updatedKnown.count - shown
         let updatedHasMore = updatedTotal.map { $0 > updatedKnown.count } ?? listHasMore
-        knownSessionSources = updatedKnown
+        let extra: Set<SessionKey>
+        if updatedHasMore && !botSources.isEmpty {
+            extra = await fetchPagedBotChats(api, configured: configured, group: key.group)
+            guard !Task.isCancelled, connection == key, revision == request else { return true }
+        } else {
+            extra = []
+        }
+        knownSessions = updatedKnown
         listRevision = target
         listHasMore = updatedHasMore
         listTotal = updatedTotal
-        available = shown > 0
-        sessions = updatedHasMore ? updatedTotal.map { max(shown, $0 - unconfigured) } : shown
+        let nextAvailable = shown > 0
+        let nextSessions = updatedHasMore ? updatedTotal.map { max(shown, $0 - unconfigured) } : shown
+        let nextBots = Self.botChats(in: updatedKnown, configured: configured).union(extra)
+        publish(available: nextAvailable, sessions: nextSessions, botChats: nextBots)
         return true
     }
 
-    private func applyBasePage(_ page: SessionListPage<PersonalAgentSession>, configured: Set<String>) {
-        let known = Dictionary(page.sessions.map { ($0.id, $0.source) }, uniquingKeysWith: { _, latest in latest })
-        knownSessionSources = known
+    private func applyBasePage(_ page: SessionListPage<PersonalAgentSession>, configured: Set<String>,
+                               group: String, extraBotChats: Set<SessionKey>) {
+        let known = Dictionary(
+            page.sessions.map { ($0.id, KnownSession(source: $0.source, botChat: $0.botChat(group: group))) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        knownSessions = known
         listRevision = page.isPaged ? page.revision : nil
         listHasMore = page.hasMore == true
         listTotal = page.total
-        let shown = known.values.filter { configured.contains($0) }.count
+        let shown = known.values.filter { configured.contains($0.source) }.count
         let unconfigured = known.count - shown
-        available = shown > 0
+        let nextAvailable = shown > 0
         // A first page with more after it counts what the hub says there is in all, excluding known unconfigured rows.
-        sessions = listHasMore ? listTotal.map { max(shown, $0 - unconfigured) } : shown
+        let nextSessions = listHasMore ? listTotal.map { max(shown, $0 - unconfigured) } : shown
+        let nextBots = Self.botChats(in: known, configured: configured).union(extraBotChats)
+        publish(available: nextAvailable, sessions: nextSessions, botChats: nextBots)
     }
 }
 

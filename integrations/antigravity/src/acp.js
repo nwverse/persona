@@ -322,7 +322,7 @@ notify(method,params,path=""){if(method==="session/cancel"){this.log(`agy acp: s
           : ![...this.promptAttempts].some(active => active.sessionId === params?.sessionId);
         const refreshAuth = resourceError === "unknown" && isAuthenticationRequired(error) &&
           this._canRefreshAuth() && method.startsWith("session/");
-        if (DIAGNOSTIC_STAGES.has(method) && !refreshAuth) {
+        if (DIAGNOSTIC_STAGES.has(method) && !refreshAuth && !(detached && signal?.aborted)) {
           error.acpFailureLogged = true;
           this.log(acpErrorLog(method, error, model, notExecuted));
         }

@@ -24,6 +24,9 @@ type MethodFunc func(ctx context.Context, params json.RawMessage) (any, error)
 // wire.ConnectorThreadPage): params that do not decode are refused.
 func Method[P, R any](f func(ctx context.Context, p P) (R, error)) MethodFunc {
 	return func(ctx context.Context, raw json.RawMessage) (any, error) {
+		if f == nil {
+			return nil, UnknownMethod("")
+		}
 		var p P
 		if len(raw) > 0 {
 			if err := json.Unmarshal(raw, &p); err != nil {
@@ -51,7 +54,7 @@ func (m Methods) For(contributions ...string) Handler {
 			return nil, NoContribution(c)
 		}
 		f, ok := m[method]
-		if !ok {
+		if !ok || f == nil {
 			return nil, UnknownMethod(method)
 		}
 		return f(ctx, params)

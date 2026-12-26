@@ -3,7 +3,6 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -14,9 +13,9 @@ import (
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -35,17 +34,9 @@ func seedPGService(t *testing.T, tier string, extra map[string]any, wrap ...func
 // seedPGServiceWith is seedPGService with opts (when given) adjusting the service's options.
 func seedPGServiceWith(t *testing.T, tier string, extra map[string]any, opts func(*assistant.Options), wrap ...func(*autonomyTestHub) assistant.Hub) (*assistant.Service, *autonomyTestHub, *db.DB) {
 	t.Helper()
-	base := os.Getenv(dbtest.Env)
-	if base == "" {
-		t.Skip(dbtest.Env + " not set")
-	}
+	own := pooltest.Migrated(t, db.AllSets, false)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	own, done, err := dbtest.Own(ctx, base)
-	if err != nil {
-		t.Fatalf("dbtest.Own: %v", err)
-	}
-	t.Cleanup(done)
 	database, err := db.Open(ctx, own, db.AllSets)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)

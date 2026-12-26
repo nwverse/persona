@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -343,6 +344,10 @@ func (h larkHost) AskSensitive(ctx context.Context, ix proto.Interaction) bool {
 func (h larkHost) AskDirect(ctx context.Context, ix proto.Interaction) bool {
 	return h.s.nonMainAssistantPermission(ctx, ix)
 }
+func (h larkHost) AskPersonaStarted(ctx context.Context, ix proto.Interaction) bool {
+	return channelpace.PersonaStarted(ctx, handlerHost{h.s}, ix.MachineID, ix.SessionID)
+}
+func (h larkHost) SameMachine(a, b string) bool { return h.s.sameMachine(a, b) }
 
 func (h larkHost) AskState(id string) (ended, pending bool) { return h.s.ixState(id) }
 

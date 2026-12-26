@@ -10,11 +10,11 @@ import "strings"
 // connection kernel: a report keeps only well-formed pools and at most
 // MaxPoolReports of them.
 
-// MaxPoolReports bounds one runtime's report; a runtime has one or two pools.
-const MaxPoolReports = 8
+// maxPoolReports bounds one runtime's report; a runtime has one or two pools.
+const maxPoolReports = 8
 
-// MaxPoolNameLength bounds a pool name; longer names are not well formed.
-const MaxPoolNameLength = 64
+// maxPoolNameLength bounds a pool name; longer names are not well formed.
+const maxPoolNameLength = 64
 
 // PoolReport is one pool as a runtime reports it. The node wire DTO is an alias
 // of this record so JSON decoding and the registry share the same shape.
@@ -30,16 +30,16 @@ type PoolReport = poolReport
 
 // CleanPoolReports keeps the well-formed pools of a report: a name, a positive
 // limit and no negative count. Names are trimmed, and the first
-// MaxPoolReports well-formed pools in report order are kept.
+// maxPoolReports well-formed pools in report order are kept.
 func CleanPoolReports(in []PoolReport) []PoolReport {
 	var out []PoolReport
 	for _, p := range in {
 		p.Name = strings.TrimSpace(p.Name)
-		if p.Name == "" || len(p.Name) > MaxPoolNameLength || p.Limit <= 0 || p.Busy < 0 || p.Waiting < 0 {
+		if p.Name == "" || len(p.Name) > maxPoolNameLength || p.Limit <= 0 || p.Busy < 0 || p.Waiting < 0 {
 			continue
 		}
 		out = append(out, p)
-		if len(out) == MaxPoolReports {
+		if len(out) == maxPoolReports {
 			break
 		}
 	}

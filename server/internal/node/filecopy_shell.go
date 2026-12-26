@@ -38,37 +38,38 @@ func (n *Node) copyEngine() *filelocal.CopyEngine {
 	return n.copyEng
 }
 
-// copyProgressReporter adapts the node operation reporter to the local
-// Progress interface; nil reporters are safe no-ops.
-type copyProgressReporter struct{ r *fileOperationReporter }
+// copyProgressReporter adapts the local OperationReporter to the Progress
+// interface and fires the per-Node test write hook; nil reporters are safe no-ops.
+type copyProgressReporter struct {
+	r          *filelocal.OperationReporter
+	afterWrite func()
+}
 
 func (p copyProgressReporter) Totals(files int, bytes int64) {
 	if p.r != nil {
-		p.r.totals(files, bytes)
+		p.r.Totals(files, bytes)
 	}
 }
 func (p copyProgressReporter) FileDone() {
 	if p.r != nil {
-		p.r.fileDone()
+		p.r.FileDone()
 	}
 }
 func (p copyProgressReporter) Bytes(n int64) {
 	if p.r != nil {
-		p.r.bytes(n)
+		p.r.Bytes(n)
 	}
-	// The cancellation tests hold a write via this hook; the leaf owns the
-	// progress writer, so the node adapter fires the same hook on each chunk.
-	if n > 0 && fileOperationAfterWrite != nil {
-		fileOperationAfterWrite()
+	// The cancellation tests hold a write via this per-node hook; the leaf owns
+	// the progress writer, so the node adapter fires the hook on each chunk.
+	if n > 0 && p.afterWrite != nil {
+		p.afterWrite()
 	}
 }
 
-var _ filelocal.Progress = copyProgressReporter{}
-
 // copyFiles keeps the node entry point and renders the typed leaf result as the
 // historical wire map {"copied": [...]}.
-func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict string, report *fileOperationReporter) (map[string]any, error) {
-	res, err := n.copyEngine().CopyFiles(ctx, paths, cwd, dir, conflict, copyProgressReporter{r: report})
+func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict string, report *filelocal.OperationReporter) (map[string]any, error) {
+	res, err := n.copyEngine().CopyFiles(ctx, paths, cwd, dir, conflict, copyProgressReporter{r: report, afterWrite: n.fileOps.afterWrite})
 	if err != nil {
 		return nil, err
 	}

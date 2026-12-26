@@ -59,6 +59,10 @@ let recommended: (string | undefined)[];
 let bestFor: Record<string, string>;
 /** Computers the hub rules out whatever they start: no memory left. */
 let full: string[];
+/** The hub knows engines and channels, and blocks Antigravity with Cursor as the way out. */
+let blocksAgy: boolean;
+let blockCode: string;
+let cursorRuns: boolean;
 /** Holds the hub's answers about Auto back until it is called. */
 let answer: Promise<void> | undefined;
 
@@ -68,7 +72,8 @@ function recommend(launcher: string | undefined) {
   const able = (id: string) => !full.includes(id) && (offers[id] ?? []).includes(launcher || "claude");
   return {
     complete: true, machines: [], hub_fallback: false, auto_machine_id: bestFor[launcher ?? ""] ?? ORDER.find(able) ?? "",
-    recommendations: ORDER.map((id) => ({ machine_id: id, name: state.machines.find((m) => m.id === id)?.name ?? id, eligible: able(id), summary: able(id) ? "free" : "launcher missing" })),
+    recommendations: ORDER.map((id) => ({ machine_id: id, name: state.machines.find((m) => m.id === id)?.name ?? id, eligible: able(id), summary: able(id) ? "free" : "launcher missing", exclusions: able(id) ? undefined : [
+      ...((offers[id] ?? []).includes(launcher || "claude") ? [] : [{ key: "launcher_missing", reason: "launcher missing" }]), ...(full.includes(id) ? [{ key: "memory", reason: "RAM below 4 GiB" }] : [])] })),
   };
 }
 
@@ -86,6 +91,7 @@ const send = () => q<HTMLButtonElement>('[data-testid="new-agent-start"]')!;
 const computer = () => q('[data-testid="new-agent-machine-trigger"]')?.textContent ?? "";
 const engine = () => q('[data-testid="new-agent-model"] [data-pill-engine]')?.dataset.pillEngine;
 const panel = () => q("[data-model-panel]");
+const problem = () => q('[data-testid="new-agent-problem"]');
 const type = (text: string) => act(() => {
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box(), text);
   box().dispatchEvent(new Event("input", { bubbles: true }));
@@ -132,6 +138,9 @@ beforeEach(() => {
   recommended = [];
   bestFor = {};
   full = [];
+  blocksAgy = false;
+  blockCode = "runtime_not_ready";
+  cursorRuns = true;
   answer = undefined;
   launched.length = 0;
   localStorage.clear();
@@ -146,8 +155,16 @@ beforeEach(() => {
       return json(recommend(JSON.parse(String(init?.body)).launcher));
     }
     if (url.includes("/model-config/purposes/")) return json({ purpose: { id: "agent.new", effective: { provider: `launcher.${follows}` } }, providers: [] });
-    if (url.includes("/execution/catalog")) return json(null);
-    if (url.includes("/execution/validate")) return json({ spec: JSON.parse(String(init?.body)).spec, level: "allowed", recommended: true });
+    if (url.includes("/execution/catalog")) return json(blocksAgy ? {
+      runtimes: [{ runtime: "agy" }, { runtime: "cursor" }], verdicts: [], machines: state.machines.map((m) => ({ machine: m.id, name: m.name, online: true, known: true })),
+      channels: ["agy", "cursor"].map((id) => ({ name: `native:${id}`, kind: "native", runtime: id })),
+    } : null);
+    if (url.includes("/execution/validate")) {
+      const spec = JSON.parse(String(init?.body)).spec;
+      return json(blocksAgy && !(cursorRuns && spec.runtime === "cursor") && JSON.parse(String(init?.body)).machine === "tower"
+        ? { spec: { ...spec, runtime: "agy", channel: "native:agy" }, level: "blocked", recommended: false, reasons: [{ code: blockCode, text: "Tower doesn't have agy." }], alternatives: [{ runtime: "cursor", channel: "native:cursor" }] }
+        : { spec, level: "allowed", recommended: true });
+    }
     const list = /\/machines\/([^/]+)\/launchers\/([^/?]+)\/models/.exec(url);
     if (list) {
       const name = decodeURIComponent(list[2]);
@@ -182,7 +199,161 @@ describe("the computer Auto picks", () => {
     offers = { tower: ["claude"], mini: ["claude"], studio: ["claude"] };
     await open();
     expect(computer()).toBe("Tower");
-    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toContain(t("newagent.machine_rec_no_match"));
+    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toBe(t("newagent.machine_rec_none_has", { engine: "Antigravity" }));
+  });
+
+  it("no longer talks of an engine the start has left", async () => {
+    offers = { tower: ["claude"], mini: ["claude"], studio: ["claude"] };
+    blocksAgy = true;
+    await open();
+    await vi.waitFor(async () => { // the combination is asked about once it holds still
+      await flush();
+      expect(problem()?.textContent).toContain(t("execution.runtime_missing", { machine: "Tower", runtime: "Antigravity" }));
+    });
+    expect(problem()?.textContent).toContain(t("newagent.found_nowhere_else", { reason: "" }).trim());
+    expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull(); // no computer to offer
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await vi.waitFor(async () => {
+      await flush();
+      expect(problem()).toBeNull();
+    });
+    expect(document.body.textContent).not.toContain(t("newagent.machine_rec_none_has", { engine: "Antigravity" }));
+  });
+
+  it("says once why it can't be sent from a computer without the engine, and one click moves it to one that has it", async () => {
+    blocksAgy = true;
+    await open({ machineId: "tower" });
+    type("Look at the retries");
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    const missing = t("execution.runtime_missing", { machine: "Tower", runtime: "Antigravity" });
+    expect(problem()!.textContent).toContain(t("newagent.cannot_send", { reason: missing }));
+    expect(send().getAttribute("aria-describedby")).toBe(q('[data-testid="new-agent-start-reason"]')!.id);
+    // nowhere else on the page, in no other words
+    expect(document.body.textContent!.split("Antigravity").length - 1).toBe(document.body.querySelector('[data-execution-check]')?.textContent?.includes("Antigravity") ? 2 : 1);
+    for (const sel of ['[data-verdict="blocked"]', '[data-testid="new-agent-machine-recommendation"]', '[data-testid="new-agent-models-failed"]']) expect(q(sel), sel).toBeNull();
+    expect(document.body.textContent).not.toContain(t("newagent.start_blocked_execution"));
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    expect(computer()).toContain("Mini");
+    expect(engine()).toBe("agy"); // the model stays
+    expect(box().value).toBe("Look at the retries");
+    expect(document.activeElement).toBe(box());
+    expect(send().disabled).toBe(false);
+  });
+
+  it("asks which account after the offered move when one had been picked by hand", async () => {
+    blocksAgy = true;
+    offers.mini = ["claude", "agy", "agy@work"];
+    await open({ machineId: "mini", launcher: "agy@work" });
+    await chooseComputer("tower");
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(q('[data-blocker-code="account_required"]')).not.toBeNull(); });
+    expect(computer()).toContain("Mini");
+  });
+
+  it("offers no computer for a route picked by hand, which the move would drop", async () => {
+    blocksAgy = true;
+    cursorRuns = false;
+    await open({ machineId: "tower" });
+    await vi.waitFor(async () => { await flush(); expect(problem()?.querySelector('[data-testid="new-agent-machine-rec-switch"]')).toBeTruthy(); });
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await new Promise((r) => setTimeout(r, 400)); // the new combination is asked about once it holds still
+    await flush();
+    expect(problem()).not.toBeNull();
+    expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull();
+  });
+
+  it("offers no computer for a block that moving can't lift", async () => {
+    blocksAgy = true;
+    blockCode = "model_not_offered";
+    await open({ machineId: "tower" });
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    expect(problem()!.textContent).toContain("Tower doesn't have agy."); // the hub's own words
+    expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    expect(q('[data-testid="new-agent-machine-rec-switch"]')).toBeNull(); // nor beside a start that can go
+  });
+
+  it.each([true, false])("takes a permission mode chosen on the page along, not one this computer only remembers (chosen %s)", async (chosen) => {
+    blocksAgy = true;
+    localStorage.setItem("new.mode.tower", "bypassPermissions");
+    localStorage.setItem("new.mode.mini", "acceptEdits");
+    await open({ machineId: "tower" });
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    const chip = () => q<HTMLButtonElement>('[data-testid="new-agent-permission-trigger"]')!;
+    expect(chip().textContent).toContain(modeTitle("bypassPermissions"));
+    if (chosen) {
+      act(() => chip().click());
+      act(() => [...document.body.querySelectorAll<HTMLElement>('[role="radio"]')].find((row) => row.textContent?.includes(modeTitle("plan")))!.click());
+      expect(chip().textContent).toContain(modeTitle("plan"));
+    }
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    expect(computer()).toContain("Mini");
+    expect(chip().textContent).toContain(modeTitle(chosen ? "plan" : "acceptEdits"));
+  });
+
+  it("keeps a computer's other reasons beside a missing engine, for a route picked by hand without the engine", async () => {
+    blocksAgy = true;
+    full = ["tower"];
+    await open({ machineId: "tower" });
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    const tower = () => q('[data-machine-chip="tower"]')!;
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
+    expect(tower().textContent).toContain(`${t("newagent.machine_lacks", { engine: "Antigravity" })} · RAM below 4 GiB`);
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    const strip = q('[data-testid="new-agent-machine-recommendation"]');
+    expect(strip?.textContent).toBe("RAM below 4 GiB"); // no other computer, no Antigravity
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!.click());
+    expect(tower().textContent).toContain("RAM below 4 GiB");
+    expect(tower().textContent).not.toContain("Antigravity");
+  });
+
+  it("says of the computer Auto is held on what it says of that computer, not of the engine the start has left", async () => {
+    offers = { tower: ["claude"], mini: ["claude"], studio: ["claude"] };
+    blocksAgy = true;
+    await open(); // Auto, on the first computer, which nobody recommends
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    const trigger = () => q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')!;
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    act(() => trigger().click());
+    const words = [trigger().title, ...[...document.body.querySelectorAll("[data-machine-chip]")].map((chip) => chip.textContent ?? "")].join("|");
+    expect(words).toContain("Tower");
+    expect(words).not.toMatch(/launcher missing|Antigravity/);
+  });
+
+  it("offers no computer beside a start on a route picked by hand that runs here", async () => {
+    blocksAgy = true;
+    offers.tower = ["claude", "agy"];
+    bestFor = { agy: "mini" };
+    await open({ machineId: "tower" });
+    await vi.waitFor(async () => { await flush(); expect(problem()).not.toBeNull(); });
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-other-ways"]')!.click());
+    await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-way-0"]')!.click());
+    await vi.waitFor(async () => { await flush(); expect(problem()).toBeNull(); });
+    expect(q('[data-testid="new-agent-machine-recommendation"]')).toBeNull();
+  });
+
+  it("says nothing of an engine for a launcher that is an account's or the owner's own", async () => {
+    follows = "agy@work"; // the computers may well have Antigravity, under another account
+    await open();
+    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toBe(t("newagent.machine_rec_no_match"));
+  });
+
+  it("is none while the ones that have it are full, which is not that nobody has it", async () => {
+    full = ["mini", "studio"];
+    await open();
+    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toBe(t("newagent.machine_rec_no_match"));
   });
 
   it("does not go back and forth between computers whose own defaults differ", async () => {
@@ -279,7 +450,7 @@ describe("the computer Auto picks", () => {
   it("gives no reason from an earlier answer once another engine was picked", async () => {
     const line = () => q('[data-testid="new-agent-machine-recommendation"]');
     await open({ machineId: "tower" });
-    expect(line()?.textContent).toContain("launcher missing");
+    expect(line()?.textContent).toContain(t("newagent.machine_lacks", { engine: "Antigravity" }));
     answer = new Promise(() => {});
     await pickModel("model:claude\nopus");
     expect(recommended).toEqual(["agy"]);
@@ -294,7 +465,7 @@ describe("the computer Auto picks", () => {
     release();
     await flush();
     expect(computer()).toContain("Tower");
-    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toContain("launcher missing");
+    expect(q('[data-testid="new-agent-machine-recommendation"]')?.textContent).toContain(t("newagent.machine_lacks", { engine: "Antigravity" }));
     await act(async () => q<HTMLButtonElement>('[data-testid="new-agent-machine-rec-switch"]')!.click());
     await flush();
     expect(computer()).toContain("Mini");

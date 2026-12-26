@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { currentLanguage, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { anchorOf, jumpToComment } from "../../lib/comment-marks";
-import { textQuote } from "../../lib/comments";
+import { textQuote } from "../../lib/comments-code";
 import { addQuote, getQuotes, removeQuote, setNote, setQuotes, storedQuotes } from "../../lib/drafts";
 import { SELECTION_AUTOFOCUS_KEY } from "../../lib/labs";
 import * as viewport from "../../lib/viewport";

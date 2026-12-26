@@ -6,10 +6,21 @@ import persona.core.contracts.Item
 import persona.core.contracts.SessionKey
 
 const val STARRED_MESSAGES_FEATURE = "starred_messages"
-internal val segmentPrefix = Regex("^segment:[^:]+:")
 
-internal fun String?.isSourceDigest(): Boolean =
-    this != null && length == 32 && all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+private val segmentPrefix = Regex("^segment:[^:]+:")
+
+private fun String.isBarePositionalItemId(): Boolean {
+    if (!startsWith("line")) return false
+    val rest = removePrefix("line")
+    val hash = rest.indexOf('#')
+    if (hash <= 0 || hash == rest.lastIndex) return false
+    val linePart = rest.substring(0, hash)
+    val indexPart = rest.substring(hash + 1)
+    return linePart.all { it in '0'..'9' } && indexPart.all { it in '0'..'9' }
+}
+
+private fun String.isSourceDigest(): Boolean =
+    length == 32 && all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
 
 @Serializable
 enum class StarredConversation {
@@ -28,29 +39,44 @@ data class StarredSource(
     val conversation: StarredConversation,
     val sourceFingerprint: String? = null,
 ) {
-    val isPositional: Boolean
+    // An empty prefix identifies a bare position. Stable IDs have no position.
+    private val positionalPrefix: String?
         get() {
-            val localId = itemId.replaceFirst(segmentPrefix, "")
-            if (!localId.startsWith("line")) return false
-            val rest = localId.removePrefix("line")
-            val hash = rest.indexOf('#')
-            if (hash <= 0 || hash == rest.lastIndex) return false
-            val linePart = rest.substring(0, hash)
-            val indexPart = rest.substring(hash + 1)
-            return linePart.all { it in '0'..'9' } && indexPart.all { it in '0'..'9' }
+            val prefix = segmentPrefix.find(itemId)?.value.orEmpty()
+            return prefix.takeIf { itemId.removePrefix(it).isBarePositionalItemId() }
         }
 
+    val isPositional: Boolean
+        get() = positionalPrefix != null
+
+    private fun positionalProof(value: String?): String? {
+        val prefix = positionalPrefix ?: return null
+        if (value == null || !value.startsWith(prefix)) return null
+        val digest = value.removePrefix(prefix)
+        return if (digest.isSourceDigest()) prefix + digest.lowercase() else null
+    }
+
+    // Preserve the wire value for reactions. Star index keys use the server's canonical digest.
+    private val proof = positionalProof(sourceFingerprint)
+    private val fingerprintKey = proof ?: sourceFingerprint.orEmpty()
+
+    override fun equals(other: Any?): Boolean =
+        other is StarredSource && machineId == other.machineId && sessionId == other.sessionId &&
+            itemId == other.itemId && conversation == other.conversation && fingerprintKey == other.fingerprintKey
+
+    override fun hashCode(): Int = java.util.Objects.hash(machineId, sessionId, itemId, conversation, fingerprintKey)
+
+    internal fun verifiedSource(allowStableFingerprint: Boolean): Boolean =
+        proof != null || (!isPositional && (allowStableFingerprint || sourceFingerprint.isNullOrEmpty()))
+
     val isVerified: Boolean
-        get() {
-            if (!isPositional) return true
-            return sourceFingerprint.isSourceDigest()
-        }
+        get() = verifiedSource(allowStableFingerprint = false)
 
     val sessionKey: SessionKey
         get() = SessionKey(machineId, sessionId)
 
     fun matches(item: Item): Boolean =
-        item.id == itemId && isVerified && (!isPositional || item.sourceFingerprint == sourceFingerprint)
+        item.id == itemId && isVerified && (proof == null || positionalProof(item.sourceFingerprint) == proof)
 }
 
 @Serializable

@@ -61,55 +61,6 @@ func TestWriteQuiescerPauseCanBeCancelled(t *testing.T) {
 	q.resume()
 }
 
-func TestAssistantGatePausesAndResumes(t *testing.T) {
-	var g assistantGate
-	ctx := context.Background()
-	if err := g.pause(ctx); err != nil {
-		t.Fatal(err)
-	}
-	resumed := make(chan bool, 1)
-	go func() { resumed <- g.waitResumed(ctx) }()
-	select {
-	case <-resumed:
-		t.Fatal("the supervisor resumed while paused")
-	case <-time.After(30 * time.Millisecond):
-	}
-	if g.register(make(chan struct{}), func() {}) {
-		t.Fatal("a child was registered while paused")
-	}
-	g.start()
-	select {
-	case ok := <-resumed:
-		if !ok {
-			t.Fatal("the supervisor did not resume")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("resume did not wake the supervisor")
-	}
-
-	// A running child is stopped and pause waits for its exit.
-	exit := make(chan struct{})
-	cancelled := make(chan struct{})
-	if !g.register(exit, func() { close(cancelled) }) {
-		t.Fatal("a child was not registered")
-	}
-	done := make(chan error, 1)
-	go func() { done <- g.pause(ctx) }()
-	awaitDone(t, cancelled, time.Second, "pause did not cancel the child")
-	select {
-	case err := <-done:
-		t.Fatalf("pause returned before the child exited: %v", err)
-	case <-time.After(30 * time.Millisecond):
-	}
-	if paused := g.unregister(); !paused {
-		t.Fatal("the supervisor lost the pause")
-	}
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	g.start()
-}
-
 // A report that arrived while a snapshot paused writes is written by the
 // resume itself: the pending workers are only woken once writes are admitted.
 func TestDevelopmentResumeWritesPendingExtReport(t *testing.T) {
@@ -622,7 +573,7 @@ func (s *bgWriteStore) ReconcilePushDevices(context.Context, time.Time, time.Dur
 
 // Finding #4: both failure branches of pauseDevelopmentWriters wake all
 // deferred workers (ext reports, hello writers, device session finishes, and
-// assistantGate) instead of only calling quiesce.resume().
+// AssistantGate) instead of only calling quiesce.resume().
 func TestPauseDevelopmentWritersFailureWakesDeferredWorkers(t *testing.T) {
 	for _, branch := range []string{"quiesce-wait-failure", "assistant-stop-failure"} {
 		t.Run(branch, func(t *testing.T) {
@@ -654,7 +605,7 @@ func TestPauseDevelopmentWritersFailureWakesDeferredWorkers(t *testing.T) {
 			} else {
 				// Register a stubborn child that never exits when cancelled.
 				childCancelled := make(chan struct{})
-				if !h.assistantProc.register(make(chan struct{}), func() { close(childCancelled) }) {
+				if !h.assistantProc.Register(make(chan struct{}), func() { close(childCancelled) }) {
 					t.Fatal("failed to register assistant child")
 				}
 				done = make(chan error, 1)
@@ -695,7 +646,7 @@ func TestPauseDevelopmentWritersFailureWakesDeferredWorkers(t *testing.T) {
 
 			// Assistant gate must be open again on both branches.
 			resumed := make(chan bool, 1)
-			go func() { resumed <- h.assistantProc.waitResumed(context.Background()) }()
+			go func() { resumed <- h.assistantProc.WaitResumed(context.Background()) }()
 			select {
 			case ok := <-resumed:
 				if !ok {

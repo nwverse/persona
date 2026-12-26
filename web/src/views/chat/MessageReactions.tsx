@@ -21,11 +21,13 @@ const allKeys = [...catalog.quick, ...catalog.more];
 const icon = (key: string) => assets[root + key + ".svg"];
 const name = (key: string) => t(`chat-messageactions.reaction_${key}`);
 
-export function MessageReactionForm({ source, menuClose, footer, placementId }: {
+export function MessageReactionForm({ source, menuClose, footer, placementId, onWritable }: {
   placementId: typeof MESSAGE_REACT;
   source: StarOrigin;
   menuClose?: () => void;
   footer: Pick<ResolvedMessageFooterPlacements, "visibility">;
+  /** Told, by the ones under a message, whether the person can react there: its menu has them too then. */
+  onWritable?: (writable: boolean) => void;
 }) {
   const reactions = projectMessageReactions(footer);
   const label = name("react");
@@ -33,6 +35,11 @@ export function MessageReactionForm({ source, menuClose, footer, placementId }: 
   const { view: { canWrite, pending, owner, assistant }, choose } =
     useReactions(source.mid, source.sid, chat?.history, chat?.sourceManager, source.item, source.fingerprint ?? "");
   const writable = canWrite && chat?.canCompose !== false;
+  useLayoutEffect(() => {
+    if (menuClose || !onWritable) return;
+    onWritable(writable);
+    return () => onWritable(false);
+  }, [writable, menuClose, onWritable]);
   const select = (key: string) => {
     countUse(placementId, !!menuClose);
     void choose(key, () => toast(name("failed"), "error"));

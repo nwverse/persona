@@ -36,8 +36,8 @@ func (n *Node) larkCLIRiskIn(parent context.Context, cfg proto.AssistantLark, st
 		}
 		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, bin, append(append(larkCLIProfile(cfg.CLI), words...), "--help")...)
-		cmd.Env = nodeclient.LarkCLIEnv(bin, larkCLIProfile(cfg.CLI))
+		cmd := exec.CommandContext(ctx, bin, append(append(larkgate.LarkCLIProfile(cfg.CLI), words...), "--help")...)
+		cmd.Env = nodeclient.LarkCLIEnv(bin, larkgate.LarkCLIProfile(cfg.CLI))
 		cmd.WaitDelay = time.Second
 		out, err := cmd.CombinedOutput()
 		r = larkgateport.RiskOf(out, words)
@@ -45,7 +45,7 @@ func (n *Node) larkCLIRiskIn(parent context.Context, cfg proto.AssistantLark, st
 			// A managed risk cache entry has no evidence about local side effects.
 			return larkgateport.ReadonlyRisk(out, r, err, larkgate.LarkCLIKnownReads[strings.Join(words, "/")])
 		}
-		if r == "" || (r == larkCLIMissing && err != nil) {
+		if r == "" || (r == larkgate.LarkCLIMissing && err != nil) {
 			return "" // not cached: lark-cli may be updating, or missing for now; only a clean run says "no such command"
 		}
 		n.mu.Lock()
@@ -103,13 +103,13 @@ func (n *Node) larkLoginPATH() []string {
 	n.mu.Lock()
 	dirs, at := n.larkPATH, n.larkPATHAt
 	n.mu.Unlock()
-	if dirs != nil || time.Since(at) < larkLoginPATHRetry {
+	if dirs != nil || time.Since(at) < larkgate.LarkLoginPATHRetry {
 		return dirs
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	out := larkShellOutput(ctx, localEnvironmentRead("PATH", larkLoginPATHMark))
+	out := larkShellOutput(ctx, localEnvironmentRead("PATH", larkgate.LarkLoginPATHMark))
 	cancel()
-	dirs = parseLoginPATH(out)
+	dirs = larkgate.ParseLoginPATH(out)
 	n.mu.Lock()
 	n.larkPATHAt = time.Now()
 	if dirs != nil {
@@ -119,7 +119,7 @@ func (n *Node) larkLoginPATH() []string {
 	return dirs
 }
 
-func (n *Node) larkTrustedPATH(cfg proto.AssistantLark) larkExtraPATH {
+func (n *Node) larkTrustedPATH(cfg proto.AssistantLark) larkgate.LarkExtraPATH {
 	return func() []string {
 		dirs := append([]string(nil), n.larkLoginPATH()...)
 		if cfg.CLI != nil {
@@ -145,7 +145,7 @@ func (n *Node) larkCardContexts(ctx context.Context, cfg proto.AssistantLark, ca
 			continue
 		}
 		callCtx, cancel := context.WithTimeout(ctx, larkCardContextTimeout)
-		meta := larkContextFromGate(callCtx, n, cfg, c)
+		meta := larkgate.LarkContextFromGate(callCtx, n, cfg, c)
 		if !meta.OK {
 			meta = larkContextFromCLI(callCtx, n, cfg, c)
 		}
@@ -153,6 +153,16 @@ func (n *Node) larkCardContexts(ctx context.Context, cfg proto.AssistantLark, ca
 		out[i] = meta
 	}
 	return out
+}
+
+// larkMessagePreviewForVerdict previews a whole-command card (a command_gate rule or an unclassified wrapper) only
+// when inline preview is enabled and the command is one clean send/reply call. The metadata lookup is the same
+// bounded, read-only one the summary uses.
+func (n *Node) larkMessagePreviewForVerdict(ctx context.Context, cfg proto.AssistantLark, v larkVerdict) *proto.ApprovalMessagePreview {
+	if !larkgate.LarkPreviewEnabled(cfg) || !larkgate.LarkPreviewVerdictEligible(v) || !larkgate.LarkPreviewCallStatic(v.Calls[0]) {
+		return nil
+	}
+	return larkgate.LarkMessagePreviewForCalls(cfg, v.Calls, n.larkCardContexts(ctx, cfg, v.Calls))
 }
 
 func larkShellOutput(ctx context.Context, script string) []byte {

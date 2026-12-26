@@ -138,6 +138,7 @@ func newSpaceFixture(t *testing.T, backups []string, offlineFor time.Duration) *
 		}
 	}
 	s := assistant.New(assistant.Options{Hub: h, Devices: n, Store: func() assistant.Store { return st }})
+	s.SetExtensions(platformtest.ClaimedHealthProvider{})
 	binding := &topicBinding{}
 	host := captureLarkHost(t, s, binding)
 	if offlineFor > 0 {

@@ -193,7 +193,7 @@ func CompactIdle(d ReapDeps, p Proc) {
 	command := d.AssistantCompactCommand(id)
 	fresh := d.StateGet(id)
 	if fresh.Discussion() {
-		if fresh.CompactInstructions() == "" || !d.CaptureCompactEvidence(context.Background(), id, fresh) {
+		if !d.CaptureCompactEvidence(context.Background(), id, fresh) {
 			ReapIdleHeld(d, id, p, true)
 			return
 		}

@@ -37,7 +37,7 @@ func TestDesktopDeletedOnlyEntryHidesObservedTranscripts(t *testing.T) {
 	writeEntrypointTranscript(t, dir, fresh, "claude-desktop-3p", 30*time.Second)
 	_, third := useDesktopDirs(t)
 	entry := writeDesktopEntry(t, third, local, current, false, []string{prior}, "")
-	if got := readClaudeDesktopIndex(home).Entries; got != 1 {
+	if got := desktop.ReadIndex(home).Entries; got != 1 {
 		t.Fatalf("before Delete: entries=%d, want 1", got)
 	}
 	before := desktopMappingScanIDs(n.scanOffline())
@@ -53,7 +53,7 @@ func TestDesktopDeletedOnlyEntryHidesObservedTranscripts(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("1794736695195"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	x := readClaudeDesktopIndex(home)
+	x := desktop.ReadIndex(home)
 	if x.Entries != 0 || !x.Deleted[local] || x.Deleted[current] || x.Deleted[prior] {
 		t.Fatalf("invalid fixture: entries=%d, localMarker=%t, currentMarker=%t, priorMarker=%t",
 			x.Entries, x.Deleted[local], x.Deleted[current], x.Deleted[prior])
@@ -144,7 +144,7 @@ func TestDesktopLocalMarkerWithoutObservedEntryDoesNotHide(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(indexDir, "deleted_"+local), []byte("1794736695195"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	x := readClaudeDesktopIndex(home)
+	x := desktop.ReadIndex(home)
 	if x.Entries != 0 || len(x.Deleted) != 1 || x.Named[neverIndexed] {
 		t.Fatalf("invalid control: entries=%d deleted=%d named=%t", x.Entries, len(x.Deleted), x.Named[neverIndexed])
 	}

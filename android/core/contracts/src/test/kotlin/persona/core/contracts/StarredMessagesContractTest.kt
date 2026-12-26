@@ -13,24 +13,64 @@ import persona.core.contracts.api.StarredSource
 import persona.core.contracts.api.isVerifiedReactionSource
 
 class StarredMessagesContractTest {
-    @Test fun segmentProofMustMatchTheFullPositionalIdentity() {
-        val source = StarredSource("m", "s", "segment:b:line2#1", StarredConversation.Assistant)
+    @Test fun barePositionalIdsRequireADigestForStarsAndReactions() {
+        val proof = "a".repeat(32)
+        val source = StarredSource("m", "s", "line10#0", StarredConversation.Assistant, proof)
+        val item = Item(source.itemId, sourceFingerprint = proof)
         assertTrue(source.isPositional)
-        val proof = "b".repeat(32)
-        val saved = source.copy(sourceFingerprint = proof)
-        assertTrue(saved.isVerified)
-        assertTrue(saved.matches(Item(source.itemId, sourceFingerprint = proof)))
-        val reacted = source.copy(sourceFingerprint = "segment:b:$proof")
-        assertFalse(reacted.isVerified)
-        assertTrue(reacted.isVerifiedReactionSource)
-        val first = saved.copy(itemId = "line2#1")
-        assertTrue(first.isVerifiedReactionSource)
-        assertFalse(first.copy(sourceFingerprint = reacted.sourceFingerprint).isVerifiedReactionSource)
-        for (bad in listOf(null, proof, "segment:c:$proof", "segment:b:x$proof", "segment:b:" + "z".repeat(32))) {
+        assertTrue(source.isVerified)
+        assertTrue(source.matches(item))
+        assertTrue(source.isVerifiedReactionSource)
+        assertEquals(source, source.copy(sourceFingerprint = proof.uppercase()))
+        assertFalse(source.matches(item.copy(sourceFingerprint = "b".repeat(32))))
+
+        for (bad in listOf(null, proof.dropLast(1), "z".repeat(32), "segment:abc:$proof")) {
             val candidate = source.copy(sourceFingerprint = bad)
+            assertFalse(candidate.isVerified)
+            assertFalse(candidate.matches(item.copy(sourceFingerprint = bad)))
             assertFalse(candidate.isVerifiedReactionSource)
-            assertEquals(bad == proof, candidate.isVerified)
         }
+    }
+
+    @Test fun segmentedPositionsRequireSameSegmentProofForStarsAndReactions() {
+        val proof = "b".repeat(32)
+        val item = Item("segment:AbC:line10#0", sourceFingerprint = "segment:AbC:$proof")
+        val source = StarredSource("m", "s", item.id, StarredConversation.Assistant, item.sourceFingerprint)
+        assertTrue(source.isPositional)
+        assertTrue(source.isVerified)
+        assertTrue(source.matches(item))
+        assertFalse(source.matches(item.copy(id = "segment:xyz:line10#0")))
+        assertTrue(source.isVerifiedReactionSource)
+
+        assertFalse(source.matches(item.copy(sourceFingerprint = "segment:AbC:" + "a".repeat(32))))
+        val upper = source.copy(sourceFingerprint = "segment:AbC:" + proof.uppercase())
+        assertTrue(upper.isVerified)
+        assertTrue(upper.matches(item))
+        assertTrue(source.matches(item.copy(sourceFingerprint = upper.sourceFingerprint)))
+        assertEquals(source, upper)
+        assertTrue(upper in setOf(source))
+        for (bad in listOf(null, "", proof, "segment::$proof", "segment:abc:$proof", "segment:xyz:$proof", "segment:AbC:x$proof", "segment:AbC:" + "z".repeat(32))) {
+            val candidate = source.copy(sourceFingerprint = bad)
+            assertFalse(candidate.isVerified)
+            assertFalse(candidate.matches(item))
+            assertFalse(candidate.matches(item.copy(sourceFingerprint = bad)))
+            assertFalse(candidate.isVerifiedReactionSource)
+        }
+    }
+
+    @Test fun stableIdsNeedNoFingerprint() {
+        for (id in listOf("msg-1", "segment:abc:msg-1")) {
+            val source = StarredSource("m", "s", id, StarredConversation.Agent)
+            assertFalse(source.isPositional)
+            assertTrue(source.matches(Item(id)))
+            assertFalse(source.copy(sourceFingerprint = "b".repeat(32)).isVerified)
+            assertTrue(source.isVerifiedReactionSource)
+            assertTrue(source.copy(sourceFingerprint = "b".repeat(32)).isVerifiedReactionSource)
+            assertEquals(source, source.copy(sourceFingerprint = ""))
+        }
+    }
+
+    @Test fun decodesMessageReactionsEvent() {
         val event = ServerEvent.decode("""{"type":"assistant_message_reactions","machine_id":"m","session_id":"s","history":"h","revision":7}""")
         assertEquals(MessageReactionsEvent("m", "s", "h", 7), event)
     }

@@ -110,7 +110,7 @@
    - **Server** (`shipped`): Rows are made from the roster the manager read last, so a list asks no computer.
    - **Web** (`shipped`): The sidebar and the page `/a` (#41197). An old link to a bot turns into its chat.
    - **iOS** (`shipped`): The Bots page (#41199). A tap opens the bot's chat, also from the Messages page, Spotlight and the Open Personal Agent intent.
-   - **Android** (`shipped`): A Bots section on top of the Agents list (#41195). It starts hidden (Settings › Appearance › Interface layout).
+   - **Android** (`shipped`): A Bots section on top of the Agents list (#41195), shown by default while a computer lists a bot's chat (#42489) and switched in Settings › Appearance › Interface layout; when shown, covered `bot.home` chats leave the Agents list, and when hidden they carry a Bot mark (#42034).
    - **Harmony** (`gap`): No Bots list yet; lists personal Agent rows in the Personal Agents sheet and opens their own messages without reading `bot`.
 5. **Exit bar**: Every client says the status, shows the newest question and opens the bot's own chat.
 6. **Evidence**:
@@ -1310,7 +1310,7 @@
 5. **Exit bar**: Every client that opens a meeting-bot recording shows Persona's role and offers the switch exactly while the meeting runs and the hub reports `can_speak`.
 6. **Evidence**:
    - Issues: [#27480](https://github.com/nwverse/persona/issues/27480), [#28480](https://github.com/nwverse/persona/issues/28480), [#28521](https://github.com/nwverse/persona/issues/28521), [#28522](https://github.com/nwverse/persona/issues/28522), [#31144](https://github.com/nwverse/persona/issues/31144), [#31174](https://github.com/nwverse/persona/issues/31174), [#37919](https://github.com/nwverse/persona/issues/37919)
-   - Paths: `server/extensions/recording/http_session.go`, `web/src/modules/recording/RecordingConversation.tsx`, `apple/Persona/Recording/HubMeetingAttendance.swift`, `apple/Persona/Views/Knowledge/KBRecordingDetailSections.swift`, `harmony/entry/src/main/ets/models/MeetingAttendance.ets`, `harmony/entry/src/main/ets/components/MeetingAttendanceRow.ets`, `harmony/entry/src/main/ets/components/KnowledgeWorkspacePage.ets`, `harmony/entry/src/ohosTest/ets/test/MeetingsAutoJoinBotE2E.test.ets`, `harmony/tests/wave86-meetings-autojoin-bot-switch-e2e.test.mjs`, `harmony/tests/meeting-attendance.test.mjs`
+   - Paths: `extensions/recording/internal/recording/capturelive/capture_commands.go`, `extensions/recording/internal/recording/capturelive/routes.go`, `web/src/modules/recording/RecordingConversation.tsx`, `apple/Persona/Recording/HubMeetingAttendance.swift`, `apple/Persona/Views/Knowledge/KBRecordingDetailSections.swift`, `harmony/entry/src/main/ets/models/MeetingAttendance.ets`, `harmony/entry/src/main/ets/components/MeetingAttendanceRow.ets`, `harmony/entry/src/main/ets/components/KnowledgeWorkspacePage.ets`, `harmony/entry/src/ohosTest/ets/test/MeetingsAutoJoinBotE2E.test.ets`, `harmony/tests/wave86-meetings-autojoin-bot-switch-e2e.test.mjs`, `harmony/tests/meeting-attendance.test.mjs`
 
 ### cursor-agent-acp-runtime
 
@@ -1331,7 +1331,7 @@
 5. **Exit bar**: Land on main and pass upstream CI on every platform; device-level Android/iOS acceptance and usage/quota metering remain follow-up work.
 6. **Evidence**:
    - Issues: [#199](https://github.com/nwverse/persona/issues/199), [#20082](https://github.com/nwverse/persona/issues/20082)
-   - Paths: `server/internal/node/agentexec/cursor/cursoracp_bridge.go`, `server/internal/node/agentexec/cursor/cursoracp_protocol.go`, `server/internal/node/agentexec/cursor/cursoracp_route.go`, `android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt`, `apple/Shared/Models.swift`, `harmony/entry/src/main/ets/core/LauncherFleetHealth.ts`, `harmony/tests/wave48-cursor-acp-model-health.test.mjs`
+   - Paths: `server/internal/node/agentexec/cursor/cursoracp_bridge.go`, `server/internal/node/agentexec/cursor/cursoracp_protocol.go`, `server/internal/node/cursoracp_route_wire.go`, `android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt`, `apple/Shared/Models.swift`, `harmony/entry/src/main/ets/core/LauncherFleetHealth.ts`, `harmony/tests/wave48-cursor-acp-model-health.test.mjs`
 
 ### accept-landing-guards
 

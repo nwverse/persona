@@ -312,7 +312,7 @@ private fun ReplyFooterMetadata(time: String?, usage: ReplyUsageView?, modifier:
     if (time == null && usage == null) return
     Row(modifier, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.sm, Alignment.End),
         verticalAlignment = Alignment.CenterVertically) {
-        if (time != null) Text(time, style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink3,
+        if (time != null) Text(time, style = PersonaTheme.type.micro, color = PersonaTheme.palette.detailInk,
             maxLines = 1, softWrap = false)
         if (usage != null) ReplyUsageLabel(usage, Modifier.weight(1f, fill = false), onUsage)
     }
@@ -321,7 +321,7 @@ private fun ReplyFooterMetadata(time: String?, usage: ReplyUsageView?, modifier:
 @Composable
 private fun ReplyUsageLabel(usage: ReplyUsageView, modifier: Modifier, onUsage: () -> Unit) {
     Text(usage.label, modifier.clickable(role = Role.Button, onClickLabel = usage.actionLabel, onClick = onUsage),
-        style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink3, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        style = PersonaTheme.type.micro, color = PersonaTheme.palette.detailInk, maxLines = 1, overflow = TextOverflow.Ellipsis)
 }
 
 /** Right-aligned compact quick action row under a sent user bubble (#5411, #18238). */
@@ -404,7 +404,7 @@ private fun QuickActionRow(
                     isCopied -> PersonaTheme.palette.positive
                     isTranslateActive -> PersonaTheme.palette.accent
                     extra?.destructive == true -> PersonaTheme.palette.danger.dot
-                    else -> PersonaTheme.palette.ink3
+                    else -> PersonaTheme.palette.detailInk
                 }
                 val iconAlpha = when {
                     !enabled -> 0.35f
@@ -510,7 +510,7 @@ private fun QuickActionIconButton(
                 icon = icon,
                 contentDescription = null,
                 modifier = Modifier.stableAlpha(alpha),
-                size = Tokens.Size.markS,
+                size = Tokens.Space.Standard.l,
                 tint = tint,
                 decorative = true,
             )

@@ -9,7 +9,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -25,10 +25,6 @@ func (s *Service) messageCard(ctx context.Context, itemID string, body MessageCa
 	if _, err := s.appendFeed(ctx, t.Origin, feedMessage, itemID, body); err != nil {
 		s.logf("task %s: message card: %v", body.TodoID, err)
 	}
-}
-
-type draftFeedStore interface {
-	AppendDraftFeed(context.Context, db.FeedRow) (bool, error)
 }
 
 // duplicateDismissedDraft is the store-less producer fence. Caller holds tasks.mu.
@@ -118,21 +114,19 @@ func (s *Service) markCardsSent(ctx context.Context, itemID string, at time.Time
 			}
 		}
 		s.tasks.mu.Unlock()
+		if tell {
+			for _, it := range out {
+				s.broadcastFeedItem(ctx, it.Conversation, it)
+			}
+		}
+		return out
 	} else {
-		rows, err := st.MarkFeedSent(ctx, feedMessage, itemID, at, patch)
+		items, err := feedwindow.MarkSentItems(ctx, st, feedMessage, itemID, at, patch, tell, s.broadcastFeedItem)
 		if err != nil {
 			s.logf("inbox %s: mark the cards sent: %v", itemID, err)
 		}
-		for _, r := range rows {
-			out = append(out, FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: r.Ref, Body: r.Body})
-		}
+		return append(out, items...)
 	}
-	if tell {
-		for _, it := range out {
-			s.broadcastFeedItem(ctx, it.Conversation, it)
-		}
-	}
-	return out
 }
 
 // cardSentAt is when a message card's reply went out; nil while it has not.
@@ -236,7 +230,8 @@ func (s *Service) feedItem(ctx context.Context, id string) (*FeedItem, error) {
 	if err != nil || r == nil {
 		return nil, err
 	}
-	return &FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: r.Ref, Body: r.Body}, nil
+	it := feedwindow.FeedItemOfRow(*r)
+	return &it, nil
 }
 
 // activeTasks are the tasks going on, as the inbox's judge and AI twin see them.

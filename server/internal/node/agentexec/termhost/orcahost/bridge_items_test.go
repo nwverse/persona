@@ -3,10 +3,14 @@ package orcahost
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -136,7 +140,7 @@ func TestCatchUpBringsRowsWrittenAgain(t *testing.T) {
 	var app reader
 	first := c.page(`{"turns":2}`)
 	app.take(first)
-	if first.ToSeq != 93 || first.History != "orca:ep-1.items2" || first.HasMore == nil || *first.HasMore || first.FromSeq != nil || first.MoreAfter ||
+	if first.ToSeq != 93 || first.History != "orca:ep-1.items3" || first.HasMore == nil || *first.HasMore || first.FromSeq != nil || first.MoreAfter ||
 		first.CommittedToSeq == nil || *first.CommittedToSeq != first.ToSeq {
 		t.Fatalf("newest page %+v", first)
 	}
@@ -188,7 +192,7 @@ func (a *openApp) open(p itemsPage) {
 
 func (a *openApp) catchUp(p itemsPage) {
 	for _, it := range p.Items {
-		if it.Kind == proto.KindNotice || it.Role == "user" && it.Kind == proto.KindText {
+		if it.Kind == proto.KindNotice || it.Role == "user" && (it.Kind == proto.KindText || it.Kind == proto.KindImage && it.ToolUseID == "") {
 			continue // no step of the agent's work
 		}
 		for id, fold := range a.items {
@@ -521,7 +525,7 @@ func TestStretchOpensAFold(t *testing.T) {
 		}
 		folds++
 		got := c.page(`{"from_seq":%d,"through_seq":%d}`, it.Seq, it.Fold.ThroughSeq)
-		if got.More == nil || *got.More || got.History != "orca:ep-1.items2" {
+		if got.More == nil || *got.More || got.History != "orca:ep-1.items3" {
 			t.Fatalf("stretch %+v", got)
 		}
 		same(t, "a fold", got.Items, slices.DeleteFunc(slices.Clone(whole), func(w proto.Item) bool { return w.Seq < it.Seq || w.Seq > it.Fold.ThroughSeq }))
@@ -646,12 +650,12 @@ func TestRewoundChatIsAnotherHistory(t *testing.T) {
 		return c.j.History(p)
 	})
 	page := c.page(`{"turns":30}`)
-	if !rewound || page.History != "orca:ep-2.items2" || page.History == before.History {
+	if !rewound || page.History != "orca:ep-2.items3" || page.History == before.History {
 		t.Fatalf("history %q after %q", page.History, before.History)
 	}
 	want := c.all()
 	same(t, "the rewound chat", page.Items, want[len(want)-30*7:])
-	if gone := c.page(`{"after_seq":%d}`, before.ToSeq); len(gone.Items) != 0 || gone.ToSeq >= before.ToSeq || gone.History != "orca:ep-2.items2" {
+	if gone := c.page(`{"after_seq":%d}`, before.ToSeq); len(gone.Items) != 0 || gone.ToSeq >= before.ToSeq || gone.History != "orca:ep-2.items3" {
 		t.Fatalf("a catch-up from the old history %+v", gone)
 	}
 }
@@ -805,5 +809,74 @@ func TestBotPageStartsWithWords(t *testing.T) {
 	last := page.Messages[len(page.Messages)-1]
 	if len(page.Messages) != 4 || page.HasMore || last.ExternalID != "steps:u1" || last.Blocks[0].Name != "Bash ×90" || page.Messages[2].Blocks[0].Text != "Build it" {
 		t.Fatalf("%d messages, more %v, the last %+v", len(page.Messages), page.HasMore, last)
+	}
+}
+
+type pictureTestLocal struct{ BridgeLocal }
+
+func (pictureTestLocal) Pictures(paths []string) []proto.Image {
+	var out []proto.Image
+	for _, p := range paths {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		mime := http.DetectContentType(raw)
+		if strings.HasPrefix(mime, "image/") {
+			out = append(out, proto.Image{Mime: mime, Data: base64.StdEncoding.EncodeToString(raw)})
+		}
+	}
+	return out
+}
+
+// session.image serves user image-ref blocks from local paths, file:// URLs, and inline data URLs,
+// and rejects remote URLs, missing files, and non-image items with not_found.
+func TestSessionImage(t *testing.T) {
+	c := newPagedChat(t)
+	c.b.local = pictureTestLocal{}
+	c.b.orcaOf = map[string]string{"persona_img": pagedID}
+
+	// Minimal valid 1x1 PNG bytes.
+	const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	pngBytes, err := base64.StdEncoding.DecodeString(pngB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	pngPath := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(pngPath, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	txtPath := filepath.Join(dir, "plain.txt")
+	if err := os.WriteFile(txtPath, []byte("not an image"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c.j.Write("u-path", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "image-ref", "path": pngPath}}})
+	c.j.Write("u-fileurl", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "image-ref", "url": "file://" + pngPath}}})
+	c.j.Write("u-dataurl", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "image-ref", "url": "data:image/png;base64," + pngB64}}})
+	c.j.Write("u-missing", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "image-ref", "path": filepath.Join(dir, "gone.png")}}})
+	c.j.Write("u-notimg", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "image-ref", "path": txtPath}}})
+	c.j.Write("u-remote", body{"kind": "message", "role": "user", "blocks": []any{body{"type": "image-ref", "url": "https://example.com/pic.png"}}})
+	c.j.Write("u-text", said("user", "Just words"))
+
+	for _, id := range []string{"1#0", "2#0", "3#0"} {
+		raw, _ := json.Marshal(map[string]any{"session_id": "persona_img", "item_id": id})
+		got, err := c.b.request(t.Context(), "session.image", raw)
+		if err != nil {
+			t.Fatalf("session.image %s: %v", id, err)
+		}
+		img, ok := got.(*proto.Image)
+		if !ok || img == nil || img.Mime != "image/png" || img.Data != pngB64 {
+			t.Fatalf("session.image %s = %#v, want PNG", id, got)
+		}
+	}
+	for _, id := range []string{"4#0", "5#0", "6#0", "7#0", "99#0", "bad", ""} {
+		raw, _ := json.Marshal(map[string]any{"session_id": "persona_img", "item_id": id})
+		got, err := c.b.request(t.Context(), "session.image", raw)
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != "not_found" {
+			t.Fatalf("session.image %q = (%#v, %v), want not_found", id, got, err)
+		}
 	}
 }

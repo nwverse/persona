@@ -38,19 +38,68 @@ func (f *collectionFixture) Inspect(_ context.Context, key string) (modapi.Owned
 	return f.schedule, nil
 }
 
+const testScopeTenure = "term"
+
+// testMeasurementForMetrics builds a valid versioned MeasurementDefinition
+// targeting the given cycle metrics so tests exercise the real manifest/proof
+// path without any hardcoded collector binary.
+func testMeasurementForMetrics(metrics []okrwire.MetricSpec) *okrwire.MeasurementDefinition {
+	reductions := make([]okrwire.MetricReduction, 0, len(metrics))
+	for _, m := range metrics {
+		reductions = append(reductions, okrwire.MetricReduction{
+			ID: m.ID,
+			Op: okrwire.MetricReductionCount,
+		})
+	}
+	return &okrwire.MeasurementDefinition{
+		Version:           "test-v1",
+		ExpectedCadence:   24 * time.Hour,
+		DeclaredReadScope: []string{"testdata/sample.json"},
+		Script: okrwire.MeasurementScript{
+			Interpreter:    "/bin/sh",
+			Source:         "#!/bin/sh\nprintf '{\"version\":1,\"payload\":{}}'\n",
+			Directory:      "/",
+			TimeoutSeconds: 60,
+		},
+		FactSpec: okrwire.FactSpec{
+			Version:      "test-v1",
+			RowKey:       "item_id",
+			PopulationID: "sample_items",
+			Columns: []okrwire.FactColumn{
+				{ID: "item_id", Type: okrwire.FactColumnTypeID, Required: true},
+			},
+			Reductions: reductions,
+		},
+	}
+}
+
+func testApprovedManifestFor(t *testing.T, def *okrwire.MeasurementDefinition) string {
+	t.Helper()
+	if def == nil {
+		t.Fatal("cycle has no measurement definition")
+	}
+	manifest, err := okr.RenderMeasurementManifest(*def)
+	if err != nil {
+		t.Fatalf("render test measurement manifest: %v", err)
+	}
+	return manifest
+}
+
 func collectionStore(t *testing.T, status okrwire.CycleStatus) (*okrStore, *collectionFixture, collectionBinding) {
 	t.Helper()
 	s := newOKRStore(newMemoryRecords())
 	s.now = func() time.Time { return time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC) }
-	b := collectionBinding{Direction: "direction", Tenure: "term", Task: "task", Generation: 2}
+	b := collectionBinding{Direction: "direction", Task: "task", Generation: 2}
 	f := &collectionFixture{
-		seat:     modapi.WorkspaceDirection{ID: "direction", TenureID: modapi.WorkspaceTenureID(b.Tenure)},
-		schedule: modapi.OwnedSchedule{TaskID: modapi.OwnedScheduleID(b.Task), OwnerKey: collectionKey(b.Direction, b.Tenure), Generation: b.Generation, Activation: 1, Approved: true},
+		seat:     modapi.WorkspaceDirection{ID: "direction", TenureID: testScopeTenure},
+		schedule: modapi.OwnedSchedule{TaskID: modapi.OwnedScheduleID(b.Task), OwnerKey: directionCollectionKey(b.Direction), Generation: b.Generation, Activation: 1, Approved: true},
 	}
 	s.directions = f
 	s.schedules = f
-	okrAuthorize(t, s, b.Direction, b.Tenure)
-	if _, err := s.saveCycle(t.Context(), okrCycleRequest(b.Direction, b.Tenure, "cycle", status)); err != nil {
+	okrAuthorize(t, s, b.Direction, testScopeTenure)
+	req := okrCycleRequest(b.Direction, testScopeTenure, "cycle", status)
+	req.Measurement = testMeasurementForMetrics(req.Metrics)
+	if _, err := s.saveCycle(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
 	return s, f, b
@@ -62,16 +111,24 @@ func bindForTest(t *testing.T, s *okrStore, f *collectionFixture, b collectionBi
 		t.Fatal(err)
 	}
 	f.schedule.Enabled = true
-	view, err := s.activeCollectionCycle(t.Context(), b.Direction, b.Tenure)
+	view, err := s.activeCollectionCycle(t.Context(), b.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatal(err)
 	}
+	manifest := testApprovedManifestFor(t, view.snapshot.Measurement)
+	f.schedule.Collector = modapi.CollectorGrant{
+		Approved:    true,
+		AllowManual: true,
+		Consumer:    okrCollectionSlot,
+		Generation:  b.Generation,
+		Manifest:    manifest,
+	}
 	// Match the production authorization path: the owner-approved collector
-	// fixes the source contract and population manifest in the binding.
-	if err := s.stampCollectionProof(t.Context(), b, view); err != nil {
+	// fixes the measurement contract digest and population manifest in the binding.
+	if err := s.stampCollectionProof(t.Context(), b, view, manifest); err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := s.admitCollection(t.Context(), b.Direction, b.Tenure)
+	ticket, err := s.admitCollection(t.Context(), b.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +139,7 @@ func TestCollectionNeverGuessesTenureOrActiveStatus(t *testing.T) {
 	ctx := t.Context()
 	for _, status := range []okrwire.CycleStatus{okrwire.CycleStatusDraft, okrwire.CycleStatusPaused, okrwire.CycleStatusActive} {
 		s, f, b := collectionStore(t, status)
-		if _, err := s.admitCollection(ctx, b.Direction, b.Tenure); !errors.Is(err, errOKRForbidden) || f.reads != 0 {
+		if _, err := s.admitCollection(ctx, b.Direction, testScopeTenure); !errors.Is(err, errOKRForbidden) || f.reads != 0 {
 			t.Fatal("unbound direction reached scheduler")
 		}
 		if err := s.bindCollection(ctx, b); err != nil {
@@ -99,15 +156,18 @@ func TestCollectionNeverGuessesTenureOrActiveStatus(t *testing.T) {
 		}
 		f.schedule.TaskID = modapi.OwnedScheduleID(b.Task)
 		f.schedule.Enabled = true
-		_, err := s.admitCollection(ctx, b.Direction, b.Tenure)
+		_, err := s.admitCollection(ctx, b.Direction, testScopeTenure)
 		if (err == nil) != (status == okrwire.CycleStatusActive) {
 			t.Fatalf("status %q, admission error %v", status, err)
 		}
-		for _, other := range []string{"", "next-term"} {
-			f.seat.TenureID = modapi.WorkspaceTenureID(other)
-			if _, err := s.admitCollection(ctx, b.Direction, b.Tenure); !errors.Is(err, errOKRForbidden) {
-				t.Fatal("reused a historical binding", err)
-			}
+		// Lead rotation keeps a direction-owned binding valid; removing the live lead or ending the direction fails closed.
+		f.seat.TenureID = "next-term"
+		if _, err := s.admitCollection(ctx, b.Direction, testScopeTenure); (err == nil) != (status == okrwire.CycleStatusActive) {
+			t.Fatalf("status %q after lead rotation err=%v", status, err)
+		}
+		f.seat.TenureID = ""
+		if _, err := s.admitCollection(ctx, b.Direction, testScopeTenure); !errors.Is(err, errOKRForbidden) {
+			t.Fatal("admitted direction with no active lead", err)
 		}
 	}
 }
@@ -127,7 +187,7 @@ func TestCollectionRejectsLateResultsAndRouteOverrides(t *testing.T) {
 		"changed definition": func(f *collectionFixture) { f.schedule.Generation++ },
 		"reloaded":           func(f *collectionFixture) { f.schedule.Activation++ },
 		"ended":              func(f *collectionFixture) { f.seat.EndedAt = time.Unix(10, 0) },
-		"new tenure":         func(f *collectionFixture) { f.seat.TenureID = "next" },
+		"no active lead":     func(f *collectionFixture) { f.seat.TenureID = "" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, f, b := collectionStore(t, okrwire.CycleStatusActive)
@@ -137,7 +197,7 @@ func TestCollectionRejectsLateResultsAndRouteOverrides(t *testing.T) {
 			if _, err := s.ingestBoundArtifact(t.Context(), ticket, "occurrence", report); !errors.Is(err, errOKRForbidden) {
 				t.Fatalf("late result: %v", err)
 			}
-			rows, err := s.loadObservations(t.Context(), b.Direction, b.Tenure, "cycle")
+			rows, err := s.loadObservations(t.Context(), b.Direction, testScopeTenure, "cycle")
 			if err != nil || len(rows) != 0 {
 				t.Fatalf("late result wrote %d measurements: %v", len(rows), err)
 			}
@@ -198,7 +258,7 @@ func TestCycleEditCannotOverwriteConcurrentCollection(t *testing.T) {
 	ctx := t.Context()
 	s, f, b := collectionStore(t, okrwire.CycleStatusActive)
 	ticket := bindForTest(t, s, f, b)
-	edit := okrCycleRequest(b.Direction, b.Tenure, "cycle", okrwire.CycleStatusActive)
+	edit := okrCycleRequest(b.Direction, testScopeTenure, "cycle", okrwire.CycleStatusActive)
 	edit.ExpectedRevision = 1
 	edit.Cycle.Title = "Edited while collecting"
 	collected := false
@@ -211,13 +271,13 @@ func TestCycleEditCannotOverwriteConcurrentCollection(t *testing.T) {
 	if _, err := s.saveCycle(ctx, edit); !collected || !errors.Is(err, errOKRConflict) {
 		t.Fatalf("collected=%t, edit=%v", collected, err)
 	}
-	key := okrRollupKey(b.Direction, b.Tenure, "cycle", "primary")
+	key := okrRollupKey(b.Direction, testScopeTenure, "cycle", "primary")
 	row, err := s.get(ctx, okrRollupCollection, key)
 	if err != nil || row == nil {
 		t.Fatal("missing rollup", err)
 	}
 	state, err := okrDecode[okrwire.SeriesState](row)
-	if err != nil || state.Current != 90 {
+	if err != nil || state.Current == nil || *state.Current != 90 {
 		t.Fatalf("lost committed measurement: current=%v, err=%v", state.Current, err)
 	}
 	if _, err := s.saveCycle(ctx, edit); err != nil {
@@ -251,7 +311,7 @@ func TestRevocationAtLedgerCommitLeavesNoMeasurement(t *testing.T) {
 			if !fired || !errors.Is(err, errOKRForbidden) {
 				t.Fatalf("revocation fired=%t, result=%v", fired, err)
 			}
-			rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+			rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 			if err != nil || len(rows) != 0 {
 				t.Fatalf("committed %d measurements on revocation: %v", len(rows), err)
 			}
@@ -265,15 +325,15 @@ func collectionStoreSeries(t *testing.T, status okrwire.CycleStatus, seriesIDs .
 	t.Helper()
 	s := newOKRStore(newMemoryRecords())
 	s.now = func() time.Time { return time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC) }
-	b := collectionBinding{Direction: "direction", Tenure: "term", Task: "task", Generation: 2}
+	b := collectionBinding{Direction: "direction", Task: "task", Generation: 2}
 	f := &collectionFixture{
-		seat:     modapi.WorkspaceDirection{ID: "direction", TenureID: modapi.WorkspaceTenureID(b.Tenure)},
-		schedule: modapi.OwnedSchedule{TaskID: modapi.OwnedScheduleID(b.Task), OwnerKey: collectionKey(b.Direction, b.Tenure), Generation: b.Generation, Activation: 1, Approved: true},
+		seat:     modapi.WorkspaceDirection{ID: "direction", TenureID: testScopeTenure},
+		schedule: modapi.OwnedSchedule{TaskID: modapi.OwnedScheduleID(b.Task), OwnerKey: directionCollectionKey(b.Direction), Generation: b.Generation, Activation: 1, Approved: true},
 	}
 	s.directions = f
 	s.schedules = f
-	okrAuthorize(t, s, b.Direction, b.Tenure)
-	req := okrCycleRequest(b.Direction, b.Tenure, "cycle", status)
+	okrAuthorize(t, s, b.Direction, testScopeTenure)
+	req := okrCycleRequest(b.Direction, testScopeTenure, "cycle", status)
 	req.Metrics = make([]okrwire.MetricSpec, 0, len(seriesIDs))
 	req.Series = make([]okrwire.MetricSeries, 0, len(seriesIDs))
 	for _, id := range seriesIDs {
@@ -282,9 +342,10 @@ func collectionStoreSeries(t *testing.T, status okrwire.CycleStatus, seriesIDs .
 			ID: metricID, Title: id, Unit: "ms", Direction: okr.LowerIsBetter, DefinitionVersion: "v1",
 		})
 		req.Series = append(req.Series, okrwire.MetricSeries{
-			ID: okrwire.SeriesID(id), MetricID: metricID, EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary,
+			ID: okrwire.SeriesID(id), MetricID: metricID, EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour,
 		})
 	}
+	req.Measurement = testMeasurementForMetrics(req.Metrics)
 	if _, err := s.saveCycle(t.Context(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +356,7 @@ func collectionStoreSeries(t *testing.T, status okrwire.CycleStatus, seriesIDs .
 func mutateBindingProof(t *testing.T, s *okrStore, b collectionBinding, mutate func(*collectionSourceProof)) {
 	t.Helper()
 	ctx := t.Context()
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	record, err := s.get(ctx, okrStateCollection, key)
 	if err != nil || record == nil {
 		t.Fatalf("binding missing: %v", err)
@@ -335,7 +396,7 @@ func boundBenchmarkPayload(t *testing.T, s *okrStore, b collectionBinding, runID
 func dispatchBoundArtifact(t *testing.T, s *okrStore, b collectionBinding, runID string, payload []byte) error {
 	t.Helper()
 	return s.DispatchArtifact(t.Context(), modapi.ScheduleOccurrence{
-		OwnerKey: collectionKey(b.Direction, b.Tenure),
+		OwnerKey: directionCollectionKey(b.Direction),
 		TaskID:   modapi.OwnedScheduleID(b.Task),
 		RunID:    modapi.ScheduleRunID(runID),
 	}, payload)
@@ -344,7 +405,7 @@ func dispatchBoundArtifact(t *testing.T, s *okrStore, b collectionBinding, runID
 func sourceEvidenceFor(t *testing.T, s *okrStore, b collectionBinding) []collectionSourceEvidence {
 	t.Helper()
 	ctx := t.Context()
-	prefix := okrSourceEvidencePrefix(b.Direction, b.Tenure, "cycle")
+	prefix := okrSourceEvidencePrefix(b.Direction, testScopeTenure, "cycle")
 	records, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc, prefix, okrPrefixEnd(prefix))
 	if err != nil {
 		t.Fatal(err)
@@ -362,7 +423,7 @@ func sourceEvidenceFor(t *testing.T, s *okrStore, b collectionBinding) []collect
 
 func bindingFromStore(t *testing.T, s *okrStore, b collectionBinding) collectionBinding {
 	t.Helper()
-	record, err := s.get(t.Context(), okrStateCollection, collectionKey(b.Direction, b.Tenure))
+	record, err := s.get(t.Context(), okrStateCollection, directionCollectionKey(b.Direction))
 	if err != nil || record == nil {
 		t.Fatal("binding missing")
 	}
@@ -373,15 +434,15 @@ func bindingFromStore(t *testing.T, s *okrStore, b collectionBinding) collection
 	return stored
 }
 
-// TestCollectionSourceProofPinnedAtAuthorization verifies the fixed rules,
-// dependencies, inputs and population manifest are persisted in the binding
-// and that any drift fails the execution gate closed.
+// TestCollectionSourceProofPinnedAtAuthorization verifies the approved
+// measurement definition digest and population manifest are persisted in the
+// binding and that any drift fails the execution gate closed.
 func TestCollectionSourceProofPinnedAtAuthorization(t *testing.T) {
 	ctx := t.Context()
 	s, f, b := collectionStore(t, okrwire.CycleStatusActive)
 	bindForTest(t, s, f, b)
 
-	record, err := s.get(ctx, okrStateCollection, collectionKey(b.Direction, b.Tenure))
+	record, err := s.get(ctx, okrStateCollection, directionCollectionKey(b.Direction))
 	if err != nil || record == nil {
 		t.Fatal("binding record missing")
 	}
@@ -399,12 +460,17 @@ func TestCollectionSourceProofPinnedAtAuthorization(t *testing.T) {
 	if !strings.Contains(proof.PopulationJSON, `"series_id":"primary"`) {
 		t.Fatalf("manifest missing primary series: %s", proof.PopulationJSON)
 	}
-	if proof.ContractDigest != okrCanonicalDigest(okrCollectionContract()) {
-		t.Fatal("contract digest does not match the reviewed module contract")
+	view, err := s.activeCollectionCycle(ctx, b.Direction, testScopeTenure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDigest := okrMeasurementContractDigest(view.snapshot.Measurement.Script, f.schedule.Collector.Manifest)
+	if proof.ContractDigest != wantDigest {
+		t.Fatal("contract digest does not match the approved measurement definition")
 	}
 
 	occurrence := modapi.ScheduleOccurrence{
-		OwnerKey: collectionKey(b.Direction, b.Tenure),
+		OwnerKey: directionCollectionKey(b.Direction),
 		TaskID:   modapi.OwnedScheduleID(b.Task),
 		RunID:    "run-proof-ok",
 	}
@@ -429,7 +495,7 @@ func TestCollectionSourceProofPinnedAtAuthorization(t *testing.T) {
 			bindForTest(t, s, f, b)
 			mutateBindingProof(t, s, b, mutate)
 			occ := modapi.ScheduleOccurrence{
-				OwnerKey: collectionKey(b.Direction, b.Tenure),
+				OwnerKey: directionCollectionKey(b.Direction),
 				TaskID:   modapi.OwnedScheduleID(b.Task),
 				RunID:    "run-tamper",
 			}
@@ -440,7 +506,7 @@ func TestCollectionSourceProofPinnedAtAuthorization(t *testing.T) {
 			if err := dispatchBoundArtifact(t, s, b, "run-tamper", payload); !errors.Is(err, errOKRForbidden) {
 				t.Fatalf("artifact accepted drifted proof: %v", err)
 			}
-			rows, err := s.loadObservations(t.Context(), b.Direction, b.Tenure, "cycle")
+			rows, err := s.loadObservations(t.Context(), b.Direction, testScopeTenure, "cycle")
 			if err != nil || len(rows) != 0 {
 				t.Fatalf("drifted proof wrote %d observations: %v", len(rows), err)
 			}
@@ -487,7 +553,7 @@ func TestSourceEvidenceTracksInputChanges(t *testing.T) {
 		t.Fatalf("evidence missing proof linkage: %+v", evidence[0])
 	}
 
-	observations, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	observations, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 	if err != nil || len(observations) != 2 {
 		t.Fatalf("observations = %d, err=%v", len(observations), err)
 	}
@@ -499,7 +565,7 @@ func TestSourceEvidenceTracksInputChanges(t *testing.T) {
 		t.Fatalf("observations do not carry both input refs: %+v", refs)
 	}
 
-	coverage, err := s.collectionCoverage(ctx, bindingFromStore(t, s, b), "cycle")
+	coverage, err := s.collectionCoverage(ctx, bindingFromStore(t, s, b), testScopeTenure, "cycle")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +577,7 @@ func TestSourceEvidenceTracksInputChanges(t *testing.T) {
 		t.Fatalf("hub must not claim node inputs complete: %+v", coverage)
 	}
 
-	key := okrRollupKey(b.Direction, b.Tenure, "cycle", "primary")
+	key := okrRollupKey(b.Direction, testScopeTenure, "cycle", "primary")
 	record, err := s.get(ctx, okrRollupCollection, key)
 	if err != nil || record == nil {
 		t.Fatal("rollup missing")
@@ -520,7 +586,7 @@ func TestSourceEvidenceTracksInputChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state.Current != 95 {
+	if state.Current == nil || *state.Current != 95 {
 		t.Fatalf("rollup current = %v, want 95 from changed input", state.Current)
 	}
 }
@@ -537,7 +603,7 @@ func TestCoverageMarksPartialPopulation(t *testing.T) {
 	if err := dispatchBoundArtifact(t, s, b, "run-partial", payload); err != nil {
 		t.Fatal(err)
 	}
-	coverage, err := s.collectionCoverage(ctx, bindingFromStore(t, s, b), "cycle")
+	coverage, err := s.collectionCoverage(ctx, bindingFromStore(t, s, b), testScopeTenure, "cycle")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -556,7 +622,7 @@ func TestCoverageMarksPartialPopulation(t *testing.T) {
 	if err := dispatchBoundArtifact(t, s, b, "run-rest", payload); err != nil {
 		t.Fatal(err)
 	}
-	coverage, err = s.collectionCoverage(ctx, bindingFromStore(t, s, b), "cycle")
+	coverage, err = s.collectionCoverage(ctx, bindingFromStore(t, s, b), testScopeTenure, "cycle")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -590,44 +656,48 @@ func TestCoverageExcludesEvidenceFromPreviousProof(t *testing.T) {
 		oldEvidence[0].PopulationDigest != oldProof.PopulationDigest {
 		t.Fatalf("old evidence must retain its commit-time proof: %+v", oldEvidence)
 	}
-	coverage, err := s.collectionCoverage(ctx, bindingFromStore(t, s, b), "cycle")
+	coverage, err := s.collectionCoverage(ctx, bindingFromStore(t, s, b), testScopeTenure, "cycle")
 	if err != nil || coverage.Status != collectionCoverageComplete || coverage.MeasuredSeries != 1 {
 		t.Fatalf("initial coverage = %+v err=%v", coverage, err)
 	}
 
 	// Change the population definition (add a series) and re-authorize, exactly
 	// as a lead redefining the cycle followed by owner approval would.
-	view, err := s.activeCollectionCycle(ctx, b.Direction, b.Tenure)
+	view, err := s.activeCollectionCycle(ctx, b.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatal(err)
 	}
 	start := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	editMetrics := []okrwire.MetricSpec{
+		{ID: "primary-metric", Title: "primary", Unit: "ms", Direction: okr.LowerIsBetter, DefinitionVersion: "v1"},
+		{ID: "secondary-metric", Title: "secondary", Unit: "ms", Direction: okr.LowerIsBetter, DefinitionVersion: "v1"},
+	}
 	edit := okrwire.CycleSaveRequest{
 		DirectionID:      okrwire.DirectionID(b.Direction),
-		TenureID:         okrwire.TenureID(b.Tenure),
+		TenureID:         testScopeTenure,
 		ExpectedRevision: view.snapshot.Revision,
 		Cycle: okrwire.Cycle{
 			ID: okrwire.CycleID("cycle"), Title: "Wave cycle", Status: okrwire.CycleStatusActive,
 			Phase:       okr.CyclePhaseTracking,
 			PeriodStart: start, PeriodEnd: start.Add(7 * 24 * time.Hour),
 		},
-		Metrics: []okrwire.MetricSpec{
-			{ID: "primary-metric", Title: "primary", Unit: "ms", Direction: okr.LowerIsBetter, DefinitionVersion: "v1"},
-			{ID: "secondary-metric", Title: "secondary", Unit: "ms", Direction: okr.LowerIsBetter, DefinitionVersion: "v1"},
-		},
+		Metrics: editMetrics,
 		Series: []okrwire.MetricSeries{
-			{ID: "primary", MetricID: "primary-metric", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary},
-			{ID: "secondary", MetricID: "secondary-metric", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary},
+			{ID: "primary", MetricID: "primary-metric", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour},
+			{ID: "secondary", MetricID: "secondary-metric", EnvFingerprint: "linux-amd64", Role: okr.SeriesPrimary, ExpectedCadence: 24 * time.Hour},
 		},
+		Measurement: testMeasurementForMetrics(editMetrics),
 	}
 	if _, err := s.saveCycle(ctx, edit); err != nil {
 		t.Fatalf("extend cycle population: %v", err)
 	}
-	rebound, err := s.activeCollectionCycle(ctx, b.Direction, b.Tenure)
+	rebound, err := s.activeCollectionCycle(ctx, b.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.stampCollectionProof(ctx, bindingFromStore(t, s, b), rebound); err != nil {
+	manifest := testApprovedManifestFor(t, rebound.snapshot.Measurement)
+	f.schedule.Collector.Manifest = manifest
+	if err := s.stampCollectionProof(ctx, bindingFromStore(t, s, b), rebound, manifest); err != nil {
 		t.Fatalf("re-stamp proof: %v", err)
 	}
 	current := bindingFromStore(t, s, b)
@@ -635,7 +705,7 @@ func TestCoverageExcludesEvidenceFromPreviousProof(t *testing.T) {
 		t.Fatalf("proof not re-anchored to new population: %+v", current.Proof)
 	}
 
-	coverage, err = s.collectionCoverage(ctx, current, "cycle")
+	coverage, err = s.collectionCoverage(ctx, current, testScopeTenure, "cycle")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +721,7 @@ func TestCoverageExcludesEvidenceFromPreviousProof(t *testing.T) {
 
 	// Replaying the old receipt under the current proof must return the deduped
 	// result without backfilling or re-stamping its immutable source evidence.
-	currentTicket, err := s.admitCollection(ctx, b.Direction, b.Tenure)
+	currentTicket, err := s.admitCollection(ctx, b.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,7 +747,7 @@ func TestCoverageExcludesEvidenceFromPreviousProof(t *testing.T) {
 	if err := dispatchBoundArtifact(t, s, b, "run-new", payload); err != nil {
 		t.Fatal(err)
 	}
-	coverage, err = s.collectionCoverage(ctx, bindingFromStore(t, s, b), "cycle")
+	coverage, err = s.collectionCoverage(ctx, bindingFromStore(t, s, b), testScopeTenure, "cycle")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -687,7 +757,7 @@ func TestCoverageExcludesEvidenceFromPreviousProof(t *testing.T) {
 
 	// Defensive bound: evidence carrying a series outside the manifest (and the
 	// current digests) must never push MeasuredSeries past PopulationTotal.
-	ticket, err := s.admitCollection(ctx, b.Direction, b.Tenure)
+	ticket, err := s.admitCollection(ctx, b.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -708,7 +778,7 @@ func TestCoverageExcludesEvidenceFromPreviousProof(t *testing.T) {
 	if err := s.commit(ctx, []modapi.RecordOperation{foreignOp}); err != nil {
 		t.Fatal(err)
 	}
-	coverage, err = s.collectionCoverage(ctx, bindingFromStore(t, s, b), "cycle")
+	coverage, err = s.collectionCoverage(ctx, bindingFromStore(t, s, b), testScopeTenure, "cycle")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,7 +804,7 @@ func TestRapidAdmissionGateProperty(t *testing.T) {
 		switch mutate {
 		case 0:
 			_, err := s.setControls(ctx, okrwire.ControlsPatch{
-				DirectionID: okrwire.DirectionID(b.Direction), TenureID: okrwire.TenureID(b.Tenure),
+				DirectionID: okrwire.DirectionID(b.Direction), TenureID: testScopeTenure,
 				CollectionAuthorized: okrBool(false),
 			})
 			if err != nil {
@@ -743,7 +813,7 @@ func TestRapidAdmissionGateProperty(t *testing.T) {
 		case 1:
 			f.seat.EndedAt = time.Unix(10, 0)
 		case 2:
-			f.seat.TenureID = modapi.WorkspaceTenureID("next-term")
+			f.seat.TenureID = ""
 		case 3:
 			f.schedule.Enabled = false
 		case 4:
@@ -765,7 +835,7 @@ func TestRapidAdmissionGateProperty(t *testing.T) {
 		}
 		records.commits = 0
 		occurrence := modapi.ScheduleOccurrence{
-			OwnerKey: collectionKey(b.Direction, b.Tenure),
+			OwnerKey: directionCollectionKey(b.Direction),
 			TaskID:   modapi.OwnedScheduleID(b.Task),
 			RunID:    "run-property",
 		}
@@ -776,7 +846,7 @@ func TestRapidAdmissionGateProperty(t *testing.T) {
 		if records.commits != 0 {
 			t.Fatalf("ineligible dispatch committed %d batches", records.commits)
 		}
-		rows, loadErr := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+		rows, loadErr := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 		if loadErr != nil || len(rows) != 0 {
 			t.Fatalf("ineligible dispatch wrote observations: %d err=%v", len(rows), loadErr)
 		}
@@ -800,7 +870,7 @@ func TestRapidReplayNeverBooksTwiceProperty(t *testing.T) {
 		if err := dispatchBoundArtifact(t, s, b, runID, payload); err != nil {
 			t.Fatalf("replay rejected: %v", err)
 		}
-		rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+		rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 		if err != nil || len(rows) != 1 {
 			t.Fatalf("replay booked %d observations: %v", len(rows), err)
 		}
@@ -852,7 +922,7 @@ func TestRapidConcurrentEvidenceCommitProperty(t *testing.T) {
 			}
 		}
 
-		rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+		rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 		if err != nil || len(rows) != 1 {
 			t.Fatalf("concurrent commit booked %d observations: %v", len(rows), err)
 		}
@@ -890,7 +960,7 @@ func TestRapidConcurrentEvidenceCommitProperty(t *testing.T) {
 		if err := dispatchBoundArtifact(t, s, b, runID, payload); !errors.Is(err, errOKRForbidden) {
 			t.Fatalf("proof mutation %d accepted artifact: %v", mutation, err)
 		}
-		if rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle"); err != nil || len(rows) != 1 {
+		if rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle"); err != nil || len(rows) != 1 {
 			t.Fatalf("proof mutation wrote observations: %d err=%v", len(rows), err)
 		}
 		evidence = sourceEvidenceFor(t, s, b)
@@ -923,7 +993,7 @@ func TestRapidUnknownRunNeverReexecutesProperty(t *testing.T) {
 			port.runErr = errors.New("scheduled script exited with code 7")
 		}
 		requestID := "req-" + rapid.StringMatching("[a-z0-9]{10}").Draw(rt, "requestID")
-		first, err := s.runCollection(ctx, b.Direction, b.Tenure, requestID)
+		first, err := s.runCollection(ctx, b.Direction, testScopeTenure, requestID)
 		if err != nil {
 			t.Fatalf("first run returned error: %v", err)
 		}
@@ -937,7 +1007,7 @@ func TestRapidUnknownRunNeverReexecutesProperty(t *testing.T) {
 			t.Fatalf("kind %d state = %q, want %q (%+v)", kind, first.State, wantState, first)
 		}
 		callsAfterFirst := len(port.runCalls)
-		second, err := s.runCollection(ctx, b.Direction, b.Tenure, requestID)
+		second, err := s.runCollection(ctx, b.Direction, testScopeTenure, requestID)
 		if err != nil {
 			t.Fatalf("replay of terminal request errored: %v", err)
 		}
@@ -947,7 +1017,7 @@ func TestRapidUnknownRunNeverReexecutesProperty(t *testing.T) {
 		if len(port.runCalls) != callsAfterFirst {
 			t.Fatalf("terminal request executed again: calls %d -> %d", callsAfterFirst, len(port.runCalls))
 		}
-		rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+		rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 		if err != nil || len(rows) != 0 {
 			t.Fatalf("failed/unknown run wrote %d observations: %v", len(rows), err)
 		}

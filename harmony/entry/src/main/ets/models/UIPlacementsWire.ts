@@ -435,8 +435,10 @@ export interface UIPlacementTarget {
 }
 
 /**
- * A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry
- * has none. Order, slot and entry_variant are addressed by entry. Limit, variant and indent are addressed by region.
+ * A confirmed or planned leaf. Binding adopts the recommended group and host applicability, and seeds visibility when
+ * the entry has none. Order, slot and entry_variant are addressed by entry in legacy confirmations; plan changes
+ * address region-level order, limit, variant and indent without an entry ID. Timeline changes use
+ * UIPlacementTimelinePlanChange instead.
  */
 export type UIPlacementLeaf = "binding" | "visibility" | "order" | "limit" | "variant" | "slot" | "entry_variant" | "indent";
 export const UIPLACEMENT_LEAFS: readonly UIPlacementLeaf[] = ["binding", "visibility", "order", "limit", "variant", "slot", "entry_variant", "indent"];
@@ -478,8 +480,10 @@ export type UIPlacementOp =
   | UIPlacementSetTimelinePosition
   | UIPlacementSetTimelineScene
   | UIPlacementClearTimelineOverride
-  | UIPlacementUndoGroupedAdoption;
-export const UIPLACEMENT_OP_OPS: readonly string[] = ["set_visibility", "move_before", "set_limit", "set_variant", "set_slot", "set_entry_variant", "set_indent", "clear_override", "adopt_recommendation", "adopt_timeline_baseline", "set_timeline_position", "set_timeline_scene", "clear_timeline_override", "undo_grouped_adoption"];
+  | UIPlacementUndoGroupedAdoption
+  | UIPlacementApplyPlan
+  | UIPlacementTakeOverTimeline;
+export const UIPLACEMENT_OP_OPS: readonly string[] = ["set_visibility", "move_before", "set_limit", "set_variant", "set_slot", "set_entry_variant", "set_indent", "clear_override", "adopt_recommendation", "adopt_timeline_baseline", "set_timeline_position", "set_timeline_scene", "clear_timeline_override", "undo_grouped_adoption", "apply_plan", "take_over_timeline"];
 
 /**
  * Set visibility on an accepted entry. A newly available binding can be added by confirming it in an adoption.
@@ -606,6 +610,235 @@ export interface UIPlacementAdoptTimelineBaseline {
   recommendation_digest: string;
 }
 
+/**
+ * A supported client host for resolved placement reads.
+ */
+export type UIPlacementHost = "web" | "ios" | "macos" | "android" | "harmony";
+export const UIPLACEMENT_HOSTS: readonly UIPlacementHost[] = ["web", "ios", "macos", "android", "harmony"];
+
+/** A UIPlacementHost this app does not know, kept as it came. */
+export interface UnknownUIPlacementHost {
+  unknown: string;
+}
+
+/** A raw UIPlacementHost: one this app knows, or UnknownUIPlacementHost with the raw value. */
+export function parseUIPlacementHost(raw: string): UIPlacementHost | UnknownUIPlacementHost {
+  const known = UIPLACEMENT_HOSTS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownUIPlacementHost = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * An optional mount point within a region when the same region has multiple host entry points with distinct behavior.
+ */
+export type UIPlacementMountID = string;
+/** A UIPlacementMountID from its raw string. */
+export function uIPlacementMountID(raw: string): UIPlacementMountID {
+  return raw;
+}
+
+/**
+ * How a host applies a region's numeric limit to visible entries.
+ */
+export type UIPlacementCountRule = "overflow" | "content" | "truncate" | "protected_total" | "none";
+export const UIPLACEMENT_COUNT_RULES: readonly UIPlacementCountRule[] = ["overflow", "content", "truncate", "protected_total", "none"];
+
+/** A UIPlacementCountRule this app does not know, kept as it came. */
+export interface UnknownUIPlacementCountRule {
+  unknown: string;
+}
+
+/** A raw UIPlacementCountRule: one this app knows, or UnknownUIPlacementCountRule with the raw value. */
+export function parseUIPlacementCountRule(raw: string): UIPlacementCountRule | UnknownUIPlacementCountRule {
+  const known = UIPLACEMENT_COUNT_RULES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownUIPlacementCountRule = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Which layer produced an entry's resolved placement.
+ */
+export type UIPlacementResolvedSource = "override" | "adopted" | "released";
+export const UIPLACEMENT_RESOLVED_SOURCES: readonly UIPlacementResolvedSource[] = ["override", "adopted", "released"];
+
+/** A UIPlacementResolvedSource this app does not know, kept as it came. */
+export interface UnknownUIPlacementResolvedSource {
+  unknown: string;
+}
+
+/** A raw UIPlacementResolvedSource: one this app knows, or UnknownUIPlacementResolvedSource with the raw value. */
+export function parseUIPlacementResolvedSource(raw: string): UIPlacementResolvedSource | UnknownUIPlacementResolvedSource {
+  const known = UIPLACEMENT_RESOLVED_SOURCES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownUIPlacementResolvedSource = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * One entry in a server-resolved region, ordered in final display order including hidden entries.
+ */
+export interface UIPlacementResolvedEntry {
+  id: UIPlacementID;
+  visibility: UIPlacementVisibility;
+  slot?: UIPlacementSlotID;
+  variant?: UIPlacementEntryVariantID;
+  source: UIPlacementResolvedSource;
+}
+
+/**
+ * One server-resolved region for a host scope, including unadopted released entries, final order and counting rule.
+ */
+export interface UIPlacementResolvedBucket {
+  scope: UIPlacementScope;
+  region_id: UIPlacementRegionID;
+  mount?: UIPlacementMountID;
+  count_rule: UIPlacementCountRule;
+  limit?: number;
+  variant?: UIPlacementVariantID;
+  indent?: UIPlacementIndent;
+  entries: UIPlacementResolvedEntry[];
+}
+
+/**
+ * Whether a diff plan targets the current recommendation or a named preset.
+ */
+export type UIPlacementPlanSourceKind = "recommendation" | "preset";
+export const UIPLACEMENT_PLAN_SOURCE_KINDS: readonly UIPlacementPlanSourceKind[] = ["recommendation", "preset"];
+
+/** A UIPlacementPlanSourceKind this app does not know, kept as it came. */
+export interface UnknownUIPlacementPlanSourceKind {
+  unknown: string;
+}
+
+/** A raw UIPlacementPlanSourceKind: one this app knows, or UnknownUIPlacementPlanSourceKind with the raw value. */
+export function parseUIPlacementPlanSourceKind(raw: string): UIPlacementPlanSourceKind | UnknownUIPlacementPlanSourceKind {
+  const known = UIPLACEMENT_PLAN_SOURCE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownUIPlacementPlanSourceKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The target source of a server-computed diff plan.
+ */
+export interface UIPlacementPlanSource {
+  kind: UIPlacementPlanSourceKind;
+  preset_id?: UIPlacementPresetID;
+}
+
+/**
+ * Before or after leaf value in a diff plan change. Carries only the field(s) changed by that item.
+ */
+export interface UIPlacementPlanValue {
+  visibility?: UIPlacementVisibility;
+  slot?: UIPlacementSlotID;
+  /** The region variant ID when leaf is variant. */
+  variant?: UIPlacementVariantID;
+  /** The entry variant ID when leaf is binding or entry_variant. */
+  entry_variant?: UIPlacementEntryVariantID;
+  order?: UIPlacementID[];
+  limit?: number;
+  indent?: UIPlacementIndent;
+}
+
+/**
+ * Whether applying a planned change adopts a new item, updates the accepted baseline, replaces an explicit override,
+ * or activates a dormant unbound choice.
+ */
+export type UIPlacementPlanChangeState = "new" | "update" | "overrides" | "dormant";
+export const UIPLACEMENT_PLAN_CHANGE_STATES: readonly UIPlacementPlanChangeState[] = ["new", "update", "overrides", "dormant"];
+
+/** A UIPlacementPlanChangeState this app does not know, kept as it came. */
+export interface UnknownUIPlacementPlanChangeState {
+  unknown: string;
+}
+
+/** A raw UIPlacementPlanChangeState: one this app knows, or UnknownUIPlacementPlanChangeState with the raw value. */
+export function parseUIPlacementPlanChangeState(raw: string): UIPlacementPlanChangeState | UnknownUIPlacementPlanChangeState {
+  const known = UIPLACEMENT_PLAN_CHANGE_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownUIPlacementPlanChangeState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * One selectable item in a server-computed diff plan. Clients treat key as an opaque string.
+ */
+export interface UIPlacementPlanChange {
+  key: string;
+  region_id: UIPlacementRegionID;
+  /** Present for entry-level changes; omitted for region-level order, limit, variant and indent changes. */
+  id?: UIPlacementID;
+  leaf: UIPlacementLeaf;
+  write_scope: UIPlacementScope;
+  current?: UIPlacementPlanValue;
+  target: UIPlacementPlanValue;
+  state: UIPlacementPlanChangeState;
+}
+
+/**
+ * One selectable timeline class position change in a server-computed diff plan. Clients treat key as an opaque
+ * string.
+ */
+export interface UIPlacementTimelinePlanChange {
+  key: string;
+  class_id: UIPlacementTimelineClassID;
+  write_scope: UIPlacementScope;
+  current?: UIPlacementTimelinePosition;
+  target: UIPlacementTimelinePosition;
+  state: UIPlacementPlanChangeState;
+}
+
+/**
+ * A stateless server-computed diff plan for one client scope against the current recommendation or a named preset.
+ * Keys across changes and timeline_changes must be unique within a plan.
+ */
+export interface UIPlacementPlan {
+  owner: UIPlacementOwnerRef;
+  revision: UIPlacementRevision;
+  scope: UIPlacementScope;
+  source: UIPlacementPlanSource;
+  plan_digest: string;
+  changes: UIPlacementPlanChange[];
+  timeline_changes?: UIPlacementTimelinePlanChange[];
+}
+
+/**
+ * Batch-exclusive operation applying selected opaque keys from a server-computed diff plan's changes and
+ * timeline_changes against its revision and plan_digest.
+ */
+export interface UIPlacementApplyPlan {
+  op: "apply_plan";
+  revision: UIPlacementRevision;
+  plan_digest: string;
+  scope: UIPlacementScope;
+  source: UIPlacementPlanSource;
+  selected: string[];
+}
+
+/**
+ * First operation in a batch that adopts the public timeline from the current effective fold state, optionally
+ * keeping inactive choices before following timeline edits.
+ */
+export interface UIPlacementTakeOverTimeline {
+  op: "take_over_timeline";
+  revision: UIPlacementRevision;
+  recommendation_digest: string;
+  keep_inactive_choices?: boolean;
+}
+
 export interface UIPlacementPatch {
   owner: UIPlacementOwnerRef;
   revision: UIPlacementRevision;
@@ -647,8 +880,8 @@ export interface UIPlacementReceipt {
   protected_undo?: UIPlacementProtectedUndo;
 }
 
-export type UIPlacementRejectCode = "invalid_operation" | "unknown_operation" | "owner_mismatch" | "revision_conflict" | "recommendation_conflict" | "anchor_unavailable";
-export const UIPLACEMENT_REJECT_CODES: readonly UIPlacementRejectCode[] = ["invalid_operation", "unknown_operation", "owner_mismatch", "revision_conflict", "recommendation_conflict", "anchor_unavailable"];
+export type UIPlacementRejectCode = "invalid_operation" | "unknown_operation" | "owner_mismatch" | "revision_conflict" | "recommendation_conflict" | "anchor_unavailable" | "plan_conflict";
+export const UIPLACEMENT_REJECT_CODES: readonly UIPlacementRejectCode[] = ["invalid_operation", "unknown_operation", "owner_mismatch", "revision_conflict", "recommendation_conflict", "anchor_unavailable", "plan_conflict"];
 
 /** A UIPlacementRejectCode this app does not know, kept as it came. */
 export interface UnknownUIPlacementRejectCode {

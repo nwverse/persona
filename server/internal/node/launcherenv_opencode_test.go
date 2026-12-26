@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -75,8 +76,8 @@ func TestCodexOpenCodeGoSessionHeaderInLaunchCatalogAndPi(t *testing.T) {
 	if !slices.Equal(env, wantEnv) {
 		t.Fatalf("managedEnv = %v, want %v", env, wantEnv)
 	}
-	if !slices.Contains(envClearFor(oc), openCodeSessionEnv) {
-		t.Fatalf("envClearFor missing %s: %v", openCodeSessionEnv, envClearFor(oc))
+	if !slices.Contains(modelswitch.EnvClearFor(oc), openCodeSessionEnv) {
+		t.Fatalf("envClearFor missing %s: %v", openCodeSessionEnv, modelswitch.EnvClearFor(oc))
 	}
 
 	argv := launchArgv("codex", []string{"exec", "hi"}, nil, "", "gpt-5.4", env, "")

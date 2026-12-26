@@ -1,5 +1,18 @@
 # larkx changelog
 
+## 0.13.0 - 2026-12-26
+
+- Support the exact single-character wildcard `sender_id: "*"` in `agent_trusted_rules` so any non-owner human sender can invoke the full `/agent` assistant with explicit mention + prefix guardrails (e.g. `@owner /agent <task>`).
+- Enforce fail-closed validation and runtime guards for wildcard rules: only exact `"*"` is accepted in addition to exact sender IDs (patterns such as `ou_*`, `*123`, `**`, or whitespace remain rejected); `"*"` rules must set `require_mention: true`, cannot enable `allow_mention: true` or `allow_bot: true`, and never match bot/agent/system/official senders or 1:1 bot chats.
+- Evaluate exact and wildcard rules by union while giving exact `sender_id` rules precedence over `"*"` when prefixes tie in length; non-matching non-owner DMs continue falling back to `guest_dm_*` unchanged.
+- Update `persona-extension.json` (`sender_id` pattern `^(\*|[A-Za-z0-9_.:-]+)$`), `l10n/{zh-Hans,en,ja}.json`, and `README.md`.
+
+## 0.12.0 - 2026-12-26
+
+- Add optional `allow_bot` boolean (default `false`) to `agent_trusted_rules` so an explicitly opted-in rule can authorize a specific bot/agent sender (`sender_type` `"bot"`/`"agent"` or a group member marked as `bot`)—including in a 1:1 bot chat—to trigger the full `/agent` assistant.
+- Keep `allow_bot` fail-closed by default: non-opt-in rules continue rejecting bot/agent senders and bot chats, unknown non-`user` sender types and `official`/`system` chats stay blocked, mixed rules for the same `sender_id` match bot senders against `allow_bot: true` rules only, and all anti-loop guards (AI reply suffixes, recalled/deleted/system/old/hook/outgoing messages, chat filters, `scope`, `chat_id`, `prefixes`, `allow_mention`, and `require_mention`) remain strictly enforced.
+- Add `en`, `zh-Hans`, and `ja` localization entries for `agent_trusted_rules.allow_bot`.
+
 ## 0.11.0 - 2026-12-25
 
 - Set guest triggers, topics and replies per visitor and restrict them by group. Update the hub before adding rules. Both lists start empty.
