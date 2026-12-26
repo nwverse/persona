@@ -90,8 +90,13 @@ func TestP0C1StaticRelaxationAndRedlines(t *testing.T) {
 		`jq '"\(.id): \(.name)"' data.json`,
 		`jq '` + longJq + `' data.json`,
 		`jq -n '1 + 2'`,
+		`jq '{id, env}' data.json`,
 		`awk 'BEGIN{s=0} /ERR/{s++} END{printf "%d\n", s}' app.log`,
 		`awk -F: '/ERR/ {count += 1} END {print count}' app.log`,
+		`awk -F: -v tag=ERR '$0 ~ tag {print $1}' app.log`,
+		`awk -v OFS=',' -F' ' '{print $1, $2}' app.log`,
+		`sed 's!INFO!OK!g' app.log`,
+		`sed 's%ERR%WARN%g' app.log`,
 	}
 	for _, cmd := range staticAllowed {
 		if v := evalStatic(cmd); !v.Allowed {
@@ -127,6 +132,7 @@ func TestP0C1StaticRelaxationAndRedlines(t *testing.T) {
 		`cat README.md | cd sub`,
 		`jq --run-tests . data.json`,
 		`jq 'env' data.json`,
+		`jq '{a: env}' data.json`,
 		`jq '"\(env)"' data.json`,
 		`jq 'import "foo" as $x; .' data.json`,
 		`awk '{system("id")}' app.log`,
@@ -135,6 +141,9 @@ func TestP0C1StaticRelaxationAndRedlines(t *testing.T) {
 		`awk '{print $1 >> "out.txt"}' app.log`,
 		`awk '{print $1 | "sh"}' app.log`,
 		`awk '{print ENVIRON["HOME"]}' app.log`,
+		`awk -v tag=ERR '{print $1}' .env`,
+		`awk -v ENVIRON=x '{print $1}' app.log`,
+		`sed 's!INFO!OK!g' .env`,
 		`go list -toolexec=sh ./...`,
 	}
 	for _, cmd := range redlineDenied {
