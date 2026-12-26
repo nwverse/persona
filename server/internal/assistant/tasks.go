@@ -1218,46 +1218,57 @@ func taskDirCacheKey(machine, dir string) string { return planproposal.TaskDirCa
 // taskWorktreeStatus queries structural repository identity (Path, Worktree, Root) for dir on machine with short-TTL
 // caching and in-flight singleflight deduplication. Mutable worktree fields (dirty, unmerged, branch) are never cached.
 func (s *Service) taskWorktreeStatus(ctx context.Context, machine, dir string, timeout time.Duration) (proto.WorktreeStatus, error) {
-	key, params := taskDirCacheKey(machine, dir), map[string]any{"cwd": dir}
-	since, known := s.tasks.dirMeta.worktree.Since(s.taskMetaNow(), key)
-	if !known {
-		since, known = platform.Kept(ctx, machine, "worktree.status", params)
+	return taskFolder(ctx, s, &s.tasks.dirMeta.worktree, timeout, machine, dir, "worktree.status", map[string]any{"cwd": dir}, structureOfStatus,
+		planproposal.CacheableWorktreeStatus, func(st proto.WorktreeStatus) string { return st.Path }, func(a, b proto.WorktreeStatus) bool { return a == b })
+}
+
+// taskFolder asks machine about dir through cache, with ctx's check if there is one. keep is what is kept of an answer, if
+// it is good for more than the one who asked; place is the folder it speaks of, which it answers for too. A start's check
+// that goes by a kept answer has it asked once more, and is refused when it is no longer the same (permconfirm.Again).
+func taskFolder[T any](ctx context.Context, s *Service, cache *platform.AnswerCache[T], timeout time.Duration, machine, dir, method string, params map[string]any,
+	keep func(T) T, good func(T) bool, place func(T) string, same func(a, b T) bool) (T, error) {
+	key := taskDirCacheKey(machine, dir)
+	ask := func(ctx context.Context) (T, error) {
+		var raw T
+		if err := s.call(ctx, machine, method, params, &raw); err != nil {
+			return *new(T), err
+		}
+		return keep(raw), nil
 	}
-	kept, err := s.tasks.dirMeta.worktree.GetOrFetch(
-		ctx,
-		s.taskMetaNow,
-		key,
-		key,
-		timeout,
-		planproposal.CacheableWorktreeStatus,
-		func(st proto.WorktreeStatus) []string {
-			if st.Path != "" && proto.NodeAbs(st.Path) {
-				return []string{taskDirCacheKey(machine, st.Path)}
+	since, known := cache.Since(s.taskMetaNow(), key)
+	if !known {
+		since, known = platform.Kept(ctx, machine, method, params)
+	}
+	used, err := cache.GetOrFetch(ctx, s.taskMetaNow, key, key, timeout, good,
+		func(answer T) []string {
+			if at := place(answer); good(answer) && proto.NodeAbs(at) {
+				return []string{taskDirCacheKey(machine, at)}
 			}
 			return nil
 		},
-		func(callCtx context.Context) (proto.WorktreeStatus, error) {
-			var st proto.WorktreeStatus
-			if err := s.call(callCtx, machine, "worktree.status", params, &st); err != nil {
-				return proto.WorktreeStatus{}, err
+		func(ctx context.Context) (T, error) {
+			answer, err := ask(ctx)
+			if err == nil && !good(answer) {
+				platform.Forget(ctx, machine, method, params) // the next check asks again
 			}
-			return structureOfStatus(st), nil
-		},
-	)
+			return answer, err
+		})
 	if known && err == nil {
-		permconfirm.AskAgain(ctx, key, since, func(start context.Context) (changed bool, err error) {
+		permconfirm.AskAgain(ctx, method+" "+key, since, func(start context.Context) (changed bool, err error) {
 			start, cancel := context.WithTimeout(start, repoLookup)
 			defer cancel()
-			var now proto.WorktreeStatus
-			if err := s.call(start, machine, "worktree.status", params, &now); err != nil || structureOfStatus(now) == kept {
+			now, err := ask(start)
+			if err != nil || same(used, now) {
 				return false, err
 			}
-			s.tasks.dirMeta.worktree.Renew(s.taskMetaNow(), key, structureOfStatus(now), nil)
-			platform.Renew(ctx, machine, "worktree.status", params, now)
+			cache.Drop(key)
+			if platform.Forget(ctx, machine, method, params); good(now) {
+				platform.Renew(ctx, machine, method, params, now)
+			}
 			return true, nil
 		})
 	}
-	return kept, err
+	return used, err
 }
 
 // aliasTaskWorktreeStatus records aliasDir under srcDir's existing cached worktree identity without extending its TTL.

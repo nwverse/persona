@@ -45,11 +45,11 @@ func (c *AnswerCache[T]) putLocked(now time.Time, age time.Duration, key string,
 	}
 }
 
-// Renew keeps val, which has just come, as key's answer in place of the one before.
-func (c *AnswerCache[T]) Renew(now time.Time, key string, val T, aliases func(T) []string) {
+// Drop forgets key's answer, because it does not hold any more.
+func (c *AnswerCache[T]) Drop(key string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.putLocked(now, 0, key, val, aliases)
+	delete(c.entries, key)
 }
 
 func (c *AnswerCache[T]) putAtLocked(now, exp time.Time, key string, val T, aliases func(T) []string) {

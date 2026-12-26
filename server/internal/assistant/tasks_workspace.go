@@ -344,30 +344,9 @@ func workspacePreferenceOf(cfg Settings) string {
 }
 
 func (s *Service) taskWorkspaceResolve(ctx context.Context, machine, path string) (proto.Workspace, error) {
-	key := taskDirCacheKey(machine, path)
-	return s.tasks.dirMeta.workspace.GetOrFetch(
-		ctx,
-		s.taskMetaNow,
-		key,
-		key,
-		12*time.Second,
-		func(ws proto.Workspace) bool {
-			return ws.Available && proto.NodeAbs(ws.Cwd)
-		},
-		func(ws proto.Workspace) []string {
-			if ws.Available && proto.NodeAbs(ws.Cwd) {
-				return []string{taskDirCacheKey(machine, ws.Cwd)}
-			}
-			return nil
-		},
-		func(callCtx context.Context) (proto.Workspace, error) {
-			var ws proto.Workspace
-			if err := s.call(callCtx, machine, "workspace.resolve", map[string]any{"path": path, "terminal": true}, &ws); err != nil {
-				return proto.Workspace{}, err
-			}
-			return ws, nil
-		},
-	)
+	return taskFolder(ctx, s, &s.tasks.dirMeta.workspace, folderLookup, machine, path, "workspace.resolve", map[string]any{"path": path, "terminal": true},
+		func(ws proto.Workspace) proto.Workspace { return ws }, func(ws proto.Workspace) bool { return ws.Available && proto.NodeAbs(ws.Cwd) },
+		func(ws proto.Workspace) string { return ws.Cwd }, func(a, b proto.Workspace) bool { return a.Cwd == b.Cwd && a.Available == b.Available })
 }
 
 func (s *Service) resolveTaskWorkspace(ctx context.Context, t *PlanTask) error {

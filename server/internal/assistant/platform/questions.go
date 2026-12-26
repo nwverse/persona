@@ -46,8 +46,8 @@ func timed(method string) bool {
 }
 
 // shared: everyone who asks the same in a card's checks gets one answer, for answerKept. It says how a computer is set up.
-// Its launchers and their models are asked for again before that when the assistant hears that they changed (AsOf). Which
-// repository a folder is in it does not hear of, so a start asks that once more beside its check (Kept, Renew). The
+// Its launchers and their models are asked for again before that when the assistant hears that they changed (AsOf). Where a
+// folder is and which repository it is in it does not hear of, so a start asks that once more beside its check (Kept, Forget, Renew). The
 // scratch folder is the task's own. All that decides which worktree a task gets or is confirmed for (git.status,
 // worktree.prepare, the naming) is asked each time, and so are Claude Code's settings.
 func shared(method string) bool {
@@ -330,6 +330,18 @@ func Kept(ctx context.Context, machine, method string, params any) (at time.Time
 		return time.Time{}, false
 	}
 	return it.at, true
+}
+
+// Forget drops the answer that Kept speaks of, or will speak of once it has come.
+func Forget(ctx context.Context, machine, method string, params any) {
+	q, _ := ctx.Value(questionsKey{}).(*Questions)
+	body, err := json.Marshal(params)
+	if q == nil || err != nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.sent, questionKey(ctx, machine, method, body))
 }
 
 // Renew keeps answer, which has just come, in place of the one that Kept speaks of.

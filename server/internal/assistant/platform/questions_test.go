@@ -294,9 +294,16 @@ func TestRenewingAKeptAnswer(t *testing.T) {
 		if got, err := c.question(ctx, "box", folder); err != nil || got != "another" || c.asked.Load() != 1 {
 			t.Errorf("%q, %v, asked %d times", got, err, c.asked.Load())
 		}
+		Forget(ctx, "box", folder, params)
+		told(time.Time{})
+		if _, err := c.question(ctx, "box", folder); err != nil || c.asked.Load() != 2 {
+			t.Errorf("%v, asked %d times", err, c.asked.Load())
+		}
+		told(time.Now())
 		synctest.Sleep(answerKept)
 		told(time.Time{})
 		Renew(t.Context(), "box", folder, params, "in no check")
+		Forget(t.Context(), "box", folder, params)
 	})
 }
 
