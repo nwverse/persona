@@ -170,7 +170,9 @@ func (c *Component) visitorsLauncher(ctx context.Context, purpose, machine, laun
 	}
 	p.MachineID = machine
 	ctx = c.withVisitorsHidden(ctx, purpose)
-	is := func(provider string) bool { return cmp.Or(provider, LauncherProvider("claude")) == LauncherProvider(launcher) }
+	is := func(provider string) bool {
+		return cmp.Or(provider, LauncherProvider("claude")) == LauncherProvider(launcher)
+	}
 	first, record, err := c.resolveModelRecord(ctx, purpose, nil)
 	if err != nil {
 		return false
