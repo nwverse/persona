@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -287,5 +288,93 @@ func TestQueuedAfterReply(t *testing.T) {
 		if queued != s.queued || replied != s.replied {
 			t.Fatalf("step %d: queued %d replied %v, want %d %v", i, queued, replied, s.queued, s.replied)
 		}
+	}
+}
+
+func TestParseSessionRowExtrasMatchesIndividualParsers(t *testing.T) {
+	const id, tr = `"0e000000-0000-4000-8000-000000000001"`, `"0e000000-0000-4000-8000-0000000000ff"`
+	const e1, e2 = `"0e000000-0000-4000-8000-0000000000e1"`, `"0e000000-0000-4000-8000-0000000000e2"`
+	const agyUpper = `"2586FBD7-0A15-45B4-88D9-C9900C30A2F1"`
+	isRuntimeID := func(s string) bool { return s != "" && !strings.Contains(s, " ") }
+	isUUID := func(s string) bool { return len(s) == 36 && strings.Count(s, "-") == 4 }
+	namesTr := func(sid, v string) bool { return isRuntimeID(sid) && isUUID(v) }
+	parseAgy := func(sid, conv string) (string, bool) {
+		if !isRuntimeID(sid) || !isUUID(conv) {
+			return "", false
+		}
+		norm := strings.ToLower(conv)
+		if sid == "agy-"+norm {
+			return "", false
+		}
+		return norm, true
+	}
+	type extras struct {
+		resume           map[string][]string
+		transcripts      map[string]string
+		earlier          map[string][]string
+		threads          map[string]string
+		agyConversations map[string]string
+		unlisted         map[string]bool
+		unlistedSaid     bool
+		held             map[string][]string
+	}
+	parseAll := func(raw json.RawMessage, rows int) extras {
+		resume, transcripts, earlier, threads, agyConversations, unlisted, said, held, ok := ParseSessionRowExtras(
+			raw, rows, isRuntimeID, isUUID, func(u []string) map[string]bool { return runtimereg.UnlistedSet(u, isUUID) },
+			namesTr, namesTr, parseAgy, CleanBackgroundHeld)
+		if ok {
+			return extras{resume, transcripts, earlier, threads, agyConversations, unlisted, said, held}
+		}
+		unlisted, said = runtimereg.ParseUnlistedTranscripts(raw, isUUID)
+		return extras{ResumeArgvs(raw, isRuntimeID), Transcripts(raw, namesTr), EarlierTranscripts(raw, namesTr, isUUID),
+			runtimereg.ParseCodexThreads(raw, namesTr), AgyConversations(raw, parseAgy), unlisted, said, nil}
+	}
+	for _, params := range []string{
+		`{"sessions":[{"session_id":` + id + `,"transcript":` + tr + `,"earlier_transcripts":[` + e1 + `,` + tr + `,"not an id",` + e1 + `,` + e2 + `]}]}`,
+		`{"sessions":[{"session_id":` + id + `,"earlier_transcripts":[` + e1 + `]}]}`,
+		`{"sessions":[{"session_id":` + id + `,"transcript":` + tr + `,"earlier_transcripts":` + e1 + `}]}`,
+		`{"sessions":[{"session_id":` + id + `,"transcript":` + tr + `,"earlier_transcripts":[7]},{"session_id":"paseo-c1","transcript":` + e2 + `,"earlier_transcripts":[` + e1 + `]}]}`,
+		`{"sessions":[{"session_id":` + id + `,"transcript":` + tr + `,"earlier_transcripts":null}]}`,
+		`{"sessions":[{"session_id":` + id + `,"resume_argv":["pi","--resume"],"transcript":` + tr + `},{"session_id":"bad id","transcript":` + tr + `}]}`,
+		`{"sessions":[{"session_id":` + id + `,"resume_argv":"pi","transcript":` + tr + `}]}`,
+		`{"sessions":[{"session_id":` + id + `,"resume_argv":["pi"],"transcript":7}]}`,
+		`{"sessions":[{"session_id":` + id + `,"resume_argv":["pi",""]},{"session_id":` + id + `,"resume_argv":["pi","x"]}]}`,
+		`{"sessions":[{"session_id":"paseo-c1","codex_thread":` + tr + `},{"session_id":"bad id","codex_thread":` + tr + `},{"session_id":"paseo-c2","codex_thread":"not a thread"}]}`,
+		`{"sessions":[{"session_id":"paseo-c1","codex_thread":7,"transcript":` + tr + `}]}`,
+		`{"sessions":[{"session_id":"paseo-c1","codex_thread":` + tr + `,"resume_argv":"pi"}]}`,
+		`{"sessions":[{"session_id":"paseo-a1","agy_conversation":` + agyUpper + `},{"session_id":"bad id","agy_conversation":` + agyUpper + `},{"session_id":"paseo-a2","agy_conversation":"not a uuid"},{"session_id":"agy-2586fbd7-0a15-45b4-88d9-c9900c30a2f1","agy_conversation":` + agyUpper + `}]}`,
+		`{"sessions":[{"session_id":"paseo-a1","agy_conversation":7,"codex_thread":` + tr + `}]}`,
+		`{"sessions":[{"session_id":"paseo-a1","agy_conversation":` + agyUpper + `,"resume_argv":"pi"}]}`,
+		`{"sessions":[{"session_id":` + id + `,"transcript":` + tr + `}],"unlisted_transcripts":[` + tr + `,"not an id",` + id + `]}`,
+		`{"sessions":[{"session_id":` + id + `,"transcript":` + tr + `}],"unlisted_transcripts":` + tr + `}`,
+		`{"sessions":[{"session_id":` + id + `,"resume_argv":"pi"}],"unlisted_transcripts":[` + tr + `]}`,
+		`{"sessions":[{"session_id":` + id + `}],"unlisted_transcripts":[]}`,
+		`{"sessions":[{"session_id":` + id + `}],"unlisted_transcripts":null}`,
+		`{"sessions":null}`, `{"sessions":{}}`, `{}`, `[`,
+	} {
+		raw := json.RawMessage(params)
+		got := parseAll(raw, 4)
+		unlisted, said := runtimereg.ParseUnlistedTranscripts(raw, isUUID)
+		each := extras{ResumeArgvs(raw, isRuntimeID), Transcripts(raw, namesTr), EarlierTranscripts(raw, namesTr, isUUID),
+			runtimereg.ParseCodexThreads(raw, namesTr), AgyConversations(raw, parseAgy), unlisted, said, nil}
+		if !reflect.DeepEqual(got, each) {
+			t.Errorf("%s:\nread %+v\nwas  %+v", params, got, each)
+		}
+	}
+	for params, want := range map[string]bool{`{"unlisted_transcripts":[]}`: true, `{"unlisted_transcripts":["x"]}`: true, `{}`: false,
+		`{"unlisted_transcripts":null}`: false, `{"unlisted_transcripts":"x"}`: false} {
+		if _, said := runtimereg.ParseUnlistedTranscripts(json.RawMessage(params), isUUID); said != want {
+			t.Errorf("%s: said %v, want %v", params, said, want)
+		}
+	}
+	if got := runtimereg.ParseCodexThreads(json.RawMessage(`{"sessions":[{"session_id":"paseo-c1","codex_thread":`+tr+`},{"session_id":"paseo-c2","codex_thread":"x"}]}`), namesTr); len(got) != 1 || got["paseo-c1"] != "0e000000-0000-4000-8000-0000000000ff" {
+		t.Errorf("codex threads read as %v", got)
+	}
+	if got := AgyConversations(json.RawMessage(`{"sessions":[{"session_id":"paseo-a1","agy_conversation":`+agyUpper+`},{"session_id":"paseo-a2","agy_conversation":"x"},{"session_id":"agy-2586fbd7-0a15-45b4-88d9-c9900c30a2f1","agy_conversation":`+agyUpper+`}]}`), parseAgy); len(got) != 1 || got["paseo-a1"] != "2586fbd7-0a15-45b4-88d9-c9900c30a2f1" {
+		t.Errorf("agy conversations read as %v", got)
+	}
+	got := parseAll(json.RawMessage(`{"sessions":[{"session_id":`+id+`,"transcript":`+tr+`,"earlier_transcripts":[`+e1+`,`+tr+`,"not an id",`+e1+`,`+e2+`]},{"session_id":"paseo-c1","earlier_transcripts":[`+e1+`]}]}`), 2).earlier
+	if want := map[string][]string{"0e000000-0000-4000-8000-000000000001": {"0e000000-0000-4000-8000-0000000000e1", "0e000000-0000-4000-8000-0000000000e2"}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("earlier transcripts read as %v, want %v", got, want)
 	}
 }

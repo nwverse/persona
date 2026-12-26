@@ -168,6 +168,29 @@ func CleanEarlier(t string, ids []string, validID func(string) bool) []string {
 	return out
 }
 
+// AgyConversations reads the agy_conversation of each session in a runtime.sessions push using parse.
+func AgyConversations(params json.RawMessage, parse func(id, conv string) (string, bool)) map[string]string {
+	var p struct {
+		Sessions []struct {
+			SessionID       string `json:"session_id"`
+			AgyConversation string `json:"agy_conversation"`
+		} `json:"sessions"`
+	}
+	if json.Unmarshal(params, &p) != nil {
+		return nil
+	}
+	var out map[string]string
+	for _, s := range p.Sessions {
+		if conv, ok := parse(s.SessionID, s.AgyConversation); ok {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[s.SessionID] = conv
+		}
+	}
+	return out
+}
+
 // BackgroundHeldMost is the most task ids one row's background_held keeps.
 const BackgroundHeldMost = 64
 

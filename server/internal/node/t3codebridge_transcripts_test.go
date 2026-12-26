@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -469,6 +470,76 @@ func TestT3CodeCodexThreadCallsAndSecurityInvariants(t *testing.T) {
 	}
 	setOwner("t3code-other", nil)
 	h.setCodexThreads(map[string]string{t3Thread: codexThread})
+
+	// 2b. Ordinary queued DurableReportCall replay preserves T3 identity (including after short-lived shell exit) and rejects spoofing/ambiguity/assistant/external crossover.
+	var replayed []map[string]any
+	hub.mu.Lock()
+	prevAnswer := hub.answer
+	hub.answer = func(method string, params json.RawMessage) (any, error, bool) {
+		if method == "mcp.call" {
+			var p map[string]any
+			_ = json.Unmarshal(params, &p)
+			replayed = append(replayed, p)
+			return proto.TextResult("ok", false), nil, true
+		}
+		return prevAnswer(method, params)
+	}
+	hub.mu.Unlock()
+	queueReport := func(thread string) nodeclient.Request {
+		var saved nodeclient.Request
+		req := nodeclient.Request{Kind: "cli.call", Name: "report_to_supervisor", CodexThreadID: thread, Args: json.RawMessage(`{"kind":"done","text":"queued"}`)}
+		if _, err := nodeclient.DurableReportCall(t.Context(), req, func(_ context.Context, raw any) ([]byte, error) {
+			saved = raw.(nodeclient.Request)
+			return nil, nodeclient.ErrNoNode
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return saved
+	}
+	curEnv = map[int]map[string]string{} // short-lived shell exited; only live codex app-server + t3 server remain
+	_ = queueReport(codexThread)
+	if err := nodeclient.ReplayReports(t.Context(), n.replayWorkerReport); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := os.ReadDir(nodeclient.ReportQueuePath()); err != nil || len(entries) != 0 || len(replayed) != 1 || replayed[0]["session_id"] != t3Thread || replayed[0]["assistant"] != false {
+		t.Fatalf("queued T3 replay: entries=%d replayed=%v err=%v", len(entries), replayed, err)
+	}
+	replayed = nil
+	queued := queueReport(codexThread)
+	curEnv = map[int]map[string]string{self: {"CODEX_THREAD_ID": otherThread}}
+	if _, err := n.replayWorkerReport(t.Context(), queued); err == nil || len(replayed) != 0 {
+		t.Fatalf("env mismatch replay succeeded: err=%v replayed=%v", err, replayed)
+	}
+	curEnv = map[int]map[string]string{self: {"CODEX_THREAD_ID": codexThread}}
+	setOwner("t3code-dup", h)
+	h.setCodexThreads(map[string]string{t3Thread: codexThread, "t3code-dup": codexThread})
+	if _, err := n.replayWorkerReport(t.Context(), queued); err == nil || len(replayed) != 0 {
+		t.Fatalf("ambiguous T3 replay fell back: err=%v replayed=%v", err, replayed)
+	}
+	setOwner("t3code-dup", nil)
+	h.setCodexThreads(map[string]string{t3Thread: codexThread})
+	n.state.put(t3Thread, sessionState{RuntimeAssistant: true, Cwd: identity.AssistantDir(n.home)})
+	if _, err := n.replayWorkerReport(t.Context(), queued); err == nil || len(replayed) != 0 {
+		t.Fatalf("assistant T3 row replay succeeded: err=%v replayed=%v", err, replayed)
+	}
+	n.state.delete(t3Thread)
+	n.processes.Register("asst", "", &assistantProc{id: "asst", cmd: &exec.Cmd{Process: &os.Process{Pid: self}}, pidStart: procStartMark(self)})
+	if _, err := n.replayWorkerReport(t.Context(), queued); err == nil || len(replayed) != 0 {
+		t.Fatalf("assistant lineage replay succeeded: err=%v replayed=%v", err, replayed)
+	}
+	n.processes.Forget("asst", "", n.processes.Session("asst"))
+	// Non-T3 terminal Codex report still replays to its raw Codex session and never to t3code-<thread>.
+	writeServer(self) // os.Getppid() is no longer the running T3 server
+	if err := nodeclient.ReplayReports(t.Context(), n.replayWorkerReport); err != nil {
+		t.Fatal(err)
+	}
+	if len(replayed) != 1 || replayed[0]["session_id"] != codexThread || replayed[0]["assistant"] != false {
+		t.Fatalf("non-T3 queued replay = %v, want %s", replayed, codexThread)
+	}
+	writeServer(os.Getppid())
+	hub.mu.Lock()
+	hub.answer = prevAnswer
+	hub.mu.Unlock()
 
 	// 3. Socket rejections under T3 Codex lineage: mismatched req, ambiguous rows, assistant row.
 	for _, req := range []map[string]any{

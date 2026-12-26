@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -591,28 +592,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 				if auth.sessionID == "" {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, auth.refusalMsg, 0)
 				}
-				if n.peer == nil {
-					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: not connected", 0)
-				}
-				var res proto.ToolResult
-				isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(auth.sessionID, n.mcpCallerCwd(c, auth.sessionID))
-				if isGuest && (checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
-					return toolVisibilityDenied()
-				}
-				mcpSID := auth.sessionID
-				if isGuest {
-					mcpSID = n.guestMCPSessionID(auth.sessionID)
-				}
-				params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
-					"assistant": false, "guest": isGuest}
-				n.putMCPCallerCwd(c, params, auth.sessionID)
-				n.putSourcePermission(c, params, auth.sessionID, req.Name, req.Args)
-				tvOwner := n.captureToolViewOwner(auth.sessionID)
-				if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
-					return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
-				}
-				n.stripToolViewsForOwner(tvOwner, req.Name, &res)
-				return res
+				return n.callCLISession(ctx, c, req, auth.sessionID, false, false, true)
 			}
 		}
 	}
@@ -655,40 +635,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 		}
 		if session != "" {
-			if n.peer == nil {
-				return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: not connected", 0)
-			}
-			if err := n.awaitStateLoaded(ctx); err != nil {
-				return toolVisibilityDenied()
-			}
-			var res proto.ToolResult
-			isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session))
-			paneGuest := !isAsstCaller && req.SessionID == "" && req.Pane != "" && session == n.paneCaller(req.Pane)
-			if isGuest && ((!isAsstCaller && !paneGuest) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
-				return toolVisibilityDenied()
-			}
-			mcpSID := session
-			if isGuest {
-				mcpSID = n.guestMCPSessionID(session)
-			}
-			params := assistantwire.LocalToolCallParams(req.Name, req.Args, mcpSID, assistant, isGuest)
-			if assistantwire.IsResourceLaneTool(req.Name) {
-				params["verified_lane_caller"] = true
-			}
-			if req.Name == assistantwire.ExpandEventTool {
-				params["verified_event_caller"] = true
-			}
-			n.putMCPCallerCwd(c, params, session)
-			n.putSourcePermission(c, params, session, req.Name, req.Args)
-			if origin := n.assistantOrigin(session); origin != "" {
-				params["origin"] = origin
-			}
-			tvOwner := n.captureToolViewOwner(session)
-			if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
-				return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
-			}
-			n.stripToolViewsForOwner(tvOwner, req.Name, &res)
-			return res
+			return n.callCLISession(ctx, c, req, session, assistant, isAsstCaller, false)
 		}
 		if req.Name == "task_spawn" {
 			return proto.ErrorResult(proto.ToolErrorUnavailable, "task_spawn is not available: no Agent session is known for this pane or Codex thread", 0)
@@ -877,16 +824,64 @@ func isVerifiedCLITool(name string) bool {
 	return assistantwire.IsA2ATool(name) || name == assistantwire.ExpandEventTool || name == assistantwire.AgentCommunicationTool || name == "secret_store" || isOnePasswordReadTool(name) || name == assistantwire.ArtifactToolName || strings.HasPrefix(name, "resource_")
 }
 
+func (n *Node) callCLISession(ctx context.Context, c net.Conn, req sockRequest, session string, assistant, isAsstCaller, desktop bool) proto.ToolResult {
+	if n.peer == nil {
+		return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: not connected", 0)
+	}
+	if !desktop {
+		if err := n.awaitStateLoaded(ctx); err != nil {
+			return toolVisibilityDenied()
+		}
+	}
+	var res proto.ToolResult
+	isGuest, _, guestKind, guestTools, _ := n.guestSessionInfo(session, n.mcpCallerCwd(c, session))
+	paneGuest := !desktop && !isAsstCaller && req.SessionID == "" && req.Pane != "" && session == n.paneCaller(req.Pane)
+	if isGuest && ((!desktop && !isAsstCaller && !paneGuest) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
+		return toolVisibilityDenied()
+	}
+	mcpSID := session
+	if isGuest {
+		mcpSID = n.guestMCPSessionID(session)
+	}
+	params := assistantwire.LocalToolCallParams(req.Name, req.Args, mcpSID, assistant, isGuest)
+	if !desktop {
+		if assistantwire.IsResourceLaneTool(req.Name) {
+			params["verified_lane_caller"] = true
+		}
+		if req.Name == assistantwire.ExpandEventTool {
+			params["verified_event_caller"] = true
+		}
+	}
+	n.putMCPCallerCwd(c, params, session)
+	n.putSourcePermission(c, params, session, req.Name, req.Args)
+	if !desktop {
+		if origin := n.assistantOrigin(session); origin != "" {
+			params["origin"] = origin
+		}
+	}
+	tvOwner := n.captureToolViewOwner(session)
+	if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
+		return proto.ErrorResult(proto.ToolErrorUnavailable, "Persona hub error: "+err.Error(), 0)
+	}
+	n.stripToolViewsForOwner(tvOwner, req.Name, &res)
+	return res
+}
+
 func (n *Node) t3codeCodexCaller(line []int, parent func(int) (int, error), req sockRequest) (string, bool) {
+	return n.t3codeCodexCallerIn(line, parent, req, false)
+}
+
+func (n *Node) t3codeCodexCallerIn(line []int, parent func(int) (int, error), req sockRequest, allowReqThread bool) (string, bool) {
 	envThread := outermostCodexThread(line)
 	if envThread == "" && req.CodexThreadID == "" {
 		return "", false
 	}
-	if envThread == "" || (req.CodexThreadID != "" && envThread != req.CodexThreadID) {
+	thread := cmp.Or(envThread, map[bool]string{true: req.CodexThreadID}[allowReqThread])
+	if thread == "" || (envThread != "" && req.CodexThreadID != "" && envThread != req.CodexThreadID) {
 		_, inT3 := n.t3codeCodexThreadOf("", line, parent)
 		return "", inT3
 	}
-	return n.t3codeCodexThreadOf(envThread, line, parent)
+	return n.t3codeCodexThreadOf(thread, line, parent)
 }
 
 func (n *Node) peerLineage(c net.Conn) []int {
