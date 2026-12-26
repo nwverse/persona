@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"strings"
@@ -75,9 +76,11 @@ func Unused(path string, open RolloutOpener) bool {
 }
 
 // HasTurn asks Codex itself whether a thread has a turn: a paginated one keeps them in a database too, and may go on in
-// another rollout than the one that began it. Codex refuses to list the turns of a thread that never had a message. No
-// answer at all means that nobody knows, so it may have one.
-func HasTurn(thread string, call func(ctx context.Context, method string, params, reply any) error, refused func(error) bool) bool {
+// another rollout than the one that began it. Only two codes say that there is none to list, seen with the real Codex
+// 0.153.4 and 0.177.4: -32600 before the first message ("not materialized yet") and for a method that it does not know,
+// and -32601 while a paginated thread has no turn (0.153.4: "list_turns is not supported yet"). Every other error, such as
+// -32603 for a history database that it cannot read, and no answer at all mean that nobody knows, so it may have one.
+func HasTurn(thread string, call func(ctx context.Context, method string, params, reply any) error) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	ask := struct {
@@ -88,7 +91,14 @@ func HasTurn(thread string, call func(ctx context.Context, method string, params
 		Data []json.RawMessage `json:"data"`
 	}
 	err := call(ctx, "thread/turns/list", ask, &page)
-	return err != nil && !refused(err) || len(page.Data) > 0
+	var said interface {
+		error
+		RPCCode() int
+	}
+	if errors.As(err, &said) && (said.RPCCode() == -32600 || said.RPCCode() == -32601) {
+		return false
+	}
+	return err != nil || len(page.Data) > 0
 }
 
 // ThreadStart reports when a rollout's thread began (its session_meta) and the

@@ -32,7 +32,7 @@ type codexAbandonedStart struct {
 func (s codexAbandonedStart) used(n *Node) bool {
 	c, t, err := n.codexOwner(s.session)
 	return s.thread != nil && (!codexstart.Unused(s.thread.path, codexRolloutReader) || err == nil && (t.turn != "" ||
-		codexstart.HasTurn(s.thread.raw, c.wire.call, func(err error) bool { return errors.As(err, new(*codexError)) })))
+		codexstart.HasTurn(s.thread.raw, c.wire.call)))
 }
 
 func (s codexAbandonedStart) leaf() codexstart.AbandonedStart {

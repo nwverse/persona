@@ -1323,6 +1323,15 @@ func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
 		{"Codex does not say whether it has a turn", func(_ *testing.T, _ *fakeHerdr, rf *remoteFixture, _ string) {
 			rf.drop = "thread/turns/list"
 		}, proto.CodeAgentStartStalled, 0, false, false},
+		{"Codex cannot read its history", func(_ *testing.T, _ *fakeHerdr, rf *remoteFixture, _ string) {
+			before := rf.response
+			rf.response = func(method string, p map[string]any) (any, bool) {
+				if method == "thread/turns/list" { // as Codex 0.153.4 and 0.177.4 say of a history database that is broken
+					return &codexError{Code: -32603, Message: "failed to list thread history: thread-store internal error"}, true
+				}
+				return before(method, p)
+			}
+		}, proto.CodeAgentStartStalled, 0, false, false},
 		{"its tab cannot be closed", func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) {
 			f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
 		}, proto.CodeAgentStartStalled, 1, false, true},

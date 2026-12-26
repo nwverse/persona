@@ -39,9 +39,13 @@ func TestUnusedNeedsAWholeRolloutWithoutAMessageOrATurn(t *testing.T) {
 	}
 }
 
-// Codex says that a thread has a turn, or that it never had a message; anything else is no word that it is unused.
+type codexSaid int
+
+func (c codexSaid) Error() string { return "Codex answered with an error" }
+func (c codexSaid) RPCCode() int  { return int(c) }
+
+// Codex says that a thread has a turn, or that it has none to list; anything else is no word that it is unused.
 func TestHasTurnUnlessCodexSaysNot(t *testing.T) {
-	refusal := errors.New("thread is not materialized yet")
 	for _, tc := range []struct {
 		name, reply string
 		err         error
@@ -49,7 +53,10 @@ func TestHasTurnUnlessCodexSaysNot(t *testing.T) {
 	}{
 		{"a turn", `{"data":[{"id":"turn-1","status":"completed"}]}`, nil, true},
 		{"none", `{"data":[]}`, nil, false},
-		{"refused before the first message", `{}`, refusal, false},
+		{"before the first message, or a Codex without the method", `{}`, codexSaid(-32600), false},
+		{"a paginated thread without a turn, in an older Codex", `{}`, codexSaid(-32601), false},
+		{"its history cannot be read", `{}`, codexSaid(-32603), true},
+		{"any other error", `{}`, codexSaid(-32000), true},
 		{"no answer", `{}`, context.DeadlineExceeded, true},
 	} {
 		got := HasTurn("thread-1", func(_ context.Context, method string, params, reply any) error {
@@ -57,7 +64,7 @@ func TestHasTurnUnlessCodexSaysNot(t *testing.T) {
 				t.Fatalf("%s: asked %s %s, %v", tc.name, method, p, err)
 			}
 			return errors.Join(json.Unmarshal([]byte(tc.reply), reply), tc.err)
-		}, func(err error) bool { return errors.Is(err, refusal) })
+		})
 		if got != tc.want {
 			t.Errorf("%s: a turn %v", tc.name, got)
 		}
