@@ -468,6 +468,15 @@ func (f *File) loadLocked() (*State, error) {
 	if st.Format != format {
 		return nil, fmt.Errorf("预算文件 %s 的格式是 %d，只能读取格式 %d", f.path(), st.Format, format)
 	}
+	// Edits and alert keys both assume one limit per model and span.
+	seen := make(map[string]bool, len(st.Budgets))
+	for _, b := range st.Budgets {
+		id := b.ID()
+		if seen[id] {
+			return nil, errors.New("duplicate budget for the same model and span")
+		}
+		seen[id] = true
+	}
 	return &st, nil
 }
 

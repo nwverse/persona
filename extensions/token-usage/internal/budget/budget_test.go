@@ -358,3 +358,27 @@ func checkRejectedFile(t *testing.T, raw string) {
 		t.Fatalf("original file changed: %s, %v", got, err)
 	}
 }
+
+func TestAmbiguousBudgetScopes(t *testing.T) {
+	checkRejectedFile(t, `{"format":1,"budgets":[{"span":"day","limit":100},{"span":"day","model":"","limit":200}]}`)
+	checkRejectedFile(t, `{"format":1,"budgets":[{"span":"day","model":"beta","limit":100},{"span":"day","model":"beta","limit":100}]}`)
+
+	f := Open(t.TempDir())
+	if err := os.WriteFile(f.path(), []byte(`{"format":1,"future":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.List(); err == nil {
+		t.Fatal("unsupported file was accepted")
+	}
+	raw := `{"format":1,"budgets":[{"span":"day","limit":100},{"span":"day","model":"beta","limit":100},{"span":"week","model":"beta","limit":100}]}`
+	if err := os.WriteFile(f.path(), []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := stateWith("2026-11-13 09 beta 120")
+	for _, want := range []int{3, 0} {
+		notes, err := f.Alerts(st, nowAt("2026-11-13 09:30"), loc)
+		if err != nil || len(notes) != want {
+			t.Fatalf("after repair got %v, %v, want %d notices", notes, err, want)
+		}
+	}
+}
