@@ -2931,11 +2931,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       });
       // Another assistant was chosen meanwhile, so nobody here hears how the send ended: it is unsure, and its receipt is
       // asked. After a change of account the message is the other one's, and only its bubble goes.
-      // One that waits in the Agent's queue is shown there, whatever the answer says; its receipt is asked once it left.
+      // The chat's own row says whether the Agent's queue had it, also when this send did not hear of that. Then the queue
+      // shows it, whatever the answer says, and its receipt is asked once it left. Gone from there, a line answered it.
       const notHeard = (queued = flight.queued()) => {
         if (!flight.unheard() || flight.settled()) return;
-        const mine = flight.request.tokenOwner === credentialOwner();
-        if (mine && queued) return setPending((ps) => ps.map((x) => (x.id === id ? { ...x, posting: false } : x)));
+        const mine = flight.request.tokenOwner === credentialOwner(), seen = pendingRef.current.find((x) => x.id === id);
+        if (!seen && !outboxEntry(mid, sid, id)) return;
+        if (mine && (queued || seen?.queueAccepted || seen?.handoff)) return setPending((ps) => ps.map((x) => (x.id === id ? { ...x, posting: false } : x)));
         if (mine) keepFailed(mid, sid, pendingRecord(p), new ApiError(502, "", { delivered: "unknown" }));
         setPending((ps) => ps.filter((x) => x.id !== id));
       };

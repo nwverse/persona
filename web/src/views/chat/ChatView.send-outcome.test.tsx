@@ -491,7 +491,7 @@ describe("who keeps a message's id, a line or a page", () => {
     const row = (patch: Partial<Session>) => act(async () => {
       store.upsertSession({ ...store.getState().sessions[MID]!.find((x) => x.session_id === SID)!, status: "working", state: "working", ...patch });
     });
-    async function queueIt(first = true) {
+    async function queueIt(first = true, onItsWayNow = async () => {}) {
       if (first) await open();
       await row({});
       await settled(200);
@@ -504,6 +504,7 @@ describe("who keeps a message's id, a line or a page", () => {
       await act(async () => { box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
       await settled(100);
       expect(onItsWay()).toBe(true);
+      await onItsWayNow();
       await row({ queued: [WORDS] });
       await settled(500);
       expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(1);
@@ -538,20 +539,6 @@ describe("who keeps a message's id, a line or a page", () => {
     const here = ["stays", "another assistant is chosen"] as const;
     const maybeSwitch = async (who: (typeof here)[number]) => { if (who !== "stays") await act(async () => chooseManager("other")); };
 
-    it.each(here.flatMap((who) => (["queued", "unsure"] as const).flatMap((how) => (["not sure", "cannot be read"] as const).map((said) => [who, how, said] as const))))(
-      "still says after the turn that it was delivered, when it left without a line (%s, %s, %s)", async (who, how, said) => {
-      await queueIt();
-      await maybeSwitch(who);
-      receipt = RECEIPTS[said];
-      await answer(how);
-      await leaves();
-      await settled(70_000);
-      expect(shown()).toEqual([WAITS]);
-      await row({ status: "idle", state: "idle", updated_at: new Date().toISOString() });
-      await settled(5_000);
-      expect(shown()).toEqual([WAITS]);
-    });
-
     it.each(here.flatMap((who) => ([["read", []], ["no such send", [LOST]]] as const).map(([said, want]) => [who, said, want] as const)))(
       "has its receipt read by itself also when this page read one before (%s, %s)", async (who, said, want) => {
       await open();
@@ -569,16 +556,28 @@ describe("who keeps a message's id, a line or a page", () => {
       expect(shown()).toEqual(want);
     });
 
-    it.each(here.flatMap((who) => (["queued", "unsure"] as const).map((how) => [who, how] as const)))(
-      "is not drawn beside a line with its words that came once it had left the queue (%s, %s)", async (who, how) => {
-      await queueIt();
-      await maybeSwitch(who);
-      receipt = RECEIPTS["went in"];
-      await leaves();
-      await words();
-      await answer(how);
-      await settled(3_000);
+    // Whenever another assistant is chosen, and in whatever order the rest comes, the chat shows what it shows without that.
+    const moments = ["never", "before the queue shows it", "while it waits", "once it left"] as const;
+    const orders = moments.flatMap((when) => (["queued", "unsure"] as const).flatMap((how) => (["before", "after"] as const).flatMap((left) =>
+      (["no line", "an untied line"] as const).flatMap((then) => (["not sure", "cannot be read", "no such send"] as const).map((said) => [when, how, left, then, said] as const)))));
+    it.each(orders)("another assistant chosen %s; answer %s, left the queue %s it, then %s, receipt %s", async (when, how, left, then, said) => {
+      const at = async (moment: (typeof moments)[number]) => { if (when === moment) await act(async () => chooseManager("other")); };
+      await queueIt(true, () => at("before the queue shows it"));
+      await at("while it waits");
+      receipt = RECEIPTS[said];
+      if (left === "after") await answer(how);
       expect(shown()).toEqual([]);
+      expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(1);
+      await leaves();
+      await at("once it left");
+      if (then !== "no line") await words();
+      if (left === "before") await answer(how);
+      const want = then !== "no line" ? [] : said === "no such send" ? [LOST] : [WAITS];
+      await settled(66_000); // its receipt is asked 60 s after it left
+      expect(shown()).toEqual(want);
+      await row({ status: "idle", state: "idle", updated_at: new Date().toISOString() });
+      await settled(5_000);
+      expect(shown()).toEqual(want);
     });
 
     it("goes when another account signs in", async () => {
