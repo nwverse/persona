@@ -1135,3 +1135,96 @@ func f(w http.ResponseWriter, r, other *http.Request, ch chan int) {
 		})
 	}
 }
+
+// TestCopyFlowFallthroughJoin covers the fallthrough boundary defects: the
+// next case remains reachable directly from common, previous-case local
+// bindings do not leak, and trailing empty statements do not hide fallthrough.
+func TestCopyFlowFallthroughJoin(t *testing.T) {
+	cases := []struct {
+		name       string
+		src        string
+		want       int
+		wantDetail string
+	}{
+		{
+			name: "direct entry to fallthrough case keeps unbounded common state",
+			src: `package p
+import (
+	"io"
+	"net/http"
+)
+func f(w http.ResponseWriter, r *http.Request, choice int) {
+	switch choice {
+	case 1:
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		fallthrough
+	case 2:
+		_, _ = io.Copy(io.Discard, r.Body)
+	}
+}
+`,
+			want:       1,
+			wantDetail: "r.Body",
+		},
+		{
+			name: "previous case local binding does not leak through fallthrough",
+			src: `package p
+import (
+	"io"
+	"net/http"
+)
+func f(dst io.Writer, resp, other *http.Response, choice int) {
+	body := io.LimitReader(resp.Body, 4096)
+	switch choice {
+	case 1:
+		body := resp.Body
+		fallthrough
+	case 2:
+		body = other.Body
+	}
+	_, _ = io.Copy(dst, body)
+}
+`,
+			want:       1,
+			wantDetail: "alias body of other.Body",
+		},
+		{
+			name: "empty statement after fallthrough still propagates unbounded",
+			src: `package p
+import (
+	"io"
+	"net/http"
+)
+func f(w http.ResponseWriter, r, other *http.Request, choice int) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	switch choice {
+	case 1:
+		r.Body = other.Body
+		fallthrough
+		;
+	case 2:
+		_, _ = io.Copy(io.Discard, r.Body)
+	}
+}
+`,
+			want:       1,
+			wantDetail: "r.Body",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			findings, err := ScanBodyCopyFile("extensions/planted/fallthrough.go", []byte(tc.src))
+			if err != nil {
+				t.Fatalf("ScanBodyCopyFile: %v", err)
+			}
+			if len(findings) != tc.want {
+				t.Fatalf("want %d finding(s), got %v", tc.want, findings)
+			}
+			if tc.wantDetail != "" && len(findings) == 1 &&
+				!strings.Contains(findings[0].Detail, tc.wantDetail) {
+				t.Fatalf("detail %q does not contain %q", findings[0].Detail, tc.wantDetail)
+			}
+		})
+	}
+}
