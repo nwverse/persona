@@ -529,12 +529,19 @@ export function useWorkbenchPersistence(
         } else if (result.status === "conflict") {
           onPendingPreview?.(null);
           const msg = t(
-            result.reason === "outcome_unknown"
-              ? "settings-ui-layout.save_failed_reverted"
-              : "settings-ui-layout.conflict_refreshed",
+            result.reason === "payload_too_large"
+              ? "settings-ui-layout.plan_payload_too_large"
+              : result.reason === "plan_conflict"
+                ? "settings-ui-layout.plan_expired_refreshed"
+                : result.reason === "outcome_unknown"
+                  ? "settings-ui-layout.plan_outcome_unknown"
+                  : "settings-ui-layout.conflict_refreshed",
           );
           setConflictNotice(msg);
-          toast(msg, result.reason === "outcome_unknown" ? "error" : "info");
+          toast(
+            msg,
+            result.reason === "outcome_unknown" || result.reason === "payload_too_large" ? "error" : "info",
+          );
         } else if (result.status === "read_only") {
           onPendingPreview?.(null);
           toast(

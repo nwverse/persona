@@ -176,73 +176,93 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
           </div>
         );
       })()}
-      {overallAdoption.canShowBanner && (
-        <div
-          className="uil-status-banner uil-overall-adopt-banner"
-          role="status"
-          data-testid="uil-overall-adopt-banner"
-          data-overall-adopt-digest={overallAdoption.plan.recommendationDigest}
-          data-overall-adopt-scope={overallAdoption.plan.scope}
-          data-overall-adopt-total={overallAdoption.plan.totalChanges}
-        >
-          <Icon name="spark" size={14} className="shrink-0 text-accent-ink" />
-          <div className="uil-overall-adopt-copy">
-            <span className="uil-overall-adopt-title">
-              {t("settings-ui-layout.overall_adopt_banner_title", {
-                count: overallAdoption.plan.totalChanges,
-              })}
-            </span>
-            <span className="uil-overall-adopt-meta">
-              <span>
-                {t("settings-ui-layout.overall_adopt_banner_regions", {
-                  count: overallAdoption.plan.regions.length,
+      {overallAdoption.canShowBanner && (() => {
+        const bannerDigest = overallAdoption.useServerPlan
+          ? (overallAdoption.serverSummary?.digest ?? "")
+          : overallAdoption.plan.recommendationDigest;
+        const bannerScope = overallAdoption.useServerPlan
+          ? (overallAdoption.serverSummary?.scope ?? layout.effectiveScope)
+          : overallAdoption.plan.scope;
+        const bannerTotal = overallAdoption.useServerPlan
+          ? (overallAdoption.serverSummary?.totalChanges ?? 0)
+          : overallAdoption.plan.totalChanges;
+        const bannerRegions = overallAdoption.useServerPlan
+          ? (overallAdoption.serverSummary?.regionCount ?? 0)
+          : overallAdoption.plan.regions.length;
+        const bannerSafe = overallAdoption.useServerPlan
+          ? (overallAdoption.serverSummary?.safeCount ?? 0)
+          : overallAdoption.plan.safeCount;
+        const bannerCustom = overallAdoption.useServerPlan
+          ? ((overallAdoption.serverSummary?.overrideCount ?? 0) + (overallAdoption.serverSummary?.dormantCount ?? 0))
+          : overallAdoption.plan.overrideCount;
+        return (
+          <div
+            className="uil-status-banner uil-overall-adopt-banner"
+            role="status"
+            data-testid="uil-overall-adopt-banner"
+            data-overall-adopt-digest={bannerDigest}
+            data-overall-adopt-scope={bannerScope}
+            data-overall-adopt-total={bannerTotal}
+          >
+            <Icon name="spark" size={14} className="shrink-0 text-accent-ink" />
+            <div className="uil-overall-adopt-copy">
+              <span className="uil-overall-adopt-title">
+                {t("settings-ui-layout.overall_adopt_banner_title", {
+                  count: bannerTotal,
                 })}
               </span>
-              {overallAdoption.plan.safeCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {t("settings-ui-layout.adopt_banner_safe", {
-                      count: overallAdoption.plan.safeCount,
-                    })}
-                  </span>
-                </>
-              )}
-              {overallAdoption.plan.overrideCount > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    {t("settings-ui-layout.adopt_banner_custom_kept", {
-                      count: overallAdoption.plan.overrideCount,
-                    })}
-                  </span>
-                </>
-              )}
-            </span>
+              <span className="uil-overall-adopt-meta">
+                <span>
+                  {t("settings-ui-layout.overall_adopt_banner_regions", {
+                    count: bannerRegions,
+                  })}
+                </span>
+                {bannerSafe > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {t("settings-ui-layout.adopt_banner_safe", {
+                        count: bannerSafe,
+                      })}
+                    </span>
+                  </>
+                )}
+                {bannerCustom > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span>
+                      {t("settings-ui-layout.adopt_banner_custom_kept", {
+                        count: bannerCustom,
+                      })}
+                    </span>
+                  </>
+                )}
+              </span>
+            </div>
+            <div className="uil-overall-adopt-actions ml-auto">
+              <button
+                type="button"
+                className="uil-adopt-review-btn"
+                data-testid="uil-overall-adopt-trigger"
+                disabled={!canWritePlacements || status.busy}
+                aria-haspopup="dialog"
+                onClick={overallAdoption.expand}
+              >
+                {t("settings-ui-layout.overall_adopt_review_btn")}
+              </button>
+              <button
+                type="button"
+                className="uil-subtle-btn uil-overall-adopt-dismiss-btn"
+                data-testid="uil-overall-adopt-dismiss"
+                disabled={status.busy}
+                onClick={overallAdoption.dismiss}
+              >
+                {t("settings-ui-layout.overall_adopt_dismiss_btn")}
+              </button>
+            </div>
           </div>
-          <div className="uil-overall-adopt-actions ml-auto">
-            <button
-              type="button"
-              className="uil-adopt-review-btn"
-              data-testid="uil-overall-adopt-trigger"
-              disabled={!canWritePlacements || status.busy}
-              aria-haspopup="dialog"
-              onClick={overallAdoption.expand}
-            >
-              {t("settings-ui-layout.overall_adopt_review_btn")}
-            </button>
-            <button
-              type="button"
-              className="uil-subtle-btn uil-overall-adopt-dismiss-btn"
-              data-testid="uil-overall-adopt-dismiss"
-              disabled={status.busy}
-              onClick={overallAdoption.dismiss}
-            >
-              {t("settings-ui-layout.overall_adopt_dismiss_btn")}
-            </button>
-          </div>
-        </div>
-      )}
+        );
+      })()}
     </>
   );
 
@@ -357,14 +377,17 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         onUndo={() => void undo.execute()}
         onDismiss={undo.dismiss}
       />
-      {adoption.activePlan && adoption.activeResolved && (
+      {(adoption.activeServerPlan || adoption.activePlan) && adoption.activeResolved && (
         <Suspense fallback={null}>
           <RegionAdoptionDialog
-            plan={adoption.activePlan}
+            plan={adoption.useServerPlan ? undefined : (adoption.activePlan ?? undefined)}
+            serverPlan={adoption.useServerPlan ? adoption.activeServerPlan : undefined}
             resolved={adoption.activeResolved}
             canWrite={canWritePlacements}
             busy={status.busy}
+            conflictNotice={adoption.conflictNotice}
             onConfirm={(plan, selectedKeys) => void adoption.confirmAdoption(plan, selectedKeys)}
+            onConfirmServerPlan={(plan, selectedKeys) => void adoption.confirmServerPlan(plan, selectedKeys)}
             onCancel={adoption.closePreview}
             onDismiss={overallAdoption.dismiss}
           />
@@ -373,12 +396,17 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       {overallAdoption.open && (
         <Suspense fallback={null}>
           <OverallAdoptionDialog
-            plan={overallAdoption.plan}
+            plan={overallAdoption.useServerPlan ? undefined : overallAdoption.plan}
+            serverPlan={overallAdoption.useServerPlan ? overallAdoption.serverPlan : undefined}
+            loading={overallAdoption.useServerPlan ? overallAdoption.loading : false}
+            loadError={overallAdoption.useServerPlan ? overallAdoption.loadError : null}
             regionsById={regionsById}
             canWrite={canWritePlacements}
             busy={status.busy}
             conflictNotice={overallAdoption.conflictNotice}
             onConfirm={(plan, selectedKeys) => void overallAdoption.confirm(plan, selectedKeys)}
+            onConfirmServerPlan={(plan, selectedKeys) => void overallAdoption.confirmServerPlan(plan, selectedKeys)}
+            onRetryLoad={overallAdoption.retryLoad}
             onCancel={overallAdoption.closePreview}
           />
         </Suspense>
@@ -386,11 +414,18 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
       {preset.open && (
         <Suspense fallback={null}>
           <PresetApplyDialog
-            plan={preset.plan}
+            plan={preset.useServerPlan ? undefined : preset.plan}
+            serverPlan={preset.useServerPlan ? preset.serverPlan : undefined}
+            loading={preset.useServerPlan ? preset.loading : false}
+            loadError={preset.useServerPlan ? preset.loadError : null}
+            scope={layout.effectiveScope}
+            presetId={preset.plan.presetId}
             canWrite={canWritePlacements}
             busy={status.busy}
             conflictNotice={preset.conflictNotice}
             onConfirm={(plan) => void preset.confirm(plan)}
+            onConfirmServerPlan={(plan, selectedKeys) => void preset.confirmServerPlan(plan, selectedKeys)}
+            onRetryLoad={preset.retryLoad}
             onCancel={preset.closePreview}
           />
         </Suspense>

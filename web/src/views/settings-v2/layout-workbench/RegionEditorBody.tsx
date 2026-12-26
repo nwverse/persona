@@ -156,12 +156,32 @@ export function RegionEditorBody({
   const [dropTarget, setDropTarget] = useState<{ id: string; pos: "before" | "after" } | null>(null);
   const [dropGroupId, setDropGroupId] = useState<ComposerInspectorSlotId | null>(null);
 
-  const { region, items, variant, offeredVariants } = resolved;
+  const { region, variant, offeredVariants } = resolved;
+  // Once unified timeline v2 is taken over, hide the legacy global background-activity fold toggle row.
+  const items = layout.timelineTakenOver
+    ? resolved.items.filter((entry) => entry.item.id !== "core/message.background-activity")
+    : resolved.items;
   const variants = visibleRegionVariants(resolved);
-  const adoptionPlan = !onlyHidden ? adoption.plansByRegion.get(region.id) : undefined;
+  const serverRegionSummary = !onlyHidden && adoption.useServerPlan
+    ? adoption.serverRegionsById.get(region.id)
+    : undefined;
+  const adoptionPlan = !onlyHidden && !adoption.useServerPlan ? adoption.plansByRegion.get(region.id) : undefined;
+  const adoptionBannerSummary = serverRegionSummary
+    ? {
+        totalCount: serverRegionSummary.totalChanges,
+        safeCount: serverRegionSummary.safeCount,
+        overrideCount: serverRegionSummary.overrideCount + serverRegionSummary.dormantCount,
+      }
+    : adoptionPlan
+      ? {
+          totalCount: adoptionPlan.changes.length,
+          safeCount: adoptionPlan.safeCount,
+          overrideCount: adoptionPlan.overrideCount,
+        }
+      : undefined;
   const canShowAdoptionBanner = Boolean(
-    adoptionPlan &&
-    adoptionPlan.safeCount > 0 &&
+    adoptionBannerSummary &&
+    adoptionBannerSummary.safeCount > 0 &&
     layout.publicWritable &&
     !overallAdoption?.dismissed,
   );
@@ -914,7 +934,7 @@ export function RegionEditorBody({
   return (
     <>
       {/* Restrained single-region grouped recommendation update banner (shown only when safe updates exist and version is not dismissed) */}
-      {canShowAdoptionBanner && adoptionPlan && (
+      {canShowAdoptionBanner && adoptionBannerSummary && (
         <div
           className="uil-adopt-banner"
           data-testid="uil-region-adopt-banner"
@@ -924,17 +944,17 @@ export function RegionEditorBody({
             <Icon name="spark" size={13} stroke={1.9} className="shrink-0 text-accent-ink" />
             <div className="uil-adopt-banner-text">
               <span className="uil-adopt-banner-title">
-                {t("settings-ui-layout.adopt_banner_title", { count: adoptionPlan.changes.length })}
+                {t("settings-ui-layout.adopt_banner_title", { count: adoptionBannerSummary.totalCount })}
               </span>
               <span className="uil-adopt-banner-meta">
-                {adoptionPlan.safeCount > 0 && (
-                  <span>{t("settings-ui-layout.adopt_banner_safe", { count: adoptionPlan.safeCount })}</span>
+                {adoptionBannerSummary.safeCount > 0 && (
+                  <span>{t("settings-ui-layout.adopt_banner_safe", { count: adoptionBannerSummary.safeCount })}</span>
                 )}
-                {adoptionPlan.safeCount > 0 && adoptionPlan.overrideCount > 0 && (
+                {adoptionBannerSummary.safeCount > 0 && adoptionBannerSummary.overrideCount > 0 && (
                   <span aria-hidden="true">·</span>
                 )}
-                {adoptionPlan.overrideCount > 0 && (
-                  <span>{t("settings-ui-layout.adopt_banner_custom_kept", { count: adoptionPlan.overrideCount })}</span>
+                {adoptionBannerSummary.overrideCount > 0 && (
+                  <span>{t("settings-ui-layout.adopt_banner_custom_kept", { count: adoptionBannerSummary.overrideCount })}</span>
                 )}
               </span>
             </div>

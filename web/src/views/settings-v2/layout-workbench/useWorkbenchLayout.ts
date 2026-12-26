@@ -9,6 +9,7 @@ import {
   usePrivateUIPlacements,
   usePrivateUIPlacementsReadOnly,
   usePublicUIPlacements,
+  usePublicUIPlacementsCapabilities,
   usePublicUIPlacementsReadOnly,
   type PublicPlacements,
 } from "../../../lib/ui-placements-client";
@@ -29,6 +30,8 @@ export function useWorkbenchLayout(
   pendingPreview: PendingPublicPreview | null = null,
 ) {
   const snapshot = usePublicUIPlacements();
+  const capabilities = usePublicUIPlacementsCapabilities();
+  const timelineTakenOver = capabilities.timelineV2 && Boolean(snapshot?.layout.timeline?.adopted);
   const displaySnapshot =
     pendingPreview &&
     pendingPreview.baseSnapshot === snapshot &&
@@ -119,7 +122,7 @@ export function useWorkbenchLayout(
     (feedFilter === "hidden" && privateHiddenCount > 0);
 
   return {
-    snapshot, displaySnapshot, privateSnapshot, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
+    snapshot, displaySnapshot, privateSnapshot, capabilities, timelineTakenOver, sidebarPrefs, overviewPrefs, shownManagerId, assistantName,
     formFactor, effectiveScope, explicitPatchScope, readOnlyReason, privateReadOnlyReason,
     publicWritable, privateWritable, sidebarNavModified, overviewModified,
     resolvedRegions, visibleRegions, regionsById, activeResolved, activeRegion, privateResolved, previewPinnedSavedPrompts,

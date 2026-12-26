@@ -7,6 +7,7 @@ import { t } from "../../i18n";
 import { api, ApiError, errorText } from "../../lib/api";
 import { chooseManager, MANAGER_HEADER, useShownManager } from "../../lib/manager-choice";
 import { multiManager, statusLine, useRoster, type Manager } from "../../lib/managers";
+import { usePublicUIPlacements, usePublicUIPlacementsCapabilities } from "../../lib/ui-placements-client";
 import { AssistantAvatar } from "../../ui/AssistantAvatar";
 import { Button, Dialog, Loading, Pill, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -166,7 +167,18 @@ function SettingsCopyDialog({
   defaultManagerId?: string;
   onClose: () => void;
 }) {
-  const [selectedKeys, setSelectedKeys] = useState<PortableCopyKey[]>(() => [...PORTABLE_COPY_KEYS]);
+  const publicPlacements = usePublicUIPlacements();
+  const placementCapabilities = usePublicUIPlacementsCapabilities();
+  const timelineTakenOver = placementCapabilities.timelineV2 && Boolean(publicPlacements?.layout.timeline?.adopted);
+  const availableKeys = useMemo<readonly PortableCopyKey[]>(
+    () => (timelineTakenOver ? PORTABLE_COPY_KEYS.filter((k) => k !== "main_background_folded") : PORTABLE_COPY_KEYS),
+    [timelineTakenOver],
+  );
+  const [selectedKeys, setSelectedKeys] = useState<PortableCopyKey[]>(() =>
+    placementCapabilities.timelineV2
+      ? PORTABLE_COPY_KEYS.filter((k) => k !== "main_background_folded")
+      : [...PORTABLE_COPY_KEYS],
+  );
   const [selectedTargets, setSelectedTargets] = useState<string[]>([]);
   const [preview, setPreview] = useState<SettingsCopyResult | null>(null);
   const [sourceValues, setSourceValues] = useState<Partial<Record<PortableCopyKey, boolean>>>({});
@@ -277,7 +289,7 @@ function SettingsCopyDialog({
   const toggleKey = (key: PortableCopyKey) => {
     const next = selectedKeys.includes(key)
       ? selectedKeys.filter((k) => k !== key)
-      : PORTABLE_COPY_KEYS.filter((k) => k === key || selectedKeys.includes(k));
+      : availableKeys.filter((k) => k === key || selectedKeys.includes(k));
     setSelectedKeys(next);
     setReceipts(null);
     setApplyError("");
@@ -408,7 +420,7 @@ function SettingsCopyDialog({
             {previewLoading && <span className="text-submeta text-ink-3">{t("settings-v2.copy_previewing")}</span>}
           </div>
           <div className="sv2-copy-list" data-settings-copy-keys="">
-            {PORTABLE_COPY_KEYS.map((key) => {
+            {availableKeys.map((key) => {
               const checked = selectedKeys.includes(key);
               const val = sourceValues[key];
               const diffCount = checked ? (diffCountByKey.get(key) ?? 0) : 0;

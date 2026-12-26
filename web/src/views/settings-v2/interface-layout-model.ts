@@ -1343,7 +1343,14 @@ export function applyOptimisticPlacementEdits(
   };
 
   for (const op of operations) {
-    if (op.op === "undo_grouped_adoption" || op.op === "adopt_timeline_baseline") continue;
+    if (
+      op.op === "undo_grouped_adoption" ||
+      op.op === "adopt_timeline_baseline" ||
+      op.op === "apply_plan" ||
+      op.op === "take_over_timeline"
+    ) {
+      continue;
+    }
     if (op.op === "set_timeline_position") {
       if (timeline) {
         const opScope = op.scope ?? scope;
