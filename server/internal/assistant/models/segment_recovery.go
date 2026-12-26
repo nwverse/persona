@@ -232,6 +232,7 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 	missing = missing && r.Fit == MainChatGone && r.Transient // else it is back, but can't run it: a substitute takes over
 	d, _ := c.host.Device(ctx, machine)
 	args := i18n.Args{"launcher": name, "machine": textfmt.FirstNonEmpty(d.Name, machine)}
+	t.byDefault = t.byDefault || removed && c.ownedByTask(ctx, t.machine, t.sid)
 	var held string // the default, when only the private profile keeps the conversation from it
 	if removed && (t.byDefault || len(substitutes) == 0) {
 		next, left, err := c.removedInstead(ctx, t, args)

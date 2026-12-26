@@ -23,6 +23,15 @@ type segmentHost struct {
 	resetHost
 	conv *db.LogicalConversation
 	ran  string // the launcher the conversation last ran on
+	task bool   // a task's own conversation
+}
+
+func (h segmentHost) TaskViews(ctx context.Context) []assistantwire.TaskView {
+	tasks := h.resetHost.TaskViews(ctx)
+	if h.task {
+		tasks = append(tasks, assistantwire.TaskView{ID: "report", RunMachineID: "server", RunSessionID: "chat"})
+	}
+	return tasks
 }
 
 func (h segmentHost) LogicalIndex() ([]db.LogicalConversation, map[[2]string]*db.LogicalConversation, error) {

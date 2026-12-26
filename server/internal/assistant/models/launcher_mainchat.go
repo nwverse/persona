@@ -424,12 +424,9 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	}
 	d, _ := c.host.Device(ctx, machine)
 	where := textfmt.FirstNonEmpty(d.Name, machine)
-	if len(fallbacks) == 0 {
-		if r.refusal != nil {
-			return "", r.refusal
-		}
-		if from, known := c.host.Session(ctx, machine, sid); removed && known && from.Launcher == name && !(c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid)) {
-			next, left, err := c.removedInstead(ctx, c.sideTurn(ctx, machine, purpose, from, params), i18n.Args{"launcher": name, "machine": where})
+	if from, known := c.host.Session(ctx, machine, sid); removed && r.refusal == nil && known && from.Launcher == name && !(c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid)) {
+		if t := c.sideTurn(ctx, machine, purpose, from, params); t.byDefault || len(fallbacks) == 0 {
+			next, left, err := c.removedInstead(ctx, t, i18n.Args{"launcher": name, "machine": where})
 			if err != nil {
 				return "", err
 			}
@@ -438,9 +435,14 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 				maps.Copy(params, next)
 				return "", nil
 			}
-			if left != "" {
+			if left != "" && len(fallbacks) == 0 {
 				return "", i18n.Err("assistant-start.launcher_substitute_leaves_profile", i18n.Args{"launcher": name, "machine": where, "to": left})
 			}
+		}
+	}
+	if len(fallbacks) == 0 {
+		if r.refusal != nil {
+			return "", r.refusal
 		}
 		return "", i18n.Err("assistant-start.launcher_no_substitute", i18n.Args{"launcher": name, "machine": where})
 	}

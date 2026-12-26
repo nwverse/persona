@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -72,11 +73,7 @@ func (c *Component) recordRemoved(ctx context.Context, before []StoredLauncher, 
 	list = slices.DeleteFunc(list, func(r removedLauncher) bool { return slices.Contains(names, r.Name) })
 	d := c.execDeclStored(WithManagedSnapshot(ctx, before))
 	for _, name := range names {
-		r := removedLauncher{Name: name, At: time.Now().UTC(), Profile: d.launcherProfile(name)}
-		if slices.ContainsFunc(before, func(l StoredLauncher) bool { return l.Name == name && l.Local }) {
-			r.Profile = "" // it signed in as the computer's own does
-		}
-		list = append(list, r)
+		list = append(list, removedLauncher{Name: name, At: time.Now().UTC(), Profile: d.launcherProfile(name)})
 	}
 	return list[max(0, len(list)-maxRemovedLaunchers):], nil
 }
@@ -191,11 +188,20 @@ func (c *Component) removedInstead(ctx context.Context, t segmentTurn, args i18n
 	return next, "", err
 }
 
+// ownedByTask reports whether conversation sid on machine is a task's. It follows the default, also where a follow-up that
+// keeps the task's own model says that it does not.
+func (c *Component) ownedByTask(ctx context.Context, machine, sid string) bool {
+	return slices.ContainsFunc(c.host.TaskViews(ctx), func(t assistantwire.TaskView) bool { return t.RunSessionID == sid && t.RunMachineID == machine })
+}
+
 // sideTurn is a message with params to conversation from on machine, which never switched, as a segmentTurn. The model and
-// effort in params that are the session's own were not asked for.
+// effort in params that are the session's own count as not asked for.
 func (c *Component) sideTurn(ctx context.Context, machine, purpose string, from proto.Session, params map[string]any) segmentTurn {
 	t := segmentTurn{machine: machine, sid: from.SessionID, exec: machine, purpose: purpose, cur: ModelPick{Launcher: from.Launcher}, message: maps.Clone(params),
-		checkEngine: func(name string) (string, error) { return AssistantKind(c.LauncherAgent(ctx, machine, name)), nil }}
+		byDefault: c.ownedByTask(ctx, machine, from.SessionID),
+		checkEngine: func(name string) (string, error) {
+			return AssistantKind(c.LauncherAgent(WithUnhidden(ctx, name), machine, name)), nil
+		}}
 	if from.SourceKind != proto.SourceRuntime {
 		t.engine = AssistantKind(proto.SessionEngineAgent(from))
 	}

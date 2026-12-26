@@ -79,11 +79,11 @@ func (c *Component) privateProfilePickRefusal(ctx context.Context, machine, sid 
 }
 
 // unswitchedRow is conversation sid's session row on machine while it never switched segments (its picks live in the
-// pick book) and runs on a managed connection, the only kind with a private profile to leave.
+// pick book) and runs on a launcher with a private profile to leave (keepsProfile).
 func (c *Component) unswitchedRow(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	row, known := c.host.Session(ctx, machine, sid)
 	if !known || !c.keepsProfile(ctx, row.Launcher) {
-		return proto.Session{}, false // only a managed connection keeps a private profile
+		return proto.Session{}, false
 	}
 	switched, err := c.host.LogicalPickConversation(ctx, machine, sid)
 	return row, err == nil && switched == nil

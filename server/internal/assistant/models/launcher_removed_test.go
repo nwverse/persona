@@ -27,7 +27,8 @@ func removedFixture(t *testing.T) (*Component, *serviceHost, *platformtest.MemSt
 	putLaunchers(t, c,
 		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-key", Agent: "claude", BaseURL: "https://key.example", APIKey: "example-key"}},
 		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw-login", Agent: "claude", BaseURL: "https://login.example"}},
-		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cx", Agent: "codex", BaseURL: "https://codex.example", APIKey: "example-key"}})
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "cx", Agent: "codex", BaseURL: "https://codex.example", APIKey: "example-key"}},
+		StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "local", Agent: "claude", Local: true}})
 	return c, f, st
 }
 
@@ -53,7 +54,7 @@ func isRemoved(t *testing.T, c *Component, name string) bool {
 // Deleting a launcher records it, with what could resume the private profile its conversations live in.
 func TestDeletedLauncherIsRecorded(t *testing.T) {
 	c, _, _ := removedFixture(t)
-	for name, profile := range map[string]string{"gw-key": "key", "gw-login": "login", "cx": ""} {
+	for name, profile := range map[string]string{"gw-key": "key", "gw-login": "login", "cx": "", "local": ""} {
 		if isRemoved(t, c, name) {
 			t.Fatalf("%s counts as deleted before it is", name)
 		}
@@ -230,6 +231,7 @@ func TestDeletedChannelRecordsItsLaunchers(t *testing.T) {
 type afterRemoval struct {
 	profile     string // own's
 	follows     bool
+	task        bool   // a task's, and the message a follow-up that keeps the task's own model: it does not say that it follows
 	model       string // the segment's
 	def, backup string
 	defModel    string
@@ -262,7 +264,7 @@ func (tc afterRemoval) component(t *testing.T) *Component {
 		}
 	}
 	c := newServiceOn(t, f, st)
-	c.host = segmentHost{resetHost: resetHost{profileHost{f}}}
+	c.host = segmentHost{resetHost: resetHost{profileHost{f}}, task: tc.task}
 	if tc.limited {
 		for i, reply := range []string{"reply-1", "reply-2"} { // one alone does not count
 			c.PurposeHealthState().RecordObservedFailure(PurposeHealthKey{Purpose: "assistant", Provider: "launcher." + tc.def, Model: tc.defModel},
@@ -301,9 +303,9 @@ func (tc afterRemoval) next(t *testing.T, c *Component, launcher, model, effort 
 func (tc afterRemoval) want() string {
 	listed := func(n string) bool { return n != "away" && !(tc.silent && (n == "shell" || n == "cx")) }
 	goesOn := func(n string) bool {
-		return n != "" && n != "cx" && listed(n) && (tc.profile == "" || tc.profile != "login" && tc.follows || tc.profile == "key" && n == "gw-key")
+		return n != "" && n != "cx" && listed(n) && (tc.profile == "" || tc.profile != "login" && (tc.follows || tc.task) || tc.profile == "key" && n == "gw-key")
 	}
-	if tc.follows {
+	if tc.follows || tc.task {
 		now := tc.def // what the default runs on now
 		if tc.backup != "" && listed(tc.backup) && (tc.limited || !listed(tc.def)) {
 			now = tc.backup
@@ -329,6 +331,7 @@ func TestAfterRemovalBothWaysAgree(t *testing.T) {
 		tc := afterRemoval{
 			profile:     rapid.SampledFrom([]string{"", "key", "login", "unknown"}).Draw(rt, "profile"),
 			follows:     rapid.Bool().Draw(rt, "follows"),
+			task:        rapid.Bool().Draw(rt, "task"),
 			model:       rapid.SampledFrom([]string{"", "m"}).Draw(rt, "model"),
 			defModel:    rapid.SampledFrom([]string{"", "m-default"}).Draw(rt, "default model"),
 			def:         rapid.SampledFrom([]string{"claude", "shell", "cx", "gw-key", "gw-login", "away"}).Draw(rt, "default"),
@@ -341,17 +344,17 @@ func TestAfterRemovalBothWaysAgree(t *testing.T) {
 		}
 		c := tc.component(t)
 		later, with := tc.next(t, c, "own", tc.model, "high")
-		moved := c.ResetLogicalPick(withRemovedLauncherPrune(t.Context()), "assistant", tc.follows, "server", "server", "own", "claude", "claude", "own", afterRemovalEngine).Launcher
+		moved := c.ResetLogicalPick(withRemovedLauncherPrune(t.Context()), "assistant", tc.follows || tc.task, "server", "server", "own", "claude", "claude", "own", afterRemovalEngine).Launcher
 		model, effort := tc.model, "high"
-		if moved != "own" || tc.follows {
+		if moved != "own" || tc.follows || tc.task {
 			model, effort = "", "" // the move clears them
 		}
 		atOnce, withAtOnce := tc.next(t, c, moved, model, effort)
 		if later != tc.want() {
 			rt.Fatalf("%+v: on %q, want %q", tc, later, tc.want())
 		}
-		if tc.limited && strings.HasPrefix(tc.def, "gw-") && moved == tc.def && atOnce == tc.def && later == tc.backup {
-			return // once moved into a gateway's private profile, it does not leave that for the backup
+		if tc.limited && (strings.HasPrefix(tc.def, "gw-") || !tc.follows) && moved == tc.def && atOnce == tc.def && later == tc.backup {
+			return // once moved, it does not leave a gateway's private profile for the backup, nor does a follow-up go there
 		}
 		if atOnce != later {
 			rt.Fatalf("%+v: moved to %s, then on %q; asked later, on %q", tc, moved, atOnce, later)
@@ -391,7 +394,18 @@ func TestRemovedLauncherIsNotWaitedFor(t *testing.T) {
 	}
 }
 
-type sideHost struct{ resetHost }
+type sideHost struct {
+	resetHost
+	task bool
+}
+
+func (h sideHost) TaskViews(ctx context.Context) []assistantwire.TaskView {
+	tasks := h.resetHost.TaskViews(ctx)
+	if h.task {
+		tasks = append(tasks, assistantwire.TaskView{ID: "report", RunMachineID: "server", RunSessionID: "side"})
+	}
+	return tasks
+}
 
 func (sideHost) LogicalPickConversation(context.Context, string, string) (*db.LogicalConversation, error) {
 	return nil, nil
@@ -405,7 +419,7 @@ func (tc afterRemoval) sideFixture(t *testing.T) *Component {
 	c := tc.component(t)
 	f := c.host.(segmentHost).serviceHost
 	f.setSessions("server", proto.Session{SessionID: "side", Assistant: true, Agent: "claude", Launcher: "own", Model: "m-old", Effort: "max"})
-	c.host = sideHost{resetHost{profileHost{f}}}
+	c.host = sideHost{resetHost{profileHost{f}}, tc.task}
 	return c
 }
 
@@ -451,6 +465,25 @@ func TestDeletedDefaultGivesWayToItsSubstitute(t *testing.T) {
 		err := tc.sideFixture(t).FinishAndCheckSendModel(t.Context(), "server", "side", "assistant", p, picked, false)
 		if want != "" && (err != nil || p["launcher"] != want) || want == "" && err == nil {
 			t.Errorf("picked %v: on %v (%v), want %q", picked, p["launcher"], err, want)
+		}
+	}
+}
+
+// A follow-up that keeps its task's model comes on the launcher the conversation ran. It goes where the task's other
+// messages go all the same: to the default, before any substitute, also to one that is hidden from the pickers.
+func TestTaskFollowupAfterRemoval(t *testing.T) {
+	for _, substitutes := range [][]string{nil, {"gw-key"}} {
+		for task, want := range map[bool]string{true: "shell", false: strings.Join(substitutes, "")} {
+			tc := afterRemoval{profile: "key", def: "shell", substitutes: substitutes, task: task}
+			c := tc.sideFixture(t)
+			if err := c.PutSetting(t.Context(), LaunchersHiddenKey, []string{"shell"}); err != nil {
+				t.Fatal(err)
+			}
+			p := map[string]any{"text": "continue", "launcher": "own", "model": "m-old", "effort": "max"}
+			err := c.FinishAndCheckSendModel(t.Context(), "server", "side", "assistant", p, true, false)
+			if want != "" && (err != nil || p["launcher"] != want) || want == "" && err == nil {
+				t.Errorf("task %v, substitutes %v: on %v (%v), want %q", task, substitutes, p["launcher"], err, want)
+			}
 		}
 	}
 }
