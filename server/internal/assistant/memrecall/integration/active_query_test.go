@@ -32,6 +32,18 @@ type activeQueryTestStore struct {
 	}
 }
 
+func (s *activeQueryTestStore) AppendAssistantEntry(_ context.Context, e proto.AssistantEntry) (proto.AssistantEntry, error) {
+	return e, nil
+}
+
+func (s *activeQueryTestStore) ListAssistantEntries(context.Context, proto.AssistantEntriesParams, bool) (proto.AssistantEntriesResult, error) {
+	return proto.AssistantEntriesResult{}, nil
+}
+
+func (s *activeQueryTestStore) AssistantEntry(context.Context, string) (proto.AssistantEntry, error) {
+	return proto.AssistantEntry{}, nil
+}
+
 func (s *activeQueryTestStore) InsertAssistantMemoryDelivery(_ context.Context, extensionID string, entryIDs []string, row proto.AssistantMemoryDelivery) error {
 	s.mu.Lock()
 	s.deliveries = append(s.deliveries, struct {
@@ -86,7 +98,8 @@ func TestDecisionsQueryActiveMemoryRecallEndToEnd(t *testing.T) {
 	ctx := t.Context()
 	mem := &platformtest.MemStore{}
 	if err := mem.PutSetting(ctx, settings.ProfileKey, map[string]any{
-		"main": "qa-main",
+		"main":                 "qa-main",
+		"memory_applicability": true,
 	}); err != nil {
 		t.Fatal(err)
 	}

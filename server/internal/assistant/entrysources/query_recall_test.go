@@ -75,7 +75,7 @@ func TestDecisionsQueryOptionalQueryRoutingAndBounds(t *testing.T) {
 			if len(qh.queryCalls) != 0 {
 				t.Fatalf("%s unexpectedly invoked active query recall", args)
 			}
-			if !strings.Contains(raw, `"legacy-1"`) {
+			if !strings.Contains(raw, `"memory-extension:legacy-1"`) {
 				t.Fatalf("%s did not return legacy memory: %s", args, raw)
 			}
 		}
