@@ -976,7 +976,8 @@ anthropics/claude-code#97074). Anthropic documents no such weighting, so this is
 - **Taking a waiting message back** (`tuisubmit/input_withdraw.go`): the bridge types one message at a time, so later ones wait in
   it. It prints `{"type":"persona_input_waiting","waiting":[ids],"withdrawn":id}` as that changes, and the row lists the owner's
   as `capabilities.queue_withdraw` with `queue_edit: false`. A withdrawal names one `client_msg_id`; it and the start of typing
-  share one lock, and a withdrawn message is settled as cancelled before the answer, so no later process replays it. From the
+  share one lock, and its accepted file is deleted and it is settled as cancelled before the answer, so no later process
+  replays it; a file that cannot be deleted refuses the withdrawal. From the
   first keystroke on the answer is `queue_taken`: Claude Code's own queue names no message, and Persona does not pull the whole
   queue back and paste it again. The message that started the turn, a replay an earlier process left and a message to a bridge
   older than this are never offered.

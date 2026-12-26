@@ -1144,9 +1144,9 @@ describe("QueuePanel interactive withdrawal", () => {
     const { removed, notify, restore } = draw([typed, waits], ["waits"]);
     click(within(1, `[data-queue-${action}]`));
     await settle();
-    expect(calls()).toEqual([["/sessions/m/s/queue", { withdraw: "waits" }]]);
+    expect(calls()).toEqual([["/sessions/m/s/queue/withdraw", { client_msg_id: "waits" }]]);
     expect([removed, notify, restore].map((f) => f.mock.calls.length)).toEqual([0, 0, 0]);
-    answer({ queue: ["Same"], images: [[{ mime: "image/png", data: "AA==" }]] });
+    answer({ client_msg_id: "waits", queue: ["Same"], images: [[{ mime: "image/png", data: "AA==" }]] });
     await settle();
     expect(removed).toHaveBeenCalledExactlyOnceWith(["waits"]);
     expect(notify).toHaveBeenCalledExactlyOnceWith(t(action === "delete" ? "chat-queuepanel.deleted" : "chat-queuepanel.pulled_back"), "ok");
@@ -1165,12 +1165,23 @@ describe("QueuePanel interactive withdrawal", () => {
     expect(restore).not.toHaveBeenCalled();
   });
 
+  it.each(["delete", "edit"])("%s claims nothing when the answer names no such message", async (action) => {
+    vi.mocked(api).mockResolvedValueOnce({ queue: ["B", "C"] });
+    const { removed, notify, restore } = draw([waits], ["waits"]);
+    click(within(0, `[data-queue-${action}]`));
+    await settle();
+    expect(notify.mock.calls.map(([, tone]) => tone)).toEqual(["error"]);
+    expect(texts()).toEqual(["Same"]);
+    expect(removed).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+  });
+
   it("asks for a message whose send has not answered, and never settles it locally", async () => {
     vi.mocked(api).mockRejectedValueOnce(new ApiError(409, "Claude has it", { code: "queue_taken" }));
     const { removed, notify } = draw([{ ...waits, queued: false, posting: true }], []);
     click(within(0, "[data-queue-delete]"));
     await settle();
-    expect(calls()).toEqual([["/sessions/m/s/queue", { withdraw: "waits" }]]);
+    expect(calls()).toEqual([["/sessions/m/s/queue/withdraw", { client_msg_id: "waits" }]]);
     expect(notify).toHaveBeenCalledExactlyOnceWith("Claude has it", "error");
     expect(removed).not.toHaveBeenCalled();
   });

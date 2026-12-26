@@ -20,7 +20,7 @@ type WithdrawNode struct {
 	Read  func(printed io.Reader) // what the bridge printed
 	Write func(id, text string, midTurn bool, images ...proto.Image) error
 	Row   func() proto.Session
-	Call  func(params map[string]any) (edit proto.QueueEdit, code string, err error)
+	Call  func(method string, params map[string]any) (edit proto.QueueEdit, code string, err error)
 }
 
 // WithdrawBridge is the node's stdin: the bridge's control and waiting list, whose messages wait until Type. An Old one
@@ -118,7 +118,7 @@ func CheckWithdraw(t *testing.T, open func(t *testing.T, b *WithdrawBridge) With
 		}
 		withdraw := func(id, code string) proto.QueueEdit {
 			t.Helper()
-			edit, got, err := b.node.Call(map[string]any{"withdraw": id})
+			edit, got, err := b.node.Call(proto.MethodSessionQueueWithdraw, map[string]any{"client_msg_id": id})
 			if got != code || (code == "") != (err == nil) || err != nil && len(edit.Queue) != 0 {
 				t.Fatalf("withdraw %s = %+v, %v; want %q", id, edit, err, code)
 			}
@@ -132,7 +132,7 @@ func CheckWithdraw(t *testing.T, open func(t *testing.T, b *WithdrawBridge) With
 		b.Type(t.Context(), "first")
 		waiting("second", "photo", "last")
 		withdraw("first", "queue_taken")
-		if edit := withdraw("photo", ""); !slices.Equal(edit.Queue, []string{words}) || len(edit.Images) != 1 || !slices.Equal(edit.Images[0], []proto.Image{photo}) {
+		if edit := withdraw("photo", ""); edit.ClientMsgID != "photo" || !slices.Equal(edit.Queue, []string{words}) || len(edit.Images) != 1 || !slices.Equal(edit.Images[0], []proto.Image{photo}) {
 			t.Fatalf("withdrawn %+v", edit)
 		}
 		waiting("second", "last")
@@ -151,10 +151,10 @@ func CheckWithdraw(t *testing.T, open func(t *testing.T, b *WithdrawBridge) With
 	t.Run("an older bridge or client", func(t *testing.T) {
 		b, waiting, _ := start(t, true, true, "first")
 		waiting()
-		if edit, _, err := b.node.Call(map[string]any{"withdraw": "first"}); err == nil {
+		if edit, _, err := b.node.Call(proto.MethodSessionQueueWithdraw, map[string]any{"client_msg_id": "first"}); err == nil {
 			t.Fatalf("an old bridge withdrew %+v", edit)
 		}
-		if _, code, _ := b.node.Call(map[string]any{"keep": []int{}}); code != "nothing_queued" {
+		if _, code, _ := b.node.Call("session.queue.edit", map[string]any{"keep": []int{}}); code != "nothing_queued" {
 			t.Fatalf("a positional edit = %q", code)
 		}
 	})

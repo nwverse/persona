@@ -1,6 +1,7 @@
 package tuisubmit
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"slices"
@@ -110,17 +111,35 @@ func (w *Waiting) giveUp(lines [][]byte) [][]byte {
 	return slices.DeleteFunc(lines, func(line []byte) bool { return !w.take(line) })
 }
 
-// withdrawInput cancels an input no one typed. The entry stays until the hub has the outcome, so an accepted file that
-// outlived a crash here is no replay.
+// removeAccepted deletes the file a later process would replay in from. An error means that it may still be there.
+func removeAccepted(path string, in tuiPendingInput) error {
+	name := acceptedFile(path, in.ID)
+	raw, err := os.ReadFile(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	var held tuiPendingInput
+	if err == nil {
+		err = json.Unmarshal(raw, &held)
+	}
+	if err != nil || held.Token != in.Token { // another attempt's file is not this one's to delete
+		return err
+	}
+	if err := os.Remove(name); err != nil {
+		return err
+	}
+	return secretkey.SyncDir(acceptedDir(path))
+}
+
+// withdrawInput cancels an input no one typed. Its accepted file goes first: while that may be left to replay, nothing
+// is withdrawn.
 func withdrawInput(j *InputJournal, path string, in tuiPendingInput) ([]devicewire.ModelInputReport, error) {
+	line := in.Line
+	if err := removeAccepted(path, in); err != nil {
+		return nil, errors.Join(err, AcceptInput(path, line)) // it still waits, so it stays accepted
+	}
 	if j == nil {
-		if held, ok := readAccepted(path, in.ID); !ok || held.Token != in.Token {
-			return nil, nil
-		}
-		if err := os.Remove(acceptedFile(path, in.ID)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		return nil, secretkey.SyncDir(acceptedDir(path))
+		return nil, nil
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -132,8 +151,7 @@ func withdrawInput(j *InputJournal, path string, in tuiPendingInput) ([]devicewi
 		next[i] = in.after(next[i])
 	}
 	if err := j.save(next); err != nil {
-		return nil, err
+		return nil, errors.Join(err, AcceptInput(path, line))
 	}
-	in.releaseAccepted(j.path)
 	return inputReports([]tuiPendingInput{in}), nil
 }

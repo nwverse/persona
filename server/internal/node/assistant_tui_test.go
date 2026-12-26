@@ -279,19 +279,20 @@ func TestInteractiveQueueWithdrawsOneMessageByID(t *testing.T) {
 				n.echoes.recs = map[string][]*echoRecord{p.id: append(n.echoes.recs[p.id], &echoRecord{ClientMsgID: id})}
 				return p.writeInput(assistantInput{text: text, recoverID: id, midTurn: midTurn, images: images, content: []map[string]any{{"type": "text", "text": text}}})
 			},
-			Call: func(params map[string]any) (proto.QueueEdit, string, error) {
+			Call: func(method string, params map[string]any) (proto.QueueEdit, string, error) {
 				params["session_id"] = p.id
 				raw, _ := json.Marshal(params)
-				out, err := n.handleMethod(t.Context(), "session.queue.edit", raw)
+				out, err := n.handleMethod(t.Context(), method, raw)
 				edit, _ := out.(proto.QueueEdit)
 				return edit, refusalCode(err), err
 			},
 		}
 	})
-	n, _, _ := queueTestProc(t, "print mode")
+	n, p, _ := queueTestProc(t, "B", "C") // print mode
 	c := n.assistantSessions()[0].Capabilities
-	if _, err := n.assistantWithdraw(t.Context(), queueTestID, "print mode"); refusalCode(err) != "queue_changed" || c.QueueWithdraw != nil {
-		t.Fatalf("print mode = %v, %+v", err, c)
+	_, err := request(t, n, proto.MethodSessionQueueWithdraw, map[string]any{"session_id": queueTestID, "client_msg_id": "a"})
+	if refusalCode(err) != "queue_changed" || c.QueueWithdraw != nil || !slices.Equal(queuedNow(p), []string{"B", "C"}) {
+		t.Fatalf("print mode = %v, %+v, left %q", err, c, queuedNow(p))
 	}
 }
 

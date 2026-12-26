@@ -4545,14 +4545,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			Keep []int `json:"keep"`
 		}
 		_ = json.Unmarshal(params, &a)
-		if msg := tuisubmit.Withdrawal(params); msg != "" {
-			return n.assistantWithdraw(ctx, p.SessionID, msg)
-		}
 		if n.isAssistantSession(p.SessionID) { // a Persona conversation's queue is claude's, over stream-json (#4342)
 			return n.assistantEditQueue(ctx, p.SessionID, a.Keep)
 		}
 		queue, err := n.editQueue(ctx, p.SessionID, a.Keep)
 		return map[string]any{"queue": queue}, err
+	case proto.MethodSessionQueueWithdraw:
+		return n.assistantWithdraw(ctx, p.SessionID, tuisubmit.Withdrawal(params))
 	case "session.queue.send_now": // #6088
 		send := n.sendQueuedNow
 		if n.isAssistantSession(p.SessionID) {

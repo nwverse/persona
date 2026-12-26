@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -185,5 +186,40 @@ func TestWithdrawRacesTyping(t *testing.T) {
 	}
 	if !slices.IsSortedFunc(f.typed, func(a, b string) int { return slices.Index(ids, a) - slices.Index(ids, b) }) {
 		t.Fatalf("typed out of order: %q", f.typed)
+	}
+}
+
+// When the accepted file may still be there, nothing was withdrawn: a restart after it was reachable again would type it.
+func TestWithdrawalRefusedWhenItsFileStays(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root ignores the directory's mode")
+	}
+	for _, tracked := range []bool{true, false} {
+		for _, mode := range []os.FileMode{0o500, 0} {
+			t.Run(fmt.Sprintf("tracked=%v mode=%o", tracked, mode), func(t *testing.T) {
+				f := newWithdrawFixture(t, tracked, "a", "b", "c")
+				path := f.inputFixture.journal
+				if err := os.Chmod(acceptedDir(path), mode); err != nil {
+					t.Fatal(err)
+				}
+				_, ok, err := f.waiting.Withdraw("token-b")
+				if e := os.Chmod(acceptedDir(path), 0o700); e != nil {
+					t.Fatal(e)
+				}
+				if ok || err == nil || !slices.Equal(f.last, []string{"token-a", "token-b", "token-c"}) {
+					t.Fatalf("withdrawn %v, %v, waiting %q", ok, err, f.last)
+				}
+				f.withdraw("b", true) // it can be asked for again
+				if tracked {          // and the hub's receipt drops the record without bringing it back
+					if _, err := FlushInputReports(t.Context(), path, func(context.Context, devicewire.ModelInputReport) error { return nil }); err != nil {
+						t.Fatal(err)
+					}
+				}
+				f.withdraw("c", true)
+				if got := f.replayed(); !slices.Equal(got, []string{"a"}) {
+					t.Fatalf("replayed %q", got)
+				}
+			})
+		}
 	}
 }

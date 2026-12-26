@@ -39,6 +39,8 @@ import "./QueuePanel.css";
 export interface QueueEditResult {
   queue?: string[];
   images?: QueuedImage[][];
+  /** The message a withdrawal by id took back. */
+  client_msg_id?: string;
 }
 
 interface LocalEntry extends QueueEntry {
@@ -372,7 +374,8 @@ function QueuePanelBody({
       try {
         // behind its own send, so the node has the message
         result = await inSendOrder(outboxKey(target.machine_id, target.session_id), () =>
-          api<QueueEditResult>(`${sessionPath(target.machine_id, target.session_id)}/queue`, { method: "POST", json: { withdraw: row.id } }));
+          api<QueueEditResult>(`${sessionPath(target.machine_id, target.session_id)}/queue/withdraw`, { method: "POST", json: { client_msg_id: row.id } }));
+        if (result?.client_msg_id !== row.id) throw new Error(t("chat-queuepanel.changed"));
       } catch (error) {
         if (!(error instanceof ApiError) || error.code !== "queue_taken") throw error;
         ctx.notifyIfSameSession(errorText(error), "error");

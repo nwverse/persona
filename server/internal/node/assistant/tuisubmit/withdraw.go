@@ -16,13 +16,13 @@ const (
 	WithdrawRequest = "persona_withdraw_input"
 )
 
-// Withdrawal is the client_msg_id a session.queue.edit call names instead of the indexes to keep.
+// Withdrawal is the client_msg_id a session.queue.withdraw call names.
 func Withdrawal(params json.RawMessage) string {
 	var p struct {
-		Withdraw string `json:"withdraw"`
+		ID string `json:"client_msg_id"`
 	}
 	_ = json.Unmarshal(params, &p)
-	return p.Withdraw
+	return p.ID
 }
 
 // OwnerInput is an owner's message the node wrote to a bridge. MidTurn: while a turn ran, which ends without it.
@@ -75,7 +75,7 @@ func TakeBack(ctx context.Context, written []OwnerInput, id string, control func
 	if !answer.Withdrawn {
 		return proto.QueueEdit{}, refuse("queue_taken", "Claude Code has that message already")
 	}
-	out := proto.QueueEdit{Queue: []string{in.text}}
+	out := proto.QueueEdit{ClientMsgID: wireids.ClientMsgID(in.id), Queue: []string{in.text}}
 	if len(in.images) > 0 {
 		out.Images = [][]proto.Image{in.images}
 	}
