@@ -350,9 +350,15 @@ type LaunchResolveReq struct {
 func (c *Component) modelStartDefaults(ctx context.Context, skipModel bool) assistantwire.LaunchDefaultsInput {
 	b, err := c.ResolveModel(ctx, "agent.new")
 	if err != nil {
-		return assistantwire.LaunchDefaultsInput{}
+		b = assistantwire.ModelBinding{}
 	}
-	return launchDefaults(b, skipModel)
+	out := launchDefaults(b, skipModel)
+	if out.Capability == "" {
+		if tier, ok := dispatchcap.ParsePermissionTier(c.host.Settings(ctx).permissionTier); ok {
+			out.Capability = string(tier)
+		}
+	}
+	return out
 }
 
 func launchDefaults(b assistantwire.ModelBinding, skipModel bool) assistantwire.LaunchDefaultsInput {
@@ -488,13 +494,33 @@ func (c *Component) hydrateExecDeclTarget(
 			items := make([]assistantwire.LiveLauncherInput, 0, len(list))
 			delete(d.readonlyUnsupported, machine)
 			delete(d.enforcedReadonlyRuntimes, machine)
-			hasEnforcedAgy := !hostRuntime && !proto.IsEngineHost(effHost) && slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Agent == "agy" && l.EnforceReadonly })
-			if hasEnforcedAgy {
-				d.enforcedReadonlyRuntimes[machine] = execAdd(d.enforcedReadonlyRuntimes[machine], "agy")
+			// The same per-row source split as inbox_readonly_preflight.go: an engine host's own entries run under the
+			// engine contract (only their explicit unsupported claim counts); entries appended from other runtimes
+			// must claim enforcement in their own right.
+			engineOwned := func(l proto.Launcher) bool {
+				return hostRuntime && effHost != "" && compat.Source(l.Source) == effHost
+			}
+			rowEnforcesReadonly := func(l proto.Launcher) bool {
+				if engineOwned(l) {
+					return !l.ReadonlyUnsupported
+				}
+				return launcherEnforcesReadonly(l)
+			}
+			enforcedByRuntime := map[string]bool{}
+			for _, l := range list {
+				if !rowEnforcesReadonly(l) {
+					continue
+				}
+				rt := snapshotRuntime(l)
+				enforcedByRuntime[rt] = true
+				d.enforcedReadonlyRuntimes[machine] = execAdd(d.enforcedReadonlyRuntimes[machine], rt)
 			}
 			for _, l := range list {
+				if isExternalAdapterLauncher(l) {
+					continue // an external adapter is not a runtime
+				}
 				rt := snapshotRuntime(l)
-				if l.ReadonlyUnsupported || (hasEnforcedAgy && l.Agent == "agy" && !l.EnforceReadonly) {
+				if l.ReadonlyUnsupported || (enforcedByRuntime[rt] && !rowEnforcesReadonly(l)) {
 					d.readonlyUnsupported[machine] = execAdd(d.readonlyUnsupported[machine], l.Name)
 				}
 				ch, kind := snapshotChannel(l, rt)
@@ -810,6 +836,8 @@ func (c *Component) ResolveTaskPlacement(ctx context.Context, req LaunchResolveR
 	wire, pick, err := c.resolveLaunchCandidates(ctx, req)
 	if err == nil {
 		pick = c.CheckResolvedTaskQuota(ctx, wire, pick)
+	} else if req.Draft.ReadonlyElsewhere && IsReadonlyRefusal(err) {
+		return c.readonlyElsewhere(ctx, req, err)
 	}
 	return wire, pick, err
 }
@@ -1208,11 +1236,17 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 	if roleReadonly {
 		caller.Ceiling = "readonly"
 	}
-	caller.PromptReadonly = caller.PromptReadonly || hostRuntime
+	// A runtime engine host with a known live inventory adjudicates read-only per row (engine-owned entries and
+	// explicit enforcement claims), so the whole-host prompt-only allowance applies only when that inventory is
+	// unknown (an offline or compatibility answer).
+	if hostRuntime && !liveKnown {
+		caller.PromptReadonly = true
+	}
 	_, shellChannel := proto.ShellChannelLauncher(strings.TrimSpace(draftIn.Channel))
 	// FailClosedReadonly (G19) skips the Antigravity companion/managed prompt-only soft grant for the dispatch
 	// entries; the resolver then refuses a prompt-only readonly pair with readonly_unsupported and the machine's
-	// alternatives. The hostRuntime engine-bridge allowance above is kept because that bridge enforces readonly.
+	// alternatives. A known engine-host inventory reaches the same per-row decision through its enforced-runtime and
+	// unsupported-launcher facts above.
 	if !req.FailClosedReadonly && !caller.PromptReadonly && !shellChannel && targetMachine != "" && !proto.IsEngineHost(strings.TrimSpace(draftIn.Host)) {
 		exp := cmp.Or(strings.TrimSpace(draftIn.Launcher), presetLauncher, spaceDefs.Launcher, modelDefs.Launcher, strings.TrimSpace(draftIn.Runtime))
 		managed := c.managedAgy(ctx, targetMachine, exp)
@@ -1787,8 +1821,23 @@ func hasLaunchSelection(launcher, runtime, channel string) bool {
 	return strings.TrimSpace(launcher) != "" || strings.TrimSpace(runtime) != "" || strings.TrimSpace(channel) != ""
 }
 
-func (c *Component) ApplyResolvedToParams(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any) {
-	launcher := r.ApplyToParams(params, PermissionModeSupported(r.Runtime, 0, r.LegacyMode))
+func (c *Component) ApplyResolvedToParams(ctx context.Context, r assistantwire.ResolvedLaunchWire, params map[string]any, fits ...StartAgent) {
+	fit := StartAgent{Agent: cmp.Or(r.Agent, r.Runtime)}
+	if len(fits) > 0 && fits[0].Agent != "" {
+		fit = fits[0]
+	} else if fit.Agent == "pi" && r.Machine != "" && (r.LegacyMode != "" || params["permission_mode"] != nil) {
+		fit = c.StartAgentForResolved(ctx, r)
+	}
+	if !fit.TakesModes() {
+		delete(params, "permission_mode")
+	} else if fit.Agent == "pi" {
+		if mode, ok := params["permission_mode"].(string); ok && fit.resolvedMode(mode, r) != mode {
+			delete(params, "permission_mode")
+		}
+		r.LegacyMode = fit.resolvedMode(r.LegacyMode, r)
+	}
+	modeSupported := r.LegacyMode == "" || fit.TakesModes() && fit.SupportsPermissionMode(r.LegacyMode)
+	launcher := r.ApplyToParams(params, modeSupported)
 	if launcher == "" {
 		return
 	}
@@ -1843,7 +1892,9 @@ func (c *Component) ResolveTimeoutContinue(ctx context.Context, machine, todo st
 // ResolveTaskSuccessor chooses the next worker on the stopped session's computer.
 // A nil pick keeps the original launcher and legacy permission handling.
 func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.Device, last proto.Session, todoID, runtime string, prev *assistantwire.ResolvedLaunchWire, confirmedMode, planCap string, fit *StartAgent) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+	var resolvedFit StartAgent
 	req := LaunchResolveReq{
+		OutAgent: &resolvedFit,
 		Draft: assistantwire.LaunchDraftInput{
 			Machine: m.ID, Workdir: last.Cwd, Launcher: last.Launcher,
 			LegacyPermissionMode: last.PermissionMode, Todo: todoID,
@@ -1891,9 +1942,12 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 	// Keep the previous ceiling and any enforced read-only phase.
 	if confirmedMode != "" && !req.Draft.ReadonlyWork {
 		req.Draft.LegacyPermissionMode, req.Draft.Capability = confirmedMode, planCap
-		req.OutAgent = fit
 	}
 	resolved, pick, err := c.ResolveLaunch(sctx, req)
+	if err != nil {
+		resolved, pick, err = c.successorAfterRefusal(sctx, m, req.Draft.Launcher, err,
+			func() (assistantwire.ResolvedLaunchWire, *TierPick, error) { return c.ResolveLaunch(sctx, req) })
+	}
 	if err != nil {
 		return assistantwire.ResolvedLaunchWire{}, nil, err
 	}
@@ -1908,7 +1962,7 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 			mode := last.PermissionMode
 			inherit := mode != "" && resolved.Sources.Capability == "launcher_default" &&
 				dispatchcap.Covers(resolved.Capability, dispatchcap.ModeRequiredCeiling(mode)) &&
-				PermissionModeSupported(resolved.Runtime, 0, mode)
+				resolvedFit.StartMode(mode) != ""
 			if mode == "plan" || inherit {
 				resolved.LegacyMode, resolved.Sources.Capability = mode, "explicit"
 			}
@@ -1920,6 +1974,9 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 		if pick != nil && pick.QuotaBlocked {
 			return assistantwire.ResolvedLaunchWire{}, nil, errors.New(pick.QuotaNote)
 		}
+	}
+	if fit != nil {
+		*fit = resolvedFit
 	}
 	return resolved, pick, nil
 }

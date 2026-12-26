@@ -19,9 +19,33 @@ type channelStore interface {
 	SettleSend(context.Context, string, string) error
 }
 
+type channelClaimStore interface {
+	SendReader
+	ClaimChannelSend(context.Context, string, string, string) (*db.ChannelSend, error)
+}
+
 func claimChannel(ctx context.Context, store channelStore, id, machine, session string) (func(context.Context, string) error, string, error) {
-	state, err := SendReceipt(ctx, store, id, machine, session, true)
-	return func(ctx context.Context, state string) error { return store.SettleSend(ctx, id, state) }, state, err
+	durable, ok := store.(channelClaimStore)
+	if !ok {
+		// In-memory stores lack the PostgreSQL claim token.
+		state, err := SendReceipt(ctx, store, id, machine, session, true)
+		return func(ctx context.Context, state string) error { return store.SettleSend(ctx, id, state) }, state, err
+	}
+	for {
+		claim, err := durable.ClaimChannelSend(ctx, id, machine, session)
+		if err != nil {
+			return nil, "", err
+		}
+		if claim != nil {
+			return claim.Settle, "", nil
+		}
+		state, err := SendReceipt(ctx, store, id, machine, session, false)
+		if state != "" || err != nil {
+			return nil, state, err
+		}
+		// The previous owner removed its refused claim between statements.
+		// A read can never grant dispatch. Compete for a new token.
+	}
 }
 
 // BeginChannelSend yields a single settlement callback only to the winner.

@@ -132,6 +132,36 @@ func supersededAgents(t Todo, agents []proto.Session) map[[2]string]bool {
 	}, agents)
 }
 
+func todoAgentAt(t Todo) func(int) (string, string, bool, bool, time.Time) {
+	return func(i int) (string, string, bool, bool, time.Time) {
+		a := t.Agents[i]
+		return a.MachineID, a.SessionID, a.active(), a.Source == sourceSpawned, a.LinkedAt
+	}
+}
+func settledRoundAgents(ctx context.Context, s *Service, t Todo, raw []proto.Session, reached bool) ([]proto.Session, []proto.Session, roundbind.RoundProofs, map[[2]string]bool, bool) {
+	return roundbind.SettledRoundAgents(len(t.Agents), todoAgentAt(t), raw, reached, s.machineFresh,
+		func(cur []proto.Session, gone map[[2]string]bool) []proto.Session {
+			return s.stoppedHistory(ctx, t, cur, gone)
+		},
+		func(cur []proto.Session) ([]proto.Session, roundbind.RoundProofs) {
+			return s.proveStoppedRound(ctx, t, cur)
+		})
+}
+func releaseReplacedRoundAgents(ctx context.Context, s *Service, t Todo, last proto.Session, gone map[[2]string]bool, proofs roundbind.RoundProofs, since time.Time) Todo {
+	if t.Supervision == nil || s.tasks.turns.judging.Stopped() {
+		return t
+	}
+	if replaced := roundbind.CollectReplacedAgents(t.Agents, func(a TodoAgent) (string, string, bool, bool, time.Time) {
+		return a.MachineID, a.SessionID, a.active(), a.Source == sourceSpawned, a.LinkedAt
+	}, last, gone, proofs.InterruptedKey); len(replaced) > 0 {
+		_ = s.releaseStoppedAgents(ctx, t.ID, replaced, func() bool { return s.taskWorkCurrent(t.ID, since) })
+		if cur, ok := s.todoNow(t.ID); ok {
+			return cur
+		}
+	}
+	return t
+}
+
 func currentTaskAgents(agents []proto.Session, gone map[[2]string]bool) []proto.Session {
 	return taskapp.CurrentTaskAgents(agents, gone)
 }
@@ -166,24 +196,19 @@ func (s *Service) taskCompletionCurrent(ctx context.Context, t Todo, work time.T
 	if !ok || current.DoneAt != nil || current.Title != t.Title || current.Notes != t.Notes || s.autoDoneSkipForWork(ctx, current, work, true) != "" || !s.taskWorkCurrent(t.ID, work) {
 		return false
 	}
-	if (current.Supervision == nil) != (t.Supervision == nil) {
-		return false
-	}
-	if current.Supervision != nil && (!slices.Equal(current.Supervision.DoneWhen, t.Supervision.DoneWhen) || current.Supervision.Round != t.Supervision.Round) {
+	if (current.Supervision == nil) != (t.Supervision == nil) || current.Supervision != nil && (!slices.Equal(current.Supervision.DoneWhen, t.Supervision.DoneWhen) || current.Supervision.Round != t.Supervision.Round || !roundbind.SameReviewTimes(current.Supervision.Reviews, t.Supervision.Reviews, func(r TaskReview) time.Time { return r.At })) {
 		return false
 	}
 	return s.taskRuntimeSettled(ctx, current) && s.taskWorkCurrent(t.ID, work)
 }
 
 func (s *Service) taskRuntimeSettled(ctx context.Context, t Todo) bool {
-	agents, reached := s.taskAgentsReached(ctx, t)
-	gone := supersededAgents(t, agents)
-	cur := currentTaskAgents(agents, gone)
-	if reached {
-		cur = s.stoppedHistory(ctx, t, cur, gone)
-		cur = s.restoreUnlistedPendingAgents(ctx, t, cur, gone)
+	raw, reached := s.taskAgentsReached(ctx, t)
+	_, agents, _, gone, ok := settledRoundAgents(ctx, s, t, raw, reached)
+	if ok {
+		agents = s.restoreUnlistedPendingAgents(ctx, t, agents, gone)
 	}
-	return reached && s.taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, cur), gone)
+	return ok && s.taskAgentsSettledCurrent(t, agents, gone)
 }
 
 func activeUnsupersededAgents(t Todo, gone map[[2]string]bool) []TodoAgent {
@@ -239,16 +264,16 @@ func resumedReviewStillCurrent(s *Service, id string, at time.Time, active []Tod
 	if !ok || cur.Supervision == nil {
 		return false
 	}
-	var lastRev time.Time
+	progKind, progAt, lastRev := supervisionTimes(cur.Supervision)
+	e, known, loaded := s.turnLookup(context.Background(), id)
 	var extra []time.Time
 	var curTimer, curHeard, curUnconf bool
 	if strict {
-		_, _, lastRev = supervisionTimes(cur.Supervision)
 		extra, curTimer = resumedSendAndTimerState(s, cur)
 		curHeard, _ = s.turnStartHeard(id)
-		roundbind.RunLocked(&s.tasks.turns.mu, func() { _, curUnconf = s.tasks.turns.doc.UnconfirmedStart[id] })
 	}
-	return roundbind.ResumedReviewStillCurrent(true, true, cur.Supervision.ResumedAt, at, slices.Equal(active, activeUnsupersededAgents(cur, nil)), s.archiveMark() == mark, s.taskStartInFlight(id), s.tasks.turns.settling(id), s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)), strict, cur.DoneAt != nil, cur.Cancelled(), curHeard, curTimer, curUnconf, cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == autoRunning, cur.Supervision.FollowedUpAt, lastRev, extra)
+	roundbind.RunLocked(&s.tasks.turns.mu, func() { _, curUnconf = s.tasks.turns.doc.UnconfirmedStart[id] })
+	return roundbind.ResumedReviewStillCurrent(true, true, cur.Supervision.ResumedAt, at, slices.Equal(active, activeUnsupersededAgents(cur, nil)), s.archiveMark() == mark, s.taskStartInFlight(id), s.tasks.turns.settling(id), s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)), !loaded || roundbind.InterruptedSinceResumed(known, e.State == turnInterrupted, e.At, at, progKind, progAt), strict, cur.DoneAt != nil, cur.Cancelled(), curHeard, curTimer, curUnconf, cur.Supervision.AutoReview != nil && cur.Supervision.AutoReview.State == autoRunning, cur.Supervision.FollowedUpAt, lastRev, extra)
 }
 
 func (s *Service) resumedRoundStop(ctx context.Context, t Todo, at time.Time) taskapp.RoundStop {
@@ -271,9 +296,8 @@ func (s *Service) resumedAcceptError(ctx context.Context, t Todo) error {
 	}
 	lists := machineSessions{}
 	rawAgents := s.withPersonWait(s.taskAgentsIn(ctx, t, lists))
-	gone := supersededAgents(t, rawAgents)
-	cur := s.stoppedHistory(ctx, t, currentTaskAgents(rawAgents, gone), gone)
-	cur, active, now := s.proveStoppedAgents(ctx, t, cur), activeUnsupersededAgents(t, gone), time.Now()
+	_, cur, _, gone, _ := settledRoundAgents(ctx, s, t, rawAgents, true)
+	active, now := activeUnsupersededAgents(t, gone), time.Now()
 	return taskapp.ResumedReviewError(t.ID, rawAgents, cur, func() taskapp.RoundStop { return s.resumedRoundStop(ctx, t, *t.Supervision.ResumedAt) }, len(active), func(i int) (string, string, string, bool) {
 		a := active[i]
 		return a.MachineID, a.SessionID, a.Title, !s.machineFresh(a.MachineID) || lists[a.MachineID].err != nil

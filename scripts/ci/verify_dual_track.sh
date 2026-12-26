@@ -331,7 +331,7 @@ lane_formal_existing() {
   echo "== AGY turnfsm TLC runs (normal, crash, deadlock)"
   local jar="${TLA_JAR:-${TLA2TOOLS_JAR:-}}"
   if [ -z "$jar" ]; then
-    for candidate in "$ROOT/server/internal/upgrade/spec/build/tla2tools.jar" "/tmp/tla-tools/tla2tools.jar" "$HOME/.cache/tla2tools/1.8.0/tla2tools.jar"; do
+    for candidate in "$ROOT/server/internal/upgrade/spec/build/tla2tools.jar" "/tmp/tla-tools/tla2tools.jar" "$HOME/.cache/tla2tools/1.7.4/tla2tools.jar"; do
       if [ -f "$candidate" ]; then
         jar="$candidate"
         break
@@ -407,7 +407,7 @@ select_changed_path() {
     web/*)
       add_lane web-vitals
       ;;
-    server/internal/upgrade/*|server/internal/update/*|server/internal/hub/selfupdate*.go|server/internal/hubcli/*|server/internal/managerupdate/*|server/go.mod|server/go.sum|scripts/ci/upgrade_formal.sh|server/internal/node/agentexec/agy/turnfsm/*|server/internal/node/agy*.go|server/internal/node/steerrest/agy_stop*.go|integrations/antigravity/src/turn-*.ts|integrations/antigravity/src/work-progress.ts|*.tla|apple/verify/composer-hold/*|scripts/ci/agy_trace_check.py|scripts/ci/agy_trace_gate.sh|.github/workflows/upgrade-formal.yml)
+    server/internal/upgrade/*|server/internal/update/*|server/internal/hub/selfupdate*.go|server/internal/hub/updateprogram/*|server/internal/hubcli/*|server/internal/managerupdate/*|server/go.mod|server/go.sum|scripts/ci/upgrade_formal.sh|server/internal/node/agentexec/agy/turnfsm/*|server/internal/node/agy*.go|server/internal/node/steerrest/agy_stop*.go|integrations/antigravity/src/turn-*.ts|integrations/antigravity/test/turn-machine-model.js|integrations/antigravity/src/work-progress.ts|*.tla|apple/verify/composer-hold/*|scripts/ci/agy_trace_check.py|scripts/ci/agy_trace_gate.sh|.github/workflows/upgrade-formal.yml)
       add_lane formal-existing
       ;;
     spec/fixtures/*)

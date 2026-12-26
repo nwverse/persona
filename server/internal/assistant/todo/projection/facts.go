@@ -86,10 +86,16 @@ type Facts struct {
 	ExternalRun *assistantwire.TodoExternalRun `json:"external_run,omitempty"`
 	// StateRevision is the monotonic server-owned revision advanced on every committed edit or lifecycle transition (#39867).
 	StateRevision int64 `json:"state_revision,omitempty"`
+	// Check is the latest automatic completion judgment the row carries (its check); nil until one is kept.
+	Check *assistantwire.TaskCheck `json:"check,omitempty"`
 	// Ask is the to-do's own open ask, DecisionReview its decision round and whether the owner chose Don't handle on it.
 	Ask                *Ask            `json:"ask,omitempty"`
 	DecisionReview     *DecisionReview `json:"decision_review,omitempty"`
 	DecisionLaterUntil time.Time       `json:"-"` // the row's decision_later.later_until (the adapter copies it)
+	// Decision freshness inputs copied from the row's lifecycle projection for the Core Task summary.
+	LifecycleState assistantwire.OverviewLifecycleState `json:"-"`
+	ExpiresAt      time.Time                            `json:"-"`
+	AskTodo        bool                                 `json:"-"`
 	// RestoredAt: the owner's latest restore from Inactive, which counts as activity; SomedayUntil: until when the owner
 	// put it off (somedayNoDate and later: with no date), which counts as activity once it passed. The list carries both
 	// once the hub keeps them (#10226).
@@ -251,9 +257,10 @@ type Review struct {
 	Recommend string    `json:"recommend,omitempty"`
 }
 
-// Progress is the moment of the task's Agent's latest report.
+// Progress is the moment of the task's Agent's latest report and its kind (progress, question, blocked, done).
 type Progress struct {
-	At time.Time `json:"at"`
+	Kind string    `json:"kind,omitempty"`
+	At   time.Time `json:"at"`
 }
 
 // Delivery is how far the finished work went out (live: deployed) and when that was judged.
@@ -304,6 +311,12 @@ const (
 	outcomeDone   = "done"
 	outcomeCannot = "cannot"
 	outcomeDecide = "decide"
+
+	// The manager's completion-check verdicts and report kinds read by the canonical placement.
+	checkVerdictDone    = "done"
+	checkVerdictWaiting = "waiting"
+	checkVerdictUnsure  = "unsure"
+	progressKindDone    = "done"
 	// deliveryBlocked: the ask's recorded answer was refused before anything was typed (#25490).
 	deliveryBlocked = "blocked"
 	defaultTaken    = "taken"
@@ -363,10 +376,32 @@ func relate(list []Facts) []Facts { return relateAt(list, time.Time{}) }
 const maxNestedSteps = 8
 
 func relateAt(list []Facts, now time.Time) []Facts {
-	out := slices.Clone(list)
-	routeLinkedInteractions(out) // Route before copying steps into their parents.
 	superseded := SupersededTargetsAt(list, now)
+	hasPark, hasSteps, hasPriorSuperseded := false, false, false
+	for i := range list {
+		f := &list[i]
+		if !hasPark && parkEvidenceInteractionID(f) != "" {
+			hasPark = true
+		}
+		if !hasSteps && f.PartOf != "" && f.PartOf != f.ID && !outsideDecisionRow(*f) {
+			hasSteps = true
+		}
+		if !hasPriorSuperseded && f.Superseded {
+			hasPriorSuperseded = true
+		}
+	}
+	if !hasPark && len(superseded) == 0 && !hasPriorSuperseded && !hasSteps {
+		return list
+	}
+	out := slices.Clone(list)
+	if hasPark {
+		routeLinkedInteractions(out) // Route before copying steps into their parents.
+	}
+	checkSuperseded := len(superseded) > 0 || hasPriorSuperseded
 	applySuperseded := func(f *Facts) {
+		if !checkSuperseded {
+			return
+		}
 		if f.HasPriorAgentRound() {
 			f.Superseded = false
 			f.SupersededBy, f.SupersededByTitle = "", ""
@@ -379,12 +414,15 @@ func relateAt(list []Facts, now time.Time) []Facts {
 			}
 		}
 	}
-	steps := map[string][]Facts{}
-	for _, f := range out {
-		if f.PartOf != "" && f.PartOf != f.ID && !outsideDecisionRow(f) {
-			f.Steps = nil
-			applySuperseded(&f)
-			steps[f.PartOf] = append(steps[f.PartOf], f)
+	var steps map[string][]Facts
+	if hasSteps {
+		steps = map[string][]Facts{}
+		for _, f := range out {
+			if f.PartOf != "" && f.PartOf != f.ID && !outsideDecisionRow(f) {
+				f.Steps = nil
+				applySuperseded(&f)
+				steps[f.PartOf] = append(steps[f.PartOf], f)
+			}
 		}
 	}
 	// stepsOf is id's steps, oldest first; a canonical one carries its own (path holds the ancestors, so a part_of
@@ -408,9 +446,17 @@ func relateAt(list []Facts, now time.Time) []Facts {
 		delete(path, id)
 		return out
 	}
+	var path map[string]bool
+	if len(steps) > 0 {
+		path = map[string]bool{}
+	}
 	for i := range out {
-		applySuperseded(&out[i])
-		out[i].Steps = stepsOf(out[i].ID, map[string]bool{}, 1)
+		if checkSuperseded {
+			applySuperseded(&out[i])
+		}
+		if len(steps) > 0 && len(steps[out[i].ID]) > 0 {
+			out[i].Steps = stepsOf(out[i].ID, path, 1)
+		}
 	}
 	return out
 }
@@ -606,6 +652,16 @@ func SupersededTargetsWithSessionsAt(list []Facts, now time.Time, look ...func(m
 
 // SupersededTargetsAt is SupersededTargets evaluated at now for legacy someday_until expiry.
 func SupersededTargetsAt(list []Facts, now time.Time) map[string][2]string {
+	hasFailed := false
+	for i := range list {
+		if isFailedStart(list[i]) && !cancelledFacts(list[i]) {
+			hasFailed = true
+			break
+		}
+	}
+	if !hasFailed {
+		return map[string][2]string{}
+	}
 	union := func(keysOf func(Facts) []string, include func(Facts) bool) func(string) string {
 		parent := map[string]string{}
 		for _, f := range list {

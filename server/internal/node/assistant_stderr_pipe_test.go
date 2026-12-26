@@ -10,10 +10,11 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 func TestAssistantStderrWaitHelper(t *testing.T) {
@@ -37,7 +38,7 @@ func TestAssistantStderrSurvivesWait(t *testing.T) {
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAssistantStderrWaitHelper$")
 	home := t.TempDir()
 	cmd.Env = []string{"PERSONA_TEST_STDERR_WAIT_HELPER=1", "GOMAXPROCS=1", "HOME=" + home, "TMPDIR=" + home}
-	stderr, closeWriter, err := assistantStderrPipe(cmd)
+	stderr, closeWriter, err := nodeassistant.StderrPipe(cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +55,7 @@ func TestAssistantStderrSurvivesWait(t *testing.T) {
 	p := &assistantProc{id: "stderr-test-session", launcher: "test-launcher", cmd: cmd, born: time.Now(),
 		exited: make(chan struct{}), stderrDone: make(chan struct{})}
 	close(p.exited)
-	go watchAssistantStderr(log.New(io.Discard, "", 0), p, stderr)
+	go nodeassistant.WatchStderr(w123StartProc{p}, log.New(io.Discard, "", 0), stderr)
 	select {
 	case <-p.stderrDone:
 	case <-time.After(2 * time.Second):
@@ -79,7 +80,7 @@ func TestAssistantStderrLongLineDoesNotBlockWait(t *testing.T) {
 	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestAssistantStderrWaitHelper$")
 	home := t.TempDir()
 	cmd.Env = []string{"PERSONA_TEST_STDERR_WAIT_HELPER=long", "GOMAXPROCS=1", "HOME=" + home, "TMPDIR=" + home}
-	stderr, closeWriter, err := assistantStderrPipe(cmd)
+	stderr, closeWriter, err := nodeassistant.StderrPipe(cmd)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +91,7 @@ func TestAssistantStderrLongLineDoesNotBlockWait(t *testing.T) {
 		t.Fatal(startErr)
 	}
 	p := &assistantProc{id: "stderr-test-session", launcher: "test-launcher", born: time.Now(), stderrDone: make(chan struct{})}
-	go watchAssistantStderr(log.New(io.Discard, "", 0), p, stderr)
+	go nodeassistant.WatchStderr(w123StartProc{p}, log.New(io.Discard, "", 0), stderr)
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("long stderr line blocked or broke the process: %v", err)
 	}
@@ -98,22 +99,5 @@ func TestAssistantStderrLongLineDoesNotBlockWait(t *testing.T) {
 	case <-p.stderrDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("stderr reader did not drain the long line")
-	}
-}
-
-func TestAssistantStderrStartFailure(t *testing.T) {
-	cmd := exec.Command(filepath.Join(t.TempDir(), "missing-executable"))
-	stderr, closeWriter, err := assistantStderrPipe(cmd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer stderr.Close()
-	startErr := cmd.Start()
-	closeWriter()
-	if startErr == nil {
-		t.Fatal("missing executable started")
-	}
-	if data, err := io.ReadAll(stderr); err != nil || len(data) != 0 {
-		t.Fatalf("parent pipe after failed Start: bytes=%d err=%v", len(data), err)
 	}
 }

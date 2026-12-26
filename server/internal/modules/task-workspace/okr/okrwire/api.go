@@ -41,33 +41,36 @@ type ControlsState struct {
 // CycleSnapshot is one complete version of a cycle and its metric and series definitions. Revision is the
 // application-level optimistic version; it increases on every successful save.
 type CycleSnapshot struct {
-	Cycle     Cycle          `json:"cycle"`
-	Metrics   []MetricSpec   `json:"metrics"`
-	Series    []MetricSeries `json:"series,omitempty"`
-	Revision  uint64         `json:"revision"`
-	UpdatedAt time.Time      `json:"updated_at"`
+	Cycle       Cycle                  `json:"cycle"`
+	Metrics     []MetricSpec           `json:"metrics"`
+	Series      []MetricSeries         `json:"series,omitempty"`
+	Measurement *MeasurementDefinition `json:"measurement,omitempty"`
+	Revision    uint64                 `json:"revision"`
+	UpdatedAt   time.Time              `json:"updated_at"`
 }
 
-// CycleInput accepts metric and series definitions either beside a nested cycle object or inside it.
+// CycleInput accepts metric, series and measurement definitions either beside a nested cycle object or inside it.
 type CycleInput struct {
 	Cycle
-	Metrics []MetricSpec   `json:"metrics,omitempty"`
-	Series  []MetricSeries `json:"series,omitempty"`
+	Metrics     []MetricSpec           `json:"metrics,omitempty"`
+	Series      []MetricSeries         `json:"series,omitempty"`
+	Measurement *MeasurementDefinition `json:"measurement,omitempty"`
 }
 
 // CycleSaveRequest creates or replaces a cycle definition. A zero ExpectedRevision creates a new cycle; a nonzero
 // value must equal the current CycleSnapshot.Revision. DirectionID comes from the HTTP path and is required for MCP.
 //
 // The anonymous Cycle fields accept a flat request. NestedCycle accepts {"cycle": {...}}; CycleInput also allows
-// metrics and series inside that object.
+// metrics, series and measurement inside that object.
 type CycleSaveRequest struct {
 	DirectionID      DirectionID `json:"direction_id,omitempty"`
 	TenureID         TenureID    `json:"tenure_id,omitempty"`
 	ExpectedRevision uint64      `json:"expected_revision,omitempty"`
 	Cycle
-	NestedCycle *CycleInput    `json:"cycle,omitempty"`
-	Metrics     []MetricSpec   `json:"metrics,omitempty"`
-	Series      []MetricSeries `json:"series,omitempty"`
+	NestedCycle *CycleInput            `json:"cycle,omitempty"`
+	Metrics     []MetricSpec           `json:"metrics,omitempty"`
+	Series      []MetricSeries         `json:"series,omitempty"`
+	Measurement *MeasurementDefinition `json:"measurement,omitempty"`
 }
 
 // Normalize merges the two accepted request shapes and returns the cycle definition to persist.
@@ -88,6 +91,14 @@ func (r CycleSaveRequest) Normalize() (Cycle, []MetricSpec, []MetricSeries, uint
 		expected = cycle.Revision
 	}
 	return cycle, metrics, series, expected
+}
+
+// NormalizeMeasurement returns the optional measurement definition in either accepted request shape.
+func (r CycleSaveRequest) NormalizeMeasurement() *MeasurementDefinition {
+	if r.NestedCycle != nil && r.NestedCycle.Measurement != nil {
+		return r.NestedCycle.Measurement
+	}
+	return r.Measurement
 }
 
 // CycleSaveResult returns the saved version.
@@ -185,15 +196,68 @@ type MetricBoard struct {
 	Series          []SeriesState `json:"series"`
 }
 
+// BindingState describes the scheduler relationship, independent of per-series freshness.
+type BindingState string
+
+const (
+	BindingOff         BindingState = "off"
+	BindingMissing     BindingState = "unbound"
+	BindingUnavailable BindingState = "unavailable"
+	BindingLive        BindingState = "bound"
+)
+
+// CollectionBindingView contains no task identifier, node, program or approval material.
+// LastMeasuredAt comes only from a committed report from this binding and cycle.
+type CollectionBindingView struct {
+	State          BindingState `json:"state"`
+	NextRunAt      time.Time    `json:"next_run_at,omitzero"`
+	LastAttemptAt  time.Time    `json:"last_attempt_at,omitzero"`
+	LastMeasuredAt time.Time    `json:"last_measured_at,omitzero"`
+	// ManualAllowed reports that a live, digest-approved collector permits
+	// owner-requested runs. It is false without an approval grant.
+	ManualAllowed bool `json:"manual_allowed,omitempty"`
+	// ManualState is the latest durable admission state ("", accepted,
+	// execution, committed, failed, unknown) for this binding.
+	ManualState string `json:"manual_state,omitempty"`
+	// ManualRequestID correlates the latest request with the caller's id.
+	ManualRequestID ManualRequestID `json:"manual_request_id,omitempty"`
+	ManualUpdatedAt time.Time       `json:"manual_updated_at,omitzero"`
+}
+
+// ManualRequestID is the client-supplied idempotency identity of one
+// on-demand collection run. It never selects a task, script, node or destination.
+type ManualRequestID string
+
+// ManualCollectionRequest is the only body of an on-demand collection run. The
+// client supplies an opaque idempotency identity; it cannot select the task,
+// script, node, cycle or destination.
+type ManualCollectionRequest struct {
+	RequestID ManualRequestID `json:"request_id"`
+}
+
+// CollectionRunResult is the authoritative admission state after a manual
+// run request. It never carries a measurement timestamp from an
+// acknowledgement: LastMeasuredAt is read from the committed ledger.
+type CollectionRunResult struct {
+	RequestID      ManualRequestID `json:"request_id"`
+	State          string          `json:"state"`
+	Reason         string          `json:"reason,omitempty"`
+	LastMeasuredAt time.Time       `json:"last_measured_at,omitempty"`
+}
+
 // Board is the current direction-tenure snapshot. The server supplies every derived value.
 type Board struct {
-	DirectionID      DirectionID        `json:"direction_id"`
-	TenureID         TenureID           `json:"tenure_id"`
-	Controls         Controls           `json:"controls"`
-	ControlsRevision uint64             `json:"controls_revision"`
-	Cycle            *CycleSnapshot     `json:"cycle,omitempty"`
-	Metrics          []MetricBoard      `json:"metrics"`
-	RecentChanges    []AttributionEntry `json:"recent_changes,omitempty"`
+	DirectionID       DirectionID            `json:"direction_id"`
+	TenureID          TenureID               `json:"tenure_id"`
+	Controls          Controls               `json:"controls"`
+	ControlsRevision  uint64                 `json:"controls_revision"`
+	CollectionBinding *CollectionBindingView `json:"collection_binding,omitempty"`
+	Cycle             *CycleSnapshot         `json:"cycle,omitempty"`
+	Metrics           []MetricBoard          `json:"metrics"`
+	RecentChanges     []AttributionEntry     `json:"recent_changes,omitempty"`
+	// Presentation is populated only by the explicitly opt-in board read (presentation=view). The default board
+	// and guidance context never include it, so raw fact rows never leave through the compact response.
+	Presentation *PresentationView `json:"presentation,omitempty"`
 }
 
 // DirectionQuery identifies one direction and, optionally, one of its tenures. Empty TenureID resolves the current

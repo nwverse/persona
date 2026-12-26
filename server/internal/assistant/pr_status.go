@@ -37,6 +37,7 @@ type TodoPRStatus struct {
 	Checks             string     `json:"checks"`
 	Conflicts          bool       `json:"conflicts"`
 	CheckedAt          time.Time  `json:"checked_at"`
+	FailureEpisodeAt   time.Time  `json:"failure_episode_at,omitempty"` // failure episode start for stable CI event identity; zero before arming
 
 	terminalAt          time.Time                 // forge time for a merge or close, when known
 	mergeProof          *taskworkspace.MergeProof // kept on matching workspace operations, outside stage facts
@@ -48,12 +49,15 @@ type TodoPRStatus struct {
 
 // datedMerge dates p's merge against previous saved facts (prfacts.DatedMerge).
 func (p TodoPRStatus) datedMerge(previous *TodoPRStatus) TodoPRStatus {
-	var prevState string
+	var prevState, prevChecks string
 	var prevMerged *time.Time
+	var prevEpisode time.Time
 	if previous != nil {
-		prevState, prevMerged = previous.State, previous.MergedAt
+		prevState, prevChecks = previous.State, previous.Checks
+		prevMerged, prevEpisode = previous.MergedAt, previous.FailureEpisodeAt
 	}
 	p.MergedAt = prfacts.DatedMerge(p.State, p.MergedAt, p.terminalAt, p.CheckedAt, prevState, prevMerged)
+	p.FailureEpisodeAt = prfacts.FailureEpisodeAt(p.Checks, prevChecks, prevEpisode, p.CheckedAt)
 	return p
 }
 
@@ -687,6 +691,7 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status TodoPRStatus
 		return s.completePRStatusClaim(ctx, claim.key()) // preserve the observation's original transition evidence
 	}
 	status = status.datedMerge(previous)
+	claim.Status = status
 	if previous != nil {
 		cp := *previous
 		claim.Previous = &cp

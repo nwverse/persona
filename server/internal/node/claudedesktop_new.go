@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,17 +25,8 @@ import (
 // with the orchestrator there.
 
 // claudeDesktopLauncher is the launcher a computer whose desktop app keeps Claude
-// Code sessions offers (launchers.list), and claudeDesktopSource its Source.
-const (
-	claudeDesktopLauncher = desktop.DesktopLauncherName
-	claudeDesktopSource   = desktop.DesktopLauncherSource
-)
-
-// desktopCheckMsg explains why Settings › Models' Test has no standalone command for this launcher.
-const desktopCheckMsg = desktop.DesktopCheckMsg
-
-// desktopScratchName is the folder, beside the folders of the app's sessions, that a start with no folder runs in.
-const desktopScratchName = desktop.DesktopScratchName
+// Code sessions offers (launchers.list).
+const claudeDesktopLauncher = desktop.DesktopLauncherName
 
 var (
 	// desktopSeedWait bounds the CLI writing the session; desktopImportWait the app importing it; desktopFirstSendWait
@@ -71,9 +63,9 @@ func desktopSeedEnv(env []string) []string {
 }
 
 // desktopKeepsSessions: the desktop app on this computer keeps Claude Code sessions (its index directory is there), so
-// it can take one. claudeDesktopDirs knows the native platform's data directories.
+// it can take one. desktop.DefaultDirs knows the native platform's data directories.
 func (n *Node) desktopKeepsSessions() bool {
-	return desktop.DesktopNewKeepsSessions(claudeDesktopOpens, claudeDesktopDirs(n.home))
+	return desktop.DesktopNewKeepsSessions(claudeDesktopOpens, desktop.DefaultDirs(n.home))
 }
 
 // withDesktopLauncher is list with the desktop app's launcher after it, on a computer whose app keeps sessions and
@@ -83,7 +75,7 @@ func (n *Node) withDesktopLauncher(list []proto.Launcher) (out []proto.Launcher,
 	if n.sessionScope != nil || !n.desktopKeepsSessions() || slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == claudeDesktopLauncher }) {
 		return list, false
 	}
-	if _, err := desktopClaudeExecutable(n.home); err != nil {
+	if _, err := desktop.DesktopModelsExecutable(n.home, desktopExecPort{}); err != nil {
 		return list, false
 	}
 	return desktop.DesktopNewWithLauncher(list, true, true, false)
@@ -167,9 +159,6 @@ func (n *Node) desktopPlanReady(id string) bool {
 	return n.desktopNewFlow().PlanReady(id)
 }
 
-// desktopStartMode is the permission mode a new session of the app starts in for a start asking mode (#9350).
-func desktopStartMode(mode string) string { return desktop.StartMode(mode) }
-
 // stampDesktopMode writes mode as the permissionMode of the user lines of the transcript at path that name none. The
 // byte transform lives in node/agentexec/claude/desktop; the node supplies its atomic writer.
 func stampDesktopMode(path, mode string) error {
@@ -183,11 +172,8 @@ func (n *Node) desktopStartDir(dir string) (string, error) {
 
 // desktopScratchDir is the scratch folder beside the folder holding most app sessions' folders.
 func (n *Node) desktopScratchDir() string {
-	return desktop.DesktopNewScratchDir(n.home, readClaudeDesktopIndex(n.home).About)
+	return desktop.DesktopNewScratchDir(n.home, desktop.ReadIndex(n.home).About)
 }
-
-// desktopTitleMax is how many characters of the first message name a new chat in the Codex App's sidebar.
-const desktopTitleMax = desktop.TitleMax
 
 // desktopTitle names a new chat of the Codex App (codexapp_new.go).
 func desktopTitle(prompt, dir string) string { return desktop.PromptTitle(prompt, dir) }
@@ -216,13 +202,13 @@ func (d *desktopStartDeps) PeerCommandRefusal() error {
 	return refusal(peerCommand, peerCommandMsg, nil)
 }
 func (d *desktopStartDeps) CreatedError(s *proto.Session, cause error, first bool) error {
-	return desktopCreatedError(s, cause, first)
+	return sessionexec.DesktopCreatedError(s, cause, first)
 }
 func (d *desktopStartDeps) SeedSession(ctx context.Context, claude, dir, id, title string) error {
 	return seedDesktopSession(ctx, claude, dir, id, title)
 }
 func (d *desktopStartDeps) OpenLink(ctx context.Context, link string) error {
-	return openDesktopLink(ctx, link)
+	return desktop.OpenLink(ctx, link)
 }
 func (d *desktopStartDeps) StampMode(path, mode string) error { return stampDesktopMode(path, mode) }
 func (d *desktopStartDeps) NoteModel(id, model, from string)  { d.n.noteModel(id, model, from) }

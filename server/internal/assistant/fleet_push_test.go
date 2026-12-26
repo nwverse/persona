@@ -120,13 +120,14 @@ func TestFinishedPushDecidedOnce(t *testing.T) {
 func TestFinishedPushSkipsBackgroundPlaceholder(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, reply, turnError string
-		want                           int
+		quiet, want                    int
 	}{
 		{name: "supervision placeholder", source: proto.SourceSupervision, reply: "No response requested."},
 		{name: "scheduled tools only", source: proto.SourcePatrol},
 		{name: "relay result", source: proto.SourceConversation, reply: "Verification passed.", want: 1},
 		{name: "direct placeholder", reply: "No response requested.", want: 1},
 		{name: "model error", source: proto.SourceSupervision, reply: "No response requested.", turnError: "Model overloaded", want: 1},
+		{name: "nothing to say after an unseen answer", reply: "The import is done.", quiet: 1},
 	} {
 		runFleetBubble(t, tc.name, func(t *testing.T, ft *fleetTest) {
 			fastDone(ft)
@@ -141,6 +142,7 @@ func TestFinishedPushSkipsBackgroundPlaceholder(t *testing.T) {
 			ft.sessions("mac", work)
 			done := work
 			done.Status, done.LastText, done.TurnError = proto.StatusDone, tc.reply, tc.turnError
+			done.SetQuietEnd(tc.quiet > 0, time.Now())
 			ft.sessions("mac", done)
 			if got := ft.pushesOf(assistantwire.NotifyDone, 1, 400*time.Millisecond); len(got) != tc.want {
 				t.Fatalf("finished pushes = %d, want %d", len(got), tc.want)
@@ -694,5 +696,39 @@ func TestDecorateInventoryOriginsAndSpawnFromLineage(t *testing.T) {
 	a, b, c, d, e, x, y := r("sp-same"), r("sp-cross"), r("sp-self"), r("sp-node"), r("sp-sub"), r("task-custom"), r("ext-empty-mid")
 	if got := len(ft.toldOf(assistantwire.EventFleetSessions)); got != n+1 || x.Assistant || x.Title != "Own title" || x.Origin != OriginTask || x.OriginRef != "sched-1" || x.OpenedBy != "ext-a2" || y.Assistant || y.Title != "Ext own" || y.Origin != OriginExtension || y.OriginRef != "ref-2" || y.OpenedBy != "ext-b" || strings.Contains(string(raw), `"origin"`) || strings.Contains(string(raw), `"opened_by"`) || a.ParentSessionID != "lead" || a.ParentMachineID() != "" || a.SpawnFrom != "" || a.Chat != "" || a.Topic != "" || a.Dispatched != nil || b.ParentSessionID != "lead" || b.ParentMachineID() != "box" || b.SpawnFrom != "" || c.ParentSessionID != "" || c.ParentMachineID() != "" || c.SpawnFrom != "" || d.ParentSessionID != "node-p" || d.ParentMachineID() != "" || d.SpawnFrom != "" || e.ParentSessionID != "sub-p" || e.ParentMachineID() != "hub" || e.SpawnFrom != "" {
 		t.Fatalf("lineage mismatch: pub=%d task=%+v ext=%+v empty=%s same=%+v cross=%+v(%q) self=%+v node=%+v sub=%+v(%q)", got-n, x, y, raw, a, b, b.ParentMachineID(), c, d, e, e.ParentMachineID())
+	}
+}
+
+func TestReactionSilentFinishedPush(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		promoted bool
+		want     int
+	}{
+		{"silent", false, 0}, {"promoted", true, 1},
+	} {
+		runFleetBubble(t, tc.name, func(t *testing.T, ft *fleetTest) {
+			fastDone(ft)
+			ft.f.setItems(
+				proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceReaction, ReactionID: "wake"}},
+				proto.Item{Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "message_react", ToolUseID: "react"},
+				proto.Item{Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "react", Text: `{"disposition":"silent","reaction_id":"wake"}`},
+				proto.Item{Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "Done.", SupervisionUser: tc.promoted},
+				proto.Item{Seq: 5, Kind: "turn_duration"},
+			)
+			work := proto.Session{MachineID: "mac", SessionID: "side", Cwd: "/home/u/.persona/assistant", Title: "Check", Assistant: true, Agent: "codex", Status: proto.StatusWorking, Rev: 1}
+			ft.f.setSessions("mac", work)
+			ft.sessions("mac", work)
+			ft.s.conversationAttention().TrackReaction(t.Context(), "mac", "side")
+			done := work
+			done.Status, done.LastText, done.Rev = proto.StatusDone, "Done.", 2
+			ft.f.setSessions("mac", done)
+			ft.sessions("mac", done)
+			if got := ft.pushesOf(assistantwire.NotifyDone, 1, 450*time.Millisecond); len(got) != tc.want {
+				e, ok := ft.s.conversationAttention().CachedVerdict("mac", "side", done.Rev)
+				row, _ := ft.s.decoratedSession("mac", "side")
+				t.Fatalf("finished pushes = %d, want %d; assistant %v verdict %+v (cached %v)", len(got), tc.want, row.Assistant, e, ok)
+			}
+		})
 	}
 }

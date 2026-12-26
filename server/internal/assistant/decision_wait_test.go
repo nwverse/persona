@@ -54,10 +54,7 @@ func TestDecisionThatCanWaitIsNotPushed(t *testing.T) {
 	}
 }
 
-// can_wait is ignored for a decision that is never taken by default, one whose deadline is near, and when the daily
-// briefing on is not due while the owner would still have 12 hours to answer (the answer says why:
-// testdata/prompts/tool_results/task_review.golden); without can_wait nothing changes. (With no briefing on at all it is
-// held: TestUnansweredDecisionReachesTheOwner.)
+// can_wait is ignored for a decision that is never taken by default, one whose deadline is near, and when the daily briefing on is not due while the owner would still have 12 hours to answer (the answer says why: testdata/prompts/tool_results/task_review.golden); without can_wait nothing changes. (With no briefing on at all it is held: TestUnansweredDecisionReachesTheOwner.)
 func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
 	needsLarkLayer(t)
 	on := func(s *Service) { briefingOn(s, true) }
@@ -127,8 +124,7 @@ func TestDecisionThatCannotWaitIsPushedAsBefore(t *testing.T) {
 	}
 }
 
-// A decision whose hold could not be written is not held in memory only: it is pushed when it is raised, and the
-// supervisor is not told that it waits for a briefing.
+// A decision whose hold could not be written is not held in memory only: it is pushed when it is raised, and the supervisor is not told that it waits for a briefing.
 func TestDecisionThatCannotBeKeptAsHeldIsPushed(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	briefingOn(s, true)
@@ -205,8 +201,7 @@ func TestBriefingListsADecisionThatWaited(t *testing.T) {
 	}
 }
 
-// A held decision the briefing that is on did not list is pushed after all, once, with its card: none ran within 24
-// hours.
+// A held decision the briefing that is on did not list is pushed after all, once, with its card: none ran within 24 hours.
 func TestHeldDecisionIsPushedWhenNoBriefingListsIt(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
@@ -248,8 +243,7 @@ func TestHeldDecisionIsPushedWhenNoBriefingListsIt(t *testing.T) {
 	}
 }
 
-// A card that cannot go out when the held decision is pushed is tried again for acceptPostWindow from the push, not
-// from when the decision was raised a day before.
+// A card that cannot go out when the held decision is pushed is tried again for acceptPostWindow from the push, not from when the decision was raised a day before.
 func TestHeldDecisionsCardIsRetriedFromThePush(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
@@ -279,8 +273,7 @@ func TestHeldDecisionsCardIsRetriedFromThePush(t *testing.T) {
 	}
 }
 
-// A lead's can_wait decision that is the direction's only work tells main at once (#33596); the
-// deferred push after 24h then happens once and does not tell main a second time.
+// A lead's can_wait decision that is the direction's only work tells main at once (#33596); the deferred push after 24h then happens once and does not tell main a second time.
 func TestLeaderConversationHeldDecisionEscalatesWhenPushed(t *testing.T) {
 	for _, space := range []bool{false, true} {
 		t.Run(map[bool]string{false: "original", true: "USM03"}[space], func(t *testing.T) {
@@ -306,8 +299,7 @@ func TestLeaderConversationHeldDecisionEscalatesWhenPushed(t *testing.T) {
 	}
 }
 
-// A held decision that no briefing brought to the owner is pushed while they still have 11 hours to answer, and its
-// default is taken at the deadline as any decision's.
+// A held decision that no briefing brought to the owner is pushed while they still have 11 hours to answer, and its default is taken at the deadline as any decision's.
 func TestHeldDecisionIsPushedBeforeItsDefaultIsTaken(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	briefingOn(s, true)
@@ -350,11 +342,7 @@ func ageDecision(s *Service, id string, by time.Duration) {
 	}
 }
 
-// Until the owner answers it, a decision is in Needs you or a push or a briefing brought it to them, whatever its deadline
-// and recommendation, held or not, with the briefing on, off or switched, with pushes the hub does not take, and with
-// immersive mode, which holds a push back for good. It goes to its supervisor only after the owner was told of it, with
-// WaitNotice to answer one that waited; let lie there, it is back in Needs you a day later, without a default, and
-// pushed, at most once in RemindEvery until it is answered.
+// Until the owner answers it, a decision is in Needs you or a push or a briefing brought it to them, whatever its deadline and recommendation, held or not, with the briefing on, off or switched, with pushes the hub does not take, and with immersive mode, which holds a push back for good. It goes to its supervisor only after the owner was told of it, with WaitNotice to answer one that waited; let lie there, it is back in Needs you a day later, without a default, and pushed, at most once in RemindEvery until it is answered.
 func TestUnansweredDecisionReachesTheOwner(t *testing.T) {
 	const never, day, notice, remind = -1, int(directionwake.RaiseAgainAfter / time.Hour), int(directionwake.WaitNotice / time.Hour), int(directionwake.RemindEvery / time.Hour)
 	rapid.Check(t, func(rt *rapid.T) {
@@ -472,9 +460,7 @@ func TestHeldDecisionAnsweredInNeedsYouIsNotPushed(t *testing.T) {
 	}
 }
 
-// A run that was only sent has not reached the owner: the hold stays, through a turn that failed, and the decision
-// is pushed after all. The run's finished push (with the `brief` item listing every row) ends it, and so does the
-// briefing's Lark card for the rows it shows.
+// A run that was only sent has not reached the owner: the hold stays, through a turn that failed, and the decision is pushed after all. The run's finished push (with the `brief` item listing every row) ends it, and so does the briefing's Lark card for the rows it shows.
 func TestOnlyABriefingThatReachedTheOwnerEndsTheWait(t *testing.T) {
 	needsBriefingModule(t)
 	start := func(t *testing.T) (*Service, *fakeHub, Todo, *briefRun) {
@@ -530,9 +516,24 @@ func TestOnlyABriefingThatReachedTheOwnerEndsTheWait(t *testing.T) {
 	})
 }
 
-// The background supervisor's held decision is told to the main conversation once it is pushed after all, as a
-// leader's is: its task's ledger names the main conversation, so who raised it is kept with the held decision.
+// The background supervisor's held decision is told to the main conversation once it is pushed after all, as a leader's is: its task's ledger names the main conversation, so who raised it is kept with the held decision. That goes for the push of a day's wait and for the reminder at its deadline, when its default did not reach the Agent.
 func TestBackgroundSupervisorsHeldDecisionEscalatesWhenItIsPushed(t *testing.T) {
+	for name, push := range map[string]func(*Service, *fakeHub, string){
+		"after a day": func(s *Service, _ *fakeHub, _ string) { s.sweepWaitingDecisions(time.Now().Add(directionwake.WaitFor)) },
+		"reminded at its deadline": func(s *Service, f *fakeHub, id string) {
+			pastDeadline(t, s, id)
+			fail := func(err error) { f.mu.Lock(); f.failSend = err; f.mu.Unlock() }
+			fail(errors.New("node down"))
+			s.sweepTaskDeadlines(time.Now())
+			fail(nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) { heldDecisionEscalates(t, push) })
+	}
+}
+
+func heldDecisionEscalates(t *testing.T, push func(s *Service, f *fakeHub, id string)) {
+	t.Helper()
 	s, f, todo := newBackgroundService(t)
 	briefingOn(s, true)
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
@@ -556,7 +557,7 @@ func TestBackgroundSupervisorsHeldDecisionEscalatesWhenItIsPushed(t *testing.T) 
 	if n := f.noticesTo("conv1"); len(n) != 1 {
 		t.Fatalf("a held decision added a main message: %q", n)
 	}
-	s.sweepWaitingDecisions(time.Now().Add(directionwake.WaitFor))
+	push(s, f, todo.ID)
 	if n := deadlinePushes(f, todo.ID); n != 1 {
 		t.Fatalf("%d pushes, want 1", n)
 	}

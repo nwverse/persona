@@ -126,6 +126,116 @@ type RatioScope struct {
 	PopulationID  PopulationID  `json:"population_id,omitempty"`
 }
 
+// FactColumnID is the stable identifier of one fact-table column.
+type FactColumnID string
+
+// FactColumnType is the closed scalar type of a fact column.
+type FactColumnType string
+
+const (
+	FactColumnBool   FactColumnType = "bool"
+	FactColumnNumber FactColumnType = "number"
+	FactColumnEnum   FactColumnType = "enum"
+	FactColumnTypeID FactColumnType = "id"
+)
+
+// FactColumn describes one column of a FactSpec table. Enum lists the allowed tokens for an enum column and must be
+// empty for every other type. Required columns must carry a non-missing value in every row. Unit is short metadata
+// for numeric readings; it never holds free text.
+type FactColumn struct {
+	ID       FactColumnID   `json:"id"`
+	Type     FactColumnType `json:"type"`
+	Unit     string         `json:"unit,omitempty"`
+	Enum     []string       `json:"enum,omitempty"`
+	Required bool           `json:"required,omitempty"`
+}
+
+// MetricReductionOp is the closed set of deterministic aggregation operations supported on fact tables.
+type MetricReductionOp string
+
+const (
+	// MetricReductionCount counts every row in the population.
+	MetricReductionCount MetricReductionOp = "count"
+	// MetricReductionCountMatch counts rows whose Match column equals Match.Value. Missing cells never match.
+	MetricReductionCountMatch MetricReductionOp = "count_match"
+	// MetricReductionRatioMatch divides the match count by the number of rows with a present value in the Match
+	// column. Missing cells are excluded from both numerator and denominator; the raw parts and identities are
+	// preserved in RatioSnapshot.
+	MetricReductionRatioMatch MetricReductionOp = "ratio_match"
+	// MetricReductionSum sums the present finite values of a number column. Missing cells contribute nothing and
+	// an all-missing column yields no value instead of zero.
+	MetricReductionSum MetricReductionOp = "sum"
+)
+
+// FactMatch selects rows whose column value equals the given scalar. Value must be compatible with the column type
+// and cannot be Missing.
+type FactMatch struct {
+	Column FactColumnID `json:"column"`
+	Value  FactValue    `json:"value"`
+}
+
+// MetricReduction is one versioned deterministic metric rule. The ID is the metric it derives; Column is used by sum,
+// while Match is used by count_match and ratio_match. DenominatorID names the ratio denominator definition and is
+// required for ratio_match.
+type MetricReduction struct {
+	ID            MetricID          `json:"id"`
+	Op            MetricReductionOp `json:"op"`
+	Column        FactColumnID      `json:"column,omitempty"`
+	Match         *FactMatch        `json:"match,omitempty"`
+	DenominatorID DenominatorID     `json:"denominator_id,omitempty"`
+}
+
+// FactSpec is the versioned measurement contract for one flat two-dimensional fact table. Version must match
+// StructuredReport.SchemaVersion. RowKey names the id column that identifies rows; PopulationID names the population
+// every reduction counts. The canonical contract fingerprint covers columns, reductions, population, scope and
+// comparable environment.
+type FactSpec struct {
+	Version      string            `json:"version"`
+	RowKey       FactColumnID      `json:"row_key"`
+	Columns      []FactColumn      `json:"columns"`
+	PopulationID PopulationID      `json:"population_id"`
+	Reductions   []MetricReduction `json:"reductions,omitempty"`
+}
+
+// FactReduction is the deterministic result of one MetricReduction. A nil Value means the reduction had no usable
+// value (for example every cell was missing); it must never be read as zero. Ratio is set only for ratio_match with a
+// positive denominator and preserves the raw numerator, denominator and their definition identities.
+type FactReduction struct {
+	ID            MetricID           `json:"id"`
+	Op            MetricReductionOp  `json:"op"`
+	Column        FactColumnID       `json:"column,omitempty"`
+	Value         *float64           `json:"value,omitempty"`
+	Ratio         *RatioSnapshot     `json:"ratio,omitempty"`
+	PopulationID  PopulationID       `json:"population_id"`
+	DenominatorID DenominatorID      `json:"denominator_id,omitempty"`
+	PresentRows   int                `json:"present_rows"`
+	MissingRows   int                `json:"missing_rows"`
+	Quality       ObservationQuality `json:"quality"`
+}
+
+// StructuredFactSet is the validated, normalized result of one structured report: its order-independent fact digest,
+// the contract fingerprint it was reduced under, provenance quality and every reduction in stable ID order.
+type StructuredFactSet struct {
+	SchemaVersion       string             `json:"schema_version"`
+	Digest              string             `json:"digest"`
+	ContractFingerprint string             `json:"contract_fingerprint"`
+	Provenance          FactProvenance     `json:"provenance"`
+	Quality             ObservationQuality `json:"quality"`
+	RowCount            int                `json:"row_count"`
+	Reductions          []FactReduction    `json:"reductions"`
+}
+
+// FactDefinitionIdentity names every definition dimension that makes two fact measurements comparable. A changed
+// fingerprint, population, denominator, scope or environment is a definition migration, not business progress.
+type FactDefinitionIdentity struct {
+	Version             string        `json:"version"`
+	PopulationID        PopulationID  `json:"population_id"`
+	DenominatorID       DenominatorID `json:"denominator_id,omitempty"`
+	MeasurementScope    string        `json:"measurement_scope,omitempty"`
+	EnvFingerprint      string        `json:"env_fingerprint,omitempty"`
+	ContractFingerprint string        `json:"contract_fingerprint"`
+}
+
 // MetricSpec is one versioned key result definition. Baseline, Target and BudgetLimit are pointers so that zero is a
 // valid value while an absent value remains distinct.
 type MetricSpec struct {
@@ -215,6 +325,14 @@ const (
 	SeriesHistory SeriesRole = "history"
 )
 
+// DefaultExpectedCadence and DefaultStaleAfter are the documented fallback
+// freshness policy for legacy series stored before update cadence became
+// required. New and edited series must declare a positive ExpectedCadence.
+const (
+	DefaultExpectedCadence = 24 * time.Hour
+	DefaultStaleAfter      = 2 * DefaultExpectedCadence
+)
+
 // MetricSeries is one independently comparable environment and measurement setup. Observations from different
 // environments or series are never added together.
 type MetricSeries struct {
@@ -225,12 +343,25 @@ type MetricSeries struct {
 	BaselineObservationID ObservationID `json:"baseline_observation_id,omitempty"`
 	ExpectedCadence       time.Duration `json:"expected_cadence,omitempty"`
 	// StaleAfter is the explicit maximum age of the latest real measurement. Zero falls back to twice
-	// ExpectedCadence; when both are zero the series has no configured expiry threshold.
+	// ExpectedCadence; legacy series with both zero fall back to DefaultStaleAfter (48h).
 	StaleAfter time.Duration `json:"stale_after,omitempty"`
 }
 
-// Validate checks a series definition at an external input boundary.
+// Validate checks a new or edited series definition at an external input boundary.
+// ExpectedCadence must be positive so every series can expire when updates stop.
 func (s MetricSeries) Validate() error {
+	if err := s.ValidateStored(); err != nil {
+		return err
+	}
+	if s.ExpectedCadence <= 0 {
+		return fmt.Errorf("okr: series %q expected cadence must be positive", s.ID)
+	}
+	return nil
+}
+
+// ValidateStored checks an already-stored series definition during lifecycle-only
+// transitions (such as archiving a legacy cycle created before cadence became required).
+func (s MetricSeries) ValidateStored() error {
 	switch {
 	case s.ID == "":
 		return fmt.Errorf("okr: series id is required")
@@ -301,6 +432,11 @@ type Observation struct {
 	// MeasurementScope is the file, package or population definition used by a deterministic artifact. It is
 	// compared across observations so a scope migration cannot silently become a performance or LOC improvement.
 	MeasurementScope string `json:"measurement_scope,omitempty"`
+	// FactContractFingerprint is the canonical versioned FactSpec identity a structured_report reduction was
+	// produced under. It is compared across consecutive structured observations so a changed population, source
+	// column or reduction rule is a definition migration even when DefinitionVersion and scope stay identical.
+	// Empty for observations not produced by a structured report.
+	FactContractFingerprint string `json:"fact_contract_fingerprint,omitempty"`
 }
 
 // Validate checks one reported observation at the ingestion boundary.
@@ -458,13 +594,15 @@ const (
 
 // Reconciliation is the conserved cycle-to-date result for one metric definition and one environment series.
 //
-// NetChange is Current minus Baseline. ProgressRatio uses the target denominator and is deliberately not clipped;
-// ChangeRate is NetChange divided by the absolute baseline. A nil ratio means that the corresponding calculation is
-// undefined or unavailable, and TargetStatus explains why.
+// Current and NetChange are nil (omitted in JSON) when no usable current observation exists, so clients never
+// mistake a configured baseline or zero fallback for a real measurement. When Current is present, NetChange is
+// Current minus Baseline. ProgressRatio uses the target denominator and is deliberately not clipped; ChangeRate is
+// NetChange divided by the absolute baseline. A nil ratio means that the corresponding calculation is undefined or
+// unavailable, and TargetStatus explains why.
 type Reconciliation struct {
 	Baseline         float64  `json:"baseline"`
-	Current          float64  `json:"current"`
-	NetChange        float64  `json:"net_change"`
+	Current          *float64 `json:"current,omitempty"`
+	NetChange        *float64 `json:"net_change,omitempty"`
 	VerifiedSelf     float64  `json:"verified_self"`
 	VerifiedExternal float64  `json:"verified_external"`
 	Unverified       float64  `json:"unverified"`
@@ -483,14 +621,23 @@ type Reconciliation struct {
 }
 
 // Conserves reports whether Baseline + VerifiedSelf + VerifiedExternal + Unverified equals Current up to the
-// rounding error of floating-point addition. Unverified also absorbs the tiny telescoping residual, so an exact
+// rounding error of floating-point addition. When no current measurement exists, Current and NetChange must both
+// be nil and all attribution sums must be zero. Unverified also absorbs the tiny telescoping residual, so an exact
 // decimal input closes exactly.
 func (r Reconciliation) Conserves() bool {
+	if r.Current == nil {
+		return r.NetChange == nil && r.VerifiedSelf == 0 && r.VerifiedExternal == 0 && r.Unverified == 0
+	}
+	if r.NetChange == nil {
+		return false
+	}
+	current := *r.Current
 	sum := r.Baseline + r.VerifiedSelf + r.VerifiedExternal + r.Unverified
-	scale := math.Max(1, math.Max(math.Abs(r.Baseline), math.Abs(r.Current)))
+	scale := math.Max(1, math.Max(math.Abs(r.Baseline), math.Abs(current)))
 	scale = math.Max(scale, math.Max(math.Abs(r.VerifiedSelf), math.Abs(r.VerifiedExternal)))
 	scale = math.Max(scale, math.Abs(r.Unverified))
-	return math.Abs(sum-r.Current) <= 1e-12*scale
+	return math.Abs(sum-current) <= 1e-12*scale &&
+		math.Abs((current-r.Baseline)-*r.NetChange) <= 1e-12*scale
 }
 
 // BreakpointReason explains why an interval is not a continuous, fully observed comparison.
@@ -523,6 +670,10 @@ type DefinitionMigration struct {
 	ToDenominatorID       DenominatorID `json:"to_denominator_id,omitempty"`
 	FromPopulationID      PopulationID  `json:"from_population_id,omitempty"`
 	ToPopulationID        PopulationID  `json:"to_population_id,omitempty"`
+	// FromContractFingerprint/ToContractFingerprint record a structured FactSpec identity change between
+	// consecutive observations when definition version and scope were unchanged.
+	FromContractFingerprint string `json:"from_contract_fingerprint,omitempty"`
+	ToContractFingerprint   string `json:"to_contract_fingerprint,omitempty"`
 }
 
 // NoiseReport exposes the consecutive-window evidence behind ChangeSignificance.

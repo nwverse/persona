@@ -27,7 +27,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// These tools were introduced after the legacy inventory was frozen.
-	newTools := []string{"direction_get", "bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack", "decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages", "todo_visual", "home_terminal_read", "kb_graph", "kb_relations"}
+	newTools := []string{"direction_get", "bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack", "decision_record", "decisions_query", "space_state_update", "lark_image", "ask_user_withdraw", "conversations_switch", "health_strength", "health_devices_query", "health_tell_list", "health_tell_receive", "health_workout_receipt", "health_workout_report", "file_transfer", "a2a_read", "page", "model_profile_capture", "model_profile_deactivate", "model_profile_clear", "model_probe", "launcher_import", "external_sources_read", "external_sources_write", "watch_source", "bot_group_reply", "todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "browser_fetch_download", "mail_move", "orca_bot_list", "orca_bot_read", "orca_bot_send", "agent_modes", "kb_agent_search", "kb_agent_read", "cloud_hosts", "cloud_host_action", "rulebook_read", "schedule_run_quiet", "owner_messages", "todo_visual", "home_terminal_read", "kb_graph", "kb_relations"}
 	newTools = append(newTools, personalTodoTools...)
 	newTools = append(newTools, taskKernelTools...)
 	newTools = append(newTools, workspaceConfigTools...)
@@ -47,6 +47,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, "voice_kb_get", "voice_todo_list", "voice_schedule_list", "voice_get_status", "voice_stop_target", "voice_answer_card")
 	// The listen-only session's one tool (hybrid listening, #33626).
 	newTools = append(newTools, "avatar_motion")
+	newTools = append(newTools, "message_react")
 	// The assistant's meeting bookings from the chat (#34156).
 	newTools = append(newTools, meetingBookingTools...)
 	newTools = append(newTools, "remain_silent", "change_look", "avatar_expression", "task_dispatch", "agent_send_advanced", "space_local_review", "meeting_artifacts", "meeting_read_doc", "channel_reply", "workspace_fork", "outbound_doc_prepare")
@@ -523,7 +524,7 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 
 // Pin the contract including both watch bounds, independent of localized guidance.
 func TestTaskReviewSchemaContract(t *testing.T) {
-	const want = "7ab126236fa6a6eb51c658aca0c4dfe8d0c42c5fda639f466922d3d20cceb86f"
+	const want = "8239fe9a7481f9948b2d09a0e69d735b573b8dd6cedd5c761105900972890917"
 	var strip func(any)
 	strip = func(v any) {
 		switch x := v.(type) {

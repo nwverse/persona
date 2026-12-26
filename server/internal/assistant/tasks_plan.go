@@ -23,9 +23,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -337,7 +339,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: expect_minutes must be zero or a positive number of minutes", i+1)
 		}
 		t.DoneWhen, t.ExpectMinutes = cleanDoneWhen(t.DoneWhen), min(t.ExpectMinutes, 24*60)
-		if t.Due, err = stallpolicy.NormalizeDue(t.Due, time.Now(), s.location(ctx), readToolTime, dayLayout); err != nil {
+		if t.Due, err = stallpolicy.NormalizeDue(t.Due, time.Now(), s.location(ctx), schedule.ReadToolTime, dayLayout); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		t.DueSource = "" // the hub's (plan_due.go)
@@ -349,6 +351,13 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		t.Brief = nil // the hub's (planBriefs below), never the tool call's
 		t.Goal, t.OutOfBounds = clip(oneLine(t.Goal), 300), cleanDoneWhen(t.OutOfBounds)
+		var parentBC *proto.BoundaryConstraints
+		if scope != nil {
+			parentBC = s.sessionBoundaryConstraints(ctx, scope.agent.MachineID, scope.agent.SessionID)
+		}
+		if t.BoundaryConstraints, err = gates.ValidatePlanBoundary(t.BoundaryConstraints, parentBC); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 		t.StartedWhy = clip(oneLine(t.StartedWhy), 300)
 		t.EstimateSource, t.EstimateEvidence = "", nil
 		t.EstimateCalibration = true // hub-owned provenance of this tool's dispatch
@@ -429,6 +438,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		fitMachine, fitOK := s.machineByName(ctx, t.Machine)
 		if fitOK && assistantWorkspace(fitMachine, t.Cwd) {
 			return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
+		}
+		if err := s.requireNodeBoundary(fitMachine, t.BoundaryConstraints); fitOK && err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		if err := s.preflightPlacementMachineVerdict(ctx, t, t.Machine, true); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
@@ -554,7 +566,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				})
 			}
 			// Check the caller's choices before saving a plan for a launcher with limited start options.
-			if takesModes = models.StartTakesModes(fit.Agent); !takesModes {
+			if takesModes = fit.TakesModes(); !takesModes {
 				if err := models.StartModesRefused(cmp.Or(t.Launcher, resolvedLauncher), fit.Agent, asked, own.Effort); err != nil {
 					return "", fmt.Errorf("task %d: %w", i+1, err)
 				}
@@ -959,9 +971,9 @@ func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID strin
 	for _, t := range tasks {
 		out.WriteString(t.Prompt + "\n" + t.Context + "\n\n")
 	}
-	space, _ := s.selfSpace(ctx, sessionID)
+	space, known := s.selfSpace(ctx, sessionID)
 	boundary := privacy.BoundaryOutside()
-	if s.custodyBoundaryInside(ctx, machine, sessionID, "", "", true) {
+	if home, ok := s.internalTodoCallerSafe(ctx, machine, sessionID, space, known); ok && s.planTargetsInternal(ctx, home, space, tasks) {
 		boundary = privacy.BoundaryInside()
 	}
 	verdict, u := s.privacyDecide(ctx, out.String(), sessionID, space, boundary)
@@ -1066,6 +1078,7 @@ func samePendingWork(pending, release PlanTask) bool {
 		pending.Launcher == release.Launcher && pending.Model == release.Model && pending.Tier == release.Tier &&
 		pending.Effort == release.Effort && pending.Speed == release.Speed && reflect.DeepEqual(pending.Ultracode, release.Ultracode) &&
 		reflect.DeepEqual(pending.DelegatedReadScopes, release.DelegatedReadScopes) && reflect.DeepEqual(pending.AgyMode, release.AgyMode) &&
+		pending.BoundaryConstraints.Equal(release.BoundaryConstraints) &&
 		slices.Equal(pending.After, release.After) && reflect.DeepEqual(pending.BlockedByPR, release.BlockedByPR) &&
 		reflect.DeepEqual(pending.Workspace, release.Workspace)
 }
@@ -1192,7 +1205,7 @@ func (s *Service) checkExecutionMode(ctx context.Context, todo Todo, ask *accept
 }
 func (s *Service) bindExecutionGrant(ctx context.Context, t *PlanTask, grant db.TodoDecisionRow) error {
 	machine, _ := s.machineByName(ctx, cmp.Or(t.Machine, grant.SourceMachine))
-	if err := permconfirm.BindWorkspace(grant, machine.Home, t.Launcher, t.Host, t.Tier, taskRunDir(*t), t.Machine, t.Permission, t.Capability, s.sameMachine, &t.Cwd, &t.Workspace); err != nil {
+	if err := permconfirm.BindWorkspace(grant, machine.Home, machine.HomeReal, t.Launcher, t.Host, t.Tier, taskRunDir(*t), t.Machine, t.Permission, t.Capability, s.sameMachine, &t.Cwd, &t.Workspace); err != nil {
 		return err
 	}
 	permconfirm.BindGrantFields(grant, &t.Machine, &t.MachinePolicy, &t.Tier, &t.Launcher, &t.ExecutionDecisionID, &t.PermissionSource, &t.Permission, &t.CallerPermission, &t.ReadonlyOwnerApproved, &t.preservePermission, machineFixed)
@@ -1265,7 +1278,7 @@ func (s *Service) previewTaskPermission(ctx context.Context, t PlanTask, request
 	}
 	m, ok := s.machineByName(ctx, t.Machine)
 	if !ok || !m.Reachable {
-		return permconfirm.Unverified(p, permconfirm.CauseComputerOffline)
+		return permconfirm.Unverified(p, assistantwire.PlanUnverifiedCauseComputerOffline)
 	}
 	t.Machine, t.MachinePolicy = m.ID, machineFixed
 	if !skipDefaults {
@@ -1415,10 +1428,14 @@ func (s *Service) confirmPlanPermissions(ctx context.Context, p *TaskPlan, edits
 				opts.pipelineReadonly = make(map[int]bool)
 			}
 			opts.pipelineReadonly[i] = dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability)
-			s.prepareRolePlanStart(ctx, t, st, "")
+			if !rolepipeline.PreserveWritablePlanTask(st.ReadOnly, opts.pipelineReadonly[i]) {
+				s.prepareRolePlanStart(ctx, t, st, "")
+			}
 		},
 		func(t *PlanTask, fresh assistantwire.TaskPermissionPreview) {
-			permconfirm.ApplyConfirmedTask(fresh, &t.PermissionConfirmation, &t.PermissionDeferred, &t.Permission, &t.PermissionSource, &t.Machine, &t.MachinePolicy, &t.NativePermission, &t.CallerPermission, &t.preservePermission, &t.Readonly, &t.Capability, machineFixed)
+			if !rolepipeline.SkipReadonlyStageConfirmation(t.RolePipeline != nil && t.RolePipeline.Enabled, dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability), fresh.Effective) {
+				permconfirm.ApplyConfirmedTask(fresh, &t.PermissionConfirmation, &t.PermissionDeferred, &t.Permission, &t.PermissionSource, &t.Machine, &t.MachinePolicy, &t.NativePermission, &t.CallerPermission, &t.preservePermission, &t.Readonly, &t.Capability, machineFixed)
+			}
 		})
 }
 func (s *Service) saveAdmittedTasks(ctx context.Context, p *TaskPlan, opts planStartOptions, reviewed *TaskPlan) (bool, error) {

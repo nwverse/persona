@@ -508,7 +508,8 @@ private struct SendingClockTaskKey: Equatable {
 
 /// A message just sent from this phone, before the transcript has it: drawn like a sent bubble right away, with a
 /// quiet delayed clock while sending (hidden once the hub accepts the message), the clock and "Sends when connected"
-/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed. A long
+/// immediately while waiting for the network (Outbox.swift), and a red "Resend" immediately when it failed, with why
+/// under the bubble for as long as it stays. A long
 /// press gives an action bar like a sent message's, with Copy, Select Text and Share (#6427): one that never went out
 /// can be copied rather than typed again. One only on this phone (failed or waiting) ends the bar in Delete / Don't
 /// Send, as its mark's menu does (#4626).
@@ -529,6 +530,14 @@ struct PendingBubble: View {
         phase: ChatSendFeedback.Phase?
     ) -> ChatSendFeedback.Phase? {
         feedbackID == messageID ? phase : nil
+    }
+
+    /// Why a failed one did not go, as its notice said (`PendingMessage.failure`); nil while it is going out or waits, and
+    /// for a failed edit, whose line has it beside its Retry.
+    nonisolated static func shownReason(_ msg: PendingMessage) -> String? {
+        guard msg.state == .failed, msg.editGroupID == nil,
+              let reason = msg.failure?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty else { return nil }
+        return reason
     }
 
     var msg: PendingMessage
@@ -643,6 +652,9 @@ struct PendingBubble: View {
                     .themedButton()
                     .accessibilityIdentifier("chat.editRetrySend")
                 }
+            } else if let reason = Self.shownReason(msg) {
+                Text(reason).font(Theme.Font.label).foregroundStyle(Theme.danger).multilineTextAlignment(.trailing).lineLimit(4)
+                    .accessibilityIdentifier("chat.sendFailure")
             }
             if cardSource != nil {
                 Text("From a card").font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -1137,7 +1149,7 @@ struct AssistantText: View, Equatable {
         // A single line break is one, as in the terminal and Claude's web chat (#2088): not a space.
         .markdownSoftBreakMode(.lineBreak)
         .lookUpFiles(d.asked)
-        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item)
+        .messageActionBar(id: item.id, text: item.text ?? "", isUser: false, date: item.ts, starItem: item, quiet: quiet)
     }
 
     /// Links in a fresh answer open instantly: their pages load in the background. Only for recent answers — every
@@ -1329,6 +1341,7 @@ nonisolated enum ModeChangeWords {
         default:
             let who = who(c)
             if c.applied == "restart" { return String(localized: "\(who) picked “\(to)”: the session restarts in it once this turn ends") }
+            if c.applied == "resume" { return String(localized: "\(who) saved “\(to)” for next start") }
             let from = mode(c.from, session: session)
             return from.isEmpty || from == to ? String(localized: "\(who) changed the permission mode to “\(to)”")
                 : String(localized: "\(who) changed the permission mode from “\(from)” to “\(to)”")
@@ -1678,7 +1691,7 @@ struct RecapDrawer: View {
                                 Text(Self.written(ts, latest: n == 0 && items.count > 1))
                                     .font(Theme.Font.caption).foregroundStyle(.secondary)
                             }
-                            Markdown(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(item.text ?? ""))))))))
+                            Markdown(MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(item.text ?? ""))))))))
                                 .markdownTheme(.persona)
                                 .readingContent()
                                 .markdownSoftBreakMode(.lineBreak)
@@ -1856,7 +1869,7 @@ nonisolated enum StreamTail {
         memo(tail) { tail in
             var shown = StreamRepair.repair(StreamRepair.plainOpenFence(tail) { RenderedFence.kind($0) != nil })
             if StreamRepair.end(of: tail) == .text { shown += " ▍" }
-            return MarkdownContent(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(shown))))))))
+            return MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(shown)))))))
         }
     }
 }
@@ -1870,7 +1883,7 @@ private struct StreamChunk: View, Equatable {
         // A finished block: its paths are written whole, so they are asked about and linked (the block still being
         // written is not: its last word may be half a path).
         let paths = MarkdownMemo.paths(text)
-        LinkedMarkdown(plain: MarkdownMemo.content(text), paths: paths, key: RowMemo.key(scope, text))
+        LinkedMarkdown(plain: MarkdownMemo.lines(text), paths: paths, key: RowMemo.key(scope, text))
             .markdownTheme(.persona)
             .lookUpFiles(paths.asked)
     }
@@ -1894,10 +1907,20 @@ nonisolated enum WebLinks {
 }
 
 
+extension MarkdownContent {
+    /// Markdown for a page that draws a line break as one (`markdownSoftBreakMode(.lineBreak)`), every chat and what reads
+    /// like one: the space behind what starts a line stays (`LineStartSpaces`).
+    nonisolated init(lines source: String) { self.init(LineStartSpaces.apply(SingleTildeEscape.apply(source))) }
+}
+
 /// Parsed Markdown per text: MarkdownUI parses (cmark) in `Markdown.init`, on every redraw of the row.
 nonisolated enum MarkdownMemo {
     private static let memo = TextMemo<MarkdownContent>(limit: 128)
     static func content(_ text: String) -> MarkdownContent { memo(text) { MarkdownContent(SingleTildeEscape.apply(Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply($0)))))))) } }
+
+    private static let linesMemo = TextMemo<MarkdownContent>(limit: 128)
+    /// The same for a page that draws a line break as one.
+    static func lines(_ text: String) -> MarkdownContent { linesMemo(text) { MarkdownContent(lines: Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply($0))))))) } }
 
     private static let pathsMemo = TextMemo<PathMarkdown>(limit: 128)
     /// Where the paths are in the same Markdown (`content`).
@@ -1972,7 +1995,7 @@ struct LinkedMarkdown: View {
         #endif
         let paths = paths
         guard !there.isEmpty else {
-            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(SingleTildeEscape.apply(CodeCopyMarkdown.linked(paths.source))) } : plain
+            return copies ? Self.memo(key + "\u{1}") { _ in MarkdownContent(lines: CodeCopyMarkdown.linked(paths.source)) } : plain
         }
         // A file reads as its name with its icon (#40074); a folder keeps its path. What each reads as is part of the key: the
         // answers may change.
@@ -1980,7 +2003,7 @@ struct LinkedMarkdown: View {
         let reads = there.map { $0 + "\u{1}" + (drawn.contains($0) ? "+" : "") + (names[$0] ?? "") }
         return Self.memo(key + "\u{0}" + reads.joined(separator: "\n")) { _ in
             let linked = paths.linked(plainCode: copies, names: names, marks: drawn.contains, asCode: { !drawn.contains($0) }) { there.contains($0) }.markdown
-            return MarkdownContent(SingleTildeEscape.apply(copies ? CodeCopyMarkdown.linked(linked) : linked))
+            return MarkdownContent(lines: copies ? CodeCopyMarkdown.linked(linked) : linked)
         }
     }
 }
@@ -2081,7 +2104,7 @@ nonisolated struct AssistantRowText {
         // closes (`CJKEmphasis`, #3863); links end where `Links` says, not at the next space; formulas as pictures.
         let source = Links.markdown(MathMarkdown.rewrite(CJKEmphasis.apply(InlineCodeGap.apply(ReplyImages.apply(ReplyBreaks.apply(text))))))
         drawsFormulas = source.contains("](\(MathMarkdown.scheme):")
-        markdown = MarkdownContent(SingleTildeEscape.apply(source))
+        markdown = MarkdownContent(lines: source)
         let paths = PathMarkdown(source)
         self.paths = paths
         let files = FilePaths.find(in: text)

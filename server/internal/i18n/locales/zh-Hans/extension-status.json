@@ -111,6 +111,7 @@
   "operation_failed": "扩展操作失败了",
   "view_invalid": "扩展返回的界面无法显示",
   "auth_failed": "扩展的登录请求未能完成",
+  "sandbox_harmony": "鸿蒙电脑不支持 Linux 命名空间沙箱",
   "sandbox_no_bwrap": "机器上没有 bwrap（bubblewrap）",
   "sandbox_bwrap_start": "bwrap 起不来沙箱：{err}",
   "sandbox_no_exec": "机器上没有 sandbox-exec",

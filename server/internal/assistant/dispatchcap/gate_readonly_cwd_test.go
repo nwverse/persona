@@ -72,10 +72,22 @@ func TestSubdirDriftInspectionIsAutoProven(t *testing.T) {
 
 func TestCDChainInspectionIsAutoProven(t *testing.T) {
 	f := newCwdProofFixture(t)
-	for _, command := range []string{"cd sub && git status", "cd sub && ls", "cd sub && cat a.go", "cd sub && pwd"} {
+	for _, command := range []string{"cd sub && git status", "cd sub && ls", "cd sub && cat a.go", "cd sub && pwd", "pwd; cd sub && cat a.go"} {
 		safe, ask := composedInspection(t, f, command, f.root)
 		if !safe || ask {
 			t.Fatalf("cd chain %q: safe=%v ask=%v, want auto-proven inspection", command, safe, ask)
+		}
+	}
+	// Semicolon and newline chains after cd are never auto-proven, even if a
+	// node reports readProven=true, because a runtime cd failure leaves the
+	// suffix executing in the original cwd.
+	for _, command := range []string{"cd sub; cat a.go", "cd sub\ncat a.go", "cd sub && ls; cat a.go"} {
+		if safe, _ := composedInspection(t, f, command, f.root); safe {
+			t.Fatalf("semicolon/newline cd chain %q unexpectedly auto-proven", command)
+		}
+		ix := cwdInteraction(command, f.root, f.root)
+		if inspection, _, _ := BashInspectionWithNodeProof(ix, false, true, false); inspection {
+			t.Fatalf("Hub independently allowed semicolon/newline cd chain %q with forged readProven", command)
 		}
 	}
 }

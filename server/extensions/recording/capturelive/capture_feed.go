@@ -217,6 +217,9 @@ func (f *feedConn) handleEnd(frame feedFrame) bool {
 			return false
 		}
 	}
+	closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(f.ctx), 5*time.Second)
+	_ = f.s.CloseLiveTranscription(closeCtx, f.id)
+	closeCancel()
 	// Terminal end ack carries the end timestamp (Wave C1a ordering).
 	if err := f.writeEvent(feedEvent{Type: "ack", At: at}); err != nil {
 		return false

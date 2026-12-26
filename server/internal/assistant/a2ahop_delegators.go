@@ -39,9 +39,6 @@ func (s *Service) a2aAllowed(ctx context.Context, cfg assistantwire.A2AConfig, r
 func (s *Service) a2aEndpointAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef, allowSubagent bool) bool {
 	return s.a2aHop.A2AEndpointAllowed(ctx, cfg, ref, allowSubagent)
 }
-func (s *Service) a2aTaskEndpointAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef, t *a2aTask) bool {
-	return s.a2aHop.A2ATaskEndpointAllowed(ctx, cfg, ref, t)
-}
 func (s *Service) a2aToolAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef) bool {
 	return s.a2aHop.A2AToolAllowed(ctx, cfg, ref)
 }
@@ -64,14 +61,8 @@ func (s *Service) a2aSessionsOn(ctx context.Context, machine string) []proto.Ses
 func (s *Service) a2aSave(ctx context.Context, st a2aStore, t *a2aTask) error {
 	return s.a2aHop.A2ASave(ctx, st, t)
 }
-func (s *Service) a2aValidateSendOpts(ctx context.Context, c a2aCaller, opts a2aSendOpts) (a2aSendOpts, error) {
-	return s.a2aHop.A2AValidateSendOpts(ctx, c, opts)
-}
 func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, to a2aRef, id string, contextID string, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
 	return s.a2aHop.A2AStart(ctx, st, cfg, c, to, id, contextID, text, wake, launch, sendOpts...)
-}
-func (s *Service) a2aLaunchPermissionMode(ctx context.Context, caller a2aRef, requested string) (string, error) {
-	return s.a2aHop.A2ALaunchPermissionMode(ctx, caller, requested)
 }
 func (s *Service) a2aGet(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, id string) (*a2aTask, error) {
 	return s.a2aHop.A2AGet(ctx, st, cfg, c, id)
@@ -82,8 +73,8 @@ func (s *Service) a2aTaskVisible(ctx context.Context, cfg assistantwire.A2AConfi
 func (s *Service) a2aMutate(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, id string, change func(*a2aTask) (bool, error)) (*a2aTask, error) {
 	return s.a2aHop.A2AMutate(ctx, st, cfg, c, id, change)
 }
-func (s *Service) a2aContinueWithPlan(ctx context.Context, t *a2aTask, id string, text string) (bool, error) {
-	return s.a2aHop.A2AContinueWithPlan(ctx, t, id, text)
+func (s *Service) a2aContinueTask(ctx context.Context, st a2aStore, cfg assistantwire.A2AConfig, c a2aCaller, taskID, id, text string, opts a2ahop.ContinueOpts) (*a2aTask, error) {
+	return s.a2aHop.A2AContinueTask(ctx, st, cfg, c, taskID, id, text, opts)
 }
 func (s *Service) DispatchCollabTurn(ctx context.Context, req collabwire.TurnDispatchRequest, live func(context.Context) error) (collabwire.TurnDispatchOutput, error) {
 	return s.a2aHop.DispatchCollabTurn(ctx, req, live)
@@ -406,15 +397,15 @@ func a2aResumeAllowed(sess proto.Session, allowSubagent bool) bool {
 	return a2ahop.ResumeAllowed(sess, allowSubagent)
 }
 
-func a2aCheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
-	return a2ahop.CheckRetry(t, err, to, contextID, text, wake, launch, sendOpts...)
-}
-
 func a2aAppendOnce(t *a2aTask, ev a2aEvent) (bool, error) { return a2ahop.AppendOnce(t, ev) }
 
 func a2aReturn(t *a2aTask, ev a2aEvent) a2aEvent { return a2ahop.Return(t, ev) }
 
 func a2aContinue(t *a2aTask, id, text string) (bool, error) { return a2ahop.Continue(t, id, text) }
+
+func a2aReport(t *a2aTask, sender a2aRef, id, state, text string) (bool, error) {
+	return a2ahop.Report(t, sender, id, state, text)
+}
 
 func a2aCancel(t *a2aTask) (bool, error) { return a2ahop.Cancel(t) }
 
@@ -433,7 +424,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 			st := s.settings(ctx)
 			return a2ahop.SettingsView{
 				Main:                      st.Main,
-				OrchestrationPolicy:       st.OrchestrationPolicy,
+				RelayMaxHops:              st.relayHopLimit(),
 				RelayNoInterruptOwnerTurn: st.RelayNoInterruptOwnerTurn,
 			}
 		},
@@ -642,8 +633,6 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		RecordSessionContentTaint: func(machine, session string, ct *proto.ContentTaint) {
 			s.autonomyEngine().SetSessionContentTaint(s.canonical(machine), session, ct, time.Now())
 		},
-		DispatchAdmitLock:     func() { s.dispatch.admit.Lock() },
-		DispatchAdmitUnlock:   func() { s.dispatch.admit.Unlock() },
 		AgentStartListTimeout: func() time.Duration { return agentStartListTimeout },
 		StartResultUnknown:    func(err error) bool { return startResultUnknown(err) },
 		SendUnknown:           func(err error) bool { return sendUnknown(err) },
@@ -652,6 +641,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		A2ACanSendMessage: func(ctx context.Context, from, to a2ahop.Ref, text string) error {
 			return s.a2aCanSendMessage(ctx, from, to, text)
 		},
+		RefusalStops: s.refusalStops,
 		OwnerTurnActive: func(sessionID string, now time.Time) bool {
 			if sessionID == "" {
 				return false
@@ -800,7 +790,7 @@ func newA2AHopPorts(s *Service) assembly.A2AHopPorts {
 		},
 		QueuedFor: func(id string) int { return s.queuedFor(id) },
 		RelayDelivered: func(ctx context.Context, to string, m a2ahop.Conv) {
-			s.relayDelivered(ctx, to, fromHopConv(m))
+			s.relayDeliveredWithLater(ctx, to, fromHopConv(m), false)
 		},
 		QueueFind: func(id string, pred func(a2ahop.Conv) bool) (a2ahop.Conv, bool) {
 			b := &s.relays

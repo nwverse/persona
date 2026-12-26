@@ -58,6 +58,10 @@ const DismissedWithdrawn = "withdrawn"
 // (Resolution.Outcome). Only the manager sets it.
 const DismissedCleared = "cleared"
 
+// DismissedUnreadable is the Reason of a Dismiss for a terminal's card taken down because that terminal cannot be read:
+// nobody answered it, and it may still be asked there. Only the manager sets it.
+const DismissedUnreadable = "unreadable"
+
 // AskedWithoutWaiting: ix is the assistant's ask_user raised with wait false (#4928, docs/assistant/assistant.md
 // "Asking without holding the turn"): its turn ended when the card went up, so no turn is held behind it. It is the
 // one ask_user card that is Resumable (a waiting one lives in the manager's memory and is not).
@@ -77,13 +81,13 @@ func (ix Interaction) UnwaitedAcrossRestart() bool {
 
 // OneTapQuestion is the question ix asks when one tap may answer it without opening the app (a notification's
 // options, a to-do's row): a question card with exactly one question, options to choose from and no fields or context,
-// not raised in a Just me turn (whose push says nothing of what it asks), and whose asker did not say going ahead
-// cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first). A space conversation's card
-// is never answered so either; only the hub and the manager can tell one (identity.InSpace on its cwd), and each
-// checks it beside this. False otherwise.
+// not raised in a Just me turn (whose push says nothing of what it asks) nor only to read (TerminalOnly), and whose
+// asker did not say going ahead cannot be undone (cannotUndo: an answer that cannot be taken back needs a look first).
+// A space conversation's card is never answered so either; only the hub and the manager can tell one (identity.InSpace
+// on its cwd), and each checks it beside this. False otherwise.
 func (ix Interaction) OneTapQuestion() (Question, bool) {
 	if ix.Kind != IxQuestion || ix.ToolName == "persona_session_review" || len(ix.Questions) != 1 || len(ix.Fields) > 0 || len(ix.Questions[0].Options) == 0 ||
-		len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.HasOptionPreview() || ix.HasVoiceLintHardBlocks() || ix.Private || ix.cannotUndo() {
+		ix.TerminalOnly || len(ix.ContextView) > 0 || ix.HasQuestionBody() || ix.HasOptionPreview() || ix.HasVoiceLintHardBlocks() || ix.Private || ix.cannotUndo() {
 		return Question{}, false
 	}
 	return ix.Questions[0], true
@@ -333,8 +337,13 @@ func editTodoIDs(key string, v any, edit func(id string) string) any {
 
 type Interaction struct {
 	// CanAttachReceipt advertises a tool-result hook for this specific card.
-	CanAttachReceipt          bool            `json:"can_attach_receipt,omitempty"`
-	TerminalOnly              bool            `json:"terminal_only,omitempty"`
+	CanAttachReceipt bool `json:"can_attach_receipt,omitempty"`
+	// TerminalOnly marks a card to read: only the place that asked takes its answer. The apps lock it and the hub
+	// refuses an answer (terminal_only).
+	TerminalOnly bool `json:"terminal_only,omitempty"`
+	// AnswerIn names the app that takes the answer of a TerminalOnly card, for the line that says where to give it.
+	// Absent: the agent's own terminal or app.
+	AnswerIn                  AnswerApp       `json:"answer_in,omitempty"`
 	NodeQuestionID            CodexQuestionID `json:"node_question_id,omitempty"` // hub-assigned original id when two machines report the same native card
 	NativeQuestionIndices     []int           `json:"native_question_indices,omitempty"`
 	QuestionSourceUnavailable bool            `json:"question_source_unavailable,omitempty"`
@@ -734,4 +743,27 @@ type Resolution struct {
 	ApprovalID string `json:"approval_id,omitempty"`
 	// Values are the card's Fields as filled in on the phone, by key.
 	Values map[string]string `json:"values,omitempty"`
+}
+
+// ValidSupervisorPermissionDecision reports whether an attributed assistant
+// answer is a one-shot allow or a non-interrupting decline. In particular, a
+// cancel action is never a decline, and a decline is valid only when the
+// runtime explicitly offered that decision.
+func (r Resolution) ValidSupervisorPermissionDecision(declineSupported bool) bool {
+	if r.AnsweredBy != AnsweredByAssistant || r.Allow == nil || r.Always || r.AlwaysAllow != nil ||
+		r.Remembered || r.Cancel || r.Dismiss || r.Late || r.Feedback != "" || len(r.Values) != 0 ||
+		len(r.Answers) != 0 || len(r.Content) != 0 || len(r.Keys) != 0 || len(r.Options) != 0 ||
+		r.Option != "" || r.Text != "" || r.EditedText != "" || r.SelectedSender != "" || r.Approve != nil {
+		return false
+	}
+	switch r.Action {
+	case "":
+		return *r.Allow || declineSupported
+	case "accept":
+		return *r.Allow
+	case "decline":
+		return !*r.Allow && declineSupported
+	default:
+		return false
+	}
 }

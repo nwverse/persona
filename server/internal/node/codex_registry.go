@@ -19,7 +19,9 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -287,7 +289,7 @@ func (n *Node) registerCodex(home, thread, path string) string {
 func (n *Node) registerCodexAssistant(home, thread, path string) string {
 	home = stripWinExtendedPath(home)
 	path = stripWinExtendedPath(path)
-	if !rolloutUUID(thread) || path != "" && !codexAssistantRolloutIn(home, path) {
+	if !rolloutUUID(thread) || path != "" && !codexhome.AssistantRolloutIn(home, path) {
 		return ""
 	}
 	id := n.registerCanonicalCodex(home, thread, path)
@@ -574,7 +576,7 @@ func (n *Node) discoverCodex() {
 		if n.codexDirBlocked(home) || n.codexTemporaryHome(home) || !n.codexHomeReadable(home, deadline) {
 			continue
 		}
-		if codexDaemonSocketGone(home) != nil {
+		if codexdaemon.SocketGone(home, nil) != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			err := n.healCodexDaemonSocket(ctx, home)
 			cancel()
@@ -583,8 +585,8 @@ func (n *Node) discoverCodex() {
 			}
 		}
 		socket := filepath.Join(home, "app-server-control", "app-server-control.sock")
-		// 0.163's socket is an alias to one in a shared private directory (codexSocketPath).
-		if p, err := codexSocketPath(socket); err != nil {
+		// 0.163's socket is an alias to one in a shared private directory (codexdaemon.SocketPath).
+		if p, err := codexdaemon.SocketPath(socket); err != nil {
 			continue
 		} else if st, err := os.Lstat(p); err == nil && st.Mode()&os.ModeSocket != 0 {
 			endpoint := "unix://" + socket
@@ -666,7 +668,7 @@ func (n *Node) runCodex(ctx context.Context) {
 	var hookHomes []string
 	for {
 		// Also scan right after the Claude scan took a newer process snapshot, so both share one walk of /proc.
-		if time.Since(scanAt) >= 30*time.Second || procSnapshotAfter(scanAt) {
+		if time.Since(scanAt) >= 30*time.Second || hostproc.ProcSnapshotAfter(scanAt) {
 			n.discoverCodex()
 			scanAt = time.Now()
 			n.pruneCodexHooks(scanAt)
@@ -779,7 +781,7 @@ func heldTurnStalled(m quickMeta, path string, pass *codexListPass) bool {
 
 // codexSharedReadOnlyReason explains why a rollout held by a shared --listen app-server could not be joined live.
 func (n *Node) codexSharedReadOnlyReason(home, endpoint string) string {
-	if endpoint == codexhome.ControlEndpoint(home) && codexDaemonSocketGone(home) != nil {
+	if endpoint == codexhome.ControlEndpoint(home) && codexdaemon.SocketGone(home, nil) != nil {
 		return i18n.T(i18n.Default, "codex-history.shared_socket_gone")
 	}
 	diag := codexDiagNone
@@ -865,7 +867,7 @@ type codexListPass struct {
 	// looks is the missLook by Codex home that rolloutPathIn checks each thread with no rollout against.
 	looks map[string]*missLook
 	// titles pins the published title snapshot for each Codex home used by this pass.
-	titles map[string]*threadTitleSnapshot
+	titles map[string]*codexhistory.TitleSnapshot
 	// checkedRolloutPaths records the homes checked before following an already known rollout path.
 	checkedRolloutPaths map[string]bool
 	// agentKinds maps a session id listed in this pass to its row's agent kind. Transcript lookup uses it to skip a TRAE
@@ -1000,9 +1002,6 @@ func (p *codexListPass) useRolloutRefresh(home string, refresh *rolloutRefresh) 
 	if p == nil || refresh == nil {
 		return codexHomeFailure{reason: codexHomeCacheBusy}
 	}
-	if refresh.previous == nil {
-		return codexHomeFailure{reason: codexHomeNoRolloutSnapshot, refresh: refresh}
-	}
 	if failure := p.index.rolloutSnapshotFailure(home, refresh); failure.reason != "" {
 		return failure
 	}
@@ -1010,7 +1009,7 @@ func (p *codexListPass) useRolloutRefresh(home string, refresh *rolloutRefresh) 
 	return codexHomeFailure{}
 }
 
-func (p *codexListPass) pinRolloutSnapshot(home string, snapshot *rolloutSnapshot, titles *threadTitleSnapshot) {
+func (p *codexListPass) pinRolloutSnapshot(home string, snapshot *rolloutSnapshot, titles *codexhistory.TitleSnapshot) {
 	if p.rolloutSnapshots == nil {
 		p.rolloutSnapshots = make(map[string]*rolloutSnapshot)
 	}
@@ -1018,7 +1017,7 @@ func (p *codexListPass) pinRolloutSnapshot(home string, snapshot *rolloutSnapsho
 	p.markRefreshingRollouts(home, titles)
 }
 
-func (p *codexListPass) markRefreshingRollouts(home string, titles *threadTitleSnapshot) {
+func (p *codexListPass) markRefreshingRollouts(home string, titles *codexhistory.TitleSnapshot) {
 	if p.refreshingHomes == nil {
 		p.refreshingHomes = make(map[string]bool)
 	}
@@ -1077,7 +1076,7 @@ type listPathLinks struct {
 func newCodexListPass() *codexListPass {
 	return &codexListPass{real: map[string]string{}, stats: map[string]codexStat{}, evalPath: filepath.EvalSymlinks, statPath: os.Stat, desktop: map[string]bool{},
 		desktopRun: map[string]bool{}, paginated: map[string]map[string]codexAppThread{}, apps: map[string]*codexAppState{},
-		looks: map[string]*missLook{}, desktopQueue: map[string]string{}, titles: map[string]*threadTitleSnapshot{}}
+		looks: map[string]*missLook{}, desktopQueue: map[string]string{}, titles: map[string]*codexhistory.TitleSnapshot{}}
 }
 
 func (p *codexListPass) realPath(path string) string {

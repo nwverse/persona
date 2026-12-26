@@ -23,6 +23,7 @@ func MergeNodeSession(newer *NodeSession, older NodeSession) {
 	if len(jsonOrNil(newer.MCPPolicy)) == 0 {
 		newer.MCPPolicy = older.MCPPolicy
 	}
+	newer.OpeningFreeze = mergeOpeningFreeze(older.OpeningFreeze, newer.OpeningFreeze)
 	newer.CreationID = firstNonEmpty(newer.CreationID, older.CreationID)
 	newer.TodoCreationID = firstNonEmpty(newer.TodoCreationID, older.TodoCreationID)
 	newer.Incarnation = firstNonEmpty(newer.Incarnation, older.Incarnation)
@@ -111,6 +112,21 @@ func MergeNodeSession(newer *NodeSession, older NodeSession) {
 	}
 	newer.SegmentInputs = mergeSegmentInputs(older.SegmentInputs, newer.SegmentInputs)
 	newer.ContentTaint = newer.ContentTaint.Clone()
+	if newer.BoundaryConstraints.Active() {
+		if norm, err := newer.BoundaryConstraints.Normalize(); err == nil {
+			newer.BoundaryConstraints = norm
+		} else {
+			newer.BoundaryConstraints = newer.BoundaryConstraints.Clone()
+		}
+	} else if older.BoundaryConstraints.Active() {
+		if norm, err := older.BoundaryConstraints.Normalize(); err == nil {
+			newer.BoundaryConstraints = norm
+		} else {
+			newer.BoundaryConstraints = older.BoundaryConstraints.Clone()
+		}
+	} else {
+		newer.BoundaryConstraints = nil
+	}
 }
 
 // firstNonEmpty matches the SQL terms that keep an existing non-empty value and accept the incoming
@@ -178,4 +194,30 @@ func discussionRevision(raw string) int64 {
 		return 0
 	}
 	return max(0, header.Revision)
+}
+
+func mergeOpeningFreeze(older, newer json.RawMessage) json.RawMessage {
+	o, n := jsonOrNil(older), jsonOrNil(newer)
+	if len(n) == 0 {
+		return o
+	}
+	if len(o) == 0 {
+		return n
+	}
+	var oh, nh struct {
+		Revision     int64 `json:"revision"`
+		NeedsRefresh bool  `json:"needs_refresh"`
+	}
+	_ = json.Unmarshal(o, &oh)
+	_ = json.Unmarshal(n, &nh)
+	if nh.Revision > oh.Revision {
+		return n
+	}
+	if oh.Revision > nh.Revision {
+		return o
+	}
+	if oh.NeedsRefresh && !nh.NeedsRefresh {
+		return o
+	}
+	return n
 }

@@ -382,6 +382,9 @@ type Usage struct {
 	Calls      int    `json:"calls"`
 	CacheRead  int    `json:"cache_read,omitempty"`
 	CacheWrite int    `json:"cache_write,omitempty"`
+	// JournalSeq is the last record of the daily usage journal (curate/usage_journal.go) this row holds
+	// (RecordJournaled); zero when it holds none.
+	JournalSeq int64 `json:"journal_seq,omitempty"`
 }
 
 // State is everything.
@@ -524,6 +527,9 @@ type State struct {
 
 	// readOnlyProjection is set on immutable CoW snapshots returned by Store.ReadProjection.
 	readOnlyProjection bool
+	// proposalsSlimmed is set on serving projections where proposals were cleared
+	// or stripped to lightweight display summaries without Change/Detail/Evidence/ApplyLog.
+	proposalsSlimmed bool
 	// typeRenames lazily caches per-facet TypeDef rename maps on this State
 	// instance (pointer keeps State value-copyable; GC'd with State).
 	typeRenames *typeRenameCache
@@ -532,14 +538,18 @@ type State struct {
 	// decoded with (cleared once its sidecars are loaded); evSidecar is the evidence sidecar the entries' complete
 	// evidence comes from; evLazy tracks externalized entries left on disk (count + ClaimsSeenDigest) so
 	// State.EntryEvidence reads them on demand and ClaimsReadable validates without disk I/O.
-	splitMark          *splitCoreMark
-	evSidecar          *evidenceSidecar
-	evLazy             map[string]lazyEvidenceMeta
-	hotSidecar         *hotEntriesSidecar
-	msSidecar          *memberSummarySidecar
-	msLazy             map[string]msLazyMeta
-	coldLazy           map[string]coldLazyMeta
-	transient          *serveTransientCache
+	splitMark  *splitCoreMark
+	evSidecar  *evidenceSidecar
+	evLazy     map[string]lazyEvidenceMeta
+	hotSidecar *hotEntriesSidecar
+	msSidecar  *memberSummarySidecar
+	msLazy     map[string]msLazyMeta
+	coldLazy   map[string]coldLazyMeta
+	transient  *serveTransientCache
+	// readCache is the shared byte-bounded read-through cache for sidecar
+	// values. All snapshots derived from one open store share the pointer so
+	// the 12 MiB budget counts once per store, not once per projection.
+	readCache          *serveReadCache
 	graphHot           *GraphHotIndex
 	latestFunnelDay    string
 	latestFunnelToks   map[string]int
@@ -554,6 +564,12 @@ func (s *State) IsProjection() bool {
 	return s != nil && s.readOnlyProjection
 }
 
+// ProposalsSlimmed reports whether s is a serving projection whose Proposals
+// were cleared or reduced to lightweight display summaries without full payloads.
+func (s *State) ProposalsSlimmed() bool {
+	return s != nil && s.proposalsSlimmed
+}
+
 // AttachQuoteSidecar attaches a read-only QuoteSidecar at path to s (used by offline loaders so QuoteOf resolves
 // externalized quotes identically to online Store.Open without modifying files on disk).
 func (s *State) AttachQuoteSidecar(path string) {
@@ -561,6 +577,9 @@ func (s *State) AttachQuoteSidecar(path string) {
 		return
 	}
 	s.quotes = NewQuoteSidecar(path)
+	if s.readCache != nil {
+		s.quotes.attachReadCache(s.readCache)
+	}
 }
 
 // ShareQuoteSidecar shares src's attached QuoteSidecar with s (used by time-sliced state projections so QuoteOf
@@ -805,6 +824,12 @@ type Store struct {
 	// stagedKBCache is the daily pass's project-cache update, consumed once by the Stage 5 ledger write.
 	// Guarded by saveMu, like split.
 	stagedKBCache *KBProjectsCache
+	// kbProjectsLoaded and kbProjects hold the last loaded or committed authoritative Exits.Projects list
+	// (sealed immutable), guarded by saveMu so out-of-band cache updates can restore a missing ledger file
+	// without taking mu or racing with State mutations.
+	kbProjectsLoaded bool
+	kbProjects       []entry.KBProject
+	kbWrites         atomic.Int64
 	// evidenceScrubSeq counts scrubs (forgotten sources, redacted secrets): the next split save compacts the evidence
 	// sidecar so no superseded record keeps what was removed.
 	evidenceScrubSeq atomic.Uint64
@@ -947,6 +972,8 @@ func OpenWithOptions(dir string, opts OpenOptions) (*Store, error) {
 	}
 	st.quoteSidecar = NewQuoteSidecar(st.quotesSidecarPath())
 	st.S.quotes = st.quoteSidecar
+	st.S.ensureReadCacheLocked()
+	st.S.wireReadCacheToSidecars()
 	if ld, _, lerr := OpenLiveDelta(dir); lerr == nil {
 		st.liveDelta = ld
 	}
@@ -1066,6 +1093,12 @@ func (s *Store) loadStateLocked() error {
 	s.recBase = maps.Clone(s.S.DirtyRecordings)
 	s.loadFastSeenOnOpen()
 	s.S.InternStrings()
+	if s.S != nil && s.S.Exits != nil {
+		s.kbProjects = entry.SealKBProjects(s.S.Exits.Projects)
+	} else {
+		s.kbProjects = nil
+	}
+	s.kbProjectsLoaded = true
 	return nil
 }
 
@@ -1147,6 +1180,10 @@ func (s *State) init(now time.Time) {
 	if s.transient == nil {
 		s.transient = &serveTransientCache{}
 	}
+	if s.readCache == nil {
+		s.readCache = newServeReadCache()
+	}
+	s.wireReadCacheToSidecars()
 	if s.Exits.Files == nil {
 		s.Exits.Files = map[string]*entry.ExitFile{}
 	}
@@ -1221,6 +1258,7 @@ func (s *State) Clone(now time.Time) (*State, error) {
 		}
 	}
 	out.transient = &serveTransientCache{}
+	out.readCache = s.readCache
 	out.graphHot = s.graphHot
 	if s.Graph == nil && s.graphHot != nil {
 		out.Graph = nil
@@ -1238,7 +1276,7 @@ func (s *State) Clone(now time.Time) (*State, error) {
 func (s *Store) Lock()   { s.mu.Lock() }
 func (s *Store) Unlock() { s.mu.Unlock() }
 
-// Close releases any long-lived sidecar file handles held by the store (such as QuoteSidecar and entries sidecars).
+// Close releases any long-lived sidecar file handles held by the store (such as QuoteSidecar and entries/evidence sidecars).
 func (s *Store) Close() error {
 	if s == nil {
 		return nil
@@ -1246,6 +1284,9 @@ func (s *Store) Close() error {
 	var firstErr error
 	s.saveMu.Lock()
 	if s.split != nil {
+		if s.split.ev != nil {
+			_ = s.split.ev.Close()
+		}
 		if s.split.hot != nil {
 			_ = s.split.hot.Close()
 		}
@@ -1679,20 +1720,55 @@ func (s *Store) Record(day, step string, in, out int) {
 
 // RecordCache keeps token usage and its cache portions by day and step (model.CacheUsage).
 func (s *Store) RecordCache(day, step string, in, out, cacheRead, cacheWrite int) {
-	_ = s.ensureLedgerLoadedLocked(LedgerDomainTelemetry)
-	s.MarkLedgerDirty(LedgerDomainTelemetry)
+	s.RecordJournaled(day, step, in, out, cacheRead, cacheWrite, 0)
+}
+
+// UsageJournalSeq is the last usage journal record any row holds: the journal numbers its next ones above it. Call it
+// with the store's lock held.
+func (s *Store) UsageJournalSeq() (int64, error) {
+	release, err := s.AcquireLedger(LedgerDomainTelemetry)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	var last int64
 	for _, u := range s.S.Usage {
-		if u.Day == day && u.Step == step {
-			u.In += in
-			u.Out += out
-			u.CacheRead += cacheRead
-			u.CacheWrite += cacheWrite
-			u.Calls++
-			return
+		if u != nil {
+			last = max(last, u.JournalSeq)
 		}
 	}
-	s.S.Usage = append(s.S.Usage, &Usage{Day: day, Step: step, In: in, Out: out, Calls: 1,
-		CacheRead: cacheRead, CacheWrite: cacheWrite})
+	return last, nil
+}
+
+// RecordJournaled is RecordCache for a call that is also record seq of the usage journal (zero: in no journal). A
+// record its row already holds is skipped, so the journal can be noted again whatever part of it reached the state
+// before; its records come in order. It reports whether the call was noted.
+func (s *Store) RecordJournaled(day, step string, in, out, cacheRead, cacheWrite int, seq int64) bool {
+	_ = s.ensureLedgerLoadedLocked(LedgerDomainTelemetry)
+	var row *Usage
+	for _, u := range s.S.Usage {
+		if u.Day == day && u.Step == step {
+			row = u
+			break
+		}
+	}
+	if seq > 0 && row != nil && seq <= row.JournalSeq {
+		return false
+	}
+	s.MarkLedgerDirty(LedgerDomainTelemetry)
+	if row == nil {
+		row = &Usage{Day: day, Step: step}
+		s.S.Usage = append(s.S.Usage, row)
+	}
+	row.In += in
+	row.Out += out
+	row.CacheRead += cacheRead
+	row.CacheWrite += cacheWrite
+	row.Calls++
+	if seq > 0 {
+		row.JournalSeq = seq
+	}
+	return true
 }
 
 // ItemsBy returns items in a stable order (by last seen, newest first).
@@ -1766,6 +1842,14 @@ func (s *Store) Replace(ns *State) {
 	if qs := s.ensureQuoteSidecar(); qs != nil {
 		s.S.quotes = qs
 	}
+	var kbProjects []entry.KBProject
+	if s.S != nil && s.S.Exits != nil {
+		kbProjects = entry.SealKBProjects(s.S.Exits.Projects)
+	}
+	s.saveMu.Lock()
+	s.kbProjects = kbProjects
+	s.kbProjectsLoaded = true
+	s.saveMu.Unlock()
 }
 
 // RecallDays is how many days of enkeep_recall counts are kept.

@@ -136,6 +136,7 @@ type dueChecks struct {
 	blocked   func(Task) bool
 	backoff   func(Task) (bool, bool)
 	busy      func(*Task, map[string]time.Time) bool
+	refused   func(Task) bool // the conversation's latest turn was refused, so the run waits
 	ownerHold func(Task, time.Time) time.Duration
 	retire    func(Task) bool
 }
@@ -212,6 +213,13 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 		}
 		return false
 	}
+	refused := func(t *Task) bool {
+		if checks.refused == nil || !checks.refused(*t) {
+			return false
+		}
+		held[t.ID] = now.Add(busyHoldPoll)
+		return true
+	}
 	waits := func(t *Task, due time.Time) bool {
 		h := checks.ownerHold(*t, due)
 		if h > 0 {
@@ -274,7 +282,7 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 			first, next := t.CalendarDue(now, loc)
 			// A source conversation already running a turn (or starting one) holds the due task without consuming
 			// Enabled or advancing At; SessionsUpdated wakes this loop the moment the session goes idle.
-			if next.IsZero() || busyHold(t) || (!t.calendarThrough().IsZero() && waits(t, first)) {
+			if next.IsZero() || busyHold(t) || (!t.calendarThrough().IsZero() && waits(t, first)) || t.withinCatchUp(next, now) && refused(t) {
 				continue
 			}
 			t.Started(now)
@@ -288,14 +296,14 @@ func (sc *Schedule) planDue(now time.Time, loc *time.Location, checks dueChecks)
 					BackoffSkipped: next.Before(t.FailureBackoffUntil) || next.Before(emptyUntil)})
 			}
 		case RepeatOnce:
-			if t.At.After(now) || busyHold(t) || waits(t, t.At) {
+			if t.At.After(now) || busyHold(t) || waits(t, t.At) || refused(t) {
 				continue
 			}
 			due = append(due, dueTask{t: *t, due: t.At})
 			t.Started(now)
 			t.Enabled, changed = false, true
 		case RepeatInterval:
-			if t.At.After(now) || busyHold(t) || waits(t, t.At) {
+			if t.At.After(now) || busyHold(t) || waits(t, t.At) || refused(t) {
 				continue
 			}
 			due = append(due, dueTask{t: *t, due: t.At})

@@ -3,18 +3,29 @@ import { describe, expect, it } from "vitest";
 import { canReplayPlacementEdits } from "./ui-placements-edits";
 import { projectUIPlacements } from "./ui-placements-projection";
 import {
+  parseUIPlacementCountRule,
+  parseUIPlacementHost,
   parseUIPlacementLeaf,
+  parseUIPlacementPlanChangeState,
+  parseUIPlacementPlanSourceKind,
+  parseUIPlacementRejectCode,
+  parseUIPlacementResolvedSource,
+  parseUIPlacementTimelineClassID,
+  parseUIPlacementTimelinePosition,
   parseUIPlacementVisibility,
   uIPlacementID,
   uIPlacementScope,
   UIPLACEMENT_OP_OPS,
   type UIPlacementBucket,
+  type UIPlacementHost,
   type UIPlacementInvalidation,
   type UIPlacementLayout,
   type UIPlacementPatch,
+  type UIPlacementPlan,
   type UIPlacementRecommendation,
   type UIPlacementReceipt,
   type UIPlacementRejection,
+  type UIPlacementResolvedBucket,
   type UIPlacementScope,
   type UIPlacementVisibility,
 } from "./ui-placements-wire";
@@ -57,12 +68,66 @@ function expectProjection(layout: UIPlacementLayout, recommendation: UIPlacement
 const legacy = fixture<WireCase>("wire");
 const presentation = fixture<{ input: { recommendation: UIPlacementRecommendation; patch: UIPlacementPatch } }>("entry-presentation");
 const timeline = fixture<{ input: { patch: UIPlacementPatch } }>("timeline");
+const resolvedFixture = fixture<{ name: string; input: { host: UIPlacementHost }; expected: { resolved: UIPlacementResolvedBucket[] } }>("resolve");
+const planFixture = fixture<{ name: string; input: { patch: UIPlacementPatch }; expected: { plan: UIPlacementPlan; rejection: UIPlacementRejection } }>("plan");
+const timelineCompat = fixture<{ name: string; input: { layout: UIPlacementLayout; patch: UIPlacementPatch }; expected: { already_adopted_rejection: UIPlacementRejection } }>("timeline-compat");
 const upgrades = fixture<UpgradeCase>("upgrades");
 
 describe("optional UI placements", () => {
-  it("covers every named operation across V1 and entry presentation", () => {
-    const tags = [...legacy, ...presentation, ...timeline].flatMap(({ input }) => input.patch.operations.map(({ op }) => op));
+  it("covers every named operation across V1, entry presentation, timeline and convergence contracts", () => {
+    const tags = [...legacy, ...presentation, ...timeline, ...planFixture, ...timelineCompat].flatMap(({ input }) =>
+      input.patch.operations.map(({ op }) => op),
+    );
     expect(new Set(tags)).toEqual(new Set(UIPLACEMENT_OP_OPS));
+  });
+
+  it("reads the shared resolve, plan and timeline-compat contract fixtures", () => {
+    for (const sample of resolvedFixture) {
+      expect(parseUIPlacementHost(sample.input.host)).toBe(sample.input.host);
+      for (const bucket of sample.expected.resolved) {
+        expect(parseUIPlacementCountRule(bucket.count_rule)).toBe(bucket.count_rule);
+        for (const entry of bucket.entries) {
+          expect(parseUIPlacementVisibility(entry.visibility)).toBe(entry.visibility);
+          expect(parseUIPlacementResolvedSource(entry.source)).toBe(entry.source);
+        }
+      }
+    }
+    const snapshot = legacy[0].input;
+    for (const sample of planFixture) {
+      expect(parseUIPlacementPlanSourceKind(sample.expected.plan.source.kind)).toBe(sample.expected.plan.source.kind);
+      const keys = new Set<string>();
+      for (const change of sample.expected.plan.changes) {
+        expect(parseUIPlacementLeaf(change.leaf)).toBe(change.leaf);
+        expect(parseUIPlacementPlanChangeState(change.state)).toBe(change.state);
+        expect(keys.has(change.key)).toBe(false);
+        keys.add(change.key);
+        if (change.leaf === "variant") {
+          expect(change.target.variant).toBeDefined();
+          expect(change.target.entry_variant).toBeUndefined();
+        }
+        if (change.leaf === "entry_variant") {
+          expect(change.target.entry_variant).toBeDefined();
+          expect(change.target.variant).toBeUndefined();
+        }
+      }
+      for (const change of sample.expected.plan.timeline_changes ?? []) {
+        expect(parseUIPlacementTimelineClassID(change.class_id)).toBe(change.class_id);
+        if (change.current !== undefined) expect(parseUIPlacementTimelinePosition(change.current)).toBe(change.current);
+        expect(parseUIPlacementTimelinePosition(change.target)).toBe(change.target);
+        expect(parseUIPlacementPlanChangeState(change.state)).toBe(change.state);
+        expect(keys.has(change.key)).toBe(false);
+        keys.add(change.key);
+      }
+      expect(parseUIPlacementLeaf("timeline_position")).toEqual({ unknown: "timeline_position" });
+      expect(parseUIPlacementRejectCode(sample.expected.rejection.code)).toBe("plan_conflict");
+      expect(sample.expected.rejection.reread).toBe(true);
+      expect(canReplayPlacementEdits(snapshot, snapshot, sample.input.patch.operations)).toBe(false);
+    }
+    for (const sample of timelineCompat) {
+      expect(sample.input.patch.operations[0]?.op).toBe("take_over_timeline");
+      expect(parseUIPlacementRejectCode(sample.expected.already_adopted_rejection.code)).toBe("revision_conflict");
+      expect(canReplayPlacementEdits(snapshot, snapshot, sample.input.patch.operations)).toBe(false);
+    }
   });
 
   it("keeps entry choices and resets distinct from the region variant", () => {

@@ -95,8 +95,9 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"meeting_bookings", "meeting_upcoming",
 		"lark_image",
 		"orca_bot_list", "orca_bot_read",
-		// personal-todos, phone, places, resource, schedule, space, subscriptions
+		// personal-todos, health device reads, phone, places, resource, schedule, space, subscriptions
 		"personal_todo_list",
+		"health_devices_query", "health_tell_list", "health_workout_receipt",
 		"phone_write_queue_list",
 		"list_places",
 		"resource_get", "resource_status",
@@ -168,10 +169,11 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"ask_user", "ask_user_withdraw",
 		"conversation_archive", "conversation_new", "conversation_rename",
 		"conversation_send", "conversation_tags_set", "conversation_unarchive",
-		"inbox_reconcile", "notify_user", "page", "urgent_call", "view_show", "view_update",
+		"inbox_reconcile", "message_react", "notify_user", "page", "urgent_call", "view_show", "view_update",
 		// entries, health, inbox, kb, mail, meeting, personal-todos, places, space
 		"decision_record",
 		"health_intake", "health_strength",
+		"health_tell_receive", "health_workout_report",
 		"inbox_move", "inbox_post",
 		"kb_update", "kb_relations",
 		"mail_move",

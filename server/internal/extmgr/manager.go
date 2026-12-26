@@ -44,12 +44,11 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/mcpwait"
+	"github.com/nwverse/persona/server/internal/lcuconfirm"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/remoteimage"
 	"github.com/nwverse/persona/server/internal/secretkey"
 	"github.com/nwverse/persona/server/internal/subscriptions"
@@ -79,12 +78,21 @@ type Options struct {
 	// ClaimedModule is the owning host adapter's exact installation contract and durable authority source for one
 	// module whose records survive package replacement. Nil keeps ordinary extension behavior.
 	ClaimedModule modapi.ClaimedModulePolicy
+	// ClaimMigration executes an explicit owner-confirmed cutover for a claimed module. Nil keeps the read-only
+	// status surface unavailable and prevents any implicit migration.
+	ClaimMigration ClaimMigrationService
 	// HostSpaceBound classifies an extension tool as a product of a host-managed builtin conversation space that
 	// has no manifest track kind. HostSpaceAdmit validates the caller's evidence and binding against the live
 	// installation and the domain's claim state. The extension manager stays domain-neutral: composition supplies
 	// both predicates; nil keeps the declarative track-kind rules only.
 	HostSpaceBound func(extensionID, toolID string) bool
 	HostSpaceAdmit func(ctx context.Context, extensionID, toolID string, call exttools.SpaceCall, binding exttools.SpaceBinding) bool
+	// HostTools lists tool names the assistant owns (built-in prompt definitions) but whose implementation the
+	// composition routes to an active claimed extension runtime. A package manifest cannot declare these names: the
+	// hub reserves their tool family for its own tools, so the composition supplies the declarations and the same
+	// HostSpaceBound/HostSpaceAdmit policy gates discovery and execution. The manager interprets neither domain names
+	// nor access values beyond the wire read/write classification.
+	HostTools func(extensionID string) []HostToolDecl
 	// Dir is the data directory (~/.persona): hub.json, extensions/ in it, and secret.key unless SecretKey says.
 	Dir string
 	// SecretKey is the manager's own key file (the built-in manager's in its directory, managerconf.OwnFile); "":
@@ -130,9 +138,9 @@ type Options struct {
 	// AudioStreamAdmission applies the Manager writer-lease gate before a migratable audio WebSocket is proxied to a
 	// candidate extension. The legacy Assistant socket applies the same gate itself. nil (tests) admits directly.
 	AudioStreamAdmission func() (release func(), ok bool)
-	// RecordingCapture returns the assistant's server-internal meeting capture port; nil when the recording module
-	// is absent or switched off (tests).
-	RecordingCapture func() recordinghost.Capture
+	// RecordingCapture returns the assistant's server-internal meeting capture port (a recordingwire.Capture);
+	// nil when recording is absent or switched off (tests).
+	RecordingCapture func() any
 	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
 	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
 	RecordingBridge func() any
@@ -145,8 +153,8 @@ type Options struct {
 	// BuiltinExecutable overrides the binary used for compiled standard extensions. Production leaves it empty and
 	// runs the current personad executable; an integration harness can point it at a separately built personad.
 	BuiltinExecutable string
-	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change.
-	// It must not block or call back into the registry; nil means no observer.
+	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change, and when the
+	// recording extension starts or stops. It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
 	// TranscriptionBridgeTarget resolves the owner's chosen transcription contribution ref and the installation
 	// identity that choice is pinned to, for the runtime-instance-scoped transcription stream seam (Wave C2c,
@@ -246,6 +254,9 @@ type Manager struct {
 
 	opts Options
 	cfg  *Config
+	// healthClaimFreeBytes is a test seam for server-side disk-capacity measurement. Production uses the manager data
+	// directory and never trusts client-supplied available_bytes.
+	healthClaimFreeBytes func() (int64, error)
 	// larkxPeerUser overrides the direct-chat peer lookup used by the
 	// same-source send guard; nil uses the concrete *db.DB inbox projection.
 	larkxPeerUser func(ctx context.Context, chatID string) (string, bool, error)
@@ -697,12 +708,7 @@ func (h *Manager) waitInteraction(ctx context.Context, ix proto.Interaction) (pr
 		return proto.Resolution{}, errAssistantOffline
 	}
 	r, err := h.opts.Ask(ctx, ix)
-	autoIx := ix
-	if ix.Kind == proto.IxQuestion {
-		if kind, ok := mcpwait.InteractionKindFrom(ctx, ix.ID); ok && kind == proto.MCPWaitApproval {
-			autoIx.Kind = proto.IxPermission
-		}
-	}
+	autoIx, _ := lcuconfirm.ApprovalCard(ctx, ix)
 	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !devicecontrol.SupervisorAllowed(ix, r, time.Now()) && !proto.AutonomousAllowed(autoIx, r, time.Now()) {
 		r.Allow = nil
 	}
@@ -832,8 +838,8 @@ func (h *Manager) secretKeyPath() string {
 	return filepath.Join(h.cfg.dir, secretKeyFile)
 }
 
-// RecordingCapture returns the server-internal meeting capture port when the recording module is enabled; nil otherwise.
-func (h *Manager) RecordingCapture() recordinghost.Capture {
+// RecordingCapture returns the server-internal meeting capture port when recording is enabled; nil otherwise.
+func (h *Manager) RecordingCapture() any {
 	if h == nil || h.opts.RecordingCapture == nil {
 		return nil
 	}

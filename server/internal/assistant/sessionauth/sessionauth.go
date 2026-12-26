@@ -229,6 +229,21 @@ func (b *Starts) Catalog(machine, sessionID string) (catalog StartCatalog, known
 	return match.catalog, true, true
 }
 
+// HasExact reports whether an active start on machine already bound exact sessionID.
+func (b *Starts) HasExact(machine, sessionID string) bool {
+	if b == nil || machine == "" || sessionID == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for start := range b.starts[machine] {
+		if start.session == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
 // IsMeetingRoomCwd reports whether cwd is a meeting room conversation's working directory (<state dir>/guest-meeting/<id>).
 func IsMeetingRoomCwd(cwd string) bool {
 	if cwd == "" {
@@ -310,6 +325,17 @@ func IsAssistantSession(sess *proto.Session, dir, manager string) bool {
 	}
 	// The working directory may go through a symlinked home; runtimes and offline assistants have no host pane.
 	return sess.Cwd == dir || identity.IsAssistantDirOf(sess.Cwd, manager)
+}
+
+// OpenInAssistantDir: sess is one of manager's conversations running in the assistant's own directory (dir, or the same
+// one through a symlinked home), neither deleted nor archived by its node or in archived, the manager's by id. One in
+// the health space's directory, a track's, a guest's or a directory of its own is not.
+func OpenInAssistantDir(sess *proto.Session, dir, manager string, archived map[string]string) bool {
+	if !IsAssistantSession(sess, dir, manager) || sess.Archived || sess.IsDeleted() {
+		return false
+	}
+	_, put := archived[sess.SessionID]
+	return !put && (sess.Cwd == dir || identity.IsMainAssistantDir(sess.Cwd))
 }
 
 // IsStartedAssistantSession reports whether sess is a headless, non-guest conversation explicitly started

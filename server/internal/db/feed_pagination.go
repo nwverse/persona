@@ -3,38 +3,57 @@ package db
 import (
 	"context"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
-// FeedPage keeps the initial change window while advancing through original
-// conversation positions. Updating an older card does not restart pagination.
-func (d *DB) FeedPage(ctx context.Context, conversation string, since, until, afterAt time.Time, afterID string, limit int) ([]FeedRow, error) {
-	q := `(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+var (
+	feedPageInitialSQL = `SELECT ` + feedColumns + ` FROM assistant_feed
 		WHERE conversation = $1 AND at > $2 AND at <= $3
-		AND (at, id) > ($4, $5) ORDER BY at, id LIMIT $6)
+		AND (at, id) > ($4, $5) ORDER BY at, id LIMIT $6`
+
+	feedPageSinceSQL = `(` + feedPageInitialSQL + `)
 		UNION ALL
-		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+		(SELECT ` + feedColumns + ` FROM assistant_feed
 		WHERE conversation = $1 AND kind = 'message' AND at <= $2
 		AND sent_at > $2 AND sent_at <= $3 AND (at, id) > ($4, $5)
 		ORDER BY at, id LIMIT $6)
 		UNION ALL
-		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+		(SELECT ` + feedColumns + ` FROM assistant_feed
 		WHERE conversation = $1 AND kind = 'message' AND at <= $2
 		AND updated_at > $2 AND updated_at <= $3 AND (at, id) > ($4, $5)
 		AND (sent_at IS NULL OR sent_at <= $2 OR sent_at > $3)
 		ORDER BY at, id LIMIT $6)
 		UNION ALL
-		(SELECT f.id, f.conversation, f.at, f.kind, f.ref, f.body FROM task_plans p
+		(SELECT ` + feedColumnsAliased("f") + ` FROM task_plans p
 		JOIN assistant_feed f ON f.ref = p.id AND f.conversation = p.conversation
 		WHERE p.conversation = $1 AND f.kind = 'plan' AND f.at <= $2
 		AND p.updated_at > $2 AND p.updated_at <= $3 AND (f.at, f.id) > ($4, $5)
 		ORDER BY f.at, f.id LIMIT $6)
 		UNION ALL
-		(SELECT id, conversation, at, kind, ref, body FROM assistant_feed
+		(SELECT ` + feedColumns + ` FROM assistant_feed
 		WHERE conversation = $1 AND kind = 'machine_handoff' AND at <= $2
 		AND updated_at > $2 AND updated_at <= $3 AND (at, id) > ($4, $5)
 		ORDER BY at, id LIMIT $6)
 		ORDER BY at, id LIMIT $6`
-	rows, err := d.pool.Query(ctx, q, conversation, since, until, afterAt, afterID, limit)
+)
+
+func feedPageQuery(since time.Time) string {
+	if since.IsZero() {
+		return feedPageInitialSQL
+	}
+	return feedPageSinceSQL
+}
+
+// FeedPage keeps the initial change window while advancing through original
+// conversation positions. Updating an older card does not restart pagination.
+//
+// Each call runs as the unnamed statement of QueryExecModeExec so PostgreSQL
+// plans with the concrete conversation, window, and cursor bounds rather than
+// switching to a generic plan after five executions. When since is zero there
+// are no rows with at <= since, so only the first branch runs (matching Feed).
+func (d *DB) FeedPage(ctx context.Context, conversation string, since, until, afterAt time.Time, afterID string, limit int) ([]FeedRow, error) {
+	rows, err := d.pool.Query(ctx, feedPageQuery(since), pgx.QueryExecModeExec, conversation, since, until, afterAt, afterID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -45,8 +64,8 @@ func (d *DB) FeedPage(ctx context.Context, conversation string, since, until, af
 // something of the owner (the same rule as feedwindow.Open): a plan card whose plan is open, a task or start_remedy
 // card whose to-do is not done, a message card neither sent nor dismissed. The newest limit of them, oldest first.
 func (d *DB) FeedOpen(ctx context.Context, conversation string, after, before time.Time, limit int) ([]FeedRow, error) {
-	q := `SELECT id, conversation, at, kind, ref, body FROM (
-		SELECT f.id, f.conversation, f.at, f.kind, f.ref, f.body FROM assistant_feed f
+	q := `SELECT ` + feedColumns + ` FROM (
+		SELECT ` + feedColumnsAliased("f") + ` FROM assistant_feed f
 	WHERE f.conversation = $1 AND f.at > $2 AND f.at <= $3 AND ` + feedOpenCondition + `
 		ORDER BY f.at DESC, f.id DESC LIMIT $4) o
 		ORDER BY at, id`

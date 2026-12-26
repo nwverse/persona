@@ -18,6 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyplan"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -436,7 +438,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		} else if a.Agent == "claude" {
 			n.claudeTerminalSpeedRow(&s, rollout)
 		}
-		if piFamily(a.Agent) {
+		if light.IsPiFamily(a.Agent) {
 			n.mergePiRow(&s) // its conversation is the extension's (pi.go)
 		}
 		switch {
@@ -568,7 +570,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				}
 			}
 		case otherAgent(a):
-			s.ReadOnlyReason = otherNoReader(a.Agent)
+			s.ReadOnlyReason = light.OtherNoReader(a.Agent)
 		}
 		if !s.AgentIntroduced() && a.ForegroundPID > 0 && (a.Agent == "claude" || a.Agent == "codex" || a.Agent == agyAgent) {
 			ownID := id
@@ -821,6 +823,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	// The rows kept move down over the dropped ones, in order.
 	own := func() ownPersona { return pass.ownPersona(n) } // asked only for a row in an assistant's directory (#22961)
+	var gitMemo gitops.PassMemo
 	j = 0
 	for i := range out {
 		s := &out[i]
@@ -847,8 +850,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if pass == nil || !pass.unavailable[s.SessionID] {
 			_, live := agents[s.SessionID]
 			n.enrichListedWorkspace(s, live, func() {
-				s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
-				gitops.FillGitPlace(s) // project, worktree and branch for the apps' tree (gitplace.go)
+				gitMemo.Fill(s, n.sessionWorkspaceCwd) // workspace cwd + git place memoized per pass
 				// Only a live pane agent can carry a stale start cwd: its row Cwd is the shell's directory, while a Bash
 				// `cd` moves the transcript's latest cwd. Offline/transcript/runtime rows already carry their latest cwd
 				// (#2368), so they need no current_* pass and must not pay a transcript lookup per row.
@@ -858,7 +860,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			})
 			s.CanFork = n.forkableIn(*s, pass) // "Branch to New Chat" (fork.go)
 			if !s.CanFork && s.SourceKind == proto.SourceRuntime {
-				clearForkCap(s)
+				runtimeextras.ClearForkCap(s)
 			}
 			n.claudeTakeoverRow(s)
 		}
@@ -881,7 +883,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	n.listAgySwarms(out, agyConversations, now) // a Swarm's working workers, its coordinator's background work (agyswarm.go)
 	// The desktop app's sessions once each: a transcript one went on from folds into its current row (#14394).
 	if folds := n.offlineFolds(); len(folds.earlier) > 0 {
-		if out = foldDesktopEarlier(out, folds, n.alwaysListed()); len(out) == 0 {
+		if out = desktop.FoldEarlier(out, folds.earlier, folds.before, n.alwaysListed()); len(out) == 0 {
 			n.foregroundStall.observe(nil, now, nil)
 			return nil // as above
 		}
@@ -900,11 +902,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 	}
 	parents, origins := n.offlineDesktop()
-	linkSideSessions(out, parents)             // the desktop app's side sessions under the sessions that started them (#5935)
-	linkPersonaSides(out, n.state.sideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
+	desktop.LinkSideSessions(out, parents)             // the desktop app's side sessions under the sessions that started them (#5935)
+	nodekit.LinkPersonaSides(out, n.state.sideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
 	// Orca's workers as their coordinator's children (orcaworkers.go, #25242).
-	linkOrcaWorkers(out, orcaWorkerSigns{agents: agents, chats: n.orcaChatSessions(),
-		dispatched: func(s *proto.Session) (string, bool) { return n.orcaDispatchedRow(s, agyRuntimeIDs) }})
+	linkOrcaWorkers(out, orcaWorkerSigns{agents: agents, chats: n.orcaChatSessions(), dispatched: func(s *proto.Session) (string, bool) { return n.orcaDispatchedRow(s, agyRuntimeIDs) }})
 	linkHostChildren(out, agents)            // herdr's sub-agent terminals under the pane that started them
 	linkOrcaBotRuns(out, n.orcaBotHomes())   // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
 	placeClaudeDesktop(out, origins, n.home) // and in their projects (#8521)
@@ -922,46 +923,12 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	return out
 }
 
-// settleDownstreamArchived marks a resting session archived in its downstream harness as archived and idle,
-// clearing any pending question markers so decorateAwaits / archiveread.Settle never leave it unread or awaiting reply (#23113).
 func settleDownstreamArchived(s *proto.Session) {
-	if s.Status == proto.StatusDone {
-		s.Status = proto.StatusIdle
-	}
-	s.Archived = true
-	s.Asks, s.AsksRead = "", true
-	s.CanFork = false
-	clearForkCap(s)
+	runtimeextras.SettleDownstreamArchived(s)
 }
 
-// sortNewestFirst sorts list by UpdatedAt, newest first, ties in coming order (stable): it sorts the rows' positions and
-// moves each row once, instead of moving each 1,520-byte row over and over (250 us -> 50 us on a 300-row list).
 func sortNewestFirst(list []proto.Session) {
-	order := make([]int32, len(list))
-	for i := range order {
-		order[i] = int32(i)
-	}
-	slices.SortStableFunc(order, func(a, b int32) int {
-		return cmp.Or(list[b].UpdatedAt.Compare(list[a].UpdatedAt), cmp.Compare(list[a].SessionID, list[b].SessionID))
-	})
-	// Row i takes the row at order[i]: each cycle of the permutation is followed once, its first row held aside.
-	for i := range order {
-		if order[i] < 0 || int(order[i]) == i {
-			continue
-		}
-		held := list[i]
-		j := i
-		for {
-			k := int(order[j])
-			order[j] = -1 // in place
-			if k == i {
-				list[j] = held
-				break
-			}
-			list[j] = list[k]
-			j = k
-		}
-	}
+	runtimeextras.SortNewestFirst(list)
 }
 func (m quickMeta) claudeTurnOpen() bool { return m.claudeTurn && !m.turnClosed }
 func (n *Node) claudeTranscriptOpen(id, path string, pass *codexListPass) bool {

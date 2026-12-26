@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
@@ -190,7 +191,7 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	if pick != nil {
 		t.tierChoice = pick
 	}
-	s.models().ApplyResolvedToParams(ctx, cp, params)
+	s.models().ApplyResolvedToParams(ctx, cp, params, agent)
 	if err := checkAliasAgent(t.ModelAliases, agent); err != nil {
 		return agent, err
 	}
@@ -418,7 +419,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		return "", "", err
 	}
-	s.models().ApplyResolvedToParams(ctx, resolved, params)
+	s.models().ApplyResolvedToParams(ctx, resolved, params, fit)
 	t.Dispatch, t.tierChoice = nil, tierPickRes
 	if t.Dispatch = tierPickRes.TaskDispatch(keep, t.startFilled.Preset); t.Dispatch != nil {
 		defer func() {
@@ -532,7 +533,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if !t.preservePermission {
 		t.Permission = dispatchcap.TaskDefault(fit, t.Readonly, t.Permission, configuredMode, nil)
 	}
-	modes := models.StartTakesModes(fit.Agent)
+	modes := fit.TakesModes()
 	if !t.preservePermission && t.CallerPermission != nil && t.Permission == "" && modes {
 		t.Permission = s.taskPermission(ctx, t.Machine, nil)
 	}
@@ -696,7 +697,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		entryHost := models.TaskEntryHost(m, params, t.inPane != "")
 		entry = s.taskEntryWithHost(ctx, m.ID, fit, entryHost)
 	}
-	entry.Readonly = t.Readonly
+	t.verifiedReportChannel = entry.VerifiedEntry()
+	entry.Readonly, entry.Language = t.Readonly, language
 	contract, committed := s.committedBriefOfTodo(t.TodoID)
 	if !committed && t.Brief != nil {
 		contract = *t.Brief
@@ -709,7 +711,6 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if len(t.DoneWhen) > 0 {
 			prompt += "\n\n" + prompts.RenderSlimTaskDoneWhen(criteria, language)
 		}
-		entry.Language = language
 		rules = append(rules, prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{
 			TaskHandoff: entry, HasTodo: t.TodoID != "", UnderLeader: t.Parent != "",
 			Continues: promptContinues, Investigation: investigation, PlanFirst: t.planFirst, DeliveryPRHint: !t.Readonly && prompts.DeliveryPRHintAllowed(string(contract.WorkModeNow)),
@@ -728,6 +729,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			rules = append(rules, prompts.RenderTaskWorker(s.autonomousOrchestration(ctx)))
 		}
 	}
+	prompt = taskapp.WithOutOfBounds(prompt, t.OutOfBounds, contract.OutOfBounds, handoff != nil && !freshRerun)
 	// Keep the attachment syntax available even when the task does not explicitly ask for a file (#10511).
 	if slim {
 		rules = append(rules, slimWorkerTaskFiles(t, language))
@@ -827,6 +829,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 	}
 	params["cwd"], params["prompt"], params["tab_name"] = t.Cwd, basePrompt, localTabName(t.Title)
+	agentnaming.SetExplicitStartTitle(params, t.Title)
 	startID := taskStartIDPrefix + newStartSessionID()
 	if t.startAttempt != nil {
 		startID = taskStartIDPrefix + string(t.startAttempt.Key)
@@ -846,21 +849,9 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.Model != "" {
 		params["model"] = t.Model
 	}
-	if modes {
-		mode := t.Permission
-		if dispatchcap.IsPlanCapability(t.Capability) {
-			mode = "plan"
-		}
-		if mode == "" {
-			mode = dispatchcap.TaskWorkspaceMode(t.Capability, resolved, t.CallerPermission, t.Readonly)
-		}
-		if mode == "" {
-			if fit.AllowAll() {
-				mode = "bypassPermissions"
-			} else {
-				mode = s.taskPermission(ctx, m.ID, nil)
-			}
-		}
+	if mode := fit.TaskStartMode(t.Permission, t.Capability, resolved, t.CallerPermission, t.Readonly, func() string {
+		return s.taskPermission(ctx, m.ID, nil)
+	}); mode != "" {
 		params["permission_mode"] = mode
 	} // else none, plan included: a read-only task's first message carries the constraint (above)
 	confirmation, err = t.launchConfirmation()
@@ -946,6 +937,12 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	s.setPlanThen(ctx, m.ID, params, t.Capability)
 	if assistantwire.TaskEnforcesReadonly(t.Readonly, t.Resolved) {
 		params["enforce_readonly"] = true
+	}
+	if t.BoundaryConstraints.Active() {
+		if err := s.requireNodeBoundary(m, t.BoundaryConstraints); err != nil {
+			return "", "", err
+		}
+		params[proto.ParamBoundaryConstraints] = t.BoundaryConstraints.Clone()
 	}
 	deferredImages, _ := params["images"].([]proto.Image)
 	deferredText := agentprompt.DeferredTaskPrompt(prompt, params)
@@ -1071,7 +1068,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	finish := func(mid string, sess proto.Session, live bool) (string, string, error) {
 		t.NativePermission = sess.PermissionMode
 		resolved.Workdir = t.Cwd
-		resolved.DelegatedReadScopes = t.DelegatedReadScopes
+		resolved.DelegatedReadScopes, resolved.BoundaryConstraints = t.DelegatedReadScopes, t.BoundaryConstraints.Clone()
 		resolved.Agent, resolved.ActualModel = cmp.Or(sess.Agent, resolved.Agent), sess.Model
 		t.Resolved = &resolved
 		if dispatch := t.Dispatch; dispatch != nil {
@@ -1472,6 +1469,6 @@ func (s *Service) resolvePlanTask(ctx context.Context, t *PlanTask, draftFn func
 	}
 	cp, params := resolved.WithReadonlyMode(readonlyModeOf(s.settings(ctx))), map[string]any{}
 	t.Resolved = &cp
-	s.models().ApplyResolvedToParams(ctx, cp, params)
+	s.models().ApplyResolvedToParams(ctx, cp, params, agent)
 	return cp, pick, agent, params, nil
 }

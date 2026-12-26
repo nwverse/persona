@@ -367,7 +367,7 @@ func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding,
 					return c, err
 				}
 				c = ai.Config{API: l.API, BaseURL: l.LaunchBaseURL(), Model: l.Model, ReasoningEffort: l.Effort, Bearer: l.BearerAuth(), ViaMachine: strings.TrimSpace(l.ViaMachine)}
-				providerModels = l.Models
+				providerModels = resolvedProviderModels(l)
 				model, err := resolveAPITierAlias(l, cmp.Or(b.Model, l.Model))
 				if err != nil {
 					return c, err
@@ -467,6 +467,30 @@ func (s *Component) openAPIConfig(ctx context.Context, launcher StoredLauncher, 
 		}
 	}
 	return nil
+}
+
+// resolvedProviderModels merges the launcher's synced gateway catalog with saved model metadata so live-discovered
+// model capabilities (Efforts, AllEfforts, NoEffort, MaxOutputTokens, ImageInput) reach apiConfig even for models
+// that were not manually saved in l.Models.
+func resolvedProviderModels(l StoredLauncher) []proto.ProviderModel {
+	if l.GatewayCatalog == nil || len(l.GatewayCatalog.Models) == 0 {
+		return l.Models
+	}
+	rows, _ := reconcileGatewayCatalog(l, nil)
+	if len(l.Models) == 0 {
+		return rows
+	}
+	seen := make(map[string]bool, len(rows))
+	for _, m := range rows {
+		seen[m.ID] = true
+	}
+	for _, m := range l.Models {
+		if m.ID != "" && !seen[m.ID] {
+			rows = append(rows, m)
+			seen[m.ID] = true
+		}
+	}
+	return rows
 }
 
 func apiModelEffort(api string, models []proto.ProviderModel, model, effort string) string {

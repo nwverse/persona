@@ -74,15 +74,12 @@ func (d w12FallbackDeps) DeleteHold(id string) { delete(d.n.fallbacks, id) }
 
 func (d w12FallbackDeps) RecoveryMark(id string) *proto.ModelRecovery { return d.n.recoveryMarks[id] }
 
-func (d w12FallbackDeps) ColdState(id string) (launcher, model, effort, fingerprint string, ok bool) {
+func (d w12FallbackDeps) ColdState(id string) (launcher, model, effort, fingerprint string, marker *proto.ModelRecovery, ok bool) {
 	if d.n.state == nil {
-		return "", "", "", "", false
+		return "", "", "", "", nil, false
 	}
-	s, found := d.n.state.get(id)
-	if !found {
-		return "", "", "", "", false
-	}
-	return s.Launcher, s.Model, s.ModelEffort, s.ModelFingerprint, true
+	s, ok := d.n.state.get(id)
+	return s.Launcher, s.Model, s.ModelEffort, s.ModelFingerprint, s.ModelRecovery, ok
 }
 
 func (d w12FallbackDeps) ClearModelRecovery(id string) { d.n.clearModelRecovery(id) }
@@ -122,13 +119,15 @@ func (n *Node) heldFallback(id, launcher string, asked modelExecution) modelExec
 // hold after a restart is not expiry, and another model choice is not expiry either. Classification leaves the old
 // chain untouched for a new choice; commitModelChoice ends it only once that choice's input is delivered.
 func (n *Node) heldFallbackWithExpiry(id, launcher string, asked modelExecution) (modelExecution, bool) {
-	exec, expired, heldRecord := nodeassistant.HeldExecution(w12FallbackDeps{n}, id, launcher, asked.Execution)
-	if heldRecord {
+	var heldTo modelExecution
+	exec, expired, heldRecord := nodeassistant.HeldExecution(w12FallbackDeps{n}, id, launcher, asked.Execution, func() {
 		if f := n.fallbacks[id]; f != nil {
-			to := f.to
-			to.Execution = exec
-			return to, expired
+			heldTo = f.to
 		}
+	})
+	if heldRecord {
+		heldTo.Execution = exec
+		return heldTo, expired
 	}
 	asked.Execution = exec
 	return asked, expired

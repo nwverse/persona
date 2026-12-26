@@ -3,6 +3,7 @@ import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PublicPlacements } from "../lib/ui-placements-client";
+import type { PlacementsWithResolved } from "../lib/ui-placements-resolve";
 import {
   uIPlacementEntryVariantID,
   uIPlacementID,
@@ -10,6 +11,7 @@ import {
   uIPlacementRegionID,
   uIPlacementRevision,
   uIPlacementScope,
+  uIPlacementVariantID,
   type UIPlacementBucket,
   type UIPlacementVisibility,
 } from "../lib/ui-placements-wire";
@@ -96,7 +98,7 @@ import { SessionRow, SidebarConversationsPlacementContext } from "./shell/naviga
 import { personaChatOrder } from "./sidebar-persona-order";
 import { sidebarOrderNow } from "./chat/ForwardDialog";
 import { UsageBars } from "./UsageBars";
-import { ConversationTopicsBarRow, RecentChatsRow, SidebarUsageRow } from "./settings/LookSettings";
+import { ConversationTopicsBarRow, MessageReactionsRow, RecentChatsRow, SidebarUsageRow } from "./settings/LookSettings";
 import { CONVERSATION_CHROME_REGION, CONVERSATION_TOPICS_BAR } from "./chat/conversation-chrome-placements";
 import {
   NAV_CONVERSATION_CREATE,
@@ -638,6 +640,176 @@ describe("sidebar placement pure projections", () => {
     expect(projectSidebarConversations(enabledRegular, "regular", 5).showCreateDirection).toBe(true);
     expect(projectSidebarConversations(enabledRegular, "compact", 5).showCreateDirection).toBe(false);
   });
+
+  it("keeps unadopted New chat and Display options when editing only style, limit, origin icon, or partial entries, while honoring explicit hide", () => {
+    const base = makeSnapshot();
+
+    // 1. Style-only edit (three-column / compact) with no entries in bucket.
+    for (const variant of ["three-column", "compact"] as const) {
+      const styleOnly: PublicPlacements = {
+        ...base,
+        effective: [{
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          variant: uIPlacementVariantID(variant),
+        }],
+      };
+      const projected = projectSidebarConversations(styleOnly, "regular", 5);
+      expect(projected.variant).toBe(variant);
+      expect(projected.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+      expect(projected.showDisplay).toBe(true);
+      expect(projected.showCreate).toBe(true);
+    }
+
+    // 2. Limit-only edit with no entries in bucket.
+    const limitOnly: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        limit: 3,
+      }],
+    };
+    const projectedLimit = projectSidebarConversations(limitOnly, "regular", 5);
+    expect(projectedLimit.recentLimit).toBe(3);
+    expect(projectedLimit.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+    expect(projectedLimit.showDisplay).toBe(true);
+    expect(projectedLimit.showCreate).toBe(true);
+
+    // 3. Hiding only the origin icon in a partial bucket.
+    const originOnly: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_ROW_ORIGIN, "hidden")],
+      }],
+    };
+    const projectedOrigin = projectSidebarConversations(originOnly, "regular", 5);
+    expect(projectedOrigin.rowDisplay.originMark).toBe(false);
+    expect(projectedOrigin.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+    expect(projectedOrigin.showDisplay).toBe(true);
+    expect(projectedOrigin.showCreate).toBe(true);
+
+    // 4. Partial entries + limit 3 (mirrors compact_focus / #36814 scenario).
+    const partialWithLimit: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        limit: 3,
+        entries: [
+          webEntry(NAV_CONVERSATION_STATUS_COUNTS, "hidden"),
+          webEntry(NAV_CONVERSATION_HOVER_CARD, "hidden"),
+          webEntry(NAV_CONVERSATION_VIEW_ALL, "hidden"),
+        ],
+      }],
+    };
+    const projectedPartial = projectSidebarConversations(partialWithLimit, "regular", 5);
+    expect(projectedPartial.actions).toEqual([NAV_CONVERSATION_DISPLAY, NAV_CONVERSATION_CREATE]);
+    expect(projectedPartial.showDisplay).toBe(true);
+    expect(projectedPartial.showCreate).toBe(true);
+    expect(projectedPartial.showStatusCounts).toBe(false);
+    expect(projectedPartial.showHoverCard).toBe(false);
+    expect(projectedPartial.showViewAll).toBe(false);
+    expect(projectedPartial.recentLimit).toBe(3);
+
+    // 5. Explicit hidden choice still removes the hidden action while keeping the sibling visible.
+    const hideCreate: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_CREATE, "hidden")],
+      }],
+    };
+    const projectedHideCreate = projectSidebarConversations(hideCreate, "regular", 5);
+    expect(projectedHideCreate.actions).toEqual([NAV_CONVERSATION_DISPLAY]);
+    expect(projectedHideCreate.showDisplay).toBe(true);
+    expect(projectedHideCreate.showCreate).toBe(false);
+
+    const hideDisplay: PublicPlacements = {
+      ...base,
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_DISPLAY, "hidden")],
+      }],
+    };
+    const projectedHideDisplay = projectSidebarConversations(hideDisplay, "regular", 5);
+    expect(projectedHideDisplay.actions).toEqual([NAV_CONVERSATION_CREATE]);
+    expect(projectedHideDisplay.showDisplay).toBe(false);
+    expect(projectedHideDisplay.showCreate).toBe(true);
+  });
+
+  it("prefers server-computed resolved regions across sidebar header, conversations, agents, and footer", () => {
+    const withResolved: PlacementsWithResolved = {
+      ...makeSnapshot(),
+      resolved: [
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_HEADER_REGION),
+          count_rule: "overflow",
+          limit: 2,
+          entries: [
+            { id: uIPlacementID(NAV_OPEN_SPLIT), visibility: "pinned", variant: uIPlacementEntryVariantID("icon-label"), source: "override" },
+            { id: uIPlacementID(NAV_SEARCH_CHATS), visibility: "pinned", source: "released" },
+            { id: uIPlacementID(NAV_THEME), visibility: "hidden", source: "override" },
+            { id: uIPlacementID(NAV_FULLSCREEN), visibility: "pinned", source: "override" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          count_rule: "content",
+          limit: 3,
+          variant: uIPlacementVariantID("three-column"),
+          entries: [
+            { id: uIPlacementID(NAV_CONVERSATION_CREATE), visibility: "pinned", source: "override" },
+            { id: uIPlacementID(NAV_CONVERSATION_DISPLAY), visibility: "pinned", source: "released" },
+            { id: uIPlacementID(NAV_CONVERSATION_ROW_ORIGIN), visibility: "hidden", source: "override" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_AGENTS_REGION),
+          count_rule: "none",
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_HISTORY), visibility: "hidden", source: "override" },
+          ],
+        },
+        {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_FOOTER_REGION),
+          count_rule: "none",
+          entries: [
+            { id: uIPlacementID(NAV_SIDEBAR_USAGE), visibility: "pinned", variant: uIPlacementEntryVariantID("compact"), source: "override" },
+          ],
+        },
+      ],
+    };
+
+    const header = projectSidebarHeader(withResolved, "regular");
+    expect(header.barOrder).toEqual([NAV_OPEN_SPLIT, NAV_SEARCH_CHATS]);
+    expect(header.variants[NAV_OPEN_SPLIT]).toBe("icon-label");
+    expect(header.showThemeInMenu).toBe(false);
+    expect(header.fullscreenPinned).toBe(true);
+
+    const conv = projectSidebarConversations(withResolved, "regular", 5);
+    expect(conv.actions).toEqual([NAV_CONVERSATION_CREATE, NAV_CONVERSATION_DISPLAY]);
+    expect(conv.recentLimit).toBe(3);
+    expect(conv.variant).toBe("three-column");
+    expect(conv.rowDisplay.originMark).toBe(false);
+
+    const agents = projectSidebarAgents(withResolved, "regular");
+    expect(agents.showHistory).toBe(false);
+    expect(agents.showTerminal).toBe(true);
+
+    const footer = projectSidebarFooter(withResolved, "regular");
+    expect(footer.showSpaces).toBe(true);
+    expect(footer.showUsage).toBe(true);
+    expect(footer.usageVariant).toBe("compact");
+  });
 });
 
 describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
@@ -868,6 +1040,30 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(localStorage.getItem("persona.sidebar-row-display")).toBe('{"todoTag":false}');
     await act(async () => tag.click());
     expect(localStorage.getItem("persona.sidebar-row-display")).toBeNull();
+  });
+
+  it("turns on reactions across both web scopes with one appearance edit and hides the switch on older hubs", async () => {
+    const saved = makeSnapshot();
+    const render = () => act(() => root.render(<MessageReactionsRow />));
+    const toggle = () => host.querySelector<HTMLButtonElement>('[role="switch"]');
+    placementsState.value = saved;
+    render();
+    expect(toggle()).toBeNull();
+    const region_id = uIPlacementRegionID("core/message.footer");
+    const id = uIPlacementID("core/message.react");
+    const footer = { scope: uIPlacementScope("global"), region_id, entries: [webEntry(id, "hidden")] };
+    saved.layout.baseline.push(footer);
+    saved.recommendation.baseline.push(footer);
+    placementsState.patch.mockResolvedValue({ status: "saved", revision: "rev-2" });
+    render();
+    expect(toggle()?.getAttribute("aria-checked")).toBe("false");
+    await act(async () => toggle()!.click());
+    expect(placementsState.patch.mock.lastCall![0].operations).toEqual(["web:compact", "web:regular"].map(scope => ({
+      op: "set_visibility", target: { id, scope, region_id }, visibility: "more",
+    })));
+    placementsState.readOnly = true;
+    render();
+    expect(toggle()).toBeNull();
   });
 
   it("reads compact Studio settings, saves only their leaves, and falls back to local values on a read-only connection", async () => {
@@ -1739,13 +1935,22 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(host.querySelector("[data-usage-bars]")).toBeNull();
   });
 
-  it("preserves existing classic layouts, activates fresh three-column defaults, and wires compact density", async () => {
+  it("defaults to single-column, preserves legacy three-column opt-ins, and always honors explicit ui_placements variants", async () => {
     const baseAssistant = placementsState.assistant!;
-    // 1. Existing uncustomized layout (no variant in stored baseline, sidebar_derived_nav false/unset) stays classic single-column.
-    const existingUncustomized = makeSnapshot();
-    expect(projectSidebarConversations(existingUncustomized, "regular").variant).toBe("default");
+    // 1. Default branch: fresh baseline ("default" or unset) with no legacy opt-in renders single-column ("default").
+    const freshBaseline = makeSnapshot();
+    freshBaseline.layout.baseline = [
+      ...freshBaseline.layout.baseline,
+      {
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        variant: "default" as never,
+      },
+    ];
+    expect(projectSidebarConversations(freshBaseline, "regular").variant).toBe("default");
     placementsState.assistant = { ...baseAssistant, sidebar_derived_nav: false };
-    placementsState.value = existingUncustomized;
+    placementsState.value = freshBaseline;
+    localStorage.removeItem("persona.labs.sidebar_derived_nav");
     await act(async () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
       await vi.dynamicImportSettled();
@@ -1753,7 +1958,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
     expect(host.querySelector('[data-conv-variant="default"]')).not.toBeNull();
 
-    // Local-only browser with absent key (never opted in or cleared previous "1") also stays classic.
+    // Local-only browser with absent key also defaults to single-column.
     placementsState.assistant = undefined;
     await act(async () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
@@ -1761,22 +1966,8 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     });
     expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
 
-    // 2. Fresh/adopted Workbench baseline with variant: "three-column" defaults to 3-tab even on stable channel (source: "channel", effective: false).
-    const freshBaseline = makeSnapshot();
-    freshBaseline.layout.baseline = [
-      ...freshBaseline.layout.baseline,
-      {
-        scope: uIPlacementScope("web:regular"),
-        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
-        variant: "three-column" as never,
-      },
-    ];
-    expect(projectSidebarConversations(freshBaseline, "regular").variant).toBe("three-column");
-    placementsState.assistant = {
-      ...baseAssistant,
-      sidebar_derived_nav: false,
-      features: [{ id: "sidebar_derived_nav", stage: "beta", effective: false, source: "channel" }],
-    } as never;
+    // 2a. Legacy opt-in branch (server sidebar_derived_nav === true, no explicit ui_placements override) stays three-column.
+    placementsState.assistant = { ...baseAssistant, sidebar_derived_nav: true };
     placementsState.value = freshBaseline;
     await act(async () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
@@ -1789,31 +1980,18 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       "chats", "dispatched", "local",
     ]);
 
-    // 3. Explicit Labs rollback (source: "override", effective: false) reverts fresh baseline back to classic single-column.
-    placementsState.assistant = {
-      ...baseAssistant,
-      sidebar_derived_nav: false,
-      features: [{ id: "sidebar_derived_nav", stage: "beta", effective: false, source: "override" }],
-    } as never;
+    // 2b. Legacy opt-in branch (browser localStorage "1", no explicit override, server false/absent) stays three-column.
+    placementsState.assistant = { ...baseAssistant, sidebar_derived_nav: false };
+    localStorage.setItem("persona.labs.sidebar_derived_nav", "1");
     await act(async () => {
       root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
       await vi.dynamicImportSettled();
     });
-    expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
+    expect([...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) => el.getAttribute("data-primary-tab"))).toEqual([
+      "chats", "dispatched", "local",
+    ]);
 
-    // 3b. Older hub omitting sidebar_derived_nav from features while returning sidebar_derived_nav: false also stays classic single-column.
-    placementsState.assistant = {
-      ...baseAssistant,
-      sidebar_derived_nav: false,
-      features: [],
-    } as never;
-    await act(async () => {
-      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
-      await vi.dynamicImportSettled();
-    });
-    expect(host.querySelectorAll("[data-primary-tab]").length).toBe(0);
-
-    // 4. Saved non-three-column Workbench variant ("default" / "compact") is preserved and compact wires data-conv-variant="compact" on the live sidebar.
+    // 3a. Explicit ui_placements override ("default" / "compact") always wins over legacy opt-in (server true + localStorage "1").
     placementsState.assistant = { ...baseAssistant, sidebar_derived_nav: true };
     for (const savedVariant of ["default", "compact"] as const) {
       const customSnapshot = makeSnapshot([
@@ -1833,8 +2011,9 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
       expect(host.querySelector(`[data-conv-variant="${savedVariant}"]`)).not.toBeNull();
     }
 
-    // 5. Switching back to "three-column" in Workbench re-enables the 3-tab sidebar even if Labs rollback is on.
-    placementsState.assistant = { sidebar_derived_nav: false };
+    // 3b. Explicit ui_placements override ("three-column") always wins even when server is false and localStorage is "0".
+    localStorage.setItem("persona.labs.sidebar_derived_nav", "0");
+    placementsState.assistant = { ...baseAssistant, sidebar_derived_nav: false };
     const threeColSnapshot = makeSnapshot([
       {
         scope: uIPlacementScope("web:regular"),
@@ -1851,6 +2030,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect([...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) => el.getAttribute("data-primary-tab"))).toEqual([
       "chats", "dispatched", "local",
     ]);
+    localStorage.removeItem("persona.labs.sidebar_derived_nav");
   });
 
   it("gates the sidebar create-direction button behind NAV_CONVERSATION_CREATE_DIRECTION across Sidebar and SidebarDerived in both Pinned and Directions modes, including 0 directions", async () => {
@@ -1933,5 +2113,78 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
         cancelBtn!.click();
       });
     }
+  });
+
+  it("renders visible and clickable New chat and Display options in Sidebar under partial style, limit, and origin-icon edits, and hides on explicit hidden", () => {
+    const scenarios: Array<{ label: string; bucket: UIPlacementBucket }> = [
+      {
+        label: "style-only",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          variant: uIPlacementVariantID("three-column"),
+        },
+      },
+      {
+        label: "limit-only",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          limit: 3,
+        },
+      },
+      {
+        label: "origin-icon-hidden",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          entries: [webEntry(NAV_CONVERSATION_ROW_ORIGIN, "hidden")],
+        },
+      },
+      {
+        label: "partial-entries-with-limit-3",
+        bucket: {
+          scope: uIPlacementScope("web:regular"),
+          region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+          limit: 3,
+          entries: [
+            webEntry(NAV_CONVERSATION_STATUS_COUNTS, "hidden"),
+            webEntry(NAV_CONVERSATION_HOVER_CARD, "hidden"),
+            webEntry(NAV_CONVERSATION_VIEW_ALL, "hidden"),
+          ],
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      placementsState.value = { ...makeSnapshot(), effective: [scenario.bucket] };
+      act(() => {
+        root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+      });
+      const createEl = host.querySelector<HTMLElement>(`[data-ui-placement="${NAV_CONVERSATION_CREATE}"]`);
+      const displayEl = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${NAV_CONVERSATION_DISPLAY}"]`);
+      expect(createEl, `${scenario.label}: New chat visible`).not.toBeNull();
+      expect(displayEl, `${scenario.label}: Display options visible`).not.toBeNull();
+      expect(displayEl!.disabled, `${scenario.label}: Display options enabled`).toBe(false);
+      // Clicking Display options opens its menu cleanly.
+      act(() => displayEl!.click());
+      expect(document.querySelector('[role="menu"]'), `${scenario.label}: Display options menu opens`).not.toBeNull();
+      act(() => displayEl!.click());
+    }
+
+    // Explicit hidden removes New chat while keeping Display options visible.
+    placementsState.value = {
+      ...makeSnapshot(),
+      effective: [{
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION),
+        entries: [webEntry(NAV_CONVERSATION_CREATE, "hidden")],
+      }],
+    };
+    act(() => {
+      root.render(<Sidebar route={{ name: "persona" }} onSearch={() => {}} onNewAgent={() => {}} />);
+    });
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_CREATE}"]`)).toBeNull();
+    expect(host.querySelector(`[data-ui-placement="${NAV_CONVERSATION_DISPLAY}"]`)).not.toBeNull();
   });
 });

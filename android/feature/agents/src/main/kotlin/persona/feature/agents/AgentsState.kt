@@ -20,6 +20,7 @@ import persona.core.domain.answer.RequestExpiry
 import persona.core.domain.answer.hasOptionPreview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
@@ -118,6 +119,7 @@ class AgentsPreferences @Inject constructor(
             seen = remote.seen,
             seenRows = AgentSeenRows.fromPreference(p[seenRowsKey]),
             seenRowsNoticed = p[seenRowsNoticedKey] ?: false,
+            botsFolded = p[botsFoldedKey] ?: false,
         )
     }
     /** Hub pins and mutes as last read for each pairing scope. */
@@ -493,6 +495,9 @@ class AgentsPreferences @Inject constructor(
     suspend fun folds(grouping: AgentGrouping, folded: Set<String>) { store.edit { it[foldsKey(grouping)] = folded } }
     /** "Expand all" opens every tab group too, as it opens every space (#2792). */
     suspend fun openAllTabs() { store.edit { it.remove(foldedTabsKey) } }
+    /** Whether this phone keeps the Bots section folded, in every grouping. */
+    val botsFolded: Flow<Boolean> get() = store.data.map { it[botsFoldedKey] ?: false }.distinctUntilChanged()
+    suspend fun foldBots(folded: Boolean) { store.edit { it[botsFoldedKey] = folded } }
     suspend fun togglePin(id: String) = hub.togglePin(id)
     suspend fun toggleMute(id: String) = hub.toggleMute(id)
     suspend fun markSeen(sessions: List<Session>) {
@@ -511,6 +516,7 @@ private val UNSUPPORTED_STATUSES = setOf(404, 405, 501)
 private val groupingKey = stringPreferencesKey("grouping")
 private val sortKey = stringPreferencesKey("sort")
 private val foldedTabsKey = stringSetPreferencesKey("folded-tabs")
+private val botsFoldedKey = booleanPreferencesKey("agents-bots-folded")
 private val compactKey = booleanPreferencesKey("compact")
 private val rowStyleKey = stringPreferencesKey("row-style")
 private val seenRowsKey = stringPreferencesKey("agents-seen-rows")
@@ -554,6 +560,7 @@ data class AgentsPreferencesSnapshot(
     val range: AgentRange = AgentRange.Running,
     val seenRows: AgentSeenRows = AgentSeenRows.Stay,
     val seenRowsNoticed: Boolean = false,
+    val botsFolded: Boolean = false,
 ) {
     internal fun hides(session: Session) = session.isBotmux && GroupKeys.namespaceOf(session.machineId) in hiddenBotmuxHubs
     fun prefersHerdrTabName(session: Session): Boolean = GroupKeys.namespaceOf(session.machineId) in herdrTabNameHubs
@@ -588,17 +595,14 @@ data class AgentRowMetadata(
     val hasDraft: Boolean get() = draft.isNotBlank() || hasAttachments
 }
 
-internal val Session.readVersion: String get() = "${updatedAt.orEmpty()}|${rev ?: ""}"
+internal val Session.readVersion: String get() = agentReadVersion
 
 /**
  * The session as the list shows it: one seen on this phone and not yet recorded by the hub is seen at once, no longer
  * Unread nor Just finished (#9786, the web's `seenCopy`).
  */
 fun Session.listSession(preferences: AgentsPreferencesSnapshot): AgentSession {
-    val unseen = agentState == AgentState.Unread || work?.justFinished == true
-    val visible = if (unseen && preferences.seen[key.path] == readVersion)
-        copy(state = if (agentState == AgentState.Unread) "idle" else state, work = work?.copy(justFinished = false))
-    else this
+    val visible = withLocalAgentRead(preferences.seen)
     return AgentSession(visible, stateSince, (runningSubagents ?: subagents.orEmpty().count { it.running == true }) > 0)
 }
 

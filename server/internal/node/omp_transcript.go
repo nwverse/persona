@@ -13,14 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-const ompTranscriptMaxBytes = light.TranscriptMaxBytes
-
-// ompTranscriptCache is the node's parsed-transcript cache (node.go holds one on Node).
-type ompTranscriptCache = light.TranscriptCache
-
-const ompTranscriptCacheMax = light.TranscriptCacheMax
-
-func (n *Node) ompTranscriptCache() *ompTranscriptCache {
+func (n *Node) ompTranscriptCache() *light.TranscriptCache {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.ompTranscripts == nil {

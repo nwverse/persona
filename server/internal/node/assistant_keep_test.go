@@ -49,7 +49,11 @@ func TestResidentNodeKeepsConversations(t *testing.T) {
 	cx := keptProc(t, a, codexID, "codex")
 	cx.cx = &codexConn{n: a, p: cx, key: "codex-key"}
 	a.processes.Register("", "codex-key", cx)
+	time.AfterFunc(50*time.Millisecond, a.execution().Held().Take(id)) // a message held for a rewind is on its way
 	a.handOverAssistants()
+	if _, sent := a.execution().Held().TryTake(id); !sent {
+		t.Fatal("handed over while a held message was being sent: the next connection would send it again")
+	}
 	if a.processes.Count() != 0 {
 		t.Fatal("the ended connection's Node still has conversations")
 	}
@@ -63,8 +67,8 @@ func TestResidentNodeKeepsConversations(t *testing.T) {
 
 	b.state.put(id, sessionState{Launcher: "claude", Cwd: "/home/u/.persona/assistant"})
 	adopted := k.adopt(b)
-	if len(adopted) != 2 || b.processes.Session(id) != p || b.processes.Session(codexID) != cx {
-		t.Fatalf("not taken over: %v", adopted)
+	if len(adopted) != 2 || b.processes.Session(id) != p || b.processes.Session(codexID) != cx || !p.runnerAdopted.Load() {
+		t.Fatalf("not taken over or handover marker missing: %v", adopted)
 	}
 	if b.processes.Provisional("codex-key") != cx || a.processes.Count() != 0 || cx.ownerOr(a) != b {
 		t.Fatal("Codex MCP identity did not move to the new connection")

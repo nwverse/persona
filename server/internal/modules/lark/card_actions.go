@@ -153,7 +153,13 @@ func (s core) botCardAction(ctx context.Context, a *botcard.CardAction, action s
 		t := botTarget{Kind: a.Str("k"), MachineID: a.Str("m"), SessionID: a.Str("s")}
 		return s.stopAction(ctx, f, t, a.Context.ChatID, a.Context.MessageID)
 	case "pvact":
-		return s.runCardToastAction(ctx, botcard.PVactInFlightKey(a), a.Context.ChatID, a.Context.MessageID, 2*time.Minute, false, func(rctx context.Context) (string, string) { return botcard.PVactRun(rctx, a, s.h, s) })
+		return s.runCardToastAction(ctx, botcard.PVactInFlightKey(a), a.Context.ChatID, a.Context.MessageID, 2*time.Minute, false, func(rctx context.Context) (string, string) {
+			kind, text := botcard.PVactRun(rctx, a, s.h, s)
+			if kind == "success" {
+				s.goWorker(15*time.Second, func(fctx context.Context) { botcard.FreezePVactCard(fctx, a, s.botLang(fctx), s.appCall, s.logf) })
+			}
+			return kind, text
+		})
 	}
 	return toast("info", i18n.T(l, "assistant-feishu_cards.card_expired"))
 }
@@ -1111,7 +1117,7 @@ func (s core) botStartAgent(machine, cwd, prompt, mode string) error {
 		return assistantwire.ErrNoDevice
 	}
 	cwd = proto.ExpandHome(cwd, d.Home)
-	params := map[string]any{"cwd": cwd, "prompt": prompt, "tab_name": s.h.TabName(ctx, prompt)} // agents_start.go
+	params := map[string]any{"cwd": cwd, "prompt": prompt} // agents_start.go
 	if slices.Contains(proto.PermissionModes, mode) {
 		params["permission_mode"] = mode
 	}

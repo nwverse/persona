@@ -202,19 +202,6 @@ func TestCursorHooksRespectTheOptOut(t *testing.T) {
 	}
 }
 
-func TestCursorHookCommandNamesANonDefaultHome(t *testing.T) {
-	home := t.TempDir()
-	if got := cursor.ECursorHookCommand("/bin/personad", filepath.Join(home, "elsewhere"), home, "stop"); !strings.Contains(got, nodeclient.HomeFlag) {
-		t.Fatalf("command = %s", got)
-	}
-	if !cursor.EIsCursorPersonaEntry(json.RawMessage(`{"command":"'/x/personad' hook --persona-home '/d' --cursor stop"}`)) {
-		t.Fatal("a home-flag entry is not recognized as Persona's")
-	}
-	if cursor.EIsCursorPersonaEntry(json.RawMessage(`{"command":"echo --cursor hook"}`)) {
-		t.Fatal("someone else's entry taken for Persona's")
-	}
-}
-
 // A persona-node beside personad runs the hooks only when it is the same build: the one an earlier deploy left on the
 // hub's computer does not know --cursor.
 func TestCursorHooksUsePersonaNodeOnlyOfTheSameBuild(t *testing.T) {

@@ -463,6 +463,12 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     /// What the task asks of the owner, on a needs_you task whose ask is known. Absent on other phases and from older
     /// managers: a client then shows the phase alone.
     public var needs: CoreTaskNeeds?
+    /// Server-owned decision freshness group for an open owner decision: current or recheck
+    /// (assistantwire.DecisionFreshness). Absent on closed or non-decision rows and from older managers; clients fall
+    /// back to their local rule.
+    public var freshness: String?
+    /// Stable reason code behind freshness (needs_recheck_age, source_expired, lifecycle_state, aged).
+    public var freshnessReason: String?
     /// The collaboration-role pipeline projection while that Labs switch is on; absent while it is off.
     public var rolePipeline: RolePipelineSummary?
     /// When the task was created. Absent when the stored row does not carry a creation time.
@@ -486,6 +492,12 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     public var effectiveDirectionId: ConversationID?
     /// The label of effective_direction_id from the owner's direction settings; absent when no label is known.
     public var effectiveDirectionName: String?
+    /// The conversation that started the task, when it has one. Absent for a task started outside a conversation and
+    /// from an older manager.
+    public var origin: ConversationID?
+    /// The conversation supervising the task, when one is set. Absent for an unsupervised task and from an older
+    /// manager.
+    public var supervisor: ConversationID?
     /// Whether the task currently has an open ask awaiting the owner.
     public var askPending: Bool?
     /// Whether the task is muted from supervision and digest nudges, aligned with PUT /api/v1/tasks/{id}/quiet and
@@ -502,7 +514,7 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     /// Server close blocker; absent when completion is allowed or the task is closed.
     public var closeGuard: TodoCloseGuard?
 
-    public init(id: TaskID = TaskID(""), manager: TaskManagerID = TaskManagerID(""), title: TaskTitle = TaskTitle(""), phase: CoreTaskPhase = .unknown(""), updatedAt: String = "", wait: CoreTaskWait? = nil, idle: CoreTaskIdle? = nil, working: CoreTaskWorking? = nil, needs: CoreTaskNeeds? = nil, rolePipeline: RolePipelineSummary? = nil, createdAt: String? = nil, doneAt: String? = nil, cancelledAt: String? = nil, dueAt: String? = nil, seenAt: String? = nil, partOf: TaskID? = nil, project: String? = nil, effectiveDirectionId: ConversationID? = nil, effectiveDirectionName: String? = nil, askPending: Bool? = nil, quiet: Bool? = nil, priority: CoreTaskPriority? = nil, failedStartSuperseded: Bool? = nil, closeGuard: TodoCloseGuard? = nil) {
+    public init(id: TaskID = TaskID(""), manager: TaskManagerID = TaskManagerID(""), title: TaskTitle = TaskTitle(""), phase: CoreTaskPhase = .unknown(""), updatedAt: String = "", wait: CoreTaskWait? = nil, idle: CoreTaskIdle? = nil, working: CoreTaskWorking? = nil, needs: CoreTaskNeeds? = nil, freshness: String? = nil, freshnessReason: String? = nil, rolePipeline: RolePipelineSummary? = nil, createdAt: String? = nil, doneAt: String? = nil, cancelledAt: String? = nil, dueAt: String? = nil, seenAt: String? = nil, partOf: TaskID? = nil, project: String? = nil, effectiveDirectionId: ConversationID? = nil, effectiveDirectionName: String? = nil, origin: ConversationID? = nil, supervisor: ConversationID? = nil, askPending: Bool? = nil, quiet: Bool? = nil, priority: CoreTaskPriority? = nil, failedStartSuperseded: Bool? = nil, closeGuard: TodoCloseGuard? = nil) {
         self.id = id
         self.manager = manager
         self.title = title
@@ -512,6 +524,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.idle = idle
         self.working = working
         self.needs = needs
+        self.freshness = freshness
+        self.freshnessReason = freshnessReason
         self.rolePipeline = rolePipeline
         self.createdAt = createdAt
         self.doneAt = doneAt
@@ -522,6 +536,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.project = project
         self.effectiveDirectionId = effectiveDirectionId
         self.effectiveDirectionName = effectiveDirectionName
+        self.origin = origin
+        self.supervisor = supervisor
         self.askPending = askPending
         self.quiet = quiet
         self.priority = priority
@@ -539,6 +555,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         case idle
         case working
         case needs
+        case freshness
+        case freshnessReason = "freshness_reason"
         case rolePipeline = "role_pipeline"
         case createdAt = "created_at"
         case doneAt = "done_at"
@@ -549,6 +567,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         case project
         case effectiveDirectionId = "effective_direction_id"
         case effectiveDirectionName = "effective_direction_name"
+        case origin
+        case supervisor
         case askPending = "ask_pending"
         case quiet
         case priority
@@ -567,6 +587,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.idle = try c.decodeIfPresent(CoreTaskIdle.self, forKey: .idle)
         self.working = try c.decodeIfPresent(CoreTaskWorking.self, forKey: .working)
         self.needs = try c.decodeIfPresent(CoreTaskNeeds.self, forKey: .needs)
+        self.freshness = try c.decodeIfPresent(String.self, forKey: .freshness)
+        self.freshnessReason = try c.decodeIfPresent(String.self, forKey: .freshnessReason)
         self.rolePipeline = try c.decodeIfPresent(RolePipelineSummary.self, forKey: .rolePipeline)
         self.createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
         self.doneAt = try c.decodeIfPresent(String.self, forKey: .doneAt)
@@ -577,6 +599,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.project = try c.decodeIfPresent(String.self, forKey: .project)
         self.effectiveDirectionId = try c.decodeIfPresent(ConversationID.self, forKey: .effectiveDirectionId)
         self.effectiveDirectionName = try c.decodeIfPresent(String.self, forKey: .effectiveDirectionName)
+        self.origin = try c.decodeIfPresent(ConversationID.self, forKey: .origin)
+        self.supervisor = try c.decodeIfPresent(ConversationID.self, forKey: .supervisor)
         self.askPending = try c.decodeIfPresent(Bool.self, forKey: .askPending)
         self.quiet = try c.decodeIfPresent(Bool.self, forKey: .quiet)
         self.priority = try c.decodeIfPresent(CoreTaskPriority.self, forKey: .priority)
@@ -687,6 +711,56 @@ public nonisolated struct TaskModelName: RawRepresentable, Codable, Hashable, Se
     }
 }
 
+/// A preset or collaboration role handle by its id (dev, fast, review, ...), as the launch names it.
+/// It encodes as the bare string.
+public nonisolated struct TaskPresetName: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// A reasoning effort level (low, medium, high, ...), as the launch names it.
+/// It encodes as the bare string.
+public nonisolated struct TaskEffortName: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
 /// Who the plan names for a task no Agent has worked on: `planned_run` of the task on GET /api/v1/tasks/{id}. The
 /// launch the manager worked out when it made the plan; placement may still move it. Absent once an Agent works on
 /// the task, on a closed task, without a plan, for an extension's token and from older managers.
@@ -696,17 +770,26 @@ public nonisolated struct TaskPlannedRun: Codable, Hashable, Sendable {
     public var runtime: TaskRuntimeName
     /// Absent when the launch names none.
     public var model: TaskModelName?
+    /// The preset or collaboration role handle resolved for the launch; absent when none is resolved.
+    public var preset: TaskPresetName?
+    /// The reasoning effort level chosen or configured for the launch; absent when the launch uses its own default or
+    /// names none.
+    public var effort: TaskEffortName?
 
-    public init(machineId: MachineID = MachineID(""), runtime: TaskRuntimeName = TaskRuntimeName(""), model: TaskModelName? = nil) {
+    public init(machineId: MachineID = MachineID(""), runtime: TaskRuntimeName = TaskRuntimeName(""), model: TaskModelName? = nil, preset: TaskPresetName? = nil, effort: TaskEffortName? = nil) {
         self.machineId = machineId
         self.runtime = runtime
         self.model = model
+        self.preset = preset
+        self.effort = effort
     }
 
     enum CodingKeys: String, CodingKey {
         case machineId = "machine_id"
         case runtime
         case model
+        case preset
+        case effort
     }
 
     public init(from decoder: Decoder) throws {
@@ -714,6 +797,8 @@ public nonisolated struct TaskPlannedRun: Codable, Hashable, Sendable {
         self.machineId = try c.decode(MachineID.self, forKey: .machineId)
         self.runtime = try c.decode(TaskRuntimeName.self, forKey: .runtime)
         self.model = try c.decodeIfPresent(TaskModelName.self, forKey: .model)
+        self.preset = try c.decodeIfPresent(TaskPresetName.self, forKey: .preset)
+        self.effort = try c.decodeIfPresent(TaskEffortName.self, forKey: .effort)
     }
 }
 
@@ -1184,6 +1269,190 @@ public nonisolated struct RolePipelineSummaryStage: Codable, Hashable, Sendable 
     }
 }
 
+/// The single authoritative attention category of a pipeline: owner_action_required means the owner must act (an open
+/// decision, a blocked stage, an escalated missing receipt, or a failed or interrupted start); auto_processing means
+/// Persona or the supervisor is handling it; terminal means the pipeline is settled and needs no action.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum RolePipelineAttentionState: Codable, Hashable, Sendable {
+    case ownerActionRequired
+    case autoProcessing
+    case terminal
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [RolePipelineAttentionState] = [.ownerActionRequired, .autoProcessing, .terminal]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "owner_action_required": self = .ownerActionRequired
+        case "auto_processing": self = .autoProcessing
+        case "terminal": self = .terminal
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .ownerActionRequired: "owner_action_required"
+        case .autoProcessing: "auto_processing"
+        case .terminal: "terminal"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+        if case .unknown = self { TaskCoreWireDefects.unknownEnum?("RolePipelineAttentionState", raw) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// One user recovery action for a collaboration pipeline: retry the current stage, retry a failed start, ask the
+/// stage agent for its receipt again, unblock a stale blocked state, skip the pending review, hand the pipeline to
+/// the supervisor, or archive it.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum RolePipelineRecoveryKind: Codable, Hashable, Sendable {
+    case retryStage
+    case retryStart
+    case nudgeReceipt
+    case unblock
+    case skipReview
+    case handoffSupervisor
+    case archive
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [RolePipelineRecoveryKind] = [.retryStage, .retryStart, .nudgeReceipt, .unblock, .skipReview, .handoffSupervisor, .archive]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "retry_stage": self = .retryStage
+        case "retry_start": self = .retryStart
+        case "nudge_receipt": self = .nudgeReceipt
+        case "unblock": self = .unblock
+        case "skip_review": self = .skipReview
+        case "handoff_supervisor": self = .handoffSupervisor
+        case "archive": self = .archive
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .retryStage: "retry_stage"
+        case .retryStart: "retry_start"
+        case .nudgeReceipt: "nudge_receipt"
+        case .unblock: "unblock"
+        case .skipReview: "skip_review"
+        case .handoffSupervisor: "handoff_supervisor"
+        case .archive: "archive"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+        if case .unknown = self { TaskCoreWireDefects.unknownEnum?("RolePipelineRecoveryKind", raw) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// Who currently handles the pipeline: the bound stage agent, the supervisor, an external wait, or the owner.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum RolePipelineHandlerKind: Codable, Hashable, Sendable {
+    case stageAgent
+    case supervisor
+    case externalWait
+    case owner
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [RolePipelineHandlerKind] = [.stageAgent, .supervisor, .externalWait, .owner]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "stage_agent": self = .stageAgent
+        case "supervisor": self = .supervisor
+        case "external_wait": self = .externalWait
+        case "owner": self = .owner
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .stageAgent: "stage_agent"
+        case .supervisor: "supervisor"
+        case .externalWait: "external_wait"
+        case .owner: "owner"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+        if case .unknown = self { TaskCoreWireDefects.unknownEnum?("RolePipelineHandlerKind", raw) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// The current handler of an automatically processed pipeline and its retry progress.
+public nonisolated struct RolePipelineHandler: Codable, Hashable, Sendable {
+    public var kind: RolePipelineHandlerKind
+    public var role: CollaborationRoleSlug?
+    public var machineId: String?
+    public var sessionId: String?
+    public var retryCount: Int?
+    public var maxRetries: Int?
+    public var nextAttemptAt: String?
+
+    public init(kind: RolePipelineHandlerKind = .unknown(""), role: CollaborationRoleSlug? = nil, machineId: String? = nil, sessionId: String? = nil, retryCount: Int? = nil, maxRetries: Int? = nil, nextAttemptAt: String? = nil) {
+        self.kind = kind
+        self.role = role
+        self.machineId = machineId
+        self.sessionId = sessionId
+        self.retryCount = retryCount
+        self.maxRetries = maxRetries
+        self.nextAttemptAt = nextAttemptAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case role
+        case machineId = "machine_id"
+        case sessionId = "session_id"
+        case retryCount = "retry_count"
+        case maxRetries = "max_retries"
+        case nextAttemptAt = "next_attempt_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.kind = try c.decode(RolePipelineHandlerKind.self, forKey: .kind)
+        self.role = try c.decodeIfPresent(CollaborationRoleSlug.self, forKey: .role)
+        self.machineId = try c.decodeIfPresent(String.self, forKey: .machineId)
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        self.retryCount = try c.decodeIfPresent(Int.self, forKey: .retryCount)
+        self.maxRetries = try c.decodeIfPresent(Int.self, forKey: .maxRetries)
+        self.nextAttemptAt = try c.decodeIfPresent(String.self, forKey: .nextAttemptAt)
+    }
+}
+
 public nonisolated struct RolePipelineSummary: Codable, Hashable, Sendable {
     public var state: RolePipelineState
     /// The authoritative server-side effective pipeline state. Older managers omit it; clients fall back to state.
@@ -1201,8 +1470,22 @@ public nonisolated struct RolePipelineSummary: Codable, Hashable, Sendable {
     public var lastFinding: String?
     public var lastSwap: RolePipelineSummarySwap?
     public var updatedAt: String
+    /// Whether the task dock should show this pipeline. Archived and settled pipelines are hidden.
+    public var visibleInDock: Bool?
+    /// The authoritative attention category; older managers omit it and clients derive it from effective_state.
+    public var attentionState: RolePipelineAttentionState?
+    /// True when the owner must act (attention_state is owner_action_required).
+    public var ownerActionRequired: Bool?
+    /// Who is handling the pipeline now, including automatic retry progress.
+    public var handler: RolePipelineHandler?
+    /// Plain-language explanation of the pipeline's current state, without raw paths or commands.
+    public var humanReason: String?
+    /// Recovery actions the owner can take through POST /api/v1/todos/{id}/pipeline/recover.
+    public var suggestedActions: [RolePipelineRecoveryKind]?
+    /// Raw diagnostic detail for a folded technical-details view; never shown on the main row or subtitle.
+    public var technicalDetail: String?
 
-    public init(state: RolePipelineState = .unknown(""), effectiveState: RolePipelineEffectiveState? = nil, revision: Int? = nil, current: Int = 0, total: Int = 0, reworkRounds: Int = 0, maxReworkRounds: Int = 0, stages: [RolePipelineSummaryStage] = [], lastHead: String? = nil, lastArtifact: String? = nil, lastFinding: String? = nil, lastSwap: RolePipelineSummarySwap? = nil, updatedAt: String = "") {
+    public init(state: RolePipelineState = .unknown(""), effectiveState: RolePipelineEffectiveState? = nil, revision: Int? = nil, current: Int = 0, total: Int = 0, reworkRounds: Int = 0, maxReworkRounds: Int = 0, stages: [RolePipelineSummaryStage] = [], lastHead: String? = nil, lastArtifact: String? = nil, lastFinding: String? = nil, lastSwap: RolePipelineSummarySwap? = nil, updatedAt: String = "", visibleInDock: Bool? = nil, attentionState: RolePipelineAttentionState? = nil, ownerActionRequired: Bool? = nil, handler: RolePipelineHandler? = nil, humanReason: String? = nil, suggestedActions: [RolePipelineRecoveryKind]? = nil, technicalDetail: String? = nil) {
         self.state = state
         self.effectiveState = effectiveState
         self.revision = revision
@@ -1216,6 +1499,13 @@ public nonisolated struct RolePipelineSummary: Codable, Hashable, Sendable {
         self.lastFinding = lastFinding
         self.lastSwap = lastSwap
         self.updatedAt = updatedAt
+        self.visibleInDock = visibleInDock
+        self.attentionState = attentionState
+        self.ownerActionRequired = ownerActionRequired
+        self.handler = handler
+        self.humanReason = humanReason
+        self.suggestedActions = suggestedActions
+        self.technicalDetail = technicalDetail
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1232,6 +1522,13 @@ public nonisolated struct RolePipelineSummary: Codable, Hashable, Sendable {
         case lastFinding = "last_finding"
         case lastSwap = "last_swap"
         case updatedAt = "updated_at"
+        case visibleInDock = "visible_in_dock"
+        case attentionState = "attention_state"
+        case ownerActionRequired = "owner_action_required"
+        case handler
+        case humanReason = "human_reason"
+        case suggestedActions = "suggested_actions"
+        case technicalDetail = "technical_detail"
     }
 
     public init(from decoder: Decoder) throws {
@@ -1249,5 +1546,12 @@ public nonisolated struct RolePipelineSummary: Codable, Hashable, Sendable {
         self.lastFinding = try c.decodeIfPresent(String.self, forKey: .lastFinding)
         self.lastSwap = try c.decodeIfPresent(RolePipelineSummarySwap.self, forKey: .lastSwap)
         self.updatedAt = try c.decode(String.self, forKey: .updatedAt)
+        self.visibleInDock = try c.decodeIfPresent(Bool.self, forKey: .visibleInDock)
+        self.attentionState = try c.decodeIfPresent(RolePipelineAttentionState.self, forKey: .attentionState)
+        self.ownerActionRequired = try c.decodeIfPresent(Bool.self, forKey: .ownerActionRequired)
+        self.handler = try c.decodeIfPresent(RolePipelineHandler.self, forKey: .handler)
+        self.humanReason = try c.decodeIfPresent(String.self, forKey: .humanReason)
+        self.suggestedActions = try c.decodeIfPresent([RolePipelineRecoveryKind].self, forKey: .suggestedActions)
+        self.technicalDetail = try c.decodeIfPresent(String.self, forKey: .technicalDetail)
     }
 }

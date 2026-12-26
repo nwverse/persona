@@ -46,6 +46,13 @@ func PrewarmQuery(session string, assistant bool, override ...assistantwire.MCPT
 	return assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(session), Assistant: assistant, WithVisibility: true}
 }
 
+// RuntimePrewarmQuery scopes the Antigravity proxy's first tools/list to the recorded launch directory.
+func RuntimePrewarmQuery(session, cwd string) assistantwire.MCPToolsQuery {
+	query := AgyAssistantPrewarmQuery(session)
+	query.CallerCwd = cwd
+	return query
+}
+
 // ClaudePrewarmQuery matches the query local_routes builds for a non-guest Claude Code MCP process. CallerCwd and
 // ToolSet are part of the snapshot key, as are the compact-surface flags and the client budget, so omitting any of
 // them would start a discovery that the real tools/list caller can never join.
@@ -145,4 +152,14 @@ func Stale(ctx context.Context, discover func(context.Context, assistantwire.MCP
 		return digest != "" && digest != startup()
 	}
 	return differs(idleSend) && (!idleSend || differs(false))
+}
+
+// PreserveUnpersistedTraex reports whether an MCP catalog restart must be deferred
+// for a live traex assistant process whose rollout file has not yet been written on
+// disk (traex only persists its rollout on turn 1, so stopping it before turn 1 causes
+// thread/resume to fail with -32600). Callers keep the original startup catalog digest
+// untouched so the deferred mcp_schema restart fires on the next idle send once the
+// rollout is persisted.
+func PreserveUnpersistedTraex(agent string, alive, hasRollout bool) bool {
+	return agent == "traex" && alive && !hasRollout
 }

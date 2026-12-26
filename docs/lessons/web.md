@@ -1,5 +1,13 @@
 # Lessons: web UI and interactions
 
+## A browser download can be declined silently (#42118)
+
+- In Share as Image the same click on a download link returned normally both when the browser wrote a PNG and when it
+  declined the file. Report that the image is ready. Keep the PNG until the preview changes so a second click can
+  use the finished image immediately, even when rendering outlasted the first gesture.
+- Test with downloads denied as well as allowed. Decode the thumbnail and check its dimensions, then change a mask and
+  check that the old URL is gone. A mock that checks only that the renderer ran misses both failures.
+
 ## A task's plan says how it started, not what it does now (#40216)
 
 - A row from `GET /tasks` has no `view` and no Agents, but its `phase` says what the task is doing. A task keeps the
@@ -10,6 +18,73 @@
 - The manager counts In progress and the web draws the rows it does not list at the foot. When the two file a task
   differently, the number and the rows disagree, so add the case to `spec/fixtures/entries/tray/cases.json`, which both
   sides replay.
+
+## Release older messages where nobody sees it (#41697)
+
+- A followed chat was cut to its newest 128 items at every batch. Scheduled checks are no turns, so after one or two of
+  them the cut fell inside the exchange before: its card went (it is older than the first item left) while its answer
+  stayed. The rest was often under 300 px above the view, so older pages loaded by themselves, and the next batch cut
+  them off again. The two rules were right one by one and fought each other on the screen.
+- Cut only by whole exchanges, and leave a view's height and those 300 px of them above the newest one (`viewsDown`).
+  When that cannot be, keep everything: a turn of 2,000 folded steps costs no more per batch than cutting did.
+- Ask the page which message has a row, and take the next older one when it has none. Working that out from the items
+  missed one kind after another: a picture before the words, a picture alone, view errors, a message taken back.
+- Do not measure from the scroll position or the end. The answer being written shows its latest words only: a long
+  progress note made everything above look far away, it was cut, and a short note a moment later left the chat short.
+- Release some at a time (64 items). One exchange out for each one in kept a tall chat at the 24 rows where it changes
+  between a window of rows and all of them, and every change draws the rows on the screen anew.
+- Test it by what the reader sees: the list of rows must not change at all while the answer goes on
+  (`e2e/ui/chat-follow-window.spec.ts`).
+
+## Take only what changed when a chat's history gets a new token (#41375)
+
+- The newest page was compared with the loaded rows as a whole, and one differing step in its last turn threw all of them
+  away: someone reading far above was put at the end, with everything they had opened gone. Compare line by line, keep what
+  comes before the first difference, and join only at a message that is the same in id, line number, time and words.
+- Test a join against what the new history says, row by row, over random histories
+  (`transcript-reconcile.tail.test.ts`): a line twice or a line lost hides easily in hand-written cases.
+
+## A chat's rows become a window without moving the reader (#41633)
+
+- React takes old rows out before it puts new ones in, and Safari's engine lays the page out in between: the scroll is
+  cut to 0 and stays there. Read it in a layout effect's cleanup, which runs before the rows go, and write it back in
+  the layout effect of what replaces them (`views/chat/virtual/row-swap.ts`).
+- A scroll written to keep a row in place is not the reader's. Whoever writes it also moves the baseline of the anchors,
+  or the next layout takes it for reading on and gives it back.
+  What the reader scrolled just before, with no event yet to tell, has to move the anchors too, or it is given back.
+- "Did not have to move" and "could not be placed" are different answers. Only the second may fall back to the
+  difference in height.
+
+## Two saved parts of a chat are joined only where they meet (#42166)
+
+- Opening the main chat starts three things: the last turns from `localStorage`, the older ones from IndexedDB, and the
+  hub's answer. When the hub was first and the chat had moved on by three turns, its newest page took the place of the last
+  turns, and the older ones were then put in front of it. The turns between were gone, and scrolling up asked for nothing.
+- Write down for each order in which such parts can come in what is on screen after it. The case that was right had been
+  tested; the other order had not.
+- The next message is not on the next line of a record. Ask the source where its answer starts (`from_seq`), as the iPhone
+  does, instead of working it out from the first message.
+- What was saved wrong stays wrong, and no part of it can be singled out as right: "its newest two turns" already reached
+  over the hole with background rounds between, which the hub counts and the page does not. Read such a copy, and build
+  nothing on it.
+- A mark that is only written when true is lost when it is false. Let a copy without the mark be the one not trusted.
+- "The first row" has two answers while a replacement is not drawn yet. A page asked for before the old one was put in
+  front of the new rows, with a hole between. The hook knows the new first row before React shows it; ask for that.
+- A request held back needs someone to make it again, and at the right time. Going to the top before the newest page was in
+  asked for nothing. Asking as soon as the first read had failed was wrong too: it failed as well, and its pause then
+  covered the moment the hub was back. The newest page is also read again as the connection comes, which fell on the same
+  moment one time in two on a busy computer: a link tried three times in a row at once, and gave up.
+
+## With reduced motion, a new height counts only from the next frame (#42002)
+
+- `styles.css` shortens every transition to 1 ms with reduced motion, and it says so for every element. One that has no
+  transition of its own gets one on all its properties, so a height set in a commit is still the old one when a layout
+  effect measures it or scrolls by it. The scroll that keeps the reader's place was cut at the old end and stayed there.
+- What script lays out and measures in one step sets `transition: "none"` itself, on the box and on what is placed in it.
+  With the box alone, a message jumped to moved by all that the row above it grew. With the rows alone, the scroll was
+  still cut.
+- The chat's window cases ran without reduced motion, and the one that ran with it failed only on a busy machine. Run a
+  case for anything measured in a commit with reduced motion on (`e2e/ui/chat-virtual-scroll.spec.ts`).
 
 ## Saving a chat copies what is new (#39469)
 
@@ -107,6 +182,15 @@ assistant's list.
 An expanding sidebar can clip its full-width layer while the list inside already reports valid row geometry.
 Use the shell's transition state to resume row scrolling after the opening commit, including when reduced
 motion skips the transition. A list's own transition events cannot report that its outer column has finished.
+
+## Where a sticky heading is now is not where it will stick (#41518)
+
+`getBoundingClientRect` gives a sticky heading's place at this moment: the list's top while it sticks, further down while
+its group has not come up yet. That answers "is this row covered", not "where can this row go". `revealSidebarRow` took
+the bottom of a heading past the list's lower edge as the start of the free space, found none, and left the first row
+under it at that edge, just out of view, on every later try too. For a place to scroll to, add up the heights of the
+headings that will stick over the row. Test with the row's heading below the view, at its edge and above it, not only
+with one that sticks already.
 
 ## A box that scrolls itself needs every ancestor to stop growing (#27121)
 
@@ -1314,6 +1398,12 @@ Adding Bcc to the request alone leaves Bcc-only edits lost on dismissal and Bcc-
 - The approvals list and revoke use manager settings, so render them outside the online/enabled control gates. Display and encode the returned identifier verbatim: it may be a bundle ID, a `name:` identifier or `screen`.
 - Apply the successful DELETE's complete list, and invalidate earlier reads when admitting the write. Aborting a request alone cannot fence a transport that already has a response. Machine routes ignore the manager header in favor of current ownership: a captured header is not a precondition. Enforce `expected_manager` against the hub's single captured routing target before relay; a receiving-manager check cannot protect a handover to an older receiver. Mint the acknowledgement at the hub and retire prior mutation admission on refresh. Use a guarded mutation path that legacy receivers cannot match, so a hub downgrade after the capability read also fails safely. Removing a saved record does not enable `app_approval`; future-prompt copy must be conditional. Bind confirmation, retry and finalizers to the machine, actual manager and credential generation; pass captured credentials with their owner so current 401 recovery still works.
 
+## An empty grouping can hide another grouping (#42116)
+
+The Overview digest returns clusters for one grouping at a time. A to-do without a category can still belong to a
+project or direction chat. Use the manager's `has_named_clusters` across all three groupings to decide whether to
+show the switch. Test a project with only closed items too, since the switch leads to its history.
+
 ## Overview with no computers (2026-11-06, #3729)
 
 - No pending Agent does not mean an Agent can be started. Overview's idle summary and cards distinguish "No computers" from "Computers exist, no tasks"; the header must not keep suggesting New Agent. Use the total computer count, not treating offline computers as never connected.
@@ -1561,6 +1651,34 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 
 - Local storage is shared across tabs (#2792). Restoring accepted messages on every conversation visit is safe, but unconfirmed or failed entries need the original once-per-page, per-conversation guard: an entry written after this page opened may still be sending in another tab. Test both the initial restoration and later transcript updates, and reset the guard only when simulating a fresh page.
 
+## A delivered message must not depend on finding its copy
+
+A sent bubble goes once the transcript shows its copy, but the copy can be on a page that is not loaded, or written
+differently (the terminal runner types a picture as `[Image attached: <path>]`). The hub's receipt then turned the bubble
+back into a fresh send at every focus and reconnect, so it stayed under every newer turn, and the running turn above it was
+drawn as finished (`outgoing > 0`).
+
+Delivered is not read. The receipt says the computer took the message, and it can still be lost in the runtime's queue when
+the process ends, so neither the receipt nor a later message lets the bubble go: only its copy, or the hub's word that the
+model read it (`model_input: "read"`, `modelInput` in `web/src/lib/outbox-receipts.ts`; no field means unconfirmed). What keeps it
+from sinking is its place. It stands before the messages sent after it, told by this tab's own times or by the receipts'
+`created_at`, one clock at the hub, and it no longer counts as on its way.
+
+The other way round, the same words in the chat are no answer to a send (#41269). Three places matched by words, each with
+its own book, and dropped a message whose send was refused or lost because somebody had typed "Continue" at the computer
+just before. Two fixes that each covered the case a review had named opened others. What worked was a table first: every
+answer × receipt × what the chat holds × when it was sent, run on the old code (1,488 cells, 40 seconds), then one rule read
+off the table, then the same cells again to see that none that was right went wrong.
+
+An item marked `queued` is that copy: the owner's message, absorbed by the running turn. What still waits is
+`Session.queued`. Skipping `queued` items left the bubble under its own message for good. And the two ends of a reload:
+
+- A send the reload cut off has no answer, which is no failure. It says "Checking whether it was delivered" until the hub's
+  receipt answers; only "no such operation" or a failed one brings the failure and Retry, under the same id. Until its delivery
+  is known, equal words do not settle it: the copy may be of another message that said the same.
+- When the turn ends, a receipt read while it ran may be out of date. Resend waits for a read that began after the end
+  (`OutboxEntry.asked`), or it shows for a moment next to a message the model already has.
+
 ## Composer cleared only after delivery (#1176)
 
 - Chat first shows a Sending bubble, then waits for `POST …/messages` (hub delivers to the Agent on that computer; cold start takes seconds). Previously the composer cleared only on success, leaving the same text in bubble and composer, looking unsent.
@@ -1672,6 +1790,7 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 
 - **Mermaid has global state; concurrent diagrams interfere**: `initialize` is global, and `render` inserts temporary body nodes. Queue every render sequentially; reinitialize only when the theme changes.
 - **`parse` before `render`, with `suppressErrorRendering`**: otherwise syntax errors leave a "Syntax error" bomb diagram at the page bottom.
+- **The app's stylesheet must not reach the frame Mermaid measures in**: under Reduce Motion it gives every element a 1 ms transition, so Mermaid reads a size from before its own style change and spreads flowchart nodes about 1,000 px apart. The build's preload list for the lazy Mermaid import once named that stylesheet. `web/e2e/ui/mermaid-layout.spec.ts` checks the built app; the dev server does not show it. When drawn diagrams were wrong, bump `SCHEMA_VERSION` in `lib/mermaid-cache.ts` too, or browsers keep showing the stored ones.
 - **Default pie-chart themes are unusable**: dark sectors are nearly black; default is pastel, and `pieOpacity` 0.7 washes out on white. Set `pie1…pie8` in `themeVariables`, with `pieOpacity: "1"`.
 - **`ui/Markdown.tsx` must not import `views/` components**: `views/chat/Steps.tsx` imports Markdown, so a cycle returns undefined during initialization. Mermaid has its own zoom overlay.
 
@@ -2546,3 +2665,29 @@ worker protocol plain structured-clone data (a compact HAST render IR, token IR,
 as page override rehype plugins stay on the main thread and run on the returned tree. Tests without `Worker` take the
 synchronous same-pipeline fallback; test the worker protocol with a fake `Worker` and the service directly
 (`createMarkdownWorkerService`), never by moving Mermaid into the worker — it needs layout in its isolated iframe.
+
+## A saved chat page must accept items it does not know
+
+The browser's copies of a chat (IndexedDB, and `localStorage` for the main chat) were checked item by item against a closed
+list of kinds, and one unknown item refused the whole page without a word. `turn_duration`, which ends every finished turn,
+was not on the list, so the copy stayed at the moment before a turn ended, and each reload opened on it. Check the types of
+the fields the chat reads, and leave kinds and optional fields open: the live chat already draws such items. A page the
+conversation has long moved past (`feedCacheOutdated`) also waits for the newest one, up to 5 seconds, instead of being
+painted first. Whenever it is shown, offline too, it says when it is from, until the newest page is read or a catch-up's last
+frame (no `more_after`, no `batch_more`, no hole) has joined on. An update of the last item is a frame too and says nothing
+about what follows it, so the time also stays while missing items are owed or a read is on its way. Clear the time when the
+newest page comes in instead of hiding it: a later rewrite would show it again. A page held back still gets the older
+history from IndexedDB, or a reader without the hub has nothing to scroll through.
+
+## Desktop Hub changes must replace the session and contain menu rejections (#42370)
+
+- A different Hub base path on the same origin still needs its own persistent Electron partition. Reuse the window
+  replacement lifecycle, and stop route recovery before switching so an old probe cannot restore a retired owner.
+- Keep the legacy Setup persistence statement intact when extending its state: source-level regression tests pin its
+  `hub`, `hubRoute` and pin-spread order. Add the per-Hub map after those fields rather than weakening the assertions.
+- A menu invokes `onSelect` without awaiting it. Catch switch failures at that boundary, while leaving `goToHub`
+  rejecting for the server lists that already show errors and release their busy state.
+- A collapsible settings group puts its disclosure button before the action row. Desktop smoke drivers must expand
+  the group and click its `data-row` action; selecting the first button only opens the group and never calls the bridge.
+- Give each synthetic desktop run an empty Persona home as well as a fresh Electron profile. An installed local
+  Link service must not control the absent-Link assertion or be probed by the smoke driver.

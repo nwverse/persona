@@ -49,6 +49,9 @@ func newWrite(it *InboxItem) *inboxWrite { return &inboxWrite{it: it} }
 
 // settle records what the change left and stamps the item. Under b.mu, right after the change.
 func (b *inboxBook) settle(w *inboxWrite) {
+	if !w.open && w.it.DoneAt == nil && b.filing[w.it.ID] == nil {
+		b.cardFiling.ObservePrevJSON(w.it.ID, w.prev)
+	}
 	if it := w.it; w.open && !it.open() && it.Agent != nil && b.filing[it.ID] == nil {
 		if b.closing.Decision(it) == nil {
 			it.retireTurn(false)
@@ -62,15 +65,14 @@ func (b *inboxBook) settle(w *inboxWrite) {
 
 // holds says the item is still the one this change left. Under b.mu.
 func (b *inboxBook) holds(w *inboxWrite) bool {
-	return b.items[w.it.ID] == w.it && b.mark[w.it.ID] == w.gen && bytes.Equal(itemState(w.it), w.applied)
+	return b.holdsState(w.it, w.gen, w.applied)
 }
 
 // restore gives the item back what it held before the change; an item the change created is forgotten. Pointers whose value did not change are kept, as are the agent and handling records
 // themselves (copied into), so code holding them (deliverNotes compares it.Agent) still finds them. Under b.mu.
 func (b *inboxBook) restore(w *inboxWrite) {
 	if w.prev == nil {
-		delete(b.items, w.it.ID)
-		b.listMemo.forget(w.it.ID)
+		b.unpublishItem(w.it.ID)
 		return
 	}
 	var p InboxItem
@@ -161,7 +163,7 @@ func (b *inboxBook) settleRound() {
 // roundHolds is holds for a write of the running round, whose new plugin items wait in its batch. Under b.mu.
 func (b *inboxBook) roundHolds(w *inboxWrite) bool {
 	if r := b.batch; r != nil && r.items[w.it.ID] == w.it {
-		return b.mark[w.it.ID] == w.gen && bytes.Equal(itemState(w.it), w.applied)
+		return b.markOf(w.it.ID) == w.gen && bytes.Equal(itemState(w.it), w.applied)
 	}
 	return b.holds(w)
 }
@@ -218,7 +220,7 @@ func (s *Service) undoWrites(ws []*inboxWrite, what string) func(failed map[stri
 				b.restore(w)
 				w.undone = true
 				s.logf("inbox: %s: %s could not be saved; it is undone and comes again on the next pass", w.it.ID, what)
-			} else if w.paced != nil && !failed[w.it.ID] && b.items[w.it.ID] == w.it { // its row was written
+			} else if w.paced != nil && !failed[w.it.ID] && b.isCurrent(w.it) { // its row was written
 				w.paced()
 			}
 		}

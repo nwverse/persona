@@ -2,7 +2,9 @@ package schedule
 
 import (
 	"context"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/schedulebackoff"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
@@ -65,13 +67,30 @@ func (b OwnedScheduleBackend) project(moduleID string, t Task) (modapi.OwnedSche
 	}
 	consumer, live := snap.OwnedScheduleConsumer(moduleID, t.Owner.Slot)
 	approved := live && consumer != nil
+	var event string
+	var since time.Time
+	if approved && t.Enabled && t.Script != nil && t.Script.EventSource != "" {
+		event = b.svc.schedule().grantedOwnedEvent(t)
+		if event != "" {
+			since = t.Script.Approval.ApprovedAt
+			if t.CreatedAt.After(since) {
+				since = t.CreatedAt
+			}
+			if t.Owner.EventsFrom.After(since) {
+				since = t.Owner.EventsFrom
+			}
+		}
+	}
 	return modapi.OwnedSchedule{
-		OwnerKey:   t.Owner.Key,
-		TaskID:     modapi.OwnedScheduleID(t.ID),
-		Generation: t.Owner.Generation,
-		Activation: activation,
-		Enabled:    t.Enabled,
-		Approved:   approved,
+		GrantedEvent: event,
+		EventSince:   since,
+		OwnerKey:     t.Owner.Key,
+		TaskID:       modapi.OwnedScheduleID(t.ID),
+		Generation:   t.Owner.Generation,
+		Activation:   activation,
+		Enabled:      t.Enabled,
+		Approved:     approved,
+		Collector:    b.svc.schedule().collectorGrant(t),
 	}, nil
 }
 
@@ -91,7 +110,19 @@ func (b OwnedScheduleBackend) InspectOwnedTask(ctx context.Context, moduleID mod
 	if !ok {
 		return modapi.OwnedSchedule{}, modapi.ErrScheduleNotEligible
 	}
-	return b.project(string(moduleID), t)
+	current, err := b.project(string(moduleID), t)
+	if err != nil {
+		return modapi.OwnedSchedule{}, err
+	}
+	current.LastAttemptAt = t.LastRun
+	if current.Enabled && current.Approved {
+		scheduler := b.svc.schedule()
+		now, loc := scheduler.scheduleNow(), scheduler.location(ctx)
+		if t.NextRunActive(now, loc, false) {
+			current.NextRunAt = schedulebackoff.ClampNext(true, t.Next(now, loc), t.FailureBackoffUntil, now)
+		}
+	}
+	return current, nil
 }
 
 func (b OwnedScheduleBackend) SetOwnedTaskEnabled(ctx context.Context, moduleID modapi.ModuleID, ownerKey string, enabled bool) (modapi.OwnedSchedule, error) {
@@ -104,6 +135,28 @@ func (b OwnedScheduleBackend) SetOwnedTaskEnabled(ctx context.Context, moduleID 
 
 func (b OwnedScheduleBackend) RetireOwnedTask(ctx context.Context, moduleID modapi.ModuleID, ownerKey string, taskID modapi.OwnedScheduleID) error {
 	return b.svc.schedule().RetireOwnedTask(ctx, string(moduleID), ownerKey, taskID)
+}
+
+func (b OwnedScheduleBackend) AuthorizeOwnedCollector(ctx context.Context, moduleID modapi.ModuleID, ownerKey string, spec modapi.CollectorSpec) (modapi.OwnedSchedule, error) {
+	t, err := b.svc.schedule().AuthorizeOwnedScript(ctx, string(moduleID), ownerKey, spec)
+	if err != nil {
+		return modapi.OwnedSchedule{}, err
+	}
+	return b.project(string(moduleID), t)
+}
+
+func (b OwnedScheduleBackend) RunOwnedManual(ctx context.Context, moduleID modapi.ModuleID, ownerKey, requestID string) (modapi.OwnedManualRun, error) {
+	return b.svc.schedule().RunOwnedManual(ctx, string(moduleID), ownerKey, requestID)
+}
+
+func (b OwnedScheduleBackend) RunOwnedEvent(ctx context.Context, moduleID modapi.ModuleID, ownerKey, eventKey, eventName string, mergedAt time.Time) (modapi.OwnedEventRun, error) {
+	mid := string(moduleID)
+	// Fail closed before touching the durable task list: a disabled or unloaded
+	// module receives no event callback and no write.
+	if !b.svc.runtime.OwnedModuleLoaded(mid) || b.svc.runtime.OwnedActivation(mid) == 0 {
+		return modapi.OwnedEventRun{}, modapi.ErrScheduleUnavailable
+	}
+	return b.svc.schedule().RunOwnedEvent(ctx, mid, ownerKey, eventKey, eventName, mergedAt)
 }
 
 // OwnedRecordBackend wraps the module record engine with the host commit
@@ -163,8 +216,17 @@ func (b *OwnedRecordBackend) validateOwnershipFence(ctx context.Context, moduleI
 	}
 	owner := task.Owner
 	if string(task.ID) != string(fence.TaskID) || owner.Key != fence.OwnerKey ||
-		owner.Module != mid || owner.Generation != fence.Generation || owner.Tenure != string(fence.TenureID) ||
-		!task.Enabled {
+		owner.Module != mid || owner.Generation != fence.Generation || !task.Enabled {
+		return modapi.ErrScheduleNotEligible
+	}
+	// Tenure-scoped tasks require both owner.Tenure and fence.TenureID to be
+	// non-empty and identical to the live direction tenure. Direction-scoped
+	// tasks require both to be empty and still verify the direction is active
+	// with a live lead seat. Mismatched empty/non-empty always fails closed.
+	if (owner.Tenure == "") != (fence.TenureID == "") {
+		return modapi.ErrScheduleNotEligible
+	}
+	if owner.Tenure != "" && owner.Tenure != string(fence.TenureID) {
 		return modapi.ErrScheduleNotEligible
 	}
 	if _, live := b.svc.runtime.OwnedScheduleConsumer(mid, owner.Slot); !live {
@@ -177,8 +239,10 @@ func (b *OwnedRecordBackend) validateOwnershipFence(ctx context.Context, moduleI
 	if err != nil {
 		return modapi.ErrScheduleNotEligible
 	}
-	if dir.ID != modapi.WorkspaceDirectionID(owner.Direction) || !dir.EndedAt.IsZero() ||
-		dir.TenureID != fence.TenureID || dir.TenureID == "" {
+	if dir.ID != modapi.WorkspaceDirectionID(owner.Direction) || !dir.EndedAt.IsZero() || dir.TenureID == "" {
+		return modapi.ErrScheduleNotEligible
+	}
+	if owner.Tenure != "" && dir.TenureID != fence.TenureID {
 		return modapi.ErrScheduleNotEligible
 	}
 	return nil

@@ -107,13 +107,13 @@ func (e *CopyEngine) CopyFiles(ctx context.Context, paths []string, cwd, dir, co
 		}
 	}
 	report.Totals(files, total)
-	copied := make([]CopyEntry, 0, len(sources))
+	copied := make([]copyEntry, 0, len(sources))
 	for _, s := range sources {
 		final, err := e.copyOne(ctx, s.real, s.info, realDir, conflict, report)
 		if err != nil {
 			return nil, err
 		}
-		copied = append(copied, CopyEntry{From: s.shown, To: machinefile.InFolder(shownDir, final)})
+		copied = append(copied, copyEntry{From: s.shown, To: machinefile.InFolder(shownDir, final)})
 	}
 	if lg := e.host.Logger(); lg != nil {
 		lg.Printf("copied from the phone: %d into %s", len(copied), realDir)

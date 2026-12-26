@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/connector"
 )
 
@@ -18,8 +19,8 @@ func pairedLarkMentions() (*InboxItem, *InboxItem) {
 	cli := &InboxItem{
 		ID: "larkcli:1", Source: "larkcli", Kind: "mention", Title: "Project group", Sender: "Jamie",
 		Last: "om_test", Preview: first + "[害羞]", UpdatedAt: at, Tier: TierAction, Count: 4,
-		Context: "Preamble" + larkCurrentMessages + "[" + at.Format(time.RFC3339) + "] Jamie（@了我）: " +
-			first + "[害羞]\n" + second + larkBackground + "Earlier activity from only this source.",
+		Context: "Preamble" + inboxread.LarkCurrentMessages + "[" + at.Format(time.RFC3339) + "] Jamie（@了我）: " +
+			first + "[害羞]\n" + second + inboxread.LarkBackground + "Earlier activity from only this source.",
 		Connector: &InboxConnector{Thread: "cli-topic", CanReply: true, Tags: []connector.Tag{
 			{Key: connector.TagChat, Value: "oc_test", Name: "Project group"},
 			{Key: connector.TagSender, Value: "ou_test", Name: "Jamie"},
@@ -121,7 +122,7 @@ func TestInboxLarkDuplicateLeavesUncertainPairsVisible(t *testing.T) {
 		}},
 		{"missing current body", func(cli, _ *InboxItem) []*InboxItem { cli.Context = ""; return nil }},
 		{"distinct activity in CLI batch", func(cli, _ *InboxItem) []*InboxItem {
-			cli.Context = strings.Replace(cli.Context, larkBackground, "\n["+cli.UpdatedAt.Format(time.RFC3339)+"] Someone: Another request."+larkBackground, 1)
+			cli.Context = strings.Replace(cli.Context, inboxread.LarkBackground, "\n["+cli.UpdatedAt.Format(time.RFC3339)+"] Someone: Another request."+inboxread.LarkBackground, 1)
 			return nil
 		}},
 		{"CLI is the only reply route", func(_, other *InboxItem) []*InboxItem { other.Connector.CanReply = false; return nil }},

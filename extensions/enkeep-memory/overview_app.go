@@ -233,7 +233,8 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	if a.isClosed() || st == nil {
 		return
 	}
-	defer st.AcquireServeTransient()()
+	// Sidecar reads resolve through the shared bounded read cache instead of
+	// streaming the whole member-summary and hot-entry files per refresh.
 	ledChanged := a.reloadLedgerChanged()
 	if a.isClosed() {
 		return
@@ -268,12 +269,12 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	if a.isClosed() {
 		return
 	}
-	// Rebuild the bounded unified-recall hot projection from the effective
-	// (space/scope-resolved) state BEFORE warming the pool so the warm
-	// nucleus4k page can inject the fresh Seg 4 catalog. Read-only O(N) gate
-	// projection; swaps atomically.
-	eff := a.effectiveState(st)
-	a.rebuildRecallIndexAfterPublish(eff)
+	// Trigger a non-blocking single-flight background rebuild of the unified
+	// recall hot projection so the publish worker never blocks on slow builds
+	// or holds drain.activePub while rebuilding; readers continue serving from
+	// the previous index with live withdrawal/quarantine validation until the
+	// new index swaps in.
+	_ = a.triggerRecallIndexBuild(st)
 	a.warmMemoryPoolForSnapshot(st)
 }
 

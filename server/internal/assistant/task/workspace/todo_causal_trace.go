@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/freshness"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	todovisual "github.com/nwverse/persona/server/internal/assistant/todo/visual"
@@ -113,10 +114,14 @@ func (c *Component) buildTodoCausalTrace(ctx context.Context, todo TraceTask) (a
 	return assistantwire.TodoCausalTraceResponse{TodoID: wireids.TodoID(todo.ID()), Title: todo.Title(), Events: events, Count: len(events)}, nil
 }
 
-func (c *Component) buildTodoJourney(ctx context.Context, todo TraceTask, full, extension bool) (assistantwire.TodoJourney, error) {
+func (c *Component) buildTodoJourney(ctx context.Context, todo TraceTask, full, extension bool, current ...*assistantwire.TodoStoryPendingDecision) (assistantwire.TodoJourney, error) {
 	in, err := c.JourneyInput(ctx, todo, true, extension, full)
 	if err != nil {
 		return assistantwire.TodoJourney{}, err
+	}
+	if len(current) > 0 && current[0] != nil {
+		in.PendingDecision, in.PendingDecisionKnown = current[0], true
+		in.AskWaiting, in.AskAskedAt = true, current[0].AskedAt
 	}
 	in.Now = c.host.TodoViewNow().UTC()
 	if !full {
@@ -126,12 +131,32 @@ func (c *Component) buildTodoJourney(ctx context.Context, todo TraceTask, full, 
 	return journey.Build(in), nil
 }
 
+// TodoStory is the full owner-only story from the same builder as the Web Journey route. Current
+// supplies a just-prepared ask before the acceptance ledger's in-flight claim becomes readable;
+// after that write the route obtains the identical pending round from the ledger itself.
+func (c *Component) TodoStory(ctx context.Context, id string, current ...*assistantwire.TodoStoryPendingDecision) (*assistantwire.TodoStory, error) {
+	todo, ok, err := c.host.TaskNow(ctx, id, true)
+	if !ok || err != nil {
+		return nil, err
+	}
+	projected, err := c.buildTodoJourney(ctx, todo, true, false, current...)
+	if err != nil {
+		return nil, err
+	}
+	return projected.Story, nil
+}
+
 // JourneyInput is the manager's only I/O adapter. In particular lifecycle observation is not present on Todo:
 // read it explicitly from db.TodoRow rather than pretending the detail DTO carries it.
 func (c *Component) JourneyInput(ctx context.Context, todo TraceTask, lifecycleAndGraph, extension bool, full ...bool) (journey.Input, error) {
 	in, err := journey.DecodeInput(todo.DTO())
 	if err != nil {
 		return journey.Input{}, err
+	}
+	if sv := in.Todo.Supervision; sv != nil {
+		if err := records.ReviewTimeline(ctx, c.host.Store(), todo.ID(), &sv.Reviews); err != nil {
+			return journey.Input{}, err
+		}
 	}
 	in.Todo.ID, in.Todo.Title = assistantwire.TodoJourneyID(todo.ID()), todo.Title()
 	in.Queue = append(in.Queue, c.host.QueueOf(ctx, todo.ID())...)

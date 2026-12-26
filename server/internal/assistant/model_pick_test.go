@@ -673,8 +673,8 @@ func TestRelayedMessagesAndTheSupervisorRunOnTheirModel(t *testing.T) {
 		}
 		return f.lastSend(t)
 	}
-	if p := relay("lead"); p["launcher"] != nil || p["follows_setting"] != true {
-		t.Fatalf("a leader without a pick is sent as it was: %v", p)
+	if p := relay("lead"); p["launcher"] != "gw" || p["follows_setting"] != true {
+		t.Fatalf("a leader without a pick follows the assistant default on relay: %v", p)
 	}
 	// Out of gw's managed profile a pick takes a switch with a handoff (#33900); on native claude it is a pick.
 	if r := putPick(t, s, "lead", `{"launcher":"claude","model":"opus"}`); r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "explicit_switch_required") {
@@ -1027,18 +1027,18 @@ func TestSupervisionRelayWaitsForRecipientQuota(t *testing.T) {
 	}
 }
 
-func TestSupervisionRelayUsesDedicatedModelForOneTurn(t *testing.T) {
+// #41500: Main chat's pick serves supervision relays too, turn after turn, even with assistant.supervise set; that
+// the background supervisor runs the dedicated model is TestBackgroundSupervisorRunsTheDedicatedSupervisionModel's.
+func TestSupervisionRelayKeepsMainChatsPick(t *testing.T) {
 	s, f := pickFixture(t)
 	f.known["main"] = true
 	if r := putPick(t, s, "main", `{"launcher":"claude","model":"opus"}`); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	for _, tc := range []struct{ tool, want string }{{superviseTool, "opus"}, {superviseTool, "haiku"}, {noticeTool, "opus"}} {
-		if tc.want == "haiku" {
-			setModel(t, s, models.PurposeSupervise, ModelBinding{Provider: "launcher.claude", Model: "haiku"})
-		}
-		if _, _, err := s.sendRelay(t.Context(), "server", "main", relayMsg{Tool: tc.tool, Text: "review"}); err != nil || f.lastSend(t)["model"] != tc.want {
-			t.Fatalf("%s should use %s: err=%v got=%v", tc.tool, tc.want, err, f.lastSend(t)["model"])
+	setModel(t, s, models.PurposeSupervise, ModelBinding{Provider: "launcher.claude", Model: "haiku"})
+	for i, tool := range []string{superviseTool, noticeTool, superviseTool} {
+		if _, _, err := s.sendRelay(t.Context(), "server", "main", relayMsg{Tool: tool, Text: "review"}); err != nil || f.sent() != i+1 || f.lastSend(t)["model"] != "opus" {
+			t.Fatalf("turn %d (%s) to Main chat: err=%v sends=%d model=%v, want send %d with its own opus", i, tool, err, f.sent(), f.lastSend(t)["model"], i+1)
 		}
 	}
 }

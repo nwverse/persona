@@ -1,7 +1,6 @@
 import type { TodoReadMetadata } from "./todo-board-wire";
 import type { PendingCard } from "./card-actions-wire";
 import type { AgentPhase, AgentView } from "./agent-view-wire";
-import type { PromptCache } from "./prompt-cache-wire";
 import type { PlanSnapshot } from "./plan-snapshot-wire";
 import type { SessionClearSupport } from "./session-clear-support-wire";
 import type { UsageCard } from "./tokens";
@@ -234,6 +233,8 @@ export interface SessionCapabilities {
   rewind_code?: boolean;
   /** In-place bubble editing and read-only history branches (#18238). */
   edit_in_place?: boolean;
+  /** session.rewind takes any item of the conversation, stops a running turn when asked, and previews (lib/rewind-points.ts). */
+  rewind_any_point?: boolean;
   /** A Claude outside Persona's terminals with Persona's plugin: your own messages go in as your input while it rests
    *  (docs/integrations/claude-integration.md "Owner input through the Persona plugin"). Absent from older nodes. */
   plugin_input?: boolean;
@@ -424,9 +425,6 @@ export interface Session {
   context_window?: number;
   /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542). */
   context_breakdown?: ContextBreakdown;
-  /** When a Claude Code Agent's prompt cache most likely expires and how many tokens the next message then writes to it
-   *  again; sent only for a large context (#18249, lib/prompt-cache.ts). */
-  prompt_cache?: PromptCache;
   /** The levels `effort` may be set to when they are not Claude Code's: a Codex thread driven through its app-server (only its effort changes; docs/protocol/protocol.md). */
   efforts?: string[];
   /** Native Codex speed. Absent while the current setting is unknown. */
@@ -507,6 +505,10 @@ export interface Session {
   turn_error_resets_at?: string;
   /** The CLI continues by itself once the usage limit resets. */
   turn_error_resumes?: boolean;
+  /** Automatic deliveries (supervision, relayed messages, notices, scheduled follow-ups) are paused after a refusal. */
+  updates_paused?: boolean;
+  /** How many automatic updates are waiting while updates_paused is true. */
+  updates_paused_count?: number;
   /** Where it stands in its work (docs/assistant/agent-work.md): set by the hub once it triaged a stopped turn. */
   work?: WorkState;
   pending_interactions?: number;
@@ -603,6 +605,8 @@ export interface Session {
   /** An assistant conversation moved out of the list (docs/assistant/assistant.md "Managing its own conversations"), or
    *  an archived agent (docs/protocol/protocol.md "Agent session archives": only the Archived list has those). */
   archived?: boolean;
+  /** Client-only: hydrated from exact `/info` outside the active list (read-only history, never a list member). */
+  unlisted?: boolean;
   /** Monotonic timestamp when this Agent session's archive state last changed. */
   archive_changed_at?: string;
   /** Provenance of the last archive state change (who/what archived or restored the Agent session). */
@@ -659,6 +663,14 @@ export interface Session {
   topic_summary?: ConversationTopicSummary;
   /** Optional driver capability descriptor attached by a newer hub; omitted on older hubs. */
   driver?: DriverDescriptorWire;
+  /** Present on a bot's session (`home`: the bot's open Home Chat, #42034); absent for every other session. */
+  bot?: SessionBot;
+}
+
+export interface SessionBot {
+  id: string;
+  name?: string;
+  home?: boolean;
 }
 
 /** Lightweight Conversation Topics rollup attached to an assistant conversation row when a durable board exists
@@ -944,6 +956,11 @@ export interface Item {
   ts?: string;
   role: "user" | "assistant" | "system";
   kind: "text" | "thinking" | "tool_use" | "tool_result" | "notice" | "image" | "fold" | "recap" | "visualization";
+  /** Optional, backward-compatible U7 chat timeline causal anchor fields (older hubs omit them). */
+  turn_id?: string;
+  after_item_id?: string;
+  causal_seq?: number;
+  causal_epoch?: number;
   text?: string;
   tool_use_id?: string;
   tool_name?: string;
@@ -966,8 +983,9 @@ export interface Item {
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
   image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
-  /** A Codex visualize marker (kind "visualization"): a self-contained HTML fragment on the node, fetched through the
-   *  session visualization route. `mode` is "wide" or absent; the bytes are never carried here. */
+  /** An HTML page the agent shows in its reply (kind "visualization"), fetched through the session visualization route:
+   *  its path on the node, or the bare file name of an Orca chat's. `mode` is "wide" or absent; the bytes are never
+   *  carried here. */
   visualization?: { path: string; mode?: string; title?: string };
   /** Sent by another Claude session (cross-session messaging), not typed by you: its name. */
   from?: string;
@@ -1096,6 +1114,10 @@ export interface BranchFeedItem {
   kind: string;
   ref?: string;
   after_item_id?: string;
+  /** Optional U7 causal anchor fields carried by newer hubs; older hubs omit them. */
+  turn_id?: string;
+  causal_seq?: number;
+  causal_epoch?: number;
   title?: string;
   body?: Record<string, unknown>;
 }
@@ -1152,7 +1174,8 @@ export interface ModelRestore {
 
 /** Message provenance supplied by the assistant, not a group-chat member or a model role. */
 export interface MessageSource {
-  kind: "conversation" | "patrol" | "followup" | "supervision" | "extension" | (string & {});
+  kind: "conversation" | "patrol" | "followup" | "supervision" | "reaction" | "extension" | (string & {});
+  reaction_id?: string;
   conversation_id?: string;
   title?: string;
   /** A scheduled input's delivery mode, persisted with it (proto.MessageSource.Push): "asked" suppresses that run's
@@ -1340,7 +1363,10 @@ export interface GatedCommandSummary {
 export interface Interaction {
   native_question_indices?: number[];
   question_source_unavailable?: boolean;
+  /** A card to read: only the place that asked takes its answer. */
   terminal_only?: boolean;
+  /** The app that takes the answer of a `terminal_only` card ("orca"); absent, the agent's own terminal or app. */
+  answer_in?: string;
   id: string;
   can_queue_answer?: boolean;
   answer_delivery?: "queued" | "unconfirmed" | "input_draft" | "dialog_open";
@@ -1519,7 +1545,7 @@ export interface Launcher {
    *  (`default`, sent as no mode) and, where it has one, Full access. Such a launcher's start also takes only the efforts
    *  its model lists (lib/launcher-models.ts `effortRule`). Absent: Claude Code's five, or none. */
   permission_modes?: string[];
-  /** The resolved permission mode that "Launcher default" runs in on this computer (GET /machines/{mid}/launchers). */
+  /** The resolved permission mode that "Computer's setting" runs in on this computer (GET /machines/{mid}/launchers). */
   default_permission_mode?: string;
   /** A Codex launcher the computer starts in a shell pane the user picked (Run agent here), keeping that pane when the
    *  start fails (#5504); absent from an older computer, where Run agent here offers Claude Code only. */
@@ -1797,6 +1823,12 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
   approval_plain_explain?: boolean;
   auto_approve_reversible_settings?: boolean;
+  /** Unified global permission level ("default" | "acceptEdits" | "auto" | "bypassPermissions"). Omitted by older managers. */
+  permission_tier?: string;
+  /** True when permission_tier has been explicitly persisted on the manager (omitted on older 3-tier managers). */
+  permission_tier_explicit?: boolean;
+  /** Supported canonical permission tiers advertised by the manager (omitted on older 3-tier managers). */
+  permission_tiers?: string[];
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
   health_main_chat?: UILabChoice;

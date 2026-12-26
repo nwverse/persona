@@ -1321,7 +1321,8 @@ data class ExtensionRepositoryProviderItem(
     val name: String = "",
     /**
      * The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or wildcard,
-     * not an IP address, and not a host the built-in GitHub and GitLab read.
+     * not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github and gitlab,
+     * from the official market (the hub checks its signature).
      */
     val hosts: List<String> = emptyList(),
     /**
@@ -4166,7 +4167,8 @@ object ExtensionLarkTokenTypeSerializer : KSerializer<ExtensionLarkTokenType> {
 /**
  * lark_tokens.tenant's parameters: the app whose tenant access token the hub needs now (it keeps the answer until
  * expires_in runs out, then asks again). Only the manager calls it. domain is the open platform's base URL the hub
- * calls with the token: https://open.feishu.cn, https://open.larksuite.com or a private deployment's.
+ * calls with the token: https://open.feishu.cn/ or https://open.larksuite.com/ for the public endpoints, or a private
+ * deployment URL.
  */
 @Serializable
 data class ExtensionLarkTenantTokenParams(

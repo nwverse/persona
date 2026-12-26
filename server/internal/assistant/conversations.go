@@ -16,13 +16,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
-	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile/relayrows"
 	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/spaceborrow"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
@@ -52,7 +52,7 @@ import (
 const (
 	archivedKey     = convpins.ArchiveKey
 	relayKey        = "assistant.relay"
-	relayMaxHops    = 3                // hops from the user's own message; an answer adds none
+	relayMaxHops    = autonomy.DefaultRelayMaxHops
 	relayPairMax    = 20               // messages from one conversation to another …
 	relayFromMax    = 30               // … and from one conversation to any (a cost cap: past it they queue, #10400) …
 	relayWindow     = 10 * time.Minute // … in this long
@@ -279,7 +279,7 @@ type relayState struct {
 	Fanout map[string]map[string]time.Time `json:"fanout,omitempty"`
 	// KeptNotes: kept messages whose senders are still to be told (keptwatch, #22428); an older version drops them.
 	KeptNotes []keptwatch.Note `json:"kept_notes,omitempty"`
-	// SetupNotified records setup failure codes already reported once to the owner per conversation.
+	// SetupNotified: by conversation, the setup failures its owner was told of once, and the senders told of each.
 	SetupNotified map[string][]string `json:"setup_notified,omitempty"`
 	// ConsumedConclusions durably remembers consumed routine_done OnceIDs when schedule marker persistence fails.
 	ConsumedConclusions map[string]time.Time `json:"consumed_conclusions,omitempty"`
@@ -347,6 +347,7 @@ type relayBook struct {
 	now        func() time.Time
 	setup      supervisequeue.SetupTracker
 	offline    supervisequeue.OfflineTracker
+	refusals   safetyrefusal.Gate
 	patrol     atomic.Pointer[reconcile.ConversationPatrol]
 }
 
@@ -602,7 +603,7 @@ func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time,
 		}
 	}
 	hop, answer := b.hopLocked(from, to, now)
-	if maxHops := autonomy.RelayMaxHops(s.settings(context.Background()).OrchestrationPolicy, relayMaxHops); hop > maxHops {
+	if maxHops := s.settings(context.Background()).relayHopLimit(); hop > maxHops {
 		if !r.fromMain {
 			return relayAdmission{}, fmt.Errorf("not sent: this would be hop %d from the user's own message (at most %d). Tell the user what you have instead", hop, maxHops)
 		}
@@ -973,7 +974,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	autonomy.PutContentTaint(params, msg.ContentTaint)
 	relaypriority.ApplyRelayInterject(params, msg.Interject, msg.Owner, relaypriority.BoolPtrOn(s.settings(ctx).RelayNoInterruptOwnerTurn), s.a2aOwnerTurnActive(to, time.Now()),
 		msg.InterruptAttempted || relaypriority.DigestSignalsInterruptAttempted(msg.Signals))
-	if err := s.models().ApplyRelay(ctx, machine, to, s.conversationModelPurpose(ctx, machine, to), msg.holdsSupervisionTurn(), params); err != nil {
+	if err := s.models().Relay(ctx, machine, to, s.conversationModelPurpose(ctx, machine, to), msg.holdsSupervisionTurn(), s.supervisionRoleOf(ctx, to).IsLeader() || s.isTaskConversation(ctx, machine, to) || s.startedByTask(to), params, s.resolveLogicalSendModel); err != nil {
 		return superviseRoundReply{}, false, err
 	}
 	// Keep the attempt ID in the transcript even when the runtime has no logical input receipt.
@@ -1029,9 +1030,12 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 		s.clearDeliveryFollowupTurn(to)
 	}
 	steerIssuedAt := time.Now().UTC()
+	if !msg.fromPerson() {
+		ctx = safetyrefusal.Automatic(ctx)
+	}
 	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
 		if supervisequeue.IsSteerTimeout(err) {
-			go missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
+			go missingReplyOf(s).WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
 		}
 		if !relayInDoubt(err) {
 			rollbackFollowup()
@@ -1062,6 +1066,11 @@ func relayDeliveryText(msg relayMsg, w quoteWords) string {
 
 // relayDelivered notes a message that went into conversation to: the hop it is working on, or the report turn a
 func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
+	s.relayDeliveredWithLater(ctx, to, msg, true)
+}
+
+func (s *Service) relayDeliveredWithLater(ctx context.Context, to string, msg relayMsg, settleLater bool) {
+	s.settleRelayLaterCarry(ctx, to, keptwatch.CarryKey(to, relayMsgID(to, msg)), settleLater)
 	s.handoffDelivered(to, msg) // what it hands over is taken now (handoffstats)
 	if msg.Tool == assistantwire.DaemonAlertTool {
 		// Reaching the conversation starts the 10-minute same-key cooldown and returns without noteReportTurn,
@@ -1872,7 +1881,7 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	if !msg.DeliveryQueued && f != relayFailedInDoubt && f != relayFailedNotNow && f != supervisequeue.FailureOriginUnavailable && !(interject && f == relayFailedBusy) {
 		return "", err
 	}
-	if !interject && msg.TriedAt.IsZero() {
+	if !interject && msg.TriedAt.IsZero() && !errors.Is(err, safetyrefusal.ErrWaits) { // waiting is no failure
 		b := &s.relays
 		b.mu.Lock()
 		if b.failedAt != nil {

@@ -19,6 +19,9 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
@@ -98,7 +101,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		return proto.LauncherCheck{Error: fmt.Sprintf("invalid launcher %q", name)}
 	}
 	if isDesktopLauncher(name) { // nothing of its own to run: the app's session runs on the app's settings
-		return proto.LauncherCheck{Agent: "claude", Error: desktopCheckMsg}
+		return proto.LauncherCheck{Agent: "claude", Error: desktop.DesktopCheckMsg}
 	}
 	if isCodexAppLauncher(name) {
 		return proto.LauncherCheck{Agent: "codex", Error: codexAppCheckMsg}
@@ -118,7 +121,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	}
 	if argv, ok := n.codexArgv(name); ok && n.codexOnSharedDaemon(argv) {
 		// codex exec runs in its own process and passes while a start, which joins the shared daemon, cannot.
-		if err := codexDaemonSocketGone(n.codexHome()); err != nil {
+		if err := codexdaemon.SocketGone(n.codexHome(), nil); err != nil {
 			return proto.LauncherCheck{Agent: "codex", Error: err.Error()}
 		}
 	}
@@ -179,7 +182,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	if agent == "claude" {
 		// The runtime may own authentication independently. This onboarding guard applies to the shell probe only.
 		if ready, known := n.claudeOnboardingReady(ctx); known && !ready {
-			return proto.LauncherCheck{Agent: agent, Error: claudeOnboardingNotReadyMsg}
+			return proto.LauncherCheck{Agent: agent, Error: claude.OnboardingNotReadyMsg}
 		}
 	}
 	// The flag that keeps the run off the disk goes between before and after: a transcript per check, a hundred a day on

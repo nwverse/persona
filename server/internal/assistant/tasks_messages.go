@@ -9,7 +9,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/assistant/feed"
+	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -25,10 +26,6 @@ func (s *Service) messageCard(ctx context.Context, itemID string, body MessageCa
 	if _, err := s.appendFeed(ctx, t.Origin, feedMessage, itemID, body); err != nil {
 		s.logf("task %s: message card: %v", body.TodoID, err)
 	}
-}
-
-type draftFeedStore interface {
-	AppendDraftFeed(context.Context, db.FeedRow) (bool, error)
 }
 
 // duplicateDismissedDraft is the store-less producer fence. Caller holds tasks.mu.
@@ -97,110 +94,48 @@ func (s *Service) markCardsSent(ctx context.Context, itemID string, at time.Time
 	var out []FeedItem
 	if st := s.store(); st == nil {
 		s.tasks.mu.Lock()
-		for c, list := range s.tasks.feed {
-			for i, it := range list {
-				if it.Kind != feedMessage || it.Ref != itemID || it.At.After(at) || cardSentAt(it) != nil {
-					continue
-				}
-				var body map[string]json.RawMessage
-				_ = json.Unmarshal(it.Body, &body)
-				if body == nil {
-					body = map[string]json.RawMessage{}
-				}
-				var p map[string]json.RawMessage
-				_ = json.Unmarshal(patch, &p)
-				for k, v := range p {
-					body[k] = v
-				}
-				it.Body, _ = json.Marshal(body)
-				s.tasks.feed[c][i] = it
-				out = append(out, it)
+		out = feed.MarkMemoryMessageCardsSent(s.tasks.feed, itemID, at, patch)
+		s.tasks.mu.Unlock()
+		if tell {
+			for _, it := range out {
+				s.broadcastFeedItem(ctx, it.Conversation, it)
 			}
 		}
-		s.tasks.mu.Unlock()
+		return out
 	} else {
-		rows, err := st.MarkFeedSent(ctx, feedMessage, itemID, at, patch)
+		items, err := feedwindow.MarkSentItems(ctx, st, feedMessage, itemID, at, patch, tell, s.broadcastFeedItem)
 		if err != nil {
 			s.logf("inbox %s: mark the cards sent: %v", itemID, err)
 		}
-		for _, r := range rows {
-			out = append(out, FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: r.Ref, Body: r.Body})
-		}
+		return append(out, items...)
 	}
-	if tell {
-		for _, it := range out {
-			s.broadcastFeedItem(ctx, it.Conversation, it)
-		}
-	}
-	return out
 }
 
 // cardSentAt is when a message card's reply went out; nil while it has not.
-func cardSentAt(it FeedItem) *time.Time {
-	var b struct {
-		SentAt *time.Time `json:"sent_at"`
-	}
-	_ = json.Unmarshal(it.Body, &b)
-	return b.SentAt
-}
+func cardSentAt(it FeedItem) *time.Time { return feed.CardSentAt(it) }
 
 // settleCards restores a missing send time from the Inbox's send record. A source reply only files the draft.
 func (s *Service) settleCards(ctx context.Context, items []FeedItem) {
-	var ids []string
-	for _, it := range items {
-		if it.Kind == feedMessage && cardSentAt(it) == nil && !slices.Contains(ids, it.Ref) {
-			ids = append(ids, it.Ref)
-		}
-	}
-	if len(ids) == 0 {
-		return
-	}
-	sent := s.inboxSentAt(ctx, ids)
-	for _, it := range items {
-		if it.Kind != feedMessage || cardSentAt(it) != nil {
-			continue
-		}
-		at, ok := sent[it.Ref]
-		if !ok || at.Before(it.At) {
-			continue
-		}
-		for _, m := range s.markCardsSent(ctx, it.Ref, at, "", false) {
-			for j := range items {
-				if items[j].ID == m.ID {
-					items[j] = m
-				}
-			}
-		}
-	}
+	feed.SettleMessageCards(ctx, items, s.inboxSentAt, func(ctx context.Context, ref string, at time.Time) []FeedItem {
+		return s.markCardsSent(ctx, ref, at, "", false)
+	})
 }
 
-// fileCards adds filed_at to the cards among items that do not say sent_at and whose item is filed (Done, Dismiss, read
-// elsewhere, archived: not open), as of when it was filed: Send on them is refused (inbox_item_done), so the apps
-// hide it. It is worked out on each read and not stored: moved back to the inbox, the item is open and the card
-// offers Send again.
+// fileCards adds filed_at to unsent message cards whose inbox item is filed (projected on read, never stored).
 func (s *Service) fileCards(ctx context.Context, items []FeedItem) {
-	var ids []string
-	for _, it := range items {
-		if it.Kind == feedMessage && cardSentAt(it) == nil && !slices.Contains(ids, it.Ref) {
-			ids = append(ids, it.Ref)
-		}
-	}
-	if len(ids) == 0 {
+	feed.FileMessageCards(ctx, items, s.inboxFiledAt)
+}
+
+func (s *Service) broadcastFiledMessageCards(ctx context.Context, transitions map[string]*time.Time) {
+	if len(transitions) == 0 {
 		return
 	}
-	filed := s.inboxFiledAt(ctx, ids)
-	for i, it := range items {
-		at, ok := filed[it.Ref]
-		if it.Kind != feedMessage || !ok || cardSentAt(it) != nil {
-			continue
-		}
-		var body map[string]json.RawMessage
-		_ = json.Unmarshal(it.Body, &body)
-		if body == nil {
-			body = map[string]json.RawMessage{}
-		}
-		body["filed_at"], _ = json.Marshal(at.UTC())
-		items[i].Body, _ = json.Marshal(body)
+	if err := feed.BroadcastFiledMessageCards(ctx, s.store(), transitions, func(refs []string) []FeedItem {
+		s.tasks.mu.Lock()
+		defer s.tasks.mu.Unlock()
+		return feed.UnsentMemoryMessageCards(s.tasks.feed, refs)
+	}, s.broadcastFeedItem); err != nil {
+		s.logf("inbox: broadcast filed message cards: %v", err)
 	}
 }
 
@@ -236,7 +171,8 @@ func (s *Service) feedItem(ctx context.Context, id string) (*FeedItem, error) {
 	if err != nil || r == nil {
 		return nil, err
 	}
-	return &FeedItem{ID: r.ID, Conversation: r.Conversation, At: r.At, Kind: r.Kind, Ref: r.Ref, Body: r.Body}, nil
+	it := feedwindow.FeedItemOfRow(*r)
+	return &it, nil
 }
 
 // activeTasks are the tasks going on, as the inbox's judge and AI twin see them.

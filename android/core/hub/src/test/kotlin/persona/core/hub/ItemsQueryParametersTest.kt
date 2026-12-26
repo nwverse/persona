@@ -77,4 +77,63 @@ class ItemsQueryParametersTest {
         } catch (_: IllegalArgumentException) {
         }
     }
+
+    @Test fun timelineFoldClassesCarriesTimelineMetaAndOmitsLegacyFoldBackground() {
+        assertEquals(
+            listOf(
+                "lazy_images" to "1", "turns" to "2", "fold_work" to "1",
+                "timeline_meta" to "1", "fold_classes" to "patrol_followup,supervision",
+            ),
+            params(
+                ItemsQuery(
+                    timelineMeta = true,
+                    // Unsorted set input must serialize deterministically in sorted wire order.
+                    foldClasses = linkedSetOf(
+                        persona.core.contracts.generated.TimelineEntryClass.Supervision,
+                        persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup,
+                    ),
+                ),
+            ),
+        )
+        assertEquals(
+            listOf(
+                "lazy_images" to "1", "turns" to "2", "fold_work" to "1",
+                "timeline_meta" to "1", "fold_classes" to "patrol_followup",
+                "before_seq" to "88",
+            ),
+            params(
+                ItemsQuery(
+                    beforeSeq = 88,
+                    timelineMeta = true,
+                    foldClasses = setOf(persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup),
+                ),
+            ),
+        )
+    }
+
+    @Test fun adoptedTimelineWithAllClassesOutsideOmitsBothFoldClassesAndFoldBackground() {
+        assertEquals(
+            listOf("lazy_images" to "1", "turns" to "2", "fold_work" to "1", "timeline_meta" to "1"),
+            params(ItemsQuery(timelineMeta = true, foldClasses = emptySet())),
+        )
+    }
+
+    @Test fun timelineFoldClassesCannotCombineWithLegacyIncrementalOrRangeReads() {
+        val patrol = setOf(persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup)
+        try {
+            ItemsQuery(foldBackground = true, timelineMeta = true, foldClasses = patrol)
+            throw AssertionError("expected require failure")
+        } catch (_: IllegalArgumentException) {
+        }
+        try {
+            ItemsQuery(afterSeq = 10, timelineMeta = true, foldClasses = patrol)
+            throw AssertionError("expected require failure")
+        } catch (_: IllegalArgumentException) {
+        }
+        try {
+            ItemsQuery(fromSeq = 1, throughSeq = 5, timelineMeta = true, foldClasses = patrol)
+            throw AssertionError("expected require failure")
+        } catch (_: IllegalArgumentException) {
+        }
+    }
 }

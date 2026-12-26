@@ -18,8 +18,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
-	"github.com/nwverse/persona/server/internal/assistant/infotag"
-	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -28,8 +26,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
-	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
 	placementusage "github.com/nwverse/persona/server/internal/assistant/uiplacements/usage"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
@@ -47,101 +45,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// viewsComp is the Service's views component (internal/assistant/views; not views(): Service.views held the managed
-// rulebooks' copies until they moved to internal/assistant/rulebooks). New makes it; a Service a test builds as a
-// literal gets one at its first use, with the empty books the Service's own fields had before the move (#23800).
-func (s *Service) viewsComp() *views.Component {
-	if c := s.viewsComponent.Load(); c != nil {
-		return c
-	}
-	s.viewsComponent.CompareAndSwap(nil, assembly.NewViews(s, s, s, assembly.ViewsPorts{
-		AgentCallerSpace:      s.agentCallerSpace,
-		AssistantID:           func() string { return s.id },
-		BroadcastFeedItem:     s.broadcastFeedItem,
-		CanonicalMachine:      s.canonical,
-		ConfirmOutboundOrErr:  s.confirmOutboundOrErr,
-		ConversationAvailable: s.conversationAvailable,
-		ConversationEvent:     s.conversationEvent,
-		ConversationSpace:     s.conversationSpace,
-		DashboardsSetting:     s.dashboardsSetting,
-		DenyMainRead:          s.denyMainRead,
-		DetachPendingApprovalsOnOwnerMessage: func(machine string, session string) {
-			clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(s), machine, session)
-		},
-		ExitRedacts:                  s.exitRedacts,
-		GuestOf:                      s.guestOf,
-		HealthCardAction:             s.healthTell().CardAction,
-		InfoTagFailure:               infotag.Failure,
-		IsBackground:                 s.isBackground,
-		IsTimelineImportanceEligible: s.isTimelineImportanceEligible,
-		LastTurnAPIError: func(ctx context.Context, machine string, sid string) string {
-			return s.schedule().LastTurnAPIError(ctx, machine, sid)
-		},
-		LoadHighlightItemMeta:    s.loadHighlightItemMeta,
-		MainChat:                 s.mainChat,
-		ModelPaused:              modelPaused,
-		OpenTaskPlansForSession:  s.openTaskPlansForSession,
-		OutwardReader:            s.outwardReader,
-		OwnerInterjects:          s.ownerInterjects,
-		OwnerWordsProgress:       s.ownerWordsProgress,
-		PageRoutineAccessChanged: s.pageRoutineAccessChanged,
-		ArmPageRoutine: func(ctx context.Context, id string, routineID string, now time.Time) {
-			s.pageRoutine().Arm(ctx, id, routineID, now)
-		},
-		BusyTaskRun: func(ctx context.Context, id string, err error) (proto.Session, bool) {
-			return s.pageRoutine().BusyRun(ctx, id, err)
-		},
-		PageRoutineDeleted: func(ctx context.Context, id string, routineID string) {
-			s.pageRoutine().Deleted(ctx, id, routineID)
-		},
-		PageRoutineGrant: s.pageRoutineGrant,
-		PageRoutineOf: func(ctx context.Context, machine string, session string) (string, string, bool, error) {
-			return s.pageRoutine().Of(ctx, machine, session)
-		},
-		PageRoutineRemoved: func(ctx context.Context, id string, routineID string) {
-			s.pageRoutine().Removed(ctx, id, routineID)
-		},
-		PageRoutineRestored: func(ctx context.Context, id string, routineID string) {
-			s.pageRoutine().Restored(ctx, id, routineID)
-		},
-		PageRoutineRule: func(ctx context.Context, id string, l i18n.Lang) string {
-			return s.pageRoutine().Rule(ctx, id, l)
-		},
-		PageRoutineTimes: func(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool) {
-			return s.pageRoutine().Times(ctx, id)
-		},
-		PendingInteractionsForSession: s.pendingInteractionsForSession,
-		PushPageAlert:                 s.pushPageAlert,
-		ReadTimelineImportanceItems:   s.readTimelineImportanceItems,
-		RedactedNotice:                s.redactedNotice,
-		RoutineConversation: func(ctx context.Context, machine string, session string) (bool, error) {
-			return s.pageRoutine().RoutineConversation(ctx, machine, session)
-		},
-		RunTaskNow: func(ctx context.Context, id string, now time.Time) (proto.Session, error) {
-			return s.schedule().RunTaskNow(ctx, id, now)
-		},
-		SameMachine:   s.sameMachine,
-		SendModel:     s.sendModel,
-		SendOnce:      s.sendOnce,
-		ShowInSidebar: s.showInSidebar,
-		StartingPageScope: func(ctx context.Context, machine, session string) (outward, routine, starting bool) {
-			start, known, _ := s.startingToolCatalog(ctx, machine, session)
-			return known && (start.Outward() || s.visitor(ctx, machine, session) != ""), start.Origin() == OriginTask && known, known
-		},
-		SupervisionHoldKey:             s.supervisionHoldKey,
-		TimelineHighlightsEnabled:      s.timelineHighlightsEnabled,
-		TimelineImportanceFingerprint:  s.timelineImportanceFingerprint,
-		TimelineImportancePurposeModel: s.timelineImportancePurposeModel,
-		UserSpoke:                      s.UserSpoke,
-		ViewActionRetryable:            viewActionRetryable,
-		WaitTurnEndTracked: func(ctx context.Context, machine string, sid string, onReady func(), rebuilt bool, baselines ...scheduledrun.Baseline) (bool, bool) {
-			return s.schedule().WaitTurnEndTracked(ctx, machine, sid, onReady, rebuilt, baselines...)
-		},
-		ZoneName: s.zoneName,
-	}))
-	return s.viewsComponent.Load()
-}
 
 var (
 	decodeBody      = reqbody.Decode
@@ -404,7 +307,7 @@ func NewBusHub(o BusOptions) *BusHub {
 	capabilities = append(capabilities, assistantwire.CapabilityIntegrationsProjection, assistantwire.CapabilityCatalogV1, assistantwire.CapabilityFeedTail,
 		assistantwire.CapabilityNavigationTabs, assistantwire.CapabilityTodoListNotes,
 		assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityModelOverrideWrites,
-		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks)
+		assistantwire.CapabilityModelSwitchAll, devicewire.CapabilityTerminalOutput, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAgentForks, assistantwire.CapabilityAssistantAsideImages)
 	b.status = bus.NewManagerStatusReporter(b.client, func() ([]string, []string) {
 		svc := b.service()
 		caps := withHealth(withRecording(withPools(slices.Clone(capabilities), svc), svc), svc)
@@ -1140,6 +1043,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 		}
 		if _, err := s.withOwnerRelayLater(ctx, p.MachineID, p.SessionID, msg, params, true); err != nil {
 			s.notesOwnerRefused(ctx, carry)
+			s.reactions().Settle(ctx, ConversationSent{MachineID: p.MachineID, SessionID: p.SessionID, ClientMsgID: msg, Outcome: assistantwire.ConversationFailed})
 			s.appSendRefused(p.MachineID, p.SessionID, err)
 			return nil, err
 		}
@@ -1196,12 +1100,12 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			return nil, err
 		}
 		return map[string]any{}, s.larkModule().Handoff(ctx, p)
-	case assistantwire.MethodLarkxDMGuest:
+	case assistantwire.MethodLarkxDMGuest, assistantwire.MethodGuardedGuest:
 		var p assistantwire.LarkxDMGuestTurn
 		if err := decode(&p); err != nil {
 			return nil, err
 		}
-		return map[string]any{}, larkxComponent(s).Start(ctx, p) // a manager-admitted private-DM request
+		return map[string]any{}, larkxComponent(s).StartAdmitted(ctx, method, p, s.models().PurposeModel)
 	case assistantwire.MethodLarkxWorkspaceRevoked:
 		var p assistantwire.LarkxWorkspaceRevoke
 		if err := decode(&p); err != nil {
@@ -1344,6 +1248,14 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				defer func() { raw, _ := reply.(json.RawMessage); finish(raw, requestErr) }()
 			}
 			if p.Method == assistantwire.DeviceSessionRewind && pre.Value(logicalhistory.RewindInnerKey{}) == nil {
+				var of struct {
+					Session string `json:"session_id"`
+				}
+				_ = json.Unmarshal(p.Params, &of)
+				if s.refused(pre, machine, of.Session) { // the owner's edited message goes in before what waited,
+					s.userSpoke(of.Session) // also when the node lists the rewound conversation before it answers
+					defer s.userSpoke(of.Session)
+				}
 				out, err := s.logicalHistory().Rewind(pre, machine, p)
 				return out, entryDeadline(pre, err)
 			}
@@ -1510,7 +1422,8 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 			s.noteOwnerInstruction(ctx, p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
 			s.noteOwnerAgentInput(p.SessionRef, p.Text, p.Source, p.ClientMsgID.String(), p.At)
 		}
-		s.UserSpokeMessage(autonomy.MarkIndirectCtx(ctx, p.Indirect || !p.CountsAsPersonInput()), p.SessionRef, p.Text, p.ClientMsgID.String(), p.CountsAsPersonInput())
+		spokeCtx := autonomy.MarkIndirectCtx(taskapp.OwnerSpokeContext(ctx, p.Sender), p.Indirect || !p.CountsAsPersonInput())
+		s.UserSpokeMessage(spokeCtx, p.SessionRef, p.Text, p.ClientMsgID.String(), p.CountsAsPersonInput())
 	case assistantwire.EventInputQueued: // the hub's report of a send the node answered queued, as the node's own (autonomy/taint)
 		s.InputQueued(ev.params)
 	case assistantwire.EventUserStopped:
@@ -1706,11 +1619,13 @@ func (b *BusHub) ServingBuild(ctx context.Context) (string, error) {
 
 // recordNotify keeps a notify_user call beside the other north-star records.
 func (s *Service) recordNotify(ctx context.Context, machine, session, missed string) {
+	s.reactions().Promote(ctx, machine, session)
 	s.northStar().RecordNotify(ctx, machine, session, missed)
 }
 
 // ConversationSent: how an app's message to one of the assistant's conversations went, as the hub sent it.
 func (s *Service) ConversationSent(ctx context.Context, r ConversationSent) {
+	s.reactions().Settle(ctx, r)
 	outcome := northstar.OutcomeFailed
 	switch r.Outcome {
 	case assistantwire.ConversationDelivered:

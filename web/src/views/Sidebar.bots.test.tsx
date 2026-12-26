@@ -1,0 +1,451 @@
+// @vitest-environment jsdom
+// Bots in the real sidebar, over the real REST client (#41197): a row follows the hub's answers and the `agents` event,
+// opens the bot's own chat, stays lit while that chat is open whatever the Agents list shows, and keeps its pin and its
+// "Remove from list".
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+vi.hoisted(() => {
+  globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
+  window.matchMedia ??= ((media: string) => ({ matches: false, media, addEventListener() {}, removeEventListener() {} })) as typeof window.matchMedia;
+});
+import { initI18n, t } from "../i18n";
+import { agentsChanged, personalAgentDraftKey, personalSessions, refreshAgentSessions, resetAgents, setAgentListMode, type AgentBot, type AgentSession } from "../lib/agents";
+import { storedPageDraft, storePageDraft } from "../lib/drafts";
+import { loadPages } from "../lib/lazy-page";
+import type { Route } from "../lib/router";
+import { type ListCounts } from "../lib/session-list";
+import { sidebarScrollHeld, stepSidebarRow } from "../lib/sidebar-api";
+import { resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../lib/sidebar-display";
+import { STATE_LABEL, stateCount, stateName } from "../lib/state-labels";
+import { getState, refresh, reset } from "../lib/store";
+import { setAgentGrouping } from "../lib/sidebar-api";
+import type { Session } from "../lib/types";
+import { Sidebar } from "./shell/navigation/Sidebar";
+import { NAV_CONVERSATION_ROW_SECONDARY_HINTS, NAV_CONVERSATION_ROW_TIMESTAMP } from "./sidebar-placements";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const bot = (key: string, title: string, over: Partial<AgentBot> = {}): AgentSession => ({
+  id: `bot_${key}:endpoint`, source: `bot_${key}`, sessionKey: "endpoint", accountId: key, provider: "bot", title, kind: "bot", canSend: true, unreadCount: 0,
+  rankTimeMs: 2, bot: { machineId: "studio", sessionId: `chat-${key}`, agent: "claude", status: "idle", ...over },
+});
+const other: AgentSession = { id: "example:keep", source: "example", sessionKey: "keep", provider: "example", title: "Weekly brief", canSend: true, unreadCount: 0, rankTimeMs: 1 };
+const response = (body: unknown) => new Response(JSON.stringify(body));
+let host: HTMLDivElement, root: Root;
+let listed: AgentSession[];
+let posts: string[];
+const flush = async () => { for (let i = 0; i < 10; i++) await act(async () => { await Promise.resolve(); }); };
+const rows = () => [...host.querySelectorAll<HTMLAnchorElement>("aside a")];
+const rowOf = (title: string, at = 0) => rows().filter((a) => a.textContent?.includes(title))[at];
+const draw = async (route: Route) => {
+  await act(async () => root.render(<Sidebar route={route} onSearch={() => {}} onNewAgent={() => {}} />));
+  await flush();
+};
+
+beforeEach(async () => {
+  await initI18n("en");
+  localStorage.clear();
+  resetAgents();
+  listed = [bot("research", "Research bot"), bot("review", "Review bot", { sessionId: undefined }), other];
+  posts = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const path = new URL(url, "https://example.invalid").pathname;
+    if (init?.method === "POST") posts.push(path);
+    if (init?.method === "PUT") return new Response(init.body as string); // the hub keeps the pins it is sent
+    if (path === "/api/v1/agents/sessions") return response({ sessions: listed });
+    if (path === "/api/v1/agents") return response({ sources: listed.map((s) => ({ source: s.source, enabled: true })) });
+    if (path === "/api/v1/machines") return response({ machines: [{ id: "studio", name: "Studio", online: true }] });
+    // the bot's chat is a session of its computer like any other
+    if (path === "/api/v1/sessions") return response({ sessions: [{ machine_id: "studio", session_id: "chat-research", title: "Nightly notes", cwd: "/home/example", status: "working", state: "working" }] });
+    return response({});
+  });
+  history.replaceState(null, "", "/");
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  await act(async () => { await refreshAgentSessions(); });
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  document.body.querySelectorAll("[role=menu]").forEach((m) => m.remove());
+  setAgentListMode(false);
+  reset();
+  resetAgents();
+  vi.unstubAllGlobals();
+});
+
+describe("a bot in the sidebar", () => {
+  it("follows the agents event: the question, then Working, with nothing else drawn again", async () => {
+    await draw({ name: "home" });
+    expect(rowOf("Research bot").querySelector("[data-bot-line]")).toBeNull();
+    listed = [bot("research", "Research bot", { status: "needs_you", needsYou: 1, ask: "Merge the fix today?" }), ...listed.slice(1)];
+    await act(async () => agentsChanged([listed[0].id]));
+    await flush();
+    expect(rowOf("Research bot").textContent).toContain("Merge the fix today?");
+    listed = [bot("research", "Research bot", { status: "working" }), ...listed.slice(1)];
+    await act(async () => agentsChanged([listed[0].id]));
+    await flush();
+    expect(rowOf("Research bot").querySelector("[data-bot-line]")?.textContent).toBe(stateName("working"));
+    expect(rowOf("Weekly brief").querySelector("[data-bot-line]")).toBeNull();
+  });
+
+  it("opens its chat on a plain click with the words left on its page, and leaves a modified click to the browser", async () => {
+    storePageDraft(personalAgentDraftKey(listed[0].id), "Also check the changelog");
+    await draw({ name: "home" });
+    const row = rowOf("Research bot");
+    expect(row.getAttribute("href")).toBe("/s/studio/chat-research");
+    const held = new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true });
+    row.addEventListener("click", (e) => { expect(e.defaultPrevented).toBe(false); }, { once: true });
+    await act(async () => { row.dispatchEvent(held); });
+    expect(held.defaultPrevented).toBe(false);
+    expect(location.pathname).toBe("/");
+    await act(async () => row.click());
+    expect(location.pathname).toBe("/s/studio/chat-research");
+    expect(storedPageDraft("studio/chat-research")).toBe("Also check the changelog");
+    // its session's own row in the Agents list does not pull the sidebar away from the row just pressed
+    expect(sidebarScrollHeld("s:studio/chat-research")).toBe(true);
+    await act(async () => rowOf("Review bot").click());
+    expect(location.pathname).toBe("/a/bot_review%3Aendpoint");
+  });
+
+  it("is lit while its chat is open, with or without a row for that chat in the Agents list", async () => {
+    await draw({ name: "session", mid: "studio", sid: "chat-research" });
+    expect(rows().filter((a) => a.getAttribute("aria-current") === "page").map((a) => a.getAttribute("href"))).toEqual(["/s/studio/chat-research"]);
+    await act(async () => { await refresh(); });
+    await flush();
+    expect(rowOf("Nightly notes")).toBeTruthy();
+    expect(rowOf("Research bot").getAttribute("aria-current")).toBe("page");
+    expect(rowOf("Nightly notes").getAttribute("aria-current")).toBe("page");
+    expect(rowOf("Review bot").getAttribute("aria-current")).toBeNull();
+  });
+
+  it("keeps to the sidebar's row display: no line without its hints, no time without its timestamps, always the count", async () => {
+    listed = [bot("research", "Research bot", { status: "needs_you", needsYou: 2, ask: "Merge the fix today?" }), { ...bot("review", "Review bot"), previewText: "All green.", rankTimeMs: Date.now() - 300_000 }];
+    await act(async () => { await refreshAgentSessions(); });
+    await draw({ name: "home" });
+    const placed = (id: string) => rows().filter((a) => a.querySelector(`[data-ui-placement="${id}"]`)).map((a) => a.getAttribute("href"));
+    expect(placed(NAV_CONVERSATION_ROW_SECONDARY_HINTS)).toEqual(["/s/studio/chat-review", "/s/studio/chat-research"]); // the newest first
+    expect(placed(NAV_CONVERSATION_ROW_TIMESTAMP)).toEqual(["/s/studio/chat-review"]);
+    act(() => { setSidebarRowDisplayOption("secondaryHints", false); setSidebarRowDisplayOption("timestamp", false); });
+    expect(rowOf("Research bot").querySelector("[data-bot-line], time")).toBeNull();
+    expect(rowOf("Review bot").querySelector("[data-bot-line], time")).toBeNull();
+    expect(rowOf("Research bot").querySelector(`[title="${stateCount("needs_you", 2)}"]`)).toBeTruthy();
+    act(() => resetSidebarRowDisplay());
+    expect(rowOf("Review bot").querySelector("[data-bot-line]")?.textContent).toBe("All green.");
+  });
+
+  it("lets the previous / next row shortcut walk past a chat that has two rows", async () => {
+    vi.spyOn(HTMLElement.prototype, "getClientRects").mockReturnValue([{}] as unknown as DOMRectList);
+    Element.prototype.scrollIntoView ??= () => {};
+    await act(async () => { await refresh(); });
+    await draw({ name: "home" });
+    const second = rowOf("Nightly notes");
+    await act(async () => second.click());
+    await draw({ name: "session", mid: "studio", sid: "chat-research" });
+    // both are the open page; the walk goes on from the one pressed, not from the bot's row above it
+    const pressed = vi.fn();
+    host.addEventListener("click", (e) => pressed((e.target as Element).closest("a")), true);
+    await act(async () => { stepSidebarRow(-1); });
+    const all = rows();
+    expect(all.indexOf(pressed.mock.lastCall![0])).toBeGreaterThan(all.indexOf(rowOf("Research bot")));
+    vi.restoreAllMocks();
+  });
+
+  it("keeps its pin and Remove from list", async () => {
+    await draw({ name: "home" });
+    await act(async () => rowOf("Review bot").closest("div")!.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.pin")}"]`)!.click());
+    await flush();
+    expect(host.textContent).toContain(t("lib-agents.pinned"));
+    expect(rows().indexOf(rowOf("Review bot"))).toBeLessThan(rows().indexOf(rowOf("Research bot")));
+    await act(async () => rowOf("Research bot").closest("div")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    const item = [...document.querySelectorAll<HTMLElement>("[role=menuitem]")].find((b) => b.textContent?.includes(t("lib-agents.remove")));
+    listed = listed.slice(1);
+    await act(async () => item!.click());
+    await flush();
+    expect(posts).toContain("/api/v1/agents/sessions/bot_research%3Aendpoint/hide");
+    expect(rowOf("Research bot")).toBeUndefined();
+  });
+});
+
+describe("bot Home Chats in the sidebar (#42034)", () => {
+  const botHomeSession = (mid: string, sid: string, title: string, space: string, over: Partial<Session> = {}): Session => ({
+    machine_id: mid,
+    session_id: sid,
+    title,
+    cwd: `/home/example/bots/${space}`,
+    space_kind: "orca",
+    space_id: `bots::${space}`,
+    space_name: space,
+    status: "idle",
+    state: "idle",
+    bot: { id: `bot_${space}`, name: title, home: true },
+    ...over,
+  });
+
+  const plainSession: Session = {
+    machine_id: "studio",
+    session_id: "work-1",
+    title: "Fix sidebar layout",
+    cwd: "/home/example/app",
+    space_kind: "orca",
+    space_id: "app::main",
+    space_name: "app",
+    status: "working",
+    state: "working",
+  };
+
+  it("omits bot.home from Agents, hides groups that become empty, excludes it from counts, and lights only the Bots row", async () => {
+    setAgentGrouping("space");
+    listed = [
+      bot("research", "Research bot", { machineId: "studio", sessionId: "chat-research", status: "needs_you", needsYou: 1 }),
+      bot("travel", "Travel desk", { machineId: "attic", sessionId: "chat-travel", status: "unavailable" }),
+    ];
+    const hubSessions: Session[] = [
+      botHomeSession("studio", "chat-research", "Research home", "research-folder", { state: "needs_you", status: "blocked", pending_interactions: 1 }),
+      botHomeSession("attic", "chat-travel", "Travel home", "travel-folder", { state: "offline", status: "offline" }),
+      plainSession,
+    ];
+    vi.stubGlobal("fetch", async (url: string) => {
+      const path = new URL(url, "https://example.invalid").pathname;
+      if (path === "/api/v1/agents/sessions") return response({ sessions: listed });
+      if (path === "/api/v1/agents") return response({ sources: listed.map((s) => ({ source: s.source, enabled: true })) });
+      if (path === "/api/v1/machines") return response({
+        machines: [
+          { id: "studio", name: "Studio", online: true },
+          { id: "attic", name: "Attic PC", online: false },
+        ],
+      });
+      if (path === "/api/v1/sessions") return response({ sessions: hubSessions });
+      return response({});
+    });
+    await act(async () => { await refreshAgentSessions(); await refresh(); });
+    await draw({ name: "session", mid: "studio", sid: "chat-research" });
+
+    const agentsBlock = host.querySelector("[data-sidebar-agents]")!;
+    expect(agentsBlock.textContent).not.toContain("Research home");
+    expect(agentsBlock.textContent).not.toContain("research-folder");
+    expect(agentsBlock.textContent).not.toContain("Travel home");
+    expect(agentsBlock.textContent).not.toContain("travel-folder");
+    expect(agentsBlock.textContent).toContain("Fix sidebar layout");
+    // Needs you chip must not count the omitted Research bot home chat.
+    expect(agentsBlock.querySelector('[role="radio"][aria-label*="Needs you"]')).toBeNull();
+    // Single active highlight across the entire sidebar: only the Bots row is lit.
+    const lit = rows().filter((a) => a.getAttribute("aria-current") === "page");
+    expect(lit).toHaveLength(1);
+    expect(lit[0]!.textContent).toContain("Research bot");
+
+    // Switching to By machine omits Attic PC because its only session was Travel desk's Home Chat.
+    await act(async () => { setAgentGrouping("machine"); });
+    await flush();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Attic PC");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Studio");
+  });
+
+  it("keeps bot.home in Agents with a bot mark until bots load, when Bots is hidden, or when filtered out of Bots", async () => {
+    setAgentGrouping("space");
+    resetAgents();
+    let resolveBots!: (value: Response) => void;
+    let sourcesEnabled = true;
+    const home = botHomeSession("studio", "chat-research", "Research home", "research-folder", { state: "needs_you", status: "blocked", pending_interactions: 1 });
+    const nonHome: Session = {
+      machine_id: "studio",
+      session_id: "chat-side",
+      title: "Research side thread",
+      cwd: "/home/example/app",
+      space_kind: "orca",
+      space_id: "app::main",
+      space_name: "app",
+      status: "idle",
+      state: "idle",
+      bot: { id: "bot_research", name: "Research bot", home: false },
+    };
+    listed = [bot("research", "Research bot", { machineId: "studio", sessionId: "chat-research" })];
+    vi.stubGlobal("fetch", async (url: string) => {
+      const path = new URL(url, "https://example.invalid").pathname;
+      if (path === "/api/v1/agents/sessions") return new Promise<Response>((r) => { resolveBots = r; });
+      if (path === "/api/v1/agents") return response({ sources: sourcesEnabled ? listed.map((s) => ({ source: s.source, enabled: true })) : [] });
+      if (path === "/api/v1/machines") return response({ machines: [{ id: "studio", name: "Studio", online: true }] });
+      if (path === "/api/v1/sessions") return response({ sessions: [home, nonHome, plainSession] });
+      return response({});
+    });
+    await act(async () => { await refresh(); });
+    await draw({ name: "session", mid: "studio", sid: "chat-research" });
+
+    // Before bots finish loading: chat stays in Agents with a visible + screen-reader bot mark (even with pending_interactions > 0).
+    let agentsBlock = host.querySelector("[data-sidebar-agents]")!;
+    expect(agentsBlock.textContent).toContain("Research home");
+    const homeRowBefore = [...agentsBlock.querySelectorAll("a")].find((a) => a.textContent?.includes("Research home"))!;
+    const mark = homeRowBefore.querySelector("[data-bot-mark]");
+    expect(mark).not.toBeNull();
+    expect(mark!.textContent).toBe(t("lib-agents.bot"));
+    expect(mark!.querySelector("svg")).not.toBeNull();
+    // Plain session has no bot mark.
+    const plainRow = [...agentsBlock.querySelectorAll("a")].find((a) => a.textContent?.includes("Fix sidebar layout"))!;
+    expect(plainRow.querySelector("[data-bot-mark]")).toBeNull();
+
+    // Once bots load: Research home leaves Agents and appears once in Bots; non-home bot chat stays in Agents with its bot mark.
+    let pull!: Promise<void>;
+    await act(async () => { pull = refreshAgentSessions(); });
+    await act(async () => { resolveBots(response({ sessions: listed })); await pull; });
+    await flush();
+    agentsBlock = host.querySelector("[data-sidebar-agents]")!;
+    expect(agentsBlock.textContent).not.toContain("Research home");
+    expect(rows().filter((a) => a.getAttribute("aria-current") === "page")).toHaveLength(1);
+    const sideRow = [...agentsBlock.querySelectorAll("a")].find((a) => a.textContent?.includes("Research side thread"))!;
+    expect(sideRow.querySelector("[data-bot-mark]")?.textContent).toBe(t("lib-agents.bot"));
+
+    // Filtering Bots so Research bot has no row there brings Research home back into Agents with its bot mark.
+    const searchBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.search_personal")}"]`)!;
+    await act(async () => searchBtn.click());
+    const searchInput = host.querySelector<HTMLInputElement>(`input[placeholder="${t("sidebar.search_personal")}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "zzz-no-bot");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Research home");
+    expect(rows().filter((a) => a.getAttribute("aria-current") === "page")).toHaveLength(1);
+
+    // Clearing Bots search hides Research home from Agents again; disabling Bots sources returns it to Agents.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Research home");
+
+    sourcesEnabled = false;
+    vi.stubGlobal("fetch", async (url: string) => {
+      const path = new URL(url, "https://example.invalid").pathname;
+      if (path === "/api/v1/agents/sessions") return response({ sessions: listed });
+      if (path === "/api/v1/agents") return response({ sources: [] });
+      if (path === "/api/v1/machines") return response({ machines: [{ id: "studio", name: "Studio", online: true }] });
+      if (path === "/api/v1/sessions") return response({ sessions: [home, nonHome, plainSession] });
+      return response({});
+    });
+    await act(async () => { await refreshAgentSessions(); });
+    await flush();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Research home");
+    expect(rows().filter((a) => a.getAttribute("aria-current") === "page")).toHaveLength(1);
+  });
+
+  it("keeps filtered account-grouped bot Home Chats out of Agents on a paged hub (#42034)", async () => {
+    await loadPages();
+    setAgentGrouping("space");
+    setAgentListMode(true);
+    localStorage.setItem("persona.personalBrowseBy", "group");
+    const researchBot: AgentSession = {
+      ...bot("research", "Research bot", { machineId: "studio", sessionId: "chat-research", status: "idle" }),
+      unreadCount: 0,
+    };
+    const travelBot: AgentSession = {
+      ...bot("travel", "Travel desk", { machineId: "studio", sessionId: "chat-travel", status: "idle" }),
+      unreadCount: 1,
+    };
+    listed = [researchBot, travelBot];
+    const hubSessions: Session[] = [
+      botHomeSession("studio", "chat-research", "Research home", "research-folder", { state: "needs_you", status: "blocked", pending_interactions: 1 }),
+      botHomeSession("studio", "chat-travel", "Travel home", "travel-folder", { state: "needs_you", status: "blocked", pending_interactions: 1 }),
+      plainSession,
+    ];
+    const stateOfBot = (s: AgentSession) => (s.unreadCount > 0 ? "unread" : "idle");
+    const tally = (list: readonly AgentSession[], key: (s: AgentSession) => string): Record<string, number> => {
+      const out: Record<string, number> = {};
+      for (const item of list) out[key(item)] = (out[key(item)] ?? 0) + 1;
+      return out;
+    };
+    vi.stubGlobal("fetch", async (url: string) => {
+      const parsed = new URL(url, "https://example.invalid");
+      const path = parsed.pathname;
+      const q = parsed.searchParams;
+      if (path === "/api/v1/agents/sessions") {
+        const matched = listed.filter((s) => {
+          if (q.get("group") && s.accountId !== q.get("group")) return false;
+          if (q.get("state") && stateOfBot(s) !== q.get("state")) return false;
+          const term = q.get("q")?.toLowerCase();
+          if (term && !s.title.toLowerCase().includes(term)) return false;
+          return true;
+        });
+        const counts: ListCounts = {
+          total: matched.length,
+          revision: "r1",
+          group: tally(matched, (s) => s.accountId ?? ""),
+          state: tally(matched, stateOfBot),
+          machine: {},
+          project: {},
+        };
+        if (q.has("counts")) return response(counts);
+        return response({ sessions: matched, remove: [], has_more: false, total: matched.length, revision: "r1" });
+      }
+      if (path === "/api/v1/agents") {
+        return response({
+          sources: listed.map((s) => ({
+            source: s.source,
+            enabled: true,
+            accounts: [{ accountId: s.accountId!, provider: "bot", displayName: s.title }],
+          })),
+        });
+      }
+      if (path === "/api/v1/machines") return response({ machines: [{ id: "studio", name: "Studio", online: true }] });
+      if (path === "/api/v1/sessions") return response({ sessions: hubSessions });
+      return response({});
+    });
+    const wait = async (ms = 20) => {
+      for (let i = 0; i < 6; i++) await act(async () => { await new Promise((r) => setTimeout(r, ms)); });
+    };
+    await act(async () => {
+      await refreshAgentSessions();
+      await personalSessions.load();
+      await refresh();
+      Object.assign(getState(), { features: ["sessions_list"] });
+    });
+    await draw({ name: "home" });
+    await wait();
+
+    // Unfiltered Browse by account: both bots appear in Bots and neither Home Chat appears in Agents.
+    expect(host.querySelector('[data-paged-sessions="personal"] [data-session-groups="group"]')).not.toBeNull();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Research home");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Travel home");
+
+    // Search under Browse by account with no account picked: Research bot stays drawn in its account section
+    // and omitted from Agents; Travel desk is filtered out of Bots so Travel home returns to Agents with a Bot mark.
+    const personalBlock = host.querySelector<HTMLElement>('[data-paged-sessions="personal"]')!;
+    const searchInput = personalBlock.querySelector<HTMLInputElement>(`input[aria-label="${t("paged-agents.search")}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "Research");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await wait(80);
+    expect(personalBlock.textContent).toContain("Research bot");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Research home");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Travel home");
+
+    // Clear search and choose the Unread state filter: Travel desk stays drawn in its account section and omitted
+    // from Agents, while Research home returns to Agents.
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "");
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await wait(80);
+    const unreadChip = [...personalBlock.querySelectorAll<HTMLButtonElement>(`[aria-label="${t("sidebar.quick_filters")}"] [role="radio"]`)]
+      .find((b) => (b.getAttribute("aria-label") ?? "").startsWith(STATE_LABEL.unread))!;
+    await act(async () => unreadChip.click());
+    await wait();
+    expect(personalBlock.textContent).toContain("Travel desk");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Travel home");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).toContain("Research home");
+
+    // Returning to All hides both bot Home Chats from Agents again.
+    const allChip = [...personalBlock.querySelectorAll<HTMLButtonElement>(`[aria-label="${t("sidebar.quick_filters")}"] [role="radio"]`)]
+      .find((b) => b.getAttribute("aria-label") === t("paged-agents.all"))!;
+    await act(async () => allChip.click());
+    await wait();
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Research home");
+    expect(host.querySelector("[data-sidebar-agents]")!.textContent).not.toContain("Travel home");
+  });
+});

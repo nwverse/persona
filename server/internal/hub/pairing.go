@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -131,7 +132,7 @@ func (h *Hub) pairCodeDeps() httpauth.PairCodeDeps {
 // meshPairCode asks the center for the app pairing code on a member hub.
 func (h *Hub) meshPairCode(ctx context.Context) (*httpauth.PairCode, error) {
 	p := &pairCode{}
-	if err := h.meshCall(ctx, h.centerID(), "pair.code", map[string]any{}, p); err != nil {
+	if err := h.peerComponent().MeshCall(ctx, h.centerID(), "pair.code", map[string]any{}, p); err != nil {
 		return nil, err
 	}
 	return pairCodeToHTTP(p), nil
@@ -225,7 +226,7 @@ func (h *Hub) newPairCodeAt(ctx context.Context, machine, primary string) (*pair
 	default:
 		p.Alt = append(p.Alt, h.pairCandidates()...)
 	}
-	if machine != "" && p.FP != "" && h.hasMeshMembers() {
+	if machine != "" && p.FP != "" && h.peerComponent().HasMeshMembers() {
 		if tunnelURL := h.linkTunnelURL(); tunnelURL != "" {
 			if tunnelURL != p.URL && !slices.Contains(p.Alt, tunnelURL) {
 				p.Alt = append(p.Alt, tunnelURL)
@@ -305,23 +306,23 @@ func localPairMDNSHost(ctx context.Context) string {
 // pairViaCandidates collects public HTTPS endpoints and aligned per-member SPKI pins from online mesh members
 // that recognize this hub as center.
 func (h *Hub) pairViaCandidates() ([]string, []string, []string) {
-	v := h.meshView()
+	v := h.topologyView()
 	if v == nil || !h.isCenter() {
 		return nil, nil, nil
 	}
 	self := h.hubID()
 	var members []httpauth.PairViaMember
-	for _, id := range v.reachableIDs() {
+	for _, id := range v.ReachableIDs() {
 		if id == self {
 			continue
 		}
-		vh := v.hubs[id]
-		if vh == nil || !vh.reachable || vh.rec == nil || vh.rec.Center != self {
+		vh := v.Hub(id)
+		if vh == nil || !vh.Reachable || vh.Rec == nil || vh.Rec.Center != self {
 			continue
 		}
 		p, paired := h.pairedWith(id)
-		fp, fpNext := federation.ResolvedMemberPins(p, paired, vh.rec.FP, vh.rec.FPNext)
-		members = append(members, httpauth.NewPairViaMember(vh.rec.Endpoints, vh.rec.TLSPort, fp).WithFPNext(fpNext))
+		fp, fpNext := federation.ResolvedMemberPins(p, paired, vh.Rec.FP, vh.Rec.FPNext)
+		members = append(members, httpauth.NewPairViaMember(vh.Rec.Endpoints, vh.Rec.TLSPort, fp).WithFPNext(fpNext))
 	}
 	return httpauth.SelectPairViaWithNext(members, pairViaPerMember, pairViaMaxTotal)
 }
@@ -380,7 +381,7 @@ func (h *Hub) notifyPairing(name, credential string) {
 		return
 	}
 	h.push.sendLocalized(func(l i18n.Lang) map[string]any {
-		return devicePairedPayload(l, name, credential)
+		return pushburst.DevicePairedPayload(l, name, credential)
 	}, "", nil)
 }
 

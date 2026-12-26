@@ -111,6 +111,7 @@
   "operation_failed": "拡張機能の操作に失敗しました",
   "view_invalid": "拡張機能から返された画面を表示できません",
   "auth_failed": "拡張機能のサインインリクエストを完了できませんでした",
+  "sandbox_harmony": "HarmonyOS PC では Linux 名前空間のサンドボックスは使用できません",
   "sandbox_no_bwrap": "このマシンにはbwrap（bubblewrap）がありません",
   "sandbox_bwrap_start": "bwrapでサンドボックスを起動できません：{err}",
   "sandbox_no_exec": "このマシンにはsandbox-execがありません",

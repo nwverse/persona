@@ -31,44 +31,43 @@ func (h copyHost) BeforeTree() func()  { return h.n.copyBeforeTreeHook }
 // temp-name allowlist; this host seam forwards to it.
 func (h copyHost) ZipTempBase() string { return zipTempBase() }
 
-func (n *Node) copyEngine() *filelocal.CopyEngine {
-	if n.copyEng == nil {
-		n.copyEng = filelocal.NewCopyEngine(copyHost{n: n})
-	}
-	return n.copyEng
+// initFileEngines runs while the Node is built, so concurrent requests only read the two fields.
+func (n *Node) initFileEngines() {
+	n.copyEng, n.zipEng = filelocal.NewCopyEngine(copyHost{n: n}), filelocal.NewZipEngine(copyHost{n: n})
 }
 
-// copyProgressReporter adapts the node operation reporter to the local
-// Progress interface; nil reporters are safe no-ops.
-type copyProgressReporter struct{ r *fileOperationReporter }
+// copyProgressReporter adapts the local OperationReporter to the Progress
+// interface and fires the per-Node test write hook; nil reporters are safe no-ops.
+type copyProgressReporter struct {
+	r          *filelocal.OperationReporter
+	afterWrite func()
+}
 
 func (p copyProgressReporter) Totals(files int, bytes int64) {
 	if p.r != nil {
-		p.r.totals(files, bytes)
+		p.r.Totals(files, bytes)
 	}
 }
 func (p copyProgressReporter) FileDone() {
 	if p.r != nil {
-		p.r.fileDone()
+		p.r.FileDone()
 	}
 }
 func (p copyProgressReporter) Bytes(n int64) {
 	if p.r != nil {
-		p.r.bytes(n)
+		p.r.Bytes(n)
 	}
-	// The cancellation tests hold a write via this hook; the leaf owns the
-	// progress writer, so the node adapter fires the same hook on each chunk.
-	if n > 0 && fileOperationAfterWrite != nil {
-		fileOperationAfterWrite()
+	// The cancellation tests hold a write via this per-node hook; the leaf owns
+	// the progress writer, so the node adapter fires the hook on each chunk.
+	if n > 0 && p.afterWrite != nil {
+		p.afterWrite()
 	}
 }
 
-var _ filelocal.Progress = copyProgressReporter{}
-
 // copyFiles keeps the node entry point and renders the typed leaf result as the
 // historical wire map {"copied": [...]}.
-func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict string, report *fileOperationReporter) (map[string]any, error) {
-	res, err := n.copyEngine().CopyFiles(ctx, paths, cwd, dir, conflict, copyProgressReporter{r: report})
+func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict string, report *filelocal.OperationReporter) (map[string]any, error) {
+	res, err := n.copyEng.CopyFiles(ctx, paths, cwd, dir, conflict, copyProgressReporter{r: report, afterWrite: n.fileOps.afterWrite})
 	if err != nil {
 		return nil, err
 	}
@@ -77,11 +76,4 @@ func (n *Node) copyFiles(ctx context.Context, paths []string, cwd, dir, conflict
 		copied = append(copied, map[string]string{"from": e.From, "to": e.To})
 	}
 	return map[string]any{"copied": copied}, nil
-}
-
-func (n *Node) zipEngine() *filelocal.ZipEngine {
-	if n.zipEng == nil {
-		n.zipEng = filelocal.NewZipEngine(copyHost{n: n})
-	}
-	return n.zipEng
 }

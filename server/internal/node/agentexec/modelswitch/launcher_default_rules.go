@@ -47,6 +47,67 @@ type claudeDefaultSettings struct {
 // ClaudeDefaultSettings is the exported alias for the typed settings port.
 type ClaudeDefaultSettings = claudeDefaultSettings
 
+// ParseClaudeDefaultSettingsJSON decodes a Claude Code settings.json document
+// into the typed ClaudeDefaultSettings port. Each top-level field is decoded
+// independently so a wrong JSON type in one field does not discard valid
+// sibling fields, null/non-string env values are ignored rather than turned
+// into empty strings, and a present non-object modelSettings is flagged
+// malformed (including explicit null, matching map[string]any presence checks).
+func ParseClaudeDefaultSettingsJSON(raw []byte) (ClaudeDefaultSettings, error) {
+	var doc struct {
+		Model         json.RawMessage `json:"model"`
+		Env           json.RawMessage `json:"env"`
+		EffortLevel   json.RawMessage `json:"effortLevel"`
+		ModelSettings json.RawMessage `json:"modelSettings"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return ClaudeDefaultSettings{}, err
+	}
+	var s ClaudeDefaultSettings
+	if v, ok := decodeNonNullJSONString(doc.Model); ok {
+		s.Model = v
+	}
+	if v, ok := decodeNonNullJSONString(doc.EffortLevel); ok {
+		s.EffortLevel = v
+	}
+	if len(doc.Env) > 0 {
+		var rawEnv map[string]json.RawMessage
+		if err := json.Unmarshal(doc.Env, &rawEnv); err == nil && rawEnv != nil {
+			s.Env = map[string]string{}
+			for k, v := range rawEnv {
+				if sv, ok := decodeNonNullJSONString(v); ok {
+					s.Env[k] = sv
+				}
+			}
+		}
+	}
+	if len(doc.ModelSettings) > 0 {
+		var perModel map[string]json.RawMessage
+		if err := json.Unmarshal(doc.ModelSettings, &perModel); err == nil && perModel != nil {
+			s.ModelSettings = make(map[string]struct{}, len(perModel))
+			for k := range perModel {
+				s.ModelSettings[k] = struct{}{}
+			}
+		} else {
+			s.ModelSettingsMalformed = true
+		}
+	}
+	return s, nil
+}
+
+// decodeNonNullJSONString decodes raw only when it is a JSON string (not null,
+// number, boolean, array, or object).
+func decodeNonNullJSONString(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var sv *string
+	if err := json.Unmarshal(raw, &sv); err != nil || sv == nil {
+		return "", false
+	}
+	return *sv, true
+}
+
 // claudeEffortOptions is the verbatim effortLevel enum from the shared Claude
 // settings catalog ("auto" plus low/medium/high/xhigh; "max" is deliberately
 // not accepted from settings.json).
@@ -56,7 +117,7 @@ var claudeEffortOptions = func() []string {
 			return spec.Options()
 		}
 	}
-	return []string{EffortAuto, "low", "medium", "high", "xhigh"}
+	return []string{effortAuto, "low", "medium", "high", "xhigh"}
 }()
 
 // ClaudeSettingsModel finds a default declared by an explicit settings file,
@@ -97,7 +158,7 @@ func ConfiguredClaudeModelDefault(settings ClaudeDefaultSettings, inherited map[
 	// permission to display the lower-priority setting; keep the native catalog's effort in that case.
 	effort := env["CLAUDE_CODE_EFFORT_LEVEL"]
 	if effort == "" {
-		effort = ClaudeCatalogEffortArg(args)
+		effort = claudeCatalogEffortArg(args)
 	}
 	if effort == "" {
 		// A saved per-model level beats effortLevel in the same file. Native matching also covers aliases, dated
@@ -107,7 +168,7 @@ func ConfiguredClaudeModelDefault(settings ClaudeDefaultSettings, inherited map[
 				return out, selected
 			}
 		}
-		if configured := settings.EffortLevel; configured != EffortAuto {
+		if configured := settings.EffortLevel; configured != effortAuto {
 			if slices.Contains(claudeEffortOptions, configured) {
 				effort = configured
 			}
@@ -119,9 +180,9 @@ func ConfiguredClaudeModelDefault(settings ClaudeDefaultSettings, inherited map[
 	return out, selected
 }
 
-// ClaudeCatalogEffortArg reads --effort flags from argv up to the prompt
+// claudeCatalogEffortArg reads --effort flags from argv up to the prompt
 // separator. Only flags before the separator affect the invocation.
-func ClaudeCatalogEffortArg(args []string) string {
+func claudeCatalogEffortArg(args []string) string {
 	var effort string
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; {
@@ -193,8 +254,8 @@ func CodexCatalogConfig(argv, env []string, home string) (codexHome, model, effo
 	if err != nil {
 		return "", "", "", ""
 	}
-	home = cmp.Or(EnvValue(env, "HOME"), EnvValue(env, "USERPROFILE"), home)
-	codexHome = cmp.Or(EnvValue(env, "CODEX_HOME"), filepath.Join(home, ".codex"))
+	home = cmp.Or(envValue(env, "HOME"), envValue(env, "USERPROFILE"), home)
+	codexHome = cmp.Or(envValue(env, "CODEX_HOME"), filepath.Join(home, ".codex"))
 	model, _ = config["model"].(string)
 	effort, _ = config["model_reasoning_effort"].(string)
 	if override := ModelArg(argv); override != "" {
@@ -203,6 +264,3 @@ func CodexCatalogConfig(argv, env []string, home string) (codexHome, model, effo
 	raw, _ := json.Marshal(config)
 	return codexHome, model, effort, fmt.Sprintf("%x", sha256.Sum256(raw))
 }
-
-// EnvValue is k's value in an KEY=VALUE environment list, first entry wins.
-func EnvValue(env []string, k string) string { return modelhttp.CodexEnvValue(env, k) }

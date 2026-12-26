@@ -264,7 +264,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 			Wait: clip(oneLine(c.TurnError), 200)}
 	}
 	if skip {
-		return // the agent asks itself (or its terminal does): the list shows that
+		return // the agent asks itself (or its terminal does), which the list shows, or it had nothing to say
 	}
 	if (c.Assistant || !s.workOn(ctx)) && (w == nil || w.On != proto.WaitTransient && !(quotaWait && w.On == proto.WaitExternal)) {
 		// A turn that ended outside mechanical recovery breaks the run of transient failures.
@@ -810,7 +810,7 @@ func (s *Service) tryWorkTurn1Failover(ctx context.Context, machine string, c pr
 			if custodyWire.DelegatedReadScopes != nil {
 				backupWire.DelegatedReadScopes = custodyWire.DelegatedReadScopes
 			}
-			params := agentdelivery.BuildWorkTurn1AgentStartParams(todo.ID, todo.Title, cwd, prompt, readonly, custodyWire, c, backupWire)
+			params := agentdelivery.BuildWorkTurn1AgentStartParams(todo.ID, todo.Title, cwd, prompt, readonly, custodyWire, c, backupWire, s.models().StartAgentForResolved(linkCtx, backupWire))
 			sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), agentStartTimeout)
 			newSess, err := s.startResolved(sctx, backupWire, params, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: cmp.Or(supervisorOf(todo), todo.Origin), Origin: "assistant_start", TodoID: todo.ID})
 			scancel()
@@ -897,6 +897,9 @@ func (s *Service) launchWorkTurn1PlanReplacement(ctx, linkCtx context.Context, t
 	if repl.Reroute != nil {
 		repl.Reroute.Reason = finalNotice
 	}
+	s.restage(linkCtx, repl.TodoID, func(st *todoStage) {
+		st.NoReportChannelSessions = taskapp.RecordNoReportChannel(st.NoReportChannelSessions, s.canonical(mid), sid, repl.verifiedReportChannel)
+	})
 	lerr := s.linkPlanAgent(linkCtx, repl, mid, sid, false)
 	if errors.Is(lerr, db.ErrTodoCompleted) {
 		lerr = s.linkPlanAgent(linkCtx, repl, mid, sid, true)

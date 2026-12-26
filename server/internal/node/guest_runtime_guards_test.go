@@ -79,10 +79,8 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 	}
 
 	t.Run("nil state never panics across guest guards, modes, model, rewind, aside, and fork", func(t *testing.T) {
-		n, _, conn, _, _ := setupGuest(t, true)
-		savedState := n.state
-		n.state = nil
-		defer func() { n.state = savedState }()
+		live, _, conn, _, _ := setupGuest(t, true)
+		n := detachedNilStateNode(t, live)
 
 		const plainID = "agy-plain-non-guest"
 		n.runtimes.setSessions(conn, []proto.Session{{
@@ -398,7 +396,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if got := fr.got("session.rewind"); len(got) != 0 {
 			t.Fatalf("session.rewind reached companion %d times on corrupted room", len(got))
 		}
-		if _, err := n.side(context.Background(), sid, "question", "en", "msg-1"); err == nil || refusalCode(err) != "side_unsupported" || !strings.Contains(strings.ToLower(err.Error()), "guest") {
+		if _, err := n.side(context.Background(), sid, "question", "en", "msg-1", nil); err == nil || refusalCode(err) != "side_unsupported" || !strings.Contains(strings.ToLower(err.Error()), "guest") {
 			t.Fatalf("side(corrupted room) err = %v, want guest side_unsupported", err)
 		}
 		asstRow := proto.Session{SessionID: sid, Assistant: true, Cwd: cwd}
@@ -1310,7 +1308,7 @@ func TestGuestRuntimeGuardsRound8Regressions(t *testing.T) {
 	loadingNode.state.beginLoad()
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := loadingNode.side(canceledCtx, extID, "question", "en", "m1"); err == nil {
+	if _, err := loadingNode.side(canceledCtx, extID, "question", "en", "m1", nil); err == nil {
 		t.Fatal("side() succeeded with canceled context while state is loading")
 	}
 	if _, err := loadingNode.assistantAsideRPC(canceledCtx, assistantAsideParams{SessionID: extID}); err == nil {
@@ -1701,20 +1699,14 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		const sid = "agy-r11-inbox-to-owner"
 		ownerCwd := filepath.Join(n.home, ".persona", "assistant")
 		n.state.put(sid, sessionState{Launcher: agyAgent, RuntimeAssistant: true, Cwd: ownerCwd})
-		h := &runtimeConn{
-			serial: 1,
-			ready:  true,
-			pid:    os.Getppid(),
-			hello:  runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent},
-			attestedPIDs: map[string]attestedWorker{
-				sid: {pid: os.Getpid()},
-			},
-			assistantPIDs: map[string]int{sid: os.Getpid()},
-		}
+		h := n.runtimes.add(nil)
+		h.mu.Lock()
+		h.ready, h.pid = true, os.Getppid()
+		h.hello = runtimeHello{Runtime: agyRuntimeID, Agent: agyAgent}
 		h.hello.Caps.Assistant = true
-		n.runtimes.mu.Lock()
-		n.runtimes.conns[1] = h
-		n.runtimes.mu.Unlock()
+		h.attestedPIDs = map[string]attestedWorker{sid: {pid: os.Getpid()}}
+		h.assistantPIDs = map[string]int{sid: os.Getpid()}
+		h.mu.Unlock()
 		n.runtimes.setSessions(h, []proto.Session{{SessionID: sid, Cwd: ownerCwd}})
 
 		// Revoke worker via clearAttestedWorkerPID (late TOCTOU rollback).
@@ -1736,6 +1728,12 @@ func TestGuestRuntimeGuardsRound11Regressions(t *testing.T) {
 		// bindAttestedAssistantWorkerWithEpoch must also reject a revoked worker PID while alive.
 		if err := n.runtimes.bindAttestedAssistantWorkerWithEpoch(h, sid, os.Getpid(), false, false, 0); err == nil {
 			t.Fatal("bindAttestedAssistantWorkerWithEpoch resurrected revoked worker")
+		}
+		n.mu.Lock()
+		n.spare = &assistantProc{id: sid, cwd: ownerCwd, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getppid()}}}
+		n.mu.Unlock()
+		if n.mcpCallerCwdIn([]int{os.Getppid()}, sid) != ownerCwd || n.mcpCallerCwdIn([]int{os.Getpid(), os.Getppid()}, sid) != "" {
+			t.Fatal("revoked worker must block a verified outer directory for the same session")
 		}
 	})
 

@@ -100,3 +100,55 @@ func TestWrapEditedCommandWithErrorNoticeShellExecution(t *testing.T) {
 		})
 	}
 }
+
+func TestEditableLarkCallEligibilityAndQuoting(t *testing.T) {
+	cwd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cwd, "message.json"), []byte(`{"text":"from file"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	absolute := filepath.Join(cwd, "message.json")
+	authCfg := proto.AssistantLark{Gates: []proto.CommandGate{proxiedGate("https://api.example.com")}}
+
+	cases := []struct {
+		name, command string
+		wantOK        bool
+		wantText      string
+	}{
+		{name: "send", command: `ex POST /conversations/F1/messages '{"text":"hello"}'`, wantOK: true, wantText: "hello"},
+		{name: "reply", command: `ex POST /messages/om_1/replies '{"text":"hello","replyMode":"thread"}'`, wantOK: true, wantText: "hello"},
+		{name: "reaction", command: `ex POST /messages/om_1/reactions '{"text":"hello"}'`},
+		{name: "multiple calls", command: `ex POST /conversations/F1/messages '{"text":"one"}' && ex POST /conversations/F1/messages '{"text":"two"}'`},
+		{name: "dynamic body", command: `ex POST /conversations/F1/messages "$BODY"`},
+		{name: "relative file", command: `ex POST /conversations/F1/messages @message.json`},
+		{name: "absolute file", command: `ex POST /conversations/F1/messages @` + absolute},
+		{name: "nested content only", command: `ex POST /conversations/F1/messages '{"content":{"text":"hello"}}'`},
+		{name: "duplicate text key", command: `ex POST /conversations/F1/messages '{"text":"one","text":"two"}'`},
+		{name: "empty text", command: `ex POST /conversations/F1/messages '{"text":"  "}'`},
+		{name: "lark cli", command: `lark-cli im +messages-send --text hello`},
+		{name: "ansi-c quote rejected", command: `ex POST /conversations/F1/messages $'{"text":"hi"}'`},
+		{name: "locale quote rejected", command: `ex POST /conversations/F1/messages $"{\"text\":\"hi\"}"`},
+		{name: "unterminated quote rejected", command: `ex POST /conversations/F1/messages "foo\`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			call, start, end, orig, ok := EditableLarkCall(authCfg, tc.command, cwd, nil, nil)
+			if ok != tc.wantOK {
+				t.Fatalf("EditableLarkCall(%q) ok = %v, want %v", tc.command, ok, tc.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if orig != tc.wantText {
+				t.Fatalf("original text = %q, want %q", orig, tc.wantText)
+			}
+			if _, ok := EditableSplice(tc.command, call, start, end, `{"text":"updated"}`); !ok {
+				t.Fatalf("EditableSplice failed for returned span [%d:%d] on %q", start, end, tc.command)
+			}
+		})
+	}
+
+	unauthCfg := olCfg()
+	if _, _, _, _, ok := EditableLarkCall(unauthCfg, `ex POST /conversations/F1/messages '{"text":"hello"}'`, cwd, nil, nil); ok {
+		t.Fatal("unauthenticated gate became editable")
+	}
+}

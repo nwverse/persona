@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	taskprojection "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -113,6 +114,7 @@ type Supervision struct {
 	// attaches them only while the latest review is still the one they were prepared for.
 	decisionAskKey string
 	decisionImages []db.DecisionImageInput
+	hasDoneWhen    bool
 }
 
 // assigned records a current ownership decision, rather than a pre-policy legacy ledger.
@@ -273,7 +275,7 @@ func (v *Supervision) header() *Supervision {
 	if v == nil {
 		return nil
 	}
-	out := &Supervision{Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt, ExpectMinutes: v.ExpectMinutes}
+	out := &Supervision{Supervisor: v.Supervisor, SupervisorSource: v.SupervisorSource, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt, ExpectMinutes: v.ExpectMinutes, hasDoneWhen: len(v.DoneWhen) > 0}
 	if n := len(v.Reviews); n > 0 {
 		r := v.Reviews[n-1]
 		out.Reviews = []TaskReview{{At: r.At, Verdict: r.Verdict, By: r.By, UserCheck: r.UserCheck, Note: r.Note}}
@@ -614,7 +616,10 @@ func (v *Supervision) applyReworkAccounting(kind string) (round, stalled int) {
 	return v.Round, v.StalledReworkRounds
 }
 func (v *Supervision) row(todoID string) db.TodoSupervisionRow {
-	raw, _ := json.Marshal(v.Reviews)
+	raw, err := json.Marshal(v.Reviews)
+	if err != nil {
+		raw = json.RawMessage{}
+	}
 	var auto json.RawMessage
 	ownerWork, _ := json.Marshal(v.OwnerWork)
 	if len(v.OwnerWork) == 0 {
@@ -932,7 +937,7 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 			row.StateGuard = guards[0]
 		}
 		row.StateGuard.PriorAt, row.StateGuard.DirectionID = &priorAt, direction
-		if err := st.PutTodoSupervision(ctx, row); err != nil {
+		if err := records.SaveReviews(ctx, st, row, &v.Reviews); err != nil {
 			if errors.Is(err, db.ErrTodoSupervisionChanged) {
 				s.refreshTodoSupervision(ctx, id)
 			}

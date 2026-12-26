@@ -258,6 +258,32 @@ Session-start refusals are logged every time.
 
 `journalctl -u jarvisd | grep "rpc call"` lists them; filter on `result=` and `method=`.
 
+## A turn that ended without a reply (#41315)
+
+The page says "No response returned" for a turn that ended with no words after its last tool call. When the turn had done
+work, the node (Claude Code) or the Antigravity companion writes one line about it, with counts and names only:
+
+`turn_end_without_text runtime=claude launcher=… asked_model=… reported_model=… stop=end_turn tools=4 last_step=tool_use runtime_text_chars=0 background=false elapsed_ms=64000`
+
+- `runtime_text_chars`: the length of the reply Claude Code itself reports for the turn. Above 0, Persona lost it. 0, the model
+  wrote none. Always 0 for Antigravity: the page shows Antigravity's own record, so a turn whose reply is in it leaves no line.
+- `asked_model`, `reported_model`: the model the conversation was set to, and the one that answered. `-`: not known.
+- `stop`: the model's stop reason. `none`: the last message was cut off before it gave one; `other`: one Persona does not know.
+- `background=true`: the turn left background work running, which wakes it for another turn (for Antigravity as far as its
+  record tells).
+
+In front of it is the short id of the conversation. `launcher` is the channel the conversation runs on: a managed channel's
+own name, or the launcher's when it runs on its own sign-in. Antigravity's line comes 15 seconds after the turn, once its
+record has had time to come.
+
+There is no line for a turn that was stopped or replaced by a message sent at once, that failed with an error the page shows
+or did nothing, for a compaction, or for a round that has nothing to say by design (a silent finish, a quiet scheduled run).
+Agents in a terminal pane have no such line, nor has Claude Code run interactively (`claude_interactive`). A Claude Code too
+old to give a `terminal_reason` leaves none for a turn that failed without a word: it cannot be told from a stopped one.
+
+The code that writes the line only watches. It must not touch the turn, its receipts or its queue
+(`integrations/antigravity/test/turn-end-readonly.test.js`).
+
 ## Connecting to herdr
 
 - Node directly uses herdr Unix socket (`$HERDR_SOCKET_PATH`, otherwise `$XDG_CONFIG_HOME/herdr/herdr.sock`, default `~/.config/herdr/herdr.sock`). Each call opens a connection, writes one `{"id","method","params"}` line, reads one response; 64 MB line cap, 10-second timeout. Herdr CLI is a thin client for the same API, with an extra ping per call; result shape identical. Socket failure or old herdr unknown method (`invalid_request` + `unknown variant`) falls back to CLI. Method names follow `herdr api schema --json`; pane run = `pane.send_input` + `keys:["Enter"]`; `pane.process_info` requires `pane_id`, since target would return focused pane.
@@ -748,7 +774,7 @@ Every `db.Open` works under the advisory lock from one read of `schema_migration
 
 `db.Attach` and `db.ReadMigrationLedger` inspect the ledger in a read-only snapshot. The compatibility policy declares separate read and write generation ranges for each track and can require specific additive migration milestones. A database starts at generation 1. Additive SQL preserves the data generation, including files added by newer builds. Pre-split `NULL` rows through version 419 cover both tracks. After 419, a `NULL` row counts for the matching filename. Historical renumbers are resolved in memory during inspection. An unreadable ledger returns an error.
 
-Installers can register preflight checks and controlled migrations through `server/internal/upgrade`. A controlled unit declares its predecessor generation and milestones and requires separate installation permission. It takes the database's migration lock and commits its transform, assertion and receipt in one transaction. The receipt lives in `schema_migrations` under `upgrade:<track>`, with the negative target generation as its version. `db.Open` uses the same ledger read to refuse unsupported write generations before applying ordinary SQL migrations. The legacy shared-to-private manager copy accepts generation 1 at both ends because its table list comes from the additive migrations. Old-table cleanup excludes the migration ledger from its table list. The reference consumer tests in `server/internal/upgrade` exercise each form of opt-in registration.
+Installers can register preflight checks and controlled migrations through `server/internal/upgrade`. A controlled unit declares its predecessor generation and milestones and requires separate installation permission. It takes the database's migration lock and commits its transform, assertion and receipt in one transaction. The receipt lives in `schema_migrations` under `upgrade:<track>`, with the negative target generation as its version. `db.Open` uses the same ledger read to refuse unsupported write generations before applying ordinary SQL migrations. The legacy shared-to-private manager copy accepts generation 1 at both ends because a controlled step can change which tables hold manager data. The table lists (`HubTables`, `ManagerTables`) read each track's ordinary migrations and its `controlled/` directory. Old-table cleanup excludes the migration ledger from its table list. The reference consumer tests in `server/internal/upgrade` exercise each form of opt-in registration.
 
 Settings are each side's own too: the hub's in `hub_settings` (`0421_hub_settings.sql`, which on a database shared with the default manager copies the hub's keys out of `settings` once and leaves the rows there for an older build), a manager's in `settings`. On such a shared database the hub also keeps its keys in `settings` for a hub build from before `hub_settings`: each write goes to both tables in one transaction, and at start (or once the table appears, on a fresh install) the hub takes up the keys an older build wrote there later than it did (an event log hand-over too: it stays in both tables until a hub takes it, which removes both; its own that an older build took meanwhile is dropped), and writes its other values in effect back (`db.sharedWithOlderHub`; the shared table is locked first, as every write of a hub key starts there). A hand-over this build left before the shared table existed (a fresh install) was never an older build's to take and is resumed. A known gap: a build from between `hub_settings` and this mirroring (#5710 alone) that takes a hand-over and then crashes leaves the mirrored copy, which is resumed. A switch back starts from current values, and switching forward again keeps what the older build changed. `db.DB.Setting` and the rest use the table of the side the database was opened for (`db.HubSet` alone: `hub_settings`). Neither side reads the other's keys; what one needs of the other comes over the bus: the mutes go in every manager's `manager.hello` answer and with `fleet.mutes` (once more on its first word after the handshake, which the answer cannot overtake, and after each change; not sent while the hub cannot read them, so a manager keeps the last ones), the computers waiting to be confirmed with the devices handover, and the hub hands its next process the machines as the managers reported them (`hub.devices_warm`) instead of reading the manager's warm start. The inbox's rules (`inbox.rules`, `inbox.agent_rules`) are the manager's settings (listed among its `persona_settings`). `TestSettingsKeysAreOneSidesOwn` (`internal/hub/storeguard`) fails when the hub and a manager package (the same directories) use the same literal key.
 
@@ -824,6 +850,7 @@ Pairing: hub `~/.persona/bin/personad hub pair` calls running hub via loopback H
   - Duration = first working to final completion. Per-device `prefs.done` off / long / always; long receives turns at least `long_turn_seconds`; `prefs.input` off suppresses Needs you.
   - Hidden Agents and assistant turns already pushed by `notify_user` are skipped. Hub restart measures ongoing turns from first post-restart observation.
   - A session hosted in a Lark chat bridge that finished normally gets no push and no Lark card: the bridge answered in the topic it was asked in (#8592, `chatBridgeFinish` in `server/internal/assistant/fleet_push.go`). Hosted means origin `feishu` (`server/internal/sessionorigin/origin.go`, the Agents rows' "Lark group"), or a pane of the herdr session the bridge runs its agents in on its herdr backend, which the clients label a terminal (`sessionorigin.ChatBridge`, #8845); on Claude Code, Codex or TRAE CLI. An error, a cut-off, a stuck turn, a usage limit or a stop the host reports is pushed as ever; the Agents list still shows it finished and unread.
+- The server itself (`hub/health_selfheal.go`, `hubhealth/owner_alert.go`): the database does not answer, or a disk is running out, and when that is over. Limits and what it cannot tell: [config.md](../operations/config.md) ("Alerts about the server itself"). The hub sends it as its own P0 without reading the database; for the same reason quiet hours use the user's time zone as last read (`hub/usertz.go`).
 - Extension notifications (`POST /api/v1/notify`, `hub/notify_api.go`): extension picks active / `time-sensitive`, filtered by device input and hidden status. Decision / rate limits belong to extension; `docs/extensions/extensions.md` (“Sending notifications”).
 
 ### Push grading (push urgency filtering, `hub/push_grading.go`)

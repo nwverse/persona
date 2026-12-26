@@ -835,7 +835,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 			limit = p.TurnRawLimit
 		}
 	}
-	read, cancel := c.DurableRead(ctx)
+	read, cancel := c.DurableRead(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourcePage()))
 	if p.Turns > 0 && newest {
 		// The limit only caps how far back the turns may reach; the rows before them are never answered, so the
 		// store need not read and decode them.
@@ -1062,7 +1062,7 @@ func (s *Component) historyUserInputs(ctx context.Context, st PageStore, h *db.C
 	if !logread.Covers(h.Coverage, 0, end) {
 		return nil, false
 	}
-	read, cancel := s.DurableRead(ctx)
+	read, cancel := s.DurableRead(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceUserInputs()))
 	defer cancel()
 	if navStore, ok := st.(navigationIndexStore); ok {
 		res, err := navStore.ConversationNavigationIndex(read, h.MachineID, h.SessionID, h.History, end,
@@ -1419,7 +1419,7 @@ func (c *Component) Handoff(ctx context.Context, st PageStore, h *db.Conversatio
 	if partial && !allowPartial {
 		return nil, false
 	}
-	read, cancel := c.DurableRead(ctx)
+	read, cancel := c.DurableRead(logread.WithHistoryPageSource(ctx, logread.HistoryPageSourceHandoff()))
 	rows, err := st.ConversationItems(read, h.MachineID, h.SessionID, h.History, 0, *h.TailSeq, 500, true)
 	cancel()
 	if err != nil {
@@ -1845,11 +1845,7 @@ func (s *Component) Sync(ctx context.Context, st PageStore, machine string, c pr
 			s.history.settled[k] = historySettled{revision: revision, change: change}
 			s.history.mu.Unlock()
 			s.maybePromptNavigationBackfill(st, machine, c.SessionID, h)
-			if hook, ok := s.host.(interface {
-				AfterHistorySync(context.Context, PageStore, string, proto.Session)
-			}); ok {
-				hook.AfterHistorySync(ctx, st, machine, c)
-			}
+			s.notifyAfterHistorySync(ctx, st, machine, c)
 			return nil
 		}
 		after := 0
@@ -1891,11 +1887,7 @@ func (s *Component) Sync(ctx context.Context, st PageStore, machine string, c pr
 		if err := s.host.ObserveLogical(ctx, machine, c.SessionID, prevHistory, page.History, logicalEnd, c.Rev); err != nil {
 			return err
 		}
-		if hook, ok := s.host.(interface {
-			AfterHistorySync(context.Context, PageStore, string, proto.Session)
-		}); ok {
-			hook.AfterHistorySync(ctx, st, machine, c)
-		}
+		s.notifyAfterHistorySync(ctx, st, machine, c)
 		if page.MoreAfter && page.endSeq() <= after {
 			return errors.New("runtime history cursor did not advance")
 		}

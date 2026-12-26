@@ -1095,7 +1095,7 @@ func (e *Engine) submitTurnLocked(ctx context.Context, req collabwire.SubmitTurn
 			return collabwire.SubmitTurnResult{}, err
 		}
 	case collabwire.RunPolicyModeRoundtable:
-		if err := e.advanceRoundtableAfterStatementLocked(ctx, &g, &run, now); err != nil {
+		if err := e.advanceRoundtableAfterStatementLocked(ctx, &g, &run, storedMsg.ID, now); err != nil {
 			return collabwire.SubmitTurnResult{}, err
 		}
 	default:
@@ -1491,7 +1491,9 @@ func (e *Engine) confirmRoundtableLocked(ctx context.Context, g *collabwire.Grou
 	return nil
 }
 
-func (e *Engine) advanceRoundtableAfterStatementLocked(ctx context.Context, g *collabwire.Group, run *collabwire.GroupRun, now time.Time) error {
+// advanceRoundtableAfterStatementLocked goes on after statement. The event that ends a round names the statement that
+// ended it, so a listener that reads it late still learns which round it was.
+func (e *Engine) advanceRoundtableAfterStatementLocked(ctx context.Context, g *collabwire.Group, run *collabwire.GroupRun, statement collabwire.GroupMessageID, now time.Time) error {
 	if len(run.PendingQueue) > 0 {
 		nxt := run.PendingQueue[0]
 		run.PendingQueue = slices.Clone(run.PendingQueue[1:])
@@ -1528,12 +1530,13 @@ func (e *Engine) advanceRoundtableAfterStatementLocked(ctx context.Context, g *c
 		return err
 	}
 	e.emit(collabwire.CollabEvent{
-		Kind:    collabwire.CollabEventKindPhaseChanged,
-		GroupID: g.ID,
-		RunID:   run.ID,
-		Epoch:   run.Epoch,
-		Detail:  string(collabwire.RoundtablePhaseFeedbackWindow),
-		At:      now,
+		Kind:      collabwire.CollabEventKindPhaseChanged,
+		GroupID:   g.ID,
+		RunID:     run.ID,
+		MessageID: statement,
+		Epoch:     run.Epoch,
+		Detail:    string(collabwire.RoundtablePhaseFeedbackWindow),
+		At:        now,
 	})
 	return nil
 }
@@ -1590,6 +1593,7 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 	}
 
 	now := e.now()
+	run = afterOwnerWait(run, now)
 	if !run.DeadlineAt.IsZero() && now.After(run.DeadlineAt) {
 		if err := e.stopRunWithReasonLocked(ctx, &g, &run, collabwire.RunStopReasonTimeoutGuardrail, now); err != nil {
 			return collabwire.GroupRun{}, err
@@ -1669,14 +1673,14 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 			Summary:            summaryText,
 			ChairID:            req.ChairID,
 			MinorityObjections: minorityObjections,
-			LinkedTodoIds:      slices.Clone(req.LinkedTodoIDs),
-			DecisionCardRef:    req.DecisionCardRef,
+			ProposedTodoIds:    slices.Clone(req.ProposedTodoIDs),
+			ProposedCardRef:    req.ProposedCardRef,
 			CreatedAt:          now,
 		}
 		run.ActiveTurn = nil
 		run.PendingQueue = nil
 
-		if req.RequiresOwnerDecision || req.DecisionCardRef != "" {
+		if req.RequiresOwnerDecision {
 			run.Status = collabwire.GroupRunStatusWaitingDecision
 			run.RoundtablePhase = collabwire.RoundtablePhaseWaitingDecision
 			run.StopReason = collabwire.RunStopReasonWaitingOwnerDecision

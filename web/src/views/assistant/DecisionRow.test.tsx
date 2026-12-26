@@ -296,6 +296,14 @@ describe("a decision in the Needs you tray", () => {
     expect(optionButtons()[0].disabled).toBe(true);
   });
 
+  it("falls back to the generic sentence for a cause a newer server sends", async () => {
+    ask = repairDecision([]);
+    Object.assign(ask.options![0].execution_permission!, { reason: "unverified", unverified_cause: "from_a_newer_server", launcher: "cc-wrap" });
+    await mount();
+    expect(row().querySelector("[data-execution-blocked]")!.textContent).toBe(t("assistant-decisionrow.execution_unverified"));
+    expect(optionButtons()[0].disabled).toBe(true);
+  });
+
   it("does not treat a changed permission as an answered decision", async () => {
     ask = repairDecision(["bypassPermissions"]);
     status = 409;

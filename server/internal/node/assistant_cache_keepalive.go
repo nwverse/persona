@@ -4,9 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"maps"
-	"net/http"
-	"net/url"
 	"sync"
 	"time"
 
@@ -19,20 +16,6 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
-// promptCaching1hEnv makes Claude Code mark its cache breakpoints {"type":"ephemeral","ttl":"1h"}.
-const promptCaching1hEnv = "ENABLE_PROMPT_CACHING_1H"
-
-// cacheProxyLoopbackNoProxy exempts the local cache-warm reverse proxy from HTTP(S)/ALL_PROXY.
-const cacheProxyLoopbackNoProxy = "127.0.0.1,localhost"
-const cacheWarmCooldown = 30 * time.Minute
-
-var proxyEnvKeys = []string{
-	"HTTP_PROXY", "http_proxy",
-	"HTTPS_PROXY", "https_proxy",
-	"ALL_PROXY", "all_proxy",
-	"NO_PROXY", "no_proxy",
-}
-
 type assistantCacheEntry struct {
 	proxy     assistantCacheProxy
 	launcher  string
@@ -41,14 +24,10 @@ type assistantCacheEntry struct {
 	checking  bool
 }
 type assistantCachePool struct {
-	mu                sync.Mutex
-	entries           map[string]*assistantCacheEntry
-	cacheWarmBreaker  map[cacheWarmRoute]map[string]time.Time // route, then launcher settings stamp
-	cacheWarmDisabled bool
-	breakerNow        func() time.Time
+	mu      sync.Mutex
+	entries map[string]*assistantCacheEntry
+	breaker nodeassistant.CacheWarmBreaker
 }
-
-type cacheWarmRoute struct{ launcher, upstream string }
 
 func (n *Node) cacheWarmPool() *assistantCachePool {
 	if k := n.keeper(); k != nil {
@@ -61,15 +40,15 @@ func (n *Node) cacheWarmPool() *assistantCachePool {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.cacheWarm == nil {
-		n.cacheWarm = &assistantCachePool{entries: map[string]*assistantCacheEntry{}}
+	if n.assistantState.cacheWarm == nil {
+		n.assistantState.cacheWarm = &assistantCachePool{entries: map[string]*assistantCacheEntry{}}
 	}
-	return n.cacheWarm
+	return n.assistantState.cacheWarm
 }
 func (b *assistantCachePool) put(id string, p assistantCacheProxy, launcher string, e modelExecution, stamp string) {
 	b.mu.Lock()
 	old := b.entries[id]
-	if b.cacheWarmDisabled {
+	if b.breaker.Disabled() {
 		p.Forget()
 	}
 	b.entries[id] = &assistantCacheEntry{proxy: p, launcher: launcher, execution: e, stamp: stamp}
@@ -85,68 +64,17 @@ func (b *assistantCachePool) close() {
 		e.proxy.Close()
 		delete(b.entries, id)
 	}
-	clear(b.cacheWarmBreaker)
+	b.breaker.Clear()
 }
 
 func (b *assistantCachePool) setCacheWarmEnabled(enabled bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.cacheWarmDisabled == !enabled {
-		return
-	}
-	b.cacheWarmDisabled = !enabled
-	if !enabled {
-		clear(b.cacheWarmBreaker)
+	if b.breaker.SetEnabled(enabled) {
 		for _, entry := range b.entries {
 			entry.proxy.Forget()
 		}
 	}
-}
-
-func (b *assistantCachePool) now() time.Time {
-	if b.breakerNow != nil {
-		return b.breakerNow()
-	}
-	return time.Now()
-}
-
-func (b *assistantCachePool) pruneBreakers(now time.Time) {
-	for route, stamps := range b.cacheWarmBreaker {
-		maps.DeleteFunc(stamps, func(_ string, until time.Time) bool { return !now.Before(until) })
-		if len(stamps) == 0 {
-			delete(b.cacheWarmBreaker, route)
-		}
-	}
-}
-
-func (b *assistantCachePool) cacheWarmBypassed(route cacheWarmRoute, stamp string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.pruneBreakers(b.now())
-	_, bypass := b.cacheWarmBreaker[route][stamp]
-	return bypass
-}
-
-func (b *assistantCachePool) tripCacheWarm(route cacheWarmRoute, stamp string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.cacheWarmDisabled {
-		return false
-	}
-	now := b.now()
-	stamps := b.cacheWarmBreaker[route]
-	if now.Before(stamps[stamp]) {
-		return false
-	}
-	if b.cacheWarmBreaker == nil {
-		b.cacheWarmBreaker = make(map[cacheWarmRoute]map[string]time.Time)
-	}
-	if stamps == nil {
-		stamps = make(map[string]time.Time)
-		b.cacheWarmBreaker[route] = stamps
-	}
-	stamps[stamp] = now.Add(cacheWarmCooldown)
-	return true
 }
 
 func (n *Node) cacheWarmLauncherStamp(launcher string) string {
@@ -173,7 +101,7 @@ func (n *Node) inputCacheWarm(id string) {
 	b := n.cacheWarmPool()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if e := b.entries[id]; e != nil && !b.cacheWarmDisabled {
+	if e := b.entries[id]; e != nil && !b.breaker.Disabled() {
 		e.proxy.Input()
 	}
 }
@@ -221,23 +149,22 @@ func (n *Node) startCacheWarmWith(id, launcher, cwd, settings, configPath string
 	if h := n.assistantRuntime(launcher); h != nil && h.agent() == agyAgent {
 		adapter = cachewarm.CloudCodeAdapter{}
 	}
-	p, err := cachewarm.NewWithProxy(id, resources.CacheUpstream, cacheWarmProxyFunc(resources.ProxyEnv), n.logf, adapter)
+	p, err := cachewarm.NewWithProxy(id, resources.CacheUpstream, nodeassistant.CacheWarmProxyFunc(resources.ProxyEnv), n.logf, adapter)
 	if err != nil {
 		return nil, "", ""
 	}
 	p.SetTripHandler(func() {
-		if b.tripCacheWarm(cacheWarmRoute{launcher: route.Launcher(), upstream: route.Upstream()}, stamp) {
-			n.logf("cache_proxy launcher=%s circuit=tripped cooldown=%s", launcher, cacheWarmCooldown)
+		if b.breaker.Trip(route, stamp) {
+			n.logf("cache_proxy launcher=%s circuit=tripped cooldown=%s", launcher, nodeassistant.CacheWarmCooldown)
 		}
 	})
-	upper, lower := addNoProxy(cacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
+	upper, lower := addNoProxy(nodeassistant.CacheProxyLoopbackNoProxy, func(k string) string { return resources.ProxyEnv[k] })
 	return p, upper, lower
 }
 
 // cacheWarmResources gives local and hosted starts identical scope, breaker checks, and precedence.
-func (n *Node) cacheWarmResources(id, launcher, cwd, settings, configPath string, c assistantCompaction, e modelExecution, excluded bool) (runnerproto.Resources, cacheWarmRoute, string, bool) {
-	resources, route, stamp, ok := nodeassistant.CacheWarmResources(w122Deps{n: n, exec: e}, id, launcher, cwd, settings, configPath, w122CompactionView(c), e.Execution, excluded)
-	return resources, cacheWarmRoute{launcher: route.Launcher(), upstream: route.Upstream()}, stamp, ok
+func (n *Node) cacheWarmResources(id, launcher, cwd, settings, configPath string, c assistantCompaction, e modelExecution, excluded bool) (runnerproto.Resources, nodeassistant.WarmRoute, string, bool) {
+	return nodeassistant.CacheWarmResources(w122Deps{n: n, exec: e}, id, launcher, cwd, settings, configPath, w122CompactionView(c), e.Execution, excluded)
 }
 
 // claudeEffectiveProxyEnv resolves the effective proxy environment (both spellings of
@@ -294,22 +221,6 @@ func readSettingsEnvMap(arg, cwd, home string) map[string]string {
 
 func envListToMap(list []string) map[string]string {
 	return nodeassistant.EnvListToMap(list)
-}
-
-func resolveProxyEnvFromLayers(layers []map[string]string, base map[string]string) map[string]string {
-	return nodeassistant.ResolveProxyEnvFromLayers(layers, base, proxyEnvKeys)
-}
-
-// cacheWarmProxyFunc builds an http.Transport Proxy function from the resolved
-// launcher proxy environment, reading lower-case spellings first (as Claude Code's
-// runtime does) and honoring ALL_PROXY as fallback when scheme-specific proxies do
-// not apply.
-func cacheWarmProxyFunc(env map[string]string) func(*http.Request) (*url.URL, error) {
-	return nodeassistant.CacheWarmProxyFunc(env)
-}
-
-func isLoopbackBaseURL(raw string) bool {
-	return nodeassistant.IsLoopbackBaseURL(raw)
 }
 
 // applyCacheProxyNoProxy keeps loopback addresses out of HTTP_PROXY/ALL_PROXY
@@ -432,7 +343,7 @@ func (d w122Deps) ClaudeEnvLayers(probe nodeassistant.ProbeView, ownSettings, pr
 	return claudeEnvLayers(p, ownSettings, profileDir, cwd, home)
 }
 
-func (d w122Deps) ProxyEnvKeys() []string { return proxyEnvKeys }
+func (d w122Deps) ProxyEnvKeys() []string { return nodeassistant.ProxyEnvKeys() }
 
 // ---- cache-warm pool ----
 
@@ -450,9 +361,9 @@ type w122WarmStore struct{ b *assistantCachePool }
 func (s w122WarmStore) Lock()   { s.b.mu.Lock() }
 func (s w122WarmStore) Unlock() { s.b.mu.Unlock() }
 func (s w122WarmStore) Now() time.Time {
-	return s.b.now()
+	return s.b.breaker.Now()
 }
-func (s w122WarmStore) PruneBreakers(now time.Time) { s.b.pruneBreakers(now) }
+func (s w122WarmStore) PruneBreakers(now time.Time) { s.b.breaker.Prune(now) }
 
 func (s w122WarmStore) Entries() map[string]nodeassistant.WarmEntry {
 	out := make(map[string]nodeassistant.WarmEntry, len(s.b.entries))
@@ -489,7 +400,7 @@ func (s w122WarmStore) FinishCheck(id string, e nodeassistant.WarmEntry) {
 func (s w122WarmStore) SetEnabled(enabled bool) { s.b.setCacheWarmEnabled(enabled) }
 
 func (s w122WarmStore) Bypassed(route nodeassistant.WarmRoute, stamp string) bool {
-	return s.b.cacheWarmBypassed(cacheWarmRoute{launcher: route.Launcher(), upstream: route.Upstream()}, stamp)
+	return s.b.breaker.Bypassed(route, stamp)
 }
 
 func (s w122WarmStore) RetireEntry(id string, e nodeassistant.WarmEntry) {
@@ -590,10 +501,6 @@ func (d w122Deps) IsRouterSession(id string) bool  { return d.n.isRouterSession(
 
 func (d w122Deps) ExecutionFingerprint(launcher string, e modelswitch.Execution) string {
 	return d.n.executionFingerprint(launcher, modelExecution{Execution: e})
-}
-
-func (d w122Deps) OriginToolPolicy(origin string) string {
-	return assistantOriginToolPolicy(origin)
 }
 
 func (d w122Deps) LocalSessionProc(id string) nodeassistant.Proc {

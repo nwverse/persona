@@ -97,9 +97,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function stubAssistantFetch(opts: { tasks_kernel?: boolean; manager?: string } = {}) {
+function stubAssistantFetch(opts: { tasks_kernel?: boolean; manager?: string; omitReplyWake?: boolean } = {}) {
   const writes: { path: string; body: unknown }[] = [];
   const mgr = opts.manager ?? "assistant";
+  const replyWakeField = opts.omitReplyWake ? {} : { agent_reply_wake_default: "immediate" };
   vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://hub.example.com");
     if (url.pathname === "/api/v1/assistant") {
@@ -111,6 +112,7 @@ function stubAssistantFetch(opts: { tasks_kernel?: boolean; manager?: string } =
           tasks_kernel: opts.tasks_kernel,
           workspace_naming_version: "workspace-naming/v1",
           task_workspace_preference: body.task_workspace_preference ?? "prefer-existing",
+          agent_reply_wake_default: body.agent_reply_wake_default ?? "immediate",
           default_permission_mode: "plan",
           main_tasks_quiet: true,
           main_background_folded: true,
@@ -123,6 +125,7 @@ function stubAssistantFetch(opts: { tasks_kernel?: boolean; manager?: string } =
         tasks_kernel: opts.tasks_kernel,
         workspace_naming_version: "workspace-naming/v1",
         task_workspace_preference: "prefer-existing",
+        ...replyWakeField,
         default_permission_mode: "plan",
         main_tasks_quiet: true,
         main_background_folded: true,
@@ -208,6 +211,18 @@ describe("AssistantSettings transitional convergence for task-workspace", () => 
       path: "/api/v1/assistant",
       body: { task_workspace_preference: "prefer-new" },
     });
+    const wakeSelect = host.querySelector<HTMLSelectElement>(
+      `select[aria-label="${t("settings-assistantsettings.reply_wake_default")}"]`,
+    )!;
+    act(() => {
+      wakeSelect.value = "deferred";
+      wakeSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(writes).toContainEqual({
+      path: "/api/v1/assistant",
+      body: { agent_reply_wake_default: "deferred" },
+    });
   });
 
   it("keeps all 3 sections and shows a Modules enablement CTA when task-workspace is OFF, auto-expanding #repositories", async () => {
@@ -249,6 +264,19 @@ describe("AssistantSettings transitional convergence for task-workspace", () => 
     expect(host.querySelector('[data-settings-group="direction-notes"]')).not.toBeNull();
     expect(host.querySelector('[data-settings-group="repositories"]')).not.toBeNull();
     expect(host.querySelector('[data-task-workspace-enable-cta]')).not.toBeNull();
+  });
+
+  it("hides the reply-wake row when an older hub omits the field", async () => {
+    stubAssistantFetch({ tasks_kernel: true, omitReplyWake: true });
+    Object.assign(getState(), {
+      loaded: true,
+      features: [MODULES_FEATURE],
+    });
+
+    act(() => root.render(<AssistantSettings />));
+    await flush();
+
+    expect(host.querySelector('[data-settings-row="reply-wake-default"]')).toBeNull();
   });
 
   it("focuses the default-permissions select when revealed via #default-permissions", async () => {

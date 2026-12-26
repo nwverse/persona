@@ -63,6 +63,7 @@ type a2aHopPorts struct {
 	CommitCardShownInTurnWake     func(to, id string, at time.Time)
 	UndoCardShownInTurn           func(to, id string, at, prevSince, prevInTurn time.Time) bool
 	OwnerTurnActive               func(sessionID string, now time.Time) bool
+	RefusalStops                  func(ctx context.Context, machine, sessionID string) bool
 	CheckHop                      func(ctx context.Context, from, to a2ahop.Ref, now time.Time, fromMain bool, maxHops int, verify a2ahop.HopVerifier) (hop int, answer bool, err error)
 	ConsumeHopAnswer              func(ctx context.Context, fromSession string)
 	RecordDeliveredHop            func(ctx context.Context, t *a2ahop.Task, e a2ahop.Event)
@@ -86,8 +87,6 @@ type a2aHopPorts struct {
 	CallerCwd                     func(ctx context.Context, machine, session string) string
 	CallerCapabilityCeiling       func(ctx context.Context, machine, sessionID string, assistantEntry ...bool) (string, string)
 	CheckDispatchCapacity         func(ctx context.Context, from a2ahop.Ref, now time.Time, surface string) error
-	DispatchAdmitLock             func()
-	DispatchAdmitUnlock           func()
 	AgentStartListTimeout         func() time.Duration
 	StartResultUnknown            func(err error) bool
 	SendUnknown                   func(err error) bool
@@ -101,10 +100,53 @@ type a2aHopPorts struct {
 }
 
 // NewA2AHop constructs the stateful A2A engine on the root's narrow ports. The wake and in-turn books stay shared
-// with the Service because relay delivery and the root's relay callers read the same entries.
+// with the Service because relay delivery and the root's relay callers read the same entries. Required permission,
+// visibility, capacity, stop-loss, budget, and taint ports are verified at construction time so none can be dropped
+// silently.
 func NewA2AHop(base platform.Base, sessions platform.SessionLookup, wakes *a2ahop.WakeBook,
 	inTurn *inturn.Book[a2ahop.Note], p A2AHopPorts) *a2ahop.Engine {
+	requireA2AHopPorts(base, sessions, wakes, inTurn, p)
 	return a2ahop.New(a2aHopHost{Base: base, SessionLookup: sessions, a2aHopPorts: p}, wakes, inTurn)
+}
+
+func requireA2AHopPorts(base platform.Base, sessions platform.SessionLookup, wakes *a2ahop.WakeBook,
+	inTurn *inturn.Book[a2ahop.Note], p A2AHopPorts) {
+	requirePorts("NewA2AHop",
+		portCheck{"Base", base != nil},
+		portCheck{"SessionLookup", sessions != nil},
+		portCheck{"WakeBook", wakes != nil},
+		portCheck{"InTurnBook", inTurn != nil},
+		portCheck{"Settings", p.Settings != nil},
+		portCheck{"TrackPolicy", p.TrackPolicy != nil},
+		portCheck{"MachineByName", p.MachineByName != nil},
+		portCheck{"MachineKnown", p.MachineKnown != nil},
+		portCheck{"LogicalExecutionMachine", p.LogicalExecutionMachine != nil},
+		portCheck{"GuestOf", p.GuestOf != nil},
+		portCheck{"SelfSpace", p.SelfSpace != nil},
+		portCheck{"IsA2ASubagent", p.IsA2ASubagent != nil},
+		portCheck{"ArchivedRow", p.ArchivedRow != nil},
+		portCheck{"DeletedConversation", p.DeletedConversation != nil},
+		portCheck{"ConversationAvailable", p.ConversationAvailable != nil},
+		portCheck{"HiddenByDirectory", p.HiddenByDirectory != nil},
+		portCheck{"MachinePending", p.MachinePending != nil},
+		portCheck{"CredentialRevoked", p.CredentialRevoked != nil},
+		portCheck{"CallerCapabilityCeiling", p.CallerCapabilityCeiling != nil},
+		portCheck{"CheckDispatchCapacity", p.CheckDispatchCapacity != nil},
+		portCheck{"A2ACanSendMessage", p.A2ACanSendMessage != nil},
+		portCheck{"AdmitA2ALaunchBudget", p.AdmitA2ALaunchBudget != nil},
+		portCheck{"AdmitA2AStopLoss", p.AdmitA2AStopLoss != nil},
+		portCheck{"PropagateA2ATaint", p.PropagateA2ATaint != nil},
+		portCheck{"RecordSessionContentTaint", p.RecordSessionContentTaint != nil},
+		portCheck{"RecordA2ASubagent", p.RecordA2ASubagent != nil},
+		portCheck{"ForgetA2ASubagent", p.ForgetA2ASubagent != nil},
+		portCheck{"CheckHop", p.CheckHop != nil},
+		portCheck{"ConsumeHopAnswer", p.ConsumeHopAnswer != nil},
+		portCheck{"RecordDeliveredHop", p.RecordDeliveredHop != nil},
+		portCheck{"OwnerTurnActive", p.OwnerTurnActive != nil},
+		portCheck{"RefusalStops", p.RefusalStops != nil},
+		portCheck{"StartResultUnknown", p.StartResultUnknown != nil},
+		portCheck{"SendUnknown", p.SendUnknown != nil},
+	)
 }
 
 type a2aHopHost struct {
@@ -113,21 +155,7 @@ type a2aHopHost struct {
 	a2aHopPorts
 }
 
-var (
-	_ a2ahop.Deps = a2aHopHost{}
-	// The engine probes these through optional assertions, so the main Deps interface does not require them. The old
-	// root adapter implemented all four and they must stay present.
-	_ interface {
-		AdmitA2ALaunchBudget(ctx context.Context, from a2ahop.Ref, taskID string) error
-	} = a2aHopHost{}
-	_ interface {
-		AdmitA2AStopLoss(ctx context.Context, from, to a2ahop.Ref, launcher, model string) error
-	} = a2aHopHost{}
-	_ interface {
-		PropagateA2ATaint(ctx context.Context, from a2ahop.Ref, extra *proto.ContentTaint, text string, sessionScoped bool) *proto.ContentTaint
-		RecordSessionContentTaint(machine, session string, ct *proto.ContentTaint)
-	} = a2aHopHost{}
-)
+var _ a2ahop.Deps = a2aHopHost{}
 
 func (h a2aHopHost) Settings(ctx context.Context) a2ahop.SettingsView {
 	return h.a2aHopPorts.Settings(ctx)
@@ -297,6 +325,10 @@ func (h a2aHopHost) OwnerTurnActive(sessionID string, now time.Time) bool {
 	return h.a2aHopPorts.OwnerTurnActive(sessionID, now)
 }
 
+func (h a2aHopHost) RefusalStops(ctx context.Context, machine, sessionID string) bool {
+	return h.a2aHopPorts.RefusalStops(ctx, machine, sessionID)
+}
+
 func (h a2aHopHost) CheckHop(ctx context.Context, from, to a2ahop.Ref, now time.Time, fromMain bool, maxHops int, verify a2ahop.HopVerifier) (hop int, answer bool, err error) {
 	return h.a2aHopPorts.CheckHop(ctx, from, to, now, fromMain, maxHops, verify)
 }
@@ -387,14 +419,6 @@ func (h a2aHopHost) CallerCapabilityCeiling(ctx context.Context, machine, sessio
 
 func (h a2aHopHost) CheckDispatchCapacity(ctx context.Context, from a2ahop.Ref, now time.Time, surface string) error {
 	return h.a2aHopPorts.CheckDispatchCapacity(ctx, from, now, surface)
-}
-
-func (h a2aHopHost) DispatchAdmitLock() {
-	h.a2aHopPorts.DispatchAdmitLock()
-}
-
-func (h a2aHopHost) DispatchAdmitUnlock() {
-	h.a2aHopPorts.DispatchAdmitUnlock()
 }
 
 func (h a2aHopHost) AgentStartListTimeout() time.Duration {

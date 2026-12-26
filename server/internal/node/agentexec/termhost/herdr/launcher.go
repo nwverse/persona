@@ -23,19 +23,23 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	herdrapi "github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // ReadyWait is how long a started server has to answer on its socket.
 var ReadyWait = 20 * time.Second
 
-// DialWait bounds one probe of the Herdr socket.
-var DialWait = time.Second
+// dialWait bounds one probe of the Herdr socket.
+var dialWait = time.Second
 
 // StartWait is how long the node waits at start for the hub's autostart word.
 var StartWait = 10 * time.Second
 
-// BusyProbeTimeout is the inconclusive-probe bound used by callers.
-var BusyProbeTimeout = 15 * time.Second
+// busyProbeTimeout is the inconclusive-probe bound used by callers.
+var busyProbeTimeout = 15 * time.Second
+
+// DialFn dials a classic Herdr socket; tests may replace it to simulate busy probes.
+var DialFn = herdrapi.Dial
 
 // ToolDirsFn supplies the hub-configured extra PATH tool directories. The node
 // wires its extraPath-aware resolver; a nil hook yields no extra dirs.
@@ -45,16 +49,16 @@ var ToolDirsFn func(home string) []string
 // osproc.ShellQuote; the fallback is a POSIX single-quote escape.
 var ShellQuoteFn func(string) string
 
-// ToolDirs returns the configured tool directories (nil-safe).
-func ToolDirs(home string) []string {
+// toolDirs returns the configured tool directories (nil-safe).
+func toolDirs(home string) []string {
 	if ToolDirsFn != nil {
 		return ToolDirsFn(home)
 	}
 	return nil
 }
 
-// QuoteShell quotes s for the server login shell (nil-safe default).
-func QuoteShell(s string) string {
+// quoteShell quotes s for the server login shell (nil-safe default).
+func quoteShell(s string) string {
 	if ShellQuoteFn != nil {
 		return ShellQuoteFn(s)
 	}
@@ -76,20 +80,11 @@ type BinaryDeps interface {
 	LocalCommandPath(command string) string
 }
 
-// LaunchDeps are the node-owned capabilities the launcher core needs. It embeds
-// BinaryDeps and adds logging/path resolution for the higher-level Manager.
-type LaunchDeps interface {
-	BinaryDeps
-	Logf(format string, args ...any)
-	// ToolDirs returns the extra PATH tool directories for the server env.
-	ToolDirs(home string) []string
-}
-
-// LauncherOps abstracts the OS/systemd commands so tests exercise branches. It
+// launcherOps abstracts the OS/systemd commands so tests exercise branches. It
 // is platform-neutral; the Unix production constructor lives in launcher_unix.go
 // and the Windows launch stub ignores it. Every field is unexported so the type
 // carries no exported record surface; internal tests in this package inject it.
-type LauncherOps struct {
+type launcherOps struct {
 	hasSystemdUser func() bool
 	lookPath       func(file string) (string, error)
 	runSystemctl   func(ctx context.Context, bin string, args ...string) ([]byte, error)
@@ -111,23 +106,23 @@ func Probe(ctx context.Context, sock string, dial func(context.Context, string) 
 		return false, false
 	}
 	if dial == nil {
-		dial = herdrapi.Dial
+		dial = DialFn
 	}
-	pctx, cancel := context.WithTimeout(ctx, DialWait)
+	pctx, cancel := context.WithTimeout(ctx, dialWait)
 	defer cancel()
 	c, err := dial(pctx, sock) // a named pipe on Windows
 	if err == nil {
 		_ = c.Close()
 		return true, true
 	}
-	if IsProbeInconclusive(ctx, pctx, err) {
+	if isProbeInconclusive(ctx, pctx, err) {
 		return false, false
 	}
 	return false, true
 }
 
-// IsProbeInconclusive reports whether err may be a timeout under load.
-func IsProbeInconclusive(parent, probe context.Context, err error) bool {
+// isProbeInconclusive reports whether err may be a timeout under load.
+func isProbeInconclusive(parent, probe context.Context, err error) bool {
 	if parent.Err() != nil || probe.Err() != nil {
 		return true
 	}
@@ -141,28 +136,14 @@ func IsProbeInconclusive(parent, probe context.Context, err error) bool {
 	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK)
 }
 
-// Alive reports whether something answers on sock.
-func Alive(ctx context.Context, sock string) bool {
-	running, _ := Probe(ctx, sock, nil)
-	return running
-}
-
-// WaitFor waits until sock answers, the server exits, or ReadyWait passes.
-func WaitFor(ctx context.Context, sock string, exited <-chan error) error {
-	return WaitForTimeout(ctx, sock, exited, ReadyWait, func(c context.Context, s string) bool {
-		running, _ := Probe(c, s, nil)
-		return running
-	})
-}
-
-// WaitForProbe is WaitFor with a caller-supplied liveness probe so the node can
-// keep its replaceable dial seam.
+// WaitForProbe waits until sock answers, the server exits, or ReadyWait passes,
+// using a caller-supplied liveness probe.
 func WaitForProbe(ctx context.Context, sock string, exited <-chan error, alive func(context.Context, string) bool) error {
-	return WaitForTimeout(ctx, sock, exited, ReadyWait, alive)
+	return waitForTimeout(ctx, sock, exited, ReadyWait, alive)
 }
 
-// WaitForTimeout is WaitForProbe with an explicit readiness bound.
-func WaitForTimeout(ctx context.Context, sock string, exited <-chan error, timeout time.Duration, alive func(context.Context, string) bool) error {
+// waitForTimeout is WaitForProbe with an explicit readiness bound.
+func waitForTimeout(ctx context.Context, sock string, exited <-chan error, timeout time.Duration, alive func(context.Context, string) bool) error {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -201,10 +182,18 @@ func Binary(ctx context.Context, bin string, d BinaryDeps) string {
 		}
 		return p
 	}
+	if bin == "herdr" {
+		home, _ := os.UserHomeDir()
+		for _, dir := range osproc.HarmonyToolDirs(home) {
+			if p, err := exec.LookPath(filepath.Join(dir, bin)); err == nil {
+				return p
+			}
+		}
+	}
 	if d == nil {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(ctx, BusyProbeTimeout)
+	ctx, cancel := context.WithTimeout(ctx, busyProbeTimeout)
 	defer cancel()
 	out, err := d.LoginShellCommand(ctx, d.LocalCommandPath(bin)).Output()
 	if err != nil {
@@ -219,14 +208,14 @@ func Binary(ctx context.Context, bin string, d BinaryDeps) string {
 	return ""
 }
 
-// ServerKeep are the environment variables the clean server environment keeps.
-var ServerKeep = append([]string{"HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+// serverKeep are the environment variables the clean server environment keeps.
+var serverKeep = append([]string{"HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
 	"XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "XDG_DATA_HOME", "XDG_STATE_HOME", "HERDR_SOCKET_PATH", "HERDR_SESSION",
-	"HERDR_CONFIG_PATH"},
-	PersonaHomeNames()...)
+	"HERDR_CONFIG_PATH", "HERDR_CLIENT_SOCKET_PATH"},
+	personaHomeNames()...)
 
-// PersonaHomeNames are the names the data-dir reader uses.
-func PersonaHomeNames() []string {
+// personaHomeNames are the names the data-dir reader uses.
+func personaHomeNames() []string {
 	current, legacy := compat.EnvNames("PERSONA_HOME")
 	return []string{current, legacy}
 }
@@ -253,7 +242,7 @@ func WithDirsAfter(path string, dirs []string) string {
 // ServerEnv builds the clean environment the login shell starts with.
 func ServerEnv(environ []string, shell string, tools []string) []string {
 	keep := map[string]bool{}
-	for _, k := range ServerKeep {
+	for _, k := range serverKeep {
 		keep[k] = true
 	}
 	var out []string
@@ -283,8 +272,8 @@ func WithSession(env []string, session string) []string {
 	return append(out, "HERDR_SESSION="+session)
 }
 
-// ServerArgv runs the server in a clean login shell.
-func ServerArgv(shell, bin string, env []string, shellQuote func(string) string) []string {
+// serverArgv runs the server in a clean login shell.
+func serverArgv(shell, bin string, env []string, shellQuote func(string) string) []string {
 	argv := append([]string{"/usr/bin/env", "-i"}, env...)
 	q := shellQuote
 	if q == nil {
@@ -310,31 +299,31 @@ func MissingDetail(err, startErr error) string {
 	return d
 }
 
-// RecycleFlight tracks one in-flight classic-herdr recycle. All fields are
-// unexported; use NewRecycleFlight and the Done/Err/SetErr accessors.
-type RecycleFlight struct {
+// recycleFlight tracks one in-flight classic-herdr recycle. All fields are
+// unexported; use newRecycleFlight and the Done/Err/SetErr accessors.
+type recycleFlight struct {
 	done chan struct{}
 	err  error
 }
 
-// NewRecycleFlight returns a flight whose Done channel is open.
-func NewRecycleFlight() *RecycleFlight { return &RecycleFlight{done: make(chan struct{})} }
+// newRecycleFlight returns a flight whose Done channel is open.
+func newRecycleFlight() *recycleFlight { return &recycleFlight{done: make(chan struct{})} }
 
 // Done is closed when the recycle finishes.
-func (f *RecycleFlight) Done() <-chan struct{} { return f.done }
+func (f *recycleFlight) Done() <-chan struct{} { return f.done }
 
 // Err returns the recycle result (nil while in flight).
-func (f *RecycleFlight) Err() error { return f.err }
+func (f *recycleFlight) Err() error { return f.err }
 
 // SetErr records the recycle result.
-func (f *RecycleFlight) SetErr(err error) { f.err = err }
+func (f *recycleFlight) SetErr(err error) { f.err = err }
 
 // Finish closes Done so waiters proceed. It is called once by the owner.
-func (f *RecycleFlight) Finish() { close(f.done) }
+func (f *recycleFlight) Finish() { close(f.done) }
 
 // Starter is the node process's state for starting classic herdr: one start at
 // a time, the autostart switch, the self-started socket and recycle bookkeeping.
-// All fields are unexported; use NewStarter and the accessors/methods.
+// All fields are unexported; the zero value is ready for use.
 type Starter struct {
 	mu   sync.Mutex
 	off  atomic.Bool // hub said herdr_autostart false
@@ -345,11 +334,8 @@ type Starter struct {
 	started string
 	// lastRecycle and recycle are guarded by mu.
 	lastRecycle time.Time
-	recycle     *RecycleFlight
+	recycle     *recycleFlight
 }
-
-// NewStarter returns a ready Starter.
-func NewStarter() *Starter { return &Starter{} }
 
 // SaidCh is closed once the autostart word is known (or the wait elapses).
 func (s *Starter) SaidCh() chan struct{} {
@@ -387,27 +373,11 @@ func (s *Starter) SetStartedSocket(sock string) {
 // SetStartedSocketLocked records the socket for a caller already holding Lock.
 func (s *Starter) SetStartedSocketLocked(sock string) { s.started = sock }
 
-// ClearStartedSocket forgets the self-started socket after stopping it.
-func (s *Starter) ClearStartedSocket() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.started = ""
-}
-
 // Lock serializes start/recycle state.
 func (s *Starter) Lock() { s.mu.Lock() }
 
 // Unlock releases it.
 func (s *Starter) Unlock() { s.mu.Unlock() }
-
-// Recycle returns the in-flight recycle (caller holds Lock).
-func (s *Starter) Recycle() *RecycleFlight { return s.recycle }
-
-// SetRecycle sets the in-flight recycle (caller holds Lock).
-func (s *Starter) SetRecycle(f *RecycleFlight) { s.recycle = f }
-
-// LastRecycle returns the last successful recycle time (caller holds Lock).
-func (s *Starter) LastRecycle() time.Time { return s.lastRecycle }
 
 // MarkRecycle records a successful recycle (caller holds Lock).
 func (s *Starter) MarkRecycle(t time.Time) { s.lastRecycle = t }

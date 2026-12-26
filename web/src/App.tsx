@@ -18,6 +18,7 @@ import { needInboxPage } from "./lib/inbox";
 import { lazyPage, preloadPages } from "./lib/lazy-page";
 import type { ToastLiftProps } from "./ui/toast-lift";
 import { drawerA11y, focusBack, useDrawerDrag } from "./lib/drawer";
+import { focusPageFallback, pageOpener } from "./lib/page-focus";
 import { acceptHubs, here, rememberHub, takeHubs } from "./lib/hubs";
 import { holdImportLink, takeImportLink } from "./lib/import-link";
 import { stripBase } from "./lib/base";
@@ -31,7 +32,7 @@ import { askSide } from "./lib/side-panel";
 import { resolveSessionLink, sessionLinkRoute, type SessionLink } from "./lib/session-link";
 import { engineSwitchHome } from "./lib/engine-switch";
 import { askSubagentPanel, followChildSession, splitSubagentLink } from "./lib/subagent-link";
-import { href, inWorkView, navigate, onLinkClick, type Route, routePath, stripExtensionState, useRoute, withWorkView } from "./lib/router";
+import { href, inWorkView, navigate, onLinkClick, type Route, routePath, stripExtensionState, useRoute, withSessionView, withWorkView } from "./lib/router";
 import { endSplitDrag, readSplitDragPayload, useActiveSplitDrag } from "./lib/split-drag";
 import { agentChatKey, noteChatShown, personaChatKey } from "./lib/recent-chats";
 import { ago, sessionTitle, shortPath } from "./lib/format";
@@ -41,7 +42,7 @@ import { ConnectionPill } from "./views/ConnectionPill";
 import { watchEdgeAuthPreservation } from "./lib/edge-auth-notice";
 import { NARROW, useKeyboardFrame, useMedia } from "./lib/viewport";
 import { usePhoneNavMode } from "./lib/phone-nav";
-import { connect, disconnect, getState, reset, subscribe, type State, useHubUnreachable, useStore } from "./lib/store";
+import { connect, disconnect, getState, reset, routeSessionStatus, subscribe, type State, useHubUnreachable, useStore } from "./lib/store";
 import { onMachineTitle } from "./lib/attention-reads";
 import { currentRoster, managerOf, onRoster, watchRoster } from "./lib/managers";
 import { onManagerChoice, shownManager, useChosenManager } from "./lib/manager-choice";
@@ -79,7 +80,7 @@ import { IncomingCallHost } from "./views/shell/overlays/IncomingCallHost";
 import { NodePrompt } from "./views/shell/overlays/NodePrompt";
 import { SidebarResize } from "./views/SidebarResize";
 import { SidebarRowHoverHost } from "./views/SidebarRowHover";
-import { closePanel, registerSidePanelPreloader, usePanel, useSidePanelHost } from "./lib/panel";
+import { adoptPanelOpener, closePanel, getPanel, panelOpener, registerSidePanelPreloader, usePanel, useSidePanelHost } from "./lib/panel";
 import { registerTodoTriageLoader } from "./lib/todo-triage-loader";
 import { openMergePRs, supersededFailedStarts, triage } from "./lib/todo-triage";
 import { registerPhoneTabBarView, type PhoneTabBarPreviewProps } from "./ui/phone-preview";
@@ -417,22 +418,24 @@ interface PageTarget {
 
 /** A side session's link (#7944), or a link to a row of a side's own (`folded_side`): the parent's page, its Side
  *  sessions panel on the side; undefined when `row` is neither. */
-function sideTarget(rows: Session[], mid: string, row: Session | undefined, view: boolean): PageTarget | undefined {
+function sideTarget(rows: Session[], mid: string, row: Session | undefined, work: boolean, view?: "chat" | "term"): PageTarget | undefined {
   if (!row) return undefined;
   const side = isSide(row) ? row.session_id : sideFoldOn() && row.folded_side ? row.folded_side : undefined;
   const parent = side ? row.folded_under : undefined;
   if (!side || !parent || parent === row.session_id) return undefined;
   const parentRow = rows.find((r) => r.session_id === parent);
-  const to = routePath(withWorkView(parentRow ? paneRoute(parentRow) : { name: "session", mid, sid: parent }, view));
+  const dest = withSessionView(withWorkView(parentRow ? paneRoute(parentRow) : { name: "session", mid, sid: parent }, work), view);
+  const to = routePath(dest);
   return { link: undefined, to, mid, sid: undefined, parent, side, child: side === row.session_id ? undefined : row.session_id };
 }
 
 /** A worker's link (#5180): the lead's page, its Team panel on the worker; undefined when `row` is not a worker. */
-function workerTarget(rows: Session[], mid: string, row: Session | undefined, view: boolean): PageTarget | undefined {
+function workerTarget(rows: Session[], mid: string, row: Session | undefined, work: boolean, view?: "chat" | "term"): PageTarget | undefined {
   const lead = row && isWorker(row) && row.folded_under && row.folded_under !== row.session_id ? row.folded_under : undefined;
   if (!lead || !row) return undefined;
   const leadRow = rows.find((r) => r.session_id === lead);
-  const to = routePath(withWorkView(leadRow ? paneRoute(leadRow) : { name: "session", mid, sid: lead }, view));
+  const dest = withSessionView(withWorkView(leadRow ? paneRoute(leadRow) : { name: "session", mid, sid: lead }, work), view);
+  const to = routePath(dest);
   return { link: undefined, to, mid, sid: undefined, parent: lead, worker: row.session_id };
 }
 
@@ -443,7 +446,7 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
     const rows = pageRows(s, route.mid);
     const at = resolveTab(rows, route);
     // a link naming a worker: the lead's chat at once (the tab is the lead's too), its panel on the worker
-    const named = at && route.sid === at.session_id ? workerTarget(rows, route.mid, at, inWorkView(route)) : undefined;
+    const named = at && route.sid === at.session_id ? workerTarget(rows, route.mid, at, inWorkView(route), route.view) : undefined;
     if (named) return { ...named, sid: named.parent };
     // a tab opened without a pane whose most urgent one is a worker: its lead, the panel left as the lead's page has it
     const lead = at && isWorker(at) && !named ? rows.find((r) => r.session_id === at.folded_under) : undefined;
@@ -464,19 +467,19 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
     // A stored Health parent whose module is off opens its read-only archive even for a message or standalone link:
     // the subagent panel has no writer to embed there.
     if (parentRow?.assistant && parentRow.space && healthReadOnly(parentRow.space)) return go(routePath(spacePage(parentRow.space, sub.parent, route.at)));
-    // Cold start with the module off: wait for the parent row rather than mount the writer chat on a full-UUID link.
-    if (!parentRow && !s.loaded && healthModuleOff(true)) return go("");
+    // Cold start: wait for the parent row rather than mount the writer chat on a full-UUID link.
+    if (!parentRow && !s.loaded && healthModuleOff()) return go("");
     if (route.at || route.standalone) return exact();
-    const dest = parentRow?.assistant
+    const dest = withSessionView(parentRow?.assistant
       ? conversationRoute(route.mid, sub.parent, s.sessions, s.assistant, parentRow)
-      : { ...route, sid: sub.parent };
+      : { ...route, sid: sub.parent }, route.view);
     return { ...go(routePath(dest)), parent: sub.parent, subagent: { mid: route.mid, sid: route.sid } };
   }
   const rows = pageRows(s, route.mid);
   const row = rows.find((r) => r.session_id === route.sid);
-  // Cold start with the Health module off: a full-UUID link settles "exact" below and would mount the writer chat
+  // Cold start: a full-UUID link settles "exact" below and would mount the writer chat
   // before the row that proves it a stored Health conversation arrives. Wait for the rows first (#13403).
-  if (!row && !s.loaded && healthModuleOff(true)) return go("");
+  if (!row && !s.loaded && healthModuleOff()) return go("");
   // a Persona conversation's side chat (lib/side-chat.ts): the conversation it was asked from, the side in its Side
   // sessions panel (landed at a message link's message), as an Agent's side session opens (sideTarget)
   const asideParent = row && isAside(row) && !route.standalone ? row.folded_under || row.origin_ref : undefined;
@@ -489,10 +492,10 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
   // move for a message link too: the read-only archive opens at that message, never the writer chat.
   if (row?.assistant && (!route.at || (row.space && healthReadOnly(row.space)))) return go(routePath(route.at && row.space ? spacePage(row.space, route.sid, route.at) : conversationRoute(route.mid, route.sid, s.sessions, s.assistant, row)));
   // a lead's worker's (#5180): the lead's page, the worker in its Team panel
-  const worker = workerTarget(rows, route.mid, row, inWorkView(route));
+  const worker = workerTarget(rows, route.mid, row, inWorkView(route), route.view);
   if (worker && !route.standalone) return worker;
   // a side session's (#7944): its parent's page, the side in its Side sessions panel
-  const side = sideTarget(rows, route.mid, row, inWorkView(route));
+  const side = sideTarget(rows, route.mid, row, inWorkView(route), route.view);
   if (side && !route.standalone) return route.at && side.child ? exact() : side;
   // a child session's (#5120, #14323): open its parent's page + subagent detail panel unless opened standalone
   const parent = row ? foldsUnder(row) : undefined;
@@ -501,17 +504,17 @@ function pageTarget(s: State, route: Route): PageTarget | undefined {
     const parentRow = pageRows(s, parentMid).find((r) => r.session_id === parent);
     // A Health parent whose module is off keeps the read-only archive even through a folded child's message link.
     if (parentRow?.assistant && parentRow.space && healthReadOnly(parentRow.space)) return go(routePath(spacePage(parentRow.space, parent, route.at)), parentMid);
-    if (!parentRow && !s.loaded && healthModuleOff(true)) return go("");
+    if (!parentRow && !s.loaded && healthModuleOff()) return go("");
     if (route.at || route.standalone) return exact();
-    const dest = parentRow?.assistant
+    const dest = withSessionView(parentRow?.assistant
       ? conversationRoute(parentMid, parent, s.sessions, s.assistant, parentRow)
-      : withWorkView({ name: "session", mid: parentMid, sid: parent }, inWorkView(route));
+      : withWorkView({ name: "session", mid: parentMid, sid: parent }, inWorkView(route)), route.view);
     return { ...go(routePath(dest), parentMid), parent, subagent: { mid: route.mid, sid: route.sid } };
   }
   // an earlier session of a conversation that moved between Claude Code and Codex (#5054): the conversation's own row,
   // whose chat reads that session's stretch in its place
   const home = engineSwitchHome(rows, route.sid);
-  if (home) return route.at ? exact() : go(routePath(withWorkView({ name: "session", mid: route.mid, sid: home.session_id }, inWorkView(route))));
+  if (home) return route.at ? exact() : go(routePath(withSessionView(withWorkView({ name: "session", mid: route.mid, sid: home.session_id }, inWorkView(route)), route.view)));
   // an old `/s/…` link of a pane in a tab becomes that tab's `/t/…`
   const tab = tabOfSessionLink(rows, route);
   // a `/s/…` link with only the front of an id (the 8-character ones shown everywhere, #2464): the whole id's link;
@@ -612,13 +615,60 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
 
   // ── the sidebar: a column on a wide screen, a drawer over the page on a narrow one (#1996) ──
   const narrow = useMedia(NARROW);
+  const panelOpen = Boolean(usePanel());
   const phoneNav = usePhoneNavMode();
   // the toasts' placement, in before the first toast in practice
   useEffect(() => {
     if (narrow) void ToastLift.preload().catch(() => {});
   }, [narrow]);
-  const toggle = useCallback(() => setDrawer((d) => !d), []);
-  const close = useCallback(() => setDrawer(false), []);
+  const narrowRef = useRef(narrow);
+  narrowRef.current = narrow;
+  const drawerOpenRef = useRef(drawer);
+  drawerOpenRef.current = drawer;
+  // The page control that opened the drawer, and the one handed over from the side panel when the two overlays trade
+  // places on a narrow screen: closing returns focus there, never to the body.
+  const drawerOpener = useRef<HTMLElement | null>(null);
+  const drawerHandoffOpener = useRef<HTMLElement | null>(null);
+  // Whether the drawer was actually open, so mounting narrow (or resizing wide to narrow) with the drawer shut never
+  // runs the close restoration and steals first-screen focus.
+  const drawerWasOpen = useRef(false);
+  // The shell's <main>, which is inert on the same render that opens an overlay; captures and handoffs capture the
+  // opener synchronously before that inert lands and ignore only this temporary root while it is inert.
+  const shellMain = () => shell.current?.querySelector<HTMLElement>(":scope > main") ?? null;
+  // Narrow screens show the sidebar drawer and the side panel as two overlays of the same page: opening either closes
+  // the other, so one modal owns focus and Escape at a time. When the drawer opens over the panel, the control that
+  // opened the panel on the page (outside both overlays) is kept for the drawer to return focus to. Opening the drawer
+  // directly captures the focused page control synchronously, before setDrawer(true) makes <main> inert and Chrome
+  // blurs it to body.
+  const setDrawerOpen = useCallback((open: boolean) => {
+    const wasOpen = drawerOpenRef.current;
+    drawerOpenRef.current = open;
+    if (open && narrowRef.current && getPanel()) {
+      const handoff = pageOpener(panelOpener(), { ignoreInertRoot: shellMain() });
+      drawerHandoffOpener.current = handoff;
+      if (handoff) drawerOpener.current = handoff;
+      closePanel();
+    } else if (open) {
+      // Only a newly opening drawer captures the focused page control. A repeated open (a second locateInSidebar or
+      // a slow drag settling open again) must preserve the opener already saved when the drawer first opened.
+      if (narrowRef.current && !wasOpen) {
+        const handoff = pageOpener(drawerHandoffOpener.current, { ignoreInertRoot: shellMain() });
+        drawerOpener.current = handoff ?? pageOpener(document.activeElement, { ignoreInertRoot: shellMain() });
+        drawerHandoffOpener.current = null;
+      }
+    }
+    setDrawer(open);
+  }, []);
+  const toggle = useCallback(() => {
+    if (drawerOpenRef.current) {
+      drawerOpenRef.current = false;
+      setDrawer(false);
+    } else setDrawerOpen(true);
+  }, [setDrawerOpen]);
+  const close = useCallback(() => {
+    drawerOpenRef.current = false;
+    setDrawer(false);
+  }, []);
   // The scrim leaves the page once it has faded out (#2102): kept there at opacity 0, iOS took its colour (the page's
   // under 20% black) for the status bar strip of the installed app.
   const scrimShown = useLingers(drawer, SCRIM_FADE);
@@ -632,6 +682,15 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     setMainEl(el);
   }, []);
   const a11y = drawerA11y(narrow, drawer);
+  const narrowSidePanelModal = narrow && panelOpen;
+  // A narrow side panel opening over an open drawer closes the drawer: the two overlays never share the Escape key.
+  // The panel takes over the drawer's page opener so closing the panel restores focus to the page control, not the
+  // drawer that is going away.
+  useLayoutEffect(() => {
+    if (!narrowSidePanelModal) return;
+    if (drawerOpenRef.current) adoptPanelOpener(pageOpener(drawerOpener.current, { ignoreInertRoot: shellMain() }));
+    setDrawer(false);
+  }, [narrowSidePanelModal]);
   // folded to its icons on a wide screen (⌘⌥B, kept in this browser); a narrow screen keeps the full drawer
   const rail = !narrow && sidebarRail(layout);
   const [peek, setPeek] = useState(false);
@@ -666,19 +725,19 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   // One-click "locate current conversation in sidebar" opens the collapsed rail, exits maximize, or opens the drawer.
   useEffect(() => onSidebarLocate(() => {
     if (narrow) {
-      setDrawer(true);
+      setDrawerOpen(true);
     } else {
       setPeek(false);
       revealSidebar();
     }
-  }), [narrow]);
+  }), [narrow, setDrawerOpen]);
   // dragged out and back with a finger anywhere on the page or the drawer (not on a full-screen side panel)
   useDrawerDrag({
     root: shell,
     drawer: drawerBox,
     scrim,
     open: drawer,
-    setOpen: setDrawer,
+    setOpen: setDrawerOpen,
     enabled: narrow,
     scope: (t) => [mainBox, drawerBox, scrim].some((r) => r.current?.contains(t)),
   });
@@ -712,19 +771,40 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     addEventListener("keydown", key, true);
     return () => removeEventListener("keydown", key, true);
   }, [a11y.modal, close]);
-  // open, focus moves into it; shut, back to what opened it
-  const opener = useRef<HTMLElement | null>(null);
+  // open, focus moves into it; shut, back to what opened it. A handoff from the side panel supplies the original page
+  // control; closing with no usable opener falls back to a visible non-text page control, never the body.
   useEffect(() => {
     const box = drawerBox.current;
-    if (!box || !narrow) return;
+    if (!box || !narrow) {
+      if (!narrow) {
+        drawerWasOpen.current = false;
+        drawerOpener.current = null;
+      }
+      return;
+    }
     if (drawer) {
-      opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      drawerWasOpen.current = true;
+      const handoff = drawerHandoffOpener.current;
+      drawerHandoffOpener.current = null;
+      const main = shellMain();
+      drawerOpener.current = pageOpener(handoff, { ignoreInertRoot: main })
+        ?? pageOpener(drawerOpener.current, { ignoreInertRoot: main })
+        ?? pageOpener(document.activeElement, { ignoreInertRoot: main });
       focusables(box)[0]?.focus({ preventScroll: true });
       return;
     }
-    const back = focusBack(opener.current, document.activeElement, box.contains(document.activeElement), document.body);
-    opener.current = null;
-    back?.focus({ preventScroll: true });
+    if (!drawerWasOpen.current) return;
+    drawerWasOpen.current = false;
+    const active = document.activeElement;
+    const inDrawer = box.contains(active);
+    const back = pageOpener(focusBack(drawerOpener.current, active, inDrawer, document.body));
+    drawerOpener.current = null;
+    const ours = !active || active === document.body || active === document.documentElement || inDrawer;
+    if (back) {
+      back.focus({ preventScroll: true });
+      // A connected opener that became disabled, hidden or inert takes no focus: never skip the fallback for it.
+      if (document.activeElement !== back) focusPageFallback(box.ownerDocument);
+    } else if (ours) focusPageFallback(box.ownerDocument);
   }, [drawer, narrow]);
 
   // the keyboard shortcuts (⌘K and the rest, lib/shortcuts.ts): what they do here, and the listener that runs them
@@ -733,7 +813,10 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const workPaneAvailable = (at: { mid: string; sid: string }) => workPane.current?.mid === at.mid && workPane.current?.sid === at.sid;
   const offline = useHubUnreachable();
   const personaMain = useStore((s) => s.assistant?.main ?? "");
-  const locateTarget = offline ? null
+  const personaShown = route.name === "persona" ? (route.sid || personaMain) : "";
+  const shownListed = useStore((s) => routeSessionStatus(s, pane ?? (route.name === "persona" ? { mid: route.mid, sid: route.sid, persona: true, manager: route.manager } : {})));
+  // Persona can locate a conversation by ID before its page loads. Known unlisted or deleted rows stay excluded.
+  const locateTarget = offline || shownListed < (route.name === "persona" ? 0 : 1) ? null
     : route.name === "persona" ? sidebarLocateTarget({ mid: route.mid ?? "", sid: route.sid ?? "", assistant: true, mainId: personaMain })
     : pane ? sidebarLocateTarget(pane) : null;
   useShortcuts({ route, pane, narrow, toggleDrawer: toggle, closeDrawer: close, workPaneAvailable, locateTarget });
@@ -751,7 +834,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       e.preventDefault();
       if (route.name === "split") {
         navigate({ name: "home" });
-      } else if (pane) {
+      } else if (pane && shownListed > 0) {
         void import("./lib/split-stage")
           .then((m) => {
             m.openSessionInSplitStage({ mid: pane.mid, sid: pane.sid });
@@ -766,7 +849,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [pane, route.name]);
+  }, [pane, route.name, shownListed]);
 
   useEffect(() => setDrawer(false), [route.name, pane ? pane.sid : route.name === "persona" ? route.sid : route.name === "agents" ? route.id : ""]);
   // a session's files / Git belong to that conversation: moving to another page closes them (a link and a task stay),
@@ -775,8 +858,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const chat = route.name === "persona" ? (route.sid ?? "") : undefined;
   // the conversation on the page goes first among the recently opened ones, ⌘K's first group (#2191): an Agent's, or a
   // Persona conversation (the main one when the page names none); any other page shows none
-  const personaShown = route.name === "persona" ? (route.sid || personaMain) : "";
-  const shownChat = pane ? agentChatKey(pane.mid, pane.sid) : personaShown ? personaChatKey(personaShown) : "";
+  const shownChat = shownListed > 0 ? (pane ? agentChatKey(pane.mid, pane.sid) : personaShown ? personaChatKey(personaShown) : "") : "";
   useEffect(() => noteChatShown(shownChat), [shownChat]);
   const at = pane ? `${pane.mid}/${pane.sid}` : chat !== undefined ? `persona/${chat}` : route.name;
   useSessionPanels(at, pane, chat);
@@ -1039,7 +1121,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         className={cx("fixed inset-0 z-20 bg-black/20 transition-opacity duration-200 lg:hidden", drawer ? "opacity-100 starting:opacity-0" : "pointer-events-none opacity-0", !scrimShown && "hidden")}
         onClick={close}
       />
-      <main ref={setMainRef} inert={a11y.modal || undefined} className="@container relative flex min-w-0 flex-1 flex-col">
+      <main ref={setMainRef} inert={a11y.modal || narrowSidePanelModal || undefined} className="@container relative flex min-w-0 flex-1 flex-col">
         {macChrome !== undefined && <MacMainContour mainEl={mainEl} bay={macBay} animating={macWindowed && sidebarAnimating} contourRef={contourDriverRef} />}
         {/* dropped after loading: which phase, and a click explains with "Retry now" (views/ConnectionPill.tsx). A strip
             over the page that pushes it down while it shows, never a layer over its header, its fields or its title
@@ -1114,13 +1196,14 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
 /** Edge drop dock shown ONLY while dragging a sidebar session over a single chat page so users can drag straight into Split Stage. */
 function SingleChatSplitDropDock({ mid, sid }: { mid: string; sid: string }) {
   const drag = useActiveSplitDrag();
+  const listed = useStore((s) => routeSessionStatus(s, { mid, sid }) > 0);
   const [zone, setZone] = useState<"right" | "bottom" | null>(null);
 
   useEffect(() => {
     if (!drag) setZone(null);
   }, [drag]);
 
-  if (!drag || drag.kind !== "session" || (drag.mid === mid && drag.sid === sid)) return null;
+  if (!listed || !drag || drag.kind !== "session" || (drag.mid === mid && drag.sid === sid)) return null;
 
   const dropTo = (region: "right" | "bottom") => (e: React.DragEvent) => {
     e.preventDefault();

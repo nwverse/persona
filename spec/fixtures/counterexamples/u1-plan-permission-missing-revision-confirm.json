@@ -12,14 +12,16 @@
       "kind": "preview",
       "rows": [
         {
-          "requested": "bypassPermissions",
+          "requested": "acceptEdits",
           "effective": "",
           "source": "launcher",
           "reason": "unverified",
           "unverified_cause": "agent_unknown",
           "owner_confirmable": true,
           "revision": "rev-1",
-          "allowed_modes": [],
+          "allowed_modes": [
+            "default"
+          ],
           "machine": "mac",
           "workspace": "/project/a",
           "launcher": "cc-wrap",
@@ -38,14 +40,16 @@
       "kind": "server_refresh",
       "rows": [
         {
-          "requested": "bypassPermissions",
+          "requested": "acceptEdits",
           "effective": "",
           "source": "launcher",
           "reason": "unverified",
           "unverified_cause": "agent_unknown",
           "owner_confirmable": true,
           "revision": "",
-          "allowed_modes": [],
+          "allowed_modes": [
+            "default"
+          ],
           "machine": "mac",
           "workspace": "/project/a",
           "launcher": "cc-wrap",

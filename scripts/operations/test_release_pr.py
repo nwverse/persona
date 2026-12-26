@@ -198,6 +198,25 @@ class ReleasePRTests(unittest.TestCase):
                     self.assertFalse(release.feature_subject(subject))
                     self.assertEqual(release.stable_version("v0.9.1", [subject]), "0.9.2")
 
+    def test_schedule_version_accepts_a_non_ancestor_release_pin(self):
+        # The scheduler supplies the peeled stable tag or beta-manifest commit.
+        # Version selection compares source identity and subjects only; Git
+        # reachability belongs to candidate selection and must not be assumed here.
+        with patch.object(release, "tags", return_value={}):
+            self.assertEqual(
+                release.schedule_version(
+                    "nwverse/persona", "release", "v0.9.1", COMMIT, OTHER,
+                    ["feat: a main-only feature"],
+                ),
+                "0.10.0",
+            )
+            self.assertEqual(
+                release.schedule_version(
+                    "nwverse/persona", "beta", "v0.9.1", COMMIT, OTHER, [],
+                ),
+                "0.9.1-beta.1",
+            )
+
 
     def test_scheduled_bridge_tracks_client_floors_and_each_database_minimum(self):
         policy = dict(release.BOOTSTRAP_POLICY, recommended_bridge="v0.9.1")
@@ -385,12 +404,14 @@ class ReleasePRTests(unittest.TestCase):
         for target, wrong in ((OTHER, COMMIT), (COMMIT, OTHER)):
             if target == COMMIT:
                 descriptor.write_text(json.dumps(dict(version="0.9.2-beta.1", channel="beta", commit=target)), encoding="utf-8")
-            with self.subTest(target=target), patch.object(release, "snapshot", return_value=b"policy") as snapshot:
+            with self.subTest(target=target), patch.object(release, "check_ledger_baseline") as ledger, \
+                    patch.object(release, "snapshot", return_value=b"policy") as snapshot:
                 with self.assertRaises(release.ReleaseError):
                     release.main(args + [wrong])
                 snapshot.assert_not_called()
                 release.main(args + [target])
                 snapshot.assert_called_once_with("nwverse/persona", target, "gh")
+                ledger.assert_called_once_with("nwverse/persona", target, "gh")
                 plan = json.loads(output.read_bytes())
                 self.assertEqual((plan["commit"], plan["merge_commit"], plan["bridge"]), (target, OTHER, "none"))
                 snapshot.side_effect = subprocess.CalledProcessError(1, "gh")
@@ -531,6 +552,7 @@ class ReleasePRTests(unittest.TestCase):
                 self.assertEqual(plan["bridge"], "none")
                 self.assertEqual(plan["commit"], COMMIT)
             with patch.object(release, "publication_plan", wraps=release.publication_plan) as publish, \
+                    patch.object(release, "check_ledger_baseline"), \
                     patch.object(release, "snapshot", return_value=b"policy"):
                 plan = release.dispatch_plan(out, "example/project", "1.2.3-beta.2", COMMIT, 202612151001,
                                              root, bridge="none")
@@ -663,6 +685,81 @@ class ReleasePRTests(unittest.TestCase):
                 with self.subTest(drift=drift), patch.object(release, "stable_baseline", return_value=drift), \
                         self.assertRaises(release.ReleaseError):
                     release.check_baseline(plan)
+
+    def plan_with_github(self, channel, version, recorded, latest):
+        """Plan one release against a fake GitHub; return the plan and the repository files it read."""
+        read = []
+
+        def github(argv, **kwargs):
+            if argv[1] == "release":
+                return json.dumps({"version": latest[1:], "commit": OTHER, "channel": "release"})
+            endpoint = argv[2]
+            if endpoint == "repos/example/project/releases/latest":
+                return json.dumps({"tag_name": latest, "prerelease": False, "draft": False})
+            path, _, ref = endpoint.removeprefix("repos/example/project/contents/").partition("?ref=")
+            read.append((path, ref))
+            files = {release.POLICY_PATH: b"policy",
+                     release.LEDGER_PATH: json.dumps({"verified": [{"tag": tag} for tag in recorded]}).encode()}
+            return json.dumps({"content": base64.b64encode(files[path]).decode()})
+
+        descriptor = {"version": version, "channel": channel, "commit": COMMIT, "bridge": "none"}
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(release, "tag_commit", return_value=OTHER), \
+                patch.object(subprocess, "check_output", side_effect=github):
+            plan = release.publication_plan(Path(tmp) / "plan.json", "example/project", descriptor,
+                                            202612151200, 7, OTHER, "c" * 40)
+        return plan, read
+
+    def test_beta_is_refused_when_its_ledger_misses_the_latest_stable(self):
+        with self.assertRaises(release.ReleaseError) as caught:
+            self.plan_with_github("beta", "0.11.0-beta.1", ["v0.8.0", "v0.9.0"], "v0.10.0")
+        for part in (COMMIT, "ends at v0.9.0", "latest stable release is v0.10.0", release.LEDGER_PATH,
+                     "docs/operations/release.md"):
+            self.assertIn(part, str(caught.exception))
+        # The ledger is the one compiled into the beta, read at its source commit. Latest may also trail the ledger.
+        for latest in ("v0.10.0", "v0.9.0"):
+            with self.subTest(latest=latest):
+                plan, read = self.plan_with_github("beta", "0.11.0-beta.1", ["v0.9.0", "v0.10.0"], latest)
+                self.assertNotIn("previous_stable", plan)
+                self.assertIn((release.LEDGER_PATH, COMMIT), read)
+
+    def test_stable_baseline_never_depends_on_the_ledger(self):
+        plan, read = self.plan_with_github("release", "0.11.0", ["v0.9.0"], "v0.10.0")
+        self.assertEqual(plan["previous_stable"], release.baseline_record("v0.10.0", OTHER, b"policy"))
+        self.assertEqual(read, [(release.POLICY_PATH, COMMIT), (release.POLICY_PATH, OTHER)])
+
+    def test_publication_plan_preserves_supersedes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plan.json"
+            descriptor = {
+                "version": "0.9.2", "channel": "release", "commit": COMMIT, "bridge": "self",
+                "supersedes": ["0.9.1=" + OTHER],
+            }
+            with patch.object(release, "stable_baseline", return_value=("v0.9.1", OTHER, b"previous")), \
+                    patch.object(release, "snapshot", return_value=b"candidate"):
+                plan = release.publication_plan(path, "example/project", descriptor,
+                                                202612151200, 7, OTHER, "c" * 40)
+            self.assertEqual(plan["supersedes"], ["0.9.1=" + OTHER])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["supersedes"], ["0.9.1=" + OTHER])
+            # A leading v is accepted and preserved verbatim.
+            descriptor["supersedes"] = ["v0.9.1=" + OTHER]
+            with patch.object(release, "stable_baseline", return_value=("v0.9.1", OTHER, b"previous")), \
+                    patch.object(release, "snapshot", return_value=b"candidate"):
+                release.publication_plan(path, "example/project", descriptor,
+                                         202612151200, 7, OTHER, "c" * 40)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["supersedes"], ["v0.9.1=" + OTHER])
+
+    def test_publication_plan_rejects_invalid_supersedes(self):
+        for value, channel, version in [
+            (["0.9.2=" + OTHER], "release", "0.9.2"),  # not older
+            (["0.9.1=short"], "release", "0.9.2"),    # bad commit
+            ("0.9.1=" + OTHER, "release", "0.9.2"),  # not a list
+            (["0.9.1=" + OTHER], "beta", "0.9.2-beta.1"),
+        ]:
+            with self.assertRaises(release.ReleaseError):
+                release.validate_supersedes(value, channel, version)
+        self.assertEqual(release.validate_supersedes([], "release", "0.9.2"), [])
+        self.assertEqual(release.validate_supersedes(None, "release", "0.9.2"), [])
 
     def test_restore_signed_manifest_reuses_notes_and_rejects_swapped_policy_or_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:

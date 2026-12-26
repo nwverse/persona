@@ -123,8 +123,8 @@ internal val ROUTER_STANDARD_NOT_FOUND_MESSAGES = setOf(
     "not found",
     "404 page not found",
     "The requested resource was not found.",
-    "找不到请求的内容。", // i18n-ignore: hub router zh-Hans standard status body
-    "要求された内容が見つかりません。", // i18n-ignore: hub router ja standard status body
+    "\u627e\u4e0d\u5230\u8bf7\u6c42\u7684\u5185\u5bb9\u3002", // i18n-ignore: hub router zh-Hans standard status body
+    "\u8981\u6c42\u3055\u308c\u305f\u5185\u5bb9\u304c\u898b\u3064\u304b\u308a\u307e\u305b\u3093\u3002", // i18n-ignore: hub router ja standard status body
 )
 
 /** ServeMux's raw `http.StatusText(405)` body, which the unwrapped fallback writes verbatim before any handler. */
@@ -133,8 +133,8 @@ internal const val ROUTER_PLAIN_METHOD_NOT_ALLOWED = "Method Not Allowed"
 internal val ROUTER_STANDARD_METHOD_NOT_ALLOWED_MESSAGES = setOf(
     ROUTER_PLAIN_METHOD_NOT_ALLOWED,
     "This operation is not supported.",
-    "当前操作不受支持。", // i18n-ignore: hub router zh-Hans standard 405 body
-    "この操作はサポートされていません。", // i18n-ignore: hub router ja standard 405 body
+    "\u5f53\u524d\u64cd\u4f5c\u4e0d\u53d7\u652f\u6301\u3002", // i18n-ignore: hub router zh-Hans standard 405 body
+    "\u3053\u306e\u64cd\u4f5c\u306f\u30b5\u30dd\u30fc\u30c8\u3055\u308c\u3066\u3044\u307e\u305b\u3093\u3002", // i18n-ignore: hub router ja standard 405 body
 )
 
 /** Pre-business-handler gates that refuse before the write executes, so the legacy twin may be tried once. */
@@ -179,7 +179,9 @@ class HttpTasksApi internal constructor(
     }, connection.serverFeatures)
 
     private val todosFetchLock = Mutex()
-    private var cachedTodoList: CachedTodoList? = null
+    @Volatile private var cachedTodoList: CachedTodoList? = null
+    /** Core tasks whose detail has been read, with the `updated_at` it was read at. */
+    private val detailRevisions = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val taskDomains = java.util.concurrent.ConcurrentHashMap<String, TaskDomain>()
     private val knownTodos = java.util.concurrent.ConcurrentHashMap<String, Todo>()
 
@@ -191,7 +193,7 @@ class HttpTasksApi internal constructor(
         val revision: String?,
         val etag: String?,
         val core: Boolean = false,
-        val corePages: Int = 1,
+        val singleActivePage: List<CoreTaskRowWire>? = null,
     )
 
     private suspend fun call(
@@ -267,8 +269,8 @@ class HttpTasksApi internal constructor(
      * Whether a 405 is provably from ServeMux's method mismatch before any handler ran. Two wire shapes qualify:
      * the unwrapped plain-text fallback (no JSON code and the exact standard "Method Not Allowed" body) and the
      * `jsonRouteErrors` JSON answer (generic [ROUTER_METHOD_NOT_ALLOWED_CODE] plus the exact standard status text or
-     * its `Accept-Language` translation). A handler 405 — a business code, or `method_not_allowed` with a domain
-     * sentence such as "accept verifications are disabled" — matches neither and is never replayed.
+     * its `Accept-Language` translation). A handler 405 - a business code, or `method_not_allowed` with a domain
+     * sentence such as "accept verifications are disabled" - matches neither and is never replayed.
      */
     private fun HubFailure.isRouterMethodNotAllowed(): Boolean {
         if (status != 405) return false
@@ -289,8 +291,8 @@ class HttpTasksApi internal constructor(
 
     /**
      * Whether a final failure means this Hub/Manager simply does not implement the route (feature detection for the
-     * `*UnsupportedException` mappings). A handler business miss — a domain code or a generic code with a domain
-     * message — is not route absence and propagates with its real words. 501 is the older "not implemented" answer.
+     * `*UnsupportedException` mappings). A handler business miss - a domain code or a generic code with a domain
+     * message - is not route absence and propagates with its real words. 501 is the older "not implemented" answer.
      * The replay gate [allowsLegacyTwinRetry] is stricter: a router 405 is first retried at `/todos`; this mapping
      * only sees the failure left after that attempt (or a non-replayable structured 405).
      */
@@ -561,11 +563,9 @@ class HttpTasksApi internal constructor(
             val rows: List<CoreTaskRowWire>,
             val revision: String?,
             val etag: String?,
-            val pageCount: Int,
+            val singleActivePage: List<CoreTaskRowWire>?,
             val historyCursor: String? = null,
         ) : CoreTaskFetch
-
-        data class NotModified(val revision: String?, val etag: String?) : CoreTaskFetch
 
         /** An N-1 manager ignored `include=owner_rows`, so the complete legacy ledger is required. */
         data object UseLegacy : CoreTaskFetch
@@ -589,32 +589,34 @@ class HttpTasksApi internal constructor(
         val rows = ArrayList<CoreTaskRowWire>()
         var revision: String? = null
         var etag: String? = null
-        var pageCount = 0
+        var singleActivePage: List<CoreTaskRowWire>? = null
         val visited = HashSet<String>()
         while (true) {
             val pageCursor = cursor
             val result = streamGetConditional(
                 path("tasks", query = coreListQuery(pageCursor)),
                 CoreTaskPageWire.serializer(),
-                ifNoneMatch = if (first && previous?.corePages == 1) previous.etag else null,
+                ifNoneMatch = if (first && previous?.singleActivePage != null) previous.etag else null,
                 revisionHeader = TASKS_REVISION_HEADER,
             ) { CoreTaskPageWire() }
             if (!result.ownerRows) return CoreTaskFetch.UseLegacy
             if (result is StreamGetResult.NotModified) {
-                return CoreTaskFetch.NotModified(
-                    result.revision ?: previous?.revision,
-                    result.etag ?: previous?.etag,
-                )
+                // This ETag covers only the active page. A closed task's seen_at can change on
+                // another device without changing any active row or count.
+                singleActivePage = requireNotNull(previous?.singleActivePage)
+                rows += singleActivePage
+                revision = result.revision
+                etag = result.etag ?: previous.etag
+                break
             }
             val ok = result as StreamGetResult.Ok<CoreTaskPageWire>
-            if (!ok.ownerRows) return CoreTaskFetch.UseLegacy
-            pageCount++
+            val next = ok.value.nextCursor?.takeIf { it.isNotBlank() }
             if (first) {
                 revision = ok.revision
                 etag = ok.etag
+                if (next == null) singleActivePage = ok.value.tasks
             }
             rows += ok.value.tasks
-            val next = ok.value.nextCursor?.takeIf { it.isNotBlank() }
             if (next == null) break
             if (!visited.add(next) || next == pageCursor) {
                 throw HubFailure(HubError.Protocol, message = "Repeated task page cursor")
@@ -638,7 +640,7 @@ class HttpTasksApi internal constructor(
             historyCursor = closed.value.nextCursor?.takeIf { it.isNotBlank() },
             revision = revision,
             etag = etag,
-            pageCount = pageCount,
+            singleActivePage = singleActivePage,
         )
     }
 
@@ -774,12 +776,34 @@ class HttpTasksApi internal constructor(
         return stamped
     }
 
+    private fun rememberDetail(row: Todo, owner: String?): Todo {
+        val remembered = rememberTodo(row, TaskDomain.TASK, owner)
+        detailRevisions[remembered.id] = remembered.updatedAt.orEmpty()
+        return remembered
+    }
+
+    /** An unchanged list answers from [cachedTodoList], which must not put the narrow row back over a read detail. */
+    private suspend fun cacheDetail(row: Todo) = todosFetchLock.withLock {
+        val cached = cachedTodoList?.takeIf { it.core } ?: return@withLock
+        if (cached.snapshot.todos.none { it.id == row.id }) return@withLock
+        val rows = cached.snapshot.todos.map { if (it.id == row.id) row else it }
+        cachedTodoList = cached.copy(snapshot = cached.snapshot.copy(todos = rows, counts = rows.dualDomainCounts()))
+    }
+
+    override fun todoNeedsDetail(todo: Todo): Boolean {
+        // Personal and legacy rows arrive whole. A row from the disk cache has no recorded domain yet.
+        val domain = taskDomains[todo.id]
+        if (domain == TaskDomain.PERSONAL || domain == TaskDomain.LEGACY) return false
+        if (todo.itemType != "task" || cachedTodoList?.core == false) return false
+        return detailRevisions[todo.id] != todo.updatedAt.orEmpty()
+    }
+
     private suspend fun readBoundedCoreDetail(id: String, manager: String?, previous: Todo?): Todo? {
         return try {
             val response = callForManager(manager, path("tasks", id))
             val raw = response["task"] as? JsonObject ?: return null
             val merged = mergeCoreTaskDetail(previous, raw, manager)?.takeIf { it.id == id } ?: return null
-            rememberTodo(merged, TaskDomain.TASK, manager ?: merged.manager)
+            rememberDetail(merged, manager ?: merged.manager)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: HubFailure) {
@@ -797,7 +821,7 @@ class HttpTasksApi internal constructor(
             val old = knownTodos[row.id] ?: previous?.snapshot?.todos?.firstOrNull { it.id == row.id }
             val owner = row.manager ?: old?.manager
             var next = row.mergeInto(old, owner)
-            if (detailReads < MAX_BOUNDED_DETAIL_ENRICHMENT && row.needsBoundedDetail(old)) {
+            if (detailReads < MAX_BOUNDED_DETAIL_ENRICHMENT && row.needsBoundedDetail(old, detailRevisions.containsKey(row.id))) {
                 detailReads++
                 readBoundedCoreDetail(row.id, owner, old)?.let {
                     next = it
@@ -910,17 +934,6 @@ class HttpTasksApi internal constructor(
             }
             val fetched = when (coreFetch) {
                 is CoreTaskFetch.UseLegacy -> fetchLegacyTodosStreaming(cached, supportsRevision)
-                is CoreTaskFetch.NotModified -> {
-                    val previous = requireNotNull(cached)
-                    val personal = fetchPersonalTodos(previous)
-                    val snapshot = coreNotModifiedSnapshot(previous, personal)
-                    previous.copy(
-                        snapshot = snapshot,
-                        revision = coreFetch.revision ?: previous.revision,
-                        etag = coreFetch.etag ?: previous.etag,
-                        core = true,
-                    )
-                }
                 is CoreTaskFetch.Pages -> {
                     val personal = fetchPersonalTodos(cached)
                     val coreRows = mergeCoreRows(coreFetch.rows, cached)
@@ -937,7 +950,7 @@ class HttpTasksApi internal constructor(
                         revision = coreFetch.revision,
                         etag = coreFetch.etag,
                         core = true,
-                        corePages = coreFetch.pageCount,
+                        singleActivePage = coreFetch.singleActivePage,
                     )
                 }
             }
@@ -1043,7 +1056,11 @@ class HttpTasksApi internal constructor(
                     val raw = envelope.task
                     if (raw != null) {
                         val row = mergeCoreTaskDetail(knownTodos[id], raw, owner)?.takeIf { it.id == id }
-                        if (row != null) return@withContext rememberTodo(row, TaskDomain.TASK, owner ?: row.manager)
+                        if (row != null) {
+                            val detail = rememberDetail(row, owner ?: row.manager)
+                            cacheDetail(detail)
+                            return@withContext detail
+                        }
                     }
                 } catch (failure: HubFailure) {
                     when {
@@ -1845,12 +1862,14 @@ class HttpTasksApi internal constructor(
         tasks: List<PlanTask>?,
         permissions: List<persona.core.contracts.generated.TaskPermissionPreview>,
         startReadyOnly: Boolean,
+        confirmUnverified: List<Int>,
     ): TaskPlan =
         plan(call(path("task-plans", id, "permission-start"), "POST", buildJsonObject {
             tasks?.let { put("tasks", JsonCodec.encodeToJsonElement(ListSerializer(PlanTask.serializer()), it)) }
             put("remember", remember)
             put("permissions", JsonCodec.encodeToJsonElement(ListSerializer(persona.core.contracts.generated.TaskPermissionPreview.serializer()), permissions))
             if (startReadyOnly) put("start_ready_only", true)
+            if (confirmUnverified.isNotEmpty()) put("confirm_unverified", JsonArray(confirmUnverified.map(::JsonPrimitive)))
         }))
 
     override suspend fun dismissPlan(id: String): TaskPlan = plan(call(path("task-plans", id, "dismiss"), "POST", JsonObject(emptyMap())))

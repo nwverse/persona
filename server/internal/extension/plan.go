@@ -46,6 +46,18 @@ func (r *Registry) beginOperation() (func(), error) {
 	return sync.OnceFunc(r.operationMu.Unlock), nil
 }
 
+// WithOperationFence runs fn while holding the registry's operation fence (the same lock that serializes
+// installs, upgrades, rollbacks, uninstalls, and record updates). Callers must not invoke Registry mutators
+// from inside fn.
+func (r *Registry) WithOperationFence(fn func() error) error {
+	unlock, err := r.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
 // PlanError identifies the failure boundary without claiming that a committed program's external effects can roll back.
 type PlanError struct {
 	Stage string
@@ -198,7 +210,7 @@ func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, 
 		r.dropStaging(plan.preview)
 		r.audit(ctx, plan.row.ID, action, actor, detail)
 		plan.oldMutation.finish()
-		plan.mutation.changed(Change{ID: plan.row.ID, Kind: kind, Old: plan.old})
+		plan.mutation.changed(Change{ID: plan.row.ID, Kind: kind, Old: plan.old, Actor: actor})
 	}
 	return main, nil
 }
@@ -441,7 +453,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		if _, err := CheckEngines(m, r.build); err != nil {
 			return nil, err
 		}
-		if err := r.checkTriageRules(m, pv.source, pv.source.Kind == "market" && IsOfficialMarket(pv.marketSpec) && pv.verifiedMarketKey == Official.SigningKey); err != nil {
+		if err := r.checkAdmission(m, pv.source, pv.source.Kind == "market" && IsOfficialMarket(pv.marketSpec) && pv.verifiedMarketKey == Official.SigningKey); err != nil {
 			return nil, err
 		}
 		if pv.source.Kind != "remote" {
@@ -677,7 +689,9 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		for point, ids := range m.Contributions() {
 			for _, cid := range ids {
 				if owner := r.reserved[point][cid]; owner != "" {
-					return nil, fmt.Errorf("%s 的 %s 已由 %s 使用", point, cid, owner)
+					if point != "mcp_tools" || !r.hostManagedTool(m.ID, cid) {
+						return nil, fmt.Errorf("%s 的 %s 已由 %s 使用", point, cid, owner)
+					}
 				}
 				if point == "ui" { // UI identity is the extension plus its local contribution ID, as in preview.
 					continue

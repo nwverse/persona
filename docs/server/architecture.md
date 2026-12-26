@@ -190,6 +190,7 @@ The parts (the hub, the managers, the node on each computer, extensions) talk on
 | `githubwire` | What the extension manager and the GitHub connector module pass (manager.json's `github` section, the token source, the CI-check snapshot the assistant reads) and the `Connector` the manager drives (`docs/architecture/core-and-modules.md` "Provider seams") |
 | `imessagewire` | What the extension manager, the node and the iMessage connector module pass (manager.json's `imessage` section, the `Caller` to a Mac's node and its errors) and the `Remote` the manager drives and the node's `connector.*` handler (`docs/architecture/core-and-modules.md` "Provider seams") |
 | `mailwire` | What the extension manager and the mail module pass (accounts, messages, sends) and the `Service` the manager reaches mail through (`docs/architecture/core-and-modules.md` "Provider seams") |
+| `orcart/journalwire` | The rows of an Orca chat's journal as Orca writes them (messages, tool calls, file changes, its notes), read by the Orca client, the node's chat bridge and the bot reads (`docs/integrations/orca.md` "Structured sessions") |
 | `modapi` | The feature-module contract: a module's manifest, its registration and the `Host` it reaches the core through (`docs/architecture/core-and-modules.md`) |
 | `outboundhookwire` | The neutral outbound hook contract: `Surface`/`Purpose`/`Channel` and other DTOs, enumerations and the `Provider` interface that prepare outbound text and observe delivery carry; the bounded fail-open `Dispatcher` that fans providers out is the application-layer package `outboundhook`, not a contract |
 | `sdk/go/wire` (the SDK's module) | The extension protocol's types generated from its schema (an error report the bus carries, say), shared with extensions written against the SDK |
@@ -2300,13 +2301,15 @@ freezes and the rolling-upgrade gates — is recorded in
   contribution's replay mode, and gets the sentences back (#8485, `docs/extensions/extensions.md` "Transcription for
   extensions"); with it, the job dial that a meeting's passes (through the recording module's host) and dictation use
   too. `extension_transcribe.go`, `meeting_transcribe_ext.go` and `meeting_transcribe_job.go` moved with the codemod
-  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). It holds no state:
+  (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). `Ready`
+  (`readiness.go`) says whether transcription can be used now, for a meeting and for dictation; the `Service` keeps it as
+  `transcriptionReady`. The component itself holds no state:
   the jobs running now stay the `Service`'s `extTr`, which its `Host` hands over, and the `Service`'s `extTr` and
   `trans` keep their names with the component's `Jobs` and `Transcribers` types, so the `Service` gains no field. The
   root makes it at each use through `s.extTranscribe()` (`extensions.go`), and `kernel/assembly` supplies its `Host`
   over `platform.Base`. The `Host` asks in its own words: the jobs, the
   contributions, and the contribution a job dials now (the meetings' choice's reference, so `Settings` stays out of
-  it). The info probe's timeout is handed to `New` from `meeting_transcription_settings.go`, and the strict params
+  it). The info probe's timeout is `InfoTimeout`, which the root hands to `New`, and the strict params
   decode is a copy of `conversations_rpc.go`'s in `shared.go`. `bus.go` reaches `Request` through the
   `transcriptionRequest` entry in `extensions.go`; `recording_host.go` and the dictation socket's Host (`sockets.go`)
   dial through the component directly. archguard's bus guard reads the

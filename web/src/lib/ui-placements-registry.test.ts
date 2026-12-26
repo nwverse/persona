@@ -14,6 +14,8 @@ import { composerActionsPlacementBinding } from "../views/chat/composer-actions-
 import { composerDraftPlacementBinding } from "../views/chat/composer-draft-placements";
 import { composerStatusBarPlacementBinding } from "../views/chat/composer-status-bar-placements";
 import { checkpointForkPlacementBinding } from "../views/chat/checkpoint-fork-placements";
+import { rewindPlacementBinding } from "../views/chat/rewind-placements";
+import { compactWindowPlacementBinding } from "../views/chat/compact-window-placements";
 import { conversationChromePlacementBinding } from "../views/chat/conversation-chrome-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
 import { messageFooterPlacementBinding, messageMorePlacementBinding } from "../views/chat/message-footer-placements";
@@ -24,7 +26,6 @@ import { inboxDetailToolbarPlacementBinding } from "../views/inbox/inbox-detail-
 import { inboxListToolbarPlacementBinding } from "../views/inbox/inbox-list-toolbar-placements";
 import { onlineMeetingsPlacementBinding } from "../views/meetings/online-meetings-placements";
 import { workspaceNewTabPlacementBinding } from "../views/workspace-new-tab-placements";
-import { healthStarterPlacementBinding } from "../views/health-starter-placements";
 import { webPreviewToolbarPlacementBinding } from "../views/link/web-preview-toolbar-placements";
 import { devicesActionsPlacementBinding } from "../views/machines/devices-actions-placements";
 import { messagesWorkspaceToolbarPlacementBinding } from "../views/messages/messages-workspace-placements";
@@ -90,7 +91,10 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/composer.actions:web/src/views/shell/chat/ComposerPinnedTool.tsx": composerActionsPlacementBinding,
   "core/composer.actions:web/src/views/chat/ContextMeter.tsx": composerActionsPlacementBinding,
   "core/conversation.background-drawer:web/src/views/chat/BackgroundActivity.tsx": backgroundActivityPlacementBinding,
+  "core/conversation.chrome:web/src/views/shell/chat/ChatView.tsx": conversationChromePlacementBinding,
   "core/conversation.checkpoint-fork:web/src/views/chat/CheckpointForkBar.tsx": checkpointForkPlacementBinding,
+  "core/conversation.rewind:web/src/views/chat/RewindHere.tsx": rewindPlacementBinding,
+  "core/conversation.compact-window:web/src/views/chat/SessionInsightsPopover.tsx": compactWindowPlacementBinding,
   "core/conversation.header:web/src/views/shell/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
   "core/devices.actions:web/src/views/ConnectionPill.tsx": devicesActionsPlacementBinding,
   "core/devices.actions:web/src/views/Machines.tsx": devicesActionsPlacementBinding,
@@ -126,13 +130,13 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/message.footer:web/src/views/shell/chat/ReplyBar.tsx": messageFooterPlacementBinding,
   "core/message.footer:web/src/views/chat/ReplyTranslationButton.tsx": messageFooterPlacementBinding,
   "core/message.footer:web/src/views/chat/MessageOutlineSlot.tsx": messageFooterPlacementBinding,
+  "core/message.footer:web/src/views/chat/MessageReactions.tsx": messageFooterPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/CommentBar.tsx": selectionToolbarPlacementBinding,
   "core/message.selection-toolbar:web/src/views/chat/PinnedMessagePanel.tsx": selectionToolbarPlacementBinding,
   "core/media.online-meetings:web/src/modules/recording/meetings/MeetingsPage.tsx": onlineMeetingsPlacementBinding,
   "core/media.online-meetings:web/src/modules/recording/meetings/OnlineMeetings.tsx": onlineMeetingsPlacementBinding,
   "core/messages.workspace-toolbar:web/src/views/messages/CollabThread.tsx": messagesWorkspaceToolbarPlacementBinding,
   "core/shell.side-workspace:web/src/views/WorkspaceRow.tsx": workspaceNewTabPlacementBinding,
-  "core/media.health-starter:web/src/modules/health/HealthWorkspace.tsx": healthStarterPlacementBinding,
   "core/settings.meeting-auto-join:web/src/views/settings/integrations/FeishuBotSection.tsx": meetingAutoJoinPlacementBinding,
   "core/settings.meeting-auto-join:web/src/views/settings/integrations/MeetingRules.tsx": meetingAutoJoinPlacementBinding,
   "core/messages.workspace-toolbar:web/src/views/messages/Messages.tsx": messagesWorkspaceToolbarPlacementBinding,

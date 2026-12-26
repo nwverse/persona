@@ -50,34 +50,32 @@ export struct PhonePairingForm {
 
   @Builder
   header() {
-    Stack() {
+    Row({ space: Tokens.spaceS }) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.xmark')).fontSize(Tokens.cappedFontVp('navTitle', this.env.fontScale, this.env.isCompactSlab)).fontColor([Colors.ink])
+      }.width(44).height(44).flexShrink(0).backgroundColor(Colors.sheetControl)
+        .border({ width: 0.5, color: Colors.pairControlRim }).accessibilityText(tr('close'))
+        .onClick(() => this.onClose()).id('pair.close')
       Text(tr('phone_pair_title'))
         .fontSize(Tokens.typeSize('navTitle', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('navTitle'))
         .maxFontScale(Tokens.typeMaxScale('navTitle'))
         .fontWeight(600)
         .fontColor(Colors.ink).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-      Row() {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.xmark')).fontSize(Tokens.cappedFontVp('navTitle', this.env.fontScale, this.env.isCompactSlab)).fontColor([Colors.ink])
-        }.width(44).height(44).backgroundColor(Colors.sheetControl)
-          .border({ width: 0.5, color: Colors.pairControlRim }).accessibilityText(tr('close'))
-          .onClick(() => this.onClose()).id('pair.close')
-        Blank()
-        Stack() {
-          Button(tr('connect'), { type: ButtonType.Capsule }).constraintSize({ minHeight: Tokens.controlBar }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
-            .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('buttonPrimary'))
-            .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
-            .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
-            .fontWeight(600)
-            .fontColor(this.ready() ? Color.White : $r('app.color.project_card_secondary'))
-            .backgroundColor(Color.Transparent).enabled(this.ready())
-            .onClick(() => this.onConnect()).id('pair.verify')
-        }.borderRadius(22).backgroundColor(this.ready() ? this.tint() : Colors.sheetControl)
-          .border({ width: 0.5, color: Colors.pairControlRim })
-      }.width('100%')
-    }.width('100%').constraintSize({ minHeight: 76 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+        .textAlign(TextAlign.Center).layoutWeight(1)
+      Stack() {
+        Button(tr('connect'), { type: ButtonType.Capsule }).constraintSize({ minHeight: Tokens.controlBar }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
+          .fontSize(Tokens.typeSize('buttonPrimary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+          .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+          .fontWeight(600)
+          .fontColor(this.ready() ? Color.White : $r('app.color.project_card_secondary'))
+          .backgroundColor(Color.Transparent).enabled(this.ready())
+          .onClick(() => this.onConnect()).id('pair.verify')
+      }.flexShrink(0).borderRadius(22).backgroundColor(this.ready() ? this.tint() : Colors.sheetControl)
+        .border({ width: 0.5, color: Colors.pairControlRim })
+    }.width('100%').alignItems(VerticalAlign.Center).constraintSize({ minHeight: 76 }).padding({ left: 16, right: 16, top: 8, bottom: 8 })
   }
 
   @Builder
@@ -315,8 +313,8 @@ export struct PhonePairingForm {
             }.margin({ top: 17.67 })
           }
           if (!this.password) { this.accessSection() }
-        }.width('100%').padding({ left: 16, right: 16, top: 29, bottom: 32 })
-      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto)
+        }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 32 })
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off).clip(true)
     }.width('100%').height('100%').backgroundColor(Colors.sheetBackground)
   }
 }

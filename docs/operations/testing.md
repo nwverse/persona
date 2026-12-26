@@ -1273,12 +1273,14 @@ python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
 
 - **Who takes one**: `scripts/app/sim.sh` for its xcodebuild (`xcode`), `scripts/app/android.sh` for every Gradle build
   (`gradle`), and `scripts/check-fast.sh` for each `go test` / `go build` / `go vet` (`go`) and vitest (`web`) step; its
-  gofmt step compiles nothing and takes none. check-fast takes the slot outside the step's timeout, so time in the queue
-  is not a hung check; a wait past the slot timeout is a TIMEOUT that says the check never ran. While a step waits,
-  check-fast prints the helper's waiting line on stderr at once, and its line when the slot comes free (`check-fast: go
-  test ./...: waiting for a go slot (3 busy, up to 45m)`); the summary counts the wait apart from the check's own time
-  (`PASS     server go test ./... (95s, plus 140s waiting for a go slot)`). With `PERSONA_HEAVY_SLOTS=0`, or without
-  `python3`, check-fast and `android.sh` run the command directly, without the helper.
+  gofmt step compiles nothing and takes none. `scripts/test/test-server.sh` takes a `go` slot of the machine it runs
+  the tests on, for the whole run; a local `PERSONA_HEAVY_SLOTS` travels with it, so `0` skips that queue. check-fast
+  takes the slot outside the step's timeout, so time in the queue is not a hung check; a wait past the slot timeout is
+  a TIMEOUT that says the check never ran. While a step waits, check-fast prints the helper's waiting line on stderr at
+  once, and its line when the slot comes free (`check-fast: go test ./...: waiting for a go slot (3 busy, up to 45m)`);
+  the summary counts the wait apart from the check's own time (`PASS     server go test ./... (95s, plus 140s waiting
+  for a go slot)`). With `PERSONA_HEAVY_SLOTS=0`, or without `python3`, check-fast and `android.sh` run the command directly,
+  without the helper.
 - **A slot** is an exclusive `fcntl.flock` on a lock file in a per-user cache directory
   (`~/Library/Caches/persona/slots` on macOS, else `$XDG_CACHE_HOME/persona/slots` or `~/.cache/persona/slots`;
   `PERSONA_HEAVY_SLOT_DIR` moves it). The helper holds the lock and runs the command as its child. The lock is not
@@ -1286,11 +1288,27 @@ python3 scripts/heavy_slot.py status    # every kind's slots and who holds them
   that dies, even by SIGKILL, frees its own.
 - **How many**: the core count divided by 7 for `xcode` and `gradle` and by 4 for `go` and `web`, at least 1 (14 cores:
   2, 2, 3, 3). `PERSONA_HEAVY_SLOTS_<KIND>=<n>` sets one kind's count (`PERSONA_HEAVY_SLOTS_GO=1`; `0` is no limit).
+  `PERSONA_HEAVY_SLOTS_TOTAL=<n>` also limits all kinds together (default `0`, no limit). A build then takes a slot of
+  its kind and one of the total, both or neither; a kind without a limit of its own still counts towards the total.
+- **This machine's defaults**: `config.json` in the slot directory holds the same settings for callers whose `PERSONA_*`
+  variables were stripped on the way. Every field is optional, and a variable that is set wins. A file that is not valid
+  stops the helper with exit 125.
+
+  ```json
+  {"total": 4, "go": 2, "web": 2, "gradle": 1, "xcode": 1, "go_partitions_max": 6}
+  ```
+
+- **Go partitions**: `PERSONA_GO_TEST_PARTITIONS_MAX=<n>` caps how many processes one large package's tests split into
+  (`scripts/test/go_partitions.py`, with `-race` too, and `internal/node`'s own split unless `NODE_TEST_PARTITIONS` is
+  set). A command in a `go` slot gets `go_partitions_max` as that variable. A package whose test names do not fit in
+  that many `-run` arguments keeps the fewest partitions that hold them. A lower cap makes
+  each process run longer, and matching a longer `-run` list costs CPU for every test, so keep each partition well
+  inside Go's ten-minute timeout.
 - **Waiting**: one line on stderr when it starts to wait and one when it gets a slot. After `PERSONA_HEAVY_SLOT_TIMEOUT`
   seconds (default 2700, 45 minutes) it gives up with one line and exit 124, without running the command.
 - **Nested calls never wait**: the command's environment names the slot it holds (`PERSONA_HEAVY_SLOT_HELD`). A call
-  of the same kind inside it runs at once; one of another kind takes a free slot or runs without one. Nothing waits
-  for a slot while it holds one, so slots cannot deadlock.
+  of the same kind inside it runs at once; one of another kind takes a free slot or runs without one, and never counts
+  towards the total again. Nothing waits for a slot while it holds one, so slots cannot deadlock.
 - **Signals and exit status**: TERM, HUP, INT, QUIT, USR1 and USR2 sent to the helper reach the command, a signal the
   caller ignores stays ignored, and the helper exits with the command's status (dying by the same signal when it did).
 - **Off**: `PERSONA_HEAVY_SLOTS=0` makes the helper exec the command, which then runs exactly as without it: the same
@@ -1553,7 +1571,7 @@ unit tests and the core-only smoke test show each half alone, this shows the swi
 real web app.
 
 ```bash
-DOCKER=<docker client> python3 scripts/ci/module-e2e.py --modules voice,health,recording \
+DOCKER=<docker client> python3 scripts/ci/module-e2e.py --modules voice,recording \
     [--checkout <dir>] [--shots ~/persona-pr-shots/<pr>] [--evidence <file>] [--strict-before-hello]
 
 # The core alone against a client: build with -tags persona_core_only and check every module is off (#16243).
@@ -1660,7 +1678,9 @@ live Persona home. A supplied controlled candidate must include the drill fixtur
 standalone Manager origin routing used by `plain-packages`. With `--scenario all`,
 the supplied candidate is used for the controlled scenarios and the normal candidate is built from the checkout.
 
-Client admission is opt-in, separate from `all`. Fetch `v0.16.0`, run `npm ci` in `web/`, and install Playwright
+Client admission is opt-in, separate from `all`. It needs a checkout whose Hub accepts every client
+(`MinClientProtocol` 0) and says so at once on any other: since #34356 main refuses clients below protocol 2, so the
+scenario has no bridge there. On such a checkout, fetch `v0.16.0`, run `npm ci` in `web/`, and install Playwright
 Chromium or point `CHROME_BIN` at its executable in a dedicated browser installation. Run:
 
 ```sh
@@ -1673,6 +1693,33 @@ The offline Web development build uses cached binaries and Web assets instead of
 the Hub's publisher, candidate export, admission and required backup still run. A Chromium tab stays open across
 the switch. The drill waits for the real 15-minute confirmation expiry and a separate Watchdog timeout. Allow
 about half an hour in addition to uncached builds. Do not pass `--to-bin` for this scenario.
+
+### Raising the client minimum from 2 to 3
+
+`client-protocol-3` is also opt-in and separate from `all`. It has the same `npm ci` and Chromium needs and takes
+about ten minutes with cached builds. It changes only `MinClientProtocol`, in a candidate built through a Go overlay.
+The checkout's own floor and release policy stay as they are.
+
+```sh
+python3 scripts/test/upgrade_cutover_drill.py --scenario client-protocol-3 --from-bin "$STABLE_PERSONAD"
+python3 scripts/test/upgrade_cutover_drill.py --scenario client-protocol-3 \
+  --from-bin "$STABLE_PERSONAD" --bridge-bin "$BRIDGE_PERSONAD"
+```
+
+| Part | What it proves |
+| --- | --- |
+| `bridge` | Stable release, then bridge, then floor 3. An outdated app pauses automatic updates. After the confirmed switch its reads, writes and socket are refused, and an open Web tab keeps its draft and offers a reload. The kept predecessor then serves the same databases again. |
+| `skip` | Stable release straight to floor 3. The stable Hub names every outdated native app and waits for confirmation. Afterwards each app reaches only its recovery routes, cannot steer the Hub's update, and works again under the same credential at protocol 3. Going back readmits protocol 2, and raising the floor again needs a new confirmation. |
+| `watchdog` | Floor 3 fails to start, and the Watchdog restores the bridge without help. |
+
+`--from-bin` is the starting release and `--bridge-bin` the bridge. Each must be a stable release built from its own
+tag, so fetch tags first. A newer stable release needs no code change. Without `--from-bin` the drill builds the tag
+in `STABLE`. Without `--bridge-bin` this checkout stands in for the bridge, which rehearses the procedure but is not
+evidence about a published bridge. The `provenance` records say which was used.
+
+The iOS, Mac, Android and HarmonyOS apps are simulated: the drill sends their platform and protocol numbers over
+real HTTP and WebSocket connections and runs none of their code. The Web tab runs this checkout's client code in
+Chromium with its protocol header lowered to 2. Neither replaces checking the released apps on real devices.
 
 Record the JSON phase timings, assertions and final `PASS` in the PR's Verification section. `FAIL` exits with a
 nonzero status. Files and processes are cleaned up at exit, including on interruption and timeout. With
@@ -1849,13 +1896,6 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   UI suite `PushInterceptsUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`; it switches push grading itself and puts it back) taps the entry, checks P1's rows with P2 folded, checks the tray opens above the action bar's row at the bar's width with Needs You and In Progress on the entry's row (`midY` within 0.5 pt) and that Needs You's tray takes its place, one at a time (#8223), opens P2, follows the linked row to its to-do, and checks there is no entry with push grading off, light and dark; `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `held-pushes-<light|dark>-<entry|tray|p2-folded|p2-open|source|ln-off>.png` (`p2-folded` when the folded P2 header is below the tray's fold).
 - Main-chat model choice screenshots (#6542, #7857): start the mock with `MOCK_MODEL_PICK=1` so `features` carries `assistant_model_pick` and the main conversation's launchers (`?purpose=assistant`) list Claude Code (Opus on the Main Chat default, with Fable, Sonnet 5.5 and Haiku 5.5 among its models), a launcher that fixes its own model, a direct API and Codex, plus unavailable entries; `PUT`/`DELETE /api/v1/assistant/conversations/<id>/model` keep or drop the conversation's own pick; `GET /mock/model_pick` lists every PUT and DELETE since the mock started, and `?reset=1` also drops every conversation's pick (the list is kept). UI suite `AssistantModelPickerUITests` (`TEST_RUNNER_PERSONA_MOCK_HUB`, `TEST_RUNNER_PERSONA_SHOTS=<dir>`) opens the main conversation, opens the composer menu's Change Model… sheet, picks Haiku and checks the button renames and the hub records the PUT, light and dark; it keeps `model-picker-<1-entry|2-menu|3-sheet|4-picked>-<light|dark>.png`. Without `MOCK_MODEL_PICK` (or `PERSONA_MOCK_HUB`) it skips rather than fails.
 - Main-chat Codex Speed (#10244): with the same `MOCK_MODEL_PICK=1`, `GET /mock/model_pick?reset=1&speed=idle|working|no-tier|ack|pending|refusal|timeout` makes the main conversation a Codex chat with its own model pick. Every case except `no-tier` advertises Standard and Fast and starts acknowledged at Standard. `ack` answers a speed POST without changing the session until `GET /mock/model_pick?speed_ack=1`; `pending` holds the POST itself for up to 15 seconds so the menu can show why its actions are disabled, and the same acknowledgment releases it. `refusal` returns 409 and `timeout` an immediate 504 with `code: "timeout"`, neither changing the acknowledged tier. `speed_requests` in the same response records each fixture `/modes` call as `{method, path, body}`, including an effort change; a reset without `speed` restores the ordinary Claude model-picker fixture and clears that log. Summary rows omit both speed fields as the hub's do, exercising detail preservation. `AssistantModelPickerUITests` covers Standard → Fast → Standard, working/effort independence, no tiers, pending and delayed acknowledgment and both failures; `TEST_RUNNER_PERSONA_SHOTS=<dir>` keeps `model-picker-speed-<idle|working>-<light|dark>.png` and, at the largest accessibility text size, `model-picker-speed-<idle|working>-largest-<light|dark>.png`.
-- Expired prompt cache line (#18249): `MOCK_PROMPT_CACHE=1` makes MacBook's PR review Agent
-  (`macbook/a1f3c2d4-0000-4000-8000-000000000006`) idle on Opus 5.5 with a 320k context whose hour's cache expired
-  twenty minutes ago, so its chat shows the line with the extra cost; `=noprice` puts it on a model the catalog has no
-  price for (tokens only), `=five` and `=unreported` change the lifetime (`scripts/mock/prompt_cache_mock.py`).
-  `=soon` keeps the cache warm until `MOCK_PROMPT_CACHE_IN` seconds (default 120) after the mock starts: the open chat
-  shows no line first and the line by itself at that time. `PersonaTests/PromptCacheNoteTests` hosts the note and checks
-  the same timing (nothing before the expiry, the line at it, a newer reply hiding it until the new expiry).
 - Dark: `xcrun simctl ui $SIM appearance dark`.
 - A background task that reports back after a newer answer (#9140): `MOCK_WAKE_AFTER_ANSWER=1` makes Persona's main conversation one where three background checks were started, another question was asked and answered in full, and each check's notification then woke the assistant (three `wake` notices with no message of the user's). The answer to the second question stays on screen and each woken turn follows under its notice, with its own work line.
 - `MOCK_TOPBAR=1|3|long`: sub-Agents of the weather-widget session for the chat header's status line (`docs/archive/apple/plan-chat-topbar.md`): `1` one running and one ended (`-openAgent tb1` reads it, with a conversation); `3` three running (`tb3` newest); `long` a sub-Agent title of about 40 characters and a very long tab name (truncation). Add `-holdChromeOpen YES` so the header does not fold before the screenshot.
@@ -1983,7 +2023,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
   streams that reply into every open chat only to its first n characters and leaves it open there (no transcript line), so a moment can be
   photographed for as long as needed; the same without `upto` writes it. With the preset as written, `upto` 175 is inside a numbered list
   item's code fence, 277 a table's header row just ended, 333 a half-written row, 443 an open `**` with half a link in it, 524 inside a
-  ```` ```mermaid ```` fence. A short Persona chat shows it best: `-tab assistant -openAssistant server/b2e4d6f8-0000-4000-8000-000000000002`.
+  Mermaid code block. Try it in a short Assistant chat with `-tab assistant -openAssistant server/b2e4d6f8-0000-4000-8000-000000000002`.
 - Terminal stream: `MOCK_TERMINAL_STREAM=1` (hello `terminal_stream`) sends a fake Claude full frame after subscription, then one frame/second advancing spinner;
   `MOCK_TERMINAL_FIXTURE=apple/PersonaTests/Fixtures/terminal-observe.jsonl` replays real herdr frames (colors, boxed Chinese, emoji, links, 200-character line).
   `-openPane terminal`, `-terminalWrap NO` disables wrapping, `-terminalPages 1` loads one page (mock `/screen/before` gives colored history).
@@ -2430,6 +2470,8 @@ Record / Revise / the row's ⋯ write into the mock (the to-do's `updated_at` mo
 To-dos view (#10465, `scripts/mock/todo_view_mock.py`): `MOCK_TODO_VIEW=1` replaces the mock's to-dos with the design prototype's (`docs/design/prototypes/todos/data/todos.js`, T01 to T14; the steps of T01, T02 and T12 as to-dos of their own; the Weather App runs' sessions on the MacBook, the Widget run's plan as a card) and serves them as a hub with the view does: the features `todo_view` and `todo_places`; every row of `GET /api/v1/todos` with its `view`, the list's `counts` and the hub's ETag (304 while nothing changed); `GET /api/v1/todos/{id}`; `GET /api/v1/todos/places`; `PUT`/`DELETE …/someday` and `PUT …/restored`. Today's answers work on these to-dos whatever `MOCK_TASKS` says: `POST …/accept` takes T01's decision (an option or the plain press: Persona books it, as the prototype draws it answered; `explain_first` keeps the round waiting; the other fixed answers end it; a stale `asked_at` is 409), `…/decision-dismiss` and `…/decision-undo-dismiss` put its review round aside and back, `…/retry` starts T03's failed start again on the MacBook, and answering the Widget's plan card sets that run working. Ticks, edits, deletes and seen stay the mock's own routes, with the hub's rules applied once a PATCH is taken (a tick on a failed start closes it now; a reopen leaves Someday and the start error), and the views follow every write (a tick goes to Just finished, a seen one to Done, Someday and back, a parent led by its steps). The mock's start plays the prototype's now (Wednesday 10:14), so a row's age matches its V1 frame when the screenshot is taken right after the start; launch with `-AppleLanguages "(en)"` to compare. `MOCK_TODO_VIEW=old` is a hub from before the view: no `view`, `counts`, `someday_until` or `restored_at`, 405 for the item and places routes, 404 for Someday and restore. `MOCK_TODO_VIEW=late` names the view in the hello only after a reconnect: once an app connects, the mock closes its socket three times, `MOCK_TODO_VIEW_LATE_SECONDS` (default 5) apart, and the hellos lack, have, lack and have `todo_view` and `todo_places`, while the routes answer as under 1; `/mock/reset` starts the sequence again. `MOCK_TODO_MANAGERS=2` makes the Weather App's to-dos the second manager's (every row stamped, the counts added up, the places merged as the hub merges them). `GET /mock/churn?todos=1&n=20&ms=3000` moves the newsletter's working line and pushes `todos` each round, for measuring a push's cost on the list; `GET /mock/todo-view` says the mode, the late phase and the managers. Under `MOCK_TODO_VIEW`, send receipts (`docs/protocol/protocol.md` "Message feedback (#5258)"): the hello carries `message_send_state: 1`, and `todo_send_state: 1` except under `old`; a session's message with a `client_msg_id` says `message_send_state` `processing` to the session's subscribers before it is relayed, then `delivered`, `kept`, `failed` or `unknown` as the hub reads its answer, once per id that was taken; a message on a to-do's conversation route (served with `MOCK_TASKS=1`) under `X-Persona-Op-Id` says `todo_send_state` the same way to the full devices that declared it. As on the hub, only the request that claimed the id says anything: the same op id waits up to 10 s for the first answer and gets it back (then `202 {"state":"pending"}`), the same `client_msg_id` in flight waits for the first answer, and what the hub refuses before claiming the id (an op id that is not a UUID, a read-only device's message to a to-do) says nothing. `MOCK_SEND_DELAY_MS` holds the to-do's message as long as a session's, so Processing shows. The hello also lists `todo_asks` (unless `MOCK_TODO_VIEW_ASKS=0`, a hub whose managers answer only through today's routes, which answers the route 404) and `POST /api/v1/todos/{id}/asks/{ask}/answer` answers the asks the views list as the hub does: T01's decision (an option, a fixed answer, `later`, `decline` with a receipt and its `undo`; 400 for no answer at all, as the hub's `errAnswerNeeded`) and T03's retry; 409 `ask_stale` with the row once an ask no longer waits, `answer_in_session` for a run's ask, 404 `ask_not_found` or `todo_not_found`; under `X-Persona-Op-Id` it says `todo_send_state` and answers a repeat with the first reply, as the conversation route does. Each ask in a view says its `risk` and `lockscreen` (T01's decision and T03's retry safe, the Widget's plan open, with its card's id as `interaction`). Where it is not a hub: the churn pushes on a line-only change, which a hub never does (a worst case; the hub pushes when a row is filed elsewhere, #10528), nothing is pushed when a row's `next_change_at` passes, and ranks keep the prototype's order, not the hub's (`server/internal/assistant/todo/projection/list.go`), so never hold an app's order against this mock as the hub's. `MOCK_TODO_VIEW` answers as one manager whatever the roster lists, and the mock's default roster lists several, so an app counts the to-dos from its rows; `MOCK_MANAGERS=1` gives the one-manager path, which reads the hub's counts as sent and counts each project's part of N from the rows. Its knowledge base has the projects Kyoto trip, Weather App, Home and Garden; Garden has no to-dos, an empty project's place. `python3 -B scripts/mock/test_todo_view_mock.py` holds every answer to `schema/wire/todo-view.schema.json`, the counts to the rows and to the prototype's own numbers (read with Node), and checks the writes, the three modes, two managers, the send receipts and the asks route.
 
 Move To… and a direction's page (#11516, `scripts/mock/direction_sessions_mock.py`, a mock domain): with `MOCK_LEADERS=1`, `MOCK_DIRECTION_SESSIONS=1` lists `direction_sessions`, answers `PUT /api/v1/assistant/sessions/{mid}/{sid}/direction` (with its refusals in the request's language and Undo's `null`) and `GET /api/v1/assistant/directions/{id}`, and adds the live filed sessions to the tree. The first leader starts with a session of every standing (two chats, an Agent the owner filed, one its leader opened, one stopped, and `computer_offline`, `list_unknown`, `not_listed`, `computer_removed`), nine in all. It answers as the hub does: placed sessions by computer, then session id; refusals with the hub's own sentences in the request's language (read from `server/internal/i18n/locales`); a null write decided before any check; Undo putting back the replaced entry with its title and filing time; On Its Own without the row for a session already filed, every other write but an Undo needing its row; the background supervisor refused (with `MOCK_BACKGROUND_SUPERVISOR=1`); a listed session filed with its row's title; an ended direction refused with 409 `direction_ended` (an Undo into it excepted); `directions` pushed when a write changed the book, as the hub publishes. With it on, the mock gives the second manager (工作) one conversation of its own in `GET /api/v1/assistant`, which the app does not show on 工作's page, before #11516 and after it, so that page's one conversation row is its Main Chat. `DirectionScreensUITests`' "manager" off case (`PERSONA_OFF_CASE=manager`) compares that page's sidebar, its Main Chat row (whose long press opens the chat; it has no menu), the title menu and an Agent's ⋯ menu. It runs on a second mock started with `MOCK_LEADERS=1 MOCK_DIRECTION_SESSIONS=1 MOCK_SESSIONS_LIST=1`, named by `PERSONA_OFF_MANAGER_HUB`, and fails saying so without it. The paged list brings nothing to that page; the second mock keeps the case on the setup its main-vs-branch pairs were taken with (#12603), so a later run compares like with like. `PERSONA_SHOT_NAV` pins the layout of its runs (`sidebar`, `separate`; `auto` leaves the app's default, Merged on an iPad). An unpin made in the app (`POST …/directions/{id}/end`) ends the direction for the mock's writes and reads as `ended=<id>` does; `…/make` takes it back. `MOCK_DIRECTION_SESSIONS=missing` lists the feature but answers the routes 404 without their codes; unset, the hub has neither route. `GET /mock/direction_sessions?routes=missing|on&feature=off|on&refuse=<code>&read=fail|gone|ok&delay=<s>&put_delay=<s>&sessions_unavailable=1&ended=<id>` changes how it answers until `/mock/reset` (`ended` unpins: out of the leaders and the tree, `directions` pushed, the single read with `ended_at`, writes into it 409 `direction_ended` but an Undo); a lost answer is `POST /mock/fault {"fault":"lost_receipt"}`. `DirectionRowsUITests` turns the feature on and off this way (`PERSONA_LEADERS_HUB`); `python3 -m unittest scripts/mock/test_direction_tree_mock.py` checks the mock.
+
+A direction's OKR board (#42208): `MOCK_LEADERS=1 MOCK_DIRECTION_SESSIONS=1 MOCK_CORE_TASKS=1 MOCK_MANAGERS=1 MOCK_DIRECTION_OKR=1 PORT=<dedicated port> python3 scripts/mock/mock_hub.py`, `TEST_RUNNER_PERSONA_LEADERS_HUB=http://127.0.0.1:<port>`. `DirectionRowsUITests/testTheOKRBoardLoadsOnThePageAndOnTheTaskBoard` opens the direction's page, then the task board with that direction picked, and checks on each that the app read the board (`GET /mock/direction_okr` counts the reads) and that a metric is on screen under its own identifier. A view that never asks for its data looks like a direction without OKRs, so the count is part of the check. The answers are `scripts/mock/direction_okr_mock.py`'s.
 
 Port forwarding (`PortForwardTests`, `docs/operations/ports.md`): `:<port>` badges in chat header/replies include page titles; stopped gray. Open loads mock's page through
 `…/ports/{port}/connect` (`GET /mock/ports` records connections); gray says No longer listening:
@@ -2986,6 +3028,35 @@ profile and loopback port, and drives Persona's own Orca host and client against
   as agy (`exec -a agy cat`, holding the same lock) gets one in a second terminal: it shows on the screen, and the
   send is confirmed once the conversation records it. Skipped without `agy` (`PERSONA_ORCA_ISO_AGY`, else `PATH`) or
   `flock`.
+- **A chat's waiting messages** (#41192, `TestOrcaIsolatedChatQueue` in
+  `server/internal/node/agentexec/termhost/orcahost/bridge_queue_iso_test.go`): a chat whose agent is a stand-in the test
+  binary plays (`orcaisotest.ChatAgent`: no model, no account, no network), once as an agent that takes a message into its
+  running turn and once as one that does not. Through the Orca bridge, messages sent while it works wait and are listed;
+  one is taken back with its picture, two change places, the next is sent now, one is sent for the running turn, and a
+  queue held by a stop goes on. Each message reaches the agent once, also one sent again, and shows once. Run it with the
+  command below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Inline visuals** (#41194, `TestOrcaIsolatedVisual` in
+  `server/internal/node/agentexec/termhost/orcahost/visual_iso_test.go`): a chat made without an agent, a page and
+  pictures written into its folder. Orca gives the page and the pictures of that folder, for the chat closed too, and
+  refuses a picture elsewhere, a link to one, a page that is gone and a chat it does not have. Run it with the command
+  below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Real bots** (#41200, `TestOrcaIsolatedBots` in
+  `server/internal/node/agentexec/termhost/orcahost/bots_iso_test.go`): seeds two bots with non-Latin names (folders
+  `bot` and `bot-2`, both Home Chats titled `"Home"`, one paused) into the throwaway profile before Orca's first start
+  (`orcaisotest.WithBots`), with a stand-in playing each bot's agent (`orcaisotest.ChatAgent`: no model, no account, no
+  network). Through the Orca bridge it proves: Home Chats and folder workspaces take each bot's name, the roster
+  reports states and needs, a turn's tool call and output appear in the journal, a chunked `NO_REPLY` written while the
+  chat is watched (`session.watch`) leaves neither `"NO"` nor `"NO_REPLY"` in the open chat, row or roster once the
+  turn ends, and a bot question raises one card whose answer leaves the bot's row at once (while Orca still lists the
+  item as `needs-you`), reaches the bot's chat once, and lets the next question raise its own card. Run it with the
+  command below and `./internal/node/agentexec/termhost/orcahost/` for the package.
+- **Rewinding with files** (#41573, `TestOrcaIsolatedRewindFiles` in
+  `server/internal/node/agentexec/termhost/orcahost/bridge_rewind_iso_test.go`): a chat running `orcaisotest.ChatAgent`
+  edits files across turns in the throwaway Git repository. Through the bridge, `session.rewind` with
+  `code_and_conversation` restores both the conversation and the files (removing a file added in a later turn); while a
+  second chat works in the same folder, a file rewind is refused as `rewind_busy` while a `conversation`-only rewind
+  succeeds and leaves the files untouched. Run it with the command below and
+  `./internal/node/agentexec/termhost/orcahost/` for the package.
 - **Refusal**: metadata of another profile, a socket outside the temporary root, no local socket, or a process with
   another HOME is refused before anything is written (needs no server).
 - **Claude's box probe** (#17042, `server/internal/node/hostorca_iso_claude_test.go`), only with
@@ -3000,10 +3071,11 @@ profile and loopback port, and drives Persona's own Orca host and client against
   suggestion.
 
 Run them, Linux only, with an Orca server install (the directory holding `orcad/orcad-server.js` and
-`runtimes/node-*/bin/node`; Orca 1.4.277 and 1.4.284 checked), from `server/`:
+`runtimes/node-*/bin/node`; Orca 1.4.277, 1.4.284 and 1.4.322 checked, the `orcahost` bridge tests on 1.4.322), from
+`server/`:
 
 ```sh
-PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ -v -timeout 10m
+PERSONA_ORCA_ISO_SERVER=<Orca server install> go test -tags orcaiso -run OrcaIsolated ./internal/node/ ./internal/node/agentexec/termhost/orcahost/... -v -timeout 10m
 ```
 
 Without the variable the tests skip. Safety:

@@ -267,7 +267,7 @@ What the user jots down in passing (the share sheet, the watch, Siri, the web; #
 - **Sorting** (a work loop in the manager, two at a time, woken by each new capture and every minute): one call of the model use `capture.sort` (under Sorting, `inbox.triage`, until it is given its own) sorts the capture into one of those tracks and tags its information categories. Its prompt is `server/internal/prompts/assistant/capture_sort.md`, English; the user message is JSON data: the note (its first 2,000 characters), its source, the tracks (slug, title, description) and the user's choice. The answer is a track or none, a confidence, an action (`keep`, `discuss`, `research`), a title and the categories. A capture the user put in a track is only tagged. Its categories are the model's and the track's default categories, kept as `assistant_info_categories` rows of kind `capture`; with none, a row that says it was tagged with none. With no model set up, captures stay `new`, listed; a call that fails is tried again, up to five times, then the capture is `failed`, still listed.
 - **Filing**: only filing happens without the user, and only when the user chose the track or the confidence is at least 0.8. The node of the assistant's machine writes `inbox/<date>-<id>.md` in the track's directory (a short front matter with the id, time, source, kind and categories, the title, then what was captured), through `assistant.track_inbox_write` (capability `track_inbox_v1`, `server/internal/node/track_inbox.go`): the directory must be that track's own and a real folder, `inbox/` a real folder in it, the name a plain file name, and the file is written new and renamed into place, never through a link. While that computer is offline or its node cannot, the capture waits, `sorted`, and is filed once it can, without asking the model again. The others stay `sorted` for the user ("discuss" and "research" only ever run when the user picks them).
 - **What the owner is told**: a filed capture is pushed quietly (P2): its title and track, or, when it carries a sensitive category or was not tagged, only "1 capture" (`assistant-captures.count`), no title, track or content. The morning and evening briefings (routines with facts) get a quick-capture section on the card and in the model's facts: how many wait to be sorted, those filed since the window began by title and track (five at most), and the sensitive ones only counted ("1 capture").
-- **The list**: `GET /api/v1/assistant/captures[?status=]` (the newest 200) is the user's own view, scene 1: every capture with its text, sort, where it was filed and its categories. Both routes are for full-access clients only (403 otherwise).
+- **The list**: `GET /api/v1/assistant/captures[?status=]` (the newest 200) is the user's own view, scene 1: every capture with its text, sort, where it was filed and its categories. Older ones are read a page at a time (`?limit=`, then `?before=` with the answer's `next`), and `GET /api/v1/assistant/captures/export` writes all of them as NDJSON; a client that sends neither parameter gets the answer it always got. The list and the export work with the write module off. All these routes are for full-access clients only (403 otherwise).
 
 ## API
 
@@ -331,7 +331,7 @@ The `conversation*` tools in a chat only see chats in the same space (`server/in
 - Calls not made from a chat (no caller session id) count as the assistant's own space.
 
 - `kb_update` from a health chat fails outright: health information does not go into the knowledge base (`assistant/tools.go` `runTool`). Knowledge base reads (`kb_search` etc.) work as usual.
-- `health_intake` logs, lists and deletes only in a known Health conversation. `runTool` checks `agentCallerSpace` using the caller's machine and session, including Health subdirectories; main-space and unknown callers are refused before storage access. Health chats on another computer work too. `health_intake` and `health_strength` are listed only in Health conversations by both node `mcp.tools` and targeted hub `ToolsFor`, while the Health module is available. Discovery grants no access by itself. The first list before a session snapshot requires the node's attested `caller_cwd` (#14855); without directory evidence (older nodes, Windows or runtime-hosted sessions), the next discovery heartbeat, within 30 seconds after the snapshot arrives, adds the tools. The cursor includes the effective space, so an earlier list without Health tools cannot stay cached.
+- `health_intake` logs, lists and deletes only in a known Health conversation. `runTool` checks `agentCallerSpace` using the caller's machine and session, including Health subdirectories; main-space and unknown callers are refused before storage access. Health chats on another computer work too. `health_intake` and `health_strength` are listed only in Health conversations by both node `mcp.tools` and targeted hub `ToolsFor`, while the Health module is available. Discovery grants no access by itself. The first list before a session snapshot requires the node's attested `caller_cwd` (#14855). This includes runtime assistant workers whose process and session binding the node verifies. Without directory evidence (older nodes, Windows or unverified workers), the next discovery heartbeat adds the tools within 30 seconds after the snapshot arrives. The cursor includes the effective space, so an earlier list without Health tools cannot stay cached.
 - Scheduled follow-ups and scheduled tasks created in a health chat (`schedule_followup`, `schedule_routine`) record their space (`Task.space`); when one fires and needs a new chat, it opens in the Health space.
   The space owns the task's working directory: a nonempty task `cwd` is rejected when saving and before dispatch,
   including an older stored override. Clear it to restore the canonical Health directory. Launcher, model, effort
@@ -468,9 +468,8 @@ With the trial on, the overview offers an optional **Offline exercise library**.
 [Free Exercise DB archive](https://github.com/yuhonas/free-exercise-db/tree/583f22e9361376e76762d4bb95129254717a6cb5)
 (99,776,481 bytes). The default Manager checks the archive hash and installs the exercise index and JPEGs under
 `health-assets/catalog/` in its own data directory. The original [Unlicense text](https://github.com/yuhonas/free-exercise-db/blob/583f22e9361376e76762d4bb95129254717a6cb5/LICENSE.md)
-is saved as `UNLICENSE` alongside each version. The trusted release and reviewed exercise matches are listed in
-`server/internal/modules/health/offline_catalog_archive.go`. To update the release, verify the archive hash, entry count,
-unpacked size, license and reviewed matches together. Deep links, page reads and training messages never start a download.
+is saved as `UNLICENSE` alongside each version. The legacy in-process offline catalog implementation has been retired;
+live Health runs through the standalone `extensions/health/` package. Deep links, page reads and training messages never start a download.
 
 A matched exercise can show two static demonstration frames and the source's English instructions below personal
 settings. View version 15 supports a local frame switch and collapsible steps. Older clients have a server action
@@ -498,8 +497,9 @@ existing report prompt. Three scenarios in English, Simplified Chinese and Japan
 ## Water and protein
 
 Persona keeps water and protein entries in the default assistant manager's database (#13175).
-The server half is the Health module (`server/internal/modules/health`, docs/architecture/core-and-modules.md
-"Health"); a hub built or switched without it serves none of the routes below and announces no `health_intake`.
+The legacy built-in Health server module has been retired in favor of the standalone `extensions/health/` package
+(docs/architecture/core-and-modules.md "Health"), while Core retains permanent read-only history routes and X5-A claim migration;
+without a claimed Health extension, a hub serves none of the writable routes below and announces no `health_intake`.
 These are Persona's own records, counted independently of other apps' dietary samples below.
 An entry has a UUID, kind, amount (ml or g), measurement time and optional food note. Recording
 the same UUID again returns the original. Delete marks an entry as undone; it never revives on
@@ -928,3 +928,35 @@ the phone and the hub is never a rejection. The assistant stores a
 workout UUID receipt in PostgreSQL so retries, restarts, and deletion of an old task
 do not recreate it. Turning the switch off clears the local pending uploads; already
 accepted reports may still complete. Re-enabling starts a new consent window.
+
+## Offline daily summary cache
+
+Settings → Health → Offline health summary cache is off by default and available only on iPhone
+(iPadOS, macOS, and visionOS never upload). When opted in for a paired hub (`HubScope`), Persona
+uploads the iPhone's 90-day daily summary snapshot (the 12 `phone_health_summary` metrics, at most
+256 KiB per upload) to the Manager's Health module PostgreSQL table (`health_offline_snapshots`,
+keyed by `(credential_id, kind)`) with a hard 48-hour TTL and SHA-256 deduplication.
+
+- **Authority and routes**: The four routes (`GET/PUT /api/v1/assistant/health/offline-cache/settings`,
+  `PUT /api/v1/assistant/health/offline-cache/summary`, `DELETE /api/v1/assistant/health/offline-cache`)
+  are registered via `assistantwire/health_offline_cache.go`, require the `full` role (writes also
+  require a non-empty Hub-verified paired device credential and reject master tokens and non-iPhone
+  platform hints), and sit inside the `health_authority` v3 write fence (`LEGACY` read/write,
+  `FROZEN` write rejection with 503 and fail-closed fallback reads, `CLAIMED` compat forwarding).
+- **Atomic disable and revocation**: Switching the setting from `true` to `false` purges all cached
+  snapshots in the same advisory-locked PostgreSQL transaction. Turning off Apple Health on the iPhone
+  sends `DELETE /api/v1/assistant/health/offline-cache?credential_id=self`. Revoking a device credential
+  deletes its snapshots immediately on `EventCredentialRevoked` and is double-checked on every read
+  against the Hub's live active iOS full-role allowlist (`ActiveIOSFallbackCreds`), with lazy cleanup
+  of any leftover rows.
+- **Fail-closed SpaceHealth isolation**: Live phone calls remain first (`phone.call.v2` carries offline
+  classification and the allowlist inside a private Hub-to-Manager envelope that never modifies
+  `proto.ToolResult`). Fallback reads succeed only when all eight fail-closed caller gates pass
+  (assistant conversation, non-guest with no `guestOf` error, no visitor link, no meeting room,
+  no Inbox or WebBundleReview session, no dashboard page routine, no aside side chat, and explicit
+  `SpaceHealth` with known caller space). Older nodes missing first-turn directory evidence and
+  cross-machine offline logical placeholders safely degrade to the original offline error. When a
+  primary phone is configured (`phone.primary`) and goes offline or times out, fallback only matches
+  that primary credential and never crosses to a secondary iPhone. Hits are projected with
+  `"source": "hub_cache"`, `"as_of"`, `"partial": true` on the final day, and a sanitized
+  `"cached_device"`, annotated by `compat.AnnotateHealthSnapshot`.

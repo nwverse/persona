@@ -83,7 +83,9 @@ class RuntimePathSpec(NamedTuple):
     scope: str = "runtime"
 
 
-BACKUP_POLICY_VERSION = 11
+BACKUP_POLICY_VERSION = 12
+SNAPSHOT_FILE_SPEC = RuntimePathSpec("stage1-snapshot.json.gz", "excluded", False, False, "snapshot_file",
+                                     "The compressed snapshot is omitted while rollback files are kept.")
 PREVIOUS_WEB = "web.prev/"
 # The Hub generates Manager IDs with six hex digits after m-.
 MANAGER_ID_SUFFIX = "-m-" + "[0-9a-f]" * 6 + "/"
@@ -1123,7 +1125,7 @@ def prepare_backup(request, progress=None):
                 raise ValueError("staged native program checksum mismatch")
             progress.update(item_done=i)
         progress.emit(force=True)
-        result = {"artifacts": str(artifacts)}
+        result = {"artifacts": str(artifacts), "backup_policy_version": m.get("backup_policy_version", 0)}
         if "hub_preflight" in m:
             result["hub_preflight"] = m["hub_preflight"]
         return result
@@ -1427,6 +1429,8 @@ def history_entries(scope, excluded, declared):
                     matches_any(path.parts[-depth:], rules)):
                 return
         info = path.lstat()
+        if path.name == SNAPSHOT_FILE_SPEC.path and not stat.S_ISDIR(info.st_mode):
+            return
         if path in ancestors and not stat.S_ISDIR(info.st_mode):
             raise BackupValidationError("archive_link", f"{name!r}: selected runtime path has a non-directory parent")
         if path in declared and not declared[path] and stat.S_ISDIR(info.st_mode):
@@ -1535,6 +1539,8 @@ def descendant_rule(parts, scope, included):
 def live_browse_policy(scope, store, path, kind):
     if path.is_relative_to(store):
         return STORE_SPEC, False
+    if kind != "dir" and path.name == SNAPSHOT_FILE_SPEC.path:
+        return SNAPSHOT_FILE_SPEC, False
     runtime_parts = path.relative_to(scope.runtime).parts if path.is_relative_to(scope.runtime) else None
     # A broad extra root containing the runtime still uses the registry inside
     # the runtime. An explicitly selected subtree of the runtime can add scope.
@@ -2039,6 +2045,10 @@ def snapshot(request, progress=None):
                 else:
                     print("development backup: pausing writers", flush=True)
                     run(backup["quiesce"], timeout=60)
+                    if "quiesced_fd" in request:
+                        os.write(request["quiesced_fd"], b"Q")
+                        if os.read(request["quiesced_ack_fd"], 1) != b"Q":
+                            raise ValueError("hub did not acknowledge external writer quiesce")
                     # A writer could have changed a configured root since preflight.
                     # Decide exclusions against the configuration we actually archive.
                     paused_scope, paused_databases = inventory(request)

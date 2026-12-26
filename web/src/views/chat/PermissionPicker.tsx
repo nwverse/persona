@@ -5,7 +5,7 @@
 // Full access shown disabled with its reason where the agent can't take it) without Plan mode, which is the + panel's
 // check row (`usePlanMode`); each mode's description is its row's tooltip. A Persona conversation keeps all its modes
 // (#2416) in the same words. A session that lists its own modes (#8261, Paseo's Grok, OpenCode, Codex) has those two
-// rows alone, "Launcher default" and Full access, a switch both ways.
+// rows alone, "Computer's setting" and Full access, a switch both ways.
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ComposerLayout } from "../shell/chat/composer-layout/host";
 import { activityOf } from "../../lib/format";
@@ -20,7 +20,8 @@ import type { MenuItem } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
 import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
 
-export const PERMISSION_CHIP_BASE = "touch-hit flex h-[30px] min-w-0 max-w-full shrink items-center gap-1 rounded-full border border-transparent px-2 text-[13px] leading-none whitespace-nowrap transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full! @max-md/composer:shrink-0 @max-md/composer:px-1.5";
+export const PERMISSION_CHIP_BASE = "touch-hit flex h-composer-tool min-w-0 max-w-full shrink items-center gap-1 rounded-full border border-transparent px-2 text-[13px] leading-none whitespace-nowrap transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full!";
+import { ICON_CHIP, ICON_CHIP_600 } from "./ChatControlAtoms";
 import { applyModes, preloadModeWrites, useModeSet } from "./SessionDialogs";
 import { whenIdle } from "../../ui/stream/idle";
 import { countUse } from "../../lib/ui-placement-activation";
@@ -161,13 +162,11 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
         }}
         className={cx(
           PERMISSION_CHIP_BASE,
-          compact && "shrink-0 px-2",
+          compact ? ICON_CHIP : ICON_CHIP_600,
           look.tone === "danger"
             ? cx("text-red", compact && "bg-danger-wash")
             : bypass
-              ? compact
-                ? "border-orange/40 bg-orange-tint text-orange"
-                : "border-line/60 bg-field text-ink-2 hover:text-ink @max-[600px]/composer:bg-orange-tint @max-[600px]/composer:text-orange"
+              ? "border-line/60 bg-field text-ink-2 hover:text-ink"
               : look.tone === "accent"
                 ? "text-mode-acts"
                 : "text-ink",

@@ -18,11 +18,19 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import catalog
 import index
 import oci
-from test_support import CatalogFixture, isolated_environ
+from test_support import CatalogFixture, archive, isolated_environ
 
 spec = importlib.util.spec_from_file_location("publisher_regressions", pathlib.Path(__file__).with_name("publish-oci.py"))
 publisher = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(publisher)
+
+oci_spec = importlib.util.spec_from_file_location("test_oci_regressions", pathlib.Path(__file__).with_name("test-oci.py"))
+fake_oci = importlib.util.module_from_spec(oci_spec)
+oci_spec.loader.exec_module(fake_oci)
+
+sign_spec = importlib.util.spec_from_file_location("sign_index_regressions", pathlib.Path(__file__).with_name("sign-index.py"))
+sign_index = importlib.util.module_from_spec(sign_spec)
+sign_spec.loader.exec_module(sign_index)
 
 
 def package(m, files=(), extra=()):
@@ -364,6 +372,78 @@ class GitContinuityRegressions(CatalogFixture, unittest.TestCase):
         self.pr_base = self.commit("Advance documentation only")
         self.assertTrue(self.check())
 
+    def auto_patch_candidate(self, changed_files):
+        # The published catalog is 1.2.3 and anchors change detection at the initial commit.
+        prior_body = copy.deepcopy(self.body)
+        prior_body["generation"] = {
+            "repository": catalog.SOURCE_REPOSITORY, "repository_id": catalog.SOURCE_REPOSITORY_ID,
+            "base_catalog_hash": catalog.payload_hash(catalog.encode(prior_body)),
+            "source_commit": self.original,
+            "source_inventory_hash": catalog.inventory_hash(index.tree_inventory(self.original)),
+            "mode": "versions"}
+        prior_path = self.directory / "published-1.2.3.json"
+        prior_payload, _ = self.write_signed(prior_body)
+        prior_path.write_bytes(self.catalog_path.read_bytes())
+        for relative, content in changed_files:
+            path = self.repo / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+        new_sha = self.commit("Change extension source without bumping version")
+        # The tracked manifest still says 1.2.3; the signed catalog carries the deterministic patch 1.2.4.
+        candidate = copy.deepcopy(self.body)
+        candidate["extensions"][0]["manifest"]["version"] = "1.2.4"
+        candidate["generation"] = {
+            "repository": catalog.SOURCE_REPOSITORY, "repository_id": catalog.SOURCE_REPOSITORY_ID,
+            "base_catalog_hash": catalog.payload_hash(prior_payload),
+            "source_commit": new_sha,
+            "source_inventory_hash": catalog.inventory_hash(index.tree_inventory(new_sha)),
+            "mode": "versions"}
+        self.write_signed(candidate)
+        return prior_path, new_sha
+
+    def test_code_only_change_requires_and_accepts_auto_patch(self):
+        prior_path, new_sha = self.auto_patch_candidate([
+            ("extensions/demo/src/change.py", "value = 1\n"),
+        ])
+        self.assertTrue(index.check(self.catalog_path, base_catalog=prior_path, base_ref=new_sha,
+                                   repository_id=catalog.SOURCE_REPOSITORY_ID))
+
+    def test_production_spec_package_is_publishable_but_spec_test_modules_are_not(self):
+        # Bare `spec` directories hold production Go packages (e.g. whatsapp/internal/wa/spec); only
+        # the *.spec.ts/js/... file suffixes are test-only.
+        production = self.repo / "extensions/whatsapp/internal/wa/spec"
+        production.mkdir(parents=True)
+        (production / "spec.go").write_text("package spec\n")
+        (self.repo / "extensions/telegram/internal/tg/spec").mkdir(parents=True)
+        (self.repo / "extensions/telegram/internal/tg/spec/client.go").write_text("package spec\n")
+        tests = self.repo / "extensions/demo"
+        (tests / "foo.spec.ts").write_text("describe('x', () => {})\n")
+        (tests / "foo.test.js").write_text("test('x', () => {})\n")
+        (tests / "tests").mkdir(exist_ok=True)
+        (tests / "tests" / "spec_helpers.py").write_text("def test_ok():\n    pass\n")
+        new_sha = self.commit("Add production spec packages alongside spec test modules")
+        changed = index.publishable_changed_ids(self.original, new_sha)
+        self.assertEqual(changed, {"whatsapp", "telegram"})
+
+    def test_test_only_change_does_not_require_a_new_release(self):
+        prior_path, new_sha = self.auto_patch_candidate([
+            ("extensions/demo/tests/test_change.py", "def test_ok():\n    assert True\n"),
+        ])
+        # The candidate still carries 1.2.4 in this helper; a test-only change must resolve to no release,
+        # so the mismatching patch is rejected. The unchanged 1.2.3 catalog is accepted instead.
+        self.assertFalse(index.check(self.catalog_path, base_catalog=prior_path, base_ref=new_sha,
+                                    repository_id=catalog.SOURCE_REPOSITORY_ID))
+        unchanged = copy.deepcopy(self.body)
+        unchanged["generation"] = {
+            "repository": catalog.SOURCE_REPOSITORY, "repository_id": catalog.SOURCE_REPOSITORY_ID,
+            "base_catalog_hash": catalog.payload_hash(catalog.verified(prior_path)[0]),
+            "source_commit": new_sha,
+            "source_inventory_hash": catalog.inventory_hash(index.tree_inventory(new_sha)),
+            "mode": "versions"}
+        self.write_signed(unchanged)
+        self.assertTrue(index.check(self.catalog_path, base_catalog=prior_path, base_ref=new_sha,
+                                    repository_id=catalog.SOURCE_REPOSITORY_ID))
+
     def test_signed_source_inventory_cannot_be_replayed_after_source_removal(self):
         self.advance_source()
         self.candidate()
@@ -422,6 +502,432 @@ class GitContinuityRegressions(CatalogFixture, unittest.TestCase):
         self.entry["manifest"]["version"] = "9.0.0"
         self.write_signed(self.body)
         self.assertFalse(self.check())
+
+
+class DeferredFailureContinuityRegressions(CatalogFixture, unittest.TestCase):
+    """Plan -> validate-run -> payload -> sign -> check_source across a failing plugin's retries."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.directory / "repo"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.start_patch(mock.patch.object(index, "ROOT", str(self.repo)))
+        self.start_patch(mock.patch.object(publisher.manifests, "ROOT", str(self.repo)))
+        # package.sh is a stub; its dist output lives under the patched catalog root.
+        self.dist = self.directory / "dist"
+        self.dist.mkdir()
+        self.start_patch(mock.patch.object(publisher.catalog, "ROOT", self.directory))
+        self.server = fake_oci.FakeRegistry()
+        self.source = {
+            "demo": {"manifest_version": 1, "id": "demo", "version": "1.0.0", "name": "Demo"},
+            "other": {"manifest_version": 1, "id": "other", "version": "2.0.0", "name": "Other"},
+        }
+        for extension_id, manifest in self.source.items():
+            path = self.repo / "extensions" / extension_id / "persona-extension.json"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(catalog.encode(manifest))
+        self.initial_sha = self.commit("Initial two-extension source")
+        self.old_descriptors = {}
+        for extension_id, manifest in self.source.items():
+            self.old_descriptors[extension_id] = self.register(manifest)
+        self.body["extensions"] = [
+            {"manifest": dict(manifest), "tags": [], "packages": [self.old_descriptors[extension_id]]}
+            for extension_id, manifest in self.source.items()
+        ]
+        self.body["generation"] = {
+            "repository": catalog.SOURCE_REPOSITORY,
+            "repository_id": catalog.SOURCE_REPOSITORY_ID,
+            "base_catalog_hash": "sha256:" + "0" * 64,
+            "source_commit": self.initial_sha,
+            "source_inventory_hash": catalog.inventory_hash(index.tree_inventory(self.initial_sha)),
+            "mode": "versions",
+        }
+        self.initial_payload, _ = self.write_signed(self.body)
+        self.initial_catalog = self.directory / "catalog-0.json"
+        self.initial_catalog.write_bytes(self.catalog_path.read_bytes())
+        self.catalog_path = self.initial_catalog
+        self.next_version = {"demo": "1.0.1", "other": "2.0.1"}
+
+    def start_patch(self, patch):
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], check=True,
+                              capture_output=True, timeout=30).stdout
+
+    def commit(self, message):
+        self.git("add", ".")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=me@example.com",
+                 "commit", "-qm", message)
+        return self.git("rev-parse", "HEAD").decode().strip()
+
+    def register(self, manifest):
+        data = archive(manifest)
+        encoded = oci.manifest_bytes(oci.manifest(
+            manifest["id"], manifest["version"], oci.digest(data), len(data)))
+        ref = oci.digest(encoded)
+        self.server.blobs.update({oci.digest(data): data, oci.digest(oci.EMPTY_CONFIG): oci.EMPTY_CONFIG})
+        self.server.manifests.update({manifest["version"]: encoded, ref: encoded})
+        return {"url": oci.package_url(manifest["id"], ref),
+                "sha256": oci.digest(data)[7:], "size": len(data)}
+
+    def add_source_change(self, extension_id, marker):
+        path = self.repo / "extensions" / extension_id / "src" / "change.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(marker)
+        return self.commit("Change " + extension_id)
+
+    def run_args(self, output, catalog, head_sha, run_id):
+        return argparse.Namespace(
+            repository=publisher.SOURCE_REPOSITORY,
+            repository_id=publisher.SOURCE_REPOSITORY_ID,
+            ref="refs/heads/main", head_sha=head_sha, confirm_cutover=True, run_id=run_id,
+            mode="versions", output=str(output), catalog=str(catalog),
+            distribution_repository=publisher.DISTRIBUTION_REPOSITORY)
+
+    def push_run(self, run_number, catalog_path, head_sha, fail_id=None):
+        output = self.directory / f"push-{run_number}"
+        args = self.run_args(output, catalog_path, head_sha, str(100 + run_number))
+        env = isolated_environ(GHCR_TOKEN="synthetic-token", GITHUB_ACTOR="synthetic-user")
+        real_run = publisher.subprocess.run
+        built = []
+
+        def fake_run(cmd, *cmd_args, **kwargs):
+            if cmd and str(cmd[0]).endswith("package.sh"):
+                extension_id = cmd[1]
+                built.append(extension_id)
+                if extension_id == fail_id:
+                    raise subprocess.CalledProcessError(1, cmd)
+                version = kwargs.get("env", {}).get("PERSONA_PACKAGE_VERSION",
+                                                    self.next_version[extension_id])
+                manifest = dict(self.source[extension_id], version=version)
+                (self.dist / oci.filename(extension_id, version)).write_bytes(archive(manifest))
+                return mock.Mock(returncode=0)
+            return real_run(cmd, *cmd_args, **kwargs)
+
+        real_registry = oci.Registry
+        with mock.patch.object(publisher, "cutover_gate"), \
+                mock.patch.object(publisher.catalog_l10n, "load_registry", return_value={}), \
+                mock.patch.object(publisher.catalog_l10n, "catalog_diff_ids", return_value=[]), \
+                mock.patch.object(publisher.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(publisher.oci, "Registry",
+                                  side_effect=lambda path, token, username:
+                                  real_registry(path, token, username, transport=self.server)), \
+                mock.patch.dict(os.environ, env, clear=True):
+            publisher.push(args)
+        plan = catalog.loads((output / "plan.json").read_bytes())
+        return plan, args, built
+
+    def validate_run(self, args, head_sha):
+        run = {"repository": {"id": publisher.SOURCE_REPOSITORY_ID}, "head_sha": head_sha,
+               "head_branch": "main", "path": publisher.PUBLISH_WORKFLOW, "event": "push"}
+        jobs = {"total_count": 1, "jobs": [{
+            "name": publisher.PACKAGES_JOB_NAME, "status": "completed", "conclusion": "success"}]}
+        with mock.patch.object(publisher, "cutover_gate"), \
+                mock.patch.object(publisher, "gh",
+                                  side_effect=[catalog.encode(run), catalog.encode(jobs)]):
+            publisher.validate_run(args)
+
+    def generate_and_sign(self, run_number, plan, catalog_path, head_sha):
+        factory = lambda path: oci.Registry(path, transport=self.server)
+        with mock.patch.object(publisher.catalog_l10n, "load_registry", return_value={}), \
+                mock.patch.object(publisher.catalog_l10n, "catalog_diff_ids", return_value=[]):
+            payload = publisher.generate_payload(plan, catalog_path, head_sha, factory)
+        payload_path = self.directory / f"payload-{run_number}.json"
+        payload_path.write_bytes(payload)
+        signed_path = self.directory / f"signed-{run_number}.json"
+        with mock.patch.dict(os.environ,
+                             isolated_environ(EXTENSION_MARKET_SIGNING_KEY=self.key.read_text()),
+                             clear=True):
+            sign_index.sign(payload_path, signed_path, source_commit=head_sha,
+                            base_catalog=catalog_path)
+        self.assertTrue(index.check(signed_path, base_catalog=catalog_path, base_ref=head_sha,
+                                    repository_id=catalog.SOURCE_REPOSITORY_ID))
+        return payload, signed_path
+
+    def test_failed_plugin_keeps_earliest_baseline_and_clears_after_success(self):
+        # Run 1: both extensions changed; the healthy demo publishes, other fails at package.
+        head_1 = self.add_source_change("demo", "demo = 1\n")
+        head_1 = self.add_source_change("other", "other = 1\n")
+        plan1, args1, built1 = self.push_run(1, self.initial_catalog, head_1, fail_id="other")
+        self.assertEqual([e["manifest"]["id"] for e in plan1["entries"]], ["demo"])
+        self.assertEqual(built1, ["demo", "other"])
+        self.assertEqual([f["id"] for f in plan1["failed_extensions"]], ["other"])
+        self.validate_run(args1, head_1)
+        payload1, signed1 = self.generate_and_sign(
+            1, plan1, self.initial_catalog, head_1)
+        body1 = catalog.loads(payload1)
+        self.assertEqual(
+            body1["generation"]["deferred_extensions"], {"other": self.initial_sha})
+        versions1 = {e["manifest"]["id"]: e["manifest"]["version"] for e in body1["extensions"]}
+        self.assertEqual(versions1, {"demo": "1.0.1", "other": "2.0.0"})
+
+        # Run 2: another plugin (demo) changes and other fails again; no window is lost and the
+        # baseline stays the earliest observed failure commit, not head_1/head_2.
+        head_2 = self.add_source_change("demo", "demo = 2\n")
+        plan2, args2, built2 = self.push_run(2, signed1, head_2, fail_id="other")
+        self.assertEqual([e["manifest"]["id"] for e in plan2["entries"]], ["demo"])
+        self.assertEqual(built2, ["demo", "other"])
+        self.validate_run(args2, head_2)
+        payload2, signed2 = self.generate_and_sign(2, plan2, signed1, head_2)
+        body2 = catalog.loads(payload2)
+        self.assertEqual(
+            body2["generation"]["deferred_extensions"], {"other": self.initial_sha})
+        versions2 = {e["manifest"]["id"]: e["manifest"]["version"] for e in body2["extensions"]}
+        self.assertEqual(versions2, {"demo": "1.0.2", "other": "2.0.0"})
+
+        # Run 3: no new code for other beyond its baseline change; a retry at the same lineage publishes
+        # it, and the healthy demo is not re-resolved. The deferred map is omitted when nothing fails.
+        head_3 = self.add_source_change("other", "other = 2\n")
+        plan3, args3, built3 = self.push_run(3, signed2, head_3)
+        self.assertEqual([e["manifest"]["id"] for e in plan3["entries"]], ["other"])
+        self.assertEqual(built3, ["other"])
+        self.assertEqual(plan3["failed_extensions"], [])
+        self.validate_run(args3, head_3)
+        payload3, signed3 = self.generate_and_sign(3, plan3, signed2, head_3)
+        body3 = catalog.loads(payload3)
+        self.assertNotIn("deferred_extensions", body3["generation"])
+        versions3 = {e["manifest"]["id"]: e["manifest"]["version"] for e in body3["extensions"]}
+        self.assertEqual(versions3, {"demo": "1.0.2", "other": "2.0.1"})
+
+    def test_deferred_first_release_stays_absent_until_it_publishes(self):
+        # A brand-new extension that fails its first package has no prior catalog entry: the initial
+        # marker "" is valid and check_source keeps it out of the signed inventory.
+        head = self.add_source_change("demo", "demo = 1\n")
+        fresh = {"manifest_version": 1, "id": "fresh", "version": "0.1.0", "name": "Fresh"}
+        fresh_path = self.repo / "extensions" / "fresh" / "persona-extension.json"
+        fresh_path.parent.mkdir(parents=True)
+        fresh_path.write_bytes(catalog.encode(fresh))
+        head = self.commit("Add fresh extension")
+        self.source["fresh"] = fresh
+        plan, args, built = self.push_run(1, self.initial_catalog, head, fail_id="fresh")
+        self.assertEqual([e["manifest"]["id"] for e in plan["entries"]], ["demo"])
+        self.assertEqual(built, ["demo", "fresh"])
+        self.assertEqual([(f["id"], f["stage"]) for f in plan["failed_extensions"]],
+                         [("fresh", "package")])
+        self.validate_run(args, head)
+        payload, signed = self.generate_and_sign(1, plan, self.initial_catalog, head)
+        body = catalog.loads(payload)
+        self.assertEqual(body["generation"]["deferred_extensions"], {"fresh": ""})
+        self.assertNotIn("fresh", {e["manifest"]["id"] for e in body["extensions"]})
+
+    def add_fresh(self):
+        fresh = {"manifest_version": 1, "id": "fresh", "version": "0.1.0", "name": "Fresh"}
+        path = self.repo / "extensions" / "fresh" / "persona-extension.json"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(catalog.encode(fresh))
+        self.source["fresh"], self.next_version["fresh"] = fresh, fresh["version"]
+        return self.commit("Add fresh extension")
+
+    def catalog_run(self, run_number, plan, catalog_path, head_sha, private=(), error=None):
+        """Run the whole anonymous phase offline; `private` ids answer 404 on their package page."""
+        plan_path = self.directory / f"push-{run_number}" / "plan.json"
+        output = self.directory / f"unsigned-{run_number}"
+        args = self.run_args(output, catalog_path, head_sha, str(100 + run_number))
+        args.plan, args.refresh_metadata = str(plan_path), False
+        self.pages_read = []
+
+        def read(extension_id, pacer=None):
+            self.pages_read.append(extension_id)
+            if extension_id in private:
+                raise error or publisher.downloads.NotPublic("synthetic 404 for " + extension_id)
+            return 7
+
+        real_snapshot = publisher.downloads.snapshot
+        with mock.patch.object(publisher, "cutover_gate"), \
+                mock.patch.object(publisher.catalog_l10n, "load_registry", return_value={}), \
+                mock.patch.object(publisher.catalog_l10n, "check_present"), \
+                mock.patch.object(publisher.catalog_l10n, "check_tag_coverage"), \
+                mock.patch.object(publisher.downloads, "snapshot",
+                                  side_effect=lambda ids, **kwargs: real_snapshot(ids, reader=read, **kwargs)):
+            publisher.catalog_phase(args, lambda path: oci.Registry(path, transport=self.server))
+        return catalog.loads(plan_path.read_bytes()), output
+
+    def report(self, run_number):
+        summary = self.directory / f"summary-{run_number}.md"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+            status = publisher.report_failures(self.directory / f"push-{run_number}" / "plan.json", fail=True)
+        return status, summary.read_text()
+
+    def sign_output(self, run_number, output, catalog_path, head_sha):
+        signed = self.directory / f"signed-{run_number}.json"
+        with mock.patch.dict(os.environ,
+                             isolated_environ(EXTENSION_MARKET_SIGNING_KEY=self.key.read_text()), clear=True):
+            sign_index.sign(output / "payload.json", signed, source_commit=head_sha, base_catalog=catalog_path)
+        self.assertTrue(index.check(signed, base_catalog=catalog_path, base_ref=head_sha,
+                                    repository_id=catalog.SOURCE_REPOSITORY_ID))
+        return signed
+
+    def test_private_first_release_is_skipped_alone_and_listed_once_public(self):
+        self.add_source_change("demo", "demo = 1\n")
+        head = self.add_fresh()
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        self.assertEqual([e["manifest"]["id"] for e in plan["entries"]], ["demo", "fresh"])
+        self.assertEqual(plan["failed_extensions"], [])
+
+        plan, output = self.catalog_run(1, plan, self.initial_catalog, head, private={"fresh"})
+        self.assertEqual([e["manifest"]["id"] for e in plan["entries"]], ["demo"])
+        self.assertEqual([(f["id"], f["stage"]) for f in plan["failed_extensions"]], [("fresh", "visibility")])
+        self.assertIs(plan["catalog_update_required"], True)
+        # The rest is signed and passes the independent source check.
+        signed = self.sign_output(1, output, self.initial_catalog, head)
+        body = catalog.verified(signed)[1]
+        self.assertEqual({e["manifest"]["id"]: e["manifest"]["version"] for e in body["extensions"]},
+                         {"demo": "1.0.1", "other": "2.0.0"})
+        self.assertEqual(body["generation"]["deferred_extensions"], {"fresh": ""})
+        # The summary names the package and what to do; the run turns red only after the sync.
+        status, summary = self.report(1)
+        self.assertEqual(status, 1)
+        self.assertIn("| fresh | visibility |", summary)
+        self.assertIn(publisher.package_settings_url("fresh"), summary)
+        self.assertIn("Change visibility > Public", summary)
+        self.assertIn("run Extensions Publish", summary)
+
+        # Once public, the next run lists it from the package already pushed, without another source change.
+        plan, _, built = self.push_run(2, signed, head)
+        self.assertEqual(([e["manifest"]["id"] for e in plan["entries"]], built), (["fresh"], []))
+        plan, output = self.catalog_run(2, plan, signed, head)
+        body = catalog.verified(self.sign_output(2, output, signed, head))[1]
+        self.assertEqual({e["manifest"]["id"] for e in body["extensions"]}, {"demo", "fresh", "other"})
+        self.assertNotIn("deferred_extensions", body["generation"])
+        self.assertEqual(self.report(2)[0], 0)
+
+    def test_only_a_private_first_release_keeps_the_signed_catalog(self):
+        head = self.add_fresh()
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        plan, output = self.catalog_run(1, plan, self.initial_catalog, head, private={"fresh"})
+        self.assertEqual((plan["entries"], plan["catalog_update_required"]), ([], False))
+        self.assertEqual((output / "catalog.json").read_bytes(), self.initial_catalog.read_bytes())
+        self.assertEqual(self.report(1)[0], 1)
+
+    def test_unreadable_listed_package_still_stops_the_catalog(self):
+        # `other` is unchanged and `demo` has an update; both are listed, so a 404 is never a skip.
+        self.add_source_change("demo", "demo = 1\n")
+        head = self.add_fresh()
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        plan_path = self.directory / "push-1" / "plan.json"
+        before = plan_path.read_bytes()
+        for number, listed in enumerate(("other", "demo")):
+            with self.subTest(listed=listed), self.assertRaisesRegex(ValueError, "404 for " + listed):
+                self.catalog_run(1, plan, self.initial_catalog, head, private={listed})
+            self.assertFalse((self.directory / "unsigned-1" / "payload.json").exists())
+            self.assertEqual(plan_path.read_bytes(), before)
+            (self.directory / "unsigned-1").rename(self.directory / f"stopped-{number}")
+        # A new package fails closed too when the failure is anything but the 404.
+        with self.assertRaisesRegex(ValueError, "synthetic outage"):
+            self.catalog_run(1, plan, self.initial_catalog, head, private={"fresh"},
+                             error=ValueError("synthetic outage"))
+        self.assertEqual(plan_path.read_bytes(), before)
+        (self.directory / "unsigned-1").rename(self.directory / "stopped-outage")
+        # Multiple unreadable listed packages are aggregated in sorted order while still failing closed.
+        with self.assertRaises(ValueError) as multi:
+            self.catalog_run(1, plan, self.initial_catalog, head, private={"other", "demo"})
+        self.assertEqual(
+            str(multi.exception),
+            "GitHub package downloads unavailable for 2 extensions: "
+            "demo (synthetic 404 for demo); other (synthetic 404 for other)",
+        )
+        self.assertFalse((self.directory / "unsigned-1" / "payload.json").exists())
+        self.assertEqual(plan_path.read_bytes(), before)
+
+    def test_unreadable_catalog_stops_before_any_package_is_treated_as_new(self):
+        head = self.add_fresh()
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        tampered = self.directory / "tampered.json"
+        tampered.write_bytes(self.initial_catalog.read_bytes().replace(b"Other", b"Othes"))
+        for number, path in enumerate((self.directory / "absent.json", tampered)):
+            with self.subTest(path=path.name), self.assertRaises((ValueError, OSError)):
+                self.catalog_run(1, plan, path, head, private={"demo", "fresh", "other"})
+            self.assertEqual(self.pages_read, [])
+            (self.directory / "unsigned-1").rename(self.directory / f"stopped-{number}")
+
+    def test_failed_first_release_is_not_looked_up(self):
+        # It was never pushed, so its missing page must not block the healthy extensions either.
+        self.add_source_change("demo", "demo = 1\n")
+        head = self.add_fresh()
+        plan, _, _ = self.push_run(1, self.initial_catalog, head, fail_id="fresh")
+        _, output = self.catalog_run(1, plan, self.initial_catalog, head, private={"fresh"})
+        self.assertEqual(sorted(self.pages_read), ["demo", "other"])
+        body = catalog.loads((output / "payload.json").read_bytes())
+        self.assertEqual({e["manifest"]["id"] for e in body["extensions"]}, {"demo", "other"})
+
+    def test_visibility_skip_is_refused_for_anything_already_listed(self):
+        head = self.add_source_change("demo", "demo = 1\n")
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        original, body = catalog.verified(self.initial_catalog)
+        publisher.defer_not_public(plan, ["demo"], False)
+        with mock.patch.object(publisher.catalog_l10n, "load_registry", return_value={}), \
+                self.assertRaisesRegex(ValueError, "only a first release"):
+            publisher.validate_plan(plan, original, body, head)
+        # A renamed package was listed under its old id: skipping it would drop it from the catalog.
+        entries = [{"manifest": {"id": "renamed"}, "replaces": "demo"}, {"manifest": {"id": "fresh"}}]
+        self.assertEqual(publisher.first_release_ids(entries, body), {"fresh"})
+
+    def test_anonymous_oci_gate_aggregates_multi_package_failures_and_fails_closed(self):
+        # 1) generate_payload path via catalog_phase: demo has a corrupted archive blob while other is private (403).
+        head = self.add_source_change("demo", "demo = 1\n")
+        plan, _, _ = self.push_run(1, self.initial_catalog, head)
+        plan_path = self.directory / "push-1" / "plan.json"
+        before = plan_path.read_bytes()
+        demo_blob_digest = "sha256:" + plan["entries"][0]["packages"][0]["sha256"]
+        self.server.blobs[demo_blob_digest] = b"corrupted"
+
+        def mixed_transport(method, url, headers=None, data=None, limit=oci.MAX_BLOB):
+            if "/nwverse/persona-extensions/other/" in url:
+                return 403, {}, b""
+            return self.server(method, url, headers, data, limit)
+
+        output = self.directory / "unsigned-oci-multi"
+        args = self.run_args(output, self.initial_catalog, head, "101")
+        args.plan, args.refresh_metadata = str(plan_path), False
+        real_snapshot = publisher.downloads.snapshot
+        with mock.patch.object(publisher, "cutover_gate"), \
+                mock.patch.object(publisher.catalog_l10n, "load_registry", return_value={}), \
+                mock.patch.object(publisher.catalog_l10n, "check_present"), \
+                mock.patch.object(publisher.catalog_l10n, "check_tag_coverage"), \
+                mock.patch.object(publisher.downloads, "snapshot",
+                                  side_effect=lambda ids, **kwargs: real_snapshot(
+                                      ids, reader=lambda ext_id, pacer=None: 7, **kwargs)):
+            with self.assertRaises(ValueError) as caught:
+                publisher.catalog_phase(args, lambda path: oci.Registry(path, transport=mixed_transport))
+        self.assertEqual(
+            str(caught.exception),
+            "anonymous OCI verification failed for 2 extensions: "
+            "demo (archive blob checksum or size mismatch); "
+            "other (OCI GET failed (HTTP 403: package may be private or not yet public))",
+        )
+        self.assertFalse((output / "payload.json").exists())
+        self.assertEqual(plan_path.read_bytes(), before)
+
+        # 2) unchanged_catalog path via catalog_phase: two private packages fail together in sorted order.
+        unchanged_plan, _, _ = self.push_run(2, self.initial_catalog, self.initial_sha)
+        self.assertIs(unchanged_plan["catalog_update_required"], False)
+        unchanged_plan_path = self.directory / "push-2" / "plan.json"
+        unchanged_output = self.directory / "unsigned-oci-unchanged"
+        unchanged_args = self.run_args(unchanged_output, self.initial_catalog, self.initial_sha, "102")
+        unchanged_args.plan, unchanged_args.refresh_metadata = str(unchanged_plan_path), False
+
+        def both_private_transport(method, url, headers=None, data=None, limit=oci.MAX_BLOB):
+            if "/nwverse/persona-extensions/demo/" in url:
+                return 401, {}, b""
+            if "/nwverse/persona-extensions/other/" in url:
+                return 403, {}, b""
+            return self.server(method, url, headers, data, limit)
+
+        with mock.patch.object(publisher, "cutover_gate"):
+            with self.assertRaises(ValueError) as unchanged_caught:
+                publisher.catalog_phase(
+                    unchanged_args, lambda path: oci.Registry(path, transport=both_private_transport))
+        self.assertEqual(
+            str(unchanged_caught.exception),
+            "anonymous OCI verification failed for 2 extensions: "
+            "demo (OCI GET failed (HTTP 401: package may be private or not yet public)); "
+            "other (OCI GET failed (HTTP 403: package may be private or not yet public))",
+        )
+        self.assertFalse((unchanged_output / "catalog.json").exists())
+        self.assertFalse((unchanged_output / "payload.json").exists())
 
 
 class FrozenArchiveRegressions(unittest.TestCase):

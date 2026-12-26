@@ -191,18 +191,6 @@ func clientOpRetry(kind string, body []byte) bool {
 	return false
 }
 
-// Match messageSendState: explicit none and legacy bodies without unknown/yes may retry; unknown stays ambiguous.
-func messageTypedNothing(status int, body []byte) bool {
-	if status >= 200 && status < 300 {
-		return false
-	}
-	var reply struct {
-		Delivered string `json:"delivered"`
-	}
-	_ = json.Unmarshal(body, &reply)
-	return reply.Delivered != sendUnknown && reply.Delivered != "yes"
-}
-
 type assistantStartOpIDKey struct{}
 
 type clientOpReopener interface {
@@ -227,7 +215,7 @@ func (h *Hub) reopenMessageOp(op *db.ClientOp) bool {
 		return false
 	}
 	var res clientOpResult
-	return json.Unmarshal(op.Result, &res) == nil && res.Status != 0 && messageTypedNothing(res.Status, res.Body) && h.reopenClientOp(op)
+	return json.Unmarshal(op.Result, &res) == nil && res.Status != 0 && clientop.MessageTypedNothing(res.Status, res.Body) && h.reopenClientOp(op)
 }
 
 // Only the retry that atomically took the receipt back can contact the manager.
@@ -339,6 +327,7 @@ func (h *Hub) waitClientOp(w http.ResponseWriter, r *http.Request, op *db.Client
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
+		op = clientop.Converge(ctx, h.store, op, time.Now())
 		switch op.State {
 		case "done", "failed":
 			var result clientOpResult
@@ -407,12 +396,7 @@ func (h *Hub) getClientOp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The reconciliation marker belongs only to the stored receipt.
-	var res clientOpResult
-	if op.Kind == "assistant_start" && op.State == "unknown" && json.Unmarshal(op.Result, &res) == nil && res.ReconcileStart {
-		res.ReconcileStart = false
-		op.Result, _ = json.Marshal(res)
-	}
-	writeJSON(w, op)
+	writeJSON(w, clientop.ReadView(r.Context(), h.store, op, h.requestLang(r), time.Now()))
 }
 
 // clientOpsCleanupEvery bounds the periodic client_ops cleanup (var for tests).

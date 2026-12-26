@@ -1,7 +1,7 @@
 // Claude Code's ultracode switch on the web (#3428; the server is #3427, docs/protocol/protocol.md "Claude Code ultracode"): with
 // it on, Claude runs every substantive task as a multi-agent workflow. It is its own switch beside the thinking effort,
 // only for the session's current process, off by default and never remembered. Pure rules and the request here; the
-// views are in views/chat/Ultracode.tsx. What the first screen reads (the offer, the marks, the held message, the resume
+// views are the Ultracode*.tsx files in views/chat. What the first screen reads (the offer, the marks, the held message, the resume
 // notice) is in lib/ultracode-reads.ts and re-exported here.
 import { useEffect, useSyncExternalStore } from "react";
 import { t } from "../i18n";

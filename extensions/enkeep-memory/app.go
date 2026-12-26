@@ -56,6 +56,7 @@ type app struct {
 	source         kbsrc.Source // tests can inject a source before init; production uses the hub
 	hubAPI         hubapi.Hub   // the hub beyond the knowledge base: the assistant's runtime, the weekly report's notify
 	hubLoc         *time.Location
+	readLoc        atomic.Pointer[time.Location]         // hot override for localDay; collectors keep their startup clock
 	hubCaps        atomic.Pointer[[]string]              // immutable snapshot of hub capabilities reported at initialize
 	wireAuditEpoch atomic.Uint64                         // monotonic epoch bumped on cache invalidation to reject stale in-flight audit writes
 	wireAudit      atomic.Pointer[wireAuditBoard]        // latest snapshot-scoped per-pool wire applicability audits
@@ -110,8 +111,12 @@ type app struct {
 	fastCancel             context.CancelFunc // cancels the scheduled or running fast path
 	fastWG                 sync.WaitGroup     // tracks delayed and running async fast-path goroutines
 	firstTickDone          bool               // startup daily-priority yield applies to the first active tick only
-	fastStartupDelay       time.Duration      // test override; zero uses the production startup yield
-	fastRunTimeout         time.Duration      // test override; zero uses five minutes
+	checkpointWarnMu       sync.Mutex         // throttles recursive unfinished-checkpoint size scans
+	checkpointWarnAt       time.Time
+	checkpointWarnCount    int
+	checkpointWarnKnown    bool
+	fastStartupDelay       time.Duration // test override; zero uses the production startup yield
+	fastRunTimeout         time.Duration // test override; zero uses five minutes
 	fastRun                func(context.Context) error
 	startPassForTest       func(ctx context.Context, kind, period string) bool
 	deltaHooksOnce         sync.Once           // binds LiveDelta callbacks onto a.c once
@@ -226,9 +231,32 @@ type app struct {
 	wirePlaces wirePlacesState
 	// tensionBrief holds lock-free lazy read-only snapshots and concurrency bounds for memory.tension_brief.
 	tensionBrief tensionBriefState
+	// exitQuarantine holds a temporary throttled read-only loader for exit-quarantine.json.
+	exitQuarantineMu  sync.Mutex
+	exitQuarantineDir string
+	exitQuarantine    *entry.ExitQuarantineLoader
 	// recallIndex is the bounded value-free hot projection backing memory.recall.
-	// It is rebuilt after Publish and swapped atomically; nil before the first build.
-	recallIndex atomic.Pointer[memsrc.RecallIndex]
+	// It is built exclusively on a single-flight background worker (started
+	// proactively on startup/Publish) and swapped atomically; nil before the first build.
+	recallIndex           atomic.Pointer[memsrc.RecallIndex]
+	recallIndexSnapSeq    uint64 // guarded by memCacheMu; monotonic snapshot seq of stored recallIndex
+	recallIndexDeltaGen   uint64 // guarded by memCacheMu; monotonic LiveDelta gen of stored recallIndex
+	recallIndexBuildGen   uint64 // guarded by memCacheMu; monotonic memCache.gen captured before build
+	recallBuildMu         sync.Mutex
+	recallBuildClosed     bool
+	recallBuildRunning    bool
+	recallBuildPending    bool
+	recallBuildHasVer     bool
+	recallBuildSnapSeq    uint64
+	recallBuildDeltaGen   uint64
+	recallBuildMemGen     uint64
+	recallBuildCancel     context.CancelFunc // cancels active background builder on Close
+	recallBuildDone       chan struct{}      // closed when the active background builder exits
+	recallBuildFallback   *store.State       // optional state for publish callers when Live snapshot is absent
+	recallDerived         atomic.Pointer[recallSnapshotDerived]
+	recallRestoredToolMu  sync.Mutex
+	recallRestoredToolIDs []string // bounded FIFO of recently restored/confirmed entry IDs for tool_error before index rebuild
+	recallRestoredToolSeq uint64   // snapshot seq when recallRestoredToolIDs was last updated
 	// recallSessMu guards recallSess (per-session anti-repeat / tool-error budget).
 	recallSessMu sync.Mutex
 	recallSess   map[string]*recallSessionState
@@ -242,10 +270,14 @@ type app struct {
 	claimsLogMu     sync.Mutex
 	claimsLogHealth claimsLogHealthSnapshot
 	// Optional test hooks (nil in production).
-	statCorrectionLog      func(string) (os.FileInfo, error)
-	onAfterClaimsSnapshot  func()
-	convergeAfterStartupFn func()
-	stateSplitMigrateOpts  func() store.SplitMigrateOptions
+	statCorrectionLog          func(string) (os.FileInfo, error)
+	onAfterClaimsSnapshot      func()
+	onBeforeStoreRecallIndex   func()
+	onBeforeStoreRecallDerived func()
+	onRecallIndexBuildStart    func()
+	onRecallIndexBuildStartCtx func(context.Context)
+	convergeAfterStartupFn     func()
+	stateSplitMigrateOpts      func() store.SplitMigrateOptions
 	// Async first-time split migration lifecycle: decoupled from init() readiness so cold starts never
 	// block on migrating a large single-file state.json, while deferring memguard.ConvergeAfterStartup()
 	// until the migration finishes (success, fallback, or cancellation).
@@ -375,7 +407,7 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	}
 	a.hub = hub
 	a.dataDir = info.DataDir
-	a.hubLoc = loc // the weekly report goes by the hub's own time zone
+	a.hubLoc = time.Local // clearing timezone falls back to the hub, never the old override
 	if hl, err := time.LoadLocation(in.Hub.Timezone); err == nil && in.Hub.Timezone != "" {
 		a.hubLoc = hl
 	}
@@ -465,6 +497,11 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	// the first publish, once initialize is about to return and the hub has attached the child process; a slow
 	// cold start must not send a redundant memory.changed before that handshake completes.
 	a.memoryNotify.enable(hub)
+	// Proactively build the unified recall hot projection in the background at
+	// startup instead of waiting for the first memory.recall RPC or the debounced
+	// publish refresh worker. Started after memoryNotify.enable so a fast initial
+	// build cannot drop its readiness notification.
+	a.scheduleRecallIndexBuild()
 	if !deferSplitMigration {
 		memguard.Reclaim("startup")
 	}
@@ -670,6 +707,16 @@ func (a *app) Close() {
 		a.notifyPubWaitersLocked()
 		a.pubMu.Unlock()
 
+		a.recallBuildMu.Lock()
+		a.recallBuildClosed = true
+		a.recallBuildPending = false
+		cancelRecallBuild := a.recallBuildCancel
+		a.recallBuildCancel = nil
+		a.recallBuildMu.Unlock()
+		if cancelRecallBuild != nil {
+			cancelRecallBuild()
+		}
+
 		a.forgetMu.Lock()
 		if a.forgetTimer != nil {
 			a.forgetTimer.Stop()
@@ -729,6 +776,7 @@ func (a *app) Close() {
 			a.splitMigWG.Wait()
 			a.histWG.Wait()
 			a.pubWG.Wait()
+			a.waitRecallIndexBuild()
 			a.warmWG.Wait()
 			a.fastWG.Wait()
 			a.forgetWG.Wait()
@@ -1204,7 +1252,8 @@ func (a *app) cfg() curate.Config {
 	return a.c.Config()
 }
 
-// UpdateConfig hot-applies runtime scheduling, pause_background and standing_auto_promote configuration updates.
+// UpdateConfig publishes a new runtime configuration before invalidating its dependent views.
+// TestUpdateConfigFields classifies all settings, including those kept at their startup values.
 func (a *app) UpdateConfig(raw json.RawMessage) error {
 	if a.c == nil {
 		return nil
@@ -1216,13 +1265,29 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	var rawFields map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &rawFields)
 	_, hasResidentBytes := rawFields["resident_bytes"]
+	var readLoc *time.Location
+	if cfg.Timezone != "" {
+		readLoc, err = time.LoadLocation(cfg.Timezone)
+		if err != nil {
+			readLoc = time.Local // same fallback as init
+		}
+	} else {
+		readLoc = a.hubLoc
+	}
 	wasPaused := a.c.BackgroundPaused()
 	a.c.SetPauseBackground(cfg.PauseBackground)
 	a.mu.Lock()
 	old := a.cfg()
 	dailyAtChanged := old.DailyAt != cfg.DailyAt
 	languageChanged := old.Language != cfg.Language
-	promoteChanged := old.StandingAutoPromote != cfg.StandingAutoPromote
+	timezoneChanged := old.Timezone != cfg.Timezone
+	// Compare the resolved policy, including the default-true S6 switch, by value.
+	oldPolicy, newPolicy := old.LedgerPolicy(), cfg.LedgerPolicy()
+	promoteChanged := oldPolicy.StandingAutoPromoteMode != newPolicy.StandingAutoPromoteMode
+	peopleChanged := old.FocusLimit() != cfg.FocusLimit() ||
+		old.PeoplePortraitDualChannel != cfg.PeoplePortraitDualChannel
+	overviewStatusChanged := slices.Contains(old.AutoApplyKinds, "person_card") != slices.Contains(cfg.AutoApplyKinds, "person_card")
+	privacyChanged := !slices.Equal(old.PrivateKeywords, cfg.PrivateKeywords)
 	ovStandingChanged := old.OverviewStanding != cfg.OverviewStanding
 	standingProfileChanged := old.StandingProfile != cfg.StandingProfile
 	residentBytesChanged := hasResidentBytes && old.ResidentBytes != cfg.ResidentBytes
@@ -1245,6 +1310,18 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		old.ModelLongAbove != cfg.ModelLongAbove ||
 		old.ModelTimeout != cfg.ModelTimeout ||
 		old.ModelEffort != cfg.ModelEffort
+	nextKeywords := slices.Clone(cfg.PrivateKeywords)
+	nextKinds := slices.Clone(cfg.AutoApplyKinds)
+	nextS6 := cfg.AllowS6CorroboratedFourFacets
+	if nextS6 != nil {
+		v := *nextS6
+		nextS6 = &v
+	}
+	nextHistory := cfg.HistoryLane
+	nextHistory.Sources = slices.Clone(nextHistory.Sources)
+	nextHistory.Windows = slices.Clone(nextHistory.Windows)
+	nextHistory.PilotMonths = slices.Clone(nextHistory.PilotMonths)
+	nextHistory.PilotChats = slices.Clone(nextHistory.PilotChats)
 	nextPrimary := slices.Clone(cfg.ModelPrimary)
 	nextFallback := slices.Clone(cfg.ModelFallback)
 	nextResidentBytes := old.ResidentBytes
@@ -1254,9 +1331,17 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	// Update all hot-reloaded fields under Curator.cfgMu with pure field assignments only;
 	// slice fields are replaced wholesale (never mutated in place).
 	a.c.UpdateConfig(func(cf *curate.Config) {
+		cf.Timezone = cfg.Timezone
+		cf.Language = cfg.Language
+		cf.PrivateKeywords = nextKeywords
+		cf.AutoApplyKinds = nextKinds
+		cf.FocusPeopleLimit = cfg.FocusPeopleLimit
+		cf.PeoplePortraitDualChannel = cfg.PeoplePortraitDualChannel
+		cf.AllowS6CorroboratedFourFacets = nextS6
+		cf.PauseBackground = cfg.PauseBackground
 		cf.DailyAt = cfg.DailyAt
 		cf.WeeklyAt = cfg.WeeklyAt
-		cf.HistoryLane = cfg.HistoryLane
+		cf.HistoryLane = nextHistory
 		cf.StandingAutoPromote = cfg.StandingAutoPromote
 		cf.OverviewStanding = cfg.OverviewStanding
 		cf.StandingProfile = cfg.StandingProfile
@@ -1281,8 +1366,15 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		cf.ModelTimeout = cfg.ModelTimeout
 		cf.ModelEffort = cfg.ModelEffort
 	})
+	if timezoneChanged {
+		a.readLoc.Store(readLoc)
+	}
 	if dailyAtChanged || (wasPaused && !cfg.PauseBackground) {
 		clear(a.dailyBackoff)
+		// A manual pause can stop an older unfinished day after midnight. Its
+		// process-local attempt marker must not survive the resume.
+		// a.mu is already held here until the model-route update below.
+		a.tried = slices.DeleteFunc(a.tried, isDailyTriedKey)
 	}
 	// Model route hot-apply: rebuild an immutable *model.Route sharing persistent routeStats and
 	// swap it atomically via routeRef so in-flight calls finish on their snapshotted route while
@@ -1315,14 +1407,21 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 	if applicabilityMergeChanged {
 		overview.SetExitApplicabilityMerge(a.applicabilityMergeMode())
 	}
-	refreshCfgChanged := promoteChanged || ovStandingChanged || applicabilityMergeChanged ||
-		claimsReadChanged || overviewPrincipleV2Changed || languageChanged
+	// The saved portrait consumes ledger items as of the local cutoff. People
+	// exports have a separate cache, cleared by invalidateMemoryCaches.
+	portraitChanged := languageChanged || timezoneChanged || oldPolicy != newPolicy ||
+		applicabilityMergeChanged || claimsReadChanged
+	refreshCfgChanged := portraitChanged || ovStandingChanged || overviewPrincipleV2Changed
+	readChanged := refreshCfgChanged || peopleChanged || overviewStatusChanged || privacyChanged ||
+		standingProfileChanged || residentBytesChanged || selfcardAtlasChanged || wireApplicabilityChanged || stanceLayerChanged
 	if refreshCfgChanged {
 		a.clearStartupPublishState()
 		a.portraitMu.Lock()
 		a.portraitRefOK = false
-		if applicabilityMergeChanged || claimsReadChanged {
-			a.portraitSnap = nil
+		if portraitChanged {
+			// Keep serving the previous portrait until the publish refresh rebuilds it.
+			// Dropping the pointer here leaves memory.entries without a portrait carrier
+			// whenever no later state publish occurs, including read-only instances.
 			a.portraitHasFP = false
 			a.portraitSeq++
 		}
@@ -1343,8 +1442,15 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		// primary state or memory.entries caches.
 		log.Printf("enkeep-memory: stance_v2_mode is now %s", newStanceV2Mode)
 	}
-	if promoteChanged || ovStandingChanged || standingProfileChanged || residentBytesChanged || selfcardAtlasChanged || wireApplicabilityChanged || stanceLayerChanged {
+	if readChanged {
 		a.invalidateMemoryCaches("config")
+	}
+	publishRefresh := false
+	if refreshCfgChanged && a.c != nil && a.c.Live != nil && a.c.OnPublish != nil {
+		if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
+			a.onPublish(snap.State)
+			publishRefresh = true
+		}
 	}
 	if modelRouteChanged {
 		log.Printf("enkeep-memory: model route updated (mode=%s, primary=%d, fallback=%d)",
@@ -1366,15 +1472,10 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		log.Printf("enkeep-memory: settle_v2 is now %s", cfg.SettleV2Mode())
 	}
 	if applicabilityMergeChanged {
-		// The cached portrait was built under the previous mode (guardrail source
-		// spaces differ between off and on), so it was dropped above along with
-		// the memory caches; the next read rebuilds under the new mode.
-		a.invalidateMemoryCaches("config")
 		log.Printf("enkeep-memory: applicability_merge is now %s", a.applicabilityMergeMode())
 	}
 	if claimsReadChanged {
 		mode := cfg.ClaimsReadMode()
-		a.invalidateMemoryCaches("config")
 		log.Printf("enkeep-memory: claims_read is now %s", mode)
 	}
 	if overviewPrincipleV2Changed {
@@ -1407,7 +1508,7 @@ func (a *app) UpdateConfig(raw json.RawMessage) error {
 		log.Printf("enkeep-memory: wire_applicability is now %t (active=%t, reincluded=%t)",
 			enabled, active, reincluded)
 	}
-	if (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
+	if !publishRefresh && (claimsReadChanged || standingProfileChanged || wireApplicabilityChanged) && a.c != nil && a.c.OnPublish != nil {
 		a.warmMemoryPoolAsync()
 	}
 	if cfg.PauseBackground {
@@ -1454,6 +1555,76 @@ func (a *app) committedDailyCheckpointDays() []string {
 		return nil
 	}
 	return curate.CommittedDailyCheckpointDays(a.c.St.Dir)
+}
+
+// pendingUnfinishedDailyDays reads the durable unfinished set. Unlike the
+// committed-only view this includes a pass stopped before its commit, so a
+// restart or midnight does not forget it.
+func (a *app) pendingUnfinishedDailyDays(now time.Time) []string {
+	if a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
+		return nil
+	}
+	return curate.PendingUnfinishedDailyCheckpointDaysAt(a.c.St.Dir, curate.DefaultUnfinishedDailyMaxAgeDays, now)
+}
+
+// unfinishedCheckpointReport is computed on demand for the status page and the
+// read-only rerun tool; it never takes the store lock.
+func (a *app) unfinishedCheckpointReport() curate.UnfinishedCheckpointReport {
+	if a.c == nil || a.c.St == nil || a.c.St.Dir == "" {
+		return curate.UnfinishedCheckpointReport{Level: curate.UnfinishedCheckpointLevelOK}
+	}
+	now := time.Now()
+	if a.c.Now != nil {
+		now = a.c.Now()
+	}
+	if a.c.Loc != nil {
+		now = now.In(a.c.Loc)
+	}
+	return curate.AssessUnfinishedDailyCheckpointsAt(a.c.St.Dir, now,
+		curate.DefaultUnfinishedCheckpointCountLimit, curate.DefaultUnfinishedCheckpointBytesLimit)
+}
+
+// maybeLogUnfinishedCheckpointWarning emits threshold reports when the pending
+// count changes immediately, and otherwise rechecks byte growth every five
+// minutes. UI and tool reads compute a fresh report on demand.
+func (a *app) maybeLogUnfinishedCheckpointWarning(now time.Time) {
+	if a.c == nil || a.c.St == nil {
+		return
+	}
+	pendingCount := len(a.pendingUnfinishedDailyDays(now))
+	a.checkpointWarnMu.Lock()
+	countChanged := !a.checkpointWarnKnown || pendingCount != a.checkpointWarnCount
+	due := a.checkpointWarnAt.IsZero() || now.Sub(a.checkpointWarnAt) >= 5*time.Minute
+	if !countChanged && !due {
+		a.checkpointWarnMu.Unlock()
+		return
+	}
+	a.checkpointWarnAt = now
+	a.checkpointWarnCount = pendingCount
+	a.checkpointWarnKnown = true
+	a.checkpointWarnMu.Unlock()
+	report := a.unfinishedCheckpointReport()
+	if report.Level == curate.UnfinishedCheckpointLevelOK {
+		return
+	}
+	log.Printf("enkeep-memory: unfinished daily checkpoint alert level=%s count=%d/%d bytes=%d/%d days=%s reasons=%s",
+		report.Level, report.Count, report.CountLimit, report.Bytes, report.BytesLimit,
+		strings.Join(report.Days, ","), strings.Join(report.Reasons, ","))
+}
+
+// historyYieldsForDailyResume reports whether a daily pass is running or an
+// unfinished day is currently eligible to run. A day in failure backoff does not
+// block the history lane; it yields again when the backoff expires.
+func (a *app) historyYieldsForDailyResume(now time.Time) bool {
+	if a.runningNow() != "" {
+		return true
+	}
+	for _, day := range a.pendingUnfinishedDailyDays(now) {
+		if !a.dailyInBackoff(day, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // DrainBackground is the graceful drain helper shared by tests and legacy callers: no new
@@ -1553,6 +1724,7 @@ func (a *app) tick(ctx context.Context) {
 	}
 	now := nowFn().In(c.Loc)
 	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+	a.maybeLogUnfinishedCheckpointWarning(now)
 	// The model was unavailable to the last pass: nothing that needs it starts before the next try (State.ModelPause).
 	// Read non-blockingly (TryLock else published snapshot) so schedule() never stalls RunFast during Daily/Weekly.
 	if _, wait := a.modelWaitNonBlocking(nowFn()); wait {
@@ -1620,27 +1792,39 @@ func (a *app) tick(ctx context.Context) {
 		return
 	}
 	dailyAtStr, weeklyAtStr := a.scheduleTimes()
-	// A day whose checkpoint is not complete is not done either: a pass stopped after its commit still owes its stance
-	// pass, which the next start runs alone (daily_checkpoint.go).
-	if dailyAt, dailyEnabled := curate.ParseScheduleTime(dailyAtStr, now, c.Loc); dailyEnabled && !now.Before(dailyAt) &&
-		(!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday)) {
-		if !a.dailyInBackoff(yesterday, nowFn()) && !a.pressureHeld(tickCtx, yesterday, nowFn()) {
-			a.startPass(ctx, "daily", yesterday)
+	// One ordered daily queue: durable unfinished checkpoints, pressure-owed
+	// days, and a newly due yesterday. Dedup and sort oldest first; each tick
+	// starts at most one pass and start()/runMu keep execution single-flight.
+	dailyAt, dailyEnabled := curate.ParseScheduleTime(dailyAtStr, now, c.Loc)
+	yesterdayDue := dailyEnabled && !now.Before(dailyAt) &&
+		(!a.ran("daily", yesterday) || a.hasPendingDailyCheckpoint(yesterday))
+	dailySet := map[string]bool{}
+	for _, day := range a.pendingUnfinishedDailyDays(now) {
+		dailySet[day] = true
+	}
+	for _, day := range a.owedDays() {
+		dailySet[day] = true
+	}
+	if yesterdayDue {
+		dailySet[yesterday] = true
+	}
+	dailyDays := make([]string, 0, len(dailySet))
+	for day := range dailySet {
+		dailyDays = append(dailyDays, day)
+	}
+	slices.Sort(dailyDays)
+	for _, day := range dailyDays {
+		// A day that is temporarily waiting never blocks another date. The
+		// queue is revisited on the next tick, and yesterday's due slot keeps
+		// its old priority for weekly work only while it remains runnable.
+		if a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+			continue
 		}
+		a.startPass(ctx, "daily", day)
 		return
 	}
-	for _, day := range a.committedDailyCheckpointDays() {
-		if day != yesterday && !a.attempted(day) && !a.pressureHeld(tickCtx, day, nowFn()) {
-			a.startPass(ctx, "daily", day)
-			return
-		}
-	}
-	// A scheduled daily pass suspended on host pressure is still owed after midnight.
-	for _, day := range a.owedDays() {
-		if day != yesterday && !a.attempted(day) && !a.pressureHeld(tickCtx, day, nowFn()) {
-			a.startPass(ctx, "daily", day)
-			return
-		}
+	if yesterdayDue {
+		return
 	}
 	// The weekly pass, once due, goes before the reruns (reruns are the low-priority queue; a long
 	// backfill must not hold the week's consolidation back). If weekly-checkpoint.json still exists for lastWeek
@@ -1704,20 +1888,21 @@ func (a *app) tick(ctx context.Context) {
 	}
 	// Days queued with force (enkeep_rerun force) run first, although they carry the current prompt's marker.
 	for _, day := range forced {
-		if day < today && !a.attempted(day) {
-			if !a.pressureHeld(tickCtx, day, nowFn()) {
-				a.startPass(ctx, "daily", day)
-			}
-			return
+		if day >= today || a.attempted(day) || a.dailyInBackoff(day, nowFn()) || a.pressureHeld(tickCtx, day, nowFn()) {
+			continue
 		}
+		a.startPass(ctx, "daily", day)
+		return
 	}
 	for _, day := range days {
-		if !a.reran(day) && !a.attempted(day) {
-			if !a.pressureHeld(tickCtx, day, nowFn()) {
-				a.startPass(ctx, "daily", day)
-			}
-			return
+		if a.reran(day) || a.attempted(day) || a.dailyInBackoff(day, nowFn()) {
+			continue
 		}
+		if a.pressureHeld(tickCtx, day, nowFn()) {
+			continue
+		}
+		a.startPass(ctx, "daily", day)
+		return
 	}
 	// After the days of rerun_range are digested with the current prompt, their judgements are filed once.
 	if len(days) > 0 && a.reran(days[len(days)-1]) && !a.synthAfterDaily(days[len(days)-1]) && !a.attempted("synth@"+days[len(days)-1]) {
@@ -1967,8 +2152,10 @@ func (a *app) recordDailyFailureLocked(day string, now time.Time, refusalRetry b
 	if a.dailyBackoff == nil {
 		a.dailyBackoff = map[string]dailyBackoffState{}
 	}
-	for k, v := range a.dailyBackoff {
-		if k != day && !now.Before(v.nextTry) {
+	now = now.In(a.c.Loc)
+	cutoff := now.AddDate(0, 0, -curate.DefaultUnfinishedDailyMaxAgeDays).Format("2006-01-02")
+	for k := range a.dailyBackoff {
+		if k < cutoff {
 			delete(a.dailyBackoff, k)
 		}
 	}
@@ -1986,6 +2173,19 @@ func (a *app) recordDailyFailureLocked(day string, now time.Time, refusalRetry b
 // clearDailyBackoffLocked resets daily failure backoff for day under a.mu.
 func (a *app) clearDailyBackoffLocked(day string) {
 	delete(a.dailyBackoff, day)
+}
+
+// holdDailyBackoffLocked waits the first tier without counting a failure. It
+// is used when a pass made progress but left its checkpoint unfinished, such as
+// a graceful Stage 6 yield. Existing failure counts are preserved.
+func (a *app) holdDailyBackoffLocked(day string, now time.Time) time.Time {
+	if a.dailyBackoff == nil {
+		a.dailyBackoff = map[string]dailyBackoffState{}
+	}
+	st := a.dailyBackoff[day]
+	st.nextTry = now.Add(dailyBackoffSchedule[0])
+	a.dailyBackoff[day] = st
+	return st.nextTry
 }
 
 func (a *app) dailyBackoffStatus(now time.Time) string {
@@ -2042,6 +2242,27 @@ func (a *app) attempted(day string) bool {
 	return slices.Contains(a.tried, day)
 }
 
+// isDailyTriedKey reports whether k is a bare day key used by a daily attempt;
+// other kinds use a "kind@period" prefix.
+func isDailyTriedKey(k string) bool {
+	_, err := time.Parse("2006-01-02", k)
+	return err == nil
+}
+
+// forcedDailyReruns returns the days explicitly queued for a forced reread.
+func (a *app) forcedDailyReruns() map[string]bool {
+	out := map[string]bool{}
+	if a == nil || a.c == nil || a.c.St == nil {
+		return out
+	}
+	a.withStateNonBlocking(func(s *store.State) {
+		for _, day := range s.ForceReruns {
+			out[day] = true
+		}
+	})
+	return out
+}
+
 func (a *app) ran(kind, period string) bool {
 	done := false
 	a.withStateNonBlocking(func(s *store.State) {
@@ -2077,6 +2298,13 @@ func (a *app) ran(kind, period string) bool {
 // startupDailyShouldYield reports whether this process's first tick has a daily pass to catch up or resume. The
 // first fast-path run then waits briefly so it does not compete with Stage 1 for hub connections and memory.
 func (a *app) startupDailyShouldYield(now time.Time, yesterday string) bool {
+	if days := a.pendingUnfinishedDailyDays(now); len(days) > 0 {
+		for _, day := range days {
+			if !a.dailyInBackoff(day, now) {
+				return true
+			}
+		}
+	}
 	dailyAtStr, _ := a.scheduleTimes()
 	dailyAt, enabled := curate.ParseScheduleTime(dailyAtStr, now, a.c.Loc)
 	if !enabled || now.Before(dailyAt) {
@@ -2137,8 +2365,10 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 		loc = time.UTC
 	}
 	yesterday := nowFn().In(loc).AddDate(0, 0, -1).Format("2006-01-02")
-	scheduledDaily := kind == "daily" && period == yesterday && !a.ran("daily", period)
-	rerun := kind == "backfill" || kind == "synth" || kind == "daily" && period != yesterday
+	forced := a.forcedDailyReruns()[period]
+	unfinished := slices.Contains(a.pendingUnfinishedDailyDays(nowFn().In(loc)), period) || slices.Contains(a.owedDays(), period)
+	scheduledDaily := kind == "daily" && !a.ran("daily", period) && !forced && (period == yesterday || unfinished)
+	rerun := kind == "backfill" || kind == "synth" || kind == "daily" && !scheduledDaily
 	if rerun {
 		runCtx = model.WithPriority(model.WithClass(runCtx, model.ClassRerun), model.PriorityLow)
 	}
@@ -2209,11 +2439,15 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 			_, err = a.c.RunWeekly(runCtx, period, false)
 		}
 		rawErr := err
+		checkpointPending := kind == "daily" && a.hasPendingDailyCheckpoint(period)
+		finishNow := nowFn().In(loc)
 		a.finishRun(func() {
 			a.lastErr = ""
-			if errors.Is(rawErr, context.Canceled) {
-				// A pass stopped by a drain was not a try: once the drain is over the tick starts it again, from its
-				// checkpoint, without waiting for the next start of the process.
+			if errors.Is(rawErr, context.Canceled) || errors.Is(rawErr, curate.ErrBackgroundPaused) ||
+				errors.Is(rawErr, model.ErrPaused) || errors.Is(rawErr, pressure.ErrSuspended) {
+				// A drain, a user pause, a model hold or host pressure did not consume
+				// this day's attempt. This matters after midnight too: an older unfinished
+				// formal day must not remain permanently blocked by its process-local key.
 				key := triedKey(kind, period)
 				a.tried = slices.DeleteFunc(a.tried, func(k string) bool { return k == key })
 			}
@@ -2237,15 +2471,31 @@ func (a *app) start(ctx context.Context, kind, period string) bool {
 				log.Printf("enkeep-memory %s %s: waits for the hub's hold: %v", kind, period, err)
 				err = nil
 			}
-			if scheduledDaily {
+			if kind == "daily" {
+				interrupted := errors.Is(rawErr, context.Canceled) ||
+					errors.Is(rawErr, curate.ErrBackgroundPaused) ||
+					errors.Is(rawErr, model.ErrPaused) ||
+					errors.Is(rawErr, curate.ErrModelDown) ||
+					errors.Is(rawErr, model.ErrUnavailable) ||
+					errors.Is(rawErr, convsrc.ErrAway) ||
+					errors.Is(rawErr, pressure.ErrSuspended)
 				switch {
-				case rawErr == nil:
-					a.clearDailyBackoffLocked(period)
-				case err != nil && !errors.Is(rawErr, curate.ErrModelDown) && !errors.Is(rawErr, context.Canceled):
-					attempts, wait, nextTry := a.recordDailyFailureLocked(period, nowFn(), errors.Is(rawErr, curate.ErrDailyReadRefusedRetry))
+				case interrupted:
+					// Interruption, pause, model unavailability and host pressure
+					// keep their existing retry handling and never add a failure.
+				case rawErr != nil && (scheduledDaily || checkpointPending):
+					attempts, wait, nextTry := a.recordDailyFailureLocked(period, finishNow, errors.Is(rawErr, curate.ErrDailyReadRefusedRetry))
 					a.lastErr = fmt.Sprintf("%s %s：%v（第 %d 次失败，%s 后重试）", kind, period, err, attempts, wait)
 					log.Printf("enkeep-memory %s %s: %v (backoff %s, failure #%d, next try %s)", kind, period, err, wait, attempts, nextTry.In(loc).Format("15:04:05"))
 					return
+				case rawErr == nil && checkpointPending:
+					// A graceful stop (for example the Stage 6 yield) left work
+					// pending. Wait the first tier without counting a failure.
+					nextTry := a.holdDailyBackoffLocked(period, finishNow)
+					log.Printf("enkeep-memory %s %s: checkpoint unfinished after a clean stop; retry at %s without increasing failures",
+						kind, period, nextTry.In(loc).Format("15:04:05"))
+				case rawErr == nil:
+					a.clearDailyBackoffLocked(period)
 				}
 			}
 			if err != nil {
@@ -2732,6 +2982,7 @@ func (a *app) event(ctx context.Context, method string, params json.RawMessage) 
 		}
 		if len(params) > 0 && json.Unmarshal(params, &ev) == nil {
 			rb := strings.TrimSpace(ev.Rulebook)
+			a.logLedgerChangedEvent(ledgerStatusClass(ev.Status), rb == "")
 			if rb != "" {
 				a.invalidateRulebookCache(rb)
 			} else {
@@ -2743,6 +2994,11 @@ func (a *app) event(ctx context.Context, method string, params json.RawMessage) 
 				a.handleHubMarkWrong(ctx, ev.ID, ev.RecordID, ev.Text, ev.Reason)
 			}
 		} else {
+			statusClass := "malformed"
+			if len(params) == 0 {
+				statusClass = "empty"
+			}
+			a.logLedgerChangedEvent(statusClass, true)
 			a.invalidateRulebookCache("")
 		}
 	}
@@ -3839,8 +4095,9 @@ type tombstoneHealthSummary struct {
 
 func stripMemoryIDPrefix(id string) string {
 	id = strings.TrimSpace(id)
-	id = strings.TrimPrefix(id, "memory-extension:")
-	id = strings.TrimPrefix(id, "id:")
+	for _, pre := range []string{"memory-extension:", "id:", "pt:", "led:", "st:", "ov:", "graph:", "ledger:", "portrait:"} {
+		id = strings.TrimPrefix(id, pre)
+	}
 	return strings.TrimSpace(id)
 }
 
@@ -4048,6 +4305,9 @@ func (a *app) markWrongAndSyncLineageLocked(ids []string, markedBy, reason strin
 						ref = strings.TrimSpace(e.LedgerRef)
 					}
 				}
+				if !slices.Contains(evIDs, cl.ID) {
+					evIDs = append(evIDs, cl.ID)
+				}
 				specs = append(specs, lineageSpec{
 					LedgerRef:   ref,
 					EvidenceIDs: evIDs,
@@ -4055,6 +4315,60 @@ func (a *app) markWrongAndSyncLineageLocked(ids []string, markedBy, reason strin
 					OriginID:    cl.ID,
 				})
 				markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", cl.ID, cut(cl.Shown(), 60)))
+				continue
+			}
+		}
+		if a.ov != nil {
+			if ovSnap := a.ov.Snapshot(); ovSnap != nil {
+				if p := ovSnap.Patterns[id]; p != nil && p.Used() && p.Withdrawn == "" {
+					evIDs := slices.Clone(p.EvidenceIDs)
+					if !slices.Contains(evIDs, p.ID) {
+						evIDs = append(evIDs, p.ID)
+					}
+					txt := overviewPatternText(p)
+					specs = append(specs, lineageSpec{
+						LedgerRef:   p.ID,
+						EvidenceIDs: evIDs,
+						Text:        txt,
+						OriginID:    p.ID,
+					})
+					markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", p.ID, cut(txt, 60)))
+					continue
+				}
+			}
+		}
+		if a.c != nil {
+			if views, _ := a.c.StancesSnapshot(); len(views) > 0 {
+				var matchedStance *entry.StanceExportView
+				for i := range views {
+					if views[i].ID == id {
+						matchedStance = &views[i]
+						break
+					}
+				}
+				if matchedStance != nil {
+					txt := strings.TrimSpace(matchedStance.Text)
+					specs = append(specs, lineageSpec{
+						LedgerRef:   matchedStance.ID,
+						EvidenceIDs: []string{matchedStance.ID},
+						Text:        txt,
+						OriginID:    matchedStance.ID,
+					})
+					markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", matchedStance.ID, cut(txt, 60)))
+					continue
+				}
+			}
+		}
+		if a.c.St.S.Graph != nil {
+			if ga := a.c.St.S.Graph.Assertions[id]; ga != nil && ga.Status == "active" && strings.TrimSpace(ga.ValidTo) == "" {
+				txt := strings.TrimSpace(ga.P)
+				specs = append(specs, lineageSpec{
+					LedgerRef:   ga.ID,
+					EvidenceIDs: []string{ga.ID},
+					Text:        txt,
+					OriginID:    ga.ID,
+				})
+				markedLabels = append(markedLabels, fmt.Sprintf("%s (%s)", ga.ID, cut(txt, 60)))
 				continue
 			}
 		}
@@ -4332,6 +4646,28 @@ func buildServeGraphHotIndex(st *store.State) *store.GraphHotIndex {
 
 const readWithLedgersMaxWait = 250 * time.Millisecond
 
+func domainsContain(domains []store.LedgerDomain, want store.LedgerDomain) bool {
+	for _, d := range domains {
+		if d == want {
+			return true
+		}
+	}
+	return false
+}
+
+// sanitizeDegradedProposalFallback strips slimmed proposal summaries when a
+// caller explicitly requested LedgerDomainProposals but ledger hydration failed,
+// so stripped proposals (Change == nil) are never fed to proposalDirection or
+// batchConfirmSections.
+func sanitizeDegradedProposalFallback(st *store.State, domains []store.LedgerDomain) *store.State {
+	if st == nil || !domainsContain(domains, store.LedgerDomainProposals) || !st.ProposalsSlimmed() {
+		return st
+	}
+	cp := *st
+	cp.Proposals = nil
+	return &cp
+}
+
 // readWithLedgersChecked acquires a read projection populated with domains, waiting briefly
 // for Store.mu so short lock contention never silently returns empty ledgers. When Store.mu
 // stays busy past the bounded deadline, it reports busy=true (and for read-only callers still
@@ -4351,12 +4687,12 @@ func (a *app) readWithLedgersChecked(domains ...store.LedgerDomain) (*store.Stat
 		st, done := a.read()
 		hydrated, err := store.LoadReadOnlyLedgers(a.c.St.Dir, st, domains...)
 		if err == nil && hydrated != nil {
-			return hydrated, done, true
+			return sanitizeDegradedProposalFallback(hydrated, domains), done, true
 		}
 		if err != nil {
 			a.logf("enkeep-memory: readWithLedgers(%v): disk fallback failed after lock timeout: %v", domains, err)
 		}
-		return st, done, true
+		return sanitizeDegradedProposalFallback(st, domains), done, true
 	}
 	rel, err := a.c.St.AcquireLedger(domains...)
 	if err != nil {
@@ -4364,14 +4700,14 @@ func (a *app) readWithLedgersChecked(domains ...store.LedgerDomain) (*store.Stat
 		st, done := a.read()
 		hydrated, rerr := store.LoadReadOnlyLedgers(a.c.St.Dir, st, domains...)
 		if rerr == nil && hydrated != nil {
-			return hydrated, done, true
+			return sanitizeDegradedProposalFallback(hydrated, domains), done, true
 		}
 		if rerr != nil {
 			a.logf("enkeep-memory: readWithLedgers(%v): acquire failed (%v) and disk fallback failed: %v", domains, err, rerr)
 		} else {
 			a.logf("enkeep-memory: readWithLedgers(%v): acquire failed: %v", domains, err)
 		}
-		return st, done, true
+		return sanitizeDegradedProposalFallback(st, domains), done, true
 	}
 	st := a.c.St.ReadProjection(time.Now())
 	rel()
@@ -4382,4 +4718,41 @@ func (a *app) readWithLedgersChecked(domains ...store.LedgerDomain) (*store.Stat
 func (a *app) readWithLedgers(domains ...store.LedgerDomain) (*store.State, func()) {
 	st, done, _ := a.readWithLedgersChecked(domains...)
 	return st, done
+}
+
+// readWithItems acquires a read projection populated with legacy v3 Items on
+// demand when lazy ledgers or the items sidecar omit Items from the published
+// serving snapshot. When items-v3.json exists, it reads the committed sidecar
+// directly via LoadReadOnlyItems without acquiring Store.mu or rewriting disk,
+// logging and returning any load error so callers render a load failure rather
+// than a misleading empty list.
+func (a *app) readWithItems() (*store.State, func(), error) {
+	if a.c == nil || a.c.St == nil || (!a.c.St.LazyLedgersActive() && !a.c.St.HasItemsSidecar()) {
+		st, done := a.read()
+		return st, done, nil
+	}
+	if a.c.St.HasItemsSidecar() {
+		st, done := a.read()
+		items, err := store.LoadReadOnlyItems(a.c.St.Dir)
+		if err != nil {
+			log.Printf("enkeep-memory: read-only items load failed: %v", err)
+			return st, done, err
+		}
+		cp := *st
+		cp.Items = items
+		return &cp, done, nil
+	}
+	deadline := time.Now().Add(readWithLedgersMaxWait)
+	locked := a.c.St.TryLock()
+	for !locked && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+		locked = a.c.St.TryLock()
+	}
+	if !locked {
+		st, done := a.read()
+		return st, done, nil
+	}
+	st := a.c.St.ReadProjection(time.Now())
+	a.c.St.Unlock()
+	return st, func() {}, nil
 }

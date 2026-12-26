@@ -77,9 +77,13 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		rejectTodoListCache(ctx)
 		return todoProjection{err: err}
 	}
-	reposByTodo := s.populateTodoRepoGates(ctx, list)
-	populateTodoItemTypes(list, reposByTodo)
 	queueIDs := todoQueuedPlanIDs(list)
+	reposByTodo, err := s.openTodoRepositories(ctx, queueIDs)
+	if err != nil {
+		return todoProjection{err: err}
+	}
+	populateTodoRepoGates(list, reposByTodo)
+	populateTodoItemTypes(list, reposByTodo)
 	targets := s.populateTodoReadiness(ctx, list, states, bounded, queueIDs)
 	if err := s.populateTodoStartWaits(ctx, list, states, now, bounded, queueIDs); err != nil {
 		return todoProjection{err: err}
@@ -134,15 +138,16 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(deliveryGateOf(cfg), mode) == deliveryGateLive
 	}
 	b.mu.Unlock()
-	manager := s.taskManagerID()
+	manager, lang := s.taskManagerID(), string(i18n.From(ctx).Or(s.lang(ctx)))
 	visitTask := func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
-		task := taskview.Summary(manager, &facts[i], view, wait, blocker != "")
-		task.RolePipeline = rolepipeline.ReconciledSummary(p.tasks[i].summary.RolePipeline, view, wait)
+		task := taskview.SummaryAt(manager, &facts[i], view, wait, blocker != "", now)
+		task.RolePipeline = rolepipeline.ReconciledSummaryIn(p.tasks[i].summary.RolePipeline, view, wait, lang)
+		taskview.ApplyPipelineAttention(&task, task.RolePipeline)
 		task.Wait = taskview.NameBlockedBy(task.Wait, list[i].ActiveBlockers, nil)
-		p.tasks[i].summary, p.tasks[i].view, p.tasks[i].wait, p.tasks[i].nextChangeAt = task, view, wait, view.NextChangeAt
+		p.tasks[i].summary, p.tasks[i].view, p.tasks[i].wait, p.tasks[i].nextChangeAt = task, view, wait, projection.NextChangeBoundary(view.NextChangeAt, &facts[i], now)
 	}
 	projection.VisitReadRows(facts, now, legacy, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, blocker assistantwire.TodoBlockerID) {
-		list[i].RolePipeline = rolepipeline.ReconciledSummary(list[i].RolePipeline, view, wait)
+		list[i].RolePipeline = rolepipeline.ReconciledSummaryIn(list[i].RolePipeline, view, wait, lang)
 		p.views[i], p.waits[i], p.sections[i] = view, wait, section
 		if inputs != nil {
 			inputs.Deadline(view.NextChangeAt)
@@ -214,11 +219,7 @@ func (s *Service) readTodoDisplays(ctx context.Context, list []listedTodo, now t
 	if !ok || len(list) == 0 {
 		return nil, nil
 	}
-	ids := make([]string, len(list))
-	for i := range list {
-		ids[i] = list[i].ID
-	}
-	states, err := records.States(ctx, &s.todos.mu, &s.todos.history, st, ids)
+	states, err := records.States(ctx, &s.todos.mu, &s.todos.history, st, todoQueuedPlanIDs(list))
 	if err != nil {
 		return nil, err
 	}
@@ -569,19 +570,13 @@ func (s *Service) resolveBlockerTodos(ctx context.Context, targets map[wireids.T
 	return targets
 }
 
-// populateTodoRepoGates computes and attaches the weakest-link Target Repo delivery gate summary
-// to each listed to-do that has bound repositories, and returns the loaded repository bindings by to-do ID.
-func (s *Service) populateTodoRepoGates(ctx context.Context, list []listedTodo) map[string][]repository.TaskRepository {
-	reposByTodo := s.loadOpenTodoRepositories(ctx, todoQueuedPlanIDs(list))
-	if len(reposByTodo) == 0 {
-		return reposByTodo
-	}
+// populateTodoRepoGates attaches the delivery gate from the same bindings used by the task list.
+func populateTodoRepoGates(list []listedTodo, reposByTodo map[string][]repository.TaskRepository) {
 	for i := range list {
 		if bound := reposByTodo[list[i].ID]; len(bound) > 0 {
 			list[i].RepoGate = projectRepoGate(list[i].Todo, bound)
 		}
 	}
-	return reposByTodo
 }
 
 func buildRepoGateInputs(t Todo, bound []repository.TaskRepository) []repoGateRepo {
@@ -704,7 +699,9 @@ func (s *Service) todoRunsForRows(ctx context.Context, list []listedTodo) todoRu
 	}
 	runs := s.readTodoRunInputs(ctx, want)
 	if len(want) != 0 {
-		observeTodoListInput(ctx, runs, func(ctx context.Context) todoRunInputs { return s.readTodoRunInputs(ctx, want) })
+		observeTodoListInput(ctx, todolist.RunInputsDigest(ctx, runs.sessions, runs.failed, runs.cards), todolist.RunInputsDigestOf(func(ctx context.Context) todoRunInputs { return s.readTodoRunInputs(ctx, want) }, func(r todoRunInputs) (map[[2]string]proto.Session, map[string]bool, map[[2]string][]proto.Interaction) {
+			return r.sessions, r.failed, r.cards
+		}))
 	}
 	return runs
 }
@@ -916,7 +913,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 		CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason, DirectCancel: t.directCancel, Quiet: t.Quiet, PRURL: t.PRURL, WaitingKind: t.WaitingKind,
 		Phase: t.Phase, WaitState: t.WaitState, RuntimeAt: t.runtimeAt, ObservedDeploymentWait: t.observedDeploymentWait(),
 		DueAt: t.DueAt, DueDate: t.DueDate, Priority: t.Priority, OwnerRequested: t.OwnerRequested, OwnerPriorityOverride: t.OwnerPriorityOverride, Project: t.Project, Kind: t.Kind, SeenAt: t.SeenAt,
-		PartOf: t.PartOf, After: slices.Clone(t.After), ExternalRun: cloneExternalRun(t.ExternalRun), StateRevision: t.StateRevision, Loc: loc, WaitingOn: t.WaitingOn}
+		PartOf: t.PartOf, After: slices.Clone(t.After), ExternalRun: cloneExternalRun(t.ExternalRun), StateRevision: t.StateRevision, Loc: loc, WaitingOn: t.WaitingOn, LifecycleState: t.LifecycleState, ExpiresAt: t.ExpiresAt, AskTodo: isAskTodo(t.ID)}
 	f.RepoGate = repoGateProjection(t.RepoGate)
 	if o := t.Orphaned; o != nil {
 		f.OrphanReason, f.OrphanSince = o.Reason, o.Since
@@ -976,9 +973,10 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 				Recommend: r.Recommend}
 		}
 		if v.Progress != nil {
-			f.Supervision.Progress = &projection.Progress{At: v.Progress.At}
+			f.Supervision.Progress = &projection.Progress{Kind: v.Progress.Kind, At: v.Progress.At}
 		}
 	}
+	f.Check = t.Check
 	if p := t.PRStatus; p != nil {
 		f.PRStatus = &projection.PRStatus{URL: p.URL, Title: p.Title, State: p.State, Draft: p.Draft,
 			Review: p.Review, Checks: p.Checks, Conflicts: p.Conflicts, CheckedAt: p.CheckedAt}

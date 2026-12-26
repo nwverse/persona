@@ -3,6 +3,7 @@
 (nwverse/persona server/internal/extension/schema_test.go). Run: python3 -I scripts/test-config-form.py."""
 import importlib.util
 import json
+import math
 import pathlib
 import unittest
 
@@ -180,6 +181,32 @@ class SubsetTests(unittest.TestCase):
         self.assertIn("g.n", err)
         self.assertIn("connection, channel, inbox or advanced", err)
 
+    def test_model_and_effort_sibling_links(self):
+        good = {"type": "object", "properties": {
+            "routes": {
+                "type": "array",
+                "maxItems": 32,
+                "default": [],
+                "items": {
+                    "type": "object",
+                    "required": ["prefix"],
+                    "properties": {
+                        "prefix": {"type": "string"},
+                        "launcher": {"type": "string", "format": "launcher"},
+                        "machine": {"type": "string", "format": "machine"},
+                        "model": {"type": "string", "format": "model", "x-launcher-field": "launcher", "x-machine-field": "machine"},
+                        "effort": {"type": "string", "format": "effort", "x-model-field": "model"},
+                    },
+                },
+            }
+        }}
+        self.assertEqual(refused(good), "")
+        self.assertNotEqual(refused({"type": "object", "properties": {"model": {"type": "string", "format": "model"}}}), "")
+        self.assertNotEqual(refused({"type": "object", "properties": {
+            "launcher": {"type": "string", "format": "launcher"},
+            "effort": {"type": "string", "format": "effort", "x-model-field": "launcher"},
+        }}), "")
+
 
 class ConfiguredTests(unittest.TestCase):
     def schema(self, **field):
@@ -197,6 +224,202 @@ class ConfiguredTests(unittest.TestCase):
     def test_a_secret_hint_is_one_the_hub_knows(self):
         self.assertEqual(refused(None, {"secrets": [{"name": "key", "hint": "last4"}]}), "")
         self.assertIn("hint", refused(None, {"secrets": [{"name": "key", "hint": "first4"}]}))
+
+
+class ValidationBoundsAndTypeTests(unittest.TestCase):
+    def test_non_finite_floats_are_refused_without_crashing(self):
+        non_finite = (math.nan, math.inf, -math.inf)
+        for field_type in ("integer", "number"):
+            for bad in non_finite:
+                with self.subTest(kind="default", field_type=field_type, value=bad):
+                    schema = {"type": "object", "properties": {
+                        "n": {"type": field_type, "minimum": 0, "maximum": 10, "default": bad}}}
+                    self.assertIn("not a number", refused(schema))
+                with self.subTest(kind="enum", field_type=field_type, value=bad):
+                    schema = {"type": "object", "properties": {
+                        "n": {"type": field_type, "enum": [bad]}}}
+                    self.assertIn("not a number", refused(schema))
+                for bound in ("minimum", "maximum"):
+                    with self.subTest(kind=bound, field_type=field_type, value=bad):
+                        schema = {"type": "object", "properties": {
+                            "n": {"type": field_type, bound: bad}}}
+                        self.assertIn("%s: a number" % bound, refused(schema))
+                with self.subTest(kind="value_error", field_type=field_type, value=bad):
+                    field = {"type": field_type, "minimum": 0, "maximum": 10}
+                    self.assertEqual(config_form.value_error(field, bad), "not a number")
+
+        # Finite values, integer-valued floats, and very large ints remain accepted without OverflowError.
+        big = 10 ** 400
+        for field, value in (
+            ({"type": "integer", "minimum": 0, "maximum": 10}, 0),
+            ({"type": "integer", "minimum": 0, "maximum": 10}, -0.0),
+            ({"type": "integer", "minimum": 0, "maximum": 10}, 3.0),
+            ({"type": "integer", "minimum": 0}, big),
+            ({"type": "number", "minimum": 0, "maximum": 1}, 0.5),
+            ({"type": "number", "minimum": 0}, big),
+        ):
+            with self.subTest(kind="valid_finite", field=field, value=value):
+                self.assertEqual(config_form.value_error(field, value), "")
+        self.assertEqual(refused({"type": "object", "properties": {"n": {"type": "integer", "minimum": 0, "maximum": big, "default": big}}}), "")
+        self.assertEqual(config_form.value_error({"type": "integer"}, 1.5), "not a whole number")
+
+    def test_uri_validation_rejects_malformed_uris_without_crashing(self):
+        valid_uris = (
+            "https://example.com",
+            "http://127.0.0.1:3425",
+            "http://[::1]:8080/path",
+            "https://user:pass@example.com:443/a?b=1#c",
+            "https://example.com:/path",
+        )
+        invalid_uris = (
+            "http://[::1",
+            "http://[::1]]",
+            "https://example.com:notaport",
+            "https://example.com:99999",
+            "https://example.com:-1",
+            "https://example.com:1:2",
+            "http://@",
+            "http://:80",
+            "http://[]",
+            "http://example.com\n",
+            "http://example.com\r\n",
+            "nope",
+            "mailto:a@b.com",
+        )
+        field = {"type": "string", "format": "uri"}
+        for uri in valid_uris:
+            with self.subTest(valid=uri):
+                self.assertEqual(config_form.value_error(field, uri), "")
+                self.assertEqual(refused({"type": "object", "properties": {
+                    "u": {"type": "string", "format": "uri", "default": uri}}}), "")
+        for uri in invalid_uris:
+            with self.subTest(invalid=uri):
+                self.assertEqual(config_form.value_error(field, uri), "not a URI")
+                self.assertIn("not a URI", refused({"type": "object", "properties": {
+                    "u": {"type": "string", "format": "uri", "default": uri}}}))
+                self.assertIn("not a URI", refused({"type": "object", "properties": {
+                    "u": {"type": "string", "format": "uri", "enum": [uri]}}}))
+
+    def test_enum_and_unique_items_distinguish_bool_from_numbers(self):
+        # Direct JSON-typed deep equality checks.
+        for a, b, want in (
+            (True, True, True),
+            (False, False, True),
+            (True, False, False),
+            (True, 1, False),
+            (True, 1.0, False),
+            (False, 0, False),
+            (False, 0.0, False),
+            (1, 1.0, True),
+            (0, -0.0, True),
+            ({"k": True}, {"k": 1}, False),
+            ({"k": False}, {"k": 0}, False),
+            ({"k": 1}, {"k": 1.0}, True),
+            ({"a": 1, "b": True}, {"b": True, "a": 1.0}, True),
+            ({"a": 1, "b": True}, {"b": 1, "a": 1}, False),
+            ([True, 0], [1, False], False),
+            ([1, [True, {"v": False}]], [1.0, [True, {"v": False}]], True),
+            ([1, [True, {"v": False}]], [1.0, [1, {"v": 0}]], False),
+            (math.nan, math.nan, False),
+        ):
+            with self.subTest(eq=(a, b)):
+                self.assertIs(config_form._json_equal(a, b), want)
+
+        # Enum must never confuse booleans with 0/1, while treating 1 and 1.0 as equal numbers.
+        for field, value, want in (
+            ({"type": "integer", "enum": [True]}, 1, "not one of its choices"),
+            ({"type": "integer", "enum": [False]}, 0, "not one of its choices"),
+            ({"type": "number", "enum": [True]}, 1.0, "not one of its choices"),
+            ({"type": "number", "enum": [False]}, 0.0, "not one of its choices"),
+            ({"type": "boolean", "enum": [0, 1]}, True, "not one of its choices"),
+            ({"type": "boolean", "enum": [0, 1]}, False, "not one of its choices"),
+            ({"type": "integer", "enum": [0, 1]}, True, "not a number"),
+            ({"type": "integer", "enum": [0, 1]}, False, "not a number"),
+            ({"type": "number", "enum": [1]}, 1.0, ""),
+            ({"type": "integer", "enum": [1.0]}, 1, ""),
+            ({"type": "boolean", "enum": [True]}, True, ""),
+        ):
+            with self.subTest(enum_case=(field, value)):
+                self.assertEqual(config_form.value_error(field, value), want)
+
+        self.assertIn("not a number", refused({"type": "object", "properties": {
+            "n": {"type": "integer", "enum": [True]}}}))
+        self.assertIn("not a number", refused({"type": "object", "properties": {
+            "n": {"type": "number", "oneOf": [{"const": False, "title": "zero"}]}}}))
+
+        # uniqueItems distinguishes booleans from 0/1 even inside nested objects and lists, while catching 1 vs 1.0.
+        # Object-list schema where an object holds both boolean and numeric fields.
+        obj_list = {
+            "type": "array",
+            "maxItems": 4,
+            "uniqueItems": True,
+            "items": {
+                "type": "object",
+                "fields": [
+                    {"name": "flag", "type": "boolean", "required": False},
+                    {"name": "n", "type": "number", "required": False},
+                ],
+            },
+        }
+        self.assertEqual(config_form.value_error(obj_list, [{"flag": True, "n": 1}, {"flag": False, "n": 0}]), "")
+        self.assertEqual(config_form.value_error(obj_list, [{"n": 1}, {"n": 1.0}]), "item 2 is a duplicate")
+        self.assertEqual(
+            config_form.value_error(obj_list, [{"flag": True, "n": 1}, {"n": 1.0, "flag": True}]),
+            "item 2 is a duplicate",
+        )
+        # Nested dict/list structures with mixed bool/int/float elements passed through uniqueItems.
+        # Use a pass-through item field (unknown type skips item-type check) to isolate uniqueItems equality.
+        raw_unique = {"type": "array", "uniqueItems": True, "items": {"type": "_any"}}
+        for distinct in (
+            [True, 1],
+            [False, 0],
+            [True, 1.0],
+            [False, 0.0],
+            [{"v": True}, {"v": 1}],
+            [{"v": False}, {"v": 0}],
+            [[True], [1]],
+            [[{"a": False}], [{"a": 0}]],
+        ):
+            with self.subTest(distinct=distinct):
+                self.assertEqual(config_form.value_error(raw_unique, distinct), "")
+        for dup in (
+            [True, True],
+            [False, False],
+            [1, 1.0],
+            [{"v": 1}, {"v": 1.0}],
+            [[{"a": True, "b": 0}], [{"b": 0.0, "a": True}]],
+        ):
+            with self.subTest(dup=dup):
+                self.assertEqual(config_form.value_error(raw_unique, dup), "item 2 is a duplicate")
+
+        # Full schema check for object-list default with uniqueItems.
+        obj_list_schema = {"type": "object", "properties": {"rows": {
+            "type": "array", "maxItems": 4, "uniqueItems": True,
+            "items": {"type": "object", "properties": {
+                "flag": {"type": "boolean"}, "n": {"type": "number"}}},
+            "default": [{"flag": True, "n": 1}, {"flag": True, "n": 1.0}],
+        }}}
+        self.assertIn("duplicate", refused(obj_list_schema))
+
+    def test_contradictory_bounds_are_refused(self):
+        for field, needle in (
+            ({"type": "integer", "minimum": 10, "maximum": 5}, "minimum: no more than maximum"),
+            ({"type": "number", "minimum": 1.5, "maximum": 1.0}, "minimum: no more than maximum"),
+            ({"type": "string", "minLength": 5, "maxLength": 3}, "minLength: no more than maxLength"),
+            ({"type": "array", "items": {"type": "string"}, "minItems": 4, "maxItems": 2}, "minItems: no more than maxItems"),
+            ({"type": "array", "items": {"type": "object", "properties": {"a": {"type": "string"}}}, "minItems": 4, "maxItems": 2}, "minItems: no more than maxItems"),
+        ):
+            with self.subTest(bad_bounds=field):
+                self.assertIn(needle, refused({"type": "object", "properties": {"x": field}}))
+
+        for field in (
+            {"type": "integer", "minimum": 5, "maximum": 5, "default": 5},
+            {"type": "number", "minimum": 1.5, "maximum": 1.5, "default": 1.5},
+            {"type": "string", "minLength": 3, "maxLength": 3, "default": "abc"},
+            {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2, "default": ["a", "b"]},
+        ):
+            with self.subTest(equal_bounds=field):
+                self.assertEqual(refused({"type": "object", "properties": {"x": field}}), "")
 
 
 if __name__ == '__main__':

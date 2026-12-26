@@ -870,7 +870,8 @@ export interface RepositoryProviderItem {
   name: string;
   /**
    * The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or wildcard,
-   * not an IP address, and not a host the built-in GitHub and GitLab read.
+   * not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github and gitlab,
+   * from the official market (the hub checks its signature).
    */
   hosts: string[];
   /**
@@ -3260,7 +3261,8 @@ export function parseLarkTokenType(raw: string): LarkTokenType | UnknownLarkToke
 /**
  * lark_tokens.tenant's parameters: the app whose tenant access token the hub needs now (it keeps the answer until
  * expires_in runs out, then asks again). Only the manager calls it. domain is the open platform's base URL the hub
- * calls with the token: https://open.feishu.cn, https://open.larksuite.com or a private deployment's.
+ * calls with the token: https://open.feishu.cn/ or https://open.larksuite.com/ for the public endpoints, or a private
+ * deployment URL.
  */
 export interface LarkTenantTokenParams {
   contribution: string;
@@ -8981,6 +8983,12 @@ export interface ChannelMessage {
   /** Opaque topic or thread identifier within chat_id for conversation routing. */
   topic_id?: string;
   /**
+   * For a verified visitor request inside a group topic, the chat app id of the topic root message; for a group
+   * message outside a topic, the request's own id. Routing metadata for the isolated visitor session; never owner
+   * context.
+   */
+  topic_root?: string;
+  /**
    * Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
    * instructions.
    */
@@ -9079,6 +9087,10 @@ export interface ChannelGuestIdentity {
   version: number;
   sender_id: string;
   chat_id: string;
+  /**
+   * How the visitor request was triggered: an explicit agent prefix, a verified mention, or (version 2 with the
+   * plain-DM opt-in enabled) an ordinary direct message.
+   */
   trigger: string;
   request_id: string;
 }
@@ -9423,7 +9435,9 @@ export interface KBEntryRef {
  * kb.recent (kb.read): what came in from every source in [since, until), newest first, across kinds: one feed for a
  * curation pass. Read a chat's text with kb.day, anything else with kb.get. With by_modified true, filtering and
  * descending ordering use modified_at (falling back to updated) so redone historical minutes or updated periodic
- * documents are discovered incrementally.
+ * documents are discovered incrementally. With by_observed true, they use max(updated, seen), the first-discovery
+ * time, so documents stored after their own date are found when they arrived; entries without a first-seen timestamp
+ * fall back to updated. by_observed and by_modified cannot both be true (invalid_params).
  */
 export interface KBRecentParams {
   /** An RFC 3339 time. */
@@ -9437,6 +9451,11 @@ export interface KBRecentParams {
   offset?: number;
   /** When true, filter and sort by modified_at (falling back to updated) instead of updated. */
   by_modified?: boolean;
+  /**
+   * When true, filter and sort by max(updated, seen) (first discovery in the KB) instead of updated; entries without
+   * seen fall back to updated. Cannot be combined with by_modified.
+   */
+  by_observed?: boolean;
 }
 
 export interface KBRecentResult {
@@ -14415,6 +14434,216 @@ export interface MemoryLedgerFeedbackResult {
   accepted: number;
   deduped: number;
   rejected?: MemoryFeedbackRejection[];
+}
+
+/**
+ * A stable opaque identifier for one unified memory recall item.
+ */
+export type MemoryRecallItemID = string & { readonly __brand: "MemoryRecallItemID" };
+/** A MemoryRecallItemID from its raw string. */
+export function memoryRecallItemID(raw: string): MemoryRecallItemID {
+  return raw as MemoryRecallItemID;
+}
+
+/**
+ * An open task-type token passed through from the platform to a memory source without platform-side allowlisting.
+ */
+export type MemoryRecallTaskType = string & { readonly __brand: "MemoryRecallTaskType" };
+/** A MemoryRecallTaskType from its raw string. */
+export function memoryRecallTaskType(raw: string): MemoryRecallTaskType {
+  return raw as MemoryRecallTaskType;
+}
+
+/**
+ * An optional subtype token refined by the memory source within a recall item kind.
+ */
+export type MemoryRecallSubKind = string & { readonly __brand: "MemoryRecallSubKind" };
+/** A MemoryRecallSubKind from its raw string. */
+export function memoryRecallSubKind(raw: string): MemoryRecallSubKind {
+  return raw as MemoryRecallSubKind;
+}
+
+/**
+ * Why the platform requested unified memory recall.
+ */
+export type MemoryRecallTrigger = "turn_open" | "phase_shift" | "tool_error" | "miss_retry";
+export const MEMORY_RECALL_TRIGGERS: readonly MemoryRecallTrigger[] = ["turn_open", "phase_shift", "tool_error", "miss_retry"];
+
+/** A MemoryRecallTrigger this app does not know, kept as it came. */
+export interface UnknownMemoryRecallTrigger {
+  unknown: string;
+}
+
+/** A raw MemoryRecallTrigger: one this app knows, or UnknownMemoryRecallTrigger with the raw value. */
+export function parseMemoryRecallTrigger(raw: string): MemoryRecallTrigger | UnknownMemoryRecallTrigger {
+  const known = MEMORY_RECALL_TRIGGERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallTrigger = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Canonical kind of a recalled dynamic memory item. Unknown future values are retained on the wire.
+ */
+export type MemoryRecallKind = "workflow_card" | "tool_pitfall" | "stance_tension" | "rule_scoped" | "entity_fact" | "person_profile";
+export const MEMORY_RECALL_KINDS: readonly MemoryRecallKind[] = ["workflow_card", "tool_pitfall", "stance_tension", "rule_scoped", "entity_fact", "person_profile"];
+
+/** A MemoryRecallKind this app does not know, kept as it came. */
+export interface UnknownMemoryRecallKind {
+  unknown: string;
+}
+
+/** A raw MemoryRecallKind: one this app knows, or UnknownMemoryRecallKind with the raw value. */
+export function parseMemoryRecallKind(raw: string): MemoryRecallKind | UnknownMemoryRecallKind {
+  const known = MEMORY_RECALL_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Lifecycle status of a recalled item. Consumers only inject active items.
+ */
+export type MemoryRecallItemStatus = "active" | "candidate" | "dormant" | "retired";
+export const MEMORY_RECALL_ITEM_STATUSES: readonly MemoryRecallItemStatus[] = ["active", "candidate", "dormant", "retired"];
+
+/** A MemoryRecallItemStatus this app does not know, kept as it came. */
+export interface UnknownMemoryRecallItemStatus {
+  unknown: string;
+}
+
+/** A raw MemoryRecallItemStatus: one this app knows, or UnknownMemoryRecallItemStatus with the raw value. */
+export function parseMemoryRecallItemStatus(raw: string): MemoryRecallItemStatus | UnknownMemoryRecallItemStatus {
+  const known = MEMORY_RECALL_ITEM_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallItemStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Kind of privacy-minimized recall closure feedback.
+ */
+export type MemoryRecallFeedbackKind = "miss_report" | "expand_request";
+export const MEMORY_RECALL_FEEDBACK_KINDS: readonly MemoryRecallFeedbackKind[] = ["miss_report", "expand_request"];
+
+/** A MemoryRecallFeedbackKind this app does not know, kept as it came. */
+export interface UnknownMemoryRecallFeedbackKind {
+  unknown: string;
+}
+
+/** A raw MemoryRecallFeedbackKind: one this app knows, or UnknownMemoryRecallFeedbackKind with the raw value. */
+export function parseMemoryRecallFeedbackKind(raw: string): MemoryRecallFeedbackKind | UnknownMemoryRecallFeedbackKind {
+  const known = MEMORY_RECALL_FEEDBACK_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownMemoryRecallFeedbackKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Compact trigger metadata attached to a recalled item.
+ */
+export interface MemoryRecallTriggerIndex {
+  task_types?: MemoryRecallTaskType[];
+  task_hint?: string;
+  tool_scopes?: string[];
+  error_sigs?: string[];
+  entities?: string[];
+}
+
+/**
+ * One compact dynamic memory item returned by memory.recall.
+ */
+export interface MemoryRecallItem {
+  id: MemoryRecallItemID;
+  text: string;
+  status: MemoryRecallItemStatus;
+  origin_space?: string;
+  standing?: boolean;
+  rank?: number;
+  domain?: MemoryBriefDomain;
+  subjects?: string[];
+  source_ref?: string;
+  updated_at?: string;
+  speaker_verified?: boolean;
+  supersedes?: string;
+  kind: MemoryRecallKind;
+  sub_kind?: MemoryRecallSubKind;
+  triggers?: MemoryRecallTriggerIndex;
+  expand_body?: string;
+  lineage_key?: string;
+  ttl_policy?: string;
+  do_instead?: string;
+  task_type?: MemoryRecallTaskType;
+  steps?: string[];
+  anti_patterns?: string[];
+  verified?: boolean;
+  score?: number;
+}
+
+/**
+ * A content-free closure event optionally returned by memory.recall on miss_retry.
+ */
+export interface MemoryRecallFeedback {
+  session_hash: string;
+  trigger: MemoryRecallTrigger;
+  task_type?: MemoryRecallTaskType;
+  missed_item_id_or_hint?: string;
+  catalog_handle?: string;
+  injected_ids?: MemoryRecallItemID[];
+  kind: MemoryRecallFeedbackKind;
+  day?: string;
+}
+
+/**
+ * memory.recall: a read-only unified recall request across turn_open, phase_shift, tool_error and miss_retry
+ * triggers. The platform fills contribution from the manifest, passes through inferred task_type without
+ * allowlisting, and sets is_owner_private_space to true only when the session is affirmatively verified as the
+ * owner's private personal space.
+ */
+export interface MemoryRecallParams {
+  /** The memory_sources item's id. */
+  contribution: string;
+  session_id?: MemoryBriefSessionID;
+  trigger: MemoryRecallTrigger;
+  domain?: MemoryBriefDomain;
+  space?: string;
+  is_owner_private_space?: boolean;
+  projects?: string[];
+  query?: string;
+  task_type?: MemoryRecallTaskType;
+  tool_scopes?: string[];
+  error_sig?: string;
+  kinds?: MemoryRecallKind[];
+  entities?: string[];
+  exclude_ids?: MemoryRecallItemID[];
+  catalog_handle?: string;
+  item_ids?: MemoryRecallItemID[];
+  /** Dynamic recall byte ceiling requested for this trigger. */
+  max_bytes?: number;
+  /** Caller-side work budget in milliseconds. */
+  budget_ms?: number;
+  tension_active?: boolean;
+}
+
+/**
+ * Bounded unified recall response. items is always an array, including an empty array when nothing matches or when
+ * recall degrades.
+ */
+export interface MemoryRecallResult {
+  items: MemoryRecallItem[];
+  total_bytes: number;
+  degraded?: boolean;
+  warnings?: string[];
+  trace_id?: MemoryTraceID;
+  feedback?: MemoryRecallFeedback;
 }
 
 /**

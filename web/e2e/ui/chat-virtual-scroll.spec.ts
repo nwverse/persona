@@ -820,6 +820,39 @@ test.describe("chat bidirectional virtual scrolling", () => {
     }) });
   });
 
+  test("desktop, reduced motion: a new height or place of what is windowed counts at once", async ({ openVirtualChat }) => {
+    const { page } = await openVirtualChat({ items: conversation(60, { longReplyTurn: 60 }) });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await countAtLeast(page, 60);
+    await expect(page.locator("[data-vblock]").first()).toBeAttached();
+    const moved = await page.evaluate(() => ([
+      ["[data-virtual-transcript]", "height"], ["[data-virtual-row]", "top"], ["[data-virtual-blocks]", "height"], ["[data-vblock]", "top"],
+    ] as const).map(([at, side]) => {
+      const el = document.querySelector<HTMLElement>(at)!, set = el.style[side], was = el.getBoundingClientRect()[side];
+      el.style[side] = `${parseFloat(set) + 40}px`;
+      const by = Math.round(el.getBoundingClientRect()[side] - was);
+      el.style[side] = set;
+      return by;
+    }));
+    expect(moved).toEqual([40, 40, 40, 40]);
+  });
+
+  test("desktop, reduced motion: the message jumped to stays when the row above it grows", async ({ openVirtualChat }) => {
+    const { page } = await openVirtualChat({ path: `/persona/${MAIN_ID}?at=${encodeURIComponent("u30#0")}` });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(page.locator('[data-line="seg:u30#0"] [data-search-hit]')).toBeInViewport();
+    const moved = await page.evaluate(async () => {
+      const row = (turn: number) => document.querySelector<HTMLElement>(`[data-virtual-row][data-line="seg:u${turn}#0"]`)!;
+      const frames = async (n: number) => { for (let i = 0; i < n; i++) await new Promise(requestAnimationFrame); };
+      await frames(12); // within the 1.2 s a jump is held for
+      const was = row(30).getBoundingClientRect().top;
+      (row(29).firstElementChild as HTMLElement).style.paddingTop = "300px";
+      await frames(20);
+      return Math.abs(row(30).getBoundingClientRect().top - was);
+    });
+    expect(moved).toBeLessThanOrEqual(2);
+  });
+
   test("desktop: a code block in a windowed reply draws its title bar above its code", async ({ openVirtualChat }) => {
     const items = conversation(60);
     items.at(-1)!.text = CODE_REPLY;

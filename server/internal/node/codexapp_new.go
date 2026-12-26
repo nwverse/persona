@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -91,7 +92,7 @@ var (
 // Find the chat creation CLI without running shell startup files.
 func codexAppCLIOnDisk() string {
 	if runtime.GOOS == "windows" {
-		if p := bundledCodexAppCLI(); p != "" {
+		if p := codexstart.BundledAppCLI(); p != "" {
 			return p
 		}
 	}
@@ -231,14 +232,14 @@ func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHi
 		}
 	}
 	if err != nil {
-		return s, desktopCreatedError(s, err, false)
+		return s, sessionexec.DesktopCreatedError(s, err, false)
 	}
 	log.Printf("new Codex App chat %s in %s", thread, dir)
 	publicID := n.codexPublicID(home, thread)
 	src := codexSource{home: home, thread: thread, path: rolloutPath(home, thread)}
 	if err := n.finishCreatedCodexAppSettings(ctx, publicID, src); err != nil {
 		log.Printf("new Codex App chat %s: initial settings (%q, %q) did not take: %v", thread, model, effort, err)
-		return s, desktopCreatedError(s, err, false)
+		return s, sessionexec.DesktopCreatedError(s, err, false)
 	}
 	s.Model, s.Effort = model, effort
 	if pick := n.codexAppPickOf(publicID); pick != nil {
@@ -246,7 +247,7 @@ func (n *Node) newCodexAppChat(ctx context.Context, p runtimeStartParams, nameHi
 	}
 	if err := n.sendCodexDesktop(ctx, src, p.Prompt, nil); err != nil {
 		log.Printf("new Codex App chat %s: the first message did not go in: %v", thread, err)
-		return s, desktopCreatedError(s, err, true)
+		return s, sessionexec.DesktopCreatedError(s, err, true)
 	}
 	n.notifyCodex()
 	s.Status = proto.StatusWorking
@@ -436,7 +437,7 @@ func startCodexStdio(ctx context.Context, cli, home, dir string) (*codexStdio, e
 func startCodexStdioWithEnv(ctx context.Context, cli, home, dir string, extraEnv []string) (*codexStdio, error) {
 	ctx, cancel := context.WithTimeout(ctx, codexAppSeedWait)
 	seedEnv := codexstart.ComposeSeedEnv(desktopSeedEnv(os.Environ()), extraEnv, home)
-	program, env, err := codexStartProgram(cli, true, seedEnv)
+	program, env, err := codexstart.StartProgram(cli, true, seedEnv)
 	if err != nil {
 		cancel()
 		return nil, err

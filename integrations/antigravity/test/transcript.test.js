@@ -7,8 +7,10 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { startFakeNode } from '../../runtime-sdk/testing/fake-node.js'
 import { extractBackground } from '../lib/background.js'
-import { readTranscript, readTranscriptSteps, rememberObservedWake, stepsToItems, transcriptVersion } from '../lib/map.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { readTranscript, rememberObservedWake, stepsToItems, transcriptVersion } from '../lib/map.js'
+import { createAgyRuntime } from './fast-timing.mjs'
+
+const readTranscriptSteps = (brain, full) => readTranscript(brain, full).steps
 
 function logs(t) {
   const brain = mkdtempSync(join(tmpdir(), 'agy-transcript-'))

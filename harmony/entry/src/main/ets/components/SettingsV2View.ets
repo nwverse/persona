@@ -130,6 +130,8 @@ function categoryTint(id: SettingsV2CategoryId): ResourceColor {
 
 function categoryWash(id: SettingsV2CategoryId): ResourceColor {
   switch (id) {
+    case 'general': return Colors.needsWash;
+    case 'appearance': return Colors.aiWash;
     case 'notifications': return Colors.dangerWash;
     case 'assistant':
     case 'knowledge':
@@ -333,7 +335,7 @@ function entryLabel(id: string, labelResolver: (page: string) => string): string
 }
 
 function buildVisibilityContext(model: ClientModel): SettingsV2VisibilityContext {
-  const screenSharing = model.machines.some((machine: ResourceRow): boolean => {
+  const screenSharing = model.screenShareModuleAllowed() && model.machines.some((machine: ResourceRow): boolean => {
     const data = machine.data();
     return ['computer', 'browser'].some((service: string): boolean => {
       const capability = Wire.object(data, service);
@@ -491,7 +493,7 @@ export struct SettingsV2ScopeBanner {
           .width(32)
           .height(32)
           .textAlign(TextAlign.Center)
-          .backgroundColor(Colors.ai)
+          .backgroundColor(Colors.action)
           .borderRadius(Tokens.radiusCapsule)
         Circle()
           .width(9)
@@ -799,9 +801,11 @@ export struct SettingsV2CategoryView {
           }
         }
         .cachedCount(5)
+        .scrollBar(BarState.Off)
+        .contentEndOffset(36)
         .width('100%')
         .height('100%')
-        .padding({ left: PhoneStyle.page, right: PhoneStyle.page, top: Tokens.spaceM, bottom: Tokens.spaceXl })
+        .padding({ left: PhoneStyle.page, right: PhoneStyle.page, top: Tokens.spaceM, bottom: Tokens.spaceM })
         .backgroundColor(Colors.listGroup(this.elevated))
         .id('settings_v2.category.' + this.category)
       }
@@ -1040,14 +1044,14 @@ export struct SettingsV2Home {
       Row({ space: Tokens.spaceM }) {
         Stack({ alignContent: Alignment.Center }) {
           SymbolGlyph(categoryIcon(cat.id))
-            .fontSize('17vp')
-            .fontColor([categoryTint(cat.id)])
+            .fontSize(Colors.styleID === 'beautiful' ? '17vp' : '19vp')
+            .fontColor([Colors.styleID === 'beautiful' ? categoryTint(cat.id) : Colors.link])
             .accessibilityLevel('no')
         }
-        .width(34)
-        .height(34)
+        .width(Colors.styleID === 'beautiful' ? 34 : 26)
+        .height(Colors.styleID === 'beautiful' ? 34 : 26)
         .borderRadius(Tokens.radiusControl)
-        .backgroundColor(categoryWash(cat.id))
+        .backgroundColor(Colors.styleID === 'beautiful' ? categoryWash(cat.id) : Color.Transparent)
         .flexShrink(0)
 
         Column({ space: Tokens.spaceXxs }) {
@@ -1067,14 +1071,16 @@ export struct SettingsV2Home {
                 .id('settings_v2.modified_dot.' + cat.id)
             }
           }
-          Text(tr(cat.hintKey))
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
-            .fontColor(Colors.secondary)
-            .maxLines(2)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (!this.elevated) {
+            Text(tr(cat.hintKey))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor(Colors.secondary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
         }
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
@@ -1101,7 +1107,7 @@ export struct SettingsV2Home {
         Divider()
           .color(Colors.divider)
           .strokeWidth(Tokens.divider)
-          .margin({ left: 58 })
+          .margin({ left: Colors.styleID === 'beautiful' ? 58 : 50 })
       }
     }
     .width('100%')
@@ -1118,6 +1124,7 @@ export struct SettingsV2Home {
       (this.modifiedCategories.has(cat.id) ? ' · ' + tr('settings_v2_modified_badge') : '') +
       (cat.isHubRow ? ' · ' + this.hubBadge().label : '')
     )
+    .accessibilityDescription(tr(cat.hintKey))
     .onClick(() => {
       Haptics.tap();
       this.openCategory(cat.id);
@@ -1717,11 +1724,11 @@ export struct SettingsV2Home {
             ForEach(this.sections, (section: SettingsV2GroupSection) => {
               ListItem() {
                 Column() {
-                  if (section.group.assistantScoped) {
+                  if (section.group.assistantScoped && section.group.id === this.firstScopedGroupId()) {
                     SettingsV2ScopeBanner({
                       model: this.model,
                       elevated: this.elevated,
-                      showSwitcher: section.group.id === this.firstScopedGroupId()
+                      showSwitcher: true
                     })
                   }
                   PersonaSectionLabel({ text: tr(section.group.titleKey) })
@@ -1756,13 +1763,15 @@ export struct SettingsV2Home {
         }
       }
       .cachedCount(5)
+      .scrollBar(BarState.Off)
+      .contentEndOffset(36)
       .width('100%')
       .height('100%')
       .padding({
         left: PhoneStyle.page,
         right: PhoneStyle.page,
         top: this.showDismissSearch && this.query.trim().length > 0 ? Tokens.spaceM : 0,
-        bottom: Tokens.spaceXl
+        bottom: Tokens.spaceM
       })
       .backgroundColor(Colors.listGroup(this.elevated))
       .id('settings_v2.home')

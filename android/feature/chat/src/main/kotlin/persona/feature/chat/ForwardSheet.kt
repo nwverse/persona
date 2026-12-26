@@ -93,7 +93,7 @@ internal fun ForwardSheet(
     var query by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf<ForwardTarget?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    val previews = remember(drafts, resources) { drafts.map { ForwardMessage.ref(it.raw, it.source, resources, limit = ForwardMessage.limit(drafts.size)) } }
+    val previews = remember(drafts, resources) { drafts.map { ForwardMessage.ref(it.said(it.raw), it.source, resources, limit = ForwardMessage.limit(drafts.size)) } }
     val online: (String) -> Boolean = { id -> held.machines.firstOrNull { it.id == id }?.online == true }
     val sections = remember(held, recents, query) {
         ForwardTargets.sections(
@@ -219,5 +219,6 @@ private fun TargetRow(s: Session, position: GroupPosition, machine: String?, tit
         agent = s.agentLabel.takeIf { !s.assistant && (s.isCodex || isTraeCliId(s.agent)) },
         facts = machine?.let { listOf(RowFact(it)) }.orEmpty(),
         agentMark = if (s.assistant) AgentMarkSpec(null, persona, null) else s.agentMark, muted = !enabled,
+        bot = s.bot != null,
         end = if (busy) ({ JSpinner() }) else null)
 }

@@ -21,6 +21,15 @@ func HandoffExecution(row proto.Session, c *db.LogicalConversation, items []prot
 	return strings.TrimSpace(prev.Launcher), cmp.Or(strings.TrimSpace(prev.Model), strings.TrimSpace(row.Model), segmentrotate.LastAssistantModel(items))
 }
 
+// EarlyHandoffTailLimit returns the tail item count logicalSwitchHandoff must read before an early return.
+// Persisted/runtime summary or reference-carry fast paths read the 40-item trailing tool tail whenever the row needs it.
+func EarlyHandoffTailLimit(row proto.Session, c *db.LogicalConversation) int {
+	if segmentrotate.NeedsTrailingToolHandoff(row) {
+		return 40
+	}
+	return 0
+}
+
 // HandoffReference uses the physical session as a fallback on older or unreachable nodes.
 func HandoffReference(seg logwire.Segment, target, native, path string) prompts.EngineHandoffTranscript {
 	engine := proto.AssistantEngineKind(seg.Engine)

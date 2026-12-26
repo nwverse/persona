@@ -3,6 +3,8 @@ package node
 import (
 	"errors"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
@@ -29,12 +31,12 @@ func (n *Node) inboxBashHost() secgate.InboxBashHost {
 		}),
 		secgate.WithInboxResolveExisting(realPath),
 		secgate.WithInboxSecretPathDenied(n.inboxSecretPathDeniedWithMode),
-		secgate.WithInboxEnvManaged(func(name string) bool { return cmdrules.IsExecEnvName(name) || larkShellManaged(name) }),
-		secgate.WithInboxInspectSortArgs(inspectSortArgs),
-		secgate.WithInboxReadGuarded(readGuarded),
-		secgate.WithInboxSearchCovers(searchCovers),
-		secgate.WithInboxGrepReadsCredentials(grepReadsCredentials),
-		secgate.WithInboxCredentialName(credentialName),
+		secgate.WithInboxEnvManaged(func(name string) bool { return cmdrules.IsExecEnvName(name) || larkgate.LarkShellManaged(name) }),
+		secgate.WithInboxInspectSortArgs(larkgate.InspectSortArgs),
+		secgate.WithInboxReadGuarded(nodeassistant.ReadGuarded),
+		secgate.WithInboxSearchCovers(nodeassistant.SearchCovers),
+		secgate.WithInboxGrepReadsCredentials(nodeassistant.GrepReadsCredentials),
+		secgate.WithInboxCredentialName(larkgate.CredentialName),
 		secgate.WithInboxJoinUncleaned(inboxJoinUncleaned),
 		secgate.WithInboxExpandHomeUncleaned(inboxExpandHomeUncleaned),
 		secgate.WithInboxLiteralTildePresent(inboxLiteralTildePresent),
@@ -52,7 +54,7 @@ func (n *Node) inboxLocalReadOnlyBash(command, cwd, launchCwd string, cfg proto.
 	allCallsReadOnlyAllowed := true
 	calls := make([]secgate.InboxGateCall, 0, len(v.Calls))
 	for _, c := range v.Calls {
-		if !larkCallRead(cfg.Gates, c) || larkDecision(cfg, c) != "allow" || !larkCallCanBypass(cfg.Gates, c) ||
+		if !larkgate.LarkCallRead(cfg.Gates, c) || larkgate.LarkDecision(cfg, c) != "allow" || !larkgate.LarkCallCanBypass(cfg.Gates, c) ||
 			c.IsCLIResourceDownload() || c.FileBody || c.QueryUnknown || c.DataInQuery {
 			allCallsReadOnlyAllowed = false
 		}

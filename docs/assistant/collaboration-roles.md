@@ -120,6 +120,14 @@ Pass as successful. Structured checks preserve the full multiline note and each 
 omitting `revision` or the `blocked` state still renders through the documented fallback without ever showing
 "Needs you" for a non-decision block.
 
+A read-only stage never runs on an Agent that cannot enforce read-only. When none of the role's own choices can on that
+computer, the stage runs on another Agent there that can, is within quota and can start. Hidden launchers and desktop
+apps are left alone, and a stage whose Agent or model somebody picked is not switched. The stage session records both
+(`instead_of`, `used`) and the task's reason line says who stands in for whom. Parallel verification seats are not
+switched: they are there to differ. With no such Agent the stage does not start: its attempt has `not_started:
+"no_readonly_agent"`, and the reason line says that instead of asking for a decision the owner cannot see
+(`server/internal/assistant/models/readonly_elsewhere.go`).
+
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
 running Agent, the dialog explains that Stage 1 goes to that same Agent by default unless an Ensemble Agent is
@@ -156,6 +164,16 @@ review, `artifact_ref` for investigate, and `verdict` (`pass` or `changes`) for 
 commit the implementing stage reported. A receipt is accepted only when the stage's contract holds; an accepted
 non-final stage advances the pipeline and the next stage's prompt is sent to the agent already working the task. The
 final review's `pass` moves the pipeline to `pending_review`; nothing is inferred from an agent merely stopping.
+
+The task's supervisor hands in the result itself for a stage that never started (no Agent on the computer could take
+it, `not_started` on its blocked attempt), or for a pipeline that was handed to it: `task_review(verdict="stage",
+stage={stage_index, round, verdict, reviewed, head?, artifact_ref?, findings?})`. Only the conversation that supervises
+the task now may, only for the current stage and round, and under the stage's own contract; a stage an Agent has is
+reported by that Agent. `reviewed` says what was looked at and becomes the attempt's summary, and the attempt names the
+`supervisor` instead of passing for the stage role's work. A parallel stage is answered as a whole, and counts as never
+started when none of its seats got an Agent. The owner's open decision, hold or wait comes first, and so does a stage
+Agent that still works, a personal one with a turn under way included. A refusal changes nothing, and the same result sent again is recorded once. While its supervisor
+has a pipeline, the pipeline no longer holds back the task's own review.
 
 A review's `changes` sends the work back to the previous stage, at most `max_rework_rounds` times, carrying the review's
 findings, the commit and the summary. At the cap, or on a blocked report, the pipeline moves to `needs_user`.
@@ -256,7 +274,12 @@ an outstanding seat, with a verdict of `pass` or `changes` and the exact locked 
 against the stage's `artifact` and `summary` contract fields, and the accepted attempt keeps `artifact_ref` and the
 summary (so `last_artifact` projects it). A different or short SHA, a missing required artifact or summary evidence,
 an invalid verdict, a duplicate report or a receipt from outside the group's sessions is refused. Receipts are applied
-under compare-and-set retries, so concurrent seats never lose an update.
+under compare-and-set retries. A retry of a worker report checks the original round, role, computer, session,
+start time and locked commit again. Another seat can finish concurrently, but an old report cannot follow a
+reassigned role into the next round.
+
+A blocked seat can report without a commit when it could not inspect the checkout. If it names a commit,
+the full SHA must match the locked producer commit. A blocked report never changes the lock.
 
 The group reduces deterministically:
 

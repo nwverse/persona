@@ -56,7 +56,10 @@ type HoldDeps interface {
 	PutHold(id string, rec HoldRecord)
 	DeleteHold(id string)
 	RecoveryMark(id string) *proto.ModelRecovery
-	ColdState(id string) (launcher, model, effort, fingerprint string, ok bool)
+	// ColdState returns the persisted session identity together with its
+	// ModelRecovery marker, from one state snapshot, for cold-restart
+	// reconstruction when the live recovery map is empty.
+	ColdState(id string) (launcher, model, effort, fingerprint string, marker *proto.ModelRecovery, ok bool)
 	ClearModelRecovery(id string)
 	Unavailable() map[string]time.Time
 	OneMillionSuffix() string
@@ -77,7 +80,12 @@ func SameChoice(a, b modelswitch.Execution) bool {
 // the stored fallback "to" record (the node then merges the result onto that
 // record to preserve node-only execution fields). The node root copies the
 // returned execution back onto its modelExecution.
-func HeldExecution(d HoldDeps, id, launcher string, asked modelswitch.Execution) (exec modelswitch.Execution, expired, heldRecord bool) {
+//
+// projectHeld, when non-nil, runs while the hold lock is held and the selected
+// execution is a stored fallback record. The node uses it to copy fields that
+// exist only on its own fallback record inside the critical section, so it
+// never reads its map after the lock is released.
+func HeldExecution(d HoldDeps, id, launcher string, asked modelswitch.Execution, projectHeld func()) (exec modelswitch.Execution, expired, heldRecord bool) {
 	d.Lock()
 	defer d.Unlock()
 	asked.NewModelChoice = false
@@ -110,15 +118,24 @@ func HeldExecution(d HoldDeps, id, launcher string, asked modelswitch.Execution)
 			out.NewModelChoice = false // the old hold selected this execution, not a new pick
 			out.PersistedModel = false
 			out.FromRecovery = true
+			if projectHeld != nil {
+				projectHeld()
+			}
 			return out, false, true
 		}
 	}
 
 	// A cold restart can leave only the persisted marker. Its own original execution identity is authoritative:
-	// recovery sends may have overwritten the session's current model and effort.
+	// recovery sends may have overwritten the session's current model and effort. The live map takes precedence;
+	// when it is empty the marker from the same persisted state snapshot is the fallback. ColdState's launcher is
+	// the persisted session launcher; launcher is the request's actual launcher and must stay distinct, so a
+	// launcher change is compared against the state the recovery originally ran on.
 	r := d.RecoveryMark(id)
-	launcher, model, effort, fingerprint, haveState := d.ColdState(id)
-	st := assistantrecovery.NewColdState(launcher, model, effort, fingerprint, haveState)
+	stateLauncher, model, effort, fingerprint, persisted, haveState := d.ColdState(id)
+	if r == nil {
+		r = persisted
+	}
+	st := assistantrecovery.NewColdState(stateLauncher, model, effort, fingerprint, haveState)
 	if !assistantrecovery.Switched(r) {
 		return asked, false, false
 	}

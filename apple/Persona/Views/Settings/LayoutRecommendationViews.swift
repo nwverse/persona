@@ -197,6 +197,10 @@ struct LayoutRecommendationSheet: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     LayoutPlacementStatus(editor: editor, id: "layout-recommendation-sheet-status")
+                    if editor.canRetry {
+                        Button("Try Again") { reader.retry() }
+                            .accessibilityIdentifier("layout-recommendation-sheet-retry")
+                    }
                     if overLimit {
                         Text("Too many changes selected. Uncheck some before applying. One update can include at most 64 steps and 256 item changes.")
                             .font(Theme.Font.caption)

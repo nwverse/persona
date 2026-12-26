@@ -55,6 +55,16 @@ const (
 	OverviewLifecycleUnset            OverviewLifecycleState = "unset"
 )
 
+// OverviewNamedClusters reports whether any grouping axis contains a named cluster.
+type OverviewNamedClusters string
+
+const (
+	// OverviewNamedClustersPresent means at least one axis has a named group, including project history.
+	OverviewNamedClustersPresent OverviewNamedClusters = "present"
+	// OverviewNamedClustersNone means every item is ungrouped on all three axes.
+	OverviewNamedClustersNone OverviewNamedClusters = "none"
+)
+
 // OverviewDigest is the whole answer of GET /api/v1/assistant/overview-digest. Every field is omitempty so an
 // older client or a newer manager rolling back keeps parsing the parts it knows.
 type OverviewDigest struct {
@@ -66,6 +76,9 @@ type OverviewDigest struct {
 	TopN []OverviewPriorityItem `json:"top_n,omitempty"`
 	// Clusters are the theme groups on Axis, ordered by urgency then key.
 	Clusters []OverviewCluster `json:"clusters,omitempty"`
+	// NamedClusters reports whether any axis has a group other than Ungrouped, including closed items.
+	// Older managers omit it, leaving the zero value as unknown.
+	NamedClusters OverviewNamedClusters `json:"named_clusters,omitempty"`
 	// Totals are the population counts behind the digest.
 	Totals *OverviewDigestTotals `json:"totals,omitempty"`
 }
@@ -134,9 +147,10 @@ type OverviewPriorityItem struct {
 	DeepLink *OverviewDeepLink `json:"deep_link,omitempty"`
 }
 
-// OverviewRecheckAfter is how long an owner decision or verification may wait before the digest marks it Recheck.
-// It matches the web Overview's Needs you revalidation age (web/src/lib/home-needs-you.ts DECISION_REVALIDATE_AGE_MS).
-const OverviewRecheckAfter = 14 * 24 * time.Hour
+// OverviewRecheckAfter is how long an owner decision or verification may wait before the digest and the
+// server freshness projection mark it Recheck. It matches the web Overview's fallback revalidation age
+// (web/src/lib/home-needs-you.ts DECISION_REVALIDATE_AGE_MS).
+const OverviewRecheckAfter = 7 * 24 * time.Hour
 
 // OverviewReason is one stable scoring signal. Code values are a contract: clients map them to localized labels
 // and must ignore codes they do not know. Params is the typed detail set for the code; nil when the signal carries

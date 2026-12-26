@@ -239,7 +239,7 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     const fetchSpy = vi.fn(() => Promise.resolve(Response.json({})));
     vi.stubGlobal("fetch", fetchSpy);
 
-    setNavPageHidden("review-center", true);
+    setNavPageHidden("routines", true);
     setNavPageHidden("kb", true);
     setSidebarRowDisplayOption("originMark", false);
     setSidebarRowDisplayOption("timestamp", false);
@@ -253,22 +253,22 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     const localCard = host.querySelector('[data-testid="uil-local-masks-section"]');
     expect(localCard).not.toBeNull();
     expect(localCard!.textContent).toContain("This browser only");
-    expect(host.querySelector('[data-local-hidden-page="review-center"]')).not.toBeNull();
+    expect(host.querySelector('[data-local-hidden-page="routines"]')).not.toBeNull();
     expect(host.querySelector('[data-local-hidden-page="kb"]')).not.toBeNull();
     expect(host.querySelector('[data-local-hidden-row="originMark"]')).not.toBeNull();
     expect(host.querySelector('[data-local-hidden-row="timestamp"]')).not.toBeNull();
     // Hidden pages are excluded from visible Top/Groups/More until recovered.
-    expect(host.querySelector('[data-nav-page-key="review-center"]')).toBeNull();
+    expect(host.querySelector('[data-nav-page-key="routines"]')).toBeNull();
 
     // Recover one page locally -> returns to visible sidebar groups with zero network uploads.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-restore-local-nav="review-center"]')!.click();
+      host.querySelector<HTMLButtonElement>('[data-restore-local-nav="routines"]')!.click();
     });
     await flush();
-    expect(getHiddenNavPages().has("review-center")).toBe(false);
+    expect(getHiddenNavPages().has("routines")).toBe(false);
     expect(getHiddenNavPages().has("kb")).toBe(true);
-    expect(host.querySelector('[data-local-hidden-page="review-center"]')).toBeNull();
-    expect(host.querySelector('[data-nav-page-key="review-center"]')).not.toBeNull();
+    expect(host.querySelector('[data-local-hidden-page="routines"]')).toBeNull();
+    expect(host.querySelector('[data-nav-page-key="routines"]')).not.toBeNull();
 
     // Recover one row metadata option locally.
     await act(async () => {
@@ -529,6 +529,94 @@ describe("SidebarPagesEditor & PreviewSidebar (Phase 10-7 + 11-9)", () => {
     expect(host.querySelector('[data-preview-hidden-nav="inbox"]')).not.toBeNull();
     expect(host.querySelector('[data-preview-restore-nav="inbox"]')).toBeNull();
     expect(host.querySelector('[data-preview-restore-nav="review-center"]')).not.toBeNull();
+  });
+
+  it("projects legacy health sidebar omission onto p:health/home in SidebarPagesEditor and PreviewSidebar without a dormant health row", async () => {
+    vi.spyOn(extensionSlots, "useLoadedExtensionSlot").mockReturnValue([
+      {
+        extension: "health",
+        id: "home",
+        title: "Health",
+        placement: "nav_page",
+        icon: "heart",
+      } as never,
+    ]);
+    const hub = await connectHub({
+      features: ["navigation_sidebar_visibility_v1"],
+      initialOmitted: ["health"],
+    });
+
+    await act(async () => {
+      root.render(
+        <>
+          <EditorHarness />
+          <PreviewHarness showHidden />
+        </>,
+      );
+    });
+    await flush();
+
+    // Editor shows p:health/home as omitted and does not show a redundant dormant "health" row.
+    expect(host.querySelector('[data-omitted-nav-page="p:health/home"]')).not.toBeNull();
+    expect(host.querySelector('[data-omitted-nav-page="health"]')).toBeNull();
+    // Preview hidden tray shows p:health/home and does not show a duplicate dormant "health" row.
+    expect(host.querySelector('[data-preview-hidden-nav="p:health/home"]')).not.toBeNull();
+    expect(host.querySelector('[data-preview-hidden-nav="health"]')).toBeNull();
+
+    // Restoring p:health/home clears both p:health/home and legacy health on the server.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-restore-omitted-nav="p:health/home"]')!.click();
+    });
+    await flush();
+    expect(hub.patchCalls).toEqual([
+      { op: "restore_page", page: "p:health/home" },
+      { op: "restore_page", page: "health" },
+    ]);
+    expect(host.querySelector('[data-omitted-nav-page="p:health/home"]')).toBeNull();
+    expect(host.querySelector('[data-preview-hidden-nav="p:health/home"]')).toBeNull();
+  });
+
+  it("hides p:health/home on the first local-only click when explicit prefs.shown overrides stale local legacy health", async () => {
+    const healthNav = [
+      {
+        extension: "health",
+        id: "home",
+        title: "Health",
+        placement: "nav_page",
+        icon: "heart",
+      } as never,
+    ];
+    vi.spyOn(extensionSlots, "useLoadedExtensionSlot").mockReturnValue(healthNav);
+    vi.spyOn(extensionSlots, "useExtensionSlot").mockImplementation((placement) =>
+      placement === "nav_page" ? healthNav : [],
+    );
+    adoptSidebarPrefs({
+      order: ["home", "p:health/home", "settings"],
+      groups: [],
+      assign: {},
+      shown: ["p:health/home"],
+      hidden: [],
+    });
+    setNavPageHidden("health", true);
+    await connectHub({ features: [] });
+
+    await act(async () => {
+      root.render(<SidebarNavVisibilityGroup />);
+    });
+    await flush();
+
+    const healthCheckbox = host.querySelector<HTMLButtonElement>('[data-nav-visibility="p:health/home"]')!;
+    expect(healthCheckbox).not.toBeNull();
+    expect(healthCheckbox.getAttribute("aria-checked")).toBe("true");
+
+    await act(async () => {
+      healthCheckbox.click();
+    });
+    await flush();
+
+    expect(healthCheckbox.getAttribute("aria-checked")).toBe("false");
+    expect(getHiddenNavPages().has("p:health/home")).toBe(true);
+    expect(getHiddenNavPages().has("health")).toBe(false);
   });
 
   it("renders natural localized copy in en, zh-Hans, and ja", async () => {

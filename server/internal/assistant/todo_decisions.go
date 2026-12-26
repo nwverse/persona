@@ -13,8 +13,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwait"
+	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistant/todo/visual"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -224,11 +226,7 @@ const decisionRefMax = 200
 
 // ownerFindingDropRequest reports whether r is a validated non-extension owner-app
 // request allowed to mint owner-finding-drop provenance.
-func ownerFindingDropRequest(r *http.Request) bool {
-	return r.Header.Get(RoleHeader) == roleFull &&
-		strings.TrimSpace(r.Header.Get(ExtensionHeader)) == "" &&
-		r.Header.Get(assistantwire.PersonHeader) == "1"
-}
+func ownerFindingDropRequest(r *http.Request) bool { return lifecycleapi.OwnPersonFullDevice(r) }
 
 // decisionOrigin sets row's source and provenance from who asks: a device's source is manual (the default) or outcome;
 // an extension's is outcome only, its machine "extension:<id>", and with a ref its message "ext:<id>:<ref>" (the key
@@ -477,6 +475,11 @@ func (s *Service) todoHandoffDecisionsContext(ctx context.Context, todoID string
 	return s.renderTodoDecisionsContext(ctx, todoID, s.continuationTodos(todoID))
 }
 
+const (
+	maxTodoDecisionContextRows  = 60
+	maxTodoDecisionContextBytes = 32 * 1024
+)
+
 // renderTodoDecisionsContext renders the effective decisions of ids (oldest first), globally in time order. A read
 // failure omits only that todo's decisions and is logged; the handoff still goes on with the rest.
 func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string, ids []string) string {
@@ -502,6 +505,7 @@ func (s *Service) renderTodoDecisionsContext(ctx context.Context, todoID string,
 		}
 		return strings.Compare(a.ID, b.ID)
 	})
+	list = agentdelivery.LatestDecisions(list, maxTodoDecisionContextRows, maxTodoDecisionContextBytes)
 	todos := map[string]Todo{}
 	agents := map[[2]string]string{}
 	for _, id := range ids {

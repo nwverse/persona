@@ -274,7 +274,7 @@ func TestAcceptedAssistantInputKeepsNewerStop(t *testing.T) {
 
 	before.AppMode = "plan"
 	n.state.put(sidA, before)
-	n.state.clearStopAfterAssistantInput(sidA, before.StopCauseAt)
+	n.inputAccepted(t.Context(), sidA, before.StopCauseAt, false)
 	after, _ := n.state.get(sidA)
 	if after.StopCause != proto.StopUser || after.StopCauseAt != stopped.StopCauseAt || after.AppMode != "plan" {
 		t.Fatalf("accepting the input lost the newer Stop or its updated mode: %+v", after)

@@ -4,44 +4,128 @@ import (
 	"bytes"
 	"io"
 	"path"
+	"strings"
 
 	"github.com/tdewolff/parse/v2"
 	"github.com/tdewolff/parse/v2/js"
 )
 
-// Comments in a runtime's JavaScript are for the people reading integrations/, not for the runtime: every personad
-// embeds the packages and every update sends them (TestDistBudget bounds them), so Generate packs a runtime package's
-// .js and .mjs files without their comments (#28442). Assets, such as the Claude Code plugin, are packed as they are.
+// Comments and layout in a runtime's JavaScript are for the people reading integrations/, not for the runtime: every
+// personad embeds the packages and every update sends them (TestDistBudget bounds them), so Generate packs a runtime
+// package's .js and .mjs files without them (#28442). Only what stands between two tokens goes, so token for token the
+// packed file is the one in integrations/, and SourcePosition leads a stack trace back. Assets, such as the Claude Code
+// plugin, are packed as they are.
 func packedJS(rel string, data []byte) []byte {
 	if ext := path.Ext(rel); ext != ".js" && ext != ".mjs" {
 		return data
 	}
-	if out, ok := stripJSComments(data, compactJS(rel)); ok {
+	if out, ok := joinedJS(data); ok {
 		return out
 	}
-	return data
+	out, _ := stripJSComments(data, true)
+	return out
 }
 
-// compactJS keeps line numbers, literals and the syntax check intact.
-// Apply the spacing pass only to bridge libraries and selected runtime scripts.
-func compactJS(rel string) bool {
-	switch path.Dir(rel) {
-	case "opencode/lib", "paseo/lib", "kiro/lib", "pi/lib", "runtime-sdk/lib", "dsh/lib":
-		return path.Ext(rel) == ".js"
+// joinedJS is src without its comments, the spaces and the line breaks that mean nothing. ok is false when src does not
+// parse, or not to the same syntax tree after that.
+func joinedJS(src []byte) (out []byte, ok bool) {
+	head, body := splitHashbang(src)
+	stripped, _, ok := withoutComments(body, true)
+	if !ok {
+		return src, false
 	}
-	switch rel {
-	case "antigravity/lib/runtime.js", "antigravity/lib/map.js", "antigravity/mcp-proxy.mjs":
+	joined, ok := joinLines(stripped)
+	if len(head) == 0 {
+		joined = bytes.TrimLeft(joined, "\n")
+	}
+	if !ok || !sameSyntax(body, joined) {
+		return src, false
+	}
+	return append(append([]byte(nil), head...), joined...), true
+}
+
+// joinLines drops the line breaks of src that cannot end a statement, and all but one of several in a row. It keeps one
+// next to a comment, one that starts src (a `#!` line may stand before it), and one between two tokens of which a reader
+// would make another one.
+func joinLines(src []byte) (out []byte, ok bool) {
+	b := bytes.NewBuffer(make([]byte, 0, len(src)))
+	last := js.CommentToken // of the last token written; a comment, which src may start with, keeps its line break
+	broken := false
+	ok = scanJS(src, func(tt js.TokenType, text []byte) {
+		if tt == js.LineTerminatorToken {
+			broken = true
+			return
+		}
+		if broken && tt == js.WhitespaceToken {
+			return
+		}
+		if broken && (isComment(last) || isComment(tt) || !goesOn(last) && !continues(tt) || keepsApart(last, b.Bytes(), text)) {
+			b.WriteByte('\n')
+		}
+		broken = false
+		b.Write(text)
+		if tt != js.WhitespaceToken {
+			last = tt
+		}
+	})
+	if broken {
+		b.WriteByte('\n')
+	}
+	return b.Bytes(), ok
+}
+
+// goesOn: no statement ends after a token of type tt, so a line break there means nothing. `++` and `--` may end one.
+func goesOn(tt js.TokenType) bool {
+	switch tt {
+	case js.CloseBraceToken, js.CloseParenToken, js.CloseBracketToken, js.IncrToken, js.DecrToken:
+		return false
+	case js.TemplateStartToken, js.TemplateMiddleToken:
+		return true
+	}
+	return js.IsPunctuator(tt)
+}
+
+// continues: no statement or class member starts with a token of type tt, so a line break before it means nothing. A
+// closing `}` ends a statement with or without one.
+func continues(tt js.TokenType) bool {
+	switch tt {
+	case js.CloseBraceToken, js.CloseParenToken, js.CloseBracketToken, js.CommaToken, js.ColonToken, js.QuestionToken, js.DotToken, js.OptChainToken,
+		js.TemplateMiddleToken, js.TemplateEndToken, js.EqToken, js.EqEqToken, js.NotEqToken, js.EqEqEqToken, js.NotEqEqToken, js.AndToken, js.OrToken, js.NullishToken,
+		js.BitAndToken, js.BitOrToken, js.BitXorToken, js.LtToken, js.LtEqToken, js.GtToken, js.GtEqToken:
 		return true
 	}
 	return false
 }
 
-// stripJSComments returns src without its `//` and `/* */` comments. Every line break stays, so a stack trace's line
-// numbers are still those of integrations/; the spaces before a removed comment on its line go with it. A leading `#!`
-// line stays, and so do `/*!` comments, comments naming @license or @preserve, and HTML-like comments (`<!--`,
-// `-->`), which are code in a module. ok is false, and the caller packs src as it is, when src does not lex or parse,
-// or when the stripped text does not parse to the same syntax tree as src. trimIndent also removes leading
-// horizontal indentation and spaces after delimiters outside literals. Line breaks are preserved.
+func isComment(tt js.TokenType) bool {
+	return tt == js.CommentToken || tt == js.CommentLineTerminatorToken
+}
+
+// scanJS calls each with every token of src, comments, spaces and line breaks too. It tells the lexer where a `/` starts a
+// regular expression, as withoutComments does; false when src does not lex.
+func scanJS(src []byte, each func(tt js.TokenType, text []byte)) bool {
+	l := js.NewLexer(parse.NewInputBytes(src))
+	prev, prevText := js.ErrorToken, []byte(nil)
+	for {
+		tt, text := l.Next()
+		if (tt == js.DivToken || tt == js.DivEqToken) && regexAfter(prev, prevText) {
+			tt, text = l.RegExp()
+		}
+		if tt == js.ErrorToken {
+			return l.Err() == io.EOF
+		}
+		each(tt, text)
+		if tt != js.WhitespaceToken && tt != js.LineTerminatorToken && !isComment(tt) {
+			prev, prevText = tt, text
+		}
+	}
+}
+
+// stripJSComments returns src without its `//` and `/* */` comments. Every line break stays; the spaces before a removed
+// comment on its line go with it. A leading `#!` line stays, and so do `/*!` comments, comments naming @license or
+// @preserve, and HTML-like comments (`<!--`, `-->`), which are code in a module. ok is false, and src comes back as it
+// is, when src does not lex or parse, or when the stripped text does not parse to the same syntax tree as src. trimIndent
+// also removes the spaces and tabs outside literals that no two tokens need to stay apart (keepsApart).
 func stripJSComments(src []byte, trimIndent bool) (out []byte, ok bool) {
 	head, body := splitHashbang(src)
 	stripped, changed, ok := withoutComments(body, trimIndent)
@@ -78,6 +162,7 @@ func withoutComments(src []byte, trimIndent bool) (out []byte, changed, ok bool)
 	prev, prevText := js.ErrorToken, []byte(nil)
 	cut := false   // a comment went since the last token: spaces before the next line break go too
 	space := false // and it sat between two tokens with nothing else apart them (`a/**/b`)
+	var gap []byte // with trimIndent, the spaces since the last token, until the next one says whether they are needed
 	for {
 		tt, text := l.Next()
 		switch tt {
@@ -96,6 +181,8 @@ func withoutComments(src []byte, trimIndent bool) (out []byte, changed, ok bool)
 				}
 			}
 		case js.CommentToken, js.CommentLineTerminatorToken:
+			b.Write(gap)
+			gap = nil
 			if !keptComment(text) {
 				changed, cut = true, true
 				if breaks := lineBreaks(text); len(breaks) > 0 {
@@ -114,6 +201,8 @@ func withoutComments(src []byte, trimIndent bool) (out []byte, changed, ok bool)
 			b.Write(text) // a kept comment is no token: the `/` after it is read as after the token before it
 			continue
 		case js.LineTerminatorToken:
+			b.Write(gap)
+			gap = nil
 			if cut {
 				trimTrailingSpace(&b)
 			}
@@ -131,9 +220,21 @@ func withoutComments(src []byte, trimIndent bool) (out []byte, changed, ok bool)
 			}
 			space = false // these spaces keep the tokens apart
 			if !cut || !endsInSpace(b.Bytes()) {
-				b.Write(text)
+				if trimIndent {
+					gap = text
+				} else {
+					b.Write(text)
+				}
 			}
 			continue
+		}
+		if len(gap) > 0 {
+			if keepsApart(prev, b.Bytes(), text) {
+				b.Write(gap)
+			} else {
+				changed = true
+			}
+			gap = nil
 		}
 		if space {
 			b.WriteByte(' ')
@@ -142,6 +243,28 @@ func withoutComments(src []byte, trimIndent bool) (out []byte, changed, ok bool)
 		b.Write(text)
 		prev, prevText = tt, text
 	}
+}
+
+// keepsApart reports whether next, written right after before (whose last token is of type prev), could be read as part
+// of the same token as its end: two words, a word and a regular expression's flags, two signs that make another
+// operator, or a pair some reader takes for a comment. Two signs always keep their space, needed or not.
+func keepsApart(prev js.TokenType, before, next []byte) bool {
+	if len(before) == 0 || len(next) == 0 {
+		return false
+	}
+	last, first := before[len(before)-1], next[0]
+	// a name can end in `}`: `\u{61}`
+	if isWordByte(last) || js.IsIdentifierName(prev) || prev == js.PrivateIdentifierToken || prev == js.RegExpToken {
+		return isWordByte(first) || first == '.'
+	}
+	const signs = "+-*/%<>=!&|^~?."
+	return strings.IndexByte(signs, last) >= 0 && (strings.IndexByte(signs, first) >= 0 || last == '.' && isWordByte(first))
+}
+
+// isWordByte: c is part of a name, a number, a private name or a `\u` escape.
+func isWordByte(c byte) bool {
+	return c == '_' || c == '$' || c == '#' || c == '\\' || c >= 0x80 ||
+		'0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
 }
 
 // endsInSpace: data is empty or ends in a space, tab or line break, so nothing written next sticks to a token.

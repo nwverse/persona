@@ -1,6 +1,7 @@
 import { t } from "../i18n";
-import { isInternalPrerequisiteHandoff, isNotStartedTask, taskAwaitsDecision, unmetPrerequisiteIds, type RunningItem, type RunningTask } from "./assistant-entries";
-import { backgroundWorkLine } from "./background-work";
+import { isInternalPrerequisiteHandoff, taskAwaitsDecision, unmetPrerequisiteIds, type RunningItem, type RunningTask } from "./assistant-entries";
+import { isNotStartedTask } from "./assistant-entries-tray";
+import { backgroundWorkLine } from "./background-work-line";
 import { startInFlight, type TaskPlan } from "./feed";
 import { activityOf } from "./format";
 import { trayTaskRoots } from "./parked-task-roots";
@@ -324,6 +325,8 @@ export function isQueuedTodo(todo: Todo, { runningItem, byId, lookup, plans, she
   if (queuedStart(todo)) return true;
   if (planTaskQueue(todo, plans)) return true;
   if (plans && startInFlight(todo, plans)) return false;
+  // its own Agent is up and waits for another one: its row says so, as with the hub's view (#11090)
+  if (status === "waiting" && todo.agents?.some((a) => !a.released_at && !a.dismissed_at && lookup(a.machine_id, a.session_id)?.work?.phase === "blocked")) return false;
   // A concern without a queue signal tracks a matter; it is not waiting for a slot.
   if (todo.kind === "concern") return false;
   // A bare not_started is a to-do nobody dispatched (todo_create, a leader's piece, one made by hand): it says Not

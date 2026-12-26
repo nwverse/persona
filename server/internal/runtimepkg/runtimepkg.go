@@ -4,9 +4,10 @@
 // own build; a runtime that says it runs a package with another hash is offered this one (runtime.hello's update) and
 // fetches it (runtime.package), and its loader switches to it.
 //
-// The embedded copy is compressed (Generate): dist/index.json lists each package's parts, a part being a gzipped tar
-// of the package's files under one directory of integrations/, so a directory several packages take (runtime-sdk) is
-// stored once. A package is unpacked the first time it is loaded and kept; the others stay compressed.
+// The embedded copy is compressed (Generate): one zstd tar of every package's files. A directory of integrations/ that
+// several packages take (runtime-sdk) is in it once, and what the packages have in common is stored once too, which
+// an archive for each cannot do. dist/index.json names each package's directories. A package is unpacked the first time
+// it is loaded and kept; the others stay compressed.
 package runtimepkg
 
 //go:generate go run ./gen
@@ -14,21 +15,23 @@ package runtimepkg
 import (
 	"archive/tar"
 	"bytes"
-	"compress/gzip"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/klauspost/compress/zstd"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -42,10 +45,17 @@ var embedded embed.FS
 var embeddedDist = &dist{fsys: embedded, root: "dist"}
 
 const (
-	// indexFile names each package's parts: {"<package>": ["<part file>", ...]}.
+	// indexFile names the archive and each package's directories in it: {"<archive>": {"<package>": ["<directory>", ...]}}.
 	indexFile = "index.json"
-	// partSuffix ends a part's file name, <directory>-<hash of its files>.tar.gz.
-	partSuffix = ".tar.gz"
+	// The archive's file name is packages-<16 hex digits of its files' Hash>.tar.gz. The name says gzip and the content is
+	// zstd, on purpose. Every released program looks for <name>-<16 hex digits>.tar.gz inside a new program before it
+	// installs it (update.CheckRuntimePackages) and refuses one that has none, so another form would end updates from all
+	// of them. The release's privacy scan finds the archive by this name and fails when it did not read these files
+	// (scripts/release/check_bundle_privacy.py).
+	archivePrefix = "packages-"
+	archiveSuffix = ".tar.gz"
+	// archiveWindow is how far back the compression can refer: the whole archive.
+	archiveWindow = MaxSize
 )
 
 // Packages are the packages and the files of integrations/ each is made of (path patterns, `*` only in the last
@@ -70,7 +80,7 @@ const ClaudeCodePlugin = "persona-claude-code-plugin"
 
 // Assets are packages that are not a runtime's: carried and loaded like Packages, but no runtime loader hashes them, so
 // they are not in the loader's list (package.js PACKAGES). A pattern ending in "/**" takes every file under that
-// directory (assetSkipped leaves out tests and dependencies).
+// directory (assetSkipped leaves out its README, tests and dependencies).
 var Assets = map[string][]string{
 	ClaudeCodePlugin: {"claude-code-plugin/**"},
 }
@@ -82,7 +92,8 @@ const OverrideEnv = "PERSONA_RUNTIME_PACKAGES"
 // NameRe: a package name.
 var NameRe = lazyre.New(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 
-// MaxSize bounds a package (all its files): far above what a runtime's JS is, far below a message the peers refuse.
+// MaxSize bounds a package, and the archive of all of them (the size of the files): far above what a runtime's JS is, far
+// below a message the peers refuse.
 const MaxSize = 8 << 20
 
 // File is one file of a package, at a slash-separated path relative to the package root.
@@ -158,32 +169,26 @@ func Embedded() []string {
 	return embeddedDist.embeddedNames()
 }
 
-// dist is a directory Generate wrote. Its index is read on the first load; each package, and each part, is unpacked
-// on its own first load and kept, so a node that serves one runtime never inflates another's code.
+// dist is a directory Generate wrote. Its index is read on the first load. Each package is unpacked on its own first load
+// and only its files are kept, so a node that serves one runtime does not hold another's code.
 type dist struct {
 	fsys fs.FS
 	root string
 
-	once  sync.Once
-	err   error
-	pkgs  map[string]*distPackage
-	parts map[string]*distPart
+	once sync.Once
+	err  error
+	pkgs map[string]*distPackage
 }
 
 type distPackage struct {
-	once  sync.Once
-	parts []string
-	pkg   *Package
-	err   error
+	once    sync.Once
+	archive string
+	dirs    []string
+	pkg     *Package
+	err     error
 }
 
-type distPart struct {
-	once  sync.Once
-	files []File
-	err   error
-}
-
-// embeddedNames returns the sorted package names listed in d's index (only entries with at least one part).
+// embeddedNames returns the sorted package names listed in d's index (only entries with at least one directory).
 func (d *dist) embeddedNames() []string {
 	d.once.Do(d.readIndex)
 	if d.err != nil || len(d.pkgs) == 0 {
@@ -191,7 +196,7 @@ func (d *dist) embeddedNames() []string {
 	}
 	var names []string
 	for name, pkg := range d.pkgs {
-		if len(pkg.parts) > 0 {
+		if len(pkg.dirs) > 0 {
 			names = append(names, name)
 		}
 	}
@@ -212,13 +217,13 @@ func (d *dist) load(name string) (*Package, error) {
 	if p == nil {
 		return nil, nil
 	}
-	p.once.Do(func() { p.pkg, p.err = d.unpack(name, p.parts) })
+	p.once.Do(func() { p.pkg, p.err = d.unpack(name, p.archive, p.dirs) })
 	return p.pkg, p.err
 }
 
 // readIndex reads index.json. Without one (built without go generate) the directory carries no package.
 func (d *dist) readIndex() {
-	d.pkgs, d.parts = map[string]*distPackage{}, map[string]*distPart{}
+	d.pkgs = map[string]*distPackage{}
 	data, err := fs.ReadFile(d.fsys, path.Join(d.root, indexFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return
@@ -227,73 +232,78 @@ func (d *dist) readIndex() {
 		d.err = err
 		return
 	}
-	var index map[string][]string
+	var index map[string]map[string][]string
 	if err := json.Unmarshal(data, &index); err != nil {
-		d.err = fmt.Errorf("runtime package index: %w", err)
+		d.err = fmt.Errorf("runtime package index (run go generate ./internal/runtimepkg): %w", err)
 		return
 	}
-	for name, parts := range index {
-		if !NameRe.MatchString(name) {
-			d.err = fmt.Errorf("runtime package index: bad package name %q", name)
+	for archive, pkgs := range index {
+		if strings.Contains(archive, "/") || !strings.HasSuffix(archive, archiveSuffix) || !ValidPath(archive) {
+			d.err = fmt.Errorf("runtime package index: bad archive %q", archive)
 			return
 		}
-		for _, part := range parts {
-			if strings.Contains(part, "/") || !strings.HasSuffix(part, partSuffix) || !ValidPath(part) {
-				d.err = fmt.Errorf("runtime package index: bad part %q", part)
+		for name, dirs := range pkgs {
+			if !NameRe.MatchString(name) || d.pkgs[name] != nil {
+				d.err = fmt.Errorf("runtime package index: bad package name %q", name)
 				return
 			}
-			if d.parts[part] == nil {
-				d.parts[part] = &distPart{}
-			}
+			d.pkgs[name] = &distPackage{archive: archive, dirs: dirs}
 		}
-		d.pkgs[name] = &distPackage{parts: parts}
 	}
 }
 
-// unpack joins a package's parts: the same files, sorted by path, and the same hash as read gives the tree they came from.
-func (d *dist) unpack(name string, parts []string) (*Package, error) {
+// unpack is the archive's files under a package's directories: the same files, sorted by path, and the same hash as read
+// gives the tree they came from.
+func (d *dist) unpack(name, archive string, dirs []string) (*Package, error) {
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+	files, err := readArchive(d.fsys, path.Join(d.root, archive))
+	if err != nil {
+		return nil, fmt.Errorf("package %s: %w", name, err)
+	}
 	p := &Package{Name: name}
-	seen := map[string]bool{}
-	size := 0
-	for _, part := range parts {
-		dp := d.parts[part]
-		dp.once.Do(func() { dp.files, dp.err = readPart(d.fsys, path.Join(d.root, part)) })
-		if dp.err != nil {
-			return nil, fmt.Errorf("package %s: %w", name, dp.err)
-		}
-		for _, f := range dp.files {
-			if seen[f.Path] {
-				return nil, fmt.Errorf("package %s: %s is in two parts", name, f.Path)
-			}
-			seen[f.Path] = true
-			if size += len(f.Data); size > MaxSize {
-				return nil, fmt.Errorf("package %s is over %d bytes", name, MaxSize)
-			}
+	missing := map[string]bool{}
+	for _, dir := range dirs {
+		missing[dir] = true
+	}
+	for _, f := range files {
+		if dir := topDirectory(f.Path); slices.Contains(dirs, dir) {
+			delete(missing, dir)
 			p.Files = append(p.Files, f)
 		}
 	}
-	if len(p.Files) == 0 {
-		return nil, nil
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("package %s: %s has no file under %v", name, archive, slices.Sorted(maps.Keys(missing)))
 	}
 	sort.Slice(p.Files, func(i, j int) bool { return p.Files[i].Path < p.Files[j].Path })
 	p.Hash = Hash(p.Files)
 	return p, nil
 }
 
-// readPart unpacks one part: a gzipped tar of regular files at valid paths, at most MaxSize bytes in all.
-func readPart(fsys fs.FS, name string) ([]File, error) {
+// topDirectory is the first segment of a package file's path: a directory of integrations/.
+func topDirectory(p string) string {
+	dir, _, _ := strings.Cut(p, "/")
+	return dir
+}
+
+// readArchive unpacks an archive pack wrote: a zstd tar of regular files at valid paths, each once, at most MaxSize bytes
+// in all.
+func readArchive(fsys fs.FS, name string) ([]File, error) {
 	f, err := fsys.Open(name)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
 	base := path.Base(name)
-	zr, err := gzip.NewReader(f)
+	zr, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(archiveWindow))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", base, err)
 	}
+	defer zr.Close()
 	tr := tar.NewReader(zr)
 	var files []File
+	seen := map[string]bool{}
 	size := 0
 	for {
 		h, err := tr.Next()
@@ -303,9 +313,10 @@ func readPart(fsys fs.FS, name string) ([]File, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", base, err)
 		}
-		if h.Typeflag != tar.TypeReg || !ValidPath(h.Name) {
+		if h.Typeflag != tar.TypeReg || !ValidPath(h.Name) || seen[h.Name] {
 			return nil, fmt.Errorf("%s: bad entry %q", base, h.Name)
 		}
+		seen[h.Name] = true
 		if h.Size < 0 || h.Size > int64(MaxSize-size) {
 			return nil, fmt.Errorf("%s is over %d bytes", base, MaxSize)
 		}
@@ -316,9 +327,12 @@ func readPart(fsys fs.FS, name string) ([]File, error) {
 		size += len(data)
 		files = append(files, File{Path: h.Name, Data: data})
 	}
-	// Read the gzip stream to its end, where its checksum is checked.
+	// Read the zstd stream to its end, where its checksum is checked.
 	if _, err := io.Copy(io.Discard, zr); err != nil {
 		return nil, fmt.Errorf("%s: %w", base, err)
+	}
+	if len(files) == 0 { // an empty file reads as an empty stream
+		return nil, fmt.Errorf("%s holds no file", base)
 	}
 	return files, nil
 }
@@ -359,14 +373,43 @@ func read(fsys fs.FS, name string) (*Package, error) {
 }
 
 // Generate packs each package's files (Packages and Assets) from src (the integrations directory) into out, replacing what an
-// earlier run wrote there, and returns them in pattern order. A package's files under one directory of integrations/
-// make a part, a gzipped tar written once however many packages take it; index.json names each package's parts. The
-// same files give the same bytes (no times, owners or names in the archives), so builds stay reproducible. A pattern
-// that matches no file fails: a renamed file must not leave a package short.
+// earlier run wrote there, and returns them in pattern order. They go into one archive, each file once however many
+// packages take it; index.json names each package's directories of integrations/. A package gets every file under its
+// directories back, so two packages that take different files under one directory fail. The same files give the same
+// bytes (no times, owners or names in the archive), so builds stay reproducible. A pattern that matches no file fails: a
+// renamed file must not leave a package short.
 func Generate(src, out string) (map[string][]File, error) {
 	if err := clean(out); err != nil {
 		return nil, err
 	}
+	res, err := PackedFiles(src)
+	if err != nil {
+		return nil, err
+	}
+	files, dirs, err := combine(res)
+	if err != nil {
+		return nil, err
+	}
+	data, err := pack(files)
+	if err != nil {
+		return nil, err
+	}
+	archive := archivePrefix + Hash(files)[:16] + archiveSuffix
+	if err := os.WriteFile(filepath.Join(out, archive), data, 0o644); err != nil {
+		return nil, err
+	}
+	data, err = json.Marshal(map[string]map[string][]string{archive: dirs}) // keys sorted: the same bytes every run
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(out, indexFile), append(data, '\n'), 0o644); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// PackedFiles is each package's files as Generate packs them from src, in pattern order.
+func PackedFiles(src string) (map[string][]File, error) {
 	all := allPackages()
 	names := make([]string, 0, len(all))
 	for name := range all {
@@ -374,8 +417,6 @@ func Generate(src, out string) (map[string][]File, error) {
 	}
 	sort.Strings(names)
 	res := map[string][]File{}
-	index := map[string][]string{}
-	written := map[string]bool{}
 	for _, name := range names {
 		var files []File
 		for _, pattern := range all[name] {
@@ -413,27 +454,6 @@ func Generate(src, out string) (map[string][]File, error) {
 			}
 		}
 		res[name] = files
-		for _, group := range byDirectory(files) {
-			part := group.dir + "-" + Hash(group.files)[:16] + partSuffix
-			if !written[part] {
-				data, err := pack(group.files)
-				if err != nil {
-					return nil, err
-				}
-				if err := os.WriteFile(filepath.Join(out, part), data, 0o644); err != nil {
-					return nil, err
-				}
-				written[part] = true
-			}
-			index[name] = append(index[name], part)
-		}
-	}
-	data, err := json.Marshal(index) // keys sorted: the same bytes every run
-	if err != nil {
-		return nil, err
-	}
-	if err := os.WriteFile(filepath.Join(out, indexFile), append(data, '\n'), 0o644); err != nil {
-		return nil, err
 	}
 	return res, nil
 }
@@ -487,7 +507,7 @@ func matchPattern(src, pattern string) ([]string, error) {
 
 // assetSkipped: what a "/**" pattern leaves out of a package, at rel (slash-separated, under the pattern's directory):
 // dependencies (node_modules), hidden files and directories other than .claude-plugin (a Claude Code plugin's
-// manifest), and tests (*.test.*, test/, tests/, evals/).
+// manifest), tests (*.test.*, test/, tests/, evals/), and the directory's own README.md, which is for developers.
 func assetSkipped(rel string, dir bool) bool {
 	base := path.Base(rel)
 	switch {
@@ -495,14 +515,14 @@ func assetSkipped(rel string, dir bool) bool {
 		return dir
 	case strings.HasPrefix(base, "."):
 		return base != ".claude-plugin"
-	case !dir && strings.Contains(base, ".test."):
+	case !dir && (strings.Contains(base, ".test.") || rel == "README.md"):
 		return true
 	}
 	return false
 }
 
-// clean removes what an earlier Generate wrote in out (index.json, the parts, and the per-package trees written before
-// parts), so nothing stale is embedded; anything else (dist/README.md) stays.
+// clean removes what an earlier Generate wrote in out (index.json, the archive, and what it wrote before that: an archive
+// for each directory, or a tree for each package), so nothing stale is embedded; anything else (dist/README.md) stays.
 func clean(out string) error {
 	entries, err := os.ReadDir(out)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -514,7 +534,7 @@ func clean(out string) error {
 	for _, e := range entries {
 		n := e.Name()
 		_, tree := allPackages()[compat.RuntimePackage(n)]
-		if n == indexFile || strings.HasSuffix(n, partSuffix) || (tree && e.IsDir()) {
+		if n == indexFile || strings.HasSuffix(n, archiveSuffix) || (tree && e.IsDir()) {
 			if err := os.RemoveAll(filepath.Join(out, n)); err != nil {
 				return err
 			}
@@ -523,84 +543,44 @@ func clean(out string) error {
 	return nil
 }
 
-// partFiles is a package's files under one top directory of integrations/.
-type partFiles struct {
-	dir   string
-	files []File
-}
-
-// byDirectory groups files by their first path segment, in order of first appearance; a path listed twice is taken once.
-func byDirectory(files []File) []partFiles {
-	var groups []partFiles
-	at := map[string]int{}
-	seen := map[string]bool{}
-	for _, f := range files {
-		if seen[f.Path] {
-			continue
+// combine is every package's files, each once, and the directories each package takes. A package gets all of a directory
+// back, so a directory must hold the same files for every package that takes it.
+func combine(pkgs map[string][]File) (files []File, dirs map[string][]string, err error) {
+	dirs = map[string][]string{}
+	taken := map[string]string{} // a directory's Hash, as the first package takes it
+	for _, name := range slices.Sorted(maps.Keys(pkgs)) {
+		byDir := map[string][]File{}
+		for _, f := range pkgs[name] {
+			dir := topDirectory(f.Path)
+			if byDir[dir] == nil {
+				dirs[name] = append(dirs[name], dir)
+			} else if slices.ContainsFunc(byDir[dir], func(had File) bool { return had.Path == f.Path }) {
+				continue // two patterns match it
+			}
+			byDir[dir] = append(byDir[dir], f)
 		}
-		seen[f.Path] = true
-		dir, _, _ := strings.Cut(f.Path, "/")
-		i, ok := at[dir]
-		if !ok {
-			i = len(groups)
-			at[dir] = i
-			groups = append(groups, partFiles{dir: dir})
+		for _, dir := range dirs[name] {
+			hash := Hash(byDir[dir])
+			switch had, ok := taken[dir]; {
+			case !ok:
+				taken[dir] = hash
+				files = append(files, byDir[dir]...)
+			case had != hash:
+				return nil, nil, fmt.Errorf("package %s: another package takes other files under %s/", name, dir)
+			}
 		}
-		groups[i].files = append(groups[i].files, f)
 	}
-	return groups
+	return files, dirs, nil
 }
 
-// pack is files as a gzipped tar in a deterministic order. Every header field that could vary between machines or runs is fixed:
-// the tar entries carry mode 0644, time 0 and no owner; the gzip header (left zero) carries no name and time 0.
+// pack is files as a zstd tar, sorted by path. Every header field that could vary between machines or runs is fixed: the
+// tar entries carry mode 0644, time 0 and no owner. One goroutine at one level gives the
+// same bytes on every run.
 func pack(files []File) ([]byte, error) {
 	sorted := append([]File(nil), files...)
-	// Keep small files and their headers together. Write the large files largest first so the following
-	// files can reuse more of the 32 KiB gzip window. Paths break ties for reproducibility.
-	// Also try the two natural orders. The best gzip locality changes as
-	// driver and SDK sizes change. Break ties in favor of the existing order.
-	const largeFile = 21 << 10
-	sort.Slice(sorted, func(i, j int) bool {
-		a, b := sorted[i], sorted[j]
-		aSize, bSize := len(a.Data), len(b.Data)
-		if aSize == bSize {
-			return a.Path < b.Path
-		}
-		if aSize >= largeFile && bSize >= largeFile {
-			return aSize > bSize
-		}
-		return aSize < bSize
-	})
-	best, err := packOrdered(sorted)
-	if err != nil || len(sorted) < 2 {
-		return best, err
-	}
-	for _, byPath := range []bool{false, true} {
-		sort.Slice(sorted, func(i, j int) bool {
-			a, b := sorted[i], sorted[j]
-			if byPath || len(a.Data) == len(b.Data) {
-				return a.Path < b.Path
-			}
-			return len(a.Data) < len(b.Data)
-		})
-		part, err := packOrdered(sorted)
-		if err != nil {
-			return nil, err
-		}
-		if len(part) < len(best) {
-			best = part
-		}
-	}
-	return best, nil
-}
-
-func packOrdered(sorted []File) ([]byte, error) {
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
 	var buf bytes.Buffer
-	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
-	if err != nil {
-		return nil, err
-	}
-	tw := tar.NewWriter(zw)
+	tw := tar.NewWriter(&buf)
 	for _, f := range sorted {
 		h := &tar.Header{Typeflag: tar.TypeReg, Name: f.Path, Mode: 0o644, Size: int64(len(f.Data)), ModTime: time.Unix(0, 0)}
 		if err := tw.WriteHeader(h); err != nil {
@@ -613,8 +593,9 @@ func packOrdered(sorted []File) ([]byte, error) {
 	if err := tw.Close(); err != nil {
 		return nil, err
 	}
-	if err := zw.Close(); err != nil {
+	zw, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(archiveWindow))
+	if err != nil {
 		return nil, err
 	}
-	return buf.Bytes(), nil
+	return zw.EncodeAll(buf.Bytes(), nil), nil
 }

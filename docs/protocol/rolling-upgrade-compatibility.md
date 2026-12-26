@@ -4,18 +4,27 @@
 
 ## Client protocol 2 (#30273)
 
-`client_protocol = 2` means the client no longer depends on the legacy `todos_v2`, `integrations_v2` or
-`settings_v2` wire fields. It handles runtime admission refusals and asks for confirmation before a Hub upgrade
-that would disconnect clients. Web, Android, HarmonyOS, iOS and native macOS all advertise protocol 2.
-The Apple declarations are in [RequestClientMetadata.swift](../../apple/Shared/RequestClientMetadata.swift)
-and [HubCompatibility.swift](../../apple/Mac/Sources/PersonaMacKit/HubCompatibility.swift).
+The [Hub policy](../../server/internal/proto/features_protocol.go) advertises `Protocol = 1` and requires
+`MinClientProtocol = 2`. [App admission](../../server/internal/upgrade/hub_checks.go) rejects a client
+that declares protocol 1 or omits either `client_protocol` or `min_hub_protocol`. For these clients,
+[the Hub](../../server/internal/hub/http.go) returns `409 app_too_old` on ordinary HTTP requests subject to admission.
+On the app WebSocket it sends a rejection hello and error, then closes with a policy violation.
+Recovery routes and Link connections have separate admission rules.
 
-`min_hub_protocol = 1` keeps these clients compatible with an N-1 Hub. The Hub still advertises `Protocol = 1`.
-The verified stable bridge `v0.20.0` carries protocol 2 on all five clients; the release that retires the legacy
-server shells therefore sets `MinClientProtocol = 2` and pins `recommended_bridge` to `v0.20.0`. A client that
-declares protocol 1 or omits the declaration is refused with `409 app_too_old`; protocol 2 is admitted. The
-database read/write generation floors and cutover declarations are unchanged and must not be raised in the same
-release.
+Protocol 2 meets the floor. It removed the dependency on the legacy `todos_v2`, `integrations_v2` and
+`settings_v2` fields and introduced admission handling and confirmation before a disconnecting Hub upgrade.
+
+The current clients declare `client_protocol = 3` and `min_hub_protocol = 1`. Check the declarations in
+[Web](../../web/src/lib/early-contract.ts),
+[Android](../../android/core/contracts/src/main/kotlin/persona/core/contracts/api/HubNotice.kt),
+[HarmonyOS](../../harmony/entry/src/main/ets/core/HubCompat.ts),
+[iOS](../../apple/Shared/RequestClientMetadata.swift) and
+[native macOS](../../apple/Mac/Sources/PersonaMacKit/HubCompatibility.swift).
+
+The [recommended bridge](../../server/internal/upgrade/candidate.go) remains `v0.20.0`. That stable release
+carries protocol 2 on all five clients. The [release policy](../../server/internal/upgrade/release_policy.go)
+forbids raising a client minimum in the same release as a higher database read or write minimum or a stricter
+cutover requirement.
 
 ## Retirement checks
 
@@ -29,8 +38,8 @@ UPGRADE_AUDIT_MIN_CLIENT=2 go test -count=1 -v ./internal/upgrade -run '^TestRet
 go test -count=1 ./internal/upgrade -run '^TestRetirementGuards$'
 ```
 
-The second command forecasts a higher minimum. Both checks enforce the compiled policy. A protocol 2
-forecast still requires a verified stable bridge, five-client coverage and evidence for historical versions
+The second command explicitly sets the [read-only forecast](../../server/internal/upgrade/retirement_test.go)
+to 2, which matches the current minimum. A protocol 2 forecast requires a verified stable bridge, five-client coverage and evidence for historical versions
 and external consumers. The two `expected_*` write checks also depend on their respective flag retirements.
 Keep the six `todos_v2_*` preferences, channel revision checks, saved Labs values and rollback decoding
 under `keep`. A provider can specify a Go type, field and exact count to distinguish a response from storage.
@@ -426,6 +435,19 @@ Registration and historical recognition are separate: transcript readers, task c
 continue accepting `mcp__persona__*` and `mcp__jarvis__*` forever. Extension namespaces and their permission rules are
 unchanged. Guest allow lists remain restricted to their configured tools; namespace selection grants no extra tools.
 
+### Rewinds stored with the session (#40310)
+
+The session-state row gains `pending_rewind_anchor`, `pending_rewind_cut_uuid`, `pending_rewind_reset`, `pending_rewind_cut`, `rewind_cuts`
+and `rewind_held`, kept in the session's existing settings value: no table changes. A manager that stores them answers `state.load` with
+`keeps_rewinds: true`.
+
+| Mix | What happens |
+|---|---|
+| New node, older manager | The manager drops the fields, so a restarted node would show the rewound turns again and lose the messages that wait to go in again. The node therefore does not offer `rewind_any_point`, refuses the preview, takes only the owner's own messages as a target and does not stop a running turn. A pending rewind to one's own message is still forgotten when the node restarts before the next message, as before. |
+| Older node, new manager | The manager stores the fields the node sends. An older node that knows none of them leaves them out, which clears them: it cannot apply them, and a stale rewind must not come back later. |
+| Older node (from before `report_cut`), new manager | Its answer names only the point it cut at, or nothing. The branch begins at that point, or at the one asked for, and may miss the last lines of a turn that was stopped. |
+| Manager upgraded while the node stays connected | The node asks for `state.load` on the new connection and offers `rewind_any_point` from then on; what it still holds in memory is stored with its next `state.put`. |
+
 ### Agent third-party MCP exposure rollout (#29958)
 
 The Agent MCP exposure policy is node-local: it adds no session-start field, node capability or hub feature, so an old hub with a new Node and a new hub with an old Node keep their existing RPC contract. A new Node enforces the configured policy only on native Claude Code terminal starts. An old Node ignores the policy file and continues inheriting user/project MCP registrations; a new Node talking to an old hub still protects a newly started session because the decision needs no hub data.
@@ -530,17 +552,17 @@ Agent is starting is still `working`.
 | Older hub, new manager | The hub's merged list (`internal/hub/federation`) decodes each manager's rows into its own type, so it drops `working` and `needs` until it is updated: the phase alone, as before. |
 | A new ask kind in the To-dos view | The manager leaves `needs` out until `CoreTaskNeedsKind` lists the kind; a test holds the two lists equal. |
 
-### Who a task's plan names before an Agent works on it (#38647)
+### Who a task's plan names before an Agent works on it (#38647, #42252)
 
-`GET /api/v1/tasks/{id}` adds an optional `planned_run: {machine_id, runtime, model?}` to the task
+`GET /api/v1/tasks/{id}` adds an optional `planned_run: {machine_id, runtime, model?, preset?, effort?}` to the task
 (`schema/wire/task-core.schema.json`, `TaskPlannedRun`): the launch the manager resolved when it made the plan. Only the
 detail has it. The list would need one more read of the plans, and neither page that says it draws it from a list.
 
 | Pair | Behavior |
 | --- | --- |
-| New manager, new client | A task nobody has started says who will do it: the Agent, its model when the plan names one, and the computer. |
-| New manager, older client | `planned_run` is an unknown optional key and is ignored. |
-| Older manager, new client | It does not arrive: the page says only why the task has not started. The web side panel still reads a plan it has loaded. |
+| New manager, new client | A task nobody has started says who will do it: the resolved preset/role, engine, model and reasoning effort when chosen or configured, and the computer. |
+| New manager, older client | `planned_run`, `preset` and `effort` are unknown optional keys and are ignored. |
+| Older manager, new client | Absent fields are omitted cleanly: older managers without `planned_run` show only why the task has not started, and managers without `preset`/`effort` show the engine, model and computer alone. The web side panel still reads a plan it has loaded. |
 | An extension's token | It is not sent. |
 
 ### When the owner last looked and whose subtask a task is (#39005)
@@ -618,6 +640,18 @@ public client API or the Inbox/guest policy.
 | Older manager, new node | Both fields are absent, so the node retains the legacy `AppMode` / in-memory / transcript precedence and built-in `bypassPermissions` fallback. |
 | Non-Claude launcher | The manager omits the resume default and the node keeps legacy `AppMode` / in-memory / transcript precedence, even when the declared mode list contains that default. An explicit generic `permission_mode` follows its existing path. |
 | Legacy Claude state without `app_mode_explicit` | Its `AppMode` is treated as inherited when a current manager supplies a default. An explicit choice made after the upgrade persists with the marker and wins thereafter. |
+
+### Unified four-tier permission configuration (`permission_tier`, #41305 / #41534)
+
+`permission_tier` (`default` | `acceptEdits` | `auto` | `bypassPermissions`) and `permission_tier_explicit` (`bool`, omitted when false) are additive fields on `GET`/`PUT`/`PATCH /api/v1/assistant` (with `permission_tier` also projected on `GET /api/v1/model-config` once configured), backed by the single policy authority in `server/internal/assistant/dispatchcap/tier_policy.go` and `persona_settings` key `assistant.permission_tier`. All existing fields (`default_permission_mode`, `orchestration_policy`, `confirm_autonomous`, `auto_approve_reversible_settings`, `park_watch_auto_approve`, `cursor_default_permission_mode`, `agent.new`, per-purpose and per-role `permission_mode`) remain accepted and projected for backward compatibility.
+
+| Pair or state | What happens |
+| --- | --- |
+| New manager, new Web | Settings → Permissions renders the single four-tier permission selector (with owner confirmation modal for Full access) and hides duplicate purpose/role/reversible switches; unconfigured fresh installs allow explicitly saving any tier (including `default`) so Agent and Cursor defaults immediately align; Settings → Automation links legacy `#orchestration-policy` and `#park-watch-auto-approve` rows to Permissions; Cursor launcher detail reflects the global tier (`acceptEdits` supported natively, `auto` falls back safely to `default`). |
+| New manager, older client (Web, iOS, Android, HarmonyOS) | Older clients ignore `permission_tier` and keep reading/writing `default_permission_mode`, `orchestration_policy`, `auto_approve_reversible_settings`, `park_watch_auto_approve`, and `cursor_default_permission_mode`. Legacy values (`plan`, `guided`, `model_led`) normalize safely to `default` without silent escalation; `acceptEdits` maps 1:1 to `acceptEdits`; a legacy downgrade to `guided` keeps `permission_tier` and persisted fields in sync; once an explicit `permission_tier` is saved, escalating to `bypassPermissions` requires `confirm_autonomous: true`. |
+| Older manager, new Web | `permission_tier` is absent on responses, so the new Web falls back cleanly to its existing legacy controls without breaking older managers. |
+| New manager, older node | Nodes still receive standard `permission_mode`, `default_permission_mode`, `inbox_permission_mode`, and `node.configure` (`cursor_default_permission_mode`), mapped deterministically via `dispatchcap.MapTierForAgent`. No node protocol floor change is required. |
+| Manager rollback | Writing `permission_tier` (or transitioning an active explicit tier through a legacy write) keeps `default_permission_mode`, `orchestration_policy`, `auto_approve_reversible_settings`, and `park_watch_auto_approve` persisted in sync, so rolling back to an older manager preserves the owner's chosen posture. |
 
 ### Node connection lanes (#10660)
 
@@ -1309,6 +1343,16 @@ Both the node (`nodeproto.Announced`) and the devices manager (`NodeInfoQuery.Ma
 | New manager and Step-2 node (`session_route_leases_v1` only) | The node omits `session_route_fencing_v1`; the manager still negotiates leases and attaches `route: {kind, id}`, omits/strips `route_epoch` so it never leaks to older nodes or external runtimes, sends no `session.route_fence` notifications, and performs no epoch re-route. |
 | New manager and older node (neither capability) | The node omits `session_route_leases_v1` and `session_route_fencing_v1`; the manager leaves multi-instance read-only reasons intact, attaches no `route_lease`, and strips/omits `route` and `route_epoch` on session writes so the older node keeps its local rules. |
 | Older manager and new node | The older manager sends no `route_epoch_prefix`, no `route_epoch`, and (if pre-Step-2) no `route`; the node skips epoch fencing when `route_epoch` is absent and keeps Step-2 or local routing rules (including refusing unrouted ambiguous multi-instance Codex writes as view-only). |
+
+### A notification's first try (#42030)
+
+The devices manager (`NodeInfoQuery.ManagerFeatures`) announces `notify_first_try_v1`: it takes a `notify` with `spool_id` and `spool_live: true` without asking its database, and remembers the id.
+
+| Pair | Behavior |
+| --- | --- |
+| New manager and new node | The first try carries both fields. When its answer is lost, the replay on the next connection is dropped as a repeat. |
+| New manager and older node | The node sends a first try without an id and reports a lost connection to the command, as before. |
+| Older manager and new node | The node sends the very first try without an id, as before, so the manager does not ask its database about it, and every later one with the id, as a replay. If the hub took the first one and its answer was lost, or the manager answered it with an error all the same, the phone can show it twice. |
 
 ### Session list patches (#18637)
 

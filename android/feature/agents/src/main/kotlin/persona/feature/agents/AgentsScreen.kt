@@ -169,7 +169,7 @@ internal fun AgentsScreen(
     // The pill counts what the Needs You section of a page would draw, from the requests the screen shows for that page.
     val feed = rememberAgentsFeed(latestPage, { p ->
         agentsFeedNeedsYou(p, shownRequests(everyRequest, group, assistant, p.sessions, p.hiddenSessions)) { key -> model.operationState.value.sessions[key]?.closed == true }
-    }, listOf(group?.namespace, assistant.id, assistant.group, latestPage.settings, latestPage.preferences, PersonaTheme.style,
+    }, listOf(group?.namespace, assistant.id, assistant.group, latestPage.settings, latestPage.preferences, latestPage.botsShown, latestPage.bots?.folded == true, PersonaTheme.style,
         window.screenWidthDp, window.screenHeightDp), listState, onProgrammaticScroll = listTapMotion::onProgrammaticScroll)
     val page = feed.page
     val (agentConsole, consoleSegmentState) = rememberAgentConsoleSegment(model)
@@ -260,9 +260,11 @@ internal fun AgentsScreen(
     var requestDetail by requestDetailState
     val nowState = remember(clock) { mutableStateOf(clock.instant()) }
     val now by nowState
+    SideEffect { model.setBotsShown(directory.pinned(DirectoryBots)) }
     AgentsScreenEffects(model, navigator, creationModel, creation, newAgentState, historyMachineState, historySessionState,
         cardRequests, everyRequest, allRequestsState, requestDetailState, nowState, page.machines, connection, feedback, toast,
-        archives, archiveState, showArchives, notice, clock)
+        archives, archiveState, showArchives, notice, clock, botsShown = directory.pinned(DirectoryBots))
+    val bots = page.bots?.takeIf { directory.pinned(DirectoryBots) }?.takeIf { page.botsShown }
     val nameWithGroup = stringResource(R.string.agents_machine_with_group)
     val names = AgentMachineNames(page, groups, nameWithGroup)
     val requests = remember(pending, page.sessions, page.preferences, page.settings, operations.sessions) {
@@ -271,14 +273,16 @@ internal fun AgentsScreen(
     }
     // Needs You: one row per waiting session, its cards under it (#4338 A1). The section's header, the summary and the
     // Needs You filter count these rows, as iOS's and the tab's badge do; the section shows them under All and Needs You.
-    val waitingRows = remember(pending, page.sessions, page.preferences, page.settings.machineFilter, operations.sessions) {
+    val waitingRows = remember(pending, page.sessions, page.preferences, page.settings.machineFilter, page.settings.allCoveredBotHomes, operations.sessions) {
         agentNeedsYouRows(pending, page.sessions.map { it.listSession(page.preferences).session },
             page.settings.copy(quick = AgentQuickFilter.All, query = "")) { operations.sessions[it]?.closed == true }
     }
     val sidebarWaiting = sidebar?.waiting?.let { waiting ->
-        remember(waiting, page.settings.machineFilter, group, operations.sessions) {
+        remember(waiting, page.settings.machineFilter, page.settings.allCoveredBotHomes, page.sessions, group, operations.sessions) {
+            val covered = page.sessions.filter { it.isCoveredBotHome(page.settings.allCoveredBotHomes) }.mapTo(HashSet(), Session::key)
             waiting.filter {
                 operations.sessions[it.key]?.closed != true &&
+                    it.key !in covered &&
                     (page.settings.machineFilter.isEmpty() || page.settings.machineFilter == it.key.machineId) &&
                     (group == null || group.admits(it.key.machineId))
             }
@@ -438,11 +442,12 @@ internal fun AgentsScreen(
     // By project and By Machine fold opened idle agents again with "Hide N Idle" across every style (#4338 A8 / #9319).
     val hideIdle = page.preferences.grouping == AgentGrouping.Machine ||
         page.preferences.grouping == AgentGrouping.MachineSpace
-    val tree = remember(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks, repoTree, hideIdle) {
+    val underBots = sidebar != null && bots != null
+    val tree = remember(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks, repoTree, hideIdle, underBots) {
         agentTreeEntries(page.list, page.settings.machineFilter, tabs, page.preferences.foldedTabs, page.preferences.mutes, expandedTasks,
             showAll = page.settings.expandedAll.takeIf {
                 page.settings.query.isEmpty() && page.settings.quick == AgentQuickFilter.All && !page.pagination.paged
-            }, idleRepos = repoTree, hideIdle = hideIdle)
+            }, idleRepos = repoTree, hideIdle = hideIdle, follows = underBots)
     }
     // The motion follows this screen's model. A second model (the shot loop, or a new key) must not
     // leave the flag on the previous one: that list then folds with nothing armed.
@@ -480,13 +485,15 @@ internal fun AgentsScreen(
     val showHost = AgentsShowHost(page)
     val spacesById = page.spacesById
     val detail = LocalDetailKey.current
-    val selectedEntry = if (sidebar == null || detail == null) null else remember(tree, detail) {
+    val litBot = bots?.lights(detail) == true
+    val treeSelection = if (detail == null || litBot) null else remember(tree, detail) {
         tree.firstOrNull { entry -> when (entry) {
             is TreeRowEntry -> isSessionSelected(detail, entry.row.session.key)
             is TreeTabEntry -> entry.folded && entry.tab.members.any { isSessionSelected(detail, it.session.key) }
             else -> false
         } }?.key
     }
+    val selectedEntry = treeSelection.takeIf { sidebar != null }
     val repoSlots = AgentRepoSlots(tree, repoTree)
 
     val working = page.list.counts[AgentQuickFilter.Working] ?: 0
@@ -686,6 +693,9 @@ internal fun AgentsScreen(
                     chevron = false, onClick = { confirmRead = markAll })
             }
             if (closeSpace?.pendingUndo != null) item("close-space-undo") { CloseSpaceUndoBanner(closeSpace, Modifier.padding(horizontal = Tokens.Space.l, vertical = Tokens.Space.xs)) }
+            agentsBotsItems(bots, now, detail.takeIf { litBot || treeSelection == null }, model::foldBots) { bot ->
+                model.openBot(bot, names[bot.machineId])?.let { navigator.navigate(ChatRoute(it.machineId, it.sessionId, kind = ConversationKind.Agent)) }
+            }
             if (firstPageIncomplete) item("initial-state") {
                 if (page.pagination.failed) JNotice(
                     text = stringResource(persona.core.designsystem.R.string.designsystem_load_failed),
@@ -698,7 +708,7 @@ internal fun AgentsScreen(
             val firstRun = page.allCount == 0 && page.settings.query.isEmpty() &&
                 !(page.machines.isEmpty() && page.settings.machineFilter.isEmpty())
             val showArchivedSearch = sidebar == null && page.settings.query.isNotBlank() && archivedSearchHits.isNotEmpty()
-            if (page.loaded && page.list.groups.isEmpty() && !showArchivedSearch) item("empty") {
+            if (page.loaded && page.list.groups.isEmpty() && !showArchivedSearch && (bots == null || !page.botsAnswer)) item("empty") {
                 AgentsEmptyStateContent(agentConsole, consoleSegment, assistant, page, firstRun, directory.pinned(DirectoryNew),
                     onAddComputer = { navigator.navigate(persona.core.navigation.AddComputerRoute()) },
                     onNewSession = { newSession() },
@@ -764,8 +774,8 @@ internal fun AgentsScreen(
                         } else if (slot != null && group.repo != null) {
                             val line = group.worktree
                             // An Orca worktree's long press is its actions (#17054, the web's worktree menu).
-                            val worktree = worktrees?.let { w -> w.targetOf(group.rows.map { it.session })?.let { w to it } }
-                            var sheet by remember { mutableStateOf(false) }
+                            val worktree = worktrees?.let { w -> w.targetOf(group)?.let { w to it } }
+                            var sheet by remember(worktree?.second?.key) { mutableStateOf(false) }
                             val hasWorktreeActions = worktree?.let { (owner, target) -> owner.offersMenu(target, worktreePlacement) } == true
                             if (sheet && hasWorktreeActions && worktree != null) JActionSheet(worktree.first.menuActions(worktree.second),
                                 { sheet = false }, title = groupTitle, note = worktree.first.note(worktree.second))
@@ -777,7 +787,8 @@ internal fun AgentsScreen(
                                         is WorktreeTally.Agents -> pluralStringResource(persona.core.designsystem.R.plurals.designsystem_tab_agents, tally.count, tally.count)
                                     }
                                 }, quiet = entry.quiet, offline = line?.offline == true, pinned = line?.pinned == true,
-                                onLongClick = if (hasWorktreeActions) ({ sheet = true }) else null, actionsLabel = stringResource(R.string.agents_worktree_actions))
+                                onLongClick = if (hasWorktreeActions) ({ sheet = true }) else null,
+                                empty = line?.emptyPin != null, actionsLabel = stringResource(R.string.agents_worktree_actions))
                         } else if (entry.space) {
                             AgentsSpaceGroupHeader(
                                 entry = entry,
@@ -875,7 +886,7 @@ internal fun AgentsScreen(
                         val sideUnread = unreadSideSummary(row.session, visibleSessionsByKey[row.session.key], visibleSessions)
                         // In a repository's card the rows sit under their line at its level, without rules between them (iOS).
                         Box(if (slot != null) Modifier.repoCard(slot.first, slot.last) else Modifier) {
-                            CompositionLocalProvider(LocalDetailKey provides detail.takeIf { sidebar == null || entry.key == selectedEntry }) {
+                            CompositionLocalProvider(LocalDetailKey provides detail.takeIf { !litBot && (sidebar == null || entry.key == selectedEntry) }) {
                             SlotRow(row, names[row.session.machineId], infoWithDelivery, now, page.preferences.compact,
                                 row.id in page.preferences.pins.sessions, page.preferences.mutes.mutes(row),
                                 depth = slot?.level ?: entry.depth, position = if (slot != null) GroupPosition(true, entry.last) else GroupPosition(entry.first, entry.last),
@@ -917,7 +928,7 @@ internal fun AgentsScreen(
                             depth = slot?.level ?: entry.depth, kind = stringResource(R.string.agents_child_tasks_kind))
                     }
                     is TreeTabEntry -> item(entry.key, contentType = "tab") {
-                        CompositionLocalProvider(LocalDetailKey provides detail.takeIf { sidebar == null || entry.key == selectedEntry }) {
+                        CompositionLocalProvider(LocalDetailKey provides detail.takeIf { !litBot && (sidebar == null || entry.key == selectedEntry) }) {
                             AgentTabEntryRow(entry, now, page.preferences.compact, onOpen = { openRow(entry.tab.lead) }, onToggle = { model.foldTab(entry.tab) },
                                 card = requestCards[entry.tab.lead.session.key], muted = page.preferences.mutes.mutes(entry.tab.lead),
                                 preferHerdrTabName = page.preferences.prefersHerdrTabName(entry.tab.lead.session))
@@ -1136,6 +1147,7 @@ internal fun agentStoppedSessionMenuItems(
     val placement = rememberSecondaryPlacement(SecondaryPlacementRegion.AgentRow)
     // A stopped session must still open even when every optional tool is hidden.
     val openReadOnly = JAction(stringResource(R.string.agents_action_open_read_only), onClick = onOpen)
+    if (row.session.unlisted) return listOf(openReadOnly)
     return placement.menu(buildList {
         shareAction?.let { add(placement.bind(AgentShare, agentShareAction(enabled = !busy && hubOnline, onClick = it))) }
         add(null to openReadOnly)
@@ -1371,7 +1383,7 @@ private fun WorktreeHeadingMenu(
     title: String,
     placement: persona.core.moduleapi.SecondaryPlacement,
 ) {
-    val worktree = worktrees.targetOf(group.rows.map { it.session }) ?: return
+    val worktree = worktrees.targetOf(group) ?: return
     if (!worktrees.offersMenu(worktree, placement)) return
     var open by remember { mutableStateOf(false) }
     HeadingAction(PersonaIcons.moreMenu, stringResource(R.string.agents_worktree_actions), { open = true })
@@ -1757,6 +1769,7 @@ internal fun SlotRow(
             )
         },
         sideUnread = rowSideUnread,
+        bot = session.bot != null,
         // Its running Workflows (#2935) stay structured until the row lays them out beside critical facts (#3435).
         note = WorkflowSummary.lineFields(session, now)?.let { RowNote(it, WorkflowIcon) },
     )
@@ -1859,6 +1872,7 @@ internal fun AgentSessionMenuItems(
     nested: Boolean = false,
     archive: JAction? = null,
 ): List<JAction> {
+    if (row.session.unlisted) return emptyList()
     val copy = rememberCopy()
     val session = row.session
     val compareHost = persona.feature.agents.compareruns.LocalCompareRunsHost.current

@@ -394,6 +394,7 @@ func (w *toolHub) runs(rt *rpc.Peer, status string, at time.Time, ids ...string)
 	if err := rt.Notify("runtime.sessions", map[string]any{"sessions": rows}); err != nil {
 		t.Fatal(err)
 	}
+	_ = rt.Call(t.Context(), "test.taken", nil, nil) // refused, after the node has taken the list
 	waitUntil(t, "the node lists the sessions", func() bool {
 		raw, err := w.h.call("sessions.list", map[string]any{})
 		var list struct {

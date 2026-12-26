@@ -33,7 +33,7 @@ func rapidDrawPreview(t *rapid.T, tag string) assistantwire.TaskPermissionPrevie
 		Effective:       rapid.SampledFrom(rapidDecisionModes).Draw(t, tag+"_effective"),
 		Source:          rapid.SampledFrom([]string{"", "launcher", "explicit", "role", "native", "once"}).Draw(t, tag+"_source"),
 		Reason:          rapid.SampledFrom([]string{"", "", "", "unverified", "unsupported", "readonly"}).Draw(t, tag+"_reason"),
-		UnverifiedCause: rapid.SampledFrom([]string{"", CauseAgentUnknown, CauseComputerOffline, CauseTargetUnresolved}).Draw(t, tag+"_cause"),
+		UnverifiedCause: rapid.SampledFrom([]assistantwire.PlanUnverifiedCause{"", assistantwire.PlanUnverifiedCauseAgentUnknown, assistantwire.PlanUnverifiedCauseComputerOffline, assistantwire.PlanUnverifiedCauseTargetUnresolved}).Draw(t, tag+"_cause"),
 		Revision:        rapid.SampledFrom([]string{"", "rev-a", "rev-b", "rev-c"}).Draw(t, tag+"_rev"),
 		AllowedModes:    allowed,
 		Machine:         rapid.SampledFrom([]string{"", "mac", "box"}).Draw(t, tag+"_machine"),
@@ -52,7 +52,7 @@ func rapidDrawConfirmable(t *rapid.T, tag string) assistantwire.TaskPermissionPr
 		Requested:       rapid.SampledFrom([]string{proto.ModeDefault, "acceptEdits", "auto", proto.ModeBypass}).Draw(t, tag+"_requested"),
 		Source:          "launcher",
 		Reason:          "unverified",
-		UnverifiedCause: CauseAgentUnknown,
+		UnverifiedCause: assistantwire.PlanUnverifiedCauseAgentUnknown,
 		Revision:        rapid.SampledFrom([]string{"rev-0", "rev-1", "rev-2", "rev-3"}).Draw(t, tag+"_rev"),
 		AllowedModes:    []string{},
 		Machine:         rapid.SampledFrom([]string{"mac", "box"}).Draw(t, tag+"_machine"),
@@ -382,7 +382,7 @@ func TestRapidOwnerConfirmationAndReviewFailClosed(t *testing.T) {
 				original[i] = rapidDrawConfirmable(rt, "confirmable")
 			case "other-unverified":
 				p := rapidDrawConfirmable(rt, "other")
-				p.UnverifiedCause = CauseComputerOffline
+				p.UnverifiedCause = assistantwire.PlanUnverifiedCauseComputerOffline
 				original[i] = p
 			case "ready":
 				p := rapidDrawPreview(rt, "ready")
@@ -466,7 +466,7 @@ func TestRapidOwnerConfirmationAndReviewFailClosed(t *testing.T) {
 				fresh[i] = p
 			default:
 				p := rapidDrawConfirmable(rt, "review_blocked")
-				p.UnverifiedCause = CauseComputerOffline
+				p.UnverifiedCause = assistantwire.PlanUnverifiedCauseComputerOffline
 				fresh[i] = p
 			}
 			if fresh[i].Reason == "" {
@@ -521,7 +521,7 @@ func TestRapidOwnerConfirmationAndReviewFailClosed(t *testing.T) {
 			markedRow := confirmableRow
 			markedRow.Source = OwnerConfirmedSource
 			unconfirmableRow := confirmableRow
-			unconfirmableRow.UnverifiedCause = CauseComputerOffline
+			unconfirmableRow.UnverifiedCause = assistantwire.PlanUnverifiedCauseComputerOffline
 			if err := CheckConfirmedReview(
 				[]assistantwire.TaskPermissionPreview{markedRow},
 				[]assistantwire.TaskPermissionPreview{unconfirmableRow}, 0, 1, false); err == nil {
@@ -529,7 +529,7 @@ func TestRapidOwnerConfirmationAndReviewFailClosed(t *testing.T) {
 			}
 			// A row the owner may not confirm is never accepted by marking it.
 			nonConfirm := rapidDrawConfirmable(rt, "nonconfirm")
-			nonConfirm.UnverifiedCause = CauseTargetUnresolved
+			nonConfirm.UnverifiedCause = assistantwire.PlanUnverifiedCauseTargetUnresolved
 			if err := CheckConfirmedReview(
 				MarkOwnerConfirmed([]assistantwire.TaskPermissionPreview{nonConfirm}, []int{0}),
 				[]assistantwire.TaskPermissionPreview{nonConfirm}, 0, 1, false); err == nil {
@@ -556,7 +556,7 @@ func TestRapidConfirmPlanTasksApplyOnceAndTerminal(t *testing.T) {
 				fresh[i] = rapidDrawConfirmable(rt, "confirmable")
 			case "blocked":
 				p := rapidDrawConfirmable(rt, "blocked")
-				p.UnverifiedCause = CauseComputerOffline
+				p.UnverifiedCause = assistantwire.PlanUnverifiedCauseComputerOffline
 				fresh[i] = p
 			default:
 				fresh[i] = assistantwire.TaskPermissionPreview{AllowedModes: []string{}}

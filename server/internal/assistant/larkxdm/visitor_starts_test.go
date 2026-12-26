@@ -33,7 +33,7 @@ func TestVisitorStartsAreKept(t *testing.T) {
 	ids := 0
 	h.nextSessionID = func() string { ids++; return fmt.Sprint("given-", ids) }
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	runs := func(_ context.Context, machine, launcher string) (string, string, bool) {
 		agent := map[string]string{"claude": "claude", "cc-relay": "claude", "claude-desktop": "claude", "codex": "codex"}[launcher]
 		return agent, map[string]string{"paseo-mac": "paseo"}[machine], launcher == "claude-desktop" || machine == "old-node"
@@ -194,14 +194,15 @@ func TestVisitorStartsAreKept(t *testing.T) {
 	check(s, "not-a-visitors", "")
 
 	restarted := &Service{}
-	restarted.Bind(h)
+	restarted.Bind(h, WithWorkspaceHost(h))
 	check(restarted, "asked", "full")
 	check(restarted, "node-picked", "full")
 	check(restarted, "owner-agent", "")
 
 	flaky := &flakyStore{testStore: h.store}
 	down := &Service{newID: h.allocSessionID}
-	down.Bind(storeHost{*h, flaky})
+	sh := storeHost{*h, flaky}
+	down.Bind(sh, WithWorkspaceHost(sh))
 	flaky.unsaved = true
 	if err := start(down, "full", "session.start", map[string]any{"launcher": "claude"}); err == nil {
 		t.Error("a start whose session could not be kept was made")
@@ -230,7 +231,7 @@ func TestVisitorStartsAreKept(t *testing.T) {
 	if r, err := (&Service{}).VisitorKept(ctx, "x"); r != "" || err != nil {
 		t.Errorf("no store: %q, %v", r, err)
 	}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	full := &record{Key: "ou_v/oc_v", SessionID: "full", FullSession: true, At: time.Now()}
 	s.larkxDMBook().records, s.larkxDMBook().loaded = map[string]*record{full.Key: full}, true
 	check(s, "full", "full")
@@ -327,7 +328,7 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	ids := 0
 	h.nextSessionID = func() string { ids++; return fmt.Sprint("given-", ids) }
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	runs := func(context.Context, string, string) (string, string, bool) { return "claude", "", false }
 	nothing := func(context.Context, string) (func(string) (bool, error), error) {
 		return func(string) (bool, error) { return false, nil }, nil
@@ -594,7 +595,8 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	}
 	flaky := &flakyStore{testStore: h.store, down: true}
 	down := &Service{}
-	down.Bind(storeHost{*h, flaky})
+	sh := storeHost{*h, flaky}
+	down.Bind(sh, WithWorkspaceHost(sh))
 	if !down.AdoptsOnlyByID(ctx, "anything") {
 		t.Error("a lost answer's start is guessed while the books cannot be read")
 	}
@@ -626,7 +628,7 @@ func TestOwnersStartsOutliveARestart(t *testing.T) {
 	boot := func() *Service { // the manager (re)started
 		h := storeHost{stopHost{testHost: base, stopped: stopped}, store}
 		s := &Service{newID: h.allocSessionID}
-		s.Bind(h)
+		s.Bind(h, WithWorkspaceHost(h))
 		return s
 	}
 	runs := func(context.Context, string, string) (string, string, bool) { return "claude", "", false }

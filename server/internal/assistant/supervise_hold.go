@@ -554,7 +554,7 @@ func (s *Service) releasePushes(ctx context.Context, id string) error {
 	err := s.saveSupervisionHoldsLocked(ctx)
 	b.mu.Unlock()
 	if changed {
-		s.publish(ctx)
+		s.publishSoon() // never waits on pubMu.build: a send must not wait behind another publish (#42478)
 	}
 	return err
 }
@@ -566,11 +566,6 @@ func (s *Service) noteOrdinaryTurnStarted(ctx context.Context, id string) {
 	b.mu.Lock()
 	delete(b.endedUncertainHolds, key)
 	b.mu.Unlock()
-}
-
-func (s *Service) discardSupervisionHold(ctx context.Context, id string) error {
-	_, err := s.clearSupervisionHold(ctx, s.supervisionHoldKey(ctx, id), time.Time{})
-	return err
 }
 
 // clearSupervisionHold takes the ended turn's hold, leaving any hold installed after its end.

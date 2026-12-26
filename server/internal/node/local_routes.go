@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -293,7 +294,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					session = n.a2aAgentCallerCtx(ctx, peerLine[0], parentPID, req, "")
 				}
 				callerCwd := n.mcpCallerCwd(c, session)
-				params := mcpToolsParams(req.Input, session, false, false)
+				params := localext.Query(req.Input, session, false, false)
 				params.CallerCwd = callerCwd
 				params.ToolSet = assistantwire.ToolSetDesktop
 				res, err := n.discoverMCP(ctx, params)
@@ -345,7 +346,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if detectedGuest {
 				mcpSID = n.guestMCPSessionID(session)
 			}
-			params := mcpToolsParams(req.Input, mcpSID, assistant, guest)
+			params := localext.Query(req.Input, mcpSID, assistant, guest)
 			params.WithSOTASurface = req.WithSOTASurface
 			params.WithSOTASurfaceScene = req.WithSOTASurfaceScene
 			params.SOTAClient = req.SOTAClient
@@ -536,7 +537,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if detectedGuest {
 				mcpSID = n.guestMCPSessionID(sid)
 			}
-			params := req.MCPCallParams(mcpSID, assistant, guest, mcpOpID(req.OpID))
+			params := req.MCPCallParams(mcpSID, assistant, guest, runtimereg.MCPOpID(req.OpID))
 			assistantwire.MarkVerifiedSecretStoreCaller(params, req.Name, assistant, guest, desktopAuth.isDesktop)
 			if !desktopAuth.isDesktop && assistantwire.IsResourceLaneTool(req.Name) {
 				params["verified_lane_caller"] = true

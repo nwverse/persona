@@ -92,12 +92,38 @@ describe("taskSummaryToTodo", () => {
     expect(taskSummaryToTodo(summary({ phase: "needs_you" })).supervision).toBeUndefined();
   });
 
+  it("maps the server attribution fields first and keeps the direction pair unchanged", () => {
+    const exploration = taskSummaryToTodo(summary({ origin: "conv-explore" as never }));
+    expect(exploration.origin).toBe("conv-explore");
+    expect(exploration.effective_direction_id).toBeUndefined();
+    expect(exploration.supervision).toBeUndefined();
+
+    const supervised = taskSummaryToTodo(summary({
+      origin: "conv-explore" as never, supervisor: "dir-lead" as never, effective_direction_id: "dir-a" as never,
+      effective_direction_name: "Growth",
+    }));
+    expect(supervised.origin).toBe("conv-explore");
+    expect(supervised.effective_direction_id).toBe("dir-a");
+    expect(supervised.effective_direction_name).toBe("Growth");
+    expect(supervised.supervision).toEqual({ supervisor: "dir-lead" });
+
+    // An older Hub omits both fields: the resolved direction remains the legacy home and supervisor floor.
+    const oldHub = taskSummaryToTodo(summary({ effective_direction_id: "dir-a" as never }));
+    expect(oldHub.origin).toBe("dir-a");
+    expect(oldHub.supervision).toBeUndefined();
+  });
+
   it("writes the Core wait in the To-dos wait's words", () => {
     const wait = (w: NonNullable<TaskSummary["wait"]>) => taskSummaryToTodo(summary({ phase: "waiting", wait: w })).wait;
     expect(wait({ kind: "external", reason: "Fix the layout" })).toEqual({ kind: "external_event", reason: "Fix the layout" });
     expect(wait({ kind: "user" })).toEqual({ kind: "person_reply" });
     expect(wait({ kind: "date", wake_at: "2026-12-24T00:00:00Z", until: "2026-12-25T00:00:00Z" }))
       .toEqual({ kind: "date", wake_at: "2026-12-24T00:00:00Z", until: "2026-12-25T00:00:00Z" });
+    expect(wait({ kind: "usage_limit", since: "2026-12-23T08:00:00Z", wake_at: "2026-12-23T12:00:00Z" }))
+      .toEqual({ kind: "usage_limit", since: "2026-12-23T08:00:00Z", wake_at: "2026-12-23T12:00:00Z" });
+    expect(wait({ kind: "parked", reason: "Waiting on release window", since: "2026-12-23T07:30:00Z", until: "2026-12-24T07:30:00Z" }))
+      .toEqual({ kind: "parked", reason: "Waiting on release window", since: "2026-12-23T07:30:00Z", until: "2026-12-24T07:30:00Z" });
+    expect(wait({ kind: "external", reason: "CI check" })).not.toHaveProperty("since");
     expect(wait({ kind: "dependency", blocked_by: [{ id: "todo_p" as never, title: " Prepare the data " }] }))
       .toEqual({ kind: "todo_handoff", waiting_on: "Prepare the data", handoff_todo_id: "todo_p" });
     expect(wait({ kind: "someday_new" as never })).toEqual({ kind: "someday_new" });
@@ -239,6 +265,13 @@ describe("enrichDomainTaskRows", () => {
     expect(taskInConversation(rows[0], "dir-other")).toBe(false);
   });
 
+  it("keeps the summary's server attribution when a detail read omits origin and supervisor", () => {
+    const attributed = summary({ origin: "conv-explore" as never, supervisor: "dir-lead" as never });
+    const [row] = enrichDomainTaskRows([attributed], new Map([["todo_a", { id: "todo_a", phase: "working" } as never]]));
+    expect(row.origin).toBe("conv-explore");
+    expect(row.supervision).toEqual({ supervisor: "dir-lead" });
+  });
+
   it("prefers the detail's own effective_direction_id and keeps real origin/supervisor intact", () => {
     const supervised = enrichDomainTaskRows([waiting], new Map([["w1", { id: "w1", supervision: { supervisor: "dir-b" } } as never]]));
     expect(supervised[0].origin).toBeUndefined();
@@ -349,5 +382,23 @@ describe("strictClosedManagerIds", () => {
   it("falls back to row stamps and the local default before the roster lands", () => {
     expect(strictClosedManagerIds(null, ["m-row"], "assistant")).toEqual(["m-row", "assistant"]);
     expect(strictClosedManagerIds(undefined, [], "assistant")).toEqual(["assistant"]);
+  });
+});
+
+describe("task freshness wire", () => {
+  it("keeps the server freshness group through the summary and detail adapters", () => {
+    const row = taskSummaryToTodo(summary({ phase: "needs_you", freshness: "recheck", freshness_reason: "needs_recheck_age" }));
+    expect(row.freshness).toBe("recheck");
+    expect(row.freshness_reason).toBe("needs_recheck_age");
+    const detail = taskDetailToTodoRow({
+      ...summary({ phase: "needs_you", freshness: "recheck", freshness_reason: "needs_recheck_age" }),
+      notes: "",
+      created_at: "2026-12-01T00:00:00Z",
+      done_at: null,
+      quiet: false,
+      agents: [],
+    } as unknown as TaskDetailRow);
+    expect(detail?.freshness).toBe("recheck");
+    expect(detail?.freshness_reason).toBe("needs_recheck_age");
   });
 });

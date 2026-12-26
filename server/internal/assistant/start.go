@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"net/http"
 	"path"
 	"slices"
@@ -55,11 +54,7 @@ import (
 var errNoAssistantMachine error = &rpc.Error{Code: proto.CodeNoMachine, Message: "assistant machine is not configured",
 	Data: json.RawMessage(`{"delivered":"none"}`)}
 
-// missingAssistantMachine distinguishes a computer awaiting confirmation from having no computer to use.
-
-// firstReplySendID is the internal ledger key for the first input, which the hub's start request can vouch for
-// even though the node intentionally assigns it no client message ID.
-const firstReplySendID = assistantwire.FirstMessageIDPrefix + "answer-again"
+const firstReplySendID = assistantwire.FirstReplyAnswerAgainID // ledger key for the first owner input the start request vouches for (#7891)
 
 func (s *Service) missingAssistantMachine(ctx context.Context) error {
 	if d, ok := s.pendingAssistantMachine(ctx); ok {
@@ -83,9 +78,9 @@ func (s *Service) claudeMD(ctx context.Context, here string, larkCLI bool) strin
 	return prompts.RenderAssistantClaudeMD(s.assistantPrompt(ctx, here, larkCLI, s.settings(ctx)))
 }
 
-func (s *Service) automaticCompactPolicy(ctx context.Context, language string) prompts.AutoCompact {
+func (s *Service) automaticCompactPolicy(ctx context.Context) prompts.AutoCompact {
 	c := assistantsettings.ReadCompact(ctx, s.store())
-	return prompts.AutoCompact{CompactMode: c.Mode, CompactCustom: c.Custom, CompactSizeClause: prompts.CompactSizeClause(language, c.MaxBytes)}
+	return prompts.AutoCompact{CompactMode: c.Mode, CompactCustom: c.Custom}
 }
 
 func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool, settings Settings) prompts.AssistantClaudeMD {
@@ -95,7 +90,7 @@ func (s *Service) assistantPrompt(ctx context.Context, here string, larkCLI bool
 		KnowledgeDir: s.knowledge.Dir(), LarkCLI: larkCLI, Language: answerLanguage(hello.Locale), VisualAnswersDensity: assistantsettings.VisualAnswersDensityMode(settings.VisualAnswersDensity),
 		BackgroundSupervisor: s.backgroundOn(settings), UrgentCall: s.urgentcall().Prompt(ctx),
 		CollaborationRoles: settings.collaborationRolesOn(), SOTAToolSurface: s.sotaToolSurfaceOn(ctx), WriteBoundary: !s.commandGate.Features().Boundary().IsZero(),
-		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, CompactMode: compact.Mode, CompactCustom: compact.Custom, CompactSizeClause: prompts.CompactSizeClause(answerLanguage(hello.Locale), compact.MaxBytes)}
+		PromptRuntimeSlim: settings.promptRuntimeSlimOn(), Direct: settings.directPromptOn(), AutoMemoryOff: hello.Assistant.AutoMemoryOff, CompactMode: compact.Mode, CompactCustom: compact.Custom}
 	phoneTools := s.phoneTools(ctx)
 	phoneNames := make([]string, len(phoneTools))
 	for i, tool := range phoneTools {
@@ -187,7 +182,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	// The digest of the hub's own part lets the extensions' data instructions ride along when it changes (the
 	// conversation restarts for it anyway) instead of restarting it on their own (extmgr extension_assistant_data.go).
 	pluginParams := map[string]any{"machine_id": machine}
-	var own, onDemand, viewsGuide, supervisionRef string
+	var own, onDemand, viewsGuide, supervisionRef, promptProfile string
 	var nonClaude nodeproto.AssistantInstructionVariants
 	settings := s.settings(ctx)
 	if tmpl == trackTemplateAssistant {
@@ -199,9 +194,8 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 		nonClaude = instprep.RenderInstructionVariants(d, workGuide)
 		sum := sha256.Sum256([]byte(own))
 		pluginParams["base_digest"] = hex.EncodeToString(sum[:16])
-		if d.Direct || d.PromptRuntimeSlim && !settings.autonomousOn() {
-			supervisionRef = prompts.RenderSupervisionReference(settings.supervisionParts(supervisionrole.RoleMain()))
-		}
+		supervisionRef = prompts.RenderSupervisionReference(settings.supervisionParts(supervisionrole.RoleMain()))
+		promptProfile = assistantsettings.PromptProfileFor(d.Direct, d.PromptRuntimeSlim && !settings.autonomousOn())
 	}
 	if err := s.appCall(ctx, AppPlugins, PluginsAssistant, pluginParams, &plugins); err != nil {
 		return "", false, err
@@ -253,7 +247,7 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 		inboxreconcile.ObserveMounts(ctx, began)
 		skillPins = s.fleet.telemetry.PinnedSkills(ctx, tmpl == trackTemplateSpace, s.lang(ctx).Name())
 	}
-	given := preparedState{md: md, supervisionRef: supervisionRef, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
+	given := preparedState{md: md, supervisionRef: supervisionRef, promptProfile: promptProfile, skills: digests, nodeVersion: node.Version, workGuide: assembled.WorkGuideMD() != "", workGuideFeatures: workGuideFeatures,
 		viewsGuide: assembled.ViewsGuideMD() != "", deny: string(denyKey), extGuidesDigest: prepExt.GuidesDigest(),
 		trackKind: kind, categories: strings.Join(prepCats, ","), categoriesKnown: floorKnown, mcpRevision: mounts.Revision, pinnedSkills: len(skillPins.Names) > 0,
 		settingsSkillDefault: ok && nodes.NodeAnnounced(machine, nodeproto.AssistantSettingsSkillDefault)}
@@ -280,8 +274,8 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	}
 	if supervisionRef != "" {
 		params["supervision_reference"] = supervisionRef
-		if settings.directPromptOn() {
-			params["prompt_profile"] = assistantsettings.PromptProfileDirect
+		if promptProfile != "" {
+			params["prompt_profile"] = promptProfile
 		}
 	}
 	// Older nodes read only claude_md, so they retain every complete instruction. New nodes select each compact
@@ -349,12 +343,10 @@ func (s *Service) prepareSpaceOnce(ctx context.Context, machine, space string, o
 	return prep.Cwd, true, nil
 }
 
-// preparedState is what prepareSpaceIf gave a node for a directory: the CLAUDE.md, the plugin skills (skillDigests),
-// built-in guide selection, denied track directories (trackDenyDirs, as JSON), and the track's kind and categories.
-// The node build and settings skill default can change even when the instructions stay the same.
+// preparedState is what prepareSpaceIf gave a node for a directory.
 type preparedState struct {
 	md, skills, deny, nodeVersion string
-	supervisionRef                string // Full main policy for direct or slim guided instructions.
+	supervisionRef, promptProfile string // Full main policy and prompt profile for .persona-supervision.md and guided slim.
 	settingsSkillDefault          bool
 	mcpRevision                   string
 	pinnedSkills                  bool
@@ -371,11 +363,10 @@ type preparedState struct {
 
 func skillDigests(raw json.RawMessage) (string, bool) { return instprep.SkillDigests(raw) }
 
-// instructionsEvery is how often refreshInstructions looks at the CLAUDE.md the assistant's machine should have.
+// instructionsEvery is how often refreshInstructions looks at the CLAUDE.md each computer should have.
 const instructionsEvery = time.Minute
 
 // instructionsLoop refreshes instructions at startup and while conversations stay open (#3235).
-// The node reloads changed instructions on the next idle message (assistantProc.instructionsStale).
 func (s *Service) instructionsLoop(ctx context.Context) {
 	t := time.NewTicker(instructionsEvery)
 	defer t.Stop()
@@ -391,7 +382,8 @@ func (s *Service) instructionsLoop(ctx context.Context) {
 }
 
 // refreshInstructions writes the assistant's and the health space's CLAUDE.md on the assistant's machine when they
-// differ from the ones this hub last wrote there, or when the node build or plugin skills change.
+// differ from the ones this hub last wrote there, or when the node build or plugin skills change; on another computer
+// only the assistant's own, while an unarchived conversation runs in it there (a direction's lead, #41459).
 func (s *Service) refreshInstructions(ctx context.Context) {
 	if s.hello(ctx).Assistant.Standby {
 		return // a mesh member: the center's assistant is the one in use (docs/mesh.md)
@@ -402,10 +394,6 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 		return
 	}
 	ctx = withRequestDeviceMemo(ctx)
-	d, ok := s.device(ctx, machine)
-	if !ok || !d.Online || d.Home == "" {
-		return
-	}
 	spaces := []string{""}
 	if s.healthOn() {
 		spaces = append(spaces, SpaceHealth)
@@ -413,17 +401,19 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 	if s.trackSpaceNode(machine) {
 		spaces = append(spaces, s.spaceTracks(ctx)...) // a node that keeps no track directory gets none (prepareSpaceIf)
 	}
-	for _, space := range spaces {
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		_, wrote, err := s.prepareSpaceIf(cctx, machine, space, true)
-		cancel()
-		switch {
-		case err != nil:
-			s.logf("assistant: refresh instructions (space %q): %v", space, err)
-		case wrote:
-			s.logf("assistant: wrote the CLAUDE.md of space %q on %s", space, machine)
+	targets := map[string][]string{machine: spaces}
+	archived, known := s.archivedSet()
+	for _, m := range s.strictFleetMachines() {
+		if open, _ := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool {
+			return sessionauth.OpenInAssistantDir(c, m.assistantCwd(), m.manager, archived)
+		}); known && len(open) > 0 && !s.sameMachine(m.ID, machine) {
+			targets[m.ID] = []string{""}
 		}
 	}
+	instprep.Refresh(ctx, targets, func(ctx context.Context, id string) bool {
+		d, ok := s.device(ctx, id)
+		return ok && d.Online && d.Home != ""
+	}, s.prepareSpaceIf, s.logf)
 }
 
 // startOn starts a new conversation on machine: the directory prepared, the model configuration of p.Purpose ("" is
@@ -722,13 +712,9 @@ func (s *Service) startOnResult(ctx context.Context, machine string, p StartPara
 	} else if (p.Runtime != "" || p.Channel != "") && p.GuestTools == nil && !p.TaskExecution {
 		s.models().KeepStartRoutePick(ctx, &sess, p.Runtime, p.Channel, p.Model, p.Effort)
 	}
-	if startup := ctx.Value(supervisionStartup{}); startup != nil && sess.SessionID != "" {
-		if role, ok := startup.(supervisionrole.Role); ok {
-			// The node has accepted both the compact policy and this id. Record that exact baseline before any follow-up
-			// can find the new process working; a pre-id record could not identify the process it belonged to.
-			if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
-				s.logf("record accepted assistant supervision role: %v", err)
-			}
+	if role, ok := s.supervisionPolicyOf().AcceptedStartRole(ctx.Value(supervisionStartup{}), params); ok && sess.SessionID != "" {
+		if err := s.recordAcceptedSupervisionRole(context.WithoutCancel(ctx), machine, sess.SessionID, role); err != nil {
+			s.logf("record accepted assistant supervision role: %v", err)
 		}
 	}
 	if res.CodexTitle && p.GuestTools == nil && !p.Untitled && sess.SessionID != "" {
@@ -874,7 +860,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		} else if p.GuestGroup != "" {
 			err = s.guestSetGroup(ctx, machine, guestID, p.GuestGroup, p.GuestTools)
 		} else if p.GuestLarkxDM != "" {
-			err = guestSetLarkxDM(s, ctx, machine, guestID, p.GuestLarkxDM, p.GuestTools)
+			err = larkxdm.RegisterGuest(ctx, s.meetingSession(), machine, guestID, p.GuestLarkxDM, p.GuestTools)
 		} else {
 			err = s.guestSet(ctx, machine, guestID, p.GuestTools)
 		}
@@ -939,7 +925,7 @@ func (s *Service) startRuns(ctx context.Context, machine, launcher string) (stri
 	old := announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
 	old = old || launcher == "codex" && !s.nodeAnnounced(machine, nodeproto.VisitorCodex)
 	return s.models().VisitorStartLauncher(ctx, machine, launcher, m.Engine, old, announces && nodes.NodeAnnounced(machine, nodeproto.VisitorPiStart),
-		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding))
+		announces && nodes.NodeAnnounced(machine, nodeproto.VisitorBinding), func(capability string) bool { return announces && nodes.NodeAnnounced(machine, capability) })
 }
 
 // startConversation starts a new conversation of the assistant's own (the background supervisor's, a scheduled task's,
@@ -1153,11 +1139,7 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 			}
 		} else if err := s.models().ModelPickRefusal(ctx, s.settings(ctx).MachineID, carried.Launcher, s.models().RequestCtxLang(ctx), true); err != nil {
 			// Ordinary carried picks keep the existing one-refusal behavior. An external choice is retained for retry.
-			s.dropCarriedPick(ctx, handoff)
-			if !models.StoredPickRefused(err) {
-				err = models.RefusePick(http.StatusBadRequest, err) // it can't run assistant chats
-			}
-			return proto.Session{}, err
+			return proto.Session{}, models.HandleCarriedPickRefusal(err, func() { s.dropCarriedPick(ctx, handoff) }) // it can't run assistant chats
 		}
 		p.Launcher, p.Model, p.Effort = carried.Launcher, carried.Model, carried.Effort
 	}
@@ -1170,6 +1152,17 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 			return nil
 		}); err != nil {
 			return proto.Session{}, err
+		}
+	}
+	// Pre-inherit overrides before the first send; Always grants stay post-start. External main picks already reserve p.NewSessionID in prepareExternalMain; only an empty id is minted (#41213).
+	from := handoff.From
+	if from == "" && len(before.Former) > 0 {
+		from = before.Former[0].SessionID
+	}
+	if from != "" {
+		p.NewSessionID = cmp.Or(p.NewSessionID, newGuestSessionID())
+		if s.mainAlwaysCopyAllowed(context.WithoutCancel(ctx), from, p.NewSessionID) {
+			_ = s.models().InheritCompactWindowOverrides(context.WithoutCancel(ctx), from, p.NewSessionID)
 		}
 	}
 	sess, err := s.startConversationOn(ctx, p, true)
@@ -1208,13 +1201,12 @@ func (s *Service) startMainLocked(ctx context.Context, p StartParams) (proto.Ses
 	}
 	s.settingsChanged(ctx)
 	if handoff.From != "" {
-		s.handOverMainTasks(context.WithoutCancel(ctx), handoff.From, sess.SessionID)  // its open tasks follow (main_handover.go)
-		s.handOverMainAlways(context.WithoutCancel(ctx), handoff.From, sess.SessionID) // its Always-allow grants follow once (#16158)
+		s.handOverMainTasks(context.WithoutCancel(ctx), handoff.From, sess.SessionID) // its open tasks follow (main_handover.go)
 	} else {
-		s.handOverFormerMainTasks(context.WithoutCancel(ctx)) // e.g. after /clear, which puts the old main in Former with no handoff.From
-		if cfg := s.settings(ctx); len(cfg.Former) > 0 && cfg.Former[0].SessionID != "" && cfg.Former[0].SessionID != sess.SessionID {
-			s.handOverMainAlways(context.WithoutCancel(ctx), cfg.Former[0].SessionID, sess.SessionID)
-		}
+		s.handOverFormerMainTasks(context.WithoutCancel(ctx)) // after /clear: the old main is Former, handoff.From empty
+	}
+	if from != "" && from != sess.SessionID {
+		s.handOverMainAlways(context.WithoutCancel(ctx), from, sess.SessionID) // grants follow once (#16158); overrides already inherited early
 	}
 	return sess, nil
 }
@@ -1879,19 +1871,18 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		s.autonomyEngine().PutContentTaint(params, s.autonomyEngine().ContentTaintFor(s.canonical(p.MachineID), p.SessionID, time.Now()))
 	case err == nil && p.Human: // a paired device can also vouch for handoffUserTurn
 		s.clearExternalWatchWake(p.SessionID)
-		s.autonomyEngine().ClearExternalDataTurnForHumanSend(s.canonical(p.MachineID), p.SessionID, id, text, time.Now())
-		s.autonomyEngine().AttachOwnerClearParam(params, text)
+		s.autonomyEngine().PrepareOwnerSend(s.canonical(p.MachineID), p.SessionID, id, text, params, time.Now())
 		s.humanSent.note(p.SessionID, id, sent)
 		if !p.ReplyInput && p.ShareTurnToken != "" && p.Caller != nil && p.Caller.OwnerSubject != "" {
 			s.humanSent.noteShareTurn(p.SessionID, id, sharedelegation.NewTurnToken(p.ShareTurnToken, p.Caller.Issuer, p.Caller.OwnerSubject))
 		}
 		if said {
-			missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
+			missingReplyOf(s).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
 		}
 	case err == nil:
 		s.humanSent.noteForReply(p.SessionID, id, sent)
 		if said {
-			missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
+			missingReplyOf(s).RememberInput(ctx, p.MachineID, p.SessionID, id, received)
 		}
 	}
 	if err == nil && approvalTarget != "" && owner && p.Human && !p.ReplyInput && own && !marked {
@@ -1906,6 +1897,12 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		}
 	}
 	if err == nil && said {
+		if owner {
+			if err := s.releasePushes(ctx, p.SessionID); err != nil {
+				return nil, err
+			}
+		}
+		s.reactions().Carry(ctx, p, owner, own, marked, hasContent, params)
 		if owner && (p.Human || p.ReplyInput || p.ChannelOwner) && !marked && id != "" {
 			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), p.MachineID, p.SessionID, id, text)
 			finalText, _ := params["text"].(string)
@@ -1913,15 +1910,12 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		}
 		s.clearDeliveryFollowupTurn(p.SessionID)
 		s.setConversationOriginDevice(p.SessionID, string(p.OriginDeviceID))
-	}
-	if err == nil && said && owner {
-		if err := s.releasePushes(ctx, p.SessionID); err != nil {
-			return nil, err
-		}
-		s.endHeldChannelRuns(p.MachineID, p.SessionID)
-		s.ownerInterjects(p.SessionID, params)
-		if clarifyingCardOf(ctx) == "" && hasContent {
-			clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(s), p.MachineID, p.SessionID)
+		if owner {
+			s.endHeldChannelRuns(p.MachineID, p.SessionID)
+			s.ownerInterjects(p.SessionID, params)
+			if clarifyingCardOf(ctx) == "" && hasContent {
+				clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(s), p.MachineID, p.SessionID)
+			}
 		}
 	}
 	return params, err
@@ -1983,8 +1977,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 	if err := s.putInboxPermissionMode(ctx, p.MachineID, p.SessionID, params, origin, originKnown); err != nil {
 		return nil, false, err
 	}
-	delete(params, "categories") // only the manager may attest conversation categories, including on early returns
-	delete(params, "categories_unknown")
+	startops.DropCategories(params) // only the manager may attest conversation categories, including on early returns
 	text, _ := params["text"].(string)
 	own := !contextTagRe.MatchString(text)
 	params["is_main"] = false
@@ -1992,7 +1985,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		return nil, false, err
 	}
 	if err := s.roomRefusesSend(ctx, p.MachineID, p.SessionID, p.Lang); err != nil {
-		return nil, false, err // an ended room: 409 meeting_ended (meeting_room.go)
+		return nil, false, err // a room whose recording is not ready: 400 with its words (meetingbook)
 	}
 	if s.isGuest(ctx, p.MachineID, p.SessionID) {
 		// A guest conversation keeps what it started on: no launcher, model or mode picked for a message (the node
@@ -2012,6 +2005,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		}
 	}
 	s.putConversationCategories(ctx, p.MachineID, p.SessionID, params)
+	params["lang"] = string(s.appLang(ctx, p.Lang)) // the node words a signed-out Cursor's turn in it; older nodes ignore it
 	// sendModel has successful early returns for native and external picks. Attach mode provenance at their common
 	// exit too; on an error the params are not sent. Inbox keeps its dedicated policy, and guests returned above.
 	inputMode, _ := params["permission_mode"].(string)
@@ -2062,7 +2056,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 		if errors.As(err, &other) {
 			return nil, false, other.RpcError(s.appLang(ctx, p.Lang)) // 409 launcher_other_kind, with the kinds for the app
 		}
-		if models.StoredPickRefused(err) {
+		if models.PassThroughPickError(err) {
 			return nil, false, err // the conversation's pick is out of scope or gone: its code goes to the app (model_pick.go)
 		}
 		return nil, false, badRequest(err, s.appLang(ctx, p.Lang)) // a typed model that is no id is the app's user's to read
@@ -2127,11 +2121,11 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 	}
 	s.putCacheKeepalive(ctx, machine, sid, p["is_main"] == true, p)
 	leader := s.supervisionRoleOf(ctx, sid).IsLeader()
-	putMainCompactWindow(cfg, p, leader || role != "")
 	supervisor := leader || s.isBackground(ctx, sid)
 	if err := s.resolveSendModel(ctx, machine, sid, p, lang, supervisor); err != nil {
 		return err
 	}
+	putMainCompactWindow(ctx, s, cfg, machine, sid, p, leader || role != "")
 	if _, set := p["interject_background"]; !set && cfg.InterjectBackground != nil && *cfg.InterjectBackground {
 		p["interject_background"] = true
 	}
@@ -2254,24 +2248,7 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 // message wins), checked and fingerprinted like a message's pick. One that can't run on machine, or runs the other
 // agent kind (launcher_kind.go), refuses the message.
 func (s *Service) sendOnPick(ctx context.Context, machine, sid string, p map[string]any, pick models.ModelPick, lang i18n.Lang) error {
-	if proto.IsExternalLauncher(pick.Launcher) {
-		var err error
-		ctx, err = s.models().ExternalPickContext(ctx, machine, sid, pick)
-		if err != nil {
-			return err
-		}
-	} else {
-		if err := s.models().ModelPickRefusal(ctx, machine, pick.Launcher, lang, true); err != nil {
-			return err
-		}
-		pick.MachineID = machine
-	}
-	if err := errors.Join(s.models().OtherKindPick(ctx, machine, sid, pick.Launcher), s.models().StalePickRefusal(ctx, machine, sid, pick, lang)); err != nil {
-		return err // a pick of another kind, or one out of the session's managed profile: nothing is sent
-	}
-	return models.PreservePermissionMode(p, func() error {
-		return s.models().ApplyAndCheckPickFor(ctx, machine, s.conversationModelPurpose(ctx, machine, sid), p, pick)
-	})
+	return s.models().ApplySendOnPick(ctx, machine, sid, s.conversationModelPurpose(ctx, machine, sid), p, pick, lang)
 }
 
 func (s *Service) conversationModelPurpose(ctx context.Context, machine, sid string) string {
@@ -2279,7 +2256,7 @@ func (s *Service) conversationModelPurpose(ctx context.Context, machine, sid str
 	if cfg.Main != "" && cfg.Main == sid && cfg.mainRouteMachine() == machine {
 		return models.PurposeMain
 	}
-	if s.isBackground(ctx, sid) {
+	if s.isBackgroundSession(ctx, sid) {
 		return models.PurposeSupervise
 	}
 	if s.larkAgentConversation(ctx, machine, sid) &&

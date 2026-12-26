@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -46,8 +47,9 @@ type codexAppThread struct {
 	// history in the App's database says neither. Empty in a schema without them.
 	Model  string `json:"model"`
 	Effort string `json:"effort"`
-	// Terminal CLIs have no app-server stream: include the stored items of their running turn too.
-	includeRunning bool
+	// includeRunning projects completed items of a trailing inProgress turn; rebuildOnChange keeps TRAE's full-revision rebuilds.
+	includeRunning  bool
+	rebuildOnChange bool
 	// Pre-parsed origin computed once when read from SQLite so 1s list passes avoid repeating json.Unmarshal.
 	parsedOrigin codexOrigin
 	originParsed bool
@@ -227,8 +229,6 @@ func cachedCodexArchivedInDB(home, thread string) bool {
 	return maps[0][thread] || maps[1][thread]
 }
 
-func codexDBTarget(db string) string { return sqlitecli.Target(db) }
-
 func fileStamp(path string) string { return codexdesktop.FileStamp(path) }
 
 // readCodexAppThreads reads the unarchived rows of ids (validID only: they are put in the query as they are), plus
@@ -339,7 +339,7 @@ func (n *Node) linkCodexSidesIn(list []proto.Session, pass *codexListPass) {
 			parents[codexSourceID(home, id, cfg.LegacyHome)] = codexSourceID(home, row.AttachedParent, cfg.LegacyHome)
 		}
 	}
-	linkSideSessions(list, parents)
+	desktop.LinkSideSessions(list, parents)
 	n.codexPendingRows(list)
 }
 
@@ -370,10 +370,6 @@ func codexAppThreadOfIn(src codexSource, pass *codexListPass) (codexAppThread, b
 	}
 	t, ok := pass.appThreads(src.home)[src.thread]
 	return t, ok
-}
-
-func sameOrCompressedRolloutPath(existingPath, rawPath, home, canonical string) bool {
-	return appdb.SameOrCompressedRolloutPath(existingPath, rawPath, home, canonical)
 }
 
 // registerCodexAppThreads registers the chats the Codex App's sidebar lists, which rollouts misses when their rollout is
@@ -412,7 +408,7 @@ func (n *Node) registerCodexAppThreads(home string, pass *codexListPass) {
 		}
 		if cur, known := existing[t.ID]; known {
 			if cur.path == stripWinExtendedPath(cur.path) &&
-				(t.RolloutPath == "" || sameOrCompressedRolloutPath(cur.path, t.RolloutPath, home, canonical)) {
+				(t.RolloutPath == "" || appdb.SameOrCompressedRolloutPath(cur.path, t.RolloutPath, home, canonical)) {
 				continue
 			}
 		}

@@ -101,7 +101,11 @@ func Reconcile(spec MetricSpec, series MetricSeries, observations []Observation,
 	for i := start; i < len(selected) && migration == nil; i++ {
 		obs := selected[i]
 		if !observationUsable(obs) {
-			appendBreakpoint(&result.Breakpoints, Breakpoint{FromObsID: prev.ID, ToObsID: obs.ID, Reason: BreakpointUntrustedObservation})
+			var fromID ObservationID
+			if prev != nil {
+				fromID = prev.ID
+			}
+			appendBreakpoint(&result.Breakpoints, Breakpoint{FromObsID: fromID, ToObsID: obs.ID, Reason: BreakpointUntrustedObservation})
 			latestRejected = true
 			pendingGap = true
 			continue
@@ -178,24 +182,23 @@ func Reconcile(spec MetricSpec, series MetricSeries, observations []Observation,
 
 	linkReverts(result.Entries, changeByID)
 
-	netChange := 0.0
-	if baselineAvailable && currentAvailable {
-		netChange = current - baseline
-	}
-	unverified := netChange - selfSum - externalSum
-
 	result.Baseline = baseline
-	result.Current = baseline
-	if currentAvailable {
-		result.Current = current
-	}
-	result.NetChange = netChange
-	result.VerifiedSelf = selfSum
-	result.VerifiedExternal = externalSum
-	result.Unverified = unverified
 	result.BaselineObservationID = baselineID
+	unverified := 0.0
 	if currentAvailable {
+		currentVal := current
+		result.Current = &currentVal
 		result.CurrentObservationID = currentID
+		netChange := 0.0
+		if baselineAvailable {
+			netChange = current - baseline
+		}
+		netVal := netChange
+		result.NetChange = &netVal
+		unverified = netChange - selfSum - externalSum
+		result.VerifiedSelf = selfSum
+		result.VerifiedExternal = externalSum
+		result.Unverified = unverified
 	}
 
 	applyTargetAndRate(&result.Reconciliation, spec, baselineAvailable, currentAvailable, migration != nil)
@@ -600,6 +603,8 @@ func migrationBetween(spec MetricSpec, from, to Observation) *DefinitionMigratio
 	changed = changed || (fromDen != "" && toDen != "" && fromDen != toDen)
 	changed = changed || (fromPop != "" && toPop != "" && fromPop != toPop)
 	changed = changed || (from.MeasurementScope != "" && to.MeasurementScope != "" && from.MeasurementScope != to.MeasurementScope)
+	changed = changed || (from.FactContractFingerprint != "" && to.FactContractFingerprint != "" &&
+		from.FactContractFingerprint != to.FactContractFingerprint)
 	if spec.RatioScope != nil && to.Ratio != nil {
 		if spec.RatioScope.DenominatorID != "" && toDen != "" && toDen != spec.RatioScope.DenominatorID {
 			changed = true
@@ -612,14 +617,16 @@ func migrationBetween(spec MetricSpec, from, to Observation) *DefinitionMigratio
 		return nil
 	}
 	return &DefinitionMigration{
-		FromObsID:             from.ID,
-		ToObsID:               to.ID,
-		FromDefinitionVersion: fromVersion,
-		ToDefinitionVersion:   toVersion,
-		FromDenominatorID:     fromDen,
-		ToDenominatorID:       toDen,
-		FromPopulationID:      fromPop,
-		ToPopulationID:        toPop,
+		FromObsID:               from.ID,
+		ToObsID:                 to.ID,
+		FromDefinitionVersion:   fromVersion,
+		ToDefinitionVersion:     toVersion,
+		FromDenominatorID:       fromDen,
+		ToDenominatorID:         toDen,
+		FromPopulationID:        fromPop,
+		ToPopulationID:          toPop,
+		FromContractFingerprint: from.FactContractFingerprint,
+		ToContractFingerprint:   to.FactContractFingerprint,
 	}
 }
 
@@ -632,8 +639,8 @@ func applyTargetAndRate(rec *Reconciliation, spec MetricSpec, baselineAvailable,
 		}
 		return
 	}
-	if baselineAvailable && currentAvailable && rec.Baseline != 0 {
-		rate := rec.NetChange / math.Abs(rec.Baseline)
+	if baselineAvailable && currentAvailable && rec.NetChange != nil && rec.Baseline != 0 {
+		rate := *rec.NetChange / math.Abs(rec.Baseline)
 		rec.ChangeRate = &rate
 	}
 	if spec.Target == nil {
@@ -644,17 +651,18 @@ func applyTargetAndRate(rec *Reconciliation, spec MetricSpec, baselineAvailable,
 	case !baselineAvailable:
 		rec.TargetStatus = TargetNoBaseline
 		return
-	case !currentAvailable:
+	case !currentAvailable || rec.Current == nil:
 		rec.TargetStatus = TargetNoMeasurement
 		return
 	}
 
+	current := *rec.Current
 	achieved := false
 	switch spec.Direction {
 	case LowerIsBetter:
-		achieved = rec.Current <= *spec.Target
+		achieved = current <= *spec.Target
 	case HigherIsBetter:
-		achieved = rec.Current >= *spec.Target
+		achieved = current >= *spec.Target
 	}
 	if achieved {
 		rec.TargetStatus = TargetAchieved
@@ -663,7 +671,7 @@ func applyTargetAndRate(rec *Reconciliation, spec MetricSpec, baselineAvailable,
 	}
 
 	if *spec.Target != rec.Baseline {
-		progress := (rec.Current - rec.Baseline) / (*spec.Target - rec.Baseline)
+		progress := (current - rec.Baseline) / (*spec.Target - rec.Baseline)
 		rec.ProgressRatio = &progress
 	}
 }
@@ -673,11 +681,11 @@ func applyBudget(rec *Reconciliation, spec MetricSpec, currentAvailable, latestR
 		rec.BudgetStatus = BudgetNotConfigured
 		return
 	}
-	if !currentAvailable || latestRejected || migrated {
+	if !currentAvailable || rec.Current == nil || latestRejected || migrated {
 		rec.BudgetStatus = BudgetUnknown
 		return
 	}
-	if rec.Current > *spec.BudgetLimit {
+	if *rec.Current > *spec.BudgetLimit {
 		rec.BudgetStatus = BudgetExceeded
 	} else {
 		rec.BudgetStatus = BudgetWithin

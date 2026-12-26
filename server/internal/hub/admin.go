@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
@@ -240,9 +239,6 @@ func (h *Hub) adminPage(dir string) http.Handler {
 	embedded, _ := fs.Sub(webDist, "webdist")
 	return httpauth.AdminPage(dir, embedded)
 }
-
-// readAdminJSON decodes a small JSON body into v (an empty body is {}).
-var readAdminJSON = apierr.ReadAdminJSON
 
 // supervised is whether something restarts the hub when it exits: systemd (INVOCATION_ID), a container's restart
 // policy, or PERSONA_SUPERVISED=1 for anything else that does.
@@ -542,15 +538,15 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 		ShortID:       shortID,
 
 		Revoked:         h.revoked,
-		SendRevocations: h.sendRevocations,
+		SendRevocations: func(to []string) { h.peerComponent().SendRevocations(to) },
 		NewlyReachable: func(old, v any) []string {
-			var ov *meshView
+			var ov *federation.TopologyView
 			if v != nil {
-				ov = v.(*meshView)
+				ov = v.(*federation.TopologyView)
 			}
-			return newlyReachable(nil, ov)
+			return federation.NewlyReachable(nil, ov)
 		},
-		MeshView: func() any { return h.meshView() },
+		MeshView: func() any { return h.topologyView() },
 	}
 }
 
@@ -609,7 +605,7 @@ func (h *Hub) applyDRPeerHello(l *federation.Link) error {
 		h.enterDRSelfFence(context.Background(), res.LocalTerm(), res.ObservedTerm(), res.ObservedFrom(), res.Reason())
 		return federation.ErrDRSelfFenced
 	case federation.DRFenceDemote, federation.DRFenceAdopt:
-		h.adoptPeerGroupInstance(l, meshGroup{Center: string(l.Info.Center), Term: l.Info.Term}, l.Info.Instance, "peer hello from "+shortID(l.HubID))
+		h.peerComponent().AdoptPeerGroupInstance(l, meshGroup{Center: string(l.Info.Center), Term: l.Info.Term}, l.Info.Instance, "peer hello from "+shortID(l.HubID))
 	}
 	return nil
 }

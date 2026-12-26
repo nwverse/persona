@@ -620,6 +620,10 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
   CLAUDE.md each process started with and resumes the conversation in a fresh process on the next idle message once it
   changed (`instructionsStale`). For "the new prompt has no effect" look first at the CLAUDE.md's modification time in
   the assistant's directory on its machine and at `wrote the CLAUDE.md` in the hub's log.
+  That check covered the assistant's own machine alone, so a direction's lead on another computer kept the old About me
+  until someone started a conversation there (#41459). A loop that keeps a file current has to cover every computer
+  where a conversation reads it: the check now includes the online computers with an unarchived conversation in the
+  assistant's directory (`refreshInstructions`, `instprep.Refresh`).
 - **What is handed out only once must not be dropped by a shortcut** (#4256). `plugins.assistant` gives a machine a
   skill's files once and counts them as sent when it answers, but the minute refresh asked for them before deciding that
   an unchanged CLAUDE.md needed no `assistant.prepare`, and dropped them: after an upgrade that changed only a skill, the
@@ -957,8 +961,6 @@ tree shows pieces no Agent has worked on as `planned`. Two traps found on the wa
 To-dos SOP shelves it after 48 h untouched like any agent-made to-do (it leaves the tree; the leader touching it keeps it),
 and the stuck rule must not count a piece that never started, or every planned piece older than a day reported stuck.
 
-- Match Inbox PR/issue comments by full task URLs before the AI twin gate (#5578). A to-do may record its link only in `pr_url`, its title or its notes. Keep host, repository and PR/issue kind in the identity, leave ambiguous matches to the judge, and use a separate per-message signal cursor: the twin's `Of` cursor tracks handling, which does not run while it is off. Persist associations before forwarding them, and retain the existing supervision opt-in and exclusions.
-
 ## Size a tool's text in tokens, not characters (#7316)
 
 For `agent_read` and `conversation_read` (#24564), a host can cut tool text at about 10 KB. Set the byte budget on
@@ -1112,6 +1114,15 @@ only owner, as for Claude. The node words the refusal with the row's background 
 (`runtimeBackgroundRefusal`, `subagentlife.Blocking`), and Stop background tasks and send ends the held request
 through `session.queue.send_now` with `stop_background` (agy stops its background commands with it); the runtime's
 queue stays. A message already answered `queued` stays queued, and Send now asks before stopping anything.
+
+## A rule that keeps a message out needs an end (#41097)
+
+To keep a supervision model out of the owner's conversation, #40944 let no supervision message join an open Antigravity
+request, whether its model differed or not. With a background command running, that request is the only way in, so
+supervision and relays waited for as long as the command ran, and after a supervision turn so did the owner's own words.
+The isolation tests passed: none had background work. A rule that refuses to join an open request now names what really
+differs, and says how a message gets in when the work never ends. Test it with work that outlives the turn
+(`heldByWork` in `integrations/antigravity/test/queue-handoff.test.js`).
 
 ## A refusal that does not say "not delivered" is retried as if it might have gone in (#36759)
 
@@ -1446,6 +1457,44 @@ slash-only message on its own, leaves the snapshot unsent for the next message, 
 snapshot the conversation has seen (`TestAssistantOnARuntimeSendsASlashCommandOnItsOwn`). The chat bubble showed the
 doubled text because the chat is drawn from the agent's own transcript: when a user bubble looks wrong, compare it with
 the hub's record of what was sent before looking at the client.
+
+## A content revision is not a save counter (#40923)
+
+The recording extension's saves compare and swap by the recording's `revision`, and each save raised it. The rest of the
+system reads the same number as the version of the text. So minutes were older than their recording the moment they were
+stored, and were written again every two minutes, and the summary followed each time. A recording created that way was
+numbered from 1, while the phones number by the clock, so each of them kept sending it. Every test passed, because the
+fake store raised its own counter and left the number inside the record alone.
+
+- Before a number gets a second use, list who reads it and what each reader concludes when it moves.
+- Repeated work hides what never asked for it: a photo added to finished minutes, a request made while the model wrote
+  and the second notice of a failure all worked only because everything was made again. When a loop goes, look for what
+  relied on it.
+- Reproduce with the numbers the real clients send. With 1, 2, 3 the server seemed to refuse a phone's later upload; no
+  phone counts like that.
+- A fake store has to change the record the way the real one does. Run the flow twice through the real store: the second
+  round after a success is where a missed "already done" shows (`TestRecordingContentRevisionThroughTheRealStore`).
+
+## Sort errors by their code, not by their words (#40924)
+
+"refused" in a message was read as "the model declined to answer". The database was down, and its error said
+`connect: connection refused`: three rounds of that, and the meeting's minutes were `failed` for good. Text from another
+layer means what that layer meant. Pass a typed code across the boundary, and let anything without one mean "could not
+be reached", which never counts against the thing being worked on.
+
+Look at every kind of result when you make one safe against a failure (#41012). Minutes that could not be saved were
+kept; the recap of an all-day recording, up to 60 model calls, went the old way and would have been made anew every two
+minutes on a full disk. List what is paid for and thrown away, not only the case that was reported.
+
+A second writer of the same thing needs a test that runs both (#41012). The recording extension took over the functions
+of the all-day recap from the module before it, with their unit tests, and not the rules for when to call them: it read
+the whole day again at every upload. Read side by side the two looked alike. The same random day given to both, with the
+questions to the model, the files and the notices compared after every step, found the rest in an afternoon: a list
+decoded into the wrong field, a notice before its recap, text the owner had erased and the recap kept. To find what was
+moved and never wired, list the functions no production code calls.
+
+A client's default time limit is part of the same boundary: 15 seconds suit a settings read, and cut off every model
+call for a long meeting. Give a call that has its own limit a client without one (`sessionport.Client.AssignedModel`).
 
 ## Maintenance in front of a message is the message's wait (#35565)
 
@@ -2072,3 +2121,12 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   you add an execution state, decide that step for it too.
 - Two tools that refuse and name each other need one rule that both read (`startfailure.NextStep`), and a test over the
   states rather than over the messages.
+
+## A lock per run does not order what two runs do to one conversation (2026-12-25, #41499)
+
+- Every channel run is checked under its own lock, so "is another run being asked?" and "send the ask" were two steps
+  that two runs could both take. What a check decides about a shared conversation is claimed under the book's lock with
+  the decision itself, and released when the send ends, sent or not (`Ledger.ClaimAsk`).
+- A reader that stops at a page limit has to say so. The part that was read looks the same as the whole, and here it
+  said that nobody else was in the turn.
+- To reproduce it, hold the first send open in the test hub and check the other run meanwhile. Answering at once hides it.

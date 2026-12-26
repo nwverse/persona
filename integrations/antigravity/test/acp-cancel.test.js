@@ -12,7 +12,7 @@ import { RpcError } from '../../runtime-sdk/index.js'
 import { MCP_SERVER_NAMES } from '../../runtime-sdk/lib/compat.js'
 import { AgyAcpClient } from '../lib/acp.js'
 import { toPersonaId } from '../lib/map.js'
-import { createAgyRuntime } from '../lib/runtime.js'
+import { createAgyRuntime } from './fast-timing.mjs'
 import { unknownOutcomeText } from '../lib/work-progress.js'
 
 const FAKE = fileURLToPath(new URL('./fake-acp-cancel.mjs', import.meta.url))
@@ -1239,6 +1239,30 @@ test('permission cards forward always_label, honor always responses, and never s
     const row = () => n.last('runtime.sessions')?.sessions.find((s) => s.session_id === pid)
     await until('clarification answer completed', () => row()?.last_text === 'Finished.', SLOW)
     assert.equal(row()?.turn_error, undefined)
+  })
+
+  await t.test('supervisor permissions keep allows quiet and deliver the attributed denial once', async (t) => {
+    const { n, record, start, replied } = await agyRuntime(t)
+    const toolCall = { name: 'run_command', rawInput: { CommandLine: 'pwd' } }
+    const reason = 'Use the saved report.'
+    const receipt = 'The supervising conversation declined. Feedback: ' + reason
+    let calls = 0
+    n.resolve = () => ++calls <= 2
+      ? { allow: true, answered_by: 'assistant', receipt_message: 'The supervisor allowed this call.' }
+      : { allow: false, answered_by: 'assistant', message: reason, reason, receipt_message: receipt }
+    const spec = {
+      asks: ['first', 'second', 'third'].map(toolCallId => ({ toolCallId, toolCall })),
+      options: fullOptions,
+      endOnAnswer: true,
+      followUps: [{ reply: 'Understood.' }],
+    }
+    const pid = await start(`ask-full ${JSON.stringify(spec)}`)
+    await until('three permissions answered', () => permissionAnswers(record).length === 3, SLOW)
+    await until('reviewer feedback received', () => replied(pid, 'Understood.'), SLOW)
+    const prompts = received(record).filter(m => m.method === 'session/prompt')
+    assert.equal(prompts.length, 2)
+    assert.deepEqual(prompts[1].params.prompt, [{ type: 'text', text: autoContinue + '（没有执行）' + receipt }])
+    assert.equal(n.last('runtime.sessions')?.sessions.find(s => s.session_id === pid)?.queued, undefined)
   })
 
   await t.test('explicit deny with owner note delivers refusal follow-up after turn ends while plain denies do not', async (t) => {

@@ -188,6 +188,7 @@ describe("the settings search's index", () => {
     finds(t("settings-assistantsettings.timezone_follow"), "persona", "runs-on");
     finds(t("settings-assistantsettings.recent_task_chats"), "persona", "recent-task-chats");
     finds(t("settings-assistantsettings.workspace_preference"), "persona", "workspace-preference");
+    finds(t("settings-assistantsettings.reply_wake_default"), "persona", "reply-wake-default");
     finds(t("settings-assistantsettings.workspace_cleanup_retention"), "persona", "workspace-cleanup-retention");
     finds(t("workspace-naming.title"), "persona", "workspace-naming");
     finds(t("settings-assistantsettings.default_permissions"), "persona", "default-permissions");
@@ -402,27 +403,16 @@ describe("the settings search's index", () => {
     }));
   });
 
-  it.each(languages)("finds the Health layout trial in Labs in $lang", ({ t, searchSettings }) => {
-    const title = t("settings-labs.health_workspace_title");
-    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
-      tab: "labs", anchor: "health-workspace-lab",
-      group: `${t("settings-labs.health_workspace_area")} › ${title}`,
-    }));
+  it.each(languages)("omits the withdrawn Health workspace and dashboard trials from Labs search in $lang", ({ t, searchSettings }) => {
+    const anchors = searchSettings(t("settings-labs.health_workspace_area")).groups.map((g) => g.anchor);
+    expect(anchors).not.toContain("health-workspace-lab");
+    expect(anchors).not.toContain("health-dashboard-lab");
   });
 
   it.each(languages)("finds the verification drawer trial, and not the withdrawn to-do detail one, in $lang", ({ t, searchSettings }) => {
     expect(searchSettings(t("settings-labs.verify_drawer_title")).groups.map((g) => g.anchor)).not.toContain("todo-detail-layout-lab");
     expect(searchSettings(t("settings-labs.verify_drawer_title")).groups).toContainEqual(expect.objectContaining({
       tab: "labs", anchor: "verify-drawer-lab",
-    }));
-  });
-
-  it.each(languages)("finds the 3-tab derived sidebar switch in Labs in $lang", ({ t, searchSettings }) => {
-    const title = t("settings-labs.sidebar_derived_nav_title");
-    expect(searchSettings(title).groups).toContainEqual(expect.objectContaining({
-      tab: "labs",
-      anchor: "configuration-sidebar-derived-nav-derived_nav",
-      group: `${t("settings-labs.area_sidebar")} › ${title}`,
     }));
   });
 
@@ -477,7 +467,7 @@ describe("the settings search's index", () => {
       [/^coding-agent-role-permissions$/, "anchor={ROLE_PERMISSIONS_ANCHOR}", () => true],
       // Labs' anchored(group, child) draws its first argument as the card's data-settings-group.
       [/^(.+-lab)$/, "data-settings-group={group}", (group) => sources.includes(`anchored("${group}",`)],
-      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-derived-nav-derived_nav" || id === "sidebar-keep-place-keep_place" || /^channel-routing-feishu-thread_(mode|idle_hours)$/.test(id) || id === "assistant-main-context-menu-main_context_menu" || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights" || id === "kb-topic-tree-topic_tree" || id === "assistant-health-strength-atlas-health_strength_atlas"],
+      [/^configuration-(.+)$/, "data-settings-row={`configuration-${doc.id}-${field.id}`}", (id) => `configuration-${id}` === terminalLocalOutputAnchor || id === "sidebar-keep-place-keep_place" || /^channel-routing-feishu-thread_(mode|idle_hours)$/.test(id) || id === "assistant-main-context-menu-main_context_menu" || id === "assistant-timeline-highlights-timeline_highlights" || id === "assistant-agents-highlights-agents_highlights" || id === "kb-topic-tree-topic_tree" || id === "assistant-health-strength-atlas-health_strength_atlas"],
     ];
     const drawn = (anchor: string) =>
       literals.has(anchor) ||

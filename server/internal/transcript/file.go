@@ -57,6 +57,10 @@ type File struct {
 	idx *itemIndex
 	// Whether the persisted cold projection was already looked up for this version (cold_scan.go).
 	coldDiskChecked bool
+	// The transcript this one was started in place of (beforeReset), and whether there is one, once asked.
+	reset   *bool
+	old     *File
+	oldRoot string
 	// parsed is ParsedBytes, readable while a read holds mu.
 	parsed atomic.Int64
 }
@@ -131,9 +135,11 @@ func (f *File) history() string {
 	if f.lines == 0 {
 		return "" // nothing read yet: no identity to compare
 	}
-	version := ".items2" // Re-read Codex pages whose user replies omitted the quoted question.
+	// Raised to have the clients read their pages again, which hold an Orca chat's context, runs and mail as the owner's
+	// messages (orca.go).
+	version := ".items4"
 	if !f.meta.Codex {
-		version = ".items6" // Reload Claude folds whose latest command description was omitted.
+		version = ".items8"
 	}
 	return fmt.Sprintf("%x.%08x.%d", f.ino, f.firstHash, f.gen) + version + f.branchToken()
 }
@@ -180,7 +186,9 @@ func (f *File) refreshSpan(strict bool) ([]proto.Item, Span, error) {
 	f.dropColdScans()
 	f.idx = nil
 	f.coldDiskChecked = false
-	f.tree = &branchTree{manual: manual, marked: f.tree.marked, told: maps.Clone(f.tree.told)}
+	cuts := maps.Clone(f.tree.cuts)
+	maps.DeleteFunc(cuts, func(from, _ string) bool { return !manual[from] })
+	f.tree = &branchTree{manual: manual, marked: f.tree.marked, told: maps.Clone(f.tree.told), cuts: cuts}
 	f.gen++
 	return f.refresh(strict)
 }
@@ -248,6 +256,7 @@ func (f *File) refresh(strict bool) ([]proto.Item, Span, error) {
 	if edited || st.Size() < f.offset || (f.ino != 0 && ino != 0 && ino != f.ino) { // rewritten or replaced: start over
 		f.offset, f.lines, f.partial, f.items, f.refs, f.meta, f.tree = 0, 0, nil, nil, nil, Meta{Sidechain: f.meta.Sidechain}, nil
 		f.base, f.win, f.partialMeta = 0, nil, false
+		f.reset, f.old, f.oldRoot = nil, nil, ""
 		f.treeWhole, f.branchesEnd = false, 0
 		f.coldInputs = nil
 		f.coldHighlights = nil
@@ -485,8 +494,7 @@ func (f *File) Full(id string) (proto.Item, error) {
 	}
 	path := f.Path
 	ref, reread := f.refs[it.Seq]
-	scratch := Meta{Sidechain: f.meta.Sidechain, Codex: f.meta.Codex,
-		agentCalls: maps.Clone(f.meta.agentCalls), taskCalls: maps.Clone(f.meta.taskCalls)}
+	scratch := f.scratchMeta()
 	f.mu.Unlock()
 	if !found {
 		if proto.PositionalItemID(id) {

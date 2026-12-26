@@ -86,9 +86,12 @@ class PersonaShellOverlayTest {
     private val route = ChatRoute(agent.machineId, agent.sessionId, ConversationKind.Agent)
     private val otherAgent = agent.copy(sessionId = "packing", title = "Review the packing list")
     private val tripTaskRoute = CoreTaskDetailRoute(ManagerRoster.ASSISTANT_MANAGER, "trip")
+    private val agentMarks = MutableStateFlow(HubPreferencesSnapshot())
+    private var listChecks = 0
     private val repositories = object : SessionsRepository {
         override val machines = MutableStateFlow(listOf(Machine("computer", "Computer A", online = true)))
         override val sessions = MutableStateFlow(listOf(agent, otherAgent))
+        override fun requestSessionChanges() { listChecks++ }
         override suspend fun refresh() = Unit
     }
     private val interactions = object : InteractionCenter {
@@ -121,7 +124,7 @@ class PersonaShellOverlayTest {
             override suspend fun updateData(transform: suspend (Preferences) -> Preferences) = transform(data.value).also { data.value = it }
         }
         val hub = object : HubPreferences {
-            override val preferences = MutableStateFlow(HubPreferencesSnapshot())
+            override val preferences = agentMarks
             override suspend fun refresh() = Unit
             override suspend fun togglePin(path: String, space: Boolean) = Unit
             override suspend fun toggleMute(path: String, space: Boolean) = Unit
@@ -130,6 +133,26 @@ class PersonaShellOverlayTest {
         return AgentsPreferences(store, hub)
     }
 
+
+    @Test fun overviewOnBackUsesTheChatReceiptBeforeTheSessionListChanges() {
+        val open = mutableStateOf<((Router) -> ResolvedRoute?)?>({ ResolvedRoute(AppTab.Persona, OverviewRoute) })
+        shell(openNavigation = open) { scenario ->
+            awaitText(otherAgent.title)
+            val checks = listChecks
+            rule.onNodeWithTag("overview-unread-agent-packing").performClick()
+            awaitText("The packing list is ready.")
+            // The receipt arrives while the old list still has both sessions unread.
+            agentMarks.value = HubPreferencesSnapshot(seen = mapOf(otherAgent.key.path to otherAgent.agentReadVersion))
+            back(scenario)
+            awaitText(agent.title)
+            rule.onNodeWithTag("overview-unread-agent-packing").assertDoesNotExist()
+            assertTrue(listChecks > checks)
+            repositories.sessions.value = listOf(agent, otherAgent.copy(state = "working"))
+            awaitText(otherAgent.title)
+            rule.onNodeWithTag("overview-active-agent-packing").assertIsDisplayed()
+            rule.onNodeWithTag("overview-unread-agent-agent").assertIsDisplayed()
+        }
+    }
 
     @Test fun assistantAvatarBackScrimAndPickUseTheRealShell() = shell { scenario ->
         awaitText("The trip outline is ready.")
@@ -695,7 +718,8 @@ class PersonaShellOverlayTest {
             assertFalse("a sidebar Agent root must not show Back", hasDisplayedContentDescription("Back"))
 
             // Pick Main conversation in the sidebar again: the conversation's pushed Agent returns in front with Back.
-            clickText("Main conversation")
+            rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasText("Main chat"))
+            clickText("Main chat")
             awaitText("The trip outline is ready.")
             assertTrue("returning to Main conversation must restore the pushed Agent with Back", hasDisplayedContentDescription("Back"))
 
@@ -709,7 +733,8 @@ class PersonaShellOverlayTest {
             frames()
             awaitText("The trip outline is ready.")
             assertTrue(hasDisplayedContentDescription("Back"))
-            clickText("Main conversation")
+            rule.onNodeWithTag("merged-sidebar-list").performScrollToNode(hasText("Main chat"))
+            clickText("Main chat")
             awaitText("Main conversation reply.")
             assertFalse(hasDisplayedContentDescription("Back"))
         }

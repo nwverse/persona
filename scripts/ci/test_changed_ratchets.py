@@ -67,25 +67,34 @@ DEMO_BANNER_CONST = "CONVERSATION_DEMO_BANNER"
 DEMO_BANNER_SWITCH = "showDemoBanner"
 
 
+def _insert_once(text, anchor, replacement):
+    # Every anchor must still match the real file, so the fixture never silently stops adding the banner.
+    if text.count(anchor) != 1:
+        raise AssertionError(f"demo banner anchor not found exactly once: {anchor!r}")
+    return text.replace(anchor, replacement)
+
+
 def inject_hidden_demo_banner(chrome_text, registry_text):
-    chrome_text = chrome_text.replace(
+    chrome_text = _insert_once(chrome_text,
         'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];',
         'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];\n'
         f'export const {DEMO_BANNER_CONST} = "{DEMO_BANNER_ID}" satisfies Banner["id"];')
-    chrome_text = chrome_text.replace(
+    chrome_text = _insert_once(chrome_text,
         '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },',
         '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },\n'
         f'    [{DEMO_BANNER_CONST}]: {{ defaultVisibility: "hidden" as UIPlacementVisibility }},')
-    chrome_text = chrome_text.replace("  showQueueStrip: boolean;",
-                                      f"  showQueueStrip: boolean;\n  {DEMO_BANNER_SWITCH}: boolean;")
-    chrome_text = chrome_text.replace("  showQueueStrip: true,\n}",
-                                      f"  showQueueStrip: true,\n  {DEMO_BANNER_SWITCH}: false,\n}}")
-    chrome_text = chrome_text.replace("    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
-                                      "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
-                                      f"    {DEMO_BANNER_SWITCH}: shown({DEMO_BANNER_CONST}),")
-    registry_text = registry_text.replace('      "core/conversation.queue-strip",\n    ),',
-                                          '      "core/conversation.queue-strip",\n'
-                                          f'      "{DEMO_BANNER_ID}",\n    ),')
+    chrome_text = _insert_once(chrome_text, "  showQueueStrip: boolean;",
+                               f"  showQueueStrip: boolean;\n  {DEMO_BANNER_SWITCH}: boolean;")
+    chrome_text = _insert_once(chrome_text, "  showQueueStrip: true,\n}",
+                               f"  showQueueStrip: true,\n  {DEMO_BANNER_SWITCH}: false,\n}}")
+    chrome_text = _insert_once(chrome_text, "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
+                               "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
+                               f"    {DEMO_BANNER_SWITCH}: shown({DEMO_BANNER_CONST}),")
+    # The chrome region's entry list, at whatever indentation its declaration has.
+    queue = re.search(r'\n( +)"core/conversation\.queue-strip",\n', registry_text)
+    if queue is None:
+        raise AssertionError("demo banner anchor not found: the chrome region's queue-strip entry")
+    registry_text = _insert_once(registry_text, queue.group(0), queue.group(0) + queue.group(1) + f'"{DEMO_BANNER_ID}",\n')
     return chrome_text, registry_text
 
 
@@ -3324,6 +3333,42 @@ export default StoppedAgentLine;
         code, _, error = self.ui()
         self.assertEqual(code, 1, error)
         self.assertIn(self.RET_PATH, error)
+
+    @unittest.skipUnless(WEB_TS.is_file(), "requires the trusted Web TypeScript install")
+    def test_deleted_web_header_caller_with_valid_ledger_passes(self):
+        caller = "web/src/modules/health/Health.tsx"
+        data = json.loads((ROOT / slots.PATH).read_text(encoding="utf-8"))
+        header = next(row["binding"] for row in data["slots"] if row["client"] == "web" and "container" in row["binding"])
+        if caller not in header["builders"]["callers"]:
+            header["builders"]["callers"].append(caller)
+        data["retirements"] = [record for record in data.get("retirements", []) if record.get("path") != caller]
+
+        def install():
+            self.write(slots.PATH, json.dumps(data))
+            self.write(HEADER_PATH, 'import { ChatHeaderActions } from "./ChatHeaderActions";\n'
+                       'export function Header() { return <header><ChatHeaderActions actions={offeredHeaderActions} /></header>; }\n'
+                       'export function ChatView() { return <Header />; }\n')
+            self.write(header["bindings"]["placements"], "export const HEADER_PLACEMENTS = {};\n")
+            self.write(caller, 'import { ChatView } from "../../views/shell/chat/ChatView";\nexport function Health() { return <ChatView />; }\n')
+        self.on_main(install)
+        self.git("merge", "-q", "main")
+
+        cand = json.loads((self.repo / slots.PATH).read_text(encoding="utf-8"))
+        cand_header = next(row["binding"] for row in cand["slots"] if row["client"] == "web" and "container" in row["binding"])
+        cand_header["builders"]["callers"] = [p for p in cand_header["builders"]["callers"] if p != caller]
+        cand.setdefault("retirements", []).append({
+            "path": caller,
+            "slots": [{"client": "web", "surface": "conversation-header", "adapter": "react",
+                       "role": "builders", "symbol": "callers"}],
+            "reason": "Legacy Health module page retired in favor of the standalone Health extension (#41609).",
+            "issue": "#41609",
+        })
+        self.write(slots.PATH, json.dumps(cand))
+        (self.repo / caller).unlink()
+        self.commit("Retire a web conversation-header caller with its ledger entry")
+        code, _, error = self.ui()
+        self.assertEqual(code, 0, error)
+        self.assertNotIn(caller, error)
 
 
 class RenamesCommandTests(unittest.TestCase):

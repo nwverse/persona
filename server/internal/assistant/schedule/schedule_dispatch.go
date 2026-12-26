@@ -3,10 +3,12 @@ package schedule
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -131,6 +133,17 @@ type scheduledDispatchTracker struct {
 	busyErr      error
 	busyMachine  string
 	busySession  string
+	// manualRequestID is the module's durable admission identity for an
+	// on-demand owned run; it rides the occurrence to the slot consumer.
+	manualRequestID string
+	// eventKey is the module's durable admission identity for an event-triggered
+	// owned run; it rides the occurrence to the slot consumer. eventName is the
+	// granted source the scheduler verified under the task lock.
+	eventKey  string
+	eventName string
+	// runID overrides the random run id so a retried manual request keeps one
+	// stable occurrence identity and one artifact id.
+	runID string
 }
 
 // scheduledDispatchPlan is the outcome of validating an unclaimed pending dispatch against live schedule state.
@@ -373,6 +386,10 @@ func (s *Component) claimScheduledDispatch(ctx context.Context, w DelayedWait, r
 		s.rearmScheduledWait(ctx, claimed, true, err)
 		return proto.Session{}, err
 	}
+	if plan.run && restored && !w.Dispatch.RunManual && s.refusalStops(ctx, plan.task) {
+		s.rearmScheduledWait(ctx, claimed, true, safetyrefusal.ErrWaits)
+		return proto.Session{}, safetyrefusal.ErrWaits
+	}
 	if plan.run {
 		return s.dispatchClaimedScheduledRun(ctx, plan.task, claimed, token, restored)
 	}
@@ -408,6 +425,10 @@ func (s *Component) dispatchClaimedScheduledRun(ctx context.Context, cur Task, w
 	}
 	session, err := s.runTaskTracked(cur, d.Due, runNow, d.RunManual, false, tracker)
 	if s.retainBlockedWait(ctx, w, tracker.blocked) {
+		return session, err
+	}
+	if tracker.busyDeferred && errors.Is(tracker.busyErr, safetyrefusal.ErrWaits) {
+		s.rearmScheduledWait(ctx, w, true, tracker.busyErr) // another message took the one turn: no busy budget runs out
 		return session, err
 	}
 	if tracker.busyDeferred {
@@ -466,7 +487,7 @@ func (s *Component) recordRecoveredDispatchRun(ctx context.Context, r ScheduleRu
 		sc.Runs = trimRuns(sc.Runs, sc.Tasks)
 		i = len(sc.Runs) - 1
 	} else {
-		wasOK = sc.Runs[i].Status == RunOK
+		wasOK = sc.Runs[i].Status == RunOK && Counted(sc.Runs[i])
 		sc.Runs[i].Status, sc.Runs[i].Error = r.Status, r.Error
 		sc.Runs[i].Phase = r.Phase
 		sc.Runs[i].OriginMachineID, sc.Runs[i].OriginSessionID = r.OriginMachineID, r.OriginSessionID
@@ -768,7 +789,7 @@ func (s *Component) recoverScheduledDispatchWatch(ctx context.Context, w Delayed
 	// ineligible. ToolScheduleStateSet still refuses the absent draft; FinishTaskState recognizes the advanced revision.
 	task.StateRunKey = d.StateRunKey
 	if d.StateRunKey != "" && task.Repeat != RepeatOnce && task.StateNote.Rev() == d.StateRevision {
-		s.restoreTaskStateDraft(d.StateRunKey, capAt)
+		s.restoreTaskStateDraft(d.StateRunKey, task.ID, run.ID, capAt)
 	}
 	go s.WatchScheduledRun(run, task, dev, ScheduledRunWatch{
 		waitID:   w.ID,

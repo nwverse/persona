@@ -172,3 +172,104 @@ func TestCatalogProbe(t *testing.T) {
 		})
 	}
 }
+
+func TestRuntimePrewarmQueryCacheKeyAlignmentAndIsolation(t *testing.T) {
+	const (
+		session  = "agy-space-first-turn"
+		spaceCwd = "/home/example/.persona/tracks/qa-space"
+		otherCwd = "/home/example/.persona/tracks/qa-other"
+	)
+	prewarm := PrewarmQuery(session, true, RuntimePrewarmQuery("raw-alias", spaceCwd))
+	if prewarm.SessionID.String() != session || !prewarm.Assistant || prewarm.CallerCwd != spaceCwd || !prewarm.WithVisibility {
+		t.Fatalf("PrewarmQuery(RuntimePrewarmQuery) = %+v", prewarm)
+	}
+	prewarmKey, ok := CacheKey(prewarm)
+	if !ok {
+		t.Fatal("RuntimePrewarmQuery is not cacheable")
+	}
+
+	realQuery := Query(nil, session, true, false)
+	realQuery.CallerCwd = spaceCwd
+	realQuery.WithSOTASurface = true
+	realQuery.WithSOTASurfaceScene = true
+	realQuery.SOTAClient = &assistantwire.SOTAClientBudget{Client: assistantwire.CapabilityBudgetAntigravity, BudgetBytes: 26_000}
+	realKey, ok := CacheKey(realQuery)
+	if !ok {
+		t.Fatal("CallerCwd-scoped mcp.tools query is not cacheable")
+	}
+	if prewarmKey != realKey {
+		t.Fatalf("prewarm key %+v != mcp.tools key %+v", prewarmKey, realKey)
+	}
+
+	emptyCwdQuery := realQuery
+	emptyCwdQuery.CallerCwd = ""
+	emptyKey, ok := CacheKey(emptyCwdQuery)
+	if !ok {
+		t.Fatal("empty CallerCwd query is not cacheable")
+	}
+	if prewarmKey == emptyKey {
+		t.Fatal("RuntimePrewarmQuery collided with empty-CallerCwd cache key")
+	}
+
+	otherCwdQuery := realQuery
+	otherCwdQuery.CallerCwd = otherCwd
+	otherKey, ok := CacheKey(otherCwdQuery)
+	if !ok {
+		t.Fatal("other CallerCwd query is not cacheable")
+	}
+	if prewarmKey == otherKey {
+		t.Fatal("RuntimePrewarmQuery collided with another CallerCwd cache key")
+	}
+
+	var snapshots Snapshots
+	now := time.Unix(100, 0)
+	snapshots.Put(prewarmKey, 1, 1, assistantwire.MCPToolsReply{Revision: "rev-space-1"}, now)
+	if got, hit := snapshots.Get(realKey, 1, 1, now); !hit || got.Revision != "rev-space-1" {
+		t.Fatalf("real mcp.tools lookup = (%+v, %v), want rev-space-1 hit", got, hit)
+	}
+	if _, hit := snapshots.Get(emptyKey, 1, 1, now); hit {
+		t.Fatal("empty CallerCwd query unexpectedly hit space prewarm snapshot")
+	}
+	if _, hit := snapshots.Get(otherKey, 1, 1, now); hit {
+		t.Fatal("different CallerCwd query unexpectedly hit space prewarm snapshot")
+	}
+}
+
+func TestPreserveUnpersistedTraex(t *testing.T) {
+	t.Run("defers_restart_until_rollout_persists_without_advancing_digest", func(t *testing.T) {
+		startup := "digest-old"
+		discover := func(_ context.Context, _ assistantwire.MCPToolsQuery) (assistantwire.MCPToolsReply, error) {
+			return assistantwire.MCPToolsReply{CatalogDigest: "digest-new"}, nil
+		}
+		stale := Stale(t.Context(), discover, "session", "workspace", "", false, true, func() string { return startup })
+		if !stale {
+			t.Fatalf("expected catalog to be stale before turn 1")
+		}
+		// Before turn 1 writes a rollout, defer the restart and keep startup digest unchanged.
+		if !PreserveUnpersistedTraex("traex", true, false) {
+			t.Fatalf("expected unpersisted live traex process to defer catalog restart")
+		}
+		if startup != "digest-old" {
+			t.Fatalf("startup digest unexpectedly changed to %q", startup)
+		}
+		// Once turn 1 persists the rollout, the guard returns false and Stale still fires.
+		if PreserveUnpersistedTraex("traex", true, true) {
+			t.Fatalf("persisted traex must allow deferred catalog restart")
+		}
+		if !Stale(t.Context(), discover, "session", "workspace", "", false, true, func() string { return startup }) {
+			t.Fatalf("expected deferred catalog restart to still fire after rollout persists")
+		}
+	})
+	t.Run("dead_traex_not_kept", func(t *testing.T) {
+		if PreserveUnpersistedTraex("traex", false, false) {
+			t.Fatalf("dead traex must not defer catalog restart")
+		}
+	})
+	t.Run("non_traex_agent_not_kept", func(t *testing.T) {
+		for _, agent := range []string{"codex", "claude", ""} {
+			if PreserveUnpersistedTraex(agent, true, false) {
+				t.Fatalf("agent %q must not trigger traex guard", agent)
+			}
+		}
+	})
+}

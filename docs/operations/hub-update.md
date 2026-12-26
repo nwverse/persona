@@ -164,14 +164,14 @@ The [deployment script](../../scripts/deploy/deploy.sh) writes the local deploym
 
 ### Runner nodes and Hub self-update
 
-During a blue-green Hub switch, sessions on a remote resident node (`node_update: true`)
-that explicitly announces the optional `node_runner_v1` capability do not block Hub self-update,
-including when automatic node updates are enabled. A deploying computer still blocks. Local
-nodes, ephemeral nodes, missing capabilities and non-slot restarts keep their existing policy.
-This does not authorize a node hot update: that separately requires `node_hot_update_v1`.
-There is no protocol-floor change; older hubs ignore the optional capability and newer hubs
-keep the conservative behavior for older nodes.
+The [Hub restart check](../../server/internal/hub/updateprogram/switch_idle.go) skips sessions on remote nodes
+that advertise `session_host_v1` with a positive protocol version. The sessions survive a Hub restart even if
+the node cannot update itself. Older nodes advertising `node_runner_v1` get that exemption only for a remote
+resident node (`node_update: true`) during a blue-green switch. A Hub-only slot switch has additional exemptions
+for remote resident nodes and terminals hosted by herdr, Herdr App or Orca.
 
+A planned Edge switch checks native activity separately. Updating the node binary itself follows the
+[node handover rules](node-update.md#hot-update).
 
 ## Automatic private Hub releases
 
@@ -412,7 +412,23 @@ Ordinary automatic/manual updates wait for the shared Hub idle check before back
 working turns, conversations awaiting blocking user input, and active redeploys can hold the update.
 Non-waiting `ask_user` cards and persistent exact owner-action proposal cards alone do not hold it;
 running turns, blocked terminals and other approvals still do.
+A computer whose terminal app is not running, or not installed, has no terminals to wait for; one whose terminal app
+runs but cannot be asked (no answer, no permission, a truncated reply) has not confirmed that it is idle and holds the update.
 A manual attempt stops waiting after two hours; it does not force a restart at that deadline.
+When only computers were in the way at that deadline, the message names the computer and the reason instead of saying
+the assistant and Agents were busy.
+A refusal at the last moment, when the new program is already in place, puts the old one back and waits again; the status
+then names the computer and the reason too.
+**Apply backup** for a version from before backup policy version 11 also puts the tool links back into the layout that
+version reads, with the built-in assistant stopped so that nothing writes there. The assistant's own computers can only be
+asked through it, so they confirm that they are idle, and take no new work for six seconds, right before it stops. The last
+question before the switch then goes to the other managers' computers only. If anything fails after that, the assistant is
+started again.
+After a confirmed update the hub also replaces its front process (`hub edge`), which holds the port. It asks for that
+every 30 seconds until every computer confirms that it is idle and the installed program passes its upgrade check,
+without a deadline. The hub's log says what the wait is for when a reason is new, and then at most once an hour for
+each; `personad hub doctor` names the reason, the computer if one is in the way, and how long the hub that runs now has
+waited in all.
 Choosing **Update now** explicitly bypasses this Hub wait and can interrupt local or connection-owned
 conversations. Independent remote resident-node conversations can survive a Hub reconnection.
 The idle check is not a lock against new turns: a turn starting during the subsequent backup/switch
@@ -1078,6 +1094,7 @@ The binary gets three more `-X` variables (`cmd/personad`):
   only its own edition's manifest and refuses one of the other edition, so a core-only hub never installs the full
   build and a full hub never the core-only one ([core-install.md](core-install.md), "Updates stay core-only").
 - `ancestors`: all commits reachable from this commit (`git rev-list <commit>`), the first 6 bytes of each, sorted, then base64 ("no regression").
+- `supersedes`: optional list of `{"version", "commit"}` stable release pins this candidate was verified to continue across an off-main release branch (#41294). `ancestors` stays faithful to `git rev-list` and is never edited; this field only lets a hub accept a strictly newer stable release whose exact running pin commit is attested here. `personad release manifest` writes it from the explicit, repeatable `--supersedes <version>=<full-commit>` flag (the release owner supplies the verified tag peel; normal releases omit it), and `release verify` checks the list. The same explicit list is the only opt-in exception for `release check-next` (`--version` and `--supersedes`); with no list, check-next keeps the strict ancestor gate unchanged. `scripts/release/publish.sh` and `core_edition.sh` forward the list from the release plan's `supersedes` array or `PERSONA_RELEASE_SUPERSEDES`; both default to empty and never guess pins. See "No regression" below for the checks and the fail-closed cases. Older hubs ignore the field.
 - `programs`: programs published together with personad that the hub runs alongside (`update.ProgramNames`:
   `persona-hub` and `persona-manager`, [../server/server.md](../server/server.md) ("Programs")):
   `{"persona-manager": {"linux-amd64": {name, size, sha256, binary_sha256}, …}}`. Old hubs ignore this field
@@ -1155,6 +1172,12 @@ Comparing only build numbers can go backwards: a directly deployed hub runs comm
   the chance that a commit not in the list happens to collide with some prefix is about 10^-10 at ten thousand commits.
 - **Cannot confirm counts as not satisfied**: the binary has no recorded commit (old deploy scripts), it has uncommitted changes (`-dirty`), the commit is too short, the manifest has no `ancestors` (old `publish.sh`), or it cannot be read.
   A direct deploy from a PR branch that is later squash-merged into `main` cannot be confirmed either (the merge produces a different commit): the next deploy from `main` or a manual update fixes it.
+- **Off-main stable release pins (#41294)**: a formal stable train can be peeled from a release branch whose pin commit is not an ancestor of the next train (the v0.25.0 pin `6db17b5` is absent from the v0.26.0 `ancestors` even though the equivalent product change is present). Git reachability must stay faithful, so the publisher names the continued pins in `supersedes`. `update.Build.Hold` accepts the upgrade only when all of these hold:
+  - the running build is an official `release` build with a stable `X.Y.Z` version and a full clean commit, and the candidate is a stable-channel (`release` or absent) manifest;
+  - the candidate version is strictly greater and its build number is larger (a downgrade or same-version republish is not accepted);
+  - every `supersedes` entry has a stable version older than the candidate and a full 40-hex commit, with no duplicate version or commit;
+  - one entry is exactly the running commit and its version is the running release prefix (case-insensitive hex).
+  `update.Build.Hold` performs this check together with the ancestry list. Beta or prerelease channels, development/`master`/direct-deploy versions, unknown or dirty builds, missing or corrupt `ancestors`, malformed or mismatched `supersedes`, and unrelated commits all keep `latest.held`. The field is advisory to older hubs, which ignore it; published release assets are not rewritten. Manual **Update Hub** remains available as before.
 - **When not satisfied**:
   - It is not installed automatically. The App still says a new version is available, also when automatic updates are on; Settings › hub shows the reason (`latest.held`), and manual **Update Hub** can still be tapped;
   - The update history gets one "not installed automatically" entry per new version (`result: held`) with the reason, e.g. "新版本（提交 b2b2b2b2）不包含这个 hub 正在运行的提交 d4d4d4d4" ("the new version (commit b2b2b2b2) does not contain commit d4d4d4d4 that this hub is running"; text emitted by the hub).
@@ -1296,11 +1319,13 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 8. **Rollback**, two layers:
    - **The new process itself**: if conditions are not met within 2 minutes, or startup count exceeds 3 (repeated crashes under a service manager), replace with `.prev` and `exec` it.
      If the startup count cannot be written to `pending.json` (disk full, read-only, wrong directory owner), roll back immediately too: without a stored count, repeated crashes can never reach 3 (#2613).
+     The count only replaces a marker that is still there. When the watchdog claimed it meanwhile, this start is not counted and the update stays unconfirmed until the watchdog replaces the program.
      If the directory remains unwritable (read-only, wrong owner), the rollback record cannot be written and `pending.json` cannot be deleted either: this rollback does not enter history, mark a bad version or send a push; after 3 minutes the watchdog restarts the already-rolled-back hub once more, and every later startup logs a deletion failure.
    - **With an entry process**, a new process that needs to roll back asks it to switch to the old binary: if already serving, perform a `rollback` switch; if not yet serving (startup count exceeded),
      exit with code 75 so the entry process immediately restarts the restored old version at the same path. In the two cases below, the entry process handles rollback: restore the files from pending, write the rollback marker, start the old version:
      - The new version fails to activate;
      - The new version does not report "confirmed" within 3 minutes.
+     Before it restores anything, the entry process claims the marker with the watchdog's rename (below), so a confirm that came first keeps the new version and one that comes later records nothing. Unlike the watchdog it never goes back without the claim: if the marker cannot move, the programs stay as they are and recovery is retained. A failed restore puts the marker back, and so does the next start when the entry process died while it held the claim.
    - **Watchdog** (without an entry process; code from the old binary, `personad update-watch`, started separately before exec and detached from the process group):
      if it does not see the new build number and "confirmed" from the local `/api/v1/health` within 3 minutes, it rolls back itself:
      - Under systemd (with `INVOCATION_ID`) or launchd: restore `.prev`, kill the main process, and let the service manager start the old binary;
@@ -1615,7 +1640,7 @@ scenario follows the Hub's rebuilt package index through a standalone Manager's 
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, hide_update_notice, check_interval_minutes, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, process}` (`update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
+| GET | `/api/v1/hub/update` | `{version, build, channel, can_update, supports_preview, latest?{version, build, released, notes, bad}, state, progress, busy[]{machine, session, title}, error, auto, auto_update_nodes, auto_notice, hide_update_notice, check_interval_minutes, last_check, update_url?, update_url_from?, update_proxy?, source_behind?, front_process_wait?{since, machine_id?, machine?, reason}, process}` (`front_process_wait`: what the hub's front process waits for before it is replaced, below; `update_url` to `source_behind`: "Update source"; `source_behind` only when true; `process`: "Running since and errors" below) |
 | GET | `/api/v1/hub/errors/summary` | Read-only error totals and redacted groups, with full credentials. See "Running since and errors" below. |
 | POST | `/api/v1/hub/update/check` | Check immediately. An optional `{"preview": true}` refreshes status without automatic installation. A client that can poll adds `?async=1`. |
 | GET | `/api/v1/hub/update/check/{id}` | Read the progress or final result of an asynchronous check. Requires the same full credentials as the check. |
@@ -1795,5 +1820,5 @@ The private publication and Hub-only session policies are described in "Automati
 
 ### Runner handover during node updates
 
-The optional hot-update node contract is described in [node-update.md](node-update.md)
-("Capability-gated Runner handover"). It does not enable fleet-wide idle bypass for legacy nodes.
+See [session host handover](node-update.md#session-host-handover) for current nodes and
+[capability-gated Runner handover](node-update.md#capability-gated-runner-handover) for older nodes.

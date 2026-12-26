@@ -27,6 +27,7 @@ import {
   legacyFoldMayHideOwnerAlert,
   ownerVisibleBackgroundRound,
   receiptOf,
+  silentReactionFinish,
   recognizedAutomatedClientId,
   strictInternalEscalate,
   strictInternalReview,
@@ -156,6 +157,8 @@ export interface Segment {
   cut?: boolean;
   /** The latest explicit close or idle wake within this segment. Foreground work starts after this record. */
   foregroundBoundary?: Item;
+  /** Its message did not start a turn (a queued follow-up, a task notice): the segment before it is in the same turn. */
+  joinsTurn?: true;
   /** The turn is still running and a later segment owns its live activity. */
   turnContinues?: true;
   /** The turn is still running and no later segment has work or a reply yet. */
@@ -390,6 +393,15 @@ export function mergeItems(have: Item[], batch: Item[]): Item[] {
 /** The lists mergeItems made: in order, an id once, and no fold beside the work it stands for. */
 const mergedLists = new WeakSet<Item[]>();
 
+// A consumer may reuse a running total only across pure appends. Move the key rather
+// than copying it: two updates based on the same old list can have different tails.
+const appendKeys = new WeakMap<readonly Item[], object>();
+export function appendKey(items: readonly Item[]): object {
+  let key = appendKeys.get(items);
+  if (!key) appendKeys.set(items, key = {});
+  return key;
+}
+
 /** Where each item of a merged list is, by id (`from` more than its place now, as the oldest are cut), and the last line
  *  any of its folds reaches. It moves on to the list made from this one; a list merged into twice (React runs an updater
  *  again after an interrupted render) has it counted anew. */
@@ -414,6 +426,7 @@ function appendLive(have: Item[], batch: Item[]): Item[] | undefined {
   if (!mergedLists.has(have) || batch.some((it) => it.kind === "fold" || it.fold || isUserInput(it))) return undefined;
   const index = indexOfList(have);
   const added = new Map<string, number>();
+  let prefix = appendKeys.get(have);
   let next = have;
   for (const it of batch) {
     const place = index.at.get(it.id);
@@ -434,6 +447,7 @@ function appendLive(have: Item[], batch: Item[]): Item[] | undefined {
       continue;
     }
     if (next === have) next = have.slice();
+    if (at < have.length) prefix = undefined;
     next[at] = renewed;
   }
   if (!added.size && next.every((it, i) => it === have[i])) {
@@ -441,6 +455,10 @@ function appendLive(have: Item[], batch: Item[]): Item[] | undefined {
     return have;
   }
   for (const [id, at] of added) index.at.set(id, at + index.from);
+  if (prefix) {
+    appendKeys.delete(have);
+    appendKeys.set(next, prefix);
+  }
   listIndexes.delete(have);
   listIndexes.set(next, index);
   return next;
@@ -461,6 +479,14 @@ export function withoutOldest(items: Item[], start: number): Item[] {
     listIndexes.set(rest, index);
   }
   return rest;
+}
+
+/** What of a catch-up (`batch`) joins the loaded rows. It can bring a line from before them again, written again where it
+ *  stands (a command that ran for long and has ended, #41364). While older pages are not loaded (`more`) the page it is on
+ *  brings it: in front of the rows it would be what the next older page starts before, and the lines between would never
+ *  load. */
+export function fromLoaded(rows: readonly Item[], more: boolean, batch: Item[]): Item[] {
+  return more && rows.length ? batch.filter((it) => it.seq >= rows[0].seq) : batch;
 }
 
 /** `it` with what the item it replaces was marked with. */
@@ -786,6 +812,37 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
   let cur: Segment | null = null;
   let lastUserEntry = "";
   const tools = new Map<string, Extract<Step, { kind: "tool" }>>();
+  // Match settledInputGroup.observe and WithoutEarlierTurnEnds independently of bubble grouping.
+  // A non-input breaks adjacency but leaves the opener available for a later duration.
+  let ids: Set<string> | undefined;
+  let previousInput: Item | undefined;
+  let groupStart = 0;
+  const observe = (it: Item) => {
+    if (!it.queued && (isWake(it) || (isUserMessage(it) && !it.task && !it.tool_use_id))) {
+      const hash = it.id.lastIndexOf("#");
+      const continued = previousInput && it.seq === previousInput.seq && (it.seq > 0 ||
+        (it.seq === 0 && hash > 0 && !ids?.has(it.id) &&
+          previousInput.id.lastIndexOf("#") === hash && it.id.slice(0, hash) === previousInput.id.slice(0, hash)));
+      if (!continued) {
+        ids = new Set();
+        groupStart = out.length - 1;
+        if (isWake(it)) out[groupStart].foregroundBoundary = it;
+      }
+      ids!.add(it.id);
+      previousInput = it;
+      return;
+    }
+
+    const duration = (it.kind as string) === "turn_duration";
+    const uid = (it as { turn_duration?: { user_item_id?: string } }).turn_duration?.user_item_id;
+    // Legacy unbound ends and pages without an opener close in place. Skip earlier ends entirely.
+    if (duration && uid && ids && !ids.has(uid) && !it.compact) return;
+    previousInput = undefined;
+    if (it.queued && it.role === "user") ids?.add(it.id);
+    if (duration || it.compact || isInterruptNotice(it)) {
+      for (let i = groupStart; i < out.length; i++) out[i].foregroundBoundary = it;
+    }
+  };
 
   const open = (id: string): Segment => {
     const s: Segment = { id, steps: [], tools: 0, thoughts: 0, replies: 0, folds: [] };
@@ -795,7 +852,10 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
 
   for (const it of withoutReplayedInputs(items)) {
     const attachedNotice = attached.has(it.id);
-    if (attachedNotice && !isWake(it)) continue;
+    if (attachedNotice && !isWake(it)) {
+      observe(it);
+      continue;
+    }
     const entry = it.id.split("#")[0];
     if (viewFeedbackOnly(it)) continue;
     if (isUserMessage(it)) {
@@ -807,6 +867,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       // Coalesce untagged multipart continuation blocks into an injected input, while splitting out genuine
       // owner sends (client_msg_id) and preventing non-injected sourced relays from absorbing owner text.
       if (cur?.user?.injected && entry === lastUserEntry && !cur.steps.length && !cur.answer && !isClientOwnerSend && !cur.user.rawInput!.some((i) => i.id === it.id)) {
+        observe(it);
         cur.user.rawInput!.push(it);
         if (it.kind === "image") cur.user.images.push(it);
         continue;
@@ -817,6 +878,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
         cur.user = { id: it.id, text: injected.line, images: [], queued: it.queued, ts: it.ts, contexts: [], injected, source: turnSource(it, injected), rawInput: [it] };
         cur.start = it.ts;
         lastUserEntry = entry;
+        observe(it);
         continue;
       }
       // Keep default-off multipart continuations (same entry m#0 + untagged m#1) intact while still splitting
@@ -830,6 +892,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       } else {
         cur.user.rawInput!.push(it);
       }
+      observe(it);
       lastUserEntry = entry;
       cur.user!.client_msg_id ??= it.client_msg_id || undefined;
       if (it.before_compact) cur.user!.beforeCompact = true;
@@ -859,7 +922,7 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
       cur = open(`seg:${it.id}`);
       cur.start = it.ts;
     }
-    if (isWake(it) || isInterruptNotice(it) || (it.kind as string) === "turn_duration") cur.foregroundBoundary = it;
+    observe(it);
     if (attachedNotice) continue; // chatLines counts this notice with its launching tool
     if (it.ts) cur.end = it.ts;
     countUsage(cur, it);
@@ -911,6 +974,8 @@ export function segments(items: Item[], results?: ReadonlyMap<string, Item>): Se
         break;
     }
   }
+
+  for (let i = groupStart + 1; i < out.length; i++) out[i].joinsTurn = true;
 
   // the answer: the last thing the agent said in the segment
   let previous: string | undefined;
@@ -971,6 +1036,15 @@ export function foregroundTurnOf(seg: Segment | undefined): ForegroundTurn | und
   const answered = answer && blockOrder(answer, boundary) > 0 &&
     !steps.some((step) => step.kind === "thinking" && step.item.text?.trim() && blockOrder(step.item, answer) > 0);
   return { input, steps, answer: answered ? answer : undefined };
+}
+
+/** Whether the open turn still waits for a tool, in any of its segments. A boundary settles everything before it. */
+export function foregroundToolPending(segs: readonly Segment[]): boolean {
+  for (let i = segs.length - 1; i >= 0; i--) {
+    if (foregroundTurnOf(segs[i])!.steps.some((step) => step.kind === "tool" && !step.result)) return true;
+    if (segs[i].foregroundBoundary || !segs[i].joinsTurn) return false;
+  }
+  return false;
 }
 
 /** Keep consecutive provenance labels quiet without hiding any individual message. */
@@ -1392,31 +1466,50 @@ export function supervisionVisible(ordered: Item[], results: ReadonlyMap<string,
 
 const SILENT_FINISH_GENERATION_ERROR = "response encountered a generation error";
 
-/** Trailing empty-reply, generation-error, or short-circuit interrupt noise emitted after a completed silent supervision_finish. */
+/** Trailing empty-reply or generation-error noise emitted after a completed silent supervision_finish. */
 function isSilentFinishTailNoise(text: string | undefined): boolean {
   const trimmed = (text ?? "").trim();
   if (!trimmed) return true;
   const lower = trimmed.toLowerCase().replace(/^api error:\s*/, "").trim();
   return lower.includes(SILENT_FINISH_GENERATION_ERROR) ||
     lower === "no response returned. please try again." ||
-    lower === "no response returned." ||
-    lower.startsWith("the stream was interrupted");
+    lower === "no response returned.";
 }
 
 function lastSilentFinishSeq(ordered: readonly Item[], results: ReadonlyMap<string, Item>): number {
+  const useByResultId = new Map<string, Item>();
+  for (const it of ordered) {
+    if (it.kind !== "tool_use") continue;
+    const res = results.get(it.id);
+    if (res) useByResultId.set(res.id, it);
+  }
   let seq = -1;
-  for (const use of ordered) {
-    if (use.kind !== "tool_use") continue;
-    const { bareName } = readPersonaToolCall(use);
-    if (bareName !== "supervision_finish") continue;
-    const result = results.get(use.id);
-    if (!result || result.is_error) continue;
-    try {
-      const receipt = JSON.parse(stripToolResultTimestampHeaders(result.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
-      if (receipt?.visibility === "silent" && receipt.noop !== true && receipt.downgraded !== true) {
-        seq = Math.max(seq, result.seq, use.seq);
+  for (const it of ordered) {
+    if (isInterruptNotice(it)) {
+      if (seq < 0) return -1;
+      continue;
+    }
+    if (it.kind === "tool_use") {
+      seq = -1;
+      continue;
+    }
+    if (it.kind !== "tool_result") continue;
+    if (it.is_error && it.tool_use_id) return -1;
+    const use = useByResultId.get(it.id);
+    if (use) {
+      const { bareName } = readPersonaToolCall(use);
+      if (bareName === "supervision_finish") {
+        try {
+          const receipt = JSON.parse(stripToolResultTimestampHeaders(it.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
+          if (receipt?.noop === true || receipt?.downgraded === true) return -1;
+          if (receipt?.visibility === "silent") {
+            seq = Math.max(it.seq, use.seq);
+            continue;
+          }
+        } catch { /* ignore */ }
       }
-    } catch { /* ignore */ }
+    }
+    seq = -1;
   }
   return seq;
 }
@@ -1425,15 +1518,15 @@ function stripSilentFinishTailNoise(lines: ChatLine[], ordered: Item[], silentSe
   if (silentSeq < 0) return { lines, ordered };
   const cleanOrdered = ordered.filter((it) => {
     if (it.seq <= silentSeq) return true;
-    if (isInterruptNotice(it)) return false;
-    if ((it.role === "assistant" && it.kind === "text" && !it.narration || it.kind === "notice") && isSilentFinishTailNoise(it.text)) {
+    if (isInterruptNotice(it)) return true;
+    if ((it.role === "assistant" && it.kind === "text" && !it.narration || it.kind === "notice" && !it.task && !it.wake) && isSilentFinishTailNoise(it.text)) {
       return false;
     }
     return true;
   });
   const cleanLines: ChatLine[] = [];
   for (const line of lines) {
-    if (line.kind === "notice" && line.item.seq > silentSeq && (isInterruptNotice(line.item) || isSilentFinishTailNoise(line.item.text))) {
+    if (line.kind === "notice" && line.item.seq > silentSeq && !isInterruptNotice(line.item) && !line.item.task && !line.item.wake && isSilentFinishTailNoise(line.item.text)) {
       continue;
     }
     if (line.kind === "apiError" && line.item.seq > silentSeq && isSilentFinishTailNoise(line.item.text)) {
@@ -1445,7 +1538,7 @@ function stripSilentFinishTailNoise(lines: ChatLine[], ordered: Item[], silentSe
         if (e.rest) {
           cleanLines.push(
             e.rest.kind === "segment"
-              ? { ...e.rest, seg: { ...e.rest.seg, cut: undefined } }
+              ? { ...e.rest, seg: { ...e.rest.seg, cut: line.seg.cut } }
               : e.rest,
           );
         }
@@ -1458,21 +1551,33 @@ function stripSilentFinishTailNoise(lines: ChatLine[], ordered: Item[], silentSe
 }
 
 function hasCompletedSilentFinishLine(line: ChatLine): boolean {
+  if (line.kind === "supervision" && line.source?.kind === "reaction" && line.activity) return true;
+  if (line.kind === "supervision" && line.lines.some((child) => child.kind === "notice" && isInterruptNotice(child.item))) return false;
   const segs = line.kind === "supervision"
     ? line.lines.flatMap((child) => (child.kind === "segment" ? [child.seg] : []))
     : line.kind === "segment" ? [line.seg] : [];
+  let silent = false;
   for (const seg of segs) {
+    if (seg.cut) return false;
     for (const step of seg.steps) {
-      if (step.kind !== "tool" || !step.result || step.result.is_error) continue;
+      if (step.kind === "notice" && isInterruptNotice(step.item)) return false;
+      if (step.kind !== "tool") continue;
+      if (!step.result || step.result.is_error) return false;
       const { bareName } = readPersonaToolCall(step.use);
-      if (bareName !== "supervision_finish") continue;
-      try {
-        const receipt = JSON.parse(stripToolResultTimestampHeaders(step.result.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
-        if (receipt?.visibility === "silent" && receipt.noop !== true && receipt.downgraded !== true) return true;
-      } catch { /* ignore */ }
+      if (bareName === "supervision_finish") {
+        try {
+          const receipt = JSON.parse(stripToolResultTimestampHeaders(step.result.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
+          if (receipt?.visibility === "user" || receipt?.noop === true || receipt?.downgraded === true) return false;
+          if (receipt?.visibility === "silent") {
+            silent = true;
+            continue;
+          }
+        } catch { /* ignore */ }
+      }
+      silent = false;
     }
   }
-  return false;
+  return silent;
 }
 
 /** An answer ends the round's work. Older runtimes also emit plain intermediate text before their next call. */
@@ -1558,7 +1663,7 @@ export function buildBlocks(items: readonly Item[], background = false, wide = f
         while (j >= 0 && !isUserInput(cur.ordered[j]) && cur.ordered[j].kind === "tool_result" && sameEntry(cur.ordered[j])) j--;
         sameMessage = j >= 0 && isUserInput(cur.ordered[j]) && sameEntry(cur.ordered[j]);
       }
-      const supervision = isSupervisionInput(it, strictDetach) || (background && (wide ? fullFoldSource(it) : backgroundSource(it)) !== undefined);
+      const supervision = isSupervisionInput(it, strictDetach) || sourceOf(it, null)?.kind === "reaction" || (background && (wide ? fullFoldSource(it) : backgroundSource(it)) !== undefined);
       const supervising = supervisionRound;
       if (cur && (sameMessage || (it.queued && !supervision && !supervising))) {
         cur.users.push(it);
@@ -1632,6 +1737,11 @@ export function buildBlocks(items: readonly Item[], background = false, wide = f
 
 /** The notice of a switch of the model (Item.model_switch, #26534). */
 export const isModelSwitch = (it: Item): boolean => it.kind === "notice" && typeof it.model_switch === "string";
+
+/** Whether a line is known to draw nothing: a switch of the model or a refusal that a divider or the next reply's label
+ *  says already. The chat gives it no place. */
+export const isSaidOnDivider = (line: ChatLine): boolean =>
+  line.kind === "notice" && line.onDivider === true && (typeof line.item.model_switch === "string" || Boolean(line.item.model_refusal));
 
 /** The transcript's "Interrupted" notice: a line of its own after the exchange it stopped. */
 export function isInterruptNotice(it: Item): boolean {
@@ -1964,9 +2074,19 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
         pendingOwnerExchange = false;
       }
     }
-    if (effectiveFullFold && !terminalError && !round.ownerVisible && !answersOwner && !(detachMain && round.absorbed) && !waitingOnOwner && !needsAttention && disposition !== "user") {
-      // Undefined for anything fail-visible: such a round stays open (and in detachMain fails open to user-visible).
-      const fold = backgroundFoldCategory(
+    const reactionWake = round.source?.kind === "reaction";
+    if (reactionWake) {
+      for (const line of round.lines) {
+        if (line.kind === "segment" && line.seg.user?.source?.kind === "reaction") line.seg.user.promptHidden = true;
+      }
+      disposition = "user";
+    }
+    const quietReaction = reactionWake && !round.live && !round.absorbed && !roundCut &&
+      silentReactionFinish(round.ordered, roundResults, roundAmbiguous, opts.activePending) >= 0;
+    const quietBackground = effectiveFullFold && !answersOwner && !(detachMain && round.absorbed) && disposition !== "user";
+    if ((quietReaction || quietBackground) && !terminalError && !round.ownerVisible && !waitingOnOwner && !needsAttention) {
+      // Only a paired, unpromoted receipt can fold a reaction wake.
+      const fold = quietReaction ? "notice" : backgroundFoldCategory(
         { items: round.ordered, source: round.source, results: roundResults, ambiguous: roundAmbiguous, active: opts.activePending },
         leaderFold ? { leaderFocused: true } : detachMain ? { strictDetach: true } : undefined,
       );
@@ -2039,6 +2159,11 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     const continuesOwner = b.kind === "turn" && ownerTurn !== undefined && continuesOwnerTurn(ownerTurn, b.turn.ordered, pairedByUseId, ambiguousUseIds);
     if (b.kind === "turn" && b.turn.users.length) {
       flush(b.turn.users[0]?.ts);
+      // A restart cut the turn before off and this one carries it on: it was not left without an answer.
+      if (injectedOf(b.turn.users[0])?.state === "restart_continued") {
+        const cutOff = out.findLast((line) => line.kind === "segment");
+        if (cutOff) delete cutOff.seg.emptyResponse;
+      }
       turnHasOwner = detachMain && b.turn.users.some((it) => {
         if (it.kind === "image") return Boolean(it.client_msg_id);
         if (it.kind !== "text" || it.from) return false;
@@ -2046,7 +2171,8 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
         return isOwnerInjected(inj) || !it.source && !it.injected && !inj && !sourceOf(it, inj);
       });
       const supervision = !turnHasOwner && b.turn.users.some((it) => isSupervisionInput(it, detachMain));
-      const source = !turnHasOwner && !supervision && (background || detachMain)
+      const wake = sourceOf(b.turn.users[0], null);
+      const source = !turnHasOwner && wake?.kind === "reaction" ? wake : !turnHasOwner && !supervision && (background || detachMain)
         ? (effectiveFullFold || fullLog ? fullFoldSource(b.turn.users[0]) : backgroundSource(b.turn.users[0]))
         : undefined;
       // Taken in mid-turn after the owner's unanswered message: that exchange went on in this round, so it is
@@ -2293,6 +2419,48 @@ export function withoutTrailingEmptyResponse(lines: ChatLine[]): ChatLine[] {
 export function emptyResponseKey(line: ChatLine): string | undefined {
   if (line.kind !== "segment" || !line.seg.emptyResponse || !line.seg.user) return undefined;
   return `${line.id}|${line.seg.user.id}`;
+}
+
+/**
+ * The original owner segment ids whose bounded automatic empty-reply nudges are spent. The hub records this on the
+ * exhaustion feed notice (`empty_nudge_exhausted` + `owner_item_id`); the owner segment keeps its emptyResponse marker
+ * across the injected nudge blocks even though the nudges, not the owner, are the last transcript lines.
+ */
+export function exhaustedEmptyOwnerIds(feed: readonly { kind?: string; ref?: string; body?: Record<string, unknown> | null }[] | undefined): Set<string> {
+  const ids = new Set<string>();
+  for (const item of feed ?? []) {
+    if (item.kind !== "notice" || item.body?.empty_nudge_exhausted !== true) continue;
+    // New hubs carry the owner item id in the notice body; older hubs stored it in the feed item's Ref.
+    const bodyId = typeof item.body?.owner_item_id === "string" ? item.body.owner_item_id : "";
+    const ownerId = bodyId || item.ref || "";
+    if (ownerId) ids.add(ownerId);
+  }
+  return ids;
+}
+
+/**
+ * Whether an emptyResponse segment is the live last line or the exhaustion-anchored original owner turn. The
+ * exhaustion anchor is only safe while every line after the owner segment is one of its own injected answer_again
+ * nudges: once the conversation has moved on (a newer owner turn, an error card, a divider), Retry would replay the
+ * stale owner payload out of order. `following` is the full ordered timeline; callers that cannot supply it keep the
+ * older id-set-only behaviour for compatibility.
+ */
+export function retryEmptyAllowed(
+  line: ChatLine,
+  lastLineId: string | undefined,
+  exhaustedOwners: ReadonlySet<string>,
+  following?: readonly ChatLine[],
+): boolean {
+  if (line.kind !== "segment" || !line.seg.emptyResponse) return false;
+  if (line.id === lastLineId) return true;
+  const ownerId = line.seg.user?.id;
+  if (!ownerId || !exhaustedOwners.has(ownerId)) return false;
+  if (following === undefined) return true;
+  const index = following.findIndex((candidate) => candidate.id === line.id);
+  if (index < 0) return false;
+  return following.slice(index + 1).every((candidate) => (
+    candidate.kind === "segment" && candidate.seg.user?.injected?.state === "answer_again"
+  ));
 }
 
 /** The top-level segments marked emptyResponse whose message `unconfirmed` holds: turns this page saw open that ended

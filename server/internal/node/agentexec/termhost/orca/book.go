@@ -1,6 +1,7 @@
 package orca
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
@@ -19,17 +21,20 @@ import (
 // needs once Orca no longer lists it. Kept in the node's private cache folder, so a node that restarts gives every
 // chat the id it had and keeps listing the chats closed in Orca.
 const (
-	// BookMax bounds the book: the chats listed last.
-	BookMax = 300
-	// ClosedMax and ClosedWindow bound the closed chats listed: the latest 80 of the last 7 days.
-	ClosedMax    = 80
-	ClosedWindow = 7 * 24 * time.Hour
+	// bookMax bounds the book: the chats listed last.
+	bookMax = 300
+	// closedMax and closedWindow bound the closed chats listed: the latest 80 of the last 7 days.
+	closedMax    = 80
+	closedWindow = 7 * 24 * time.Hour
 	// StartPrefix starts the Orca session id of a chat Persona started: the rest is its id.
 	StartPrefix = "persona-"
 )
 
 // runtimeID is the Persona runtime/session id shape.
 var runtimeID = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+
+// questionsFile is where the bridge's questions of the bots are kept, next to the book (KeepBotQuestions).
+const questionsFile = "bot-questions.json"
 
 // BookPath is the book's file; "" keeps it in memory only (tests).
 func BookPath() string {
@@ -52,6 +57,8 @@ type Book struct {
 	byOrca  map[string]*Entry
 	dirty   bool
 	savedAt time.Time
+	// questions is questionsFile as last read or written; under writeMu.
+	questions []byte
 }
 
 // OpenBook reads the book at path ("": an empty one kept in memory).
@@ -78,8 +85,51 @@ func OpenBook(path string) *Book {
 	return b
 }
 
-// PersonaID is the Persona session id of a chat the book has no entry for.
-func PersonaID(orca, agent, provider string) string {
+// BotQuestions is what the bridge kept of the bots' open questions (KeepBotQuestions), by a node before this one too.
+func (b *Book) BotQuestions() []orcawire.BotQuestion {
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	if b.questions == nil && b.path != "" {
+		b.questions, _ = os.ReadFile(filepath.Join(filepath.Dir(b.path), questionsFile))
+	}
+	var kept []orcawire.BotQuestion
+	if json.Unmarshal(b.questions, &kept) != nil {
+		return nil
+	}
+	return kept
+}
+
+// KeptBotQuestions is BotQuestions for a reader without the bridge's book, which is at path.
+func KeptBotQuestions(path string) []orcawire.BotQuestion {
+	return (&Book{path: path}).BotQuestions()
+}
+
+// KeepBotQuestions keeps what the bridge knows of the bots' open questions for a node that starts after this one,
+// written at once: an answer of the owner's is in it before it is sent.
+func (b *Book) KeepBotQuestions(kept []orcawire.BotQuestion) {
+	b.writeMu.Lock()
+	defer b.writeMu.Unlock()
+	raw, err := json.Marshal(kept)
+	if err != nil || bytes.Equal(raw, b.questions) || len(kept) == 0 && len(b.questions) == 0 {
+		return
+	}
+	if b.path != "" && writeBookFile(filepath.Join(filepath.Dir(b.path), questionsFile), raw) != nil {
+		return // tried again with the next change
+	}
+	b.questions = raw
+}
+
+// StartID validates a requested Persona chat session id for Orca chat start, falling back to fallback when the
+// requested id is not a valid runtime id or cannot form a valid prefixed Orca chat id.
+func StartID(requested string, fallback func() string) string {
+	if !runtimeID.MatchString(requested) || !orcahost.ValidChatID(StartPrefix+requested) {
+		return fallback()
+	}
+	return requested
+}
+
+// personaID is the Persona session id of a chat the book has no entry for.
+func personaID(orca, agent, provider string) string {
 	if rest, ok := strings.CutPrefix(orca, StartPrefix); ok && runtimeID.MatchString(rest) {
 		return rest
 	}
@@ -110,18 +160,36 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 	if old != nil {
 		e.Persona = old.Persona
 		e.Provider = firstOf(e.Provider, old.Provider)
-		e.Title = firstOf(e.Title, old.Title)
+		e.Title, e.Named = firstOf(e.Title, old.Title), firstOf(e.Named, old.Named)
+		if e.Bot == "" && e.BotID == "" { // not told whose chat it is (the bots are not read yet): what is known stands
+			e.BotID, e.Bot, e.Home = old.BotID, old.Bot, old.Home
+		} else {
+			if e.BotID == "" { // worktree.ps may know the name before the bots' list supplies the id and authoritative Home
+				e.BotID = old.BotID
+				if !e.Home {
+					e.Home = old.Home
+				}
+			}
+			e.Bot = firstOf(e.Bot, old.Bot)
+		}
 		e.Updated = max(e.Updated, old.Updated)
 	} else {
-		e.Persona = PersonaID(e.Orca, e.Agent, e.Provider)
+		e.Persona = personaID(e.Orca, e.Agent, e.Provider)
 		if e.Updated == 0 { // a chat with no turn yet: it changed when it was opened, as far as anyone can tell
 			e.Updated = now.UnixMilli()
 		}
 	}
 	e.Seen = now.UnixMilli()
+	if e.Home { // a bot has one Home Chat: the one it had before a reset is a chat like any other from now on
+		for _, o := range b.byOrca {
+			if o.Home && o.Orca != e.Orca && ((o.Space == e.Space && (e.Space != "" || e.BotID == "")) || (e.BotID != "" && o.BotID == e.BotID)) {
+				o.Home, b.dirty = false, true
+			}
+		}
+	}
 	if old == nil || *old != e {
 		// Seen alone moving is not worth a write: it only orders the closed chats, and an hour does not change that.
-		if old == nil || old.Seen < e.Seen-int64(time.Hour/time.Millisecond) || EntryChanged(*old, e) {
+		if old == nil || old.Seen < e.Seen-int64(time.Hour/time.Millisecond) || entryChanged(*old, e) {
 			b.dirty = true
 		}
 		c := e
@@ -130,18 +198,28 @@ func (b *Book) Note(e Entry, now time.Time) Entry {
 	return e
 }
 
-// EntryChanged reports whether a and b differ in more than when they were last seen.
-func EntryChanged(a, b Entry) bool {
+// Name records the name somebody gave a chat in Persona. It stays the chat's after Orca has its title from it, so a
+// title that reads like one Orca gives by itself is still known for a given one.
+func (b *Book) Name(orca, name string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if e := b.byOrca[orca]; e != nil && name != "" && (e.Title != name || e.Named != name) {
+		e.Title, e.Named, b.dirty = name, name, true
+	}
+}
+
+// entryChanged reports whether a and b differ in more than when they were last seen.
+func entryChanged(a, b Entry) bool {
 	a.Seen, b.Seen = 0, 0
 	return a != b
 }
 
-// Closed is the chats of the book not open in Orca now (open: their Orca ids) seen within ClosedWindow, newest first,
-// at most ClosedMax, skipping those whose Persona id an open chat has.
+// Closed is the chats of the book not open in Orca now (open: their Orca ids) seen within closedWindow, newest first,
+// at most closedMax, skipping those whose Persona id an open chat has.
 func (b *Book) Closed(open map[string]bool, taken map[string]string, now time.Time) []Entry {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	since := now.Add(-ClosedWindow).UnixMilli()
+	since := now.Add(-closedWindow).UnixMilli()
 	var out []Entry
 	for orca, e := range b.byOrca {
 		if open[orca] || e.Seen < since || taken[e.Persona] != "" {
@@ -158,8 +236,8 @@ func (b *Book) Closed(open map[string]bool, taken map[string]string, now time.Ti
 		}
 		return strings.Compare(x.Orca, y.Orca)
 	})
-	if len(out) > ClosedMax {
-		out = out[:ClosedMax]
+	if len(out) > closedMax {
+		out = out[:closedMax]
 	}
 	return out
 }
@@ -182,6 +260,39 @@ func (b *Book) Entry(orca string) (Entry, bool) {
 		return *e, true
 	}
 	return Entry{}, false
+}
+
+// ChatOf is the Orca session id of the chat a Persona session is, "" when none is known: one the bridge lists now
+// (listed: Orca session id → Persona session id), else one of the book at path; of several, as when a chat was closed and
+// its agent's session opened again in another, the one seen last. ids are the session's id and, where it has one, its
+// agent's own: a chat no longer listed is found by its agent's session too, which is what its transcript goes by then.
+func ChatOf(listed map[string]string, path string, ids ...string) string {
+	book := OpenBook(path).byOrca
+	mine := func(id string) bool { return id != "" && slices.Contains(ids, id) }
+	best, last := "", int64(0)
+	take := func(chat string) {
+		seen := int64(0)
+		if e := book[chat]; e != nil {
+			seen = e.Seen
+		}
+		if best == "" || seen > last || seen == last && chat > best {
+			best, last = chat, seen
+		}
+	}
+	for chat, persona := range listed {
+		if mine(persona) {
+			take(chat)
+		}
+	}
+	if best != "" {
+		return best
+	}
+	for chat, e := range book {
+		if mine(e.Persona) || mine(e.Provider) {
+			take(chat)
+		}
+	}
+	return best
 }
 
 // Flush writes the book when it changed, at most every few seconds (any time when force), keeping the BookMax chats
@@ -209,11 +320,11 @@ func (b *Book) Flush(now time.Time, force bool) {
 		}
 		return strings.Compare(x.Orca, y.Orca)
 	})
-	if len(entries) > BookMax {
-		for _, e := range entries[BookMax:] {
+	if len(entries) > bookMax {
+		for _, e := range entries[bookMax:] {
 			delete(b.byOrca, e.Orca)
 		}
-		entries = entries[:BookMax]
+		entries = entries[:bookMax]
 	}
 	b.dirty = false
 	path := b.path
@@ -224,7 +335,11 @@ func (b *Book) Flush(now time.Time, force bool) {
 		b.mu.Unlock()
 		return
 	}
-	if err := writeBookFile(path, entries); err != nil {
+	raw, err := json.Marshal(entries)
+	if err == nil {
+		err = writeBookFile(path, raw)
+	}
+	if err != nil {
 		b.mu.Lock()
 		b.dirty = true
 		b.mu.Unlock()
@@ -235,11 +350,7 @@ func (b *Book) Flush(now time.Time, force bool) {
 	b.mu.Unlock()
 }
 
-func writeBookFile(path string, entries []Entry) error {
-	raw, err := json.Marshal(entries)
-	if err != nil {
-		return err
-	}
+func writeBookFile(path string, raw []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
 	if err != nil {
 		return err

@@ -3,7 +3,6 @@ package node
 import (
 	"context"
 	"os"
-	"sort"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -16,11 +15,6 @@ import (
 // pane identification keep naming the family after the in-tree launch path moved
 // to the external runtime driver.
 const traexAgent = string(proto.DriverFamilyTraex)
-
-// traexHistoryStamp keeps the projection marker cache; the implementation lives in agentexec/codex/traex.
-func traexHistoryStamp(db, thread, stamp string) string {
-	return traex.HistoryStamp(db, thread, stamp, querySQLite)
-}
 
 // TRAE CLI 0.215 stores new conversations in state_<n>.sqlite and thread_history_<n>.sqlite, without a rollout.
 // Reuse the paginated Codex reader: both CLIs store the same ThreadItems. Writer locks still identify the exact
@@ -40,18 +34,14 @@ func (n *Node) traexThreadIn(id string, pass *codexListPass) (codexAppThread, bo
 	if !ok {
 		return codexAppThread{}, false
 	}
-	t.includeRunning = true
-	return t, traexConversation(t)
-}
-
-func traexConversation(t codexAppThread) bool {
-	return traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source})
+	t.includeRunning, t.rebuildOnChange = true, true
+	return t, traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source})
 }
 
 func (n *Node) traexThread(id string) (codexAppThread, bool) {
 	t, ok := n.traexThreads()[id]
-	t.includeRunning = true
-	return t, ok && traexConversation(t)
+	t.includeRunning, t.rebuildOnChange = true, true
+	return t, ok && traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source})
 }
 
 // traexRefreshHistory updates the projected transcript for a live or recently stopped paginated TRAE
@@ -72,18 +62,15 @@ func (n *Node) traexSessions(seen map[string]bool) []proto.Session {
 func (n *Node) traexSessionsIn(seen map[string]bool, pass *codexListPass) []proto.Session {
 	var out []proto.Session
 	for id, t := range n.traexThreads() {
-		if seen[id] || !traexConversation(t) {
+		if seen[id] || !traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source}) {
 			continue
 		}
-		s := proto.Session{SessionID: id, Agent: traexAgent, Title: t.Title, Cwd: t.Cwd, Model: t.Model, Effort: t.Effort,
-			Status: proto.StatusOffline, UpdatedAt: t.updated(), CodexRoute: codexRouteTerminal}
+		s := traex.OfflineSession(id, t.Title, t.Cwd, t.Model, t.Effort, codexRouteTerminal, t.updated())
 		if p := n.traexPathIn(id, pass); p != "" {
 			if st, err := pass.stat(p); err == nil {
 				m := n.meta(p, st)
 				s.LastText, s.Rev = snippet(m.lastText), st.Size()
-				if !m.activity.IsZero() && (s.UpdatedAt.IsZero() || m.activity.After(s.UpdatedAt)) {
-					s.UpdatedAt = m.activity.UTC()
-				}
+				s.UpdatedAt = traex.LatestActivity(s.UpdatedAt, m.activity)
 				m.turnErr.set(&s)
 			}
 		}
@@ -91,7 +78,7 @@ func (n *Node) traexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		out = append(out, s)
 	}
 	// The final list's stable time sort must not inherit random map order for ties.
-	sort.Slice(out, func(i, j int) bool { return out[i].SessionID < out[j].SessionID })
+	traex.SortSessionsByID(out)
 	return out
 }
 
@@ -107,7 +94,7 @@ func (n *Node) traexHistory(q historywire.Query, ownedOnly bool) []sessionhistor
 	keep := n.keptSessions()
 	var out []sessionhistory.Item[historywire.Row]
 	for id, t := range threads {
-		if !traexConversation(t) {
+		if !traex.Conversation(traex.Thread{ID: t.ID, Source: t.Source}) {
 			continue // subagent histories never become independent terminal conversations
 		}
 		updated := t.updated()
@@ -118,9 +105,7 @@ func (n *Node) traexHistory(q historywire.Query, ownedOnly bool) []sessionhistor
 				m := n.meta(p, st)
 				lastText = snippet(m.lastText)
 				rev = st.Size()
-				if !m.activity.IsZero() && (updated.IsZero() || m.activity.After(updated)) {
-					updated = m.activity.UTC()
-				}
+				updated = traex.LatestActivity(updated, m.activity)
 			}
 		}
 		if updated.IsZero() || !q.In(updated) {
@@ -132,13 +117,7 @@ func (n *Node) traexHistory(q historywire.Query, ownedOnly bool) []sessionhistor
 		if !n.sessionScopeAllows(t.Cwd) || n.restBlocked(id, t.Cwd, keep) {
 			continue
 		}
-		s := proto.Session{
-			SessionID: id, Agent: traexAgent, Title: t.Title, Cwd: t.Cwd, Model: t.Model, Effort: t.Effort,
-			Status: proto.StatusOffline, UpdatedAt: updated, Rev: rev, LastText: lastText,
-			CodexRoute: codexRouteTerminal, Archived: archived[id],
-			SourceKind: "traex_history", SourceThreadID: id,
-			Capabilities: &proto.SessionCapabilities{Read: true},
-		}
+		s := traex.HistorySession(id, t.Title, t.Cwd, t.Model, t.Effort, codexRouteTerminal, updated, rev, lastText, archived[id])
 		n.decorate(&s)
 		var r historywire.Row
 		r.Session = s

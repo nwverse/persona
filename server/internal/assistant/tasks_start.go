@@ -425,6 +425,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 	}
 	pendingPlacementBatchIdx := 0
 	var createdTodos []Todo
+	initialRolePipelines := map[int]*assistantwire.RolePipeline{}
 	for i := range p.Tasks {
 		t := &p.Tasks[i]
 		if opts.excluded[i] || t.Skipped {
@@ -560,9 +561,10 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 				s.releaseTakenTodo(held)
 				continue
 			}
-			if t.ReuseTodo == "" && saved != nil && len(saved.Stages) > 0 {
-				stage := saved.Stages[0]
-				if stage.PersonalAgent == nil {
+			if t.ReuseTodo == "" && saved != nil && len(saved.Stages) > 0 && saved.Stages[0].PersonalAgent == nil {
+				if stage := saved.Stages[0]; rolepipeline.PreserveWritablePlanTask(stage.ReadOnly, readonly) {
+					initialRolePipelines[i] = saved
+				} else {
 					s.prepareRolePlanStart(ctx, t, stage, rolepipeline.StageMessage(saved, 0, string(s.lang(ctx)), t.Title, t.Prompt))
 				}
 			}
@@ -705,6 +707,9 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			if opts.shareDelegation != nil && task.Queue == nil && task.Continues == "" && task.ReuseTodo == "" {
 				req := *opts.shareDelegation
 				task.shareDelegation = &req
+			}
+			if saved := initialRolePipelines[i]; saved != nil && len(saved.Stages) > 0 {
+				s.prepareRolePlanStart(ctx, &task, saved.Stages[0], rolepipeline.StageMessage(saved, 0, string(s.lang(ctx)), task.Title, task.Prompt))
 			}
 			s.startPlanTaskAsync(p.ID, p.Conversation, i, task, false, func() { s.releaseTakenTodo(held) })
 		}
@@ -1145,8 +1150,6 @@ func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation stri
 // Terminal-backed sessions (including pi/omp inside a terminal pane) and assistant conversations never match.
 func runtimeCanClose(c proto.Session) bool { return idleclose.RuntimeCanClose(c) }
 
-func runtimeCanInterruptOnly(c proto.Session) bool { return taskapp.RuntimeCanInterruptOnly(c) }
-
 func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess proto.Session, listed bool, listErr error) error {
 	return taskapp.StopContinuedAgent(ctx, a.MachineID, a.SessionID, sess, listed, listErr, deviceSessionStop, "session.close", runtimeCanClose, s.call)
 }
@@ -1211,8 +1214,6 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 	}
 	return stopped, nil
 }
-
-func isNoTerminalStopError(err error) bool { return taskapp.IsNoTerminalStopError(err) }
 
 // todoAgentReleaser is the store's letting go of one agent link (released_at only); a store without it keeps that in
 // memory only.
@@ -1533,7 +1534,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			return
 		}
 		if restoreStage && !startsWithPersonalAgent(t) {
-			t.roleInitial, t.rolePrompt = true, rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt)
+			s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt))
 		} else {
 			s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], s.roleStageMessage(ctx, todo, p, p.Current))
 		}
@@ -1683,7 +1684,13 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		planUpdate.Placement = nil
 	}
 	if t.Machine != placed || t.Why != placedWhy || t.Permission != placedPermission {
-		s.updatePlanTask(ctx, planID, i, planUpdate)
+		if t.roleInitial && t.Readonly {
+			patchSettlementTask(s, ctx, planID, i, t, "save role stage placement", func(pt *PlanTask) {
+				pt.Machine, pt.Why, pt.Placement = planUpdate.Machine, planUpdate.Why, planUpdate.Placement
+			})
+		} else {
+			s.updatePlanTask(ctx, planID, i, planUpdate)
+		}
 	} else if planUpdate.Placement != nil {
 		// Recording the decision must not pin launch defaults or overwrite a workspace saved at admission.
 		patchSettlementTask(s, ctx, planID, i, t, "save placement on plan", func(pt *PlanTask) {
@@ -1707,6 +1714,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		if t.Readonly {
 			st.ReadonlyOrigin, st.ReadonlyAt = true, t.startSince.UTC()
 		}
+		st.NoReportChannelSessions = taskapp.RecordNoReportChannel(st.NoReportChannelSessions, s.canonical(mid), sid, t.verifiedReportChannel)
 	}
 	if launched {
 		// The start's own context can be spent already: an unanswered start whose session was just reconciled

@@ -1,6 +1,39 @@
 package nodekit
 
-import "testing"
+import (
+	"encoding/json"
+	"errors"
+	"testing"
+)
+
+// A runtime puts the answer in front of a program's arguments as it is, so it is a list in every answer: an empty one for a
+// session that is not a visitor's, and for a visitor's where nothing goes in front. Where something does and there is no
+// program to name, a visitor's is refused.
+func TestARuntimeIsAlwaysAnsweredAList(t *testing.T) {
+	front := `[]`
+	if keepsVisitors {
+		front = `["/bin/personad","visitor-run","v","--"]`
+	}
+	for _, c := range []struct{ bin, params, want string }{
+		{"/bin/personad", `{"session_id":"v"}`, front},
+		{"/bin/personad", `{"session_id":"owners"}`, `[]`},
+		{"/bin/personad", `{}`, `[]`},
+	} {
+		res, err := VisitorRun(json.RawMessage(c.params), c.bin, nil, func(session string) bool { return session == "v" })
+		if got, _ := json.Marshal(res); err != nil || string(got) != `{"command":`+c.want+`}` {
+			t.Errorf("%s with %q is answered %s, %v; want the command %s", c.params, c.bin, got, err, c.want)
+		}
+	}
+	for session, refused := range map[string]bool{"v": keepsVisitors, "owners": false} {
+		res, err := VisitorRun(json.RawMessage(`{"session_id":"`+session+`"}`), "", nil, func(session string) bool { return session == "v" })
+		if (err != nil) != refused || (res == nil) != refused {
+			t.Errorf("%s without personad is answered %v, %v", session, res, err)
+		}
+	}
+	if res, err := VisitorRun(json.RawMessage(`{"session_id":"v"}`), "/bin/personad", errors.New("no records"), nil); res != nil || err == nil {
+		t.Errorf("without the records it is answered %v, %v", res, err)
+	}
+}
 
 func TestTyped(t *testing.T) {
 	quote := func(s string) string { return "<" + s + ">" }

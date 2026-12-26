@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 )
 
 // profileProbeLauncher writes a ~/.zshrc whose launcher work runs claude in profile, counting every time the shell
@@ -115,11 +117,7 @@ func TestAssistantLauncherProfileProbeAgesOut(t *testing.T) {
 		writeFile(t, sourced, `function work { CLAUDE_CONFIG_DIR=`+shellQuote(profile)+` command claude "$@"; }`+"\n")
 	}
 	age := func(by time.Duration) {
-		profileProbes.Lock()
-		defer profileProbes.Unlock()
-		c := profileProbes.got[n.home+"\x00work"]
-		c.at = c.at.Add(-by)
-		profileProbes.got[n.home+"\x00work"] = c
+		nodeassistant.DefaultProfileProbeCache().AgeEntry(nodeassistant.ProfileProbeKey(n.home, "work", nil), by)
 	}
 	ctx := context.Background()
 	if got, err := n.assistantLauncherProfile(ctx, "work"); err == nil || got != "" {
@@ -133,7 +131,7 @@ func TestAssistantLauncherProfileProbeAgesOut(t *testing.T) {
 	if got, err := n.assistantLauncherProfile(ctx, "work"); err != nil || got != first {
 		t.Fatalf("a probe younger than profileProbeFresh was taken again for an unwatched file: %q", got)
 	}
-	age(profileProbeFresh)
+	age(nodeassistant.ProfileProbeFresh)
 	if got, err := n.assistantLauncherProfile(ctx, "work"); err != nil || got != second {
 		t.Fatalf("a probe older than profileProbeFresh was reused: %q, want %q", got, second)
 	}
@@ -160,14 +158,7 @@ func sendFirst(t *testing.T, f *cliFixture, params map[string]any) string {
 // ageProbes moves every kept probe of home back by d, as if d had passed since each was taken and last used, and the
 // agent-kind and model-check results kept from them (launcherProbeCached, launcherModelCheck) with them.
 func ageProbes(home string, d time.Duration) {
-	profileProbes.Lock()
-	for k, c := range profileProbes.got {
-		if c.home == home {
-			c.at, c.used = c.at.Add(-d), c.used.Add(-d)
-			profileProbes.got[k] = c
-		}
-	}
-	profileProbes.Unlock()
+	nodeassistant.DefaultProfileProbeCache().AgeHome(home, d)
 	probeCache.Lock()
 	for k, at := range probeCache.at {
 		probeCache.at[k] = at.Add(-d)
@@ -191,7 +182,7 @@ func TestAssistantStartRunsTheLauncherOnlyToStartIt(t *testing.T) {
 	f := cliTest(t)
 	n := f.n
 	n.home = os.Getenv("HOME")
-	for _, k := range claudeModelVars { // a model the developer's own shell exports is not the launcher's
+	for _, k := range nodeassistant.ClaudeModelVars() { // a model the developer's own shell exports is not the launcher's
 		t.Setenv(k, "")
 	}
 	profile := t.TempDir()
@@ -241,11 +232,9 @@ func TestKeptProbeIsRenewedBeforeItAgesOut(t *testing.T) {
 	if got := n.renewKeptProbes(ctx); got != 0 {
 		t.Fatalf("a probe taken just now was renewed (%d)", got)
 	}
-	ageProbes(n.home, profileProbeFresh-profileProbeRenew/2) // a quiet spell
-	key := keptProbeKey(n.home, "work", nil)
-	profileProbes.Lock()
-	used := profileProbes.got[key].used
-	profileProbes.Unlock()
+	ageProbes(n.home, nodeassistant.ProfileProbeFresh-nodeassistant.ProfileProbeRenew/2) // a quiet spell
+	key := nodeassistant.ProfileProbeKey(n.home, "work", nil)
+	_, used, _ := nodeassistant.DefaultProfileProbeCache().EntryTimes(key)
 	before := launcherRuns(t, runs)
 	if got := n.renewKeptProbes(ctx); got != 2 {
 		t.Fatalf("renewed %d probes about to age out; want the launcher's two (plain, and passing the model)", got)
@@ -253,13 +242,11 @@ func TestKeptProbeIsRenewedBeforeItAgesOut(t *testing.T) {
 	if got := launcherRuns(t, runs) - before; got != 2 {
 		t.Fatalf("the renewal ran the launcher %d times; want 2", got)
 	}
-	profileProbes.Lock()
-	c := profileProbes.got[key]
-	profileProbes.Unlock()
-	if time.Since(c.at) > time.Minute || !c.used.Equal(used) {
-		t.Fatalf("after the renewal the probe is from %v and last used %v; want taken now and still last used %v (a renewal is no use: it would keep itself going forever)", c.at, c.used, used)
+	at, gotUsed, _ := nodeassistant.DefaultProfileProbeCache().EntryTimes(key)
+	if time.Since(at) > time.Minute || !gotUsed.Equal(used) {
+		t.Fatalf("after the renewal the probe is from %v and last used %v; want taken now and still last used %v (a renewal is no use: it would keep itself going forever)", at, gotUsed, used)
 	}
-	ageProbes(n.home, profileProbeRenew) // past when the first probes would have aged out
+	ageProbes(n.home, nodeassistant.ProfileProbeRenew) // past when the first probes would have aged out
 	before = launcherRuns(t, runs)
 	if _, err := nodeCall(t, n, "session.send", map[string]any{"session_id": id, "text": "after the quiet spell"}); err != nil {
 		t.Fatal(err)
@@ -276,14 +263,12 @@ func TestKeptProbeIsRenewedBeforeItAgesOut(t *testing.T) {
 		t.Fatalf("a launcher moved to another profile after a renewal was not refused on the next message: %v", err)
 	}
 
-	profileProbes.Lock() // about to age out again, but nobody used it in profileProbeKeep
-	for k, c := range profileProbes.got {
-		if c.home == n.home {
-			c.at, c.used = time.Now().Add(-(profileProbeFresh - profileProbeRenew/2)), time.Now().Add(-profileProbeKeep)
-			profileProbes.got[k] = c
-		}
-	}
-	profileProbes.Unlock()
+	// about to age out again, but nobody used it in ProfileProbeKeep
+	nodeassistant.DefaultProfileProbeCache().SetHomeTimes(
+		n.home,
+		time.Now().Add(-(nodeassistant.ProfileProbeFresh - nodeassistant.ProfileProbeRenew/2)),
+		time.Now().Add(-nodeassistant.ProfileProbeKeep),
+	)
 	if got := n.renewKeptProbes(ctx); got != 0 {
 		t.Fatalf("renewed %d probes nobody used in profileProbeKeep", got)
 	}

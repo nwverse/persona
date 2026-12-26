@@ -69,6 +69,9 @@ type LaunchDraftInput struct {
 	PlanThen             string `json:"plan_then,omitempty"`
 	ReadonlyWork         bool   `json:"readonly_work,omitempty"`
 	Todo                 string `json:"todo_id,omitempty"`
+	// ReadonlyElsewhere lets read-only work whose role has no Agent that enforces it on this computer run on another one
+	// there that does (ReadonlyFallbackOutsideRole). It never makes the work writable. Never read from a request.
+	ReadonlyElsewhere bool `json:"-"`
 }
 
 // LaunchDefaultsInput carries one defaults layer (SpaceDefault, ModelConfig, or parent Custody) into launchadapt.Facts.
@@ -168,39 +171,44 @@ type ReadonlyFallbackWire struct {
 	Reason    string `json:"reason"`
 }
 
+// ReadonlyFallbackOutsideRole is the Reason of a read-only launch on an Agent that is not one of its role's: none of
+// those enforces read-only on the computer. Preferred and Actual are then names for people.
+const ReadonlyFallbackOutsideRole = "role_cannot_enforce_readonly"
+
 // ResolvedLaunchWire is the single persisted and preflight-reused snapshot of launch.ResolvedLaunch.
 type ResolvedLaunchWire struct {
-	DelegatedReadScopes *DelegatedReadScopes  `json:"delegated_read_scopes,omitempty"`
-	Machine             wireids.MachineID     `json:"machine_id"`
-	Runtime             string                `json:"runtime"`
-	Agent               string                `json:"agent,omitempty"`
-	Channel             string                `json:"channel"`
-	Model               string                `json:"model,omitempty"`
-	Effort              string                `json:"effort,omitempty"`
-	WireModel           string                `json:"wire_model,omitempty"`
-	WireEffort          string                `json:"wire_effort,omitempty"`
-	Folded              bool                  `json:"folded,omitempty"`
-	Tier                proto.EdgeTier        `json:"tier,omitempty"`
-	Speed               string                `json:"speed,omitempty"`
-	Host                string                `json:"host,omitempty"`
-	Workdir             string                `json:"workdir,omitempty"`
-	Branch              string                `json:"branch,omitempty"`
-	Capability          string                `json:"capability"`
-	Outbound            string                `json:"outbound"`
-	PlanThen            string                `json:"plan_then,omitempty"`
-	LegacyLauncher      string                `json:"legacy_launcher,omitempty"`
-	LegacyMode          string                `json:"legacy_mode"`
-	ConfiguredMode      string                `json:"configured_mode,omitempty"`
-	ParentMachine       wireids.MachineID     `json:"parent_machine,omitempty"`
-	ParentSession       wireids.SessionID     `json:"parent_session,omitempty"`
-	Todo                string                `json:"todo_id,omitempty"`
-	Preset              string                `json:"preset,omitempty"`
-	RequestedPreset     string                `json:"requested_preset,omitempty"`
-	PresetDisplayName   string                `json:"preset_display_name,omitempty"`
-	ActualModel         string                `json:"actual_model,omitempty"`
-	ReadonlyFallback    *ReadonlyFallbackWire `json:"readonly_fallback,omitempty"`
-	Sources             LaunchSourcesWire     `json:"sources"`
-	Notices             []LaunchNoticeWire    `json:"notices,omitempty"`
+	DelegatedReadScopes *DelegatedReadScopes       `json:"delegated_read_scopes,omitempty"`
+	BoundaryConstraints *proto.BoundaryConstraints `json:"boundary_constraints,omitempty"`
+	Machine             wireids.MachineID          `json:"machine_id"`
+	Runtime             string                     `json:"runtime"`
+	Agent               string                     `json:"agent,omitempty"`
+	Channel             string                     `json:"channel"`
+	Model               string                     `json:"model,omitempty"`
+	Effort              string                     `json:"effort,omitempty"`
+	WireModel           string                     `json:"wire_model,omitempty"`
+	WireEffort          string                     `json:"wire_effort,omitempty"`
+	Folded              bool                       `json:"folded,omitempty"`
+	Tier                proto.EdgeTier             `json:"tier,omitempty"`
+	Speed               string                     `json:"speed,omitempty"`
+	Host                string                     `json:"host,omitempty"`
+	Workdir             string                     `json:"workdir,omitempty"`
+	Branch              string                     `json:"branch,omitempty"`
+	Capability          string                     `json:"capability"`
+	Outbound            string                     `json:"outbound"`
+	PlanThen            string                     `json:"plan_then,omitempty"`
+	LegacyLauncher      string                     `json:"legacy_launcher,omitempty"`
+	LegacyMode          string                     `json:"legacy_mode"`
+	ConfiguredMode      string                     `json:"configured_mode,omitempty"`
+	ParentMachine       wireids.MachineID          `json:"parent_machine,omitempty"`
+	ParentSession       wireids.SessionID          `json:"parent_session,omitempty"`
+	Todo                string                     `json:"todo_id,omitempty"`
+	Preset              string                     `json:"preset,omitempty"`
+	RequestedPreset     string                     `json:"requested_preset,omitempty"`
+	PresetDisplayName   string                     `json:"preset_display_name,omitempty"`
+	ActualModel         string                     `json:"actual_model,omitempty"`
+	ReadonlyFallback    *ReadonlyFallbackWire      `json:"readonly_fallback,omitempty"`
+	Sources             LaunchSourcesWire          `json:"sources"`
+	Notices             []LaunchNoticeWire         `json:"notices,omitempty"`
 	// ReadonlyMode records the assistant policy at launch resolution. Empty and unknown values retain sandbox enforcement.
 	ReadonlyMode string `json:"readonly_mode,omitempty"`
 }
@@ -239,6 +247,21 @@ func (r ResolvedLaunchWire) EffectiveModel() string {
 		return ""
 	}
 	return r.Model
+}
+
+// EffectiveEffort returns the resolved canonical reasoning effort when explicitly chosen or configured,
+// and empty when the launcher/channel runs its own default or an auto/default placeholder.
+func (r ResolvedLaunchWire) EffectiveEffort() string {
+	if r.Sources.Effort == "launcher_default" {
+		return ""
+	}
+	effort := cmp.Or(strings.TrimSpace(r.Effort), strings.TrimSpace(r.WireEffort))
+	switch strings.ToLower(effort) {
+	case "", "auto", "default":
+		return ""
+	default:
+		return effort
+	}
 }
 
 // PreserveFinePermission restores fine-grained legacy permission_mode (e.g. acceptEdits, auto, default, dontAsk)

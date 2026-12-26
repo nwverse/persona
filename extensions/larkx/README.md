@@ -4,7 +4,7 @@ Use Feishu as yourself through [LarkAgentX](https://github.com/cv-cat/LarkAgentX
 
 ## Feed sync, knowledge-base history import, inbox settlement and search (0.5.0)
 
-- **Immediate feed sync on sign-in.** When the long connection comes up, `larkx` reads the account's Feishu feed (`feed.PullFeedCardsRequest`, including folded box chats) to populate `larkx_chats` with real chat kinds (`dm`, `group`, `bot`, `official`, `system`), mute/collapsed/done flags, read positions and unread counts, and backfills recent messages for unread direct chats and non-muted groups so existing unread DMs and `@`-mentions appear in the Persona Inbox right after QR sign-in (without firing `/agent`, guest DM or command hooks).
+- **Immediate feed sync on sign-in.** When the long connection comes up, `larkx` reads the account's Feishu feed (`feed.PullFeedCardsRequest`, including folded box chats) to populate `larkx_chats` with real chat kinds (`dm`, `group`, `bot`, `official`, `system`), mute/collapsed/done flags, read positions and unread counts, and backfills recent messages for unread direct chats and non-muted groups, and what it missed of every chat it has messages of (the newest 50 per chat, up to 100 chats per connection), so existing unread DMs and `@`-mentions appear in the Persona Inbox right after QR sign-in (without firing `/agent`, guest DM or command hooks).
 - **Full chat history import (`history` & `history_anchors`).** Declares `history` (`connector.history.chats` and `connector.archive.history`) and `history_anchors` (`connector.history.anchors`), and reports full chat flags (`kind`, `bot`, `topic`, `muted`, `collapsed`, `done`) and message signals (`mine`, `mentioned`, `mentioned_all`, `sender_type`) on both live archive batches and history pages so Persona's knowledge-base selection and history import (`kb_history_plan` / `kb_history_resume`) can pull past Feishu conversations into `~/.persona/data`.
 - **Automatic inbox settlement (`settle`) & live snapshot (`snapshot`).** `connector.inbox.settle` checks Feishu's real read position and card state (`chats.PullChatsByIdsRequest` + `feed.PullFeedCardsByIdsRequest`) so threads read or marked done in Feishu settle automatically in Persona Inbox. `connector.snapshot.get` serves current unread DMs, `@`-mentions and non-muted groups from local SQLite for the assistant's live snapshot.
 - **Message search, context window, threads, read state, docs, edit & recall (0.5.0–0.6.0).**
@@ -18,8 +18,8 @@ Use Feishu as yourself through [LarkAgentX](https://github.com/cv-cat/LarkAgentX
 - **In-app Feishu document reader & `larkx_read_doc` (0.7.0).**
   - Declares `contributes.api` (`prefix: "lark"`, `features: ["lark_docs"]`) and `contributes.messaging` (`documents` capability + `links` for `/docx/`, `/docs/`, `/doc/`, `/wiki/`), serving `GET /api/v1/lark/raw/documents/read` (`format=json` ProseMirror tree and `format=markdown`), `GET /api/v1/lark/raw/documents/media/<token>`, `GET /api/v1/messaging/larkx/documents`, and `GET /api/v1/messaging/larkx/media/doc/<token>` over the existing Feishu web session cookies so Persona apps open Feishu documents natively with inline images and copy/export permission flags.
   - Adds the read-only `larkx_read_doc` assistant tool to read Feishu `docx`, `wiki` (pointing to docx or legacy doc), and legacy `docs` bodies as clean Markdown with outline and permission flags.
-- **Scoped trusted sender rules (`agent_trusted_rules`, 0.8.0; `require_mention`, 0.9.0).**
-  - Adds structured `agent_trusted_rules` (up to 64 rules, default empty) so authorized non-owner senders can trigger the full `/agent` assistant by exact `chat`, all `dm`, all `group`, or `all` chats with per-rule `prefixes` (default `/agent`), opt-in `allow_mention` (default `false`), and opt-in `require_mention` (default `false`, requiring both a structured `@me` mention and an allowed prefix such as `@owner /agent task`), while keeping `guest_dm_*` fallback intact for non-matching DMs. See [Trusted sender rules](#trusted-sender-rules-080).
+- **Scoped trusted sender rules (`agent_trusted_rules`, 0.8.0; `require_mention`, 0.9.0; `allow_bot`, 0.12.0; wildcard `sender_id: "*"`, 0.13.0).**
+  - Adds structured `agent_trusted_rules` (up to 64 rules, default empty) so authorized non-owner senders—either exact sender IDs or the single-character wildcard `"*"` for any non-owner human sender—can trigger the full `/agent` assistant by exact `chat`, all `dm`, all `group`, or `all` chats with per-rule `prefixes` (default `/agent`), opt-in `allow_mention` (default `false`; forbidden for `"*"`), opt-in `require_mention` (default `false`, required for `"*"`, requiring both a structured `@me` mention and an allowed prefix such as `@owner /agent task`), and opt-in `allow_bot` (default `false`; exact sender IDs only, forbidden for `"*"`, allowing a specific bot/agent sender on that rule while keeping anti-loop guards enforced), while keeping `guest_dm_*` fallback intact for non-matching DMs. See [Trusted sender rules](#trusted-sender-rules-080).
 
 ## Persona Messages
 
@@ -164,18 +164,25 @@ Each rule is a flat object in the Persona configuration form (all subfields are 
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `sender_id` | Yes | Exact, case-sensitive stable sender ID from `larkx` messages, `larkx_members`, or `larkx_search` (same ID scheme as `guest_dm_allowed_senders`; no display names, whitespace, or wildcards). |
+| `sender_id` | Yes | Exact, case-sensitive stable sender ID from `larkx` messages, `larkx_members`, or `larkx_search` (same ID scheme as `guest_dm_allowed_senders`; no display names), or the single character `"*"` (since 0.13.0) to match any non-owner human sender. Whitespace and other wildcard patterns (such as `ou_*` or `*123`) remain rejected. A `"*"` rule must set `require_mention: true` and cannot enable `allow_mention: true` or `allow_bot: true`. |
 | `scope` | Yes | `chat` (single conversation matching `chat_id`), `dm` (all 1:1 direct chats with this sender), `group` (all group and topic chats with this sender), or `all` (all direct and group chats). |
 | `chat_id` | Only when `scope` is `chat` | Exact chat ID from `larkx_chats` (same ID scheme as `guest_dm_allowed_chats`). Must stay empty for `dm`, `group`, or `all`. |
 | `prefixes` | No | Optional delimited string of one or more allowed trigger prefixes separated by `,`, `;`, spaces, or newlines (empty defaults to `/agent`). Each prefix must be 2–100 characters without whitespace, control characters, colons, leading `@`, reserved commands (`/stop`, `/停止`, `/停`, `/help`, `/new`, `/main`, `/status`), or AI reply-suffix conflicts. Prefixes ending in a letter or digit require whitespace, a colon, or end-of-message after them; symbol-ending prefixes such as `>>` may precede the text directly. |
-| `allow_mention` | No | Boolean, defaults to `false` so routine `@me` mentions in group or global scopes do not accidentally trigger the full assistant. Set to `true` to also allow real structured `@me` mentions alone (`@all` and plain text never count; still gated by `agent_mention`). Mutually exclusive with `require_mention`. Even with `allow_mention: false`, a message combining a structured `@me` with an allowed prefix (such as `@owner /agent task`) still triggers by prefix. |
-| `require_mention` | No | Boolean, defaults to `false` (since 0.9.0). Set to `true` to require that prefix triggers on this rule also carry a real structured `@me` mention (`@all` and plain text never count), such as `@owner /agent task`. Plain `/agent task` without `@me` and plain `@owner question` without an allowed prefix both fail to trigger the full assistant (plain `@owner question` in DMs continues to fall back to `guest_dm_*` when enabled). Mutually exclusive with `allow_mention`; remains active even if `agent_mention` is off. |
+| `allow_mention` | No | Boolean, defaults to `false` so routine `@me` mentions in group or global scopes do not accidentally trigger the full assistant. Set to `true` to also allow real structured `@me` mentions alone (`@all` and plain text never count; still gated by `agent_mention`). Mutually exclusive with `require_mention`, and forbidden when `sender_id` is `"*"`. Even with `allow_mention: false`, a message combining a structured `@me` with an allowed prefix (such as `@owner /agent task`) still triggers by prefix. |
+| `require_mention` | No | Boolean, defaults to `false` (since 0.9.0; required to be `true` when `sender_id` is `"*"`). Set to `true` to require that prefix triggers on this rule also carry a real structured `@me` mention (`@all` and plain text never count), such as `@owner /agent task`. Plain `/agent task` without `@me` and plain `@owner question` without an allowed prefix both fail to trigger the full assistant (plain `@owner question` in DMs continues to fall back to `guest_dm_*` when enabled). Mutually exclusive with `allow_mention`; remains active even if `agent_mention` is off. |
+| `allow_bot` | No | Boolean, defaults to `false` (since 0.12.0; forbidden when `sender_id` is `"*"`). By default, bot/agent senders (`sender_type` of `"bot"` or `"agent"`, or group members cached with `kind: "bot"`) and 1:1 bot chats are rejected to prevent automated loops. Set to `true` on an exact-sender rule to allow that specific bot sender to trigger the full assistant subject to `scope`, `chat_id`, `prefixes`, `allow_mention`, `require_mention`, and all anti-loop guards. When the same `sender_id` has both `allow_bot: false` and `allow_bot: true` rules, bot senders match only the exact `allow_bot: true` rules. |
 
 Example (synthetic placeholders only):
 
 ```json
 {
   "agent_trusted_rules": [
+    {
+      "sender_id": "*",
+      "scope": "all",
+      "prefixes": "/agent",
+      "require_mention": true
+    },
     {
       "sender_id": "u_trusted_1",
       "scope": "chat",
@@ -187,20 +194,53 @@ Example (synthetic placeholders only):
       "sender_id": "u_trusted_1",
       "scope": "dm",
       "allow_mention": true
+    },
+    {
+      "sender_id": "b_trusted_bot",
+      "scope": "group",
+      "prefixes": "/agent",
+      "require_mention": true,
+      "allow_bot": true
     }
   ]
 }
 ```
 
-- **Union evaluation:** When multiple rules match the same `(sender_id, chat_id)`, their union applies (any matching rule's prefix or `allow_mention: true` triggers; longest prefix wins, then configured route match, then most specific scope).
-- **Precedence with `guest_dm_*`:** A message matching `agent_trusted_rules` runs as a full `/agent` turn and is not reported as a guest DM. A message that does not match (including a plain `@me` when `allow_mention` is `false` or an unallowed prefix) falls back cleanly to `guest_dm_*` when enabled, or is ignored.
-- **Safety boundaries:** System messages, bots (`sender_type != "user"` or bot/official/system chats), recalled/deleted messages, messages older than 10 minutes, history backfill, reply-suffix messages (matching either `agent_reply_suffix` or `guest_dm_reply_suffix`), and owner `command_hooks` are never triggered. For `dm` and `group` scopes, unknown or conflicting conversation types fail closed. Every trusted request injects an actual-requester notice into the assistant's context naming the sender, `sender_id`, matched trust scope (`chat`/`dm`/`group`/`all`), original text, and structured mentions.
+- **Union evaluation & precedence:** When multiple exact and/or wildcard (`"*"`) rules match the same `(sender_id, chat_id)`, their union applies (any matching rule's prefix or exact-rule `allow_mention: true` triggers; longest prefix wins, then exact `sender_id` over `"*"`, then configured route match, then most specific scope). For bot/agent senders or 1:1 bot chats, only exact-sender rules with `allow_bot: true` participate; `"*"` rules never admit bots.
+- **Precedence with `guest_dm_*`:** With the default guest settings, a message matching `agent_trusted_rules` runs as a full `/agent` turn and is not reported as a guest DM. A message that does not match (including a plain `@me` when `allow_mention` is `false` or an unallowed prefix) falls back cleanly to `guest_dm_*` when enabled, or is ignored.
+- **Safety boundaries:** System messages, non-opt-in bots (`sender_type` other than `"user"` unless `"bot"`/`"agent"` with `allow_bot: true`, or official/system chats; 1:1 bot chats require `allow_bot: true`), recalled/deleted messages, messages older than 10 minutes, history backfill, reply-suffix messages (matching either `agent_reply_suffix` or `guest_dm_reply_suffix`), and owner `command_hooks` are never triggered. For `dm` and `group` scopes, unknown or conflicting conversation types fail closed. Every trusted request injects an actual-requester notice into the assistant's context naming the sender, `sender_id`, matched trust scope (`chat`/`dm`/`group`/`all`), original text, and structured mentions.
+
+## Optional visitor triggers and topic rules
+
+Owners can enable these advanced settings after updating the hub and extension. Keep guest access on, list the visitor IDs and select a guest mode. Start with `shadow` to inspect drafts locally.
+
+- `guest_dm_plain` also accepts ordinary direct messages from listed visitors. The existing direct-chat list still applies.
+- `guest_group_scope` defaults to `allowlist` with an empty `guest_groups` list. Select `all_except` to accept every group except `guest_excluded_groups`. This includes future groups. Only a real mention of the signed-in account qualifies. Everyone in the group can see the answer. It quotes a standalone request or stays in its topic. Each visitor has separate group history per chat and topic root.
+- New plain and group triggers always use isolated guests, even with full DM sessions or workspace grants enabled. Group turns omit selected DM memory and main-chat summaries. Existing review, read-only tool, quota and disclosure settings apply. Enabling group routing reserves group messages from listed visitors for the guest filter, including excluded groups. Enabling plain DMs or topic filtering similarly takes precedence over trusted commands in DMs.
+- Set `guest_topic_allow` and `guest_topic_deny` in ordinary language. In `guest_topic_overrides`, enter one `sender_id` with optional `allow` and `deny` text. Each blank field inherits its global value. Prohibitions win. The hub uses the inbox triage model for new triggers and for existing guest triggers with topic rules. With no rules, new triggers require a clear, safe request. A miss, malformed result or six-second timeout consumes one quota slot and leaves only a local audit entry. No reaction, notice or draft is sent. The classifier can make mistakes. Use narrow rules and owner confirmation for sensitive topics.
+
+### Rules by visitor and group
+
+Update the hub first. Both advanced lists start empty. Clearing both restores the original global and per-visitor topic settings. The extension uses a new descriptor version for guarded requests with scoped rules so older managers reject them. The manager reads its own settings for each incoming request.
+
+To let only one listed visitor ask ordinary questions in DMs and mention you in any group, leave global plain messages disabled and the global group allowlist empty. Enable guests, list all eligible visitors and choose `all_confirm` as the default. In `guest_sender_rules`, add one row with that visitor's `sender_id`, `dm_plain` set to `true`, `group_scope` set to `all_except` and `mode` set to `auto`. Other visitors still need an explicit DM trigger. Auto replies must pass the usual review.
+
+| Decision | Resolution |
+| --- | --- |
+| Eligibility | Guest access, a non-off global mode and exact sender membership are required. Direct chat restrictions still apply. |
+| Direct messages | Choose `inherit`, `true` or `false` for prefix-free messages. Quoted replies still require a verified chain and an explicit trigger. |
+| Group mentions | Inherit the global scope or select `off`, `allowlist` with the visitor's own `groups`, or `all_except`. Both global and personal exclusions veto access under scoped rules. A nonempty `allowed_senders` in a matching `guest_group_rules` row further restricts access. A group cannot grant access. |
+| Topics | The first nonblank permission wins in order of group, visitor, legacy visitor override, global. Matching new rules accumulate prohibitions from all four levels. The existing classifier checks prohibitions first. |
+| Reply | A visitor can override a non-off default. A group can only tighten the result. Strictest first is `off`, `shadow` (draft only), `all_confirm` (review each reply), `auto`. Personal confirmation disables workspace auto-send. |
+| Isolation | Scoped group routing reserves group messages from listed visitors. A personal rule also reserves that visitor's direct messages. Rejected requests cannot fall back to a trusted command. |
+
+Use one row per exact sender or group ID, up to 32 rows per list. Enter up to 32 comma-separated IDs in list cells. Omit a field or select `inherit` where available to keep the default. Duplicate identities or malformed rules stop guest admission until corrected.
 
 ## Allowlisted private-DM guests
 
-Guest requests are off by default. **允许指定访客私聊唤起助手** (`guest_dm_enabled`) plus **访客发送者 ID 白名单** (`guest_dm_allowed_senders`) lets the listed non-owner senders use the configured trigger prefix or a real @mention of the signed-in account in a one-to-one chat. **访客私聊 ID 白名单** (`guest_dm_allowed_chats`) optionally limits the chats as well. Leaving the chat list empty adds no chat restriction. Use the stable sender and chat IDs shown by larkx rather than display names. Only fresh live requests in the direct chat or one of its topics qualify. Group messages, history catch-up, ordinary quotes and AI replies do not trigger a guest turn.
+Guest requests are off by default. **允许指定访客私聊唤起助手** (`guest_dm_enabled`) plus **访客发送者 ID 白名单** (`guest_dm_allowed_senders`) lets the listed non-owner senders use the configured trigger prefix or a real @mention of the signed-in account in a one-to-one chat. **访客私聊 ID 白名单** (`guest_dm_allowed_chats`) optionally limits the chats as well. Leaving the chat list empty adds no chat restriction. Use the stable sender and chat IDs shown by larkx rather than display names. Only fresh live requests in the direct chat or one of its topics qualify. By default, group messages, history catch-up, ordinary quotes without an explicit signal and AI replies do not trigger a guest turn. A main-stream quote (positive position with root and parent) qualifies only when it carries a real @mention or the trigger prefix and both quoted messages are kept in the same DM and form one chain. Even with plain messages enabled, a fake `@name`, cross-chat or unverifiable quote stays inert.
 
-The extension sends no owner chat history, member roster, quoted content or incoming pictures with a guest request. The connector filters requests locally. The hub checks authorization and decides how to isolate, review and answer each one. A guest answer goes back to the exact request in the original DM as text only, without mentions or pictures. It quotes the request in the main stream or replies in the existing topic. The local request and send-once records survive restarts.
+The extension sends no owner chat history, member roster, quoted content or incoming pictures with a guest request. The connector filters requests locally. The hub checks authorization and decides how to isolate, review and answer each one. A guest answer goes back to the exact request in the original DM as text only, without mentions or pictures. It quotes the request in the main stream or replies in the existing topic. If the owner has already replied manually in the same quote chain after the request, the answer is suppressed; the check runs before handover and again immediately before delivery (including approved drafts). Persona's own sends and replies on a different Feishu root do not suppress it. The local request and send-once records survive restarts.
 
 **Guest DM reply suffix** (`guest_dm_reply_suffix`) lets you use a different AI disclosure for visitors when your guest and personal assistants use different models. Enter 4–100 characters in the channel settings. The connector trims surrounding whitespace and keeps up to 100 characters. If the result is empty or shorter than 4 characters, the reply inherits `agent_reply_suffix`. If both settings are blank or too short, the built-in disclosure still appears. Your own `/agent` replies and pushes keep their usual closing line, and custom routes keep their overrides. Messages ending in either disclosure cannot trigger the assistant, a guest turn or a command hook.
 

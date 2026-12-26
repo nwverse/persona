@@ -147,7 +147,7 @@ func (h *Hub) forwardArtifactBusRPC(ctx context.Context, c *busConn, method stri
 		ManagerID: c.managerID(),
 		Params:    raw,
 	}
-	if err := h.meshCall(ctx, h.centerID(), meshMethodArtifactsBus, req, out); err != nil {
+	if err := h.peerComponent().MeshCall(ctx, h.centerID(), meshMethodArtifactsBus, req, out); err != nil {
 		var re *rpc.Error
 		if errors.As(err, &re) && isArtifactRPCErrorCode(re.Code) {
 			return re
@@ -284,7 +284,7 @@ func (h *Hub) relayMemberArtifactCardRaise(managerID string, ix proto.Interactio
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = h.meshCall(ctx, centerID, meshMethodArtifactsCardRaise, meshArtifactCardRaise{
+		_ = h.peerComponent().MeshCall(ctx, centerID, meshMethodArtifactsCardRaise, meshArtifactCardRaise{
 			ManagerID:   managerID,
 			Interaction: ix,
 		}, nil)
@@ -299,7 +299,7 @@ func (h *Hub) relayMemberArtifactCardResolve(managerID, interactionID string, cr
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = h.meshCall(ctx, centerID, meshMethodArtifactsCardResolve, meshArtifactCardResolve{
+		_ = h.peerComponent().MeshCall(ctx, centerID, meshMethodArtifactsCardResolve, meshArtifactCardResolve{
 			ManagerID: managerID,
 			ID:        interactionID,
 			CreatedAt: createdAt,

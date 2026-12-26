@@ -1,9 +1,9 @@
 // Pure projection for `core/message.selection-toolbar` (#28869 Phase 3-a2).
 // Aligns strictly with server/internal/assistant/uiplacements/uiplacementshttp/recommendation.go.
 // Falls back to bundled defaults when no snapshot is available or the region has not been adopted yet.
-import { orderPlacementGroup } from "../../lib/ui-placements-effective";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
-import { projectUIPlacements, webUIPlacementScope, type UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import type { UIPlacementFormFactor } from "../../lib/ui-placements-projection";
+import { releasedSpecFromDefaults, resolveRegionPlacements, type ReleasedRegionSpec } from "../../lib/ui-placements-resolve";
 import type { MessageActionID, MessageActionRegion } from "../shell/chat/message-action-model";
 import { uIPlacementRegionID, type UIPlacementVisibility } from "../../lib/ui-placements-wire";
 
@@ -27,6 +27,16 @@ export const selectionToolbarPlacementBinding = {
   entries: SELECTION_TOOLBAR_DEFAULTS,
 } as const;
 
+// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+export function releasedSelectionToolbarSpec(): ReleasedRegionSpec<SelectionToolbarEntryID> {
+  return releasedSpecFromDefaults(
+    SELECTION_TOOLBAR_REGION,
+    "truncate",
+    SELECTION_TOOLBAR_ENTRY_IDS,
+    SELECTION_TOOLBAR_DEFAULTS,
+  );
+}
+
 export interface ResolvedSelectionToolbarPlacements {
   /** True when `core/message.selection-toolbar` has live adopted Web placements. */
   live: boolean;
@@ -49,35 +59,14 @@ export function resolveSelectionToolbarPlacements(
   formFactor: UIPlacementFormFactor,
 ): ResolvedSelectionToolbarPlacements {
   if (!placements) return BUNDLED_FALLBACK;
-  const bucket = projectUIPlacements(
-    placements.layout,
-    placements.recommendation,
-    webUIPlacementScope(formFactor),
-  ).find((item) => item.region_id === SELECTION_TOOLBAR_REGION);
-  if (!bucket?.entries?.length) return BUNDLED_FALLBACK;
-
-  const liveById = new Map<SelectionToolbarEntryID, UIPlacementVisibility>();
-  for (const entry of bucket.entries) {
-    if (!entry.binding?.hosts.includes("web") || !entry.visibility) continue;
-    if (!Object.hasOwn(SELECTION_TOOLBAR_DEFAULTS, entry.id)) continue;
-    const id = entry.id as SelectionToolbarEntryID;
-    liveById.set(id, entry.visibility);
-  }
-  if (!liveById.size) return BUNDLED_FALLBACK;
-
-  const order = orderPlacementGroup(SELECTION_TOOLBAR_ENTRY_IDS, liveById);
-  const visibility = { ...SELECTION_TOOLBAR_DEFAULTS };
-  for (const [id, vis] of liveById) visibility[id] = vis;
-
-  const limit = bucket.limit !== undefined && bucket.limit >= 0 ? bucket.limit : undefined;
-  const allVisible = order.filter((id) => visibility[id] !== "hidden");
-  const visible = limit === undefined ? allVisible : allVisible.slice(0, limit);
+  const resolved = resolveRegionPlacements(placements, formFactor, releasedSelectionToolbarSpec());
+  if (!resolved.live) return BUNDLED_FALLBACK;
 
   return {
     live: true,
-    visibility,
-    order,
-    visible,
+    visibility: resolved.visibility,
+    order: resolved.order,
+    visible: resolved.pinned,
   };
 }
 

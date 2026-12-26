@@ -7,6 +7,7 @@ import { Icon, type IconName } from "../../ui/icons";
 import { FileGlyph } from "../session/files/file-glyph";
 import { StatusMark } from "../../ui/StatusMark";
 import { TRAY_VISUAL_DOT, type AssistantTray } from "../assistant/Tasks";
+import { ICON_CHIP, ICON_CHIP_600 } from "./ChatControlAtoms";
 import { GOAL_BAR_BASE } from "./GoalBar";
 import { PERMISSION_CHIP_BASE } from "./PermissionPicker";
 import { REPLY_MODEL_ROW_BASE } from "./ReplyModel";
@@ -229,13 +230,11 @@ export function permissionChipClass({ tone, bypass, quiet, className }: {
 } = {}): string {
   return cx(
     PERMISSION_CHIP_BASE,
-    quiet && "shrink-0 px-2",
+    quiet ? ICON_CHIP : ICON_CHIP_600,
     tone === "danger"
       ? cx("text-red", quiet && "bg-danger-wash")
       : bypass
-        ? quiet
-          ? "border-orange/40 bg-orange-tint text-orange"
-          : "border-line/60 bg-field text-ink-2 hover:text-ink @max-[600px]/composer:bg-orange-tint @max-[600px]/composer:text-orange"
+        ? "border-line/60 bg-field text-ink-2 hover:text-ink"
         : tone === "accent"
           ? "text-mode-acts"
           : "text-ink",

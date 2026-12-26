@@ -30,7 +30,7 @@ fun Interaction.requestSourceLabel(): CoreText? = listOfNotNull(
  */
 val Interaction.offersAlways: Boolean
     get() = when {
-        hasSenderOptions || hasVoiceLintHardBlocks -> false
+        isTerminalOnly || hasSenderOptions || hasVoiceLintHardBlocks -> false
         isSecretHandoff -> !alwaysLabel.isNullOrBlank() && secretHandoff?.variables?.isNotEmpty() == true
         else -> alwaysHonored ?: (!fromOtherAgent || !alwaysLabel.isNullOrBlank())
     }
@@ -68,7 +68,7 @@ val Interaction.needsFieldValues: Boolean
 
 /** Any permission card that must be reviewed in its full form instead of blindly 1-tap allowed. */
 val Interaction.blocksQuickAllow: Boolean
-    get() = needsFieldValues || hasSenderOptions || hasVoiceLintHardBlocks
+    get() = isTerminalOnly || needsFieldValues || hasSenderOptions || hasVoiceLintHardBlocks
 
 /**
  * A permission card that declares fields, other than a password card: in its conversation it is a form, one field per

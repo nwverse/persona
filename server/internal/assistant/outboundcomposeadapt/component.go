@@ -190,6 +190,7 @@ type FrozenPublishResult struct {
 	degradedExplicitIntent bool
 	candidateHash          string
 	preSendWarnings        []string
+	deterministicWarnings  []string
 	missingDecisionAsk     bool
 	dialectResidual        bool
 	rendererVersion        string
@@ -248,20 +249,30 @@ func (f FrozenPublishResult) EffectiveAnnotations(applied bool) (missingDecision
 
 // EffectivePreSendWarnings returns defensive-copied sender-only warnings for the
 // text that actually reached the card:
-//   - Returns nil when !f.adopted (blocks degraded, fallback, airlock-rejected,
-//     timeout, breaker-open, and shadow candidates from leaking warnings).
-//   - Returns nil when f.composed && !applied (blocks candidates rejected by
-//     post-compose guards such as ApplyComposedMessageSendText or
-//     ApplyComposedInboxMentions).
+//   - When !f.adopted or (f.composed && !applied): never leaks LLM-generated warnings
+//     from rejected, timed-out, breaker-open, shadow, or post-guard-discarded
+//     candidates; returns deterministic fallback warnings computed against the
+//     baseline that actually reached the card (such as missing required references
+//     in enforce mode), or nil when none apply.
 //   - Otherwise returns slices.Clone(f.preSendWarnings), covering both an
 //     adopted rewrite that applied and an adopted verbatim-baseline result
 //     carrying legitimate sender warnings (for example a missing URL or
 //     undefined term).
 func (f FrozenPublishResult) EffectivePreSendWarnings(applied bool) []string {
 	if !f.adopted || (f.composed && !applied) {
-		return nil
+		if len(f.deterministicWarnings) == 0 {
+			return nil
+		}
+		return slices.Clone(f.deterministicWarnings)
 	}
 	return slices.Clone(f.preSendWarnings)
+}
+
+// EffectiveCardSignals returns EffectiveAnnotations and EffectivePreSendWarnings together for the
+// text that actually reached the card.
+func (f FrozenPublishResult) EffectiveCardSignals(applied bool) (missingDecisionAsk, dialectResidual bool, preSendWarnings []string) {
+	missingDecisionAsk, dialectResidual = f.EffectiveAnnotations(applied)
+	return missingDecisionAsk, dialectResidual, f.EffectivePreSendWarnings(applied)
 }
 
 func (f FrozenPublishResult) RendererVersion() string      { return f.rendererVersion }
@@ -286,6 +297,13 @@ func WithClock(now func() time.Time) ComponentOption {
 		if now != nil {
 			c.now = now
 		}
+	}
+}
+
+// WithDocPolicy wires the explicit document brief mode and session/content privacy gate collaborator.
+func WithDocPolicy(port DocPolicyPort) ComponentOption {
+	return func(c *Component) {
+		c.docPolicy = port
 	}
 }
 
@@ -515,6 +533,7 @@ type inFlightPublishEntry struct {
 // candidates); Core retains the authoritative doc airlock and the I6 ledger.
 type Component struct {
 	host               Host
+	docPolicy          DocPolicyPort
 	docLedger          *DocWriteLedger
 	sink               *LogAndFileSink
 	now                func() time.Time
@@ -1028,7 +1047,11 @@ func (c *Component) runAsyncDetachedInternal(
 		}
 	}
 	publishBaseline := func() {
-		publishFn(baseCtx, freezeDirectBaseline(pendingID, env))
+		res := freezeDirectBaseline(pendingID, env)
+		if req.mode == outboundcompose.ModeEnforce {
+			res.deterministicWarnings = enforceBaselineDeterministicWarnings(env, req, res.baselineText)
+		}
+		publishFn(baseCtx, res)
 	}
 	safeAbort := func() {
 		if req.onAbort == nil {

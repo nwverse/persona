@@ -71,6 +71,7 @@ func (c *Component) composeDocBriefViaHook(
 	results := c.hook.enforcePrepareWithTimeout(ctx, wireReq, hookDocEnforceBudget)
 	providerCodes := make([]string, 0)
 	var candidate *outboundhookwire.PrepareResult
+	nonEmpty := 0
 	for i := range results {
 		// The doc result carries one body-free signal channel: both legal
 		// annotations (the document provider's stale-reference hint) and guard
@@ -81,25 +82,25 @@ func (c *Component) composeDocBriefViaHook(
 			providerCodes = append(providerCodes, ann.Code())
 		}
 		providerCodes = append(providerCodes, codes...)
-		if candidate == nil && strings.TrimSpace(results[i].Text) != "" {
-			r := results[i]
-			candidate = &r
+		if strings.TrimSpace(results[i].Text) != "" {
+			nonEmpty++
+			if candidate == nil {
+				r := results[i]
+				candidate = &r
+			}
 		}
 	}
 	providerCodes = dedupStrings(providerCodes)
 
+	providerCount := 0
 	if len(results) == 0 {
-		if c.hook.ProviderCount() == 0 {
-			c.logHookClassification("document", "no_provider")
-		} else {
-			c.logHookClassification("document", "provider_unavailable")
-		}
+		providerCount = c.hook.ProviderCount()
+	}
+	if logCode := airlockDocLogCode(true, providerCount, len(results), nonEmpty); logCode != "" {
+		c.logHookClassification("document", logCode)
 	}
 
 	if candidate == nil {
-		if len(results) > 0 {
-			c.logHookClassification("document", "empty_candidate")
-		}
 		return outboundcompose.AdoptHookBrief(
 			c.now, env, req.operation, req.rawBody, req.docTitle, pack,
 			outboundcompose.NewHookCandidate("", "", ""), mode, providerCodes,
@@ -111,10 +112,10 @@ func (c *Component) composeDocBriefViaHook(
 		outboundcompose.NewHookCandidate(candidate.Text, candidate.Model, string(candidate.ProviderID)),
 		mode, providerCodes,
 	)
-	if !adoption.Inserted() && mode == outboundcompose.ModeEnforce {
+	if logCode := airlockDocScreenLogCode(mode, adoption.Inserted(), adoption.Outcome().GuardCodes()); logCode != "" {
 		// The candidate failed the Core doc airlock; AdoptHookBrief already
 		// returned the untouched body and emitted anonymous telemetry.
-		c.logHookClassification("document", firstDocGuardCode(adoption.Outcome().GuardCodes()))
+		c.logHookClassification("document", logCode)
 	}
 	return adoption
 }

@@ -119,6 +119,7 @@ type Client struct {
 	token      string
 	callWait   time.Duration
 	http       *http.Client
+	model      *http.Client // http without its limit: a model call has its own (AssignedModel)
 }
 
 var _ Port = (*Client)(nil)
@@ -144,6 +145,7 @@ func NewClient(socketPath, token string, opts ...Option) (*Client, error) {
 		token:      token,
 		callWait:   cfg.callTimeout,
 		http:       &http.Client{Transport: transport, Timeout: cfg.callTimeout},
+		model:      &http.Client{Transport: transport},
 	}, nil
 }
 
@@ -154,6 +156,10 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) call(ctx context.Context, path string, request, response any) error {
+	return c.callOn(ctx, c.http, path, request, response)
+}
+
+func (c *Client) callOn(ctx context.Context, client *http.Client, path string, request, response any) error {
 	var body io.Reader
 	if request != nil {
 		raw, err := json.Marshal(request)
@@ -170,7 +176,7 @@ func (c *Client) call(ctx context.Context, path string, request, response any) e
 	if request != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	res, err := c.http.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return &Error{cause: err}
 	}
@@ -528,6 +534,15 @@ type policySnapshot struct {
 	PrivateAskSupported    bool                     `json:"private_ask_supported,omitempty"`
 	PrivateAskEnabled      OptionalBool             `json:"private_ask_enabled,omitzero"`
 	PrivateAskMode         string                   `json:"private_ask_mode,omitempty"`
+	Owner                  policyOwnerSnapshot      `json:"owner"`
+}
+
+// policyOwnerSnapshot is whose times, words and evening the rules go by; empty from an older host.
+type policyOwnerSnapshot struct {
+	Zone     string `json:"zone,omitempty"`     // IANA name, or Local: this computer's
+	Name     string `json:"name,omitempty"`     // as the prompts call the owner
+	Language string `json:"language,omitempty"` // of a recording that says none
+	Evening  string `json:"evening,omitempty"`  // HH:MM, the evening routine's time
 }
 
 // PolicySnapshot is the typed read of the owner policy the recording rules

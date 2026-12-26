@@ -44,13 +44,14 @@ const (
 	workflowToolWireLayout = 0x56c71f2c71223998
 )
 
-// hierarchyWireLayout is the layout hash of SessionHierarchy and SessionChildren, whose members appendSession writes
-// on the row: while either differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0x9c34480062af3d69
+// hierarchyWireLayout is the layout hash of SessionHierarchy, SessionChildren and BotRef, whose members appendSession
+// writes on the row: while any differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
+const hierarchyWireLayout = 0x1106f41179637604
 
-// hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's.
+// hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's, then BotRef's.
 func hierarchyLayout() uint64 {
-	return typeLayout(reflect.TypeFor[SessionHierarchy]())*31 + typeLayout(reflect.TypeFor[SessionChildren]())
+	return (typeLayout(reflect.TypeFor[SessionHierarchy]())*31+typeLayout(reflect.TypeFor[SessionChildren]()))*31 +
+		typeLayout(reflect.TypeFor[BotRef]())
 }
 
 var (
@@ -167,6 +168,8 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 			w.str(`"pending_permission_mode":`, *s.PendingPermissionMode, false)
 		}
 		w.boolean(`"permission_change_failed":`, s.PermissionChangeFailed, true)
+		w.boolean(`"updates_paused":`, s.UpdatesPaused, true)
+		w.integer(`"updates_paused_count":`, int64(s.UpdatesPausedCount), true)
 	}
 	if pending := s.PendingSwitchValue(); pending != nil {
 		w.value(`"pending_switch":`, pending)
@@ -309,6 +312,11 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	if h := s.Hierarchy; h != nil { // sessionWire's hierarchy members, keys of the row itself (compatibility.go)
 		w.str(`"quota_scope":`, h.QuotaScope, true)
 		w.boolean(`"hidden_by_directory":`, h.HiddenByDirectory, true)
+		w.str(`"runtime_read_turn":`, h.RuntimeReadTurn, true)
+		w.boolean(`"runtime_marked_unread":`, h.RuntimeMarkedUnread, true)
+		if !h.RuntimeReadAt.IsZero() {
+			w.time(`"runtime_read_at":`, h.RuntimeReadAt)
+		}
 		if h.CompletedTodo != nil {
 			w.value(`"completed_todo":`, h.CompletedTodo)
 		}
@@ -387,6 +395,10 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 		w.boolean(`"scheduled_run":`, h.ScheduledRun, true)
 		w.boolean(`"runtime_dispatch":`, h.RuntimeDispatch, true)
 		w.boolean(`"runtime_followup":`, h.RuntimeFollowup, true)
+		w.boolean(`"quiet_end":`, h.QuietEnd, true)
+		if !h.SaidAt.IsZero() {
+			w.time(`"said_at":`, h.SaidAt)
+		}
 		if h.BackgroundUnread != BoolUnset {
 			w.boolean(`"background_unread":`, h.BackgroundUnread == BoolTrue, false)
 		}
@@ -399,6 +411,14 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 		w.str(`"current_cwd":`, h.CurrentCwd, true)
 		w.str(`"current_worktree":`, h.CurrentWorktree, true)
 		w.str(`"current_branch":`, h.CurrentBranch, true)
+		if b := h.Bot; b != nil {
+			w.key(`"bot":`)
+			w.open()
+			w.str(`"id":`, string(b.ID), false)
+			w.str(`"name":`, b.Name, false)
+			w.boolean(`"home":`, b.Home, false)
+			w.close()
+		}
 	}
 	w.currentSummary(s)
 	w.boolean(legacyStartedMember, s.StartedByPersona, false) // sessionWire's legacy key (compatibility.go)

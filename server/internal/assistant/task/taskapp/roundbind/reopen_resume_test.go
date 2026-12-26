@@ -946,7 +946,10 @@ func TestResumedTurnHasNoNewWork(t *testing.T) {
 		}) {
 		t.Fatal("readable empty peer transcript must not block")
 	}
-	if RecoveredPeersBlockClear([]proto.Session{primary, peer}, primary, tResumed, false, time.Time{}, nil,
+	if RecoveredPeersBlockClear([]proto.Session{primary, peer}, primary, tResumed, false, time.Time{},
+		func(proto.Session, string) (bool, RoundStart) {
+			return false, RoundStart{end: "stop-p", base: "stop-p", known: true}
+		},
 		func(proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
 			return oldStop, true, "stop-p", tDone, true, false, true
 		}) {
@@ -1053,6 +1056,155 @@ func TestAcceptWriteRefusalProperty(t *testing.T) {
 		want := open && (pending || resumed != nil && proof != "current" && ledgerErr != nil)
 		if (err != nil) != want {
 			t.Fatalf("write refusal = %v, want blocked=%v", err, want)
+		}
+	})
+}
+
+func TestResumedReviewStillCurrentRechecksInterruptedAndUnconfirmed(t *testing.T) {
+	at := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	for _, strict := range []bool{false, true} {
+		if !ResumedReviewStillCurrent(true, true, &at, at, true, true, false, false, true, false, strict, false, false, false, false, false, false, nil, time.Time{}, nil) {
+			t.Fatalf("strict=%v: clean resumed-review snapshot must remain current", strict)
+		}
+		if ResumedReviewStillCurrent(true, true, &at, at, true, true, false, false, true, true, strict, false, false, false, false, false, false, nil, time.Time{}, nil) {
+			t.Fatalf("strict=%v: concurrent interrupted round must invalidate snapshot", strict)
+		}
+		if ResumedReviewStillCurrent(true, true, &at, at, true, true, false, false, true, false, strict, false, false, false, false, true, false, nil, time.Time{}, nil) {
+			t.Fatalf("strict=%v: concurrent unconfirmed start must invalidate snapshot", strict)
+		}
+	}
+	rapid.Check(t, func(t *rapid.T) {
+		sameResumed := rapid.Bool().Draw(t, "sameResumed")
+		curAt := at
+		if !sameResumed {
+			curAt = at.Add(time.Second)
+		}
+		sameActive := rapid.Bool().Draw(t, "sameActive")
+		sameArchive := rapid.Bool().Draw(t, "sameArchive")
+		startInFlight := rapid.Bool().Draw(t, "startInFlight")
+		settling := rapid.Bool().Draw(t, "settling")
+		workCurrent := rapid.Bool().Draw(t, "workCurrent")
+		interrupted := rapid.Bool().Draw(t, "interrupted")
+		unconf := rapid.Bool().Draw(t, "unconf")
+		strict := rapid.Bool().Draw(t, "strict")
+		done := rapid.Bool().Draw(t, "done")
+		cancelled := rapid.Bool().Draw(t, "cancelled")
+		heard := rapid.Bool().Draw(t, "heard")
+		timer := rapid.Bool().Draw(t, "timer")
+		autoRunning := rapid.Bool().Draw(t, "autoRunning")
+		sendAfter := rapid.Bool().Draw(t, "sendAfter")
+		var followedUp *time.Time
+		if sendAfter {
+			later := at.Add(time.Second)
+			followedUp = &later
+		}
+		got := ResumedReviewStillCurrent(true, true, &curAt, at, sameActive, sameArchive, startInFlight, settling, workCurrent, interrupted, strict, done, cancelled, heard, timer, unconf, autoRunning, followedUp, time.Time{}, nil)
+		baseOK := sameResumed && sameActive && sameArchive && !startInFlight && !settling && workCurrent && !interrupted && !unconf
+		strictOK := !strict || !done && !cancelled && !heard && !timer && !autoRunning && !sendAfter
+		if got != (baseOK && strictOK) {
+			t.Fatalf("ResumedReviewStillCurrent = %v, want %v", got, baseOK && strictOK)
+		}
+	})
+}
+
+func TestResumeOrSupersede(t *testing.T) {
+	t.Run("predates_seen_marks_looked_without_resuming", func(t *testing.T) {
+		var seen, looked, resumed int
+		ResumeOrSupersede(true, func() bool { seen++; return true }, func() { looked++ }, func() { resumed++ })
+		if seen != 1 || looked != 1 || resumed != 0 {
+			t.Fatalf("seen=%d looked=%d resumed=%d, want 1/1/0", seen, looked, resumed)
+		}
+	})
+	t.Run("predates_unseen_skips_looked_and_resume", func(t *testing.T) {
+		var seen, looked, resumed int
+		ResumeOrSupersede(true, func() bool { seen++; return false }, func() { looked++ }, func() { resumed++ })
+		if seen != 1 || looked != 0 || resumed != 0 {
+			t.Fatalf("seen=%d looked=%d resumed=%d, want 1/0/0", seen, looked, resumed)
+		}
+	})
+	t.Run("current_turn_resumes", func(t *testing.T) {
+		var seen, looked, resumed int
+		ResumeOrSupersede(false, func() bool { seen++; return true }, func() { looked++ }, func() { resumed++ })
+		if seen != 0 || looked != 0 || resumed != 1 {
+			t.Fatalf("seen=%d looked=%d resumed=%d, want 0/0/1", seen, looked, resumed)
+		}
+	})
+}
+
+func TestSameReviewTimes(t *testing.T) {
+	t0 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	id := func(v time.Time) time.Time { return v }
+	if !SameReviewTimes([]time.Time{t0}, []time.Time{t0.In(time.FixedZone("x", 3600))}, id) {
+		t.Fatal("equal instant in different zones must match")
+	}
+	if SameReviewTimes([]time.Time{t0}, []time.Time{t0, t0.Add(time.Second)}, id) {
+		t.Fatal("appended review must not match")
+	}
+	if SameReviewTimes([]time.Time{t0}, []time.Time{t0.Add(time.Second)}, id) {
+		t.Fatal("changed timestamp must not match")
+	}
+}
+
+func TestRecoveredPeersRequireHubRoundEvidence(t *testing.T) {
+	resumed := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	primary := proto.Session{MachineID: "hub-side", SessionID: "primary"}
+	peer := proto.Session{MachineID: "slow-node", SessionID: "peer"}
+	for _, tc := range []struct {
+		name        string
+		offset      time.Duration
+		interrupted bool
+		withBase    bool
+		empty       bool
+		wantBlock   bool
+	}{
+		{name: "closed_turn_forty_minutes_behind_without_base", offset: -40 * time.Minute, wantBlock: true},
+		{name: "interrupted_turn_forty_minutes_behind_without_base", offset: -40 * time.Minute, interrupted: true, wantBlock: true},
+		{name: "closed_turn_forty_minutes_ahead_without_base", offset: 40 * time.Minute, wantBlock: true},
+		{name: "old_closed_turn_with_base", offset: -40 * time.Minute, withBase: true},
+		{name: "old_interrupted_turn_with_base", offset: -40 * time.Minute, interrupted: true, withBase: true},
+		{name: "empty_transcript_without_base", empty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			endAt := resumed.Add(tc.offset)
+			items := []proto.Item{{ID: "peer-2#turn_duration", Kind: "turn_duration", TS: endAt}}
+			if tc.interrupted {
+				items = []proto.Item{{ID: "stop-peer", Kind: proto.KindNotice, Text: transcript.InterruptedNotice, TS: endAt}}
+			}
+			if tc.empty {
+				items, endAt = nil, time.Time{}
+			}
+			blocked := RecoveredPeersBlockClear([]proto.Session{primary, peer}, primary, resumed, false, time.Time{},
+				func(proto.Session, string) (bool, RoundStart) {
+					return false, RoundStart{end: "peer-2", base: "peer-2", known: tc.withBase}
+				},
+				func(proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
+					return items, true, "peer-2", endAt, !tc.empty, false, tc.interrupted
+				})
+			if blocked != tc.wantBlock {
+				t.Fatalf("RecoveredPeersBlockClear = %v, want %v", blocked, tc.wantBlock)
+			}
+		})
+	}
+}
+
+func TestRapidRecoveredPeerWithoutRoundStartAlwaysBlocks(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		resumed := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+		offset := rapid.Int64Range(-7200, 7200).Draw(t, "node clock offset seconds")
+		interrupted := rapid.Bool().Draw(t, "interrupted")
+		endAt := resumed.Add(time.Duration(offset) * time.Second)
+		items := []proto.Item{{ID: "peer-new#turn_duration", Kind: "turn_duration", TS: endAt}}
+		if interrupted {
+			items = []proto.Item{{ID: "stop-peer", Kind: proto.KindNotice, Text: transcript.InterruptedNotice, TS: endAt}}
+		}
+		primary := proto.Session{MachineID: "hub-side", SessionID: "primary"}
+		peer := proto.Session{MachineID: "other-node", SessionID: "peer"}
+		if !RecoveredPeersBlockClear([]proto.Session{primary, peer}, primary, resumed, false, time.Time{},
+			func(proto.Session, string) (bool, RoundStart) { return false, RoundStart{} },
+			func(proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
+				return items, true, "peer-new", endAt, true, false, interrupted
+			}) {
+			t.Fatalf("peer without hub round evidence cleared with offset %v and interrupted=%v", offset, interrupted)
 		}
 	})
 }

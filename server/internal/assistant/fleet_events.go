@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -78,7 +79,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		// Reuse devices' decoded list instead of re-decoding the payload; nested slices are read-only.
 		if s.devs != nil {
 			if list, ok := s.devs.Sessions(machine); ok {
-				s.setSessions(machine, list)
+				s.setSessionsFromNode(machine, list)
 				return false
 			}
 		}
@@ -310,6 +311,8 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		ctx = context.WithValue(ctx, readonlyStopReportKey{}, true)
 		return s.agentTool(ctx, s.canonical(machine), p.SessionID(), "report_to_supervisor", p.Args()), true, nil
+	case assistantwire.NodeHeldRefused:
+		return struct{}{}, true, s.keptMessages().KeepRefused(ctx, machine, params)
 	case assistantwire.NodeTerminalReclaim:
 		var q assistantwire.TerminalReclaimQuery
 		if err := json.Unmarshal(params, &q); err != nil {
@@ -318,9 +321,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return nil, true, err
 		}
-		return assistantwire.TerminalReclaimReply{
-			Allowed: s.terminalReclaimAllowed(ctx, machine, q, time.Now()), IdleChecked: q.IdleSeconds != nil,
-		}, true, nil
+		return assistantwire.TerminalReclaimReply{Allowed: s.terminalReclaimAllowed(ctx, machine, q, time.Now()), IdleChecked: q.IdleSeconds != nil}, true, nil
 	case assistantwire.MethodOwnerLines: // its Agents' lines, for the owner's words (#25219)
 		out, err := s.ownerWords().NodeLines(ctx, machine, s.settings(ctx).MachineID, params, s.lineJudged)
 		return out, true, err
@@ -422,9 +423,11 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		return out, true, err
 	case "interaction.create":
 		var p struct {
-			Interaction proto.Interaction `json:"interaction"`
-			Origin      string            `json:"origin"`
-			CodexParent string            `json:"codex_parent_session_id"`
+			Interaction       proto.Interaction `json:"interaction"`
+			Origin            string            `json:"origin"`
+			CodexParent       string            `json:"codex_parent_session_id"`
+			SupervisorAnswers bool              `json:"codex_supervisor_answers"`
+			SupervisorDecline *bool             `json:"codex_supervisor_decline"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, true, err
@@ -432,7 +435,6 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		p.Interaction.MachineID = machine
 		s.resetIdleObservation(machine, p.Interaction.SessionID)
 		s.placeCard(&p.Interaction)
-		// A write through a skill's gated command (node/larkgate.go): its plugin names what the ids are.
 		if sum, ok := s.assistantSummary(ctx, p.Interaction.ToolName, p.Interaction.Summary); ok {
 			p.Interaction.Summary = sum
 		}
@@ -440,9 +442,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = withInteractionOrigin(ctx, p.Origin)
 		}
 		var native *nativeCodexCard
-		if p.CodexParent != "" && p.CodexParent != p.Interaction.SessionID && p.Interaction.Agent == "codex" &&
-			p.Interaction.Kind == proto.IxPermission && strings.HasPrefix(p.Interaction.ID, "codex-") {
-			native = &nativeCodexCard{parent: p.CodexParent}
+		if (p.CodexParent != "" && p.CodexParent != p.Interaction.SessionID || p.SupervisorAnswers) &&
+			p.Interaction.Agent == "codex" && p.Interaction.Kind == proto.IxPermission && strings.HasPrefix(p.Interaction.ID, "codex-") {
+			native = &nativeCodexCard{parent: p.CodexParent, answerable: p.SupervisorAnswers, declineOkay: p.SupervisorDecline == nil || *p.SupervisorDecline}
 			ctx = context.WithValue(ctx, nativeCodexCardKey{}, native)
 		}
 		r, err := s.nodeInteraction(ctx, p.Interaction)
@@ -537,7 +539,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		out := s.sessionMCPToolsSince(phonetools.ForQuery(ctx, p), machine, session, p.Assistant, p.Guest, p.Revision)
 		visibility, _ := out["tool_visibility"].(assistantwire.ToolVisibilityDecision)
-		if exttools.PrepareDiscoveryReply(out, p) {
+		if (!p.CatalogOnly || p.ToolSet == assistantwire.ToolSetDesktop || p.ToolSet == assistantwire.ReadonlyReportsToolSet) && exttools.PrepareDiscoveryReply(out, p) {
 			return out, true, nil
 		}
 		cfg := s.settings(ctx)
@@ -579,6 +581,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				out["tools"] = s.withToolLoading(listCtx, listed, tools, deferring)
 			}
 		}
+		exttools.FinalizeCatalogOnly(out, p, effectiveAssistant, guest)
 		return out, true, nil
 	case assistantwire.NodeInTurn:
 		var q assistantwire.InTurnQuery
@@ -587,6 +590,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		out, err := s.pullInTurn(ctx, machine, q)
 		return out, true, err
+	case assistantwire.NodeToolErrorRecall:
+		var q assistantwire.ToolErrorRecallQuery
+		if err := json.Unmarshal(params, &q); err != nil {
+			return nil, true, err
+		}
+		return s.handleToolErrorRecall(ctx, machine, q), true, nil
 	case "mcp.call":
 		p, err := mcpdedup.DecodeRequest(params)
 		if err != nil {
@@ -610,9 +619,11 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if sp := p.SourcePermission(); sp.Matches(p.SessionID(), p.Name(), p.Args()) {
 			ctx = devicewire.WithSourcePermission(ctx, sp)
 		}
-		p = p.WithName(name)
-		if p.CodeWriteHash() != "" && !s.codeWriteAllowed(ctx, machine, p) {
-			return proto.ErrorResult("write_not_allowed", "This tool is unavailable for Code Mode writes in this conversation.", 0), true, nil
+		p = p.WithName(compat.MCPToolIdentity(p.Name()))
+		if p.CodeWriteHash() != "" {
+			if reason := s.codeWriteDenialReason(ctx, machine, p); reason != "" {
+				return proto.ErrorResult("write_not_allowed", reason, 0), true, nil
+			}
 		}
 		// Check the attested role before consulting receipts. A former main
 		// conversation cannot replay its board after the owner switches chats.
@@ -624,6 +635,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 				return proto.TextResult("lane tool requires a verified caller with the matching role", true), true, nil
 			}
 			ctx = context.WithValue(ctx, verifiedLaneCallerKey{}, p.SessionID())
+		}
+		if p.Name() == modapi.MessageReactTool && (p.VisibilityUnattributed() || p.SessionID() == "" || p.Guest() || !p.Assistant() || p.Origin() == OriginAside) {
+			return proto.TextResult("unknown tool "+p.Name(), true), true, nil
 		}
 		if p.Name() == expandEventTool {
 			if !p.VerifiedEventCaller() || p.VisibilityUnattributed() || p.SessionID() == "" || p.Guest() {
@@ -645,6 +659,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err != nil {
 			return proto.TextResult(i18n.Localize(err, s.lang(ctx)), true), true, nil
 		}
+		if r := s.supervisionPolicyOf().CallRefusal(ctx, machine, p); r != "" {
+			return proto.TextResult(r, true), true, nil
+		} // live authz incl. folded persona_tool_call; via never participates (#41245)
 		if p.CompactScheduleOnce() && p.Name() == "schedule_followup" && scene.SupportsSOTASurface() && !p.Guest() {
 			ctx = schedule.WithSOTAOnce(ctx)
 		}
@@ -665,7 +682,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			if id, handoff, err := s.handoffOf(ctx, machine, p.SessionID()); err == nil && handoff {
 				return s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args())
 			}
-			if key, dm, err := larkxDMGuestOf(s, ctx, machine, p.SessionID()); err == nil && dm {
+			if key, dm, err := s.guests.dm.KeyFor(ctx, s.meetingSession(), machine, p.SessionID()); err == nil && dm {
 				return larkxComponent(s).Dispatch(ctx, key, p.SessionID(), p.Name(), p.Args(), p.Origin(),
 					func(ctx context.Context, session, name string, args json.RawMessage, origin string) proto.ToolResult {
 						res := s.mcpCallWithOrigin(ctx, machine, session, name, args, true, origin)

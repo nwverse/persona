@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -457,7 +458,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	}
 	s.invalidateSpaceCatalog()
 	s.clearConversationOriginDevice(id)
-	s.logicalHistory().LogicalChanged()
+	s.logicalHistory().ConversationDeleted(machine, id)
 	s.historyWake()
 	if err := errors.Join(s.searchIndex().Drop(ctx, machine, id), s.ownerWords().DropConversation(ctx, machine, id), s.startingAssistants.Profiles().ForgetSession(ctx, s.store(), id, s.canonical(machine))); err != nil {
 		return err
@@ -618,7 +619,7 @@ func conversationWrite(method string) bool {
 		return true
 	}
 	switch method {
-	case "assistant.send", "session.send", DeviceSessionSendOnce, "session.start", "session.resume", "session.fork", "session.rewind", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, DeviceAssistantCompact:
+	case "assistant.send", "session.send", DeviceSessionSendOnce, "session.start", devicewire.MethodResumeSessionOnce, proto.MethodSessionSendUnseen, "session.resume", "session.fork", "session.rewind", assistantwire.DeviceAssistantAnswerAgain, assistantwire.DeviceAssistantResumeTurn, DeviceAssistantCompact:
 		return true
 	}
 	return false

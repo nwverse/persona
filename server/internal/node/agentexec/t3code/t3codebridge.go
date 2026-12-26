@@ -89,8 +89,8 @@ var (
 	SessionTTL = "7d"
 	// ListMost is the most threads the bridge lists (newest first).
 	ListMost = 300
-	// ReadPages is the most timeline pages (of 100 items) one session.items reads.
-	ReadPages = 20
+	// readPages is the most timeline pages (of 100 items) one session.items reads.
+	readPages = 20
 )
 
 // t3codeServerState is what the T3 server writes to server-runtime.json while it runs (PersistedServerRuntimeState).
@@ -236,23 +236,29 @@ type t3codeBridge struct {
 	settings string
 	// stateDB is the server's state database, where T3 Code keeps the Claude session or Codex thread each thread runs
 	// (t3codeClaudeSessions); "" when not known. claude is what was read from it, used by refresh only.
-	stateDB string
-	claude  t3codeClaudeRead
-	visits  t3codestatus.Visits // which threads were read in T3 Code since their latest run ended, used by refresh only
+	stateDB    string
+	claude     t3codeClaudeRead
+	worktreeDB t3codeWorktreeRead  // each thread's worktreePath from the state database, used by refresh only
+	visits     t3codestatus.Visits // which threads were read in T3 Code since their latest run ended, used by refresh only
 	// namesAtLaunch: T3 Code names a thread from its first message when its launch asks it to (t3_thread_launch's
 	// generateTitle, `t3 thread start --generate-title`, T3 Code 0.1.12 and later); read from tools/list when the bridge
 	// starts. Without it a thread is asked to name itself once launched (t3codebridge_titles.go).
 	namesAtLaunch bool
+	// workspaceAtLaunch: T3 Code accepts workspaceStrategy on t3_thread_launch, read from tools/list when the bridge
+	// starts. Required to bind an external Git linked worktree instead of launching in the project root
+	// (t3codebridge_worktree.go).
+	workspaceAtLaunch bool
 
-	mu       sync.Mutex
-	threadOf map[string]string             // Persona session_id -> T3 thread id
-	projects map[string]t3codeProject      // T3 project id -> project
-	threads  map[string]t3codeThreadListed // T3 thread id -> last listed
-	asks     map[string]*t3codeAsk         // "<thread id>/<request id>" -> a question's card (t3codebridge_questions.go)
-	waiting  map[string]*t3codeWaiting     // Persona session_id -> a start with no first message (t3codebridge_waiting.go)
-	efforts  map[string]*t3codeEffort      // T3 thread id -> the thinking effort Persona started it with (t3codebridge_modes.go)
-	queues   map[string]t3codeQueueSeen    // T3 thread id -> its queued messages as last read (t3codebridge_queue.go)
-	pushed   string                        // last marshalled sessions list
+	mu        sync.Mutex
+	threadOf  map[string]string                    // Persona session_id -> T3 thread id
+	projects  map[string]t3codeProject             // T3 project id -> project
+	threads   map[string]t3codeThreadListed        // T3 thread id -> last listed
+	asks      map[string]*t3codeAsk                // "<thread id>/<request id>" -> a question's card (t3codebridge_questions.go)
+	waiting   map[string]*t3codeWaiting            // Persona session_id -> a start with no first message (t3codebridge_waiting.go)
+	efforts   map[string]*t3codeEffort             // T3 thread id -> the thinking effort Persona started it with (t3codebridge_modes.go)
+	worktrees map[string]*t3codeRememberedWorktree // T3 thread id -> worktree path Persona launched it in (t3codebridge_worktree.go)
+	queues    map[string]t3codeQueueSeen           // T3 thread id -> its queued messages as last read (t3codebridge_queue.go)
+	pushed    string                               // last marshalled sessions list
 	// waitFile keeps the started waiting sessions across a restart of the bridge or the node (t3code-waiting.json
 	// beside the runtime socket; "" keeps none). keepMu orders its writes and guards kept, what was last written or read,
 	// and keepFailing, that the last write failed (logged once until one goes through).
@@ -267,6 +273,7 @@ type t3codeBridge struct {
 
 	firstMu     sync.Mutex             // one first message to a waiting session at a time (t3codebridge_waiting.go)
 	threadLocks map[string]*sync.Mutex // per-thread lock for sendNow / send / interrupt ordering (t3codebridge_queue.go)
+	nameWG      sync.WaitGroup         // tracks background nameLater goroutines for clean shutdown / tests
 }
 
 // t3codeProject is a project as t3_project_list answers it (the fields the bridge reads).
@@ -304,6 +311,9 @@ type t3codeThreadListed struct {
 	pending *int
 	// effort is the thinking effort Persona started the thread with, which T3 Code does not list; "" when not known.
 	effort string
+	// worktreePath is the thread's Git worktree checkout path when it runs outside the project root; "" when it runs in
+	// the project root or when unknown (t3codebridge_worktree.go).
+	worktreePath string
 	// read is whether the thread was read in T3 Code since its latest run ended (b.visits), set by refresh.
 	read bool
 }
@@ -320,6 +330,7 @@ func newT3CodeBridge(mcp *t3codeMCP, conn net.Conn, logf func(string, ...any)) *
 		asks:        map[string]*t3codeAsk{},
 		waiting:     map[string]*t3codeWaiting{},
 		efforts:     map[string]*t3codeEffort{},
+		worktrees:   map[string]*t3codeRememberedWorktree{},
 		queues:      map[string]t3codeQueueSeen{},
 		threadLocks: map[string]*sync.Mutex{},
 	}
@@ -334,6 +345,7 @@ func (b *t3codeBridge) run(ctx context.Context, version string) error {
 		return err
 	}
 	b.namesAtLaunch = b.mcp.toolTakes(ctx, "t3_thread_launch", "generateTitle")
+	b.workspaceAtLaunch = b.mcp.toolTakes(ctx, "t3_thread_launch", "workspaceStrategy")
 	b.peer = rpc.New("t", b.conn)
 	b.peer.OnRequest = b.request
 	served := make(chan error, 1)
@@ -387,6 +399,7 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 	b.readPending(ctx, threads)
 	b.readQueues(ctx, threads)
 	claude := b.claudeSessions(ctx, threads)
+	worktrees := b.threadWorktrees(ctx, threads)
 	runs, statuses := make([]string, len(threads)), make([]string, len(threads))
 	for i, th := range threads {
 		runs[i], statuses[i] = th.LatestRunID, th.Status
@@ -401,6 +414,15 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 	for _, th := range threads {
 		if e := b.efforts[th.ThreadID]; e != nil {
 			th.effort, e.listed = e.level, true
+		}
+		if wt := strings.TrimSpace(worktrees[th.ThreadID]); wt != "" {
+			th.worktreePath = wt
+		}
+		if rw := b.worktrees[th.ThreadID]; rw != nil {
+			rw.listed = true
+			if th.worktreePath == "" {
+				th.worktreePath = rw.path
+			}
 		}
 		th.read = b.visits.Read(th.LatestRunID)
 		row, sid := mapT3CodeThread(th, projects[th.ProjectID])
@@ -433,6 +455,11 @@ func (b *t3codeBridge) refresh(ctx context.Context) error {
 	for tid, e := range b.efforts {
 		if _, ok := byID[tid]; !ok && e.listed && complete { // listed once and no more (archived, deleted)
 			delete(b.efforts, tid)
+		}
+	}
+	for tid, rw := range b.worktrees {
+		if _, ok := byID[tid]; !ok && rw.listed && complete { // listed once and no more (archived, deleted)
+			delete(b.worktrees, tid)
 		}
 	}
 	b.threadOf, b.projects, b.threads = threadOf, projects, byID
@@ -590,7 +617,8 @@ func mapT3CodeThread(th t3codeThreadListed, p t3codeProject) (agentjson.Object, 
 	if sid == "" {
 		return nil, ""
 	}
-	cwd := strings.TrimSpace(p.WorkspaceRoot)
+	projectRoot := strings.TrimSpace(p.WorkspaceRoot)
+	cwd := agentutil.FirstNonEmpty(strings.TrimSpace(th.worktreePath), projectRoot)
 	title := agentutil.FirstNonEmpty(strings.TrimSpace(th.Title), strings.TrimSpace(p.Title), filepath.Base(cwd), "T3 Code")
 	updated := time.Now().UTC()
 	if t, err := time.Parse(time.RFC3339Nano, th.UpdatedAt); err == nil {
@@ -605,9 +633,9 @@ func mapT3CodeThread(th t3codeThreadListed, p t3codeProject) (agentjson.Object, 
 		"rev":        updated.UnixMilli(),
 		"agent":      t3codeAgent(th.ProviderInstanceID),
 	}
-	if cwd != "" {
-		row["space_id"] = cwd
-		row["space_name"] = agentutil.FirstNonEmpty(strings.TrimSpace(p.Title), filepath.Base(cwd))
+	if space := agentutil.FirstNonEmpty(projectRoot, cwd); space != "" {
+		row["space_id"] = space
+		row["space_name"] = agentutil.FirstNonEmpty(strings.TrimSpace(p.Title), filepath.Base(space))
 	}
 	if m := strings.TrimSpace(th.Model); m != "" {
 		row["model"] = m

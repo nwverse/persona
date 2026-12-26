@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -378,7 +379,7 @@ func sessionRoutesFromNode(sock string) func(context.Context) ([]doctorSessionRo
 		if _, err := os.Stat(sock); err != nil {
 			return nil, err
 		}
-		dctx, cancel := context.WithTimeout(ctx, doctorDialTimeout)
+		dctx, cancel := context.WithTimeout(ctx, doctor.DoctorDialTimeout)
 		defer cancel()
 		line, err := nodeclient.DialAt(dctx, sock, sockRequest{Kind: "session_routes"})
 		if err != nil {

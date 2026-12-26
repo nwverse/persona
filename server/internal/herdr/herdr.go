@@ -124,7 +124,7 @@ func (c *Client) ReloadConfig(ctx context.Context) error {
 // %APPDATA%\herdr on Windows; another session's is sessions/<name> below it). On Windows the socket is a named pipe
 // named after this path (dialSocket); the path itself is not a file.
 func SocketPath() string {
-	if p := os.Getenv("HERDR_SOCKET_PATH"); p != "" {
+	if p := socketOverride(); p != "" {
 		return p
 	}
 	return sessionSocket(Session())
@@ -227,6 +227,10 @@ func serverNotRunning(err error) bool {
 	var he *Error
 	return errors.As(err, &he) && he.Code == "server_not_running"
 }
+
+// SaysNoServer reports whether err is herdr saying that no server runs, or herdr not being installed. It is not proof:
+// herdr says so too of a server that lost its socket file (HeldSockets).
+func SaysNoServer(err error) bool { return serverNotRunning(err) || errors.Is(err, exec.ErrNotFound) }
 
 // cliBackoff is how long the CLI is not run again after it found no server: the gap doubles from cliBackoffFirst to
 // cliBackoffMax with each such answer, and err is that answer, returned meanwhile.

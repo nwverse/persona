@@ -223,6 +223,7 @@ def next_build(current_build):
 
 
 POLICY_PATH = "server/internal/upgrade/testdata/release-policy.json"
+LEDGER_PATH = "server/internal/upgrade/testdata/release-ledger.json"
 # The last stable release before snapshots. Verified against this tag's proto.go,
 # migration_ledger.go, hub-preflight.json, candidate.go and published latest.json.
 BOOTSTRAP = ("v0.19.0", "9fdd0189e4931a000a808bb9ed9d6662b8710d01")
@@ -239,11 +240,15 @@ def tag_commit(repository, tag):
     return refs.get(tag + "^{}", refs.get(tag))
 
 
-def snapshot(repository, commit, gh="gh"):
+def source_file(repository, commit, path, gh="gh"):
     validate_identity(repository, commit)
-    data = subprocess.check_output([gh, "api", f"repos/{repository}/contents/{POLICY_PATH}?ref={commit}"],
+    data = subprocess.check_output([gh, "api", f"repos/{repository}/contents/{path}?ref={commit}"],
                                    text=True, timeout=60, encoding="utf-8")
     return base64.b64decode(json.loads(data)["content"])
+
+
+def snapshot(repository, commit, gh="gh"):
+    return source_file(repository, commit, POLICY_PATH, gh)
 
 
 def latest_tag(repository, gh="gh"):
@@ -272,6 +277,21 @@ def stable_baseline(repository, gh="gh"):
     return tag, commit, raw
 
 
+def check_ledger_baseline(repository, commit, gh="gh"):
+    """Reject a beta whose source would be checked against an outdated stable policy.
+
+    A beta plan has no previous_stable, so ValidateReleaseTransition falls back to the
+    last verified entry of the ledger embedded in the beta's own source commit.
+    """
+    recorded = json.loads(source_file(repository, commit, LEDGER_PATH, gh))["verified"][-1]["tag"]
+    latest = latest_tag(repository, gh)
+    if stable_parts(recorded) < stable_parts(latest):
+        raise ReleaseError(
+            f"the release ledger at {commit} ends at {recorded}, but the latest stable release is {latest}; "
+            f"append every stable release after {recorded} to {LEDGER_PATH} from its tagged commit, merge that to main, "
+            'then cut the beta from a commit that contains it (docs/operations/release.md, "Release-policy ledger gate")')
+
+
 def baseline_record(tag, commit, raw):
     return {"tag": tag, "commit": commit, "policy": "previous-policy.json",
             "sha256": hashlib.sha256(raw).hexdigest()}
@@ -290,12 +310,54 @@ def bridge_role(descriptor, default=None):
     return role
 
 
+SUPERSEDES_ENTRY = re.compile(r"([0-9A-Za-z._-]+)=([0-9a-f]{40})\Z")
+STABLE_VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\Z")
+
+
+def validate_supersedes(value, channel, version):
+    """Validate the optional verified off-main pin list in a release descriptor.
+
+    Empty/absent means the default strict ancestry path. Pins are preserved
+    verbatim; the Go release tooling performs the same semantic checks.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ReleaseError("supersedes must be a list of version=commit strings")
+    if channel != "release":
+        raise ReleaseError("supersedes is only valid for stable releases")
+    candidate_match = STABLE_VERSION.fullmatch(version)
+    if not candidate_match:
+        raise ReleaseError("supersedes requires a stable release version")
+    candidate = tuple(int(part) for part in candidate_match.groups())
+    seen_commits = set()
+    seen_versions = set()
+    for item in value:
+        match = SUPERSEDES_ENTRY.fullmatch(item)
+        if not match:
+            raise ReleaseError("invalid supersedes entry (expected stable version=full commit)")
+        pin_version, commit = match.group(1), match.group(2)
+        number = pin_version[1:] if pin_version.startswith("v") else pin_version
+        if not STABLE_VERSION.fullmatch(number):
+            raise ReleaseError("supersedes version must be stable X.Y.Z")
+        triple = tuple(int(part) for part in number.split("."))
+        if triple >= candidate:
+            raise ReleaseError("supersedes pin must be older than the release version")
+        if commit in seen_commits or number in seen_versions:
+            raise ReleaseError("duplicate supersedes pin")
+        seen_commits.add(commit)
+        seen_versions.add(number)
+    return value
+
+
 def publication_plan(path, repository, descriptor, build, pr, merge, head, gh="gh"):
     commit, version, channel = descriptor["commit"], descriptor["version"], descriptor["channel"]
     role = bridge_role(descriptor)
+    supersedes = validate_supersedes(descriptor.get("supersedes"), channel, version)
     validate_identity(repository, merge)
     validate_identity(repository, head)
-    plan = write_plan(path, repository, channel, version, commit, pr, merge, build, head)
+    plan = write_plan(path, repository, channel, version, commit, pr, merge, build, head,
+                      supersedes=supersedes)
     plan["bridge"] = role
     plan["changelog"] = descriptor.get("notes", "")
     if not isinstance(plan["changelog"], str):
@@ -305,6 +367,8 @@ def publication_plan(path, repository, descriptor, build, pr, merge, head, gh="g
         tag, previous, raw = stable_baseline(repository, gh)
         plan["previous_stable"] = baseline_record(tag, previous, raw)
         (path.parent / plan["previous_stable"]["policy"]).write_bytes(raw)
+    else:
+        check_ledger_baseline(repository, commit, gh)
     path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     return plan
 
@@ -375,7 +439,8 @@ def dispatch_plan(path, repository, version, commit, build, root, *, bridge="aut
     return publication_plan(path, repository, descriptor, build, 0, commit, commit, gh)
 
 
-def write_plan(path, repository, channel, version, commit, pr_number, merge_commit, build=None, source_commit=""):
+def write_plan(path, repository, channel, version, commit, pr_number, merge_commit, build=None,
+               source_commit="", supersedes=None):
     validate_identity(repository, commit)
     if source_commit and not SHA.fullmatch(source_commit):
         raise ReleaseError("release PR source head must be a full commit")
@@ -394,6 +459,8 @@ def write_plan(path, repository, channel, version, commit, pr_number, merge_comm
     data = {"schema": 1, "repository": repository, "channel": channel, "version": version,
             "tag": tag, "commit": commit, "build": build, "pr": pr_number,
             "merge_commit": merge_commit, "source_commit": source_commit or commit, "artifacts": []}
+    if supersedes:
+        data["supersedes"] = list(supersedes)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

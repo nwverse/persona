@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -39,7 +40,7 @@ func codexStartPorts() codexstart.Ports {
 // The parsing core lives in codexstart; this wrapper rebuilds the wire params
 // map the live app-server call and the tests consume.
 func codexStartParams(argv []string, cwd string, e modelExecution) (params map[string]any, endpoint string) {
-	argv = withoutCodexDefaultModel(argv)
+	argv = codexstart.WithoutDefaultModel(argv)
 	plan := codexstart.PlanArgs(argv, cwd, codexstart.NewExecution(e.Model, e.Effort, e.ServiceTier), codexStartPorts())
 	if !plan.OK() {
 		return nil, ""
@@ -64,7 +65,7 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 }
 
 func shouldPrepareCodexThread(argv []string, cwd string, runs modelExecution, dedicatedInstructions bool) bool {
-	return codexstart.ShouldPrepare(withoutCodexDefaultModel(argv), cwd,
+	return codexstart.ShouldPrepare(codexstart.WithoutDefaultModel(argv), cwd,
 		codexstart.NewExecution(runs.Model, runs.Effort, runs.ServiceTier), dedicatedInstructions, codexStartPorts())
 }
 
@@ -103,7 +104,7 @@ func (n *Node) readyStartRemote(home, endpoint string) *codexRemote {
 
 func codexDaemonNeedsStart(ctx context.Context, socket string) bool {
 	return codexstart.DaemonNeedsStart(ctx, socket, codexstart.SocketProbePorts{
-		ResolveSocket: codexSocketPath,
+		ResolveSocket: codexdaemon.SocketPath,
 		Lstat:         os.Lstat,
 		Private:       privateSocket,
 		Refused:       codexSocketRefused,
@@ -179,6 +180,24 @@ type codexPreparedThread struct {
 
 func (t *codexPreparedThread) attachArgs(argv []string) []string {
 	return codexstart.AttachArgs(argv, t.server.spec.Endpoint, t.raw)
+}
+
+// sendFirst sends a new thread its first message, once, over the connection that made it, whichever others list the
+// thread by now. That connection gone, any other that has the thread is asked as for every message; while there is none,
+// the message waits (codexstart.SendFirst). began: when the start did.
+func (t *codexPreparedThread) sendFirst(ctx context.Context, text string, began time.Time) error {
+	n, own := t.server.n, withSessionRoute(ctx, proto.SessionRouteRef{Kind: proto.SessionRouteAppServer, ID: remoteRouteID(t.server)})
+	return codexstart.SendFirst(ctx, began, func() (nobody bool, err error) {
+		if err = n.sendCodex(own, t.public, text, nil); rpcCode(err) != codeRouteUnavailable {
+			return false, err
+		}
+		if _, _, err = n.codexOwner(t.public); errors.Is(err, errCodexNoOwner) {
+			if src, ok := n.codexSource(t.public); !ok || !codexDesktopChat(src) { // the Codex App may have it
+				return true, codexOwnerRefusal(err, "")
+			}
+		}
+		return false, n.sendCodex(ctx, t.public, text, nil)
+	})
 }
 
 func (t *codexPreparedThread) discard() {

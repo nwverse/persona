@@ -1030,6 +1030,73 @@ describe("foreground work after a background task wakes the Assistant", () => {
     expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
   });
 
+  it("hides Stop and ignores Esc after a task notice before the opener's duration", async () => {
+    await draw({ ...wake, role: "user", kind: "text", wake: false }, newTool,
+      { ...duration, seq: 8, turn_duration: { user_item_id: "u1#0" } } as Item);
+    expect(stopBtn()).toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts).not.toHaveBeenCalled();
+  });
+
+  it("keeps Stop and Esc for a same-record patrol after a tool result and late owner duration", async () => {
+    await draw(
+      { id: "entry#0", seq: 5, role: "user", kind: "text", text: "Owner" },
+      { id: "entry#1", seq: 5, role: "user", kind: "tool_result", tool_use_id: "previous" },
+      { id: "entry#2", seq: 5, role: "user", kind: "text", text: "Patrol" },
+      newTool, { ...duration, seq: 8, turn_duration: { user_item_id: "entry#0" } } as Item,
+    );
+    expect(visible(stopBtn())).toBe(true);
+    pressEscape();
+    await flush();
+    expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
+  });
+
+  it("keeps Stop and Esc for the live tool when a late duration names the previous input", async () => {
+    const lateDuration: Item = {
+      id: "d0#0", seq: 8, role: "system", kind: "turn_duration" as Item["kind"],
+      turn_duration: { duration_ms: 1000, source: "test", user_item_id: "u1#0" },
+    } as Item;
+    await draw(wake, newTool, lateDuration);
+
+    expect.soft(visible(stopBtn())).toBe(true);
+    expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
+  });
+
+  it("keeps Stop and Esc when a wake is still queued inside the running turn", async () => {
+    const queuedWake: Item = { ...wake, id: "wq#0", seq: 8, queued: true };
+    await draw(newTool, queuedWake);
+
+    expect.soft(visible(stopBtn())).toBe(true);
+    expect(host.querySelector('[data-work-group="live"]')).not.toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
+  });
+
+  it.each([1, 2])("keeps Stop and Esc for a running tool after %i queued follow-ups", async (count) => {
+    const followUps = [8, 9].slice(0, count).map((seq): Item =>
+      ({ id: `q${seq}#0`, seq, role: "user", kind: "text", text: "Also check the logs", queued: true }));
+    await draw(newTool, ...followUps);
+
+    expect.soft(visible(stopBtn())).toBe(true);
+    pressEscape();
+    await flush();
+    expect(interrupts.mock.calls).toEqual([[interruptPath, "POST"]]);
+  });
+
+  it("hides Stop when the turn a follow-up joined was interrupted with its tool unresolved", async () => {
+    await draw({ ...oldTool }, { ...interrupted, id: "q4#0", role: "user", kind: "text", text: "Also", queued: true },
+      { ...interrupted, seq: 5 });
+    expect(stopBtn()).toBeNull();
+    pressEscape();
+    await flush();
+    expect(interrupts).not.toHaveBeenCalled();
+  });
+
   it("uses the wake time to wait for a lagging session status", async () => {
     vi.spyOn(Date, "now").mockReturnValue(Date.parse(wakeAt) + 1_000);
     transcript.streamEnded = true;

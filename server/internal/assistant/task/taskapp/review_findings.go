@@ -431,10 +431,25 @@ func CleanInvestigationFinding(id, summary, next, source string, seen map[string
 	next = textfmt.OneLine(next)
 	source = textfmt.Clip(textfmt.OneLine(source), 600)
 	if !ValidInvestigationFindingID(id) {
-		return "", "", "", "", fmt.Errorf("a finding id must be 1–48 ASCII letters, digits, hyphens or underscores")
+		return "", "", "", "", fmt.Errorf(`a finding id must be 1–48 ASCII letters, digits, hyphens or underscores (e.g. "finding-1"); expected {"id":"finding-1","summary":"...","next":"...","source":"..."}`)
 	}
-	if seen[id] || summary == "" || next == "" || textfmt.Clip(next, 200) != next || source == "" {
-		return "", "", "", "", fmt.Errorf("finding %q needs a unique id, summary, next (the action, up to 200 characters), and source", id)
+	var problems []string
+	if seen[id] {
+		problems = append(problems, "duplicate id")
+	}
+	if summary == "" {
+		problems = append(problems, "missing summary")
+	}
+	if next == "" {
+		problems = append(problems, "missing next")
+	} else if textfmt.Clip(next, 200) != next {
+		problems = append(problems, "next exceeds 200 characters")
+	}
+	if source == "" {
+		problems = append(problems, "missing source")
+	}
+	if len(problems) > 0 {
+		return "", "", "", "", fmt.Errorf(`finding %q (%s) needs a unique id, summary, next (the action, up to 200 characters), and source; expected {"id":"finding-1","summary":"...","next":"...","source":"..."}`, id, strings.Join(problems, ", "))
 	}
 	seen[id] = true
 	return id, summary, next, source, nil
@@ -449,8 +464,22 @@ func OwnerCancellationCard(d db.TodoDecisionRow, askPrefix, timeLayout string) b
 	if d.SourceMachine != "" || d.SourceSession != "" {
 		return d.SourceMachine != "" && d.SourceSession != ""
 	}
-	asked, err := time.Parse(timeLayout, strings.TrimPrefix(d.AskID, askPrefix))
-	return err == nil && d.SourceMessage == d.AskID && d.AskID == askPrefix+asked.UTC().Format(timeLayout)
+	askRound, askOK := strings.CutPrefix(d.AskID, askPrefix)
+	messageRound, messageOK := strings.CutPrefix(d.SourceMessage, askPrefix)
+	if !askOK || !messageOK || askRound == "" || messageRound == "" {
+		return false
+	}
+	askedAt, err := time.Parse(timeLayout, askRound)
+	if err != nil {
+		return false
+	}
+	messageAt, err := time.Parse(timeLayout, messageRound)
+	if err != nil {
+		return false
+	}
+	// Ask IDs are canonical UTC while card source messages preserve the round's original formatting. Compare the
+	// instants so equivalent offsets and fractional-second spellings identify the same server-generated ask.
+	return askedAt.Equal(messageAt)
 }
 
 // LatestOwnerDecisionID returns the ID of the most recent owner-authored decision in rows.

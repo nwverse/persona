@@ -89,6 +89,7 @@ type MeetingConfig struct {
 	CalendarAuthError      string    `json:"calendar_auth_error,omitempty"`
 	Greeting               string    `json:"greeting,omitempty"`
 	SummaryPrompt          string    `json:"summary_prompt,omitempty"`
+	SummaryChatID          string    `json:"summary_chat_id,omitempty"`
 
 	// Live wake-triggered in-meeting Q&A settings (opt-in, default disabled).
 	QAEnabled     bool     `json:"qa_enabled,omitempty"`
@@ -128,6 +129,10 @@ func (m *MeetingConfig) Validate() error {
 	m.CalendarAuthError = strings.TrimSpace(m.CalendarAuthError)
 	m.Greeting = strings.TrimSpace(m.Greeting)
 	m.SummaryPrompt = strings.TrimSpace(m.SummaryPrompt)
+	m.SummaryChatID = strings.TrimSpace(m.SummaryChatID)
+	if m.SummaryChatID != "" && !ValidChatID(m.SummaryChatID) {
+		return fmt.Errorf("invalid meeting_summary_chat_id %q: expected Feishu chat_id starting with oc_", m.SummaryChatID)
+	}
 	m.Space = strings.TrimSpace(m.Space)
 	m.Launcher = strings.TrimSpace(m.Launcher)
 	m.Model = strings.TrimSpace(m.Model)
@@ -322,7 +327,15 @@ func (r *TriggerRule) Validate() error {
 	return nil
 }
 
-var validID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$`)
+var (
+	validID     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$`)
+	validChatID = regexp.MustCompile(`^oc_[A-Za-z0-9_-]{1,125}$`)
+)
+
+// ValidChatID reports whether id is a valid Feishu group chat_id ("oc_" + 1..125 ASCII [A-Za-z0-9_-]).
+func ValidChatID(id string) bool {
+	return validChatID.MatchString(id)
+}
 
 // Redacted returns a copy of BotConfig with secrets stripped for display / tool output.
 func (b BotConfig) Redacted() BotConfig {
@@ -392,17 +405,44 @@ type PendingPermit struct {
 
 // MeetingRecord tracks one bot meeting attendance attempt / session.
 type MeetingRecord struct {
-	ID         string    `json:"id"`
-	BotID      string    `json:"bot_id"`
-	MeetingID  string    `json:"meeting_id,omitempty"`
-	MeetingNo  string    `json:"meeting_no,omitempty"`
-	Topic      string    `json:"topic,omitempty"`
-	Status     string    `json:"status"` // joining | active | ended | failed
-	JoinedAt   time.Time `json:"joined_at,omitzero"`
-	EndedAt    time.Time `json:"ended_at,omitzero"`
-	LinesCount int       `json:"lines_count,omitempty"`
-	Summary    string    `json:"summary,omitempty"`
-	Error      string    `json:"error,omitempty"`
+	ID             string    `json:"id"`
+	BotID          string    `json:"bot_id"`
+	MeetingID      string    `json:"meeting_id,omitempty"`
+	MeetingNo      string    `json:"meeting_no,omitempty"`
+	Topic          string    `json:"topic,omitempty"`
+	Status         string    `json:"status"` // joining | active | ended | failed
+	EndReason      string    `json:"end_reason,omitempty"`
+	JoinedAt       time.Time `json:"joined_at,omitzero"`
+	EndedAt        time.Time `json:"ended_at,omitzero"`
+	LastActivityAt time.Time `json:"last_activity_at,omitzero"`
+	LinesCount     int       `json:"lines_count,omitempty"`
+	PollPageToken  string    `json:"poll_page_token,omitempty"`
+	SummaryChatID  string    `json:"summary_chat_id,omitempty"`
+	Summary        string    `json:"summary,omitempty"`
+	Error          string    `json:"error,omitempty"`
+}
+
+var pageTokenParamRe = regexp.MustCompile(`(?i)([?&]page_token=)[^&\s"'<>]+`)
+
+// Public returns a copy of MeetingRecord safe for external MCP/HTTP/UI listing
+// (omitting internal poll cursors and stripping any page_token embedded in error URLs).
+func (m MeetingRecord) Public() MeetingRecord {
+	cp := m
+	rawCursor := strings.TrimSpace(cp.PollPageToken)
+	cp.PollPageToken = ""
+	if cp.Error != "" {
+		cp.Error = pageTokenParamRe.ReplaceAllString(cp.Error, "${1}[REDACTED]")
+		if rawCursor != "" {
+			cp.Error = strings.ReplaceAll(cp.Error, rawCursor, "[REDACTED]")
+		}
+	}
+	if cp.EndReason != "" {
+		cp.EndReason = pageTokenParamRe.ReplaceAllString(cp.EndReason, "${1}[REDACTED]")
+		if rawCursor != "" {
+			cp.EndReason = strings.ReplaceAll(cp.EndReason, rawCursor, "[REDACTED]")
+		}
+	}
+	return cp
 }
 
 // PendingRegistration tracks an in-progress or recently finished Feishu device-code
@@ -592,13 +632,17 @@ type stateFile struct {
 
 // Store provides thread-safe atomic persistence in the extension's private data directory (0600).
 type Store struct {
-	mu                sync.RWMutex
-	path              string
-	keyring           *KeyRing
-	secretErrs        map[string]string
-	regSecretErrs     map[string]string
-	calAuthSecretErrs map[string]string
-	data              stateFile
+	mu                 sync.RWMutex
+	transcriptMu       sync.Mutex
+	transcriptStats    map[string]transcriptFileStats
+	path               string
+	keyring            *KeyRing
+	secretErrs         map[string]string
+	regSecretErrs      map[string]string
+	calAuthSecretErrs  map[string]string
+	maxTranscriptLines int
+	maxTranscriptBytes int
+	data               stateFile
 }
 
 // Open loads or initializes the state file under dir.
@@ -1074,10 +1118,13 @@ func (s *Store) MarkChatsSeen(botID string, chatIDs []string) ([]string, bool, e
 	return newly, initial, s.saveLocked()
 }
 
-// SaveMeeting appends or updates a meeting record (keeping the latest 100).
+// SaveMeeting appends or updates a meeting record (keeping the latest 100) and
+// removes persisted transcript JSONL files for any evicted finished meetings.
+// Still-active/joining meetings are never evicted so live transcript files stay intact.
 func (s *Store) SaveMeeting(rec MeetingRecord) error {
+	var evictedIDs []string
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if rec.ID == "" {
 		rec.ID = NewID("mt")
 	}
@@ -1092,10 +1139,92 @@ func (s *Store) SaveMeeting(rec MeetingRecord) error {
 	if !replaced {
 		s.data.Meetings = append(s.data.Meetings, rec)
 		if len(s.data.Meetings) > 100 {
-			s.data.Meetings = s.data.Meetings[len(s.data.Meetings)-100:]
+			toEvict := len(s.data.Meetings) - 100
+			kept := make([]MeetingRecord, 0, len(s.data.Meetings))
+			for _, existing := range s.data.Meetings {
+				if toEvict > 0 && existing.Status != "active" && existing.Status != "joining" {
+					if existing.ID != "" {
+						evictedIDs = append(evictedIDs, existing.ID)
+					}
+					toEvict--
+					continue
+				}
+				kept = append(kept, existing)
+			}
+			s.data.Meetings = kept
 		}
 	}
-	return s.saveLocked()
+	err := s.saveLocked()
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	for _, id := range evictedIDs {
+		_ = s.DeleteMeetingTranscript(id)
+	}
+	return nil
+}
+
+// FindMeeting resolves a meeting record by record ID ("mt_..."), Feishu meeting_id,
+// or 9-digit meeting_no (optionally filtered by botID). When query is empty, it returns
+// the newest meeting matching botID.
+func (s *Store) FindMeeting(botID, query string) (MeetingRecord, bool) {
+	botID = strings.TrimSpace(botID)
+	q := strings.TrimSpace(query)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if q == "" {
+		for i := len(s.data.Meetings) - 1; i >= 0; i-- {
+			m := s.data.Meetings[i]
+			if botID != "" && m.BotID != botID {
+				continue
+			}
+			return m, true
+		}
+		return MeetingRecord{}, false
+	}
+
+	// Priority: exact record ID -> Feishu meeting_id -> meeting_no (newest first).
+	for i := len(s.data.Meetings) - 1; i >= 0; i-- {
+		m := s.data.Meetings[i]
+		if botID != "" && m.BotID != botID {
+			continue
+		}
+		if m.ID == q {
+			return m, true
+		}
+	}
+	for i := len(s.data.Meetings) - 1; i >= 0; i-- {
+		m := s.data.Meetings[i]
+		if botID != "" && m.BotID != botID {
+			continue
+		}
+		if m.MeetingID != "" && m.MeetingID == q {
+			return m, true
+		}
+	}
+	digits := digitsOnly(q)
+	for i := len(s.data.Meetings) - 1; i >= 0; i-- {
+		m := s.data.Meetings[i]
+		if botID != "" && m.BotID != botID {
+			continue
+		}
+		if m.MeetingNo != "" && (m.MeetingNo == q || (digits != "" && digitsOnly(m.MeetingNo) == digits)) {
+			return m, true
+		}
+	}
+	return MeetingRecord{}, false
+}
+
+func digitsOnly(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // ListMeetings returns recent meeting records (optionally filtered by botID), newest first.

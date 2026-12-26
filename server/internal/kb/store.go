@@ -293,6 +293,8 @@ type Store struct {
 	entryBudget             entryIndexBudget // shared byte ceiling for both indexes
 	meta                    metaCache        // decoded chats' and projects' meta.json (meta_cache.go)
 	itemMeta                itemMetaCache    // item JSON metadata without Content (items_meta_cache.go)
+	receiptsCache           receiptCache     // bounded two-layer .receipts.json/.receipts.log cache (archive_cache.go)
+	ledgerCache             ledgerCache      // bounded two-layer retention.json/.retention.log cache (archive_cache.go)
 	// itemAliases is the lazily loaded canonical-name lookup used by link-stub ingestion.
 	itemAliases itemAliasIndex
 	mu          sync.Mutex
@@ -319,10 +321,16 @@ type Store struct {
 	audioRangeSyncPCM func(*os.File) error
 	audioRangeSyncDir func(string) error
 	recordingWrite    func(string, []byte) error // per-store candidate fault injection
-	recordingReadWait func()                     // per-store read-entry observation for concurrency tests
-	itemMetaReadDone  func()                     // per-store metadata-miss observation for cancellation tests
-	itemFullReads     atomic.Int64               // full-body Item reads, for N+1 regression assertions
-	recordingRemove   func(string) error         // per-store commit fault injection
+	// legacyItemWriteFault is a test-only fault seam for the one-time legacy
+	// metadata reconciliation; it is consulted before each conditional write.
+	legacyItemWriteFault func(kind, id string) error
+	// legacyItemFullReads counts full-file reads performed by the legacy item
+	// reconciliation write path, for streaming-scan regression assertions.
+	legacyItemFullReads atomic.Int64
+	recordingReadWait   func()             // per-store read-entry observation for concurrency tests
+	itemMetaReadDone    func()             // per-store metadata-miss observation for cancellation tests
+	itemFullReads       atomic.Int64       // full-body Item reads, for N+1 regression assertions
+	recordingRemove     func(string) error // per-store commit fault injection
 	// kbdocRollbackWrite overrides the durable restore primitive used by a
 	// failed KBDoc group rollback. It is a test-only fault seam (nil means the
 	// normal archiveWrite); forward writes keep bypassing it so recovery and
@@ -426,6 +434,8 @@ func NewStore(dir string) (*Store, error) {
 func (s *Store) configureCacheLimits() {
 	s.meta.configureFromEnv()
 	s.itemMeta.configureFromEnv()
+	s.receiptsCache.configureFromEnv()
+	s.ledgerCache.configureFromEnv()
 	s.entryBudget.maxBytes.Store(itemMetaEnvLimit(entryIndexEnvBytes, defaultEntryIndexCacheBytes))
 	s.projectList.budget = &s.entryBudget
 	s.peopleList.budget = &s.entryBudget
@@ -876,22 +886,47 @@ func (s *Store) projectLog(slug string, n int) []string {
 const logChunk = 64 << 10
 
 // scanLog moves a project's timeline into the archive's zone if it must (settleLogLocked), then hands f its "- " lines,
-// newest first, until f returns false. Only as much of the file is read as those lines take; a line f is handed is
-// valid only until f returns. A missing or unreadable timeline has no lines.
+// newest first, across the active log.md tail and any historical archive shards under logs/*.md, until f returns false.
+// Only as much of the timeline is read as those lines take; a line f is handed is valid only until f returns. A missing
+// or unreadable timeline has no lines.
 func (s *Store) scanLog(slug string, f func(line []byte) bool) {
+	if !validProjectSlug(slug) {
+		return
+	}
 	s.lockArchive()
 	_, _ = s.settleLogLocked(slug)
 	s.unlockArchive()
-	file, err := os.Open(s.path(KindProject, slug, "log.md"))
+	stopped := false
+	visit := func(line []byte) bool {
+		if !f(line) {
+			stopped = true
+			return false
+		}
+		return true
+	}
+	if file, info, err := openRegularFileStrict(s.path(KindProject, slug, "log.md")); err == nil {
+		if info.Size() > 0 {
+			_ = scanLogFile(file, info.Size(), visit)
+		}
+		_ = file.Close()
+		if stopped {
+			return
+		}
+	}
+	shards, err := s.projectLogShardPaths(slug)
 	if err != nil {
 		return
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return
+	for i := len(shards) - 1; i >= 0 && !stopped; i-- {
+		file, info, err := openRegularFileStrict(shards[i])
+		if err != nil {
+			continue
+		}
+		if info.Size() > 0 {
+			_ = scanLogFile(file, info.Size(), visit)
+		}
+		_ = file.Close()
 	}
-	_ = scanLogFile(file, info.Size(), f)
 }
 
 // scanLogFile visits the timeline entries in the first size bytes of the open file, newest first.

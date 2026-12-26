@@ -7,6 +7,7 @@ import (
 	"time"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -32,6 +33,7 @@ func init() { nodeRPC("assistant.cancel_supervision", (*Node).assistantCancelSup
 // assistantInput is one user message written to claude: its id, what the user wrote and the message's content
 // (the live snapshot, any images, the words) to write it again.
 type assistantInput struct {
+	hubAt   time.Time // Original hub receipt, unchanged across process starts and queue rewrites.
 	id      string
 	text    string
 	images  []proto.Image
@@ -41,36 +43,49 @@ type assistantInput struct {
 	// supervision: the message came from the manager as a supervision message (its structured message source, not its
 	// words), so the manager can take it back while it has not started (assistantCancelSupervision).
 	supervision bool
+	skillOwner  string // whose skills text picks from (withSkillOwner), "" when it picks none
 	beforeWrite func() error
 	// urgent: inserted through the opt-in urgent A2A channel so subsequent normal inputs stay behind it.
 	urgent bool
+	back   bool                    // taken back before it started (stopForRewind)
 	turn   runtimeextras.TurnInput // the message it carries, for the report of the turn that runs it (turnStarted)
+	// recoverID: the app's original delivery ID for an ordinary TUI input
+	recoverID string
 }
 
-// assistantInputKeep is how long a message whose lifecycle never comes (a Claude Code without command_lifecycle,
-// or one that started it before saying anything) is remembered; one it queued is kept until it says more.
-const assistantInputKeep = time.Minute
-
-// writeInput writes in as a user message with a new id and remembers it until Claude says what became of it. It is
+// writeInput writes in as a user message with a new id (a held one: its own) and remembers it until Claude says what became of it. It is
 // remembered before it is written: Claude Code says it queued it within a millisecond (measured on 2.1.322), and the
 // reader drops a lifecycle line of an id it does not know. A message whose write failed is forgotten again.
 func (p *assistantProc) writeInput(in assistantInput) error {
-	in.id, in.queued, in.at = newUUID(), false, time.Now()
+	in.queued, in.at = false, time.Now()
+	in.id, in.turn = in.turn.MessageID(newUUID())
 	if in.beforeWrite != nil {
 		if err := in.beforeWrite(); err != nil {
 			return err
 		}
 	}
-	line, _ := json.Marshal(map[string]any{"type": "user", "uuid": in.id,
-		"message": map[string]any{"role": "user", "content": in.content}})
+	message := map[string]any{"type": "user", "uuid": in.id,
+		"message": map[string]any{"role": "user", "content": in.content}}
+	line, _ := json.Marshal(message)
+	if p.inputJournal != "" && in.recoverID != "" {
+		message["client_msg_id"], message["sent_at"] = in.recoverID, in.at
+		if !in.hubAt.IsZero() {
+			message["hub_input_at"] = in.hubAt
+		}
+		owned, _ := json.Marshal(message)
+		if err := tuisubmit.AcceptInput(p.inputJournal, owned); err == nil {
+			line = owned
+		} // else it goes in untracked, and its receipt stays unconfirmed
+	}
 	p.mu.Lock()
-	p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return !w.queued && time.Since(w.at) > assistantInputKeep })
+	p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return !w.queued && time.Since(w.at) > nodeassistant.InputKeep })
 	p.written = append(p.written, in)
 	p.mu.Unlock()
 	if err := p.write(line); err != nil {
 		p.mu.Lock()
 		p.written = slices.DeleteFunc(p.written, func(w assistantInput) bool { return w.id == in.id })
 		p.mu.Unlock()
+		tuisubmit.ReleaseInput(p.inputJournal, line)
 		return err
 	}
 	return nil
@@ -136,15 +151,6 @@ func (p *assistantProc) queuedLocked() []assistantInput {
 // W122QueueText projects the displayed text of one queued input.
 func (w assistantInput) W122QueueText() string { return w.text }
 
-// queuedTexts are the words the queue strip shows: what the user wrote ("" for photos alone, which the apps label).
-func queuedTexts(q []assistantInput) []string {
-	return nodeassistant.W122QueueTexts(q)
-}
-
-// assistantQueueEdit is the answer to an edit: the messages that were queued (the one taken back is the app's to put in
-// its composer) and their images.
-type assistantQueueEdit = proto.QueueEdit
-
 // assistantQueueProc is the claude running conversation id, or a refusal saying why its queue can't be changed.
 func (n *Node) assistantQueueProc(id string) (*assistantProc, error) {
 	n.mu.Lock()
@@ -164,7 +170,7 @@ func (n *Node) assistantQueueProc(id string) (*assistantProc, error) {
 // their order the others are cancelled; otherwise everything from the first moved one on is cancelled and the kept
 // ones are written again in the new order. A message taken in meanwhile can't be cancelled: it is not written again,
 // and when it was one to take out the answer is a refusal (it went to Persona).
-func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int) (assistantQueueEdit, error) {
+func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int) (proto.QueueEdit, error) {
 	return nodeassistant.W122QueueEdit(w122QueueDeps{n}, ctx, id, keep)
 }
 

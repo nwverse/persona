@@ -1,5 +1,34 @@
 # Lessons: hub / node and networking
 
+## Compare a thing with the last list that showed it, not with the last list (2026-12-25, #41280)
+
+To notice that a workspace got another name at its computer, the list before and the new one look enough. They are not
+on the path that matters, an update of the hub and its computers together: the hub starts with the list the stopped one
+left, the node's first list comes before its terminal host has answered and has none of that host's sessions, and only
+the next one has the new names, all of them new compared with the list before. `sessioncache.SpaceBook` keeps where
+each session was in the last list that showed its workspace, and gives that to the next hub process, for computers that
+are away too. The hub's hand-over of the lists themselves covers only computers that are online, for two minutes.
+
+- The workspace's id does not say that it is the same one, since a host may give an id out again; a session that was in
+  it and still is does.
+- `space_kind` is what a session runs in, not a part of the workspace's identity: a folder's workspace has the Codex
+  App's and the runtimes' chats beside its terminal host's (`joinFolderSpaces`), each with its own kind. Counted by kind
+  and id, one workspace with a new name is two workspaces that share it.
+- A list without a single session of a host says nothing about that host's workspaces. They still have their names, and
+  another workspace may be about to take one of them.
+- What is kept by name cannot follow to a name that another workspace has as well: that one would be pinned, muted or
+  linked with it. Git worktrees go by their branch, so several share a name on nearly every computer.
+
+## Every build that starts counts the guards an earlier start left (2026-12-25, #40946)
+
+A manager installs the Health authority triggers as it starts and then counts them by a name pattern; any other number stops
+it. A new guarded table got two triggers under the same pattern, so the database a newer build had started on once held 28
+where the build before wants 26: after a way back the assistant exited at every start. The migration check says nothing, the
+migrations were expand-only; what a program writes at startup is part of the contract too. The guards of a table a released
+build does not know have names that build does not count (`healthLaterTables` in `server/internal/db/health_authority.go`),
+and the test runs the released build's own count, word for word. Before a deploy, start the live build once more on a database
+the candidate has started on.
+
 ## A write to a long-closed to-do must name it (#39374)
 
 The superseded cutoffs (`server/internal/assistant/fleetstate/cutoff_index.go`) are kept between changes of the to-do
@@ -489,6 +518,7 @@ A local context cancellation only starts delivery of `rpc.cancel`; it does not p
 
 The active Link client reports `connected` immediately after writing `hello`; the hub may still be writing its initial `endpoints` and `node` messages. A lifecycle test that kills SSH, switches mode or unpairs on that status can make the hub write to a closed socket. Wait for the same connection to report the hub name and online node, in that order, before the destructive step. To reproduce the early close deterministically, hold the hub at that write boundary, use an abortive tunnel close and wait for the SSH process to die: a graceful FIN alone can still let the first writes succeed (`server/internal/link/ssh_readiness_test.go`).
 
+<a id="queue-admission-decides-notification-replay-10394-1"></a>
 ## Queue admission decides notification replay (#10394)
 
 A connected WebSocket is not evidence that its outbound queue accepted a notification. Record admission per device
@@ -513,14 +543,6 @@ UI routes and switches identify a contribution by extension plus local ID. A glo
 make an unrelated disabled built-in block installation. Check both registry preview and plan commit: fixing only
 preview leaves the install broken. Exercise real installs, batched plans, upgrades, rollback and reload, while keeping
 non-UI contribution conflicts and within-manifest duplicate checks intact.
-
-## Queue admission decides notification replay (#10394)
-
-A connected WebSocket is not evidence that its outbound queue accepted a notification. Record admission per device
-and retain the event in the existing reconnect ring when every eligible socket rejects it. If another socket for the
-same credential accepts it, do not retain a duplicate. Keep recipient-selection counts separate from queue admission
-and delivery. Exercise the real notification bus handler with a full queue, same-ID outbox retry and reconnect;
-keep push-route, capability and preference exclusions intact.
 
 ## Empty assistant creation must not become a model turn
 
@@ -2331,7 +2353,7 @@ back) and only keeps the entry. Tell them apart by git's `CONFLICT` lines plus `
 ## File preview foundations (2026-11-04, #1292)
 
 - **JPEG pixels are stored before EXIF orientation** (#1303): apply all eight primary-image orientations, including mirrors, before sizing a thumbnail. Re-encoding alone drops the orientation metadata. Keep metadata scans bounded and separate from nested/thumbnail IFDs. A derived thumbnail's ETag also needs a processing version. Revalidate persisted disk thumbnails once per launch even when a listing's size and modification time match, and change the browser URL when the node upgrades so a fresh cache entry cannot hide a processing change. The web Files panel keys the URL by file version and node version. A version read from browser storage may predate an upgrade. Replace it once on the current page when a different version arrives, and keep the last known version for offline machines still on the list. Callers with only the path, and machines without a known node version, still use a page-load identity. Test both upgrade orders with a seeded old image. A new client may see an old node first, and unupdated clients can retain their private caches until they refresh or upgrade.
-- **Go `mime.TypeByExtension` varies by machine**: it reads `/etc/mime.types` and other system files; docx / xlsx / ipynb / heic may be known on one machine and empty on another, making MIME-selected viewers differ for the same file. Keep a fixed preview-type table in node (`node/filemime.go`); outside it, consult the system, then sniff initial bytes.
+- **Go `mime.TypeByExtension` varies by machine**: it reads `/etc/mime.types` and other system files; docx / xlsx / ipynb / heic may be known on one machine and empty on another, making MIME-selected viewers differ for the same file. Keep a fixed preview-type table in node (`node/workspace/filemime.go`); outside it, consult the system, then sniff initial bytes.
 - **An extension can name two formats** (#7974): `.ts` is TypeScript and MPEG transport stream, `.mts` TypeScript and AVCHD video. The system tables pick one (a Mac's `/etc/apache2/mime.types` says `video/mp2t`, Linux shared-mime-info lists `text/vnd.qt.linguist` first), so a fixed table entry would be wrong half the time too: such names are typed by their first bytes (`proto.ScriptOrStream`: sync byte `0x47` every 188 bytes, binary; else text). Older nodes keep answering by the name until their computer updates, so the hub's `file.read` relay re-checks a streamed `video/mp2t` through `file.chunk`; a type fix that lives only in the node reaches nobody whose files are on another computer.
 - **`qlmanage -t` hangs on locked Macs** (still running after 30 seconds measured), without errors. System thumbnail tools need timeouts, cooldown after a timeout, and one concurrent execution: a file list may request dozens, otherwise node fills with stuck processes waiting on every thumbnail.
 - **Hub and web share an origin; isolate inline files**: standalone `Content-Disposition: inline` SVG / HTML scripts run as the web app and can read localStorage tokens. Inline only images, audio/video, PDF, with `Content-Security-Policy: sandbox`; PDF is exempt because Chrome won't display sandboxed PDFs.
@@ -3339,10 +3361,11 @@ An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`,
 
 ## Embedded code: stored raw, copied per package, read whole on first use (2026-11-10, #3455)
 
-- `//go:embed` stores files as they are. The runtime packages (`server/internal/runtimepkg`) went into `personad`, `persona-node` and `persona-manager` raw: 1.63 MB, 1.06 MB of it one package's bundled bridge, and `runtime-sdk` three times over. Generate writes each `integrations/` directory a package takes as one gzipped tar, stored once however many packages take it: 425 KB. A release archive is gzipped anyway, so the download stays the same (within 0.1%); what shrinks is the binary on disk and in memory, by about 0.93 MB.
+- `//go:embed` stores files as they are. The runtime packages (`server/internal/runtimepkg`) went into `personad`, `persona-node` and `persona-manager` raw: 1.63 MB, 1.06 MB of it one package's bundled bridge, and `runtime-sdk` three times over. Generate writes each `integrations/` directory a package takes as one gzipped tar, stored once however many packages take it: 425 KB. A release archive is gzipped anyway, so the download stays the same (within 0.1%); what shrinks is the binary on disk and in memory, by about 0.93 MB. The archives are zstd since #41626, and since #42188 there is one for all packages: the runtimes have much in common with the SDK and with each other, and an archive cannot refer to another. That took 23.7 KB of 516 KB. Loading a package unpacks the 2 MB of all of them, 2.3 to 2.9 ms where it was 0.2 to 2.1, and each loaded package has its own copy of the SDK: a program that loads all seven keeps 2.7 MB, not 2.0.
 - Keep generated archives byte-for-byte reproducible: no name or time in the gzip header, mode 0644, time 0 and no owner in tar entries, a fixed level, entries in path order (`TestGenerate` runs it twice and compares).
-- A set read whole on first use keeps all of it: the first `Load` walked every package, so a node serving only DSH held that 1 MB bridge too (1.6 MB retained). Unpack per package and per part, each once (`dist.load`): 0.21 MB for DSH. Prove the unpacked files and hash equal the sources' (`TestGeneratedPackages`).
-- Compressed code is noise to a strings scan. `check_bundle_privacy.py --whole-short` inflates every gzip member it finds in a binary and scans that text as well; a test hides a private word in a member inside binary bytes, after another member and in a member cut short.
+- A set read whole on first use keeps all of it: the first `Load` walked every package, so a node serving only DSH held that 1 MB bridge too (1.6 MB retained). Unpack per package, once, and keep that package's files only (`dist.load`): 0.21 MB for DSH. Prove the unpacked files and hash equal the sources' (`TestGeneratedPackages`).
+- Compressed code is noise to a strings scan. `check_bundle_privacy.py --whole-short` unpacks every gzip member and zstd frame it finds in a binary and scans that text as well; a test hides a key in one inside binary bytes, after another one and in one cut short. When nothing on the computer can unpack a frame, the scan fails instead of passing over it. That was not enough: the first version of #42188 compressed each runtime against the SDK's files as a dictionary, the scan passes over a frame that names one, and a key planted in a runtime came out as clean, with every test green, because those tests packed their own frames. The archive's name ends in the hash of its files, so the scan now compares that with what it unpacked and fails when they differ, and a test runs it over what `Generate` writes. When a check reads what a build makes, test it on that, and let it fail when it did not find what must be there.
+- The archive is zstd since #41626, and its name still ends in `.tar.gz`. The first version renamed the archives, which would have ended every update: a released program searches a new one for that name before it installs it (`update.CheckRuntimePackages`), and the hub, the nodes and `deploy.sh` all go through that check. Before you change what a build embeds, ask who reads the **new program** in an **old** one, not only who unpacks the content.
 
 ## A download the app gave up on, and a budget no slow link could meet (2026-11-10, #3692)
 
@@ -4002,6 +4025,13 @@ message. A damaged journal blocks the restore too. Keep the independent recovery
 material. The ordinary case is an absent journal. It takes a local existence check and follows the existing
 rollback path.
 
+A marker that several processes retire by moving it must never be rewritten with a plain save (#42316). The start
+count read `pending.json`, the watchdog renamed it to its claim, and the save made a second marker, so the build being
+undone could still confirm. Exchange the new content with the existing file in one step (`update.SaveExisting`): it
+fails when the marker is gone, and older supervisors that only rename still work. Reading and then restoring without
+the rename has the same gap, which the Edge had. Whoever polls for the marker must also look for the claim
+(`update.HasPendingRecovery`), or going back looks like a confirmation.
+
 ## Deployment wake receipts and notification cooldowns (#22488)
 
 A phone notification cooldown can hide a task wake before the manager sees it. Report structured deployment failures
@@ -4268,3 +4298,18 @@ per touched test file, which can raise `test_lines` even as deleting the alias f
 Offset it by moving pure leaf tests to the owning package (the `KeepsFileSignIn` filesystem test moved to
 `node/agentexec/agy`) or compacting the guarded reads; do not edit `testdata/node_root.txt` to make room — the baseline only
 falls, and the global tightening is tracked separately.
+
+## A stopping node is not a caller that gave up, and restart tests need both real ends (#41354)
+
+When a node stops while a resumable card waits for the owner, the ask's request context and the hub link are torn down
+at the same time. If the ask unblocks before the hub peer finishes closing, `hooks.Authorizer.Authorize` sees a live
+peer and a cancelled context, mistakes shutdown for the caller going away, and sends `interaction.cancel` — measured
+against a real resident node, ~40% of waiting runtime cards and half of Claude Code hook cards were withdrawn on
+restart. Carry the node's own lifetime context separately (`hooks.WithNodeLife`) so shutdown is never confused with
+caller cancellation: a stopping node withdraws no resumable card, while a caller that actually disconnects still does.
+
+The companion bug — stamping a fresh `created_at` on every runtime re-ask, which the manager's `askround.SameOccurrence`
+rejects as a reused id — escaped earlier unit tests because the node side and the manager side were tested only against
+fakes that did not enforce each other's rules. Test restarts across the real node and the real manager over a shared
+store, and wait for reply-write completion (`rpc.AfterReplyErr`) before forgetting recovery state so a broken write does
+not drop the timestamp before the runtime hears its answer.

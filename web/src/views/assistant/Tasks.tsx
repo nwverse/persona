@@ -5,11 +5,11 @@
 // dock and the tasks' questions are in TaskRows.tsx, which only lazy parts load: the chat reaches this file from the
 // first screen, so nothing here may import it.
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, Component, type ErrorInfo, type ReactNode } from "react";
-import { isOpenPipelineState, rolePipelineEffectiveState } from "./role-pipeline-open";
-import { assistantEntries, entryStatus, isRunningItemActive } from "../../lib/assistant-entries";
+import { rolePipelineInConversation, rolePipelineVisibleInDock } from "./role-pipeline-open";
+import { assistantEntries, conversationHandedOutIds, entryStatus, isRunningItemActive } from "../../lib/assistant-entries";
 import { withTrayFinished, withTrayRunning } from "../../lib/conversation-tray";
 import { tellHubOfKeptRestores } from "../../lib/todo-restore";
-import { taskInConversation, type TaskCardMetadata } from "../../lib/task-cards";
+import type { TaskCardMetadata } from "../../lib/task-cards";
 import { directUserInteraction, directUserWaiting, projectDirectWaiting, takeDirectWaitingRequest } from "../../lib/direct-waiting";
 import { useRestoredTodos } from "../../lib/todo-restore";
 import { parkedTaskRoots } from "../../lib/parked-task-roots";
@@ -100,6 +100,7 @@ import type { WaitReason } from "../../lib/state-labels";
 import { waitOf } from "../../lib/todo-wait-reason";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { useCloseOnBack } from "../../lib/back-close";
+import { rowLoading } from "../../ui/row-loading";
 import { NARROW, PHONE, useMedia } from "../../lib/viewport";
 import { projectConversationTaskTray } from "./conversation-task-tray-placements";
 
@@ -251,7 +252,7 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
   const [editing, setEditing] = useState(false);
   const [ultraChoice, setUltraChoice] = useState<Record<number, boolean>>({});
   const [workspaceChoice, setWorkspaceChoice] = useState<Record<number, TaskWorkspace>>({});
-  return <AssistantCardBoundary kind="plan" id={plan.id}><Suspense fallback={null}>
+  return <AssistantCardBoundary kind="plan" id={plan.id}><Suspense fallback={rowLoading}>
     <AssistantPlanCard
       plan={plan}
       remember={remember}
@@ -278,8 +279,10 @@ export function PlanCard({ plan }: { plan: TaskPlan }) {
 export const FeedLineView = memo(function FeedLineView({ item, simplified = false }: { item: FeedItem; simplified?: boolean }) {
   const plan = useFeed((s) => (item.kind === "plan" && item.ref ? s.plans[item.ref] : undefined));
   const isLater = useFeed((s) => !!s.later[item.id]);
-  const title = useStore((s) => s.todos.find((todo) => todo.id === item.ref)?.title) ?? t("assistant-tasks.task_fallback");
-  const known = useStore((s) => s.todos.some((t) => t.id === item.ref));
+  const emptyNudgeExhausted = item.kind === "notice" && item.body?.empty_nudge_exhausted === true;
+  // An exhaustion notice may carry the conversation owner id in ref for older web readers; it is not a to-do id.
+  const title = useStore((s) => (emptyNudgeExhausted ? undefined : s.todos.find((todo) => todo.id === item.ref)?.title)) ?? t("assistant-tasks.task_fallback");
+  const known = useStore((s) => !emptyNudgeExhausted && s.todos.some((todo) => todo.id === item.ref));
   // the computer of the Agent a message started for its task (#4754): from the hub's line, else (a hub before it said) the to-do's
   const newAgent = item.kind === "routed" ? field(item, "new_agent") : undefined;
   const newAgentMachine = useStore((s) => (newAgent ? s.todos.find((x) => x.id === item.ref)?.agents?.find((a) => a.session_id === newAgent)?.machine_id : undefined));
@@ -294,7 +297,7 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
     if (item.kind === "plan") {
       const shown = plan ?? itemPlan(item);
       if (!shown) return null;
-      return shown.state === "started" && !hasDeferredPlanTasks(shown) ? <Suspense fallback={null}><PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /></Suspense> : <PlanCard plan={shown} />;
+      return shown.state === "started" && !hasDeferredPlanTasks(shown) ? <Suspense fallback={rowLoading}><PlanHandoffs plan={shown} since={item.at} groupKey={item.id} /></Suspense> : <PlanCard plan={shown} />;
     }
     if (item.kind === "task") return <HandoffFeedRun items={[item]} />;
     if (item.kind === "message" && !cardSent(item) && !cardFiled(item)) return null;
@@ -316,7 +319,7 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
         <div className="flex flex-col gap-2">
           <div className="flex flex-col items-end gap-1 pl-10">
             <span className="inline-flex items-center gap-1 text-label font-medium text-accent">
-              <Icon name={item.body?.interrupted === true ? "stop" : "send"} size={11} />
+              <Icon name="send" size={11} />
               {item.body?.interrupted === true ? t("assistant-tasks.said_to_interrupting", { title }) : t("assistant-tasks.say_to", { title })}
             </span>
             <div className="rounded-[18px] bg-field px-3.5 py-2 text-card-title">{field(item, "text")}</div>
@@ -328,16 +331,16 @@ export const FeedLineView = memo(function FeedLineView({ item, simplified = fals
     case "today":
       return <TodayCard body={item.body as unknown as TodayBody} conversation={item.conversation} at={item.at} />;
     case "brief":
-      return <Suspense fallback={null}><BriefCard item={item} /></Suspense>;
+      return <Suspense fallback={rowLoading}><BriefCard item={item} /></Suspense>;
     case "message":
       return item.ref && !isLater ? <MessageCard item={item} /> : null;
     case "inbox_suggestion":
-      return item.ref ? <Suspense fallback={null}><LazyHandoffCard item={item} /></Suspense> : null;
+      return item.ref ? <Suspense fallback={rowLoading}><LazyHandoffCard item={item} /></Suspense> : null;
     case "machine_handoff":
-      return <Suspense fallback={null}><LazyMachineHandoffLine item={item} /></Suspense>;
+      return <Suspense fallback={rowLoading}><LazyMachineHandoffLine item={item} /></Suspense>;
     case "urgent_call":
       // an urgent call (docs/assistant/urgent-call.md): its row, loaded with the first one
-      return <Suspense fallback={null}><LazyUrgentCallLine item={item} /></Suspense>;
+      return <Suspense fallback={rowLoading}><LazyUrgentCallLine item={item} /></Suspense>;
     case "notice": {
       const text = feedNotice(item);
       if (!text) return null;
@@ -574,7 +577,7 @@ function todayWaitingAsks(s: State, waiting: { id: string; title: string }[]): s
 function TodayCard({ body, conversation, at }: { body: TodayBody; conversation: string; at?: string }) {
   // one string, so useStore's compare keeps the card still while nothing it shows changes
   const asks = useStore((s) => (body.waiting?.length ? todayWaitingAsks(s, body.waiting).join(ASK_SEP) : ""));
-  return <AssistantCardBoundary kind="today" id={`${conversation}:${body.date}`}><Suspense fallback={null}>
+  return <AssistantCardBoundary kind="today" id={`${conversation}:${body.date}`}><Suspense fallback={rowLoading}>
     <LoadedTodayCard body={body} conversation={conversation} at={at} waitingAsks={asks ? asks.split(ASK_SEP) : []} />
   </Suspense></AssistantCardBoundary>;
 }
@@ -590,7 +593,7 @@ const LazyUrgentCallLine = lazy(() => import("./UrgentCallLine").then((m) => ({ 
 export const draftTasks = { useTodo, useTaskNow, progressOf, TaskMark, openTask };
 
 export function MessageCard({ item }: { item: FeedItem }) {
-  return <Suspense fallback={null}><LazyMessageDraft item={item} tasks={draftTasks} /></Suspense>;
+  return <Suspense fallback={rowLoading}><LazyMessageDraft item={item} tasks={draftTasks} /></Suspense>;
 }
 
 // ── above the composer ──
@@ -738,16 +741,11 @@ export const AssistantActionBar = memo(function AssistantActionBar({ conversatio
   }, [missingFinished]);
   const directWaiting = main === conversation;
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
-  const hasOpenPipeline = useStore((s) =>
-    s.assistant?.collaboration_roles === true &&
-    s.todos.some((todo) => {
-      const state = rolePipelineEffectiveState(todo.role_pipeline);
-      if (!todo.role_pipeline || !isOpenPipelineState(state)) return false;
-      if (todo.done_at && state !== "failed") return false;
-      if (manager && !sameManager(todo.manager, manager)) return false;
-      return taskInConversation(todo, conversation, directWaiting);
-    }),
-  );
+  const handedOut = useMemo(() => conversationHandedOutIds(conversation, metadata, feed, plans), [conversation, metadata, feed, plans]);
+  const hasOpenPipeline = useMemo(() => rolesOn && todos.some((todo) => {
+    if (manager && !sameManager(todo.manager, manager)) return false;
+    return rolePipelineVisibleInDock(todo) && rolePipelineInConversation(todo, conversation, directWaiting, handedOut);
+  }), [rolesOn, todos, manager, conversation, directWaiting, handedOut]);
   const [pipelineMounted, setPipelineMounted] = useState(false);
   useEffect(() => {
     if (rolesOn && hasOpenPipeline) setPipelineMounted(true);

@@ -53,7 +53,7 @@ func approvalState(it *InboxItem) inboxApprovalState {
 }
 
 func (state inboxApprovalState) current(b *inboxBook, it *InboxItem) bool {
-	return b.items[it.ID] == it && state == approvalState(it)
+	return b.isCurrent(it) && state == approvalState(it)
 }
 
 // Drafts already have one home in Inbox Needs you. Make an old one urgent there,
@@ -134,6 +134,9 @@ func (s *Service) checkInboxReplyApprovals(ctx context.Context, now time.Time) {
 			it.Agent.Note = g.Note + repaired.NoteSuffix
 			r.displayed = true
 		}
+		if r.displayed {
+			b.touched(it.ID)
+		}
 		r.state = approvalState(it)
 		reminders = append(reminders, r)
 	}
@@ -188,6 +191,7 @@ func (s *Service) checkInboxReplyApprovals(ctx context.Context, now time.Time) {
 			receipt := *r.item.ReplyApproval
 			receipt.Notified = true
 			r.item.ReplyApproval = &receipt
+			b.touched(r.item.ID)
 			notified = approvalState(r.item)
 		}
 		b.mu.Unlock()
@@ -242,6 +246,7 @@ func (s *Service) clearStaleReplyApprovals(ctx context.Context) {
 			it.Urgent, it.Reason = r.PreviousUrgent, r.PreviousReason
 		}
 		it.ReplyApproval = nil
+		b.touched(it.ID)
 		old.state = approvalState(it)
 		clearedRows = append(clearedRows, old)
 		items = append(items, it)

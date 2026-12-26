@@ -245,6 +245,7 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				navClearFloor = &v
 			}
 		}
+		wasComplete := tail != nil && logread.Covers(ranges, 0, *tail)
 		ranges = logread.MergeRanges(ranges, logwire.Range{From: p.FromSeq, Through: p.ThroughSeq})
 		if len(ranges) > 128 {
 			return errors.New("too many disjoint conversation ranges; synchronize the missing prefix")
@@ -376,7 +377,16 @@ func (d *DB) PutConversationPage(ctx context.Context, p ConversationPage) error 
 				$10::integer,$11::integer,$12::text,$13::boolean))`,
 			p.MachineID, p.SessionID, p.History, nextRevision, raw, tail,
 			navHistory, navRaw, navClearFloor, navBackfillSeq, navBackfillPos, navBackfillItem, navBackfillDone, changed)
-		return err
+		if err != nil {
+			return err
+		}
+		// A tail can arrive before a missing middle page. Even an empty
+		// page can finish coverage and prove a source item is gone.
+		complete := tail != nil && logread.Covers(ranges, 0, *tail)
+		if generationChanged || changed || p.Tail || p.ClearFloorSeq != nil || (complete && !wasComplete) {
+			return reconcileReactionsTx(ctx, tx, p.MachineID, p.SessionID, &reactionPageEdit{generationChanged, complete, navClearFloor})
+		}
+		return nil
 	})
 }
 
@@ -461,7 +471,7 @@ func (d *DB) readConversationPage(ctx context.Context, machine, session, history
 			return ErrConversationHistoryChanged
 		}
 		*checkpoint = version
-		rows, err := tx.Query(ctx, query, args...)
+		rows, err := tx.Query(ctx, logread.HistoryPageSQL(ctx, query), args...)
 		if err != nil {
 			return err
 		}

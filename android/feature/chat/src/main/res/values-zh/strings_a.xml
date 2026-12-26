@@ -114,7 +114,7 @@
     <string name="chat_answered_labeled">%1$s：%2$s</string>
     <string name="chat_answered_mode_accept_edits">允许编辑</string>
     <string name="chat_answered_mode_bypass">完全访问</string>
-    <string name="chat_answered_mode_default">默认权限</string>
+    <string name="chat_answered_mode_default">逐项确认</string>
     <string name="chat_context_ai_edit">AI 修改</string>
     <string name="chat_context_linked">上下文</string>
     <string name="chat_context_web_selection">网页选文</string>
@@ -281,9 +281,15 @@
     <string name="chat_tasks_permission_plan">计划模式</string>
     <string name="chat_tasks_permission_auto">自动审批</string>
     <string name="chat_tasks_permission_bypass">完全访问</string>
-    <string name="chat_tasks_permission_default">默认权限</string>
+    <string name="chat_tasks_permission_default">逐项确认</string>
     <plurals name="chat_tasks_plan_started">
         <item quantity="other">✓ 开了 %1$d 个任务</item>
+    </plurals>
+    <plurals name="chat_tasks_plan_partly_started">
+        <item quantity="other">只开了 %1$d/%2$d 个任务</item>
+    </plurals>
+    <plurals name="chat_tasks_plan_none_started">
+        <item quantity="other">%1$d 个任务没开起来</item>
     </plurals>
     <plurals name="chat_tasks_plan_dismissed">
         <item quantity="other">没开 · %1$d 个任务</item>

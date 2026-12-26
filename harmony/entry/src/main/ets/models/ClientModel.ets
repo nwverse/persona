@@ -93,8 +93,16 @@ import type { OverallAdoptionIdentity, UIPlacementChoice, UIPlacementFormFactor,
 import { UIPlacementReads } from '../core/UIPlacementReads';
 import type { UIPlacementEditorStatus, UIPlacementOverallOutcome, UIPlacementUndoOutcome } from '../core/UIPlacementReads';
 import { publicPlacementAccess, UI_PLACEMENTS_FEATURE } from '../core/UIPlacementsLegacyCompat';
-import { secondaryPlacementPatch, secondaryPlacementReset } from '../core/SecondaryPlacements';
-import type { SecondaryPlacementGroup, SecondaryPlacementSection } from '../core/SecondaryPlacements';
+import {
+  resolveHarmonyTimelineReadPolicy,
+  sessionHistorySupportsFoldClasses,
+  transcriptFoldModeKey,
+  type HarmonyTimelineReadPolicy,
+  type ManagerTimelineCapability,
+  type TranscriptTimelineQuery,
+} from '../core/TimelinePolicy';
+import { isSidebarThreeColumnActive, secondaryPlacementPatch, secondaryPlacementReset, sidebarConversationsVariantPatch } from '../core/SecondaryPlacements';
+import type { SecondaryPlacementGroup, SecondaryPlacementSection, SidebarConversationVariantChoice } from '../core/SecondaryPlacements';
 import type { UIPlacementAccess, UIPlacementRead } from '../core/UIPlacementsLegacyCompat';
 import type { UIPlacementOwnerRef, UIPlacementPatch } from './UIPlacementsWire';
 import { groupUserImages, transcriptItemImageVersion, transcriptItemSourceMachine } from '../core/MessageImageGallery';
@@ -129,7 +137,9 @@ import {
   EXTERNAL_REVIEW_MODULE_FEATURE,
   LARK_MODULE_FEATURE,
   MAIL_MODULE_FEATURE,
+  SCREEN_SHARE_MODULE_FEATURE,
   WEEKLY_REVIEW_MODULE_FEATURE,
+  extractPublishedModules,
   hasRegisteredPushRoute,
   isHubModuleAllowed,
   isHubPageHidden,
@@ -147,6 +157,7 @@ import {
   collaborationRolesFlag,
   isConfigurationConflict,
   isIntelligentUIV1Supported,
+  isSidebarDerivedNavEnabled,
   isVisualAnswersDensitySupported,
   resolveIntelligentUIV1Enabled,
   resolveVisualAnswersDensity
@@ -681,6 +692,28 @@ export class ClientModel {
   larkModuleAllowed(): boolean {
     return this.demo || isHubModuleAllowed(LARK_MODULE_FEATURE, this.features, this.rememberedHubModules);
   }
+  /** The module flags the default assistant runs with now, from the roster; the hub fills its hello from the same one. */
+  defaultManagerModules(): string[] | null {
+    const entry = this.managers.find((row: ResourceRow): boolean => row.id === this.rosterDefaultId);
+    return entry ? extractPublishedModules(Wire.strings(entry.data(), 'module_features')) : null;
+  }
+  /**
+   * Computers' live screens: off only when this hub publishes module flags without `module.screen-share`. A restarted
+   * assistant changes the roster but sends no new hello, so the roster is read first. While that assistant is offline
+   * its last known flags stand: the hello may be older than them.
+   */
+  screenShareModuleAllowed(): boolean {
+    if (this.demo) return true;
+    const running = this.defaultManagerModules();
+    if (running) return running.includes(SCREEN_SHARE_MODULE_FEATURE);
+    const entry = this.managers.find((row: ResourceRow): boolean => row.id === this.rosterDefaultId);
+    const offline = !!entry && !Wire.bool(entry.data(), 'online') && this.rememberedHubModules !== null;
+    return isHubModuleAllowed(SCREEN_SHARE_MODULE_FEATURE, offline ? [] : this.features, this.rememberedHubModules);
+  }
+  /** The same for one computer, by the hub it belongs to. */
+  screenShareAllowedFor(machine: ResourceRow): boolean {
+    return (this.directoryOwnerFor(machine) || this).screenShareModuleAllowed();
+  }
   inboxPageVisible(): boolean {
     return this.demo || !parseHiddenHubPages(this.sidebarConfig).has('inbox');
   }
@@ -809,10 +842,11 @@ export class ClientModel {
   @Trace mainMachineId: string = '';
   /** Legacy assistant profile fold switch; the server omits it for the default folded behavior. */
   @Trace mainBackgroundFolded: boolean = true;
+  @Trace legacySidebarDerivedNavServer: boolean = false;
   /** Device form factor used to resolve form-scoped placement layers; updated by the conversation shell. */
   private backgroundFoldFormFactor: UIPlacementFormFactor = 'compact';
-  /** Last effective fold value already pushed to the transcript; the first sync only seeds it. */
-  private backgroundFoldApplied: boolean | undefined = undefined;
+  /** Last effective fold/timeline mode key already pushed to the transcript; the first sync only seeds it. */
+  private backgroundFoldAppliedKey: string | undefined = undefined;
   @Trace launchDisplayRevision: number = 0;
   @Trace sidebarConfig: string = '';
   @Trace private chatTotal: SidebarChatTotal | undefined = undefined;
@@ -1472,7 +1506,7 @@ export class ClientModel {
   owns(generation: number, scope: string): boolean { return !this.retired && generation === this.generation && scope === this.scope(); }
   selectedScreenMachine(): ResourceRow | undefined {
     const chat = this.selected, profile = this.profile;
-    if (!this.connected || this.demo || !this.isChat() || !chat.machine || !profile.id ||
+    if (!this.connected || this.demo || !this.screenShareModuleAllowed() || !this.isChat() || !chat.machine || !profile.id ||
       (chat.group && chat.group !== profile.id) || (chat.manager && chat.manager !== profile.manager)) return undefined;
     const machine = ResourceRow.ownedMachine(this.machines, chat.machine, profile.id, profile.manager);
     if (!machine?.supportsScreen()) return undefined;
@@ -1724,18 +1758,93 @@ export class ClientModel {
     this.syncTranscriptBackgroundFold();
   }
 
+  /** True when `row` is a direction (leader) conversation belonging to this profile/manager. */
+  isDirectionActivityRow(row: ResourceRow): boolean {
+    if (row.kind !== 'conversation' || !row.id) return false;
+    if ((row.group && row.group !== this.profile.id) || (row.manager && row.manager !== this.profile.manager)) return false;
+    const leaders = Wire.strings(Wire.parse(this.sidebarConfig), 'leaders');
+    return leaders.includes(row.id);
+  }
+
+  private managerTimelineCapabilities(): ManagerTimelineCapability[] {
+    return (this.managers || []).map((row: ResourceRow): ManagerTimelineCapability => {
+      const data = row.data();
+      const features = Array.isArray(data['features']) ? Wire.strings(data, 'features') : undefined;
+      return {
+        id: row.id,
+        online: Wire.has(data, 'online') ? Wire.bool(data, 'online') : undefined,
+        assistantTimelineV1: Wire.has(data, 'assistant_timeline_v1') ? Wire.bool(data, 'assistant_timeline_v1') : undefined,
+        foldClasses: Wire.has(data, 'fold_classes') ? Wire.bool(data, 'fold_classes') : undefined,
+        features,
+      };
+    });
+  }
+
+  sessionSupportsTimelineFoldClasses(row: ResourceRow): boolean {
+    const sessionManager = row.manager || Wire.text(row.data(), 'manager') || '';
+    return sessionHistorySupportsFoldClasses(
+      sessionManager,
+      this.profile.manager,
+      this.rosterDefaultId,
+      this.managerTimelineCapabilities(),
+      this.features || [],
+    );
+  }
+
+  /**
+   * Read-only timeline policy for `row` (#37328): requires `ui_placements_timeline_v2` on the
+   * public placement owner, `layout.timeline.adopted === true`, `fold_classes` support on `row`'s
+   * history Manager, and main/direction scope (excluding full log, drawer, and detached main chat).
+   */
+  timelineReadPolicyFor(row: ResourceRow, fullLog: boolean = false, notificationDrawer: boolean = false): HarmonyTimelineReadPolicy | undefined {
+    const isMain = this.isMainActivityRow(row);
+    const isDirection = !isMain && this.isDirectionActivityRow(row);
+    const manager = row.manager || Wire.text(row.data(), 'manager') || '';
+    const detachMainBackground = isMain && this.mainBackgroundToNotificationsFor(manager);
+    return resolveHarmonyTimelineReadPolicy(
+      this.publicPlacementRead,
+      this.backgroundFoldFormFactor,
+      this.sessionSupportsTimelineFoldClasses(row),
+      {
+        rowKind: row.kind,
+        isMain,
+        isDirection,
+        fullLog,
+        notificationDrawer,
+        detachMainBackground,
+      },
+    );
+  }
+
+  transcriptTimelineQueryFor(row: ResourceRow, fullLog: boolean = false, notificationDrawer: boolean = false): TranscriptTimelineQuery | undefined {
+    const policy = this.timelineReadPolicyFor(row, fullLog, notificationDrawer);
+    if (!policy) return undefined;
+    return {
+      foldClasses: policy.foldClasses,
+      timelineMeta: true,
+      policyKey: policy.key,
+    };
+  }
+
   private syncTranscriptBackgroundFold(): void {
     const enabled = this.backgroundFoldEnabled();
-    this.transcript?.setBackgroundFoldEnabled?.(enabled);
+    const timeline = this.selected?.id ? this.transcriptTimelineQueryFor(this.selected) : undefined;
+    const modeKey = transcriptFoldModeKey(enabled, timeline);
+    if (this.transcript?.setBackgroundFoldMode) {
+      this.transcript.setBackgroundFoldMode(enabled, timeline);
+    } else {
+      this.transcript?.setBackgroundFoldEnabled?.(enabled);
+      this.transcript?.setTimelineQuery?.(timeline);
+    }
     // The first sync seeds the value the transcript was constructed with; only a real policy change
-    // re-reads the open chat with the new fold_background hint (mirrors Android
+    // re-reads the open chat with the new fold hint (mirrors Android
     // HubChatRepository.setBackgroundFoldRequest: same value is a no-op, a change dispatches FetchLatest).
-    if (this.backgroundFoldApplied === undefined) {
-      this.backgroundFoldApplied = enabled;
+    if (this.backgroundFoldAppliedKey === undefined) {
+      this.backgroundFoldAppliedKey = modeKey;
       return;
     }
-    if (this.backgroundFoldApplied === enabled) return;
-    this.backgroundFoldApplied = enabled;
+    if (this.backgroundFoldAppliedKey === modeKey) return;
+    this.backgroundFoldAppliedKey = modeKey;
     this.reloadOpenChatForBackgroundFold();
   }
 
@@ -1844,6 +1953,11 @@ export class ClientModel {
     }
   }
 
+  async editTimelinePlacement(patch: UIPlacementPatch | undefined): Promise<boolean> {
+    if (!patch || !this.connected || this.viewerRole !== 'full') return false;
+    return this.placementReads.patch(patch);
+  }
+
   async resetConversationPlacements(formFactor: UIPlacementFormFactor, section: ConversationPlacementSection): Promise<void> {
     const read = this.publicPlacementRead;
     if (!read || !this.connected || this.viewerRole !== 'full') return;
@@ -1871,6 +1985,22 @@ export class ClientModel {
     const read = this.publicPlacementRead;
     if (!read || !this.connected || this.viewerRole !== 'full') return;
     const patch = secondaryPlacementPatch(read, formFactor, section, id, choice);
+    if (patch) await this.placementReads.patch(patch);
+  }
+
+  sidebarThreeColumnEnabled(formFactor: UIPlacementFormFactor = this.backgroundFoldFormFactor): boolean {
+    return isSidebarThreeColumnActive(
+      this.publicPlacementRead,
+      formFactor,
+      this.legacySidebarDerivedNavServer,
+      isSidebarDerivedNavEnabled(),
+    );
+  }
+
+  async editSidebarConversationVariant(formFactor: UIPlacementFormFactor, choice: SidebarConversationVariantChoice): Promise<void> {
+    const read = this.publicPlacementRead;
+    if (!read || !this.connected || this.viewerRole !== 'full') return;
+    const patch = sidebarConversationsVariantPatch(read, formFactor, choice);
     if (patch) await this.placementReads.patch(patch);
   }
 
@@ -2487,6 +2617,9 @@ export class ClientModel {
 
   acceptAssistantSettings(assistant: Record<string, Object>, confirmedEdit: boolean = false, fullSnapshot: boolean = false): void {
     this.acceptConversationOrder(assistant, fullSnapshot);
+    if (fullSnapshot || Wire.has(assistant, 'sidebar_derived_nav')) {
+      this.legacySidebarDerivedNavServer = Wire.bool(assistant, 'sidebar_derived_nav', false);
+    }
     if (fullSnapshot || Wire.has(assistant, 'main_background_folded')) {
       const nextBackgroundFolded = Wire.bool(assistant, 'main_background_folded', true);
       const previousBackgroundFolded = this.mainBackgroundFolded;
@@ -3312,7 +3445,9 @@ export class ClientModel {
     const heldIds = new Set(this.heldMessages().map((item: HeldAgentMessage): string => item.id)), scope = this.scope(), generation = this.generation, target = this.target();
     const repo = this.repository;
     const current = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo;
-    const matched = this.localMessages.filter((entry: ChatOutboxEntry): boolean => entry.target === target && (this.echoedMessages.has(entry.id) || heldIds.has(entry.id)));
+    const echoedLower = this.echoedMessageIdsLower();
+    const matched = this.localMessages.filter((entry: ChatOutboxEntry): boolean => entry.target === target &&
+      (this.echoedMessages.has(entry.id) || echoedLower.has(entry.id.trim().toLowerCase()) || heldIds.has(entry.id)));
     this.publishMessages();
     if (matched.length) {
       Promise.all(matched.map((entry: ChatOutboxEntry): Promise<void> => this.completeLocalDelivery(entry, scope, repo, generation))).then(async (): Promise<void> => {
@@ -3415,8 +3550,9 @@ export class ClientModel {
     if (!this.transcript || this.transcriptKey !== target || !this.transcriptOwner?.()) {
       this.closeTranscript(); this.transcriptKey = target;
       const initialBackgroundFold = this.backgroundFoldEnabled();
-      // The new transcript is built with this hint, so it is the baseline for change detection.
-      this.backgroundFoldApplied = initialBackgroundFold;
+      const initialTimeline = this.transcriptTimelineQueryFor(row);
+      // The new transcript is built with this mode, so it is the baseline for change detection.
+      this.backgroundFoldAppliedKey = transcriptFoldModeKey(initialBackgroundFold, initialTimeline);
       chatTrace.noteStoreMade(target, 0, 0);
       this.transcriptOwner = ownsChat;
       const active = (): boolean => this.transcriptOwner === ownsChat && ownsChat();
@@ -3448,6 +3584,7 @@ export class ClientModel {
         this.publishMessages();
       }, true, {
         backgroundFold: initialBackgroundFold,
+        timeline: initialTimeline,
         onLoadState: (state: TranscriptLoadState): void => {
           if (active()) this.applyTranscriptLoadState(state);
         }
@@ -4707,7 +4844,7 @@ export class ClientModel {
   offersHeldAction(message: ChatMessage, retry: boolean): boolean {
     const expected = message.held;
     if (!expected || message.ownerTarget !== this.target() || !this.connected || this.demo || !this.profile.id ||
-      this.echoedMessages.has(expected.id)) return false;
+      this.echoedMessages.has(expected.id) || this.echoedMessageIdsLower().has(expected.id.trim().toLowerCase())) return false;
     const selected = this.selected, row = this.heldSourceRow(selected), data = row.data(), capabilities = this.capabilities();
     if (selected.kind === 'conversation') {
       if (capabilities.readOnly || !(selected.session || selected.id) || (selected.group && selected.group !== this.profile.id) ||

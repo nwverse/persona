@@ -4,21 +4,32 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 )
 
 // Wave 12-2 idle-release policy and reapability decisions. The node root
-// keeps assistantRelease and the process fields; these functions are the
-// node-free rule core behind the ReapDeps/Proc ports.
+// keeps the process fields; these functions are the node-free rule core behind
+// the ReapDeps/Proc ports.
 
 // IdleTimeout is how long an idle process is kept, unless the main
-// conversation's release policy says otherwise (assistantRelease).
+// conversation's release policy says otherwise (ReleaseWindow).
 const IdleTimeout = 20 * time.Minute
 
 // TaskMaxIdle bounds how long a process with background tasks or monitors is
 // kept past its last turn.
 const TaskMaxIdle = 12 * time.Hour
+
+// CompactTimeout bounds how long a manual, idle or runtime compaction is allowed to run.
+const CompactTimeout = 10 * time.Minute
+
+// InputKeep is how long a message whose lifecycle never comes is remembered.
+const InputKeep = time.Minute
+
+// IdleCompactDefault is 75% of the standard context window, used when a process has not yet
+// reported a window-specific idle compaction threshold.
+const IdleCompactDefault = modelswitch.StandardWindow / 4 * 3
 
 // ReleaseOf reads a policy's release fields via the node-free assistant core;
 // one out of range stays zero.

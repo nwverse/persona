@@ -264,3 +264,38 @@ func TestSummarizeReadsTheOwnersWordsDuringTheRoundtable(t *testing.T) {
 		}
 	}
 }
+
+// A chair that answers after the takeover is filed like any late member, and closes nothing.
+func TestLateChairAnswerIsFiledAsALateReply(t *testing.T) {
+	ctx := context.Background()
+	eng := NewEngine(NewMemoryStore())
+	tr := newFakeTransport()
+	tr.answers["bob"], tr.answers["host"], tr.block["host"] = "first turn", "late summary", true
+	x := startExecutor(t, eng, tr)
+	group := newRoundtableGroup(t, eng)
+	run, err := eng.StartRoundtable(ctx, collabwire.StartRoundtableRequest{GroupID: group, Topic: "Review", AutoConfirm: true,
+		InitiatedByID: "owner", Policy: collabwire.RunPolicy{Mode: collabwire.RunPolicyModeRoundtable, ChairID: "host", ParticipantOrder: []collabwire.ParticipantID{"bob"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStarted(t, tr, "bob")
+	x.Wait()
+	x.Summarize(group, run.ID, "English", nil)
+	waitStarted(t, tr, "host")
+	if _, _, err := eng.Takeover(ctx, group, "owner", "interrupt"); err != nil {
+		t.Fatal(err)
+	}
+	x.Wait()
+	msgs, err := eng.listAllMessages(ctx, group)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := msgs[len(msgs)-1]
+	if last.SenderID != "host" || !last.ReturnedAfterTakeover || last.Kind != collabwire.GroupMessageKindStatement || last.Text != "late summary" {
+		t.Fatalf("last message = %+v, want the chair's late reply", last)
+	}
+	after, err := eng.GetRun(ctx, run.ID)
+	if err != nil || after.StopReason != collabwire.RunStopReasonOwnerTakeover || after.Resolution != nil {
+		t.Fatalf("the late answer closed the run: %+v, %v", after, err)
+	}
+}

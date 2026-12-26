@@ -301,6 +301,10 @@ export interface Todo {
   review_at?: string | null;
   expires_at?: string | null;
   last_reviewed_at?: string | null;
+  /** Server-owned decision freshness group ("current" or "recheck"); absent from older hubs. */
+  freshness?: "current" | "recheck" | (string & {});
+  /** Stable reason code behind freshness (e.g. needs_recheck_age, source_expired, aged). */
+  freshness_reason?: string;
   decision_later?: TodoDecisionLater;
   /** Nobody is working on it (#3618, docs/assistant/todos.md "Nobody is working on this"): every agent of this open
    *  to-do is gone and nothing brings one back. `reason`: `error` (closed after a model error), `offline` (its computer
@@ -371,7 +375,7 @@ export function failedToStart(todo: Pick<Todo, "start_error" | "failed_start_sup
   if (todo.failed_start_superseded === false || todo.needs?.kind === "retry" && todo.failed_start_superseded === undefined) return true;
   if (todo.view) {
     if (todo.view.reason === "failed_start") return true;
-    const priorRound = hasPriorAgentRound(todo.agents) || todo.view.phase === "ready" || todo.view.reason.startsWith("finished");
+    const priorRound = hasPriorAgentRound(todo.agents) || todo.view.phase === "ready" || todo.view.reason?.startsWith("finished");
     return !priorRound && Boolean(todo.start_error);
   }
   const reason = todo.phase && todo.phase !== "idle" ? todo.phase : todo.idle?.reason;
@@ -446,24 +450,8 @@ export interface TodoAsk extends TodoDecisionAsk {
   visual_evidence?: TodoDecisionVisualEvidence;
 }
 
-/** True when an ask carries any renderable visual evidence (screenshots, metrics, or links). */
-export function hasVisualEvidence(ask?: Pick<TodoAsk, "visual_evidence"> | null): boolean {
-  const ve = ask?.visual_evidence;
-  if (!ve) return false;
-  return Boolean(
-    ve.screenshots?.length
-    || ve.metrics?.some((m) => m && typeof m.metric === "string" && m.metric.trim())
-    || ve.links?.some((l) => l && typeof l.url === "string" && l.url.trim()),
-  );
-}
-
 /** The fixed answers of a decision the web app knows (`TodoAsk.responses`); views/assistant/DecisionRow lists them. */
 export type AskResponse = "decide_yourself" | "not_what_i_asked" | "explain_first";
-
-/** Compact actions cannot accept a writable continuation without showing its execution permissions. */
-export function hasExecutionOffer(ask?: TodoAsk | null): boolean {
-  return ask?.outcome === "decide" && Array.isArray(ask.options) && ask.options.some((option) => option?.execution_permission);
-}
 
 /** A decision normally needs at least two choices. Even a single execution option needs its permission preview. */
 export function askOptions(ask: TodoAsk): TodoDecisionOption[] {
@@ -495,29 +483,11 @@ export function heldForBriefing(todo: Todo): boolean {
   return view?.section !== "needs_you" || view.reason !== "owner_decides";
 }
 
-/** The current Pass round of a task its supervisor explicitly asked the owner to verify. */
-export function personalVerificationAsk(todo: Todo): TodoAsk | undefined {
-  const ask = openAsk(todo);
-  return reviewState(todo) === "user_check" && ask && !ask.outcome ? ask : undefined;
-}
-
 /** The open decision a supervisor raised for the owner through task_review. */
 export function taskReviewDecisionAsk(todo: Todo): TodoAsk | undefined {
   const ask = openAsk(todo);
   return !todo.done_at && !activeDecisionLater(todo) && reviewState(todo) === "needs_user" && !decisionDismissed(todo) &&
     ask?.outcome === "decide" && !ask.questions?.length ? ask : undefined;
-}
-
-/** What the ask's button does; none for a decision that recommends nothing: nothing for one tap to take, so it is
- *  answered in its conversation (or on its Lark card). */
-export function askTake(ask: TodoAsk): AskTake | undefined {
-  if (ask.outcome === "decide") return ask.recommend || hasExecutionOffer(ask) ? "take" : undefined;
-  return ask.outcome ? "ack" : "accept";
-}
-
-/** The tone of an ask's verdict: a decision waits on the user, what cannot be done is red, done (or deployed) is green. */
-export function askTone(ask: TodoAsk): "attention" | "red" | "green" {
-  return ask.outcome === "decide" ? "attention" : ask.outcome === "cannot" ? "red" : "green";
 }
 
 /** A chat thread a todo is bound to: the channel, the chat and the thread in it name it; the title is only a label. */
@@ -545,18 +515,6 @@ export interface TodoCheck {
   at: string;
   work_since?: string;
   delivery_verification?: DeliveryVerification;
-}
-
-/** Why a stopped task is still open, from its completion check (#3180): the reason ("" when the judge gave none) while
- *  the task is neither working nor done and its check, newer than its latest reopen, found it not done; else undefined
- *  (no check, or one that says done or unsure). `state` is the row's task state. */
-export function stoppedReason(todo: Pick<Todo, "check" | "done_at" | "reopened_at"> | undefined, state: string | undefined): string | undefined {
-  const check = todo?.check;
-  if (!todo || !check?.verdict || todo.done_at) return undefined;
-  if (state === "working" || state === "done" || state === "accepted" || state === "cancelled") return undefined;
-  if (check.verdict === "done" || check.verdict === "unsure") return undefined;
-  if (todo.reopened_at && !(Date.parse(check.at) >= Date.parse(todo.reopened_at))) return undefined;
-  return check.reason?.trim() ?? "";
 }
 
 /** An open task whose work is finished but held short of live (stopped at a PR, merged, off by default); else null. */
@@ -962,6 +920,9 @@ export function todoStatus(todo: Todo, lookup?: SessionLookup): TodoStatus {
       }
       return "needs_you";
     }
+    // A Codex-style start with the first message never delivered waits on the owner, even though the canonical
+    // axes and the session's generic state still say idle/working (the "first message not sent" tray report).
+    if (!s?.starting && s?.awaiting_first_message) return "needs_you";
     if (usageLimitAgent(s)) hasLimit = true;
     else if (interruptedAgent(s) && (s?.turn_error_kind === "unrecoverable" || s?.turn_error_code === "compaction_sealed" ||
       unrecoverableError(s?.turn_error))) hasInterrupted = true;

@@ -3,6 +3,7 @@ package intake
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -164,10 +165,11 @@ func TestSendAllowedGateSkipsRoundsAndResumes(t *testing.T) {
 	store.settings.Water.Remind = true
 	notifier := &fakeNotifier{result: DeliveryResult{OK: true, DevicesKnown: true, Devices: 1}}
 
-	allowed := false
+	// The loop polls the gate concurrently, so the test flips it atomically.
+	var allowed atomic.Bool
 	intake, err := New(Options{
 		Store: store, Notifier: notifier, Clock: clock, Location: time.UTC, Locale: "en",
-		SendAllowed:      func(context.Context) bool { return allowed },
+		SendAllowed:      func(context.Context) bool { return allowed.Load() },
 		GatePollInterval: 5 * time.Millisecond,
 	})
 	if err != nil {
@@ -210,7 +212,7 @@ func TestSendAllowedGateSkipsRoundsAndResumes(t *testing.T) {
 		t.Fatalf("occurrence state = %q while disabled, want pending", occ.State)
 	}
 
-	allowed = true
+	allowed.Store(true)
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if len(notifier.notifications()) > 0 {

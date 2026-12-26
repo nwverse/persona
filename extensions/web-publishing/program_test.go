@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -110,5 +112,33 @@ func TestStrictToolPreparation(test *testing.T) {
 		if err != nil || got != want {
 			test.Errorf("%s: got %+v, %v", args, got, err)
 		}
+	}
+}
+
+func TestRenderBodyLimits(t *testing.T) {
+	oversized := `{"reviews":[{"title":"` + strings.Repeat("a", maxRenderBodyBytes+1024) + `"}]}`
+	for _, tc := range []struct {
+		name     string
+		path     string
+		body     string
+		wantCode int
+	}{
+		{name: "shares valid", path: "/shares", body: `{"reviews":[]}`, wantCode: http.StatusOK},
+		{name: "shares bad json", path: "/shares", body: `{`, wantCode: http.StatusBadRequest},
+		{name: "shares oversized", path: "/shares", body: oversized, wantCode: http.StatusRequestEntityTooLarge},
+		{name: "comments valid", path: "/comments", body: `{"review":{"id":"r1","title":"t"}}`, wantCode: http.StatusOK},
+		{name: "comments bad json", path: "/comments", body: `{`, wantCode: http.StatusBadRequest},
+		{name: "comments oversized", path: "/comments", body: oversized, wantCode: http.StatusRequestEntityTooLarge},
+		{name: "summary valid", path: "/summary", body: `{"review":{"id":"r1","title":"t"}}`, wantCode: http.StatusOK},
+		{name: "summary oversized", path: "/summary", body: oversized, wantCode: http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			rec := httptest.NewRecorder()
+			render(rec, req)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("%s: status = %d, want %d", tc.path, rec.Code, tc.wantCode)
+			}
+		})
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -94,6 +95,7 @@ var RelaySetupCodes = append([]string{
 	proto.CodeClaudeMissing, proto.CodeLauncherMissing, assistantwire.CodeNoDevice,
 	proto.CodeNodeOutdated, proto.CodeLauncherOutOfScope, proto.CodeLauncherOwnService,
 	assistantwire.CodeLauncherOtherKind, "assistant_launcher_profile_switch", "assistant_model_unresolved",
+	"codex_default_model_unavailable",
 	proto.CodeAgyNotLoggedIn, "agy_signin_timeout",
 }, RelayAdapterSetupCodes...)
 
@@ -419,9 +421,30 @@ func MarkSetupNotice(notified map[string][]string, conv, code string) (map[strin
 	return next, true
 }
 
+// HeldSenders picks from queue, what waits for conversation conv while it is held for code, one message of each conversation
+// that has not been told so, and records that it is: once for each code until one goes in there. sentBy is a message's
+// sender and tool, and whether an earlier try may have arrived; only a conversation's own message has somebody to tell. A
+// supervisor's model that does not fit holds no such message (RemainingForRelay).
+func HeldSenders[M any](notified map[string][]string, conv, code string, queue []M, sentBy func(M) (from, tool string, mayBeThere bool)) (map[string][]string, []M) {
+	if code == assistantwire.CodeSupervisionModelIncompatible {
+		return notified, nil
+	}
+	var tell []M
+	for _, msg := range queue {
+		from, tool, mayBeThere := sentBy(msg)
+		if from == "" || from == conv || mayBeThere || tool != "conversation_send" && tool != "conversation_new" {
+			continue
+		}
+		if next, newly := MarkSetupNotice(notified, conv, "told:"+from+":"+code); newly {
+			notified, tell = next, append(tell, msg)
+		}
+	}
+	return notified, tell
+}
+
 // ClearSetupNotice removes all recorded setup notices for conv (e.g. after a successful delivery or launcher pick change).
 func ClearSetupNotice(notified map[string][]string, conv string) (map[string][]string, bool) {
-	if conv == "" || len(notified[conv]) == 0 {
+	if conv == "" || len(notified[conv]) == 0 || notified[conv][0] == safetyrefusal.NoticeCode { // that one ends with the refusal
 		return notified, false
 	}
 	next := maps.Clone(notified)
@@ -501,6 +524,9 @@ func SetupHeldNotice(lang i18n.Lang, machine, conv, convName, code, launcher str
 	if code == InputUnconfirmed {
 		title = i18n.T(lang, "assistant-conversations.input_unconfirmed_title")
 		body = i18n.T(lang, "assistant-conversations.input_unconfirmed", i18n.Args{"conversation": convName})
+	} else if code == safetyrefusal.NoticeCode {
+		title = i18n.T(lang, "assistant-conversations.safety_refusal_hold_title")
+		body = i18n.T(lang, "assistant-conversations.safety_refusal_hold_body", i18n.Args{"name": convName})
 	} else if code == assistantwire.CodeSupervisionModelIncompatible {
 		title = i18n.T(lang, "assistant-conversations.relay_supervision_model_held_title")
 		body = i18n.T(lang, "assistant-conversations.relay_supervision_model_held", i18n.Args{"conversation": convName})

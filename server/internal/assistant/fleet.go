@@ -64,6 +64,7 @@ type fleetBook struct {
 	admissions       map[string]*interactionAdmission
 	cardBurst        *cardburst.Tracker
 	seen             map[[2]string]time.Time            // (machine, session) -> when the user last looked at it
+	seenRev          atomic.Uint64                      // bumped whenever seen is updated
 	seenLoaded       bool                               // seen holds the table's times (loadSeen succeeded once)
 	engagement       map[[2]string]db.SessionEngagement // (machine, session) -> user opens & messages (#18806)
 	engagementLoaded bool                               // engagement holds the table's rows (loadEngagement succeeded once)
@@ -85,10 +86,10 @@ type fleetBook struct {
 	// screenAnswered: screen card id -> when it was answered (fleet_ix_screen.go screenJustAnsweredLocked)
 	screenAnswered map[string]answeredScreen
 	screenProbes   screencard.Probes
-	// screenDetached: screen card id -> the card its node's connection ended while it was open (fleet_ix_screen.go
-	// screenBackLocked): read again off the same dialog once the node is back, it is that card, not a new question.
+	// screenDetached: screen card id -> the card its node's connection ended while it was open, or that went while its
+	// terminal could not be read: read again off the same dialog, it is that card, not a new question (screencard.Back).
 	screenDetached map[string]screencard.Gone
-	// screenHandedBack: screen card id -> the card handed back to the computer (fleet_ix_screen.go screenHandedBackLocked):
+	// screenHandedBack: screen card id -> the card handed back to the computer (screencard.HandedBack):
 	// the same dialog still on screen gets no new card until the agent moves on (#4867).
 	screenHandedBack map[string]screencard.Gone
 	// handoffBy: hand-off card id -> the approval that claimed it, with the device the hub vouched for (secret_handoff.go:
@@ -125,6 +126,7 @@ type fleetBook struct {
 	// the lists reach the hub in order.
 	sentMu  sync.Mutex
 	sent    sessionspatch.History
+	dirty   fleetinventory.DirtyBook
 	told    fleetinventory.ToldBook // the to-dos extensions may be told of by name (toldHost)
 	sidebar sidebar.Publisher
 	// views and archViews: the arrays the views of each list and of its archived rows told apart are decided in
@@ -197,6 +199,7 @@ type fleetBook struct {
 // fleetReport is what the session lists are decorated with from the assistant's snapshot.
 type fleetReport struct {
 	mu           sync.RWMutex
+	rev          atomic.Uint64 // bumped on every fleetKeepSnapshot mutation
 	got          bool
 	stalePartial bool
 	seedComplete bool

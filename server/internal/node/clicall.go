@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -552,8 +553,8 @@ type assistantPrepareState struct {
 	// said them (assistant.prepare categories): its processes' PERSONA_CATEGORIES when categoriesKnown is true.
 	categories      string
 	categoriesKnown bool
-	// guidedReference is set only by a manager preparing slim guided instructions.
-	guidedReference string
+	// guidedReference is set only when slim guided instructions are active; supervisionReference always holds the latest main reference.
+	guidedReference, supervisionReference string
 	// direct: the manager's direct prompt profile for this directory (assistant.prepare prompt_profile, direct_prompt.go).
 	direct bool
 }
@@ -1078,6 +1079,41 @@ func (n *Node) verifiedCodexPaneCaller(ctx context.Context, line []int, reqPane,
 			return id
 		}
 	}
+	// HiShell denies other processes' environ. Classic herdr may report only
+	// the shell PID (tty_nr is zero), even with Codex running in the pane.
+	if osproc.IsHarmonyOS() && n.hosts != nil {
+		lookup, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		return n.harmonyCodexCaller(reqPane, thread, claimed, func(pane string) bool {
+			h, ref, err := n.paneHost(pane)
+			classic, ok := h.(*herdrHost)
+			if err != nil || !ok {
+				return false
+			}
+			return classic.MatchesShellLineage(lookup, ref.ID, line, nodeLineage(), agentExecutableOnDisk("codex"), processExecPath)
+		})
+	}
+	return ""
+}
+
+// Restrict the fallback to a live Codex binding, never a cached pane, and
+// check again after the herdr RPC in case the pane changed hands.
+func (n *Node) harmonyCodexCaller(reqPane, thread, claimed string, verify func(string) bool) string {
+	for _, pane := range n.livePanes() {
+		if reqPane != "" && pane != reqPane {
+			continue
+		}
+		id := n.sessionOfPane(pane)
+		if id == "" || (claimed != "" && claimed != id) || !n.codexSessionMatchesThread(id, thread) || n.isAssistantSession(id) {
+			continue
+		}
+		n.mu.Lock()
+		codex := n.agents[id].Agent == "codex"
+		n.mu.Unlock()
+		if codex && verify(pane) && n.sessionOfPane(pane) == id {
+			return id
+		}
+	}
 	return ""
 }
 
@@ -1245,8 +1281,8 @@ func (n *Node) skillSelection(cwd string) assistantskills.Selection {
 
 // syncRuntimeSkillDir refreshes one runtime's native skills when an Assistant starts.
 func (n *Node) syncRuntimeSkillDir(cwd, dir string) {
-	n.assistantSkillsMu.Lock()
-	defer n.assistantSkillsMu.Unlock()
+	n.assistantState.assistantSkillsMu.Lock()
+	defer n.assistantState.assistantSkillsMu.Unlock()
 	if err := assistantskills.Sync(dir, assistantskills.UserDir(), n.skillSelection(cwd), n.logger.Printf); err != nil {
 		n.logger.Printf("assistant: skills: %v", err)
 	}

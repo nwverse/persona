@@ -132,7 +132,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	modelLed := s.modelLedOrchestration(ctx)
 	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Autonomous: s.autonomousOrchestration(ctx), Snapshot: snapshot, Owner: s.owner(ctx),
 		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background, Direct: direct || leaderDirect, Language: answerLanguage(s.hello(ctx).Locale)}
-	_, c.ToneCard, _ = s.toneSessionBlock(ctx, p.MachineID, p.SessionID, nil, true) // its own section, sent again only when it changes (H4)
+	_, toneOwner, _, toneOwnerCleared := s.toneSessionBlock(ctx, p.MachineID, p.SessionID, nil, true) // its own section, sent again only when it changes (H4)
 	switch {
 	case c.Main:
 		cfg := s.settings(ctx)
@@ -162,6 +162,8 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	if (c.Main || c.Leader) && !background && !cleanRound {
 		c.Snapshot = appendSnapshotSection(c.Snapshot, s.rulebooks().Correction(ctx, p.MachineID, p.SessionID, time.Now()))
 	}
+	_, hasDirection, directionsLoaded := s.directionSnapshot(ctx, p.SessionID)
+	livesnapshot.ApplyLiveOverrides(&c, background, cleanRound, toneOwner, toneOwnerCleared, directionsLoaded, hasDirection, s.hasActiveConversationNotes(ctx, p.SessionID), s.directionPrompt(ctx, p.SessionID))
 	s.notePromptProfile(p.SessionID, c)
 	text := prompts.RenderAssistantContext(c)
 	if modelLed && (cleanRound || s.runsScheduledTask(ctx, p.SessionID)) && s.visitor(ctx, p.MachineID, p.SessionID) == "" { // not the owner's queue
@@ -170,7 +172,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		}
 	}
 	if firstAfterClear {
-		return ContextResult{Text: text, CompactProfile: compaction.Delivery(), CompactInstructions: assistantsettings.ForProfile(ctx, s.store(), answerLanguage(s.hello(ctx).Locale), compaction.Delivery())}
+		return ContextResult{Text: text, CompactProfile: compaction.Delivery(), CompactInstructions: assistantsettings.CompactInstructions(ctx, s.store())}
 	}
 	res := s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
 	res.Revision = revision
@@ -221,7 +223,7 @@ func (s *Service) contextResult(ctx context.Context, p ContextParams, text, back
 		receipts = append(receipts, assistantwire.ViewErrorReceipt{ItemID: backgroundAnnounceReceipt, Digest: backgroundStarted})
 	}
 	profile := s.compactionProfile(ctx, p)
-	out := ContextResult{CompactProfile: profile, Text: text, ViewErrors: errs, Receipts: receipts, CompactInstructions: assistantsettings.ForProfile(ctx, s.store(), answerLanguage(s.hello(ctx).Locale), profile)}
+	out := ContextResult{CompactProfile: profile, Text: text, ViewErrors: errs, Receipts: receipts, CompactInstructions: assistantsettings.CompactInstructions(ctx, s.store())}
 	if !cleanRound {
 		if p.PrepareRecovery && p.RecoveryID == "" {
 			s.prepareCompactRecovery(ctx, p)
@@ -335,6 +337,8 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	loc := zoneOf(cfg.Timezone)
 	out.Now = time.Now().In(loc)
 	out.Language = answerLanguage(s.hello(ctx).Locale)
+	out.Asked, out.AskedTotal = prompts.SelectSnapshotAsked(out.Asked, askSnapshotMax)
+	out.Asked = livesnapshot.MarkAskedBy(out.Asked, machine, self)
 	recentConv := cmp.Or(self, scope)
 	if recentConv == "" && (main || mainKnown) {
 		recentConv = cfg.Main
@@ -390,7 +394,6 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 		out.NoOverview = true
 	}
 	out = livesnapshot.Scope(out, scope)
-	out.Asked = livesnapshot.MarkAskedBy(out.Asked, machine, self)
 	if out.NoOverview && cs.phone.Active(machine, self, out.Now) && (!background || backgroundKeepsContext(cfg)) {
 		out.NoPhone, out.Apps = false, snap.Apps
 	}
@@ -467,56 +470,34 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	now := time.Now().In(loc)
 	devices, phone, apps := s.devicesAndPhone(ctx)
 	snap := prompts.Snapshot{Now: now, Zone: loc.String(), PhoneOnline: phone, Apps: clientapps.SnapshotApps(apps)}
+	// A message may be waiting for this read: the slowest sources are read side by side, each filling its own fields.
 	var wg sync.WaitGroup
 	var connectors time.Duration
-	wg.Add(1)
-	go func() { // one ask for both sections: each connector builds its chats and meetings in one answer
-		defer wg.Done()
+	wg.Go(func() { // one ask for both sections: each connector builds its chats and meetings in one answer
 		t := time.Now()
 		live := s.connectorSnapshots(ctx)
 		snap.Chats, snap.Calendar = snapshotChats(live), snapshotCalendar(live, now)
 		connectors = time.Since(t)
-	}()
+	})
 	var usage []proto.UsageAccount
 	usageKnown := s.devs != nil
 	if usageKnown {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			usage = s.snapshotUsage(ctx)
-		}()
+		wg.Go(func() { usage = s.snapshotUsage(ctx) })
 	}
 	for _, m := range devices {
 		snap.Machines = append(snap.Machines, prompts.SnapshotMachine{Name: m.Name, ID: m.ID, Online: m.Online})
 	}
-	web := s.webBase(ctx) // the agents' and tasks' links (#2194)
+	web := s.webBase(ctx)        // the agents' and tasks' links (#2194)
+	_ = s.ensureTodosLoaded(ctx) // a first load also corrects the to-dos it read: done before anything below reads them
+	wg.Go(func() { snap.Tasks = s.snapshotTasks(ctx, web) })
+	wg.Go(func() { snap.Plans, snap.PlansTotal = s.snapshotPlans(ctx, loc, now) })
+	wg.Go(func() { snap.MatterHealth = s.snapshotMatterHealth(ctx, now, web) })
 	snap.Needs, snap.Unread, snap.Awaiting, snap.Waiting, snap.Done, snap.Muted, snap.Working = s.snapshotAgents(ctx, devices, web)
-	snap.Tasks = s.snapshotTasks(ctx, web)
 	snap.OpenTodos, snap.OpenTodosTotal = s.snapshotOpenTodos(ctx, web)
 	snap.OpenTodosLoaded = snap.OpenTodos != nil
 	snap.Approvals = s.snapshotApprovals(ctx, web)
 	snap.Unaccepted, snap.UnacceptedTotal = s.snapshotUnaccepted(ctx, loc)
-	snap.Plans, snap.PlansTotal = s.snapshotPlans(ctx, loc, now)
-	snap.Asked = s.snapshotAsked(ctx)
-	if st, ok := s.store().(livesnapshot.HealthReader); ok && s.autoSupervisionOn(ctx) {
-		snap.MatterHealth = livesnapshot.ReadHealth(ctx, st, now)
-	}
-	s.schedule().LoadSchedule(ctx) // warm run history before the radar reads it, even when supervision is off
-	if s.autoSupervisionOn(ctx) {
-		snap.MatterHealth = append(snap.MatterHealth, livesnapshot.ScheduleHealth(ctx, s.schedule(), now.In(s.location(ctx)), web, s.scheduleFailureTarget,
-			func(id string) livesnapshot.TodoFacts {
-				t, _ := s.todoNow(id)
-				facts := livesnapshot.TodoFacts{ID: assistantwire.RadarTodoID(t.ID), Title: t.Title, Origin: t.Origin,
-					Done: !scheduleTodoOpen(t), Supervisor: supervisorOf(t)}
-				if v := t.Supervision; v != nil {
-					facts.FollowedUpAt, facts.ResumedAt = v.FollowedUpAt, v.ResumedAt
-					if v.Progress != nil {
-						facts.ProgressAt = &v.Progress.At
-					}
-				}
-				return facts
-			}, func(id string) string { return s.originDisplayName(ctx, s.settings(ctx), id) })...)
-	}
+	snap.Asked, snap.AskedTotal = s.snapshotAskedWithTotal(ctx)
 	snap.FollowingEnabled = s.inboxConfig(ctx).Agent.Enabled && s.inboxReady(ctx) == nil
 	if snap.FollowingEnabled {
 		snap.Following, snap.FollowingTotal = s.snapshotFollowing(ctx, loc)
@@ -539,6 +520,31 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	cs.usage, cs.usageKnown = usage, usageKnown
 	cs.mu.Unlock()
 	close(done)
+}
+
+// snapshotMatterHealth is what the matter radar shows: the open matters, handoffs and jobs, and the scheduled reviews
+// that failed.
+func (s *Service) snapshotMatterHealth(ctx context.Context, now time.Time, web string) (health []prompts.MatterObservation) {
+	if st, ok := s.store().(livesnapshot.HealthReader); ok && s.autoSupervisionOn(ctx) {
+		health = livesnapshot.ReadHealth(ctx, st, now)
+	}
+	s.schedule().LoadSchedule(ctx) // warm run history before the radar reads it, even when supervision is off
+	if s.autoSupervisionOn(ctx) {
+		health = append(health, livesnapshot.ScheduleHealth(ctx, s.schedule(), now.In(s.location(ctx)), web, s.scheduleFailureTarget,
+			func(id string) livesnapshot.TodoFacts {
+				t, _ := s.todoNow(id)
+				facts := livesnapshot.TodoFacts{ID: assistantwire.RadarTodoID(t.ID), Title: t.Title, Origin: t.Origin,
+					Done: !scheduleTodoOpen(t), Supervisor: supervisorOf(t)}
+				if v := t.Supervision; v != nil {
+					facts.FollowedUpAt, facts.ResumedAt = v.FollowedUpAt, v.ResumedAt
+					if v.Progress != nil {
+						facts.ProgressAt = &v.Progress.At
+					}
+				}
+				return facts
+			}, func(id string) string { return s.originDisplayName(ctx, s.settings(ctx), id) })...)
+	}
+	return health
 }
 
 // snapshotStale makes the next message take a new snapshot (what it holds just changed).
@@ -652,17 +658,6 @@ func snapshotCalendar(live []connector.SnapshotData, now time.Time) *prompts.Sna
 	return livesnapshot.Calendar(live, now)
 }
 
-// followingInboxItems returns deep copies of open inbox matters waiting on follow-up without mutating state.
-func (s *Service) followingInboxItems(ctx context.Context) []InboxItem {
-	if s.inboxReady(ctx) != nil {
-		return nil
-	}
-	b := &s.inbox
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.followingItemsLocked()
-}
-
 // followingViews maps listed following copies to the read package's pure view.
 func followingViews(items []InboxItem) []inboxread.FollowView {
 	views := make([]inboxread.FollowView, 0, len(items))
@@ -737,7 +732,7 @@ func (s *Service) snapshotRecentPlans(ctx context.Context, conv string, loc *tim
 	if conv == "" {
 		return nil
 	}
-	plans, err := s.conversationPlans(ctx, conv)
+	plans, err := s.conversationPlans(ctx, conv, now.Add(-livesnapshot.RecentPlanActionWindow))
 	if err != nil || len(plans) == 0 {
 		return nil
 	}

@@ -1701,11 +1701,11 @@ export class ClientConnectionController {
           const transport = repo.transport;
           const current = (): boolean => this.model.owns(generation, scope) && this.repository === repo &&
             repo.transport === transport && this.model.connected && this.model.viewerRole === 'full';
-          void this.host.placementReads().connect(data, this.model.profile.hubId, async (view: string): Promise<Record<string, Object> | undefined> => {
-            const value = current() ? await repo.publicUIPlacements(view) : undefined;
+          void this.host.placementReads().connect(data, this.model.profile.hubId, async (view: string, resolvedHost?: string, timeline?: boolean): Promise<Record<string, Object> | undefined> => {
+            const value = current() ? await repo.publicUIPlacements(view, resolvedHost ?? '', timeline === true) : undefined;
             return current() ? value : undefined;
-          }, async (patch: UIPlacementPatch, view: string): Promise<Record<string, Object> | undefined> => {
-            const value = current() ? await repo.patchPublicUIPlacements(patch, view) : undefined;
+          }, async (patch: UIPlacementPatch, view: string, timeline?: boolean): Promise<Record<string, Object> | undefined> => {
+            const value = current() ? await repo.patchPublicUIPlacements(patch, view, timeline === true) : undefined;
             return current() ? value : undefined;
           });
           this.host.connectPrivatePlacements(data, repo, current);
@@ -1838,8 +1838,12 @@ export class ClientConnectionController {
           this.rawPendingInteractionsLoaded = false;
           this.model.pendingSignalsRev++;
           this.host.refreshMainBackgroundProjection();
+          this.sessions.markInteractionsRefreshDirty();
         }
-        if (type === 'interaction_resolved') this.applyInteractionResolved(data);
+        if (type === 'interaction_resolved') {
+          this.applyInteractionResolved(data);
+          this.sessions.markInteractionsRefreshDirty();
+        }
         if (type === 'task_plan') this.sessions.acceptPlanEvent(data);
         if (type === 'inbox') {
           this.host.inboxRead().change++;
@@ -1849,7 +1853,7 @@ export class ClientConnectionController {
         if (type === 'machines' || type === 'managers') {
           this.sessions.markRosterRefreshDirty();
         }
-        this.host.queueRefresh(['session','sessions','sessions_delta','session_delta','machines','managers','inbox'].includes(type));
+        this.host.queueRefresh(['session','sessions','sessions_delta','session_delta','item','items','task_plan','assistant_feed','machines','managers','inbox'].includes(type));
       }
     } catch (_) { this.model.error = 'failed'; }
   }

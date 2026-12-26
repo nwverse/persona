@@ -72,3 +72,24 @@ func TestC1ApplyPowerShellSettingsPolicy(t *testing.T) {
 		}
 	})
 }
+
+func TestC1ApplyPowerShellStartSettingsForLauncher(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		launcher       string
+		managed, local bool
+		want           bool
+	}{
+		{name: "empty launcher", launcher: "", want: true},
+		{name: "plain claude", launcher: "claude", want: true},
+		{name: "managed gateway", launcher: "gw", managed: true, local: false, want: true},
+		{name: "managed local wrapper", launcher: "local-wrap", managed: true, local: true, want: false},
+		{name: "unmanaged opaque wrapper", launcher: "opaque-wrapper", managed: false, local: false, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ApplyPowerShellStartSettingsForLauncher(tc.launcher, tc.managed, tc.local); got != tc.want {
+				t.Fatalf("ApplyPowerShellStartSettingsForLauncher(%q, %v, %v) = %v, want %v", tc.launcher, tc.managed, tc.local, got, tc.want)
+			}
+		})
+	}
+}

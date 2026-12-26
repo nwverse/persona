@@ -70,8 +70,14 @@ function mergeDirectoryRichRow(base: Record<string, Object>, incoming: Record<st
   return out;
 }
 
-function publicPlacementPath(view: string): string {
-  return '/api/v1/navigation/placements' + (view ? '?view=' + segment(view) : '');
+function publicPlacementPath(view: string, resolvedHost: string = '', timeline: boolean = false): string {
+  const params: string[] = [];
+  if (view) {
+    params.push('view=' + segment(view));
+    if (resolvedHost) params.push('resolved=' + segment(resolvedHost));
+  }
+  if (timeline) params.push('timeline=1');
+  return '/api/v1/navigation/placements' + (params.length > 0 ? '?' + params.join('&') : '');
 }
 
 function completeSessionRow(row: Record<string, Object>): boolean {
@@ -148,11 +154,11 @@ export class HubRepository {
       this.inFlightGets.delete(drop[i]);
     }
   }
-  publicUIPlacements(view: string): Promise<Record<string, Object>> {
-    return this.call(publicPlacementPath(view));
+  publicUIPlacements(view: string, resolvedHost: string = '', timeline: boolean = false): Promise<Record<string, Object>> {
+    return this.call(publicPlacementPath(view, resolvedHost, timeline));
   }
-  async patchPublicUIPlacements(patch: UIPlacementPatch, view: string): Promise<Record<string, Object>> {
-    return this.patchUIPlacements(publicPlacementPath(view), patch);
+  async patchPublicUIPlacements(patch: UIPlacementPatch, view: string, timeline: boolean = false): Promise<Record<string, Object>> {
+    return this.patchUIPlacements(publicPlacementPath(view, '', timeline), patch);
   }
   privateUIPlacements(manager: string): Promise<Record<string, Object>> {
     return this.call('/api/v1/managers/' + segment(manager) + '/navigation/placements');
@@ -162,7 +168,11 @@ export class HubRepository {
   }
   private async patchUIPlacements(path: string, patch: UIPlacementPatch): Promise<Record<string, Object>> {
     // The layout revision is the write precondition. An uncertain reply is resolved by reading the layout.
-    return Wire.parse(await this.transport.request(path, 'PATCH', JSON.stringify(patch)));
+    try {
+      return Wire.parse(await this.transport.request(path, 'PATCH', JSON.stringify(patch)));
+    } finally {
+      this.invalidateInFlightGets(path);
+    }
   }
 
   private propagateCallFailure(error: Object): Error {
@@ -242,7 +252,9 @@ export class HubRepository {
       p === '/api/v1/todos' || p.startsWith('/api/v1/todos/') || p.startsWith('/api/v1/todos?') ||
       p === '/api/v1/modules/personal-todos/items' || p.startsWith('/api/v1/modules/personal-todos/items/') ||
       p.startsWith('/api/v1/modules/personal-todos/items?');
-    const isDedupeGet = verb === 'GET' && isTaskFamily(path);
+    const isInboxFamily = (p: string): boolean =>
+      p === '/api/v1/inbox' || p.startsWith('/api/v1/inbox/') || p.startsWith('/api/v1/inbox?');
+    const isDedupeGet = verb === 'GET' && (isTaskFamily(path) || path === '/api/v1/inbox' || path.startsWith('/api/v1/inbox?'));
     const dedupeKey = isDedupeGet ? (verb + '\n' + path + '\n' + getHeadersSignature(headers)) : '';
     if (dedupeKey) {
       const existing = this.inFlightGets.get(dedupeKey);
@@ -251,24 +263,31 @@ export class HubRepository {
     const exec = async (): Promise<string> => {
       let responseText: string;
       try {
-        responseText = await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, headers);
-      } catch (error) {
-        const evidence = error instanceof HttpFailure ? error as Object as RouteAbsenceEvidence : undefined;
-        const legacyPath = legacyPathForTaskPath(path, method);
-        if (!evidence || !legacyPath || !mayRetryLegacyPrefix(method, evidence)) {
-          if (error instanceof Error) {
-            throw error;
+        try {
+          responseText = await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, headers);
+        } catch (error) {
+          const evidence = error instanceof HttpFailure ? error as Object as RouteAbsenceEvidence : undefined;
+          const legacyPath = legacyPathForTaskPath(path, method);
+          if (!evidence || !legacyPath || !mayRetryLegacyPrefix(method, evidence)) {
+            if (error instanceof Error) {
+              throw error;
+            }
+            throw HttpFailure.requestFailed(String(error));
           }
-          throw HttpFailure.requestFailed(String(error));
+          responseText = await this.transport.request(legacyPath, method, payload, op, messageRequestBytes, timeout, headers);
         }
-        responseText = await this.transport.request(legacyPath, method, payload, op, messageRequestBytes, timeout, headers);
+        return responseText;
+      } finally {
+        if (verb !== 'GET' && verb !== 'HEAD') {
+          if (isTaskFamily(path)) {
+            this.invalidateInFlightGets('/api/v1/tasks');
+            this.invalidateInFlightGets('/api/v1/todos');
+            this.invalidateInFlightGets('/api/v1/modules/personal-todos/items');
+          } else if (isInboxFamily(path)) {
+            this.invalidateInFlightGets('/api/v1/inbox');
+          }
+        }
       }
-      if (verb !== 'GET' && verb !== 'HEAD' && isTaskFamily(path)) {
-        this.invalidateInFlightGets('/api/v1/tasks');
-        this.invalidateInFlightGets('/api/v1/todos');
-        this.invalidateInFlightGets('/api/v1/modules/personal-todos/items');
-      }
-      return responseText;
     };
     if (!dedupeKey) return exec();
     const entry: InFlightGetEntry = { path, promise: exec() };

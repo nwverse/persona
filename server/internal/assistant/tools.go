@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/actionbatchhost"
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
+	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/askvalidation"
@@ -648,6 +649,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", fmt.Errorf("arguments: %w", err)
 		}
+		replyWakeOmitted := agentwait.ReplyWakeOmitted(a.ReplyWake)
 		replyWake, err := agentwait.ParseReplyWake(a.ReplyWake)
 		if err != nil {
 			return "", err
@@ -719,6 +721,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 		}
 		var handoff *preparedHandoff
+		if replyWakeOmitted && a.Handoff == nil && self != "" {
+			if resolved, applied := s.resolveSendReplyWake(ctx, self, am.ID, c.SessionID, true, false, c); applied {
+				replyWake = resolved
+			}
+		}
 		if a.Handoff != nil {
 			if replyWake.Mode() != agentwait.ReplyWakeImmediate {
 				return "", errors.New("reply_wake deferred or none is not supported with handoff")
@@ -1120,6 +1127,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			out, observed := agentwait.Wait(ctx, s, receipt, inputID, wait, agentWaitPoll, agentwait.FixedTarget(am.ID, c.SessionID), questionSummary)
 			if handoff == nil && self != "" && agentwait.ShouldTrackReplyWake(exitText(a.Text), len(atts), observed) {
 				s.trackAgentSendReplyWaitWithPolicy(sendCtx, self, am.ID, c, sentAt, replyWake, inputID)
+				if note := agentwait.ReceiptNote(replyWake, replyWakeOmitted); note != "" {
+					out += "\n" + note
+				}
 			} else if self != "" {
 				s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
 			}
@@ -1486,8 +1496,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			s.canonical(am.ID) == s.canonical(machine) && s.verifiedOwnerRequestTurn(ctx, machine, self)
 		if !internalSpaceStart {
 			target := ""
-			if dispatch.scratchWorkspace() && am.ID == machine && callerSpace == "" && identity.SpaceAt(a.Cwd) == "" {
-				target = machine
+			targetSpace := s.spaceSlugAt(ctx, am, a.Cwd)
+			if dispatch.spaceWorkspace() {
+				targetSpace = dispatch.Workspace.Space
+			}
+			if am.Kind != "hub" && s.targetSpaceAllowed(ctx, callerSpace, targetSpace) {
+				target = am.ID
 			}
 			if ok, outcome, err := s.confirmOutboundTo(ctx, machine, self, target, "", false, name, a.Prompt, where+"\n\n"+a.Prompt, sharedelegation.WithoutSecretEnv(args)); err != nil {
 				return "", err
@@ -1506,9 +1520,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		sctx, cancel := startContext()
 		defer cancel()
-		// Start with a local placeholder; the model names the returned session in the background.
+		// Start with a local placeholder; when targeting an existing to-do, pass its explicit title instead.
 		title := localTabName(a.Prompt)
 		params := map[string]any{"cwd": a.Cwd, "tab_name": title, "title": title}
+		agentnaming.SetStartTitleOrPlaceholder(params, map[bool]string{true: targetTodo.Title}[targetTodo.ID != ""])
 		if len(a.ModelAliases) != 0 {
 			params["model_aliases"] = a.ModelAliases
 		}
@@ -1525,16 +1540,14 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		picked := gated
 		launcher := s.models().StartLauncher(ctx, picked)
-		s.models().ApplyResolvedToParams(sctx, resolved, params)
+		s.models().ApplyResolvedToParams(sctx, resolved, params, fit)
 		companion := confirmed == nil && resolved.Host == "companion" && strings.TrimSpace(a.Host) == ""
 		prompt = agentprompt.ApplyAgyMode(fit.Agent, a.AgyMode, prompt)
 		if !a.SkipProjectMemory {
 			prompt = s.withProjectContextForAgent(sctx, am.ID, a.Cwd, self, fit.Agent, prompt)
 		}
 		params["prompt"] = s.withCloseoutBrief(sctx, am.ID, prompt, false)
-		if !models.StartTakesModes(fit.Agent) {
-			delete(params, "permission_mode")
-		} else if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() {
+		if resolved.Sources.Capability == "launcher_default" && resolved.Capability != "readonly" && fit.AllowAll() && fit.StartMode(proto.ModeBypass) != "" {
 			params["permission_mode"] = "bypassPermissions"
 		}
 		if !models.StartTakesEffort(fit.Agent) {
@@ -1816,7 +1829,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt, task.ID) // an inbox event's conversation: its chain
 		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), startRun)
 		warning := startfailure.AgentStartTaskWarning(closedDuringStart, linkErr)
-		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, resolved.LegacyMode)
+		note += dispatchcap.EchoLaunchPermission(params, resolved.Capability, fit.StartMode(resolved.LegacyMode))
 		if rolePipeline != nil && linkErr == nil {
 			// The Agent already runs on the first stage's prompt (a.Prompt above), so write the document without
 			// sending it again and bind this session to Stage 0. Every later receipt advances the same production
@@ -2701,7 +2714,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 	var badgeCards []proto.Interaction
 	for _, ix := range res.Interactions {
 		if orcaOwnerItemCard(ix) {
-			continue // the owner answers this in Orca; listing its id invites an answer that cannot be delivered
+			continue // the owner answers this themselves; listing its id invites an answer that is refused
 		}
 		if sp := identity.SpaceAt(ix.Cwd); sp != "" && sp != callerSpace && s.trackPolicy(ctx, sp).DenyMainRead {
 			continue
@@ -3136,15 +3149,11 @@ func agentsListLabel(c proto.Session) string {
 
 var healthToolNames = []string{healthhost.Tool, healthhost.StrengthTool}
 
-// healthTools are advertised only to callers the shared Health authorization admits: in LEGACY the known Health
-// space; in CLAIMED the exact claimed installation and a verified owner assistant Health conversation.
+// healthTools are advertised only to callers the shared Health authorization admits: in CLAIMED the exact claimed
+// installation and a verified owner assistant Health conversation.
 func (s *Service) healthTools(ctx context.Context, machine, session string) []proto.Tool {
-	if s.legacyHealthOn() {
-		if s.agentCallerSpace(ctx, machine, session) != SpaceHealth {
-			return nil
-		}
-	} else if !s.healthClaimed(ctx) || !s.healthTell().AuthorizeTool(ctx, machine, session) {
+	if !s.healthClaimed(ctx) || !s.healthTell().AuthorizeTool(ctx, machine, session) {
 		return nil
 	}
-	return localizedMCPTools(toolsNamed(healthToolNames), s.toolLanguage(ctx))
+	return localizedMCPTools(toolsNamed(healthhost.EffectiveAdvertisedToolNames(false, s.ext)), s.toolLanguage(ctx))
 }

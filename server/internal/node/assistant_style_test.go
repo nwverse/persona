@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -106,7 +107,7 @@ func TestAssistantStyleInstructionsStartupResumeAndClear(t *testing.T) {
 	// A card with a policy: one flag, the policy first.
 	id := send("", "Toned chat", map[string]any{"supervision_instructions": policy, "style_instructions": testToneCard})
 	first := f.proc(id)
-	f.checkClaudeSystemPrompt(t, runtime.GOOS, joinInstructionRemainderAndPolicy(policy, testToneCard))
+	f.checkClaudeSystemPrompt(t, runtime.GOOS, nodeassistant.JoinInstructionRemainderAndPolicy(policy, testToneCard))
 	if st, _ := f.n.state.get(id); st.StyleInstructions != testToneCard || st.SupervisionInstructions != policy {
 		t.Fatal("state did not keep the card apart from the policy")
 	}
@@ -124,8 +125,14 @@ func TestAssistantStyleInstructionsStartupResumeAndClear(t *testing.T) {
 		t.Fatal("a node-local send lost the stored card")
 	}
 
-	// "" clears it: an idle conversation resumes in a new process on the policy alone.
+	// Before compaction, "" keeps the frozen card without restarting.
+	send(id, "Card removed before compaction", map[string]any{"supervision_instructions": policy, "style_instructions": ""})
+	if f.proc(id) != first || f.proc(id).model.StyleInstructions != testToneCard {
+		t.Fatal("frozen conversation altered or restarted its tone card before compaction")
+	}
+	// After compaction, "" clears it: an idle conversation resumes in a new process on the policy alone.
 	resumable(id)
+	f.n.contextCompacted(id)
 	_ = os.Remove(filepath.Join(f.dir, "cli-argv"))
 	send(id, "Card removed", map[string]any{"supervision_instructions": policy, "style_instructions": ""})
 	cleared := f.proc(id)
@@ -310,7 +317,7 @@ func TestCodexStyleInstructionsJoinDeveloperInstructions(t *testing.T) {
 				}
 				want := prompts.RenderCodexInstructions(codexMemoryPrompt(c.memDir), policy)
 				if card != "" {
-					want = prompts.RenderCodexInstructions(codexMemoryPrompt(c.memDir), joinInstructionRemainderAndPolicy(policy, card))
+					want = prompts.RenderCodexInstructions(codexMemoryPrompt(c.memDir), nodeassistant.JoinInstructionRemainderAndPolicy(policy, card))
 					if !strings.HasSuffix(want, card) || strings.Index(want, policy) > strings.Index(want, card) {
 						t.Fatal("the card does not follow the policy")
 					}
@@ -383,7 +390,7 @@ func TestRuntimeStyleInstructionsJoinPolicyAndNeverRefuse(t *testing.T) {
 		"supervision_instructions": policy, "style_instructions": testToneCard}); err != nil {
 		t.Fatal(err)
 	}
-	joined := joinInstructionRemainderAndPolicy(policy, testToneCard)
+	joined := nodeassistant.JoinInstructionRemainderAndPolicy(policy, testToneCard)
 	if got := carried(host.got("session.start")[0]); got != joined {
 		t.Fatalf("session.start carried %q", got)
 	}

@@ -13,21 +13,17 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func (n *Node) setCursorACP(on bool) {
-	n.cursorACPOff.Store(!on)
+	cursor.SwitchACP(&n.cursorACPOff, on, n.runtimePeer())
 }
 
 func (n *Node) setCursorDefaultPermissionMode(mode string) {
-	mode = strings.TrimSpace(mode)
-	if mode != "" {
-		mode = cursor.ENormalizeCursorACPMode(mode)
-	}
-	if !cursor.ECursorACPPermissionModes.Has(mode) {
-		mode = proto.ModeBypass
-	}
+	mode = cursor.NormalizeDefaultMode(mode)
 	v := mode
 	n.cursorDefaultMode.Store(&v)
 	if n.runtimeHost != nil {
@@ -36,7 +32,7 @@ func (n *Node) setCursorDefaultPermissionMode(mode string) {
 }
 
 func (n *Node) cursorDefaultPermissionMode() string {
-	if p := n.cursorDefaultMode.Load(); p != nil && cursor.ECursorACPPermissionModes.Has(*p) {
+	if p := n.cursorDefaultMode.Load(); p != nil && cursor.ACPPermissionModes.Has(*p) {
 		return *p
 	}
 	return proto.ModeBypass
@@ -57,17 +53,11 @@ func (n *Node) isCursorACPSession(id string) bool {
 		return false
 	}
 	if n.runtimes != nil {
-		if h, _, _ := n.runtimes.belongs(id); h != nil && h.id() == cursor.ECursorACPRuntimeID {
+		if h, _, _ := n.runtimes.belongs(id); h != nil && h.id() == cursor.ACPRuntimeID {
 			return true
 		}
 	}
-	uuid, ok := cursor.ECursorACPUUIDFromID(id)
-	if !ok {
-		return false
-	}
-	dir := filepath.Join(cursor.ECursorACPSessionsRoot(n.home), uuid)
-	_, ok = cursor.EReadCursorACPDiskSession(dir, uuid)
-	return ok
+	return cursor.HasACPDiskSession(n.home, id)
 }
 
 func (n *Node) willRouteCursorACPStart(ctx context.Context, host, inPane, resume, launcher, agentType string) bool {
@@ -82,7 +72,7 @@ func (n *Node) willRouteCursorACPStart(ctx context.Context, host, inPane, resume
 		return false
 	}
 	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(cursor.ECursorACPRuntimeID)
+	h := n.runtimes.byRuntime(cursor.ACPRuntimeID)
 	n.runtimes.mu.Unlock()
 	if h == nil {
 		return false
@@ -108,7 +98,7 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 	h := (*runtimeConn)(nil)
 	if n.runtimes != nil {
 		n.runtimes.mu.Lock()
-		h = n.runtimes.byRuntime(cursor.ECursorACPRuntimeID)
+		h = n.runtimes.byRuntime(cursor.ACPRuntimeID)
 		n.runtimes.mu.Unlock()
 	}
 
@@ -122,7 +112,7 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 			return nil, nil, false
 		}
 		if h == nil {
-			return nil, refusal(cursor.ECodeCursorACPUnavailable, "Cursor ACP runtime is not connected to resume this session.", nil), true
+			return nil, refusal(cursor.CodeACPUnavailable, "Cursor ACP runtime is not connected to resume this session.", nil), true
 		}
 		if rp.Model != "" {
 			if concrete, err := n.cursorPaneStartModel(ctx, cmp.Or(launcher, cursorAgent), rp.Model, rp.Effort); err == nil && concrete != "" {
@@ -161,7 +151,7 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 		if _, termErr := n.launcherFor(n.startKind(startCtx)); termErr == nil {
 			return nil, nil, false
 		} else {
-			return nil, refusal(cursor.ECodeCursorACPUnavailable, fmt.Sprintf("Cursor ACP runtime is unavailable and no local terminal engine is available (%v).", termErr), nil), true
+			return nil, refusal(cursor.CodeACPUnavailable, fmt.Sprintf("Cursor ACP runtime is unavailable and no local terminal engine is available (%v).", termErr), nil), true
 		}
 	}
 
@@ -170,21 +160,21 @@ func (n *Node) tryStartCursorACP(ctx context.Context, host, inPane, resume, laun
 		return s, nil, true
 	}
 
-	switch rpcCode(err) {
-	case cursor.ECodeCursorACPAuthRequired:
+	code := rpcCode(err)
+	if code == cursor.CodeACPAuthRequired {
 		// Never fall back to terminal when Cursor CLI is simply not signed in.
 		return nil, err, true
-	case cursor.ECodeCursorACPUnavailable, cursor.ECodeCursorACPHandshakeFailed:
+	}
+	if cursor.ShouldFallbackStartError(code) {
 		// Automatically fall back to terminal ONLY when a local terminal engine is available.
 		if _, termErr := n.launcherFor(n.startKind(startCtx)); termErr == nil {
 			n.logf("cursor-acp start failed (%v); falling back to terminal", err)
 			return nil, nil, false
 		} else {
-			return nil, refusal(rpcCode(err), fmt.Sprintf("Cursor ACP failed (%s) and no local terminal engine is available (%v).", err.Error(), termErr), nil), true
+			return nil, refusal(code, fmt.Sprintf("Cursor ACP failed (%s) and no local terminal engine is available (%v).", err.Error(), termErr), nil), true
 		}
-	default:
-		return nil, err, true
 	}
+	return nil, err, true
 }
 
 func (n *Node) cursorPreCompactPath() string {
@@ -210,7 +200,7 @@ func (n *Node) cursorACPRuntime() *runtimeConn {
 		return nil
 	}
 	n.runtimes.mu.Lock()
-	h := n.runtimes.byRuntime(cursor.ECursorACPRuntimeID)
+	h := n.runtimes.byRuntime(cursor.ACPRuntimeID)
 	n.runtimes.mu.Unlock()
 	return h
 }
@@ -312,16 +302,10 @@ func (h nodeCursorBridgeHost) CursorAssistantSessionCwd(sessionID string) string
 	return st.Cwd
 }
 func (h nodeCursorBridgeHost) IsAuthoritativeCursorAssistantSession(sessionID string) bool {
-	if !h.n.cursorACPEnabled() || h.n.state == nil {
+	if !h.n.cursorACPEnabled() || h.n.state == nil || !cursor.IsAuthoritativeAssistantID(sessionID) {
 		return false
 	}
 	sessionID = strings.TrimSpace(sessionID)
-	if sessionID == "" || strings.HasPrefix(sessionID, cursor.AssistantPendingPrefix) {
-		return false
-	}
-	if _, ok := cursor.ECursorACPUUIDFromID(sessionID); !ok {
-		return false
-	}
 	st, ok := h.n.state.get(sessionID)
 	return ok && st.RuntimeAssistant && (st.Launcher == "" || st.Launcher == cursorAgent) &&
 		strings.TrimSpace(st.Pane) == "" && st.Origin != originInbox && len(st.Guest) == 0 && st.GuestKind == "" && st.GuestRoomID == ""
@@ -372,6 +356,9 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		}
 	}
 	startedNew := false
+	fixed, _ := nodeassistant.ReadPreparedInstructions(cwd, true)
+	effOpening, nextOpening, _ := nodeassistant.ResolveExecutionOpening(id != "", st.Opening, false, nodeassistant.NewOpeningInputs(fixed, "", "", "", ""))
+	effFixed, _, _, _, _ := effOpening.Parts()
 	if id == "" {
 		startParams := map[string]any{"cwd": cwd, "assistant_bind_self": true}
 		if mode != "" {
@@ -385,14 +372,14 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		}
 		s, err := n.runtimeStartWith(ctx, h, startParams)
 		if err != nil {
-			return "", err
+			return "", cursor.AssistantError(ctx, err)
 		}
 		if id = strings.TrimSpace(s.SessionID); id == "" {
 			return "", errors.New("cursor-acp returned empty session id")
 		}
 		startedNew = true
 		defer n.execution().Writes().Take(id)()
-		st = sessionState{Launcher: cmp.Or(launcher, cursorAgent), Cwd: cwd, Model: model, ModelEffort: eff, ModelSource: execution.Source, AppMode: mode, AppModeExplicit: callerModeExplicit, IsMain: isMain, RuntimeAssistant: true, Origin: origin, OriginKnown: originKnown, AwaitingFirstMessage: true, FollowsSetting: execution.FollowsSetting}
+		st = sessionState{Launcher: cmp.Or(launcher, cursorAgent), Cwd: cwd, Model: model, ModelEffort: eff, ModelSource: execution.Source, AppMode: mode, AppModeExplicit: callerModeExplicit, IsMain: isMain, RuntimeAssistant: true, Origin: origin, OriginKnown: originKnown, AwaitingFirstMessage: true, FollowsSetting: execution.FollowsSetting, Opening: nextOpening}
 		if n.state != nil {
 			n.state.put(id, st)
 		}
@@ -407,11 +394,11 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	if !execution.Public {
 		live, commit = n.turnContext(id, n.assistantContextForCwd(id, cwd, text))
 	}
-	remainder, err := assistantInstructionRemainder(cwd, true)
+	remainder, err := nodeassistant.RuntimeContextFixed(false, false, effFixed, cwd, true)
 	if err != nil {
 		return "", err
 	}
-	live = joinInstructionRemainderAndPolicy(remainder, live)
+	live = nodeassistant.JoinInstructionRemainderAndPolicy(prompts.RenderRuntimeInstructionRemainder(remainder), live)
 	if startedNew || st.AwaitingFirstMessage {
 		if inst := n.runtimeInstructionsWithTools(cwd, n.memoryForUse(cwd), false); inst != "" {
 			live = strings.TrimSpace(inst + "\n" + live)
@@ -425,15 +412,18 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		OK     bool `json:"ok"`
 		Queued bool `json:"queued"`
 	}
-	err = h.peer.Call(cctx, "session.send", cursor.BuildAssistantSendParams(id, text, live, images, callerModeExplicit, mode, resolvedModel, eff), &res)
+	err = h.peer.Call(cctx, "session.send", cursor.BuildAssistantSendParams(ctx, id, text, live, images, callerModeExplicit, mode, resolvedModel, eff), &res)
 	cancel()
 	if err != nil {
-		return "", err
+		return "", cursor.AssistantError(ctx, err)
 	}
 	commit()
 	if n.state != nil {
 		n.state.update(id, func(v *sessionState) bool {
 			v.RuntimeAssistant, v.Launcher, v.Cwd, v.AwaitingFirstMessage = true, cmp.Or(v.Launcher, launcher, cursorAgent), cmp.Or(v.Cwd, cwd), false
+			if nextOpening != nil {
+				v.Opening = nodeassistant.MergeOpening(v.Opening, nextOpening)
+			}
 			if isMain {
 				v.IsMain = true
 			}

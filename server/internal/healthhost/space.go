@@ -1,6 +1,10 @@
 package healthhost
 
-import "github.com/nwverse/persona/server/internal/identity"
+import (
+	"slices"
+
+	"github.com/nwverse/persona/server/internal/identity"
+)
 
 // Tool names of the claimed official Health plugin. The two legacy module tools keep their historical names; the five
 // device tools are contributed by the plugin's ToolCatalog. All names are host-stable contracts even though the plugin
@@ -22,6 +26,43 @@ func PluginToolNames() []string {
 // DeviceToolNames is the catalog subset served by the plugin's devices package.
 func DeviceToolNames() []string {
 	return []string{DeviceQueryTool, TellListTool, TellReceiveTool, WorkoutReceiptTool, WorkoutReportTool}
+}
+
+// AdvertisedToolNames is the tool set the assistant offers after the shared authority check: the two preserved
+// legacy tools in LEGACY mode, and the full host-owned plugin catalog in CLAIMED mode.
+func AdvertisedToolNames(legacy bool) []string {
+	if legacy {
+		return []string{Tool, StrengthTool}
+	}
+	return PluginToolNames()
+}
+
+// ToolOfferAccess is the subset of the extension manager the catalog filter needs. healthhost declares it as a
+// consumer interface so it stays independent of the assistant and extmgr packages; the manager satisfies it.
+type ToolOfferAccess interface {
+	ToolAccess(name string) (known, readOnly bool)
+}
+
+// EffectiveAdvertisedToolNames narrows AdvertisedToolNames to the tools the host manager currently offers. Only the
+// five device tools arrive through the HostTools seam and can have a contribution switch; the two preserved legacy
+// tools are core-owned contracts and stay advertised regardless of extension-offer state. A nil accessor (tests
+// without a manager) leaves the catalog intact, as does LEGACY mode.
+func EffectiveAdvertisedToolNames(legacy bool, offers ToolOfferAccess) []string {
+	names := AdvertisedToolNames(legacy)
+	if legacy || offers == nil {
+		return names
+	}
+	device := make(map[string]struct{}, len(DeviceToolNames()))
+	for _, name := range DeviceToolNames() {
+		device[name] = struct{}{}
+	}
+	return slices.DeleteFunc(names, func(name string) bool {
+		if _, ok := device[name]; !ok {
+			return false
+		}
+		known, _ := offers.ToolAccess(name)
+		return !known
+	})
 }
 
 // ToolEvidence is the trusted caller evidence for a Health tool listing or execution. Every field is derived by the

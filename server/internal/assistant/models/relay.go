@@ -3,11 +3,15 @@ package models
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -26,6 +30,17 @@ func RelayWaitUntil(err error) time.Time {
 		return wait.until
 	}
 	return time.Time{}
+}
+
+// sendRelayPick applies a conversation-owned pick to a cloned relay request. A
+// refused pick leaves the caller's params untouched and is reported as unsent.
+func (c *Component) sendRelayPick(ctx context.Context, machine, sid, purpose string, params map[string]any, pick ModelPick) error {
+	next := maps.Clone(params)
+	if err := c.ApplySendOnPick(ctx, machine, sid, cmp.Or(purpose, "assistant"), next, pick, c.host.Lang(ctx)); err != nil {
+		return rpc.NotSent(err)
+	}
+	maps.Copy(params, next)
+	return nil
 }
 
 func waitForModel(until, now time.Time) error {
@@ -127,42 +142,136 @@ func (c *Component) checkSupervisionQuota(ctx context.Context, machine, sid stri
 	return nil
 }
 
-// ApplyRelay resolves the turn without changing the recipient's saved pick. Only an
-// explicit supervision binding takes precedence over that pick. An inherited default
-// or a role's custom prompt alone does not give permission to switch models.
-func (c *Component) ApplyRelay(ctx context.Context, machine, sid, purpose string, supervision bool, params map[string]any) error {
+// TypedSend puts on params what a message its owner types in switched conversation sid would run on
+// (Service.resolveLogicalSendModel); handled is false for a conversation that never switched.
+type TypedSend func(ctx context.Context, machine, sid string, params map[string]any, lang i18n.Lang, supervisor, follows bool) (handled bool, err error)
+
+// relaying marks a context in which TypedSend is asked for a relayed message, and keeps why the computer could not be asked.
+type relaying struct{ unreachable error }
+
+type relayingKey struct{}
+
+// Relaying reports whether the message is a relayed one: its owner is not there to hand the conversation to another agent.
+func Relaying(ctx context.Context) bool {
+	_, ok := ctx.Value(relayingKey{}).(*relaying)
+	return ok
+}
+
+// definiteRefusal reports whether err is an answer: of the hub, or of a computer that was reached.
+func definiteRefusal(err error) bool {
+	re, ok := errors.AsType[*rpc.Error](err)
+	return ok && !slices.Contains([]string{"", "internal", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed, devicewire.CodeNodeReconnecting, devicewire.CodeDeadline, "node_restarting"}, re.Code)
+}
+
+// Relay is ApplyRelay for a message relayed to a conversation, except where the launcher the conversation was switched to
+// was deleted: there it runs on what a typed message would.
+func (c *Component) Relay(ctx context.Context, machine, sid, purpose string, supervision, followsDefault bool, params map[string]any, typed TypedSend) error {
+	pick, kept, err := c.ReadModelPick(ctx, machine, sid)
+	if err == nil && kept && pick.Source == assistantwire.ModelPickSourceSwitch {
+		if _, removed := c.launcherRemoved(ctx, pick.Launcher); removed {
+			next := maps.Clone(params)
+			follows := purpose == PurposeMain || purpose == PurposeSupervise || followsDefault || c.FollowsDefaults(ctx, machine, sid)
+			look := &relaying{}
+			handled, err := typed(context.WithValue(WithLauncherPurpose(ctx, "assistant"), relayingKey{}, look), machine, sid, next, c.host.Lang(ctx), true, follows)
+			if err != nil && look.unreachable != nil {
+				return rpc.NotSent(look.unreachable) // nothing is known of the launchers there
+			}
+			if err != nil {
+				return c.relayHeld(ctx, pick.Launcher, err)
+			}
+			if handled && next["launcher"] != pick.Launcher { // else it runs again, or the conversation is moving
+				clear(params)
+				maps.Copy(params, next)
+				if supervision {
+					return c.checkSupervisionQuota(WithPoolMachine(ctx, machine), machine, sid, params)
+				}
+				return nil
+			}
+		}
+	}
+	return c.ApplyRelay(ctx, machine, sid, purpose, supervision, followsDefault, params)
+}
+
+// relayHeld is why a message relayed to a conversation whose launcher was deleted is not sent. What its owner has to choose
+// first has the code of a missing launcher: the message waits as for any of those, and the owner and its sender are told.
+// Anything else can pass by itself.
+func (c *Component) relayHeld(ctx context.Context, launcher string, err error) error {
+	refusal, worded := errors.AsType[*i18n.Message](err)
+	coded, ok := errors.AsType[*rpc.Error](err)
+	switch {
+	case ok && slices.Contains([]string{proto.CodeLauncherMissing, proto.CodeLauncherOutOfScope, proto.CodeLauncherOwnService, proto.CodeNodeOutdated, assistantwire.CodeLauncherOtherKind}, coded.Code):
+		return err
+	case worded && slices.Contains([]string{"assistant-model_pick.err_unreadable", "assistant-start.model_quota_unavailable", "assistant-models.err_no_database", "assistant-models.err_read_config"}, refusal.Key),
+		!worded && !(ok && coded.Code == proto.CodeModelNotOffered):
+		return rpc.NotSent(err)
+	}
+	message := err.Error()
+	if worded {
+		message = refusal.Text(c.host.Lang(ctx))
+	}
+	data, _ := json.Marshal(map[string]any{"delivered": "none", "retryable": false, "launcher": launcher})
+	return &rpc.Error{Code: proto.CodeLauncherMissing, Message: message, Data: data}
+}
+
+// ApplyRelay resolves the turn without changing the recipient's saved pick. A
+// conversation's own pick is authoritative for both user and supervision turns.
+// Only the dedicated background supervisor identity may resolve PurposeSupervise;
+// an independent binding is strict, while an empty record inherits the generic
+// default. An inherited default or a role's custom prompt alone does not give
+// permission to switch another conversation's execution.
+func (c *Component) ApplyRelay(ctx context.Context, machine, sid, purpose string, supervision, followsDefault bool, params map[string]any) error {
 	pick, kept, err := c.ReadModelPick(ctx, machine, sid)
 	if err != nil {
 		return err
 	}
-	if !kept && proto.IsExternalLauncher(pick.Launcher) {
-		return i18n.Err("external-adapter.scope_required")
-	}
+	_, leadPinned := c.DirectionModelPin(ctx, sid)
+	follows := !leadPinned && (purpose == PurposeMain || purpose == PurposeSupervise || (purpose != "" && (followsDefault || c.FollowsDefaults(ctx, machine, sid))))
 	if !supervision {
 		if kept {
-			return c.RelayOnPick(ctx, machine, sid, params, pick)
+			return c.relayOnPickFor(ctx, machine, sid, cmp.Or(purpose, "assistant"), params, pick)
 		}
-		if purpose == PurposeMain || purpose == PurposeSupervise {
+		if follows {
 			c.relayDefaultModel(ctx, machine, sid, purpose, params)
 		}
 		return nil
 	}
 	ctx = WithPoolMachine(ctx, machine)
-	record, err := c.ModelRecord(ctx, PurposeSupervise)
-	if err != nil {
-		return rpc.NotSent(err)
+	if kept {
+		if err := c.sendRelayPick(ctx, machine, sid, purpose, params, pick); err != nil {
+			return err
+		}
+		return c.checkSupervisionQuota(ctx, machine, sid, params)
 	}
-	dedicated := record.Binding.Provider != "" || record.Binding.Model != "" || record.Pool != "" ||
-		len(record.FallbackList()) > 0 || record.Role != nil && len(record.Role.Fallbacks) > 0
+	if leadPinned && c.directions != nil {
+		if pin, ok := c.directions.DirectionPinPick(ctx, machine, sid); ok {
+			if err := c.sendRelayPick(ctx, machine, sid, purpose, params, pin); err != nil {
+				return err
+			}
+			return c.checkSupervisionQuota(ctx, machine, sid, params)
+		}
+	}
+
+	background := purpose == PurposeSupervise
+	dedicated := false
 	var def *Default
 	switch {
-	case dedicated && proto.IsExternalLauncher(pick.Launcher):
-		return i18n.Err("external-adapter.scope_required")
-	case dedicated:
-		def = c.DefaultOf(PurposeSupervise)
-	case kept:
-		err = c.host.SendOnPick(ctx, machine, sid, params, pick, c.host.Lang(ctx))
-	case purpose == PurposeMain || purpose == PurposeSupervise:
+	case background:
+		// Identity decides which purpose may be used. The record's shape decides
+		// whether an independent supervisor binding is strict; a background session
+		// still inherits the generic/Main default when its own purpose is empty.
+		record, err := c.ModelRecord(ctx, PurposeSupervise)
+		if err != nil {
+			return rpc.NotSent(err)
+		}
+		dedicated = record.Binding.Provider != "" || record.Binding.Model != "" || record.Pool != "" ||
+			len(record.FallbackList()) > 0 || record.Role != nil && len(record.Role.Fallbacks) > 0
+		switch {
+		case dedicated:
+			def = c.DefaultOf(PurposeSupervise)
+		case follows:
+			def = c.DefaultOf(purpose)
+		}
+	case follows:
 		def = c.DefaultOf(purpose)
 	}
 	if def != nil {

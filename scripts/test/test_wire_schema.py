@@ -447,6 +447,18 @@ def ui_placements():
     for case in cases("ui-placements/timeline.json"):
         for key, definition in (("layout", "UIPlacementLayout"), ("recommendation", "UIPlacementRecommendation"), ("patch", "UIPlacementPatch")):
             yield definition, f"{case['name']}.input.{key}", case["input"][key]
+    for case in cases("ui-placements/resolve.json"):
+        yield "UIPlacementHost", f"{case['name']}.input.host", case["input"]["host"]
+        for i, bucket in enumerate(case["expected"]["resolved"]):
+            yield "UIPlacementResolvedBucket", f"{case['name']}.expected.resolved[{i}]", bucket
+    for case in cases("ui-placements/plan.json"):
+        yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
+        yield "UIPlacementPlan", f"{case['name']}.expected.plan", case["expected"]["plan"]
+        yield "UIPlacementRejection", f"{case['name']}.expected.rejection", case["expected"]["rejection"]
+    for case in cases("ui-placements/timeline-compat.json"):
+        yield "UIPlacementLayout", f"{case['name']}.input.layout", case["input"]["layout"]
+        yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
+        yield "UIPlacementRejection", f"{case['name']}.expected.already_adopted_rejection", case["expected"]["already_adopted_rejection"]
 
 
 def ui_placement_usage():

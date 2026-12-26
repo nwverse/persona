@@ -1,0 +1,6 @@
+{
+  "description": "Shrink-only baseline of unprotected outbound HTTP client usages in extensions/ non-test Go code. Counts may stay the same or decrease, never increase; files not listed allow 0.",
+  "files": {
+    "extensions/quickpick/proposer.go": 1
+  }
+}

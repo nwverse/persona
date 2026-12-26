@@ -108,15 +108,6 @@ func (v WorkoutReport) validate(now time.Time) error {
 	return nil
 }
 
-// claimedWorkoutHost is implemented by the production composition when Health ownership has moved to the plugin.
-// The schedule task remains Manager-owned; the plugin receipt is committed only after that task is durable.
-type claimedWorkoutHost interface {
-	HealthClaimed(context.Context) bool
-	ClaimedWorkoutReceipt(ctx context.Context, workoutID string) (bool, error)
-	// CommitClaimedWorkout reports whether the plugin already had this receipt.
-	CommitClaimedWorkout(ctx context.Context, report []byte, taskID string) (duplicate bool, err error)
-}
-
 // KeepReceipt writes the receipt of t's workout, so an upload of it again is acknowledged without a new task; a task
 // that reports no workout has none. CLAIMED receipts are committed with the upload before acceptance, so the later
 // schedule execution must not write the old protected setting.
@@ -124,7 +115,7 @@ func (c *Component) KeepReceipt(ctx context.Context, t schedule.Task) error {
 	if t.WorkoutID == "" {
 		return nil
 	}
-	if claimed, ok := c.host.(claimedWorkoutHost); ok && claimed.HealthClaimed(ctx) {
+	if claimed, _ := c.claimed(ctx); claimed {
 		return nil
 	}
 	st := c.host.Store()
@@ -137,7 +128,7 @@ func (c *Component) KeepReceipt(ctx context.Context, t schedule.Task) error {
 // The task and receipt are written before acknowledgment. A failed receipt write leaves the durable task
 // as a second deduplication key; pruning and deletion must preserve its receipt first.
 func (c *Component) acceptWorkout(ctx context.Context, v WorkoutReport, raw []byte) error {
-	if gate, ok := c.host.(interface{ HealthWorkoutsBlocked(context.Context) bool }); ok && gate.HealthWorkoutsBlocked(ctx) {
+	if c.workoutsBlocked(ctx) {
 		return errors.New("Health workout writes are unavailable")
 	}
 	sc, err := c.host.LockedSchedule(ctx)
@@ -219,12 +210,15 @@ func (c *Component) acceptWorkout(ctx context.Context, v WorkoutReport, raw []by
 	return c.KeepReceipt(ctx, task)
 }
 
-func (c *Component) claimed(ctx context.Context) (bool, claimedWorkoutHost) {
-	port, ok := c.host.(claimedWorkoutHost)
-	if !ok || !port.HealthClaimed(ctx) {
+func (c *Component) workoutsBlocked(ctx context.Context) bool {
+	return c.authority != nil && c.authority.HealthWorkoutsBlocked(ctx)
+}
+
+func (c *Component) claimed(ctx context.Context) (bool, AuthorityPort) {
+	if c.authority == nil || !c.authority.HealthClaimed(ctx) {
 		return false, nil
 	}
-	return true, port
+	return true, c.authority
 }
 
 // PromptNow is t with the Health module's strength report prompt assembled now, and the report's local start day
@@ -252,6 +246,12 @@ func (c *Component) Routes() { c.RoutesOn(c.host) }
 // supply their fake Host.
 func (c *Component) RoutesOn(r platform.Routes) {
 	r.Handle("POST /api/v1/assistant/health/workouts", func(w http.ResponseWriter, r *http.Request) {
+		// Unclaimed (LEGACY) managers without a compiled Health module have no live Health writer: answer 404.
+		// FROZEN keeps the route open so acceptWorkout returns retryable 503 during X5-A cutover.
+		if c.authority != nil && !c.authority.HealthClaimed(r.Context()) && !c.authority.HealthWorkoutsBlocked(r.Context()) {
+			http.NotFound(w, r)
+			return
+		}
 		if !requestrole.Full(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
@@ -287,11 +287,13 @@ func (c *Component) RoutesOn(r platform.Routes) {
 // EnsureClaimedTask is the WorkoutTaskPort implementation for the claimed plugin: it creates or returns the
 // deterministic workout-<id> schedule task in the Health space. The plugin owns its durable business receipt and
 // commits it only after this call succeeds; the Manager never replays history and never routes the task to main chat.
-func (c *Component) EnsureClaimedTask(ctx context.Context, taskID, workoutID, title, activity string) (string, bool, error) {
+// report is the validated report JSON document the plugin submitted; it seeds the task prompt so cardio workouts keep
+// their measurements, while a strength task is re-rendered with the per-set context at PromptNow time.
+func (c *Component) EnsureClaimedTask(ctx context.Context, taskID, workoutID, title, activity, report string) (string, bool, error) {
 	if taskID == "" || workoutID == "" {
 		return "", false, errors.New("workout task identity is required")
 	}
-	if gate, ok := c.host.(interface{ HealthWorkoutsBlocked(context.Context) bool }); ok && gate.HealthWorkoutsBlocked(ctx) {
+	if c.workoutsBlocked(ctx) {
 		return "", false, errors.New("Health workout writes are unavailable")
 	}
 	sc, err := c.host.LockedSchedule(ctx)
@@ -309,7 +311,7 @@ func (c *Component) EnsureClaimedTask(ctx context.Context, taskID, workoutID, ti
 	now := time.Now().UTC()
 	task := schedule.Task{
 		ID: taskID, WorkoutID: workoutID, Title: title,
-		Prompt:    prompts.RenderWorkoutReport(prompts.WorkoutReport{Data: ""}),
+		Prompt:    prompts.RenderWorkoutReport(prompts.WorkoutReport{Data: report}),
 		Repeat:    schedule.RepeatOnce,
 		At:        now,
 		Enabled:   true,

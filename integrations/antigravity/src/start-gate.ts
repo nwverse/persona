@@ -253,38 +253,7 @@ function abortErrorOf(signal: AbortSignal): unknown {
 
 // This is a courtesy window, not an inter-process lock. Never extend the deadline
 // when activity changes: a new user message must eventually start even if busy.
-export async function waitForColdStart({
-  busy,
-  signal,
-  log = () => {},
-  maxMs = DEFAULT_COLD_START_GATE_MS,
-  pollMs = 250,
-}: WaitForColdStartOptions): Promise<ColdStartOutcome> {
-  if (!(maxMs > 0)) {
-    signal?.throwIfAborted?.();
-    return "skipped";
-  }
-  const deadline = performance.now() + maxMs;
-  let waiting = false;
-  let lastSource = "";
-  let curBusy: ColdStartBusyResult = false;
-  while (!signal?.aborted && performance.now() < deadline && (curBusy = busy())) {
-    lastSource = busySourceOf(curBusy) || lastSource;
-    if (!waiting) {
-      waiting = true;
-      log(JSON.stringify({ event: "agy_cold_start_gate", outcome: "waiting", maxMs, ...(lastSource ? { source: lastSource } : {}) }));
-    }
-    await delay(Math.min(pollMs, Math.max(0, deadline - performance.now())), undefined, signal ? { signal } : undefined);
-  }
-  signal?.throwIfAborted?.();
-  if (!waiting) return "idle";
-  const finalBusy = performance.now() >= deadline ? busy() : false;
-  const outcome: ColdStartOutcome = finalBusy ? "timeout" : "idle";
-  const outSource = outcome === "timeout" ? busySourceOf(finalBusy) || lastSource : "";
-  log(JSON.stringify({ event: "agy_cold_start_gate", outcome, ...(outSource ? { source: outSource } : {}) }));
-  return outcome;
-}
-
+//
 // Coalesces concurrent cold starts onto one single-flight courtesy window and backs off repeated
 // full-window waits while sustained long-running work remains active until an idle check clears it.
 export function createColdStartGate({

@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"net/http"
 	"slices"
@@ -217,6 +216,7 @@ func (b *inboxBook) unmerge(sv *InboxItem, now time.Time) []*InboxItem {
 		if m == nil || m.MergedInto != sv.ID {
 			continue
 		}
+		b.observeCardFiling(m)
 		m.invalidateExternalReview()
 		m.retireTurn(true)
 		m.MergedInto = ""
@@ -377,45 +377,21 @@ func (s *Service) mergeInbox(ctx context.Context, targets []inboxBulkTarget, now
 		b.saving.Unlock()
 		return out, errMergeNone
 	}
-	before := map[string]InboxItem{}
-	for _, it := range items {
-		before[it.ID] = *it
-		it.MergedFrom = slices.Clone(it.MergedFrom)
-		it.Chain = slices.Clone(it.Chain)
-		for _, ref := range it.MergedFrom {
-			if m := b.items[ref.ID]; m != nil {
-				before[m.ID] = *m
-			}
-		}
-	}
-	sv, took := b.merge(items, now)
-	changed := append([]*InboxItem{sv}, took...)
-	applied := map[string][]byte{}
-	for _, it := range changed {
-		applied[it.ID] = itemState(it)
-	}
-	b.forgetListed(changed)
+	sv, took, changed, before, applied, gens := b.stageMergeLocked(items, now)
 	b.mu.Unlock()
 	failed := s.saveInboxRows(ctx, changed, nil, nil, func(failed map[string]bool) {
 		if len(failed) == 0 {
 			return
 		}
-		for _, it := range changed { // all or none: a merge half written would lose rows from the list
-			if b.items[it.ID] == it && bytes.Equal(itemState(it), applied[it.ID]) {
-				*it = before[it.ID]
-			}
-		}
-		b.forgetListed(changed)
+		b.rollbackMergeLocked(changed, before, applied, gens)
 	}, before, false, nil)
 	if len(failed) > 0 {
 		return out, errMergeFailed
 	}
-	b.mu.Lock()
-	out.Item = sv.listed()
+	out.Item = b.snapshotListedOf(sv)
 	for _, m := range took {
 		out.Members = append(out.Members, m.ID)
 	}
-	b.mu.Unlock()
 	out.Undo.ID = sv.ID
 	s.titleMerged(ctx, sv.ID) // the model's title for the whole row, when it answers (inbox_merge_title.go)
 	return out, nil
@@ -489,7 +465,7 @@ func (s *Service) inboxMergeRoutes() {
 				b.mu.Lock()
 				dups := b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, q.AllSources()), q.AllSources())
 				for _, it := range b.items {
-					if it == nil || it.MergedInto != "" || dups.hidden[it.ID] ||
+					if it == nil || it.MergedInto != "" || dups.Hidden(it.ID) ||
 						!inboxVisibilityAllowedLocked(b, it, visCfg, providerAllowed) {
 						continue
 					}

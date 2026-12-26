@@ -9,11 +9,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"maps"
 	"strings"
 	"time"
 )
@@ -248,23 +250,7 @@ func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingR
 	if len(spec.Images()) > 0 {
 		p["images"] = spec.Images()
 	}
-	if ov := spec.ModelOverride(); ov != nil {
-		if ov.Launcher != "" {
-			p["launcher"] = ov.Launcher
-		}
-		if ov.Runtime != "" {
-			p["runtime"] = ov.Runtime
-		}
-		if ov.Model != "" {
-			p["model"] = ov.Model
-		}
-		if ov.Effort != "" {
-			p["effort"] = ov.Effort
-		}
-		if ov.Channel != "" {
-			p["channel"] = ov.Channel
-		}
-	}
+	maps.Copy(p, spec.ModelParams())
 	params, err := s.SendParams(ctx, SendParams{MachineID: run.MachineID, SessionID: run.SessionID, Params: p, ChannelOwner: m.Owner == nil || *m.Owner})
 	if err != nil {
 		return nil, err
@@ -390,19 +376,24 @@ func (s *Service) askInChannel(ctx context.Context, id string, ix proto.Interact
 }
 
 // channelInteractionEnded handles a card being over (answered anywhere, withdrawn, expired). What was sent as text
-// cannot be taken back: it only stops waiting, and a reply is then an ordinary message. inChat means the card was
+// cannot be taken back: it only stops waiting, and a reply just after is told so (AnswerAsk). inChat means the card was
 // taken back because the user wrote in the conversation, so their next words are no late answer to it.
 func (s *Service) channelInteractionEnded(ix proto.Interaction, inChat bool) {
 	channelpace.InteractionEnded(context.Background(), channelPorts{s}, ix, inChat)
 }
 
-// resolveInteraction answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
-// hub handed over with that message or press there (the hub refuses one without it, or one of another channel):
-// false when it is no longer pending.
-func (s *Service) resolveInteraction(ctx context.Context, ch, id string, r proto.Resolution, action string) (bool, error) {
-	receipt, err := s.resolveInteractionAt(ctx, ch, id, r, action, nil)
-	return receipt.OK, err
+// channelInteractionBack: a card that went is back as the same question: the chats that asked it take its answer again.
+func (s *Service) channelInteractionBack(ix proto.Interaction) {
+	s.chans.mu.Lock()
+	s.chans.mem.ReopenScreenEnd(ix)
+	s.chans.mu.Unlock()
+	channelpace.InteractionBack(context.Background(), channelPorts{s}, ix)
+	s.larkModule().AskBack(ix)
 }
+
+// resolveInteractionAt answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
+// hub handed over with that message or press there (the hub refuses one without it, or one of another channel): not OK
+// when it is no longer pending. expected, when set, is the asking it must still be.
 func (s *Service) resolveInteractionAt(ctx context.Context, ch, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error) {
 	var res assistantwire.InteractionResolveReceipt
 	params := map[string]any{"interaction_id": id, "resolution": r, "action": action, "channel": ch}
@@ -413,12 +404,9 @@ func (s *Service) resolveInteractionAt(ctx context.Context, ch, id string, r pro
 	return res, err
 }
 
-// clarifyInteraction sends a question through the channel's owner-action
+// clarifyInteractionAt sends a question through the channel's owner-action
 // verification without resolving the card. The explicit reply target is the
 // card's own chat/message, never the bot's currently selected conversation.
-func (s *Service) clarifyInteraction(ctx context.Context, ch, id, text, clientMsgID, action, chatID, messageID string) (bool, error) {
-	return s.clarifyInteractionAt(ctx, ch, id, text, clientMsgID, action, chatID, messageID, nil)
-}
 func (s *Service) clarifyInteractionAt(ctx context.Context, ch, id, text, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error) {
 	var res struct {
 		OK bool `json:"ok"`
@@ -558,7 +546,7 @@ func (p channelPorts) Items(ctx context.Context, machine, session string) ([]pro
 	return res.Items, nil
 }
 func (p channelPorts) WatchedMirror(ctx context.Context, items []proto.Item, machine, session string) bool {
-	return channel.WatchedMirror(ctx, busTranscript{s: p.s, machine: machine, session: session}, items, p.s.channelRuns(""), machine, session)
+	return channel.WatchedMirror(ctx, channelpace.NewTranscript(p.s.call, machine, session), items, p.s.channelRuns(""), machine, session)
 }
 func (p channelPorts) BotLang(ctx context.Context) i18n.Lang { return p.s.botLang(ctx) }
 func (p channelPorts) IxSensitive(ctx context.Context, ix proto.Interaction) bool {
@@ -642,11 +630,15 @@ func (p channelPorts) SaveStateLocked(ctx context.Context) error { return p.s.sa
 func (p channelPorts) BindingCurrent(b channelpace.Binding) bool {
 	return p.s.chans.bindingCurrent(bindingFromChannelpace(b))
 }
-func (p channelPorts) LastEnded(id string) (*channel.Ask, time.Time, bool) {
-	return p.s.chans.mem.LastEnded(id)
+func (p channelPorts) EndedAsks(id string) []*channel.Ask {
+	return p.s.chans.mem.EndedAsks(id, p.s.chans.clock())
 }
-func (p channelPorts) DeleteLastEnded(id string) { p.s.chans.mem.DeleteLastEnded(id) }
-func (p channelPorts) Now() time.Time            { return p.s.chans.clock() }
+func (p channelPorts) ForgetEnded(id string, a *channel.Ask) { p.s.chans.mem.ForgetEnded(id, a) }
+func (p channelPorts) Now() time.Time                        { return p.s.chans.clock() }
+func (p channelPorts) PutAwayIDs() (ids map[string]bool) {
+	p.s.fleet.withLock(func() { ids = screencard.PutAwayIDs(p.s.fleet.screenDetached) })
+	return ids
+}
 func (p channelPorts) PendingIDs(ctx context.Context) map[string]time.Time {
 	return p.s.pendingIDs(ctx)
 }
@@ -690,7 +682,7 @@ func (p channelPorts) MentionBlock(ctx context.Context, public bool, channelID, 
 	return p.s.tonecards().MentionBlock(ctx, public, channelID, chatKind, chatID, members)
 }
 func (p channelPorts) OwnerToneCard(ctx context.Context, machine, session string) bool {
-	_, owner, _ := p.s.toneSessionBlock(ctx, machine, session, nil, false)
+	_, owner, _, _ := p.s.toneSessionBlock(ctx, machine, session, nil, false)
 	return owner != ""
 }
 func (p channelPorts) FitImage(ctx context.Context, data []byte, max int) ([]byte, string, error) {

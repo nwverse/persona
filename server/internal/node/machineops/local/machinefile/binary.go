@@ -9,8 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/filemime"
 )
 
-// BinaryExtensionHint is a lightweight listing-time hint (exact binary refusal uses byte sniffing).
-var BinaryExtensionHint = map[string]bool{
+// binaryExtensionHint is a lightweight listing-time hint (exact binary refusal uses byte sniffing).
+var binaryExtensionHint = map[string]bool{
 	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".bmp": true, ".ico": true, ".heic": true, ".avif": true,
 	".pdf": true, ".zip": true, ".gz": true, ".tgz": true, ".tar": true, ".bz2": true, ".xz": true, ".zst": true, ".7z": true, ".rar": true,
 	".mp3": true, ".wav": true, ".flac": true, ".m4a": true, ".ogg": true, ".mp4": true, ".mov": true, ".mkv": true, ".webm": true, ".avi": true,
@@ -22,7 +22,7 @@ var BinaryExtensionHint = map[string]bool{
 
 // IsBinaryExtension reports whether name carries an extension that is usually binary at listing time.
 func IsBinaryExtension(name string) bool {
-	return BinaryExtensionHint[strings.ToLower(filepath.Ext(name))]
+	return binaryExtensionHint[strings.ToLower(filepath.Ext(name))]
 }
 
 // IsBinaryPreviewContent detects binary payloads so raw text rendering is refused.

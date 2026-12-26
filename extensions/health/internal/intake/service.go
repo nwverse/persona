@@ -128,7 +128,12 @@ func (in *Intake) FreshRunInstance() *Intake {
 		locale:       in.locale,
 		installation: in.installation,
 		defaultItems: cloneIDs(in.defaultItems),
-		wake:         make(chan struct{}, 1),
+		// The suppression gate belongs to the host process and must survive
+		// drain/resume or extension reassembly; otherwise a fresh loop instance
+		// would send while disabled, on standby or quiet.
+		sendAllowed: in.sendAllowed,
+		gatePoll:    in.gatePoll,
+		wake:        make(chan struct{}, 1),
 	}
 }
 

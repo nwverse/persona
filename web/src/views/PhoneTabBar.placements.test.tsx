@@ -130,6 +130,28 @@ describe("projectMobileTabBar", () => {
       },
     ]);
     expect(projectMobileTabBar(limit3, { hasExternal: true, legacyMessagesHome: false }).optionalTabs).toEqual([]);
+
+    // Partial bucket without phone-external-chats still preserves its released pinned default.
+    const partialMessagesOnly: PublicPlacements = {
+      layout: {
+        owner,
+        revision: uIPlacementRevision("rev-partial"),
+        baseline: [
+          {
+            scope: uIPlacementScope("web:compact"),
+            region_id: uIPlacementRegionID(MOBILE_TAB_BAR_REGION),
+            limit: 5,
+            entries: [webEntry(PHONE_MESSAGES_TAB, "pinned")],
+          },
+        ],
+        overrides: [],
+      },
+      recommendation: { digest: "digest-1", baseline: [defaultTabBarBucket] },
+    };
+    expect(projectMobileTabBar(partialMessagesOnly, { hasExternal: true, legacyMessagesHome: false }).optionalTabs).toEqual([
+      "messages",
+      "external",
+    ]);
   });
 });
 

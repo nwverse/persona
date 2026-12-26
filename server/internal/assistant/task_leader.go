@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -288,30 +289,32 @@ type leaderScope struct {
 // leaderTaskIn is a worker task as a task leader may plan it: nothing else (no todo_id, attachments, project,
 // user_requested…) is read, an unknown field is refused. Every new worker declares role "worker".
 type leaderTaskIn struct {
-	Runtime          string             `json:"runtime"`
-	Channel          string             `json:"channel"`
-	ReadScopes       json.RawMessage    `json:"read_scopes"`
-	Title            string             `json:"title"`
-	Prompt           string             `json:"prompt"`
-	AgentNotes       []string           `json:"agent_notes,omitempty"`
-	Role             string             `json:"role"`
-	Machine          string             `json:"machine"`
-	MachinePolicy    string             `json:"machine_policy"`
-	Cwd              string             `json:"cwd"`
-	Launcher         string             `json:"launcher"`
-	Host             string             `json:"host"`
-	Model            string             `json:"model"`
-	Tier             string             `json:"tier"`
-	Effort           string             `json:"effort"`
-	Speed            string             `json:"speed"`
-	Permission       string             `json:"permission"`
-	Readonly         bool               `json:"readonly"`
-	MultiIssueReport bool               `json:"multi_issue_report"`
-	DoneWhen         []string           `json:"done_when"`
-	Goal             string             `json:"goal"`
-	ExpectMinutes    int                `json:"expect_minutes"`
-	Why              string             `json:"why"`
-	DistinctFrom     []TaskDistinctFrom `json:"distinct_from"`
+	Runtime             string                     `json:"runtime"`
+	Channel             string                     `json:"channel"`
+	ReadScopes          json.RawMessage            `json:"read_scopes"`
+	Title               string                     `json:"title"`
+	Prompt              string                     `json:"prompt"`
+	AgentNotes          []string                   `json:"agent_notes,omitempty"`
+	Role                string                     `json:"role"`
+	Machine             string                     `json:"machine"`
+	MachinePolicy       string                     `json:"machine_policy"`
+	Cwd                 string                     `json:"cwd"`
+	Launcher            string                     `json:"launcher"`
+	Host                string                     `json:"host"`
+	Model               string                     `json:"model"`
+	Tier                string                     `json:"tier"`
+	Effort              string                     `json:"effort"`
+	Speed               string                     `json:"speed"`
+	Permission          string                     `json:"permission"`
+	Readonly            bool                       `json:"readonly"`
+	MultiIssueReport    bool                       `json:"multi_issue_report"`
+	DoneWhen            []string                   `json:"done_when"`
+	Goal                string                     `json:"goal"`
+	OutOfBounds         []string                   `json:"out_of_bounds,omitempty"`
+	BoundaryConstraints *proto.BoundaryConstraints `json:"boundary_constraints,omitempty"`
+	ExpectMinutes       int                        `json:"expect_minutes"`
+	Why                 string                     `json:"why"`
+	DistinctFrom        []TaskDistinctFrom         `json:"distinct_from"`
 }
 
 // workerTasks reads a leader's task_plan arguments as worker tasks beneath its task.
@@ -327,7 +330,7 @@ func (l *leaderScope) workerTasks(args json.RawMessage) ([]PlanTask, error) {
 	for _, t := range in.Tasks {
 		pt := PlanTask{Runtime: t.Runtime, Channel: t.Channel, Title: t.Title, Prompt: t.Prompt, Role: t.Role, Machine: t.Machine, MachinePolicy: t.MachinePolicy, Cwd: t.Cwd,
 			Launcher: t.Launcher, Host: strings.TrimSpace(t.Host), Model: t.Model, Tier: t.Tier, Effort: t.Effort, Speed: t.Speed, Permission: t.Permission, Readonly: t.Readonly, MultiIssueReport: t.MultiIssueReport,
-			DoneWhen: t.DoneWhen, Goal: t.Goal, ExpectMinutes: t.ExpectMinutes, Why: t.Why, Parent: l.task.ID, Project: l.task.Project,
+			DoneWhen: t.DoneWhen, Goal: t.Goal, OutOfBounds: t.OutOfBounds, BoundaryConstraints: t.BoundaryConstraints, ExpectMinutes: t.ExpectMinutes, Why: t.Why, Parent: l.task.ID, Project: l.task.Project,
 			DistinctFrom: t.DistinctFrom, AgentNotes: t.AgentNotes, readSelector: toolscope.Select(in.ReadScopes, t.ReadScopes)}
 		if strings.TrimSpace(pt.Machine) == "" {
 			pt.Machine = l.agent.MachineID
@@ -792,44 +795,45 @@ func (s *Service) leaderTaskReview(ctx context.Context, machine, session string,
 // and no other task is reachable: it is the leader's direct worker (its ledger names this leader) or nothing.
 func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.RawMessage) (string, error) {
 	var a struct {
-		TodoID           string                          `json:"todo_id"`
-		Verdict          string                          `json:"verdict"`
-		ReworkKind       string                          `json:"rework_kind"`
-		QualityDefect    bool                            `json:"quality_defect"`
-		Checks           []ReviewCheck                   `json:"checks"`
-		Note             string                          `json:"note"`
-		Reason           string                          `json:"reason"`
-		Headline         string                          `json:"headline"`
-		Options          []DecisionOption                `json:"options"`
-		Recommend        string                          `json:"recommend"`
-		Findings         *findingReview                  `json:"findings_review"`
-		AutoReviewWaiver *assistantwire.AutoReviewWaiver `json:"auto_review_waiver"`
+		TodoID           string                                 `json:"todo_id"`
+		Verdict          string                                 `json:"verdict"`
+		ReworkKind       string                                 `json:"rework_kind"`
+		QualityDefect    bool                                   `json:"quality_defect"`
+		Checks           []ReviewCheck                          `json:"checks"`
+		Note             string                                 `json:"note"`
+		Reason           string                                 `json:"reason"`
+		Headline         string                                 `json:"headline"`
+		Options          []DecisionOption                       `json:"options"`
+		Recommend        string                                 `json:"recommend"`
+		Findings         *findingReview                         `json:"findings_review"`
+		AutoReviewWaiver *assistantwire.AutoReviewWaiver        `json:"auto_review_waiver"`
+		StageResult      *assistantwire.RolePipelineStageResult `json:"stage"`
 	}
 	if err := reqbody.DecodeTaskArgsWithAlias(args, &a, "todo_id", "id", ""); err != nil {
-		return "", reqbody.FormatTaskArgsError("a task leader's task_review takes only the fields its schema lists", err, "todo_id*, verdict*, rework_kind, quality_defect, checks, note, headline, reason, recommend, options, findings_review")
+		return "", reqbody.FormatTaskArgsError("a task leader's task_review takes only the fields its schema lists", err, "todo_id*, verdict*, rework_kind, quality_defect, checks, note, headline, reason, recommend, options, findings_review, stage")
 	}
 	a.Note = strings.TrimSpace(a.Note)
 	a.ReworkKind = strings.TrimSpace(a.ReworkKind)
-	switch a.Verdict {
-	case reviewAccepted, reviewRework, reviewNeedsUser, reviewCancelled, reviewFindings:
-	default:
-		return "", errors.New("verdict must be accepted, rework, needs_user, cancelled or findings")
-	}
-	if err := taskapp.ValidateReworkClassification(a.Verdict, a.ReworkKind, a.QualityDefect); err != nil {
+	unmet := slices.ContainsFunc(a.Checks, func(c ReviewCheck) bool { return !c.Met })
+	if err := taskapp.ValidateLeaderVerdict(a.Verdict, a.ReworkKind, a.Note, a.QualityDefect, unmet); err != nil {
 		return "", err
 	}
 	if err := codereview.NormalizeAutoReviewWaiver(a.Verdict, a.AutoReviewWaiver); err != nil {
 		return "", err
 	}
-	if a.Verdict == reviewRework && a.Note == "" && !slices.ContainsFunc(a.Checks, func(c ReviewCheck) bool { return !c.Met }) {
-		return "", errors.New("rework: say what is missing (a check that is not met, or note)")
-	}
 	t, ok := s.todoNow(strings.TrimSpace(a.TodoID))
 	if !ok {
 		return "", fmt.Errorf("no task %q", a.TodoID)
 	}
-	if cur, supervised, reachable := s.leaderSupervisor(t); !supervised || !reachable || cur.MachineID != lead.MachineID || cur.SessionID != lead.SessionID {
+	leads := func(cur Todo) bool {
+		supervisor, supervised, reachable := s.leaderSupervisor(cur)
+		return supervised && reachable && supervisor.MachineID == lead.MachineID && supervisor.SessionID == lead.SessionID
+	}
+	if !leads(t) {
 		return "", fmt.Errorf("task %s is not one of your workers: you review the workers you handed out with task_plan, nothing else", t.ID)
+	}
+	if a.Verdict == taskapp.ReviewStageResult {
+		return rolepipeline.SupervisorResult(ctx, s.rolePipelineManagerHost(), t.ID, lead.SessionID, a.StageResult, func() bool { cur, ok := s.todoNow(t.ID); return ok && leads(cur) }, time.Now())
 	}
 	if len(a.Options) > 0 {
 		if a.Verdict != reviewNeedsUser {
@@ -841,18 +845,13 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			}
 		}
 	}
-	for i := range a.Checks {
-		artifacts, err := cleanCriterionArtifacts(t, lead.MachineID, a.Checks[i].Artifacts)
-		if err != nil {
-			return "", fmt.Errorf("checks[%d].%w", i+1, err)
-		}
-		a.Checks[i].Artifacts = artifacts
+	if err := taskapp.CleanCheckArtifacts(a.Checks, func(in []assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error) {
+		return cleanCriterionArtifacts(t, lead.MachineID, in)
+	}); err != nil {
+		return "", err
 	}
 	if a.Verdict == reviewFindings {
-		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, lead.SessionID, func(cur Todo) bool {
-			supervisor, supervised, reachable := s.leaderSupervisor(cur)
-			return supervised && reachable && supervisor.MachineID == lead.MachineID && supervisor.SessionID == lead.SessionID
-		})
+		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, lead.SessionID, leads)
 	}
 	if a.Findings != nil {
 		return "", errors.New("record findings_review with verdict findings before changing task state")
@@ -880,19 +879,16 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			}
 		}
 		if t.DoneAt == nil {
-			var doneWhen []string
-			if t.Supervision != nil {
-				doneWhen = t.Supervision.DoneWhen
-			}
 			var gapErr error
-			if acceptedGaps, gapErr = s.acceptedGapError(ctx, t, a.Checks, a.Note, a.Reason, s.acceptanceGapDisposition(doneWhen, "", "")); gapErr != nil {
+			if acceptedGaps, gapErr = s.acceptedGapError(ctx, t, a.Checks, a.Note, a.Reason, s.acceptanceGapDisposition(doneWhenOf(t), "", "")); gapErr != nil {
 				return "", gapErr
 			}
 		}
 		var staleErr error
-		stillStopped, staleErr = checkStaleAccept(ctx, s, &t, a.Verdict, true)
-		if staleErr != nil {
+		if stillStopped, staleErr = checkStaleAccept(ctx, s, &t, a.Verdict, true); staleErr != nil {
 			return "", staleErr
+		} else if err := acceptedGaps.UnreadError(t.ID); err != nil { // after the stopped workers' own refusals
+			return "", err
 		}
 		if err := deliveryHoldAcceptError(t, "", false, false, true, a.Note, a.Reason); err != nil {
 			return "", err
@@ -925,10 +921,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	var criteriaErr, findingErr, autoReviewErr, resumedErr error
 	var autoDisposition *assistantwire.AutoReviewDisposition
 	var delivery *reviewDelivery
-	var readonly bool
 	if verdict == reviewAccepted {
 		var err error
-		if readonly, err = s.readonlyStage(ctx, t.ID); err != nil {
+		if _, err = s.readonlyReportStage(ctx, t.ID); err != nil {
 			return "", err
 		}
 		if delivery, err = s.qualifyDelivery(ctx, t); err != nil {
@@ -958,7 +953,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	if verdict == reviewAccepted || verdict == reviewCancelled {
 		guard = func(cur Todo) bool {
 			if curOpen = cur.DoneAt == nil; curOpen && verdict == reviewAccepted {
-				if findingErr = cur.requireMatterReport(readonly); findingErr == nil {
+				if findingErr = s.requireMatterReport(ctx, cur); findingErr == nil {
 					findingErr = deliveryHoldAcceptError(cur, "", false, false, true, note, a.Reason)
 				}
 				if findingErr == nil {
@@ -1017,7 +1012,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 				verdict, over, overSafetyCap, overCount = reviewNeedsUser, true, safetyCap, count
 			}
 		}
-		r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, Reason: a.Reason, VerifiedDelivery: delivery, DeliveryVerification: reviewEvidence, AutoReviewDisposition: autoDisposition}
+		r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, Reason: a.Reason, VerifiedDelivery: delivery, DeliveryVerification: reviewEvidence, AutoReviewDisposition: autoDisposition, EvidenceDetail: strings.TrimSpace(acceptedGaps.SkippedNote())}
 		if verdict == reviewAccepted && t.DoneAt == nil {
 			r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)
 		}
@@ -1033,9 +1028,6 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			v.ResumedAt = nil
 		}
 		v.Reviews = append(v.Reviews, r)
-		if len(v.Reviews) > 20 {
-			v.Reviews = v.Reviews[len(v.Reviews)-20:]
-		}
 		return true
 	}, closing)
 	if err != nil {
@@ -1100,7 +1092,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 				"and the user has been inactive for 10 minutes, then it is stopped and archived (its terminal stays).", t.ID), nil
 		}
 		return fmt.Sprintf("Worker task %s is accepted and closed; its agent is stopped once it stays still (its terminal stays).", t.ID) +
-			deliveryverify.UncheckedNotice(s.lang(ctx), reviewEvidence), nil
+			deliveryverify.UncheckedNotice(s.lang(ctx), reviewEvidence) + acceptedGaps.SkippedNote(), nil
 	case reviewNeedsUser:
 		why := cmp.Or(clip(oneLine(a.Headline), 200), clip(oneLine(a.Reason), 200), clip(oneLine(note), 200))
 		if len(a.Options) > 0 {

@@ -7,7 +7,7 @@ import { conversationPinsOrthogonal, isConversationPinned } from "../lib/assista
 import { groupOf } from "../lib/conversation-group-actions";
 import { groupHoldText } from "../lib/conversation-group-hold";
 import { groupWriteCurrent } from "../lib/conversation-groups-scope";
-import type { GroupEditorSource, RowGroups } from "./use-sidebar-groups";
+import type { GroupEditorSource, GroupMenuState, RowGroups } from "./use-sidebar-groups";
 import { useCanDeleteConversation } from "../lib/conversation-delete";
 import { canFileSessionToDirection, useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree } from "../lib/direction-tree";
@@ -173,6 +173,7 @@ export interface ConversationRowMenuProps {
   groupSource?: RowGroups & {
     onChoose?: () => void;
     edit: (source: GroupEditorSource) => void;
+    read?: () => GroupMenuState;
   };
   onGroup?: (action: { kind: "new" } | { kind: "move"; tag: string }) => void;
   onNavigate?: () => void;
@@ -859,16 +860,35 @@ export function conversationGroupMenuItems(source: NonNullable<ConversationRowMe
 }
 
 function sidebarGroupMenu(source: NonNullable<ConversationRowMenuProps["groupSource"]>, anchor: HTMLElement): ConversationRowMenuBodyProps["groupMenu"] {
-  const { chat, onChoose, edit } = source;
-  if (!source.action) return { groups: source.groups, group: groupOf(chat.tags, source.groups), blocked: groupHoldText(source.hold), choose: () => {} };
+  const { chat, onChoose, edit, read } = source;
+  if (!source.action) {
+    // The structural role decides group membership independently of the hold text shown above: a pinned or scheduled
+    // task row has no group, so Remove from group stays hidden even when a loading/changed hold is displayed.
+    const structural = source.structuralHold === "pinned" || source.structuralHold === "task"
+      || source.hold === "pinned" || source.hold === "task";
+    const group = structural ? "" : groupOf(chat.tags, source.groups);
+    return { groups: source.groups, group, blocked: groupHoldText(source.hold), choose: () => {} };
+  }
   const { action } = source;
   return {
     groups: action.expected,
     group: groupOf(chat.tags, action.expected),
     choose: choice => {
       onChoose?.();
-      if (choice.kind === "new") edit({ action, anchor, chat });
-      else void import("../lib/conversation-groups-save").then(m => m.moveToGroup(action, chat, choice.tag));
+      if (choice.kind === "new") {
+        if (!read || groupWriteCurrent(action)) {
+          edit({ action, anchor, chat });
+          return;
+        }
+        void import("../lib/conversation-groups-save").then(m => {
+          if (!anchor.isConnected) return;
+          const resolved = m.resolveMenuGroupAction(action, chat, read);
+          if ("hold" in resolved) m.sayGroupHold(resolved.hold);
+          else edit({ action: resolved.context, anchor, chat: resolved.chat });
+        });
+      } else {
+        void import("../lib/conversation-groups-save").then(m => m.moveChatFromMenu(action, chat, choice.tag, read));
+      }
     },
   };
 }

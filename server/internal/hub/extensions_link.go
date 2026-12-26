@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -240,7 +241,7 @@ func desktopEqual(a, b *proto.Desktop) bool {
 // features are the hub's features with those of the extensions serving part of the API.
 func (h *Hub) features() []string {
 	out := append(slices.Clone(proto.Features), proto.FeatureSnapshotPages, featureSessionsList, featureSessionsLookup, featureSessionsPaneSource, featureSessionsManager, featureSessionsPageCounts,
-		featureSessionsSearch, featureAgentsPageCounts, featureAgentsProviderOR, featureSessionsHierarchy, featureSessionsCrossMachineHierarchy, featureSessionsCatalog, featureSessionsTodo, featureSessionsQuickFilters, featureSessionsJustFinished, featureSessionsAgentIntroduced, featureSessionsBackgroundUnread, featureSessionsAgentsOnly, featureMachineRename, featureMachineRemove, featureDesktopUnregister, nodeproto.MCPWait, "starred_messages", extwire.FeatureExtTerminal)
+		featureSessionsSearch, featureAgentsPageCounts, featureAgentsProviderOR, featureSessionsHierarchy, featureSessionsCrossMachineHierarchy, featureSessionsCatalog, featureSessionsTodo, featureSessionsQuickFilters, featureSessionsJustFinished, featureSessionsAgentIntroduced, featureSessionsBackgroundUnread, featureSessionsAgentsOnly, featureMachineRename, featureMachineRemove, featureDesktopUnregister, nodeproto.MCPWait, "starred_messages", "message_reactions", extwire.FeatureExtTerminal)
 	out = append(out, "hub_changelog")
 	if terminalLocalOutputEnabled() {
 		out = append(out, devicewire.CapabilityTerminalOutput, featureTerminalReplay)
@@ -270,43 +271,19 @@ func (h *Hub) features() []string {
 		out = append(out, assistantwire.UIPlacementCapabilities(capabilities)...)
 	}
 	out = h.appendDefaultManagerFeatures(out)
-	if h.defaultManagerNames(assistantwire.CapabilityHealthTell) {
-		out = append(out, assistantwire.CapabilityHealthTell)
-	}
-	if h.defaultManagerNames(assistantwire.CapabilityHealthStrength) {
-		out = append(out, assistantwire.CapabilityHealthStrength)
-	}
-	if h.defaultManagerNames(assistantwire.CapabilityHealthItems) {
-		out = append(out, assistantwire.CapabilityHealthItems)
-	}
 	if h.defaultManagerNames(assistantwire.CapabilityHealthIntake) {
 		out = append(out, assistantwire.CapabilityHealthIntake)
 	}
-	for _, capability := range []string{assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityExecutionPools, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityQuickActions} {
+	for _, capability := range []string{
+		assistantwire.CapabilityHealthTell, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthItems,
+		assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, assistantwire.CapabilityAssistantTimelineV1,
+		assistantwire.CapabilityExecutionPools, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityQuickActions,
+		assistantwire.CapabilityEntityLinks, assistantwire.CapabilityConversationOrganize, assistantwire.CapabilityDirectionSessions,
+		assistantwire.CapabilityExternalQuietMessages, assistantwire.CapabilityTaskInput, assistantwire.CapabilityModelRoles, assistantwire.CapabilityRemoteImages,
+	} {
 		if h.defaultManagerNames(capability) {
 			out = append(out, capability)
 		}
-	}
-	if h.defaultManagerNames(assistantwire.CapabilityEntityLinks) {
-		out = append(out, assistantwire.CapabilityEntityLinks)
-	}
-	if h.defaultManagerNames(assistantwire.CapabilityConversationOrganize) {
-		out = append(out, assistantwire.CapabilityConversationOrganize)
-	}
-	if h.defaultManagerNames(assistantwire.CapabilityDirectionSessions) {
-		out = append(out, assistantwire.CapabilityDirectionSessions)
-	}
-	if h.defaultManagerNames(assistantwire.CapabilityExternalQuietMessages) {
-		out = append(out, assistantwire.CapabilityExternalQuietMessages)
-	}
-	if h.defaultManagerNames(assistantwire.CapabilityTaskInput) {
-		out = append(out, assistantwire.CapabilityTaskInput)
-	}
-	if h.defaultManagerNames(assistantwire.CapabilityModelRoles) {
-		out = append(out, assistantwire.CapabilityModelRoles)
-	}
-	if h.defaultManagerNames(assistantwire.CapabilityRemoteImages) {
-		out = append(out, assistantwire.CapabilityRemoteImages)
 	}
 	out = append(out, h.assistantStartServiceTierFeatures()...)
 	out = append(out, h.todoViewFeatures()...)
@@ -319,6 +296,7 @@ func (h *Hub) features() []string {
 	out = append(out, h.todoTimelineFeatures()...)
 	out = append(out, h.todoImageFeatures()...)
 	out = append(out, h.allManagersFeature(assistantwire.CapabilityHandoffImages)...)
+	out = append(out, h.allManagersFeature(assistantwire.CapabilityAssistantAsideImages)...)
 	out = append(out, h.previewOriginFeatures()...)
 	out = append(out, h.sandboxOriginFeatures()...)
 	// The assistant's card interfaces, always on (docs/assistant/assistant-views.md, #5509): assistant_views is declarative
@@ -337,7 +315,7 @@ func (h *Hub) features() []string {
 			assistantwire.CapabilityUIPlacementsTimelineV1,
 			assistantwire.CapabilityUIPlacementsComposerSlotsV1, assistantwire.CapabilityUIPlacementsUsageV1:
 			continue // only the public owner's current Manager capability enables the Hub contract
-		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityQuickActions:
+		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityFeatureChannels, assistantwire.CapabilityAssistantTimelineV1, assistantwire.CapabilityQuickActions:
 			continue // reserved for negotiation with the live managers
 		case assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks,
 			assistantwire.CapabilityHealthTell, assistantwire.CapabilityHealthItems, assistantwire.CapabilityHealthStrength, assistantwire.CapabilityHealthIntake, assistantwire.CapabilityAssistantSegments, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityAssistantDirectionClear, featureAgentSessionArchives, featureAgentSessionArchiveClose, featureAgentSessionIdleArchive, featureAgentAutoname, featureMeetingAttendance, featureMeetingConversation,
@@ -345,75 +323,60 @@ func (h *Hub) features() []string {
 			assistantwire.CapabilityTaskInput, featureAssistantSearch, featureConversationTopics, featureAssistantPages, featureDirectionSessions, featureQuietExternalMessages, featureAssistantStartServiceTier, featureSessionsSideFold, featureSessionsSpaceOrder, featureRemoteImages, featureTodoView, featureTodoRevision, featureTodoPlaces, featureTodoAsks, featureTodoTimeline, featurePreviewOrigin, featureSandboxOrigin:
 			continue // only manager hello can promise fleet archives, requested names, meetings, all-day recordings, chat search, dashboards, direction sessions, start speed, the side-session fold, the space order, remote images, the To-dos view, its answers and its history
 		}
-		if !slices.Contains(out, f) {
-			out = append(out, f)
-		}
+		out = taskcaps.AppendIfMissing(out, f)
 	}
 	return out
 }
 
-const managerModulesMarker = "modules" // moduleswitch.Marker, without linking moduleswitch into the hub
-func isModuleFeature(f string) bool {
-	return f == managerModulesMarker || strings.HasPrefix(f, "module.")
-}
+const managerModulesMarker = taskcaps.ModulesMarker // moduleswitch.Marker, without linking moduleswitch into the hub
+func isModuleFeature(f string) bool                 { return taskcaps.IsModuleFeature(f) }
 
 // replaceModuleFeatures keeps the other hello flags and returns a fresh slice for the live roster.
 func replaceModuleFeatures(current, modules []string) []string {
-	out := slices.DeleteFunc(slices.Clone(current), isModuleFeature)
-	for _, flag := range modules {
-		if isModuleFeature(flag) {
-			out = append(out, flag)
-		}
-	}
-	return out
+	return taskcaps.ReplaceModuleFeatures(current, modules)
 }
 
 // appendDefaultManagerFeatures keeps forwarding the live default manager's hello features to older clients.
 func (h *Hub) appendDefaultManagerFeatures(out []string) []string {
-	id := h.defaultOwner(context.Background())
-	for _, manager := range h.busRoster() {
-		if manager.ID != id {
-			continue
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	id := h.defaultOwner(ctx)
+	manager, online, held := h.defaultManagerFeaturesState(id)
+	if !online {
+		if len(held) == 0 {
+			return out
 		}
-		if slices.Contains(manager.Capabilities, assistantwire.CapabilityNavigationSidebarVisibilityV1) {
-			out = append(out, assistantwire.CapabilityNavigationSidebarVisibilityV1)
+		return h.reportedModules(id, taskcaps.AppendUnique(out, held))
+	}
+	if slices.Contains(manager.Capabilities, assistantwire.CapabilityNavigationSidebarVisibilityV1) {
+		out = append(out, assistantwire.CapabilityNavigationSidebarVisibilityV1)
+	}
+	for _, f := range manager.Features {
+		switch f {
+		case devicewire.CapabilityTerminalOutput, featureTerminalReplay:
+			continue // keep the Hub's opt-in authoritative
+		case assistantwire.CapabilityUIPlacementsV1,
+			assistantwire.CapabilityUIPlacementsEntryPresentationV1,
+			assistantwire.CapabilityUIPlacementsTimelineV1,
+			assistantwire.CapabilityUIPlacementsComposerSlotsV1, assistantwire.CapabilityUIPlacementsUsageV1:
+			continue // the default Manager does not determine the public layout capability
+		case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityAssistantAsideImages, assistantwire.CapabilityFeatureChannels:
+			continue // publish these from negotiated manager capabilities
 		}
-		for _, f := range manager.Features {
-			switch f {
-			case devicewire.CapabilityTerminalOutput, featureTerminalReplay:
-				continue // keep the Hub's opt-in authoritative
-			case assistantwire.CapabilityUIPlacementsV1,
-				assistantwire.CapabilityUIPlacementsEntryPresentationV1,
-				assistantwire.CapabilityUIPlacementsTimelineV1,
-				assistantwire.CapabilityUIPlacementsComposerSlotsV1, assistantwire.CapabilityUIPlacementsUsageV1:
-				continue // the default Manager does not determine the public layout capability
-			case assistantwire.CapabilityNavigationSidebarVisibilityV1, assistantwire.CapabilityAssistantNewSegment, assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityTaskContracts, assistantwire.CapabilityTaskWriteRoutes, assistantwire.CapabilityTaskSearch, assistantwire.CapabilityTaskSummaryV2, assistantwire.CapabilityTaskConversationFilter, assistantwire.CapabilityTaskRounds, assistantwire.CapabilityTaskWriteAckV2, assistantwire.CapabilityTodoListNotes, assistantwire.CapabilityTodoRelatedConversation, assistantwire.CapabilityModelRoles, assistantwire.CapabilityHandoffImages, assistantwire.CapabilityFeatureChannels:
-				continue // publish these from negotiated manager capabilities
-			}
-			if !slices.Contains(out, f) {
-				out = append(out, f)
-			}
-		}
-		if slices.Contains(manager.Features, managerModulesMarker) {
-			return h.reportedModules(manager.ID, out)
-		}
-		break
+		out = taskcaps.AppendIfMissing(out, f)
+	}
+	if slices.Contains(manager.Features, managerModulesMarker) {
+		return h.reportedModules(id, out)
 	}
 	return out
 }
 
 // managerModuleFeatures is the module list of one manager from the live bus roster.
 func (h *Hub) managerModuleFeatures(manager busPresence) []string {
-	if !slices.Contains(manager.Features, managerModulesMarker) {
-		return nil
+	if mods := taskcaps.ModuleFeatures(manager.Features); len(mods) > 0 {
+		return h.reportedModules(manager.ID, mods)
 	}
-	var out []string
-	for _, f := range manager.Features {
-		if isModuleFeature(f) {
-			out = append(out, f)
-		}
-	}
-	return h.reportedModules(manager.ID, out)
+	return nil
 }
 
 // reportedModules applies approved installed providers from a live manager that announced the modules marker
@@ -423,19 +386,11 @@ func (h *Hub) reportedModules(id string, out []string) []string {
 	if r == nil {
 		return out
 	}
-	for _, m := range r.Modules {
-		if !slices.ContainsFunc(modapi.ExtensionModules(), func(x modapi.ExtensionModule) bool { return string(x.ID) == string(m.ID) }) {
-			continue
-		}
-		f := "module." + string(m.ID)
-		switch {
-		case m.On && !slices.Contains(out, f):
-			out = append(out, f)
-		case !m.On:
-			out = slices.DeleteFunc(out, func(g string) bool { return g == f })
-		}
-	}
-	return out
+	return taskcaps.ApplyModuleProviders(out, len(r.Modules),
+		func(i int) (string, bool) { return string(r.Modules[i].ID), r.Modules[i].On },
+		func(mid string) bool {
+			return slices.ContainsFunc(modapi.ExtensionModules(), func(x modapi.ExtensionModule) bool { return string(x.ID) == mid })
+		})
 }
 
 // extrasOf is machine m's Cua, ego and iPhone state as the manager reports it (each nil when not on), read from one

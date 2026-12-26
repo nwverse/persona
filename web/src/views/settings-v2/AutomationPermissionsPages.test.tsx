@@ -134,6 +134,7 @@ const fullAssistantProfile = {
   start_requested_tasks: true,
   workspace_naming_version: "workspace-naming/v1",
   task_workspace_preference: "prefer-existing",
+  agent_reply_wake_default: "immediate",
   workspace_cleanup_retention: "24h",
   tasks_kernel: true,
   agent_auto_naming: true,
@@ -748,6 +749,64 @@ describe("Settings v2 AutomationPage", () => {
     expect(namingGroup?.querySelector(".workspace-naming-field input")?.closest("[inert]")).toBeNull();
     expect(namingGroup?.querySelector("[data-group-title]")?.textContent?.trim()).toBe(t("workspace-naming.title"));
     expect(Boolean(host.querySelector('[data-settings-row="task-workspace-moved"]'))).toBe(moduleActive);
+  });
+
+  it("renders and saves the default Agent reply wake in Settings v2", async () => {
+    const puts: Record<string, unknown>[] = [];
+    installApiMock((_url, body) => {
+      puts.push(body);
+      return { ...fullAssistantProfile, ...body, agent_reply_wake_default: body.agent_reply_wake_default };
+    });
+    Object.assign(getState(), {
+      loaded: true,
+      features: [MODULES_FEATURE],
+      assistant: { manager: "assistant", tasks_kernel: true },
+    });
+
+    history.replaceState(null, "", "/settings?tab=automation#reply-wake-default");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    const select = host.querySelector<HTMLSelectElement>('[data-settings-row="reply-wake-default"] select');
+    expect(select).not.toBeNull();
+    expect(select?.value).toBe("immediate");
+    await act(async () => {
+      select!.value = "none";
+      select!.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    expect(puts).toContainEqual({ agent_reply_wake_default: "none" });
+  });
+
+  it("hides the default Agent reply wake row when the hub omits the field", async () => {
+    installApiMock(undefined, {
+      profile: { ...fullAssistantProfile, agent_reply_wake_default: undefined },
+    });
+    Object.assign(getState(), {
+      loaded: true,
+      features: [MODULES_FEATURE],
+      assistant: { manager: "assistant", tasks_kernel: true },
+    });
+
+    history.replaceState(null, "", "/settings?tab=automation#reply-wake-default");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+
+    expect(host.querySelector('[data-settings-row="reply-wake-default"]')).toBeNull();
   });
 
   it("updates workspace_cleanup_retention presets, preserves legacy custom hours, and rolls back on failure in Settings v2", async () => {

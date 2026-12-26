@@ -60,6 +60,8 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	}
 
 	add(followAccount, basic, low, "choice:default", settings.UIPlacementsKey, "web.fonts.sans", "web.fonts.mono")
+	add(account, advanced, medium, on, settings.EmptyTurnNudgeKey)
+	add(account, advanced, medium, "int:2", settings.EmptyTurnNudgeMaxAttemptsKey)
 	add(followAccount, advanced, medium, "empty:list", settings.UIPlacementsUsageKey)
 	assistant(experimental, medium, off,
 		"wait_until", "conversation_topics_context", "conversation_topics_auto",
@@ -123,7 +125,6 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	add(account, experimental, medium, "choice:inline", settings.ExtensionInstructionsModeKey)
 	add(account, advanced, medium, "choice:default", settings.CompactInstructionsModeKey)
 	add(account, advanced, medium, "empty:text", settings.CompactInstructionsCustomKey)
-	assistant(advanced, medium, "int:4096", "compact_summary_max_bytes")
 	assistant(basic, medium, on, "main_tasks_quiet", "approval_mirror_main")
 	assistant(advanced, medium, on,
 		"promise_check", "idle_auto_compact", "agy_idle_auto_compact", "kb_topics", "tool_folding",
@@ -148,11 +149,13 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	add(account, advanced, low, "none", settings.CapabilityUsageKey)
 	add(account, experimental, medium, "choice:legacy", settings.ToolSurfaceKey)
 	assistant(advanced, medium, "int:2", "max_rework_rounds")
+	add(account, advanced, high, "int:3", settings.RelayMaxHopsKey)
 	add(account, experimental, medium, "empty:object", settings.ReworkEscalationKey)
 	add(account, advanced, medium, "empty:object", settings.TerminalCooldownKey, settings.KBRewritePacingKey)
 	add(account, advanced, medium, "empty:object", settings.ReportLinesKey)
 	add(account, advanced, medium, "empty:object", settings.QuotaRoutingKey)
 	assistant(advanced, medium, "choice:prefer-existing", "task_workspace_preference")
+	assistant(advanced, medium, "choice:immediate", "agent_reply_wake_default")
 	assistant(basic, high, "int:14", "recording_audio_days")
 	add(account, basic, high, off, settings.RecordingDayAudioUploadKey)
 	assistant(basic, high, "int:0", "recording_text_days", "minutes_days")

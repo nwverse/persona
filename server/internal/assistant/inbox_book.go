@@ -1,13 +1,16 @@
 package assistant
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
@@ -38,6 +41,7 @@ type inboxBook struct {
 	scopes                inboxScopeCache         // the extensions' scopes and what each covers, as last read (inbox_scope.go)
 	mark                  map[string]uint64       // bumped on each user parent/done mutation of an id, under mu: a rollback's identity check
 	filing                map[string]*inboxFiling // pending filing ownership, independent of an unrelated parent change
+	cardFiling            feed.FilingTracker      // last committed effective filing time per item, under mu
 	epoch                 string                  // the hub's run and its last round applied (InboxRound.Epoch, Seq), under running
 	seq                   uint64
 	triaging              sync.Mutex          // one triage pass at a time (inbox_triage.go)
@@ -224,12 +228,27 @@ func (b *inboxBook) sourceName(source string) string {
 	return inboxcontext.CleanSourceName(b.userLang(), source, name)
 }
 
+// publishItem is the sole entry that installs or replaces an item in b.items under b.mu.
+// Mutations invalidate both the row bytes and the ordered list memo.
+func (b *inboxBook) publishItem(id string, it *InboxItem) {
+	if prev := b.items[id]; prev != nil && prev != it {
+		b.closing.Finish(prev, false, nil)
+	}
+	b.items[id] = it
+	b.listMemo.forget(id)
+}
+
+// unpublishItem removes a newly staged item whose initial persistence failed, under b.mu.
+func (b *inboxBook) unpublishItem(id string) {
+	delete(b.items, id)
+	b.listMemo.forget(id)
+}
+
 // drop forgets an item, under b.mu, with its reply and delivery locks: they would otherwise stay for the life of the
 // hub. A delivery holding or waiting for the lock finds the item gone and stops (deliverNotes).
 func (b *inboxBook) drop(id string) {
 	b.closing.Finish(b.items[id], false, nil)
-	delete(b.items, id)
-	b.listMemo.forget(id)
+	b.unpublishItem(id)
 	delete(b.filing, id)
 	delete(b.autoStarting, id)
 	b.draftAgentStarting.Drop(id)
@@ -237,11 +256,49 @@ func (b *inboxBook) drop(id string) {
 	b.telling.Delete(id)
 	b.handingOff.Delete(id)
 	b.pace.Forget(id)
+	b.cardFiling.Forget(id)
 }
 
-// touched stamps a new per-id parent/done mutation generation under b.mu: a rollback checks its stamp to tell its
-// own write apart from a concurrent same-valued one (two reopens, two unlinks), which value equality cannot. The item
-// changed, so GET /api/v1/inbox encodes it again (inbox_list_memo.go).
+func (b *inboxBook) cardFilingInfoLocked(saved map[string]*InboxItem) func(string) (*time.Time, string, bool, []string, bool) {
+	return func(id string) (*time.Time, string, bool, []string, bool) {
+		it := saved[id]
+		if it == nil {
+			it = b.items[id]
+		}
+		if it == nil {
+			return nil, "", false, nil, false
+		}
+		sent := it.DoneAt != nil && it.DoneBy == "replied" && it.hasChainEventAt(ChainSent, *it.DoneAt)
+		var members []string
+		for _, ref := range it.MergedFrom {
+			members = append(members, ref.ID)
+		}
+		return it.DoneAt, it.MergedInto, sent, members, true
+	}
+}
+
+func (b *inboxBook) observeCardFiling(it *InboxItem) {
+	b.cardFiling.Observe(it.ID, feed.EffectiveFiledAt(it.ID, b.cardLookupLocked))
+}
+
+func (b *inboxBook) seedCardFiling(it *InboxItem) {
+	b.cardFiling.Seed(it.ID, feed.EffectiveFiledAt(it.ID, b.cardLookupLocked))
+}
+
+func (b *inboxBook) cardLookupLocked(id string) (*time.Time, string, bool) {
+	if cur := b.items[id]; cur != nil {
+		return cur.DoneAt, cur.MergedInto, true
+	}
+	return nil, "", false
+}
+
+func (b *inboxBook) commitCardFilingLocked(ids []string, saved map[string]*InboxItem, failed map[string]bool) map[string]*time.Time {
+	return b.cardFiling.CommitBatch(ids, failed, b.cardFilingInfoLocked(saved))
+}
+
+// touched stamps a new per-id mutation generation under b.mu: a rollback checks its stamp to tell its own write
+// apart from a concurrent same-valued one (two reopens, two unlinks), which value equality cannot. The item changed,
+// so GET /api/v1/inbox encodes it again (inbox_list_memo.go).
 func (b *inboxBook) touched(id string) uint64 {
 	b.listMemo.forget(id)
 	if b.mark == nil {
@@ -249,6 +306,150 @@ func (b *inboxBook) touched(id string) uint64 {
 	}
 	b.mark[id]++
 	return b.mark[id]
+}
+
+// isCurrent reports whether it is still the live item pointer stored under its id, under b.mu.
+func (b *inboxBook) isCurrent(it *InboxItem) bool { return it != nil && b.items[it.ID] == it }
+
+// markOf returns the current mutation generation of id, under b.mu.
+func (b *inboxBook) markOf(id string) uint64 { return b.mark[id] }
+
+// sameMark reports whether it is still live and no mutation generation superseded gen, under b.mu.
+func (b *inboxBook) sameMark(it *InboxItem, gen uint64) bool {
+	return b.isCurrent(it) && b.mark[it.ID] == gen
+}
+
+// touchIfCurrent stamps a new generation when it is still live, under b.mu.
+func (b *inboxBook) touchIfCurrent(it *InboxItem) (uint64, bool) {
+	if !b.isCurrent(it) {
+		return 0, false
+	}
+	return b.touched(it.ID), true
+}
+
+// holdsState reports whether it still matches the exact pointer, generation and serialized state left by a write.
+func (b *inboxBook) holdsState(it *InboxItem, gen uint64, applied []byte) bool {
+	return b.sameMark(it, gen) && bytes.Equal(itemState(it), applied)
+}
+
+// mutateItem applies mutate to item id under b.mu and settles an inboxWrite for conditional rollback on store failure.
+func (b *inboxBook) mutateItem(id string, mutate func(*InboxItem) error) (*inboxWrite, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	it, ok := b.items[id]
+	if !ok {
+		return nil, errNoInboxItem
+	}
+	w := beginWrite(it)
+	if err := mutate(it); err != nil {
+		b.restore(w)
+		return nil, err
+	}
+	b.settle(w)
+	return w, nil
+}
+
+// inboxParentWrite tracks one optimistic parent update for generation-guarded rollback on persistence failure.
+type inboxParentWrite struct {
+	it         *InboxItem
+	prev, next *InboxParent
+	gen        uint64
+}
+
+// stageParent validates and applies a user parent update under b.mu, returning a rollback handle and cloned snapshot.
+func (b *inboxBook) stageParent(id string, p *InboxParent) (*inboxParentWrite, InboxItem, int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	it, ok := b.items[id]
+	if !ok {
+		return nil, InboxItem{}, http.StatusNotFound, errNoInboxItem
+	}
+	if p != nil {
+		if err := checkParentRef(p.Kind, p.ID); err != nil {
+			return nil, InboxItem{}, http.StatusBadRequest, err
+		}
+		if p.Kind == ParentInbox {
+			if _, ok := b.items[p.ID]; !ok {
+				return nil, InboxItem{}, http.StatusNotFound, errNoInboxItem
+			}
+			if err := b.parentFits(id, p.ID); err != nil {
+				return nil, InboxItem{}, http.StatusConflict, err
+			}
+		}
+		p = &InboxParent{Kind: p.Kind, ID: p.ID, By: ParentByUser}
+	}
+	prev := it.Parent
+	it.Parent = p
+	gen := b.touched(id)
+	return &inboxParentWrite{it: it, prev: prev, next: p, gen: gen}, it.listed(), http.StatusOK, nil
+}
+
+// rollbackParentLocked restores the previous parent on write failure only if no concurrent move landed, under b.mu.
+func (b *inboxBook) rollbackParentLocked(w *inboxParentWrite) {
+	if b.sameMark(w.it, w.gen) && w.it.Parent == w.next {
+		w.it.Parent = w.prev
+	}
+}
+
+// stageDone applies a single-item done/dismiss/reopen filing transition under b.mu.
+func (b *inboxBook) stageDone(id string, done, dismiss bool, now time.Time) (*inboxFiling, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	it, ok := b.items[id]
+	if !ok {
+		return nil, errNoInboxItem
+	}
+	w := b.beginFiling(it, now, doneByOf(dismiss))
+	if done {
+		if it.open() {
+			b.file(it, w.now, w.why)
+			w.close = true
+		} else if w.previousWrite != nil && w.previousWrite.close {
+			// Another filing is uncommitted: take over its closure with our own chain entry.
+			b.file(it, w.now, w.why)
+			w.close = true
+		} else {
+			it.done(w.now, w.why)
+		}
+	} else {
+		it.DoneAt, it.DoneBy = nil, ""
+	}
+	b.settleFiling(w)
+	return w, nil
+}
+
+// stageMergeLocked snapshots, merges and stamps all items participating in a merge under b.mu.
+func (b *inboxBook) stageMergeLocked(items []*InboxItem, now time.Time) (sv *InboxItem, took, changed []*InboxItem, before map[string]InboxItem, applied map[string][]byte, gens map[string]uint64) {
+	before = map[string]InboxItem{}
+	for _, it := range items {
+		before[it.ID] = *it
+		it.MergedFrom = slices.Clone(it.MergedFrom)
+		it.Chain = slices.Clone(it.Chain)
+		for _, ref := range it.MergedFrom {
+			if m := b.items[ref.ID]; m != nil {
+				before[m.ID] = *m
+			}
+		}
+	}
+	sv, took = b.merge(items, now)
+	changed = append([]*InboxItem{sv}, took...)
+	applied, gens = make(map[string][]byte, len(changed)), make(map[string]uint64, len(changed))
+	for _, it := range changed {
+		applied[it.ID] = itemState(it)
+		gens[it.ID] = b.touched(it.ID)
+	}
+	return sv, took, changed, before, applied, gens
+}
+
+// rollbackMergeLocked conditionally restores each merged item whose state and generation still match the failed merge.
+func (b *inboxBook) rollbackMergeLocked(changed []*InboxItem, before map[string]InboxItem, applied map[string][]byte, gens map[string]uint64) {
+	for _, it := range changed {
+		if b.holdsState(it, gens[it.ID], applied[it.ID]) {
+			*it = before[it.ID]
+			b.touched(it.ID)
+		}
+	}
+	b.forgetListed(changed)
 }
 
 // ---- helpers ----
@@ -399,23 +600,36 @@ func (s *Service) inboxChatTitle(feed string) string {
 // inboxBookLoaded says whether what the database keeps has been read into the Inbox yet.
 func (s *Service) inboxBookLoaded() bool { return s.inbox.loaded.Load() }
 
-func (b *inboxBook) followingItemsLocked() []InboxItem {
+// followingInboxItems returns deep copies of open inbox matters waiting on follow-up without mutating state.
+func (s *Service) followingInboxItems(ctx context.Context) []InboxItem {
+	if s.inboxReady(ctx) != nil {
+		return nil
+	}
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	var out []InboxItem
 	for _, it := range b.items {
 		if !it.open() {
 			continue
 		}
-		listed := it.listed()
-		if listed.Now != NowWaiting && listed.Now != NowFollowUpAsk && listed.Now != NowCheckDue {
+		if now := it.nowKey(); now != NowWaiting && now != NowFollowUpAsk && now != NowCheckDue {
 			continue
 		}
-		out = append(out, inboxread.Clone(listed))
+		out = append(out, it.listed())
 	}
 	return out
 }
 
-func (b *inboxBook) originAgentCopiesLocked() map[string]*InboxItem {
+// inboxOriginAgentCopies returns deep copies of loaded items bound to Agent sessions without mutating state.
+func (s *Service) inboxOriginAgentCopies() map[string]*InboxItem {
 	out := map[string]*InboxItem{}
+	b := &s.inbox
+	if !b.loaded.Load() {
+		return out
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	for _, it := range b.items {
 		if it.Agent != nil && it.Agent.SessionID != "" {
 			cp := inboxread.Clone(*it)
@@ -423,6 +637,35 @@ func (b *inboxBook) originAgentCopiesLocked() map[string]*InboxItem {
 		}
 	}
 	return out
+}
+
+// inboxItemCopy returns a read-only deep clone of item id from memory.
+func (s *Service) inboxItemCopy(id string) (InboxItem, bool) {
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if it := b.items[id]; it != nil {
+		return inboxread.Clone(*it), true
+	}
+	return InboxItem{}, false
+}
+
+func (b *inboxBook) snapshotItemListed(id string) (InboxItem, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if it := b.items[id]; it != nil {
+		return it.listed(), true
+	}
+	return InboxItem{}, false
+}
+
+func (b *inboxBook) snapshotListedOf(it *InboxItem) InboxItem {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cur := b.items[it.ID]; cur != nil {
+		return cur.listed()
+	}
+	return it.listed()
 }
 
 func (b *inboxBook) isGroupLocked(id string) bool {
@@ -435,7 +678,7 @@ func (b *inboxBook) snapshotListedLocked(id string, now time.Time) (InboxItem, b
 	if !ok || it.DoneAt != nil && it.DoneAt.Before(now.Add(-inboxKeepDone)) {
 		return InboxItem{}, false
 	}
-	return inboxread.Clone(it.listed()), true
+	return it.listed(), true
 }
 
 func (b *inboxBook) snapshotShownLocked(id string) (InboxItem, bool) {
@@ -448,7 +691,7 @@ func (b *inboxBook) snapshotShownLocked(id string) (InboxItem, bool) {
 			it = sv
 		}
 	}
-	return inboxread.Clone(it.shown()), true
+	return it.shown(), true
 }
 
 // inboxHasBriefingUpdates says whether the Inbox has something a briefing would report: an open, shown item past the

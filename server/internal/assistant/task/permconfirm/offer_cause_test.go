@@ -21,14 +21,14 @@ func TestExecutionOfferSaysWhyItIsUnverified(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		in    assistantwire.TaskPermissionPreview
-		cause string
+		cause assistantwire.OfferUnverifiedCause
 		modes int
 	}{
-		{"nothing proves the agent", assistantwire.TaskPermissionPreview{Reason: "unverified", UnverifiedCause: permconfirm.CauseAgentUnknown, Requested: proto.ModeBypass}, permconfirm.CauseAgentUnknown, 0},
-		{"the computer is away", assistantwire.TaskPermissionPreview{Reason: "unverified", UnverifiedCause: permconfirm.CauseComputerOffline}, permconfirm.CauseComputerOffline, 0},
-		{"nothing said", assistantwire.TaskPermissionPreview{Reason: "unverified"}, permconfirm.CauseTargetUnresolved, 0},
-		{"the agent's own settings", assistantwire.TaskPermissionPreview{Source: "native"}, permconfirm.CauseAgentSettings, 0},
-		{"the agent's own settings, unproven", assistantwire.TaskPermissionPreview{Source: "native", UnverifiedCause: permconfirm.CauseAgentUnknown}, permconfirm.CauseAgentUnknown, 0},
+		{"nothing proves the agent", assistantwire.TaskPermissionPreview{Reason: "unverified", UnverifiedCause: assistantwire.PlanUnverifiedCauseAgentUnknown, Requested: proto.ModeBypass}, assistantwire.OfferUnverifiedCauseAgentUnknown, 0},
+		{"the computer is away", assistantwire.TaskPermissionPreview{Reason: "unverified", UnverifiedCause: assistantwire.PlanUnverifiedCauseComputerOffline}, assistantwire.OfferUnverifiedCauseComputerOffline, 0},
+		{"nothing said", assistantwire.TaskPermissionPreview{Reason: "unverified"}, assistantwire.OfferUnverifiedCauseTargetUnresolved, 0},
+		{"the agent's own settings", assistantwire.TaskPermissionPreview{Source: "native"}, assistantwire.OfferUnverifiedCauseAgentSettings, 0},
+		{"the agent's own settings, unproven", assistantwire.TaskPermissionPreview{Source: "native", UnverifiedCause: assistantwire.PlanUnverifiedCauseAgentUnknown}, assistantwire.OfferUnverifiedCauseAgentUnknown, 0},
 		{"read-only", assistantwire.TaskPermissionPreview{Effective: proto.ModePlan, Reason: "readonly"}, "", 0},
 		{"verified", assistantwire.TaskPermissionPreview{Effective: proto.ModeBypass, AllowedModes: []string{proto.ModeDefault, proto.ModeBypass}}, "", 2},
 	} {
@@ -45,24 +45,24 @@ func TestUnprovenAgentOnItsOwnSettingsKeepsTheCause(t *testing.T) {
 	permconfirm.EvaluateResolvedPermission(&p, "box", proto.EngineHerdr, assistantwire.ResolvedLaunchWire{LegacyLauncher: "cc-wrap"},
 		models.StartAgent{Agent: "claude", Source: "zshrc"}, false, false, false, "", "", "", "", "", "", nil,
 		func() string { return proto.ModeDefault }, func() bool { return true })
-	if !permconfirm.IsNativeConfirmation(p) || p.UnverifiedCause != permconfirm.CauseAgentUnknown {
-		t.Fatalf("preview = %+v, want the agent's own settings with cause %s", p, permconfirm.CauseAgentUnknown)
+	if !permconfirm.IsNativeConfirmation(p) || p.UnverifiedCause != assistantwire.PlanUnverifiedCauseAgentUnknown {
+		t.Fatalf("preview = %+v, want the agent's own settings with cause %s", p, assistantwire.PlanUnverifiedCauseAgentUnknown)
 	}
 }
 
-// Whatever the preview, an offer names a cause exactly when it is unverified, and an offer with a cause takes no mode.
+// Whatever the preview, an offer names a cause an app knows exactly when it is unverified, and then takes no mode.
 func TestExecutionOfferCauseNeverOpensAMode(t *testing.T) {
 	word := func(r *rapid.T, name string, words ...string) string { return rapid.SampledFrom(words).Draw(r, name) }
 	rapid.Check(t, func(r *rapid.T) {
 		offer := permconfirm.BuildExecutionOffer(assistantwire.TaskPermissionPreview{
 			Reason:          word(r, "reason", "", "unverified", "unsupported", "readonly", "scope_changed"),
 			Source:          word(r, "source", "device", "native", "launcher", "role"),
-			UnverifiedCause: word(r, "cause", "", permconfirm.CauseAgentUnknown, permconfirm.CauseComputerOffline, permconfirm.CauseTargetUnresolved),
+			UnverifiedCause: rapid.SampledFrom(append([]assistantwire.PlanUnverifiedCause{""}, assistantwire.PlanUnverifiedCauses...)).Draw(r, "cause"),
 			Requested:       word(r, "requested", "", proto.ModePlan, proto.ModeDefault, proto.ModeBypass),
 			Effective:       word(r, "effective", "", proto.ModePlan, proto.ModeDefault, proto.ModeBypass),
 			AllowedModes:    rapid.SliceOfN(rapid.SampledFrom([]string{proto.ModeDefault, "auto", proto.ModeBypass}), 0, 3).Draw(r, "modes"),
 		}, "s1", time.Time{}, "")
-		if (offer.UnverifiedCause != "") != (offer.Reason == "unverified") || offer.UnverifiedCause != "" && len(offer.AllowedModes) != 0 {
+		if (offer.UnverifiedCause != "") != (offer.Reason == "unverified") || offer.UnverifiedCause != "" && (len(offer.AllowedModes) != 0 || !offer.UnverifiedCause.Valid()) {
 			r.Fatalf("offer %+v", offer)
 		}
 	})
@@ -73,8 +73,8 @@ func TestOutdatedCardSaysSo(t *testing.T) {
 	kept := []assistantwire.TodoDecisionOption{{Label: "Allow", ExecutionPermission: &assistantwire.TodoExecutionPermission{Mode: proto.ModeBypass, Workspace: "/code/app", AllowedModes: []string{proto.ModeBypass}}}}
 	for name, now := range map[string]*assistantwire.TodoExecutionPermission{"no offer now": nil, "another folder": {Mode: proto.ModeBypass, Workspace: "/code/other", AllowedModes: []string{proto.ModeBypass}}} {
 		got := permconfirm.RefreshAskOptionOffers(t.Context(), "todo_1", kept, func() *assistantwire.TodoExecutionPermission { return now })[0].ExecutionPermission
-		if got.UnverifiedCause != permconfirm.CauseCardOutdated || got.Reason != "unverified" || len(got.AllowedModes) != 0 {
-			t.Errorf("%s: offer %+v, want %s", name, got, permconfirm.CauseCardOutdated)
+		if got.UnverifiedCause != assistantwire.OfferUnverifiedCauseCardOutdated || got.Reason != "unverified" || len(got.AllowedModes) != 0 {
+			t.Errorf("%s: offer %+v, want %s", name, got, assistantwire.OfferUnverifiedCauseCardOutdated)
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"iter"
 	"net/http"
 	"slices"
 	"strings"
@@ -272,12 +273,11 @@ func (p *Pusher) setPushGrading(ctx context.Context, enabled bool) error {
 	if p == nil || p.store == nil {
 		return errors.New("push settings are not available")
 	}
-	if !quiesceHeld(ctx) {
-		if !p.quiesce.begin() {
-			return i18n.Err("hub-selfupdate.err_quiesced")
-		}
-		defer p.quiesce.end()
+	release, ok := p.writeGate().Acquire(ctx)
+	if !ok {
+		return i18n.Err("hub-selfupdate.err_quiesced")
 	}
+	defer release()
 	sw, _ := p.gradingRuntimes()
 	return sw.Set(ctx, enabled)
 }
@@ -588,6 +588,20 @@ func (p *Pusher) recordSent(policy pushPolicy, level string, now time.Time) stri
 	return p.addSentLocked(pushSent{At: now.UTC(), Level: level, RelatedKey: strings.TrimSpace(policy.relatedKey), Manager: policy.manager})
 }
 
+// sentKeys are the related keys of the pushes remembered, with their times, oldest first.
+func (p *Pusher) sentKeys() iter.Seq2[string, time.Time] {
+	p.gradingMu.Lock()
+	sent := slices.Clone(p.sent)
+	p.gradingMu.Unlock()
+	return func(yield func(string, time.Time) bool) {
+		for _, e := range sent {
+			if !yield(e.RelatedKey, e.At) {
+				return
+			}
+		}
+	}
+}
+
 // recordPushOutcome records the aggregated asynchronous APNs/relay delivery result for out.PushID in memory and queues
 // the writeback to hub_push_sent through the serialized writer goroutine so it never overtakes the row's initial INSERT.
 func (p *Pusher) recordPushOutcome(out db.PushSentOutcome) {
@@ -678,7 +692,7 @@ func (p *Pusher) saveIntercepts() {
 			p.sentPrunedAt = now // a failed sweep waits for the next one
 		}
 		p.gradingMu.Unlock()
-		if !p.quiesce.beginOrDefer(func() {
+		release, ok := p.writeGate().AcquireOrDefer(context.Background(), func() {
 			p.gradingMu.Lock()
 			if saveIntercepts {
 				p.heldDirty = true
@@ -697,7 +711,8 @@ func (p *Pusher) saveIntercepts() {
 			}
 			p.gradingWriting = false
 			p.gradingMu.Unlock()
-		}) {
+		})
+		if !ok {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), p.storeTimeout)
@@ -734,7 +749,7 @@ func (p *Pusher) saveIntercepts() {
 			}
 		}
 		cancel()
-		p.quiesce.end()
+		release()
 		if !failedIntercepts && !failedSent && len(failedOutcomes) == 0 {
 			continue
 		}
@@ -908,16 +923,15 @@ func (p *Pusher) mirrorSent(ctx context.Context) error {
 	if p == nil || p.store == nil {
 		return nil
 	}
-	if !quiesceHeld(ctx) {
-		if !p.quiesce.beginOrDefer(func() {
-			p.mu.Lock()
-			p.maintenanceDeferred = true
-			p.mu.Unlock()
-		}) {
-			return nil
-		}
-		defer p.quiesce.end()
+	release, ok := p.writeGate().AcquireOrDefer(ctx, func() {
+		p.mu.Lock()
+		p.maintenanceDeferred = true
+		p.mu.Unlock()
+	})
+	if !ok {
+		return nil
 	}
+	defer release()
 	// One write at a time, so a list taken earlier never lands over a later one.
 	p.sentMirrorMu.Lock()
 	defer p.sentMirrorMu.Unlock()

@@ -3,6 +3,7 @@ import json
 import os
 from collections import Counter
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -603,6 +604,48 @@ export default function ReadOnlyAgentLine({ session, onResumed }) {
             "</div>", "{extraGate && <BrandNewControl onClick={runExtra} />}\n    </div>", 1)
         self.assertTrue(self.page_diff({chat: new_chat}, {chat: injected}))
 
+    def test_context_restart_notice_survives_prompt_cache_notice_retirement(self):
+        # #41029: removing PromptCacheNotice promotes ContextRestartNotice out of the ternary else-branch
+        # without changing ContextRestartNotice's own session?.context_restart_recommended && !archivedHere gate.
+        chat = chat_path("ChatView.tsx")
+        old_chat = header() + '''
+function ActiveChatView() {
+  return (
+    <div hidden={Boolean(picker) || composerLockedByHistory}>
+      {session && promptCache && promptCacheCold && !archivedHere && !session.archived && !session.is_subagent &&
+        !session.read_only_reason && !compacting ? (
+        <Suspense fallback={null}>
+          <PromptCacheNotice session={session} cache={promptCache} />
+        </Suspense>
+      ) : session?.context_restart_recommended && !archivedHere && (
+        <Suspense fallback={null}>
+          <ContextRestartNotice session={session} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+'''
+        new_chat = header() + '''
+function ActiveChatView() {
+  return (
+    <div hidden={Boolean(picker) || composerLockedByHistory}>
+      {session?.context_restart_recommended && !archivedHere && (
+        <Suspense fallback={null}>
+          <ContextRestartNotice session={session} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+'''
+        self.assertFalse(self.page_diff({chat: old_chat}, {chat: new_chat}))
+        # Dropping ContextRestartNotice's own gate is still rejected.
+        self.assertTrue(self.page_diff(
+            {chat: new_chat},
+            {chat: new_chat.replace("session?.context_restart_recommended && !archivedHere", "false")},
+        ))
+
     def test_display_projection_cannot_be_replaced_with_an_unconditional_mode(self):
         for path, old, new in (
             # The unified fold decision must stay derived from the hub policy plus the session full-log
@@ -923,23 +966,31 @@ function projectTurnDisplay(opts) {
         chrome_p, web_p = guard.CHROME, guard.parity.WEB
         chrome = (ROOT / chrome_p).read_text(encoding="utf-8")
         web = (ROOT / web_p).read_text(encoding="utf-8")
-        chrome = chrome.replace(
+
+        def insert(text, anchor, replacement):
+            # Every anchor must still match the real file, so the fixture never silently stops adding the banner.
+            self.assertEqual(text.count(anchor), 1, anchor)
+            return text.replace(anchor, replacement)
+
+        chrome = insert(chrome,
             'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];',
             'export const CONVERSATION_QUEUE_STRIP = "core/conversation.queue-strip" satisfies Banner["id"];\n'
             'export const CONVERSATION_DEMO_BANNER = "core/conversation.demo-banner" satisfies Banner["id"];')
-        chrome = chrome.replace(
+        chrome = insert(chrome,
             '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },',
             '[CONVERSATION_QUEUE_STRIP]: { defaultVisibility: "pinned" as UIPlacementVisibility },\n'
             '    [CONVERSATION_DEMO_BANNER]: { defaultVisibility: "hidden" as UIPlacementVisibility },')
-        chrome = chrome.replace("  showQueueStrip: boolean;",
-                                "  showQueueStrip: boolean;\n  showDemoBanner: boolean;")
-        chrome = chrome.replace("  showQueueStrip: true,\n}",
-                              "  showQueueStrip: true,\n  showDemoBanner: false,\n}")
-        chrome = chrome.replace("    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
-                                "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
-                                "    showDemoBanner: shown(CONVERSATION_DEMO_BANNER),")
-        web = web.replace('      "core/conversation.queue-strip",\n    ),',
-                          '      "core/conversation.queue-strip",\n      "core/conversation.demo-banner",\n    ),')
+        chrome = insert(chrome, "  showQueueStrip: boolean;",
+                        "  showQueueStrip: boolean;\n  showDemoBanner: boolean;")
+        chrome = insert(chrome, "  showQueueStrip: true,\n}",
+                        "  showQueueStrip: true,\n  showDemoBanner: false,\n}")
+        chrome = insert(chrome, "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),",
+                        "    showQueueStrip: shown(CONVERSATION_QUEUE_STRIP),\n"
+                        "    showDemoBanner: shown(CONVERSATION_DEMO_BANNER),")
+        # The chrome region's entry list, at whatever indentation its declaration has.
+        queue = re.search(r'\n( +)"core/conversation\.queue-strip",\n', web)
+        self.assertIsNotNone(queue)
+        web = insert(web, queue.group(0), queue.group(0) + queue.group(1) + '"core/conversation.demo-banner",\n')
         return {chrome_p: chrome, web_p: web}
 
     def test_banner_registration_needs_the_registry_and_both_hidden_defaults(self):
@@ -1995,6 +2046,92 @@ export function TypeSelect({ types, value, onChange }) {
                             continue
                         self.assertIn(location, surfaces)
 
+    def test_declared_row_builder_push_descriptors_keep_live_surface(self):
+        # #39480: a builder assembled with `items.push({key, title})` row
+        # descriptors must still trace to the declared row-actions builder, not
+        # only an array literal of `.map()` spreads.
+        path = "web/src/views/SidebarRowHoverCard.tsx"
+        source = """
+function Progress({ tasks }) {
+  const items = [];
+  for (const task of tasks) {
+    items.push({ key: task.id, title: task.title, state: "working" });
+  }
+  items.push({ unrelated: true });
+  return <ul>{items.map((item) => <li key={item.key}>{item.title}</li>)}</ul>;
+}
+"""
+        catalog = slots.local()
+        owners = guard.discovery.Ownership(
+            (ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        entries, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        item_entries = [entry for entry in entries if entry.identity.startswith("item items")]
+        self.assertEqual(
+            {"web/row-actions/react/builders/items"},
+            {entry.surface for entry in item_entries},
+        )
+        # Plain objects without a stable row identity/label are not row descriptors.
+        self.assertEqual(1, len(item_entries))
+
+    def test_row_descriptor_push_does_not_double_count_action_objects(self):
+        # Follow-up to #41074 (Refs #39480): descriptors already credited by the
+        # object-literal branch (carrying action fields such as onSelect, onClick,
+        # href, or role) must only be counted once, while plain stable row
+        # descriptors (`{ key, title, state }`) still trace to builders/items.
+        for label, field_expr in (
+            ("onSelect", "onSelect: () => openDialog()"),
+            ("onClick", "onClick: () => runAction()"),
+            ("href", 'href: "/tasks"'),
+            ("role", 'role: "menuitem"'),
+        ):
+            with self.subTest(action_field=label):
+                path = "web/src/views/inbox/InboxList.tsx"
+                source = f"""
+function rowMenu() {{
+  const items = [
+    {{ key: "initial", label: "Initial", {field_expr} }},
+  ];
+  items.push({{ key: "pushed", label: "Pushed", {field_expr} }});
+  return items;
+}}
+"""
+                parsed = self.parse(path, source)
+                item_entries = [entry for entry in parsed["entries"] if entry["kind"] == "item items"]
+                self.assertEqual(2, len(item_entries), item_entries)
+                self.assertEqual(["key=initial", "key=pushed"], [entry["id"] for entry in item_entries])
+                self.assertEqual(["items", "rowMenu"], [entry["owner"] for entry in item_entries])
+
+        # Mixed builder: an action descriptor is counted once by the object-literal
+        # branch, and a plain `{ key, title, state }` row descriptor is counted once
+        # and attributed to web/row-actions/react/builders/items.
+        path = "web/src/views/SidebarRowHoverCard.tsx"
+        source = """
+function Progress({ tasks }) {
+  const items = [];
+  items.push({ key: "act", label: "Open", onSelect: () => openTask() });
+  for (const task of tasks) {
+    items.push({ key: task.id, title: task.title, state: "working" });
+  }
+  return <ul>{items.map((item) => <li key={item.key}>{item.title}</li>)}</ul>;
+}
+"""
+        parsed = self.parse(path, source)
+        raw_items = [entry for entry in parsed["entries"] if entry["kind"] == "item items"]
+        self.assertEqual(2, len(raw_items), raw_items)
+        self.assertEqual(
+            [("key=act", "Progress"), ("key=task.id", "items")],
+            [(entry["id"], entry["owner"]) for entry in raw_items],
+        )
+        catalog = slots.local()
+        owners = guard.discovery.Ownership(
+            (ROOT / guard.discovery.CLASSIFICATION).read_text(encoding="utf-8"))
+        entries, _ = guard.page_entries({path: source}, self.parse, owners, catalog)
+        item_entries = [entry for entry in entries if entry.identity.startswith("item items")]
+        self.assertEqual(2, len(item_entries), item_entries)
+        plain_entries = [entry for entry in item_entries if "key=task.id" in entry.identity]
+        self.assertEqual(1, len(plain_entries))
+        self.assertEqual("web/row-actions/react/builders/items", plain_entries[0].surface)
+
     def test_message_marks_cannot_borrow_a_placement_or_disguise_a_badge_as_prose(self):
         for path in ("web/src/ui/MessageBody.tsx", "web/src/views/shell/chat/MessageStream.tsx"):
             before = {path: 'const Note = () => <span>Example</span>'}
@@ -2020,7 +2157,7 @@ export function TypeSelect({ types, value, onChange }) {
 
     def test_conversation_row_callers_still_reject_bare_marks(self):
         # All Persona chats draws the sidebar's own row (#38161): a mark beside that row is still a new one
-        for path, anchor in (("web/src/views/shell/navigation/SidebarRows.tsx", "{renderConversationRowDecorations("),
+        for path, anchor in (("web/src/views/shell/navigation/SidebarRows.tsx", "{host && <span"),
                              ("web/src/views/shell/navigation/AllChatsPopover.tsx", "<SessionRow\n")):
             source = (ROOT / path).read_text(encoding="utf-8")
             self.assertEqual(source.count(anchor), 1)
@@ -2067,8 +2204,8 @@ export function TypeSelect({ types, value, onChange }) {
             ("web/src/views/inbox/InboxList.tsx", "markFromRow(it, !done)", "exportItem(it)", "row-actions"),
             ("web/src/views/shell/navigation/ConversationRowDecorations.tsx", "data-direction-indicator",
              "onClick={openDirection} data-direction-indicator", "conversation-row/react/bindings/renderConversationRowDecorations"),
-            ("web/src/views/shell/navigation/SidebarRows.tsx", "{renderConversationRowDecorations(",
-             "<span onClick={openDirection} />{renderConversationRowDecorations(", "row-actions/react/bindings/link"),
+            ("web/src/views/shell/navigation/SidebarRows.tsx", "{host && <span",
+             "<span onClick={openDirection} />{host && <span", "row-actions/react/bindings/link"),
             ("web/src/views/shell/navigation/AllChatsPopover.tsx", "<SessionRow\n",
              "<span onClick={openDirection} /><SessionRow\n", "row-actions/react/bindings/AllChatsPopover"),
             ("web/src/views/AgentRowMenu.tsx", "onSelect: () => onRename(s)", "onSelect: null", "context-menu"),
@@ -2209,13 +2346,34 @@ export function TypeSelect({ types, value, onChange }) {
                 self.assertEqual(source.count(marker), 1)
                 self.check({HOST: source}, {HOST: source.replace(marker, '<button id="extra" />' + marker)
                            if marker == '</header>' else source.replace(marker, marker + '<button id="extra" />')}, 'extra')
-        for prop in ("actions={toolbar}", "items={items}"):
-            self.check({HOST: source}, {HOST: source.replace(prop, prop.split("=")[0] + "={offeredHeaderActions}")},
-                       "unfiltered offers")
+        for old, new in (
+            ("actions={toolbar}", "actions={offeredHeaderActions}"),
+            ("items={wrapHeaderMenu(items)}", "items={offeredHeaderActions}"),
+            ("items={wrapHeaderMenu(items)}", "items={wrapHeaderMenu(offeredHeaderActions)}"),
+        ):
+            self.check({HOST: source}, {HOST: source.replace(old, new, 1)}, "unfiltered offers")
         row = '{key: "new-row", onSelect: launch}'
-        for edit in (source.replace('items={items}', 'items={items.concat([' + row + '])}'),
+        for edit in (source.replace('items={wrapHeaderMenu(items)}',
+                                    'items={wrapHeaderMenu(items.concat([' + row + ']))}'),
                      source.replace('const showMore =', 'items.push(' + row + '); const showMore =')):
             self.check({HOST: source}, {HOST: edit}, 'new-row')
+
+    def test_composer_draft_projection_call_cannot_be_removed(self):
+        path = CHAT + "composer-draft-placements.ts"
+        composer = SHELL_CHAT + "Composer.tsx"
+        source = (ROOT / composer).read_text(encoding="utf-8")
+        old = "projectComposerDraftTools(composerPlacements.draftTools).showPreview"
+        self.assertEqual(source.count(old), 1)
+        projection = (ROOT / path).read_text(encoding="utf-8")
+        before = {composer: source, path: projection}
+        after = {composer: source.replace(old, "false", 1), path: projection}
+        self.assertTrue(any(value.startswith("ComposerBody:projectComposerDraftTools(")
+                            for _, value in self.page_diff(before, after)))
+
+        bypass = projection.replace('visibility.get(COMPOSER_DRAFT_PREVIEW) === "pinned"', "false", 1)
+        self.assertNotEqual(bypass, projection)
+        self.assertTrue(any(value.startswith("projectComposerDraftTools:placement-gate:")
+                            for _, value in self.page_diff(before, {composer: source, path: bypass})))
 
     def test_web_chat_builders_reject_new_actions_and_ignore_copy_edits(self):
         for path, marker in [
@@ -2565,9 +2723,7 @@ export function TypeSelect({ types, value, onChange }) {
         self.check(before, {path: before[path].replace('icon="chat"', 'icon="edit"')})
 
     def test_existing_health_and_space_control_bodies_are_reachable(self):
-        for path, name in [('web/src/modules/health/Health.tsx', 'HealthChatActions'),
-                           ('web/src/modules/health/HealthWorkspace.tsx', 'HealthChatActions'),
-                           ('web/src/views/spaces/Space.tsx', 'SpaceChatActions')]:
+        for path, name in [('web/src/views/spaces/Space.tsx', 'SpaceChatActions')]:
             with self.subTest(path=path):
                 source = (ROOT / path).read_text(encoding='utf-8')
                 at = source.index('\n', source.index(f'function {name}('))

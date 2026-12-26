@@ -211,6 +211,23 @@ struct FileViewerTests {
         #expect(card.words.runs.contains { $0.link != nil })
     }
 
+    /// The text view over a reply's words links the same paths as the reply, also where its bold was mended for Chinese punctuation.
+    @Test func selectedWordsLinkTheSamePaths() async throws {
+        let hub = Self.hub { _ in "file" }
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: UUID().uuidString))
+        model.filePresence.ask(["src/app.ts", "/work/a.md"], in: Self.mac, api: hub.client)
+        try await Task.sleep(for: .milliseconds(400))
+        for text in ["**入口：**src/app.ts 里", "**见 /work/a.md**里", "**见 /work/a.md**，里"] {
+            let row = AssistantRowText(text).paths
+            let names = LinkedMarkdown.names(row, among: [])
+            let chat = row.linked(plainCode: true, names: names, marks: { _ in true }) { _ in true }.markdown
+            #expect(LinkedMarkdown.drawn(text, parts: [], model: model, scope: Self.mac) == chat, "\(text)")
+        }
+        #expect(AssistantRowText("**入口：**src/app.ts 里").paths.paths == ["src/app.ts"])
+        let under = "**注意：**请看\n\(ReplyTranslationText.translationLine)**注意：**请看" // the block's translation, as its slot draws it
+        #expect(LinkedMarkdown.drawn(under, parts: [], model: model, scope: Self.mac).hasSuffix("\(ReplyTranslationText.translationLine)**注意：**请看"))
+    }
+
     @Test func atTheNewestEndANameIsDrawnAtOnce() async throws {
         let hub = Self.hub { _ in "file" }
         let presence = FilePresence()

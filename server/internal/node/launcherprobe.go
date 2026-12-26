@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -37,7 +38,7 @@ var errProbeUnseen = usagequota.ErrProbeUnseen
 // probeScript runs launcher `name` with the agents stubbed; a file for it is reported, not run (pathlaunchers.go).
 func probeScript(name string, args ...string) string {
 	if runtime.GOOS == "windows" {
-		return powerShellProbeScript(name, args)
+		return hostproc.PowerShellProbeScript(name, args)
 	}
 	command := name
 	for _, arg := range args {
@@ -103,7 +104,7 @@ func shellEnvProbe(ctx context.Context) (Probe, error) {
 	defer cancel()
 	script := probeEnv + "\n" + probeShellEnv
 	if runtime.GOOS == "windows" {
-		script = powerShellProbeEnvironment
+		script = hostproc.PowerShellProbeEnvironment
 	}
 	cmd := loginShell(ctx, script)
 	killGroupOnCancel(cmd)
@@ -200,6 +201,7 @@ func (n *Node) launcherProbe(ctx context.Context, name string, args ...string) (
 	if n.isAgyRemoteCLI(name, true) { // reads the list first on a cold node: a probe's answer is kept for minutes
 		name = agyAgent // the built-in remote row is agy itself, no command a probe could find (agyPaneLauncherQ)
 	}
+	listed := n.managedKnown() // before the probe: a list that arrives during it does not explain what the probe missed
 	if path := n.scriptLauncher(ctx, name); path != "" {
 		// A wrapper script on PATH is read, not run: the stubs below would not reach into it (pathlaunchers.go).
 		p, err := scriptProbeIn(path, n.home, args)
@@ -223,6 +225,9 @@ func (n *Node) launcherProbe(ctx context.Context, name string, args ...string) (
 			return p, err
 		}
 		return withSettingsEnv(sp, n.home), nil
+	}
+	if !ok && !listed {
+		return Probe{}, nodekit.NotReady(errProbeUnseen) // it may be a launcher added in Persona, not one of the shell's
 	}
 	if !ok {
 		return Probe{}, errProbeUnseen
@@ -277,21 +282,7 @@ func settingsArg(args []string) string {
 	return arg
 }
 
-// settingsArgIndex gives the last settings value and the argument holding it, before any prompt separator.
-func settingsArgIndex(args []string) (string, int) {
-	s, index := "", -1
-	for i, a := range args {
-		if a == "--" {
-			break
-		}
-		if a == "--settings" && i+1 < len(args) {
-			s, index = args[i+1], i+1
-		} else if v, ok := strings.CutPrefix(a, "--settings="); ok {
-			s, index = v, i
-		}
-	}
-	return s, index
-}
+func settingsArgIndex(args []string) (string, int) { return nodekit.SettingsArgIndex(args) }
 
 // --- what the probe means ---
 

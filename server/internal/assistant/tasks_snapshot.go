@@ -97,12 +97,12 @@ func snapshotFailedStartsWithConfig(failed []Todo, all []listedTodo, now time.Ti
 	return open
 }
 
-// askedInSnapshot are the question to-dos the snapshot's own line (snapshotAsked) shows. Only those stay out of the
-// roster and the task list: one whose ask record was pruned (askround.Keep, askround.Max), or that line no longer shows, is
-// an ordinary to-do and is listed like any other, so no open to-do drops out of both.
+// askedInSnapshot excludes every eligible open ask from the ordinary rosters, not only the bounded
+// snapshot lines; a pruned ask record is listed as an ordinary to-do but closing it needs confirmation.
 func (s *Service) askedInSnapshot(ctx context.Context) map[string]bool {
-	out := map[string]bool{}
-	for _, a := range s.snapshotAsked(ctx) {
+	lines, _ := s.snapshotAskedLines(ctx, 0, false)
+	out := make(map[string]bool, len(lines))
+	for _, a := range lines {
 		out[a.TodoID] = true
 	}
 	return out
@@ -407,14 +407,7 @@ func (s *Service) taskStartInFlight(id string) bool {
 	if busy {
 		return true
 	}
-	s.rolePipelines.mu.Lock()
-	defer s.rolePipelines.mu.Unlock()
-	for k, on := range s.rolePipelines.starting {
-		if on && k.todoID == id {
-			return true
-		}
-	}
-	return false
+	return s.rolePipelines.StartingFor(id)
 }
 
 func snapshotTask(t Todo, st string, agents []proto.Session, now time.Time) prompts.SnapshotTask {

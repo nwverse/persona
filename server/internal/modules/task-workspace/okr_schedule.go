@@ -6,14 +6,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/modules/task-workspace/okr/okrwire"
 )
 
 // okrCollectionSlot is the built-in schedules slot declared in module.json.
 const okrCollectionSlot = "okr-collection"
 
-// okrCollectionEveryMinutes is the module policy for the dedicated collection
-// task. It only controls the scheduler cadence; collection permission and the
-// active cycle decide whether the task is armed.
+// okrCollectionEveryMinutes is the initial interval when a cycle has no
+// drafted measurement definition yet. Once a measurement definition is drafted
+// and approved, its ExpectedCadence governs the owned schedule interval.
 const okrCollectionEveryMinutes = 60
 
 // okrCollectionReconcileInterval is how often the background sweep repairs
@@ -22,8 +23,9 @@ const okrCollectionReconcileInterval = time.Minute
 
 // DispatchSchedule is the live slot consumer. The scheduler calls it only for a
 // task whose owner marker and registered slot match this module. Admission is
-// re-checked at dispatch; a stale tenure, cycle, grant or binding settles as a
-// quiet skip with no Agent session and no notification.
+// re-checked at dispatch using the direction's authoritative resolved scope; a
+// stale cycle, grant, proof or binding settles as a quiet skip with no Agent
+// session and no notification.
 func (s *okrStore) DispatchSchedule(ctx context.Context, occurrence modapi.ScheduleOccurrence) error {
 	if err := s.ready(); err != nil {
 		return err
@@ -42,14 +44,41 @@ func (s *okrStore) DispatchSchedule(ctx context.Context, occurrence modapi.Sched
 	if err != nil {
 		return err
 	}
-	if b.Direction == "" || b.Tenure == "" || string(occurrence.TaskID) != b.Task {
+	if b.Direction == "" || b.Tenure != "" || string(occurrence.TaskID) != b.Task || occurrence.OwnerKey != directionCollectionKey(b.Direction) {
 		return modapi.ErrScheduleNotEligible
 	}
-	if _, err := s.admitCollection(ctx, b.Direction, b.Tenure); err != nil {
+	scopeTenure, err := s.resolveTenure(ctx, b.Direction, "")
+	if err != nil {
+		return err
+	}
+	ticket, cycleView, err := s.admitCollectionWithCycle(ctx, b.Direction, scopeTenure)
+	if err != nil {
 		if errors.Is(err, errOKRForbidden) {
 			return modapi.ErrScheduleNotEligible
 		}
 		return err
+	}
+	if err := s.verifyCollectionProof(ticket, cycleView); err != nil {
+		if errors.Is(err, errOKRForbidden) {
+			return modapi.ErrScheduleNotEligible
+		}
+		return err
+	}
+	if occurrence.RequestID != "" {
+		if err := s.markManualExecution(ctx, b.Direction, scopeTenure, occurrence); err != nil {
+			if errors.Is(err, errOKRForbidden) {
+				return modapi.ErrScheduleNotEligible
+			}
+			return err
+		}
+	}
+	if occurrence.EventKey != "" {
+		if err := s.markEventExecution(ctx, b, scopeTenure, occurrence); err != nil {
+			if errors.Is(err, errOKRForbidden) {
+				return modapi.ErrScheduleNotEligible
+			}
+			return err
+		}
 	}
 	// Eligible: the scheduler has already recorded the durable occurrence and
 	// the ledger is the measurement authority. Reports arrive through the
@@ -58,21 +87,37 @@ func (s *okrStore) DispatchSchedule(ctx context.Context, occurrence modapi.Sched
 	return nil
 }
 
-func okrOwnedTaskSpec(direction, tenure, key string) modapi.OwnedTaskSpec {
+func okrTaskEveryMinutes(snapshot okrwire.CycleSnapshot) int {
+	if snapshot.Measurement != nil && snapshot.Measurement.ExpectedCadence >= okrwire.MeasurementMinCadence &&
+		snapshot.Measurement.ExpectedCadence <= okrwire.MeasurementMaxCadence &&
+		snapshot.Measurement.ExpectedCadence%time.Minute == 0 {
+		return int(snapshot.Measurement.ExpectedCadence / time.Minute)
+	}
+	return okrCollectionEveryMinutes
+}
+
+// okrOwnedTaskSpec builds the single direction-owned task specification
+// (empty Tenure so the task and its owner approval survive lead rotation).
+func okrOwnedTaskSpec(direction, key string, everyMinutes int) modapi.OwnedTaskSpec {
+	if everyMinutes <= 0 {
+		everyMinutes = okrCollectionEveryMinutes
+	}
 	return modapi.OwnedTaskSpec{
 		Slot:         okrCollectionSlot,
 		Key:          key,
 		Direction:    direction,
-		Tenure:       tenure,
+		Tenure:       "",
 		Title:        "OKR collection",
 		Repeat:       "interval",
-		EveryMinutes: okrCollectionEveryMinutes,
+		EveryMinutes: everyMinutes,
 	}
 }
 
 // reconcileCollections is the idempotent sweep behind binding, arming and
-// retirement. Every tenure is reconciled independently: one failure leaves the
-// others in place and the next sweep retries without replaying disabled periods.
+// retirement. Every direction has at most one direction-owned collection task;
+// legacy tenure-scoped bindings are retired without migrating approval. Each
+// direction resolves its authoritative OKR scope through the same resolveTenure
+// rule as the default board.
 func (s *okrStore) reconcileCollections(ctx context.Context) error {
 	if s.owned == nil {
 		return nil
@@ -80,8 +125,8 @@ func (s *okrStore) reconcileCollections(ctx context.Context) error {
 	var errs []error
 	seen := make(map[string]bool)
 
-	// Existing bindings cover ended, retired and reloaded tenures even when the
-	// direction projection no longer lists the term.
+	// Existing bindings cover ended, retired and reloaded directions even when
+	// the direction projection no longer lists them.
 	records, err := s.scanAll(ctx, okrStateCollection, modapi.RecordScanSortAsc,
 		[]byte("b/"), okrPrefixEnd([]byte("b/")))
 	if err != nil {
@@ -93,16 +138,27 @@ func (s *okrStore) reconcileCollections(ctx context.Context) error {
 			errs = append(errs, decodeErr)
 			continue
 		}
-		key := collectionKey(b.Direction, b.Tenure)
+		if b.Tenure != "" {
+			// Legacy tenure-scoped binding: retire its owned task without
+			// migrating approval so the direction transitions cleanly to one
+			// direction-owned task.
+			legacyKey := legacyTenureCollectionKey(b.Direction, b.Tenure)
+			if retireErr := s.retireBoundTask(ctx, legacyKey, b.Task); retireErr != nil && !errors.Is(retireErr, modapi.ErrScheduleNotEligible) {
+				errs = append(errs, retireErr)
+			}
+			continue
+		}
+		key := directionCollectionKey(b.Direction)
 		seen[key] = true
-		if reconcileErr := s.reconcileBoundTenure(ctx, key, b); reconcileErr != nil {
+		if reconcileErr := s.reconcileBoundDirection(ctx, key, b); reconcileErr != nil {
 			errs = append(errs, reconcileErr)
 		}
 	}
 
-	// Active directions without a binding are first-time candidates. Creating
-	// the disabled task precedes the reverse-reference write; arming happens
-	// only after the reference is saved and eligibility is confirmed.
+	// Active directions without a direction-owned binding are first-time
+	// candidates. Creating the disabled task precedes the reverse-reference
+	// write; arming happens only after the reference is saved and eligibility
+	// is confirmed in the direction's resolved scope.
 	if s.directionLister != nil {
 		dirs, listErr := s.directionLister.Directions(ctx)
 		if listErr != nil {
@@ -110,11 +166,12 @@ func (s *okrStore) reconcileCollections(ctx context.Context) error {
 		}
 		for _, dir := range dirs {
 			if dir.EndedAt.IsZero() && dir.TenureID != "" {
-				key := collectionKey(string(dir.ID), string(dir.TenureID))
+				key := directionCollectionKey(string(dir.ID))
 				if seen[key] {
 					continue
 				}
-				if reconcileErr := s.reconcileNewTenure(ctx, dir); reconcileErr != nil {
+				seen[key] = true
+				if reconcileErr := s.reconcileNewDirection(ctx, dir); reconcileErr != nil {
 					errs = append(errs, reconcileErr)
 				}
 			}
@@ -123,25 +180,73 @@ func (s *okrStore) reconcileCollections(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// reconcileBoundTenure validates the authoritative seat for an existing
-// binding. A ended direction, changed tenure or vanished direction retires the
-// exact referenced task; an active tenure is reconciled to the desired arming.
-func (s *okrStore) reconcileBoundTenure(ctx context.Context, key string, b collectionBinding) error {
-	dir, err := s.directions.Direction(ctx, modapi.WorkspaceDirectionID(b.Direction))
-	if err != nil || !dir.EndedAt.IsZero() || dir.TenureID != modapi.WorkspaceTenureID(b.Tenure) || dir.TenureID == "" {
+// activeCycleSnapshot reports whether (direction, scopeTenure) currently points
+// to an active cycle snapshot, independent of collection authorization.
+func (s *okrStore) activeCycleSnapshot(ctx context.Context, direction, scopeTenure string) (bool, okrwire.CycleSnapshot, error) {
+	active, err := s.get(ctx, okrStateCollection, okrActiveKey(direction, scopeTenure))
+	if err != nil || active == nil {
+		return false, okrwire.CycleSnapshot{}, err
+	}
+	ptr, err := okrDecode[okrActivePointer](active)
+	if err != nil {
+		return false, okrwire.CycleSnapshot{}, err
+	}
+	if string(ptr.DirectionID) != direction || string(ptr.TenureID) != scopeTenure || ptr.CycleID == "" {
+		return false, okrwire.CycleSnapshot{}, nil
+	}
+	snapshot, _, err := s.cycle(ctx, direction, scopeTenure, string(ptr.CycleID))
+	if err != nil {
+		return false, okrwire.CycleSnapshot{}, err
+	}
+	c := snapshot.Cycle
+	if c.ID == ptr.CycleID && c.DirectionID == ptr.DirectionID && c.TenureID == ptr.TenureID && c.Status == okrwire.CycleStatusActive {
+		return true, snapshot, nil
+	}
+	return false, okrwire.CycleSnapshot{}, nil
+}
+
+// reconcileBoundDirection validates the live direction and its resolved scope's
+// active cycle for an existing direction-owned binding. An ended direction,
+// direction without an active lead, vanished direction or missing active cycle
+// retires the exact referenced task.
+func (s *okrStore) reconcileBoundDirection(ctx context.Context, key string, b collectionBinding) error {
+	if s.directions == nil {
 		return s.retireBoundTask(ctx, key, b.Task)
 	}
-	return s.reconcileActiveTenure(ctx, string(dir.ID), b.Tenure, key, &b)
+	dir, err := s.directions.Direction(ctx, modapi.WorkspaceDirectionID(b.Direction))
+	if err != nil || !dir.EndedAt.IsZero() || dir.TenureID == "" {
+		return s.retireBoundTask(ctx, key, b.Task)
+	}
+	scopeTenure, err := s.resolveTenure(ctx, string(dir.ID), "")
+	if err != nil {
+		return err
+	}
+	hasActive, snapshot, err := s.activeCycleSnapshot(ctx, string(dir.ID), scopeTenure)
+	if err != nil {
+		return err
+	}
+	if !hasActive {
+		return s.retireBoundTask(ctx, key, b.Task)
+	}
+	return s.reconcileActiveDirection(ctx, string(dir.ID), scopeTenure, key, &b, snapshot)
 }
 
-func (s *okrStore) reconcileNewTenure(ctx context.Context, dir modapi.WorkspaceDirection) error {
-	tenure := string(dir.TenureID)
-	key := collectionKey(string(dir.ID), tenure)
-	return s.reconcileActiveTenure(ctx, string(dir.ID), tenure, key, nil)
+func (s *okrStore) reconcileNewDirection(ctx context.Context, dir modapi.WorkspaceDirection) error {
+	direction := string(dir.ID)
+	scopeTenure, err := s.resolveTenure(ctx, direction, "")
+	if err != nil {
+		return err
+	}
+	hasActive, snapshot, err := s.activeCycleSnapshot(ctx, direction, scopeTenure)
+	if err != nil || !hasActive {
+		return err
+	}
+	key := directionCollectionKey(direction)
+	return s.reconcileActiveDirection(ctx, direction, scopeTenure, key, nil, snapshot)
 }
 
-func (s *okrStore) reconcileActiveTenure(ctx context.Context, direction, tenure, key string, b *collectionBinding) error {
-	cur, err := s.owned.EnsureTask(ctx, okrOwnedTaskSpec(direction, tenure, key))
+func (s *okrStore) reconcileActiveDirection(ctx context.Context, direction, scopeTenure, key string, b *collectionBinding, snapshot okrwire.CycleSnapshot) error {
+	cur, err := s.owned.EnsureTask(ctx, okrOwnedTaskSpec(direction, key, okrTaskEveryMinutes(snapshot)))
 	if err != nil {
 		return err
 	}
@@ -157,7 +262,6 @@ func (s *okrStore) reconcileActiveTenure(ctx context.Context, direction, tenure,
 		}
 		binding := collectionBinding{
 			Direction:  direction,
-			Tenure:     tenure,
 			Task:       string(cur.TaskID),
 			Generation: cur.Generation,
 		}
@@ -171,7 +275,7 @@ func (s *okrStore) reconcileActiveTenure(ctx context.Context, direction, tenure,
 		return errOKRConflict
 	}
 
-	_, cycleErr := s.activeCollectionCycle(ctx, direction, tenure)
+	_, cycleErr := s.activeCollectionCycle(ctx, direction, scopeTenure)
 	eligible := cycleErr == nil
 	if cycleErr != nil && !errors.Is(cycleErr, errOKRForbidden) {
 		return cycleErr
@@ -182,7 +286,7 @@ func (s *okrStore) reconcileActiveTenure(ctx context.Context, direction, tenure,
 		}
 	}
 	if eligible {
-		if _, err := s.admitCollection(ctx, direction, tenure); err != nil {
+		if _, err := s.admitCollection(ctx, direction, scopeTenure); err != nil {
 			if errors.Is(err, errOKRForbidden) {
 				_, _ = s.owned.SetEnabled(ctx, key, false)
 				return nil
