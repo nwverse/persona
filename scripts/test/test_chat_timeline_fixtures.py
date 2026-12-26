@@ -240,7 +240,7 @@ class State:
                 or turn_id in context.get("surviving_turn_ids", set())
             ):
                 return "keep"
-            if self.retraction_evidence_incomplete(context):
+            if turn_id is not None and self.retraction_evidence_incomplete(context):
                 return "defer" if context.get("earlier_history_pending") else "retire"
             return "keep"
         anchor_seq = context["anchor_causal_seqs"].get(anchor)

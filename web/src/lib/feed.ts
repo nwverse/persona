@@ -1398,9 +1398,10 @@ function rewindTranscriptSeq(item: Pick<Item, "seq" | "causal_seq">): number {
 /** Three-way branch-rewind verdict for one card. Never compares a card's independent feed `causal_seq` counter with
  *  transcript-space sequences: only transcript-item anchor sequences (`anchorCausalSeqs` / `visibleItemIds`) and
  *  explicit removals decide retirement, while unknown anchors are deferred until their transcript item arrives. A
- *  turn-only or anchorless card whose structural retraction evidence was bounded fails closed instead of defaulting to
- *  keep: it retires once the full authoritative transcript is loaded and stays deferred while older history is pending,
- *  unless an authoritative surviving transcript item/turn proves it alive. */
+ *  turn-only card whose structural retraction evidence was bounded fails closed instead of defaulting to keep: it retires
+ *  once the full authoritative transcript is loaded and stays deferred while older history is pending, unless an
+ *  authoritative surviving transcript item/turn proves it alive. A card that names neither an item nor a turn, as most task
+ *  cards and drafts do, is kept: a rewind does not retire it by either, and nothing could ever prove it alive. */
 export type FeedBranchRewindVerdict = "keep" | "defer" | "retire";
 
 export function feedCardBranchRewindVerdict(card: FeedItem, rewind: FeedBranchRewind): FeedBranchRewindVerdict {
@@ -1423,7 +1424,7 @@ export function feedCardBranchRewindVerdict(card: FeedItem, rewind: FeedBranchRe
   if (turn !== null && (rewind.visibleItemIds?.has(turn) || rewind.survivingTurnIds?.has(turn))) {
     return "keep";
   }
-  if (hasIncompleteRetractionEvidence(rewind)) {
+  if (turn !== null && hasIncompleteRetractionEvidence(rewind)) {
     return rewind.earlierHistoryPending ? "defer" : "retire";
   }
   return "keep";
