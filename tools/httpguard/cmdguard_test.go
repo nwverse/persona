@@ -218,6 +218,42 @@ func f(command string) {
 			want: 1,
 		},
 		{
+			name: "combined short flag -ce takes script as next arg",
+			src: `package p
+
+import "os/exec"
+
+func f(command string) {
+	_ = exec.Command("bash", "-ce", command)
+}
+`,
+			want: 1,
+		},
+		{
+			name: "combined short flag -cl takes script as next arg",
+			src: `package p
+
+import "os/exec"
+
+func f(command string) {
+	_ = exec.Command("sh", "-cl", command)
+}
+`,
+			want: 1,
+		},
+		{
+			name: "combined short flag -cx takes script as next arg",
+			src: `package p
+
+import "os/exec"
+
+func f(command string) {
+	_ = exec.Command("dash", "-cx", command)
+}
+`,
+			want: 1,
+		},
+		{
 			name: "windows cmd /c",
 			src: `package p
 
@@ -290,6 +326,42 @@ func f(command string) {
 			want: 1,
 		},
 		{
+			name: "env assignment before cmd /c is not a shell itself",
+			src: `package p
+
+import "os/exec"
+
+func f(command string) {
+	_ = exec.Command("env", "SHELL=/bin/bash", "cmd", "/c", command)
+}
+`,
+			want: 1,
+		},
+		{
+			name: "env options and assignment before cmd /c",
+			src: `package p
+
+import "os/exec"
+
+func f(command string) {
+	_ = exec.Command("env", "-i", "-u", "PATH", "SHELL=/bin/bash", "cmd", "/c", command)
+}
+`,
+			want: 1,
+		},
+		{
+			name: "env -u value skipped before shell",
+			src: `package p
+
+import "os/exec"
+
+func f(command string) {
+	_ = exec.Command("env", "-u", "SHELL", "sh", "-c", command)
+}
+`,
+			want: 1,
+		},
+		{
 			name: "exec.Cmd struct literal",
 			src: `package p
 
@@ -323,6 +395,32 @@ import . "os/exec"
 
 func f(command string) {
 	cmd := &Cmd{Path: "sh", Args: []string{"sh", "-c", command}}
+	_ = cmd
+}
+`,
+			want: 1,
+		},
+		{
+			name: "env Cmd literal with Path and argv0",
+			src: `package p
+
+import "os/exec"
+
+func f(command string) {
+	cmd := &exec.Cmd{Path: "/usr/bin/env", Args: []string{"env", "sh", "-c", command}}
+	_ = cmd
+}
+`,
+			want: 1,
+		},
+		{
+			name: "env Cmd literal with only Args and assignment",
+			src: `package p
+
+import "os/exec"
+
+func f(command string) {
+	cmd := &exec.Cmd{Args: []string{"env", "SHELL=/bin/bash", "cmd", "/c", command}}
 	_ = cmd
 }
 `,
@@ -443,6 +541,52 @@ func f() {
 `,
 		},
 		{
+			name: "combined -ce with static literal script",
+			src: `package p
+
+import "os/exec"
+
+func f() {
+	_ = exec.Command("bash", "-ce", "echo ok")
+}
+`,
+		},
+		{
+			name: "combined -cl with constant script",
+			src: `package p
+
+import "os/exec"
+
+const script = "echo ok"
+
+func f() {
+	_ = exec.Command("sh", "-cl", script)
+}
+`,
+		},
+		{
+			name: "env assignment before static cmd /c",
+			src: `package p
+
+import "os/exec"
+
+func f() {
+	_ = exec.Command("env", "SHELL=/bin/bash", "cmd", "/c", "echo ok")
+}
+`,
+		},
+		{
+			name: "env assignment followed by ssh is not a shell invocation",
+			src: `package p
+
+import "os/exec"
+
+func f(spec string) {
+	_ = exec.Command("env", "SHELL=/bin/bash", "ssh", "-c", spec, "host", "cmd")
+}
+`,
+		},
+		{
 			name: "static exec.Cmd literal with dollar-one",
 			src: `package p
 
@@ -450,6 +594,30 @@ import "os/exec"
 
 func f(userValue string) {
 	cmd := &exec.Cmd{Path: "/bin/sh", Args: []string{"sh", "-c", "printf %s \"$1\"", "_", userValue}}
+	_ = cmd
+}
+`,
+		},
+		{
+			name: "env Cmd literal with static script",
+			src: `package p
+
+import "os/exec"
+
+func f() {
+	cmd := &exec.Cmd{Path: "/usr/bin/env", Args: []string{"env", "sh", "-c", "echo ok"}}
+	_ = cmd
+}
+`,
+		},
+		{
+			name: "env Cmd literal for ssh is not a shell invocation",
+			src: `package p
+
+import "os/exec"
+
+func f(spec string) {
+	cmd := &exec.Cmd{Args: []string{"env", "SHELL=/bin/bash", "ssh", "-c", spec, "host", "cmd"}}
 	_ = cmd
 }
 `,
