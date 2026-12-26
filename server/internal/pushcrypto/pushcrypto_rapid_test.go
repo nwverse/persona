@@ -36,6 +36,14 @@ func rapidRequireWitnessHits(t *testing.T, hits map[string]int, names []string) 
 
 func rapidRequireBranchHits(t *testing.T, hits map[string]int, names []string) {
 	t.Helper()
+	if testing.Short() {
+		// rapid.Check reduces checks from 100 to 20 under -short, so a
+		// Draw-driven branch map can miss a branch by chance. The deterministic
+		// witnesses asserted by rapidRequireWitnessHits still verify every
+		// branch under -short; default full runs enforce strict Draw-driven
+		// branch coverage (see docs/lessons/testing.md).
+		return
+	}
 	var missing []string
 	for _, name := range names {
 		if hits[name] == 0 {

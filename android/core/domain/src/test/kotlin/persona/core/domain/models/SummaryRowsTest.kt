@@ -315,7 +315,7 @@ class SummaryRowsTest {
         )
         val takenFromSummary = setOf(
             // Identity, ownership, host, and capabilities
-            "machineId", "sessionId", "manager", "executionMachineId", "host", "driver",
+            "machineId", "sessionId", "manager", "executionMachineId", "host", "driver", "bot",
             "capabilities", "attached", "canFork", "startedByPersona", "assistant",
             "hiddenByDirectory", "hiddenInAgents", "unlisted", "archived", "archiveChangedAt", "archiveSource", "deleted",
             "space", "origin", "originRef", "openedBy", "readOnlyReason",

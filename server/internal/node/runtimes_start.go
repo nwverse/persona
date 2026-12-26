@@ -338,7 +338,8 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if p.Prompt != "" && started.SessionID != "" && p.SessionID == "" {
 		n.ttft.armIfUnarmedOwned(n.runtimeTrackKey(h, startGen, started.SessionID), h.serial, startGen, sentAt, "")
 	}
-	return started, cleanInstead(res.Instead), nil
+	instead := runtimereg.CleanInstead(res.Instead, func(effort string) bool { return validModes("", effort) == nil }, maxLauncherText)
+	return started, instead, nil
 }
 
 // recordAgyRuntimeStart persists an explicit permission mode chosen when Persona starts a non-assistant Antigravity

@@ -12,8 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// MaxLastText bounds a runtime row's last_text preview runes.
-const MaxLastText = 200
+// maxLastText bounds a runtime row's last_text preview runes.
+const maxLastText = 200
 
 // ForkDenied extracts session ids whose runtime row explicitly set
 // capabilities.fork=false.
@@ -58,7 +58,7 @@ func Modes(declared bool, rt, rtAgent string, s proto.Session, subagentSep strin
 // the whole reply there. The question a long reply ends with is read off the
 // whole first by the caller (the manager decorates awaits).
 func LastText(s *proto.Session, snippet func(string) string, askOf func(string) string) {
-	if utf8.RuneCountInString(s.LastText) <= MaxLastText {
+	if utf8.RuneCountInString(s.LastText) <= maxLastText {
 		return
 	}
 	if !s.AsksRead && s.Asks == "" {
@@ -80,8 +80,8 @@ func IsKnownUnscopedAlwaysTool(toolName string) bool {
 	return false
 }
 
-// IsWindowsDriveOrUNC reports a Windows drive path or UNC prefix.
-func IsWindowsDriveOrUNC(p string) bool {
+// isWindowsDriveOrUNC reports a Windows drive path or UNC prefix.
+func isWindowsDriveOrUNC(p string) bool {
 	if len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
 		return true
 	}
@@ -117,7 +117,7 @@ func FileRuleScope(input json.RawMessage, home string, truncated func(string) bo
 			return ""
 		}
 	}
-	winPath := IsWindowsDriveOrUNC(p)
+	winPath := isWindowsDriveOrUNC(p)
 	if !winPath && !filepath.IsAbs(p) {
 		return ""
 	}

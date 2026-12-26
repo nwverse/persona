@@ -19,8 +19,8 @@ const (
 	RestoreGone        = "restore_gone"
 )
 
-// RestoreReplyScan bounds how much written after a restore is looked through for a reply.
-const RestoreReplyScan = 16 << 20
+// restoreReplyScan bounds how much written after a restore is looked through for a reply.
+const restoreReplyScan = 16 << 20
 
 // ReplyAfter reports whether a real reply was written after a mark of markSize
 // bytes, advancing *scanned over whole lines it has already looked at. It never
@@ -30,7 +30,7 @@ func ReplyAfter(path string, markSize int64, scanned *int64) bool {
 	if err != nil || st.Size() < markSize {
 		return true
 	}
-	if st.Size()-markSize > RestoreReplyScan {
+	if st.Size()-markSize > restoreReplyScan {
 		return true
 	}
 	if st.Size() == *scanned {
@@ -79,15 +79,15 @@ func IsModelReply(line []byte) bool {
 // fallback, a coded refusal otherwise. bgWait marks a transcript still scanning.
 func FallbackError(modelFallback *proto.ModelRefusal, bgWait bool) error {
 	if modelFallback == nil && bgWait {
-		return Refusal(RestoreUnknown, "这个会话的记录还没读完，Persona 说不准它现在用哪个模型，所以没有关闭任何东西；稍后再试")
+		return refusal(RestoreUnknown, "这个会话的记录还没读完，Persona 说不准它现在用哪个模型，所以没有关闭任何东西；稍后再试")
 	}
 	if modelFallback == nil {
-		return Refusal(RestoreNothing, "这个会话没有在用拒绝后自动换的模型，不用恢复")
+		return refusal(RestoreNothing, "这个会话没有在用拒绝后自动换的模型，不用恢复")
 	}
 	return nil
 }
 
 // ErrRestoreBusy builds the busy restore refusal.
 func ErrRestoreBusy() error {
-	return Refusal(RestoreBusy, "这个对话正在工作（这一轮、后台任务、压缩或等你回答的卡片还没结束），没有关闭任何东西；结束后再试")
+	return refusal(RestoreBusy, "这个对话正在工作（这一轮、后台任务、压缩或等你回答的卡片还没结束），没有关闭任何东西；结束后再试")
 }

@@ -15,14 +15,14 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// EffortAuto is the launcher-default effort vocabulary token.
-const EffortAuto = "auto"
+// effortAuto is the launcher-default effort vocabulary token.
+const effortAuto = "auto"
 
-// PermissionModes is the closed permission-mode vocabulary.
-var PermissionModes = proto.PermissionModes
+// permissionModes is the closed permission-mode vocabulary.
+var permissionModes = proto.PermissionModes
 
-// EffortLevels is auto plus the protocol effort levels.
-var EffortLevels = append([]string{EffortAuto}, proto.EffortLevels...)
+// effortLevels is auto plus the protocol effort levels.
+var effortLevels = append([]string{effortAuto}, proto.EffortLevels...)
 
 // Check refuses a model that is not a model id and validates orchestrator/effort.
 func (m Execution) Check(launcher string) error {
@@ -40,7 +40,7 @@ func (m Execution) Check(launcher string) error {
 			return errors.New("orchestrator settings require an Orchestrator model")
 		}
 	}
-	return ValidModesFor(launcher, "", m.Effort)
+	return validModesFor(launcher, "", m.Effort)
 }
 
 // CheckModel validates just the model id.
@@ -51,20 +51,20 @@ func (m Execution) CheckModel() error {
 	return nil
 }
 
-// ValidModes validates a generic permission mode and effort vocabulary.
-func ValidModes(mode, effort string) error {
-	if mode != "" && !slices.Contains(PermissionModes, mode) {
-		return Refusal("bad_request", fmt.Sprintf("unknown permission mode %q", mode))
+// validModes validates a generic permission mode and effort vocabulary.
+func validModes(mode, effort string) error {
+	if mode != "" && !slices.Contains(permissionModes, mode) {
+		return refusal("bad_request", fmt.Sprintf("unknown permission mode %q", mode))
 	}
-	if effort != "" && !slices.Contains(EffortLevels, effort) {
-		return Refusal("bad_request", fmt.Sprintf("unknown effort level %q", effort))
+	if effort != "" && !slices.Contains(effortLevels, effort) {
+		return refusal("bad_request", fmt.Sprintf("unknown effort level %q", effort))
 	}
 	return nil
 }
 
-// ValidModesFor validates mode/effort against the launcher's agent family.
-func ValidModesFor(launcher, mode, effort string) error {
-	if mode != "" && !slices.Contains(PermissionModes, mode) {
+// validModesFor validates mode/effort against the launcher's agent family.
+func validModesFor(launcher, mode, effort string) error {
+	if mode != "" && !slices.Contains(permissionModes, mode) {
 		return fmt.Errorf("unknown permission mode %q", mode)
 	}
 	if !agentdesc.EffortSupported(string(agentexec.FamilyForName(launcher)), effort) {
@@ -77,17 +77,17 @@ func ValidModesFor(launcher, mode, effort string) error {
 func ValidEngineEffort(to, effort string) error {
 	switch to {
 	case "codex":
-		if effort != "" && effort != EffortAuto && !slices.Contains(CodexEffortLevels, effort) {
+		if effort != "" && effort != effortAuto && !slices.Contains(CodexEffortLevels, effort) {
 			return fmt.Errorf("unknown effort level %q", effort)
 		}
 		return nil
 	case "agy":
-		if effort != "" && effort != EffortAuto && !slices.Contains(proto.EffortLevels, effort) {
+		if effort != "" && effort != effortAuto && !slices.Contains(proto.EffortLevels, effort) {
 			return fmt.Errorf("unknown effort level %q", effort)
 		}
 		return nil
 	default:
-		return ValidModes("", effort)
+		return validModes("", effort)
 	}
 }
 
@@ -111,18 +111,10 @@ func FingerprintFields(m Execution, turn bool) Execution {
 	return m
 }
 
-// ExecutionOption returns the first option or the zero value.
-func ExecutionOption(options []Execution) Execution {
-	if len(options) > 0 {
-		return options[0]
-	}
-	return Execution{}
-}
-
 // SameTurn reports whether a and b share the same turn model and effort.
 func SameTurn(a, b Execution) bool {
 	return a.Model == b.Model && a.UseEffort == b.UseEffort &&
-		TurnEffort(a) == TurnEffort(b) && FoldedSpecEffort(a) == FoldedSpecEffort(b)
+		turnEffort(a) == turnEffort(b) && FoldedSpecEffort(a) == FoldedSpecEffort(b)
 }
 
 // SameCacheWarmExecution reports whether current names the same cache-warm
@@ -156,9 +148,9 @@ func SameCacheWarmExecution(current, stored Execution) bool {
 	return true
 }
 
-// TurnEffort returns the effective wire effort for a turn.
-func TurnEffort(m Execution) string {
-	if m.Effort == EffortAuto && FoldedSpecEffort(m) == "" {
+// turnEffort returns the effective wire effort for a turn.
+func turnEffort(m Execution) string {
+	if m.Effort == effortAuto && FoldedSpecEffort(m) == "" {
 		return ""
 	}
 	return m.Effort
@@ -223,8 +215,8 @@ func (m Execution) IsRouter() bool {
 
 // SystemLayer is the joined supervision policy, style card, and optional router system prompt.
 func (m Execution) SystemLayer() string {
-	return JoinInstructionRemainderAndPolicy(
-		JoinInstructionRemainderAndPolicy(m.SupervisionInstructions, m.StyleInstructions),
+	return joinInstructionRemainderAndPolicy(
+		joinInstructionRemainderAndPolicy(m.SupervisionInstructions, m.StyleInstructions),
 		m.SystemPrompt,
 	)
 }
