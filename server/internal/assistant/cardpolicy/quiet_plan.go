@@ -33,10 +33,5 @@ func AlertedNote(ix proto.Interaction) string {
 	if !PlanRings(ix) {
 		return ""
 	}
-	return "\n\n" + alerted()
+	return "\n\n" + strings.TrimSpace(prompts.RenderPlanAlerted())
 }
-
-// SaysAlerted reports whether ask, a card's words for a conversation, has that note.
-func SaysAlerted(ask string) bool { return strings.HasSuffix(ask, alerted()) }
-
-func alerted() string { return strings.TrimSpace(prompts.RenderPlanAlerted()) }

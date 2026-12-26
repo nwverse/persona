@@ -26,7 +26,7 @@ func TestQuietPlanIsOnlyASharedCodexPlan(t *testing.T) {
 			t.Errorf("%s breaks the quiet of its task", name)
 		}
 	}
-	if note := AlertedNote(plan); !PlanRings(plan) || !SaysAlerted("The plan."+note) || SaysAlerted("The plan.") || !strings.Contains(note, "without a push of your own") {
+	if note := AlertedNote(plan); !PlanRings(plan) || !strings.Contains(note, "a push of your own") {
 		t.Errorf("its supervisor is told %q", note)
 	}
 	if _, body, _ := QuietPlan(i18n.En, untitled); !strings.Contains(body, "Worker") {

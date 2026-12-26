@@ -1251,7 +1251,7 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 	case assistantwire.NotifyPush: // one with an id shows once, sent again however late (a day recap's push)
 		wants := pushWants{}
 		if n.ForCard { // in the place of a card's own push, which the devices' settings for cards take, and nothing once it is over
-			if _, pending := h.pendingInteraction(n.CardID); !pending {
+			if ix, pending := h.pendingInteraction(n.CardID); !pending || cmp.Or(ix.Manager, assistantwire.AssistantID) != from {
 				return nil, errNoPendingCard
 			}
 			wants.Kind = "input"
