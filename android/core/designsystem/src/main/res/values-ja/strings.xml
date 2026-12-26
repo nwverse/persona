@@ -133,6 +133,8 @@
     </plurals>
     <!-- A herdr tab of several agents (#2320) -->
     <string name="designsystem_tab_launcher">起動元</string>
+    <!-- Marks a bot's session when it stays in the Agents session list (#42034) -->
+    <string name="designsystem_row_bot">ボット</string>
     <!-- An Agents row's third line on Glass (#4338 A9): the to-do chip and the muted bell, for TalkBack -->
     <string name="designsystem_row_todo">ToDo：%1$s</string>
     <string name="designsystem_row_muted">通知はミュート中</string>

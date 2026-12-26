@@ -554,6 +554,8 @@ fun AgentRow(
     subagent: RowSubagent? = null,
     /** An unread side session keeping this parent row Unread (#13524); null leaves the row unchanged. */
     sideUnread: RowSideUnread? = null,
+    /** Marks a bot's session when it is listed among ordinary Agent sessions (#42034). */
+    bot: Boolean = false,
     end: (@Composable () -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
@@ -585,12 +587,12 @@ fun AgentRow(
         } else if (statusText == null) Modifier.semantics { stateDescription = statusLabel } else Modifier)
     val click = Modifier.selectedRow(selected).then(press)
     if (parts.leading == AgentRowLeading.Dot) {
-        TwoLineRow(title, shown, strong, muted, waiting, depth, position, preview, time, statusText, label, launcher, flags, note, facts,
+        TwoLineRow(title, shown, strong, muted, waiting, depth, position, preview, time, statusText, label, launcher, bot, flags, note, facts,
             source, agentMark, place, branch, sideUnread, subagent, onLongClick, modifier.then(click), end)
         return
     }
     if (parts.card) {
-        StateCardRow(title, shown, strong, muted, waiting, depth, preview, time, statusText, label, launcher, flags, note, facts, source,
+        StateCardRow(title, shown, strong, muted, waiting, depth, preview, time, statusText, label, launcher, bot, flags, note, facts, source,
             agentMark, place, selected, sideUnread, subagent, onLongClick, modifier, press, end)
         return
     }
@@ -603,6 +605,7 @@ fun AgentRow(
                         color = if (muted) palette.ink2 else palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (bot) { Spacer(Modifier.width(Tokens.Space.xs)); JTag(stringResource(R.string.designsystem_row_bot), icon = PersonaIcons.personalAgents) }
                 if (launcher) { Spacer(Modifier.width(Tokens.Space.s - Tokens.Space.xxs)); JTag(stringResource(R.string.designsystem_tab_launcher)) }
                 flags.forEach { flag ->
                     Spacer(Modifier.width(Tokens.Space.xs))
@@ -726,7 +729,7 @@ val AgentListDisplay.summary: String @Composable get() = stringResource(when (th
  */
 @Composable
 private fun StyledTitleLine(
-    title: String, strong: Boolean, muted: Boolean, label: String?, launcher: Boolean, flags: List<RowFlag>, agentMark: AgentMarkSpec?,
+    title: String, strong: Boolean, muted: Boolean, label: String?, launcher: Boolean, bot: Boolean, flags: List<RowFlag>, agentMark: AgentMarkSpec?,
     time: String?, leading: (@Composable () -> Unit)? = null,
 ) {
     val palette = PersonaTheme.palette
@@ -741,6 +744,7 @@ private fun StyledTitleLine(
                     color = if (muted) palette.ink2 else palette.ink, maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (bot) { Spacer(Modifier.width(Tokens.Space.xs)); JTag(stringResource(R.string.designsystem_row_bot), icon = PersonaIcons.personalAgents) }
             if (launcher) { Spacer(Modifier.width(Tokens.Space.xs)); JTag(stringResource(R.string.designsystem_tab_launcher)) }
             flags.forEach { flag ->
                 Spacer(Modifier.width(Tokens.Space.xs))
@@ -768,7 +772,7 @@ private fun RowStateDot(status: Status, waiting: Boolean) {
 @Composable
 private fun TwoLineRow(
     title: String, shown: Status, strong: Boolean, muted: Boolean, waiting: Boolean, depth: Int, position: GroupPosition,
-    preview: String?, time: String?, statusText: String?, label: String?, launcher: Boolean, flags: List<RowFlag>,
+    preview: String?, time: String?, statusText: String?, label: String?, launcher: Boolean, bot: Boolean, flags: List<RowFlag>,
     note: RowNote?, facts: List<RowFact>, source: RowSource?, agentMark: AgentMarkSpec?, place: RowPlace?, branch: Boolean,
     sideUnread: RowSideUnread?, subagent: RowSubagent?, onLongClick: (() -> Unit)?, modifier: Modifier, end: (@Composable () -> Unit)?,
 ) {
@@ -791,7 +795,7 @@ private fun TwoLineRow(
     ) {
         Row(Modifier.padding(start = start, top = Tokens.Space.s, bottom = if (hasMetadata || hasSubagent) None else Tokens.Space.s), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
-                StyledTitleLine(title, strong, muted, label, launcher, flags, agentMark, time, leading = {
+                StyledTitleLine(title, strong, muted, label, launcher, bot, flags, agentMark, time, leading = {
                     Box(Modifier.width(Caret), contentAlignment = Alignment.Center) { RowStateDot(shown, waiting) }
                     Spacer(Modifier.width(TwoLineGap))
                 })
@@ -828,7 +832,7 @@ private fun TwoLineRow(
 @Composable
 private fun StateCardRow(
     title: String, shown: Status, strong: Boolean, muted: Boolean, waiting: Boolean, depth: Int, preview: String?, time: String?,
-    statusText: String?, label: String?, launcher: Boolean, flags: List<RowFlag>, note: RowNote?, facts: List<RowFact>, source: RowSource?,
+    statusText: String?, label: String?, launcher: Boolean, bot: Boolean, flags: List<RowFlag>, note: RowNote?, facts: List<RowFact>, source: RowSource?,
     agentMark: AgentMarkSpec?, place: RowPlace?, selected: Boolean, sideUnread: RowSideUnread?, subagent: RowSubagent?, onLongClick: (() -> Unit)?,
     modifier: Modifier, press: Modifier, end: (@Composable () -> Unit)?,
 ) {
@@ -852,7 +856,7 @@ private fun StateCardRow(
         verticalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.weight(1f)) { StyledTitleLine(title, strong, muted, label, launcher, flags, agentMark, time) }
+            Box(Modifier.weight(1f)) { StyledTitleLine(title, strong, muted, label, launcher, bot, flags, agentMark, time) }
             end?.invoke()
         }
         preview?.takeIf { it.isNotBlank() }?.let {

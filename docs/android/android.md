@@ -496,25 +496,41 @@ same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
   state, the count, the words. A row is as high in every language and state, so an answer never moves the list under it.
 - **A tap** opens the computer's ordinary Agent chat (`ChatRoute` of `machineId` and `sessionId`), also when the list's own
   settings leave that session out; while no list has the bot's chat, a notice says that it is not open on that computer.
-  Beside an open chat one row is lit, the one it was opened from: the bot's, or the chat's own further down.
+  Beside an open chat (in the merged sidebar and in the separate tablet/wide list) one row is lit: the bot's row when it
+  was opened from there or when the list left its Home Chat out, else the chat's own row.
+- **Home Chats and the Bot mark (#42034)**: the hub stamps bot sessions with `Session.bot` (`{"id", "name", "home"}` in
+  `core:contracts`; an absent, empty or malformed object decodes to none, so older servers behave as before). While the Bots
+  section is shown, any session with `bot.home == true` whose bot has a row in the section (`coveredBotHomesForList` in
+  `core:domain`) is left out of the Agents list everywhere — Pinned, repository/project/computer/status/to-do/direction/app/recent
+  groups (omitting groups that become empty), quick filters and their numbers, computer and hub-group chips, the directory
+  count, and Needs you on the Agents screen. Folded bot side runs stay folded under the Home Chat rather than unfolding.
+  Until the bots are loaded, or when a bot has no row in the section (its computer is filtered out, a search matches its
+  chat words instead of its name, History, or the Agent console's Running view), its chat stays reachable in the list. While
+  the Bots section is hidden (the default), or whenever a bot session remains in the list (including non-home bot chats and
+  search results, and in the Forward sheet), its row draws a neutral **Bot** tag (`JTag` with decorative
+  `PersonaIcons.personalAgents`, localized in `en`, `zh-Hans`, `ja`, spoken by TalkBack). Search matches `Session.bot.name`
+  as well as the session's title so a bot's chat is found either way.
 - **Order and filters**: the hub's order. The computer filter, the hub group and the current assistant apply; the search
   matches a bot's name and reads its conditions (`state:`, `machine:`, `since:`) as for a session; Needs you keeps the bots
-  that wait for the user, and any other quick filter leaves the section out, as History and the Agent console's Running do.
+  that wait for the user, and any other quick filter leaves the section out (while keeping All's covered Home Chats out of
+  those filtered lists and counts), as History and the Agent console's Running do.
   The heading (`AgentTreeHeader`) counts the bots and those that need the user or work, and folds them; the fold is kept on
   this phone for every grouping (`agents-bots-folded`), Collapse All and Expand All take it along, and a search opens it as
   it opens every fold.
 - **Data** (`AgentBotsRepository`): `GET /api/v1/agents/sessions`, only rows with `bot`, so no other personal Agent shows up
-  here. The last answer is kept with the pairing and drawn before any reply. It is read only while the section is on a
-  visible list: when the list appears, on the hub's `agents` event (`AgentsChangedEvent`, at most once a second), after a
-  reconnect and on pull to refresh. A failure keeps the rows; a hub without the route or without bots has no section. The
-  section joins the page after it is built (`AgentBotsState.joinTo`), so a bot's change builds no list and the list never
-  waits for it; while the list is scrolled it holds still with it, except for what starts or stops needing the user
-  (`landCritical`). Several paired hubs list their bots hub after hub (`mergedAgentBots`), the computers' ids carrying the
-  group's suffix and the bot's own id, which its hue goes by, left as it is.
-- Tests: `AgentBotsContractTest`, `HttpAgentBotsTest`, `AgentBotsRepositoryTest`, `AgentBotsTest` (`core:domain`),
+  here. The last answer is kept with the pairing and drawn before any reply; `AgentBots.restored` coordinates cold-start
+  disk restore with `AgentsViewModel` so a cached bot never flashes in the session list before moving to Bots. It is read
+  only while the section is on a visible list: when the list appears, on the hub's `agents` event (`AgentsChangedEvent`, at
+  most once a second), after a reconnect and on pull to refresh. A failure keeps the rows; a hub without the route or
+  without bots has no section. `AgentBotsState` combines atomically inside `AgentsViewModel.projectedPage`, reusing cached
+  list projections (`ListBuildCacheKey`) when only a bot's display fields or fold change so display updates build no list
+  and the list never waits for a slow bot flow; while the list is scrolled it holds still with it, except for what starts
+  or stops needing the user (`landCritical`). Several paired hubs list their bots hub after hub (`mergedAgentBots`), the
+  computers' ids carrying the group's suffix and the bot's own id, which its hue goes by, left as it is.
+- Tests: `ModelsTest`, `AgentBotsContractTest`, `HttpAgentBotsTest`, `AgentBotsRepositoryTest`, `AgentBotsTest` (`core:domain`),
   `AgentsBotsTest`, `AgentsBotsUiTest`, `GroupAgentBotsTest`; screenshots `AgentsBotsShotsTest` (every style, light and dark,
-  phone and wide window, folded, one bot and twelve, one without an open chat, zh-Hans and ja, large text, in
-  `build/bots-shots/`).
+  phone and wide window, folded, one bot and twelve, one without an open chat, zh-Hans and ja, Chinese bot Home Chats shown
+  and hidden, large text, in `build/bots-shots/`).
 
 ## Orca worktrees: create, rename and delete (#17054)
 
