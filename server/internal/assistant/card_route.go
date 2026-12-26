@@ -189,13 +189,13 @@ func (s *Service) dispatchForCard(ctx context.Context, ix proto.Interaction) (di
 		return "", false
 	}
 	parent, answerable := s.nativeCodexRoute(ctx, ix)
-	// The node of a shared Codex takes a supervisor's decision for a permission that it verified or offered. The rest is the
-	// owner's, who sees it at once: a supervisor's answer would look given here and never arrive.
+	// The node of a shared Codex takes a supervisor's decision for a permission that it verified or offered. Its questions and
+	// plans are the owner's: a supervisor's answer would look given here and never arrive (resolveAnswerAt refuses it).
 	ownerOnly = parent == "" && cardpolicy.CodexObserverCard(ix)
 	if ownerOnly && ix.Kind == proto.IxPermission && (!answerable || !s.dispatchedAgent(ctx, machine, session)) {
 		return "", true
 	}
-	ownerOnly = ownerOnly && ix.Kind != proto.IxPermission
+	ownerOnly = ownerOnly && (ix.Kind == proto.IxQuestion || ix.Kind == proto.IxPlan)
 	if s.dispatchedAgent(ctx, machine, session) {
 		return session, ownerOnly
 	}

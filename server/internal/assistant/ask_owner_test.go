@@ -348,7 +348,7 @@ func TestNativeCodexChildCardFollowsDirectionTask(t *testing.T) {
 	}
 	answer := func(caller string, ix proto.Interaction, session string) error {
 		_, err := runJSON(t, e.s, caller, "interaction_answer", map[string]any{"machine": ix.MachineID, "session_id": session,
-			"interaction_id": ix.ID, "allow": true, "reason": "This is within the task scope."})
+			"interaction_id": ix.ID, "allow": true, "answers": map[string]string{"用哪个分支？": "main"}, "reason": "This is within the task scope."}) // i18n-ignore: askQuestion's
 		return err
 	}
 	ix := askPermission("ix_native_child_approval", child.SessionID)
