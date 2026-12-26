@@ -89,6 +89,8 @@ export interface OutboxEntry {
    *  on its way the line stands in for its bubble; it says nothing of how the send ends (#41269). Given back once the
    *  hub says the message did not go in. This page's only, not kept. */
   inChat?: string;
+  /** Still on its way, and the line it stood behind turned out another message's: it has its bubble again. */
+  freed?: boolean;
   /** Why the computer sent the owner's message through a Claude session's message inbox (relay_reason): an uncertain
    *  one whose session runs an older Persona plugin says what fixes it. */
   relay?: string;
@@ -174,6 +176,7 @@ const wentIn = (e: OutboxEntry): boolean =>
 
 /** On its way, or just taken, and its words are in the chat: no bubble beside them. */
 export const standsInChat = (e: OutboxEntry): boolean => e.inChat !== undefined && e.state !== "failed";
+const stoodInChat = (e: OutboxEntry): boolean => standsInChat(e) || Boolean(e.freed && e.state === "sending");
 
 /** What stays once the transcript moved: arrived ones go (one copy each); slash commands still fast-settle past
  *  SENT_GRACE_MS, whereas accepted user messages that have not echoed past SENT_GRACE_MS degrade in place to an
@@ -191,6 +194,9 @@ export function settle(
   isDeliveredWorking?: (e: OutboxEntry) => boolean,
   others: Sent[] = [],
 ): OutboxEntry[] {
+  // The hub tied the line one stood behind to another message: it waits for its own again.
+  const whose = new Map(users.flatMap((u) => u.id && u.client_msg_id ? [[u.id, u.client_msg_id]] : []));
+  list = list.map((e) => e.inChat && !e.wordsOnly && (whose.get(e.inChat) ?? e.id) !== e.id ? { ...e, inChat: undefined, freed: true } : e);
   const mine = list.filter((e) => e.inChat === undefined && !e.cancelled && (e.state !== "failed" || (!e.newId && (e.restored || e.inDoubt) && wentIn(e))));
   const shown = new Map<OutboxEntry, Seen>();
   // the oldest first among all of this page's: a line that answers one of `others` is left for it
@@ -406,6 +412,8 @@ export function settleOutbox(mid: string, sid: string, users: Seen[], composer: 
       settleMessageEcho(mid, sid, e.id);
     }
     write(key, after);
+    // A line that turned out another message's stays taken, also for a view of the chat that has not heard whose it is.
+    for (const e of before) if (e.inChat && after.some((x) => x.id === e.id && x.inChat !== e.inChat)) claimedLines(mid, sid).add(e.inChat);
   }
   for (const e of after) if (e.delivered && e.takenAt) {
     void import("./outbox-receipts").then(({ takenAfter }) => takenAfter(mid, sid, e, users)).then((before) => {
@@ -423,17 +431,17 @@ export function keepInChat(mid: string, sid: string, sent: Omit<OutboxEntry, "st
   settleMessageEcho(mid, sid, sent.id, false, false);
 }
 
-/** A composer's message that stood in the chat (keepInChat) goes back to the composer, which draws it again. */
+/** A composer's message kept here while it was on its way (keepInChat) goes back to the composer, which draws it again. */
 export function takeFromChat(mid: string, sid: string, id: string) {
   const key = outboxKey(mid, sid);
-  if (list(key).some((e) => e.id === id && standsInChat(e))) setOutbox(key, list(key).filter((e) => e.id !== id));
+  if (list(key).some((e) => e.id === id && stoodInChat(e))) setOutbox(key, list(key).filter((e) => e.id !== id));
 }
 
-/** Nobody here hears how a message that stands in the chat ended (another assistant was chosen meanwhile): its bubble
- *  comes back unsure, and its receipt is asked. */
+/** Nobody here hears how a message on its way ended (another assistant was chosen meanwhile): its bubble says that it is
+ *  unsure, and its receipt is asked. */
 export function doubtInChat(mid: string, sid: string, id: string) {
   const e = outboxEntry(mid, sid, id);
-  if (e && standsInChat(e)) keepFailed(mid, sid, e, new ApiError(502, "", { delivered: "unknown" }));
+  if (e && stoodInChat(e)) keepFailed(mid, sid, e, new ApiError(502, "", { delivered: "unknown" }));
 }
 
 /** Promotes an accepted ChatView pending bubble that went past SENT_GRACE_MS without a transcript echo into an
@@ -673,7 +681,7 @@ export function acceptOutgoing(key: string, id: string, acceptedAt = Date.now())
 
 export function forgetOutgoing(key: string, id: string) {
   keptRevision++;
-  if (list(key).some((e) => e.id === id && e.inChat !== undefined)) setOutbox(key, list(key).filter((e) => e.id !== id));
+  if (list(key).some((e) => e.id === id && (e.inChat !== undefined || stoodInChat(e)))) setOutbox(key, list(key).filter((e) => e.id !== id));
   const storageKey = keptKey(key, id);
   keptImages.delete(storageKey);
   keptImageOnly.delete(storageKey);
@@ -1186,7 +1194,7 @@ export function retryOutboxEntry(mid: string, sid: string, id: string, clearDraf
   // on the old receipt, so this ordinary Retry is a new operation.
   const retryId = resend || e.newId ? uuid() : e.id;
   const selection = retryId !== e.id ? retrySelection(mid, sid, e) : { launcher: e.launcher, model: e.model };
-  const next: OutboxEntry = { ...e, ...clearFailure, ...clearAutoCheck, ...selection, id: retryId, newId: false, inDoubt: undefined, delivered: undefined, cancelled: undefined, takenAt: undefined, rowAt: undefined, before: undefined, unconfirmedEcho: undefined, inChat: retryId === e.id ? e.inChat : undefined, asked: undefined, checkFailed: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
+  const next: OutboxEntry = { ...e, ...clearFailure, ...clearAutoCheck, ...selection, id: retryId, newId: false, inDoubt: undefined, delivered: undefined, freed: undefined, cancelled: undefined, takenAt: undefined, rowAt: undefined, before: undefined, unconfirmedEcho: undefined, inChat: retryId === e.id ? e.inChat : undefined, asked: undefined, checkFailed: undefined, state: "sending", acceptedAt: undefined, at: Date.now() };
   const flight = beginMessageSend(mid, sid, next.id, next.text, { hasImages: next.images.length > 0 });
   noteWritten(next.id, next.at);
   write(key, list(key).map((x) => (x.id === id ? next : x)));
@@ -1248,7 +1256,11 @@ const credentialChanged = credentialChangeTracker();
 onCredentialChange(() => {
   // Keep durable words/op ids for recovery, but no private memory or in-page restore marks cross a credential boundary.
   const clearImages = credentialChanged();
-  for (const key of Object.keys(getState().outbox)) setOutbox(key, []);
+  // One that stood behind a line of the chat is not brought back as unsent: the line can be its own.
+  for (const [key, entries] of Object.entries(getState().outbox)) {
+    for (const e of entries) if (standsInChat(e)) forgetOutgoing(key, e.id);
+    setOutbox(key, []);
+  }
   for (const memory of [restored, claimedBy, lastUsers, wentInIds, written, sendTurns, keptImages, keptImageOnly, rechecks, homes, hydratingImages]) memory.clear();
   if (clearImages) void clearPayloadImages();
 });

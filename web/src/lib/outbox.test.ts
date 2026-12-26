@@ -132,6 +132,20 @@ describe("which bubbles stay", () => {
     expect(settle(kept, [{ id: "u4", text: "ordinary message", images: [] }], 1000).map((e) => e.id)).toEqual(["a", "b", "c"]);
   });
 
+  it("gives a line back to the message the hub ties it to, and the one that stood behind it waits for its own (#41269)", () => {
+    const claimed = new Set<string>();
+    const [a, b] = ["a", "b"].map((id, i) => entry({ id, text: "Continue", state: "sending", at: 1000 + i }));
+    const line = { id: "u1", text: "Continue", images: [], ts: "" };
+    const stood = settle([a, b], [line], 2000, claimed);
+    expect(stood.map((e) => [e.id, e.inChat])).toEqual([["a", "u1"], ["b", undefined]]);
+    const freed = settle(stood, [{ ...line, client_msg_id: "b" }], 2000, claimed);
+    expect(freed.map((e) => [e.id, e.inChat])).toEqual([["a", undefined]]);
+    // the hub took it: it stays until its own line, and another one with the words can be that
+    const taken = freed.map((e) => ({ ...e, state: "sent" as const, acceptedAt: 2000 }));
+    expect(settle(taken, [{ ...line, client_msg_id: "b" }], 3000, claimed).map((e) => e.id)).toEqual(["a"]);
+    expect(settle(taken, [{ ...line, client_msg_id: "b" }, { ...line, id: "u2" }], 3000, claimed)).toEqual([]);
+  });
+
   it("does not fast-settle a lost-image command before image hydration can finish", () => {
     const at = 1000 - SENT_GRACE_MS;
     const lost = entry({ id: "lost-command", text: "/compact", at, acceptedAt: at, lostImages: true });

@@ -122,6 +122,8 @@ const ANSWERS = {
   unsure: { status: 502, body: { error: "no answer in time", delivered: "unknown" } },
   held: { status: 409, body: { error: "held", delivered: "unknown", code: "peer_held" } },
   "waits for ultracode": { status: 409, body: { error: "ultracode queued", delivered: "none", code: "ultracode_pending" } },
+  kept: { status: 202, body: { delivered: "later" } },
+  "switch refused": { status: 409, body: { error: "the launcher is gone", delivered: "none", code: "switch_launcher_missing" } },
   dropped: { cut: true },
   down: { status: 503, body: { error: "restarting" } },
 };
@@ -310,6 +312,110 @@ describe("words found while a message was on its way", () => {
   });
 });
 
+describe("the hub ties the line a message stood behind to another one, sent elsewhere with the same words", () => {
+  const FROM = { "the composer": () => send(), "another page": () => sendFromAnotherPage() };
+  const tieToOther = () => write(line(14, "user", WORDS, 0, { client_msg_id: "somebody-else" }));
+  /** What each send shows once the line is not its own any more: right away, and after what comes next. */
+  const NEXT: [string, () => Promise<void>, string[]][] = [
+    ["nothing yet", async () => {}, ["sending"]],
+    ["it went in, and its line is still to come", async () => { await answer("taken"); }, ["sending"]],
+    ["it went in, with its own line", async () => { await answer("taken"); await words({ client_msg_id: sentId() }); }, []],
+    ["it went in, with a line the hub does not tie", async () => { await answer("taken"); await words(); }, []],
+    ["it went in, and no line ever comes", async () => { receipt = RECEIPTS["not sure"]; await answer("taken"); await settled(75_000); }, [WAITS]],
+    ["its own line comes before the answer", async () => { await words({ client_msg_id: sentId() }); await answer("taken"); }, []],
+    ["another line with the words before the answer", async () => { await words(); await answer("taken"); }, []],
+    ["it was refused", async () => { await answer("refused"); }, [LOST]],
+    ["nobody can say", async () => { receipt = RECEIPTS["not sure"]; await answer("unsure"); }, [UNSURE]],
+    ["the hub never had it", async () => { await answer("dropped"); await settled(5_000); }, [LOST]],
+    ["the assistant keeps it for later", async () => { await answer("kept"); }, []],
+    ["another assistant was chosen meanwhile", async () => { receipt = RECEIPTS["not sure"]; await act(async () => chooseManager("other")); await answer("taken"); await settled(5_000); }, [UNSURE]],
+  ];
+  it.each(Object.keys(FROM).flatMap((from) => NEXT.map(([name, next, want]) => [from, name, next, want] as const)))("sent from %s, %s", async (from, _, next, want) => {
+    await open();
+    await FROM[from as keyof typeof FROM]();
+    await words();
+    expect(shown()).toEqual([]);
+    await tieToOther();
+    await next();
+    expect(shown()).toEqual(want);
+  });
+});
+
+it("a send whose words go back to the box leaves no bubble, also once its line was another message's", async () => {
+  await open();
+  await send();
+  await words();
+  await write(line(14, "user", WORDS, 0, { client_msg_id: "somebody-else" }));
+  expect(shown()).toEqual(["sending"]);
+  await answer("switch refused");
+  expect(shown()).toEqual([]);
+  expect(host.querySelector<HTMLTextAreaElement>("[data-chat-dock] textarea")!.value).toBe(WORDS);
+});
+
+it("it stays free of the line in a view of the chat that has not heard whose it is", async () => {
+  await open();
+  await sendFromAnotherPage();
+  await words();
+  const [untied, tied] = [{}, { client_msg_id: "somebody-else" }].map((more) => [{ id: "line-14#0", text: WORDS, images: [], ts: new Date().toISOString(), ...more }]);
+  const now = () => (store.getState().outbox[`${MID}/${SID}`] ?? []).map((e) => e.inChat);
+  const seen = [];
+  for (let i = 0; i < 4; i++) for (const view of [tied, untied]) { await act(async () => outbox.settleOutbox(MID, SID, view)); seen.push(now()); }
+  expect(seen).toEqual(seen.map(() => [undefined]));
+});
+
+/** The same words from a phone and from this page within a second: two lines, in either order, each tied by the hub to its
+ *  message as it is written, later, or never. */
+describe("the same words sent here and on a phone at the same moment", () => {
+  type Tie = "at once" | "before the answer" | "after the answer" | "never";
+  const TIES: Tie[] = ["at once", "before the answer", "after the answer", "never"];
+  const rows = (["the phone's", "this page's"] as const).flatMap((first) => TIES.flatMap((phone) => TIES.flatMap((own) =>
+    (["taken", "refused", "unsure"] as const).filter((how) => how !== "refused" || own === "at once").map((how) => [first, phone, own, how] as const))));
+  it.each(rows)("%s line first; the phone's tied %s, this page's %s; %s", async (first, phone, own, how) => {
+    await open();
+    await send();
+    receipt = RECEIPTS["not sure"];
+    const lines = { phone: { n: first === "the phone's" ? 14 : 15, id: "sent-from-the-phone", tie: phone }, own: { n: first === "the phone's" ? 15 : 14, id: sentId(), tie: own } };
+    // a refused message has no line of its own
+    const both = Object.values(lines).filter((l) => l !== lines.own || how !== "refused").sort((x, y) => x.n - y.n);
+    const put = (l: typeof lines.own, tied: boolean) => write(line(l.n, "user", WORDS, 0, tied ? { client_msg_id: l.id } : {}));
+    for (const l of both) await put(l, l.tie === "at once");
+    for (const l of both) if (l.tie === "before the answer") await put(l, true);
+    await answer(how);
+    for (const l of both) if (l.tie === "after the answer") await put(l, true);
+    await settled(75_000);
+    // refused: it says so. The hub said it went in, or whose line is whose: its line is there and no bubble beside it.
+    // Nobody can say, and the hub never tied a line to it: the words can be the phone's, so it stays unsure.
+    const want = how === "refused" ? [LOST] : how === "taken" || own !== "never" ? [] : [UNSURE];
+    expect(shown()).toEqual(want);
+    await reload();
+    expect(shown()).toEqual(want);
+  });
+
+  const late = (["at once", "before the answer", "after the answer", "never"] as Tie[]).flatMap((phone) => (["at once", "later", "never"] as const).flatMap((own) =>
+    (["taken", "unsure"] as const).map((how) => [phone, own, how] as const)));
+  it.each(late)("the phone's line, tied %s, long before this page's, tied %s; %s", async (phone, own, how) => {
+    await open();
+    await send();
+    receipt = RECEIPTS["not sure"];
+    const phones = (tied: boolean) => write(line(14, "user", WORDS, 0, tied ? { client_msg_id: "sent-from-the-phone" } : {}));
+    const mine = (tied: boolean) => write(line(15, "user", WORDS, 0, tied ? { client_msg_id: sentId() } : {}));
+    await phones(phone === "at once");
+    if (phone === "before the answer") await phones(true);
+    const known = phone === "at once" || phone === "before the answer";
+    expect(shown()).toEqual(known ? ["sending"] : []);
+    await answer(how);
+    // taken, and the only line may be its own: no bubble beside it, as far as anybody can tell
+    expect(shown()).toEqual(how === "unsure" ? [UNSURE] : known ? ["sending"] : []);
+    if (phone === "after the answer") await phones(true);
+    await mine(own === "at once");
+    if (own === "later") await mine(true);
+    const want = how === "taken" || own !== "never" ? [] : [UNSURE];
+    expect(shown()).toEqual(want);
+    await reload();
+    expect(shown()).toEqual(want);
+  });
+});
+
 describe("who keeps a message's id, a line or a page", () => {
   it("a Retry by its id sends nothing once its receipt said it went in", async () => {
     await open();
@@ -389,6 +495,20 @@ describe("who keeps a message's id, a line or a page", () => {
     await answer("refused");
     expect(shown()).toEqual([]);
     expect(store.getState().outbox[`${MID}/${SID}`] ?? []).toEqual([]);
+  });
+
+  it.each((["the composer", "another page"] as const).flatMap((from) => (["taken", "refused", "unsure"] as const).flatMap((how) => (["", ", and are another message's"] as const).map((then) => [from, how, then] as const))))(
+    "signed in again while one sent from %s was on its way (%s), its words already there%s: only one known to have no line is kept, as unsent", async (from, how, then) => {
+    await open();
+    await (from === "the composer" ? send() : sendFromAnotherPage());
+    await words();
+    if (then) await write(line(14, "user", WORDS, 0, { client_msg_id: "somebody-else" }));
+    await act(async () => setToken("another"));
+    await settled();
+    await answer(how);
+    await settled(5_000);
+    expect(shown()).toEqual(then ? [LOST] : []);
+    expect(store.getState().outbox[`${MID}/${SID}`] ?? []).toHaveLength(then ? 1 : 0);
   });
 
   it("one settles in both views of its chat", async () => {
