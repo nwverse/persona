@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 // The sidebar's pages as arranged in Settings › General › Sidebar pages: the order, the list and More, the defaults for new pages.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { adoptSidebarPrefs, arrangePages, arrangeSections, clearPageGroup, EXTENSION_CAP, getSidebarPrefs, ordered, parsePrefs, resetSidebarPrefs, setPageGroup, setPageShown, TOP_PAGES, type SidebarPrefs } from "./sidebar-pages";
+import { adoptSidebarPrefs, arrangePages, arrangeSections, clearPageGroup, EXTENSION_CAP, getSidebarPrefs, ordered, parsePrefs, projectLegacyHealthOmitted, resetSidebarPrefs, setPageGroup, setPageShown, TOP_PAGES, type SidebarPrefs } from "./sidebar-pages";
+import { getHiddenNavPages, resetHiddenNavPages, setNavPageHidden, toggleNavPageHidden } from "./sidebar-display";
 import { inList, movePage, setPageOrder, showTurnedOnPage } from "./sidebar-page-more";
 
 const NONE: SidebarPrefs = { order: [], shown: [], hidden: [] };
@@ -242,5 +243,29 @@ describe("legacy 'health' sidebar preferences projection (#41609)", () => {
     expect(overridden.more.map((p) => p.k)).toContain("p:health/home");
     // Original stored prefs object is never mutated.
     expect(prefs.order).toEqual(["home", "health", "inbox", "routines"]);
+  });
+
+  it("projects legacy 'health' omission onto 'p:health/home' and lets explicit choices or restore win", () => {
+    const pages = [{ k: "home" }, { k: "inbox" }, { k: "p:health/home" }];
+    const omitted = new Set(["health"]);
+    const hiddenByLegacy = arrangeSections(pages, NONE, omitted);
+    expect(hiddenByLegacy.sections.flatMap((s) => s.pages).map((p) => p.k)).not.toContain("p:health/home");
+    expect(hiddenByLegacy.more.map((p) => p.k)).not.toContain("p:health/home");
+    expect(hiddenByLegacy.keys).not.toContain("p:health/home");
+    // Raw omitted set is never mutated.
+    expect([...omitted]).toEqual(["health"]);
+    // An explicit placement for p:health/home overrides the legacy omission fallback.
+    const explicitlyShown = arrangeSections(pages, { ...NONE, shown: ["p:health/home"] }, omitted);
+    expect(explicitlyShown.sections.flatMap((s) => s.pages).map((p) => p.k)).toContain("p:health/home");
+    expect(projectLegacyHealthOmitted(["home", "p:health/home"], NONE, omitted)?.has("p:health/home")).toBe(true);
+
+    // Local hidden-pages toggle/restore for p:health/home clears legacy "health" cleanly.
+    resetHiddenNavPages();
+    setNavPageHidden("health", true);
+    expect(getHiddenNavPages().has("health")).toBe(true);
+    toggleNavPageHidden("p:health/home");
+    expect(getHiddenNavPages().has("health")).toBe(false);
+    expect(getHiddenNavPages().has("p:health/home")).toBe(false);
+    resetHiddenNavPages();
   });
 });

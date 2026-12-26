@@ -24,9 +24,13 @@ vi.hoisted(() => {
 });
 
 import { initI18n } from "../../i18n";
+import { feedCacheScope, scopedKey } from "../../lib/feed-cache";
 import { loadPages } from "../../lib/lazy-page";
+import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { defaultReplyMode } from "../../lib/reply-translation-mode";
 import { writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
+import { resetStartPage, setStartPage } from "../../lib/start-page";
+import { getState, reset as resetStore } from "../../lib/store";
 import { getTranslatePrefs } from "../../lib/translate";
 import { SettingsV2Shell } from "./SettingsV2Shell";
 
@@ -452,5 +456,40 @@ describe("Settings v2 GeneralPage", () => {
     expect(dialog!.textContent).toContain("Phone Console");
     expect(dialog!.textContent).toContain("This template came from a link");
     expect(dialog!.querySelector("[data-template-items]")?.textContent).toContain("Phone navigation");
+  });
+
+  it("resolves legacy saved 'health' start page to standalone p:health/home in Settings v2 Start & Main Chat", async () => {
+    setRosterDefault("assistant");
+    Object.assign(getState(), { conn: "online", features: ["extension_ui_slots"] });
+    const cacheKey = scopedKey(feedCacheScope(), "ext-places:assistant")!;
+    localStorage.setItem(
+      cacheKey,
+      JSON.stringify([
+        { extension: "health", extension_name: "Health", id: "home", title: "Health", placement: "nav_page", icon: "heart" },
+      ]),
+    );
+    setStartPage("health");
+    try {
+      history.replaceState(null, "", "/settings?tab=general");
+      await act(async () => {
+        root.render(
+          <Suspense fallback={null}>
+            <SettingsV2Shell onToggleSidebar={() => {}} />
+          </Suspense>,
+        );
+      });
+      await flush();
+      await revealGroup("start-page");
+
+      const row = host.querySelector<HTMLElement>('[data-settings-row="open-on"]')!;
+      const select = row.querySelector<HTMLSelectElement>("select")!;
+      expect(select.value).toBe("p:health/home");
+      expect([...select.options].some((o) => o.disabled)).toBe(false);
+      expect(row.textContent).not.toContain("isn't available");
+    } finally {
+      resetStartPage();
+      resetStore();
+      resetManagerChoice();
+    }
   });
 });
