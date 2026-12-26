@@ -23,7 +23,7 @@
     "skills": [{"id": "spaces", "dir": "skills/spaces"}],
     "mcp_servers": [{
       "id": "spaces", "command": "spaces", "env": "PERSONA_SPACES_BIN",
-      "args": ["mcp"], "requires": ["mcp"], "allow": ["schema", "query", "trip_report", "trip_calendar", "trip_preview", "trip_import_preview", "trip_canceled", "trip_expenses", "trip_split_preview"]
+      "args": ["mcp"], "requires": ["mcp"], "allow": ["schema", "query", "trip_report", "trip_calendar", "trip_preview", "trip_import_preview", "trip_canceled", "trip_expenses", "trip_split_preview", "trip_statement"]
     }]
   }
 }
