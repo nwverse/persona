@@ -367,6 +367,7 @@ describe("the model panel", () => {
     const gpt = row("GPT");
     expect(gpt.getAttribute("aria-disabled")).toBe("true");
     expect(gpt.title).toBe("需要新开对话");
+    expect(gpt.querySelector<HTMLElement>(".truncate")?.title).toBe("");
     expect(document.body.querySelectorAll('[data-panel-section="provider"]')[1]?.textContent).toContain("需要新开对话");
     act(() => gpt.click());
     key(gpt, "Enter");
@@ -785,7 +786,8 @@ describe("launcher-first acceptance #10249", () => {
     expect(rows()).toHaveLength(1);
     expect(rows()[0].textContent).toContain("north");
     expect(rows()[0].textContent).toContain("Team gateway");
-    expect(rows()[0].textContent).toContain("vendor/model-a");
+    expect(rows()[0].querySelector("[data-row-id]")).toBeNull();
+    expect(rows()[0].title).toBe("vendor/model-a");
   });
 
   it("search waits for unread launcher lists before claiming there are no matches", async () => {
@@ -875,7 +877,7 @@ describe("a long list", () => {
     expect(document.body.querySelector("[data-panel-more]")).toBeNull();
   });
 
-  it.each(["", "A detailed model"])("every row shows its real model id in monospace under the name and the description, whatever the screen (#26534; description: %s)", async (description) => {
+  it.each(["", "A detailed model"])("keeps model rows to two lines without [data-row-id] and exposes distinct real model IDs in tooltips and the setup flyout (#42079; description: %s)", async (description) => {
     const sw = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
     const cw = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
     // a name longer than 20 characters does not fit
@@ -897,8 +899,9 @@ describe("a long list", () => {
         providers: [
           claude({
             models: [
-              { id: long, name: "Preview Model", description, efforts: [] },
+              { id: long, name: "Preview Model", description, efforts: ["low", "high"] },
               { id: "sonnet", name: "Sonnet 5", efforts: [] },
+              { id: "neon", name: "Neon", efforts: [] },
             ],
           }),
           codex(),
@@ -906,16 +909,24 @@ describe("a long list", () => {
         state: { current: null, recommended: [] },
       });
       act(() => launcher("claude").click());
-      // the id itself, whole, is a line of its own (no launcher: the left column says it)
-      const cut = row("Preview Model").querySelector<HTMLElement>("[data-row-id]")!;
-      expect(cut.textContent).toBe(long);
-      expect(cut.className).toContain("font-mono");
-      expect(cut.className).not.toContain("hidden");
-      expect(cut.title).toBe(long);
+      const previewRow = row("Preview Model");
+      expect(previewRow.querySelector("[data-row-id]")).toBeNull();
+      expect(previewRow.title).toBe(long);
+      expect(previewRow.querySelector<HTMLElement>(".truncate")?.title).toBe(long);
+      // Customize flyout still surfaces the distinct raw model ID
+      act(() => previewRow.querySelector<HTMLButtonElement>("[data-row-customize]")!.click());
+      await flush();
+      expect(flyout()!.querySelector("[data-flyout-model-id]")?.textContent).toBe(long);
+      // A row whose id matches its display name case-insensitively adds neither a third line nor a redundant tooltip
+      const neonRow = row("Neon");
+      expect(neonRow.querySelector("[data-row-id]")).toBeNull();
+      expect(neonRow.title).toBe("");
+      expect(neonRow.querySelector<HTMLElement>(".truncate")?.title).toBe("");
       type(search(), "sonnet");
-      const short = row("Sonnet 5").querySelector<HTMLElement>("[data-row-id]")!;
-      expect(short.textContent).toBe("sonnet");
-      expect(short.className).not.toContain("hidden");
+      const sonnetRow = row("Sonnet 5");
+      expect(sonnetRow.querySelector("[data-row-id]")).toBeNull();
+      expect(sonnetRow.title).toBe("sonnet");
+      expect(sonnetRow.querySelector<HTMLElement>(".truncate")?.title).toBe("sonnet");
     } finally {
       if (sw) Object.defineProperty(HTMLElement.prototype, "scrollWidth", sw);
       if (cw) Object.defineProperty(HTMLElement.prototype, "clientWidth", cw);

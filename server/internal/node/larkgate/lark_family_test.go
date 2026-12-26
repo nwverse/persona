@@ -1,8 +1,9 @@
-package node
+package larkgate
 
 import "testing"
 
 func TestLarkCallFamilyKey(t *testing.T) {
+	w10d2WireModuleGate()
 	cases := []struct {
 		name string
 		c    larkCall
@@ -66,6 +67,7 @@ func TestLarkCallFamilyKey(t *testing.T) {
 }
 
 func TestLarkFamilyKeysDedupAndSendExclusion(t *testing.T) {
+	w10d2WireModuleGate()
 	base := larkCall{CLI: true, Method: "CLI", Path: "/base/+record-batch-create"}
 	baseRead := larkCall{CLI: true, Method: "CLI", Path: "/base/+record-list"}
 	docs := larkCall{CLI: true, Method: "CLI", Path: "/docs/+fetch"}
@@ -98,6 +100,7 @@ func TestLarkFamilyKeysDedupAndSendExclusion(t *testing.T) {
 }
 
 func TestLarkUserMessageSendActor(t *testing.T) {
+	w10d2WireModuleGate()
 	userSend := larkCall{CLI: true, Method: "CLI", Path: "/im/+messages-send", Args: []string{"im", "+messages-send", "--text", "hi"}}
 	if !larkCallUserMessageSend(userSend) {
 		t.Fatal("default actor send must be a user message send")
@@ -141,6 +144,7 @@ func TestLarkUserMessageSendActor(t *testing.T) {
 }
 
 func TestLarkFamilyKeysMixedOutboundPoison(t *testing.T) {
+	w10d2WireModuleGate()
 	base := larkCall{CLI: true, Method: "CLI", Path: "/base/+record-batch-create"}
 	docs := larkCall{CLI: true, Method: "CLI", Path: "/docs/+fetch"}
 	// A mail/comment/generic outbound anywhere poisons the whole compound card.

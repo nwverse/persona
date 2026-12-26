@@ -130,7 +130,7 @@ nonisolated extension SDKTelemetry {
     /// At launch: whether the last hello offered the SDK. It does not start here: its start holds the main thread for
     /// some 150 ms (#35649), which would hold back the first frame. It starts right after it (`firstFrameShown`); until
     /// then the app's own uncaught-exception handler and MetricKit cover a crash, and the SDK gets those reports when it
-    /// starts (`forwardKept`, `MetricKitReporter.keep`).
+    /// starts (`forwardKept`, `MetricKitReportWriter.writeUnlessReported`).
     @MainActor static func launch() {
         let on = UserDefaults.standard.bool(forKey: onKey) && !testHost
         wanted = on

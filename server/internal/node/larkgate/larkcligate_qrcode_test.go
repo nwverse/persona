@@ -1,6 +1,6 @@
 //go:build unix
 
-package node
+package larkgate
 
 import (
 	"os"

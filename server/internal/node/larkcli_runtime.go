@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -37,7 +38,7 @@ func (n *Node) larkCLIRuntimeSession(session string) bool {
 }
 
 func larkCLIOnlyCommand(cfg proto.AssistantLark, v larkVerdict, command string) bool {
-	if !larkCLIRe.MatchString(command) || len(v.Unread) > 0 {
+	if !larkgate.LarkCLIRe.MatchString(command) || len(v.Unread) > 0 {
 		return false
 	}
 	for _, c := range v.Calls {
@@ -73,14 +74,14 @@ func (n *Node) handleLarkCLIReadonlyCheck(ctx context.Context, c net.Conn, req s
 	}
 	snap := n.policySnapshot(ctx)
 	cfg, gen, valid := snap.Config(), snap.Generation(), snap.Verified()
-	if !valid || cfg.CLI == nil || larkGateRules() == nil || ctx.Err() != nil {
+	if !valid || cfg.CLI == nil || larkgate.LarkGateRules() == nil || ctx.Err() != nil {
 		return refuse("node-larkgate.readonly_unavailable")
 	}
 	bin := n.larkCLIBinIn(ctx, cfg.CLI)
 	if _, err := exec.LookPath(bin); !filepath.IsAbs(bin) || err != nil {
 		return refuse("node-larkgate.readonly_unavailable")
 	}
-	if reason := proveLarkCLIReadOnlyArgs(cfg, in.Args, n.larkCLIRiskIn(ctx, cfg, true), false, true); reason != "" {
+	if reason := larkgate.ProveLarkCLIReadOnlyArgs(cfg, in.Args, n.larkCLIRiskIn(ctx, cfg, true), false, true); reason != "" {
 		return refuse(reason)
 	}
 	reply := n.larkCLIReadonlyReply(ctx, cfg, gen, bin)
@@ -95,10 +96,10 @@ func (n *Node) larkCLIReadonlyReply(ctx context.Context, cfg proto.AssistantLark
 	n.observeAssistantLarkTransport()
 	snap := n.policy.Snapshot()
 	if !snap.Verified() || snap.Generation() != gen ||
-		larkGateRules() == nil || ctx.Err() != nil {
+		larkgate.LarkGateRules() == nil || ctx.Err() != nil {
 		return nodeproto.CLIApproval{}
 	}
-	return nodeproto.CLIApproval{Allow: true, Bin: bin, Prefix: larkCLIProfile(cfg.CLI)}
+	return nodeproto.CLIApproval{Allow: true, Bin: bin, Prefix: larkgate.LarkCLIProfile(cfg.CLI)}
 }
 
 // serveLarkCLIApproval uses the lease's session and latched space/remote context.
@@ -120,12 +121,12 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 	if n.assistantLarkInvalid() || cfg.CLI == nil || len(in.Args) == 0 {
 		return
 	}
-	c, reason, known := parseLarkCLIArgs(in.Args, n.larkCLIRisk(cfg), key.remote || n.isRemoteRuntimeSession(key.session), true)
+	c, reason, known := larkgate.ParseLarkCLIArgs(in.Args, n.larkCLIRisk(cfg), key.remote || n.isRemoteRuntimeSession(key.session), true)
 	if reason != "" {
 		reply.Reason = reason
 		return
 	}
-	if reason := larkInvalidClientIDReason(c); reason != "" {
+	if reason := larkgate.LarkInvalidClientIDReason(c); reason != "" {
 		reply.Reason = reason
 		return
 	}
@@ -137,7 +138,7 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 	}
 	decision := "confirm"
 	if known {
-		decision = larkDecision(cfg, c)
+		decision = larkgate.LarkDecision(cfg, c)
 	}
 	if decision == "deny" {
 		reply.Reason = i18n.T(i18n.From(r.Context()), "node-larkgate.runtime_denied")
@@ -152,40 +153,40 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 	mode, _ := n.modesOf(key.session)
 	guest, _, _, _, _ := n.guestSessionInfo(key.session, in.Cwd)
 	bypass := !confirmWrites && mode == proto.ModeBypass && origin != originInbox && !guest
-	if confirmWrites && (!known || !larkCallRead(cfg.Gates, c)) {
+	if confirmWrites && (!known || !larkgate.LarkCallRead(cfg.Gates, c)) {
 		decision = "confirm"
 	}
-	if bypass && origin != originInbox && decision != "allow" && !larkCallUserMessageSend(c) {
+	if bypass && origin != originInbox && decision != "allow" && !larkgate.LarkCallUserMessageSend(c) {
 		decision = "allow" // Full access means no approval cards (#25228); deny rules and Inbox limits refused above
 	}
 	if decision != "allow" && n.isAssistantSession(key.session) && !n.isDispatchReadonly(key.session) && !n.taintEnforcesSession(key.session) &&
-		larkgateport.AllowsLarkCLIApproval(cfg.Policy, mode, guest, key.remote || n.isRemoteRuntimeSession(key.session), origin == originInbox, larkCallUserMessageSend(c), known && larkCallRead(cfg.Gates, c)) {
+		larkgateport.AllowsLarkCLIApproval(cfg.Policy, mode, guest, key.remote || n.isRemoteRuntimeSession(key.session), origin == originInbox, larkgate.LarkCallUserMessageSend(c), known && larkgate.LarkCallRead(cfg.Gates, c)) {
 		decision = "allow"
 	}
 	if decision != "allow" {
 		lang := i18n.From(r.Context())
 		v := larkVerdict{Calls: []larkCall{c}, Unknown: !known}
-		ix := proto.Interaction{SessionID: key.session, Cwd: in.Cwd, ExecutionCwd: in.Cwd, Kind: proto.IxPermission, ToolName: callTitle(cfg.Gates, c), CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC()}
+		ix := proto.Interaction{SessionID: key.session, Cwd: in.Cwd, ExecutionCwd: in.Cwd, Kind: proto.IxPermission, ToolName: larkgate.CallTitle(cfg.Gates, c), CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC()}
 		ix.ToolInput, _ = json.Marshal(map[string]any{"command": command})
-		ix.GatedCommand = summarizeGatedCommand(cfg.Gates, v, command)
+		ix.GatedCommand = larkgate.SummarizeGatedCommand(cfg.Gates, v, command)
 		contexts := n.larkCardContexts(r.Context(), cfg, []larkCall{c})
-		ix.Summary = larkSummaryWithContext(cfg.Gates, []larkCall{c}, contexts, lang)
+		ix.Summary = larkgate.LarkSummaryWithContext(cfg.Gates, []larkCall{c}, contexts, lang)
 		if known {
-			ix.MessagePreview = larkMessagePreviewForCalls(cfg, []larkCall{c}, contexts)
+			ix.MessagePreview = larkgate.LarkMessagePreviewForCalls(cfg, []larkCall{c}, contexts)
 		}
-		ix.WriteOperation = larkKnownWrite(c)
-		ix.OutwardWrite = !known || larkCallOutwardWrite(cfg.Gates, c)
-		describeLarkDownloadApproval(&ix, cfg.Gates, v, command, false, lang)
+		ix.WriteOperation = larkgate.LarkKnownWrite(c)
+		ix.OutwardWrite = !known || larkgate.LarkCallOutwardWrite(cfg.Gates, c)
+		larkgate.DescribeLarkDownloadApproval(&ix, cfg.Gates, v, command, false, lang)
 		// Every outbound emit (including the documented --as bot shortcut) is excluded from a route-only session
-		// Always key: larkPattern carries no --as actor, so a remembered bot route must not later cover --as user.
+		// Always key: LarkPattern carries no --as actor, so a remembered bot route must not later cover --as user.
 		// Guests never persist either scope.
-		if known && !confirmWrites && !bypass && !guest && !c.IsCLIResourceDownload() && !larkCallOutboundMessage(c) {
-			ix.AlwaysKeys = []string{"lark:" + larkPattern(c)}
+		if known && !confirmWrites && !bypass && !guest && !c.IsCLIResourceDownload() && !larkgate.LarkCallOutboundMessage(c) {
+			ix.AlwaysKeys = []string{"lark:" + larkgate.LarkPattern(c)}
 		}
 		// Global command-family grants apply to owner-local assistant calls; the helper withholds the
 		// key for any message send, so a family never covers this card's send boundary.
 		if known && !confirmWrites && !guest && origin != originInbox && n.isAssistantSession(key.session) {
-			ix.FamilyKeys = larkFamilyKeys([]larkCall{c}, true)
+			ix.FamilyKeys = larkgate.LarkFamilyKeys([]larkCall{c}, true)
 		}
 		out, err := n.confirmLark(r.Context(), key.session, ix, nil, confirmWrites, cfg.OutboundVoiceGate == proto.OutboundVoiceGateModeStrict, ix.ToolName)
 		if err != nil || out.decision != "allow" {
@@ -194,9 +195,9 @@ func (n *Node) serveLarkCLIApproval(w http.ResponseWriter, r *http.Request, key 
 		}
 	}
 	reply.Bin = n.larkCLIBin(cfg.CLI)
-	reply.Prefix = larkCLIProfile(cfg.CLI)
+	reply.Prefix = larkgate.LarkCLIProfile(cfg.CLI)
 	reply.Allow = reply.Bin != "" && r.Context().Err() == nil
-	if reply.Allow && !larkCallRead(cfg.Gates, c) {
+	if reply.Allow && !larkgate.LarkCallRead(cfg.Gates, c) {
 		larkgateport.ObserveLarkCLIWrite(c.Method, c.Path, in.Args, c.Body, n.logf)
 	}
 }

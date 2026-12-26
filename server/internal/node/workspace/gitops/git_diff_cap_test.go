@@ -1,4 +1,4 @@
-package node
+package gitops
 
 import (
 	"context"
@@ -39,33 +39,33 @@ func checkCutDiff(t *testing.T, what, diff string, truncated bool) {
 }
 
 func TestGitDiffCapEndsOnWholeLine(t *testing.T) {
-	r := newReviewRepo(t, map[string]string{"notes.txt": "start\n"})
+	r := newTestReviewRepo(t, map[string]string{"notes.txt": "start\n"})
 	ctx := context.Background()
 	big := cjkLines(12000) // about 1 MB
 
 	r.write("notes.txt", big)
-	d, err := r.node.gitDiff(ctx, r.dir, "notes.txt", false)
+	diff, truncated, err := r.svc.GitDiff(ctx, r.dir, "notes.txt", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCutDiff(t, "unstaged", d["diff"].(string), d["truncated"].(bool))
+	checkCutDiff(t, "unstaged", diff, truncated)
 
 	r.git("add", "notes.txt")
-	d, err = r.node.gitDiff(ctx, r.dir, "notes.txt", true)
+	diff, truncated, err = r.svc.GitDiff(ctx, r.dir, "notes.txt", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCutDiff(t, "staged", d["diff"].(string), d["truncated"].(bool))
+	checkCutDiff(t, "staged", diff, truncated)
 
 	r.write("new.txt", big) // untracked: diff --no-index against /dev/null
-	d, err = r.node.gitDiff(ctx, r.dir, "new.txt", false)
+	diff, truncated, err = r.svc.GitDiff(ctx, r.dir, "new.txt", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkCutDiff(t, "untracked", d["diff"].(string), d["truncated"].(bool))
+	checkCutDiff(t, "untracked", diff, truncated)
 
 	r.git("commit", "-q", "-m", "Grow notes")
-	s, err := r.node.gitShow(ctx, r.dir, "HEAD")
+	s, err := r.svc.GitShow(ctx, r.dir, "HEAD")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +82,7 @@ func allocated(f func()) uint64 {
 }
 
 func TestGitDiffCapReadsOnlyTheCap(t *testing.T) {
-	r := newReviewRepo(t, map[string]string{"data.txt": "start\n"})
+	r := newTestReviewRepo(t, map[string]string{"data.txt": "start\n"})
 	ctx := context.Background()
 	huge := strings.Repeat("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n", 320000) // 20 MB
 	r.write("data.txt", huge)
@@ -90,17 +90,18 @@ func TestGitDiffCapReadsOnlyTheCap(t *testing.T) {
 	const budget = 8 << 20
 
 	for _, path := range []string{"data.txt", "other.txt"} {
-		var d map[string]any
+		var diff string
+		var truncated bool
 		var err error
-		n := allocated(func() { d, err = r.node.gitDiff(ctx, r.dir, path, false) })
+		n := allocated(func() { diff, truncated, err = r.svc.GitDiff(ctx, r.dir, path, false) })
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("git.diff %s: %.1f MB allocated for %d bytes", path, float64(n)/(1<<20), len(d["diff"].(string)))
+		t.Logf("git.diff %s: %.1f MB allocated for %d bytes", path, float64(n)/(1<<20), len(diff))
 		if n > budget {
 			t.Errorf("git.diff %s allocated %.1f MB for a capped diff, want under %d MB", path, float64(n)/(1<<20), budget>>20)
 		}
-		if !d["truncated"].(bool) {
+		if !truncated {
 			t.Errorf("git.diff %s: truncated = false", path)
 		}
 	}
@@ -109,7 +110,7 @@ func TestGitDiffCapReadsOnlyTheCap(t *testing.T) {
 	r.git("commit", "-q", "-m", "Grow data")
 	var s *GitShow
 	var err error
-	n := allocated(func() { s, err = r.node.gitShow(ctx, r.dir, "HEAD") })
+	n := allocated(func() { s, err = r.svc.GitShow(ctx, r.dir, "HEAD") })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,19 +125,19 @@ func TestGitDiffCapReadsOnlyTheCap(t *testing.T) {
 
 // A diff under the cap is git's output, byte for byte.
 func TestGitDiffCapSmallDiffUnchanged(t *testing.T) {
-	r := newReviewRepo(t, map[string]string{"a.txt": "one\ntwo\n"})
+	r := newTestReviewRepo(t, map[string]string{"a.txt": "one\ntwo\n"})
 	ctx := context.Background()
 	r.write("a.txt", "one\n二\nthree") // no newline at the end
 	want, err := git(ctx, r.dir, "--literal-pathspecs", "diff", "--no-color", "--", "a.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
-	d, err := r.node.gitDiff(ctx, r.dir, "a.txt", false)
+	diff, truncated, err := r.svc.GitDiff(ctx, r.dir, "a.txt", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d["diff"] != want || d["truncated"] != false {
-		t.Errorf("git.diff = %q (truncated %v), want %q", d["diff"], d["truncated"], want)
+	if diff != want || truncated {
+		t.Errorf("git.diff = %q (truncated %v), want %q", diff, truncated, want)
 	}
 
 	r.git("commit", "-q", "-am", "Edit a")
@@ -144,7 +145,7 @@ func TestGitDiffCapSmallDiffUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := r.node.gitShow(ctx, r.dir, "HEAD")
+	s, err := r.svc.GitShow(ctx, r.dir, "HEAD")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +155,7 @@ func TestGitDiffCapSmallDiffUnchanged(t *testing.T) {
 }
 
 func TestGitCappedCutsAtTheLastWholeLine(t *testing.T) {
-	r := newReviewRepo(t, map[string]string{"f.txt": "one\ntwo\nthree\n"})
+	r := newTestReviewRepo(t, map[string]string{"f.txt": "one\ntwo\nthree\n"})
 	ctx := context.Background()
 	for _, c := range []struct {
 		limit     int
