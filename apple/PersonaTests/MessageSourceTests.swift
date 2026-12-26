@@ -405,6 +405,58 @@ struct MessageSourceTests {
         unsafeBitCast(set, to: Enable.self)(on ? 1 : 0)
     }
 
+    /// Quote on the row of a cut message that came with an HTML page has all of its words, then the page's name. So has
+    /// Copy, on the pasteboard it was given.
+    @Test func quoteAndCopyOnACutMessageHaveAllOfItAndItsPages() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+        let board = UIPasteboard.withUniqueName()
+        defer { UIPasteboard.remove(withName: board.name) }
+        let reply = Item(id: "reply#0", seq: 2, role: "assistant", kind: .text, text: "First line")
+        let page = try JSON.decoder.decode(Item.self, from: Data(#"""
+        {"id":"reply#1","seq":2,"role":"assistant","kind":"visualization","visualization":{"path":"latency.html","title":"Latency by region"}}
+        """#.utf8))
+        let expected = whole + "\n\n" + ReplyPage.label("Latency by region")
+        let menu = MessageMenu(), hub = Hub()
+        var quoted: [String] = []
+        menu.items = { [reply, page] }
+        menu.quote = { text, _, _, _ in quoted.append(text) }
+        menu.swipeQuotes = true
+        let rest = MessageRest(read: { try await hub.read() }, words: { $0 })
+        let row = Text(verbatim: "First line")
+            .messageActionBar(id: reply.id, text: "First line", isUser: false, starItem: reply, rest: rest)
+            .environment(menu)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView: row)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let name = String(localized: "Quote")
+        func quote() -> UIAccessibilityCustomAction? {
+            RuntimeCLI.elements(matching: [:]).filter { RuntimeCLI.view(of: $0.object)?.window === window }
+                .lazy.compactMap { ($0.object.accessibilityCustomActions ?? []).first { $0.name == name } }.first
+        }
+        try await until(window) { quote() != nil }
+        let action = try #require(quote())
+        _ = action.actionHandler?(action)
+        try await until(window) { !hub.answers.isEmpty }
+        try #require(hub.answers.count == 1)
+        #expect(quoted.isEmpty)
+        hub.answer(.success(whole))
+        try await until(window) { !quoted.isEmpty }
+        #expect(quoted == [expected])
+
+        UIPasteboard.general.string = "before"
+        let bar = MessageBarInfo(id: reply.id, text: "First line", isUser: false, pending: false, starItem: reply, rest: rest)
+        try #require(MessageActionBar.actions(for: bar, menu: menu, placement: nil, pasteboard: board).first { $0.placement == .copy }).perform()
+        try await until(window) { !hub.answers.isEmpty }
+        try #require(hub.answers.count == 1)
+        hub.answer(.success(whole))
+        try await until(window) { board.string != nil }
+        #expect(board.string == expected)
+        #expect(UIPasteboard.general.string == "before")
+    }
+
     /// With collaboration roles on, a supervision message is a card: its Quote in the chat has all of the message too.
     @Test func quoteOnACutSupervisionCardHasAllOfIt() async throws {
         try automation(true)
