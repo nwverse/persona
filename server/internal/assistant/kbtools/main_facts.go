@@ -244,8 +244,23 @@ func localMainFacts(ctx context.Context, e *kb.Engine, query string) []memoryapp
 		parts := strings.Split(path, "/")
 		return len(parts) != 3 || !(parts[0] == kb.KindProject && (parts[2] == "summary.md" || parts[2] == "log.md") || parts[0] == kb.KindChat && parts[2] == "summary.md")
 	}
+	// Keep current decisions in contention when process logs fill a mixed
+	// search page. Unused summary slots go back to logs and chat summaries.
+	const candidates, summaries = 36, 16
+	projectSummary := func(path string) bool {
+		return strings.HasPrefix(path, kb.KindProject+"/") && strings.HasSuffix(path, "/summary.md")
+	}
+	hits := e.SearchTieredHits(ctx, query, summaries, func(path string) bool {
+		return skip(path) || !projectSummary(path)
+	})
+	if ctx.Err() != nil {
+		return nil
+	}
+	hits = append(hits, e.SearchTieredHits(ctx, query, candidates-len(hits), func(path string) bool {
+		return skip(path) || projectSummary(path)
+	})...)
 	var out []memoryapp.Entry
-	for _, hit := range e.SearchTieredHits(ctx, query, 36, skip) {
+	for _, hit := range hits {
 		if ctx.Err() != nil {
 			return nil
 		}

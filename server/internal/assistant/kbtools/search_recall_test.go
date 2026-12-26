@@ -1081,3 +1081,38 @@ func TestMainFactsExplicitTopicSwitch(t *testing.T) {
 		}
 	}
 }
+
+func TestMainFactsSummarySurvivesProcessFlood(t *testing.T) {
+	h := newHost(t)
+	const query = "orchard irrigation schedule"
+	if _, err := h.e.ApplyUser(kb.KindProject, "season", kb.UserUpdate{Update: kb.Update{Summary: "Thursday is the irrigation start date on the orchard schedule."}}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 40; i++ {
+		if _, err := h.e.ApplyUser(kb.KindProject, fmt.Sprintf("batch-%02d", i), kb.UserUpdate{Update: kb.Update{Summary: "Review in progress.", Log: fmt.Sprintf("Orchard irrigation schedule review step %d.", i)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recall := func() bool {
+		rows := localMainFacts(t.Context(), h.e, query)
+		if len(rows) < 30 || len(rows) > 36 {
+			t.Fatalf("unexpected flood size: %d", len(rows))
+		}
+		ranked := memoryapp.FuseMainFacts(query, rows, nil)
+		for _, row := range ranked[:min(3, len(ranked))] {
+			if strings.Contains(row.Assistant("").Text, "Thursday") {
+				return true
+			}
+		}
+		return false
+	}
+	if !recall() {
+		t.Error("process records displaced the current project summary")
+	}
+	if _, err := h.e.ApplyUser(kb.KindProject, "season", kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	if recall() {
+		t.Error("reserved summary bypassed reclassification")
+	}
+}
