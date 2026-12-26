@@ -842,3 +842,300 @@ func (b TimelineBucket) Accept(v TimelineBucketVisitor) {
 		v.VisitTimelineEntry(entry.class, entry.position)
 	}
 }
+
+// legacyTimelineFoldClassList names the seven classes historically controlled by the binary fold toggle.
+func legacyTimelineFoldClassList() []string {
+	return []string{
+		"supervision", "conversation_relay", "patrol_followup", "scheduled_task",
+		"settled_approval", "extension_info", "task_done_notice",
+	}
+}
+
+// NewLegacyTimelineFoldClassCatalog returns the seven historical fold classes in contract order.
+func NewLegacyTimelineFoldClassCatalog() TimelineClassCatalog {
+	ids := legacyTimelineFoldClassList()
+	classes := make([]TimelineClass, 0, len(ids))
+	for _, id := range ids {
+		classes = append(classes, TimelineClass{timelineClass: id})
+	}
+	return TimelineClassCatalog{timelineClassCatalog: classes}
+}
+
+// InactiveChoicePolicy decides whether pre-takeover timeline overrides survive first takeover.
+// The zero InactiveChoicePolicy is unset and rejected by takeover; parse "keep" or "discard".
+type InactiveChoicePolicy struct{ inactiveChoicePolicy string }
+
+type inactiveChoicePolicyState uint8
+
+const (
+	inactiveChoicePolicyUnknown inactiveChoicePolicyState = iota
+	inactiveChoicePolicyKeep
+	inactiveChoicePolicyDiscard
+)
+
+func (p InactiveChoicePolicy) state() inactiveChoicePolicyState {
+	switch p.inactiveChoicePolicy {
+	case "keep":
+		return inactiveChoicePolicyKeep
+	case "discard":
+		return inactiveChoicePolicyDiscard
+	default:
+		return inactiveChoicePolicyUnknown
+	}
+}
+
+func (p InactiveChoicePolicy) known() bool { return p.state() != inactiveChoicePolicyUnknown }
+func (p InactiveChoicePolicy) keep() bool  { return p.state() == inactiveChoicePolicyKeep }
+
+// Wire returns the policy spelling for the adapter.
+func (p InactiveChoicePolicy) Wire() string { return p.inactiveChoicePolicy }
+
+// ParseInactiveChoicePolicy validates "keep" or "discard".
+func ParseInactiveChoicePolicy(raw string) (out outcome.Of[InactiveChoicePolicy, Fail]) {
+	value := InactiveChoicePolicy{inactiveChoicePolicy: raw}
+	if !value.known() {
+		return out.Err(bad("inactiveChoicePolicy"))
+	}
+	return out.Ok(value)
+}
+
+// LegacyFoldState is the binary background-fold state derived from or applied to an adopted timeline.
+// The zero LegacyFoldState is unset.
+type LegacyFoldState struct{ legacyFoldState string }
+
+type legacyFoldStateKind uint8
+
+const (
+	legacyFoldStateUnknown legacyFoldStateKind = iota
+	legacyFoldStateFolded
+	legacyFoldStateExpanded
+)
+
+func (s LegacyFoldState) state() legacyFoldStateKind {
+	switch s.legacyFoldState {
+	case "folded":
+		return legacyFoldStateFolded
+	case "expanded":
+		return legacyFoldStateExpanded
+	default:
+		return legacyFoldStateUnknown
+	}
+}
+
+func (s LegacyFoldState) known() bool { return s.state() != legacyFoldStateUnknown }
+
+// IsFolded reports whether the legacy fold state is folded.
+func (s LegacyFoldState) IsFolded() bool { return s.state() == legacyFoldStateFolded }
+
+// IsExpanded reports whether the legacy fold state is expanded.
+func (s LegacyFoldState) IsExpanded() bool { return s.state() == legacyFoldStateExpanded }
+
+// Wire returns the legacy fold spelling for the adapter.
+func (s LegacyFoldState) Wire() string { return s.legacyFoldState }
+
+// ParseLegacyFoldState validates "folded" or "expanded".
+func ParseLegacyFoldState(raw string) (out outcome.Of[LegacyFoldState, Fail]) {
+	value := LegacyFoldState{legacyFoldState: raw}
+	if !value.known() {
+		return out.Err(bad("legacyFoldState"))
+	}
+	return out.Ok(value)
+}
+
+func (s LegacyFoldState) targetPosition() TimelinePosition {
+	if s.IsFolded() {
+		return TimelinePosition{timelinePosition: "inside"}
+	}
+	return TimelinePosition{timelinePosition: "outside"}
+}
+
+// TimelineAdopted reports whether the layout's shared timeline has completed takeover.
+func (l Layout) TimelineAdopted() bool {
+	return l.timeline.adoption.IsAdopted()
+}
+
+type takeOverTimeline struct {
+	revision Revision
+	digest   Digest
+	seed     TimelineSeed
+	policy   InactiveChoicePolicy
+}
+
+// NewTakeOverTimeline performs the one-time takeover from the public owner's legacy fold state to the shared timeline.
+// It must be the first command in its batch and may only be followed by timeline edit commands.
+func NewTakeOverTimeline(revision Revision, digest Digest, seed TimelineSeed, policy InactiveChoicePolicy) Command {
+	return takeOverTimeline{revision: revision, digest: digest, seed: seed, policy: policy}
+}
+
+func validateTimelineBatch(commands []Command) Fail {
+	for i, command := range commands {
+		if command == nil {
+			return denied("unknown_operation")
+		}
+		if _, isTakeOver := command.(takeOverTimeline); isTakeOver && i != 0 {
+			return bad("takeOverTimeline")
+		}
+	}
+	if _, isTakeOver := commands[0].(takeOverTimeline); isTakeOver {
+		for _, command := range commands[1:] {
+			switch command.(type) {
+			case setTimelinePosition, setTimelineScene, clearTimelineOverride:
+			default:
+				return bad("takeOverTimeline")
+			}
+		}
+	}
+	return nil
+}
+
+func cloneTimelineBuckets(buckets []TimelineBucket) []TimelineBucket {
+	if len(buckets) == 0 {
+		return nil
+	}
+	cloned := make([]TimelineBucket, len(buckets))
+	for i, bucket := range buckets {
+		cloned[i] = TimelineBucket{
+			scope:   bucket.scope,
+			entries: slices.Clone(bucket.entries),
+			scene:   bucket.scene,
+		}
+	}
+	return cloned
+}
+
+func (c takeOverTimeline) edit(layout *Layout, recommendation Recommendation) Fail {
+	if c.revision != layout.revision {
+		return reread("revision_conflict")
+	}
+	if c.digest != recommendation.digest || recommendation.timeline.baseline == nil {
+		return reread("recommendation_conflict")
+	}
+	if layout.timeline.adoption.IsAdopted() {
+		return reread("revision_conflict")
+	}
+	if !c.policy.known() {
+		return bad("takeOverTimeline")
+	}
+	baseline := cloneTimelineBuckets(recommendation.timeline.baseline)
+	if c.seed.position.known() && len(c.seed.classes) != 0 {
+		global := Scope{scope: "global"}
+		bucket := timelineBucketFrom(baseline, global)
+		for _, class := range c.seed.classes {
+			if !class.known() {
+				return bad("timelineClass")
+			}
+			entry := bucket.entry(class)
+			entry.position = opt.Some(c.seed.position)
+			bucket.entries = withTimelineEntry(entry, bucket.entries)
+		}
+		baseline = setTimelineBucket(baseline, bucket)
+	}
+	var overrides []TimelineBucket
+	if c.policy.keep() {
+		overrides = cloneTimelineBuckets(layout.timeline.overrides)
+	}
+	layout.timeline = Timeline{
+		adoption:  ParseTimelineAdoption("adopted"),
+		baseline:  baseline,
+		overrides: overrides,
+	}
+	return nil
+}
+
+// DerivedLegacyFold computes the binary legacy fold state from an adopted timeline's global effective positions.
+// If any of the seven historical fold classes is placed inside at global scope, the result is folded; otherwise expanded.
+func DerivedLegacyFold(timeline Timeline, recommendation TimelineRecommendation) (out outcome.Of[LegacyFoldState, Fail]) {
+	if !timeline.adoption.IsAdopted() {
+		return out.Err(bad("timelineAdoption"))
+	}
+	view, failure := outcome.Unpack(ProjectTimeline(timeline, recommendation, Scope{scope: "global"}))
+	if failure != nil {
+		return out.Err(failure)
+	}
+	legacy := legacyTimelineFoldClassList()
+	for _, placement := range view.timelineView {
+		if slices.Contains(legacy, placement.class.timelineClass) && placement.position.state() == timelinePositionInside {
+			return out.Ok(LegacyFoldState{legacyFoldState: "folded"})
+		}
+	}
+	return out.Ok(LegacyFoldState{legacyFoldState: "expanded"})
+}
+
+// DerivedLayoutLegacyFold computes the binary legacy fold state from a canonical layout's adopted timeline.
+func DerivedLayoutLegacyFold(layout Layout, recommendation Recommendation) (out outcome.Of[LegacyFoldState, Fail]) {
+	return DerivedLegacyFold(layout.timeline, recommendation.timeline)
+}
+
+// applyLegacyFoldTimeline applies a legacy fold write to an adopted timeline. When target matches the current derived
+// fold, the timeline is returned unchanged so fine-grained choices survive. When target differs, all seven historical
+// fold classes are moved together in the global override sheet while narrower scopes and other classes stay untouched.
+func applyLegacyFoldTimeline(timeline Timeline, recommendation TimelineRecommendation, target LegacyFoldState) (out outcome.Of[Timeline, Fail]) {
+	if !target.known() {
+		return out.Err(bad("legacyFoldState"))
+	}
+	current, failure := outcome.Unpack(DerivedLegacyFold(timeline, recommendation))
+	if failure != nil {
+		return out.Err(failure)
+	}
+	if current == target {
+		return out.Ok(Timeline{
+			adoption:  timeline.adoption,
+			baseline:  cloneTimelineBuckets(timeline.baseline),
+			overrides: cloneTimelineBuckets(timeline.overrides),
+		})
+	}
+	next := Timeline{
+		adoption:  timeline.adoption,
+		baseline:  cloneTimelineBuckets(timeline.baseline),
+		overrides: cloneTimelineBuckets(timeline.overrides),
+	}
+	global := Scope{scope: "global"}
+	bucket := next.at(next.overrides, global)
+	pos := target.targetPosition()
+	for _, rawClass := range legacyTimelineFoldClassList() {
+		class := TimelineClass{timelineClass: rawClass}
+		entry := bucket.entry(class)
+		entry.position = opt.Some(pos)
+		bucket.entries = withTimelineEntry(entry, bucket.entries)
+	}
+	next.overrides = next.withBucket(next.overrides, bucket)
+	return out.Ok(next)
+}
+
+type applyLegacyFold struct{ target LegacyFoldState }
+
+// NewApplyLegacyFold applies a legacy fold toggle to an adopted timeline using the same-value no-op / global-7-class rule.
+func NewApplyLegacyFold(target LegacyFoldState) Command {
+	return applyLegacyFold{target: target}
+}
+
+func (c applyLegacyFold) edit(layout *Layout, recommendation Recommendation) Fail {
+	next, failure := outcome.Unpack(applyLegacyFoldTimeline(layout.timeline, recommendation.timeline, c.target))
+	if failure != nil {
+		return failure
+	}
+	layout.timeline = next
+	return nil
+}
+
+// LegacyFoldPresetBucket returns the global timeline bucket placing all seven historical fold classes at target's
+// position. Preset planners use this after timeline takeover to expand legacy fold preset entries (such as compact_focus)
+// into timeline_position targets.
+func LegacyFoldPresetBucket(target LegacyFoldState) (out outcome.Of[TimelineBucket, Fail]) {
+	if !target.known() {
+		return out.Err(bad("legacyFoldState"))
+	}
+	pos := opt.Some(target.targetPosition())
+	ids := legacyTimelineFoldClassList()
+	entries := make([]TimelineEntry, 0, len(ids))
+	for _, rawClass := range ids {
+		entries = append(entries, TimelineEntry{
+			class:    TimelineClass{timelineClass: rawClass},
+			position: pos,
+		})
+	}
+	return out.Ok(TimelineBucket{
+		scope:   Scope{scope: "global"},
+		entries: entries,
+	})
+}

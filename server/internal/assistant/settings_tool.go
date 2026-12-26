@@ -73,6 +73,7 @@ type ownSetting struct {
 type ownChange struct {
 	// Batch edits only describe changes to a private snapshot. They never call apply.
 	batchProfile *reversibleSetting
+	batchEdit    func(context.Context, *Settings, settings.ProfileEdit) (func(context.Context), error)
 	stage        func(*settings.BatchRows) error
 	summary      string                   // for the assistant: the change made nothing to do
 	cardText     func(l i18n.Lang) string // what the card says, in the user's language
@@ -225,11 +226,12 @@ func (s *Service) preparedOwnChange(ctx context.Context, prepared settings.Prepa
 		reversible = &reversibleSetting{
 			before: r.RawBefore(), after: r.RawAfter(), checkRaw: r.RawCheck(),
 			current: func(v Settings) json.RawMessage { return rawCurrent(v) },
-			assign:  r.Assign(), applied: r.Applied(), afterSave: r.AfterSave(),
+			assign:  r.Assign(), applied: r.Applied(), customSave: r.CustomSave(), afterSave: r.AfterSave(),
 		}
 	} else {
 		reversible = s.settingsReversible(ctx, r.Before(), r.After(),
 			r.Current(), r.Assign(), r.Applied(), r.AfterSave())
+		reversible.customSave = r.CustomSave()
 	}
 	if restoreArgs := r.RestoreArgs(); len(restoreArgs) > 0 {
 		reversible.restoreArgs = restoreArgs
@@ -1001,7 +1003,9 @@ func (s *Service) batchSettingsHooks(call ToolCall) settings.BatchHooks {
 	).WithAtomicCommit(func(ctx context.Context, trust map[string]bool) (settings.BatchCommit, error) {
 		b := settings.BatchFrom[Settings, storedSettings](ctx)
 		return b.Prepare(trust, func(ctx context.Context) error {
-			_, err := s.updateSettingsSave(ctx, b.Assign, b.Save)
+			_, err := s.updateProfile(ctx, func(v *Settings, w settings.ProfileEdit) error {
+				return b.AssignWithEdit(ctx, v, w)
+			}, profileEditOptions{save: b.Save})
 			return err
 		}, s.settingsChanged)
 	})
@@ -1067,7 +1071,11 @@ func (s *Service) prepareManagedSettingForBatch(ctx context.Context, action, key
 	}
 	// A custom single-item save can also provide a checked batch assignment.
 	edit := cmp.Or(ch.batchProfile, ch.reversible, &reversibleSetting{})
-	settings.BatchFrom[Settings, storedSettings](ctx).Stage(o.Key, ch.stage, edit.assign, edit.applied, edit.afterSave, edit.menu != nil)
+	if ch.batchEdit != nil {
+		settings.BatchFrom[Settings, storedSettings](ctx).StageProfileEdit(o.Key, edit.applied, ch.batchEdit)
+	} else {
+		settings.BatchFrom[Settings, storedSettings](ctx).Stage(o.Key, ch.stage, edit.assign, edit.applied, edit.afterSave, edit.menu != nil)
+	}
 	if ch.modelProfileWrite {
 		if err := models.AdvanceOwnerProfilePlan(ctx, ch.revision, ch.profileAfter, false); err != nil {
 			return settings.PreparedSetting{}, err
@@ -1384,10 +1392,7 @@ func (s *Service) setIdleAutoCompact(ctx context.Context, raw json.RawMessage) (
 	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
 		return nil, i18n.Err("assistant-settings_tool.bad_idle_auto_compact")
 	}
-	return s.setBoolSetting(ctx, raw, s.idleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.idle_auto_compact_unchanged"), func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.IdleAutoCompact },
-		"Idle compaction setting saved (%v).")
+	return s.setBoolSetting(ctx, raw, s.idleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.idle_auto_compact_unchanged"), settings.ChangeCard("change_idle_auto_compact"), func(v *Settings) **bool { return &v.IdleAutoCompact }, "Idle compaction setting saved (%v).")
 }
 
 func (s *Service) setIntSetting(ctx context.Context, raw json.RawMessage, valid func(int) bool, badKey string, before int, unchanged bool, unchangedKey, changeKey string, tokenFormat bool, field func(*Settings) **int, savedKey string) (*ownChange, error) {
@@ -1480,10 +1485,7 @@ func (s *Service) setMainAutoCompactTurnEnd(ctx context.Context, raw json.RawMes
 	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
 		return nil, i18n.Err("assistant-settings_tool.bad_main_auto_compact_turn_end")
 	}
-	return s.setBoolSetting(ctx, raw, s.mainAutoCompactTurnEnd, i18n.T(s.lang(ctx), "assistant-settings_tool.main_auto_compact_turn_end_unchanged"), func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_main_auto_compact_turn_end", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.MainAutoCompactTurnEnd },
-		i18n.T(s.lang(ctx), "assistant-settings_tool.main_auto_compact_turn_end_saved"))
+	return s.setBoolSetting(ctx, raw, s.mainAutoCompactTurnEnd, i18n.T(s.lang(ctx), "assistant-settings_tool.main_auto_compact_turn_end_unchanged"), settings.ChangeCard("change_main_auto_compact_turn_end"), func(v *Settings) **bool { return &v.MainAutoCompactTurnEnd }, i18n.T(s.lang(ctx), "assistant-settings_tool.main_auto_compact_turn_end_saved"))
 }
 
 func (s *Service) setAgyIdleAutoCompact(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -1492,10 +1494,7 @@ func (s *Service) setAgyIdleAutoCompact(ctx context.Context, raw json.RawMessage
 		return nil, i18n.Err("assistant-settings_tool.bad_agy_idle_auto_compact")
 	}
 	before := s.agyIdleAutoCompact(ctx)
-	change, err := s.setBoolSetting(ctx, raw, s.agyIdleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.agy_idle_auto_compact_unchanged"), func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_agy_idle_auto_compact", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.AgyIdleAutoCompact },
-		"Antigravity idle compaction setting saved (%v).")
+	change, err := s.setBoolSetting(ctx, raw, s.agyIdleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.agy_idle_auto_compact_unchanged"), settings.ChangeCard("change_agy_idle_auto_compact"), func(v *Settings) **bool { return &v.AgyIdleAutoCompact }, "Antigravity idle compaction setting saved (%v).")
 	if err == nil && change != nil && change.apply != nil {
 		orig := change.apply
 		after := *value
@@ -1679,10 +1678,7 @@ func (s *Service) setDaemonAlertTargets(ctx context.Context, raw json.RawMessage
 }
 
 func (s *Service) setMainTasksQuiet(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.mainTasksQuiet, "「主对话派的任务只在主对话里通知」没有变化", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_main_tasks_quiet", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.MainTasksQuiet },
-		"assistant.main_tasks_quiet is %v for tasks opened from now on (existing ones keep theirs).")
+	return s.setBoolSetting(ctx, v, s.mainTasksQuiet, "「主对话派的任务只在主对话里通知」没有变化", settings.ChangeCard("change_main_tasks_quiet"), func(v *Settings) **bool { return &v.MainTasksQuiet }, "assistant.main_tasks_quiet is %v for tasks opened from now on (existing ones keep theirs).")
 }
 
 func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -1690,10 +1686,7 @@ func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawM
 	if err := json.Unmarshal(v, &value); err != nil || value == nil {
 		return nil, i18n.Err("assistant-settings_tool.bad_supervised_tasks_quiet_unread")
 	}
-	return s.setBoolSetting(ctx, v, s.supervisedTasksQuietUnread, i18n.T(s.lang(ctx), "assistant-settings_tool.supervised_tasks_quiet_unread_unchanged"), func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_supervised_tasks_quiet_unread", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.SupervisedTasksQuietUnread },
-		"assistant.supervised_tasks_quiet_unread is %v now.")
+	return s.setBoolSetting(ctx, v, s.supervisedTasksQuietUnread, i18n.T(s.lang(ctx), "assistant-settings_tool.supervised_tasks_quiet_unread_unchanged"), settings.ChangeCard("change_supervised_tasks_quiet_unread"), func(v *Settings) **bool { return &v.SupervisedTasksQuietUnread }, "assistant.supervised_tasks_quiet_unread is %v now.")
 }
 
 func (s *Service) setExtensionInstructionsMode(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -1834,17 +1827,11 @@ func (s *Service) promptDirectSetting(actions []string) ownSetting {
 }
 
 func (s *Service) setApprovalMirrorMain(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.approvalMirrorMain, "assistant.approval_mirror_main is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_approval_mirror_main", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.ApprovalMirrorMain },
-		"assistant.approval_mirror_main is %v for new cards.")
+	return s.setBoolSetting(ctx, v, s.approvalMirrorMain, "assistant.approval_mirror_main is unchanged", settings.ChangeCard("change_approval_mirror_main"), func(v *Settings) **bool { return &v.ApprovalMirrorMain }, "assistant.approval_mirror_main is %v for new cards.")
 }
 
 func (s *Service) setStartRequestedTasks(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.startRequestedTasks, "「我在对话里说过的，直接开始」没有变化", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_start_requested_tasks", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.StartRequestedTasks },
-		"assistant.start_requested_tasks is %v for plans from now on.")
+	return s.setBoolSetting(ctx, v, s.startRequestedTasks, "「我在对话里说过的，直接开始」没有变化", settings.ChangeCard("change_start_requested_tasks"), func(v *Settings) **bool { return &v.StartRequestedTasks }, "assistant.start_requested_tasks is %v for plans from now on.")
 }
 
 func (s *Service) setTaskWorkspacePreference(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -1877,38 +1864,23 @@ func (s *Service) setAgentReplyWakeDefault(ctx context.Context, raw json.RawMess
 	return s.preparedOwnChange(ctx, prepared), nil
 }
 
-func (s *Service) setMainBackgroundFolded(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setReversibleBoolSetting(ctx, v, true, s.mainBackgroundFolded, "assistant.main_background_folded is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_main_background_folded", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.MainBackgroundFolded },
-		"assistant.main_background_folded is %v; the apps redraw the main conversation with it.")
-}
-
 func (s *Service) boolSettingRow(key, cardKey string, field func(*Settings) **bool, applied string) ownSetting {
 	read := func(ctx context.Context) bool { cur := s.settings(ctx); return settings.BoolOn(*field(&cur)) }
 	return ownSetting{
 		Setting: settings.ManagerEntry(key, []string{"get", "set"}),
 		get:     func(ctx context.Context) (string, error) { return fmt.Sprint(read(ctx)), nil },
 		set: func(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-			return s.setBoolSetting(ctx, v, read, key+" is unchanged", func(l i18n.Lang, before, after string) string {
-				return i18n.T(l, "assistant-settings_tool."+cardKey, i18n.Args{"before": before, "after": after})
-			}, field, applied)
+			return s.setBoolSetting(ctx, v, read, key+" is unchanged", settings.ChangeCard(cardKey), field, applied)
 		},
 	}
 }
 
 func (s *Service) setRecentTaskChats(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setReversibleBoolSetting(ctx, v, false, s.recentTaskChats, "assistant.recent_task_chats is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_recent_task_chats", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.RecentTaskChats },
-		"assistant.recent_task_chats is %v; the apps' sidebar Recent follows it on every device.")
+	return s.setReversibleBoolSetting(ctx, v, false, s.recentTaskChats, "assistant.recent_task_chats is unchanged", settings.ChangeCard("change_recent_task_chats"), func(v *Settings) **bool { return &v.RecentTaskChats }, "assistant.recent_task_chats is %v; the apps' sidebar Recent follows it on every device.")
 }
 
 func (s *Service) setKBTopics(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.kbTopics, "assistant.kb_topics is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_kb_topics", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.KBTopics },
-		"assistant.kb_topics is %v from the knowledge base's next round on.")
+	return s.setBoolSetting(ctx, v, s.kbTopics, "assistant.kb_topics is unchanged", settings.ChangeCard("change_kb_topics"), func(v *Settings) **bool { return &v.KBTopics }, "assistant.kb_topics is %v from the knowledge base's next round on.")
 }
 
 // parseRetentionDays reads a retention value of persona_settings: 0 or "forever", or 1–3650 days.
@@ -2277,10 +2249,7 @@ func (s *Service) setMemoryHandoffStanding(ctx context.Context, v json.RawMessag
 }
 
 func (s *Service) setCloseEndedTerminals(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.closeEndedTerminals, "assistant.close_ended_terminals is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_close_ended_terminals", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.CloseEndedTerminals },
-		"assistant.close_ended_terminals is %v for Agents that end from now on (terminals already left open stay).")
+	return s.setBoolSetting(ctx, v, s.closeEndedTerminals, "assistant.close_ended_terminals is unchanged", settings.ChangeCard("change_close_ended_terminals"), func(v *Settings) **bool { return &v.CloseEndedTerminals }, "assistant.close_ended_terminals is %v for Agents that end from now on (terminals already left open stay).")
 }
 
 // setAgentCardsToOwner is the older on/off form: true is scope off, false is main_only (the default).
@@ -2328,10 +2297,7 @@ func (s *Service) setAgentCardSupervision(ctx context.Context, v json.RawMessage
 }
 
 func (s *Service) setInboxSignals(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.inboxSignalsOn, "assistant.inbox_signals is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_inbox_signals", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.InboxSignals },
-		"assistant.inbox_signals is %v from the next new Inbox message on (signals already waiting go out only while it is on).")
+	return s.setBoolSetting(ctx, v, s.inboxSignalsOn, "assistant.inbox_signals is unchanged", settings.ChangeCard("change_inbox_signals"), func(v *Settings) **bool { return &v.InboxSignals }, "assistant.inbox_signals is %v from the next new Inbox message on (signals already waiting go out only while it is on).")
 }
 
 func (s *Service) setSupervisionTriage(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -2389,10 +2355,7 @@ func (s *Service) setAutoSupervisionMode(ctx context.Context, v json.RawMessage)
 }
 
 func (s *Service) setInboxTodoForward(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.inboxTodoForwardOn, "inbox.todo_forward.enabled is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_inbox_todo_forward", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.InboxTodoForward },
-		"inbox.todo_forward.enabled is %v from the next Inbox round on.")
+	return s.setBoolSetting(ctx, v, s.inboxTodoForwardOn, "inbox.todo_forward.enabled is unchanged", settings.ChangeCard("change_inbox_todo_forward"), func(v *Settings) **bool { return &v.InboxTodoForward }, "inbox.todo_forward.enabled is %v from the next Inbox round on.")
 }
 
 func (s *Service) setPREventsRouteToAgent(ctx context.Context, v json.RawMessage) (*ownChange, error) {

@@ -226,12 +226,35 @@ func ApplyPlan(
 	} else {
 		stored = row.Value().merge(wire.value)
 	}
+	beforeAdopted := row.Value().Timeline != nil && row.Value().Timeline.Value().Adopted
+	var targetFold *bool
+	timelineAdopted := beforeAdopted
 	if applied.IsTimelineTouched() {
+		timelineAdopted = av.layout.TimelineAdopted()
+		var mirrored *bool
+		if timelineAdopted {
+			derived, derivedErr := derivedLegacyFoldBool(av.layout, rec)
+			if derivedErr != nil {
+				return Record{}, derivedErr
+			}
+			mirrored = &derived
+			targetFold = &derived
+		}
 		tv := newTimelineWireVisitor()
 		av.layout.AcceptTimeline(tv)
-		stored.Timeline = mergeTimeline(stored.Timeline, tv.value)
+		stored.Timeline = mergeTimeline(row.Value().Timeline, tv.value, mirrored)
 	}
-	if err := recordPlanProtectedUndo(&stored, current.Stored, av.scopes, av.presetID, applied.IsTimelineOnly(), true, next); err != nil {
+	var previousFold *bool
+	if !beforeAdopted && current.TimelineFold != nil {
+		if legacyTarget := catalogSource.LegacyFoldTarget(); legacyTarget != nil {
+			legacyKey := string(legacyTarget.RegionID) + ":" + string(legacyTarget.ID) + ":visibility"
+			if slices.Contains(op.Selected, legacyKey) {
+				prev := *current.TimelineFold
+				previousFold = &prev
+			}
+		}
+	}
+	if err := recordPlanProtectedUndo(&stored, current.Stored, av.scopes, av.presetID, applied.IsTimelineOnly(), true, next, previousFold); err != nil {
 		return Record{}, err
 	}
 	encoded, err := json.Marshal(row.With(stored))
@@ -250,7 +273,9 @@ func ApplyPlan(
 		Stored:            encoded,
 		Receipt:           receipt,
 		Scopes:            av.scopes,
-		TimelineOnly:      applied.IsTimelineOnly(),
+		TimelineOnly:      applied.IsTimelineOnly() && !timelineAdopted,
+		TargetFold:        targetFold,
+		TimelineAdopted:   timelineAdopted,
 	}, nil
 }
 

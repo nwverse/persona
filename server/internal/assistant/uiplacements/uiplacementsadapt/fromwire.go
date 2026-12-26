@@ -221,7 +221,7 @@ func (d *decoder) batch(w assistantwire.UIPlacementPatch) uiplacements.Batch {
 }
 
 func (d *decoder) command(w assistantwire.UIPlacementOp) uiplacements.Command {
-	if !w.Op.Valid() || w.Op == assistantwire.UIPlacementOpApplyPlan || w.Op == assistantwire.UIPlacementOpTakeOverTimeline {
+	if !w.Op.Valid() || w.Op == assistantwire.UIPlacementOpApplyPlan {
 		return nil
 	}
 	if w.Op == assistantwire.UIPlacementOpAdoptRecommendation {
@@ -237,6 +237,16 @@ func (d *decoder) command(w assistantwire.UIPlacementOp) uiplacements.Command {
 		revision := read(d, uiplacements.ParseRevision(w.Revision.String()))
 		digest := read(d, uiplacements.ParseDigest(w.RecommendationDigest))
 		return uiplacements.NewAdoptTimelineBaseline(revision, digest, d.timelineSeed)
+	}
+	if w.Op == assistantwire.UIPlacementOpTakeOverTimeline {
+		revision := read(d, uiplacements.ParseRevision(w.Revision.String()))
+		digest := read(d, uiplacements.ParseDigest(w.RecommendationDigest))
+		policyRaw := "discard"
+		if w.KeepInactiveChoices {
+			policyRaw = "keep"
+		}
+		policy := read(d, uiplacements.ParseInactiveChoicePolicy(policyRaw))
+		return uiplacements.NewTakeOverTimeline(revision, digest, d.timelineSeed, policy)
 	}
 	switch w.Op {
 	case assistantwire.UIPlacementOpSetTimelinePosition:

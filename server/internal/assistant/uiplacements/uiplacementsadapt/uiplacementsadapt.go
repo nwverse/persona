@@ -30,6 +30,13 @@ type Record struct {
 	// legacy profile fold field. TimelineFold is an optional first-adoption input; nil keeps the historical default.
 	TimelineOnly bool
 	TimelineFold *bool
+	// TargetFold carries the derived (or first-takeover pre-image) fold boolean that must be committed alongside the
+	// layout row in the same CompareSettingsRevisions transaction. Nil when the row is unadopted and not undoing
+	// first takeover.
+	TargetFold       *bool
+	TimelineAdopted  bool
+	TimelineDiverged bool
+	TimelineChanged  bool
 	// BotsListed reports whether any computer currently lists a bot's chat, activating Android's
 	// non-stored default visibility for core/agents.directory-bots when the user has not chosen Show or Hide.
 	BotsListed bool
@@ -94,7 +101,7 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	}
 	// A protected single-step undo restores a prior row image; it is not a domain layout command.
 	if op, ok := singletonUndo(request); ok {
-		return patchProtectedUndo(current, row, request, op, next)
+		return patchProtectedUndo(current, row, rec, request, op, next)
 	}
 	d := decoder{timelineSeed: timelineFoldSeed(folded), presentation: current.EntryPresentation}
 	batch := d.batch(request)
@@ -111,6 +118,7 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	before := layoutWire{value: assistantwire.UIPlacementLayout{Owner: row.Value().Owner.Value()}}
 	layout.Accept(&before)
 	beforeTimeline := timelineSectionWire(row.Value().Timeline)
+	beforeAdopted := row.Value().Timeline != nil && row.Value().Timeline.Value().Adopted
 	result, failure := outcome.Unpack(uiplacements.Decide(layout, rec, batch, fresh))
 	if failure != nil {
 		return Record{Rejection: rejection(failure)}, nil
@@ -127,11 +135,38 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	} else {
 		stored = row.Value().merge(wire.value)
 	}
+	var targetFold *bool
+	timelineAdopted := beforeAdopted
 	if timelineTouched {
-		stored.Timeline = mergeTimeline(row.Value().Timeline, timelineWire.value)
+		timelineAdopted = result.TimelineAdopted()
+		var mirrored *bool
+		if timelineAdopted {
+			derived, derivedErr := derivedLegacyFoldBool(result, rec)
+			if derivedErr != nil {
+				return Record{}, derivedErr
+			}
+			mirrored = &derived
+			targetFold = &derived
+		}
+		stored.Timeline = mergeTimeline(row.Value().Timeline, timelineWire.value, mirrored)
+	} else if beforeAdopted && row.Value().Timeline != nil {
+		restoredTimeline, err := restoreStoredTimeline(row.Value().Timeline.Value())
+		if err != nil {
+			return Record{}, err
+		}
+		derived, err := derivedLegacyFoldBool(result.WithTimeline(restoredTimeline), rec)
+		if err != nil {
+			return Record{}, err
+		}
+		targetFold = &derived
 	}
 	layoutChanged := !sameLayoutSheets(before.value, wire.value) || timelineChanged
-	if err := maintainProtectedUndo(&stored, current.Stored, request.Operations, request.PresetID, layoutChanged, next); err != nil {
+	var previousFold *bool
+	if !beforeAdopted && timelineAdopted {
+		f := folded
+		previousFold = &f
+	}
+	if err := maintainProtectedUndo(&stored, current.Stored, request.Operations, request.PresetID, layoutChanged, next, previousFold); err != nil {
 		return Record{}, err
 	}
 	encoded, err := json.Marshal(row.With(stored))
@@ -144,7 +179,8 @@ func Patch(current Record, recommendation assistantwire.UIPlacementRecommendatio
 	projectTimelineMembership(&receipt.Layout, includeTimeline)
 	return Record{
 		EntryPresentation: current.EntryPresentation, Stored: encoded, Receipt: receipt,
-		TimelineOnly: timelineOnlyOperations(request.Operations),
+		TimelineOnly: timelineOnlyOperations(request.Operations) && !timelineAdopted,
+		TargetFold:   targetFold, TimelineAdopted: timelineAdopted,
 	}, nil
 }
 
@@ -165,7 +201,7 @@ func singletonUndo(request assistantwire.UIPlacementPatch) (assistantwire.UIPlac
 // advances the revision and invalidates the prior record, which is cleared to avoid residue. The captured image has its
 // own top-level protected-undo marker removed so repeated adoptions/presets cannot nest older snapshots inside the new
 // one. A no-op write (sheets unchanged) leaves no undo record.
-func maintainProtectedUndo(stored *storedLayout, previous json.RawMessage, operations []assistantwire.UIPlacementOp, presetID assistantwire.UIPlacementPresetID, layoutChanged bool, next assistantwire.UIPlacementRevision) error {
+func maintainProtectedUndo(stored *storedLayout, previous json.RawMessage, operations []assistantwire.UIPlacementOp, presetID assistantwire.UIPlacementPresetID, layoutChanged bool, next assistantwire.UIPlacementRevision, previousFold *bool) error {
 	if (hasGroupedAdoption(operations) || presetID != "") && layoutChanged {
 		image, err := stripProtectedUndo(previous)
 		if err != nil {
@@ -176,7 +212,8 @@ func maintainProtectedUndo(stored *storedLayout, previous json.RawMessage, opera
 			PresetID:          presetID,
 			Scopes:            OperationScopes(operations),
 			Previous:          image,
-			TimelineOnly:      timelineOnlyOperations(operations),
+			TimelineOnly:      timelineOnlyOperations(operations) && previousFold == nil,
+			PreviousFold:      previousFold,
 		}
 		return nil
 	}
