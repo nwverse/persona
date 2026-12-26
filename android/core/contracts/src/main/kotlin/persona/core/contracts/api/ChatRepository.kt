@@ -65,12 +65,12 @@ data class ChatSnapshot(
 /**
  * How latest and `before_seq` `/items` reads ask the hub to fold background activity:
  * - [Legacy]: old `fold_background=1` (when [enabled]) or unfolded (when false).
- * - [Timeline]: adopted `ui_placements_timeline_v2` read policy sending `timeline_meta=1` and exact sorted
- *   [foldClasses] (empty string means every class is outside: neither `fold_classes` nor `fold_background=1`).
+ * - [Timeline]: adopted `ui_placements_timeline_v2` read policy sending `timeline_meta=1` and typed
+ *   [foldClasses] (an empty set means every class is outside: neither `fold_classes` nor `fold_background=1`).
  */
 sealed interface BackgroundFoldRequest {
     data class Legacy(val enabled: Boolean) : BackgroundFoldRequest
-    data class Timeline(val foldClasses: String) : BackgroundFoldRequest
+    data class Timeline(val foldClasses: Set<persona.core.contracts.generated.TimelineEntryClass>) : BackgroundFoldRequest
 }
 
 interface ChatRepository {

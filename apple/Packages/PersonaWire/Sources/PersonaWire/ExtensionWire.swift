@@ -2245,7 +2245,8 @@ public nonisolated struct ExtensionRepositoryProviderItem: Codable, Hashable, Se
     /// control characters.
     public var name: String
     /// The exact host names whose addresses it reads (code.example.com): lowercase, no scheme, port, path or
-    /// wildcard, not an IP address, and not a host the built-in GitHub and GitLab read.
+    /// wildcard, not an IP address. The hosts the built-in GitHub and GitLab read are only for the extensions github
+    /// and gitlab, from the official market (the hub checks its signature).
     public var hosts: [String]
     /// What it calls the link kinds it names (each at most once; the others keep their usual words). Only relabels:
     /// the kinds stay issue and pull_request.

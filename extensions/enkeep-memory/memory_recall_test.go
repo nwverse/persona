@@ -63,6 +63,7 @@ func TestMemoryRPC_RecallTurnOpenEndToEnd(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	raw, _ := json.Marshal(memsrc.RecallRequest{
 		Contribution: memorySourceID, SessionID: "sess-recall-1", Trigger: "turn_open",
@@ -114,6 +115,7 @@ func TestMemoryRPC_RecallToolErrorAndAntiRepeat(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	call := func() *memsrc.RecallResponse {
 		raw, _ := json.Marshal(memsrc.RecallRequest{
@@ -144,6 +146,7 @@ func TestMemoryRPC_RecallMissRetryWritesContentFreeFeedback(t *testing.T) {
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	raw, _ := json.Marshal(memsrc.RecallRequest{
 		Contribution: memorySourceID, SessionID: "sess-miss-1", Trigger: "miss_retry",
@@ -466,10 +469,11 @@ func TestMemoryRPC_RecallUpgradesStateOnlyCacheWithSidecars(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("expected RPC to upgrade state-only cache and return st:st-rpc-1, got %+v", resp.Items)
+		t.Fatalf("expected RPC to serve st:st-rpc-1 while scheduling async sidecar upgrade, got %+v", resp.Items)
 	}
+	a.waitRecallIndexBuild()
 	if cur := a.recallIndex.Load(); cur == nil || !cur.IncludesSidecars() {
-		t.Fatal("cached index should now report IncludesSidecars=true")
+		t.Fatal("cached index should now report IncludesSidecars=true after async upgrade")
 	}
 }
 
@@ -516,6 +520,7 @@ func TestMemoryRPC_LiveQueryLookupFindsOverflowEntriesWithPrivacyWall(t *testing
 	t.Cleanup(a.Close)
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	// Work query must never see the life entry or health entry.
 	rawWork, _ := json.Marshal(memsrc.RecallRequest{
@@ -1359,6 +1364,7 @@ func TestReviewR1_Regressions_StanceLayerAndExpiredGraph(t *testing.T) {
 		defer a.Close()
 		a.dataDir = dir
 		a.c = c
+		a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 		raw, _ := json.Marshal(memsrc.RecallRequest{
 			Contribution: memorySourceID, SessionID: sess, Trigger: "turn_open",
 			Domain: memsrc.WireDomainGeneral, Query: "prismtrade decision principle",
@@ -1559,6 +1565,7 @@ func TestReviewR1_Regressions_ConcurrentClusterEvidenceAndCancellation(t *testin
 	defer a.Close()
 	a.dataDir = dir
 	a.c = c
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()

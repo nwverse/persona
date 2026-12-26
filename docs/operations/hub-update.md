@@ -1319,11 +1319,13 @@ Download → Verify → Prepare → Wait for idle → Replace → Restart → Co
 8. **Rollback**, two layers:
    - **The new process itself**: if conditions are not met within 2 minutes, or startup count exceeds 3 (repeated crashes under a service manager), replace with `.prev` and `exec` it.
      If the startup count cannot be written to `pending.json` (disk full, read-only, wrong directory owner), roll back immediately too: without a stored count, repeated crashes can never reach 3 (#2613).
+     The count only replaces a marker that is still there. When the watchdog claimed it meanwhile, this start is not counted and the update stays unconfirmed until the watchdog replaces the program.
      If the directory remains unwritable (read-only, wrong owner), the rollback record cannot be written and `pending.json` cannot be deleted either: this rollback does not enter history, mark a bad version or send a push; after 3 minutes the watchdog restarts the already-rolled-back hub once more, and every later startup logs a deletion failure.
    - **With an entry process**, a new process that needs to roll back asks it to switch to the old binary: if already serving, perform a `rollback` switch; if not yet serving (startup count exceeded),
      exit with code 75 so the entry process immediately restarts the restored old version at the same path. In the two cases below, the entry process handles rollback: restore the files from pending, write the rollback marker, start the old version:
      - The new version fails to activate;
      - The new version does not report "confirmed" within 3 minutes.
+     Before it restores anything, the entry process claims the marker with the watchdog's rename (below), so a confirm that came first keeps the new version and one that comes later records nothing. Unlike the watchdog it never goes back without the claim: if the marker cannot move, the programs stay as they are and recovery is retained. A failed restore puts the marker back, and so does the next start when the entry process died while it held the claim.
    - **Watchdog** (without an entry process; code from the old binary, `personad update-watch`, started separately before exec and detached from the process group):
      if it does not see the new build number and "confirmed" from the local `/api/v1/health` within 3 minutes, it rolls back itself:
      - Under systemd (with `INVOCATION_ID`) or launchd: restore `.prev`, kill the main process, and let the service manager start the old binary;

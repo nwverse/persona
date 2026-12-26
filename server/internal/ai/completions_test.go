@@ -222,10 +222,154 @@ func TestChatCompletionsOffPydanticEnumRetry(t *testing.T) {
 		t.Fatalf("requests = %v", requests)
 	}
 	for _, i := range []int{1, 2} {
-		if _, present := requests[i]["reasoning_effort"]; present {
-			t.Fatalf("request %d should omit none: %v", i+1, requests[i])
+		if requests[i]["reasoning_effort"] != "minimal" {
+			t.Fatalf("request %d reasoning_effort = %v, want minimal: %v", i+1, requests[i]["reasoning_effort"], requests[i])
 		}
 	}
+}
+
+func TestChatCompletionsOffLowestEffortFallback(t *testing.T) {
+	const (
+		okSSE        = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+		noneNoLevels = `{"error":{"param":"reasoning_effort","code":"unsupported_value","message":"Unsupported value: 'none' is not supported."}}`
+		noneWithLow  = `{"error":{"param":"reasoning_effort","code":"unsupported_value","message":"Unsupported value: 'none' is not supported. Supported values are: 'low', 'medium', 'high'."}}`
+		lowRejected  = `{"error":{"param":"reasoning_effort","code":"unsupported_value","message":"Unsupported value: 'low' is not supported for reasoning_effort."}}`
+		forbiddenOff = `{"error":{"code":"reasoning_effort_not_allowed","message":"Reasoning effort 'none' is not allowed."}}`
+	)
+
+	t.Run("declared ModelEfforts falls back to lowest declared level and caches", func(t *testing.T) {
+		var requests []map[string]any
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			requests = append(requests, body)
+			if body["reasoning_effort"] == "none" {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, noneWithLow)
+				return
+			}
+			fmt.Fprint(w, okSSE)
+		}))
+		defer s.Close()
+		client := New(Config{API: "chat", BaseURL: s.URL, APIKey: "k", Model: "m", ReasoningEffort: "off", ModelEfforts: []string{"medium", "high"}})
+		for range 2 {
+			if _, err := client.Chat(context.Background(), Request{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(requests) != 3 || requests[0]["reasoning_effort"] != "none" || requests[1]["reasoning_effort"] != "medium" || requests[2]["reasoning_effort"] != "medium" {
+			t.Fatalf("requests = %v, want [none, medium, medium]", requests)
+		}
+	})
+
+	t.Run("http 403 reasoning_effort_not_allowed falls back to low and caches", func(t *testing.T) {
+		var requests []map[string]any
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			requests = append(requests, body)
+			if body["reasoning_effort"] == "none" {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, forbiddenOff)
+				return
+			}
+			fmt.Fprint(w, okSSE)
+		}))
+		defer s.Close()
+		client := New(Config{API: "chat", BaseURL: s.URL, APIKey: "k", Model: "m", ReasoningEffort: "off"})
+		for range 2 {
+			if _, err := client.Chat(context.Background(), Request{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(requests) != 3 || requests[0]["reasoning_effort"] != "none" || requests[1]["reasoning_effort"] != "low" || requests[2]["reasoning_effort"] != "low" {
+			t.Fatalf("requests = %v, want [none, low, low]", requests)
+		}
+	})
+
+	t.Run("off rejected without listed levels strips reasoning_effort and caches", func(t *testing.T) {
+		var requests []map[string]any
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			requests = append(requests, body)
+			if body["reasoning_effort"] == "none" {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, noneNoLevels)
+				return
+			}
+			fmt.Fprint(w, okSSE)
+		}))
+		defer s.Close()
+		client := New(Config{API: "chat", BaseURL: s.URL, APIKey: "k", Model: "m", ReasoningEffort: "off"})
+		for range 2 {
+			if _, err := client.Chat(context.Background(), Request{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(requests) != 3 || requests[0]["reasoning_effort"] != "none" {
+			t.Fatalf("requests = %v", requests)
+		}
+		for _, idx := range []int{1, 2} {
+			if _, ok := requests[idx]["reasoning_effort"]; ok {
+				t.Fatalf("request %d should omit reasoning_effort: %v", idx+1, requests[idx])
+			}
+		}
+	})
+
+	t.Run("refused fallback level strips once and stays bounded", func(t *testing.T) {
+		var requests []map[string]any
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			requests = append(requests, body)
+			switch body["reasoning_effort"] {
+			case "none":
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, noneWithLow)
+				return
+			case "low":
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprint(w, lowRejected)
+				return
+			}
+			fmt.Fprint(w, okSSE)
+		}))
+		defer s.Close()
+		client := New(Config{API: "chat", BaseURL: s.URL, APIKey: "k", Model: "m", ReasoningEffort: "off"})
+		for range 2 {
+			if _, err := client.Chat(context.Background(), Request{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(requests) != 4 || requests[0]["reasoning_effort"] != "none" || requests[1]["reasoning_effort"] != "low" {
+			t.Fatalf("requests = %v, want [none, low, stripped, stripped]", requests)
+		}
+		for _, idx := range []int{2, 3} {
+			if _, ok := requests[idx]["reasoning_effort"]; ok {
+				t.Fatalf("request %d should omit reasoning_effort: %v", idx+1, requests[idx])
+			}
+		}
+	})
+
+	t.Run("explicit non-off 403 reasoning_effort_not_allowed never retries", func(t *testing.T) {
+		var requests []map[string]any
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			requests = append(requests, body)
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, forbiddenOff)
+		}))
+		defer s.Close()
+		client := New(Config{API: "chat", BaseURL: s.URL, APIKey: "k", Model: "m", ReasoningEffort: "high"})
+		if _, err := client.Chat(context.Background(), Request{}); err == nil {
+			t.Fatal("expected HTTP 403 error, got nil")
+		}
+		if len(requests) != 1 {
+			t.Fatalf("requests = %d, want 1", len(requests))
+		}
+	})
 }
 
 func TestChatCompletionsReasoningEffortRetry(t *testing.T) {

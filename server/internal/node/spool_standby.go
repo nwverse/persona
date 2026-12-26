@@ -133,12 +133,8 @@ func (s *standby) answer(req sockRequest) any {
 		}
 		return nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: standbyAway}
 	case "notify":
-		var nr nodeclient.NotifyRequest
-		if json.Unmarshal(req.Input, &nr) != nil {
-			return nodeclient.NotifyReply{Error: "bad request"}
-		}
-		if strings.TrimSpace(nr.Title) == "" && strings.TrimSpace(nr.Body) == "" {
-			return nodeclient.NotifyReply{Error: "the notification is empty"}
+		if problem := hooks.NoticeProblem(req.Input); problem != "" {
+			return nodeclient.NotifyReply{Error: problem}
 		}
 		if err := s.keep("notify", req); err != nil {
 			return nodeclient.NotifyReply{Error: "could not keep it for the manager: " + err.Error()}

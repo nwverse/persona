@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
 
+	"github.com/nwverse/persona-extensions/extensions/spaces/internal/travel"
 	"github.com/nwverse/persona-extensions/pluginkit/spaces/kernel"
 )
 
@@ -37,6 +38,9 @@ func (c *ctx) entityPage() (*wire.View, error) {
 		return nil, err
 	}
 	v := &wire.View{Title: cut(e.Title, maxTitle), Sections: []wire.Section{{Items: c.entityHead(t, e)}}}
+	if travel.Visible(c.sp, e) {
+		v.Sections = append(v.Sections, c.itineraryEntry(e))
+	}
 	if len(t.Flow) > 0 {
 		v.Sections = append(v.Sections, c.lifecycle(t, e))
 	}
@@ -104,6 +108,9 @@ func (c *ctx) entityHead(t *kernel.Type, e *kernel.Entity) []wire.Component {
 	}
 	for i := range t.Props {
 		p := t.Props[i]
+		if travel.InternalCalendarValue(t, p.Key) {
+			continue
+		}
 		k, known := kernel.KindOf(p.Kind)
 		raw := c.w.Value(e, p.Key)
 		if !known || raw == nil || badged[p.Key] || p.Many || shown[p.Key] {
@@ -286,6 +293,9 @@ func (c *ctx) editFold(t *kernel.Type, e *kernel.Entity) wire.Section {
 	items := []wire.Component{{Type: wire.ComponentField, Name: "title", Label: "标题", Kind: wire.FieldKindText, Value: e.Title}}
 	for i := range t.Props {
 		p := t.Props[i]
+		if travel.CalendarField(t, p.Key) {
+			continue
+		}
 		name := "p_" + p.Key
 		var f wire.Component
 		var ok bool
@@ -387,6 +397,9 @@ func actUpdate(c *ctx, _ string) (*wire.ActionResult, error) {
 	vals := map[string]any{}
 	for i := range t.Props {
 		p := t.Props[i]
+		if travel.CalendarField(t, p.Key) {
+			continue
+		}
 		k, ok := kernel.KindOf(p.Kind)
 		raw, sent := c.r.Values["p_"+p.Key]
 		if !ok || !sent || k.Input == kernel.InNone {
@@ -407,6 +420,9 @@ func actUpdate(c *ctx, _ string) (*wire.ActionResult, error) {
 		default:
 			vals[p.Key] = v
 		}
+	}
+	if err := travel.ManualValues(t, e, vals); err != nil {
+		return nil, err
 	}
 	in.Values = vals
 	if _, err := c.sp.PutEntity(c.b, in, c.now); err != nil {
@@ -442,6 +458,10 @@ func actDerive(c *ctx, _ string) (*wire.ActionResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	ne, err = travel.DetachCopy(c.sp, c.typeOf(typ), ne, c.now)
+	if err != nil {
+		return nil, err
+	}
 	c.st.F = ""
 	return &wire.ActionResult{
 		Toast: "已新建「" + cut(ne.Title, maxTitle) + "」",
@@ -468,6 +488,9 @@ func actUnlink(c *ctx, arg string) (*wire.ActionResult, error) {
 	vals := map[string]any{key: nil}
 	if len(rest) > 0 {
 		vals[key] = rest
+	}
+	if err := travel.ManualValues(t, e, vals); err != nil {
+		return nil, err
 	}
 	if _, err := c.sp.PutEntity(c.b, kernel.EntityInput{ID: e.ID, Values: vals}, c.now); err != nil {
 		return nil, err

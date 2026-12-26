@@ -6,6 +6,7 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.AgentBotStatus
+import persona.core.contracts.api.SessionListCounts
 
 // The Agents list's Bots section (docs/android/android.md "Bots"): which of the user's bots it lists, and what their rows
 // say. A bot's state, words and counts are the hub's (`AgentBot`); nothing here works them out again.
@@ -101,3 +102,69 @@ fun AgentListSettings.withCoveredBotHomes(
 /** True when this session is a bot's Home Chat that the Bots section already covers. */
 fun Session.isCoveredBotHome(coveredBotHomes: Set<SessionKey>): Boolean =
     bot?.home == true && key in coveredBotHomes
+
+/**
+ * Computers whose bots with an open Home Chat all have a row in the unfiltered (`All`) Bots section under [settings]
+ * (#42034). Used on paged hubs to decide where the hub's `bot_homes` counts may be subtracted without inspecting the
+ * loaded page: a computer whose bots are left out by a computer filter, another assistant/group, or a search that
+ * hides any of its bots is excluded so bots without a row in the section remain counted.
+ */
+fun coveredBotMachinesForCounts(
+    bots: List<AgentBot>,
+    settings: AgentListSettings,
+    machineName: (String) -> String? = { null },
+): Set<String> {
+    val withChat = bots.filter { it.chat != null }
+    if (withChat.isEmpty()) return emptySet()
+    val shown = agentBotRows(withChat, settings.copy(quick = AgentQuickFilter.All), machineName)
+        .groupingBy(AgentBot::machineId).eachCount()
+    if (shown.isEmpty()) return emptySet()
+    val totalByMachine = withChat.groupingBy(AgentBot::machineId).eachCount()
+    return buildSet {
+        for ((machineId, total) in totalByMachine) {
+            if (shown[machineId] == total) add(machineId)
+        }
+    }
+}
+
+/**
+ * Subtracts [SessionListCounts.botHomes] from every dimension of this counts snapshot when [coveredMachines] covers
+ * every computer with bot Home Chats in [SessionListCounts.botHomes] (#42034).
+ *
+ * Returns this snapshot unchanged when [SessionListCounts.botHomes] is null (a hub without `bot_homes`, or zero bot
+ * Home Chats), empty, or includes a computer outside [coveredMachines].
+ */
+fun SessionListCounts.withoutCoveredBotHomes(coveredMachines: Set<String>): SessionListCounts {
+    val bh = botHomes ?: return this
+    if (bh.total <= 0 || coveredMachines.isEmpty()) return this
+    val machines = bh.machine.keys
+    if (machines.isEmpty() || !coveredMachines.containsAll(machines)) return this
+    fun minusMap(base: Map<String, Int>, sub: Map<String, Int>): Map<String, Int> =
+        if (sub.isEmpty()) base
+        else buildMap(base.size) {
+            for ((k, v) in base) {
+                val kept = (v - (sub[k] ?: 0)).coerceAtLeast(0)
+                if (kept > 0) put(k, kept)
+            }
+        }
+    val nextState = minusMap(state, bh.state)
+    val nextBg = (backgroundWaiting - bh.backgroundWaiting).coerceAtLeast(0)
+        .coerceAtMost(nextState[AgentState.Working.wire] ?: 0)
+    val nextAgentUnread = (agentIntroducedUnread - bh.agentIntroducedUnread).coerceAtLeast(0)
+        .coerceAtMost(nextState[AgentState.Unread.wire] ?: 0)
+    return copy(
+        total = (total - bh.total).coerceAtLeast(0),
+        machine = minusMap(machine, bh.machine),
+        project = minusMap(project, bh.project),
+        group = minusMap(group, bh.group),
+        state = nextState,
+        backgroundWaiting = nextBg,
+        paneSource = minusMap(paneSource, bh.paneSource),
+        agentIntroducedUnread = nextAgentUnread,
+        botHomes = null,
+    )
+}
+
+/** How many bot Home Chats on [machineId] to subtract from a per-machine count when covered by the Bots section (#42034). */
+fun SessionListCounts.coveredMachineBotHomes(machineId: String, coveredMachines: Set<String>): Int =
+    if (machineId in coveredMachines) (botHomes?.machine?.get(machineId) ?: 0).coerceAtLeast(0) else 0

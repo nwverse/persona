@@ -720,6 +720,7 @@ func cycleRequestFromProposal(direction, tenure string, proposal okrwire.Proposa
 	return okrwire.CycleSaveRequest{
 		DirectionID: okrwire.DirectionID(direction), TenureID: okrwire.TenureID(tenure),
 		ExpectedRevision: expectedCycle, Cycle: draft.Cycle, Metrics: draft.Metrics, Series: draft.Series,
+		Measurement: draft.Measurement,
 	}
 }
 

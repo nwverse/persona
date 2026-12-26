@@ -1038,7 +1038,7 @@ func TestRapidConvergeTerminalAndRecovery(t *testing.T) {
 
 	genHits := map[string]int{}
 	rapid.Check(t, func(rt *rapid.T) {
-		samples := rapid.IntRange(2, 4).Draw(rt, "samples")
+		samples := rapid.IntRange(3, 5).Draw(rt, "samples")
 		for i := 0; i < samples; i++ {
 			caseID := rapid.IntRange(0, 17).Draw(rt, rapidLabel("case", i))
 			rapidCheckConvergeCase(t, genHits, caseID)
@@ -1281,7 +1281,7 @@ func TestRapidSendReceiptBinding(t *testing.T) {
 			} else {
 				store = &rapidClaimOnlyStore{}
 			}
-			steps := rapid.IntRange(3, 8).Draw(rt, lb("steps"))
+			steps := rapid.IntRange(4, 8).Draw(rt, lb("steps"))
 			for step := 0; step < steps; step++ {
 				sl := func(name string) string { return rapidLabel(name, step) }
 				op := rapid.IntRange(0, 4).Draw(rt, sl("op"))
@@ -1519,13 +1519,43 @@ func TestRapidChannelSendClaimAndSettle(t *testing.T) {
 		samples := rapid.IntRange(2, 4).Draw(rt, "samples")
 		for i := 0; i < samples; i++ {
 			lb := func(name string) string { return rapidLabel(name, i) }
-			rowStates := []string{"none", "delivered", "sending", "unknown", "later"}
-			rowState := rowStates[rapid.IntRange(0, len(rowStates)-1).Draw(rt, lb("row"))]
-			targetMode := "same"
-			if rapid.Bool().Draw(rt, lb("other")) {
+			// Draw the scenario directly so each required branch, including
+			// every settlement outcome, has high per-check probability.
+			var rowState, targetMode string
+			var settleCase int
+			switch rapid.IntRange(0, 9).Draw(rt, lb("scenario")) {
+			case 0:
+				rowState, targetMode, settleCase = "none", "same", 0
+			case 1:
+				rowState, targetMode = "none", "same"
+				settleCase = []int{2, 3, 7, 8, 9, 10, 11}[rapid.IntRange(0, 6).Draw(rt, lb("settle_unknown"))]
+			case 2:
+				rowState, targetMode = "none", "same"
+				settleCase = []int{1, 4, 5, 6, 12}[rapid.IntRange(0, 4).Draw(rt, lb("settle_release"))]
+			case 3:
+				rowState, targetMode = "delivered", "same"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			case 4:
+				rowState, targetMode = "delivered", "other"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			case 5:
+				rowState, targetMode = "sending", "same"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			case 6:
+				rowState, targetMode = "unknown", "same"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			case 7:
+				rowState, targetMode = "later", "same"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			case 8:
+				rowState = []string{"delivered", "sending", "unknown", "later"}[rapid.IntRange(0, 3).Draw(rt, lb("row"))]
 				targetMode = "other"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
+			default:
+				rowState = []string{"sending", "unknown", "later"}[rapid.IntRange(0, 2).Draw(rt, lb("row"))]
+				targetMode = "same"
+				settleCase = rapid.IntRange(0, 12).Draw(rt, lb("settle"))
 			}
-			settleCase := rapid.IntRange(0, 12).Draw(rt, lb("settle"))
 			note := rapidString(rt, lb("note"), 8)
 			rapidCheckChannelSend(t, genHits, rowState, targetMode, settleCase, note)
 		}

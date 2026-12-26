@@ -37,14 +37,6 @@ type ClaimHost interface {
 	ClaimToolSource() any
 	ClaimConversationEvent(ctx context.Context, conversation string, ev assistantwire.AssistantViewEvent)
 	ClaimCardShown(ctx context.Context, card assistantwire.StrengthCard)
-	// LegacyHealthOn reports the compiled module owns Health (the LEGACY authority).
-	LegacyHealthOn(ctx context.Context) bool
-	// LegacyTool runs one native Health tool in the compiled module.
-	LegacyTool(ctx context.Context, call healthhost.ToolCall) (string, error)
-	// LegacyWorkoutReport renders one report through the compiled module.
-	LegacyWorkoutReport(ctx context.Context, id, language string) (assistantwire.StrengthReportPrompt, bool, error)
-	// LegacyCardAction runs one card settlement in the compiled module.
-	LegacyCardAction(ctx context.Context, in healthhost.CardAction) (healthhost.CardResult, error)
 }
 
 // SetClaimHost wires the root callbacks for claimed tool and card handling.
@@ -87,12 +79,9 @@ func (c *Component) HealthSpaceBinding(ctx context.Context, known bool, session 
 	return binding
 }
 
-// Tool dispatches one native Health tool: the compiled module in LEGACY, the claimed plugin otherwise.
+// Tool dispatches one native Health tool to the claimed plugin.
 func (c *Component) Tool(ctx context.Context, call healthhost.ToolCall) (string, error) {
 	h := c.claimHost()
-	if h.LegacyHealthOn(ctx) {
-		return h.LegacyTool(ctx, call)
-	}
 	if !h.Claimed(ctx) {
 		return "", errors.New("unknown tool " + call.Name)
 	}
@@ -207,13 +196,9 @@ func (c *Component) persistDraft(ctx context.Context, machine, session string, d
 	})
 }
 
-// WorkoutReport renders the report: the compiled module in LEGACY, the claimed plugin otherwise; found=false is a
-// clean empty answer.
+// WorkoutReport renders the report through the claimed plugin; found=false is a clean empty answer.
 func (c *Component) WorkoutReport(ctx context.Context, id, language string) (assistantwire.StrengthReportPrompt, bool, error) {
 	h := c.claimHost()
-	if h.LegacyHealthOn(ctx) {
-		return h.LegacyWorkoutReport(ctx, id, language)
-	}
 	if !h.Claimed(ctx) {
 		// Never silently read the legacy tables when the plugin owns Health.
 		return assistantwire.StrengthReportPrompt{}, false, nil
@@ -243,16 +228,11 @@ func parseReportStartDay(day string, loc *time.Location) (time.Time, error) {
 	return time.ParseInLocation("2006-01-02", day, loc)
 }
 
-// CardAction settles one strength card bundle: the compiled module in LEGACY, the plugin in CLAIMED. The handler
+// CardAction settles one strength card bundle through the claimed plugin. The handler
 // never enters the generic action outbox or starts an assistant turn.
 func (c *Component) CardAction(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation, key string, in views.ViewActionInput) {
-	ctx := r.Context()
 	if in.ExpectedVersion < 1 || in.Page != "" || len(in.Values) > 0 || (in.Action != "save" && in.Action != "discard") {
 		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-health_strength.invalid_action"))
-		return
-	}
-	if c.claimHost().LegacyHealthOn(ctx) {
-		c.legacyCardAction(w, r, st, conversation, key, in)
 		return
 	}
 	c.claimedCardAction(w, r, st, conversation, key, in)
@@ -350,45 +330,4 @@ func (c *Component) broadcastView(ctx context.Context, row *db.AssistantViewRow,
 		Conversation: wireids.ConversationID(row.Conversation), Type: assistantwire.AssistantViewChanged,
 		View: wire.AssistantView{ID: row.ID, Conversation: row.Conversation, Version: row.Version, View: *v, CreatedAt: row.CreatedAt, UpdatedAt: at},
 	})
-}
-
-// legacyCardAction is the compiled module path; its behavior is unchanged.
-func (c *Component) legacyCardAction(w http.ResponseWriter, r *http.Request, st views.ViewActionStore, conversation, key string, in views.ViewActionInput) {
-	h := c.claimHost()
-	ctx := r.Context()
-	// Settlement receipts must be checked before rejecting the old version carried by a retry.
-	row, v, ok := views.StoredCard(w, r, st, conversation, key, 0)
-	if !ok {
-		return
-	}
-	if session, known := h.Session(ctx, row.MachineID, conversation); known && spacework.RunSpace(session) != identity.SpaceHealth {
-		apierr.WriteBody(w, http.StatusForbidden, apierr.Body(http.StatusForbidden, "permission_denied", i18n.Err("assistant-health_strength.not_health")))
-		return
-	}
-	declared := false
-	for _, a := range wire.Actions(v) {
-		if a.ID == in.Action && a.Reply != "" {
-			declared = true
-		}
-	}
-	res, err := h.LegacyCardAction(ctx, healthhost.CardAction{Conversation: conversation, Key: key, Action: in.Action, ClientMsgID: in.ClientMsgID, Version: in.ExpectedVersion, Declared: declared})
-	if err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	a := db.AssistantViewActionRow{Conversation: conversation, Key: key, Action: res.Action, ClientMsgID: res.ClientMsgID, Values: json.RawMessage(`{}`), Status: "sent", At: res.At, UpdatedAt: res.At, Version: res.Version}
-	switch res.Outcome {
-	case "done":
-		apierr.WriteJSON(w, map[string]any{"action": views.WireViewAction(a)})
-	case "answered":
-		views.WriteAlreadyAnswered(w, a)
-	case "changed":
-		views.ViewChangedNow(w, r, st, conversation, key)
-	case "invalid_draft":
-		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-health_strength.invalid_draft"))
-	case "not_found":
-		apierr.WriteBody(w, http.StatusNotFound, apierr.Body(http.StatusNotFound, "not_found", i18n.Err("assistant-health_strength.not_found")))
-	default:
-		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-health_strength.invalid_action"))
-	}
 }

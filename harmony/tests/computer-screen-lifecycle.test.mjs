@@ -141,6 +141,8 @@ function screenFixture(stream) {
     connectionGeneration() { return 7; },
     scope() { return 'hub:work'; },
     owns(generation, scope) { return this.connected && generation === 7 && scope === 'hub:work'; },
+    screenShare: true,
+    screenShareModuleAllowed() { return this.screenShare; },
     repo() { return repository; }
   };
   return { screen: createScreen(), parent, row, repository };
@@ -173,6 +175,45 @@ test('a scoped session desktop uses the matching owner-local machine throughout 
     parent.machines = [foreign];
     assert.equal(screen.isCurrent(screen.attempt), false);
   } finally { screen.close(); await opening; }
+});
+
+test('a screen opened while the hub has screen sharing switched off says so and dials nothing', async () => {
+  const { screen, parent, row, repository } = screenFixture(new TestStream());
+  let asked = 0;
+  repository.call = async () => { asked++; return { screen_sharing: true }; };
+  repository.transport.stream = () => { asked++; return new TestStream(); };
+  parent.screenShare = false;
+  await screen.open(parent, row);
+  assert.equal(screen.phase, 'failed');
+  assert.equal(screen.messageKey, 'computer_screen_module_off');
+  assert.equal(screen.moduleOff(), true);
+  assert.equal(asked, 0);
+  assert.equal(screen.validateOwner(), true, 'a refresh of the computers keeps the page and its reason');
+  assert.equal(screen.endIfModuleOff(), true);
+});
+
+test('switching screen sharing off ends an open screen with a clear state', async () => {
+  const stream = new TestStream();
+  const { screen, parent, row } = screenFixture(stream);
+  const opening = screen.open(parent, row);
+  await waitFor(() => stream.onBinary !== undefined);
+  stream.receive(serverHandshake());
+  await waitFor(() => screen.phase === 'live');
+  assert.equal(screen.endIfModuleOff(), false, 'on: the picture stays');
+  assert.equal(screen.phase, 'live');
+  parent.screenShare = false;
+  assert.equal(screen.endIfModuleOff(), true);
+  await opening;
+  assert.equal(screen.phase, 'failed');
+  assert.equal(screen.messageKey, 'computer_screen_module_off');
+  assert.equal(screen.controlAllowed(), false);
+  assert.equal(stream.closed, true);
+  assert.equal(screen.validateOwner(), true, 'the page stays to show why it ended');
+  const revision = screen.frameRevision;
+  assert.equal(screen.endIfModuleOff(), true);
+  assert.equal(screen.frameRevision, revision, 'it ends once');
+  screen.close();
+  assert.equal(screen.endIfModuleOff(), false, 'a closed screen has nothing to end');
 });
 
 test('a port-stream failure while connect is pending invalidates the attempt before RFB can start', async () => {
@@ -551,6 +592,31 @@ test('a system touch cancellation with no remaining fingers releases the pointer
   assert.equal(page.pointerDown, false);
   assert.equal(released, 1);
   assert.equal(cancelled, 1);
+});
+
+test('an open page and the small window follow the module while they are shown', () => {
+  const Page = new Function('return ' + stripTypeScriptTypes('class Page {' + ['featuresChanged', 'isVisible'].map(pageMethod).join('\n') + '}'))();
+  const page = new Page();
+  let ended = 0;
+  page.screen = { endIfModuleOff: () => { ended++; return true; } };
+  page.mounted = true; page.active = false; page.featuresChanged();
+  assert.equal(ended, 0);
+  page.active = true; page.featuresChanged();
+  assert.equal(ended, 1);
+  const raw = readFileSync(new URL('../entry/src/main/ets/components/ComputerScreenPage.ets', import.meta.url), 'utf8');
+  assert.match(raw, /@Monitor\('model\.features'\) featuresChanged\(\)/);
+  assert.match(raw, /if \(!this\.screen\.moduleOff\(\)\) Button\(tr\('computer_screen_connect'\)\)\.id\('screen\.retry'\)/, 'no reconnect that cannot work');
+
+  const pipSource = readFileSync(new URL('../entry/src/main/ets/components/ComputerScreenPipOverlay.ets', import.meta.url), 'utf8');
+  const Pip = new Function('return ' + stripTypeScriptTypes('class Pip {' + componentMethod(pipSource, 'syncNow') + '}'))();
+  const pip = new Pip();
+  let closed = 0, off = false;
+  pip.pip = { active: true, phase: 'live', close: () => closed++,
+    dockedScreen: () => ({ phase: 'live', validateOwner: () => true, endIfModuleOff: () => off, isLive: () => false }) };
+  pip.syncNow();
+  assert.equal(closed, 0);
+  off = true; pip.syncNow();
+  assert.equal(closed, 1);
 });
 
 const PageBehavior = new Function('tr','return '+stripTypeScriptTypes('class PageBehavior {'+

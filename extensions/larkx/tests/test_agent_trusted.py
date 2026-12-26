@@ -18,8 +18,10 @@ from test_connector import ME, Backend, message  # noqa: E402
 
 from larkx_persona import main  # noqa: E402
 from larkx_persona.agent_trusted import (  # noqa: E402
+    AGENT_TRUSTED_WILDCARD_SENDER,
     DEFAULT_TRUSTED_PREFIX,
     MAX_AGENT_TRUSTED_RULES,
+    TrustedRule,
     classify_trusted_chat_kind,
     match_trusted_prefix,
     normalize_agent_trusted_rules,
@@ -107,6 +109,42 @@ class TrustedRuleValidationTest(unittest.TestCase):
                 {"sender_id": TRUSTED, "scope": "group", "prefixes": "/agent", "allow_bot": True},
                 {"sender_id": TRUSTED, "scope": "group", "prefixes": "/AGENT", "allow_bot": True},
             ])
+
+    def test_wildcard_sender_validation_and_deduplication(self):
+        rules = normalize_agent_trusted_rules([
+            {"sender_id": "*", "scope": "all", "require_mention": True},
+            {"sender_id": "*", "scope": "chat", "chat_id": GROUP_CHAT, "prefixes": "/agent, >>", "require_mention": True},
+            {"sender_id": "*", "scope": "dm", "require_mention": True, "allow_mention": False, "allow_bot": False},
+            {"sender_id": "*", "scope": "group", "prefixes": "/ask", "require_mention": True},
+        ])
+        self.assertEqual(len(rules), 4)
+        self.assertTrue(all(r.sender_id == AGENT_TRUSTED_WILDCARD_SENDER for r in rules))
+        self.assertEqual(rules[0].prefixes, (DEFAULT_TRUSTED_PREFIX,))
+        self.assertTrue(rules[0].require_mention)
+        self.assertFalse(rules[0].allow_mention)
+        self.assertFalse(rules[0].allow_bot)
+        self.assertEqual(rules[1].chat_id, GROUP_CHAT)
+        self.assertEqual(rules[1].prefixes, ("/agent", ">>"))
+
+        bad_wildcard_cases = [
+            [{"sender_id": "*", "scope": "all"}],
+            [{"sender_id": "*", "scope": "all", "require_mention": False}],
+            [{"sender_id": "*", "scope": "group", "require_mention": None}],
+            [{"sender_id": "*", "scope": "all", "allow_mention": True}],
+            [{"sender_id": "*", "scope": "all", "allow_mention": True, "require_mention": True}],
+            [{"sender_id": "*", "scope": "all", "require_mention": True, "allow_bot": True}],
+            [{"sender_id": "ou_*", "scope": "all", "require_mention": True}],
+            [{"sender_id": "*123", "scope": "all", "require_mention": True}],
+            [{"sender_id": "**", "scope": "all", "require_mention": True}],
+            [{"sender_id": " * ", "scope": "all", "require_mention": True}],
+            [{"sender_id": "*", "scope": "chat", "chat_id": "*", "require_mention": True}],
+            [{"sender_id": "*", "scope": "all", "prefixes": "/agent", "require_mention": True},
+             {"sender_id": "*", "scope": "all", "prefixes": "/AGENT", "require_mention": True}],
+        ]
+        for case in bad_wildcard_cases:
+            with self.subTest(case=case):
+                with self.assertRaises(ValueError):
+                    normalize_agent_trusted_rules(case, suffix=AGENT_SUFFIX)
 
     def test_invalid_rule_shapes_and_fields_are_rejected(self):
         bad_cases = [
@@ -1061,6 +1099,205 @@ class TrustedAgentRuntimeTest(unittest.TestCase):
         self.send_live(m_filt)
 
         self.nothing_handed()
+
+    def test_wildcard_sender_allows_any_human_with_structured_mention_and_prefix(self):
+        self.set_rules([{"sender_id": "*", "scope": "all", "prefixes": "/agent", "require_mention": True}])
+        # Even when global agent_mention is False, structured @me + /agent still works on wildcard require_mention rules.
+        self.c.mention = False
+
+        # Group message with structured @me + /agent from any non-owner human triggers.
+        m_grp = with_mentions(
+            message("m_wc_grp", GROUP_CHAT, 1, sender=OTHER, kind="group", text=OWNER_LABEL + " /agent summarize thread"),
+            (ME, OWNER_LABEL),
+        )
+        self.send_live(m_grp)
+        got = self.handed()
+        self.assertEqual(got["id"], "m_wc_grp")
+        self.assertEqual(got["text"], "summarize thread")
+        self.assertIn(OTHER, got["forward"])
+        self.assertIn("所有会话（all，含私聊与群聊）", got["forward"])
+        res = self.c.channel_send({"ref": "ref_wc_1", "text": "summary ready", "kind": "answer", "reply_to": "m_wc_grp"})
+        self.assertIn("message_id", res)
+
+        # Direct message with structured @me + /agent from another human triggers.
+        m_dm = with_mentions(
+            message("m_wc_dm", DM_CHAT, 1, sender="u_any_colleague", kind="dm", text=OWNER_LABEL + " /agent check calendar"),
+            (ME, OWNER_LABEL),
+        )
+        self.send_live(m_dm)
+        got_dm = self.handed()
+        self.assertEqual(got_dm["id"], "m_wc_dm")
+        self.assertEqual(got_dm["text"], "check calendar")
+        self.assertIn("u_any_colleague", got_dm["forward"])
+
+    def test_wildcard_sender_blocks_missing_mention_at_all_plain_text_and_non_human_senders(self):
+        self.set_rules([{"sender_id": "*", "scope": "all", "prefixes": "/agent", "require_mention": True}])
+        self.c.mention = True
+        self.store.upsert_feed_chat({"id": "c_bot_wc", "kind": "bot", "bot": True, "name": "SomeBot"}, time.time())
+        self.store.upsert_feed_chat({"id": "c_off_wc", "kind": "official", "bot": False, "name": "Official"}, time.time())
+
+        # 1. /agent without structured @me is blocked.
+        self.send_live(message("m_wc_no_at", GROUP_CHAT, 1, sender=OTHER, kind="group", text="/agent no mention"))
+
+        # 2. Structured @me without /agent is blocked.
+        self.send_live(with_mentions(
+            message("m_wc_at_only", GROUP_CHAT, 2, sender=OTHER, kind="group", text=OWNER_LABEL + " hello there"),
+            (ME, OWNER_LABEL),
+        ))
+
+        # 3. @all + /agent is blocked.
+        m_all = with_mentions(
+            message("m_wc_at_all", GROUP_CHAT, 3, sender=OTHER, kind="group", text="@所有人 /agent broadcast"),
+            ("all", "@所有人"),
+        )
+        m_all["at_all"] = True
+        self.send_live(m_all)
+
+        # 4. Plain-text @name + /agent without structured AT span is blocked.
+        self.send_live(message("m_wc_plain_at", GROUP_CHAT, 4, sender=OTHER, kind="group", text=OWNER_LABEL + " /agent plain"))
+
+        # 5. Structured mention of someone else + /agent is blocked.
+        self.send_live(with_mentions(
+            message("m_wc_other_at", GROUP_CHAT, 5, sender=OTHER, kind="group", text=OTHER_LABEL + " /agent wrong person"),
+            ("u_someone_else", OTHER_LABEL),
+        ))
+
+        # 6. Non-human senders (bot, agent, system, official, app, cached bot) and bot/official chats are blocked.
+        for idx, stype in enumerate(("bot", "agent", "system", "official", "app"), start=10):
+            m_nh = with_mentions(
+                message(f"m_wc_nh_{stype}", GROUP_CHAT, idx, sender="b_any", kind="group", text=OWNER_LABEL + " /agent no"),
+                (ME, OWNER_LABEL),
+            )
+            m_nh["sender_type"] = stype
+            self.send_live(m_nh)
+
+        with self.c._lock:
+            self.c._members_cache[GROUP_CHAT] = (
+                time.time(), 100, [{"id": "b_cached", "name": "CachedBot", "kind": "bot"}],
+            )
+        m_cbot = with_mentions(
+            message("m_wc_cbot", GROUP_CHAT, 20, sender="b_cached", kind="group", text=OWNER_LABEL + " /agent no"),
+            (ME, OWNER_LABEL),
+        )
+        m_cbot["sender_type"] = "user"
+        self.send_live(m_cbot)
+
+        for chat_id, mid in (("c_bot_wc", "m_wc_bot_chat"), ("c_off_wc", "m_wc_off_chat")):
+            self.send_live(with_mentions(
+                message(mid, chat_id, 1, sender=OTHER, kind="dm", text=OWNER_LABEL + " /agent no"),
+                (ME, OWNER_LABEL),
+            ))
+
+        self.nothing_handed()
+
+    def test_wildcard_sender_runtime_defense_in_depth_against_unvalidated_rule(self):
+        # Even if a TrustedRule with sender_id="*" were injected bypassing normalize_agent_trusted_rules,
+        # runtime evaluation still refuses allow_mention, allow_bot, and missing structured @me.
+        self.c.trusted_rules = (
+            TrustedRule(sender_id="*", scope="all", prefixes=("/agent",), allow_mention=True, require_mention=False, allow_bot=True),
+        )
+        self.c.mention = True
+        self.send_live(message("m_def_no_at", GROUP_CHAT, 1, sender=OTHER, kind="group", text="/agent no at"))
+        self.send_live(with_mentions(
+            message("m_def_at_only", GROUP_CHAT, 2, sender=OTHER, kind="group", text=OWNER_LABEL + " mention only"),
+            (ME, OWNER_LABEL),
+        ))
+        m_bot = with_mentions(
+            message("m_def_bot", GROUP_CHAT, 3, sender="b_1", kind="group", text=OWNER_LABEL + " /agent bot"),
+            (ME, OWNER_LABEL),
+        )
+        m_bot["sender_type"] = "bot"
+        self.send_live(m_bot)
+        self.nothing_handed()
+
+        # Only human sender with structured @me + /agent passes.
+        self.send_live(with_mentions(
+            message("m_def_ok", GROUP_CHAT, 4, sender=OTHER, kind="group", text=OWNER_LABEL + " /agent human ok"),
+            (ME, OWNER_LABEL),
+        ))
+        self.assertEqual(self.handed()["text"], "human ok")
+
+    def test_wildcard_sender_union_precedence_and_guest_dm_fallback(self):
+        # Exact rule has scope="all" (less specific scope rank) with /agent; wildcard has scope="chat" (more specific
+        # scope rank) with /agent. On same-length prefix tie, exact sender_id must beat "*".
+        self.set_rules([
+            {"sender_id": "*", "scope": "chat", "chat_id": GROUP_CHAT, "prefixes": "/agent", "require_mention": True},
+            {"sender_id": TRUSTED, "scope": "all", "prefixes": "/agent", "require_mention": True},
+            {"sender_id": "*", "scope": "group", "prefixes": "/agent, >>", "require_mention": True},
+            {"sender_id": TRUSTED, "scope": "dm", "prefixes": "/work", "allow_mention": False},
+        ])
+        self.c.guest_rules = GuestRules({"guest_dm_mode": "all_confirm"})
+        self.c.guest_dm_enabled = True
+        self.c.guest_dm_allowed_senders = frozenset((OTHER, TRUSTED))
+
+        # 1. Same-length prefix tie in GROUP_CHAT: exact TRUSTED (scope=all) beats wildcard "*" (scope=chat).
+        self.send_live(with_mentions(
+            message("m_tie_exact", GROUP_CHAT, 1, sender=TRUSTED, kind="group", text=OWNER_LABEL + " /agent tie check"),
+            (ME, OWNER_LABEL),
+        ))
+        got_tie = self.handed()
+        self.assertEqual(got_tie["id"], "m_tie_exact")
+        self.assertIn("所有会话（all，含私聊与群聊）", got_tie["forward"])
+
+        # 2. Union: exact TRUSTED also inherits wildcard's extra prefix ">>" in GROUP_CHAT_2 when mentioning @me.
+        self.hub.received.clear()
+        self.send_live(with_mentions(
+            message("m_union_wc", GROUP_CHAT_2, 1, sender=TRUSTED, kind="group", text=OWNER_LABEL + " >>from union"),
+            (ME, OWNER_LABEL),
+        ))
+        got_union = self.handed()
+        self.assertEqual(got_union["text"], "from union")
+        self.assertIn("所有群聊（group）", got_union["forward"])
+
+        # 3. Non-matching DM from OTHER (plain /agent without @me, or plain @me without /agent) falls back to guest_dm.
+        self.hub.received.clear()
+        self.send_live(message("m_guest_1", DM_CHAT, 1, sender=OTHER, kind="dm", text="/agent visitor ask"))
+        got_g1 = self.handed()
+        self.assertEqual(got_g1["id"], "m_guest_1")
+        self.assertIs(got_g1["owner"], False)
+        self.assertEqual(got_g1["guest"]["trigger"], "agent")
+        self.assertIsNone(self.store.trusted_request("m_guest_1"))
+
+        self.hub.received.clear()
+        self.send_live(with_mentions(
+            message("m_guest_2", DM_CHAT, 2, sender=OTHER, kind="dm", text=OWNER_LABEL + " visitor mention"),
+            (ME, OWNER_LABEL),
+        ))
+        got_g2 = self.handed()
+        self.assertEqual(got_g2["id"], "m_guest_2")
+        self.assertIs(got_g2["owner"], False)
+        self.assertEqual(got_g2["guest"]["trigger"], "mention")
+        self.assertIsNone(self.store.trusted_request("m_guest_2"))
+
+        # 4. Wildcard DM rule with @me + /agent takes precedence over guest_dm as a full /agent turn.
+        self.hub.received.clear()
+        self.set_rules([{"sender_id": "*", "scope": "dm", "prefixes": "/agent", "require_mention": True}])
+        self.send_live(with_mentions(
+            message("m_wc_dm_full", DM_CHAT, 3, sender=OTHER, kind="dm", text=OWNER_LABEL + " /agent full dm"),
+            (ME, OWNER_LABEL),
+        ))
+        got_full = self.handed()
+        self.assertEqual(got_full["id"], "m_wc_dm_full")
+        self.assertNotIn("guest", got_full)
+        self.assertIsNotNone(self.store.trusted_request("m_wc_dm_full"))
+        self.assertIsNone(self.store.guest_request("m_wc_dm_full"))
+
+        # 5. Wildcard scoped DM/group rule without @me does not trigger an unnecessary backend chat_info lookup.
+        self.hub.received.clear()
+        lookups = []
+        orig_chat_info = self.backend.chat_info
+        self.backend.chat_info = lambda cid: (lookups.append(cid), orig_chat_info(cid))[1]
+        m_unk = message("m_wc_unk", "c_unknown_chat", 1, sender=OTHER, kind="group", text="/agent no mention")
+        m_unk["chat_kind_unknown"] = True
+        self.send_live(m_unk)
+        self.nothing_handed()
+        # Only _name_chat may inspect the unknown chat once when storing; the trusted check itself must not run extra lookups.
+        lookups_after_store = len(lookups)
+        m_unk2 = message("m_wc_unk_2", "c_unknown_chat", 2, sender=OTHER, kind="group", text="/agent still no mention")
+        m_unk2["chat_kind_unknown"] = True
+        self.send_live(m_unk2)
+        self.nothing_handed()
+        self.assertEqual(len(lookups), lookups_after_store)
 
 
 if __name__ == "__main__":

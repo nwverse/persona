@@ -140,7 +140,6 @@ type preflightDeps struct {
 	Topology      func(context.Context, installupgrade.CutoverPlan, bool) string
 	Inventory     ClientInventory
 	Requesters    func(context.Context) []Requester
-	UpdateActive  func() bool
 }
 
 // httpClient is the narrow HTTP client surface StageCandidate needs.

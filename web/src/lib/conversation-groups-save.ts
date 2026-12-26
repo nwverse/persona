@@ -3,10 +3,14 @@
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import { ApiError, enc, errorText } from "./api";
+import { isConversationPinned } from "./assistant-conversation-pins";
+import { isBackgroundSupervisor } from "./background-supervisor";
+import { availableConversation } from "./conversation-deleted";
 import { conversationGroups, groupPreview, groupsSupported, nextGroupColor, previewGroupWrite, sameGroups, sameTags, type GroupTagChange } from "./conversation-groups";
 import { movedTags } from "./conversation-group-actions";
 import { groupHoldText } from "./conversation-group-hold";
 import { captureGroupWrite, groupHold, groupWriteCurrent, scopeCurrent, type GroupHold, type GroupWriteContext, type GroupWriteScope } from "./conversation-groups-scope";
+import { isAside } from "./conversation-origin-reads";
 import { MANAGER_HEADER } from "./manager-choice";
 import { isNetworkFailure } from "./network-failure";
 import { apiOp } from "./ops";
@@ -100,6 +104,93 @@ export function moveToGroup(action: GroupWriteContext, chat: Pick<Session, "sess
     savesList: created, groups: created ? [...groups, { tag: group, color: chosen }] : groups,
     rows: [{ id: chat.session_id, tags: movedTags(chat.tags, groups, group) }],
   });
+}
+
+const sameGroupChat = (
+  a: Pick<Session, "session_id" | "machine_id">,
+  b: Pick<Session, "session_id" | "machine_id">,
+  profile: AssistantInfo | null,
+) => a.session_id === b.session_id
+  && (a.machine_id?.trim() || profile?.machine_id?.trim() || "") === (b.machine_id?.trim() || profile?.machine_id?.trim() || "");
+
+export interface MenuGroupState {
+  profile: AssistantInfo | null;
+  groups: readonly ConversationGroup[];
+  chats: readonly Session[];
+  inNoGroup?: (s: Session) => GroupHold | undefined;
+}
+
+/** Resolves a sidebar row-menu group choice right before dispatch (after a lazy import or background revision bump):
+ *  reuses `action` while still current, or safely rebinds within the same press-bound scope to the latest live profile
+ *  and group list — rejecting stale scopes, offline/saving holds, structural holds, removed/ungroupable chats, and
+ *  deleted or renamed target groups. */
+export function resolveMenuGroupAction(
+  action: GroupWriteContext,
+  chat: Session,
+  read: () => MenuGroupState,
+  requiredTag?: string,
+): { context: GroupWriteContext; chat: Session } | { hold: GroupHold } {
+  const { scope } = action;
+  if (!scopeCurrent(scope)) return { hold: "changed" };
+  const now = read();
+  const liveProfile = liveAssistantProfile(scope.owner);
+  const profile = liveProfile ?? now.profile;
+  const hold = groupHold(profile);
+  if (hold) return { hold };
+  if (!profile) return { hold: "loading" };
+
+  const storeAhead = liveProfile !== null && liveProfile !== now.profile;
+  let liveChat = now.chats.find((c) => sameGroupChat(c, chat, now.profile));
+  if (storeAhead) {
+    const freshRow = liveProfile.conversations.find((c) => sameGroupChat(c, chat, liveProfile));
+    const listedBefore = Boolean(now.profile?.conversations.some((c) => sameGroupChat(c, chat, now.profile)));
+    const candidate = freshRow ?? (!listedBefore && liveProfile.conversations === now.profile?.conversations ? liveChat : undefined);
+    if (
+      !candidate
+      || !availableConversation(candidate)
+      || candidate.archived
+      || candidate.listed_in_agents
+      || candidate.unlisted
+      || candidate.space
+      || isAside(candidate)
+      || candidate.session_id === liveProfile.main
+      || isBackgroundSupervisor(liveProfile, candidate.session_id)
+      || (!liveProfile.conversation_pins_orthogonal && liveProfile.leaders?.includes(candidate.session_id))
+    ) {
+      return { hold: "changed" };
+    }
+    const newlyPinned = isConversationPinned(liveProfile, candidate.session_id)
+      && (!now.profile || !isConversationPinned(now.profile, candidate.session_id));
+    if (newlyPinned) return { hold: "pinned" };
+    liveChat = liveChat ? candidate : undefined;
+  }
+
+  const structuralHold = now.inNoGroup?.(liveChat ?? chat);
+  if (structuralHold) return { hold: structuralHold };
+  if (!liveChat) return { hold: "changed" };
+
+  const currentGroups = storeAhead ? conversationGroups(profile) : now.groups;
+  const currentContext = groupWriteCurrent(action)
+    ? action
+    : captureGroupWrite(profile, currentGroups, scope);
+  if (!currentContext) return { hold: groupHold(profile) ?? "changed" };
+  if (requiredTag && !currentContext.expected.some((g) => g.tag === requiredTag)) return { hold: "changed" };
+  return { context: currentContext, chat: liveChat };
+}
+
+export function moveChatFromMenu(
+  action: GroupWriteContext,
+  chat: Session,
+  tag: string,
+  read?: () => MenuGroupState,
+): Promise<AssistantInfo | undefined> {
+  if (!read) return moveToGroup(action, chat, tag);
+  const resolved = resolveMenuGroupAction(action, chat, read, tag || undefined);
+  if ("hold" in resolved) {
+    sayGroupHold(resolved.hold);
+    return Promise.resolve(undefined);
+  }
+  return moveToGroup(resolved.context, resolved.chat, tag);
 }
 
 /** A chat dropped on a group ("": out of every group). As a menu's choice does, it writes against the groups the page
