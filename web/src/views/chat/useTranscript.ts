@@ -2072,7 +2072,6 @@ export function useTranscript(mid: string, sid: string, opts: {
             backgroundFoldCacheRef.current = new Map(kept);
             setBackgroundFoldCache(new Map(kept));
           }
-          comes(reconciled.items[0]?.seq);
           setItems(() => reconciled.items);
           if (p.tail_branches !== undefined) applyTailBranches(p.tail_branches);
           else applyTailBranches(NO_TAIL_BRANCHES);

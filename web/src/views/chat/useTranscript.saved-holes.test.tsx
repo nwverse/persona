@@ -411,6 +411,18 @@ it("does not come back with a new history that arrives before the page that repl
   expect([ids(), shown.hasMore]).toEqual([names(14, 15), true]);
 });
 
+it("two new histories in a row that go on with the same rows keep the ones above", async () => {
+  await import("../../lib/transcript-reconcile");
+  await open();
+  await until(() => calls.length === 1);
+  await answer(newest(11, 12, 13, 14));
+  await act(async () => {
+    listener!.items!({ ...newest(14, 15), history: "h1" } as never);
+    listener!.items!({ ...newest(14, 15), history: "h2" } as never);
+  });
+  expect(ids()).toBe(names(11, 12, 13, 14, 15));
+});
+
 it("a step the reader opened goes with the rows it belonged to, and its fold comes back", async () => {
   const fold = item("f14", 143, "assistant", { kind: "fold", text: "", fold: { items: 2, tools: 2, thoughts: 0, through_seq: 145 } as Item["fold"] });
   const page = [...turns(13), item("q14", 140, "user"), fold, item("a14", 146)];
