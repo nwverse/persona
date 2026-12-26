@@ -307,7 +307,7 @@ export struct MachineDesktopSection {
   }
 
   private entry(): string {
-    return desktopEntryKind(this.shown(), this.online, true);
+    return desktopEntryKind(this.shown(), this.online, this.model.screenShareAllowedFor(this.row));
   }
 
   private async refresh(): Promise<void> {
@@ -721,7 +721,7 @@ export struct MachineComputerControlSection {
                 .fontColor(Colors.working)
                 .width('100%')
               Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
-                if (this.info.screen_sharing) {
+                if (this.info.screen_sharing && this.model.screenShareAllowedFor(this.row)) {
                   if (this.hasSavedCredential) {
                     Button(tr('screen_one_tap_unlock'), { type: ButtonType.Capsule })
                       .attributeModifier(ButtonStyles.primary)

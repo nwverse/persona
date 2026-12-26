@@ -179,6 +179,8 @@ export struct ComputerScreenPage {
 
   @Monitor('model.connected') connectionChanged(): void { if (!this.model.connected) this.dismissForOwnerChange(); }
 
+  @Monitor('model.features') featuresChanged(): void { if (this.isVisible()) this.screen.endIfModuleOff(); }
+
   @Monitor('model.machines') machinesChanged(): void {
     const machine: ResourceRow | undefined = this.model.machines.find((candidate: ResourceRow) => this.sameMachine(candidate));
     if (!machine || !Wire.bool(machine.data(), 'online') || !this.screen.validateOwner()) this.dismissForOwnerChange();
@@ -1511,7 +1513,7 @@ export struct ComputerScreenPage {
               .maxFontScale(Tokens.typeMaxScale('bodyUi'))
               .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
               .fontColor(this.fullscreen ? Colors.secondaryGlassInk : Colors.secondary).textAlign(TextAlign.Center)
-            Button(tr('computer_screen_connect')).id('screen.retry').attributeModifier(ButtonStyles.secondary).onClick(() => { Haptics.tap(); this.open(); })
+            if (!this.screen.moduleOff()) Button(tr('computer_screen_connect')).id('screen.retry').attributeModifier(ButtonStyles.secondary).onClick(() => { Haptics.tap(); this.open(); })
           }.align(Alignment.Center).width('100%').padding(Tokens.page)
         }
         if (this.fullscreen) {

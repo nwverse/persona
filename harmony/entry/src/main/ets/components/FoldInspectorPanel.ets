@@ -1916,7 +1916,8 @@ export struct FoldInspectorPanel {
                         label: String(this.machineSummary(machine).working) + ' ' + tr('working')
                       })
                     }
-                    if (this.canPopOutWindow && !this.isCompactPane && machineOnline(machine)) {
+                    if (this.canPopOutWindow && !this.isCompactPane && machineOnline(machine) &&
+                      (this.model.screenShareAllowedFor(machine) || this.screenWindowPoppedOut && this.screenWindowMachineId === machine.id)) {
                       Button({ type: ButtonType.Capsule }) {
                         SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
                           .fontSize('11vp')

@@ -137,6 +137,7 @@ import {
   EXTERNAL_REVIEW_MODULE_FEATURE,
   LARK_MODULE_FEATURE,
   MAIL_MODULE_FEATURE,
+  SCREEN_SHARE_MODULE_FEATURE,
   WEEKLY_REVIEW_MODULE_FEATURE,
   hasRegisteredPushRoute,
   isHubModuleAllowed,
@@ -689,6 +690,14 @@ export class ClientModel {
   }
   larkModuleAllowed(): boolean {
     return this.demo || isHubModuleAllowed(LARK_MODULE_FEATURE, this.features, this.rememberedHubModules);
+  }
+  /** Computers' live screens: off only when this hub publishes module flags without `module.screen-share`. */
+  screenShareModuleAllowed(): boolean {
+    return this.demo || isHubModuleAllowed(SCREEN_SHARE_MODULE_FEATURE, this.features, this.rememberedHubModules);
+  }
+  /** The same for one computer, by the hub it belongs to. */
+  screenShareAllowedFor(machine: ResourceRow): boolean {
+    return (this.directoryOwnerFor(machine) || this).screenShareModuleAllowed();
   }
   inboxPageVisible(): boolean {
     return this.demo || !parseHiddenHubPages(this.sidebarConfig).has('inbox');
@@ -1482,7 +1491,7 @@ export class ClientModel {
   owns(generation: number, scope: string): boolean { return !this.retired && generation === this.generation && scope === this.scope(); }
   selectedScreenMachine(): ResourceRow | undefined {
     const chat = this.selected, profile = this.profile;
-    if (!this.connected || this.demo || !this.isChat() || !chat.machine || !profile.id ||
+    if (!this.connected || this.demo || !this.screenShareModuleAllowed() || !this.isChat() || !chat.machine || !profile.id ||
       (chat.group && chat.group !== profile.id) || (chat.manager && chat.manager !== profile.manager)) return undefined;
     const machine = ResourceRow.ownedMachine(this.machines, chat.machine, profile.id, profile.manager);
     if (!machine?.supportsScreen()) return undefined;
