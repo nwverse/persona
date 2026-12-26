@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -153,14 +154,16 @@ type sessionState struct {
 	// an explicit one outranks the manager's current default, while other agents always retain their legacy AppMode
 	// precedence.
 	// PlanThen: the mode this session, started in plan mode, goes on in once its plan is approved (planthen.go).
-	PlanThen         string `json:"plan_then,omitempty"`
-	PlanSelfEntered  bool   `json:"plan_self_entered,omitempty"`
-	DispatchReadonly bool   `json:"dispatch_readonly,omitempty"` // hub-resolved readonly capability; survives resume/switch
-	AppMode          string `json:"app_mode,omitempty"`
-	AppModeExplicit  bool   `json:"app_mode_explicit,omitempty"`
-	AppModeAt        int64  `json:"app_mode_at,omitempty"`
-	AutoDegraded     bool   `json:"auto_degraded,omitempty"`
-	AppEffort        string `json:"app_effort,omitempty"`
+	PlanThen                 string `json:"plan_then,omitempty"`
+	PlanSelfEntered          bool   `json:"plan_self_entered,omitempty"`
+	DispatchReadonly         bool   `json:"dispatch_readonly,omitempty"` // hub-resolved readonly capability; survives resume/switch
+	EnforceReadonlyRuntime   string `json:"enforce_readonly_runtime,omitempty"`
+	EnforceReadonlyOSSandbox bool   `json:"enforce_readonly_os_sandbox,omitempty"`
+	AppMode                  string `json:"app_mode,omitempty"`
+	AppModeExplicit          bool   `json:"app_mode_explicit,omitempty"`
+	AppModeAt                int64  `json:"app_mode_at,omitempty"`
+	AutoDegraded             bool   `json:"auto_degraded,omitempty"`
+	AppEffort                string `json:"app_effort,omitempty"`
 	// DesktopImportPlan requires a plan-mode transcript before a pending Claude Desktop import.
 	DesktopImportPlan bool `json:"desktop_import_plan,omitempty"`
 	// DesktopPendingModel / DesktopPendingEffort: requested initial Codex App settings still awaiting the owning
@@ -354,7 +357,9 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			if cur.TodoCreationID == "" {
 				cur.TodoCreationID = v.TodoCreationID
 			}
-			cur.DispatchReadonly, cur.BoundaryConstraints = cur.DispatchReadonly || v.DispatchReadonly, proto.MergeBoundaryConstraints(cur.BoundaryConstraints, v.BoundaryConstraints)
+			cur.DispatchReadonly = cur.DispatchReadonly || v.DispatchReadonly
+			cur.BoundaryConstraints = proto.MergeBoundaryConstraints(cur.BoundaryConstraints, v.BoundaryConstraints)
+			runtimeextras.MergeReadonlyBinding(&cur.EnforceReadonlyRuntime, &cur.EnforceReadonlyOSSandbox, v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox)
 			if v.RuntimeAssistant && cur.Pane == "" {
 				cur.RuntimeAssistant = true
 			}
@@ -630,7 +635,9 @@ func (s *stateFile) restoreLaunch(id string, prev sessionState, had bool, launch
 		prev.keepLaunchMetadata(v)
 		v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort = prev.Launcher, prev.Model, prev.ModelFingerprint, prev.ModelEffort
 		v.Cwd, v.StartedAt, v.PlanThen, v.EngineRuntime = prev.Cwd, prev.StartedAt, prev.PlanThen, prev.EngineRuntime
-		v.DispatchReadonly, v.BoundaryConstraints = v.DispatchReadonly || prev.DispatchReadonly, proto.MergeBoundaryConstraints(v.BoundaryConstraints, prev.BoundaryConstraints)
+		v.DispatchReadonly = v.DispatchReadonly || prev.DispatchReadonly
+		v.BoundaryConstraints = proto.MergeBoundaryConstraints(v.BoundaryConstraints, prev.BoundaryConstraints)
+		runtimeextras.MergeReadonlyBinding(&v.EnforceReadonlyRuntime, &v.EnforceReadonlyOSSandbox, prev.EnforceReadonlyRuntime, prev.EnforceReadonlyOSSandbox)
 		v.MCPPolicy = cloneAgentMCPPolicy(prev.MCPPolicy)
 	} else {
 		v.Launcher, v.Model, v.ModelFingerprint = launcher, "", ""
@@ -663,6 +670,7 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 		cur.Launcher, cur.Model, cur.ModelFingerprint, cur.ModelEffort = v.Launcher, v.Model, v.ModelFingerprint, v.ModelEffort
 		cur.Cwd, cur.StartedAt, cur.PlanThen, cur.Pane, cur.PendingSwitch = v.Cwd, v.StartedAt, v.PlanThen, v.Pane, v.PendingSwitch
 		cur.DispatchReadonly = cur.DispatchReadonly || v.DispatchReadonly
+		runtimeextras.MergeReadonlyBinding(&cur.EnforceReadonlyRuntime, &cur.EnforceReadonlyOSSandbox, v.EnforceReadonlyRuntime, v.EnforceReadonlyOSSandbox)
 		cur.PendingModel = v.PendingModel
 		cur.EngineHistory, cur.PendingHandoff = v.EngineHistory, v.PendingHandoff // a switch to another engine (engine_switch.go)
 		cur.MCPPolicy = cloneAgentMCPPolicy(v.MCPPolicy)
@@ -796,8 +804,10 @@ func (s *stateFile) engineHistories() map[string][]proto.EngineLeg {
 	}
 	return out
 }
-
 func (s *stateFile) get(id string) (sessionState, bool) {
+	if s == nil {
+		return sessionState{}, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, ok := s.Sessions[id]
@@ -1051,8 +1061,8 @@ func (s *stateFile) preserveLocked(id string, v sessionState) (sessionState, boo
 	}
 	return v, true
 }
-
 func (v *sessionState) mergeExisting(old sessionState) {
+	runtimeextras.PreserveReadonlyBinding(&v.DispatchReadonly, &v.EnforceReadonlyRuntime, &v.EnforceReadonlyOSSandbox, old.DispatchReadonly, old.EnforceReadonlyRuntime, old.EnforceReadonlyOSSandbox)
 	if old.contentTaintCleared && !v.ContentTaint.Active() {
 		v.contentTaintCleared = true
 	}
@@ -1278,13 +1288,6 @@ func (s *stateFile) delete(id string) {
 	}
 }
 
-// specificGuestKind returns the first trimmed non-empty guest kind that is not the generic "revoked" fallback.
 func specificGuestKind(kinds ...string) string {
-	for _, k := range kinds {
-		k = strings.TrimSpace(k)
-		if k != "" && k != "revoked" {
-			return k
-		}
-	}
-	return ""
+	return runtimeextras.SpecificGuestKind(kinds...)
 }

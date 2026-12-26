@@ -368,8 +368,12 @@ class HubChatTransport internal constructor(
                 else -> {
                     add("turns" to "2")
                     add("fold_work" to "1")
-                    // Server-side heterogeneous background folding for the default-folded main/direction chats.
-                    if (query.foldBackground) add("fold_background" to "1")
+                    if (query.timelineMeta) add("timeline_meta" to "1")
+                    val foldClasses = query.foldClasses
+                    when {
+                        !foldClasses.isNullOrEmpty() -> add("fold_classes" to foldClasses)
+                        foldClasses == null && query.foldBackground -> add("fold_background" to "1")
+                    }
                     query.beforeSeq?.let { add("before_seq" to it.toString()) }
                 }
             }

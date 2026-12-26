@@ -11,6 +11,21 @@ import (
 type liveModeUpdateFake struct {
 	curMode string
 	events  []string
+
+	assistantSession bool
+	runtimeAssistant bool
+	dispatchReadonly bool
+	belongs          any
+	proc             any
+	modesReply       string
+	modesErr         error
+	modesCalls       int
+	ackCalls         int
+	lastAckMode      string
+	nonEmptyAckCalls int
+	clearPlanCalls   int
+	refuseErr        error
+	refuseCode       string
 }
 
 func (f *liveModeUpdateFake) AwaitStateLoaded(context.Context) error { return nil }
@@ -19,7 +34,7 @@ func (f *liveModeUpdateFake) IsSubagentID(string) bool               { return fa
 func (f *liveModeUpdateFake) GuestToolsRefusal(string, []string, bool) error {
 	return nil
 }
-func (f *liveModeUpdateFake) IsAssistantSession(string) bool { return false }
+func (f *liveModeUpdateFake) IsAssistantSession(string) bool { return f.assistantSession }
 func (f *liveModeUpdateFake) SwitchingRefusal(string) error  { return nil }
 func (f *liveModeUpdateFake) TryCodexEffort(context.Context, string, string, string) (bool, bool, error) {
 	return false, false, nil
@@ -27,16 +42,19 @@ func (f *liveModeUpdateFake) TryCodexEffort(context.Context, string, string, str
 func (f *liveModeUpdateFake) ValidAssistantSessionModes(context.Context, string, string, string) error {
 	return nil
 }
-func (f *liveModeUpdateFake) AssistantOrigin(string) string                { return "" }
-func (f *liveModeUpdateFake) ConversationAgent(string) string              { return "" }
-func (f *liveModeUpdateFake) RuntimeAssistant(string) bool                 { return false }
-func (f *liveModeUpdateFake) IsDispatchReadonly(string) bool               { return false }
-func (f *liveModeUpdateFake) ValidModes(string, string) error              { return nil }
-func (f *liveModeUpdateFake) HasCodexPath(string) bool                     { return false }
-func (f *liveModeUpdateFake) HasTraexPath(string) bool                     { return false }
-func (f *liveModeUpdateFake) Refuse(string, string, json.RawMessage) error { return nil }
-func (f *liveModeUpdateFake) RefuseI18n(context.Context, string, string, json.RawMessage) error {
+func (f *liveModeUpdateFake) AssistantOrigin(string) string   { return "" }
+func (f *liveModeUpdateFake) ConversationAgent(string) string { return "" }
+func (f *liveModeUpdateFake) RuntimeAssistant(string) bool    { return f.runtimeAssistant }
+func (f *liveModeUpdateFake) IsDispatchReadonly(string) bool  { return f.dispatchReadonly }
+func (f *liveModeUpdateFake) ValidModes(string, string) error { return nil }
+func (f *liveModeUpdateFake) HasCodexPath(string) bool        { return false }
+func (f *liveModeUpdateFake) HasTraexPath(string) bool        { return false }
+func (f *liveModeUpdateFake) Refuse(string, string, json.RawMessage) error {
 	return nil
+}
+func (f *liveModeUpdateFake) RefuseI18n(_ context.Context, code, _ string, _ json.RawMessage) error {
+	f.refuseCode = code
+	return f.refuseErr
 }
 func (f *liveModeUpdateFake) PartialErr(err error) error                { return err }
 func (f *liveModeUpdateFake) NoPaneForModes(string) error               { return nil }
@@ -46,19 +64,25 @@ func (f *liveModeUpdateFake) NoteModes(_ string, mode, _ string)        { f.curM
 func (f *liveModeUpdateFake) PersistModes(string, string, string, bool) {}
 func (f *liveModeUpdateFake) PersistModesWithModelEffort(string, string, string, string, bool) {
 }
-func (f *liveModeUpdateFake) NotifySessions()                       {}
-func (f *liveModeUpdateFake) SetAutoDegraded(string, bool)          {}
-func (f *liveModeUpdateFake) SetRuntimeModeAck(string, any, string) {}
-func (f *liveModeUpdateFake) SetProcModelEffort(any, string, bool)  {}
-func (f *liveModeUpdateFake) RevokeGuest(string, string)            {}
-func (f *liveModeUpdateFake) SessionProc(string) any                { return nil }
-func (f *liveModeUpdateFake) ProcAlive(any) bool                    { return false }
-func (f *liveModeUpdateFake) ProcAgent(any) string                  { return "" }
-func (f *liveModeUpdateFake) LockProcSettings(any)                  {}
-func (f *liveModeUpdateFake) UnlockProcSettings(any)                {}
-func (f *liveModeUpdateFake) ProcEffortRestart(any, string) bool    { return false }
-func (f *liveModeUpdateFake) ProcNeedsRestart(any, string) bool     { return false }
-func (f *liveModeUpdateFake) ProcTuiOnly(any) bool                  { return false }
+func (f *liveModeUpdateFake) NotifySessions()              {}
+func (f *liveModeUpdateFake) SetAutoDegraded(string, bool) {}
+func (f *liveModeUpdateFake) SetRuntimeModeAck(_ string, _ any, mode string) {
+	f.ackCalls++
+	f.lastAckMode = mode
+	if mode != "" {
+		f.nonEmptyAckCalls++
+	}
+}
+func (f *liveModeUpdateFake) SetProcModelEffort(any, string, bool) {}
+func (f *liveModeUpdateFake) RevokeGuest(string, string)           {}
+func (f *liveModeUpdateFake) SessionProc(string) any               { return f.proc }
+func (f *liveModeUpdateFake) ProcAlive(any) bool                   { return false }
+func (f *liveModeUpdateFake) ProcAgent(any) string                 { return "" }
+func (f *liveModeUpdateFake) LockProcSettings(any)                 {}
+func (f *liveModeUpdateFake) UnlockProcSettings(any)               {}
+func (f *liveModeUpdateFake) ProcEffortRestart(any, string) bool   { return false }
+func (f *liveModeUpdateFake) ProcNeedsRestart(any, string) bool    { return false }
+func (f *liveModeUpdateFake) ProcTuiOnly(any) bool                 { return false }
 func (f *liveModeUpdateFake) StopIdleForModeRestart(string, any) (bool, bool) {
 	return false, false
 }
@@ -111,7 +135,7 @@ func (f *liveModeUpdateFake) OutsideStatus(string) (string, bool) { return "", f
 func (f *liveModeUpdateFake) SetTerminalEffort(context.Context, string, string, string, *bool, bool) error {
 	return nil
 }
-func (f *liveModeUpdateFake) Belongs(string) (any, string)               { return nil, "" }
+func (f *liveModeUpdateFake) Belongs(string) (any, string)               { return f.belongs, "" }
 func (f *liveModeUpdateFake) RuntimeSessionFields(string) RuntimeSession { return RuntimeSession{} }
 func (f *liveModeUpdateFake) OwnerOf(string) any                         { return nil }
 func (f *liveModeUpdateFake) RuntimeSessionID(string) bool               { return false }
@@ -137,10 +161,11 @@ func (f *liveModeUpdateFake) AbortGuest(any)                               {}
 func (f *liveModeUpdateFake) AbortGuestIfUnattested(any) (string, bool)    { return "", false }
 func (f *liveModeUpdateFake) CloseUnattested(context.Context, any, string) {}
 func (f *liveModeUpdateFake) CallSessionModes(context.Context, any, json.RawMessage) (string, error) {
-	return "", nil
+	f.modesCalls++
+	return f.modesReply, f.modesErr
 }
 func (f *liveModeUpdateFake) IsAgyAutoUnavailable(error) bool { return false }
-func (f *liveModeUpdateFake) ClearPendingPlan(any, string)    {}
+func (f *liveModeUpdateFake) ClearPendingPlan(any, string)    { f.clearPlanCalls++ }
 func (f *liveModeUpdateFake) InboxRuntimePolicy(string) any   { return nil }
 func (f *liveModeUpdateFake) GuestPolicy(string, []string, string) any {
 	return nil

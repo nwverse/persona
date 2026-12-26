@@ -2647,7 +2647,7 @@ items:
       paths:
         - server/internal/node/agentexec/cursor/cursoracp_bridge.go
         - server/internal/node/agentexec/cursor/cursoracp_protocol.go
-        - server/internal/node/agentexec/cursor/cursoracp_route.go
+        - server/internal/node/cursoracp_route_wire.go
         - android/core/contracts/src/main/kotlin/persona/core/contracts/Models.kt
         - apple/Shared/Models.swift
         - harmony/entry/src/main/ets/core/LauncherFleetHealth.ts

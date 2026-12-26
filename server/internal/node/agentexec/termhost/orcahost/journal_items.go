@@ -22,9 +22,9 @@ import (
 // items. A row always gives the same items the same numbers (a call is n, its result n+1), so what a client merges by
 // id is one call and its one result, however often the row was written again in between.
 
-// itemsVersion is raised when rows an app may hold become other items, so that it reads its pages again: they had what
-// Orca writes around a message as the owner's words, and NO_REPLY as an answer.
-const itemsVersion = ".items2"
+// itemsVersion is raised when rows an app may hold become other items, so that it reads its pages again: .items2 read
+// Orca's envelopes and NO_REPLY quiet ends; .items3 adds user pictures (image-ref) as lazy KindImage items.
+const itemsVersion = ".items3"
 
 // rowItemsMost keeps the numbers of rows written together (one sequence) apart: more than any row gives.
 const rowItemsMost = 10_000
@@ -40,13 +40,15 @@ type itemOptions struct {
 	whole bool
 	// again: for a reader who may have the rows as they were before: an item a row does not have any more is taken back.
 	again bool
+	// images: when non-nil, records each emitted user KindImage item's source block by item ID (for session.image).
+	images map[string]orcart.JournalBlock
 }
 
 // chatItems are the items of a stretch of a chat's journal, oldest first.
 func chatItems(rows []orcart.JournalItem, opts itemOptions) []proto.Item {
 	rows = ownRows(rows)
 	of, taken := callChanges(rows)
-	w := itemWriter{items: []proto.Item{}, whole: opts.whole, again: opts.again}
+	w := itemWriter{items: []proto.Item{}, whole: opts.whole, again: opts.again, images: opts.images}
 	shown := func(i int) bool { return opts.shown == nil || opts.shown(rows[i]) }
 	for i, row := range rows {
 		w.row, w.n = row, 0
@@ -82,13 +84,14 @@ func ownRows(rows []orcart.JournalItem) []orcart.JournalItem {
 
 // itemWriter numbers the items of a row and gives them its place and time.
 type itemWriter struct {
-	items []proto.Item
-	row   orcart.JournalItem
-	n     int  // the row's items so far
-	muted bool // the row is only there to pair others
-	whole bool
-	again bool
-	open  []string // calls in their block form not answered yet, oldest first
+	items  []proto.Item
+	row    orcart.JournalItem
+	n      int  // the row's items so far
+	muted  bool // the row is only there to pair others
+	whole  bool
+	again  bool
+	open   []string // calls in their block form not answered yet, oldest first
+	images map[string]orcart.JournalBlock
 }
 
 func (w *itemWriter) add(it proto.Item) {
@@ -129,6 +132,10 @@ func (w *itemWriter) message(body orcart.JournalBody) {
 		switch block.Type {
 		case journalwire.BlockText:
 			w.words(body, block)
+		case journalwire.BlockImage:
+			if body.Role == journalwire.RoleUser {
+				w.userImage(body, block)
+			}
 		case journalwire.BlockToolCall:
 			if block.Name == codexAsyncQuestion {
 				continue

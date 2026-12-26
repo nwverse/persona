@@ -205,7 +205,7 @@ test('publicPlacementAccess and UIPlacementReads negotiate timeline=1 and preven
   let current;
   const calls = [];
   const reads = new UIPlacementReads(value => { current = value; });
-  const get = async (view, timeline) => {
+  const get = async (view, _resolvedHost, timeline) => {
     calls.push([view, Boolean(timeline)]);
     return {
       layout: { owner: OWNER, revision: 'r1', baseline: [], overrides: [], timeline: { adopted: true, baseline: [], overrides: [] } },

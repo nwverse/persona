@@ -89,19 +89,19 @@ func pull(ctx context.Context, c *hub.Client, st *store.Store, bf *budget.File, 
 // alert sends each alert the budgets produced. A failed send is logged; the alert was already remembered, so it is not
 // retried the same day.
 func alert(ctx context.Context, c *hub.Client, st *store.Store, bf *budget.File, loc *time.Location) {
+	var notes []budget.Notice
 	err := st.View(func(s *store.State) error {
-		notes, err := bf.Alerts(s, time.Now(), loc)
-		if err != nil {
-			return err
-		}
-		for _, n := range notes {
-			if err := c.Notify(ctx, n.Title, n.Body, "token-usage-"+n.Key); err != nil {
-				log.Printf("token-usage: 发送提醒失败：%s", hub.LogText(err))
-			}
-		}
-		return nil
+		var err error
+		notes, err = bf.Alerts(s, time.Now(), loc)
+		return err
 	})
 	if err != nil {
 		log.Printf("token-usage: 检查预算失败：%v", err)
+		return
+	}
+	for _, n := range notes {
+		if err := c.Notify(ctx, n.Title, n.Body, "token-usage-"+n.Key); err != nil {
+			log.Printf("token-usage: 发送提醒失败：%s", hub.LogText(err))
+		}
 	}
 }

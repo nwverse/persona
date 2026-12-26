@@ -46,10 +46,11 @@ func okrCycleRequest(direction, tenure, id string, status okrwire.CycleStatus) o
 			DefinitionVersion: "v1",
 		}},
 		Series: []okrwire.MetricSeries{{
-			ID:             "primary",
-			MetricID:       "latency",
-			EnvFingerprint: "linux-amd64",
-			Role:           okr.SeriesPrimary,
+			ID:              "primary",
+			MetricID:        "latency",
+			EnvFingerprint:  "linux-amd64",
+			Role:            okr.SeriesPrimary,
+			ExpectedCadence: 24 * time.Hour,
 		}},
 	}
 }
@@ -238,7 +239,7 @@ func TestOKRObservationIdempotencyAndServerAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second observation: %v", err)
 	}
-	if written.NetChange != -20 || written.VerifiedSelf != 0 || written.Unverified != -20 {
+	if written.NetChange == nil || *written.NetChange != -20 || written.VerifiedSelf != 0 || written.Unverified != -20 {
 		t.Fatalf("server reconciliation = net %v self %v unverified %v, want -20/0/-20", written.NetChange, written.VerifiedSelf, written.Unverified)
 	}
 
@@ -246,7 +247,7 @@ func TestOKRObservationIdempotencyAndServerAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("same payload replay: %v", err)
 	}
-	if !replayed.Replayed || replayed.ObservationID != written.ObservationID || replayed.NetChange != written.NetChange {
+	if !replayed.Replayed || replayed.ObservationID != written.ObservationID || replayed.NetChange == nil || *replayed.NetChange != *written.NetChange {
 		t.Fatalf("replay = %+v, want original result marked replayed", replayed)
 	}
 	observations, err := store.loadObservations(ctx, "dir", "tenure", "cycle")
@@ -616,7 +617,7 @@ func TestOKRHTTPAndMCPPaths(t *testing.T) {
 	if err := json.Unmarshal([]byte(toolBoard), &board); err != nil {
 		t.Fatal(err)
 	}
-	if len(board.Metrics) != 1 || len(board.Metrics[0].Series) != 1 || board.Metrics[0].Series[0].Current != 90 {
+	if len(board.Metrics) != 1 || len(board.Metrics[0].Series) != 1 || board.Metrics[0].Series[0].Current == nil || *board.Metrics[0].Series[0].Current != 90 {
 		t.Fatalf("MCP observation did not update board: %+v", board.Metrics)
 	}
 }

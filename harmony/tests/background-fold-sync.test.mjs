@@ -52,7 +52,7 @@ registerHooks({
     // The real placement projection chain uses extensionless relative imports from .ts files; resolve
     // only that narrow chain so native/platform modules stay behind the boundary stub.
     if (context.parentURL?.endsWith('.ts') && specifier.startsWith('.') &&
-      (context.parentURL.includes('/core/ConversationPlacements.ts') || context.parentURL.includes('/core/UIPlacementProjection.ts') || context.parentURL.includes('/core/TimelinePolicy.ts') || context.parentURL.includes('/core/UIPlacementsLegacyCompat.ts')))
+      (context.parentURL.includes('/core/ConversationPlacements.ts') || context.parentURL.includes('/core/UIPlacementProjection.ts') || context.parentURL.includes('/core/UIPlacementResolve.ts') || context.parentURL.includes('/core/TimelinePolicy.ts') || context.parentURL.includes('/core/UIPlacementsLegacyCompat.ts')))
       return resolveArkTSImport(specifier, context.parentURL);
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
       return resolveArkTSImport(specifier, context.parentURL);

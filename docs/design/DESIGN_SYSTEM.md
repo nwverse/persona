@@ -546,6 +546,8 @@ on-demand model panel, not the everyday Assistant home (#6887).
   clipboard" for text/URLs, or a miniature photo badge + "Paste image" for images — with no background bar or close button,
   across `ShellComposerBar`, `ComposerRow`, and `PromptComposer` (all styles including BeautifulUI). Tapping fills the text
   or attaches the image(s) and consumes that copy; typing dismisses it immediately.
+  On iOS, Settings → Appearance & Navigation → Hide Paste Button in Chat is off by default. Turning it on stops
+  clipboard observation for this shortcut on this device. The placeholder, expand control and system paste menu stay available.
   On Android, while the clipboard holds a picture not yet offered, the focused composer offers **Paste** (a Secondary button)
   and ✕ **Don't paste** at its top, once per copy, and hardware `Ctrl+V` / `Meta+V` pastes a clipboard picture when present
   and otherwise passes through to text paste (`ComposerPaste.kt`).
@@ -625,7 +627,7 @@ on-demand model panel, not the everyday Assistant home (#6887).
   The Assistant panel lists other directions under Directions when their conversation or linked Agent is known (#29051).
   A pick inserts the same inline chip as a session reference and sends it with the user's words and attachments to their current chat.
 - Web permission picker (#5324, `PermissionPicker.tsx`): the mode's symbol (14 px), its name (13 px, truncates) and a
-  chevron; Full access at rest stays neutral, a pending change or failure uses `red`, Auto-review `mode-acts`; under a 300 px composer (a 320 px phone) only
+  chevron; Full access at rest stays neutral at every width and in the icon-only form, a pending change or failure uses `red`, Auto-review `mode-acts`; under a 600 px composer only
   the symbol. A mode not reported yet is named by no value: the raised hand and "Permission mode", no tooltip (#5756). Its menu is the shared `Menu` (300 px) with each mode's symbol, name and check; descriptions are tooltips
   (`MenuItem.tip`), except a disabled row's reason and a row asking again, which stay under the name.
 - A menu row that cannot be chosen fades its mark and its name to 40 % (#39579). The line under the name, often the reason,

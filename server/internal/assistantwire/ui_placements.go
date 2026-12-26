@@ -32,6 +32,24 @@ const (
 	CapabilityUIPlacementsComposerSlotsV1 = "ui_placements_composer_slots_v1"
 	UIPlacementComposerSlotsQuery         = "composer_slots"
 
+	// CapabilityUIPlacementsResolvedV1 advertises server-resolved effective layouts (?resolved=<host> paired with
+	// ?view=ui_placements_entry_presentation_v1). Defined in the wire contract ahead of server activation.
+	CapabilityUIPlacementsResolvedV1 = "ui_placements_resolved_v1"
+	UIPlacementResolvedQuery         = "resolved"
+
+	// CapabilityUIPlacementsPlanV1 advertises stateless server diff plans (GET /api/v1/navigation/placements/plan)
+	// and the batch-exclusive apply_plan PATCH operation. Defined in the wire contract ahead of server activation.
+	CapabilityUIPlacementsPlanV1 = "ui_placements_plan_v1"
+	UIPlacementsPlanPath         = "/api/v1/navigation/placements/plan"
+	RouteUIPlacementsPlanGet     = "GET " + UIPlacementsPlanPath
+	UIPlacementPlanScopeQuery    = "scope"
+	UIPlacementPlanSourceQuery   = "source"
+	UIPlacementPlanPresetQuery   = "preset"
+
+	// CapabilityUIPlacementsTimelineV2 advertises public timeline takeover (take_over_timeline) and bridged legacy
+	// fold compatibility. Defined in the wire contract ahead of server activation.
+	CapabilityUIPlacementsTimelineV2 = "ui_placements_timeline_v2"
+
 	// UIPlacementHubHeader is stamped by the Hub on placement requests forwarded over the Manager bus.
 	UIPlacementHubHeader        = "X-Persona-Placement-Hub"
 	UIPlacementChangedType      = "ui_placements_changed"
@@ -57,6 +75,12 @@ func ValidUIPlacementTimelineQuery(query url.Values) bool {
 // ValidUIPlacementComposerSlotsQuery accepts omission or exactly ?composer_slots=1.
 func ValidUIPlacementComposerSlotsQuery(query url.Values) bool {
 	return validOptionalOneQuery(query, UIPlacementComposerSlotsQuery)
+}
+
+// ValidUIPlacementResolvedQuery accepts omission or a single supported host (?resolved=web|ios|macos|android|harmony).
+func ValidUIPlacementResolvedQuery(query url.Values) bool {
+	values, requested := query[UIPlacementResolvedQuery]
+	return !requested || len(values) == 1 && UIPlacementHost(values[0]).Valid()
 }
 
 func validOptionalOneQuery(query url.Values, key string) bool {
@@ -88,4 +112,7 @@ type UIPlacementState struct {
 	// timeline-negotiated read (?timeline=1); older clients omit it. The wire type is the existing timeline bucket.
 	EffectiveTimeline []UIPlacementTimelineBucket `json:"effective_timeline,omitempty"`
 	ProtectedUndo     *UIPlacementProtectedUndo   `json:"protected_undo,omitempty"`
+	// Resolved holds the server-computed effective layout for all form factors of the requested host when negotiated
+	// with ?resolved=<host>&view=ui_placements_entry_presentation_v1. Omitted on legacy requests.
+	Resolved []UIPlacementResolvedBucket `json:"resolved,omitempty"`
 }

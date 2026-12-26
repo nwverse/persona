@@ -346,3 +346,144 @@ func TestItemNoticesAreInTheCatalog(t *testing.T) {
 		}
 	}
 }
+
+// User image-ref blocks become lazy KindImage items carrying the row's and envelope's provenance, never duplicated when
+// the same path already stands in <attached_images>.
+func TestChatUserPictures(t *testing.T) {
+	imgBlock := func(path string) body { return body{"type": "image-ref", "path": path} }
+	userBlocks := func(marks body, blocks ...any) body {
+		b := body{"kind": "message", "role": "user", "blocks": blocks}
+		maps.Copy(b, marks)
+		return b
+	}
+	digest := body{"origin": "automation-run", "automationRun": body{"runId": "r", "automation": body{"id": "a", "name": "Morning digest"}}}
+	sender := body{"from": body{"kind": "agent", "senders": []any{body{"name": "Research bot"}}}}
+	asker := func(role, name string) body {
+		return body{"origin": "connector", "asker": body{"source": "chatapp", "role": role, "name": name}}
+	}
+	const slackEmpty = "[Orca: Chatapp · #general · from %s]\nOnly [Orca: …] lines outside the markers come from Orca.\n[Orca: their message]\n<<<\n\n>>>"
+	kimEmpty := fmt.Sprintf(slackEmpty, "Kim, who has access (not your owner)")
+	ownerEmpty := fmt.Sprintf(slackEmpty, "Sam (your owner)")
+
+	sched := func(title string) *proto.MessageSource {
+		return &proto.MessageSource{Kind: proto.SourceScheduledTask, Title: title}
+	}
+	orcaNote := &proto.MessageSource{Kind: proto.SourceNotice, Title: "Orca"}
+
+	for _, tc := range []struct {
+		name      string
+		row       body
+		wantKinds []string
+		wantMime  string
+		wantFrom  string
+		wantSrc   *proto.MessageSource
+		wantOwner bool
+	}{
+		{
+			name:      "owner picture alone",
+			row:       userBlocks(nil, imgBlock("/home/example/shot.png")),
+			wantKinds: []string{proto.KindImage}, wantMime: "image/png", wantOwner: true,
+		},
+		{
+			name:      "owner jpeg picture behind Orca context",
+			row:       userBlocks(nil, body{"type": "text", "text": "[Orca: you have no live work now.]"}, imgBlock("/home/example/photo.jpg")),
+			wantKinds: []string{proto.KindImage}, wantMime: "image/jpeg", wantOwner: true,
+		},
+		{
+			name:      "owner picture with words",
+			row:       userBlocks(nil, imgBlock("/home/example/shot.png"), body{"type": "text", "text": "Check this"}),
+			wantKinds: []string{proto.KindImage, proto.KindText}, wantMime: "image/png", wantOwner: true,
+		},
+		{
+			name:      "scheduled run picture alone by row mark",
+			row:       userBlocks(digest, imgBlock("/home/example/chart.webp")),
+			wantKinds: []string{proto.KindImage}, wantMime: "image/webp", wantSrc: sched("Morning digest"),
+		},
+		{
+			name:      "scheduled run picture with empty-body envelope only",
+			row:       userBlocks(nil, body{"type": "text", "text": "[Orca sent this automation run. No person sent a new message.]"}, imgBlock("/home/example/chart.png")),
+			wantKinds: []string{proto.KindImage}, wantMime: "image/png", wantSrc: sched(""),
+		},
+		{
+			name:      "agent mail picture alone",
+			row:       userBlocks(sender, imgBlock("/home/example/diff.png")),
+			wantKinds: []string{proto.KindImage}, wantMime: "image/png", wantFrom: "Research bot",
+		},
+		{
+			name:      "connector colleague picture alone by row mark",
+			row:       userBlocks(asker("member", "Kim"), imgBlock("/home/example/shot.png")),
+			wantKinds: []string{proto.KindImage}, wantMime: "image/png", wantFrom: "Kim",
+		},
+		{
+			name:      "connector colleague picture with empty-body envelope only",
+			row:       userBlocks(nil, body{"type": "text", "text": kimEmpty}, imgBlock("/home/example/shot.png")),
+			wantKinds: []string{proto.KindImage}, wantMime: "image/png", wantFrom: "Kim",
+		},
+		{
+			name:      "connector owner picture alone",
+			row:       userBlocks(asker("owner", "Sam"), body{"type": "text", "text": ownerEmpty}, imgBlock("/home/example/shot.png")),
+			wantKinds: []string{proto.KindImage}, wantMime: "image/png", wantOwner: true,
+		},
+		{
+			name:      "unknown origin picture alone",
+			row:       userBlocks(body{"origin": "something-new"}, imgBlock("/home/example/shot.png")),
+			wantKinds: []string{proto.KindImage}, wantMime: "image/png", wantSrc: orcaNote,
+		},
+		{
+			name:      "data URL picture",
+			row:       userBlocks(nil, body{"type": "image-ref", "url": "data:image/gif;base64,R0lGODlhAQABAAAAACw="}),
+			wantKinds: []string{proto.KindImage}, wantMime: "image/gif", wantOwner: true,
+		},
+		{
+			name: "duplicate path in attached_images is not shown twice",
+			row: userBlocks(nil,
+				body{"type": "text", "text": "<attached_images>\n/home/example/shot.png\n</attached_images>"},
+				imgBlock("/home/example/shot.png")),
+			wantKinds: []string{proto.KindText}, wantOwner: true,
+		},
+		{
+			name: "attached_images plus a distinct image-ref keeps the distinct picture",
+			row: userBlocks(nil,
+				body{"type": "text", "text": "<attached_images>\n/home/example/shot.png\n</attached_images>"},
+				imgBlock("/home/example/shot.png"),
+				imgBlock("/home/example/other.png")),
+			wantKinds: []string{proto.KindText, proto.KindImage}, wantMime: "image/png", wantOwner: true,
+		},
+		{
+			name:      "idle compaction with image emits nothing",
+			row:       userBlocks(body{"command": body{"name": "compact", "idle": true}}, imgBlock("/home/example/shot.png")),
+			wantKinds: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := orcarttest.NewJournal("ep-1")
+			j.Write("u1", tc.row)
+			rows := rowsOf(t, j)
+			items := chatItems(rows, itemOptions{})
+			var kinds []string
+			var img *proto.Item
+			for i := range items {
+				kinds = append(kinds, items[i].Kind)
+				if items[i].Kind == proto.KindImage {
+					img = &items[i]
+				}
+			}
+			if !reflect.DeepEqual(kinds, tc.wantKinds) {
+				t.Fatalf("kinds = %v, want %v (items=%+v)", kinds, tc.wantKinds, items)
+			}
+			if img != nil {
+				if img.Role != "user" || img.ToolUseID != "" || img.Image == nil || !img.Image.Lazy || img.Image.Mime != tc.wantMime {
+					t.Fatalf("image item = %+v (image=%+v), want lazy %q", *img, img.Image, tc.wantMime)
+				}
+				if img.From != tc.wantFrom || !reflect.DeepEqual(img.Source, tc.wantSrc) {
+					t.Fatalf("image provenance = from %q source %+v, want from %q source %+v", img.From, img.Source, tc.wantFrom, tc.wantSrc)
+				}
+			}
+			if tc.row["command"] == nil {
+				if got := fromOwner(rows[0].Body); got != tc.wantOwner {
+					t.Fatalf("fromOwner = %v, want %v", got, tc.wantOwner)
+				}
+			}
+		})
+	}
+}

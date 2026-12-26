@@ -4,9 +4,9 @@ import type { UIPlacementAccess, UIPlacementRead } from './UIPlacementsLegacyCom
 import { buildOverallAdoptionPatch, COMPACT_FOCUS_PRESET_ID, planOverallLayoutAdoption, planPresetApply,
   presetApplyPatch, protectedUndoPatch } from './UIPlacementProjection';
 import type { OverallAdoptionIdentity, UIPlacementFormFactor, UIPlacementRegion } from './UIPlacementProjection';
-import type { UIPlacementConfirmation, UIPlacementLayout, UIPlacementOp, UIPlacementPatch, UIPlacementPresetID, UIPlacementRecommendation } from '../models/UIPlacementsWire';
+import type { UIPlacementConfirmation, UIPlacementLayout, UIPlacementOp, UIPlacementPatch, UIPlacementPresetID } from '../models/UIPlacementsWire';
 
-type FetchPlacement = (view: string, timeline?: boolean) => Promise<Record<string, Object> | undefined>;
+type FetchPlacement = (view: string, resolvedHost?: string, timeline?: boolean) => Promise<Record<string, Object> | undefined>;
 type PatchPlacement = (patch: UIPlacementPatch, view: string, timeline?: boolean) => Promise<Record<string, Object> | undefined>;
 type PlacementWriteOutcome = 'ready' | 'conflict' | 'failed';
 // 'blocked' is a precondition failure (no live writable read or stale revision); 'unavailable' covers
@@ -38,6 +38,7 @@ function cacheKey(access: UIPlacementAccess): string {
     access.owner.hub_scope,
     access.owner.manager_id,
     access.view ?? '',
+    access.resolvedHost ?? '',
     access.timeline ? '1' : '',
     access.timelineV2 ? '2' : '',
   ]);
@@ -79,6 +80,7 @@ export class UIPlacementReads {
     }
     const connection: PlacementConnection = { owner: access.owner, available: access.available, read, write,
       view: access.owner.kind === 'hub_public' ? access.view : '',
+      resolvedHost: access.owner.kind === 'hub_public' && access.view ? access.resolvedHost : undefined,
       timeline: access.owner.kind === 'hub_public' && access.timeline === true,
       timelineV2: access.owner.kind === 'hub_public' && access.timelineV2 === true,
       reading: false, writing: false, invalidated: false };
@@ -108,6 +110,7 @@ export class UIPlacementReads {
     if (!connection || connection.owner.manager_id !== manager || connection.available === available) return;
     const replacement: PlacementConnection = { owner: connection.owner, available, read: connection.read, write: connection.write,
       view: connection.view,
+      resolvedHost: connection.resolvedHost,
       timeline: connection.timeline,
       timelineV2: connection.timelineV2,
       reading: false, writing: false, invalidated: false };
@@ -128,9 +131,7 @@ export class UIPlacementReads {
   }
 
   async patch(request: UIPlacementPatch): Promise<boolean> {
-    const connection = this.active;
-    const outcome = await this.submit(request);
-    return outcome === 'ready' && this.active === connection && connection?.current !== undefined;
+    return (await this.submit(request)) === 'ready';
   }
 
   // Apply a server-advertised preset (default compact_focus) as one atomic, preset-tagged batch. The
@@ -229,10 +230,11 @@ export class UIPlacementReads {
       connection.writing = false;
     }
     // Always reconcile writes by rereading the authoritative snapshot for the same owner and view.
-    // The receipt only provides an immediate preview until that reread finishes and never populates the cache.
+    // Once a valid receipt has arrived, the write is saved; reread failures or disconnects are surfaced
+    // via editor status and keep further writes blocked until recovery without reporting the save failed.
     await this.refresh(connection, outcome);
+    if (outcome === 'ready') return 'ready';
     if (this.active !== connection || !connection.available) return 'blocked';
-    if (outcome === 'ready' && !connection.current) return 'unavailable';
     return outcome;
   }
 
@@ -252,6 +254,8 @@ export class UIPlacementReads {
 
   private accept(connection: PlacementConnection, value: UIPlacementRead): void {
     if (connection.view) value.entryPresentation = true;
+    else delete value.effective;
+    if (!connection.resolvedHost) delete value.resolved;
     if (connection.timelineV2) value.timelineV2 = true;
     else delete value.timelineV2;
     if (!connection.timeline) delete value.effectiveTimeline;
@@ -273,7 +277,7 @@ export class UIPlacementReads {
         let value: UIPlacementRead | undefined;
         let fallback: UIPlacementEditorStatus = 'unavailable';
         try {
-          value = decodePlacementRead(await connection.read(connection.view ?? '', connection.timeline), connection.owner);
+          value = decodePlacementRead(await connection.read(connection.view ?? '', connection.resolvedHost, connection.timeline), connection.owner);
         } catch (error) {
           const status = (error as PlacementFailure | undefined)?.status;
           if (status === 404 || status === 405 || status === 501) fallback = 'legacy';

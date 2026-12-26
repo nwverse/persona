@@ -58,7 +58,20 @@ data class ChatSnapshot(
     val pageEpoch: Long = 0L,
     /** True when live pushes or incremental catch-up items arrived after the last authoritative latest page. */
     val liveUpdatedAfterPage: Boolean = false,
+    /** Source-authoritative timeline metadata returned by negotiated `timeline_meta=1` reads (#37328). */
+    val timelineEntries: List<persona.core.contracts.generated.TimelineEntryMeta> = emptyList(),
 )
+
+/**
+ * How latest and `before_seq` `/items` reads ask the hub to fold background activity:
+ * - [Legacy]: old `fold_background=1` (when [enabled]) or unfolded (when false).
+ * - [Timeline]: adopted `ui_placements_timeline_v2` read policy sending `timeline_meta=1` and exact sorted
+ *   [foldClasses] (empty string means every class is outside: neither `fold_classes` nor `fold_background=1`).
+ */
+sealed interface BackgroundFoldRequest {
+    data class Legacy(val enabled: Boolean) : BackgroundFoldRequest
+    data class Timeline(val foldClasses: String) : BackgroundFoldRequest
+}
 
 interface ChatRepository {
     /** Complete current text in every snapshot, including each ordinary streaming delta. */
@@ -91,6 +104,17 @@ interface ChatRepository {
      * multi-hub wrappers can route to the owning stack's repository like [expandFold] / [loadRange].
      */
     suspend fun setBackgroundFoldRequest(session: SessionKey, enabled: Boolean) = Unit
+
+    /**
+     * Set this session's latest / `before_seq` background-fold read policy: either legacy `fold_background` or an
+     * adopted timeline policy (`timeline_meta=1` + `fold_classes`, #37328). Never applies to `after_seq` or ranges.
+     */
+    suspend fun setBackgroundFoldPolicy(session: SessionKey, policy: BackgroundFoldRequest) {
+        when (policy) {
+            is BackgroundFoldRequest.Legacy -> setBackgroundFoldRequest(session, policy.enabled)
+            is BackgroundFoldRequest.Timeline -> setBackgroundFoldRequest(session, false)
+        }
+    }
 
     /**
      * Items in `[fromSeq, throughSeq]` for search in chat, without opening the fold in the transcript

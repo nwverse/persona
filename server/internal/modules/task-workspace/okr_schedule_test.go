@@ -383,6 +383,10 @@ func TestReconcileContinuesAfterPartialFailure(t *testing.T) {
 	s, port, lister, b := reconcileFixture(t, okrwire.CycleStatusActive)
 	other := modapi.WorkspaceDirection{ID: "other-dir", TenureID: "other-term"}
 	lister.dirs = append(lister.dirs, other)
+	okrAuthorize(t, s, string(other.ID), string(other.TenureID))
+	if _, err := s.saveCycle(ctx, okrCycleRequest(string(other.ID), string(other.TenureID), "other-cycle", okrwire.CycleStatusActive)); err != nil {
+		t.Fatal(err)
+	}
 	otherKey := collectionKey(string(other.ID), string(other.TenureID))
 	port.ensureErrs[otherKey] = errors.New("store unavailable")
 
