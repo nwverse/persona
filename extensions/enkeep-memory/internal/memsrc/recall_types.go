@@ -122,9 +122,16 @@ type RecallRequest struct {
 	Trigger      string `json:"trigger"`
 	Domain       string `json:"domain,omitempty"`
 	Space        string `json:"space,omitempty"`
-	// IsOwnerPrivateSpace marks a private owner-only space; sensitive kinds
-	// (life/health/private person facts) require it.
-	IsOwnerPrivateSpace bool     `json:"is_owner_private_space,omitempty"`
+	// IsOwnerPrivateSpace marks a private owner-only space; kept for backward
+	// compatibility with legacy Hubs that do not send CallerScene yet.
+	IsOwnerPrivateSpace bool `json:"is_owner_private_space,omitempty"`
+	// CallerScene identifies the authoritative platform scene controlling access
+	// to life and health memories (owner_main, owner_leader, owner_private_space,
+	// work_space, dev_agent_handoff, outward, lockscreen_push, third_party_ext).
+	CallerScene string `json:"caller_scene,omitempty"`
+	// AuthorizedTiers carries explicit user grants ("life", "health") when
+	// CallerScene is third_party_ext; ignored for all other scenes.
+	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
 	Projects            []string `json:"projects,omitempty"`
 	Query               string   `json:"query,omitempty"`
 	TaskType            string   `json:"task_type,omitempty"`

@@ -346,7 +346,7 @@ func TestCategoriesTagged(t *testing.T) {
 	c, _ := newCurator(t, nil, "shadow")
 	d8ingest(t, c, u, d, schema.DailyOutput{Observations: []schema.Observation{fam}}, nil)
 	e := entryWith(c, fam.Text)
-	if e == nil || !slices.Contains(e.Cats(), entry.CatRelationships) || !slices.Contains(e.Cats(), entry.CatHealth) || e.Categories[0].By != entry.ByModel || e.Domain != entry.Life {
+	if e == nil || !slices.Contains(e.Cats(), entry.CatRelationships) || !slices.Contains(e.Cats(), entry.CatHealth) || e.Categories[0].By != entry.ByModel || e.Domain != entry.Health {
 		t.Fatalf("family+health kept and tagged: %+v %+v", e, c.St.S.Rejections)
 	}
 	if e.Resident(c.St.S.Switches) {

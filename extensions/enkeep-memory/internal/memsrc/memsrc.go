@@ -990,10 +990,12 @@ type Params struct {
 	// Unified recall scene parameters (all omitempty). They are
 	// part of the scene fingerprint so pagination cursors never leak across
 	// task/tool/error/kinds scenes.
-	TaskType   string   `json:"task_type,omitempty"`
-	ToolScopes []string `json:"tool_scopes,omitempty"`
-	ErrorSig   string   `json:"error_sig,omitempty"`
-	Kinds      []string `json:"kinds,omitempty"`
+	TaskType            string   `json:"task_type,omitempty"`
+	ToolScopes          []string `json:"tool_scopes,omitempty"`
+	ErrorSig            string   `json:"error_sig,omitempty"`
+	Kinds           []string `json:"kinds,omitempty"`
+	CallerScene     string   `json:"caller_scene,omitempty"`
+	AuthorizedTiers []string `json:"authorized_tiers,omitempty"`
 	// RecallCatalog supplies the value-free Seg 4 catalog summary for the
 	// nucleus4k standing prefix. Wire-invisible: the Hub never sends it; the
 	// extension builds it from its bounded hot index after Publish.

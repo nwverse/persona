@@ -844,8 +844,37 @@ func isLifePersonaType(f entry.Facet, typ string) bool {
 	return false
 }
 
-// inferObservationDomain deterministically infers work vs life when a model leaves domain blank.
-// Invalid non-empty enum values remain strictly rejected by checkObservation.
+// normalizeContentDomain enforces structured work/life/health domain consistency from
+// already-assigned domain, categories, facet/type, and space tags (no free-text scanning).
+func normalizeContentDomain(f entry.Facet, rawDomain, typ string, cats []string, space string, guardrailExempt bool) string {
+	dom := strings.ToLower(strings.TrimSpace(rawDomain))
+	switch dom {
+	case entry.Work, entry.Life, entry.Health:
+	default:
+		dom = entry.Work
+	}
+	if guardrailExempt {
+		return dom
+	}
+	if dom == entry.Health || slices.Contains(cats, entry.CatHealth) {
+		return entry.Health
+	}
+	if !entry.IsWorkMethodFacet(f) {
+		if dom == entry.Life || len(cats) > 0 || isLifePersonaType(f, typ) {
+			return entry.Life
+		}
+		if entry.IsHealthTag(space) {
+			return entry.Health
+		}
+		if isPersonalLifeSpace(space) {
+			return entry.Life
+		}
+	}
+	return dom
+}
+
+// inferObservationDomain deterministically infers work/life/health when a model leaves domain blank.
+// Existing category/persona-type cues take precedence over source channel or project binding.
 func inferObservationDomain(u *Unit, f entry.Facet, sessionCls entry.SessionClass, o schema.Observation) string {
 	src := ""
 	kind := ""
@@ -857,26 +886,35 @@ func inferObservationDomain(u *Unit, f entry.Facet, sessionCls entry.SessionClas
 		space = strings.TrimSpace(u.Meta.Space)
 		hasProject = len(u.Meta.Projects) > 0
 	}
-	// Rule 1: coding-agent / tool segments / todos / ledger / code review / named work project -> work.
+	payloadCats := entry.PayloadCategories(f, o.Text, o.Situation, o.Choice, o.Why)
+	sensCat := entry.CategoryOf(strings.TrimSpace(o.Sensitive))
+	// Rule 1 (Content-First): personal health category -> health, regardless of channel/project.
+	if sensCat == entry.CatHealth || slices.Contains(payloadCats, entry.CatHealth) {
+		return entry.Health
+	}
+	// Rule 2 (Content-First): non-work-method personal life category or persona type -> life.
+	if !entry.IsWorkMethodFacet(f) {
+		if isLifePersonaType(f, o.Type) || sensCat != "" || len(payloadCats) > 0 {
+			return entry.Life
+		}
+	}
+	// Rule 3 (Space fallback only when no category/type cue fired).
+	if !entry.IsWorkMethodFacet(f) {
+		if entry.IsHealthTag(space) {
+			return entry.Health
+		}
+		if isPersonalLifeSpace(space) {
+			return entry.Life
+		}
+	}
+	// Rule 3: coding-agent / tool segments / todos / ledger / code review / named work project -> work.
 	if src == entry.SrcTools || src == entry.SrcTodo || src == entry.SrcLedger ||
 		(src == entry.SrcAgent && sessionCls != entry.SessionDirectHuman) ||
 		kind == "segments" || kind == "code" ||
 		(hasProject && !isPersonalLifeSpace(space)) {
 		return entry.Work
 	}
-	// Rule 2: personal life space or non-work-method sensitive/interest payload -> life.
-	if !entry.IsWorkMethodFacet(f) {
-		if isPersonalLifeSpace(space) || isLifePersonaType(f, o.Type) {
-			return entry.Life
-		}
-		if sens := strings.TrimSpace(o.Sensitive); sens != "" && entry.CategoryOf(sens) != "" {
-			return entry.Life
-		}
-		if len(entry.PayloadCategories(f, o.Text, o.Situation, o.Choice, o.Why)) > 0 {
-			return entry.Life
-		}
-	}
-	// Rule 3: default to work.
+	// Rule 4: default to work.
 	return entry.Work
 }
 
@@ -910,7 +948,7 @@ func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier str
 	rawDomain := strings.ToLower(strings.TrimSpace(o.Domain))
 	domainInferred := false
 	switch rawDomain {
-	case entry.Work, entry.Life:
+	case entry.Work, entry.Life, entry.Health:
 		o.Domain = rawDomain
 	case "":
 		o.Domain = inferObservationDomain(u, f, sessionCls, o)
@@ -1185,6 +1223,7 @@ func (c *Curator) checkObservation(w *verify.Window, u *Unit, k *known, tier str
 		tagCategories(e, cats) // kept and tagged; the exits decide by category and scene
 		e.TagSpace(u.Meta.Space)
 	}
+	e.Domain = normalizeContentDomain(f, e.Domain, e.Type, cats, u.Meta.Space, e.GuardrailExempt)
 	if entry.IsAdhocIncidentShell(e) || entry.IsAssistantReportingScript(e) {
 		entry.ApplyMemoryClassV06(e, entry.ClassEphemeral)
 	} else if entry.IsWorkMethodFacet(f) {
@@ -1343,7 +1382,7 @@ func existingPrimaryDomainsForUnit(st *store.State, day, ref string) map[string]
 	}
 	for _, id := range sortedKeys(st.Entries) {
 		e := st.Entries[id]
-		if e == nil || !e.Live() || (e.Domain != entry.Work && e.Domain != entry.Life) {
+		if e == nil || !e.Live() || (e.Domain != entry.Work && e.Domain != entry.Life && e.Domain != entry.Health) {
 			continue
 		}
 		if e.First != "" && d < e.First {
@@ -1361,8 +1400,10 @@ func existingPrimaryDomainsForUnit(st *store.State, day, ref string) map[string]
 				continue
 			}
 			if k := quoteEventKey(evDay, ev.Ref, st.QuoteOf(ev)); k != "" {
-				if prev, exists := out[k]; !exists || (prev != entry.Work && e.Domain == entry.Work) {
+				if prev, exists := out[k]; !exists {
 					out[k] = e.Domain
+				} else {
+					out[k] = entry.ReconcileDomain(prev, e.Domain, false)
 				}
 			}
 		}
@@ -1373,6 +1414,7 @@ func existingPrimaryDomainsForUnit(st *store.State, day, ref string) map[string]
 func resolvePrimaryDomainForEvent(u *Unit, cands []*entry.Entry) string {
 	hasWork := false
 	hasLife := false
+	hasHealth := false
 	hasWorkMethod := false
 	hasLifePersonal := false
 	space := ""
@@ -1383,16 +1425,22 @@ func resolvePrimaryDomainForEvent(u *Unit, cands []*entry.Entry) string {
 		if e == nil {
 			continue
 		}
-		if e.Domain == entry.Work {
-			hasWork = true
-		} else if e.Domain == entry.Life {
+		switch e.Domain {
+		case entry.Health:
+			hasHealth = true
+		case entry.Life:
 			hasLife = true
+		case entry.Work:
+			hasWork = true
 		}
 		if entry.IsWorkMethodFacet(e.Facet) {
 			hasWorkMethod = true
-		} else if len(e.Cats()) > 0 || isPersonalLifeSpace(space) || isLifePersonaType(e.Facet, e.Type) {
+		} else if len(e.Cats()) > 0 || isPersonalLifeSpace(space) || isLifePersonaType(e.Facet, e.Type) || entry.IsFictionContext(e.PayloadTexts()...) {
 			hasLifePersonal = true
 		}
+	}
+	if hasHealth {
+		return entry.Health
 	}
 	if hasWork && !hasLife {
 		return entry.Work
@@ -1400,11 +1448,11 @@ func resolvePrimaryDomainForEvent(u *Unit, cands []*entry.Entry) string {
 	if hasLife && !hasWork {
 		return entry.Life
 	}
-	if hasWorkMethod {
-		return entry.Work
-	}
 	if hasLifePersonal {
 		return entry.Life
+	}
+	if hasWorkMethod {
+		return entry.Work
 	}
 	return entry.Work
 }
@@ -1659,10 +1707,7 @@ func (c *Curator) worldEntry(u *Unit, k *known, w *verify.Window, it schema.Item
 		subject = p
 	}
 	att := c.attributeEvidence(u, k, w, ev)
-	domain := it.Domain
-	if domain != entry.Life {
-		domain = entry.Work
-	}
+	domain := normalizeContentDomain(entry.World, it.Domain, it.Kind, cats, u.Meta.Space, false)
 	e := &entry.Entry{Facet: entry.World, Grain: entry.Action, Type: it.Kind, Text: strings.TrimSpace(it.Claim), Subject: subject,
 		Impact:       entry.Impact{Moment: strings.TrimSpace(it.Moment), Action: strings.TrimSpace(it.Impact), Object: strings.TrimSpace(it.ImpactObject)},
 		SingleSource: true, Domain: domain, Evidence: c.entryEvidenceWith(u, k, w, false, att, nil),
@@ -1693,8 +1738,10 @@ func (c *Curator) relationEntry(u *Unit, k *known, w *verify.Window, s, p, o, sN
 		return x
 	}
 	att := c.attributeEvidence(u, k, w, ev)
-	return &entry.Entry{Facet: entry.World, Grain: entry.Class, Type: p, Text: relationText(c.language(), sName, p, oName),
-		Subject: ref(s), Predicate: p, Target: ref(o), SingleSource: true, Domain: entry.Work,
+	txt := relationText(c.language(), sName, p, oName)
+	domain := normalizeContentDomain(entry.World, entry.Work, p, nil, u.Meta.Space, false)
+	return &entry.Entry{Facet: entry.World, Grain: entry.Class, Type: p, Text: txt,
+		Subject: ref(s), Predicate: p, Target: ref(o), SingleSource: true, Domain: domain,
 		Impact:   entry.Impact{Moment: "kb_lookup", Action: meaning, Object: sName},
 		Evidence: c.entryEvidence(u, att, nil), Origin: unitOrigin(u.Ref), OriginVersion: schema.DailyPrompt + "@" + schema.Ruleset,
 		Scopes: []entry.Scope{{Kind: entry.ScopeGlobal}}}

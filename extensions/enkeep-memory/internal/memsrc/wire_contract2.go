@@ -79,7 +79,9 @@ func (p Params) HasSceneParams() bool {
 		strings.TrimSpace(p.TaskType) != "" ||
 		len(p.ToolScopes) > 0 ||
 		strings.TrimSpace(p.ErrorSig) != "" ||
-		len(p.Kinds) > 0
+		len(p.Kinds) > 0 ||
+		strings.TrimSpace(p.CallerScene) != "" ||
+		len(p.AuthorizedTiers) > 0
 }
 
 // sceneParamHash returns a deterministic 12-hex-char fingerprint of p's scene-filtering
@@ -129,6 +131,12 @@ func sceneParamHash(p Params) string {
 		b.WriteString(strings.ToLower(strings.TrimSpace(p.ErrorSig)))
 		b.WriteString("\x1fkd=")
 		b.WriteString(strings.Join(normSlice(p.Kinds), ","))
+	}
+	if strings.TrimSpace(p.CallerScene) != "" || len(p.AuthorizedTiers) > 0 {
+		b.WriteString("\x1fcs=")
+		b.WriteString(strings.ToLower(strings.TrimSpace(p.CallerScene)))
+		b.WriteString("\x1fat=")
+		b.WriteString(strings.Join(normSlice(p.AuthorizedTiers), ","))
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:6])
@@ -386,6 +394,28 @@ func enrichContract2WireEntry(st *store.State, x Entry, e *entry.Entry, last str
 func matchesSceneParams(x Entry, p Params) bool {
 	if !p.HasSceneParams() {
 		return true
+	}
+	var spaces []string
+	if sp := strings.TrimSpace(x.OriginSpace); sp != "" {
+		spaces = []string{sp}
+	}
+	tier := entry.ClassifyPrivacy(entry.PrivacyInput{
+		Domain:       x.Domain,
+		Categories:   x.Categories,
+		OriginSpaces: spaces,
+	})
+	mode := entry.InjectOnDemand
+	if x.Standing {
+		mode = entry.InjectStanding
+	}
+	if !entry.AllowInScene(tier, entry.SceneRequest{
+		CallerScene:     p.CallerScene,
+		Domain:          p.Domain,
+		AuthorizedTiers: p.AuthorizedTiers,
+		Mode:            mode,
+		AllowLife:       recallAllowLifeDomain,
+	}) {
+		return false
 	}
 	if len(p.Layers) > 0 {
 		layer := strings.ToLower(strings.TrimSpace(x.Layer))

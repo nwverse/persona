@@ -33,6 +33,7 @@ const (
 	invFlagStable          = uint8(1 << 0)
 	invFlagPinned          = uint8(1 << 1)
 	invFlagPrivate         = uint8(1 << 2)
+	invFlagHealth          = uint8(1 << 3)
 	invCJKStart            = rune(0x4e00)
 	invCJKEnd              = rune(0x9fff)
 	invDirBuckets          = 4096
@@ -1135,11 +1136,11 @@ func buildRecallLiveIndexCtxErr(
 		if e != nil && len(e.Members) > 0 {
 			clusterEntries = append(clusterEntries, e)
 		}
-		cls, ok := liveEligibleEntryClass(st, e, entityNames, excluded, true)
+		cls, ok := liveEligibleEntryClass(st, e, entityNames, excluded, true, true)
 		if !ok {
 			continue
 		}
-		if cls != memsrc.RecallPrivacyOwnerPrivate && memsrc.IsKnownPublicRecallDomain(e.Domain) {
+		if cls == memsrc.RecallPrivacyPublicOrWork && memsrc.IsKnownPublicRecallDomain(e.Domain) {
 			pubDocs = append(pubDocs, e)
 		} else {
 			privDocs = append(privDocs, e)
@@ -1182,6 +1183,9 @@ func buildRecallLiveIndexCtxErr(
 		}
 		if uint32(i) >= publicCount {
 			f |= invFlagPrivate
+			if classifyEntryPrivacy(st, e, entityNames, excluded) == memsrc.RecallPrivacyOwnerHealth {
+				f |= invFlagHealth
+			}
 		}
 		flags[i] = f
 		pos := uint32(fnv1a(e.ID)) & idMask
@@ -1965,6 +1969,8 @@ func queryLiveRecallCandidatesWithIndex(
 	}
 
 	allowLife := memsrc.RecallRequestAllowsLife(req)
+	allowHealth := memsrc.RecallRequestAllowsHealth(req)
+	allowAnyPriv := allowLife || allowHealth
 	day := opts.NowDay
 	if day == "" {
 		day = time.Now().Format("2006-01-02")
@@ -1989,7 +1995,7 @@ func queryLiveRecallCandidatesWithIndex(
 		return nil, nil
 	}
 	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 {
-		return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), nil
+		return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, allowHealth, opts, day), nil
 	}
 
 	matcher := memsrc.NewRecallTokenMatcher(qTerms, ents, projs)
@@ -2039,7 +2045,18 @@ func queryLiveRecallCandidatesWithIndex(
 		}
 	}
 
-	docLimit := inv.docLimit(allowLife)
+	docLimit := inv.docLimit(allowAnyPriv)
+	if inv != nil && allowAnyPriv && allowLife != allowHealth {
+		for d := inv.publicCount; d < docLimit; d++ {
+			isHealth := (inv.docFlags[d] & invFlagHealth) != 0
+			if (isHealth && !allowHealth) || (!isHealth && !allowLife) {
+				if suppressed == nil {
+					suppressed = make(map[uint32]struct{})
+				}
+				suppressed[d] = struct{}{}
+			}
+		}
+	}
 	totalDocs := int(docLimit)
 	var supDF, extraDF [64]int
 	var supEntDF, supProjDF, extraEntDF, extraProjDF [16]int
@@ -2069,7 +2086,7 @@ func queryLiveRecallCandidatesWithIndex(
 		if i&255 == 0 && ctx != nil && ctx.Err() != nil {
 			return nil, nil
 		}
-		if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife) || req.ExitQuarantine.Has(e.ID) {
+		if !liveEligibleEntry(in.State, e, derived.entityNames, derived.excluded, allowLife, allowHealth) || req.ExitQuarantine.Has(e.ID) {
 			continue
 		}
 		totalDocs++
@@ -2091,7 +2108,7 @@ func queryLiveRecallCandidatesWithIndex(
 	}
 	for i := range derived.sidecars {
 		cls := derived.sidecarCls[i]
-		if cls == memsrc.RecallPrivacyBlock || (cls == memsrc.RecallPrivacyOwnerPrivate && !allowLife) || req.ExitQuarantine.Has(derived.sidecars[i].ID) {
+		if !tierAllowed(cls, allowLife, allowHealth) || req.ExitQuarantine.Has(derived.sidecars[i].ID) {
 			continue
 		}
 		totalDocs++
@@ -2118,7 +2135,7 @@ func queryLiveRecallCandidatesWithIndex(
 	var entDF, projDF [16]int
 
 	for i := range qTerms {
-		rt := inv.resolveToken(ctx, qTerms[i].Token, allowLife, suppressed, aBuf[:0], bBuf[:0])
+		rt := inv.resolveToken(ctx, qTerms[i].Token, allowAnyPriv, suppressed, aBuf[:0], bBuf[:0])
 		if ctx != nil && ctx.Err() != nil {
 			return nil, nil
 		}
@@ -2133,7 +2150,7 @@ func queryLiveRecallCandidatesWithIndex(
 		df[i] = d
 	}
 	for i, ent := range ents {
-		rt := inv.resolveToken(ctx, ent, allowLife, suppressed, aBuf[:0], bBuf[:0])
+		rt := inv.resolveToken(ctx, ent, allowAnyPriv, suppressed, aBuf[:0], bBuf[:0])
 		if ctx != nil && ctx.Err() != nil {
 			return nil, nil
 		}
@@ -2148,7 +2165,7 @@ func queryLiveRecallCandidatesWithIndex(
 		entDF[i] = d
 	}
 	for i, pr := range projs {
-		rt := inv.resolveToken(ctx, pr, allowLife, suppressed, aBuf[:0], bBuf[:0])
+		rt := inv.resolveToken(ctx, pr, allowAnyPriv, suppressed, aBuf[:0], bBuf[:0])
 		if ctx != nil && ctx.Err() != nil {
 			return nil, nil
 		}
@@ -2203,7 +2220,7 @@ func queryLiveRecallCandidatesWithIndex(
 	}
 	if activeMask == 0 && len(ents) == 0 && len(projs) == 0 {
 		if len(wantIDs) > 0 {
-			return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day), stats
+			return projectExplicitLiveIDs(in, wantIDs, derived, allowLife, allowHealth, opts, day), stats
 		}
 		return nil, stats
 	}
@@ -2511,7 +2528,7 @@ func queryLiveRecallCandidatesWithIndex(
 	}
 
 	if len(wantIDs) > 0 {
-		for _, it := range projectExplicitLiveIDs(in, wantIDs, derived, allowLife, opts, day) {
+		for _, it := range projectExplicitLiveIDs(in, wantIDs, derived, allowLife, allowHealth, opts, day) {
 			if !seen[it.ID] {
 				out = append(out, it)
 				seen[it.ID] = true

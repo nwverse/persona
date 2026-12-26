@@ -929,7 +929,7 @@ func TestRecallWithdrawal_UnrelatedInvalidationDoesNotDropHotIndex(t *testing.T)
 	}
 
 	// Also verify fail-closed behavior when derived is nil.
-	if _, ok := validateHotRecallItem(RecallProjectionInputs{State: snapState}, nil, false, memsrc.RecallItem{ID: "wf-mf1"}); ok {
+	if _, ok := validateHotRecallItem(RecallProjectionInputs{State: snapState}, nil, false, false, memsrc.RecallItem{ID: "wf-mf1"}); ok {
 		t.Fatal("validateHotRecallItem must fail closed when derived is nil")
 	}
 }
@@ -1448,7 +1448,7 @@ func BenchmarkRecallHotValidation_60kStateFullIndex(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			kept := 0
 			for _, it := range hotItems {
-				if _, ok := validateHotRecallItem(in, derived, false, it); ok {
+				if _, ok := validateHotRecallItem(in, derived, false, false, it); ok {
 					kept++
 				}
 			}
@@ -1464,7 +1464,7 @@ func BenchmarkRecallHotValidation_60kStateFullIndex(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			kept := 0
 			for _, it := range hotItems {
-				if _, ok := validateHotRecallItem(inWithTS, derived, false, it); ok {
+				if _, ok := validateHotRecallItem(inWithTS, derived, false, false, it); ok {
 					kept++
 				}
 			}
@@ -1493,7 +1493,7 @@ func BenchmarkRecallHotValidation_60kStateFullIndex(b *testing.B) {
 
 	b.Run("SelectToolError_WithLiveValidation", func(b *testing.B) {
 		filterHot := func(it memsrc.RecallItem) (memsrc.RecallItem, bool) {
-			return validateHotRecallItem(in, derived, false, it)
+			return validateHotRecallItem(in, derived, false, false, it)
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -1507,7 +1507,7 @@ func BenchmarkRecallHotValidation_60kStateFullIndex(b *testing.B) {
 
 	b.Run("SelectToolError_WithLiveValidation_1Tombstone", func(b *testing.B) {
 		filterHot := func(it memsrc.RecallItem) (memsrc.RecallItem, bool) {
-			return validateHotRecallItem(inWithTS, derived, false, it)
+			return validateHotRecallItem(inWithTS, derived, false, false, it)
 		}
 		b.ReportAllocs()
 		b.ResetTimer()
@@ -1536,7 +1536,7 @@ func BenchmarkRecallHotValidation_60kStateFullIndex(b *testing.B) {
 
 	b.Run("SelectTurnOpen_WithLiveValidation", func(b *testing.B) {
 		filterHot := func(it memsrc.RecallItem) (memsrc.RecallItem, bool) {
-			return validateHotRecallItem(in, derived, false, it)
+			return validateHotRecallItem(in, derived, false, false, it)
 		}
 		b.ReportAllocs()
 		b.ResetTimer()

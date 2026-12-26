@@ -135,7 +135,7 @@ func overlapTwin(s *store.State, e *entry.Entry) *entry.Entry {
 // unifySinglePrimaryDomain enforces that one (day, ref, norm.Q(quote)) event belongs to a single primary domain
 // across live entries in s so one sentence is never split into work+life twins.
 func unifySinglePrimaryDomain(s *store.State, e *entry.Entry) {
-	if s == nil || e == nil || s.EntryEvidenceCount(e) == 0 || (e.Domain != entry.Work && e.Domain != entry.Life) {
+	if s == nil || e == nil || s.EntryEvidenceCount(e) == 0 || (e.Domain != entry.Work && e.Domain != entry.Life && e.Domain != entry.Health) {
 		return
 	}
 	byUnit := map[string]map[string]bool{}
@@ -164,8 +164,12 @@ func unifySinglePrimaryDomain(s *store.State, e *entry.Entry) {
 		}
 		existing := existingPrimaryDomainsForUnit(s, day, ref)
 		for k := range keys {
-			if pd := existing[k]; pd == entry.Work || pd == entry.Life {
-				e.Domain = pd
+			if pd := existing[k]; pd == entry.Work || pd == entry.Life || pd == entry.Health {
+				if e.Domain == entry.Health || pd == entry.Health {
+					e.Domain = entry.Health
+				} else {
+					e.Domain = pd
+				}
 				return
 			}
 		}
@@ -404,7 +408,7 @@ func mergeSightingDeltaCoreWithOpts(c *Curator, old, e *entry.Entry, day string,
 	prevFirst, prevLast := old.First, old.Last
 	prevScopes := slices.Clone(old.Scopes)
 	prevCats := slices.Clone(old.Categories)
-	prevSens, prevSpace := old.Sensitive, old.OriginSpace
+	prevSens, prevSpace, prevDomain := old.Sensitive, old.OriginSpace, old.Domain
 	prevLev := old.Leverage
 	if prevLev != nil {
 		lv := *prevLev
@@ -506,6 +510,9 @@ func mergeSightingDeltaCoreWithOpts(c *Curator, old, e *entry.Entry, day string,
 	if old.OriginSpace != prevSpace {
 		p.OriginSpace = entry.StrPtr(old.OriginSpace)
 	}
+	if old.Domain != prevDomain {
+		p.Domain = entry.StrPtr(old.Domain)
+	}
 	if !leverageEqual(old.Leverage, prevLev) && old.Leverage != nil {
 		lv := *old.Leverage
 		p.Leverage = &lv
@@ -565,6 +572,9 @@ func mergeSighting(old, e *entry.Entry, day string, hints entry.SessionHintLooku
 	sort.Strings(old.ObservedUserWeeks)
 	old.Evidence = trimEvidence(old.Evidence)
 	old.MergeCategories(e)              // what a sighting carries, the entry carries (0.2.0-beta.40)
+	if old.Domain != "" || e.Domain != "" {
+		old.Domain = entry.ReconcileDomain(old.Domain, e.Domain, entry.IsWorkMethodFacet(old.Facet))
+	}
 	old.MergeLeverage(e.Leverage)       // the wider reach, the longer horizon, the first principle (daily/17)
 	old.Tagged = old.Tagged || e.Tagged // the same claim read again under the tagging rules
 	if fresh {
@@ -1551,6 +1561,16 @@ func reconcileMemberCategories(s *store.State, k *entry.Entry) {
 			}
 		}
 	}
+	dom := k.Domain
+	for _, m := range liveMembers {
+		dom = entry.ReconcileDomain(dom, m.Domain, entry.IsWorkMethodFacet(k.Facet))
+	}
+	if slices.Contains(k.Cats(), entry.CatHealth) {
+		dom = entry.Health
+	}
+	if dom != "" {
+		k.Domain = dom
+	}
 }
 
 // File puts an action under a class (or a self-reported entry, which is only counted: its text is never touched).
@@ -1572,7 +1592,7 @@ func (c *Curator) File(actionID, classID, run string) error {
 	a.Updated = now
 
 	prevCats := slices.Clone(k.Categories)
-	prevSens, prevSpace := k.Sensitive, k.OriginSpace
+	prevSens, prevSpace, prevDomain := k.Sensitive, k.OriginSpace, k.Domain
 	addedMember := false
 	if !slices.Contains(k.Members, actionID) {
 		k.Members = append(k.Members, actionID)
@@ -1612,6 +1632,9 @@ func (c *Curator) File(actionID, classID, run string) error {
 	}
 	if k.OriginSpace != prevSpace {
 		kp.OriginSpace = entry.StrPtr(k.OriginSpace)
+	}
+	if k.Domain != prevDomain {
+		kp.Domain = entry.StrPtr(k.Domain)
 	}
 	c.commitPatchAt(entry.EvFile, a, classID, "", run, now, ap)
 	c.commitPatchAt(entry.EvFile, k, actionID, "member", run, now, kp)
@@ -1732,7 +1755,7 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 
 	prevScopes := slices.Clone(into.Scopes)
 	prevCats := slices.Clone(into.Categories)
-	prevSens, prevSpace := into.Sensitive, into.OriginSpace
+	prevSens, prevSpace, prevDomain := into.Sensitive, into.OriginSpace, into.Domain
 	intoPatch := &entry.EventPatch{Recount: true}
 
 	for _, id := range from.Members {
@@ -1789,6 +1812,9 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 	} else {
 		into.MergeCategories(from)
 	}
+	if into.Domain != "" || from.Domain != "" {
+		into.Domain = entry.ReconcileDomain(into.Domain, from.Domain, entry.IsWorkMethodFacet(into.Facet))
+	}
 	intoUserEdited := into.User != nil && strings.TrimSpace(into.User.Text) != ""
 	if !intoUserEdited || len(entry.EntryScenarioTags(into.Flags)) == 0 {
 		if mergedFlags, addedScenario := entry.MergeEntryScenarioTags(into.Flags, from.Flags); len(addedScenario) > 0 {
@@ -1838,6 +1864,9 @@ func (c *Curator) Merge(fromID, intoID, why, run string) error {
 	}
 	if into.OriginSpace != prevSpace {
 		intoPatch.OriginSpace = entry.StrPtr(into.OriginSpace)
+	}
+	if into.Domain != prevDomain {
+		intoPatch.Domain = entry.StrPtr(into.Domain)
 	}
 	if into.MergeWorkflowStructure(from) {
 		intoPatch.Workflow = into.WorkflowPatch()
