@@ -101,13 +101,36 @@ export function projectSidebarHoverCard(
   if (!resolved.fromServerResolved && !resolved.hasBucket) return DEFAULT_SIDEBAR_HOVER_CARD;
 
   const visById = new Map<string, UIPlacementVisibility>();
+  const presentDetails: SidebarHoverDetailEntryID[] = [];
   for (const entry of resolved.entries) {
     visById.set(entry.id, entry.visibility);
+    if (DETAIL_IDS.has(entry.id)) {
+      presentDetails.push(entry.id as SidebarHoverDetailEntryID);
+    }
   }
+
   const detailOrder: SidebarHoverDetailEntryID[] = [];
-  for (const nextId of resolved.order) {
-    if (!DETAIL_IDS.has(nextId)) continue;
-    if (visById.get(nextId) !== "hidden") detailOrder.push(nextId as SidebarHoverDetailEntryID);
+  const emitted = new Set<string>();
+  let cursor = 0;
+  for (const id of SIDEBAR_HOVER_DETAIL_ORDER) {
+    if (visById.has(id)) {
+      while (cursor < presentDetails.length) {
+        const nextId = presentDetails[cursor++]!;
+        if (emitted.has(nextId)) continue;
+        emitted.add(nextId);
+        if (visById.get(nextId) !== "hidden") detailOrder.push(nextId);
+        break;
+      }
+    } else if (!emitted.has(id)) {
+      emitted.add(id);
+      detailOrder.push(id);
+    }
+  }
+  for (const nextId of presentDetails) {
+    if (!emitted.has(nextId)) {
+      emitted.add(nextId);
+      if (visById.get(nextId) !== "hidden") detailOrder.push(nextId);
+    }
   }
 
   return {
