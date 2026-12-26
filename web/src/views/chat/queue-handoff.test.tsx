@@ -265,7 +265,7 @@ describe("ChatView queue-to-turn handoff continuity", () => {
       capabilities: { send: true, queue_edit: true },
       queued: ["First"],
     } as Session;
-    const edit = vi.fn(async () => ({ queue: [] }));
+    const edit = vi.fn(async () => ({ queue: ["First"] }));
     await act(async () => root.render(
       <QueuePanel
         session={s}

@@ -4557,13 +4557,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.sessionSwarm(ctx, p.SessionID, params)
 	case "session.queue.edit":
 		var a struct {
-			Keep []int `json:"keep"`
+			Keep     []int    `json:"keep"`
+			Expected []string `json:"expected_queue"`
 		}
 		_ = json.Unmarshal(params, &a)
 		if n.isAssistantSession(p.SessionID) { // a Persona conversation's queue is claude's, over stream-json (#4342)
-			return n.assistantEditQueue(ctx, p.SessionID, a.Keep)
+			return n.assistantEditQueue(ctx, p.SessionID, a.Keep, a.Expected)
 		}
-		queue, err := n.editQueue(ctx, p.SessionID, a.Keep)
+		queue, err := n.editQueue(ctx, p.SessionID, a.Keep, a.Expected)
 		return map[string]any{"queue": queue}, err
 	case "session.queue.send_now": // #6088
 		send := n.sendQueuedNow

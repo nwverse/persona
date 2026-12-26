@@ -210,6 +210,8 @@ export interface SessionCapabilities {
   queue_edit?: boolean;
   queue_send_now?: boolean;
   approve?: boolean;
+  /** A queue edit is refused (queue_changed) when the queue is not its expected_queue, with nothing changed. */
+  queue_expected?: boolean;
   /** This session can receive replies to its native async questions. */
   answer_questions?: boolean;
   /** Native async question capability hint; absent falls back to descriptor/legacy Codex predicate. */

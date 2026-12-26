@@ -27,8 +27,10 @@ function setup() {
   const memory: { current?: QueueSnapshot } = { current: undefined };
   let currentPending = pend;
   const removed = vi.fn((ids: string[]) => { currentPending = currentPending.filter((p) => !ids.includes(p.id)); });
-  const editQueue = vi.fn(async (keep: number[]) => ({ queue: keep.map((i) => ["SS", "SS"][i]) }));
+  let serverQueue: string[] = [];
+  const editQueue = vi.fn(async () => ({ queue: serverQueue }));
   const render = async (queued: string[], pending?: QueueCandidate[]) => {
+    serverQueue = queued;
     const list = pending ?? currentPending;
     await act(async () => {
       const props: QueuePanelProps = {

@@ -339,6 +339,9 @@ describe("the working chat's outgoing queue", () => {
         bodies.push(JSON.parse(String(init?.body)));
         return new Promise<Response>((resolve) => replies.push(resolve));
       }
+      if (String(input).includes("/sessions?")) {
+        return Promise.resolve(json({ sessions: [captured.session], remove: [], total: 1, has_more: false, revision: "fresh" }));
+      }
       if (String(input).endsWith("/queue")) return Promise.resolve(editQueue(JSON.parse(String(init?.body)).keep));
       return Promise.resolve(json({}));
     }));
@@ -742,7 +745,7 @@ describe("the working chat's outgoing queue", () => {
 
   it("deletes two identical queued messages with a late old-queue push and restores no ghost bubble on reload", async () => {
     await open({ ...working, capabilities: { send: true, queue_edit: true } });
-    editQueue.mockImplementation(async (keep: number[]) => json({ queue: keep.map((i) => ["SS", "SS"][i]) }));
+    editQueue.mockImplementation(() => json({ queue: captured.session!.queued }));
     const ids: string[] = [];
     for (let i = 0; i < 2; i++) {
       const sent = sendFromBox({ text: "SS", images: [] });
