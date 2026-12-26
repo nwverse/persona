@@ -90,14 +90,14 @@ func (n *Node) assistantRoutineAttestation(id string) (string, bool) {
 		}
 		return "", false
 	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if p := n.processes.Session(id); p != nil {
 		return read(p)
 	}
 	if p := n.processes.Provisional(id); p != nil {
 		return read(p)
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	if p := n.spare; p != nil && p.id == id {
 		return read(p)
 	}

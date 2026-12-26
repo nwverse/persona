@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/spaces/internal/templates"
+	"github.com/nwverse/persona-extensions/extensions/spaces/internal/travel"
 	"github.com/nwverse/persona-extensions/pluginkit/spaces/kernel"
 )
 
@@ -23,7 +24,7 @@ import (
 const (
 	protocolVersion = "2025-06-18"
 	serverName      = "spaces"
-	serverVersion   = "0.5.0" // equal to the manifest version; TestServerVersionMatchesManifest holds it there
+	serverVersion   = "0.8.0" // equal to the manifest version; TestServerVersionMatchesManifest holds it there
 )
 
 // JSON-RPC 2.0 error codes.
@@ -50,6 +51,8 @@ type Tool struct {
 var destructive = map[string]bool{
 	"space_write": true, "type_write": true, "entity_write": true, "delete": true,
 	"trip_setup": true, "trip_shift": true,
+	"trip_import_apply": true, "trip_restore_booking": true,
+	"trip_split_apply": true,
 }
 
 // table is the one list of tools. The manifest allows exactly the read-only ones.
@@ -78,6 +81,22 @@ var table = []Tool{
 		About: "With permission, add optional time fields to this space and show the itinerary on one trip, or hide it without removing data. Get the current revision from trip_report first."},
 	{Name: "trip_shift", Input: shiftInput, Run: runShift,
 		About: "After explicit approval, apply the exact trip_preview or undo a previous move. Changes Spaces dates only. Never changes external bookings."},
+	{Name: "trip_import_preview", Read: true, Input: calendarPreviewInput, Run: runCalendarPreview,
+		About: "Preview calendar invitations for one enabled trip. Show additions, updates, conflicts, skipped rows and cancellations before saving. Follow next_offset using the preview value."},
+	{Name: "trip_import_apply", Input: calendarApplyInput, Run: runCalendarApply,
+		About: "After owner confirmation apply only selected trip_import_preview rows. On first import this adds calendar fields to plan records. Never changes external reservations."},
+	{Name: "trip_canceled", Read: true, Input: canceledInput, Run: runCanceled,
+		About: "List canceled plans still recoverable in Spaces. Their recorded costs are currently excluded from this trip."},
+	{Name: "trip_restore_booking", Input: restoreBookingInput, Run: runRestoreBooking,
+		About: "After owner confirmation restore a canceled local plan and its cost from trip_canceled. This does not rebook a reservation."},
+	{Name: "trip_expenses", Read: true, Input: expensesInput, Run: runExpenses,
+		About: "Read one enabled trip's group cost ledger, allocation coverage and a page of plans. Use member numbers from the group. Positive net means money to receive. Only give repayment suggestions when ready. Keep names and amounts private."},
+	{Name: "trip_split_preview", Read: true, Input: func() map[string]any { return splitInput(false) }, Run: runSplitPreview,
+		About: "Preview group setup, a traveler name correction or addition, plan allocations, one reimbursement or correction, or visibility in Costs. Explain affected prices, travelers and balances in the owner's language. Earlier splits keep the original participants. Nothing is saved."},
+	{Name: "trip_split_apply", Input: func() map[string]any { return splitInput(true) }, Run: runSplitApply,
+		About: "After owner approval save the exact trip_split_preview change to Spaces. This only updates trip records. No payment is sent. On a lost reply read trip_expenses before proposing another change."},
+	{Name: "trip_statement", Read: true, Input: statementInput, Run: runStatement,
+		About: "Read one traveler's statement by stable member number. Only related, reviewed rows appear. A positive net means money to receive. If ready is false report incomplete totals without proposing a settlement. Voided receipts have no effect. Follow next_offset with the traveler-specific revision. Keep this report private."},
 }
 
 // Tools returns the tools in the order the server lists them.
@@ -673,6 +692,9 @@ func entityOf(sp *kernel.Space, w *kernel.World, e *kernel.Entity) entityOut {
 		out.Phase = string(w.Phase(e))
 		out.Moves = append(out.Moves, t.Moves(e.Status)...)
 		for _, p := range t.Props {
+			if travel.InternalCalendarValue(t, p.Key) || travel.LedgerField(sp, t, p.Key) {
+				continue
+			}
 			if v := w.Value(e, p.Key); v != nil {
 				out.Values[p.Key] = v
 			}
@@ -988,6 +1010,7 @@ func writeEntity(b *kernel.Base, space string, in kernel.EntityInput, now time.T
 		return nil, nil, err
 	}
 	var t *kernel.Type
+	var original *kernel.Entity
 	if in.ID == "" {
 		if t, err = newType(sp, in.Type); err != nil {
 			return nil, nil, err
@@ -1001,6 +1024,7 @@ func writeEntity(b *kernel.Base, space string, in kernel.EntityInput, now time.T
 			}
 		}
 		if i := slices.IndexFunc(sp.Entities, func(e *kernel.Entity) bool { return e != nil && e.ID == in.ID }); i >= 0 {
+			original = sp.Entities[i]
 			t = typeByKey(sp, sp.Entities[i].Type)
 		}
 	}
@@ -1009,6 +1033,9 @@ func writeEntity(b *kernel.Base, space string, in kernel.EntityInput, now time.T
 			return nil, nil, err
 		}
 		if in.Values, err = relatedValues(sp, t, in.Values); err != nil {
+			return nil, nil, err
+		}
+		if err := travel.ManualValues(sp, t, original, in.Values); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -1055,6 +1082,10 @@ func runDerive(b *kernel.Base, now time.Time, raw json.RawMessage) (any, error) 
 		return nil, err
 	}
 	e, err := sp.Derive(b, a.ID, t.Key, a.Title, now)
+	if err != nil {
+		return nil, err
+	}
+	e, err = travel.DetachCopy(sp, t, e, now)
 	if err != nil {
 		return nil, err
 	}

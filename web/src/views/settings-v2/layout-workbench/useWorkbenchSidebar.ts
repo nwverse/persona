@@ -21,7 +21,7 @@ import {
   type SidebarRowDisplayKey,
 } from "../../../lib/sidebar-display";
 import { useSidebarIconMode } from "../../../lib/sidebar-icons";
-import { arrangeSections, pageKey as canonicalPageKey, readSidebarOmitted, removePageGroup, placePage, sidebarPageEnabled, useSidebarOmitted, type SidebarPrefs } from "../../../lib/sidebar-pages";
+import { arrangeSections, pageKey as canonicalPageKey, projectLegacyHealthOmitted, readSidebarOmitted, removePageGroup, placePage, sidebarPageEnabled, useSidebarOmitted, type SidebarPrefs } from "../../../lib/sidebar-pages";
 import { addPageGroup, movePage, renamePageGroup } from "../../../lib/sidebar-page-more";
 import { useLoadedStarredCount, useStarredSetting } from "../../../lib/starred-summary";
 import { patchSidebarVisibility } from "../../../lib/start-page";
@@ -129,27 +129,33 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
   const sharedOmittedPages = useSidebarOmitted();
   const sidebarVisibilitySupported = useSyncedSidebarVisibility();
 
-  const canonicalLocalHidden = useMemo(
-    () => (localHiddenPages.size ? readSidebarOmitted([...localHiddenPages]) : localHiddenPages),
-    [localHiddenPages],
+  const purePageKeys = useMemo(() => purePages.map((p) => p.k), [purePages]);
+
+  const canonicalLocalHidden = useMemo(() => {
+    const raw = localHiddenPages.size ? readSidebarOmitted([...localHiddenPages]) : localHiddenPages;
+    return projectLegacyHealthOmitted(purePageKeys, sidebarPrefs, raw) ?? raw;
+  }, [localHiddenPages, purePageKeys, sidebarPrefs]);
+
+  const projectedSharedOmitted = useMemo(
+    () => projectLegacyHealthOmitted(purePageKeys, sidebarPrefs, sharedOmittedPages) ?? sharedOmittedPages,
+    [purePageKeys, sidebarPrefs, sharedOmittedPages],
   );
 
-  const combinedHiddenPages = useMemo(
-    () =>
-      localHiddenPages.size
-        ? readSidebarOmitted([...localHiddenPages, ...sharedOmittedPages])
-        : sharedOmittedPages,
-    [localHiddenPages, sharedOmittedPages],
-  );
+  const combinedHiddenPages = useMemo(() => {
+    const raw = localHiddenPages.size
+      ? readSidebarOmitted([...localHiddenPages, ...sharedOmittedPages])
+      : sharedOmittedPages;
+    return projectLegacyHealthOmitted(purePageKeys, sidebarPrefs, raw) ?? raw;
+  }, [localHiddenPages, sharedOmittedPages, purePageKeys, sidebarPrefs]);
 
   const localOnlyHiddenPages = useMemo(() => {
     if (!canonicalLocalHidden.size) return canonicalLocalHidden;
     const out = new Set<string>();
     for (const k of canonicalLocalHidden) {
-      if (!sharedOmittedPages.has(k)) out.add(k);
+      if (!projectedSharedOmitted.has(k)) out.add(k);
     }
     return out;
-  }, [canonicalLocalHidden, sharedOmittedPages]);
+  }, [canonicalLocalHidden, projectedSharedOmitted]);
 
   const unmaskedArrangement = useMemo(() => {
     const { sections, more, keys } = arrangeSections(purePages, sidebarPrefs);
@@ -188,12 +194,12 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
     const orderedKeys: string[] = [];
     const seen = new Set<string>();
     for (const k of unmaskedArrangement.keys) {
-      if (sharedOmittedPages.has(k) && !isProtectedNavPage(k)) {
+      if (projectedSharedOmitted.has(k) && !isProtectedNavPage(k)) {
         orderedKeys.push(k);
         seen.add(k);
       }
     }
-    for (const k of sharedOmittedPages) {
+    for (const k of projectedSharedOmitted) {
       if (!seen.has(k) && !isProtectedNavPage(k)) orderedKeys.push(k);
     }
     const entries = orderedKeys.map<HiddenNavEntry>((k) => {
@@ -211,7 +217,7 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
       entries.push({ page, source: "default", returnDestination: "", returnLabel: t("settings-ui-layout.nav_group_top") });
     }
     return entries;
-  }, [canonicalLocalHidden, pagesByKey, sharedOmittedPages, unmaskedArrangement, purePages, sidebarPrefs, combinedHiddenPages]);
+  }, [canonicalLocalHidden, pagesByKey, projectedSharedOmitted, unmaskedArrangement, purePages, sidebarPrefs, combinedHiddenPages]);
 
   // In-place editor arrangement: keeps Hub-synced omitted pages (and unchosen/dormant entries)
   // in their true group and order position so hiding/restoring never jumps rows to a bottom section,
@@ -369,7 +375,7 @@ export function useWorkbenchSidebar(sidebarPrefs: SidebarPrefs, applyLocalEdit: 
       const page = pagesByKey.get(canonical);
       const unchosen = page && !sidebarPageEnabled(page, sidebarPrefs);
       const place = () => applyLocalEdit(() => placePage(unmaskedArrangement.keys, canonical, { group: moveTo === MORE_GROUP ? null : moveTo ?? "" }));
-      if (unchosen && !sharedOmittedPages.has(canonical)) {
+      if (unchosen && !projectedSharedOmitted.has(canonical)) {
         place();
         return true;
       }

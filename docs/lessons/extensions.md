@@ -1,8 +1,34 @@
 # Lessons: extension settings lifecycle
 
+- The GitHub comparison endpoint returns a diff from the common ancestor
+  (#42487). Check that ancestor against the submitted review before using the
+  files. Test a force push with a convincing patch, a renamed path reused by
+  another file and a credential refresh between the review and the comparison.
+
+- Tool text and client views have separate privacy boundaries (#42467). Check the
+  serialized `no_cache` field and the generic fallback on every view with private
+  labels. Test both an explicit request and the same call on a text-only host.
+  For a capped effort page, generate more projects than bars and compare the
+  result to the original tasks. A grouped project must never become a false zero.
+
 - Checking alerts can rewrite the budget file even when nobody edits a limit (#42279).
   Reject unknown fields and duplicate model and span pairs before selecting reminders.
   Verify the original bytes survive a failed check and a corrected file works on the next read.
+
+- An archive keyed by ISO week can hold overlapping rolling reviews (#42429).
+  Compare their actual local start dates and end times before taking differences.
+  Test a year with week 53, the same local cutoff across a clock change and a
+  replacement between index reads. Do not match task identities by title alone.
+
+- A new flashcard answered exactly at midnight consumes the next day's
+  allowance (#42613). Stop forecast sessions before that grade. Compare
+  generated traces against the real review queue, including short learning
+  steps, skipped local times, rest days and a nearly finished day.
+
+- A household preview copied through JSON loses the typed relation slices
+  until `Base.Check` restores them (#42513). Check the copy before simulating
+  a write. Test the same approval against a reopened store. A pending purchase
+  can reduce the shopping gap without increasing the stock available to cook.
 
 - An omitted model selects the global budget (#42229). Check tool arguments against the advertised
   field names before decoding into a struct. A typo or a null value can otherwise look like omission.
@@ -12,6 +38,21 @@
   (#42281). Show the stale-preview message before treating it as a new request for
   the same day. Test a redraw and a second save from the same old page state, and
   check the write guard again from a separate storage handle.
+
+- A canceled booking can reverse a group balance after a reimbursement (#42547).
+  Preserve the actual receipt when excluding the canceled price. Test recovery,
+  voiding a receipt, and two writers submitting the same preview. Divide refunds
+  by magnitude and negate the result so rounding reverses the original charge.
+
+- A group-wide equal split with an omitted participant list changes meaning when
+  someone joins (#42638). Pin earlier participants before expanding a roster and
+  recheck canceled plans too. Test a renamed schema after deleting the last group.
+  Editable field labels are unsuitable for identifying a previous installation.
+
+- Deriving a plan also copies compatible fields (#42377). A copied calendar link
+  makes the next update ambiguous. Keep the duplicate as an independent plan,
+  then test that an import still finds only the original booking. Validate the
+  reverse label in every field language. It has a shorter limit than a field name.
 
 - Keep hub calls outside the usage store lock (#42218). A pending notification or quota lookup
   can otherwise block a local card. In tests, have the fake hub wait for a local read before replying.
