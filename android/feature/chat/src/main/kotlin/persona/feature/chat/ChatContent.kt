@@ -16,6 +16,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.text
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.contentDescription
@@ -736,14 +738,12 @@ internal fun ChatLineContent(
             val summary = if (line.live && !waits) {
                 val label = remember(line.steps, names, configuration) { runningWorkLabel(res, line.steps, names) }
                 val seconds = if (line.start == null) null else line.elapsedSeconds(rememberNow(1_000).value)
-                label.text(res, seconds)
-            } else workSummary(res, line, recordedDuration, waiting = waits, names = names, awaitingSteps = awaitingApprovalSteps)
-            WorkGroup(summary, line.open,
+                label.at(res, seconds)
+            } else workLineLabel(res, line, recordedDuration, waiting = waits, names = names, awaitingSteps = awaitingApprovalSteps)
+            WorkGroup(summary.words, line.open,
                 { onToggle(line.id) }, running = line.live && !waits,
-                trailing = if (workingLabel != null) ({
-                    Text(workingLabel, Modifier.widthIn(max = Tokens.Size.box120), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }) else null,
-                spokenTrailing = workingLabel,
+                trailing = if (workingLabel != null) ({ WorkingCount(workingLabel, working) }) else null,
+                spokenTrailing = workingLabel, summaryEnd = summary.end,
                 onTerminal = onTerminal?.takeIf { ChatTerminalPlaces.onWorkLine(line.live, PersonaTheme.style) },
                 terminalLabel = stringResource(R.string.chat_screen_open_terminal)) {}
             if (!line.live && !LocalInPicture.current) {
@@ -774,6 +774,25 @@ internal fun ChatLineContent(
 /** Persona's thoughts stay expandable inside the work line across every style (Glass, Brief, Board). */
 @Composable
 private fun ChatRenderStyle.hidesThoughts(): Boolean = false
+
+/** Preserve the full spoken count and shorten only the visual label that would otherwise truncate. */
+@Composable
+internal fun WorkingCount(label: String, count: Int) {
+    val short = stringResource(R.string.chat_overview_subagents_running_count, count)
+    androidx.compose.ui.layout.Layout(
+        modifier = Modifier.clearAndSetSemantics { text = AnnotatedString(label) },
+        content = {
+            Text(label, maxLines = 1, softWrap = false)
+            Text(short, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        },
+    ) { children, constraints ->
+        val limit = minOf(Tokens.Size.box120.roundToPx(), constraints.maxWidth / 2)
+        val full = children.first().maxIntrinsicWidth(constraints.maxHeight) <= limit
+        val chosen = if (full) children.first() else children.last()
+        val value = chosen.measure(constraints.copy(maxWidth = limit))
+        layout(value.width, value.height) { value.placeRelative(0, 0) }
+    }
+}
 
 /**
  * Whether a compact work fold has any step that would render when expanded.

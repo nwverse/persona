@@ -42,10 +42,13 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -256,6 +259,8 @@ fun WorkGroup(
     terminalLabel: String = "",
     /** A meaningful [trailing] value, such as a working count, joined to the row's spoken summary; clocks leave it null. */
     spokenTrailing: String? = null,
+    /** A time or outcome that should stay whole when the leading words are too long. */
+    summaryEnd: String = "",
     content: @Composable ColumnScope.() -> Unit,
 ) {
     // Content under the header fades over the space it takes (iOS ToolGroupView ForEach.unfolding, ToolViews.swift:342,
@@ -267,7 +272,8 @@ fun WorkGroup(
     }
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
-    val spoken = stringResource(R.string.designsystem_with_state, listOfNotNull(summary, spokenTrailing).joinToString(" · "),
+    val complete = if (summaryEnd.isEmpty()) summary else "$summary · $summaryEnd"
+    val spoken = stringResource(R.string.designsystem_with_state, listOfNotNull(complete, spokenTrailing).joinToString(" · "),
         stringResource(if (expanded || peek != null) R.string.designsystem_expanded else R.string.designsystem_collapsed))
     val style = PersonaTheme.style
     val glass = style == AppStyle.Glass
@@ -294,9 +300,10 @@ fun WorkGroup(
                 } else if (style == AppStyle.Board) {
                     JIcon(PhIcons.Wrench, null, size = Tokens.Space.l, tint = palette.detailInk, decorative = true)
                 }
-                // The end carries elapsed time or a failed-step count, even when a command is long.
-                Text(summary, style = type.caption, color = labelInk, maxLines = 1, softWrap = false,
-                    overflow = TextOverflow.MiddleEllipsis, modifier = Modifier.weight(1f, fill = style == AppStyle.Board))
+                val slot = Modifier.weight(1f, fill = style == AppStyle.Board)
+                if (summaryEnd.isEmpty()) Text(summary, slot, style = type.caption, color = labelInk,
+                    maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+                else WorkLabel(summary, summaryEnd, labelInk, slot.clearAndSetSemantics { text = AnnotatedString(complete) })
                 trailing?.let {
                     CompositionLocalProvider(LocalContentColor provides palette.detailInk, LocalTextStyle provides type.micro) { it() }
                 }
@@ -328,6 +335,32 @@ fun WorkGroup(
             modifier.fillMaxWidth().padding(vertical = Tokens.Space.sm).clip(RoundedCornerShape(10.dp.corner)).background(palette.surface)
                 .border(1.dp, palette.line, RoundedCornerShape(10.dp.corner)),
         ) { header(); body() }
+    }
+}
+
+/** A single ellipsis could turn "3m 41s" into "41s". Measure the end first. If only
+ * an ellipsis would fit before it, leave out both the prefix and the separator. */
+@Composable
+private fun WorkLabel(words: String, end: String, ink: Color, modifier: Modifier) {
+    val caption = PersonaTheme.type.caption
+    Layout(modifier = modifier, content = {
+        Text(words, style = caption, color = ink, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+        Text(" · ", style = caption, color = ink, maxLines = 1)
+        Text(end, style = caption, color = ink, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+    }) { children, constraints ->
+        val loose = constraints.copy(minWidth = 0)
+        val tail = children[2].measure(loose)
+        val separator = children[1].measure(loose)
+        val remaining = loose.maxWidth - tail.width - separator.width
+        val lead = if (remaining >= separator.width * 2) children[0].measure(loose.copy(maxWidth = remaining)) else null
+        val offset = if (lead == null) 0 else lead.width + separator.width
+        layout(maxOf(constraints.minWidth, offset + tail.width), tail.height) {
+            if (lead != null) {
+                lead.placeRelative(0, 0)
+                separator.placeRelative(lead.width, 0)
+            }
+            tail.placeRelative(offset, 0)
+        }
     }
 }
 
