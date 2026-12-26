@@ -80,6 +80,7 @@ func TestAPushThatFailsIsTriedAgain(t *testing.T) {
 		push := func() bool { tried <- time.Now(); return readable.Load() }
 		n.Changed(push)
 		last := <-tried
+		synctest.Wait() // until that push is over, here and below: it reads readable after it says that it tries
 		for range 3 {
 			for range 5 {
 				n.Changed(push)
@@ -89,6 +90,7 @@ func TestAPushThatFailsIsTriedAgain(t *testing.T) {
 				t.Fatalf("tried again after %v, want %v", wait, featuresRetry*featuresDelay)
 			}
 			last = at
+			synctest.Wait()
 		}
 		readable.Store(true)
 		<-tried
