@@ -17,9 +17,6 @@ interface Dispatch {
   at: number;
   /** Every other send of the same words: later ones, and earlier ones that Antigravity could still take. */
   others?: OtherSend[];
-  /** It came back. unread: its record shows that Antigravity never took it, so it waits again; a late record still settles
-   *  it. unknown: nobody can say, and only the user moves on from here. */
-  returned?: "unread" | "unknown";
 }
 
 interface Echo {
@@ -569,7 +566,6 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     owner,
     read: file.read,
     write: (id, json) => file.write(id, json, true),
-    waits: d => d.returned === "unread",
     validMarker: d => Number.isSafeInteger(d?.ordinal) && d.ordinal > 0 &&
       Number.isSafeInteger(d.after) && Number.isSafeInteger(d.at) && d.at > 0 &&
       (d.others === undefined || Array.isArray(d.others) && d.others.length <= MAX_OTHERS &&
@@ -589,7 +585,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
   // still ran within it. until: when that was last seen.
   let lately: { rawId: string; words: string; at: number; until: number; images: number; by?: object; running: () => boolean }[] = [];
   // A message goes out. A step that reads like it can now be the record of any send of the same words.
-  function noteSend(rawId: string, text: unknown, images: readonly { mime: string; data: string }[], at: number, running: () => boolean, by?: object, input?: QueuedInput, before?: number) {
+  function noteSend(rawId: string, text: unknown, images: readonly { mime: string; data: string }[], at: number, running: () => boolean, by?: object, input?: QueuedInput) {
     const words = wordsOf(text, images);
     if (!words) return;
     if (by && lately.some(sent => sent.by === by)) return; // written once more after a refusal that delivered nothing
@@ -612,7 +608,7 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
       const same: OtherSend[] = lately.filter(sent => sent.rawId === rawId && sent.words === words)
         .map(sent => ({ at: sent.at, images: sent.images, ...(sent.until > sent.at || sent.running() ? { open: true as const } : {}) }));
       const known = same.map(sent => sent.at);
-      add(input, [...same, ...notes.filter(({ of, at }) => of === said && at !== before && !known.includes(at)).map(({ at, images }) => ({ at, images }))]
+      add(input, [...same, ...notes.filter(({ of, at }) => of === said && !known.includes(at)).map(({ at, images }) => ({ at, images }))]
         .map(sent => sent.at < at ? sent : { ...sent, at: at - 0.5 })); // before it, also when it was the same millisecond
     }
     lately.push({ rawId, words, at, until: at, images: images.length, by, running });
@@ -1920,21 +1916,14 @@ export function createQueuedInputs(agyDir: string, identity: SessionIdentity, op
     checkTrackedFiles,
     /** running: whether the turn that the message goes into still runs. */
     dispatch(rawId: string, input: QueuedInput, ordinal: number, after: number, running = () => false) {
-      if (input.dispatch && input.dispatch.returned !== "unread") return; // written once more after a refusal that delivered nothing
-      const at = Date.now(), before = input.dispatch?.at; // when it went out before it came back
+      if (input.dispatch) return; // written once more after a refusal that delivered nothing
+      const at = Date.now();
       journal.dispatch(rawId, input, { ordinal, after, at });
-      noteSend(rawId, input.text, input.images, at, running, input, input, before);
-    },
-    /** Antigravity gave a message back. sent: when and where it went out, for one that did not come from the queue (by). */
-    giveBack(rawId: string, input: QueuedInput, sent: Dispatch, by?: object) {
-      for (const send of lately) if (send.by === by) send.by = input; // sent again, it is still the same message
-      const marker = { ...sent, ...input.dispatch, returned: sent.returned };
-      if (input.dispatch) journal.remark(rawId, new Map([[input, marker]]));
-      else journal.dispatch(rawId, input, marker);
+      noteSend(rawId, input.text, input.images, at, running, input, input);
     },
     /** A message goes out directly, not from the queue. */
-    sentDirectly(rawId: string, text: string, images: readonly { mime: string; data: string }[], running = () => false, by?: { writtenAt?: number }) {
-      noteSend(rawId, text, images, by?.writtenAt ?? Date.now(), running, by);
+    sentDirectly(rawId: string, text: string, images: readonly { mime: string; data: string }[], running = () => false, by?: object) {
+      noteSend(rawId, text, images, Date.now(), running, by);
     },
     contains: (rawId: string, input: QueuedInput) => journal.state(rawId)?.inputs.includes(input),
     hasDispatch: (rawId: string) => journal.state(rawId)?.inputs.some(input => input.dispatch),

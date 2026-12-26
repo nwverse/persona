@@ -794,7 +794,7 @@ func (p conversationPatrolSource) DrainConversation(_ context.Context, machine, 
 	return p.s.drainConversations(machine, []string{conv})
 }
 func (p conversationPatrolSource) SendQueuedNow(ctx context.Context, machine, conv string) error {
-	return p.s.call(ctx, machine, reconcile.MethodSessionQueueSendNow, map[string]any{"session_id": conv, "automatic": true}, nil)
+	return p.s.call(ctx, machine, reconcile.MethodSessionQueueSendNow, map[string]any{"session_id": conv}, nil)
 }
 func (p conversationPatrolSource) Logf(format string, args ...any) { p.s.logf(format, args...) }
 

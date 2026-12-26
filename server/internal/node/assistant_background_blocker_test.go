@@ -366,16 +366,9 @@ func TestAgyBackgroundRefusalAndStop(t *testing.T) {
 	if sends := host.got("session.queue.send_now"); len(sends) != 2 || strings.Contains(string(sends[0]), `"stop_background":true`) || !strings.Contains(string(sends[1]), `"stop_background":true`) {
 		t.Fatalf("send_now calls = %s", sends)
 	}
-	// A Send now that nobody asked for says so: the runtime never goes past a message in doubt for it.
-	if _, err := nodeCall(t, n, "session.queue.send_now", map[string]any{"session_id": convRow, "automatic": true}); err != nil {
-		t.Fatal(err)
-	}
-	if sends := host.got("session.queue.send_now"); len(sends) != 3 || strings.Contains(string(sends[0]), "automatic") || !strings.Contains(string(sends[2]), `"automatic":true`) {
-		t.Fatalf("send_now calls = %s", sends)
-	}
 	list(proto.StatusWorking)
 	_, err = n.assistantStopBackgroundTasks(context.Background(), convRow)
-	if _, p := decodeBusyRefusal(t, err); p.Reason != assistantwire.BusyReasonTurn || len(host.got("session.queue.send_now")) != 3 {
+	if _, p := decodeBusyRefusal(t, err); p.Reason != assistantwire.BusyReasonTurn || len(host.got("session.queue.send_now")) != 2 {
 		t.Fatalf("stop during a turn = %+v", p)
 	}
 }

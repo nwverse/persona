@@ -1261,7 +1261,10 @@ async _ensureSessionLoadedAttempt(sessionId, cwd, mcpServers = [], additionalDir
   }
 }
 async setModel(sessionId,modelId,timeoutMs=15e3,opts={}){if(modelId)return this.call("session/set_model",{sessionId,modelId},timeoutMs,opts)}async setMode(sessionId,modeId,timeoutMs=15e3,opts={}){if(modeId)try{return await this.call("session/set_mode",{sessionId,modeId},timeoutMs,opts)}catch(err){if(opts?.signal?.aborted)throw err;if(err?.code!==-32601&&!/method not found/i.test(err?.message||""))throw err;if(modeId==="default")return;throw Object.assign(new Error(`This Antigravity CLI (agy) is too old to switch to the "${modeId}" mode: it has no session/set_mode. Please update agy.`),{code:err.code,modeUnsupported:!0})}}async setConfigOption(sessionId,configId,value,opts={}){if(!(!configId||value===void 0||value===""))return this.call("session/set_config_option",{sessionId,configId,value},15e3,opts)}
+// A cut that Antigravity gets just as the turn ends hits the request it is sent next, within some 10 ms.
 async prompt(sessionId, promptBlocks, opts) {
+  const rest = 100 - (performance.now() - (this.cutAt?.get(sessionId) ?? -Infinity));
+  if (rest > 0) await new Promise(resolve => setTimeout(resolve, rest));
   if (this.verifyPersonaMcp) {
     if (opts?.signal?.aborted || opts?.cancelled?.()) throw abortError(opts?.signal);
     if (!this.proc) throw this._mcpUnavailable("session/prompt", "session_changed");
@@ -1269,7 +1272,7 @@ async prompt(sessionId, promptBlocks, opts) {
   }
   return this.call("session/prompt", { sessionId, prompt: promptBlocks }, 0, opts);
 }
-async cancel(sessionId,path="cancel"){this.notify("session/cancel",{sessionId},path)}async closeSession(sessionId, { noSpawn = false } = {}) {
+async cancel(sessionId,path="cancel"){(this.cutAt??=new Map).set(sessionId,performance.now()),this.notify("session/cancel",{sessionId},path)}async closeSession(sessionId, { noSpawn = false } = {}) {
   this.evictSession(sessionId);
   if (noSpawn ? (!this.proc || this.closed) : ((this.inbox || this.guest) && !this.proc)) return {};
   try {

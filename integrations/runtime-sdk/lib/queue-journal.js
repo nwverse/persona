@@ -4,8 +4,7 @@
 const MAX_BYTES = 64 * 1024 * 1024 // An edit returns the whole queue in a single RPC frame.
 const MAX_RECEIPTS = 512
 
-// waits: a marker of an input that came back unread. It can go out again, and its late echo still confirms it.
-export function createQueueJournal({ owner, read, write, validMarker, validEcho, waits = () => false }) {
+export function createQueueJournal({ owner, read, write, validMarker, validEcho }) {
   const sessions = new Map()
   const unavailable = new Set()
 
@@ -97,16 +96,14 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho,
   }
 
   function dispatch(id, input, marker) {
-    const prior = input.dispatch
-    if (prior && !waits(prior)) return
+    if (input.dispatch) return
     const state = sessions.get(id)
     if (!state?.inputs.includes(input)) throw new Error('The input was withdrawn')
     input.dispatch = marker
     try {
       save(id, state.inputs)
     } catch (error) {
-      if (prior) input.dispatch = prior
-      else delete input.dispatch
+      delete input.dispatch
       throw error
     }
   }
@@ -167,7 +164,7 @@ export function createQueueJournal({ owner, read, write, validMarker, validEcho,
       const receipt = state?.receipts.find(match)
       if (receipt) return receipt.echo ? 'confirmed' : 'withdrawn'
       const input = state?.inputs.find(match)
-      if (input) return input.dispatch && !waits(input.dispatch) ? 'uncertain' : 'waiting'
+      if (input) return input.dispatch ? 'uncertain' : 'waiting'
     },
   }
 }

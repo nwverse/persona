@@ -601,7 +601,6 @@ type runtimeCallParams struct {
 	Interactive       bool                      `json:"interactive"`
 	SessionID         string                    `json:"session_id"`
 	StopBackground    bool                      `json:"stop_background"`
-	Automatic         bool                      `json:"automatic"` // session.queue.send_now that nobody asked for
 	Text              string                    `json:"text"`
 	Images            []proto.Image             `json:"images,omitempty"`
 	SinceSeq          int                       `json:"since_seq"`
@@ -1402,9 +1401,6 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		n.invalidateRuntimeReadFlights(p.SessionID)
 		defer n.invalidateRuntimeReadFlights(p.SessionID)
 		sendNowParams := map[string]any{"session_id": p.SessionID, "stop_background": p.StopBackground}
-		if p.Automatic {
-			sendNowParams["automatic"] = true
-		}
 		queueRO, gateErr := n.readonlyActionGate(ctx, h, p.SessionID, expectGen, expectCapGen, false, false, nil, "", false)
 		if gateErr != nil {
 			return nil, gateErr, true

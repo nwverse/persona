@@ -160,27 +160,6 @@ func TestObserveRetriesTransientBusyAndParksReview(t *testing.T) {
 	}
 }
 
-// A message in doubt holds the ones behind it. They are asked for again once nothing in the row is in doubt, not before.
-func TestObserveWaitsForAMessageInDoubt(t *testing.T) {
-	tr := newSyncTracker()
-	sender := &fakeSender{codes: []string{inDoubt, inDoubt, ""}}
-	held := row(proto.StatusIdle, []string{"in doubt", "next"}, nil)
-	held.Hierarchy = &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}
-	for range 3 {
-		tr.Observe(3, []proto.Session{held}, nil, sender.send)
-	}
-	if sender.calls != 1 || tr.Blocked(3, held.SessionID) {
-		t.Fatalf("send calls = %d, blocked = %v, want one call and no block", sender.calls, tr.Blocked(3, held.SessionID))
-	}
-	left := row(proto.StatusIdle, []string{"next"}, nil)
-	tr.Observe(3, []proto.Session{left}, nil, sender.send) // refused once more: it came back meanwhile
-	tr.Observe(3, []proto.Session{held}, nil, sender.send)
-	tr.Observe(3, []proto.Session{left}, nil, sender.send)
-	if sender.calls != 3 || !tr.BlockingDone(3, left.SessionID) {
-		t.Fatalf("send calls = %d, done = %v, want three calls and done", sender.calls, tr.BlockingDone(3, left.SessionID))
-	}
-}
-
 func TestForgetSerial(t *testing.T) {
 	tr := newSyncTracker()
 	sender := &fakeSender{codes: []string{""}}

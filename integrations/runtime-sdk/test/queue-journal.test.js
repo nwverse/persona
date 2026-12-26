@@ -9,7 +9,6 @@ function fixture(initial) {
     write(id, json) { if (fail) throw new Error('disk full'); snapshot = json },
     validMarker: marker => Number.isSafeInteger(marker?.cursor),
     validEcho: echo => Number.isSafeInteger(echo?.index),
-    waits: marker => !!marker.unread,
   })
   return { open, failing: next => { fail = next }, snapshot: () => snapshot }
 }
@@ -206,59 +205,4 @@ test('mixed v1 receipts migrate on save and share one FIFO limit across restarts
   const invalid = fixture({ ...disk, onceReceipts: [...disk.onceReceipts, disk.onceReceipts[0]] }).open()
   invalid.restore('s')
   assert.equal(invalid.unavailable('s'), true)
-})
-
-test('an input that came back unread waits in its place, goes out again, and its late echo still settles it', () => {
-  const { open, failing } = fixture()
-  const a = { text: 'A', images: [], clientMsgId: 'a' }, b = { text: 'B', images: [], clientMsgId: 'b' }
-  const queue = open()
-  queue.replace('s', [], [a, b])
-  queue.dispatch('s', a, { cursor: 1 })
-  queue.dispatch('s', a, { cursor: 2 }) // in doubt: it never goes out again
-  assert.deepEqual(a.dispatch, { cursor: 1 })
-  assert.equal(queue.lookup('s', 'a'), 'uncertain')
-  queue.remark('s', new Map([[a, { cursor: 1, unread: true }]]))
-  assert.equal(queue.lookup('s', 'a'), 'waiting')
-  const restarted = open()
-  assert.deepEqual(restarted.restore('s').map(input => input.clientMsgId), ['a', 'b'])
-  assert.equal(restarted.lookup('s', 'a'), 'waiting')
-  failing(true)
-  assert.throws(() => queue.dispatch('s', a, { cursor: 2 }))
-  assert.deepEqual(a.dispatch, { cursor: 1, unread: true })
-  failing(false)
-  queue.dispatch('s', a, { cursor: 2 })
-  assert.equal(queue.lookup('s', 'a'), 'uncertain')
-  queue.remark('s', new Map([[a, { cursor: 2, unread: true }]]))
-  queue.confirm('s', new Map([[a, { index: 0 }]]))
-  assert.equal(queue.lookup('s', 'a'), 'confirmed')
-  assert.throws(() => queue.dispatch('s', a, { cursor: 3 }), /withdrawn/)
-  assert.deepEqual(queue.restore('s'), [b])
-})
-
-test('in any order of writes, returns, receipts and restarts no input is lost and none comes back after its receipt', () => {
-  let seed = 7
-  const next = n => (seed = seed * 48271 % 2147483647) % n
-  for (let round = 0; round < 300; round++) {
-    const { open } = fixture()
-    let queue = open(), marks = 0
-    const ids = ['a', 'b', 'c', 'd']
-    queue.replace('s', [], ids.map(id => ({ text: id, images: [], clientMsgId: id })))
-    const state = new Map(ids.map(id => [id, 'waiting']))
-    for (let step = 0; step < 25; step++) {
-      const inputs = queue.restore('s')
-      if (!inputs.length) break
-      const input = inputs[next(inputs.length)], id = input.clientMsgId
-      const op = next(5)
-      if (op < 2) { queue.dispatch('s', input, { cursor: ++marks }); state.set(id, 'uncertain') }
-      else if (op === 2) {
-        if (input.dispatch) { queue.remark('s', new Map([[input, { ...input.dispatch, unread: true }]])); state.set(id, 'waiting') }
-      } else if (op === 3) {
-        if (input.dispatch) { queue.confirm('s', new Map([[input, { index: step }]])); state.set(id, 'confirmed') }
-      } else queue = open()
-      queue.restore('s')
-      for (const [key, value] of state) assert.equal(queue.lookup('s', key), value, `round ${round} step ${step} ${key}`)
-      const left = ids.filter(key => state.get(key) !== 'confirmed')
-      assert.deepEqual(queue.restore('s').map(entry => entry.clientMsgId), left)
-    }
-  }
 })

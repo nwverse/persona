@@ -1700,26 +1700,19 @@ appears in `queued_unconfirmed`. Send Now and automatic handoff skip these input
 using Edit to recover one or Delete to withdraw it. A review edit can include `expected_queue` and
 `expected_unconfirmed` so a late receipt cannot shift a different input into the selected position.
 
-**Queued inputs that come back.** Send Now cuts the running turn when the next message cannot join it. Antigravity can
-then answer a request as cancelled that it never took: one the cut was meant for, or the next one, written while it still
-winds the cut down. The companion looks at the record before it goes on (`giveBackUntaken` in `lib/runtime.js`, rules in
-`src/turn-record.ts`). It waits until the record has not changed for two seconds with Antigravity idle, at most ten:
+**When Send Now cuts a turn.** Antigravity answers `cancelled` for a message it has taken, always: of 118 messages cut right
+after they were sent (CLI 1.6.4), all 118 were in its own database, and the model got them with the next one. But 104 were
+missing from its export for good, because an input is written there only 20 to 60 ms after it was sent. The companion reads
+the export, so such a message would vanish from the conversation although it was read. Two rules keep that from happening:
 
-- **Read:** the record has the message, by its client ID or its words, or the turn worked on it (a thought, words, a tool, a
-  permission card). It never comes back. A sign of work in the first 15 seconds after a cut can still belong to the turn
-  that was cut, so without a record it only makes the first message uncertain. A late record of the turn before does not
-  count either.
-- **Never read:** it goes back to its place in the queue and is sent again in its turn. The record is read once more
-  before that, because it can still arrive while the message waits.
-- **Nobody can say**, or it came back twice in a row: it goes back in `queued_unconfirmed`.
+- Before Send Now cuts, it waits until the export shows every message of the running turn, at most one second
+  (`awaitExported` in `lib/runtime.js`). A turn that ends meanwhile is not cut. Stop never waits.
+- After any cut, the next request waits until 100 ms have passed (`prompt` in `src/acp.js`). A cut that arrives just as the
+  turn ends hits the request that follows within some 10 ms.
 
-Only an answer that means a cut counts: cancelled, an interrupted stream, a canceled context, or an Antigravity process
-that ended right after a cut. Any other error is shown as the turn's error, and the message is not sent again.
-
-The message that Send Now was pressed for goes first. A message that Send Now cut before it was written goes back too.
-Stop brings nothing back. What waited behind a message in doubt does not go past it by itself, also after a restart: the
-user sends it, takes the one in doubt back, or its record arrives after all, and then the rest goes on. A Send Now that the
-node or the hub asks for by itself (`automatic: true`) is refused with `queue_in_doubt` until then.
+A cut message that the export still does not show stays in `queued_unconfirmed`: it was probably read, so it is not sent
+again, and the next ones go on. A message that Send Now cut before it was written goes back to the queue, behind the one
+Send Now was pressed for.
 
 An explicit native user input with a matching client ID clears the marker and payload. Without a client ID, a
 completed input is recognized by what it says and when (`claimSteps` in `src/queued-inputs.ts`): the same normalized
