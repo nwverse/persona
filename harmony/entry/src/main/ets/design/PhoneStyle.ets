@@ -78,10 +78,10 @@ export class PhoneStyle {
       offsetY: dark ? 6 : 4
     }, dark, 'hero');
   }
-  static cardBorder(_dark: boolean): ResourceColor {
+  static cardBorder(dark: boolean): ResourceColor {
     if (Colors.styleID === 'beautiful') return Colors.beautifulCardRing;
     if (Colors.styleID === 'clay') return Colors.styleEdge || Colors.clayRim;
-    return Colors.styleEdge || Color.Transparent;
+    return Colors.styleEdge || (dark ? Colors.divider : Colors.hairlineGlass);
   }
   static floatingBorder(dark: boolean): ResourceColor {
     if (Colors.styleID === 'beautiful') return Colors.beautifulRaisedRing;

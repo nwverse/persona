@@ -390,7 +390,7 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 			}
 		}
 		if recent.ByObserved {
-			items = kb.ObservedRecentEntries(items, since, until)
+			items = kb.ObservedRecentEntriesInZone(items, e.Store.Zone(), since, until)
 		} else {
 			slices.SortStableFunc(items, func(a, b kb.Entry) int {
 				if c := kb.EntryTime(b, recent.ByModified).Compare(kb.EntryTime(a, recent.ByModified)); c != 0 {

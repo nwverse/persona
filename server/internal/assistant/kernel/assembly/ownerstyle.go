@@ -27,8 +27,19 @@ type ownerStylePorts struct {
 	ToneResolver                   func(context.Context, assistantwire.TonePlace) assistantwire.ToneResolution
 }
 
-// NewOwnerStyle constructs the owner's style and tone adaptation on the root's narrow ports.
+// NewOwnerStyle constructs the owner's style and tone adaptation on the root's narrow ports. ToneResolver is optional
+// (nil disables tone card resolution in ownerstyle.Component.SetTone).
 func NewOwnerStyle(base platform.Base, routes platform.Routes, p OwnerStylePorts) *ownerstyle.Component {
+	requirePorts("NewOwnerStyle",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"ConversationVisibilityExcluded", p.ConversationVisibilityExcluded != nil},
+		portCheck{"InboxConfigFresh", p.InboxConfigFresh != nil},
+		portCheck{"Knowledge", p.Knowledge != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"RepositoryConfig", p.RepositoryConfig != nil},
+		portCheck{"VisibilityProviderAllowed", p.VisibilityProviderAllowed != nil},
+	)
 	return ownerstyle.New(ownerStyleHost{Base: base, Routes: routes, ownerStylePorts: p}).SetTone(p.ToneResolver)
 }
 
