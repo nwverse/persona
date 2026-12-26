@@ -282,7 +282,7 @@ func resolvePlanContext(
 	if current.EntryPresentation {
 		releasedRows, mergedComposerScopes, composerStatusSet = normalizeResolvedComposerReleased(row, layout, rec, host, releasedRows)
 	}
-	releasedCatalog, err = decodeReleasedCatalog(releasedRows)
+	releasedCatalog, err = decodeReleasedCatalog(releasedRows, released.OrderGroups())
 	if err != nil {
 		return releasedCatalog, resolvedView, nil, err
 	}
@@ -480,7 +480,7 @@ func reconcileAppliedComposerOrder(
 	}
 	releasedRows := released.ReleasedForHost(host)
 	releasedRows, mergedScopes, statusSet := normalizeResolvedComposerReleased(stored, postLayout, rec, host, releasedRows)
-	catalog, err := decodeReleasedCatalog(releasedRows)
+	catalog, err := decodeReleasedCatalog(releasedRows, released.OrderGroups())
 	if err != nil {
 		return stored, err
 	}
@@ -586,7 +586,7 @@ func buildPlanCatalog(current Record, recommendation assistantwire.UIPlacementRe
 			if d.err != nil {
 				return d.err
 			}
-			rule, fail := outcome.Unpack(uiplacements.NewPlanEntryRule(target, policy, opt.None[uiplacements.Label]()))
+			rule, fail := outcome.Unpack(uiplacements.NewPlanEntryRule(target, policy))
 			if fail != nil {
 				return failureError("entryRule", fail)
 			}

@@ -664,8 +664,8 @@ func TestPlanRegionOrderInGroupPermutationAndProtection(t *testing.T) {
 	webRegular := uiplacements.ParseScope("web:regular")
 	loc := uiplacements.NewLocation(webRegular, mustKey(t, region))
 	rules := []uiplacements.PlanEntryRule{
-		domaintest.Ok(t, uiplacements.NewPlanEntryRule(uiplacements.NewTarget(loc, opt.Some(mustKey(t, protKey))), uiplacements.PlanEntryPolicyProtected(), opt.None[uiplacements.Label]())),
-		domaintest.Ok(t, uiplacements.NewPlanEntryRule(uiplacements.NewTarget(loc, opt.Some(mustKey(t, lockKey))), uiplacements.PlanEntryPolicyVisibilityLocked(), opt.None[uiplacements.Label]())),
+		domaintest.Ok(t, uiplacements.NewPlanEntryRule(uiplacements.NewTarget(loc, opt.Some(mustKey(t, protKey))), uiplacements.PlanEntryPolicyProtected())),
+		domaintest.Ok(t, uiplacements.NewPlanEntryRule(uiplacements.NewTarget(loc, opt.Some(mustKey(t, lockKey))), uiplacements.PlanEntryPolicyVisibilityLocked())),
 	}
 	var emptySheet uiplacements.Sheet
 	var emptyChoices uiplacements.Choices
@@ -1430,5 +1430,91 @@ func TestPlanReleasedNoLimitAndMultiMountMessageMoreSingleChange(t *testing.T) {
 	}
 	if sendCount != 1 || pickCount != 1 {
 		t.Fatalf("multi-mount core/message.more must emit 1 change per entry (not per mount), got sendCount=%d pickCount=%d", sendCount, pickCount)
+	}
+}
+
+func TestPlanRegionOrderUsesReleasedOrderGroupsAndFixesUngroupedEntries(t *testing.T) {
+	owner := domaintest.Ok(t, uiplacements.ParseOwner("hub_public", "hub", "mgr"))
+	rev := domaintest.Ok(t, uiplacements.ParseRevision("rev-1"))
+	fresh := domaintest.Ok(t, uiplacements.ParseRevision("rev-2"))
+	recDigest := domaintest.Ok(t, uiplacements.ParseDigest("rec-og-1"))
+	webRegular := uiplacements.ParseScope("web:regular")
+	region := "core/navigation.sidebar-conversations"
+	regionKey := mustKey(t, region)
+	var emptyStyle uiplacements.Style
+
+	a1, a2 := "core/navigation.conversation-display", "core/navigation.conversation-create"
+	s1, s2 := "core/navigation.conversation-pinned-section", "core/navigation.conversation-recent-section"
+	u1, u2 := "core/navigation.conversation-row-machine", "core/navigation.conversation-row-origin"
+
+	relTarget := domaintest.Ok(t, uiplacements.NewReleasedTarget(
+		uiplacements.NewLocation(webRegular, regionKey),
+		opt.None[uiplacements.Label](),
+		domaintest.Ok(t, uiplacements.ParseCountRule("content")),
+	))
+	relEntries := []uiplacements.ReleasedEntry{
+		mustReleasedEntry(t, a1, "pinned"),
+		mustReleasedEntry(t, a2, "pinned"),
+		mustReleasedEntry(t, s1, "pinned"),
+		mustReleasedEntry(t, s2, "pinned"),
+		mustReleasedEntry(t, u1, "pinned"),
+		mustReleasedEntry(t, u2, "pinned"),
+	}
+	grpActions := domaintest.Ok(t, uiplacements.NewOrderGroup([]uiplacements.Key{mustKey(t, a1), mustKey(t, a2)}))
+	grpSections := domaintest.Ok(t, uiplacements.NewOrderGroup([]uiplacements.Key{mustKey(t, s1), mustKey(t, s2)}))
+	groups := domaintest.Ok(t, uiplacements.RestoreOrderGroups([]uiplacements.OrderGroup{grpActions, grpSections}))
+	relRegion := domaintest.Ok(t, domaintest.Ok(t, uiplacements.RestoreReleasedRegion(relTarget, emptyStyle, relEntries)).WithOrderGroups(groups))
+	released := domaintest.Ok(t, uiplacements.RestoreReleasedCatalog([]uiplacements.ReleasedRegion{relRegion}))
+
+	// Recommendation swaps u2 before u1 (ungrouped) AND swaps a2 before a1 (actions group) and s2 before s1 (sections group).
+	// binding.group intentionally differs across a1/a2 to prove binding.group fallback is gone.
+	baseSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
+		boundEntry(t, a1, "pinned", "legacy-g1", "web"),
+		boundEntry(t, a2, "pinned", "legacy-g2", "web"),
+		boundEntry(t, s1, "pinned", "legacy-g1", "web"),
+		boundEntry(t, s2, "pinned", "legacy-g2", "web"),
+		boundEntry(t, u1, "pinned", "legacy-g1", "web"),
+		boundEntry(t, u2, "pinned", "legacy-g1", "web"),
+	}, nil, emptyStyle))
+	recSheet := mustSheet(t, mustBucket(t, "global", region, []uiplacements.Entry{
+		boundEntry(t, s2, "pinned", "legacy-g2", "web"),
+		boundEntry(t, u2, "pinned", "legacy-g1", "web"),
+		boundEntry(t, a2, "pinned", "legacy-g2", "web"),
+		boundEntry(t, a1, "pinned", "legacy-g1", "web"),
+		boundEntry(t, s1, "pinned", "legacy-g1", "web"),
+		boundEntry(t, u1, "pinned", "legacy-g1", "web"),
+	}, nil, emptyStyle))
+	var emptySheet uiplacements.Sheet
+	var emptyChoices uiplacements.Choices
+	layout := uiplacements.NewLayout(owner, rev, baseSheet, emptySheet)
+	rec := uiplacements.NewRecommendation(recDigest, recSheet, emptyChoices)
+	input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView().WithEntryPresentation(), opt.None[uiplacements.TimelinePosition]())
+
+	plan := readPlan(domaintest.Ok(t, uiplacements.ProjectPlan(layout, rec, released, input)))
+	orderChange, ok := plan.find(t, region+"::order")
+	if !ok {
+		t.Fatalf("expected order change for grouped region")
+	}
+	// Each group permutes strictly within its own slots ([a2, a1], [s2, s1]); ungrouped [u1, u2] stay fixed at indices 4, 5.
+	wantTarget := []uiplacements.Key{mustKey(t, a2), mustKey(t, a1), mustKey(t, s2), mustKey(t, s1), mustKey(t, u1), mustKey(t, u2)}
+	if !slices.Equal(orderChange.target.order, wantTarget) {
+		t.Fatalf("target order = %v, want %v", orderChange.target.order, wantTarget)
+	}
+
+	sel := domaintest.Ok(t, uiplacements.NewPlanSelection([]uiplacements.PlanKey{orderChange.key}))
+	applied := domaintest.Ok(t, uiplacements.DecidePlan(layout, rec, released,
+		uiplacements.NewApplyPlanRequest(owner, rev, plan.digest, input).WithSelected(sel).WithFreshRevision(fresh)))
+	nextLayout := readApplied(applied).layout
+	resolvedAfter := resolveBuckets(t, nextLayout, rec, released, "web")
+	var gotAfter []uiplacements.Key
+	for _, b := range resolvedAfter {
+		if b.scope == webRegular && b.region == regionKey {
+			for _, e := range b.entries {
+				gotAfter = append(gotAfter, e.id)
+			}
+		}
+	}
+	if !slices.Equal(gotAfter, wantTarget) {
+		t.Fatalf("post-apply resolved order = %v, want %v", gotAfter, wantTarget)
 	}
 }

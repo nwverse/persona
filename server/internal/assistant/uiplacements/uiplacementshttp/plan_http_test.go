@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementscatalog"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -20,6 +22,10 @@ type releasedOnlySource struct{}
 
 func (releasedOnlySource) ReleasedForHost(host assistantwire.UIPlacementHost) []assistantwire.UIPlacementResolvedBucket {
 	return uiplacementscatalog.ReleasedForHost(host)
+}
+
+func (releasedOnlySource) OrderGroups() map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID {
+	return uiplacementscatalog.OrderGroups()
 }
 
 func TestPlanUnavailableWithoutCatalogSource(t *testing.T) {
@@ -1354,6 +1360,268 @@ func TestPlanHTTPRealCatalogRegionsMatchResolvedAllHosts(t *testing.T) {
 			}) {
 				t.Fatalf("scope=%s merged composer skipped core/composer.actions change: %+v", sc.scope, mergedPlan.Changes)
 			}
+		})
+	}
+}
+
+func TestRapidPlanRealCatalogOrderGroupsAllThreeRegions(t *testing.T) {
+	catalog := uiplacementscatalog.DefaultReleasedSource()
+	orderGroups := catalog.OrderGroups()
+	viewQuery := "&view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	patchQuery := "?view=" + assistantwire.CapabilityUIPlacementsEntryPresentationV1 + "&composer_slots=1"
+	emptyBaseline := func() []assistantwire.UIPlacementBucket { return []assistantwire.UIPlacementBucket{} }
+
+	type regionSpec struct {
+		host   assistantwire.UIPlacementHost
+		scope  assistantwire.UIPlacementScope
+		region assistantwire.UIPlacementRegionID
+	}
+	specs := []regionSpec{
+		{assistantwire.UIPlacementHostWeb, "web:regular", "core/navigation.sidebar-conversations"},
+		{assistantwire.UIPlacementHostWeb, "web:regular", "core/navigation.sidebar-hover-card"},
+		{assistantwire.UIPlacementHostWeb, "web:regular", "core/message.process-blocks"},
+		{assistantwire.UIPlacementHostIos, "ios:regular", "core/message.process-blocks"},
+	}
+
+	findResolved := func(buckets []assistantwire.UIPlacementResolvedBucket, scope assistantwire.UIPlacementScope, region assistantwire.UIPlacementRegionID) assistantwire.UIPlacementResolvedBucket {
+		for _, b := range buckets {
+			if b.Scope == scope && b.RegionID == region && b.Mount == "" {
+				return b
+			}
+		}
+		return assistantwire.UIPlacementResolvedBucket{}
+	}
+
+	for _, sp := range specs {
+		t.Run(string(sp.scope)+"/"+string(sp.region), func(t *testing.T) {
+			groups := orderGroups[sp.region]
+			if len(groups) == 0 {
+				t.Fatalf("expected declared order groups for %s", sp.region)
+			}
+			groupedSet := make(map[assistantwire.UIPlacementID]bool)
+			for _, g := range groups {
+				for _, id := range g {
+					groupedSet[id] = true
+				}
+			}
+
+			releasedBucket := findResolved(catalog.ReleasedForHost(sp.host), sp.scope, sp.region)
+			if len(releasedBucket.Entries) == 0 {
+				t.Fatalf("missing released bucket for %s %s", sp.scope, sp.region)
+			}
+			releasedIndex := make(map[assistantwire.UIPlacementID]int, len(releasedBucket.Entries))
+			var allIDs []assistantwire.UIPlacementID
+			var ungroupedIDs []assistantwire.UIPlacementID
+			for idx, e := range releasedBucket.Entries {
+				releasedIndex[e.ID] = idx
+				allIDs = append(allIDs, e.ID)
+				if !groupedSet[e.ID] {
+					ungroupedIDs = append(ungroupedIDs, e.ID)
+				}
+			}
+			if len(ungroupedIDs) == 0 {
+				t.Fatalf("expected at least one ungrouped entry in %s", sp.region)
+			}
+
+			rapid.Check(t, func(rt *rapid.T) {
+				store := &platformtest.MemStore{}
+				mux := http.NewServeMux()
+				Routes(muxBinder(mux), "carrier", func() Store { return store }, func(context.Context, assistantwire.UIPlacementInvalidation) {},
+					emptyBaseline, WithReleasedCatalog(catalog))
+
+				initState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+					assistantwire.UIPlacementsPath+patchQuery+"&resolved="+string(sp.host), "home-hub", "full", nil), http.StatusOK)
+
+				// Adopt a random subset covering both grouped and ungrouped entries at global and/or exact scope.
+				var globalConfirm, exactConfirm []assistantwire.UIPlacementConfirmation
+				for _, id := range allIDs {
+					mode := rapid.IntRange(0, 3).Draw(rt, "adopt:"+string(id))
+					switch mode {
+					case 0:
+						globalConfirm = append(globalConfirm, assistantwire.UIPlacementConfirmation{
+							Target: assistantwire.UIPlacementTarget{Scope: "global", RegionID: sp.region, ID: id},
+							Leaf:   assistantwire.UIPlacementLeafBinding,
+						})
+					case 1:
+						exactConfirm = append(exactConfirm, assistantwire.UIPlacementConfirmation{
+							Target: assistantwire.UIPlacementTarget{Scope: sp.scope, RegionID: sp.region, ID: id},
+							Leaf:   assistantwire.UIPlacementLeafBinding,
+						})
+					}
+				}
+				// Ensure at least two grouped entries and one ungrouped entry are adopted so order planning is exercised.
+				for _, g := range groups {
+					for i := 0; i < min(2, len(g)); i++ {
+						id := g[i]
+						if !slices.ContainsFunc(globalConfirm, func(c assistantwire.UIPlacementConfirmation) bool { return c.Target.ID == id }) &&
+							!slices.ContainsFunc(exactConfirm, func(c assistantwire.UIPlacementConfirmation) bool { return c.Target.ID == id }) {
+							exactConfirm = append(exactConfirm, assistantwire.UIPlacementConfirmation{
+								Target: assistantwire.UIPlacementTarget{Scope: sp.scope, RegionID: sp.region, ID: id},
+								Leaf:   assistantwire.UIPlacementLeafBinding,
+							})
+						}
+					}
+				}
+				uPick := ungroupedIDs[rapid.IntRange(0, len(ungroupedIDs)-1).Draw(rt, "ungroupedPick")]
+				if !slices.ContainsFunc(globalConfirm, func(c assistantwire.UIPlacementConfirmation) bool { return c.Target.ID == uPick }) &&
+					!slices.ContainsFunc(exactConfirm, func(c assistantwire.UIPlacementConfirmation) bool { return c.Target.ID == uPick }) {
+					exactConfirm = append(exactConfirm, assistantwire.UIPlacementConfirmation{
+						Target: assistantwire.UIPlacementTarget{Scope: sp.scope, RegionID: sp.region, ID: uPick},
+						Leaf:   assistantwire.UIPlacementLeafBinding,
+					})
+				}
+
+				rev := initState.Layout.Revision
+				var adoptOps []assistantwire.UIPlacementOp
+				if len(globalConfirm) > 0 {
+					adoptOps = append(adoptOps, assistantwire.UIPlacementOp{
+						Op:                   assistantwire.UIPlacementOpAdoptRecommendation,
+						Revision:             rev,
+						RecommendationDigest: initState.Recommendation.Digest,
+						Confirmed:            globalConfirm,
+					})
+				}
+				if len(exactConfirm) > 0 {
+					adoptOps = append(adoptOps, assistantwire.UIPlacementOp{
+						Op:                   assistantwire.UIPlacementOpAdoptRecommendation,
+						Revision:             rev,
+						RecommendationDigest: initState.Recommendation.Digest,
+						Confirmed:            exactConfirm,
+					})
+				}
+				adoptBody, err := json.Marshal(assistantwire.UIPlacementPatch{
+					Owner:      initState.Layout.Owner,
+					Revision:   rev,
+					Operations: adoptOps,
+				})
+				if err != nil {
+					rt.Fatal(err)
+				}
+				rec1 := response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch,
+					assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", adoptBody), http.StatusOK)
+				rev = rec1.Layout.Revision
+
+				// Perform 1-3 random move_before drags (within-group and cross-group / involving ungrouped entries)
+				// on global or exact scope.
+				drags := rapid.IntRange(1, 3).Draw(rt, "drags")
+				for d := 0; d < drags; d++ {
+					curState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+						assistantwire.UIPlacementsPath+patchQuery+"&resolved="+string(sp.host), "home-hub", "full", nil), http.StatusOK)
+					curBucket := findResolved(curState.Resolved, sp.scope, sp.region)
+					var active []assistantwire.UIPlacementID
+					for _, e := range curBucket.Entries {
+						if e.Source != assistantwire.UIPlacementResolvedSourceReleased {
+							active = append(active, e.ID)
+						}
+					}
+					if len(active) < 2 {
+						break
+					}
+					fromIdx := rapid.IntRange(0, len(active)-1).Draw(rt, "dragFrom")
+					toIdx := rapid.IntRange(0, len(active)-1).Draw(rt, "dragTo")
+					if fromIdx == toIdx {
+						continue
+					}
+					dragScope := sp.scope
+					if rapid.Bool().Draw(rt, "dragGlobal") {
+						dragScope = "global"
+					}
+					moveBody, err := json.Marshal(assistantwire.UIPlacementPatch{
+						Owner:    initState.Layout.Owner,
+						Revision: rev,
+						Operations: []assistantwire.UIPlacementOp{{
+							Op:       assistantwire.UIPlacementOpMoveBefore,
+							Target:   &assistantwire.UIPlacementTarget{Scope: dragScope, RegionID: sp.region, ID: active[fromIdx]},
+							BeforeID: active[toIdx],
+						}},
+					})
+					if err != nil {
+						rt.Fatal(err)
+					}
+					resp := uiPlacementRequest(mux, http.MethodPatch, assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", moveBody)
+					if resp.Code == http.StatusOK {
+						var r assistantwire.UIPlacementReceipt
+						if err := json.Unmarshal(resp.Body.Bytes(), &r); err != nil {
+							rt.Fatal(err)
+						}
+						rev = r.Layout.Revision
+					}
+				}
+
+				beforeState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+					assistantwire.UIPlacementsPath+patchQuery+"&resolved="+string(sp.host), "home-hub", "full", nil), http.StatusOK)
+				beforeBucket := findResolved(beforeState.Resolved, sp.scope, sp.region)
+				var beforeActive []assistantwire.UIPlacementID
+				for idx, e := range beforeBucket.Entries {
+					if !groupedSet[e.ID] && releasedIndex[e.ID] != idx {
+						rt.Fatalf("ungrouped entry %s moved before apply: idx=%d want=%d", e.ID, idx, releasedIndex[e.ID])
+					}
+					if e.Source != assistantwire.UIPlacementResolvedSourceReleased {
+						beforeActive = append(beforeActive, e.ID)
+					}
+				}
+
+				plan := response[assistantwire.UIPlacementPlan](t, uiPlacementRequest(mux, http.MethodGet,
+					assistantwire.UIPlacementsPlanPath+"?scope="+string(sp.scope)+"&source=recommendation"+viewQuery, "home-hub", "full", nil), http.StatusOK)
+
+				var orderChange *assistantwire.UIPlacementPlanChange
+				for i := range plan.Changes {
+					if plan.Changes[i].RegionID == sp.region && plan.Changes[i].Leaf == assistantwire.UIPlacementLeafOrder {
+						orderChange = &plan.Changes[i]
+						break
+					}
+				}
+				if orderChange == nil {
+					return
+				}
+
+				// 1. Plan before order MUST match resolved active order.
+				if orderChange.Current == nil || !slices.Equal(orderChange.Current.Order, beforeActive) {
+					rt.Fatalf("plan current.order=%+v != before resolved active=%v", orderChange.Current, beforeActive)
+				}
+				// 2. Ungrouped entries MUST keep their exact index between plan current.order and target.order.
+				for i, id := range orderChange.Current.Order {
+					if !groupedSet[id] && orderChange.Target.Order[i] != id {
+						rt.Fatalf("plan order change moved ungrouped entry %s from index %d (before=%v after=%v)",
+							id, i, orderChange.Current.Order, orderChange.Target.Order)
+					}
+				}
+
+				// 3. Apply the order change and verify post-apply resolved matches target.order and fixes all ungrouped entries.
+				applyBody, err := json.Marshal(assistantwire.UIPlacementPatch{
+					Owner:    plan.Owner,
+					Revision: plan.Revision,
+					Operations: []assistantwire.UIPlacementOp{{
+						Op:         assistantwire.UIPlacementOpApplyPlan,
+						Revision:   plan.Revision,
+						PlanDigest: plan.PlanDigest,
+						Scope:      plan.Scope,
+						Source:     &plan.Source,
+						Selected:   []string{orderChange.Key},
+					}},
+				})
+				if err != nil {
+					rt.Fatal(err)
+				}
+				_ = response[assistantwire.UIPlacementReceipt](t, uiPlacementRequest(mux, http.MethodPatch,
+					assistantwire.UIPlacementsPath+patchQuery, "home-hub", "full", applyBody), http.StatusOK)
+
+				afterState := response[assistantwire.UIPlacementState](t, uiPlacementRequest(mux, http.MethodGet,
+					assistantwire.UIPlacementsPath+patchQuery+"&resolved="+string(sp.host), "home-hub", "full", nil), http.StatusOK)
+				afterBucket := findResolved(afterState.Resolved, sp.scope, sp.region)
+				var afterActive []assistantwire.UIPlacementID
+				for idx, e := range afterBucket.Entries {
+					if !groupedSet[e.ID] && releasedIndex[e.ID] != idx {
+						rt.Fatalf("ungrouped entry %s moved after apply: idx=%d want=%d", e.ID, idx, releasedIndex[e.ID])
+					}
+					if e.Source != assistantwire.UIPlacementResolvedSourceReleased {
+						afterActive = append(afterActive, e.ID)
+					}
+				}
+				if !slices.Equal(afterActive, orderChange.Target.Order) {
+					rt.Fatalf("post-apply resolved active order=%v != plan target.order=%v", afterActive, orderChange.Target.Order)
+				}
+			})
 		})
 	}
 }

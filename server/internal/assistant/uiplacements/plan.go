@@ -226,23 +226,21 @@ func PlanEntryPolicyVisibilityLocked() PlanEntryPolicy {
 	return PlanEntryPolicy{planEntryPolicy: planEntryVisibilityLocked}
 }
 
-// PlanEntryRule attaches protection or explicit reorder-group metadata to one entry target.
+// PlanEntryRule attaches protection or visibility-lock policy metadata to one entry target.
 // The zero PlanEntryRule is empty and invalid.
 type PlanEntryRule struct {
-	ruleTarget       Target
-	rulePolicy       PlanEntryPolicy
-	ruleReorderGroup opt.Option[Label]
+	ruleTarget Target
+	rulePolicy PlanEntryPolicy
 }
 
-// NewPlanEntryRule declares a policy and optional reorder group for one entry in a region and scope.
-func NewPlanEntryRule(target Target, policy PlanEntryPolicy, reorderGroup opt.Option[Label]) (out outcome.Of[PlanEntryRule, Fail]) {
+// NewPlanEntryRule declares a protection or visibility-lock policy for one entry in a region and scope.
+func NewPlanEntryRule(target Target, policy PlanEntryPolicy) (out outcome.Of[PlanEntryRule, Fail]) {
 	if target.key.IsNone() || !target.location.scope.editable() {
 		return out.Err(bad("entryRule"))
 	}
 	return out.Ok(PlanEntryRule{
-		ruleTarget:       target,
-		rulePolicy:       policy,
-		ruleReorderGroup: reorderGroup,
+		ruleTarget: target,
+		rulePolicy: policy,
 	})
 }
 
@@ -309,21 +307,6 @@ func (c PlanCatalog) policyOf(where Location, id Key) PlanEntryPolicy {
 		}
 	}
 	return policy
-}
-
-func (c PlanCatalog) reorderGroupOf(where Location, id Key) opt.Option[Label] {
-	group := opt.None[Label]()
-	for _, scope := range where.scope.layers() {
-		loc := Location{scope: scope, key: where.key}
-		for _, rule := range c.catalogRules {
-			if rule.ruleTarget.location == loc && rule.ruleTarget.entryID() == id {
-				if !rule.ruleReorderGroup.IsNone() {
-					group = rule.ruleReorderGroup
-				}
-			}
-		}
-	}
-	return group
 }
 
 func (c PlanCatalog) isProtected(where Location, id Key) bool {
@@ -1194,8 +1177,9 @@ func planRecommendation(current Layout, recommendation Recommendation, released 
 			}
 		}
 
-		// Region-level order change (at most one per region; permutes only within mutually reorderable groups).
-		if orderChange, ok := planRegionOrder(loc, resolved, effBucket, recBucket, exactOverride, ancOverrides, catalog, unified); ok {
+		// Region-level order change (at most one per region; permutes only within ReleasedRegion order groups).
+		relRegion := defaultReleasedRegion(released, loc)
+		if orderChange, ok := planRegionOrder(loc, relRegion, resolved, effBucket, recBucket, exactOverride, ancOverrides, catalog, unified); ok {
 			changes = append(changes, orderChange)
 		}
 
@@ -1660,13 +1644,16 @@ func timelineBucketsEqual(a, b []TimelineBucket) bool {
 	return true
 }
 
+type orderGroupIndex struct{ orderGroupIndex int }
+
 type reorderGroupKey struct {
-	group Label
+	group orderGroupIndex
 	slot  Slot
 }
 
 func planRegionOrder(
 	loc Location,
+	relRegion ReleasedRegion,
 	resolved ResolvedBucket,
 	effBucket, recBucket, exactOverride Bucket,
 	ancOverrides []Bucket,
@@ -1685,22 +1672,15 @@ func planRegionOrder(
 		return PlanChange{}, false
 	}
 
-	// Partition eligible (non-protected) accepted entries into mutually reorderable groups.
-	groupKeyFor := func(id Key) reorderGroupKey {
-		group := labelOf(catalog.reorderGroupOf(loc, id))
-		if group == (Label{}) {
-			group = bindingOf(effBucket.entry(id).binding).group
+	// Read co-orderable groups solely from ReleasedRegion.orderGroups.
+	// When no groups are declared, the whole region forms one group (still sub-partitioned by slot when unified).
+	// When groups are declared, entries outside all groups keep fixed positions and never participate in reordering.
+	declaredGroups := relRegion.orderGroups.orderGroups
+	groupIndexOf := make(map[Key]orderGroupIndex)
+	for idx, group := range declaredGroups {
+		for _, id := range group.orderGroup {
+			groupIndexOf[id] = orderGroupIndex{orderGroupIndex: idx}
 		}
-		if group == (Label{}) {
-			group = bindingOf(recBucket.entry(id).binding).group
-		}
-		var slot Slot
-		if unified {
-			if resEntry, ok := resolvedEntryFor(resolved, id); ok {
-				resEntry.presentation.slot.Match(func(s Slot) { slot = s }, func() {})
-			}
-		}
-		return reorderGroupKey{group: group, slot: slot}
 	}
 
 	var groupKeys []reorderGroupKey
@@ -1709,7 +1689,21 @@ func planRegionOrder(
 		if catalog.isProtected(loc, id) {
 			continue
 		}
-		gk := groupKeyFor(id)
+		var groupIdx orderGroupIndex
+		if len(declaredGroups) > 0 {
+			var grouped bool
+			groupIdx, grouped = groupIndexOf[id]
+			if !grouped {
+				continue
+			}
+		}
+		var slot Slot
+		if unified {
+			if resEntry, ok := resolvedEntryFor(resolved, id); ok {
+				resEntry.presentation.slot.Match(func(s Slot) { slot = s }, func() {})
+			}
+		}
+		gk := reorderGroupKey{group: groupIdx, slot: slot}
 		if _, seen := groupCurrent[gk]; !seen {
 			groupKeys = append(groupKeys, gk)
 		}

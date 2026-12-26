@@ -36,6 +36,10 @@ func (s staticReleasedSource) ReleasedForHost(host assistantwire.UIPlacementHost
 	return out
 }
 
+func (s staticReleasedSource) OrderGroups() map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID {
+	return nil
+}
+
 type emptyPlanCatalogSource struct{}
 
 func (emptyPlanCatalogSource) PresetGlobalTargets(assistantwire.UIPlacementPresetID) []assistantwire.UIPlacementTarget {

@@ -21,6 +21,10 @@ func (releasedWithoutPlanCatalog) ReleasedForHost(host assistantwire.UIPlacement
 	return uiplacementscatalog.ReleasedForHost(host)
 }
 
+func (releasedWithoutPlanCatalog) OrderGroups() map[assistantwire.UIPlacementRegionID][][]assistantwire.UIPlacementID {
+	return uiplacementscatalog.OrderGroups()
+}
+
 // TestProductionAssemblyUIPlacementPlanCapabilityMatchesCatalog guards the production Manager assembly:
 //   - Production assistant.New(...) injects uiplacementscatalog.DefaultReleasedSource() once via
 //     WithReleasedCatalog, satisfying both ReleasedSource and PlanCatalogSource, and serving both

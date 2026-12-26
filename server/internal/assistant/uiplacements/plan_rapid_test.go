@@ -137,11 +137,18 @@ func TestPlanRapidInvariants(t *testing.T) {
 		protRule, _ := outcome.Unpack(uiplacements.NewPlanEntryRule(
 			uiplacements.NewTarget(loc, opt.Some(protKey)),
 			uiplacements.PlanEntryPolicyProtected(),
-			opt.None[uiplacements.Label](),
 		))
 		overflowRule, _ := outcome.Unpack(uiplacements.ParseCountRule("overflow"))
 		relTarget, _ := outcome.Unpack(uiplacements.NewReleasedTarget(uiplacements.NewLocation(webRegular, regionKey), opt.None[uiplacements.Label](), overflowRule))
+		k0, _ := outcome.Unpack(uiplacements.ParseKey(ids[0]))
+		k1, _ := outcome.Unpack(uiplacements.ParseKey(ids[1]))
+		k2, _ := outcome.Unpack(uiplacements.ParseKey(ids[2]))
+		k3, _ := outcome.Unpack(uiplacements.ParseKey(ids[3]))
+		og1, _ := outcome.Unpack(uiplacements.NewOrderGroup([]uiplacements.Key{k0, k1, protKey}))
+		og2, _ := outcome.Unpack(uiplacements.NewOrderGroup([]uiplacements.Key{k2, k3}))
+		ogs, _ := outcome.Unpack(uiplacements.RestoreOrderGroups([]uiplacements.OrderGroup{og1, og2}))
 		relRegion, _ := outcome.Unpack(uiplacements.RestoreReleasedRegion(relTarget, emptyStyle, nil))
+		relRegion, _ = outcome.Unpack(relRegion.WithOrderGroups(ogs))
 		emptyReleased, _ := outcome.Unpack(uiplacements.RestoreReleasedCatalog([]uiplacements.ReleasedRegion{relRegion}))
 		catalog, _ := outcome.Unpack(uiplacements.NewPlanCatalog(nil, []uiplacements.PlanEntryRule{protRule}))
 		input := uiplacements.NewPlanInput(webRegular, uiplacements.NewRecommendationSource(), uiplacements.NewPlanView(), opt.None[uiplacements.TimelinePosition]()).WithCatalog(catalog)
