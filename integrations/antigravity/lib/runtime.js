@@ -5882,7 +5882,7 @@ async function runQueue(rawId, pid, runner, entry) {
       if (refusal && !runner.turn?.written && !stopped && !archived.has(rawId)) {
         refuseQueued(rawId, pid, entry, refusal);
       } else if (runner.turn?.cutFor && !runner.turn.written && !runner.turn.discardPending && !stopped && !archived.has(rawId) && sendable(entry) &&
-          !entry.refused && !entry.pin && (entry.input || !entry.params.silent_compaction) && (entry.queueText || entry.images.length)) {
+          !entry.refused && !entry.pin && (entry.input ? queuedInputs.contains(rawId, entry.input) : !entry.params.silent_compaction) && (entry.queueText || entry.images.length)) {
         // Send now cut the turn before anything was written. Not one whose sender heard that it failed, and nothing of the runtime's own.
         putBack(pid, runner.turn, [entry]);
       } else if (entry.input && !entry.continuation && !runner.turn?.written && !stopped &&

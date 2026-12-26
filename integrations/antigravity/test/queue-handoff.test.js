@@ -7902,6 +7902,36 @@ test('the order of the presses holds over a restart also when the cut message ca
   assert.deepEqual(fx.row().queued, ['Second', 'First'])
 })
 
+test('a message that Stop dropped while a model change was applied before it stays dropped when Send now cuts it', async t => {
+  const fx = await startFixture(t), history = heldPromptExport(fx)
+  const call = (method, params) => fx.n.peer.call(method, { session_id: fx.pid, ...params })
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true, prompt: 'Opening turn', client_msg_id: 'open' })
+  await until('the opening turn is out', () => history.prompts().length === 1, SLOW)
+  history.input('Opening turn', 'open')
+  await call('session.modes', { model: 'other-model' }) // waits for the turn
+  await call('session.send', { assistant: true, text: 'Stopped', client_msg_id: 'one' })
+  const { setModel, ensureSessionLoaded } = AgyAcpClient.prototype, slow = {}
+  for (const [name, original, ms] of [['setModel', setModel, 500], ['ensureSessionLoaded', ensureSessionLoaded, 1_500]]) t.mock.method(AgyAcpClient.prototype, name, async function (...args) {
+    if (!slow[name]) { slow[name] = true; await new Promise(resolve => setTimeout(resolve, ms)) }
+    return original.apply(this, args)
+  })
+  history.reply('Opening reply')
+  history.respond(0)
+  await until('the change is applied, the message has left the queue', () => slow.setModel, SLOW)
+  await call('session.interrupt', { interactive: true })
+  await call('session.send', { assistant: true, text: 'Next', client_msg_id: 'two', mode: 'plan' })
+  await until('the stopped one is being prepared', () => slow.ensureSessionLoaded, SLOW)
+  await call('session.queue.send_now')
+  await until('the next one is out', () => history.prompts().length === 2, SLOW)
+  history.input('Next', 'two')
+  history.reply('Next reply')
+  history.respond(1)
+  await until('nothing runs', () => fx.runtime.idle(), SLOW)
+  await new Promise(resolve => setTimeout(resolve, 300))
+  assert.deepEqual(history.prompts(), ['Opening turn', 'Next'])
+  assert.equal(fx.row().queued, undefined)
+})
+
 for (const step of ['ensureSessionLoaded', 'setMode']) test(`a message whose own preparation fails (${step}) after Send now cut it is not sent later, as its sender heard that it was not sent`, async t => {
   const fx = await startFixture(t)
   const history = heldPromptExport(fx)
