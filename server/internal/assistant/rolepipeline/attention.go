@@ -261,8 +261,8 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 		}
 		// Only while that attempt is what blocked it: a later start may be the one that is waited for.
 		if n := len(p.Attempts); n > 0 && p.Attempts[n-1].At.Equal(p.BlockedAt) {
-			if key, reason := notStartedReason(p.Attempts[n-1].NotStarted, p.Attempts[n-1].Summary); key != "" {
-				return i18n.T(lang, key, args("reason", reason))
+			if key := notStartedReason(p.Attempts[n-1].NotStarted); key != "" {
+				return i18n.T(lang, key, args())
 			}
 		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_blocked", args())

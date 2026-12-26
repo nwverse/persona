@@ -245,9 +245,6 @@ const (
 	RolePipelineNoReadonlyAgent = "no_readonly_agent"
 	// RolePipelineAgentNotReadonly: the Agent chosen for a read-only stage cannot be held to it on that computer.
 	RolePipelineAgentNotReadonly = "agent_not_readonly"
-	// RolePipelineLaunchRefused: the launch as it was asked for cannot run there; the attempt's summary says why, in words
-	// for the owner.
-	RolePipelineLaunchRefused = "launch_refused"
 	// RolePipelineStartRefused: any other refusal before an Agent had the stage.
 	RolePipelineStartRefused = "start_refused"
 	// RolePipelineAgentNotTaken: an Agent is there, but failed its check after it started or did not get the message.
@@ -261,6 +258,15 @@ type NoReadonlyAgentError struct {
 
 func (e *NoReadonlyAgentError) Error() string { return e.Refusal.Error() }
 func (e *NoReadonlyAgentError) Unwrap() error { return e.Refusal }
+
+// ReadonlySearchCutError is the refusal of read-only work when the search for another Agent on its computer was cut short:
+// a read failed, or the time was up. Trying again may find one.
+type ReadonlySearchCutError struct {
+	Refusal error `json:"-"`
+}
+
+func (e *ReadonlySearchCutError) Error() string { return e.Refusal.Error() }
+func (e *ReadonlySearchCutError) Unwrap() error { return e.Refusal }
 
 // RolePipelineAttempt is one receipt and what the manager decided about it.
 type RolePipelineAttempt struct {

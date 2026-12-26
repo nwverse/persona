@@ -189,7 +189,7 @@ func stageNotStarted(p *assistantwire.RolePipeline) bool {
 	}
 	switch last.NotStarted {
 	case "":
-	case assistantwire.RolePipelineNoReadonlyAgent, assistantwire.RolePipelineAgentNotReadonly, assistantwire.RolePipelineLaunchRefused, assistantwire.RolePipelineStartRefused:
+	case assistantwire.RolePipelineNoReadonlyAgent, assistantwire.RolePipelineAgentNotReadonly, assistantwire.RolePipelineStartRefused:
 		return !boundThisRound(p)
 	default:
 		return false

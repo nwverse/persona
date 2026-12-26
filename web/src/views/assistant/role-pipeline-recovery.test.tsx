@@ -147,7 +147,7 @@ describe("PipelineRecoveryActions", () => {
   });
 
   it("says why a stage could not start again, in the server's words, and refreshes", async () => {
-    const why = "阶段 2 没有开始：@core 选中的 Agent 在这台电脑上不能强制只读。原因没变，再试还会一样。";
+    const why = "阶段 2 没有开始：@core 选中的 Agent 在这台电脑上不能强制只读。原因没变的话，再试还会一样。";
     api.mockRejectedValueOnce(new ApiError(409, why, { code: "pipeline_stage_not_started", error: why }));
     act(() => root.render(
       <PipelineRecoveryActions todoId="todo_1" manager="assistant" summary={summary({ suggested_actions: ["retry_stage"] })} />,

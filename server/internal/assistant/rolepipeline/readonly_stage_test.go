@@ -110,12 +110,12 @@ func TestOnlyAStageOfItsOwnRunsElsewhere(t *testing.T) {
 	}
 }
 
-// A review that was refused before it started says so on the card and to whoever asked for it: why, that trying again gives
-// the same answer, and never the refusal's own words, which are for an Agent that plans tasks. What an Agent reports as
-// blocked, and a failure that may pass by itself, read as before.
+// A review that no Agent could be held to read-only for says so on the card and to whoever asked for it, and never in the
+// refusal's own words, which are for an Agent that plans tasks. That trying again gives the same answer is said only when
+// it is so: not for a time limit or a used up quota, which pass by themselves. What an Agent reports as blocked reads as
+// before.
 func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 	refused := &rpc.Error{Code: "readonly_unsupported", Message: "Antigravity cannot enforce read-only access on box. Plan the task writable (readonly false)."}
-	model := &assistantwire.LaunchRefusalError{Code: assistantwire.LaunchFailModelNotFound, Message: "The model review-large is not available here."}
 	const needsYou, again = "is blocked and needs your decision", "Trying again gives the same answer"
 	start := func(refusal error) func(h *reviewStartHost, p *assistantwire.RolePipeline) error {
 		return func(h *reviewStartHost, p *assistantwire.RolePipeline) error {
@@ -126,14 +126,16 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 	for _, tc := range []struct {
 		name, want, kind string
 		status           int
+		lasting          bool
 		stop             func(h *reviewStartHost, p *assistantwire.RolePipeline) error
 	}{
-		{"no Agent can", "@review needs an Agent that can be held to read-only", "no_readonly_agent", 409, start(&assistantwire.NoReadonlyAgentError{Refusal: refused})},
-		{"the Agent chosen for it cannot", "the Agent chosen for @review cannot be held to read-only", "agent_not_readonly", 409, start(fmt.Errorf("choose the Agent: %w", refused))},
-		{"its model is not there", "Stage 3 (@review) did not start: The model review-large is not available here. Trying", "launch_refused", 409, start(model)},
-		{"a failure that may pass", needsYou, "start_refused", 503, start(errors.New("dial /secret/path: timeout"))},
-		{"another Agent refusal", needsYou, "start_refused", 503, start(&rpc.Error{Code: "adapter_busy", Message: "busy"})},
-		{"the reviewer reports it", needsYou, "", 0, func(h *reviewStartHost, _ *assistantwire.RolePipeline) error {
+		{"no Agent can, some for a used up quota", "@review needs an Agent that can be held to read-only", "no_readonly_agent", 409, false, start(&assistantwire.NoReadonlyAgentError{Refusal: refused})},
+		{"the Agent chosen for it cannot", "the Agent chosen for @review cannot be held to read-only", "agent_not_readonly", 409, true, start(fmt.Errorf("choose the Agent: %w", refused))},
+		{"reading the launchers took too long", needsYou, "start_refused", 503, false, start(&assistantwire.ReadonlySearchCutError{Refusal: refused})},
+		{"its launcher is over its limit", needsYou, "start_refused", 503, false, start(&assistantwire.LaunchRefusalError{Code: assistantwire.LaunchFailChannelUnavailable, Message: "over its limit"})},
+		{"a failure that may pass", needsYou, "start_refused", 503, false, start(errors.New("dial /secret/path: timeout"))},
+		{"another Agent refusal", needsYou, "start_refused", 503, false, start(&rpc.Error{Code: "adapter_busy", Message: "busy"})},
+		{"the reviewer reports it", needsYou, "", 0, false, func(h *reviewStartHost, _ *assistantwire.RolePipeline) error {
 			_, _, err := h.ApplyReceipt(t.Context(), "t1", assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptBlocked, Summary: refused.Message}, 0, time.Now())
 			return errors.Join(err, errors.New("reported"))
 		}},
@@ -151,7 +153,7 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 			}
 			last := p.Attempts[len(p.Attempts)-1]
 			got := reason(p)
-			if !strings.Contains(got, tc.want) || strings.Contains(got, again) != (tc.status == 409) || strings.Contains(got, "readonly false") || last.Reason != "blocked" || last.NotStarted != tc.kind {
+			if !strings.Contains(got, tc.want) || strings.Contains(got, again) != tc.lasting || strings.Contains(got, "readonly false") || last.Reason != "blocked" || last.NotStarted != tc.kind {
 				t.Fatalf("reason = %q (%s), want %q (%s)", got, last.NotStarted, tc.want, tc.kind)
 			}
 			if tc.status != 0 {
@@ -169,8 +171,8 @@ func TestReviewThatCouldNotStartSaysWhy(t *testing.T) {
 				}
 				rec = httptest.NewRecorder()
 				WriteHTTPError(rec, err, "zh-Hans")
-				if tc.status == 409 && (!strings.Contains(rec.Body.String(), "阶段 3") || !strings.Contains(rec.Body.String(), "再试还会一样")) {
-					t.Fatalf("answered %s", rec.Body)
+				if zh := rec.Body.String(); strings.Contains(zh, "阶段 3 没有开始") != (tc.status == 409) || strings.Contains(zh, "再试还会一样") != tc.lasting {
+					t.Fatalf("answered %s", zh)
 				}
 			}
 			// Blocked again without an attempt of its own: a start that nothing answered.

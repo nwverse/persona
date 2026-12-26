@@ -22,15 +22,22 @@ const readonlyElsewhereMost = 8 * time.Second
 // readonlyElsewhere answers a refusal of a role that has no Agent enforcing read-only on its computer: the role on the
 // first stand-in there that does, is within quota and can start, with what it stands in for. When the computer's launchers
 // were read and none of them can, the refusal is a NoReadonlyAgentError. It stands as it is when somebody chose the Agent or
-// its model, when the launchers could not be read and when the time is up with some left. The draft stays read-only throughout.
+// its model, and is a ReadonlySearchCutError when something could not be read or the time is up with launchers left. The
+// draft stays read-only throughout.
 func (c *Component) readonlyElsewhere(ctx context.Context, req LaunchResolveReq, refusal error) (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 	refuse := func() (assistantwire.ResolvedLaunchWire, *TierPick, error) {
 		return assistantwire.ResolvedLaunchWire{}, nil, refusal
 	}
+	cutShort := func() (assistantwire.ResolvedLaunchWire, *TierPick, error) {
+		return assistantwire.ResolvedLaunchWire{}, nil, &assistantwire.ReadonlySearchCutError{Refusal: refusal}
+	}
 	began := time.Now()
-	profile, err := c.ActiveTiers(ctx)
-	if err != nil || profile == nil || req.Draft.Machine == "" || req.Draft.Channel != "" {
+	if req.Draft.Machine == "" || req.Draft.Channel != "" {
 		return refuse()
+	}
+	profile, err := c.ActiveTiers(ctx)
+	if err != nil || profile == nil {
+		return cutShort()
 	}
 	name, ok := profile.LookupTier(req.Draft.Preset)
 	if !ok {
@@ -51,11 +58,11 @@ func (c *Component) readonlyElsewhere(ctx context.Context, req LaunchResolveReq,
 	}
 	launchers, known := c.readonlyStandIns(ctx, req.Draft.Machine)
 	if !known {
-		return refuse()
+		return cutShort()
 	}
 	for _, launcher := range launchers {
 		if time.Since(began) >= readonlyElsewhereMost {
-			return refuse()
+			return cutShort()
 		}
 		req.Draft.Launcher = launcher
 		wire, pick, err := c.resolveReadonly(ctx, req)
@@ -70,7 +77,7 @@ func (c *Component) readonlyElsewhere(ctx context.Context, req LaunchResolveReq,
 		return wire, pick, nil
 	}
 	if ctx.Err() != nil { // the caller left: they were not all asked
-		return refuse()
+		return cutShort()
 	}
 	return assistantwire.ResolvedLaunchWire{}, nil, &assistantwire.NoReadonlyAgentError{Refusal: refusal}
 }

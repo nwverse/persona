@@ -329,8 +329,10 @@ func TestSearchForAStandInStopsGoingOn(t *testing.T) {
 				refusal := &rpc.Error{Code: "readonly_unsupported", Message: "Antigravity cannot enforce read-only access on box."}
 				wire, _, err := c.readonlyElsewhere(ctx, readonlyStageRequest(assistantwire.LaunchDraftInput{Preset: "@core"}), refusal)
 				var none *assistantwire.NoReadonlyAgentError
-				if said := errors.As(err, &none); wire.LegacyLauncher != tc.want || said != tc.none || tc.want != "" && err != nil || tc.want == "" && !said && err != error(refusal) {
-					t.Errorf("launch = %q, %v; want %q, or the refusal (said that none can: %v)", wire.LegacyLauncher, err, tc.want, tc.none)
+				var cut *assistantwire.ReadonlySearchCutError // every search that ends without an answer says so
+				if said, unsure := errors.As(err, &none), errors.As(err, &cut); wire.LegacyLauncher != tc.want || said != tc.none || unsure != (tc.want == "" && !tc.none) ||
+					tc.want != "" && err != nil || tc.want == "" && !errors.Is(err, refusal) {
+					t.Errorf("launch = %q, %T; want %q, or the refusal (said that none can: %v)", wire.LegacyLauncher, err, tc.want, tc.none)
 				}
 				if tried == (tc.noList || tc.unread != "") {
 					t.Errorf("a launcher was tried: %v", tried)
