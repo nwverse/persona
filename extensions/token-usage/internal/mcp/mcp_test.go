@@ -213,6 +213,7 @@ func TestUsageOptionsOnlyDefaultWhenOmitted(t *testing.T) {
 		{"usage_summary", `"group_by":null`, true},
 		{"usage_summary", `"group_by":"day"`, false},
 		{"usage_top", `"dim":"model","n":0`, true},
+		{"usage_top", `"dim":"day"`, true},
 		{"usage_top", `"dim":"model","n":-1`, true},
 		{"usage_top", `"dim":"model","n":51`, true},
 		{"usage_top", `"dim":"model","n":null`, true},

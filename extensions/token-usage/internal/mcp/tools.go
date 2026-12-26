@@ -85,6 +85,9 @@ func (s *server) top(args json.RawMessage) (any, error) {
 	if p.N < 1 || p.N > 50 {
 		return nil, fmt.Errorf("n must be between 1 and 50")
 	}
+	if p.Dim != "model" && p.Dim != "machine" && p.Dim != "launcher" {
+		return nil, fmt.Errorf("dim must be model, machine or launcher")
+	}
 	var shares []usage.Share
 	if err := s.st.View(func(st *store.State) error {
 		r := usage.Summarize(st, s.now(), days, s.loc, usage.Filter{})
@@ -95,8 +98,6 @@ func (s *server) top(args json.RawMessage) (any, error) {
 			shares = r.Machines
 		case "launcher":
 			shares = r.Launchers
-		default:
-			return fmt.Errorf("dim 只能是 model、machine 或 launcher")
 		}
 		return nil
 	}); err != nil {

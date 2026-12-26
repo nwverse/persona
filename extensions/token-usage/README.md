@@ -33,4 +33,8 @@ A budget alerts through `POST /api/v1/notify` (the `notify` scope) at 80% and at
 
 ## The assistant
 
+Omit `model` to target the global budget. For a single model, pass its name in `model`.
+Unknown fields and null arguments return a tool error before any budget changes.
+Omit `group_by` for all summary groups. The ranking size `n` defaults to 8 and accepts 1 through 50.
+
 `token-usage mcp` serves five tools on stdio: `usage_summary`, `usage_top` and `budget_status` are read-only and run without asking; `budget_set` and `budget_delete` change a budget. The skill `skills/token-usage` tells the assistant when to use them. The server needs the `token-usage` binary on `PATH` or in `~/bin`, or `PERSONA_TOKEN_USAGE_BIN` pointing at it.
