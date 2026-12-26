@@ -32,11 +32,13 @@ import {
   presetDefaultModel,
   presetHost,
   presetModelLabel,
+  presetPickEntries,
   presetRunsClaude,
   presetSubtitle,
   presetTestBody,
   presetTestable,
   presetTitle,
+  presetVariantTitle,
   signupHref,
   testableKey,
   type AddResult,
@@ -953,14 +955,44 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
   onFound: (alias: FoundAlias) => void;
 }) {
   const foundId = useId();
+  const [openGroup, setOpenGroup] = useState("");
   if (!presets) return <Loading />;
   return (
     <div className="flex flex-col gap-3">
       <p className="text-meta leading-relaxed text-ink-2">{t("settings-providerwizard.pick_intro")}</p>
       <ul aria-label={t("settings-providerwizard.provider_type")} className="overflow-hidden rounded-card bg-surface shadow-btn">
-        {presets.map((p) => (
-          <PickRow key={p.id} icon={presetIcon(p)} title={presetTitle(p)} detail={p.description} meta={p.plugin === BUILTIN_PLUGIN ? "" : presetSubtitle(p)}
-            badge={p.plugin === BUILTIN_PLUGIN ? undefined : t("settings-providerwizard.extension_badge")} current={choice === p.id} onClick={() => onPick(p.id)} />
+        {presetPickEntries(presets).map((e) => e.kind === "group" ? (
+          <li key={e.key} className="border-b border-line last:border-b-0">
+            <button type="button" aria-expanded={openGroup === e.key} onClick={() => setOpenGroup(openGroup === e.key ? "" : e.key)}
+              className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors pointer-coarse:min-h-14 hover:bg-hover">
+              <Tile icon="spark" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-meta font-medium text-ink">{e.title}</span>
+                {e.description && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{e.description}</span>}
+                <span className="mt-0.5 block truncate text-submeta text-ink-3">{e.presets.map(presetVariantTitle).join(" · ")}</span>
+              </span>
+              <Icon name={openGroup === e.key ? "chevronDown" : "chevronRight"} size={12} stroke={2} className="shrink-0 text-ink-3" />
+            </button>
+            {openGroup === e.key && (
+              <ul aria-label={e.title} className="border-t border-line bg-inset/40">
+                {e.presets.map((p) => (
+                  <li key={p.id} className="border-b border-line last:border-b-0">
+                    <button type="button" onClick={() => onPick(p.id)} aria-current={choice === p.id ? "true" : undefined}
+                      className={cx("flex w-full items-center gap-3 py-2.5 pl-14 pr-3 text-left transition-colors pointer-coarse:min-h-14", choice === p.id ? "bg-accent-tint" : "hover:bg-hover")}>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-meta font-medium text-ink">{presetVariantTitle(p)}</span>
+                        {p.description && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{p.description}</span>}
+                      </span>
+                      <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </li>
+        ) : (
+          <PickRow key={e.key} icon={presetIcon(e.preset)} title={presetTitle(e.preset)} detail={e.preset.description} meta={e.preset.plugin === BUILTIN_PLUGIN ? "" : presetSubtitle(e.preset)}
+            badge={e.preset.plugin === BUILTIN_PLUGIN ? undefined : t("settings-providerwizard.extension_badge")} current={choice === e.preset.id} onClick={() => onPick(e.preset.id)} />
         ))}
         <PickRow icon="link" title={t("settings-providerwizard.custom")} detail={t("settings-providerwizard.custom_detail")} current={choice === CUSTOM} onClick={() => onPick(CUSTOM)} />
         {local && <PickRow icon="terminal" title={t("settings-providerlocal.title")} detail={t("settings-providerlocal.pick_detail")} current={choice === LOCAL} onClick={() => onPick(LOCAL)} />}

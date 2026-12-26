@@ -162,6 +162,9 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	if (c.Main || c.Leader) && !background && !cleanRound {
 		c.Snapshot = appendSnapshotSection(c.Snapshot, s.rulebooks().Correction(ctx, p.MachineID, p.SessionID, time.Now()))
 	}
+	if (c.Leader || s.hasActiveConversationNotes(ctx, p.SessionID)) && !background && !cleanRound {
+		c.Snapshot = appendSnapshotSection(c.Snapshot, prompts.RenderDirectionNotes(s.directionPrompt(ctx, p.SessionID)))
+	}
 	s.notePromptProfile(p.SessionID, c)
 	text := prompts.RenderAssistantContext(c)
 	if modelLed && (cleanRound || s.runsScheduledTask(ctx, p.SessionID)) && s.visitor(ctx, p.MachineID, p.SessionID) == "" { // not the owner's queue
@@ -170,7 +173,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 		}
 	}
 	if firstAfterClear {
-		return ContextResult{Text: text, CompactProfile: compaction.Delivery(), CompactInstructions: assistantsettings.ForProfile(ctx, s.store(), answerLanguage(s.hello(ctx).Locale), compaction.Delivery())}
+		return ContextResult{Text: text, CompactProfile: compaction.Delivery(), CompactInstructions: assistantsettings.CompactInstructions(ctx, s.store())}
 	}
 	res := s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
 	res.Revision = revision
@@ -221,7 +224,7 @@ func (s *Service) contextResult(ctx context.Context, p ContextParams, text, back
 		receipts = append(receipts, assistantwire.ViewErrorReceipt{ItemID: backgroundAnnounceReceipt, Digest: backgroundStarted})
 	}
 	profile := s.compactionProfile(ctx, p)
-	out := ContextResult{CompactProfile: profile, Text: text, ViewErrors: errs, Receipts: receipts, CompactInstructions: assistantsettings.ForProfile(ctx, s.store(), answerLanguage(s.hello(ctx).Locale), profile)}
+	out := ContextResult{CompactProfile: profile, Text: text, ViewErrors: errs, Receipts: receipts, CompactInstructions: assistantsettings.CompactInstructions(ctx, s.store())}
 	if !cleanRound {
 		if p.PrepareRecovery && p.RecoveryID == "" {
 			s.prepareCompactRecovery(ctx, p)

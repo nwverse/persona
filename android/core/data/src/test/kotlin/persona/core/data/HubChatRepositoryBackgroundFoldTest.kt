@@ -190,4 +190,99 @@ class HubChatRepositoryBackgroundFoldTest {
             job.cancel()
         }
     }
+
+    @Test
+    fun timelinePolicyUsesFoldClassesOnLatestAndOlderPagingWhileKeepingIncrementalClean() = runBlocking {
+        val job = SupervisorJob()
+        val scope = CoroutineScope(job + Dispatchers.Default)
+        val queries = CopyOnWriteArrayList<ItemsQuery>()
+        val latestMeta = persona.core.contracts.generated.TimelineEntryMeta(
+            id = persona.core.contracts.generated.TimelineEntryID("transcript:round:bg-20"),
+            classId = persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup,
+            eligibility = persona.core.contracts.generated.TimelineEligibility.Movable,
+            anchor = persona.core.contracts.generated.TimelineAnchor(
+                sourceKind = persona.core.contracts.generated.TimelineSourceKind.Transcript,
+                seq = 20L,
+                throughSeq = 21L,
+            ),
+        )
+        val olderMeta = persona.core.contracts.generated.TimelineEntryMeta(
+            id = persona.core.contracts.generated.TimelineEntryID("transcript:round:bg-5"),
+            classId = persona.core.contracts.generated.TimelineEntryClass.Supervision,
+            eligibility = persona.core.contracts.generated.TimelineEligibility.LockedOutside,
+            lockReason = persona.core.contracts.generated.TimelineLockReason.FailureOrAlert,
+            anchor = persona.core.contracts.generated.TimelineAnchor(
+                sourceKind = persona.core.contracts.generated.TimelineSourceKind.Transcript,
+                seq = 5L,
+                throughSeq = 6L,
+            ),
+        )
+        val transport = FakeChatTransport().apply {
+            fetch = { query ->
+                queries += query
+                when {
+                    query.afterSeq != null -> ItemsResponse(
+                        items = listOf(Item("inc-22", 22, role = "assistant", kind = "text", text = "delta")),
+                        fromSeq = 22, toSeq = 22, moreAfter = false,
+                    )
+                    query.beforeSeq != null -> ItemsResponse(
+                        items = listOf(
+                            Item("bg-5", 5, role = "user", kind = "text", text = "older"),
+                            Item("bg-6", 6, role = "assistant", kind = "text", text = "older reply"),
+                        ),
+                        hasMore = false, fromSeq = 5, toSeq = 6,
+                        timelineEntries = listOf(olderMeta),
+                    )
+                    else -> ItemsResponse(
+                        items = listOf(
+                            Item("bg-20", 20, role = "user", kind = "text", text = "latest"),
+                            Item("bg-21", 21, role = "assistant", kind = "text", text = "latest reply"),
+                        ),
+                        hasMore = true, fromSeq = 20, toSeq = 21,
+                        timelineEntries = listOf(latestMeta),
+                    )
+                }
+            }
+        }
+        val connection = FakeConnection()
+        val repo = HubChatRepository(
+            transport = transport,
+            connection = connection,
+            cache = FakeItemsCache(CachedChat()),
+            sessions = FakeSessions(),
+            scope = scope,
+        )
+        repo.setBackgroundFoldPolicy(
+            key,
+            persona.core.contracts.api.BackgroundFoldRequest.Timeline("patrol_followup,supervision"),
+        )
+        val snapshots = CopyOnWriteArrayList<ChatSnapshot>()
+        val observer: Job = scope.launch { repo.observe(key).collect { snapshots += it } }
+        try {
+            awaitUntil { snapshots.any { it.items.any { item -> item.seq == 20 } && it.timelineEntries.isNotEmpty() } }
+            val latestQuery = queries.first { it.beforeSeq == null && it.afterSeq == null && it.fromSeq == null }
+            assertTrue(latestQuery.timelineMeta)
+            assertEquals("patrol_followup,supervision", latestQuery.foldClasses)
+            assertFalse(latestQuery.foldBackground)
+
+            // Older pagination must preserve the exact before_seq anchor (20) and keep timeline fold_classes.
+            repo.loadOlder(key)
+            awaitUntil { snapshots.any { it.items.any { item -> item.seq == 5 } } }
+            val olderQuery = queries.first { it.beforeSeq != null }
+            assertEquals(20, olderQuery.beforeSeq)
+            assertTrue(olderQuery.timelineMeta)
+            assertEquals("patrol_followup,supervision", olderQuery.foldClasses)
+            assertFalse(olderQuery.foldBackground)
+            val mergedMetaIds = snapshots.last().timelineEntries.map { it.id.raw }.toSet()
+            assertEquals(setOf("transcript:round:bg-20", "transcript:round:bg-5"), mergedMetaIds)
+
+            // Switching to all-outside adopted timeline triggers reload with foldClasses="" and no foldBackground.
+            repo.setBackgroundFoldPolicy(key, persona.core.contracts.api.BackgroundFoldRequest.Timeline(""))
+            awaitUntil { queries.any { it.beforeSeq == null && it.timelineMeta && it.foldClasses == "" } }
+            assertTrue(queries.none { it.afterSeq != null && (it.timelineMeta || it.foldClasses != null) })
+        } finally {
+            observer.cancelAndJoin()
+            job.cancel()
+        }
+    }
 }

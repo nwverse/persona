@@ -1068,8 +1068,11 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 	if n.spool != nil {
 		n.replayed = make(chan struct{})
 		go func() {
-			if n.replaySpool(ctx, n.spool) { // notifications the manager did not take: again on this connection
+			n.replaySpool(ctx, n.spool)
+			select {
+			case <-n.stateReady: // what the manager did not take, or the last connection kept late
 				n.replay().RetryNotifications(ctx, n.spool)
+			case <-ctx.Done():
 			}
 		}()
 	}
@@ -1600,8 +1603,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 	}
 	if p.VisitorBind != "" {
-		if !p.Visitor || p.Guest != nil || p.ResumeSessionID != "" || !(method == "assistant.send" && p.NewSessionID != "" && p.SessionID == "" ||
-			method == "session.start" && p.Host == proto.HostAgy && p.SessionID != "" && p.InPane == "") {
+		if !p.Visitor || p.Guest != nil || p.ResumeSessionID != "" || !(method == "assistant.send" && p.NewSessionID != "" && p.SessionID == "" || method == "session.start" && p.Host == proto.HostAgy && p.SessionID != "" && p.InPane == "") {
 			return nil, nodekit.ErrVisitorMismatch
 		}
 		ctx = nodekit.WithVisitorBinding(ctx, p.VisitorBind)
@@ -2177,7 +2179,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// Source evidence is opt-in on the very first handshake. An empty
 			// feature list cannot be upgraded by a subsequent info probe.
 			n.sourceSend.CompareAndSwap(nil, new(slices.Contains(q.ManagerFeatures, nodeproto.SourcePermissions)))
-			resident.ApplyManagerFeatures(q.ManagerFeatures, &n.managerInfoOnce, &n.managerToolVisibility, &n.managerNetTunnel, &n.managerRouteLeases, &n.managerListPatch, &n.managerGoalWait)
+			resident.ApplyManagerFeatures(q.ManagerFeatures, &n.managerInfoOnce, &n.managerToolVisibility, &n.managerNetTunnel, &n.managerRouteLeases, &n.managerListPatch, &n.managerGoalWait, n.hookOut.FirstTry())
 			n.resident.ManagerEpochs().NoteHandshake(&n.mgrEpoch, q.ManagerScope, q.ManagerEpoch, rpc.CallerEpoch(ctx))
 			n.resident.HandoverHold().ObserveHandshake(ctx, &n.mgrEpoch, n.peer, q.ManagerEpoch, rpc.CallerEpoch(ctx), q.Probation)
 			if q.RouteEpochPrefix != "" {
@@ -2903,6 +2905,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				}
 			}()
 		}
+		requestedHost := p.Host
 		if p.ResumeSessionID != "" && p.Host == "" {
 			resumeCtx, err := n.forkTerminal(n.withResumeHost(ctx, p.ResumeSessionID), p.ResumeSessionID)
 			if err != nil {
@@ -3028,6 +3031,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			work.runtime, work.runtimeModel = h, cmp.Or(rp.Model, model)
 		}
+		if p.ResumeSessionID == "" && rp.SessionID != "" {
+			if err := n.checkReadonlySessionIDReplayRoute(ctx, p.Host, p.Launcher, p.AgentType, rp.SessionID); err != nil {
+				return nil, err
+			}
+		}
 		if p.VisitorRuntime != "" && (isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher) || p.VisitorRuntime == opencodeRuntimeID) {
 			return nil, nodekit.ErrVisitorMismatch
 		}
@@ -3069,8 +3077,20 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 		}
-		if err := n.checkStartHost(p.Host); err != nil {
-			return nil, err
+		startHostErr := n.checkStartHost(p.Host)
+		if method == "session.start" && p.ResumeSessionID != "" {
+			if err := n.checkReadonlyResumeHost(requestedHost, p.ResumeSessionID); err != nil {
+				return nil, err
+			}
+		}
+		if startHostErr != nil && !(p.Host == proto.HostAgy && p.ResumeSessionID != "" && runtimeextras.ReadonlyResumeHostMatchesAgy(n.enforcedReadonlyRuntimeOf(p.ResumeSessionID))) {
+			return nil, startHostErr
+		}
+		if method == "session.start" && p.ResumeSessionID != "" {
+			if s, instead, err, handled := n.runtimeResume(withStartHost(ctx, p.Host), rp); handled {
+				res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
+				return withInstead(res, err, instead)
+			}
 		}
 		ctx = withStartHost(ctx, p.Host)
 		if _, ok := engineRuntimes[n.startKind(ctx)]; ok { // the start's host is a runtime (Paseo): it is its (runtimecontrol.go)
@@ -4495,11 +4515,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if err != nil {
 				return nil, err
 			}
-			md := []byte(nodeassistant.SpaceInstructions(a.ClaudeMD, spaceMD))
-			for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-				if err := nodeassistant.WriteIfChanged(filepath.Join(dir, name), md); err != nil {
-					return nil, err
-				}
+			md := nodeassistant.SpaceInstructions(a.ClaudeMD, spaceMD)
+			if err := nodeassistant.WriteAssistantInstructionFiles(dir, md, md); err != nil {
+				return nil, err
 			}
 			return map[string]any{"cwd": dir, "plugin_skills_need": need, "space_md_digest": spacedocadapt.Read(spaceMD).Digest}, nil
 		}

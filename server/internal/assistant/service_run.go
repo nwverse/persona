@@ -36,7 +36,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.a2aLoop(ctx)
 	go s.externalInboxLoop(ctx)
 	go s.resourceLoop(ctx)
-	go s.transcriptionReadyLoop(ctx)
+	go s.transcriptionReady.Loop(ctx, s.transcriptionSource())
 	go s.healthReminders(ctx)
 	go s.captureLoop(ctx) // optional captures module sort loop; absent without it
 	recoverCtx, cancel := context.WithTimeout(ctx, taskFailTimeout)

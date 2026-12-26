@@ -14,7 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// SysctlProcs is the macOS process table read in-process: what `ps -Ao pid=,ppid=,tty=,comm=` prints,
+// sysctlProcs is the macOS process table read in-process: what `ps -Ao pid=,ppid=,tty=,comm=` prints,
 // from one kern.proc.all sysctl instead of a ps run. With agents at work the port scan lists processes
 // every few seconds; ps costs about 0.19 s of CPU each time on a Mac with ~1,700 processes, the sysctl
 // about 2 ms.
@@ -23,7 +23,7 @@ import (
 // the executable's file name cut to 16 bytes. Reading the arguments is what made ps slow, so a
 // process's name is read once and kept while it runs. readArgv supplies the authoritative argv reader
 // (the node injects its shared, platform-specific implementation); nil names every process by p_comm.
-func SysctlProcs(readArgv ArgvReader) (map[int]Proc, error) {
+func sysctlProcs(readArgv ArgvReader) (map[int]Proc, error) {
 	kps, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
 		return nil, err
@@ -32,14 +32,14 @@ func SysctlProcs(readArgv ArgvReader) (map[int]Proc, error) {
 	if readArgv != nil {
 		read = readArgv
 	}
-	return procNames.table(kps, time.Now().UnixMicro(), read, ReadTTYNames), nil
+	return procNames.table(kps, time.Now().UnixMicro(), read, readTTYNames), nil
 }
 
-// ProcNameSettle is how long after its start a process's name is read again on each listing.
-const ProcNameSettle = 30 * time.Second
+// procNameSettle is how long after its start a process's name is read again on each listing.
+const procNameSettle = 30 * time.Second
 
-// DarwinZombie is the kernel's state of a process that exited and was not reaped yet (sys/proc.h SZOMB).
-const DarwinZombie = 5
+// darwinZombie is the kernel's state of a process that exited and was not reaped yet (sys/proc.h SZOMB).
+const darwinZombie = 5
 
 // procNames is every listed process's name as last read, and the terminals' names; ListProcs runs from
 // several goroutines (the port scan, herdr-core's foreground check, Antigravity, Orca's terminal close).
@@ -75,10 +75,10 @@ func (c *procNameCache) table(kps []unix.KinfoProc, now int64, readArgv func(int
 			continue
 		}
 		start := kp.Proc.P_starttime.Sec*1e6 + int64(kp.Proc.P_starttime.Usec)
-		comm := CString(kp.Proc.P_comm[:])
+		comm := cString(kp.Proc.P_comm[:])
 		n, ok := c.byPID[pid]
 		if !ok || !n.settled || n.start != start || n.comm != comm {
-			n = procEntry{start: start, comm: comm, name: comm, settled: now-start >= ProcNameSettle.Microseconds()}
+			n = procEntry{start: start, comm: comm, name: comm, settled: now-start >= procNameSettle.Microseconds()}
 			if readArgv != nil {
 				if args, err := readArgv(pid); err == nil && len(args) > 0 && args[0] != "" {
 					n.name = filepath.Base(args[0])
@@ -99,7 +99,7 @@ func (c *procNameCache) table(kps []unix.KinfoProc, now int64, readArgv func(int
 			tty = name
 		}
 		name := n.name
-		if kp.Proc.P_stat == DarwinZombie { // exited, not yet reaped: ps names it so, and it is no agent any more
+		if kp.Proc.P_stat == darwinZombie { // exited, not yet reaped: ps names it so, and it is no agent any more
 			name = "<defunct>"
 		}
 		procs[pid] = Proc{ppid: int(kp.Eproc.Ppid), tty: tty, cmd: name}
@@ -112,8 +112,8 @@ func (c *procNameCache) table(kps []unix.KinfoProc, now int64, readArgv func(int
 	return procs
 }
 
-// ReadTTYNames maps each terminal device under /dev to its name ("ttys003", "console"), as ps names them.
-func ReadTTYNames() map[int32]string {
+// readTTYNames maps each terminal device under /dev to its name ("ttys003", "console"), as ps names them.
+func readTTYNames() map[int32]string {
 	out := map[int32]string{}
 	entries, _ := os.ReadDir("/dev")
 	for _, e := range entries {
@@ -130,8 +130,8 @@ func ReadTTYNames() map[int32]string {
 	return out
 }
 
-// CString is a NUL-terminated C string held in a fixed array.
-func CString(b []byte) string {
+// cString is a NUL-terminated C string held in a fixed array.
+func cString(b []byte) string {
 	if i := bytes.IndexByte(b, 0); i >= 0 {
 		b = b[:i]
 	}

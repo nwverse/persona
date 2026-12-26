@@ -98,6 +98,10 @@ func (h handler) resource(w http.ResponseWriter, r *http.Request, usageRequest b
 		owner.Kind = assistantwire.UIPlacementOwnerKindAssistantPrivate
 	}
 	query := r.URL.Query()
+	if query.Has(assistantwire.UIPlacementResolvedQuery) {
+		reject(w, assistantwire.UIPlacementRejection{Code: assistantwire.UIPlacementRejectCodeInvalidOperation})
+		return
+	}
 	timelineRequested := query.Has(assistantwire.UIPlacementTimelineQuery)
 	composerSlotsRequested := query.Has(assistantwire.UIPlacementComposerSlotsQuery)
 	if timelineRequested && (owner.Kind != assistantwire.UIPlacementOwnerKindHubPublic || !assistantwire.ValidUIPlacementTimelineQuery(query)) {

@@ -381,6 +381,7 @@
   "okr_data_fresh": "数据正常",
   "okr_data_stale": "数据已过期",
   "okr_data_missing": "暂无有效数据",
+  "okr_no_data": "无数据",
   "okr_data_untrusted": "最近采样无效",
   "okr_data_provisional": "临时采样",
   "okr_data_definition_changed": "口径已迁移",

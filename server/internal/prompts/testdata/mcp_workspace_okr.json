@@ -667,7 +667,7 @@
   },
   "workspace_okr_cycle_save/en": {
     "Name": "workspace_okr_cycle_save",
-    "Description": "Create or update a direction OKR cycle and its metric and environment-series definitions. Use expected_revision 0 to create and the current revision to update. Activating a cycle requires target_accepted. Give each metric its baseline, target and definition_version, and each series its env_fingerprint and role. Producer-supplied attribution state or delta values are not accepted.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Create or update a direction OKR cycle and its metric and environment-series definitions. Use expected_revision 0 to create and the current revision to update. Activating a cycle requires target_accepted. Give each metric its baseline, target and definition_version, and each series its env_fingerprint, role and positive expected_cadence (nanoseconds). Producer-supplied attribution state or delta values are not accepted.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -839,7 +839,8 @@
               "id",
               "metric_id",
               "env_fingerprint",
-              "role"
+              "role",
+              "expected_cadence"
             ],
             "properties": {
               "id": {
@@ -864,7 +865,7 @@
               },
               "expected_cadence": {
                 "type": "integer",
-                "minimum": 0
+                "minimum": 1
               },
               "stale_after": {
                 "type": "integer",
@@ -878,7 +879,7 @@
   },
   "workspace_okr_cycle_save/ja": {
     "Name": "workspace_okr_cycle_save",
-    "Description": "方向の OKR 周期と指標・環境系列の定義を作成または更新します。新規作成では expected_revision を 0 にし、更新では現在の revision を指定してください。status を active にするには target_accepted が必要です。指標の baseline、target、definition_version と、系列の env_fingerprint、role を明示します。归因結果や delta を送信しても受け付けられません。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "方向の OKR 周期と指標・環境系列の定義を作成または更新します。新規作成では expected_revision を 0 にし、更新では現在の revision を指定してください。status を active にするには target_accepted が必要です。指標の baseline、target、definition_version と、系列の env_fingerprint、role、正の expected_cadence（ナノ秒）を明示します。归因結果や delta を送信しても受け付けられません。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -1050,7 +1051,8 @@
               "id",
               "metric_id",
               "env_fingerprint",
-              "role"
+              "role",
+              "expected_cadence"
             ],
             "properties": {
               "id": {
@@ -1075,7 +1077,7 @@
               },
               "expected_cadence": {
                 "type": "integer",
-                "minimum": 0
+                "minimum": 1
               },
               "stale_after": {
                 "type": "integer",
@@ -1089,7 +1091,7 @@
   },
   "workspace_okr_cycle_save/zh-Hans": {
     "Name": "workspace_okr_cycle_save",
-    "Description": "创建或更新方向 OKR 周期及其指标、环境序列定义。新建时 expected_revision 为 0，更新时传入当前 revision。激活周期需要 target_accepted。请明确指标的 baseline、target、definition_version，以及序列的 env_fingerprint 和 role。不接受上报方自报的归因状态或 delta。",
+    "Description": "创建或更新方向 OKR 周期及其指标、环境序列定义。新建时 expected_revision 为 0，更新时传入当前 revision。激活周期需要 target_accepted。请明确指标的 baseline、target、definition_version，以及序列的 env_fingerprint、role 和大于 0 的 expected_cadence（纳秒）。不接受上报方自报的归因状态或 delta。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -1261,7 +1263,8 @@
               "id",
               "metric_id",
               "env_fingerprint",
-              "role"
+              "role",
+              "expected_cadence"
             ],
             "properties": {
               "id": {
@@ -1286,7 +1289,7 @@
               },
               "expected_cadence": {
                 "type": "integer",
-                "minimum": 0
+                "minimum": 1
               },
               "stale_after": {
                 "type": "integer",
@@ -1300,7 +1303,7 @@
   },
   "workspace_okr_get/en": {
     "Name": "workspace_okr_get",
-    "Description": "Read a direction's current OKR cycle, the latest reconciliation for every metric, the four independent controls and recent attribution changes. If tenure_id is omitted, the direction's current tenure is used. This is read-only: it never starts collection, proposals or notifications.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "Description": "Read a direction's current OKR cycle, the latest reconciliation for every metric, the four independent controls and recent attribution changes. If tenure_id is omitted, the direction's authoritative scope is resolved automatically; pass an explicit historical tenure_id to read an earlier tenure. This is read-only: it never starts collection, proposals or notifications.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -1319,7 +1322,7 @@
   },
   "workspace_okr_get/ja": {
     "Name": "workspace_okr_get",
-    "Description": "方向の現在の OKR 周期、指標ごとの最新の対帳結果、独立した四つの権限、最近の归因変化を読みます。tenure_id を省略すると、その方向の現在の任期を使います。読み取りだけで、採集や提案、通知を開始しません。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "Description": "方向の現在の OKR 周期、指標ごとの最新の対帳結果、独立した四つの権限、最近の归因変化を読みます。tenure_id を省略すると、その方向の正規スコープを自動的に解決します（過去の任期を明示すれば履歴も読めます）。読み取りだけで、採集や提案、通知を開始しません。\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,
@@ -1338,7 +1341,7 @@
   },
   "workspace_okr_get/zh-Hans": {
     "Name": "workspace_okr_get",
-    "Description": "读取方向当前的 OKR 周期、各指标的最新对账结果、四项独立权限和近期归因变化。省略 tenure_id 时使用该方向的当前任期。该工具只读，不会启动采集、提案或通知。",
+    "Description": "读取方向当前的 OKR 周期、各指标的最新对账结果、四项独立权限和近期归因变化。省略 tenure_id 时自动解析该方向的权威归属范围；传入历史 tenure_id 仍可读取旧任期记录。该工具只读，不会启动采集、提案或通知。",
     "InputSchema": {
       "type": "object",
       "additionalProperties": false,

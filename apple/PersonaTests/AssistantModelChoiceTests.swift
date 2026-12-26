@@ -16,6 +16,15 @@ struct AssistantModelChoiceTests {
         LauncherDefault(provider: launcher.map { "launcher.\($0)" }, model: model, effort: effort, runtime: nil)
     }
 
+    @Test func groupedRowsOmitTheOwnerAndSearchAddsItOnce() {
+        let model = AssistantModelList.Row(id: "s", title: "Small", detail: "s → small-v2", selected: false)
+        #expect(model.subtitle(owner: nil) == "s → small-v2")
+        #expect(model.subtitle(owner: "Work") == "Work · s → small-v2")
+        let plain = AssistantModelList.Row(id: "x", title: "x", detail: nil, selected: true)
+        #expect(plain.subtitle(owner: nil) == nil)
+        #expect(plain.subtitle(owner: "Work") == "Work")
+    }
+
     // MARK: Effective resolution
 
     @Test func aPickWinsOverTheDefaultAndTheRunningProcess() {

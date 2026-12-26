@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 from . import calendar_card, feed, outbound, transport
 from .agent_trusted import (
-    AGENT_TRUSTED_SCOPE_DM, AGENT_TRUSTED_SCOPE_GROUP, BOT_SENDER_TYPES,
+    AGENT_TRUSTED_SCOPE_DM, AGENT_TRUSTED_SCOPE_GROUP, AGENT_TRUSTED_WILDCARD_SENDER, BOT_SENDER_TYPES,
     classify_trusted_chat_kind, format_trusted_requester_context,
     match_trusted_prefix, trusted_scope_rank,
 )
@@ -1031,12 +1031,13 @@ class Connector:
         if not scoped:
             return False
         for r in scoped:
-            if not r.require_mention or mentioned:
+            is_wildcard = r.sender_id == AGENT_TRUSTED_WILDCARD_SENDER
+            if not (r.require_mention or is_wildcard) or mentioned:
                 for p in r.prefixes:
                     for source in sources:
                         if match_trusted_prefix(source, p) is not None:
                             return True
-            if mentioned and self.mention and r.allow_mention:
+            if mentioned and self.mention and r.allow_mention and not is_wildcard:
                 return True
         return False
 
@@ -1095,9 +1096,15 @@ class Connector:
         if time.time() - (m.get("at") or 0) > AGENT_FRESH_SECONDS:
             return None
 
-        sender_rules = [r for r in self.trusted_rules if r.sender_id == sender_id]
+        sender_rules = [
+            r for r in self.trusted_rules
+            if r.sender_id == sender_id or r.sender_id == AGENT_TRUSTED_WILDCARD_SENDER
+        ]
         if sender_is_bot:
-            sender_rules = [r for r in sender_rules if r.allow_bot is True]
+            sender_rules = [
+                r for r in sender_rules
+                if r.allow_bot is True and r.sender_id != AGENT_TRUSTED_WILDCARD_SENDER
+            ]
         if not sender_rules:
             return None
         self._refresh_routes_if_changed()
@@ -1118,8 +1125,11 @@ class Connector:
         need_lookup = self._trusted_needs_chat_kind(m, me, sender_rules, sources, mentioned, mentioned_text)
         chat_kind, blocked = self._resolve_trusted_chat_kind(m, need_lookup, prior_chat=prior_chat)
         if blocked:
-            # If the conversation is a 1:1 bot chat (not official/system), allow only rules with allow_bot=True.
-            bot_rules = [r for r in sender_rules if r.allow_bot is True]
+            # If the conversation is a 1:1 bot chat (not official/system), allow only exact-sender rules with allow_bot=True.
+            bot_rules = [
+                r for r in sender_rules
+                if r.allow_bot is True and r.sender_id != AGENT_TRUSTED_WILDCARD_SENDER
+            ]
             if not bot_rules:
                 return None
             need_bot_lookup = self._trusted_needs_chat_kind(m, me, bot_rules, sources, mentioned, mentioned_text)
@@ -1134,10 +1144,11 @@ class Connector:
         if not matched_rules:
             return None
 
-        best = None  # (len(prefix), has_route, -scope_rank, request, trigger, route, scope)
+        best = None  # ((len(prefix), exact_sender, has_route, -scope_rank), request, trigger, route, scope)
         for r in matched_rules:
-            if r.require_mention and not mentioned:
+            if (r.require_mention or r.sender_id == AGENT_TRUSTED_WILDCARD_SENDER) and not mentioned:
                 continue
+            exact_sender = 1 if r.sender_id != AGENT_TRUSTED_WILDCARD_SENDER else 0
             for p in r.prefixes:
                 for source in sources:
                     task = match_trusted_prefix(source, p)
@@ -1145,7 +1156,7 @@ class Connector:
                         continue
                     trigger, route = self._trusted_route_for_prefix(p)
                     has_route = 1 if (route is not None and (not isinstance(route, Route) or bool(route.key))) else 0
-                    key = (len(p), has_route, -trusted_scope_rank(r.scope))
+                    key = (len(p), exact_sender, has_route, -trusted_scope_rank(r.scope))
                     if best is None or key > best[0]:
                         best = (key, task, trigger, route, r.scope)
                     break
@@ -1161,7 +1172,7 @@ class Connector:
         if mentioned and self.mention:
             best_scope = ""
             for r in matched_rules:
-                if not r.allow_mention:
+                if not r.allow_mention or r.sender_id == AGENT_TRUSTED_WILDCARD_SENDER:
                     continue
                 if not best_scope or trusted_scope_rank(r.scope) < trusted_scope_rank(best_scope):
                     best_scope = r.scope

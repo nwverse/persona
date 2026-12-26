@@ -646,7 +646,7 @@ struct InteractionPanel: View {
                 RuleSuggestionLine(suggestion: interaction.suggestion,
                                    card: .interaction(uid: interaction.uid, manager: interaction.manager),
                                    group: interaction.group, height: $suggestionHeight)
-                    .disabled(isLocked || !interaction.answerableHere)
+                    .disabled(isLocked || !model.canActOnCard(interaction))
             }
             .padding(.top, headerAway || collapsed ? 0 : Theme.Space.m)
             .frame(height: collapsed ? 0 : nil, alignment: .top)

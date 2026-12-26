@@ -9,6 +9,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { segmentFoldState } from "./fold-state";
 import { getMeasuredHeight, heightCacheKey, setMeasuredHeight } from "./height-cache";
 import { DEFAULT_VIRTUAL_VIEW as DEFAULT_VIEW, observeViewport, observeOffset } from "./scroll-observer";
+import type { SemanticAnchor } from "./anchors";
 import { isPinnedRow, observePinChanges } from "./pins";
 import type { VirtualTranscriptController, VirtualTranscriptRow } from "./types";
 import { exchangeSteps, segmentIdentity, type Segment } from "../../../lib/turns";
@@ -76,15 +77,34 @@ interface Props {
   /** Shared with what draws the rows before the window, so the scroll outlives the swap. */
   swap?: RowSwap;
   measurements: { sessionKey: string; widthBucket: number; scope?: string; heights?: ReadonlyMap<string, number> };
-  /** Called when the window, taking over from rows drawn whole, put the reading line back itself: the scroll is not the
-   *  reader's, and ChatView's anchors go on from here. */
-  onReadingPlaced?: () => void;
+  /** ChatView's anchors, which go on from where the window, taking over from rows drawn whole, puts the reading line. */
+  anchors?: Anchors;
   /** Called after each commit of the window (layout effect, before paint): ChatView refreshes its reading anchor from
    *  the now-current rows rather than from a scroll event's intermediate DOM. */
   onRowsCommitted?: () => void;
   /** Rows of virtual content kept mounted before/after the visible range. */
   overscan?: number;
   className?: string;
+}
+
+interface Anchors {
+  reading: RefObject<{ line: string; offset: number; contentTop: number; block?: { offset: number } } | null>;
+  semantic: RefObject<SemanticAnchor | null>;
+}
+
+/** The window put the reading line back at `offset`: that scroll is nobody's movement. What the reader scrolled just
+ *  before, with no event yet to tell, is in the offset, and the anchors take it over. */
+function carryAnchors({ reading: { current: reading }, semantic: { current: semantic } }: Anchors, line: string, offset: number, top: number) {
+  const moved = reading?.line === line ? offset - reading.offset : 0;
+  if (semantic) {
+    semantic.offset += moved;
+    semantic.scrollTop = top;
+  }
+  if (reading) {
+    reading.offset += moved;
+    reading.contentTop = reading.offset + top;
+    if (reading.block) reading.block.offset += moved;
+  }
 }
 
 function rowHeightKey(row: VirtualTranscriptRow, { sessionKey, widthBucket, scope }: Props["measurements"]) {
@@ -110,7 +130,7 @@ export function VirtualTranscriptRows({
   scrollToOffset,
   swap,
   measurements,
-  onReadingPlaced,
+  anchors,
   onRowsCommitted,
   overscan = 2,
   className,
@@ -142,8 +162,6 @@ export function VirtualTranscriptRows({
   const [preview] = useState(() => new Map(measurements.heights));
   const onCommitRef = useRef(onRowsCommitted);
   onCommitRef.current = onRowsCommitted;
-  const onPlacedRef = useRef(onReadingPlaced);
-  onPlacedRef.current = onReadingPlaced;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const elementsRef = useRef(new Map<number, HTMLElement>());
@@ -434,7 +452,7 @@ export function VirtualTranscriptRows({
         transfer.offset -= scroller.scrollTop - transfer.top;
         scrollToRef.current?.(slot - transfer.offset);
         transfer.top = scroller.scrollTop;
-        onPlacedRef.current?.();
+        if (anchors) carryAnchors(anchors, transfer.line, transfer.offset, transfer.top);
       }
       onCommitRef.current?.();
     }
