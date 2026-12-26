@@ -442,8 +442,11 @@ func (s *Component) unlistedTierCandidate(ctx context.Context, machine string, c
 func (s *Component) chooseTierCandidate(ctx context.Context, avail *launcherAvailability, pick *TierPick, list []TierCandidate, exclude int) bool {
 	machine := avail.machine
 	ahead := tierLaunchers(list)
-	if machine != "" && !avail.loaded {
-		ahead = append(ahead, "") // the computer's launchers, which every candidate is looked up in
+	for i, c := range list {
+		if machine != "" && !avail.loaded && i != exclude && pick.matchesExecution(i) && !proto.IsExternalLauncher(c.Launcher) {
+			ahead = append(ahead, "") // the computer's launchers, which this candidate is looked up in
+			break
+		}
 	}
 	s.askAhead(ctx, ahead, func(launcher string) {
 		if launcher == "" {

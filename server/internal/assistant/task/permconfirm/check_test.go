@@ -344,3 +344,62 @@ func TestSettlingNextToASilentComputer(t *testing.T) {
 		synctest.Sleep(time.Minute)
 	})
 }
+
+// A start settles its tasks one after the other, and each of them has the time that a check has.
+func TestSettlingSeveralTasks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c Checks
+		checked := c.Start(t.Context(), "a")
+		for task := range 6 {
+			settling := Settling(checked)
+			for range 4 {
+				if _, err := platform.Ask(settling, "box", "worktree.prepare", nil, nil, answer(time.Second)); err != nil {
+					t.Fatalf("task %d: %v", task, err)
+				}
+			}
+		}
+	})
+}
+
+// A computer that was late with one thing in the check, but said others, is not passed over afterwards: its task was
+// admitted.
+func TestSettlingOnAComputerThatWasLateOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c Checks
+		ctx := c.Start(t.Context(), "a")
+		if _, err := platform.Ask(ctx, "box", "worktree.prepare", nil, nil, answer(0)); err != nil {
+			t.Fatal(err)
+		}
+		settings, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, _ = platform.Ask(settings, "box", assistantwire.DeviceClaudeSettings, nil, nil, answer(4*time.Second))
+		if !platform.Missed(ctx, "box") {
+			t.Error("its settings were not missed")
+		}
+		if _, err := platform.Ask(Settling(ctx), "box", "worktree.prepare", nil, nil, answer(time.Second)); err != nil {
+			t.Errorf("its folder: %v", err)
+		}
+		synctest.Sleep(time.Minute)
+	})
+}
+
+// A card that came to a task's models only when its time for them was over says that it is not settled.
+func TestModelsThatWereNotAskedForAreOwed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var c Checks
+		review, err := c.Preview(t.Context(), "a", false, named, func(ctx context.Context) (assistantwire.PlanPermissionReview, error) {
+			_, _ = platform.ExtraLeft(ctx) // another task's, known at once
+			_, _ = platform.Ask(ctx, "box", assistantwire.DeviceLaunchersList, nil, nil, answer(3*time.Second))
+			models, cancel := platform.Extra(ctx, 3*time.Second)
+			defer cancel()
+			_, err := platform.Ask(models, "box", assistantwire.DeviceLaunchersModels, nil, nil, answer(0))
+			if err == nil {
+				t.Error("the models were waited for")
+			}
+			return assistantwire.PlanPermissionReview{}, nil
+		})
+		if err != nil || !review.Unsettled || len(review.Unanswered) > 0 {
+			t.Errorf("%+v, %v", review, err)
+		}
+	})
+}

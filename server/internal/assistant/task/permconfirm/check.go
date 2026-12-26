@@ -156,8 +156,9 @@ func AskComputersAhead(ctx context.Context, logf func(string, ...any), machines 
 	asked.Wait()
 }
 
-// Settling is ctx for the targets and folders that a start settles after its check (Start), before the plan is saved. The
-// tasks that the check admitted have their own time for that: another task's silent computer has used up the check's.
+// Settling is ctx for the target and the folder of one task that a start settles after its check (Start), before the plan is
+// saved. Each task that the check admitted has its own time for that: a silent computer of another one has used up the
+// check's, and they are settled one after the other.
 func Settling(ctx context.Context) context.Context {
 	return platform.NextStep(ctx, checkTime, settleTime)
 }

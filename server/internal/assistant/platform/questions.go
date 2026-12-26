@@ -71,6 +71,7 @@ type checkClock struct {
 	extraEnd time.Time
 	owed     bool     // an extra answer was not waited for to its end
 	missed   []string // computers that did not say in time something that the check needs
+	answered []string // computers that said something, now or in the card's last check
 	passed   []string // those among them that get no more time (PassOver)
 }
 
@@ -89,8 +90,8 @@ func WithQuestions(ctx context.Context, q *Questions, limit, extra time.Duration
 }
 
 // NextStep is ctx for what follows a check in the same request: with limit and extra again, but nothing more for what the
-// check waited for already. A computer that did not answer then is passed over, and an extra answer that was still to
-// come is not waited for.
+// check waited for in vain. A computer that said nothing at all then is passed over (one that was only late with something
+// is not), and an extra answer that was still to come is not waited for.
 func NextStep(ctx context.Context, limit, extra time.Duration) context.Context {
 	c := clockOf(ctx)
 	if c == nil {
@@ -99,8 +100,10 @@ func NextStep(ctx context.Context, limit, extra time.Duration) context.Context {
 	if Owed(ctx) {
 		extra = 0
 	}
-	silent := Unanswered(ctx)
-	return context.WithValue(ctx, clockKey{}, &checkClock{end: time.Now().Add(limit), extra: extra, missed: silent, passed: slices.Clone(silent)})
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	silent := slices.DeleteFunc(slices.Clone(c.missed), func(machine string) bool { return slices.Contains(c.answered, machine) })
+	return context.WithValue(ctx, clockKey{}, &checkClock{end: time.Now().Add(limit), extra: extra, missed: slices.Clone(silent), passed: silent})
 }
 
 func clockOf(ctx context.Context) *checkClock {
@@ -259,7 +262,9 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 	if err != nil {
 		return true, err
 	}
-	late := ctx.Err() != nil // whoever asks has no time left of their own: that says nothing of the computer
+	extra, _ := ctx.Value(extraKey{}).(bool)
+	late := ctx.Err() != nil && !extra // whoever asks has no time left of their own: that says nothing of the computer
+	c := clockOf(ctx)
 	ctx, cancel := InTime(ctx, machine)
 	defer cancel()
 	defer func() {
@@ -300,6 +305,11 @@ func Ask(ctx context.Context, machine, method string, params, out any, ask func(
 		case <-ctx.Done():
 			return true, ctx.Err()
 		}
+	}
+	if it.err == nil && c != nil {
+		c.mu.Lock()
+		c.answered = add(c.answered, machine)
+		c.mu.Unlock()
 	}
 	if it.err != nil || out == nil || len(it.raw) == 0 {
 		return true, it.err
