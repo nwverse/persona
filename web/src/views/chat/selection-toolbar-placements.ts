@@ -27,7 +27,7 @@ export const selectionToolbarPlacementBinding = {
   entries: SELECTION_TOOLBAR_DEFAULTS,
 } as const;
 
-// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+// Kept here, not in views/ui-placements-released.ts, which would bring this file onto the first screen.
 export function releasedSelectionToolbarSpec(): ReleasedRegionSpec<SelectionToolbarEntryID> {
   return releasedSpecFromDefaults(
     SELECTION_TOOLBAR_REGION,

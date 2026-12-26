@@ -55,7 +55,7 @@ export const sidebarConversationMenuPlacementBinding = {
   entries: SIDEBAR_CONVERSATION_MENU_DEFAULTS,
 } as const;
 
-// Kept here, not in lib/ui-placements-released.ts, which would bring this file onto the first screen.
+// Kept here, not in views/ui-placements-released.ts, which would bring this file onto the first screen.
 export function releasedSidebarConversationMenuSpec(): ReleasedRegionSpec<SidebarConversationMenuEntryID> {
   return releasedSpecFromDefaults(
     sidebarConversationMenuPlacementBinding.region,
