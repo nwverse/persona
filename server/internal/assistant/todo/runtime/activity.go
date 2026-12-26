@@ -212,3 +212,15 @@ func ShownState(s proto.Session) string {
 	}
 	return proto.StateIdle
 }
+
+// AgentWaits: its turn ended and something brings it back (the web's agentWaits, the hub's agentWaits with the
+// apps' reading of the state).
+func AgentWaits(s proto.Session) bool {
+	st := ShownState(s)
+	if st == proto.StateWorking {
+		return s.BackgroundWorking
+	}
+	w := s.Work
+	return st != proto.StateNeedsYou && st != proto.StateUnread && w != nil && w.Phase == proto.WorkBlocked &&
+		(w.On == proto.WaitAgent || w.On == proto.WaitExternal || w.On == proto.WaitTransient)
+}

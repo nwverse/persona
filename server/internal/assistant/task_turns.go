@@ -155,6 +155,13 @@ func (j *turnJudged) cause() error {
 	return models.JudgeError(j.Err, j.Outage, j.Paused, aiwire.ErrNotConfigured, errTaskDoneJudgeExhausted)
 }
 
+// check is the judgment as it was made, with what its JSON does not keep.
+func (j *turnJudged) check() taskDoneCheck {
+	c := j.Check
+	c.run, c.reasonKey, c.unlinked, c.sentinelTurn = j.Run, j.ReasonKey, j.Unlinked, j.Sentinel
+	return c
+}
+
 func (e taskTurn) owed() bool { return e.State == turnDone && e.Judged != nil && e.Judged.Owed }
 
 // judgedWork is when the work that e's judgment is for began: later than e's own when the task was opened again and its
@@ -187,6 +194,7 @@ type turnSignal struct {
 	JudgeDown  bool `json:"judge_down,omitempty"`
 	Unfinished bool `json:"unfinished,omitempty"` // ordinary not_done judgment, never a decision or delivery failure
 	Unlinked   bool `json:"agy_unlinked,omitempty"`
+	Judged     bool `json:"judged,omitempty"` // what the turn's judgment calls for, not what happened besides
 }
 
 func (sig *turnSignal) matches(g superviseSignal) bool {
@@ -746,12 +754,22 @@ func (s *Service) turnJudged(ctx context.Context, todo string, c taskDoneCheck, 
 	b := &s.tasks.turns
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.again[todo] || !s.turnsLocked(ctx) {
+	if !s.turnsLocked(ctx) {
 		return closed, b.again[todo]
+	}
+	owes := skip == "" && !c.WouldClose && t.Supervision != nil
+	if e := b.doc.Turns[todo]; b.again[todo] {
+		if owes && e.Judged != nil { // put back: what follows is owed once more, for the work as it is now
+			j := *e.Judged
+			j.Work, j.Owed, e.Judged = c.work, true, &j
+			b.doc.Turns[todo] = e
+			storeTurnsLocked(ctx, s, func(doc taskTurnsDoc) bool { return doc.Turns[todo].owed() })
+		}
+		return closed, true
 	}
 	at, closes := time.Now().UTC(), err == nil && skip == "" && !c.WouldClose
 	if e, ok := b.doc.Turns[todo]; ok && e.State == turnDone {
-		j := &turnJudged{Check: c, Run: c.run, ReasonKey: c.reasonKey, Unlinked: c.unlinked, Skip: skip, At: at, Sentinel: c.sentinelTurn, Work: cmp.Or(c.work, e.Work), Owed: skip == "" && !c.WouldClose && t.Supervision != nil}
+		j := &turnJudged{Check: c, Run: c.run, ReasonKey: c.reasonKey, Unlinked: c.unlinked, Skip: skip, At: at, Sentinel: c.sentinelTurn, Work: cmp.Or(c.work, e.Work), Owed: owes}
 		if err != nil {
 			j.Err, j.Outage, j.Paused = models.KeepJudgeError(err)
 			if c.Verdict != verdictNeedsUser && skip == "" {
@@ -843,10 +861,10 @@ func turnSignalKind(g superviseSignal) bool {
 
 // turnSignalled keeps on the ledger that todo's turn raised g, before it is told. told: a supervision message
 // carried it already (this manager's, or one before a restart), so it is not told again; while the turn's judgment
-// is put back, the signal that judgment raised before is this one under a new key. When g is what the judgment calls
-// for (tellJudged), the same write takes off what it owes. held: the ledger could not note g, so it is not told yet but
-// stays owed. It is told once the ledger has it, and never twice: from then on it is known by its kind and key on the
-// turn.
+// is put back, or what follows it is owed since, the signal that judgment raised before is this one under a new key.
+// When g is what the judgment calls for (tellJudged), the same write takes off what it owes. held: the ledger could not
+// note g, so it is not told yet but stays owed. It is told once the ledger has it, and never twice: from then on it is
+// known by its kind and key on the turn.
 func (s *Service) turnSignalled(g superviseSignal) (told, held bool) {
 	b := &s.tasks.turns
 	b.mu.Lock()
@@ -867,7 +885,7 @@ func (s *Service) turnSignalled(g superviseSignal) (told, held bool) {
 	sig := e.Signal
 	match := sig.matches(g)
 	sameHandover := sig != nil && sig.Kind == g.Kind && g.Recipient == "" && sig.Recipient != "" && sig.Key == g.Key
-	if sig != nil && sig.Kind == g.Kind && sig.Told != nil && (match || sameHandover || b.again[g.Todo] && g.Recipient == "") {
+	if sig != nil && sig.Kind == g.Kind && sig.Told != nil && (match || sameHandover || g.Recipient == "" && (b.again[g.Todo] || e.owed() && (sig.Judged || sig.Kind == sigReview) && !sig.Told.Before(e.Judged.At))) {
 		if !match && !sameHandover {
 			next := *sig // a turn handed out keeps the signal it was read with
 			next.Key = g.Key
@@ -879,7 +897,7 @@ func (s *Service) turnSignalled(g superviseSignal) (told, held bool) {
 	}
 	if !sameHandover && (!match || sig.Handoff != g.Handoff || sig.Unlinked != (len(g.Unlinked) > 0)) {
 		e.Signal = &turnSignal{Kind: g.Kind, Key: g.Key, Machine: g.Machine, Recipient: g.Recipient, Detail: g.Detail, Handoff: g.Handoff,
-			JudgeDown: g.JudgeDown, Unfinished: g.Unfinished, Unlinked: len(g.Unlinked) > 0}
+			JudgeDown: g.JudgeDown, Unfinished: g.Unfinished, Unlinked: len(g.Unlinked) > 0, Judged: owing}
 		again := e.owed() && g.Kind == sigReview && g.Recipient == "" // raised from the task's state, and again by what the judgment calls for
 		if owing {
 			e = e.followed()
@@ -1058,9 +1076,7 @@ func (s *Service) turnAgain(ctx context.Context, t Todo, e taskTurn, last proto.
 	if current, ok = s.todoNow(t.ID); !ok {
 		return
 	}
-	c := j.Check
-	c.run, c.reasonKey, c.unlinked = j.Run, j.ReasonKey, j.Unlinked
-	err := j.cause()
+	c, err := j.check(), j.cause()
 	if v := current.Supervision; v != nil && slices.ContainsFunc(v.Reviews, func(r TaskReview) bool { return r.At.After(j.At) }) {
 		// reviewed since: only the check goes back, the ledger is the supervisor's
 		if err == nil {
@@ -1859,8 +1875,7 @@ func (s *Service) followJudgment(ctx context.Context, t Todo, e taskTurn) (looke
 		return false // stopped for good while the nodes were asked: the next service goes on with it
 	}
 	if !overtaken {
-		check, judged := e.Judged.Check, e.Judged.cause()
-		check.run, check.reasonKey, check.unlinked, check.sentinelTurn = e.Judged.Run, e.Judged.ReasonKey, e.Judged.Unlinked, e.Judged.Sentinel
+		check, judged := e.Judged.check(), e.Judged.cause()
 		if !s.tellJudged(ctx, current, e.judgedWork(), check, judged) {
 			return false
 		}
@@ -1872,8 +1887,8 @@ func (s *Service) followJudgment(ctx context.Context, t Todo, e taskTurn) (looke
 func (s *Service) judgmentOvertaken(ctx context.Context, id string, e taskTurn) (t Todo, overtaken bool, err error) {
 	t, _ = s.todoNow(id)
 	now, _, read := s.turnLookup(ctx, id)
-	if !read {
-		return t, false, errors.New("the turn ledger cannot be read")
+	if !read || now.owed() && now.Judged.At.Equal(e.Judged.At) && !now.judgedWork().Equal(e.judgedWork()) {
+		return t, false, errors.New("the turn ledger cannot be read, or moved on (turnAgain)")
 	}
 	run := e.Judged.Run
 	if run != nil { // one saved before run tracking is still identified by its turn and work time

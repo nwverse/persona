@@ -151,22 +151,30 @@ func newVerdictTask(t *testing.T, verdict, kind string) *cutTask {
 func newCutTask(t *testing.T, verdict, kind, at string, ordinary bool) *cutTask {
 	t.Helper()
 	c := newVerdictTask(t, verdict, kind)
-	own, err := db.Open(t.Context(), c.url, db.ManagerSet)
+	c.endsAt(at, ordinary, func(s *assistant.Service) {
+		c.works(s)
+		c.finishes(s, "done", "All tests pass.")
+	})
+	return c
+}
+
+// endsAt runs a manager that sees what turn does, until it ends at at.
+func (c *cutTask) endsAt(at string, ordinary bool, turn func(s *assistant.Service)) {
+	c.t.Helper()
+	own, err := db.Open(c.t.Context(), c.url, db.ManagerSet)
 	if err != nil {
-		t.Fatal(err)
+		c.t.Fatal(err)
 	}
-	t.Cleanup(own.Close)
-	store := &cutStore{DB: own, at: at, kind: kind, ended: make(chan struct{})}
-	s, _ := restartOnHoldingHub(t, &holdingHub{rrHub: c.hub}, store)
+	c.t.Cleanup(own.Close)
+	store := &cutStore{DB: own, at: at, kind: c.kind, ended: make(chan struct{})}
+	s, _ := restartOnHoldingHub(c.t, &holdingHub{rrHub: c.hub}, store)
 	if ordinary {
 		store.stop = s.Close
 	}
-	c.works(s)
-	c.finishes(s, "done", "All tests pass.")
-	waitChan(t, "the manager to end "+at, 20*time.Second, store.ended)
+	turn(s)
+	waitChan(c.t, "the manager to end "+at, 20*time.Second, store.ended)
 	s.Close()
 	c.judged, c.sent = c.hub.judgeCalls.Load(), len(c.messages())
-	return c
 }
 
 func (c *cutTask) supervised(state, reviews string, at time.Time) {
@@ -431,23 +439,28 @@ func TestKeptVerdictOvertaken(t *testing.T) {
 	}
 }
 
-// refusingStore cannot save what refuse says it cannot: the turn ledger as text, or the task's new state.
+// refusingStore cannot save what refuse says it cannot: the turn ledger as text, or the task's new state; nor a message
+// of the kind unsent.
 type refusingStore struct {
 	*db.DB
 	refuse  func(ledger, state string) bool
+	unsent  string
 	refused atomic.Int32
 }
 
 func (r *refusingStore) CompareSettingRevision(ctx context.Context, key string, rev int64, v any) (int64, bool, error) {
-	if raw, _ := json.Marshal(v); key == "assistant.task_turns" && r.refuse(string(raw), "") {
+	if raw, _ := json.Marshal(v); key == "assistant.task_turns" && r.refuse != nil && r.refuse(string(raw), "") {
 		r.refused.Add(1)
 		return 0, false, errors.New("the ledger cannot be saved")
+	} else if key == "assistant.relay" && r.unsent != "" && strings.Contains(string(raw), `|`+r.unsent) {
+		r.refused.Add(1)
+		return 0, false, errors.New("the message cannot be saved")
 	}
 	return r.DB.CompareSettingRevision(ctx, key, rev, v)
 }
 
 func (r *refusingStore) PutTodoSupervision(ctx context.Context, row db.TodoSupervisionRow) error {
-	if r.refuse("", row.State) {
+	if r.refuse != nil && r.refuse("", row.State) {
 		r.refused.Add(1)
 		return errors.New("the task cannot be saved")
 	}
@@ -536,5 +549,105 @@ func TestVerdictFollowedAfterFailedWrites(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// staleStart: s hears late of a start whose turn is the one that was judged already, and no turn follows it.
+func (c *cutTask) staleStart(s *assistant.Service) {
+	c.works(s)
+	c.agent(s, proto.StatusIdle, time.Now().UTC().Add(time.Second), c.rest.Rev+1)
+}
+
+// TestVerdictPutBackIsOwedAgain: a stale start takes the wait for review off the task, and the verdict is put back. When
+// that cannot be saved it stays owed, for the work as it is since the start, and the next manager does it. The
+// supervisor, who was told before the start, is not told again.
+func TestVerdictPutBackIsOwedAgain(t *testing.T) {
+	fastSupervision(t)
+	c := newVerdictTask(t, "done", "review")
+	var down atomic.Bool
+	store := &refusingStore{DB: c.database, refuse: func(_, state string) bool { return down.Load() && state == "pending_review" }}
+	s, stop := c.next(store)
+	waits := func(s *assistant.Service) func() bool {
+		return func() bool { return !c.owed() && c.state(s) == "pending_review" }
+	}
+	c.works(s)
+	c.finishes(s, "done", "All tests pass.")
+	c.told()
+	if !pollUntil(5*time.Second, waits(s)) {
+		t.Fatal("the task does not wait for its review")
+	}
+	down.Store(true)
+	c.staleStart(s)
+	if !pollUntil(20*time.Second, func() bool { return store.refused.Load() > 0 }) {
+		t.Fatal("the verdict was not put back")
+	}
+	if !pollUntil(5*time.Second, c.owed) {
+		t.Fatal("what could not be saved is not owed")
+	}
+	stop()
+	s, _ = c.next(nil)
+	if !pollUntil(20*time.Second, waits(s)) {
+		t.Fatalf("the task is %q, still owed %v", c.state(s), c.owed())
+	}
+	c.told()
+	if judged := c.hub.judgeCalls.Load(); judged != 1 {
+		t.Fatalf("the judge was asked %d times", judged)
+	}
+}
+
+// TestStandInVerdictKeepsItsRecovery: a turn that ended with the runtime's stand-in for a reply has a recovery of its own.
+// It has it too when the manager ended right after the verdict: the next one begins it, and the supervisor is not told
+// that the agent stopped.
+func TestStandInVerdictKeepsItsRecovery(t *testing.T) {
+	fastSupervision(t)
+	c := newVerdictTask(t, "not_done", "idle")
+	c.endsAt(cutAtVerdict, false, func(s *assistant.Service) {
+		c.works(s)
+		// Its agent has said that it is blocked: else the stand-in is answered before it is judged.
+		if res := callAgentTool(t, s, "box", cutAgentID, "report_to_supervisor", json.RawMessage(`{"kind":"blocked","text":"Waits for a key."}`)); res.IsError {
+			t.Fatalf("report: %+v", res.Content)
+		}
+		c.finishes(s, "done", "No response requested.")
+	})
+	if !c.owed() {
+		t.Fatal("the verdict was kept without what it owes")
+	}
+	c.next(nil)
+	recovers := func() bool {
+		var doc map[string]json.RawMessage
+		_, err := c.database.Setting(t.Context(), "assistant.sentinel_recovery", &doc)
+		return err == nil && len(doc[cutTaskID]) > 0
+	}
+	if !pollUntil(20*time.Second, func() bool { return !c.owed() && recovers() }) {
+		t.Fatalf("its recovery did not begin; still owed %v", c.owed())
+	}
+	if c.toldMoreThan(0, time.Second) {
+		t.Fatalf("the supervisor was told %q", c.messages()[0])
+	}
+}
+
+// TestNewsForAnOpenQuestionStaysOwed: an agent ends a turn while the owner still decides. The supervisor's message about it
+// could not be saved, so a manager that starts later sends it.
+func TestNewsForAnOpenQuestionStaysOwed(t *testing.T) {
+	fastSupervision(t)
+	const news = "needs_user_external_info"
+	c := newVerdictTask(t, "not_done", news)
+	at := time.Now().UTC().Add(-time.Minute)
+	c.supervised("needs_user", fmt.Sprintf(`[{"at":%q,"verdict":"needs_user","round":1,"reason":"Which of the two?"}]`, at.Format(time.RFC3339Nano)), at)
+	store := &refusingStore{DB: c.database, unsent: news}
+	s, stop := c.next(store)
+	c.works(s)
+	c.finishes(s, "done", "The second one is gone.")
+	if !pollUntil(10*time.Second, func() bool { return store.refused.Load() > 0 }) {
+		t.Fatal("the message was not raised")
+	}
+	if pollUntil(time.Second, func() bool { return !c.owed() }) {
+		t.Fatal("the message is saved nowhere, and nothing is owed")
+	}
+	stop()
+	sent := len(c.messages())
+	c.next(nil)
+	if !c.toldMoreThan(sent, 10*time.Second) || !pollUntil(5*time.Second, func() bool { return !c.owed() }) {
+		t.Fatalf("not told; still owed %v", c.owed())
 	}
 }

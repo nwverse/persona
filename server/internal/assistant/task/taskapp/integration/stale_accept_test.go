@@ -216,9 +216,12 @@ func (h *staleAcceptHub) DeviceCall(ctx context.Context, p assistant.DeviceCall)
 }
 
 type staleTodoDetail struct {
-	ID          string     `json:"id"`
-	Title       string     `json:"title"`
-	DoneAt      *time.Time `json:"done_at"`
+	ID     string     `json:"id"`
+	Title  string     `json:"title"`
+	DoneAt *time.Time `json:"done_at"`
+	Check  *struct {
+		WorkSince time.Time `json:"work_since"`
+	} `json:"check"`
 	Supervision *struct {
 		Supervisor string     `json:"supervisor"`
 		State      string     `json:"state"`

@@ -253,8 +253,7 @@ func (s *Service) superviseJudged(ctx context.Context, t Todo, work time.Time, c
 	}
 	if st == reviewNeedsUser && c.Verdict != verdictNeedsUser {
 		clearSupervisionResumed(ctx, s, t.ID, work, c.run)
-		s.needsUserAgentTurn(ctx, t, c, err)
-		return
+		return s.needsUserAgentTurn(ctx, t, c, err)
 	}
 	if st == reviewNeedsUser || st == reviewParked {
 		clearSupervisionResumed(ctx, s, t.ID, work, c.run)
