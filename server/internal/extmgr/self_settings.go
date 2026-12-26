@@ -599,7 +599,7 @@ func (h *Manager) toolPersonaSettings(ctx context.Context, machineID, sessionID 
 	var a struct {
 		Key string `json:"key"`
 	}
-	if err == nil && json.Unmarshal(args, &a) == nil && a.Key == "extension."+iphoneExtensionID && !h.iphoneSomeAllowed() {
+	if err == nil && json.Unmarshal(args, &a) == nil && a.Key == "extension."+iphoneExtensionID && h.iphoneNeedsSetup() {
 		out += "\n" + iphoneSetupHint
 	}
 	return out, err
