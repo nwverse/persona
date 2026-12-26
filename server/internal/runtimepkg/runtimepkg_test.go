@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -399,16 +400,16 @@ func TestAntigravityBuildManifestSync(t *testing.T) {
 
 // A part that is damaged, cut short, too large or of another kind is an error, never a package with other files.
 func TestReadPartRefusesABadPart(t *testing.T) {
-	good, err := pack([]File{{Path: "pi/a.js", Data: bytes.Repeat([]byte("let a = 1\n"), 400)}, {Path: "pi/b.js", Data: []byte("let b = 2\n")}})
+	good, err := pack([]File{{Path: "pi/a.js", Data: bytes.Repeat([]byte("let a = 1\n"), 400)}, {Path: "pi/b.js", Data: []byte("let b = 2\n")}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	read := func(data []byte) ([]File, error) { return readPart(fstest.MapFS{"p": {Data: data}}, "p") }
+	read := func(data []byte) ([]File, error) { return readPart(fstest.MapFS{"p": {Data: data}}, "p", nil) }
 	if files, err := read(good); err != nil || len(files) != 2 || files[1].Path != "pi/b.js" {
 		t.Fatalf("a good part: %v, %d files", err, len(files))
 	}
 	pack := func(files ...File) []byte {
-		data, err := pack(files)
+		data, err := pack(files, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -438,23 +439,53 @@ func TestReadPartRefusesABadPart(t *testing.T) {
 	}
 }
 
+// A runtime's own part refers to the SDK's files. Read with others, or with none, it is an error, never other code.
+func TestPartNeedsTheSDKItWasPackedWith(t *testing.T) {
+	var sdk []File
+	for i := range 4 {
+		sdk = append(sdk, File{Path: fmt.Sprintf("runtime-sdk/lib/%d.js", i), Data: fmt.Appendf(nil, "export function shared%d(session, options) { return session.append(options.items ?? []) }\n", i)})
+	}
+	own := []File{{Path: "pi/a.js", Data: bytes.Join([][]byte{sdk[2].Data, sdk[1].Data, []byte("let own = 1\n")}, nil)}}
+	part, err := pack(own, dictionary(sdk))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alone, err := pack(own, nil)
+	if err != nil || len(part) >= len(alone) {
+		t.Fatalf("%d bytes with the SDK, %d without: %v", len(part), len(alone), err)
+	}
+	read := func(shared []byte) ([]File, error) { return readPart(fstest.MapFS{"p": {Data: part}}, "p", shared) }
+	slices.Reverse(sdk) // their order in the package does not matter
+	if got, err := read(dictionary(sdk)); err != nil || Hash(got) != Hash(own) {
+		t.Fatalf("with its SDK: %d files, %v", len(got), err)
+	}
+	other := slices.Clone(sdk)
+	other[0].Data = bytes.ReplaceAll(other[0].Data, []byte("session"), []byte("SESSION"))
+	for name, shared := range map[string][]byte{"none": nil, "another": dictionary(other), "a shorter one": dictionary(sdk[1:])} {
+		if got, err := read(shared); err == nil {
+			t.Errorf("%s: read %d files", name, len(got))
+		}
+	}
+}
+
 // Whatever a package's files are, unpacking a part gives them back, and the order they came in does not matter.
 func TestPackProperties(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
+		shared := rapid.SliceOfN(rapid.Byte(), 0, 300).Draw(t, "shared")
 		data := rapid.MapOfN(rapid.StringMatching(`[a-z]{1,8}(/[a-z]{1,8}){0,2}\.js`), rapid.SliceOfN(rapid.Byte(), 0, 5000), 1, 8).Draw(t, "files")
 		var files []File
 		for path, b := range data {
 			files = append(files, File{Path: path, Data: b})
 		}
-		part, err := pack(files)
+		part, err := pack(files, shared)
 		if err != nil {
 			t.Fatal(err)
 		}
 		slices.SortFunc(files, func(a, b File) int { return strings.Compare(b.Path, a.Path) })
-		if again, err := pack(files); err != nil || !bytes.Equal(part, again) {
+		if again, err := pack(files, shared); err != nil || !bytes.Equal(part, again) {
 			t.Fatalf("another order gives another part (%v)", err)
 		}
-		got, err := readPart(fstest.MapFS{"p": {Data: part}}, "p")
+		got, err := readPart(fstest.MapFS{"p": {Data: part}}, "p", shared)
 		if err != nil || len(got) != len(files) || Hash(got) != Hash(files) {
 			t.Fatalf("unpacked %d of %d files: %v", len(got), len(files), err)
 		}

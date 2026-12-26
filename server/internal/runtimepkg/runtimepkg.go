@@ -6,7 +6,8 @@
 //
 // The embedded copy is compressed (Generate): dist/index.json lists each package's parts, a part being a zstd tar
 // of the package's files under one directory of integrations/, so a directory several packages take (runtime-sdk) is
-// stored once. A package is unpacked the first time it is loaded and kept; the others stay compressed.
+// stored once. The other parts of a package that takes the SDK are compressed against it (sharedDir), as every runtime
+// has much in common with it. A package is unpacked the first time it is loaded and kept; the others stay compressed.
 package runtimepkg
 
 //go:generate go run ./gen
@@ -30,6 +31,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -51,6 +53,10 @@ const (
 	partSuffix = ".tar.gz"
 	// partWindow is how far back a part's compression can refer: a whole package. No part needs more to unpack.
 	partWindow = MaxSize
+	// sharedDir is the directory whose part is the zstd dictionary of the other parts of a package that takes it. Such a
+	// package cannot be loaded without it anyway, so nothing more has to be read.
+	sharedDir = "runtime-sdk"
+	sharedID  = 1 // the dictionary's id in those parts
 )
 
 // Packages are the packages and the files of integrations/ each is made of (path patterns, `*` only in the last
@@ -258,11 +264,18 @@ func (d *dist) readIndex() {
 // unpack joins a package's parts: the same files, sorted by path, and the same hash as read gives the tree they came from.
 func (d *dist) unpack(name string, parts []string) (*Package, error) {
 	p := &Package{Name: name}
+	var shared []byte
+	if i := slices.IndexFunc(parts, isShared); i >= 0 {
+		dp := d.part(parts[i], nil)
+		if dp.err != nil {
+			return nil, fmt.Errorf("package %s: %w", name, dp.err)
+		}
+		shared = dictionary(dp.files)
+	}
 	seen := map[string]bool{}
 	size := 0
 	for _, part := range parts {
-		dp := d.parts[part]
-		dp.once.Do(func() { dp.files, dp.err = readPart(d.fsys, path.Join(d.root, part)) })
+		dp := d.part(part, shared)
 		if dp.err != nil {
 			return nil, fmt.Errorf("package %s: %w", name, dp.err)
 		}
@@ -285,8 +298,35 @@ func (d *dist) unpack(name string, parts []string) (*Package, error) {
 	return p, nil
 }
 
-// readPart unpacks one part: a zstd tar of regular files at valid paths, at most MaxSize bytes in all.
-func readPart(fsys fs.FS, name string) ([]File, error) {
+// part is a part, unpacked once; shared is the dictionary of the package that asks for it (dictionary).
+func (d *dist) part(name string, shared []byte) *distPart {
+	if isShared(name) {
+		shared = nil
+	}
+	dp := d.parts[name]
+	dp.once.Do(func() { dp.files, dp.err = readPart(d.fsys, path.Join(d.root, name), shared) })
+	return dp
+}
+
+// isShared: part is sharedDir's.
+func isShared(part string) bool {
+	hash, ok := strings.CutPrefix(part, sharedDir+"-")
+	return ok && !strings.Contains(hash, "-")
+}
+
+// dictionary is what the other parts are compressed against: the contents of sharedDir's files, by path.
+func dictionary(files []File) []byte {
+	sorted := slices.SortedFunc(slices.Values(files), func(a, b File) int { return strings.Compare(a.Path, b.Path) })
+	var out []byte
+	for _, f := range sorted {
+		out = append(out, f.Data...)
+	}
+	return out
+}
+
+// readPart unpacks one part: a zstd tar of regular files at valid paths, at most MaxSize bytes in all. shared is the
+// dictionary it was packed with; nil: none.
+func readPart(fsys fs.FS, name string, shared []byte) ([]File, error) {
 	f, err := fsys.Open(name)
 	if err != nil {
 		return nil, err
@@ -297,7 +337,11 @@ func readPart(fsys fs.FS, name string) ([]File, error) {
 	if magic, _ := in.Peek(2); bytes.Equal(magic, []byte{0x1f, 0x8b}) { // the parts were gzip once, under the same names
 		return nil, fmt.Errorf("%s was packed by an older checkout: run go generate ./internal/runtimepkg", base)
 	}
-	zr, err := zstd.NewReader(in, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(partWindow))
+	opts := []zstd.DOption{zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(partWindow)}
+	if len(shared) > 0 {
+		opts = append(opts, zstd.WithDecoderDictRaw(sharedID, shared))
+	}
+	zr, err := zstd.NewReader(in, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", base, err)
 	}
@@ -373,7 +417,8 @@ func read(fsys fs.FS, name string) (*Package, error) {
 
 // Generate packs each package's files (Packages and Assets) from src (the integrations directory) into out, replacing what an
 // earlier run wrote there, and returns them in pattern order. A package's files under one directory of integrations/
-// make a part, a zstd tar written once however many packages take it; index.json names each package's parts. The
+// make a part, a zstd tar written once however many packages take it, packed with sharedDir's files as its dictionary
+// when the package takes those too; index.json names each package's parts. The
 // same files give the same bytes (no times, owners or names in the archives), so builds stay reproducible. A pattern
 // that matches no file fails: a renamed file must not leave a package short.
 func Generate(src, out string) (map[string][]File, error) {
@@ -426,10 +471,19 @@ func Generate(src, out string) (map[string][]File, error) {
 			}
 		}
 		res[name] = files
-		for _, group := range byDirectory(files) {
+		groups := byDirectory(files)
+		var shared []byte
+		if i := slices.IndexFunc(groups, func(g partFiles) bool { return g.dir == sharedDir }); i >= 0 {
+			shared = dictionary(groups[i].files)
+		}
+		for _, group := range groups {
+			with := shared
+			if group.dir == sharedDir {
+				with = nil
+			}
 			part := group.dir + "-" + Hash(group.files)[:16] + partSuffix
 			if !written[part] {
-				data, err := pack(group.files)
+				data, err := pack(group.files, with)
 				if err != nil {
 					return nil, err
 				}
@@ -566,8 +620,8 @@ func byDirectory(files []File) []partFiles {
 
 // pack is files as a zstd tar, sorted by path. Every header field that could vary between machines or runs is fixed: the
 // tar entries carry mode 0644, time 0 and no owner. One goroutine at one level gives the
-// same bytes on every run.
-func pack(files []File) ([]byte, error) {
+// same bytes on every run. shared, when given, is the dictionary (readPart needs the same one).
+func pack(files []File, shared []byte) ([]byte, error) {
 	sorted := append([]File(nil), files...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
 	var buf bytes.Buffer
@@ -584,7 +638,11 @@ func pack(files []File) ([]byte, error) {
 	if err := tw.Close(); err != nil {
 		return nil, err
 	}
-	zw, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(partWindow))
+	opts := []zstd.EOption{zstd.WithEncoderLevel(zstd.SpeedBestCompression), zstd.WithEncoderConcurrency(1), zstd.WithWindowSize(partWindow)}
+	if len(shared) > 0 {
+		opts = append(opts, zstd.WithEncoderDictRaw(sharedID, shared))
+	}
+	zw, err := zstd.NewWriter(nil, opts...)
 	if err != nil {
 		return nil, err
 	}

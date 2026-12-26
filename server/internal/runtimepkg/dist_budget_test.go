@@ -858,7 +858,9 @@ func TestDistBudget(t *testing.T) {
 	// borrowed-model switch/restore, dirty-state and BORROWED_MODEL_CONTEXT machinery. Main measures 520,805 B at
 	// 671c26f025b under zstd, and this change measures 515,847 B on Linux with Go 1.27.3, a net 4,958 B decrease,
 	// so the ceiling drops to the measured size.
-	const budget = 515_847
+	// Each runtime's own part is compressed against the SDK part it always comes with (#42188): 516,024 B on main at
+	// 389c298b2d become 502,477 B. The ceiling drops to that and the 426 B that #41407 needs.
+	const budget = 502_903
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
