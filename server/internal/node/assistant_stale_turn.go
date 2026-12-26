@@ -59,33 +59,30 @@ func (n *Node) reconcileStaleTurnWith(p *assistantProc, timing nodeassistant.Sta
 	_, recovering := n.recoveryReg().Get(p.id)
 	n.mu.Unlock()
 	if recovering {
+		nodeassistant.LogStaleRejection(p.id, nodeassistant.StaleRecovering, p.quiet(), n.logf)
 		return false
 	}
 	now := time.Now()
 	p.mu.Lock()
-	due := nodeassistant.StaleCheckDue(p.staleWorkingLocked(), p.quiet(), now, p.staleLooked, timing)
-	if due {
+	reason := nodeassistant.StaleProbeRejection(p.staleWorkingLocked(), len(p.tasks), p.quiet(), now, p.staleLooked, timing)
+	if reason == nodeassistant.StaleAllowed {
 		p.staleLooked = now
 	}
 	out := p.lastOut.Load()
 	p.mu.Unlock()
-	if !due {
+	if reason != nodeassistant.StaleAllowed {
+		nodeassistant.LogStaleRejection(p.id, reason, p.quiet(), n.logf)
 		return false
 	}
 	status, since, ok := claudeTurn(n, p)
-	if !nodeassistant.ClaudeRuntimeRecordIdle(status, since, now, ok, timing) {
-		return false
-	}
-	path := n.transcriptPath(p.id)
-	if path == "" {
-		return false
-	}
-	if over, known := nodeassistant.TranscriptTurnOver(path); !known || !over {
+	if reason := nodeassistant.ClaudeEvidenceRejection(status, since, now, ok, timing, p.id, n.transcriptPath); reason != nodeassistant.StaleAllowed {
+		nodeassistant.LogStaleRejection(p.id, reason, p.quiet(), n.logf)
 		return false
 	}
 	p.mu.Lock()
 	if !p.alive() || p.lastOut.Load() != out || p.reading.Load() > 0 || !p.staleWorkingLocked() {
 		p.mu.Unlock() // it printed meanwhile, or something of its own began
+		nodeassistant.LogStaleRejection(p.id, nodeassistant.StaleStateChanged, p.quiet(), n.logf)
 		return false
 	}
 	busy, held := p.busy, len(p.written)
