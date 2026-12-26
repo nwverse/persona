@@ -142,9 +142,10 @@ type memoryRetainSourceRef = ext.MemoryRetainSourceRef
 type memoryRetainScope = ext.MemoryRetainScope
 type memoryRetainParams = ext.MemoryRetainParams
 
-// Mirror the canonical project for v2 readers that still inspect scope.
-func legacyRetainScope(project string) memoryRetainScope {
-	if project != "" {
+// Old private project summaries used global/main. Keep that scope so a
+// retry can match the original operation fingerprint.
+func legacyRetainScope(project string, shared bool) memoryRetainScope {
+	if shared && project != "" {
 		return memoryRetainScope{Kind: "project", ID: project}
 	}
 	return memoryRetainScope{Kind: "global", ID: "main"}
@@ -169,11 +170,17 @@ func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material k
 	if slug, ok := strings.CutPrefix(source, "entity:topics:"); ok {
 		topic = slug
 	}
+	coordinate := retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position)
+	// Providers bind a document's visibility to (source ID, segment). A new
+	// shared revision must not overwrite or relabel an older private summary.
+	if material.SharedWithWorkers && ref.Kind == kbwire.SourceSummary {
+		coordinate.Segment = retainIdentity(coordinate.Segment, project, visibility)
+	}
 	return memoryRetainParams{
 		Space: "main", Project: project, Topic: topic, Async: true, Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset,
 		OperationID: "retain-" + retainIdentity(string(grant.consumer), string(event.StreamID), string(event.EventID), ref.Day),
-		SourceRef:   retainSourceCoordinate(event.StreamID, ref.SourceID, ref.SourceEpoch, ref.Day, event.Position),
-		Scope:       legacyRetainScope(project), Visibility: visibility,
+		SourceRef:   coordinate,
+		Scope:       legacyRetainScope(project, material.SharedWithWorkers), Visibility: visibility,
 		Categories: material.Categories, Context: material.Context, Content: material.Content, Timestamp: ref.ObservedAt.UTC().Format(time.RFC3339Nano),
 	}
 }
@@ -341,7 +348,7 @@ func (h *Manager) PollMemoryRetain(ctx context.Context, consumer kbwire.EventCon
 	if r.Shared {
 		visibility = kbwire.RetainWorkerVisibility
 	}
-	params := ext.MemoryReceiptParams{Space: "main", Project: r.Project, Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset, OperationID: r.Operation, Scopes: []memoryRetainScope{legacyRetainScope(r.Project)}, Visibility: []string{visibility}}
+	params := ext.MemoryReceiptParams{Space: "main", Project: r.Project, Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset, OperationID: r.Operation, Scopes: []memoryRetainScope{legacyRetainScope(r.Project, r.Shared)}, Visibility: []string{visibility}}
 	var raw json.RawMessage
 	if err := (fencedMemoryCaller{caller, current}).Call(ctx, ext.MemoryReceiptMethod, params, &raw); err != nil {
 		return "", err

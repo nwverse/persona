@@ -111,6 +111,14 @@ func (c *Component) retrySubmission(ctx context.Context, e *kb.Engine, consumer 
 	if err != nil || material == nil {
 		return err
 	}
+	// Before project labels, summaries had only a source ID and were private.
+	// Replay the original visibility even if a shared grant was added later.
+	if kind, slug, ok := kb.SummarySourceEntity(string(material.Ref.SourceID)); ok && kind == kb.KindProject && !s.Shared {
+		if s.Project == "" {
+			s.Project = slug
+		}
+		material.SharedWithWorkers = false
+	}
 	if material.Project != s.Project || material.SharedWithWorkers != s.Shared {
 		return nil
 	}

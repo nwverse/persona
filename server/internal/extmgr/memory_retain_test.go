@@ -390,3 +390,26 @@ func TestMemoryLabelRetainAndAliases(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectSummaryUpgradeUsesSeparateSharedSegment(t *testing.T) {
+	grant := memoryRetainGrant{consumer: "writer", binding: &memoryEngineBinding{Contribution: "memory", OwnerID: "test-owner", Dataset: "default"}}
+	event, m := retainEvent(1, "first", "Initial private summary")
+	m.Ref.Kind, m.Ref.SourceID, m.Ref.Day = kbwire.SourceSummary, "project:atlas", ""
+	m.Project = "atlas"
+	private := retainParams(grant, event, m)
+	old := retainSourceCoordinate(event.StreamID, m.Ref.SourceID, m.Ref.SourceEpoch, "", 1)
+	if private.SourceRef != old || private.Scope.Kind != "global" || private.Visibility != "private" {
+		t.Fatal(private)
+	}
+	event.Position, event.EventID = 2, "second"
+	m.SharedWithWorkers, m.Content = true, "Shared decision"
+	shared := retainParams(grant, event, m)
+	if shared.SourceRef.ID != old.ID || shared.SourceRef.Segment == old.Segment || shared.Project != "atlas" || shared.Visibility != "shared" || shared.Scope.Kind != "project" {
+		t.Fatal(shared)
+	}
+	event.Position, event.EventID = 3, "third"
+	next := retainParams(grant, event, m)
+	if next.SourceRef.Segment != shared.SourceRef.Segment || next.SourceRef.Revision != 3 || next.OperationID == shared.OperationID {
+		t.Fatal(next)
+	}
+}
