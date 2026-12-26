@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "gitlab",
   "name": "GitLab 评审",
-  "version": "0.1.8",
+  "version": "0.2.0",
   "icon": "assets/icon.png",
   "description": "在 Persona 里处理 GitLab 和自建 GitLab 的合并请求：查看分配、待评审的 MR、描述和讨论；批准、取消批准或发表评论前在手机上确认。个人访问令牌加密存在 hub，不合并 MR，不改项目设置。",
   "publisher": "nwverse",
@@ -23,7 +23,11 @@
       "hosts": [], "agent_tools": ["gitlab_*"],
       "confirm_always": ["gitlab_approve", "gitlab_unapprove", "gitlab_comment"]
     }],
-    "ui": [{"id": "gitlab", "title": "合并请求", "placement": "nav_page", "icon": "pull_request"}]
+    "ui": [{"id": "gitlab", "title": "合并请求", "placement": "nav_page", "icon": "pull_request"}],
+    "repository_providers": [{
+      "id": "gitlab", "name": "GitLab", "hosts": ["gitlab.com", "altssh.gitlab.com"],
+      "link_kinds": [{"kind": "pull_request", "label": "MR"}], "capabilities": ["pr_status"]
+    }]
   },
   "configuration": {
     "type": "object",

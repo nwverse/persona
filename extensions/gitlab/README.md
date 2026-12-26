@@ -19,6 +19,19 @@ The token arrives through the encrypted extension-secret flow and is sent only i
 - Approve, unapprove or comment only after an explicit confirmation showing the target. These operations do not merge, close, delete, change branches or manage project settings.
 - The UI uses the returned numeric project ID to avoid namespace ambiguity. Tools may use either a numeric project ID or full namespace path, encoded as one URL path segment. The IID is project-local, not the global MR ID.
 
+## Repositories
+
+The extension is also a [repository source](../../docs/extensions/repository-providers.md) for `gitlab.com`. It reads project, clone and ssh addresses in any subgroup, checks that your account can see a project (private ones included), and reads the titles of issues and merge requests. For a merge request it also reads the state, whether it is a draft, and when it was merged.
+
+- Reading an address or a link asks GitLab nothing. Checks, titles and states use your token, with `GET` only and only on the instance the token is for.
+- Persona still reads `gitlab.com` addresses with its built-in rules. A token saved for the built-in GitLab connection is not copied: enter one in this extension's settings.
+
+## Server version
+
+This version needs the first published Persona server build that accepts its repository hosts, named by `engines.persona` in the manifest. An older server cannot read this version. It is offered the previous release (0.1.8 or its latest patch) instead, and an extension already installed there keeps working.
+
+## Writes
+
 Before a write, the extension stores its normalized operation and request ID in `write-receipts.json` in its own data directory (`0600`, without the token). A replay after restart returns the original result; different arguments with the same request ID are refused. Up to 256 receipts are retained; new writes stop when full instead of losing that protection.
 
 A timeout or lost response leaves the outcome **unknown**. Inspect GitLab before retrying; a failed response is not proof that an approval or comment did or did not happen.
@@ -30,8 +43,8 @@ go -C extensions/gitlab test -race ./...
 scripts/package.sh gitlab
 ```
 
-Synthetic fixtures cover scopes, project paths, pagination, discussion, approval and comment replay, localized views and unknown outcomes. No real account is used.
+Synthetic fixtures cover scopes, project paths, pagination, discussion, approval and comment replay, localized views and unknown outcomes, and for repositories private projects, subgroups, links, drafts and merge times. No real account is used.
 
 ## Public API
 
-[Merge requests](https://docs.gitlab.com/api/merge_requests/), [merge request approvals](https://docs.gitlab.com/api/merge_request_approvals/), [notes](https://docs.gitlab.com/api/notes/) and [REST pagination](https://docs.gitlab.com/api/rest/#pagination): `GET /api/v4/merge_requests`, `GET /api/v4/projects/:id/merge_requests/:merge_request_iid`, `GET/POST …/notes`, `POST …/approve` and `POST …/unapprove`.
+[Merge requests](https://docs.gitlab.com/api/merge_requests/), [merge request approvals](https://docs.gitlab.com/api/merge_request_approvals/), [notes](https://docs.gitlab.com/api/notes/) and [REST pagination](https://docs.gitlab.com/api/rest/#pagination): `GET /api/v4/projects/:id`, `GET /api/v4/projects/:id/issues/:issue_iid`, `GET /api/v4/merge_requests`, `GET /api/v4/projects/:id/merge_requests/:merge_request_iid`, `GET/POST …/notes`, `POST …/approve` and `POST …/unapprove`.
