@@ -60,6 +60,7 @@ export interface EarlierStretchesProps extends StretchesHost {
   scroller?: HTMLElement | null;
   widthBucket?: number;
   onRowSizeChange?: (change: VirtualRowSizeChange) => void;
+  holdRows?: () => boolean;
   /** Loads an earlier session page without calling the default hub API client. */
   loadPage?: (request: EarlierPageRequest) => Promise<ItemsPage>;
   /** Loads one fold-expansion page without calling the default hub API client. */
@@ -98,6 +99,7 @@ export default memo(function EarlierStretches({
   scroller,
   widthBucket = 16,
   onRowSizeChange,
+  holdRows,
   loadPage,
   loadFoldPage,
   isHistoryNotFound,
@@ -326,12 +328,12 @@ export default memo(function EarlierStretches({
           <Button onClick={retry} icon="retry">{t("chat-chatview.retry")}</Button>
         </div>
       )}
-      {stretches.map((s, i) => <StretchLines key={s.key} mid={mid} stretch={s} lines={stretchRows[i].lines} skipDays={skipByStretch[i]} renderLine={renderLine} scroller={scroller} widthBucket={widthBucket} onRowSizeChange={onRowSizeChange} />)}
+      {stretches.map((s, i) => <StretchLines key={s.key} mid={mid} stretch={s} lines={stretchRows[i].lines} skipDays={skipByStretch[i]} renderLine={renderLine} scroller={scroller} widthBucket={widthBucket} onRowSizeChange={onRowSizeChange} holdRows={holdRows} />)}
     </>
   );
 });
 
-const StretchLines = memo(function StretchLines({ mid, stretch, lines, skipDays, renderLine, scroller, widthBucket, onRowSizeChange }: { mid: string; stretch: EarlierStretch; lines: ChatLine[]; skipDays?: ReadonlySet<string>; renderLine?: (props: EarlierStretchLineProps) => ReactNode; scroller?: HTMLElement | null; widthBucket: number; onRowSizeChange?: (change: VirtualRowSizeChange) => void }) {
+const StretchLines = memo(function StretchLines({ mid, stretch, lines, skipDays, renderLine, scroller, widthBucket, onRowSizeChange, holdRows }: { mid: string; stretch: EarlierStretch; lines: ChatLine[]; skipDays?: ReadonlySet<string>; renderLine?: (props: EarlierStretchLineProps) => ReactNode; scroller?: HTMLElement | null; widthBucket: number; onRowSizeChange?: (change: VirtualRowSizeChange) => void; holdRows?: () => boolean }) {
   const base = useChatContext();
   const actions = useChatActions();
   const { items, key, sid } = stretch;
@@ -385,7 +387,7 @@ const StretchLines = memo(function StretchLines({ mid, stretch, lines, skipDays,
       <ChatActionsContext.Provider value={readOnly}>
         <div className="contents" data-engine-stretch={sid} data-stretch-index={stretch.index} data-stretch-first={items[0]?.seq}>
           {scroller ? (
-            <VirtualTranscriptRows rows={rows} scroller={scroller} onRowSizeChange={onRowSizeChange} measurements={{ sessionKey: `${mid}/${sid}`, scope: ctx.scope, widthBucket }} />
+            <VirtualTranscriptRows rows={rows} scroller={scroller} onRowSizeChange={onRowSizeChange} holdRows={holdRows} measurements={{ sessionKey: `${mid}/${sid}`, scope: ctx.scope, widthBucket }} />
           ) : (
             rows.map((row) => row.lineId
               ? <div key={row.key} className="contents" data-line={row.lineId}>{row.node}</div>

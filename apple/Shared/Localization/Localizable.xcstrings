@@ -95694,6 +95694,28 @@
         }
       }
     },
+    "Every meeting starts with Persona in it, answering out loud. Turn this off and on again to switch to answering on screen only, or remove it from a meeting on the Meetings page.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every meeting starts with Persona in it, answering out loud. Turn this off and on again to switch to answering on screen only, or remove it from a meeting on the Meetings page."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "どの会議も Persona が参加した状態で始まり、声で回答します。画面での回答のみに切り替えるには一度オフにして再度オンにします。会議から外すには会議ページで操作します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每场会议开始时 Persona 都在会里，会出声回答。关闭后再打开可改为仅在屏幕上回答；要在某场会里移出它，去会议页。"
+          }
+        }
+      }
+    },
     "Every message in this conversation was hidden by the privacy filter (such as forwarded content, relayed turns, or tool output). No empty link can be created. [Agent Sharing]": {
       "extractionState": "manual",
       "localizations": {
@@ -288448,6 +288470,28 @@
           "stringUnit": {
             "state": "translated",
             "value": "将添加 %1$@"
+          }
+        }
+      }
+    },
+    "Will be handed to %@ automatically · not marked done": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Will be handed to %1$@ automatically · not marked done"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あとで自動的に%1$@に任せます · 完了にはしていません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稍后自动交给%1$@ · 还没标完成"
           }
         }
       }

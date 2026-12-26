@@ -7,8 +7,8 @@ import (
 )
 
 // Through the node's session.start RPC, an explicit title reaches a connected runtime in params["title"], while
-// placeholder titles (marked title_placeholder or legacy default tab names like "persona") are stripped before the
-// runtime receives session.start.
+// placeholder titles (marked title_placeholder=true, or legacy N-1 default/ASCII-slug tab names sent without
+// title_placeholder when title == tab_name) are stripped before the runtime receives session.start.
 func TestRuntimeSessionStartForwardsExplicitTitleAndDropsPlaceholders(t *testing.T) {
 	h := newVisitorNodeHarness(t, "", nil)
 	rt := connectRORuntime(t, h, "t3ext", "claude", "t3-claude", roCaps(true, true, true, false, true))
@@ -22,20 +22,20 @@ func TestRuntimeSessionStartForwardsExplicitTitleAndDropsPlaceholders(t *testing
 			name: "explicit CJK title with persona tab",
 			params: map[string]any{
 				"cwd": h.cwd, "launcher": "t3-claude", "prompt": "Fix the bug",
-				"tab_name": "persona", "title": "修复标题不同步",
+				"tab_name": "persona", "title": "修复标题不同步", "title_placeholder": false,
 			},
 			wantTitle: "修复标题不同步",
 		},
 		{
-			name: "explicit short ASCII title matching tab",
+			name: "new manager explicit short ASCII slug matching tab preserved via title_placeholder=false",
 			params: map[string]any{
 				"cwd": h.cwd, "launcher": "t3-claude", "prompt": "Investigate login",
-				"tab_name": "fix-login", "title": "fix-login",
+				"tab_name": "fix-login", "title": "fix-login", "title_placeholder": false,
 			},
 			wantTitle: "fix-login",
 		},
 		{
-			name: "title_placeholder strips placeholder title",
+			name: "new manager title_placeholder=true strips placeholder title",
 			params: map[string]any{
 				"cwd": h.cwd, "launcher": "t3-claude", "prompt": "Run the tests",
 				"tab_name": "run-the-tests", "title": "run-the-tests", "title_placeholder": true,
@@ -43,12 +43,36 @@ func TestRuntimeSessionStartForwardsExplicitTitleAndDropsPlaceholders(t *testing
 			wantTitle: "",
 		},
 		{
-			name: "legacy default persona placeholder stripped",
+			name: "old manager legacy default persona placeholder stripped",
 			params: map[string]any{
 				"cwd": h.cwd, "launcher": "t3-claude", "prompt": "Check release notes",
 				"tab_name": "persona", "title": "persona",
 			},
 			wantTitle: "",
+		},
+		{
+			name: "old manager legacy ASCII localTabName slug stripped when title_placeholder omitted",
+			params: map[string]any{
+				"cwd": h.cwd, "launcher": "t3-claude", "prompt": "Fix login",
+				"tab_name": "fix-login", "title": "fix-login",
+			},
+			wantTitle: "",
+		},
+		{
+			name: "old manager explicit human title preserved when title_placeholder omitted",
+			params: map[string]any{
+				"cwd": h.cwd, "launcher": "t3-claude", "prompt": "Investigate login",
+				"tab_name": "Fix login timeout", "title": "Fix login timeout",
+			},
+			wantTitle: "Fix login timeout",
+		},
+		{
+			name: "old manager explicit ASCII slug preserved when tab_name differs",
+			params: map[string]any{
+				"cwd": h.cwd, "launcher": "t3-claude", "prompt": "Investigate login",
+				"tab_name": "persona", "title": "fix-login",
+			},
+			wantTitle: "fix-login",
 		},
 	}
 

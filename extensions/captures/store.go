@@ -38,9 +38,14 @@ type RecordStore interface {
 	// Pending returns new captures with fewer than maxSortAttempts attempts, oldest first.
 	Pending(ctx context.Context, scope Scope, limit int) ([]Capture, error)
 	// SaveClassification records a successful result only while the row is new or sorted. changed=false means the
-	// row's owner-visible state moved on and the result must not overwrite it.
-	SaveClassification(ctx context.Context, scope Scope, id CaptureID, result Classification, at time.Time) (changed bool, err error)
+	// row's owner-visible state moved on and the result must not overwrite it. With notify, a row leaving new also
+	// gets a Notice in the same commit.
+	SaveClassification(ctx context.Context, scope Scope, id CaptureID, result Classification, notify bool, at time.Time) (changed bool, err error)
 	// FailClassification records one failed attempt. The store marks a row failed at maxSortAttempts and otherwise
 	// leaves it new so a later worker can retry.
 	FailClassification(ctx context.Context, scope Scope, id CaptureID, at time.Time) error
+	// PendingNotices returns the captures whose Notice is still to be sent, oldest first.
+	PendingNotices(ctx context.Context, scope Scope, limit int) ([]Capture, error)
+	// SettleNotice clears a Notice that was accepted. One that was not is counted, and cleared at maxNoticeAttempts.
+	SettleNotice(ctx context.Context, scope Scope, id CaptureID, accepted bool) error
 }

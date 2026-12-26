@@ -617,7 +617,7 @@ type Node struct {
 	// activeAsks value for standalone and test Nodes.
 	activeAsksShared *hooks.ActiveAsks
 	outsideListed    map[string]bool // sessions last listed by claudeSessions (guarded by mu; claudebg.go)
-	outsideListGen   atomic.Uint64   // bumped when outside approval state changes so pollAgents drops stale snapshots
+	outsideListGen   atomic.Uint64   // bumped when outside approval state or the hosts change so a list built before is dropped
 
 	// dialogWait: first messages waiting for the dialog that kept them out to be answered (firstprompt.go).
 	dialogWait sync.WaitGroup
@@ -1511,7 +1511,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		Async            bool                          `json:"async"`
 		DeferMCP         bool                          `json:"defer_mcp"` // a supervised agy start links its role before MCP and the first prompt
 		Title            *string                       `json:"title"`
-		TitlePlaceholder bool                          `json:"title_placeholder"` // true when Title is only a local tab placeholder, not an explicit title
+		TitlePlaceholder *bool                         `json:"title_placeholder"` // true: local tab placeholder; false: explicit title; nil: legacy peer
 		PermissionMode   string                        `json:"permission_mode"`
 		EnforceReadonly  bool                          `json:"enforce_readonly"` // hub-resolved readonly capability, independent of the legacy permission mode (Y1)
 		PlanThen         string                        `json:"plan_then"`        // session.start in plan mode: the mode after its plan (planthen.go)
@@ -2061,7 +2061,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
-		return n.side(ctx, p.SessionID, p.Text, p.Lang, opts.ClientMsgID)
+		return n.side(ctx, p.SessionID, p.Text, p.Lang, opts.ClientMsgID, p.Images)
 	}
 	// A session of a runtime (runtimes.go): the runtime answers every call about it, also for an older session it no
 	// longer lists; one whose runtime is away is refused, never resumed in a terminal as a Claude session. An
@@ -4468,14 +4468,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if n.assistantPrepared == nil {
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
-		var guidedReference string
-		if a.Space == nil {
-			guidedReference = a.SupervisionReference
-		}
+		guidedReference, supervisionReference := nodekit.GuidedReferenceFor(a.Space != nil, a.PromptProfile, a.SupervisionReference)
 		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
-			guidedReference: guidedReference,
-			settingsSkill:   a.SettingsV2 == nil || *a.SettingsV2,
-			trackKind:       trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
+			guidedReference: guidedReference, supervisionReference: supervisionReference,
+			settingsSkill: a.SettingsV2 == nil || *a.SettingsV2,
+			trackKind:     trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown, mcpMounts: a.MCPMounts,
 			direct: a.Space == nil && a.PromptProfile == nodekit.PromptProfileDirect}
 		n.mu.Unlock()
 		var need []string
@@ -4540,7 +4537,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		if err := nodekit.WriteSupervisionReference(dir, a.PromptProfile, a.SupervisionReference, nodeassistant.WriteIfChanged); err != nil {
-			if guidedReference == "" {
+			if a.PromptProfile == nodekit.PromptProfileDirect {
 				return nil, err
 			}
 			n.logf("assistant: guided supervision reference unavailable, keeping inline instructions: %v", err)

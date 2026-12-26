@@ -451,6 +451,14 @@ describe("a hub without the route", () => {
     await saveStartPage("kb");
     expect(startPage()).toBe("inbox");
   });
+
+  it("maps legacy saved 'health' start page to standalone p:health/home and waits for extension places", async () => {
+    const { startRoute, startPageGone } = await import("./start-page");
+    expect(startRoute("health")).toEqual({ name: "extension", extension: "health", ui: "home" });
+    expect(startPageGone("health", false, { extensions: false, board: true, starred: true })).toBeUndefined();
+    expect(startPageGone("health", false, { extensions: true, board: true, starred: true })).toBe(true);
+    expect(startPageGone("health", true, { extensions: true, board: true, starred: true })).toBe(false);
+  });
 });
 
 describe("Overview's cards (#9745)", () => {

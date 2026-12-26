@@ -5,7 +5,7 @@ import { setPairedToken, setToken } from "./api";
 import { readAssistantSnapshot, writeAssistantSnapshot } from "./assistant-snapshot";
 import { conversationGroups, groupPreview } from "./conversation-groups";
 import { captureGroupWrite } from "./conversation-groups-scope";
-import { moveToGroup, renameGroup, saveGroups, ungroup } from "./conversation-groups-save";
+import { moveChatFromMenu, moveToGroup, renameGroup, resolveMenuGroupAction, saveGroups, ungroup } from "./conversation-groups-save";
 import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "./manager-choice";
 import { OP_HEADER } from "./ops";
 import { getState, patchAssistant, refreshAssistant, reset, upsertSession } from "./store";
@@ -296,5 +296,47 @@ describe("atomic conversation group writes", () => {
     expect(header(1, OP_HEADER)).toBeTruthy();
     expect(header(1, OP_HEADER)).not.toBe(action.opId);
     expect(body(1)).toEqual({ expected_conversation_groups: [b], conversation_groups: [a, b] });
+  });
+
+  it("rebinds a racing menu move to the latest settings_revision within the same scope while refusing deleted chats, missing groups, or stale scopes", async () => {
+    remote = { ...remote, settings_revision: "rev-1", conversation_pins_orthogonal: true, leaders: ["c1"] };
+    await refreshAssistant();
+    fetcher.mockClear();
+    const initialProfile = getState().assistant!;
+    const initialAction = capture()!;
+    const read = () => ({
+      profile: initialProfile,
+      groups: conversationGroups(initialProfile),
+      chats: initialProfile.conversations,
+    });
+
+    // Advance settings_revision in store ahead of React's committed snapshot.
+    patchAssistant({ settings_revision: "rev-2" });
+    fetcher.mockImplementationOnce(async () => {
+      remote = { ...remote, settings_revision: "rev-3", conversations: [chat("c1", ["b"])] };
+      return ack();
+    });
+    const confirmed = await moveChatFromMenu(initialAction, initialProfile.conversations[0], "b", read);
+    expect(confirmed?.conversations[0].tags).toEqual(["b"]);
+    expect(writes()).toHaveLength(1);
+    expect(body(0)).toEqual({ group: "b", expected_conversation_groups: [a, b] });
+
+    // Target group removed in live profile -> refused without dispatching a write.
+    const action2 = capture()!;
+    const p2 = getState().assistant!;
+    patchAssistant({ settings_revision: "rev-4", conversation_groups: [a] });
+    expect(resolveMenuGroupAction(action2, p2.conversations[0], () => ({ profile: p2, groups: [a, b], chats: p2.conversations }), "b")).toEqual({ hold: "changed" });
+
+    // Target chat deleted in live profile -> refused without dispatching a write.
+    patchAssistant({ settings_revision: "rev-5", conversation_groups: [a, b] });
+    const action3 = capture()!;
+    const p3 = getState().assistant!;
+    upsertSession({ ...p3.conversations[0], deleted: true });
+    expect(resolveMenuGroupAction(action3, p3.conversations[0], () => ({ profile: p3, groups: [a, b], chats: p3.conversations }), "b")).toEqual({ hold: "changed" });
+
+    // Scope retired by same-token re-pair -> refused.
+    setPairedToken(action3.scope.token);
+    expect(resolveMenuGroupAction(action3, p3.conversations[0], () => ({ profile: p3, groups: [a, b], chats: p3.conversations }), "b")).toEqual({ hold: "changed" });
+    expect(writes()).toHaveLength(1);
   });
 });

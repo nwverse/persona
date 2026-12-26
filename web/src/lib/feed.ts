@@ -820,6 +820,50 @@ export function itemPlan(item: FeedItem): TaskPlan | undefined {
   return p && p.id === item.ref && p.conversation === item.conversation && Array.isArray(p.tasks) ? p : undefined;
 }
 
+// The to-dos each set of plans lists, by conversation. The chat asks for every task item at every render, streaming
+// included; the store replaces its plans whenever one of them changes.
+const plannedTodos = new WeakMap<Readonly<Record<string, TaskPlan>>, Map<string, Set<string>>>();
+
+/** Whether a plan of the conversation lists the to-do of `task` item `it`: the plan's own item draws its card. */
+export function plannedTaskItem(it: FeedItem, plans: Readonly<Record<string, TaskPlan>>): boolean {
+  let planned = plannedTodos.get(plans);
+  if (!planned) {
+    planned = new Map();
+    for (const plan of Object.values(plans)) {
+      const todos = planned.get(plan.conversation) ?? new Set<string>();
+      for (const task of plan.tasks) if (task.todo_id) todos.add(task.todo_id);
+      planned.set(plan.conversation, todos);
+    }
+    plannedTodos.set(plans, planned);
+  }
+  return Boolean(it.ref && planned.get(it.conversation)?.has(it.ref));
+}
+
+/** Whether a Persona chat draws anything for this item (views/assistant/Tasks.tsx FeedLineView, `simplified`). One that
+ *  is known to draw nothing has no place in the chat from the start: its row would hold one until it is measured. An item
+ *  of a kind not known here has one. */
+export function feedItemDrawn(it: FeedItem, plans: Readonly<Record<string, TaskPlan>> = {}, later: Readonly<Record<string, boolean>> = {}): boolean {
+  switch (it.kind) {
+    case "receipt":
+    case "review":
+    case "report":
+      return false;
+    case "plan":
+      return Boolean((it.ref ? plans[it.ref] : undefined) ?? itemPlan(it));
+    case "task":
+      return it.body?.reason === "handover" || Boolean(it.ref) && !plannedTaskItem(it, plans);
+    case "message":
+      return Boolean(it.ref) && !later[it.id] && Boolean(cardSent(it) || cardFiled(it));
+    case "notice":
+      return feedNotice(it) !== undefined;
+    case "view":
+    case "inbox_suggestion":
+      return Boolean(it.ref);
+    default:
+      return true;
+  }
+}
+
 export function receiveFeedItems(items: FeedItem[]) {
   received(items);
 }

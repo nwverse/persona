@@ -241,3 +241,20 @@ func TestShellStampAtDetectsEditsSettlingAndFingerprints(t *testing.T) {
 		t.Fatal("recent startup file edit must report settled=false")
 	}
 }
+
+// A probe that fails still hands its callers the partial value it got with the error (a caller reads the shell
+// environment from it), and the failure is not cached: the next caller takes the probe again.
+func TestProfileProbeCacheReturnsThePartialValueWithItsError(t *testing.T) {
+	cache := NewProfileProbeCacheWithClock(time.Now)
+	runs := 0
+	take := func(context.Context) (any, bool, error) {
+		runs++
+		return "partial shell", true, errors.New("launcher did not answer")
+	}
+	for i := range 2 {
+		val, err := cache.Get(context.Background(), "/home/u", "work", nil, "s1", true, take)
+		if err == nil || val != "partial shell" || runs != i+1 {
+			t.Fatalf("get %d = (%v, %v) after %d runs, want the partial value with its error, taken again", i, val, err, runs)
+		}
+	}
+}
