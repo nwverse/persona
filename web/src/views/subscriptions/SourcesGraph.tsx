@@ -438,7 +438,7 @@ function Details({ graph, source, assistant, across, onOpen, onAsk, onClose }: {
         {t("subscriptions.graph_open")}
       </Button>
       {ask && (
-        /* Sends the setup request to the selected assistant's main chat. */
+        /* Sends the setup request to the main chat of the assistant that owns this page. */
         <Button tone="accent" onClick={() => onAsk(ask)} className={cx("whitespace-nowrap", !across && "min-h-11 w-full sm:w-auto sm:flex-1")}>
           {assistant ? t("subscriptions.graph_ask", { name: assistant }) : t("subscriptions.graph_ask_assistant")}
         </Button>
