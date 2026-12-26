@@ -220,7 +220,7 @@ func isPreservedStartRefusal(err error) bool {
 	switch rpcCode(err) {
 	case proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout,
 		proto.CodeAgyStartTimeout, proto.CodeAgyIncompatible, proto.CodeAgyMCPUnavailable,
-		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive:
+		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive, proto.CodeAgentStartStalled:
 		return true
 	default:
 		return false

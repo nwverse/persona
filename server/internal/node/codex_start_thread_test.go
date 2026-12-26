@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -1082,6 +1083,57 @@ func TestCodexPreparedBackendLaunchFailureRecoveryAndFailClosed(t *testing.T) {
 		}
 	})
 
+	t.Run("a refused first message says why, and only a session that was put away may be started again", func(t *testing.T) {
+		for _, stays := range []bool{false, true} {
+			codexstart.SetFirstSendWaitForTest(t, time.Second)
+			n, f, rf, req, root := setup(t, "ws_cx_refused_"+map[bool]string{false: "gone", true: "stays"}[stays])
+			refuseFirstMessages(t, n, rf, root, remoteRaw, remoteOther)
+			f.reply("workspace.create", map[string]any{
+				"workspace": map[string]any{"workspace_id": "w-ref", "label": "Refused"},
+				"tab":       map[string]any{"tab_id": "w-ref:t1"},
+				"root_pane": map[string]any{"pane_id": "w-ref:p1"},
+			})
+			f.after(func(c herdrCall) {
+				if c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start") {
+					f.setScreen(str(c.Params["pane_id"]), cxReady)
+				}
+			})
+			f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", remoteRaw, proto.StatusDone, "w-ref:p1", "w-ref:t1", "w-ref", root, "")}, nil))
+			want := "codex_refused"
+			if stays {
+				f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
+				want = proto.CodeAgentStartStalled
+			}
+			start := func(alone bool) (map[string]any, error) { // alone: as a manager asks for a worktree that is the task's own
+				return request(t, n, devicewire.MethodStartBackendSession, map[string]any{
+					"backend_workspace": req, "cwd": root, "launcher": "codex", "effort": "high", "model": "example",
+					"prompt": "fix the bug", "task_id": "todo_cx_refused", "workspace_label": "Codex refused", "exclusive_workspace": alone,
+				})
+			}
+			out, err := start(false)
+			if rpcCode(err) != want || strings.Contains(fmt.Sprint(err), remoteRaw) != stays {
+				t.Fatalf("stays %v: answered %v, %v; want %s", stays, out, err, want)
+			}
+			if launch := workspaceCall(t, n, "inspect", req).Launch; launch != nil {
+				t.Fatalf("stays %v: the workspace takes %+v for the task's session", stays, launch)
+			}
+			rf.mu.Lock()
+			rf.reject = ""
+			rf.mu.Unlock()
+			if stays { // its message never went in, so the session is no answer to a retry
+				if again, err := start(true); rpcCode(err) != proto.CodeWorkspaceSessionActive {
+					t.Fatalf("started again beside the session: %v, %v", again, err)
+				}
+				continue
+			}
+			f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf("codex", remoteOther, proto.StatusDone, "w-ref:p1", "w-ref:t1", "w-ref", root, "")}, nil))
+			again, err := start(false)
+			if sess, _ := again["session"].(map[string]any); sess["session_id"] != remoteOther {
+				t.Fatalf("started again: %v, %v", again, err)
+			}
+		}
+	})
+
 	t.Run("adopted pane never closes or clears launch receipt", func(t *testing.T) {
 		n, f, _, req, root := setup(t, "ws_cx_adopted")
 		e, lock, err := n.localWorkspace().LockBackendReceipt(req.WorkspaceID, "start", "")
@@ -1199,7 +1251,8 @@ func TestCodexFirstMessageGoesOverItsOwnConnection(t *testing.T) {
 				}
 			}
 			if tc.over == "" || tc.over == "none of them" { // with several there is nothing to wait for
-				if rpcCode(err) != "codex_read_only" || sent != 0 || (took < wait) != (tc.over != "") {
+				// The thread has no rollout here, so nobody can tell whether it was used: it stays, and is named.
+				if rpcCode(err) != proto.CodeAgentStartStalled || !strings.Contains(err.Error(), remoteRaw) || sent != 0 || (took < wait) != (tc.over != "") {
 					t.Fatalf("refused with %v after %v; the message went in %d times", err, took, sent)
 				}
 				return
@@ -1212,6 +1265,113 @@ func TestCodexFirstMessageGoesOverItsOwnConnection(t *testing.T) {
 			other.mu.Unlock()
 			if joined != (tc.over == "other") {
 				t.Fatalf("the message went over the other connection: %v", joined)
+			}
+		})
+	}
+}
+
+// refuseFirstMessages has Codex make the threads ids, one after the other, and refuse every message to them.
+func refuseFirstMessages(t *testing.T, n *Node, rf *remoteFixture, cwd string, ids ...string) {
+	home, made, starts := n.codexHome(), rf.response, 0
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	rf.reject, rf.rejectCode = "turn/start", -32602
+	rf.archive = func(method, thread string) { moveCodexRollout(t, home, thread, method == "thread/archive") }
+	rf.response = func(method string, p map[string]any) (any, bool) {
+		out, ok := made(method, p)
+		if method == "thread/start" {
+			id, now := ids[starts], time.Now()
+			starts++
+			writeRollout(t, n.home, id, cwd, now, now)
+			out.(map[string]any)["thread"] = map[string]any{"id": id, "path": rolloutPath(home, id)}
+		}
+		return out, ok
+	}
+}
+
+// A start whose first message is refused leaves nothing behind that nobody looks after: a thread nobody has used is
+// closed and archived, and starting again leaves one session. Whatever else it may be stays, and the refusal names it.
+func TestCodexStartRefusedItsFirstMessageLeavesNothing(t *testing.T) {
+	const second = "01a19a00-0000-7000-8000-0000000000b2"
+	for _, tc := range []struct {
+		name   string
+		before func(t *testing.T, f *fakeHerdr, rf *remoteFixture, rollout string) // the terminal is up, the message not sent
+		code   string
+		closes int  // how often the first start asked for its tab to be closed
+		gone   bool // the first session is put away by the first start
+		healed bool // the second start puts it away
+	}{
+		{"nobody has used it", nil, "codex_refused", 1, true, true},
+		{"somebody wrote in it", func(t *testing.T, _ *fakeHerdr, _ *remoteFixture, rollout string) {
+			appendLine(t, rollout, `{"timestamp":"2026-01-01T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user"}}`)
+		}, proto.CodeAgentStartStalled, 0, false, false},
+		{"its rollout is cut off", func(t *testing.T, _ *fakeHerdr, _ *remoteFixture, rollout string) {
+			appendLine(t, rollout, `{"type":"event_`)
+		}, proto.CodeAgentStartStalled, 0, false, false},
+		{"its tab cannot be closed", func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) {
+			f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
+		}, proto.CodeAgentStartStalled, 1, false, true},
+		{"its tab cannot be closed, and somebody writes in it later", func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) {
+			f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
+		}, proto.CodeAgentStartStalled, 1, false, false},
+		{"its tab cannot be closed, and it is being restarted later", func(_ *testing.T, f *fakeHerdr, _ *remoteFixture, _ string) {
+			f.reply("tab.close", herdrFail{Code: "unavailable", Message: "terminal unavailable"})
+		}, proto.CodeAgentStartStalled, 1, false, false},
+		{"Codex does not archive it", func(_ *testing.T, _ *fakeHerdr, rf *remoteFixture, _ string) {
+			rf.archive, rf.drop = nil, "thread/archive"
+		}, "codex_refused", 1, false, false},
+		{"the message may have gone in", func(_ *testing.T, _ *fakeHerdr, rf *remoteFixture, _ string) { rf.reject, rf.hangup = "", "turn/start" }, "", 0, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codexstart.SetFirstSendWaitForTest(t, time.Second)
+			n, f, cwd, rf, _ := codexStartSettingsFixture(t)
+			home := n.codexHome()
+			refuseFirstMessages(t, n, rf, cwd, remoteRaw, second)
+			f.after(func(c herdrCall) {
+				if c.Method == "pane.send_input" && strings.Contains(str(c.Params["text"]), "codex-start") && tc.before != nil && len(f.trace("tab.create")) == 1 {
+					rollout := rolloutPath(home, remoteRaw)
+					rf.mu.Lock()
+					defer rf.mu.Unlock()
+					tc.before(t, f, rf, rollout)
+				}
+			})
+			start := func() (*proto.Session, error) {
+				return n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{Model: "example"}, "Review the change.", "w1", "", "")
+			}
+			_, err := start()
+			if tc.code == "" {
+				if code, data := refusalOf(t, err); data["delivered"] != deliveredUnknown {
+					t.Fatalf("answered %s %v: %v", code, data, err)
+				}
+			} else if named := strings.Contains(fmt.Sprint(err), remoteRaw); rpcCode(err) != tc.code || named != (tc.code == proto.CodeAgentStartStalled) {
+				t.Fatalf("refused with %s, the session named %v: %v", rpcCode(err), named, err)
+			}
+			if closes := len(f.trace("tab.close")); archiveIn(t, home, remoteRaw) != tc.gone || closes != tc.closes {
+				t.Fatalf("archived %v after %d tries to close its tab", archiveIn(t, home, remoteRaw), closes)
+			}
+			if strings.HasSuffix(tc.name, "restarted later") { // Clear Context holds it, and starts Codex again in its folder
+				defer n.execution().Writes().Take(remoteRaw)()
+			} else if strings.HasSuffix(tc.name, "later") {
+				appendLine(t, rolloutPath(home, remoteRaw), `{"timestamp":"2026-01-01T00:00:01Z","type":"response_item","payload":{"type":"message","role":"user"}}`)
+			}
+
+			f.reply("tab.close", map[string]any{"type": "ok"})
+			rf.mu.Lock()
+			rf.reject, rf.hangup, rf.drop = "", "", ""
+			rf.mu.Unlock()
+			if tc.code == "" {
+				return // its connection is gone, and nobody starts it again by itself
+			}
+			s, err := start()
+			if err != nil || s.SessionID != second || archiveIn(t, home, second) || archiveIn(t, home, remoteRaw) != tc.healed {
+				t.Fatalf("started again: %+v, %v; the first session archived %v", s, err, archiveIn(t, home, remoteRaw))
+			}
+			want := tc.closes
+			if tc.healed && !tc.gone {
+				want++
+			}
+			if closes := len(f.trace("tab.close")); closes != want || len(n.codexAbandoned) != 0 {
+				t.Fatalf("%d tries to close a tab, want %d; still to close: %v", closes, want, n.codexAbandoned)
 			}
 		})
 	}

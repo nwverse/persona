@@ -33,6 +33,46 @@ func LineTime(line []byte) time.Time {
 	return t
 }
 
+// Unused reports that nobody has used the thread of the rollout at path: it holds only what Codex writes when it makes a
+// thread, no message and no turn. One that cannot be read whole is not known to be unused.
+func Unused(path string, open RolloutOpener) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if open == nil {
+		open = func(f *os.File) (io.Reader, func(), error) { return f, func() {}, nil }
+	}
+	reader, closeReader, err := open(f)
+	if err != nil {
+		return false
+	}
+	defer closeReader()
+	sc := bufio.NewScanner(reader)
+	sc.Buffer(make([]byte, 64<<10), 8<<20)
+	made := false
+	for sc.Scan() {
+		var line struct {
+			Type    string `json:"type"`
+			Payload struct {
+				Type string `json:"type"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(sc.Bytes(), &line) != nil {
+			return false
+		}
+		switch {
+		case line.Type == "session_meta":
+			made = true
+		case line.Type == "event_msg" && line.Payload.Type == "thread_settings_applied":
+		default:
+			return false
+		}
+	}
+	return made && sc.Err() == nil
+}
+
 // ThreadStart reports when a rollout's thread began (its session_meta) and the
 // text of its first user message ("" when there is none yet). It scans at most
 // the first 200 lines; a missing or unreadable file yields the zero time and
