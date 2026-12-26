@@ -76,11 +76,14 @@ only software developers (see Rule 4).
 7. **Zero unintended UI changes on upgrade; new optional entries are hidden by default.**
 
    A normal upgrade must preserve what users see and can reach with their existing preferences and layouts. Every new
-   optional UI entry, toggle, menu item, card, or shortcut added by a routine feature PR must be registered under the
-   unified UI governance catalog (`spec/ui-governance/slots.json`) and ship **hidden by default (opt-in)**. Do not
-   silently promote a hidden entry to visible by default or alter default primary layouts as a side effect of another
-   change; explicit default-visibility or layout updates must be stated clearly in the linked issue and PR with
-   before/after evidence.
+   optional UI entry, toggle, menu item, card, or shortcut added by a routine feature PR must ship **hidden by default
+   (opt-in)**. Every such entry mounted in the shared shell, conversation surface, top-level navigation, or global and
+   system entry points (root overlays, commands, shortcuts, system menus, and widgets) must be registered under the
+   unified UI governance catalog (`spec/ui-governance/slots.json`). Controls that live strictly inside an isolated
+   standalone page body are exempt only from per-control slot registration; the hidden-by-default requirement and clear
+   PR disclosure still apply to them. Do not silently promote a hidden entry to visible by default or alter default
+   primary layouts as a side effect of another change; explicit default-visibility or layout updates must be stated
+   clearly in the linked issue and PR with before/after evidence.
 
 8. **Managed `ma-merge` path and immutable arbiters.**
 

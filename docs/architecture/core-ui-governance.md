@@ -11,16 +11,33 @@ increases exposure even when the action ID stays the same.
 
 ## What to register
 
-Every new optional Core entry is governed by default. This includes page and card actions, dialog tools,
-conditional controls, system integrations and features available on a single client. Follow a feature through
-its container, the builders that supply it and the final display or binding. Include caller props, menus,
-attachments and fallback renderers. One filtered occurrence cannot authorize a second copy.
+Per Rule 7 of the [super rules](../SUPER_RULES.md), every new optional entry added by a routine feature PR must ship
+**hidden by default (opt-in)** with clear PR disclosure (audience, how a user enables it, and before/after evidence
+when default visibility or layout changes).
 
-All production UI starts governed, including unclassified files in the Web, Apple, Android, HarmonyOS,
-desktop and browser extension roots. Review optional entries in Settings, Labs and modules too. Keep
-top-level Settings categories registered and check the route groups and recovery destination together.
+**Slot-registration boundary.** Per-control slot registration under [slots.json](../../spec/ui-governance/slots.json)
+applies to **shared shells, conversation surfaces, top-level navigation, and global/system entry points**:
+
+- Shared shell containers, conversation/chat surfaces, top-level Settings categories, sidebar/navigation launchers,
+  builders, callers, menus, attachments, fallback renderers, and features available on even a single client.
+- Global and system mount points anywhere in the tree: root overlays/portals, commands, keyboard or system shortcuts,
+  system menus, widgets, and Live Activities. Follow each feature through its container, supplying builders, and final
+  display or binding; one filtered occurrence cannot authorize a second copy.
+
+**Standalone page-internal controls.** Controls that live strictly inside the isolated body of a standalone business
+page (for example page-local filters, row links, or unsaved-proposal controls inside an independent page, as surfaced
+in [#32923](https://github.com/nwverse/persona/issues/32923)) are exempt **only** from per-control slot registration.
+They remain subject to the **hidden-by-default** requirement for new optional entries and to **clear PR disclosure**,
+and any entry point that launches the page from the shared shell, navigation, or global/system surfaces still requires
+registration.
+
+All production UI remains covered by governance review across the Web, Apple, Android, HarmonyOS, desktop, and browser
+extension roots, including Settings, Labs, and modules. Keep top-level Settings categories registered and check the
+route groups and recovery destination together.
 [Module classification](../../schema/module-classification.txt) identifies owners for migrations and
-launchers. It grants no exception.
+launchers. It grants no exception. Until the follow-up checker change lands after maintainer approval of this rule
+boundary, the existing [page-exemptions.json](../../spec/ui-governance/page-exemptions.json) rules remain the active
+automated enforcement contract.
 
 In the Web layout workbench, selecting a sample in the chat preview edits an existing placement.
 Check the selection handler, visibility gate, region and item ID together. A duplicate sample or
@@ -353,6 +370,35 @@ for older sidebar, Overview and manifest defaults can only decrease.
      it at runtime. Adding a launcher, widget, tile or shortcut to an existing component also counts.
    - HarmonyOS contributors should check the exported abilities, skills and linked profiles. A shortcut
      with `visible: false` stays out of the initial set. A profile edit alone can publish it.
+
+### Shared-shell narrowing boundary
+
+Once maintainer review approves and merges this rule boundary, the follow-up checker change narrows full per-control
+structural scanning to **shared shell hosts and their builders/callers** while preserving fail-closed global protection
+and all trusted baselines:
+
+- **Shared shell full scan & bidirectional binding check.** Hosts registered in
+  [slots.json](../../spec/ui-governance/slots.json) — together with conversation/chat surfaces, primary navigation,
+  top-level Settings categories, and their supplying builders/callers — remain under full structural checking. The
+  checker verifies the placement catalog and real client bindings bidirectionally so new global entries, duplicate
+  mounts, and missing bindings continue to fail.
+- **Lightweight global-mount discovery on all other changed files.** Changed production files outside shared shell
+  hosts (including standalone pages and non-UI library modules) still run lightweight discovery for global mount
+  signals: root overlays/portals, commands, shortcuts, system menus, and widgets. Pure non-UI data refactors (such as
+  moving non-JSX helpers verbatim between library modules, [#32943](https://github.com/nwverse/persona/issues/32943)),
+  page-local controls strictly inside an isolated standalone page
+  ([#32923](https://github.com/nwverse/persona/issues/32923)), and row or context menu entries properly mapped to a
+  registered placement ([#32878](https://github.com/nwverse/persona/issues/32878)) are excluded from false-positive
+  unregistered-entry errors once the follow-up checker lands with regression tests covering all three issues.
+- **Unchanged non-negotiable invariants.** Narrowing must not delete integrity assertions in
+  [integrity.py](../../scripts/ci/ui_governance/integrity.py) or relax any baseline. Native system entry manifests
+  ([system_surfaces.py](../../scripts/ci/ui_governance/system_surfaces.py)), protected operation reachability,
+  trusted-`main` snapshot comparison (reading candidate data without executing candidate code),
+  [parent gates](#parent-gates), [region pinned budgets](#region-pinned-budgets), and the
+  [legacy exposure baseline](../../scripts/ci/ui_placement_baseline.json) remain intact.
+- **Sequencing.** Guard scripts under `scripts/ci/ui_governance/` and
+  [changed_ratchets.py](../../scripts/ci/changed_ratchets.py) must not narrow their scan scope before this rule update
+  is reviewed by repository maintainers and merged to `main`.
 
 The `conversation-row` surface also covers marks without a click handler. Register each row renderer
 as a binding. A Web container with a listbox contributes only its options. A Web mark can use the
