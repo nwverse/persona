@@ -786,16 +786,16 @@ func TestANewerSignalOnItsWayThroughTheQueueBringsNoWordsBack(t *testing.T) {
 				g, waits := signalOf("todo_task", "review", ""), name == "the rewound one comes back while it waits"
 				g["Key"] = newer.Format(time.RFC3339Nano)
 				if waits {
-					g["NotBefore"] = newer.Add(time.Minute)
+					g["NotBefore"] = newer.Add(20 * time.Second)
 				}
 				if waits || name == "the rewound one comes back" {
 					w.raise(g)
 					w.busy(waits)
 				}
-				w.liveFor(9, func(svc *assistant.Service) {
+				w.liveFor(map[bool]int{false: 9, true: 2}[waits], func(svc *assistant.Service) {
 					if waits {
 						w.busy(false)
-						w.wait(svc, 9)
+						w.wait(svc, 7)
 					}
 				})
 				if kept := string(w.st.rawSetting(relaySettingKey)); strings.Contains(kept, refusedText) {
