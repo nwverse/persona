@@ -18,7 +18,7 @@ const (
 	// readinessRetry is how soon the loop asks again after a first answer that the contribution cannot: an extension
 	// whose settings were saved or that was upgraded needs a moment to start.
 	readinessRetry = time.Second
-	// readinessWait is how long a page's read waits for the ask it started. The answer usually takes a millisecond.
+	// readinessWait is how long a page's read waits for the ask it started, which goes to a process on the same computer.
 	readinessWait = 200 * time.Millisecond
 )
 
