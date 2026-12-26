@@ -862,7 +862,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 		r.unknownTags.Mark(machine)
 		r.mu.Unlock()
 	}
-	s.fillStateMarks(machine, list, time.Now(), fleetstate.PublishMode(complete && publish, cfgKnown && slices.Contains(opts, completeSessionSnapshot)))
+	s.fillStateMarks(machine, list, time.Now(), fleetstate.DecorationPublishMode(complete && publish, slices.Contains(opts, completeSessionSnapshot), cfgKnown))
 	if !complete {
 		s.foldSubset(machine, list) // a complete list is folded once its archive is applied (archivedInventory)
 		s.decorateConversationWork(machine, list)
