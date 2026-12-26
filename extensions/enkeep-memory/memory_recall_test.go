@@ -451,7 +451,7 @@ func TestMemoryRPC_RecallUpgradesStateOnlyCacheWithSidecars(t *testing.T) {
 	if stateOnlyIdx.IncludesSidecars() {
 		t.Fatal("state-only index must report IncludesSidecars=false")
 	}
-	a.recallIndex.Store(stateOnlyIdx)
+	a.recallIndex.Store(&recallIndexBundle{hot: stateOnlyIdx})
 
 	raw, _ := json.Marshal(memsrc.RecallRequest{
 		Contribution: memorySourceID, SessionID: "sess-upgrade-1", Trigger: "turn_open",
@@ -472,8 +472,8 @@ func TestMemoryRPC_RecallUpgradesStateOnlyCacheWithSidecars(t *testing.T) {
 		t.Fatalf("expected RPC to serve st:st-rpc-1 while scheduling async sidecar upgrade, got %+v", resp.Items)
 	}
 	a.waitRecallIndexBuild()
-	if cur := a.recallIndex.Load(); cur == nil || !cur.IncludesSidecars() {
-		t.Fatal("cached index should now report IncludesSidecars=true after async upgrade")
+	if cur := a.recallIndex.Load(); cur == nil || !cur.IncludesSidecars() || cur.live == nil {
+		t.Fatal("cached index should now report IncludesSidecars=true with live inverted index installed after async upgrade")
 	}
 }
 

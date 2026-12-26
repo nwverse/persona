@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
@@ -21,6 +23,32 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
 )
+
+// recallIndexBundle pairs the bounded hot RecallIndex and the compact live
+// inverted index into one immutable snapshot installed via a single atomic
+// pointer swap so cold startup never exposes a partial hot-only state.
+type recallIndexBundle struct {
+	hot  *memsrc.RecallIndex
+	live *recallLiveInvertedIndex
+}
+
+func (b *recallIndexBundle) IncludesSidecars() bool {
+	return b != nil && b.hot != nil && b.hot.IncludesSidecars()
+}
+
+func (b *recallIndexBundle) Catalog() memsrc.RecallCatalogData {
+	if b == nil || b.hot == nil {
+		return memsrc.RecallCatalogData{}
+	}
+	return b.hot.Catalog()
+}
+
+func (b *recallIndexBundle) ItemsView() []memsrc.RecallItem {
+	if b == nil || b.hot == nil {
+		return nil
+	}
+	return b.hot.ItemsView()
+}
 
 // recallSessionState is the process-local per-session anti-repeat book. It stores
 // only item ids/lineage markers and byte counters, never conversation text.
@@ -158,20 +186,20 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 	if req.MaxBytes != 0 && (req.MaxBytes < 128 || req.MaxBytes > memsrc.RecallDefaultTotalBytes) {
 		return nil, &ext.Error{Code: "invalid", Message: "max_bytes out of range"}
 	}
-	if req.ExitQuarantine == nil {
-		req.ExitQuarantine = a.currentExitQuarantine()
-	}
-
-	idx := a.recallIndex.Load()
-	if idx == nil {
+	bundle := a.recallIndex.Load()
+	if bundle == nil || bundle.hot == nil {
 		// Never block the RPC on a synchronous cold index build: trigger the
 		// single-flight background builder and return a structured not_ready
-		// error so the platform falls back to legacy recall cleanly.
+		// error before any snapshot, derived-state, or exit-quarantine work.
 		a.scheduleRecallIndexBuild()
 		return nil, &ext.Error{Code: "not_ready", Message: "enkeep recall index is still warming up"}
 	}
-	if !idx.IncludesSidecars() {
+	idx := bundle.hot
+	if !idx.IncludesSidecars() || bundle.live == nil {
 		a.scheduleRecallIndexBuild()
+	}
+	if req.ExitQuarantine == nil {
+		req.ExitQuarantine = a.currentExitQuarantine()
 	}
 
 	// Validate hot-index candidates against the current effective state and
@@ -195,7 +223,7 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 			if req.Trigger == memsrc.RecallTriggerToolError {
 				liveExtras = a.restoredLiveToolErrorCandidates(snap.State, liveIn, derived, allowLife, memsrc.DefaultRecallIndexOptions())
 			} else {
-				liveExtras, corpusStats = queryLiveRecallCandidatesWithIndex(ctx, a.recallLiveIndex.Load(), liveIn, derived, req, memsrc.DefaultRecallIndexOptions())
+				liveExtras, corpusStats = queryLiveRecallCandidatesWithIndex(ctx, bundle.live, liveIn, derived, req, memsrc.DefaultRecallIndexOptions())
 			}
 		} else {
 			return nil, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
@@ -365,17 +393,17 @@ func (a *app) storeRecallDerived(d *recallSnapshotDerived, memGen uint64) {
 	a.memCacheMu.Unlock()
 }
 
-// storeRecallIndex installs idx atomically unless an already-stored index was
-// built from a strictly newer snapshot version (snapSeq, deltaGen, buildGen).
-// Ordering by snapshot version rather than requiring exact memCache.gen
-// equality prevents unrelated concurrent cache invalidations (e.g. async
-// wirePlaces refresh or post-Publish invalidations) from dropping the fresh
-// hot index while still blocking any older in-flight rebuild from overwriting
-// a newer index. Immediate withdrawal is enforced independently by per-request
-// live validation in validateHotRecallItem.
-func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInvertedIndex, snapSeq, deltaGen, buildGen uint64) {
-	if a == nil || idx == nil {
-		return
+// storeRecallIndex installs (idx, liveIdx) as a single immutable bundle unless
+// an already-stored bundle was built from a strictly newer snapshot version
+// (snapSeq, deltaGen, buildGen). Ordering by snapshot version rather than
+// requiring exact memCache.gen equality prevents unrelated concurrent cache
+// invalidations (e.g. async wirePlaces refresh or post-Publish invalidations)
+// from dropping the fresh index while still blocking any older in-flight
+// rebuild from overwriting a newer index. Immediate withdrawal is enforced
+// independently by per-request live validation in validateHotRecallItem.
+func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInvertedIndex, snapSeq, deltaGen, buildGen uint64) bool {
+	if a == nil || idx == nil || liveIdx == nil {
+		return false
 	}
 	if fn := a.onBeforeStoreRecallIndex; fn != nil {
 		fn()
@@ -383,11 +411,11 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInver
 	a.memCacheMu.Lock()
 	cur := a.recallIndex.Load()
 	shouldStore := false
-	if cur == nil {
+	if cur == nil || cur.hot == nil || cur.live == nil {
 		shouldStore = true
-	} else if cur.IncludesSidecars() && !idx.IncludesSidecars() {
+	} else if cur.hot.IncludesSidecars() && !idx.IncludesSidecars() {
 		shouldStore = false
-	} else if !cur.IncludesSidecars() && idx.IncludesSidecars() {
+	} else if !cur.hot.IncludesSidecars() && idx.IncludesSidecars() {
 		shouldStore = true
 	} else if snapSeq != a.recallIndexSnapSeq {
 		shouldStore = snapSeq > a.recallIndexSnapSeq
@@ -398,16 +426,13 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInver
 	}
 	var prevFP, nextFP string
 	if shouldStore {
-		if cur != nil {
-			prevCat := cur.Catalog()
+		if cur != nil && cur.hot != nil {
+			prevCat := cur.hot.Catalog()
 			prevFP = memsrc.RecallCatalogFingerprint(&prevCat)
 		}
 		nextCat := idx.Catalog()
 		nextFP = memsrc.RecallCatalogFingerprint(&nextCat)
-		a.recallIndex.Store(idx)
-		if liveIdx != nil {
-			a.recallLiveIndex.Store(liveIdx)
-		}
+		a.recallIndex.Store(&recallIndexBundle{hot: idx, live: liveIdx})
 		a.recallIndexSnapSeq = snapSeq
 		a.recallIndexDeltaGen = deltaGen
 		a.recallIndexBuildGen = buildGen
@@ -424,6 +449,7 @@ func (a *app) storeRecallIndex(idx *memsrc.RecallIndex, liveIdx *recallLiveInver
 			a.notifyMemoryChanged("recall_index_ready")
 		}
 	}
+	return shouldStore
 }
 
 const maxRecentRestoredToolIDs = 32
@@ -582,7 +608,12 @@ func (a *app) buildRecallIndexFromSnapshotWithVersionCtx(ctx context.Context) (i
 	if idx == nil || (ctx != nil && ctx.Err() != nil) {
 		return nil, nil, snapSeq, deltaGen, memGen
 	}
-	liveIdx = buildRecallLiveIndexCtx(ctx, in.State, derived.entityNames, derived.excluded, snapSeq, deltaGen, memGen)
+	var liveErr error
+	liveIdx, liveErr = buildRecallLiveIndexCtxErr(ctx, in.State, derived.entityNames, derived.excluded, snapSeq, deltaGen, memGen)
+	if liveErr != nil {
+		log.Printf("enkeep-memory: recall live index build skipped (keeping previous index): %v", liveErr)
+		return nil, nil, snapSeq, deltaGen, memGen
+	}
 	if liveIdx == nil || (ctx != nil && ctx.Err() != nil) {
 		return nil, nil, snapSeq, deltaGen, memGen
 	}
@@ -605,7 +636,7 @@ func (a *app) recallIndexMatchesVersion(snapSeq, deltaGen, memGen uint64) bool {
 	a.memCacheMu.RLock()
 	defer a.memCacheMu.RUnlock()
 	cur := a.recallIndex.Load()
-	return cur != nil && cur.IncludesSidecars() &&
+	return cur != nil && cur.hot != nil && cur.live != nil && cur.hot.IncludesSidecars() &&
 		a.recallIndexSnapSeq == snapSeq &&
 		a.recallIndexDeltaGen == deltaGen &&
 		a.recallIndexBuildGen == memGen
@@ -673,8 +704,20 @@ func (a *app) triggerRecallIndexBuild(fallbackState *store.State) <-chan struct{
 	return done
 }
 
+func (a *app) reclaimAfterRecallIndexBuild() {
+	if a == nil || a.isClosed() || a.isDraining() {
+		return
+	}
+	fn := a.recallBuildReclaimFn
+	if fn == nil {
+		fn = memguard.ReclaimCritical
+	}
+	fn("recall_index_build")
+}
+
 func (a *app) runRecallIndexBuilder(ctx context.Context, cancel context.CancelFunc, done chan struct{}) {
 	finished := false
+	builtAny := false
 	defer func() {
 		cancel()
 		if !finished {
@@ -707,6 +750,9 @@ func (a *app) runRecallIndexBuilder(ctx context.Context, cancel context.CancelFu
 			a.recallBuildMu.Unlock()
 			return
 		}
+		if !a.waitWarmMemoryPoolCtx(ctx) || a.isClosed() || ctx.Err() != nil {
+			continue
+		}
 		a.recallBuildMu.Lock()
 		fallback := a.recallBuildFallback
 		a.recallBuildFallback = nil
@@ -720,12 +766,22 @@ func (a *app) runRecallIndexBuilder(ctx context.Context, cancel context.CancelFu
 			a.recallBuildHasVer = true
 			a.recallBuildMu.Unlock()
 		}
-		if built, liveBuilt, snapSeq, deltaGen, builtGen := a.buildRecallIndexFromSnapshotWithVersionCtx(ctx); built != nil {
+		// Pause any pending pool_build post-build scavenge while this build runs
+		// so GC/headroom sampling does not collide with the recall build peak.
+		endActivity := memguard.BeginPostBuildActivity()
+		built, liveBuilt, snapSeq, deltaGen, builtGen := a.buildRecallIndexFromSnapshotWithVersionCtx(ctx)
+		if built != nil && liveBuilt != nil {
 			if ctx.Err() == nil && !a.isClosed() {
-				a.storeRecallIndex(built, liveBuilt, snapSeq, deltaGen, builtGen)
+				if a.storeRecallIndex(built, liveBuilt, snapSeq, deltaGen, builtGen) {
+					builtAny = true
+				}
 			}
+			built = nil
+			liveBuilt = nil
 		} else if ctx.Err() == nil && !a.isClosed() && fallback != nil {
-			a.rebuildRecallIndexAfterPublishCtx(ctx, fallback)
+			if a.rebuildRecallIndexAfterPublishCtx(ctx, fallback) {
+				builtAny = true
+			}
 		}
 
 		a.recallBuildMu.Lock()
@@ -739,11 +795,17 @@ func (a *app) runRecallIndexBuilder(ctx context.Context, cancel context.CancelFu
 				a.recallBuildDone = nil
 			}
 			finished = true
+			shouldReclaim := builtAny && !a.recallBuildClosed && ctx.Err() == nil && !a.isClosed() && !a.isDraining()
 			a.recallBuildMu.Unlock()
+			if shouldReclaim {
+				a.reclaimAfterRecallIndexBuild()
+			}
+			endActivity()
 			return
 		}
 		a.recallBuildPending = false
 		a.recallBuildMu.Unlock()
+		endActivity()
 	}
 }
 
@@ -772,9 +834,9 @@ func (a *app) rebuildRecallIndexAfterPublish(st *store.State) {
 	a.rebuildRecallIndexAfterPublishCtx(nil, st)
 }
 
-func (a *app) rebuildRecallIndexAfterPublishCtx(ctx context.Context, st *store.State) {
+func (a *app) rebuildRecallIndexAfterPublishCtx(ctx context.Context, st *store.State) bool {
 	if a == nil || st == nil || (ctx != nil && ctx.Err() != nil) {
-		return
+		return false
 	}
 	memGen := a.memCacheGeneration()
 	base := st
@@ -797,17 +859,22 @@ func (a *app) rebuildRecallIndexAfterPublishCtx(ctx context.Context, st *store.S
 		hookCtx(ctx)
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return
+		return false
 	}
 	derived := a.recallDerivedFor(in, stancesGen, memGen)
 	idx := buildRecallIndexWithDerivedCtx(ctx, in, derived, opts)
 	if idx == nil || (ctx != nil && ctx.Err() != nil) || a.isClosed() {
-		return
+		return false
 	}
-	liveIdx := buildRecallLiveIndexCtx(ctx, in.State, derived.entityNames, derived.excluded, snapSeq, deltaGen, memGen)
+	liveIdx, liveErr := buildRecallLiveIndexCtxErr(ctx, in.State, derived.entityNames, derived.excluded, snapSeq, deltaGen, memGen)
+	if liveErr != nil {
+		log.Printf("enkeep-memory: recall live index build skipped (keeping previous index): %v", liveErr)
+		return false
+	}
 	if liveIdx != nil && (ctx == nil || ctx.Err() == nil) && !a.isClosed() {
-		a.storeRecallIndex(idx, liveIdx, snapSeq, deltaGen, memGen)
+		return a.storeRecallIndex(idx, liveIdx, snapSeq, deltaGen, memGen)
 	}
+	return false
 }
 
 // recallFeedbackSink serializes append-only, privacy-minimized feedback events.

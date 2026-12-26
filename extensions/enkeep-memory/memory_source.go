@@ -1736,12 +1736,72 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 	return res, counts, err
 }
 
+// beginWarmMemoryPool records an active memory-pool warm phase and returns an
+// idempotent release function. Callers that build the recall index wait on
+// waitWarmMemoryPoolCtx so the two large working sets do not overlap on the heap.
+func (a *app) beginWarmMemoryPool() func() {
+	if a == nil {
+		return func() {}
+	}
+	a.warmPoolMu.Lock()
+	if a.warmPoolActive == 0 {
+		a.warmPoolDone = make(chan struct{})
+	}
+	a.warmPoolActive++
+	a.warmPoolMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.warmPoolMu.Lock()
+			if a.warmPoolActive > 0 {
+				a.warmPoolActive--
+				if a.warmPoolActive == 0 && a.warmPoolDone != nil {
+					close(a.warmPoolDone)
+					a.warmPoolDone = nil
+				}
+			}
+			a.warmPoolMu.Unlock()
+		})
+	}
+}
+
+// waitWarmMemoryPoolCtx waits until any in-flight warmMemoryPoolForSnapshot
+// completes, or returns false promptly if ctx is canceled.
+func (a *app) waitWarmMemoryPoolCtx(ctx context.Context) bool {
+	if a == nil {
+		return true
+	}
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		a.warmPoolMu.Lock()
+		ch := a.warmPoolDone
+		a.warmPoolMu.Unlock()
+		if ch == nil {
+			return true
+		}
+		if ctx == nil {
+			<-ch
+			continue
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
 // warmMemoryPoolForSnapshot builds the sorted memory.entries pool synchronously for snap if snap is still
 // the active published snapshot and the app is not closing. Called by the singleflight async workers.
 func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 	if a == nil || st == nil || a.c == nil || a.c.Live == nil || a.isClosed() {
 		return
 	}
+	endWarm := a.beginWarmMemoryPool()
+	defer endWarm()
 	// Order matters: load auditEpoch and memGen before Snapshot() and claims/wire flags.
 	auditEpoch := a.wireAuditEpoch.Load()
 	memGen := a.memCacheGeneration()

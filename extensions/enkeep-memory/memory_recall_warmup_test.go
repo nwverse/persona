@@ -1077,6 +1077,258 @@ func TestMemoryRecallAsyncWarmup_InitProactivelyBuildsRecallIndex(t *testing.T) 
 	}
 }
 
+// TestMemoryRecallAsyncWarmup_UnifiedBundleInstallAndSnapSeqOrdering covers
+// M8a (both hot and live indexes installed atomically on initial build and
+// snapshot swap) and M8b (out-of-order lower snapSeq cannot overwrite newer).
+func TestMemoryRecallAsyncWarmup_UnifiedBundleInstallAndSnapSeqOrdering(t *testing.T) {
+	dir := t.TempDir()
+	st, c := seedRecallState(t, dir)
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+
+	// M8a: initial build installs unified bundle with both hot and live indexes.
+	a.scheduleRecallIndexBuild()
+	a.waitRecallIndexBuild()
+	b1 := a.recallIndex.Load()
+	snap1 := c.Live.Snapshot()
+	if b1 == nil || b1.hot == nil || b1.live == nil {
+		t.Fatalf("expected unified bundle with non-nil hot and live indexes, got %+v", b1)
+	}
+	if b1.live.baseState != snap1.State {
+		t.Fatalf("expected live index baseState to match snap1.State")
+	}
+
+	// Snapshot swap installs a fresh unified bundle pointing to snap2.State.
+	st.Lock()
+	st.S.Entries["wf-swap-v2"] = &entry.Entry{
+		ID: "wf-swap-v2", Facet: entry.Workflow, Status: entry.Stable, Domain: entry.Work,
+		TaskType: "incident_debug", TaskHint: "swap v2 probe", WorkflowKind: "action_flow",
+		Steps:      []string{"check v2 metrics", "verify swap"},
+		ActiveDays: []string{"2026-12-10", "2026-12-24"}, Sessions: 2, Count: 2,
+		Last: "2026-12-24", Updated: "2026-12-24T12:00:00Z",
+		Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+	}
+	c.Publish()
+	st.Unlock()
+	a.scheduleRecallIndexBuild()
+	a.waitRecallIndexBuild()
+	b2 := a.recallIndex.Load()
+	snap2 := c.Live.Snapshot()
+	if b2 == nil || b2 == b1 || b2.hot == nil || b2.live == nil {
+		t.Fatalf("expected new unified bundle after snapshot swap, got b2=%+v b1=%+v", b2, b1)
+	}
+	if b2.live.baseState != snap2.State {
+		t.Fatalf("expected swapped live index baseState to match snap2.State")
+	}
+
+	// M8b: out-of-order lower snapSeq must not overwrite a newer stored snapSeq,
+	// even if deltaGen and buildGen are larger.
+	hotNew := memsrc.BuildRecallIndex(nil, memsrc.RecallIndexOptions{IncludesSidecars: true})
+	liveNew := buildRecallLiveIndexCtx(context.Background(), snap2.State, nil, nil, 10, 0, 1)
+	if !a.storeRecallIndex(hotNew, liveNew, 10, 0, 1) {
+		t.Fatal("expected snapSeq=10 bundle to install")
+	}
+	bSeq10 := a.recallIndex.Load()
+	if bSeq10 == nil || bSeq10.hot != hotNew || bSeq10.live != liveNew {
+		t.Fatal("expected stored bundle to match snapSeq=10")
+	}
+
+	hotStale := memsrc.BuildRecallIndex(nil, memsrc.RecallIndexOptions{IncludesSidecars: true})
+	liveStale := buildRecallLiveIndexCtx(context.Background(), snap1.State, nil, nil, 9, 99, 99)
+	if a.storeRecallIndex(hotStale, liveStale, 9, 99, 99) {
+		t.Fatal("expected out-of-order lower snapSeq=9 bundle to be rejected")
+	}
+	if a.recallIndex.Load() != bSeq10 {
+		t.Fatal("out-of-order lower snapSeq overwrote newer recall index bundle")
+	}
+}
+
+// TestMemoryRecallAsyncWarmup_PostBuildReclaimRunsOnce verifies without wall-clock
+// assertions that completing a background recall index build invokes reclaim
+// exactly once (after the bundle is already installed so queries are unblocked),
+// subsequent memory.recall queries never trigger reclaim, and canceled builds
+// do not trigger reclaim.
+func TestMemoryRecallAsyncWarmup_PostBuildReclaimRunsOnce(t *testing.T) {
+	dir := t.TempDir()
+	_, c := seedRecallState(t, dir)
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+
+	var mu sync.Mutex
+	var phases []string
+	var bundleReadyAtReclaim bool
+	a.recallBuildReclaimFn = func(phase string) bool {
+		mu.Lock()
+		phases = append(phases, phase)
+		b := a.recallIndex.Load()
+		bundleReadyAtReclaim = b != nil && b.hot != nil && b.live != nil
+		mu.Unlock()
+		return true
+	}
+
+	a.scheduleRecallIndexBuild()
+	a.waitRecallIndexBuild()
+
+	mu.Lock()
+	gotCount := len(phases)
+	gotPhases := append([]string(nil), phases...)
+	ready := bundleReadyAtReclaim
+	mu.Unlock()
+	if gotCount != 1 || gotPhases[0] != "recall_index_build" {
+		t.Fatalf("expected exactly 1 recall_index_build reclaim after build, got %v", gotPhases)
+	}
+	if !ready {
+		t.Fatal("expected recall index bundle to be installed before post-build reclaim runs")
+	}
+
+	// Multiple warm queries must never trigger reclaim.
+	raw, _ := json.Marshal(memsrc.RecallRequest{
+		Contribution: memorySourceID,
+		SessionID:    "reclaim-query-check",
+		Trigger:      memsrc.RecallTriggerTurnOpen,
+		Domain:       "work",
+		TaskType:     "incident_debug",
+		Query:        "production incident debug",
+	})
+	for i := 0; i < 5; i++ {
+		if _, err := a.memory(context.Background(), "recall", raw); err != nil {
+			t.Fatalf("warm query %d failed: %v", i, err)
+		}
+	}
+	mu.Lock()
+	afterQueries := len(phases)
+	mu.Unlock()
+	if afterQueries != 1 {
+		t.Fatalf("warm queries must not trigger post-build reclaim: got %d calls, want 1", afterQueries)
+	}
+
+	// A canceled build must not trigger reclaim.
+	a2 := newApp()
+	t.Cleanup(a2.Close)
+	a2.dataDir = dir
+	a2.c = c
+	var canceledReclaims atomic.Int32
+	a2.recallBuildReclaimFn = func(string) bool {
+		canceledReclaims.Add(1)
+		return true
+	}
+	started := make(chan struct{})
+	a2.onRecallIndexBuildStartCtx = func(ctx context.Context) {
+		close(started)
+		<-ctx.Done()
+	}
+	a2.scheduleRecallIndexBuild()
+	<-started
+	a2.Close()
+	if got := canceledReclaims.Load(); got != 0 {
+		t.Fatalf("canceled recall index build must not trigger reclaim, got %d", got)
+	}
+}
+
+// TestMemoryRecallAsyncWarmup_ColdNotReadySkipsDerivedAndQuarantine verifies
+// without wall-clock assertions that a cold memory.recall returning not_ready
+// does not execute recallDerivedFor or load exit quarantine state.
+func TestMemoryRecallAsyncWarmup_ColdNotReadySkipsDerivedAndQuarantine(t *testing.T) {
+	dir := t.TempDir()
+	_, c := seedRecallState(t, dir)
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+
+	// Pause the background builder before it reaches recallDerivedFor so we can
+	// observe whether the cold memory.recall RPC itself triggers derived or quarantine work.
+	buildEntered := make(chan struct{})
+	releaseBuild := make(chan struct{})
+	var enteredOnce sync.Once
+	a.onRecallIndexBuildStart = func() {
+		enteredOnce.Do(func() { close(buildEntered) })
+		<-releaseBuild
+	}
+	var derivedStores atomic.Int32
+	a.onBeforeStoreRecallDerived = func() {
+		derivedStores.Add(1)
+	}
+
+	raw, _ := json.Marshal(memsrc.RecallRequest{
+		Contribution: memorySourceID,
+		SessionID:    "cold-skip-derived",
+		Trigger:      memsrc.RecallTriggerTurnOpen,
+		Domain:       "work",
+		TaskType:     "incident_debug",
+		Query:        "production incident debug",
+	})
+	_, err := a.memory(context.Background(), "recall", raw)
+	var extErr *ext.Error
+	if !errors.As(err, &extErr) || extErr.Code != "not_ready" {
+		close(releaseBuild)
+		t.Fatalf("expected ext.Error{Code: not_ready}, got %v", err)
+	}
+	<-buildEntered
+
+	if got := derivedStores.Load(); got != 0 {
+		close(releaseBuild)
+		t.Fatalf("cold not_ready path must not trigger recallDerivedFor (store calls=%d)", got)
+	}
+	if a.recallDerived.Load() != nil {
+		close(releaseBuild)
+		t.Fatal("cold not_ready path must leave recallDerived nil")
+	}
+	a.exitQuarantineMu.Lock()
+	qLoader := a.exitQuarantine
+	a.exitQuarantineMu.Unlock()
+	if qLoader != nil {
+		close(releaseBuild)
+		t.Fatal("cold not_ready path must not initialize or read exitQuarantine")
+	}
+
+	close(releaseBuild)
+	a.waitRecallIndexBuild()
+
+	if _, err := a.memory(context.Background(), "recall", raw); err != nil {
+		t.Fatalf("expected warm memory.recall to succeed after build, got %v", err)
+	}
+}
+
+// TestMemoryRecallAsyncWarmup_WarmPoolSerializesRecallBuild verifies without
+// wall-clock assertions that the background recall index builder waits for an
+// active warmMemoryPoolForSnapshot lease before starting its build, and aborts
+// cleanly on Close if canceled while waiting.
+func TestMemoryRecallAsyncWarmup_WarmPoolSerializesRecallBuild(t *testing.T) {
+	dir := t.TempDir()
+	_, c := seedRecallState(t, dir)
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+
+	releaseWarm := a.beginWarmMemoryPool()
+	var buildStarted atomic.Bool
+	startedCh := make(chan struct{})
+	a.onRecallIndexBuildStart = func() {
+		buildStarted.Store(true)
+		close(startedCh)
+	}
+
+	a.scheduleRecallIndexBuild()
+	// While warm pool lease is held, the recall builder must not start.
+	if buildStarted.Load() {
+		releaseWarm()
+		t.Fatal("recall index build started while warm memory pool lease was active")
+	}
+
+	releaseWarm()
+	<-startedCh
+	a.waitRecallIndexBuild()
+	if b := a.recallIndex.Load(); b == nil || b.hot == nil || b.live == nil {
+		t.Fatal("expected recall index bundle to build once warm pool lease was released")
+	}
+}
+
 // countdownCancelCtx is a deterministic test context that remains live on entry
 // and cancels on the Nth Err() check (or never cancels when cancelAt <= 0),
 // proving that in-loop batch cancellation checks actually execute and abort.

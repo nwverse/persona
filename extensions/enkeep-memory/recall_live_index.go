@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"maps"
 	"math/bits"
 	"slices"
 	"sort"
@@ -17,18 +21,29 @@ import (
 )
 
 const (
-	invInlineFlag    = uint32(1 << 31) // val bit31=1 in invCompactEntry -> inline singleton (df==1)
-	invBitsetFlag    = uint32(1 << 31) // offset bit31=1 in invMultiMeta -> bitset index
-	invWordMinDFBase = uint32(512)
-	invWordMinLen    = 4
-	invWordMaxLen    = 32
-	invFlagStable    = uint8(1 << 0)
-	invFlagPinned    = uint8(1 << 1)
-	invFlagPrivate   = uint8(1 << 2)
-	invCJKStart      = rune(0x4e00)
-	invCJKEnd        = rune(0x9fff)
-	invDirBuckets    = 4096
-	invMaxPairChunk  = 500_000 // ~4.0 MiB max transient pair buffer reused across tables
+	invInlineFlag          = uint32(1 << 31) // val bit31=1 in invCompactEntry -> inline singleton (df==1)
+	invBitsetFlag          = uint32(1 << 31) // offset bit31=1 in invMultiMeta -> bitset index
+	invMaxDocsHard         = (1 << 30) - 1   // inline (docID<<1)|inAnchor fits in 31 bits
+	invMaxPostingBytesHard = (1 << 31) - 1   // invMultiMeta.offset reserves bit31 for invBitsetFlag
+	invMaxMultiEntriesHard = (1 << 31) - 1   // invCompactEntry.val reserves bit31 for invInlineFlag
+	invMaxBitsetsHard      = (1 << 31) - 1   // invMultiMeta.offset bitset index fits in 31 bits
+	invWordMinDFBase       = uint32(512)
+	invWordMinLen          = 4
+	invWordMaxLen          = 32
+	invFlagStable          = uint8(1 << 0)
+	invFlagPinned          = uint8(1 << 1)
+	invFlagPrivate         = uint8(1 << 2)
+	invCJKStart            = rune(0x4e00)
+	invCJKEnd              = rune(0x9fff)
+	invDirBuckets          = 4096
+	invMaxPairChunk        = 500_000 // ~4.0 MiB max transient pair buffer reused across tables
+)
+
+var (
+	errInvIndexLimitExceeded = errors.New("recall live index bit-width limit exceeded")
+	// Production defaults equal the exact hard bit-width ceilings; overridable in tests.
+	invMaxDocsLimit         uint64 = invMaxDocsHard
+	invMaxPostingBytesLimit uint64 = invMaxPostingBytesHard
 )
 
 // invCompactEntry is an 8-byte, pointer-free sorted dictionary entry.
@@ -161,7 +176,7 @@ func (t *invWordTable) lookup(word string) (invWordSlot, bool) {
 	if len(t.slots) == 0 || len(word) < invWordMinLen || len(word) > invWordMaxLen {
 		return invWordSlot{}, false
 	}
-	h := fnv1aString(word)
+	h := fnv1a(word)
 	pos := uint32(h) & t.mask
 	for {
 		s := t.slots[pos]
@@ -187,14 +202,14 @@ func (t *invWordTable) setWordBit(word []byte, docID uint32) {
 	if len(t.slots) == 0 || len(word) < invWordMinLen || len(word) > invWordMaxLen {
 		return
 	}
-	h := fnv1aBytes(word)
+	h := fnv1a(word)
 	pos := uint32(h) & t.mask
 	for {
 		s := t.slots[pos]
 		if s.hash == 0 {
 			return
 		}
-		if s.hash == h && int(s.keyLen) == len(word) && bytesEqualSlice(t.keyArena[s.keyOff:s.keyOff+uint32(s.keyLen)], word) {
+		if s.hash == h && int(s.keyLen) == len(word) && bytes.Equal(t.keyArena[s.keyOff:s.keyOff+uint32(s.keyLen)], word) {
 			t.bitsets[int(s.bitsetIdx)*t.bitsetWords+int(docID>>6)] |= uint64(1) << (docID & 63)
 			return
 		}
@@ -221,10 +236,11 @@ type recallLiveInvertedIndex struct {
 	excluded    excludedContactSet
 	entityNames map[string][]string
 
-	docs        []*entry.Entry
-	docFlags    []uint8
-	publicCount uint32
-	totalDocs   uint32
+	docs           []*entry.Entry
+	docFlags       []uint8
+	publicCount    uint32
+	totalDocs      uint32
+	clusterEntries []*entry.Entry // entries in baseState with non-empty Members (incl. blocked at build time)
 
 	idSlots []uint32
 	idMask  uint32
@@ -252,7 +268,7 @@ func (idx *recallLiveInvertedIndex) lookupDocID(id string) (uint32, bool) {
 	if idx == nil || len(idx.idSlots) == 0 || id == "" {
 		return 0, false
 	}
-	pos := uint32(fnv1aString(id)) & idx.idMask
+	pos := uint32(fnv1a(id)) & idx.idMask
 	for {
 		v := idx.idSlots[pos]
 		if v == 0 {
@@ -275,7 +291,7 @@ func mixU32(k uint32) uint32 {
 	return k
 }
 
-func fnv1aString(s string) uint64 {
+func fnv1a[T ~string | ~[]byte](s T) uint64 {
 	const (
 		offset64 = 14695981039346656037
 		prime64  = 1099511628211
@@ -291,39 +307,11 @@ func fnv1aString(s string) uint64 {
 	return h
 }
 
-func fnv1aBytes(b []byte) uint64 {
-	const (
-		offset64 = 14695981039346656037
-		prime64  = 1099511628211
-	)
-	h := uint64(offset64)
-	for _, c := range b {
-		h ^= uint64(c)
-		h *= prime64
-	}
-	if h == 0 {
-		return 1
-	}
-	return h
-}
-
 func nextPow2(n int) int {
 	if n <= 16 {
 		return 16
 	}
 	return 1 << bits.Len(uint(n-1))
-}
-
-func bytesEqualSlice(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func asciiAlnumCode(b byte) uint32 {
@@ -407,17 +395,6 @@ func uvarintLen(v uint32) uint32 {
 	default:
 		return 5
 	}
-}
-
-func putUvarint(dst []byte, v uint32) int {
-	i := 0
-	for v >= 0x80 {
-		dst[i] = byte(v) | 0x80
-		v >>= 7
-		i++
-	}
-	dst[i] = byte(v)
-	return i + 1
 }
 
 // ---------- Token Scanners (Zero Allocations) ----------
@@ -552,12 +529,12 @@ func buildCompactPostingTable(
 	hasAnchor bool,
 	pairBuf *[]uint64,
 	scanFn func(s string, emit func(key uint32)),
-) (invPostingTable, bool) {
+) (invPostingTable, bool, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return invPostingTable{}, false
+		return invPostingTable{}, false, nil
 	}
 	if len(docs) == 0 {
-		return invPostingTable{publicCount: publicCount, hasAnchor: hasAnchor, dirShift: dirShift}, true
+		return invPostingTable{publicCount: publicCount, hasAnchor: hasAnchor, dirShift: dirShift}, true, nil
 	}
 
 	// Pass 0: zero-allocation histogram & total pair count across 256 contiguous key bins.
@@ -570,7 +547,7 @@ func buildCompactPostingTable(
 	}
 	for i, e := range docs {
 		if i&255 == 0 && ctx != nil && ctx.Err() != nil {
-			return invPostingTable{}, false
+			return invPostingTable{}, false, nil
 		}
 		mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], e, nil, nil, entityNames)
 		for _, s := range mt.Anchors {
@@ -587,10 +564,10 @@ func buildCompactPostingTable(
 		}
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return invPostingTable{}, false
+		return invPostingTable{}, false, nil
 	}
 	if totalPairs == 0 {
-		return invPostingTable{publicCount: publicCount, hasAnchor: hasAnchor, dirShift: dirShift}, true
+		return invPostingTable{publicCount: publicCount, hasAnchor: hasAnchor, dirShift: dirShift}, true, nil
 	}
 
 	// Group contiguous histogram bins into bounded chunks (<= invMaxPairChunk pairs each).
@@ -655,7 +632,7 @@ func buildCompactPostingTable(
 
 	for rngIdx, rng := range ranges {
 		if ctx != nil && ctx.Err() != nil {
-			return invPostingTable{}, false
+			return invPostingTable{}, false, nil
 		}
 		buf = buf[:0]
 		curAllBins = len(ranges) == 1
@@ -663,7 +640,7 @@ func buildCompactPostingTable(
 		curHiBin = rng.hiBin
 		for i, e := range docs {
 			if i&255 == 0 && ctx != nil && ctx.Err() != nil {
-				return invPostingTable{}, false
+				return invPostingTable{}, false, nil
 			}
 			curDocID = uint32(i)
 			mt := memsrc.ExtractRecallMatchText(aBuf[:0], bBuf[:0], e, nil, nil, entityNames)
@@ -683,13 +660,13 @@ func buildCompactPostingTable(
 			}
 		}
 		if ctx != nil && ctx.Err() != nil {
-			return invPostingTable{}, false
+			return invPostingTable{}, false, nil
 		}
 
 		// In-place sort (zero extra allocations).
 		slices.Sort(buf)
 		if ctx != nil && ctx.Err() != nil {
-			return invPostingTable{}, false
+			return invPostingTable{}, false, nil
 		}
 
 		// First linear pass over sorted chunk: count unique keys, multi terms, exact posting bytes, bitsets.
@@ -756,6 +733,19 @@ func buildCompactPostingTable(
 			}
 			return est
 		}
+		if uint64(len(multi))+uint64(chunkMulti) > invMaxMultiEntriesHard {
+			return invPostingTable{}, false, fmt.Errorf("%w: multi entries %d exceeds %d",
+				errInvIndexLimitExceeded, uint64(len(multi))+uint64(chunkMulti), invMaxMultiEntriesHard)
+		}
+		if uint64(len(postings))+uint64(chunkPostBytes) > invMaxPostingBytesLimit {
+			return invPostingTable{}, false, fmt.Errorf("%w: postings bytes %d exceeds %d",
+				errInvIndexLimitExceeded, uint64(len(postings))+uint64(chunkPostBytes), invMaxPostingBytesLimit)
+		}
+		bsBaseIdx := len(bitsets) / max(bitsetWords, 1)
+		if uint64(bsBaseIdx)+uint64(chunkBitsets) > invMaxBitsetsHard {
+			return invPostingTable{}, false, fmt.Errorf("%w: bitsets %d exceeds %d",
+				errInvIndexLimitExceeded, uint64(bsBaseIdx)+uint64(chunkBitsets), invMaxBitsetsHard)
+		}
 		if cap(entries)-len(entries) < chunkKeys {
 			next := make([]invCompactEntry, len(entries), estCap(len(entries), chunkKeys))
 			copy(next, entries)
@@ -769,13 +759,16 @@ func buildCompactPostingTable(
 		postBase := len(postings)
 		if chunkPostBytes > 0 {
 			if cap(postings)-len(postings) < chunkPostBytes {
-				next := make([]byte, len(postings), estCap(len(postings), chunkPostBytes))
+				nextCap := estCap(len(postings), chunkPostBytes)
+				if uint64(nextCap) > invMaxPostingBytesLimit {
+					nextCap = int(invMaxPostingBytesLimit)
+				}
+				next := make([]byte, len(postings), nextCap)
 				copy(next, postings)
 				postings = next
 			}
 			postings = postings[:postBase+chunkPostBytes]
 		}
-		bsBaseIdx := len(bitsets) / max(bitsetWords, 1)
 		if chunkBitsets > 0 {
 			bsNeed := chunkBitsets * bitsetWords
 			bsOldLen := len(bitsets)
@@ -874,14 +867,14 @@ func buildCompactPostingTable(
 							v |= 1
 						}
 					}
-					postOff += putUvarint(postings[postOff:], v)
+					postOff += binary.PutUvarint(postings[postOff:], uint64(v))
 				}
 			}
 		}
 	}
 
 	if ctx != nil && ctx.Err() != nil {
-		return invPostingTable{}, false
+		return invPostingTable{}, false, nil
 	}
 
 	// Build 12-bit prefix directory (16 KB) for O(log(N/4096)) lookup.
@@ -903,7 +896,7 @@ func buildCompactPostingTable(
 		bitsetWords: bitsetWords,
 		publicCount: publicCount,
 		hasAnchor:   hasAnchor,
-	}, true
+	}, true, nil
 }
 
 // buildFrequentASCIIWords uses Misra-Gries heavy-hitter sketching (bounded to
@@ -1044,7 +1037,7 @@ func buildFrequentASCIIWords(
 		}
 		off := uint32(len(keyArena))
 		keyArena = append(keyArena, k...)
-		h := fnv1aString(k)
+		h := fnv1a(k)
 		pos := uint32(h) & mask
 		for slots[pos].hash != 0 {
 			pos = (pos + 1) & mask
@@ -1104,8 +1097,19 @@ func buildRecallLiveIndexCtx(
 	excluded excludedContactSet,
 	snapSeq, deltaGen, buildGen uint64,
 ) *recallLiveInvertedIndex {
+	idx, _ := buildRecallLiveIndexCtxErr(ctx, st, entityNames, excluded, snapSeq, deltaGen, buildGen)
+	return idx
+}
+
+func buildRecallLiveIndexCtxErr(
+	ctx context.Context,
+	st *store.State,
+	entityNames map[string][]string,
+	excluded excludedContactSet,
+	snapSeq, deltaGen, buildGen uint64,
+) (*recallLiveInvertedIndex, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return nil
+		return nil, nil
 	}
 	idx := &recallLiveInvertedIndex{
 		baseState:   st,
@@ -1116,17 +1120,21 @@ func buildRecallLiveIndexCtx(
 		entityNames: entityNames,
 	}
 	if st == nil || len(st.Entries) == 0 {
-		return idx
+		return idx, nil
 	}
 
 	pubDocs := make([]*entry.Entry, 0, len(st.Entries))
 	var privDocs []*entry.Entry
+	var clusterEntries []*entry.Entry
 	scanned := 0
 	for _, e := range st.Entries {
 		if scanned&255 == 0 && ctx != nil && ctx.Err() != nil {
-			return nil
+			return nil, nil
 		}
 		scanned++
+		if e != nil && len(e.Members) > 0 {
+			clusterEntries = append(clusterEntries, e)
+		}
 		cls, ok := liveEligibleEntryClass(st, e, entityNames, excluded, true)
 		if !ok {
 			continue
@@ -1138,7 +1146,13 @@ func buildRecallLiveIndexCtx(
 		}
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return nil
+		return nil, nil
+	}
+	idx.clusterEntries = clusterEntries
+
+	totalCount := uint64(len(pubDocs)) + uint64(len(privDocs))
+	if totalCount > invMaxDocsLimit {
+		return nil, fmt.Errorf("%w: document count %d exceeds %d", errInvIndexLimitExceeded, totalCount, invMaxDocsLimit)
 	}
 
 	sort.Slice(pubDocs, func(i, j int) bool { return pubDocs[i].ID < pubDocs[j].ID })
@@ -1151,7 +1165,7 @@ func buildRecallLiveIndexCtx(
 	idx.publicCount = publicCount
 	idx.totalDocs = totalDocs
 	if totalDocs == 0 {
-		return idx
+		return idx, nil
 	}
 
 	flags := make([]uint8, totalDocs)
@@ -1170,7 +1184,7 @@ func buildRecallLiveIndexCtx(
 			f |= invFlagPrivate
 		}
 		flags[i] = f
-		pos := uint32(fnv1aString(e.ID)) & idMask
+		pos := uint32(fnv1a(e.ID)) & idMask
 		for idSlots[pos] != 0 {
 			pos = (pos + 1) & idMask
 		}
@@ -1194,70 +1208,53 @@ func buildRecallLiveIndexCtx(
 	// (<= ~4 MiB) so transient build allocations never stack.
 	var pairBuf []uint64
 	var ok bool
-	idx.cjkBigrams, ok = buildCompactPostingTable(ctx, docs, entityNames, publicCount, bitsetThresh, bitsetWords, 18, 22, true, &pairBuf, scanCJKOnly)
+	var err error
+	idx.cjkBigrams, ok, err = buildCompactPostingTable(ctx, docs, entityNames, publicCount, bitsetThresh, bitsetWords, 18, 22, true, &pairBuf, scanCJKOnly)
 	if !ok {
-		return nil
+		return nil, err
 	}
-	idx.asciiTrigrams, ok = buildCompactPostingTable(ctx, docs, entityNames, publicCount, bitsetThresh, bitsetWords, 12, 16, false, &pairBuf, scanASCIITrigramsOnly)
+	idx.asciiTrigrams, ok, err = buildCompactPostingTable(ctx, docs, entityNames, publicCount, bitsetThresh, bitsetWords, 12, 16, false, &pairBuf, scanASCIITrigramsOnly)
 	if !ok {
-		return nil
+		return nil, err
 	}
 	var shortWordBuf [invWordMaxLen]byte
-	idx.asciiShort, ok = buildCompactPostingTable(ctx, docs, entityNames, publicCount, bitsetThresh, bitsetWords, 6, 10, true, &pairBuf, func(s string, emit func(uint32)) {
+	idx.asciiShort, ok, err = buildCompactPostingTable(ctx, docs, entityNames, publicCount, bitsetThresh, bitsetWords, 6, 10, true, &pairBuf, func(s string, emit func(uint32)) {
 		scanASCIIWordsOnly(s, &shortWordBuf, emit, nil)
 	})
 	if !ok {
-		return nil
+		return nil, err
 	}
 	pairBuf = nil
 	idx.asciiWords, ok = buildFrequentASCIIWords(ctx, docs, entityNames, publicCount, wordMinDF, bitsetWords)
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	return idx
+	return idx, nil
 }
 
 func excludedContactSetsEqual(a, b excludedContactSet) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, va := range a {
-		if vb, ok := b[k]; !ok || va != vb {
-			return false
-		}
-	}
-	return true
+	return maps.Equal(a, b)
 }
 
 func entityNameLookupsEqual(a, b map[string][]string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, va := range a {
-		vb, ok := b[k]
-		if !ok || len(va) != len(vb) {
-			return false
-		}
-		for i := range va {
-			if va[i] != vb[i] {
-				return false
-			}
-		}
-	}
-	return true
+	return maps.EqualFunc(a, b, slices.Equal)
 }
 
 func (idx *recallLiveInvertedIndex) diffForState(
+	ctx context.Context,
 	st *store.State,
 	excluded excludedContactSet,
 	entityNames map[string][]string,
-) *liveIndexStateDiff {
+) (*liveIndexStateDiff, bool) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false
+	}
 	idx.diffMu.Lock()
 	if c := idx.diffCache; c != nil && c.targetState == st &&
 		excludedContactSetsEqual(c.excluded, excluded) &&
 		entityNameLookupsEqual(c.entityNames, entityNames) {
 		idx.diffMu.Unlock()
-		return c
+		return c, true
 	}
 	idx.diffMu.Unlock()
 
@@ -1287,7 +1284,12 @@ func (idx *recallLiveInvertedIndex) diffForState(
 		if st == idx.baseState && excludedSame && entitySame {
 			// Exact match; nothing changed.
 		} else if !entitySame {
+			scanned := 0
 			for id, cur := range st.Entries {
+				if scanned&255 == 0 && ctx != nil && ctx.Err() != nil {
+					return nil, false
+				}
+				scanned++
 				if cur == nil {
 					continue
 				}
@@ -1297,6 +1299,9 @@ func (idx *recallLiveInvertedIndex) diffForState(
 				changed = append(changed, cur)
 			}
 			for i, e := range idx.docs {
+				if i&255 == 0 && ctx != nil && ctx.Err() != nil {
+					return nil, false
+				}
 				if st.Entries[e.ID] == nil {
 					addSup(uint32(i))
 				}
@@ -1304,7 +1309,12 @@ func (idx *recallLiveInvertedIndex) diffForState(
 		} else {
 			unchanged := 0
 			replaced := 0
+			scanned := 0
 			for id, cur := range st.Entries {
+				if scanned&255 == 0 && ctx != nil && ctx.Err() != nil {
+					return nil, false
+				}
+				scanned++
 				if basePtr, ok := baseEntries[id]; ok {
 					if basePtr == cur {
 						unchanged++
@@ -1330,8 +1340,48 @@ func (idx *recallLiveInvertedIndex) diffForState(
 			}
 			if unchanged+replaced < len(baseEntries) {
 				for i, e := range idx.docs {
+					if i&255 == 0 && ctx != nil && ctx.Err() != nil {
+						return nil, false
+					}
 					if st.Entries[e.ID] != e {
 						addSup(uint32(i))
+					}
+				}
+			}
+			// Re-evaluate cluster parents whose pointer stayed identical while any
+			// direct member changed pointer or contact-exclusion status.
+			if len(idx.clusterEntries) > 0 {
+				for i, p := range idx.clusterEntries {
+					if i&255 == 0 && ctx != nil && ctx.Err() != nil {
+						return nil, false
+					}
+					if p == nil || st.Entries[p.ID] != p {
+						continue
+					}
+					memberChanged := false
+					for _, mid := range p.Members {
+						baseMem := baseEntries[mid]
+						curMem := st.Entries[mid]
+						if baseMem != curMem {
+							memberChanged = true
+							break
+						}
+						if !excludedSame && curMem != nil &&
+							excluded.matchEntry(curMem) != idx.excluded.matchEntry(curMem) {
+							memberChanged = true
+							break
+						}
+					}
+					if !memberChanged {
+						continue
+					}
+					oldDoc, wasIdx := idx.lookupDocID(p.ID)
+					if wasIdx {
+						addSup(oldDoc)
+					}
+					alreadyAdded := !excludedSame && !wasIdx && !excluded.matchEntry(p) && idx.excluded.matchEntry(p)
+					if !alreadyAdded {
+						changed = append(changed, p)
 					}
 				}
 			}
@@ -1348,7 +1398,7 @@ func (idx *recallLiveInvertedIndex) diffForState(
 	idx.diffMu.Lock()
 	idx.diffCache = diff
 	idx.diffMu.Unlock()
-	return diff
+	return diff, true
 }
 
 // ---------- Query Execution ----------
@@ -1356,10 +1406,9 @@ func (idx *recallLiveInvertedIndex) diffForState(
 type invTokenMode uint8
 
 const (
-	invModeMissing      invTokenMode = iota
-	invModeExactTable                // exact slot in cjkBigrams or asciiShort
-	invModeVerified                  // verified doc list + optional wordBitset
-	invModeFallbackScan              // rare exotic token (e.g. non-CJK Unicode / 2-char non-word entity)
+	invModeMissing    invTokenMode = iota
+	invModeExactTable              // exact slot in cjkBigrams or asciiShort
+	invModeVerified                // verified doc list + optional wordBitset
 )
 
 type invVerifiedDoc struct {
@@ -1385,6 +1434,30 @@ func bitsetTest(bs []uint64, bsBase int, docID uint32) bool {
 	return (bs[bsBase+int(docID>>6)] & (uint64(1) << (docID & 63))) != 0
 }
 
+func forEachBitsetDoc(
+	bitsets []uint64,
+	bsBase, bsWords int,
+	docLimit uint32,
+	fn func(docID uint32),
+) {
+	maxWord := (int(docLimit) + 63) / 64
+	if maxWord > bsWords {
+		maxWord = bsWords
+	}
+	for w := 0; w < maxWord; w++ {
+		word := bitsets[bsBase+w]
+		for word != 0 {
+			bit := bits.TrailingZeros64(word)
+			word &= word - 1
+			d := uint32(w*64 + bit)
+			if d >= docLimit {
+				return
+			}
+			fn(d)
+		}
+	}
+}
+
 func forEachPosting(
 	tbl *invPostingTable,
 	slot invTermSlot,
@@ -1398,23 +1471,9 @@ func forEachPosting(
 		return
 	}
 	if slot.isBitset() {
-		bsBase := slot.bitsetIndex() * tbl.bitsetWords
-		maxWord := (int(docLimit) + 63) / 64
-		if maxWord > tbl.bitsetWords {
-			maxWord = tbl.bitsetWords
-		}
-		for w := 0; w < maxWord; w++ {
-			word := tbl.bitsets[bsBase+w]
-			for word != 0 {
-				bit := bits.TrailingZeros64(word)
-				word &= word - 1
-				d := uint32(w*64 + bit)
-				if d >= docLimit {
-					return
-				}
-				fn(d, false)
-			}
-		}
+		forEachBitsetDoc(tbl.bitsets, slot.bitsetIndex()*tbl.bitsetWords, tbl.bitsetWords, docLimit, func(d uint32) {
+			fn(d, false)
+		})
 		return
 	}
 	count := int(slot.dfTotal)
@@ -1453,23 +1512,7 @@ func forEachWordBitset(
 	docLimit uint32,
 	fn func(docID uint32),
 ) {
-	bsBase := int(slot.bitsetIdx) * tbl.bitsetWords
-	maxWord := (int(docLimit) + 63) / 64
-	if maxWord > tbl.bitsetWords {
-		maxWord = tbl.bitsetWords
-	}
-	for w := 0; w < maxWord; w++ {
-		word := tbl.bitsets[bsBase+w]
-		for word != 0 {
-			bit := bits.TrailingZeros64(word)
-			word &= word - 1
-			d := uint32(w*64 + bit)
-			if d >= docLimit {
-				return
-			}
-			fn(d)
-		}
-	}
+	forEachBitsetDoc(tbl.bitsets, int(slot.bitsetIdx)*tbl.bitsetWords, tbl.bitsetWords, docLimit, fn)
 }
 
 func singleTokenMatchInSlice(texts []string, tokLower string, isASCII, needBoundary bool) bool {
@@ -1569,6 +1612,7 @@ func decodePostingsToSlice(tbl *invPostingTable, slot invTermSlot, docLimit uint
 }
 
 func (idx *recallLiveInvertedIndex) resolveToken(
+	ctx context.Context,
 	rawTok string,
 	allowLife bool,
 	suppressed map[uint32]struct{},
@@ -1688,6 +1732,9 @@ func (idx *recallLiveInvertedIndex) resolveToken(
 	if nKeys == 0 {
 		var verified []invVerifiedDoc
 		for d := uint32(0); d < docLimit; d++ {
+			if d&255 == 0 && ctx != nil && ctx.Err() != nil {
+				return invResolvedToken{mode: invModeMissing, tokLower: tok, isASCII: isASCII}
+			}
 			if suppressed != nil {
 				if _, skip := suppressed[d]; skip {
 					continue
@@ -1701,7 +1748,7 @@ func (idx *recallLiveInvertedIndex) resolveToken(
 			return invResolvedToken{mode: invModeMissing, tokLower: tok, isASCII: isASCII}
 		}
 		return invResolvedToken{
-			mode:         invModeFallbackScan,
+			mode:         invModeVerified,
 			tokLower:     tok,
 			needBoundary: needBoundary,
 			isASCII:      isASCII,
@@ -1746,8 +1793,19 @@ func (idx *recallLiveInvertedIndex) resolveToken(
 	if maxIntersect > 4 {
 		maxIntersect = 4
 	}
+	// Bitset storage is chosen by dfTotal, whereas refs is sorted by df(allowLife).
+	// Never infer storage type from sort order: use word-wise bitset AND only when
+	// every intersected slot is a bitset; otherwise drive from the smallest-df
+	// non-bitset slot and intersect each remaining slot according to its own type.
+	driverIdx := -1
+	for k := 0; k < maxIntersect; k++ {
+		if !refs[k].slot.isBitset() {
+			driverIdx = k
+			break
+		}
+	}
 	var cands []uint32
-	if refs[0].slot.isBitset() {
+	if driverIdx < 0 {
 		bsWords := refs[0].tbl.bitsetWords
 		maxWord := (int(docLimit) + 63) / 64
 		if maxWord > bsWords {
@@ -1772,9 +1830,13 @@ func (idx *recallLiveInvertedIndex) resolveToken(
 			}
 		}
 	} else {
-		cands = decodePostingsToSlice(refs[0].tbl, refs[0].slot, docLimit, make([]uint32, 0, refs[0].df))
+		driver := refs[driverIdx]
+		cands = decodePostingsToSlice(driver.tbl, driver.slot, docLimit, make([]uint32, 0, driver.df))
 		var scratch, tmp []uint32
-		for k := 1; k < maxIntersect && len(cands) > 0; k++ {
+		for k := 0; k < maxIntersect && len(cands) > 0; k++ {
+			if k == driverIdx {
+				continue
+			}
 			r := refs[k]
 			if r.slot.isBitset() {
 				bsBase := r.slot.bitsetIndex() * r.tbl.bitsetWords
@@ -1948,7 +2010,10 @@ func queryLiveRecallCandidatesWithIndex(
 		if in.State != inv.baseState ||
 			!excludedContactSetsEqual(derived.excluded, inv.excluded) ||
 			!entityNameLookupsEqual(derived.entityNames, inv.entityNames) {
-			diff := inv.diffForState(in.State, derived.excluded, derived.entityNames)
+			diff, ok := inv.diffForState(ctx, in.State, derived.excluded, derived.entityNames)
+			if !ok {
+				return nil, nil
+			}
 			deltaEntries = diff.changedEntries
 			if len(diff.suppressed) > 0 {
 				suppressed = make(map[uint32]struct{}, len(diff.suppressed))
@@ -2053,7 +2118,10 @@ func queryLiveRecallCandidatesWithIndex(
 	var entDF, projDF [16]int
 
 	for i := range qTerms {
-		rt := inv.resolveToken(qTerms[i].Token, allowLife, suppressed, aBuf[:0], bBuf[:0])
+		rt := inv.resolveToken(ctx, qTerms[i].Token, allowLife, suppressed, aBuf[:0], bBuf[:0])
+		if ctx != nil && ctx.Err() != nil {
+			return nil, nil
+		}
 		resolvedTerms[i] = rt
 		d := rt.invDF + extraDF[i]
 		if rt.includesSuppressed {
@@ -2065,7 +2133,10 @@ func queryLiveRecallCandidatesWithIndex(
 		df[i] = d
 	}
 	for i, ent := range ents {
-		rt := inv.resolveToken(ent, allowLife, suppressed, aBuf[:0], bBuf[:0])
+		rt := inv.resolveToken(ctx, ent, allowLife, suppressed, aBuf[:0], bBuf[:0])
+		if ctx != nil && ctx.Err() != nil {
+			return nil, nil
+		}
 		resolvedEnts[i] = rt
 		d := rt.invDF + extraEntDF[i]
 		if rt.includesSuppressed {
@@ -2077,7 +2148,10 @@ func queryLiveRecallCandidatesWithIndex(
 		entDF[i] = d
 	}
 	for i, pr := range projs {
-		rt := inv.resolveToken(pr, allowLife, suppressed, aBuf[:0], bBuf[:0])
+		rt := inv.resolveToken(ctx, pr, allowLife, suppressed, aBuf[:0], bBuf[:0])
+		if ctx != nil && ctx.Err() != nil {
+			return nil, nil
+		}
 		resolvedProjs[i] = rt
 		d := rt.invDF + extraProjDF[i]
 		if rt.includesSuppressed {
@@ -2228,15 +2302,6 @@ func queryLiveRecallCandidatesWithIndex(
 						slot.bodyMask |= bit
 					}
 				}
-			case invModeFallbackScan:
-				for _, vd := range rt.verified {
-					slot := acc.getOrInsert(vd.docID)
-					if vd.inAnchor {
-						slot.anchorMask |= bit
-					} else {
-						slot.bodyMask |= bit
-					}
-				}
 			}
 		}
 
@@ -2272,15 +2337,6 @@ func queryLiveRecallCandidatesWithIndex(
 						}
 					})
 				}
-				for _, vd := range rt.verified {
-					slot := acc.getOrInsert(vd.docID)
-					if isEnt {
-						slot.entMask |= idxBit
-					} else {
-						slot.projMask |= idxBit
-					}
-				}
-			case invModeFallbackScan:
 				for _, vd := range rt.verified {
 					slot := acc.getOrInsert(vd.docID)
 					if isEnt {

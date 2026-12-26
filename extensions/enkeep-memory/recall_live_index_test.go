@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
 	"math/bits"
 	"math/rand"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
@@ -276,45 +279,15 @@ func assertLiveRecallParity(
 	wantItems []memsrc.RecallItem, wantStats *memsrc.RecallCorpusStats,
 ) {
 	t.Helper()
-	if (gotStats == nil) != (wantStats == nil) {
-		t.Fatalf("%s: stats nil mismatch got=%v want=%v", label, gotStats != nil, wantStats != nil)
-	}
-	if gotStats != nil {
-		if gotStats.TotalDocs != wantStats.TotalDocs {
-			t.Fatalf("%s: TotalDocs got=%d want=%d", label, gotStats.TotalDocs, wantStats.TotalDocs)
-		}
-		if len(gotStats.TermDF) != len(wantStats.TermDF) {
-			t.Fatalf("%s: TermDF len got=%d want=%d", label, len(gotStats.TermDF), len(wantStats.TermDF))
-		}
-		for i := range wantStats.TermDF {
-			if gotStats.TermDF[i] != wantStats.TermDF[i] {
-				t.Fatalf("%s: TermDF[%d] got=%d want=%d", label, i, gotStats.TermDF[i], wantStats.TermDF[i])
-			}
-		}
-		if len(gotStats.EntityDF) != len(wantStats.EntityDF) {
-			t.Fatalf("%s: EntityDF len got=%d want=%d", label, len(gotStats.EntityDF), len(wantStats.EntityDF))
-		}
-		for k, wv := range wantStats.EntityDF {
-			if gotStats.EntityDF[k] != wv {
-				t.Fatalf("%s: EntityDF[%q] got=%d want=%d", label, k, gotStats.EntityDF[k], wv)
-			}
-		}
-		if len(gotStats.ProjectDF) != len(wantStats.ProjectDF) {
-			t.Fatalf("%s: ProjectDF len got=%d want=%d", label, len(gotStats.ProjectDF), len(wantStats.ProjectDF))
-		}
-		for k, wv := range wantStats.ProjectDF {
-			if gotStats.ProjectDF[k] != wv {
-				t.Fatalf("%s: ProjectDF[%q] got=%d want=%d", label, k, gotStats.ProjectDF[k], wv)
-			}
-		}
+	if !reflect.DeepEqual(gotStats, wantStats) {
+		t.Fatalf("%s: stats mismatch\n got=%+v\nwant=%+v", label, gotStats, wantStats)
 	}
 	if len(gotItems) != len(wantItems) {
 		t.Fatalf("%s: item count got=%d want=%d", label, len(gotItems), len(wantItems))
 	}
 	for i := range wantItems {
-		if gotItems[i].ID != wantItems[i].ID || gotItems[i].Rank != wantItems[i].Rank || gotItems[i].Text != wantItems[i].Text {
-			t.Fatalf("%s: item[%d] mismatch got=(%s rank=%d) want=(%s rank=%d)",
-				label, i, gotItems[i].ID, gotItems[i].Rank, wantItems[i].ID, wantItems[i].Rank)
+		if !reflect.DeepEqual(gotItems[i], wantItems[i]) {
+			t.Fatalf("%s: item[%d] mismatch\n got=%+v\nwant=%+v", label, i, gotItems[i], wantItems[i])
 		}
 	}
 }
@@ -334,9 +307,9 @@ func TestRecallLiveIndex_Differential10kParity(t *testing.T) {
 		rareCJK[i] = synthCJKWord(rune(0x7400+i*9), 3+i%3)
 	}
 	asciiCommon := []string{"routine", "config", "system", "deploy", "api", "db", "v2", "go", "ops", "cli-tool", "sub_task", "svc:prod"}
-	asciiRare := []string{"quasar", "zephyr", "obsidian", "subroutine", "redeployment", "k8s-mesh", "grpc_proxy", "v3:canary", "xz", "q9", "café", "テスト", "αβ"}
+	asciiRare := []string{"quasar", "zephyr", "obsidian", "subroutine", "redeployment", "k8s-mesh", "grpc_proxy", "v3:canary", "xz", "q9", "café", "テスト", "αβ", "pvxq", "pvxr"}
 
-	entries := make(map[string]*entry.Entry, 1200)
+	entries := make(map[string]*entry.Entry, 1850)
 	contacts := map[string]*entry.Contact{
 		"person:c1": {Person: "person:c1", Name: "Alice Chen", Aliases: []string{"Alice", cjkPool[0]}},
 		"person:c2": {Person: "person:c2", Name: "Bob Lin", Aliases: []string{"Bob", rareCJK[0]}},
@@ -388,9 +361,13 @@ func TestRecallLiveIndex_Differential10kParity(t *testing.T) {
 			person = "person:ex"
 		}
 		dom := domains[rng.Intn(len(domains))]
+		var members []string
+		if i >= 20 && i < 60 {
+			members = []string{fmt.Sprintf("diff-%04d", i-20)}
+		}
 		e := &entry.Entry{
 			ID: id, Facet: facets[rng.Intn(len(facets))], Status: statuses[rng.Intn(len(statuses))],
-			Domain: dom, Text: b.String(), TaskHint: taskHint, Object: obj, Person: person,
+			Domain: dom, Text: b.String(), TaskHint: taskHint, Object: obj, Person: person, Members: members,
 			Pinned:     rng.Intn(10) == 0,
 			ActiveDays: []string{"2026-12-10", "2026-12-14"}, Sessions: 2, Count: 2,
 			Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
@@ -400,6 +377,40 @@ func TestRecallLiveIndex_Differential10kParity(t *testing.T) {
 			e.Part = entry.PartFact
 		}
 		entries[id] = e
+	}
+	// Private-skewed trigram ("pvx"): 600 owner-private life entries push "pvx"
+	// past bitsetThresh while public DF stays low, exercising mixed bitset +
+	// inline/varint intersection on non-owner queries for "pvxq" and "pvxr".
+	for i := 0; i < 600; i++ {
+		id := fmt.Sprintf("priv-skew-%04d", i)
+		entries[id] = &entry.Entry{
+			ID: id, Facet: entry.World, Status: entry.Stable, Domain: "life",
+			Text:       "000zzz pvxzzz private skew filler",
+			ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+			Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		}
+	}
+	entries["pub-skew-inline"] = &entry.Entry{
+		ID: "pub-skew-inline", Facet: entry.World, Status: entry.Stable, Domain: "work",
+		Text:       "pvxq public target inline",
+		ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+		Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+		Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+	}
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("pub-skew-var-%02d", i)
+		txt := "qqqvxr filler"
+		if i == 0 {
+			txt = "pvxr public target varint"
+		}
+		entries[id] = &entry.Entry{
+			ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+			Text:       txt,
+			ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+			Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		}
 	}
 
 	st := &store.State{Entries: entries, Contacts: contacts}
@@ -466,16 +477,51 @@ func TestRecallLiveIndex_RandomMutationsAndSnapshotSwapParity(t *testing.T) {
 	words := []string{"alpha", "bravo", "charlie", "routine", "deploy", "k8s-mesh", "go", "v2"}
 
 	makeState := func(n int) *store.State {
-		entries := make(map[string]*entry.Entry, n)
+		entries := make(map[string]*entry.Entry, n+620)
 		for i := 0; i < n; i++ {
 			id := fmt.Sprintf("mut-%04d", i)
+			var person string
+			if i < 20 {
+				person = "person:p1"
+			}
 			entries[id] = &entry.Entry{
 				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Person:     person,
 				Text:       rareCJK[i%len(rareCJK)] + " " + words[i%len(words)] + fmt.Sprintf(" item %d", i),
 				ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
 				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
 				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
 			}
+		}
+		// Cluster entries whose pointers remain unchanged while members mut-0000..mut-0039 mutate.
+		for i := 0; i < 20; i++ {
+			id := fmt.Sprintf("cluster-%02d", i)
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Text:       rareCJK[i%len(rareCJK)] + " " + words[i%len(words)] + fmt.Sprintf(" cluster %d", i),
+				Members:    []string{fmt.Sprintf("mut-%04d", i), fmt.Sprintf("mut-%04d", i+20)},
+				ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+		}
+		// Private-skewed trigram entries so "skw" is a bitset while public DF stays low.
+		for i := 0; i < 600; i++ {
+			id := fmt.Sprintf("priv-mut-%04d", i)
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "life",
+				Text:       "skwzzz private skew entry",
+				ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+		}
+		entries["pub-mut-skew"] = &entry.Entry{
+			ID: "pub-mut-skew", Facet: entry.World, Status: entry.Stable, Domain: "work",
+			Text:       "skwq " + rareCJK[0],
+			ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+			Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
 		}
 		return &store.State{
 			Entries: entries,
@@ -499,7 +545,7 @@ func TestRecallLiveIndex_RandomMutationsAndSnapshotSwapParity(t *testing.T) {
 		nextContacts := maps.Clone(curState.Contacts)
 		nextState := &store.State{Entries: nextEntries, Contacts: nextContacts}
 
-		op := rng.Intn(6)
+		op := rng.Intn(7)
 		switch op {
 		case 0: // Add new entry
 			id := fmt.Sprintf("mut-%04d", nextID)
@@ -511,15 +557,23 @@ func TestRecallLiveIndex_RandomMutationsAndSnapshotSwapParity(t *testing.T) {
 				Last: "2026-12-25", Updated: "2026-12-25T10:00:00Z",
 				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-25"}},
 			}
-		case 1: // Withdraw (mark wrong) via cloned entry
-			id := fmt.Sprintf("mut-%04d", rng.Intn(nextID))
+		case 1: // Withdraw (mark wrong) via cloned entry (bias toward cluster members)
+			target := rng.Intn(nextID)
+			if rng.Intn(2) == 0 {
+				target = rng.Intn(40)
+			}
+			id := fmt.Sprintf("mut-%04d", target)
 			if e := nextEntries[id]; e != nil {
 				cp := e.Clone()
 				cp.Verdicts = append(cp.Verdicts, entry.Verdict{Mark: "wrong", At: "2026-12-25T10:00:00Z"})
 				nextEntries[id] = cp
 			}
-		case 2: // Restore entry via cloned entry
-			id := fmt.Sprintf("mut-%04d", rng.Intn(nextID))
+		case 2: // Restore entry via cloned entry (bias toward cluster members)
+			target := rng.Intn(nextID)
+			if rng.Intn(2) == 0 {
+				target = rng.Intn(40)
+			}
+			id := fmt.Sprintf("mut-%04d", target)
 			if e := nextEntries[id]; e != nil {
 				cp := e.Clone()
 				cp.Status = entry.Stable
@@ -528,10 +582,18 @@ func TestRecallLiveIndex_RandomMutationsAndSnapshotSwapParity(t *testing.T) {
 				nextEntries[id] = cp
 			}
 		case 3: // Hard delete from map
-			id := fmt.Sprintf("mut-%04d", rng.Intn(nextID))
+			target := rng.Intn(nextID)
+			if rng.Intn(3) == 0 {
+				target = rng.Intn(40)
+			}
+			id := fmt.Sprintf("mut-%04d", target)
 			delete(nextEntries, id)
-		case 4: // Flip domain between work / life / health
-			id := fmt.Sprintf("mut-%04d", rng.Intn(nextID))
+		case 4: // Flip domain between work / life / health (bias toward cluster members)
+			target := rng.Intn(nextID)
+			if rng.Intn(2) == 0 {
+				target = rng.Intn(40)
+			}
+			id := fmt.Sprintf("mut-%04d", target)
 			if e := nextEntries[id]; e != nil {
 				cp := e.Clone()
 				doms := []string{"work", "life", "health"}
@@ -546,6 +608,13 @@ func TestRecallLiveIndex_RandomMutationsAndSnapshotSwapParity(t *testing.T) {
 				c.PortraitTier = "excluded"
 			}
 			nextContacts["person:p1"] = &c
+		case 6: // Mutate a cluster member's deleted flag while parent pointer stays unchanged
+			id := fmt.Sprintf("mut-%04d", rng.Intn(40))
+			if e := nextEntries[id]; e != nil {
+				cp := e.Clone()
+				cp.Deleted = !cp.Deleted
+				nextEntries[id] = cp
+			}
 		}
 
 		curState = nextState
@@ -559,11 +628,15 @@ func TestRecallLiveIndex_RandomMutationsAndSnapshotSwapParity(t *testing.T) {
 
 		// Run 4 queries immediately after mutation (without rebuilding inv!) and verify exact parity.
 		for q := 0; q < 4; q++ {
+			queryStr := rareCJK[rng.Intn(len(rareCJK))] + " " + words[rng.Intn(len(words))]
+			if q == 3 {
+				queryStr = "skwq " + rareCJK[0]
+			}
 			req := memsrc.RecallRequest{
 				Trigger:             memsrc.RecallTriggerTurnOpen,
 				Domain:              memsrc.WireDomainWork,
 				IsOwnerPrivateSpace: rng.Intn(2) == 0,
-				Query:               rareCJK[rng.Intn(len(rareCJK))] + " " + words[rng.Intn(len(words))],
+				Query:               queryStr,
 			}
 			if rng.Intn(3) == 0 {
 				req.ExitQuarantine = testExitQuarantine(t, fmt.Sprintf("mut-%04d", rng.Intn(nextID)))
@@ -1077,5 +1150,637 @@ func TestRecallLiveIndex_ConcurrentQueriesDuringRebuild(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatal(err)
+	}
+}
+
+// TestRecallLiveIndex_Bug1_NonOwnerMixedBitsetAndVarintInline reproduces both
+// non-owner mixed-storage failure modes where private entries push one key past
+// bitsetThresh while another key stays inline or varint-encoded:
+//   - Scenario A: varint posting offset > 0 previously panicked when indexed as a bitset.
+//   - Scenario B: inline df==1 (offset==0) previously masked against bitsets[0] and dropped matches.
+func TestRecallLiveIndex_Bug1_NonOwnerMixedBitsetAndVarintInline(t *testing.T) {
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+
+	t.Run("scenario_A_bitset_plus_varint_no_panic", func(t *testing.T) {
+		entries := make(map[string]*entry.Entry, 670)
+		for i := 0; i < 600; i++ {
+			id := fmt.Sprintf("priv-%04d", i)
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "life",
+				Text:       "abczzz private filler",
+				ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+		}
+		for i := 0; i < 20; i++ {
+			id := fmt.Sprintf("pub-bcd-%02d", i)
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Text:       "qqqbcd public filler",
+				ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+		}
+		for i := 0; i < 40; i++ {
+			id := fmt.Sprintf("pub-pad-%02d", i)
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Text:       fmt.Sprintf("aa%02d padding token %d", i%10, i),
+				ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+		}
+		entries["pub-target"] = &entry.Entry{
+			ID: "pub-target", Facet: entry.World, Status: entry.Stable, Domain: "work",
+			Text:       "abcd target note",
+			ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+			Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		}
+
+		st := &store.State{Entries: entries}
+		in := RecallProjectionInputs{State: st}
+		derived := buildRecallSnapshotDerived(in, recallSnapshotKey{state: st})
+		inv := buildRecallLiveIndexCtx(context.Background(), st, derived.entityNames, derived.excluded, 1, 0, 1)
+
+		// Verify precondition: "abc" is a bitset with dfPublic=1, "bcd" is non-bitset varint with offset > 0.
+		sABC, ok1 := inv.asciiTrigrams.lookup(uint32('a')<<16 | uint32('b')<<8 | uint32('c'))
+		sBCD, ok2 := inv.asciiTrigrams.lookup(uint32('b')<<16 | uint32('c')<<8 | uint32('d'))
+		if !ok1 || !sABC.isBitset() || sABC.dfPublic != 1 || !ok2 || sBCD.isBitset() || sBCD.isInline || sBCD.offset == 0 {
+			t.Fatalf("precondition failed: sABC=%+v ok=%v sBCD=%+v ok=%v", sABC, ok1, sBCD, ok2)
+		}
+
+		req := memsrc.RecallRequest{
+			Trigger:             memsrc.RecallTriggerTurnOpen,
+			Domain:              memsrc.WireDomainWork,
+			IsOwnerPrivateSpace: false,
+			Query:               "abcd",
+		}
+		gotItems, gotStats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, derived, req, opts)
+		wantItems, wantStats := oracleQueryLiveRecallCandidates(in, derived, req, opts)
+		assertLiveRecallParity(t, "bug1-scenario-A", gotItems, gotStats, wantItems, wantStats)
+		if len(gotItems) != 1 || gotItems[0].ID != "pub-target" {
+			t.Fatalf("expected pub-target, got %+v", gotItems)
+		}
+	})
+
+	t.Run("scenario_B_bitset_plus_inline_no_silent_drop", func(t *testing.T) {
+		entries := make(map[string]*entry.Entry, 605)
+		for i := 0; i < 600; i++ {
+			id := fmt.Sprintf("priv-%04d", i)
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "life",
+				Text:       "000zzz abczzz private filler",
+				ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+		}
+		entries["pub-target"] = &entry.Entry{
+			ID: "pub-target", Facet: entry.World, Status: entry.Stable, Domain: "work",
+			Text:       "abcd target note",
+			ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+			Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		}
+
+		st := &store.State{Entries: entries}
+		in := RecallProjectionInputs{State: st}
+		derived := buildRecallSnapshotDerived(in, recallSnapshotKey{state: st})
+		inv := buildRecallLiveIndexCtx(context.Background(), st, derived.entityNames, derived.excluded, 1, 0, 1)
+
+		sABC, ok1 := inv.asciiTrigrams.lookup(uint32('a')<<16 | uint32('b')<<8 | uint32('c'))
+		sBCD, ok2 := inv.asciiTrigrams.lookup(uint32('b')<<16 | uint32('c')<<8 | uint32('d'))
+		if !ok1 || !sABC.isBitset() || sABC.dfPublic != 1 || !ok2 || !sBCD.isInline {
+			t.Fatalf("precondition failed: sABC=%+v ok=%v sBCD=%+v ok=%v", sABC, ok1, sBCD, ok2)
+		}
+
+		req := memsrc.RecallRequest{
+			Trigger:             memsrc.RecallTriggerTurnOpen,
+			Domain:              memsrc.WireDomainWork,
+			IsOwnerPrivateSpace: false,
+			Query:               "abcd",
+		}
+		gotItems, gotStats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, derived, req, opts)
+		wantItems, wantStats := oracleQueryLiveRecallCandidates(in, derived, req, opts)
+		assertLiveRecallParity(t, "bug1-scenario-B", gotItems, gotStats, wantItems, wantStats)
+		if len(gotItems) != 1 || gotItems[0].ID != "pub-target" || gotStats.TermDF[0] != 1 {
+			t.Fatalf("expected pub-target with TermDF=[1], got items=%+v stats=%+v", gotItems, gotStats)
+		}
+	})
+}
+
+// TestRecallLiveIndex_Bug2_ClusterMemberChangesInvalidateParent verifies that
+// changes to a direct member's privacy, liveness, deletion, restoration, or
+// contact exclusion immediately invalidate the unchanged parent cluster entry
+// during the pre-rebuild incremental diff window.
+func TestRecallLiveIndex_Bug2_ClusterMemberChangesInvalidateParent(t *testing.T) {
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+	clusterPhrase := synthCJKWord(0x7300, 6)
+	memberPhrase := synthCJKWord(0x7320, 4)
+
+	makeEntry := func(id, dom, text, person string, members []string) *entry.Entry {
+		return &entry.Entry{
+			ID: id, Facet: entry.World, Status: entry.Stable, Domain: dom,
+			Text: text, Person: person, Members: members,
+			ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+			Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		}
+	}
+
+	// Base state: cluster-1 is public with work member-1; blocked-cluster is
+	// initially blocked by health member-2 (so absent from inv.docs).
+	st0 := &store.State{
+		Entries: map[string]*entry.Entry{
+			"cluster-1":       makeEntry("cluster-1", "work", clusterPhrase+" deploy flow", "", []string{"member-1"}),
+			"member-1":        makeEntry("member-1", "work", memberPhrase+" normal work member", "person:m1", nil),
+			"blocked-cluster": makeEntry("blocked-cluster", "work", clusterPhrase+" blocked parent", "", []string{"member-2"}),
+			"member-2":        makeEntry("member-2", "health", "clinical lab follow up", "person:m2", nil),
+		},
+		Contacts: map[string]*entry.Contact{
+			"person:m1": {Person: "person:m1", Name: "Member One"},
+			"person:m2": {Person: "person:m2", Name: "Member Two"},
+		},
+	}
+	in0 := RecallProjectionInputs{State: st0}
+	der0 := buildRecallSnapshotDerived(in0, recallSnapshotKey{state: st0})
+	inv := buildRecallLiveIndexCtx(context.Background(), st0, der0.entityNames, der0.excluded, 1, 0, 1)
+
+	checkBothSpaces := func(label string, st *store.State) {
+		t.Helper()
+		in := RecallProjectionInputs{State: st}
+		der := buildRecallSnapshotDerived(in, recallSnapshotKey{state: st})
+		for _, priv := range []bool{false, true} {
+			req := memsrc.RecallRequest{
+				Trigger:             memsrc.RecallTriggerTurnOpen,
+				Domain:              memsrc.WireDomainWork,
+				IsOwnerPrivateSpace: priv,
+				Query:               clusterPhrase,
+			}
+			gotItems, gotStats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, der, req, opts)
+			wantItems, wantStats := oracleQueryLiveRecallCandidates(in, der, req, opts)
+			assertLiveRecallParity(t, fmt.Sprintf("%s/priv=%v", label, priv), gotItems, gotStats, wantItems, wantStats)
+		}
+	}
+
+	// 1. Member escalates to life (parent pointer unchanged): non-owner must drop cluster-1.
+	stLife := &store.State{Entries: maps.Clone(st0.Entries), Contacts: maps.Clone(st0.Contacts)}
+	m1Life := st0.Entries["member-1"].Clone()
+	m1Life.Domain = "life"
+	stLife.Entries["member-1"] = m1Life
+	checkBothSpaces("member_escalate_life", stLife)
+
+	// 2. Member escalates to health (parent pointer unchanged): both spaces must block cluster-1.
+	stHealth := &store.State{Entries: maps.Clone(st0.Entries), Contacts: maps.Clone(st0.Contacts)}
+	m1Health := st0.Entries["member-1"].Clone()
+	m1Health.Domain = "health"
+	stHealth.Entries["member-1"] = m1Health
+	checkBothSpaces("member_escalate_health", stHealth)
+
+	// 3. Health member withdrawn/deleted: blocked-cluster (absent from inv.docs) must immediately surface.
+	stWithdraw := &store.State{Entries: maps.Clone(st0.Entries), Contacts: maps.Clone(st0.Contacts)}
+	m2Dead := st0.Entries["member-2"].Clone()
+	m2Dead.Deleted = true
+	stWithdraw.Entries["member-2"] = m2Dead
+	checkBothSpaces("member_withdrawn_unblocks_parent", stWithdraw)
+
+	// 4. Health member restored (built from stWithdraw, then restored to live health): must re-block parent.
+	inW := RecallProjectionInputs{State: stWithdraw}
+	derW := buildRecallSnapshotDerived(inW, recallSnapshotKey{state: stWithdraw})
+	invFromWithdrawn := buildRecallLiveIndexCtx(context.Background(), stWithdraw, derW.entityNames, derW.excluded, 2, 0, 2)
+	stRestored := &store.State{Entries: maps.Clone(stWithdraw.Entries), Contacts: maps.Clone(stWithdraw.Contacts)}
+	m2Live := m2Dead.Clone()
+	m2Live.Deleted = false
+	stRestored.Entries["member-2"] = m2Live
+	inR := RecallProjectionInputs{State: stRestored}
+	derR := buildRecallSnapshotDerived(inR, recallSnapshotKey{state: stRestored})
+	for _, priv := range []bool{false, true} {
+		req := memsrc.RecallRequest{
+			Trigger:             memsrc.RecallTriggerTurnOpen,
+			Domain:              memsrc.WireDomainWork,
+			IsOwnerPrivateSpace: priv,
+			Query:               clusterPhrase,
+		}
+		gotItems, gotStats := queryLiveRecallCandidatesWithIndex(context.Background(), invFromWithdrawn, inR, derR, req, opts)
+		wantItems, wantStats := oracleQueryLiveRecallCandidates(inR, derR, req, opts)
+		assertLiveRecallParity(t, fmt.Sprintf("member_restored_reblocks/priv=%v", priv), gotItems, gotStats, wantItems, wantStats)
+	}
+
+	// 5. Contact exclusion of health member unblocks blocked-cluster without cloning any entry.
+	stExcludeM2 := &store.State{Entries: st0.Entries, Contacts: maps.Clone(st0.Contacts)}
+	c2Ex := *st0.Contacts["person:m2"]
+	c2Ex.PortraitTier = "excluded"
+	stExcludeM2.Contacts["person:m2"] = &c2Ex
+	checkBothSpaces("member_contact_excluded_unblocks_parent", stExcludeM2)
+
+	// 6. Contact un-exclusion of life member re-restricts parent for non-owner queries.
+	stLifeEx := &store.State{Entries: maps.Clone(stLife.Entries), Contacts: maps.Clone(stLife.Contacts)}
+	c1Ex := *stLife.Contacts["person:m1"]
+	c1Ex.PortraitTier = "excluded"
+	stLifeEx.Contacts["person:m1"] = &c1Ex
+	inLE := RecallProjectionInputs{State: stLifeEx}
+	derLE := buildRecallSnapshotDerived(inLE, recallSnapshotKey{state: stLifeEx})
+	invFromEx := buildRecallLiveIndexCtx(context.Background(), stLifeEx, derLE.entityNames, derLE.excluded, 3, 0, 3)
+	inLife := RecallProjectionInputs{State: stLife}
+	derLife := buildRecallSnapshotDerived(inLife, recallSnapshotKey{state: stLife})
+	for _, priv := range []bool{false, true} {
+		req := memsrc.RecallRequest{
+			Trigger:             memsrc.RecallTriggerTurnOpen,
+			Domain:              memsrc.WireDomainWork,
+			IsOwnerPrivateSpace: priv,
+			Query:               clusterPhrase,
+		}
+		gotItems, gotStats := queryLiveRecallCandidatesWithIndex(context.Background(), invFromEx, inLife, derLife, req, opts)
+		wantItems, wantStats := oracleQueryLiveRecallCandidates(inLife, derLife, req, opts)
+		assertLiveRecallParity(t, fmt.Sprintf("member_contact_unexcluded_restricts/priv=%v", priv), gotItems, gotStats, wantItems, wantStats)
+	}
+}
+
+// TestRecallLiveIndex_InlineDF1DecodingAndAnchorBit covers df==1 inline slot
+// decoding and inAnchor preservation (M2a/M2b) for both CJK bigrams and 2-3
+// byte ASCII short words.
+func TestRecallLiveIndex_InlineDF1DecodingAndAnchorBit(t *testing.T) {
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+	cjkAnc := synthCJKWord(0x7500, 2)
+	cjkBody := synthCJKWord(0x7510, 2)
+
+	st := &store.State{
+		Entries: map[string]*entry.Entry{
+			"doc-0": {
+				ID: "doc-0", Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Text:       "filler entry zero",
+				ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			},
+			"doc-1-anc": {
+				ID: "doc-1-anc", Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Text:       "body text without terms",
+				TaskHint:   cjkAnc + " q7",
+				ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			},
+			"doc-2-body": {
+				ID: "doc-2-body", Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Text:       cjkBody + " z9 body only",
+				ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			},
+		},
+	}
+	in := RecallProjectionInputs{State: st}
+	der := buildRecallSnapshotDerived(in, recallSnapshotKey{state: st})
+	inv := buildRecallLiveIndexCtx(context.Background(), st, der.entityNames, der.excluded, 1, 0, 1)
+
+	doc1ID, ok := inv.lookupDocID("doc-1-anc")
+	if !ok {
+		t.Fatal("missing doc-1-anc")
+	}
+	doc2ID, ok := inv.lookupDocID("doc-2-body")
+	if !ok {
+		t.Fatal("missing doc-2-body")
+	}
+
+	// Verify exact inline slot fields for CJK bigram anchor & body.
+	rAnc := []rune(cjkAnc)
+	sCJKAnc, ok := inv.cjkBigrams.lookup(cjkBigramKey(rAnc[0], rAnc[1]))
+	if !ok || !sCJKAnc.isInline || sCJKAnc.inlineDoc != doc1ID || !sCJKAnc.inlineAnc {
+		t.Fatalf("unexpected CJK anchor inline slot: %+v (want doc=%d anc=true)", sCJKAnc, doc1ID)
+	}
+	rBody := []rune(cjkBody)
+	sCJKBody, ok := inv.cjkBigrams.lookup(cjkBigramKey(rBody[0], rBody[1]))
+	if !ok || !sCJKBody.isInline || sCJKBody.inlineDoc != doc2ID || sCJKBody.inlineAnc {
+		t.Fatalf("unexpected CJK body inline slot: %+v (want doc=%d anc=false)", sCJKBody, doc2ID)
+	}
+
+	// Verify exact inline slot fields for 2-char ASCII short word anchor & body.
+	kQ7, _ := asciiShortKeyBytes("q7")
+	sQ7, ok := inv.asciiShort.lookup(kQ7)
+	if !ok || !sQ7.isInline || sQ7.inlineDoc != doc1ID || !sQ7.inlineAnc {
+		t.Fatalf("unexpected ASCII anchor inline slot: %+v (want doc=%d anc=true)", sQ7, doc1ID)
+	}
+	kZ9, _ := asciiShortKeyBytes("z9")
+	sZ9, ok := inv.asciiShort.lookup(kZ9)
+	if !ok || !sZ9.isInline || sZ9.inlineDoc != doc2ID || sZ9.inlineAnc {
+		t.Fatalf("unexpected ASCII body inline slot: %+v (want doc=%d anc=false)", sZ9, doc2ID)
+	}
+
+	// Verify end-to-end query parity & anchor rank boost on df==1 inline tokens.
+	for _, q := range []string{cjkAnc, cjkBody, "q7", "z9", cjkAnc + " " + cjkBody, "q7 z9"} {
+		req := memsrc.RecallRequest{
+			Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork,
+			IsOwnerPrivateSpace: true, Query: q,
+		}
+		gotItems, gotStats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, der, req, opts)
+		wantItems, wantStats := oracleQueryLiveRecallCandidates(in, der, req, opts)
+		assertLiveRecallParity(t, "inline-df1/"+q, gotItems, gotStats, wantItems, wantStats)
+		if len(gotItems) == 0 {
+			t.Fatalf("expected non-empty matches for %q", q)
+		}
+	}
+}
+
+// TestRecallLiveIndex_ScoringAndBitsetBoundaries covers mutation boundaries
+// M6b (SuppressRecallBigramValleys), M6c (contentScore == minFloor),
+// M6d (deferMaxScore >= minFloor), and M6e (df == bitsetThresh).
+func TestRecallLiveIndex_ScoringAndBitsetBoundaries(t *testing.T) {
+	opts := memsrc.DefaultRecallIndexOptions()
+	opts.NowDay = "2026-12-25"
+
+	// M6b: SuppressRecallBigramValleys at totalDocs >= 500.
+	t.Run("M6b_bigram_valley_suppression", func(t *testing.T) {
+		r0, r1, r2, r3 := rune(0x7600), rune(0x7601), rune(0x7602), rune(0x7603)
+		bLeft := string([]rune{r0, r1})
+		bMid := string([]rune{r1, r2})
+		bRight := string([]rune{r2, r3})
+		queryRun := string([]rune{r0, r1, r2, r3})
+
+		entries := make(map[string]*entry.Entry, 600)
+		for i := 0; i < 600; i++ {
+			id := fmt.Sprintf("val-%04d", i)
+			txt := fmt.Sprintf("background item %d", i)
+			if i < 18 {
+				txt = bLeft + " outer left"
+			} else if i < 36 {
+				txt = bRight + " outer right"
+			} else if i == 36 {
+				txt = bMid + " valley only target"
+			}
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Text: txt, ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+		}
+		st := &store.State{Entries: entries}
+		in := RecallProjectionInputs{State: st}
+		der := buildRecallSnapshotDerived(in, recallSnapshotKey{state: st})
+		inv := buildRecallLiveIndexCtx(context.Background(), st, der.entityNames, der.excluded, 1, 0, 1)
+
+		req := memsrc.RecallRequest{
+			Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork,
+			IsOwnerPrivateSpace: true, Query: queryRun,
+		}
+		gotItems, gotStats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, der, req, opts)
+		wantItems, wantStats := oracleQueryLiveRecallCandidates(in, der, req, opts)
+		assertLiveRecallParity(t, "M6b-valley", gotItems, gotStats, wantItems, wantStats)
+		for _, it := range gotItems {
+			if it.ID == "val-0036" {
+				t.Fatal("valley-only doc val-0036 must be suppressed by SuppressRecallBigramValleys")
+			}
+		}
+	})
+
+	// M6c: exact contentScore == minFloor admission boundary.
+	t.Run("M6c_contentScore_equals_minFloor", func(t *testing.T) {
+		// Find a deterministic (totalDocs >= 500, df) where 1 broad entity (weight=150)
+		// plus 1 body term equals exact minFloor (820 -> term weight 670), or where
+		// a single body term alone equals minFloor.
+		foundN, foundDF, useBroadEnt := 0, 0, false
+		for n := 500; n <= 1000 && foundN == 0; n++ {
+			for d := 1; d <= 20; d++ {
+				w := memsrc.RecallTermIDFWeight(d, n)
+				if w == memsrc.RecallMinRelevanceFloor(n, w) {
+					foundN, foundDF, useBroadEnt = n, d, false
+					break
+				}
+				if w > 0 && w+150 == memsrc.RecallMinRelevanceFloor(n, w) {
+					foundN, foundDF, useBroadEnt = n, d, true
+					break
+				}
+			}
+		}
+		if foundN == 0 {
+			t.Fatal("failed to locate exact contentScore == minFloor parameters")
+		}
+		entries := make(map[string]*entry.Entry, foundN)
+		for i := 0; i < foundN; i++ {
+			id := fmt.Sprintf("flr-%04d", i)
+			txt := fmt.Sprintf("floor filler %d", i)
+			if useBroadEnt {
+				txt += " broadent"
+			}
+			if i < foundDF {
+				txt += " exactfloorterm"
+			}
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Text: txt, ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+		}
+		st := &store.State{Entries: entries}
+		in := RecallProjectionInputs{State: st}
+		der := buildRecallSnapshotDerived(in, recallSnapshotKey{state: st})
+		inv := buildRecallLiveIndexCtx(context.Background(), st, der.entityNames, der.excluded, 1, 0, 1)
+
+		req := memsrc.RecallRequest{
+			Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork,
+			IsOwnerPrivateSpace: true, Query: "exactfloorterm",
+		}
+		if useBroadEnt {
+			req.Entities = []string{"broadent"}
+		}
+		gotItems, gotStats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, der, req, opts)
+		wantItems, wantStats := oracleQueryLiveRecallCandidates(in, der, req, opts)
+		assertLiveRecallParity(t, "M6c-minFloor", gotItems, gotStats, wantItems, wantStats)
+		if len(gotItems) != foundDF {
+			t.Fatalf("expected %d items admitted at exact contentScore==minFloor, got %d", foundDF, len(gotItems))
+		}
+	})
+
+	// M6d: deferMaxScore >= minFloor guard disables deferral so entity-only broad bitset matches are returned.
+	t.Run("M6d_deferMaxScore_ge_minFloor", func(t *testing.T) {
+		broadEnts := []string{"bentaa", "bentbb", "bentcc", "bentdd", "bentee", "bentff"}
+		entries := make(map[string]*entry.Entry, 600)
+		for i := 0; i < 600; i++ {
+			id := fmt.Sprintf("def-%04d", i)
+			txt := fmt.Sprintf("defer filler %d", i)
+			if i < 550 {
+				txt = strings.Join(broadEnts, " ") + fmt.Sprintf(" item %d", i)
+			}
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Text: txt, ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+		}
+		st := &store.State{Entries: entries}
+		in := RecallProjectionInputs{State: st}
+		der := buildRecallSnapshotDerived(in, recallSnapshotKey{state: st})
+		inv := buildRecallLiveIndexCtx(context.Background(), st, der.entityNames, der.excluded, 1, 0, 1)
+
+		// Verify all 6 entities are broad word bitsets so deferMaxScore = 6*150 = 900 >= 820.
+		for _, ent := range broadEnts {
+			if _, ok := inv.asciiWords.lookup(ent); !ok {
+				t.Fatalf("expected %q to be in asciiWords bitset table", ent)
+			}
+		}
+		req := memsrc.RecallRequest{
+			Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork,
+			IsOwnerPrivateSpace: true, Entities: broadEnts,
+		}
+		gotItems, gotStats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, der, req, opts)
+		wantItems, wantStats := oracleQueryLiveRecallCandidates(in, der, req, opts)
+		assertLiveRecallParity(t, "M6d-deferMaxScore", gotItems, gotStats, wantItems, wantStats)
+		if len(gotItems) == 0 {
+			t.Fatal("expected non-empty matches when deferMaxScore >= minFloor")
+		}
+	})
+
+	// M6e: exact df == bitsetThresh (512 on 600-doc corpus) must be encoded as a bitset.
+	t.Run("M6e_exact_bitset_threshold", func(t *testing.T) {
+		bg := synthCJKWord(0x7650, 2)
+		entries := make(map[string]*entry.Entry, 600)
+		for i := 0; i < 600; i++ {
+			id := fmt.Sprintf("bs-%04d", i)
+			txt := fmt.Sprintf("filler %d", i)
+			if i < 512 {
+				txt = bg + fmt.Sprintf(" matched %d", i)
+			}
+			entries[id] = &entry.Entry{
+				ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+				Text: txt, ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+				Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+				Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+			}
+		}
+		st := &store.State{Entries: entries}
+		in := RecallProjectionInputs{State: st}
+		der := buildRecallSnapshotDerived(in, recallSnapshotKey{state: st})
+		inv := buildRecallLiveIndexCtx(context.Background(), st, der.entityNames, der.excluded, 1, 0, 1)
+
+		rs := []rune(bg)
+		slot, ok := inv.cjkBigrams.lookup(cjkBigramKey(rs[0], rs[1]))
+		if !ok || slot.dfTotal != 512 || !slot.isBitset() {
+			t.Fatalf("expected df==bitsetThresh(512) to use bitset storage, got slot=%+v ok=%v", slot, ok)
+		}
+		req := memsrc.RecallRequest{
+			Trigger: memsrc.RecallTriggerTurnOpen, Domain: memsrc.WireDomainWork,
+			IsOwnerPrivateSpace: true, Query: bg,
+		}
+		gotItems, gotStats := queryLiveRecallCandidatesWithIndex(context.Background(), inv, in, der, req, opts)
+		wantItems, wantStats := oracleQueryLiveRecallCandidates(in, der, req, opts)
+		assertLiveRecallParity(t, "M6e-bitsetThresh", gotItems, gotStats, wantItems, wantStats)
+	})
+}
+
+// TestRecallLiveIndex_BitWidthLimitPreservesOldIndex verifies that exceeding the
+// document-count or postings-byte bit-width ceiling returns an explicit error
+// and preserves the previously installed recall index bundle instead of silently
+// overflowing or clobbering the active index.
+func TestRecallLiveIndex_BitWidthLimitPreservesOldIndex(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := make(map[string]*entry.Entry, 16)
+	for i := 0; i < 16; i++ {
+		id := fmt.Sprintf("lim-%02d", i)
+		entries[id] = &entry.Entry{
+			ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+			Text:       synthCJKWord(0x7700, 4) + fmt.Sprintf(" alpha beta item %d", i),
+			ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+			Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		}
+	}
+	st.Replace(&store.State{Entries: entries})
+	c := &curate.Curator{
+		St: st, Cfg: curate.Defaults(), Loc: time.UTC, Live: &curate.Live{},
+		Now: func() time.Time { return time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC) },
+	}
+	c.Publish()
+
+	a := newApp()
+	t.Cleanup(a.Close)
+	a.dataDir = dir
+	a.c = c
+	a.scheduleRecallIndexBuild()
+	a.waitRecallIndexBuild()
+
+	origBundle := a.recallIndex.Load()
+	if origBundle == nil || origBundle.hot == nil || origBundle.live == nil {
+		t.Fatal("expected initial recall index bundle")
+	}
+
+	// 1. Exceed document count limit -> explicit error, previous bundle preserved.
+	prevDocLimit := invMaxDocsLimit
+	invMaxDocsLimit = 10
+	t.Cleanup(func() { invMaxDocsLimit = prevDocLimit })
+	if inv, err := buildRecallLiveIndexCtxErr(context.Background(), c.Live.Snapshot().State, nil, nil, 2, 0, 2); inv != nil || !errors.Is(err, errInvIndexLimitExceeded) {
+		t.Fatalf("expected errInvIndexLimitExceeded on doc limit, got inv=%v err=%v", inv, err)
+	}
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
+	if a.recallIndex.Load() != origBundle {
+		t.Fatal("expected previous recallIndex bundle to be preserved after doc-limit rejection")
+	}
+	invMaxDocsLimit = prevDocLimit
+
+	// 2. Exceed postings byte limit -> explicit error, previous bundle preserved.
+	prevPostLimit := invMaxPostingBytesLimit
+	invMaxPostingBytesLimit = 4
+	t.Cleanup(func() { invMaxPostingBytesLimit = prevPostLimit })
+	if inv, err := buildRecallLiveIndexCtxErr(context.Background(), c.Live.Snapshot().State, nil, nil, 3, 0, 3); inv != nil || !errors.Is(err, errInvIndexLimitExceeded) {
+		t.Fatalf("expected errInvIndexLimitExceeded on postings limit, got inv=%v err=%v", inv, err)
+	}
+	a.rebuildRecallIndexAfterPublish(c.Live.Snapshot().State)
+	if a.recallIndex.Load() != origBundle {
+		t.Fatal("expected previous recallIndex bundle to be preserved after postings-limit rejection")
+	}
+	invMaxPostingBytesLimit = prevPostLimit
+}
+
+// TestRecallLiveIndex_QueryCtxCancelInDiffAndFallback verifies mid-loop context
+// cancellation inside diffForState and resolveToken's zero-key fallback scan.
+func TestRecallLiveIndex_QueryCtxCancelInDiffAndFallback(t *testing.T) {
+	entries := make(map[string]*entry.Entry, 1024)
+	for i := 0; i < 1024; i++ {
+		id := fmt.Sprintf("qcx-%04d", i)
+		entries[id] = &entry.Entry{
+			ID: id, Facet: entry.World, Status: entry.Stable, Domain: "work",
+			Text:       fmt.Sprintf("item %d a b", i),
+			ActiveDays: []string{"2026-12-10"}, Sessions: 2, Count: 2,
+			Last: "2026-12-24", Updated: "2026-12-24T09:00:00Z",
+			Evidence: []entry.Evidence{{Role: "user", Who: entry.WhoSelf, Day: "2026-12-10"}},
+		}
+	}
+	st0 := &store.State{Entries: entries}
+	in0 := RecallProjectionInputs{State: st0}
+	der0 := buildRecallSnapshotDerived(in0, recallSnapshotKey{state: st0})
+	inv := buildRecallLiveIndexCtx(context.Background(), st0, der0.entityNames, der0.excluded, 1, 0, 1)
+
+	// 1. Mid-loop cancel inside diffForState.
+	st1 := &store.State{Entries: maps.Clone(entries)}
+	diffCtx := newCountdownCancelCtx(3)
+	if diff, ok := inv.diffForState(diffCtx, st1, der0.excluded, der0.entityNames); ok || diff != nil {
+		t.Fatalf("expected diffForState to abort mid-loop, got ok=%v diff=%v", ok, diff)
+	}
+	if got := diffCtx.calls.Load(); got != 3 {
+		t.Fatalf("diffForState ctx.Err calls=%d, want 3", got)
+	}
+
+	// 2. Mid-loop cancel inside resolveToken fallback scan ("a b" has zero indexable keys).
+	fbCtx := newCountdownCancelCtx(3)
+	var aBuf, bBuf [16]string
+	rt := inv.resolveToken(fbCtx, "a b", true, nil, aBuf[:0], bBuf[:0])
+	if rt.mode != invModeMissing {
+		t.Fatalf("expected invModeMissing on mid-loop fallback cancel, got mode=%v", rt.mode)
+	}
+	if got := fbCtx.calls.Load(); got != 3 {
+		t.Fatalf("resolveToken fallback ctx.Err calls=%d, want 3", got)
 	}
 }
