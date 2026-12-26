@@ -3,7 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { getFeedState, loadFeed, rereadFeed, useFeed, type FeedItem } from "../../lib/feed";
+import { getFeedState, loadFeed, receiveFeedItems, rereadFeed, useFeed, type FeedItem } from "../../lib/feed";
 import { noteConversation, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
 import type { Item } from "../../lib/types";
@@ -105,6 +105,16 @@ it("still reads after the hub settled when a queued row is taken up right after 
   await wait(20_000);
   expect(page()).toBe("t1");
   expect(reads.length).toBeLessThanOrEqual(4);
+});
+
+it("asks at once about a card that is pushed late for a row that went", async () => {
+  await open(notice(1), notice(3));
+  await show([row(1), row(2)], "h1.r1");
+  cards = [notice(1)];
+  await wait(20_000);
+  reads = [];
+  await act(async () => { receiveFeedItems([{ ...notice(3), id: "late" }]); await vi.advanceTimersByTimeAsync(10); });
+  expect([page(), held, reads.join(" ")]).toEqual(["n1", false, "whole"]);
 });
 
 it("reads again after a read that failed", async () => {

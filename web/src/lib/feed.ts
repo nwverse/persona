@@ -1438,7 +1438,10 @@ export async function loadBeforeClearFeed(conversation: string, signal: AbortSig
 /** Chats whose next read is to give the newest cards whole. It stays until such a read worked, also when the chat is left. */
 const rewritten = new Set<string>();
 export function oweWholeRead(conversation: string): void { rewritten.add(conversation); }
-export const owesWholeRead = (conversation: string): boolean => rewritten.has(conversation);
+/** How many reads gave a chat's newest cards whole so far. */
+const wholeReadCounts = new Map<string, number>();
+export const wholeReads = (conversation: string): number => wholeReadCounts.get(conversation) ?? 0;
+const countWholeRead = (conversation: string) => { wholeReadCounts.set(conversation, wholeReads(conversation) + 1); };
 /** The cards the hub did not send again then, each with its generation: a later push does not bring one back, unless it is a
  *  newer card under the same id. */
 const takenBack = new Map<string, Map<string, number>>();
@@ -1490,7 +1493,7 @@ async function readFeedPages(conversation: string, { beforeClear = false, signal
       ?? (roster?.managers.length === 1 ? roster.managers[0].id : undefined);
     const tailSize = main || assistant?.main === conversation ? MAIN_FEED_TAIL : FEED_TAIL;
     if (manager && managerOf(roster, manager)?.feed_tail === true && await readFeedTail(conversation, manager, tailSize, epoch)) return;
-    rewritten.delete(conversation); // an older manager has no such read: the cards that went stay until the page is loaded again
+    if (rewritten.delete(conversation)) countWholeRead(conversation); // an older manager has no such read: the cards that went stay until the page is loaded again
   }
   const headers = tail ? stampedHeaders(tail.manager) : itemHeaders(owner);
   let last = beforeClear ? undefined : tail?.watermark ?? st.feeds[conversation]?.at(-1)?.at;
@@ -1624,10 +1627,11 @@ async function readNewestCards(conversation: string, manager: string, tailSize: 
     }
     cursor = page.pending_cursor;
   }
+  done.whole = true;
+  countWholeRead(conversation); // before its cards are shown: who waits for it looks then
   const oldest = first.items?.[0]?.at;
   feedReads.set(conversation, { manager, watermark: first.watermark, older: first.older_cursor, oldest: oldest ? Date.parse(oldest) : undefined });
   applyFeedPage(conversation, { ...first, items, plans, task_cards: taskCards, pending_plan_ids: hasPendingIDs ? [...pendingIDs] : undefined }, readingAt, manager);
-  done.whole = true;
   letGo(conversation, held, items, first.older_cursor && oldest ? Date.parse(oldest) : -Infinity);
   return true;
 }
@@ -2322,7 +2326,7 @@ onConversationDeleted((_mid, sid) => {
   delete beforeClearFeeds[sid]; clearFloors.delete(sid); clearFloorSeqs.delete(sid);
   clearFences.delete(sid); clearFenceProvisional.delete(sid); causalHighWater.delete(sid); causalGenerations.delete(sid);
   feedBranchRewinds.delete(sid); branchRewriteBumps.delete(sid); settledFallbacks.delete(sid); clearBoundaries.delete(sid);
-  feedReads.delete(sid); rewritten.delete(sid); takenBack.delete(sid);
+  feedReads.delete(sid); rewritten.delete(sid); wholeReadCounts.delete(sid); takenBack.delete(sid);
   again.delete(sid); todayAsked.delete(sid);
   feedChars.delete(`after:${sid}`); feedChars.delete(`before:${sid}`);
   for (const key of itemRevisions.keys()) if (key.startsWith(`${sid}/`)) itemRevisions.delete(key);
@@ -2336,7 +2340,7 @@ onConversationDeleted((_mid, sid) => {
 
 function resetFeedState() {
   st = emptyFeedState();
-  for (const memory of [feedReads, rewritten, takenBack, clearFloors, clearFloorSeqs, clearFences, clearFenceProvisional, causalHighWater, causalGenerations, feedBranchRewinds, branchRewriteBumps, settledFallbacks, clearBoundaries, feedChars, itemRevisions, planRevisions, loading, again, todayAsked, reconnectFeeds]) memory.clear();
+  for (const memory of [feedReads, rewritten, wholeReadCounts, takenBack, clearFloors, clearFloorSeqs, clearFences, clearFenceProvisional, causalHighWater, causalGenerations, feedBranchRewinds, branchRewriteBumps, settledFallbacks, clearBoundaries, feedChars, itemRevisions, planRevisions, loading, again, todayAsked, reconnectFeeds]) memory.clear();
   feedMounts = new MountReferences();
   draftOwners = new WeakMap();
   feedEpoch++;

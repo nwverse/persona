@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { owesWholeRead, oweWholeRead, rereadFeed, type FeedItem } from "../../lib/feed";
+import { oweWholeRead, rereadFeed, wholeReads, type FeedItem } from "../../lib/feed";
 import type { Transcript } from "./useTranscript";
 
 type Items = Transcript["items"];
@@ -56,28 +56,29 @@ export function useFeedReread(sid: string | undefined, main: boolean, { items, h
   const now = useRef(waiting);
   now.current = waiting;
   const read = useRef(rewrites);
-  const left = useRef<{ sid?: string; due: number }>({ due: 0 }); // reads of the round before that did not happen
+  const until = useRef<{ sid?: string; reads: number }>({ reads: 0 }); // how many whole reads there have to be, whatever they bring
   useEffect(() => {
-    const started = read.current !== rewrites, carried = left.current.sid === sid ? left.current.due : 0;
-    if (!sid || !started && !waiting && carried <= 0) return;
+    if (!sid) return;
+    const started = read.current !== rewrites, had = wholeReads(sid), carried = until.current.sid === sid ? Math.max(0, until.current.reads - had) : 0;
+    if (!started && !waiting && !carried) return;
     read.current = rewrites;
-    // how many reads there have to be whatever they bring: after a rewind, one when the hub has settled
-    let due = Math.min(carried + (started ? (rewound ? 2 : 1) : 0), READS.length), gone = false, timer = 0;
+    // after a rewind two: the hub settles it only after the first one, maybe
+    const wanted = had + Math.min(carried + (started ? (rewound ? 2 : 1) : 0), READS.length);
+    until.current = { sid, reads: wanted };
+    let gone = false, timer = 0;
     const ask = ([wait, ...rest]: number[]) => {
       timer = window.setTimeout(async () => {
         await rereadFeed(sid, main);
         if (gone) return;
-        if (!owesWholeRead(sid)) due--; // else it failed
-        if (rest.length && (now.current || due > 0)) ask(rest);
+        if (rest.length && (now.current || wholeReads(sid) < wanted)) ask(rest);
         else if (now.current) setSeen((was) => ({ ...was, went: NONE })); // the hub has them still: they stay
       }, wait);
     };
-    ask(started ? READS : READS.slice(1));
+    ask(started || !carried ? READS : READS.slice(1)); // one that is only still due gives the hub its time
     return () => {
       gone = true;
       clearTimeout(timer);
-      left.current = { sid, due };
-      if (due > 0) oweWholeRead(sid); // whoever reads this chat next
+      if (wholeReads(sid) < wanted) oweWholeRead(sid); // whoever reads this chat next
     };
   }, [sid, main, rewrites, rewound, waiting]);
   useEffect(() => {
