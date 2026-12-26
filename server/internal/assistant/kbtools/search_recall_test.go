@@ -1330,3 +1330,22 @@ func TestMainFactsOpposingSummary(t *testing.T) {
 		t.Error("opposite migration collapsed")
 	}
 }
+
+func TestMainFactsNamedTopicAcrossSources(t *testing.T) {
+	h := newHost(t)
+	_, ref := archiveSemanticChat(t, h)
+	for _, slug := range []string{"east", "west", "north"} {
+		if _, err := h.e.ApplyUser(kb.KindProject, slug, kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule history reviewed for " + slug + "."}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const evidence = "Orchard irrigation schedule history shows a switch to drip lines."
+	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
+		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "history", Text: evidence, SourceRef: ref, Layer: "fact", Status: "active"}}}}
+	}))
+	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
+	got := c.MainFacts(ctx, "Orchard irrigation schedule history", nil)
+	if len(got) == 0 || got[0].Assistant("").Text != evidence {
+		t.Error("local records displaced equally supported semantic evidence for a named topic")
+	}
+}

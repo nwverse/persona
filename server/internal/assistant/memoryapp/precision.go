@@ -155,7 +155,10 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 	scores := map[string]int{}
 	topics := map[string]string{}
 	var out []Entry
-	for i, e := range append(local, semantic...) {
+	// Break ties in favor of evidence independently selected by semantic
+	// recall. Stronger local constraints still win on score.
+	for i, e := range slices.Concat(semantic, local) {
+		isLocal := i >= len(semantic)
 		text := e.evidenceText()
 		facets := evidenceFor(text)
 		if !requested.applicable(facets) {
@@ -163,8 +166,8 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 		}
 		overlap := requested & facets
 		count := bits.OnesCount32(uint32(overlap))
-		rule := i < len(local) && e.SourceRef() == "owner:working-rules"
-		decision := i < len(local) && strings.HasSuffix(e.SourceRef(), "/memory.jsonl")
+		rule := isLocal && e.SourceRef() == "owner:working-rules"
+		decision := isLocal && strings.HasSuffix(e.SourceRef(), "/memory.jsonl")
 		seen := map[string]bool{}
 		matched := map[string]bool{}
 		scanTerms(text, true, func(t string) bool {
@@ -178,7 +181,7 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 			}
 			return false
 		})
-		if i < len(local) {
+		if isLocal {
 			if e.SourceRef() != "" {
 				var matchedTerms []string
 				for _, term := range terms {
@@ -208,12 +211,11 @@ func FuseMainFacts(query string, local, semantic []Entry) []Entry {
 		if decision {
 			score = len(matched) + 3
 		}
-		if i < len(local) {
-			for term := range seen {
-				if len(term) >= 3 && term[0] >= 'a' && term[0] <= 'z' && strings.Contains(query, strings.ToUpper(term[:1])+term[1:]) {
-					score += 3
-					break
-				}
+		// A named topic carries the same weight across both sources.
+		for term := range seen {
+			if len(term) >= 3 && term[0] >= 'a' && term[0] <= 'z' && strings.Contains(query, strings.ToUpper(term[:1])+term[1:]) {
+				score += 3
+				break
 			}
 		}
 		score += 2 * count
