@@ -26,7 +26,8 @@ type segmentTurn struct {
 	message             map[string]any // the call's params, never changed here
 	askedModel          string         // the model the message names
 	model, effort, mode string         // the segment's
-	follows             bool           // the conversation follows purpose's default: its segment has no model of its own
+	byDefault           bool           // the conversation is one that follows purpose's default
+	follows             bool           // and its segment has no model of its own
 }
 
 // params are t's message for another launcher: on the segment's model and effort where the message names none, an effort
@@ -84,7 +85,7 @@ func (c *Component) segmentRuns(ctx context.Context, t segmentTurn, name string)
 	if e, err := t.checkEngine(name); err != nil || e != t.engine {
 		return false, false
 	}
-	leaves = c.LeavesPrivateProfile(ctx, t.cur, ModelPick{Launcher: name})
+	leaves = c.autoLeavesProfile(ctx, t.cur, ModelPick{Launcher: name}, t.byDefault)
 	return !leaves, leaves
 }
 
@@ -105,16 +106,16 @@ func (c *Component) segmentLauncherRemoved(ctx context.Context, t segmentTurn) b
 
 // resetTakes reports whether clearing the pick of t's conversation may write launcher name. One that follows the default
 // goes to a runtime adapter's launcher of its engine too, as the setting says.
-func (c *Component) resetTakes(ctx context.Context, t segmentTurn, name string, follows bool) bool {
+func (c *Component) resetTakes(ctx context.Context, t segmentTurn, name string) bool {
 	if name == "" || name == t.cur.Launcher || proto.IsExternalLauncher(name) || t.checkEngine == nil || c.ModelPickRefusal(ctx, t.exec, name, c.host.Lang(ctx), false) != nil {
 		return false
 	}
-	if !follows {
+	if !t.byDefault {
 		ok, _ := c.segmentRuns(ctx, t, name)
 		return ok
 	}
 	e, err := t.checkEngine(name)
-	return err == nil && e == t.engine && !c.LeavesPrivateProfile(ctx, t.cur, ModelPick{Launcher: name}) // else a transcript name can't resume
+	return err == nil && e == t.engine && !c.autoLeavesProfile(ctx, t.cur, ModelPick{Launcher: name}, true) // else a transcript name can't resume
 }
 
 // settingDefault is the launcher purpose is set to on machine: a composite's (kind "fallback") as the member it runs now,
@@ -210,7 +211,8 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		return nil, nil
 	}
 	missing := r.Fit == MainChatGone && r.Transient
-	if missing && ctx.Value(recoveryWaitedKey{}) == true {
+	_, removed := c.launcherRemoved(ctx, name)
+	if missing && (removed || ctx.Value(recoveryWaitedKey{}) == true) {
 		if r = c.MainChatFitState(ctx, machine, name, true); r.Fit != MainChatGone || r.DiscoveryErr != nil {
 			return nil, nil
 		}
@@ -235,6 +237,14 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 		launchers, _ = c.AssistantLaunchers(cctx, machine)
 		cancel()
 	}
+	var held string // the default, when only the private profile keeps the conversation from it
+	if removed && (t.byDefault || len(substitutes) == 0) {
+		next, left, err := c.removedInstead(ctx, t)
+		if next != nil || err != nil {
+			return next, err
+		}
+		held = left
+	}
 	to, left := c.segmentSubstitute(ctx, t, launchers, substitutes)
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -252,7 +262,7 @@ func (c *Component) recoverSegmentLauncher(ctx context.Context, t segmentTurn) (
 			return next, err
 		}
 	}
-	if left != "" {
+	if left = cmp.Or(held, left); left != "" {
 		args["to"] = left
 		return nil, i18n.Err("assistant-start.launcher_substitute_leaves_profile", args)
 	}

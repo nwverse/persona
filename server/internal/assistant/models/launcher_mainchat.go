@@ -377,7 +377,13 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 			return "", nil // the message waits for the switch in the queue
 		}
 	}
-	if recovered {
+	removed := false
+	if r.Fit == MainChatGone && r.Transient {
+		_, removed = c.launcherRemoved(ctx, name)
+	}
+	if recovered && removed {
+		r = c.MainChatFitState(ctx, machine, name, true) // it is not coming back: one fresh look is enough
+	} else if recovered {
 		c.host.Logf("[%s] resolved assistant launcher %s is missing; refreshing discovery for up to %s", machine, name, wait)
 		r = c.WaitMainChatLauncher(ctx, machine, name, wait)
 	}
@@ -409,6 +415,20 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	if len(fallbacks) == 0 {
 		if r.refusal != nil {
 			return "", r.refusal
+		}
+		if from, known := c.host.Session(ctx, machine, sid); removed && known && from.Launcher == name {
+			next, left, err := c.removedInstead(ctx, c.sideTurn(ctx, machine, purpose, from, params))
+			if err != nil {
+				return "", err
+			}
+			if next != nil {
+				clear(params)
+				maps.Copy(params, next)
+				return "", nil
+			}
+			if left != "" {
+				return "", i18n.Err("assistant-start.launcher_substitute_leaves_profile", i18n.Args{"launcher": name, "machine": where, "to": left})
+			}
 		}
 		return "", i18n.Err("assistant-start.launcher_no_substitute", i18n.Args{"launcher": name, "machine": where})
 	}
@@ -543,7 +563,7 @@ func (c *Component) mainChatInsteadFrom(ctx context.Context, d assistantwire.Dev
 		if _, bad := c.LauncherUnusable(ctx, d.ID, n); bad {
 			continue
 		}
-		if c.LeavesPrivateProfile(ctx, ModelPick{Launcher: from}, ModelPick{Launcher: n}) {
+		if c.autoLeavesProfile(ctx, ModelPick{Launcher: from}, ModelPick{Launcher: n}, name != from) {
 			left = cmp.Or(left, n)
 			continue
 		}

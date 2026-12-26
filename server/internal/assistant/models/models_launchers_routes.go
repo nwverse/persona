@@ -356,7 +356,7 @@ func (c *Component) LauncherRoutes() {
 			// Check dependencies, delete and publish the confirmed snapshot under the configuration lock.
 			uses, err := c.ProviderModelUses(WithManagedSnapshot(ctx, list), LauncherProvider(name))
 			if err == nil && len(uses) == 0 {
-				err = c.storeManagedLaunchers(ctx, slices.Delete(list, i, i+1))
+				err = c.storeWithoutLauncher(ctx, list, i)
 			}
 			c.models.Mu.Unlock()
 			if err != nil {

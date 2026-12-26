@@ -1,8 +1,10 @@
 package integration_test
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -49,7 +51,9 @@ func missingLauncherService(t *testing.T, launcher, ran string, wait time.Durati
 		}
 	}
 	root := "claude" // what the conversation's own session ran on, before it switched
-	hub.engines["gw"], hub.engines["gw-b"] = "claude", "claude"
+	for _, name := range []string{"gw", "gw-b", "gw-key", "gw-login"} {
+		hub.engines[name] = "claude"
+	}
 	st := newHandoffTestStore()
 	must(t, st.PutSetting(t.Context(), models.LaunchersManagedKey, []models.StoredLauncher{
 		{ManagedLauncher: proto.ManagedLauncher{Name: "gw", Agent: "claude", BaseURL: "https://gw.example"}},
@@ -241,33 +245,78 @@ func TestQueuedMessageKeepsThePickWhenTheSwitchFails(t *testing.T) {
 	}
 }
 
-// Deleting a managed launcher moves its switched conversations to a default of the same agent, unless the owner
-// configured substitutes for it: their next message takes those.
-func TestSwitchedConversationAfterItsLauncherIsDeleted(t *testing.T) {
-	for name, tc := range map[string]struct {
+// A conversation whose gateway was deleted, in the same words three ways: moved when the gateway is deleted, judged on its
+// next message (the deletion could not move it), and one that never switched. One that follows the default goes where the
+// default is, unless its private profile holds a sign-in, which the computer resumes nowhere else. Any other keeps to its
+// private profile, as if the gateway were still there: from a gateway on a key only to another one on a key.
+func TestConversationAfterItsGatewayIsDeleted(t *testing.T) {
+	sub := func(names ...string) map[string][]string { return map[string][]string{"gw": names} }
+	for _, tc := range []struct {
+		follows     bool
+		login       bool // gw is signed in rather than on a key
+		def         string
 		substitutes map[string][]string
-		segment     string // the launcher the conversation is on then
-		next        string // and the one its next message goes to
+		want        string // "" for a refusal that names held
+		held        string
 	}{
-		"no substitutes": {segment: "claude", next: "claude"},
-		"substitutes":    {substitutes: map[string][]string{"gw": {"gw-b"}}, segment: "gw", next: "gw-b"},
+		{follows: true, def: "claude", want: "claude"},
+		{follows: true, def: "gw-key", want: "gw-key"},
+		{follows: true, def: "claude", substitutes: sub("gw-key"), want: "claude"},
+		{follows: true, login: true, def: "claude", held: "claude"},
+		{follows: true, login: true, def: "gw-key", held: "gw-key"},
+
+		{def: "claude", held: "claude"},
+		{def: "gw-key", want: "gw-key"},
+		{def: "gw-login", held: "gw-login"},
+		{def: "claude", substitutes: sub("claude", "gw-key"), want: "gw-key"},
+		{def: "gw-key", substitutes: sub("claude"), held: "claude"},
+		{login: true, def: "claude", held: "claude"},
+		{login: true, def: "gw-key", held: "gw-key"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			svc, st := missingLauncherService(t, "gw", "gw", 10*time.Millisecond, tc.substitutes)
-			w := httptest.NewRecorder()
-			r := httptest.NewRequest(http.MethodDelete, "/api/v1/launchers/gw", nil)
-			r.Header.Set(assistantwire.RoleHeader, "full")
-			svc.ServeHTTP(w, r)
-			if w.Code != http.StatusOK {
-				t.Fatalf("delete gw: %d %s", w.Code, w.Body)
-			}
-			if got := segmentLauncher(t, st); got != tc.segment {
-				t.Fatalf("the conversation is on %s, want %s", got, tc.segment)
-			}
-			p, err := svc.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
-			if err != nil || p["launcher"] != tc.next {
-				t.Fatalf("the next message is sent with %v (%v), want %s", p, err, tc.next)
-			}
-		})
+		for _, way := range []string{"moved when it is deleted", "judged on the next message", "never switched"} {
+			t.Run(fmt.Sprintf("follows=%v login=%v default=%s substitutes=%v/%s", tc.follows, tc.login, tc.def, tc.substitutes["gw"], way), func(t *testing.T) {
+				gateway := func(name string, login bool) models.StoredLauncher {
+					l := models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: name, Agent: "claude", BaseURL: "https://" + name + ".example"}}
+					if !login {
+						l.KeySealed = "sealed"
+					}
+					return l
+				}
+				var conv *db.LogicalConversation
+				svc, st := missingLauncherService(t, "gw", "gw", 10*time.Millisecond, tc.substitutes, func(st *handoffTestStore) {
+					profile := map[string]any{"machine_id": "server", "main": "main-chat", "main_machine_id": "server"}
+					if tc.follows {
+						profile["leaders"] = []string{"chat"}
+					}
+					must(t, st.PutSetting(t.Context(), settings.ProfileKey, profile))
+					must(t, st.PutSetting(t.Context(), models.LaunchersManagedKey, []models.StoredLauncher{gateway("gw", tc.login), gateway("gw-key", false), gateway("gw-login", true)}))
+					must(t, st.PutSetting(t.Context(), models.ModelRecordKey("assistant"), models.ModelRecord{Revision: 1, Binding: assistantwire.ModelBinding{Provider: "launcher." + tc.def}}))
+					if way == "never switched" {
+						st.putConv(aliasRoot("server"))
+					}
+					conv, _ = st.LogicalConversation(t.Context(), "server", "chat")
+				})
+				w := httptest.NewRecorder()
+				r := httptest.NewRequest(http.MethodDelete, "/api/v1/launchers/gw", nil)
+				r.Header.Set(assistantwire.RoleHeader, "full")
+				svc.ServeHTTP(w, r)
+				if w.Code != http.StatusOK {
+					t.Fatalf("delete gw: %d %s", w.Code, w.Body)
+				}
+				if way == "judged on the next message" {
+					st.putConv(conv)
+				}
+				p, err := svc.SendParams(t.Context(), assistant.SendParams{MachineID: "server", SessionID: "chat", Params: map[string]any{"text": "continue"}})
+				if tc.want != "" {
+					if got := cmp.Or(p["launcher"], any("claude")); err != nil || got != tc.want {
+						t.Fatalf("the next message is sent with %v (%v), want %s", p, err, tc.want)
+					}
+					return
+				}
+				if want := i18n.T(i18n.Default, "assistant-start.launcher_substitute_leaves_profile", i18n.Args{"launcher": "gw", "machine": "Server", "to": tc.held}); err == nil || err.Error() != want {
+					t.Fatalf("the next message is sent with %v (%v), want the refusal %q", p, err, want)
+				}
+			})
+		}
 	}
 }

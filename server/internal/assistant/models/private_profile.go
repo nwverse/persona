@@ -112,7 +112,7 @@ func (c *Component) DefaultChangesLauncher(ctx context.Context, def *Default, cu
 // conversation's connection. A default of another kind hands off (the root's followHandoff), and a runtime adapter's
 // waits for an explicit switch (MainDefaultExecution).
 func (c *Component) DefaultLeavesProfile(ctx context.Context, machine string, def *Default, current string) bool {
-	if !c.gatewayManaged(ctx, current) {
+	if r, _ := c.launcherRemoved(ctx, current); !c.gatewayManaged(ctx, current) && r.Profile != "login" {
 		return false // only a managed connection keeps a private profile; asks nothing further for the others
 	}
 	b, err := def.resolve(ctx)
@@ -123,7 +123,7 @@ func (c *Component) DefaultLeavesProfile(ctx context.Context, machine string, de
 // defaultLeaves is DefaultLeavesProfile once the default's launcher def is known.
 func (c *Component) defaultLeaves(ctx context.Context, machine, current, def string) bool {
 	return current != "" && def != current && AssistantKind(c.LauncherAgent(ctx, machine, def)) == "claude" &&
-		c.LauncherRuntimeSource(ctx, machine, def) == "" && c.LeavesPrivateProfile(ctx, ModelPick{Launcher: current}, ModelPick{Launcher: def})
+		c.LauncherRuntimeSource(ctx, machine, def) == "" && c.autoLeavesProfile(ctx, ModelPick{Launcher: current}, ModelPick{Launcher: def}, true)
 }
 
 // SwitchConfigDir is the Claude Code profile a new segment on engine starts in: requested when a switch names one,
