@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
 )
@@ -1016,7 +1017,7 @@ func TestRestoreUpdateFailureRetainsRecovery(t *testing.T) {
 			for _, path := range []string{update.PendingPath(u.dir), update.DevelopmentAdoptionPath(u.dir)} {
 				before[path], _ = os.ReadFile(path)
 			}
-			if bin, ok, err := restoreUpdateIn(u.dir, 2, errors.New("fixture activation failure")); err == nil || ok || bin != "" {
+			if bin, ok, err := updateprogram.RestoreEdgeUpdate(u.dir, 2, errors.New("fixture activation failure"), t.Logf); err == nil || ok || bin != "" {
 				t.Fatalf("failed restore selected executable %q %v", bin, ok)
 			}
 			u.pruneDownloads(0)
@@ -1039,7 +1040,7 @@ func TestRestoreUpdateFailureRetainsRecovery(t *testing.T) {
 				write(p.Prev, "old")
 				write(companion+".prev", "old")
 			}
-			if bin, ok, err := restoreUpdateIn(u.dir, 2, nil); err != nil || !ok || bin != companion {
+			if bin, ok, err := updateprogram.RestoreEdgeUpdate(u.dir, 2, nil, t.Logf); err != nil || !ok || bin != companion {
 				t.Fatal("repaired recovery did not select restored Hub", bin, ok)
 			}
 			for _, path := range []string{target, companion} {

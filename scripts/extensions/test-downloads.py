@@ -37,6 +37,34 @@ class DownloadTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 downloads.snapshot(["alpha"], reader=lambda _: invalid)
 
+    def test_only_a_first_release_may_be_not_public(self):
+        def reader(name):
+            if name == "fresh":
+                raise downloads.NotPublic("synthetic 404")
+            return 5
+        result = downloads.snapshot(["fresh", "demo"], reader=reader, first_release_ids={"fresh"})
+        self.assertEqual(result["downloads"], {"demo": 5})
+        self.assertEqual(result["not_public"], ["fresh"])
+        # The same 404 for an extension that is not a first release stops the snapshot.
+        with self.assertRaises(downloads.NotPublic):
+            downloads.snapshot(["fresh", "demo"], reader=reader, first_release_ids={"demo"})
+
+        def unavailable(_):
+            raise ValueError("synthetic unavailable")
+        # A first release is skipped only for the 404, never for another failure.
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            downloads.snapshot(["fresh"], reader=unavailable, first_release_ids={"fresh"})
+
+    def test_only_http_404_means_not_public(self):
+        import urllib.error
+        for code in (401, 403, 404, 410, 429, 500, 503):
+            with self.subTest(code=code), \
+                    mock.patch.object(downloads.urllib.request, "urlopen", side_effect=lambda *_a, **_k: (
+                        _ for _ in ()).throw(urllib.error.HTTPError("https://github.com/", code, "synthetic", None, None))), \
+                    self.assertRaises(ValueError) as caught:
+                downloads.read_downloads("demo", sleeper=lambda _: None)
+            self.assertEqual(isinstance(caught.exception, downloads.NotPublic), code == 404)
+
     def test_http_failure_never_becomes_zero(self):
         import urllib.error
         with mock.patch.object(downloads.urllib.request, "urlopen", side_effect=urllib.error.HTTPError(

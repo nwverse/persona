@@ -71,7 +71,7 @@ func (f *fakeMergeDeliveryPort) ConfirmWorkspaceMerge(_ context.Context, _ modap
 func mergeEventFixture(t *testing.T) (*okrStore, *fakeSchedulePort, *fakeMergeDeliveryPort, collectionBinding, modapi.WorkspaceMergeProof) {
 	t.Helper()
 	s, port, b := manualFixture(t)
-	key := collectionKey(b.Direction, b.Tenure)
+	key := directionCollectionKey(b.Direction)
 	cur, err := port.Inspect(t.Context(), key)
 	if err != nil {
 		t.Fatal(err)
@@ -86,7 +86,7 @@ func mergeEventFixture(t *testing.T) (*okrStore, *fakeSchedulePort, *fakeMergeDe
 		Proof:  proof,
 		Lineage: []modapi.WorkspaceMergeLineage{{
 			Direction: modapi.WorkspaceDirectionID(b.Direction),
-			Tenure:    modapi.WorkspaceTenureID(b.Tenure),
+			Tenure:    modapi.WorkspaceTenureID(testScopeTenure),
 		}},
 	}
 	adapter := &fakeMergeDeliveryPort{found: true, delivery: delivery}
@@ -124,11 +124,11 @@ func TestMergeEventCommitsOnceAndDedupsSameDelivery(t *testing.T) {
 	if len(port.eventCalls) != 1 {
 		t.Fatalf("event runs = %+v", port.eventCalls)
 	}
-	rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("observations=%d err=%v", len(rows), err)
 	}
-	admission, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, port.eventCalls[0].eventKey)
+	admission, err := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, port.eventCalls[0].eventKey)
 	if err != nil || admission == nil || admission.State != modapi.ManualStateCommitted {
 		t.Fatalf("admission=%+v err=%v", admission, err)
 	}
@@ -141,7 +141,7 @@ func TestMergeEventCommitsOnceAndDedupsSameDelivery(t *testing.T) {
 	if len(port.eventCalls) != 1 {
 		t.Fatalf("duplicate started %d runs", len(port.eventCalls))
 	}
-	rows, err = s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	rows, err = s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("after duplicate observations=%d err=%v", len(rows), err)
 	}
@@ -159,7 +159,7 @@ func TestMergeEventUnknownOutcomeNeverReplays(t *testing.T) {
 	if len(port.eventCalls) != 1 {
 		t.Fatalf("event runs = %d", len(port.eventCalls))
 	}
-	admission, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, port.eventCalls[0].eventKey)
+	admission, err := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, port.eventCalls[0].eventKey)
 	if err != nil || admission == nil || admission.State != modapi.ManualStateUnknown {
 		t.Fatalf("admission=%+v err=%v", admission, err)
 	}
@@ -170,7 +170,7 @@ func TestMergeEventUnknownOutcomeNeverReplays(t *testing.T) {
 	if len(port.eventCalls) != 1 {
 		t.Fatalf("unknown admission was replayed: %d runs", len(port.eventCalls))
 	}
-	rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("unknown run wrote observations=%d err=%v", len(rows), err)
 	}
@@ -200,14 +200,14 @@ func TestMergeEventConflictAndMissingProofRejectedAtDispatch(t *testing.T) {
 			if len(port.eventCalls) != 1 {
 				t.Fatalf("dispatch calls = %d, want 1 rejected attempt", len(port.eventCalls))
 			}
-			admission, loadErr := s.loadMergeEvent(ctx, b.Direction, b.Tenure, port.eventCalls[0].eventKey)
+			admission, loadErr := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, port.eventCalls[0].eventKey)
 			if loadErr != nil || admission == nil {
 				t.Fatalf("admission missing: %v", loadErr)
 			}
 			if admission.State != modapi.ManualStateFailed || admission.Reason != "not_eligible" {
 				t.Fatalf("admission=%+v", admission)
 			}
-			rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+			rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 			if err != nil || len(rows) != 0 {
 				t.Fatalf("rejected dispatch wrote observations=%d err=%v", len(rows), err)
 			}
@@ -236,7 +236,7 @@ func TestMergeEventAmbiguousLineageNeverInspectsSchedule(t *testing.T) {
 func TestMergeEventManualGrantDoesNotAuthorizeEvent(t *testing.T) {
 	ctx := t.Context()
 	s, port, _, _, proof := mergeEventFixture(t)
-	key := collectionKey("direction", "term")
+	key := directionCollectionKey("direction")
 	cur, err := port.Inspect(ctx, key)
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +255,7 @@ func TestMergeEventManualGrantDoesNotAuthorizeEvent(t *testing.T) {
 func TestMergeEventRejectsDeliveryBeforeEnabledPeriod(t *testing.T) {
 	ctx := t.Context()
 	s, port, _, _, proof := mergeEventFixture(t)
-	key := collectionKey("direction", "term")
+	key := directionCollectionKey("direction")
 	cur, _ := port.Inspect(ctx, key)
 	cur.EventSince = s.now().Add(time.Hour)
 	port.tasks[key] = cur
@@ -316,7 +316,7 @@ func TestMergeEventCoalescesConcurrentDifferentDeliveries(t *testing.T) {
 
 	close(release)
 	<-firstDone
-	rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+	rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("observations=%d err=%v", len(rows), err)
 	}
@@ -339,7 +339,7 @@ func TestMergeEventIgnoresUnknownNamesAndMalformedPayload(t *testing.T) {
 func controlsPatch(b collectionBinding, authorized bool) okrwire.ControlsPatch {
 	return okrwire.ControlsPatch{
 		DirectionID:          okrwire.DirectionID(b.Direction),
-		TenureID:             okrwire.TenureID(b.Tenure),
+		TenureID:             testScopeTenure,
 		CollectionAuthorized: &authorized,
 	}
 }
@@ -350,7 +350,7 @@ func mergeEventKeyFor(t *testing.T, s *okrStore, b collectionBinding, proof moda
 	t.Helper()
 	prepared, err := s.prepareMergeCollection(t.Context(), []mergeCollectionCandidate{{
 		direction: modapi.WorkspaceDirectionID(b.Direction),
-		tenure:    modapi.WorkspaceTenureID(b.Tenure),
+		tenure:    modapi.WorkspaceTenureID(testScopeTenure),
 		proof:     proof,
 	}})
 	if err != nil {
@@ -365,7 +365,7 @@ func seedMergeAdmission(t *testing.T, s *okrStore, b collectionBinding, proof mo
 	t.Helper()
 	prepared, err := s.prepareMergeCollection(t.Context(), []mergeCollectionCandidate{{
 		direction: modapi.WorkspaceDirectionID(b.Direction),
-		tenure:    modapi.WorkspaceTenureID(b.Tenure),
+		tenure:    modapi.WorkspaceTenureID(testScopeTenure),
 		proof:     proof,
 	}})
 	if err != nil {
@@ -373,7 +373,7 @@ func seedMergeAdmission(t *testing.T, s *okrStore, b collectionBinding, proof mo
 	}
 	admission := mergeEventAdmission{
 		DirectionID: b.Direction,
-		TenureID:    b.Tenure,
+		TenureID:    testScopeTenure,
 		CycleID:     prepared.ticket.cycle,
 		TodoID:      "todo-1",
 		EventKey:    prepared.key,
@@ -399,7 +399,7 @@ func distinctMergeProof(base modapi.WorkspaceMergeProof, number string, at time.
 
 func loadMergeAdmission(t *testing.T, s *okrStore, b collectionBinding, key string) *mergeEventAdmission {
 	t.Helper()
-	admission, err := s.loadMergeEvent(t.Context(), b.Direction, b.Tenure, key)
+	admission, err := s.loadMergeEvent(t.Context(), b.Direction, testScopeTenure, key)
 	if err != nil {
 		t.Fatalf("load admission: %v", err)
 	}
@@ -408,7 +408,7 @@ func loadMergeAdmission(t *testing.T, s *okrStore, b collectionBinding, key stri
 
 func committedObservations(t *testing.T, s *okrStore, b collectionBinding) int {
 	t.Helper()
-	rows, err := s.loadObservations(t.Context(), b.Direction, b.Tenure, "cycle")
+	rows, err := s.loadObservations(t.Context(), b.Direction, testScopeTenure, "cycle")
 	if err != nil {
 		t.Fatalf("load observations: %v", err)
 	}
@@ -462,7 +462,7 @@ func TestMergeEventResumesExecutionAdmissionAfterArtifactCrash(t *testing.T) {
 	key := mergeEventKeyFor(t, s, b, proof)
 	admission := mergeEventAdmission{
 		DirectionID: b.Direction,
-		TenureID:    b.Tenure,
+		TenureID:    testScopeTenure,
 		CycleID:     "cycle",
 		TodoID:      "todo-1",
 		EventKey:    key,
@@ -569,7 +569,7 @@ func TestMergeEventBusyOccurrenceIsNotTerminalized(t *testing.T) {
 	key1 := mergeEventKeyFor(t, s, b, proof1)
 	admission := mergeEventAdmission{
 		DirectionID: b.Direction,
-		TenureID:    b.Tenure,
+		TenureID:    testScopeTenure,
 		CycleID:     "cycle",
 		TodoID:      "todo-1",
 		EventKey:    key1,
@@ -717,7 +717,7 @@ func TestRapidMergeEventAdmissionRecovery(t *testing.T) {
 			}
 
 			beforeCalls := len(port.eventCalls)
-			before, loadErr := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key)
+			before, loadErr := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, key)
 			if loadErr != nil {
 				rt.Fatalf("load before event: %v", loadErr)
 			}
@@ -737,11 +737,11 @@ func TestRapidMergeEventAdmissionRecovery(t *testing.T) {
 				stableRunIDs[call.eventKey] = call.runID
 			}
 
-			a1, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key1)
+			a1, err := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, key1)
 			if err != nil {
 				rt.Fatalf("load key1: %v", err)
 			}
-			a2, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key2)
+			a2, err := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, key2)
 			if err != nil {
 				rt.Fatalf("load key2: %v", err)
 			}
@@ -760,7 +760,7 @@ func TestRapidMergeEventAdmissionRecovery(t *testing.T) {
 			}
 		}
 
-		rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+		rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 		if err != nil {
 			rt.Fatalf("load observations: %v", err)
 		}
@@ -773,7 +773,7 @@ func TestRapidMergeEventAdmissionRecovery(t *testing.T) {
 		}
 		committed := 0
 		for _, key := range []string{key1, key2} {
-			admission, loadErr := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key)
+			admission, loadErr := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, key)
 			if loadErr != nil {
 				rt.Fatalf("final load %s: %v", key, loadErr)
 			}
@@ -802,7 +802,7 @@ func TestRapidMergeEventAdmissionRecovery(t *testing.T) {
 func rolloverCycleForTest(t *testing.T, s *okrStore, b collectionBinding, id string, start, end time.Time) {
 	t.Helper()
 	ctx := t.Context()
-	old, _, err := s.cycle(ctx, b.Direction, b.Tenure, "cycle")
+	old, _, err := s.cycle(ctx, b.Direction, testScopeTenure, "cycle")
 	if err != nil {
 		t.Fatalf("load original cycle: %v", err)
 	}
@@ -812,37 +812,37 @@ func rolloverCycleForTest(t *testing.T, s *okrStore, b collectionBinding, id str
 	next.Cycle.PeriodStart = start
 	next.Cycle.PeriodEnd = end
 	next.Revision = 1
-	cycleOp, err := okrPut(okrStateCollection, okrCycleKey(b.Direction, b.Tenure, id), 0,
-		okrCycleSortKey(b.Direction, b.Tenure, next), next)
+	cycleOp, err := okrPut(okrStateCollection, okrCycleKey(b.Direction, testScopeTenure, id), 0,
+		okrCycleSortKey(b.Direction, testScopeTenure, next), next)
 	if err != nil {
 		t.Fatalf("encode next cycle: %v", err)
 	}
-	pointerRecord, err := s.get(ctx, okrStateCollection, okrActiveKey(b.Direction, b.Tenure))
+	pointerRecord, err := s.get(ctx, okrStateCollection, okrActiveKey(b.Direction, testScopeTenure))
 	if err != nil || pointerRecord == nil {
 		t.Fatalf("active pointer missing: record=%v err=%v", pointerRecord, err)
 	}
 	pointer := okrActivePointer{
 		DirectionID: okrwire.DirectionID(b.Direction),
-		TenureID:    okrwire.TenureID(b.Tenure),
+		TenureID:    testScopeTenure,
 		CycleID:     okrwire.CycleID(id),
 		UpdatedAt:   s.now().UTC(),
 	}
-	pointerOp, err := okrPut(okrStateCollection, okrActiveKey(b.Direction, b.Tenure),
-		revisionOf(pointerRecord), okrActiveSortKey(b.Direction, b.Tenure), pointer)
+	pointerOp, err := okrPut(okrStateCollection, okrActiveKey(b.Direction, testScopeTenure),
+		revisionOf(pointerRecord), okrActiveSortKey(b.Direction, testScopeTenure), pointer)
 	if err != nil {
 		t.Fatalf("encode pointer: %v", err)
 	}
 	if err := s.commit(ctx, []modapi.RecordOperation{cycleOp, pointerOp}); err != nil {
 		t.Fatalf("activate next cycle: %v", err)
 	}
-	view, err := s.activeCollectionCycle(ctx, b.Direction, b.Tenure)
+	view, err := s.activeCollectionCycle(ctx, b.Direction, testScopeTenure)
 	if err != nil {
 		t.Fatalf("active cycle after rollover: %v", err)
 	}
 	// Re-stamp with the binding reconcile actually stored (its task identity
 	// may differ from the fixture seed), as the production authorization path
 	// does after a cycle change.
-	bindingRecord, err := s.get(ctx, okrStateCollection, collectionKey(b.Direction, b.Tenure))
+	bindingRecord, err := s.get(ctx, okrStateCollection, directionCollectionKey(b.Direction))
 	if err != nil || bindingRecord == nil {
 		t.Fatalf("binding missing after rollover: record=%v err=%v", bindingRecord, err)
 	}
@@ -850,7 +850,8 @@ func rolloverCycleForTest(t *testing.T, s *okrStore, b collectionBinding, id str
 	if err != nil {
 		t.Fatalf("decode binding: %v", err)
 	}
-	if err := s.stampCollectionProof(ctx, currentBinding, view); err != nil {
+	manifest := testApprovedManifestFor(t, view.snapshot.Measurement)
+	if err := s.stampCollectionProof(ctx, currentBinding, view, manifest); err != nil {
 		t.Fatalf("restamp collection proof: %v", err)
 	}
 }
@@ -887,7 +888,7 @@ func TestMergeEventRolledCycleSettlesBlockerAndAdmitsLaterDelivery(t *testing.T)
 	if n := committedObservations(t, s, b); n != 0 {
 		t.Fatalf("old cycle observations = %d, want 0", n)
 	}
-	rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle-2")
+	rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle-2")
 	if err != nil || len(rows) != 1 {
 		t.Fatalf("new cycle observations=%d err=%v", len(rows), err)
 	}
@@ -928,7 +929,7 @@ func TestMergeEventLegacyAdmissionCycleRecovery(t *testing.T) {
 			key := mergeEventKeyFor(t, s, b, proof)
 			legacy := mergeEventAdmission{
 				DirectionID: b.Direction,
-				TenureID:    b.Tenure,
+				TenureID:    testScopeTenure,
 				TodoID:      "todo-1",
 				EventKey:    key,
 				Proof:       admissionProof,
@@ -962,7 +963,7 @@ func TestMergeEventLegacyAdmissionCycleRecovery(t *testing.T) {
 					t.Fatalf("observations=%d, want 0", n)
 				}
 			} else {
-				rows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+				rows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 				if err != nil || len(rows) != 1 {
 					t.Fatalf("observations=%d err=%v, want 1", len(rows), err)
 				}
@@ -981,7 +982,7 @@ func TestMergeEventCycleWindowRejectsStaleProof(t *testing.T) {
 	staleProof.MergedAt = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	admission := mergeEventAdmission{
 		DirectionID: b.Direction,
-		TenureID:    b.Tenure,
+		TenureID:    testScopeTenure,
 		CycleID:     "cycle",
 		TodoID:      "todo-1",
 		EventKey:    key,
@@ -1016,7 +1017,7 @@ func TestMergeEventCommitRejectsCycleRollover(t *testing.T) {
 	key := mergeEventKeyFor(t, s, b, proof)
 	admission := mergeEventAdmission{
 		DirectionID: b.Direction,
-		TenureID:    b.Tenure,
+		TenureID:    testScopeTenure,
 		CycleID:     "cycle",
 		TodoID:      "todo-1",
 		EventKey:    key,
@@ -1032,7 +1033,7 @@ func TestMergeEventCommitRejectsCycleRollover(t *testing.T) {
 		proof.MergedAt.Add(30*time.Second), proof.MergedAt.Add(7*24*time.Hour))
 
 	occurrence := modapi.ScheduleOccurrence{
-		OwnerKey: collectionKey(b.Direction, b.Tenure),
+		OwnerKey: directionCollectionKey(b.Direction),
 		TaskID:   modapi.OwnedScheduleID(b.Task),
 		RunID:    modapi.ScheduleRunID("run-" + key),
 		EventKey: key,
@@ -1046,7 +1047,7 @@ func TestMergeEventCommitRejectsCycleRollover(t *testing.T) {
 		t.Fatalf("admission=%+v, want failed/%s", got, mergeEventCycleClosedReason)
 	}
 	for _, cycle := range []string{"cycle", "cycle-2"} {
-		rows, loadErr := s.loadObservations(ctx, b.Direction, b.Tenure, cycle)
+		rows, loadErr := s.loadObservations(ctx, b.Direction, testScopeTenure, cycle)
 		if loadErr != nil || len(rows) != 0 {
 			t.Fatalf("cycle %s observations=%d err=%v, want 0", cycle, len(rows), loadErr)
 		}
@@ -1085,7 +1086,7 @@ func TestRapidMergeEventCycleRecovery(t *testing.T) {
 			}
 			prepared, err := s.prepareMergeCollection(ctx, []mergeCollectionCandidate{{
 				direction: modapi.WorkspaceDirectionID(b.Direction),
-				tenure:    modapi.WorkspaceTenureID(b.Tenure),
+				tenure:    modapi.WorkspaceTenureID(testScopeTenure),
 				proof:     proof1,
 			}})
 			if err != nil {
@@ -1097,7 +1098,7 @@ func TestRapidMergeEventCycleRecovery(t *testing.T) {
 			}
 			admission := mergeEventAdmission{
 				DirectionID: b.Direction,
-				TenureID:    b.Tenure,
+				TenureID:    testScopeTenure,
 				CycleID:     cycleID,
 				TodoID:      "todo-1",
 				EventKey:    key1,
@@ -1138,7 +1139,7 @@ func TestRapidMergeEventCycleRecovery(t *testing.T) {
 			}
 
 			beforeCalls := len(port.eventCalls)
-			before, loadErr := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key)
+			before, loadErr := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, key)
 			if loadErr != nil {
 				rt.Fatalf("load before event: %v", loadErr)
 			}
@@ -1163,11 +1164,11 @@ func TestRapidMergeEventCycleRecovery(t *testing.T) {
 				rt.Fatalf("terminal admission %s was re-run", key)
 			}
 
-			a1, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key1)
+			a1, err := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, key1)
 			if err != nil {
 				rt.Fatalf("load key1: %v", err)
 			}
-			a2, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key2)
+			a2, err := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, key2)
 			if err != nil {
 				rt.Fatalf("load key2: %v", err)
 			}
@@ -1181,14 +1182,14 @@ func TestRapidMergeEventCycleRecovery(t *testing.T) {
 		}
 
 		// The old cycle must never receive a write after the rollover.
-		oldRows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle")
+		oldRows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle")
 		if err != nil {
 			rt.Fatalf("load old observations: %v", err)
 		}
 		if len(oldRows) != 0 {
 			rt.Fatalf("old cycle received %d observations after rollover", len(oldRows))
 		}
-		newRows, err := s.loadObservations(ctx, b.Direction, b.Tenure, "cycle-2")
+		newRows, err := s.loadObservations(ctx, b.Direction, testScopeTenure, "cycle-2")
 		if err != nil {
 			rt.Fatalf("load new observations: %v", err)
 		}
@@ -1200,7 +1201,7 @@ func TestRapidMergeEventCycleRecovery(t *testing.T) {
 			seenIDs[string(row.ID)] = true
 		}
 		committed := 0
-		a2, err := s.loadMergeEvent(ctx, b.Direction, b.Tenure, key2)
+		a2, err := s.loadMergeEvent(ctx, b.Direction, testScopeTenure, key2)
 		if err != nil {
 			rt.Fatalf("final load key2: %v", err)
 		}

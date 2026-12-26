@@ -14,7 +14,8 @@ import { Icon } from "../../ui/icons";
 import { useFullText } from "./FullText";
 import { Thumb } from "./Steps";
 import { shortenBareLinks } from "./short-links";
-import { readSupervisionPrompt, supervisionFallbackText, type SupervisionPrompt, type SupervisionTask } from "./supervision-prompt";
+import { readSupervisionPrompt, type SupervisionPrompt, type SupervisionTask } from "./supervision-prompt";
+import { supervisionFallbackText } from "./supervision-prompt-text";
 import { supervisionTriggerLabel } from "./supervision-trigger";
 import { hasSystemEventSummary, splitSystemEventSummaries } from "./system-event-summary";
 
