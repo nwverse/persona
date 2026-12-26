@@ -653,12 +653,14 @@ func rankRecallCandidates(req RecallRequest, items, dfCorpus []RecallItem, stats
 	queryTerms := TokenizeRecallQueryTerms(req.Query)
 	taskType := strings.ToLower(strings.TrimSpace(req.TaskType))
 	scopes := normalizeToolScopes(req.ToolScopes)
-	entities := normalizeEntities(req.Entities)
-	projects := normalizeEntities(req.Projects)
-	// Non-empty query text that yields zero valid terms (e.g. stopwords,
-	// punctuation, digits, or a single CJK rune) without any structured anchor
-	// must return empty rather than falling back to unranked base scores.
-	if strings.TrimSpace(req.Query) != "" && len(queryTerms) == 0 && len(scopes) == 0 && len(entities) == 0 && len(projects) == 0 {
+	entities, projects := NormalizeRecallRequestAnchors(req.Entities, req.Projects)
+	// Non-empty query text or anchor-only request (without task_type) that yields
+	// zero valid terms/anchors (e.g. stopwords, punctuation, single CJK rune, or
+	// opaque machine refs) must return empty rather than falling back to unranked
+	// base scores.
+	hasRawAnchor := hasNonEmptyRecallInput(req.Entities) || hasNonEmptyRecallInput(req.Projects) || hasNonEmptyRecallInput(req.ToolScopes)
+	if (strings.TrimSpace(req.Query) != "" || (hasRawAnchor && taskType == "")) &&
+		len(queryTerms) == 0 && len(scopes) == 0 && len(entities) == 0 && len(projects) == 0 {
 		tr.RejectReasons["empty_query_terms"]++
 		return nil
 	}
@@ -994,6 +996,8 @@ func (m *RecallTokenMatcher) Match(mt RecallMatchText) (anchorMask, bodyMask uin
 }
 
 func ruleScore(it RecallItem, taskType string, queryTerms, scopes, entities, projects []string) int {
+	scopes = normalizeToolScopes(scopes)
+	entities, projects = NormalizeRecallRequestAnchors(entities, projects)
 	var qts []RecallQueryTerm
 	var weights []int
 	var qm RecallTokenMatcher
@@ -1053,12 +1057,9 @@ func ruleScoreWithWeights(it *RecallItem, taskType string, queryTerms []RecallQu
 		}
 	}
 	// Project anchors live on SourceRef / triggers and must never dereference
-	// a nil Triggers pointer. Skip projects already counted in entities so the
-	// same token is not double-scored.
+	// a nil Triggers pointer. NormalizeRecallRequestAnchors already excludes any
+	// project present in entities so the same token is not double-scored.
 	for _, p := range projects {
-		if containsString(entities, p) {
-			continue
-		}
 		if (it.Triggers != nil && triggerContains(it.Triggers.Entities, p)) ||
 			ContainsQueryTokenFold(it.SourceRef, p) ||
 			ContainsQueryTokenFold(it.Text, p) {
@@ -1702,6 +1703,54 @@ func normalizeKindFilter(kinds []string) []string {
 		}
 	}
 	return out
+}
+
+const maxRecallRequestAnchors = 16
+
+func hasNonEmptyRecallInput(in []string) bool {
+	for _, s := range in {
+		if strings.TrimSpace(s) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeRecallRequestAnchors normalizes, deduplicates, filters opaque
+// machine refs and sub-2-byte tokens, and caps request entities and projects
+// (excluding any project already present in entities) so hot-index and live
+// recall evaluate identical structured anchors.
+func NormalizeRecallRequestAnchors(rawEntities, rawProjects []string) (entities, projects []string) {
+	seen := make(map[string]struct{}, len(rawEntities)+len(rawProjects))
+	for _, raw := range rawEntities {
+		e := strings.ToLower(strings.TrimSpace(raw))
+		if len(e) < 2 || IsOpaqueRecallRef(e) {
+			continue
+		}
+		if _, dup := seen[e]; dup {
+			continue
+		}
+		seen[e] = struct{}{}
+		entities = append(entities, e)
+		if len(entities) == maxRecallRequestAnchors {
+			break
+		}
+	}
+	for _, raw := range rawProjects {
+		p := strings.ToLower(strings.TrimSpace(raw))
+		if len(p) < 2 || IsOpaqueRecallRef(p) {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		projects = append(projects, p)
+		if len(projects) == maxRecallRequestAnchors {
+			break
+		}
+	}
+	return entities, projects
 }
 
 func normalizeToolScopes(in []string) []string {

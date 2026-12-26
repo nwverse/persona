@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/overview"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/portrait"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/provenance"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 	"github.com/nwverse/persona/sdk/go/ext"
 )
@@ -882,6 +883,7 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	src.Categories = cats
 
 	userEvidence, hasAgentEvidence := false, false
+	ordinaryUserCount, s3Count := 0, 0
 	var sessionClasses []string
 	evs := entryResolvedEvidence(st, e, excluded)
 	if len(evs) > src.Count {
@@ -905,6 +907,12 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 		if sc := string(ev.SessionClass); sc != "" {
 			sessionClasses = append(sessionClasses, sc)
 		}
+		if provenance.IsAgentSessionEvidence(ev.Source, ev.Ref) {
+			s3Count++
+		}
+		if isOrdinaryUserEvidence(st, ev) {
+			ordinaryUserCount++
+		}
 		if ev.Day != "" && len(seenDays) < 2 && !seenDays[ev.Day] {
 			seenDays[ev.Day] = true
 			extraDays = append(extraDays, ev.Day)
@@ -918,8 +926,9 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	}
 	src.SpeakerUser = userEvidence
 	src.AssistantOnly = hasAgentEvidence && !userEvidence && e.User == nil
-	// Preserve evidence session classes so the Gate 3 dispatched/meta/scheduled
-	// blacklist in the projection actually sees them.
+	src.HasOrdinaryUserEvidence = ordinaryUserCount >= 1 && ordinaryUserCount >= s3Count
+	// Preserve evidence session classes so Gate 3 blocks noise-only entries
+	// when direct owner evidence does not meet or exceed S3 evidence count.
 	src.SessionClasses = sessionClasses
 
 	// Tool scope / error signature derivation for the narrowed pitfall family.
@@ -943,6 +952,41 @@ func recallSourceFromEntryWithLookup(st *store.State, e *entry.Entry, entityName
 	}
 	src.Entities = deriveRecallEntitiesWithLookup(e, entityNames)
 	return src
+}
+
+// isOrdinaryUserEvidence reports whether ev comes from an allowlisted direct
+// human channel (S1 assistant chat, S2 ask card, or S8 instant chat — never S3
+// agent sessions, code-hosting comments, S12 ledger, or unknown channels),
+// represents a direct non-excluded owner utterance, and carries no noise
+// session class. Source and role checks run before st.QuoteHint so S3 and
+// non-allowlisted rows skip the session-hint lookup.
+func isOrdinaryUserEvidence(st *store.State, ev entry.Evidence) bool {
+	channel := provenance.DirectHumanSourceClass(ev.Source, ev.Ref)
+	if channel == "" {
+		return false
+	}
+	role := strings.ToLower(strings.TrimSpace(ev.Role))
+	if role != "" && role != "user" {
+		return false
+	}
+	who := strings.TrimSpace(ev.Who)
+	if channel == entry.SrcChat {
+		// Group quote blocks in instant chats clear Who while leaving Role="user"
+		// (curate/observe.go); require explicit self attribution on S8 chats.
+		if who != entry.WhoSelf {
+			return false
+		}
+	} else if role != "user" && who != entry.WhoSelf {
+		return false
+	}
+	hint := st.QuoteHint(ev.Ref)
+	if entry.IsExcludedOwnerQuote(ev, hint, entry.ProfileDefault) {
+		return false
+	}
+	if memsrc.IsNoiseSessionClass(string(ev.SessionClass)) || memsrc.IsNoiseSessionClass(string(hint.SessionClass)) {
+		return false
+	}
+	return true
 }
 
 func isPersonaMCPEntry(e *entry.Entry) bool {
@@ -1771,6 +1815,8 @@ func QueryLiveRecallCandidatesFromInputs(in RecallProjectionInputs, req memsrc.R
 // QueryLiveRecallCandidatesFromInputsCtx scans already-resident live state
 // entries and in-memory curated sidecars in a single full pass using the shared
 // privacy classifier, request allowlist, and unified matchable-text extractor.
+// Live lookup intentionally does not support ToolScopes; tool-scope matching
+// runs on the hot index only.
 func QueryLiveRecallCandidatesFromInputsCtx(ctx context.Context, in RecallProjectionInputs, req memsrc.RecallRequest, opts memsrc.RecallIndexOptions) ([]memsrc.RecallItem, *memsrc.RecallCorpusStats) {
 	if in.State == nil && in.Overview == nil && in.Portrait == nil && in.Ledger == nil && len(in.Stances) == 0 {
 		return nil, nil
@@ -1803,26 +1849,7 @@ func queryLiveRecallCandidatesWithDerived(ctx context.Context, in RecallProjecti
 	if len(qTerms) > 64 {
 		qTerms = qTerms[:64]
 	}
-	var ents, projs []string
-	for _, e := range req.Entities {
-		if e = strings.ToLower(strings.TrimSpace(e)); len(e) >= 2 && !memsrc.IsOpaqueRecallRef(e) && len(ents) < 16 {
-			ents = append(ents, e)
-		}
-	}
-	for _, p := range req.Projects {
-		if p = strings.ToLower(strings.TrimSpace(p)); len(p) >= 2 && !memsrc.IsOpaqueRecallRef(p) && len(projs) < 16 {
-			dup := false
-			for _, e := range ents {
-				if e == p {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				projs = append(projs, p)
-			}
-		}
-	}
+	ents, projs := memsrc.NormalizeRecallRequestAnchors(req.Entities, req.Projects)
 	if len(qTerms) == 0 && len(ents) == 0 && len(projs) == 0 && len(wantIDs) == 0 {
 		return nil, nil
 	}

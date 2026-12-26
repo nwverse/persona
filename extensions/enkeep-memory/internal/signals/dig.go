@@ -620,12 +620,12 @@ func toEntryWithDemote(o *Options, st *store.State, s *session, rec *entry.Dig, 
 	if f == entry.Tools && m.Pitfall == "" && m.Fix == "" && m.Choice == "" && !slices.Contains([]string{"approach", "boundary", "ask"}, m.Kind) {
 		return nil, "a fact, not a way of working", ""
 	}
-	src, role, who := entry.SrcTools, "tool", ""
+	src, role, who, speaker := entry.SrcTools, "tool", "", "tool"
 	switch it.Kind {
 	case kUser:
-		src, role, who = s.Source, "user", entry.WhoSelf
+		src, role, who, speaker = s.Source, "user", entry.WhoSelf, norm.Me
 	case kAgent:
-		role = "agent"
+		role, speaker = "agent", "Agent"
 		if it.Seq < rec.FromSeq || it.Seq > rec.ThruSeq {
 			src = s.Source
 		}
@@ -654,6 +654,7 @@ func toEntryWithDemote(o *Options, st *store.State, s *session, rec *entry.Dig, 
 		Ref:          s.Ref,
 		Day:          day,
 		Seq:          it.Seq,
+		Speaker:      speaker,
 		Who:          who,
 		Role:         role,
 		Quote:        cut(verify.Redact(m.Quote), 200),

@@ -1024,7 +1024,7 @@ function AssistantModelPanelView({
     });
   };
   const routeNote = showVerdictNote && activeVerdict ? (
-    <VerdictNote verdict={activeVerdict} catalog={exec.catalog} busy={switching || restoring} onReplace={handleAlternative} />
+    <VerdictNote verdict={activeVerdict} catalog={exec.catalog} machine={mid} busy={switching || restoring} onReplace={handleAlternative} />
   ) : undefined;
 
   const effectiveDef = chat.def === undefined ? info?.def : chat.def;

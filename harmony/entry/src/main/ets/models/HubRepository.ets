@@ -162,7 +162,11 @@ export class HubRepository {
   }
   private async patchUIPlacements(path: string, patch: UIPlacementPatch): Promise<Record<string, Object>> {
     // The layout revision is the write precondition. An uncertain reply is resolved by reading the layout.
-    return Wire.parse(await this.transport.request(path, 'PATCH', JSON.stringify(patch)));
+    try {
+      return Wire.parse(await this.transport.request(path, 'PATCH', JSON.stringify(patch)));
+    } finally {
+      this.invalidateInFlightGets(path);
+    }
   }
 
   private propagateCallFailure(error: Object): Error {

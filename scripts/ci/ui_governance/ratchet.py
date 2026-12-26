@@ -156,8 +156,12 @@ def scan(root):
 
 def parity_paths(root):
     views = {file.relative_to(root).as_posix() for file in (root / parity.WEB_VIEWS).rglob("*-placements.ts")}
-    catalog = {path for file in (root / parity.CATALOG).glob("*.go")
-               if parity.catalog_source(path := file.relative_to(root).as_posix())}
+    catalog = set()
+    if (root / parity.CATALOG_GEN).is_file():
+        catalog.add(parity.CATALOG_GEN)
+    if (root / parity.CATALOG).is_dir():
+        catalog.update(path for file in (root / parity.CATALOG).glob("*.go")
+                       if parity.catalog_source(path := file.relative_to(root).as_posix()))
     return parity.SOURCES | views | catalog
 
 

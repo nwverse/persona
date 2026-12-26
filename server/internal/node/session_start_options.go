@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -107,9 +108,9 @@ func (n *Node) workSessionOptions(ctx context.Context, name, configuredAgent, ho
 	if isManaged {
 		command = opts.AgentType
 	}
-	check := localCallableCommand(command)
+	check := hostproc.LocalCallableCommand(command)
 	if isManaged && managed.Local {
-		check = localProgramCommand(proto.ExpandHome(cmp.Or(managed.Program, "claude"), n.home))
+		check = hostproc.LocalProgramCommand(proto.ExpandHome(cmp.Or(managed.Program, "claude"), n.home))
 	}
 	if err := loginShell(ctx, check).Run(); err != nil {
 		return opts, workStartRefused("work_launcher_unavailable", "The launcher command is missing on this computer.")
