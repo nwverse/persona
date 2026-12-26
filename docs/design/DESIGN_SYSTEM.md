@@ -1999,7 +1999,9 @@ For people who manage Agents in herdr, Settings › Agents uses the same `Row` a
 `Switch` for **Use the herdr tab name as the session name** (#11576). It is off
 by default and uses the hub-confirmed value. When the tab name is primary, the
 sidebar and chat header keep the CLI title in the hover text, and search can
-show it on the secondary line. The existing Rename dialog uses one **Name**
+show it on the secondary line. An Agent outside its tab's first pane adds its
+CLI title after the tab name (`Plan · Review the export`), so the Agents of one
+tab do not read the same (#42321). The existing Rename dialog uses one **Name**
 field for these sessions.
 
 ### 3.7.1.1 Segmented choices (web, #24539)
