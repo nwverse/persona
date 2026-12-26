@@ -303,7 +303,18 @@ Errors beyond the error code include only `message`, never content or secrets. I
 - `token` (at most 64 characters) is the hub's name for the card. It is opaque to the extension, only matches a press to its card, and grants nothing.
 - `actions` are 1 to 10 buttons in the order to draw them, each a `MessagingAction` (`id`, `title`, `destructive?`, `confirm?`; `messaging.schema.json`). A title has at most 20 characters and may be a shortened option. An action with `confirm` asks the owner to confirm with that sentence before it counts.
 - Answer with the message's `message_id`. The hub takes the card down with `channel.edit`: `text` replaces the message and says how the question ended, and the buttons go.
-- The hub decides which buttons a question gets. The extension only draws them.
+- The hub decides which buttons a question gets (`channelpace.ButtonAsk`). The extension only draws them. `text` is what a text channel gets:
+
+  | Card | Buttons |
+  | --- | --- |
+  | Question with one choice, up to 9 options | Each option, Dismiss |
+  | Tool permission | Allow, Deny, and Always allow (confirmed) where the hub keeps it |
+  | Permission with a choice of sender | Each usable sender, Deny |
+  | Plan | Approve with automatic file edits, approve and run (confirmed), Send back |
+  | Terminal dialog | Each option that wants no typing |
+  | Several questions or choices, a free answer, more buttons than fit | None: answered by typing |
+  | A card the hub refuses from a channel (`channel.ReplyRefused`), a payment, an irreversible decision, one that needs the owner in person, a secret, a form, an extension's page, an owner action whose text is cut | None: the text says to use the App |
+
 
 This is the interface. No question is sent this way until the hub is wired to it, so an extension that needs questions today declares `asks: text`. A message without buttons has no `ask` field and is unchanged.
 
