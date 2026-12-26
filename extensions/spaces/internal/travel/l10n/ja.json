@@ -1,4 +1,8 @@
 {
+  "field.booking_calendar": "元のカレンダー",
+  "field.booking_canceled_for": "取り消した旅行",
+  "field.canceled_bookings": "取り消した予約",
+  "field.booking_link": "カレンダーの版",
   "field.show_itinerary": "旅程表を表示",
   "field.trip_zone": "既定のタイムゾーン",
   "field.connection_min": "乗り継ぎ時間（分）",

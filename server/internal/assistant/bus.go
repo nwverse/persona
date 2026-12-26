@@ -1409,7 +1409,6 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 		}
 		if p.ID != "" {
 			s.keptMessages().CredentialRevoked(ctx, p.ID)
-			s.healthCredentialRevoked(ctx, p.ID)
 			if b.opts.Devices != nil {
 				b.opts.Devices.Event(ev.name, ev.params)
 			}

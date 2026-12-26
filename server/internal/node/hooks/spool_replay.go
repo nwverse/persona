@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/stoploss"
 )
 
 var (
@@ -90,7 +91,7 @@ func (n *Replay) Run(ctx context.Context, sp *Spool, replayed chan struct{}, sta
 		switch {
 		case time.Since(e.At) > SpoolMaxAge:
 			stale++
-		case n.allowEntry != nil && !n.allowEntry(e.Kind, e.Request):
+		case !n.Allows(e.Kind, e.Request):
 			blocked++
 		case e.Kind == "hook" && n.ahead.Behind(e):
 			n.replayQuestion(e) // stale news is dropped, but a resumed hook still needs its exact question state
@@ -271,6 +272,11 @@ func SleepContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// Allows: the user has not stopped what an event or notification that was kept is about.
+func (n *Replay) Allows(kind string, req nodeclient.Request) bool {
+	return n.allowEntry == nil || n.allowEntry(kind, req)
+}
+
 // RetryNotifications tries again, on this connection, the notifications its replay kept, and one that the connection
 // before put in the spool after the replay had looked: after each wait of ReplayRetryAfter (the last one repeating),
 // until none is left or the connection ends. Refusals count, so one goes
@@ -309,7 +315,7 @@ func (n *Replay) RetryNotificationsOnce(ctx context.Context, sp *Spool) (again b
 			done.add(e.ID)
 			continue
 		}
-		if n.allowEntry != nil && !n.allowEntry(e.Kind, e.Request) {
+		if !n.Allows(e.Kind, e.Request) {
 			n.logf("spool: notification %s blocked by stop-loss, dropped unsent", e.ID)
 			done.add(e.ID)
 			continue
@@ -373,11 +379,38 @@ type Replay struct {
 	ownPane      func(string) string
 	observe      func(nodeclient.Request, hookwire.Input, time.Time) (string, bool)
 	send         func(event) error
-	notifyCall   func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error)
+	notifyCall   NotifyCall
 	disconnected <-chan struct{}
 	controlReady <-chan struct{}
 	allowEntry   func(kind string, req nodeclient.Request) bool
+	paneSession  func(pane string) string // the session that runs in a pane, as this node writes it; "" when none is known
 	logf         func(string, ...any)
+}
+
+// WithStopLoss holds the replay until state's directives are here, and asks them about every entry. lookup says what a
+// session belongs to; its workflow is the task of the workspace that the session shares. A notification names no session:
+// it is about the one that asked for it, and about the task (todo) which that one was started for.
+func (n *Replay) WithStopLoss(state *stoploss.NodeState, lookup func(session string) (workflow, direction, launcher, model string), paneSession, todo func(string) string) *Replay {
+	n.paneSession = paneSession
+	return n.WithControlBarrier(state.ControlReady(), func(kind string, req nodeclient.Request) bool {
+		if !state.AllowSpoolInput(kind, req.Input, lookup) {
+			return false
+		}
+		session := req.SessionID // which Notify wrote down
+		if session == "" && kind == "notify" {
+			session = paneSession(n.ownPane(req.Pane)) // standby knows only the pane
+		}
+		if session == "" {
+			return true
+		}
+		shared, direction, launcher, model := lookup(session)
+		about := stoploss.NewTarget().WithSession(session).WithRootWorkflow(shared).WithDirection(direction).WithLauncher(launcher).WithModel(model)
+		if id := todo(session); id != "" {
+			about = about.WithWorkflow("todo:" + id)
+		}
+		_, stopped := state.CancelsActive(about)
+		return !stopped
+	})
 }
 
 // WithControlBarrier configures an optional control-plane readiness channel and per-entry predicate
@@ -391,7 +424,7 @@ func (n *Replay) WithControlBarrier(controlReady <-chan struct{}, allowEntry fun
 	return n
 }
 
-func NewReplay(peer *rpc.Peer, ahead *ReplayAhead, questions *Questions, ownPane func(string) string, observe func(nodeclient.Request, hookwire.Input, time.Time) (string, bool), notify func(context.Context, nodeclient.Request, string) (nodeclient.NotifyReply, error), logf func(string, ...any)) *Replay {
+func NewReplay(peer *rpc.Peer, ahead *ReplayAhead, questions *Questions, ownPane func(string) string, observe func(nodeclient.Request, hookwire.Input, time.Time) (string, bool), notify NotifyCall, logf func(string, ...any)) *Replay {
 	return &Replay{ahead: ahead, questions: questions, ownPane: ownPane, observe: observe, notifyCall: notify, logf: logf,
 		send: func(p event) error { return peer.Notify("hook.event", p) }, disconnected: peer.Done()}
 }

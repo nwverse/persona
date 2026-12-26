@@ -1,4 +1,8 @@
 {
+  "field.booking_calendar": "来源日历",
+  "field.booking_canceled_for": "已取消的旅行预订",
+  "field.canceled_bookings": "已取消的预订",
+  "field.booking_link": "日历版本",
   "field.show_itinerary": "显示行程表",
   "field.trip_zone": "默认时区",
   "field.connection_min": "预留转乘时间（分钟）",

@@ -27,6 +27,160 @@ func MessagesLowestEffort(efforts []string) string {
 	return ""
 }
 
+// lowestChatEffort returns the weakest positive reasoning effort tier present in efforts (weakest-first:
+// minimal..max), or "" when none is listed.
+func lowestChatEffort(efforts []string) string {
+	for _, level := range []string{"minimal", "low", "medium", "high", "xhigh", "max"} {
+		for _, candidate := range efforts {
+			if strings.EqualFold(strings.TrimSpace(candidate), level) {
+				return level
+			}
+		}
+	}
+	return ""
+}
+
+var supportedEffortCues = []string{
+	"supported values", "allowed values", "valid values",
+	"supported options", "allowed options", "valid options",
+	"supported levels", "allowed levels", "valid levels",
+	"must be one of", "not one of", "input should be", "expected one of",
+}
+
+func isPositiveEffortLevel(tok string) bool {
+	switch tok {
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		return true
+	}
+	return false
+}
+
+// supportedEffortsFromMessage extracts positive effort levels (minimal..max) explicitly enumerated after a
+// supported-values cue in message, stopping at the end of the enumeration clause so trailing prose cannot leak tokens.
+func supportedEffortsFromMessage(message string) []string {
+	lower := strings.ToLower(message)
+	var out []string
+	seen := map[string]bool{}
+	for _, cue := range supportedEffortCues {
+		for offset := 0; offset < len(lower); {
+			idx := strings.Index(lower[offset:], cue)
+			if idx < 0 {
+				break
+			}
+			start := offset + idx + len(cue)
+			clause := lower[start:]
+			cut := len(clause)
+			foundAny := false
+			for i := 0; i < len(clause); i++ {
+				ch := clause[i]
+				if ch == '\n' || ch == '\r' || ch == ';' || ch == ']' {
+					cut = i
+					break
+				}
+				if ch == '.' && (i+1 == len(clause) || clause[i+1] == ' ' || clause[i+1] == '\t' || clause[i+1] == '\n' || clause[i+1] == '\r') {
+					cut = i
+					break
+				}
+				if ch == ')' && foundAny {
+					cut = i
+					break
+				}
+				if isIdentByte(rune(ch)) && (i == 0 || !isIdentByte(rune(clause[i-1]))) {
+					j := i + 1
+					for j < len(clause) && isIdentByte(rune(clause[j])) {
+						j++
+					}
+					if isPositiveEffortLevel(clause[i:j]) {
+						foundAny = true
+					}
+				}
+			}
+			for _, tok := range strings.FieldsFunc(clause[:cut], func(r rune) bool { return !isIdentByte(r) }) {
+				if isPositiveEffortLevel(tok) && !seen[tok] {
+					seen[tok] = true
+					out = append(out, tok)
+				}
+			}
+			offset = start
+		}
+	}
+	return out
+}
+
+// supportedEffortsFromError extracts positive effort levels enumerated in a gateway rejection body.
+func supportedEffortsFromError(raw []byte) []string {
+	if len(raw) == 0 || HasRecognizedErrorCode(raw) {
+		return nil
+	}
+	var probe messagesErrorObject
+	if json.Unmarshal(raw, &probe) != nil {
+		return supportedEffortsFromMessage(string(raw))
+	}
+	var parsed extractedMessagesError
+	parsed.collectObject(raw, 0)
+	if parsed.hasRecognizedCode || parsed.hasCeiling {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(levels []string) {
+		for _, level := range levels {
+			if !seen[level] {
+				seen[level] = true
+				out = append(out, level)
+			}
+		}
+	}
+	for _, detail := range parsed.details {
+		if detailLocHasBudgetTokens(detail.Loc) {
+			continue
+		}
+		for _, part := range detail.Loc {
+			if name, ok := part.(string); ok && isMessagesEffortParam(name) {
+				add(supportedEffortsFromMessage(detail.Msg))
+				break
+			}
+		}
+	}
+	if parsed.param == "" || isMessagesEffortParam(parsed.param) {
+		for _, msg := range parsed.candidates() {
+			add(supportedEffortsFromMessage(msg))
+		}
+	}
+	return out
+}
+
+// isEffortForbiddenCode reports the explicit structured error code emitted when a gateway forbids the requested
+// reasoning effort on an account/plan (such as HTTP 403 reasoning_effort_not_allowed for "none").
+func isEffortForbiddenCode(code string) bool {
+	return strings.EqualFold(strings.TrimSpace(code), "reasoning_effort_not_allowed")
+}
+
+// isEffortForbiddenError checks a structured JSON HTTP 403 error body for the explicit reasoning_effort_not_allowed
+// machine code. Generic 403 auth, permission, WAF, ceiling, and recognized errors always return false.
+func isEffortForbiddenError(raw []byte) bool {
+	if len(raw) == 0 || HasRecognizedErrorCode(raw) {
+		return false
+	}
+	var probe messagesErrorObject
+	if json.Unmarshal(raw, &probe) != nil {
+		return false
+	}
+	var parsed extractedMessagesError
+	parsed.collectObject(raw, 0)
+	if parsed.hasRecognizedCode || parsed.hasCeiling {
+		return false
+	}
+	if parsed.param != "" && !isMessagesEffortParam(parsed.param) {
+		return false
+	}
+	if isEffortForbiddenCode(parsed.code) {
+		return true
+	}
+	code, _, typ, ok := gatewayErrorDetailsWithType(raw)
+	return ok && (isEffortForbiddenCode(code) || isEffortForbiddenCode(typ))
+}
+
 func containsEffortFold(efforts []string, target string) bool {
 	target = strings.TrimSpace(target)
 	for _, candidate := range efforts {
@@ -62,12 +216,31 @@ func messagesEffortForRequest(cfg Config, r Request) string {
 }
 
 // messagesOffFallback is the level to ask for once a gateway has rejected thinking-off for cfg's model: the weakest
-// level the catalog declares, or "" when it declares none (the request then goes without thinking/output_config).
+// level the catalog declares, or "" when it declares none.
 func messagesOffFallback(cfg Config) string {
 	if cfg.ModelNoEffort {
 		return ""
 	}
 	return MessagesLowestEffort(cfg.ModelEfforts)
+}
+
+// messagesOffFallbackForRejection resolves the lowest supported Messages effort tier after a gateway rejects
+// thinking-off: declared catalog levels first, then positive levels enumerated in the rejection error, and finally
+// "low" when the gateway returned the explicit reasoning_effort_not_allowed code without enumerating tiers.
+func messagesOffFallbackForRejection(cfg Config, raw []byte, forbiddenOff bool) string {
+	if cfg.ModelNoEffort {
+		return ""
+	}
+	if fallback := MessagesLowestEffort(cfg.ModelEfforts); fallback != "" {
+		return fallback
+	}
+	if fallback := MessagesLowestEffort(supportedEffortsFromError(raw)); fallback != "" {
+		return fallback
+	}
+	if forbiddenOff {
+		return "low"
+	}
+	return ""
 }
 
 // normalizeMessagesEffortKey collapses off/none/disabled to one key so all spellings of "off" share a cache entry.
@@ -80,14 +253,19 @@ func normalizeMessagesEffortKey(effort string) string {
 }
 
 // messagesEffortCompatibility separates a gateway that rejects thinking/output_config as a whole field from one
-// that rejects only a specific effort value (such as "off" / "none").
+// that rejects only a specific effort value (such as "off" / "none"), and remembers any learned off-fallback tier.
 type messagesEffortCompatibility struct {
-	allUntil time.Time
-	efforts  map[string]time.Time
+	allUntil         time.Time
+	efforts          map[string]time.Time
+	offFallback      string
+	offFallbackUntil time.Time
 }
 
 func (e *messagesEffortCompatibility) latestUntil() time.Time {
 	latest := e.allUntil
+	if e.offFallbackUntil.After(latest) {
+		latest = e.offFallbackUntil
+	}
 	for _, until := range e.efforts {
 		if until.After(latest) {
 			latest = until
@@ -102,7 +280,11 @@ func (e *messagesEffortCompatibility) prune(current time.Time) bool {
 			delete(e.efforts, k)
 		}
 	}
-	return e.allUntil.After(current) || len(e.efforts) > 0
+	if !e.offFallbackUntil.After(current) {
+		e.offFallback = ""
+		e.offFallbackUntil = time.Time{}
+	}
+	return e.allUntil.After(current) || len(e.efforts) > 0 || e.offFallbackUntil.After(current)
 }
 
 type messagesEffortCache struct {
@@ -171,6 +353,8 @@ func (c *messagesEffortCache) rememberMessagesEffortRejection(key, effort string
 	until := current.Add(messagesEffortCompatTTL)
 	if allEfforts {
 		entry.allUntil = until
+		entry.offFallback = ""
+		entry.offFallbackUntil = time.Time{}
 		return
 	}
 	effortKey := normalizeMessagesEffortKey(effort)
@@ -182,6 +366,62 @@ func (c *messagesEffortCache) rememberMessagesEffortRejection(key, effort string
 		entry.efforts = map[string]time.Time{}
 	}
 	entry.efforts[effortKey] = until
+}
+
+func (c *messagesEffortCache) offFallback(key string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return ""
+	}
+	current := now()
+	if !entry.prune(current) {
+		delete(c.entries, key)
+		return ""
+	}
+	if entry.allUntil.After(current) || !entry.offFallbackUntil.After(current) {
+		return ""
+	}
+	return entry.offFallback
+}
+
+func (c *messagesEffortCache) rememberOffFallback(key, fallback string) {
+	fallback = MessagesLowestEffort([]string{fallback})
+	if fallback == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]*messagesEffortCompatibility{}
+	}
+	current := now()
+	for id, entry := range c.entries {
+		if !entry.prune(current) {
+			delete(c.entries, id)
+		}
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= messagesEffortCompatLimit {
+		oldestID, oldest := "", current
+		for id, entry := range c.entries {
+			latest := entry.latestUntil()
+			if oldestID == "" || latest.Before(oldest) {
+				oldestID, oldest = id, latest
+			}
+		}
+		delete(c.entries, oldestID)
+	}
+	entry := c.entries[key]
+	if entry == nil {
+		entry = &messagesEffortCompatibility{}
+		c.entries[key] = entry
+	}
+	if entry.allUntil.After(current) {
+		return
+	}
+	entry.offFallback = fallback
+	entry.offFallbackUntil = current.Add(messagesEffortCompatTTL)
 }
 
 // OmitMessagesEffort reports whether this Messages connection/model already rejected thinking or output_config

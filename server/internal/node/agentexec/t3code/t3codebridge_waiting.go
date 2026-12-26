@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A start with no first message on T3 Code (docs/integrations/engines.md "T3 Code"). The apps' New Agent starts a
@@ -97,7 +96,7 @@ func (b *t3codeBridge) waitingRequest(ctx context.Context, method, sid, text str
 		b.wakeSoon()
 		return ok, nil
 	}
-	return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: " + method}
+	return nil, refusal("unsupported", "unsupported: "+method, nil)
 }
 
 // firstMessage starts the waiting session sid's thread with text and pics. One at a time: a message sent while the
@@ -117,7 +116,7 @@ func (b *t3codeBridge) firstMessage(ctx context.Context, sid, text string, pics 
 	b.mu.Unlock()
 	switch {
 	case w == nil:
-		return false, &rpc.Error{Code: "session_gone", Message: "这个会话已经不在 T3 Code 里了"}
+		return false, refusal("session_gone", "这个会话已经不在 T3 Code 里了", nil)
 	case threadID != "":
 		return b.send(ctx, threadID, text, pics, steer)
 	}

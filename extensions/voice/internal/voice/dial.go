@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // credential is the provider's Bearer credential: its Key, the secret set in the extension's settings. None is
@@ -28,15 +30,20 @@ func (p *Provider) httpClient() *http.Client {
 }
 
 // directClient reaches providers: HTTPS through dialTLS; plain HTTP, and HTTPS through a proxy
-// set in the environment, as Go's default transport does. One shared pool.
-var directClient = &http.Client{Transport: &http.Transport{
-	Proxy:                 http.ProxyFromEnvironment,
-	DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	DialTLSContext:        dialTLS,
-	MaxIdleConns:          100,
-	IdleConnTimeout:       90 * time.Second,
-	ExpectContinueTimeout: time.Second,
-}}
+// set in the environment, as Go's default transport does. One shared pool with no whole-client
+// Timeout (WebSocket upgrades and streaming calls rely on per-request contexts) and redirect
+// refusal so provider credentials are never forwarded across hosts.
+var directClient = &http.Client{
+	CheckRedirect: ext.NoRedirectCheck,
+	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialTLSContext:        dialTLS,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	},
+}
 
 // How long one address of an upstream gets for TCP and the TLS handshake before the next is tried, and the last one
 // (so a slow host with a single address is not cut short). Variables so tests can shorten them.

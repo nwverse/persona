@@ -213,8 +213,8 @@ func (b *t3codeBridge) modelFor(ctx context.Context, asked t3codeAsked, def *t3c
 	case len(prov.Models) > 0:
 		model = prov.Models[0].ID
 	default:
-		return nil, nil, &rpc.Error{Code: proto.CodeLauncherKindMissing,
-			Message: "T3 Code 的 " + prov.name() + " 没有列出可用的模型，没有启动。在 T3 Code 里给它配一个模型，或给这个项目设默认模型。"}
+		return nil, nil, refusal(proto.CodeLauncherKindMissing,
+			"T3 Code 的 "+prov.name()+" 没有列出可用的模型，没有启动。在 T3 Code 里给它配一个模型，或给这个项目设默认模型。", nil)
 	}
 	if asked.model != "" && model != asked.model && b.logf != nil {
 		b.logf("t3code bridge: T3 Code's %s does not offer model %q; starting with %q", prov.ID, asked.model, model)
@@ -304,7 +304,7 @@ func errT3CodeNoProvider(asked t3codeAsked, usable []t3codeProvider) error {
 	} else {
 		msg += "在 T3 Code 的设置里打开一个 provider 后再试。"
 	}
-	return &rpc.Error{Code: proto.CodeLauncherKindMissing, Message: msg}
+	return refusal(proto.CodeLauncherKindMissing, msg, nil)
 }
 
 // isT3CodeRefusal reports whether err is a refusal the bridge made itself (an rpc.Error), not a failure to ask T3 Code.

@@ -222,3 +222,25 @@ describe("a page taken out of its group", () => {
     expect(getSidebarPrefs().assign).toEqual({ kb: "u:work" });
   });
 });
+
+describe("legacy 'health' sidebar preferences projection (#41609)", () => {
+  it("projects legacy 'health' order, visibility, and group onto standalone 'p:health/home' without mutating stored prefs", () => {
+    const life = { id: "u:life", title: "Life" };
+    const pages = [{ k: "home" }, { k: "inbox" }, { k: "routines" }, { k: "p:health/home" }];
+    const prefs = {
+      order: ["home", "health", "inbox", "routines"],
+      shown: ["health"],
+      hidden: [],
+      groups: [{ id: "" }, life],
+      assign: { health: "u:life" },
+    };
+    const { sections, keys } = arrangeSections(pages, prefs);
+    expect(keys).toEqual(["home", "p:health/home", "inbox", "routines"]);
+    expect(sections.find((s) => s.id === "u:life")?.pages.map((p) => p.k)).toEqual(["p:health/home"]);
+    // Explicit choices for p:health/home override the legacy fallback.
+    const overridden = arrangeSections(pages, { ...prefs, hidden: ["p:health/home"], assign: { health: "u:life", "p:health/home": "" } });
+    expect(overridden.more.map((p) => p.k)).toContain("p:health/home");
+    // Original stored prefs object is never mutated.
+    expect(prefs.order).toEqual(["home", "health", "inbox", "routines"]);
+  });
+});

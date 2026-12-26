@@ -2,7 +2,8 @@
 // each with a note of the reader's. A comment is one more entry in the composer's quote list (lib/drafts.ts DraftQuote
 // with `comment`), not a second mechanism: it waits as a card above the input and goes out in the same `> ` block in
 // front of the message, so the agent gets the location, the code and the note in one message. The pure parts live
-// here: the caps, line ranges, the block as written into the message and read back (an edit, a sent bubble).
+// here: the note's cap, the block as written into the message and read back (an edit, a sent bubble). What a comment
+// on lines is made of (their cap, ranges and quotes) is in comments-code.ts.
 import type { DraftQuote } from "./drafts";
 import type { Panel } from "./panel";
 
@@ -65,7 +66,7 @@ export interface CodeSpot {
   mid?: string;
   sid?: string;
   cwd?: string;
-  /** The lines carried (at most MAX_CODE_LINES) and how many more there were. */
+  /** The lines carried (at most comments-code.ts MAX_CODE_LINES) and how many more there were. */
   omitted: number;
 }
 
