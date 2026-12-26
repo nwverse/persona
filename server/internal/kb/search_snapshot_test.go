@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -85,7 +86,7 @@ func TestSearchPhysicalSnapshotInvalidation(t *testing.T) {
 		t.Fatal("store version drift retained an old snapshot")
 	}
 	updateIndex(t, e)
-	if v, _ := e.Store.verifiedDirectory(filter.snap); v != nil {
+	if v, _, _ := e.Store.verifiedDirectory(filter.snap); v != nil {
 		t.Fatal("accepted a superseded segment set")
 	}
 	v := e.Store.search.directory.Load()
@@ -239,5 +240,167 @@ func BenchmarkSearchBounded(b *testing.B) {
 				}
 			})
 		}
+	}
+}
+
+// Publish at the first cancellation boundary inside searchTieredOnce, after
+// the outer search has started but before either path acquires a directory.
+type publishDirectoryContext struct {
+	context.Context
+	publish func()
+}
+
+func (c publishDirectoryContext) Err() error {
+	c.publish()
+	return c.Context.Err()
+}
+
+func TestSearchRechecksDirectoryPublishedDuringRun(t *testing.T) {
+	for _, query := range []string{"granite", "granite arch"} {
+		t.Run(query, func(t *testing.T) {
+			e, dir := stage1Engine(t)
+			rel := stage1Doc(t, dir, "first", "granite arch", "initial")
+			updateIndex(t, e)
+			ix := &e.Store.search
+			v := ix.directory.Swap(nil)
+			if v == nil {
+				t.Skip("filesystem has no synchronous directory watch")
+			}
+			ctx := publishDirectoryContext{t.Context(), sync.OnceFunc(func() { ix.directory.Store(v) })}
+			var calls atomic.Int32
+			skip := func(path string) bool {
+				if path == rel && calls.Add(1) == 1 {
+					// The file vector has already been selected. This external
+					// write changes the watch revision without a Store mutation.
+					if err := os.WriteFile(filepath.Join(dir, "docs", "second.json"), []byte(`{"id":"second","title":"granite arch","content":"added"}`), 0600); err != nil {
+						t.Error(err)
+					}
+				}
+				return false
+			}
+			coverage := &searchCoverage{maxCount: 500, outward: true}
+			report := e.searchTieredCovered(ctx, coverage, query, KindDoc, false, 10, skip)
+			if calls.Load() != 2 || len(report.Hits) != 2 || coverage.total != 2 || !coverage.outward || coverage.maxCount != 500 {
+				t.Fatalf("expected one fresh walk with fresh coverage, got checks=%d hits=%v coverage=%+v", calls.Load(), report.Hits, coverage)
+			}
+		})
+	}
+}
+
+func TestSearchRetainsFirstDirectoryRevisionAcrossRounds(t *testing.T) {
+	e, dir := stage1Engine(t)
+	stage1Doc(t, dir, "first", "granite", "initial")
+	updateIndex(t, e)
+	var used directoryUse
+	ctx := context.WithValue(t.Context(), directoryUseKey{}, &used)
+	req := newSearchRequest(ctx, e, KindDoc, false, nil)
+	filter := e.searchFilter(words("granite"))
+	req.prepare(filter)
+	if req.directory == nil {
+		t.Skip("filesystem has no synchronous directory watch")
+	}
+	if used.stale(e.Store) {
+		t.Fatal("stable directory forced a retry")
+	}
+	stage1Doc(t, dir, "second", "granite", "added")
+	req.prepare(filter)
+	if len(req.order.files) != 2 || !used.stale(e.Store) {
+		t.Fatal("later acquisition masked the first round's stale revision")
+	}
+}
+
+const calendarRecordingMeta = `{"id":"example","kind":"meeting","writer":{},"started_at":"2026-03-10T00:00:00Z"}`
+
+func TestIndexRechecksTranscriptMetadataAfterLook(t *testing.T) {
+	for _, change := range []string{"removed", "calendar"} {
+		t.Run(change, func(t *testing.T) {
+			e := buildBoundArchive(t, 1)
+			meta := e.Store.path(KindRecording, "example", "meta.json")
+			var changed bool
+			e.Store.search.hook = func(moment, _ string) {
+				if moment != hookLooked {
+					return
+				}
+				changed = true
+				var err error
+				if change == "removed" {
+					err = os.Remove(meta)
+				} else {
+					err = os.WriteFile(meta, []byte(calendarRecordingMeta), 0600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			updateIndex(t, e)
+			if !changed {
+				t.Fatal("metadata was not replaced between look and read")
+			}
+			if _, exists := indexHolds(t, e.Store.Dir)["recordings/example/transcript.md"]; exists {
+				t.Fatal("physical transcript indexed after its metadata changed")
+			}
+		})
+	}
+}
+
+func TestRecordingProjectionChangesOnRezone(t *testing.T) {
+	e, dir := tierTestEngine(t)
+	tierWrite(t, dir, "recordings/example/meta.json", calendarRecordingMeta)
+	tierWrite(t, dir, "recordings/example/segments.json", "[]")
+	tierWrite(t, dir, "recordings/example/transcript.md", "legacy transcript")
+	if err := ageFiles(dir, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *recordingProjection {
+		r := e.Store.recordingSearchSourceContext(t.Context())
+		r.shared = &e.find
+		return r.projection("example")
+	}
+	if _, err := e.Store.Rezone(time.UTC); err != nil {
+		t.Fatal(err)
+	}
+	first := load()
+	if load() != first || !strings.Contains(first.texts["transcript.md"].raw, "UTC") {
+		t.Fatal("expected a cached calendar transcript in UTC")
+	}
+	if _, err := e.Store.Rezone(time.FixedZone("TestEast", 3600)); err != nil {
+		t.Fatal(err)
+	}
+	second := load()
+	if second == first || !strings.Contains(second.texts["transcript.md"].raw, "TestEast") || load() != second {
+		t.Fatal("calendar transcript retained its previous zone")
+	}
+}
+
+func TestFindCacheDropsOversizedReplacements(t *testing.T) {
+	var e Engine
+	c := &e.find
+	old := []fileStat{{path: "old.json"}}
+	one := map[string]Entry{"first": {}}
+	e.SetFindCacheLimits(512, knownCacheBytes(old, one))
+	c.entries(old, func() map[string]Entry { return one })
+	if c.known == nil {
+		t.Fatal("missing original metadata")
+	}
+	larger := []fileStat{{path: "old.json"}, {path: "new.json"}}
+	list := func() map[string]Entry { return map[string]Entry{"first": {}, "second": {}} }
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	c.entriesContext(ctx, larger, list)
+	if c.known == nil {
+		t.Fatal("canceled rebuild evicted the previous snapshot")
+	}
+	if got := c.entries(larger, list); len(got) != 2 || c.metas != nil || c.known != nil || c.knownOverBudget.Load() != 1 {
+		t.Fatal("oversized rebuild retained stale metadata")
+	}
+
+	st := fileStat{path: "page.md"}
+	c.admit(&findText{stat: st, raw: "small", same: true})
+	if c.texts[st.path] == nil {
+		t.Fatal("missing original text")
+	}
+	c.admit(&findText{stat: st, raw: strings.Repeat("x", 1024), same: true})
+	if c.bytes != 0 || c.oldest != nil || c.newest != nil || len(c.texts) != 0 {
+		t.Fatal("oversized replacement retained the previous text")
 	}
 }

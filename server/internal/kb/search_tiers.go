@@ -821,22 +821,16 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 			return md && strings.HasPrefix(id, KindDoc+"/") && deny(id+".json")
 		}
 	}
-	before, _ := e.Store.verifiedDirectory(e.Store.search.current())
-	var revision uint64
-	if before != nil {
-		revision = before.revision()
-	}
+	var used directoryUse
 	run := func(ctx context.Context) searchReport {
 		return e.searchTieredOnce(ctx, epoch, coverage, query, kindFilter, messages, limit, skipPath, scrubText, skipExtraDirs, skip...)
 	}
-	report := run(ctx)
-	if before != nil && ctx.Err() == nil && epoch == e.Store.search.purgeEpoch.Load() {
-		if after, _ := e.Store.verifiedDirectory(before.snap); after != before || after.revision() != revision {
-			if coverage != nil {
-				*coverage = searchCoverage{maxCount: coverage.maxCount, ids: []string{}, outward: coverage.outward}
-			}
-			report = run(context.WithValue(ctx, forceSearchWalk{}, true))
+	report := run(context.WithValue(ctx, directoryUseKey{}, &used))
+	if used.stale(e.Store) && ctx.Err() == nil && epoch == e.Store.search.purgeEpoch.Load() {
+		if coverage != nil {
+			*coverage = searchCoverage{maxCount: coverage.maxCount, ids: []string{}, outward: coverage.outward}
 		}
+		report = run(context.WithValue(ctx, forceSearchWalk{}, true))
 	}
 	if epoch != e.Store.search.purgeEpoch.Load() {
 		if coverage != nil {

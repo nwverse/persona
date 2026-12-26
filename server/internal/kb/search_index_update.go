@@ -465,8 +465,7 @@ func (u *indexUpdate) look(ctx context.Context, ents []*dirEnt) (todo []int, sta
 				if d.name == "transcript.md" {
 					// A legacy calendar transcript also depends on segments and metadata.
 					// Its own stat cannot establish the identity of the rendered text.
-					meta, err := os.ReadFile(store.path(KindRecording, d.id, "meta.json"))
-					if err != nil || dateOnlyRecording(meta) != nil {
+					if !store.indexableTranscriptLocked(d.id) {
 						return
 					}
 				}
@@ -626,6 +625,13 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 	return u.appendLog(batch)
 }
 
+// Check under recFilesMu in both phases. A metadata-only replacement
+// between the look and the read can change how the transcript is rendered.
+func (s *Store) indexableTranscriptLocked(id string) bool {
+	meta, err := os.ReadFile(s.path(KindRecording, id, "meta.json"))
+	return err == nil && dateOnlyRecording(meta) == nil
+}
+
 // readLooked reads the file at d.rel if it is the file the look saw there as st, and for as long as it is read:
 // its bytes and ok, or gone when no file is there any more.
 //
@@ -644,7 +650,7 @@ func (u *indexUpdate) readLooked(d *dirEnt, st fileTime) (raw []byte, gone, ok b
 			return nil, false, false
 		}
 		defer store.recFilesMu.RUnlock()
-		if !store.cleanRecording(d.id) {
+		if !store.cleanRecording(d.id) || d.name == "transcript.md" && !store.indexableTranscriptLocked(d.id) {
 			return nil, false, false
 		}
 	}

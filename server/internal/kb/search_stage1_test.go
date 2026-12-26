@@ -257,7 +257,7 @@ func TestStage1FallbackRoundsStatOnceAndKeepLargestTotal(t *testing.T) {
 		t.Fatalf("reason = %s, want complete", res.reason)
 	}
 	line := stage1LogText(logs)
-	if v, dirty := e.Store.verifiedDirectory(e.Store.search.current()); v != nil && len(dirty) == 0 {
+	if v, dirty, _ := e.Store.verifiedDirectory(e.Store.search.current()); v != nil && len(dirty) == 0 {
 		if got := slowField(t, line, "stat_checked"); got > 2 {
 			t.Fatalf("verified fallback repeated file stats: %s", line)
 		}

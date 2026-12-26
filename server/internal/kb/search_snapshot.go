@@ -142,22 +142,22 @@ func (ix *searchIndex) replaceDirectory(v *searchDirectory) {
 	}
 }
 
-func (s *Store) verifiedDirectory(snap *searchSnap) (*searchDirectory, map[string]bool) {
+func (s *Store) verifiedDirectory(snap *searchSnap) (*searchDirectory, map[string]bool, uint64) {
 	ix := &s.search
 	v := ix.directory.Load()
 	state := ix.state.Load()
 	if v == nil || v.snap != snap || state == nil || state.snap != snap || !state.man.Complete || !s.SearchIndexReadyCached() ||
 		s.readOnly || v.epoch != ix.purgeEpoch.Load() || v.mutation != s.MutationVersion() || state.man.Format != indexFormat || state.man.Tables != indexTables ||
 		statFile(filepath.Join(s.searchDir(), indexManifest)) != state.manStat {
-		return nil, nil
+		return nil, nil, 0
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if !v.watch.drain(v.dirty) || v.mutation != s.MutationVersion() || ix.state.Load() != state {
 		v.watch.close()
-		return nil, nil
+		return nil, nil, 0
 	}
-	return v, maps.Clone(v.dirty)
+	return v, maps.Clone(v.dirty), v.watch.change
 }
 
 // Enumerate set bits only. Stale segments cannot reintroduce paths shadowed
@@ -282,10 +282,11 @@ func (r *searchRequest) indexedOrder(filter *searchFilter) bool {
 	if filter == nil || filter.snap == nil || !allowDirectory(r.ctx) {
 		return false
 	}
-	v, dirty := r.engine.Store.verifiedDirectory(filter.snap)
+	v, dirty, revision := r.engine.Store.verifiedDirectory(filter.snap)
 	if v == nil {
 		return false
 	}
+	recordDirectoryUse(r.ctx, v, revision)
 	r.directory, r.dirty = v, dirty
 	r.order = filter.candidates(r.kindFilter, r.messages, dirty)
 	return true
@@ -296,7 +297,11 @@ func (r *searchRequest) indexedOrder(filter *searchFilter) bool {
 func (s *tieredScan) hybridOrder(messages bool) searchOrder {
 	store := s.engine.Store
 	snap := store.search.current()
-	if v, dirty := store.verifiedDirectory(snap); v != nil && len(dirty) == 0 && allowDirectory(s.ctx) {
+	if !allowDirectory(s.ctx) {
+		return s.engine.rankedFilesContext(s.ctx, s.kindFilter, messages)
+	}
+	if v, dirty, revision := store.verifiedDirectory(snap); v != nil && len(dirty) == 0 {
+		recordDirectoryUse(s.ctx, v, revision)
 		s.req.directory = v
 		s.req.snap = snap
 		if s.kindFilter == "" && messages {
@@ -352,8 +357,33 @@ func allowDirectory(ctx context.Context) bool {
 	return ctx == nil || ctx.Value(forceSearchWalk{}) == nil
 }
 
-func (v *searchDirectory) revision() uint64 {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.watch.change
+// Hybrid and streaming rounds acquire their directories serially, before
+// starting scan workers. Retain the first observation across all rounds so
+// a later acquisition cannot hide a write that invalidated earlier work.
+type directoryUseKey struct{}
+
+type directoryUse struct {
+	directory *searchDirectory
+	revision  uint64
+	changed   bool
+}
+
+func recordDirectoryUse(ctx context.Context, v *searchDirectory, revision uint64) {
+	use, _ := ctx.Value(directoryUseKey{}).(*directoryUse)
+	if use == nil {
+		return
+	}
+	if use.directory == nil {
+		use.directory, use.revision = v, revision
+	} else if use.directory != v || use.revision != revision {
+		use.changed = true
+	}
+}
+
+func (u *directoryUse) stale(store *Store) bool {
+	if u.directory == nil {
+		return false
+	}
+	current, _, revision := store.verifiedDirectory(u.directory.snap)
+	return u.changed || current != u.directory || revision != u.revision
 }

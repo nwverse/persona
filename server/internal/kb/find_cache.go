@@ -521,12 +521,12 @@ func (c *findCache) admit(t *findText) {
 	cost := t.cost()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	p := t.stat.path
+	c.removeTextLocked(p)
 	limit := c.textLimit()
 	if int64(cost) > limit {
 		return
 	}
-	p := t.stat.path
-	c.removeTextLocked(p)
 	// Scan-resistant admit-until-full policy: keep existing hot files resident during sequential full-archive scans.
 	// At capacity a second miss earns admission. Sample every eighth cold
 	// miss as well so a working set larger than the history can rotate in.
@@ -694,8 +694,12 @@ func (c *findCache) entriesContext(ctx context.Context, metas []fileStat, list f
 	if !withinBudget {
 		c.knownOverBudget.Add(1)
 	}
-	if ctx.Err() == nil && withinBudget {
-		c.metas, c.known = slices.Clone(metas), known
+	if ctx.Err() == nil {
+		if withinBudget {
+			c.metas, c.known = slices.Clone(metas), known
+		} else {
+			c.metas, c.known = nil, nil
+		}
 	}
 	return known
 }

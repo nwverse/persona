@@ -202,6 +202,7 @@ func (c *recordingSearchCache) get(id string) map[string][]byte {
 }
 
 type recordingRevision struct {
+	zone           string
 	journalVersion uint64
 	stats          [3]fileTime
 }
@@ -221,7 +222,7 @@ func (s *Store) cleanRecording(id string) bool {
 }
 
 func (s *Store) recordingRevisionLocked(id string) (recordingRevision, bool) {
-	v := recordingRevision{journalVersion: s.journalVersion}
+	v := recordingRevision{journalVersion: s.journalVersion, zone: s.Zone().String()}
 	if !s.cleanRecording(id) {
 		return v, false
 	}
