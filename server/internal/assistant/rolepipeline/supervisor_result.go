@@ -14,8 +14,7 @@ import (
 // SupervisorResult records what a task's supervisor found at the current stage (task_review's stage), for a stage that
 // never started or that was handed to it, and moves the pipeline on under the stage's own contract. by is the supervising
 // conversation, as the caller proved it, never as the arguments name it, and still asks that again before each write. The
-// answer says where the pipeline is now. A refusal changes nothing. The same result sent again is recorded once, and
-// starts what follows if that could not be started before.
+// answer says where the pipeline is now. A refusal changes nothing. The same result sent again is recorded once.
 func SupervisorResult(ctx context.Context, h ManagerHost, todoID, by string, in *assistantwire.RolePipelineStageResult, still func() bool, now time.Time) (string, error) {
 	if in == nil {
 		return "", errors.New("stage: say which stage, its round, the verdict and what you looked at")
@@ -32,13 +31,10 @@ func SupervisorResult(ctx context.Context, h ManagerHost, todoID, by string, in 
 		if p == nil {
 			return "", ErrNotFound
 		}
-		if supervisorRecorded(p, supervisor, in) {
-			if err := followUpAgain(ctx, h, todoID, p, now); err != nil {
-				return followUpFailed(h, todoID, err), nil
-			}
-			return "This result was recorded already. " + whereNow(p), nil
-		}
 		if err := supervisorMaySettle(p, in); err != nil {
+			if supervisorRecorded(p, supervisor, in) {
+				return "This result was recorded already. " + whereNow(p), nil
+			}
 			return "", err
 		}
 		if err := taskAllowsResult(ctx, h, todoID, p, now); err != nil {
@@ -61,28 +57,15 @@ func SupervisorResult(ctx context.Context, h ManagerHost, todoID, by string, in 
 		h.Logf("task %s: stage %d settled by its supervisor: %s", todoID, in.StageIndex+1, in.Verdict)
 		saved = releaseManagerSeats(ctx, h, todoID, saved, now)
 		if err := AdvanceStage(ctx, h, todoID, saved, decision, now); err != nil {
-			return followUpFailed(h, todoID, err), nil
+			h.Logf("task %s: follow up the supervisor's stage result: %v", todoID, err)
+			if latest, loadErr := h.Load(ctx, todoID); loadErr == nil && latest != nil {
+				saved = latest // a start that was refused is on record by now
+			}
+			return "Your result is recorded, but what follows could not be started: " + err.Error() + ". " + whereNow(saved), nil
 		}
 		return OutcomeFor(decision, "").Note, nil
 	}
 	return "", ErrConflict
-}
-
-func followUpFailed(h ManagerHost, todoID string, err error) string {
-	h.Logf("task %s: follow up the supervisor's stage result: %v", todoID, err)
-	return "Your result is recorded, but what follows could not be started: " + err.Error() + ". Send the same result again to try once more."
-}
-
-// followUpAgain starts what follows a recorded result when nothing of it has begun.
-func followUpAgain(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
-	if p.State == assistantwire.RolePipelinePendingReview && FinalPassed(p) {
-		return AdvanceStage(ctx, h, todoID, p, assistantwire.RolePipelineDecision{WaitReview: true}, now)
-	}
-	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework || p.Delivery != nil || p.PersonalTurn != nil ||
-		p.HandedOffToSupervisor || parallelStageOf(p) || boundThisRound(p) {
-		return nil
-	}
-	return h.Dispatch(ctx, todoID, p)
 }
 
 // taskAllowsResult refuses what would leave the next stage unable to start, or start it beside an Agent that still works:
@@ -98,7 +81,7 @@ func taskAllowsResult(ctx context.Context, h ManagerHost, todoID string, p *assi
 	case facts.StartFailed:
 		return fmt.Errorf("%w: the task itself did not start; start it again first", ErrNotAllowed)
 	case facts.DecisionOpen:
-		return fmt.Errorf("%w: the owner has an open decision on this task, which comes first (withdraw it if it is yours and no longer needed)", ErrNotAllowed)
+		return fmt.Errorf("%w: the owner has an open decision on this task, which comes first", ErrNotAllowed)
 	case facts.OwnerHeld:
 		return fmt.Errorf("%w: the owner said the last result is not what they asked for; settle that first", ErrNotAllowed)
 	case facts.Waiting:
@@ -106,7 +89,11 @@ func taskAllowsResult(ctx context.Context, h ManagerHost, todoID string, p *assi
 	}
 	seated := slices.ContainsFunc(p.Stages[p.Current].VerifySeats, func(seat assistantwire.RolePipelineVerifySeat) bool { return seat.SessionID != "" })
 	if source, ok := host.(SessionSource); ok && (seated || boundThisRound(p)) {
-		if sessions, _ := source.StageSessions(ctx, p); HasActiveSession(p, sessions, now) {
+		sessions, known := source.StageSessions(ctx, p)
+		if !known {
+			return fmt.Errorf("%w: it cannot be read whether the stage's Agent still works; try again once its computer answers", ErrNotAllowed)
+		}
+		if HasActiveSession(p, sessions, now) {
 			return fmt.Errorf("%w: the stage's Agent is still working; let it report, or stop it first", ErrNotAllowed)
 		}
 	}
@@ -190,28 +177,52 @@ func stageNotStarted(p *assistantwire.RolePipeline) bool {
 			return seat.State != assistantwire.RolePipelineSeatStateFailed || seat.SessionID != ""
 		})
 	}
-	if len(p.Attempts) == 0 || boundThisRound(p) {
+	if len(p.Attempts) == 0 {
 		return false
 	}
 	last := p.Attempts[len(p.Attempts)-1]
 	if last.StageIndex != p.Current || last.Kind != assistantwire.RoleReceiptBlocked || !last.At.Equal(p.BlockedAt) {
 		return false
 	}
+	if last.NotStarted != "" {
+		return !boundThisRound(p)
+	}
 	// A document from before the reason was kept: past the first stage, an Agent that may report is one that is bound. A
 	// personal Agent never is, and signs its own attempts.
-	return last.NotStarted != "" || p.Current > 0 && len(p.StageSessions) > 0 && last.PersonalSession == "" && p.Stages[p.Current].PersonalAgent == nil
+	_, everBound := StageSessionFor(p, p.Current)
+	return !everBound && p.Current > 0 && len(p.StageSessions) > 0 && last.PersonalSession == "" && p.Stages[p.Current].PersonalAgent == nil
 }
 
-// boundThisRound reports whether an Agent was bound to the current stage since the pipeline came to it.
+// boundThisRound reports whether an Agent was bound to the current stage since the pipeline came to it in this round, or
+// since its role was switched.
 func boundThisRound(p *assistantwire.RolePipeline) bool {
-	entered := p.CreatedAt
-	for _, a := range p.Attempts {
-		if a.Accepted && a.At.After(entered) {
-			entered = a.At
+	session, bound := StageSessionFor(p, p.Current)
+	if !bound {
+		return false
+	}
+	came := p.CreatedAt
+	later := func(at time.Time) {
+		if at.After(came) {
+			came = at
 		}
 	}
-	session, bound := StageSessionFor(p, p.Current)
-	return bound && !session.At.Before(entered)
+	for _, a := range p.Attempts {
+		// The stage's own result of this round, a review out of rework rounds, keeps the pipeline here.
+		if a.Accepted && (a.StageIndex != p.Current || a.Round != p.ReworkRounds+1) {
+			later(a.At)
+		}
+	}
+	for _, r := range p.Reworks {
+		if r.ToStage == p.Current {
+			later(r.At)
+		}
+	}
+	for _, swap := range p.HotSwaps {
+		if swap.StageIndex == p.Current {
+			later(swap.At)
+		}
+	}
+	return !session.At.Before(came)
 }
 
 // supervisorRecorded finds in among the results this supervisor handed in before.
@@ -219,7 +230,8 @@ func supervisorRecorded(p *assistantwire.RolePipeline, by assistantwire.RolePipe
 	return by != "" && slices.ContainsFunc(p.Attempts, func(a assistantwire.RolePipelineAttempt) bool {
 		return a.Accepted && a.Supervisor == by && a.StageIndex == in.StageIndex && a.Round == in.Round &&
 			(a.Verdict == in.Verdict || a.Verdict == "") && a.Head == strings.ToLower(strings.TrimSpace(in.Head)) &&
-			a.Summary == strings.TrimSpace(in.Reviewed)
+			a.ArtifactRef == strings.TrimSpace(in.ArtifactRef) && a.Summary == strings.TrimSpace(in.Reviewed) &&
+			slices.Equal(a.Findings, cleanRoleFindings(in.Findings))
 	})
 }
 
