@@ -496,6 +496,21 @@ func TestTaskFollowupAfterRemoval(t *testing.T) {
 	}
 }
 
+// A message that names a model runs on the default as it is set, not on what stands in for it. When that was deleted, a
+// conversation that follows it goes to the default's backup all the same, before any substitute, with the model asked for.
+func TestDeletedDefaultWithAModelAskedGoesToItsBackup(t *testing.T) {
+	for _, substitutes := range [][]string{nil, {"shell"}} {
+		for picked, want := range map[bool]string{false: "gw-key", true: strings.Join(substitutes, "")} {
+			tc := afterRemoval{def: "own", backup: "gw-key", substitutes: substitutes}
+			p := map[string]any{"text": "continue", "launcher": "own", "model": "m-asked"}
+			err := tc.sideFixture(t).FinishAndCheckSendModel(t.Context(), "server", "side", "assistant", p, picked, true)
+			if want != "" && (err != nil || p["launcher"] != want || p["launcher"] == "gw-key" && p["model"] != "m-asked") || want == "" && err == nil {
+				t.Errorf("picked %v, substitutes %v: on %v with %v (%v), want %q", picked, substitutes, p["launcher"], p["model"], err, want)
+			}
+		}
+	}
+}
+
 // Refused, it is told where a change helps: in Model configuration when it follows the default, else in its own panel.
 func TestRefusalAfterRemovalSaysWhereToChoose(t *testing.T) {
 	for task, key := range map[bool]string{true: "assistant-start.launcher_no_substitute", false: "assistant-start.launcher_no_substitute_own"} {

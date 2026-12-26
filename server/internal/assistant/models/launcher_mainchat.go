@@ -427,7 +427,8 @@ func (c *Component) finishConversationModel(ctx context.Context, machine, sid, p
 	follows := !picked
 	if from, known := c.host.Session(ctx, machine, sid); removed && known && from.Launcher == name && !(c.policy != nil && c.policy.IsVisitorConversation(ctx, machine, sid)) {
 		t := c.sideTurn(ctx, machine, purpose, from, params)
-		if follows = follows || t.byDefault; t.byDefault || len(fallbacks) == 0 {
+		t.byDefault = t.byDefault || !picked
+		if follows = t.byDefault; follows || len(fallbacks) == 0 {
 			next, left, err := c.removedInstead(ctx, t, i18n.Args{"launcher": name, "machine": where})
 			if err != nil {
 				return "", err
