@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/settingshape"
 )
@@ -124,7 +125,7 @@ func stripProtectedUndo(previous json.RawMessage) (json.RawMessage, error) {
 
 // patchProtectedUndo validates the revision-bound restore inside the caller's locked transaction. Every mismatch is a
 // reread conflict that changes nothing; only the exact matching commit restores the pre-image and consumes the record.
-func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout], request assistantwire.UIPlacementPatch, op assistantwire.UIPlacementOp, next assistantwire.UIPlacementRevision) (Record, error) {
+func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout], rec uiplacements.Recommendation, request assistantwire.UIPlacementPatch, op assistantwire.UIPlacementOp, next assistantwire.UIPlacementRevision) (Record, error) {
 	currentRow := row.Value()
 	conflict := func() Record {
 		return Record{Rejection: &assistantwire.UIPlacementRejection{
@@ -162,6 +163,46 @@ func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout
 	if restoredRow.Value().Owner.Value() != currentRow.Owner.Value() {
 		return conflict(), nil
 	}
+	timelineOnly := marker.TimelineOnly
+	var targetFold *bool
+	timelineAdopted := false
+	if restoredRow.Value().Timeline != nil && restoredRow.Value().Timeline.Value().Adopted {
+		timelineAdopted = true
+		timelineOnly = false
+		restoredTimeline, timelineErr := restoreStoredTimeline(restoredRow.Value().Timeline.Value())
+		if timelineErr != nil {
+			return Record{}, timelineErr
+		}
+		restoredLayout, layoutErr := restore(restoredRow.Value().layout(current.EntryPresentation))
+		if layoutErr != nil {
+			return Record{}, layoutErr
+		}
+		restoredLayout = restoredLayout.WithTimeline(restoredTimeline)
+		derived, derivedErr := derivedLegacyFoldBool(restoredLayout, rec)
+		if derivedErr != nil {
+			return Record{}, derivedErr
+		}
+		targetFold = &derived
+		storedVal := restoredRow.Value()
+		if storedVal.Timeline.Value().MirroredFold == nil || *storedVal.Timeline.Value().MirroredFold != derived {
+			section := storedVal.Timeline.Value()
+			section.MirroredFold = &derived
+			updated := storedVal.Timeline.With(section)
+			storedVal.Timeline = &updated
+			restored, err = json.Marshal(restoredRow.With(storedVal))
+			if err != nil {
+				return Record{}, err
+			}
+			if err := json.Unmarshal(restored, &restoredRow); err != nil {
+				return Record{}, err
+			}
+		}
+	} else if marker.PreviousFold != nil {
+		// Undoing the first timeline takeover restores the pre-takeover legacy fold boolean alongside the unadopted row.
+		fold := *marker.PreviousFold
+		targetFold = &fold
+		timelineOnly = false
+	}
 	receipt := &assistantwire.UIPlacementReceipt{Layout: restoredRow.Value().receipt(current.EntryPresentation, current.ComposerSlots)}
 	projectTimelineMembership(&receipt.Layout, current.IncludeTimeline)
 	return Record{
@@ -169,6 +210,8 @@ func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout
 		Stored:            restored,
 		Receipt:           receipt,
 		Scopes:            slices.Clone(marker.Scopes),
-		TimelineOnly:      marker.TimelineOnly,
+		TimelineOnly:      timelineOnly,
+		TargetFold:        targetFold,
+		TimelineAdopted:   timelineAdopted,
 	}, nil
 }

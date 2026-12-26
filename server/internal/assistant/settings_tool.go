@@ -1689,14 +1689,14 @@ func (s *Service) setMainTasksQuiet(ctx context.Context, v json.RawMessage) (*ow
 }
 
 func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	var value *bool
-	if err := json.Unmarshal(v, &value); err != nil || value == nil {
-		return nil, i18n.Err("assistant-settings_tool.bad_supervised_tasks_quiet_unread")
+	prep, err := settings.PrepareStrictBoolSetting[Settings](ctx, v, "assistant-settings_tool.bad_supervised_tasks_quiet_unread", s.supervisedTasksQuietUnread, i18n.T(s.lang(ctx), "assistant-settings_tool.supervised_tasks_quiet_unread_unchanged"),
+		func(l i18n.Lang, b, a string) string { return i18n.T(l, "assistant-settings_tool.change_supervised_tasks_quiet_unread", i18n.Args{"before": b, "after": a}) },
+		func(v Settings) any { return v.SupervisedTasksQuietUnread }, func(v *Settings, on bool) { v.SupervisedTasksQuietUnread = &on },
+		"assistant.supervised_tasks_quiet_unread is %v now.", func() bool { return s.store() != nil }, s.updatePreparedSetting, s.settingsChanged)
+	if err != nil {
+		return nil, err
 	}
-	return s.setBoolSetting(ctx, v, s.supervisedTasksQuietUnread, i18n.T(s.lang(ctx), "assistant-settings_tool.supervised_tasks_quiet_unread_unchanged"), func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_supervised_tasks_quiet_unread", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.SupervisedTasksQuietUnread },
-		"assistant.supervised_tasks_quiet_unread is %v now.")
+	return s.preparedOwnChange(ctx, prep), nil
 }
 
 func (s *Service) setExtensionInstructionsMode(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -1880,13 +1880,6 @@ func (s *Service) setAgentReplyWakeDefault(ctx context.Context, raw json.RawMess
 	return s.preparedOwnChange(ctx, prepared), nil
 }
 
-func (s *Service) setMainBackgroundFolded(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setReversibleBoolSetting(ctx, v, true, s.mainBackgroundFolded, "assistant.main_background_folded is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_main_background_folded", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.MainBackgroundFolded },
-		"assistant.main_background_folded is %v; the apps redraw the main conversation with it.")
-}
-
 func (s *Service) boolSettingRow(key, cardKey string, field func(*Settings) **bool, applied string) ownSetting {
 	read := func(ctx context.Context) bool { cur := s.settings(ctx); return settings.BoolOn(*field(&cur)) }
 	return ownSetting{
@@ -1908,75 +1901,33 @@ func (s *Service) setRecentTaskChats(ctx context.Context, v json.RawMessage) (*o
 }
 
 func (s *Service) setKBTopics(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.kbTopics, "assistant.kb_topics is unchanged", func(l i18n.Lang, before, after string) string {
-		return i18n.T(l, "assistant-settings_tool.change_kb_topics", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.KBTopics },
-		"assistant.kb_topics is %v from the knowledge base's next round on.")
+	return s.setBoolSetting(ctx, v, s.kbTopics, "assistant.kb_topics is unchanged", func(l i18n.Lang, b, a string) string { return i18n.T(l, "assistant-settings_tool.change_kb_topics", i18n.Args{"before": b, "after": a}) }, func(v *Settings) **bool { return &v.KBTopics }, "assistant.kb_topics is %v from the knowledge base's next round on.")
 }
 
-// parseRetentionDays reads a retention value of persona_settings: 0 or "forever", or 1–3650 days.
 func parseRetentionDays(v json.RawMessage) (int, bool) {
-	var word string
-	if json.Unmarshal(v, &word) == nil && strings.EqualFold(strings.TrimSpace(word), "forever") {
-		return 0, true
-	}
-	var days int
-	if strings.TrimSpace(string(v)) == "null" || json.Unmarshal(v, &days) != nil || !recordingDaysValid(&days, false) {
-		return 0, false
-	}
-	return days, true
+	return settings.ParseRetentionDays(v, recordingDaysValid)
 }
 
-// setRecordingAudioDays changes recording_audio_days (also the old recording_days): the phone's window.
 func (s *Service) setRecordingAudioDays(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setRecordingRetention(ctx, v, s.recordingAudioDays(ctx), "assistant.recording_audio_days",
-		"change_recording_audio_days", func(v *Settings, days *int) { v.RecordingAudioDays = days },
-		"the phone deletes its own recordings older than that")
+	return s.setRecordingRetention(ctx, v, s.recordingAudioDays(ctx), "assistant.recording_audio_days", "change_recording_audio_days", func(v *Settings, d *int) { v.RecordingAudioDays = d }, "the phone deletes its own recordings older than that")
 }
 
-// setRecordingTextDays changes recording_text_days: how long the knowledge base keeps a recording's text.
 func (s *Service) setRecordingTextDays(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setRecordingRetention(ctx, v, s.recordingTextDays(ctx), "assistant.recording_text_days",
-		"change_recording_text_days", func(v *Settings, days *int) { v.RecordingTextDays = days },
-		"recording text older than that leaves the knowledge base")
+	return s.setRecordingRetention(ctx, v, s.recordingTextDays(ctx), "assistant.recording_text_days", "change_recording_text_days", func(v *Settings, d *int) { v.RecordingTextDays = d }, "recording text older than that leaves the knowledge base")
 }
 
-func (s *Service) setRecordingRetention(ctx context.Context, v json.RawMessage, before int, key, card string,
-	save func(*Settings, *int), effect string) (*ownChange, error) {
-	days, ok := parseRetentionDays(v)
-	if !ok {
-		return nil, i18n.Err("assistant-profile.bad_recording_days")
+func (s *Service) setRecordingRetention(ctx context.Context, v json.RawMessage, before int, key, card string, save func(*Settings, *int), effect string) (*ownChange, error) {
+	prep, assign, after, err := settings.PrepareRecordingRetention(v, before, key, card, recordingDaysValid, func() bool { return s.store() != nil }, save, s.updatePreparedSetting, s.settingsChanged, s.knowledge.Wake, effect)
+	if err != nil {
+		return nil, err
 	}
-	if days == before {
-		return &ownChange{summary: key + " is unchanged"}, nil
+	if prep.ApplyFunc() == nil {
+		return &ownChange{summary: prep.Summary()}, nil
 	}
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool."+card, i18n.Args{"before": minutesDaysLabel(l, before), "after": minutesDaysLabel(l, days)})
-	},
-		batchProfile: &reversibleSetting{assign: func(v *Settings) error { save(v, &days); return nil }, afterSave: func(context.Context) { s.knowledge.Wake() }},
-		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { save(v, &days); return nil }); err != nil {
-				return "", err
-			}
-			s.settingsChanged(ctx)
-			s.knowledge.Wake() // a shorter retention prunes now
-			if days == 0 {
-				return key + " is forever: nothing is deleted for its age.", nil
-			}
-			return fmt.Sprintf("%s is %d days: %s.", key, days, effect), nil
-		}}, nil
+	return &ownChange{cardText: prep.CardText(), apply: prep.ApplyFunc(), batchProfile: &reversibleSetting{assign: assign, afterSave: after}}, nil
 }
 
-// minutesDaysLabel spells out the forever sentinel instead of showing a misleading zero-day retention.
-func minutesDaysLabel(l i18n.Lang, days int) string {
-	if days == 0 {
-		return i18n.T(l, "assistant-settings_tool.minutes_forever")
-	}
-	return i18n.T(l, "assistant-settings_tool.minutes_days_value", i18n.Args{"days": days})
-}
+func minutesDaysLabel(l i18n.Lang, days int) string { return settings.MinutesDaysLabel(l, days) }
 
 // setMinutesDays compares the saved setting, not its recording_text_days floor. A finite value below that floor is
 // saved for when recording_text_days becomes shorter. Unset and 0 both mean forever; the card names the effective before/after.

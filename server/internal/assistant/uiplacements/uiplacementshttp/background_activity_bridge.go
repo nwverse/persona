@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementsadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -64,6 +65,10 @@ func BackgroundFoldedFromProfileJSON(raw json.RawMessage) bool {
 	return profile.MainBackgroundFolded == nil || *profile.MainBackgroundFolded
 }
 
+// LegacyFoldHandler applies a legacy fold write to a stored layout record. The composition root supplies its single
+// shared function so all four legacy write surfaces route through one rule; nil defaults to uiplacementsadapt.ApplyLegacyFold.
+type LegacyFoldHandler func(current uiplacementsadapt.Record, recommendation assistantwire.UIPlacementRecommendation, profileFold bool, targetFold bool, next assistantwire.UIPlacementRevision) (uiplacementsadapt.Record, error)
+
 // BackgroundActivityBridge is the thin synchronization seam between the placement resource and the canonical
 // profile fold setting. The canonical read/write functions are supplied by the assistant composition root (the Service
 // owns the revision-fenced profile update and its change events); this type only owns the mapping and serializes
@@ -76,6 +81,23 @@ type BackgroundActivityBridge struct {
 	// checked transaction as the layout row instead of calling write after the layout commit.
 	profileRow  bool
 	afterChange func(context.Context)
+	legacyFold  LegacyFoldHandler
+}
+
+// WithLegacyFoldHandler installs the composition root's single legacy fold write handler on the bridge.
+func (b *BackgroundActivityBridge) WithLegacyFoldHandler(handler LegacyFoldHandler) *BackgroundActivityBridge {
+	if b != nil {
+		b.legacyFold = handler
+	}
+	return b
+}
+
+// ApplyLegacyFold routes a legacy fold write through the composition root's unified handler (or uiplacementsadapt.ApplyLegacyFold).
+func (b *BackgroundActivityBridge) ApplyLegacyFold(current uiplacementsadapt.Record, recommendation assistantwire.UIPlacementRecommendation, profileFold bool, targetFold bool, next assistantwire.UIPlacementRevision) (uiplacementsadapt.Record, error) {
+	if b != nil && b.legacyFold != nil {
+		return b.legacyFold(current, recommendation, profileFold, targetFold, next)
+	}
+	return uiplacementsadapt.ApplyLegacyFold(current, recommendation, profileFold, targetFold, next)
 }
 
 // NewBackgroundActivityBridge builds the bridge from the Service's canonical accessors.

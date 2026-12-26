@@ -336,16 +336,32 @@ func (h handler) get(w http.ResponseWriter, r *http.Request, st Store, owner ass
 		unavailable(w)
 		return
 	}
-	state, err := uiplacementsadapt.Read(view.record(stored), view.recommendation)
+	readRecord := view.record(stored)
+	var effectiveFold *bool
+	if owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic {
+		profileFold := true
+		if h.backgroundActivity != nil {
+			if folded, foldErr := h.backgroundActivity.Folded(ctx); foldErr == nil {
+				profileFold = folded
+			}
+		}
+		if reconciled, resolvedFold, adopted, recErr := reconcileReadWithFold(stored, view, profileFold); recErr == nil {
+			readRecord = reconciled
+			if adopted || h.backgroundActivity != nil {
+				f := resolvedFold
+				effectiveFold = &f
+			}
+		}
+	}
+	state, err := uiplacementsadapt.Read(readRecord, view.recommendation)
 	if err != nil || state.Layout.Owner != owner {
 		unavailable(w)
 		return
 	}
-	// The canonical fold bool wins on every read (legacy and negotiated presentation views), so historical rows and
-	// rows edited from another side converge. A canonical read failure leaves the stored projection usable; the
-	// settings layer serves its last-good value.
-	if h.backgroundActivity != nil && owner.Kind == assistantwire.UIPlacementOwnerKindHubPublic {
-		_ = h.backgroundActivity.Reconcile(ctx, &state)
+	// Before takeover the canonical fold bool wins; after takeover the derived timeline fold wins (with rollback
+	// reconciliation already applied above). A canonical read failure leaves the stored projection usable.
+	if effectiveFold != nil {
+		ReconcileBackgroundActivityState(&state, *effectiveFold)
 	}
 	apierr.WriteJSON(w, state)
 }
