@@ -230,11 +230,12 @@ func TestMessageThatMayHaveArrivedKeepsItsConversationInPlace(t *testing.T) {
 			}
 			must(t, r.st.PutSetting(t.Context(), "assistant.relay", map[string]any{"queue": map[string]any{"chat": []any{msg}}}))
 			r.hub.away.Store(true)
-			r.settle(t, "a try finds the computer away", func() bool {
-				r.later(t, time.Minute)
-				return r.said("next retry in") > 0
-			})
+			r.later(t, time.Minute) // once: another try would find the computer back
+			r.settle(t, "a try finds the computer away", func() bool { return r.said("next retry in") > 0 })
 			r.hub.away.Store(false) // nothing else is against the switch
+			if sent, _ := r.hub.sentTo("active"); len(sent) != 0 {
+				t.Fatalf("chat was sent %+v", sent)
+			}
 			busy := 0
 			r.settle(t, "the switch starts, or is refused each time", func() bool { // a try that is still going on is a reason too
 				code, body := r.call(t, http.MethodPost, "assistant/conversations/chat/switch",
