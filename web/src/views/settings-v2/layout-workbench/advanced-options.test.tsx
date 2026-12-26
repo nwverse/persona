@@ -14,6 +14,7 @@ vi.hoisted(() => {
 import { initI18n } from "../../../i18n";
 import { loadPages } from "../../../lib/lazy-page";
 import * as client from "../../../lib/ui-placements-client";
+import * as plans from "../../../lib/ui-placements-plan";
 import { COMPACT_FOCUS_PRESET_ID } from "../../../lib/ui-placements-edits";
 import {
   uIPlacementID, uIPlacementManagerID, uIPlacementRegionID, uIPlacementRevision, uIPlacementScope, uIPlacementVariantID,
@@ -515,8 +516,8 @@ describe("plans and writes", () => {
     const state = snapshot();
     state.recommendation.presets = [{ id: COMPACT_FOCUS_PRESET_ID, overrides: [] }];
     vi.mocked(client.usePublicUIPlacements).mockReturnValue(state);
-    vi.spyOn(client, "usePublicUIPlacementsCapabilities").mockReturnValue({ ...client.publicPlacementsCapabilities(), planV1: true });
-    vi.spyOn(client, "fetchPublicUIPlacementPlan").mockImplementation(async ({ source }) => serverPlan(source));
+    vi.spyOn(plans, "usePublicUIPlacementsCapabilities").mockReturnValue({ ...client.publicPlacementsCapabilities(), planV1: true });
+    vi.spyOn(plans, "fetchPublicUIPlacementPlan").mockImplementation(async ({ source }) => serverPlan(source));
     await harness();
     expect(controller.navigation.advancedOptions).toBe(on);
     await act(async () => controller.navigation.setPendingCopyTarget(uIPlacementScope("web:compact")));
