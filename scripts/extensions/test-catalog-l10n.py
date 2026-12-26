@@ -347,81 +347,86 @@ class ControlCharacterTests(unittest.TestCase):
                     self.assertNotRegex(tag, r"[\x00-\x1f\x7f]", (extension_id, lang, tag))
 
 
-def market_entry(extension_id="routing-demo", *, top_tags=None, release_tags=None,
-                 with_release=True):
+def market_entry(extension_id="routing-demo", *, tags=None, with_release=False):
     entry = {
         "manifest": {"manifest_version": 1, "id": extension_id, "name": "Routing",
                     "version": "1.0.0"},
         "packages": [package()],
     }
-    if top_tags is not None:
-        entry["tags"] = top_tags
+    if tags is not None:
+        # Marketplace tags are a top-level entry field; release objects cannot carry them.
+        entry["tags"] = tags
     if with_release:
-        current = {
+        entry["releases"] = [{
             "manifest": {"manifest_version": 1, "id": extension_id, "name": "Routing",
-                        "version": "2.0.0"},
+                         "version": "2.0.0",
+                         "engines": {"persona": ">=202601010000"}},
             "packages": [package()],
-        }
-        if release_tags is not None:
-            current["tags"] = release_tags
-        entry["releases"] = [current]
+        }]
     return entry
+
+
+def market_body(entries):
+    body = {
+        "market_version": 1,
+        "name": "Synthetic market",
+        "description": "fixture",
+        "signing_key": catalog.APPROVED_PUBLIC_KEY,
+        "extensions": entries,
+    }
+    # Validate every fixture against the signed catalog schema before the helper under test runs.
+    catalog.validate_payload(body)
+    return body
 
 
 class MarketTagRoutingTests(unittest.TestCase):
     def test_plain_entry_uses_top_level_tags(self):
-        body = {"extensions": [market_entry("plain-demo", with_release=False,
-                                            top_tags=["plain-tag"])]}
+        body = market_body([market_entry("plain-demo", tags=["plain-tag"])])
         self.assertEqual(catalog_l10n.market_tagged_ids(body), {"plain-demo"})
 
-    def test_release_tags_only_in_current_slot_are_detected(self):
-        # Compatibility entries may declare tags on releases[0] only.
-        body = {"extensions": [market_entry("release-demo", top_tags=None,
-                                            release_tags=["release-tag"])]}
+    def test_compatibility_release_entry_uses_top_level_tags(self):
+        # Regression: tags live on the top-level entry even though l10n is routed to releases[0].
+        body = market_body([market_entry("release-demo", tags=["release-tag"],
+                                         with_release=True)])
         self.assertEqual(catalog_l10n.market_tagged_ids(body), {"release-demo"})
 
-    def test_tags_removed_from_current_slot_are_not_detected(self):
-        # The baseline top-level copy is stale once releases[0] drops tags.
-        body = {"extensions": [market_entry("release-demo", top_tags=["old-tag"],
-                                            release_tags=None)]}
+    def test_release_entry_without_top_level_tags_is_untagged(self):
+        # releases[0] permits only manifest/packages/optional l10n, so it cannot declare tags.
+        body = market_body([market_entry("release-demo", with_release=True)])
         self.assertEqual(catalog_l10n.market_tagged_ids(body), set())
 
-    def test_current_slot_tags_win_when_both_slots_present(self):
-        body = {"extensions": [market_entry("release-demo", top_tags=["old-tag"],
-                                            release_tags=["new-tag"])]}
-        self.assertEqual(catalog_l10n.market_tagged_ids(body), {"release-demo"})
-
-    def test_empty_current_slot_tags_are_not_tagged(self):
-        body = {"extensions": [market_entry("release-demo", top_tags=["old-tag"],
-                                            release_tags=[])]}
-        self.assertEqual(catalog_l10n.market_tagged_ids(body), set())
-
-    def test_mixed_entries_collect_current_slot_ids(self):
-        body = {"extensions": [
-            market_entry("plain-demo", with_release=False, top_tags=["plain-tag"]),
-            market_entry("release-demo", top_tags=None, release_tags=["release-tag"]),
-            market_entry("untagged-demo", with_release=False),
-        ]}
+    def test_mixed_entries_collect_top_level_ids(self):
+        body = market_body([
+            market_entry("plain-demo", tags=["plain-tag"]),
+            market_entry("release-demo", tags=["release-tag"], with_release=True),
+            market_entry("untagged-demo"),
+        ])
         self.assertEqual(catalog_l10n.market_tagged_ids(body),
                          {"plain-demo", "release-demo"})
 
-    def test_check_routes_market_tags_through_current_release_slot(self):
-        body = {"extensions": [
-            market_entry("release-demo", top_tags=None, release_tags=["release-tag"]),
-            market_entry("plain-demo", with_release=False, top_tags=["plain-tag"]),
-        ]}
+    def test_invalid_manifest_id_is_not_added(self):
+        # The id must be a valid extension id string before it enters the tagged set.
+        body = {"extensions": [{"manifest": {"id": "Not Valid!"}, "tags": ["x"]}]}
+        self.assertEqual(catalog_l10n.market_tagged_ids(body), set())
+
+    def test_check_recognizes_tags_on_catalog_only_release_entry(self):
+        # Transition window: the source directory was deleted but the signed catalog still lists the
+        # entry with top-level tags. Real coverage/tag checks must not report it as untagged.
+        extension_id = "release-demo"
+        body = market_body([market_entry(extension_id, tags=["release-tag"],
+                                         with_release=True)])
+        registry = {extension_id: {
+            "en": {"name": "Release", "description": "Short copy.", "tags": ["Release"]},
+            "ja": {"name": "リリース", "description": "短い説明。", "tags": ["リリース"]},
+        }}
         fake_catalog = mock.Mock(exists=lambda: True)
         with mock.patch.object(catalog_l10n.catalog, "CATALOG", fake_catalog), \
                 mock.patch.object(catalog_l10n.catalog, "verified",
                                   return_value=(b"{}", body)), \
-                mock.patch.object(catalog_l10n, "load_registry", return_value={}), \
-                mock.patch.object(catalog_l10n, "check_union"), \
-                mock.patch.object(catalog_l10n, "check_tag_coverage") as coverage, \
+                mock.patch.object(catalog_l10n, "load_registry", return_value=registry), \
                 mock.patch.object(manifests, "ids", return_value=[]), \
                 mock.patch.object(manifests, "tags", return_value=[]):
             self.assertEqual(catalog_l10n.check(), 0)
-        tagged_ids = coverage.call_args[0][1]
-        self.assertEqual(tagged_ids, {"release-demo", "plain-demo"})
 
 
 class MalformedMarketStructureTests(unittest.TestCase):
