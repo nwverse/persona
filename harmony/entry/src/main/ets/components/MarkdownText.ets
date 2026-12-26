@@ -1554,7 +1554,7 @@ export struct MarkdownText {
         .fontWeight(bold ? FontWeight.Bold : (node.kind !== 'code' && (this.entityRoute(url) || this.transcript)) ? FontWeight.Medium : FontWeight.Normal)
         .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
         .fontColor(this.linkedTextColor(node.kind === 'code', !!this.entityRoute(url)))
-        .textBackgroundStyle({ color: node.kind === 'code' ? Colors.aiWash : Color.Transparent, radius: node.kind === 'code' ? Tokens.radiusBadge : Tokens.fine })
+        .textBackgroundStyle({ color: node.kind === 'code' ? Colors.control : Color.Transparent, radius: node.kind === 'code' ? Tokens.radiusBadge : Tokens.fine })
         .decoration({
           type: this.linkDecorationType(node.kind === 'code', !!this.entityRoute(url), strike),
           color: this.linkedTextColor(node.kind === 'code', !!this.entityRoute(url))
@@ -1610,7 +1610,7 @@ export struct MarkdownText {
       Span(value).fontFamily('monospace').fontSize(Math.round(size * Tokens.inlineCodeScale))
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
         .fontColor(this.effectiveLink())
-        .textBackgroundStyle({ color: Colors.aiWash, radius: Tokens.radiusBadge })
+        .textBackgroundStyle({ color: Colors.control, radius: Tokens.radiusBadge })
         .decoration({ type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: this.effectiveLink() })
         .onClick(() => this.onLink(url))
       if (gapAfter) Span('\u2009').fontSize(size)
@@ -1629,7 +1629,7 @@ export struct MarkdownText {
         .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal).fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
         .fontColor(url ? this.effectiveLink() : this.foreground)
         .decoration({type: strike ? TextDecorationType.LineThrough : TextDecorationType.None, color: url ? this.effectiveLink() : this.foreground})
-        .textBackgroundStyle({ color: url ? Colors.aiWash : this.codeFill, radius: url ? Tokens.radiusBadge : Tokens.fine })
+        .textBackgroundStyle({ color: url ? Colors.control : this.codeFill, radius: url ? Tokens.radiusBadge : Tokens.fine })
         .onClick(url ? () => this.onLink(url) : undefined)
     } else if (url) {
       Span(this.transcript ? markdownProseText(value) : value)
@@ -1805,7 +1805,7 @@ export struct MarkdownText {
         .fontWeight(node.kind !== 'code' && (this.entityRoute(url) || this.transcript) ? FontWeight.Medium : weight)
         .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
         .fontColor(this.linkedTextColor(node.kind === 'code', !!this.entityRoute(url)))
-        .textBackgroundStyle({ color: node.kind === 'code' ? Colors.aiWash : Color.Transparent, radius: node.kind === 'code' ? Tokens.radiusBadge : Tokens.fine })
+        .textBackgroundStyle({ color: node.kind === 'code' ? Colors.control : Color.Transparent, radius: node.kind === 'code' ? Tokens.radiusBadge : Tokens.fine })
         .decoration({
           type: this.linkDecorationType(node.kind === 'code', !!this.entityRoute(url), strike),
           color: this.linkedTextColor(node.kind === 'code', !!this.entityRoute(url))
@@ -1951,7 +1951,6 @@ export struct MarkdownText {
         .alignItems(HorizontalAlign.Start)
         .backgroundColor(Colors.recapTint)
         .borderRadius(12)
-        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.effectiveBorder(), radius: 12 })
     } else if (block.kind === 'list') {
       Column({ space: this.dockPlan ? this.readingPoints(Tokens.body)*0.2 : Tokens.gap }) {
         ForEach(block.items, (item: MarkdownBlock, index: number) => this.systemListItem(item, blockKey + '.l' + String(index), quoted),
@@ -1978,7 +1977,7 @@ export struct MarkdownText {
       }
         .scrollable(ScrollDirection.Horizontal)
         .align(Alignment.TopStart)
-        .scrollBar(BarState.Auto)
+        .scrollBar(BarState.Off)
         .width('100%')
         .clip(true)
         .fadingEdge(this.tableOverflows(block), { fadingEdgeLength: LengthMetrics.vp(Tokens.spaceM) })

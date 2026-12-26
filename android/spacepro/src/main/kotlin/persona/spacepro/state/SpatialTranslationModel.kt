@@ -25,6 +25,7 @@ data class SpatialTranslationEntry(
     val messageId: String,
     val targetLanguage: String,
     val sourceFingerprint: Long,
+    val sourceText: String = "",
     val phase: SpatialTranslationPhase = SpatialTranslationPhase.Idle,
     val blocks: List<ReplyTranslationBlock>? = null,
     val suffix: String = "",
@@ -34,18 +35,73 @@ data class SpatialTranslationEntry(
     val errorDetail: String? = null,
 ) {
     val renderedTranslation: String
-        get() = ReplyTranslationAssembler.translatedMarkdown(
-            blocks = blocks,
-            suffix = suffix,
-            states = blockStates,
-            running = phase == SpatialTranslationPhase.Translating,
-            whole = wholeTranslation,
-        )
+        get() {
+            if (phase == SpatialTranslationPhase.Idle || phase == SpatialTranslationPhase.Error) return ""
+            return ReplyTranslationAssembler.translatedMarkdown(
+                blocks = blocks,
+                suffix = suffix,
+                states = blockStates,
+                running = phase == SpatialTranslationPhase.Translating,
+                whole = wholeTranslation?.takeIf { it.isNotBlank() },
+            )
+        }
 
-    override fun toString(): String =
-        "SpatialTranslationEntry(messageId=$messageId, targetLanguage=$targetLanguage, " +
-            "phase=$phase, blockCount=${blocks?.size ?: 0}, hasTranslation=${renderedTranslation.isNotEmpty()}, " +
+    /**
+     * Renders this entry according to [mode]: replacement translation for
+     * [ReplyTranslationMode.Translation], or paired original + live/settled translation for
+     * [ReplyTranslationMode.Bilingual]. Returns empty string while [SpatialTranslationPhase.Idle]
+     * or [SpatialTranslationPhase.Error] so failed translations never masquerade as translated text.
+     */
+    fun renderForMode(mode: ReplyTranslationMode): String {
+        if (phase == SpatialTranslationPhase.Idle || phase == SpatialTranslationPhase.Error) return ""
+        return when (mode) {
+            ReplyTranslationMode.Translation -> renderedTranslation
+            ReplyTranslationMode.Bilingual -> {
+                val whole = wholeTranslation?.takeIf { it.isNotBlank() }
+                when {
+                    whole != null -> {
+                        val src = sourceText.trim()
+                        if (src.isNotEmpty() && src != whole.trim()) {
+                            "$src\n\n$whole"
+                        } else {
+                            whole
+                        }
+                    }
+                    blocks != null -> buildBilingualPlainText(blocks, suffix, blockStates)
+                    else -> ""
+                }
+            }
+        }
+    }
+
+    private fun buildBilingualPlainText(
+        blockList: List<ReplyTranslationBlock>,
+        trailingSuffix: String,
+        states: Map<String, ReplyTranslationBlockState>,
+    ): String {
+        val out = StringBuilder()
+        for (b in blockList) {
+            out.append(b.prefix)
+            out.append(b.source)
+            val st = states[b.id]
+            if (st != null && !st.kept && st.text.isNotEmpty()) {
+                out.append('\n')
+                out.append(b.cont.orEmpty())
+                out.append(ReplyTranslationAssembler.inPlace(b, st.text))
+            }
+        }
+        out.append(trailingSuffix)
+        return out.toString()
+    }
+
+    override fun toString(): String {
+        val hasContent = phase != SpatialTranslationPhase.Idle &&
+            phase != SpatialTranslationPhase.Error &&
+            (!wholeTranslation.isNullOrBlank() || blockStates.values.any { it.text.isNotEmpty() || it.kept } || suffix.isNotBlank())
+        return "SpatialTranslationEntry(messageId=$messageId, targetLanguage=$targetLanguage, " +
+            "phase=$phase, blockCount=${blocks?.size ?: 0}, hasTranslation=$hasContent, " +
             "errorKey=$errorKey)"
+    }
 }
 
 /**
@@ -173,12 +229,14 @@ object SpatialTranslationReducer {
         messageId: String,
         targetLanguage: String,
         sourceFingerprint: Long,
+        sourceText: String = "",
     ): SpatialTranslationState {
         if (state.hubGeneration != hubGeneration) return state
         val entry = SpatialTranslationEntry(
             messageId = messageId,
             targetLanguage = targetLanguage,
             sourceFingerprint = sourceFingerprint,
+            sourceText = sourceText,
             phase = SpatialTranslationPhase.Translating,
         )
         return state.copy(
