@@ -341,15 +341,21 @@ func TestBuildRecallIndexFromInputs_MultiSourceAndPrivacyWalls(t *testing.T) {
 		State: st, Overview: ov, Portrait: pt, Ledger: led, Stances: stanceViews,
 	}, opts)
 
-	// Verify forbidden items never entered the index.
+	// Verify unverified/inferred items never entered the index, while health sidecars
+	// are retained with Domain=health (gated at query time by caller_scene).
 	forbidden := map[string]bool{
-		"p-inferred-drop": true, "graph:a-health-drop": true, "ov:ov-health-drop": true,
-		"pt:cl-think-proposed": true, "pt:cl-health-drop": true,
-		"st:st-unverified": true, "st:st-health": true,
+		"p-inferred-drop": true, "pt:cl-think-proposed": true, "st:st-unverified": true,
+	}
+	healthSidecars := map[string]bool{
+		"graph:a-health-drop": true, "ov:ov-health-drop": true,
+		"pt:cl-health-drop": true, "st:st-health": true,
 	}
 	for _, it := range idx.Items() {
-		if forbidden[it.ID] || it.Domain == memsrc.WireDomainHealth {
+		if forbidden[it.ID] {
 			t.Fatalf("forbidden item entered unified recall index: %+v", it)
+		}
+		if healthSidecars[it.ID] && it.Domain != memsrc.WireDomainHealth {
+			t.Fatalf("health sidecar indexed with non-health domain: %+v", it)
 		}
 	}
 
@@ -1294,8 +1300,15 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 				in := ic.build()
 				idx := BuildRecallIndexFromInputs(in, opts)
 				if (!ic.allowWork && !ic.allowPriv) || (!lifeOn && !ic.allowWork && ic.allowPriv) {
-					if hasID(idx.Items(), ic.targetID) {
-						t.Fatalf("%s: blocked item %s must not enter hot index", modeName, ic.targetID)
+					if !lifeOn && hasID(idx.Items(), ic.targetID) {
+						t.Fatalf("%s: private/health item %s must not enter hot index while recallAllowLifeDomain=false", modeName, ic.targetID)
+					}
+					if lifeOn && !ic.allowWork && !ic.allowPriv {
+						for _, it := range idx.Items() {
+							if it.ID == ic.targetID && it.Domain != memsrc.WireDomainHealth {
+								t.Fatalf("%s: health item %s indexed with non-health domain %q", modeName, ic.targetID, it.Domain)
+							}
+						}
 					}
 					if cat := idx.Catalog(); cat.ProjectCount != 0 {
 						t.Fatalf("%s: blocked item %s leaked into catalog projects: %+v", modeName, ic.targetID, cat)
@@ -1307,7 +1320,7 @@ func TestPrivacyMatrix_HotIndexAndLiveLookupParity(t *testing.T) {
 						ItemIDs:             []string{ic.targetID},
 					}
 					if ex, _ := QueryLiveRecallCandidatesFromInputs(in, missReq, opts); hasID(ex, ic.targetID) {
-						t.Fatalf("%s: blocked item %s leaked via explicit miss_retry ID lookup", modeName, ic.targetID)
+						t.Fatalf("%s: blocked item %s leaked via legacy explicit miss_retry ID lookup", modeName, ic.targetID)
 					}
 				}
 				for _, rc := range reqSpecs {
@@ -1434,7 +1447,7 @@ func TestReviewR1_Regressions_StanceLayerAndExpiredGraph(t *testing.T) {
 		Graph: g,
 	}
 	excluded := excludedContactRefs(st)
-	srcs := recallSourcesFromContactsAndGraph(st, buildRecallEntityNameLookup(st, excluded), excluded, nil)
+	srcs := recallSourcesFromContactsAndGraph(st, buildRecallEntityNameLookup(st, excluded), excluded, nil, true)
 	if len(srcs) != 1 || srcs[0].ID != "graph:a-active" {
 		t.Fatalf("expected only active non-expired non-removed graph relation, got %+v", srcs)
 	}

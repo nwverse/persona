@@ -211,11 +211,36 @@ func TestBroadDomains_LifePrivateSpaceAndHealthHardWall(t *testing.T) {
 		},
 	}, opts)
 
-	// Health must never enter the index at all.
+	// Health items are retained in the index with Domain=health so owner scenes can recall
+	// them on demand, while non-owner and legacy scenes must never receive them.
+	var indexedHealth int
 	for _, it := range idx.Items() {
-		if strings.HasPrefix(it.ID, "health-") || it.Domain == WireDomainHealth {
-			t.Fatalf("health item entered index: %+v", it)
+		if strings.HasPrefix(it.ID, "health-") {
+			if it.Domain != WireDomainHealth {
+				t.Fatalf("health item indexed with non-health domain: %+v", it)
+			}
+			indexedHealth++
 		}
+	}
+	if indexedHealth == 0 {
+		t.Fatal("expected health items to remain indexed for scene-gated owner recall")
+	}
+
+	// Owner main scene recalls matching health items on demand.
+	ownerMainHealth := SelectRecall(RecallRequest{
+		Trigger:     RecallTriggerTurnOpen,
+		CallerScene: "owner_main",
+		Domain:      WireDomainGeneral,
+		Query:       "medication schedule blood pressure",
+	}, idx, nil, time.Now())
+	var gotHealthInOwnerMain bool
+	for _, it := range ownerMainHealth.Items {
+		if it.Domain == WireDomainHealth {
+			gotHealthInOwnerMain = true
+		}
+	}
+	if !gotHealthInOwnerMain {
+		t.Fatalf("expected owner_main scene to recall health items on demand, got %+v", ownerMainHealth.Items)
 	}
 
 	// Work space must NEVER receive life items, even in owner private space.
@@ -392,34 +417,28 @@ func TestBroadDomains_ShortASCIIWordBoundaryAndUntaggedHealthGuard(t *testing.T)
 		t.Fatal("short ASCII token 'ci' must match whole word 'ci'")
 	}
 
-	// Untagged legacy entries carrying biometric/clinical health markers must
-	// still be rejected by the defense-in-depth health guard.
-	idx := BuildRecallIndex([]RecallSource{
-		{
-			ID: "legacy-biometric", Kind: RecallKindEntityFact, Facet: "world", Domain: WireDomainWork,
-			Text:      "Wearable syncs resting heart rate and blood oxygen into Apple Health.",
-			Confirmed: true, ActiveDays: []string{"2026-12-10", "2026-12-12"},
-		},
-		{
-			ID: "normal-work", Kind: RecallKindEntityFact, Facet: "world", Domain: WireDomainWork,
-			Text:      "Service health-check endpoint returns HTTP 200 on /readyz.",
-			Confirmed: true, ActiveDays: []string{"2026-12-10", "2026-12-12"},
-			Entities: []string{"readyz"},
-		},
-	}, recentOpts())
-	for _, it := range idx.Items() {
-		if it.ID == "legacy-biometric" {
-			t.Fatalf("untagged biometric health entry entered index: %+v", it)
-		}
+	// Untagged legacy entries carrying biometric/clinical health markers are caught when
+	// LegacyHealthTextGuard is enabled (pre-relabel states), and follow structured fields once disabled.
+	if got := ClassifyRecallPrivacy(RecallPrivacyInput{
+		Domain:                WireDomainWork,
+		Texts:                 []string{"Wearable syncs resting heart rate and blood oxygen into Apple Health."},
+		LegacyHealthTextGuard: true,
+	}); got != RecallPrivacyOwnerHealth {
+		t.Fatalf("pre-relabel biometric health text guard: got=%v want=%v", got, RecallPrivacyOwnerHealth)
 	}
-	var gotNormal bool
-	for _, it := range idx.Items() {
-		if it.ID == "normal-work" {
-			gotNormal = true
-		}
+	if got := ClassifyRecallPrivacy(RecallPrivacyInput{
+		Domain:                WireDomainWork,
+		Texts:                 []string{"Service health-check endpoint returns HTTP 200 on /readyz."},
+		LegacyHealthTextGuard: true,
+	}); got != RecallPrivacyPublicOrWork {
+		t.Fatalf("normal engineering service health-check entry over-blocked: got=%v", got)
 	}
-	if !gotNormal {
-		t.Fatal("normal engineering service health-check entry should not be over-blocked")
+	if got := ClassifyRecallPrivacy(RecallPrivacyInput{
+		Domain:                WireDomainWork,
+		Texts:                 []string{"Wearable syncs resting heart rate and blood oxygen into Apple Health."},
+		LegacyHealthTextGuard: false,
+	}); got != RecallPrivacyPublicOrWork {
+		t.Fatalf("post-relabel structured classifier must not scan body text: got=%v", got)
 	}
 }
 
@@ -573,10 +592,11 @@ func TestPrivacyClassifierAndRequestAllowlist(t *testing.T) {
 	for _, tc := range itemCases {
 		t.Run("item/"+tc.name, func(t *testing.T) {
 			got := ClassifyRecallPrivacy(RecallPrivacyInput{
-				Domain:       tc.domain,
-				Categories:   tc.cats,
-				OriginSpaces: tc.spaces,
-				Texts:        tc.texts,
+				Domain:                tc.domain,
+				Categories:            tc.cats,
+				OriginSpaces:          tc.spaces,
+				Texts:                 tc.texts,
+				LegacyHealthTextGuard: true,
 			})
 			if got != tc.want {
 				t.Fatalf("ClassifyRecallPrivacy(%q, %v, %v, %v) = %v, want %v", tc.domain, tc.spaces, tc.cats, tc.texts, got, tc.want)
@@ -731,9 +751,10 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		"medical-diagnosis", "clinical diagnosis", "health-biometric", "patient_diagnosis",
 	} {
 		if got := ClassifyRecallPrivacy(RecallPrivacyInput{
-			Domain:   WireDomainWork,
-			Entities: []string{ent},
-			Texts:    []string{"Routine note."},
+			Domain:                WireDomainWork,
+			Entities:              []string{ent},
+			Texts:                 []string{"Routine note."},
+			LegacyHealthTextGuard: true,
 		}); got != RecallPrivacyBlock {
 			t.Fatalf("health entity %q not blocked: got=%v want=%v", ent, got, RecallPrivacyBlock)
 		}
@@ -744,14 +765,15 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		"Logged blood-pressure and heart_rate metrics.",
 	} {
 		if got := ClassifyRecallPrivacy(RecallPrivacyInput{
-			Domain: WireDomainWork,
-			Texts:  []string{body},
+			Domain:                WireDomainWork,
+			Texts:                 []string{body},
+			LegacyHealthTextGuard: true,
 		}); got != RecallPrivacyBlock {
 			t.Fatalf("body text %q not blocked: got=%v want=%v", body, got, RecallPrivacyBlock)
 		}
 	}
 	// ToolScope / ErrorSigs carrying health phrases (space, hyphen, underscore,
-	// diagnosis, or biometric) are unconditionally blocked.
+	// diagnosis, or biometric) are caught by the pre-relabel health text guard.
 	for _, tc := range []struct {
 		name  string
 		scope string
@@ -764,12 +786,13 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 		{"diagnosis_sig", "cli:netcheck", []string{"network_diagnosis_failed"}},
 		{"hyphen_sig", "cli:netcheck", []string{"blood-pressure-sync"}},
 	} {
-		if _, _, ok := ProjectRecallSource(RecallSource{
-			ID: "tool-health-" + tc.name, Kind: RecallKindToolPitfall, Facet: "tools", Domain: WireDomainWork,
-			ToolScope: tc.scope, ErrorSigs: tc.sigs, Text: "sync failed", Fix: "retry command",
-			ActiveDays: []string{"2026-12-10", "2026-12-12"}, Sessions: 2, Count: 2, LastDay: "2026-12-20", Confirmed: true,
-		}, recentOpts(), "2026-12-25"); ok {
-			t.Fatalf("ToolScope/ErrorSigs case %s must be blocked", tc.name)
+		texts := append([]string{tc.scope, "sync failed", "retry command"}, tc.sigs...)
+		if got := ClassifyRecallPrivacy(RecallPrivacyInput{
+			Domain:                WireDomainWork,
+			Texts:                 texts,
+			LegacyHealthTextGuard: true,
+		}); got != RecallPrivacyOwnerHealth {
+			t.Fatalf("ToolScope/ErrorSigs case %s got=%v want=%v", tc.name, got, RecallPrivacyOwnerHealth)
 		}
 	}
 	// All 13 English kinship/personal relation predicates classify as owner-private via unified privacy.
@@ -782,12 +805,13 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 			t.Fatalf("personal predicate %q got=%v want=%v", pred, got, RecallPrivacyOwnerPrivate)
 		}
 	}
-	// Categories checks both health tags and clinical health phrases.
+	// Categories checks both health tags and (pre-relabel) clinical health phrases.
 	for _, cat := range []string{"medication", cjkBloodPressure, "blood pressure"} {
 		if got := ClassifyRecallPrivacy(RecallPrivacyInput{
-			Domain:     WireDomainWork,
-			Categories: []string{cat},
-			Texts:      []string{"Weekly note."},
+			Domain:                WireDomainWork,
+			Categories:            []string{cat},
+			Texts:                 []string{"Weekly note."},
+			LegacyHealthTextGuard: true,
 		}); got != RecallPrivacyBlock {
 			t.Fatalf("category %q not blocked: got=%v want=%v", cat, got, RecallPrivacyBlock)
 		}
@@ -842,6 +866,7 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 	}
 
 	opts := recentOpts()
+	opts.LegacyHealthTextGuard = true
 	rt := reflect.TypeOf(RecallSource{})
 	var checkedFields int
 
@@ -881,18 +906,25 @@ func TestRecallSourceReflection_HealthPhraseNeverLeaks(t *testing.T) {
 						if err != nil {
 							t.Fatalf("marshal item: %v", err)
 						}
-						if strings.Contains(strings.ToLower(string(raw)), needle) {
-							t.Fatalf("field %s (%s/%s) leaked phrase %q into projected item JSON: %s", f.Name, tmpl.name, ph.label, ph.phrase, string(raw))
+						if strings.Contains(strings.ToLower(string(raw)), needle) && it.Domain != WireDomainHealth {
+							t.Fatalf("field %s (%s/%s) leaked phrase %q with non-health domain %q: %s", f.Name, tmpl.name, ph.label, ph.phrase, it.Domain, string(raw))
 						}
 					}
 
 					idx := BuildRecallIndex([]RecallSource{src}, opts)
-					itemsRaw, err := json.Marshal(idx.Items())
-					if err != nil {
-						t.Fatalf("marshal index items: %v", err)
-					}
-					if strings.Contains(strings.ToLower(string(itemsRaw)), needle) {
-						t.Fatalf("field %s (%s/%s) leaked phrase %q into index JSON: %s", f.Name, tmpl.name, ph.label, ph.phrase, string(itemsRaw))
+					for _, req := range []RecallRequest{
+						{Trigger: RecallTriggerTurnOpen, CallerScene: "work_space", Query: ph.phrase},
+						{Trigger: RecallTriggerTurnOpen, Domain: WireDomainGeneral, Query: ph.phrase},
+						{Trigger: RecallTriggerTurnOpen, Domain: WireDomainLife, IsOwnerPrivateSpace: true, Query: ph.phrase},
+					} {
+						resp := SelectRecall(req, idx, nil, time.Now())
+						respRaw, err := json.Marshal(resp.Items)
+						if err != nil {
+							t.Fatalf("marshal recall response: %v", err)
+						}
+						if strings.Contains(strings.ToLower(string(respRaw)), needle) {
+							t.Fatalf("field %s (%s/%s) leaked phrase %q into non-health recall (%+v): %s", f.Name, tmpl.name, ph.label, ph.phrase, req, string(respRaw))
+						}
 					}
 					catRaw, err := json.Marshal(idx.Catalog())
 					if err != nil {

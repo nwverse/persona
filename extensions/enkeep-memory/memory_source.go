@@ -556,6 +556,27 @@ func decodeMemoryParams(raw json.RawMessage, out *memsrc.Params) error {
 		}
 		out.Kinds = cleaned
 	}
+	out.CallerScene = strings.ToLower(strings.TrimSpace(out.CallerScene))
+	if out.CallerScene != "" && !memsrc.ValidWireEnumToken(out.CallerScene) {
+		return fmt.Errorf("invalid caller_scene %q", out.CallerScene)
+	}
+	if len(out.AuthorizedTiers) > 8 {
+		return fmt.Errorf("authorized_tiers at most 8 items")
+	}
+	if len(out.AuthorizedTiers) > 0 {
+		cleaned := make([]string, 0, len(out.AuthorizedTiers))
+		for _, t := range out.AuthorizedTiers {
+			t = strings.ToLower(strings.TrimSpace(t))
+			if t == "" {
+				continue
+			}
+			if !memsrc.ValidWireEnumToken(t) {
+				return fmt.Errorf("invalid authorized_tier %q", t)
+			}
+			cleaned = append(cleaned, t)
+		}
+		out.AuthorizedTiers = cleaned
+	}
 	return nil
 }
 

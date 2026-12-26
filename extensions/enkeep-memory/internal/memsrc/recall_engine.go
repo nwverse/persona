@@ -485,7 +485,6 @@ func recallTotalCap(trigger string, override int) int {
 }
 
 func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
-	allowLife := RecallRequestAllowsLife(req)
 	out := make([]RecallItem, 0, len(items))
 	for _, it := range items {
 		if req.ExitQuarantine.Has(it.ID) {
@@ -496,20 +495,8 @@ func filterRecallDomain(items []RecallItem, req RecallRequest) []RecallItem {
 		if it.OriginSpace != "" {
 			spaces = spBuf[:]
 		}
-		var entBuf [16]string
-		ents := append(entBuf[:0], it.SourceRef, it.ID, it.LineageKey, it.SubKind)
-		var buf [12]string
-		texts := append(append(append(buf[:0], it.Text, it.DoInstead), it.Steps...), it.AntiPatterns...)
-		if it.Triggers != nil {
-			ents = append(ents, it.Triggers.Entities...)
-			ents = append(ents, it.Triggers.ToolScopes...)
-			ents = append(ents, it.Triggers.ErrorSigs...)
-			if it.Triggers.TaskHint != "" {
-				texts = append(texts, it.Triggers.TaskHint)
-			}
-		}
-		cls := ClassifyRecallPrivacy(RecallPrivacyInput{Domain: it.Domain, OriginSpaces: spaces, Entities: ents, Texts: texts})
-		if cls == RecallPrivacyBlock || (cls == RecallPrivacyOwnerPrivate && !allowLife) {
+		cls := ClassifyRecallPrivacy(RecallPrivacyInput{Domain: it.Domain, OriginSpaces: spaces})
+		if !RecallRequestAllowsTier(req, cls) {
 			continue
 		}
 		out = append(out, it)
@@ -1193,6 +1180,22 @@ func ContainsQueryTokenFold(hay, tokLower string) bool {
 		}
 	}
 	return false
+}
+
+func hasPrefixASCIIFold(s, lower string) bool {
+	if len(s) < len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func isAllASCII(s string) bool {

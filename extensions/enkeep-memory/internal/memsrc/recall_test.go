@@ -280,8 +280,6 @@ func TestSixGates_WorkflowRejectsWeakAndNoise(t *testing.T) {
 		{ID: "dispatched", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, SessionClasses: []string{"dispatched_task"}},
 		{ID: "scheduled", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, SessionClasses: []string{"scheduled"}},
 		{ID: "ai-only", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, AssistantOnly: true},
-		{ID: "health-cat", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, Categories: []string{"health"}},
-		{ID: "health-domain", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, Domain: "health"},
 		{ID: "counter-ratio", Kind: RecallKindWorkflowCard, TaskType: "incident_debug", Steps: []string{"a", "b"}, ActiveDays: []string{"d1", "d2"}, Count: 1, CounterCount: 3},
 	}
 	idx := BuildRecallIndex(bad, opts)
@@ -398,8 +396,13 @@ func TestOtherKindsHaveHardCapsAndGates(t *testing.T) {
 		if strings.Contains(strings.ToLower(it.Text), "hunter2") {
 			t.Fatal("secret other-kind item leaked")
 		}
-		if it.Domain == "health" {
-			t.Fatal("health other-kind item leaked")
+	}
+	// Health other-kind items stay indexed with Domain=health and must not leak to work_space.
+	if resp := SelectRecall(RecallRequest{Trigger: RecallTriggerTurnOpen, CallerScene: "work_space", Query: "health rule body"}, idx, nil, time.Now()); len(resp.Items) != 0 {
+		for _, it := range resp.Items {
+			if it.Domain == "health" {
+				t.Fatal("health other-kind item leaked into work_space")
+			}
 		}
 	}
 }

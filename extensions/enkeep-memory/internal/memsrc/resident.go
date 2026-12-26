@@ -3288,6 +3288,9 @@ func standingForbidden(st *store.State, e *entry.Entry) bool {
 		entry.IsAdhocIncidentShell(e) || entry.IsAssistantReportingScript(e) {
 		return true
 	}
+	if !entry.AllowInScene(entry.ClassifyEntryOwnPrivacy(e), entry.SceneRequest{Mode: entry.InjectStanding}) {
+		return true
+	}
 	if entry.IsGuardrailExempt(e) && entry.CanExemptGuardrail(e) {
 		// Honor explicit user-authored sensitive labels, ignore auto/space labels on pure guardrails.
 		for _, c := range e.Categories {
@@ -3304,13 +3307,16 @@ func standingForbidden(st *store.State, e *entry.Entry) bool {
 	if space != "" && !entry.IsWorkMethodFacet(e.Facet) {
 		return true
 	}
-	// For non-work facets, also block if any live member is sensitive or space-confined.
+	// For non-work facets, also block if any live member is sensitive, life/health, or space-confined.
 	if st != nil && !entry.IsWorkMethodFacet(e.Facet) {
 		if ms := st.MemberSummaryOf(e); ms != nil && ms.ColdSensitiveLive {
 			return true
 		}
 		for _, mid := range e.Members {
 			if m := st.Entries[mid]; m != nil && m.Live() {
+				if !entry.AllowInScene(entry.ClassifyEntryOwnPrivacy(m), entry.SceneRequest{Mode: entry.InjectStanding}) {
+					return true
+				}
 				if mc, ms, _ := Tags(st, m); len(mc) > 0 || ms != "" {
 					return true
 				}

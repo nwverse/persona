@@ -34,13 +34,21 @@ func TestWorkflowNoiseSessionClassRequiresOrdinaryUserEvidence(t *testing.T) {
 		t.Fatalf("expected domain=%q, got %q", WireDomainWork, it.Domain)
 	}
 
-	// Health privacy gate must still block even when HasOrdinaryUserEvidence=true.
+	// Health items are indexed with Domain=health and gated at query time by caller_scene.
 	healthSrc := admitted
 	healthSrc.ID = "rule-mixed-health"
 	healthSrc.Domain = WireDomainHealth
 	healthSrc.Text = "Track blood pressure readings after exercise."
-	if _, reason, ok := ProjectRecallSource(healthSrc, DefaultRecallIndexOptions(), "2026-12-10"); ok || reason != "domain_health" {
-		t.Fatalf("expected domain_health rejection, got ok=%v reason=%q", ok, reason)
+	healthItem, reason, ok := ProjectRecallSource(healthSrc, DefaultRecallIndexOptions(), "2026-12-10")
+	if !ok || healthItem.Domain != WireDomainHealth {
+		t.Fatalf("expected health item indexed with domain=%q, got ok=%v domain=%q reason=%q", WireDomainHealth, ok, healthItem.Domain, reason)
+	}
+	healthIdx := BuildRecallIndex([]RecallSource{healthSrc}, DefaultRecallIndexOptions())
+	if r := SelectRecall(RecallRequest{Trigger: RecallTriggerTurnOpen, CallerScene: "work_space", Query: "blood pressure exercise"}, healthIdx, nil, time.Now()); len(r.Items) != 0 {
+		t.Fatalf("health leaked into work_space: %+v", r.Items)
+	}
+	if r := SelectRecall(RecallRequest{Trigger: RecallTriggerTurnOpen, CallerScene: "owner_main", Query: "blood pressure exercise"}, healthIdx, nil, time.Now()); len(r.Items) == 0 {
+		t.Fatalf("expected owner_main to recall health item on demand")
 	}
 
 	// Life privacy classification must still require owner-private space at recall time.

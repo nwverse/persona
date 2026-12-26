@@ -171,11 +171,24 @@ func TestStanceRecall_NeverStandingAndFiltersCorrectly(t *testing.T) {
 		}
 	}
 
-	// 2) Filter by Layers: ["stance"].
+	// 2) Filter by Layers: ["stance"]: missing caller_scene blocks life stance; owner_main returns both.
+	resStanceDenied, _, err := PageWith(st, nil, extras, Params{
+		Limit:           50,
+		ResidentBytes:   4096,
+		StandingProfile: "nucleus4k",
+		Layers:          []string{WireLayerStance},
+	})
+	if err != nil {
+		t.Fatalf("Layers=[stance] without scene err: %v", err)
+	}
+	if len(resStanceDenied.Entries) != 1 || resStanceDenied.Entries[0].ID != "st-2222222222" {
+		t.Fatalf("Layers=[stance] without scene should return only work stance, got %+v", resStanceDenied.Entries)
+	}
 	resStance, _, err := PageWith(st, nil, extras, Params{
 		Limit:           50,
 		ResidentBytes:   4096,
 		StandingProfile: "nucleus4k",
+		CallerScene:     entry.SceneOwnerMain,
 		Layers:          []string{WireLayerStance},
 	})
 	if err != nil {
@@ -201,11 +214,12 @@ func TestStanceRecall_NeverStandingAndFiltersCorrectly(t *testing.T) {
 		t.Fatalf("Projects=[atlas-core] got %+v, want [dp-1111111111]", resProj.Entries)
 	}
 
-	// 4) Filter by Domain: "life" + Query: "carry-on".
+	// 4) Filter by Domain: "life" + Query: "carry-on" in owner_main scene.
 	resLife, _, err := PageWith(st, nil, extras, Params{
 		Limit:           50,
 		ResidentBytes:   4096,
 		StandingProfile: "nucleus4k",
+		CallerScene:     entry.SceneOwnerMain,
 		Layers:          []string{WireLayerStance},
 		Domain:          WireDomainLife,
 		Query:           "carry-on",

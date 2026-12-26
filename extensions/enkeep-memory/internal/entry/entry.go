@@ -121,8 +121,10 @@ const (
 
 // Domain: what an observation is about, judged from its topic (not its source).
 const (
-	Work = "work"
-	Life = "life"
+	Work    = "work"
+	Life    = "life"
+	Health  = "health"
+	General = "general"
 )
 
 // The K13 names, before 0.2.0-beta.40 (category.go maps them: family is part of relationships). Content in them is

@@ -113,12 +113,26 @@ func TestContract2SceneFilteringAndCursorSceneHash(t *testing.T) {
 		t.Fatalf("SpeakerVerified must remain nil by default, got %v", *got.SpeakerVerified)
 	}
 
-	// 2. Health domain derivation and filtering (4-value closed domain set: work|life|health|general).
+	// 2. Health domain derivation and scene-gated filtering:
+	// missing caller_scene fails closed (0 entries), while owner_main retrieves e-health-note.
+	resHealthDenied, _, err := HubPageWith(st, nil, nil, Params{
+		Contribution: "memory",
+		Limit:        50,
+		AsOfDay:      "2026-12-10",
+		Domain:       WireDomainHealth,
+	})
+	if err != nil {
+		t.Fatalf("health query without scene: %v", err)
+	}
+	if len(resHealthDenied.Entries) != 0 {
+		t.Fatalf("expected missing caller_scene to block health query, got %+v", resHealthDenied.Entries)
+	}
 	resHealth, _, err := HubPageWith(st, nil, nil, Params{
 		Contribution: "memory",
 		Limit:        50,
 		AsOfDay:      "2026-12-10",
 		Domain:       WireDomainHealth,
+		CallerScene:  entry.SceneOwnerMain,
 	})
 	if err != nil {
 		t.Fatalf("health query: %v", err)
