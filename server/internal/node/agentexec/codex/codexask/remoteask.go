@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -299,6 +300,48 @@ func ValidRemoteResolution(reqErr, ctxErr error, res proto.Resolution, fromSuper
 		!res.Late && (!res.Cancel || validCancel)
 }
 
+// CardAgain is ix as it is shown again after an answer that did not reach Codex (unsent), which it says.
+func CardAgain(ix proto.Interaction, unsent bool, lang i18n.Lang) proto.Interaction {
+	if unsent {
+		ix.Reason = strings.TrimSpace(i18n.T(lang, "node-codex-approval.answer_unsent") + "\n" + ix.Reason)
+	}
+	return ix
+}
+
+// KeptAnswers has the answers of owners whose connection to Codex was gone when they came. Codex asks the same question
+// again, in the same words, once a connection is back, and is given the answer then; the owner is not asked twice. The
+// zero value is ready.
+type KeptAnswers struct {
+	mu   sync.Mutex
+	kept map[string]keptAnswer
+}
+
+type keptAnswer struct {
+	res proto.Resolution
+	at  time.Time
+}
+
+// Keep keeps res for the question with these parameters, for as long as its card would have waited.
+func (k *KeptAnswers) Keep(question json.RawMessage, res proto.Resolution) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.kept == nil {
+		k.kept = map[string]keptAnswer{}
+	}
+	maps.DeleteFunc(k.kept, func(_ string, a keptAnswer) bool { return time.Since(a.at) > RemoteAskWait })
+	k.kept[CompactJSON(question)] = keptAnswer{res, time.Now()}
+}
+
+// Take is the answer kept for that question, once.
+func (k *KeptAnswers) Take(question json.RawMessage) (proto.Resolution, bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	key := CompactJSON(question)
+	a, ok := k.kept[key]
+	delete(k.kept, key)
+	return a.res, ok && time.Since(a.at) <= RemoteAskWait
+}
+
 // RemoteUnanswered is why an answer of the hub does not go to Codex, for the node's log ("" when it does), and whether
 // a second card can help: not once the owner handed the question back to its terminal.
 func RemoteUnanswered(reqErr, ctxErr error, res proto.Resolution, fromSupervisor bool, ix proto.Interaction, declineSupported ...bool) (why string, helps bool) {
@@ -306,7 +349,7 @@ func RemoteUnanswered(reqErr, ctxErr error, res proto.Resolution, fromSupervisor
 	case ValidRemoteResolution(reqErr, ctxErr, res, fromSupervisor, ix, declineSupported...):
 		return "", false
 	case ctxErr != nil:
-		return "nobody answered in time", true
+		return "nobody answered in time", false
 	case reqErr != nil:
 		return "the hub did not take the card", true
 	case res.Dismiss || res.AnsweredBy == proto.AnsweredByTerminal:

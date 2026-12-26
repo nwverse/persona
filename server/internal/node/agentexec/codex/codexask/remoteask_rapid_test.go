@@ -215,6 +215,52 @@ func TestRapidRefusalIsAlwaysDelivered(t *testing.T) {
 	})
 }
 
+// TestRapidUnansweredSaysWhy: an answer goes to Codex or there is a reason why not, never both, and a question that its
+// owner left to the terminal, or that nobody answered in time, is not shown again.
+func TestRapidUnansweredSaysWhy(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		yes := rapid.Bool().Draw(t, "allow")
+		res := proto.Resolution{Allow: &yes, Dismiss: rapid.Bool().Draw(t, "dismiss"), Remembered: rapid.Bool().Draw(t, "remembered"), Late: rapid.Bool().Draw(t, "late"),
+			AnsweredBy: rapid.SampledFrom([]string{"", proto.AnsweredByAssistant, proto.AnsweredByTerminal}).Draw(t, "by")}
+		var reqErr, ctxErr error
+		if rapid.Bool().Draw(t, "refused") {
+			reqErr = errors.New("call failed")
+		}
+		if rapid.Bool().Draw(t, "over") {
+			ctxErr = context.DeadlineExceeded
+		}
+		ix, supervisor := proto.Interaction{Kind: proto.IxPermission}, rapid.Bool().Draw(t, "supervisor")
+		why, again := RemoteUnanswered(reqErr, ctxErr, res, supervisor, ix)
+		if goes := ValidRemoteResolution(reqErr, ctxErr, res, supervisor, ix); goes != (why == "") || goes && again {
+			t.Fatalf("goes to Codex %v, but why = %q, again = %v", goes, why, again)
+		}
+		if again && (ctxErr != nil || reqErr == nil && (res.Dismiss || res.AnsweredBy == proto.AnsweredByTerminal)) {
+			t.Fatalf("shown again after %q", why)
+		}
+	})
+}
+
+// TestRapidKeptAnswers: a kept answer is given once, to the same question only, whatever order things come in.
+func TestRapidKeptAnswers(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		var kept KeptAnswers
+		model := map[string]bool{}
+		for range rapid.IntRange(1, 20).Draw(t, "steps") {
+			q := rapid.SampledFrom([]string{`{"itemId":"a"}`, `{"itemId":"b"}`, `{"itemId":"a","approvalId":"2"}`}).Draw(t, "question")
+			if yes := rapid.Bool().Draw(t, "allow"); rapid.Bool().Draw(t, "keep") {
+				kept.Keep(json.RawMessage(q), proto.Resolution{Allow: &yes})
+				model[q] = yes
+				continue
+			}
+			want, has := model[q]
+			delete(model, q)
+			if res, ok := kept.Take(json.RawMessage(q)); ok != has || ok && *res.Allow != want {
+				t.Fatalf("%s: kept %v (%+v), want %v (%v)", q, ok, res, has, want)
+			}
+		}
+	})
+}
+
 // TestRapidRefusedFollowUp truth-tables the follow-up render condition.
 func TestRapidRefusedFollowUp(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {

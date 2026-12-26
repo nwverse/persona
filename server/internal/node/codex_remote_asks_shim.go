@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -17,18 +18,14 @@ import (
 )
 
 // The Codex ASK protocol types, amendment validation, typed decision/card
-// builders and JSON helpers live in agentexec/codex/codexask (#33387, Wave 4).
-// The aliases and wrappers below keep the node call sites and white-box tests
-// unchanged; the deep (*codexRemote).request orchestration stays in this file.
-
-// codexRequest (the union of request params the node reads) remains declared in
-// assistant_codex_approve.go, which is a shared center file and stays untouched.
-type codexRemoteRequest = codexask.RemoteRequest
+// builders, the call to the hub and what became of an answer live in
+// agentexec/codex/codexask; (*codexRemote).request stays in this file.
 
 // Shared-server observers answer only when the manager returns an explicit decision. Codex waits for as long as it has
-// none, so whatever keeps one from it is noted, and the card comes back once (again) if that can help.
-func (c *codexRemote) request(m codexMessage, again bool) {
-	var r codexRemoteRequest
+// none, so whatever keeps one from it is noted, and the card comes back once (again) if that can help; unsent: the
+// answer to the last card did not reach Codex.
+func (c *codexRemote) request(m codexMessage, again, unsent bool) {
+	var r codexask.RemoteRequest
 	unanswered := func(why string) {
 		c.n.logf("codex %s: %s %s left unanswered: %s", r.ThreadID, m.Method, m.ID, why)
 	}
@@ -76,7 +73,7 @@ func (c *codexRemote) request(m codexMessage, again bool) {
 		unanswered("there is no card for it")
 		return
 	}
-	ix = plan.Interaction()
+	ix = codexask.CardAgain(plan.Interaction(), unsent, i18n.From(c.ctx))
 	response := plan.Respond()
 	commandOrFileApproval := plan.CommandOrFileApproval()
 	ctx, cancel := context.WithCancel(c.ctx)
@@ -104,7 +101,7 @@ func (c *codexRemote) request(m codexMessage, again bool) {
 			if why != "" && ctx.Err() == nil { // else Codex took the question back, or the connection ended
 				unanswered(why)
 				if again && helps {
-					defer c.request(m, false)
+					defer c.request(m, false, unsent)
 				}
 			}
 			cancel()
@@ -115,9 +112,12 @@ func (c *codexRemote) request(m codexMessage, again bool) {
 		}
 		supervisorAnswers, supervisorDecline := r.SupervisorDecisionPolicy(m.Method)
 		supervisorAnswers = commandOrFileApproval && supervisorAnswers
-		var res proto.Resolution
-		if res, why, helps = c.askRemote(ctx, ix, parentSession, supervisorAnswers, supervisorDecline); why != "" {
-			return
+		res, given := c.n.codexKept.Take(m.Params) // an answer that the last connection could not pass on
+		if !given {
+			if res, why, helps = c.askRemote(ctx, ix, parentSession, supervisorAnswers, supervisorDecline); why != "" {
+				unsent = res.Allow != nil
+				return
+			}
 		}
 		c.mu.Lock()
 		waitReady := c.threads[r.ThreadID].ready
@@ -126,24 +126,22 @@ func (c *codexRemote) request(m codexMessage, again bool) {
 			select {
 			case <-waitReady:
 			case <-ctx.Done():
-				return
 			}
 		}
-		owner, _, err := c.n.codexOwner(t.publicID)
 		result, valid := response(res)
-		if err != nil || owner != c {
-			why = "another connection has the thread" // and is asked itself
-			return
-		}
 		if !valid {
-			why, helps = "Codex does not offer that answer", true
+			why, helps, unsent = "Codex does not offer that answer", true, true
 			return
 		}
+		// Whichever other connection lists the thread too, this one was asked and has the question open.
 		c.mu.Lock()
 		cur := c.threads[r.ThreadID]
 		if !codexask.CanDeliver(c.asks[key] == ask, c.finished[key], c.ready, cur.joined, cur.provisional, ctx.Err() != nil) {
+			if !c.finished[key] { // Codex asks the next connection the same, and is told then
+				c.n.codexKept.Keep(m.Params, res)
+				unanswered("the connection is gone; the answer is kept")
+			}
 			c.mu.Unlock()
-			why = "the thread is not joined any more"
 			return
 		}
 		c.finished[key] = true
@@ -304,13 +302,8 @@ func (c *codexRemote) verifyPlan(ctx context.Context, t remoteThread, plan *remo
 		latest := d.Turns[len(d.Turns)-1]
 		latestID, latestStatus = latest.ID, latest.Status
 	} else if d.HistoryMode == "paginated" {
-		var page struct{ Data []codexRewindTurn }
-		params := map[string]any{"threadId": t.id, "sortDirection": "desc", "itemsView": "notLoaded", "limit": 1}
-		if err := c.wire.call(ctx, "thread/turns/list", params, &page); err != nil {
+		if latestID, latestStatus, err = codex.LatestTurn(ctx, c.wire.call, t.id); err != nil {
 			return remoteThreadData{}, err
-		}
-		if len(page.Data) != 0 {
-			latestID, latestStatus = page.Data[0].ID, page.Data[0].Status
 		}
 	}
 	c.mu.Lock()

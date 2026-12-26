@@ -406,6 +406,8 @@ type Node struct {
 	kept            map[string]bool   // sessions always listed (node.configure keep_sessions)
 	forked          map[string]bool   // sessions "Branch to new chat" made (fork.go): listed however short they are
 	// forked background supervision round session id -> base supervisor id (assistant_round.go)
+	// codexKept: answers of owners that Codex could not be given yet (codex_remote_asks_shim.go).
+	codexKept codexask.KeptAnswers
 	// ccPlugins: Persona's Claude Code plugin in the sessions outside Persona's terminals that loaded it (ccplugin.go).
 	ccPlugins ccPluginRegistry
 	// uncertainResumes: resumes whose outcome was uncertain, which the assistant's next resume waits out

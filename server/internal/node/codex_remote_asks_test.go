@@ -4,6 +4,7 @@ package node
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"reflect"
 	"strings"
@@ -94,7 +95,7 @@ func TestCodexRemoteApprovalAmendmentsAndCancel(t *testing.T) {
 				!strings.Contains(ix.Reason, "CODEX_HOME") || !strings.Contains(ix.Reason, c.spec.Home) {
 				t.Fatalf("persistent scope missing: label=%q reason=%q", ix.AlwaysLabel, ix.Reason)
 			}
-			c.request(m, true)
+			c.request(m, true, false)
 			if len(hub.interactions()) != 1 || f.replyCount() != 1 || f.count("turn/start") != 0 {
 				t.Fatal("approval was answered twice or cancellation sent feedback as a turn")
 			}
@@ -234,7 +235,7 @@ func TestCodexRemoteUnsupportedMCPElicitation(t *testing.T) {
 	} {
 		_, hub, f, c, _ := codexRemoteAskFixture(t)
 		m := codexRemoteAskMessage("mcpServer/elicitation/request", map[string]any{"threadId": remoteRaw, "mode": tc.mode, "requestedSchema": json.RawMessage(tc.schema)})
-		c.request(m, true)
+		c.request(m, true, false)
 		c.mu.Lock()
 		asks := len(c.asks)
 		c.mu.Unlock()
@@ -291,11 +292,11 @@ func TestCodexRemoteMixedSecretAndChoicesStayInTerminal(t *testing.T) {
 	_, hub, f, c, _ := codexRemoteAskFixture(t)
 	c.request(codexRemoteAskMessage("item/tool/requestUserInput", map[string]any{"threadId": remoteRaw, "questions": []any{
 		map[string]any{"id": "code", "question": "Code", "isSecret": true, "options": []any{map[string]any{"label": "A"}}},
-	}}), true)
+	}}), true, false)
 	c.request(codexRemoteAskMessage("item/tool/requestUserInput", map[string]any{"threadId": remoteRaw, "questions": []any{
 		map[string]any{"id": "code", "question": "Code", "isSecret": true},
 		map[string]any{"id": "choice", "question": "Choose one", "options": []any{map[string]any{"label": "A"}}},
-	}}), true)
+	}}), true, false)
 	c.mu.Lock()
 	asks := len(c.asks)
 	c.mu.Unlock()
@@ -329,7 +330,7 @@ func TestCodexRemoteAskRejectsNonUserAnswers(t *testing.T) {
 			hub.answer = func(proto.Interaction) proto.Resolution { return tc.res }
 			hub.mu.Unlock()
 			c.request(codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "command": "go test ./...",
-				"availableDecisions": []string{"accept"}, "proposedExecpolicyAmendment": []string{"go", "test"}}), true)
+				"availableDecisions": []string{"accept"}, "proposedExecpolicyAmendment": []string{"go", "test"}}), true, false)
 			waitFor(t, "every card and its line", func() bool {
 				return len(hub.interactions()) == tc.cards && strings.Count(said.String(), "left unanswered") == tc.cards
 			})
@@ -356,18 +357,76 @@ func TestCodexRemoteAskComesBackAndIsAnswered(t *testing.T) {
 	}
 	hub.mu.Unlock()
 	m := codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "command": "go test ./..."})
-	c.request(m, true)
+	c.request(m, true, false)
 	waitFor(t, "the answer to the second card", func() bool { return f.replyCount() == 1 })
 	cards := hub.interactions()
 	if len(cards) != 2 || cards[0].ID != cards[1].ID || !cards[1].CreatedAt.After(cards[0].CreatedAt) {
 		t.Fatalf("the cards: %+v", cards)
 	}
+	if said := "没送到"; strings.Contains(cards[0].Reason, said) || !strings.Contains(cards[1].Reason, said) { // i18n-ignore: the card's own words
+		t.Fatalf("only the second card says that the last answer did not arrive: %q, %q", cards[0].Reason, cards[1].Reason)
+	}
 	if left := time.Until(cards[0].ExpiresAt); left < 23*time.Hour {
 		t.Fatalf("the card is there for %v while Codex waits without an end", left)
 	}
-	c.request(m, true)
+	c.request(m, true, false)
 	if len(hub.interactions()) != 2 || f.replyCount() != 1 {
 		t.Fatal("an answered question was asked or answered again")
+	}
+}
+
+// The connection ended between the owner's answer and Codex: the next one is asked the same, in the same words, and
+// passes the answer on. The owner is not asked again.
+func TestCodexRemoteAnswerOutlivesItsConnection(t *testing.T) {
+	n, hub, f, c, _ := codexRemoteAskFixture(t)
+	no := false
+	hub.mu.Lock()
+	hub.answer = func(proto.Interaction) proto.Resolution {
+		c.mu.Lock()
+		c.ready = false
+		c.mu.Unlock()
+		return proto.Resolution{Allow: &no}
+	}
+	hub.mu.Unlock()
+	m := codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "itemId": "command", "command": "go test ./..."})
+	let := func() bool { c.mu.Lock(); defer c.mu.Unlock(); return len(c.asks) == 0 }
+	c.request(m, true, false)
+	waitFor(t, "the answer that could not go", func() bool { return len(hub.interactions()) == 1 && let() })
+	if f.replyCount() != 0 {
+		t.Fatal("answered over a connection that was gone")
+	}
+	c.mu.Lock()
+	c.ready = true
+	c.mu.Unlock()
+	other := codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "itemId": "other", "command": "go vet ./..."})
+	if _, ok := n.codexKept.Take(other.Params); ok {
+		t.Fatal("the answer was offered to another question")
+	}
+	c.request(m, true, false)
+	waitFor(t, "the kept answer", func() bool { return f.replyCount() == 1 })
+	f.mu.Lock()
+	reply := string(f.replies[0].Result)
+	f.mu.Unlock()
+	if len(hub.interactions()) != 1 || !strings.Contains(reply, `"decline"`) {
+		t.Fatalf("Codex was told %s after %d cards", reply, len(hub.interactions()))
+	}
+	if _, ok := n.codexKept.Take(m.Params); ok {
+		t.Fatal("an answer that was given is still kept")
+	}
+}
+
+// Two connections list the thread, as when one app-server is recorded twice. Nobody can tell then which one drives it,
+// but the one that was asked can still pass the answer on.
+func TestCodexRemoteAnswerGoesToTheConnectionThatAsked(t *testing.T) {
+	n, hub, f, c, id := codexRemoteAskFixture(t)
+	other, _ := connectRemoteFixture(t, n, c.spec.Home, "asks-again", remoteRaw)
+	if _, _, err := n.codexOwner(id); !errors.Is(err, errCodexMultipleOwners) {
+		t.Fatalf("the thread has one owner (%v); the test needs two", err)
+	}
+	yes := true
+	m := codexRemoteAskMessage("item/commandExecution/requestApproval", map[string]any{"threadId": remoteRaw, "itemId": "command", "command": "go test ./..."})
+	if _, result := codexRemoteAskAnswer(t, hub, f, c, m, proto.Resolution{Allow: &yes}); result["decision"] != "accept" || other.replyCount() != 0 {
+		t.Fatalf("the connection that was asked said %v, the other answered %d times", result["decision"], other.replyCount())
 	}
 }
 
