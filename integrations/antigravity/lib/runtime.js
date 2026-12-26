@@ -5857,7 +5857,7 @@ async function runQueue(rawId, pid, runner, entry) {
       if (refusal && !runner.turn?.written && !stopped && !archived.has(rawId)) {
         refuseQueued(rawId, pid, entry, refusal);
       } else if (runner.turn?.cutFor && !runner.turn.written && !runner.turn.discardPending && !stopped && !archived.has(rawId) && sendable(entry) &&
-          !entry.refused && !entry.pin && (entry.queueText || entry.images.length)) {
+          !entry.refused && !entry.pin && !entry.params.silent_compaction && (entry.queueText || entry.images.length)) {
         // Send now cut the turn before anything was written. Not one whose sender heard that it failed, and nothing of the runtime's own.
         putBack(pid, runner.turn, [entry]);
       } else if (entry.input && !entry.continuation && !runner.turn?.written && !stopped &&
@@ -6182,7 +6182,9 @@ const { result: nativeResult, failure, semantic } = await nativePrompt.run(block
         const images = steerBlocks.filter(block => block.type === "image");
         const text = cleanUserText(steerEntry.params.text || "");
         const clientMsgId = typeof steerEntry.params.client_msg_id === "string" && steerEntry.params.client_msg_id || undefined;
-        send(steerBlocks, { ...delivery, beforeSend: () => recordDispatch(rawId, steerEntry, turn, turn.inputCount + 1), onSent: () => {
+        // Its sender heard ok already. Send now cut the turn before this was written: it goes on in the queue.
+        const onUnsent = () => { if (turn.cutFor && !turn.discardPending && !stopped && !archived.has(rawId)) putBack(pid, turn, [steerEntry]); };
+        send(steerBlocks, { onUnsent, ...delivery, beforeSend: () => recordDispatch(rawId, steerEntry, turn, turn.inputCount + 1), onSent: () => {
           delivery?.onSent();
           if (turn.compaction && params.silent_compaction === true) settleCompactionTurn(pid, turn);
           steered = true;

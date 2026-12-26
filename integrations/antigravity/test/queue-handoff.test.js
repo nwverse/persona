@@ -7987,6 +7987,34 @@ test('a press whose message was withdrawn does not use up the second of the next
   assert.deepEqual(record(), ['Opening turn', 'Filler', 'Joined', 'Next'])
 })
 
+test('a message that joined a turn and was not written yet when Send now cut that turn goes on in the queue', async t => {
+  const fx = await startFixture(t), history = heldPromptExport(fx)
+  await fx.n.peer.call('session.start', { cwd: fx.dir, assistant: true })
+  const send = (text, client_msg_id, options) => fx.n.peer.call('session.send', { session_id: fx.pid, assistant: true, text, client_msg_id, ...options })
+  const original = AgyAcpClient.prototype.prompt, gate = Promise.withResolvers()
+  let writes = 0
+  t.mock.method(AgyAcpClient.prototype, 'prompt', async function (...args) { // as within the 100 ms after a cut
+    if (++writes <= 2) await gate.promise
+    return original.apply(this, args)
+  })
+  assert.equal((await send('First', 'one')).queued, undefined)
+  assert.equal((await send('Joins', 'two', { steer: true })).queued, undefined)
+  await until('both wait to be written', () => writes === 2, SLOW)
+  assert.equal((await send('Pressed', 'three', { mode: 'plan' })).queued, true)
+  const pressed = fx.n.peer.call('session.queue.send_now', { session_id: fx.pid })
+  await until('the turn is cut', () => fx.calls().some(c => c.method === 'session/cancel'), SLOW)
+  gate.resolve()
+  await pressed
+  for (const [i, text] of ['Pressed', 'First', 'Joins'].entries()) {
+    await until(`${text} is out`, () => history.prompts().length === i + 1, SLOW)
+    history.input(text)
+    history.reply(`Reply to ${text}`)
+    history.respond(i)
+  }
+  await until('nothing runs', () => fx.runtime.idle(), SLOW)
+  assert.deepEqual(history.prompts(), ['Pressed', 'First', 'Joins'])
+})
+
 // A message belongs to a sender that still waits for its answer, or to the queue. Whatever goes wrong: one whose sender
 // heard that it was not sent never goes out later, and any other one goes out once.
 const KINDS = ['sent directly', 'sent directly without an id', 'sent directly to an Agent', 'queued', 'queued before a restart', 'put back before']
