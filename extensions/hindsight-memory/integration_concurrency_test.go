@@ -90,7 +90,7 @@ func TestHindsightLiveEntriesDuringSlowRetain(t *testing.T) {
 	}
 	readCtx, readCancel := context.WithTimeout(t.Context(), 5*time.Second)
 	startedAt := time.Now()
-	entries, err := slow.entries(readCtx, wire.MemoryEntriesParams{Contribution: "memory", Limit: 20, Projects: []string{"atlas"}, Query: "COMMITTED LIVE CONCURRENCY"})
+	entries, err := slow.entries(readCtx, wire.MemoryEntriesParams{Contribution: contributionID, Limit: 20, Projects: []string{"atlas"}, Query: "COMMITTED LIVE CONCURRENCY"})
 	readCancel()
 	if elapsed := time.Since(startedAt); elapsed >= time.Second {
 		t.Fatalf("live entries waited for retain polling: %s", elapsed)

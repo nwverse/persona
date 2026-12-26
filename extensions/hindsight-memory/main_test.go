@@ -32,7 +32,7 @@ func TestInitializeResponseAddsMemoryEntriesCapability(t *testing.T) {
 		t.Fatalf("host capabilities: %+v", frame.Result.HostCapabilities)
 	}
 	methods := frame.Result.HostCapabilities[0].Methods
-	if len(methods) != 1 || methods[0].Contribution != "memory" || methods[0].Name != "memory.entries" || methods[0].Version != 2 {
+	if len(methods) != 1 || methods[0].Contribution != contributionID || methods[0].Name != "memory.entries" || methods[0].Version != 2 {
 		t.Fatalf("capability methods: %+v", methods)
 	}
 }

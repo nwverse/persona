@@ -574,7 +574,7 @@ func (e *engine) entries(ctx context.Context, p wire.MemoryEntriesParams) (wire.
 func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entriesAnswer, error) {
 	p := env.MemoryEntriesParams
 	out := entriesAnswer{MemoryEntriesResult: wire.MemoryEntriesResult{Entries: []wire.MemoryEntry{}, Tagged: true}}
-	if p.Contribution != "memory" || p.Limit < 1 || p.Limit > 500 || len(p.After) > 512 {
+	if p.Contribution != contributionID || p.Limit < 1 || p.Limit > 500 || len(p.After) > 512 {
 		return out, invalid("Invalid memory.entries request.")
 	}
 	if !e.cfg.Enabled {

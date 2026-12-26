@@ -17,6 +17,8 @@ Use dedicated banks and one authorized writer per dataset. The bank ID is derive
 
 ## Process protocol
 
+Version `0.1.19` gives this source the globally unique contribution ID `hindsight-memory`. Installations pinned to the earlier `memory` ID need an explicit binding update when upgrading. Keep the same owner, dataset and bank prefix to preserve access to existing data. The RPC namespace remains `memory`.
+
 The manifest uses the `memory_sources` contribution with implicit `memory.entries` and the optional `retain` method for archive delivery. Every semantic read requires a nonempty query. The query-less pool refresh returns an empty page, with a dataset acknowledgement when the host requested v2.
 
 For legacy requests without a string scope, a query addressed to the main space (`space` empty or `"main"`) is an authorized main-space read in either wire shape the trusted host sends: the published v1 scene frame built from the authenticated conversation, or the private v2 envelope (`contract_version: 2` plus the configured `dataset_id`, acknowledged in the answer). With no project it recalls the `global/main` pool; with bound projects it merges `global/main` with each matching project scope. A v2 dataset that does not match the configured dataset is denied. A non-main privacy space keeps the explicit-project boundary and never widens to `global/main` (it is a separate bank partition, and candidate lineage re-checks the exact scope). Plain v1 frames are only accepted because the extension runs behind the trusted host's process RPC; every result still passes the strict scope/visibility tag filters and the local document-lineage check, so a provider returning out-of-scope records cannot leak them. An unsupported domain/layer yields no entries. Pages are bounded and their cursors check that the result has not changed.
@@ -36,7 +38,7 @@ The digest is the lowercase SHA-256 hex of the JSON-encoded slug. Native strict 
 
 Old ledgers stay in place. Reads verify original tags and interpret `assistant_only` and `owner_only` as private and `shared_with_workers` as shared. Legacy project scopes, project source IDs and overloaded topic slugs supply missing project coordinates. Authorized document tags select older records and global shares without a native project tag.
 
-Lifecycle calls require `contribution: "memory"` and `contract_version: 2`. Retain accepts an optional `context` of up to 4,096 bytes. Legacy object scopes, string audiences, `space_id` and the main-space assistant flag remain supported. An explicit worker, guest or space audience cannot request private reads. Older topic-as-project worker requests retain the topic-less global share exception.
+Lifecycle calls require `contribution: "hindsight-memory"` and `contract_version: 2`. Retain accepts an optional `context` of up to 4,096 bytes. Legacy object scopes, string audiences, `space_id` and the main-space assistant flag remain supported. An explicit worker, guest or space audience cannot request private reads. Older topic-as-project worker requests retain the topic-less global share exception.
 
 | RPC | Behavior |
 | --- | --- |

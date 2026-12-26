@@ -191,7 +191,7 @@ func TestHindsightLiveLifecycle(t *testing.T) {
 		t.Fatalf("cross-bank memory read should be HTTP 404, got %v", err)
 	}
 	t.Logf("strict recall: alpha=%d candidates, beta isolated, untagged and wrong-scope excluded, empty scope denied", len(alphaRecall.Candidates))
-	legacy, err := e.entries(ctx, wire.MemoryEntriesParams{Contribution: "memory", Limit: 20, Projects: []string{"atlas"}, Query: query})
+	legacy, err := e.entries(ctx, wire.MemoryEntriesParams{Contribution: contributionID, Limit: 20, Projects: []string{"atlas"}, Query: query})
 	if err != nil || len(legacy.Entries) == 0 {
 		t.Fatalf("legacy memory.entries: %v", err)
 	}

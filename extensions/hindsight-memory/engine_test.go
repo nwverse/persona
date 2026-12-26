@@ -720,7 +720,7 @@ func TestHindsightRPCAndConfig(t *testing.T) {
 	}
 	for _, h := range []*exttest.Host{start(config{}, true), start(e.cfg, false)} {
 		var out wire.MemoryEntriesResult
-		if err := h.Call("memory.entries", wire.MemoryEntriesParams{Contribution: "memory", Limit: 10, Projects: []string{"atlas"}, Query: "gate"}, &out); err == nil {
+		if err := h.Call("memory.entries", wire.MemoryEntriesParams{Contribution: contributionID, Limit: 10, Projects: []string{"atlas"}, Query: "gate"}, &out); err == nil {
 			t.Fatal("unconfigured or ungranted source read succeeded")
 		}
 	}
@@ -728,6 +728,10 @@ func TestHindsightRPCAndConfig(t *testing.T) {
 		t.Fatal("ungranted configuration reached network")
 	}
 	h := start(e.cfg, true)
+	other := wire.MemoryEntriesParams{Contribution: "memory", Limit: 10, Query: "gate"}
+	if err := h.Call("memory.entries", other, &wire.MemoryEntriesResult{}); err == nil {
+		t.Fatal("accepted another extension's contribution")
+	}
 	p := fixtureRetain("default", "source", "atlas", "JADE-842", 1)
 	var r receipt
 	if err := h.Call("memory.retain", rpcParams(p), &r); err != nil || r.Status != "complete" {
@@ -736,6 +740,10 @@ func TestHindsightRPCAndConfig(t *testing.T) {
 	changed := 0
 	for _, event := range h.Events() {
 		if event.Name == "memory.changed" {
+			var notice struct{ Contribution string }
+			if json.Unmarshal(event.Params, &notice) != nil || notice.Contribution != contributionID {
+				t.Fatal("cache invalidation targeted the wrong source")
+			}
 			changed++
 		}
 	}
@@ -743,10 +751,10 @@ func TestHindsightRPCAndConfig(t *testing.T) {
 		t.Fatalf("expected a fence and completion cache invalidation, got %d", changed)
 	}
 	var out wire.MemoryEntriesResult
-	if err := h.Call("memory.entries", wire.MemoryEntriesParams{Contribution: "memory", Limit: 10, Projects: []string{"atlas"}, Query: "gate"}, &out); err != nil || len(out.Entries) != 1 || !out.Tagged || out.Entries[0].Text != "JADE-842" {
+	if err := h.Call("memory.entries", wire.MemoryEntriesParams{Contribution: contributionID, Limit: 10, Projects: []string{"atlas"}, Query: "gate"}, &out); err != nil || len(out.Entries) != 1 || !out.Tagged || out.Entries[0].Text != "JADE-842" {
 		t.Fatalf("RPC entries: %+v %v", out, err)
 	}
-	if err := h.Call("memory.entries", wire.MemoryEntriesParams{Contribution: "memory", Limit: 10, Query: "gate"}, &out); err != nil || len(out.Entries) != 0 {
+	if err := h.Call("memory.entries", wire.MemoryEntriesParams{Contribution: contributionID, Limit: 10, Query: "gate"}, &out); err != nil || len(out.Entries) != 0 {
 		t.Fatal("legacy empty scope", out, err)
 	}
 	readOnly := e.cfg
@@ -766,7 +774,7 @@ func rpcParams[T any](p T) map[string]any {
 	raw, _ := json.Marshal(p)
 	var params map[string]any
 	_ = json.Unmarshal(raw, &params)
-	params["contribution"], params["contract_version"] = "memory", 2
+	params["contribution"], params["contract_version"] = contributionID, 2
 	return params
 }
 
@@ -780,7 +788,7 @@ func fixtureGlobalRetain(source, text string, visibility string) retainRequest {
 
 func entriesV2Params(space string, projects []string, query string) entriesEnvelope {
 	return entriesEnvelope{
-		MemoryEntriesParams: wire.MemoryEntriesParams{Contribution: "memory", Limit: 50, Space: space, Projects: projects, Query: query},
+		MemoryEntriesParams: wire.MemoryEntriesParams{Contribution: contributionID, Limit: 50, Space: space, Projects: projects, Query: query},
 		ContractVersion:     2,
 		DatasetID:           "default",
 	}
@@ -853,17 +861,17 @@ func TestHindsightEntriesAuthorizationBoundaries(t *testing.T) {
 	// An authorized main-space v1 scene frame (query, empty space) recalls the
 	// global/main pool even without the v2 envelope: the host derives the space
 	// from the authenticated conversation and only narrows it.
-	v1, err := e.answerEntries(context.Background(), entriesEnvelope{MemoryEntriesParams: wire.MemoryEntriesParams{Contribution: "memory", Limit: 50, Query: "gate"}})
+	v1, err := e.answerEntries(context.Background(), entriesEnvelope{MemoryEntriesParams: wire.MemoryEntriesParams{Contribution: contributionID, Limit: 50, Query: "gate"}})
 	if err != nil || len(v1.Entries) != 1 || v1.Entries[0].Text != "GLOBAL-RULE-77" {
 		t.Fatalf("v1 authorized main-space query must recall global/main: %+v %v", v1, err)
 	}
 	// A v1 main-space frame with a bound project merges global/main + project.
-	v1p, err := e.answerEntries(context.Background(), entriesEnvelope{MemoryEntriesParams: wire.MemoryEntriesParams{Contribution: "memory", Limit: 50, Projects: []string{"atlas"}, Query: "gate"}})
+	v1p, err := e.answerEntries(context.Background(), entriesEnvelope{MemoryEntriesParams: wire.MemoryEntriesParams{Contribution: contributionID, Limit: 50, Projects: []string{"atlas"}, Query: "gate"}})
 	if err != nil || len(v1p.Entries) != 2 {
 		t.Fatalf("v1 main+project merge changed: %+v %v", v1p, err)
 	}
 	// The unfiltered pool refresh (no query) stays empty on every contract.
-	if noQ, err := e.answerEntries(context.Background(), entriesEnvelope{MemoryEntriesParams: wire.MemoryEntriesParams{Contribution: "memory", Limit: 50, Projects: []string{"atlas"}}}); err != nil || len(noQ.Entries) != 0 {
+	if noQ, err := e.answerEntries(context.Background(), entriesEnvelope{MemoryEntriesParams: wire.MemoryEntriesParams{Contribution: contributionID, Limit: 50, Projects: []string{"atlas"}}}); err != nil || len(noQ.Entries) != 0 {
 		t.Fatalf("query-less pool refresh must stay empty: %+v %v", noQ, err)
 	}
 
@@ -880,7 +888,7 @@ func TestHindsightEntriesAuthorizationBoundaries(t *testing.T) {
 		t.Fatalf("global/main leaked into non-main space: %+v %v", out, err)
 	}
 	// The same boundary holds for a plain v1 frame addressed to another space.
-	v1Other := entriesEnvelope{MemoryEntriesParams: wire.MemoryEntriesParams{Contribution: "memory", Limit: 50, Space: "team-a", Query: "gate"}}
+	v1Other := entriesEnvelope{MemoryEntriesParams: wire.MemoryEntriesParams{Contribution: contributionID, Limit: 50, Space: "team-a", Query: "gate"}}
 	if out, err := e.answerEntries(context.Background(), v1Other); err != nil || len(out.Entries) != 0 {
 		t.Fatalf("global/main leaked into v1 non-main space: %+v %v", out, err)
 	}
@@ -914,7 +922,7 @@ func TestHindsightEntriesV2RPCEnvelope(t *testing.T) {
 	})
 	retainComplete(t, e, fixtureGlobalRetain("rule-rpc", "RPC-GLOBAL-42", "shared_with_workers"))
 	var out entriesAnswer
-	params := map[string]any{"contribution": "memory", "limit": 50, "query": "gate", "contract_version": 2, "dataset_id": "default"}
+	params := map[string]any{"contribution": contributionID, "limit": 50, "query": "gate", "contract_version": 2, "dataset_id": "default"}
 	for _, fields := range []map[string]any{
 		{"query": ""},
 		{"domain": "health"},
@@ -969,7 +977,7 @@ func TestHindsightEntriesAssistantOnlyVisibility(t *testing.T) {
 		{name: "v2_implicit_main_true", v2: true, include: true, wantShared: "main shared memory", wantAssistant: "main assistant memory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			params := map[string]any{"contribution": "memory", "limit": 50, "query": "memory", "projects": []string{"atlas"}}
+			params := map[string]any{"contribution": contributionID, "limit": 50, "query": "memory", "projects": []string{"atlas"}}
 			if tc.space != "" {
 				params["space"] = tc.space
 			}
@@ -1041,7 +1049,7 @@ func TestHindsightArchiveRetainRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	sources := advertised.Contributes.MemorySources
-	if len(sources) != 1 || sources[0].ID != "memory" || !slices.Contains(sources[0].Methods, "retain") {
+	if len(sources) != 1 || sources[0].ID != "hindsight-memory" || !slices.Contains(sources[0].Methods, "retain") {
 		t.Fatalf("retain not advertised: %+v", sources)
 	}
 	p := fixtureGlobalRetain("archive-source", "ARCHIVE-PRIVATE-FIXTURE", "assistant_only")
@@ -1607,7 +1615,7 @@ func TestHindsightEntriesV1MainSceneRPC(t *testing.T) {
 	var out wire.MemoryEntriesResult
 	// The host's legacy scene path sends the authenticated main-space query
 	// without contract_version; the extension must still answer global/main.
-	params := map[string]any{"contribution": "memory", "limit": 50, "query": "gate", "space": ""}
+	params := map[string]any{"contribution": contributionID, "limit": 50, "query": "gate", "space": ""}
 	if err := h.Call("memory.entries", params, &out); err != nil {
 		t.Fatalf("v1 main scene RPC: %v", err)
 	}
@@ -1629,7 +1637,7 @@ func TestHindsightNoRuleMirrorOrModelRoutes(t *testing.T) {
 		t.Fatal("unexpected ledger access or connector")
 	}
 	for _, method := range []string{"models.read", "models.refresh", "reflect", "inspect", "mutate"} {
-		_, err := handlers["memory"](t.Context(), method, json.RawMessage(`{"contribution":"memory","contract_version":2}`))
+		_, err := handlers["memory"](t.Context(), method, json.RawMessage(`{"contribution":"hindsight-memory","contract_version":2}`))
 		if rpcErr, ok := err.(*ext.Error); !ok || rpcErr.Code != wire.ErrorCodeUnknownMethod {
 			t.Fatal("unexpected model method", method, err)
 		}

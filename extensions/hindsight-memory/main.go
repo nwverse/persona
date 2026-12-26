@@ -30,7 +30,8 @@ var authorManifest []byte
 var manifest = pluginkit.PackagedManifest(authorManifest)
 
 const extensionID = "hindsight-memory"
-const version = "0.1.18"
+const contributionID = extensionID
+const version = "0.1.19"
 
 func protocolManifest(raw []byte) []byte {
 	var fields map[string]json.RawMessage
@@ -75,7 +76,7 @@ func program(client *http.Client) ext.Program {
 			if err != nil {
 				return nil, err
 			}
-			if !in.On("memory_sources", "memory") || !grantedEndpoint(cfg.Endpoint, in.Granted.Network) {
+			if !in.On("memory_sources", contributionID) || !grantedEndpoint(cfg.Endpoint, in.Granted.Network) {
 				cfg.Enabled, cfg.AllowWrites = false, false
 			}
 			e.cfg = cfg
@@ -89,7 +90,7 @@ func program(client *http.Client) ext.Program {
 			e.client = newClient(ctx, cfg, key, client)
 			var generation atomic.Uint64
 			e.changed = func(reason string) {
-				_ = hub.Notify("memory.changed", map[string]any{"contribution": "memory", "data_generation": generation.Add(1), "reason": reason})
+				_ = hub.Notify("memory.changed", map[string]any{"contribution": contributionID, "data_generation": generation.Add(1), "reason": reason})
 			}
 			return nil, nil
 		},
@@ -97,7 +98,7 @@ func program(client *http.Client) ext.Program {
 			"memory":   e.handleMemory,
 			"settings": settingsCheck,
 		},
-	}.WithScopedMemory("memory")
+	}.WithScopedMemory(contributionID)
 }
 
 func grantedEndpoint(endpoint string, network []string) bool {
@@ -220,14 +221,14 @@ func (e *engine) handleMemory(ctx context.Context, method string, raw json.RawMe
 		Contribution string `json:"contribution"`
 		Version      int    `json:"contract_version"`
 	}
-	if json.Unmarshal(raw, &envelope) != nil || envelope.Contribution != "memory" || envelope.Version != 2 {
+	if json.Unmarshal(raw, &envelope) != nil || envelope.Contribution != contributionID || envelope.Version != 2 {
 		return nil, ext.UnknownMethod("memory." + method)
 	}
 	methods := ext.Methods{
 		"forget": safeMethod(e.forgetRPC), "retain": e.retainRPC, "recall": e.recallRPC,
 		"purge": safeMethod(e.purge), "receipt": safeMethod(e.operationReceipt),
 	}
-	return methods.For("memory")(ctx, method, raw)
+	return methods.For(contributionID)(ctx, method, raw)
 }
 
 func safeMethod[P, R any](f func(context.Context, P) (R, error)) ext.MethodFunc {
