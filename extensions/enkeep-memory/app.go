@@ -160,10 +160,9 @@ type app struct {
 	warmPending            *store.State          // latest snapshot queued for standalone warmMemoryPoolAsync
 	warmRunning            bool                  // singleflight guard for standalone warmMemoryPoolAsync
 	warmWG                 sync.WaitGroup        // tracks standalone warmMemoryPoolAsync worker
-	warmPoolMu             sync.Mutex            // serializes startup/publish warmMemoryPoolForSnapshot with recall index build
-	warmPoolActive         int                   // number of active warmMemoryPoolForSnapshot / startup warm holds
-	warmPoolDone           chan struct{}         // closed when warmPoolActive drops to 0
 	onPublishRefreshHook   func(st *store.State) // optional test observer invoked inside runPublishWorker
+	onPublishWorkerStart   func()                // optional test hook invoked when runPublishWorker starts
+	onWarmMemoryPoolDone   func()                // optional test hook invoked when warmMemoryPoolForSnapshot returns
 	idleReclaimMu          sync.Mutex            // protects one-shot idle memguard.Reclaim timer & shutdown flag
 	idleReclaimTimer       *time.Timer           // single-shot timer fired once after idleReclaimDelay of inactivity
 	idleReclaimClosed      bool                  // set by Close() under idleReclaimMu before waiting on idleReclaimWG
@@ -505,18 +504,11 @@ func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]
 	if !deferSplitMigration {
 		memguard.Reclaim("startup")
 	}
-	// Proactively warm memory pool and unified recall index in the background at
-	// startup after memoryNotify.enable and startup reclaim. When publish refresh
-	// uses its normal short debounce (pubDebounce <= 0), kick the startup publish
-	// worker immediately so warmMemoryPoolForSnapshot completes before the recall
-	// index builder runs instead of overlapping both large working sets on the heap.
-	// When publish refresh is intentionally delayed (e.g. long test debounce), start
-	// recall warmup immediately so readiness does not wait on the debounce timer.
-	if a.pubDebounce > 0 {
-		a.scheduleRecallIndexBuild()
-	} else {
-		a.kickStartupPublishWorker()
-	}
+	// Immediately kick the startup publish worker on the same path as regular
+	// publishes so warmMemoryPoolForSnapshot finishes before the background
+	// recall index build starts. If nothing is pending to publish, startup
+	// directly triggers one recall index build.
+	a.kickStartupPublishWorker()
 	if !a.readOnly {
 		bootCtx, bootCancel := context.WithCancel(ctx)
 		a.bootMu.Lock()

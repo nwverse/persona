@@ -188,16 +188,13 @@ func (a *app) memoryRecall(ctx context.Context, raw json.RawMessage) (any, error
 	}
 	bundle := a.recallIndex.Load()
 	if bundle == nil || bundle.hot == nil {
-		// Never block the RPC on a synchronous cold index build: trigger the
-		// single-flight background builder and return a structured not_ready
-		// error before any snapshot, derived-state, or exit-quarantine work.
-		a.scheduleRecallIndexBuild()
+		// Never block the RPC on a synchronous cold index build or trigger a
+		// rebuild from the query path: startup and publish drive construction.
+		// Return a structured not_ready error before any snapshot, derived-state,
+		// or exit-quarantine work.
 		return nil, &ext.Error{Code: "not_ready", Message: "enkeep recall index is still warming up"}
 	}
 	idx := bundle.hot
-	if !idx.IncludesSidecars() || bundle.live == nil {
-		a.scheduleRecallIndexBuild()
-	}
 	if req.ExitQuarantine == nil {
 		req.ExitQuarantine = a.currentExitQuarantine()
 	}
@@ -568,25 +565,33 @@ func (a *app) recallProjectionInputs(st *store.State) (RecallProjectionInputs, u
 	return in, stancesGen
 }
 
+type recallBuildStatus uint8
+
+const (
+	recallBuildOK recallBuildStatus = iota
+	recallBuildNoSnapshot
+	recallBuildCanceled
+	recallBuildFailed
+)
+
 // buildRecallIndexFromSnapshot projects the current published state and
 // read-only sidecars through the six gates. It never mutates state or cold data.
 func (a *app) buildRecallIndexFromSnapshot() *memsrc.RecallIndex {
-	idx, _, _, _, _ := a.buildRecallIndexFromSnapshotWithVersion()
+	idx, _, _, _, _, _ := a.buildRecallIndexFromSnapshotWithVersionCtx(nil)
 	return idx
 }
 
-func (a *app) buildRecallIndexFromSnapshotWithVersion() (idx *memsrc.RecallIndex, liveIdx *recallLiveInvertedIndex, snapSeq, deltaGen, memGen uint64) {
-	return a.buildRecallIndexFromSnapshotWithVersionCtx(nil)
-}
-
-func (a *app) buildRecallIndexFromSnapshotWithVersionCtx(ctx context.Context) (idx *memsrc.RecallIndex, liveIdx *recallLiveInvertedIndex, snapSeq, deltaGen, memGen uint64) {
-	if a == nil || a.c == nil || a.c.Live == nil || (ctx != nil && ctx.Err() != nil) {
-		return nil, nil, 0, 0, 0
+func (a *app) buildRecallIndexFromSnapshotWithVersionCtx(ctx context.Context) (idx *memsrc.RecallIndex, liveIdx *recallLiveInvertedIndex, snapSeq, deltaGen, memGen uint64, status recallBuildStatus) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, 0, 0, 0, recallBuildCanceled
+	}
+	if a == nil || a.c == nil || a.c.Live == nil {
+		return nil, nil, 0, 0, 0, recallBuildNoSnapshot
 	}
 	memGen = a.memCacheGeneration()
 	snap := a.c.Live.Snapshot()
 	if snap == nil || snap.State == nil {
-		return nil, nil, 0, 0, memGen
+		return nil, nil, 0, 0, memGen, recallBuildNoSnapshot
 	}
 	snapSeq = snap.Seq
 	deltaGen = a.liveDeltaGen()
@@ -601,23 +606,29 @@ func (a *app) buildRecallIndexFromSnapshotWithVersionCtx(ctx context.Context) (i
 		hookCtx(ctx)
 	}
 	if ctx != nil && ctx.Err() != nil {
-		return nil, nil, snapSeq, deltaGen, memGen
+		return nil, nil, snapSeq, deltaGen, memGen, recallBuildCanceled
 	}
 	derived := a.recallDerivedFor(in, stancesGen, memGen)
 	idx = buildRecallIndexWithDerivedCtx(ctx, in, derived, opts)
-	if idx == nil || (ctx != nil && ctx.Err() != nil) {
-		return nil, nil, snapSeq, deltaGen, memGen
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, snapSeq, deltaGen, memGen, recallBuildCanceled
+	}
+	if idx == nil {
+		return nil, nil, snapSeq, deltaGen, memGen, recallBuildFailed
 	}
 	var liveErr error
 	liveIdx, liveErr = buildRecallLiveIndexCtxErr(ctx, in.State, derived.entityNames, derived.excluded, snapSeq, deltaGen, memGen)
 	if liveErr != nil {
-		log.Printf("enkeep-memory: recall live index build skipped (keeping previous index): %v", liveErr)
-		return nil, nil, snapSeq, deltaGen, memGen
+		log.Printf("enkeep-memory: recall live index build failed (keeping previous index): %v", liveErr)
+		return nil, nil, snapSeq, deltaGen, memGen, recallBuildFailed
 	}
-	if liveIdx == nil || (ctx != nil && ctx.Err() != nil) {
-		return nil, nil, snapSeq, deltaGen, memGen
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, snapSeq, deltaGen, memGen, recallBuildCanceled
 	}
-	return idx, liveIdx, snapSeq, deltaGen, memGen
+	if liveIdx == nil {
+		return nil, nil, snapSeq, deltaGen, memGen, recallBuildFailed
+	}
+	return idx, liveIdx, snapSeq, deltaGen, memGen, recallBuildOK
 }
 
 func (a *app) currentRecallBuildVersion() (snapSeq, deltaGen, memGen uint64, ok bool) {
@@ -715,97 +726,100 @@ func (a *app) reclaimAfterRecallIndexBuild() {
 	fn("recall_index_build")
 }
 
+func (a *app) clearRecallBuildLocked(done chan struct{}) {
+	a.recallBuildRunning = false
+	a.recallBuildPending = false
+	a.recallBuildHasVer = false
+	a.recallBuildFallback = nil
+	if a.recallBuildDone == done {
+		a.recallBuildCancel = nil
+		a.recallBuildDone = nil
+	}
+}
+
 func (a *app) runRecallIndexBuilder(ctx context.Context, cancel context.CancelFunc, done chan struct{}) {
-	finished := false
-	builtAny := false
+	// Pause any pending pool_build post-build scavenge while this builder runs
+	// so GC/headroom sampling does not collide with the recall build peak.
+	endActivity := memguard.BeginPostBuildActivity()
+	cleaned := false
 	defer func() {
+		endActivity()
 		cancel()
-		if !finished {
+		if !cleaned {
 			a.recallBuildMu.Lock()
-			a.recallBuildRunning = false
-			a.recallBuildPending = false
-			a.recallBuildHasVer = false
-			a.recallBuildFallback = nil
-			if a.recallBuildDone == done {
-				a.recallBuildCancel = nil
-				a.recallBuildDone = nil
-			}
+			a.clearRecallBuildLocked(done)
 			a.recallBuildMu.Unlock()
 		}
 		close(done)
 	}()
 
+	builtAny := false
 	for {
-		if a.isClosed() || ctx.Err() != nil {
-			a.recallBuildMu.Lock()
-			a.recallBuildRunning = false
-			a.recallBuildPending = false
-			a.recallBuildHasVer = false
-			a.recallBuildFallback = nil
-			if a.recallBuildDone == done {
-				a.recallBuildCancel = nil
-				a.recallBuildDone = nil
-			}
-			finished = true
-			a.recallBuildMu.Unlock()
-			return
-		}
-		if !a.waitWarmMemoryPoolCtx(ctx) || a.isClosed() || ctx.Err() != nil {
-			continue
-		}
+		closed := a.isClosed()
 		a.recallBuildMu.Lock()
-		fallback := a.recallBuildFallback
-		a.recallBuildFallback = nil
+		stop := a.recallBuildClosed || closed || ctx.Err() != nil
+		var fallback *store.State
+		if !stop {
+			fallback = a.recallBuildFallback
+			a.recallBuildFallback = nil
+		}
 		a.recallBuildMu.Unlock()
 
-		if snapSeq, deltaGen, memGen, ok := a.currentRecallBuildVersion(); ok {
-			a.recallBuildMu.Lock()
-			a.recallBuildSnapSeq = snapSeq
-			a.recallBuildDeltaGen = deltaGen
-			a.recallBuildMemGen = memGen
-			a.recallBuildHasVer = true
-			a.recallBuildMu.Unlock()
-		}
-		// Pause any pending pool_build post-build scavenge while this build runs
-		// so GC/headroom sampling does not collide with the recall build peak.
-		endActivity := memguard.BeginPostBuildActivity()
-		built, liveBuilt, snapSeq, deltaGen, builtGen := a.buildRecallIndexFromSnapshotWithVersionCtx(ctx)
-		if built != nil && liveBuilt != nil {
-			if ctx.Err() == nil && !a.isClosed() {
-				if a.storeRecallIndex(built, liveBuilt, snapSeq, deltaGen, builtGen) {
-					builtAny = true
+		if !stop {
+			if snapSeq, deltaGen, memGen, ok := a.currentRecallBuildVersion(); ok {
+				a.recallBuildMu.Lock()
+				a.recallBuildSnapSeq = snapSeq
+				a.recallBuildDeltaGen = deltaGen
+				a.recallBuildMemGen = memGen
+				a.recallBuildHasVer = true
+				a.recallBuildMu.Unlock()
+			}
+			built, liveBuilt, snapSeq, deltaGen, builtGen, status := a.buildRecallIndexFromSnapshotWithVersionCtx(ctx)
+			switch status {
+			case recallBuildOK:
+				if ctx.Err() == nil && !a.isClosed() {
+					if a.storeRecallIndex(built, liveBuilt, snapSeq, deltaGen, builtGen) {
+						builtAny = true
+					}
+				}
+				built = nil
+				liveBuilt = nil
+			case recallBuildNoSnapshot:
+				if ctx.Err() == nil && !a.isClosed() && fallback != nil {
+					if a.rebuildRecallIndexAfterPublishCtx(ctx, fallback) {
+						builtAny = true
+					}
 				}
 			}
-			built = nil
-			liveBuilt = nil
-		} else if ctx.Err() == nil && !a.isClosed() && fallback != nil {
-			if a.rebuildRecallIndexAfterPublishCtx(ctx, fallback) {
-				builtAny = true
-			}
 		}
 
+		closed = a.isClosed()
+		draining := a.isDraining()
 		a.recallBuildMu.Lock()
-		if a.recallBuildClosed || ctx.Err() != nil || !a.recallBuildPending {
-			a.recallBuildRunning = false
-			a.recallBuildPending = false
-			a.recallBuildHasVer = false
-			a.recallBuildFallback = nil
-			if a.recallBuildDone == done {
-				a.recallBuildCancel = nil
-				a.recallBuildDone = nil
+		if !a.recallBuildClosed && ctx.Err() == nil && !closed {
+			if a.recallBuildPending {
+				a.recallBuildPending = false
+				a.recallBuildMu.Unlock()
+				continue
 			}
-			finished = true
-			shouldReclaim := builtAny && !a.recallBuildClosed && ctx.Err() == nil && !a.isClosed() && !a.isDraining()
-			a.recallBuildMu.Unlock()
-			if shouldReclaim {
+			if builtAny && !draining {
+				a.recallBuildMu.Unlock()
+				builtAny = false
 				a.reclaimAfterRecallIndexBuild()
+				closed = a.isClosed()
+				a.recallBuildMu.Lock()
+				if !a.recallBuildClosed && ctx.Err() == nil && !closed && a.recallBuildPending {
+					a.recallBuildPending = false
+					a.recallBuildMu.Unlock()
+					continue
+				}
 			}
-			endActivity()
-			return
 		}
-		a.recallBuildPending = false
-		a.recallBuildMu.Unlock()
 		endActivity()
+		a.clearRecallBuildLocked(done)
+		cleaned = true
+		a.recallBuildMu.Unlock()
+		return
 	}
 }
 
@@ -868,7 +882,7 @@ func (a *app) rebuildRecallIndexAfterPublishCtx(ctx context.Context, st *store.S
 	}
 	liveIdx, liveErr := buildRecallLiveIndexCtxErr(ctx, in.State, derived.entityNames, derived.excluded, snapSeq, deltaGen, memGen)
 	if liveErr != nil {
-		log.Printf("enkeep-memory: recall live index build skipped (keeping previous index): %v", liveErr)
+		log.Printf("enkeep-memory: recall live index build failed (keeping previous index): %v", liveErr)
 		return false
 	}
 	if liveIdx != nil && (ctx == nil || ctx.Err() == nil) && !a.isClosed() {

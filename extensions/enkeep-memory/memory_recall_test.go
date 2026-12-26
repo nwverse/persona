@@ -444,8 +444,9 @@ func TestMemoryRPC_RecallUpgradesStateOnlyCacheWithSidecars(t *testing.T) {
 	c.Cfg.StanceLayer = curate.StanceLayerOn
 	c.Publish()
 
-	// Pre-populate a startup state-only index (IncludesSidecars == false), matching
-	// what recallCatalogDataForState builds if it races Publish.
+	// Pre-populate a state-only index (IncludesSidecars == false). Querying it
+	// must serve without triggering a rebuild; publish/startup triggers the
+	// background upgrade to sidecars + live inverted index.
 	snap := c.Live.Snapshot()
 	stateOnlyIdx := BuildRecallIndexFromState(snap.State, nil, memsrc.DefaultRecallIndexOptions())
 	if stateOnlyIdx.IncludesSidecars() {
@@ -469,11 +470,15 @@ func TestMemoryRPC_RecallUpgradesStateOnlyCacheWithSidecars(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("expected RPC to serve st:st-rpc-1 while scheduling async sidecar upgrade, got %+v", resp.Items)
+		t.Fatalf("expected RPC to serve st:st-rpc-1 while state-only bundle is installed, got %+v", resp.Items)
 	}
+	if cur := a.recallIndex.Load(); cur == nil || cur.IncludesSidecars() {
+		t.Fatal("memory.recall must not trigger a background sidecar rebuild on the query path")
+	}
+	a.scheduleRecallIndexBuild()
 	a.waitRecallIndexBuild()
 	if cur := a.recallIndex.Load(); cur == nil || !cur.IncludesSidecars() || cur.live == nil {
-		t.Fatal("cached index should now report IncludesSidecars=true with live inverted index installed after async upgrade")
+		t.Fatal("cached index should now report IncludesSidecars=true with live inverted index installed after publish/startup build")
 	}
 }
 

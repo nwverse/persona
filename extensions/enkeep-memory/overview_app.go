@@ -174,9 +174,10 @@ func (a *app) kickPublishWorker() {
 	go a.runPublishWorker()
 }
 
-// kickStartupPublishWorker flushes the startup publish debounce immediately and
-// holds a warm-pool lease until warmMemoryPoolForSnapshot completes so a cold
-// recall index build never overlaps warmMemoryPoolForSnapshot on the heap.
+// kickStartupPublishWorker flushes the startup publish debounce immediately on
+// the standard publish-worker path so warmMemoryPoolForSnapshot completes
+// before the recall index build starts. If nothing is pending to publish, it
+// triggers one recall index build directly.
 func (a *app) kickStartupPublishWorker() {
 	if a == nil {
 		return
@@ -201,23 +202,16 @@ func (a *app) kickStartupPublishWorker() {
 	a.pubRunning = true
 	a.pubWG.Add(1)
 	a.drain.activePub.Add(1)
-	releaseWarm := a.beginWarmMemoryPool()
 	a.pubMu.Unlock()
-	go a.runPublishWorkerWithStartupWarm(releaseWarm)
+	go a.runPublishWorker()
 }
 
 func (a *app) runPublishWorker() {
-	a.runPublishWorkerWithStartupWarm(nil)
-}
-
-func (a *app) runPublishWorkerWithStartupWarm(releaseWarm func()) {
-	defer func() {
-		if releaseWarm != nil {
-			releaseWarm()
-		}
-	}()
 	defer a.drain.activePub.Add(-1)
 	defer a.pubWG.Done()
+	if hook := a.onPublishWorkerStart; hook != nil {
+		hook()
+	}
 	for {
 		a.pubMu.Lock()
 		if a.pubClosed || !a.pubDirty || a.isDraining() {
@@ -236,9 +230,7 @@ func (a *app) runPublishWorkerWithStartupWarm(releaseWarm func()) {
 		a.pubDirty = false
 		a.pubMu.Unlock()
 
-		stepRelease := releaseWarm
-		releaseWarm = nil
-		a.runPublishRefreshWithMode(st, isStartup, startCfgGen, stepRelease)
+		a.runPublishRefreshWithMode(st, isStartup, startCfgGen)
 		if hook != nil {
 			hook(st)
 		}
@@ -269,13 +261,10 @@ func (a *app) runPublishWorkerWithStartupWarm(releaseWarm func()) {
 }
 
 func (a *app) runPublishRefresh(st *store.State) {
-	a.runPublishRefreshWithMode(st, false, 0, nil)
+	a.runPublishRefreshWithMode(st, false, 0)
 }
 
-func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, startCfgGen uint64, releaseWarm func()) {
-	if releaseWarm != nil {
-		defer releaseWarm()
-	}
+func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, startCfgGen uint64) {
 	if a.isClosed() || st == nil {
 		return
 	}
@@ -321,9 +310,6 @@ func (a *app) runPublishRefreshWithMode(st *store.State, startupInitial bool, st
 	// quarantine validation while the background worker runs, and DrainPublish
 	// never blocks waiting for the recall index build.
 	a.warmMemoryPoolForSnapshot(st)
-	if releaseWarm != nil {
-		releaseWarm()
-	}
 	_ = a.triggerRecallIndexBuild(st)
 }
 
