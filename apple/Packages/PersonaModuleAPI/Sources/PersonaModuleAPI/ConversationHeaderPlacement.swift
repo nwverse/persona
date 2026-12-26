@@ -10,6 +10,7 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
     case knowledge = "core/conversation.knowledge"
     case rename = "core/conversation.rename"
     case terminal = "core/conversation.terminal"
+    case directionHandoff = "core/conversation.direction-handoff"
 
     public static let region = UIPlacementRegion(
         id: UIPlacementRegionID("core/conversation.header"),
@@ -18,7 +19,10 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
 
     public var id: UIPlacementID { UIPlacementID(rawValue) }
 
-    public func shows(in projection: UIPlacementProjection?) -> Bool { projection?.visibility(of: id) != .hidden }
+    public func shows(in projection: UIPlacementProjection?) -> Bool {
+        if let value = projection?.visibility(of: id) { return value != .hidden }
+        return self != .directionHandoff
+    }
 
     public static func actions(on scope: AppleUIPlacementScope) -> [Self] {
         allCases.filter { $0.isHosted(on: scope) }
@@ -43,6 +47,7 @@ public enum ConversationHeaderPlacement: String, CaseIterable, Sendable {
         case .overview, .newChat: return .pinned
         case .terminal: return scope == .mac ? .pinned : .more
         case .files, .share, .knowledge, .rename: return .more
+        case .directionHandoff: return .hidden
         }
     }
 }

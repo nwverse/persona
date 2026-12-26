@@ -52,6 +52,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/conversation.share", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.files", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.knowledge", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.direction-handoff", visibility: .hidden),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -65,6 +66,7 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/conversation.files", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.terminal", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.knowledge", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.direction-handoff", visibility: .hidden),
                 ]
             ),
             "macos:regular": UIPlacementReleasedRegion(

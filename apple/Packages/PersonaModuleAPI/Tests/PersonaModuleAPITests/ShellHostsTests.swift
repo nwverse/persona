@@ -4,6 +4,27 @@ import PersonaWire
 import Testing
 
 struct ShellHostsTests {
+    @Test func directionHandoffRequiresAnExplicitMobilePlacement() {
+        let action = ConversationHeaderPlacement.directionHandoff
+        #expect(!action.shows(in: nil))
+        #expect(!action.isHosted(on: .mac))
+        for scope in [AppleUIPlacementScope.iPhone, .iPad] {
+            #expect(action.isHosted(on: scope))
+            #expect(action.defaultVisibility(on: scope) == .hidden)
+            let old = projection(ConversationHeaderPlacement.region, scope: scope,
+                                 entries: [(ConversationHeaderPlacement.share.id, .more)])
+            #expect(!action.shows(in: old))
+            #expect(action.visibility(in: old, on: scope) == .hidden)
+            for choice in [UIPlacementVisibility.more, .pinned, .hidden] {
+                let accepted = projection(ConversationHeaderPlacement.region, scope: scope,
+                                          entries: [(action.id, choice)])
+                let host = AppleShellPlacements(scope: scope, header: accepted)
+                #expect(host.effectiveHeaderVisibility(action) == choice)
+                #expect(action.shows(in: accepted) == (choice != .hidden))
+            }
+        }
+    }
+
     private func projection(
         _ region: UIPlacementRegion,
         scope: AppleUIPlacementScope,

@@ -80,10 +80,12 @@ func chatRegionDecls() []regionDecl {
 				"ios:compact": {
 					ConversationTerminal, ConversationNewChat, "core/conversation.rename",
 					ConversationOverview, ConversationShare, ConversationFiles, "core/conversation.knowledge",
+					"core/conversation.direction-handoff",
 				},
 				"ios:regular": {
 					"core/conversation.rename", ConversationShare, ConversationOverview,
 					ConversationFiles, ConversationTerminal, "core/conversation.knowledge",
+					"core/conversation.direction-handoff",
 				},
 				"harmony:compact": {
 					ConversationNewChat, ConversationShare, "core/conversation.ask-on-side",
@@ -131,7 +133,7 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/conversation.delete", more),
 				webEntry("core/conversation.move-direction", more),
 				webEntry("core/conversation.background-activity", more),
-				webEntry("core/conversation.direction-handoff", hidden),
+				hostedEntry("core/conversation.direction-handoff", hidden, "web", "ios"),
 				webEntry("core/conversation.rewind-list", hidden),
 				scopedOnlyEntry("core/conversation.chat-width", "web:regular", hidden, "web"),
 			},
