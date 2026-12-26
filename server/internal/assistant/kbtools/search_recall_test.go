@@ -498,7 +498,7 @@ func TestMainFactsPrivateQueryAndLiveSource(t *testing.T) {
 	tagged := true
 	reader := semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 		calls++
-		if !private || p.Query != query || p.Space != "" || len(p.Layers) != 1 || p.Layers[0] != "fact" {
+		if private || p.Query != query || p.Space != "" || len(p.Layers) != 1 || p.Layers[0] != "fact" {
 			t.Errorf("unexpected query %v, assistant-only %t", p, private)
 		}
 		var rows []wire.MemoryEntry
@@ -657,7 +657,7 @@ func TestMainFactsScreensBeforeProvider(t *testing.T) {
 	reads, checks := 0, 0
 	c := NewWithSync(h, semanticReadFunc(func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 		reads++
-		if !private || p.Query != "warehouse delivery" {
+		if private || p.Query != "warehouse delivery" {
 			t.Errorf("unexpected query %q, assistant-only %t", p.Query, private)
 		}
 		return nil
@@ -690,8 +690,8 @@ func TestMainFactsLocalSemanticInferenceChecksAllSources(t *testing.T) {
 		rows = append(rows, row)
 	}
 	local := workerWriter{func(_ wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
-		if !private {
-			t.Error("owner recall omitted assistant-only memory")
+		if private {
+			t.Error("automatic recall requested assistant-only memory")
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}, true}
@@ -788,9 +788,9 @@ func TestMainFactsProjectSummary(t *testing.T) {
 	}
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	entry := wire.MemoryEntry{ID: "a", Layer: "fact", Status: "active", SourceRef: "project:atlas", Text: "Release on Thursday.", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "atlas"}}}}
-	c := NewWithSync(h, semanticReadFunc(func(_ wire.MemoryEntriesParams, owner bool) []wire.MemoryEntriesResult {
-		if !owner {
-			t.Error("owner project recall omitted assistant-only access")
+	c := NewWithSync(h, semanticReadFunc(func(_ wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
+		if private {
+			t.Error("automatic project recall requested assistant-only memory")
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{entry}}}
 	}))

@@ -78,7 +78,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		return nil
 	}
 	query = strings.TrimSpace(query)
-	if query == "" {
+	if !memoryQueryAllowed(query) {
 		return nil
 	}
 	space := ""
@@ -96,7 +96,11 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if project, _ := ctx.Value(memoryProjectKey{}).(string); guest == "" && project != "" {
 		params.Projects = []string{project}
 	}
-	merged, ok := recallPrimary(readCtx, reader, params, includeAssistantOnly, false)
+	if readCtx.Err() != nil {
+		return nil
+	}
+	reads := reader.PrimaryMemorySceneReads(readCtx, extmgr.DefaultMemoryReadBounds(), params, includeAssistantOnly)
+	merged, ok := mergePrimaryRecall(readCtx, reads, false)
 	if !ok {
 		return nil
 	}

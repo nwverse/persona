@@ -65,18 +65,18 @@ func ReadScene(ctx context.Context, provider interface{ MemorySourcesGeneration(
 	return MergeProviderReads(reads).WithPool(pool, gen)
 }
 
-// Primary reads share the transport, validation and ordering contract. Search
-// may use a partial result. Automatic facts and worker grants are strict: a
-// failed, unmatched or dropped page refuses the whole read.
-func recallPrimary(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams, private, strict bool) (memoryapp.Merged, bool) {
+// Automatic facts and worker reads use shared visibility and require a complete result.
+func recallSharedPrimary(ctx context.Context, reader memorySearchReader, p wire.MemoryEntriesParams) (memoryapp.Merged, bool) {
 	if ctx.Err() != nil || !memoryQueryAllowed(p.Query) {
 		return memoryapp.Merged{}, false
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
-	if strict {
-		bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 2
-	}
-	reads := reader.PrimaryMemorySceneReads(ctx, bounds, p, private)
+	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 2
+	reads := reader.PrimaryMemorySceneReads(ctx, bounds, p, false)
+	return mergePrimaryRecall(ctx, reads, true)
+}
+
+func mergePrimaryRecall(ctx context.Context, reads []extmgr.MemorySourceRead, strict bool) (memoryapp.Merged, bool) {
 	if ctx.Err() != nil || len(reads) == 0 {
 		return memoryapp.Merged{}, false
 	}
